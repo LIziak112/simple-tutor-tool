@@ -104,7 +104,7 @@ const attemptRowSchema = z.object({
   course_id: z.string().uuid(),
   unit_id: z.string().min(1),
   attempt_no: z.number().int().min(1),
-  feedback_mode: z.literal('after_attempt'),
+  feedback_mode: z.enum(['after_attempt', 'per_question']),
   started_at: z.string().min(1),
   submitted_at: z.string().nullable(),
 });

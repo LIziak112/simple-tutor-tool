@@ -1,25 +1,35 @@
 #!/usr/bin/env node
 /**
- * OwnClass v2 (tutor.db + blobs/) -> OwnClass v3 (4-DB + blobs/) Offline Migrator & Reconciler
+ * OwnClass v2 (tutor.db + WAL + blobs/ + shared/) -> OwnClass v3 (4-DB + blobs/ + shared/)
+ * Production-Grade Offline Migrator & Reconciler
  *
  * Usage:
  *   node scripts/migrate-v2-to-v3.mjs --source <v2_data_dir> --target <v3_data_dir> [--force]
  *
- * Safety guarantees:
- * - Opens v2 tutor.db strictly READ-ONLY; never writes to or modifies --source.
- * - Refuses to overwrite a non-empty --target unless --force is explicitly passed.
- * - Initializes v3 4-DB schemas via createOwnClassV3Server() and publishes units/runs
- *   through the real Learning Kernel so projections, specs, and integrity digests are authentic.
- * - Preserves v2 scrypt$N$r$p$salt$hash passwords verbatim (verified natively by v3 password-auth).
- * - Copies all blobs verbatim with SHA-256 verification (zero recompression).
- * - Runs automated post-migration count & integrity reconciliation and writes
- *   <target>/migration-reconciliation.json.
+ * Safety & fidelity guarantees:
+ * - Zero source mutation: stages tutor.db (+ -wal/-shm if present) in a temporary snapshot directory
+ *   before opening so --source files and WAL frames remain 100% byte-identical.
+ * - Handles v2 composite PKs `(teacher_id, id)` on `units` and `questions` without cross-teacher collisions.
+ * - Wraps legacy `lectures`/`lessons` with canonical v3 YAML frontmatter, preserves lesson-unit links,
+ *   creates hidden course lesson-unit support rows, and records `host_content_lesson_supersessions`.
+ * - Compiles assignments via canonical `assignmentPreset(false/true)` with `host_assignment_question_origins`,
+ *   course/lesson runs via `course_<sha256>`, and wrong-book runs from `question_snapshot_json.sourceMd`.
+ * - Replays historical student answers via `submitAndAutoGrade` + manual verdicts so scores & wrong-book match.
+ * - Copies both `blobs/` and `shared/` verbatim with SHA-256 verification, migrates `memo_shares` & `app_settings`,
+ *   and writes `<target>/migration-reconciliation.json`.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { computeJcsDigest } from '@learning-kernel/core';
+import { lintDocument } from '@tutor/md-dsl';
+import { questionPublicSchema, studentAnswerSchema } from '@tutor/contract';
+import { toKernelSafeId } from '@ownclass/plugins';
 import { createOwnClassV3Server } from '../apps/server/dist/v3-app.js';
+import { assignmentPreset } from '../apps/server/dist/assignment-service.js';
+import { runIdToUuid } from '../apps/server/dist/contract-dto-builders.js';
 import {
   hostMemoOwnerKeyHash,
   recordActiveHostMemoClientKey,
@@ -66,11 +76,22 @@ function sanitizeFallbackStem(raw) {
   return String(raw || '历史迁移题目')
     .replaceAll('::::', ':::')
     .replace(/\[\[[^\]]*\]\]/g, '____')
-    .replace(/^(\s*[-*+]\s*)\[[xX ]\]\s*/gm, '$1').replace(/\[\[/g, '【').replace(/\]\]/g, '】');
+    .replace(/^(\s*[-*+]\s*)\[[xX ]\]\s*/gm, '$1')
+    .replace(/\[\[/g, '【')
+    .replace(/\]\]/g, '】');
 }
 
 function yamlScalar(value) {
   return JSON.stringify(String(value ?? ''));
+}
+
+function ensureLectureFrontmatter(rawMd, kind, unitDecl) {
+  const text = String(rawMd ?? '');
+  if (text.trimStart().startsWith('---')) return text;
+  if (kind === 'lesson') {
+    return `---\nkind: lesson\nunit: ${yamlScalar(unitDecl || '未命名讲练')}\n---\n\n${text}`;
+  }
+  return `---\nkind: lecture\n---\n\n${text}`;
 }
 
 function buildUnitMarkdown(unit, questions) {
@@ -88,8 +109,8 @@ function buildUnitMarkdown(unit, questions) {
       lines.push(src, '');
     } else {
       lines.push(
-        `::::question{id=${yamlScalar(q.id)} type=${q.type || 'response'} difficulty=${q.difficulty || 1}}`,
-        q.stem_md || '(无题干)',
+        `::::question{id=${yamlScalar(q.id)} type=solve difficulty=${q.difficulty || 1}}`,
+        sanitizeFallbackStem(q.stem_md || '(无题干)'),
         '::::',
         '',
       );
@@ -98,15 +119,15 @@ function buildUnitMarkdown(unit, questions) {
   return lines.join('\n');
 }
 
-function copyBlobsVerified(sourceBlobsDir, targetBlobsDir) {
+function copyTreeVerified(sourceDir, targetDir) {
   const result = { fileCount: 0, totalBytes: 0, verified: 0, mismatches: [] };
-  if (!fs.existsSync(sourceBlobsDir)) return result;
+  if (!fs.existsSync(sourceDir)) return result;
 
   function walk(dir) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const srcPath = path.join(dir, entry.name);
-      const rel = path.relative(sourceBlobsDir, srcPath);
-      const dstPath = path.join(targetBlobsDir, rel);
+      const rel = path.relative(sourceDir, srcPath);
+      const dstPath = path.join(targetDir, rel);
       if (entry.isDirectory()) {
         fs.mkdirSync(dstPath, { recursive: true });
         walk(srcPath);
@@ -124,22 +145,108 @@ function copyBlobsVerified(sourceBlobsDir, targetBlobsDir) {
     }
   }
 
-  walk(sourceBlobsDir);
+  walk(sourceDir);
   return result;
 }
 
-function normalizeKernelAnswer(answerJson) {
-  const parsed = safeJsonParse(answerJson, null);
-  if (parsed === null || parsed === undefined) return { raw: '' };
-  if (typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-  return { value: parsed };
+function hasTable(db, tableName) {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tableName));
+}
+
+function encodeReplayScalar(answerJson) {
+  if (typeof answerJson !== 'string' || !answerJson.trim()) return null;
+  const parsed = safeJsonParse(answerJson, undefined);
+  if (parsed === undefined || parsed === null) return null;
+  if (typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const valid = studentAnswerSchema.safeParse(parsed);
+    if (valid.success) return JSON.stringify(valid.data);
+    if ('finalAnswer' in parsed && typeof parsed.finalAnswer === 'string') return parsed.finalAnswer;
+    if ('value' in parsed && (typeof parsed.value === 'string' || typeof parsed.value === 'boolean' || typeof parsed.value === 'number')) {
+      return String(parsed.value);
+    }
+    return JSON.stringify(parsed);
+  }
+  if (Array.isArray(parsed)) return parsed.map(String);
+  return String(parsed);
+}
+
+async function publishAssignmentCompositeSpec(server, actor, assignmentId, units, perQuestion, revision = '1.0.0') {
+  const specId = `assignment_${assignmentId}_${perQuestion ? 'instant' : 'blind'}_${revision.replaceAll('.', '_')}`;
+  const compilerRes = server.handle.app.compilers.get('ownclass.md-dsl');
+  if (!compilerRes.ok) throw new Error(compilerRes.error.message);
+  const preset = assignmentPreset(perQuestion);
+  const items = [];
+  const nodes = [];
+  const origins = [];
+
+  for (let index = 0; index < units.length; index++) {
+    const unit = units[index];
+    const compiled = compilerRes.value.compile({
+      namespaceId: actor.namespaceId,
+      ownerPrincipalId: actor.principalId,
+      specId: `${specId}_${index}`,
+      specVersion: revision,
+      source: unit.markdown,
+      preset,
+      nowIso: new Date().toISOString(),
+    });
+    if (!compiled.ok) throw new Error(`Assignment ${assignmentId} unit ${unit.v3UnitId} compile failed: ${compiled.error.message}`);
+    const renameItem = (id) => `aq_${sha256Hex(`${specId}:${index}:${id}`)}`;
+    const renameNode = (id) => `an_${sha256Hex(`${specId}:${index}:${id}`)}`;
+    for (const item of compiled.value.items) {
+      items.push({ ...item, itemId: renameItem(item.itemId) });
+    }
+    for (const node of compiled.value.spec.nodes) {
+      const ref = node.slots.find((s) => s.itemRef)?.itemRef;
+      const item = ref && compiled.value.items.find((it) => it.itemId === ref.itemId && it.version === ref.version);
+      const mappedNodeId = renameNode(node.nodeId);
+      if (item?.kind.startsWith('ownclass.question.')) {
+        const qPub = questionPublicSchema.parse(item.publicPayload);
+        origins.push({
+          nodeId: mappedNodeId,
+          unit,
+          questionId: qPub.id,
+          publicDigest: computeJcsDigest(item.publicPayload),
+        });
+      }
+      nodes.push({
+        ...node,
+        nodeId: mappedNodeId,
+        dependsOn: node.dependsOn.map(renameNode),
+        materialRefs: node.materialRefs.map((r) => ({ ...r, itemId: renameItem(r.itemId) })),
+        slots: node.slots.map((s) => ({
+          ...s,
+          ...(s.itemRef ? { itemRef: { ...s.itemRef, itemId: renameItem(s.itemRef.itemId) } } : {}),
+        })),
+      });
+    }
+  }
+
+  for (const item of items) {
+    const put = await server.handle.app.kernel.engine.putContentItem(actor, item);
+    if (!put.ok && put.error.code !== 'IDEMPOTENCY_CONFLICT') throw new Error(put.error.message);
+  }
+  const reg = await server.handle.app.kernel.registerSpec(actor, {
+    schemaVersion: 1,
+    namespaceId: actor.namespaceId,
+    specId,
+    version: revision,
+    ephemeral: false,
+    nodes,
+    defaultPolicies: preset.buildPolicies(),
+    lockedPolicyKeys: preset.lockedPolicyKeys,
+    startRunOverridableKeys: preset.startRunOverridableKeys,
+    maxDisclosableAssetKeys: preset.maxDisclosableAssetKeys,
+  });
+  if (!reg.ok) throw new Error(reg.error.message);
+  return { specId, origins };
 }
 
 async function main() {
   const { source, target, force } = parseArgs(process.argv.slice(2));
-  const sourceDbPath = path.join(source, 'tutor.db');
-  if (!fs.existsSync(sourceDbPath)) {
-    throw new Error(`Source v2 database not found: ${sourceDbPath}`);
+  const rawSourceDbPath = path.join(source, 'tutor.db');
+  if (!fs.existsSync(rawSourceDbPath)) {
+    throw new Error(`Source v2 database not found: ${rawSourceDbPath}`);
   }
   if (source === target) {
     throw new Error('--target must be a separate directory from --source.');
@@ -151,6 +258,17 @@ async function main() {
     fs.rmSync(target, { recursive: true, force: true });
   }
   fs.mkdirSync(target, { recursive: true });
+
+  // Stage SQLite DB (+ WAL/SHM if present) into temp dir so --source is NEVER touched or checkpointed in place
+  const snapDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-v2-snap-'));
+  const snapDbPath = path.join(snapDir, 'tutor.db');
+  fs.copyFileSync(rawSourceDbPath, snapDbPath);
+  for (const suffix of ['-wal', '-shm']) {
+    const sidecar = rawSourceDbPath + suffix;
+    if (fs.existsSync(sidecar)) {
+      fs.copyFileSync(sidecar, snapDbPath + suffix);
+    }
+  }
 
   // Preserve or generate secret key for the target v3 instance
   const srcKeyPath = path.join(source, 'secret.key');
@@ -168,15 +286,30 @@ async function main() {
   }
   process.env['OWNCLASS_SECRET_KEY'] = secretKey;
 
-  const v2 = new Database(sourceDbPath, { readonly: true });
+  // Open staged snapshot (non-readonly on temp copy allows SQLite to cleanly fold WAL frames into consistent reads)
+  const v2 = new Database(snapDbPath);
+  let currentSimIso = new Date().toISOString();
+  let monoCounter = Date.now();
+  const migrationClock = {
+    nowIso: () => currentSimIso,
+    monotonicMs: () => ++monoCounter,
+  };
   const server = createOwnClassV3Server({
     databasePath: path.join(target, 'ownclass.db'),
     blobDir: path.join(target, 'blobs'),
     backupDir: path.join(target, 'backups'),
+    sharedDir: path.join(target, 'shared'),
+    clock: migrationClock,
   });
 
   const v3db = server.handle.app.kernel.store.db;
   const authorityDb = server.authorityStore.db;
+  const kernelStore = server.handle.app.kernel.store;
+  const realPersist = kernelStore.persist.bind(kernelStore);
+  let deferKernelPersist = true;
+  kernelStore.persist = (eng, sub) => {
+    if (!deferKernelPersist) realPersist(eng, sub);
+  };
   const nowIso = new Date().toISOString();
 
   const upsertPref = v3db.prepare(
@@ -187,11 +320,30 @@ async function main() {
 
   const teacherNs = new Map();
   const studentNs = new Map();
-  const unitMeta = new Map(); // v2 unit_id -> { namespaceId, specId, specVersion, title, questionIds }
+  const lectureByTeacherAndId = new Map(); // `${teacherId}\0${lectureId}` -> lecture row + normalizedMarkdown
+  const unitMeta = new Map(); // `${teacherId}\0${v2UnitId}` -> { v3UnitId, namespaceId, teacherId, specId, specVersion, title, topic, questionCount, markdown, deletedAt, lectureId }
+  const unitsByLecture = new Map(); // `${teacherId}\0${lectureId}` -> array of unitMeta entries
+  const assignmentMeta = new Map(); // assignmentId -> { namespaceId, teacherId, v3UnitId, blindSpecId, instantSpecId, blindNodeByQid, instantNodeByQid }
+  const publishedCourseSpecs = new Set();
   const attemptToRun = new Map(); // v2 attempt_id -> v3 run_id
   const warnings = [];
+  let lessonSupportCourseItemsAdded = 0;
 
   try {
+    // 0. System App Settings (`allowRegistration`, `personalInviteCode`)
+    if (hasTable(v2, 'app_settings')) {
+      const appSettingsRows = v2.prepare('SELECT key, value FROM app_settings').all();
+      const sysSettings = { allowRegistration: true, personalInviteCode: null };
+      for (const r of appSettingsRows) {
+        if (r.key === 'allowRegistration') {
+          sysSettings.allowRegistration = r.value !== 'false' && r.value !== '0';
+        } else if (r.key === 'personalInviteCode' && r.value) {
+          sysSettings.personalInviteCode = String(r.value);
+        }
+      }
+      upsertPref.run('__system__', '__admin__', 'settings', JSON.stringify(sysSettings), nowIso);
+    }
+
     // 1. Teachers
     const v2Teachers = v2.prepare('SELECT * FROM teachers ORDER BY created_at ASC').all();
     const insertAccount = v3db.prepare(
@@ -217,6 +369,10 @@ async function main() {
       }
       if (t.capability_profile_json) {
         upsertPref.run(ns, t.id, 'capability_profile', t.capability_profile_json, nowIso);
+        upsertPref.run(ns, '__ns__', 'capability_profile', t.capability_profile_json, nowIso);
+      }
+      if (t.student_self_review_enabled !== undefined && t.student_self_review_enabled !== null) {
+        upsertPref.run(ns, t.id, 'student_self_review_enabled', JSON.stringify(Boolean(t.student_self_review_enabled)), nowIso);
       }
     }
 
@@ -268,11 +424,11 @@ async function main() {
     const insertCourse = v3db.prepare(
       'INSERT INTO host_courses (course_id, namespace_id, title, description, created_at) VALUES (?, ?, ?, ?, ?)',
     );
-    const courseNs = new Map();
+    const courseInfo = new Map();
     for (const c of v2Courses) {
       const ns = teacherNs.get(c.teacher_id);
       if (!ns) continue;
-      courseNs.set(c.id, ns);
+      courseInfo.set(c.id, { namespaceId: ns, teacherId: c.teacher_id });
       insertCourse.run(c.id, ns, c.title, c.description ?? '', c.created_at || nowIso);
       upsertPref.run(
         ns,
@@ -292,12 +448,26 @@ async function main() {
       'INSERT OR IGNORE INTO host_course_members (course_id, student_id, namespace_id, added_at) VALUES (?, ?, ?, ?)',
     );
     for (const m of v2Members) {
-      const ns = courseNs.get(m.course_id);
-      if (!ns) continue;
-      insertMember.run(m.course_id, m.student_id, ns, m.joined_at || nowIso);
+      const cInfo = courseInfo.get(m.course_id);
+      if (!cInfo) continue;
+      insertMember.run(m.course_id, m.student_id, cInfo.namespaceId, m.joined_at || nowIso);
     }
 
-    // 5. Lectures
+    // Pre-scan units by lecture so lessons get matching `unit:` frontmatter
+    const allV2UnitsRaw = v2.prepare(
+      'SELECT * FROM units ORDER BY CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END ASC, "order" ASC, updated_at DESC, id ASC',
+    ).all();
+    const preferredUnitDeclByLec = new Map();
+    for (const u of allV2UnitsRaw) {
+      if (u.lecture_id) {
+        const lk = `${u.teacher_id}\0${u.lecture_id}`;
+        if (!preferredUnitDeclByLec.has(lk)) {
+          preferredUnitDeclByLec.set(lk, u.title || u.id);
+        }
+      }
+    }
+
+    // 5. Lectures & Lessons
     const v2Lectures = v2.prepare('SELECT * FROM lectures ORDER BY "order" ASC, id ASC').all();
     const insertLecture = v3db.prepare(
       `INSERT INTO host_library_lectures (id, namespace_id, folder_id, kind, title, markdown, deleted_at, updated_at)
@@ -307,31 +477,74 @@ async function main() {
       const ns = teacherNs.get(l.teacher_id);
       if (!ns) continue;
       const kind = l.kind === 'lesson' ? 'lesson' : 'lecture';
-      insertLecture.run(l.id, ns, l.folder_id ?? null, kind, l.title, l.markdown ?? '', l.deleted_at ?? null, l.updated_at || nowIso);
+      const unitDecl = preferredUnitDeclByLec.get(`${l.teacher_id}\0${l.id}`) || l.title;
+      const normalizedMd = ensureLectureFrontmatter(l.markdown ?? '', kind, unitDecl);
+      insertLecture.run(l.id, ns, l.folder_id ?? null, kind, l.title, normalizedMd, l.deleted_at ?? null, l.updated_at || nowIso);
+      lectureByTeacherAndId.set(`${l.teacher_id}\0${l.id}`, { ...l, kind, normalizedMd });
     }
 
     // 6. Units & Questions -> Compile & Publish through real Kernel
-    const v2Units = v2.prepare('SELECT * FROM units ORDER BY "order" ASC, id ASC').all();
-    const getUnitQuestions = v2.prepare('SELECT * FROM questions WHERE unit_id = ? AND deleted_at IS NULL ORDER BY "order" ASC, id ASC');
+    const getActiveUnitQuestions = v2.prepare(
+      'SELECT * FROM questions WHERE teacher_id = ? AND unit_id = ? AND deleted_at IS NULL ORDER BY "order" ASC, id ASC',
+    );
+    const getAllUnitQuestions = v2.prepare(
+      'SELECT * FROM questions WHERE teacher_id = ? AND unit_id = ? ORDER BY "order" ASC, id ASC',
+    );
     const insertUnit = v3db.prepare(
       `INSERT INTO host_library_units (id, namespace_id, folder_id, spec_id, spec_version, title, topic, question_count, markdown, deleted_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
-    const insertImportKey = v3db.prepare(
+    const upsertActiveImportKey = v3db.prepare(
+      'INSERT OR REPLACE INTO host_content_import_keys (namespace_id, dsl_unit_id, library_unit_id) VALUES (?, ?, ?)',
+    );
+    const insertFallbackImportKey = v3db.prepare(
       'INSERT OR IGNORE INTO host_content_import_keys (namespace_id, dsl_unit_id, library_unit_id) VALUES (?, ?, ?)',
     );
     const insertLessonUnit = v3db.prepare(
       'INSERT OR IGNORE INTO host_content_lesson_units (namespace_id, lecture_id, unit_id) VALUES (?, ?, ?)',
     );
+    const insertSupersession = v3db.prepare(
+      'INSERT INTO host_content_lesson_supersessions (id, namespace_id, lecture_id, old_unit_id, new_unit_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    );
 
+    const usedV3UnitIds = new Set();
     let publishedUnitSpecs = 0;
-    for (const u of v2Units) {
+    let unitVersionSeq = 0;
+
+    for (const u of allV2UnitsRaw) {
       const ns = teacherNs.get(u.teacher_id);
       if (!ns) continue;
-      const qs = getUnitQuestions.all(u.id);
-      const markdown = buildUnitMarkdown(u, qs);
-      const specId = `unit_${sha256Hex(u.id).slice(0, 16)}`;
-      const specVersion = '1.0.0';
+
+      let v3UnitId = u.id;
+      if (usedV3UnitIds.has(v3UnitId)) {
+        v3UnitId = `${u.id}__${ns.slice(3, 11)}`;
+        warnings.push(`Resolved cross-teacher duplicate unit.id "${u.id}" (teacher=${u.teacher_id.slice(0, 8)}, deleted=${Boolean(u.deleted_at)}) -> "${v3UnitId}".`);
+      }
+      usedV3UnitIds.add(v3UnitId);
+
+      let qs = getActiveUnitQuestions.all(u.teacher_id, u.id);
+      let activeQuestionCount = qs.length;
+      if (qs.length === 0 && u.deleted_at) {
+        // Soft-deleted unit whose questions were also soft-deleted: retain historical questions for frozen spec replay
+        qs = getAllUnitQuestions.all(u.teacher_id, u.id);
+      }
+
+      const linkedLec = u.lecture_id ? lectureByTeacherAndId.get(`${u.teacher_id}\0${u.lecture_id}`) : undefined;
+      let markdown = buildUnitMarkdown(u, qs);
+
+      // Preserve lectureTitle linkage for active lesson embedded units so CourseLearningService.linkedToLecture() is true
+      if (linkedLec && linkedLec.kind === 'lesson' && !u.deleted_at) {
+        const candidateLessonMd = ensureLectureFrontmatter(linkedLec.markdown ?? '', 'lesson', u.title || u.id);
+        const linted = lintDocument(candidateLessonMd);
+        if (!linted.issues.some((i) => i.level === 'error') && linted.parsed.units.length === 1) {
+          markdown = candidateLessonMd;
+          activeQuestionCount = linted.parsed.units[0].questions.length;
+        }
+      }
+
+      unitVersionSeq += 1;
+      const specId = `unit_${sha256Hex(`${u.teacher_id}\0${u.id}`).slice(0, 20)}`;
+      const specVersion = `1.0.${unitVersionSeq}`;
       const teacherActor = {
         namespaceId: ns,
         principalId: u.teacher_id,
@@ -350,17 +563,18 @@ async function main() {
       if (pub.ok) {
         publishedUnitSpecs += 1;
       } else {
-        // Fallback: publish a minimal structured markdown if legacy DSL has syntax quirks
         const fallbackMd = [
           '---',
           'kind: practice',
           `unit: ${yamlScalar(u.title || u.id)}`,
           '---',
           '',
-          ...qs.map(
-            (q, idx) =>
-              `::::question{id=${yamlScalar(q.id || `q${idx + 1}`)} type=response difficulty=1}\n${sanitizeFallbackStem(q.stem_md)}\n::::\n`,
-          ),
+          ...(qs.length > 0
+            ? qs.map(
+                (q, idx) =>
+                  `::::question{id=${yamlScalar(q.id || `q${idx + 1}`)} type=solve difficulty=1}\n${sanitizeFallbackStem(q.stem_md)}\n::::\n`,
+              )
+            : ['::::question{id="q_empty_1" type=solve difficulty=1}\n历史已归档空单元占位\n::::\n']),
         ].join('\n');
         const retry = await server.handle.app.compileAndPublish(teacherActor, {
           documentKind: 'ownclass.md-dsl',
@@ -371,61 +585,154 @@ async function main() {
         });
         if (retry.ok) {
           publishedUnitSpecs += 1;
-          warnings.push(`Unit ${u.id} (${u.title}) compiled via fallback DSL wrapper (${pub.error.message}).`);
+          warnings.push(`Unit "${v3UnitId}" compiled via fallback DSL wrapper (${pub.error.message}).`);
         } else {
-          warnings.push(`Unit ${u.id} (${u.title}) failed Kernel publish: ${retry.error.message}`);
+          warnings.push(`Unit "${v3UnitId}" failed Kernel publish: ${retry.error.message}`);
         }
       }
 
       insertUnit.run(
-        u.id,
+        v3UnitId,
         ns,
         u.folder_id ?? null,
         specId,
         specVersion,
         u.title,
         u.topic ?? '',
-        qs.length,
+        u.deleted_at ? 0 : activeQuestionCount,
         markdown,
         u.deleted_at ?? null,
         u.updated_at || nowIso,
       );
-      insertImportKey.run(ns, u.title || u.id, u.id);
-      if (u.lecture_id) insertLessonUnit.run(ns, u.lecture_id, u.id);
-      unitMeta.set(u.id, { namespaceId: ns, specId, specVersion, title: u.title, questionCount: qs.length });
+
+      if (!u.deleted_at) {
+        upsertActiveImportKey.run(ns, u.title || u.id, v3UnitId);
+      } else {
+        insertFallbackImportKey.run(ns, u.title || u.id, v3UnitId);
+      }
+
+      const meta = {
+        v2UnitId: u.id,
+        v3UnitId,
+        namespaceId: ns,
+        teacherId: u.teacher_id,
+        specId,
+        specVersion,
+        title: u.title,
+        topic: u.topic ?? '',
+        questionCount: u.deleted_at ? 0 : activeQuestionCount,
+        markdown,
+        deletedAt: u.deleted_at ?? null,
+        lectureId: u.lecture_id ?? null,
+      };
+      unitMeta.set(`${u.teacher_id}\0${u.id}`, meta);
+
+      if (u.lecture_id) {
+        const lk = `${u.teacher_id}\0${u.lecture_id}`;
+        if (!unitsByLecture.has(lk)) unitsByLecture.set(lk, []);
+        unitsByLecture.get(lk).push(meta);
+        if (!u.deleted_at) {
+          insertLessonUnit.run(ns, u.lecture_id, v3UnitId);
+        }
+      }
     }
 
-    // 7. Course Items & Parent Hierarchy
+    // Record lesson unit supersessions (`old_unit_id -> active_unit_id`) so historical drafts remain authorized
+    for (const [lk, list] of unitsByLecture.entries()) {
+      const lec = lectureByTeacherAndId.get(lk);
+      if (!lec || lec.kind !== 'lesson') continue;
+      const active = list.find((m) => !m.deletedAt);
+      for (const item of list) {
+        if (item.deletedAt) {
+          insertSupersession.run(
+            crypto.randomUUID(),
+            item.namespaceId,
+            lec.id,
+            item.v3UnitId,
+            active?.v3UnitId ?? null,
+            item.deletedAt || nowIso,
+          );
+        }
+      }
+      // Also record lecture.id -> active.v3UnitId transition for early v2 lesson rows where unit_id equaled lecture.id
+      if (active && !unitMeta.has(`${lec.teacher_id}\0${lec.id}`)) {
+        insertSupersession.run(
+          crypto.randomUUID(),
+          active.namespaceId,
+          lec.id,
+          lec.id,
+          active.v3UnitId,
+          nowIso,
+        );
+      }
+    }
+
+    // 7. Course Items & Parent Hierarchy (+ hidden lesson-unit support rows required by CourseLearningService.lessonContext)
     const v2CourseItems = v2.prepare('SELECT * FROM course_items ORDER BY "order" ASC, id ASC').all();
     const insertCourseItem = v3db.prepare(
       `INSERT INTO host_course_items (id, course_id, namespace_id, item_type, ref_id, title, sort_order, visible, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const parentsByCourse = new Map();
+    const maxOrderByCourse = new Map();
+    const existingCourseUnits = new Set();
+
     for (const ci of v2CourseItems) {
-      const ns = courseNs.get(ci.course_id);
-      if (!ns) continue;
+      const cInfo = courseInfo.get(ci.course_id);
+      if (!cInfo) continue;
+      const { namespaceId: ns, teacherId } = cInfo;
       const itemType = ci.kind === 'section' || ci.kind === 'lecture' || ci.kind === 'unit' ? ci.kind : 'unit';
+      let refId = ci.ref_id ?? '';
+      if (itemType === 'unit' && refId) {
+        refId = unitMeta.get(`${teacherId}\0${refId}`)?.v3UnitId ?? refId;
+        existingCourseUnits.add(`${ci.course_id}\0${refId}`);
+      }
+      const orderVal = ci.order ?? 0;
       insertCourseItem.run(
         ci.id,
         ci.course_id,
         ns,
         itemType,
-        ci.ref_id ?? '',
+        refId,
         ci.title ?? '',
-        ci.order ?? 0,
+        orderVal,
         ci.visible ? 1 : 0,
         ci.created_at || nowIso,
       );
+      maxOrderByCourse.set(ci.course_id, Math.max(maxOrderByCourse.get(ci.course_id) ?? -1, orderVal));
       if (!parentsByCourse.has(ci.course_id)) parentsByCourse.set(ci.course_id, {});
       parentsByCourse.get(ci.course_id)[ci.id] = ci.parent_id ?? null;
     }
-    for (const [cid, parentMap] of parentsByCourse.entries()) {
-      const ns = courseNs.get(cid);
-      if (ns) upsertPref.run(ns, cid, 'course_item_parents', JSON.stringify(parentMap), nowIso);
+
+    // Add hidden `visible = 0` support unit entries for lesson items in courses (matches ContentImportService.redirectLessonItems)
+    for (const ci of v2CourseItems) {
+      if (ci.kind !== 'lecture' || !ci.ref_id) continue;
+      const cInfo = courseInfo.get(ci.course_id);
+      if (!cInfo) continue;
+      const { namespaceId: ns, teacherId } = cInfo;
+      const lec = lectureByTeacherAndId.get(`${teacherId}\0${ci.ref_id}`);
+      if (!lec || lec.kind !== 'lesson') continue;
+      const linkedUnits = (unitsByLecture.get(`${teacherId}\0${lec.id}`) ?? []).filter((m) => !m.deletedAt && m.questionCount > 0);
+      for (const u of linkedUnits) {
+        const cuKey = `${ci.course_id}\0${u.v3UnitId}`;
+        if (existingCourseUnits.has(cuKey)) continue;
+        existingCourseUnits.add(cuKey);
+        const hiddenId = crypto.randomUUID();
+        const nextOrder = (maxOrderByCourse.get(ci.course_id) ?? -1) + 1;
+        maxOrderByCourse.set(ci.course_id, nextOrder);
+        insertCourseItem.run(hiddenId, ci.course_id, ns, 'unit', u.v3UnitId, u.title, nextOrder, 0, nowIso);
+        if (!parentsByCourse.has(ci.course_id)) parentsByCourse.set(ci.course_id, {});
+        parentsByCourse.get(ci.course_id)[hiddenId] = ci.parent_id ?? null;
+        lessonSupportCourseItemsAdded += 1;
+      }
     }
 
-    // 8. Assignments
+    for (const [cid, parentMap] of parentsByCourse.entries()) {
+      const cInfo = courseInfo.get(cid);
+      if (cInfo) upsertPref.run(cInfo.namespaceId, cid, 'course_item_parents', JSON.stringify(parentMap), nowIso);
+    }
+
+    // 8. Assignments (compile canonical blind + instant specs with question origins)
     const v2Assignments = v2.prepare('SELECT * FROM assignments ORDER BY created_at ASC').all();
     const v2AssignUnits = v2.prepare('SELECT * FROM assignment_units WHERE assignment_id = ? ORDER BY "order" ASC');
     const v2AssignStudents = v2.prepare('SELECT * FROM assignment_students WHERE assignment_id = ?');
@@ -448,34 +755,116 @@ async function main() {
     const insertAssignSpec = v3db.prepare(
       'INSERT OR IGNORE INTO host_assignment_specs (namespace_id, spec_id, assignment_id) VALUES (?, ?, ?)',
     );
+    const insertAssignOrigin = v3db.prepare(
+      `INSERT OR IGNORE INTO host_assignment_question_origins
+       (namespace_id, spec_id, spec_version, node_id, unit_id, unit_title, question_id, source_spec_id, source_spec_version, source_revision, public_digest)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
 
     for (const a of v2Assignments) {
       const ns = teacherNs.get(a.teacher_id);
       if (!ns) continue;
-      const primaryUnit = unitMeta.get(a.unit_id);
-      const specId = primaryUnit?.specId ?? `unit_${a.unit_id}`;
-      const specVersion = primaryUnit?.specVersion ?? '1.0.0';
-      insertAssign.run(a.id, ns, a.course_id ?? null, a.unit_id, specId, specVersion, a.title, a.due_at ?? null, a.deleted_at ?? null, a.created_at || nowIso);
+      const auRows = v2AssignUnits.all(a.id);
+      const resolvedUnits = [];
+      for (const au of auRows) {
+        const um = unitMeta.get(`${a.teacher_id}\0${au.unit_id}`);
+        if (um) resolvedUnits.push({ ...um, sortOrder: au.order ?? resolvedUnits.length });
+      }
+      if (resolvedUnits.length === 0 && a.unit_id) {
+        const um = unitMeta.get(`${a.teacher_id}\0${a.unit_id}`);
+        if (um) resolvedUnits.push({ ...um, sortOrder: 0 });
+      }
+
+      const teacherActor = {
+        namespaceId: ns,
+        principalId: a.teacher_id,
+        principalKind: 'human',
+        auditPurpose: 'v2-migration-assignment',
+        hostMeta: { role: 'teacher' },
+      };
+
+      const specVersion = '1.0.0';
+      let blindSpecId = `assignment_${a.id}_blind_1_0_0`;
+      let instantSpecId = `assignment_${a.id}_instant_1_0_0`;
+      const blindNodeByQid = new Map();
+      const instantNodeByQid = new Map();
+
+      if (resolvedUnits.length > 0) {
+        const blindPub = await publishAssignmentCompositeSpec(server, teacherActor, a.id, resolvedUnits, false, specVersion);
+        const instantPub = await publishAssignmentCompositeSpec(server, teacherActor, a.id, resolvedUnits, true, specVersion);
+        blindSpecId = blindPub.specId;
+        instantSpecId = instantPub.specId;
+
+        insertAssignSpec.run(ns, blindSpecId, a.id);
+        insertAssignSpec.run(ns, instantSpecId, a.id);
+        for (const pubRes of [blindPub, instantPub]) {
+          const mapTarget = pubRes === blindPub ? blindNodeByQid : instantNodeByQid;
+          for (const o of pubRes.origins) {
+            mapTarget.set(o.questionId, o.nodeId);
+            insertAssignOrigin.run(
+              ns,
+              pubRes.specId,
+              specVersion,
+              o.nodeId,
+              o.unit.v3UnitId,
+              o.unit.title,
+              o.questionId,
+              o.unit.specId,
+              o.unit.specVersion,
+              sha256Hex(o.unit.markdown),
+              o.publicDigest,
+            );
+          }
+        }
+      } else {
+        const fallbackUnit = a.unit_id ? unitMeta.get(`${a.teacher_id}\0${a.unit_id}`) : undefined;
+        blindSpecId = fallbackUnit?.specId ?? `unit_${sha256Hex(a.id).slice(0, 16)}`;
+        instantSpecId = blindSpecId;
+      }
+
+      const primaryUnitId = resolvedUnits[0]?.v3UnitId ?? (a.unit_id ? (unitMeta.get(`${a.teacher_id}\0${a.unit_id}`)?.v3UnitId ?? a.unit_id) : null);
+      const answerRelease = a.answer_release === 'after_due' ? 'after_due' : 'on_submit';
+
+      insertAssign.run(
+        a.id,
+        ns,
+        a.course_id ?? null,
+        primaryUnitId,
+        blindSpecId,
+        specVersion,
+        a.title,
+        a.due_at ?? null,
+        a.deleted_at ?? null,
+        a.created_at || nowIso,
+      );
       insertAssignPolicy.run(
         ns,
         a.id,
-        a.answer_release || 'after_submit',
+        answerRelease,
         a.allow_per_question_feedback ? 1 : 0,
         a.allow_redo ? 1 : 0,
       );
-      insertAssignSpec.run(ns, specId, a.id);
-      for (const au of v2AssignUnits.all(a.id)) {
-        const uRow = v3db.prepare('SELECT title, question_count, markdown FROM host_library_units WHERE namespace_id=? AND id=?').get(ns, au.unit_id);
-        if (uRow) {
-          insertAssignUnit.run(ns, a.id, au.unit_id, au.order ?? 0, uRow.title, uRow.question_count, uRow.markdown);
-        }
+      for (const u of resolvedUnits) {
+        const liveCountRow = v3db.prepare('SELECT question_count FROM host_library_units WHERE namespace_id=? AND id=?').get(ns, u.v3UnitId);
+        const qCount = liveCountRow?.question_count || lintDocument(u.markdown).parsed.units.reduce((acc, item) => acc + item.questions.length, 0);
+        insertAssignUnit.run(ns, a.id, u.v3UnitId, u.sortOrder, u.title, qCount, u.markdown);
       }
       for (const asRow of v2AssignStudents.all(a.id)) {
         insertAssignStudent.run(ns, a.id, asRow.student_id, asRow.added_at || a.created_at || nowIso, asRow.removed_at ?? null);
       }
+      assignmentMeta.set(a.id, {
+        namespaceId: ns,
+        teacherId: a.teacher_id,
+        v3UnitId: primaryUnitId,
+        blindSpecId,
+        instantSpecId,
+        specVersion,
+        blindNodeByQid,
+        instantNodeByQid,
+      });
     }
 
-    // 9. Historical Attempts & Responses -> Real Kernel Runs
+    // 9. Historical Attempts & Responses -> Real Kernel Runs with Auto + Manual Verdicts
     const v2Attempts = v2.prepare('SELECT * FROM attempts ORDER BY started_at ASC, id ASC').all();
     const getAttemptResponses = v2.prepare('SELECT * FROM responses WHERE attempt_id = ? ORDER BY rowid ASC');
     const insertLearningAttempt = v3db.prepare(
@@ -486,9 +875,17 @@ async function main() {
       `INSERT OR IGNORE INTO host_course_attempt_sources (namespace_id, run_id, course_id, unit_id, lecture_id)
        VALUES (?, ?, ?, ?, ?)`,
     );
+    const insertWrongSource = v3db.prepare(
+      `INSERT OR IGNORE INTO host_wrong_practice_sources
+       (namespace_id, spec_id, node_id, question_key, unit_id, unit_title, source_revision, public_digest)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
 
+    const usedAssignAttemptNos = new Map();
     let migratedRuns = 0;
+    let wrongSpecSeq = 0;
     let migratedAnsweredResponses = 0;
+    let migratedManualVerdicts = 0;
 
     for (const att of v2Attempts) {
       const stu = studentNs.get(att.student_id);
@@ -498,38 +895,170 @@ async function main() {
       }
       const { namespaceId: ns, teacherId } = stu;
       const responses = getAttemptResponses.all(att.id);
-      const uInfo = att.unit_id ? unitMeta.get(att.unit_id) : undefined;
+      const feedbackMode = att.feedback_mode === 'per_question' ? 'per_question' : 'after_attempt';
 
-      let specId = uInfo?.specId;
-      let specVersion = uInfo?.specVersion ?? '1.0.0';
+      const teacherActor = {
+        namespaceId: ns,
+        principalId: teacherId,
+        principalKind: 'human',
+        auditPurpose: 'v2-migration',
+        hostMeta: { role: 'teacher' },
+      };
 
-      // For wrong-practice or attempts without a compiled unit spec, publish a frozen historical spec from response snapshots
-      if (!specId || att.source_type === 'wrong') {
-        specId = `v2_attempt_${att.id.replace(/[^A-Za-z0-9_]/g, '_')}`;
-        specVersion = '1.0.0';
+      let specId = '';
+      let specVersion = '1.0.0';
+      let v3SourceType = 'course';
+      let resolvedCourseId = att.course_id ?? null;
+      let resolvedUnitId = null;
+      let precomputedNodeByQid = null;
+
+      if (att.source_type === 'assignment' && att.assignment_id && assignmentMeta.has(att.assignment_id)) {
+        v3SourceType = 'assignment';
+        const am = assignmentMeta.get(att.assignment_id);
+        specId = feedbackMode === 'per_question' ? am.instantSpecId : am.blindSpecId;
+        specVersion = am.specVersion;
+        resolvedUnitId = am.v3UnitId;
+        precomputedNodeByQid = feedbackMode === 'per_question' ? am.instantNodeByQid : am.blindNodeByQid;
+      } else if (att.source_type === 'wrong') {
+        v3SourceType = 'wrong';
+        wrongSpecSeq += 1;
+        specId = `v2_wrong_${att.id.replace(/[^A-Za-z0-9_]/g, '_')}`;
+        specVersion = `1.0.${wrongSpecSeq}`;
         const qBlocks = responses.map((r, idx) => {
           const snap = safeJsonParse(r.question_snapshot_json, null);
-          const stem = sanitizeFallbackStem(snap?.stemMd || snap?.stem_md || `历史题目 ${idx + 1}`);
-          return `::::question{id=${yamlScalar(r.question_id || `q${idx + 1}`)} type=response difficulty=1}\n${stem}\n::::\n`;
+          if (snap && typeof snap.sourceMd === 'string' && snap.sourceMd.trim()) {
+            return snap.sourceMd.trim();
+          }
+          const stem = sanitizeFallbackStem(snap?.stemMd || snap?.stem_md || `历史错题 ${idx + 1}`);
+          return `::::question{id=${yamlScalar(r.question_id || `q${idx + 1}`)} type=solve difficulty=1}\n${stem}\n::::`;
         });
-        const md = `---\nkind: practice\nunit: ${yamlScalar(`历史练习-${att.id.slice(0, 8)}`)}\n---\n\n${qBlocks.join('\n') || '::::question{id="q1" type=response difficulty=1}\n历史记录\n::::\n'}`;
-        const teacherActor = {
-          namespaceId: ns,
-          principalId: teacherId,
-          principalKind: 'human',
-          auditPurpose: 'v2-migration',
-          hostMeta: { role: 'teacher' },
-        };
-        const pub = await server.handle.app.compileAndPublish(teacherActor, {
+        const wrongMd = [
+          '---',
+          'kind: practice',
+          `unit: ${yamlScalar(`错题巩固-${att.id.slice(0, 8)}`)}`,
+          '---',
+          '',
+          ...(qBlocks.length > 0 ? qBlocks : ['::::question{id="q1" type=solve difficulty=1}\n历史错题记录\n::::']),
+        ].join('\n\n');
+        const wrongPreset = feedbackMode === 'per_question' ? 'instant_practice' : 'timed_exam';
+        let pub = await server.handle.app.compileAndPublish(teacherActor, {
           documentKind: 'ownclass.md-dsl',
           specId,
           specVersion,
-          presetId: 'instant_practice',
-          source: md,
+          presetId: wrongPreset,
+          source: wrongMd,
         });
         if (!pub.ok) {
-          warnings.push(`Attempt ${att.id} frozen spec publish failed: ${pub.error.message}`);
+          const fallbackWrongMd = [
+            '---',
+            'kind: practice',
+            `unit: ${yamlScalar(`错题巩固-${att.id.slice(0, 8)}`)}`,
+            '---',
+            '',
+            ...responses.map((r, idx) => {
+              const snap = safeJsonParse(r.question_snapshot_json, null);
+              return `::::question{id=${yamlScalar(r.question_id || `q${idx + 1}`)} type=solve difficulty=1}\n${sanitizeFallbackStem(snap?.stemMd)}\n::::`;
+            }),
+          ].join('\n\n');
+          pub = await server.handle.app.compileAndPublish(teacherActor, {
+            documentKind: 'ownclass.md-dsl',
+            specId,
+            specVersion,
+            presetId: wrongPreset,
+            source: fallbackWrongMd,
+          });
+        }
+        if (!pub.ok) {
+          warnings.push(`Wrong attempt ${att.id} spec publish failed: ${pub.error.message}`);
           continue;
+        }
+        // Populate host_wrong_practice_sources so wrong-book origin tracking resolves cleanly
+        const snap = server.handle.app.kernel.engine.exportPersistenceSnapshot();
+        const compiledSpec = snap.compiledSpecs.find((s) => s.namespaceId === ns && s.specId === specId && s.version === specVersion);
+        if (compiledSpec) {
+          for (const node of compiledSpec.nodes) {
+            const ref = node.slots.find((s) => s.itemRef)?.itemRef;
+            const item = ref && snap.contentItems.find((ci) => ci.namespaceId === ns && ci.itemId === ref.itemId && ci.version === ref.version);
+            if (!item?.kind.startsWith('ownclass.question.')) continue;
+            const qPub = questionPublicSchema.safeParse(item.publicPayload);
+            if (!qPub.success) continue;
+            const rMatch = responses.find((r) => r.question_id === qPub.data.id);
+            const rUnitMeta = rMatch?.unit_id ? unitMeta.get(`${teacherId}\0${rMatch.unit_id}`) : undefined;
+            const identity = rUnitMeta ? ['unit', rUnitMeta.v3UnitId, qPub.data.id] : ['spec', specId, node.nodeId];
+            const qKey = `source_${sha256Hex(JSON.stringify([ns, ...identity]))}`;
+            insertWrongSource.run(
+              ns,
+              specId,
+              node.nodeId,
+              qKey,
+              rUnitMeta?.v3UnitId ?? null,
+              rUnitMeta?.title ?? null,
+              `${specId}@${specVersion}:${item.itemId}@${item.version}`,
+              computeJcsDigest(item.publicPayload),
+            );
+          }
+        }
+      } else {
+        // 'course' or 'lesson' attempt
+        v3SourceType = 'course';
+        let uInfo = att.unit_id ? unitMeta.get(`${teacherId}\0${att.unit_id}`) : undefined;
+        if (!uInfo && att.lecture_id) {
+          const lecUnits = unitsByLecture.get(`${teacherId}\0${att.lecture_id}`) ?? [];
+          uInfo = lecUnits.find((m) => !m.deletedAt) ?? lecUnits[0];
+        }
+        if (uInfo && resolvedCourseId) {
+          resolvedUnitId = uInfo.v3UnitId;
+          specVersion = uInfo.specVersion;
+          if (feedbackMode === 'per_question') {
+            specId = uInfo.specId;
+          } else {
+            specId = `course_${sha256Hex(`${ns}:${resolvedCourseId}:${uInfo.v3UnitId}:${uInfo.specVersion}`)}`;
+            if (!publishedCourseSpecs.has(`${ns}\0${specId}`)) {
+              const pubCourse = await server.handle.app.compileAndPublish(teacherActor, {
+                documentKind: 'ownclass.md-dsl',
+                specId,
+                specVersion,
+                presetId: 'timed_exam',
+                source: uInfo.markdown,
+              });
+              if (pubCourse.ok) {
+                publishedCourseSpecs.add(`${ns}\0${specId}`);
+              } else {
+                specId = uInfo.specId;
+              }
+            }
+          }
+        } else if (uInfo) {
+          resolvedUnitId = uInfo.v3UnitId;
+          specId = uInfo.specId;
+          specVersion = uInfo.specVersion;
+        } else {
+          specId = `v2_attempt_${att.id.replace(/[^A-Za-z0-9_]/g, '_')}`;
+          const fallbackMd = [
+            '---',
+            'kind: practice',
+            `unit: ${yamlScalar(`历史练习-${att.id.slice(0, 8)}`)}`,
+            '---',
+            '',
+            ...(responses.length > 0
+              ? responses.map((r, idx) => {
+                  const snap = safeJsonParse(r.question_snapshot_json, null);
+                  return snap?.sourceMd?.trim()
+                    || `::::question{id=${yamlScalar(r.question_id || `q${idx + 1}`)} type=solve difficulty=1}\n${sanitizeFallbackStem(snap?.stemMd)}\n::::`;
+                })
+              : ['::::question{id="q1" type=solve difficulty=1}\n历史记录\n::::']),
+          ].join('\n\n');
+          const pub = await server.handle.app.compileAndPublish(teacherActor, {
+            documentKind: 'ownclass.md-dsl',
+            specId,
+            specVersion,
+            presetId: feedbackMode === 'per_question' ? 'instant_practice' : 'timed_exam',
+            source: fallbackMd,
+          });
+          if (!pub.ok) {
+            warnings.push(`Attempt ${att.id} fallback spec publish failed: ${pub.error.message}`);
+            continue;
+          }
         }
       }
 
@@ -541,116 +1070,173 @@ async function main() {
         auditPurpose: 'v2-migration',
         hostMeta: { role: 'student' },
       };
+      currentSimIso = att.started_at || nowIso;
       const started = await server.handle.app.kernel.startRun({
         actor: studentActor,
         operationId: `mig_start_${att.id.replace(/[^A-Za-z0-9_]/g, '_')}`,
         spec: { kind: 'registered', specId, specVersion },
-        hostAnchor: { containerType: att.source_type === 'assignment' || att.source_type === 'wrong' ? att.source_type : 'course', containerId: att.course_id || att.assignment_id || att.id },
+        hostAnchor: {
+          containerType: v3SourceType,
+          containerId: v3SourceType === 'assignment' ? (att.assignment_id || att.id) : (resolvedCourseId || att.id),
+        },
       });
       if (!started.ok) {
         warnings.push(`Attempt ${att.id} startRun failed: ${started.error.message}`);
         continue;
       }
 
-      const runId = started.value.run?.runId ?? started.value.anchor?.runId ?? started.value.runId ?? started.value.view?.runId;
+      const runId = started.value.run.runId;
       attemptToRun.set(att.id, runId);
       migratedRuns += 1;
 
       const boot = await server.handle.app.kernel.engine.getAuthorizedRunBootstrap(studentActor, runId);
-      const specNodes = boot.ok
-        ? (boot.value.spec?.nodes ?? boot.value.view?.nodes ?? [])
-        : [];
-      if (!boot.ok && warnings.length < 15) {
-        warnings.push(`Bootstrap ${att.id} (${runId}) failed: ${boot.error?.code} ${boot.error?.message}`);
-      }
-      const nodeByQid = new Map();
+      const specNodes = boot.ok ? (boot.value.spec?.nodes ?? []) : [];
+      const publicItems = boot.ok ? (boot.value.publicItems ?? []) : [];
+      const nodeByQid = new Map(precomputedNodeByQid ?? []);
       for (const n of specNodes) {
         nodeByQid.set(n.nodeId, n.nodeId);
-        const rawQid = n.metadata?.['questionId'];
-        if (typeof rawQid === 'string') nodeByQid.set(rawQid, n.nodeId);
-      }
-
-      // Replay answered responses into Kernel
-      for (let idx = 0; idx < responses.length; idx++) {
-        const r = responses[idx];
-        if (!r.answered && r.answer_json === null) continue;
-        const targetNodeId = nodeByQid.get(r.question_id) ?? specNodes[idx]?.nodeId;
-        if (!targetNodeId) continue;
-        const parsedAns = safeJsonParse(r.answer_json, null);
-        const scalarValue = typeof parsedAns === 'string' || typeof parsedAns === 'number' || typeof parsedAns === 'boolean'
-          ? String(parsedAns)
-          : parsedAns && typeof parsedAns === 'object' && 'value' in parsedAns
-            ? String(parsedAns.value ?? '')
-            : JSON.stringify(parsedAns ?? '');
-        const targetNode = specNodes.find(n => n.nodeId === targetNodeId);
-        const firstSlot = targetNode?.slots?.[0];
-        const slotId = firstSlot?.slotId ?? 'response';
-        const deliver = await server.handle.app.kernel.executeCommand(studentActor, {
-          kind: 'submit_delivery',
-          runId,
-          nodeId: targetNodeId,
-          operationId: `mig_resp_${sha256Hex(r.id).slice(0, 16)}`,
-          attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
-          entries: [{ slotId, payload: { kind: 'scalar', value: scalarValue } }],
-        });
-        if (deliver.ok) {
-          migratedAnsweredResponses += 1;
-        } else if (warnings.length < 15) {
-          warnings.push(`Response ${r.id} replay failed: ${deliver.error?.code} ${deliver.error?.message}`);
+        const ref = n.slots.find((s) => s.itemRef)?.itemRef;
+        const item = ref && publicItems.find((it) => it.itemId === ref.itemId && it.version === ref.version);
+        const rawQid = item?.publicPayload?.['id'];
+        if (typeof rawQid === 'string') {
+          nodeByQid.set(rawQid, n.nodeId);
+          nodeByQid.set(toKernelSafeId(rawQid, 'q'), n.nodeId);
         }
       }
 
-      if (started.value.run) {
-        server.authorityStore.recordRunOriginErasureSeq({ ...started.value.run, nowMs: Date.now() });
+      const isSubmitted = att.status === 'submitted' || att.status === 'graded' || att.submitted_at !== null;
+      const effectiveSubmittedAt = isSubmitted
+        ? (att.submitted_at || att.frozen_at || att.last_activity_at || att.started_at || nowIso)
+        : null;
+      const deliveredNodeIds = new Set();
+
+      // Replay answered responses via submitAndAutoGrade (+ manual verdict if v2 had non-auto teacher/final mark)
+      for (let idx = 0; idx < responses.length; idx++) {
+        const r = responses[idx];
+        if (!r.answered && r.answer_json === null) continue;
+        const targetNodeId =
+          nodeByQid.get(r.question_id)
+          ?? nodeByQid.get(toKernelSafeId(r.question_id, 'q'))
+          ?? specNodes[idx]?.nodeId;
+        if (!targetNodeId || deliveredNodeIds.has(targetNodeId)) continue;
+
+        const scalarVal = encodeReplayScalar(r.answer_json);
+        if (scalarVal === null && !r.answered) continue;
+
+        currentSimIso = r.submitted_at || effectiveSubmittedAt || att.last_activity_at || att.started_at || nowIso;
+        const targetNode = specNodes.find((n) => n.nodeId === targetNodeId);
+        const slotId = targetNode?.slots?.[0]?.slotId ?? 'response';
+        const deliver = await server.handle.app.submitAndAutoGrade(studentActor, {
+          kind: 'submit_delivery',
+          runId,
+          nodeId: targetNodeId,
+          operationId: `mig_resp_${sha256Hex(r.id).slice(0, 20)}`,
+          attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+          entries: [{ slotId, payload: { kind: 'scalar', value: scalarVal ?? '' } }],
+        });
+        if (deliver.ok) {
+          deliveredNodeIds.add(targetNodeId);
+          migratedAnsweredResponses += 1;
+          if (r.teacher_mark !== null || (r.auto_correct === null && r.final_correct !== null)) {
+            const isCorrect = r.final_correct === 1 || r.teacher_mark === 'correct';
+            const verdictRes = await server.handle.app.kernel.executeCommand(teacherActor, {
+              kind: 'record_verdict',
+              action: 'assert',
+              operationId: `mig_verd_${sha256Hex(r.id).slice(0, 20)}`,
+              runId,
+              target: { scope: 'slot', deliveryId: deliver.value.fact.factId, slotId, unitId: 'teacher_rubric' },
+              lane: 'manual',
+              expectedRevision: 'append_only',
+              outcome: isCorrect ? 'correct' : 'incorrect',
+              score: isCorrect ? 1 : 0,
+              ...(r.teacher_comment ? { rationale: r.teacher_comment } : {}),
+            });
+            if (verdictRes.ok) migratedManualVerdicts += 1;
+          }
+        } else if (warnings.length < 25) {
+          warnings.push(`Response ${r.id} (${r.question_id}) replay failed: ${deliver.error?.code} ${deliver.error?.message}`);
+        }
       }
-      if (att.status === 'submitted' || att.status === 'graded') {
+
+      // Seal unanswered required nodes on submitted/graded historical runs with `explicit_blank` so runCompleted=true & LearningPack exports cleanly
+      if (isSubmitted) {
+        currentSimIso = effectiveSubmittedAt || nowIso;
+        for (const n of specNodes) {
+          if (deliveredNodeIds.has(n.nodeId)) continue;
+          if (n.completionRole !== 'required' && n.completionRole !== 'conditional_required') continue;
+          const slotId = n.slots?.[0]?.slotId ?? 'response';
+          const blankRes = await server.handle.app.submitAndAutoGrade(studentActor, {
+            kind: 'submit_delivery',
+            runId,
+            nodeId: n.nodeId,
+            operationId: `mig_blk_${sha256Hex(`${att.id}:${n.nodeId}`).slice(0, 20)}`,
+            attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+            entries: [{ slotId, payload: { kind: 'explicit_blank' } }],
+          });
+          if (blankRes.ok) deliveredNodeIds.add(n.nodeId);
+        }
+      }
+
+      currentSimIso = nowIso;
+      server.authorityStore.recordRunOriginErasureSeq({ ...started.value.run, nowMs: Date.now() });
+      if (isSubmitted) {
         const policyActor = {
           namespaceId: ns,
-          principalId: 'host.assignment-policy',
+          principalId: v3SourceType === 'assignment' ? 'host.assignment-policy' : 'host.course-policy',
           principalKind: 'system',
           auditPurpose: 'v2-migration-release',
           hostMeta: { role: 'assignment-policy' },
         };
-        await server.handle.app.kernel.executeCommand(policyActor, {
-          kind: 'update_runtime_override',
-          runId,
-          operationId: `mig_rel_${sha256Hex(att.id).slice(0, 16)}`,
-          expectedPolicyRevision: 0,
-          patch: { reviewReleased: true },
-        });
+        const curBoot = await server.handle.app.kernel.engine.getAuthorizedRunBootstrap(policyActor, runId);
+        if (curBoot.ok && curBoot.value.view.summary === undefined) {
+          await server.handle.app.kernel.executeCommand(policyActor, {
+            kind: 'update_runtime_override',
+            runId,
+            operationId: `mig_rel_${sha256Hex(att.id).slice(0, 20)}`,
+            expectedPolicyRevision: curBoot.value.view.policyRevision,
+            patch: { reviewReleased: true },
+          });
+        }
+      }
+
+      let attemptNo = att.attempt_no ?? 1;
+      if (v3SourceType === 'assignment' && att.assignment_id) {
+        const aKey = `${ns}\0${att.student_id}\0${att.assignment_id}`;
+        const usedSet = usedAssignAttemptNos.get(aKey) ?? new Set();
+        while (usedSet.has(attemptNo)) attemptNo += 1;
+        usedSet.add(attemptNo);
+        usedAssignAttemptNos.set(aKey, usedSet);
       }
 
       insertLearningAttempt.run(
         ns,
         runId,
         att.student_id,
-        att.source_type === 'assignment' || att.source_type === 'wrong' ? att.source_type : 'course',
-        att.assignment_id ?? null,
-        att.course_id ?? null,
-        att.unit_id ?? null,
+        v3SourceType,
+        v3SourceType === 'assignment' ? (att.assignment_id ?? null) : null,
+        resolvedCourseId,
+        v3SourceType === 'wrong' ? null : resolvedUnitId,
         att.started_at || nowIso,
-        att.submitted_at ?? null,
-        att.attempt_no ?? 1,
-        att.feedback_mode === 'per_question' ? 'per_question' : 'after_attempt',
+        isSubmitted ? (att.submitted_at || att.frozen_at || att.last_activity_at || att.started_at || nowIso) : null,
+        attemptNo,
+        feedbackMode,
       );
-      if (att.course_id || att.lecture_id) {
-        insertCourseAttemptSrc.run(ns, runId, att.course_id ?? '', att.unit_id ?? '', att.lecture_id ?? null);
+
+      // CRITICAL: host_course_attempt_sources is strictly for `lesson` attempts (both course_id & lecture_id required; pure course unit attempts MUST NOT have a row here)
+      if (att.lecture_id && resolvedCourseId && resolvedUnitId) {
+        insertCourseAttemptSrc.run(ns, runId, resolvedCourseId, resolvedUnitId, att.lecture_id);
       }
     }
 
-    // 10. Memos (including media descriptors & durability sequence tables in both kernel & authority DBs)
+    // Flush all Kernel ContentItems, CompiledSpecs, Runs, Attempts, Facts & Verdicts atomically in a single SQLite transaction
+    deferKernelPersist = false;
+    realPersist(server.handle.app.kernel.engine, server.handle.app.kernel.subsystems);
+
+    // 10. Memos & Memo Shares (including media descriptors, runId anchor remapping & durability sequences)
     const v2Memos = v2.prepare('SELECT * FROM memos WHERE deleted_at IS NULL ORDER BY student_id ASC, seq ASC').all();
     const insertMemo = v3db.prepare(
       `INSERT INTO host_memos (memo_id, namespace_id, owner_principal_id, run_id, node_id, content, tags_json, created_at, memo_seq, origin_erasure_seq, recorded_at_utc)
        VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, ?)`,
-    );
-    const insertAuthClientKey = authorityDb.prepare(
-      `INSERT OR REPLACE INTO host_memo_client_keys (client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state)
-       VALUES (?, ?, ?, ?, 0, 'active')`,
-    );
-    const upsertAuthSeq = authorityDb.prepare(
-      `INSERT INTO host_memo_owner_sequences (owner_key_hash, last_seq) VALUES (?, ?)
-       ON CONFLICT(owner_key_hash) DO UPDATE SET last_seq = MAX(host_memo_owner_sequences.last_seq, excluded.last_seq)`,
     );
 
     let migratedMemos = 0;
@@ -662,7 +1248,12 @@ async function main() {
       const ownerKeyHash = hostMemoOwnerKeyHash(ns, m.student_id);
       const createdAt = m.created_at || nowIso;
       const recordedAt = m.recorded_at || createdAt;
-      const anchor = safeJsonParse(m.anchor_json, { kind: 'none' });
+      const rawAnchor = safeJsonParse(m.anchor_json, { kind: 'none' });
+      const mappedRunId = m.anchor_attempt_id ? (attemptToRun.get(m.anchor_attempt_id) ?? null) : null;
+      const anchor =
+        rawAnchor && typeof rawAnchor === 'object' && rawAnchor.kind === 'question' && rawAnchor.attemptId && attemptToRun.has(rawAnchor.attemptId)
+          ? { ...rawAnchor, attemptId: runIdToUuid(attemptToRun.get(rawAnchor.attemptId)) }
+          : rawAnchor;
       const context = safeJsonParse(m.context_json, null);
       const tags = safeJsonParse(m.tags_json, []);
       const metadata = {
@@ -688,7 +1279,6 @@ async function main() {
             }
           : {}),
       };
-      const mappedRunId = m.anchor_attempt_id ? (attemptToRun.get(m.anchor_attempt_id) ?? null) : null;
       insertMemo.run(
         m.id,
         ns,
@@ -708,13 +1298,34 @@ async function main() {
         memoSeq: m.seq,
         originErasureSeq: 0,
       });
-      recordActiveHostMemoClientKey(authorityDb, { clientId, ownerKeyHash, memoId: m.id, memoSeq: m.seq, originErasureSeq: 0 });
+      recordActiveHostMemoClientKey(authorityDb, {
+        clientId,
+        ownerKeyHash,
+        memoId: m.id,
+        memoSeq: m.seq,
+        originErasureSeq: 0,
+      });
       recordHostMemoOwnerSequenceAtLeast(authorityDb, ownerKeyHash, m.seq);
       migratedMemos += 1;
     }
 
-    // 11. Copy all blobs verbatim with SHA-256 verification
-    const blobStats = copyBlobsVerified(path.join(source, 'blobs'), path.join(target, 'blobs'));
+    let migratedMemoShares = 0;
+    if (hasTable(v2, 'memo_shares')) {
+      const insertMemoShare = v3db.prepare(
+        `INSERT OR IGNORE INTO host_memo_shares (namespace_id, owner_principal_id, memo_id, teacher_id, shared_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      for (const ms of v2.prepare('SELECT * FROM memo_shares').all()) {
+        const stu = studentNs.get(ms.student_id);
+        if (!stu) continue;
+        insertMemoShare.run(stu.namespaceId, ms.student_id, ms.memo_id, ms.teacher_id, ms.created_at || nowIso);
+        migratedMemoShares += 1;
+      }
+    }
+
+    // 11. Copy all blobs/ and shared/ verbatim with SHA-256 verification
+    const blobStats = copyTreeVerified(path.join(source, 'blobs'), path.join(target, 'blobs'));
+    const sharedStats = copyTreeVerified(path.join(source, 'shared'), path.join(target, 'shared'));
 
     // 12. Post-migration reconciliation
     const count = (db, sql) => db.prepare(sql).get().c;
@@ -726,14 +1337,16 @@ async function main() {
       { entity: 'course_members', source: count(v2, 'SELECT COUNT(*) AS c FROM course_students'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_course_members') },
       { entity: 'lectures', source: count(v2, 'SELECT COUNT(*) AS c FROM lectures'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_library_lectures') },
       { entity: 'units', source: count(v2, 'SELECT COUNT(*) AS c FROM units'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_library_units') },
-      { entity: 'course_items', source: count(v2, 'SELECT COUNT(*) AS c FROM course_items'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_course_items') },
+      { entity: 'course_items (+lesson_unit_refs)', source: count(v2, 'SELECT COUNT(*) AS c FROM course_items') + lessonSupportCourseItemsAdded, target: count(v3db, 'SELECT COUNT(*) AS c FROM host_course_items') },
       { entity: 'assignments', source: count(v2, 'SELECT COUNT(*) AS c FROM assignments'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_assignments') },
       { entity: 'attempts -> runs', source: count(v2, 'SELECT COUNT(*) AS c FROM attempts'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_learning_attempts') },
       { entity: 'active_memos', source: count(v2, 'SELECT COUNT(*) AS c FROM memos WHERE deleted_at IS NULL'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_memos') },
+      { entity: 'memo_shares', source: hasTable(v2, 'memo_shares') ? count(v2, 'SELECT COUNT(*) AS c FROM memo_shares') : 0, target: count(v3db, 'SELECT COUNT(*) AS c FROM host_memo_shares') },
       { entity: 'blobs_sha256_verified', source: blobStats.fileCount, target: blobStats.verified },
-    ].map(row => ({ ...row, match: row.source === row.target }));
+      { entity: 'shared_files_sha256_verified', source: sharedStats.fileCount, target: sharedStats.verified },
+    ].map((row) => ({ ...row, match: row.source === row.target }));
 
-    const allMatched = checks.every(c => c.match) && blobStats.mismatches.length === 0;
+    const allMatched = checks.every((c) => c.match) && blobStats.mismatches.length === 0 && sharedStats.mismatches.length === 0;
     const integrity = v3db.pragma('integrity_check');
     const report = {
       migratedAt: nowIso,
@@ -742,10 +1355,14 @@ async function main() {
       status: allMatched ? 'VERIFIED_PASS' : 'MISMATCH_FOUND',
       sqliteIntegrityCheck: integrity,
       publishedUnitSpecs,
+      lessonSupportCourseItemsAdded,
       migratedRuns,
       migratedAnsweredResponses,
+      migratedManualVerdicts,
       migratedMemos,
+      migratedMemoShares,
       blobStats,
+      sharedStats,
       checks,
       warnings,
     };
@@ -756,6 +1373,7 @@ async function main() {
   } finally {
     server.close();
     v2.close();
+    fs.rmSync(snapDir, { recursive: true, force: true });
   }
 }
 

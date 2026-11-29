@@ -56,6 +56,7 @@ export class OwnClassKernelApp {
   private readonly clock: Clock;
   private readonly sessionStore: SessionStore | undefined;
   private readonly allowInsecureDevHeaderAuth: boolean;
+  private readonly itemCache = new Map<string, import('@learning-kernel/core').ContentItem>();
 
   constructor(options: OwnClassKernelAppOptions) {
     this.clock = options.clock ?? {
@@ -101,6 +102,20 @@ export class OwnClassKernelApp {
     });
   }
 
+  private itemCacheKey(ns: string, itemId: string, version: string): string {
+    return `${ns}|${itemId}@${version}`;
+  }
+
+  private getCachedContentItem(ns: string, itemId: string, version: string) {
+    const key = this.itemCacheKey(ns, itemId, version);
+    const hit = this.itemCache.get(key);
+    if (hit) return hit;
+    for (const ci of this.kernel.engine.exportPersistenceSnapshot().contentItems) {
+      this.itemCache.set(this.itemCacheKey(ci.namespaceId, ci.itemId, ci.version), ci);
+    }
+    return this.itemCache.get(key);
+  }
+
   private findEvaluatorDriver(driverId: string): EvaluatorDriver | undefined {
     for (const d of this.evaluatorDrivers.values()) {
       if (d.driverId === driverId) return d;
@@ -136,14 +151,18 @@ export class OwnClassKernelApp {
     });
     if (!compiled.ok) return compiled;
 
-    const existingItems = this.kernel.engine.exportPersistenceSnapshot().contentItems;
     for (const item of compiled.value.items) {
-      const exists = existingItems.some(
-        (ci) => ci.namespaceId === item.namespaceId && ci.itemId === item.itemId && ci.version === item.version
-      );
-      if (exists) continue;
-      const r = await this.kernel.putContentItem(actor, item);
-      if (!r.ok) return r;
+      const key = this.itemCacheKey(item.namespaceId, item.itemId, item.version);
+      if (this.itemCache.has(key)) continue;
+      const r = await this.kernel.engine.putContentItem(actor, item);
+      if (!r.ok) {
+        if (r.error.message.includes('already exists')) {
+          this.getCachedContentItem(item.namespaceId, item.itemId, item.version);
+          continue;
+        }
+        return r;
+      }
+      this.itemCache.set(key, item);
     }
     const reg = await this.kernel.registerSpec(actor, compiled.value.spec);
     if (!reg.ok) return reg;
@@ -182,64 +201,79 @@ export class OwnClassKernelApp {
     actor: ActorContext,
     command: Extract<KernelCommand, { readonly kind: 'submit_delivery' }>
   ) {
-    const res = await this.kernel.executeCommand(actor, command);
-    if (!res.ok || res.value.fact.kind !== 'delivery') return res;
+    let preEngine: ReturnType<PersistentSqliteKernel['engine']['exportPersistenceSnapshot']> | undefined;
+    let preSubsystems: ReturnType<PersistentSqliteKernel['subsystems']['exportPersistenceSnapshot']> | undefined;
+    this.kernel.engine._setDeferOutboxWakeup(true);
+    try {
+      const res = await this.kernel.engine.executeCommand(actor, command);
+      if (!res.ok || res.value.fact.kind !== 'delivery') return res;
 
-    const delivery = res.value.fact;
-    const snap = this.kernel.engine.exportPersistenceSnapshot();
-    const runRec = snap.runs.find((r) => r.anchor.runId === command.runId);
-    if (!runRec) return res;
-    const spec = snap.compiledSpecs.find(
-      (s) => s.namespaceId === runRec.anchor.namespaceId && s.specId === runRec.anchor.specId && s.version === runRec.anchor.specVersion
-    );
-    const node = spec?.nodes.find((n) => n.nodeId === command.nodeId);
-    if (!spec || !node) return res;
+      const delivery = res.value.fact;
+      const anchor = this.kernel.engine.getRunAnchor(command.runId);
+      const boot = anchor ? await this.kernel.engine.getAuthorizedRunBootstrap(actor, command.runId) : null;
+      const spec = boot?.ok ? boot.value.spec : undefined;
+      const node = spec?.nodes.find((n) => n.nodeId === command.nodeId);
 
-    for (const slot of node.slots) {
-      if (!slot.evaluatorDriverId || !slot.itemRef) continue;
-      const driver = this.findEvaluatorDriver(slot.evaluatorDriverId);
-      if (!driver) continue;
+      if (anchor && spec && node) {
+        for (const slot of node.slots) {
+          if (!slot.evaluatorDriverId || !slot.itemRef) continue;
+          const driver = this.findEvaluatorDriver(slot.evaluatorDriverId);
+          if (!driver) continue;
 
-      const item = snap.contentItems.find(
-        (ci) =>
-          ci.namespaceId === runRec.anchor.namespaceId &&
-          ci.itemId === slot.itemRef!.itemId &&
-          ci.version === slot.itemRef!.version
-      );
-      const job = this.kernel.enqueueEvalJob({
-        runId: command.runId,
-        nodeId: command.nodeId,
-        attemptId: delivery.attemptId,
-        triggerDeliveryId: delivery.factId,
-        deliveryWatermarkRunSeq: delivery.runSeq,
-        producesLane: driver.producesLane,
-        driverId: driver.driverId,
-        driverVersion: driver.version,
-      });
-      const lease = this.kernel.leaseJob(job.jobId);
-      if (!lease) continue;
-      const drafts = await driver.evaluate({
-        schemaVersion: 1,
-        jobId: job.jobId,
-        executionId: lease.executionId,
-        runId: command.runId,
-        nodeId: command.nodeId,
-        attemptId: delivery.attemptId,
-        triggerDeliveryId: delivery.factId,
-        deliveryWatermarkRunSeq: delivery.runSeq,
-        deliveryChainBySlot: { [slot.slotId]: [delivery] } as Record<SlotId, readonly [typeof delivery]>,
-        restrictedAssetsBySlot: { [slot.slotId]: item?.restrictedAssets ?? {} } as Record<SlotId, Readonly<Record<string, unknown>>>,
-        restrictedAssetsByMaterial: {},
-        ruleVersion: driver.version,
-      });
-      if (drafts.ok) {
-        await this.kernel.commitJobResult(job.jobId, lease.executionId, drafts.value);
+          const item = this.getCachedContentItem(
+            anchor.namespaceId,
+            slot.itemRef.itemId,
+            slot.itemRef.version
+          );
+          const job = this.kernel.subsystems.enqueueEvalJob({
+            runId: command.runId,
+            nodeId: command.nodeId,
+            attemptId: delivery.attemptId,
+            triggerDeliveryId: delivery.factId,
+            deliveryWatermarkRunSeq: delivery.runSeq,
+            producesLane: driver.producesLane,
+            driverId: driver.driverId,
+            driverVersion: driver.version,
+          });
+          const lease = this.kernel.subsystems.leaseJob(job.jobId);
+          if (!lease) continue;
+          const drafts = await driver.evaluate({
+            schemaVersion: 1,
+            jobId: job.jobId,
+            executionId: lease.executionId,
+            runId: command.runId,
+            nodeId: command.nodeId,
+            attemptId: delivery.attemptId,
+            triggerDeliveryId: delivery.factId,
+            deliveryWatermarkRunSeq: delivery.runSeq,
+            deliveryChainBySlot: { [slot.slotId]: [delivery] } as Record<SlotId, readonly [typeof delivery]>,
+            restrictedAssetsBySlot: { [slot.slotId]: item?.restrictedAssets ?? {} } as Record<SlotId, Readonly<Record<string, unknown>>>,
+            restrictedAssetsByMaterial: {},
+            ruleVersion: driver.version,
+          });
+          if (drafts.ok) {
+            await this.kernel.subsystems.commitJobResult(job.jobId, lease.executionId, drafts.value);
+          }
+        }
       }
-    }
 
-    const latestView = await this.kernel.engine.getView(actor, command.runId);
-    if (!latestView.ok) return res;
-    return { ok: true as const, value: { fact: delivery, view: latestView.value } };
+      preEngine = this.kernel.engine.exportPersistenceSnapshot();
+      preSubsystems = this.kernel.subsystems.exportPersistenceSnapshot();
+      this.kernel.store.persist(this.kernel.engine, this.kernel.subsystems);
+      this.kernel.engine._flushPendingOutboxWakeups();
+
+      const latestView = await this.kernel.engine.getView(actor, command.runId);
+      if (!latestView.ok) return res;
+      return { ok: true as const, value: { fact: delivery, view: latestView.value } };
+    } catch (err) {
+      if (preEngine && preSubsystems) {
+        this.kernel.engine.hydrateFromPersistenceSnapshot(preEngine);
+        this.kernel.subsystems.hydrateFromPersistenceSnapshot(preSubsystems);
+      }
+      throw err;
+    } finally {
+      this.kernel.engine._setDeferOutboxWakeup(false);
+    }
   }
 
   private resolveHttpActor(req: http.IncomingMessage): ActorContext | null {

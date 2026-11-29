@@ -993,6 +993,8 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     return settings;
   };
 
+  const adminShared = new SharedContentService(getDb, clock, deps.sharedDir);
+
   app.get('/api/admin/overview', (c) => {
     const auth = requireAdmin(c);
     if (!auth) return c.json({ ok: false, error: 'ADMIN_ONLY', message: '需要系统管理员权限。' }, 403);
@@ -1010,7 +1012,7 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
         activeTeacherCount: Math.max(0, teacherCount - disabledCount),
         studentCount,
         attemptCount: snap.runs.length,
-        sharedFileCount: 0,
+        sharedFileCount: adminShared.list(auth.principalId, true).files.length,
         registrationOpen: settings.allowRegistration,
       },
     });
@@ -1053,7 +1055,7 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     });
   });
 
-  mountAdminSharedRoutes({ app, shared: new SharedContentService(getDb, clock, deps.sharedDir), resolveAdmin: requireAdmin });
+  mountAdminSharedRoutes({ app, shared: adminShared, resolveAdmin: requireAdmin });
 
   app.post('/api/admin/teachers', async (c) => {
     const auth = requireAdmin(c);

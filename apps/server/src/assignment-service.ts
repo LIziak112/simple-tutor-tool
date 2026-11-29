@@ -178,8 +178,8 @@ export class AssignmentService {
       }
     }
     for (const item of items) {
-      const put = await this.handle.app.kernel.putContentItem(actor, item);
-      if (!put.ok) return fail(put.error.code, put.error.message);
+      const put = await this.handle.app.kernel.engine.putContentItem(actor, item);
+      if (!put.ok && !put.error.message.includes('already exists')) return fail(put.error.code, put.error.message);
     }
     const registered = await this.handle.app.kernel.registerSpec(actor, {
       schemaVersion: 1, namespaceId: actor.namespaceId, specId, version: specVersion.parse(revision), ephemeral: false, nodes,
