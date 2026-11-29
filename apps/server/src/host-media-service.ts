@@ -1,0 +1,291 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Context, Hono } from 'hono';
+import type { ActorContext, Clock } from '@learning-kernel/core';
+import { resolveActorFromCookies } from '@ownclass/plugins';
+import { mediaUploadResultSchema, type MediaUploadResult } from '@tutor/contract';
+import type { SqliteSessionStore } from './sqlite-session-store.js';
+
+export const MEDIA_MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const MULTIPART_BODY_LIMIT = MEDIA_MAX_UPLOAD_BYTES + 64 * 1024;
+const MEDIA_FILENAME_RE = /^[0-9a-f]{64}\.(png|jpe?g|webp|gif)$/;
+
+type ImageExt = 'png' | 'jpg' | 'webp' | 'gif';
+const CONTENT_TYPES: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+};
+
+export class HostMediaError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status: 400 | 401 | 403 | 404 | 413 | 415 | 500 = 400,
+  ) {
+    super(message);
+  }
+}
+
+function errno(error: unknown): unknown {
+  return typeof error === 'object' && error !== null ? Reflect.get(error, 'code') : undefined;
+}
+
+function sha256(bytes: Uint8Array): string {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+function detectImageExt(bytes: Buffer): ImageExt {
+  const ascii = (start: number, end: number) => bytes.toString('latin1', start, end);
+  if (
+    bytes.length >= 45 &&
+    bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) &&
+    bytes.readUInt32BE(8) === 13 &&
+    ascii(12, 16) === 'IHDR' &&
+    bytes.readUInt32BE(16) > 0 &&
+    bytes.readUInt32BE(20) > 0 &&
+    ascii(bytes.length - 8, bytes.length - 4) === 'IEND'
+  ) {
+    return 'png';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff &&
+    bytes[bytes.length - 2] === 0xff &&
+    bytes[bytes.length - 1] === 0xd9
+  ) {
+    return 'jpg';
+  }
+  if (
+    bytes.length >= 14 &&
+    ['GIF87a', 'GIF89a'].includes(ascii(0, 6)) &&
+    bytes.readUInt16LE(6) > 0 &&
+    bytes.readUInt16LE(8) > 0 &&
+    bytes[bytes.length - 1] === 0x3b
+  ) {
+    return 'gif';
+  }
+  if (
+    bytes.length >= 20 &&
+    ascii(0, 4) === 'RIFF' &&
+    bytes.readUInt32LE(4) + 8 === bytes.length &&
+    ascii(8, 12) === 'WEBP' &&
+    ['VP8 ', 'VP8L', 'VP8X'].includes(ascii(12, 16))
+  ) {
+    return 'webp';
+  }
+  throw new HostMediaError('UNSUPPORTED_MEDIA_TYPE', '仅支持真实 PNG、JPEG、WebP 或 GIF 图片。', 415);
+}
+
+function verifiedMediaRoot(blobDir: string, create: boolean): string | null {
+  const root = path.resolve(blobDir, 'media');
+  let current = root;
+  while (true) {
+    try {
+      const stat = fs.lstatSync(current);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        throw new HostMediaError('MEDIA_STORAGE_ERROR', '媒体存储目录不可用。', 500);
+      }
+    } catch (error) {
+      if (errno(error) !== 'ENOENT') throw error;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  if (!fs.existsSync(root)) {
+    if (!create) return null;
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  }
+  return root;
+}
+
+export class HostMediaService {
+  constructor(private readonly blobDir: string) {
+    verifiedMediaRoot(blobDir, true);
+  }
+
+  upload(rawBytes: Uint8Array): MediaUploadResult {
+    const bytes = Buffer.from(rawBytes);
+    if (bytes.length === 0) {
+      throw new HostMediaError('VALIDATION_ERROR', '图片内容不能为空。', 400);
+    }
+    if (bytes.length > MEDIA_MAX_UPLOAD_BYTES) {
+      throw new HostMediaError('MEDIA_TOO_LARGE', '图片不能超过 10 MB。', 413);
+    }
+    const ext = detectImageExt(bytes);
+    const digest = sha256(bytes);
+    const filename = `${digest}.${ext}`;
+    const root = verifiedMediaRoot(this.blobDir, true);
+    if (root === null) {
+      throw new HostMediaError('MEDIA_STORAGE_ERROR', '媒体存储目录不可用。', 500);
+    }
+    const target = path.join(root, filename);
+    const temporary = path.join(root, `.upload-${crypto.randomUUID()}.tmp`);
+    try {
+      const fd = fs.openSync(temporary, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, bytes);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.linkSync(temporary, target);
+    } catch (error) {
+      if (errno(error) !== 'EEXIST') throw error;
+      const existing = this.read(filename);
+      if (!existing || sha256(existing.bytes) !== digest) {
+        throw new HostMediaError('MEDIA_STORAGE_ERROR', '媒体存储校验失败。', 500);
+      }
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
+    return mediaUploadResultSchema.parse({
+      src: `blobs/media/${filename}`,
+      bytes: bytes.length,
+    });
+  }
+
+  read(filename: string): { readonly bytes: Buffer; readonly contentType: string } | null {
+    const match = MEDIA_FILENAME_RE.exec(filename);
+    if (!match) return null;
+    const ext = match[1];
+    if (!ext) return null;
+    const contentType = CONTENT_TYPES[ext];
+    if (!contentType) return null;
+    const root = verifiedMediaRoot(this.blobDir, false);
+    if (root === null) return null;
+    const target = path.join(root, filename);
+    let fd: number;
+    try {
+      const stat = fs.lstatSync(target);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0 || stat.size > MEDIA_MAX_UPLOAD_BYTES) return null;
+      fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    } catch (error) {
+      if (errno(error) === 'ENOENT' || errno(error) === 'ELOOP') return null;
+      throw error;
+    }
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size === 0 || stat.size > MEDIA_MAX_UPLOAD_BYTES) return null;
+      const bytes = fs.readFileSync(fd);
+      return { bytes, contentType };
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+}
+
+async function readBoundedMultipartFile(request: Request): Promise<Buffer> {
+  const declared = request.headers.get('content-length');
+  if (declared !== null && (!/^\d+$/.test(declared) || !Number.isSafeInteger(Number(declared)))) {
+    throw new HostMediaError('VALIDATION_ERROR', 'Content-Length 无效。', 400);
+  }
+  if (declared !== null && Number(declared) > MULTIPART_BODY_LIMIT) {
+    throw new HostMediaError('MEDIA_TOO_LARGE', '图片请求体超过大小上限。', 413);
+  }
+  if (!request.body) throw new HostMediaError('VALIDATION_ERROR', '缺少图片文件。', 400);
+  const reader = request.body.getReader();
+  let size = 0;
+  const parts: Buffer[] = [];
+  try {
+    while (true) {
+      const result = await reader.read();
+      if (result.done) break;
+      size += result.value.byteLength;
+      if (size > MULTIPART_BODY_LIMIT) {
+        throw new HostMediaError('MEDIA_TOO_LARGE', '图片请求体超过大小上限。', 413);
+      }
+      parts.push(Buffer.from(result.value));
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+  const bodyBytes = Buffer.concat(parts);
+  let form: FormData;
+  try {
+    form = await new Response(new Uint8Array(bodyBytes), {
+      headers: { 'Content-Type': request.headers.get('content-type') ?? '' },
+    }).formData();
+  } catch {
+    throw new HostMediaError('VALIDATION_ERROR', 'multipart 请求格式无效。', 400);
+  }
+  const files = form.getAll('file');
+  const file = files[0];
+  if (files.length !== 1 || file === undefined || typeof file === 'string' || file.size === 0) {
+    throw new HostMediaError('VALIDATION_ERROR', '必须上传且只能上传一个非空图片文件。', 400);
+  }
+  if (file.size > MEDIA_MAX_UPLOAD_BYTES) {
+    throw new HostMediaError('MEDIA_TOO_LARGE', '图片不能超过 10 MB。', 413);
+  }
+  return Buffer.from(await file.arrayBuffer());
+}
+
+export function mountHostMediaRoutes(deps: {
+  readonly app: Hono;
+  readonly media: HostMediaService;
+  readonly sessionStore: SqliteSessionStore;
+  readonly clock: Clock;
+}): void {
+  const { app, media, sessionStore, clock } = deps;
+  const resolve = (c: Context, portal: 'teacher' | 'student'): ActorContext | null =>
+    resolveActorFromCookies({
+      cookieHeader: c.req.header('cookie'),
+      portal,
+      nowIso: clock.nowIso(),
+      sessions: { findByToken: token => sessionStore.findByToken(token, clock.nowIso()) },
+    });
+
+  app.post('/api/teacher/media', async c => {
+    const actor = resolve(c, 'teacher');
+    if (!actor) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '需要教师登录。' }, 401);
+    try {
+      const origin = c.req.header('origin');
+      const expected = new URL(process.env['PUBLIC_URL'] ?? c.req.url).origin;
+      if (c.req.header('sec-fetch-site') === 'cross-site' || (origin !== undefined && origin !== expected)) {
+        throw new HostMediaError('FORBIDDEN', '不允许跨站上传图片。', 403);
+      }
+      const contentType = c.req.header('content-type')?.split(';')[0]?.trim().toLowerCase();
+      if (contentType !== 'multipart/form-data') {
+        throw new HostMediaError('VALIDATION_ERROR', '需要 multipart/form-data。', 415);
+      }
+      const bytes = await readBoundedMultipartFile(c.req.raw);
+      const current = resolve(c, 'teacher');
+      if (!current || current.namespaceId !== actor.namespaceId || current.principalId !== actor.principalId) {
+        throw new HostMediaError('UNAUTHORIZED', '登录会话已失效，请重新登录。', 401);
+      }
+      const result = media.upload(bytes);
+      return c.json({ ok: true, data: result }, 201);
+    } catch (error) {
+      if (error instanceof HostMediaError) {
+        return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      }
+      return c.json({ ok: false, error: 'MEDIA_STORAGE_ERROR', message: '图片上传失败。' }, 500);
+    }
+  });
+
+  app.get('/blobs/media/:filename', c => {
+    const teacher = resolve(c, 'teacher');
+    const student = teacher ? null : resolve(c, 'student');
+    if (!teacher && !student) {
+      return c.json({ ok: false, error: 'UNAUTHORIZED', message: '需要登录。' }, 401);
+    }
+    const found = media.read(c.req.param('filename'));
+    if (!found) return c.notFound();
+    return new Response(new Uint8Array(found.bytes), {
+      headers: {
+        'Content-Type': found.contentType,
+        'Content-Length': String(found.bytes.length),
+        'Cache-Control': 'private, max-age=31536000, immutable',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "sandbox; default-src 'none'",
+      },
+    });
+  });
+}

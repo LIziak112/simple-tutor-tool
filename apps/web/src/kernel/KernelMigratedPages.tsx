@@ -1,0 +1,758 @@
+/**
+ * Migrated Legacy Portal Routes -> Decoupled 3-Kernel / 4-DB Pages
+ *
+ * Replaces all legacy execution, grading, ink, wrong-book, and student-AI pages in `App.tsx`
+ * with zero imports from `apps/web/src/features/{ink,annotation,student-ai,attempt,teacher-attempts}`.
+ */
+import { OwnClassKernelClient } from "@ownclass/web-sdk";
+import {
+  type KernelAssignmentAttempt,
+  kernelAssignmentAttemptSchema,
+  type WrongQuestionsData,
+  wrongQuestionsDataSchema,
+} from "@tutor/contract";
+import { BookX, Bot, PenLine } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router";
+import { z } from "zod";
+import { EmptyState } from "../components/patterns/EmptyState.js";
+import { PageHeader } from "../components/patterns/PageHeader.js";
+import { PageShellContainer } from "../components/patterns/PageShellContainer.js";
+import { SectionCard } from "../components/patterns/SectionCard.js";
+import { Badge } from "../components/ui/badge.js";
+import { Button } from "../components/ui/button.js";
+import { Input } from "../components/ui/input.js";
+import { Skeleton } from "../components/ui/skeleton.js";
+import { RichMarkdown } from "../features/markdown/RichMarkdown.js";
+import { KernelAiCompanionPanel } from "./KernelAiCompanionPanel.js";
+import { type KernelInkDoc, KernelInkPad } from "./KernelInkPad.js";
+import { KernelRunPage } from "./KernelRunPage.js";
+
+export { KernelStudentAssignmentAttemptPage } from "./KernelAssignmentPage.js";
+export { KernelStudentAttemptPage } from "./KernelStudentAttemptPage.js";
+
+/** Replaces legacy `/t/data/attempts/:id` (`AttemptDetailPage`). */
+export function KernelTeacherAttemptDetailPage() {
+  const { id } = useParams<{ id: string }>();
+  return <KernelRunPage portal="teacher" runIdOverride={id} />;
+}
+
+const courseAttemptErrorSchema = z.object({ message: z.string().optional() });
+
+async function readCourseAttempt(
+  response: Response,
+): Promise<KernelAssignmentAttempt> {
+  const body: unknown = await response.json();
+  if (!response.ok) {
+    const error = courseAttemptErrorSchema.safeParse(body);
+    throw new Error(
+      error.success
+        ? (error.data.message ?? `请求失败（${response.status}）`)
+        : `请求失败（${response.status}）`,
+    );
+  }
+  return z
+    .object({ ok: z.literal(true), data: kernelAssignmentAttemptSchema })
+    .parse(body).data;
+}
+
+type CourseAttemptState =
+  | { readonly kind: "loading" }
+  | { readonly kind: "error"; readonly message: string }
+  | { readonly kind: "ready"; readonly attempt: KernelAssignmentAttempt };
+
+type KernelCourseRunPageProps = {
+  readonly endpoint: string;
+  readonly querySuffix?: string | undefined;
+  readonly validIdentity: boolean;
+  readonly missingIdentityMessage: string;
+  readonly initializationFailureMessage: string;
+  readonly loadingMessage: string;
+  readonly heading: string;
+  readonly sectionLabel: string;
+  readonly returnUrl: string;
+  readonly returnLabel: string;
+};
+
+function KernelCourseRunPage({
+  endpoint,
+  querySuffix = "",
+  validIdentity,
+  missingIdentityMessage,
+  initializationFailureMessage,
+  loadingMessage,
+  heading,
+  sectionLabel,
+  returnUrl,
+  returnLabel,
+}: KernelCourseRunPageProps) {
+  const [state, setState] = useState<CourseAttemptState>({ kind: "loading" });
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [generation, setGeneration] = useState(0);
+  const controller = useRef<AbortController | null>(null);
+  const inFlight = useRef(false);
+  const actionUrl = (action: "attempt" | "submit" | "redo") =>
+    `${endpoint}/${action}${querySuffix}`;
+
+  useEffect(() => {
+    const ac = new AbortController();
+    controller.current = ac;
+    setState({ kind: "loading" });
+    setActionError(null);
+    if (!validIdentity) {
+      setState({ kind: "error", message: missingIdentityMessage });
+      return () => ac.abort();
+    }
+    void fetch(`${endpoint}/attempt${querySuffix}`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json", "x-portal": "student" },
+      body: JSON.stringify({}),
+      signal: ac.signal,
+    })
+      .then(readCourseAttempt)
+      .then((attempt) => {
+        if (!ac.signal.aborted) setState({ kind: "ready", attempt });
+      })
+      .catch((error: unknown) => {
+        if (!ac.signal.aborted) {
+          setState({
+            kind: "error",
+            message:
+              error instanceof Error
+                ? error.message
+                : initializationFailureMessage,
+          });
+        }
+      });
+    return () => ac.abort();
+  }, [
+    endpoint,
+    initializationFailureMessage,
+    missingIdentityMessage,
+    querySuffix,
+    validIdentity,
+  ]);
+
+  async function refreshAttempt(): Promise<void> {
+    const ac = controller.current;
+    if (!ac || ac.signal.aborted) return;
+    try {
+      const response = await fetch(actionUrl("attempt"), {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json", "x-portal": "student" },
+        body: JSON.stringify({}),
+        signal: ac.signal,
+      });
+      const attempt = await readCourseAttempt(response);
+      if (!ac.signal.aborted) setState({ kind: "ready", attempt });
+    } catch (error) {
+      if (!ac.signal.aborted) {
+        setActionError(
+          error instanceof Error
+            ? error.message
+            : "状态更新失败，请刷新后重试。",
+        );
+      }
+    }
+  }
+
+  async function submitAttempt(
+    attempt: KernelAssignmentAttempt,
+  ): Promise<void> {
+    if (inFlight.current) return;
+    const ac = controller.current;
+    if (!ac || ac.signal.aborted) return;
+    inFlight.current = true;
+    setBusy(true);
+    setActionError(null);
+    try {
+      const response = await fetch(actionUrl("submit"), {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json", "x-portal": "student" },
+        body: JSON.stringify({ runId: attempt.runId }),
+        signal: ac.signal,
+      });
+      const submitted = await readCourseAttempt(response);
+      if (!ac.signal.aborted) {
+        setState({ kind: "ready", attempt: submitted });
+        setGeneration((value) => value + 1);
+      }
+    } catch (error) {
+      if (!ac.signal.aborted) {
+        setActionError(
+          error instanceof Error ? error.message : "交卷失败，请重试。",
+        );
+      }
+    } finally {
+      inFlight.current = false;
+      if (!ac.signal.aborted) setBusy(false);
+    }
+  }
+
+  async function redoAttempt(attempt: KernelAssignmentAttempt): Promise<void> {
+    if (inFlight.current) return;
+    const ac = controller.current;
+    if (!ac || ac.signal.aborted) return;
+    inFlight.current = true;
+    setBusy(true);
+    setActionError(null);
+    try {
+      const response = await fetch(actionUrl("redo"), {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json", "x-portal": "student" },
+        body: JSON.stringify({ runId: attempt.runId }),
+        signal: ac.signal,
+      });
+      const nextAttempt = await readCourseAttempt(response);
+      if (!ac.signal.aborted) {
+        setState({ kind: "ready", attempt: nextAttempt });
+        setGeneration((value) => value + 1);
+      }
+    } catch (error) {
+      if (!ac.signal.aborted) {
+        setActionError(
+          error instanceof Error ? error.message : "开始新一次失败，请重试。",
+        );
+      }
+    } finally {
+      inFlight.current = false;
+      if (!ac.signal.aborted) setBusy(false);
+    }
+  }
+
+  switch (state.kind) {
+    case "loading":
+      return (
+        <PageShellContainer width="standard" className="space-y-3">
+          <div className="text-sm text-muted-foreground" role="status">
+            {loadingMessage}
+          </div>
+          <Skeleton className="h-28 w-full rounded-xl" />
+        </PageShellContainer>
+      );
+    case "error":
+      return (
+        <PageShellContainer width="standard" className="space-y-3 text-sm">
+          <div className="text-destructive" role="alert">
+            加载失败：{state.message}
+          </div>
+          <Button asChild variant="outline" className="min-h-11">
+            <Link to={returnUrl}>{returnLabel}</Link>
+          </Button>
+        </PageShellContainer>
+      );
+    case "ready": {
+      const { attempt } = state;
+      return (
+        <div>
+          <SectionCard className="m-4 space-y-3" aria-label={sectionLabel}>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="text-lg font-semibold">{heading}</h1>
+                <p className="text-sm text-muted-foreground">
+                  第 {attempt.attemptNo} 次作答
+                </p>
+              </div>
+              <Button asChild variant="ghost" size="sm">
+                <Link to={returnUrl}>{returnLabel}</Link>
+              </Button>
+            </div>
+            {actionError ? (
+              <p className="text-sm text-destructive" role="alert">
+                {actionError}
+              </p>
+            ) : null}
+            {attempt.submittedAt ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                已交卷，当前为只读结果。
+              </p>
+            ) : (
+              <p className="text-sm text-muted-foreground">
+                题目提交与整卷交卷分开保存。完成全部题目后，才能确认交卷并查看反馈。
+              </p>
+            )}
+            {!attempt.submittedAt ? (
+              <Button
+                type="button"
+                className="min-h-11"
+                disabled={busy || !attempt.allowedActions.submit}
+                onClick={() => {
+                  void submitAttempt(attempt);
+                }}
+              >
+                {busy ? "正在交卷…" : "确认交卷"}
+              </Button>
+            ) : null}
+            {attempt.submittedAt && attempt.allowedActions.redo ? (
+              <Button
+                type="button"
+                variant="outline"
+                className="min-h-11"
+                disabled={busy}
+                onClick={() => {
+                  void redoAttempt(attempt);
+                }}
+              >
+                {busy ? "正在开始…" : "再做一次"}
+              </Button>
+            ) : null}
+          </SectionCard>
+          <KernelRunPage
+            key={`${attempt.runId}:${generation}`}
+            portal="student"
+            runIdOverride={attempt.runId}
+            reviewAttemptId={attempt.attemptId}
+            readOnly={attempt.submittedAt !== null}
+            onCommandComplete={() => {
+              void refreshAttempt();
+            }}
+          />
+        </div>
+      );
+    }
+    default: {
+      const _exhaustive: never = state;
+      return _exhaustive;
+    }
+  }
+}
+
+/** Replaces legacy `/s/lectures/:id/lesson/run` (`StudentLessonPage`). */
+export function KernelStudentLessonRunPage() {
+  const { id } = useParams<{ id: string }>();
+  const [searchParams] = useSearchParams();
+  const courseId = searchParams.get("courseId");
+  const querySuffix = courseId
+    ? `?courseId=${encodeURIComponent(courseId)}`
+    : "";
+  return (
+    <KernelCourseRunPage
+      endpoint={`/api/student/lectures/${encodeURIComponent(id ?? "")}/lesson`}
+      querySuffix={querySuffix}
+      validIdentity={Boolean(id)}
+      missingIdentityMessage="缺少讲义 ID。"
+      initializationFailureMessage="讲练会话初始化失败。"
+      loadingMessage="正在加载讲练一体内核工作区…"
+      heading="讲练作答"
+      sectionLabel="讲练交卷状态"
+      returnUrl={
+        courseId ? `/s/courses/${encodeURIComponent(courseId)}` : "/s/lectures"
+      }
+      returnLabel={courseId ? "返回课程目录" : "返回讲义列表"}
+    />
+  );
+}
+
+/** Replaces legacy `/s/courses/:id/units/:unitId` (`StudentCourseUnitPage`). */
+export function KernelStudentCourseUnitRunPage() {
+  const { id, unitId } = useParams<{ id: string; unitId: string }>();
+  const returnUrl = id ? `/s/courses/${encodeURIComponent(id)}` : "/s/courses";
+  return (
+    <KernelCourseRunPage
+      endpoint={`/api/student/courses/${encodeURIComponent(id ?? "")}/units/${encodeURIComponent(unitId ?? "")}`}
+      validIdentity={Boolean(id && unitId)}
+      missingIdentityMessage="缺少课程或练习 ID。"
+      initializationFailureMessage="课程练习会话初始化失败。"
+      loadingMessage="正在加载课程练习内核工作区…"
+      heading="课程练习"
+      sectionLabel="课程练习交卷状态"
+      returnUrl={returnUrl}
+      returnLabel="返回课程目录"
+    />
+  );
+}
+
+/** Replaces legacy `/s/settings/ink-feel`, `/t/ink-feel`, `/dev/ink-feel` (`InkFeelPage`) using `@ownclass/ink-kit`. */
+export function KernelInkFeelPage({
+  embedded = false,
+}: {
+  readonly embedded?: boolean | undefined;
+}) {
+  const [doc, setDoc] = useState<KernelInkDoc | undefined>(undefined);
+  const strokeCount = doc?.strokes.filter((s) => !s.deleted).length ?? 0;
+
+  return (
+    <PageShellContainer
+      width="reading"
+      padded={!embedded}
+      className={embedded ? "space-y-4 p-4" : "space-y-5"}
+    >
+      <PageHeader
+        compact={embedded}
+        icon={<PenLine className="size-5" />}
+        title="手写笔触与防误触实验室（@ownclass/ink-kit）"
+        description="已全面切换至纯 UI 原语包 @ownclass/ink-kit，支持压感采样、防掌误触、橡皮擦墓碑与撤销/重做。"
+        actions={<Badge variant="neutral">有效笔画：{strokeCount}</Badge>}
+      />
+      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--paper-surface,#ffffff)] p-4 shadow-[var(--card-shadow)]">
+        <KernelInkPad
+          inputEnabled
+          initial={doc}
+          label="笔触测试画布"
+          onDocChange={setDoc}
+        />
+      </div>
+    </PageShellContainer>
+  );
+}
+
+/** Replaces legacy `/s/wrong` (`StudentWrongQuestionsPage`) backed by Kernel projections + Plane 2 cognitive memories. */
+export function KernelStudentWrongQuestionsPage() {
+  const navigate = useNavigate();
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [starting, setStarting] = useState(false);
+  const operation = useRef<{ signature: string; id: string } | null>(null);
+  const startInFlight = useRef(false);
+  const startController = useRef<AbortController | null>(null);
+  useEffect(() => () => startController.current?.abort(), []);
+  const [questions, setQuestions] = useState<WrongQuestionsData["questions"]>(
+    [],
+  );
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const client = useMemo(
+    () =>
+      new OwnClassKernelClient({
+        baseUrl: "",
+        headers: { "x-portal": "student" },
+      }),
+    [],
+  );
+
+  useEffect(() => {
+    const ac = new AbortController();
+    setLoading(true);
+    void (async () => {
+      try {
+        const res = await fetch("/api/student/wrong-questions", {
+          credentials: "include",
+          headers: { "x-portal": "student" },
+          signal: ac.signal,
+        });
+        const body: unknown = await res.json();
+        if (ac.signal.aborted) return;
+        if (!res.ok) {
+          const failure = courseAttemptErrorSchema.safeParse(body);
+          throw new Error(
+            failure.success
+              ? (failure.data.message ?? "加载错题本失败。")
+              : "加载错题本失败。",
+          );
+        }
+        setQuestions(
+          z
+            .object({ ok: z.literal(true), data: wrongQuestionsDataSchema })
+            .parse(body).data.questions,
+        );
+      } catch (err) {
+        if (ac.signal.aborted) return;
+        setErrorMsg(err instanceof Error ? err.message : "加载错题本异常。");
+      } finally {
+        if (!ac.signal.aborted) setLoading(false);
+      }
+    })();
+    return () => ac.abort();
+  }, []);
+
+  async function startSelected() {
+    if (startInFlight.current || selected.size === 0) return;
+    const questionIds = questions
+      .filter((question) => selected.has(question.questionId))
+      .map((question) => question.questionId);
+    const signature = JSON.stringify(questionIds);
+    if (operation.current?.signature !== signature) {
+      operation.current = { signature, id: crypto.randomUUID() };
+    }
+    const ac = new AbortController();
+    startController.current = ac;
+    startInFlight.current = true;
+    setStarting(true);
+    setErrorMsg(null);
+    try {
+      const attempt = await readCourseAttempt(
+        await fetch("/api/student/wrong-practice", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "content-type": "application/json",
+            "x-portal": "student",
+          },
+          body: JSON.stringify({
+            questionIds,
+            operationId: operation.current.id,
+            scope: { kind: "selection", questionCount: questionIds.length },
+          }),
+          signal: ac.signal,
+        }),
+      );
+      if (!ac.signal.aborted) {
+        navigate(`/s/attempts/${encodeURIComponent(attempt.runId)}`);
+      }
+    } catch (error) {
+      if (!ac.signal.aborted) {
+        setErrorMsg(
+          error instanceof Error ? error.message : "创建错题练习失败。",
+        );
+      }
+    } finally {
+      startInFlight.current = false;
+      if (!ac.signal.aborted) setStarting(false);
+    }
+  }
+
+  return (
+    <PageShellContainer
+      width="standard"
+      className="grid gap-6 lg:grid-cols-[1fr_340px]"
+    >
+      <div className="min-w-0 space-y-4">
+        <PageHeader
+          icon={<BookX className="size-5" />}
+          title="错题本"
+          actions={<Badge variant="neutral">共 {questions.length} 题</Badge>}
+        />
+        {loading ? (
+          <div className="space-y-2" role="status">
+            <div className="text-xs text-muted-foreground">正在加载错题…</div>
+            <Skeleton className="h-24 w-full rounded-xl" />
+          </div>
+        ) : null}
+        {errorMsg ? (
+          <div role="alert" className="text-xs text-destructive">
+            {errorMsg}
+          </div>
+        ) : null}
+        {!loading && !errorMsg && questions.length === 0 ? (
+          <EmptyState compact icon={<BookX />} title="暂无错题记录。" />
+        ) : null}
+        {!loading && questions.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              type="button"
+              variant="outline"
+              className="min-h-11"
+              disabled={starting}
+              onClick={() =>
+                setSelected(
+                  selected.size === questions.length
+                    ? new Set()
+                    : new Set(
+                        questions.map((question) => question.questionId),
+                      ),
+                )
+              }
+            >
+              {selected.size === questions.length ? "取消全选" : "全选"}
+            </Button>
+            <Button
+              type="button"
+              className="min-h-11"
+              disabled={starting || selected.size === 0}
+              onClick={() => {
+                void startSelected();
+              }}
+            >
+              重练所选题目
+            </Button>
+            <span className="text-xs text-muted-foreground">
+              已选 {selected.size} 题
+            </span>
+          </div>
+        ) : null}
+        <ul className="space-y-3">
+          {questions.map((q, index) => (
+            <li
+              key={q.questionId}
+              className="min-w-0 space-y-3 rounded-xl border border-[var(--border-hairline)] bg-card p-4 text-sm shadow-[var(--card-shadow)]"
+            >
+              <label className="flex min-h-11 cursor-pointer items-center gap-2 font-medium">
+                <input
+                  type="checkbox"
+                  className="size-4 accent-primary"
+                  checked={selected.has(q.questionId)}
+                  disabled={starting}
+                  onChange={(event) =>
+                    setSelected((previous) => {
+                      const next = new Set(previous);
+                      if (event.target.checked) next.add(q.questionId);
+                      else next.delete(q.questionId);
+                      return next;
+                    })
+                  }
+                />
+                选择第 {index + 1} 题
+              </label>
+              <RichMarkdown source={q.stemMd} className="break-words" />
+              <p className="text-xs text-muted-foreground">
+                最近作答：{q.answerText ?? "未作答"} · 做错 {q.wrongCount} 次
+              </p>
+              <div className="flex flex-wrap gap-4">
+                <Link
+                  to={`/s/notebook/${encodeURIComponent(q.questionId)}`}
+                  className="text-xs font-medium text-primary underline-offset-4 hover:underline"
+                >
+                  查看题目笔记
+                </Link>
+                {q.sourceType === "assignment" && q.assignmentId ? (
+                  <Link
+                    to={`/s/assignments/${encodeURIComponent(q.assignmentId)}`}
+                    className="text-xs font-medium text-primary underline-offset-4 hover:underline"
+                  >
+                    查看原作业
+                  </Link>
+                ) : q.courseId ? (
+                  <Link
+                    to={`/s/courses/${encodeURIComponent(q.courseId)}`}
+                    className="text-xs font-medium text-primary underline-offset-4 hover:underline"
+                  >
+                    返回来源课程
+                  </Link>
+                ) : null}
+              </div>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <KernelAiCompanionPanel
+        client={client}
+        transcriptId="student_wrong_book_companion"
+      />
+    </PageShellContainer>
+  );
+}
+
+const companionTaskListSchema = z.object({
+  ok: z.literal(true),
+  data: z.object({
+    tasks: z.array(
+      z.object({
+        id: z.string().min(1),
+        prompt: z.string(),
+        status: z.enum(["queued", "running", "completed", "failed"]),
+        createdAt: z.string(),
+      }),
+    ),
+  }),
+});
+
+/** Replaces legacy `/s/settings/ai` (`StudentAiConnectionPage`) backed by Plane 2 `cognitive.db`. */
+export function KernelStudentAiPage() {
+  const client = useMemo(
+    () =>
+      new OwnClassKernelClient({
+        baseUrl: "",
+        headers: { "x-portal": "student" },
+      }),
+    [],
+  );
+  const [tasks, setTasks] = useState<
+    z.infer<typeof companionTaskListSchema>["data"]["tasks"]
+  >([]);
+  const [prompt, setPrompt] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadTasks = async (signal?: AbortSignal) => {
+    const res = await fetch("/api/student/ai/companion-tasks", {
+      credentials: "include",
+      headers: { "x-portal": "student" },
+      ...(signal ? { signal } : {}),
+    });
+    if (!res.ok) throw new Error(`任务列表加载失败（HTTP ${res.status}）`);
+    const body = companionTaskListSchema.parse(await res.json());
+    if (!signal?.aborted) setTasks(body.data.tasks);
+  };
+
+  useEffect(() => {
+    const ac = new AbortController();
+    void loadTasks(ac.signal).catch((err: unknown) => {
+      if (!ac.signal.aborted) {
+        setError(err instanceof Error ? err.message : "任务列表加载失败。");
+      }
+    });
+    return () => ac.abort();
+  }, []);
+
+  const handleCreateTask = async () => {
+    const trimmed = prompt.trim();
+    if (!trimmed || busy) return;
+    setBusy(true);
+    try {
+      const res = await fetch("/api/student/ai/companion-tasks", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "content-type": "application/json",
+          "x-portal": "student",
+        },
+        body: JSON.stringify({ prompt: trimmed }),
+      });
+      if (!res.ok) throw new Error(`提交任务失败（HTTP ${res.status}）`);
+      setPrompt("");
+      setError(null);
+      await loadTasks();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "提交任务失败。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <PageShellContainer
+      width="standard"
+      className="grid gap-6 lg:grid-cols-[1fr_360px]"
+    >
+      <div className="min-w-0 space-y-4">
+        <PageHeader
+          icon={<Bot className="size-5" />}
+          title="AI 伴学任务队列（Plane 2 cognitive.db）"
+        />
+        {error ? (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        ) : null}
+        <div className="flex gap-2">
+          <Input
+            type="text"
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder="提交新的 AI 伴学提问…"
+            className="min-h-11 flex-1"
+          />
+          <Button
+            type="button"
+            disabled={busy || !prompt.trim()}
+            onClick={() => void handleCreateTask()}
+            className="min-h-11 shrink-0"
+          >
+            提交任务
+          </Button>
+        </div>
+        <ul className="space-y-2">
+          {tasks.map((t) => (
+            <li
+              key={t.id}
+              className="rounded-xl border border-[var(--border-hairline)] bg-card p-3.5 text-xs shadow-[var(--card-shadow)]"
+            >
+              <div className="font-medium text-foreground">{t.prompt}</div>
+              <div className="mt-1 text-muted-foreground">
+                状态：{t.status} · {t.createdAt}
+              </div>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <KernelAiCompanionPanel
+        client={client}
+        transcriptId="student_ai_settings_companion"
+      />
+    </PageShellContainer>
+  );
+}

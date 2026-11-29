@@ -1,0 +1,628 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import {
+  computeJcsDigest,
+  type ActorOpaqueId,
+  type NamespaceId,
+  type OutboxEnvelopeV2,
+  type RunId,
+  type VersionedDigest,
+} from '@learning-kernel/core';
+import type {
+  AuthoritativeStoreParticipant,
+  ErasureLedgerRecord,
+  RebuildableProjectionParticipant,
+} from '@ownclass/authority-store';
+import { ExplorationTrailViewSchema } from './tool-and-trail.js';
+
+const SCHEMA_SQL = `
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA synchronous = NORMAL;
+
+-- === AUTHORITATIVE SUBSET (Backed up, restored, force-erased; NEVER cleared as projection) ===
+CREATE TABLE IF NOT EXISTS memory_user_overrides (
+  memory_id TEXT NOT NULL,
+  namespace_id TEXT NOT NULL,
+  learner_opaque_id TEXT NOT NULL,
+  origin_erasure_seq INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('user_edit', 'user_delete_tombstone')),
+  edited_content TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (namespace_id, learner_opaque_id, memory_id)
+);
+
+CREATE TABLE IF NOT EXISTS chat_session_transcripts (
+  transcript_id TEXT NOT NULL,
+  namespace_id TEXT NOT NULL,
+  learner_opaque_id TEXT NOT NULL,
+  origin_erasure_seq INTEGER NOT NULL,
+  content_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (namespace_id, learner_opaque_id, transcript_id)
+);
+
+CREATE TABLE IF NOT EXISTS exploration_trails (
+  trail_id TEXT NOT NULL,
+  namespace_id TEXT NOT NULL,
+  learner_opaque_id TEXT NOT NULL,
+  origin_erasure_seq INTEGER NOT NULL,
+  trail_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (namespace_id, learner_opaque_id, trail_id)
+);
+
+CREATE TABLE IF NOT EXISTS asset_pin_ledger (
+  namespace_id TEXT NOT NULL DEFAULT 'default',
+  artifact_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  pinned_by_run_id TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  PRIMARY KEY (namespace_id, artifact_id, revision, pinned_by_run_id)
+);
+
+CREATE TABLE IF NOT EXISTS study_schedule_records (
+  schedule_id TEXT NOT NULL,
+  namespace_id TEXT NOT NULL,
+  learner_opaque_id TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  schedule_time_zone TEXT NOT NULL,
+  study_day_key TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('scheduled', 'completed', 'skipped')),
+  bury_siblings INTEGER NOT NULL DEFAULT 1,
+  origin_erasure_seq INTEGER NOT NULL,
+  PRIMARY KEY (namespace_id, learner_opaque_id, schedule_id)
+);
+
+CREATE TABLE IF NOT EXISTS experiment_assignments (
+  experiment_id TEXT NOT NULL,
+  assignment_unit_id TEXT NOT NULL,
+  namespace_id TEXT NOT NULL,
+  learner_opaque_id TEXT NOT NULL,
+  variant_group TEXT NOT NULL CHECK (variant_group IN ('control', 'canary')),
+  policy_version TEXT NOT NULL,
+  origin_erasure_seq INTEGER NOT NULL,
+  assigned_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (namespace_id, experiment_id, assignment_unit_id)
+);
+
+-- === REBUILDABLE PROJECTIONS (Cleared & rebuilt deterministically on restoreIncarnation change) ===
+CREATE TABLE IF NOT EXISTS memory_auto_projections (
+  memory_id TEXT NOT NULL,
+  namespace_id TEXT NOT NULL,
+  learner_opaque_id TEXT NOT NULL,
+  origin_erasure_seq INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (namespace_id, learner_opaque_id, memory_id)
+);
+
+CREATE TABLE IF NOT EXISTS skill_execution_traces (
+  trace_id TEXT NOT NULL,
+  experiment_id TEXT,
+  assignment_unit_id TEXT,
+  namespace_id TEXT NOT NULL,
+  learner_opaque_id TEXT NOT NULL,
+  origin_erasure_seq INTEGER NOT NULL,
+  outcome_score REAL NOT NULL,
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY (namespace_id, trace_id)
+);
+
+CREATE TABLE IF NOT EXISTS cognitive_projection_cursors (
+  namespace_id TEXT PRIMARY KEY,
+  last_cursor TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`;
+
+/**
+ * P-A4: Deterministic stable memoryId so user overrides & delete tombstones hit 100% accurately after rebuild.
+ */
+export function computeDeterministicMemoryId(input: {
+  readonly namespaceId: NamespaceId;
+  readonly learnerOpaqueId: ActorOpaqueId;
+  readonly sourceKind: 'kernel_fact' | 'chat_session';
+  readonly sourceRefId: string;
+  readonly extractorRuleId: string;
+}): VersionedDigest {
+  return computeJcsDigest({
+    namespaceId: input.namespaceId,
+    learnerOpaqueId: input.learnerOpaqueId,
+    sourceKind: input.sourceKind,
+    sourceRefId: input.sourceRefId,
+    extractorRuleId: input.extractorRuleId,
+  });
+}
+
+export interface ResolvedMemoryItem {
+  readonly memoryId: VersionedDigest;
+  readonly content: string;
+  readonly userEdited: boolean;
+}
+
+export class SqliteCognitiveStore {
+  public readonly dbPath: string;
+  private db: Database.Database;
+  private preRestoreBackupPath: string | null = null;
+
+  constructor(dbPath: string) {
+    this.dbPath = dbPath;
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+    }
+    this.db = new Database(dbPath);
+    this.db.exec(SCHEMA_SQL);
+  }
+
+  private runImmediate<T>(fn: (db: Database.Database) => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = fn(this.db);
+      this.db.exec('COMMIT');
+      return res;
+    } catch (err) {
+      if (this.db.inTransaction) this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** Consumes OutboxEnvelopeV2 directly (P-A4) to upsert deterministic memory_auto_projections. */
+  ingestOutboxV2Batch(entries: readonly OutboxEnvelopeV2[], extractorRuleId = 'rule.fact_summary.v1'): { readonly appliedThroughCursor: string } {
+    let lastCursor = '';
+    this.runImmediate((db) => {
+      for (const entry of entries) {
+        lastCursor = entry.cursor;
+        if (entry.kind === 'fact') {
+          const memoryId = computeDeterministicMemoryId({
+            namespaceId: entry.namespaceId,
+            learnerOpaqueId: entry.runContext.learnerOpaqueId,
+            sourceKind: 'kernel_fact',
+            sourceRefId: entry.fact.factId,
+            extractorRuleId,
+          });
+          db.prepare(
+            `INSERT INTO memory_auto_projections
+              (memory_id, namespace_id, learner_opaque_id, origin_erasure_seq, content, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(namespace_id, learner_opaque_id, memory_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`
+          ).run(
+            memoryId,
+            entry.namespaceId,
+            entry.runContext.learnerOpaqueId,
+            entry.runContext.authorityErasureSeq,
+            `derived:${entry.fact.kind}:${entry.fact.factId}`,
+            entry.recordedAt
+          );
+        } else if (entry.kind === 'run_erased') {
+          db.prepare('DELETE FROM asset_pin_ledger WHERE pinned_by_run_id = ?').run(entry.runId);
+        } else if (entry.kind === 'learner_erased') {
+          db.prepare(
+            'DELETE FROM memory_auto_projections WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?'
+          ).run(entry.namespaceId, entry.learnerOpaqueId, entry.erasedThroughSeq);
+          db.prepare(
+            'DELETE FROM skill_execution_traces WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?'
+          ).run(entry.namespaceId, entry.learnerOpaqueId, entry.erasedThroughSeq);
+        }
+      }
+    });
+    return { appliedThroughCursor: lastCursor };
+  }
+
+  applyUserMemoryOverride(input: {
+    readonly memoryId: VersionedDigest;
+    readonly namespaceId: NamespaceId;
+    readonly learnerOpaqueId: ActorOpaqueId;
+    readonly originErasureSeq: number;
+    readonly kind: 'user_edit' | 'user_delete_tombstone';
+    readonly editedContent?: string;
+    readonly updatedAt: string;
+  }): void {
+    this.runImmediate((db) => {
+      db.prepare(
+        `INSERT INTO memory_user_overrides
+          (memory_id, namespace_id, learner_opaque_id, origin_erasure_seq, kind, edited_content, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(namespace_id, learner_opaque_id, memory_id) DO UPDATE SET
+           kind = excluded.kind,
+           edited_content = excluded.edited_content,
+           updated_at = excluded.updated_at`
+      ).run(
+        input.memoryId,
+        input.namespaceId,
+        input.learnerOpaqueId,
+        input.originErasureSeq,
+        input.kind,
+        input.editedContent ?? null,
+        input.updatedAt
+      );
+    });
+  }
+
+  saveChatTranscript(input: {
+    readonly transcriptId: string;
+    readonly namespaceId: NamespaceId;
+    readonly learnerOpaqueId: ActorOpaqueId;
+    readonly originErasureSeq: number;
+    readonly content: unknown;
+    readonly createdAt: string;
+  }): void {
+    this.runImmediate((db) => {
+      db.prepare(
+        `INSERT INTO chat_session_transcripts
+          (transcript_id, namespace_id, learner_opaque_id, origin_erasure_seq, content_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(namespace_id, learner_opaque_id, transcript_id) DO UPDATE SET content_json = excluded.content_json`
+      ).run(
+        input.transcriptId,
+        input.namespaceId,
+        input.learnerOpaqueId,
+        input.originErasureSeq,
+        JSON.stringify(input.content),
+        input.createdAt
+      );
+    });
+  }
+
+  listChatTranscripts(namespaceId: NamespaceId, learnerOpaqueId: ActorOpaqueId): readonly string[] {
+    const rows = this.db
+      .prepare('SELECT transcript_id FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? ORDER BY transcript_id ASC')
+      .all(namespaceId, learnerOpaqueId) as { transcript_id: string }[];
+    return rows.map((r) => r.transcript_id);
+  }
+
+  getChatTranscript(
+    namespaceId: NamespaceId,
+    learnerOpaqueId: ActorOpaqueId,
+    transcriptId: string
+  ): { readonly transcriptId: string; readonly content: unknown; readonly createdAt: string } | null {
+    const row = this.db
+      .prepare(
+        'SELECT transcript_id, content_json, created_at FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? AND transcript_id = ?'
+      )
+      .get(namespaceId, learnerOpaqueId, transcriptId) as { transcript_id: string; content_json: string; created_at: string } | undefined;
+    if (!row) return null;
+    return { transcriptId: row.transcript_id, content: JSON.parse(row.content_json), createdAt: row.created_at };
+  }
+
+  listChatTranscriptRecords(
+    namespaceId: NamespaceId,
+    learnerOpaqueId: ActorOpaqueId,
+    prefix?: string
+  ): readonly { readonly transcriptId: string; readonly content: unknown; readonly createdAt: string }[] {
+    const rows = (
+      prefix
+        ? this.db
+            .prepare(
+              'SELECT transcript_id, content_json, created_at FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? AND transcript_id LIKE ? ORDER BY created_at DESC'
+            )
+            .all(namespaceId, learnerOpaqueId, `${prefix}%`)
+        : this.db
+            .prepare(
+              'SELECT transcript_id, content_json, created_at FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? ORDER BY created_at DESC'
+            )
+            .all(namespaceId, learnerOpaqueId)
+    ) as { transcript_id: string; content_json: string; created_at: string }[];
+    return rows.map((r) => ({ transcriptId: r.transcript_id, content: JSON.parse(r.content_json), createdAt: r.created_at }));
+  }
+
+  saveExplorationTrail(input: {
+    readonly namespaceId: NamespaceId;
+    readonly learnerOpaqueId: ActorOpaqueId;
+    readonly originErasureSeq: number;
+    readonly trail: unknown;
+    readonly updatedAt: string;
+  }): ReturnType<typeof ExplorationTrailViewSchema.parse> {
+    const parsed = ExplorationTrailViewSchema.parse(input.trail);
+    this.runImmediate((db) => {
+      db.prepare(
+        `INSERT INTO exploration_trails
+          (trail_id, namespace_id, learner_opaque_id, origin_erasure_seq, trail_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(namespace_id, learner_opaque_id, trail_id) DO UPDATE SET
+           trail_json = excluded.trail_json,
+           updated_at = excluded.updated_at`
+      ).run(
+        parsed.trailId,
+        input.namespaceId,
+        input.learnerOpaqueId,
+        input.originErasureSeq,
+        JSON.stringify(parsed),
+        input.updatedAt
+      );
+    });
+    return parsed;
+  }
+
+  listExplorationTrails(
+    namespaceId: NamespaceId,
+    learnerOpaqueId: ActorOpaqueId
+  ): readonly ReturnType<typeof ExplorationTrailViewSchema.parse>[] {
+    const rows = this.db
+      .prepare('SELECT trail_json FROM exploration_trails WHERE namespace_id = ? AND learner_opaque_id = ? ORDER BY trail_id ASC')
+      .all(namespaceId, learnerOpaqueId) as { trail_json: string }[];
+    return rows.map((r) => ExplorationTrailViewSchema.parse(JSON.parse(r.trail_json)));
+  }
+
+  getProjectionCursor(namespaceId: NamespaceId): string {
+    const row = this.db
+      .prepare('SELECT last_cursor FROM cognitive_projection_cursors WHERE namespace_id = ?')
+      .get(namespaceId) as { last_cursor: string } | undefined;
+    return row?.last_cursor ?? 'seq:0';
+  }
+
+  setProjectionCursor(namespaceId: NamespaceId, cursor: string, updatedAt: string): void {
+    this.runImmediate((db) => {
+      db.prepare(
+        `INSERT INTO cognitive_projection_cursors (namespace_id, last_cursor, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(namespace_id) DO UPDATE SET last_cursor = excluded.last_cursor, updated_at = excluded.updated_at`
+      ).run(namespaceId, cursor, updatedAt);
+    });
+  }
+
+  /** Merges memory_auto_projections with authoritative memory_user_overrides (hides tombstones, overlays user edits). */
+  queryResolvedMemories(namespaceId: NamespaceId, learnerOpaqueId: ActorOpaqueId): readonly ResolvedMemoryItem[] {
+    const autos = this.db
+      .prepare('SELECT memory_id, content FROM memory_auto_projections WHERE namespace_id = ? AND learner_opaque_id = ? ORDER BY memory_id ASC')
+      .all(namespaceId, learnerOpaqueId) as { memory_id: string; content: string }[];
+    const overrides = new Map<string, { kind: 'user_edit' | 'user_delete_tombstone'; edited_content: string | null }>();
+    const ovRows = this.db
+      .prepare('SELECT memory_id, kind, edited_content FROM memory_user_overrides WHERE namespace_id = ? AND learner_opaque_id = ?')
+      .all(namespaceId, learnerOpaqueId) as {
+      memory_id: string;
+      kind: 'user_edit' | 'user_delete_tombstone';
+      edited_content: string | null;
+    }[];
+    for (const o of ovRows) overrides.set(o.memory_id, o);
+
+    const out: ResolvedMemoryItem[] = [];
+    for (const a of autos) {
+      const ov = overrides.get(a.memory_id);
+      if (ov?.kind === 'user_delete_tombstone') continue;
+      if (ov?.kind === 'user_edit' && ov.edited_content !== null) {
+        out.push({ memoryId: a.memory_id as VersionedDigest, content: ov.edited_content, userEdited: true });
+      } else {
+        out.push({ memoryId: a.memory_id as VersionedDigest, content: a.content, userEdited: false });
+      }
+    }
+    return out;
+  }
+
+  // === V-9: Cross-Run Media Pin Holding Refcount (Tenant-Scoped) ===
+  pinAssetForRun(input: {
+    readonly namespaceId?: NamespaceId;
+    readonly artifactId: string;
+    readonly revision: number;
+    readonly runId: RunId;
+    readonly contentHash: VersionedDigest;
+  }): void {
+    const ns = input.namespaceId ?? ('default' as NamespaceId);
+    this.runImmediate((db) => {
+      db.prepare(
+        `INSERT OR IGNORE INTO asset_pin_ledger (namespace_id, artifact_id, revision, pinned_by_run_id, content_hash)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(ns, input.artifactId, input.revision, input.runId, input.contentHash);
+    });
+  }
+
+  releasePinsForRun(runId: RunId, namespaceId?: NamespaceId): { readonly unpinnedAssets: readonly { readonly artifactId: string; readonly revision: number }[] } {
+    return this.runImmediate((db) => {
+      const affected = (
+        namespaceId
+          ? db.prepare('SELECT DISTINCT namespace_id, artifact_id, revision FROM asset_pin_ledger WHERE namespace_id = ? AND pinned_by_run_id = ?').all(namespaceId, runId)
+          : db.prepare('SELECT DISTINCT namespace_id, artifact_id, revision FROM asset_pin_ledger WHERE pinned_by_run_id = ?').all(runId)
+      ) as { namespace_id: string; artifact_id: string; revision: number }[];
+      if (namespaceId) {
+        db.prepare('DELETE FROM asset_pin_ledger WHERE namespace_id = ? AND pinned_by_run_id = ?').run(namespaceId, runId);
+      } else {
+        db.prepare('DELETE FROM asset_pin_ledger WHERE pinned_by_run_id = ?').run(runId);
+      }
+
+      const unpinnedAssets: { artifactId: string; revision: number }[] = [];
+      for (const a of affected) {
+        const remaining = db
+          .prepare('SELECT COUNT(*) AS c FROM asset_pin_ledger WHERE namespace_id = ? AND artifact_id = ? AND revision = ?')
+          .get(a.namespace_id, a.artifact_id, a.revision) as { c: number };
+        if (remaining.c === 0) {
+          unpinnedAssets.push({ artifactId: a.artifact_id, revision: a.revision });
+        }
+      }
+      return { unpinnedAssets };
+    });
+  }
+
+  getAssetPinCount(artifactId: string, revision: number, namespaceId?: NamespaceId): { readonly count: number; readonly contentHash?: string } {
+    const row = (
+      namespaceId
+        ? this.db
+            .prepare('SELECT COUNT(*) AS c, MAX(content_hash) AS h FROM asset_pin_ledger WHERE namespace_id = ? AND artifact_id = ? AND revision = ?')
+            .get(namespaceId, artifactId, revision)
+        : this.db
+            .prepare('SELECT COUNT(*) AS c, MAX(content_hash) AS h FROM asset_pin_ledger WHERE artifact_id = ? AND revision = ?')
+            .get(artifactId, revision)
+    ) as { c: number; h: string | null };
+    return row.h ? { count: row.c, contentHash: row.h } : { count: row.c };
+  }
+
+  // === V-12: 2D Authoritative ITT Experiment Assignment Table (locked BEFORE first exposure) ===
+  recordExperimentAssignment(input: {
+    readonly experimentId: string;
+    readonly assignmentUnitId: string;
+    readonly namespaceId: NamespaceId;
+    readonly learnerOpaqueId: ActorOpaqueId;
+    readonly variantGroup: 'control' | 'canary';
+    readonly policyVersion: string;
+    readonly originErasureSeq: number;
+    readonly assignedAtMs: number;
+  }): void {
+    this.runImmediate((db) => {
+      db.prepare(
+        `INSERT OR IGNORE INTO experiment_assignments
+          (experiment_id, assignment_unit_id, namespace_id, learner_opaque_id, variant_group, policy_version, origin_erasure_seq, assigned_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        input.experimentId,
+        input.assignmentUnitId,
+        input.namespaceId,
+        input.learnerOpaqueId,
+        input.variantGroup,
+        input.policyVersion,
+        input.originErasureSeq,
+        input.assignedAtMs
+      );
+    });
+  }
+
+  recordSkillTrace(input: {
+    readonly traceId: string;
+    readonly experimentId?: string;
+    readonly assignmentUnitId?: string;
+    readonly namespaceId: NamespaceId;
+    readonly learnerOpaqueId: ActorOpaqueId;
+    readonly originErasureSeq: number;
+    readonly outcomeScore: number;
+    readonly recordedAt: string;
+  }): void {
+    this.runImmediate((db) => {
+      db.prepare(
+        `INSERT INTO skill_execution_traces
+          (trace_id, experiment_id, assignment_unit_id, namespace_id, learner_opaque_id, origin_erasure_seq, outcome_score, recorded_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(namespace_id, trace_id) DO UPDATE SET
+           experiment_id = excluded.experiment_id,
+           assignment_unit_id = excluded.assignment_unit_id,
+           learner_opaque_id = excluded.learner_opaque_id,
+           origin_erasure_seq = excluded.origin_erasure_seq,
+           outcome_score = excluded.outcome_score,
+           recorded_at = excluded.recorded_at`
+      ).run(
+        input.traceId,
+        input.experimentId ?? null,
+        input.assignmentUnitId ?? null,
+        input.namespaceId,
+        input.learnerOpaqueId,
+        input.originErasureSeq,
+        input.outcomeScore,
+        input.recordedAt
+      );
+    });
+  }
+
+  getIttDenominatorAndStats(experimentId: string, namespaceId?: NamespaceId): {
+    readonly totalAssigned: number;
+    readonly totalStartedTraces: number;
+    readonly dropoutRate: number;
+  } {
+    const assigned = (
+      namespaceId
+        ? (this.db
+            .prepare('SELECT COUNT(*) AS c FROM experiment_assignments WHERE experiment_id = ? AND namespace_id = ?')
+            .get(experimentId, namespaceId) as { c: number })
+        : (this.db
+            .prepare('SELECT COUNT(*) AS c FROM experiment_assignments WHERE experiment_id = ?')
+            .get(experimentId) as { c: number })
+    ).c;
+    const started = (
+      namespaceId
+        ? (this.db
+            .prepare('SELECT COUNT(DISTINCT assignment_unit_id) AS c FROM skill_execution_traces WHERE experiment_id = ? AND namespace_id = ?')
+            .get(experimentId, namespaceId) as { c: number })
+        : (this.db
+            .prepare('SELECT COUNT(DISTINCT assignment_unit_id) AS c FROM skill_execution_traces WHERE experiment_id = ?')
+            .get(experimentId) as { c: number })
+    ).c;
+    const dropoutRate = assigned === 0 ? 1 : (assigned - started) / assigned;
+    return { totalAssigned: assigned, totalStartedTraces: started, dropoutRate };
+  }
+
+  clearRebuildableProjections(): void {
+    this.runImmediate((db) => {
+      db.exec('DELETE FROM memory_auto_projections; DELETE FROM skill_execution_traces; DELETE FROM cognitive_projection_cursors;');
+    });
+  }
+
+  forceApplyErasure(record: ErasureLedgerRecord): void {
+    this.runImmediate((db) => {
+      if (record.scope.scope === 'run') {
+        db.prepare('DELETE FROM asset_pin_ledger WHERE pinned_by_run_id = ?').run(record.scope.runId);
+      } else {
+        const ns = record.namespaceId;
+        const opq = record.scope.learnerOpaqueId;
+        const seq = record.scope.erasedThroughSeq;
+        db.prepare('DELETE FROM memory_user_overrides WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?').run(ns, opq, seq);
+        db.prepare('DELETE FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?').run(ns, opq, seq);
+        db.prepare('DELETE FROM exploration_trails WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?').run(ns, opq, seq);
+        db.prepare('DELETE FROM study_schedule_records WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?').run(ns, opq, seq);
+        db.prepare('DELETE FROM experiment_assignments WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?').run(ns, opq, seq);
+        db.prepare('DELETE FROM memory_auto_projections WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?').run(ns, opq, seq);
+        db.prepare('DELETE FROM skill_execution_traces WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?').run(ns, opq, seq);
+      }
+    });
+  }
+
+  backupToFile(targetPath: string): void {
+    if (fs.existsSync(targetPath)) fs.rmSync(targetPath, { force: true });
+    this.db.exec(`VACUUM INTO '${targetPath.replace(/'/g, "''")}'`);
+  }
+
+  asAuthoritativeRecoveryParticipant(backupResolver: (backupId: string) => string): AuthoritativeStoreParticipant {
+    return {
+      storeId: 'cognitive.db:authoritative',
+      restoreFromBackup: (backupId: string) => {
+        // Preparation can fail before mutation; never roll back using an earlier attempt's image.
+        this.preRestoreBackupPath = null;
+        const src = backupResolver(backupId);
+        const rollback = `${this.dbPath}.pre-restore.bak`;
+        this.backupToFile(rollback);
+        this.preRestoreBackupPath = rollback;
+        this.db.close();
+        for (const sfx of ['-wal', '-shm']) {
+          if (fs.existsSync(`${this.dbPath}${sfx}`)) fs.rmSync(`${this.dbPath}${sfx}`, { force: true });
+        }
+        fs.copyFileSync(src, this.dbPath);
+        this.db = new Database(this.dbPath);
+        this.db.exec(SCHEMA_SQL);
+      },
+      rollbackRestore: () => {
+        if (!this.preRestoreBackupPath) return;
+        if (!fs.existsSync(this.preRestoreBackupPath)) throw new Error('Cognitive rollback snapshot is missing.');
+        this.db.close();
+        fs.copyFileSync(this.preRestoreBackupPath, this.dbPath);
+        this.db = new Database(this.dbPath);
+        this.db.exec(SCHEMA_SQL);
+        this.preRestoreBackupPath = null;
+      },
+      forceApplyErasure: (record: ErasureLedgerRecord) => {
+        this.forceApplyErasure(record);
+      },
+    };
+  }
+
+  asProjectionRecoveryParticipant(
+    replayOutboxFn: (cursor: string) => Promise<readonly OutboxEnvelopeV2[]> | readonly OutboxEnvelopeV2[]
+  ): RebuildableProjectionParticipant {
+    return {
+      projectionId: 'cognitive.db:projections',
+      clearAndRebuild: async ({ frozenSnapshotCursor }) => {
+        this.clearRebuildableProjections();
+        const entries = await replayOutboxFn(frozenSnapshotCursor);
+        const { appliedThroughCursor } = this.ingestOutboxV2Batch(entries);
+        const maxCursorByNs = new Map<NamespaceId, string>();
+        for (const e of entries) {
+          maxCursorByNs.set(e.namespaceId, e.cursor);
+        }
+        const nowIso = new Date().toISOString();
+        for (const [ns, cur] of maxCursorByNs.entries()) {
+          this.setProjectionCursor(ns, cur, nowIso);
+        }
+        return { reconciled: true, appliedThroughCursor: appliedThroughCursor || frozenSnapshotCursor };
+      },
+    };
+  }
+
+  close(): void {
+    if (this.db.open) this.db.close();
+  }
+}

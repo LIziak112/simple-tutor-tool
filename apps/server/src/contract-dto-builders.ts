@@ -1,0 +1,404 @@
+/**
+ * Canonical `@tutor/contract` DTO Builders for OwnClass v3 Original-Shell Compatibility.
+ *
+ * Bridges Kernel v2.8 read projections + SQLite host tables to the exact Zod contracts
+ * consumed by the inherited `TeacherLayout`, `StudentLayout`, and `AdminLayout` pages.
+ */
+import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
+import { z } from 'zod';
+import type { ActorContext } from '@learning-kernel/core';
+import type { RestartableOwnClassKernel } from '@ownclass/plugins';
+import {
+  AI_PROMPT_SLOTS,
+  DEFAULT_QUICK_BUTTONS,
+  defaultAiPromptBodyOf,
+  teacherAttemptListDataSchema,
+  teacherAttemptDetailDataSchema,
+  pendingMarkListDataSchema,
+  analyticsOverviewDataSchema,
+  analyticsStudentDataSchema,
+  analyticsQuestionsDataSchema,
+  questionAnswersSchema,
+  studentAnswerFromScalar,
+  type StudentAnswer,
+  type AiPromptSlotKey,
+} from '@tutor/contract';
+import { projectNamespaceRuns, type ProjectedAttemptRow, type ProjectedQuestion } from './kernel-read-projections.js';
+import { buildLearningMatrix } from './learning-analytics-matrix.js';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** Deterministic RFC-4122 UUID projection for non-UUID kernel runIds (e.g. 'run_1'). */
+export function runIdToUuid(runId: string): string {
+  if (UUID_RE.test(runId)) return runId;
+  const h = crypto.createHash('sha256').update(`ownclass:run:${runId}`, 'utf8').digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+
+export function buildAiPromptSettings(
+  db: Database.Database,
+  namespaceId: string,
+  scopeId: string,
+  audience: 'teacher' | 'student',
+  nowIso: string
+): {
+  slots: Array<{
+    key: AiPromptSlotKey;
+    title: string;
+    description: string;
+    group: 'content-ai' | 'learning-pack' | 'review-pack';
+    body: string;
+    defaultBody: string;
+    isCustom: boolean;
+    updatedAt: string;
+  }>;
+  updatedAt: string;
+} {
+  let overrides: Record<string, { body: string; updatedAt: string }> = {};
+  let groupUpdatedAt = nowIso;
+  try {
+    const row = db
+      .prepare('SELECT value_json, updated_at FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
+      .get(namespaceId, scopeId, 'ai_prompts_slots') as { value_json: string; updated_at: string } | undefined;
+    if (row) {
+      groupUpdatedAt = row.updated_at || nowIso;
+      const parsed = JSON.parse(row.value_json) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && typeof v === 'object' && typeof (v as Record<string, unknown>)['body'] === 'string') {
+            overrides[k] = {
+              body: String((v as Record<string, unknown>)['body']),
+              updatedAt: typeof (v as Record<string, unknown>)['updatedAt'] === 'string'
+                ? String((v as Record<string, unknown>)['updatedAt'])
+                : groupUpdatedAt,
+            };
+          }
+        }
+      }
+    }
+  } catch { /* fallback defaults */ }
+
+  const slots = AI_PROMPT_SLOTS.filter((s) => s.audience === audience).map((s) => {
+    const defaultBody = defaultAiPromptBodyOf(s.key);
+    const ov = overrides[s.key];
+    return {
+      key: s.key,
+      title: s.title,
+      description: s.description,
+      group: s.group,
+      body: ov ? ov.body : defaultBody,
+      defaultBody,
+      isCustom: Boolean(ov),
+      updatedAt: ov ? ov.updatedAt : groupUpdatedAt,
+    };
+  });
+
+  return { slots, updatedAt: groupUpdatedAt };
+}
+
+export function buildStudentQuickButtons(
+  db: Database.Database,
+  namespaceId: string,
+  studentId: string,
+  nowIso: string
+): { buttons: readonly unknown[]; updatedAt: string } {
+  try {
+    const row = db
+      .prepare('SELECT value_json, updated_at FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
+      .get(namespaceId, studentId, 'student_ai_quick_buttons') as { value_json: string; updated_at: string } | undefined;
+    if (row) {
+      const parsed = JSON.parse(row.value_json) as unknown;
+      if (Array.isArray(parsed)) {
+        return { buttons: parsed, updatedAt: row.updated_at || nowIso };
+      }
+      if (parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>)['buttons'])) {
+        return { buttons: (parsed as Record<string, unknown>)['buttons'] as unknown[], updatedAt: row.updated_at || nowIso };
+      }
+    }
+  } catch { /* fallback */ }
+  return { buttons: DEFAULT_QUICK_BUTTONS, updatedAt: nowIso };
+}
+
+export function buildDeviceList(
+  db: Database.Database,
+  namespaceId: string,
+  scopeId: string
+): { devices: unknown[]; unassignedSessionCount: number; currentDeviceId: string | null } {
+  let devices: unknown[] = [];
+  try {
+    const row = db
+      .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
+      .get(namespaceId, scopeId, 'registered_devices') as { value_json: string } | undefined;
+    if (row) {
+      const parsed = JSON.parse(row.value_json) as unknown;
+      if (Array.isArray(parsed)) devices = parsed;
+    }
+  } catch { /* empty */ }
+  return { devices, unassignedSessionCount: devices.length === 0 ? 1 : 0, currentDeviceId: null };
+}
+
+function computeRange(daysRaw: string | undefined, nowIso: string): { days: number | 'all'; from: string | null; to: string } {
+  if (daysRaw === 'all') return { days: 'all', from: null, to: nowIso };
+  const parsed = Number(daysRaw);
+  const days = Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 30;
+  const from = new Date(Date.parse(nowIso) - days * 86_400_000).toISOString();
+  return { days, from, to: nowIso };
+}
+
+function weekStartBeijing(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '2026-01-05';
+  const d = new Date(ms + 8 * 3600_000);
+  const day = d.getUTCDay();
+  const diff = day === 0 ? -6 : 1 - day;
+  d.setUTCDate(d.getUTCDate() + diff);
+  return d.toISOString().slice(0, 10);
+}
+
+// Same public alias as the original portal's student list; native IDs remain internal.
+export function publicStudentId(id: string): string {
+  if (UUID_RE.test(id)) return id;
+  const h = crypto.createHash('sha256').update(id, 'utf8').digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+function studentMatches(attempt: ProjectedAttemptRow, studentId: string | undefined) {
+  return studentId === undefined || attempt.studentId === studentId || publicStudentId(attempt.studentId) === studentId;
+}
+
+function questionMeta(q: ProjectedQuestion) {
+  return {
+    type: q.question?.type ?? 'response', difficulty: q.question?.difficulty ?? 3,
+    knowledge: q.question?.knowledge ?? [], stemMd: q.question?.stemMd ?? `题目 ${q.nodeId}`,
+    ...(q.question?.options ? { options: q.question.options } : {}),
+  };
+}
+
+function answerText(q: ProjectedQuestion): string | null {
+  const payload = q.delivery?.entries[0]?.payload;
+  if (payload?.kind !== 'scalar') return null;
+  return typeof payload.value === 'string' ? payload.value : JSON.stringify(payload.value);
+}
+
+function studentAnswer(q: ProjectedQuestion): StudentAnswer | null {
+  const payload = q.delivery?.entries[0]?.payload;
+  return payload?.kind === 'scalar' && q.question ? studentAnswerFromScalar(q.question.type, payload.value) : null;
+}
+
+function releasedAssets(q: ProjectedQuestion) {
+  const assets = q.view.feedback?.assets;
+  return {
+    answers: assets?.['answer'] === undefined ? null : questionAnswersSchema.parse(assets['answer']),
+    solutionMd: assets?.['solution'] === undefined ? null : z.string().parse(assets['solution']),
+  };
+}
+
+function resultCounts(a: ProjectedAttemptRow) {
+  return {
+    correctCount: a.correctCount, totalCount: a.totalQuestions, pendingCount: a.pendingCount, pendingSelfReviewCount: 0,
+  };
+}
+
+export function qualifyingAttempts(attempts: readonly ProjectedAttemptRow[], range: ReturnType<typeof computeRange>, courseId?: string) {
+  return attempts.filter(a => a.submittedAt !== null && (!range.from || a.submittedAt >= range.from) && a.submittedAt <= range.to
+    && (!courseId || a.source.courseId === courseId) && (a.source.sourceType !== 'course' || a.source.attemptNo === 1));
+}
+
+export function questionStatistics(attempts: readonly ProjectedAttemptRow[]) {
+  const rows = new Map<string, { questionId: string; submittedCount: number; correctCount: number; wrongCount: number; pendingCount: number; times: number[]; sample: ProjectedQuestion; attempt: ProjectedAttemptRow }>();
+  for (const attempt of attempts) {
+    for (const question of attempt.questions.filter(q => q.required)) {
+      const row = rows.get(question.questionKey) ?? { questionId: question.questionKey, submittedCount: 0, correctCount: 0, wrongCount: 0, pendingCount: 0, times: [], sample: question, attempt };
+      row.submittedCount += 1;
+      if (question.outcome === 'correct') row.correctCount += 1;
+      else if (question.outcome !== undefined) row.wrongCount += 1;
+      else if (question.delivery?.entries.length) row.pendingCount += 1;
+      if (question.activeSec !== null) row.times.push(question.activeSec);
+      rows.set(question.questionKey, row);
+    }
+  }
+  return [...rows.values()];
+}
+
+function analyticsTotals(attempts: readonly ProjectedAttemptRow[]) {
+  const judgedCount = attempts.reduce((n, a) => n + a.correctCount + a.wrongCount, 0);
+  const correctCount = attempts.reduce((n, a) => n + a.correctCount, 0);
+  return { judgedCount, correctCount, pendingCount: attempts.reduce((n, a) => n + a.pendingCount, 0), selfJudgedCount: 0,
+    correctRate: judgedCount > 0 ? Number((correctCount / judgedCount).toFixed(4)) : null };
+}
+
+function analyticsOffline(attempts: readonly ProjectedAttemptRow[]) {
+  const activeSecTotal = attempts.reduce((sum, attempt) => sum + attempt.knownActiveSec, 0);
+  const offlineSecTotal = attempts.reduce((sum, attempt) => sum + attempt.offlineSecTotal, 0);
+  return { activeSecTotal, offlineSecTotal, offlineShare: activeSecTotal > 0 ? Math.min(1, offlineSecTotal / activeSecTotal) : 0 };
+}
+
+function analyticsTrend(attempts: readonly ProjectedAttemptRow[]) {
+  const weeks = new Map<string, ProjectedAttemptRow[]>();
+  for (const a of attempts) {
+    if (!a.submittedAt) continue;
+    const week = weekStartBeijing(a.submittedAt);
+    weeks.set(week, [...(weeks.get(week) ?? []), a]);
+  }
+  return [...weeks.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([weekStart, rows]) => ({ weekStart, attemptCount: rows.length, ...analyticsTotals(rows) }));
+}
+
+export async function buildAnalyticsOverview(
+  handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, nowIso: string,
+  daysRaw: string | undefined, focusDaysRaw: string | undefined, courseId?: string,
+) {
+  const range = computeRange(daysRaw, nowIso);
+  const parsedFocus = Number(focusDaysRaw);
+  const focusDays = Number.isFinite(parsedFocus) && parsedFocus >= 1 ? Math.floor(parsedFocus) : 14;
+  const focusFrom = new Date(Date.parse(nowIso) - focusDays * 86_400_000).toISOString();
+  const proj = await projectNamespaceRuns(handle, db, actor);
+  const students = z.array(z.object({ student_id: z.string(), display_name: z.string() })).parse(courseId
+    ? db.prepare(`SELECT s.student_id, s.display_name FROM host_students s INNER JOIN host_course_members m
+        ON m.student_id=s.student_id AND m.namespace_id=s.namespace_id WHERE s.namespace_id=? AND m.course_id=? ORDER BY s.display_name`).all(actor.namespaceId, courseId)
+    : db.prepare('SELECT student_id, display_name FROM host_students WHERE namespace_id=? ORDER BY display_name').all(actor.namespaceId));
+  const attempts = qualifyingAttempts(proj.attempts, range, courseId);
+  const focused = qualifyingAttempts(proj.attempts, { ...range, from: focusFrom }, courseId);
+  const focusPoints = questionStatistics(focused).filter(q => q.wrongCount > 0)
+    .sort((a, b) => b.wrongCount - a.wrongCount || a.questionId.localeCompare(b.questionId)).slice(0, 3).map(q => {
+      const wrong = proj.wrongQuestions.find(w => w.question.questionKey === q.questionId && focused.includes(w.attempt));
+      const sample = wrong?.question ?? q.sample; const attempt = wrong?.attempt ?? q.attempt;
+      const judged = q.correctCount + q.wrongCount;
+      return { knowledge: sample.question?.knowledge[0] ?? '未标注知识点', wrongCount: q.wrongCount, judgedCount: judged, selfJudgedCount: 0,
+        correctRate: judged > 0 ? Number((q.correctCount / judged).toFixed(4)) : null,
+        representative: { questionId: q.questionId, ...questionMeta(sample), attemptId: runIdToUuid(attempt.runId), studentId: publicStudentId(attempt.studentId),
+          studentName: attempt.studentName, answerText: answerText(sample), submittedAt: attempt.submittedAt } };
+    });
+  const data = {
+    range, focusDays,
+    matrix: buildLearningMatrix(db, actor.namespaceId, students, proj.attempts, courseId),
+    trend: analyticsTrend(attempts), focus: { focusDays, from: focusFrom, points: focusPoints },
+    pendingMarkCount: proj.attempts.filter(a => !courseId || a.source.courseId === courseId).reduce((n, a) => n + a.pendingCount, 0),
+    studentCount: students.length, redoCount: proj.attempts.filter(a => a.source.sourceType === 'course' && a.source.attemptNo > 1 && a.submittedAt
+      && (!range.from || a.submittedAt >= range.from) && a.submittedAt <= range.to && (!courseId || a.source.courseId === courseId)).length,
+    offline: analyticsOffline(attempts), overall: analyticsTotals(attempts),
+  };
+  analyticsOverviewDataSchema.parse(data);
+  return data;
+}
+
+export async function buildAnalyticsStudent(
+  handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, studentId: string, studentName: string,
+  archived: boolean, nowIso: string, daysRaw: string | undefined,
+) {
+  const range = computeRange(daysRaw, nowIso);
+  const proj = await projectNamespaceRuns(handle, db, actor);
+  const attempts = qualifyingAttempts(proj.attempts.filter(a => studentMatches(a, studentId)), range);
+  const knowledge = questionStatistics(attempts).map(q => {
+    const judgedCount = q.correctCount + q.wrongCount;
+    return { knowledge: q.sample.question?.knowledge[0] ?? '未标注知识点', correctCount: q.correctCount, wrongCount: q.wrongCount, pendingCount: q.pendingCount,
+      judgedCount, selfJudgedCount: 0, correctRate: judgedCount > 0 ? Number((q.correctCount / judgedCount).toFixed(4)) : null };
+  });
+  const wrongQuestions = proj.wrongQuestions.filter(w => attempts.includes(w.attempt)).map(w => ({
+    ...w.attempt.source, questionId: w.nodeId, attemptId: runIdToUuid(w.runId), ...questionMeta(w.question),
+    answerText: answerText(w.question), submittedAt: w.recordedAt, wrongCount: 1,
+  }));
+  const data = { studentId: publicStudentId(studentId), studentName, archived, range, trend: analyticsTrend(attempts), knowledge,
+    totals: analyticsTotals(attempts), anomalies: [], redo: [], wrongQuestions, offline: analyticsOffline(attempts), lectures: [] };
+  analyticsStudentDataSchema.parse(data);
+  return data;
+}
+
+export async function buildAnalyticsQuestions(
+  handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, nowIso: string, daysRaw: string | undefined,
+) {
+  const range = computeRange(daysRaw, nowIso);
+  const proj = await projectNamespaceRuns(handle, db, actor);
+  const questions = questionStatistics(qualifyingAttempts(proj.attempts, range)).map(q => {
+    const judgedCount = q.correctCount + q.wrongCount;
+    const times = [...q.times].sort((a, b) => a - b);
+    const middle = Math.floor(times.length / 2);
+    const median = times.length ? times.length % 2 ? times[middle] ?? null : ((times[middle - 1] ?? 0) + (times[middle] ?? 0)) / 2 : null;
+    return { questionId: q.questionId, unitId: q.sample.questionOrigin?.unitId ?? q.attempt.source.unitId, unitTitle: q.sample.questionOrigin?.unitTitle ?? q.attempt.source.unitTitle, ...questionMeta(q.sample),
+      submittedCount: q.submittedCount, judgedCount, correctCount: q.correctCount, wrongCount: q.wrongCount, pendingCount: q.pendingCount, selfJudgedCount: 0,
+      correctRate: judgedCount > 0 ? Number((q.correctCount / judgedCount).toFixed(4)) : null,
+      avgSec: times.length ? times.reduce((sum, value) => sum + value, 0) / times.length : null, medianSec: median, anomalyCount: 0,
+      wrongAnswers: [], lastSubmittedAt: q.attempt.submittedAt };
+  });
+  const data = { range, questions };
+  analyticsQuestionsDataSchema.parse(data);
+  return data;
+}
+
+export async function buildQuestionReview(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, studentId: string) {
+  const proj = await projectNamespaceRuns(handle, db, actor);
+  const questions = proj.wrongQuestions.filter(w => studentMatches(w.attempt, studentId)).map(w => ({
+    questionId: w.nodeId, attemptId: runIdToUuid(w.runId), ...questionMeta(w.question), finalCorrect: false,
+    studentFlag: null, hasCorrection: false, hasAiHelp: false, redoCount: 0, lastAt: w.recordedAt,
+  }));
+  return { total: questions.length, nextCursor: null, questions };
+}
+
+export interface AttemptListFilters {
+  readonly studentId?: string | undefined;
+  readonly courseId?: string | undefined;
+  readonly assignmentId?: string | undefined;
+  readonly sourceType?: string | undefined;
+  readonly status?: string | undefined;
+  readonly from?: string | undefined;
+  readonly to?: string | undefined;
+  readonly sort?: string | undefined;
+}
+
+export async function buildTeacherAttemptCards(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, filters: AttemptListFilters) {
+  const proj = await projectNamespaceRuns(handle, db, actor);
+  const rows = proj.attempts.filter(a => studentMatches(a, filters.studentId)
+    && (!filters.status || a.status === filters.status) && (!filters.sourceType || a.source.sourceType === filters.sourceType)
+    && (!filters.courseId || a.source.courseId === filters.courseId) && (!filters.assignmentId || a.source.assignmentId === filters.assignmentId)
+    && (!filters.from || (a.submittedAt ?? a.createdAt) >= filters.from) && (!filters.to || (a.submittedAt ?? a.createdAt) <= filters.to))
+    .map(a => ({ ...a.source, attemptId: runIdToUuid(a.runId), id: a.runId, runId: a.runId, studentId: publicStudentId(a.studentId), studentName: a.studentName,
+      unitCount: a.unitCount, questionCount: a.totalQuestions, status: a.status, scoreAuto: a.score, scoreFinal: a.status === 'graded' ? a.score : null,
+      correctCount: a.correctCount, wrongCount: a.wrongCount, pendingCount: a.pendingCount, submittedCount: a.answeredCount,
+      startedAt: a.createdAt, submittedAt: a.submittedAt, activeSec: a.activeSec, resultCounts: resultCounts(a) }));
+  const data = { attempts: rows, total: rows.length };
+  teacherAttemptListDataSchema.parse(data);
+  return data;
+}
+
+export async function buildTeacherAttemptDetail(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, runId: string) {
+  const proj = await projectNamespaceRuns(handle, db, actor);
+  const a = proj.attempts.find(r => r.runId === runId || runIdToUuid(r.runId) === runId);
+  if (!a) return null;
+  const questions = a.questions.map((q, index) => {
+    const submitted = a.submittedAt !== null;
+    const finalCorrect = submitted && q.outcome !== undefined ? q.outcome === 'correct' : null;
+    return { questionId: q.nodeId, responseId: submitted && q.delivery ? runIdToUuid(q.delivery.factId) : null,
+      ...(q.question && q.questionRevisionId ? { publicQuestion: { ...q.question, questionRevisionId: q.questionRevisionId } } : {}),
+      no: index + 1, unitId: a.source.unitId ?? a.specId, unitTitle: a.source.unitTitle ?? a.specId, ...questionMeta(q),
+      answer: studentAnswer(q), autoCorrect: finalCorrect, finalCorrect, answered: Boolean(q.delivery?.entries.length), studentFlag: null,
+      teacherMark: null, teacherComment: null, ink: null, hasScratch: false, materialIds: [], memoSequences: [], activeSec: q.activeSec,
+      hintsUsed: q.view.observations?.filter(o => o.observationType === 'hint').length ?? 0,
+      changeCount: q.view.attempts?.reduce((n, att) => n + att.deliveries.length, 0) ?? 0,
+      ...(submitted ? releasedAssets(q) : {}),
+    };
+  });
+  const data = { ...a.source, attemptId: runIdToUuid(a.runId), studentId: publicStudentId(a.studentId), studentName: a.studentName,
+    status: a.status, scoreAuto: a.score, scoreFinal: a.status === 'graded' ? a.score : null, correctCount: a.correctCount,
+    wrongCount: a.wrongCount, notDoneCount: a.unansweredCount, pendingCount: a.pendingCount, selfReviewPendingCount: 0,
+    startedAt: a.createdAt, submittedAt: a.submittedAt, activeSec: a.activeSec, resultCounts: resultCounts(a), questions };
+  teacherAttemptDetailDataSchema.parse(data);
+  return data;
+}
+
+export async function buildPendingMarkCards(
+  handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, filters: { studentId?: string | undefined },
+) {
+  const proj = await projectNamespaceRuns(handle, db, actor);
+  const marks = proj.pendingMarks.filter(m => studentMatches(m.attempt, filters.studentId)).map(m => ({
+    ...m.attempt.source, id: m.id, responseId: runIdToUuid(m.deliveryId), attemptId: runIdToUuid(m.runId), runId: m.runId,
+    questionId: m.nodeId, nodeId: m.nodeId, deliveryId: m.deliveryId, slotId: m.slotId, studentId: publicStudentId(m.studentId), studentName: m.studentName,
+    ...questionMeta(m.question), answers: releasedAssets(m.question).answers, answerText: answerText(m.question), ink: null, activeSec: m.question.activeSec,
+    submittedAt: m.submittedAt, hasScratch: false, materialIds: [], memoSequences: [],
+    hintsUsed: m.question.view.observations?.filter(o => o.observationType === 'hint').length ?? 0,
+    changeCount: m.question.view.attempts?.reduce((n, a) => n + a.deliveries.length, 0) ?? 0,
+  }));
+  const data = { marks };
+  pendingMarkListDataSchema.parse(data);
+  return data;
+}

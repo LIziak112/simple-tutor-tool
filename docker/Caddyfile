@@ -1,0 +1,6 @@
+# Production uses Secure session cookies regardless of PUBLIC_URL.
+# PUBLIC_URL must be an HTTPS origin with no path; DNS and ports 80/443 must
+# reach this host. Do not deploy an HTTP-only site as a workaround.
+{$PUBLIC_URL} {
+	reverse_proxy app:8787
+}

@@ -1,0 +1,299 @@
+/**
+ * @ownclass/ink-kit — Pure UI Ink Primitives Layer (P1-8 hardened)
+ *
+ * Architectural boundary: MUST NEVER depend on `@learning-kernel/*` or `@ownclass/cognitive-core`.
+ */
+
+export interface InkStrokePoint {
+  readonly x: number;
+  readonly y: number;
+  readonly pressure: number;
+  readonly timestampMs: number;
+}
+
+export interface InkKitStroke {
+  readonly strokeId: string;
+  readonly tool: 'pen' | 'highlighter';
+  readonly color: string;
+  readonly width: number;
+  readonly points: readonly InkStrokePoint[];
+  readonly deleted?: boolean;
+  readonly layoutRevision?: number;
+}
+
+export interface PointerSample {
+  readonly pointerId: number;
+  readonly pointerType: 'pen' | 'touch' | 'mouse';
+  readonly x: number;
+  readonly y: number;
+  readonly pressure: number;
+  readonly contactWidth?: number;
+  readonly contactHeight?: number;
+  readonly timestampMs: number;
+}
+
+export interface PalmRejectionConfig {
+  readonly rejectTouchWhenPenSeen: boolean;
+  readonly maxTouchContactPx: number;
+}
+
+export const DEFAULT_PALM_REJECTION: PalmRejectionConfig = {
+  rejectTouchWhenPenSeen: true,
+  maxTouchContactPx: 32,
+};
+
+export interface InkToolbarState {
+  readonly activeTool: 'pen' | 'highlighter' | 'eraser';
+  readonly color: string;
+  readonly width: number;
+  readonly eraserRadiusPx: number;
+}
+
+export const DEFAULT_INK_TOOLBAR: InkToolbarState = {
+  activeTool: 'pen',
+  color: '#0F172A',
+  width: 2.5,
+  eraserRadiusPx: 12,
+};
+
+function parseMaxStrokeSeq(strokes: readonly InkKitStroke[]): number {
+  let max = 0;
+  for (const s of strokes) {
+    const m = /^stk_(\d+)$/.exec(s.strokeId);
+    if (m && m[1]) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n > max) max = n;
+    }
+  }
+  return Math.max(max, strokes.length);
+}
+
+/**
+ * Pure UI Ink Engine: palm rejection, stroke capture, press-gated tombstone erasing,
+ * single-step undo across dual-segment splits, and pointerCancel handling.
+ */
+export class InkCanvasEngine {
+  private strokes: InkKitStroke[];
+  private undoStack: InkKitStroke[][] = [];
+  private redoStack: InkKitStroke[][] = [];
+  private activeStroke: {
+    readonly pointerId: number;
+    strokeId: string;
+    tool: 'pen' | 'highlighter';
+    color: string;
+    width: number;
+    layoutRevision: number;
+    points: InkStrokePoint[];
+    undoPushedForGesture: boolean;
+  } | null = null;
+  private erasingPointerId: number | null = null;
+  private seenPen = false;
+  private strokeSeq: number;
+  private toolbar: InkToolbarState;
+  private readonly palmConfig: PalmRejectionConfig;
+  private readonly maxHistory: number;
+
+  constructor(options?: {
+    readonly initialStrokes?: readonly InkKitStroke[];
+    readonly toolbar?: Partial<InkToolbarState>;
+    readonly palmConfig?: Partial<PalmRejectionConfig>;
+    readonly maxHistory?: number;
+  }) {
+    this.strokes = (options?.initialStrokes ?? []).map((s) => ({ ...s, points: [...s.points] }));
+    this.strokeSeq = parseMaxStrokeSeq(this.strokes);
+    this.toolbar = { ...DEFAULT_INK_TOOLBAR, ...(options?.toolbar ?? {}) };
+    this.palmConfig = { ...DEFAULT_PALM_REJECTION, ...(options?.palmConfig ?? {}) };
+    this.maxHistory = options?.maxHistory ?? 100;
+  }
+
+  getToolbar(): InkToolbarState {
+    return this.toolbar;
+  }
+
+  setToolbar(patch: Partial<InkToolbarState>): void {
+    this.toolbar = { ...this.toolbar, ...patch };
+  }
+
+  getStrokes(): readonly InkKitStroke[] {
+    return this.strokes;
+  }
+
+  getVisibleStrokes(): readonly InkKitStroke[] {
+    return this.strokes.filter((s) => s.deleted !== true);
+  }
+
+  isDrawing(): boolean {
+    return this.activeStroke !== null;
+  }
+
+  isPalmRejected(sample: PointerSample): boolean {
+    if (sample.pointerType === 'pen') {
+      this.seenPen = true;
+      return false;
+    }
+    if (sample.pointerType === 'touch') {
+      if (this.palmConfig.rejectTouchWhenPenSeen && this.seenPen) return true;
+      if (
+        (sample.contactWidth !== undefined && sample.contactWidth > this.palmConfig.maxTouchContactPx) ||
+        (sample.contactHeight !== undefined && sample.contactHeight > this.palmConfig.maxTouchContactPx)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private pushUndoSnapshot(): void {
+    this.undoStack.push(this.strokes.map((s) => ({ ...s, points: [...s.points] })));
+    if (this.undoStack.length > this.maxHistory) this.undoStack.shift();
+    this.redoStack = [];
+  }
+
+  onPointerDown(sample: PointerSample, layoutRevision = 0): { readonly accepted: boolean; readonly erasedIds?: readonly string[] } {
+    if (this.isPalmRejected(sample)) return { accepted: false };
+
+    if (this.toolbar.activeTool === 'eraser') {
+      this.erasingPointerId = sample.pointerId;
+      const erasedIds = this.eraseAt(sample.x, sample.y);
+      return { accepted: true, erasedIds };
+    }
+
+    // Ignore secondary pointers while a primary stroke is already in progress
+    if (this.activeStroke && this.activeStroke.pointerId !== sample.pointerId) {
+      return { accepted: false };
+    }
+
+    this.strokeSeq += 1;
+    this.activeStroke = {
+      pointerId: sample.pointerId,
+      strokeId: `stk_${this.strokeSeq}`,
+      tool: this.toolbar.activeTool,
+      color: this.toolbar.color,
+      width: this.toolbar.width,
+      layoutRevision,
+      points: [{ x: sample.x, y: sample.y, pressure: sample.pressure, timestampMs: sample.timestampMs }],
+      undoPushedForGesture: false,
+    };
+    return { accepted: true };
+  }
+
+  onPointerMove(sample: PointerSample): { readonly accepted: boolean; readonly erasedIds?: readonly string[] } {
+    if (this.toolbar.activeTool === 'eraser') {
+      // P1-8 FIX: Never erase on hover; require active pressed erasingPointerId!
+      if (this.erasingPointerId !== sample.pointerId || this.isPalmRejected(sample)) {
+        return { accepted: false };
+      }
+      return { accepted: true, erasedIds: this.eraseAt(sample.x, sample.y) };
+    }
+    if (!this.activeStroke || this.activeStroke.pointerId !== sample.pointerId) {
+      return { accepted: false };
+    }
+    this.activeStroke.points.push({
+      x: sample.x,
+      y: sample.y,
+      pressure: sample.pressure,
+      timestampMs: sample.timestampMs,
+    });
+    return { accepted: true };
+  }
+
+  onPointerUp(pointerId: number): InkKitStroke | null {
+    if (this.erasingPointerId === pointerId) {
+      this.erasingPointerId = null;
+      return null;
+    }
+    if (!this.activeStroke || this.activeStroke.pointerId !== pointerId) return null;
+    const finalized: InkKitStroke = {
+      strokeId: this.activeStroke.strokeId,
+      tool: this.activeStroke.tool,
+      color: this.activeStroke.color,
+      width: this.activeStroke.width,
+      layoutRevision: this.activeStroke.layoutRevision,
+      points: [...this.activeStroke.points],
+    };
+    if (!this.activeStroke.undoPushedForGesture) {
+      this.pushUndoSnapshot();
+    }
+    this.strokes = [...this.strokes, finalized];
+    this.activeStroke = null;
+    return finalized;
+  }
+
+  onPointerCancel(pointerId: number): void {
+    if (this.erasingPointerId === pointerId) {
+      this.erasingPointerId = null;
+    }
+    if (this.activeStroke && this.activeStroke.pointerId === pointerId) {
+      this.activeStroke = null;
+    }
+  }
+
+  /**
+   * Zero-tear dual-segment stroke closure (W-A6 / W-6, P1-8 single-undo hardened):
+   * Pushes undo snapshot at most once per continuous gesture so one Undo reverts the entire split stroke.
+   */
+  splitActiveStrokeOnLayoutShift(nextLayoutRevision: number, remappedResumePoint?: InkStrokePoint): InkKitStroke | null {
+    if (!this.activeStroke) return null;
+    if (!this.activeStroke.undoPushedForGesture) {
+      this.pushUndoSnapshot();
+      this.activeStroke.undoPushedForGesture = true;
+    }
+    const sealed: InkKitStroke = {
+      strokeId: this.activeStroke.strokeId,
+      tool: this.activeStroke.tool,
+      color: this.activeStroke.color,
+      width: this.activeStroke.width,
+      layoutRevision: this.activeStroke.layoutRevision,
+      points: [...this.activeStroke.points],
+    };
+    this.strokes = [...this.strokes, sealed];
+
+    const lastPt = remappedResumePoint ?? this.activeStroke.points.at(-1);
+    this.strokeSeq += 1;
+    this.activeStroke = {
+      ...this.activeStroke,
+      strokeId: `stk_${this.strokeSeq}`,
+      layoutRevision: nextLayoutRevision,
+      points: lastPt ? [lastPt] : [],
+    };
+    return sealed;
+  }
+
+  private eraseAt(x: number, y: number): readonly string[] {
+    const r2 = this.toolbar.eraserRadiusPx * this.toolbar.eraserRadiusPx;
+    const hitIds: string[] = [];
+    for (const s of this.strokes) {
+      if (s.deleted === true) continue;
+      const hit = s.points.some((p) => {
+        const dx = p.x - x;
+        const dy = p.y - y;
+        return dx * dx + dy * dy <= r2;
+      });
+      if (hit) hitIds.push(s.strokeId);
+    }
+    if (hitIds.length === 0) return [];
+    this.pushUndoSnapshot();
+    const hitSet = new Set(hitIds);
+    this.strokes = this.strokes.map((s) => (hitSet.has(s.strokeId) ? { ...s, deleted: true } : s));
+    return hitIds;
+  }
+
+  undo(): boolean {
+    if (this.activeStroke) {
+      this.activeStroke = null;
+    }
+    const prev = this.undoStack.pop();
+    if (!prev) return false;
+    this.redoStack.push(this.strokes.map((s) => ({ ...s, points: [...s.points] })));
+    this.strokes = prev;
+    return true;
+  }
+
+  redo(): boolean {
+    const next = this.redoStack.pop();
+    if (!next) return false;
+    this.undoStack.push(this.strokes.map((s) => ({ ...s, points: [...s.points] })));
+    this.strokes = next;
+    return true;
+  }
+}

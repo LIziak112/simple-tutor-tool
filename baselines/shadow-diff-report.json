@@ -1,0 +1,389 @@
+{
+  "sourceRepo": "simple-tutor-tool",
+  "totalCases": 13,
+  "totalMatchedFields": 456,
+  "totalExpectedFixDiffs": 26,
+  "regressionCount": 0,
+  "pendingCount": 0,
+  "caseSummaries": [
+    {
+      "caseId": "case_01_immediate_lock_on_submit_and_autofinish",
+      "title": "逐节点即时提交一次锁定、禁改、渐进反馈隐藏汇总与末题提交后自动结卷计分",
+      "checkpointsChecked": 3,
+      "matchedFields": 20,
+      "diffsFound": 2
+    },
+    {
+      "caseId": "case_02_progressive_hints_amend_and_post_submit_hint",
+      "title": "交卷前分级打开提示与重复打开幂等、改选修正后整卷提交及交卷后继续解锁剩余提示",
+      "checkpointsChecked": 5,
+      "matchedFields": 30,
+      "diffsFound": 2
+    },
+    {
+      "caseId": "case_03_explicit_empty_submit_vs_passive_skip",
+      "title": "显式空交自动打标并记错进入错题集，而整卷被动漏做同样判错却不计入错题数量与错题集",
+      "checkpointsChecked": 2,
+      "matchedFields": 15,
+      "diffsFound": 1
+    },
+    {
+      "caseId": "case_04_self_review_teacher_override_and_revoke",
+      "title": "自评确认与撤回、人工批改覆盖后禁止自评、以及撤销人工批改后原自评结果静默复活",
+      "checkpointsChecked": 8,
+      "matchedFields": 96,
+      "diffsFound": 0
+    },
+    {
+      "caseId": "case_05_objective_override_revoke_and_rubric_isolation",
+      "title": "评分量表自评与教师最终量表决定均不修改二值对错及汇总分数，而人工改判客观题可被撤销并还原为原自动判分",
+      "checkpointsChecked": 4,
+      "matchedFields": 40,
+      "diffsFound": 0
+    },
+    {
+      "caseId": "case_06_multi_slot_validation_and_partial_fill",
+      "title": "多槽位题型的空值回退未答、部分填答允许暂存，以及配对去重、排序禁止干扰项与固定位偏移在保存期拦截",
+      "checkpointsChecked": 4,
+      "matchedFields": 41,
+      "diffsFound": 3
+    },
+    {
+      "caseId": "case_07_blind_deadline_release_and_extension",
+      "title": "截止后公布策略下的盲批视图隔离、到点自动放开结果，以及延后截止时间后已放开结果被重新隐藏",
+      "checkpointsChecked": 6,
+      "matchedFields": 45,
+      "diffsFound": 3
+    },
+    {
+      "caseId": "case_08_mid_run_feedback_policy_tightening",
+      "title": "渐进模式中途收紧策略后，已查看结果的提交节点变为受限、未交节点禁逐题提交，但整卷提交保留首题并一同公开",
+      "checkpointsChecked": 4,
+      "matchedFields": 23,
+      "diffsFound": 5
+    },
+    {
+      "caseId": "case_09_deferred_feedback_partial_settlement_and_tightening",
+      "title": "自选交卷后反馈时禁止单题提交却仍可执行局部结算并立即解锁单题答案，随后全局收紧策略又将其收回隐藏",
+      "checkpointsChecked": 3,
+      "matchedFields": 17,
+      "diffsFound": 1
+    },
+    {
+      "caseId": "case_10_timed_grace_window_and_locked_confirmation",
+      "title": "限时作答三阶段状态机：宽限期内允许改草稿但禁逐题提交，锁定期禁改稿且整卷提交须带保存确认（提前带确认反而被拒）",
+      "checkpointsChecked": 6,
+      "matchedFields": 35,
+      "diffsFound": 5
+    },
+    {
+      "caseId": "case_11_handwritten_artifact_blank_answer_and_legacy_auto_solve",
+      "title": "历史解答题数值等价自动判对、现行参考自评关闭自动判分，以及仅有正式手写笔迹且终值留空时计已答并转入待批",
+      "checkpointsChecked": 1,
+      "matchedFields": 12,
+      "diffsFound": 0
+    },
+    {
+      "caseId": "case_12_embedded_live_summary_and_mid_run_reviewer_verdict",
+      "title": "嵌入讲义的即时统计忽略未交草稿并仅计已提交节点、作答中途人工批改立即向学生显露，末题交卷后自动结卷",
+      "checkpointsChecked": 4,
+      "matchedFields": 48,
+      "diffsFound": 0
+    },
+    {
+      "caseId": "case_13_uncertain_flag_lock_and_mid_run_override_on_submitted_node",
+      "title": "标记不确定并逐题提交答对锁定后禁删标记，教师中途改判错在草稿期被遮蔽，整卷提交不重评已交节点并触发改判进入错题集",
+      "checkpointsChecked": 5,
+      "matchedFields": 34,
+      "diffsFound": 4
+    }
+  ],
+  "diffs": [
+    {
+      "diffId": "diff_001",
+      "caseId": "case_01_immediate_lock_on_submit_and_autofinish",
+      "afterStep": 3,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_002",
+      "caseId": "case_01_immediate_lock_on_submit_and_autofinish",
+      "afterStep": 4,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_003",
+      "caseId": "case_02_progressive_hints_amend_and_post_submit_hint",
+      "afterStep": 1,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_004",
+      "caseId": "case_02_progressive_hints_amend_and_post_submit_hint",
+      "afterStep": 2,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_005",
+      "caseId": "case_03_explicit_empty_submit_vs_passive_skip",
+      "afterStep": 2,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_006",
+      "caseId": "case_06_multi_slot_validation_and_partial_fill",
+      "afterStep": 6,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_007",
+      "caseId": "case_06_multi_slot_validation_and_partial_fill",
+      "afterStep": 7,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_008",
+      "caseId": "case_06_multi_slot_validation_and_partial_fill",
+      "afterStep": 8,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_009",
+      "caseId": "case_07_blind_deadline_release_and_extension",
+      "afterStep": 7,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_010",
+      "caseId": "case_07_blind_deadline_release_and_extension",
+      "afterStep": 7,
+      "viewer": "learner",
+      "field": "nodes.n1.visibleOutcome",
+      "legacyValue": "hidden",
+      "kernelV27Value": "correct",
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：v2.7 reviewReleased 单调不回退，延长截止不撤回已公开结果。"
+    },
+    {
+      "diffId": "diff_011",
+      "caseId": "case_07_blind_deadline_release_and_extension",
+      "afterStep": 7,
+      "viewer": "learner",
+      "field": "nodes.n2.visibleOutcome",
+      "legacyValue": "hidden",
+      "kernelV27Value": "correct",
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：v2.7 reviewReleased 单调不回退，延长截止不撤回已公开结果。"
+    },
+    {
+      "diffId": "diff_012",
+      "caseId": "case_08_mid_run_feedback_policy_tightening",
+      "afterStep": 3,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_013",
+      "caseId": "case_08_mid_run_feedback_policy_tightening",
+      "afterStep": 4,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_014",
+      "caseId": "case_08_mid_run_feedback_policy_tightening",
+      "afterStep": 4,
+      "viewer": "learner",
+      "field": "nodes.n1.visibleOutcome",
+      "legacyValue": "hidden",
+      "kernelV27Value": "correct",
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：v2.7 公理 A2 冻结运行期策略，杜绝中途收紧回退已看反馈与延迟模式局部结算后门。"
+    },
+    {
+      "diffId": "diff_015",
+      "caseId": "case_08_mid_run_feedback_policy_tightening",
+      "afterStep": 5,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_016",
+      "caseId": "case_08_mid_run_feedback_policy_tightening",
+      "afterStep": 5,
+      "viewer": "learner",
+      "field": "nodes.n1.visibleOutcome",
+      "legacyValue": "hidden",
+      "kernelV27Value": "correct",
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：v2.7 公理 A2 冻结运行期策略，杜绝中途收紧回退已看反馈与延迟模式局部结算后门。"
+    },
+    {
+      "diffId": "diff_017",
+      "caseId": "case_09_deferred_feedback_partial_settlement_and_tightening",
+      "afterStep": 4,
+      "viewer": "learner",
+      "field": "nodes.n1.visibleOutcome",
+      "legacyValue": "correct",
+      "kernelV27Value": null,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：v2.7 公理 A2 冻结运行期策略，杜绝中途收紧回退已看反馈与延迟模式局部结算后门。"
+    },
+    {
+      "diffId": "diff_018",
+      "caseId": "case_10_timed_grace_window_and_locked_confirmation",
+      "afterStep": 2,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_019",
+      "caseId": "case_10_timed_grace_window_and_locked_confirmation",
+      "afterStep": 3,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_020",
+      "caseId": "case_10_timed_grace_window_and_locked_confirmation",
+      "afterStep": 4,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_021",
+      "caseId": "case_10_timed_grace_window_and_locked_confirmation",
+      "afterStep": 5,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_022",
+      "caseId": "case_10_timed_grace_window_and_locked_confirmation",
+      "afterStep": 6,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_023",
+      "caseId": "case_13_uncertain_flag_lock_and_mid_run_override_on_submitted_node",
+      "afterStep": 3,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_024",
+      "caseId": "case_13_uncertain_flag_lock_and_mid_run_override_on_submitted_node",
+      "afterStep": 4,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_025",
+      "caseId": "case_13_uncertain_flag_lock_and_mid_run_override_on_submitted_node",
+      "afterStep": 5,
+      "viewer": "learner",
+      "field": "summary.visible",
+      "legacyValue": false,
+      "kernelV27Value": true,
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：非盲批模式内核统一返回 summary，由前端控制展示；同时解决 case_07 延时撤回已公布复盘与 case_01/12 口径分裂。"
+    },
+    {
+      "diffId": "diff_026",
+      "caseId": "case_13_uncertain_flag_lock_and_mid_run_override_on_submitted_node",
+      "afterStep": 5,
+      "viewer": "learner",
+      "field": "nodes.n1.visibleOutcome",
+      "legacyValue": "correct",
+      "kernelV27Value": "incorrect",
+      "adjudication": "EXPECTED_FIX",
+      "rationale": "已签字裁定：v2.7 非盲批模式下高优 manual 通道改判立即生效，不再草稿期遮蔽教师改判。"
+    }
+  ]
+}

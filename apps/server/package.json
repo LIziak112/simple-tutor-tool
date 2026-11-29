@@ -1,0 +1,33 @@
+{
+  "name": "@ownclass/server",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/v3-app.js",
+  "types": "./dist/v3-app.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "@learning-kernel/core": "2.7.0",
+    "@learning-kernel/runtime": "2.7.0",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "@ownclass/annotation-store": "1.0.0",
+    "@ownclass/authority-store": "1.0.0",
+    "@ownclass/cognitive-core": "1.0.0",
+    "@ownclass/plugins": "2.7.0",
+    "@tutor/contract": "0.0.0",
+    "@tutor/grading": "0.0.0",
+    "@tutor/md-dsl": "0.0.0",
+    "hono": "^4.6.0",
+    "saxes": "6.0.0",
+    "yauzl": "^3.4.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@types/yauzl": "^3.4.0"
+  }
+}

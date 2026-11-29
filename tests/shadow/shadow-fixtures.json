@@ -1,0 +1,2533 @@
+{
+  "sourceRepo": "simple-tutor-tool",
+  "extractedAt": "2026-11-25T03:08:00+08:00",
+  "cases": [
+    {
+      "caseId": "case_01_immediate_lock_on_submit_and_autofinish",
+      "title": "逐节点即时提交一次锁定、禁改、渐进反馈隐藏汇总与末题提交后自动结卷计分",
+      "sourceRef": "apps/server/src/services/attempt-practice-submit.ts#commitPracticeQuestion; apps/server/src/services/attempt-question-feedback.ts#getPracticeQuestionFeedback, nullTeacherFieldsOf; apps/server/src/services/attempt-final-outcome.ts#attemptFinalOutcomeOf; apps/server/src/services/attempt-answer.ts#saveDraftAnswer; apps/server/src/routes/student-practice-question-submit.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              {
+                "slotId": "s1",
+                "inputKind": "scalar",
+                "hasAutoEvaluator": true,
+                "evidenceTier": "primary"
+              }
+            ]
+          },
+          {
+            "nodeId": "n2",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              {
+                "slotId": "s1",
+                "inputKind": "scalar",
+                "hasAutoEvaluator": true,
+                "evidenceTier": "primary"
+              }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "after_any_submit",
+          "feedbackMode": "progressive",
+          "allowPerNodeBreakdown": true,
+          "progressiveHintsCount": 0,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_only",
+          "timingMode": "none",
+          "limitSeconds": null
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 0,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "B" }]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 2,
+          "tSec": 60,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n1",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "B" }]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 3,
+          "tSec": 60,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": {
+            "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": [] }
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 4,
+          "tSec": 90,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "A" }],
+            "expectRejected": true
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 5,
+          "tSec": 120,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n2",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": false }]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 6,
+          "tSec": 120,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n2",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": false }]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 7,
+          "tSec": 120,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": {
+            "verdict": { "lane": "auto", "outcome": "incorrect", "score": 0, "tags": [] }
+          },
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 3,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": {
+              "unlocked": true,
+              "completed": true,
+              "locked": true,
+              "visibleOutcome": "correct",
+              "visibleAssets": ["explanation"],
+              "canRetry": false,
+              "canReveal": false
+            },
+            "n2": {
+              "unlocked": true,
+              "completed": false,
+              "locked": false,
+              "visibleOutcome": null,
+              "visibleAssets": [],
+              "canRetry": true,
+              "canReveal": false
+            }
+          },
+          "summary": {
+            "visible": false,
+            "numerator": 0,
+            "denominator": 2,
+            "objectiveCorrect": 0,
+            "selfPassed": 0
+          }
+        },
+        {
+          "afterStep": 4,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": {
+              "unlocked": true,
+              "completed": true,
+              "locked": true,
+              "visibleOutcome": "correct",
+              "visibleAssets": ["explanation"],
+              "canRetry": false,
+              "canReveal": false
+            },
+            "n2": {
+              "unlocked": true,
+              "completed": false,
+              "locked": false,
+              "visibleOutcome": null,
+              "visibleAssets": [],
+              "canRetry": true,
+              "canReveal": false
+            }
+          },
+          "summary": {
+            "visible": false,
+            "numerator": 0,
+            "denominator": 2,
+            "objectiveCorrect": 0,
+            "selfPassed": 0
+          }
+        },
+        {
+          "afterStep": 7,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": {
+              "unlocked": true,
+              "completed": true,
+              "locked": true,
+              "visibleOutcome": "correct",
+              "visibleAssets": ["explanation"],
+              "canRetry": false,
+              "canReveal": false
+            },
+            "n2": {
+              "unlocked": true,
+              "completed": true,
+              "locked": true,
+              "visibleOutcome": "incorrect",
+              "visibleAssets": ["explanation"],
+              "canRetry": false,
+              "canReveal": false
+            }
+          },
+          "summary": {
+            "visible": true,
+            "numerator": 1,
+            "denominator": 2,
+            "objectiveCorrect": 1,
+            "selfPassed": 0
+          }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "作答尚未整体交卷前，独立练习的单题即时反馈接口已存储并生效最终判定，却在单题响应投影中把最终判定字段刻意置空而仅返回自动判定字段；且整卷详情在未交卷前完全不返回汇总统计，直至末题提交自动触发结卷。"
+      ]
+    },
+    {
+      "caseId": "case_02_progressive_hints_amend_and_post_submit_hint",
+      "title": "交卷前分级打开提示与重复打开幂等、改选修正后整卷提交及交卷后继续解锁剩余提示",
+      "sourceRef": "apps/server/src/services/hint-service.ts#openHint; apps/server/src/services/attempt-answer.ts#saveDraftAnswer; apps/server/src/services/attempt-whole-submit.ts#submitAttempt; apps/server/src/routes/student-hints.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              {
+                "slotId": "s1",
+                "inputKind": "scalar",
+                "hasAutoEvaluator": true,
+                "evidenceTier": "primary"
+              }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "after_any_submit",
+          "feedbackMode": "immediate_full",
+          "allowPerNodeBreakdown": true,
+          "progressiveHintsCount": 2,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_only",
+          "timingMode": "none",
+          "limitSeconds": null
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 0,
+          "actor": "learner",
+          "action": "hint",
+          "nodeId": "n1",
+          "payload": { "hintIndex": 0 },
+          "checkAfterStep": true
+        },
+        {
+          "step": 2,
+          "tSec": 10,
+          "actor": "learner",
+          "action": "hint",
+          "nodeId": "n1",
+          "payload": { "hintIndex": 0, "duplicate": true },
+          "checkAfterStep": true
+        },
+        {
+          "step": 3,
+          "tSec": 20,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "B" }]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 4,
+          "tSec": 30,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "A" }]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 5,
+          "tSec": 60,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n1",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "A" }]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 6,
+          "tSec": 60,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": {
+            "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": ["changed_twice"] }
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 7,
+          "tSec": 90,
+          "actor": "learner",
+          "action": "hint",
+          "nodeId": "n1",
+          "payload": { "hintIndex": 1 },
+          "checkAfterStep": true
+        },
+        {
+          "step": 8,
+          "tSec": 100,
+          "actor": "learner",
+          "action": "hint",
+          "nodeId": "n1",
+          "payload": { "hintIndex": 2, "expectRejected": true },
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 1,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": {
+              "unlocked": true,
+              "completed": false,
+              "locked": false,
+              "visibleOutcome": null,
+              "visibleAssets": ["hint_0"],
+              "canRetry": true,
+              "canReveal": false
+            }
+          },
+          "summary": {
+            "visible": false,
+            "numerator": 0,
+            "denominator": 1,
+            "objectiveCorrect": 0,
+            "selfPassed": 0
+          }
+        },
+        {
+          "afterStep": 2,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": {
+              "unlocked": true,
+              "completed": false,
+              "locked": false,
+              "visibleOutcome": null,
+              "visibleAssets": ["hint_0"],
+              "canRetry": true,
+              "canReveal": false
+            }
+          },
+          "summary": {
+            "visible": false,
+            "numerator": 0,
+            "denominator": 1,
+            "objectiveCorrect": 0,
+            "selfPassed": 0
+          }
+        },
+        {
+          "afterStep": 6,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": {
+              "unlocked": true,
+              "completed": true,
+              "locked": true,
+              "visibleOutcome": "correct",
+              "visibleAssets": ["hint_0", "explanation"],
+              "canRetry": false,
+              "canReveal": false
+            }
+          },
+          "summary": {
+            "visible": true,
+            "numerator": 1,
+            "denominator": 1,
+            "objectiveCorrect": 1,
+            "selfPassed": 0
+          }
+        },
+        {
+          "afterStep": 7,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": {
+              "unlocked": true,
+              "completed": true,
+              "locked": true,
+              "visibleOutcome": "correct",
+              "visibleAssets": ["hint_0", "hint_1", "explanation"],
+              "canRetry": false,
+              "canReveal": false
+            }
+          },
+          "summary": {
+            "visible": true,
+            "numerator": 1,
+            "denominator": 1,
+            "objectiveCorrect": 1,
+            "selfPassed": 0
+          }
+        },
+        {
+          "afterStep": 8,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": {
+              "unlocked": true,
+              "completed": true,
+              "locked": true,
+              "visibleOutcome": "correct",
+              "visibleAssets": ["hint_0", "hint_1", "explanation"],
+              "canRetry": false,
+              "canReveal": false
+            }
+          },
+          "summary": {
+            "visible": true,
+            "numerator": 1,
+            "denominator": 1,
+            "objectiveCorrect": 1,
+            "selfPassed": 0
+          }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "交卷锁题后仍允许按索引打开此前未查看的提示，且不要求严格按 0、1 顺序递增打开（越界索引则报错拒绝）。"
+      ]
+    },
+    {
+      "caseId": "case_03_explicit_empty_submit_vs_passive_skip",
+      "title": "显式空交自动打标并记错进入错题集，而整卷被动漏做同样判错却不计入错题数量与错题集",
+      "sourceRef": "apps/server/src/services/attempt-practice-submit.ts#commitPracticeQuestion; apps/server/src/services/attempt-whole-submit.ts#submitAttempt; apps/server/src/services/attempt-score-summary.ts#scoreSummaryOf; packages/grading/src/grade.ts#grade; apps/server/src/services/wrong-questions.ts#listWrongQuestions; apps/server/src/routes/student-wrong-questions.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              {
+                "slotId": "s1",
+                "inputKind": "explicit_blank",
+                "hasAutoEvaluator": true,
+                "evidenceTier": "primary"
+              }
+            ]
+          },
+          {
+            "nodeId": "n2",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              {
+                "slotId": "s1",
+                "inputKind": "scalar",
+                "hasAutoEvaluator": true,
+                "evidenceTier": "primary"
+              }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "after_any_submit",
+          "feedbackMode": "progressive",
+          "allowPerNodeBreakdown": true,
+          "progressiveHintsCount": 0,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_only",
+          "timingMode": "none",
+          "limitSeconds": null
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 60,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n1",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "explicit_blank", "value": null }]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 2,
+          "tSec": 60,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": {
+            "verdict": { "lane": "auto", "outcome": "incorrect", "score": 0, "tags": ["uncertain", "empty_commit"] }
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 3,
+          "tSec": 120,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n2",
+          "payload": {
+            "entries": [],
+            "passiveWholeSubmit": true
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 4,
+          "tSec": 120,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": {
+            "verdict": { "lane": "auto", "outcome": "incorrect", "score": 0, "tags": ["unanswered"] }
+          },
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 2,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": {
+              "unlocked": true,
+              "completed": true,
+              "locked": true,
+              "visibleOutcome": "incorrect",
+              "visibleAssets": ["explanation"],
+              "canRetry": false,
+              "canReveal": false
+            },
+            "n2": {
+              "unlocked": true,
+              "completed": false,
+              "locked": false,
+              "visibleOutcome": null,
+              "visibleAssets": [],
+              "canRetry": true,
+              "canReveal": false
+            }
+          },
+          "summary": {
+            "visible": false,
+            "numerator": 0,
+            "denominator": 2,
+            "objectiveCorrect": 0,
+            "selfPassed": 0
+          }
+        },
+        {
+          "afterStep": 4,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": {
+              "unlocked": true,
+              "completed": true,
+              "locked": true,
+              "visibleOutcome": "incorrect",
+              "visibleAssets": ["explanation"],
+              "canRetry": false,
+              "canReveal": false
+            },
+            "n2": {
+              "unlocked": true,
+              "completed": true,
+              "locked": true,
+              "visibleOutcome": "incorrect",
+              "visibleAssets": ["explanation"],
+              "canRetry": false,
+              "canReveal": false
+            }
+          },
+          "summary": {
+            "visible": true,
+            "numerator": 0,
+            "denominator": 2,
+            "objectiveCorrect": 0,
+            "selfPassed": 0
+          }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "旧实现中逐题空提交（无答案且无笔迹）会被记为已作答并自动附加不确定标记且录入错题本；而整卷提交时未作答的客观题虽然同样被自动判错且计入可自动判分基数和 0% 得分，但汇总中的错误计数不累加未作答项（导致可判分总数不等于正确数加错误数），且该题被排除在错题本之外。"
+      ]
+    },
+    {
+      "caseId": "case_04_self_review_teacher_override_and_revoke",
+      "title": "自评确认与撤回、人工批改覆盖后禁止自评、以及撤销人工批改后原自评结果静默复活",
+      "sourceRef": "apps/server/src/services/self-review-service.ts#submitSelfReview; packages/contract/src/self-review.ts#effectiveVerdictOf, finalCorrectOf; apps/server/src/services/mark-response.ts#markResponse; apps/server/src/services/attempt-final-outcome.ts#attemptFinalOutcomeOf; apps/server/src/services/attempt-score-summary.ts#scoreSummaryOf; apps/server/src/services/result-counts.ts#attemptResultCounts; apps/server/src/routes/student-self-review.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              {
+                "slotId": "s1",
+                "inputKind": "scalar",
+                "hasAutoEvaluator": true,
+                "evidenceTier": "primary"
+              }
+            ]
+          },
+          {
+            "nodeId": "n2",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              {
+                "slotId": "s1",
+                "inputKind": "scalar",
+                "hasAutoEvaluator": false,
+                "evidenceTier": "primary"
+              }
+            ]
+          },
+          {
+            "nodeId": "n3",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              {
+                "slotId": "s1",
+                "inputKind": "scalar",
+                "hasAutoEvaluator": false,
+                "evidenceTier": "primary"
+              }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "after_any_submit",
+          "feedbackMode": "immediate_full",
+          "allowPerNodeBreakdown": true,
+          "progressiveHintsCount": 0,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_and_self_combined",
+          "timingMode": "none",
+          "limitSeconds": null
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 0,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "A" }]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 2,
+          "tSec": 10,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n2",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "0.5" }]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 3,
+          "tSec": 20,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n3",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "S" }]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 4,
+          "tSec": 60,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n3",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "S" }],
+            "wholeRun": true
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 5,
+          "tSec": 60,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": {
+            "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": [] }
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 6,
+          "tSec": 120,
+          "actor": "learner",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": {
+            "verdict": { "lane": "self", "outcome": "correct", "score": 1, "tags": [] }
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 7,
+          "tSec": 150,
+          "actor": "learner",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": {
+            "verdict": { "lane": "self", "outcome": "incomplete", "score": 0, "tags": ["withdraw_self_review"] }
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 8,
+          "tSec": 180,
+          "actor": "learner",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": {
+            "verdict": { "lane": "self", "outcome": "correct", "score": 1, "tags": [] }
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 9,
+          "tSec": 240,
+          "actor": "reviewer",
+          "action": "verdict",
+          "nodeId": "n3",
+          "payload": {
+            "verdict": { "lane": "manual", "outcome": "correct", "score": 1, "tags": [] }
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 10,
+          "tSec": 300,
+          "actor": "reviewer",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": {
+            "verdict": { "lane": "manual", "outcome": "incorrect", "score": 0, "tags": [] }
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 11,
+          "tSec": 330,
+          "actor": "learner",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": {
+            "verdict": { "lane": "self", "outcome": "correct", "score": 1, "tags": [] },
+            "expectRejected": true
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 12,
+          "tSec": 360,
+          "actor": "reviewer",
+          "action": "revoke",
+          "nodeId": "n2",
+          "payload": {},
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 5,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 1, "denominator": 3, "objectiveCorrect": 1, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 6,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 2, "denominator": 3, "objectiveCorrect": 1, "selfPassed": 1 }
+        },
+        {
+          "afterStep": 7,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 1, "denominator": 3, "objectiveCorrect": 1, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 8,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 2, "denominator": 3, "objectiveCorrect": 1, "selfPassed": 1 }
+        },
+        {
+          "afterStep": 9,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 3, "denominator": 3, "objectiveCorrect": 2, "selfPassed": 1 }
+        },
+        {
+          "afterStep": 10,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "incorrect", "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 2, "denominator": 3, "objectiveCorrect": 2, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 11,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "incorrect", "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 2, "denominator": 3, "objectiveCorrect": 2, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 12,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 3, "denominator": 3, "objectiveCorrect": 2, "selfPassed": 1 }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "1) 当需人工批改的节点全部批改完时，旧代码即宣布整卷已批改完毕并计算总分为 67%（只计入自动与人工裁决的 2 题，自评题按未批 0 分处理），但汇总正确题数同时计入自评通过的节点导致出现 3/3 正确与 67% 总分并存的口径分裂。",
+        "2) 教师提交人工裁决后会禁止学生继续修改自评，但若教师随后撤销该人工裁决，底层保留的旧自评结果会自动重新生效并再次进入汇总正确数。"
+      ]
+    },
+    {
+      "caseId": "case_05_objective_override_revoke_and_rubric_isolation",
+      "title": "评分量表自评与教师最终量表决定均不修改二值对错及汇总分数，而人工改判客观题可被撤销并还原为原自动判分",
+      "sourceRef": "apps/server/src/services/rubric-review-service.ts#saveRubricSelf, saveRubricFinal; apps/server/src/services/mark-response.ts#markResponse; apps/server/src/services/attempt-final-outcome.ts#attemptFinalOutcomeOf; apps/server/src/routes/student-rubric.test.ts; apps/server/src/routes/teacher-marks.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              {
+                "slotId": "s1",
+                "inputKind": "scalar",
+                "hasAutoEvaluator": true,
+                "evidenceTier": "primary"
+              }
+            ]
+          },
+          {
+            "nodeId": "n2",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              {
+                "slotId": "s1",
+                "inputKind": "scalar",
+                "hasAutoEvaluator": false,
+                "evidenceTier": "primary"
+              }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "after_any_submit",
+          "feedbackMode": "immediate_full",
+          "allowPerNodeBreakdown": true,
+          "progressiveHintsCount": 0,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_only",
+          "timingMode": "none",
+          "limitSeconds": null
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 0,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "A" }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 2,
+          "tSec": 10,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n2",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "Ans" }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 3,
+          "tSec": 60,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n2",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "Ans" }], "wholeRun": true },
+          "checkAfterStep": false
+        },
+        {
+          "step": 4,
+          "tSec": 60,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": { "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": [] } },
+          "checkAfterStep": true
+        },
+        {
+          "step": 5,
+          "tSec": 120,
+          "actor": "learner",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": { "verdict": { "lane": "self", "outcome": "incomplete", "score": 0, "tags": ["rubric_self"] } },
+          "checkAfterStep": false
+        },
+        {
+          "step": 6,
+          "tSec": 150,
+          "actor": "reviewer",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": { "verdict": { "lane": "manual", "outcome": "incomplete", "score": 0, "tags": ["rubric_final_follow_self"] } },
+          "checkAfterStep": true
+        },
+        {
+          "step": 7,
+          "tSec": 200,
+          "actor": "reviewer",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": { "verdict": { "lane": "manual", "outcome": "incorrect", "score": 0, "tags": [] } },
+          "checkAfterStep": true
+        },
+        {
+          "step": 8,
+          "tSec": 240,
+          "actor": "reviewer",
+          "action": "revoke",
+          "nodeId": "n1",
+          "payload": {},
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 4,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 1, "denominator": 2, "objectiveCorrect": 1, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 6,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 1, "denominator": 2, "objectiveCorrect": 1, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 7,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "incorrect", "visibleAssets": ["reviewer_comment"], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 8,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 1, "denominator": 2, "objectiveCorrect": 1, "selfPassed": 0 }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "量表评审与整卷二进制计分完全隔离：即便学生提交量表自评且教师选定最终量表采纳意见，也不写入节点二值正误、不改变整卷已结卷状态与 50% 得分；同时对仅含纯自评主观题的整卷在交卷瞬间即直接判为完成并得 50%（而非等待任何评估）。"
+      ]
+    },
+    {
+      "caseId": "case_06_multi_slot_validation_and_partial_fill",
+      "title": "多槽位题型的空值回退未答、部分填答允许暂存，以及配对去重、排序禁止干扰项与固定位偏移在保存期拦截",
+      "sourceRef": "packages/contract/src/answer-kinds/matching.ts; packages/contract/src/answer-kinds/ordering.ts; packages/contract/src/answer-kinds/fill.ts; packages/grading/src/validator-registry.ts; apps/server/src/services/attempt-answer.ts#saveDraftAnswer; apps/server/src/routes/student-attempts-qm13.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          },
+          {
+            "nodeId": "n2",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" },
+              { "slotId": "s2", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" },
+              { "slotId": "s3", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" }
+            ]
+          },
+          {
+            "nodeId": "n3",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" },
+              { "slotId": "s2", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" },
+              { "slotId": "s3", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" }
+            ]
+          },
+          {
+            "nodeId": "n4",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" },
+              { "slotId": "s2", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" },
+              { "slotId": "s3", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "after_any_submit",
+          "feedbackMode": "immediate_full",
+          "allowPerNodeBreakdown": true,
+          "progressiveHintsCount": 0,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_only",
+          "timingMode": "none",
+          "limitSeconds": null
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 0,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": ["A"] }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 2,
+          "tSec": 10,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "explicit_blank", "value": [] }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 3,
+          "tSec": 20,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": ["A", "C"] }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 4,
+          "tSec": 30,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n2",
+          "payload": {
+            "entries": [
+              { "slotId": "s1", "kind": "scalar", "value": "4" },
+              { "slotId": "s2", "kind": "explicit_blank", "value": "" },
+              { "slotId": "s3", "kind": "explicit_blank", "value": "" }
+            ]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 5,
+          "tSec": 40,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n3",
+          "payload": {
+            "entries": [
+              { "slotId": "s1", "kind": "scalar", "value": "O4" },
+              { "slotId": "s2", "kind": "scalar", "value": "O1" }
+            ]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 6,
+          "tSec": 50,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n3",
+          "payload": {
+            "entries": [
+              { "slotId": "s1", "kind": "scalar", "value": "O1" },
+              { "slotId": "s2", "kind": "scalar", "value": "O1" }
+            ],
+            "expectRejected": true,
+            "reason": "duplicate_option_without_repeat"
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 7,
+          "tSec": 60,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n4",
+          "payload": {
+            "entries": [
+              { "slotId": "s1", "kind": "scalar", "value": "i1" },
+              { "slotId": "s2", "kind": "scalar", "value": "i4" }
+            ],
+            "expectRejected": true,
+            "reason": "distractor_in_sequence"
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 8,
+          "tSec": 70,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n4",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "i2" }],
+            "expectRejected": true,
+            "reason": "fixed_slot_mismatch"
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 9,
+          "tSec": 80,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n4",
+          "payload": {
+            "entries": [
+              { "slotId": "s1", "kind": "scalar", "value": "i1" },
+              { "slotId": "s2", "kind": "scalar", "value": "i2" }
+            ]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 10,
+          "tSec": 100,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n4",
+          "payload": {
+            "entries": [
+              { "slotId": "s1", "kind": "scalar", "value": "i1" },
+              { "slotId": "s2", "kind": "scalar", "value": "i2" }
+            ],
+            "wholeRun": true
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 11,
+          "tSec": 100,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": { "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": [] } },
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 6,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n3": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n4": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 4, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 7,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n3": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n4": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 4, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 8,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n3": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n4": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 4, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 11,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false },
+            "n4": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 1, "denominator": 4, "objectiveCorrect": 1, "selfPassed": 0 }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "多选清空为 0 项仍按未作答判错处理；而多空填空、配对与排序即便有精确参考答案，在当前内容策略下也跳过自动判分，仅对部分填答置为已作答待自评并导致自动正确率 100% 与整卷总分 25% 并存。",
+        "结构检验存在刻意不对称：配对允许把干扰项写入草稿作为错误尝试但拒绝重复选项，排序则直接在保存入口拒绝干扰项与固定位置错位的序列。"
+      ]
+    },
+    {
+      "caseId": "case_07_blind_deadline_release_and_extension",
+      "title": "截止后公布策略下的盲批视图隔离、到点自动放开结果，以及延后截止时间后已放开结果被重新隐藏",
+      "sourceRef": "apps/server/src/services/answer-publication.ts#answersReleased, attemptAnswersPublished, answerReleaseProjection, canonicalAssignmentDueAt; apps/server/src/services/attempt-result-release.ts#restrictedResultQuestionOf; apps/server/src/services/attempt-detail.ts#buildResultData; apps/server/src/services/teacher-attempt-service.ts#getTeacherAttemptDetail; apps/server/src/services/answer-release.test.ts; apps/server/src/routes/assignments.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          },
+          {
+            "nodeId": "n2",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "never",
+          "feedbackMode": "manual_release",
+          "allowPerNodeBreakdown": false,
+          "progressiveHintsCount": 0,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_only",
+          "timingMode": "soft_target",
+          "limitSeconds": 6000
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 0,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": true }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 2,
+          "tSec": 100,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n2",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "S" }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 3,
+          "tSec": 600,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n2",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "S" }], "wholeRun": true },
+          "checkAfterStep": false
+        },
+        {
+          "step": 4,
+          "tSec": 600,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": { "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": [] } },
+          "checkAfterStep": true
+        },
+        {
+          "step": 5,
+          "tSec": 3000,
+          "actor": "reviewer",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": { "verdict": { "lane": "manual", "outcome": "correct", "score": 1, "tags": [] } },
+          "checkAfterStep": true
+        },
+        {
+          "step": 6,
+          "tSec": 6000,
+          "actor": "proctor",
+          "action": "release_review",
+          "nodeId": null,
+          "payload": { "reason": "deadline_reached" },
+          "checkAfterStep": true
+        },
+        {
+          "step": 7,
+          "tSec": 7200,
+          "actor": "reviewer",
+          "action": "extend_deadline",
+          "nodeId": null,
+          "payload": { "newLimitSeconds": 18000 },
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 4,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "hidden", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "hidden", "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 4,
+          "viewer": "reviewer",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["explanation"], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": ["explanation"], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 1, "denominator": 2, "objectiveCorrect": 1, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 5,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "hidden", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "hidden", "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 5,
+          "viewer": "reviewer",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["explanation"], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["explanation", "reviewer_comment"], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 2, "denominator": 2, "objectiveCorrect": 2, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 6,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["explanation"], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["explanation", "reviewer_comment"], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 2, "denominator": 2, "objectiveCorrect": 2, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 7,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "hidden", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "hidden", "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "1) 答案公开标志并非单调锁存，而是每次读取时动态比对当前时刻是否达到截止时间；因此已过截止并向学生公开答案的作答，若教师随后将截止时间延后到未来，学生端已可见的正误、评语与总分会被重新收回隐藏。",
+        "2) 未到公开时刻时，学生接口虽把单题正误与解析清零隐藏，却仍下发一个将正确与错误全清零、把已作答题全部归为待定的伪装汇总对象。"
+      ]
+    },
+    {
+      "caseId": "case_08_mid_run_feedback_policy_tightening",
+      "title": "渐进模式中途收紧策略后，已查看结果的提交节点变为受限、未交节点禁逐题提交，但整卷提交保留首题并一同公开",
+      "sourceRef": "apps/server/src/services/attempt-question-feedback.ts#getPracticeQuestionFeedback; apps/server/src/services/attempt-practice-submit.ts#commitPracticeQuestion; apps/server/src/services/practice-workflow-wiring.ts#resolvePracticeQuestionFeedbackState; apps/server/src/routes/student-practice-workflow.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          },
+          {
+            "nodeId": "n2",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "after_any_submit",
+          "feedbackMode": "progressive",
+          "allowPerNodeBreakdown": true,
+          "progressiveHintsCount": 0,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_only",
+          "timingMode": "none",
+          "limitSeconds": null
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 0,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "A" }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 2,
+          "tSec": 60,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "A" }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 3,
+          "tSec": 60,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": { "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": [] } },
+          "checkAfterStep": true
+        },
+        {
+          "step": 4,
+          "tSec": 90,
+          "actor": "reviewer",
+          "action": "revoke",
+          "nodeId": null,
+          "payload": { "scope": "run_policy", "disableProgressiveFeedback": true },
+          "checkAfterStep": true
+        },
+        {
+          "step": 5,
+          "tSec": 120,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n2",
+          "payload": { "entries": [], "expectRejected": true },
+          "checkAfterStep": true
+        },
+        {
+          "step": 6,
+          "tSec": 150,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n2",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": false }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 7,
+          "tSec": 180,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n2",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": false }], "wholeRun": true },
+          "checkAfterStep": false
+        },
+        {
+          "step": 8,
+          "tSec": 180,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": { "verdict": { "lane": "auto", "outcome": "incorrect", "score": 0, "tags": [] } },
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 3,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["explanation"], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 4,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "hidden", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 5,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "hidden", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 8,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["explanation"], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "incorrect", "visibleAssets": ["explanation"], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 1, "denominator": 2, "objectiveCorrect": 1, "selfPassed": 0 }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "在进行中的作答上实时执行当前教师策略而非仅锁定启动时快照：一旦教师中途关闭逐题反馈开关，此前已锁定并读到解析的首题在重读单题反馈时会倒退回受限隐藏状态，直至整卷提交后重新一同放开。"
+      ]
+    },
+    {
+      "caseId": "case_09_deferred_feedback_partial_settlement_and_tightening",
+      "title": "自选交卷后反馈时禁止单题提交却仍可执行局部结算并立即解锁单题答案，随后全局收紧策略又将其收回隐藏",
+      "sourceRef": "apps/server/src/services/attempt-partial.ts#settleStudentAttempt, getStudentSettlement, canSettlePartially; apps/server/src/services/attempt-practice-submit.ts#commitPracticeQuestion; apps/server/src/services/attempt-question-feedback.ts#getPracticeQuestionFeedback; apps/server/src/services/attempt-partial.test.ts; apps/server/src/routes/student-settlements.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          },
+          {
+            "nodeId": "n2",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "after_any_submit",
+          "feedbackMode": "run_summary_only",
+          "allowPerNodeBreakdown": false,
+          "progressiveHintsCount": 0,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_only",
+          "timingMode": "none",
+          "limitSeconds": null
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 0,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "A" }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 2,
+          "tSec": 30,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n1",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "A" }],
+            "expectRejected": true,
+            "reason": "deferred_mode_blocks_single_submit"
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 3,
+          "tSec": 60,
+          "actor": "learner",
+          "action": "reveal",
+          "nodeId": "n1",
+          "payload": {
+            "mode": "partial_settlement",
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": "A" }]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 4,
+          "tSec": 60,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": { "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": ["partial_settled"] } },
+          "checkAfterStep": true
+        },
+        {
+          "step": 5,
+          "tSec": 90,
+          "actor": "reviewer",
+          "action": "revoke",
+          "nodeId": null,
+          "payload": { "scope": "global_policy", "forceDeferredFeedbackOnly": true },
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 2,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 4,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": false, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["explanation"], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 5,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": false, "locked": true, "visibleOutcome": "hidden", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "局部结算资格判定检查的是教师策略是否允许逐题模式、而非当前作答实际选定的延迟反馈模式，导致学生明明处于交卷后才看反馈的作答中、单题直交被拒绝，却仍可通过局部结算冻结并提前看到单题答案与解析；但一旦教师随后在全局设置收紧为仅交卷后反馈，原先已发放的局部结算读取时又会重新隐藏。"
+      ]
+    },
+    {
+      "caseId": "case_10_timed_grace_window_and_locked_confirmation",
+      "title": "限时作答三阶段状态机：宽限期内允许改草稿但禁逐题提交，锁定期禁改稿且整卷提交须带保存确认（提前带确认反而被拒）",
+      "sourceRef": "apps/server/src/services/attempt-timing.ts#attemptTimingOf, assertAttemptNotTimedOut, assertSavedAnswersConfirmed; apps/server/src/services/attempt-whole-submit.ts#submitAttempt; apps/server/src/services/attempt-practice-submit.ts#commitPracticeQuestion; apps/server/src/routes/student-attempt-timing.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          },
+          {
+            "nodeId": "n2",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "after_any_submit",
+          "feedbackMode": "progressive",
+          "allowPerNodeBreakdown": true,
+          "progressiveHintsCount": 0,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_only",
+          "timingMode": "hard_deadline",
+          "limitSeconds": 1800
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 60,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": true }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 2,
+          "tSec": 60,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n2",
+          "payload": {
+            "entries": [],
+            "confirmLockedSubmission": true,
+            "expectRejected": true,
+            "reason": "timeout_confirmation_sent_while_running"
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 3,
+          "tSec": 1860,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n1",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": true }],
+            "expectRejected": true,
+            "reason": "per_node_submit_blocked_in_grace"
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 4,
+          "tSec": 1865,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n2",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": false }] },
+          "checkAfterStep": true
+        },
+        {
+          "step": 5,
+          "tSec": 2430,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n2",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": true }],
+            "expectRejected": true,
+            "reason": "amend_blocked_in_hard_lock"
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 6,
+          "tSec": 2435,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n2",
+          "payload": {
+            "entries": [],
+            "confirmLockedSubmission": false,
+            "expectRejected": true,
+            "reason": "unconfirmed_submit_blocked_in_hard_lock"
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 7,
+          "tSec": 2440,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n2",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": false }],
+            "wholeRun": true,
+            "confirmLockedSubmission": true
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 8,
+          "tSec": 2440,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": { "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": [] } },
+          "checkAfterStep": false
+        },
+        {
+          "step": 9,
+          "tSec": 2440,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": { "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": [] } },
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 2,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 3,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 4,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 5,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": false, "locked": true, "visibleOutcome": null, "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": true, "visibleOutcome": null, "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 6,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": false, "locked": true, "visibleOutcome": null, "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": true, "visibleOutcome": null, "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 9,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 2, "denominator": 2, "objectiveCorrect": 2, "selfPassed": 0 }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "1) 限时结束后前 600 秒宽限期存在策略裂缝：系统拒绝逐题提交，却继续放行改写草稿并在最终锁定期收卷。",
+        "2) 若客户端在尚未进入最终锁定期前就附带超时确认标志提交整卷，旧接口不仅不忽略该标志，反而抛出相同的超时错误码拒绝交卷。"
+      ]
+    },
+    {
+      "caseId": "case_11_handwritten_artifact_blank_answer_and_legacy_auto_solve",
+      "title": "历史解答题数值等价自动判对、现行参考自评关闭自动判分，以及仅有正式手写笔迹且终值留空时计已答并转入待批",
+      "sourceRef": "packages/grading/src/grade-row.ts#gradeResponseRow; packages/grading/src/validator-registry.ts; packages/grading/src/rational.ts#equivalent; apps/server/src/services/attempt-whole-submit.ts#submitAttempt; packages/grading/src/grade-row.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          },
+          {
+            "nodeId": "n2",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" }
+            ]
+          },
+          {
+            "nodeId": "n3",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "artifact_ref", "hasAutoEvaluator": false, "evidenceTier": "primary" },
+              { "slotId": "s2", "inputKind": "explicit_blank", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "after_any_submit",
+          "feedbackMode": "immediate_full",
+          "allowPerNodeBreakdown": true,
+          "progressiveHintsCount": 0,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_only",
+          "timingMode": "none",
+          "limitSeconds": null
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 0,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "1/2" }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 2,
+          "tSec": 10,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n2",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "1/2" }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 3,
+          "tSec": 20,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n3",
+          "payload": {
+            "entries": [
+              { "slotId": "s1", "kind": "artifact_ref", "value": "ink_artifact_1" },
+              { "slotId": "s2", "kind": "explicit_blank", "value": "" }
+            ]
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 4,
+          "tSec": 60,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n3",
+          "payload": {
+            "entries": [
+              { "slotId": "s1", "kind": "artifact_ref", "value": "ink_artifact_1" },
+              { "slotId": "s2", "kind": "explicit_blank", "value": "" }
+            ],
+            "wholeRun": true
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 5,
+          "tSec": 60,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": { "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": ["math_equivalent"] } },
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 5,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": ["reference_answer"], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 1, "denominator": 3, "objectiveCorrect": 1, "selfPassed": 0 }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "新老解答题判定分叉：旧未标记策略行仍触发分数与小数数学等价自动判分，而新产生的参考自评行直接屏蔽自动判分；仅有正式手写笔迹且终值留空的解答题虽记录为已作答，但自动判分返回空从而转入人工待批队列。"
+      ]
+    },
+    {
+      "caseId": "case_12_embedded_live_summary_and_mid_run_reviewer_verdict",
+      "title": "嵌入讲义的即时统计忽略未交草稿并仅计已提交节点、作答中途人工批改立即向学生显露，末题交卷后自动结卷",
+      "sourceRef": "apps/server/src/services/lesson-service.ts#startLessonAttempt; apps/server/src/services/attempt-question-submit.ts#submitLessonQuestion; apps/server/src/services/attempt-score-summary.ts#lessonLiveSummaryOf; apps/server/src/services/mark-response.ts#markResponse; apps/server/src/routes/student-lesson.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          },
+          {
+            "nodeId": "n2",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          },
+          {
+            "nodeId": "n3",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": false, "evidenceTier": "primary" }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "after_any_submit",
+          "feedbackMode": "progressive",
+          "allowPerNodeBreakdown": true,
+          "progressiveHintsCount": 0,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_and_self_combined",
+          "timingMode": "none",
+          "limitSeconds": null
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 0,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n2",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": true }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 2,
+          "tSec": 10,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "A" }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 3,
+          "tSec": 30,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "A" }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 4,
+          "tSec": 30,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": { "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": [] } },
+          "checkAfterStep": true
+        },
+        {
+          "step": 5,
+          "tSec": 60,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n3",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "ans" }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 6,
+          "tSec": 90,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n3",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": "ans" }] },
+          "checkAfterStep": true
+        },
+        {
+          "step": 7,
+          "tSec": 120,
+          "actor": "reviewer",
+          "action": "verdict",
+          "nodeId": "n3",
+          "payload": { "verdict": { "lane": "manual", "outcome": "incorrect", "score": 0, "tags": [] } },
+          "checkAfterStep": true
+        },
+        {
+          "step": 8,
+          "tSec": 180,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n2",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": true }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 9,
+          "tSec": 180,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": { "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": [] } },
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 4,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n3": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 1, "denominator": 3, "objectiveCorrect": 1, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 6,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": null, "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 1, "denominator": 3, "objectiveCorrect": 1, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 7,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "incorrect", "visibleAssets": ["reviewer_comment"], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 1, "denominator": 3, "objectiveCorrect": 1, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 9,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n3": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "incorrect", "visibleAssets": ["reviewer_comment"], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 2, "denominator": 3, "objectiveCorrect": 2, "selfPassed": 0 }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "嵌入讲义与独立练习的作答中途暴露口径不一致：讲义模式在未完卷草稿期间即向学生实时返回汇总计数（且主动忽略仅保存草稿未提交的节点），并在加载讲义时立刻显露教师中途批改结论；而独立练习在相同中途节点却屏蔽汇总并遮蔽教师批改。"
+      ]
+    },
+    {
+      "caseId": "case_13_uncertain_flag_lock_and_mid_run_override_on_submitted_node",
+      "title": "标记不确定并逐题提交答对锁定后禁删标记，教师中途改判错在草稿期被遮蔽，整卷提交不重评已交节点并触发改判进入错题集",
+      "sourceRef": "apps/server/src/services/attempt-answer.ts#setStudentFlag; apps/server/src/services/attempt-question-feedback.ts#getPracticeQuestionFeedback, nullTeacherFieldsOf; apps/server/src/services/mark-response.ts#markResponse; apps/server/src/services/attempt-whole-submit.ts#submitAttempt; apps/server/src/services/wrong-questions.ts#listWrongQuestions; apps/server/src/routes/student-flags.test.ts; apps/server/src/routes/teacher-marks.test.ts",
+      "activity": {
+        "nodes": [
+          {
+            "nodeId": "n1",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          },
+          {
+            "nodeId": "n2",
+            "dependsOn": [],
+            "completionRole": "required",
+            "activationRule": "always",
+            "submissionMode": "atomic_all_slots",
+            "slots": [
+              { "slotId": "s1", "inputKind": "scalar", "hasAutoEvaluator": true, "evidenceTier": "primary" }
+            ]
+          }
+        ],
+        "rulesIntent": {
+          "maxAttempts": 1,
+          "lockOn": ["any_submit"],
+          "allowAmendOnIncomplete": false,
+          "revealWhen": "after_any_submit",
+          "feedbackMode": "progressive",
+          "allowPerNodeBreakdown": true,
+          "progressiveHintsCount": 0,
+          "attemptAggregation": "first_attempt",
+          "summaryBasis": "objective_only",
+          "timingMode": "none",
+          "limitSeconds": null
+        }
+      },
+      "timeline": [
+        {
+          "step": 1,
+          "tSec": 0,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": {
+            "entries": [{ "slotId": "s1", "kind": "scalar", "value": true }],
+            "uncertainFlag": true
+          },
+          "checkAfterStep": false
+        },
+        {
+          "step": 2,
+          "tSec": 30,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n1",
+          "payload": { "entries": [{ "slotId": "s1", "kind": "scalar", "value": true }] },
+          "checkAfterStep": false
+        },
+        {
+          "step": 3,
+          "tSec": 30,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": { "verdict": { "lane": "auto", "outcome": "correct", "score": 1, "tags": ["uncertain"] } },
+          "checkAfterStep": true
+        },
+        {
+          "step": 4,
+          "tSec": 45,
+          "actor": "learner",
+          "action": "amend",
+          "nodeId": "n1",
+          "payload": {
+            "uncertainFlag": false,
+            "expectRejected": true,
+            "reason": "locked_flag_immutable"
+          },
+          "checkAfterStep": true
+        },
+        {
+          "step": 5,
+          "tSec": 90,
+          "actor": "reviewer",
+          "action": "verdict",
+          "nodeId": "n1",
+          "payload": { "verdict": { "lane": "manual", "outcome": "incorrect", "score": 0, "tags": ["uncertain"] } },
+          "checkAfterStep": true
+        },
+        {
+          "step": 6,
+          "tSec": 120,
+          "actor": "learner",
+          "action": "submit",
+          "nodeId": "n2",
+          "payload": { "entries": [], "wholeRun": true },
+          "checkAfterStep": false
+        },
+        {
+          "step": 7,
+          "tSec": 120,
+          "actor": "auto_grader",
+          "action": "verdict",
+          "nodeId": "n2",
+          "payload": { "verdict": { "lane": "auto", "outcome": "incorrect", "score": 0, "tags": ["unanswered"] } },
+          "checkAfterStep": true
+        }
+      ],
+      "legacyObserved": [
+        {
+          "afterStep": 3,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 4,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 5,
+          "viewer": "learner",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "correct", "visibleAssets": [], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": false, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 5,
+          "viewer": "reviewer",
+          "runCompleted": false,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "incorrect", "visibleAssets": ["reviewer_comment"], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": false, "locked": false, "visibleOutcome": null, "visibleAssets": [], "canRetry": true, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        },
+        {
+          "afterStep": 7,
+          "viewer": "learner",
+          "runCompleted": true,
+          "nodeStates": {
+            "n1": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "incorrect", "visibleAssets": ["reviewer_comment"], "canRetry": false, "canReveal": false },
+            "n2": { "unlocked": true, "completed": true, "locked": true, "visibleOutcome": "incorrect", "visibleAssets": [], "canRetry": false, "canReveal": false }
+          },
+          "summary": { "visible": true, "numerator": 0, "denominator": 2, "objectiveCorrect": 0, "selfPassed": 0 }
+        }
+      ],
+      "suspectedLegacyQuirks": [
+        "练习草稿尚未整卷交卷期间，若教师对已单题提交的节点改判为错，单题反馈投影因遮蔽人工批改字段会继续向学生显示原自动判对结果（直至整卷提交保留原行后才切为错并计入 0% 总分与错题本）；且即使该题单题提交后已完全锁定，学生自标的怀疑标记也同步被冻结不可清除。"
+      ]
+    }
+  ]
+}

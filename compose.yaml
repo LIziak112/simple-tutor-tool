@@ -1,0 +1,61 @@
+# ============================================================================
+# Docker Compose（T0.7 部署文件）
+#
+# 拓扑：caddy（80/443 反向代理）→ app（Node 单进程：API + 静态页面 + SQLite）
+# 上线前置条件与隔离验证：docs/production-v3-readiness.md；当前不可直接替换旧生产。
+# 运行数据全部落在宿主机 ./data（挂载为容器内 /app/data），重建容器不丢。
+# ============================================================================
+
+name: simple-tutor-tool
+
+services:
+  app:
+    # 构建上下文 = 仓库根（需要整个 workspace），这也是 compose.yaml 放在检出根的原因
+    build: .
+    image: simple-tutor-tool:latest
+    restart: unless-stopped
+    environment:
+      # 只填部署中受信任的代理 IP 或网段，逗号分隔。
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      # 生产会话恒使用 Secure Cookie；公网入口必须是 HTTPS 源地址（不带路径）。
+      PUBLIC_URL: ${PUBLIC_URL:?Set PUBLIC_URL to the public HTTPS origin}
+      HOST: 0.0.0.0
+      OWNCLASS_DATA_DIR: /app/data
+      # 至少 32 字符的持久主密钥；重启/恢复必须保留，勿写入镜像或提交仓库。
+      OWNCLASS_SECRET_KEY: ${OWNCLASS_SECRET_KEY:?Set a persistent OWNCLASS_SECRET_KEY of at least 32 characters}
+      # 网页整站备份默认关闭。由主机运维人员显式指定管理员账号 ID。
+      OWNCLASS_ADMIN_IDS: ${OWNCLASS_ADMIN_IDS:-}
+      # NODE_ENV / PORT=8787 在 Dockerfile 中；数据库使用 OWNCLASS_DATA_DIR。
+    stop_grace_period: 20s
+    volumes:
+      # v3 的四库、blobs 与备份目录。不得直接用旧 tutor.db 目录替代迁移。
+      - ./data:/app/data
+    # 健康检查定义在 Dockerfile 的 HEALTHCHECK（node fetch 打 /api/public/health），
+    # caddy 服务的 depends_on 依赖它；如需调试想直连 8787，放开下面注释
+    # ports:
+    #   - "8787:8787"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL:?Set PUBLIC_URL to the public HTTPS origin}
+    # 80 用于自动 HTTPS 跳转和 ACME；443 提供实际服务。
+    ports:
+      - "80:80"
+      - "443:443"
+      # HTTP/3（可选，仅在域名 + HTTPS 模式生效）：
+      # - "443:443/udp"
+    volumes:
+      # HTTPS 站点由 PUBLIC_URL 提供；配置见 docker/Caddyfile。
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      # 证书与 Caddy 自身状态存命名卷：重建容器不丢证书，避免重复申请
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  caddy_data:
+  caddy_config:

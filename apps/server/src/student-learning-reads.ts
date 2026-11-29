@@ -1,0 +1,175 @@
+import type Database from 'better-sqlite3';
+import { z } from 'zod';
+import type { ActorContext, DirectDeliveryPayload, DeliveryPayload, ProjectedNodeView, RunId } from '@learning-kernel/core';
+import type { RestartableOwnClassKernel } from '@ownclass/plugins';
+import {
+  attemptQuestionPublicSchema, questionPublicSchema, questionAnswersSchema,
+  studentRecordsDataSchema, wrongQuestionsDataSchema, studentNotebookDataSchema, notebookKernelEvidenceSchema,
+  type StudentRecordsQuery, type WrongQuestionsQuery,
+} from '@tutor/contract';
+import { runIdToUuid } from './contract-dto-builders.js';
+import { questionOriginsForRun } from './learning-question-origin.js';
+
+export type AuthorizeLearningRead = (actor: ActorContext, runId: RunId) => Promise<boolean>;
+const originSchema = z.object({
+  source_type: z.enum(['assignment', 'course', 'wrong']), assignment_id: z.string().nullable(), assignment_title: z.string().nullable(),
+  course_id: z.string().nullable(), course_name: z.string().nullable(), unit_id: z.string().nullable(), unit_title: z.string().nullable(),
+  attempt_no: z.number().int().positive(), started_at: z.string(), submitted_at: z.string().nullable(),
+});
+const outcomeSchema = z.enum(['correct', 'incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable']).optional();
+
+export async function readStudentLearning(
+  handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, authorize: AuthorizeLearningRead,
+) {
+  // The snapshot supplies candidate anchors only; all learner-visible content and verdicts come from authorized projections.
+  const candidates = handle.app.kernel.engine.exportPersistenceSnapshot().runs.filter(r => r.anchor.namespaceId === actor.namespaceId && r.anchor.learnerId === actor.principalId);
+  const runs = [];
+  for (const candidate of candidates) {
+    const anchor = candidate.anchor;
+    if (!await authorize(actor, anchor.runId)) continue;
+    const result = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, anchor.runId);
+    if (!result.ok) {
+      if (result.error.code === 'UNAUTHORIZED') continue;
+      throw new Error(result.error.message);
+    }
+    const { view, spec, publicItems } = result.value;
+    const origin = originSchema.optional().parse(db.prepare(`SELECT h.*, a.title AS assignment_title, c.title AS course_name, u.title AS unit_title
+      FROM host_learning_attempts h LEFT JOIN host_assignments a ON a.namespace_id=h.namespace_id AND a.id=h.assignment_id
+      LEFT JOIN host_courses c ON c.namespace_id=h.namespace_id AND c.course_id=h.course_id
+      LEFT JOIN host_library_units u ON u.namespace_id=h.namespace_id AND u.id=h.unit_id
+      WHERE h.namespace_id=? AND h.run_id=? AND h.student_id=?`).get(actor.namespaceId, anchor.runId, actor.principalId));
+    const questionOrigins = questionOriginsForRun(handle, db, actor, anchor.runId, spec, publicItems, origin);
+    const nodes = spec.nodes.flatMap(node => {
+      const projected = view.nodes?.[node.nodeId];
+      if (!projected) return [];
+      const ref = node.slots.find(slot => slot.itemRef)?.itemRef;
+      const item = ref ? publicItems.find(i => i.itemId === ref.itemId && i.version === ref.version) : undefined;
+      const question = item?.kind.startsWith('ownclass.question.') ? questionPublicSchema.parse(item.publicPayload) : null;
+      const deliveries = projected.attempts?.flatMap(a => a.deliveries) ?? [];
+      const target = projected.feedback?.unitVerdicts?.find(verdict => verdict.status === 'resolved')?.target;
+      const latest = target?.scope === 'slot' ? deliveries.find(delivery => delivery.factId === target.deliveryId) : deliveries.at(-1);
+      const questionOrigin = questionOrigins.get(node.nodeId);
+      return [{ nodeId: node.nodeId, questionKey: questionOrigin?.questionKey ?? `${anchor.runId}:${node.nodeId}`, questionOrigin,
+        projected, question, revision: item ? `${anchor.runId}:${node.nodeId}:${item.itemId}@${item.version}` : null,
+        latest, outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']) }];
+    });
+    const deliveryTimes = nodes.flatMap(n => n.projected.attempts?.flatMap(a => a.deliveries.map(d => d.recordedAt)) ?? []);
+    const lastActivityAt = [anchor.createdAt, ...(origin?.submitted_at ? [origin.submitted_at] : []), ...deliveryTimes].sort().at(-1) ?? anchor.createdAt;
+    // Standalone Kernel practice has no separate host submission; its completion remains the settlement boundary.
+    const standaloneSubmitted = view.progress !== undefined && view.progress.totalRequiredNodes > 0 && view.progress.submittedNodes === view.progress.totalRequiredNodes;
+    const submittedAt = origin ? origin.submitted_at : standaloneSubmitted ? lastActivityAt : null;
+    const source = {
+      sourceType: origin?.source_type ?? 'course', courseId: origin?.course_id ?? null, courseName: origin?.course_name ?? null,
+      assignmentId: origin?.assignment_id ?? null, assignmentTitle: origin?.assignment_title ?? null,
+      unitId: origin && origin.source_type !== 'course' ? null : origin?.unit_id ?? anchor.specId,
+      unitTitle: origin && origin.source_type !== 'course' ? null : origin?.unit_title ?? anchor.specId,
+      attemptNo: origin?.attempt_no ?? 1,
+    };
+    const summary = view.summary;
+    const status = !submittedAt ? 'draft' : summary && nodes.every(n => n.outcome !== undefined && !n.projected.hasPendingEval) ? 'graded' : 'submitted';
+    const released = !!submittedAt && summary !== undefined;
+    const record = {
+      ...source, attemptId: runIdToUuid(anchor.runId), runId: anchor.runId, status,
+      score: released && summary.denominator > 0 ? Math.round(summary.numerator / summary.denominator * 100) : null,
+      resultCounts: released ? { correctCount: summary.numerator, totalCount: summary.denominator, pendingCount: summary.breakdown.pendingEval, pendingSelfReviewCount: 0 } : null,
+      answerProgress: { answeredCount: view.progress?.submittedNodes ?? 0, totalCount: view.progress?.totalRequiredNodes ?? spec.nodes.filter(n => n.completionRole === 'required').length },
+      pendingCount: !submittedAt ? 0 : released ? summary.breakdown.pendingEval : null,
+      answersReleased: !submittedAt || released, startedAt: origin?.started_at ?? anchor.createdAt, submittedAt, lastActivityAt,
+    };
+    runs.push({ source, record, nodes, released });
+  }
+  return runs;
+}
+
+type StudentLearning = Awaited<ReturnType<typeof readStudentLearning>>;
+
+export function studentRecordRows(runs: StudentLearning, filters: StudentRecordsQuery) {
+  const records = runs.map(r => r.record).filter(r =>
+    (!filters.status || r.status === filters.status) && (!filters.sourceType || r.sourceType === filters.sourceType)
+    && (!filters.courseId || r.courseId === filters.courseId) && (!filters.assignmentId || r.assignmentId === filters.assignmentId)
+    && (!filters.from || r.lastActivityAt >= filters.from) && (!filters.to || r.lastActivityAt <= filters.to));
+  records.sort((a, b) => filters.sort === 'started_asc' ? a.startedAt.localeCompare(b.startedAt) || a.attemptId.localeCompare(b.attemptId)
+    : (filters.sort === 'started_desc' ? b.startedAt.localeCompare(a.startedAt) : b.lastActivityAt.localeCompare(a.lastActivityAt)) || b.attemptId.localeCompare(a.attemptId));
+  return studentRecordsDataSchema.parse({ records: records.slice(filters.offset, filters.offset + filters.limit), total: records.length });
+}
+
+function releasedAssets(node: ProjectedNodeView) {
+  const assets = node.feedback?.assets;
+  return { answers: assets?.['answer'] === undefined ? null : questionAnswersSchema.parse(assets['answer']),
+    solutionMd: assets?.['solution'] === undefined ? null : z.string().parse(assets['solution']) };
+}
+
+export function studentWrongQuestions(runs: StudentLearning, filters: WrongQuestionsQuery) {
+  const grouped = new Map<string, { run: StudentLearning[number]; node: StudentLearning[number]['nodes'][number] }[]>();
+  for (const run of runs) {
+    if (!run.released) continue;
+    for (const node of run.nodes) {
+      if (!node.question) continue;
+      const rows = grouped.get(node.questionKey) ?? [];
+      rows.push({ run, node }); grouped.set(node.questionKey, rows);
+    }
+  }
+  const questions = [...grouped.entries()].flatMap(([questionId, entries]) => {
+    const judged = entries.filter(e => e.node.outcome !== undefined).sort((a, b) => (a.run.record.submittedAt ?? '').localeCompare(b.run.record.submittedAt ?? '') || a.run.record.attemptId.localeCompare(b.run.record.attemptId));
+    const first = judged[0]; const last = judged.at(-1);
+    if (!first || !last || !judged.some(e => e.node.outcome !== 'correct')) return [];
+    const question = last.node.question;
+    if (!question || !filters.includeResolved && last.node.outcome === 'correct' || filters.knowledge && !question.knowledge.includes(filters.knowledge)) return [];
+    const rounds = judged.map(({ run, node }) => ({
+      attemptId: run.record.attemptId, sourceType: run.source.sourceType, correct: node.outcome === 'correct', answered: !!node.latest?.entries.length,
+      studentFlag: null, submittedAt: run.record.submittedAt, sourceTitle: run.source.assignmentTitle ?? `${run.source.unitTitle} · 第 ${run.source.attemptNo} 次`,
+      courseId: run.source.courseId, courseName: run.source.courseName,
+    }));
+    const payload = last.node.latest?.entries[0]?.payload;
+    const scalar = payload?.kind === 'scalar' ? payload.value : undefined;
+    return [{ ...last.run.source, questionId, ...question, ...releasedAssets(last.node.projected),
+      answerText: scalar === undefined ? null : typeof scalar === 'string' ? scalar : JSON.stringify(scalar),
+      firstCorrect: first.node.outcome === 'correct', resolved: last.node.outcome === 'correct', firstAt: first.run.record.submittedAt,
+      lastAt: last.run.record.submittedAt, rounds, wrongCount: rounds.filter(r => !r.correct && r.answered).length,
+      correctCount: rounds.filter(r => r.correct).length, pendingCount: entries.filter(e => e.node.outcome === undefined).length,
+      originUnitId: last.node.questionOrigin?.unitId ?? last.run.source.unitId, originUnitTitle: last.node.questionOrigin?.unitTitle ?? last.run.source.unitTitle,
+    }];
+  }).sort((a, b) => (b.lastAt ?? '').localeCompare(a.lastAt ?? '') || a.questionId.localeCompare(b.questionId));
+  return wrongQuestionsDataSchema.parse({ questions });
+}
+
+function publicDirectEvidence(payload: DirectDeliveryPayload) {
+  switch (payload.kind) {
+    case 'scalar': return { kind: payload.kind, value: payload.value };
+    case 'explicit_blank': return { kind: payload.kind };
+    case 'artifact_ref': {
+      const { schemaVersion, artifactId, revision, driverId, driverVersion, contentHash, mimeType } = payload.ref;
+      return { kind: payload.kind, ref: { schemaVersion, artifactId, revision, driverId, driverVersion, contentHash, mimeType } };
+    }
+    default: { const _exhaustive: never = payload; return _exhaustive; }
+  }
+}
+function publicEvidence(payload: DeliveryPayload) {
+  if (payload.kind !== 'reuse_delivery') return publicDirectEvidence(payload);
+  return { kind: payload.kind, ...(payload.sourceRunId ? { sourceRunId: payload.sourceRunId } : {}),
+    sourceDeliveryId: payload.sourceDeliveryId, sourceSlotId: payload.sourceSlotId,
+    ...(payload.frozenPayload ? { frozenPayload: publicDirectEvidence(payload.frozenPayload) } : {}) };
+}
+
+export function studentNotebookQuestion(runs: StudentLearning, questionId: string) {
+  const submitted = runs.filter(r => r.record.submittedAt !== null);
+  const keys = new Set(submitted.flatMap(run => run.nodes.filter(n => n.questionKey === questionId || n.nodeId === questionId).map(n => n.questionKey)));
+  // A legacy node-only URL can be ambiguous across source units; never merge or reveal a guessed source.
+  const key = keys.size === 1 ? [...keys][0] : undefined;
+  const matches = submitted.flatMap(run => run.nodes.filter(n => key !== undefined && n.questionKey === key).map(node => ({ run, node })))
+    .sort((a, b) => (a.run.record.submittedAt ?? '').localeCompare(b.run.record.submittedAt ?? '') || a.run.record.attemptId.localeCompare(b.run.record.attemptId));
+  return studentNotebookDataSchema.parse({ questionId, rounds: matches.map(({ run, node }, i) => ({
+    attemptId: run.record.attemptId, sourceType: run.source.sourceType,
+    sourceLabel: run.source.assignmentTitle ?? `${run.source.unitTitle} · 第 ${run.source.attemptNo} 次`, submittedAt: run.record.submittedAt,
+    roundOrdinal: i + 1, questionVersion: null,
+    question: node.question && node.revision ? attemptQuestionPublicSchema.parse({ ...node.question, questionRevisionId: node.revision }) : null,
+    release: run.released ? releasedAssets(node.projected) : null,
+    evidence: null,
+    kernelEvidence: notebookKernelEvidenceSchema.parse({ runId: run.record.runId, nodeId: node.nodeId,
+      deliveries: node.projected.attempts?.flatMap(attempt => attempt.deliveries.map(delivery => ({
+        deliveryId: delivery.factId, recordedAt: delivery.recordedAt,
+        entries: delivery.entries.map(entry => ({ slotId: entry.slotId, payload: publicEvidence(entry.payload) })),
+      }))) ?? [] }),
+    corrections: [], supplements: [], context: null,
+  })) });
+}

@@ -1,0 +1,12 @@
+{
+  "name": "@ownclass/ext-scratchpad",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "dependencies": {
+    "@ownclass/ink-kit": "1.0.0",
+    "@ownclass/workspace-shell": "1.1.0"
+  }
+}

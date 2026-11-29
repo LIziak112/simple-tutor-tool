@@ -1,0 +1,25 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // 前端跑在浏览器：在根 base（无 DOM）之上补充 DOM 类型
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    // Vite 负责浏览器端 ESM 的模块解析与打包；不要继承服务端 NodeNext 规则。
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    // 第三方声明（Excalidraw/Workbox 等）含与当前 TS/React 不兼容的内部类型；
+    // 跳过依赖声明检查，但仍完整检查本工作区的生产与测试源码。
+    "skipLibCheck": true,
+    // vite/client 提供 import.meta.env；node 供 vite.config.ts 使用
+    "types": ["vite/client", "node"],
+    // shadcn/ui 约定的 @ 别名（与 vite.config.ts 的 resolve.alias 保持一致）。
+    // TS 7 已移除 baseUrl：paths 相对 tsconfig 所在目录解析。
+    // @samples 指向仓库根 samples/（/dev/render 预置样例的 ?raw 导入）
+    "paths": {
+      "@/*": ["./src/*"],
+      "@samples/*": ["../../samples/*"]
+    }
+  },
+  "include": ["src", "vite.config.ts", "vitest.config.ts"]
+}

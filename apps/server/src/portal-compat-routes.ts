@@ -1,0 +1,557 @@
+import { verifyHostPassword } from './password-auth.js';
+/**
+ * Stage A: Original TeacherLayout & StudentLayout Shell Auth Adapter on Hono v3
+ *
+ * Serves the exact `@tutor/contract` shell/auth endpoints consumed by OwnClass's
+ * original `HomePage`, `SetupPage`, `LoginPage`, `RegisterPage`, `TeacherLayout`,
+ * `StudentLoginPage`, `StudentLinkLoginPage`, and `StudentLayout`, backed 100% by
+ * OwnClass v3 SQLite (`host_accounts`, `host_students`, `SqliteSessionStore`).
+ */
+import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
+import type { Hono } from 'hono';
+import {
+  teacherLoginRequestSchema,
+  teacherRegisterRequestSchema,
+  teacherSetupRequestSchema,
+} from '@tutor/contract';
+import type { Clock } from '@learning-kernel/core';
+import {
+  STUDENT_SESSION_COOKIE,
+  TEACHER_SESSION_COOKIE,
+} from '@ownclass/plugins';
+import { ensureOuterSchema } from './outer-routes.js';
+import type { SqliteSessionStore } from './sqlite-session-store.js';
+import { readStudentLoginSettings } from './student-login-settings.js';
+
+const DUMMY_SALT = '00000000000000000000000000000000';
+const SESSION_MAX_AGE_SECONDS = 7 * 24 * 3600;
+
+function hashPassword(password: string, saltHex: string): string {
+  return crypto.scryptSync(password, saltHex, 64).toString('hex');
+}
+
+function verifyPassword(password: string, saltHex: string, expectedHashHex: string): boolean {
+  return verifyHostPassword(password, saltHex, expectedHashHex);
+}
+
+function sha256Hex(raw: string): string {
+  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+function isSecureContext(c: { req: { url?: string; header: (name: string) => string | undefined } }): boolean {
+  if (process.env['NODE_ENV'] === 'production') return true;
+  if (c.req.header('x-forwarded-proto') === 'https') return true;
+  if (typeof c.req.url === 'string' && c.req.url.startsWith('https://')) return true;
+  return false;
+}
+
+function buildCookie(name: string, token: string, maxAgeSeconds: number, secure: boolean): string {
+  return `${name}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure ? '; Secure' : ''}`;
+}
+
+function clearCookie(name: string, secure: boolean): string {
+  return `${name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`;
+}
+
+function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    if (part.slice(0, idx).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function toUuidLike(id: string): string {
+  // Keep valid UUIDs verbatim; deterministically format legacy non-UUID IDs as UUID v4-shaped strings
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return id;
+  const h = sha256Hex(id);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+export interface MountPortalCompatDeps {
+  readonly app: Hono;
+  readonly getDb: () => Database.Database;
+  readonly sessionStore: SqliteSessionStore;
+  readonly clock: Clock;
+  readonly adminPrincipalIds: Set<string>;
+  readonly isAdminPrincipal: (principalId: string) => boolean;
+  readonly readJsonBounded: (
+    req: Request
+  ) => Promise<{ readonly ok: true; readonly data: Record<string, unknown> } | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }>;
+}
+
+export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): void {
+  const { app, getDb, sessionStore, clock, adminPrincipalIds, readJsonBounded } = deps;
+
+  // 0. Public Health (HomePage & general-client.ts)
+  app.get('/api/public/health', (c) =>
+    c.json({ ok: true, data: { time: clock.nowIso() } })
+  );
+
+  // 1. Public Config & Teacher Status (used by main.tsx PWA check, HomePage, SetupPage, LoginPage)
+  app.get('/api/public/config', (c) => {
+    const reqUrl = new URL(c.req.url);
+    const publicUrl = (process.env['PUBLIC_URL'] ?? `${reqUrl.protocol}//${reqUrl.host}`).replace(/\/+$/, '');
+    return c.json({
+      ok: true,
+      data: {
+        pwaEnabled: publicUrl.startsWith('https://'),
+        publicUrl,
+      },
+    });
+  });
+
+  const readSystemSettings = (db: Database.Database): { allowRegistration: boolean; personalInviteCode: string | null } => {
+    try {
+      const row = db
+        .prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id = '__system__' AND scope_id = '__admin__' AND pref_key = 'settings'")
+        .get() as { value_json: string } | undefined;
+      if (row) {
+        const parsed = JSON.parse(row.value_json) as Record<string, unknown>;
+        return {
+          allowRegistration: typeof parsed['allowRegistration'] === 'boolean' ? parsed['allowRegistration'] : true,
+          personalInviteCode: typeof parsed['personalInviteCode'] === 'string' && parsed['personalInviteCode'].trim().length > 0
+            ? parsed['personalInviteCode'].trim()
+            : null,
+        };
+      }
+    } catch { /* table may not exist yet */ }
+    return { allowRegistration: true, personalInviteCode: null };
+  };
+  const isRegistrationOpen = (db: Database.Database): boolean => readSystemSettings(db).allowRegistration;
+
+  app.get('/api/public/teacher/status', (c) => {
+    const db = getDb();
+    ensureOuterSchema(db);
+    const row = db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get() as { cnt: number };
+    const hasTeacher = (row?.cnt ?? 0) > 0;
+    const sys = readSystemSettings(db);
+    return c.json({
+      ok: true,
+      data: {
+        hasTeacher,
+        registrationOpen: sys.allowRegistration,
+        personalRegistrationOpen: hasTeacher && sys.personalInviteCode !== null,
+      },
+    });
+  });
+
+  // 2. Teacher Setup (first teacher), Register, Login, Me, Logout
+  app.post('/api/public/teacher/setup', async (c) => {
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
+    const parsed = teacherSetupRequestSchema.safeParse(body.data);
+    if (!parsed.success) {
+      return c.json({ ok: false, error: 'VALIDATION_FAILED', message: parsed.error.issues[0]?.message ?? '参数格式无效' }, 400);
+    }
+
+    const db = getDb();
+    ensureOuterSchema(db);
+    const existingCount = db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get() as { cnt: number };
+    if ((existingCount?.cnt ?? 0) > 0) {
+      return c.json({ ok: false, error: 'TEACHER_ALREADY_EXISTS', message: '已存在教师账号，请直接登录或注册新账号。' }, 409);
+    }
+
+    const accountId = crypto.randomUUID();
+    const namespaceId = `ns_${accountId.replace(/-/g, '').slice(0, 16)}`;
+    const salt = crypto.randomBytes(16).toString('hex');
+    const pwHash = hashPassword(parsed.data.password, salt);
+    const nowIso = clock.nowIso();
+
+    db.prepare(
+      `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
+       VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)`
+    ).run(accountId, namespaceId, parsed.data.loginName, salt, pwHash, parsed.data.loginName, nowIso);
+    db.exec('CREATE TABLE IF NOT EXISTS host_admin_accounts (account_id TEXT PRIMARY KEY, granted_at TEXT NOT NULL)');
+    db.prepare('INSERT OR IGNORE INTO host_admin_accounts (account_id, granted_at) VALUES (?, ?)').run(accountId, nowIso);
+
+    const sess = sessionStore.createSession({
+      subjectType: 'teacher',
+      subjectId: accountId,
+      namespaceId,
+      nowIso,
+      ttlMs: SESSION_MAX_AGE_SECONDS * 1000,
+    });
+    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    return c.json(
+      {
+        ok: true,
+        data: {
+          id: accountId,
+          loginName: parsed.data.loginName,
+          isAdmin: true,
+          canManageInstanceBackup: true,
+          accountKind: 'class' as const,
+          createdAt: nowIso,
+        },
+      },
+      201
+    );
+  });
+
+  app.post('/api/public/teacher/register', async (c) => {
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
+    const parsed = teacherRegisterRequestSchema.safeParse(body.data);
+    if (!parsed.success) {
+      return c.json({ ok: false, error: 'VALIDATION_FAILED', message: parsed.error.issues[0]?.message ?? '参数格式无效' }, 400);
+    }
+
+    const db = getDb();
+    ensureOuterSchema(db);
+    if (!isRegistrationOpen(db)) {
+      return c.json({ ok: false, error: 'FORBIDDEN', message: '当前系统已关闭教师自助注册。' }, 403);
+    }
+    const dup = db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(parsed.data.loginName);
+    if (dup) {
+      return c.json({ ok: false, error: 'CONFLICT', message: '该登录名已被使用。' }, 409);
+    }
+
+    const accountId = crypto.randomUUID();
+    const namespaceId = `ns_${accountId.replace(/-/g, '').slice(0, 16)}`;
+    const salt = crypto.randomBytes(16).toString('hex');
+    const pwHash = hashPassword(parsed.data.password, salt);
+    const nowIso = clock.nowIso();
+
+    db.prepare(
+      `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
+       VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)`
+    ).run(accountId, namespaceId, parsed.data.loginName, salt, pwHash, parsed.data.loginName, nowIso);
+
+    const sess = sessionStore.createSession({
+      subjectType: 'teacher',
+      subjectId: accountId,
+      namespaceId,
+      nowIso,
+      ttlMs: SESSION_MAX_AGE_SECONDS * 1000,
+    });
+    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    return c.json(
+      {
+        ok: true,
+        data: {
+          id: accountId,
+          loginName: parsed.data.loginName,
+          isAdmin: false,
+          canManageInstanceBackup: deps.isAdminPrincipal(accountId),
+          accountKind: 'class' as const,
+          createdAt: nowIso,
+        },
+      },
+      201
+    );
+  });
+
+  app.post('/api/public/teacher/login', async (c) => {
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
+    const parsed = teacherLoginRequestSchema.safeParse(body.data);
+    if (!parsed.success) {
+      return c.json({ ok: false, error: 'VALIDATION_FAILED', message: parsed.error.issues[0]?.message ?? '参数格式无效' }, 400);
+    }
+
+    const db = getDb();
+    ensureOuterSchema(db);
+    const row = db
+      .prepare("SELECT account_id, namespace_id, username, password_salt, password_hash, created_at FROM host_accounts WHERE username = ? AND role = 'teacher'")
+      .get(parsed.data.loginName) as
+      | { account_id: string; namespace_id: string; username: string; password_salt: string; password_hash: string; created_at: string }
+      | undefined;
+
+    if (!row) {
+      hashPassword(parsed.data.password, DUMMY_SALT);
+      return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
+    }
+    if (!verifyPassword(parsed.data.password, row.password_salt, row.password_hash)) {
+      return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
+    }
+    try {
+      const dis = db.prepare('SELECT 1 FROM host_disabled_accounts WHERE account_id = ?').get(row.account_id);
+      if (dis) return c.json({ ok: false, error: 'ACCOUNT_DISABLED', message: '该教师账号已被禁用。' }, 403);
+    } catch { /* table may not exist yet */ }
+
+    const sess = sessionStore.createSession({
+      subjectType: 'teacher',
+      subjectId: row.account_id,
+      namespaceId: row.namespace_id,
+      nowIso: clock.nowIso(),
+      ttlMs: SESSION_MAX_AGE_SECONDS * 1000,
+    });
+    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    return c.json({
+      ok: true,
+      data: {
+        id: row.account_id,
+        loginName: row.username,
+        isAdmin: deps.isAdminPrincipal(row.account_id),
+        canManageInstanceBackup: deps.isAdminPrincipal(row.account_id),
+        accountKind: 'class' as const,
+        createdAt: row.created_at,
+      },
+    });
+  });
+
+  app.get('/api/teacher/me', (c) => {
+    const token = readCookieValue(c.req.header('cookie'), TEACHER_SESSION_COOKIE);
+    if (!token) {
+      return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    }
+    const sess = sessionStore.findByToken(token, clock.nowIso());
+    if (!sess || sess.subjectType !== 'teacher') {
+      return c.json({ ok: false, error: 'UNAUTHORIZED', message: '教师会话已失效。' }, 401);
+    }
+    const db = getDb();
+    ensureOuterSchema(db);
+    const row = db
+      .prepare('SELECT account_id, username, created_at FROM host_accounts WHERE account_id = ?')
+      .get(sess.subjectId) as { account_id: string; username: string; created_at: string } | undefined;
+
+    return c.json({
+      ok: true,
+      data: {
+        id: sess.subjectId,
+        loginName: row?.username ?? sess.subjectId,
+        isAdmin: deps.isAdminPrincipal(sess.subjectId),
+        canManageInstanceBackup: deps.isAdminPrincipal(sess.subjectId),
+        accountKind: sess.isPersonalAccount ? ('personal' as const) : ('class' as const),
+        createdAt: row?.created_at ?? clock.nowIso(),
+      },
+    });
+  });
+
+  app.post('/api/teacher/logout', (c) => {
+    const token = readCookieValue(c.req.header('cookie'), TEACHER_SESSION_COOKIE);
+    if (token) sessionStore.revokeToken(token);
+    c.header('Set-Cookie', clearCookie(TEACHER_SESSION_COOKIE, isSecureContext(c)));
+    return c.json({ ok: true, data: null });
+  });
+
+  // 2b. Student Password Login (`POST /api/public/student/login`)
+  app.post('/api/public/student/login', async (c) => {
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
+    const loginName = typeof body.data['loginName'] === 'string' ? body.data['loginName'].trim() : '';
+    const password = typeof body.data['password'] === 'string' ? body.data['password'] : '';
+    if (!loginName || !password) {
+      return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '请输入登录名和密码。' }, 400);
+    }
+    const db = getDb();
+    ensureOuterSchema(db);
+    db.exec(`CREATE TABLE IF NOT EXISTS host_student_passwords (
+      student_id TEXT PRIMARY KEY,
+      namespace_id TEXT NOT NULL,
+      login_name TEXT NOT NULL UNIQUE,
+      password_salt TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );`);
+    const row = db
+      .prepare('SELECT p.student_id, p.namespace_id, p.password_salt, p.password_hash, s.display_name FROM host_student_passwords p JOIN host_students s ON p.student_id = s.student_id WHERE p.login_name = ?')
+      .get(loginName) as { student_id: string; namespace_id: string; password_salt: string; password_hash: string; display_name: string } | undefined;
+    if (!row) {
+      hashPassword(password, DUMMY_SALT);
+      return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
+    }
+    const settings = readStudentLoginSettings(db, row.namespace_id, row.student_id);
+    if (!verifyPassword(password, row.password_salt, row.password_hash) || !settings?.passwordEnabled) {
+      return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
+    }
+    const sess = sessionStore.createSession({
+      subjectType: 'student',
+      subjectId: row.student_id,
+      namespaceId: row.namespace_id,
+      nowIso: clock.nowIso(),
+      ttlMs: SESSION_MAX_AGE_SECONDS * 1000,
+    });
+    c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    return c.json({
+      ok: true,
+      data: {
+        id: toUuidLike(row.student_id),
+        displayName: row.display_name,
+        loginName,
+        linkEnabled: settings.linkEnabled,
+        passwordEnabled: settings.passwordEnabled,
+        accountKind: 'class' as const,
+      },
+    });
+  });
+
+  // 3. Student Link Login (`/api/public/s/:token`), Me, Logout
+  app.get('/api/public/s/:token', (c) => {
+    const rawToken = c.req.param('token')?.trim() ?? '';
+    if (rawToken.length < 16 || rawToken.length > 128) {
+      return c.json({ ok: false, error: 'UNAUTHORIZED', message: '无效的学生登录链接。' }, 401);
+    }
+    const db = getDb();
+    ensureOuterSchema(db);
+    const nowIso = clock.nowIso();
+    const student = db
+      .prepare(
+        `SELECT student_id, namespace_id, display_name
+         FROM host_students
+         WHERE login_token_hash = ? AND login_token_expires_at > ?`
+      )
+      .get(sha256Hex(rawToken), nowIso) as
+      | { student_id: string; namespace_id: string; display_name: string }
+      | undefined;
+
+    const settings = student ? readStudentLoginSettings(db, student.namespace_id, student.student_id) : null;
+    if (!student || !settings?.linkEnabled) {
+      return c.json({ ok: false, error: 'UNAUTHORIZED', message: '登录链接无效或已过期。' }, 401);
+    }
+
+    const sess = sessionStore.createSession({
+      subjectType: 'student',
+      subjectId: student.student_id,
+      namespaceId: student.namespace_id,
+      nowIso,
+      ttlMs: SESSION_MAX_AGE_SECONDS * 1000,
+    });
+    c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    return c.json({
+      ok: true,
+      data: {
+        id: toUuidLike(student.student_id),
+        displayName: student.display_name,
+        loginName: settings.loginName ?? student.display_name,
+        linkEnabled: settings.linkEnabled,
+        passwordEnabled: settings.passwordEnabled,
+        accountKind: 'class' as const,
+      },
+    });
+  });
+
+  app.get('/api/student/me', (c) => {
+    const token = readCookieValue(c.req.header('cookie'), STUDENT_SESSION_COOKIE);
+    if (!token) {
+      return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    }
+    const sess = sessionStore.findByToken(token, clock.nowIso());
+    if (!sess || sess.subjectType !== 'student') {
+      return c.json({ ok: false, error: 'UNAUTHORIZED', message: '学生会话已失效。' }, 401);
+    }
+    const db = getDb();
+    ensureOuterSchema(db);
+    const student = db
+      .prepare('SELECT student_id, display_name FROM host_students WHERE student_id = ?')
+      .get(sess.subjectId) as { student_id: string; display_name: string } | undefined;
+    const settings = readStudentLoginSettings(db, sess.namespaceId, sess.subjectId);
+    if (!student || !settings) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '学生档案或登录设置不可用。' }, 401);
+    const displayName = student.display_name;
+    return c.json({
+      ok: true,
+      data: {
+        id: toUuidLike(sess.subjectId),
+        displayName,
+        loginName: settings.loginName ?? displayName,
+        linkEnabled: sess.isPersonalAccount ? false : settings.linkEnabled,
+        passwordEnabled: sess.isPersonalAccount ? true : settings.passwordEnabled,
+        accountKind: sess.isPersonalAccount ? ('personal' as const) : ('class' as const),
+      },
+    });
+  });
+
+  app.post('/api/student/logout', (c) => {
+    const token = readCookieValue(c.req.header('cookie'), STUDENT_SESSION_COOKIE);
+    if (token) sessionStore.revokeToken(token);
+    c.header('Set-Cookie', clearCookie(STUDENT_SESSION_COOKIE, isSecureContext(c)));
+    return c.json({ ok: true, data: null });
+  });
+
+  // 4. Personal Learning Auth Endpoints (/api/public/personal/*)
+  app.post('/api/public/personal/login', async (c) => {
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const parsed = teacherLoginRequestSchema.safeParse(body.data);
+    if (!parsed.success) {
+      return c.json({ ok: false, error: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message ?? '登录参数无效' }, 400);
+    }
+    const db = getDb();
+    ensureOuterSchema(db);
+    const row = db
+      .prepare("SELECT account_id, namespace_id, username, password_salt, password_hash, created_at FROM host_accounts WHERE username = ? AND role = 'teacher'")
+      .get(parsed.data.loginName) as
+      | { account_id: string; namespace_id: string; username: string; password_salt: string; password_hash: string; created_at: string }
+      | undefined;
+    if (!row) {
+      hashPassword(parsed.data.password, '00000000000000000000000000000000');
+      return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
+    }
+    if (!verifyHostPassword(parsed.data.password, row.password_salt, row.password_hash)) {
+      return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
+    }
+    let kindRow: { value_json: string } | undefined;
+    try {
+      kindRow = db
+        .prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = 'account_kind'")
+        .get(row.namespace_id, row.account_id) as { value_json: string } | undefined;
+    } catch { /* ignore */ }
+    const isPersonal = kindRow && kindRow.value_json === '"personal"';
+    if (!isPersonal) {
+      return c.json({ ok: false, error: 'ACCOUNT_KIND_MISMATCH', message: '该账号为班级教师账号，请从教师入口登录。' }, 403);
+    }
+    const stu = db
+      .prepare('SELECT student_id, display_name FROM host_students WHERE namespace_id = ? ORDER BY created_at ASC LIMIT 1')
+      .get(row.namespace_id) as { student_id: string; display_name: string } | undefined;
+    if (!stu) {
+      return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '个人学习档案异常。' }, 401);
+    }
+    const nowIso = clock.nowIso();
+    const tSess = sessionStore.createSession({ subjectType: 'teacher', subjectId: row.account_id, namespaceId: row.namespace_id, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
+    const sSess = sessionStore.createSession({ subjectType: 'student', subjectId: stu.student_id, namespaceId: row.namespace_id, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
+    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, tSess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, sSess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)), { append: true });
+    return c.json({
+      ok: true,
+      data: {
+        teacher: { id: row.account_id, loginName: row.username, isAdmin: false, accountKind: 'personal' as const, createdAt: row.created_at },
+        student: { id: stu.student_id, displayName: stu.display_name, loginName: row.username, linkEnabled: false, passwordEnabled: true, accountKind: 'personal' as const },
+      },
+    });
+  });
+
+  app.post('/api/public/personal/session/check', async (c) => {
+    const body = await readJsonBounded(c.req.raw);
+    const role = body.ok && body.data['role'] === 'teacher' ? 'teacher' : 'student';
+    const cookieName = role === 'teacher' ? TEACHER_SESSION_COOKIE : STUDENT_SESSION_COOKIE;
+    const token = readCookieValue(c.req.header('cookie'), cookieName);
+    if (!token) return c.json({ ok: true, data: null });
+    const sess = sessionStore.findByToken(token, clock.nowIso());
+    if (!sess || !sess.isPersonalAccount) return c.json({ ok: true, data: null });
+    const db = getDb();
+    const tRow = db
+      .prepare("SELECT account_id, username, created_at FROM host_accounts WHERE namespace_id = ? AND role = 'teacher' LIMIT 1")
+      .get(sess.namespaceId) as { account_id: string; username: string; created_at: string } | undefined;
+    const sRow = db
+      .prepare('SELECT student_id, display_name FROM host_students WHERE namespace_id = ? ORDER BY created_at ASC LIMIT 1')
+      .get(sess.namespaceId) as { student_id: string; display_name: string } | undefined;
+    if (!tRow || !sRow) return c.json({ ok: true, data: null });
+    return c.json({
+      ok: true,
+      data: {
+        teacher: { id: tRow.account_id, loginName: tRow.username, isAdmin: false, accountKind: 'personal' as const, createdAt: tRow.created_at },
+        student: { id: sRow.student_id, displayName: sRow.display_name, loginName: tRow.username, linkEnabled: false, passwordEnabled: true, accountKind: 'personal' as const },
+      },
+    });
+  });
+
+  app.post('/api/public/personal/logout', (c) => {
+    const tTok = readCookieValue(c.req.header('cookie'), TEACHER_SESSION_COOKIE);
+    const sTok = readCookieValue(c.req.header('cookie'), STUDENT_SESSION_COOKIE);
+    if (tTok) sessionStore.revokeToken(tTok);
+    if (sTok) sessionStore.revokeToken(sTok);
+    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, '', 0, isSecureContext(c)));
+    c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, '', 0, isSecureContext(c)), { append: true });
+    return c.json({ ok: true, data: { paired: Boolean(tTok && sTok) } });
+  });
+}

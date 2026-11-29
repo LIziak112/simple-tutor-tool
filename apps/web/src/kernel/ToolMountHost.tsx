@@ -1,0 +1,105 @@
+/**
+ * Reusable React Extension-Point Host Components (`ToolMountHost` & `ToolSurfaceHost`)
+ *
+ * Hardened (M-1, M-2):
+ * - Uses `useSyncExternalStore` scoped strictly to `context.scopeKey` (zero whole-page re-renders).
+ * - Honors `keepAlive`: mounts lazily on first activation, then hides via `hidden` attribute while
+ *   passing `isActive: false` so `InkPad` freezes input without destroying Undo/Redo history.
+ */
+import { type ReactNode, useCallback, useSyncExternalStore } from 'react';
+import type {
+  ToolActivationController,
+  ToolAvailabilityContext,
+  ToolMountPoint,
+  ToolMountRegistry,
+  ToolPlacementConfig,
+} from '@ownclass/web-sdk';
+
+export interface ToolMountHostProps<TExtra = unknown> {
+  readonly mount: ToolMountPoint;
+  readonly registry: ToolMountRegistry<ReactNode, TExtra>;
+  readonly controller: ToolActivationController<ReactNode, TExtra>;
+  readonly context: ToolAvailabilityContext;
+  readonly placement?: ToolPlacementConfig | undefined;
+  readonly extra?: TExtra | undefined;
+  readonly className?: string | undefined;
+}
+
+function useScopeVersion<TExtra>(controller: ToolActivationController<ReactNode, TExtra>, scopeKey: string): number {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => controller.subscribeScope(scopeKey, onStoreChange),
+    [controller, scopeKey]
+  );
+  const getSnapshot = useCallback(() => controller.getScopeVersion(scopeKey), [controller, scopeKey]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+export function ToolMountHost<TExtra = unknown>({
+  mount,
+  registry,
+  controller,
+  context,
+  placement,
+  extra,
+  className,
+}: ToolMountHostProps<TExtra>) {
+  useScopeVersion(controller, context.scopeKey);
+  const plugins = registry.resolveTriggersForMount(mount, context, placement);
+  if (plugins.length === 0) return null;
+
+  return (
+    <div className={className ?? 'flex items-center gap-1.5'} data-tool-mount={mount}>
+      {plugins.map((plugin) => {
+        const isActive = controller.isActive(context.scopeKey, plugin.toolId);
+        return (
+          <div key={plugin.toolId} data-tool-trigger={plugin.toolId}>
+            {plugin.renderTrigger?.({
+              ...context,
+              isActive,
+              toggle: () => controller.toggle(context.scopeKey, plugin.toolId),
+              activate: () => controller.activate(context.scopeKey, plugin.toolId),
+              deactivate: () => controller.deactivate(context.scopeKey, plugin.toolId),
+              ...(extra !== undefined ? { extra } : {}),
+            })}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function ToolSurfaceHost<TExtra = unknown>({
+  mount,
+  registry,
+  controller,
+  context,
+  placement,
+  extra,
+  className,
+}: ToolMountHostProps<TExtra>) {
+  useScopeVersion(controller, context.scopeKey);
+  const plugins = registry.resolveSurfacesForMount(mount, context, placement);
+  const mountedPlugins = plugins.filter((p) => controller.shouldMountSurface(context.scopeKey, p.toolId));
+  if (mountedPlugins.length === 0) return null;
+
+  return (
+    <div className={className} data-tool-surface-mount={mount}>
+      {mountedPlugins.map((plugin) => {
+        const isActive = controller.isActive(context.scopeKey, plugin.toolId);
+        return (
+          <div key={plugin.toolId} data-tool-surface={plugin.toolId} hidden={!isActive}>
+            {plugin.renderSurface({
+              ...context,
+              mount,
+              isActive,
+              toggle: () => controller.toggle(context.scopeKey, plugin.toolId),
+              activate: () => controller.activate(context.scopeKey, plugin.toolId),
+              deactivate: () => controller.deactivate(context.scopeKey, plugin.toolId),
+              ...(extra !== undefined ? { extra } : {}),
+            })}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
