@@ -57,7 +57,6 @@
       min-height: 100vh;
     }
 
-    /* Top Header */
     .topbar {
       position: sticky;
       top: 0;
@@ -97,6 +96,7 @@
       display: flex;
       align-items: center;
       gap: 8px;
+      flex-wrap: wrap;
     }
     .brand-sub {
       font-size: 12px;
@@ -120,6 +120,7 @@
       font-size: 12px;
       font-weight: 600;
       border: 1px solid transparent;
+      white-space: nowrap;
     }
     .pill-running { background: var(--ok-bg); color: var(--ok); }
     .pill-stopped { background: var(--surface-alt); color: var(--ink-secondary); border-color: var(--border); }
@@ -132,7 +133,6 @@
       50% { opacity: 0.45; transform: scale(0.88); }
     }
 
-    /* Buttons */
     button, .btn-link {
       font-family: inherit;
       font-size: 13px;
@@ -146,6 +146,8 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
       text-decoration: none;
       transition: background 0.15s, border-color 0.15s, opacity 0.15s;
     }
@@ -174,7 +176,6 @@
     .btn-danger:hover:not(:disabled) { background: var(--err-bg); }
     .btn-sm { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
 
-    /* Portal Quick Bar */
     .portal-bar {
       background: var(--surface-alt);
       border-bottom: 1px solid var(--border);
@@ -188,7 +189,6 @@
     }
     .portal-links { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
-    /* Navigation Tabs */
     .nav-tabs {
       max-width: 1280px;
       margin: 18px auto 0;
@@ -216,7 +216,6 @@
       background: var(--surface);
     }
 
-    /* Main Container */
     .container {
       max-width: 1280px;
       margin: 0 auto;
@@ -254,7 +253,6 @@
     .card-title { font-size: 15px; font-weight: 700; margin: 0; }
     .card-desc { font-size: 12.5px; color: var(--ink-secondary); margin: 3px 0 0; }
 
-    /* Form Controls */
     .form-row { margin-bottom: 13px; }
     .form-label {
       display: block;
@@ -264,6 +262,7 @@
       margin-bottom: 5px;
     }
     .input-group { display: flex; gap: 8px; align-items: center; }
+    .input-group input { flex: 1; min-width: 0; }
     input[type="text"], input[type="number"], input[type="password"], select {
       width: 100%;
       padding: 8px 11px;
@@ -299,7 +298,6 @@
     .mode-card strong { display: block; font-size: 13px; margin-bottom: 2px; }
     .mode-card span { font-size: 12px; color: var(--ink-secondary); }
 
-    /* Log Viewer */
     .terminal {
       background: #171717;
       color: #E5E5E5;
@@ -322,7 +320,6 @@
     .tag-UPDATE { color: #FB923C; }
     .tag-SYS, .tag-TASK { color: #F472B6; }
 
-    /* Dropzone */
     .dropzone {
       border: 2px dashed var(--border-strong);
       border-radius: 12px;
@@ -340,7 +337,6 @@
     .dropzone-title { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
     .dropzone-hint { font-size: 12.5px; color: var(--ink-secondary); }
 
-    /* Tables */
     .table-wrap { overflow-x: auto; }
     table {
       width: 100%;
@@ -349,14 +345,21 @@
     }
     th, td {
       text-align: left;
-      padding: 9px 10px;
+      padding: 10px 10px;
       border-bottom: 1px solid var(--border);
+      vertical-align: middle;
     }
     th {
       font-size: 12px;
       color: var(--ink-secondary);
       background: var(--surface-alt);
       font-weight: 600;
+    }
+    .td-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      justify-content: flex-end;
     }
     code.mono {
       font-family: "JetBrains Mono", Consolas, monospace;
@@ -367,7 +370,6 @@
       border: 1px solid var(--border);
     }
 
-    /* KPI Strip */
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
@@ -383,7 +385,6 @@
     .kpi-val { font-size: 22px; font-weight: 700; line-height: 1.2; }
     .kpi-lbl { font-size: 12px; color: var(--ink-secondary); margin-top: 3px; }
 
-    /* Checklist items */
     .check-row {
       display: flex;
       align-items: flex-start;
@@ -394,7 +395,6 @@
     }
     .check-row:last-child { border-bottom: none; }
 
-    /* Modals & Toast */
     .modal-backdrop {
       position: fixed;
       inset: 0;
@@ -484,7 +484,6 @@
   </style>
 </head>
 <body>
-  <!-- Top Bar -->
   <header class="topbar">
     <div class="brand">
       <div class="brand-logo">OC</div>
@@ -505,7 +504,6 @@
     </div>
   </header>
 
-  <!-- Quick Portal Jump Bar -->
   <div class="portal-bar">
     <div class="portal-links">
       <span style="color:var(--ink-secondary);font-weight:600;">快速打开项目网页：</span>
@@ -517,7 +515,6 @@
     <div id="active-data-hint" style="color:var(--ink-muted);">数据目录加载中...</div>
   </div>
 
-  <!-- Navigation Tabs -->
   <nav class="nav-tabs" id="nav-tabs">
     <button class="tab-btn active" data-tab="overview">1. 服务启停与日志</button>
     <button class="tab-btn" data-tab="updates">2. 导入增量包 (.patch / .zip)</button>
@@ -526,7 +523,6 @@
     <button class="tab-btn" data-tab="migrate">5. 旧数据迁移与云端部署</button>
   </nav>
 
-  <!-- Main Content -->
   <main class="container">
     <!-- TAB 1: Overview & Logs -->
     <section class="tab-panel active" id="panel-overview">
@@ -605,7 +601,6 @@
           </div>
         </div>
 
-        <!-- Right: Live Terminal Logs -->
         <div class="card">
           <div class="card-header">
             <div>
@@ -627,7 +622,7 @@
       </div>
     </section>
 
-    <!-- TAB 2: Zero-Git Incremental Updates (.patch / .zip) -->
+    <!-- TAB 2: Zero-Git Incremental Updates -->
     <section class="tab-panel" id="panel-updates">
       <div class="card">
         <div class="card-header">
@@ -644,7 +639,6 @@
           <div class="dropzone-hint">自动保护 node_modules 与数据目录不被误删 · 每次导入前自动生成一键回滚快照</div>
         </div>
 
-        <!-- Preview Box -->
         <div id="update-preview-box" style="display:none;margin-top:16px;padding:16px;border-radius:10px;border:1px solid var(--border-strong);background:var(--surface-alt);">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
             <div>
@@ -890,7 +884,6 @@
     </section>
   </main>
 
-  <!-- Folder Browser Modal -->
   <div class="modal-backdrop" id="folder-modal">
     <div class="modal-card">
       <div class="modal-head">
@@ -912,7 +905,6 @@
     </div>
   </div>
 
-  <!-- Action Confirmation Modal (replaces window.confirm) -->
   <div class="modal-backdrop" id="confirm-modal">
     <div class="modal-card" style="max-width:440px;">
       <div class="modal-head">
@@ -926,7 +918,6 @@
     </div>
   </div>
 
-  <!-- Cloud Token Login Modal -->
   <div class="modal-backdrop" id="login-modal">
     <div class="modal-card" style="max-width:400px;">
       <div class="modal-head">
@@ -1001,7 +992,6 @@
         return data;
       }
 
-      // Theme Toggle
       $('btn-theme').addEventListener('click', () => {
         const cur = document.documentElement.getAttribute('data-theme');
         const next = cur === 'dark' ? 'paper' : 'dark';
@@ -1017,7 +1007,6 @@
         }
       } catch {}
 
-      // Tab Switching
       document.querySelectorAll('.tab-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
           document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
@@ -1030,7 +1019,6 @@
         });
       });
 
-      // Mode Cards
       let selectedMode = 'prod';
       function renderModeSelection(mode) {
         selectedMode = mode === 'dev' ? 'dev' : 'prod';
@@ -1045,7 +1033,8 @@
       function updatePortalLinks(st) {
         const host = window.location.hostname || '127.0.0.1';
         const port = st.config.mode === 'dev' && st.webRunning ? st.config.webDevPort : st.config.port;
-        const base = window.location.protocol + '//' + host + ':' + port;
+        const proto = window.location.protocol === 'https:' ? 'https:' : 'http:';
+        const base = proto + '//' + host + ':' + port;
         $('link-teacher').href = base + '/t';
         $('link-student').href = base + '/s';
         $('link-personal').href = base + '/p';
@@ -1075,7 +1064,9 @@
             $('cfg-admin-ids').value = Array.from(set).join(',');
           });
           const txt = document.createElement('span');
-          txt.textContent = (t.displayName || t.loginName) + ' (' + t.loginName + ')';
+          txt.textContent = (t.displayName && t.displayName !== t.loginName)
+            ? (t.displayName + ' (' + t.loginName + ')')
+            : t.loginName;
           lbl.appendChild(chk);
           lbl.appendChild(txt);
           container.appendChild(lbl);
@@ -1155,12 +1146,9 @@
           const data = await opsFetch('/ops-api/status?since=' + state.latestLogSeq);
           applyStatusToUI(data.status);
           appendLogs(data.logs);
-        } catch {
-          // ignore transient poll failures
-        }
+        } catch {}
       }
 
-      // Service Actions
       $('btn-start').addEventListener('click', async () => {
         $('btn-start').disabled = true;
         try {
@@ -1239,7 +1227,6 @@
         }
       });
 
-      // Build & Install Buttons
       $('btn-build-full').addEventListener('click', async () => {
         try {
           const r = await opsFetch('/ops-api/tasks/build', {
@@ -1293,7 +1280,6 @@
         }
       });
 
-      // TAB 2: Update Package Preview & Apply
       const dropzone = $('update-dropzone');
       const fileInput = $('update-file-input');
 
@@ -1419,7 +1405,7 @@
               '<td><strong>' + h.filename + '</strong><div style="font-size:12px;color:var(--ink-secondary);">' + (h.subject || '') + '</div></td>' +
               '<td>' + (h.touchedFiles ? h.touchedFiles.length : 0) + ' 个文件</td>' +
               '<td>' + statusHtml + '</td>' +
-              '<td style="text-align:right;"></td>';
+              '<td style="text-align:right;white-space:nowrap;"></td>';
             if (!h.rolledBackAt) {
               const rbBtn = document.createElement('button');
               rbBtn.className = 'btn-sm btn-danger';
@@ -1449,7 +1435,6 @@
       }
       $('btn-refresh-updates').addEventListener('click', loadUpdateHistory);
 
-      // TAB 3: Healthcheck
       async function loadHealthcheckQuietTeachers() {
         try {
           const res = await opsFetch('/ops-api/healthcheck');
@@ -1516,7 +1501,6 @@
       }
       $('btn-run-health').addEventListener('click', loadHealthcheck);
 
-      // TAB 4: Hot Backups
       async function loadBackups() {
         try {
           const res = await opsFetch('/ops-api/backups');
@@ -1535,8 +1519,9 @@
               '<td>' + b.createdAt.replace('T', ' ').slice(0, 19) + '</td>' +
               '<td><span class="pill pill-stopped">' + trigLabel + '</span></td>' +
               '<td>' + b.fileCount + ' 个文件 · ' + mb + '</td>' +
-              '<td style="text-align:right;display:flex;gap:6px;justify-content:flex-end;"></td>';
+              '<td style="text-align:right;white-space:nowrap;"><div class="td-actions"></div></td>';
 
+            const actionsWrap = tr.querySelector('.td-actions');
             const dlLink = document.createElement('a');
             dlLink.className = 'btn-link btn-sm';
             dlLink.href = '/ops-api/backups/' + encodeURIComponent(b.backupId) + '/download';
@@ -1579,9 +1564,9 @@
               });
             });
 
-            tr.lastChild.appendChild(dlLink);
-            tr.lastChild.appendChild(resBtn);
-            tr.lastChild.appendChild(delBtn);
+            actionsWrap.appendChild(dlLink);
+            actionsWrap.appendChild(resBtn);
+            actionsWrap.appendChild(delBtn);
             tbody.appendChild(tr);
           });
         } catch (e) { showToast(e.message, 'err'); }
@@ -1624,7 +1609,6 @@
       });
       $('btn-refresh-backups').addEventListener('click', loadBackups);
 
-      // TAB 5: v2 Migration & Cloud Helpers
       $('btn-run-migrate').addEventListener('click', async () => {
         const src = $('mig-source').value.trim();
         const dst = $('mig-target').value.trim() || './data-v3';
@@ -1701,7 +1685,6 @@
         } catch (e) { showToast(e.message, 'err'); }
       });
 
-      // Folder Browser Modal
       async function openFolderBrowser(targetInputId, startDir) {
         state.folderTargetInputId = targetInputId;
         $('folder-modal').classList.add('open');
@@ -1760,7 +1743,6 @@
         $('folder-modal').classList.remove('open');
       });
 
-      // Cloud Login Submit
       $('btn-login-submit').addEventListener('click', async () => {
         try {
           const token = $('login-token-input').value.trim();
