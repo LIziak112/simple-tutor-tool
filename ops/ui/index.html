@@ -1,0 +1,1797 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OwnClass v3 可视化运维控制台</title>
+  <style>
+    :root[data-theme="paper"] {
+      --bg: #F6F3EB;
+      --surface: #FFFFFF;
+      --surface-alt: #FAF7F0;
+      --border: #E5DFD2;
+      --border-strong: #D2C9B6;
+      --ink: #1F1D1A;
+      --ink-secondary: #5C564E;
+      --ink-muted: #8A8277;
+      --accent: #8C4A27;
+      --accent-hover: #723A1D;
+      --accent-soft: #F7ECE5;
+      --ok: #1B7351;
+      --ok-bg: #E7F5EE;
+      --warn: #A36116;
+      --warn-bg: #FEF5E6;
+      --err: #B83227;
+      --err-bg: #FCECEB;
+      --shadow: 0 2px 10px rgba(31, 29, 26, 0.05);
+    }
+    :root[data-theme="dark"] {
+      --bg: #151514;
+      --surface: #1F1E1C;
+      --surface-alt: #272623;
+      --border: #34322E;
+      --border-strong: #47443E;
+      --ink: #F3EFE6;
+      --ink-secondary: #BDB6AA;
+      --ink-muted: #8C857A;
+      --accent: #D4845A;
+      --accent-hover: #E0956D;
+      --accent-soft: rgba(212, 132, 90, 0.16);
+      --ok: #46B888;
+      --ok-bg: rgba(70, 184, 136, 0.15);
+      --warn: #E5A24B;
+      --warn-bg: rgba(229, 162, 75, 0.15);
+      --err: #EB6A60;
+      --err-bg: rgba(235, 106, 96, 0.16);
+      --shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      font-size: 14px;
+      line-height: 1.55;
+      min-height: 100vh;
+    }
+
+    /* Top Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-logo {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: var(--accent);
+      color: #fff;
+      font-weight: 700;
+      font-size: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      letter-spacing: 0.5px;
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-size: 16px;
+      font-weight: 700;
+      margin: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .brand-sub {
+      font-size: 12px;
+      color: var(--ink-muted);
+      margin: 1px 0 0;
+    }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }
+    .pill-running { background: var(--ok-bg); color: var(--ok); }
+    .pill-stopped { background: var(--surface-alt); color: var(--ink-secondary); border-color: var(--border); }
+    .pill-warn { background: var(--warn-bg); color: var(--warn); }
+    .pill-err { background: var(--err-bg); color: var(--err); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+    .dot-pulse { animation: pulse 1.8s infinite; }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.88); }
+    }
+
+    /* Buttons */
+    button, .btn-link {
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+      transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+    }
+    button:hover, .btn-link:hover { background: var(--surface-alt); }
+    button:disabled { opacity: 0.52; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    .btn-ok {
+      background: var(--ok);
+      border-color: var(--ok);
+      color: #fff;
+    }
+    .btn-ok:hover:not(:disabled) { filter: brightness(0.93); background: var(--ok); }
+    .btn-danger {
+      color: var(--err);
+      border-color: rgba(184, 50, 39, 0.35);
+      background: var(--surface);
+    }
+    .btn-danger:hover:not(:disabled) { background: var(--err-bg); }
+    .btn-sm { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
+
+    /* Portal Quick Bar */
+    .portal-bar {
+      background: var(--surface-alt);
+      border-bottom: 1px solid var(--border);
+      padding: 8px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+    }
+    .portal-links { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    /* Navigation Tabs */
+    .nav-tabs {
+      max-width: 1280px;
+      margin: 18px auto 0;
+      padding: 0 24px;
+      display: flex;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+    }
+    .tab-btn {
+      border: none;
+      background: transparent;
+      color: var(--ink-secondary);
+      padding: 10px 16px;
+      border-radius: 8px 8px 0 0;
+      border-bottom: 2px solid transparent;
+      font-size: 14px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .tab-btn:hover { background: var(--surface-alt); color: var(--ink); }
+    .tab-btn.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+      background: var(--surface);
+    }
+
+    /* Main Container */
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1.05fr 1fr;
+      gap: 18px;
+      align-items: start;
+    }
+    @media (max-width: 960px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      box-shadow: var(--shadow);
+      margin-bottom: 16px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .card-title { font-size: 15px; font-weight: 700; margin: 0; }
+    .card-desc { font-size: 12.5px; color: var(--ink-secondary); margin: 3px 0 0; }
+
+    /* Form Controls */
+    .form-row { margin-bottom: 13px; }
+    .form-label {
+      display: block;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      margin-bottom: 5px;
+    }
+    .input-group { display: flex; gap: 8px; align-items: center; }
+    input[type="text"], input[type="number"], input[type="password"], select {
+      width: 100%;
+      padding: 8px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 13.5px;
+    }
+    input:focus, select:focus {
+      outline: 2px solid var(--accent-soft);
+      border-color: var(--accent);
+    }
+
+    .mode-cards {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    @media (max-width: 560px) { .mode-cards { grid-template-columns: 1fr; } }
+    .mode-card {
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      cursor: pointer;
+      background: var(--surface-alt);
+    }
+    .mode-card.selected {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .mode-card strong { display: block; font-size: 13px; margin-bottom: 2px; }
+    .mode-card span { font-size: 12px; color: var(--ink-secondary); }
+
+    /* Log Viewer */
+    .terminal {
+      background: #171717;
+      color: #E5E5E5;
+      border-radius: 10px;
+      padding: 12px 14px;
+      height: 440px;
+      overflow-y: auto;
+      font-family: "JetBrains Mono", "SFMono-Regular", Consolas, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.6;
+    }
+    .log-line { white-space: pre-wrap; word-break: break-all; margin-bottom: 2px; }
+    .log-ts { color: #737373; margin-right: 6px; }
+    .log-tag { font-weight: 700; margin-right: 6px; }
+    .tag-API { color: #60A5FA; }
+    .tag-WEB { color: #34D399; }
+    .tag-BUILD { color: #FBBF24; }
+    .tag-MIGRATE { color: #C084FC; }
+    .tag-BACKUP { color: #2DD4BF; }
+    .tag-UPDATE { color: #FB923C; }
+    .tag-SYS, .tag-TASK { color: #F472B6; }
+
+    /* Dropzone */
+    .dropzone {
+      border: 2px dashed var(--border-strong);
+      border-radius: 12px;
+      background: var(--surface-alt);
+      padding: 32px 20px;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .dropzone.dragover, .dropzone:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .dropzone-icon { font-size: 28px; margin-bottom: 6px; }
+    .dropzone-title { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
+    .dropzone-hint { font-size: 12.5px; color: var(--ink-secondary); }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      font-size: 12px;
+      color: var(--ink-secondary);
+      background: var(--surface-alt);
+      font-weight: 600;
+    }
+    code.mono {
+      font-family: "JetBrains Mono", Consolas, monospace;
+      font-size: 12px;
+      background: var(--surface-alt);
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+    }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .kpi-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .kpi-val { font-size: 22px; font-weight: 700; line-height: 1.2; }
+    .kpi-lbl { font-size: 12px; color: var(--ink-secondary); margin-top: 3px; }
+
+    /* Checklist items */
+    .check-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .check-row:last-child { border-bottom: none; }
+
+    /* Modals & Toast */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 14, 12, 0.52);
+      z-index: 60;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      width: 100%;
+      max-width: 580px;
+      max-height: 85vh;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 16px 48px rgba(0, 0, 0, 0.22);
+    }
+    .modal-head {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 700;
+    }
+    .modal-body { padding: 16px 18px; overflow-y: auto; }
+    .modal-foot {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    .folder-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+    .folder-item:hover { background: var(--surface-alt); border-color: var(--border); }
+
+    .toast-stack {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 80;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: 380px;
+    }
+    .toast {
+      background: var(--surface);
+      border-left: 4px solid var(--accent);
+      border-top: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      padding: 11px 14px;
+      border-radius: 8px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+      font-size: 13px;
+    }
+    .toast-ok { border-left-color: var(--ok); }
+    .toast-err { border-left-color: var(--err); }
+
+    .teacher-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+    .teacher-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <!-- Top Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">OC</div>
+      <div>
+        <h1 class="brand-title">
+          OwnClass 可视化运维控制台
+          <span id="service-badge" class="pill pill-stopped"><span class="dot"></span>检测中...</span>
+          <span id="task-badge" class="pill pill-warn" style="display:none;"></span>
+        </h1>
+        <p class="brand-sub">本地桌面与云服务器通用 · 零命令行启停、导入补丁、状态自检与在线热备份</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="btn-start" class="btn-primary">▶ 启动 OwnClass 服务</button>
+      <button id="btn-restart" style="display:none;">↻ 重启服务</button>
+      <button id="btn-stop" class="btn-danger" style="display:none;">■ 停止服务</button>
+      <button id="btn-theme" title="切换浅色纸感 / 深色模式">☾ 深色</button>
+    </div>
+  </header>
+
+  <!-- Quick Portal Jump Bar -->
+  <div class="portal-bar">
+    <div class="portal-links">
+      <span style="color:var(--ink-secondary);font-weight:600;">快速打开项目网页：</span>
+      <a id="link-teacher" class="btn-link btn-sm" href="http://127.0.0.1:8787/t" target="_blank" rel="noopener">👩‍🏫 教师工作台 (/t)</a>
+      <a id="link-student" class="btn-link btn-sm" href="http://127.0.0.1:8787/s" target="_blank" rel="noopener">🎓 学生学习端 (/s)</a>
+      <a id="link-personal" class="btn-link btn-sm" href="http://127.0.0.1:8787/p" target="_blank" rel="noopener">📖 个人自习室 (/p)</a>
+      <a id="link-admin" class="btn-link btn-sm" href="http://127.0.0.1:8787/a" target="_blank" rel="noopener">⚙ 系统管理台 (/a)</a>
+    </div>
+    <div id="active-data-hint" style="color:var(--ink-muted);">数据目录加载中...</div>
+  </div>
+
+  <!-- Navigation Tabs -->
+  <nav class="nav-tabs" id="nav-tabs">
+    <button class="tab-btn active" data-tab="overview">1. 服务启停与日志</button>
+    <button class="tab-btn" data-tab="updates">2. 导入增量包 (.patch / .zip)</button>
+    <button class="tab-btn" data-tab="health">3. 状态自检诊断</button>
+    <button class="tab-btn" data-tab="backups">4. 定时热备份与恢复</button>
+    <button class="tab-btn" data-tab="migrate">5. 旧数据迁移与云端部署</button>
+  </nav>
+
+  <!-- Main Content -->
+  <main class="container">
+    <!-- TAB 1: Overview & Logs -->
+    <section class="tab-panel active" id="panel-overview">
+      <div class="grid-2">
+        <div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">运行参数配置</h2>
+                <p class="card-desc">修改参数后点击“保存配置”，若服务正在运行点击“重启服务”即可生效。</p>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label class="form-label">启动模式</label>
+              <div class="mode-cards" id="mode-cards">
+                <div class="mode-card selected" data-mode="prod">
+                  <strong>标准单端口模式（推荐）</strong>
+                  <span>单进程同时提供网页与 API，省内存、响应快，日常使用与云端首选</span>
+                </div>
+                <div class="mode-card" data-mode="dev">
+                  <strong>前后端热更新开发模式</strong>
+                  <span>同时启动 8787 接口与 5173 Vite 开发页，修改前端源码自动刷新</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label class="form-label">数据存放目录 (OWNCLASS_DATA_DIR)</label>
+              <div class="input-group">
+                <input type="text" id="cfg-datadir" value="./data-v3" placeholder="./data-v3" />
+                <button type="button" id="btn-browse-datadir">📂 浏览选择</button>
+              </div>
+            </div>
+
+            <div class="form-row" style="display:grid;grid-template-columns:1fr 1.4fr;gap:10px;">
+              <div>
+                <label class="form-label">服务端口 (PORT)</label>
+                <input type="number" id="cfg-port" value="8787" min="1024" max="65535" />
+              </div>
+              <div>
+                <label class="form-label">网络监听范围 (HOST)</label>
+                <select id="cfg-host">
+                  <option value="127.0.0.1">仅本机电脑访问 (127.0.0.1)</option>
+                  <option value="0.0.0.0">允许局域网 iPad / 云端公网访问 (0.0.0.0)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label class="form-label">系统管理员教师授权 (OWNCLASS_ADMIN_IDS，勾选可进入 /a 管理后台与全库备份)</label>
+              <div id="admin-teacher-list" class="teacher-chips">
+                <span style="font-size:12px;color:var(--ink-muted);">正在读取当前数据目录中的教师列表...</span>
+              </div>
+              <input type="text" id="cfg-admin-ids" placeholder="多个教师 ID 用英文逗号分隔（上方可直接勾选）" style="margin-top:6px;" />
+            </div>
+
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;">
+              <button type="button" id="btn-save-cfg" class="btn-primary">💾 保存运行配置</button>
+              <button type="button" id="btn-save-and-restart">保存并立即重启服务</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">项目编译与依赖维护</h2>
+                <p class="card-desc">无需打开命令行，点击按钮即可在后台自动完成构建并在右侧查看进度。</p>
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" id="btn-build-full">🔨 完整编译后端与网页</button>
+              <button type="button" id="btn-build-fast">⚡ 仅快速编译后端</button>
+              <button type="button" id="btn-npm-install">📦 安装/修复依赖 (npm install)</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Live Terminal Logs -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">实时运行与构建日志</h2>
+              <p class="card-desc">自动汇总服务启停、API 输出、前端编译与备份记录。</p>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+                <input type="checkbox" id="chk-autoscroll" checked /> 自动滚屏
+              </label>
+              <button type="button" class="btn-sm" id="btn-copy-logs">复制日志</button>
+              <button type="button" class="btn-sm" id="btn-clear-logs">清空</button>
+            </div>
+          </div>
+          <div class="terminal" id="log-box">
+            <div class="log-line" style="color:#9CA3AF;">等待日志输出...（启动服务或执行构建后将在此实时滚动显示）</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Zero-Git Incremental Updates (.patch / .zip) -->
+    <section class="tab-panel" id="panel-updates">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">可视化导入增量更新包（支持 .patch 补丁与增量 .zip 压缩包）</h2>
+            <p class="card-desc">内置纯 Node.js 补丁与解压引擎——电脑无需安装 Git 或打开 Git Bash，拖入文件即可自动预检、备份旧文件并完成更新。</p>
+          </div>
+        </div>
+
+        <input type="file" id="update-file-input" accept=".patch,.diff,.zip" style="display:none;" />
+        <div class="dropzone" id="update-dropzone">
+          <div class="dropzone-icon">📦</div>
+          <div class="dropzone-title">点击选择或将 .patch / .diff / .zip 增量包拖入此处</div>
+          <div class="dropzone-hint">自动保护 node_modules 与数据目录不被误删 · 每次导入前自动生成一键回滚快照</div>
+        </div>
+
+        <!-- Preview Box -->
+        <div id="update-preview-box" style="display:none;margin-top:16px;padding:16px;border-radius:10px;border:1px solid var(--border-strong);background:var(--surface-alt);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <strong id="preview-title" style="font-size:14.5px;"></strong>
+              <div id="preview-subtitle" style="font-size:12.5px;color:var(--ink-secondary);margin-top:2px;"></div>
+            </div>
+            <span id="preview-badge" class="pill"></span>
+          </div>
+
+          <div id="preview-conflicts" style="display:none;padding:10px 12px;border-radius:8px;background:var(--err-bg);color:var(--err);font-size:12.5px;margin-bottom:10px;"></div>
+
+          <div class="table-wrap" style="max-height:240px;overflow-y:auto;background:var(--surface);border-radius:8px;border:1px solid var(--border);">
+            <table>
+              <thead>
+                <tr>
+                  <th>文件相对路径</th>
+                  <th style="width:140px;">变更动作</th>
+                </tr>
+              </thead>
+              <tbody id="preview-files-tbody"></tbody>
+            </table>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:12px;">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="chk-auto-rebuild" checked />
+              导入后自动重新编译受影响代码并平滑重启服务（推荐）
+            </label>
+            <div style="display:flex;gap:8px;">
+              <button type="button" id="btn-cancel-preview">取消</button>
+              <button type="button" id="btn-apply-update" class="btn-primary">✓ 确认导入此更新包</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">历史更新记录与一键回滚</h2>
+            <p class="card-desc">如果导入某个新补丁后想退回修改前的状态，点击对应记录右侧的“一键回滚”即可毫秒级还原。</p>
+          </div>
+          <button type="button" class="btn-sm" id="btn-refresh-updates">刷新记录</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>导入时间</th>
+                <th>文件名 / 变更摘要</th>
+                <th>涉及文件数</th>
+                <th>状态</th>
+                <th style="text-align:right;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="updates-history-tbody">
+              <tr><td colspan="5" style="color:var(--ink-muted);text-align:center;padding:18px;">暂无更新导入记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Healthcheck Doctor -->
+    <section class="tab-panel" id="panel-health">
+      <div class="kpi-grid" id="health-kpi-grid">
+        <div class="kpi-box"><div class="kpi-val" id="hc-pass">-</div><div class="kpi-lbl">检查通过项</div></div>
+        <div class="kpi-box"><div class="kpi-val" id="hc-warn">-</div><div class="kpi-lbl">待关注提示</div></div>
+        <div class="kpi-box"><div class="kpi-val" id="hc-fail">-</div><div class="kpi-lbl">阻塞异常项</div></div>
+        <div class="kpi-box"><div class="kpi-val" id="hc-courses">-</div><div class="kpi-lbl">当前库课程数</div></div>
+        <div class="kpi-box"><div class="kpi-val" id="hc-units">-</div><div class="kpi-lbl">题库单元数</div></div>
+        <div class="kpi-box"><div class="kpi-val" id="hc-runs">-</div><div class="kpi-lbl">累计作答记录</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">全方位环境、四数据库与接口探针诊断</h2>
+            <p class="card-desc" id="hc-checked-at">点击右侧按钮执行实时健康体检。</p>
+          </div>
+          <button type="button" id="btn-run-health" class="btn-primary">🔍 立即执行全面自检</button>
+        </div>
+        <div id="health-checks-list"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Hot Backups & Restore -->
+    <section class="tab-panel" id="panel-backups">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">立即在线热备份（零停机）</h2>
+              <p class="card-desc">采用 SQLite VACUUM INTO 在线一致性快照技术，学生正在答题时也可安全备份全部 4 个数据库、密钥与附件。</p>
+            </div>
+          </div>
+          <div class="form-row">
+            <label class="form-label">备份备注（选填，例如：升级前备份 / 期末归档）</label>
+            <input type="text" id="backup-note" placeholder="手动热备份" />
+          </div>
+          <button type="button" id="btn-run-backup" class="btn-ok">🛡 立即执行一次在线热备份</button>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">定时自动热备份策略</h2>
+              <p class="card-desc">控制台开启期间自动按周期热备份并清理超期旧快照；云端部署还可生成系统级 crontab。</p>
+            </div>
+          </div>
+          <div class="form-row">
+            <label style="display:inline-flex;align-items:center;gap:8px;font-weight:600;cursor:pointer;">
+              <input type="checkbox" id="cfg-backup-enabled" checked />
+              启用定时自动热备份
+            </label>
+          </div>
+          <div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div>
+              <label class="form-label">备份间隔周期</label>
+              <select id="cfg-backup-hours">
+                <option value="1">每 1 小时</option>
+                <option value="6" selected>每 6 小时（推荐）</option>
+                <option value="12">每 12 小时</option>
+                <option value="24">每 24 小时（每天一次）</option>
+              </select>
+            </div>
+            <div>
+              <label class="form-label">自动保留最近份数</label>
+              <input type="number" id="cfg-backup-keep" value="14" min="2" max="100" />
+            </div>
+          </div>
+          <button type="button" id="btn-save-backup-policy" class="btn-primary">保存定时备份策略</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">历史热备份快照列表</h2>
+            <p class="card-desc">恢复任意快照前，系统会自动对当前数据再拍一份“恢复前保护快照”并清理旧 WAL 残留，确保万无一失。</p>
+          </div>
+          <button type="button" class="btn-sm" id="btn-refresh-backups">刷新列表</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>快照编号 / 备注</th>
+                <th>创建时间</th>
+                <th>类型</th>
+                <th>文件数 / 总大小</th>
+                <th style="text-align:right;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="backups-tbody">
+              <tr><td colspan="5" style="color:var(--ink-muted);text-align:center;padding:18px;">暂无热备份快照</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: v2 Migration & Cloud Deployment -->
+    <section class="tab-panel" id="panel-migrate">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">旧版 (v2) 云端历史数据一键迁移向导</h2>
+              <p class="card-desc">选择解压后的旧版 data 文件夹（内含 tutor.db、tutor.db-wal、blobs、shared），源目录全程只读零改动。</p>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label class="form-label">旧版源数据文件夹（包含 tutor.db 的目录）</label>
+            <div class="input-group">
+              <input type="text" id="mig-source" placeholder="点击右侧“浏览选择”找到旧版 data 文件夹" />
+              <button type="button" id="btn-browse-mig-src">📂 浏览选择</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label class="form-label">迁移后的 v3 新数据存放目录</label>
+            <input type="text" id="mig-target" value="./data-v3" />
+          </div>
+
+          <div class="form-row" style="display:flex;flex-direction:column;gap:6px;">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="mig-switch-after" checked />
+              迁移并通过对账后，自动将当前服务切换为使用该新数据目录
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="mig-force" />
+              若目标新目录已存在则允许清空重建 (--force)
+            </label>
+          </div>
+
+          <button type="button" id="btn-run-migrate" class="btn-primary">🚀 开始无损迁移并自动对账</button>
+
+          <div id="mig-report-box" style="display:none;margin-top:16px;">
+            <div id="mig-report-banner" style="padding:10px 12px;border-radius:8px;font-weight:600;margin-bottom:10px;"></div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>核对实体</th><th>旧库数量</th><th>新库数量</th><th>结果</th></tr>
+                </thead>
+                <tbody id="mig-checks-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">云服务器 (Linux) 远程安全与开机自启配置</h2>
+              <p class="card-desc">在本地电脑访问时自动免密直连；部署到云服务器绑定 0.0.0.0 时，自动启用下方的访问口令保护。</p>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label class="form-label">云端远程访问安全口令 (OPS_ACCESS_TOKEN)</label>
+            <div class="input-group">
+              <input type="text" id="cloud-token-display" readonly value="••••••••" />
+              <button type="button" id="btn-reveal-token">显示</button>
+              <button type="button" id="btn-rotate-token">重置口令</button>
+            </div>
+          </div>
+
+          <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+            <h3 style="font-size:14px;margin:0 0 6px;">Linux 云服务器 systemd 守护与 crontab 定时热备份</h3>
+            <p style="font-size:12.5px;color:var(--ink-secondary);margin:0 0 12px;">
+              在 Linux 云服务器上点击下方按钮，自动根据当前目录、Node 路径与密钥生成 <code class="mono">ownclass.service</code>、<code class="mono">ownclass-ops.service</code> 与 <code class="mono">crontab</code> 定时备份配置。
+            </p>
+            <button type="button" id="btn-gen-cloud">⚙ 生成 Linux 开机自启与定时备份配置</button>
+            <div id="cloud-gen-output" style="display:none;margin-top:12px;">
+              <label class="form-label">在云服务器终端执行一次以下命令即可完成开机自启与定时备份安装：</label>
+              <textarea id="cloud-install-cmd" readonly rows="4" style="width:100%;padding:8px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface-alt);color:var(--ink);font-family:monospace;font-size:12px;"></textarea>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Folder Browser Modal -->
+  <div class="modal-backdrop" id="folder-modal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>选择文件夹</span>
+        <button type="button" class="btn-sm" id="btn-close-folder">✕</button>
+      </div>
+      <div class="modal-body">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+          <code class="mono" id="folder-current-path" style="word-break:break-all;flex:1;"></code>
+          <button type="button" class="btn-sm" id="btn-folder-up">⬆ 上一级</button>
+        </div>
+        <div id="folder-badges" style="margin-bottom:8px;"></div>
+        <div id="folder-list" style="max-height:320px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:6px;"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btn-cancel-folder">取消</button>
+        <button type="button" id="btn-confirm-folder" class="btn-primary">✓ 选择当前打开的目录</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Action Confirmation Modal (replaces window.confirm) -->
+  <div class="modal-backdrop" id="confirm-modal">
+    <div class="modal-card" style="max-width:440px;">
+      <div class="modal-head">
+        <span id="confirm-title">请确认操作</span>
+      </div>
+      <div class="modal-body" id="confirm-message" style="font-size:13.5px;"></div>
+      <div class="modal-foot">
+        <button type="button" id="btn-confirm-no">取消</button>
+        <button type="button" id="btn-confirm-yes" class="btn-primary">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cloud Token Login Modal -->
+  <div class="modal-backdrop" id="login-modal">
+    <div class="modal-card" style="max-width:400px;">
+      <div class="modal-head">
+        <span>🔐 云端运维控制台安全验证</span>
+      </div>
+      <div class="modal-body">
+        <p style="margin:0 0 10px;font-size:13px;color:var(--ink-secondary);">
+          检测到远程访问，请输入服务器启动时显示的 <strong>远程访问安全口令</strong>（也可在服务器 <code class="mono">ops-data/ops-config.json</code> 中查看）。
+        </p>
+        <input type="password" id="login-token-input" placeholder="输入 opsAccessToken" />
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btn-login-submit" class="btn-primary">验证进入</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script>
+    (function () {
+      const state = {
+        status: null,
+        latestLogSeq: 0,
+        knownTeachers: [],
+        pendingUpdateFile: null,
+        folderTargetInputId: null,
+        folderCurrentPath: '',
+        folderParentPath: null,
+        confirmCallback: null,
+      };
+
+      const $ = (id) => document.getElementById(id);
+
+      function showToast(msg, kind) {
+        const stack = $('toast-stack');
+        const el = document.createElement('div');
+        el.className = 'toast ' + (kind === 'ok' ? 'toast-ok' : kind === 'err' ? 'toast-err' : '');
+        el.textContent = msg;
+        stack.appendChild(el);
+        setTimeout(() => { el.remove(); }, 4500);
+      }
+
+      function askConfirm(title, message, onYes) {
+        $('confirm-title').textContent = title;
+        $('confirm-message').textContent = message;
+        state.confirmCallback = onYes;
+        $('confirm-modal').classList.add('open');
+      }
+
+      $('btn-confirm-no').addEventListener('click', () => {
+        state.confirmCallback = null;
+        $('confirm-modal').classList.remove('open');
+      });
+      $('btn-confirm-yes').addEventListener('click', async () => {
+        const fn = state.confirmCallback;
+        state.confirmCallback = null;
+        $('confirm-modal').classList.remove('open');
+        if (fn) await fn();
+      });
+
+      async function opsFetch(url, opts = {}) {
+        const res = await fetch(url, opts);
+        if (res.status === 401) {
+          $('login-modal').classList.add('open');
+          throw new Error('请先完成远程访问口令验证');
+        }
+        const data = await res.json();
+        if (!res.ok || data.ok === false) {
+          throw new Error(data.error || ('请求失败 (' + res.status + ')'));
+        }
+        return data;
+      }
+
+      // Theme Toggle
+      $('btn-theme').addEventListener('click', () => {
+        const cur = document.documentElement.getAttribute('data-theme');
+        const next = cur === 'dark' ? 'paper' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        $('btn-theme').textContent = next === 'dark' ? '☀ 纸感浅色' : '☾ 深色';
+        try { localStorage.setItem('ownclass_ops_theme', next); } catch {}
+      });
+      try {
+        const savedTheme = localStorage.getItem('ownclass_ops_theme');
+        if (savedTheme === 'dark') {
+          document.documentElement.setAttribute('data-theme', 'dark');
+          $('btn-theme').textContent = '☀ 纸感浅色';
+        }
+      } catch {}
+
+      // Tab Switching
+      document.querySelectorAll('.tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+          document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+          btn.classList.add('active');
+          $('panel-' + btn.dataset.tab).classList.add('active');
+          if (btn.dataset.tab === 'health') loadHealthcheck();
+          if (btn.dataset.tab === 'backups') loadBackups();
+          if (btn.dataset.tab === 'updates') loadUpdateHistory();
+        });
+      });
+
+      // Mode Cards
+      let selectedMode = 'prod';
+      function renderModeSelection(mode) {
+        selectedMode = mode === 'dev' ? 'dev' : 'prod';
+        document.querySelectorAll('.mode-card').forEach((c) => {
+          c.classList.toggle('selected', c.dataset.mode === selectedMode);
+        });
+      }
+      document.querySelectorAll('.mode-card').forEach((c) => {
+        c.addEventListener('click', () => renderModeSelection(c.dataset.mode));
+      });
+
+      function updatePortalLinks(st) {
+        const host = window.location.hostname || '127.0.0.1';
+        const port = st.config.mode === 'dev' && st.webRunning ? st.config.webDevPort : st.config.port;
+        const base = window.location.protocol + '//' + host + ':' + port;
+        $('link-teacher').href = base + '/t';
+        $('link-student').href = base + '/s';
+        $('link-personal').href = base + '/p';
+        $('link-admin').href = base + '/a';
+      }
+
+      function renderTeacherCheckboxes() {
+        const container = $('admin-teacher-list');
+        const currentIds = new Set(
+          $('cfg-admin-ids').value.split(',').map((s) => s.trim()).filter(Boolean)
+        );
+        if (!state.knownTeachers || state.knownTeachers.length === 0) {
+          container.innerHTML = '<span style="font-size:12px;color:var(--ink-muted);">当前数据目录暂无已注册教师（首次启动后访问 /t 即可注册或先导入旧数据）</span>';
+          return;
+        }
+        container.innerHTML = '';
+        state.knownTeachers.forEach((t) => {
+          const lbl = document.createElement('label');
+          lbl.className = 'teacher-chip';
+          const chk = document.createElement('input');
+          chk.type = 'checkbox';
+          chk.checked = currentIds.has(t.id);
+          chk.addEventListener('change', () => {
+            const set = new Set($('cfg-admin-ids').value.split(',').map((s) => s.trim()).filter(Boolean));
+            if (chk.checked) set.add(t.id);
+            else set.delete(t.id);
+            $('cfg-admin-ids').value = Array.from(set).join(',');
+          });
+          const txt = document.createElement('span');
+          txt.textContent = (t.displayName || t.loginName) + ' (' + t.loginName + ')';
+          lbl.appendChild(chk);
+          lbl.appendChild(txt);
+          container.appendChild(lbl);
+        });
+      }
+
+      let configInitialized = false;
+      function applyStatusToUI(st) {
+        state.status = st;
+        const badge = $('service-badge');
+        if (st.running) {
+          badge.className = 'pill pill-running';
+          badge.innerHTML = '<span class="dot dot-pulse"></span>运行中 (端口 ' + st.config.port + ')';
+          $('btn-start').style.display = 'none';
+          $('btn-restart').style.display = 'inline-flex';
+          $('btn-stop').style.display = 'inline-flex';
+        } else {
+          badge.className = 'pill pill-stopped';
+          badge.innerHTML = '<span class="dot"></span>未启动';
+          $('btn-start').style.display = 'inline-flex';
+          $('btn-restart').style.display = 'none';
+          $('btn-stop').style.display = 'none';
+        }
+
+        const tBadge = $('task-badge');
+        if (st.activeTask) {
+          tBadge.style.display = 'inline-flex';
+          tBadge.textContent = '⏳ ' + st.activeTask.title;
+        } else {
+          tBadge.style.display = 'none';
+        }
+
+        $('active-data-hint').textContent = '当前数据目录: ' + st.config.dataDir + ' · 模式: ' + (st.config.mode === 'prod' ? '标准单端口' : '开发热更新');
+        updatePortalLinks(st);
+
+        if (!configInitialized) {
+          configInitialized = true;
+          renderModeSelection(st.config.mode);
+          $('cfg-datadir').value = st.config.dataDir || './data-v3';
+          $('cfg-port').value = st.config.port || 8787;
+          $('cfg-host').value = st.config.host || '127.0.0.1';
+          $('cfg-admin-ids').value = (st.config.adminIds || []).join(',');
+          $('cloud-token-display').value = st.config.opsAccessTokenMasked || '••••••••';
+          if (st.config.autoBackup) {
+            $('cfg-backup-enabled').checked = Boolean(st.config.autoBackup.enabled);
+            $('cfg-backup-hours').value = String(st.config.autoBackup.intervalHours || 6);
+            $('cfg-backup-keep').value = String(st.config.autoBackup.keepCount || 14);
+          }
+        }
+      }
+
+      function appendLogs(newLogs) {
+        if (!newLogs || newLogs.length === 0) return;
+        const box = $('log-box');
+        if (state.latestLogSeq === 0) box.innerHTML = '';
+        for (const item of newLogs) {
+          state.latestLogSeq = Math.max(state.latestLogSeq, item.seq);
+          const row = document.createElement('div');
+          row.className = 'log-line';
+          const timeStr = item.ts.slice(11, 19);
+          row.innerHTML =
+            '<span class="log-ts">' + timeStr + '</span>' +
+            '<span class="log-tag tag-' + item.source + '">[' + item.source + ']</span>';
+          const textSpan = document.createElement('span');
+          textSpan.textContent = item.text;
+          row.appendChild(textSpan);
+          box.appendChild(row);
+        }
+        while (box.children.length > 600) box.removeChild(box.firstChild);
+        if ($('chk-autoscroll').checked) {
+          box.scrollTop = box.scrollHeight;
+        }
+      }
+
+      async function pollStatus() {
+        try {
+          const data = await opsFetch('/ops-api/status?since=' + state.latestLogSeq);
+          applyStatusToUI(data.status);
+          appendLogs(data.logs);
+        } catch {
+          // ignore transient poll failures
+        }
+      }
+
+      // Service Actions
+      $('btn-start').addEventListener('click', async () => {
+        $('btn-start').disabled = true;
+        try {
+          await saveConfigQuietly();
+          const res = await opsFetch('/ops-api/service/start', { method: 'POST' });
+          applyStatusToUI(res.status);
+          showToast('OwnClass 服务已启动！点击上方快捷按钮即可打开网页。', 'ok');
+        } catch (e) {
+          showToast(e.message, 'err');
+        } finally {
+          $('btn-start').disabled = false;
+        }
+      });
+
+      $('btn-stop').addEventListener('click', async () => {
+        $('btn-stop').disabled = true;
+        try {
+          const res = await opsFetch('/ops-api/service/stop', { method: 'POST' });
+          applyStatusToUI(res.status);
+          showToast('服务已安全停止。', 'ok');
+        } catch (e) {
+          showToast(e.message, 'err');
+        } finally {
+          $('btn-stop').disabled = false;
+        }
+      });
+
+      $('btn-restart').addEventListener('click', async () => {
+        $('btn-restart').disabled = true;
+        try {
+          const res = await opsFetch('/ops-api/service/restart', { method: 'POST' });
+          applyStatusToUI(res.status);
+          showToast('服务已平滑重启！', 'ok');
+        } catch (e) {
+          showToast(e.message, 'err');
+        } finally {
+          $('btn-restart').disabled = false;
+        }
+      });
+
+      async function saveConfigQuietly() {
+        const adminIds = $('cfg-admin-ids').value.split(',').map((s) => s.trim()).filter(Boolean);
+        const res = await opsFetch('/ops-api/config', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            mode: selectedMode,
+            dataDir: $('cfg-datadir').value.trim() || './data-v3',
+            port: Number($('cfg-port').value || 8787),
+            host: $('cfg-host').value,
+            adminIds,
+          }),
+        });
+        applyStatusToUI(res.status);
+        return res;
+      }
+
+      $('btn-save-cfg').addEventListener('click', async () => {
+        try {
+          await saveConfigQuietly();
+          showToast('运行参数已保存！', 'ok');
+          loadHealthcheckQuietTeachers();
+        } catch (e) {
+          showToast(e.message, 'err');
+        }
+      });
+
+      $('btn-save-and-restart').addEventListener('click', async () => {
+        try {
+          await saveConfigQuietly();
+          const res = await opsFetch('/ops-api/service/restart', { method: 'POST' });
+          applyStatusToUI(res.status);
+          showToast('已保存配置并完成服务重启！', 'ok');
+        } catch (e) {
+          showToast(e.message, 'err');
+        }
+      });
+
+      // Build & Install Buttons
+      $('btn-build-full').addEventListener('click', async () => {
+        try {
+          const r = await opsFetch('/ops-api/tasks/build', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ fastBackendOnly: false }),
+          });
+          showToast(r.message, 'ok');
+          pollStatus();
+        } catch (e) { showToast(e.message, 'err'); }
+      });
+
+      $('btn-build-fast').addEventListener('click', async () => {
+        try {
+          const r = await opsFetch('/ops-api/tasks/build', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ fastBackendOnly: true }),
+          });
+          showToast(r.message, 'ok');
+          pollStatus();
+        } catch (e) { showToast(e.message, 'err'); }
+      });
+
+      $('btn-npm-install').addEventListener('click', async () => {
+        try {
+          const r = await opsFetch('/ops-api/tasks/install', { method: 'POST' });
+          showToast(r.message, 'ok');
+          pollStatus();
+        } catch (e) { showToast(e.message, 'err'); }
+      });
+
+      $('btn-clear-logs').addEventListener('click', async () => {
+        await opsFetch('/ops-api/logs/clear', { method: 'POST' });
+        state.latestLogSeq = 0;
+        $('log-box').innerHTML = '<div class="log-line" style="color:#9CA3AF;">日志已清空。</div>';
+      });
+
+      $('btn-copy-logs').addEventListener('click', () => {
+        const text = $('log-box').innerText || '';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => showToast('日志已复制到剪贴板', 'ok'));
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+          showToast('日志已复制到剪贴板', 'ok');
+        }
+      });
+
+      // TAB 2: Update Package Preview & Apply
+      const dropzone = $('update-dropzone');
+      const fileInput = $('update-file-input');
+
+      dropzone.addEventListener('click', () => fileInput.click());
+      dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
+      dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+      dropzone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dropzone.classList.remove('dragover');
+        if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+          handleSelectedUpdateFile(e.dataTransfer.files[0]);
+        }
+      });
+      fileInput.addEventListener('change', () => {
+        if (fileInput.files && fileInput.files[0]) {
+          handleSelectedUpdateFile(fileInput.files[0]);
+          fileInput.value = '';
+        }
+      });
+
+      async function handleSelectedUpdateFile(file) {
+        try {
+          const buf = await file.arrayBuffer();
+          const res = await opsFetch('/ops-api/updates/preview', {
+            method: 'POST',
+            headers: { 'x-file-name': encodeURIComponent(file.name) },
+            body: buf,
+          });
+          state.pendingUpdateFile = { name: file.name, buffer: buf };
+          renderUpdatePreview(res.preview);
+        } catch (e) {
+          showToast(e.message, 'err');
+        }
+      }
+
+      function renderUpdatePreview(pv) {
+        $('update-preview-box').style.display = 'block';
+        $('preview-title').textContent = pv.filename + ' — ' + pv.subject;
+        $('preview-subtitle').textContent = '共包含 ' + pv.files.length + ' 个文件变更检测';
+        const badge = $('preview-badge');
+        if (!pv.canApply) {
+          badge.className = 'pill pill-err';
+          badge.textContent = '存在代码冲突';
+          $('btn-apply-update').disabled = true;
+          $('preview-conflicts').style.display = 'block';
+          $('preview-conflicts').textContent = (pv.conflicts || []).join('；');
+        } else if (pv.allAlreadyApplied) {
+          badge.className = 'pill pill-running';
+          badge.textContent = '已全部应用过';
+          $('btn-apply-update').disabled = true;
+          $('preview-conflicts').style.display = 'none';
+        } else {
+          badge.className = 'pill pill-running';
+          badge.textContent = '预检通过，可安全导入';
+          $('btn-apply-update').disabled = false;
+          $('preview-conflicts').style.display = 'none';
+        }
+
+        const tbody = $('preview-files-tbody');
+        tbody.innerHTML = '';
+        pv.files.forEach((f) => {
+          const tr = document.createElement('tr');
+          const actionMap = {
+            add: '<span class="pill pill-running">新增文件</span>',
+            modify: '<span class="pill pill-warn">更新代码</span>',
+            delete: '<span class="pill pill-err">删除文件</span>',
+            unchanged: '<span class="pill pill-stopped">内容一致</span>',
+            already_applied: '<span class="pill pill-stopped">已应用过</span>',
+          };
+          tr.innerHTML =
+            '<td><code class="mono">' + f.path + '</code></td>' +
+            '<td>' + (f.status === 'conflict' ? '<span class="pill pill-err">冲突</span>' : (actionMap[f.action] || f.action)) + '</td>';
+          tbody.appendChild(tr);
+        });
+      }
+
+      $('btn-cancel-preview').addEventListener('click', () => {
+        state.pendingUpdateFile = null;
+        $('update-preview-box').style.display = 'none';
+      });
+
+      $('btn-apply-update').addEventListener('click', async () => {
+        if (!state.pendingUpdateFile) return;
+        $('btn-apply-update').disabled = true;
+        try {
+          const autoRebuild = $('chk-auto-rebuild').checked;
+          const res = await opsFetch('/ops-api/updates/apply', {
+            method: 'POST',
+            headers: {
+              'x-file-name': encodeURIComponent(state.pendingUpdateFile.name),
+              'x-auto-rebuild': autoRebuild ? 'true' : 'false',
+            },
+            body: state.pendingUpdateFile.buffer,
+          });
+          showToast(res.result.message, 'ok');
+          state.pendingUpdateFile = null;
+          $('update-preview-box').style.display = 'none';
+          await loadUpdateHistory();
+          pollStatus();
+        } catch (e) {
+          showToast(e.message, 'err');
+        } finally {
+          $('btn-apply-update').disabled = false;
+        }
+      });
+
+      async function loadUpdateHistory() {
+        try {
+          const res = await opsFetch('/ops-api/updates/history');
+          const tbody = $('updates-history-tbody');
+          if (!res.history || res.history.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="5" style="color:var(--ink-muted);text-align:center;padding:18px;">暂无更新导入记录</td></tr>';
+            return;
+          }
+          tbody.innerHTML = '';
+          res.history.forEach((h) => {
+            const tr = document.createElement('tr');
+            const statusHtml = h.rolledBackAt
+              ? '<span class="pill pill-stopped">已回滚</span>'
+              : '<span class="pill pill-running">生效中</span>';
+            tr.innerHTML =
+              '<td>' + h.appliedAt.replace('T', ' ').slice(0, 19) + '</td>' +
+              '<td><strong>' + h.filename + '</strong><div style="font-size:12px;color:var(--ink-secondary);">' + (h.subject || '') + '</div></td>' +
+              '<td>' + (h.touchedFiles ? h.touchedFiles.length : 0) + ' 个文件</td>' +
+              '<td>' + statusHtml + '</td>' +
+              '<td style="text-align:right;"></td>';
+            if (!h.rolledBackAt) {
+              const rbBtn = document.createElement('button');
+              rbBtn.className = 'btn-sm btn-danger';
+              rbBtn.textContent = '↩ 一键回滚';
+              rbBtn.addEventListener('click', () => {
+                askConfirm(
+                  '确认回滚此次更新？',
+                  '将把 ' + h.filename + ' 修改过的 ' + h.touchedFiles.length + ' 个文件全部还原回导入前的版本。',
+                  async () => {
+                    try {
+                      await opsFetch('/ops-api/updates/rollback', {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({ updateId: h.updateId }),
+                      });
+                      showToast('已成功回滚至导入前版本！如修改过后端代码可点击重新编译。', 'ok');
+                      loadUpdateHistory();
+                    } catch (err) { showToast(err.message, 'err'); }
+                  }
+                );
+              });
+              tr.lastChild.appendChild(rbBtn);
+            }
+            tbody.appendChild(tr);
+          });
+        } catch (e) { showToast(e.message, 'err'); }
+      }
+      $('btn-refresh-updates').addEventListener('click', loadUpdateHistory);
+
+      // TAB 3: Healthcheck
+      async function loadHealthcheckQuietTeachers() {
+        try {
+          const res = await opsFetch('/ops-api/healthcheck');
+          state.knownTeachers = res.report.teachers || [];
+          renderTeacherCheckboxes();
+        } catch {}
+      }
+
+      async function loadHealthcheck() {
+        try {
+          const res = await opsFetch('/ops-api/healthcheck');
+          const r = res.report;
+          state.knownTeachers = r.teachers || [];
+          renderTeacherCheckboxes();
+
+          $('hc-pass').textContent = r.summary.pass;
+          $('hc-warn').textContent = r.summary.warn;
+          $('hc-fail').textContent = r.summary.fail;
+          $('hc-courses').textContent = r.entityCounts ? r.entityCounts.courses : '0';
+          $('hc-units').textContent = r.entityCounts ? r.entityCounts.units : '0';
+          $('hc-runs').textContent = r.entityCounts ? r.entityCounts.runs : '0';
+          $('hc-checked-at').textContent = '最近检测时间：' + r.checkedAt.replace('T', ' ').slice(0, 19);
+
+          const list = $('health-checks-list');
+          list.innerHTML = '';
+          r.checks.forEach((c) => {
+            const row = document.createElement('div');
+            row.className = 'check-row';
+            const badgeCls = c.status === 'pass' ? 'pill-running' : c.status === 'warn' ? 'pill-warn' : 'pill-err';
+            const badgeTxt = c.status === 'pass' ? '正常' : c.status === 'warn' ? '提示' : '异常';
+            row.innerHTML =
+              '<div>' +
+                '<div style="font-weight:600;">' + c.title + '</div>' +
+                '<div style="font-size:12.5px;color:var(--ink-secondary);margin-top:2px;">' + c.detail + '</div>' +
+              '</div>' +
+              '<div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">' +
+                '<span class="pill ' + badgeCls + '">' + badgeTxt + '</span>' +
+              '</div>';
+            if (c.actionHint === 'start') {
+              const b = document.createElement('button');
+              b.className = 'btn-sm btn-primary';
+              b.textContent = '立即启动';
+              b.addEventListener('click', () => $('btn-start').click());
+              row.lastChild.prepend(b);
+            } else if (c.actionHint === 'build') {
+              const b = document.createElement('button');
+              b.className = 'btn-sm';
+              b.textContent = '一键构建';
+              b.addEventListener('click', () => {
+                document.querySelector('[data-tab="overview"]').click();
+                $('btn-build-full').click();
+              });
+              row.lastChild.prepend(b);
+            } else if (c.actionHint === 'migrate') {
+              const b = document.createElement('button');
+              b.className = 'btn-sm btn-primary';
+              b.textContent = '前往数据迁移';
+              b.addEventListener('click', () => document.querySelector('[data-tab="migrate"]').click());
+              row.lastChild.prepend(b);
+            }
+            list.appendChild(row);
+          });
+        } catch (e) { showToast(e.message, 'err'); }
+      }
+      $('btn-run-health').addEventListener('click', loadHealthcheck);
+
+      // TAB 4: Hot Backups
+      async function loadBackups() {
+        try {
+          const res = await opsFetch('/ops-api/backups');
+          const tbody = $('backups-tbody');
+          if (!res.backups || res.backups.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="5" style="color:var(--ink-muted);text-align:center;padding:18px;">暂无热备份快照，点击左上方按钮即可创建首份热备份</td></tr>';
+            return;
+          }
+          tbody.innerHTML = '';
+          res.backups.forEach((b) => {
+            const tr = document.createElement('tr');
+            const mb = (b.totalBytes / (1024 * 1024)).toFixed(2) + ' MB';
+            const trigLabel = b.trigger === 'scheduled' ? '定时自动' : b.trigger === 'pre-restore' ? '恢复前保护' : '手动备份';
+            tr.innerHTML =
+              '<td><code class="mono">' + b.backupId + '</code><div style="font-size:12px;color:var(--ink-secondary);">' + (b.note || '') + '</div></td>' +
+              '<td>' + b.createdAt.replace('T', ' ').slice(0, 19) + '</td>' +
+              '<td><span class="pill pill-stopped">' + trigLabel + '</span></td>' +
+              '<td>' + b.fileCount + ' 个文件 · ' + mb + '</td>' +
+              '<td style="text-align:right;display:flex;gap:6px;justify-content:flex-end;"></td>';
+
+            const dlLink = document.createElement('a');
+            dlLink.className = 'btn-link btn-sm';
+            dlLink.href = '/ops-api/backups/' + encodeURIComponent(b.backupId) + '/download';
+            dlLink.textContent = '⬇ 下载 .zip';
+
+            const resBtn = document.createElement('button');
+            resBtn.className = 'btn-sm';
+            resBtn.textContent = '↺ 恢复此版本';
+            resBtn.addEventListener('click', () => {
+              askConfirm(
+                '确认恢复到此热备份版本？',
+                '系统将先为您当前的实时数据自动拍一份保护快照，随后校验 SHA-256 并平滑恢复至 ' + b.backupId + '。',
+                async () => {
+                  try {
+                    const r = await opsFetch('/ops-api/backups/restore', {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify({ backupId: b.backupId }),
+                    });
+                    showToast('数据已成功恢复至 ' + r.result.restoredBackupId + '！', 'ok');
+                    loadBackups();
+                  } catch (err) { showToast(err.message, 'err'); }
+                }
+              );
+            });
+
+            const delBtn = document.createElement('button');
+            delBtn.className = 'btn-sm btn-danger';
+            delBtn.textContent = '删除';
+            delBtn.addEventListener('click', () => {
+              askConfirm('删除备份快照', '确认删除备份 ' + b.backupId + ' 吗？', async () => {
+                try {
+                  await opsFetch('/ops-api/backups/delete', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ backupId: b.backupId }),
+                  });
+                  loadBackups();
+                } catch (err) { showToast(err.message, 'err'); }
+              });
+            });
+
+            tr.lastChild.appendChild(dlLink);
+            tr.lastChild.appendChild(resBtn);
+            tr.lastChild.appendChild(delBtn);
+            tbody.appendChild(tr);
+          });
+        } catch (e) { showToast(e.message, 'err'); }
+      }
+
+      $('btn-run-backup').addEventListener('click', async () => {
+        $('btn-run-backup').disabled = true;
+        try {
+          const note = $('backup-note').value.trim();
+          const res = await opsFetch('/ops-api/backups/run', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ note }),
+          });
+          $('backup-note').value = '';
+          showToast('在线热备份已完成：' + res.manifest.backupId, 'ok');
+          loadBackups();
+        } catch (e) {
+          showToast(e.message, 'err');
+        } finally {
+          $('btn-run-backup').disabled = false;
+        }
+      });
+
+      $('btn-save-backup-policy').addEventListener('click', async () => {
+        try {
+          await opsFetch('/ops-api/config', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              autoBackup: {
+                enabled: $('cfg-backup-enabled').checked,
+                intervalHours: Number($('cfg-backup-hours').value || 6),
+                keepCount: Number($('cfg-backup-keep').value || 14),
+              },
+            }),
+          });
+          showToast('定时自动热备份策略已保存！', 'ok');
+        } catch (e) { showToast(e.message, 'err'); }
+      });
+      $('btn-refresh-backups').addEventListener('click', loadBackups);
+
+      // TAB 5: v2 Migration & Cloud Helpers
+      $('btn-run-migrate').addEventListener('click', async () => {
+        const src = $('mig-source').value.trim();
+        const dst = $('mig-target').value.trim() || './data-v3';
+        if (!src) {
+          showToast('请先选择包含 tutor.db 的旧版源数据文件夹', 'err');
+          return;
+        }
+        $('btn-run-migrate').disabled = true;
+        showToast('已开始后台无损迁移，大约需要 30~50 秒，请稍候...', 'ok');
+        try {
+          const res = await opsFetch('/ops-api/migrate', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              sourceDir: src,
+              targetDir: dst,
+              switchDataDirAfter: $('mig-switch-after').checked,
+              force: $('mig-force').checked,
+            }),
+          });
+          const rp = res.report;
+          $('mig-report-box').style.display = 'block';
+          const banner = $('mig-report-banner');
+          banner.style.background = rp.status === 'VERIFIED_PASS' ? 'var(--ok-bg)' : 'var(--warn-bg)';
+          banner.style.color = rp.status === 'VERIFIED_PASS' ? 'var(--ok)' : 'var(--warn)';
+          banner.textContent = '对账状态：' + rp.status + ' · 已还原 ' + rp.migratedRuns + ' 次历史作答与 ' + (rp.blobStats ? rp.blobStats.verified : 0) + ' 个附件';
+
+          const tbody = $('mig-checks-tbody');
+          tbody.innerHTML = '';
+          (rp.checks || []).forEach((c) => {
+            const tr = document.createElement('tr');
+            tr.innerHTML =
+              '<td>' + c.entity + '</td>' +
+              '<td>' + c.source + '</td>' +
+              '<td>' + c.target + '</td>' +
+              '<td>' + (c.match ? '<span class="pill pill-running">100% 一致</span>' : '<span class="pill pill-err">差异</span>') + '</td>';
+            tbody.appendChild(tr);
+          });
+
+          configInitialized = false;
+          applyStatusToUI(res.status);
+          loadHealthcheckQuietTeachers();
+          showToast('旧版历史数据无损迁移完成！现在点击顶部“启动服务”即可体验。', 'ok');
+        } catch (e) {
+          showToast(e.message, 'err');
+        } finally {
+          $('btn-run-migrate').disabled = false;
+        }
+      });
+
+      $('btn-reveal-token').addEventListener('click', async () => {
+        try {
+          const r = await opsFetch('/ops-api/token/reveal');
+          $('cloud-token-display').value = r.opsAccessToken;
+        } catch (e) { showToast(e.message, 'err'); }
+      });
+
+      $('btn-rotate-token').addEventListener('click', () => {
+        askConfirm('重置云端访问口令', '确认生成新的远程访问安全口令吗？', async () => {
+          try {
+            const r = await opsFetch('/ops-api/token/rotate', { method: 'POST' });
+            $('cloud-token-display').value = r.opsAccessToken;
+            showToast('已生成新的安全口令！', 'ok');
+          } catch (e) { showToast(e.message, 'err'); }
+        });
+      });
+
+      $('btn-gen-cloud').addEventListener('click', async () => {
+        try {
+          const r = await opsFetch('/ops-api/cloud/generate', { method: 'POST' });
+          $('cloud-gen-output').style.display = 'block';
+          $('cloud-install-cmd').value = r.generated.installCommand;
+          showToast('已生成 systemd 与 crontab 配置文件！', 'ok');
+        } catch (e) { showToast(e.message, 'err'); }
+      });
+
+      // Folder Browser Modal
+      async function openFolderBrowser(targetInputId, startDir) {
+        state.folderTargetInputId = targetInputId;
+        $('folder-modal').classList.add('open');
+        await browseTo(startDir || '');
+      }
+
+      async function browseTo(dir) {
+        try {
+          const res = await opsFetch('/ops-api/fs/browse?dir=' + encodeURIComponent(dir || ''));
+          const ls = res.listing;
+          state.folderCurrentPath = ls.current;
+          state.folderParentPath = ls.parent;
+          $('folder-current-path').textContent = ls.current;
+          $('btn-folder-up').disabled = !ls.parent;
+
+          const badges = $('folder-badges');
+          badges.innerHTML = '';
+          if (ls.hasTutorDb) {
+            badges.innerHTML += '<span class="pill pill-warn" style="margin-right:6px;">✨ 检测到旧版 tutor.db（可作为迁移源目录！）</span>';
+          }
+          if (ls.hasOwnclassDb) {
+            badges.innerHTML += '<span class="pill pill-running">✔ 检测到 v3 ownclass.db 数据目录</span>';
+          }
+
+          const list = $('folder-list');
+          list.innerHTML = '';
+          if (ls.entries.length === 0) {
+            list.innerHTML = '<div style="padding:14px;color:var(--ink-muted);text-align:center;">此目录下没有子文件夹（可直接点击下方“选择当前打开的目录”）</div>';
+          }
+          ls.entries.forEach((ent) => {
+            const item = document.createElement('div');
+            item.className = 'folder-item';
+            let tag = '';
+            if (ent.hasTutorDb) tag = '<span class="pill pill-warn">含旧版 tutor.db</span>';
+            else if (ent.hasOwnclassDb) tag = '<span class="pill pill-running">含 v3 数据库</span>';
+            item.innerHTML = '<span>📁 ' + ent.name + '</span>' + tag;
+            item.addEventListener('click', () => browseTo(ent.path));
+            list.appendChild(item);
+          });
+        } catch (e) {
+          showToast(e.message, 'err');
+        }
+      }
+
+      $('btn-browse-datadir').addEventListener('click', () => openFolderBrowser('cfg-datadir', $('cfg-datadir').value));
+      $('btn-browse-mig-src').addEventListener('click', () => openFolderBrowser('mig-source', $('mig-source').value));
+      $('btn-folder-up').addEventListener('click', () => {
+        if (state.folderParentPath) browseTo(state.folderParentPath);
+      });
+      $('btn-close-folder').addEventListener('click', () => $('folder-modal').classList.remove('open'));
+      $('btn-cancel-folder').addEventListener('click', () => $('folder-modal').classList.remove('open'));
+      $('btn-confirm-folder').addEventListener('click', () => {
+        if (state.folderTargetInputId && state.folderCurrentPath && state.folderCurrentPath !== '此电脑') {
+          $(state.folderTargetInputId).value = state.folderCurrentPath;
+        }
+        $('folder-modal').classList.remove('open');
+      });
+
+      // Cloud Login Submit
+      $('btn-login-submit').addEventListener('click', async () => {
+        try {
+          const token = $('login-token-input').value.trim();
+          const res = await fetch('/ops-api/login', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ token }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || '口令错误');
+          $('login-modal').classList.remove('open');
+          showToast('安全验证通过！', 'ok');
+          init();
+        } catch (e) { showToast(e.message, 'err'); }
+      });
+
+      async function init() {
+        try {
+          const auth = await fetch('/ops-api/auth-state').then((r) => r.json());
+          if (auth.requireToken) {
+            $('login-modal').classList.add('open');
+            return;
+          }
+          await pollStatus();
+          await loadHealthcheckQuietTeachers();
+        } catch {}
+      }
+
+      init();
+      setInterval(pollStatus, 2000);
+    })();
+  </script>
+</body>
+</html>

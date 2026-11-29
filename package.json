@@ -12,6 +12,11 @@
     "apps/authoring-studio"
   ],
   "scripts": {
+    "ops": "node ops/ops-server.mjs --open",
+    "ops:cloud": "node ops/ops-server.mjs --host 0.0.0.0",
+    "ops:start": "node ops/cli.mjs start",
+    "ops:check": "node ops/cli.mjs check",
+    "ops:backup": "node ops/cli.mjs backup",
     "build:core": "tsc -p packages/kernel-core/tsconfig.json",
     "build:runtime": "tsc -p packages/kernel-runtime/tsconfig.json",
     "build": "npm run build:core && npm run build:runtime && npm run build:tutor && npm run build:plugins && npm run build:web-sdk && npm run build:kits && npm run build:workspace-shell && npm run build:authority && npm run build:annotation && npm run build:cognitive && npm run build:server && npm run build:extensions && npm run build:authoring",
