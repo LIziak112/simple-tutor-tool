@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { readMigratedAdminIds } from './healthcheck.mjs';
 import { runHotBackup } from './hot-backup.mjs';
 
 function defaultDataDir(projectRoot) {
@@ -69,9 +70,7 @@ export function saveOpsConfig(projectRoot, nextConfig) {
   if (process.platform !== 'win32') {
     try {
       fs.chmodSync(cfgPath, 0o600);
-    } catch {
-      // ignore
-    }
+    } catch {}
   }
   return nextConfig;
 }
@@ -108,9 +107,7 @@ function terminateChildGracefully(child) {
             child.kill('SIGKILL');
           }
         }
-      } catch {
-        // ignore
-      }
+      } catch {}
       resolve();
     }, 6000);
     timer.unref?.();
@@ -149,7 +146,18 @@ export class OpsServiceSupervisor {
     this.logs = [];
     this.logSeq = 0;
     this.schedulerTimer = null;
+    this._autoSeedAdminIdsIfEmpty();
     this._setupScheduler();
+  }
+
+  async _autoSeedAdminIdsIfEmpty() {
+    if (Array.isArray(this.config.adminIds) && this.config.adminIds.length > 0) return;
+    const absDataDir = path.resolve(this.projectRoot, this.config.dataDir || './data-v3');
+    const discovered = await readMigratedAdminIds(this.projectRoot, absDataDir);
+    if (discovered.length > 0 && (!this.config.adminIds || this.config.adminIds.length === 0)) {
+      this.updateConfig({ adminIds: discovered });
+      this.appendLog('SYS', `已自动从数据库中识别并挂载 ${discovered.length} 位系统管理员账号。`);
+    }
   }
 
   appendLog(source, line) {
@@ -331,6 +339,9 @@ export class OpsServiceSupervisor {
     if (!fs.existsSync(path.join(absSrc, 'tutor.db'))) {
       throw new Error(`未在源目录中找到 tutor.db：${absSrc}（请选择包含 tutor.db 和 blobs 的旧版 data 目录）`);
     }
+    if (!fs.existsSync(path.join(this.projectRoot, 'node_modules'))) {
+      await this.runNpmInstall();
+    }
     const serverDist = path.join(this.projectRoot, 'apps', 'server', 'dist', 'v3-app.js');
     if (!fs.existsSync(serverDist)) {
       await this.runFastBackendBuild();
@@ -395,6 +406,14 @@ export class OpsServiceSupervisor {
         `检测到目录 ${absDataDir} 内含有旧版 tutor.db！请先切换到“数据迁移”页将其迁移至 ./data-v3，避免破坏旧数据。`,
       );
     }
+
+    // Out-of-the-box zero-CLI bootstrap: automatically install node_modules if missing on first unzip!
+    if (!fs.existsSync(path.join(this.projectRoot, 'node_modules'))) {
+      this.appendLog('SYS', '检测到全新解压环境尚未安装 node_modules 依赖，正在自动执行 npm install（首次约需 1~3 分钟）...');
+      await this.runNpmInstall();
+    }
+
+    await this._autoSeedAdminIdsIfEmpty();
 
     const startJs = path.join(this.projectRoot, 'apps', 'server', 'dist', 'start.js');
     const webDistHtml = path.join(this.projectRoot, 'apps', 'web', 'dist', 'index.html');
@@ -478,9 +497,7 @@ export class OpsServiceSupervisor {
           this.appendLog('SYS', `✔ OwnClass 服务已就绪：http://127.0.0.1:${port}`);
           break;
         }
-      } catch {
-        // still booting
-      }
+      } catch {}
       await new Promise((r) => setTimeout(r, 250));
     }
 
@@ -538,9 +555,7 @@ export function browseDirectories(projectRoot, requestedDir) {
     try {
       hasTutorDb = fs.existsSync(path.join(full, 'tutor.db'));
       hasOwnclassDb = fs.existsSync(path.join(full, 'ownclass.db'));
-    } catch {
-      // ignore
-    }
+    } catch {}
     entries.push({ name: ent.name, path: full, hasTutorDb, hasOwnclassDb });
   }
   entries.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));

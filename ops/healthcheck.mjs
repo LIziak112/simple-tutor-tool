@@ -1,12 +1,5 @@
 /**
  * OwnClass v3 Universal Health & Self-Check Doctor (`ops/healthcheck.mjs`)
- *
- * Works identically on Windows, macOS, and Linux Cloud VPS:
- * - Runtime & OS checks (Node, npm, Git, free memory, free disk space)
- * - Dependency & Build artifacts (`node_modules`, `apps/server/dist/start.js`, `apps/web/dist/index.html`, `LOCKED_MANIFEST.sha256`)
- * - Data directory & cryptographic `secret.key` validation (including legacy `tutor.db` guard)
- * - Online read-only SQLite 4-database inspection (`ownclass.db` + `.authority.db` + `.annotation.db` + `.cognitive.db`)
- * - Live HTTP readiness & latency probes (`/api/health`, `/api/public/teacher/status`)
  */
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -110,6 +103,38 @@ export async function resolveBetterSqlite3(projectRoot) {
   }
 }
 
+export async function readMigratedAdminIds(projectRoot, absDataDir) {
+  const mainDbAbs = path.join(absDataDir, 'ownclass.db');
+  if (!fs.existsSync(mainDbAbs)) return [];
+  const BetterSqlite3 = await resolveBetterSqlite3(projectRoot);
+  if (BetterSqlite3) {
+    let db;
+    try {
+      db = new BetterSqlite3(mainDbAbs, { readonly: true });
+      const hasAdminTbl = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_admin_accounts'").get(),
+      );
+      if (!hasAdminTbl) return [];
+      return db.prepare('SELECT account_id FROM host_admin_accounts').all().map((r) => String(r.account_id));
+    } catch {
+      return [];
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {}
+      }
+    }
+  }
+  try {
+    const py =
+      'import json, sqlite3, sys; c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro", uri=True); t={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type=\'table\'")}; print(json.dumps([r[0] for r in c.execute("SELECT account_id FROM host_admin_accounts")] if "host_admin_accounts" in t else []))';
+    return JSON.parse(execFileSync('python3', ['-c', py, mainDbAbs], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }));
+  } catch {
+    return [];
+  }
+}
+
 async function inspectDatabasesWithSqlite(projectRoot, dataDir) {
   const dbFiles = [
     { key: 'kernel', file: 'ownclass.db', label: '主业务与内核库 (ownclass.db)' },
@@ -154,10 +179,16 @@ async function inspectDatabasesWithSqlite(projectRoot, dataDir) {
             runs: hasTable('host_learning_attempts') ? cnt('SELECT COUNT(*) AS c FROM host_learning_attempts') : 0,
             memos: hasTable('host_memos') ? cnt('SELECT COUNT(*) AS c FROM host_memos') : 0,
           };
+          const adminSet = new Set(
+            hasTable('host_admin_accounts')
+              ? db.prepare('SELECT account_id FROM host_admin_accounts').all().map((r) => String(r.account_id))
+              : [],
+          );
           if (hasTable('host_accounts')) {
             teachers = db
               .prepare("SELECT account_id AS id, username AS loginName, display_name AS displayName FROM host_accounts WHERE role='teacher' ORDER BY created_at ASC")
-              .all();
+              .all()
+              .map((t) => ({ ...t, isAdmin: adminSet.has(String(t.id)) }));
           }
         }
       } catch (err) {
@@ -166,16 +197,13 @@ async function inspectDatabasesWithSqlite(projectRoot, dataDir) {
         if (db) {
           try {
             db.close();
-          } catch {
-            // ignore
-          }
+          } catch {}
         }
       }
     }
     results.push({ ...item, exists: true, sizeBytes, walBytes, quickCheck });
   }
 
-  // Fallback to python3 sqlite3 module if better-sqlite3 was unavailable (e.g. before npm install)
   const mainDbAbs = path.join(dataDir, 'ownclass.db');
   if (!BetterSqlite3 && fs.existsSync(mainDbAbs)) {
     try {
@@ -185,7 +213,8 @@ async function inspectDatabasesWithSqlite(projectRoot, dataDir) {
         'qc = conn.execute("PRAGMA quick_check").fetchone()[0]',
         'tabs = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type=\'table\'")}',
         'cnt = lambda t, w="": conn.execute(f"SELECT COUNT(*) FROM {t} {w}").fetchone()[0] if t in tabs else 0',
-        'teachers = [{"id": r[0], "loginName": r[1], "displayName": r[2]} for r in conn.execute("SELECT account_id, username, display_name FROM host_accounts WHERE role=\'teacher\'")] if "host_accounts" in tabs else []',
+        'adm = {r[0] for r in conn.execute("SELECT account_id FROM host_admin_accounts")} if "host_admin_accounts" in tabs else set()',
+        'teachers = [{"id": r[0], "loginName": r[1], "displayName": r[2], "isAdmin": r[0] in adm} for r in conn.execute("SELECT account_id, username, display_name FROM host_accounts WHERE role=\'teacher\'")] if "host_accounts" in tabs else []',
         'print(json.dumps({"qc": qc, "counts": {"teachers": cnt("host_accounts", "WHERE role=\'teacher\'"), "students": cnt("host_students"), "courses": cnt("host_courses"), "lectures": cnt("host_library_lectures", "WHERE deleted_at IS NULL"), "units": cnt("host_library_units", "WHERE deleted_at IS NULL"), "assignments": cnt("host_assignments", "WHERE deleted_at IS NULL"), "runs": cnt("host_learning_attempts"), "memos": cnt("host_memos")}, "teachers": teachers}))',
       ].join('; ');
       const pyOut = JSON.parse(
@@ -227,7 +256,6 @@ export async function runHealthcheck(projectRoot, config) {
     checks.push({ group, id, title, status, detail, actionHint });
   };
 
-  // 1. Runtime & Disk
   const nodeVer = process.versions.node;
   const nodeMajor = Number(nodeVer.split('.')[0]);
   addCheck(
@@ -263,19 +291,16 @@ export async function runHealthcheck(projectRoot, config) {
         diskFreeBytes > 2 * 1024 ** 3 ? 'pass' : diskFreeBytes > 512 * 1024 ** 2 ? 'warn' : 'fail',
         `剩余 ${freeGb} GB`,
       );
-    } catch {
-      // ignore
-    }
+    } catch {}
   }
 
-  // 2. Build & Locked Manifest
   const hasNodeModules = fs.existsSync(path.join(projectRoot, 'node_modules'));
   addCheck(
     'build',
     'node_modules',
     '项目依赖目录 (node_modules)',
     hasNodeModules ? 'pass' : 'warn',
-    hasNodeModules ? '已就绪' : '尚未安装 node_modules，首次启动前请点击“安装依赖”',
+    hasNodeModules ? '已就绪' : '首次点击“启动服务”时将自动运行 npm install 安装依赖',
     hasNodeModules ? null : 'install',
   );
 
@@ -286,7 +311,7 @@ export async function runHealthcheck(projectRoot, config) {
     'server_dist',
     '后端服务编译产物 (apps/server/dist)',
     hasServerDist ? 'pass' : 'warn',
-    hasServerDist ? 'apps/server/dist/start.js 已编译' : '尚未编译后端产物，启动时将自动构建或点击“一键构建”',
+    hasServerDist ? 'apps/server/dist/start.js 已编译' : '首次点击“启动服务”时将自动执行编译',
     hasServerDist ? null : 'build',
   );
   addCheck(
@@ -294,7 +319,7 @@ export async function runHealthcheck(projectRoot, config) {
     'web_dist',
     '前端静态生产包 (apps/web/dist)',
     hasWebDist ? 'pass' : config.mode === 'dev' ? 'pass' : 'warn',
-    hasWebDist ? 'apps/web/dist/index.html 已构建（支持单端口直接访问）' : '尚未打包前端生产静态页（单端口启动前需运行“编译后端与网页”）',
+    hasWebDist ? 'apps/web/dist/index.html 已构建（支持单端口直接访问）' : '首次单端口启动时将自动打包静态网页',
     hasWebDist ? null : 'build',
   );
 
@@ -307,7 +332,6 @@ export async function runHealthcheck(projectRoot, config) {
     lockRes.ok ? `全部 ${lockRes.total} 个受保护内核文件 SHA-256 校验通过` : lockRes.mismatches.slice(0, 3).join('；'),
   );
 
-  // 3. Data Directory & Security
   const hasLegacyTutorDb = fs.existsSync(path.join(dataDir, 'tutor.db'));
   if (hasLegacyTutorDb) {
     addCheck(
@@ -336,7 +360,6 @@ export async function runHealthcheck(projectRoot, config) {
     addCheck('security', 'secret_key', '数据主密钥 (secret.key)', 'pass', '首次启动新数据目录时将自动生成 64 位高强度随机密钥');
   }
 
-  // 4. Databases & Blobs
   const { databases, entityCounts, teachers } = await inspectDatabasesWithSqlite(projectRoot, dataDir);
   const blobStats = countTreeStats(path.join(dataDir, 'blobs'));
   const sharedStats = countTreeStats(path.join(dataDir, 'shared'));
@@ -380,7 +403,6 @@ export async function runHealthcheck(projectRoot, config) {
     `blobs 附件 ${blobStats.files} 个 (${(blobStats.bytes / (1024 * 1024)).toFixed(2)} MB) · shared 共享文件 ${sharedStats.files} 个`,
   );
 
-  // 5. Live HTTP Probes
   const apiPort = Number(config.port || 8787);
   const healthProbe = await probeEndpoint(`http://127.0.0.1:${apiPort}/api/health`);
   const teacherProbe = healthProbe.reachable
