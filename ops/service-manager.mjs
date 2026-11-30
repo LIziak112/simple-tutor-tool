@@ -90,6 +90,42 @@ function ensureSecretKey(absDataDir) {
   return key;
 }
 
+/**
+ * Self-heals leftover broken `node_modules/better-sqlite3` (from an interrupted node-gyp attempt)
+ * and detects whether `.bin/tsc` & `.bin/vite` are both properly linked.
+ */
+function inspectAndCleanDependencies(projectRoot, logFn) {
+  const localBs3Pkg = path.join(projectRoot, 'packages', 'better-sqlite3', 'package.json');
+  const nmBs3 = path.join(projectRoot, 'node_modules', 'better-sqlite3');
+  if (fs.existsSync(localBs3Pkg) && fs.existsSync(nmBs3)) {
+    // If `node_modules/better-sqlite3/binding.gyp` exists, it's a leftover upstream C++ package from a failed install!
+    if (fs.existsSync(path.join(nmBs3, 'binding.gyp'))) {
+      logFn?.('SYS', '检测到上次失败残留的原生编译版 better-sqlite3 目录，正在自动清理并切换为内置零编译引擎...');
+      fs.rmSync(nmBs3, { recursive: true, force: true });
+    }
+  }
+
+  const pkgLock = path.join(projectRoot, 'package-lock.json');
+  if (fs.existsSync(localBs3Pkg) && fs.existsSync(pkgLock)) {
+    try {
+      const lockTxt = fs.readFileSync(pkgLock, 'utf8');
+      if (lockTxt.includes('registry.npmjs.org/better-sqlite3')) {
+        logFn?.('SYS', '正在清理旧版 package-lock.json 中的原生 better-sqlite3 缓存引用...');
+        fs.rmSync(pkgLock, { force: true });
+      }
+    } catch {}
+  }
+
+  const binExt = process.platform === 'win32' ? '.cmd' : '';
+  const hasTsc = fs.existsSync(path.join(projectRoot, 'node_modules', '.bin', `tsc${binExt}`));
+  const hasVite =
+    fs.existsSync(path.join(projectRoot, 'node_modules', '.bin', `vite${binExt}`)) ||
+    fs.existsSync(path.join(projectRoot, 'apps', 'web', 'node_modules', '.bin', `vite${binExt}`));
+  const hasBs3Adapter = fs.existsSync(path.join(projectRoot, 'node_modules', 'better-sqlite3', 'lib', 'index.js'));
+
+  return { ready: hasTsc && hasVite && hasBs3Adapter, hasTsc, hasVite, hasBs3Adapter };
+}
+
 function terminateChildGracefully(child) {
   return new Promise((resolve) => {
     if (!child || child.exitCode !== null) {
@@ -289,7 +325,7 @@ export class OpsServiceSupervisor {
     return new Promise((resolve, reject) => {
       const child = spawn(cmd, args, {
         cwd: this.projectRoot,
-        env: { ...process.env },
+        env: { ...process.env, NODE_NO_WARNINGS: '1' },
         shell: isWin,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -315,18 +351,27 @@ export class OpsServiceSupervisor {
   }
 
   async runFullBuild() {
+    const depState = inspectAndCleanDependencies(this.projectRoot, (s, l) => this.appendLog(s, l));
+    if (!depState.ready) {
+      await this.runNpmInstall();
+    }
     await this.runNpmCommand(['run', 'build'], '编译后端与核心包 (npm run build)');
     await this.runNpmCommand(['--workspace', 'web', 'run', 'build'], '打包前端网页静态资源 (vite build)');
     return { ok: true };
   }
 
   async runFastBackendBuild() {
+    const depState = inspectAndCleanDependencies(this.projectRoot, (s, l) => this.appendLog(s, l));
+    if (!depState.ready) {
+      await this.runNpmInstall();
+    }
     await this.runNpmCommand(['run', 'build'], '快速重编译后端与核心包');
     return { ok: true };
   }
 
   async runNpmInstall() {
-    await this.runNpmCommand(['install'], '安装/更新项目依赖 (npm install)');
+    inspectAndCleanDependencies(this.projectRoot, (s, l) => this.appendLog(s, l));
+    await this.runNpmCommand(['install'], '安装/更新项目依赖 (npm install，零 C++ 编译)');
     return { ok: true };
   }
 
@@ -339,7 +384,8 @@ export class OpsServiceSupervisor {
     if (!fs.existsSync(path.join(absSrc, 'tutor.db'))) {
       throw new Error(`未在源目录中找到 tutor.db：${absSrc}（请选择包含 tutor.db 和 blobs 的旧版 data 目录）`);
     }
-    if (!fs.existsSync(path.join(this.projectRoot, 'node_modules'))) {
+    const depState = inspectAndCleanDependencies(this.projectRoot, (s, l) => this.appendLog(s, l));
+    if (!depState.ready) {
       await this.runNpmInstall();
     }
     const serverDist = path.join(this.projectRoot, 'apps', 'server', 'dist', 'v3-app.js');
@@ -362,7 +408,7 @@ export class OpsServiceSupervisor {
       let outText = '';
       const child = spawn(process.execPath, args, {
         cwd: this.projectRoot,
-        env: { ...process.env },
+        env: { ...process.env, NODE_NO_WARNINGS: '1' },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       child.stdout.on('data', (chunk) => {
@@ -407,9 +453,10 @@ export class OpsServiceSupervisor {
       );
     }
 
-    // Out-of-the-box zero-CLI bootstrap: automatically install node_modules if missing on first unzip!
-    if (!fs.existsSync(path.join(this.projectRoot, 'node_modules'))) {
-      this.appendLog('SYS', '检测到全新解压环境尚未安装 node_modules 依赖，正在自动执行 npm install（首次约需 1~3 分钟）...');
+    // Check completeness of node_modules (.bin/tsc, .bin/vite, and zero-build better-sqlite3 workspace link)
+    const depState = inspectAndCleanDependencies(this.projectRoot, (s, l) => this.appendLog(s, l));
+    if (!depState.ready) {
+      this.appendLog('SYS', '检测到依赖未完整就绪（如首次运行或修复残留依赖），正在自动执行 npm install...');
       await this.runNpmInstall();
     }
 
@@ -436,6 +483,7 @@ export class OpsServiceSupervisor {
 
     const env = {
       ...process.env,
+      NODE_NO_WARNINGS: '1',
       NODE_ENV: this.config.mode === 'prod' ? 'production' : 'development',
       HOST: host,
       PORT: String(port),
@@ -586,6 +634,7 @@ After=network.target
 Type=simple
 User=${user}
 WorkingDirectory=${projectRoot}
+Environment=NODE_NO_WARNINGS=1
 Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0
 Environment=PORT=${port}
@@ -609,6 +658,7 @@ After=network.target
 Type=simple
 User=${user}
 WorkingDirectory=${projectRoot}
+Environment=NODE_NO_WARNINGS=1
 Environment=OPS_HOST=0.0.0.0
 Environment=OPS_PORT=${opsPort}
 ExecStart=${nodeBin} ${path.join(projectRoot, 'ops/ops-server.mjs')}

@@ -30,7 +30,6 @@ import {
 
 const OPS_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const PROJECT_ROOT = path.resolve(OPS_DIR, '..');
-const UI_HTML_PATH = path.join(OPS_DIR, 'ui', 'index.html');
 const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
 const SESSION_COOKIE = 'ownclass_ops_sess';
 
@@ -92,9 +91,7 @@ function openSystemBrowser(url) {
     } else if (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) {
       spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
     }
-  } catch {
-    // ignore
-  }
+  } catch {}
 }
 
 export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAuth = false } = {}) {
@@ -218,7 +215,7 @@ export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAu
       }
       if (method === 'POST' && pathname === '/ops-api/tasks/install') {
         supervisor.runNpmInstall().catch(() => {});
-        sendJson(res, 202, { ok: true, message: '已在后台启动 npm install，请在实时日志查看进度。' });
+        sendJson(res, 202, { ok: true, message: '已在后台启动 npm install（已采用零 C++ 编译引擎），请在实时日志查看进度。' });
         return;
       }
       if (method === 'POST' && pathname === '/ops-api/tasks/build') {
@@ -378,6 +375,10 @@ export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAu
       sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   });
+
+  // Disable short request timeouts so first-run `npm install + build` inside `/ops-api/service/start` never times out
+  server.requestTimeout = 0;
+  server.headersTimeout = 120_000;
 
   return { server, supervisor };
 }

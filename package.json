@@ -80,7 +80,7 @@
     "test:cognitive": "npm run build:cognitive && node --test packages/cognitive-core/tests/cognitive-core.test.mjs",
     "test:host-wiring": "npm run build && node --test tests/e2e/host-wiring-e2e.test.mjs",
     "build:extensions": "tsc -p extensions/handwriting/tsconfig.json && tsc -p extensions/annotation/tsconfig.json && tsc -p extensions/scratchpad/tsconfig.json",
-    "typecheck:extensions": "tsc --noEmit -p extensions/handwriting/tsconfig.json && tsc --noEmit -p extensions/annotation/tsconfig.json && tsc --noEmit -p extensions/scratchpad/tsconfig.json",
+    "typecheck:extensions": "tsc --noEmit -p extensions/handwriting/tsconfig.json && tsc -p extensions/annotation/tsconfig.json && tsc -p extensions/scratchpad/tsconfig.json",
     "build:authoring": "tsc -p apps/authoring-studio/tsconfig.json",
     "typecheck:authoring": "tsc --noEmit -p apps/authoring-studio/tsconfig.json",
     "test:plane3-ui": "npm run build && node --test tests/e2e/plane3-ui-extraction.test.mjs"
@@ -100,11 +100,11 @@
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.7",
     "@types/react": "^19.3.1",
-    "better-sqlite3": "^13.2.0",
+    "better-sqlite3": "13.2.0",
     "lucide-react": "^1.79.0",
     "picomatch": "^4.0.7",
     "react": "^19.3.1",
     "react-router": "^8.5.3",
-    "typescript": "^5.6.0"
+    "typescript": "^5.7.0"
   }
 }

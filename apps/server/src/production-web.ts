@@ -1,33 +1,98 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Hono } from 'hono';
-import { serveStatic } from '@hono/node-server/serve-static';
 
-/** Mount after API routes. Only the built public tree is exposed, never the repo/data root. */
+const MIME_BY_EXT: Readonly<Record<string, string>> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.wasm': 'application/wasm',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+};
+
+function isInsideRoot(root: string, candidate: string): boolean {
+  if (process.platform === 'win32') {
+    const r = root.toLowerCase();
+    const c = candidate.toLowerCase();
+    return c === r || c.startsWith(r + path.sep);
+  }
+  return candidate === root || candidate.startsWith(root + path.sep);
+}
+
+/**
+ * Mount after API routes. Serves built frontend assets directly via `node:fs`
+ * (avoiding `@hono/node-server/serve-static` Windows `C:\` drive-letter colon rejection).
+ */
 export function mountProductionWeb(app: Hono, webRoot: string): void {
   const root = fs.realpathSync(webRoot);
-  if (!fs.statSync(path.join(root, 'index.html')).isFile()) throw new Error('Missing built web index.html');
-  const assets = serveStatic({ root });
-  const shell = serveStatic({ root, path: 'index.html' });
+  const indexHtmlPath = path.join(root, 'index.html');
+  if (!fs.statSync(indexHtmlPath).isFile()) {
+    throw new Error('Missing built web index.html');
+  }
+
   app.get('*', async (c, next) => {
-    const url = c.req.path;
-    if (url === '/api' || url.startsWith('/api/')) return next();
-    // Refuse encoded/traversal paths before handing them to the file server.
-    if (url.includes('%') || url.includes('\\') || url.split('/').some((part) => part.startsWith('.'))) return c.notFound();
-    const file = path.resolve(root, '.' + url);
-    if (!file.startsWith(root + path.sep) && file !== root) return c.notFound();
-    if (fs.existsSync(file)) {
-      const real = fs.realpathSync(file);
-      if (real !== root && !real.startsWith(root + path.sep)) return c.notFound();
+    const rawUrl = c.req.path;
+    if (rawUrl === '/api' || rawUrl.startsWith('/api/') || rawUrl.startsWith('/blobs/') || rawUrl.startsWith('/mcp')) {
+      return next();
     }
-    c.header('X-Content-Type-Options', 'nosniff');
-    c.header('Cache-Control', 'no-cache');
-    const response = await assets(c, async () => {});
-    if (response) return response;
-    // History routing only for application pages; missing assets/API keep a real 404.
-    if ((url === '/' || /^\/(s|t|p|a)(\/|$)/.test(url)) && !path.extname(url) && c.req.header('Accept')?.includes('text/html')) {
-      return shell(c, next);
+    let decodedUrl = rawUrl;
+    try {
+      decodedUrl = decodeURIComponent(rawUrl);
+    } catch {
+      return c.notFound();
     }
+    if (decodedUrl.includes('\0') || decodedUrl.includes('\\') || decodedUrl.split('/').some((part) => part === '..' || part === '.')) {
+      return c.notFound();
+    }
+
+    const relTarget = decodedUrl.replace(/^\/+/, '');
+    const candidate = relTarget ? path.resolve(root, relTarget) : indexHtmlPath;
+    if (!isInsideRoot(root, candidate)) return c.notFound();
+
+    if (fs.existsSync(candidate)) {
+      const real = fs.realpathSync(candidate);
+      if (!isInsideRoot(root, real)) return c.notFound();
+      const st = fs.statSync(real);
+      if (st.isFile()) {
+        const ext = path.extname(real).toLowerCase();
+        const contentType = MIME_BY_EXT[ext] ?? 'application/octet-stream';
+        const isImmutableHashed = decodedUrl.startsWith('/assets/') && ext !== '.html';
+        return c.body(fs.readFileSync(real), 200, {
+          'Content-Type': contentType,
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': isImmutableHashed ? 'public, max-age=31536000, immutable' : 'no-cache',
+        });
+      }
+    }
+
+    // SPA History routing fallback for portal routes (`/`, `/s`, `/t`, `/p`, `/a`, `/login`)
+    const accept = c.req.header('Accept') ?? '*/*';
+    if (
+      (decodedUrl === '/' || /^\/(s|t|p|a|login|dev)(\/|$)/.test(decodedUrl)) &&
+      !path.extname(decodedUrl) &&
+      (accept.includes('text/html') || accept.includes('*/*'))
+    ) {
+      return c.body(fs.readFileSync(indexHtmlPath), 200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-cache',
+      });
+    }
+
     return next();
   });
 }
