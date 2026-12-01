@@ -36,14 +36,17 @@ function TeacherShellInner({
       brandHref="/t/library"
       fallbackPageTitle={personal ? "管理视角" : "教师工作台"}
       onGuardedNavigate={leave}
-      sidebarIdentitySlot={
+      sidebarIdentitySlot={({ collapsed }) => (
         <Link
           to="/t/settings?section=account"
           aria-label={personal ? "查看个人账号" : "查看教师账号"}
-          className="flex min-h-11 items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm text-muted-foreground transition-colors hover:bg-sidebar-accent"
+          title={personal ? `${loginName} · 个人账号` : `${loginName} · 教师账号`}
+          className={`flex min-h-10 items-center rounded-lg py-1.5 text-sm text-muted-foreground transition-colors hover:bg-sidebar-accent ${
+            collapsed ? "justify-center px-1.5" : "gap-2.5 px-2"
+          }`}
         >
           <UserRound aria-hidden className="size-4 shrink-0" />
-          <span className="min-w-0 truncate">
+          <span className={collapsed ? "sr-only" : "min-w-0 truncate"}>
             <span
               data-testid="teacher-login-name"
               className="block truncate font-medium text-foreground"
@@ -55,7 +58,7 @@ function TeacherShellInner({
             </span>
           </span>
         </Link>
-      }
+      )}
       topbarActionsSlot={
         <>
           {personal && (
@@ -64,7 +67,7 @@ function TeacherShellInner({
               beforeAction={leave}
               to="/s/home"
               aria-label="切换到学习视角"
-              className="flex min-h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-foreground outline-offset-2 hover:bg-accent focus-visible:outline-2 focus-visible:outline-primary"
+              className="flex min-h-9 pointer-coarse:min-h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-foreground outline-offset-2 hover:bg-accent focus-visible:outline-2 focus-visible:outline-primary"
             >
               <BookOpenCheck aria-hidden className="size-4 shrink-0" />
               <span>学习视角</span>
@@ -72,7 +75,7 @@ function TeacherShellInner({
           )}
           <Link
             to="/"
-            className="flex min-h-10 items-center rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="flex min-h-9 pointer-coarse:min-h-10 items-center rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             切换身份
           </Link>

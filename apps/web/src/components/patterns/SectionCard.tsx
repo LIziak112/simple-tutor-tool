@@ -48,10 +48,14 @@ export function SectionCard({
         <div className="mb-3.5 flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
             {title !== undefined ? (
-              <h2 className="text-base font-semibold text-foreground">{title}</h2>
+              <h2 className="text-[15px] font-semibold tracking-[-0.005em] text-foreground">
+                {title}
+              </h2>
             ) : null}
             {description !== undefined ? (
-              <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                {description}
+              </p>
             ) : null}
           </div>
           {headerActions ? <div className="shrink-0">{headerActions}</div> : null}

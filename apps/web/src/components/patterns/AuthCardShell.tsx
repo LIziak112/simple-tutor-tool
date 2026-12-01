@@ -24,7 +24,7 @@ export function AuthCardShell({
   return (
     <div
       className={cn(
-        "w-full max-w-[420px] rounded-xl border border-[var(--border-hairline)] bg-card p-6 text-card-foreground shadow-sm sm:p-8",
+        "w-full max-w-[420px] rounded-[14px] border border-[var(--border-hairline)] bg-card p-6 text-card-foreground shadow-[var(--frame-shadow)] sm:p-8",
         className,
       )}
     >
@@ -32,7 +32,7 @@ export function AuthCardShell({
         <span
           aria-hidden
           className={cn(
-            "mb-3.5 flex size-12 items-center justify-center rounded-xl",
+            "mb-3.5 flex size-11 items-center justify-center rounded-xl",
             iconTone === "danger"
               ? "bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]"
               : iconTone === "warning"
@@ -40,13 +40,13 @@ export function AuthCardShell({
                 : "bg-primary text-primary-foreground",
           )}
         >
-          <Icon className="size-6" />
+          <Icon className="size-5" />
         </span>
-        <h1 className="text-xl font-semibold tracking-tight text-foreground">
+        <h1 className="text-xl font-semibold tracking-[-0.005em] text-foreground [text-wrap:balance]">
           {title}
         </h1>
         {subtitle !== undefined ? (
-          <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
+          <p className="mt-1.5 text-[13.5px] leading-relaxed text-muted-foreground">
             {subtitle}
           </p>
         ) : null}

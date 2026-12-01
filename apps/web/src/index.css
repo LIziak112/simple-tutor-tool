@@ -21,28 +21,28 @@
   [data-slot="sheet-content"] {
     transform: translateX(0);
     transition:
-      transform 180ms cubic-bezier(0.2, 0, 0, 1),
-      opacity 180ms cubic-bezier(0.2, 0, 0, 1);
+      transform 240ms var(--ease-drawer),
+      opacity 240ms var(--ease-drawer);
   }
 
   [data-slot="sheet-overlay"] {
-    transition: opacity 180ms cubic-bezier(0.2, 0, 0, 1);
+    transition: opacity 240ms var(--ease-drawer);
   }
 
   [data-slot="dropdown-menu-content"] {
-    transition: opacity 120ms cubic-bezier(0.2, 0, 0, 1);
+    transition: opacity 140ms var(--ease-out-quart);
   }
 
   :is(
     [data-slot="sheet-content"],
     [data-slot="sheet-overlay"]
   )[data-state="closed"] {
-    animation: overlay-presence 180ms linear;
+    animation: overlay-presence 240ms linear;
     opacity: 0;
   }
 
   [data-slot="dropdown-menu-content"][data-state="closed"] {
-    animation: overlay-presence 120ms linear;
+    animation: overlay-presence 140ms linear;
     opacity: 0;
   }
 
@@ -73,10 +73,10 @@
   }
 }
 
-/* 按压仅缩放视觉内容，按钮本身维持原有触控命中范围。 */
+/* 按压仅缩放视觉内容，按钮本身维持原有触控命中范围，且绝不污染容器定位上下文。 */
 @media (prefers-reduced-motion: no-preference) {
   [data-slot="button"] > [data-slot="button-content"] {
-    transition: transform 100ms ease-out;
+    transition: transform 100ms var(--ease-out-quart);
   }
 
   [data-slot="button"]:active:not([aria-haspopup]):not(:disabled):not(
@@ -95,7 +95,12 @@
 
 @theme inline {
   --font-heading: var(--font-sans);
-  --font-sans: "Geist Variable", sans-serif;
+  --font-sans:
+    "Geist Variable", "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB",
+    "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono:
+    "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    monospace;
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -144,13 +149,7 @@
   --chart-5: oklch(0.269 0 0);
 }
 
-/* 学生端主题（2026-10 UI 打磨）：面向中小学生，主色换成清爽的蓝色、页面底色
-   微带冷调，让白色卡片浮起来；教师端不受影响。由 useStudentTheme 在学生端
-   页面挂载时给 <html> 加 .student-theme（弹窗经 Portal 挂在 body 上，同样生效）。
-   与 :root 同优先级，写在其后覆盖。 */
-/* .student-theme 颜色现由 styles/themes.css [data-theme] 统一驱动，保留类名以维持门户焦点轮廓与兼容契约 */
-
-/* .dark 变量由 styles/themes.css 统一维护 */
+/* .student-theme 与 .dark 变量由 styles/themes.css [data-theme] 统一驱动 */
 
 @layer base {
   * {
@@ -161,12 +160,16 @@
   }
   html {
     @apply font-sans;
-    /* 全站当前仅浅色主题：锁定 UA 控件（滚动条/表单）按浅色渲染，
-       避免系统深色模式下原生控件与浅色页面错配；引入暗色主题时再扩展。 */
+    font-synthesis-weight: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
     color-scheme: var(--oc-color-scheme, light);
   }
-  /* 触屏基础（学生端 iPad/手机为主）：交互元素禁用双击缩放延迟、去掉系统点按高亮；
-     手写画布等自管 touch-action 的元素由自身类覆盖（类选择器优先级更高）。 */
+  code,
+  kbd,
+  pre {
+    font-synthesis-weight: none;
+  }
   a,
   button,
   label,
@@ -180,6 +183,11 @@
   }
 }
 
+/* 暗色主题正文字距微补偿，消除深底亮字光渗粘连 */
+[data-theme="dark"] body {
+  letter-spacing: 0.006em;
+}
+
 /* iOS zooms focused inputs below 16px. Keep zoom enabled and size only text
    controls on touch-capable devices (including tablets with a mouse). */
 @media (any-pointer: coarse) {
@@ -188,6 +196,11 @@
   select {
     font-size: max(16px, 1em);
   }
+}
+
+/* 收敛 KaTeX 无障碍绝对定位节点锚点，根治窄屏公式块引发整页横向溢出 */
+.katex {
+  position: relative;
 }
 
 /* ---- RichMarkdown 正文排版（T1.8）：Markdown 基础元素 ----
@@ -227,12 +240,13 @@
 .rich-markdown h5,
 .rich-markdown h6 {
   scroll-margin-top: 4.5rem;
+  letter-spacing: -0.005em;
 }
 .rich-markdown h1 {
-  @apply mt-8 mb-3 text-2xl font-bold;
+  @apply mt-8 mb-3 text-2xl font-semibold;
 }
 .rich-markdown h2 {
-  @apply mt-6 mb-2 text-xl font-bold;
+  @apply mt-6 mb-2 text-xl font-semibold;
 }
 .rich-markdown h3 {
   @apply mt-5 mb-2 text-lg font-semibold;
@@ -298,11 +312,9 @@
   @apply my-3 overflow-x-auto py-1;
 }
 
-/* ---- AI 回复排版（伴学栏窄列）----
-   栏宽 352px 起步，正文按 15px/1.75 排；标题与列表收紧一档，
-   行内公式限制到正文比例，避免 \dfrac 把整行撑成两行高。 */
+/* ---- AI 回复排版（伴学栏窄列）---- */
 .ai-reply-markdown {
-  @apply text-[0.9375rem] leading-[1.75];
+  @apply w-full text-base leading-[1.75];
 }
 .ai-reply-markdown :is(h1, h2, h3, h4) {
   @apply mt-4 mb-1.5 text-base font-semibold;
@@ -329,11 +341,6 @@
 .ai-reply-markdown .katex-display {
   @apply my-2;
 }
-
-/* 正文填满所在阅读容器；题下列宽由外层控制，弹窗和侧栏不另留空列。 */
-.ai-reply-markdown {
-  @apply w-full text-base leading-[1.75];
-}
 .ai-reply-markdown :is(.katex-display, pre, table) {
   max-width: 100%;
   overflow-x: auto;
@@ -341,11 +348,6 @@
 .ai-reply-markdown table {
   display: block;
 }
-/* QM-08 共享材料长内容：长表/长公式在材料面板内局部横向滚动，不把
-   作答页撑出整页横向溢出（窄容器验收行；与 ai-reply-markdown 同款）。
-   TT-14 细项 3：行内公式长串（如「8{,}321.5 万亩」连续 KaTeX 片段不可
-   断行）的 min-content 会把组材料列撑出手机视口——.material-reading 自身
-   成为横向滚动容器，段落级溢出就地局部滚动（display 数学/表规则不变）。 */
 .material-reading {
   overflow-x: auto;
 }
@@ -371,11 +373,7 @@
   scroll-margin-top: calc(var(--attempt-header-height, 64px) + 12px);
 }
 
-/* ---- 单行收敛形态（InlineMarkdown：错题本紧凑行等列表预览）----
-   继承所在行的字号与行高；块级公式随行内排（不独占一行、不居中），
-   截断由外层容器的 truncate / line-clamp 承担。选择器叠两级类名以压过
-   katex.min.css 的 .katex-display > .katex（同为两级）与上方 .rich-markdown
-   规则；放在全部 .katex 规则之后，保持特异性递增（biome noDescendingSpecificity）。 */
+/* ---- 单行收敛形态（InlineMarkdown：错题本紧凑行等列表预览）---- */
 .rich-markdown.rich-markdown-inline {
   display: inline;
   font-size: inherit;
@@ -390,20 +388,19 @@
   text-align: inherit;
 }
 
-/* .teacher-theme 颜色现由 styles/themes.css [data-theme] 统一驱动，保留类名供 AdminLayout 等挂载检测 */
-
-/* 教师页面统一内容轴线（与 PageShellContainer 保持同一呼吸栅格，零切页跳动）。 */
+/* 教师页面统一内容轴线（与 UnifiedAppShell 顶栏及 PageShellContainer 严格共享 16/24/32px 等距内边距）。 */
 .teacher-page,
 .teacher-config-page {
   width: 100%;
   max-width: 80rem;
-  padding: 1.5rem 1.75rem 2.5rem;
+  padding: 1.5rem 2rem 2.5rem;
 }
 .teacher-page-title {
-  font-size: 1.875rem;
+  font-size: 1.375rem;
   font-weight: 600;
-  line-height: 1.25;
-  letter-spacing: -0.02em;
+  line-height: 1.3;
+  letter-spacing: -0.005em;
+  text-wrap: balance;
 }
 .teacher-config-section {
   display: flex;
@@ -411,7 +408,8 @@
   gap: 1.25rem;
 }
 .teacher-config-section h2 {
-  font-size: 1.125rem;
+  font-size: 1.0625rem;
+  font-weight: 600;
   line-height: 1.4;
 }
 .teacher-settings-link {
@@ -428,7 +426,6 @@
   border-bottom-color: var(--accent-foreground);
   font-weight: 600;
 }
-/* 强调文字使用前景色，实心按钮继续使用主色，兼顾浅色与暗色对比度。 */
 .teacher-theme .text-primary {
   color: var(--accent-foreground);
 }
@@ -450,13 +447,14 @@
   width: 1.125rem;
   height: 1.125rem;
   border-radius: 50%;
-  background: white;
+  background: var(--card);
 }
 .teacher-toggle:checked {
   background: var(--primary);
 }
 .teacher-toggle:checked::before {
   left: 1.1875rem;
+  background: var(--primary-foreground);
 }
 .teacher-theme
   :is(
@@ -476,10 +474,10 @@
 @media (max-width: 767px) {
   .teacher-page,
   .teacher-config-page {
-    padding: 1.5rem 1.25rem 2.5rem;
+    padding: 1.25rem 1rem 2.5rem;
   }
   .teacher-page-title {
-    font-size: 1.625rem;
+    font-size: 1.25rem;
   }
   .teacher-theme
     :is(input:not([type="checkbox"]):not([type="radio"]), textarea, select) {
@@ -498,9 +496,7 @@
   }
 }
 
-/* ---- RichMarkdown 单行收敛形态（compact）：错题本紧凑行等行内预览。
-   容器 line-clamp 收敛为单行（超出省略）；块级元素上下边距归零并入同一
-   行盒；图片/表格/块级公式在源文层已降级（compact-inline.ts）。 */
+/* ---- RichMarkdown 单行收敛形态（compact）---- */
 .rich-markdown-compact {
   display: -webkit-box;
   -webkit-box-orient: vertical;

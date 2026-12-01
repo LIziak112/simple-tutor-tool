@@ -33,9 +33,9 @@ function isIgnoredTarget(node: Node | null): boolean {
 }
 
 /**
- * 题面/讲义划词「小导师旁路追问 (/btw) + 摘录随笔」浮动胶囊条（L2 无业务依赖层）：
- * - 严格隔离 `<canvas>`、`[data-ink-surface]`、输入控件、富文本编辑区与考试盲测封锁态；
- * - 按钮采用 `onPointerDown` `preventDefault()` 保持选区不闪烁丢失，并由 `onClick` 支持鼠标与键盘激活。
+ * 题面/讲义划词浮动胶囊条（L2 无业务依赖层）：
+ * - 背景采用主题感知 `--inverse-float` 令牌（暖纸模式呈深焙棕 `#261F19`，深夜模式呈抬升深灰 `#23262D`）；
+ * - 严格隔离 `<canvas>`、`[data-ink-surface]`、输入控件、富文本编辑区与考试盲测封锁态。
  */
 export function SelectionTutorPopover({
   containerRef,
@@ -171,14 +171,14 @@ export function SelectionTutorPopover({
       role="toolbar"
       aria-label="划词伴学工具条"
       style={{ top: `${bar.top}px`, left: `${bar.left}px` }}
-      className="fixed z-50 inline-flex items-center gap-1 rounded-[10px] border border-white/15 bg-[#14171F] p-1 text-xs font-medium text-white shadow-2xl"
+      className="fixed z-50 inline-flex items-center gap-1 rounded-[10px] border border-[var(--inverse-float-border)] bg-[var(--inverse-float)] p-1 text-xs font-medium text-[var(--inverse-float-fg)] shadow-[var(--overlay-shadow)]"
     >
       {canAsk && onAskTutor ? (
         <button
           type="button"
           onPointerDown={(e) => e.preventDefault()}
           onClick={() => consumeAndRun(onAskTutor)}
-          className="inline-flex min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-white hover:bg-white/15 focus-visible:outline-2 focus-visible:outline-amber-300"
+          className="inline-flex min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-[var(--inverse-float-fg)] hover:bg-white/12 focus-visible:outline-2 focus-visible:outline-amber-300"
         >
           <Sparkles aria-hidden className="size-3.5 text-amber-300" />
           <span>旁路追问 (/btw)</span>
@@ -186,7 +186,7 @@ export function SelectionTutorPopover({
       ) : null}
 
       {canAsk && onQuoteMemo ? (
-        <span aria-hidden className="h-4 w-px bg-white/15" />
+        <span aria-hidden className="h-4 w-px bg-[var(--inverse-float-border)]" />
       ) : null}
 
       {onQuoteMemo ? (
@@ -194,7 +194,7 @@ export function SelectionTutorPopover({
           type="button"
           onPointerDown={(e) => e.preventDefault()}
           onClick={() => consumeAndRun(onQuoteMemo)}
-          className="inline-flex min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg px-3 text-xs text-slate-200 hover:bg-white/15 focus-visible:outline-2 focus-visible:outline-white"
+          className="inline-flex min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg px-3 text-xs text-[var(--inverse-float-muted)] hover:bg-white/12 hover:text-[var(--inverse-float-fg)] focus-visible:outline-2 focus-visible:outline-white"
         >
           <NotebookPen aria-hidden className="size-3.5" />
           <span>摘录随笔</span>

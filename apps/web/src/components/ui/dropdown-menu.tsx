@@ -16,7 +16,7 @@ const DropdownMenuContent = ({
       data-slot="dropdown-menu-content"
       sideOffset={sideOffset}
       className={cn(
-        "z-50 min-w-44 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-popover p-1 text-sm text-popover-foreground shadow-xl",
+        "z-50 min-w-44 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-popover p-1 text-sm text-popover-foreground shadow-[var(--overlay-shadow)]",
         className,
       )}
       {...props}
@@ -37,7 +37,7 @@ const DropdownMenuItem = ({
     className={cn(
       "relative flex min-h-9 pointer-coarse:min-h-11 cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm outline-none select-none focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
       variant === "destructive" &&
-        "text-destructive focus:bg-destructive/10 focus:text-destructive",
+        "text-[var(--status-danger-fg)] focus:bg-[var(--status-danger-bg)] focus:text-[var(--status-danger-fg)]",
       className,
     )}
     {...props}

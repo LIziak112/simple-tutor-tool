@@ -36,14 +36,14 @@ function TooltipContent({
         sideOffset={sideOffset}
         collisionPadding={8}
         className={cn(
-          "z-[60] inline-flex items-center gap-2 rounded-lg border border-white/12 bg-[#14171F] px-2.5 py-1.5 text-xs font-medium text-white shadow-lg",
+          "z-[60] inline-flex items-center gap-2 rounded-lg border border-[var(--inverse-float-border)] bg-[var(--inverse-float)] px-2.5 py-1.5 text-xs font-medium text-[var(--inverse-float-fg)] shadow-[var(--overlay-shadow)]",
           className,
         )}
         {...props}
       >
         <span>{children}</span>
         {shortcut ? (
-          <kbd className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
+          <kbd className="rounded bg-white/14 px-1.5 py-0.5 font-mono text-[10px] text-[var(--inverse-float-muted)]">
             {shortcut}
           </kbd>
         ) : null}

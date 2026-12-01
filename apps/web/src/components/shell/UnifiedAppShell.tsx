@@ -134,14 +134,14 @@ function SidebarNavList({
       <nav
         aria-label={navAriaLabel}
         className={cn(
-          "flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain py-1",
+          "flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto overscroll-contain py-1",
           collapsed ? "px-2" : "px-3",
         )}
       >
         {groups.map((group) => (
           <section key={group.label} aria-label={group.label}>
             {!collapsed ? (
-              <p className="mb-1 px-2.5 text-[11px] font-medium tracking-wide text-sidebar-foreground/80">
+              <p className="mb-1 px-2.5 text-[11px] font-medium text-muted-foreground">
                 {group.label}
               </p>
             ) : null}
@@ -159,22 +159,22 @@ function SidebarNavList({
                     aria-current={active ? "page" : undefined}
                     {...(onItemSelect ? { onClick: onItemSelect } : {})}
                     className={cn(
-                      "group relative flex min-h-10 items-center rounded-lg text-sm outline-offset-2 transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                      "group relative flex min-h-9 pointer-coarse:min-h-10 items-center rounded-[9px] text-[13.5px] outline-offset-2 transition-colors focus-visible:outline-2 focus-visible:outline-ring",
                       collapsed
                         ? "justify-center px-0 py-2"
-                        : "gap-2.5 px-2.5 py-2",
+                        : "gap-2.5 px-2.5 py-1.5",
                       active
-                        ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground"
+                        ? "bg-[var(--nav-active-bg)] font-semibold text-sidebar-accent-foreground shadow-[var(--nav-active-shadow)]"
                         : "font-medium text-sidebar-foreground hover:bg-sidebar-accent hover:text-foreground",
                     )}
                   >
-                    {active ? (
-                      <span
-                        aria-hidden
-                        className="absolute top-1/2 left-0 h-4 w-[3px] -translate-y-1/2 rounded-r bg-primary"
-                      />
-                    ) : null}
-                    <Icon aria-hidden className="size-[18px] shrink-0" />
+                    <Icon
+                      aria-hidden
+                      className={cn(
+                        "size-[17px] shrink-0",
+                        active ? "text-foreground" : "text-muted-foreground group-hover:text-foreground",
+                      )}
+                    />
                     {collapsed ? (
                       hasUnread ? (
                         <span
@@ -242,14 +242,14 @@ function ThemeAndShortcutsPopover({
           type="button"
           aria-label="外观主题与快捷键"
           title="切换主题或查看快捷键"
-          className="flex size-9 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex size-9 pointer-coarse:size-10 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Palette aria-hidden className="size-4" />
         </button>
       </PopoverTrigger>
       <PopoverContent side={collapsed ? "right" : "top"} align="end" className="w-60 p-2.5">
         <p className="px-1.5 pb-1.5 text-[11px] font-medium text-muted-foreground">
-          界面皮肤
+          界面外观
         </p>
         <div className="grid grid-cols-3 gap-1 rounded-lg bg-muted p-1">
           {themes.map((spec) => {
@@ -262,9 +262,9 @@ function ThemeAndShortcutsPopover({
                 aria-pressed={active}
                 onClick={() => setTheme(spec.id)}
                 className={cn(
-                  "flex min-h-9 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors",
+                  "flex min-h-8 pointer-coarse:min-h-10 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors",
                   active
-                    ? "bg-card text-foreground shadow-2xs"
+                    ? "bg-[var(--nav-active-bg)] text-foreground shadow-[var(--nav-active-shadow)]"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
@@ -281,7 +281,7 @@ function ThemeAndShortcutsPopover({
             setOpen(false);
             onOpenShortcuts();
           }}
-          className="flex min-h-9 w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          className="flex min-h-9 pointer-coarse:min-h-10 w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
         >
           <span className="flex items-center gap-2">
             <Keyboard aria-hidden className="size-3.5 text-muted-foreground" />
@@ -331,6 +331,13 @@ export interface UnifiedAppShellProps {
   readonly children: ReactNode;
 }
 
+/**
+ * 全站统一壳层底座（v11 Framed Inset Canvas + 双模滚动隔离）：
+ * - 日常导航态（`!workspaceMode`）：在 `>=768px` 锁定 `md:h-dvh md:overflow-hidden`，左侧 `236px`（平板 `64px`）导航轨常驻，
+ *   右侧内嵌圆角画布框（`rounded-[14px]` + `--frame-shadow`）内顶栏固定、`<main>` 独立纵向滚动（`[scrollbar-gutter:stable]`），根治整窗滚动拉长失真；
+ * - 专注作答与讲义阅读态（`workspaceMode === true`）：隐藏导航轨与顶栏，退回纯净文档窗口滚动，100% 保护 `useReadingToolbar`、`lazy-mount-window` 与手写全屏坐标；
+ * - 整条 `<main>` 祖先链严禁引入任何 `transform` / `filter` / `backdrop-filter` / `contain`。
+ */
 export function UnifiedAppShell({
   portal,
   view,
@@ -441,7 +448,10 @@ export function UnifiedAppShell({
   return (
     <div
       className={cn(
-        "flex min-h-dvh bg-[var(--shell-surface,var(--background))] text-foreground",
+        "flex min-h-dvh text-foreground",
+        workspaceMode
+          ? "bg-[var(--canvas-surface,var(--background))]"
+          : "bg-[var(--shell-surface,var(--background))] md:h-dvh md:overflow-hidden",
         rootClassName,
       )}
     >
@@ -456,8 +466,8 @@ export function UnifiedAppShell({
         <aside
           data-collapsed={collapsed ? "true" : "false"}
           className={cn(
-            "sticky top-0 hidden h-dvh shrink-0 flex-col border-r border-sidebar-border bg-sidebar transition-[width] duration-200 md:flex",
-            collapsed ? "w-16" : "w-60",
+            "hidden h-dvh shrink-0 flex-col bg-sidebar md:flex",
+            collapsed ? "w-16" : "w-[236px]",
           )}
         >
           <div
@@ -472,12 +482,12 @@ export function UnifiedAppShell({
               to={brandHref}
               className="flex min-w-0 items-center gap-2.5 rounded-lg p-1 outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-2xs">
+              <span className="flex size-7 shrink-0 items-center justify-center rounded-[8px] bg-primary text-primary-foreground shadow-2xs">
                 <GraduationCap aria-hidden className="size-4" />
               </span>
               {!collapsed ? (
                 <span className="min-w-0">
-                  <span className="block truncate text-base font-semibold leading-tight tracking-tight text-foreground">
+                  <span className="block truncate text-[15px] font-semibold leading-tight tracking-tight text-foreground">
                     {BRAND_NAME}
                   </span>
                   {brandSubtitle ? (
@@ -503,14 +513,14 @@ export function UnifiedAppShell({
             </button>
           </div>
 
-          <div className={cn("pb-2", collapsed ? "px-2" : "px-3")}>
+          <div className={cn("pb-2.5", collapsed ? "px-2" : "px-3")}>
             <button
               type="button"
               onClick={() => setCmdkOpen(true)}
               aria-label="打开全局搜索与命令跳转"
               title="搜索或跳转 (⌘K)"
               className={cn(
-                "flex min-h-9 w-full items-center rounded-lg border border-sidebar-border bg-card/70 text-xs text-muted-foreground transition-colors hover:bg-card hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+                "flex min-h-8.5 w-full items-center rounded-lg border border-[var(--border-subtle)] bg-card/80 text-xs text-muted-foreground transition-colors hover:border-[var(--border-control)] hover:bg-card hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
                 collapsed ? "justify-center px-0" : "justify-between px-2.5",
               )}
             >
@@ -519,7 +529,7 @@ export function UnifiedAppShell({
                 {!collapsed ? <span>搜索或跳转…</span> : null}
               </span>
               {!collapsed ? (
-                <kbd className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
+                <kbd className="rounded border border-[var(--border-hairline)] bg-muted px-1.5 py-0.5 font-mono text-[10px]">
                   ⌘K
                 </kbd>
               ) : null}
@@ -562,16 +572,22 @@ export function UnifiedAppShell({
         </aside>
       ) : null}
 
-      <div className="flex min-w-0 flex-1 flex-col md:p-2 md:pl-0">
+      <div
+        className={cn(
+          "flex min-w-0 flex-1 flex-col",
+          !workspaceMode && "md:min-h-0 md:p-2 md:pl-0",
+        )}
+      >
         <div
+          data-slot="workspace-frame"
           className={cn(
             "flex min-w-0 flex-1 flex-col bg-[var(--canvas-surface,var(--background))]",
             !workspaceMode &&
-              "md:rounded-xl md:border md:border-[var(--border-hairline)] md:shadow-[var(--card-shadow)]",
+              "md:min-h-0 md:overflow-hidden md:rounded-[14px] md:border md:border-[var(--border-hairline)] md:shadow-[var(--frame-shadow)]",
           )}
         >
           {!workspaceMode ? (
-            <header className="sticky top-0 z-10 flex min-h-13 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--canvas-surface,var(--background))] px-3.5 py-1.5 md:rounded-t-xl md:px-6">
+            <header className="z-10 flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--canvas-surface,var(--background))] px-4 max-md:sticky max-md:top-0 md:h-12 md:px-6 lg:px-8">
               <div className="flex min-w-0 items-center gap-2.5">
                 <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
                   <SheetTrigger asChild>
@@ -587,7 +603,7 @@ export function UnifiedAppShell({
                   <SheetContent
                     side="left"
                     className={cn(
-                      "flex w-[min(20rem,100%)] max-w-full flex-col p-0 sm:max-w-80",
+                      "flex w-[min(18.5rem,88vw)] max-w-full flex-col p-0 sm:max-w-76",
                       rootClassName,
                     )}
                   >
@@ -621,11 +637,11 @@ export function UnifiedAppShell({
                   </div>
                 ) : null}
 
-                <p className="min-w-0 truncate text-sm">
+                <p className="min-w-0 truncate text-[13.5px]">
                   {groupBreadcrumbText ? (
                     <span className="hidden text-muted-foreground sm:inline">
                       {groupBreadcrumbText}
-                      <span aria-hidden className="px-2">
+                      <span aria-hidden className="px-1.5 text-muted-foreground/60">
                         /
                       </span>
                     </span>
@@ -662,6 +678,8 @@ export function UnifiedAppShell({
             className={cn(
               "min-w-0 flex-1 outline-none",
               !workspaceMode &&
+                "md:min-h-0 md:overflow-y-auto md:overflow-x-hidden md:overscroll-contain md:[scrollbar-gutter:stable]",
+              !workspaceMode &&
                 isMobile &&
                 "pb-[calc(4rem+env(safe-area-inset-bottom))]",
               mainClassName,
@@ -675,7 +693,7 @@ export function UnifiedAppShell({
       {!workspaceMode && isMobile && bottomTabs.length > 0 ? (
         <nav
           aria-label="底部快捷导航"
-          className="fixed inset-x-0 bottom-0 z-20 border-t border-border bg-card/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden"
+          className="fixed inset-x-0 bottom-0 z-20 border-t border-[var(--border-hairline)] bg-card/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md md:hidden"
         >
           <div
             className="grid h-14"

@@ -1,4 +1,4 @@
-import type { ResultCounts } from "@tutor/contract";
+import type { AttemptResultCounts } from "@tutor/contract";
 import { ArrowLeft, ClipboardList, ListChecks } from "lucide-react";
 import { type ReactNode, useRef } from "react";
 import { Link } from "react-router";
@@ -90,7 +90,7 @@ export function PracticeLandingHeader({
             aria-hidden
             className={
               iconClassName ??
-              "flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"
+              "flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--subtle-surface)] text-muted-foreground"
             }
           >
             {icon}
@@ -107,7 +107,7 @@ export interface PracticeAttemptRowItem {
   readonly attemptNo: number;
   readonly status: string;
   readonly submittedAt: string | null;
-  readonly resultCounts?: ResultCounts | null | undefined;
+  readonly resultCounts?: AttemptResultCounts | null | undefined;
 }
 
 /** 历次作答记录区（单元落地页与讲练落地页共用，保留各自精确无障碍标签契约） */
@@ -129,7 +129,7 @@ export function PracticeAttemptHistorySection({
         历次记录（{attempts.length}）
       </h2>
       {attempts.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-[var(--border-control)] bg-card px-6 py-8 text-center text-sm text-muted-foreground">
+        <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-card px-6 py-8 text-center text-sm text-muted-foreground">
           <ClipboardList aria-hidden className="mx-auto mb-2 size-6" />
           {emptyText}
         </div>
@@ -143,7 +143,7 @@ export function PracticeAttemptHistorySection({
                   type="button"
                   aria-label={itemAriaLabel(attempt)}
                   onClick={() => onSelectAttempt(attempt)}
-                  className="flex min-h-14 w-full flex-wrap items-center gap-3 rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-2.5 text-left shadow-[var(--card-shadow)] outline-none transition-all hover:border-primary/40 hover:bg-[var(--surface-hover)] hover:shadow-[var(--card-hover-shadow)] focus-visible:ring-3 focus-visible:ring-ring/50"
+                  className="flex min-h-14 w-full flex-wrap items-center gap-3 rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-2.5 text-left shadow-[var(--card-shadow)] outline-none transition-all hover:border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] hover:shadow-[var(--card-hover-shadow)] focus-visible:ring-2 focus-visible:ring-ring/40"
                 >
                   <span className="w-14 shrink-0 text-sm font-medium">
                     第 {attempt.attemptNo} 次

@@ -203,13 +203,13 @@ export function ChordSequenceHud({
     <output
       aria-live="polite"
       data-testid="chord-sequence-hud"
-      className="pointer-events-none fixed right-4 bottom-16 z-40 inline-flex items-center gap-2 rounded-xl border border-border bg-popover px-3.5 py-2 text-xs font-medium text-popover-foreground shadow-xl"
+      className="pointer-events-none fixed right-4 bottom-16 z-40 inline-flex items-center gap-2 rounded-xl border border-[var(--inverse-float-border)] bg-[var(--inverse-float)] px-3.5 py-2 text-xs font-medium text-[var(--inverse-float-fg)] shadow-[var(--overlay-shadow)]"
     >
-      <kbd className="rounded bg-primary px-1.5 py-0.5 font-mono text-[11px] font-semibold text-primary-foreground">
+      <kbd className="rounded bg-white/14 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--inverse-float-fg)]">
         G
       </kbd>
       <span>等待下一键：</span>
-      <span className="text-muted-foreground">{hintSummary}</span>
+      <span className="text-[var(--inverse-float-muted)]">{hintSummary}</span>
     </output>
   );
 }

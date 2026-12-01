@@ -29,7 +29,7 @@ export function ErrorState({
       <div
         role="alert"
         className={cn(
-          "flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-danger-fg)]/30 bg-[var(--status-danger-bg)] px-4 py-3 text-sm",
+          "flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-danger-fg)]/35 bg-[var(--status-danger-bg)] px-4 py-3 text-sm",
           className,
         )}
       >
@@ -57,7 +57,7 @@ export function ErrorState({
     <div
       role="alert"
       className={cn(
-        "flex flex-col items-start gap-3 rounded-xl border border-[var(--status-danger-fg)]/30 bg-card p-5 shadow-[var(--card-shadow)]",
+        "flex flex-col items-start gap-3 rounded-xl border border-[var(--status-danger-fg)]/35 bg-card p-5 shadow-[var(--card-shadow)]",
         className,
       )}
     >

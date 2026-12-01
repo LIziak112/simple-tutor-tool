@@ -4,7 +4,8 @@ import type { ReactNode } from "react";
 /**
  * 宽屏双栏工作台容器（`1fr + 340px`）：
  * - 在 `>=1280px`（`xl:`）视口下并排呈现主工作流与右侧常驻摘要/辅助检查栏；
- * - 在窄屏与平板下自然退化为上下流式布局，零横向挤压。
+ * - 适配 `UnifiedAppShell` 独立滚动 `<main>` 容器，粘性顶距 `xl:top-6` 与页内顶距严丝合缝；
+ * - 严禁引入 `transform` / `filter` / `contain`，在窄屏与平板下自然退化为上下流式布局。
  */
 export function SplitWorkbench({
   aside,
@@ -31,7 +32,7 @@ export function SplitWorkbench({
       <div className="min-w-0">{children}</div>
       <aside
         aria-label={asideAriaLabel}
-        className="min-w-0 space-y-4 xl:sticky xl:top-18"
+        className="min-w-0 space-y-4 xl:sticky xl:top-6"
       >
         {aside}
       </aside>

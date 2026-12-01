@@ -48,7 +48,7 @@ function SelectTrigger({
     <SelectPrimitive.Trigger
       data-slot="select-trigger"
       className={cn(
-        "flex h-9 max-md:min-h-11 pointer-coarse:min-h-11 w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5 text-sm text-foreground shadow-2xs outline-none select-none transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:opacity-50 data-[placeholder]:text-muted-foreground [&>span]:line-clamp-1",
+        "flex h-9 max-md:min-h-11 pointer-coarse:min-h-11 w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5 text-sm text-foreground shadow-2xs outline-none select-none transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:bg-muted disabled:opacity-70 data-[placeholder]:text-muted-foreground [&>span]:line-clamp-1",
         className,
       )}
       {...props}
@@ -78,7 +78,7 @@ function SelectContent({
         sideOffset={4}
         collisionPadding={8}
         className={cn(
-          "relative z-50 max-h-80 min-w-[8rem] overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-popover text-popover-foreground shadow-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
+          "relative z-50 max-h-80 min-w-[8rem] overflow-hidden overscroll-contain rounded-xl border border-[var(--border-subtle)] bg-popover text-popover-foreground shadow-[var(--overlay-shadow)] data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
           position === "popper" &&
             "w-[var(--radix-select-trigger-width)] min-w-[var(--radix-select-trigger-width)]",
           className,

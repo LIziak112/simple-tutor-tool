@@ -39,22 +39,22 @@ export function EmptyState({
   return (
     <div
       className={cn(
-        "flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--border-control)] bg-card px-6 text-center",
-        compact ? "py-8" : "py-14",
+        "flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--border-subtle)] bg-card px-6 text-center shadow-[var(--card-shadow)]",
+        compact ? "py-8" : "py-12",
         className,
       )}
     >
       {icon != null && icon !== false ? (
         <span
           aria-hidden
-          className="mb-1 flex size-12 items-center justify-center rounded-full bg-muted text-muted-foreground [&_svg]:size-5"
+          className="mb-1 flex size-11 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--subtle-surface)] text-muted-foreground [&_svg]:size-5"
         >
           {IconComp ? <IconComp className="size-5" /> : (icon as ReactNode)}
         </span>
       ) : null}
-      <TitleTag className="text-sm font-medium text-foreground">{title}</TitleTag>
+      <TitleTag className="text-sm font-semibold text-foreground">{title}</TitleTag>
       {description !== undefined ? (
-        <p className="max-w-sm text-sm leading-relaxed text-muted-foreground">
+        <p className="max-w-sm text-[13.5px] leading-relaxed text-muted-foreground">
           {description}
         </p>
       ) : null}

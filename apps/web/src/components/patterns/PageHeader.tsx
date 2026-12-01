@@ -43,6 +43,11 @@ function isRenderableComponent(
   );
 }
 
+/**
+ * 页面主标题区（v11 去装饰化排版）：
+ * - 收敛冗余大号装饰图标块与字阶，解决与顶栏面包屑叠床架屋的「双标题堆叠」压迫感；
+ * - 100% 保留 `h1`、面包屑与操作插槽无障碍语义。
+ */
 export function PageHeader({
   title,
   titleId,
@@ -62,7 +67,7 @@ export function PageHeader({
   const hasActions = Boolean(actions || secondaryActions || primaryAction);
 
   return (
-    <header className={cn("flex min-w-0 flex-col gap-3", className)}>
+    <header className={cn("flex min-w-0 flex-col gap-2.5", className)}>
       {backLink ? (
         <div>
           {backLink.to !== undefined ? (
@@ -131,16 +136,16 @@ export function PageHeader({
       ) : null}
 
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex min-w-0 items-start gap-3">
+        <div className="flex min-w-0 items-center gap-2.5">
           {icon != null && icon !== false ? (
             <span
               aria-hidden
               className={cn(
-                "flex shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary [&_svg]:size-5",
-                compact ? "size-9" : "size-10",
+                "flex shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--subtle-surface)] text-muted-foreground [&_svg]:size-4",
+                compact ? "size-7" : "size-8",
               )}
             >
-              {IconComp ? <IconComp className="size-5" /> : (icon as ReactNode)}
+              {IconComp ? <IconComp className="size-4" /> : (icon as ReactNode)}
             </span>
           ) : null}
           <div className="min-w-0">
@@ -148,8 +153,10 @@ export function PageHeader({
               <h1
                 {...(titleId !== undefined ? { id: titleId } : {})}
                 className={cn(
-                  "font-semibold tracking-tight text-foreground break-words",
-                  compact ? "text-lg md:text-xl" : "text-xl md:text-2xl",
+                  "font-semibold tracking-[-0.005em] text-foreground break-words [text-wrap:balance]",
+                  compact
+                    ? "text-base md:text-lg"
+                    : "text-lg md:text-[22px] md:leading-[1.3]",
                 )}
               >
                 {title}
@@ -157,7 +164,7 @@ export function PageHeader({
               {badge}
             </div>
             {description !== undefined ? (
-              <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+              <p className="mt-1 text-[13.5px] leading-relaxed text-muted-foreground">
                 {description}
               </p>
             ) : null}

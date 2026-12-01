@@ -123,7 +123,7 @@ function ToastCard({ item }: { readonly item: ToastItem }) {
       onPointerLeave={() => setPaused(false)}
       onFocusCapture={() => setPaused(true)}
       onBlurCapture={() => setPaused(false)}
-      className="pointer-events-auto flex w-full max-w-sm items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-popover px-3.5 py-2.5 text-xs font-medium text-popover-foreground shadow-xl"
+      className="pointer-events-auto flex w-full max-w-sm items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-popover px-3.5 py-2.5 text-xs font-medium text-popover-foreground shadow-[var(--overlay-shadow)]"
     >
       <span className="flex min-w-0 items-center gap-2">
         <Icon

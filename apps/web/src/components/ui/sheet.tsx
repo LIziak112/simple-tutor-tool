@@ -35,12 +35,12 @@ const SheetContent = ({
       data-slot="sheet-content"
       data-side={side}
       className={cn(
-        "fixed z-50 flex flex-col bg-background text-foreground shadow-xl",
+        "fixed z-50 flex flex-col overscroll-contain bg-card text-card-foreground shadow-[var(--overlay-shadow)]",
         side === "bottom"
-          ? "inset-x-0 bottom-0 max-h-[86dvh] w-full rounded-t-2xl border-t border-[var(--border-hairline)] pb-[env(safe-area-inset-bottom)]"
+          ? "inset-x-0 bottom-0 max-h-[86dvh] w-full rounded-t-2xl border-t border-[var(--border-subtle)] pb-[env(safe-area-inset-bottom)]"
           : "inset-y-0 h-full w-full sm:max-w-[min(80vw,56rem)]",
-        side === "right" && "right-0 border-l border-[var(--border-hairline)]",
-        side === "left" && "left-0 border-r border-[var(--border-hairline)]",
+        side === "right" && "right-0 border-l border-[var(--border-subtle)]",
+        side === "left" && "left-0 border-r border-[var(--border-subtle)]",
         className,
       )}
       {...props}
@@ -74,7 +74,7 @@ const SheetTitle = ({
 }: React.ComponentProps<typeof SheetPrimitive.Title>) => (
   <SheetPrimitive.Title
     data-slot="sheet-title"
-    className={cn("text-base font-semibold", className)}
+    className={cn("text-base font-semibold tracking-[-0.005em]", className)}
     {...props}
   />
 );

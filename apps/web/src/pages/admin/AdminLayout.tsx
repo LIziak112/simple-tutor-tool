@@ -57,14 +57,17 @@ export function AdminLayout() {
                 </span>
               </Link>
             )}
-            sidebarIdentitySlot={
+            sidebarIdentitySlot={({ collapsed }) => (
               <Link
                 to="/t/settings?section=account"
                 aria-label="查看管理员账号"
-                className="flex min-h-10 items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm text-muted-foreground transition-colors hover:bg-sidebar-accent"
+                title={`${me.loginName} · 管理员账号`}
+                className={`flex min-h-10 items-center rounded-lg py-1.5 text-sm text-muted-foreground transition-colors hover:bg-sidebar-accent ${
+                  collapsed ? "justify-center px-1.5" : "gap-2.5 px-2"
+                }`}
               >
                 <ShieldCheck aria-hidden className="size-4 shrink-0" />
-                <span className="min-w-0 truncate">
+                <span className={collapsed ? "sr-only" : "min-w-0 truncate"}>
                   <span
                     data-testid="admin-login-name"
                     className="block truncate font-medium text-foreground"
@@ -74,11 +77,11 @@ export function AdminLayout() {
                   <span className="block truncate text-[11px]">管理员账号</span>
                 </span>
               </Link>
-            }
+            )}
             topbarActionsSlot={
               <Link
                 to="/"
-                className="flex min-h-10 items-center rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                className="flex min-h-9 pointer-coarse:min-h-10 items-center rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               >
                 切换身份
               </Link>

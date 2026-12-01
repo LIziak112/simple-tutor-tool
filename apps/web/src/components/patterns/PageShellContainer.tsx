@@ -14,7 +14,8 @@ export interface PageShellContainerProps
 }
 
 /**
- * 全站统一页面网格容器（消除 9 种不同宽度与双重内边距导致的切页左右跳动）：
+ * 全站统一页面网格容器（v11 等距 16/24/32px 水平呼吸轴线）：
+ * - 与 `UnifiedAppShell` 顶栏及 `.teacher-page` 严格共享 `px-4 md:px-6 lg:px-8`，切页零水平跳动；
  * - 严禁挂载任何 `transform` / `filter` / `backdrop-filter` / `contain`，保护 `PaperPresentation` 全屏手写层。
  */
 export function PageShellContainer({
@@ -41,7 +42,7 @@ export function PageShellContainer({
     <Tag
       className={cn(
         "flex min-w-0 w-full flex-col gap-5",
-        padded && "px-4 py-5 md:px-7 md:py-6",
+        padded && "px-4 py-5 md:px-6 md:py-6 lg:px-8",
         resolvedWidth === "standard" && "max-w-[1280px]",
         resolvedWidth === "reading" && "max-w-[960px]",
         resolvedWidth === "wide" && "max-w-[1440px]",

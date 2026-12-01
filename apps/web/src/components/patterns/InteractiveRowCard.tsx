@@ -13,12 +13,17 @@ export type RowStatusTone =
 
 const TONE_BAR_CLASS: Record<RowStatusTone, string> = {
   none: "",
-  primary: "before:absolute before:inset-y-0 before:start-0 before:w-[3px] before:bg-primary",
-  success: "before:absolute before:inset-y-0 before:start-0 before:w-[3px] before:bg-[var(--status-success-fg)]",
-  warning: "before:absolute before:inset-y-0 before:start-0 before:w-[3px] before:bg-[var(--status-warning-fg)]",
-  danger: "before:absolute before:inset-y-0 before:start-0 before:w-[3px] before:bg-[var(--status-danger-fg)]",
-  info: "before:absolute before:inset-y-0 before:start-0 before:w-[3px] before:bg-[var(--status-info-fg)]",
-  muted: "before:absolute before:inset-y-0 before:start-0 before:w-[3px] before:bg-muted-foreground/40",
+  primary:
+    "before:absolute before:top-2.5 before:bottom-2.5 before:start-0 before:w-[3px] before:rounded-e-full before:bg-primary",
+  success:
+    "before:absolute before:top-2.5 before:bottom-2.5 before:start-0 before:w-[3px] before:rounded-e-full before:bg-[var(--status-success-fg)]",
+  warning:
+    "before:absolute before:top-2.5 before:bottom-2.5 before:start-0 before:w-[3px] before:rounded-e-full before:bg-[var(--status-warning-fg)]",
+  danger:
+    "before:absolute before:top-2.5 before:bottom-2.5 before:start-0 before:w-[3px] before:rounded-e-full before:bg-[var(--status-danger-fg)]",
+  info: "before:absolute before:top-2.5 before:bottom-2.5 before:start-0 before:w-[3px] before:rounded-e-full before:bg-[var(--status-info-fg)]",
+  muted:
+    "before:absolute before:top-2.5 before:bottom-2.5 before:start-0 before:w-[3px] before:rounded-e-full before:bg-muted-foreground/40",
 };
 
 export interface InteractiveRowCardProps {
@@ -39,7 +44,8 @@ export interface InteractiveRowCardProps {
 }
 
 /**
- * 跨门户统一可交互行卡片（采用 stretched-link 模式，避免外层 button 包内层操作按钮的无障碍违规）。
+ * 跨门户统一可交互行卡片（采用 stretched-link 模式，避免外层 button 包内层操作按钮的无障碍违规；
+ * 左侧状态色条采用内缩圆角胶囊，根除圆角边缘 3px 月牙裁切穿帮）。
  */
 export function InteractiveRowCard({
   statusTone = "none",
@@ -93,8 +99,9 @@ export function InteractiveRowCard({
         "group relative flex flex-col overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-card text-card-foreground shadow-[var(--card-shadow)] transition-colors",
         statusTone !== "none" && "ps-4",
         TONE_BAR_CLASS[statusTone],
-        interactive && "hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]",
-        active && "border-primary bg-accent/50",
+        interactive &&
+          "hover:border-[var(--border-subtle)] hover:bg-[var(--surface-hover)]",
+        active && "border-primary bg-accent/55",
         padClass,
         className,
       )}
@@ -107,11 +114,19 @@ export function InteractiveRowCard({
           {leadingSlot ? <div className="shrink-0">{leadingSlot}</div> : null}
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="min-w-0 text-sm sm:text-base break-words">{titleNode}</div>
-              {badges ? <div className="relative z-10 flex flex-wrap items-center gap-1.5">{badges}</div> : null}
+              <div className="min-w-0 text-sm sm:text-[15px] break-words">
+                {titleNode}
+              </div>
+              {badges ? (
+                <div className="relative z-10 flex flex-wrap items-center gap-1.5">
+                  {badges}
+                </div>
+              ) : null}
             </div>
             {meta !== undefined ? (
-              <div className="text-xs leading-relaxed text-muted-foreground">{meta}</div>
+              <div className="text-xs leading-relaxed text-muted-foreground">
+                {meta}
+              </div>
             ) : null}
           </div>
         </div>
@@ -123,7 +138,9 @@ export function InteractiveRowCard({
       </div>
 
       {expandedContent !== undefined ? (
-        <div className="relative z-10 mt-3 border-t border-border pt-3">{expandedContent}</div>
+        <div className="relative z-10 mt-3 border-t border-border pt-3">
+          {expandedContent}
+        </div>
       ) : null}
     </div>
   );
