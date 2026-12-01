@@ -1,4 +1,4 @@
-import { GraduationCap, Loader2, LogIn } from "lucide-react";
+import { GraduationCap, Loader2, LogIn, TriangleAlert } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { Navigate, useNavigate, useSearchParams } from "react-router";
 import { AuthCardShell } from "@/components/patterns/AuthCardShell";
@@ -63,8 +63,8 @@ export default function StudentLoginPage() {
       <AuthCardShell
         icon={GraduationCap}
         title="学生登录"
-        subtitle="输入老师给你的登录名和密码"
-        footer="还没有账号？请联系老师开通。"
+        subtitle="输入老师给你的登录名和密码进入班级学习空间"
+        footer="还没有账号？请联系任课老师开通，或直接使用老师发送的专属链接登录。"
       >
         <form className="flex flex-col gap-4" onSubmit={handleSubmit}>
           <div className="flex flex-col gap-1.5">
@@ -81,7 +81,7 @@ export default function StudentLoginPage() {
               maxLength={32}
               autoComplete="username"
               spellCheck={false}
-              className="min-h-11"
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
             />
           </div>
           <div className="flex flex-col gap-1.5">
@@ -98,30 +98,34 @@ export default function StudentLoginPage() {
               required
               maxLength={128}
               autoComplete="current-password"
-              className="min-h-11"
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
               aria-invalid={errorMessage != null}
             />
           </div>
 
           {errorMessage !== null ? (
-            <p role="alert" className="text-sm text-destructive">
-              {errorMessage}
+            <p
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2.5 text-sm text-[var(--status-danger-fg)]"
+            >
+              <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
+              <span>{errorMessage}</span>
             </p>
           ) : null}
 
           <Button
             type="submit"
-            className="min-h-12 w-full px-4 text-base"
+            className="mt-1 h-11 w-full px-4 text-sm font-semibold"
             disabled={loginMutation.isPending}
           >
             {loginMutation.isPending ? (
               <>
-                <Loader2 aria-hidden className="animate-spin" />
+                <Loader2 aria-hidden className="size-4 animate-spin" />
                 正在登录…
               </>
             ) : (
               <>
-                <LogIn aria-hidden />
+                <LogIn aria-hidden className="size-4" />
                 登录
               </>
             )}

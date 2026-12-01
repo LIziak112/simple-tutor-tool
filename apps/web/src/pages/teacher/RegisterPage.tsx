@@ -16,19 +16,6 @@ import { usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { ApiError } from "@/lib/api-response";
 import { loginPathWithReturnTo, safeReturnTo } from "@/portals/registry";
 
-/**
- * /t/register 教师自助注册页（T2B.6，D3 来源一）。
- * 分流（三态齐全）：
- * - status 加载中 → 全屏加载；失败 → 错误态 + 重试；
- * - 未设置教师（首启未做）→ 跳 /t/setup（注册不可用，409 TEACHER_NOT_EXISTS 同口径）；
- * - 注册开关关闭 → 显示「注册已关闭，请联系管理员」+ 返回登录；
- * - 开关开 → 两字段表单（登录名 + 密码，D2/D 密码策略前后端同一份契约校验）。
- * 成功即自动登录并按 Web-4 落点规则进入学生侧（T-PR4：恰 1 名未归档学生 →
- * 该生主页，其余 → 学生列表；新教师 0 学生 → 学生列表）。
- * 服务端错误分支：REGISTRATION_DISABLED（开关刚被关）/ TEACHER_LOGIN_EXISTS（重名）/
- * LOCKED（同 IP 1 小时超过 5 次）/ TEACHER_NOT_EXISTS（首启被撤销的极端态）。
- */
-
 export function RegisterPage() {
   const { teacherLandingAfterAuth } = usePortalRuntime();
   const cache = useQueryClient();
@@ -65,7 +52,6 @@ export function RegisterPage() {
     );
   }
   if (!statusQuery.data.hasTeacher) {
-    // 尚未创建首位教师：注册不可用，先走初始化
     return (
       <Navigate to={loginPathWithReturnTo("/t/setup", returnTo)} replace />
     );
@@ -76,7 +62,6 @@ export function RegisterPage() {
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    // 与服务端同一份契约规则：登录名（D2 字符集与长度）+ 密码（≥8 字符）
     const parsedName = teacherLoginNameSchema.safeParse(loginName);
     if (!parsedName.success) {
       setFormError(parsedName.error.issues[0]?.message ?? "登录名格式不正确");
@@ -110,7 +95,7 @@ export function RegisterPage() {
   const serverError =
     registerMutation.error instanceof ApiError &&
     registerMutation.error.code === "TEACHER_NOT_EXISTS"
-      ? null // 首启被撤销的极端态：提示用户去初始化（下方链接）
+      ? null
       : registerMutation.error instanceof Error
         ? registerMutation.error.message
         : null;
@@ -121,7 +106,7 @@ export function RegisterPage() {
       <AuthCardShell
         icon={UserRoundPlus}
         title="注册教师账号"
-        subtitle="创建自己的辅导工作台，与其他老师的资料完全独立"
+        subtitle="创建独立的教学工作区，与其他老师的题库和学情数据互不干扰"
         footer={
           <span>
             已有账号？
@@ -156,6 +141,7 @@ export function RegisterPage() {
               aria-invalid={shownError != null}
               onChange={(e) => setLoginName(e.target.value)}
               disabled={registerMutation.isPending}
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
             />
           </div>
 
@@ -173,16 +159,17 @@ export function RegisterPage() {
               aria-invalid={shownError != null}
               onChange={(e) => setPassword(e.target.value)}
               disabled={registerMutation.isPending}
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
             />
           </div>
 
           {shownError != null ? (
             <p
               role="alert"
-              className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive"
+              className="flex items-start gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2.5 text-sm text-[var(--status-danger-fg)]"
             >
               <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
-              {shownError}
+              <span>{shownError}</span>
             </p>
           ) : null}
 
@@ -192,7 +179,7 @@ export function RegisterPage() {
               尚未创建首位教师，请先
               <Link
                 to={loginPathWithReturnTo("/t/setup", returnTo)}
-                className="mx-1 text-primary underline-offset-4 hover:underline"
+                className="mx-1 font-medium text-primary underline-offset-4 hover:underline"
               >
                 完成初始化
               </Link>
@@ -201,12 +188,12 @@ export function RegisterPage() {
 
           <Button
             type="submit"
-            className="min-h-11 w-full"
+            className="mt-1 h-11 w-full text-sm font-semibold"
             disabled={registerMutation.isPending}
           >
             {registerMutation.isPending ? (
               <>
-                <Loader2 aria-hidden className="animate-spin" />
+                <Loader2 aria-hidden className="size-4 animate-spin" />
                 正在注册…
               </>
             ) : (
@@ -228,9 +215,13 @@ function RegistrationClosed() {
         icon={TriangleAlert}
         iconTone="warning"
         title="注册已关闭，请联系管理员"
-        subtitle="本站已关闭教师自助注册。如需账号，请向已登录的老师或管理员索取，管理员可在管理端直接创建。"
+        subtitle="本站当前未开放教师自助注册。如需开通账号，请联系系统管理员在「管理端 → 教师管理」中创建。"
       >
-        <Button variant="outline" className="min-h-11 w-full" asChild>
+        <Button
+          variant="outline"
+          className="h-11 w-full text-sm font-medium"
+          asChild
+        >
           <Link to={loginPathWithReturnTo("/t/login", returnTo)}>返回登录</Link>
         </Button>
       </AuthCardShell>

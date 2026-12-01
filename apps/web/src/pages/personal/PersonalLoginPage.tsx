@@ -104,12 +104,12 @@ export function PersonalLoginPage() {
       <AuthCardShell
         icon={BookOpenCheck}
         title="个人学习登录"
-        subtitle="一个账号同时拥有学习视角与管理视角"
+        subtitle="一个账号同时拥有学习做题与题库管理两个视角"
         footer={
-          <div className="space-y-2">
+          <div className="space-y-1.5">
             <p>连续输错 5 次将临时锁定 10 分钟。</p>
             {statusQuery.data.personalRegistrationOpen ? (
-              <p className="text-sm">
+              <p className="text-xs">
                 没有账号？
                 <Link
                   to={loginPathWithReturnTo("/p/register", returnTo)}
@@ -144,7 +144,7 @@ export function PersonalLoginPage() {
               aria-invalid={shownError != null}
               onChange={(e) => setLoginName(e.target.value)}
               disabled={loginMutation.isPending}
-              className="min-h-11"
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
             />
           </div>
 
@@ -165,14 +165,14 @@ export function PersonalLoginPage() {
               aria-invalid={shownError != null}
               onChange={(e) => setPassword(e.target.value)}
               disabled={loginMutation.isPending}
-              className="min-h-11"
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
             />
           </div>
 
           {shownError != null ? (
             <p
               role="alert"
-              className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive"
+              className="flex items-start gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2.5 text-sm text-[var(--status-danger-fg)]"
             >
               <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
               <span>
@@ -182,7 +182,7 @@ export function PersonalLoginPage() {
                     {" "}
                     <Link
                       to={loginPathWithReturnTo("/t/login", returnTo)}
-                      className="font-medium underline-offset-4 hover:underline"
+                      className="font-semibold underline underline-offset-4"
                     >
                       去教师登录
                     </Link>
@@ -194,17 +194,17 @@ export function PersonalLoginPage() {
 
           <Button
             type="submit"
-            className="min-h-12 w-full px-4 text-base"
+            className="mt-1 h-11 w-full px-4 text-sm font-semibold"
             disabled={loginMutation.isPending}
           >
             {loginMutation.isPending ? (
               <>
-                <Loader2 aria-hidden className="animate-spin" />
+                <Loader2 aria-hidden className="size-4 animate-spin" />
                 正在登录…
               </>
             ) : (
               <>
-                <LogIn aria-hidden />
+                <LogIn aria-hidden className="size-4" />
                 登录
               </>
             )}

@@ -14,16 +14,6 @@ import {
 import { ApiError } from "@/lib/api-response";
 import { loginPathWithReturnTo, safeReturnTo } from "@/portals/registry";
 
-/**
- * /t/setup 首次启动创建教师账号（T2B.2 起表单 = 登录名 + 密码，D4；
- * 创建的必是第一位教师，即管理员）。
- * 分流（三态齐全）：
- * - status 加载中 → 全屏加载；
- * - status 失败 → 错误态 + 重试；
- * - 已设置教师 → 直接跳 /t/login（本页只在首启可用）。
- * 提交前用共享契约的登录名与密码策略做同款校验（与服务端同一份规则）；
- * 登录名默认建议 teacher（与存量迁移一致），可改。
- */
 export function SetupPage() {
   const [searchParams] = useSearchParams();
   const returnTo = searchParams.get("returnTo");
@@ -57,8 +47,11 @@ export function SetupPage() {
       </LoginShell>
     );
   }
-  if (statusQuery.data.hasTeacher && !setupMutation.isPending && !setupMutation.isSuccess) {
-    // 当前提交可能先触发状态刷新，等它收尾再决定去向。
+  if (
+    statusQuery.data.hasTeacher &&
+    !setupMutation.isPending &&
+    !setupMutation.isSuccess
+  ) {
     return (
       <Navigate to={loginPathWithReturnTo("/t/login", returnTo)} replace />
     );
@@ -66,7 +59,6 @@ export function SetupPage() {
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    // 与服务端同一份契约规则：登录名（D2 字符集与长度）+ 密码（≥8 字符）
     const parsedName = teacherLoginNameSchema.safeParse(loginName);
     if (!parsedName.success) {
       setFormError(parsedName.error.issues[0]?.message ?? "登录名格式不正确");
@@ -99,7 +91,6 @@ export function SetupPage() {
       : setupMutation.error instanceof Error
         ? setupMutation.error.message
         : null;
-  // 表单本地校验错误优先展示；否则展示服务端错误（如已被其他设备设置）
   const shownError = formError ?? serverError;
 
   return (
@@ -107,8 +98,8 @@ export function SetupPage() {
       <AuthCardShell
         icon={LockKeyhole}
         title="初始化教师账号"
-        subtitle="首次使用，请设置教师账号的登录名与密码"
-        footer="密码以 scrypt 哈希存放在本机数据库，请妥善保管；忘记密码需按文档重置。"
+        subtitle="首次启动，请创建首位教师暨系统管理员账号"
+        footer="密码加密保存在本机数据库中，请妥善保管；如遗忘可通过本地运维面板重置。"
       >
         <form
           noValidate
@@ -129,10 +120,10 @@ export function SetupPage() {
               aria-invalid={shownError != null}
               onChange={(e) => setLoginName(e.target.value)}
               disabled={setupMutation.isPending}
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
             />
-            <p className="text-xs text-muted-foreground">
-              2–32
-              个字符，可用中文、字母、数字、下划线或连字符；创建后即首位管理员。
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              2–32 个字符，可用中文、字母、数字、下划线或连字符；创建后自动获得系统管理员权限。
             </p>
           </div>
 
@@ -150,6 +141,7 @@ export function SetupPage() {
               aria-invalid={shownError != null}
               onChange={(e) => setPassword(e.target.value)}
               disabled={setupMutation.isPending}
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
             />
           </div>
 
@@ -167,27 +159,28 @@ export function SetupPage() {
               aria-invalid={shownError != null}
               onChange={(e) => setConfirmPassword(e.target.value)}
               disabled={setupMutation.isPending}
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
             />
           </div>
 
           {shownError != null ? (
             <p
               role="alert"
-              className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive"
+              className="flex items-start gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2.5 text-sm text-[var(--status-danger-fg)]"
             >
               <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
-              {shownError}
+              <span>{shownError}</span>
             </p>
           ) : null}
 
           <Button
             type="submit"
-            className="min-h-11 w-full"
+            className="mt-1 h-11 w-full text-sm font-semibold"
             disabled={setupMutation.isPending}
           >
             {setupMutation.isPending ? (
               <>
-                <Loader2 aria-hidden className="animate-spin" />
+                <Loader2 aria-hidden className="size-4 animate-spin" />
                 正在创建…
               </>
             ) : (
@@ -201,7 +194,7 @@ export function SetupPage() {
               教师已设置，可
               <Link
                 to={loginPathWithReturnTo("/t/login", returnTo)}
-                className="mx-1 text-primary underline-offset-4 hover:underline"
+                className="mx-1 font-medium text-primary underline-offset-4 hover:underline"
               >
                 直接登录
               </Link>
@@ -213,7 +206,6 @@ export function SetupPage() {
   );
 }
 
-/** 认证页通用的全屏加载态 */
 export { AuthScreenError, AuthScreenLoading } from "@/features/auth/AuthScreen";
 
 export default SetupPage;

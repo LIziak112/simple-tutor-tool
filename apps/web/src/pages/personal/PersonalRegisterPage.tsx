@@ -107,7 +107,7 @@ export function PersonalRegisterPage() {
       <AuthCardShell
         icon={UserRoundPlus}
         title="注册个人学习账号"
-        subtitle="自己导入资料、自己练习、自己看学情；需要管理员提供的邀请码"
+        subtitle="自己导入资料、自己练习与复盘；请填写管理员提供的注册邀请码"
         footer={
           <span>
             已有账号？
@@ -142,6 +142,7 @@ export function PersonalRegisterPage() {
               aria-invalid={shownError != null}
               onChange={(e) => setLoginName(e.target.value)}
               disabled={disabled}
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
             />
           </div>
 
@@ -162,6 +163,7 @@ export function PersonalRegisterPage() {
               aria-invalid={shownError != null}
               onChange={(e) => setPassword(e.target.value)}
               disabled={disabled}
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
             />
           </div>
 
@@ -182,6 +184,7 @@ export function PersonalRegisterPage() {
               aria-invalid={shownError != null}
               onChange={(e) => setInviteCode(e.target.value)}
               disabled={disabled}
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
             />
           </div>
 
@@ -205,23 +208,28 @@ export function PersonalRegisterPage() {
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
               disabled={disabled}
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
             />
           </div>
 
           {shownError != null ? (
             <p
               role="alert"
-              className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive"
+              className="flex items-start gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2.5 text-sm text-[var(--status-danger-fg)]"
             >
               <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
-              {shownError}
+              <span>{shownError}</span>
             </p>
           ) : null}
 
-          <Button type="submit" className="min-h-11 w-full" disabled={disabled}>
+          <Button
+            type="submit"
+            className="mt-1 h-11 w-full text-sm font-semibold"
+            disabled={disabled}
+          >
             {disabled ? (
               <>
-                <Loader2 aria-hidden className="animate-spin" />
+                <Loader2 aria-hidden className="size-4 animate-spin" />
                 正在注册…
               </>
             ) : (
@@ -243,9 +251,13 @@ function PersonalRegistrationClosed() {
         icon={TriangleAlert}
         iconTone="warning"
         title="个人学习注册未开放"
-        subtitle="本站尚未开放个人学习账号注册。管理员在管理端配置邀请码后，这里即可凭邀请码注册。"
+        subtitle="本站尚未开放个人学习账号注册。管理员在管理端配置邀请码后，即可凭邀请码在此注册。"
       >
-        <Button variant="outline" className="min-h-11 w-full" asChild>
+        <Button
+          variant="outline"
+          className="h-11 w-full text-sm font-medium"
+          asChild
+        >
           <Link to={loginPathWithReturnTo("/p/login", returnTo)}>返回登录</Link>
         </Button>
       </AuthCardShell>

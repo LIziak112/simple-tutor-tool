@@ -4,6 +4,7 @@ import type {
   StudentMeData,
   TeacherInfo,
 } from "@tutor/contract";
+import { cn } from "cn";
 import type { ComponentProps } from "react";
 import { useNavigate } from "react-router";
 import {
@@ -26,6 +27,7 @@ export function PersonalViewButton({
   from,
   to,
   beforeAction,
+  className,
   ...props
 }: Props) {
   const routes = usePortalRoutes();
@@ -71,9 +73,16 @@ export function PersonalViewButton({
         disabled={check.isPending}
         aria-busy={check.isPending}
         onClick={() => (beforeAction ? beforeAction(switchView) : switchView())}
+        className={cn(
+          "transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60",
+          className,
+        )}
       />
       {check.isError && (
-        <span role="alert" className="text-sm text-destructive">
+        <span
+          role="alert"
+          className="inline-flex items-center rounded-md border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2 py-0.5 text-xs font-medium text-[var(--status-danger-fg)]"
+        >
           {check.error.message}
         </span>
       )}

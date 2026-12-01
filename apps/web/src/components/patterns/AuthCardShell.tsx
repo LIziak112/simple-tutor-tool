@@ -32,17 +32,17 @@ export function AuthCardShell({
         <span
           aria-hidden
           className={cn(
-            "mb-3.5 flex size-11 items-center justify-center rounded-xl",
+            "mb-3.5 flex size-11 items-center justify-center rounded-xl shadow-2xs",
             iconTone === "danger"
-              ? "bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]"
+              ? "border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]"
               : iconTone === "warning"
-                ? "bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]"
+                ? "border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]"
                 : "bg-primary text-primary-foreground",
           )}
         >
           <Icon className="size-5" />
         </span>
-        <h1 className="text-xl font-semibold tracking-[-0.005em] text-foreground [text-wrap:balance]">
+        <h1 className="text-xl font-semibold tracking-[-0.01em] text-foreground [text-wrap:balance]">
           {title}
         </h1>
         {subtitle !== undefined ? (
@@ -55,7 +55,7 @@ export function AuthCardShell({
       {children !== undefined ? <div className="mt-6">{children}</div> : null}
 
       {footer !== undefined ? (
-        <div className="mt-6 border-t border-border pt-4 text-center text-xs text-muted-foreground">
+        <div className="mt-6 border-t border-[var(--border-hairline)] pt-4 text-center text-xs leading-relaxed text-muted-foreground">
           {footer}
         </div>
       ) : null}

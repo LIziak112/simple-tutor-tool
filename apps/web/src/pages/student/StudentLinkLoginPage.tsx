@@ -1,4 +1,4 @@
-import { Link2Off } from "lucide-react";
+import { ArrowRight, Link2Off } from "lucide-react";
 import { Link, Navigate, useParams } from "react-router";
 import { AuthCardShell } from "@/components/patterns/AuthCardShell";
 import { Button } from "@/components/ui/button";
@@ -35,8 +35,11 @@ export default function StudentLinkLoginPage() {
             title="链接已失效"
             subtitle="这条专属链接不存在或已被重置。请联系老师重新发送链接，或改用登录名和密码登录。"
           >
-            <Button asChild className="min-h-11 w-full">
-              <Link to="/s/login">去密码登录</Link>
+            <Button asChild className="h-11 w-full text-sm font-semibold">
+              <Link to="/s/login">
+                去密码登录
+                <ArrowRight aria-hidden className="size-4" />
+              </Link>
             </Button>
           </AuthCardShell>
         </LoginShell>
