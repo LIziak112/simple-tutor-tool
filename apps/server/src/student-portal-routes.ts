@@ -28,6 +28,8 @@ import {
   aiTaskPublicSchema,
   aiTaskUpdatePendingRequestSchema,
   inkProfileUpdateSchema,
+  learningContextRequestSchema,
+  learningContextSchema,
   inkProfileWriteSchema,
   studentAssignmentListDataSchema,
   studentLectureDetailQuerySchema,
@@ -1830,6 +1832,107 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const nowIso = clock.nowIso();
     setKvPref(getDb(), auth.namespaceId, auth.principalId, 'student_ai_quick_buttons', buttons, nowIso);
     return c.json({ ok: true, data: { buttons, updatedAt: nowIso } });
+  });
+
+  app.post('/api/student/learning-context/resolve', async (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const parsed = learningContextRequestSchema.safeParse(body.data);
+    if (!parsed.success) {
+      return c.json({ ok: false, error: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message ?? '学习上下文参数无效。' }, 400);
+    }
+    const db = getDb();
+    const req = parsed.data;
+    if (req.kind === 'lecture') {
+      const lec = db
+        .prepare('SELECT id, title FROM host_library_lectures WHERE id = ? AND namespace_id = ? AND deleted_at IS NULL LIMIT 1')
+        .get(req.lectureId, auth.namespaceId) as { id: string; title: string } | undefined;
+      if (!lec) {
+        return c.json({ ok: false, error: 'NOT_FOUND', message: '讲义不存在或无权访问。' }, 404);
+      }
+      const courseRow = req.courseId
+        ? (db
+            .prepare(
+              `SELECT c.course_id, c.title FROM host_courses c
+               JOIN host_course_members m ON m.course_id = c.course_id AND m.namespace_id = c.namespace_id
+               WHERE c.course_id = ? AND c.namespace_id = ? AND m.student_id = ? LIMIT 1`
+            )
+            .get(req.courseId, auth.namespaceId, auth.principalId) as { course_id: string; title: string } | undefined)
+        : (db
+            .prepare(
+              `SELECT c.course_id, c.title FROM host_course_items ci
+               JOIN host_courses c ON c.course_id = ci.course_id AND c.namespace_id = ci.namespace_id
+               JOIN host_course_members m ON m.course_id = c.course_id AND m.namespace_id = c.namespace_id
+               WHERE ci.ref_id = ? AND ci.item_type = 'lecture' AND ci.visible = 1 AND ci.namespace_id = ? AND m.student_id = ?
+               ORDER BY ci.sort_order ASC LIMIT 1`
+            )
+            .get(req.lectureId, auth.namespaceId, auth.principalId) as { course_id: string; title: string } | undefined);
+      const resolved = learningContextSchema.parse({
+        schemaVersion: 1,
+        content: {
+          courseId: courseRow?.course_id ?? null,
+          unitId: null,
+          lectureId: lec.id,
+          sectionId: req.sectionId ?? null,
+          questionId: null,
+          titles: {
+            course: courseRow?.title ?? null,
+            unit: null,
+            lecture: lec.title,
+          },
+        },
+        session: null,
+        view: {
+          surface: 'lecture',
+          layout: null,
+          viewId: `lecture:${lec.id}`,
+        },
+        deviceId: null,
+      });
+      return c.json({ ok: true, data: resolved });
+    }
+    const row = db
+      .prepare(
+        `SELECT hla.run_id, hla.course_id, hla.unit_id, c.title AS course_title, u.title AS unit_title
+         FROM host_learning_attempts hla
+         LEFT JOIN host_courses c ON c.course_id = hla.course_id AND c.namespace_id = hla.namespace_id
+         LEFT JOIN host_library_units u ON u.id = hla.unit_id AND u.namespace_id = hla.namespace_id
+         WHERE hla.run_id = ? AND hla.namespace_id = ? AND hla.student_id = ? LIMIT 1`
+      )
+      .get(req.attemptId, auth.namespaceId, auth.principalId) as
+      | { run_id: string; course_id: string | null; unit_id: string | null; course_title: string | null; unit_title: string | null }
+      | undefined;
+    const resolved = learningContextSchema.parse({
+      schemaVersion: 1,
+      content: {
+        courseId: row?.course_id ?? null,
+        unitId: row?.unit_id ?? null,
+        lectureId: null,
+        sectionId: null,
+        questionId: req.questionId,
+        titles: {
+          course: row?.course_title ?? null,
+          unit: row?.unit_title ?? null,
+          lecture: null,
+        },
+      },
+      session: {
+        attemptId: req.attemptId,
+        questionRevisionId: req.expectedQuestionRevisionId ?? `rev:${req.questionId}`,
+        questionNo: 1,
+        questionCount: 1,
+        settlementSeq: null,
+      },
+      view: {
+        surface: req.surface,
+        layout: null,
+        viewId: `${req.surface}:${req.attemptId}`,
+      },
+      deviceId: null,
+    });
+    return c.json({ ok: true, data: resolved });
   });
 
   app.post('/api/student/events/deliver', (c) => {

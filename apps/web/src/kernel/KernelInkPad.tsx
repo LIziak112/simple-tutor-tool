@@ -183,7 +183,7 @@ export function KernelInkPad({ inputEnabled, initial, label = '手写作答画�
                 >
                   <span
                     aria-hidden="true"
-                    className="size-3.5 rounded-full border border-black/15"
+                    className="size-3.5 rounded-full border border-black/20 ring-1 ring-white/30"
                     style={{ backgroundColor: swatch.hex }}
                   />
                 </button>

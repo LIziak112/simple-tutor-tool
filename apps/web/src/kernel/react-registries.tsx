@@ -7,27 +7,40 @@
  * - `AnnotationLayer` (`./KernelAnnotationPanel` (`annotation.db`)) -> ToolMountRegistry (`ownclass.annotation`, exclusiveGroup='pointer-capture')
  * - Scalar Input (`choice` / `multi` / `judge` / `fill` / `final`) -> ToolMountRegistry (`ownclass.scalar`)
  */
-import type { ReactNode } from 'react';
-import { Highlighter, PenLine, Sparkles } from 'lucide-react';
-import { BlockRendererRegistry, ToolMountRegistry } from '@ownclass/web-sdk';
 import type { RunId } from '@learning-kernel/core';
-import type { OwnClassKernelClient } from '@ownclass/web-sdk';
-import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
-import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
-import { KernelInkPad, type KernelInkDoc } from './KernelInkPad.js';
+import {
+  BlockRendererRegistry,
+  type OwnClassKernelClient,
+  ToolMountRegistry,
+} from '@ownclass/web-sdk';
+import { Highlighter, PenLine, Sparkles } from 'lucide-react';
+import type { ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
+import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
+import { KernelInkPad, type KernelInkDoc } from './KernelInkPad.js';
 import { toSafePublicProps } from './ownclass-registries.js';
 
 export interface KernelToolExtra {
   readonly runId: RunId;
   readonly client?: OwnClassKernelClient;
+  readonly workspaceReadOnly?: boolean | undefined;
   readonly nodeId?: string;
   readonly scalarValue?: unknown;
   readonly onScalarChange?: (val: unknown) => void;
   readonly onInkChange?: (doc: KernelInkDoc) => void;
   readonly initialInkDoc?: KernelInkDoc | undefined;
-  readonly companionDraft?: { readonly text: string; readonly seq: number } | undefined;
+  readonly companionDraft?:
+    | { readonly text: string; readonly seq: number }
+    | undefined;
 }
+
+const TOOL_TRIGGER_BASE =
+  'inline-flex min-h-8 max-md:min-h-11 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors';
+const TOOL_TRIGGER_IDLE =
+  'border-[var(--border-control)] bg-card text-foreground hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]';
+const TOOL_TRIGGER_ACTIVE =
+  'border-primary bg-[var(--surface-selected)] text-primary shadow-2xs';
 
 /** Real React BlockRendererRegistry backed by OwnClass's `RichMarkdown` pipeline. */
 export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
@@ -39,11 +52,18 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
     supportsAnnotations: true,
     render: (ctx) => {
       const props = toSafePublicProps(ctx.item.publicPayload);
-      const title = typeof props['title'] === 'string' ? props['title'] : undefined;
-      const contentMd = typeof props['contentMd'] === 'string' ? props['contentMd'] : '';
+      const title =
+        typeof props['title'] === 'string' ? props['title'] : undefined;
+      const contentMd =
+        typeof props['contentMd'] === 'string' ? props['contentMd'] : '';
       return (
-        <section className="rounded-lg border bg-muted/20 p-4" data-block-kind={ctx.item.kind}>
-          {title ? <h3 className="mb-2 text-sm font-semibold">{title}</h3> : null}
+        <section
+          className="space-y-2.5 text-[15px] leading-[1.75] text-foreground"
+          data-block-kind={ctx.item.kind}
+        >
+          {title ? (
+            <h3 className="text-sm font-semibold text-foreground">{title}</h3>
+          ) : null}
           <RichMarkdown source={contentMd} />
         </section>
       );
@@ -56,11 +76,15 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
     supportsAnnotations: true,
     render: (ctx) => {
       const props = toSafePublicProps(ctx.item.publicPayload);
-      const title = typeof props['title'] === 'string' ? props['title'] : undefined;
-      const markdown = typeof props['markdown'] === 'string' ? props['markdown'] : '';
+      const title =
+        typeof props['title'] === 'string' ? props['title'] : undefined;
+      const markdown =
+        typeof props['markdown'] === 'string' ? props['markdown'] : '';
       return (
-        <article className="space-y-2" data-block-kind={ctx.item.kind}>
-          {title ? <h2 className="text-lg font-bold">{title}</h2> : null}
+        <article className="space-y-2.5" data-block-kind={ctx.item.kind}>
+          {title ? (
+            <h2 className="text-base font-semibold text-foreground">{title}</h2>
+          ) : null}
           <RichMarkdown source={markdown} />
         </article>
       );
@@ -73,11 +97,18 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
     supportsAnnotations: false,
     render: (ctx) => {
       const props = toSafePublicProps(ctx.item.publicPayload);
-      const title = typeof props['title'] === 'string' ? props['title'] : undefined;
-      const introMd = typeof props['introMd'] === 'string' ? props['introMd'] : '';
+      const title =
+        typeof props['title'] === 'string' ? props['title'] : undefined;
+      const introMd =
+        typeof props['introMd'] === 'string' ? props['introMd'] : '';
       return (
-        <div className="rounded-md border-l-2 border-primary/50 pl-3" data-block-kind={ctx.item.kind}>
-          {title ? <div className="text-sm font-medium">{title}</div> : null}
+        <div
+          className="rounded-md border-l-2 border-primary/50 pl-3"
+          data-block-kind={ctx.item.kind}
+        >
+          {title ? (
+            <div className="text-sm font-medium text-foreground">{title}</div>
+          ) : null}
           {introMd ? <RichMarkdown source={introMd} /> : null}
         </div>
       );
@@ -90,8 +121,11 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
     supportsAnnotations: true,
     render: (ctx) => {
       const props = toSafePublicProps(ctx.item.publicPayload);
-      const stemMd = typeof props['stemMd'] === 'string' ? props['stemMd'] : '';
-      const options = Array.isArray(props['options']) ? (props['options'] as string[]) : undefined;
+      const stemMd =
+        typeof props['stemMd'] === 'string' ? props['stemMd'] : '';
+      const options = Array.isArray(props['options'])
+        ? (props['options'] as string[])
+        : undefined;
       return (
         <div className="space-y-2" data-block-kind={ctx.item.kind}>
           <RichMarkdown source={stemMd} />
@@ -99,7 +133,9 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
             <ul className="space-y-1 pl-4 text-sm">
               {options.map((opt, idx) => (
                 <li key={idx} className="flex gap-2">
-                  <span className="font-mono font-semibold">{String.fromCharCode(65 + idx)}.</span>
+                  <span className="font-mono font-semibold">
+                    {String.fromCharCode(65 + idx)}.
+                  </span>
                   <RichMarkdown source={opt} />
                 </li>
               ))}
@@ -111,8 +147,11 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
   });
 
   reg.setFallback((ctx) => (
-    <div className="rounded border border-dashed p-3 text-xs text-muted-foreground" data-block-kind={ctx.item.kind}>
-      未注册文档块类型：{ctx.item.kind}
+    <div
+      className="rounded-lg border border-dashed border-[var(--border-hairline)] p-3 text-xs text-muted-foreground"
+      data-block-kind={ctx.item.kind}
+    >
+      暂不支持的内容块：{ctx.item.kind}
     </div>
   ));
 
@@ -125,7 +164,10 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
  * - Lazy surface mounting (`activationMode: 'toggle'`)
  * - Shared `exclusiveGroup: 'pointer-capture'` so InkPad & AnnotationLayer never fight over touch/pen events
  */
-export function createReactToolMountRegistry(): ToolMountRegistry<ReactNode, KernelToolExtra> {
+export function createReactToolMountRegistry(): ToolMountRegistry<
+  ReactNode,
+  KernelToolExtra
+> {
   const reg = new ToolMountRegistry<ReactNode, KernelToolExtra>();
 
   // 1. Hand-writing InkPad tool (supports page-header OR block-header trigger, renders in slot-inline)
@@ -146,20 +188,20 @@ export function createReactToolMountRegistry(): ToolMountRegistry<ReactNode, Ker
         type="button"
         onClick={ctx.toggle}
         aria-pressed={ctx.isActive}
-        className={`inline-flex min-h-[44px] items-center gap-1 rounded-md border px-2.5 text-xs font-medium ${
-          ctx.isActive ? 'border-primary bg-primary text-primary-foreground' : 'bg-background hover:bg-muted'
+        className={`${TOOL_TRIGGER_BASE} ${
+          ctx.isActive ? TOOL_TRIGGER_ACTIVE : TOOL_TRIGGER_IDLE
         }`}
       >
-        <PenLine className="h-3.5 w-3.5" />
+        <PenLine aria-hidden className="size-3.5" />
         <span>{ctx.isActive ? '收起手写' : '手写作答'}</span>
       </button>
     ),
     renderSurface: (ctx) => (
-      <div className="mt-2 rounded-lg border p-2">
+      <div className="mt-2">
         <KernelInkPad
           inputEnabled={!ctx.readOnly && ctx.isActive}
           initial={ctx.extra?.initialInkDoc}
-          label={`${ctx.nodeId ?? '本题'}手写作答区`}
+          label="手写演算区"
           onDocChange={(doc) => ctx.extra?.onInkChange?.(doc)}
         />
       </div>
@@ -183,11 +225,11 @@ export function createReactToolMountRegistry(): ToolMountRegistry<ReactNode, Ker
         type="button"
         onClick={ctx.toggle}
         aria-pressed={ctx.isActive}
-        className={`inline-flex min-h-[44px] items-center gap-1 rounded-md border px-2.5 text-xs font-medium ${
-          ctx.isActive ? 'border-amber-500 bg-amber-500 text-white' : 'bg-background hover:bg-muted'
+        className={`${TOOL_TRIGGER_BASE} ${
+          ctx.isActive ? TOOL_TRIGGER_ACTIVE : TOOL_TRIGGER_IDLE
         }`}
       >
-        <Highlighter className="h-3.5 w-3.5" />
+        <Highlighter aria-hidden className="size-3.5" />
         <span>{ctx.isActive ? '完成圈画' : '圈画题干'}</span>
       </button>
     ),
@@ -210,7 +252,7 @@ export function createReactToolMountRegistry(): ToolMountRegistry<ReactNode, Ker
     iconKey: 'sparkles',
     allowedMounts: ['block-header', 'page-header'],
     defaultMount: 'block-header',
-    surfaceMount: 'block-overlay',
+    surfaceMount: 'floating-panel',
     activationMode: 'toggle',
     defaultOrder: 30,
     isAvailable: () => true,
@@ -219,11 +261,11 @@ export function createReactToolMountRegistry(): ToolMountRegistry<ReactNode, Ker
         type="button"
         onClick={ctx.toggle}
         aria-pressed={ctx.isActive}
-        className={`inline-flex min-h-[44px] items-center gap-1 rounded-md border px-2.5 text-xs font-medium ${
-          ctx.isActive ? 'border-indigo-500 bg-indigo-500 text-white' : 'bg-background hover:bg-muted'
+        className={`${TOOL_TRIGGER_BASE} ${
+          ctx.isActive ? TOOL_TRIGGER_ACTIVE : TOOL_TRIGGER_IDLE
         }`}
       >
-        <Sparkles className="h-3.5 w-3.5" />
+        <Sparkles aria-hidden className="size-3.5" />
         <span>{ctx.isActive ? '收起伴学' : 'AI 伴学'}</span>
       </button>
     ),
@@ -232,7 +274,7 @@ export function createReactToolMountRegistry(): ToolMountRegistry<ReactNode, Ker
         <KernelAiCompanionPanel
           client={ctx.extra.client}
           transcriptId={`run_${ctx.extra.runId}_${ctx.nodeId ?? 'global'}`}
-          readOnly={ctx.readOnly}
+          readOnly={Boolean(ctx.extra.workspaceReadOnly)}
           externalDraft={ctx.extra.companionDraft}
           onClose={ctx.deactivate}
         />

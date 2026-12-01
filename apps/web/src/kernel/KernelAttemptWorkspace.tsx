@@ -25,6 +25,7 @@ import {
   type ToolPlacementOverride,
 } from '@ownclass/web-sdk';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import {
   type QuestionPillItem,
@@ -98,6 +99,9 @@ const OPTION_CARD_TYPES = new Set([
 ]);
 
 const FEEDBACK_ASSET_LABELS: Readonly<Record<string, string>> = {
+  answer: '参考答案',
+  answers: '参考答案',
+  correctAnswer: '参考答案',
   referenceAnswer: '参考答案',
   solution: '参考解析',
   explanation: '思路解析',
@@ -171,6 +175,45 @@ function buildToolPlacement(
   return out;
 }
 
+function unwrapLegacyAnswerValue(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'boolean') return String(raw);
+  if (typeof raw === 'number') return String(raw);
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj['finalAnswer'] === 'string') return obj['finalAnswer'];
+    if (typeof obj['content'] === 'string') return obj['content'];
+    if (typeof obj['text'] === 'string') return obj['text'];
+    if (typeof obj['value'] === 'string' || typeof obj['value'] === 'boolean' || typeof obj['value'] === 'number') {
+      return String(obj['value']);
+    }
+    const arr = Array.isArray(obj['values']) ? obj['values'] : Array.isArray(obj['blanks']) ? obj['blanks'] : null;
+    if (arr) return arr.map((item) => String(item ?? '')).join('，');
+    return JSON.stringify(raw);
+  }
+  const str = String(raw);
+  const trimmed = str.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        return unwrapLegacyAnswerValue(parsed);
+      }
+    } catch {
+      return str;
+    }
+  }
+  return str;
+}
+
+function formatFeedbackAssetMarkdown(raw: unknown): string {
+  const unwrapped = typeof raw === 'boolean' ? String(raw) : unwrapLegacyAnswerValue(raw);
+  const norm = unwrapped.trim().toLowerCase();
+  if (norm === 'true') return '正确';
+  if (norm === 'false') return '错误';
+  return unwrapped;
+}
+
 function extractScalarDraftsFromView(view: ProjectedView): Record<string, string> {
   const seeded: Record<string, string> = {};
   if (!view.nodes) return seeded;
@@ -185,7 +228,7 @@ function extractScalarDraftsFromView(view: ProjectedView): Record<string, string
         const payload =
           entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
         if (payload?.kind === 'scalar' && payload.value !== undefined && payload.value !== null) {
-          seeded[key] = String(payload.value);
+          seeded[key] = unwrapLegacyAnswerValue(payload.value);
         }
       }
     }
@@ -543,6 +586,7 @@ export function KernelAttemptWorkspace({
   const pageHeaderExtra: KernelToolExtra = {
     runId,
     client,
+    workspaceReadOnly: readOnly,
     ...(focusedSpec ? { nodeId: focusedSpec.nodeId } : {}),
     ...(focusedInkKey && inkDrafts[focusedInkKey]
       ? { initialInkDoc: inkDrafts[focusedInkKey] }
@@ -701,252 +745,363 @@ export function KernelAttemptWorkspace({
           </div>
         ) : null}
 
-        {spec.nodes.map((nodeSpec, idx) => {
-          const nodeView = view.nodes?.[nodeSpec.nodeId];
-          if (!nodeView) return null;
-          const primarySlot = nodeSpec.slots[0];
-          if (!primarySlot) return null;
-          const primaryItem = primarySlot.itemRef
-            ? publicItems.get(`${primarySlot.itemRef.itemId}@${primarySlot.itemRef.version}`)
-            : undefined;
-          const meta = parseQuestionSlotMeta(primaryItem);
-          const inkSlot =
-            nodeSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? primarySlot;
-          const inkDraftKey = `${nodeSpec.nodeId}:${inkSlot.slotId}`;
-          const slotDriverIds = nodeSpec.slots
-            .map((s) => s.artifactDriverId)
-            .filter((d): d is string => typeof d === 'string');
-          const canSubmit = !readOnly && nodeView.allowedCommands.includes('submit_delivery');
-          const canAmend = !readOnly && nodeView.allowedCommands.includes('amend_delivery');
-          const canWrite = canSubmit || canAmend;
-          const canHint = !readOnly && nodeView.allowedCommands.includes('request_hint');
-          const isFocused = focusedSpec?.nodeId === nodeSpec.nodeId;
-          const outcomeBadge = formatOutcomeBadge(nodeView.feedback?.verdictFields?.outcome);
-          const typeLabel =
-            KERNEL_QUESTION_TYPE_LABELS[meta.questionType] ?? meta.questionType ?? '题目';
-
-          const toolCtx = {
-            scopeKey: nodeSpec.nodeId,
-            nodeId: nodeSpec.nodeId,
-            slotDriverIds,
-            readOnly: !canWrite,
-            role: 'student' as const,
+        {(() => {
+          type IndexedNode = {
+            readonly nodeSpec: PublicRunSpec['nodes'][number];
+            readonly idx: number;
           };
-          const toolExtra: KernelToolExtra = {
-            runId,
-            client,
-            nodeId: nodeSpec.nodeId,
-            initialInkDoc: inkDrafts[inkDraftKey],
-            companionDraft: companionDrafts[nodeSpec.nodeId],
-            onInkChange: (doc) => setInkDrafts((prev) => ({ ...prev, [inkDraftKey]: doc })),
+          type NodeSegment = {
+            readonly materialKey: string;
+            readonly materialRefs: PublicRunSpec['nodes'][number]['materialRefs'];
+            readonly items: IndexedNode[];
           };
+          const segments: NodeSegment[] = [];
+          spec.nodes.forEach((nodeSpec, idx) => {
+            const materialKey = nodeSpec.materialRefs
+              .map((r) => `${r.itemId}@${r.version}`)
+              .join('|');
+            const prev = segments.at(-1);
+            if (materialKey.length > 0 && prev && prev.materialKey === materialKey) {
+              prev.items.push({ nodeSpec, idx });
+            } else {
+              segments.push({
+                materialKey,
+                materialRefs: nodeSpec.materialRefs,
+                items: [{ nodeSpec, idx }],
+              });
+            }
+          });
 
-          const hasOptionCards =
-            OPTION_CARD_TYPES.has(meta.questionType) && meta.options.length > 0;
-          const stemItem =
-            primaryItem &&
-            hasOptionCards &&
-            typeof primaryItem.publicPayload === 'object' &&
-            primaryItem.publicPayload !== null &&
-            !Array.isArray(primaryItem.publicPayload)
-              ? {
-                  ...primaryItem,
-                  publicPayload: {
-                    ...(primaryItem.publicPayload as Record<string, unknown>),
-                    options: undefined,
-                  },
-                }
-              : primaryItem;
+          const renderQuestionNode = ({ nodeSpec, idx }: IndexedNode, inMaterialSplit: boolean) => {
+            const nodeView = view.nodes?.[nodeSpec.nodeId];
+            if (!nodeView) return null;
+            const primarySlot = nodeSpec.slots[0];
+            if (!primarySlot) return null;
+            const primaryItem = primarySlot.itemRef
+              ? publicItems.get(`${primarySlot.itemRef.itemId}@${primarySlot.itemRef.version}`)
+              : undefined;
+            const meta = parseQuestionSlotMeta(primaryItem);
+            const inkSlot =
+              nodeSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? primarySlot;
+            const inkDraftKey = `${nodeSpec.nodeId}:${inkSlot.slotId}`;
+            const slotDriverIds = nodeSpec.slots
+              .map((s) => s.artifactDriverId)
+              .filter((d): d is string => typeof d === 'string');
+            const canSubmit = !readOnly && nodeView.allowedCommands.includes('submit_delivery');
+            const canAmend = !readOnly && nodeView.allowedCommands.includes('amend_delivery');
+            const canWrite = canSubmit || canAmend;
+            const canHint = !readOnly && nodeView.allowedCommands.includes('request_hint');
+            const isFocused = focusedSpec?.nodeId === nodeSpec.nodeId;
+            const outcomeBadge = formatOutcomeBadge(nodeView.feedback?.verdictFields?.outcome);
+            const typeLabel =
+              KERNEL_QUESTION_TYPE_LABELS[meta.questionType] ?? meta.questionType ?? '题目';
 
-          const hasMaterial = nodeSpec.materialRefs.length > 0;
+            const toolCtx = {
+              scopeKey: nodeSpec.nodeId,
+              nodeId: nodeSpec.nodeId,
+              slotDriverIds,
+              readOnly: !canWrite,
+              role: 'student' as const,
+            };
+            const toolExtra: KernelToolExtra = {
+              runId,
+              client,
+              workspaceReadOnly: readOnly,
+              nodeId: nodeSpec.nodeId,
+              initialInkDoc: inkDrafts[inkDraftKey],
+              companionDraft: companionDrafts[nodeSpec.nodeId],
+              onInkChange: (doc) => setInkDrafts((prev) => ({ ...prev, [inkDraftKey]: doc })),
+            };
 
-          const questionCard = (
-            <div
-              className={`space-y-5 rounded-xl border bg-card p-5 text-card-foreground shadow-[var(--card-shadow)] transition-colors sm:p-6 ${
-                isFocused
-                  ? 'border-[var(--border-strong)]'
-                  : 'border-[var(--border-hairline)]'
-              }`}
-            >
-              {/* Question Card Header */}
-              <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-hairline)] pb-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex items-center rounded-md bg-[var(--surface-subtle)] px-2.5 py-1 text-xs font-semibold text-foreground tabular-nums">
-                    第 {idx + 1} 题 · {typeLabel}
-                  </span>
-                  {meta.difficulty !== undefined ? (
-                    <span className="rounded-md bg-[var(--surface-subtle)]/70 px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
-                      难度 {meta.difficulty}
+            const hasOptionCards =
+              OPTION_CARD_TYPES.has(meta.questionType) && meta.options.length > 0;
+            const stemItem =
+              primaryItem &&
+              hasOptionCards &&
+              typeof primaryItem.publicPayload === 'object' &&
+              primaryItem.publicPayload !== null &&
+              !Array.isArray(primaryItem.publicPayload)
+                ? {
+                    ...primaryItem,
+                    publicPayload: {
+                      ...(primaryItem.publicPayload as Record<string, unknown>),
+                      options: undefined,
+                    },
+                  }
+                : primaryItem;
+
+            const cardElement = (
+              <div
+                className={`min-w-0 flex-1 space-y-5 rounded-xl border bg-card p-5 text-card-foreground shadow-[var(--card-shadow)] transition-colors sm:p-6 ${
+                  inMaterialSplit ? 'w-full' : 'w-full max-w-[880px]'
+                } ${
+                  isFocused
+                    ? 'border-[var(--border-strong)]'
+                    : 'border-[var(--border-hairline)]'
+                }`}
+              >
+                {/* Question Card Header */}
+                <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-hairline)] pb-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center rounded-md bg-[var(--surface-subtle)] px-2.5 py-1 text-xs font-semibold text-foreground tabular-nums">
+                      第 {idx + 1} 题 · {typeLabel}
                     </span>
-                  ) : null}
-                  {meta.knowledge.slice(0, 3).map((tag) => (
-                    <span
-                      key={tag}
-                      className="rounded-md border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] text-muted-foreground"
-                    >
-                      #{tag}
-                    </span>
-                  ))}
-                  {outcomeBadge ? (
-                    <span
-                      className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${outcomeBadge.tone}`}
-                    >
-                      {outcomeBadge.label}
-                    </span>
-                  ) : null}
+                    {meta.difficulty !== undefined ? (
+                      <span className="rounded-md bg-[var(--surface-subtle)]/70 px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
+                        难度 {meta.difficulty}
+                      </span>
+                    ) : null}
+                    {meta.knowledge.slice(0, 3).map((tag) => (
+                      <span
+                        key={tag}
+                        className="rounded-md border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] text-muted-foreground"
+                      >
+                        #{tag}
+                      </span>
+                    ))}
+                    {outcomeBadge ? (
+                      <span
+                        className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${outcomeBadge.tone}`}
+                      >
+                        {outcomeBadge.label}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <ToolMountHost<KernelToolExtra>
+                    mount="block-header"
+                    registry={SHARED_TOOL_REGISTRY}
+                    controller={toolController}
+                    placement={effectivePlacement}
+                    context={toolCtx}
+                    extra={toolExtra}
+                  />
                 </div>
 
-                <ToolMountHost<KernelToolExtra>
-                  mount="block-header"
-                  registry={SHARED_TOOL_REGISTRY}
-                  controller={toolController}
-                  placement={effectivePlacement}
-                  context={toolCtx}
-                  extra={toolExtra}
-                />
-              </div>
-
-              {/* Primary Question Stem */}
-              {stemItem ? (
-                <BlockHost
-                  itemId={stemItem.itemId}
-                  itemVersion={stemItem.version}
-                  className="relative text-[15px] leading-[1.7] text-foreground"
-                >
-                  {SHARED_BLOCK_REGISTRY.render({
-                    item: stemItem,
-                    mode: readOnly ? 'readonly' : 'interactive',
-                  })}
-                </BlockHost>
-              ) : null}
-
-              {/* Floating / Overlay Tool Surface (e.g., Annotation Panel) */}
-              <ToolSurfaceHost<KernelToolExtra>
-                mount="block-overlay"
-                registry={SHARED_TOOL_REGISTRY}
-                controller={toolController}
-                placement={effectivePlacement}
-                context={toolCtx}
-                extra={toolExtra}
-              />
-
-              {/* Pluggable Slot Inputs */}
-              <div className="space-y-4 pt-1">
-                {nodeSpec.slots
-                  .filter((s) => s.acceptKinds.includes('scalar'))
-                  .map((slot) => {
-                    const draftKey = `${nodeSpec.nodeId}:${slot.slotId}`;
-                    const slotItem = slot.itemRef
-                      ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
-                      : primaryItem;
-                    const slotMeta = parseQuestionSlotMeta(slotItem);
-                    return (
-                      <div key={slot.slotId}>
-                        {SHARED_SLOT_INPUT_REGISTRY.render({
-                          nodeId: nodeSpec.nodeId,
-                          slot,
-                          item: slotItem,
-                          meta: slotMeta,
-                          value: scalarDrafts[draftKey] ?? '',
-                          disabled: !canWrite,
-                          onChange: (nextVal) =>
-                            setScalarDrafts((prev) => ({ ...prev, [draftKey]: nextVal })),
-                        })}
-                      </div>
-                    );
-                  })}
-
-                {/* Inline Tool Surface (e.g., InkPad Canvas) */}
-                <ToolSurfaceHost<KernelToolExtra>
-                  mount="slot-inline"
-                  registry={SHARED_TOOL_REGISTRY}
-                  controller={toolController}
-                  placement={effectivePlacement}
-                  context={toolCtx}
-                  extra={toolExtra}
-                />
-              </div>
-
-              {/* Kernel-Projected Feedback & Unlocked Hints */}
-              {nodeView.feedback ? (
-                <div className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/65 p-4 text-xs leading-relaxed">
-                  {outcomeBadge ? (
-                    <div className="font-semibold text-foreground">
-                      本题结果：{outcomeBadge.label}
-                    </div>
-                  ) : null}
-                  {nodeView.feedback.assets
-                    ? Object.entries(nodeView.feedback.assets).map(([k, v]) => (
-                        <div key={k} className="text-muted-foreground">
-                          <span className="font-semibold text-foreground">
-                            {FEEDBACK_ASSET_LABELS[k] ?? k}：
-                          </span>
-                          <span>{typeof v === 'string' ? v : JSON.stringify(v)}</span>
-                        </div>
-                      ))
-                    : null}
-                </div>
-              ) : null}
-
-              {/* Question Action Bar */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3.5">
-                <span className="text-xs text-muted-foreground">
-                  {canWrite
-                    ? '支持随时修改重交，保存后自动同步本轮结果'
-                    : '当前题目为只读浏览'}
-                </span>
-                <div className="flex items-center gap-2">
-                  {canHint ? (
-                    <button
-                      type="button"
-                      disabled={pendingKeys.has(`hint:${nodeSpec.nodeId}`)}
-                      onClick={() => void handleRequestHint(nodeSpec.nodeId)}
-                      className="min-h-9 max-md:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
-                    >
-                      查看思路提示
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    disabled={!canWrite || pendingKeys.has(`submit:${nodeSpec.nodeId}`)}
-                    onClick={() => void handleSubmitOrAmendNode(nodeSpec)}
-                    className="min-h-9 max-md:min-h-11 rounded-lg bg-primary px-4 text-xs font-semibold text-primary-foreground shadow-2xs transition-colors hover:bg-primary/90 disabled:opacity-50"
+                {/* Primary Question Stem */}
+                {stemItem ? (
+                  <BlockHost
+                    itemId={stemItem.itemId}
+                    itemVersion={stemItem.version}
+                    className="relative text-[15px] leading-[1.7] text-foreground"
                   >
-                    {pendingKeys.has(`submit:${nodeSpec.nodeId}`)
-                      ? '正在保存…'
-                      : !canSubmit && canAmend
-                        ? '保存修改'
-                        : '提交本题'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          );
+                    {SHARED_BLOCK_REGISTRY.render({
+                      item: stemItem,
+                      mode: readOnly ? 'readonly' : 'interactive',
+                    })}
+                  </BlockHost>
+                ) : null}
 
-          return (
-            <section
-              id={`node-${nodeSpec.nodeId}`}
-              data-question-id={nodeSpec.nodeId}
-              key={nodeSpec.nodeId}
-              onFocusCapture={() => setActiveNodeId(nodeSpec.nodeId)}
-              onClick={() => setActiveNodeId(nodeSpec.nodeId)}
-              className={
-                hasMaterial
-                  ? 'scroll-mt-20 space-y-4 lg:grid lg:grid-cols-[42fr_58fr] lg:items-start lg:gap-5 lg:space-y-0'
-                  : 'mx-auto max-w-[880px] scroll-mt-20'
-              }
-            >
-              {hasMaterial ? (
+                {/* Block Overlay Tool Surface (Annotation Panel) */}
+                <ToolSurfaceHost<KernelToolExtra>
+                  mount="block-overlay"
+                  registry={SHARED_TOOL_REGISTRY}
+                  controller={toolController}
+                  placement={effectivePlacement}
+                  context={toolCtx}
+                  extra={toolExtra}
+                />
+
+                {/* Pluggable Slot Inputs */}
+                <div className="space-y-4 pt-1">
+                  {nodeSpec.slots
+                    .filter((s) => s.acceptKinds.includes('scalar'))
+                    .map((slot) => {
+                      const draftKey = `${nodeSpec.nodeId}:${slot.slotId}`;
+                      const slotItem = slot.itemRef
+                        ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
+                        : primaryItem;
+                      const slotMeta = parseQuestionSlotMeta(slotItem);
+                      return (
+                        <div key={slot.slotId}>
+                          {SHARED_SLOT_INPUT_REGISTRY.render({
+                            nodeId: nodeSpec.nodeId,
+                            slot,
+                            item: slotItem,
+                            meta: slotMeta,
+                            value: scalarDrafts[draftKey] ?? '',
+                            disabled: !canWrite,
+                            onChange: (nextVal) =>
+                              setScalarDrafts((prev) => ({ ...prev, [draftKey]: nextVal })),
+                          })}
+                        </div>
+                      );
+                    })}
+
+                  {/* Inline Tool Surface (InkPad Canvas) */}
+                  <ToolSurfaceHost<KernelToolExtra>
+                    mount="slot-inline"
+                    registry={SHARED_TOOL_REGISTRY}
+                    controller={toolController}
+                    placement={effectivePlacement}
+                    context={toolCtx}
+                    extra={toolExtra}
+                  />
+                </div>
+
+                {/* Kernel-Projected Feedback & Reference Comparison */}
+                {nodeView.feedback ? (
+                  <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/65 p-4 text-xs leading-relaxed">
+                    {outcomeBadge ? (
+                      <div className="flex items-center gap-2 font-semibold text-foreground">
+                        <span>判分结果：</span>
+                        <span
+                          className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${outcomeBadge.tone}`}
+                        >
+                          {outcomeBadge.label}
+                        </span>
+                      </div>
+                    ) : null}
+                    {(() => {
+                      const assets = nodeView.feedback?.assets ?? {};
+                      const entries = Object.entries(assets);
+                      const refEntry = entries.find(([k]) =>
+                        k === 'answer' || k === 'answers' || k === 'correctAnswer' || k === 'referenceAnswer'
+                      );
+                      const otherEntries = entries.filter(([k]) => k !== refEntry?.[0]);
+                      const studentRaw = scalarDrafts[`${nodeSpec.nodeId}:${primarySlot.slotId}`] ?? '';
+                      const studentDisplay = studentRaw.trim()
+                        ? formatFeedbackAssetMarkdown(studentRaw)
+                        : '未作答';
+                      return (
+                        <>
+                          {refEntry ? (
+                            <div className="grid gap-2.5 sm:grid-cols-2">
+                              <div className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground">
+                                <div className="text-[11px] font-semibold text-muted-foreground">
+                                  我的作答
+                                </div>
+                                <div className="text-sm font-medium leading-relaxed">
+                                  <RichMarkdown source={studentDisplay} />
+                                </div>
+                              </div>
+                              <div className="space-y-1 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)]/55 px-3 py-2.5 text-foreground">
+                                <div className="text-[11px] font-semibold text-[var(--status-success-fg)]">
+                                  {FEEDBACK_ASSET_LABELS[refEntry[0]] ?? '参考答案'}
+                                </div>
+                                <div className="text-sm font-medium leading-relaxed">
+                                  <RichMarkdown source={formatFeedbackAssetMarkdown(refEntry[1])} />
+                                </div>
+                              </div>
+                            </div>
+                          ) : null}
+                          {otherEntries.map(([k, v]) => (
+                            <div
+                              key={k}
+                              className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground"
+                            >
+                              <div className="text-[11px] font-semibold text-muted-foreground">
+                                {FEEDBACK_ASSET_LABELS[k] ?? k}
+                              </div>
+                              <div className="text-sm leading-relaxed">
+                                <RichMarkdown source={formatFeedbackAssetMarkdown(v)} />
+                              </div>
+                            </div>
+                          ))}
+                        </>
+                      );
+                    })()}
+                  </div>
+                ) : null}
+
+                {/* Question Action Bar */}
+                {!readOnly ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3.5">
+                    <span className="text-xs text-muted-foreground">
+                      {canWrite
+                        ? '支持随时修改重交，保存后自动同步本轮结果'
+                        : '本题已锁定提交'}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {canHint ? (
+                        <button
+                          type="button"
+                          disabled={pendingKeys.has(`hint:${nodeSpec.nodeId}`)}
+                          onClick={() => void handleRequestHint(nodeSpec.nodeId)}
+                          className="min-h-9 max-md:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
+                        >
+                          查看思路提示
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        disabled={!canWrite || pendingKeys.has(`submit:${nodeSpec.nodeId}`)}
+                        onClick={() => void handleSubmitOrAmendNode(nodeSpec)}
+                        className="min-h-9 max-md:min-h-11 rounded-lg bg-primary px-4 text-xs font-semibold text-primary-foreground shadow-2xs transition-colors hover:bg-primary/90 disabled:opacity-50"
+                      >
+                        {pendingKeys.has(`submit:${nodeSpec.nodeId}`)
+                          ? '正在保存…'
+                          : !canSubmit && canAmend
+                            ? '保存修改'
+                            : '提交本题'}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            );
+
+            return (
+              <div
+                id={`node-${nodeSpec.nodeId}`}
+                data-question-id={nodeSpec.nodeId}
+                key={nodeSpec.nodeId}
+                onFocusCapture={() => setActiveNodeId(nodeSpec.nodeId)}
+                onClick={() => setActiveNodeId(nodeSpec.nodeId)}
+                className={
+                  inMaterialSplit
+                    ? 'scroll-mt-20 space-y-4'
+                    : 'scroll-mt-20 flex flex-col gap-5 lg:flex-row lg:items-start lg:justify-center'
+                }
+              >
+                {cardElement}
+                <ToolSurfaceHost<KernelToolExtra>
+                  mount="floating-panel"
+                  registry={SHARED_TOOL_REGISTRY}
+                  controller={toolController}
+                  placement={effectivePlacement}
+                  context={toolCtx}
+                  extra={toolExtra}
+                  className={
+                    inMaterialSplit
+                      ? 'w-full'
+                      : 'w-full shrink-0 lg:sticky lg:top-18 lg:w-[360px]'
+                  }
+                />
+              </div>
+            );
+          };
+
+          return segments.map((seg) => {
+            const firstIdx = seg.items[0]?.idx ?? 0;
+            if (seg.materialRefs.length === 0) {
+              const solo = seg.items[0];
+              return solo ? renderQuestionNode(solo, false) : null;
+            }
+            const rangeLabel =
+              seg.items.length > 1
+                ? `第 ${firstIdx + 1}–${(seg.items.at(-1)?.idx ?? firstIdx) + 1} 题共用材料`
+                : `第 ${firstIdx + 1} 题阅读材料`;
+            return (
+              <section
+                key={`mat-seg-${seg.items[0]?.nodeSpec.nodeId ?? firstIdx}`}
+                className="space-y-4 lg:grid lg:grid-cols-[42fr_58fr] lg:items-start lg:gap-6 lg:space-y-0"
+              >
                 <aside
-                  aria-label={`第 ${idx + 1} 题阅读材料`}
-                  className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-sm leading-[1.7] shadow-[var(--card-shadow)] lg:sticky lg:top-18 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto"
+                  aria-label={rangeLabel}
+                  className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-sm leading-[1.75] shadow-[var(--card-shadow)] lg:sticky lg:top-18 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto"
                 >
-                  <div className="flex items-center gap-2 border-b border-[var(--border-hairline)] pb-2.5">
+                  <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
                     <span className="rounded-md bg-[var(--surface-subtle)] px-2 py-0.5 text-xs font-semibold text-foreground">
                       阅读材料
                     </span>
+                    {seg.items.length > 1 ? (
+                      <span className="text-xs text-muted-foreground tabular-nums">
+                        {rangeLabel}
+                      </span>
+                    ) : null}
                   </div>
-                  {nodeSpec.materialRefs.map((mref) => {
+                  {seg.materialRefs.map((mref) => {
                     const item = publicItems.get(`${mref.itemId}@${mref.version}`);
                     return item ? (
                       <BlockHost
@@ -962,12 +1117,14 @@ export function KernelAttemptWorkspace({
                     ) : null;
                   })}
                 </aside>
-              ) : null}
 
-              {questionCard}
-            </section>
-          );
-        })}
+                <div className="min-w-0 space-y-5">
+                  {seg.items.map((entry) => renderQuestionNode(entry, true))}
+                </div>
+              </section>
+            );
+          });
+        })()}
 
         <SelectionTutorPopover
           containerRef={mainColumnRef}

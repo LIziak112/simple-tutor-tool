@@ -8,12 +8,12 @@
  * - Proper `<label htmlFor={inputId}>` + `id={inputId}` + `aria-describedby` associations.
  * - Accurate placeholder distinction: final-answer cue for `solve`/`apply`/`find-error` vs prose cue for `response`.
  */
-import type { ReactNode } from 'react';
 import {
-  SlotInputRegistry,
   optionIndexToLetter,
+  SlotInputRegistry,
   toggleMultiChoiceValue,
 } from '@ownclass/web-sdk';
+import type { ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 
 const LONG_TEXT_TYPES = new Set([
@@ -27,7 +27,11 @@ const LONG_TEXT_TYPES = new Set([
   'open',
 ]);
 
-const FINAL_ANSWER_HANDWRITTEN_TYPES = new Set(['solve', 'apply', 'find-error']);
+const FINAL_ANSWER_HANDWRITTEN_TYPES = new Set([
+  'solve',
+  'apply',
+  'find-error',
+]);
 
 export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
   const registry = new SlotInputRegistry<ReactNode>();
@@ -37,7 +41,8 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     id: 'ownclass.input.choice',
     priority: 100,
     matches: (ctx) =>
-      (ctx.meta.questionType === 'choice' || ctx.meta.questionType === 'single-choice') &&
+      (ctx.meta.questionType === 'choice' ||
+        ctx.meta.questionType === 'single-choice') &&
       ctx.meta.options.length > 0,
     render: (ctx) => {
       const selected = ctx.value.trim().toUpperCase();
@@ -52,12 +57,12 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
               return (
                 <label
                   key={`${groupName}:${letter}`}
-                  className={`group flex min-h-[52px] cursor-pointer items-start gap-3 rounded-xl border px-4 py-3 text-left transition-all focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1 ${
+                  className={`group flex min-h-[50px] cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-within:ring-2 focus-within:ring-ring/35 ${
                     ctx.disabled ? 'cursor-not-allowed opacity-60' : ''
                   } ${
                     active
-                      ? 'border-primary bg-primary/[0.06] ring-1 ring-primary/30 shadow-xs'
-                      : 'border-border/80 bg-background hover:border-foreground/30 hover:bg-muted/30'
+                      ? 'border-primary bg-[var(--surface-selected)] shadow-2xs'
+                      : 'border-[var(--border-control)] bg-card hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]'
                   }`}
                 >
                   <input
@@ -71,15 +76,15 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                   />
                   <span
                     aria-hidden="true"
-                    className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold transition-colors ${
+                    className={`mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold transition-colors ${
                       active
                         ? 'bg-primary text-primary-foreground'
-                        : 'bg-muted text-muted-foreground group-hover:bg-foreground/10 group-hover:text-foreground'
+                        : 'border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-muted-foreground group-hover:text-foreground'
                     }`}
                   >
                     {letter}
                   </span>
-                  <div className="min-w-0 flex-1 text-sm leading-relaxed">
+                  <div className="min-w-0 flex-1 text-sm leading-relaxed text-foreground">
                     <RichMarkdown source={optText} />
                   </div>
                 </label>
@@ -109,7 +114,9 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
       );
       return (
         <fieldset className="space-y-2">
-          <legend className="text-[11px] font-medium tracking-wide text-muted-foreground">多选题 · 可选择多项</legend>
+          <legend className="text-[11px] font-medium tracking-wide text-muted-foreground">
+            多选题 · 可选择多项
+          </legend>
           <div className="grid gap-2.5 sm:grid-cols-2">
             {ctx.meta.options.map((optText, idx) => {
               const letter = optionIndexToLetter(idx);
@@ -117,12 +124,12 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
               return (
                 <label
                   key={`${ctx.nodeId}:${ctx.slot.slotId}:${letter}`}
-                  className={`group flex min-h-[52px] cursor-pointer items-start gap-3 rounded-xl border px-4 py-3 text-left transition-all focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1 ${
+                  className={`group flex min-h-[50px] cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-within:ring-2 focus-within:ring-ring/35 ${
                     ctx.disabled ? 'cursor-not-allowed opacity-60' : ''
                   } ${
                     active
-                      ? 'border-primary bg-primary/[0.06] ring-1 ring-primary/30 shadow-xs'
-                      : 'border-border/80 bg-background hover:border-foreground/30 hover:bg-muted/30'
+                      ? 'border-primary bg-[var(--surface-selected)] shadow-2xs'
+                      : 'border-[var(--border-control)] bg-card hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]'
                   }`}
                 >
                   <input
@@ -130,20 +137,22 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                     value={letter}
                     checked={active}
                     disabled={ctx.disabled}
-                    onChange={() => ctx.onChange(toggleMultiChoiceValue(ctx.value, letter))}
+                    onChange={() =>
+                      ctx.onChange(toggleMultiChoiceValue(ctx.value, letter))
+                    }
                     className="sr-only"
                   />
                   <span
                     aria-hidden="true"
-                    className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold transition-colors ${
+                    className={`mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold transition-colors ${
                       active
                         ? 'bg-primary text-primary-foreground'
-                        : 'bg-muted text-muted-foreground group-hover:bg-foreground/10 group-hover:text-foreground'
+                        : 'border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-muted-foreground group-hover:text-foreground'
                     }`}
                   >
                     {letter}
                   </span>
-                  <div className="min-w-0 flex-1 text-sm leading-relaxed">
+                  <div className="min-w-0 flex-1 text-sm leading-relaxed text-foreground">
                     <RichMarkdown source={optText} />
                   </div>
                 </label>
@@ -159,7 +168,9 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
   registry.register({
     id: 'ownclass.input.judge',
     priority: 100,
-    matches: (ctx) => ctx.meta.questionType === 'judge' || ctx.meta.questionType === 'true-false',
+    matches: (ctx) =>
+      ctx.meta.questionType === 'judge' ||
+      ctx.meta.questionType === 'true-false',
     render: (ctx) => {
       const normalized = ctx.value.trim().toLowerCase();
       const groupName = `judge-${ctx.nodeId}-${ctx.slot.slotId}`;
@@ -176,12 +187,12 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
               return (
                 <label
                   key={c.val}
-                  className={`flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-xl border px-4 text-sm font-medium transition-all focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1 ${
+                  className={`flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-xl border px-4 text-sm font-medium transition-colors focus-within:ring-2 focus-within:ring-ring/35 ${
                     ctx.disabled ? 'cursor-not-allowed opacity-60' : ''
                   } ${
                     active
-                      ? 'border-primary bg-primary/[0.06] text-foreground ring-1 ring-primary/30'
-                      : 'border-border/80 bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground'
+                      ? 'border-primary bg-[var(--surface-selected)] text-foreground shadow-2xs'
+                      : 'border-[var(--border-control)] bg-card text-muted-foreground hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-foreground'
                   }`}
                 >
                   <input
@@ -193,7 +204,9 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                     onChange={() => ctx.onChange(c.val)}
                     className="sr-only"
                   />
-                  <span aria-hidden="true" className="text-base">{c.symbol}</span>
+                  <span aria-hidden="true" className="text-base">
+                    {c.symbol}
+                  </span>
                   <span>{c.label}</span>
                 </label>
               );
@@ -213,7 +226,9 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
       const inputId = `slot-${ctx.nodeId}-${ctx.slot.slotId}`;
       const hintId = `${inputId}-hint`;
       const charCount = ctx.value.trim().length;
-      const isHandwrittenFinal = FINAL_ANSWER_HANDWRITTEN_TYPES.has(ctx.meta.questionType);
+      const isHandwrittenFinal = FINAL_ANSWER_HANDWRITTEN_TYPES.has(
+        ctx.meta.questionType
+      );
       const rangeHint =
         ctx.meta.wordMin !== undefined && ctx.meta.wordMax !== undefined
           ? `建议 ${ctx.meta.wordMin}–${ctx.meta.wordMax} 字`
@@ -224,11 +239,13 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
               : null;
       return (
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-            <label htmlFor={inputId} className="font-medium">
-              {isHandwrittenFinal ? '最终结论（详细推导请打开手写板）' : '文字作答区'}
+          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <label htmlFor={inputId} className="min-w-0 font-medium text-foreground">
+              {isHandwrittenFinal
+                ? '最终答案（推导过程请展开「手写作答」）'
+                : '文字作答区'}
             </label>
-            <span id={hintId} className="tabular-nums">
+            <span id={hintId} className="shrink-0 whitespace-nowrap tabular-nums">
               已输入 {charCount} 字{rangeHint ? ` · ${rangeHint}` : ''}
             </span>
           </div>
@@ -241,10 +258,10 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
             onChange={(e) => ctx.onChange(e.target.value)}
             placeholder={
               isHandwrittenFinal
-                ? '仅填写最终答案（如 3/2 或 x = 2），推导过程请使用手写板'
+                ? '填写最终结论（如 3/2 或 x = 2），完整过程可在手写板书写'
                 : '在此输入完整文字解答…'
             }
-            className="w-full resize-y rounded-xl border border-border/80 bg-background px-4 py-3 text-sm leading-relaxed transition-colors placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/15 disabled:opacity-60"
+            className="w-full resize-y rounded-xl border border-[var(--border-control)] bg-card px-3.5 py-2.5 text-sm leading-relaxed text-foreground shadow-2xs transition-colors placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:opacity-60"
           />
         </div>
       );
@@ -258,10 +275,17 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     matches: () => true,
     render: (ctx) => {
       const inputId = `slot-${ctx.nodeId}-${ctx.slot.slotId}`;
+      const slotLabel =
+        ctx.slot.slotId === 'response'
+          ? '填写答案'
+          : `填写答案（${ctx.slot.slotId}）`;
       return (
         <div className="space-y-1.5">
-          <label htmlFor={inputId} className="block text-[11px] font-medium text-muted-foreground">
-            填写答案（槽位 {ctx.slot.slotId}）
+          <label
+            htmlFor={inputId}
+            className="block text-xs font-medium text-foreground"
+          >
+            {slotLabel}
           </label>
           <input
             id={inputId}
@@ -269,8 +293,8 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
             disabled={ctx.disabled}
             value={ctx.value}
             onChange={(e) => ctx.onChange(e.target.value)}
-            placeholder="输入数值、表达式或简短答案（如 0.5 / 1/2 / A）"
-            className="min-h-[44px] w-full rounded-xl border border-border/80 bg-background px-4 py-2 text-sm transition-colors placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/15 disabled:opacity-60"
+            placeholder="输入数值、表达式或简短答案（如 0.5、1/2）"
+            className="min-h-[42px] max-md:min-h-11 w-full rounded-xl border border-[var(--border-control)] bg-card px-3.5 py-2 text-sm text-foreground shadow-2xs transition-colors placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:opacity-60"
           />
         </div>
       );

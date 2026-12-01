@@ -5,9 +5,9 @@
  * - Uses `/api/v3/annotations/:runId/:nodeId` via `OwnClassKernelClient.getNodeAnnotation` / `saveNodeAnnotation`.
  * - Enforces bounded idempotency window (`mutationId`) + optimistic concurrency (`expectedRevision`).
  */
-import { useEffect, useState } from 'react';
 import type { RunId } from '@learning-kernel/core';
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
+import { useEffect, useState } from 'react';
 
 export interface AnnotationMark {
   readonly id: string;
@@ -24,13 +24,21 @@ export interface KernelAnnotationPanelProps {
   readonly onClose: () => void;
 }
 
+const MARK_KIND_LABELS: Readonly<Record<AnnotationMark['kind'], string>> = {
+  highlight: '荧光标记',
+  callout: '重点批注',
+  underline: '下划线',
+};
+
 function isValidMark(raw: unknown): raw is AnnotationMark {
   if (typeof raw !== 'object' || raw === null) return false;
   const m = raw as Record<string, unknown>;
   const range = m['range'];
   return (
     typeof m['id'] === 'string' &&
-    (m['kind'] === 'highlight' || m['kind'] === 'callout' || m['kind'] === 'underline') &&
+    (m['kind'] === 'highlight' ||
+      m['kind'] === 'callout' ||
+      m['kind'] === 'underline') &&
     Array.isArray(range) &&
     range.length === 2 &&
     typeof range[0] === 'number' &&
@@ -39,7 +47,9 @@ function isValidMark(raw: unknown): raw is AnnotationMark {
   );
 }
 
-function isAnnotationDraft(raw: unknown): raw is { readonly marks: readonly AnnotationMark[] } {
+function isAnnotationDraft(
+  raw: unknown
+): raw is { readonly marks: readonly AnnotationMark[] } {
   if (typeof raw !== 'object' || raw === null) return false;
   const marks = (raw as { marks?: unknown }).marks;
   return Array.isArray(marks) && marks.every(isValidMark);
@@ -112,15 +122,11 @@ export function KernelAnnotationPanel({
         setMarks(nextMarks);
         setRevision(res.value.newRevision);
         setNoteText('');
-        setStatusMsg(
-          res.value.replayed
-            ? `批注已幂等重放 r${res.value.newRevision}`
-            : `已保存批注修订 r${res.value.newRevision}（独立批注仓）`
-        );
+        setStatusMsg('题干批注已保存');
       } else if (res.ok && res.value.status === 'revision_conflict') {
-        setStatusMsg(`批注版本冲突（最新 r${res.value.latestRevision}），请刷新后重试。`);
+        setStatusMsg('批注已在其他窗口更新，请刷新后重试。');
       } else if (res.ok && res.value.status === 'idempotency_conflict') {
-        setStatusMsg('批注幂等冲突，请重新提交。');
+        setStatusMsg('批注正在同步，请稍后重试。');
       } else if (!res.ok) {
         setStatusMsg(`保存失败：${res.error.message}`);
       }
@@ -130,26 +136,38 @@ export function KernelAnnotationPanel({
   };
 
   return (
-    <div className="mt-2 space-y-2 rounded-lg border border-amber-400/60 bg-amber-50/40 p-3 text-xs">
-      <div className="flex items-center justify-between">
-        <span className="font-semibold text-amber-900">
-          题干批注（{nodeId}{revision > 0 ? ` · r${revision}` : ''}）
+    <div className="mt-2 space-y-2.5 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3.5 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-semibold text-[var(--status-warning-fg)]">
+          题干批注记录{marks.length > 0 ? `（${marks.length}）` : ''}
         </span>
-        <button type="button" onClick={onClose} className="min-h-[44px] px-2 text-xs text-muted-foreground hover:underline">
+        <button
+          type="button"
+          onClick={onClose}
+          className="min-h-8 max-md:min-h-11 rounded-md px-2 text-xs text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"
+        >
           收起
         </button>
       </div>
 
       {marks.length > 0 ? (
-        <ul className="space-y-1">
+        <ul className="space-y-1.5">
           {marks.map((m) => (
-            <li key={m.id} className="rounded bg-background/80 px-2 py-1">
-              <span className="font-medium">[{m.kind}]</span> {m.note ?? ''}
+            <li
+              key={m.id}
+              className="rounded-lg border border-[var(--border-hairline)] bg-card px-2.5 py-1.5 text-foreground"
+            >
+              <span className="mr-1.5 font-medium text-[var(--status-warning-fg)]">
+                [{MARK_KIND_LABELS[m.kind] ?? m.kind}]
+              </span>
+              {m.note ?? ''}
             </li>
           ))}
         </ul>
       ) : (
-        <p className="text-muted-foreground">暂无批注记录</p>
+        <p className="text-muted-foreground">
+          记录本题关键已知条件或易错陷阱，仅自己可见。
+        </p>
       )}
 
       {!readOnly ? (
@@ -158,21 +176,25 @@ export function KernelAnnotationPanel({
             type="text"
             value={noteText}
             onChange={(e) => setNoteText(e.target.value)}
-            placeholder="添加圈画批注说明…"
-            className="flex-1 rounded border bg-background px-2 py-1.5 text-xs"
+            placeholder="记下题干关键条件或审题提醒…"
+            className="min-h-9 flex-1 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25"
           />
           <button
             type="button"
             disabled={saving || noteText.trim().length === 0}
             onClick={() => void handleAddMark()}
-            className="min-h-[44px] rounded bg-amber-600 px-3 text-xs font-medium text-white disabled:opacity-50"
+            className="min-h-9 shrink-0 rounded-lg bg-primary px-3.5 text-xs font-medium text-primary-foreground shadow-2xs disabled:opacity-50"
           >
             {saving ? '保存中…' : '保存批注'}
           </button>
         </div>
       ) : null}
 
-      {statusMsg ? <div className="text-[11px] text-amber-800">{statusMsg}</div> : null}
+      {statusMsg ? (
+        <div className="text-[11px] text-[var(--status-warning-fg)]">
+          {statusMsg}
+        </div>
+      ) : null}
     </div>
   );
 }

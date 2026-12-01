@@ -51,6 +51,14 @@ interface DeletedMemorySnapshot {
 
 type PanelSectionFilter = "all" | "chat" | "memory";
 
+function formatMemoryContent(raw: string): string {
+  const delMatch = /^derived:delivery:del_(\w+)$/.exec(raw.trim());
+  if (delMatch) return `近期练习作答沉淀 · 记录 #${delMatch[1]}`;
+  const vrdMatch = /^derived:verdict:vrd_(\w+)$/.exec(raw.trim());
+  if (vrdMatch) return `历次判分结果沉淀 · 记录 #${vrdMatch[1]}`;
+  return raw;
+}
+
 export function KernelAiCompanionPanel({
   client,
   transcriptId,
@@ -372,7 +380,9 @@ export function KernelAiCompanionPanel({
               暂无学习记忆，完成练习或错题归纳后会自动沉淀薄弱点提示。
             </div>
           ) : (
-            <ul className="space-y-2">
+            <ul
+              className={`space-y-2 ${sectionFilter === "all" ? "max-h-36 overflow-y-auto pr-1" : ""}`}
+            >
               {memories.map((m) => (
                 <li
                   key={m.memoryId}
@@ -409,7 +419,7 @@ export function KernelAiCompanionPanel({
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 space-y-1">
                         <div className="leading-relaxed text-foreground">
-                          {m.content}
+                          {formatMemoryContent(m.content)}
                         </div>
                         {m.userEdited ? (
                           <span className="inline-block rounded-md bg-[var(--surface-selected)] px-1.5 py-0.5 text-[10px] font-medium text-primary">

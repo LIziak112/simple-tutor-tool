@@ -25,11 +25,12 @@
 3. **Slice 2C — 讲义阅读 / 随堂讲练 / 分栏材料拖拽 / 原笔迹手写控件与复盘对比升级（`68303cb`）**
    - 原位升级 `StudentLectureViewPage`、`StudentLessonPage`、`LessonHeaderBar`、`StudentCourseUnitPage`、`StudentAttemptPage` 与 `features/attempt/{AttemptWorkspace,AttemptSession,AttemptHeader,AttemptBottomBar,MaterialPanel,MaterialSplitHandle,HandwrittenControls,ResultWorkspace,AttemptResultView,result-review-model}.ts(x)`；
    - 移除作答顶栏/底栏 `backdrop-blur` 与中缝拖拽手柄/按钮缩放变换，确保 `PaperPresentation` 祖先链 100% 无 `transform / filter / backdrop-filter / contain`；跑通 107 套 Vitest 单测（1,044 项用例）与 `i16-ast-guard` / `i16-host-guard`。
-4. **Slice 2D — AI 伴学抽屉与消息流纯视图升级**
+4. **Slice 2D — AI 伴学抽屉与消息流纯视图升级（`6354461`）**
    - 新建 `components/patterns/AiTutorPrimitives.tsx`（`TutorDrawerSurface`、`TutorStatusBanner`、`TutorMessageBubble`），原位升级 `features/student-ai/{AiCompanionDock,AiCompanionRail,AiConversationPanel,AiCompanionSession}.tsx` 与 `kernel/KernelAiCompanionPanel.tsx`；
    - **零字节改动**保护 `use-ai-send-controller.ts` 与 `use-ai-draft-map.ts`（幂等发送、10s 轮询与 3 倍错误退避、按题草稿隔离 100% 不变）。
-5. **Slice 2E — 真机多视口 × 三主题实机截图与 `view_file` 目视审查闭环**
-   - 挂载真实迁移库（`庄国权` / `teacher`），对讲义阅读、随堂讲练运行态、课程单元练习、作业作答、材料双栏对照、手写演算画布、交卷复盘对比与 AI 伴学抽屉进行桌面/平板/手机 × 日光/暖纸/深夜高清截图与接触表 `view_file` 肉眼走查及原位收口。
+5. **Slice 2E — 真机多视口 × 三主题实机截图与 `view_file` 目视审查缺陷闭环**
+   - 补齐服务端 `POST /api/student/learning-context/resolve`（消除讲义阅读与随笔速记上下文解析 404）；
+   - 修复实机目视走查抓出的 5 处细节：解包历史迁移 JSON 标量答案（消除 `{"kind":"final",...}` 原文泄露）、同材料多题共享单一粘性 `42%` 材料栏、桌面端 `360px` 右侧并排 AI 伴学抽屉（已交题仍允许继续伴学提问）与 Outbox 记忆人话化摘要、交卷复盘「我的作答 vs 参考答案」双栏卡片及 `themes.css` 语义状态边框变量（`--status-*-border` / `--surface-subtle` / `--surface-selected`）。
 
 ## 三、下一阶段（Wave 3）待办边界
 
