@@ -41,6 +41,9 @@ import {
 import {
   buildAiPromptSettings,
   buildDeviceList,
+  mergeStoredDevices,
+  renameStoredDevice,
+  revokeStoredDeviceSessions,
   buildStudentQuickButtons,
 } from './contract-dto-builders.js';
 import { ensureAdvancedSchema, listDecryptedStudentAiConnections } from './advanced-portal-routes.js';
@@ -1293,13 +1296,48 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.get('/api/student/devices', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: buildDeviceList(getDb(), auth.namespaceId, auth.principalId) });
+    return c.json({ ok: true, data: buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h)) });
   });
 
   app.post('/api/student/devices/register', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h));
     return c.json({ ok: true, data: null });
+  });
+
+  app.patch('/api/student/devices/:id', async (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const res = renameStoredDevice(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), body.data, clock.nowIso());
+    if (!res.ok) return c.json({ ok: false, error: res.error, message: res.message }, res.status);
+    return c.json({ ok: true, data: res.data });
+  });
+
+  app.post('/api/student/devices/:id/merge', async (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const res = mergeStoredDevices(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), body.data, clock.nowIso());
+    if (!res.ok) return c.json({ ok: false, error: res.error, message: res.message }, res.status);
+    return c.json({ ok: true, data: res.data });
+  });
+
+  app.post('/api/student/devices/:id/revoke-sessions', (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const res = revokeStoredDeviceSessions(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), clock.nowIso());
+    if (!res.ok) return c.json({ ok: false, error: res.error, message: res.message }, res.status);
+    return c.json({ ok: true, data: res.data });
+  });
+
+  app.post('/api/student/devices/unassigned-sessions/revoke', (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    return c.json({ ok: true, data: { revoked: 0 } });
   });
 
   app.get('/api/student/ink-profiles', (c) => {

@@ -2,6 +2,7 @@ import { useAdaptiveDeferredValue } from "@/lib/use-adaptive-deferred-value";
 import type { AdminTeacherSummary } from "@tutor/contract";
 import {
   Ban,
+  BookOpenCheck,
   CircleCheck,
   KeyRound,
   PenLine,
@@ -37,10 +38,10 @@ import { formatCnTime } from "@/lib/time";
 
 /**
  * /a/teachers 教师管理（v11 高密度两栏账号行 + 分段状态筛选）：
- * - 列表：登录名、「我」标注、「管理员」徽章、「正常/已禁用」状态标签、
+ * - 列表：登录名、「我」标注、「管理员」徽章、「个人学习」徽章、「正常/已禁用」状态标签、
  *   学生数、创建时间（北京时间）；
  * - 操作：创建（初始密码一次性展示）、改登录名、重置密码、禁用/启用、授予/撤销管理员；
- * - 「我」所在行：禁用与撤销管理员按钮置灰。
+ * - 「我」所在行：禁用与撤销管理员按钮置灰；「个人学习」账号不授予班级管理员。
  */
 export function AdminTeachersPage() {
   const meQuery = useTeacherMe();
@@ -293,6 +294,7 @@ function TeacherCard({
   onConfirm: (action: Omit<ConfirmAction, "teacher">) => void;
 }) {
   const disabled = teacher.disabledAt != null;
+  const isPersonal = teacher.accountKind === "personal";
   return (
     <li className="oc-cv-row flex flex-col gap-3 px-4 py-4 text-card-foreground transition-colors hover:bg-muted/25 sm:px-5 lg:flex-row lg:items-center lg:justify-between">
       <div className="min-w-0 space-y-1">
@@ -314,6 +316,15 @@ function TeacherCard({
               管理员
             </span>
           )}
+          {isPersonal && (
+            <span
+              data-testid="personal-account-badge"
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-muted/70 px-2 py-0.5 text-xs font-medium text-muted-foreground"
+            >
+              <BookOpenCheck aria-hidden className="size-3" />
+              个人学习
+            </span>
+          )}
           <span
             data-testid="teacher-status"
             className={`rounded-md border px-2 py-0.5 text-xs font-medium ${
@@ -326,7 +337,7 @@ function TeacherCard({
           </span>
         </div>
         <p className="text-xs tabular-nums text-muted-foreground">
-          {teacher.studentCount} 名学生 · 创建于{" "}
+          {isPersonal ? "个人自学空间" : `${teacher.studentCount} 名学生`} · 创建于{" "}
           {formatCnTime(teacher.createdAt)}
         </p>
       </div>
@@ -376,7 +387,10 @@ function TeacherCard({
           variant="outline"
           className="h-8.5 max-md:min-h-11 pointer-coarse:min-h-11 px-3 text-xs"
           disabled={
-            busy || (isMe && teacher.isAdmin) || (!teacher.isAdmin && disabled)
+            busy ||
+            isPersonal ||
+            (isMe && teacher.isAdmin) ||
+            (!teacher.isAdmin && disabled)
           }
           onClick={() =>
             onConfirm(teacher.isAdmin ? { kind: "revoke" } : { kind: "grant" })

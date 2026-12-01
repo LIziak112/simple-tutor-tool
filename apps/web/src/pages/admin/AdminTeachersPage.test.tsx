@@ -193,6 +193,26 @@ describe("AdminTeachersPage 列表与状态标签", () => {
     // 页头 + 空态卡片各一个「创建教师」入口，取第一个
     expect(screen.getAllByRole("button", { name: "创建教师" }).length).toBe(2);
   });
+
+  it("个人学习账号显示「个人学习」徽章与「个人自学空间」且禁用授予管理员", async () => {
+    apiMocks.fetchAdminTeachers.mockResolvedValue({
+      teachers: [
+        teacher({
+          loginName: "lin_selfstudy",
+          accountKind: "personal",
+          studentCount: 0,
+        }),
+      ],
+    });
+    renderPage();
+
+    expect(await screen.findByText("lin_selfstudy")).toBeInTheDocument();
+    expect(screen.getByTestId("personal-account-badge")).toHaveTextContent(
+      "个人学习",
+    );
+    expect(screen.getByText(/个人自学空间/u)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "授予管理员" })).toBeDisabled();
+  });
 });
 
 describe("AdminTeachersPage 创建教师（§4.4 初始密码一次性展示）", () => {

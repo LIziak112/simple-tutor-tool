@@ -15,6 +15,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogHeader,
@@ -222,14 +223,17 @@ export function CommandPaletteDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-xl gap-0 overflow-hidden border-[var(--border-subtle)] p-0 shadow-[var(--overlay-shadow)]">
+      <DialogContent
+        hideCloseButton
+        className="max-w-xl gap-0 overflow-hidden border-[var(--border-subtle)] p-0 shadow-[var(--overlay-shadow)]"
+      >
         <DialogHeader className="sr-only">
           <DialogTitle>{UI_COPY.commandPalette.dialogTitle}</DialogTitle>
           <DialogDescription>
             {UI_COPY.commandPalette.dialogDescription}
           </DialogDescription>
         </DialogHeader>
-        <div className="flex items-center gap-2.5 border-b border-[var(--border-hairline)] px-4 py-3 pr-12 transition-colors focus-within:bg-muted/30">
+        <div className="flex items-center gap-2.5 border-b border-[var(--border-hairline)] px-4 py-3 transition-colors focus-within:bg-muted/30">
           <Search
             aria-hidden
             className="size-4 shrink-0 text-muted-foreground"
@@ -263,9 +267,15 @@ export function CommandPaletteDialog({
             aria-label="搜索命令或页面"
             className="h-7 w-full bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
-          <kbd className="hidden shrink-0 rounded border border-[var(--border-hairline)] bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-block">
-            ESC
-          </kbd>
+          <DialogClose asChild>
+            <button
+              type="button"
+              aria-label="关闭命令面板"
+              className="shrink-0 rounded border border-[var(--border-hairline)] bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              ESC
+            </button>
+          </DialogClose>
         </div>
         <div
           role="listbox"

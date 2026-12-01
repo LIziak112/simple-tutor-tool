@@ -26,9 +26,11 @@ const DialogContent = ({
   className,
   children,
   closeDisabled = false,
+  hideCloseButton = false,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   closeDisabled?: boolean | undefined;
+  hideCloseButton?: boolean | undefined;
 }) => (
   <DialogPortal>
     <DialogOverlay />
@@ -41,7 +43,7 @@ const DialogContent = ({
       {...props}
     >
       {children}
-      {closeDisabled ? (
+      {hideCloseButton ? null : closeDisabled ? (
         <span
           data-slot="dialog-close"
           aria-hidden

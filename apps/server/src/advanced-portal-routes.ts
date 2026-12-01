@@ -1027,13 +1027,15 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     const rows = db
       .prepare(
         `SELECT a.account_id, a.namespace_id, a.username, a.created_at, d.disabled_at,
+                kv.value_json AS account_kind_json,
                 (SELECT COUNT(1) FROM host_students s WHERE s.namespace_id = a.namespace_id) AS student_count
          FROM host_accounts a
          LEFT JOIN host_disabled_accounts d ON a.account_id = d.account_id
+         LEFT JOIN host_kv_prefs kv ON kv.namespace_id = a.namespace_id AND kv.scope_id = a.account_id AND kv.pref_key = 'account_kind'
          WHERE a.role = 'teacher'
          ORDER BY a.created_at DESC`
       )
-      .all() as Array<{ account_id: string; namespace_id: string; username: string; created_at: string; disabled_at: string | null; student_count: number }>;
+      .all() as Array<{ account_id: string; namespace_id: string; username: string; created_at: string; disabled_at: string | null; account_kind_json: string | null; student_count: number }>;
     const filtered = rows.filter((r) => {
       if (statusFilter === 'disabled') return r.disabled_at !== null;
       if (statusFilter === 'active') return r.disabled_at === null;
@@ -1042,15 +1044,18 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     return c.json({
       ok: true,
       data: {
-        teachers: filtered.map((r) => ({
-          id: r.account_id,
-          loginName: r.username,
-          isAdmin: isAdminPrincipal(r.account_id),
-          accountKind: 'class' as const,
-          disabledAt: r.disabled_at,
-          createdAt: r.created_at,
-          studentCount: r.student_count ?? 0,
-        })),
+        teachers: filtered.map((r) => {
+          const isPersonal = r.account_kind_json === '"personal"';
+          return {
+            id: r.account_id,
+            loginName: r.username,
+            isAdmin: isAdminPrincipal(r.account_id),
+            accountKind: isPersonal ? ('personal' as const) : ('class' as const),
+            disabledAt: r.disabled_at,
+            createdAt: r.created_at,
+            studentCount: isPersonal ? 0 : (r.student_count ?? 0),
+          };
+        }),
       },
     });
   });
