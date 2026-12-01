@@ -48,3 +48,18 @@
    - 在初始基线（`199d3b8`）一次性升级全部五波次：`git apply --3way ownclass-ui-v11-all-waves-cumulative.patch`
 3. **完整 Git 源码归档包**：
    - 解压 **`ownclass-v3-ui-v11-git-source-bundle.zip`**，运行 `npm install && npm run build && npm run build --workspace web` 即可直接启动或查阅完整五波次原子提交历史（`git log --oneline --graph`）。
+
+## 五、封版总终审实测账本（Slice 4E）
+
+- **本地分支与 5 笔原子提交链（`feat/ui-v11-wave4`，基于 `ec2ed4c`）**：
+  - `e75cc7c` — Slice 4A：四端入口 `HomePage` 与学生/教师/个人学习全套认证门户 `v11` 原位升级
+  - `5316949` — Slice 4B：系统管理后台 `/a/*`、热备份 `BackupSection` 与多设备会话面板 `v11` 原位升级
+  - `a1a485c` — Slice 4C：`Cmd/Ctrl+K` 全局命令面板、`?` 快捷键速查表与 56 项 `UI_COPY` 人话化微文案字典收官
+  - `4c26dc8` — Slice 4D：个人邀请码注册/多设备宿主接口闭环 + 36 张跨四端多视口×三主题真机截图 `view_file` 目视精修
+  - Slice 4E（本提交）— 全仓总回归门禁与四项封版交付物双向回滚验证封账
+- **全量自动化验证通过指标**：
+  - `gate:lock`（32 项内核锁定文件零变动）：PASS
+  - `gate:purity` / `gate:deps` / `gate:models`：PASS
+  - 15 个 Workspace 全仓 `npm run typecheck` + 前后端生产构建：PASS
+  - 前端全量 Vitest 单元测试：**452 / 452 套测试文件（4139 / 4139 条测试用例）100% 通过**
+  - 跨四端 CDP 真机视觉回归：**36 / 36 张 2x Retina 截图通过（`fixedDrift === 0px`、深夜 `--paper-surface === #F1EFE9`、零横向溢出、零工程黑话外泄）**
