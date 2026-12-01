@@ -7,9 +7,9 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useStudentMe } from "@/features/auth/student-auth";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import {
-  filterAssignmentList,
-  parseAssignmentListUrl,
-} from "@/features/student/assignment-list-filters";
+  selectStudentTodayFocus,
+  type StudentWrongCounts,
+} from "@/features/student/select-student-today-focus";
 import {
   useStudentAssignments,
   useStudentCourses,
@@ -24,77 +24,17 @@ import {
   StudentSectionLink,
   StudentSectionTitle,
 } from "@/features/student/student-ui";
-import {
-  isConquered,
-  loadWrongMasteryStandard,
-} from "@/features/student/wrong-mastery";
+import { loadWrongMasteryStandard } from "@/features/student/wrong-mastery";
 import { portalCapabilitiesOf } from "@/portals/registry";
-
-/**
- * /s/home 学生首页（T2A.5 改版 + 2026-10 IA 调整 + 2026-10 UI 打磨）：
- * 问候横幅 + 待完成作业 + 错题本概览 + 我的课程卡片。首页呈现学生要做的
- * 三件事：要做的（作业）、要复习的（错题）、在学的（课程）；「我的记录」
- * 只在顶栏导航，不在首页重复（去重复入口）。
- * - 问候横幅：姓名 + 今日待办一句话（待完成作业数 / 待复习错题数）；
- * - 「我的作业」：只展示最新两份待完成作业，其余由独立列表筛选浏览，
- *   卡片含标题/单元/题数/截止北京时间（48 小时内与过期高亮）/状态徽章；
- * - 「错题本」：概览卡（待复习/已攻克计数 + 去复习入口；数据为全量形态
- *   includeResolved=true 前端分流计数，攻克标准与 /s/wrong 页共用
- *   wrong-mastery.ts 同一口径——严格默认=连续做对 2 次，宽松=做对 1 次）；
- * - 「我的课程」：课程卡片（进度条），分区标题右侧「按讲义浏览」二级入口。
- * 布局：竖屏单栏（作业 → 错题本 → 课程）；横屏（lg:）作业在左，
- * 错题本与课程在右列。顶部姓名与退出在 StudentLayout。
- */
-
-/** 错题本待复习计数（首页横幅与概览卡共用同一份查询缓存） */
-function useWrongCounts() {
-  // 全量形态（含已攻克）拉一次，前端分流计数——单学生错题规模有限（D11 口径）。
-  // 攻克标准与 /s/wrong 页共用同一函数（wrong-mastery.ts，本设备 localStorage）
-  const wrongQuery = useStudentWrongQuestions({ includeResolved: true });
-  const standard = useMemo(() => loadWrongMasteryStandard(), []);
-  const counts = useMemo(() => {
-    const questions = wrongQuery.data?.questions;
-    if (questions === undefined) return null;
-    const pending = questions.filter(
-      (question) => !isConquered(question, standard),
-    ).length;
-    return {
-      total: questions.length,
-      pending,
-      conquered: questions.length - pending,
-    };
-  }, [wrongQuery.data, standard]);
-  return { wrongQuery, counts };
-}
 
 /** 问候横幅：姓名 + 今日待办一句话（数据未到时只显示问候） */
 function GreetingBanner({
-  todoCount,
-  wrongPending,
+  title,
+  summary,
 }: {
-  todoCount: number | null;
-  wrongPending: number | null;
+  title: string;
+  summary: string;
 }) {
-  const meQuery = useStudentMe();
-  const name = meQuery.data?.displayName ?? "同学";
-  const capabilities = portalCapabilitiesOf(
-    "student",
-    meQuery.data?.accountKind ?? "personal",
-  );
-  let summary = capabilities.assignments
-    ? "看看今天要做什么吧。"
-    : "可以去课程里看看讲义，或者复习一下错题。";
-  if (capabilities.assignments && todoCount !== null) {
-    const parts: string[] = [];
-    if (todoCount > 0) parts.push(`${todoCount} 份作业待完成`);
-    if (wrongPending !== null && wrongPending > 0) {
-      parts.push(`${wrongPending} 道错题待复习`);
-    }
-    summary =
-      parts.length > 0
-        ? `今天有 ${parts.join("，")}。`
-        : "作业都完成了，可以去课程里看看讲义，或者复习一下错题。";
-  }
   return (
     <section
       aria-label="今日概览"
@@ -107,7 +47,7 @@ function GreetingBanner({
         <Sparkles className="size-6" />
       </span>
       <div className="min-w-0">
-        <h1 className="text-lg font-semibold">{name}，你好</h1>
+        <h1 className="text-lg font-semibold">{title}</h1>
         <p className="mt-0.5 text-sm text-white/90">{summary}</p>
       </div>
     </section>
@@ -118,7 +58,10 @@ function GreetingBanner({
 function WrongQuestionsOverview({
   wrongQuery,
   counts,
-}: ReturnType<typeof useWrongCounts>) {
+}: {
+  wrongQuery: ReturnType<typeof useStudentWrongQuestions>;
+  counts: StudentWrongCounts | null;
+}) {
   const routes = usePortalRoutes();
 
   if (wrongQuery.isPending) {
@@ -156,7 +99,6 @@ function WrongQuestionsOverview({
         </div>
       ) : (
         <div className="flex flex-col gap-3">
-          {/* 两格大数字（读屏用下方整句） */}
           <div aria-hidden className="grid grid-cols-2 gap-2">
             <div className="rounded-xl bg-orange-50 px-3 py-2.5 dark:bg-orange-500/10">
               <p className="text-2xl font-bold text-orange-600 dark:text-orange-300">
@@ -195,7 +137,6 @@ function WrongQuestionsOverview({
 
 export default function StudentHomePage() {
   const routes = usePortalRoutes();
-
   const me = useStudentMe();
   const capabilities = portalCapabilitiesOf(
     "student",
@@ -205,25 +146,32 @@ export default function StudentHomePage() {
     enabled: me.isSuccess && capabilities.assignments,
   });
   const coursesQuery = useStudentCourses();
-  const wrong = useWrongCounts();
+  const wrongQuery = useStudentWrongQuestions({ includeResolved: true });
+  const masteryStandard = useMemo(() => loadWrongMasteryStandard(), []);
 
-  const todo = useMemo(
+  const focus = useMemo(
     () =>
-      assignmentsQuery.data
-        ? filterAssignmentList(
-            assignmentsQuery.data.assignments,
-            parseAssignmentListUrl(new URLSearchParams()),
-          )
-        : null,
-    [assignmentsQuery.data],
+      selectStudentTodayFocus({
+        displayName: me.data?.displayName,
+        assignmentsEnabled: capabilities.assignments,
+        assignments: assignmentsQuery.data?.assignments,
+        wrongQuestions: wrongQuery.data?.questions,
+        masteryStandard,
+      }),
+    [
+      me.data?.displayName,
+      capabilities.assignments,
+      assignmentsQuery.data?.assignments,
+      wrongQuery.data?.questions,
+      masteryStandard,
+    ],
   );
-  const todoCount = todo?.length ?? null;
 
   return (
     <PageShellContainer width="standard" className="flex flex-col gap-6">
       <GreetingBanner
-        todoCount={todoCount}
-        wrongPending={wrong.counts?.pending ?? null}
+        title={focus.greetingTitle}
+        summary={focus.greetingSummary}
       />
 
       {me.data?.accountKind === "class" && (
@@ -237,7 +185,6 @@ export default function StudentHomePage() {
       )}
 
       <div className="flex flex-col gap-8 lg:flex-row lg:items-start lg:gap-8">
-        {/* 我的作业（主区，占 3/5；「我的记录」入口只在顶栏导航，不在此重复） */}
         {capabilities.assignments && (
           <section
             aria-labelledby="home-assignments"
@@ -252,8 +199,8 @@ export default function StudentHomePage() {
                   查看全部
                 </StudentSectionLink>
               }
-              {...(todoCount !== null && todoCount > 0
-                ? { count: todoCount }
+              {...(focus.todoCount !== null && focus.todoCount > 0
+                ? { count: focus.todoCount }
                 : {})}
             />
 
@@ -272,7 +219,7 @@ export default function StudentHomePage() {
               />
             )}
             {assignmentsQuery.data &&
-              (todo?.length === 0 ? (
+              (focus.todoAssignments?.length === 0 ? (
                 <StudentEmptyState
                   compact
                   icon={<ClipboardList />}
@@ -290,7 +237,7 @@ export default function StudentHomePage() {
                 />
               ) : (
                 <ul aria-label="最近待完成作业" className="flex flex-col gap-3">
-                  {todo?.slice(0, 2).map((assignment) => (
+                  {focus.featuredTodo.map((assignment) => (
                     <StudentAssignmentCard
                       key={assignment.id}
                       assignment={assignment}
@@ -301,7 +248,6 @@ export default function StudentHomePage() {
           </section>
         )}
 
-        {/* 右列（占 2/5）：错题本概览 + 我的课程 */}
         <div
           className={
             capabilities.assignments
@@ -309,17 +255,18 @@ export default function StudentHomePage() {
               : "grid w-full gap-8 lg:grid-cols-2"
           }
         >
-          {/* 错题本（2026-10 IA 调整：升为首页一级分区，入口 = 概览卡按钮；导航在顶栏） */}
           <section aria-labelledby="home-wrong">
             <StudentSectionTitle
               id="home-wrong"
               icon={<BookX aria-hidden />}
               title="错题本"
             />
-            <WrongQuestionsOverview {...wrong} />
+            <WrongQuestionsOverview
+              wrongQuery={wrongQuery}
+              counts={focus.wrongCounts}
+            />
           </section>
 
-          {/* 我的课程（「按讲义浏览」二级入口；顶栏导航已无讲义项） */}
           <section aria-labelledby="home-courses">
             <StudentSectionTitle
               id="home-courses"
