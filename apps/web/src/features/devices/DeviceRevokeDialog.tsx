@@ -47,19 +47,20 @@ export function DeviceRevokeDialog({
             {device
               ? `设备：${device.displayName}。`
               : "清理未能登记设备的旧登录，当前浏览器登录会保留。"}
-            移除后对应旧登录不能继续请求，重新登录仍可使用。
+            移除后对应旧登录失效，重新登录仍可正常使用。
           </DialogDescription>
         </DialogHeader>
-        <p className="text-sm">
-          {current
-            ? "这会退出当前视角。"
-            : "仅处理当前账号、当前视角的浏览器登录；若包含当前浏览器，会退出当前视角。"}
-          请先确认需要保留的工作已保存；本机未同步随笔和草稿不会被删除。
-        </p>
-        <p className="text-sm text-muted-foreground">
-          个人账号的另一视角不受影响。MCP、API token
-          和分享链接不会因此撤销；如需停用，请前往相应的AI连接设置。
-        </p>
+        <div className="space-y-2 rounded-lg border border-[var(--border-hairline)] bg-muted/40 p-3.5 text-[13px] leading-relaxed">
+          <p className="text-foreground">
+            {current
+              ? "这会退出当前视角。"
+              : "仅处理当前账号、当前视角的浏览器登录；若包含当前浏览器，会退出当前视角。"}
+            请先确认需要保留的工作已保存；本机未同步随笔和草稿不会被删除。
+          </p>
+          <p className="text-muted-foreground">
+            个人账号的另一视角不受影响。MCP、外部连接密钥和分享链接不会因此撤销；如需停用，请前往相应的 AI 连接设置。
+          </p>
+        </div>
         {error && (
           <p role="alert" className="text-sm text-destructive">
             {error}
@@ -67,7 +68,7 @@ export function DeviceRevokeDialog({
         )}
         <DialogFooter>
           <Button
-            className="min-h-11"
+            className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 px-4"
             type="button"
             variant="outline"
             onClick={onClose}
@@ -76,7 +77,7 @@ export function DeviceRevokeDialog({
             取消
           </Button>
           <Button
-            className="min-h-11"
+            className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 px-4"
             type="button"
             variant="destructive"
             onClick={() => void revoke()}

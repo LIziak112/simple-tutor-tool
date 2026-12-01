@@ -173,11 +173,11 @@ describe("我的设备", () => {
     fireEvent.click(screen.getByRole("button", { name: "确认合并" }));
     expect(await screen.findByText(/设备记录或登录状态已变化/)).toBeVisible();
     expect(screen.getByLabelText("旧设备记录")).toHaveTextContent(/原来源/);
+    expect(screen.getByRole("button", { name: "确认合并" })).toBeDisabled();
     const staleListbox = await openSelect(screen.getByLabelText("旧设备记录"));
     expect(
       within(staleListbox).getByRole("option", { name: /原来源（记录已变化/ }),
     ).toHaveAttribute("data-disabled");
-    expect(screen.getByRole("button", { name: "确认合并" })).toBeDisabled();
     expect(mergeDevicesApi).toHaveBeenCalledTimes(1);
   });
   it("有效未分配登录为零时仍可清理过期记录，按实际回执显示", async () => {

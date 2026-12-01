@@ -28,7 +28,7 @@ export function DeviceRenameDialog({
   async function save(value: string | null) {
     const parsed = deviceRenameSchema.safeParse({ name: value });
     if (!parsed.success) {
-      setError("名称需为1到80个字；也可恢复自动名称");
+      setError("名称需为 1 到 80 个字符；也可恢复自动名称");
       return;
     }
     setError(null);
@@ -50,7 +50,7 @@ export function DeviceRenameDialog({
         <DialogHeader>
           <DialogTitle>设备改名</DialogTitle>
           <DialogDescription>
-            自动名称：{device.automaticName}。自定义名称只用于本人识别设备。
+            自动识别名称：{device.automaticName}。自定义名称只用于本人识别设备。
           </DialogDescription>
         </DialogHeader>
         <form
@@ -58,19 +58,21 @@ export function DeviceRenameDialog({
             event.preventDefault();
             void save(name);
           }}
-          className="space-y-4"
+          className="space-y-3.5"
         >
-          <label htmlFor={id} className="text-sm font-medium">
-            设备名称
-          </label>
-          <Input
-            className="min-h-11"
-            id={id}
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            disabled={pending}
-            autoFocus
-          />
+          <div className="space-y-1.5">
+            <label htmlFor={id} className="text-sm font-medium">
+              设备名称
+            </label>
+            <Input
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
+              id={id}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              disabled={pending}
+              autoFocus
+            />
+          </div>
           {error && (
             <p role="alert" className="text-sm text-destructive">
               {error}
@@ -78,7 +80,7 @@ export function DeviceRenameDialog({
           )}
           <DialogFooter>
             <Button
-              className="min-h-11"
+              className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 px-4"
               type="button"
               variant="outline"
               disabled={pending}
@@ -86,7 +88,11 @@ export function DeviceRenameDialog({
             >
               恢复自动名称
             </Button>
-            <Button className="min-h-11" type="submit" disabled={pending}>
+            <Button
+              className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 px-4"
+              type="submit"
+              disabled={pending}
+            >
               保存名称
             </Button>
           </DialogFooter>

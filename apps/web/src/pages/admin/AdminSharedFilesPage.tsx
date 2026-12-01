@@ -61,11 +61,11 @@ export function AdminSharedFilesPage() {
   }, [files, effectiveQuery]);
 
   return (
-    <PageShellContainer width="standard" className="gap-4">
+    <PageShellContainer width="wide" className="gap-5">
       <PageHeader
         icon={FolderOpen}
         title="共享文件"
-        description="共享目录（DATA_DIR/shared/）内的全部文件；管理员可删除任意文件，含老师直接放进服务器的本地文件。"
+        description="全站共享目录内的讲义与练习文件一览；管理员可清理任意在线发布或直接放入服务器的本地文件。"
         actions={
           <div className="relative w-full sm:w-auto">
             <Search
@@ -78,7 +78,7 @@ export function AdminSharedFilesPage() {
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索文件名 / 标题 / 发布者"
               aria-label="搜索共享文件"
-              className="min-h-11 w-full pl-9 sm:w-64"
+              className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 w-full pl-9 text-sm sm:w-64"
             />
           </div>
         }
@@ -87,7 +87,7 @@ export function AdminSharedFilesPage() {
       {actionHint !== null ? (
         <p
           role="status"
-          className="rounded-lg bg-emerald-500/10 px-3 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
+          className="rounded-lg border border-emerald-600/20 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
         >
           {actionHint}
         </p>
@@ -95,7 +95,7 @@ export function AdminSharedFilesPage() {
       {actionError !== null ? (
         <p
           role="alert"
-          className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2.5 text-sm text-destructive"
+          className="flex items-start gap-2 rounded-lg border border-destructive/25 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive"
         >
           <CircleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
           {actionError}
@@ -103,13 +103,13 @@ export function AdminSharedFilesPage() {
       ) : null}
 
       {listQuery.data?.truncated ? (
-        <p className="rounded-lg bg-amber-500/10 px-3 py-2.5 text-sm text-amber-700 dark:text-amber-300">
-          目录文件过多，仅显示前 200 个。建议与老师们清理不再需要的文件。
+        <p className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-700 dark:text-amber-300">
+          目录文件较多，当前仅显示前 200 个。建议与老师们定期清理不再需要的文件。
         </p>
       ) : null}
       {listQuery.data !== undefined && listQuery.data.oversizeHidden > 0 ? (
-        <p className="rounded-lg bg-amber-500/10 px-3 py-2.5 text-sm text-amber-700 dark:text-amber-300">
-          有 {listQuery.data.oversizeHidden} 个超过 1MB
+        <p className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-700 dark:text-amber-300">
+          另有 {listQuery.data.oversizeHidden} 个超过 1MB
           的文件未列出（超出单文件上限）。
         </p>
       ) : null}
@@ -130,7 +130,7 @@ export function AdminSharedFilesPage() {
         <EmptyState
           icon={FolderOpen}
           title="共享目录还是空的"
-          description="老师发布单元 / 讲义、或把 .md 文件放进服务器的 DATA_DIR/shared/ 目录后，会出现在这里。"
+          description="老师在资源库发布单元或讲义，或将 Markdown 文件放入服务器共享目录后，会出现在这里。"
         />
       ) : filtered.length === 0 ? (
         <EmptyState
@@ -138,35 +138,49 @@ export function AdminSharedFilesPage() {
           title={`没有匹配「${query.trim()}」的文件`}
         />
       ) : (
-        <ul className="space-y-3" aria-label="共享文件列表">
+        <ul
+          className="divide-y divide-[var(--border-hairline)] overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-card shadow-[var(--card-shadow)]"
+          aria-label="共享文件列表"
+        >
           {filtered.map((file) => (
             <li
               key={file.filename}
-              className="oc-cv-row flex flex-wrap items-start justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-3.5 shadow-[var(--card-shadow)] transition-shadow hover:shadow-[var(--card-hover-shadow)]"
+              className="oc-cv-row flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-muted/25 sm:px-5"
             >
-              <div className="min-w-0 flex-1">
+              <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <SharedFileBadges file={file} />
-                  <h2 className="min-w-0 flex-1 truncate text-sm font-semibold">
+                  <h2 className="min-w-0 flex-1 truncate text-[14px] font-semibold text-foreground">
                     {file.title}
                   </h2>
                 </div>
-                <p
-                  className="mt-1.5 truncate font-mono text-xs text-muted-foreground"
-                  title={file.filename}
-                >
-                  {file.filename}
-                </p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {file.publisher === null ? (
-                    "本地文件（服务器直接放入）"
-                  ) : (
+                <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                  <span
+                    className="max-w-xs truncate font-mono text-[11px] sm:max-w-md"
+                    title={file.filename}
+                  >
+                    {file.filename}
+                  </span>
+                  <span aria-hidden>·</span>
+                  <span>
+                    {file.publisher === null ? (
+                      "本地文件（服务器放入）"
+                    ) : (
+                      <>
+                        发布者：
+                        <strong className="font-medium text-foreground">
+                          {file.publisher}
+                        </strong>
+                      </>
+                    )}
+                  </span>
+                  {file.kind !== "lecture" ? (
                     <>
-                      发布者：<strong>{file.publisher}</strong>
+                      <span aria-hidden>·</span>
+                      <span className="tabular-nums">{file.questionCount} 题</span>
                     </>
-                  )}
-                  {" · "}
-                  {file.kind !== "lecture" ? `${file.questionCount} 题 · ` : ""}
+                  ) : null}
+                  <span aria-hidden>·</span>
                   <span title={formatCnTime(file.publishedAt)}>
                     {formatRelativeTime(file.publishedAt)}
                   </span>
@@ -175,7 +189,7 @@ export function AdminSharedFilesPage() {
               <Button
                 type="button"
                 variant="ghost"
-                className="min-h-11 shrink-0 px-4 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                className="h-8.5 max-md:min-h-11 pointer-coarse:min-h-11 shrink-0 px-3 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
                 aria-label={`删除共享文件 ${file.filename}`}
                 onClick={(event) => {
                   deleteTriggerRef.current = event.currentTarget;
@@ -184,7 +198,7 @@ export function AdminSharedFilesPage() {
                   setDeleting(file);
                 }}
               >
-                <Trash2 aria-hidden />
+                <Trash2 aria-hidden className="size-3.5" />
                 删除
               </Button>
             </li>

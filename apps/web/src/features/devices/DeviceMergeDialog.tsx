@@ -9,7 +9,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { ApiError } from "@/lib/api-response";
 import {
   Select,
   SelectContent,
@@ -17,6 +16,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { ApiError } from "@/lib/api-response";
 
 /** 目标由保留设备决定；旧来源不预选，活跃来源明确二次确认。 */
 export function DeviceMergeDialog({
@@ -70,58 +70,59 @@ export function DeviceMergeDialog({
             ”及其名称，将选择的旧设备记录归入它。清除网站数据或换浏览器会产生新记录。
           </DialogDescription>
         </DialogHeader>
-        <label htmlFor={id} className="text-sm font-medium">
-          旧设备记录
-        </label>
-        <Select
-          value={sourceId}
-          disabled={pending}
-          onValueChange={(val) => {
-            setSelectedSource(
-              devices.find((item) => item.deviceId === val) ?? null,
-            );
-            setConfirmed(false);
-          }}
-        >
-          <SelectTrigger
-            id={id}
-            aria-label="旧设备记录"
-            className="min-h-11 w-full"
+        <div className="space-y-1.5">
+          <label htmlFor={id} className="text-sm font-medium">
+            旧设备记录
+          </label>
+          <Select
+            {...(selectedSource !== null
+              ? { value: selectedSource.deviceId }
+              : {})}
+            disabled={pending}
+            onValueChange={(val) => {
+              setSelectedSource(
+                devices.find((item) => item.deviceId === val) ?? null,
+              );
+              setConfirmed(false);
+            }}
           >
-            <SelectValue placeholder="请选择旧记录，建议选没有有效登录的记录" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="">
-              请选择旧记录，建议选没有有效登录的记录
-            </SelectItem>
-            {source === undefined && selectedSource !== null ? (
-              <SelectItem value={selectedSource.deviceId} disabled>
-                {selectedSource.displayName}（记录已变化，请重新选择）
-              </SelectItem>
-            ) : null}
-            {devices
-              .filter((item) => item.deviceId !== target.deviceId)
-              .sort((a, b) => a.activeSessionCount - b.activeSessionCount)
-              .map((item) => (
-                <SelectItem key={item.deviceId} value={item.deviceId}>
-                  {item.displayName}（{item.activeSessionCount}条有效登录）
+            <SelectTrigger
+              id={id}
+              aria-label="旧设备记录"
+              className="h-10 max-md:min-h-11 pointer-coarse:min-h-11 w-full"
+            >
+              <SelectValue placeholder="请选择旧记录，建议选没有有效登录的记录" />
+            </SelectTrigger>
+            <SelectContent>
+              {source === undefined && selectedSource !== null ? (
+                <SelectItem value={selectedSource.deviceId} disabled>
+                  {selectedSource.displayName}（记录已变化，请重新选择）
                 </SelectItem>
-              ))}
-          </SelectContent>
-        </Select>
-        <p className="text-sm text-muted-foreground">
-          合并后两个浏览器共用同一设备记录。后续使用时，一个浏览器的请求可能让另一个浏览器的旧登录失效；合并不可直接拆回。
+              ) : null}
+              {devices
+                .filter((item) => item.deviceId !== target.deviceId)
+                .sort((a, b) => a.activeSessionCount - b.activeSessionCount)
+                .map((item) => (
+                  <SelectItem key={item.deviceId} value={item.deviceId}>
+                    {item.displayName}（{item.activeSessionCount} 条有效登录）
+                  </SelectItem>
+                ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <p className="rounded-lg border border-[var(--border-hairline)] bg-muted/40 px-3.5 py-2.5 text-[13px] leading-relaxed text-muted-foreground">
+          合并后两个浏览器共用同一设备记录。后续使用时，一个浏览器的请求可能让另一个浏览器的旧登录失效；合并后不可直接拆回。
         </p>
         {active && (
-          <label className="flex min-h-11 items-start gap-2 text-sm">
+          <label className="flex min-h-10 cursor-pointer items-start gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[13px] text-amber-900 dark:text-amber-200">
             <input
               type="checkbox"
-              className="mt-1 size-4"
+              className="mt-0.5 size-4 shrink-0 accent-primary"
               checked={confirmed}
               onChange={(event) => setConfirmed(event.target.checked)}
               disabled={pending}
             />
-            我已了解旧记录仍在使用，合并可能使另一浏览器登录失效
+            <span>我已了解旧记录仍在使用，合并可能使另一浏览器登录失效</span>
           </label>
         )}
         {error && (
@@ -131,7 +132,7 @@ export function DeviceMergeDialog({
         )}
         <DialogFooter>
           <Button
-            className="min-h-11"
+            className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 px-4"
             type="button"
             variant="outline"
             onClick={onClose}
@@ -140,7 +141,7 @@ export function DeviceMergeDialog({
             取消
           </Button>
           <Button
-            className="min-h-11"
+            className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 px-4"
             type="button"
             disabled={
               pending ||

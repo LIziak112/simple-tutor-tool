@@ -27,7 +27,7 @@ export function PersonalInviteCodeCard() {
       <div
         role="status"
         aria-label="正在加载个人学习邀请码"
-        className="h-28 animate-pulse rounded-xl border border-border bg-muted/50"
+        className="min-h-44 animate-pulse rounded-xl border border-[var(--border-hairline)] bg-muted/40"
       />
     );
   }
@@ -35,7 +35,7 @@ export function PersonalInviteCodeCard() {
     return (
       <div
         role="alert"
-        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-5 shadow-[var(--card-shadow)]"
       >
         <p className="flex items-center gap-2 text-sm text-destructive">
           <TriangleAlert aria-hidden className="size-4 shrink-0" />
@@ -46,7 +46,7 @@ export function PersonalInviteCodeCard() {
         </p>
         <Button
           variant="outline"
-          className="min-h-11"
+          className="h-9 max-md:min-h-11 pointer-coarse:min-h-11"
           onClick={() => void settingsQuery.refetch()}
         >
           重试
@@ -78,80 +78,86 @@ export function PersonalInviteCodeCard() {
     <form
       onSubmit={handleSave}
       noValidate
-      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 text-card-foreground"
+      className="flex flex-col justify-between gap-4 rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-card-foreground shadow-[var(--card-shadow)]"
     >
-      <div className="min-w-0">
-        <p className="flex items-center gap-1.5 text-sm font-medium">
-          <KeyRound aria-hidden className="size-4" />
-          个人学习注册（邀请码）
-        </p>
-        <p className="mt-1 text-xs text-muted-foreground">
-          当前状态：
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-[15px] font-semibold text-foreground">
+            <KeyRound aria-hidden className="size-4 shrink-0 text-primary" />
+            个人学习注册（邀请码）
+          </h2>
           <span
             data-testid="personal-registration-state"
-            className={
+            className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${
               open
-                ? "font-medium text-primary"
-                : "font-medium text-muted-foreground"
-            }
+                ? "border-emerald-600/20 bg-emerald-600/10 text-emerald-700 dark:text-emerald-400"
+                : "border-[var(--border-hairline)] bg-muted text-muted-foreground"
+            }`}
           >
             {open ? "开放中" : "已关闭"}
           </span>
-          。配置邀请码后，个人学习者可在登录页凭邀请码自助注册（一个账号 =
-          学习视角 + 管理视角，一枚 AI Token）；清空即关闭。已注册账号不受影响。
+        </div>
+        <p className="text-[13px] leading-relaxed text-muted-foreground">
+          配置邀请码后，自学者可在登录页凭邀请码自助注册（同一账号兼具专注做题视角与题库管理视角）；关闭后仅暂停新注册，已注册账号不受影响。
         </p>
       </div>
-      <div className="flex flex-wrap items-end gap-2">
-        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-          <label htmlFor="personal-invite-code" className="text-sm font-medium">
-            邀请码
-          </label>
-          <Input
-            id="personal-invite-code"
-            type="text"
-            name="personalInviteCode"
-            autoComplete="off"
-            placeholder="1–64 个字符，发给需要注册的人"
-            value={draft}
-            aria-invalid={shownError != null}
-            onChange={(e) => setDraft(e.target.value)}
-            disabled={update.isPending}
-            className="min-h-11"
-          />
-        </div>
-        <Button
-          type="submit"
-          className="min-h-11 px-4"
-          disabled={update.isPending || draft.trim().length === 0}
-        >
-          {update.isPending ? (
-            <>
-              <Loader2 aria-hidden className="animate-spin" />
-              正在保存…
-            </>
-          ) : open ? (
-            "更新邀请码"
-          ) : (
-            "保存并开放个人注册"
-          )}
-        </Button>
-        {open && (
+
+      <div className="space-y-2.5 border-t border-[var(--border-hairline)] pt-3.5">
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="flex min-w-44 flex-1 flex-col gap-1.5">
+            <label
+              htmlFor="personal-invite-code"
+              className="text-xs font-medium text-muted-foreground"
+            >
+              邀请码
+            </label>
+            <Input
+              id="personal-invite-code"
+              type="text"
+              name="personalInviteCode"
+              autoComplete="off"
+              placeholder="1–64 个字符，发给需要注册的自学者"
+              value={draft}
+              aria-invalid={shownError != null}
+              onChange={(e) => setDraft(e.target.value)}
+              disabled={update.isPending}
+              className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 font-mono text-[13px]"
+            />
+          </div>
           <Button
-            type="button"
-            variant="outline"
-            className="min-h-11 px-4"
-            disabled={update.isPending}
-            onClick={handleClose}
+            type="submit"
+            className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 shrink-0 px-4"
+            disabled={update.isPending || draft.trim().length === 0}
           >
-            关闭个人注册
+            {update.isPending ? (
+              <>
+                <Loader2 aria-hidden className="animate-spin" />
+                正在保存…
+              </>
+            ) : open ? (
+              "更新邀请码"
+            ) : (
+              "保存并开放个人注册"
+            )}
           </Button>
+          {open && (
+            <Button
+              type="button"
+              variant="outline"
+              className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 shrink-0 px-3.5"
+              disabled={update.isPending}
+              onClick={handleClose}
+            >
+              关闭个人注册
+            </Button>
+          )}
+        </div>
+        {shownError != null && (
+          <p role="alert" className="text-xs text-destructive">
+            {shownError}
+          </p>
         )}
       </div>
-      {shownError != null && (
-        <p role="alert" className="text-sm text-destructive">
-          {shownError}
-        </p>
-      )}
     </form>
   );
 }
