@@ -12,6 +12,7 @@ import {
   Search,
   TriangleAlert,
 } from "lucide-react";
+import { SplitWorkbench } from "@/components/shell/SplitWorkbench";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -35,7 +36,10 @@ import {
   dueRelativeHint,
 } from "@/features/assignments/assignment-compose-text";
 import { courseItemStatusLabel } from "@/features/courses/CourseCatalogTab";
-import { AssignmentComposeSelectedListCard } from "./AssignmentComposeSummaryCard";
+import {
+  AssignmentComposeSelectedListCard,
+  AssignmentComposeSummaryCard,
+} from "./AssignmentComposeSummaryCard";
 import { AssignmentRecipientsStep } from "./AssignmentRecipientsStep";
 import { DiscardConfirmDialog } from "./DiscardConfirmDialog";
 import {
@@ -60,131 +64,152 @@ export function AssignmentComposeWizard({
       open
       onOpenChange={(open) => (open ? undefined : wizard.requestClose())}
     >
-      <DialogContent className="sm:max-w-3xl">
-        <DialogHeader>
-          <DialogTitle>布置作业</DialogTitle>
-          <DialogDescription>
-            三步完成：选择对象 → 选择练习单元 → 确认布置。
-          </DialogDescription>
-          <ol className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
-            {STEP_LABELS.map((label, index) => (
-              <li
-                key={label}
-                aria-current={wizard.step === index + 1 ? "step" : undefined}
-                className={
-                  wizard.step === index + 1
-                    ? "font-semibold text-primary"
-                    : "text-muted-foreground"
-                }
-              >
-                {label}
-                {index < STEP_LABELS.length - 1 && (
-                  <span aria-hidden className="ml-2 text-muted-foreground">
-                    →
-                  </span>
-                )}
-              </li>
-            ))}
-          </ol>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-3xl xl:max-w-[1140px]">
+        <DialogHeader className="border-b border-[var(--border-hairline)] pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 pr-8">
+            <div>
+              <DialogTitle>布置作业</DialogTitle>
+              <DialogDescription>
+                三步完成：选择对象 → 选择练习单元 → 确认布置。
+              </DialogDescription>
+            </div>
+            <ol className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-muted/50 px-2.5 py-1 text-xs">
+              {STEP_LABELS.map((label, index) => (
+                <li
+                  key={label}
+                  aria-current={wizard.step === index + 1 ? "step" : undefined}
+                  className={
+                    wizard.step === index + 1
+                      ? "rounded-md bg-card px-2 py-0.5 font-semibold text-primary shadow-2xs"
+                      : "px-1.5 py-0.5 text-muted-foreground"
+                  }
+                >
+                  {label}
+                  {index < STEP_LABELS.length - 1 && (
+                    <span aria-hidden className="ml-1.5 text-muted-foreground">
+                      →
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </div>
         </DialogHeader>
 
-        {wizard.step === 1 && (
-          <AssignmentRecipientsStep
-            coursesQuery={wizard.coursesQuery}
-            studentsQuery={wizard.studentsQuery}
-            detailQuery={wizard.detailQuery}
-            courseId={wizard.courseId}
-            studentIds={wizard.studentIds}
-            loadingBase={wizard.loadingBase}
-            refreshingRoster={
-              wizard.detailQuery.isFetching && wizard.rosterConflict !== null
-            }
-            rosterNotice={
-              wizard.rosterConflict ??
-              (wizard.rosterChanged
-                ? "课程名单已变更，请重新确认指派学生"
-                : null)
-            }
-            onCourseChange={wizard.handleCourseChange}
-            onToggleStudent={wizard.toggleStudent}
-          />
-        )}
+        <SplitWorkbench
+          asideAriaLabel="当前布置实时摘要"
+          aside={
+            <AssignmentComposeSummaryCard
+              courseName={wizard.courseName}
+              studentCount={wizard.studentIds.size}
+              selectedUnits={wizard.selectedUnits}
+              totalQuestions={wizard.totalQuestions}
+              mergedTypeEntries={wizard.mergedTypeEntries}
+              unitGrouping={wizard.unitGrouping}
+              feedbackChoice={wizard.feedbackChoice}
+              allowRedo={wizard.allowRedo}
+              dueLocal={wizard.dueLocal}
+            />
+          }
+        >
+          {wizard.step === 1 && (
+            <AssignmentRecipientsStep
+              coursesQuery={wizard.coursesQuery}
+              studentsQuery={wizard.studentsQuery}
+              detailQuery={wizard.detailQuery}
+              courseId={wizard.courseId}
+              studentIds={wizard.studentIds}
+              loadingBase={wizard.loadingBase}
+              refreshingRoster={
+                wizard.detailQuery.isFetching && wizard.rosterConflict !== null
+              }
+              rosterNotice={
+                wizard.rosterConflict ??
+                (wizard.rosterChanged
+                  ? "课程名单已变更，请重新确认指派学生"
+                  : null)
+              }
+              onCourseChange={wizard.handleCourseChange}
+              onToggleStudent={wizard.toggleStudent}
+            />
+          )}
 
-        {wizard.step === 2 && (
-          <StepContent
-            courseId={wizard.courseId}
-            courseUnitItems={wizard.courseUnitItems}
-            detailPending={wizard.detailQuery.isPending}
-            detailError={
-              wizard.detailQuery.isError
-                ? wizard.detailQuery.error instanceof Error
-                  ? wizard.detailQuery.error.message
-                  : "课程目录加载失败，请稍后重试"
-                : null
-            }
-            detailRefetch={() => void wizard.detailQuery.refetch()}
-            libraryUnits={wizard.libraryUnits}
-            libraryPending={wizard.libraryUnitsQuery.isPending}
-            libraryError={
-              wizard.libraryUnitsQuery.isError
-                ? wizard.libraryUnitsQuery.error instanceof Error
-                  ? wizard.libraryUnitsQuery.error.message
-                  : "加载失败"
-                : null
-            }
-            folders={wizard.foldersQuery.data?.folders ?? []}
-            selectedUnitIds={wizard.selectedUnitIds}
-            selectedUnits={wizard.selectedUnits}
-            totalQuestions={wizard.totalQuestions}
-            mergedTypeEntries={wizard.mergedTypeEntries}
-            activeTab={wizard.activeTab}
-            folderId={wizard.folderId}
-            search={wizard.search}
-            onTabChange={wizard.setTab}
-            onFolderChange={wizard.setFolderId}
-            onSearchChange={wizard.setSearch}
-            onToggleUnit={wizard.toggleUnit}
-            onMoveUnit={wizard.moveUnit}
-            onReorderUnits={wizard.setSelectedUnitIds}
-          />
-        )}
+          {wizard.step === 2 && (
+            <StepContent
+              courseId={wizard.courseId}
+              courseUnitItems={wizard.courseUnitItems}
+              detailPending={wizard.detailQuery.isPending}
+              detailError={
+                wizard.detailQuery.isError
+                  ? wizard.detailQuery.error instanceof Error
+                    ? wizard.detailQuery.error.message
+                    : "课程目录加载失败，请稍后重试"
+                  : null
+              }
+              detailRefetch={() => void wizard.detailQuery.refetch()}
+              libraryUnits={wizard.libraryUnits}
+              libraryPending={wizard.libraryUnitsQuery.isPending}
+              libraryError={
+                wizard.libraryUnitsQuery.isError
+                  ? wizard.libraryUnitsQuery.error instanceof Error
+                    ? wizard.libraryUnitsQuery.error.message
+                    : "加载失败"
+                  : null
+              }
+              folders={wizard.foldersQuery.data?.folders ?? []}
+              selectedUnitIds={wizard.selectedUnitIds}
+              selectedUnits={wizard.selectedUnits}
+              totalQuestions={wizard.totalQuestions}
+              mergedTypeEntries={wizard.mergedTypeEntries}
+              activeTab={wizard.activeTab}
+              folderId={wizard.folderId}
+              search={wizard.search}
+              onTabChange={wizard.setTab}
+              onFolderChange={wizard.setFolderId}
+              onSearchChange={wizard.setSearch}
+              onToggleUnit={wizard.toggleUnit}
+              onMoveUnit={wizard.moveUnit}
+              onReorderUnits={wizard.setSelectedUnitIds}
+            />
+          )}
 
-        {wizard.step === 3 && (
-          <StepConfirm
-            courseName={wizard.courseName}
-            studentCount={wizard.studentIds.size}
-            selectedUnits={wizard.selectedUnits}
-            totalQuestions={wizard.totalQuestions}
-            title={wizard.title}
-            dueLocal={wizard.dueLocal}
-            unitGrouping={wizard.unitGrouping}
-            feedbackChoice={wizard.feedbackChoice}
-            allowRedo={wizard.allowRedo}
-            onAllowRedoChange={wizard.setAllowRedo}
-            checkPending={wizard.checkMutation.isPending}
-            checkError={
-              wizard.checkMutation.isError
-                ? wizard.checkMutation.error instanceof Error
-                  ? wizard.checkMutation.error.message
-                  : "网络异常"
-                : null
-            }
-            checkHints={wizard.checkMutation.data?.hints ?? []}
-            mutationError={wizard.mutationError}
-            pending={wizard.createMutation.isPending}
-            onTitleChange={wizard.setTitle}
-            onDueChange={wizard.setDueLocal}
-            onUnitGroupingChange={wizard.setUnitGrouping}
-            onFeedbackChoiceChange={wizard.setFeedbackChoice}
-            onSubmit={wizard.handleSubmit}
-          />
-        )}
+          {wizard.step === 3 && (
+            <StepConfirm
+              courseName={wizard.courseName}
+              studentCount={wizard.studentIds.size}
+              selectedUnits={wizard.selectedUnits}
+              totalQuestions={wizard.totalQuestions}
+              title={wizard.title}
+              dueLocal={wizard.dueLocal}
+              unitGrouping={wizard.unitGrouping}
+              feedbackChoice={wizard.feedbackChoice}
+              allowRedo={wizard.allowRedo}
+              onAllowRedoChange={wizard.setAllowRedo}
+              checkPending={wizard.checkMutation.isPending}
+              checkError={
+                wizard.checkMutation.isError
+                  ? wizard.checkMutation.error instanceof Error
+                    ? wizard.checkMutation.error.message
+                    : "网络异常"
+                  : null
+              }
+              checkHints={wizard.checkMutation.data?.hints ?? []}
+              mutationError={wizard.mutationError}
+              pending={wizard.createMutation.isPending}
+              onTitleChange={wizard.setTitle}
+              onDueChange={wizard.setDueLocal}
+              onUnitGroupingChange={wizard.setUnitGrouping}
+              onFeedbackChoiceChange={wizard.setFeedbackChoice}
+              onSubmit={wizard.handleSubmit}
+            />
+          )}
+        </SplitWorkbench>
 
-        <DialogFooter>
+        <DialogFooter className="border-t border-[var(--border-hairline)] pt-3">
           <Button
             type="button"
             variant="outline"
-            className="min-h-11"
+            className="min-h-10 pointer-coarse:min-h-11"
             onClick={wizard.requestClose}
             disabled={wizard.createMutation.isPending}
           >
@@ -194,7 +219,7 @@ export function AssignmentComposeWizard({
             <Button
               type="button"
               variant="outline"
-              className="min-h-11"
+              className="min-h-10 pointer-coarse:min-h-11"
               onClick={() => wizard.setStep(wizard.step === 3 ? 2 : 1)}
               disabled={wizard.createMutation.isPending}
             >
@@ -204,7 +229,7 @@ export function AssignmentComposeWizard({
           {wizard.step === 1 && (
             <Button
               type="button"
-              className="min-h-11 px-4"
+              className="min-h-10 px-5 pointer-coarse:min-h-11"
               disabled={
                 wizard.loadingBase ||
                 wizard.rosterUnavailable ||
@@ -218,7 +243,7 @@ export function AssignmentComposeWizard({
           {wizard.step === 2 && (
             <Button
               type="button"
-              className="min-h-11 px-4"
+              className="min-h-10 px-5 pointer-coarse:min-h-11"
               disabled={wizard.selectedUnitIds.length === 0}
               onClick={wizard.goToStep3}
             >
@@ -315,13 +340,13 @@ function StepContent({
         <div
           role="tablist"
           aria-label="内容来源"
-          className="flex flex-wrap gap-2"
+          className="flex flex-wrap items-center gap-2"
         >
           <Button
             role="tab"
             aria-selected={activeTab === "course"}
             variant={activeTab === "course" ? "secondary" : "outline"}
-            className="min-h-11"
+            className="min-h-10 pointer-coarse:min-h-11"
             disabled={courseId === ""}
             onClick={() => onTabChange("course")}
           >
@@ -332,7 +357,7 @@ function StepContent({
             role="tab"
             aria-selected={activeTab === "library"}
             variant={activeTab === "library" ? "secondary" : "outline"}
-            className="min-h-11"
+            className="min-h-10 pointer-coarse:min-h-11"
             onClick={() => onTabChange("library")}
           >
             <Library aria-hidden />
@@ -363,37 +388,37 @@ function StepContent({
               </Button>
             </div>
           ) : courseUnitItems.length === 0 ? (
-            <p className="rounded-lg border border-dashed border-border px-3 py-8 text-center text-sm text-muted-foreground">
+            <p className="rounded-lg border border-dashed border-[var(--border-hairline)] px-3 py-8 text-center text-sm text-muted-foreground">
               该课程目录还没有可布置的练习单元（已删除与无题目的条目不列出）。
             </p>
           ) : (
             <ul
               aria-label="本课程练习单元列表"
-              className="flex max-h-72 flex-col gap-1 overflow-y-auto rounded-lg border border-border p-1"
+              className="flex max-h-72 flex-col gap-1 overflow-y-auto rounded-xl border border-[var(--border-hairline)] bg-card p-1.5"
             >
               {courseUnitItems.map((item) => {
                 const unitId = item.refId ?? item.title;
                 const selected = selectedUnitIds.includes(unitId);
                 return (
                   <li key={unitId}>
-                    <label className="flex min-h-11 cursor-pointer items-center gap-3 rounded-md px-3 py-2 text-sm outline-none select-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50">
+                    <label className="flex min-h-10 cursor-pointer items-center gap-3 rounded-lg px-2.5 py-1.5 text-sm outline-none select-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11">
                       <input
                         type="checkbox"
-                        className="size-5 accent-primary"
+                        className="size-4 accent-primary"
                         checked={selected}
                         onChange={(e) => onToggleUnit(unitId, e.target.checked)}
                       />
-                      <span className="min-w-0 flex-1 truncate">
+                      <span className="min-w-0 flex-1 truncate font-medium">
                         {item.title}
                       </span>
                       <span className="shrink-0 rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
                         {courseItemStatusLabel(item)}
                       </span>
-                      <span className="shrink-0 text-xs text-muted-foreground">
+                      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
                         {item.questionCount ?? 0} 题
                       </span>
                       {selected && (
-                        <span className="shrink-0 rounded-md bg-primary/10 px-2 py-0.5 text-xs text-primary">
+                        <span className="shrink-0 rounded-md bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
                           已选
                         </span>
                       )}
@@ -425,7 +450,7 @@ function StepContent({
                 <SelectTrigger
                   id="wizard-folder"
                   aria-label="文件夹筛选"
-                  className="min-h-11 min-w-40 sm:w-44"
+                  className="min-h-10 min-w-36 pointer-coarse:min-h-11 sm:w-40"
                 >
                   <SelectValue />
                 </SelectTrigger>
@@ -449,21 +474,21 @@ function StepContent({
                 </label>
                 <Input
                   id="wizard-search"
-                  className="min-h-11 pl-9"
+                  className="min-h-10 pl-9 pointer-coarse:min-h-11"
                   value={search}
                   onChange={(e) => onSearchChange(e.target.value)}
-                  placeholder="搜索单元标题 / id / 主题 / 考点"
+                  placeholder="搜索单元标题 / 标识 / 主题 / 考点"
                 />
               </div>
             </div>
             {filteredLibraryUnits.length === 0 ? (
-              <p className="rounded-lg border border-dashed border-border px-3 py-8 text-center text-sm text-muted-foreground">
+              <p className="rounded-lg border border-dashed border-[var(--border-hairline)] px-3 py-8 text-center text-sm text-muted-foreground">
                 资源库没有符合筛选的单元。可先到「导入」添加练习。
               </p>
             ) : (
               <ul
                 aria-label="资源库单元列表"
-                className="flex max-h-72 flex-col gap-1 overflow-y-auto rounded-lg border border-border p-1"
+                className="flex max-h-72 flex-col gap-1 overflow-y-auto rounded-xl border border-[var(--border-hairline)] bg-card p-1.5"
               >
                 {filteredLibraryUnits.map((unit) => {
                   const selected = selectedUnitIds.includes(unit.id);
@@ -472,15 +497,15 @@ function StepContent({
                   return (
                     <li key={unit.id}>
                       <label
-                        className={`flex min-h-11 items-center gap-3 rounded-md px-3 py-2 text-sm ${
+                        className={`flex min-h-10 items-center gap-3 rounded-lg px-2.5 py-1.5 text-sm pointer-coarse:min-h-11 ${
                           empty
                             ? "cursor-not-allowed text-muted-foreground"
-                            : "cursor-pointer outline-none select-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50"
+                            : "cursor-pointer outline-none select-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
                         }`}
                       >
                         <input
                           type="checkbox"
-                          className="size-5 accent-primary"
+                          className="size-4 accent-primary"
                           disabled={empty}
                           checked={selected}
                           onChange={(e) =>
@@ -489,10 +514,10 @@ function StepContent({
                         />
                         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                           <span className="flex min-w-0 items-baseline gap-2">
-                            <span className="min-w-0 flex-1 truncate">
+                            <span className="min-w-0 flex-1 truncate font-medium">
                               {unit.title}
                             </span>
-                            <span className="shrink-0 text-xs text-muted-foreground">
+                            <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
                               {unit.questionCount} 题
                             </span>
                           </span>
@@ -508,7 +533,7 @@ function StepContent({
                           </span>
                         )}
                         {selected && (
-                          <span className="shrink-0 rounded-md bg-primary/10 px-2 py-0.5 text-xs text-primary">
+                          <span className="shrink-0 rounded-md bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
                             已选
                           </span>
                         )}
@@ -587,27 +612,27 @@ function StepConfirm({
   const releaseBlocked =
     feedbackChoice === "after_due" && dueLocal.length === 0;
   const optionClass = (selected: boolean): string =>
-    `flex min-h-11 flex-1 cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 text-sm outline-none select-none transition-colors has-[:focus-visible]:ring-3 has-[:focus-visible]:ring-ring/50 ${
+    `flex min-h-11 flex-1 cursor-pointer items-start gap-3 rounded-xl border px-3 py-2.5 text-sm outline-none select-none transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring ${
       selected
         ? "border-primary/50 bg-primary/5"
-        : "border-border hover:bg-muted/50"
+        : "border-[var(--border-hairline)] bg-card hover:bg-muted/50"
     }`;
 
   return (
     <section aria-label="第③步 确认布置" className="flex flex-col gap-4">
-      <div className="flex flex-col gap-2 rounded-xl border border-border p-3">
-        <p className="text-sm">
+      <div className="flex flex-col gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-3.5">
+        <p className="text-sm tabular-nums">
           对象：
           {courseName !== null
             ? `课程「${courseName}」成员（已选 ${studentCount} 人）`
             : `不按课程（已选 ${studentCount} 人）`}
         </p>
-        <p className="text-sm font-medium">
+        <p className="text-sm font-medium tabular-nums">
           作业内容（按作答顺序，共 {totalQuestions} 题）
         </p>
-        <ol className="flex flex-col gap-1">
+        <ol className="flex flex-col gap-0.5 tabular-nums">
           {selectedUnits.map((unit, index) => (
-            <li key={unit.unitId} className="text-sm text-muted-foreground">
+            <li key={unit.unitId} className="text-xs text-muted-foreground">
               {index + 1}. {unit.title}（{unit.questionCount} 题）
             </li>
           ))}
@@ -616,13 +641,13 @@ function StepConfirm({
 
       <form className="flex flex-col gap-4" onSubmit={onSubmit}>
         <fieldset className="flex flex-col gap-1.5">
-          <legend className="text-sm">作业组合方式</legend>
+          <legend className="text-sm font-medium">作业组合方式</legend>
           <div className="flex flex-col gap-2 sm:flex-row">
             <label className={optionClass(unitGrouping === "separate")}>
               <input
                 type="radio"
                 name="wizard-unit-grouping"
-                className="mt-0.5 size-5 shrink-0 accent-[var(--color-primary)]"
+                className="mt-0.5 size-4 shrink-0 accent-[var(--color-primary)]"
                 checked={unitGrouping === "separate"}
                 onChange={() => onUnitGroupingChange("separate")}
               />
@@ -637,7 +662,7 @@ function StepConfirm({
               <input
                 type="radio"
                 name="wizard-unit-grouping"
-                className="mt-0.5 size-5 shrink-0 accent-[var(--color-primary)]"
+                className="mt-0.5 size-4 shrink-0 accent-[var(--color-primary)]"
                 checked={unitGrouping === "merged"}
                 onChange={() => onUnitGroupingChange("merged")}
               />
@@ -652,13 +677,13 @@ function StepConfirm({
         </fieldset>
 
         <fieldset className="flex flex-col gap-1.5">
-          <legend className="text-sm">学生重做</legend>
+          <legend className="text-sm font-medium">学生重做</legend>
           <div className="flex flex-col gap-2 sm:flex-row">
             <label className={optionClass(allowRedo)}>
               <input
                 type="radio"
                 name="wizard-allow-redo"
-                className="mt-0.5 size-5 shrink-0 accent-[var(--color-primary)]"
+                className="mt-0.5 size-4 shrink-0 accent-[var(--color-primary)]"
                 checked={allowRedo}
                 onChange={() => onAllowRedoChange(true)}
               />
@@ -673,7 +698,7 @@ function StepConfirm({
               <input
                 type="radio"
                 name="wizard-allow-redo"
-                className="mt-0.5 size-5 shrink-0 accent-[var(--color-primary)]"
+                className="mt-0.5 size-4 shrink-0 accent-[var(--color-primary)]"
                 checked={!allowRedo}
                 onChange={() => onAllowRedoChange(false)}
               />
@@ -687,61 +712,63 @@ function StepConfirm({
           </div>
         </fieldset>
 
-        <div className="flex flex-col gap-1.5">
-          {unitGrouping === "separate" ? (
-            <>
-              <label htmlFor="wizard-title" className="text-sm">
-                作业标题（留空时每份使用各自单元的标题）
-              </label>
-              <Input
-                id="wizard-title"
-                value={title}
-                onChange={(e) => onTitleChange(e.target.value)}
-                placeholder="填写后每份标题为「标题·单元名」，留空则用各单元自己的标题"
-                maxLength={100}
-              />
-            </>
-          ) : (
-            <>
-              <label htmlFor="wizard-title" className="text-sm">
-                作业标题（留空使用默认标题）
-              </label>
-              <Input
-                id="wizard-title"
-                value={title}
-                onChange={(e) => onTitleChange(e.target.value)}
-                placeholder={`默认：${defaultTitle}`}
-                maxLength={100}
-              />
-            </>
-          )}
-        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="flex flex-col gap-1.5">
+            {unitGrouping === "separate" ? (
+              <>
+                <label htmlFor="wizard-title" className="text-sm font-medium">
+                  作业标题（留空时每份使用各自单元的标题）
+                </label>
+                <Input
+                  id="wizard-title"
+                  value={title}
+                  onChange={(e) => onTitleChange(e.target.value)}
+                  placeholder="填写后每份标题为「标题·单元名」，留空则用各单元自己的标题"
+                  maxLength={100}
+                />
+              </>
+            ) : (
+              <>
+                <label htmlFor="wizard-title" className="text-sm font-medium">
+                  作业标题（留空使用默认标题）
+                </label>
+                <Input
+                  id="wizard-title"
+                  value={title}
+                  onChange={(e) => onTitleChange(e.target.value)}
+                  placeholder={`默认：${defaultTitle}`}
+                  maxLength={100}
+                />
+              </>
+            )}
+          </div>
 
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor="wizard-due" className="text-sm">
-            截止时间（可选，北京时间）
-          </label>
-          <Input
-            id="wizard-due"
-            type="datetime-local"
-            value={dueLocal}
-            onChange={(e) => onDueChange(e.target.value)}
-          />
-          {dueHint && (
-            <p aria-live="polite" className="text-xs text-muted-foreground">
-              {dueHint}
-            </p>
-          )}
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="wizard-due" className="text-sm font-medium">
+              截止时间（可选，北京时间）
+            </label>
+            <Input
+              id="wizard-due"
+              type="datetime-local"
+              value={dueLocal}
+              onChange={(e) => onDueChange(e.target.value)}
+            />
+            {dueHint && (
+              <p aria-live="polite" className="text-xs text-muted-foreground">
+                {dueHint}
+              </p>
+            )}
+          </div>
         </div>
 
         <fieldset className="flex flex-col gap-1.5">
-          <legend className="text-sm">答案公布时机</legend>
+          <legend className="text-sm font-medium">答案公布时机</legend>
           <div className="flex flex-col gap-2 sm:flex-row">
             <label className={optionClass(feedbackChoice === "student_choice")}>
               <input
                 type="radio"
                 name="wizard-answer-release"
-                className="mt-0.5 size-5 shrink-0 accent-[var(--color-primary)]"
+                className="mt-0.5 size-4 shrink-0 accent-[var(--color-primary)]"
                 checked={feedbackChoice === "student_choice"}
                 onChange={() => onFeedbackChoiceChange("student_choice")}
               />
@@ -756,7 +783,7 @@ function StepConfirm({
               <input
                 type="radio"
                 name="wizard-answer-release"
-                className="mt-0.5 size-5 shrink-0 accent-[var(--color-primary)]"
+                className="mt-0.5 size-4 shrink-0 accent-[var(--color-primary)]"
                 checked={feedbackChoice === "after_submit"}
                 onChange={() => onFeedbackChoiceChange("after_submit")}
               />
@@ -771,7 +798,7 @@ function StepConfirm({
               <input
                 type="radio"
                 name="wizard-answer-release"
-                className="mt-0.5 size-5 shrink-0 accent-[var(--color-primary)]"
+                className="mt-0.5 size-4 shrink-0 accent-[var(--color-primary)]"
                 checked={feedbackChoice === "after_due"}
                 onChange={() => onFeedbackChoiceChange("after_due")}
               />
@@ -827,7 +854,7 @@ function StepConfirm({
 
         <Button
           type="submit"
-          className="min-h-11 px-4"
+          className="min-h-11 px-5"
           disabled={pending || releaseBlocked}
         >
           {pending ? (

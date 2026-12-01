@@ -13,6 +13,13 @@ import { useSearchParams } from "react-router";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { AssignmentComposeWizard } from "@/features/assignments/AssignmentComposeWizard";
 import { AssignmentEditDialog } from "@/features/assignments/AssignmentEditDialog";
 import {
@@ -22,31 +29,10 @@ import {
 import { DeleteConfirmDialog } from "@/features/content/DeleteConfirmDialog";
 import { useTeacherCourses } from "@/features/courses/course-queries";
 import { formatDueTime, formatRelativeTime } from "@/lib/time";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 
-/**
- * /t/assignments 作业页（T2.2；T2A.7 完整版）：
- * - 布置：三步向导（对象 → 内容 → 确认，见 AssignmentComposeWizard）；
- * - 列表：课程筛选（全部 / 无课程 / 各课程）+ 卡片（课程名、单元列表含已删标记、
- *   总题数、四态统计、内容锁定、「含已删除单元」标记）；
- * - 编辑：AssignmentEditDialog（名单状态徽章、增删与确认移出、锁定展示）；
- * - 课程页入口：?courseId=<uuid>&compose=1 → 预选该课程并直接打开向导，
- *   消费后 replace 清参避免刷新重复弹层；
- * - 删除为软删（作答保留，学生端立即不可见），二次确认文案说明后果。
- * 三态齐全（加载骨架 / 空态指引 / 错误重试），触控目标 ≥44px。
- */
-
-/** 课程页「布置作业」入口的 courseId 形状校验（UUID；不合法则忽略该参数） */
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** 课程筛选值：all = 全部；none = 无课程；其余为课程 UUID */
 type CourseFilter = "all" | "none" | string;
 
 export function AssignmentsPage() {
@@ -54,7 +40,6 @@ export function AssignmentsPage() {
   const [includeDeleted, setIncludeDeleted] = useState(false);
   const [courseFilter, setCourseFilter] = useState<CourseFilter>("all");
   const [composeOpen, setComposeOpen] = useState(false);
-  /** 向导预选课程（课程页入口带入；null = 从空白开始） */
   const [composeCourseId, setComposeCourseId] = useState<string | null>(null);
   const [editing, setEditing] = useState<TeacherAssignment | null>(null);
   const [deleting, setDeleting] = useState<TeacherAssignment | null>(null);
@@ -65,7 +50,6 @@ export function AssignmentsPage() {
     includeDeleted,
   );
 
-  // 课程页「布置作业」入口：挂载时消费一次 ?courseId&compose=1，随后 replace 清参
   const entryConsumed = useRef(false);
   useEffect(() => {
     if (entryConsumed.current) return;
@@ -85,29 +69,35 @@ export function AssignmentsPage() {
   }
 
   return (
-    <PageShellContainer as="section" width="standard" className="gap-6">
+    <PageShellContainer as="section" width="wide" className="gap-4">
       <PageHeader
         icon={ClipboardList}
         title="作业"
-        description="选择一个或多个练习单元布置给学生，随时查看与调整指派名单。"
+        description="按练习单元布置给班级或指定学生，实时跟踪提交与批改进度并管理指派名单。"
         primaryAction={
-          <Button className="min-h-11 px-4" onClick={() => openCompose(null)}>
+          <Button
+            className="min-h-10 px-4 pointer-coarse:min-h-11"
+            onClick={() => openCompose(null)}
+          >
             <ClipboardPen aria-hidden />
             布置作业
           </Button>
         }
       />
 
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <label htmlFor="assignment-course-filter" className="text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 shadow-[var(--card-shadow)]">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label
+            htmlFor="assignment-course-filter"
+            className="text-xs font-medium text-muted-foreground"
+          >
             课程筛选
           </label>
           <Select value={courseFilter} onValueChange={setCourseFilter}>
             <SelectTrigger
               id="assignment-course-filter"
               aria-label="课程筛选"
-              className="min-h-11 min-w-44"
+              className="min-h-9 min-w-44 text-xs pointer-coarse:min-h-11"
             >
               <SelectValue />
             </SelectTrigger>
@@ -121,22 +111,24 @@ export function AssignmentsPage() {
               ))}
             </SelectContent>
           </Select>
-        </div>
-        <div className="flex flex-col gap-2">
-          <p aria-live="polite" className="text-sm text-muted-foreground">
+          <p
+            aria-live="polite"
+            className="text-xs text-muted-foreground tabular-nums"
+          >
             {assignmentsQuery.data
               ? `共 ${assignmentsQuery.data.assignments.length} 份作业`
               : "…"}
           </p>
-          <Button
-            variant="outline"
-            className="min-h-11"
-            aria-pressed={includeDeleted}
-            onClick={() => setIncludeDeleted((v) => !v)}
-          >
-            {includeDeleted ? "只看未删除" : "显示已删除"}
-          </Button>
         </div>
+
+        <Button
+          variant="outline"
+          className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+          aria-pressed={includeDeleted}
+          onClick={() => setIncludeDeleted((v) => !v)}
+        >
+          {includeDeleted ? "只看未删除" : "显示已删除"}
+        </Button>
       </div>
 
       {assignmentsQuery.isPending && <AssignmentsSkeleton />}
@@ -144,7 +136,7 @@ export function AssignmentsPage() {
       {assignmentsQuery.isError && (
         <div
           role="alert"
-          className="flex flex-col items-start gap-3 rounded-xl border border-border bg-card p-5"
+          className="flex flex-col items-start gap-3 rounded-xl border border-destructive/30 bg-destructive/5 p-5"
         >
           <p className="flex items-center gap-2 text-sm font-medium text-destructive">
             <TriangleAlert aria-hidden className="size-4 shrink-0" />
@@ -157,7 +149,7 @@ export function AssignmentsPage() {
           </p>
           <Button
             variant="outline"
-            className="min-h-11"
+            className="min-h-10 pointer-coarse:min-h-11"
             onClick={() => void assignmentsQuery.refetch()}
           >
             重试
@@ -172,7 +164,7 @@ export function AssignmentsPage() {
             onCreate={() => openCompose(null)}
           />
         ) : (
-          <ul className="flex flex-col gap-3">
+          <ul className="space-y-2.5">
             {assignmentsQuery.data.assignments.map((assignment) => (
               <AssignmentCard
                 key={assignment.id}
@@ -209,23 +201,19 @@ export function AssignmentsPage() {
   );
 }
 
-// 供 App.tsx 路由级懒加载
 export default AssignmentsPage;
 
-// ---------- 加载 / 空态 ----------
-
-/** 加载骨架（不白屏；role=status 让读屏可感知加载中） */
 function AssignmentsSkeleton() {
   return (
     <div
       role="status"
       aria-label="正在加载作业"
-      className="flex flex-col gap-3"
+      className="flex flex-col gap-2.5"
     >
       {[0, 1, 2].map((i) => (
         <div
           key={i}
-          className="h-32 animate-pulse rounded-xl border border-border bg-muted/50"
+          className="h-28 animate-pulse rounded-xl border border-[var(--border-hairline)] bg-muted/50"
         />
       ))}
       <p className="text-sm text-muted-foreground">正在加载作业…</p>
@@ -233,7 +221,6 @@ function AssignmentsSkeleton() {
   );
 }
 
-/** 空态：解释 + 下一步动作（区分「还没有作业」与「当前筛选为空」） */
 function AssignmentsEmpty({
   filtered,
   onCreate,
@@ -242,7 +229,7 @@ function AssignmentsEmpty({
   onCreate: () => void;
 }) {
   return (
-    <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-card px-6 py-14 text-center">
+    <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-[var(--border-hairline)] bg-card px-6 py-14 text-center shadow-[var(--card-shadow)]">
       <ClipboardList aria-hidden className="size-10 text-muted-foreground" />
       {filtered ? (
         <>
@@ -255,8 +242,7 @@ function AssignmentsEmpty({
         <>
           <p className="text-sm font-medium">还没有作业</p>
           <p className="max-w-sm text-sm text-muted-foreground">
-            布置第一份作业前，请确认已在「资源库」导入带题目的练习、
-            在「学生」页添加学生；作业可包含多个练习单元。
+            布置第一份作业前，请确认已在「资源库」导入带题目的练习、在「学生」页添加学生；作业可包含多个练习单元。
           </p>
         </>
       )}
@@ -268,8 +254,6 @@ function AssignmentsEmpty({
   );
 }
 
-// ---------- 作业卡片 ----------
-
 function AssignmentCard({
   assignment,
   onEdit,
@@ -279,55 +263,81 @@ function AssignmentCard({
   onEdit: () => void;
   onDelete: () => void;
 }) {
-  const deleted = assignment.deleted; // 已删作业不可再编辑/删除（编辑会被后端 404）
+  const deleted = assignment.deleted;
   return (
-    <li className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 text-card-foreground">
-      <div className="flex flex-wrap items-center gap-2">
-        <p className="text-base font-semibold">{assignment.title}</p>
-        {assignment.deleted && (
-          <p className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-            已删除
+    <li className="flex flex-col gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-3.5 text-card-foreground shadow-[var(--card-shadow)] transition-shadow hover:shadow-[var(--card-hover-shadow)]">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-[15px] font-semibold text-foreground">
+              {assignment.title}
+            </p>
+            {assignment.courseName !== null && (
+              <span className="rounded-md bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
+                课程：{assignment.courseName}
+              </span>
+            )}
+            {assignment.deleted && (
+              <span className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+                已删除
+              </span>
+            )}
+            {assignment.locked && (
+              <span className="flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+                <Lock aria-hidden className="size-3" />
+                内容已锁定
+              </span>
+            )}
+            {assignment.containsDeletedUnit && (
+              <span className="rounded-md bg-amber-100 px-2 py-0.5 text-xs text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">
+                含已删除单元
+              </span>
+            )}
+          </div>
+
+          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground tabular-nums">
+            <span className="font-medium text-foreground">
+              共 {assignment.totalQuestionCount} 题
+            </span>
+            <span aria-hidden>·</span>
+            {assignment.units.length > 0 ? (
+              assignment.units.map((unit) => (
+                <span
+                  key={unit.unitId}
+                  className={`rounded bg-muted/70 px-1.5 py-0.5 ${unit.deleted ? "line-through opacity-70" : ""}`}
+                >
+                  {unit.title}（{unit.questionCount} 题）
+                </span>
+              ))
+            ) : (
+              <span>（无单元）</span>
+            )}
           </p>
+        </div>
+
+        {!deleted && (
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              variant="outline"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+              onClick={onEdit}
+            >
+              <Pencil aria-hidden className="size-3.5" />
+              编辑
+            </Button>
+            <Button
+              variant="ghost"
+              className="min-h-9 px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive pointer-coarse:min-h-11"
+              onClick={onDelete}
+            >
+              <Trash2 aria-hidden className="size-3.5" />
+              删除
+            </Button>
+          </div>
         )}
-        {assignment.locked && (
-          <p className="flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-            <Lock aria-hidden className="size-3" />
-            内容已锁定
-          </p>
-        )}
-        {assignment.containsDeletedUnit && (
-          <p className="rounded-md bg-amber-100 px-2 py-0.5 text-xs text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">
-            含已删除单元
-          </p>
-        )}
-        <p className="ml-auto text-xs text-muted-foreground">
-          {formatRelativeTime(assignment.createdAt)}布置
-        </p>
       </div>
 
-      <p className="text-sm text-muted-foreground">
-        {assignment.courseName !== null && (
-          <span className="mr-3">课程：{assignment.courseName}</span>
-        )}
-        <span>共 {assignment.totalQuestionCount} 题</span>
-      </p>
-
-      <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
-        {assignment.units.length > 0 ? (
-          assignment.units.map((unit) => (
-            <span
-              key={unit.unitId}
-              className={unit.deleted ? "line-through opacity-70" : undefined}
-            >
-              {unit.title}（{unit.questionCount} 题）
-            </span>
-          ))
-        ) : (
-          <span>（无单元）</span>
-        )}
-      </p>
-
-      <p className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-t border-[var(--border-hairline)] pt-2 text-xs text-muted-foreground tabular-nums">
         <span>
           名单 {assignment.studentCount} 人：未开始{" "}
           {assignment.rosterStats.notStarted} · 进行中{" "}
@@ -335,32 +345,22 @@ function AssignmentCard({
           {assignment.rosterStats.submitted} · 已批{" "}
           {assignment.rosterStats.graded}
         </span>
-      </p>
 
-      <p className="flex items-center gap-1.5 text-sm text-muted-foreground">
-        <CalendarClock aria-hidden className="size-4 shrink-0" />
-        {assignment.dueAt
-          ? `截止：${formatDueTime(assignment.dueAt)}`
-          : "不限截止时间"}
-      </p>
-
-      {!deleted && (
-        <div className="flex flex-wrap gap-2">
-          <Button variant="outline" className="min-h-11" onClick={onEdit}>
-            <Pencil aria-hidden />
-            编辑
-          </Button>
-          <Button variant="outline" className="min-h-11" onClick={onDelete}>
-            <Trash2 aria-hidden />
-            删除
-          </Button>
-        </div>
-      )}
+        <span className="flex items-center gap-3">
+          <span className="flex items-center gap-1">
+            <CalendarClock aria-hidden className="size-3.5 shrink-0" />
+            {assignment.dueAt
+              ? `截止：${formatDueTime(assignment.dueAt)}`
+              : "不限截止时间"}
+          </span>
+          <span className="text-[11px]">
+            {formatRelativeTime(assignment.createdAt)}布置
+          </span>
+        </span>
+      </div>
     </li>
   );
 }
-
-// ---------- 删除确认 ----------
 
 function DeleteAssignmentDialog({
   assignment,

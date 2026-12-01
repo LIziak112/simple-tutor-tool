@@ -43,24 +43,9 @@ import {
   useUpdateStudent,
 } from "@/features/students/student-queries";
 import { ApiError } from "@/lib/api-response";
-
 import { copyText } from "@/lib/copy";
 import { formatRelativeTime } from "@/lib/time";
 
-/**
- * /t/students 学生页（T2.1）：名单 + 两种登录方式管理。
- * T2A.4 追加：「所在课程」列（经课程列表 memberIds 聚合）、新增学生时可选加入课程、
- * 行操作「管理课程」（多选课程，调成员接口增删）。
- * - 列表：姓名、登录名、专属链接/密码开关（可直接点按切换）、所在课程、归档标记、备注；
- * - 新增：姓名 + 登录名（缺省同姓名）+ 可选初始密码（留空自动生成，一次性展示）
- *   + 可选加入课程；
- * - 复制专属链接（`${origin}/s/${token}`，HTTP 环境降级复制）；
- * - 重置密码（一次性明文弹窗）/ 重置链接（旧链接立即失效）/ 归档与取消归档。
- * T-PR1：学生名链接进学生主页 /t/students/:id（教师端以学生为导航单位）。
- * 三态齐全（加载骨架 / 空态指引 / 错误重试），触控目标 ≥44px。
- */
-
-/** 由 linkToken 拼学生专属链接（学生端 /s/:token 路由页由 T2.3 提供） */
 export function studentLinkUrl(linkToken: string): string {
   return `${window.location.origin}/s/${linkToken}`;
 }
@@ -68,20 +53,16 @@ export function studentLinkUrl(linkToken: string): string {
 export function StudentsPage() {
   const [includeArchived, setIncludeArchived] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
-  /** 一次性明文弹窗（初始密码 / 重置密码 / 新专属链接） */
   const [oneTime, setOneTime] = useState<OneTimeValue | null>(null);
-  /** 「管理课程」弹窗的目标学生 */
   const [manageCoursesOf, setManageCoursesOf] = useState<StudentSummary | null>(
     null,
   );
-  /** 「AI 伴学策略」弹窗的目标学生（SAI-07） */
   const [manageAiPolicyOf, setManageAiPolicyOf] =
     useState<StudentSummary | null>(null);
   const studentsQuery = useStudents(includeArchived);
   const activeCoursesQuery = useTeacherCourses(false);
   const archivedCoursesQuery = useTeacherCourses(true);
 
-  /** 学生 id → 所在课程（未归档 + 已归档都展示，带归档标记） */
   const coursesByStudent = useMemo(() => {
     const map = new Map<string, CourseSummary[]>();
     const all = [
@@ -99,28 +80,34 @@ export function StudentsPage() {
   }, [activeCoursesQuery.data, archivedCoursesQuery.data]);
 
   return (
-    <PageShellContainer as="section" width="standard" className="gap-6">
+    <PageShellContainer as="section" width="wide" className="gap-4">
       <PageHeader
         icon={GraduationCap}
         title="学生"
-        description="新增学生后把专属链接或登录名+初始密码发给学生即可开始。"
+        description="新增学生后将专属免密链接或账号与初始密码发送给学生即可直接进入学习空间。"
         primaryAction={
-          <Button className="min-h-11 px-4" onClick={() => setCreateOpen(true)}>
+          <Button
+            className="min-h-10 px-4 pointer-coarse:min-h-11"
+            onClick={() => setCreateOpen(true)}
+          >
             <UserRoundPlus aria-hidden />
             新增学生
           </Button>
         }
       />
 
-      <div className="flex items-center justify-between gap-3">
-        <p aria-live="polite" className="text-sm text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p
+          aria-live="polite"
+          className="text-sm text-muted-foreground tabular-nums"
+        >
           {studentsQuery.data
             ? `共 ${studentsQuery.data.students.length} 名学生 · 按最近作答倒序`
             : "…"}
         </p>
         <Button
           variant="outline"
-          className="min-h-11"
+          className="min-h-9 px-3.5 text-xs pointer-coarse:min-h-11"
           aria-pressed={includeArchived}
           onClick={() => setIncludeArchived((v) => !v)}
         >
@@ -133,7 +120,7 @@ export function StudentsPage() {
       {studentsQuery.isError && (
         <div
           role="alert"
-          className="flex flex-col items-start gap-3 rounded-xl border border-border bg-card p-5"
+          className="flex flex-col items-start gap-3 rounded-xl border border-destructive/30 bg-destructive/5 p-5"
         >
           <p className="flex items-center gap-2 text-sm font-medium text-destructive">
             <TriangleAlert aria-hidden className="size-4 shrink-0" />
@@ -146,7 +133,7 @@ export function StudentsPage() {
           </p>
           <Button
             variant="outline"
-            className="min-h-11"
+            className="min-h-10 pointer-coarse:min-h-11"
             onClick={() => void studentsQuery.refetch()}
           >
             重试
@@ -158,7 +145,7 @@ export function StudentsPage() {
         (studentsQuery.data.students.length === 0 ? (
           <StudentsEmpty onCreate={() => setCreateOpen(true)} />
         ) : (
-          <ul className="flex flex-col gap-3">
+          <ul className="space-y-2.5">
             {studentsQuery.data.students.map((student) => (
               <StudentCard
                 key={student.id}
@@ -192,7 +179,6 @@ export function StudentsPage() {
         />
       )}
 
-      {/* SAI-07 学生 AI 策略弹层：继承单选 + 有效裁决（草稿在缓存，重开不丢） */}
       {manageAiPolicyOf !== null && (
         <Dialog
           open
@@ -228,20 +214,17 @@ export function StudentsPage() {
   );
 }
 
-// ---------- 加载 / 空态 ----------
-
-/** 加载骨架（不白屏；role=status 让读屏可感知加载中） */
 function StudentsSkeleton() {
   return (
     <div
       role="status"
       aria-label="正在加载学生"
-      className="flex flex-col gap-3"
+      className="flex flex-col gap-2.5"
     >
       {[0, 1, 2].map((i) => (
         <div
           key={i}
-          className="h-36 animate-pulse rounded-xl border border-border bg-muted/50"
+          className="h-32 animate-pulse rounded-xl border border-[var(--border-hairline)] bg-muted/50"
         />
       ))}
       <p className="text-sm text-muted-foreground">正在加载学生…</p>
@@ -249,10 +232,9 @@ function StudentsSkeleton() {
   );
 }
 
-/** 空态：解释 + 下一步动作 */
 function StudentsEmpty({ onCreate }: { onCreate: () => void }) {
   return (
-    <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-card px-6 py-14 text-center">
+    <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-[var(--border-hairline)] bg-card px-6 py-14 text-center shadow-[var(--card-shadow)]">
       <UserRound aria-hidden className="size-10 text-muted-foreground" />
       <p className="text-sm font-medium">还没有学生</p>
       <p className="max-w-sm text-sm text-muted-foreground">
@@ -266,8 +248,6 @@ function StudentsEmpty({ onCreate }: { onCreate: () => void }) {
   );
 }
 
-// ---------- 学生卡片 ----------
-
 function StudentCard({
   student,
   courses,
@@ -276,14 +256,12 @@ function StudentCard({
   onOneTime,
 }: {
   student: StudentSummary;
-  /** 该学生所在的课程（未归档 + 已归档） */
   courses: CourseSummary[];
   onManageCourses: () => void;
   onManageAiPolicy: () => void;
   onOneTime: (value: OneTimeValue) => void;
 }) {
   const routes = usePortalRoutes();
-
   const updateMutation = useUpdateStudent();
   const resetPasswordMutation = useResetStudentPassword();
   const resetLinkMutation = useResetStudentLink();
@@ -294,7 +272,6 @@ function StudentCard({
     resetPasswordMutation.isPending ||
     resetLinkMutation.isPending;
 
-  /** 复制结果反馈 2 秒后消失 */
   async function handleCopyLink() {
     const ok = await copyText(studentLinkUrl(student.linkToken));
     setCopied(ok ? "ok" : "fail");
@@ -307,41 +284,45 @@ function StudentCard({
     resetLinkMutation.error;
 
   return (
-    <li className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 text-card-foreground">
-      <div className="flex flex-wrap items-center gap-2">
-        {/* T-PR1：学生名链接进学生主页 */}
-        <Link
-          to={routes.management(`students/${student.id}`)}
-          className="inline-flex min-h-11 min-w-11 items-center rounded text-base font-semibold outline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-primary"
-        >
-          {student.displayName}
-        </Link>
-        <p className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-          登录名：{student.loginName}
-        </p>
-        {student.archived && (
+    <li className="flex flex-col gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-3.5 text-card-foreground shadow-[var(--card-shadow)] transition-shadow hover:shadow-[var(--card-hover-shadow)]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to={routes.management(`students/${student.id}`)}
+            className="inline-flex min-h-9 items-center gap-2 rounded text-[15px] font-semibold text-foreground outline-offset-2 hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-primary pointer-coarse:min-h-11"
+          >
+            <span
+              aria-hidden
+              className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold text-primary"
+            >
+              {student.displayName.slice(0, 1)}
+            </span>
+            {student.displayName}
+          </Link>
           <p className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-            已归档
+            登录名：{student.loginName}
           </p>
-        )}
-        <p className="ml-auto text-xs text-muted-foreground">
-          {formatRelativeTime(student.createdAt)}创建
+          {student.archived && (
+            <p className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+              已归档
+            </p>
+          )}
+        </div>
+        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums">
+          <span>
+            最近作答：
+            {student.lastActivityAt
+              ? formatRelativeTime(student.lastActivityAt)
+              : "暂无"}
+          </span>
+          <span>待批 {student.pendingCount ?? 0}</span>
+          <span>进行中讲练 {student.inProgressLessonCount ?? 0}</span>
+          <span className="text-[11px]">
+            {formatRelativeTime(student.createdAt)}创建
+          </span>
         </p>
       </div>
 
-      {/* T-PR4 Web-4：活动三列（最近作答 / 待批 / 进行中讲练；列表按最近作答倒序） */}
-      <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-        <span>
-          最近作答：
-          {student.lastActivityAt
-            ? formatRelativeTime(student.lastActivityAt)
-            : "暂无"}
-        </span>
-        <span>待批 {student.pendingCount ?? 0}</span>
-        <span>进行中讲练 {student.inProgressLessonCount ?? 0}</span>
-      </p>
-
-      {/* 所在课程（T2A.4）：经课程列表 memberIds 聚合 */}
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="flex items-center gap-1 text-xs text-muted-foreground">
           <GraduationCap aria-hidden className="size-3.5" />
@@ -356,7 +337,7 @@ function StudentCard({
               className={`rounded-md px-2 py-0.5 text-xs ${
                 course.archived
                   ? "bg-muted text-muted-foreground"
-                  : "bg-primary/10 text-primary"
+                  : "bg-primary/10 font-medium text-primary"
               }`}
             >
               {course.name}
@@ -366,147 +347,147 @@ function StudentCard({
         )}
       </div>
 
-      {/* 两种登录方式：点按即切换（≥44px 触控目标） */}
-      <div className="flex flex-wrap gap-2">
-        <LoginMethodToggle
-          label="专属链接"
-          enabled={student.linkEnabled}
-          disabled={busy}
-          onToggle={() =>
-            updateMutation.mutate({
-              id: student.id,
-              request: { linkEnabled: !student.linkEnabled },
-            })
-          }
-        />
-        <LoginMethodToggle
-          label="密码登录"
-          enabled={student.passwordEnabled}
-          disabled={busy || !student.hasPassword}
-          onToggle={() =>
-            updateMutation.mutate({
-              id: student.id,
-              request: { passwordEnabled: !student.passwordEnabled },
-            })
-          }
-        />
-        {!student.hasPassword && (
-          <span className="self-center text-xs text-muted-foreground">
-            尚未设置密码，可先重置密码
-          </span>
-        )}
-      </div>
-
       {student.note && (
-        <p className="rounded-lg bg-muted/60 px-3 py-2 text-sm text-muted-foreground">
+        <p className="rounded-lg border border-[var(--border-hairline)] bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground">
           备注：{student.note}
         </p>
       )}
 
-      <div className="flex flex-wrap gap-2">
-        <Button
-          variant="outline"
-          className="min-h-11"
-          disabled={busy}
-          onClick={() => void handleCopyLink()}
-        >
-          <Copy aria-hidden />
-          复制专属链接
-        </Button>
-        <Button
-          variant="outline"
-          className="min-h-11"
-          disabled={busy}
-          onClick={() =>
-            resetPasswordMutation.mutate(student.id, {
-              onSuccess: (data) => {
-                onOneTime({
-                  title: `${student.displayName} 的新密码`,
-                  description:
-                    "新密码只显示这一次，请复制后发给学生。旧密码已立即失效。",
-                  value: data.password,
-                  copyLabel: "复制新密码",
-                });
-              },
-            })
-          }
-        >
-          <KeyRound aria-hidden />
-          重置密码
-        </Button>
-        <Button
-          variant="outline"
-          className="min-h-11"
-          disabled={busy}
-          onClick={() =>
-            resetLinkMutation.mutate(student.id, {
-              onSuccess: (data) => {
-                onOneTime({
-                  title: `${student.displayName} 的新专属链接`,
-                  description:
-                    "旧链接已立即失效，请把新链接发给学生（也可直接复制）。",
-                  value: studentLinkUrl(data.linkToken),
-                  copyLabel: "复制新链接",
-                });
-              },
-            })
-          }
-        >
-          <RotateCcw aria-hidden />
-          重置链接
-        </Button>
-        <Button
-          variant="outline"
-          className="min-h-11"
-          onClick={onManageCourses}
-        >
-          <GraduationCap aria-hidden />
-          管理课程
-        </Button>
-        <Button
-          variant="outline"
-          className="min-h-11"
-          onClick={onManageAiPolicy}
-        >
-          <BotMessageSquare aria-hidden />
-          AI 伴学策略
-        </Button>
-        <Button
-          variant="outline"
-          className="min-h-11"
-          disabled={busy}
-          onClick={() =>
-            updateMutation.mutate({
-              id: student.id,
-              request: { archived: !student.archived },
-            })
-          }
-        >
-          {student.archived ? (
-            <>
-              <ArchiveRestore aria-hidden />
-              取消归档
-            </>
-          ) : (
-            <>
-              <Archive aria-hidden />
-              归档
-            </>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <LoginMethodToggle
+            label="专属链接"
+            enabled={student.linkEnabled}
+            disabled={busy}
+            onToggle={() =>
+              updateMutation.mutate({
+                id: student.id,
+                request: { linkEnabled: !student.linkEnabled },
+              })
+            }
+          />
+          <LoginMethodToggle
+            label="密码登录"
+            enabled={student.passwordEnabled}
+            disabled={busy || !student.hasPassword}
+            onToggle={() =>
+              updateMutation.mutate({
+                id: student.id,
+                request: { passwordEnabled: !student.passwordEnabled },
+              })
+            }
+          />
+          {!student.hasPassword && (
+            <span className="self-center text-xs text-muted-foreground">
+              尚未设置密码，可先重置密码
+            </span>
           )}
-        </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            variant="outline"
+            className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+            disabled={busy}
+            onClick={() => void handleCopyLink()}
+          >
+            <Copy aria-hidden className="size-3.5" />
+            复制专属链接
+          </Button>
+          <Button
+            variant="outline"
+            className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+            disabled={busy}
+            onClick={() =>
+              resetPasswordMutation.mutate(student.id, {
+                onSuccess: (data) => {
+                  onOneTime({
+                    title: `${student.displayName} 的新密码`,
+                    description:
+                      "新密码只显示这一次，请复制后发给学生。旧密码已立即失效。",
+                    value: data.password,
+                    copyLabel: "复制新密码",
+                  });
+                },
+              })
+            }
+          >
+            <KeyRound aria-hidden className="size-3.5" />
+            重置密码
+          </Button>
+          <Button
+            variant="outline"
+            className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+            disabled={busy}
+            onClick={() =>
+              resetLinkMutation.mutate(student.id, {
+                onSuccess: (data) => {
+                  onOneTime({
+                    title: `${student.displayName} 的新专属链接`,
+                    description:
+                      "旧链接已立即失效，请把新链接发给学生（也可直接复制）。",
+                    value: studentLinkUrl(data.linkToken),
+                    copyLabel: "复制新链接",
+                  });
+                },
+              })
+            }
+          >
+            <RotateCcw aria-hidden className="size-3.5" />
+            重置链接
+          </Button>
+          <Button
+            variant="outline"
+            className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+            onClick={onManageCourses}
+          >
+            <GraduationCap aria-hidden className="size-3.5" />
+            管理课程
+          </Button>
+          <Button
+            variant="outline"
+            className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+            onClick={onManageAiPolicy}
+          >
+            <BotMessageSquare aria-hidden className="size-3.5" />
+            AI 伴学策略
+          </Button>
+          <Button
+            variant="ghost"
+            className="min-h-9 px-2.5 text-xs pointer-coarse:min-h-11"
+            disabled={busy}
+            onClick={() =>
+              updateMutation.mutate({
+                id: student.id,
+                request: { archived: !student.archived },
+              })
+            }
+          >
+            {student.archived ? (
+              <>
+                <ArchiveRestore aria-hidden className="size-3.5" />
+                取消归档
+              </>
+            ) : (
+              <>
+                <Archive aria-hidden className="size-3.5" />
+                归档
+              </>
+            )}
+          </Button>
+        </div>
       </div>
 
-      {/* 复制反馈与行内错误 */}
       {copied && (
         <p
           aria-live="polite"
-          className={`flex items-center gap-1.5 text-sm ${
+          className={`flex items-center gap-1.5 text-xs ${
             copied === "ok" ? "text-primary" : "text-destructive"
           }`}
         >
           {copied === "ok" ? (
             <>
-              <CircleCheck aria-hidden className="size-4" />
+              <CircleCheck aria-hidden className="size-3.5" />
               已复制专属链接
             </>
           ) : (
@@ -515,7 +496,7 @@ function StudentCard({
         </p>
       )}
       {updateError && (
-        <p role="alert" className="text-sm text-destructive">
+        <p role="alert" className="text-xs text-destructive">
           {updateError instanceof Error
             ? updateError.message
             : "操作失败，请稍后重试"}
@@ -525,7 +506,6 @@ function StudentCard({
   );
 }
 
-/** 登录方式开关（aria-pressed 按钮，44px 触控目标） */
 function LoginMethodToggle({
   label,
   enabled,
@@ -540,7 +520,7 @@ function LoginMethodToggle({
   return (
     <Button
       variant={enabled ? "secondary" : "outline"}
-      className="min-h-11"
+      className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
       aria-pressed={enabled}
       disabled={disabled}
       onClick={onToggle}
@@ -550,9 +530,6 @@ function LoginMethodToggle({
   );
 }
 
-// ---------- 新增学生 ----------
-
-/** 一次性明文弹窗的内容 */
 interface OneTimeValue {
   title: string;
   description: string;
@@ -571,11 +548,9 @@ function CreateStudentDialog({
 }) {
   const [displayName, setDisplayName] = useState("");
   const [loginName, setLoginName] = useState("");
-  /** 登录名是否被手动改过（未改过则跟随姓名自动填充） */
   const [loginNameTouched, setLoginNameTouched] = useState(false);
   const [password, setPassword] = useState("");
   const [note, setNote] = useState("");
-  /** 创建后要加入的课程（T2A.4） */
   const [courseIds, setCourseIds] = useState<Set<string>>(new Set());
   const createMutation = useCreateStudent();
   const addToCoursesMutation = useAddStudentToCourses();
@@ -597,7 +572,6 @@ function CreateStudentDialog({
       {
         displayName: displayName.trim(),
         loginName: effectiveLoginName.trim(),
-        // 空密码不提交（服务端生成随机初始密码）
         ...(password.length > 0 ? { password } : {}),
         ...(note.trim().length > 0 ? { note: note.trim() } : {}),
       },
@@ -613,7 +587,6 @@ function CreateStudentDialog({
             });
           }
           if (courseIds.size > 0) {
-            // 加入课程失败不打断创建结果（行内可再「管理课程」补救）
             addToCoursesMutation.mutate({
               studentId: data.student.id,
               courseIds: [...courseIds],
@@ -776,8 +749,6 @@ function CreateStudentDialog({
   );
 }
 
-// ---------- 一次性明文弹窗 ----------
-
 function OneTimeValueDialog({
   value,
   onClose,
@@ -825,12 +796,6 @@ function OneTimeValueDialog({
   );
 }
 
-// ---------- 管理课程（T2A.4 行操作） ----------
-
-/**
- * 多选课程调成员接口增删（与课程页成员页签同一组底层接口，D7）。
- * 只列出未归档课程；已归档课程中的成员关系不受本次操作影响。
- */
 function ManageCoursesDialog({
   student,
   activeCourses,
@@ -883,8 +848,7 @@ function ManageCoursesDialog({
         <DialogHeader>
           <DialogTitle>管理「{student.displayName}」的课程</DialogTitle>
           <DialogDescription>
-            勾选 = 加入课程（学生立即看到课程内可见内容）；取消勾选 = 移出
-            （立即看不到，已交卷记录保留、数据不删）。已归档课程不在此列。
+            勾选 = 加入课程（学生立即看到课程内可见内容）；取消勾选 = 移出（立即看不到，已交卷记录保留、数据不删）。已归档课程不在此列。
           </DialogDescription>
         </DialogHeader>
 
@@ -913,7 +877,7 @@ function ManageCoursesDialog({
                     <span className="block truncate font-medium">
                       {course.name}
                     </span>
-                    <span className="block text-xs text-muted-foreground">
+                    <span className="block text-xs text-muted-foreground tabular-nums">
                       {course.memberCount} 名成员 · 目录 {course.itemCount} 条
                     </span>
                   </span>
@@ -956,5 +920,4 @@ function ManageCoursesDialog({
   );
 }
 
-// 供 App.tsx 路由级懒加载
 export default StudentsPage;
