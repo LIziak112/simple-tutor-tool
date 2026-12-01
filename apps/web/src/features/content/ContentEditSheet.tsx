@@ -28,35 +28,17 @@ import { usePortalClients } from "@/features/runtime/portal-runtime";
 import { PublishConfirmDialog } from "@/features/shared/PublishConfirmDialog";
 import { ApiError } from "@/lib/api-response";
 
-/**
- * 题目/讲义编辑抽屉（T1.12）：
- * - 上部 CodeMirror（复用 MarkdownEditor + lint 诊断映射，错误行标红）+ 右侧
- *   RichMarkdown 实时预览；编辑 400ms debounce 后本地 lintDocument 即时标注
- *   （与服务端同一套包装语境，见 md-dsl edit-context），提交时服务端终审；
- * - 单题编辑的本地校验：error 级 issue / 0 题 / 多题 / id 变化（提示题目 id 不可变），
- *   命中任一即禁用保存；讲义编辑：error 级 issue / H1 数不为 1；
- * - 422（LINT_ERROR 附 _issues / ID_IMMUTABLE / VALIDATION_ERROR）回显抽屉内错误面板；
- * - 保存成功后停留在抽屉显示新版本号（题目）或新标题（讲义），父级刷新内容树。
- */
-
-/** 编辑后自动重新 lint 的防抖时长 */
 const LINT_DEBOUNCE_MS = 400;
 
-/** 抽屉内错误面板需要的文件名（进入"复制错误给 AI"提示词） */
 const filenameOf = (kind: "题目" | "讲义", id: string): string =>
   `${kind}-${id}.md`;
 
-/** 合成 warning（本地单题编辑校验：题数/id 与服务端同一套中文口径） */
 function warn(line: number, message: string): LintIssue {
   return { level: "warning", line, column: 1, code: "EDIT_CHECK", message };
 }
 
-// ---------- 题目编辑抽屉 ----------
-
 export interface QuestionEditSheetProps {
-  /** 待编辑题目 id（抽屉打开期间不变） */
   questionId: string;
-  /** 关闭抽屉（父组件清空 editingQuestionId） */
   onClose: () => void;
 }
 
@@ -80,8 +62,6 @@ export function QuestionEditSheet({
   const [serverError, setServerError] = useState<string | null>(null);
   const [savedHint, setSavedHint] = useState<string | null>(null);
 
-  // 详情就绪后初始化编辑器内容（仅首次，避免保存后回填覆盖输入）；
-  // debounce 值同步初始化，抽屉打开即可保存（不必等第一次 debounce 到期）
   useEffect(() => {
     if (detailQuery.data !== undefined && !textTouched) {
       setText(detailQuery.data.sourceMd);
@@ -89,7 +69,6 @@ export function QuestionEditSheet({
     }
   }, [detailQuery.data, textTouched]);
 
-  // 400ms debounce 本地 lint（与服务端同一套包装语境）
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedText(text), LINT_DEBOUNCE_MS);
     return () => clearTimeout(timer);
@@ -111,8 +90,6 @@ export function QuestionEditSheet({
     const extra: LintIssue[] = [];
     if (
       questions.length === 0 &&
-      // 空练习守卫（PRACTICE_NO_QUESTIONS）已就该条件报 error（与服务端拒绝一致），
-      // 不再叠加同义 warning；此分支只作 lint 缺位时的兜底提示
       !local.some((issue) => issue.code === "PRACTICE_NO_QUESTIONS")
     ) {
       extra.push(
@@ -157,7 +134,6 @@ export function QuestionEditSheet({
       void queryClient.invalidateQueries({
         queryKey: ["teacher", "question", questionId],
       });
-      // result.version 供成功提示展示（保持打开，教师可继续微调）
       setSavedHint(`已保存为 v${result.version}（题目 id 不变）`);
     },
     onError: (err) => {
@@ -184,10 +160,10 @@ export function QuestionEditSheet({
 
   return (
     <Sheet open onOpenChange={(open) => (open ? undefined : onClose())}>
-      <SheetContent>
-        <SheetHeader>
-          <SheetTitle className="flex items-center gap-2">
-            <PencilLine aria-hidden className="size-4 text-muted-foreground" />
+      <SheetContent className="flex w-full flex-col gap-0 sm:max-w-4xl">
+        <SheetHeader className="border-b border-[var(--border-hairline)] pb-3">
+          <SheetTitle className="flex items-center gap-2 text-base">
+            <PencilLine aria-hidden className="size-4 text-primary" />
             编辑题目
           </SheetTitle>
           <SheetDescription className="font-mono text-xs break-all">
@@ -210,9 +186,9 @@ export function QuestionEditSheet({
         {detailQuery.data !== undefined ? (
           <div className="flex min-h-0 flex-1 flex-col">
             <div className="grid min-h-0 flex-1 grid-cols-1 gap-0 lg:grid-cols-2">
-              <div className="flex min-h-0 flex-col overflow-hidden border-r-0 border-border lg:border-r">
-                <p className="shrink-0 border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">
-                  原文（::::question 片段，编辑后自动校验）
+              <div className="flex min-h-0 flex-col overflow-hidden border-r-0 border-[var(--border-hairline)] lg:border-r">
+                <p className="shrink-0 border-b border-[var(--border-hairline)] bg-muted/35 px-3.5 py-2 text-xs font-medium text-muted-foreground">
+                  题目源码（编辑后自动校验）
                 </p>
                 <div className="min-h-0 flex-1 overflow-y-auto">
                   <MarkdownEditor
@@ -220,7 +196,6 @@ export function QuestionEditSheet({
                     onChange={(value) => {
                       setText(value);
                       setTextTouched(true);
-                      // 再次编辑后：成功提示与服务端 422 回显失效，改看本地实时 lint
                       setSavedHint(null);
                       setServerIssues(null);
                       setServerError(null);
@@ -230,8 +205,8 @@ export function QuestionEditSheet({
                 </div>
               </div>
               <div className="flex min-h-0 flex-col overflow-hidden">
-                <p className="shrink-0 border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">
-                  渲染预览（题干/提示/详解）
+                <p className="shrink-0 border-b border-[var(--border-hairline)] bg-muted/35 px-3.5 py-2 text-xs font-medium text-muted-foreground">
+                  实时渲染预览（题干 / 提示 / 详解）
                 </p>
                 <div className="min-h-0 flex-1 overflow-y-auto p-4">
                   <div className="mx-auto max-w-2xl">
@@ -246,18 +221,17 @@ export function QuestionEditSheet({
               </div>
             </div>
 
-            {/* 服务端 422 / 网络 error 回显 + 复制错误给 AI */}
             {serverError !== null ? (
               <p
                 role="alert"
-                className="flex items-start gap-2 border-t border-border bg-destructive/5 px-3 py-2 text-sm text-destructive"
+                className="flex items-start gap-2 border-t border-[var(--border-hairline)] bg-destructive/5 px-4 py-2.5 text-sm text-destructive"
               >
                 <CircleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
                 {serverError}
               </p>
             ) : null}
             {displayedIssues.length > 0 ? (
-              <div className="max-h-56 shrink-0 overflow-y-auto border-t border-border">
+              <div className="max-h-56 shrink-0 overflow-y-auto border-t border-[var(--border-hairline)] px-4 pb-3">
                 <ErrorPanel
                   path={filenameOf("题目", questionId)}
                   markdown={text}
@@ -266,7 +240,7 @@ export function QuestionEditSheet({
               </div>
             ) : null}
 
-            <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-border px-4 py-3">
+            <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-[var(--border-hairline)] bg-muted/20 px-4 py-3">
               <Button
                 busy={saveMutation.isPending}
                 type="button"
@@ -311,10 +285,7 @@ export function QuestionEditSheet({
   );
 }
 
-// ---------- 讲义编辑抽屉 ----------
-
 export interface LectureEditSheetProps {
-  /** 待编辑讲义 id（数据库 uuid） */
   lectureId: string;
   onClose: () => void;
 }
@@ -342,7 +313,6 @@ export function LectureEditSheet({
   useEffect(() => {
     if (detailQuery.data !== undefined && !textTouched) {
       setText(detailQuery.data.markdown);
-      // debounce 值同步初始化，抽屉打开即可保存（与题目抽屉一致）
       setDebouncedText(detailQuery.data.markdown);
     }
   }, [detailQuery.data, textTouched]);
@@ -355,21 +325,19 @@ export function LectureEditSheet({
   const check = useMemo(() => {
     const data = detailQuery.data;
     if (data === undefined || debouncedText === null) return null;
-    // 解析语境按存储 kind（讲练一体 2026-10）：lesson 时题块合法，本地 lint 与
-    // 服务端 updateLecture 的 wrapLectureMd 同口径（两端一套包装，见 edit-context）
     const wrapped = wrapLectureMd(debouncedText, data.kind);
     const { parsed, issues } = lintDocument(wrapped);
     const local = shiftLintIssuesToFragment(issues, LECTURE_PREFIX_LINES);
     const extra: LintIssue[] = [];
     if (parsed.lectures.length === 0) {
       extra.push(
-        warn(1, "讲义必须以「# 标题」开头（title 从第一个 H1 重新提取）"),
+        warn(1, "讲义必须以「# 标题」开头（标题从第一个一级标题自动提取）"),
       );
     } else if (parsed.lectures.length > 1) {
       extra.push(
         warn(
           1,
-          `讲义只能包含一个 H1 标题（当前解析出 ${parsed.lectures.length} 篇）；如需多篇讲义请走导入`,
+          `讲义只能包含一个一级标题（当前解析出 ${parsed.lectures.length} 篇）；如需多篇讲义请走导入`,
         ),
       );
     }
@@ -418,10 +386,10 @@ export function LectureEditSheet({
 
   return (
     <Sheet open onOpenChange={(open) => (open ? undefined : onClose())}>
-      <SheetContent>
-        <SheetHeader>
-          <SheetTitle className="flex items-center gap-2">
-            <PencilLine aria-hidden className="size-4 text-muted-foreground" />
+      <SheetContent className="flex w-full flex-col gap-0 sm:max-w-4xl">
+        <SheetHeader className="border-b border-[var(--border-hairline)] pb-3">
+          <SheetTitle className="flex items-center gap-2 text-base">
+            <PencilLine aria-hidden className="size-4 text-primary" />
             编辑讲义
           </SheetTitle>
           <SheetDescription className="text-xs">
@@ -448,11 +416,11 @@ export function LectureEditSheet({
         {detailQuery.data !== undefined ? (
           <div className="flex min-h-0 flex-1 flex-col">
             <div className="grid min-h-0 flex-1 grid-cols-1 gap-0 lg:grid-cols-2">
-              <div className="flex min-h-0 flex-col overflow-hidden lg:border-r lg:border-border">
-                <p className="shrink-0 border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">
-                  讲义原文（整篇 Markdown，首个 H1 为标题
+              <div className="flex min-h-0 flex-col overflow-hidden lg:border-r lg:border-[var(--border-hairline)]">
+                <p className="shrink-0 border-b border-[var(--border-hairline)] bg-muted/35 px-3.5 py-2 text-xs font-medium text-muted-foreground">
+                  讲义原文（首个一级标题为讲义名
                   {detailQuery.data.kind === "lesson"
-                    ? "；题块按讲练语境校验，内容请在题库编辑"
+                    ? "；题块按讲练语境校验，题目内容请在题库编辑"
                     : ""}
                   ）
                 </p>
@@ -462,7 +430,6 @@ export function LectureEditSheet({
                     onChange={(value) => {
                       setText(value);
                       setTextTouched(true);
-                      // 再次编辑后：成功提示与服务端 422 回显失效，改看本地实时 lint
                       setSavedHint(null);
                       setServerIssues(null);
                       setServerError(null);
@@ -472,13 +439,11 @@ export function LectureEditSheet({
                 </div>
               </div>
               <div className="flex min-h-0 flex-col overflow-hidden">
-                <p className="shrink-0 border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">
-                  渲染预览
+                <p className="shrink-0 border-b border-[var(--border-hairline)] bg-muted/35 px-3.5 py-2 text-xs font-medium text-muted-foreground">
+                  实时渲染预览
                 </p>
                 <div className="min-h-0 flex-1 overflow-y-auto p-4">
                   <div className="mx-auto max-w-2xl">
-                    {/* 讲练页（kind=lesson）：题块渲染只读占位卡（内容编辑走
-                        题库，防双源漂移）；纯讲义无题块，占位模式不生效 */}
                     <RichMarkdown
                       source={
                         check?.wrapped ??
@@ -496,14 +461,14 @@ export function LectureEditSheet({
             {serverError !== null ? (
               <p
                 role="alert"
-                className="flex items-start gap-2 border-t border-border bg-destructive/5 px-3 py-2 text-sm text-destructive"
+                className="flex items-start gap-2 border-t border-[var(--border-hairline)] bg-destructive/5 px-4 py-2.5 text-sm text-destructive"
               >
                 <CircleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
                 {serverError}
               </p>
             ) : null}
             {displayedIssues.length > 0 ? (
-              <div className="max-h-56 shrink-0 overflow-y-auto border-t border-border">
+              <div className="max-h-56 shrink-0 overflow-y-auto border-t border-[var(--border-hairline)] px-4 pb-3">
                 <ErrorPanel
                   path={filenameOf("讲义", lectureId)}
                   markdown={text}
@@ -512,7 +477,7 @@ export function LectureEditSheet({
               </div>
             ) : null}
 
-            <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-border px-4 py-3">
+            <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-[var(--border-hairline)] bg-muted/20 px-4 py-3">
               <Button
                 busy={saveMutation.isPending}
                 type="button"
@@ -536,8 +501,6 @@ export function LectureEditSheet({
               >
                 关闭
               </Button>
-              {/* T2B.7：发布到共享目录（D16 快照；服务端按已保存内容导出，未保存的
-                  编辑不进快照——确认弹层有说明） */}
               {detailQuery.data !== undefined ? (
                 <PublishConfirmDialog
                   kind="lecture"
@@ -565,8 +528,6 @@ export function LectureEditSheet({
     </Sheet>
   );
 }
-
-// ---------- 抽屉内的加载/错误态 ----------
 
 function SheetLoading() {
   return (

@@ -11,27 +11,22 @@ import {
 } from "@/components/ui/dialog";
 import { buildFixPrompt } from "./error-prompt";
 
-/**
- * lint 问题面板 + "复制错误给 AI"（T1.11；T2A.3 按 D21 重写复制格式）：
- * - 展示问题列表（行号/[code]/中文消息/建议），error 红 warning 黄；
- * - 复制：buildFixPrompt（路径 + 错误列表 + ±3 行片段，不附全文）写入剪贴板，
- *   成功显示轻提示；
- * - 剪贴板不可用（非安全上下文/被浏览器拒绝）时降级为弹层展示，可全选手动复制。
- */
-
 export interface ErrorPanelProps {
-  /** 文件相对路径（进入提示词，D21）；空字符串 = 粘贴内容（无文件路径） */
   path: string;
-  /** 编辑器当前原文（提示词片段来源） */
   markdown: string;
-  /** 问题列表（preview issues 或 commit 422 的 _issues） */
   issues: readonly LintIssue[];
+  /** 可选：点击行号定位到编辑器对应行 */
+  onJumpToLine?: (line: number) => void;
 }
 
-/** 轻提示自动消失时长 */
 const COPIED_HINT_MS = 3000;
 
-export function ErrorPanel({ path, markdown, issues }: ErrorPanelProps) {
+export function ErrorPanel({
+  path,
+  markdown,
+  issues,
+  onJumpToLine,
+}: ErrorPanelProps) {
   const errorCount = issues.filter((i) => i.level === "error").length;
   const warningCount = issues.length - errorCount;
 
@@ -42,7 +37,6 @@ export function ErrorPanel({ path, markdown, issues }: ErrorPanelProps) {
 
   const prompt = buildFixPrompt([{ path, markdown, issues }]);
 
-  // 复制成功的轻提示自动消失
   useEffect(() => {
     if (!copied) return;
     const timer = setTimeout(() => setCopied(false), COPIED_HINT_MS);
@@ -57,7 +51,6 @@ export function ErrorPanel({ path, markdown, issues }: ErrorPanelProps) {
       await navigator.clipboard.writeText(prompt);
       setCopied(true);
     } catch {
-      // 剪贴板不可用（http 非安全上下文 / 浏览器拒绝授权）：降级为弹层手动复制
       setFallbackOpen(true);
     }
   }, [prompt]);
@@ -85,7 +78,7 @@ export function ErrorPanel({ path, markdown, issues }: ErrorPanelProps) {
           ref={copyButtonRef}
           type="button"
           variant="outline"
-          className="min-h-11 px-4"
+          className="min-h-9 bg-card px-3.5 text-xs pointer-coarse:min-h-11"
           onClick={() => void handleCopy()}
         >
           <Copy aria-hidden />
@@ -102,25 +95,39 @@ export function ErrorPanel({ path, markdown, issues }: ErrorPanelProps) {
         </p>
       ) : null}
 
-      <ul className="mt-2 space-y-1.5">
+      <ul className="mt-2.5 divide-y divide-border/60 rounded-lg border border-[var(--border-hairline)] bg-card/85">
         {issues.map((issue) => (
           <li
             key={`${issue.code}-${issue.line}-${issue.column}`}
-            className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-sm"
+            className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 px-3 py-2 text-sm"
           >
-            <span
-              className={
-                issue.level === "error"
-                  ? "font-medium text-destructive"
-                  : "font-medium text-amber-600 dark:text-amber-400"
-              }
-            >
-              第 {issue.line} 行
-            </span>
+            {onJumpToLine ? (
+              <button
+                type="button"
+                onClick={() => onJumpToLine(issue.line)}
+                className={`rounded px-1.5 py-0.5 text-xs font-semibold underline-offset-2 hover:underline tabular-nums ${
+                  issue.level === "error"
+                    ? "bg-destructive/10 text-destructive"
+                    : "bg-amber-500/10 text-amber-700 dark:text-amber-400"
+                }`}
+              >
+                第 {issue.line} 行
+              </button>
+            ) : (
+              <span
+                className={`rounded px-1.5 py-0.5 text-xs font-semibold tabular-nums ${
+                  issue.level === "error"
+                    ? "bg-destructive/10 text-destructive"
+                    : "bg-amber-500/10 text-amber-700 dark:text-amber-400"
+                }`}
+              >
+                第 {issue.line} 行
+              </span>
+            )}
             <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
               {issue.code}
             </span>
-            <span>{issue.message}</span>
+            <span className="text-[13px] text-foreground">{issue.message}</span>
             {issue.fix !== undefined ? (
               <span className="text-xs text-muted-foreground">
                 建议：{issue.fix}

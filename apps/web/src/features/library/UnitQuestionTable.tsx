@@ -15,18 +15,12 @@ import {
 } from "@/features/content/sortable";
 import { usePortalClients } from "@/features/runtime/portal-runtime";
 
-/**
- * 题库单元行（T2A.2）：单元展开显示题目摘要表——复用现有题目编辑抽屉入口、
- * 软删与单元内拖拽排序（dnd-kit + 上移/下移按钮兜底，§4-9）。
- */
-
 /** 题目操作回调 */
 export interface QuestionRowActions {
   onEditQuestion: (id: string) => void;
   onDeleteQuestion: (id: string) => void;
 }
 
-/** 单个可排序的题目行（题号 / 题型徽章 / 难度 / 考点 / 版本 / 上移下移 / 编辑 / 删除） */
 function SortableQuestionRow({
   question,
   index,
@@ -43,20 +37,25 @@ function SortableQuestionRow({
   return (
     <SortableItem id={question.id}>
       {({ rowProps, handleListeners }) => (
-        <tr {...rowProps} className="border-t border-border/60 align-middle">
-          <td className="py-1 pl-0">
+        <tr
+          {...rowProps}
+          className="border-t border-[var(--border-hairline)] align-middle transition-colors hover:bg-muted/40"
+        >
+          <td className="py-1.5 pl-1">
             <DragHandle
               label={`拖拽调整题目 ${question.id} 的顺序`}
               listeners={handleListeners}
             />
           </td>
-          <th scope="row" className="py-2 pr-2 text-left font-normal">
-            <span className="font-medium">{index + 1}</span>
-            <span className="ml-1.5 text-xs break-all text-muted-foreground">
+          <th scope="row" className="py-2 pr-3 text-left font-normal">
+            <span className="inline-flex min-w-5 items-center justify-center rounded bg-muted px-1.5 py-0.5 text-xs font-semibold tabular-nums">
+              {index + 1}
+            </span>
+            <span className="ml-2 text-xs break-all text-muted-foreground">
               {question.id}
             </span>
           </th>
-          <td className="py-2 pr-2">
+          <td className="py-2 pr-3">
             <span
               className={cn(
                 "inline-block rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap",
@@ -67,12 +66,12 @@ function SortableQuestionRow({
             </span>
           </td>
           <td
-            className="py-2 pr-2 text-amber-500"
+            className="py-2 pr-3 text-xs tracking-tight text-amber-500"
             aria-label={`难度 ${question.difficulty}/5`}
           >
             <span aria-hidden>{difficultyStars(question.difficulty)}</span>
           </td>
-          <td className="py-2 pr-2">
+          <td className="py-2 pr-3">
             {question.knowledge.length === 0 ? (
               <span className="text-xs text-muted-foreground">—</span>
             ) : (
@@ -80,7 +79,7 @@ function SortableQuestionRow({
                 {question.knowledge.map((name) => (
                   <span
                     key={name}
-                    className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground"
+                    className="rounded-md border border-[var(--border-hairline)] bg-card px-1.5 py-0.5 text-[11px] text-muted-foreground"
                   >
                     {name}
                   </span>
@@ -88,48 +87,50 @@ function SortableQuestionRow({
               </span>
             )}
           </td>
-          <td className="py-2 pr-2 text-xs text-muted-foreground">
+          <td className="py-2 pr-3 text-xs text-muted-foreground tabular-nums">
             v{question.version}
           </td>
-          <td className="py-1 text-right whitespace-nowrap">
-            <Button
-              type="button"
-              variant="ghost"
-              className="size-11"
-              aria-label={`上移题目 ${question.id}`}
-              disabled={index === 0}
-              onClick={() => onMove(index, -1)}
-            >
-              <ArrowUp aria-hidden />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              className="size-11"
-              aria-label={`下移题目 ${question.id}`}
-              disabled={index === total - 1}
-              onClick={() => onMove(index, 1)}
-            >
-              <ArrowDown aria-hidden />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              className="size-11"
-              aria-label={`编辑题目 ${question.id}`}
-              onClick={() => actions.onEditQuestion(question.id)}
-            >
-              <PencilLine aria-hidden />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              className="size-11 text-destructive hover:bg-destructive/10 hover:text-destructive"
-              aria-label={`删除题目 ${question.id}`}
-              onClick={() => actions.onDeleteQuestion(question.id)}
-            >
-              <Trash2 aria-hidden />
-            </Button>
+          <td className="py-1 pr-1 text-right whitespace-nowrap">
+            <div className="inline-flex items-center gap-0.5">
+              <Button
+                type="button"
+                variant="ghost"
+                className="size-9 pointer-coarse:size-11"
+                aria-label={`上移题目 ${question.id}`}
+                disabled={index === 0}
+                onClick={() => onMove(index, -1)}
+              >
+                <ArrowUp aria-hidden className="size-3.5" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                className="size-9 pointer-coarse:size-11"
+                aria-label={`下移题目 ${question.id}`}
+                disabled={index === total - 1}
+                onClick={() => onMove(index, 1)}
+              >
+                <ArrowDown aria-hidden className="size-3.5" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                className="size-9 pointer-coarse:size-11"
+                aria-label={`编辑题目 ${question.id}`}
+                onClick={() => actions.onEditQuestion(question.id)}
+              >
+                <PencilLine aria-hidden className="size-3.5" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                className="size-9 text-destructive hover:bg-destructive/10 hover:text-destructive pointer-coarse:size-11"
+                aria-label={`删除题目 ${question.id}`}
+                onClick={() => actions.onDeleteQuestion(question.id)}
+              >
+                <Trash2 aria-hidden className="size-3.5" />
+              </Button>
+            </div>
           </td>
         </tr>
       )}
@@ -137,7 +138,6 @@ function SortableQuestionRow({
   );
 }
 
-/** 单元内题目摘要表（拖拽排序 + 上移/下移兜底；排序调 reorder 接口） */
 export function UnitQuestionTable({
   unit,
   actions,
@@ -156,7 +156,6 @@ export function UnitQuestionTable({
     },
   });
 
-  /** 上移/下移兜底：交换相邻题目的顺序后整体提交 */
   function moveQuestion(index: number, delta: -1 | 1): void {
     const ids = unit.questions.map((q) => q.id);
     const target = index + delta;
@@ -173,7 +172,7 @@ export function UnitQuestionTable({
     );
   }
   return (
-    <>
+    <div className="overflow-x-auto rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45">
       <SortableZone
         ids={unit.questions.map((q) => q.id)}
         ariaLabel={`单元「${unit.title}」的题目列表`}
@@ -184,27 +183,27 @@ export function UnitQuestionTable({
             单元内题目摘要（题号、题型、难度、考点、版本、操作）
           </caption>
           <thead>
-            <tr className="text-left text-xs text-muted-foreground">
-              <th scope="col" className="w-11 py-1.5 font-medium">
+            <tr className="bg-muted/35 text-left text-[11px] text-muted-foreground">
+              <th scope="col" className="w-9 py-1.5 pl-1 font-medium">
                 <span className="sr-only">排序</span>
               </th>
-              <th scope="col" className="py-1.5 pr-2 font-medium">
-                题号
+              <th scope="col" className="py-1.5 pr-3 font-medium">
+                题号 / 标识
               </th>
-              <th scope="col" className="py-1.5 pr-2 font-medium">
+              <th scope="col" className="py-1.5 pr-3 font-medium">
                 题型
               </th>
-              <th scope="col" className="py-1.5 pr-2 font-medium">
+              <th scope="col" className="py-1.5 pr-3 font-medium">
                 难度
               </th>
-              <th scope="col" className="py-1.5 pr-2 font-medium">
-                考点
+              <th scope="col" className="py-1.5 pr-3 font-medium">
+                考点标签
               </th>
-              <th scope="col" className="py-1.5 pr-2 font-medium">
+              <th scope="col" className="py-1.5 pr-3 font-medium">
                 版本
               </th>
-              <th scope="col" className="py-1.5 font-medium">
-                <span className="sr-only">操作</span>
+              <th scope="col" className="py-1.5 pr-2 text-right font-medium">
+                操作
               </th>
             </tr>
           </thead>
@@ -223,10 +222,10 @@ export function UnitQuestionTable({
         </table>
       </SortableZone>
       {reorderMutation.isError ? (
-        <p role="alert" className="mt-1.5 text-xs text-destructive">
+        <p role="alert" className="px-3 py-1.5 text-xs text-destructive">
           排序保存失败，请稍后重试。
         </p>
       ) : null}
-    </>
+    </div>
   );
 }

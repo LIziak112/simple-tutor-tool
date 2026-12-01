@@ -29,6 +29,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
+import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { AiPromptPanel } from "@/features/content/AiPromptPanel";
@@ -55,7 +56,6 @@ import { filesFromDataTransfer } from "./dropped-files";
 import { SingleImportPreview } from "./SingleImportPreview";
 import { useCompanionImages } from "./use-companion-images";
 
-/** 前端选中的待导入文件（.md；内容已读入内存） */
 export interface PickedFile {
   readonly id: string;
   readonly path: string;
@@ -66,7 +66,6 @@ export interface PickedFile {
   readonly source: "file" | "paste";
 }
 
-/** 导入选项（单文件与批量共用；由输入区收集） */
 export interface ImportOptions {
   readonly folderId: string | null;
   readonly addToCourse:
@@ -80,7 +79,6 @@ export interface ImportOptions {
   readonly courseAutoSubdir?: boolean;
 }
 
-/** 预览/确认步骤展示的随行图片汇总（无图片参与时为 null，卡片自行为空不渲染） */
 export interface ImportMediaSummary {
   readonly mdCount: number;
   readonly imageCount: number;
@@ -92,7 +90,6 @@ export interface ImportMediaSummary {
   readonly unresolvedCount: number;
 }
 
-/** 读取所选文件的结果：入清单条目 + 随行图片候选 + 被忽略的文件与中文原因 */
 export interface ReadPickedResult {
   readonly entries: readonly PickedFile[];
   readonly images: readonly File[];
@@ -449,52 +446,57 @@ export function ImportPage() {
   const uploadDone = companion.uploadedCount + companion.failedCount;
 
   return (
-    <section className="mx-auto w-full max-w-7xl px-4 py-4 md:px-6 md:py-6">
+    <PageShellContainer as="section" width="wide" className="gap-3">
       <nav aria-label="面包屑" className="flex items-center gap-1.5 text-sm">
         <Link
           to={routes.management("library")}
-          className="rounded px-1 py-0.5 text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+          className="rounded px-1 py-0.5 text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
           资源库
         </Link>
         <span aria-hidden className="text-muted-foreground">
           /
         </span>
-        <span aria-current="page" className="font-medium">
+        <span aria-current="page" className="font-medium text-foreground">
           导入内容
         </span>
       </nav>
 
       {stage === "select" ? (
-        <div className="mx-auto mt-4 max-w-3xl">
-          <h1 className="text-lg font-semibold">导入内容</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            选择 .md 与图片文件、整个文件夹或粘贴内容，加入同一份待导入清单；
-            文档引用到的图片会自动上传并替换为服务器路径，预览无误后确认。
-          </p>
-
-          <div className="mt-4">
-            <AiPromptPanel />
+        <div className="mx-auto w-full max-w-4xl space-y-4">
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+              导入内容
+            </h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+              选择 .md 与图片文件、整个文件夹或粘贴内容加入待导入清单；文档引用的图片会自动上传并替换路径，预览无误后确认入库。
+            </p>
           </div>
+
+          <AiPromptPanel />
 
           <section
             aria-label="待导入清单（可把 md 与图片拖入此处）"
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
             onDrop={(event) => void handleDrop(event)}
-            className={`mt-4 flex flex-col gap-4 rounded-xl border border-dashed p-4 transition-colors ${
-              dragOver ? "border-primary bg-primary/5" : "border-border bg-card"
+            className={`flex flex-col gap-4 rounded-xl border p-4 shadow-[var(--card-shadow)] transition-colors sm:p-5 ${
+              dragOver
+                ? "border-dashed border-primary bg-primary/5"
+                : "border-[var(--border-hairline)] bg-card"
             }`}
           >
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-medium">待导入清单</span>
+                <span className="text-sm font-semibold text-foreground">
+                  待导入清单
+                </span>
                 {pickedFiles.length > 0 ? (
-                  <span className="text-xs text-muted-foreground">
+                  <span className="text-xs text-muted-foreground tabular-nums">
                     共 {pickedFiles.length} 条
                     <button
                       type="button"
-                      className="ml-2 rounded px-1 text-destructive underline underline-offset-2 outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+                      className="ml-2 rounded px-1 text-destructive underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       onClick={() => {
                         setPickedFiles([]);
                         companion.clear();
@@ -521,7 +523,7 @@ export function ImportPage() {
                 <Button
                   type="button"
                   variant="outline"
-                  className="min-h-11 px-4"
+                  className="min-h-10 px-4 pointer-coarse:min-h-11"
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <FileUp aria-hidden />
@@ -541,7 +543,7 @@ export function ImportPage() {
                     <Button
                       type="button"
                       variant="outline"
-                      className="min-h-11 px-4"
+                      className="min-h-10 px-4 pointer-coarse:min-h-11"
                       onClick={() => {
                         const input = dirInputRef.current;
                         if (input !== null) {
@@ -559,7 +561,7 @@ export function ImportPage() {
                 <Button
                   type="button"
                   variant="outline"
-                  className="min-h-11 px-4"
+                  className="min-h-10 px-4 pointer-coarse:min-h-11"
                   aria-expanded={pasteOpen}
                   aria-controls="import-paste-area"
                   onClick={togglePaste}
@@ -570,14 +572,13 @@ export function ImportPage() {
               </div>
 
               <p className="text-xs leading-relaxed text-muted-foreground">
-                可把 .md
-                与其引用的图片（或整个文件夹）一起选择、拖入本区域：系统只会自动上传文档引用到的图片，并把引用替换为服务器路径；其余所选文件不会被上传。
+                可把 .md 与其引用的图片（或整个文件夹）一起选择、拖入本区域：系统只会自动上传文档引用到的图片，并把引用替换为服务器路径；其余所选文件不会被上传。
               </p>
 
               {pickNotice !== null ? (
                 <p
                   role="status"
-                  className="text-xs leading-relaxed text-muted-foreground"
+                  className="rounded-lg bg-muted/45 px-3 py-1.5 text-xs leading-relaxed text-muted-foreground"
                 >
                   {pickNotice}
                 </p>
@@ -586,7 +587,7 @@ export function ImportPage() {
               {pasteOpen ? (
                 <div
                   id="import-paste-area"
-                  className="flex flex-col gap-2 rounded-lg border border-border bg-muted/20 p-3"
+                  className="flex flex-col gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-muted/25 p-3.5"
                 >
                   <textarea
                     id="import-markdown"
@@ -595,9 +596,9 @@ export function ImportPage() {
                     onChange={(e) => setPastedText(e.target.value)}
                     spellCheck={false}
                     placeholder={
-                      "粘贴 Markdown 原文…\n\nv2 文档以 frontmatter 开头：\n---\nkind: practice\nunit: 练习四\nlecture: 第4讲 有理数   # 配套讲义名，可选\n---"
+                      "粘贴 Markdown 原文…\n\nv2 文档以元数据头开头：\n---\nkind: practice\nunit: 练习四\nlecture: 第4讲 有理数   # 配套讲义名，可选\n---"
                     }
-                    className="min-h-40 w-full resize-y rounded-lg border border-border bg-background p-3 font-mono text-[13px] leading-6 outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+                    className="min-h-40 w-full resize-y rounded-lg border border-border bg-background p-3 font-mono text-[13px] leading-6 outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   />
                   <div className="flex flex-wrap items-end gap-3">
                     <div className="flex w-64 flex-col gap-1.5">
@@ -612,13 +613,13 @@ export function ImportPage() {
                         value={pastedName}
                         onChange={(e) => setPastedName(e.target.value)}
                         placeholder="练习四.md"
-                        className="min-h-11"
+                        className="min-h-10 pointer-coarse:min-h-11"
                       />
                     </div>
                     <Button
                       type="button"
                       variant="outline"
-                      className="min-h-11 px-4"
+                      className="min-h-10 px-4 pointer-coarse:min-h-11"
                       disabled={pastedText.trim().length === 0}
                       onClick={handleAddPasted}
                     >
@@ -630,29 +631,28 @@ export function ImportPage() {
               ) : null}
 
               {pickedFiles.length === 0 ? (
-                <p className="rounded-lg border border-dashed border-border px-3 py-6 text-center text-sm text-muted-foreground">
-                  清单为空：选择 md /
-                  图片文件、整个文件夹，或用「粘贴内容」把文字加入清单。
+                <p className="rounded-xl border border-dashed border-[var(--border-hairline)] bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
+                  清单为空：选择 md / 图片文件、整个文件夹，或用「粘贴内容」把文字加入清单。
                 </p>
               ) : (
                 <ul
                   aria-label="待导入清单"
-                  className="flex flex-col divide-y divide-border rounded-lg border border-border"
+                  className="flex flex-col divide-y divide-border/70 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/35"
                 >
                   {pickedFiles.map((file) => (
                     <li
                       key={file.id}
-                      className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-1.5"
+                      className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2"
                     >
                       <Input
                         aria-label={`重命名 ${file.path}`}
                         value={file.name}
                         onChange={(e) => handleRename(file.id, e.target.value)}
-                        className="min-h-11 w-56"
+                        className="min-h-9 w-56 bg-card text-sm pointer-coarse:min-h-11"
                       />
                       {file.path !== file.name ? (
                         <span
-                          className="min-w-0 max-w-64 truncate text-xs text-muted-foreground"
+                          className="min-w-0 max-w-64 truncate font-mono text-xs text-muted-foreground"
                           title={file.path}
                         >
                           {file.path}
@@ -663,14 +663,14 @@ export function ImportPage() {
                           粘贴
                         </span>
                       ) : null}
-                      <span className="ml-auto whitespace-nowrap text-xs text-muted-foreground">
+                      <span className="ml-auto whitespace-nowrap text-xs text-muted-foreground tabular-nums">
                         {formatSizeKb(file.bytes)}
                       </span>
                       <button
                         type="button"
                         aria-label={`移除 ${file.path}`}
                         onClick={() => handleRemove(file.id)}
-                        className="flex size-11 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-destructive focus-visible:ring-3 focus-visible:ring-ring/50"
+                        className="flex size-9 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-destructive focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:size-11"
                       >
                         <X aria-hidden className="size-4" />
                       </button>
@@ -731,29 +731,28 @@ export function ImportPage() {
               onCourseVisibleChange={setCourseVisible}
             />
 
-            <div className="flex flex-col items-end gap-1.5">
-              <div className="flex items-center justify-end gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
+              <p className="text-xs text-muted-foreground tabular-nums">
+                上限：单批 ≤{IMPORT_MAX_FILES_PER_BATCH} 个文件、单文件 ≤1 MB、合计 ≤10 MB。
+              </p>
+              <div className="flex flex-col items-end gap-1.5">
                 <Button
                   type="button"
-                  className="min-h-11 px-5"
+                  className="min-h-10 px-5 pointer-coarse:min-h-11"
                   disabled={!canPreview}
                   onClick={handlePreviewClick}
                 >
                   <Upload aria-hidden />
                   预览
                 </Button>
+                {companion.uploadingCount > 0 ? (
+                  <p
+                    role="status"
+                    className="text-xs text-muted-foreground tabular-nums"
+                  >{`正在自动上传关联图片（${uploadDone}/${uploadTotal}），完成后可预览。`}</p>
+                ) : null}
               </div>
-              {companion.uploadingCount > 0 ? (
-                <p
-                  role="status"
-                  className="text-xs text-muted-foreground"
-                >{`正在自动上传关联图片（${uploadDone}/${uploadTotal}），完成后可预览。`}</p>
-              ) : null}
             </div>
-            <p className="text-xs text-muted-foreground">
-              上限：单批 ≤{IMPORT_MAX_FILES_PER_BATCH} 个文件、单文件 ≤1
-              MB、合计 ≤10 MB。
-            </p>
           </section>
 
           <ImportCreateFolderDialog
@@ -807,7 +806,7 @@ export function ImportPage() {
           }}
         />
       )}
-    </section>
+    </PageShellContainer>
   );
 }
 

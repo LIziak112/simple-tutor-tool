@@ -36,20 +36,7 @@ import {
   SortableZone,
 } from "@/features/content/sortable";
 import { usePortalClients } from "@/features/runtime/portal-runtime";
-
 import { libraryFoldersKey } from "./library-queries";
-
-/**
- * 资源库左侧文件夹栏（D2 / T2A.2；界面优化方案 A+C 后单行布局）：
- * - 「全部」与「未归类」为虚拟项（前端固定渲染，不可删改）；
- * - 文件夹行单行布局：拖拽把手 + 名称（占满剩余宽度，超长截断、title 悬停看
- *   全名）+ 计数 + 「⋯」更多操作菜单（重命名/上移/下移/删除）——操作收进菜单
- *   消除图标噪音，行高减半；「⋯」hover / 行内键盘聚焦时浮现，触屏
- *   （pointer-coarse）常显保证可发现；双击名称也可直接进入改名；
- * - 文件夹：新建、行内改名、删除（二次确认，显示将移动的讲义数/单元数）、
- *   拖拽排序（dnd-kit 把手 + 上移/下移菜单项兜底，§4-9）；
- * - 每项显示未删除讲义/单元计数。
- */
 
 /** 选中值：undefined = 全部；null = 未归类；string = 指定文件夹 */
 export type FolderSelection = string | null | undefined;
@@ -61,9 +48,7 @@ interface FolderSidebarProps {
   selected: FolderSelection;
   onSelect: (value: FolderSelection) => void;
   onRetry: () => void;
-  /** 未归类的未删除资源计数（列表数据汇总） */
   uncategorizedCount: { lectures: number; units: number };
-  /** 全部资源计数（「全部」项展示） */
   totalCount: { lectures: number; units: number };
   onActionError: (message: string) => void;
 }
@@ -133,7 +118,6 @@ export function FolderSidebar({
     },
   });
 
-  /** 上移/下移兜底（§4-9） */
   function moveFolder(index: number, delta: -1 | 1): void {
     const next = folders.map((f) => f.id);
     const target = index + delta;
@@ -152,25 +136,27 @@ export function FolderSidebar({
   return (
     <aside
       aria-label="资源库文件夹"
-      className="w-full shrink-0 space-y-2 rounded-xl border bg-muted/30 p-2 md:sticky md:top-6 md:max-h-[calc(100vh-3rem)] md:w-64 md:overflow-y-auto"
+      className="w-full shrink-0 space-y-2 rounded-xl border border-[var(--border-hairline)] bg-card p-3 shadow-[var(--card-shadow)] md:sticky md:top-6 md:max-h-[calc(100vh-3rem)] md:w-60 md:overflow-y-auto"
     >
-      <div className="flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold">文件夹</h2>
+      <div className="flex items-center justify-between gap-2 px-1">
+        <h2 className="text-xs font-semibold tracking-wide text-muted-foreground">
+          文件夹
+        </h2>
         <Button
           type="button"
           variant="ghost"
-          className="size-11"
+          className="size-9 rounded-lg text-muted-foreground hover:text-foreground pointer-coarse:size-11"
           aria-label="新建文件夹"
           onClick={() => setCreating(true)}
         >
-          <FolderPlus aria-hidden />
+          <FolderPlus aria-hidden className="size-4" />
         </Button>
       </div>
 
       {pending ? (
         <div aria-live="polite" className="space-y-1.5">
           {[0, 1, 2].map((i) => (
-            <div key={i} className="h-11 animate-pulse rounded-lg bg-muted" />
+            <div key={i} className="h-9 animate-pulse rounded-lg bg-muted/70" />
           ))}
         </div>
       ) : null}
@@ -185,7 +171,7 @@ export function FolderSidebar({
           </p>
           <Button
             variant="outline"
-            className="mt-2 min-h-11 px-4"
+            className="mt-2 min-h-9 px-3 text-xs pointer-coarse:min-h-11"
             onClick={onRetry}
           >
             重试
@@ -195,7 +181,7 @@ export function FolderSidebar({
 
       {!pending && error === null ? (
         <nav aria-label="文件夹列表">
-          <ul className="space-y-1">
+          <ul className="space-y-0.5">
             <li>
               <FolderItemButton
                 active={selected === undefined}
@@ -221,7 +207,7 @@ export function FolderSidebar({
               ariaLabel="文件夹列表（拖拽把手调整顺序）"
               onReorder={(ids) => reorderMutation.mutate(ids)}
             >
-              <ul className="mt-1 space-y-1">
+              <ul className="mt-1.5 space-y-0.5 border-t border-[var(--border-hairline)] pt-1.5">
                 {folders.map((folder, index) => (
                   <SortableFolderRow
                     key={folder.id}
@@ -271,7 +257,6 @@ export function FolderSidebar({
           onCancel={() => setDeleting(null)}
           onConfirm={() => {
             deleteMutation.mutate(deleting.id);
-            // 删除后选中回落到「全部」（该文件夹已不存在）
             if (selected === deleting.id) onSelect(undefined);
           }}
         />
@@ -280,7 +265,6 @@ export function FolderSidebar({
   );
 }
 
-/** 文件夹行按钮（虚拟项用） */
 function FolderItemButton({
   active,
   onClick,
@@ -299,22 +283,21 @@ function FolderItemButton({
       type="button"
       onClick={onClick}
       aria-current={active ? "true" : undefined}
-      className={`flex min-h-11 w-full items-center gap-2 rounded-lg px-3 text-sm font-medium outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50 ${
+      className={`flex min-h-9 w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11 ${
         active
-          ? "bg-primary/10 text-primary shadow-[inset_2px_0_0_var(--primary)]"
-          : "text-muted-foreground hover:bg-muted hover:text-foreground"
+          ? "bg-primary/10 font-semibold text-primary shadow-[inset_2px_0_0_var(--primary)]"
+          : "font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground"
       }`}
     >
       {icon}
       <span className="min-w-0 flex-1 truncate text-left">{label}</span>
-      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+      <span className="shrink-0 rounded-full bg-muted/80 px-1.5 py-0.5 text-[11px] text-muted-foreground tabular-nums">
         {count}
       </span>
     </button>
   );
 }
 
-/** 可排序的文件夹行（单行）：把手 + 名称/计数 + 「⋯」更多操作菜单 */
 function SortableFolderRow({
   folder,
   active,
@@ -353,7 +336,6 @@ function SortableFolderRow({
       {({ rowProps, handleListeners }) => (
         <li {...rowProps} className="group/item flex flex-col gap-0.5">
           {renaming ? (
-            /* 改名占整行（改名期间不渲染把手与操作入口） */
             <form
               className="flex min-w-0 flex-wrap items-center gap-1"
               onSubmit={(e) => {
@@ -367,28 +349,28 @@ function SortableFolderRow({
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 aria-label={`文件夹「${folder.name}」的新名称`}
-                className="min-h-11 min-w-0 flex-1 basis-40"
+                className="min-h-9 min-w-0 flex-1 basis-36 text-xs pointer-coarse:min-h-11"
                 autoFocus
               />
               <Button
                 type="submit"
                 variant="ghost"
-                className="size-11 shrink-0"
+                className="size-9 shrink-0 pointer-coarse:size-11"
                 aria-label="保存文件夹名"
               >
-                <Check aria-hidden />
+                <Check aria-hidden className="size-4" />
               </Button>
               <Button
                 type="button"
                 variant="ghost"
-                className="size-11 shrink-0"
+                className="size-9 shrink-0 pointer-coarse:size-11"
                 aria-label="取消重命名"
                 onClick={() => {
                   setRenaming(false);
                   clearRenameError();
                 }}
               >
-                <X aria-hidden />
+                <X aria-hidden className="size-4" />
               </Button>
               {renameError !== null ? (
                 <p role="alert" className="w-full text-xs text-destructive">
@@ -397,8 +379,7 @@ function SortableFolderRow({
               ) : null}
             </form>
           ) : (
-            /* 单行：把手 + 名称（计数在选中按钮内，点击目标更大）+ ⋯ 菜单 */
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-0.5">
               <DragHandle
                 label={`拖拽调整文件夹「${folder.name}」的顺序`}
                 listeners={handleListeners}
@@ -409,17 +390,17 @@ function SortableFolderRow({
                 onDoubleClick={startRename}
                 aria-current={active ? "true" : undefined}
                 title={folder.name}
-                className={`flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-lg px-2 text-sm font-medium outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50 ${
+                className={`flex min-h-9 min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11 ${
                   active
-                    ? "bg-primary/10 text-primary shadow-[inset_2px_0_0_var(--primary)]"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                    ? "bg-primary/10 font-semibold text-primary shadow-[inset_2px_0_0_var(--primary)]"
+                    : "font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground"
                 }`}
               >
-                <FolderOpen aria-hidden className="size-4 shrink-0" />
+                <FolderOpen aria-hidden className="size-3.5 shrink-0" />
                 <span className="min-w-0 flex-1 truncate text-left">
                   {folder.name}
                 </span>
-                <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
                   {count}
                 </span>
               </button>
@@ -427,12 +408,10 @@ function SortableFolderRow({
                 <DropdownMenuTrigger
                   type="button"
                   aria-label={`文件夹「${folder.name}」的更多操作`}
-                  className="size-11 shrink-0 opacity-0 transition-opacity group-hover/item:opacity-100 group-focus-within/item:opacity-100 pointer-coarse:opacity-100 data-[state=open]:opacity-100"
+                  className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover/item:opacity-100 group-focus-within/item:opacity-100 pointer-coarse:size-11 pointer-coarse:opacity-100 data-[state=open]:opacity-100"
                 >
-                  <Ellipsis aria-hidden />
+                  <Ellipsis aria-hidden className="size-4" />
                 </DropdownMenuTrigger>
-                {/* 菜单可访问名由 radix 自动取触发器文案（aria-labelledby）：
-                    「文件夹「X」的更多操作」，比裸文件夹名更具辨识度 */}
                 <DropdownMenuContent>
                   <DropdownMenuItem
                     aria-label={`重命名文件夹 ${folder.name}`}
@@ -476,7 +455,6 @@ function SortableFolderRow({
   );
 }
 
-/** 新建文件夹弹层 */
 function NewFolderDialog({
   pending,
   onCancel,
@@ -548,7 +526,6 @@ function NewFolderDialog({
   );
 }
 
-/** 删除文件夹二次确认（显示将移动的数量，D2） */
 function DeleteFolderDialog({
   folder,
   pending,

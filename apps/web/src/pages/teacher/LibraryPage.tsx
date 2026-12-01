@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
+import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { LessonBadge } from "@/components/source-badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -60,28 +61,23 @@ import { sharedListKey } from "@/features/shared/shared-queries";
 import { formatRelativeTime } from "@/lib/time";
 
 /**
- * /t/library 资源库页面（T2A.2；Wave 3 Slice 3A 完成前置解耦）：
- * 页签（讲义库 / 题库 / 回收站）+ 左侧文件夹栏 + 列表多选批量操作 + 搜索 + 单元展开题目摘要。
+ * /t/library 资源库页面（Wave 3 Slice 3B 对齐 v11 双栏文件夹 + 高密度题组行）：
+ * 分段胶囊页签（题库 / 讲义库 / 回收站）+ 左侧文件夹栏 + 紧凑工具栏 + 高密度可展开单元行。
  */
 
 const TABS: { key: LibraryTab; label: string; icon: typeof BookOpen }[] = [
-  { key: "lectures", label: "讲义库", icon: BookOpen },
   { key: "units", label: "题库", icon: FileStack },
+  { key: "lectures", label: "讲义库", icon: BookOpen },
   { key: "recycle", label: "回收站", icon: Trash2 },
 ];
 
-/** 撤销窗口（§4-6：删除类 toast 的「撤销」5 秒内可点） */
 const UNDO_WINDOW_MS = 5000;
-
-/** 导入成功提示条的自动收起延时 */
 const BANNER_AUTO_DISMISS_MS = 6000;
 
-/** location.state 的已知形态（导入成功跳转携带） */
 interface LibraryLocationState {
   importSuccess?: string;
 }
 
-/** 待撤销的删除（toast 附带恢复动作） */
 interface UndoableAction {
   message: string;
   undo: () => Promise<void>;
@@ -293,26 +289,55 @@ export function LibraryPage() {
   }, [importSuccess]);
 
   return (
-    <section className="teacher-page">
-      <header className="mb-2 flex flex-wrap items-start justify-between gap-4">
+    <PageShellContainer as="section" width="wide" className="gap-4">
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-4">
         <div>
-          <h1 className="teacher-page-title">资源库</h1>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+            资源库
+          </h1>
           <p className="mt-0.5 text-sm text-muted-foreground">
             管理讲义与练习单元，按文件夹组织，供课程与作业使用。
           </p>
         </div>
-        <Button asChild className="min-h-11 px-4">
-          <Link to={routes.management("import")}>
-            <Upload aria-hidden />
-            导入内容
-          </Link>
-        </Button>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div
+            role="tablist"
+            aria-label="资源库分区"
+            className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-muted/60 p-1"
+          >
+            {TABS.map(({ key, label, icon: Icon }) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={tab === key}
+                onClick={() => switchTab(key)}
+                className={`flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium outline-none transition-all focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11 sm:text-[13px] ${
+                  tab === key
+                    ? "bg-card font-semibold text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <Icon aria-hidden className="size-3.5" />
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <Button asChild className="min-h-10 px-4 pointer-coarse:min-h-11">
+            <Link to={routes.management("import")}>
+              <Upload aria-hidden />
+              导入内容
+            </Link>
+          </Button>
+        </div>
       </header>
 
       {bannerVisible && importSuccess !== undefined ? (
         <p
           role="status"
-          className="mt-4 flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
+          className="flex items-start gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
         >
           <span className="min-w-0 flex-1 break-all">{importSuccess}</span>
           <button
@@ -325,41 +350,17 @@ export function LibraryPage() {
                 { replace: true, state: null },
               );
             }}
-            className="-m-1 flex size-8 shrink-0 items-center justify-center rounded-md outline-none transition-colors hover:bg-emerald-500/10 focus-visible:ring-3 focus-visible:ring-ring/50"
+            className="-m-1 flex size-8 shrink-0 items-center justify-center rounded-md outline-none transition-colors hover:bg-emerald-500/10 focus-visible:ring-2 focus-visible:ring-ring"
           >
             <X aria-hidden className="size-4" />
           </button>
         </p>
       ) : null}
 
-      <div
-        role="tablist"
-        aria-label="资源库分区"
-        className="mt-6 flex flex-wrap gap-1 border-b border-border pb-3"
-      >
-        {TABS.map(({ key, label, icon: Icon }) => (
-          <button
-            key={key}
-            type="button"
-            role="tab"
-            aria-selected={tab === key}
-            onClick={() => switchTab(key)}
-            className={`flex min-h-11 items-center gap-1.5 rounded-lg px-4 text-sm font-medium outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50 ${
-              tab === key
-                ? "bg-primary/10 text-primary"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground"
-            }`}
-          >
-            <Icon aria-hidden className="size-4" />
-            {label}
-          </button>
-        ))}
-      </div>
-
       {actionHint !== null ? (
         <p
           role="status"
-          className="mt-4 flex items-start justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
+          className="flex items-start justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
         >
           <span className="min-w-0 flex-1 break-all">{actionHint}</span>
           <button
@@ -375,7 +376,7 @@ export function LibraryPage() {
       {actionError !== null ? (
         <p
           role="alert"
-          className="mt-4 flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-sm text-destructive"
+          className="flex items-start justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-sm text-destructive"
         >
           <span className="min-w-0 flex-1 break-all">{actionError}</span>
           <button
@@ -391,7 +392,7 @@ export function LibraryPage() {
       {undoable !== null ? (
         <p
           role="status"
-          className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
         >
           <span className="min-w-0 flex-1 break-all">{undoable.message}</span>
           <Button
@@ -415,7 +416,7 @@ export function LibraryPage() {
         </p>
       ) : null}
 
-      <div className="mt-4 flex flex-col gap-5 md:flex-row">
+      <div className="flex flex-col gap-5 md:flex-row md:items-start">
         {!isRecycle ? (
           <FolderSidebar
             folders={foldersQuery.data?.folders ?? []}
@@ -436,7 +437,7 @@ export function LibraryPage() {
           />
         ) : null}
 
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 space-y-3">
           <div className="relative">
             <Search
               aria-hidden
@@ -446,9 +447,9 @@ export function LibraryPage() {
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索标题 / 单元 id / 主题 / 考点"
+              placeholder="搜索标题 / 单元标识 / 主题 / 考点"
               aria-label="搜索资源库"
-              className="min-h-11 pl-9"
+              className="min-h-10 bg-card pl-9 shadow-2xs pointer-coarse:min-h-11"
             />
           </div>
 
@@ -719,7 +720,7 @@ export function LibraryPage() {
           }
         />
       ) : null}
-    </section>
+    </PageShellContainer>
   );
 }
 
@@ -763,7 +764,7 @@ function LectureListView({
   if (lectures.length === 0) return <LibraryEmpty />;
   const allSelected = selected.size === lectures.length;
   return (
-    <div className="mt-3">
+    <div className="space-y-2">
       <BatchBar
         count={selected.size}
         actions={
@@ -771,7 +772,7 @@ function LectureListView({
             <Button
               type="button"
               variant="outline"
-              className="min-h-11 px-4"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
               disabled={selected.size === 0}
               onClick={onBatchMove}
             >
@@ -781,7 +782,7 @@ function LectureListView({
             <Button
               type="button"
               variant="outline"
-              className="min-h-11 px-4"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
               disabled={selected.size === 0}
               onClick={onBatchCourse}
             >
@@ -791,7 +792,7 @@ function LectureListView({
             <Button
               type="button"
               variant="outline"
-              className="min-h-11 px-4"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
               disabled={selected.size === 0}
               onClick={onBatchPublish}
             >
@@ -801,7 +802,7 @@ function LectureListView({
             <Button
               type="button"
               variant="outline"
-              className="min-h-11 px-4 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              className="min-h-9 px-3 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive pointer-coarse:min-h-11"
               disabled={selected.size === 0}
               onClick={onBatchDelete}
             >
@@ -811,78 +812,80 @@ function LectureListView({
           </>
         }
       >
-        <label className="flex min-h-11 items-center gap-2 text-sm">
+        <label className="flex min-h-9 cursor-pointer items-center gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground pointer-coarse:min-h-11">
           <input
             type="checkbox"
             checked={allSelected}
             onChange={onSelectAll}
             aria-label="全选当前筛选结果"
-            className="size-5 accent-primary"
+            className="size-4 accent-primary"
           />
-          全选（{lectures.length}）
+          <span className="tabular-nums">全选（{lectures.length}）</span>
         </label>
       </BatchBar>
       <ul className="space-y-1.5">
         {lectures.map((lecture) => (
           <li
             key={lecture.id}
-            className="grid min-h-11 grid-cols-[2.75rem_minmax(0,1fr)] items-start gap-x-3 rounded-xl border border-border bg-card px-5 py-3"
+            className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 shadow-[var(--card-shadow)] transition-shadow hover:shadow-[var(--card-hover-shadow)]"
           >
-            <label className="flex size-11 shrink-0 cursor-pointer items-center justify-center">
+            <label className="flex size-9 shrink-0 cursor-pointer items-center justify-center pointer-coarse:size-11">
               <input
                 type="checkbox"
                 checked={selected.has(lecture.id)}
                 onChange={() => onToggle(lecture.id)}
                 aria-label={`选择讲义 ${lecture.title}`}
-                className="size-5 shrink-0 accent-primary"
+                className="size-4 shrink-0 accent-primary"
               />
             </label>
-            <p className="flex min-w-0 flex-1 flex-wrap items-center gap-2 px-1 text-sm">
-              {lecture.kind === "lesson" ? <LessonBadge /> : null}
-              <span className="min-w-0 flex-1 font-semibold break-words">
-                {lecture.title}
-              </span>
-            </p>
-            <span className="col-start-2 px-1 text-xs leading-relaxed text-muted-foreground">
-              被 {lecture.courseCount} 个课程引用 ·{" "}
-              {formatRelativeTime(lecture.updatedAt)}
-            </span>
-            <div className="col-start-2 mt-2 flex flex-wrap justify-end gap-1 border-t border-border pt-1">
+            <div className="min-w-0 flex-1">
+              <p className="flex flex-wrap items-center gap-2 text-sm">
+                {lecture.kind === "lesson" ? <LessonBadge /> : null}
+                <span className="min-w-0 font-semibold break-words">
+                  {lecture.title}
+                </span>
+              </p>
+              <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+                被 {lecture.courseCount} 个课程引用 ·{" "}
+                {formatRelativeTime(lecture.updatedAt)}
+              </p>
+            </div>
+            <div className="ml-auto flex shrink-0 items-center gap-0.5">
               <Button
                 type="button"
                 variant="ghost"
-                className="size-11 shrink-0"
+                className="size-9 shrink-0 pointer-coarse:size-11"
                 aria-label={`编辑讲义 ${lecture.title}`}
                 onClick={() => onEdit(lecture.id)}
               >
-                <PencilLine aria-hidden />
+                <PencilLine aria-hidden className="size-4" />
               </Button>
               <Button
                 type="button"
                 variant="ghost"
-                className="size-11 shrink-0"
+                className="size-9 shrink-0 pointer-coarse:size-11"
                 aria-label={`导出讲义 ${lecture.title}`}
                 onClick={() => onExport(lecture.id)}
               >
-                <Download aria-hidden />
+                <Download aria-hidden className="size-4" />
               </Button>
               <Button
                 type="button"
                 variant="ghost"
-                className="size-11 shrink-0"
+                className="size-9 shrink-0 pointer-coarse:size-11"
                 aria-label={`导出教学包 ${lecture.title}`}
                 onClick={() => onExportPack(lecture.id)}
               >
-                <Package aria-hidden />
+                <Package aria-hidden className="size-4" />
               </Button>
               <Button
                 type="button"
                 variant="ghost"
-                className="size-11 shrink-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                className="size-9 shrink-0 text-destructive hover:bg-destructive/10 hover:text-destructive pointer-coarse:size-11"
                 aria-label={`删除讲义 ${lecture.title}`}
                 onClick={() => onDelete(lecture)}
               >
-                <Trash2 aria-hidden />
+                <Trash2 aria-hidden className="size-4" />
               </Button>
             </div>
           </li>
@@ -936,7 +939,7 @@ function UnitListView({
   if (units.length === 0) return <LibraryEmpty />;
   const allSelected = selected.size === units.length;
   return (
-    <div className="mt-3">
+    <div className="space-y-2">
       <BatchBar
         count={selected.size}
         actions={
@@ -944,7 +947,7 @@ function UnitListView({
             <Button
               type="button"
               variant="outline"
-              className="min-h-11 px-4"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
               disabled={selected.size === 0}
               onClick={onBatchMove}
             >
@@ -954,7 +957,7 @@ function UnitListView({
             <Button
               type="button"
               variant="outline"
-              className="min-h-11 px-4"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
               disabled={selected.size === 0}
               onClick={onBatchCourse}
             >
@@ -964,7 +967,7 @@ function UnitListView({
             <Button
               type="button"
               variant="outline"
-              className="min-h-11 px-4"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
               disabled={selected.size === 0}
               onClick={onBatchPublish}
             >
@@ -974,7 +977,7 @@ function UnitListView({
             <Button
               type="button"
               variant="outline"
-              className="min-h-11 px-4 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              className="min-h-9 px-3 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive pointer-coarse:min-h-11"
               disabled={selected.size === 0}
               onClick={onBatchDelete}
             >
@@ -984,62 +987,69 @@ function UnitListView({
           </>
         }
       >
-        <label className="flex min-h-11 items-center gap-2 text-sm">
+        <label className="flex min-h-9 cursor-pointer items-center gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground pointer-coarse:min-h-11">
           <input
             type="checkbox"
             checked={allSelected}
             onChange={onSelectAll}
             aria-label="全选当前筛选结果"
-            className="size-5 accent-primary"
+            className="size-4 accent-primary"
           />
-          全选（{units.length}）
+          <span className="tabular-nums">全选（{units.length}）</span>
         </label>
       </BatchBar>
-      <ul className="space-y-1.5">
+      <ul className="space-y-2">
         {units.map((unit) => (
           <li
             key={unit.id}
-            className="rounded-lg border border-border bg-card px-2 py-1.5"
+            className="rounded-xl border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 shadow-[var(--card-shadow)] transition-shadow hover:shadow-[var(--card-hover-shadow)]"
           >
-            <div className="grid min-h-11 grid-cols-[2.75rem_minmax(0,1fr)] items-start gap-x-3 px-3 py-3">
-              <label className="flex size-11 shrink-0 cursor-pointer items-center justify-center">
+            <div className="grid grid-cols-[2.25rem_minmax(0,1fr)_auto] items-start gap-x-2 gap-y-2">
+              <label className="mt-0.5 flex size-9 shrink-0 cursor-pointer items-center justify-center pointer-coarse:size-11">
                 <input
                   type="checkbox"
                   checked={selected.has(unit.id)}
                   onChange={() => onToggle(unit.id)}
                   aria-label={`选择单元 ${unit.title}`}
-                  className="size-5 shrink-0 accent-primary"
+                  className="size-4 shrink-0 accent-primary"
                 />
               </label>
-              <details className="group min-w-0 flex-1">
-                <summary className="grid min-h-11 cursor-pointer list-none grid-cols-[1rem_minmax(0,1fr)] items-start gap-x-2 gap-y-1 py-2 outline-none focus-visible:ring-3 focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+
+              <details className="group col-start-2 row-start-1 col-end-4 min-w-0 sm:col-end-3">
+                <summary className="grid min-h-9 cursor-pointer list-none grid-cols-[1rem_minmax(0,1fr)] items-start gap-x-2 gap-y-0.5 rounded-lg py-1 outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
                   <ChevronRight
                     aria-hidden
-                    className="mt-0.5 size-4 shrink-0 text-muted-foreground motion-safe:transition-transform group-open:rotate-90"
+                    className="mt-1 size-4 shrink-0 text-muted-foreground motion-safe:transition-transform group-open:rotate-90"
                   />
-                  <span
-                    data-testid="unit-title"
-                    className="min-w-0 text-sm font-semibold break-words"
-                  >
-                    {unit.title}
-                  </span>
-                  {unit.topic !== null ? (
-                    <span className="col-start-2 min-w-0 text-[0.8125rem] leading-relaxed break-words text-muted-foreground">
-                      {unit.topic}
-                    </span>
-                  ) : null}
-                  <span className="col-start-2 text-xs leading-relaxed text-muted-foreground tabular-nums">
-                    {unit.questionCount} 题 · 被 {unit.courseCount} 个课程引用 ·{" "}
-                    {unit.assignmentCount} 个作业使用
-                  </span>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        data-testid="unit-title"
+                        className="min-w-0 text-sm font-semibold break-words text-foreground"
+                      >
+                        {unit.title}
+                      </span>
+                      {unit.topic !== null ? (
+                        <span className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+                          {unit.topic}
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground tabular-nums">
+                      {unit.questionCount} 题 · 被 {unit.courseCount} 个课程引用 ·{" "}
+                      {unit.assignmentCount} 个作业使用
+                    </p>
+                  </div>
                 </summary>
-                <div className="border-t border-border px-2 py-2">
+
+                <div className="mt-2.5 space-y-2 border-t border-[var(--border-hairline)] pt-2.5">
                   {unit.knowledge.length > 0 ? (
-                    <p className="mb-2 flex flex-wrap gap-1">
+                    <p className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="text-muted-foreground">本单元考点：</span>
                       {unit.knowledge.map((name) => (
                         <span
                           key={name}
-                          className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground"
+                          className="rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground"
                         >
                           {name}
                         </span>
@@ -1055,42 +1065,43 @@ function UnitListView({
                   />
                 </div>
               </details>
-              <div className="col-start-2 flex flex-wrap justify-end gap-1 border-t border-border pt-1">
+
+              <div className="col-start-2 row-start-2 flex shrink-0 items-center justify-end gap-0.5 sm:col-start-3 sm:row-start-1">
                 <Button
                   type="button"
                   variant="ghost"
-                  className="size-11 shrink-0"
+                  className="size-9 shrink-0 pointer-coarse:size-11"
                   aria-label={`单元信息 ${unit.title}`}
                   onClick={() => onOpenDetail(unit.id)}
                 >
-                  <Settings2 aria-hidden />
+                  <Settings2 aria-hidden className="size-4" />
                 </Button>
                 <Button
                   type="button"
                   variant="ghost"
-                  className="size-11 shrink-0"
+                  className="size-9 shrink-0 pointer-coarse:size-11"
                   aria-label={`导出单元 ${unit.title}`}
                   onClick={() => onExport(unit.id)}
                 >
-                  <Download aria-hidden />
+                  <Download aria-hidden className="size-4" />
                 </Button>
                 <Button
                   type="button"
                   variant="ghost"
-                  className="size-11 shrink-0"
+                  className="size-9 shrink-0 pointer-coarse:size-11"
                   aria-label={`导出教学包 ${unit.title}`}
                   onClick={() => onExportPack(unit.id)}
                 >
-                  <Package aria-hidden />
+                  <Package aria-hidden className="size-4" />
                 </Button>
                 <Button
                   type="button"
                   variant="ghost"
-                  className="size-11 shrink-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  className="size-9 shrink-0 text-destructive hover:bg-destructive/10 hover:text-destructive pointer-coarse:size-11"
                   aria-label={`删除单元 ${unit.title}`}
                   onClick={() => onDelete(unit)}
                 >
-                  <Trash2 aria-hidden />
+                  <Trash2 aria-hidden className="size-4" />
                 </Button>
               </div>
             </div>

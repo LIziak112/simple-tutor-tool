@@ -26,11 +26,6 @@ import {
 } from "@/features/courses/course-queries";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 
-/**
- * /t/courses/:id 课程编辑页（T2A.4）：页签 = 目录 / 成员 / 进度（占位，T2A.6 填充）。
- * 头部：课程名与简介（可编辑）、归档/恢复、删除（D4）；三态齐全。
- */
-
 type Tab = "catalog" | "attachments" | "members" | "progress";
 
 const TABS: { key: Tab; label: string }[] = [
@@ -42,7 +37,6 @@ const TABS: { key: Tab; label: string }[] = [
 
 export function CourseEditPage() {
   const routes = usePortalRoutes();
-
   const { id = "" } = useParams();
   const navigate = useNavigate();
   const detailQuery = useCourseDetail(id);
@@ -51,7 +45,7 @@ export function CourseEditPage() {
 
   if (detailQuery.isPending) {
     return (
-      <PageShellContainer width="standard">
+      <PageShellContainer width="wide">
         <LoadingSkeleton label="正在加载课程" count={3} />
       </PageShellContainer>
     );
@@ -80,7 +74,7 @@ export function CourseEditPage() {
   const detail = detailQuery.data;
 
   return (
-    <PageShellContainer as="section" width="standard" className="gap-4">
+    <PageShellContainer as="section" width="wide" className="gap-4">
       <CourseHeader
         courseId={detail.id}
         name={detail.name}
@@ -104,19 +98,27 @@ export function CourseEditPage() {
         reviewTemplateId={detail.reviewTemplateId}
       />
 
-      <div role="tablist" aria-label="课程页签" className="flex gap-2">
+      <div
+        role="tablist"
+        aria-label="课程页签"
+        className="inline-flex w-fit flex-wrap items-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-muted/60 p-1"
+      >
         {TABS.map((item) => (
-          <Button
+          <button
             key={item.key}
+            type="button"
             role="tab"
             aria-selected={tab === item.key}
-            variant={tab === item.key ? "secondary" : "ghost"}
-            className="min-h-11"
             onClick={() => setTab(item.key)}
+            className={`flex min-h-9 items-center rounded-lg px-4 text-[13px] font-medium outline-none transition-all focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11 tabular-nums ${
+              tab === item.key
+                ? "bg-card font-semibold text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
           >
             {item.label}
             {item.key === "members" && `（${detail.members.length}）`}
-          </Button>
+          </button>
         ))}
       </div>
 
@@ -235,5 +237,4 @@ function EditCourseDialog({
   );
 }
 
-// 供 App.tsx 路由级懒加载
 export default CourseEditPage;

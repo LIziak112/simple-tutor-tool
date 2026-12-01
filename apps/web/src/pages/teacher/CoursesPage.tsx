@@ -31,14 +31,7 @@ import {
 } from "@/features/courses/course-queries";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { ApiError } from "@/lib/api-response";
-
 import { formatRelativeTime } from "@/lib/time";
-
-/**
- * /t/courses 课程列表页（T2A.4）：课程卡片（名称、成员数、条目数、可见条目数）、
- * 新建、归档筛选（默认未归档，可切已归档）、归档/恢复、删除（D4：有作答或
- * 作业时服务端 409 COURSE_HAS_ATTEMPTS，弹层先说清影响）。三态齐全，触控 ≥44px。
- */
 
 export function CoursesPage() {
   const [archived, setArchived] = useState(false);
@@ -46,28 +39,28 @@ export function CoursesPage() {
   const coursesQuery = useTeacherCourses(archived);
 
   return (
-    <PageShellContainer as="section" width="standard" className="gap-4">
+    <PageShellContainer as="section" width="wide" className="gap-4">
       <PageHeader
         icon={GraduationCap}
         title="课程"
-        description="课程 = 一份有序目录（讲义与练习单元）+ 成员。学生只能看到所在课程中可见的内容。"
+        description="按有序目录组织讲义与练习单元并绑定班级成员，学生仅查看已开放的可见条目。"
         primaryAction={
-          <Button className="min-h-11 px-4" onClick={() => setCreateOpen(true)}>
+          <Button className="min-h-10 px-4 pointer-coarse:min-h-11" onClick={() => setCreateOpen(true)}>
             <Plus aria-hidden />
             新建课程
           </Button>
         }
       />
 
-      <div className="flex items-center justify-between gap-3">
-        <p aria-live="polite" className="text-sm text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p aria-live="polite" className="text-sm text-muted-foreground tabular-nums">
           {coursesQuery.data
             ? `共 ${coursesQuery.data.courses.length} 门${archived ? "已归档" : ""}课程`
             : "…"}
         </p>
         <Button
           variant="outline"
-          className="min-h-11"
+          className="min-h-9 px-3.5 text-xs pointer-coarse:min-h-11"
           aria-pressed={archived}
           onClick={() => setArchived((v) => !v)}
         >
@@ -96,7 +89,7 @@ export function CoursesPage() {
             onCreate={() => setCreateOpen(true)}
           />
         ) : (
-          <ul className="grid gap-2">
+          <ul className="grid gap-2.5 md:grid-cols-2">
             {coursesQuery.data.courses.map((course) => (
               <CourseCard key={course.id} course={course} />
             ))}
@@ -110,15 +103,13 @@ export function CoursesPage() {
   );
 }
 
-// ---------- 加载 / 空态 ----------
-
 function CoursesSkeleton() {
   return (
-    <div role="status" aria-label="正在加载课程" className="grid gap-2">
+    <div role="status" aria-label="正在加载课程" className="grid gap-2.5 md:grid-cols-2">
       {[0, 1, 2, 3].map((i) => (
         <div
           key={i}
-          className="h-28 animate-pulse rounded-xl border border-border bg-muted/50"
+          className="h-28 animate-pulse rounded-xl border border-[var(--border-hairline)] bg-muted/50"
         />
       ))}
       <p className="sr-only">正在加载课程…</p>
@@ -134,7 +125,7 @@ function CoursesEmpty({
   onCreate: () => void;
 }) {
   return (
-    <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-card px-6 py-14 text-center">
+    <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-[var(--border-hairline)] bg-card px-6 py-14 text-center shadow-[var(--card-shadow)]">
       <GraduationCap aria-hidden className="size-10 text-muted-foreground" />
       <p className="text-sm font-medium">
         {archived ? "还没有已归档的课程" : "还没有课程"}
@@ -154,105 +145,103 @@ function CoursesEmpty({
   );
 }
 
-// ---------- 课程卡片 ----------
-
 function CourseCard({ course }: { course: CourseSummary }) {
   const routes = usePortalRoutes();
-
   const navigate = useNavigate();
   const updateMutation = useUpdateCourse(course.id);
   const deleteMutation = useDeleteCourse();
   const [confirmDelete, setConfirmDelete] = useState(false);
-  /** 删除/归档操作的错误提示（如 409 COURSE_HAS_ATTEMPTS） */
   const [actionError, setActionError] = useState<string | null>(null);
 
   const busy = updateMutation.isPending || deleteMutation.isPending;
 
   return (
-    <li className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 rounded-lg border border-border bg-card px-3 py-2 text-card-foreground">
-      <button
-        type="button"
-        className="flex min-h-11 flex-col items-start gap-1 rounded-lg text-left outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50"
-        onClick={() => void navigate(routes.management(`courses/${course.id}`))}
-      >
-        <span className="flex flex-wrap items-center gap-2">
-          <span className="min-w-0 break-words text-base font-semibold">
-            {course.name}
+    <li className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-3.5 text-card-foreground shadow-[var(--card-shadow)] transition-shadow hover:shadow-[var(--card-hover-shadow)]">
+      <div className="flex items-start justify-between gap-3">
+        <button
+          type="button"
+          className="flex min-h-9 min-w-0 flex-1 flex-col items-start gap-1 rounded-lg text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11"
+          onClick={() => void navigate(routes.management(`courses/${course.id}`))}
+        >
+          <span className="flex flex-wrap items-center gap-2">
+            <span className="min-w-0 break-words text-[15px] font-semibold text-foreground">
+              {course.name}
+            </span>
+            {course.archived && (
+              <span className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+                已归档
+              </span>
+            )}
+            {course.hasAttempts && (
+              <span className="rounded-md bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
+                有作答或作业
+              </span>
+            )}
           </span>
-          {course.archived && (
-            <span className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-              已归档
+          {course.description && (
+            <span className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+              {course.description}
             </span>
           )}
-          {course.hasAttempts && (
-            <span className="rounded-md bg-primary/10 px-2 py-0.5 text-xs text-primary">
-              有作答或作业
-            </span>
-          )}
-        </span>
-        {course.description && (
-          <span className="line-clamp-2 text-sm text-muted-foreground">
-            {course.description}
-          </span>
-        )}
-      </button>
+        </button>
 
-      <div className="col-start-1 row-start-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted-foreground">
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            variant="outline"
+            className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+            disabled={busy}
+            onClick={() =>
+              updateMutation.mutate(
+                { archived: !course.archived },
+                {
+                  onSuccess: () => setActionError(null),
+                  onError: (err) =>
+                    setActionError(
+                      err instanceof Error ? err.message : "操作失败",
+                    ),
+                },
+              )
+            }
+          >
+            {course.archived ? (
+              <>
+                <ArchiveRestore aria-hidden className="size-3.5" />
+                恢复
+              </>
+            ) : (
+              <>
+                <Archive aria-hidden className="size-3.5" />
+                归档
+              </>
+            )}
+          </Button>
+          <Button
+            variant="ghost"
+            className="min-h-9 px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive pointer-coarse:min-h-11"
+            disabled={busy}
+            onClick={() => setConfirmDelete(true)}
+          >
+            删除
+          </Button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-[var(--border-hairline)] pt-2 text-xs text-muted-foreground tabular-nums">
         <span className="flex items-center gap-1">
-          <Users aria-hidden className="size-4" />
+          <Users aria-hidden className="size-3.5" />
           成员 {course.memberCount}
         </span>
         <span className="flex items-center gap-1">
-          <BookOpen aria-hidden className="size-4" />
+          <BookOpen aria-hidden className="size-3.5" />
           条目 {course.itemCount}（可见 {course.visibleItemCount}）
         </span>
-        <span className="ml-auto text-xs">
+        <span className="ml-auto text-[11px]">
           {formatRelativeTime(course.createdAt)}创建
         </span>
       </div>
 
-      <div className="col-start-2 row-start-1 row-span-2 flex flex-wrap gap-1">
-        <Button
-          variant="outline"
-          className="min-h-11"
-          disabled={busy}
-          onClick={() =>
-            updateMutation.mutate(
-              { archived: !course.archived },
-              {
-                onSuccess: () => setActionError(null),
-                onError: (err) =>
-                  setActionError(
-                    err instanceof Error ? err.message : "操作失败",
-                  ),
-              },
-            )
-          }
-        >
-          {course.archived ? (
-            <>
-              <ArchiveRestore aria-hidden />
-              恢复
-            </>
-          ) : (
-            <>
-              <Archive aria-hidden />
-              归档
-            </>
-          )}
-        </Button>
-        <Button
-          variant="outline"
-          className="min-h-11 text-destructive hover:text-destructive"
-          disabled={busy}
-          onClick={() => setConfirmDelete(true)}
-        >
-          删除
-        </Button>
-      </div>
-
       {actionError && (
-        <p role="alert" className="text-sm text-destructive">
+        <p role="alert" className="text-xs text-destructive">
           {actionError}
         </p>
       )}
@@ -286,7 +275,6 @@ function CourseCard({ course }: { course: CourseSummary }) {
   );
 }
 
-/** 删除课程确认弹层（§4-1 影响先说清） */
 function DeleteCourseDialog({
   course,
   busy,
@@ -349,8 +337,6 @@ function DeleteCourseDialog({
   );
 }
 
-// ---------- 新建课程 ----------
-
 function CreateCourseDialog({ onClose }: { onClose: () => void }) {
   const routes = usePortalRoutes();
 
@@ -371,7 +357,6 @@ function CreateCourseDialog({ onClose }: { onClose: () => void }) {
       {
         onSuccess: (data) => {
           onClose();
-          // 新建后直达编辑页，引导「从资源库添加」
           void navigate(routes.management(`courses/${data.id}`));
         },
       },
@@ -458,5 +443,4 @@ function CreateCourseDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
-// 供 App.tsx 路由级懒加载
 export default CoursesPage;

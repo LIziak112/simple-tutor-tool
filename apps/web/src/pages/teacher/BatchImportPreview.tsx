@@ -38,7 +38,6 @@ import { useClipboardCopy } from "@/features/content/use-clipboard";
 import { libraryInvalidations } from "@/features/library/library-queries";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 import { usePortalClients } from "@/features/runtime/portal-runtime";
-
 import { randomUuid } from "@/lib/uuid";
 import type {
   ImportMediaSummary,
@@ -47,28 +46,12 @@ import type {
 } from "./ImportPage";
 import { ImportMediaSummaryCard, StatsBar } from "./SingleImportPreview";
 
-/**
- * 批量导入预览与提交（T2A.3，D20）：
- * - 文件表格：相对路径、内容列（「文件 → 存储名」实际名称：讲义「title」/
- *   单元「title」· N 题，方案 §5）、error 数（lint + 跨文件冲突）、
- *   warning 数（lint + 导入 warning）、动作摘要、目标文件夹、提交状态；
- * - 点击一行展开单文件预览（CodeMirror 标红 + 渲染 + 统计 + 动作清单 + 错误面板）；
- * - 提交：**每个文件独立调用 commit**（顺序执行显示进度），有 error 的文件自动
- *   跳过、失败继续下一个；结束后给出汇总报告（成功 n / 跳过 n / 失败 n）；
- * - 失败/跳过文件保留在列表中，修正后可「重新预览」再提交（batchId 不变，
- *   GET /api/teacher/import/batches/:batchId 可回看服务端记录）；
- * - 「复制全部错误给 AI」：仅有 error 的文件（D21 新格式：路径 + 错误 + ±3 行片段）。
- */
-
-/** 单文件的提交状态（前端逐文件顺序提交的进度记录） */
 interface FileCommitState {
   readonly status: "pending" | "running" | "success" | "skipped" | "failed";
-  /** 中文说明（跳过/失败原因、成功摘要） */
   readonly message?: string;
   readonly report?: ImportCommitData;
 }
 
-/** 汇总报告（前端生成，D20） */
 interface BatchReport {
   readonly success: number;
   readonly skipped: number;
@@ -78,9 +61,7 @@ interface BatchReport {
 export interface BatchImportPreviewProps {
   readonly files: readonly PickedFile[];
   readonly options: ImportOptions;
-  /** 按子目录自动建文件夹（D20） */
   readonly autoSubdir: boolean;
-  /** 随行图片汇总（md ×N / 自动上传图片 ×N 成功失败分列；null 或无实质内容不渲染） */
   readonly mediaSummary?: ImportMediaSummary | null;
   readonly onBack: () => void;
 }
@@ -94,7 +75,6 @@ export function BatchImportPreview({
 }: BatchImportPreviewProps) {
   const { previewImportBatch, commitImport } = usePortalClients();
 
-  // batchId 在本组件生命周期内保持不变（重新预览不换批次，服务端按它聚合留档）
   const [batchId] = useState(() => randomUuid());
   const [data, setData] = useState<ImportPreviewBatchData | null>(null);
   const [pending, setPending] = useState(false);
@@ -132,7 +112,6 @@ export function BatchImportPreview({
     }
   }, [autoSubdir, files, options.folderId, previewImportBatch]);
 
-  // 进入即预览
   useEffect(() => {
     void runPreview();
   }, [runPreview]);
@@ -141,7 +120,6 @@ export function BatchImportPreview({
     setCommitStates((prev) => ({ ...prev, [path]: state }));
   }
 
-  /** 顺序提交全部文件（D20：每文件独立事务，失败继续下一个） */
   async function handleCommitAll(): Promise<void> {
     if (data === null || committing) return;
     setCommitting(true);
@@ -226,8 +204,6 @@ export function BatchImportPreview({
             path: file.path,
             markdown: markdownByPath.get(file.path) ?? "",
             issues: file.preview.issues,
-            // 仅因跨文件冲突被标 error 的文件（lint issues 为空）也要在
-            // 提示词中说明冲突原因（D21 语境下冲突就是该文件的 error）
             conflicts: file.conflicts,
           })),
         )
@@ -240,11 +216,10 @@ export function BatchImportPreview({
   }
 
   return (
-    <div className="mt-4">
-      {/* 顶部操作条 */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3">
+    <div className="mt-2">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-3 shadow-[var(--card-shadow)]">
         <div className="flex min-w-0 flex-col">
-          <h2 className="text-sm font-semibold">
+          <h2 className="text-sm font-semibold text-foreground tabular-nums">
             批量导入（{files.length} 个文件）
           </h2>
           <p className="truncate text-xs text-muted-foreground">
@@ -262,7 +237,7 @@ export function BatchImportPreview({
               ref={clipboard.buttonRef}
               type="button"
               variant="outline"
-              className="min-h-11 px-4"
+              className="min-h-10 px-3.5 text-xs pointer-coarse:min-h-11"
               onClick={() => void clipboard.copy(allPrompt)}
             >
               <Copy aria-hidden />
@@ -272,7 +247,7 @@ export function BatchImportPreview({
           <Button
             type="button"
             variant="outline"
-            className="min-h-11 px-4"
+            className="min-h-10 px-3.5 text-xs pointer-coarse:min-h-11"
             onClick={handleRepreview}
             disabled={pending || committing}
           >
@@ -282,7 +257,7 @@ export function BatchImportPreview({
           <Button
             type="button"
             variant="outline"
-            className="min-h-11 px-4"
+            className="min-h-10 px-3.5 text-xs pointer-coarse:min-h-11"
             onClick={onBack}
             disabled={committing}
           >
@@ -291,7 +266,7 @@ export function BatchImportPreview({
           </Button>
           <Button
             type="button"
-            className="min-h-11 px-6"
+            className="min-h-10 px-5 pointer-coarse:min-h-11"
             disabled={data === null || pending || committing}
             onClick={() => void handleCommitAll()}
           >
@@ -323,12 +298,10 @@ export function BatchImportPreview({
         </p>
       ) : null}
 
-      {/* 随行图片汇总（选择阶段选过图片才渲染；单文件与批量预览同款） */}
       <ImportMediaSummaryCard summary={mediaSummary} />
 
-      {/* 三态：加载 / 错误 / 表格 */}
       {pending && data === null ? (
-        <p className="mt-4 flex items-center gap-2 text-sm text-muted-foreground">
+        <p className="mt-4 flex items-center gap-2 text-sm text-muted-foreground tabular-nums">
           <Loader2 aria-hidden className="size-4 animate-spin" />
           正在批量分析 {files.length} 个文件…
         </p>
@@ -342,7 +315,7 @@ export function BatchImportPreview({
           <p className="text-sm text-destructive">批量预览失败：{error}</p>
           <Button
             variant="outline"
-            className="min-h-11 px-4"
+            className="min-h-10 px-4 pointer-coarse:min-h-11"
             onClick={() => void runPreview()}
           >
             重试
@@ -350,50 +323,48 @@ export function BatchImportPreview({
         </div>
       ) : null}
 
-      {/* 汇总报告（D20：前端生成；失败/跳过文件保留在列表中可重新预览） */}
       {report !== null ? (
         <div
           role="status"
-          className="mt-3 rounded-xl border border-border bg-card px-4 py-3 text-sm"
+          className="mt-3 rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-3 text-sm shadow-[var(--card-shadow)]"
         >
-          <p className="font-semibold">
+          <p className="font-semibold tabular-nums">
             导入完成：成功 {report.success} / 跳过 {report.skipped} / 失败{" "}
             {report.failed}
           </p>
           {report.skipped + report.failed > 0 ? (
             <p className="mt-1 text-xs text-muted-foreground">
-              跳过与失败的文件保留在下方列表；修正文件内容后点「重新预览」可再次提交
-              （仍属同一批次，可回看服务端记录）。
+              跳过与失败的文件保留在下方列表；修正文件内容后点「重新预览」可再次提交（仍属同一批次，可回看服务端记录）。
             </p>
           ) : null}
         </div>
       ) : null}
 
       {data !== null ? (
-        <div className="mt-3 overflow-x-auto rounded-xl border border-border">
+        <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border-hairline)] bg-card shadow-[var(--card-shadow)]">
           <table className="w-full min-w-[720px] border-collapse text-sm">
             <thead>
-              <tr className="border-b border-border bg-muted/50 text-left text-xs">
-                <th scope="col" className="w-10 px-2 py-2" />
-                <th scope="col" className="px-2 py-2 font-medium">
+              <tr className="border-b border-[var(--border-hairline)] bg-muted/45 text-left text-xs text-muted-foreground">
+                <th scope="col" className="w-10 px-2 py-2.5" />
+                <th scope="col" className="px-2.5 py-2.5 font-medium">
                   文件
                 </th>
-                <th scope="col" className="px-2 py-2 font-medium">
-                  内容
+                <th scope="col" className="px-2.5 py-2.5 font-medium">
+                  识别存储内容
                 </th>
-                <th scope="col" className="px-2 py-2 font-medium">
+                <th scope="col" className="px-2.5 py-2.5 font-medium">
                   错误
                 </th>
-                <th scope="col" className="px-2 py-2 font-medium">
+                <th scope="col" className="px-2.5 py-2.5 font-medium">
                   警告
                 </th>
-                <th scope="col" className="px-2 py-2 font-medium">
-                  动作
+                <th scope="col" className="px-2.5 py-2.5 font-medium">
+                  将执行动作
                 </th>
-                <th scope="col" className="px-2 py-2 font-medium">
+                <th scope="col" className="px-2.5 py-2.5 font-medium">
                   目标文件夹
                 </th>
-                <th scope="col" className="px-2 py-2 font-medium">
+                <th scope="col" className="px-2.5 py-2.5 font-medium">
                   状态
                 </th>
               </tr>
@@ -429,7 +400,6 @@ export function BatchImportPreview({
         </div>
       ) : null}
 
-      {/* 剪贴板不可用的降级弹层（全选 + 手动复制） */}
       <Dialog
         open={clipboard.fallbackText !== null}
         onOpenChange={(open) => {
@@ -482,7 +452,6 @@ export function BatchImportPreview({
   );
 }
 
-/** 表格行 + 展开的单文件预览（CodeMirror 标红 + 渲染 + 统计 + 动作清单 + 错误面板） */
 function BatchFileRow({
   file,
   markdown,
@@ -520,15 +489,17 @@ function BatchFileRow({
   return (
     <>
       <tr
-        className={`border-b border-border ${errorCount > 0 ? "bg-destructive/5" : ""}`}
+        className={`border-b border-[var(--border-hairline)] transition-colors ${
+          errorCount > 0 ? "bg-destructive/5" : "hover:bg-muted/35"
+        }`}
       >
-        <td className="px-2 py-2 align-top">
+        <td className="px-2 py-2 align-middle">
           <button
             type="button"
             onClick={onToggle}
             aria-expanded={expanded}
             aria-label={expanded ? `收起 ${file.path}` : `展开 ${file.path}`}
-            className="flex size-11 items-center justify-center rounded-md outline-none transition-colors hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50"
+            className="flex size-9 items-center justify-center rounded-md outline-none transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:size-11"
           >
             {expanded ? (
               <ChevronDown aria-hidden className="size-4" />
@@ -537,32 +508,36 @@ function BatchFileRow({
             )}
           </button>
         </td>
-        <td className="max-w-56 px-2 py-2 align-top">
+        <td className="max-w-56 px-2.5 py-2 align-middle">
           <span
-            className={`block truncate font-mono text-xs ${errorCount > 0 ? "text-destructive" : ""}`}
+            className={`block truncate font-mono text-xs ${errorCount > 0 ? "font-semibold text-destructive" : ""}`}
             title={file.path}
           >
             {file.path}
           </span>
         </td>
-        <td className="px-2 py-2 align-top text-xs">{describeSummary(file)}</td>
-        <td className="px-2 py-2 align-top">
+        <td className="px-2.5 py-2 align-middle text-xs font-medium">
+          {describeSummary(file)}
+        </td>
+        <td className="px-2.5 py-2 align-middle tabular-nums">
           {errorCount > 0 ? (
-            <span className="font-medium text-destructive">{errorCount}</span>
+            <span className="rounded bg-destructive/10 px-1.5 py-0.5 text-xs font-semibold text-destructive">
+              {errorCount}
+            </span>
           ) : (
-            <span className="text-muted-foreground">0</span>
+            <span className="text-xs text-muted-foreground">0</span>
           )}
         </td>
-        <td className="px-2 py-2 align-top">
+        <td className="px-2.5 py-2 align-middle tabular-nums">
           {warningCount > 0 ? (
-            <span className="font-medium text-amber-600 dark:text-amber-400">
+            <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-xs font-semibold text-amber-700 dark:text-amber-400">
               {warningCount}
             </span>
           ) : (
-            <span className="text-muted-foreground">0</span>
+            <span className="text-xs text-muted-foreground">0</span>
           )}
         </td>
-        <td className="max-w-64 px-2 py-2 align-top text-xs">
+        <td className="max-w-64 px-2.5 py-2 align-middle text-xs">
           <span
             className="line-clamp-2 text-muted-foreground"
             title={actionSummary}
@@ -570,24 +545,23 @@ function BatchFileRow({
             {actionSummary}
           </span>
         </td>
-        <td className="px-2 py-2 align-top text-xs">
+        <td className="px-2.5 py-2 align-middle text-xs">
           {file.folderName === null
             ? "未归类"
             : `${file.folderName}${file.folderToCreate ? "（将新建）" : ""}`}
           {coursePath !== null && (
-            <p className="mt-1 break-words text-muted-foreground">
+            <p className="mt-0.5 break-words text-muted-foreground">
               课程：{coursePath}
             </p>
           )}
         </td>
-        <td className="px-2 py-2 align-top text-xs">
+        <td className="px-2.5 py-2 align-middle text-xs">
           <CommitStateBadge state={state} />
         </td>
       </tr>
       {expanded ? (
-        <tr className="border-b border-border">
-          <td colSpan={8} className="bg-muted/20 px-3 py-3">
-            {/* 跨文件冲突（D20：视为 error） */}
+        <tr className="border-b border-[var(--border-hairline)]">
+          <td colSpan={8} className="bg-[var(--surface-sunken)]/45 px-4 py-3.5">
             {file.conflicts.length > 0 ? (
               <div
                 role="alert"
@@ -608,10 +582,10 @@ function BatchFileRow({
               onRetry={() => undefined}
             />
 
-            <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
-              <div className="flex h-[50vh] flex-col overflow-hidden rounded-xl border border-border bg-card">
-                <p className="shrink-0 border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">
-                  原文（带 lint 标注，只读——请修正源文件后重新预览）
+            <div className="mt-3 grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+              <div className="flex h-[50vh] flex-col overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-card">
+                <p className="shrink-0 border-b border-[var(--border-hairline)] bg-muted/35 px-3 py-2 text-xs font-medium text-muted-foreground">
+                  原文（只读，请修正源文件后重新预览）
                 </p>
                 <div className="min-h-0 flex-1 overflow-y-auto">
                   <MarkdownEditor
@@ -621,8 +595,8 @@ function BatchFileRow({
                   />
                 </div>
               </div>
-              <div className="flex h-[50vh] flex-col overflow-hidden rounded-xl border border-border bg-card">
-                <p className="shrink-0 border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">
+              <div className="flex h-[50vh] flex-col overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-card">
+                <p className="shrink-0 border-b border-[var(--border-hairline)] bg-muted/35 px-3 py-2 text-xs font-medium text-muted-foreground">
                   渲染预览
                 </p>
                 <div className="min-h-0 flex-1 overflow-y-auto p-4">
@@ -649,7 +623,6 @@ function BatchFileRow({
   );
 }
 
-/** 提交状态徽章 */
 function CommitStateBadge({ state }: { state: FileCommitState }) {
   switch (state.status) {
     case "success":
@@ -694,7 +667,6 @@ function CommitStateBadge({ state }: { state: FileCommitState }) {
   }
 }
 
-/** 内容列 → 「文件 → 存储名」实际名称（方案 §5；无动作 = 空文档；lesson 只报讲练页名） */
 function describeSummary(file: ImportBatchFilePreview): string {
   const names = describeImportNames(
     file.preview.actions,
@@ -708,7 +680,6 @@ function describeSummary(file: ImportBatchFilePreview): string {
   return parts.length > 0 ? parts.join(" / ") : "（空文档）";
 }
 
-/** path → basename（跨平台分隔符） */
 function basenameOf(path: string): string {
   const normalized = path.replaceAll("\\", "/");
   const index = normalized.lastIndexOf("/");
