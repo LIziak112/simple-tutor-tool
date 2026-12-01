@@ -109,7 +109,7 @@ export function MemoList({ filter = {} }: { filter?: MemoListQuery }) {
                 ? "还没有随笔"
                 : "这条随笔当前不可用"
           }
-          description="想法、疑问、易错点，随手记下来；联网后自动同步，Agent 也能读到。"
+          description="想法、疑问、易错点随时记下；联网后自动同步，AI 助教复盘时也能参考。"
         />
       ) : null;
     }

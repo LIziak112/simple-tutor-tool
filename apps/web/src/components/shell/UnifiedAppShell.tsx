@@ -53,6 +53,7 @@ import {
   type ResolvedNavGroup,
   type ResolvedNavItem,
   resolveBottomTabs,
+  resolvePortalBreadcrumb,
 } from "@/portals/nav-config";
 import type { PortalId } from "@/portals/registry";
 
@@ -443,7 +444,14 @@ export function UnifiedAppShell({
     onToggleSidebar: toggleSidebar,
   });
 
-  const groupBreadcrumbText = breadcrumbPrefix ?? currentGroup?.label;
+  const resolvedBreadcrumb = resolvePortalBreadcrumb({
+    pathname,
+    breadcrumbPrefix,
+    currentGroupLabel: currentGroup?.label,
+    currentItemLabel: currentItem?.label,
+    fallbackPageTitle,
+  });
+  const groupBreadcrumbText = resolvedBreadcrumb.group;
 
   return (
     <div
@@ -647,7 +655,7 @@ export function UnifiedAppShell({
                     </span>
                   ) : null}
                   <span className="font-semibold text-foreground">
-                    {currentItem?.label ?? fallbackPageTitle}
+                    {resolvedBreadcrumb.label}
                   </span>
                 </p>
               </div>

@@ -22,6 +22,10 @@ export const PRACTICE_QUESTION_TYPE_LABELS: Record<string, string> = {
   solve: "手写解答",
   apply: "应用题",
   findError: "找错题",
+  "find-error": "找错题",
+  response: "简答",
+  matching: "连线配对",
+  ordering: "排序",
 };
 
 export function practiceAttemptStatusLabel(status: string): string {

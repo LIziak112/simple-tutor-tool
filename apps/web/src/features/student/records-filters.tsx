@@ -260,7 +260,7 @@ export function StudentRecordsFilters({
 
         <Button
           variant="outline"
-          className="min-h-10 bg-card text-xs text-muted-foreground hover:text-foreground"
+          className="min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 bg-card text-xs text-muted-foreground hover:text-foreground"
           aria-expanded={timeOpen}
           aria-controls="records-time-filters"
           onClick={() => setTimeOpen((open) => !open)}
@@ -278,7 +278,7 @@ export function StudentRecordsFilters({
         </Button>
 
         {hasActiveRecordsFilters(state) ? (
-          <Button variant="ghost" className="min-h-10 text-xs" onClick={onReset}>
+          <Button variant="ghost" className="min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 text-xs" onClick={onReset}>
             <RotateCcw aria-hidden className="size-3.5" />
             清除筛选
           </Button>

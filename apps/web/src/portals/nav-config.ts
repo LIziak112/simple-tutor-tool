@@ -412,3 +412,45 @@ export function buildPortalChordRoutes(
   }
   return list;
 }
+
+/** 解析顶栏面包屑（精确区分附属二级页如 AI 报告、讲义列表、偏好设置、连接 AI、手写手感） */
+export function resolvePortalBreadcrumb(opts: {
+  readonly pathname: string;
+  readonly breadcrumbPrefix?: string | undefined;
+  readonly currentGroupLabel?: string | undefined;
+  readonly currentItemLabel?: string | undefined;
+  readonly fallbackPageTitle: string;
+}): { readonly group?: string | undefined; readonly label: string } {
+  const {
+    pathname,
+    breadcrumbPrefix,
+    currentGroupLabel,
+    currentItemLabel,
+    fallbackPageTitle,
+  } = opts;
+  const clean = pathname.replace(/\/+$/, "") || "/";
+
+  if (/^\/(?:s|p\/learn)\/reports(?:\/|$)/.test(clean)) {
+    return { group: breadcrumbPrefix ?? "复盘", label: "AI 报告" };
+  }
+  if (/^\/(?:s|p\/learn)\/lectures$/.test(clean)) {
+    return { group: breadcrumbPrefix ?? "学习", label: "讲义" };
+  }
+  if (/^\/(?:s|p\/learn)\/lectures\/[^/]+\/lesson$/.test(clean)) {
+    return { group: breadcrumbPrefix ?? "学习", label: "讲练详情" };
+  }
+  if (/\/settings\/ai(?:\/|$)/.test(clean)) {
+    return { group: breadcrumbPrefix ?? "设置", label: "连接 AI" };
+  }
+  if (/\/(?:settings\/)?ink-feel(?:\/|$)/.test(clean)) {
+    return { group: breadcrumbPrefix ?? "设置", label: "手写手感" };
+  }
+  if (/^\/(?:s|p\/learn)\/settings$/.test(clean)) {
+    return { group: breadcrumbPrefix ?? "设置", label: "偏好设置" };
+  }
+
+  return {
+    group: breadcrumbPrefix ?? currentGroupLabel,
+    label: currentItemLabel ?? fallbackPageTitle,
+  };
+}

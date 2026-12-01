@@ -10,7 +10,7 @@
   - 完成 `components/ui/*` 与 `components/patterns/*` 基础原语向 `v11` 规范收口。
 - **Wave 1 当前活跃分支**：`feat/ui-v11-wave1`（基于 `55bc186` 本地切出；严格遵守免弹窗规范，**未执行任何联网 `git push`**）。
 
-## 二、`feat/ui-v11-wave1` 原子提交序列（Slices 1A – 1E）
+## 二、`feat/ui-v11-wave1` 原子提交序列（Slices 1A – 1F）
 
 1. **Slice 1A — 前置行为不变无头解耦（`58fcfd8`）**
    - 抽离学生首页聚焦选择器 `selectStudentTodayFocus`（`features/student/select-student-today-focus.ts`）；
@@ -30,8 +30,12 @@
 4. **Slice 1D — 课程 / 讲义 / 作业 / 讲练着陆 / 错题本精修（`cdeabe3`）**
    - 原位升级 `StudentCoursesPage`（双列课程栅格）、`StudentCourseDetailPage`、`StudentCourseCatalog`、`StudentCourseAttachments`、`StudentLecturesPage`、`StudentAssignmentsPage`、`StudentLessonLandingPage`、`StudentWrongQuestionsPage`、`wrong-questions-ui.tsx` 与 `source-badge.tsx`；
    - 100% 保留综合筛选（课程 × 多选考点 × 自然日 × 错次）、本机掌握度阈值切换、单行 KaTeX 题干真渲染、左右双栏原答与参考答案对比、历次轮次时间线、跨分区选题栏及单题直练入口。
-5. **Slice 1E — 记录 / 随笔 / 学情报告 / 设置 / 笔感实验室精修与工程交接单（本提交）**
+5. **Slice 1E — 记录 / 随笔 / 学情报告 / 设置 / 笔感实验室精修与工程交接单（`2326cbe`）**
    - 原位升级 `StudentRecordsPage`、`records-views.tsx`、`records-filters.tsx`、`StudentMemosPage`（零改动保护 `memo-outbox.ts` 与 `use-records-reading-position.ts`）、`StudentReportsPage`（新增打印报告入口与分栏归档切换）、`StudentSettingsPage` 与 `pages/InkFeelPage.tsx`。
+6. **Slice 1F — 实机多视口截图目视走查（`view_file`）缺陷闭环精修**
+   - 补齐 `PRACTICE_QUESTION_TYPE_LABELS` 中 `find-error` / `response` / `matching` / `ordering` 题型中文映射，消除讲练着陆页原始英文题型标识泄露；
+   - 新增 `resolvePortalBreadcrumb` 精确解析 `/s/reports`（复盘 / AI 报告）、`/s/lectures`（学习 / 讲义）、`/s/lectures/:id/lesson`（学习 / 讲练详情）与 `*/settings/*`（设置 / 偏好设置、连接 AI、手写手感）顶栏面包屑；
+   - 修复嵌入式 `InkFeelPage` 的 `32px` 左对齐轴线、移动端 `records-filters` `44px` 按钮触控等高基线、桌面端随笔分段胶囊宽度收束及空态人话化文案。
 
 ## 三、下一阶段（Wave 2）待办边界
 

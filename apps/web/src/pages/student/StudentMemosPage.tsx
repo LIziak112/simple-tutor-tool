@@ -52,13 +52,13 @@ export function StudentMemosPage() {
           <TabsList
             variant="segmented"
             aria-label="按形态筛选"
-            className="flex w-full flex-wrap"
+            className="flex w-full flex-wrap sm:inline-flex sm:w-auto"
           >
-            <TabsTrigger value="all" className="flex-1">
+            <TabsTrigger value="all" className="flex-1 sm:flex-none sm:px-4">
               全部
             </TabsTrigger>
             {memoKindSchema.options.map((option) => (
-              <TabsTrigger key={option} value={option} className="flex-1">
+              <TabsTrigger key={option} value={option} className="flex-1 sm:flex-none sm:px-4">
                 {MEMO_KIND_LABEL[option]}
               </TabsTrigger>
             ))}

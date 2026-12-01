@@ -279,7 +279,7 @@ export default function InkFeelPage({
     <PageShellContainer
       as={embedded ? "section" : "main"}
       width="reading"
-      className="mx-auto space-y-5 pb-8"
+      className={embedded ? "space-y-5 pb-8" : "mx-auto space-y-5 pb-8"}
     >
       <div className="space-y-2">
         {embedded && (
