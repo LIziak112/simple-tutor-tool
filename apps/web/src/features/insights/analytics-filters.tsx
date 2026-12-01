@@ -2,10 +2,18 @@ import {
   ANALYTICS_DAYS_DEFAULT,
   ANALYTICS_FOCUS_DAYS_DEFAULT,
 } from "@tutor/contract";
+import { cn } from "cn";
 import { RotateCcw, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   Sheet,
   SheetContent,
@@ -16,28 +24,9 @@ import {
 } from "@/components/ui/sheet";
 import type { AnalyticsFetchParams } from "@/features/runtime/client-types";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 
-/**
- * 学情页筛选的 URL 状态与筛选条（T4.2，D3/D5）：
- * - days（时间范围快捷项 7/30/90 天/全部，默认 30）与 courseId（含「全部」）
- *   同步进 URL query，刷新、返回、总览 ↔ 题目视角切换都不丢；
- * - focusDays（「下节课重点」周期，默认 14 天，与 days 独立——看的是最近一个
- *   教学周期的错误）只在总览页出现；
- * - 默认值取契约常量（ANALYTICS_DAYS_DEFAULT / ANALYTICS_FOCUS_DAYS_DEFAULT），
- *   页面不另行写死口径。
- */
-
-/** 时间范围取值：正整数天数或 "all"（全部） */
 export type AnalyticsDaysValue = number | "all";
 
-/** 时间范围快捷项（D5；30 为默认） */
 export const ANALYTICS_DAYS_QUICK: readonly AnalyticsDaysValue[] = [
   7,
   30,
@@ -45,7 +34,6 @@ export const ANALYTICS_DAYS_QUICK: readonly AnalyticsDaysValue[] = [
   "all",
 ];
 
-/** 快捷项文案 */
 export const ANALYTICS_DAYS_LABEL: Record<AnalyticsDaysValue, string> = {
   7: "最近 7 天",
   30: "最近 30 天",
@@ -53,19 +41,14 @@ export const ANALYTICS_DAYS_LABEL: Record<AnalyticsDaysValue, string> = {
   all: "全部",
 };
 
-/** 「下节课重点」周期可选项（天；14 为默认） */
 export const ANALYTICS_FOCUS_DAYS_OPTIONS: readonly number[] = [7, 14, 30, 90];
 
-/** 学情页 URL 状态（单一事实来源是 URL query） */
 export interface AnalyticsUrlState {
   days: AnalyticsDaysValue;
-  /** 课程筛选（D3）；null = 全部 */
   courseId: string | null;
-  /** 「下节课重点」周期（天，D5；仅总览页使用与序列化） */
   focusDays: number;
 }
 
-/** 默认状态（契约默认：30 天 / 全部课程 / 重点周期 14 天） */
 export function defaultAnalyticsUrlState(): AnalyticsUrlState {
   return {
     days: ANALYTICS_DAYS_DEFAULT,
@@ -74,7 +57,6 @@ export function defaultAnalyticsUrlState(): AnalyticsUrlState {
   };
 }
 
-/** URLSearchParams → 页面状态（非法/越界值一律回契约默认） */
 export function parseAnalyticsUrl(search: URLSearchParams): AnalyticsUrlState {
   const rawDays = search.get("days");
   let days: AnalyticsDaysValue = ANALYTICS_DAYS_DEFAULT;
@@ -101,7 +83,6 @@ export function parseAnalyticsUrl(search: URLSearchParams): AnalyticsUrlState {
   };
 }
 
-/** 页面状态 → URLSearchParams（只写非默认项，保持地址干净） */
 export function analyticsUrlQuery(state: AnalyticsUrlState): URLSearchParams {
   const params = new URLSearchParams();
   if (state.days !== ANALYTICS_DAYS_DEFAULT) {
@@ -114,7 +95,6 @@ export function analyticsUrlQuery(state: AnalyticsUrlState): URLSearchParams {
   return params;
 }
 
-/** 状态里是否任一筛选生效（用于「清除筛选」的显隐与空态区分） */
 export function hasActiveAnalyticsFilters(state: AnalyticsUrlState): boolean {
   return (
     state.days !== ANALYTICS_DAYS_DEFAULT ||
@@ -123,10 +103,6 @@ export function hasActiveAnalyticsFilters(state: AnalyticsUrlState): boolean {
   );
 }
 
-/**
- * 状态 → 学情接口查询参数（非默认项才发送；focusDays 只有总览页传
- * includeFocusDays=true 时携带——学生画像/题目视角的响应不消费该参数）。
- */
 export function analyticsApiParams(
   state: AnalyticsUrlState,
   includeFocusDays: boolean,
@@ -140,18 +116,15 @@ export function analyticsApiParams(
   return params;
 }
 
-/** 学情两个视图（总览 /t/insights；题目视角 /t/insights/questions） */
 export type InsightsViewMode = "overview" | "questions";
 
-/** 视图中文（切换按钮文案） */
 export const INSIGHTS_VIEW_LABELS: Record<InsightsViewMode, string> = {
   overview: "总览",
   questions: "题目视角",
 };
 
 /**
- * 视图切换（总览 ↔ 题目视角）：用 Link 携带当前筛选 query，切换不丢时间范围
- * 与课程筛选；aria-pressed 表当前视图；触控 ≥44px。
+ * 视图切换（总览 ↔ 题目视角）：v11 分段胶囊，保留 Link 与 aria-pressed 契约。
  */
 export function InsightsViewSwitcher({
   view,
@@ -163,31 +136,37 @@ export function InsightsViewSwitcher({
   const routes = usePortalRoutes();
 
   return (
-    <fieldset className="flex flex-wrap gap-2">
-      <legend className="mb-1 text-xs text-muted-foreground sm:sr-only">
-        学情视图
-      </legend>
-      {(Object.keys(INSIGHTS_VIEW_LABELS) as InsightsViewMode[]).map((mode) => (
-        <Button
-          key={mode}
-          variant={mode === view ? "secondary" : "outline"}
-          className="min-h-11"
-          aria-pressed={mode === view}
-          asChild
-        >
-          <Link
-            to={{
-              pathname:
-                mode === "overview"
-                  ? routes.management("insights")
-                  : routes.management("insights/questions"),
-              search: query,
-            }}
+    <fieldset className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-sunken)] p-0.5">
+      <legend className="sr-only">学情视图</legend>
+      {(Object.keys(INSIGHTS_VIEW_LABELS) as InsightsViewMode[]).map((mode) => {
+        const active = mode === view;
+        return (
+          <Button
+            key={mode}
+            variant={active ? "secondary" : "ghost"}
+            className={cn(
+              "h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-md px-3 text-xs font-medium",
+              active
+                ? "bg-card text-foreground shadow-2xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+            aria-pressed={active}
+            asChild
           >
-            {INSIGHTS_VIEW_LABELS[mode]}
-          </Link>
-        </Button>
-      ))}
+            <Link
+              to={{
+                pathname:
+                  mode === "overview"
+                    ? routes.management("insights")
+                    : routes.management("insights/questions"),
+                search: query,
+              }}
+            >
+              {INSIGHTS_VIEW_LABELS[mode]}
+            </Link>
+          </Button>
+        );
+      })}
     </fieldset>
   );
 }
@@ -208,7 +187,6 @@ function mobileFilterSnapshot(): boolean {
   );
 }
 
-/** 学情筛选条（课程下拉数据由页面传入；patch 回调由页面合并进 URL 状态） */
 export function AnalyticsFilterBar({
   state,
   courses,
@@ -231,27 +209,42 @@ export function AnalyticsFilterBar({
   useEffect(() => {
     if (!mobile) setOpen(false);
   }, [mobile]);
+
+  const controlHeight = "h-9 max-md:min-h-11 pointer-coarse:min-h-11";
   const controls = (
-    <div className="flex flex-wrap items-end gap-3 rounded-xl border border-border bg-card p-3">
+    <div className="flex flex-wrap items-end gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-3.5 shadow-[var(--card-shadow)]">
       <fieldset className="flex min-w-0 flex-col gap-1.5">
-        <legend className="text-sm">时间范围</legend>
-        <div className="flex flex-wrap gap-2">
-          {ANALYTICS_DAYS_QUICK.map((value) => (
-            <Button
-              key={String(value)}
-              variant={state.days === value ? "default" : "outline"}
-              className="min-h-11"
-              aria-pressed={state.days === value}
-              onClick={() => onPatch({ days: value })}
-            >
-              {ANALYTICS_DAYS_LABEL[value]}
-            </Button>
-          ))}
+        <legend className="text-xs font-medium text-muted-foreground">
+          时间范围
+        </legend>
+        <div className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-sunken)] p-0.5">
+          {ANALYTICS_DAYS_QUICK.map((value) => {
+            const active = state.days === value;
+            return (
+              <Button
+                key={String(value)}
+                variant={active ? "secondary" : "ghost"}
+                className={cn(
+                  "h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-md px-2.5 text-xs font-medium",
+                  active
+                    ? "bg-card text-foreground shadow-2xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                aria-pressed={active}
+                onClick={() => onPatch({ days: value })}
+              >
+                {ANALYTICS_DAYS_LABEL[value]}
+              </Button>
+            );
+          })}
         </div>
       </fieldset>
 
       <div className="flex min-w-0 flex-col gap-1.5">
-        <label htmlFor="analytics-course-filter" className="text-sm">
+        <label
+          htmlFor="analytics-course-filter"
+          className="text-xs font-medium text-muted-foreground"
+        >
           课程
         </label>
         <Select
@@ -263,7 +256,7 @@ export function AnalyticsFilterBar({
           <SelectTrigger
             id="analytics-course-filter"
             aria-label="课程"
-            className="min-h-11 min-w-40"
+            className={`${controlHeight} min-w-40`}
           >
             <SelectValue placeholder="全部课程" />
           </SelectTrigger>
@@ -280,7 +273,10 @@ export function AnalyticsFilterBar({
 
       {showFocusDays && (
         <div className="flex min-w-0 flex-col gap-1.5">
-          <label htmlFor="analytics-focus-days" className="text-sm">
+          <label
+            htmlFor="analytics-focus-days"
+            className="text-xs font-medium text-muted-foreground"
+          >
             下节课重点周期
           </label>
           <Select
@@ -292,7 +288,7 @@ export function AnalyticsFilterBar({
             <SelectTrigger
               id="analytics-focus-days"
               aria-label="下节课重点周期"
-              className="min-h-11 min-w-36"
+              className={`${controlHeight} min-w-36`}
             >
               <SelectValue />
             </SelectTrigger>
@@ -308,7 +304,7 @@ export function AnalyticsFilterBar({
       )}
 
       {hasActiveAnalyticsFilters(state) && (
-        <Button variant="outline" className="min-h-11" onClick={onReset}>
+        <Button variant="outline" className={controlHeight} onClick={onReset}>
           <RotateCcw aria-hidden />
           清除筛选
         </Button>
@@ -327,8 +323,8 @@ export function AnalyticsFilterBar({
     ...(showFocusDays ? [`重点 ${state.focusDays} 天`] : []),
   ].join(" · ");
   return (
-    <div className="flex min-w-0 items-center gap-3">
-      <p className="min-w-0 flex-1 text-sm break-words text-muted-foreground">
+    <div className="flex min-w-0 items-center gap-3 rounded-xl border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 shadow-[var(--card-shadow)]">
+      <p className="min-w-0 flex-1 text-xs break-words text-muted-foreground">
         {summary}
       </p>
       <Sheet open={open} onOpenChange={setOpen}>
@@ -346,7 +342,7 @@ export function AnalyticsFilterBar({
             </SheetDescription>
           </SheetHeader>
           <div className="min-h-0 flex-1 overflow-y-auto p-4">{controls}</div>
-          <div className="border-t border-border p-4">
+          <div className="border-t border-[var(--border-hairline)] p-4">
             <Button className="min-h-11 w-full" onClick={() => setOpen(false)}>
               完成
             </Button>

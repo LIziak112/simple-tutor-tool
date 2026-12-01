@@ -1,3 +1,4 @@
+import { cn } from "cn";
 import { ClipboardCheck, Database } from "lucide-react";
 import { useMemo } from "react";
 import { Link, useSearchParams } from "react-router";
@@ -39,19 +40,27 @@ function ViewSwitcher({
   onViewChange: (view: AttemptViewMode) => void;
 }) {
   return (
-    <fieldset className="flex flex-wrap gap-2">
+    <fieldset className="inline-flex w-fit flex-wrap items-center gap-0.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-sunken)] p-0.5">
       <legend className="sr-only">分组视图</legend>
-      {(Object.keys(VIEW_MODE_LABELS) as AttemptViewMode[]).map((mode) => (
-        <Button
-          key={mode}
-          variant={mode === view ? "default" : "outline"}
-          className="min-h-11"
-          aria-pressed={mode === view}
-          onClick={() => onViewChange(mode)}
-        >
-          {VIEW_MODE_LABELS[mode]}
-        </Button>
-      ))}
+      {(Object.keys(VIEW_MODE_LABELS) as AttemptViewMode[]).map((mode) => {
+        const active = mode === view;
+        return (
+          <Button
+            key={mode}
+            variant={active ? "secondary" : "ghost"}
+            className={cn(
+              "h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-md px-3 text-xs font-medium",
+              active
+                ? "bg-card text-foreground shadow-2xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+            aria-pressed={active}
+            onClick={() => onViewChange(mode)}
+          >
+            {VIEW_MODE_LABELS[mode]}
+          </Button>
+        );
+      })}
     </fieldset>
   );
 }
@@ -93,16 +102,20 @@ export function DataPage() {
   const filtered = hasActiveFilters(state);
 
   return (
-    <PageShellContainer as="section" width="standard" className="gap-6">
+    <PageShellContainer as="section" width="wide" className="gap-5">
       <PageHeader
         icon={Database}
         title="作答数据"
-        description="按课程、作业或学生浏览每一次作答；进行中的草稿也会列出，点击卡片查看逐题详情。"
+        description="按课程、作业或学生浏览每一次作答；进行中的草稿也会列出，点击行查看逐题批改与笔迹回放。"
         secondaryActions={<StatsViewSwitcher active="attempts" />}
         primaryAction={
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <ExportCsvButton params={exportCsvParamsOf(state)} />
-            <Button variant="outline" className="min-h-11" asChild>
+            <Button
+              variant="outline"
+              className="h-9 max-md:min-h-11 pointer-coarse:min-h-11"
+              asChild
+            >
               <Link
                 to={routes.management("data/pending")}
                 aria-label="打开待批队列"
@@ -122,10 +135,17 @@ export function DataPage() {
         onReset={resetFilters}
       />
 
-      <ViewSwitcher
-        view={state.view}
-        onViewChange={(view) => applyPatch({ view })}
-      />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <ViewSwitcher
+          view={state.view}
+          onViewChange={(view) => applyPatch({ view })}
+        />
+        {attemptsQuery.data !== undefined && attemptsQuery.data.total > 0 && (
+          <p className="text-xs text-muted-foreground tabular-nums">
+            当前匹配 {attemptsQuery.data.total} 条作答记录
+          </p>
+        )}
+      </div>
 
       {attemptsQuery.isPending ? (
         <LoadingSkeleton label="正在加载作答数据" count={3} />

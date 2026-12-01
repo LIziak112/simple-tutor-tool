@@ -12,9 +12,6 @@ export type InkViewTab = "snapshot" | "replay";
 /**
  * 手写笔迹放大层（T3.1，D7；T3.3 扩展双视图）：详情页缩略图点击后全屏查看。
  * 共用模态焦点管理，保留 Esc / 点击背景 / 「关闭」按钮三种退出方式。
- * 触控目标 ≥44px。传入 inkId 时提供「快照 / 回放」切换（T3.3），回放态三态
- * 交给 InkReplayPane（加载 / 重演 / PNG 降级）；不传（如待批队列）仅快照，
- * 行为与 T3.2b 一致。
  */
 export function InkLightbox({
   pngUrl,
@@ -25,17 +22,12 @@ export function InkLightbox({
   hasStrokes = true,
   initialTab = "snapshot",
 }: {
-  /** 笔迹 PNG 地址（契约下发的相对路径 /api/teacher/ink/{inkId}.png） */
   pngUrl: string;
-  /** 图片替代文本（含题号） */
   alt: string;
   onClose: () => void;
   triggerRef: RefObject<HTMLButtonElement | null>;
-  /** 笔迹定位 id：提供时显示「快照 / 回放」切换（矢量接口的定位） */
   inkId?: string;
-  /** 契约 ink.hasStrokes：false 时回放态不发矢量请求直接降级（透传 InkReplayPane） */
   hasStrokes?: boolean;
-  /** 打开时的初始视图（题卡当前处于回放态时从回放打开） */
   initialTab?: InkViewTab;
 }) {
   const [tab, setTab] = useState<InkViewTab>(initialTab);
@@ -99,7 +91,7 @@ export function InkLightbox({
               <img
                 src={pngUrl}
                 alt={alt}
-                className="max-h-full max-w-full rounded-lg bg-[var(--paper-surface,#ffffff)] object-contain"
+                className="max-h-full max-w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--paper-surface,#F1EFE9)] object-contain"
               />
             )}
           </div>
@@ -109,7 +101,7 @@ export function InkLightbox({
   );
 }
 
-/** 快照 / 回放 切换控件（题卡与放大层共用；分页签样式，≥44px 触控目标） */
+/** 快照 / 回放 切换控件（v11 分段胶囊样式，触屏保持 ≥44px） */
 export function InkViewTabs({
   value,
   onChange,
@@ -118,7 +110,7 @@ export function InkViewTabs({
   onChange: (tab: InkViewTab) => void;
 }) {
   return (
-    <div className="inline-flex shrink-0 overflow-hidden rounded-lg border border-border bg-card">
+    <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-sunken)] p-0.5">
       <InkViewTabButton
         active={value === "snapshot"}
         onClick={() => onChange("snapshot")}
@@ -135,7 +127,6 @@ export function InkViewTabs({
   );
 }
 
-/** 单个页签按钮（active 态与 aria-pressed 同步） */
 function InkViewTabButton({
   active,
   onClick,
@@ -150,10 +141,10 @@ function InkViewTabButton({
       type="button"
       aria-pressed={active}
       className={cn(
-        "min-h-11 px-4 text-sm font-medium outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50",
+        "h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-md px-3 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
         active
-          ? "bg-secondary text-secondary-foreground"
-          : "bg-card text-muted-foreground hover:bg-muted hover:text-foreground",
+          ? "bg-card text-foreground shadow-2xs"
+          : "text-muted-foreground hover:text-foreground",
       )}
       onClick={onClick}
     >

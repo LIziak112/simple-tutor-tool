@@ -8,15 +8,19 @@ import { OwnClassKernelClient } from "@ownclass/web-sdk";
 import {
   type KernelAssignmentAttempt,
   kernelAssignmentAttemptSchema,
+  type TeacherAttemptDetailData,
+  teacherAttemptDetailDataSchema,
+  teacherAttemptListDataSchema,
   type WrongQuestionsData,
   wrongQuestionsDataSchema,
 } from "@tutor/contract";
-import { BookX, Bot, PenLine } from "lucide-react";
+import { ArrowLeft, BookX, Bot, PenLine } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { z } from "zod";
 import { AttemptStickyActionBar } from "../components/patterns/AttemptStickyActionBar.js";
 import { EmptyState } from "../components/patterns/EmptyState.js";
+import { ErrorState } from "../components/patterns/ErrorState.js";
 import { PageHeader } from "../components/patterns/PageHeader.js";
 import { PageShellContainer } from "../components/patterns/PageShellContainer.js";
 import { Badge } from "../components/ui/badge.js";
@@ -32,10 +36,141 @@ import { KernelRunPage } from "./KernelRunPage.js";
 export { KernelStudentAssignmentAttemptPage } from "./KernelAssignmentPage.js";
 export { KernelStudentAttemptPage } from "./KernelStudentAttemptPage.js";
 
-/** Replaces legacy `/t/data/attempts/:id` (`AttemptDetailPage`). */
+type TeacherAttemptRouteState =
+  | { readonly kind: "loading" }
+  | { readonly kind: "not_found"; readonly message: string }
+  | {
+      readonly kind: "ready";
+      readonly resolvedRunId: string;
+      readonly meta: TeacherAttemptDetailData | null;
+    };
+
+/**
+ * Replaces legacy `/t/data/attempts/:id` (`AttemptDetailPage`).
+ * Seamlessly resolves both `run_...` IDs (from `/t/data`) and `attemptId` UUIDs
+ * (from `InsightsMatrix`, `FocusCard`, and `StudentHomePage`), hydrating
+ * `KernelTeacherGradingWorkspace` with student/course metadata and reference solutions.
+ */
 export function KernelTeacherAttemptDetailPage() {
   const { id } = useParams<{ id: string }>();
-  return <KernelRunPage portal="teacher" runIdOverride={id} />;
+  const [state, setState] = useState<TeacherAttemptRouteState>({
+    kind: "loading",
+  });
+
+  useEffect(() => {
+    if (!id) {
+      setState({ kind: "not_found", message: "缺少作答记录标识。" });
+      return;
+    }
+    const ac = new AbortController();
+    setState({ kind: "loading" });
+
+    void (async () => {
+      try {
+        const detailPromise = fetch(
+          `/api/teacher/attempts/${encodeURIComponent(id)}`,
+          {
+            credentials: "include",
+            headers: { "x-portal": "teacher" },
+            signal: ac.signal,
+          },
+        );
+        const listPromise = id.startsWith("run_")
+          ? Promise.resolve(null)
+          : fetch("/api/teacher/attempts", {
+              credentials: "include",
+              headers: { "x-portal": "teacher" },
+              signal: ac.signal,
+            });
+
+        const [detailRes, listRes] = await Promise.all([
+          detailPromise,
+          listPromise,
+        ]);
+        if (ac.signal.aborted) return;
+
+        let meta: TeacherAttemptDetailData | null = null;
+        if (detailRes.ok) {
+          const parsed = z
+            .object({ ok: z.literal(true), data: teacherAttemptDetailDataSchema })
+            .safeParse(await detailRes.json());
+          if (parsed.success) meta = parsed.data.data;
+        } else if (detailRes.status === 404 && !id.startsWith("run_")) {
+          setState({
+            kind: "not_found",
+            message: "这份作答记录不存在，或不属于当前教师名下的学生。",
+          });
+          return;
+        }
+
+        let resolvedRunId = id;
+        if (listRes && listRes.ok) {
+          const listParsed = z
+            .object({ ok: z.literal(true), data: teacherAttemptListDataSchema })
+            .safeParse(await listRes.json());
+          if (listParsed.success) {
+            const matched = listParsed.data.data.attempts.find(
+              (row) => row.attemptId === id || row.runId === id,
+            );
+            if (matched?.runId) resolvedRunId = matched.runId;
+          }
+        }
+
+        if (!ac.signal.aborted) {
+          setState({ kind: "ready", resolvedRunId, meta });
+        }
+      } catch {
+        if (!ac.signal.aborted) {
+          setState({ kind: "ready", resolvedRunId: id, meta: null });
+        }
+      }
+    })();
+
+    return () => ac.abort();
+  }, [id]);
+
+  if (state.kind === "loading") {
+    return (
+      <PageShellContainer width="wide" className="gap-4">
+        <div role="status" className="space-y-4">
+          <p className="text-sm text-muted-foreground">正在加载单卷批改详情…</p>
+          <Skeleton className="h-24 w-full rounded-xl" />
+          <Skeleton className="h-52 w-full rounded-xl" />
+        </div>
+      </PageShellContainer>
+    );
+  }
+
+  if (state.kind === "not_found") {
+    return (
+      <PageShellContainer width="wide" className="gap-4">
+        <div>
+          <Button
+            variant="outline"
+            className="h-9 max-md:min-h-11 pointer-coarse:min-h-11"
+            asChild
+          >
+            <Link to="/t/data">
+              <ArrowLeft aria-hidden className="size-4" />
+              返回数据页
+            </Link>
+          </Button>
+        </div>
+        <ErrorState
+          title="作答不存在或不属于你"
+          message={state.message}
+        />
+      </PageShellContainer>
+    );
+  }
+
+  return (
+    <KernelRunPage
+      portal="teacher"
+      runIdOverride={state.resolvedRunId}
+      attemptMeta={state.meta}
+    />
+  );
 }
 
 const courseAttemptErrorSchema = z.object({ message: z.string().optional() });
@@ -400,7 +535,7 @@ export function KernelInkFeelPage({
         description="已全面切换至纯 UI 原语包 @ownclass/ink-kit，支持压感采样、防掌误触、橡皮擦墓碑与撤销/重做。"
         actions={<Badge variant="neutral">有效笔画：{strokeCount}</Badge>}
       />
-      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--paper-surface,#ffffff)] p-4 shadow-[var(--card-shadow)]">
+      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--paper-surface,#F1EFE9)] p-4 shadow-[var(--card-shadow)]">
         <KernelInkPad
           inputEnabled
           initial={doc}

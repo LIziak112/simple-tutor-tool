@@ -1,6 +1,6 @@
 # OwnClass v3 UI v11 分波次落地工程交接单（HANDOFF）
 
-本文档供跨对话接力（`session-pickup`）与独立代码审查（`interrogate`）冷启动直接定位当前工程进度、本地分支原子提交链、下一波次（Wave 3）精确边界与不可逾越的硬性工程红线。
+本文档供跨对话接力（`session-pickup`）与独立代码审查（`interrogate`）冷启动直接定位当前工程进度、本地分支原子提交链、下一波次（Wave 4）精确边界与不可逾越的硬性工程红线。
 
 ## 一、已完成波次与分支基线
 
@@ -12,39 +12,43 @@
   - 完成 `selectStudentTodayFocus`、`useWrongBookFilterState`、`useWrongPracticeLauncher` 无头解耦；
   - 解除 `/s/settings/ink-feel`、`/t/ink-feel`、`/dev/ink-feel`、`/s/settings/ai`、`/s/wrong`、`/s/lectures/:id/lesson` 共 5 处非运行态劫持路由，补齐讲练着陆页真实投影；
   - 完成学生端与个人学习端全部日常导航页 `v11` 纸墨重构及 41 张真机截图 `view_file` 目视精修。
-- **Wave 2 当前活跃分支**：`feat/ui-v11-wave2`（基于 `d5363f1` 本地切出；严格遵守免弹窗规范，**未执行任何联网 `git push`**）。
+- **Wave 2 完成分支基线**：`ceb27a0`（`feat/ui-v11-wave2`，共 5 笔本地原子提交 `68decf3`..`ceb27a0`）
+  - 抽离 `FocusCabinHeader`、`QuestionPillStrip`、`AttemptStickyActionBar` 与 `AiTutorPrimitives` 共享原语；
+  - 全量运行态路由接入 `useStudentWorkspace()`，完成 `42%/58%` 粘性分栏材料阅读、`#F1EFE9` 原笔迹手写画布、桌面 `360px` 并排 AI 伴学抽屉及 `POST /api/student/learning-context/resolve` 实机目视精修。
+- **Wave 3 当前活跃分支**：`feat/ui-v11-wave3`（基于 `ceb27a0` 本地切出；严格遵守免弹窗规范，**未执行任何联网 `git push`**）。
 
-## 二、`feat/ui-v11-wave2` 原子提交序列（Slices 2A – 2E）
+## 二、`feat/ui-v11-wave3` 原子提交序列（Slices 3A – 3E）
 
-1. **Slice 2A — 共享专注舱纯展示原语抽离（`68decf3`）**
-   - 在 `apps/web/src/components/patterns/` 新建 `FocusCabinHeader.tsx`、`QuestionPillStrip.tsx`、`AttemptStickyActionBar.tsx` 及 `FocusCabinPrimitives.test.tsx`；
-   - 严守 `check-deps.mjs` Rule 5，供传统门户 `/p/learn/*` 与三平面内核 `/s/runs/:runId` 零耦合共用同一套 `v11` 专注舱外壳。
-2. **Slice 2B — 运行态路由全面接入 `useStudentWorkspace()` 与内核作答/复盘工作台升级（`c1d60bd`）**
-   - 为 `/s/lectures/:id/lesson/run`、`/s/courses/:id/units/:unitId`、`/s/assignments/:id`、`/s/runs/:runId`、`/s/attempts/:attemptId` 全面激活 `useStudentWorkspace()` 自动隐藏全局侧栏与常规顶栏，消除外层 `SectionCard className="m-4"` 三重套娃；
-   - 原位升级 `StudentLayout`（专注舱 `1360px` 阅读宽幅与顶栏贴顶）、`KernelInkPad`（`#F1EFE9` 点阵护眼纸底与墨色切换）、`KernelAttemptWorkspace`（含材料题自动切换 `42%/58%` 左文右题独立滚动分栏，无材料题保持 `880px` 居中阅读卡片）及 `KernelAttemptReviewPanel`。
-3. **Slice 2C — 讲义阅读 / 随堂讲练 / 分栏材料拖拽 / 原笔迹手写控件与复盘对比升级（`68303cb`）**
-   - 原位升级 `StudentLectureViewPage`、`StudentLessonPage`、`LessonHeaderBar`、`StudentCourseUnitPage`、`StudentAttemptPage` 与 `features/attempt/{AttemptWorkspace,AttemptSession,AttemptHeader,AttemptBottomBar,MaterialPanel,MaterialSplitHandle,HandwrittenControls,ResultWorkspace,AttemptResultView,result-review-model}.ts(x)`；
-   - 移除作答顶栏/底栏 `backdrop-blur` 与中缝拖拽手柄/按钮缩放变换，确保 `PaperPresentation` 祖先链 100% 无 `transform / filter / backdrop-filter / contain`；跑通 107 套 Vitest 单测（1,044 项用例）与 `i16-ast-guard` / `i16-host-guard`。
-4. **Slice 2D — AI 伴学抽屉与消息流纯视图升级（`6354461`）**
-   - 新建 `components/patterns/AiTutorPrimitives.tsx`（`TutorDrawerSurface`、`TutorStatusBanner`、`TutorMessageBubble`），原位升级 `features/student-ai/{AiCompanionDock,AiCompanionRail,AiConversationPanel,AiCompanionSession}.tsx` 与 `kernel/KernelAiCompanionPanel.tsx`；
-   - **零字节改动**保护 `use-ai-send-controller.ts` 与 `use-ai-draft-map.ts`（幂等发送、10s 轮询与 3 倍错误退避、按题草稿隔离 100% 不变）。
-5. **Slice 2E — 真机多视口 × 三主题实机截图与 `view_file` 目视审查缺陷闭环**
-   - 补齐服务端 `POST /api/student/learning-context/resolve`（消除讲义阅读与随笔速记上下文解析 404）；
-   - 修复实机目视走查抓出的 5 处细节：解包历史迁移 JSON 标量答案（消除 `{"kind":"final",...}` 原文泄露）、同材料多题共享单一粘性 `42%` 材料栏、桌面端 `360px` 右侧并排 AI 伴学抽屉（已交题仍允许继续伴学提问）与 Outbox 记忆人话化摘要、交卷复盘「我的作答 vs 参考答案」双栏卡片及 `themes.css` 语义状态边框变量（`--status-*-border` / `--surface-subtle` / `--surface-selected`）。
+1. **Slice 3A — 复杂教师模块前置行为不变解耦（`0a04687`）**
+   - 从 `LibraryPage.tsx`、`ImportPage.tsx`、`AssignmentComposeWizard.tsx`、`ExportWizard.tsx` 无损抽离 `useLibraryViewState`、`LibraryBatchDialogs`、`ImportTargetOptionsSection`、`useAssignmentComposeWizard`、`AssignmentComposeSummaryCard`、`useLearningPackBuilder` 与 `ExportLiveSummaryCard`；
+   - 修复 `select-test-utils.ts` 异步选项等待，跑通既有 144 项单测与 4 道门禁。
+2. **Slice 3B — 教师资源库 / DSL v2 单份与批量导入预览 / 课程编排与共享库升级（`41c6f2e`）**
+   - 原位升级 `LibraryPage`、`FolderSidebar`、`UnitQuestionTable`、`UnitDetailSheet`、`ImportPage`、`SingleImportPreview`（支持点击 Lint 诊断直跳源码对应行）、`BatchImportPreview`、`ContentEditSheet`（扩宽至 `sm:max-w-4xl`）、`ErrorPanel`、`ActionsPanel`、`CoursesPage`、`CourseEditPage` 与 `SharedPage`；
+   - 消除碎卡片堆叠，对齐 `10_teacher_library_expanded.png` 双栏文件夹与细线高密度列表。
+3. **Slice 3C — 学生管理与 `SplitWorkbench` 分栏布置作业向导升级（`c455260`）**
+   - 原位升级 `StudentsPage`、`StudentHomePage`、`AssignmentsPage`、`AssignmentEditDialog` 与 `AssignmentComposeWizard`；
+   - 在 `>=1280px` 启用 `SplitWorkbench` 右侧 `340px` 常驻布置实时摘要卡，窄屏自动折叠为底部紧凑摘要条。
+4. **Slice 3D — 主观题批改台 / 内核批改分栏详情 / 学情矩阵 / 脱敏学情包导出 / 教师设置升级**
+   - 原位升级 `DataPage`、`StatsViewSwitcher`、`PendingMarkQueuePage`、`AttemptDetailPage`、`AttemptDetailQuestionCard`、`AttemptQuestionMarkEditor`、`InkLightbox`、`InkReplayPane`、`InkReplay`、`InsightsOverviewPage`、`InsightsQuestionsPage`、`InsightsMatrix`、`FocusCard`、`ExportPage`、`ExportWizard`、`ExportLiveSummaryCard`、`ConnectPage`、`SettingsPage`；
+   - 同步升级三平面内核 `KernelTeacherAttemptDetailPage`（兼容 `runId` 与学情矩阵 `attemptId` 双标识自动解析，注入学生/课程信息与标准参考答案解析）与 `KernelTeacherGradingWorkspace` / `KernelInkViewer`（`#F1EFE9` 去眩光点阵纸底 + 左右双栏批改对照，严守 `check-deps` Rule 5 与 `i16-ast-guard`）。
+5. **Slice 3E — 挂载 `teacher` 真实迁移库多视口 × 三主题实机截图与 `view_file` 目视走查闭环**
+   - 挂载真实迁移数据（12 门课程、108 篇讲义/讲练、115 个单元、9 份作业、106 次历史作答、20 份共享文件），采集 12 类教师核心工作台在桌面/平板/手机 × 日光/暖纸/深夜下的 Retina 高清截图与接触表，经 `view_file` 逐张审查闭环后导出 `0005` 补丁与更新包。
 
-## 三、下一阶段（Wave 3）待办边界
+## 三、下一阶段（Wave 4）收官待办边界
 
-Wave 3 聚焦**「教师端与个人管理视角高密度生产力工作台（资源库 / 导入编辑器 / 布置作业向导 / 主观题批改台 / 学情导出中心）」**：
+Wave 4 聚焦**「四端认证门户 + 系统管理后台（`/a/*`）升级 + 全站 52+ 处人话化微文案校准与全量终审回归」**：
 
-1. **资源与课程管理**：
-   - `apps/web/src/pages/teacher/{LibraryPage,ImportPage,SingleImportPreview,BatchImportPreview,CoursesPage,CourseEditPage,SharedPage}.tsx`
-   - `apps/web/src/features/content/{ContentEditSheet,ErrorPanel,ActionsPanel}.tsx`、`apps/web/src/features/library/UnitDetailSheet.tsx`
-2. **学生名册与布置作业向导**：
-   - `apps/web/src/pages/teacher/{StudentsPage,StudentHomePage,AssignmentsPage}.tsx`
-   - `apps/web/src/features/assignments/{AssignmentComposeWizard,AssignmentEditDialog}.tsx`（`>=1280px` 启用 `SplitWorkbench` 右侧 `340px` 实时摘要栏）
-3. **主观题批改台、学情洞察与脱敏导出**：
-   - `apps/web/src/pages/teacher/{DataPage,PendingMarkQueuePage,AttemptDetailPage,InsightsOverviewPage,InsightsQuestionsPage,ConnectPage,SettingsPage}.tsx`
-   - `apps/web/src/features/export/ExportWizard.tsx` 与 `apps/web/src/kernel/KernelMigratedPages.tsx`（升级 `KernelTeacherAttemptDetailPage` 分栏批改与笔迹回放）
+1. **门户入口与鉴权页**：
+   - `apps/web/src/pages/HomePage.tsx`
+   - `apps/web/src/pages/student/{StudentLoginPage,StudentLinkLoginPage}.tsx`
+   - `apps/web/src/pages/teacher/{LoginPage,RegisterPage,SetupPage}.tsx`
+   - `apps/web/src/pages/personal/{PersonalLoginPage,PersonalRegisterPage}.tsx`
+2. **系统管理后台（`/a/*`）**：
+   - `apps/web/src/pages/admin/{AdminLayout,AdminOverviewPage,AdminTeachersPage,AdminSharedFilesPage}.tsx`
+   - `apps/web/src/features/teacher-backup/BackupSection.tsx`
+3. **全站人话化微文案收官与全量回归**：
+   - 清理残留内部工程术语（如“Plane 2”、“幂等”、“投影”、“旁路追问”等）并同步更新关联单测断言；
+   - 执行全仓 `npm run gate:all`、全量 240+ 前端单测套件与 16 张 `v11` 基准截图逐屏视觉终审。
 
 ## 四、全程不可违反的硬红线
 
@@ -52,7 +56,7 @@ Wave 3 聚焦**「教师端与个人管理视角高密度生产力工作台（�
 2. **四道形式化门禁全绿**：
    - `node scripts/check-locked-manifest.mjs`（`LOCKED_MANIFEST.sha256` 32 个文件零字节改动）；
    - `node scripts/check-purity.mjs`；
-   - `node scripts/check-deps.mjs`（尤其 Rule 5：`apps/web/src/kernel/*` 严禁导入 `features/{attempt,answering,teacher-attempts,ink,annotation,student-ai}`）；
+   - `node scripts/check-deps.mjs`（尤其 Rule 5：`apps/web/src/kernel/*` 严禁导入 `features/{attempt,answering,teacher-attempts}`）；
    - `node specs/verify-models.mjs` 及 `features/answering/i16-{ast,host}-guard.test.ts`。
 3. **手写层零偏移与护眼纸色**：
    - `PaperPresentation` 及其整条祖先链严禁出现非默认 `transform`、`filter`、`backdrop-filter` 或 `contain`（实机计算样式断言 `fixedDrift === 0px`）；

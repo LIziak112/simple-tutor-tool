@@ -6,7 +6,7 @@ export function ExportPage() {
   const [searchParams] = useSearchParams();
   const initialStudentId = searchParams.get("studentId");
   return (
-    <PageShellContainer width="standard">
+    <PageShellContainer width="wide">
       <ExportWizard initialStudentId={initialStudentId} />
     </PageShellContainer>
   );

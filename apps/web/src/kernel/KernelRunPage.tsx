@@ -1,5 +1,5 @@
 /**
- * P0-2: Route-Level Kernel Run Page (v11 Focus Cabin)
+ * P0-2: Route-Level Kernel Run Page (v11 Focus Cabin & Teacher Grading Desk)
  *
  * - Passes `initialView={state.data.initialView}` directly to workspace (single roundtrip!)
  * - Memoizes `publicItemMap` via `useMemo`
@@ -7,8 +7,10 @@
  */
 import { KERNEL_ID_PATTERN, type RunId } from '@learning-kernel/core';
 import { OwnClassKernelClient, type RunBootstrapData, type ToolPlacementConfig } from '@ownclass/web-sdk';
+import type { TeacherAttemptDetailData } from '@tutor/contract';
 import { type ReactNode, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
+import { PageShellContainer } from '@/components/patterns/PageShellContainer';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
@@ -30,6 +32,7 @@ export interface KernelRunPageProps {
   readonly baseUrl?: string | undefined;
   readonly toolPlacement?: ToolPlacementConfig | undefined;
   readonly runIdOverride?: string | undefined;
+  readonly attemptMeta?: TeacherAttemptDetailData | null | undefined;
   readonly onCommandComplete?: (() => void) | undefined;
   readonly readOnly?: boolean | undefined;
   readonly reviewAttemptId?: string | undefined;
@@ -45,6 +48,7 @@ export function KernelRunPage({
   baseUrl = '',
   toolPlacement,
   runIdOverride,
+  attemptMeta,
   onCommandComplete,
   readOnly,
   reviewAttemptId,
@@ -96,7 +100,15 @@ export function KernelRunPage({
 
   switch (state.kind) {
     case 'loading':
-      return (
+      return portal === 'teacher' ? (
+        <PageShellContainer width="wide" className="gap-4">
+          <div role="status" className="space-y-4">
+            <p className="text-sm text-muted-foreground">正在打开批改工作台…</p>
+            <Skeleton className="h-24 w-full rounded-xl" />
+            <Skeleton className="h-52 w-full rounded-xl" />
+          </div>
+        </PageShellContainer>
+      ) : (
         <div className="mx-auto max-w-[880px] space-y-4 py-8" role="status">
           <p className="text-sm text-muted-foreground">正在打开练习内容…</p>
           <Skeleton className="h-36 w-full rounded-xl" />
@@ -104,16 +116,25 @@ export function KernelRunPage({
         </div>
       );
     case 'error':
-      return (
+      return portal === 'teacher' ? (
+        <PageShellContainer width="wide" className="gap-4">
+          <div className="space-y-3 rounded-xl border border-[var(--status-danger-border)] bg-card p-6 text-sm shadow-[var(--card-shadow)]">
+            <p role="alert" className="font-medium text-destructive">
+              加载失败：{state.message}
+            </p>
+            <Button asChild variant="outline" size="sm">
+              <Link to={backHref ?? '/t/data'}>{backLabel ?? '返回数据页'}</Link>
+            </Button>
+          </div>
+        </PageShellContainer>
+      ) : (
         <div className="mx-auto max-w-[680px] space-y-3 rounded-xl border border-[var(--status-danger-border)] bg-card p-6 text-sm shadow-[var(--card-shadow)]">
           <p role="alert" className="font-medium text-destructive">
             加载失败：{state.message}
           </p>
-          {portal === 'student' ? (
-            <Button asChild variant="outline" size="sm">
-              <Link to={backHref ?? '/s/home'}>{backLabel ?? '返回首页'}</Link>
-            </Button>
-          ) : null}
+          <Button asChild variant="outline" size="sm">
+            <Link to={backHref ?? '/s/home'}>{backLabel ?? '返回首页'}</Link>
+          </Button>
         </div>
       );
     case 'ready': {
@@ -125,6 +146,7 @@ export function KernelRunPage({
             publicItems={publicItemMap}
             client={client}
             initialView={state.data.initialView}
+            attemptMeta={attemptMeta}
           />
         );
       }

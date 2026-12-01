@@ -10,37 +10,22 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
-/**
- * /t/data 筛选条的 URL 状态与 UI（T3.1，D6）：
- * - 筛选条件全部同步进 URL query（view/sourceType/status/studentId/from/to/offset），
- *   刷新、返回、从详情页回列表都不丢（D8 返回保留筛选的前提）；
- * - from/to 在 URL 里存 datetime-local 本地串（用户输入原样可回显），发请求前
- *   才经 localInputToUtcIso 转 UTC ISO（契约要求带 Z）；
- * - 任一筛选变化由页面统一重置 offset（本组件只回调补丁，不直接改 URL）。
- */
-
-/** 三视图（D6）：按课程（默认）/ 按作业 / 按学生 */
 export type AttemptViewMode = "course" | "assignment" | "student";
 
-/** 合法视图值集合（URL 参数白名单） */
 const VIEW_MODES: readonly AttemptViewMode[] = [
   "course",
   "assignment",
   "student",
 ];
 
-/** 来源类型筛选（all = 不筛） */
 export type SourceFilter = "all" | AttemptSource;
-/** 状态筛选（all = 不筛） */
 export type StatusFilter = "all" | AttemptStatus;
 
-/** 数据页 URL 状态（筛选 + 视图 + 分页偏移；单一事实来源是 URL query） */
 export interface AttemptListUrlState {
   view: AttemptViewMode;
   sourceType: SourceFilter;
   status: StatusFilter;
   studentId: string | null;
-  /** datetime-local 本地串；空串 = 未选 */
   from: string;
   to: string;
   offset: number;
@@ -54,7 +39,6 @@ function pickEnum<T extends string>(
   return allowed.includes(raw as T) ? (raw as T) : fallback;
 }
 
-/** URLSearchParams → 页面状态（非法/未知值一律回默认；offset 非法回 0） */
 export function parseAttemptListUrl(
   search: URLSearchParams,
 ): AttemptListUrlState {
@@ -78,7 +62,6 @@ export function parseAttemptListUrl(
   };
 }
 
-/** 页面状态 → URLSearchParams（只写非默认项，保持地址干净） */
 export function attemptListUrlQuery(
   state: AttemptListUrlState,
 ): URLSearchParams {
@@ -93,7 +76,6 @@ export function attemptListUrlQuery(
   return params;
 }
 
-/** 状态里是否任一筛选生效（视图与 offset 不算「筛选」） */
 export function hasActiveFilters(state: AttemptListUrlState): boolean {
   return (
     state.sourceType !== "all" ||
@@ -104,7 +86,6 @@ export function hasActiveFilters(state: AttemptListUrlState): boolean {
   );
 }
 
-/** 状态 → 列表接口查询参数（from/to 本地串转 UTC ISO；offset 越界由后端兜底） */
 export function attemptListApiParams(
   state: AttemptListUrlState,
   limit: number,
@@ -128,11 +109,6 @@ export function attemptListApiParams(
   };
 }
 
-/**
- * 状态 → CSV 导出接口查询参数（T3.4，D13）：studentId / sourceType / from / to
- * 映射（from/to 与列表同一本地串 → UTC ISO 转换）。status **不映射**——导出
- * 恒为已交卷 attempt 的逐题行，接口无该参数；view / offset 是展示概念同样不携带。
- */
 export function exportCsvParamsOf(state: AttemptListUrlState): {
   studentId?: string | undefined;
   sourceType?: AttemptSource | undefined;
@@ -147,17 +123,12 @@ export function exportCsvParamsOf(state: AttemptListUrlState): {
   };
 }
 
-/** 视图中文名（切换按钮文案） */
 export const VIEW_MODE_LABELS: Record<AttemptViewMode, string> = {
   course: "按课程",
   assignment: "按作业",
   student: "按学生",
 };
 
-/**
- * 筛选条（学生下拉数据由页面传入；学生列表加载失败不阻塞页面——只显示「全部学生」）。
- * patch 回调由页面合并进 URL 状态并重置 offset。
- */
 export function AttemptListFilters({
   state,
   students,
@@ -169,10 +140,14 @@ export function AttemptListFilters({
   onPatch: (patch: Partial<AttemptListUrlState>) => void;
   onReset: () => void;
 }) {
+  const controlHeight = "h-9 max-md:min-h-11 pointer-coarse:min-h-11";
   return (
-    <div className="flex flex-wrap items-end gap-3 rounded-xl border border-border bg-card p-3">
+    <div className="flex flex-wrap items-end gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-3.5 shadow-[var(--card-shadow)]">
       <div className="flex min-w-0 flex-col gap-1.5">
-        <label htmlFor="attempt-source-filter" className="text-sm">
+        <label
+          htmlFor="attempt-source-filter"
+          className="text-xs font-medium text-muted-foreground"
+        >
           来源类型
         </label>
         <Select
@@ -184,7 +159,7 @@ export function AttemptListFilters({
           <SelectTrigger
             id="attempt-source-filter"
             aria-label="来源类型"
-            className="min-h-11 min-w-36"
+            className={`${controlHeight} min-w-36`}
           >
             <SelectValue />
           </SelectTrigger>
@@ -198,7 +173,10 @@ export function AttemptListFilters({
       </div>
 
       <div className="flex min-w-0 flex-col gap-1.5">
-        <label htmlFor="attempt-status-filter" className="text-sm">
+        <label
+          htmlFor="attempt-status-filter"
+          className="text-xs font-medium text-muted-foreground"
+        >
           状态
         </label>
         <Select
@@ -208,7 +186,7 @@ export function AttemptListFilters({
           <SelectTrigger
             id="attempt-status-filter"
             aria-label="状态"
-            className="min-h-11 min-w-32"
+            className={`${controlHeight} min-w-32`}
           >
             <SelectValue />
           </SelectTrigger>
@@ -222,7 +200,10 @@ export function AttemptListFilters({
       </div>
 
       <div className="flex min-w-0 flex-col gap-1.5">
-        <label htmlFor="attempt-student-filter" className="text-sm">
+        <label
+          htmlFor="attempt-student-filter"
+          className="text-xs font-medium text-muted-foreground"
+        >
           学生
         </label>
         <Select
@@ -234,7 +215,7 @@ export function AttemptListFilters({
           <SelectTrigger
             id="attempt-student-filter"
             aria-label="学生"
-            className="min-h-11 min-w-36"
+            className={`${controlHeight} min-w-36`}
           >
             <SelectValue placeholder="全部学生" />
           </SelectTrigger>
@@ -250,33 +231,39 @@ export function AttemptListFilters({
       </div>
 
       <div className="flex min-w-0 flex-col gap-1.5">
-        <label htmlFor="attempt-from-filter" className="text-sm">
+        <label
+          htmlFor="attempt-from-filter"
+          className="text-xs font-medium text-muted-foreground"
+        >
           开始日期（从）
         </label>
         <input
           id="attempt-from-filter"
           type="datetime-local"
-          className="min-h-11 rounded-lg border border-input bg-transparent px-3 text-base outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
+          className={`${controlHeight} rounded-lg border border-[var(--border-control)] bg-background px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40`}
           value={state.from}
           onChange={(e) => onPatch({ from: e.target.value })}
         />
       </div>
 
       <div className="flex min-w-0 flex-col gap-1.5">
-        <label htmlFor="attempt-to-filter" className="text-sm">
+        <label
+          htmlFor="attempt-to-filter"
+          className="text-xs font-medium text-muted-foreground"
+        >
           结束日期（到）
         </label>
         <input
           id="attempt-to-filter"
           type="datetime-local"
-          className="min-h-11 rounded-lg border border-input bg-transparent px-3 text-base outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
+          className={`${controlHeight} rounded-lg border border-[var(--border-control)] bg-background px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40`}
           value={state.to}
           onChange={(e) => onPatch({ to: e.target.value })}
         />
       </div>
 
       {hasActiveFilters(state) && (
-        <Button variant="outline" className="min-h-11" onClick={onReset}>
+        <Button variant="outline" className={controlHeight} onClick={onReset}>
           <RotateCcw aria-hidden />
           清除筛选
         </Button>

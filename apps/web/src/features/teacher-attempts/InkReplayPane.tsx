@@ -15,13 +15,6 @@ import { InkReplay } from "@/features/ink/replay/InkReplay";
 import { parseInkReplayData } from "@/features/ink/replay/model";
 import { useTeacherInkReplay } from "./teacher-attempt-queries";
 
-/**
- * @param inkId 笔迹定位 id（矢量接口 /api/teacher/ink/{inkId}.json.gz）
- * @param pngUrl 快照 PNG 地址（降级显示用）
- * @param alt 图片替代文本（含题号/学生名）
- * @param layout embed=题卡内嵌；fill=放大层填充（与 InkReplay 同口径）
- * @param hasStrokes 契约 ink.hasStrokes：false 时不发起矢量请求，直接走降级态
- */
 export function InkReplayPane({
   inkId,
   pngUrl,
@@ -46,7 +39,7 @@ export function InkReplayPane({
     return (
       <div
         className={cn(
-          "flex min-h-11 items-center justify-center gap-2 rounded-lg border border-border bg-muted/40 px-3 text-sm text-muted-foreground",
+          "flex min-h-11 items-center justify-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-muted/40 px-3 text-sm text-muted-foreground",
           layout === "fill" && "h-full",
         )}
       >
@@ -57,8 +50,6 @@ export function InkReplayPane({
   }
 
   if (!hasStrokes || model === null) {
-    // 失败原因一并给出，帮助定位：未书写笔画（不发请求）或接口错误（如 404
-    // 「笔迹矢量数据不存在」）；无原因只显示统一文案
     const reason = !hasStrokes
       ? "该题未书写笔迹"
       : query.error instanceof Error
@@ -77,7 +68,7 @@ export function InkReplayPane({
             alt={alt}
             loading="lazy"
             className={cn(
-              "rounded-lg border border-border bg-[var(--paper-surface,#ffffff)]",
+              "rounded-lg border border-[var(--border-hairline)] bg-[var(--paper-surface,#F1EFE9)]",
               layout === "fill"
                 ? "max-h-full max-w-full object-contain"
                 : "w-full",
@@ -86,11 +77,12 @@ export function InkReplayPane({
         </div>
         <p
           className={cn(
-            "flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground",
-            layout === "embed" && "rounded-lg bg-muted/40 px-3 py-2",
+            "flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground",
+            layout === "embed" &&
+              "rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2",
           )}
         >
-          <PenLine aria-hidden className="size-4 shrink-0" />
+          <PenLine aria-hidden className="size-3.5 shrink-0" />
           无回放数据，已显示快照图片
           {reason && <span className="text-xs">（{reason}）</span>}
         </p>

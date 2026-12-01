@@ -165,17 +165,17 @@ export function InkReplay({
       data-slot="ink-replay"
       aria-label="笔迹回放"
       className={cn(
-        "m-0 flex min-w-0 flex-col gap-2 border-0 p-0",
+        "m-0 flex min-w-0 flex-col gap-2.5 border-0 p-0",
         layout === "fill" && "h-full min-h-0",
         className,
       )}
     >
-      {/* 画面区 */}
+      {/* 画面区：护眼去眩光浅纸底 --paper-surface (#F1EFE9) */}
       {data.engine === "atrament" ? (
         layout === "fill" ? (
           <div className="flex min-h-0 flex-1 items-center justify-center">
             <div
-              className="relative mx-auto h-full w-auto max-w-full overflow-hidden rounded-lg border border-border bg-[var(--paper-surface,#ffffff)]"
+              className="relative mx-auto h-full w-auto max-w-full overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--paper-surface,#F1EFE9)]"
               style={aspectStyle}
             >
               <div ref={hostRef} className="absolute inset-0" />
@@ -184,7 +184,7 @@ export function InkReplay({
           </div>
         ) : (
           <div
-            className="relative w-full overflow-hidden rounded-lg border border-border bg-[var(--paper-surface,#ffffff)]"
+            className="relative w-full overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--paper-surface,#F1EFE9)]"
             style={aspectStyle}
           >
             <div ref={hostRef} className="absolute inset-0" />
@@ -214,7 +214,7 @@ export function InkReplay({
           {data.pauses.map((pause) => (
             <li
               key={`${pause.atMs}-${pause.realMs}`}
-              className="rounded bg-muted/50 px-2 py-1"
+              className="rounded-md border border-[var(--border-hairline)] bg-muted/50 px-2 py-0.5 tabular-nums"
               title={`进度 ${formatReplayTime(pause.atMs)} 处停顿`}
             >
               此处停顿 {Math.round(pause.realMs / 1000)} 秒
@@ -223,12 +223,12 @@ export function InkReplay({
         </ul>
       ) : null}
 
-      {/* 控制条（触控目标 ≥44px） */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2">
+      {/* 控制条（桌面紧凑、触屏 ≥44px） */}
+      <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-card px-2.5 py-1.5">
         <Button
           type="button"
-          variant="outline"
-          className="min-h-11 min-w-15 px-3"
+          variant={playing ? "secondary" : "default"}
+          className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 min-w-15 px-3"
           disabled={empty}
           onClick={togglePlay}
         >
@@ -248,7 +248,7 @@ export function InkReplay({
           value={timeMs}
           disabled={empty}
           onChange={(e) => seek(Number(e.currentTarget.value))}
-          className="h-11 min-w-40 flex-1 accent-primary"
+          className="h-9 max-md:h-11 pointer-coarse:h-11 min-w-36 flex-1 accent-primary"
         />
         <fieldset
           aria-label="倍速"
@@ -260,7 +260,7 @@ export function InkReplay({
               type="button"
               variant={speed === option ? "secondary" : "outline"}
               aria-pressed={speed === option}
-              className="min-h-11 px-3"
+              className="h-8 max-md:min-h-11 pointer-coarse:min-h-11 px-2.5 tabular-nums"
               disabled={empty}
               onClick={() => setSpeed(option)}
             >
@@ -275,13 +275,13 @@ export function InkReplay({
             type="button"
             variant={showDeleted ? "secondary" : "outline"}
             aria-pressed={showDeleted}
-            className="min-h-11 px-3"
+            className="h-8 max-md:min-h-11 pointer-coarse:min-h-11 px-2.5"
             onClick={() => setShowDeleted((v) => !v)}
           >
             看擦改
           </Button>
         ) : null}
-        <p className="flex min-h-11 items-center px-1 text-sm tabular-nums text-muted-foreground">
+        <p className="flex items-center px-1 font-mono text-xs tabular-nums text-muted-foreground">
           {formatReplayTime(timeMs)} / {formatReplayTime(durationMs)}
         </p>
       </div>
@@ -292,7 +292,7 @@ export function InkReplay({
 /** 空数据时的画面占位（有效文档但无笔画，如「有笔迹记录但无笔画」） */
 function EmptyNote() {
   return (
-    <p className="absolute inset-0 flex items-center justify-center px-3 text-center text-sm text-muted-foreground">
+    <p className="absolute inset-0 flex items-center justify-center px-3 text-center text-sm text-neutral-600">
       无笔画可回放
     </p>
   );
