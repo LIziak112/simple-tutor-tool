@@ -170,12 +170,15 @@ function ConversationMessages({
       {orderedMessages.map(({ message, index }) => {
         if (message.role === "student")
           return (
-            <details key={message.id} className="text-sm text-muted-foreground">
-              <summary className="min-h-11 cursor-pointer py-3 focus-visible:outline-2 focus-visible:outline-ring">
+            <details
+              key={message.id}
+              className="rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/55 px-3 text-sm text-muted-foreground"
+            >
+              <summary className="min-h-11 cursor-pointer py-2.5 font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring">
                 你问：
                 {index === messages.length - 2 ? "本次提问" : "之前的提问"}
               </summary>
-              <p className="whitespace-pre-wrap break-words">
+              <p className="border-t border-[var(--border-hairline)] py-2.5 whitespace-pre-wrap break-words text-foreground">
                 {message.contentMd}
               </p>
             </details>
@@ -273,8 +276,8 @@ function AiTaskCard({
   const externalUnknown = task.channel === "link" && !task.hasReply;
   const fact = taskFactText(task);
   const materialContext = (
-    <details className="group min-w-0 text-xs text-muted-foreground">
-      <summary className="flex min-h-11 cursor-pointer items-center gap-2 rounded-md px-2 focus-visible:outline-2 focus-visible:outline-ring">
+    <details className="group min-w-0 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/50 text-xs text-muted-foreground">
+      <summary className="flex min-h-11 cursor-pointer items-center gap-2 rounded-lg px-2.5 focus-visible:outline-2 focus-visible:outline-ring">
         <FileText aria-hidden className="size-4 shrink-0" />
         <span className="min-w-0 break-words">
           材料：{formatSnapshotTime(task.snapshotAt)} 的题目与作答
@@ -284,7 +287,7 @@ function AiTaskCard({
           className="size-3.5 shrink-0 group-open:rotate-180"
         />
       </summary>
-      <div className="space-y-2 rounded-md bg-muted/40 p-3 text-sm">
+      <div className="space-y-2 border-t border-[var(--border-hairline)] bg-card/70 p-3 text-sm text-foreground">
         <p>
           发送时：{AI_MODE_LABEL[task.modeAtSend]}。这份材料不会随新笔迹改变。
         </p>
@@ -313,7 +316,7 @@ function AiTaskCard({
   return (
     <article
       data-testid={`ai-task-card-${task.id}`}
-      className="flex min-w-0 flex-col gap-3 py-2"
+      className="flex min-w-0 flex-col gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-3.5 shadow-2xs"
     >
       {materialContext}
       {!expanded && <p className="line-clamp-2 text-sm">{task.question}</p>}
@@ -469,7 +472,7 @@ function AiTaskCard({
                         data-testid="followup-input"
                         aria-label="继续追问本题"
                         rows={2}
-                        className="max-h-40 min-h-11 w-full resize-y rounded-lg border border-input bg-background px-2 py-1.5 text-base outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+                        className="max-h-40 min-h-11 w-full resize-y rounded-xl border border-[var(--border-control)] bg-card px-3 py-2 text-base outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25"
                         placeholder="继续追问本题"
                         value={followupDraft}
                         disabled={followupSending || !followupAllowed}

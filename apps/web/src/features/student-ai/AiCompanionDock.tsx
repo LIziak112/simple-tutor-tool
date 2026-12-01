@@ -637,7 +637,7 @@ export function useAiCompanionDock(host: UseAiCompanionDockHost) {
       id={controller.panelId}
       aria-label={`${boundLabel ?? "本题"}的 AI 助教`}
       data-slot="ai-companion-panel"
-      className="flex min-w-0 flex-col rounded-lg border border-border bg-card text-card-foreground"
+      className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-card text-card-foreground shadow-[var(--card-shadow)]"
       onKeyDown={(event) => {
         if (
           event.key === "Escape" &&
@@ -744,7 +744,7 @@ export function useAiCompanionDock(host: UseAiCompanionDockHost) {
       {workingQuestions.has(questionId) &&
         (!controller.open || send.boundQuestionId !== questionId) && (
           <fieldset
-            className="flex flex-wrap items-center gap-2 rounded-lg bg-primary/5 px-3 py-2"
+            className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-3.5 py-2.5"
             aria-label="继续本题学习"
           >
             <span className="mr-auto text-sm text-muted-foreground">
@@ -791,7 +791,7 @@ export function useAiCompanionDock(host: UseAiCompanionDockHost) {
           {(controller.error || presentationError) && (
             <p
               role="alert"
-              className="mb-3 rounded-lg border border-destructive p-3 text-sm text-destructive"
+              className="mb-3 rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3.5 py-2.5 text-sm text-[var(--status-danger-fg)]"
             >
               {presentationError ?? controller.error}
             </p>
@@ -824,7 +824,7 @@ export function useAiCompanionDock(host: UseAiCompanionDockHost) {
             >
               <DialogContent
                 ref={dialogContentRef}
-                className="flex h-dvh max-h-dvh w-full max-w-full flex-col gap-0 overflow-hidden rounded-none p-0 sm:h-[90dvh] sm:max-h-[90dvh] sm:w-[calc(100%-3rem)] sm:max-w-[60rem] sm:rounded-xl"
+                className="flex h-dvh max-h-dvh w-full max-w-full flex-col gap-0 overflow-hidden rounded-none border-[var(--border-hairline)] bg-card p-0 shadow-[var(--overlay-shadow)] sm:h-[90dvh] sm:max-h-[90dvh] sm:w-[calc(100%-3rem)] sm:max-w-[60rem] sm:rounded-xl"
                 onOpenAutoFocus={(event) => {
                   event.preventDefault();
                   dialogTitleRef.current?.focus({ preventScroll: true });

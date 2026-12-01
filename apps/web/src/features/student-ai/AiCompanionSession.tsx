@@ -193,7 +193,7 @@ export function AiCompanionQuickButtons({ send }: { send: AiSendController }) {
       type="button"
       variant="outline"
       size="sm"
-      className="min-h-11 px-3"
+      className="min-h-11 rounded-lg border-[var(--border-control)] bg-card px-3 aria-pressed:border-primary/40 aria-pressed:bg-[var(--surface-selected)] aria-pressed:text-primary"
       title={button.prompt}
       disabled={disabled}
       aria-pressed={
@@ -275,7 +275,7 @@ export function AiCompanionComposer({
           <span className="sr-only">补充问题</span>
           <textarea
             rows={2}
-            className="max-h-40 min-h-11 w-full resize-none rounded-xl border border-input bg-background px-3 py-2 text-base outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+            className="max-h-40 min-h-11 w-full resize-none rounded-xl border border-[var(--border-control)] bg-card px-3 py-2 text-base shadow-2xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25"
             placeholder="补充卡住的地方（可不填）"
             value={draft.text}
             disabled={!bound || sending}

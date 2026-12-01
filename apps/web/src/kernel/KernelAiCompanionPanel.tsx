@@ -22,12 +22,19 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import {
+  TutorDrawerSurface,
+  TutorMessageBubble,
+  TutorStatusBanner,
+} from "@/components/patterns/AiTutorPrimitives";
 
 export interface KernelAiCompanionPanelProps {
   readonly client: OwnClassKernelClient;
   readonly transcriptId: string;
   readonly readOnly?: boolean | undefined;
-  readonly externalDraft?: { readonly text: string; readonly seq: number } | undefined;
+  readonly externalDraft?:
+    | { readonly text: string; readonly seq: number }
+    | undefined;
   readonly onClose?: (() => void) | undefined;
 }
 
@@ -56,7 +63,9 @@ export function KernelAiCompanionPanel({
   );
   const [turns, setTurns] = useState<readonly ChatTurn[]>([]);
   const [sectionFilter, setSectionFilter] = useState<PanelSectionFilter>("all");
-  const [promptInput, setPromptInput] = useState(() => externalDraft?.text ?? "");
+  const [promptInput, setPromptInput] = useState(
+    () => externalDraft?.text ?? "",
+  );
   const appliedDraftSeqRef = useRef<number | null>(externalDraft?.seq ?? null);
   useEffect(() => {
     if (
@@ -152,7 +161,7 @@ export function KernelAiCompanionPanel({
         setEditingId(null);
         setEditDraft("");
         await reloadMemories();
-        setStatusMsg("已保存记忆修订（权威覆写）");
+        setStatusMsg("已保存学习记忆修订");
       } else {
         setStatusMsg(res.error.message);
       }
@@ -176,7 +185,7 @@ export function KernelAiCompanionPanel({
           content: memory.content,
         });
         await reloadMemories();
-        setStatusMsg("已写入删除墓碑（重建后不再复活）");
+        setStatusMsg("已删除该条学习记忆");
       } else {
         setStatusMsg(res.error.message);
       }
@@ -199,7 +208,7 @@ export function KernelAiCompanionPanel({
       if (res.ok) {
         setLastDeleted(null);
         await reloadMemories();
-        setStatusMsg("已撤销删除并恢复认知记忆");
+        setStatusMsg("已撤销删除并恢复学习记忆");
       } else {
         setStatusMsg(res.error.message);
       }
@@ -225,7 +234,7 @@ export function KernelAiCompanionPanel({
     });
     if (res.ok) {
       setTurns(nextTurns);
-      setStatusMsg("已持久化至认知伴学对话仓");
+      setStatusMsg("提问已保存至伴学记录");
       return nextTurns;
     }
     setStatusMsg(res.error.message);
@@ -236,7 +245,6 @@ export function KernelAiCompanionPanel({
     const trimmed = promptInput.trim();
     if (!trimmed || readOnly) return;
 
-    // 流式/请求处理中允许先排队下一问（Claude Code 消息排队交互范式）
     if (busy) {
       setQueuedPrompt(trimmed);
       setPromptInput("");
@@ -254,7 +262,6 @@ export function KernelAiCompanionPanel({
     }
   };
 
-  // 当前请求落盘完成后自动消化排队中的追问
   useEffect(() => {
     if (!busy && queuedPrompt && !readOnly) {
       const nextText = queuedPrompt;
@@ -270,17 +277,21 @@ export function KernelAiCompanionPanel({
   const showChat = sectionFilter === "all" || sectionFilter === "chat";
 
   return (
-    <aside className="space-y-3.5 rounded-xl border border-border/80 bg-card p-4 text-xs shadow-sm">
-      <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-2.5">
-        <span className="flex items-center gap-1.5 font-semibold text-foreground">
+    <TutorDrawerSurface
+      as="aside"
+      aria-label="AI 伴学与学习记忆"
+      className="space-y-3.5 p-4 text-xs"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
+        <span className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
           <Sparkles aria-hidden className="size-4 shrink-0 text-primary" />
-          <span>认知伴学与记忆（Plane 2）</span>
+          <span>AI 伴学与学习记忆</span>
         </span>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5">
           <div
             role="tablist"
             aria-label="伴学面板分区"
-            className="flex rounded-lg bg-muted p-0.5 text-[11px]"
+            className="flex rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5 text-[11px]"
           >
             {(
               [
@@ -295,7 +306,7 @@ export function KernelAiCompanionPanel({
                 role="tab"
                 aria-selected={sectionFilter === id}
                 onClick={() => setSectionFilter(id)}
-                className={`min-h-7 rounded-md px-2 font-medium transition-colors ${
+                className={`min-h-7 rounded-md px-2.5 font-medium transition-colors ${
                   sectionFilter === id
                     ? "bg-card text-foreground shadow-2xs"
                     : "text-muted-foreground hover:text-foreground"
@@ -310,7 +321,7 @@ export function KernelAiCompanionPanel({
               type="button"
               onClick={onClose}
               aria-label="关闭"
-              className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <X aria-hidden className="size-4" />
             </button>
@@ -319,45 +330,53 @@ export function KernelAiCompanionPanel({
       </div>
 
       {statusMsg ? (
-        <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/70 px-2.5 py-2 text-muted-foreground">
-          <span>{statusMsg}</span>
-          {lastDeleted && !readOnly ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleUndoDelete()}
-              className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 font-medium text-foreground hover:bg-accent disabled:opacity-50"
-            >
-              <RotateCcw aria-hidden className="size-3" />
-              <span>撤销删除</span>
-            </button>
-          ) : null}
-        </div>
+        <TutorStatusBanner
+          tone="neutral"
+          role="status"
+          action={
+            lastDeleted && !readOnly ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleUndoDelete()}
+                className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--border-control)] bg-card px-2 py-0.5 font-medium text-foreground hover:bg-[var(--surface-hover)] disabled:opacity-50"
+              >
+                <RotateCcw aria-hidden className="size-3" />
+                <span>撤销删除</span>
+              </button>
+            ) : null
+          }
+        >
+          {statusMsg}
+        </TutorStatusBanner>
       ) : null}
 
       {busy && warmBusy ? (
-        <div className="flex items-center gap-1.5 rounded-lg bg-[var(--status-warning-bg)] px-2.5 py-1.5 text-[var(--status-warning-fg)]">
-          <Clock3 aria-hidden className="size-3.5 shrink-0" />
-          <span>伴学推理耗时较长，你可以先在下方输入下一问排队…</span>
-        </div>
+        <TutorStatusBanner
+          tone="warning"
+          role="status"
+          icon={<Clock3 aria-hidden className="size-3.5 shrink-0" />}
+        >
+          伴学推理耗时较长，你可以先在下方输入下一问排队…
+        </TutorStatusBanner>
       ) : null}
 
       {showMemories ? (
         <div className="space-y-2">
           <div className="flex items-center gap-1.5 font-medium text-muted-foreground">
             <Brain aria-hidden className="size-3.5 shrink-0" />
-            <span>确定性学习记忆（{memories.length}）</span>
+            <span>学习记忆（{memories.length}）</span>
           </div>
           {memories.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-border/70 px-3 py-2.5 text-muted-foreground">
-              暂无记忆投影。
+            <div className="rounded-lg border border-dashed border-[var(--border-hairline)] bg-[var(--surface-subtle)]/40 px-3 py-2.5 text-muted-foreground">
+              暂无学习记忆，完成练习或错题归纳后会自动沉淀薄弱点提示。
             </div>
           ) : (
             <ul className="space-y-2">
               {memories.map((m) => (
                 <li
                   key={m.memoryId}
-                  className="rounded-lg border border-border/60 bg-background/50 p-2.5"
+                  className="rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/45 p-3"
                 >
                   {editingId === m.memoryId ? (
                     <div className="space-y-2">
@@ -365,14 +384,14 @@ export function KernelAiCompanionPanel({
                         value={editDraft}
                         onChange={(e) => setEditDraft(e.target.value)}
                         rows={2}
-                        className="w-full rounded-md border border-border bg-background p-2 text-foreground"
+                        className="w-full rounded-lg border border-[var(--border-control)] bg-card p-2 text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25"
                       />
                       <div className="flex gap-2">
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() => void handleSaveEdit(m.memoryId)}
-                          className="inline-flex min-h-8 items-center gap-1 rounded-md bg-primary px-2.5 py-1 font-medium text-primary-foreground disabled:opacity-50"
+                          className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-primary px-2.5 py-1 font-medium text-primary-foreground disabled:opacity-50"
                         >
                           <Check aria-hidden className="size-3.5" />
                           <span>保存</span>
@@ -380,7 +399,7 @@ export function KernelAiCompanionPanel({
                         <button
                           type="button"
                           onClick={() => setEditingId(null)}
-                          className="inline-flex min-h-8 items-center gap-1 rounded-md border border-border px-2.5 py-1 hover:bg-muted"
+                          className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 hover:bg-[var(--surface-hover)]"
                         >
                           <span>取消</span>
                         </button>
@@ -393,7 +412,7 @@ export function KernelAiCompanionPanel({
                           {m.content}
                         </div>
                         {m.userEdited ? (
-                          <span className="inline-block rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                          <span className="inline-block rounded-md bg-[var(--surface-selected)] px-1.5 py-0.5 text-[10px] font-medium text-primary">
                             已人工修订
                           </span>
                         ) : null}
@@ -406,7 +425,7 @@ export function KernelAiCompanionPanel({
                               setEditingId(m.memoryId);
                               setEditDraft(m.content);
                             }}
-                            className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 py-1 text-primary hover:bg-muted"
+                            className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 py-1 text-primary hover:bg-[var(--surface-hover)]"
                           >
                             <Pencil aria-hidden className="size-3" />
                             <span>编辑</span>
@@ -432,28 +451,32 @@ export function KernelAiCompanionPanel({
 
       {showChat ? (
         <div
-          className={`space-y-2 ${showMemories ? "border-t border-border/60 pt-3" : ""}`}
+          className={`space-y-2.5 ${showMemories ? "border-t border-[var(--border-hairline)] pt-3" : ""}`}
         >
           <div className="flex items-center gap-1.5 font-medium text-muted-foreground">
             <MessageSquareText aria-hidden className="size-3.5 shrink-0" />
             <span>伴学对话记录（{turns.length}）</span>
           </div>
-          <div className="max-h-48 space-y-1.5 overflow-y-auto">
-            {turns.map((t, i) => (
-              <div
-                key={`${t.createdAt}_${i}`}
-                className="rounded-lg bg-muted/50 px-2.5 py-2 leading-relaxed"
-              >
-                <span className="font-semibold text-foreground">
-                  {t.role === "student" ? "我：" : "AI："}
-                </span>
-                <span>{t.text}</span>
-              </div>
-            ))}
-          </div>
+          {turns.length === 0 ? (
+            <div className="rounded-lg bg-[var(--surface-subtle)]/45 px-3 py-2.5 leading-relaxed text-muted-foreground">
+              写下当前卡住的步骤或划选题干句子提问，伴学对话会自动保存在本机。
+            </div>
+          ) : (
+            <div className="max-h-56 space-y-2 overflow-y-auto pr-0.5">
+              {turns.map((t, i) => (
+                <TutorMessageBubble
+                  key={`${t.createdAt}_${i}`}
+                  speaker={t.role}
+                  label={t.role === "student" ? "我：" : "AI："}
+                >
+                  <span>{t.text}</span>
+                </TutorMessageBubble>
+              ))}
+            </div>
+          )}
 
           {queuedPrompt ? (
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-muted/40 px-2.5 py-1.5">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-[var(--border-control)] bg-[var(--surface-subtle)]/50 px-2.5 py-1.5">
               <span className="truncate text-muted-foreground">
                 排队待发：{queuedPrompt}
               </span>
@@ -471,7 +494,7 @@ export function KernelAiCompanionPanel({
           ) : null}
 
           {!readOnly ? (
-            <div className="flex gap-2">
+            <div className="flex gap-2 pt-0.5">
               <input
                 type="text"
                 value={promptInput}
@@ -483,13 +506,13 @@ export function KernelAiCompanionPanel({
                   }
                 }}
                 placeholder={busy ? "继续输入下一问排队…" : "输入伴学提问…"}
-                className="min-h-9 flex-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="min-h-10 flex-1 rounded-xl border border-[var(--border-control)] bg-card px-3 py-1.5 text-foreground shadow-2xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25"
               />
               <button
                 type="button"
                 disabled={!promptInput.trim()}
                 onClick={() => void handleSubmitPrompt()}
-                className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 font-medium text-primary-foreground disabled:opacity-50"
+                className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl bg-primary px-3.5 py-1.5 font-medium text-primary-foreground shadow-2xs transition-colors hover:bg-primary/90 disabled:opacity-50"
               >
                 <Send aria-hidden className="size-3.5" />
                 <span>{busy ? "排队" : "发送"}</span>
@@ -498,6 +521,6 @@ export function KernelAiCompanionPanel({
           ) : null}
         </div>
       ) : null}
-    </aside>
+    </TutorDrawerSurface>
   );
 }

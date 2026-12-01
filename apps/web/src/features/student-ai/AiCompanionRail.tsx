@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import { Link } from "react-router";
+import { TutorDrawerSurface } from "@/components/patterns/AiTutorPrimitives";
 import { Button } from "@/components/ui/button";
 import {
   Sheet,
@@ -56,7 +57,7 @@ export const AiCompanionTrigger = forwardRef<
       data-ai-trigger-question={questionId}
       type="button"
       variant="ghost"
-      className={`size-11 shrink-0 p-0 ${isExpanded ? "bg-primary/10 text-primary" : ""}`}
+      className={`size-11 shrink-0 rounded-lg p-0 ${isExpanded ? "bg-[var(--surface-selected)] text-primary ring-1 ring-inset ring-primary/20" : "text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"}`}
       aria-label={label}
       title={label}
       aria-expanded={isExpanded}
@@ -177,17 +178,17 @@ export function AiCompanionPanelBody({
       className={`flex min-h-0 flex-1 flex-col ${flow ? "ai-companion-inline" : ""}`}
     >
       <div
-        className={`flex shrink-0 items-center gap-1 border-b border-border py-1 pl-3 ${
+        className={`flex shrink-0 items-center gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)]/45 py-1.5 pl-3.5 ${
           // Sheet 模式右上角有内建关闭按钮（absolute），头部让出位置避免重叠
           onDockClose ? "pr-2" : "pr-11"
         }`}
       >
-        <div className="min-w-0 flex-1 py-2">
-          {heading ?? <h2 className="text-sm font-semibold">AI 助教</h2>}
+        <div className="min-w-0 flex-1 py-1.5">
+          {heading ?? <h2 className="text-sm font-semibold text-foreground">AI 助教</h2>}
           {!settingsOpen && !settingsAttention && compactStatus}
         </div>
         {!heading && (
-          <span className="shrink-0 text-xs text-muted-foreground">
+          <span className="shrink-0 rounded-md border border-[var(--border-hairline)] bg-card px-2 py-0.5 text-xs font-medium text-muted-foreground">
             {questionLabel ?? "未绑定题目"}
           </span>
         )}
@@ -230,7 +231,7 @@ export function AiCompanionPanelBody({
       {settingsOpen && (
         <div
           id={settingsId}
-          className="shrink-0 border-b border-border bg-muted/30 px-3 py-2"
+          className="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)]/65 px-3.5 py-2.5"
         >
           <section aria-label="通道与模式" className="flex flex-col gap-1">
             {status ?? <AiCompanionChannelStatus settingsHref={settingsHref} />}
@@ -255,8 +256,8 @@ export function AiCompanionPanelBody({
           data-slot="ai-reply-workspace"
           className={
             flow
-              ? "w-full min-w-0 px-4 py-3 sm:px-6"
-              : `min-h-0 flex-1 overflow-y-auto ${replyOverscroll.overscrollClass} bg-muted/20 px-3 py-3`
+              ? "w-full min-w-0 px-4 py-3.5 sm:px-6"
+              : `min-h-0 flex-1 overflow-y-auto ${replyOverscroll.overscrollClass} bg-[var(--surface-subtle)]/30 px-3.5 py-3.5`
           }
         >
           {conversation ?? (
@@ -269,14 +270,14 @@ export function AiCompanionPanelBody({
           <div
             ref={setInputHost}
             data-ai-input
-            className="max-h-[45%] shrink-0 overflow-y-auto overscroll-contain border-t border-border bg-card px-3 py-3 empty:hidden"
+            className="max-h-[45%] shrink-0 overflow-y-auto overscroll-contain border-t border-[var(--border-hairline)] bg-card px-3.5 py-3 empty:hidden"
           />
         )}
       </AiWorkspaceInputContext>
       {quickButtons !== null && (
         <nav
           aria-label="快捷按钮"
-          className="shrink-0 border-t border-border px-3 py-2"
+          className="shrink-0 border-t border-[var(--border-hairline)] bg-card px-3.5 py-2"
         >
           {quickButtons ?? (
             <p className="text-xs text-muted-foreground">快捷按钮功能建设中</p>
@@ -286,7 +287,7 @@ export function AiCompanionPanelBody({
       {composer !== undefined && (
         <section
           aria-label="发送输入"
-          className="shrink-0 border-t border-border px-3 py-2"
+          className="shrink-0 border-t border-[var(--border-hairline)] bg-card px-3.5 py-2.5"
         >
           {composer}
         </section>
@@ -443,11 +444,12 @@ function DockPanel({
     closeRef.current?.focus({ preventScroll: true });
   }, []);
   return (
-    <aside
+    <TutorDrawerSurface
+      as="aside"
       id={controller.panelId}
       aria-label="AI 助教"
       data-slot="ai-companion-panel"
-      className="sticky top-[calc(var(--attempt-header-height,64px)+16px)] h-[calc(var(--attempt-viewport-height,100dvh)-var(--attempt-header-height,64px)-var(--attempt-footer-height,64px)-32px)] max-h-[calc(var(--attempt-viewport-height,100dvh)-var(--attempt-header-height,64px)-var(--attempt-footer-height,64px)-32px)] flex w-[22rem] shrink-0 flex-col self-start overflow-hidden rounded-lg border bg-card"
+      className="sticky top-[calc(var(--attempt-header-height,64px)+16px)] h-[calc(var(--attempt-viewport-height,100dvh)-var(--attempt-header-height,64px)-var(--attempt-footer-height,64px)-32px)] max-h-[calc(var(--attempt-viewport-height,100dvh)-var(--attempt-header-height,64px)-var(--attempt-footer-height,64px)-32px)] flex w-[22rem] shrink-0 flex-col self-start overflow-hidden"
       onKeyDown={(event) => {
         if (
           event.defaultPrevented ||
@@ -475,6 +477,6 @@ function DockPanel({
         composer={composer}
         conversation={conversation}
       />
-    </aside>
+    </TutorDrawerSurface>
   );
 }
