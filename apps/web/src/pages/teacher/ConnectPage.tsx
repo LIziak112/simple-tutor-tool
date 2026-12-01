@@ -177,7 +177,7 @@ function ClassConnectPage() {
               </p>
             ) : (
               <CopyBlock
-                label="服务器地址（Streamable HTTP）"
+                label="MCP 连接地址"
                 text={serverUrl}
                 ariaLabel="复制 MCP 服务器地址"
               />
@@ -269,7 +269,7 @@ function ClassConnectPage() {
 
           <details className="rounded-xl border border-[var(--border-hairline)] bg-card px-5 py-3.5 shadow-[var(--card-shadow)]">
             <summary className="min-h-10 cursor-pointer content-center text-xs font-semibold text-foreground">
-              连接排查与凭据保管
+              高级连接参数与排障说明
             </summary>
             <div className="space-y-2 pb-2 pt-2 text-xs leading-relaxed text-muted-foreground">
               <p>

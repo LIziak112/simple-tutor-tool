@@ -78,7 +78,7 @@ export function KernelStudentAttemptPage() {
           ),
           studentRecordRowSchema
         );
-        if (!record.runId) throw new Error('作答缺少内核运行标识。');
+        if (!record.runId) throw new Error('当前练习记录缺少运行标识，请刷新后重试。');
         const attempt =
           record.sourceType === 'wrong'
             ? await data(

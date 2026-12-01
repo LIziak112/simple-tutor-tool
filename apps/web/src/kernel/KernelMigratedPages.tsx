@@ -531,8 +531,8 @@ export function KernelInkFeelPage({
       <PageHeader
         compact={embedded}
         icon={<PenLine className="size-5" />}
-        title="手写笔触与防误触实验室（@ownclass/ink-kit）"
-        description="已全面切换至纯 UI 原语包 @ownclass/ink-kit，支持压感采样、防掌误触、橡皮擦墓碑与撤销/重做。"
+        title="手写笔触与防误触调校"
+        description="支持手写笔压感采样、手掌防误触、整笔擦除与多步撤销重做。"
         actions={<Badge variant="neutral">有效笔画：{strokeCount}</Badge>}
       />
       <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--paper-surface,#F1EFE9)] p-4 shadow-[var(--card-shadow)]">
@@ -857,7 +857,7 @@ export function KernelStudentAiPage() {
       <div className="min-w-0 space-y-4">
         <PageHeader
           icon={<Bot className="size-5" />}
-          title="AI 伴学任务队列（Plane 2 cognitive.db）"
+          title="AI 伴学提问记录"
         />
         {error ? (
           <p role="alert" className="text-sm text-destructive">

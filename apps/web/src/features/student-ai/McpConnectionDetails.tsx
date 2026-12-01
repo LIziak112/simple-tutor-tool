@@ -1,11 +1,11 @@
 import { CopyBlock } from "@/components/CopyBlock";
 import { useStudentMe } from "@/features/auth/student-auth";
+import { UI_COPY } from "@/lib/copy";
 import { buildMcpServersConfig, learnerMcpEndpoint } from "@/lib/mcp-config";
 
 /**
- * 连接卡直接给出可用配置；历史哈希没有可恢复的 Token，不伪造占位凭据。
- * 端点按账号类型（模块 0）：班级学生 /mcp/student；个人账号 /mcp/personal——
- * 同一枚 token 同时开放内容管线 / 本人学情的教师白名单工具与全部学生工具。
+ * 连接卡直接给出可用配置；历史哈希没有可恢复的密钥，不伪造占位凭据。
+ * 协议级技术参数统一收折在底部 `<details>` 排障详情内。
  */
 export function McpConnectionDetails({ token }: { token: string | null }) {
   const accountKind = useStudentMe().data?.accountKind ?? "class";
@@ -27,34 +27,35 @@ export function McpConnectionDetails({ token }: { token: string | null }) {
             })}
             ariaLabel="复制完整 MCP 配置 JSON"
           />
-          <p className="text-sm leading-relaxed text-muted-foreground">
-            将上方完整配置粘贴到支持 MCP 的 AI
-            客户端。需要分别填写时，使用下方地址和 Token。
+          <p className="text-[13px] leading-relaxed text-muted-foreground">
+            将上方完整配置直接粘贴到支持 MCP 的桌面 AI
+            软件即可；若软件要求分开填写，可使用下方连接凭证与连接地址。
           </p>
         </>
       ) : (
-        <p className="rounded-xl bg-muted/50 p-4 text-sm leading-relaxed text-muted-foreground">
-          此连接尚无可查看的 Token。旧连接仍可使用；如需完整配置，请重新生成一次
-          Token，并更新客户端配置。
+        <p className="rounded-xl border border-[var(--border-hairline)] bg-muted/40 p-4 text-[13px] leading-relaxed text-muted-foreground">
+          此连接尚无可查看的明文 Token。旧连接仍可使用；如需复制完整配置，请重新生成一次
+          Token 并同步更新桌面软件配置。
         </p>
       )}
       {token !== null && (
-        <CopyBlock label="MCP Token" text={token} ariaLabel="复制 Token" />
+        <CopyBlock label="连接凭证（Token）" text={token} ariaLabel="复制 Token" />
       )}
-      <CopyBlock label="MCP 接口地址" text={endpoint} ariaLabel="复制端点" />
-      <details className="group rounded-xl border border-border px-4">
-        <summary className="cursor-pointer py-3 text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring">
-          端点与认证方式
+      <CopyBlock
+        label={UI_COPY.aiCompanion.mcpAddressLabel}
+        text={endpoint}
+        ariaLabel="复制端点"
+      />
+      <details className="group rounded-xl border border-[var(--border-hairline)] bg-card px-4 shadow-[var(--card-shadow)]">
+        <summary className="cursor-pointer py-3 text-xs font-semibold text-foreground focus-visible:outline-2 focus-visible:outline-ring">
+          {UI_COPY.aiCompanion.mcpAdvancedSummary}
         </summary>
-        <div className="space-y-3 pb-4">
-          <p className="text-sm text-muted-foreground">
-            认证方式 Bearer Token · Streamable HTTP
-          </p>
+        <div className="space-y-2.5 pb-3.5 text-xs leading-relaxed text-muted-foreground">
+          <p>技术协议参数：Bearer Token 鉴权 · Streamable HTTP 传输</p>
           {personal && (
-            <p className="text-sm leading-relaxed text-muted-foreground">
-              个人账号只有这一枚 Token：AI
-              既能帮你导入与整理资料、查看自己的作答与学习记录，也能做 AI
-              伴学任务；不开放班级管理类能力（学生、作业、报告、改答）。
+            <p>
+              个人账号共用同一枚连接凭证：AI
+              既能帮你导入与整理学习资料、查看自己的作答与复习记录，也能配合做伴学答疑；不包含班级管理类操作。
             </p>
           )}
         </div>

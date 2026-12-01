@@ -1,4 +1,132 @@
 /**
+ * 剪贴板复制降级工具 + 全站人话化微文案字典（UI v11 Wave 4 收官基准）。
+ *
+ * 1. `copyText` / `copyPngBlobToClipboard`：在非 HTTPS 内网 / IP 部署环境下提供诚实降级；
+ * 2. `UI_COPY`：集中收口四端门户（学生 / 教师 / 个人学习 / 系统管理）56 项核心微文案，
+ *    将底层工程术语（Plane 1/2/3、cognitive.db、幂等、投影、旁路追问、墓碑、CAS、回执等）
+ *    统一转化为师生自然易懂的教学语言；协议级参数仅保留在可折叠排障详情内。
+ */
+
+export const UI_COPY = {
+  auth: {
+    homeTitle: "选择你的进入方式",
+    homeSubtitle: "安静专注的纸墨学习工作区与教研批改平台。",
+    studentEntryLabel: "班级学生",
+    studentEntryHint: "使用老师分发的账号或专属免密链接进入课程与作业",
+    teacherEntryLabel: "授课教师",
+    teacherEntryHint: "管理讲义题库、布置作业、批改手写主观题与导出学情",
+    personalEntryLabel: "个人自学",
+    personalEntryHint: "同一账号自由切换专注刷题视角与个人题库管理视角",
+    adminEntryLabel: "系统管理",
+    adminEntryHint: "管理全站教师账号、注册准入开关与共享资源目录",
+    linkInvalidHelp: "专属登录链接已失效或已被更新，请联系老师重新发送链接。",
+    setupWelcome: "创建首个管理员与教师账号，初始化本地教学工作区。",
+  },
+  commandPalette: {
+    dialogTitle: "全局搜索与快速跳转",
+    dialogDescription: "输入页面名称、拼音首字母或操作指令即可直达",
+    learningPlaceholder: "搜索课程、错题本、随手记或切换外观皮肤…",
+    managementPlaceholder: "搜索资源库、课程、待批队列或切换外观皮肤…",
+    adminPlaceholder: "搜索管理概览、教师账号、共享目录或切换外观皮肤…",
+    emptyResult: "未找到匹配的页面或操作指令",
+    openMemoAction: "新建随手记（断网自动暂存本机）",
+    toggleSidebarAction: "折叠 / 展开左侧导航栏",
+    openShortcutsAction: "查看快捷键速查表",
+    footerLeft: "↑↓ 选择 · ↵ 直达 · Esc 关闭",
+    footerRight: "G + 字母 快速跳转 · ? 快捷键速查",
+  },
+  shortcuts: {
+    dialogTitle: "快捷键速查",
+    learningSubtitle: "在非输入框焦点下直接按键触发，专注做题不离键盘。",
+    managementSubtitle: "在非输入框焦点下直接按键触发，减少鼠标往返点击。",
+    globalGroupTitle: "全局与工作区热键",
+    chordGroupTitle: "G + 字母 快速跳转",
+    openCommandPalette: "打开全局搜索与快速跳转",
+    openQuickMemo: "打开随手记快速记录",
+    toggleSidebar: "折叠 / 展开桌面左侧导航栏",
+    openCheatSheet: "打开快捷键速查表",
+    focusCabinKeys: "专注作答：切题 / 选答案 / 提交",
+    gradingQueueKeys: "待批队列：判对 / 判错 / 清空 / 切题",
+  },
+  selectionTutor: {
+    toolbarLabel: "划词伴学工具条",
+    askAi: "追问 AI",
+    quoteMemo: "摘录随笔",
+    excerptRegionLabel: "题面摘录提示",
+    excerptBannerTitle: "已摘录题面片段（可对照下方提示或手写演算）",
+  },
+  focusCabin: {
+    loadingPractice: "正在准备练习工作区…",
+    loadingLesson: "正在准备互动讲练工作区…",
+    draftSavedLocal: "草稿已自动保存在本机",
+    draftSynced: "作答与手写笔迹已同步保存",
+    feedbackLockedHint: "本卷已有题目提交，反馈节奏已固定；仍可随时切换单题或列表布局。",
+    inkSurfaceNote: "深色外观下手写演算区自动保持柔和护眼纸底",
+  },
+  aiCompanion: {
+    cognitiveCenterTitle: "AI 伴学与学习记忆",
+    cognitiveCenterSubtitle:
+      "集中查看与整理你的学习薄弱点记忆和 AI 伴学对话记录，支持随时修订或撤销删除。",
+    companionQueueTitle: "AI 伴学提问记录",
+    memorySaved: "已保存学习记忆修订",
+    memoryDeleted: "已删除该条学习记忆",
+    memoryRestored: "已撤销删除并恢复学习记忆",
+    mcpAddressLabel: "MCP 连接地址",
+    mcpAdvancedSummary: "高级连接参数与排障说明",
+  },
+  teacherWorkbench: {
+    authoringTitle: "题目与配图草稿台",
+    authoringSubtitle:
+      "独立编写题干 Markdown 与手绘配图草稿，不影响线上在授课程与学生作答记录。",
+    inkFeelLabTitle: "手写笔触与防误触调校",
+    inkFeelLabDescription:
+      "支持手写笔压感采样、手掌防误触、整笔擦除与多步撤销重做。",
+    inkStrokeVersionPrefix: "第",
+    inkStrokeVersionSuffix: "版",
+    learningPackPrivacyHint:
+      "开启学生姓名脱敏后，导出包内自动替换为匿名编号，保护学生隐私。",
+  },
+  adminPortal: {
+    overviewSubtitle:
+      "管理端只管教师账号、注册准入开关与共享目录，不触碰任何老师的题库、课程与学生隐私数据。",
+    teacherRegOpenHint: "当前允许新教师在登录页自助注册教学账号",
+    teacherRegClosedHint: "仅管理员可在「教师管理」手动创建账号",
+    personalInviteDescription:
+      "配置邀请码后，自学者可在登录页凭邀请码自助注册（同一账号兼具专注做题视角与题库管理视角）；关闭后仅暂停新注册，已注册账号不受影响。",
+    sharedFilesDescription:
+      "全站共享目录内的讲义与练习文件一览；管理员可清理任意在线发布或直接放入服务器的本地文件。",
+  },
+  devicesAndBackup: {
+    deviceScopeHint:
+      "设备名称仅用于帮助你辨认常用浏览器，不代表硬件绑定。清理浏览器数据或更换浏览器时会生成新记录。",
+    backupSafetyHint:
+      "下载前会先拍摄当前时刻的数据库快照，备份内容始终为下载时的最新数据。",
+    restoreDeletionHint:
+      "已永久删除的记录不会因恢复而重新出现；完成后可能需要重新登录。",
+  },
+} as const;
+
+/** 禁止直接裸露给普通师生的底层工程黑话正则表（供测试门禁自动巡检） */
+export const FORBIDDEN_UI_JARGON_PATTERNS: readonly RegExp[] = [
+  /Plane\s*[123]/i,
+  /平面\s*[123]/,
+  /cognitive\.db/i,
+  /authority\.db/i,
+  /annotation\.db/i,
+  /旁路追问/,
+  /\/btw\b/i,
+  /删除墓碑|橡皮擦墓碑|墓碑/,
+  /幂等/,
+  /\bCAS\b/,
+  /Authoring Studio/i,
+  /删除账本/,
+];
+
+export function hasRawEngineeringJargon(text: string): boolean {
+  return FORBIDDEN_UI_JARGON_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/**
  * 复制文本到剪贴板，带 HTTP 环境降级。
  * navigator.clipboard 仅在安全上下文（https / localhost）可用；本工具常部署在
  * 公网 IP + HTTP（§5.10 备案前临时方案），必须降级到隐藏 textarea + execCommand。
@@ -36,11 +164,6 @@ export async function copyText(text: string): Promise<boolean> {
  * navigator.clipboard.write + ClipboardItem 仅安全上下文（HTTPS/localhost）
  * 且浏览器支持时可用——任一不可用或写入被拒都返回 false（调用方提示改用
  * 下载文件，绝不显示「已复制」）。与 copyText 的降级纪律同口径。
- *
- * ClipboardItem 构造值传 Promise<Blob> 形态：Chromium 两种都接受，WebKit
- * 仅接受 Promise（传同步 Blob 在 Safari 抛 TypeError）。注意 clipboard.write
- * 还要求 transient activation（用户手势激活窗口）——导出耗时数秒后窗口可能
- * 已过期，该约束无法代码解决，只能诚实降级（返回 false）。
  */
 export async function copyPngBlobToClipboard(blob: Blob): Promise<boolean> {
   const clipboard = (

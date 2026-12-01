@@ -41,7 +41,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function parseInkRepresentation(raw: unknown): InkLoadState {
   if (!isPlainRecord(raw)) {
-    return { kind: 'error', message: '无效的手写产物响应格式。' };
+    return { kind: 'error', message: '无法解析手写笔迹记录格式。' };
   }
   const engine = raw['engine'];
   if (engine === 'atrament' && Array.isArray(raw['strokes'])) {
@@ -199,7 +199,7 @@ export function KernelInkViewer({ runId, artifactRef, client }: KernelInkViewerP
               <PenLine aria-hidden className="size-3.5" />
               手写演算原稿（{state.itemCount} 笔）
             </span>
-            <span className="font-mono">rev {artifactRef.revision}</span>
+            <span>第 {artifactRef.revision} 版</span>
           </div>
           <StrokeReplayCanvas strokes={state.strokes} />
         </div>
@@ -207,7 +207,7 @@ export function KernelInkViewer({ runId, artifactRef, client }: KernelInkViewerP
     case 'ready_scene':
       return (
         <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--paper-surface,#F1EFE9)] px-3 py-2 text-xs text-neutral-700">
-          图形画板产物（{state.itemCount} 个图形元素 · rev {artifactRef.revision}）
+          图形作答记录（{state.itemCount} 个图形元素 · 第 {artifactRef.revision} 版）
         </div>
       );
     default: {

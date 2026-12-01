@@ -715,7 +715,7 @@ export function KernelAttemptWorkspace({
         {quotedExcerpt ? (
           <div
             role="region"
-            aria-label="旁路摘录提示"
+            aria-label="题面摘录提示"
             className="mx-auto flex max-w-[880px] flex-wrap items-start justify-between gap-3 rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-4 py-3 text-xs leading-relaxed"
           >
             <div className="min-w-0 flex-1 space-y-1">

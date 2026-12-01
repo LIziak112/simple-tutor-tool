@@ -1,71 +1,95 @@
 /**
- * Dedicated Standalone Kernel-Native Route Pages for Plane 2 Cognitive Companion & Plane 3 Authoring Preview
+ * Standalone Kernel-Native Route Pages for Cognitive Companion & Teacher Draft Workbench
  */
-import { useMemo, useState } from 'react';
-import { OwnClassKernelClient } from '@ownclass/web-sdk';
-import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
-import { KernelInkPad, type KernelInkDoc } from './KernelInkPad.js';
+import { OwnClassKernelClient } from "@ownclass/web-sdk";
+import { Brain, PenTool } from "lucide-react";
+import { useMemo, useState } from "react";
+import { PageHeader } from "@/components/patterns/PageHeader";
+import { PageShellContainer } from "@/components/patterns/PageShellContainer";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { UI_COPY } from "@/lib/copy";
+import { KernelAiCompanionPanel } from "./KernelAiCompanionPanel.js";
+import { type KernelInkDoc, KernelInkPad } from "./KernelInkPad.js";
 
 export function StudentCognitivePage() {
   const client = useMemo(
     () =>
       new OwnClassKernelClient({
-        baseUrl: '',
-        headers: { 'x-portal': 'student' },
+        baseUrl: "",
+        headers: { "x-portal": "student" },
       }),
-    []
+    [],
   );
 
   return (
-    <div className="mx-auto max-w-3xl space-y-4 p-6">
-      <h1 className="text-lg font-semibold text-foreground">认知伴学与记忆中心</h1>
-      <p className="text-xs text-muted-foreground">
-        直连平面 2 认知存储（支持确定性学习记忆修订、删除墓碑与权威对话持久化）。
-      </p>
-      <KernelAiCompanionPanel client={client} transcriptId="student_global_companion" />
-    </div>
+    <PageShellContainer width="reading" className="gap-5">
+      <PageHeader
+        icon={Brain}
+        title={UI_COPY.aiCompanion.cognitiveCenterTitle}
+        description={UI_COPY.aiCompanion.cognitiveCenterSubtitle}
+      />
+      <KernelAiCompanionPanel
+        client={client}
+        transcriptId="student_global_companion"
+      />
+    </PageShellContainer>
   );
 }
 
 export function TeacherAuthoringPage() {
-  const [title, setTitle] = useState('新题目草稿');
-  const [stemMd, setStemMd] = useState('已知 $f(x) = x^2 - 4x + 3$，求顶点坐标。');
+  const [title, setTitle] = useState("新题目草稿");
+  const [stemMd, setStemMd] = useState(
+    "已知 $f(x) = x^2 - 4x + 3$，求顶点坐标。",
+  );
   const [inkDraft, setInkDraft] = useState<KernelInkDoc | undefined>(undefined);
 
   return (
-    <div className="mx-auto max-w-4xl space-y-5 p-6">
-      <div>
-        <h1 className="text-lg font-semibold text-foreground">独立教研编排工作台（Authoring Studio）</h1>
-        <p className="text-xs text-muted-foreground">
-          复用纯 UI 组件包 `@ownclass/ink-kit`，与平面 1 判分运行态和平面 2 认知态完全隔离。
-        </p>
-      </div>
-      <div className="space-y-3 rounded-xl border border-border/80 bg-card p-4">
-        <label className="block space-y-1 text-xs">
-          <span className="font-medium text-foreground">题目标题</span>
-          <input
+    <PageShellContainer width="standard" className="gap-5">
+      <PageHeader
+        icon={PenTool}
+        title={UI_COPY.teacherWorkbench.authoringTitle}
+        description={UI_COPY.teacherWorkbench.authoringSubtitle}
+      />
+      <div className="space-y-4 rounded-xl border border-[var(--border-hairline)] bg-card p-5 shadow-[var(--card-shadow)]">
+        <div className="space-y-1.5">
+          <label
+            htmlFor="authoring-draft-title"
+            className="text-xs font-medium text-foreground"
+          >
+            题目标题
+          </label>
+          <Input
+            id="authoring-draft-title"
             type="text"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm"
+            className="h-9 max-md:min-h-11 pointer-coarse:min-h-11"
           />
-        </label>
-        <label className="block space-y-1 text-xs">
-          <span className="font-medium text-foreground">题干 Markdown</span>
-          <textarea
+        </div>
+        <div className="space-y-1.5">
+          <label
+            htmlFor="authoring-draft-stem"
+            className="text-xs font-medium text-foreground"
+          >
+            题干内容（支持 Markdown 与 LaTeX 公式）
+          </label>
+          <Textarea
+            id="authoring-draft-stem"
             value={stemMd}
             onChange={(e) => setStemMd(e.target.value)}
             rows={4}
-            className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm"
           />
-        </label>
-        <KernelInkPad
-          inputEnabled
-          initial={inkDraft}
-          label="教研配图手绘区"
-          onDocChange={setInkDraft}
-        />
+        </div>
+        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--paper-surface,#F1EFE9)] p-3.5">
+          <KernelInkPad
+            inputEnabled
+            initial={inkDraft}
+            label="配图手绘草稿区"
+            onDocChange={setInkDraft}
+          />
+        </div>
       </div>
-    </div>
+    </PageShellContainer>
   );
 }

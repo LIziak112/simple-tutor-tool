@@ -75,9 +75,7 @@ export function DeviceMergeDialog({
             旧设备记录
           </label>
           <Select
-            {...(selectedSource !== null
-              ? { value: selectedSource.deviceId }
-              : {})}
+            value={sourceId}
             disabled={pending}
             onValueChange={(val) => {
               setSelectedSource(
@@ -91,7 +89,13 @@ export function DeviceMergeDialog({
               aria-label="旧设备记录"
               className="h-10 max-md:min-h-11 pointer-coarse:min-h-11 w-full"
             >
-              <SelectValue placeholder="请选择旧记录，建议选没有有效登录的记录" />
+              {sourceId === "" ? (
+                <span className="line-clamp-1 text-muted-foreground">
+                  请选择旧记录，建议选没有有效登录的记录
+                </span>
+              ) : (
+                <SelectValue />
+              )}
             </SelectTrigger>
             <SelectContent>
               {source === undefined && selectedSource !== null ? (

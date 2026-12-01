@@ -1,6 +1,7 @@
 import { NotebookPen, Sparkles } from "lucide-react";
 import { type RefObject, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { UI_COPY } from "@/lib/copy";
 
 export interface SelectionQuotePayload {
   readonly selectedText: string;
@@ -111,7 +112,7 @@ export function SelectionTutorPopover({
 
       const clampedLeft = Math.max(
         16,
-        Math.min(window.innerWidth - 220, rect.left + rect.width / 2 - 104),
+        Math.min(window.innerWidth - 200, rect.left + rect.width / 2 - 90),
       );
       const top = rect.top > 56 ? rect.top - 44 : rect.bottom + 8;
 
@@ -169,7 +170,7 @@ export function SelectionTutorPopover({
   return createPortal(
     <div
       role="toolbar"
-      aria-label="划词伴学工具条"
+      aria-label={UI_COPY.selectionTutor.toolbarLabel}
       style={{ top: `${bar.top}px`, left: `${bar.left}px` }}
       className="fixed z-50 inline-flex items-center gap-1 rounded-[10px] border border-[var(--inverse-float-border)] bg-[var(--inverse-float)] p-1 text-xs font-medium text-[var(--inverse-float-fg)] shadow-[var(--overlay-shadow)]"
     >
@@ -178,10 +179,10 @@ export function SelectionTutorPopover({
           type="button"
           onPointerDown={(e) => e.preventDefault()}
           onClick={() => consumeAndRun(onAskTutor)}
-          className="inline-flex min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-[var(--inverse-float-fg)] hover:bg-white/12 focus-visible:outline-2 focus-visible:outline-amber-300"
+          className="inline-flex min-h-8.5 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-[var(--inverse-float-fg)] hover:bg-white/12 focus-visible:outline-2 focus-visible:outline-amber-300"
         >
           <Sparkles aria-hidden className="size-3.5 text-amber-300" />
-          <span>旁路追问 (/btw)</span>
+          <span>{UI_COPY.selectionTutor.askAi}</span>
         </button>
       ) : null}
 
@@ -194,10 +195,10 @@ export function SelectionTutorPopover({
           type="button"
           onPointerDown={(e) => e.preventDefault()}
           onClick={() => consumeAndRun(onQuoteMemo)}
-          className="inline-flex min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg px-3 text-xs text-[var(--inverse-float-muted)] hover:bg-white/12 hover:text-[var(--inverse-float-fg)] focus-visible:outline-2 focus-visible:outline-white"
+          className="inline-flex min-h-8.5 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg px-3 text-xs text-[var(--inverse-float-muted)] hover:bg-white/12 hover:text-[var(--inverse-float-fg)] focus-visible:outline-2 focus-visible:outline-white"
         >
           <NotebookPen aria-hidden className="size-3.5" />
-          <span>摘录随笔</span>
+          <span>{UI_COPY.selectionTutor.quoteMemo}</span>
         </button>
       ) : null}
     </div>,

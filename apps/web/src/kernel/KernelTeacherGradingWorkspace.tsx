@@ -631,7 +631,7 @@ export function KernelTeacherGradingWorkspace({
                                   />
                                 ) : (
                                   <div className="rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2 font-mono text-xs">
-                                    产物引用 {payload.ref.artifactId} (rev {payload.ref.revision})
+                                    作答附件 {payload.ref.artifactId}（第 {payload.ref.revision} 版）
                                   </div>
                                 );
                               }

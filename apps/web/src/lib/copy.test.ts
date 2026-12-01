@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { copyPngBlobToClipboard, copyText } from "./copy";
+import {
+  copyPngBlobToClipboard,
+  copyText,
+  hasRawEngineeringJargon,
+  UI_COPY,
+} from "./copy";
 
-/** copyText 的降级链路（组件集成行为由页面测试覆盖，此处单测两种路径） */
+/** copyText 的降级链路 + UI_COPY 全站人话化微文案门禁测试 */
 
-/** jsdom 未实现 execCommand：直接挂 mock（spyOn 要求属性已存在） */
 function stubExecCommand(impl: () => boolean | never): () => void {
   const mock = vi.fn(impl);
   Object.defineProperty(document, "execCommand", {
@@ -39,7 +43,6 @@ describe("copyText", () => {
 
     expect(await copyText("http://x/s/token")).toBe(true);
     expect(document.execCommand).toHaveBeenCalledOnce();
-    // 临时 textarea 已移除
     expect(document.querySelectorAll("textarea")).toHaveLength(0);
 
     restore();
@@ -55,7 +58,6 @@ describe("copyText", () => {
   });
 });
 
-/** 内容非全零的 PNG 形状 Blob（魔数 8 字节 + 填充） */
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 function fakePngBlob(): Blob {
   const arr = new Uint8Array(64);
@@ -63,7 +65,6 @@ function fakePngBlob(): Blob {
   return new Blob([arr], { type: "image/png" });
 }
 
-/** 挂假 ClipboardItem（捕获构造入参以断言 Safari Promise 形态） */
 function stubClipboard(write: (items: unknown[]) => Promise<void>): {
   itemsSeen: Array<Record<string, unknown>>;
   restore: () => void;
@@ -122,5 +123,36 @@ describe("copyPngBlobToClipboard（T6R.19 复制图片：降级纪律与 Safari 
     } finally {
       restore();
     }
+  });
+});
+
+describe("UI_COPY 全站人话化微文案字典（Wave 4 收官）", () => {
+  it("覆盖超过 52 项四端核心微文案且零极客工程黑话泄漏", () => {
+    const entries: Array<[string, string]> = [];
+    for (const [domain, group] of Object.entries(UI_COPY)) {
+      for (const [key, value] of Object.entries(group)) {
+        entries.push([`${domain}.${key}`, value]);
+      }
+    }
+    expect(entries.length).toBeGreaterThanOrEqual(52);
+    for (const [path, text] of entries) {
+      expect(text.trim().length, `${path} 不能为空`).toBeGreaterThan(0);
+      expect(
+        hasRawEngineeringJargon(text),
+        `${path} 不应包含底层工程黑话: ${text}`,
+      ).toBe(false);
+    }
+  });
+
+  it("hasRawEngineeringJargon 可准确拦截底层工程黑话", () => {
+    expect(hasRawEngineeringJargon("AI 伴学任务队列（Plane 2 cognitive.db）")).toBe(
+      true,
+    );
+    expect(hasRawEngineeringJargon("旁路追问 (/btw)")).toBe(true);
+    expect(hasRawEngineeringJargon("支持橡皮擦墓碑与幂等重试")).toBe(true);
+    expect(hasRawEngineeringJargon(UI_COPY.selectionTutor.askAi)).toBe(false);
+    expect(hasRawEngineeringJargon(UI_COPY.aiCompanion.companionQueueTitle)).toBe(
+      false,
+    );
   });
 });

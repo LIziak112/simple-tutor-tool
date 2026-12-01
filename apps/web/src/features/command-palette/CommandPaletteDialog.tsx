@@ -23,6 +23,7 @@ import {
 import type { PortalView } from "@/features/runtime/portal-runtime";
 import { useTheme } from "@/features/theme/ThemeProvider";
 import type { ThemeId } from "@/features/theme/theme-registry";
+import { UI_COPY } from "@/lib/copy";
 import { buildPortalNavGroups } from "@/portals/nav-config";
 import type { PortalId } from "@/portals/registry";
 import { createPortalRoutes } from "@/portals/routes";
@@ -44,9 +45,9 @@ const THEME_ICONS: Record<ThemeId, LucideIcon> = {
 };
 
 /**
- * 独立双端感知全局命令面板（`⌘K` / `Ctrl+K`）：
+ * 独立四端感知全局命令面板（`⌘K` / `Ctrl+K`，对齐 v11 规格）：
  * - 与单题作答快捷键注册表 `features/keyboard/command-registry.ts` 完全隔离；
- * - 按当前 `portal` + `view` 动态装载导航与动作，彻底根除教师端 `⌘K` 跳入学生端僵尸态；
+ * - 按当前 `portal` + `view` 动态装载导航与动作，彻底隔离教师/学生/管理端跳转范围；
  * - 所有页面跳转统一经过外部传入的 `onNavigate`（由宿主包裹 `settingsNavigation?.leave`）。
  */
 export function CommandPaletteDialog({
@@ -86,13 +87,20 @@ export function CommandPaletteDialog({
     const routes = createPortalRoutes(portal);
     const items: PaletteActionItem[] = [];
 
+    const navPrefix =
+      portal === "admin"
+        ? "系统管理"
+        : view === "learning"
+          ? "学习导航"
+          : "工作台导航";
+
     for (const group of groups) {
       for (const nav of group.items) {
         items.push({
           id: `nav:${nav.id}`,
-          group: `${view === "learning" ? "学习导航" : "工作台导航"} · ${group.label}`,
+          group: `${navPrefix} · ${group.label}`,
           label: `前往 ${nav.label}`,
-          keywords: `${nav.label} ${nav.shortLabel} ${group.label} ${nav.chordKey ? `g${nav.chordKey}` : ""}`,
+          keywords: `${nav.label} ${nav.shortLabel} ${group.label} ${nav.id} ${nav.chordKey ? `g${nav.chordKey} g ${nav.chordKey}` : ""}`,
           shortcut: nav.chordKey ? `G ${nav.chordKey.toUpperCase()}` : undefined,
           icon: nav.icon,
           run: () => onNavigate(nav.to),
@@ -101,21 +109,23 @@ export function CommandPaletteDialog({
     }
 
     if (view === "learning") {
-      items.push({
-        id: "nav:reports",
-        group: "学习导航 · 复盘",
-        label: "前往 AI 学习报告",
-        keywords: "报告 学情 ai reports gp",
-        shortcut: "G P",
-        icon: FileBarChart2,
-        run: () => onNavigate(routes.learning("reports")),
-      });
+      if (accountKind === "class") {
+        items.push({
+          id: "nav:reports",
+          group: "学习导航 · 复盘",
+          label: "前往 AI 学习报告",
+          keywords: "报告 学情 ai reports gp xxbg",
+          shortcut: "G P",
+          icon: FileBarChart2,
+          run: () => onNavigate(routes.learning("reports")),
+        });
+      }
       if (onOpenMemo) {
         items.push({
           id: "act:memo",
-          group: "快捷操作",
-          label: "新建随手记（支持离线暂存）",
-          keywords: "随手记 随笔 笔记 memo",
+          group: "快速记录",
+          label: UI_COPY.commandPalette.openMemoAction,
+          keywords: "随手记 随笔 笔记 memo ssj",
           shortcut: "⌘J",
           icon: NotebookPen,
           run: onOpenMemo,
@@ -126,7 +136,7 @@ export function CommandPaletteDialog({
         id: "nav:pending-marks",
         group: "工作台导航 · 分析",
         label: "前往 待批主观题队列",
-        keywords: "待批 批改 主观题 队列 pending gp",
+        keywords: "待批 批改 主观题 队列 pending gp dpdl",
         shortcut: "G P",
         icon: CheckSquare,
         run: () => onNavigate(routes.management("data/pending")),
@@ -136,9 +146,9 @@ export function CommandPaletteDialog({
     if (onToggleSidebar) {
       items.push({
         id: "act:sidebar",
-        group: "界面与视图",
-        label: "折叠 / 展开左侧导航栏",
-        keywords: "侧边栏 折叠 展开 sidebar",
+        group: "界面视图",
+        label: UI_COPY.commandPalette.toggleSidebarAction,
+        keywords: "侧边栏 导航栏 折叠 展开 sidebar cbl",
         shortcut: "[",
         icon: PanelLeft,
         run: onToggleSidebar,
@@ -147,9 +157,9 @@ export function CommandPaletteDialog({
 
     items.push({
       id: "act:shortcuts",
-      group: "界面与视图",
-      label: "查看键盘流快捷键速查",
-      keywords: "快捷键 热键 帮助 keyboard shortcuts ?",
+      group: "帮助",
+      label: UI_COPY.commandPalette.openShortcutsAction,
+      keywords: "快捷键 热键 键盘流快捷键速查 帮助 keyboard shortcuts ? kjj",
       shortcut: "?",
       icon: Keyboard,
       run: onOpenShortcuts,
@@ -160,7 +170,7 @@ export function CommandPaletteDialog({
         id: `theme:${spec.id}`,
         group: "外观皮肤",
         label: `切换皮肤：${spec.label}${themeId === spec.id ? "（当前）" : ""}`,
-        keywords: `主题 皮肤 外观 ${spec.label} ${spec.shortLabel} ${spec.id}`,
+        keywords: `主题 皮肤 外观 ${spec.label} ${spec.shortLabel} ${spec.description} ${spec.id}`,
         icon: THEME_ICONS[spec.id],
         run: () => setTheme(spec.id),
       });
@@ -203,17 +213,27 @@ export function CommandPaletteDialog({
     item.run();
   };
 
+  const placeholder =
+    portal === "admin"
+      ? UI_COPY.commandPalette.adminPlaceholder
+      : view === "learning"
+        ? UI_COPY.commandPalette.learningPlaceholder
+        : UI_COPY.commandPalette.managementPlaceholder;
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-xl gap-0 overflow-hidden p-0">
+      <DialogContent className="max-w-xl gap-0 overflow-hidden border-[var(--border-subtle)] p-0 shadow-[var(--overlay-shadow)]">
         <DialogHeader className="sr-only">
-          <DialogTitle>全局搜索与命令跳转</DialogTitle>
+          <DialogTitle>{UI_COPY.commandPalette.dialogTitle}</DialogTitle>
           <DialogDescription>
-            输入页面名称或操作指令快速跳转与切换主题
+            {UI_COPY.commandPalette.dialogDescription}
           </DialogDescription>
         </DialogHeader>
-        <div className="flex items-center gap-2.5 border-b border-border px-4 py-3 pr-12">
-          <Search aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        <div className="flex items-center gap-2.5 border-b border-[var(--border-hairline)] px-4 py-3 pr-12 transition-colors focus-within:bg-muted/30">
+          <Search
+            aria-hidden
+            className="size-4 shrink-0 text-muted-foreground"
+          />
           <input
             type="text"
             value={query}
@@ -239,23 +259,22 @@ export function CommandPaletteDialog({
                 executeItem(filtered[activeIndex]);
               }
             }}
-            placeholder={
-              view === "learning"
-                ? "搜索学习页面、随手记或切换皮肤…"
-                : "搜索教学页面、待批队列或切换皮肤…"
-            }
+            placeholder={placeholder}
             aria-label="搜索命令或页面"
             className="h-7 w-full bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
+          <kbd className="hidden shrink-0 rounded border border-[var(--border-hairline)] bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-block">
+            ESC
+          </kbd>
         </div>
         <div
           role="listbox"
           aria-label="可用命令"
-          className="max-h-80 overflow-y-auto p-2"
+          className="max-h-80 overflow-y-auto overscroll-contain p-1.5"
         >
           {filtered.length === 0 ? (
-            <p className="py-8 text-center text-sm text-muted-foreground">
-              未找到匹配的命令或页面
+            <p className="py-10 text-center text-xs text-muted-foreground">
+              {UI_COPY.commandPalette.emptyResult}
             </p>
           ) : (
             filtered.map((item, idx) => {
@@ -269,16 +288,18 @@ export function CommandPaletteDialog({
                   aria-selected={selected}
                   onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => executeItem(item)}
-                  className={`flex min-h-10 w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                  className={`flex min-h-9.5 w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-[13px] transition-colors ${
                     selected
                       ? "bg-accent text-accent-foreground"
-                      : "text-foreground hover:bg-muted/60"
+                      : "text-foreground hover:bg-muted/50"
                   }`}
                 >
                   <span className="flex min-w-0 items-center gap-2.5">
                     <Icon
                       aria-hidden
-                      className="size-4 shrink-0 text-muted-foreground"
+                      className={`size-4 shrink-0 ${
+                        selected ? "text-foreground" : "text-muted-foreground"
+                      }`}
                     />
                     <span className="truncate font-medium">{item.label}</span>
                     <span className="hidden truncate text-xs text-muted-foreground sm:inline">
@@ -287,7 +308,7 @@ export function CommandPaletteDialog({
                   </span>
                   <span className="flex shrink-0 items-center gap-1.5">
                     {item.shortcut ? (
-                      <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                      <kbd className="rounded border border-[var(--border-control)] bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                         {item.shortcut}
                       </kbd>
                     ) : null}
@@ -303,9 +324,9 @@ export function CommandPaletteDialog({
             })
           )}
         </div>
-        <div className="flex items-center justify-between border-t border-border bg-muted/40 px-4 py-2 text-[11px] text-muted-foreground">
-          <span>↑↓ 选择 · ↵ 执行 · Esc 关闭</span>
-          <span>G + 字母 序列跳转 · ? 快捷键速查</span>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-muted/35 px-4 py-2 text-[11px] text-muted-foreground">
+          <span>{UI_COPY.commandPalette.footerLeft}</span>
+          <span>{UI_COPY.commandPalette.footerRight}</span>
         </div>
       </DialogContent>
     </Dialog>

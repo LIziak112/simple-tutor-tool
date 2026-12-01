@@ -30,37 +30,37 @@ export function CopyBlock({
   }
 
   return (
-    <div className="min-w-0 overflow-hidden rounded-xl border border-border bg-card">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-5 py-3">
-        <p className="text-sm font-medium">{label}</p>
+    <div className="min-w-0 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-card shadow-[var(--card-shadow)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-muted/35 px-4 py-2.5">
+        <p className="text-xs font-medium text-foreground">{label}</p>
         <Button
           type="button"
           variant="outline"
-          className="min-h-11 px-4"
+          className="h-8 max-md:min-h-10 pointer-coarse:min-h-10 px-3 text-xs"
           aria-label={ariaLabel}
           onClick={() => void handleCopy()}
         >
           {copied ? (
             <>
-              <Check aria-hidden />
+              <Check aria-hidden className="size-3.5 text-emerald-600" />
               已复制
             </>
           ) : (
             <>
-              <Copy aria-hidden />
+              <Copy aria-hidden className="size-3.5" />
               {example ? "复制示例" : "复制"}
             </>
           )}
         </Button>
       </div>
-      <pre className="overflow-x-auto p-5 font-mono text-[0.8125rem] leading-relaxed break-all whitespace-pre-wrap">
+      <pre className="overflow-x-auto bg-[var(--surface-sunken)]/50 p-4 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-foreground">
         {text}
       </pre>
       <p role="status" className="sr-only">
         {copied ? "已复制" : ""}
       </p>
       {failed && (
-        <p role="alert" className="px-5 pb-4 text-sm text-destructive">
+        <p role="alert" className="px-4 pb-3 text-xs text-destructive">
           复制失败，请选中内容手动复制。
         </p>
       )}
