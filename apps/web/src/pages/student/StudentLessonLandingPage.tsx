@@ -1,4 +1,4 @@
-import { Play, RotateCcw, Sparkles } from "lucide-react";
+import { BookOpenCheck, Play, RotateCcw } from "lucide-react";
 import { useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
@@ -121,7 +121,9 @@ export default function StudentLessonLandingPage() {
   };
 
   const typeBadges = Object.entries(landing.typeDistribution)
-    .map(([type, count]) => `${PRACTICE_QUESTION_TYPE_LABELS[type] ?? type} ${count}`)
+    .map(
+      ([type, count]) => `${PRACTICE_QUESTION_TYPE_LABELS[type] ?? type} ${count}`,
+    )
     .join(" · ");
 
   return (
@@ -129,7 +131,7 @@ export default function StudentLessonLandingPage() {
       as="section"
       width="reading"
       aria-label="讲练落地"
-      className="flex flex-col gap-4"
+      className="flex flex-col gap-5 pb-6"
     >
       <PracticeLandingHeader
         backTo={
@@ -146,18 +148,24 @@ export default function StudentLessonLandingPage() {
               : "返回讲义列表"
         }
         courseName={landing.courseName}
-        icon={<Sparkles className="size-5" />}
-        iconClassName="flex size-9 shrink-0 items-center justify-center rounded-xl bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300"
+        icon={<BookOpenCheck className="size-4" />}
+        iconClassName="flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-muted-foreground"
         title={landing.title}
       />
 
       <div className="flex flex-col gap-4 rounded-xl border border-[var(--border-hairline)] bg-card p-5 shadow-[var(--card-shadow)]">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
           <span>
-            共 <b className="text-primary">{landing.questionCount}</b> 题
+            共 <b className="font-semibold text-foreground">{landing.questionCount}</b>{" "}
+            题
           </span>
           {typeBadges !== "" ? (
             <span className="text-xs text-muted-foreground">{typeBadges}</span>
+          ) : null}
+          {landing.topic ? (
+            <span className="text-xs text-muted-foreground">
+              主题：{landing.topic}
+            </span>
           ) : null}
         </div>
         {summary !== null && summary.submittedCount > 0 ? (
@@ -169,10 +177,10 @@ export default function StudentLessonLandingPage() {
           </div>
         ) : null}
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           {summary === null ? (
             <Button
-              className="min-h-12 px-8 text-base"
+              className="min-h-11 px-6 text-sm"
               onClick={enterRun}
               aria-label={`开始练习 ${landing.title}`}
             >
@@ -182,7 +190,7 @@ export default function StudentLessonLandingPage() {
           ) : hasDraft ? (
             <>
               <Button
-                className="min-h-12 px-8 text-base"
+                className="min-h-11 px-6 text-sm"
                 disabled={busy}
                 onClick={enterRun}
                 aria-label="继续作答"
@@ -192,7 +200,7 @@ export default function StudentLessonLandingPage() {
               </Button>
               <Button
                 variant="outline"
-                className="min-h-12 px-6 text-base"
+                className="min-h-11 px-5 text-sm"
                 disabled={busy}
                 ref={redoTriggerRef}
                 onClick={openRestart}
@@ -204,7 +212,7 @@ export default function StudentLessonLandingPage() {
             </>
           ) : (
             <Button
-              className="min-h-12 px-8 text-base"
+              className="min-h-11 px-6 text-sm"
               disabled={busy}
               ref={redoTriggerRef}
               onClick={openRestart}

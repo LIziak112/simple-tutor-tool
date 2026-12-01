@@ -1,13 +1,12 @@
-import { useAdaptiveDeferredValue } from "@/lib/use-adaptive-deferred-value";
 import { ClipboardList, Search } from "lucide-react";
 import { useEffect, useMemo } from "react";
 import { useSearchParams } from "react-router";
+import { PageShellContainer } from "@/components/patterns/PageShellContainer";
+import { PaginationBar } from "@/components/patterns/PaginationBar";
 import {
   type FilterChipItem,
   MobileFilterBar,
 } from "@/components/shell/MobileFilterBar";
-import { PageShellContainer } from "@/components/patterns/PageShellContainer";
-import { PaginationBar } from "@/components/patterns/PaginationBar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -34,11 +33,10 @@ import {
   StudentListSkeleton,
   StudentPageHeader,
 } from "@/features/student/student-ui";
+import { useAdaptiveDeferredValue } from "@/lib/use-adaptive-deferred-value";
 
-/** 完整作业索引：URL 保存筛选与分页，首页只承担待办摘要。 */
 export default function StudentAssignmentsPage() {
   const routes = usePortalRoutes();
-
   const query = useStudentAssignments();
   const [params, setParams] = useSearchParams();
   const state = useMemo(() => parseAssignmentListUrl(params), [params]);
@@ -66,12 +64,14 @@ export default function StudentAssignmentsPage() {
     setParams(assignmentListQuery({ ...state, ...values, page: 1 }), {
       replace: values.search !== undefined,
     });
+
   useEffect(() => {
     if (query.data && page.page !== state.page)
       setParams(assignmentListQuery({ ...state, page: page.page }), {
         replace: true,
       });
   }, [query.data, page.page, state, setParams]);
+
   const sourceQuery = assignmentListQuery({
     ...state,
     page: page.page,
@@ -103,12 +103,15 @@ export default function StudentAssignmentsPage() {
   }, [state.status, state.time]);
 
   return (
-    <PageShellContainer width="standard" className="flex min-w-0 flex-col gap-5">
+    <PageShellContainer
+      width="standard"
+      className="flex min-w-0 flex-col gap-5 pb-6"
+    >
       <StudentPageHeader
         compact
-        icon={<ClipboardList aria-hidden className="size-5" />}
+        icon={<ClipboardList aria-hidden className="size-4" />}
         title="我的作业"
-        description="查看待完成和已完成的作业，按布置时间查找。"
+        description="查看待完成和已完成的作业，按完成状态与布置时间查找。"
       />
 
       <MobileFilterBar
@@ -119,7 +122,7 @@ export default function StudentAssignmentsPage() {
         primaryControl={
           <label
             htmlFor="assignment-search"
-            className="flex min-w-0 flex-col gap-1.5 text-sm text-muted-foreground"
+            className="flex min-w-0 flex-col gap-1.5 text-xs font-medium text-muted-foreground"
           >
             <span className="flex items-center gap-1">
               <Search aria-hidden className="size-3.5 shrink-0" />
@@ -136,7 +139,7 @@ export default function StudentAssignmentsPage() {
           </label>
         }
       >
-        <div className="flex min-w-0 flex-col gap-1.5 text-sm text-muted-foreground">
+        <div className="flex min-w-0 flex-col gap-1.5 text-xs font-medium text-muted-foreground">
           <label htmlFor="assignment-status-select">完成状态</label>
           <Select
             value={state.status}
@@ -159,7 +162,7 @@ export default function StudentAssignmentsPage() {
           </Select>
         </div>
 
-        <div className="flex min-w-0 flex-col gap-1.5 text-sm text-muted-foreground">
+        <div className="flex min-w-0 flex-col gap-1.5 text-xs font-medium text-muted-foreground">
           <label htmlFor="assignment-time-select">布置时间</label>
           <Select
             value={state.time}
@@ -187,11 +190,11 @@ export default function StudentAssignmentsPage() {
       {state.time === "custom" && (
         <fieldset
           aria-label="自定义布置日期"
-          className="grid min-w-0 grid-cols-1 gap-3 rounded-xl border border-border/80 bg-card p-3.5 sm:grid-cols-2"
+          className="grid min-w-0 grid-cols-1 gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-3.5 shadow-[var(--card-shadow)] sm:grid-cols-2"
         >
           <label
             htmlFor="assignment-from"
-            className="flex min-w-0 flex-col gap-1.5 text-sm text-muted-foreground"
+            className="flex min-w-0 flex-col gap-1.5 text-xs font-medium text-muted-foreground"
           >
             起始日期
             <Input
@@ -205,7 +208,7 @@ export default function StudentAssignmentsPage() {
           </label>
           <label
             htmlFor="assignment-to"
-            className="flex min-w-0 flex-col gap-1.5 text-sm text-muted-foreground"
+            className="flex min-w-0 flex-col gap-1.5 text-xs font-medium text-muted-foreground"
           >
             结束日期
             <Input
@@ -220,7 +223,7 @@ export default function StudentAssignmentsPage() {
           <p
             id="assignment-date-help"
             role={dateError ? "alert" : undefined}
-            className={`text-sm sm:col-span-2 ${dateError ? "text-destructive" : "text-muted-foreground"}`}
+            className={`text-xs sm:col-span-2 ${dateError ? "text-destructive" : "text-muted-foreground"}`}
           >
             {dateError ?? "按北京时间筛选，包含起止当天；日期可只填写一端。"}
           </p>
@@ -243,7 +246,7 @@ export default function StudentAssignmentsPage() {
         <>
           <p
             role="status"
-            className="text-sm text-muted-foreground tabular-nums"
+            className="text-xs font-medium tabular-nums text-muted-foreground"
           >
             共 {page.total} 份作业
             {page.total > 0 && ` · 第 ${page.page} / ${page.pages} 页`}
@@ -266,7 +269,7 @@ export default function StudentAssignmentsPage() {
                 hasFilters ? (
                   <Button
                     variant="outline"
-                    className="min-h-11"
+                    className="min-h-10"
                     onClick={reset}
                   >
                     清除筛选

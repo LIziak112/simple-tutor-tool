@@ -26,7 +26,7 @@ type View = {
   collapsed: string[];
   anchor: string | null;
 };
-/** 查看状态随学生角色查询缓存隔离；退出/切换账号沿用已有清理机制。 */
+
 export function StudentCourseCatalog({
   course,
   renderStatus,
@@ -35,7 +35,6 @@ export function StudentCourseCatalog({
   renderStatus: (item: StudentCourseItem) => ReactNode;
 }) {
   const routes = usePortalRoutes();
-
   const cache = useQueryClient();
   const key = useMemo(
     () => ["student", "course-catalog-view", course.id],
@@ -52,6 +51,7 @@ export function StudentCourseCatalog({
     anchor: saved.current?.anchor ?? null,
   }));
   const [composing, setComposing] = useState(false);
+
   const type =
     view.type === "lecture" || view.type === "unit" ? view.type : "all";
   const status =
@@ -79,6 +79,7 @@ export function StudentCourseCatalog({
     matched.flatMap((row) => [row.item.id, ...row.ancestors]),
   );
   const filtering = !!q || type !== "all" || status !== "all";
+
   useEffect(() => {
     if (params.toString() !== lastParams.current) {
       lastParams.current = params.toString();
@@ -101,6 +102,7 @@ export function StudentCourseCatalog({
       setParams(next, { replace: true });
     }
   }, [cache, view, composing, type, status, params, setParams, key]);
+
   useEffect(() => {
     const anchor = saved.current?.anchor;
     if (anchor)
@@ -108,16 +110,18 @@ export function StudentCourseCatalog({
         .getElementById(`course-item-${anchor}`)
         ?.scrollIntoView?.({ block: "center" });
   }, []);
+
   function patch(next: Partial<View>) {
     const value = { ...view, ...next };
     cache.setQueryData(key, value);
     setView(value);
   }
+
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-center gap-2">
+    <div className="flex flex-col gap-3.5">
+      <div className="flex flex-wrap items-center gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/55 p-2.5">
         <fieldset
-          className="flex flex-wrap items-center gap-1"
+          className="flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5"
           aria-label="内容类型"
         >
           {[
@@ -128,7 +132,12 @@ export function StudentCourseCatalog({
             <Button
               key={value}
               variant={type === value ? "secondary" : "ghost"}
-              className="min-h-11 px-2.5"
+              size="sm"
+              className={
+                type === value
+                  ? "min-h-8 bg-card px-2.5 text-xs font-medium text-foreground shadow-2xs"
+                  : "min-h-8 px-2.5 text-xs text-muted-foreground"
+              }
               aria-pressed={type === value}
               onClick={() => patch({ type: value ?? "all", status: "all" })}
             >
@@ -136,9 +145,10 @@ export function StudentCourseCatalog({
             </Button>
           ))}
         </fieldset>
+
         {type === "unit" && (
           <fieldset
-            className="flex flex-wrap gap-1 border-s border-border ps-3"
+            className="flex flex-wrap gap-1 border-s border-[var(--border-hairline)] ps-2.5"
             aria-label="练习状态"
           >
             {[
@@ -150,7 +160,12 @@ export function StudentCourseCatalog({
               <Button
                 key={value}
                 variant={status === value ? "secondary" : "ghost"}
-                className="min-h-11 px-2.5"
+                size="sm"
+                className={
+                  status === value
+                    ? "min-h-8 bg-card px-2.5 text-xs font-medium text-foreground shadow-2xs"
+                    : "min-h-8 px-2.5 text-xs text-muted-foreground"
+                }
                 aria-pressed={status === value}
                 onClick={() => patch({ status: value ?? "all" })}
               >
@@ -159,33 +174,38 @@ export function StudentCourseCatalog({
             ))}
           </fieldset>
         )}
+
         <Input
           aria-label="搜索讲义或练习名称"
-          placeholder="搜索名称或文件夹"
+          placeholder="搜索名称或章节"
           value={view.q}
           onChange={(e) => patch({ q: e.target.value })}
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => setComposing(false)}
-          className="h-11 w-auto min-w-40 flex-1 basis-40 text-base"
+          className="min-h-9 w-auto min-w-40 flex-1 basis-40 bg-card text-sm"
         />
+
         <span
           role="status"
-          className="whitespace-nowrap text-xs text-muted-foreground"
+          className="whitespace-nowrap px-1 text-xs tabular-nums text-muted-foreground"
         >
           {filtering ? "找到" : "共"} {matched.length} 项内容
         </span>
+
         {filtering && (
           <Button
             variant="ghost"
-            className="min-h-11 px-2.5"
+            size="sm"
+            className="min-h-9 px-2.5 text-xs"
             onClick={() => patch({ q: "", type: "all", status: "all" })}
           >
             清除筛选
           </Button>
         )}
       </div>
+
       {matched.length === 0 ? (
-        <div className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+        <div className="rounded-xl border border-dashed border-[var(--border-hairline)] bg-card/50 p-6 text-center text-sm text-muted-foreground">
           {filtering
             ? "没有匹配的内容，试试其他名称或清除筛选。"
             : "老师还没有发布内容。"}
@@ -203,7 +223,7 @@ export function StudentCourseCatalog({
               <li
                 key={item.id}
                 id={`course-item-${item.id}`}
-                style={{ paddingInlineStart: `${Math.min(depth, 3) * 12}px` }}
+                style={{ paddingInlineStart: `${Math.min(depth, 3) * 14}px` }}
               >
                 {item.kind === "section" ? (
                   <button
@@ -211,7 +231,7 @@ export function StudentCourseCatalog({
                     aria-expanded={
                       filtering || !view.collapsed.includes(item.id)
                     }
-                    className="flex min-h-12 w-full items-center gap-2 rounded-lg bg-muted/40 px-3 py-2 text-start focus-visible:outline-2 focus-visible:outline-ring"
+                    className="flex min-h-10 w-full items-center gap-2 rounded-lg bg-[var(--surface-subtle)]/70 px-3 py-2 text-start text-foreground outline-none transition-colors hover:bg-[var(--surface-hover)] focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={() =>
                       patch({
                         collapsed: view.collapsed.includes(item.id)
@@ -221,13 +241,19 @@ export function StudentCourseCatalog({
                     }
                   >
                     {view.collapsed.includes(item.id) && !filtering ? (
-                      <ChevronRight aria-hidden className="size-4 shrink-0" />
+                      <ChevronRight
+                        aria-hidden
+                        className="size-4 shrink-0 text-muted-foreground"
+                      />
                     ) : (
-                      <ChevronDown aria-hidden className="size-4 shrink-0" />
+                      <ChevronDown
+                        aria-hidden
+                        className="size-4 shrink-0 text-muted-foreground"
+                      />
                     )}
                     <Folder
                       aria-hidden
-                      className="size-4 shrink-0 text-primary"
+                      className="size-4 shrink-0 text-muted-foreground"
                     />
                     <span className="min-w-0 break-words text-sm font-semibold">
                       {item.title}
@@ -252,23 +278,23 @@ export function StudentCourseCatalog({
                               `lectures/${item.refId}?courseId=${course.id}`,
                             )
                     }
-                    className="group flex min-h-16 items-center gap-3 rounded-2xl border border-border bg-card px-4 py-3 shadow-xs outline-none transition-colors hover:border-primary/40 hover:bg-accent/40 focus-visible:ring-3 focus-visible:ring-ring/50"
+                    className="group flex min-h-14 items-center gap-3 rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-3 text-card-foreground shadow-[var(--card-shadow)] outline-none transition-[border-color,background-color,box-shadow] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:shadow-[var(--card-hover-shadow)] focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <span
                       aria-hidden
-                      className={`flex size-10 shrink-0 items-center justify-center rounded-xl ${item.kind === "lecture" ? "bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300" : "bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300"}`}
+                      className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-muted-foreground"
                     >
                       {item.kind === "lecture" ? (
-                        <BookOpen className="size-5" />
+                        <BookOpen className="size-4" />
                       ) : (
-                        <Dumbbell className="size-5" />
+                        <Dumbbell className="size-4" />
                       )}
                     </span>
-                    <span className="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
-                      <span className="flex min-w-0 flex-1 flex-col gap-1">
-                        <span className="break-words text-sm font-medium">
+                    <span className="flex min-w-0 flex-1 flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
+                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span className="flex flex-wrap items-center gap-1.5 break-words text-sm font-medium text-foreground">
                           {item.docKind === "lesson" && <LessonBadge />}
-                          {item.title}
+                          <span>{item.title}</span>
                         </span>
                         <span className="text-xs text-muted-foreground">
                           {item.kind === "unit" ? (
@@ -289,7 +315,7 @@ export function StudentCourseCatalog({
                     </span>
                     <ChevronRight
                       aria-hidden
-                      className="size-4 shrink-0 text-muted-foreground"
+                      className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground"
                     />
                   </Link>
                 )}

@@ -1,6 +1,7 @@
 import { BookOpen, ChevronRight, School } from "lucide-react";
 import { Link } from "react-router";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
+import { Button } from "@/components/ui/button";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { useStudentCourses } from "@/features/student/student-queries";
 import {
@@ -11,31 +12,29 @@ import {
   StudentPageHeader,
 } from "@/features/student/student-ui";
 
-/**
- * /s/courses 我的课程页（T2A.5）：课程卡片列表（名称/简介/可见计数/进度条）。
- * 顶栏导航「课程」的落地页；卡片点击进入课程目录 /s/courses/:id。
- * 三态齐全；空态引导（未加入课程时说明去向）；「按讲义浏览」为讲义列表的二级入口。
- */
 export default function StudentCoursesPage() {
   const routes = usePortalRoutes();
-
   const coursesQuery = useStudentCourses();
 
   return (
-    <PageShellContainer as="section" width="standard" aria-label="我的课程" className="flex flex-col gap-4">
+    <PageShellContainer
+      as="section"
+      width="standard"
+      aria-label="我的课程"
+      className="flex flex-col gap-5 pb-6"
+    >
       <StudentPageHeader
         icon={<School />}
         title="我的课程"
-        description="点进课程看讲义、做练习。"
+        description="点进课程查看章节讲义与配套练习。"
         actions={
-          <Link
-            to={routes.learning("lectures")}
-            className="flex min-h-11 items-center gap-1 rounded-lg px-2 text-sm font-medium text-primary outline-none transition-colors hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50"
-          >
-            <BookOpen aria-hidden className="size-4 shrink-0" />
-            按讲义浏览
-            <ChevronRight aria-hidden className="size-4 shrink-0" />
-          </Link>
+          <Button asChild variant="outline" size="sm" className="min-h-10">
+            <Link to={routes.learning("lectures")}>
+              <BookOpen aria-hidden className="size-3.5 shrink-0" />
+              按讲义浏览
+              <ChevronRight aria-hidden className="size-3.5 shrink-0" />
+            </Link>
+          </Button>
         }
       />
 
@@ -61,7 +60,7 @@ export default function StudentCoursesPage() {
             description="请联系老师把你加入课程，课程里的讲义和练习会出现在这里。"
           />
         ) : (
-          <ul className="flex flex-col gap-2">
+          <ul className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
             {coursesQuery.data.courses.map((course) => (
               <StudentCourseCard key={course.id} course={course} />
             ))}

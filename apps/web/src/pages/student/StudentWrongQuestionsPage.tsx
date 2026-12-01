@@ -41,12 +41,12 @@ function WrongSkeleton() {
     <div
       role="status"
       aria-label="正在加载错题本"
-      className="flex flex-col gap-3"
+      className="flex flex-col gap-2.5"
     >
       {[0, 1, 2].map((i) => (
         <div
           key={i}
-          className="h-14 animate-pulse rounded-2xl border border-border bg-muted/60"
+          className="h-12 animate-pulse rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/60"
         />
       ))}
       <p className="text-sm text-muted-foreground">正在加载错题本…</p>
@@ -101,7 +101,7 @@ function WrongEmpty({
         action={
           <Button
             variant="outline"
-            className="min-h-11"
+            className="min-h-10"
             onClick={onClearAllFilters}
           >
             清除全部筛选
@@ -135,15 +135,18 @@ function MasteryStandardPicker({
   return (
     <fieldset
       aria-label="攻克标准"
-      className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border pt-3"
+      className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-[var(--border-hairline)] pt-2.5"
     >
-      <span className="text-sm text-muted-foreground">算作攻克：</span>
+      <span className="text-xs font-medium text-muted-foreground">
+        算作攻克：
+      </span>
       <Button
         variant={standard === "strict" ? "secondary" : "ghost"}
+        size="sm"
         className={
           standard === "strict"
-            ? "min-h-11 px-3 text-primary"
-            : "min-h-11 px-3 text-muted-foreground"
+            ? "min-h-8 bg-card px-2.5 text-xs font-medium text-foreground shadow-2xs"
+            : "min-h-8 px-2.5 text-xs text-muted-foreground"
         }
         aria-pressed={standard === "strict"}
         onClick={() => onChange("strict")}
@@ -152,10 +155,11 @@ function MasteryStandardPicker({
       </Button>
       <Button
         variant={standard === "lenient" ? "secondary" : "ghost"}
+        size="sm"
         className={
           standard === "lenient"
-            ? "min-h-11 px-3 text-primary"
-            : "min-h-11 px-3 text-muted-foreground"
+            ? "min-h-8 bg-card px-2.5 text-xs font-medium text-foreground shadow-2xs"
+            : "min-h-8 px-2.5 text-xs text-muted-foreground"
         }
         aria-pressed={standard === "lenient"}
         onClick={() => onChange("lenient")}
@@ -194,17 +198,21 @@ export default function StudentWrongQuestionsPage() {
       as="section"
       width="standard"
       aria-labelledby="wrong-title"
-      className="flex flex-col gap-4"
+      className="flex flex-col gap-5 pb-6"
     >
       <StudentPageHeader
         icon={<BookX />}
         title="错题本"
         titleId="wrong-title"
-        description="做错的题会自动收进来；做对了也不会删，攻克后随时可以回来翻看。"
+        description="按掌握度标准实时切分待复习与已攻克；做对的题不会删除，随时可回来翻看。"
         actions={
           !filter.selecting && (
             <div className="flex flex-wrap items-center gap-2">
-              <Button className="min-h-11 px-5" onClick={filter.enterSelecting}>
+              <Button
+                variant="outline"
+                className="min-h-10 px-4 text-sm"
+                onClick={filter.enterSelecting}
+              >
                 <ListChecks aria-hidden className="size-4" />
                 选题重练
               </Button>
@@ -221,15 +229,15 @@ export default function StudentWrongQuestionsPage() {
         }
       />
 
-      <div className="flex flex-col gap-3 rounded-2xl border border-border bg-card p-3 shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-col gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/45 p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
           <WrongTabSwitch
             tab={filter.state.tab}
             pendingCount={filter.pending.length}
             conqueredCount={filter.conquered.length}
             onSelect={(tab) => filter.applyPatch({ tab })}
           />
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2.5">
             <WrongGroupSwitch
               group={filter.state.group}
               onSelect={(group) => filter.applyPatch({ group })}
@@ -242,6 +250,7 @@ export default function StudentWrongQuestionsPage() {
             />
           </div>
         </div>
+
         <WrongFilterBar
           knowledge={filter.state.knowledge}
           days={filter.state.days}
@@ -254,10 +263,12 @@ export default function StudentWrongQuestionsPage() {
           }
           onClearAll={filter.clearAllFilters}
         />
+
         <MasteryStandardPicker
           standard={filter.standard}
           onChange={filter.changeStandard}
         />
+
         {filter.state.group === "knowledge" && (
           <p className="text-xs text-muted-foreground">
             多考点的题按第一个考点归组（完整考点清单在展开卡内）。
@@ -270,9 +281,9 @@ export default function StudentWrongQuestionsPage() {
       {listQuery.isError && (
         <div
           role="alert"
-          className="flex flex-col items-start gap-3 rounded-2xl border border-red-200 bg-card p-5 dark:border-red-500/30"
+          className="flex flex-col items-start gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--status-danger-bg)]/35 p-4"
         >
-          <p className="flex items-center gap-2 text-sm font-medium text-destructive">
+          <p className="flex items-center gap-2 text-sm font-semibold text-[var(--status-danger-fg)]">
             <TriangleAlert aria-hidden className="size-4 shrink-0" />
             错题本加载失败
           </p>
@@ -283,7 +294,7 @@ export default function StudentWrongQuestionsPage() {
           </p>
           <Button
             variant="outline"
-            className="min-h-11"
+            className="min-h-10"
             onClick={() => void listQuery.refetch()}
           >
             重试
@@ -294,9 +305,9 @@ export default function StudentWrongQuestionsPage() {
       {launcher.isError && (
         <div
           role="alert"
-          className="flex flex-col items-start gap-3 rounded-2xl border border-red-200 bg-card p-5 dark:border-red-500/30"
+          className="flex flex-col items-start gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--status-danger-bg)]/35 p-4"
         >
-          <p className="flex items-center gap-2 text-sm font-medium text-destructive">
+          <p className="flex items-center gap-2 text-sm font-semibold text-[var(--status-danger-fg)]">
             <TriangleAlert aria-hidden className="size-4 shrink-0" />
             重练组卷失败
           </p>
@@ -310,7 +321,7 @@ export default function StudentWrongQuestionsPage() {
             {launcher.canRetryLast && (
               <Button
                 variant="default"
-                className="min-h-11"
+                className="min-h-10"
                 onClick={launcher.retryLastPractice}
               >
                 重试
@@ -318,7 +329,7 @@ export default function StudentWrongQuestionsPage() {
             )}
             <Button
               variant="outline"
-              className="min-h-11"
+              className="min-h-10"
               onClick={() => void listQuery.refetch()}
             >
               刷新错题本
@@ -338,83 +349,109 @@ export default function StudentWrongQuestionsPage() {
             onClearAllFilters={filter.clearAllFilters}
           />
         ) : (
-          filter.groups.map((group) => (
-            <section
-              key={group.key}
-              aria-labelledby={groupIdOf(group.key)}
-              className="flex flex-col gap-2"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2
-                  id={groupIdOf(group.key)}
-                  aria-label={`${group.title} · ${groupCountLabel(filter.state.tab, group.questions.length)}`}
-                  className="flex flex-wrap items-center gap-2 text-sm font-semibold before:h-4 before:w-1 before:rounded-full before:bg-primary"
-                >
-                  <span className="min-w-0 truncate">{group.title}</span>
-                  <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
-                    {groupCountLabel(filter.state.tab, group.questions.length)}
-                  </span>
-                </h2>
-                {filter.selecting ? (
-                  <WrongGroupSelectAll
-                    count={group.questions.length}
-                    allSelected={group.questions.every((question) =>
-                      filter.selectedIds.has(question.questionId),
-                    )}
-                    onToggle={() =>
-                      filter.toggleSelectedIds(
-                        group.questions.map((question) => question.questionId),
-                      )
-                    }
-                  />
-                ) : (
-                  <WrongPracticeButton
-                    compact
-                    label="重练本组"
-                    count={group.questions.length}
-                    loading={launcher.practiceScope === `group:${group.key}`}
-                    onPractice={() =>
-                      launcher.practiceQuestions(
-                        `group:${group.key}`,
-                        group.questions,
-                        group.title,
-                      )
-                    }
-                  />
-                )}
-              </div>
-              <ul className="flex flex-col gap-2">
-                {group.questions.map((question) => {
-                  const checked = filter.selectedIds.has(question.questionId);
-                  const expanded =
-                    !filter.selecting &&
-                    filter.expandedId === question.questionId;
-                  return (
-                    <li
-                      key={question.questionId}
-                      className="flex flex-col gap-2"
-                    >
-                      <WrongQuestionRow
-                        question={question}
-                        expanded={expanded}
-                        onToggle={
-                          filter.selecting
-                            ? () =>
-                                filter.toggleSelectedIds([question.questionId])
-                            : () =>
-                                filter.setExpandedId(
-                                  expanded ? null : question.questionId,
-                                )
-                        }
-                        selection={filter.selecting ? { checked } : undefined}
-                      />
-                      {expanded && <WrongQuestionItem question={question} />}
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          ))
+          <div className="flex flex-col gap-5">
+            {filter.groups.map((group) => (
+              <section
+                key={group.key}
+                aria-labelledby={groupIdOf(group.key)}
+                className="flex flex-col gap-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2
+                    id={groupIdOf(group.key)}
+                    aria-label={`${group.title} · ${groupCountLabel(filter.state.tab, group.questions.length)}`}
+                    className="flex flex-wrap items-center gap-2 text-xs font-semibold tracking-wide text-muted-foreground"
+                  >
+                    <span className="min-w-0 truncate text-foreground">
+                      {group.title}
+                    </span>
+                    <span className="rounded-md bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-muted-foreground">
+                      {groupCountLabel(
+                        filter.state.tab,
+                        group.questions.length,
+                      )}
+                    </span>
+                  </h2>
+                  {filter.selecting ? (
+                    <WrongGroupSelectAll
+                      count={group.questions.length}
+                      allSelected={group.questions.every((question) =>
+                        filter.selectedIds.has(question.questionId),
+                      )}
+                      onToggle={() =>
+                        filter.toggleSelectedIds(
+                          group.questions.map(
+                            (question) => question.questionId,
+                          ),
+                        )
+                      }
+                    />
+                  ) : (
+                    <WrongPracticeButton
+                      compact
+                      label="重练本组"
+                      count={group.questions.length}
+                      loading={launcher.practiceScope === `group:${group.key}`}
+                      onPractice={() =>
+                        launcher.practiceQuestions(
+                          `group:${group.key}`,
+                          group.questions,
+                          group.title,
+                        )
+                      }
+                    />
+                  )}
+                </div>
+                <ul className="flex flex-col gap-2">
+                  {group.questions.map((question) => {
+                    const checked = filter.selectedIds.has(question.questionId);
+                    const expanded =
+                      !filter.selecting &&
+                      filter.expandedId === question.questionId;
+                    const singleScope = `single:${question.questionId}`;
+                    return (
+                      <li
+                        key={question.questionId}
+                        className="flex flex-col gap-2"
+                      >
+                        <WrongQuestionRow
+                          question={question}
+                          expanded={expanded}
+                          onToggle={
+                            filter.selecting
+                              ? () =>
+                                  filter.toggleSelectedIds([
+                                    question.questionId,
+                                  ])
+                              : () =>
+                                  filter.setExpandedId(
+                                    expanded ? null : question.questionId,
+                                  )
+                          }
+                          selection={filter.selecting ? { checked } : undefined}
+                        />
+                        {expanded && (
+                          <WrongQuestionItem
+                            question={question}
+                            practicingSingle={
+                              launcher.practiceScope === singleScope
+                            }
+                            onPracticeSingle={() =>
+                              launcher.practiceQuestions(
+                                singleScope,
+                                [question],
+                                null,
+                              )
+                            }
+                          />
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            ))}
+          </div>
         ))}
 
       {filter.selecting && (

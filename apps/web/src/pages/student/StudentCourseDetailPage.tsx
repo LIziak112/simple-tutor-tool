@@ -1,18 +1,12 @@
 import type { StudentCourseItem } from "@tutor/contract";
-import {
-  ArrowLeft,
-  BookOpen,
-  CircleCheck,
-  LoaderCircle,
-  School,
-} from "lucide-react";
+import { ArrowLeft, BookOpen, CircleCheck, LoaderCircle } from "lucide-react";
 import { Link, useParams } from "react-router";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { formatResultCounts } from "@/features/attempt/result-counts";
-import { PracticeAccessDeniedCard } from "@/features/student/StudentPracticeLandingShell";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { StudentCourseAttachments } from "@/features/student/StudentCourseAttachments";
 import { StudentCourseCatalog } from "@/features/student/StudentCourseCatalog";
+import { PracticeAccessDeniedCard } from "@/features/student/StudentPracticeLandingShell";
 import { useStudentCourse } from "@/features/student/student-queries";
 import {
   StudentEmptyState,
@@ -22,52 +16,41 @@ import {
 } from "@/features/student/student-ui";
 import { ApiError } from "@/lib/api-response";
 
-/**
- * /s/courses/:id 课程目录页（T2A.5；T2A.6 单元项接入作答）：
- * 分节标题（仅文字）、讲义项（进入阅读页，带 courseId 上下文）、单元项
- * （进入单元落地页——开始/继续/再做一次与历次记录，D10）。
- * 单元项状态（D10）：未做 / 进行中 / 已完成（最近做对 X / N 题 · 共 n 次）/ 有待批。
- * 越权（D22）：非成员/课程已归档 → 403 COURSE_ACCESS_DENIED，展示中文引导
- * （可能已被移出）；课程不存在 → 404（服务端不暴露存在性，前端统一「打不开了」）。
- * 资料区（模块 6 第一步）：目录加载成功后再挂，老师设为学生可见的 PDF / Word 可下载。
- */
-
-/** 单元项状态徽章（attempt 摘要 → 展示文案；优先级：待批 > 进行中 > 已完成 > 未做） */
 function UnitStatusBadge({ item }: { item: StudentCourseItem }) {
   const attempt = item.attempt;
   if (attempt === null || attempt.count === 0) {
     return (
-      <span className="max-w-full w-fit rounded-full bg-muted px-2.5 py-1 text-xs font-medium text-muted-foreground">
+      <span className="w-fit max-w-full rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2 py-0.5 text-xs font-medium text-muted-foreground">
         未做
       </span>
     );
   }
   if (attempt.pendingCount > 0) {
     return (
-      <span className="max-w-full w-fit rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+      <span className="w-fit max-w-full rounded-md bg-[var(--status-warning-bg)] px-2 py-0.5 text-xs font-medium text-[var(--status-warning-fg)]">
         有待批
       </span>
     );
   }
   if (attempt.hasDraft) {
     return (
-      <span className="flex max-w-full w-fit items-center gap-1 rounded-full bg-primary/10 px-2.5 py-1 text-xs font-medium text-foreground">
+      <span className="inline-flex w-fit max-w-full items-center gap-1 rounded-md bg-[var(--status-info-bg)] px-2 py-0.5 text-xs font-medium text-[var(--status-info-fg)]">
         <LoaderCircle aria-hidden className="size-3.5" />
         进行中
       </span>
     );
   }
   return (
-    <span className="flex max-w-full w-fit items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+    <span className="inline-flex w-fit max-w-full items-center gap-1 rounded-md bg-[var(--status-success-bg)] px-2 py-0.5 text-xs font-medium text-[var(--status-success-fg)]">
       <CircleCheck aria-hidden className="size-3.5" />
       已完成（最近 {formatResultCounts(attempt.latestResultCounts)} · 共{" "}
       {attempt.count} 次）
     </span>
   );
 }
+
 export default function StudentCourseDetailPage() {
   const routes = usePortalRoutes();
-
   const { id = "" } = useParams<{ id: string }>();
   const courseQuery = useStudentCourse(id);
 
@@ -76,25 +59,29 @@ export default function StudentCourseDetailPage() {
     courseQuery.error.code === "COURSE_ACCESS_DENIED";
 
   return (
-    <PageShellContainer as="section" width="standard" aria-label="课程目录" className="flex flex-col gap-4">
-      <header className="flex items-center gap-2">
+    <PageShellContainer
+      as="section"
+      width="standard"
+      aria-label="课程目录"
+      className="flex flex-col gap-5 pb-6"
+    >
+      <header className="flex items-start gap-3 border-b border-[var(--border-hairline)] pb-4">
         <Link
           to={routes.learning("courses")}
           aria-label="返回我的课程"
-          className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+          className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-card text-muted-foreground outline-none transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <ArrowLeft aria-hidden className="size-5" />
+          <ArrowLeft aria-hidden className="size-4" />
         </Link>
         <div className="min-w-0">
-          <h1 className="flex items-center gap-2 break-words text-lg font-semibold">
-            <School aria-hidden className="size-5 shrink-0 text-primary" />
+          <h1 className="break-words text-lg font-semibold tracking-[-0.015em] text-foreground sm:text-xl">
             {courseQuery.data?.name ?? "课程"}
           </h1>
-          {courseQuery.data?.description && (
-            <p className="break-words text-xs text-muted-foreground">
+          {courseQuery.data?.description ? (
+            <p className="mt-1 break-words text-xs leading-relaxed text-muted-foreground sm:text-sm">
               {courseQuery.data.description}
             </p>
-          )}
+          ) : null}
         </div>
       </header>
 
@@ -125,6 +112,7 @@ export default function StudentCourseDetailPage() {
       {courseQuery.data && (
         <StudentCourseAttachments courseId={courseQuery.data.id} />
       )}
+
       {courseQuery.data &&
         (courseQuery.data.items.length === 0 ? (
           <StudentEmptyState
