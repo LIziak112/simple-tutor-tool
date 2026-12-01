@@ -9,6 +9,7 @@ import {
 import { CalendarRange, ChevronDown, RotateCcw, X } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -16,39 +17,22 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Input } from "@/components/ui/input";
 import { localInputToUtcIso } from "@/lib/time";
 
-/**
- * /s/records 我的记录筛选条的 URL 状态与 UI（T3.5，D10）：
- * - 筛选条件全部同步进 URL query（sourceType/courseId/assignmentId/status/
- *   from/to/offset），刷新、返回、从结果视图回列表都不丢；
- * - from/to 在 URL 里存 datetime-local 本地串（用户输入原样可回显），发请求前
- *   才经 localInputToUtcIso 转 UTC ISO（契约要求带 Z）；
- * - 课程/作业下拉选项由页面从学生现有接口（我的课程 / 我的作业）传入；
- *   选项加载失败不阻塞列表（只显示「全部」占位）；
- * - 任一筛选变化由页面统一重置 offset（本组件只回调补丁，不直接改 URL）。
- */
-
-/** 来源类型筛选（all = 不筛） */
 export type RecordsSourceFilter = "all" | AttemptSource;
-/** 状态筛选（all = 不筛） */
 export type RecordsStatusFilter = "all" | AttemptStatus;
 
-/** 我的记录页 URL 状态（筛选 + 分页偏移；单一事实来源是 URL query） */
 export interface StudentRecordsUrlState {
   sourceType: RecordsSourceFilter;
   courseId: string | null;
   assignmentId: string | null;
   status: RecordsStatusFilter;
-  /** datetime-local 本地串；空串 = 未选 */
   from: string;
   to: string;
   sort: StudentRecordsSort;
   offset: number;
 }
 
-/** 默认状态（无筛选、第一页） */
 export const DEFAULT_STUDENT_RECORDS_URL_STATE: StudentRecordsUrlState = {
   sourceType: "all",
   courseId: null,
@@ -68,7 +52,6 @@ function pickEnum<T extends string>(
   return allowed.includes(raw as T) ? (raw as T) : fallback;
 }
 
-/** URLSearchParams → 页面状态（非法/未知值一律回默认；offset 非法回 0） */
 export function parseStudentRecordsUrl(
   search: URLSearchParams,
 ): StudentRecordsUrlState {
@@ -120,7 +103,6 @@ export function parseStudentRecordsUrl(
   return state;
 }
 
-/** 页面状态 → URLSearchParams（只写非默认项，保持地址干净） */
 export function studentRecordsUrlQuery(
   state: StudentRecordsUrlState,
 ): URLSearchParams {
@@ -138,7 +120,6 @@ export function studentRecordsUrlQuery(
   return params;
 }
 
-/** 状态里是否任一筛选生效（offset 不算「筛选」） */
 export function hasActiveRecordsFilters(
   state: StudentRecordsUrlState,
 ): boolean {
@@ -152,7 +133,6 @@ export function hasActiveRecordsFilters(
   );
 }
 
-/** 状态 → 列表接口查询参数（from/to 本地串转 UTC ISO；offset 越界由后端兜底） */
 export function studentRecordsApiParams(
   state: StudentRecordsUrlState,
   limit: number,
@@ -172,10 +152,6 @@ export function studentRecordsApiParams(
   };
 }
 
-/**
- * 筛选条（课程/作业下拉选项由页面传入）。patch 回调由页面合并进 URL 状态
- * 并重置 offset。
- */
 export function StudentRecordsFilters({
   state,
   courses,
@@ -184,9 +160,7 @@ export function StudentRecordsFilters({
   onReset,
 }: {
   state: StudentRecordsUrlState;
-  /** 课程下拉选项（我的课程；加载失败时页面传空数组） */
   courses: { id: string; name: string }[];
-  /** 作业下拉选项（我的作业；加载失败时页面传空数组） */
   assignments: { id: string; title: string }[];
   onPatch: (patch: Partial<StudentRecordsUrlState>) => void;
   onReset: () => void;
@@ -195,7 +169,7 @@ export function StudentRecordsFilters({
     () => state.from !== "" || state.to !== "",
   );
   return (
-    <div className="flex min-w-0 flex-col gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-3.5 shadow-[var(--card-shadow)]">
+    <div className="flex min-w-0 flex-col gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/45 p-3.5">
       <div className="flex flex-wrap items-end gap-3">
         <div className="flex min-w-0 flex-col gap-1.5">
           <label
@@ -210,7 +184,11 @@ export function StudentRecordsFilters({
               onPatch({ sort: studentRecordsSortSchema.parse(val) })
             }
           >
-            <SelectTrigger id="records-sort" aria-label="排序" className="min-w-34">
+            <SelectTrigger
+              id="records-sort"
+              aria-label="排序"
+              className="min-w-34 bg-card"
+            >
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -237,7 +215,7 @@ export function StudentRecordsFilters({
             <SelectTrigger
               id="records-source-filter"
               aria-label="来源类型"
-              className="min-w-34"
+              className="min-w-34 bg-card"
             >
               <SelectValue />
             </SelectTrigger>
@@ -267,7 +245,7 @@ export function StudentRecordsFilters({
             <SelectTrigger
               id="records-status-filter"
               aria-label="状态"
-              className="min-w-32"
+              className="min-w-32 bg-card"
             >
               <SelectValue />
             </SelectTrigger>
@@ -281,26 +259,27 @@ export function StudentRecordsFilters({
         </div>
 
         <Button
-          variant="ghost"
-          className="min-h-11 text-muted-foreground"
+          variant="outline"
+          className="min-h-10 bg-card text-xs text-muted-foreground hover:text-foreground"
           aria-expanded={timeOpen}
           aria-controls="records-time-filters"
           onClick={() => setTimeOpen((open) => !open)}
         >
-          <CalendarRange aria-hidden />
+          <CalendarRange aria-hidden className="size-3.5" />
           更多筛选
           <ChevronDown
             aria-hidden
             className={
               timeOpen
-                ? "rotate-180 transition-transform"
-                : "transition-transform"
+                ? "size-3.5 rotate-180 transition-transform"
+                : "size-3.5 transition-transform"
             }
           />
         </Button>
+
         {hasActiveRecordsFilters(state) ? (
-          <Button variant="outline" className="min-h-11" onClick={onReset}>
-            <RotateCcw aria-hidden />
+          <Button variant="ghost" className="min-h-10 text-xs" onClick={onReset}>
+            <RotateCcw aria-hidden className="size-3.5" />
             清除筛选
           </Button>
         ) : null}
@@ -313,21 +292,23 @@ export function StudentRecordsFilters({
         >
           {state.courseId ? (
             <Button
-              variant="ghost"
-              className="min-h-11 h-auto max-w-full whitespace-normal text-left"
+              variant="outline"
+              size="sm"
+              className="min-h-8 h-auto max-w-full whitespace-normal bg-card text-left text-xs"
               aria-label="清除课程筛选"
               onClick={() => onPatch({ courseId: null })}
             >
               课程：
               {courses.find((course) => course.id === state.courseId)?.name ??
                 "所选课程"}
-              <X aria-hidden className="size-4 shrink-0" />
+              <X aria-hidden className="size-3.5 shrink-0" />
             </Button>
           ) : null}
           {state.assignmentId ? (
             <Button
-              variant="ghost"
-              className="min-h-11 h-auto max-w-full whitespace-normal text-left"
+              variant="outline"
+              size="sm"
+              className="min-h-8 h-auto max-w-full whitespace-normal bg-card text-left text-xs"
               aria-label="清除作业筛选"
               onClick={() => onPatch({ assignmentId: null })}
             >
@@ -335,29 +316,31 @@ export function StudentRecordsFilters({
               {assignments.find(
                 (assignment) => assignment.id === state.assignmentId,
               )?.title ?? "所选作业"}
-              <X aria-hidden className="size-4 shrink-0" />
+              <X aria-hidden className="size-3.5 shrink-0" />
             </Button>
           ) : null}
           {state.from ? (
             <Button
-              variant="ghost"
-              className="min-h-11"
+              variant="outline"
+              size="sm"
+              className="min-h-8 bg-card text-xs"
               aria-label="清除开始日期筛选"
               onClick={() => onPatch({ from: "" })}
             >
               从 {state.from.replace("T", " ")}
-              <X aria-hidden className="size-4" />
+              <X aria-hidden className="size-3.5" />
             </Button>
           ) : null}
           {state.to ? (
             <Button
-              variant="ghost"
-              className="min-h-11"
+              variant="outline"
+              size="sm"
+              className="min-h-8 bg-card text-xs"
               aria-label="清除结束日期筛选"
               onClick={() => onPatch({ to: "" })}
             >
               到 {state.to.replace("T", " ")}
-              <X aria-hidden className="size-4" />
+              <X aria-hidden className="size-3.5" />
             </Button>
           ) : null}
         </fieldset>
@@ -382,7 +365,7 @@ export function StudentRecordsFilters({
               <SelectTrigger
                 id="records-course-filter"
                 aria-label="课程"
-                className="min-w-40 max-w-full"
+                className="min-w-40 max-w-full bg-card"
               >
                 <SelectValue placeholder="全部课程" />
               </SelectTrigger>
@@ -410,7 +393,7 @@ export function StudentRecordsFilters({
               <SelectTrigger
                 id="records-assignment-filter"
                 aria-label="作业"
-                className="min-w-44 max-w-56"
+                className="min-w-44 max-w-56 bg-card"
               >
                 <SelectValue placeholder="全部作业" />
               </SelectTrigger>
@@ -434,7 +417,7 @@ export function StudentRecordsFilters({
             <Input
               id="records-from-filter"
               type="datetime-local"
-              className="min-h-11 w-auto"
+              className="min-h-10 w-auto bg-card"
               value={state.from}
               onChange={(e) => onPatch({ from: e.target.value })}
             />
@@ -450,7 +433,7 @@ export function StudentRecordsFilters({
             <Input
               id="records-to-filter"
               type="datetime-local"
-              className="min-h-11 w-auto"
+              className="min-h-10 w-auto bg-card"
               value={state.to}
               onChange={(e) => onPatch({ to: e.target.value })}
             />

@@ -4,6 +4,7 @@ import { NotebookPen } from "lucide-react";
 import { useSearchParams } from "react-router";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { SectionCard } from "@/components/patterns/SectionCard";
+import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { MemoComposer } from "@/features/memos/MemoComposer";
 import { MemoList } from "@/features/memos/MemoList";
@@ -30,16 +31,18 @@ export function StudentMemosPage() {
   }
 
   return (
-    <PageShellContainer width="reading" className="flex flex-col gap-6">
+    <PageShellContainer width="reading" className="flex flex-col gap-6 pb-6">
       <StudentPageHeader
         icon={<NotebookPen />}
         title="随笔"
-        description="想法、疑问、易错点随手记；任何设备、离线也行。默认仅本人和授权的 Agent 可见；你可以逐条分享给自己的教师。"
+        description="想法、疑问、易错点随手记；离线也可暂存本机，联网后自动同步。默认仅本人可见，可逐条分享给任课老师。"
       />
+
       <SectionCard aria-label="记一条">
         <MemoComposer />
       </SectionCard>
-      <section aria-label="随笔列表" className="flex flex-col gap-3">
+
+      <section aria-label="随笔列表" className="flex flex-col gap-3.5">
         <Tabs
           value={kind ?? "all"}
           onValueChange={(val) =>
@@ -55,11 +58,7 @@ export function StudentMemosPage() {
               全部
             </TabsTrigger>
             {memoKindSchema.options.map((option) => (
-              <TabsTrigger
-                key={option}
-                value={option}
-                className="flex-1"
-              >
+              <TabsTrigger key={option} value={option} className="flex-1">
                 {MEMO_KIND_LABEL[option]}
               </TabsTrigger>
             ))}
@@ -67,11 +66,13 @@ export function StudentMemosPage() {
         </Tabs>
 
         {tag !== undefined ? (
-          <p className="text-sm text-muted-foreground">
-            只看标签 #{tag}{" "}
-            <button
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/60 px-3 py-2 text-xs text-muted-foreground">
+            <span>只看标签 #{tag}</span>
+            <Button
               type="button"
-              className="text-primary underline-offset-2 hover:underline"
+              variant="ghost"
+              size="sm"
+              className="min-h-7 px-2 text-xs"
               onClick={() => {
                 const copy = new URLSearchParams(params);
                 copy.delete("tag");
@@ -79,37 +80,52 @@ export function StudentMemosPage() {
               }}
             >
               清除
-            </button>
-          </p>
+            </Button>
+          </div>
         ) : null}
+
         {parentMemoSeq !== undefined ? (
-          <p>
-            随笔 #{parentMemoSeq} 的关联条目{" "}
-            <button
-              type="button"
-              className="min-h-11 text-primary underline"
-              onClick={() => {
-                const copy = new URLSearchParams();
-                copy.set("seq", String(parentMemoSeq));
-                setParams(copy);
-              }}
-            >
-              查看原随笔
-            </button>{" "}
-            <button
-              type="button"
-              className="min-h-11"
-              onClick={() => setParams({})}
-            >
-              显示全部
-            </button>
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/60 px-3 py-2 text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">
+              随笔 #{parentMemoSeq} 的关联条目
+            </span>
+            <span className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-8 text-xs"
+                onClick={() => {
+                  const copy = new URLSearchParams();
+                  copy.set("seq", String(parentMemoSeq));
+                  setParams(copy);
+                }}
+              >
+                查看原随笔
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="min-h-8 text-xs"
+                onClick={() => setParams({})}
+              >
+                显示全部
+              </Button>
+            </span>
+          </div>
         ) : null}
+
         {seq !== undefined && parentMemoSeq === undefined ? (
-          <p>
-            只看随笔 #{seq}{" "}
-            <button
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/60 px-3 py-2 text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">
+              只看随笔 #{seq}
+            </span>
+            <Button
               type="button"
+              variant="ghost"
+              size="sm"
+              className="min-h-8 text-xs"
               onClick={() => {
                 const copy = new URLSearchParams(params);
                 copy.delete("seq");
@@ -117,9 +133,10 @@ export function StudentMemosPage() {
               }}
             >
               显示全部
-            </button>
-          </p>
+            </Button>
+          </div>
         ) : null}
+
         <MemoList
           filter={{
             ...(parentMemoSeq === undefined

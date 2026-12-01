@@ -4,9 +4,43 @@ import * as React from "react";
 
 type TabsVariant = "segmented" | "underline";
 
-const TabsVariantContext = React.createContext<TabsVariant>("segmented");
+type TabsValueContextType = {
+  value?: string | undefined;
+  onValueChange?: ((value: string) => void) | undefined;
+};
 
-const Tabs = TabsPrimitive.Root;
+const TabsVariantContext = React.createContext<TabsVariant>("segmented");
+const TabsValueContext = React.createContext<TabsValueContextType>({});
+
+function Tabs({
+  value,
+  defaultValue,
+  onValueChange,
+  ...props
+}: React.ComponentProps<typeof TabsPrimitive.Root>) {
+  const [internalValue, setInternalValue] = React.useState<string | undefined>(value ?? defaultValue);
+  const activeValue = value !== undefined ? value : internalValue;
+
+  const handleValueChange = React.useCallback(
+    (next: string) => {
+      if (value === undefined) {
+        setInternalValue(next);
+      }
+      onValueChange?.(next);
+    },
+    [value, onValueChange],
+  );
+
+  return (
+    <TabsValueContext value={{ value: activeValue, onValueChange: handleValueChange }}>
+      <TabsPrimitive.Root
+        {...(activeValue !== undefined ? { value: activeValue } : {})}
+        onValueChange={handleValueChange}
+        {...props}
+      />
+    </TabsValueContext>
+  );
+}
 
 function TabsList({
   className,
@@ -34,12 +68,24 @@ function TabsList({
 
 function TabsTrigger({
   className,
+  value,
+  disabled,
+  onClick,
   ...props
 }: React.ComponentProps<typeof TabsPrimitive.Trigger>) {
   const variant = React.useContext(TabsVariantContext);
+  const tabsCtx = React.useContext(TabsValueContext);
   return (
     <TabsPrimitive.Trigger
       data-slot="tabs-trigger"
+      value={value}
+      disabled={disabled}
+      onClick={(event) => {
+        onClick?.(event);
+        if (!event.defaultPrevented && !disabled && tabsCtx.value !== value) {
+          tabsCtx.onValueChange?.(value);
+        }
+      }}
       className={cn(
         "inline-flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap text-sm font-medium outline-none select-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/40 disabled:pointer-events-none disabled:opacity-50 [&_svg]:size-4 [&_svg]:shrink-0",
         variant === "segmented"

@@ -3,10 +3,14 @@ import {
   type InkProfile,
   type InkProfileConfig,
 } from "@tutor/contract";
+import { PenLine } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router";
+import { PageHeader } from "@/components/patterns/PageHeader";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
+import { SectionCard } from "@/components/patterns/SectionCard";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -35,8 +39,6 @@ import {
 import { ApiError } from "@/lib/api-response";
 import { resolveInkProfileAccount } from "@/portals/ink-profile-account";
 
-const control =
-  "min-h-11 rounded-md border border-input bg-background px-3 text-sm";
 const PRESETS = [
   { name: "标准硬笔", config: DEFAULT_INK_PROFILE_CONFIG },
   {
@@ -68,6 +70,9 @@ const PRESETS = [
   },
 ];
 
+/**
+ * 笔感试写与配置实验室（严守 PaperPresentation 祖先链零 transform / filter / backdrop-filter / contain 铁律）。
+ */
 export default function InkFeelPage({
   embedded = false,
 }: {
@@ -99,8 +104,10 @@ export default function InkFeelPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
+
   const same = (a: InkProfileAccount) =>
     accountRef.current?.id === a.id && accountRef.current.role === a.role;
+
   useEffect(() => {
     let active = true;
     async function load() {
@@ -138,6 +145,7 @@ export default function InkFeelPage({
       accountRef.current = null;
     };
   }, [pathname, fetchTeacherMe, fetchStudentMe, fetchInkProfiles, routes]);
+
   useEffect(() => {
     const before = (e: BeforeUnloadEvent) => {
       if (dirtyRef.current) {
@@ -163,11 +171,13 @@ export default function InkFeelPage({
       document.removeEventListener("click", navigation, true);
     };
   }, []);
+
   function edit(next: InkProfileConfig) {
     setConfig(next);
     setDirty(true);
     setStatus("");
   }
+
   function choose(id: string) {
     if (dirty && !window.confirm("调整尚未保存，放弃调整并切换？")) return;
     const p = profiles.find((item) => item.id === id);
@@ -178,6 +188,7 @@ export default function InkFeelPage({
     setError("");
     setStatus("");
   }
+
   async function refresh() {
     if (!account) return;
     try {
@@ -197,6 +208,7 @@ export default function InkFeelPage({
       if (same(account)) setError(e instanceof Error ? e.message : "读取失败");
     }
   }
+
   function apply(p: InkProfile | null = selected, saved = false) {
     try {
       if (p) selectInkProfile(p);
@@ -210,6 +222,7 @@ export default function InkFeelPage({
       );
     }
   }
+
   async function save(asNew: boolean) {
     if (!account) return;
     setBusy(true);
@@ -235,6 +248,7 @@ export default function InkFeelPage({
       setBusy(false);
     }
   }
+
   async function remove() {
     if (
       !account ||
@@ -260,14 +274,14 @@ export default function InkFeelPage({
       setBusy(false);
     }
   }
+
   return (
     <PageShellContainer
       as={embedded ? "section" : "main"}
       width="reading"
-      padded={!embedded}
-      className="mx-auto space-y-5"
+      className="mx-auto space-y-5 pb-8"
     >
-      <header>
+      <div className="space-y-2">
         {embedded && (
           <Link
             to={
@@ -275,27 +289,32 @@ export default function InkFeelPage({
                 ? routes.management("settings")
                 : routes.learning("settings")
             }
-            className="mb-3 inline-flex min-h-11 items-center rounded-md text-sm text-muted-foreground outline-none hover:text-primary focus-visible:ring-3 focus-visible:ring-ring/50"
+            className="inline-flex min-h-9 items-center rounded-md text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
           >
             ← 返回{account?.role === "teacher" ? "管理" : "学生"}设置
           </Link>
         )}
-        <h1 className="text-2xl font-semibold">手写手感</h1>
-        <p className="mt-2 text-sm text-muted-foreground">
-          边写边调整，找到舒服的手感，再保存成自己的配置。
-        </p>
-      </header>
-      <section
-        aria-label="我的配置"
-        className="space-y-3 rounded-xl border border-border p-4"
-      >
+        <PageHeader
+          compact={embedded}
+          icon={<PenLine className="size-4" />}
+          title="手写手感"
+          description="在护眼纸面上边写边调，找到跟手顺滑的笔迹参数并保存为个人档位。"
+        />
+      </div>
+
+      <SectionCard aria-label="我的配置" className="space-y-3">
         {loading ? (
-          <p role="status">正在读取配置…</p>
+          <p role="status" className="text-sm text-muted-foreground">
+            正在读取配置…
+          </p>
         ) : account ? (
           <>
-            <div className="flex flex-wrap gap-2">
-              <div className="flex min-w-52 flex-1 items-center gap-3 text-sm">
-                <label htmlFor="ink-feel-profile-select" className="shrink-0">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex min-w-52 flex-1 items-center gap-2.5 text-sm">
+                <label
+                  htmlFor="ink-feel-profile-select"
+                  className="shrink-0 text-xs font-medium text-muted-foreground"
+                >
                   我的配置
                 </label>
                 <Select
@@ -306,7 +325,7 @@ export default function InkFeelPage({
                   <SelectTrigger
                     id="ink-feel-profile-select"
                     aria-label="我的配置"
-                    className="min-h-11 min-w-0 flex-1"
+                    className="min-h-10 min-w-0 flex-1"
                   >
                     <SelectValue placeholder="默认手感／新配置" />
                   </SelectTrigger>
@@ -322,7 +341,7 @@ export default function InkFeelPage({
               </div>
               <Button
                 variant="outline"
-                className="h-11"
+                className="min-h-10"
                 disabled={busy}
                 onClick={() => void refresh()}
               >
@@ -331,6 +350,7 @@ export default function InkFeelPage({
               {selected && (
                 <Button
                   variant="outline"
+                  className="min-h-10"
                   disabled={busy}
                   onClick={() => choose(selected.id)}
                 >
@@ -339,34 +359,43 @@ export default function InkFeelPage({
               )}
             </div>
             <p className="text-xs text-muted-foreground">
-              本设备正在使用：{device.name}
-              。配置随账号同步，每台设备可以选择不同配置。
+              本设备正在使用：<span className="font-medium text-foreground">{device.name}</span>
+              。配置随账号同步，每台设备可独立选用不同手感档位。
             </p>
           </>
         ) : (
-          <p className="text-sm leading-6">
-            可以先试写。
-            <Link className="text-primary underline" to="/s/login">
+          <p className="text-sm leading-6 text-muted-foreground">
+            可以先在下方试写。
+            <Link
+              className="mx-1 font-medium text-foreground underline underline-offset-4"
+              to="/s/login"
+            >
               登录学生账号
             </Link>
             或
-            <Link className="text-primary underline" to="/t/login">
+            <Link
+              className="mx-1 font-medium text-foreground underline underline-offset-4"
+              to="/t/login"
+            >
               登录教师账号
             </Link>
-            后，即可保存配置并在其他设备使用。
+            后，即可保存配置并在其他设备同步使用。
           </p>
         )}
-      </section>
+      </SectionCard>
+
       <TrialPaper config={config} />
-      <section
-        aria-label="调整手感"
-        className="space-y-4 rounded-xl border border-border p-4"
-      >
-        <div className="flex flex-wrap gap-2">
+
+      <SectionCard aria-label="调整手感" className="space-y-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-muted-foreground">
+            推荐预设：
+          </span>
           {PRESETS.map((p) => (
             <Button
               key={p.name}
-              className="h-11"
+              size="sm"
+              className="min-h-9"
               variant="outline"
               onClick={() => edit({ ...p.config })}
             >
@@ -374,13 +403,17 @@ export default function InkFeelPage({
             </Button>
           ))}
         </div>
+
         <div className="grid gap-4 sm:grid-cols-2">
-          <label className="text-sm">
-            线条平滑 {config.smoothing.toFixed(2)}
+          <label className="space-y-1 text-xs font-medium text-muted-foreground">
+            <span className="flex items-center justify-between text-foreground">
+              <span>线条平滑</span>
+              <span className="tabular-nums">{config.smoothing.toFixed(2)}</span>
+            </span>
             <input
               aria-label="线条平滑"
               type="range"
-              className="block min-h-11 w-full accent-primary"
+              className="block min-h-9 w-full accent-primary"
               min="0"
               max={config.renderer === "atrament" ? 1.5 : 1}
               step="0.05"
@@ -389,12 +422,16 @@ export default function InkFeelPage({
                 edit({ ...config, smoothing: Number(e.target.value) })
               }
             />
-            <span className="text-xs text-muted-foreground">
+            <span className="block text-xs font-normal text-muted-foreground">
               较低更跟手，较高更圆润。
             </span>
           </label>
-          <div className="flex items-center gap-3 text-sm">
-            <label htmlFor="ink-feel-input-mode" className="shrink-0">
+
+          <div className="flex items-center gap-2.5 text-sm">
+            <label
+              htmlFor="ink-feel-input-mode"
+              className="shrink-0 text-xs font-medium text-muted-foreground"
+            >
               书写方式
             </label>
             <Select
@@ -409,7 +446,7 @@ export default function InkFeelPage({
               <SelectTrigger
                 id="ink-feel-input-mode"
                 aria-label="书写方式"
-                className="min-h-11 flex-1"
+                className="min-h-10 flex-1"
               >
                 <SelectValue />
               </SelectTrigger>
@@ -419,8 +456,12 @@ export default function InkFeelPage({
               </SelectContent>
             </Select>
           </div>
-          <div className="flex items-center gap-3 text-sm">
-            <label htmlFor="ink-feel-color" className="shrink-0">
+
+          <div className="flex items-center gap-2.5 text-sm">
+            <label
+              htmlFor="ink-feel-color"
+              className="shrink-0 text-xs font-medium text-muted-foreground"
+            >
               默认颜色
             </label>
             <Select
@@ -435,7 +476,7 @@ export default function InkFeelPage({
               <SelectTrigger
                 id="ink-feel-color"
                 aria-label="默认颜色"
-                className="min-h-11 flex-1"
+                className="min-h-10 flex-1"
               >
                 <SelectValue />
               </SelectTrigger>
@@ -446,8 +487,12 @@ export default function InkFeelPage({
               </SelectContent>
             </Select>
           </div>
-          <div className="flex items-center gap-3 text-sm">
-            <label htmlFor="ink-feel-size" className="shrink-0">
+
+          <div className="flex items-center gap-2.5 text-sm">
+            <label
+              htmlFor="ink-feel-size"
+              className="shrink-0 text-xs font-medium text-muted-foreground"
+            >
               默认粗细
             </label>
             <Select
@@ -462,7 +507,7 @@ export default function InkFeelPage({
               <SelectTrigger
                 id="ink-feel-size"
                 aria-label="默认粗细"
-                className="min-h-11 flex-1"
+                className="min-h-10 flex-1"
               >
                 <SelectValue />
               </SelectTrigger>
@@ -474,12 +519,13 @@ export default function InkFeelPage({
             </Select>
           </div>
         </div>
+
         {config.renderer === "freehand" && (
-          <details>
-            <summary className="cursor-pointer py-3 text-sm">
-              进一步调整笔感
+          <details className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/45 px-3.5 py-2">
+            <summary className="cursor-pointer py-2 text-xs font-semibold text-foreground">
+              进一步调整笔锋与压感参数
             </summary>
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3 pt-2 pb-1 sm:grid-cols-2">
               {(
                 [
                   { key: "thinning", label: "压感变化", min: 0, max: 1 },
@@ -487,11 +533,14 @@ export default function InkFeelPage({
                   { key: "sizeScale", label: "笔宽倍率", min: 0.5, max: 2 },
                 ] as const
               ).map((item) => (
-                <label className="text-sm" key={item.key}>
-                  {item.label} {config[item.key].toFixed(2)}
+                <label className="text-xs font-medium text-foreground" key={item.key}>
+                  <span className="flex justify-between">
+                    <span>{item.label}</span>
+                    <span className="tabular-nums">{config[item.key].toFixed(2)}</span>
+                  </span>
                   <input
                     aria-label={item.label}
-                    className="block min-h-11 w-full accent-primary"
+                    className="block min-h-9 w-full accent-primary"
                     type="range"
                     min={item.min}
                     max={item.max}
@@ -503,9 +552,10 @@ export default function InkFeelPage({
                   />
                 </label>
               ))}
-              <label className="flex min-h-11 items-center gap-2 text-sm">
+              <label className="flex min-h-10 items-center gap-2 text-xs text-foreground">
                 <input
                   type="checkbox"
+                  className="accent-primary"
                   checked={config.prediction}
                   onChange={(e) =>
                     edit({ ...config, prediction: e.target.checked })
@@ -513,9 +563,10 @@ export default function InkFeelPage({
                 />
                 增强跟手感
               </label>
-              <label className="flex min-h-11 items-center gap-2 text-sm">
+              <label className="flex min-h-10 items-center gap-2 text-xs text-foreground">
                 <input
                   type="checkbox"
+                  className="accent-primary"
                   checked={config.simulatePressure}
                   onChange={(e) =>
                     edit({ ...config, simulatePressure: e.target.checked })
@@ -526,10 +577,11 @@ export default function InkFeelPage({
             </div>
           </details>
         )}
-        <label className="flex flex-wrap items-center gap-3 text-sm">
-          配置名称
-          <input
-            className={`${control} min-w-0 flex-1`}
+
+        <label className="flex flex-wrap items-center gap-2.5 text-xs font-medium text-muted-foreground">
+          <span className="shrink-0">配置名称</span>
+          <Input
+            className="min-h-10 min-w-48 flex-1"
             maxLength={40}
             placeholder="例如：平板硬笔、手机手指"
             value={name}
@@ -539,9 +591,10 @@ export default function InkFeelPage({
             }}
           />
         </label>
+
         <div className="flex flex-wrap gap-2">
           <Button
-            className="h-11"
+            className="min-h-10"
             disabled={!account || busy || !name.trim()}
             onClick={() => void save(!selected)}
           >
@@ -549,7 +602,7 @@ export default function InkFeelPage({
           </Button>
           {selected && (
             <Button
-              className="h-11"
+              className="min-h-10"
               variant="outline"
               disabled={!account || busy || !name.trim()}
               onClick={() => void save(true)}
@@ -558,7 +611,7 @@ export default function InkFeelPage({
             </Button>
           )}
           <Button
-            className="h-11"
+            className="min-h-10"
             variant="outline"
             disabled={!account || busy || dirty}
             onClick={() => apply()}
@@ -567,7 +620,7 @@ export default function InkFeelPage({
           </Button>
           {selected && (
             <Button
-              className="h-11"
+              className="min-h-10"
               variant="ghost"
               disabled={busy}
               onClick={() => void remove()}
@@ -576,18 +629,23 @@ export default function InkFeelPage({
             </Button>
           )}
         </div>
+
         {dirty && (
           <p className="text-xs text-muted-foreground">
             调整尚未保存，实际作答继续使用已选配置。
           </p>
         )}
-        {status && <p role="status">{status}</p>}
+        {status && (
+          <p role="status" className="text-xs font-medium text-[var(--status-success-fg)]">
+            {status}
+          </p>
+        )}
         {error && (
-          <p role="alert" className="text-sm text-destructive">
+          <p role="alert" className="text-xs text-destructive">
             {error}
           </p>
         )}
-      </section>
+      </SectionCard>
     </PageShellContainer>
   );
 }
@@ -599,6 +657,7 @@ function TrialPaper({ config }: { config: InkProfileConfig }) {
   const [fullscreen, setFullscreen] = useState(false);
   const [history, setHistory] = useState({ undo: false, redo: false });
   const [tool, setTool] = useState<"pen" | "eraser">("pen");
+
   const update = useCallback(
     () =>
       setHistory({
@@ -607,6 +666,7 @@ function TrialPaper({ config }: { config: InkProfileConfig }) {
       }),
     [],
   );
+
   useEffect(() => {
     if (!host.current) return;
     const active =
@@ -631,8 +691,12 @@ function TrialPaper({ config }: { config: InkProfileConfig }) {
       surface.current = null;
     };
   }, [config, update]);
+
   return (
-    <section aria-label="试写">
+    <section
+      aria-label="试写"
+      className="rounded-xl border border-[var(--border-hairline)] bg-card p-4 shadow-[var(--card-shadow)]"
+    >
       <PaperPresentation
         fullscreen={fullscreen}
         label="全屏试写"
@@ -645,7 +709,8 @@ function TrialPaper({ config }: { config: InkProfileConfig }) {
         <div className="space-y-3">
           <div className="flex flex-wrap gap-2">
             <Button
-              className="h-11 min-w-11"
+              size="sm"
+              className="min-h-9 min-w-12"
               variant={tool === "pen" ? "default" : "outline"}
               onClick={() => {
                 surface.current?.setTool({
@@ -659,7 +724,8 @@ function TrialPaper({ config }: { config: InkProfileConfig }) {
               笔
             </Button>
             <Button
-              className="h-11"
+              size="sm"
+              className="min-h-9"
               variant={tool === "eraser" ? "default" : "outline"}
               onClick={() => {
                 surface.current?.setTool({ type: "eraser" });
@@ -669,7 +735,8 @@ function TrialPaper({ config }: { config: InkProfileConfig }) {
               整笔橡皮
             </Button>
             <Button
-              className="h-11"
+              size="sm"
+              className="min-h-9"
               variant="outline"
               disabled={!history.undo}
               onClick={() => surface.current?.undo()}
@@ -677,7 +744,8 @@ function TrialPaper({ config }: { config: InkProfileConfig }) {
               撤销
             </Button>
             <Button
-              className="h-11"
+              size="sm"
+              className="min-h-9"
               variant="outline"
               disabled={!history.redo}
               onClick={() => surface.current?.redo()}
@@ -685,7 +753,8 @@ function TrialPaper({ config }: { config: InkProfileConfig }) {
               重做
             </Button>
             <Button
-              className="h-11"
+              size="sm"
+              className="min-h-9"
               variant="outline"
               onClick={() => surface.current?.clear()}
             >
@@ -693,7 +762,8 @@ function TrialPaper({ config }: { config: InkProfileConfig }) {
             </Button>
             {!fullscreen && (
               <Button
-                className="h-11"
+                size="sm"
+                className="min-h-9 sm:ml-auto"
                 variant="outline"
                 onClick={() => {
                   surface.current?.finish?.();
@@ -707,10 +777,10 @@ function TrialPaper({ config }: { config: InkProfileConfig }) {
           <div
             data-testid="feel-paper"
             ref={host}
-            className="relative h-[400px] w-full overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--paper-surface,#ffffff)]"
+            className="relative h-[380px] w-full overflow-hidden rounded-xl border border-[var(--border-control)] bg-[var(--paper-surface,#F1EFE9)]"
           />
           <p className="text-xs leading-5 text-muted-foreground">
-            写几个字、数学符号和连笔，比较轻重与转折。试写笔迹不会作为作答提交。
+            写几个字、数学符号和连笔，比较轻重与转折。试写笔迹不会作为作答提交；深夜模式下纸面仍自动保持护眼浅底。
           </p>
         </div>
       </PaperPresentation>

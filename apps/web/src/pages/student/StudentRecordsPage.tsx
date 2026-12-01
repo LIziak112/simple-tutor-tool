@@ -1,6 +1,7 @@
 import { History, SearchX } from "lucide-react";
 import { useMemo } from "react";
 import { useSearchParams } from "react-router";
+import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import {
@@ -24,7 +25,6 @@ import {
   STUDENT_RECORDS_PAGE_SIZE,
   useStudentRecords,
 } from "@/features/student/student-records-queries";
-import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import {
   StudentEmptyState,
   StudentErrorPanel,
@@ -34,16 +34,6 @@ import {
 } from "@/features/student/student-ui";
 import { useRecordsReadingPosition } from "@/features/student/use-records-reading-position";
 
-/**
- * /s/records 我的记录（T3.5，D10）：本人全部作答的时间倒序索引——作业与
- * 课程练习混排，每条标来源徽章。筛选（来源类型/课程/作业/状态/时间范围）与
- * 分页 offset 全部同步在 URL query（刷新、返回、从结果视图回来都不丢）；
- * 进行中条目「继续作答」、已交/已批「查看结果」都进 /s/attempts/:attemptId
- * （AttemptSession 按 attempt.status 分支）。三态齐全，触控目标 ≥44px。
- * 2026-10 IA 调整：错题本升为一级导航（/s/wrong），页头入口已移除。
- */
-
-/** 空态（区分「还没有作答」与「当前筛选为空」） */
 function RecordsEmpty({ filtered }: { filtered: boolean }) {
   const routes = usePortalRoutes();
 
@@ -69,20 +59,17 @@ function RecordsEmpty({ filtered }: { filtered: boolean }) {
 
 export default function StudentRecordsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  // URL query 是筛选/分页的单一事实来源（刷新与返回不丢）
   const state = useMemo(
     () => parseStudentRecordsUrl(searchParams),
     [searchParams],
   );
 
-  // 课程/作业下拉选项（学生现有接口；失败不阻塞列表，只显示「全部」）
   const coursesQuery = useStudentCourses();
   const assignmentsQuery = useStudentAssignments();
   const recordsQuery = useStudentRecords(
     studentRecordsApiParams(state, STUDENT_RECORDS_PAGE_SIZE),
   );
 
-  /** 筛选变化：合并补丁并重置到第一页 */
   function applyPatch(patch: Partial<StudentRecordsUrlState>): void {
     void setSearchParams(
       studentRecordsUrlQuery({ ...state, ...patch, offset: 0 }),
@@ -115,7 +102,7 @@ export default function StudentRecordsPage() {
       as="section"
       width="standard"
       aria-labelledby="records-title"
-      className="flex flex-col gap-4"
+      className="flex flex-col gap-5 pb-6"
       onClickCapture={(event) => {
         if (!(event.target instanceof Element)) return;
         const link = event.target.closest<HTMLElement>("[data-record-attempt]");
@@ -127,7 +114,11 @@ export default function StudentRecordsPage() {
         icon={<History />}
         title="我的记录"
         titleId="records-title"
-        description={recordsQuery.data ? `共 ${total} 条记录` : undefined}
+        description={
+          recordsQuery.data
+            ? `按时间汇总全部作业、课程练习与错题重练记录（共 ${total} 条）。`
+            : "按时间汇总全部作业、课程练习与错题重练记录。"
+        }
       />
 
       <StudentRecordsFilters
@@ -138,7 +129,9 @@ export default function StudentRecordsPage() {
         onReset={resetFilters}
       />
 
-      {recordsQuery.isPending ? <StudentListSkeleton label="正在加载我的记录" /> : null}
+      {recordsQuery.isPending ? (
+        <StudentListSkeleton label="正在加载我的记录" />
+      ) : null}
 
       {recordsQuery.isError ? (
         <StudentErrorPanel
@@ -156,7 +149,7 @@ export default function StudentRecordsPage() {
         (recordsQuery.data.records.length === 0 ? (
           <RecordsEmpty filtered={hasActiveRecordsFilters(state)} />
         ) : (
-          <ol className="flex flex-col gap-2">
+          <ol className="flex flex-col gap-2.5">
             {recordsQuery.data.records.map((row) => (
               <RecordCard key={row.attemptId} row={row} sort={state.sort} />
             ))}
@@ -168,7 +161,7 @@ export default function StudentRecordsPage() {
         state.offset > 0 && (
           <Button
             variant="outline"
-            className="min-h-11 w-fit"
+            className="min-h-10 w-fit"
             onClick={() =>
               void setSearchParams(
                 studentRecordsUrlQuery({ ...state, offset: 0 }),
