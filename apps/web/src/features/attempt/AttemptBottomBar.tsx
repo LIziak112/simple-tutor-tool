@@ -9,8 +9,7 @@ import { type ReactNode, useId } from "react";
 import { Button } from "@/components/ui/button";
 import { useAttemptEditor } from "@/features/answering/AttemptEditorContext";
 
-const pressFeedback =
-  "duration-150 ease-out motion-safe:transition-transform motion-safe:enabled:active:scale-[0.96] motion-reduce:transition-opacity motion-reduce:enabled:active:opacity-75";
+const pressFeedback = "transition-colors";
 
 /** 作答与回看共用吸底区的尺寸及安全区。 */
 export function AttemptFooter({
@@ -23,15 +22,15 @@ export function AttemptFooter({
   return (
     <footer
       data-slot="attempt-bottom-bar"
-      className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-card/95 pb-[env(safe-area-inset-bottom)] backdrop-blur group-data-[keyboard-open=true]/workspace:hidden"
+      className="fixed inset-x-0 bottom-0 z-30 border-t border-[var(--border-hairline)] bg-card pb-[env(safe-area-inset-bottom)] shadow-[0_-1px_3px_rgba(0,0,0,0.03)] group-data-[keyboard-open=true]/workspace:hidden"
     >
-      <div className="mx-auto flex min-h-14 w-full max-w-[1120px] items-center justify-between gap-2 px-3 py-1.5 sm:px-6">
+      <div className="mx-auto flex min-h-14 w-full max-w-[1360px] items-center justify-between gap-2 px-3 py-1.5 sm:px-6">
         {children}
       </div>
       {notices != null && (
         <div
           role="status"
-          className="mx-auto flex max-w-[1120px] flex-col gap-1 px-3 pb-2 sm:px-6"
+          className="mx-auto flex max-w-[1360px] flex-col gap-1 px-3 pb-2 sm:px-6"
         >
           {notices}
         </div>
@@ -172,7 +171,7 @@ export function AttemptBottomBar({
   const notices = (
     <>
       {offline && (
-        <span className="flex items-center gap-1 text-xs text-amber-600">
+        <span className="flex items-center gap-1 text-xs text-[var(--status-warning-fg)]">
           <WifiOff aria-hidden className="size-4" />
           离线中，已作答内容保存在本机，恢复网络后可交卷
         </span>

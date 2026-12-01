@@ -1227,7 +1227,7 @@ function AnswerView({
                               // gap-4 的两个 16px 列隙叠在百分比轨道上会使网格
                               // 总宽超出容器 32px（行距仍由 gap-4 提供）
                               "flex min-w-0 flex-col gap-4 lg:grid xl:grid lg:gap-x-0 xl:gap-x-0 lg:grid-cols-[var(--split-mat-cols,minmax(0,1fr)_12px_minmax(0,1fr))] xl:grid-cols-[var(--split-mat-cols,minmax(0,1fr)_12px_minmax(0,1fr))]"
-                            : "flex flex-col gap-3"
+                            : "mx-auto flex w-full max-w-[880px] flex-col gap-3.5"
                         }
                       >
                         {/* flatMap 展平成单层题行数组：嵌套数组里元素的 key 会

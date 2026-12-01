@@ -186,18 +186,18 @@ export const MaterialSplitHandle = memo(function MaterialSplitHandle({
     >
       {/* 中间可见分割线 */}
       <div
-        className={`h-full w-[2px] rounded-full transition-colors motion-reduce:transition-none ${
+        className={`h-full w-[1.5px] rounded-full transition-colors motion-reduce:transition-none ${
           isDragging
             ? "bg-primary"
-            : "bg-border group-hover:bg-primary/60 group-focus-visible:bg-primary"
+            : "bg-[var(--border-hairline)] group-hover:bg-[var(--border-strong)] group-focus-visible:bg-primary"
         }`}
       />
-      {/* 拖拽 Handle 指示点胶囊 */}
+      {/* 拖拽 Handle 指示点胶囊（零 transform，纯色阶反馈） */}
       <div
-        className={`pointer-events-none absolute z-10 flex flex-col items-center justify-center gap-1 rounded-full border border-border bg-card px-0.5 py-2.5 shadow-xs transition-transform motion-reduce:transition-none ${
+        className={`pointer-events-none absolute z-10 flex flex-col items-center justify-center gap-1 rounded-full border px-0.5 py-2.5 transition-colors motion-reduce:transition-none ${
           isDragging
-            ? "scale-110 border-primary bg-primary text-primary-foreground shadow-sm"
-            : "text-muted-foreground group-hover:border-primary/50 group-hover:text-foreground"
+            ? "border-primary bg-primary text-primary-foreground shadow-xs"
+            : "border-[var(--border-control)] bg-card text-muted-foreground shadow-2xs group-hover:border-[var(--border-strong)] group-hover:text-foreground"
         }`}
       >
         <span className="size-1 rounded-full bg-current opacity-70" />

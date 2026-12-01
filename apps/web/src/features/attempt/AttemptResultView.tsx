@@ -303,7 +303,7 @@ export function AttemptResultView({
               summary: (
                 <section
                   aria-labelledby="result-summary"
-                  className="flex flex-col gap-4 border-b border-border py-5"
+                  className="flex flex-col gap-4 rounded-xl border border-[var(--border-hairline)] bg-card p-5 shadow-[var(--card-shadow)] sm:p-6"
                 >
                   <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
                     <h2
@@ -378,40 +378,35 @@ export function AttemptResultView({
                         aria-label="题目数量统计"
                         className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-5 [&>div]:flex [&>div]:min-w-0 [&>div]:flex-col [&>div]:gap-1.5 [&>div]:rounded-lg [&>div]:border [&>div]:px-3 [&>div]:py-3 [&_dt]:text-sm [&_dt]:font-medium [&_dd]:text-2xl [&_dd]:leading-tight [&_dd]:font-semibold [&_dd]:tabular-nums [&_dd>span]:ml-1 [&_dd>span]:text-xs [&_dd>span]:font-normal"
                       >
-                        <div className="border-border bg-muted/50">
+                        <div className="border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-foreground">
                           <dt>总题数</dt>
                           <dd>
                             {summary.total}
                             <span>题</span>
                           </dd>
                         </div>
-                        <div className="border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-300">
+                        <div className="border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success-fg)]">
                           <dt>答对</dt>
                           <dd>
                             {counts.correct}
                             <span>题</span>
                           </dd>
                         </div>
-                        <div className="border-red-200 bg-red-50 text-red-800 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300">
+                        <div className="border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]">
                           <dt>答错</dt>
                           <dd>
                             {counts.wrong}
                             <span>题</span>
                           </dd>
                         </div>
-                        <div className="border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300">
+                        <div className="border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]">
                           <dt>待判断</dt>
                           <dd>
-                            {/* QM-12 有效判定口径的未判断数（含待批与待自评），与徽章
-                      同出处；D9 pendingCount 另在「有 X 题待批」提示位消费 */}
                             {counts.pending}
                             <span>题</span>
                           </dd>
                         </div>
-                        {/* D1（T3.2a）：未作答客观题已判错计入「答错」；「未答」独立展示
-                  （此前挂在待批下的「含未答」不再准确——未答的待批题只剩手写/
-                  无标准答案，其余未答客观题在答错里） */}
-                        <div className="border-border bg-background">
+                        <div className="border-[var(--border-hairline)] bg-card text-muted-foreground">
                           <dt>未答</dt>
                           <dd>
                             {summary.unanswered}
@@ -590,7 +585,7 @@ export function AttemptResultView({
           {annotationSealWarning && (
             <p
               role="status"
-              className="flex items-center gap-1.5 rounded-xl border border-amber-300/60 bg-amber-50 px-3 py-2.5 text-sm text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
+              className="flex items-center gap-1.5 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-sm text-[var(--status-warning-fg)]"
             >
               <TriangleAlert aria-hidden className="size-4 shrink-0" />
               题干标注封存待重试（不影响本次交卷；稍后回看标注时系统会自动补封）

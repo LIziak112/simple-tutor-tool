@@ -364,7 +364,7 @@ function LessonBody({
                 key={blockKeys[blockIndex]}
                 data-lesson-md
                 aria-label="讲义段落"
-                className="rounded-2xl border border-border bg-card px-4 py-5 shadow-xs sm:px-6 lg:px-8"
+                className="rounded-xl border border-[var(--border-hairline)] bg-card px-5 py-6 shadow-[var(--card-shadow)] sm:px-7 lg:px-8"
               >
                 <LessonMarkdown source={block.md} className="lecture-body" />
               </section>
@@ -396,7 +396,7 @@ function LessonBody({
             // 题槽未冻结（重导新增的题）：本次练习按开卷内容进行，占位说明
             <p
               key={`slot-${block.questionId}`}
-              className="rounded-2xl border border-dashed border-border bg-card/60 px-4 py-3 text-xs text-muted-foreground"
+              className="rounded-xl border border-dashed border-[var(--border-control)] bg-[var(--surface-subtle)]/60 px-4 py-3 text-xs text-muted-foreground"
             >
               老师在讲练页里新增了题目；本次练习仍按开卷时的内容进行，完成后「再做一次」可以练到新题。
             </p>
@@ -407,7 +407,7 @@ function LessonBody({
         {orphans.length > 0 && (
           <section
             aria-labelledby="lesson-orphans"
-            className="flex flex-col gap-3 rounded-2xl border border-dashed border-border bg-card/60 p-4"
+            className="flex flex-col gap-3 rounded-xl border border-dashed border-[var(--border-control)] bg-[var(--surface-subtle)]/50 p-4"
           >
             <h2
               id="lesson-orphans"
@@ -855,11 +855,8 @@ function LessonCompletedView({
                   : ""}
                 讲练 · 第 {data.attempt.attemptNo} 次
               </span>
-              <span className="flex items-center gap-1">
-                <CheckCircle2
-                  aria-hidden
-                  className="size-3.5 text-emerald-600"
-                />
+              <span className="flex items-center gap-1 text-[var(--status-success-fg)]">
+                <CheckCircle2 aria-hidden className="size-3.5" />
                 已完成
               </span>
               {summary !== null && (

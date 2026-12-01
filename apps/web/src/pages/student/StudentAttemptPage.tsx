@@ -21,6 +21,7 @@ import {
   StudentListSkeleton,
   StudentRefreshWarning,
 } from "@/features/student/student-ui";
+import { useStudentWorkspace } from "@/features/student/student-workspace-layout";
 import { ApiError } from "@/lib/api-response";
 
 /**
@@ -31,6 +32,7 @@ import { ApiError } from "@/lib/api-response";
  * 不做无限重试；交卷后的返回目标按来源分派（课程练习回单元落地页）。
  */
 export default function StudentAttemptPage() {
+  useStudentWorkspace();
   const routes = usePortalRoutes();
 
   const { attemptId = "" } = useParams();

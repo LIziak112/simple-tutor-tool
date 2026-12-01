@@ -56,7 +56,7 @@ export function AttemptHeader({
       ref={toolbar.ref}
       data-reading-hidden={toolbar.hidden}
       data-slot="attempt-header"
-      className={`reading-toolbar sticky top-0 z-20 -mx-3 grid min-h-14 items-center gap-x-2 border-b border-border bg-background/95 px-3 py-1.5 backdrop-blur sm:-mx-6 sm:min-h-16 sm:px-6 sm:py-2 ${hasActions ? "grid-cols-[44px_minmax(0,1fr)_44px_44px] sm:grid-cols-[44px_minmax(0,1fr)_auto_44px]" : "grid-cols-[44px_minmax(0,1fr)_44px]"}`}
+      className={`reading-toolbar sticky top-0 z-20 -mx-3 grid min-h-13 items-center gap-x-2 border-b border-[var(--border-hairline)] bg-card px-3 py-1.5 shadow-[0_1px_2px_rgba(0,0,0,0.025)] sm:-mx-6 sm:min-h-14 sm:px-6 ${hasActions ? "grid-cols-[44px_minmax(0,1fr)_44px_44px] sm:grid-cols-[44px_minmax(0,1fr)_auto_44px]" : "grid-cols-[44px_minmax(0,1fr)_44px]"}`}
     >
       <div className="contents">
         <Button
@@ -69,7 +69,7 @@ export function AttemptHeader({
         >
           <ArrowLeft aria-hidden className="size-5" />
         </Button>
-        <h1 className="col-start-2 row-start-1 truncate min-w-0 text-base leading-[1.45] font-semibold sm:line-clamp-2 sm:whitespace-normal sm:text-lg sm:break-words">
+        <h1 className="col-start-2 row-start-1 truncate min-w-0 text-sm leading-[1.45] font-semibold text-foreground sm:line-clamp-2 sm:whitespace-normal sm:text-base sm:break-words">
           {title}
         </h1>
         {hasActions && (

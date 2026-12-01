@@ -543,7 +543,7 @@ export function HandwrittenControls({
         {masterDoc !== undefined &&
           masterDoc !== null &&
           !isInkDocEmpty(masterDoc) && (
-            <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/30 p-3">
+            <div className="flex flex-col gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/50 p-3.5">
               <p className="text-sm text-muted-foreground">
                 老师未开启手写辅助，本题已有笔迹仅供查看。
               </p>
@@ -551,7 +551,7 @@ export function HandwrittenControls({
                 src={studentInkPngUrl(attemptId, questionId)}
                 alt="本题已有笔迹"
                 loading="lazy"
-                className="w-full rounded-md border border-border bg-[var(--paper-surface,#ffffff)]"
+                className="w-full rounded-lg border border-[var(--border-control)] bg-[var(--paper-surface,#F1EFE9)]"
                 onError={(event) => {
                   event.currentTarget.style.display = "none";
                 }}
@@ -639,7 +639,7 @@ export function HandwrittenControls({
             {masterDoc === undefined && (
               <p
                 aria-live="polite"
-                className="flex min-h-24 items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/30 text-sm text-muted-foreground"
+                className="flex min-h-24 items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--border-control)] bg-[var(--surface-subtle)]/50 text-sm text-muted-foreground"
               >
                 <LoaderCircle aria-hidden className="size-4 animate-spin" />
                 正在载入笔迹…
@@ -689,7 +689,7 @@ export function HandwrittenControls({
                 )}
                 <div
                   hidden={fullscreen}
-                  className="flex flex-col gap-3 rounded-lg border border-border bg-muted/30 p-3"
+                  className="flex flex-col gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/50 p-3.5"
                 >
                   <p className="flex items-center gap-2 text-sm text-muted-foreground">
                     <PenLine aria-hidden className="size-4" />
@@ -704,7 +704,7 @@ export function HandwrittenControls({
                     src={studentInkPngUrl(attemptId, questionId)}
                     alt="本题笔迹预览"
                     loading="lazy"
-                    className="w-full rounded-md border border-border bg-[var(--paper-surface,#ffffff)]"
+                    className="w-full rounded-lg border border-[var(--border-control)] bg-[var(--paper-surface,#F1EFE9)]"
                     onError={(event) => {
                       event.currentTarget.style.display = "none";
                     }}

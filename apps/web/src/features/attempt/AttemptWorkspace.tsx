@@ -123,7 +123,7 @@ export function AttemptWorkspace({
     <div
       ref={root}
       data-slot="attempt-workspace"
-      className="group/workspace flex min-w-0 flex-col gap-4 pb-[calc(var(--attempt-footer-height,64px)+24px)]"
+      className="group/workspace flex min-w-0 flex-col gap-5 pb-[calc(var(--attempt-footer-height,64px)+28px)]"
     >
       <QuestionProcessContext.Provider value={process}>
         <LearningHostContext value={learningLease}>

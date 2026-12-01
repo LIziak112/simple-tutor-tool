@@ -84,7 +84,7 @@ export function ResultWorkspace({
     <AttemptWorkspace learningLease={learningLease}>
       <header
         data-slot="attempt-header"
-        className="@container/result-header sticky top-0 z-30 -mx-3 flex items-start gap-2 border-b border-border bg-background px-3 py-3 sm:-mx-6 sm:px-6"
+        className="@container/result-header sticky top-0 z-30 -mx-3 flex items-center gap-2.5 border-b border-[var(--border-hairline)] bg-card px-3 py-2 shadow-[0_1px_2px_rgba(0,0,0,0.025)] sm:-mx-6 sm:px-6"
       >
         <Button
           variant="ghost"
@@ -96,10 +96,10 @@ export function ResultWorkspace({
           <ArrowLeft aria-hidden className="size-5 rtl:rotate-180" />
         </Button>
         <div className="min-w-0 flex-1">
-          <h1 className="break-words text-xl leading-snug font-semibold [overflow-wrap:anywhere]">
+          <h1 className="break-words text-base leading-snug font-semibold text-foreground sm:text-lg [overflow-wrap:anywhere]">
             {title}
           </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
+          <p className="mt-0.5 text-xs text-muted-foreground">
             {!released
               ? "已交卷 · 待公布"
               : status === "graded"

@@ -54,7 +54,7 @@ export function LessonHeaderBar({
         data-slot="lesson-header"
         data-reading-hidden={toolbar.hidden}
         aria-label="讲练页工具栏"
-        className="reading-toolbar sticky top-0 z-20 -mx-3 flex min-h-14 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border bg-background px-3 py-1.5 sm:-mx-6 sm:min-h-16 sm:px-6 sm:py-2"
+        className="reading-toolbar sticky top-0 z-20 -mx-3 flex min-h-13 flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-[var(--border-hairline)] bg-card px-3 py-1.5 shadow-[0_1px_2px_rgba(0,0,0,0.025)] sm:-mx-6 sm:min-h-14 sm:px-6"
       >
         <Link
           to={backTo}
@@ -65,7 +65,7 @@ export function LessonHeaderBar({
         </Link>
         <div className="min-w-0 flex-1">
           <p className="flex items-center gap-2 text-sm leading-relaxed font-semibold break-words sm:text-base">
-            <Sparkles aria-hidden className="size-4 shrink-0 text-primary" />
+            <Sparkles aria-hidden className="size-4 shrink-0 text-muted-foreground" />
             <span className="min-w-0 truncate sm:whitespace-normal sm:break-words">
               {title}
             </span>

@@ -315,20 +315,20 @@ function UnitLandingView({
           <p className="text-xs text-muted-foreground">
             课程：{landing.courseName}
           </p>
-          <h1 className="flex items-center gap-2 truncate text-xl font-semibold">
+          <h1 className="flex items-center gap-2 truncate text-xl font-semibold text-foreground">
             <span
               aria-hidden
-              className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300"
+              className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-muted-foreground"
             >
-              <Dumbbell className="size-5" />
+              <Dumbbell className="size-4" />
             </span>
-            {landing.title}
+            <span className="truncate">{landing.title}</span>
           </h1>
         </div>
       </header>
 
       {/* 单元信息卡：题数/题型分布/作答表现 + 做题方式选择 + 入口按钮 */}
-      <div className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs">
+      <div className="flex flex-col gap-4 rounded-xl border border-[var(--border-hairline)] bg-card p-5 shadow-[var(--card-shadow)] sm:p-6">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
           <span>
             共 <b className="text-primary">{landing.questionCount}</b> 题
@@ -363,7 +363,7 @@ function UnitLandingView({
             <span>已做 {summary.count} 次</span>
 
             {summary.pendingCount > 0 && (
-              <span className="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+              <span className="rounded-md border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-2 py-0.5 font-medium text-[var(--status-warning-fg)]">
                 有 {summary.pendingCount} 题待批
               </span>
             )}
@@ -372,7 +372,7 @@ function UnitLandingView({
 
         {/* 开始前做题方式选择（M5-D3）：推荐只做标注，授权结论仍由服务端
             建卷 resolver 裁决；触控目标 ≥44px */}
-        <div className="flex min-w-0 flex-col gap-2 rounded-xl bg-muted/40 p-3">
+        <div className="flex min-w-0 flex-col gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/55 p-3.5">
           <p className="text-xs text-muted-foreground">
             做题方式
             {recommendationText !== null && (
@@ -386,8 +386,8 @@ function UnitLandingView({
                 key={value}
                 className={`flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border px-3 outline-none has-focus-visible:ring-3 has-focus-visible:ring-ring/50 ${
                   selected.layout === value
-                    ? "border-primary bg-primary/5"
-                    : "border-border hover:bg-muted/40"
+                    ? "border-primary bg-[var(--surface-selected)]"
+                    : "border-[var(--border-hairline)] bg-card hover:bg-[var(--surface-hover)]"
                 }`}
               >
                 <input
@@ -412,8 +412,8 @@ function UnitLandingView({
                 key={value}
                 className={`flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border px-3 outline-none has-focus-visible:ring-3 has-focus-visible:ring-ring/50 ${
                   selected.feedback === value
-                    ? "border-primary bg-primary/5"
-                    : "border-border hover:bg-muted/40"
+                    ? "border-primary bg-[var(--surface-selected)]"
+                    : "border-[var(--border-hairline)] bg-card hover:bg-[var(--surface-hover)]"
                 }`}
               >
                 <input

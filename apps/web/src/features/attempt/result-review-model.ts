@@ -3,8 +3,8 @@ import { type AttemptResultQuestion, studentReviewFact } from "@tutor/contract";
 export type ReviewScope = "all" | "wrong" | "unanswered" | "pending";
 export const REVIEW_SCOPE_LABELS: Record<ReviewScope, string> = {
   all: "全部",
-  wrong: "判错",
-  unanswered: "未作答",
+  wrong: "错题",
+  unanswered: "未答",
   // QM-12：有效判定口径（教师判 > 自评 > 自动）下「待判断」同时涵盖待教师
   // 批改与待自评（逐题徽章区分两态），不再用「待批」一概而论
   pending: "待判断",

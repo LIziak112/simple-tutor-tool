@@ -1,4 +1,4 @@
-import { ArrowLeft, Dumbbell } from "lucide-react";
+import { ArrowLeft, ArrowRight, Dumbbell } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate, useParams, useSearchParams } from "react-router";
 import {
@@ -252,7 +252,7 @@ export default function StudentLectureViewPage() {
         ref={toolbarRef}
         data-reading-hidden={toolbar.hidden}
         aria-label="讲义阅读工具栏"
-        className="reading-toolbar sticky top-0 z-20 -mx-3 flex min-h-14 items-center gap-2 border-b border-border bg-background px-3 py-1.5 sm:-mx-6 sm:min-h-16 sm:px-6 sm:py-2"
+        className="reading-toolbar sticky top-0 z-20 -mx-3 flex min-h-13 items-center gap-2.5 border-b border-[var(--border-hairline)] bg-card px-3 py-1.5 shadow-[0_1px_2px_rgba(0,0,0,0.025)] sm:-mx-6 sm:min-h-14 sm:px-6"
       >
         <Link
           to={
@@ -336,8 +336,8 @@ export default function StudentLectureViewPage() {
               〔host=lecture〕，T4.0b；旧 lecture_expand 不再产生）。
               T7.7：steps 揭晓遵循教师启用集（关闭时完整展开），Provider 包裹
               使 RichMarkdown 内全部指令组件可读 */}
-            <div className="min-w-0 flex-1 rounded-2xl border border-border bg-card px-4 py-5 shadow-xs sm:px-6 lg:px-8">
-              <p className="mb-4 flex flex-wrap gap-x-3 gap-y-1 text-xs leading-relaxed text-muted-foreground">
+            <div className="min-w-0 flex-1 rounded-xl border border-[var(--border-hairline)] bg-card px-5 py-6 shadow-[var(--card-shadow)] sm:px-7 lg:px-9">
+              <p className="mb-5 flex flex-wrap gap-x-3 gap-y-1 border-b border-[var(--border-hairline)] pb-3.5 text-xs leading-relaxed text-muted-foreground">
                 <span>课程：{lectureQuery.data.courseName}</span>
                 <span>
                   更新于{" "}
@@ -363,13 +363,13 @@ export default function StudentLectureViewPage() {
           {lectureQuery.data.companionUnits.length > 0 && (
             <section
               aria-labelledby="lecture-companions"
-              className="rounded-2xl border border-border bg-card p-4 shadow-xs"
+              className="rounded-xl border border-[var(--border-hairline)] bg-card p-5 shadow-[var(--card-shadow)]"
             >
               <h2
                 id="lecture-companions"
-                className="flex items-center gap-2 text-base font-semibold"
+                className="flex items-center gap-2 text-sm font-semibold text-foreground"
               >
-                <Dumbbell aria-hidden className="size-5 text-primary" />
+                <Dumbbell aria-hidden className="size-4 text-muted-foreground" />
                 本课配套练习
               </h2>
               <ul className="mt-3 flex flex-col gap-2">
@@ -380,20 +380,23 @@ export default function StudentLectureViewPage() {
                         `courses/${lectureQuery.data.courseId}/units/${unit.id}`,
                       )}
                       aria-label={`配套练习 ${unit.title}（${unit.questionCount} 题）`}
-                      className="flex min-h-14 items-center gap-3 rounded-xl border border-border bg-card px-4 py-2 outline-none transition-colors hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50"
+                      className="flex min-h-13 items-center gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/40 px-4 py-2.5 outline-none transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] focus-visible:ring-2 focus-visible:ring-ring"
                     >
-                      <Dumbbell
+                      <span
                         aria-hidden
-                        className="size-5 shrink-0 text-primary"
-                      />
-                      <span className="min-w-0 flex-1 truncate text-sm font-medium">
+                        className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-card text-muted-foreground"
+                      >
+                        <Dumbbell className="size-4" />
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
                         {unit.title}
                       </span>
-                      <span className="shrink-0 text-xs text-muted-foreground">
+                      <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                         {unit.questionCount} 题
                       </span>
-                      <span className="shrink-0 rounded-full bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
-                        去练习
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-xs font-medium text-foreground">
+                        <span>去练习</span>
+                        <ArrowRight aria-hidden className="size-3.5 text-muted-foreground" />
                       </span>
                     </Link>
                   </li>
