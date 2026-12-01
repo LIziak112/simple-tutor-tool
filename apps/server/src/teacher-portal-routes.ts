@@ -22,10 +22,13 @@ import { ensureOuterSchema } from './outer-routes.js';
 import { ensureAssignmentSchema } from './assignment-schema.js';
 import {
   aiPromptSettingsPutRequestSchema,
+  capabilityProfileSchema,
   inkProfileUpdateSchema,
   inkProfileWriteSchema,
   sharedMemoSchema,
+  teacherPracticeFeedbackSettingsSchema,
 } from '@tutor/contract';
+import { parseDocument } from '@tutor/md-dsl';
 import {
   buildAiPromptSettings,
   buildAnalyticsOverview,
@@ -402,9 +405,10 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const db = getDb();
     ensureStageCSchema(db);
     const deleted = c.req.query('deleted') === 'true';
+    const folderFilter = c.req.query('folderId');
     const rows = db
       .prepare(
-        `SELECT id, folder_id, spec_id, spec_version, title, topic, question_count, deleted_at, updated_at
+        `SELECT id, folder_id, spec_id, spec_version, title, topic, question_count, markdown, deleted_at, updated_at
          FROM host_library_units WHERE namespace_id = ? AND ${deleted ? 'deleted_at IS NOT NULL' : 'deleted_at IS NULL'}
          ORDER BY updated_at DESC`
       )
@@ -416,30 +420,66 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       title: string;
       topic: string;
       question_count: number;
+      markdown: string;
       deleted_at: string | null;
       updated_at: string;
     }>;
+    const filteredRows =
+      folderFilter === 'none'
+        ? rows.filter((r) => r.folder_id === null)
+        : folderFilter
+          ? rows.filter((r) => r.folder_id === folderFilter)
+          : rows;
     return c.json({
       ok: true,
       data: {
-        units: rows.map((r) => ({
-          id: r.id,
-          specId: r.spec_id,
-          specVersion: r.spec_version,
-          title: r.title,
-          topic: r.topic || null,
-          folderId: r.folder_id,
-          lectureId: null,
-          lectureTitle: null,
-          questionCount: r.question_count,
-          typeDistribution: r.question_count > 0 ? { response: r.question_count } : {},
-          knowledge: [],
-          courseCount: 0,
-          assignmentCount: 0,
-          questions: [],
-          updatedAt: r.updated_at,
-          deletedAt: r.deleted_at,
-        })),
+        units: filteredRows.map((r) => {
+          const parsedDoc = parseDocument(r.markdown || '', { unitId: r.id });
+          const qs = parsedDoc.units.flatMap((u) => u.questions).map((q) => ({
+            id: q.id,
+            type: q.type,
+            difficulty: q.difficulty,
+            knowledge: q.knowledge,
+            version: 1,
+          }));
+          const typeDist: Record<string, number> = {};
+          const knowSet = new Set<string>();
+          for (const q of qs) {
+            typeDist[q.type] = (typeDist[q.type] ?? 0) + 1;
+            for (const k of q.knowledge) knowSet.add(k);
+          }
+          const courseCount =
+            (
+              db
+                .prepare('SELECT COUNT(DISTINCT course_id) AS cnt FROM host_course_items WHERE namespace_id = ? AND item_type = ? AND ref_id = ?')
+                .get(auth.namespaceId, 'unit', r.id) as { cnt: number } | undefined
+            )?.cnt ?? 0;
+          const assignmentCount =
+            (
+              db
+                .prepare('SELECT COUNT(DISTINCT u.assignment_id) AS cnt FROM host_assignment_units u INNER JOIN host_assignments a ON a.id = u.assignment_id AND a.namespace_id = u.namespace_id WHERE u.namespace_id = ? AND u.unit_id = ? AND a.deleted_at IS NULL')
+                .get(auth.namespaceId, r.id) as { cnt: number } | undefined
+            )?.cnt ?? 0;
+          const effectiveCount = qs.length > 0 ? qs.length : r.question_count;
+          return {
+            id: r.id,
+            specId: r.spec_id,
+            specVersion: r.spec_version,
+            title: r.title,
+            topic: r.topic || null,
+            folderId: r.folder_id,
+            lectureId: null,
+            lectureTitle: null,
+            questionCount: effectiveCount,
+            typeDistribution: Object.keys(typeDist).length > 0 ? typeDist : effectiveCount > 0 ? { response: effectiveCount } : {},
+            knowledge: [...knowSet],
+            courseCount,
+            assignmentCount,
+            questions: qs,
+            updatedAt: r.updated_at,
+            deletedAt: r.deleted_at,
+          };
+        }),
       },
     });
   });
@@ -1354,7 +1394,10 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
     ensureStageCSchema(db);
-    return c.json({ ok: true, data: getKvPref(db, auth.namespaceId, '__ns__', 'practice_feedback', { mode: 'immediate', showAnswer: true }) });
+    const fallback = { practiceFeedbackPolicy: null, studentSelfReviewEnabled: false };
+    const raw = getKvPref<unknown>(db, auth.namespaceId, '__ns__', 'practice_feedback', fallback);
+    const parsed = teacherPracticeFeedbackSettingsSchema.safeParse(raw);
+    return c.json({ ok: true, data: parsed.success ? parsed.data : fallback });
   });
 
   app.put('/api/teacher/settings/practice-feedback', async (c) => {
@@ -1364,8 +1407,18 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const db = getDb();
     ensureStageCSchema(db);
-    setKvPref(db, auth.namespaceId, '__ns__', 'practice_feedback', body.data, clock.nowIso());
-    return c.json({ ok: true, data: body.data });
+    const fallback = { practiceFeedbackPolicy: null, studentSelfReviewEnabled: false };
+    const prevRaw = getKvPref<unknown>(db, auth.namespaceId, '__ns__', 'practice_feedback', fallback);
+    const prev = teacherPracticeFeedbackSettingsSchema.safeParse(prevRaw);
+    const base = prev.success ? prev.data : fallback;
+    const merged = {
+      practiceFeedbackPolicy: 'practiceFeedbackPolicy' in body.data ? body.data['practiceFeedbackPolicy'] : base.practiceFeedbackPolicy,
+      studentSelfReviewEnabled: typeof body.data['studentSelfReviewEnabled'] === 'boolean' ? body.data['studentSelfReviewEnabled'] : base.studentSelfReviewEnabled,
+    };
+    const next = teacherPracticeFeedbackSettingsSchema.safeParse(merged);
+    if (!next.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '练习反馈策略参数无效。' }, 400);
+    setKvPref(db, auth.namespaceId, '__ns__', 'practice_feedback', next.data, clock.nowIso());
+    return c.json({ ok: true, data: next.data });
   });
 
   app.get('/api/teacher/settings/capability-profile', (c) => {
@@ -1373,7 +1426,10 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
     ensureStageCSchema(db);
-    return c.json({ ok: true, data: getKvPref(db, auth.namespaceId, '__ns__', 'capability_profile', { profile: 'standard' }) });
+    const fallback = { enabledCapabilities: ['steps', 'ink'] as const };
+    const raw = getKvPref<unknown>(db, auth.namespaceId, '__ns__', 'capability_profile', fallback);
+    const parsed = capabilityProfileSchema.safeParse(raw);
+    return c.json({ ok: true, data: parsed.success ? parsed.data : fallback });
   });
 
   app.put('/api/teacher/settings/capability-profile', async (c) => {
@@ -1381,10 +1437,12 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const parsed = capabilityProfileSchema.safeParse(body.data);
+    if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '辅助作答能力配置无效。' }, 400);
     const db = getDb();
     ensureStageCSchema(db);
-    setKvPref(db, auth.namespaceId, '__ns__', 'capability_profile', body.data, clock.nowIso());
-    return c.json({ ok: true, data: body.data });
+    setKvPref(db, auth.namespaceId, '__ns__', 'capability_profile', parsed.data, clock.nowIso());
+    return c.json({ ok: true, data: parsed.data });
   });
 
   app.get('/api/teacher/ai/settings', (c) => {

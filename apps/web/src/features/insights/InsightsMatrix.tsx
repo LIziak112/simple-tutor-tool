@@ -82,7 +82,7 @@ export function InsightsMatrix({
             <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-sunken)]/60 text-left text-[11px] font-semibold tracking-wide text-muted-foreground">
               <th
                 scope="col"
-                className="sticky left-0 z-10 border-r border-[var(--border-hairline)] bg-[var(--surface-sunken)] px-3.5 py-2 font-semibold"
+                className="sticky left-0 z-10 min-w-28 border-r border-[var(--border-hairline)] bg-[var(--surface-sunken)] px-3.5 py-2 font-semibold whitespace-nowrap"
               >
                 学生
               </th>
@@ -90,7 +90,7 @@ export function InsightsMatrix({
                 <th
                   scope="colgroup"
                   colSpan={matrix.assignmentColumns.length}
-                  className="px-3.5 py-2 font-semibold"
+                  className="px-3.5 py-2 font-semibold whitespace-nowrap"
                 >
                   作业
                 </th>
@@ -99,7 +99,7 @@ export function InsightsMatrix({
                 <th
                   scope="colgroup"
                   colSpan={matrix.unitColumns.length}
-                  className="border-l border-[var(--border-hairline)] px-3.5 py-2 font-semibold"
+                  className="border-l border-[var(--border-hairline)] px-3.5 py-2 font-semibold whitespace-nowrap"
                 >
                   课程单元
                 </th>
@@ -108,7 +108,7 @@ export function InsightsMatrix({
             <tr className="border-b border-[var(--border-hairline)] bg-card text-left">
               <th
                 scope="col"
-                className="sticky left-0 z-10 border-r border-[var(--border-hairline)] bg-card px-3.5 py-2 text-xs font-medium text-muted-foreground"
+                className="sticky left-0 z-10 min-w-28 border-r border-[var(--border-hairline)] bg-card px-3.5 py-2 text-xs font-medium text-muted-foreground whitespace-nowrap"
               >
                 <span className="sr-only">学生姓名</span>
               </th>
@@ -116,12 +116,15 @@ export function InsightsMatrix({
                 <th
                   key={column.assignmentId}
                   scope="col"
-                  className="min-w-28 px-3.5 py-2.5 align-bottom"
+                  className="min-w-36 max-w-56 px-3.5 py-2.5 align-bottom"
                 >
-                  <p className="text-xs font-semibold text-foreground whitespace-nowrap">
+                  <p
+                    title={column.title}
+                    className="max-w-52 truncate text-xs font-semibold text-foreground"
+                  >
                     {column.title}
                   </p>
-                  <p className="mt-0.5 text-[11px] font-normal text-muted-foreground whitespace-nowrap">
+                  <p className="mt-0.5 max-w-52 truncate text-[11px] font-normal text-muted-foreground">
                     {column.courseName ?? "未挂课程"}
                   </p>
                 </th>
@@ -130,14 +133,17 @@ export function InsightsMatrix({
                 <th
                   key={`${column.courseId}:${column.unitId}`}
                   scope="col"
-                  className={`min-w-32 px-3.5 py-2.5 align-bottom ${
+                  className={`min-w-36 max-w-56 px-3.5 py-2.5 align-bottom ${
                     idx === 0 ? "border-l border-[var(--border-hairline)]" : ""
                   }`}
                 >
-                  <p className="text-xs font-semibold text-foreground whitespace-nowrap">
+                  <p
+                    title={column.unitTitle}
+                    className="max-w-52 truncate text-xs font-semibold text-foreground"
+                  >
                     {column.unitTitle}
                   </p>
-                  <p className="mt-0.5 text-[11px] font-normal text-muted-foreground whitespace-nowrap">
+                  <p className="mt-0.5 max-w-52 truncate text-[11px] font-normal text-muted-foreground">
                     {column.courseName}
                   </p>
                 </th>
@@ -152,7 +158,7 @@ export function InsightsMatrix({
               >
                 <th
                   scope="row"
-                  className="sticky left-0 z-10 border-r border-[var(--border-hairline)] bg-card px-3.5 py-2 text-left font-normal"
+                  className="sticky left-0 z-10 min-w-28 border-r border-[var(--border-hairline)] bg-card px-3.5 py-2 text-left font-normal whitespace-nowrap"
                 >
                   <Link
                     to={{
@@ -161,11 +167,11 @@ export function InsightsMatrix({
                       ),
                       search: studentQuery,
                     }}
-                    className="flex min-h-10 max-md:min-h-11 pointer-coarse:min-h-11 items-center text-sm font-semibold text-foreground underline-offset-4 outline-none hover:text-primary hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                    className="flex min-h-10 max-md:min-h-11 pointer-coarse:min-h-11 items-center text-sm font-semibold whitespace-nowrap text-foreground underline-offset-4 outline-none hover:text-primary hover:underline focus-visible:ring-2 focus-visible:ring-ring"
                   >
-                    {student.displayName}
+                    <span>{student.displayName}</span>
                     {student.archived && (
-                      <span className="ml-1.5 rounded-full bg-muted px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground">
+                      <span className="ml-1.5 rounded-full bg-muted px-1.5 py-0.5 text-[11px] font-normal whitespace-nowrap text-muted-foreground">
                         已归档
                       </span>
                     )}
@@ -255,7 +261,7 @@ export function InsightsMatrix({
         </table>
       </div>
       <p className="text-xs text-muted-foreground">
-        矩阵是当下状态一览（谁还没做），不受时间范围影响；「—」表示未指派该 作业
+        矩阵是当下状态一览（谁还没做），不受时间范围影响；「—」表示未指派该作业
         / 未加入该课程。点击已开卷的作业格可查看对应作答详情。
       </p>
     </div>

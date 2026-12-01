@@ -22,7 +22,8 @@ import {
   parseQuestionSlotMeta,
   type RunBootstrapData,
 } from '@ownclass/web-sdk';
-import type { TeacherAttemptDetailData } from '@tutor/contract';
+import { formatQuestionAnswers, type TeacherAttemptDetailData } from '@tutor/contract';
+import { mathifyAiReferenceAnswer } from '@tutor/md-dsl';
 import { ArrowLeft, Check, ChevronDown, ClipboardCheck, Download, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
@@ -82,20 +83,30 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 /** Unwraps scalar payloads (including historical migrated JSON strings) without touching .kind/.type */
 function formatSubmittedScalarValue(raw: unknown): string {
+  if (typeof raw === 'boolean') return raw ? '正确' : '错误';
   const str = String(raw ?? '').trim();
   if (!str) return '（未填写）';
+  if (str === 'true') return '正确';
+  if (str === 'false') return '错误';
   if (str.startsWith('{') && str.endsWith('}')) {
     try {
       const parsed: unknown = JSON.parse(str);
       if (isPlainRecord(parsed)) {
+        if (typeof parsed['finalAnswer'] === 'string') return parsed['finalAnswer'] || '（未填写）';
         if (typeof parsed['answer'] === 'string') return parsed['answer'] || '（未填写）';
         if (typeof parsed['text'] === 'string') return parsed['text'] || '（未填写）';
+        if (typeof parsed['content'] === 'string') return parsed['content'] || '（未填写）';
         if (typeof parsed['value'] === 'boolean') return parsed['value'] ? '正确' : '错误';
         if (typeof parsed['index'] === 'number') {
           return String.fromCharCode(65 + parsed['index']);
         }
-        if (Array.isArray(parsed['indices'])) {
-          const letters = parsed['indices']
+        const idxArr = Array.isArray(parsed['indices'])
+          ? parsed['indices']
+          : Array.isArray(parsed['indexes'])
+            ? parsed['indexes']
+            : null;
+        if (idxArr) {
+          const letters = idxArr
             .filter((n): n is number => typeof n === 'number')
             .map((n) => String.fromCharCode(65 + n));
           return letters.length > 0 ? letters.join('、') : '（未选择）';
@@ -110,40 +121,6 @@ function formatSubmittedScalarValue(raw: unknown): string {
     }
   }
   return str;
-}
-
-/** Formats ReferenceAnswers structurally without touching .kind/.type */
-function formatReferenceSummary(answers: unknown): string | null {
-  if (!isPlainRecord(answers)) return null;
-  if (typeof answers['value'] === 'boolean') {
-    return answers['value'] ? '正确' : '错误';
-  }
-  if (typeof answers['index'] === 'number') {
-    return String.fromCharCode(65 + answers['index']);
-  }
-  if (Array.isArray(answers['indices'])) {
-    return answers['indices']
-      .filter((n): n is number => typeof n === 'number')
-      .map((n) => String.fromCharCode(65 + n))
-      .join('、');
-  }
-  if (Array.isArray(answers['blanks'])) {
-    return answers['blanks']
-      .map((alts, idx) =>
-        Array.isArray(alts) ? `(${idx + 1}) ${alts.map(String).join(' / ')}` : `(${idx + 1}) ${String(alts)}`
-      )
-      .join('；');
-  }
-  if (typeof answers['answer'] === 'string') {
-    return answers['answer'];
-  }
-  if (typeof answers['rubric'] === 'string') {
-    return answers['rubric'];
-  }
-  if (Array.isArray(answers['order'])) {
-    return answers['order'].map(String).join(' → ');
-  }
-  return null;
 }
 
 function buildMetaSubtitle(meta: TeacherAttemptDetailData): string {
@@ -503,9 +480,12 @@ export function KernelTeacherGradingWorkspace({
             const questionMetaRow = attemptMeta?.questions.find(
               (q) => q.questionId === nodeSpec.nodeId || q.no === idx + 1
             );
-            const refAnswerSummary = questionMetaRow
-              ? formatReferenceSummary(questionMetaRow.answers)
-              : null;
+            const refAnswerSummary =
+              questionMetaRow?.answers !== null && questionMetaRow?.answers !== undefined
+                ? formatQuestionAnswers(questionMetaRow.answers, {
+                    mathify: mathifyAiReferenceAnswer,
+                  })
+                : null;
 
             const latestBySlot = new Map<
               SlotId,
@@ -678,14 +658,17 @@ export function KernelTeacherGradingWorkspace({
                               标准参考答案与人工批改
                             </div>
 
-                            {refAnswerSummary !== null ? (
-                              <div className="rounded-lg border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground">
+                            {refAnswerSummary !== null && refAnswerSummary.trim() !== '' ? (
+                              <div className="flex flex-wrap items-baseline gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground">
+                                <span className="shrink-0 text-xs font-normal text-muted-foreground">
+                                  参考答案：
+                                </span>
                                 <RichMarkdown
                                   source={refAnswerSummary}
                                   className="min-w-0 [&_p]:my-0"
                                 />
                               </div>
-                            ) : attemptMeta && attemptMeta.status !== 'draft' ? (
+                            ) : questionMetaRow && questionMetaRow.answers === null ? (
                               <p className="rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2 text-xs text-muted-foreground">
                                 无标准答案（由老师人工裁定）
                               </p>
@@ -718,7 +701,7 @@ export function KernelTeacherGradingWorkspace({
                                       className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 flex-1 bg-emerald-700 text-xs font-semibold text-white hover:bg-emerald-800"
                                     >
                                       <Check aria-hidden className="size-4" />
-                                      判对（manual · 1 分）
+                                      判对（人工 · 1 分）
                                     </Button>
                                     <Button
                                       type="button"
@@ -728,7 +711,7 @@ export function KernelTeacherGradingWorkspace({
                                       className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 flex-1 text-xs font-semibold"
                                     >
                                       <X aria-hidden className="size-4" />
-                                      判错（manual · 0 分）
+                                      判错（人工 · 0 分）
                                     </Button>
                                   </div>
                                   <p className="text-[11px] leading-relaxed text-muted-foreground">

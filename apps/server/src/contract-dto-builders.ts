@@ -179,7 +179,32 @@ function questionMeta(q: ProjectedQuestion) {
 function answerText(q: ProjectedQuestion): string | null {
   const payload = q.delivery?.entries[0]?.payload;
   if (payload?.kind !== 'scalar') return null;
-  return typeof payload.value === 'string' ? payload.value : JSON.stringify(payload.value);
+  if (typeof payload.value === 'boolean') return payload.value ? '对' : '错';
+  const str = typeof payload.value === 'string' ? payload.value.trim() : JSON.stringify(payload.value);
+  if (str === 'true') return '对';
+  if (str === 'false') return '错';
+  if (str.startsWith('{') && str.endsWith('}')) {
+    try {
+      const parsed: unknown = JSON.parse(str);
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        if (typeof rec['finalAnswer'] === 'string') return rec['finalAnswer'].trim() || null;
+        if (typeof rec['answer'] === 'string') return rec['answer'].trim() || null;
+        if (typeof rec['text'] === 'string') return rec['text'].trim() || null;
+        if (typeof rec['value'] === 'boolean') return rec['value'] ? '对' : '错';
+        if (typeof rec['index'] === 'number') return String.fromCharCode(65 + rec['index']);
+        const idxArr = Array.isArray(rec['indices']) ? rec['indices'] : Array.isArray(rec['indexes']) ? rec['indexes'] : null;
+        if (idxArr) {
+          const letters = idxArr.filter((n): n is number => typeof n === 'number').map((n) => String.fromCharCode(65 + n));
+          return letters.length > 0 ? letters.join('') : null;
+        }
+        if (Array.isArray(rec['values'])) {
+          return rec['values'].map((v) => String(v ?? '')).join('；');
+        }
+      }
+    } catch { /* keep str */ }
+  }
+  return str || null;
 }
 
 function studentAnswer(q: ProjectedQuestion): StudentAnswer | null {

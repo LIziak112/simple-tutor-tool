@@ -7,6 +7,44 @@ import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { formatDueTime, formatRelativeTime } from "@/lib/time";
 import { formatPercent } from "./insights-format";
 
+function formatRepresentativeAnswer(raw: string | null): string {
+  if (raw === null) return "未作答";
+  const str = raw.trim();
+  if (!str) return "未作答";
+  if (str.startsWith("{") && str.endsWith("}")) {
+    try {
+      const parsed: unknown = JSON.parse(str);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        if (typeof rec["finalAnswer"] === "string") return rec["finalAnswer"].trim() || "未作答";
+        if (typeof rec["answer"] === "string") return rec["answer"].trim() || "未作答";
+        if (typeof rec["text"] === "string") return rec["text"].trim() || "未作答";
+        if (typeof rec["value"] === "boolean") return rec["value"] ? "对" : "错";
+        if (typeof rec["index"] === "number") return String.fromCharCode(65 + rec["index"]);
+        const arr = Array.isArray(rec["indices"])
+          ? rec["indices"]
+          : Array.isArray(rec["indexes"])
+            ? rec["indexes"]
+            : null;
+        if (arr) {
+          const letters = arr
+            .filter((n): n is number => typeof n === "number")
+            .map((n) => String.fromCharCode(65 + n));
+          return letters.length > 0 ? letters.join("、") : "未作答";
+        }
+        if (Array.isArray(rec["values"])) {
+          return rec["values"].map((v) => String(v ?? "") || "—").join("；");
+        }
+      }
+    } catch {
+      return str;
+    }
+  }
+  if (str === "true") return "对";
+  if (str === "false") return "错";
+  return str;
+}
+
 /**
  * 「下节课重点」卡片（T4.2，D5）：focusDays 周期内错误最多 3 考点 + 代表错题。
  */
@@ -65,9 +103,9 @@ export function FocusCard({ focus }: { focus: AnalyticsFocusCard }) {
                     <span className="font-medium text-foreground">
                       {point.representative.studentName}
                     </span>
-                    <span>
+                    <span className="min-w-0">
                       学生答案：
-                      {point.representative.answerText ?? "未作答"}
+                      {formatRepresentativeAnswer(point.representative.answerText)}
                     </span>
                     <span className="ml-auto tabular-nums">
                       {formatRelativeTime(point.representative.submittedAt)}
