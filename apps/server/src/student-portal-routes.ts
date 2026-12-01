@@ -742,6 +742,24 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     }
   });
 
+  app.get('/api/student/lectures/:id/lesson/landing', async (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    ensureStageCSchema(getDb());
+    const query = studentLectureDetailQuerySchema.safeParse({ courseId: c.req.query('courseId') });
+    if (!query.success) {
+      return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message ?? '课程参数无效。' }, 400);
+    }
+    try {
+      return c.json({ ok: true, data: await courseLearning.lessonLanding(auth.actor, c.req.param('id'), query.data.courseId) });
+    } catch (error) {
+      if (error instanceof CourseLearningError) {
+        return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      }
+      throw error;
+    }
+  });
+
   app.post('/api/student/lectures/:id/lesson/attempt', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);

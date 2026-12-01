@@ -20,6 +20,7 @@ import {
   studentLectureDetailSchema,
   studentLectureListDataSchema,
   kernelAssignmentAttemptSchema,
+  lessonLandingDataSchema,
   type StudentCourseItem,
   type StudentUnitAttemptSummary,
 } from '@tutor/contract';
@@ -750,6 +751,146 @@ export class CourseLearningService {
     const stored = this.attemptByRun(actor.namespaceId, started.value.run.runId);
     if (!stored) throw new Error('课程作答创建后未能读取。');
     return this.courseAttemptData(actor, stored);
+  }
+
+  async lessonLanding(
+    actor: ActorContext,
+    lectureId: string,
+    requestedCourseId?: string | undefined,
+  ) {
+    let course: CourseRow;
+    let visible: VisibleItem[];
+    if (requestedCourseId !== undefined) {
+      course = this.authorizedCourse(actor, requestedCourseId);
+      visible = this.visibleItems(actor.namespaceId, requestedCourseId);
+    } else {
+      const context = this.availableCourseContexts(actor).find(({ items }) =>
+        items.some((item) => item.lecture?.id === lectureId),
+      );
+      if (!context) return fail('NOT_FOUND', '讲练不存在或尚未开放。', 404);
+      course = context.course;
+      visible = context.items;
+    }
+    const lecture = visible.find((item) => item.lecture?.id === lectureId)?.lecture;
+    if (!lecture || lecture.kind !== 'lesson') {
+      return fail('NOT_FOUND', '讲练不存在或尚未开放。', 404);
+    }
+
+    const parsedLecture = lintDocument(lecture.markdown).parsed;
+    const rawFm = (parsedLecture?.frontmatter ?? {}) as Record<string, unknown>;
+    const fmUnitRef = typeof rawFm['unit'] === 'string' ? rawFm['unit'].trim() : '';
+    const unitItems = z.array(courseItemRowSchema).parse(
+      this.getDb()
+        .prepare(
+          `SELECT id, item_type, ref_id, title, sort_order, visible, created_at
+           FROM host_course_items
+           WHERE namespace_id = ? AND course_id = ? AND item_type = 'unit'
+           ORDER BY sort_order ASC, created_at ASC`,
+        )
+        .all(actor.namespaceId, course.course_id),
+    );
+    let matchedUnit: UnitRow | undefined;
+    for (const item of unitItems) {
+      const candidate = this.unit(actor.namespaceId, item.ref_id);
+      if (!candidate || candidate.deleted_at !== null || candidate.question_count <= 0) continue;
+      if (
+        this.linkedToLecture(candidate, lecture) ||
+        (fmUnitRef.length > 0 && (candidate.id === fmUnitRef || candidate.title === fmUnitRef))
+      ) {
+        matchedUnit = candidate;
+        break;
+      }
+    }
+
+    const typeDistribution: Record<string, number> = {};
+    if (matchedUnit) {
+      const parsedUnit = lintDocument(matchedUnit.markdown).parsed;
+      for (const u of parsedUnit?.units ?? []) {
+        for (const q of u.questions) {
+          typeDistribution[q.type] = (typeDistribution[q.type] ?? 0) + 1;
+        }
+      }
+    }
+
+    const attemptRows = z.array(attemptRowSchema).parse(
+      this.getDb()
+        .prepare(
+          `SELECT h.namespace_id, h.run_id, h.student_id, h.source_type, h.assignment_id,
+                  h.course_id, h.unit_id, h.attempt_no, h.feedback_mode, h.started_at, h.submitted_at
+           FROM host_learning_attempts h
+           INNER JOIN host_course_attempt_sources s
+             ON s.namespace_id = h.namespace_id AND s.run_id = h.run_id
+           WHERE h.namespace_id = ? AND h.student_id = ? AND h.source_type = 'course'
+             AND h.assignment_id IS NULL AND h.course_id = ? AND s.lecture_id = ?
+           ORDER BY h.attempt_no DESC`,
+        )
+        .all(actor.namespaceId, actor.principalId, course.course_id, lectureId),
+    );
+
+    const attempts = [];
+    const submittedScores: Array<{ attemptNo: number; score: number | null; pending: number }> = [];
+    for (const row of attemptRows) {
+      if (row.submitted_at === null) {
+        attempts.push({
+          attemptId: publicAttemptId(row.run_id),
+          attemptNo: row.attempt_no,
+          status: 'draft' as const,
+          score: null,
+          startedAt: row.started_at,
+          submittedAt: null,
+        });
+        continue;
+      }
+      const projected = await this.handle.app.kernel.engine.getView(actor, row.run_id);
+      if (!projected.ok) throw new Error(projected.error.message);
+      const viewSummary = projected.value.summary;
+      const score = viewSummary && viewSummary.denominator > 0
+        ? Math.round((viewSummary.numerator / viewSummary.denominator) * 100)
+        : null;
+      const pending = viewSummary?.breakdown.pendingEval
+        ?? Object.values(projected.value.nodes ?? {}).filter((node) => node.hasPendingEval).length;
+      attempts.push({
+        attemptId: publicAttemptId(row.run_id),
+        attemptNo: row.attempt_no,
+        status: pending > 0 ? ('submitted' as const) : ('graded' as const),
+        score,
+        startedAt: row.started_at,
+        submittedAt: row.submitted_at,
+      });
+      submittedScores.push({ attemptNo: row.attempt_no, score, pending });
+    }
+
+    const chronologicalSubmitted = [...submittedScores].sort((a, b) => a.attemptNo - b.attemptNo);
+    const numericScores = chronologicalSubmitted.flatMap((entry) =>
+      entry.score === null ? [] : [entry.score],
+    );
+    const summary = attemptRows.length === 0
+      ? null
+      : {
+          count: attemptRows.length,
+          submittedCount: chronologicalSubmitted.length,
+          hasDraft: attemptRows.some((row) => row.submitted_at === null),
+          firstScore: chronologicalSubmitted[0]?.score ?? null,
+          latestScore: chronologicalSubmitted.at(-1)?.score ?? null,
+          bestScore: numericScores.length > 0 ? Math.max(...numericScores) : null,
+          pendingCount: chronologicalSubmitted.reduce((sum, entry) => sum + entry.pending, 0),
+        };
+
+    const fmTopic = typeof rawFm['topic'] === 'string' && rawFm['topic'].trim().length > 0
+      ? rawFm['topic'].trim()
+      : null;
+
+    return lessonLandingDataSchema.parse({
+      lectureId: lecture.id,
+      title: lecture.title,
+      topic: matchedUnit?.topic || fmTopic,
+      courseId: course.course_id,
+      courseName: course.title,
+      questionCount: matchedUnit?.question_count ?? 0,
+      typeDistribution,
+      attempts,
+      summary,
+    });
   }
 
   async openLesson(

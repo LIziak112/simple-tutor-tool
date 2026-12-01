@@ -35,7 +35,6 @@ test('KernelInkPad @ownclass/ink-kit output round-trips cleanly through real Ink
     const strokes = engine.getStrokes();
     assert.equal(strokes.length, 1);
 
-    // Serialize using the exact same mapping as KernelInkPad.serializeKernelInkDoc
     const payload = {
       engine: 'atrament',
       logicalWidth: 1000,
@@ -66,19 +65,25 @@ test('KernelInkPad @ownclass/ink-kit output round-trips cleanly through real Ink
   }
 });
 
-test('App.tsx routes all 7 legacy execution/grading/ink/wrong-book/AI pages onto decoupled ./kernel/KernelMigratedPages', () => {
+test('App.tsx keeps execution/grading routes on KernelMigratedPages while restoring full non-execution pages (Wave 1)', () => {
   const appSrc = fs.readFileSync(path.resolve('apps/web/src/App.tsx'), 'utf8');
-  const retiredLegacyImports = [
+  const retiredExecutionImports = [
     './pages/teacher/AttemptDetailPage',
-    './pages/InkFeelPage',
     './pages/student/StudentAssignmentAttemptPage',
     './pages/student/StudentAttemptPage',
     './pages/student/StudentLessonPage',
-    './pages/student/StudentWrongQuestionsPage',
-    './pages/student/StudentAiConnectionPage',
   ];
-  for (const imp of retiredLegacyImports) {
-    assert.equal(appSrc.includes(imp), false, `App.tsx must no longer import legacy "${imp}"`);
+  for (const imp of retiredExecutionImports) {
+    assert.equal(appSrc.includes(imp), false, `App.tsx must keep execution/grading route decoupled from "${imp}"`);
+  }
+  const restoredNonExecutionImports = [
+    './pages/InkFeelPage',
+    './pages/student/StudentAiConnectionPage',
+    './pages/student/StudentWrongQuestionsPage',
+    './pages/student/StudentLessonLandingPage',
+  ];
+  for (const imp of restoredNonExecutionImports) {
+    assert.equal(appSrc.includes(imp), true, `App.tsx must mount full non-execution page "${imp}"`);
   }
   assert.ok(appSrc.includes('./kernel/KernelMigratedPages'));
 });

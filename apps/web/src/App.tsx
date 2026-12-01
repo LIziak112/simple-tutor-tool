@@ -47,9 +47,7 @@ const devOnlyRoutes = import.meta.env.DEV
   : null;
 
 /** 用户手感配置页独立加载，生产构建保留入口及原试写地址。 */
-const InkFeelPage = lazy(() =>
-  import("./kernel/KernelMigratedPages").then((m) => ({ default: m.KernelInkFeelPage })),
-);
+const InkFeelPage = lazy(() => import("./pages/InkFeelPage"));
 const StudentKernelRunPage = lazy(() =>
   import("./kernel/KernelRunPage").then((m) => ({ default: m.StudentKernelRunPage })),
 );
@@ -409,8 +407,8 @@ const studentRoutes = (() => {
   const StudentSettingsPage = lazy(
     () => import("./pages/student/StudentSettingsPage"),
   );
-  const StudentAiConnectionPage = lazy(() =>
-    import("./kernel/KernelMigratedPages").then((m) => ({ default: m.KernelStudentAiPage })),
+  const StudentAiConnectionPage = lazy(
+    () => import("./pages/student/StudentAiConnectionPage"),
   );
   const StudentAssignmentsPage = lazy(
     () => import("./pages/student/StudentAssignmentsPage"),
@@ -436,7 +434,10 @@ const studentRoutes = (() => {
   const StudentLectureViewPage = lazy(
     () => import("./pages/student/StudentLectureViewPage"),
   );
-  const StudentLessonPage = lazy(() =>
+  const StudentLessonLandingPage = lazy(
+    () => import("./pages/student/StudentLessonLandingPage"),
+  );
+  const StudentLessonRunPage = lazy(() =>
     import("./kernel/KernelMigratedPages").then((m) => ({ default: m.KernelStudentLessonRunPage })),
   );
   const StudentRecordsPage = lazy(
@@ -445,8 +446,8 @@ const studentRoutes = (() => {
   const StudentReportsPage = lazy(
     () => import("./pages/student/StudentReportsPage"),
   );
-  const StudentWrongQuestionsPage = lazy(() =>
-    import("./kernel/KernelMigratedPages").then((m) => ({ default: m.KernelStudentWrongQuestionsPage })),
+  const StudentWrongQuestionsPage = lazy(
+    () => import("./pages/student/StudentWrongQuestionsPage"),
   );
   const StudentMemosPage = lazy(
     () => import("./pages/student/StudentMemosPage"),
@@ -587,7 +588,7 @@ const studentRoutes = (() => {
           path="lectures/:id/lesson"
           element={
             <Suspense fallback={pageFallback}>
-              <StudentLessonPage />
+              <StudentLessonLandingPage />
             </Suspense>
           }
         />
@@ -595,7 +596,7 @@ const studentRoutes = (() => {
           path="lectures/:id/lesson/run"
           element={
             <Suspense fallback={pageFallback}>
-              <StudentLessonPage />
+              <StudentLessonRunPage />
             </Suspense>
           }
         />
