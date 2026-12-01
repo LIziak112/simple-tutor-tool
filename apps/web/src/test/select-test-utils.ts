@@ -49,7 +49,9 @@ export async function chooseSelectOption(
   }
 
   const listbox = await openSelect(trigger);
-  const option = within(listbox).getByRole("option", { name: optionText });
+  const option = await within(listbox).findByRole("option", {
+    name: optionText,
+  });
   fireEvent.pointerUp(option);
   fireEvent.click(option);
 }

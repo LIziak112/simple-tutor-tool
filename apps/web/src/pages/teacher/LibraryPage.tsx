@@ -1,4 +1,3 @@
-import { useAdaptiveDeferredValue } from "@/lib/use-adaptive-deferred-value";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type {
   LibraryLectureSummary,
@@ -21,83 +20,48 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
+import { useEffect, useState } from "react";
+import { Link, useLocation, useNavigate } from "react-router";
 import { LessonBadge } from "@/components/source-badge";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { ContentEditLoader } from "@/features/content/ContentEditLoader";
-import {
-  contentTreeKey,
-  useContentTree,
-} from "@/features/content/content-queries";
+import { contentTreeKey } from "@/features/content/content-queries";
 import { DeleteConfirmDialog } from "@/features/content/DeleteConfirmDialog";
-import { catalogTreeRows } from "@/features/courses/catalog-tree";
-import { useCourseDetail } from "@/features/courses/course-queries";
+import { FolderSidebar } from "@/features/library/FolderSidebar";
 import {
-  type FolderSelection,
-  FolderSidebar,
-} from "@/features/library/FolderSidebar";
+  BatchBar,
+  BatchCourseDialog,
+  BatchMoveDialog,
+  BatchPublishDialog,
+  type BatchTarget,
+  LibraryRecycleView,
+} from "@/features/library/LibraryBatchDialogs";
 import {
   LibraryEmpty,
   ListError,
   ListSkeleton,
 } from "@/features/library/LibraryListStates";
-import {
-  useLibraryFolders,
-  useLibraryLectures,
-  useLibraryUnits,
-  useResourceUsage,
-} from "@/features/library/library-queries";
-import {
-  type LibraryTab,
-  parseLibraryTab,
-  readRememberedFolder,
-  readRememberedTab,
-  writeRememberedFolder,
-  writeRememberedTab,
-} from "@/features/library/library-view-memory";
+import { useResourceUsage } from "@/features/library/library-queries";
+import type { LibraryTab } from "@/features/library/library-view-memory";
 import {
   ResourceDeleteDialog,
   type ResourceDeleteTarget,
 } from "@/features/library/ResourceDeleteDialog";
-import {
-  type UnitDetailOptions,
-  UnitDetailSheet,
-} from "@/features/library/UnitDetailSheet";
+import { UnitDetailSheet } from "@/features/library/UnitDetailSheet";
 import { UnitQuestionTable } from "@/features/library/UnitQuestionTable";
+import { useLibraryViewState } from "@/features/library/use-library-view-state";
 import {
   usePortalClients,
   usePortalRoutes,
 } from "@/features/runtime/portal-runtime";
 import type { ApiServices } from "@/features/runtime/ports/api-services";
 import { sharedListKey } from "@/features/shared/shared-queries";
-
 import { formatRelativeTime } from "@/lib/time";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 
 /**
- * /t/library 资源库页面（T2A.2）：页签（讲义库 / 题库 / 回收站）+ 左侧文件夹栏 +
- * 列表多选批量操作 + 搜索（前端即时过滤）+ 单元展开题目摘要（编辑抽屉 / 软删 /
- * 单元内拖拽排序复用）+ 单元详情面板（改标题/topic/文件夹/配套讲义、使用情况、
- * 导出、删除）。删除确认弹层列出使用情况（D3）；删除类 toast 带「撤销」（§4-6）。
- * T2A.9：页签状态写入 URL（?tab=lectures|units|recycle），显式参数直达；
- * 无参数时用 sessionStorage 恢复上次页签与文件夹选中（跳转其他页面回来不丢
- * 状态；首次访问缺省 = 题库，保持 /t/library 直达旧口径）。
+ * /t/library 资源库页面（T2A.2；Wave 3 Slice 3A 完成前置解耦）：
+ * 页签（讲义库 / 题库 / 回收站）+ 左侧文件夹栏 + 列表多选批量操作 + 搜索 + 单元展开题目摘要。
  */
 
 const TABS: { key: LibraryTab; label: string; icon: typeof BookOpen }[] = [
@@ -123,12 +87,6 @@ interface UndoableAction {
   undo: () => Promise<void>;
 }
 
-/** 批量操作的目标（移动 / 加入课程 / 发布到共享共用：类型 + 选中 id 集） */
-interface BatchTarget {
-  kind: "lecture" | "unit";
-  ids: string[];
-}
-
 export function LibraryPage() {
   const {
     downloadTeachingPack,
@@ -144,35 +102,40 @@ export function LibraryPage() {
   } = usePortalClients();
 
   const routes = usePortalRoutes();
-
   const queryClient = useQueryClient();
   const location = useLocation();
   const navigate = useNavigate();
+
   const importSuccess = (location.state as LibraryLocationState | null)
     ?.importSuccess;
   const [bannerVisible, setBannerVisible] = useState(
     importSuccess !== undefined,
   );
-  // 页签：URL ?tab= 为显式意图（直达）；无参数时恢复上次记忆的页签，
-  // 记忆缺失/非法回落 units（保持 /t/library 直达旧口径）
-  const [searchParams, setSearchParams] = useSearchParams();
-  const tabParam = searchParams.get("tab");
-  const [rememberedTab, setRememberedTab] = useState<LibraryTab>(() =>
-    readRememberedTab(),
-  );
-  const tab: LibraryTab =
-    tabParam !== null ? parseLibraryTab(tabParam) : rememberedTab;
-  // 文件夹选中：挂载时恢复上次记忆（undefined = 全部；null = 未归类）
-  const [folder, setFolder] = useState<FolderSelection>(() =>
-    readRememberedFolder(),
-  );
-  const [search, setSearch] = useState("");
-  // 多选（分 kind 独立；全选当前筛选结果，§4-2）
-  const [selectedLectures, setSelectedLectures] = useState<Set<string>>(
-    new Set(),
-  );
-  const [selectedUnits, setSelectedUnits] = useState<Set<string>>(new Set());
-  // 弹层与抽屉
+
+  const {
+    tab,
+    isRecycle,
+    switchTab,
+    folder,
+    setFolder,
+    search,
+    setSearch,
+    foldersQuery,
+    lecturesQuery,
+    unitsQuery,
+    lectures,
+    units,
+    uncategorized,
+    totalCount,
+    folderOptions,
+    selectedLectures,
+    selectedUnits,
+    toggleLecture,
+    toggleUnit,
+    selectAllLectures,
+    selectAllUnits,
+  } = useLibraryViewState();
+
   const [editingQuestionId, setEditingQuestionId] = useState<string | null>(
     null,
   );
@@ -190,9 +153,6 @@ export function LibraryPage() {
   const [actionHint, setActionHint] = useState<string | null>(null);
   const [undoable, setUndoable] = useState<UndoableAction | null>(null);
 
-  const isRecycle = tab === "recycle";
-
-  // T7.8：导出教学包 ZIP（讲义/单元列表行共用；失败明细进 actionError 展示）
   function exportPack(kind: "unit" | "lecture", id: string): void {
     downloadTeachingPack(kind, id).catch((err: unknown) =>
       setActionError(
@@ -200,73 +160,6 @@ export function LibraryPage() {
       ),
     );
   }
-
-  const listParams = useMemo(
-    () => ({
-      folderId: folder === undefined ? undefined : folder,
-      deleted: isRecycle === false ? undefined : true,
-    }),
-    [folder, isRecycle],
-  );
-
-  const foldersQuery = useLibraryFolders();
-  const lecturesQuery = useLibraryLectures(listParams);
-  const unitsQuery = useLibraryUnits(listParams);
-  const effectiveSearch = useAdaptiveDeferredValue(
-    search,
-    (lecturesQuery.data?.lectures.length ?? 0) +
-      (unitsQuery.data?.units.length ?? 0),
-  );
-
-  // 页签/文件夹变化时写入记忆（下次无 ?tab= 进入时恢复，跳转其他页面不丢状态）
-  useEffect(() => {
-    setRememberedTab(tab);
-    writeRememberedTab(tab);
-  }, [tab]);
-  useEffect(() => {
-    writeRememberedFolder(folder);
-  }, [folder]);
-
-  // 记忆的文件夹已被删除（如其他页签/会话中删除）→ 回落「全部」，避免空列表困惑
-  const folderList = foldersQuery.data?.folders;
-  useEffect(() => {
-    if (
-      foldersQuery.isSuccess &&
-      typeof folder === "string" &&
-      !(folderList ?? []).some((f) => f.id === folder)
-    ) {
-      setFolder(undefined);
-    }
-  }, [foldersQuery.isSuccess, folderList, folder]);
-
-  // 前端即时过滤（§4-3：标题 / 单元 id / topic / 考点）
-  const keyword = effectiveSearch.trim().toLowerCase();
-  const lectures = (lecturesQuery.data?.lectures ?? []).filter((l) =>
-    keyword.length === 0 ? true : l.title.toLowerCase().includes(keyword),
-  );
-  const units = (unitsQuery.data?.units ?? []).filter((u) =>
-    keyword.length === 0
-      ? true
-      : u.title.toLowerCase().includes(keyword) ||
-        u.id.toLowerCase().includes(keyword) ||
-        (u.topic?.toLowerCase().includes(keyword) ?? false) ||
-        u.knowledge.some((name) => name.toLowerCase().includes(keyword)),
-  );
-
-  // 「未归类」与「全部」的计数（文件夹栏虚拟项）
-  const allLectures = useLibraryLectures({ deleted: false });
-  const allUnits = useLibraryUnits({ deleted: false });
-  const uncategorized = {
-    lectures: (allLectures.data?.lectures ?? []).filter(
-      (l) => l.folderId === null,
-    ).length,
-    units: (allUnits.data?.units ?? []).filter((u) => u.folderId === null)
-      .length,
-  };
-  const totalCount = {
-    lectures: allLectures.data?.lectures.length ?? 0,
-    units: allUnits.data?.units.length ?? 0,
-  };
 
   const detailUnit = units.find((u) => u.id === detailUnitId) ?? null;
   const detailUsage = useResourceUsage(
@@ -289,7 +182,6 @@ export function LibraryPage() {
     ]);
   };
 
-  /** 删除类 toast：带撤销（§4-6） */
   function showUndoable(message: string, undo: () => Promise<unknown>): void {
     const undoAction = async (): Promise<void> => {
       await undo();
@@ -307,8 +199,6 @@ export function LibraryPage() {
       );
     },
   };
-
-  // ---------- 单项删除 / 恢复 / 彻底删除 ----------
 
   const softDeleteMutation = useMutation({
     mutationFn: (target: ResourceDeleteTarget) =>
@@ -366,10 +256,7 @@ export function LibraryPage() {
     ...mutationOptions,
   });
 
-  // ---------- 批量操作 ----------
-
   const batchMutation = useMutation({
-    // 只透传请求体（TanStack Query v5 会额外传 context 作为第二参数）
     mutationFn: (request: Parameters<ApiServices["batchLibraryApi"]>[0]) =>
       batchLibraryApi(request),
     onSuccess: async (data, request) => {
@@ -382,7 +269,6 @@ export function LibraryPage() {
           `${failed.length} 项操作失败：${failed[0]?.message ?? "请稍后重试"}`,
         );
       }
-      // 发布到共享：成功项给轻量提示；共享页列表缓存一并失效
       if (request.action === "publish") {
         const okCount = data.results.filter((r) => r.ok).length;
         if (okCount > 0) {
@@ -397,45 +283,6 @@ export function LibraryPage() {
     ...mutationOptions,
   });
 
-  function toggleSelect(
-    set: Set<string>,
-    setter: (next: Set<string>) => void,
-    id: string,
-  ): void {
-    const next = new Set(set);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    setter(next);
-  }
-
-  function selectAllLectures(): void {
-    setSelectedLectures(
-      selectedLectures.size === lectures.length
-        ? new Set()
-        : new Set(lectures.map((l) => l.id)),
-    );
-  }
-
-  function selectAllUnits(): void {
-    setSelectedUnits(
-      selectedUnits.size === units.length
-        ? new Set()
-        : new Set(units.map((u) => u.id)),
-    );
-  }
-
-  const folderOptions: UnitDetailOptions = {
-    folders: (foldersQuery.data?.folders ?? []).map((f) => ({
-      id: f.id,
-      name: f.name,
-    })),
-    lectures: (allLectures.data?.lectures ?? []).map((l) => ({
-      id: l.id,
-      title: l.title,
-    })),
-  };
-
-  // 导入成功提示条 6 秒后自动收起
   useEffect(() => {
     if (importSuccess === undefined) return;
     const timer = setTimeout(
@@ -462,7 +309,6 @@ export function LibraryPage() {
         </Button>
       </header>
 
-      {/* 导入成功提示条（ImportPage 跳转携带，6 秒自动收起） */}
       {bannerVisible && importSuccess !== undefined ? (
         <p
           role="status"
@@ -474,7 +320,6 @@ export function LibraryPage() {
             aria-label="关闭提示"
             onClick={() => {
               setBannerVisible(false);
-              // 保留 search（?tab=）：只清掉 location.state，不把页签打回默认
               navigate(
                 { pathname: location.pathname, search: location.search },
                 { replace: true, state: null },
@@ -487,8 +332,6 @@ export function LibraryPage() {
         </p>
       ) : null}
 
-      {/* 页签（讲义库 / 题库 / 回收站）；点击切换写回 URL（含 units，replace 不留
-          历史，保留 location.state——导入成功提示条不因切页签消失） */}
       <div
         role="tablist"
         aria-label="资源库分区"
@@ -500,17 +343,7 @@ export function LibraryPage() {
             type="button"
             role="tab"
             aria-selected={tab === key}
-            onClick={() => {
-              setSearchParams(
-                { tab: key },
-                {
-                  replace: true,
-                  state: location.state,
-                },
-              );
-              setSelectedLectures(new Set());
-              setSelectedUnits(new Set());
-            }}
+            onClick={() => switchTab(key)}
             className={`flex min-h-11 items-center gap-1.5 rounded-lg px-4 text-sm font-medium outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50 ${
               tab === key
                 ? "bg-primary/10 text-primary"
@@ -523,7 +356,6 @@ export function LibraryPage() {
         ))}
       </div>
 
-      {/* 操作提示条（成功提示 / 错误 / 删除类 toast + 撤销） */}
       {actionHint !== null ? (
         <p
           role="status"
@@ -584,7 +416,6 @@ export function LibraryPage() {
       ) : null}
 
       <div className="mt-4 flex flex-col gap-5 md:flex-row">
-        {/* 左侧文件夹栏（回收站页签不显示：回收站不按文件夹组织） */}
         {!isRecycle ? (
           <FolderSidebar
             folders={foldersQuery.data?.folders ?? []}
@@ -606,7 +437,6 @@ export function LibraryPage() {
         ) : null}
 
         <div className="min-w-0 flex-1">
-          {/* 搜索框（前端即时过滤） */}
           <div className="relative">
             <Search
               aria-hidden
@@ -623,7 +453,7 @@ export function LibraryPage() {
           </div>
 
           {isRecycle ? (
-            <RecycleView
+            <LibraryRecycleView
               lecturesPending={lecturesQuery.isPending}
               unitsPending={unitsQuery.isPending}
               lecturesError={
@@ -662,9 +492,7 @@ export function LibraryPage() {
               lectures={lectures}
               selected={selectedLectures}
               onSelectAll={selectAllLectures}
-              onToggle={(id) =>
-                toggleSelect(selectedLectures, setSelectedLectures, id)
-              }
+              onToggle={toggleLecture}
               onRetry={() => void lecturesQuery.refetch()}
               onEdit={(id) => setEditingLectureId(id)}
               onExport={(id) =>
@@ -712,9 +540,7 @@ export function LibraryPage() {
               units={units}
               selected={selectedUnits}
               onSelectAll={selectAllUnits}
-              onToggle={(id) =>
-                toggleSelect(selectedUnits, setSelectedUnits, id)
-              }
+              onToggle={toggleUnit}
               onRetry={() => void unitsQuery.refetch()}
               onOpenDetail={(id) => setDetailUnitId(id)}
               onExport={(id) =>
@@ -751,7 +577,6 @@ export function LibraryPage() {
         </div>
       </div>
 
-      {/* ---------- 弹层与抽屉（同一时刻至多一个主要弹层） ---------- */}
       {editingQuestionId !== null ? (
         <ContentEditLoader
           kind="question"
@@ -926,7 +751,6 @@ function LectureListView({
   onRetry: () => void;
   onEdit: (id: string) => void;
   onExport: (id: string) => void;
-  /** T7.8：导出教学包 ZIP（content.md + 能力清单快照 + 随行图片） */
   onExportPack: (id: string) => void;
   onDelete: (lecture: LibraryLectureSummary) => void;
   onBatchMove: () => void;
@@ -1014,10 +838,7 @@ function LectureListView({
               />
             </label>
             <p className="flex min-w-0 flex-1 flex-wrap items-center gap-2 px-1 text-sm">
-              {lecture.kind === "lesson" ? (
-                // 讲练页（2026-10 讲练一体）：教师侧仅提示形态，点击仍进编辑/预览
-                <LessonBadge />
-              ) : null}
+              {lecture.kind === "lesson" ? <LessonBadge /> : null}
               <span className="min-w-0 flex-1 font-semibold break-words">
                 {lecture.title}
               </span>
@@ -1101,7 +922,6 @@ function UnitListView({
   onRetry: () => void;
   onOpenDetail: (id: string) => void;
   onExport: (id: string) => void;
-  /** T7.8：导出教学包 ZIP（同讲义列表口径） */
   onExportPack: (id: string) => void;
   onDelete: (unit: LibraryUnitSummary) => void;
   onEditQuestion: (id: string) => void;
@@ -1281,469 +1101,4 @@ function UnitListView({
   );
 }
 
-// ---------- 回收站 ----------
-
-function RecycleView({
-  lecturesPending,
-  unitsPending,
-  lecturesError,
-  unitsError,
-  lectures,
-  units,
-  onRetry,
-  onRestore,
-  onPurge,
-}: {
-  lecturesPending: boolean;
-  unitsPending: boolean;
-  lecturesError: string | null;
-  unitsError: string | null;
-  lectures: LibraryLectureSummary[];
-  units: LibraryUnitSummary[];
-  onRetry: () => void;
-  onRestore: (target: ResourceDeleteTarget) => void;
-  onPurge: (target: ResourceDeleteTarget) => void;
-}) {
-  if (lecturesPending || unitsPending)
-    return <ListSkeleton label="正在加载回收站…" />;
-  if (lecturesError !== null || unitsError !== null) {
-    return (
-      <ListError
-        message={lecturesError ?? (unitsError as string)}
-        onRetry={onRetry}
-      />
-    );
-  }
-  if (lectures.length === 0 && units.length === 0) {
-    return (
-      <div className="mt-3 flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-card/50 px-6 py-16 text-center">
-        <Trash2 aria-hidden className="size-10 text-muted-foreground" />
-        <p className="text-sm font-medium">回收站是空的</p>
-        <p className="max-w-sm text-sm text-muted-foreground">
-          删除的讲义与练习单元会进入回收站，可随时恢复或彻底删除。
-        </p>
-      </div>
-    );
-  }
-  return (
-    <div className="mt-3 space-y-5">
-      {units.length > 0 ? (
-        <section aria-label="已删除的练习单元">
-          <h2 className="px-1 text-xs font-medium tracking-wide text-muted-foreground">
-            练习单元（{units.length}）
-          </h2>
-          <ul className="mt-1.5 space-y-1.5">
-            {units.map((unit) => (
-              <RecycleRow
-                key={unit.id}
-                name={unit.title}
-                meta={`${unit.questionCount} 题 · 删除于 ${formatRelativeTime(unit.deletedAt ?? "")}`}
-                onRestore={() =>
-                  onRestore({ kind: "unit", id: unit.id, name: unit.title })
-                }
-                onPurge={() =>
-                  onPurge({ kind: "unit", id: unit.id, name: unit.title })
-                }
-              />
-            ))}
-          </ul>
-        </section>
-      ) : null}
-      {lectures.length > 0 ? (
-        <section aria-label="已删除的讲义">
-          <h2 className="px-1 text-xs font-medium tracking-wide text-muted-foreground">
-            讲义（{lectures.length}）
-          </h2>
-          <ul className="mt-1.5 space-y-1.5">
-            {lectures.map((lecture) => (
-              <RecycleRow
-                key={lecture.id}
-                name={lecture.title}
-                meta={`删除于 ${formatRelativeTime(lecture.deletedAt ?? "")}`}
-                onRestore={() =>
-                  onRestore({
-                    kind: "lecture",
-                    id: lecture.id,
-                    name: lecture.title,
-                  })
-                }
-                onPurge={() =>
-                  onPurge({
-                    kind: "lecture",
-                    id: lecture.id,
-                    name: lecture.title,
-                  })
-                }
-              />
-            ))}
-          </ul>
-        </section>
-      ) : null}
-    </div>
-  );
-}
-
-/** 回收站行：名称 + 元信息 + 恢复 + 彻底删除 */
-function RecycleRow({
-  name,
-  meta,
-  onRestore,
-  onPurge,
-}: {
-  name: string;
-  meta: string;
-  onRestore: () => void;
-  onPurge: () => void;
-}) {
-  return (
-    <li className="flex min-h-11 items-center gap-2 rounded-lg border border-border bg-card px-3 py-1.5 opacity-80">
-      <p className="min-w-0 flex-1 truncate text-sm font-medium">{name}</p>
-      <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">
-        {meta}
-      </span>
-      <Button
-        type="button"
-        variant="outline"
-        className="min-h-11 shrink-0 px-3"
-        onClick={onRestore}
-      >
-        <RotateCcw aria-hidden />
-        恢复
-      </Button>
-      <Button
-        type="button"
-        variant="ghost"
-        className="min-h-11 shrink-0 px-3 text-destructive hover:bg-destructive/10 hover:text-destructive"
-        title="彻底删除（仅当没有作答记录与作业引用时可用）"
-        onClick={onPurge}
-      >
-        <Trash2 aria-hidden />
-        彻底删除…
-      </Button>
-    </li>
-  );
-}
-
-// ---------- 批量操作栏 / 弹层 ----------
-
-/** 列表工具栏：左侧全选，选中 > 0 时展开批量操作（§4-2） */
-function BatchBar({
-  count,
-  actions,
-  children,
-}: {
-  count: number;
-  actions: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="flex min-h-11 flex-wrap items-center gap-2 border-b border-border pb-2">
-      {children}
-      {count > 0 ? (
-        <span className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-muted-foreground">已选 {count} 项</span>
-          {actions}
-        </span>
-      ) : null}
-    </div>
-  );
-}
-
-/** 批量移动到文件夹弹层（null = 未归类） */
-function BatchMoveDialog({
-  folders,
-  pending,
-  onCancel,
-  onConfirm,
-}: {
-  folders: { id: string; name: string }[];
-  pending: boolean;
-  onCancel: () => void;
-  onConfirm: (folderId: string | null) => void;
-}) {
-  const [folderId, setFolderId] = useState<string>("none");
-  return (
-    <Dialog open onOpenChange={(open) => (open ? undefined : onCancel())}>
-      <DialogContent className="max-w-md">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <FolderInput aria-hidden className="size-4 text-muted-foreground" />
-            移动到文件夹
-          </DialogTitle>
-          <DialogDescription>
-            选中的资源将移动到目标文件夹（移入「未归类」= 不属于任何文件夹）。
-          </DialogDescription>
-        </DialogHeader>
-        <div className="space-y-1.5">
-          <label htmlFor="batch-move-folder" className="text-sm font-medium">
-            目标文件夹
-          </label>
-          <Select value={folderId} onValueChange={setFolderId}>
-            <SelectTrigger
-              id="batch-move-folder"
-              aria-label="目标文件夹"
-              className="min-h-11 w-full"
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="none">未归类</SelectItem>
-              {folders.map((folder) => (
-                <SelectItem key={folder.id} value={folder.id}>
-                  {folder.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <DialogFooter>
-          <Button
-            type="button"
-            variant="outline"
-            className="min-h-11 px-5"
-            onClick={onCancel}
-            disabled={pending}
-          >
-            取消
-          </Button>
-          <Button
-            type="button"
-            className="min-h-11 px-5"
-            disabled={pending}
-            onClick={() => onConfirm(folderId === "none" ? null : folderId)}
-          >
-            {pending ? "移动中…" : "移动"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-/** 批量加入课程弹层（courseId + 可见开关；重复跳过） */
-function BatchCourseDialog({
-  kind,
-  ids,
-  pending,
-  onCancel,
-  onConfirm,
-}: {
-  kind: "lecture" | "unit";
-  ids: string[];
-  pending: boolean;
-  onCancel: () => void;
-  onConfirm: (
-    courseId: string,
-    visible: boolean,
-    parentId: string | null,
-  ) => void;
-}) {
-  const coursesQuery = useContentTree();
-  const [courseId, setCourseId] = useState("");
-  const [visible, setVisible] = useState(true);
-  const [parentId, setParentId] = useState("");
-  const courses = coursesQuery.data?.courses ?? [];
-  const effectiveCourseId = courseId || courses[0]?.id || "";
-  const detailQuery = useCourseDetail(effectiveCourseId);
-  return (
-    <Dialog open onOpenChange={(open) => (open ? undefined : onCancel())}>
-      <DialogContent className="max-w-md">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <ClipboardList
-              aria-hidden
-              className="size-4 text-muted-foreground"
-            />
-            加入课程
-          </DialogTitle>
-          <DialogDescription>
-            选中的{kind === "unit" ? "单元" : "讲义"}将追加到课程目录末尾；
-            已在本课程中的会自动跳过。
-          </DialogDescription>
-        </DialogHeader>
-        {coursesQuery.isPending ? (
-          <p className="text-sm text-muted-foreground">正在加载课程…</p>
-        ) : coursesQuery.isError ? (
-          <p role="alert" className="text-sm text-destructive">
-            课程加载失败，请关闭后重试
-          </p>
-        ) : courses.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            还没有课程。请先在课程页创建。
-          </p>
-        ) : (
-          <div className="space-y-3">
-            <div className="space-y-1.5">
-              <label htmlFor="batch-course" className="text-sm font-medium">
-                目标课程
-              </label>
-              <Select
-                value={effectiveCourseId}
-                onValueChange={(val) => {
-                  setCourseId(val);
-                  setParentId("");
-                }}
-              >
-                <SelectTrigger
-                  id="batch-course"
-                  aria-label="目标课程"
-                  className="min-h-11 w-full"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {courses.map((course) => (
-                    <SelectItem key={course.id} value={course.id}>
-                      {course.title}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="flex flex-col gap-1.5 text-sm">
-              <label htmlFor="batch-course-parent">课程内位置</label>
-              <Select
-                value={parentId}
-                disabled={detailQuery.isPending || detailQuery.isError}
-                onValueChange={setParentId}
-              >
-                <SelectTrigger
-                  id="batch-course-parent"
-                  aria-label="课程内位置"
-                  className="min-h-11 w-full"
-                >
-                  <SelectValue placeholder="根目录（未分组）" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="">根目录（未分组）</SelectItem>
-                  {catalogTreeRows(detailQuery.data?.items ?? [])
-                    .filter((row) => row.item.kind === "section")
-                    .map((row) => (
-                      <SelectItem key={row.item.id} value={row.item.id}>
-                        {row.path}
-                      </SelectItem>
-                    ))}
-                </SelectContent>
-              </Select>
-            </div>
-            {detailQuery.isError && (
-              <p role="alert" className="text-sm text-destructive">
-                目录加载失败，
-                <Button
-                  variant="ghost"
-                  onClick={() => void detailQuery.refetch()}
-                >
-                  重试
-                </Button>
-              </p>
-            )}
-            <label className="flex min-h-11 items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={visible}
-                onChange={(e) => setVisible(e.target.checked)}
-                className="size-5 accent-primary"
-              />
-              添加后对学生可见
-            </label>
-          </div>
-        )}
-        <DialogFooter>
-          <Button
-            type="button"
-            variant="outline"
-            className="min-h-11 px-5"
-            onClick={onCancel}
-            disabled={pending}
-          >
-            取消
-          </Button>
-          <Button
-            type="button"
-            className="min-h-11 px-5"
-            disabled={
-              pending ||
-              effectiveCourseId.length === 0 ||
-              detailQuery.isPending ||
-              detailQuery.isError
-            }
-            onClick={() =>
-              onConfirm(effectiveCourseId, visible, parentId || null)
-            }
-          >
-            {pending ? "添加中…" : `加入（${ids.length} 项）`}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-/** 批量发布到共享确认弹层（快照语义说明，与单项发布确认弹层同一口径，D16） */
-function BatchPublishDialog({
-  kind,
-  ids,
-  pending,
-  onCancel,
-  onConfirm,
-}: {
-  kind: "lecture" | "unit";
-  ids: string[];
-  pending: boolean;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
-  const kindLabel = kind === "unit" ? "单元" : "讲义";
-  return (
-    <Dialog open onOpenChange={(open) => (open ? undefined : onCancel())}>
-      <DialogContent className="max-w-md">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <Share2 aria-hidden className="size-4 text-muted-foreground" />
-            发布 {ids.length} 个{kindLabel}到共享目录？
-          </DialogTitle>
-          <DialogDescription>
-            每个选中的{kindLabel}都会生成一份独立的快照文件（与「导出
-            Markdown」同一格式），其他老师可在「共享」页查看并导入。
-          </DialogDescription>
-        </DialogHeader>
-        <p className="rounded-lg bg-muted/50 px-3 py-2.5 text-sm text-muted-foreground">
-          发布的是当前<strong className="text-foreground">已保存内容</strong>的
-          <strong className="text-foreground">快照副本</strong>
-          ——发布后继续修改源{kindLabel}，已发布文件不受影响。
-        </p>
-        <DialogFooter>
-          <Button
-            type="button"
-            variant="outline"
-            className="min-h-11 px-5"
-            onClick={onCancel}
-            disabled={pending}
-          >
-            取消
-          </Button>
-          <Button
-            type="button"
-            className="min-h-11 px-5"
-            disabled={pending}
-            onClick={onConfirm}
-          >
-            {pending ? (
-              "发布中…"
-            ) : (
-              <>
-                <Share2 aria-hidden />
-                确认发布（{ids.length} 项）
-              </>
-            )}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-// ---------- 三态 ----------
-
-// 供 App.tsx 路由级懒加载
 export default LibraryPage;

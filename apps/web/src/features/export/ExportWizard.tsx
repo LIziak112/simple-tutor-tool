@@ -1,12 +1,9 @@
 import {
   LEARNING_PACK_CUSTOM_PROMPT_MAX,
-  LEARNING_PACK_DAYS_DEFAULT,
   LEARNING_PACK_GOAL_LABELS,
   LEARNING_PACK_MAX_LECTURES,
-  type LearningPackExportRequest,
   type LearningPackGoal,
   type LearningPackPreviewData,
-  learningPackExportRequestSchema,
   NOTE_PHASE_LABELS,
   NOTE_PHASE_ORDER,
   type NotePhase,
@@ -21,19 +18,10 @@ import {
   Search,
   TriangleAlert,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router";
-import { z } from "zod";
+import { useState } from "react";
 import { ErrorRetry } from "@/components/ErrorRetry";
 import { SplitWorkbench } from "@/components/shell/SplitWorkbench";
 import { Button } from "@/components/ui/button";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import {
   Dialog,
   DialogContent,
@@ -43,6 +31,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { useTeacherAssignments } from "@/features/assignments/assignment-queries";
 import { DiscardConfirmDialog } from "@/features/assignments/DiscardConfirmDialog";
 import { useTeacherCourses } from "@/features/courses/course-queries";
@@ -50,403 +45,29 @@ import {
   GOAL_OPTIONS,
   QUESTION_LEVEL_OPTIONS,
 } from "@/features/export/export-wizard-options";
-import { requestBuildErrorTextOf } from "@/features/export/request-build-error";
 import { useLibraryLectures } from "@/features/library/library-queries";
 import type { OutlineItem } from "@/features/markdown/outline";
-import {
-  usePortalClients,
-  usePortalRoutes,
-} from "@/features/runtime/portal-runtime";
+import { usePortalClients } from "@/features/runtime/portal-runtime";
 import { useStudents } from "@/features/students/student-queries";
-
+import { ExportLiveSummaryCard } from "./ExportLiveSummaryCard";
 import { useLearningPackPreview, useLectureOutline } from "./export-queries";
-
-/**
- * 「导出给 AI」五步向导（T4.4，D14–D18；契约 learning-pack.ts 是请求的
- * 单一事实来源）：
- * - ① 范围：学生多选（勾选顺序 = 化名编号顺序，D16）+ 课程 / 作业叠加筛选
- *   （可选，交叉）+ 时间范围（7/30/90/全部，默认 30 与学情页 D5 一致）；
- * - ② 内容模块：分组卡片——讲义（资源库候选集，逐篇展开 H2/H3 目录勾选
- *   小节，空勾选 = 仅大纲）、题目三层（不含 / 仅题干 / +参考答案 / +解析，
- *   单选升级式）、逐题作答、作答汇总、手写 PNG（默认关）、学习痕迹；
- *   手写证据（v2 数据包，T6R.16 新增）；历次口径为固定说明（D15，非开关）；
- * - ③ 任务目标：五模板卡片（文案与 docs/dsl/学情分析提示词.md 同源；T6R.16
- *   新增「逐题评析」）+ 自定义附加段（customPrompt，追加在 prompt.md「教师附加要求」）；
- * - ④ 隐私：化名默认开；「包含真实姓名」开关需二次确认（确认即
- *   privacy.anonymize=false，D16）；
- * - ⑤ 预览：preview 接口文件清单 + 预估大小 + 证据图缩略；overLimit → 禁用下载
- *   并给精简方向（减学生 / 减 ink / 缩时间，D18）；「生成并下载」POST zip 流
- *   （回传 asOf 固定选择）。
- * 步骤可回退且保留状态；改前步后再进⑤自动重新预览；未完成离开需确认。
- * 三态齐全，触控目标 ≥44px。
- */
+import {
+  DAYS_OPTIONS,
+  type DaysValue,
+  useLearningPackBuilder,
+} from "./use-learning-pack-builder";
 
 const STEP_LABELS = ["① 范围", "② 内容", "③ 目标", "④ 隐私", "⑤ 预览"] as const;
-
-/** 时间范围快捷项（与学情页 AnalyticsFilterBar 同组，默认 30 天） */
-const DAYS_OPTIONS = [
-  { value: 7, label: "最近 7 天" },
-  { value: 30, label: "最近 30 天" },
-  { value: 90, label: "最近 90 天" },
-  { value: "all", label: "全部" },
-] as const;
-
-type DaysValue = (typeof DAYS_OPTIONS)[number]["value"];
-
-/** preview 缩略图直出白名单（闸门 F9）：downloadUrl 只信同源教师端 note-versions 端点 */
 
 /** 缩略图渲染上限（闸门 F10）：超出提示下载数据包查看；标题计数仍用全长 */
 const EVIDENCE_THUMB_LIMIT = 60;
 
-/** buildRequest 组装失败的中文提示（闸门 F1③：ZodError 首条 issue；防原始
- * JSON 错误串直接怼给教师） */
-
-/** 五模板卡片（标题用契约 LEARNING_PACK_GOAL_LABELS 单一来源；描述与
- * docs/dsl/学情分析提示词.md 的模板要点一致） */
-
-/** 题目三层选项（不含 / 递进三层；文案对齐 prompt 模板的数据说明） */
-
-function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((v, i) => v === b[i]);
-}
-
 export function ExportWizard({
   initialStudentId,
 }: {
-  /** 画像页入口带入的学生 id（第①步预勾选该生，D14 入口口径） */
   initialStudentId: string | null;
 }) {
-  const routes = usePortalRoutes();
-
-  const { downloadLearningPackApi } = usePortalClients();
-
-  const navigate = useNavigate();
-  const studentsQuery = useStudents(true);
-  const coursesQuery = useTeacherCourses(false);
-  const assignmentsQuery = useTeacherAssignments(undefined, true);
-  const lecturesQuery = useLibraryLectures({});
-  const previewMutation = useLearningPackPreview();
-
-  // ---------- 向导状态（各步独立 useState；回退不重置） ----------
-  const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
-  const initialStudentIds = useMemo(
-    () => (initialStudentId !== null ? [initialStudentId] : []),
-    [initialStudentId],
-  );
-  /** 学生勾选顺序数组（顺序即化名编号顺序，D16） */
-  const [studentIds, setStudentIds] = useState<string[]>(initialStudentIds);
-  const [courseId, setCourseId] = useState("");
-  const [assignmentId, setAssignmentId] = useState("");
-  const [days, setDays] = useState<DaysValue>(LEARNING_PACK_DAYS_DEFAULT);
-  /** 讲义勾选：lectureId → 勾选全文的小节 headingIndex 集合（空 = 仅大纲） */
-  const [lecturePicks, setLecturePicks] = useState<
-    ReadonlyMap<string, Set<number>>
-  >(new Map());
-  const [questionLevel, setQuestionLevel] = useState<
-    "stem" | "answer" | "solution" | null
-  >(null);
-  const [responses, setResponses] = useState(false);
-  const [summaries, setSummaries] = useState(false);
-  const [ink, setInk] = useState(false);
-  const [traces, setTraces] = useState(false);
-  const [goal, setGoal] = useState<LearningPackGoal>("diagnose-weakness");
-  const [customPrompt, setCustomPrompt] = useState("");
-  /** 化名开关（D16 默认开；关闭 =「包含真实姓名」，需二次确认） */
-  const [anonymize, setAnonymize] = useState(true);
-
-  // ---------- 手写证据（v2 数据包，T6R.16 新增） ----------
-  const [evidenceEnabled, setEvidenceEnabled] = useState(false);
-  const [evidencePhases, setEvidencePhases] = useState<NotePhase[]>([
-    "scratch",
-  ]);
-  const [goalAutoMessage, setGoalAutoMessage] = useState<string | null>(null);
-  const [evidenceBlockedMessage, setEvidenceBlockedMessage] = useState<
-    string | null
-  >(null);
-
-  // ---------- 下载态（⑤；防重复点击） ----------
-  const [downloading, setDownloading] = useState(false);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
-  const [downloadedFile, setDownloadedFile] = useState<string | null>(null);
-
-  /** 预览请求组装失败（闸门 F1③：buildRequest 抛错不冒泡成渲染崩溃） */
-  const [previewBuildError, setPreviewBuildError] = useState<string | null>(
-    null,
-  );
-
-  // ---------- 离开守卫 ----------
-  const [confirmExit, setConfirmExit] = useState(false);
-  /** 下载成功后向导视为完成：退出不再确认 */
-  const completed = downloadedFile !== null;
-
-  const dirty =
-    !arraysEqual(studentIds, initialStudentIds) ||
-    courseId !== "" ||
-    assignmentId !== "" ||
-    days !== LEARNING_PACK_DAYS_DEFAULT ||
-    lecturePicks.size > 0 ||
-    questionLevel !== null ||
-    responses ||
-    summaries ||
-    ink ||
-    traces ||
-    evidenceEnabled ||
-    !arraysEqual(evidencePhases, ["scratch"]) ||
-    goal !== "diagnose-weakness" ||
-    customPrompt.trim().length > 0 ||
-    !anonymize;
-
-  // 刷新 / 关闭标签页 / 外部跳转：dirty 且未完成时浏览器原生确认
-  useEffect(() => {
-    if (!dirty || completed) return;
-    const handler = (event: BeforeUnloadEvent): void => {
-      event.preventDefault();
-      // Chrome 需要 returnValue 非空才弹确认
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [dirty, completed]);
-
-  /** 页内退出（返回学情总览）：dirty 先确认（§4-5 不丢工作） */
-  function requestExit(): void {
-    if (downloading) return;
-    if (dirty && !completed) {
-      setConfirmExit(true);
-      return;
-    }
-    navigate(routes.management("insights"));
-  }
-
-  // ---------- 请求组装（与契约 learning-pack.ts 一一对应） ----------
-  /**
-   * 构造**输入形状**对象后经契约 schema.parse 填默认（缺省单源：evidence/
-   * evidencePhases/days 等默认只在契约定义，前端不硬编码第二份——与服务端
-   * MCP packRequestDefaults 同款口径，T6R.16 挂账④）。asOf（闸门 F7）作为
-   * 可选参数一并进 parse——下载侧把 preview 回传的 asOf 经此传入，不再在
-   * parse 之后浅拷贝拼装。
-   */
-  function buildRequest(
-    options: { asOf?: string } = {},
-  ): LearningPackExportRequest {
-    // 规范序常量引契约单源（闸门 F8：NOTE_PHASE_ORDER，勿手写副本）
-    const normalizedPhases = NOTE_PHASE_ORDER.filter((p) =>
-      evidencePhases.includes(p),
-    );
-    return learningPackExportRequestSchema.parse({
-      ...(evidenceEnabled || goal === "per-question-review"
-        ? { packVersion: 2 }
-        : {}),
-      scope: {
-        ...(studentIds.length > 0 ? { studentIds } : {}),
-        ...(courseId !== "" ? { courseId } : {}),
-        ...(assignmentId !== "" ? { assignmentId } : {}),
-        days,
-      },
-      modules: {
-        lectures: [...lecturePicks.entries()].map(([lectureId, sections]) => ({
-          lectureId,
-          sectionIndexes: [...sections].sort((a, b) => a - b),
-        })),
-        ...(questionLevel !== null ? { questions: questionLevel } : {}),
-        responses,
-        summaries,
-        ink,
-        traces,
-        ...(evidenceEnabled
-          ? {
-              evidence: true,
-              evidencePhases: normalizedPhases,
-            }
-          : {}),
-      },
-      goal,
-      privacy: { anonymize },
-      ...(customPrompt.trim().length > 0
-        ? { customPrompt: customPrompt.trim() }
-        : {}),
-      ...(options.asOf !== undefined ? { asOf: options.asOf } : {}),
-    });
-  }
-
-  /** 至少一个内容模块（与契约 superRefine 同式：ink 与 evidence 只是附件开关不算） */
-  const hasContentModule =
-    lecturePicks.size > 0 ||
-    questionLevel !== null ||
-    responses ||
-    summaries ||
-    traces;
-
-  const nextDisabled =
-    step === 1
-      ? studentIds.length === 0
-      : step === 2
-        ? // 闸门 F1①：证据附件挂在逐题作答行上（契约 superRefine 同式）——
-          // 开证据但未勾逐题作答时禁用下一步，防走完向导才被服务端 400 打回
-          !hasContentModule || (evidenceEnabled && !responses)
-        : false;
-
-  /** 进入第⑤步：重新发起预览（改前步后再进自动刷新，D14⑤） */
-  function goToPreview(): void {
-    previewMutation.reset();
-    setPreviewBuildError(null);
-    try {
-      previewMutation.mutate(buildRequest());
-    } catch (err) {
-      // 闸门 F1③：组装失败转预览错误态（ErrorRetry 形态，可重试）
-      setPreviewBuildError(requestBuildErrorTextOf(err));
-    }
-    setStep(5);
-  }
-
-  function handleNext(): void {
-    if (step === 4) {
-      goToPreview();
-      return;
-    }
-    setStep((step + 1) as 2 | 3 | 4);
-  }
-
-  async function handleDownload(): Promise<void> {
-    if (downloading || previewMutation.data?.overLimit === true) return;
-    setDownloading(true);
-    setDownloadError(null);
-    try {
-      // 闸门 F7：asOf 随 buildRequest 一起过契约 parse（钉住 preview 的选择）
-      const request = buildRequest(
-        previewMutation.data?.asOf !== undefined
-          ? { asOf: previewMutation.data.asOf }
-          : {},
-      );
-      const filename = await downloadLearningPackApi(request);
-      setDownloadedFile(filename);
-    } catch (err) {
-      // 闸门 F1③：ZodError 转中文（原始 JSON 错误串不给教师看）
-      setDownloadError(
-        err instanceof z.ZodError
-          ? requestBuildErrorTextOf(err)
-          : err instanceof Error
-            ? err.message
-            : "下载失败，请稍后重试",
-      );
-    } finally {
-      setDownloading(false);
-    }
-  }
-
-  function handleEvidenceToggle(checked: boolean): void {
-    if (!checked && goal === "per-question-review") {
-      setEvidenceBlockedMessage("逐题评析依赖证据附件，请先改选其他任务目标");
-      return;
-    }
-    setEvidenceBlockedMessage(null);
-    setEvidenceEnabled(checked);
-    if (checked && evidencePhases.length === 0) {
-      setEvidencePhases(["scratch"]);
-    }
-  }
-
-  function handleTogglePhase(phase: NotePhase, checked: boolean): void {
-    if (checked) {
-      setEvidencePhases((prev) =>
-        prev.includes(phase) ? prev : [...prev, phase],
-      );
-    } else {
-      if (evidencePhases.length <= 1 && evidencePhases.includes(phase)) {
-        return;
-      }
-      setEvidencePhases((prev) => prev.filter((p) => p !== phase));
-    }
-  }
-
-  function handleGoalChange(newGoal: LearningPackGoal): void {
-    setGoal(newGoal);
-    if (newGoal === "per-question-review") {
-      // 闸门 F1②：逐题评析同时需要证据附件（v2）与逐题作答（附件挂载行），
-      // 两项各自缺一补一；均已在位时不提示（e2e 断言证据已开场景无此提示）
-      const autoEvidence = !evidenceEnabled;
-      const autoResponses = !responses;
-      if (autoEvidence) {
-        setEvidenceEnabled(true);
-        if (evidencePhases.length === 0) {
-          setEvidencePhases(["scratch"]);
-        }
-      }
-      if (autoResponses) {
-        setResponses(true);
-      }
-      if (autoEvidence || autoResponses) {
-        setGoalAutoMessage(
-          "逐题评析需要 v2 证据附件与逐题作答，已自动开启并勾选",
-        );
-      }
-    } else {
-      setGoalAutoMessage(null);
-      setEvidenceBlockedMessage(null);
-    }
-  }
-
-  // ---------- 学生勾选 ----------
-  function toggleStudent(id: string, checked: boolean): void {
-    setStudentIds((prev) =>
-      checked ? [...prev, id] : prev.filter((v) => v !== id),
-    );
-  }
-
-  // ---------- 讲义勾选 ----------
-  function toggleLecture(lectureId: string, picked: boolean): void {
-    setLecturePicks((prev) => {
-      const next = new Map(prev);
-      if (picked) {
-        if (next.size >= LEARNING_PACK_MAX_LECTURES && !next.has(lectureId)) {
-          return prev; // 单包篇数上限（防御；正常操作远达不到）
-        }
-        next.set(lectureId, new Set());
-      } else {
-        next.delete(lectureId);
-      }
-      return next;
-    });
-  }
-
-  function toggleSection(
-    lectureId: string,
-    index: number,
-    checked: boolean,
-  ): void {
-    setLecturePicks((prev) => {
-      const next = new Map(prev);
-      const sections = new Set(next.get(lectureId) ?? []);
-      if (checked) {
-        sections.add(index);
-      } else {
-        sections.delete(index);
-      }
-      next.set(lectureId, sections); // 勾小节自动纳入该讲义
-      return next;
-    });
-  }
-
-  function setAllSections(
-    lectureId: string,
-    outline: readonly OutlineItem[],
-    checked: boolean,
-  ): void {
-    setLecturePicks((prev) => {
-      const next = new Map(prev);
-      next.set(
-        lectureId,
-        checked ? new Set(outline.map((_, i) => i)) : new Set(),
-      );
-      return next;
-    });
-  }
-
-  const courseName =
-    coursesQuery.data?.courses.find((c) => c.id === courseId)?.name ?? null;
-  const assignmentTitle =
-    assignmentsQuery.data?.assignments.find((a) => a.id === assignmentId)
-      ?.title ?? null;
+  const pack = useLearningPackBuilder(initialStudentId);
 
   return (
     <section className="teacher-page flex flex-col gap-6">
@@ -460,9 +81,9 @@ export function ExportWizard({
           {STEP_LABELS.map((label, index) => (
             <li
               key={label}
-              aria-current={step === index + 1 ? "step" : undefined}
+              aria-current={pack.step === index + 1 ? "step" : undefined}
               className={
-                step === index + 1
+                pack.step === index + 1
                   ? "font-semibold text-primary"
                   : "text-muted-foreground"
               }
@@ -478,141 +99,95 @@ export function ExportWizard({
         </ol>
       </header>
 
-      {step < 5 && (
+      {pack.step < 5 && (
         <SplitWorkbench
           asideAriaLabel="当前导出勾选摘要"
           aside={
-            <div className="space-y-3 rounded-xl border border-border bg-card p-4 text-xs leading-relaxed">
-              <p className="flex items-center gap-1.5 font-semibold text-foreground">
-                <FileArchive aria-hidden className="size-4 shrink-0 text-primary" />
-                <span>当前勾选实时摘要</span>
-              </p>
-              <dl className="space-y-2 border-t border-border pt-2.5">
-                <div className="flex justify-between gap-2">
-                  <dt className="text-muted-foreground">已选学生</dt>
-                  <dd className="font-medium tabular-nums">{studentIds.length} 人</dd>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <dt className="text-muted-foreground">限定课程</dt>
-                  <dd className="truncate font-medium">{courseName ?? "不限"}</dd>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <dt className="text-muted-foreground">限定作业</dt>
-                  <dd className="truncate font-medium">{assignmentTitle ?? "不限"}</dd>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <dt className="text-muted-foreground">时间窗口</dt>
-                  <dd className="font-medium">
-                    {days === "all" ? "全部时间" : `最近 ${days} 天`}
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <dt className="text-muted-foreground">任务模板</dt>
-                  <dd className="font-medium">{LEARNING_PACK_GOAL_LABELS[goal]}</dd>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <dt className="text-muted-foreground">隐私保护</dt>
-                  <dd className="font-medium">
-                    {anonymize ? "学生化名脱敏" : "包含真实姓名"}
-                  </dd>
-                </div>
-              </dl>
-              <p className="border-t border-border pt-2 text-[11px] text-muted-foreground">
-                内容模块：
-                {moduleSummaryText({
-                  lectures: lecturePicks.size,
-                  questionLevel,
-                  responses,
-                  summaries,
-                  ink,
-                  traces,
-                  evidence: evidenceEnabled,
-                  evidencePhases,
-                })}
-              </p>
-            </div>
+            <ExportLiveSummaryCard
+              studentCount={pack.studentIds.length}
+              courseName={pack.courseName}
+              assignmentTitle={pack.assignmentTitle}
+              days={pack.days}
+              goal={pack.goal}
+              anonymize={pack.anonymize}
+              moduleSummary={pack.currentModuleSummary}
+            />
           }
         >
-          {step === 1 && (
+          {pack.step === 1 && (
             <StepScope
-              studentsQuery={studentsQuery}
-              coursesQuery={coursesQuery}
-              assignmentsQuery={assignmentsQuery}
-              studentIds={studentIds}
-              courseId={courseId}
-              assignmentId={assignmentId}
-              days={days}
-              onToggleStudent={toggleStudent}
-              onCourseChange={setCourseId}
-              onAssignmentChange={setAssignmentId}
-              onDaysChange={setDays}
+              studentsQuery={pack.studentsQuery}
+              coursesQuery={pack.coursesQuery}
+              assignmentsQuery={pack.assignmentsQuery}
+              studentIds={pack.studentIds}
+              courseId={pack.courseId}
+              assignmentId={pack.assignmentId}
+              days={pack.days}
+              onToggleStudent={pack.toggleStudent}
+              onCourseChange={pack.setCourseId}
+              onAssignmentChange={pack.setAssignmentId}
+              onDaysChange={pack.setDays}
             />
           )}
 
-          {step === 2 && (
+          {pack.step === 2 && (
             <StepModules
-              lecturesQuery={lecturesQuery}
-              lecturePicks={lecturePicks}
-              questionLevel={questionLevel}
-              responses={responses}
-              summaries={summaries}
-              ink={ink}
-              traces={traces}
-              evidenceEnabled={evidenceEnabled}
-              evidencePhases={evidencePhases}
-              evidenceBlockedMessage={evidenceBlockedMessage}
-              onToggleLecture={toggleLecture}
-              onToggleSection={toggleSection}
-              onSetAllSections={setAllSections}
-              onQuestionLevelChange={setQuestionLevel}
-              onResponsesChange={setResponses}
-              onSummariesChange={setSummaries}
-              onInkChange={setInk}
-              onTracesChange={setTraces}
-              onEvidenceToggle={handleEvidenceToggle}
-              onTogglePhase={handleTogglePhase}
+              lecturesQuery={pack.lecturesQuery}
+              lecturePicks={pack.lecturePicks}
+              questionLevel={pack.questionLevel}
+              responses={pack.responses}
+              summaries={pack.summaries}
+              ink={pack.ink}
+              traces={pack.traces}
+              evidenceEnabled={pack.evidenceEnabled}
+              evidencePhases={pack.evidencePhases}
+              evidenceBlockedMessage={pack.evidenceBlockedMessage}
+              onToggleLecture={pack.toggleLecture}
+              onToggleSection={pack.toggleSection}
+              onSetAllSections={pack.setAllSections}
+              onQuestionLevelChange={pack.setQuestionLevel}
+              onResponsesChange={pack.setResponses}
+              onSummariesChange={pack.setSummaries}
+              onInkChange={pack.setInk}
+              onTracesChange={pack.setTraces}
+              onEvidenceToggle={pack.handleEvidenceToggle}
+              onTogglePhase={pack.handleTogglePhase}
             />
           )}
 
-          {step === 3 && (
+          {pack.step === 3 && (
             <StepGoal
-              goal={goal}
-              customPrompt={customPrompt}
-              goalAutoMessage={goalAutoMessage}
-              onGoalChange={handleGoalChange}
-              onCustomPromptChange={setCustomPrompt}
+              goal={pack.goal}
+              customPrompt={pack.customPrompt}
+              goalAutoMessage={pack.goalAutoMessage}
+              onGoalChange={pack.handleGoalChange}
+              onCustomPromptChange={pack.setCustomPrompt}
             />
           )}
 
-          {step === 4 && (
-            <StepPrivacy anonymize={anonymize} onAnonymizeChange={setAnonymize} />
+          {pack.step === 4 && (
+            <StepPrivacy
+              anonymize={pack.anonymize}
+              onAnonymizeChange={pack.setAnonymize}
+            />
           )}
         </SplitWorkbench>
       )}
 
-      {step === 5 && (
+      {pack.step === 5 && (
         <StepPreview
-          previewMutation={previewMutation}
-          previewBuildError={previewBuildError}
-          studentCount={studentIds.length}
-          courseName={courseName}
-          assignmentTitle={assignmentTitle}
-          moduleSummary={moduleSummaryText({
-            lectures: lecturePicks.size,
-            questionLevel,
-            responses,
-            summaries,
-            ink,
-            traces,
-            evidence: evidenceEnabled,
-            evidencePhases,
-          })}
-          downloading={downloading}
-          downloadedFile={downloadedFile}
-          downloadError={downloadError}
-          onRetryPreview={goToPreview}
-          onDownload={() => void handleDownload()}
-          onFinish={() => navigate(routes.management("insights"))}
+          previewMutation={pack.previewMutation}
+          previewBuildError={pack.previewBuildError}
+          studentCount={pack.studentIds.length}
+          courseName={pack.courseName}
+          assignmentTitle={pack.assignmentTitle}
+          moduleSummary={pack.currentModuleSummary}
+          downloading={pack.downloading}
+          downloadedFile={pack.downloadedFile}
+          downloadError={pack.downloadError}
+          onRetryPreview={pack.goToPreview}
+          onDownload={() => void pack.handleDownload()}
+          onFinish={() => pack.navigate(pack.routes.management("insights"))}
         />
       )}
 
@@ -621,79 +196,43 @@ export function ExportWizard({
           type="button"
           variant="outline"
           className="min-h-11"
-          onClick={requestExit}
-          disabled={downloading}
+          onClick={pack.requestExit}
+          disabled={pack.downloading}
         >
           取消
         </Button>
-        {step > 1 && (
+        {pack.step > 1 && (
           <Button
             type="button"
             variant="outline"
             className="min-h-11"
-            onClick={() => setStep((step - 1) as 1 | 2 | 3 | 4)}
-            disabled={downloading}
+            onClick={() => pack.setStep((pack.step - 1) as 1 | 2 | 3 | 4)}
+            disabled={pack.downloading}
           >
             上一步
           </Button>
         )}
-        {step < 5 && (
+        {pack.step < 5 && (
           <Button
             type="button"
             className="min-h-11 px-4"
-            disabled={nextDisabled}
-            onClick={handleNext}
+            disabled={pack.nextDisabled}
+            onClick={pack.handleNext}
           >
             下一步
           </Button>
         )}
       </footer>
 
-      {confirmExit && (
+      {pack.confirmExit && (
         <DiscardConfirmDialog
           description="离开后本次向导的范围、模块勾选与填写内容都会丢失。"
-          onCancel={() => setConfirmExit(false)}
-          onDiscard={() => navigate(routes.management("insights"))}
+          onCancel={() => pack.setConfirmExit(false)}
+          onDiscard={() => pack.navigate(pack.routes.management("insights"))}
         />
       )}
     </section>
   );
-}
-
-/** ⑤步顶部回显：本次导出内容概要（一眼核对再下载） */
-function moduleSummaryText(modules: {
-  lectures: number;
-  questionLevel: "stem" | "answer" | "solution" | null;
-  responses: boolean;
-  summaries: boolean;
-  ink: boolean;
-  traces: boolean;
-  evidence?: boolean;
-  evidencePhases?: readonly NotePhase[];
-}): string {
-  const parts: string[] = [];
-  if (modules.lectures > 0) parts.push(`讲义 ${modules.lectures} 篇`);
-  if (modules.questionLevel !== null) {
-    parts.push(
-      modules.questionLevel === "stem"
-        ? "题目（仅题干）"
-        : modules.questionLevel === "answer"
-          ? "题目（含参考答案）"
-          : "题目（含解析）",
-    );
-  }
-  if (modules.responses) parts.push("逐题作答与评语");
-  if (modules.summaries) parts.push("作答汇总");
-  if (modules.traces) parts.push("学习痕迹");
-  if (modules.ink) parts.push("手写 PNG");
-  if (modules.evidence) {
-    // 阶段中文标签引契约单源（闸门 F8：NOTE_PHASE_LABELS）
-    const phaseNames = (modules.evidencePhases ?? ["scratch"]).map(
-      (p) => NOTE_PHASE_LABELS[p],
-    );
-    parts.push(`手写证据（${phaseNames.join("/")}）`);
-  }
-  return parts.length > 0 ? parts.join(" · ") : "（未勾选任何内容模块）";
 }
 
 // ---------- 第①步：范围 ----------
