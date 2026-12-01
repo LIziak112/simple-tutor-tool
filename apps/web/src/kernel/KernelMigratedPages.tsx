@@ -1,8 +1,8 @@
 /**
  * Migrated Legacy Portal Routes -> Decoupled 3-Kernel / 4-DB Pages
  *
- * Replaces all legacy execution, grading, ink, wrong-book, and student-AI pages in `App.tsx`
- * with zero imports from `apps/web/src/features/{ink,annotation,student-ai,attempt,teacher-attempts}`.
+ * Replaces execution & grading routes in `App.tsx` with zero imports from
+ * `apps/web/src/features/{ink,annotation,student-ai,attempt,teacher-attempts}`.
  */
 import { OwnClassKernelClient } from "@ownclass/web-sdk";
 import {
@@ -15,15 +15,16 @@ import { BookX, Bot, PenLine } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { z } from "zod";
+import { AttemptStickyActionBar } from "../components/patterns/AttemptStickyActionBar.js";
 import { EmptyState } from "../components/patterns/EmptyState.js";
 import { PageHeader } from "../components/patterns/PageHeader.js";
 import { PageShellContainer } from "../components/patterns/PageShellContainer.js";
-import { SectionCard } from "../components/patterns/SectionCard.js";
 import { Badge } from "../components/ui/badge.js";
 import { Button } from "../components/ui/button.js";
 import { Input } from "../components/ui/input.js";
 import { Skeleton } from "../components/ui/skeleton.js";
 import { RichMarkdown } from "../features/markdown/RichMarkdown.js";
+import { useStudentWorkspace } from "../features/student/student-workspace-layout.js";
 import { KernelAiCompanionPanel } from "./KernelAiCompanionPanel.js";
 import { type KernelInkDoc, KernelInkPad } from "./KernelInkPad.js";
 import { KernelRunPage } from "./KernelRunPage.js";
@@ -86,6 +87,7 @@ function KernelCourseRunPage({
   returnUrl,
   returnLabel,
 }: KernelCourseRunPageProps) {
+  useStudentWorkspace();
   const [state, setState] = useState<CourseAttemptState>({ kind: "loading" });
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -228,89 +230,95 @@ function KernelCourseRunPage({
   switch (state.kind) {
     case "loading":
       return (
-        <PageShellContainer width="standard" className="space-y-3">
-          <div className="text-sm text-muted-foreground" role="status">
-            {loadingMessage}
-          </div>
-          <Skeleton className="h-28 w-full rounded-xl" />
-        </PageShellContainer>
+        <div className="mx-auto max-w-[880px] space-y-4 py-8" role="status">
+          <p className="text-sm text-muted-foreground">{loadingMessage}</p>
+          <Skeleton className="h-32 w-full rounded-xl" />
+          <Skeleton className="h-44 w-full rounded-xl" />
+        </div>
       );
     case "error":
       return (
-        <PageShellContainer width="standard" className="space-y-3 text-sm">
-          <div className="text-destructive" role="alert">
+        <div className="mx-auto my-8 max-w-[680px] space-y-3 rounded-xl border border-[var(--status-danger-border)] bg-card p-6 text-sm shadow-[var(--card-shadow)]">
+          <div className="font-medium text-destructive" role="alert">
             加载失败：{state.message}
           </div>
-          <Button asChild variant="outline" className="min-h-11">
+          <Button asChild variant="outline" size="sm">
             <Link to={returnUrl}>{returnLabel}</Link>
           </Button>
-        </PageShellContainer>
+        </div>
       );
     case "ready": {
       const { attempt } = state;
       return (
-        <div>
-          <SectionCard className="m-4 space-y-3" aria-label={sectionLabel}>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h1 className="text-lg font-semibold">{heading}</h1>
-                <p className="text-sm text-muted-foreground">
-                  第 {attempt.attemptNo} 次作答
-                </p>
-              </div>
-              <Button asChild variant="ghost" size="sm">
-                <Link to={returnUrl}>{returnLabel}</Link>
-              </Button>
-            </div>
-            {actionError ? (
-              <p className="text-sm text-destructive" role="alert">
-                {actionError}
-              </p>
-            ) : null}
-            {attempt.submittedAt ? (
-              <p role="status" className="text-sm text-muted-foreground">
-                已交卷，当前为只读结果。
-              </p>
-            ) : (
-              <p className="text-sm text-muted-foreground">
-                题目提交与整卷交卷分开保存。完成全部题目后，才能确认交卷并查看反馈。
-              </p>
-            )}
-            {!attempt.submittedAt ? (
-              <Button
-                type="button"
-                className="min-h-11"
-                disabled={busy || !attempt.allowedActions.submit}
-                onClick={() => {
-                  void submitAttempt(attempt);
-                }}
-              >
-                {busy ? "正在交卷…" : "确认交卷"}
-              </Button>
-            ) : null}
-            {attempt.submittedAt && attempt.allowedActions.redo ? (
-              <Button
-                type="button"
-                variant="outline"
-                className="min-h-11"
-                disabled={busy}
-                onClick={() => {
-                  void redoAttempt(attempt);
-                }}
-              >
-                {busy ? "正在开始…" : "再做一次"}
-              </Button>
-            ) : null}
-          </SectionCard>
+        <div aria-label={sectionLabel}>
           <KernelRunPage
             key={`${attempt.runId}:${generation}`}
             portal="student"
             runIdOverride={attempt.runId}
             reviewAttemptId={attempt.attemptId}
             readOnly={attempt.submittedAt !== null}
+            headerTitle={heading}
+            headerSubtitle={`第 ${attempt.attemptNo} 次作答`}
+            backHref={returnUrl}
+            backLabel={returnLabel}
+            hasFixedBottomBar
             onCommandComplete={() => {
               void refreshAttempt();
             }}
+          />
+
+          <AttemptStickyActionBar
+            variant="fixed-bottom"
+            progressText={
+              <span className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-foreground">
+                  第 {attempt.attemptNo} 次作答
+                </span>
+                {attempt.submittedAt ? (
+                  <Badge variant="success" role="status">
+                    已交卷，当前为只读结果
+                  </Badge>
+                ) : (
+                  <span className="text-xs text-muted-foreground">
+                    各题保存提交后，点击右侧按钮确认整卷交卷
+                  </span>
+                )}
+              </span>
+            }
+            noticesSlot={
+              actionError ? (
+                <p className="text-destructive" role="alert">
+                  {actionError}
+                </p>
+              ) : undefined
+            }
+            actionsSlot={
+              <>
+                {!attempt.submittedAt ? (
+                  <Button
+                    type="button"
+                    disabled={busy || !attempt.allowedActions.submit}
+                    onClick={() => {
+                      void submitAttempt(attempt);
+                    }}
+                  >
+                    {busy ? "正在交卷…" : "确认交卷"}
+                  </Button>
+                ) : null}
+                {attempt.submittedAt && attempt.allowedActions.redo ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => {
+                      void redoAttempt(attempt);
+                    }}
+                  >
+                    {busy ? "正在开始…" : "再做一次"}
+                  </Button>
+                ) : null}
+              </>
+            }
           />
         </div>
       );
@@ -330,6 +338,11 @@ export function KernelStudentLessonRunPage() {
   const querySuffix = courseId
     ? `?courseId=${encodeURIComponent(courseId)}`
     : "";
+  const landingUrl = id
+    ? `/s/lectures/${encodeURIComponent(id)}/lesson${querySuffix}`
+    : courseId
+      ? `/s/courses/${encodeURIComponent(courseId)}`
+      : "/s/lectures";
   return (
     <KernelCourseRunPage
       endpoint={`/api/student/lectures/${encodeURIComponent(id ?? "")}/lesson`}
@@ -337,13 +350,11 @@ export function KernelStudentLessonRunPage() {
       validIdentity={Boolean(id)}
       missingIdentityMessage="缺少讲义 ID。"
       initializationFailureMessage="讲练会话初始化失败。"
-      loadingMessage="正在加载讲练一体内核工作区…"
-      heading="讲练作答"
+      loadingMessage="正在打开边学边练工作区…"
+      heading="边学边练"
       sectionLabel="讲练交卷状态"
-      returnUrl={
-        courseId ? `/s/courses/${encodeURIComponent(courseId)}` : "/s/lectures"
-      }
-      returnLabel={courseId ? "返回课程目录" : "返回讲义列表"}
+      returnUrl={landingUrl}
+      returnLabel="返回讲练概览"
     />
   );
 }
@@ -358,7 +369,7 @@ export function KernelStudentCourseUnitRunPage() {
       validIdentity={Boolean(id && unitId)}
       missingIdentityMessage="缺少课程或练习 ID。"
       initializationFailureMessage="课程练习会话初始化失败。"
-      loadingMessage="正在加载课程练习内核工作区…"
+      loadingMessage="正在打开课程练习工作区…"
       heading="课程练习"
       sectionLabel="课程练习交卷状态"
       returnUrl={returnUrl}
@@ -367,7 +378,7 @@ export function KernelStudentCourseUnitRunPage() {
   );
 }
 
-/** Replaces legacy `/s/settings/ink-feel`, `/t/ink-feel`, `/dev/ink-feel` (`InkFeelPage`) using `@ownclass/ink-kit`. */
+/** Retained export for standalone kernel ink pad tests (`@ownclass/ink-kit`). */
 export function KernelInkFeelPage({
   embedded = false,
 }: {
@@ -401,7 +412,7 @@ export function KernelInkFeelPage({
   );
 }
 
-/** Replaces legacy `/s/wrong` (`StudentWrongQuestionsPage`) backed by Kernel projections + Plane 2 cognitive memories. */
+/** Retained export for `KernelWrongPractice.test.tsx`. */
 export function KernelStudentWrongQuestionsPage() {
   const navigate = useNavigate();
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -640,7 +651,7 @@ const companionTaskListSchema = z.object({
   }),
 });
 
-/** Replaces legacy `/s/settings/ai` (`StudentAiConnectionPage`) backed by Plane 2 `cognitive.db`. */
+/** Retained export for standalone kernel Plane 2 companion queue tests. */
 export function KernelStudentAiPage() {
   const client = useMemo(
     () =>

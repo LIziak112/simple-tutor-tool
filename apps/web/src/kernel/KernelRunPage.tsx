@@ -1,17 +1,20 @@
 /**
- * P0-2: Route-Level Kernel Run Page (Audited & Hardened)
+ * P0-2: Route-Level Kernel Run Page (v11 Focus Cabin)
  *
- * Fixes M-2 & L-1:
  * - Passes `initialView={state.data.initialView}` directly to workspace (single roundtrip!)
  * - Memoizes `publicItemMap` via `useMemo`
+ * - Enters `useStudentWorkspace()` on standalone student `/s/runs/:runId` route
  */
-import { useEffect, useMemo, useState } from 'react';
-import { useParams } from 'react-router';
 import { KERNEL_ID_PATTERN, type RunId } from '@learning-kernel/core';
 import { OwnClassKernelClient, type RunBootstrapData, type ToolPlacementConfig } from '@ownclass/web-sdk';
+import { type ReactNode, useEffect, useMemo, useState } from 'react';
+import { Link, useParams } from 'react-router';
+import { Button } from '@/components/ui/button';
+import { Skeleton } from '@/components/ui/skeleton';
+import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
+import { KernelAttemptReviewPanel } from './KernelAttemptReviewPanel.js';
 import { KernelAttemptWorkspace } from './KernelAttemptWorkspace.js';
 import { KernelTeacherGradingWorkspace } from './KernelTeacherGradingWorkspace.js';
-import { KernelAttemptReviewPanel } from './KernelAttemptReviewPanel.js';
 
 type BootstrapState =
   | { readonly kind: 'loading' }
@@ -30,9 +33,27 @@ export interface KernelRunPageProps {
   readonly onCommandComplete?: (() => void) | undefined;
   readonly readOnly?: boolean | undefined;
   readonly reviewAttemptId?: string | undefined;
+  readonly headerTitle?: string | undefined;
+  readonly headerSubtitle?: ReactNode | undefined;
+  readonly backHref?: string | undefined;
+  readonly backLabel?: string | undefined;
+  readonly hasFixedBottomBar?: boolean | undefined;
 }
 
-export function KernelRunPage({ portal, baseUrl = '', toolPlacement, runIdOverride, onCommandComplete, readOnly, reviewAttemptId }: KernelRunPageProps) {
+export function KernelRunPage({
+  portal,
+  baseUrl = '',
+  toolPlacement,
+  runIdOverride,
+  onCommandComplete,
+  readOnly,
+  reviewAttemptId,
+  headerTitle,
+  headerSubtitle,
+  backHref,
+  backLabel,
+  hasFixedBottomBar,
+}: KernelRunPageProps) {
   const { runId: routeRunId } = useParams<{ runId: string }>();
   const rawRunId = runIdOverride ?? routeRunId;
   const [state, setState] = useState<BootstrapState>({ kind: 'loading' });
@@ -48,7 +69,7 @@ export function KernelRunPage({ portal, baseUrl = '', toolPlacement, runIdOverri
 
   useEffect(() => {
     if (!isValidRunId(rawRunId)) {
-      setState({ kind: 'error', message: '无效的 Run ID 格式。' });
+      setState({ kind: 'error', message: '无效的练习标识格式。' });
       return;
     }
     const ac = new AbortController();
@@ -75,9 +96,26 @@ export function KernelRunPage({ portal, baseUrl = '', toolPlacement, runIdOverri
 
   switch (state.kind) {
     case 'loading':
-      return <div className="p-6 text-sm text-muted-foreground">正在加载内核工作区…</div>;
+      return (
+        <div className="mx-auto max-w-[880px] space-y-4 py-8" role="status">
+          <p className="text-sm text-muted-foreground">正在打开练习内容…</p>
+          <Skeleton className="h-36 w-full rounded-xl" />
+          <Skeleton className="h-44 w-full rounded-xl" />
+        </div>
+      );
     case 'error':
-      return <div className="p-6 text-sm text-destructive">加载失败：{state.message}</div>;
+      return (
+        <div className="mx-auto max-w-[680px] space-y-3 rounded-xl border border-[var(--status-danger-border)] bg-card p-6 text-sm shadow-[var(--card-shadow)]">
+          <p role="alert" className="font-medium text-destructive">
+            加载失败：{state.message}
+          </p>
+          {portal === 'student' ? (
+            <Button asChild variant="outline" size="sm">
+              <Link to={backHref ?? '/s/home'}>{backLabel ?? '返回首页'}</Link>
+            </Button>
+          ) : null}
+        </div>
+      );
     case 'ready': {
       if (portal === 'teacher') {
         return (
@@ -91,24 +129,34 @@ export function KernelRunPage({ portal, baseUrl = '', toolPlacement, runIdOverri
         );
       }
       return (
-        <>
-        <KernelAttemptWorkspace
-          runId={state.data.runId}
-          namespaceId={state.data.namespaceId}
-          principalId={state.data.principalId}
-          spec={state.data.spec}
-          publicItems={publicItemMap}
-          client={client}
-          initialView={state.data.initialView}
-          toolPlacement={toolPlacement}
-          onCommandComplete={onCommandComplete}
-          readOnly={readOnly}
-        />
-        {readOnly && reviewAttemptId && <div className="m-4"><KernelAttemptReviewPanel
-          attemptId={reviewAttemptId} ownerKey={`${state.data.namespaceId}:${state.data.principalId}`}
-          released={state.data.initialView.summary !== undefined} baseUrl={baseUrl}
-        /></div>}
-        </>
+        <div className={hasFixedBottomBar ? 'pb-24' : 'pb-10'}>
+          <KernelAttemptWorkspace
+            runId={state.data.runId}
+            namespaceId={state.data.namespaceId}
+            principalId={state.data.principalId}
+            spec={state.data.spec}
+            publicItems={publicItemMap}
+            client={client}
+            initialView={state.data.initialView}
+            toolPlacement={toolPlacement}
+            onCommandComplete={onCommandComplete}
+            readOnly={readOnly}
+            headerTitle={headerTitle}
+            headerSubtitle={headerSubtitle}
+            backHref={backHref}
+            backLabel={backLabel}
+          />
+          {readOnly && reviewAttemptId ? (
+            <div className="mx-auto mt-6 max-w-[880px]">
+              <KernelAttemptReviewPanel
+                attemptId={reviewAttemptId}
+                ownerKey={`${state.data.namespaceId}:${state.data.principalId}`}
+                released={state.data.initialView.summary !== undefined}
+                baseUrl={baseUrl}
+              />
+            </div>
+          ) : null}
+        </div>
       );
     }
     default: {
@@ -119,6 +167,7 @@ export function KernelRunPage({ portal, baseUrl = '', toolPlacement, runIdOverri
 }
 
 export function StudentKernelRunPage() {
+  useStudentWorkspace();
   return <KernelRunPage portal="student" />;
 }
 

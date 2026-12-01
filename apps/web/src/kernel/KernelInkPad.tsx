@@ -6,15 +6,16 @@
  *
  * - Supports pointer capture, palm rejection, pen/highlighter/eraser tombstone mode, undo/redo.
  * - Serializes cleanly to `ownclass.ink@1.0.0` (`InkDocPayload`) for Plane 1 `freezeArtifact`.
+ * - Preserves warm `#F1EFE9` `--paper-surface` across light, paper, and dark themes with zero transform/filter.
  */
-import { Eraser, Highlighter, PenLine, Redo2, Undo2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_INK_TOOLBAR,
   InkCanvasEngine,
   type InkKitStroke,
   type InkToolbarState,
 } from '@ownclass/ink-kit';
+import { Eraser, Highlighter, PenLine, Redo2, Undo2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 
 export interface KernelInkDoc {
   readonly engine: 'ink-kit';
@@ -42,6 +43,12 @@ export interface SerializedInkArtifactPayload {
     readonly deletedBy: 'eraser';
   }[];
 }
+
+const INK_COLORS = [
+  { hex: '#1C1B1A', label: '墨黑' },
+  { hex: '#1D4ED8', label: '靛蓝' },
+  { hex: '#B91C1C', label: '朱红' },
+] as const;
 
 export function serializeKernelInkDoc(doc: KernelInkDoc): SerializedInkArtifactPayload | null {
   const active = doc.strokes.filter((s) => !s.deleted && s.points.length > 0);
@@ -146,57 +153,98 @@ export function KernelInkPad({ inputEnabled, initial, label = '手写作答画�
     setToolbar(engineRef.current.getToolbar());
   };
 
+  const selectColor = (color: string) => {
+    engineRef.current.setToolbar({ color, activeTool: toolbar.activeTool === 'eraser' ? 'pen' : toolbar.activeTool });
+    setToolbar(engineRef.current.getToolbar());
+  };
+
   return (
-    <div className="space-y-2" aria-label={label}>
+    <div
+      className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/55 p-3"
+      aria-label={label}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-1.5" role="group" aria-label="画笔工具">
-          {(['pen', 'highlighter', 'eraser'] as const).map((tool) => (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-muted-foreground">手写演算与解答纸</span>
+          <div className="flex items-center gap-1" role="group" aria-label="墨水颜色">
+            {INK_COLORS.map((swatch) => {
+              const active = toolbar.color.toLowerCase() === swatch.hex.toLowerCase() && toolbar.activeTool !== 'eraser';
+              return (
+                <button
+                  key={swatch.hex}
+                  type="button"
+                  disabled={!inputEnabled}
+                  aria-label={swatch.label}
+                  aria-pressed={active}
+                  onClick={() => selectColor(swatch.hex)}
+                  className={`flex size-7 items-center justify-center rounded-md border transition-colors ${
+                    active ? 'border-foreground bg-card shadow-2xs' : 'border-transparent hover:bg-card/70'
+                  } disabled:opacity-50`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="size-3.5 rounded-full border border-black/15"
+                    style={{ backgroundColor: swatch.hex }}
+                  />
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center gap-1" role="group" aria-label="画笔工具">
+            {(['pen', 'highlighter', 'eraser'] as const).map((tool) => (
+              <button
+                key={tool}
+                type="button"
+                disabled={!inputEnabled}
+                aria-pressed={toolbar.activeTool === tool}
+                onClick={() => selectTool(tool)}
+                className={`inline-flex min-h-8 max-md:min-h-10 items-center gap-1.5 rounded-lg border px-2.5 py-1 font-medium transition-colors ${
+                  toolbar.activeTool === tool
+                    ? 'border-primary bg-primary text-primary-foreground shadow-2xs'
+                    : 'border-[var(--border-control)] bg-card text-foreground hover:bg-[var(--surface-hover)]'
+                } disabled:opacity-50`}
+              >
+                {tool === 'pen' ? (
+                  <PenLine aria-hidden className="size-3.5 shrink-0" />
+                ) : tool === 'highlighter' ? (
+                  <Highlighter aria-hidden className="size-3.5 shrink-0" />
+                ) : (
+                  <Eraser aria-hidden className="size-3.5 shrink-0" />
+                )}
+                <span>{tool === 'pen' ? '钢笔' : tool === 'highlighter' ? '荧光笔' : '橡皮擦'}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1">
             <button
-              key={tool}
               type="button"
               disabled={!inputEnabled}
-              aria-pressed={toolbar.activeTool === tool}
-              onClick={() => selectTool(tool)}
-              className={`inline-flex min-h-9 items-center gap-1.5 rounded-md border px-2.5 py-1 ${
-                toolbar.activeTool === tool ? 'border-primary bg-primary text-primary-foreground' : 'bg-background'
-              } disabled:opacity-50`}
+              onClick={() => {
+                engineRef.current.undo();
+                emitAndRedraw();
+              }}
+              className="inline-flex min-h-8 max-md:min-h-10 items-center gap-1 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
             >
-              {tool === 'pen' ? (
-                <PenLine aria-hidden className="size-3.5 shrink-0" />
-              ) : tool === 'highlighter' ? (
-                <Highlighter aria-hidden className="size-3.5 shrink-0" />
-              ) : (
-                <Eraser aria-hidden className="size-3.5 shrink-0" />
-              )}
-              <span>{tool === 'pen' ? '钢笔' : tool === 'highlighter' ? '荧光笔' : '橡皮擦'}</span>
+              <Undo2 aria-hidden className="size-3.5 shrink-0" />
+              <span>撤销</span>
             </button>
-          ))}
-        </div>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            disabled={!inputEnabled}
-            onClick={() => {
-              engineRef.current.undo();
-              emitAndRedraw();
-            }}
-            className="inline-flex min-h-9 items-center gap-1 rounded-md border px-2.5 py-1 disabled:opacity-50"
-          >
-            <Undo2 aria-hidden className="size-3.5 shrink-0" />
-            <span>撤销</span>
-          </button>
-          <button
-            type="button"
-            disabled={!inputEnabled}
-            onClick={() => {
-              engineRef.current.redo();
-              emitAndRedraw();
-            }}
-            className="inline-flex min-h-9 items-center gap-1 rounded-md border px-2.5 py-1 disabled:opacity-50"
-          >
-            <Redo2 aria-hidden className="size-3.5 shrink-0" />
-            <span>重做</span>
-          </button>
+            <button
+              type="button"
+              disabled={!inputEnabled}
+              onClick={() => {
+                engineRef.current.redo();
+                emitAndRedraw();
+              }}
+              className="inline-flex min-h-8 max-md:min-h-10 items-center gap-1 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
+            >
+              <Redo2 aria-hidden className="size-3.5 shrink-0" />
+              <span>重做</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -226,7 +274,11 @@ export function KernelInkPad({ inputEnabled, initial, label = '手写作答画�
           engineRef.current.onPointerCancel(e.pointerId);
           emitAndRedraw();
         }}
-        className="h-56 w-full touch-none rounded-lg border border-border/80 bg-[var(--paper-surface,#ffffff)]"
+        style={{
+          backgroundImage: 'radial-gradient(rgba(28, 27, 26, 0.085) 1px, transparent 1px)',
+          backgroundSize: '18px 18px',
+        }}
+        className="h-60 w-full touch-none rounded-lg border border-[var(--border-control)] bg-[var(--paper-surface,#F1EFE9)]"
       />
     </div>
   );

@@ -136,7 +136,7 @@ function StudentShellInner({
       onOpenMemo={memoScope?.openCapture}
       mainClassName={
         workspace
-          ? "mx-auto w-full max-w-[1120px] px-3 py-4 pb-[env(safe-area-inset-bottom)] sm:px-6"
+          ? "mx-auto w-full max-w-[1360px] px-3 pb-[env(safe-area-inset-bottom)] sm:px-6"
           : "w-full pb-[env(safe-area-inset-bottom)]"
       }
       sidebarIdentitySlot={({ collapsed }) => renderIdentityLink(false, collapsed)}
