@@ -1,4 +1,11 @@
-import { BookOpen, BookX, ClipboardList, School, Sparkles } from "lucide-react";
+import {
+  BookOpen,
+  BookX,
+  ChevronRight,
+  ClipboardList,
+  FileBarChart2,
+  School,
+} from "lucide-react";
 import { useMemo } from "react";
 import { Link } from "react-router";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
@@ -27,8 +34,11 @@ import {
 import { loadWrongMasteryStandard } from "@/features/student/wrong-mastery";
 import { portalCapabilitiesOf } from "@/portals/registry";
 
-/** 问候横幅：姓名 + 今日待办一句话（数据未到时只显示问候） */
-function GreetingBanner({
+/**
+ * v11 纸墨问候区：移除旧版刺眼蓝色渐变横幅，采用画布原生纸墨字阶与细线分隔，
+ * 在日光 / 暖纸 / 深夜三套主题下恒保 >= 4.5:1 对比度。
+ */
+function GreetingHeader({
   title,
   summary,
 }: {
@@ -38,23 +48,19 @@ function GreetingBanner({
   return (
     <section
       aria-label="今日概览"
-      className="flex items-center gap-4 rounded-2xl bg-gradient-to-r from-primary to-sky-700 px-5 py-5 text-primary-foreground shadow-sm sm:px-6"
+      className="border-b border-[var(--border-hairline)] pb-4"
     >
-      <span
-        aria-hidden
-        className="hidden size-12 shrink-0 items-center justify-center rounded-2xl bg-white/20 sm:flex"
-      >
-        <Sparkles className="size-6" />
-      </span>
-      <div className="min-w-0">
-        <h1 className="text-lg font-semibold">{title}</h1>
-        <p className="mt-0.5 text-sm text-white/90">{summary}</p>
-      </div>
+      <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-foreground sm:text-2xl">
+        {title}
+      </h1>
+      <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
+        {summary}
+      </p>
     </section>
   );
 }
 
-/** 错题本概览卡：待复习/已攻克计数 + 入口按钮（计数与入口随数据变化） */
+/** 错题本概览卡：采用 v11 柔和语义色块，彻底去除荧光橙绿背景 */
 function WrongQuestionsOverview({
   wrongQuery,
   counts,
@@ -89,35 +95,35 @@ function WrongQuestionsOverview({
 
   const { total, pending, conquered } = counts;
   return (
-    <div className="flex flex-col gap-4 rounded-xl border border-[var(--border-hairline)] bg-card p-4 shadow-[var(--card-shadow)]">
+    <div className="flex flex-col gap-3.5 rounded-xl border border-[var(--border-hairline)] bg-card p-4 shadow-[var(--card-shadow)]">
       {total === 0 ? (
         <div className="flex flex-col gap-1">
-          <p className="text-sm font-medium">还没有错题</p>
-          <p className="text-sm text-muted-foreground">
+          <p className="text-sm font-semibold text-foreground">还没有错题</p>
+          <p className="text-xs leading-relaxed text-muted-foreground">
             做错的题会自动收进这里，随时可以回来复习。
           </p>
         </div>
       ) : (
-        <div className="flex flex-col gap-3">
-          <div aria-hidden className="grid grid-cols-2 gap-2">
-            <div className="rounded-xl bg-orange-50 px-3 py-2.5 dark:bg-orange-500/10">
-              <p className="text-2xl font-bold text-orange-600 dark:text-orange-300">
+        <div className="flex flex-col gap-2.5">
+          <div aria-hidden className="grid grid-cols-2 gap-2.5">
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--status-warning-bg)] px-3.5 py-2.5">
+              <p className="text-2xl font-semibold tabular-nums text-[var(--status-warning-fg)]">
                 {pending}
               </p>
-              <p className="text-xs text-orange-700/80 dark:text-orange-300/80">
+              <p className="mt-0.5 text-xs font-medium text-[var(--status-warning-fg)]">
                 待复习
               </p>
             </div>
-            <div className="rounded-xl bg-emerald-50 px-3 py-2.5 dark:bg-emerald-500/10">
-              <p className="text-2xl font-bold text-emerald-600 dark:text-emerald-300">
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--status-success-bg)] px-3.5 py-2.5">
+              <p className="text-2xl font-semibold tabular-nums text-[var(--status-success-fg)]">
                 {conquered}
               </p>
-              <p className="text-xs text-emerald-700/80 dark:text-emerald-300/80">
+              <p className="mt-0.5 text-xs font-medium text-[var(--status-success-fg)]">
                 已攻克
               </p>
             </div>
           </div>
-          <p className="text-sm text-muted-foreground">
+          <p className="text-xs tabular-nums text-muted-foreground">
             待复习 {pending} 题 · 已攻克 {conquered} 题
           </p>
         </div>
@@ -125,13 +131,42 @@ function WrongQuestionsOverview({
       <Button
         asChild
         variant={pending > 0 ? "default" : "outline"}
-        className="min-h-11"
+        className="min-h-10 w-full"
       >
         <Link to={routes.learning("wrong")}>
           {pending > 0 ? "去复习" : "查看错题本"}
         </Link>
       </Button>
     </div>
+  );
+}
+
+/** 班级学生右侧诊断报告卡片（对齐 v11 右栏「学情诊断报告」布局） */
+function DiagnosticReportsCard() {
+  return (
+    <section aria-label="学情诊断报告">
+      <div className="mb-2.5 flex items-center justify-between">
+        <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground">
+          <FileBarChart2 aria-hidden className="size-3.5" />
+          <span>学情诊断</span>
+        </h2>
+      </div>
+      <Link
+        to="/s/reports"
+        className="group flex min-h-14 items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-4 text-sm shadow-[var(--card-shadow)] outline-none transition-[border-color,background-color,box-shadow] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:shadow-[var(--card-hover-shadow)] focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <div className="min-w-0 space-y-1">
+          <p className="font-semibold text-foreground">AI 报告</p>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            查看老师保存的学习报告
+          </p>
+        </div>
+        <ChevronRight
+          aria-hidden
+          className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground"
+        />
+      </Link>
+    </section>
   );
 }
 
@@ -167,93 +202,144 @@ export default function StudentHomePage() {
     ],
   );
 
+  const coursesSection = (
+    <section aria-labelledby="home-courses" className="min-w-0">
+      <StudentSectionTitle
+        id="home-courses"
+        icon={<School aria-hidden />}
+        title="我的课程"
+        action={
+          <Link
+            to={routes.learning("lectures")}
+            className="inline-flex min-h-9 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <BookOpen aria-hidden className="size-3.5 shrink-0" />
+            按讲义浏览
+          </Link>
+        }
+      />
+
+      {coursesQuery.isPending && (
+        <StudentListSkeleton label="正在加载课程" rows={2} />
+      )}
+      {coursesQuery.isError && (
+        <StudentErrorPanel
+          title="课程加载失败"
+          message={
+            coursesQuery.error instanceof Error
+              ? coursesQuery.error.message
+              : "网络异常，请稍后重试"
+          }
+          onRetry={() => void coursesQuery.refetch()}
+        />
+      )}
+      {coursesQuery.data &&
+        (coursesQuery.data.courses.length === 0 ? (
+          <StudentEmptyState
+            compact
+            icon={<School />}
+            title="还没有加入课程"
+            description={
+              capabilities.assignments
+                ? "老师把你加入课程后，这里的讲义和练习会自动出现。"
+                : "切换到管理视角创建课程、导入资料，就能在这里开始学习。"
+            }
+          />
+        ) : (
+          <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {coursesQuery.data.courses.map((course) => (
+              <StudentCourseCard key={course.id} course={course} />
+            ))}
+          </ul>
+        ))}
+    </section>
+  );
+
   return (
-    <PageShellContainer width="standard" className="flex flex-col gap-6">
-      <GreetingBanner
+    <PageShellContainer width="standard" className="flex flex-col gap-6 pb-6">
+      <GreetingHeader
         title={focus.greetingTitle}
         summary={focus.greetingSummary}
       />
 
-      {me.data?.accountKind === "class" && (
-        <Link
-          to="/s/reports"
-          className="flex min-h-11 items-center justify-between gap-3 rounded-xl border bg-card px-4 py-3 text-sm hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-ring"
-        >
-          <span className="font-medium">AI 报告</span>
-          <span className="text-muted-foreground">查看老师保存的学习报告</span>
-        </Link>
-      )}
-
-      <div className="flex flex-col gap-8 lg:flex-row lg:items-start lg:gap-8">
-        {capabilities.assignments && (
-          <section
-            aria-labelledby="home-assignments"
-            className="min-w-0 lg:w-3/5"
-          >
-            <StudentSectionTitle
-              id="home-assignments"
-              icon={<ClipboardList aria-hidden />}
-              title="我的作业"
-              action={
-                <StudentSectionLink to={routes.learning("assignments")}>
-                  查看全部
-                </StudentSectionLink>
-              }
-              {...(focus.todoCount !== null && focus.todoCount > 0
-                ? { count: focus.todoCount }
-                : {})}
-            />
-
-            {assignmentsQuery.isPending && (
-              <StudentListSkeleton label="正在加载作业" rows={2} />
-            )}
-            {assignmentsQuery.isError && (
-              <StudentErrorPanel
-                title="作业加载失败"
-                message={
-                  assignmentsQuery.error instanceof Error
-                    ? assignmentsQuery.error.message
-                    : "网络异常，请稍后重试"
+      <div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_312px] lg:items-start xl:grid-cols-[minmax(0,1fr)_336px]">
+        {/* 主行动栏：优先待办作业 + 我的课程双列卡片 */}
+        <div className="flex min-w-0 flex-col gap-8">
+          {capabilities.assignments && (
+            <section aria-labelledby="home-assignments" className="min-w-0">
+              <StudentSectionTitle
+                id="home-assignments"
+                icon={<ClipboardList aria-hidden />}
+                title="我的作业"
+                action={
+                  <StudentSectionLink to={routes.learning("assignments")}>
+                    查看全部
+                  </StudentSectionLink>
                 }
-                onRetry={() => void assignmentsQuery.refetch()}
+                {...(focus.todoCount !== null && focus.todoCount > 0
+                  ? { count: focus.todoCount }
+                  : {})}
               />
-            )}
-            {assignmentsQuery.data &&
-              (focus.todoAssignments?.length === 0 ? (
-                <StudentEmptyState
-                  compact
-                  icon={<ClipboardList />}
-                  title="现在没有待完成的作业"
-                  description={
-                    assignmentsQuery.data.assignments.length > 0
-                      ? "已完成的作业可以在“我的作业”中查看。"
-                      : "老师布置作业后会出现在这里，也可以先去课程里看看讲义。"
-                  }
-                  action={
-                    <StudentSectionLink to={routes.learning("courses")}>
-                      去课程看看
-                    </StudentSectionLink>
-                  }
-                />
-              ) : (
-                <ul aria-label="最近待完成作业" className="flex flex-col gap-3">
-                  {focus.featuredTodo.map((assignment) => (
-                    <StudentAssignmentCard
-                      key={assignment.id}
-                      assignment={assignment}
-                    />
-                  ))}
-                </ul>
-              ))}
-          </section>
-        )}
 
-        <div
-          className={
-            capabilities.assignments
-              ? "flex flex-col gap-8 lg:w-2/5"
-              : "grid w-full gap-8 lg:grid-cols-2"
-          }
+              {assignmentsQuery.isPending && (
+                <StudentListSkeleton label="正在加载作业" rows={2} />
+              )}
+              {assignmentsQuery.isError && (
+                <StudentErrorPanel
+                  title="作业加载失败"
+                  message={
+                    assignmentsQuery.error instanceof Error
+                      ? assignmentsQuery.error.message
+                      : "网络异常，请稍后重试"
+                  }
+                  onRetry={() => void assignmentsQuery.refetch()}
+                />
+              )}
+              {assignmentsQuery.data &&
+                (focus.todoAssignments?.length === 0 ? (
+                  <StudentEmptyState
+                    compact
+                    icon={<ClipboardList />}
+                    title="现在没有待完成的作业"
+                    description={
+                      assignmentsQuery.data.assignments.length > 0
+                        ? "已完成的作业可以在“我的作业”中查看。"
+                        : "老师布置作业后会出现在这里，也可以先去课程里看看讲义。"
+                    }
+                    action={
+                      <StudentSectionLink to={routes.learning("courses")}>
+                        去课程看看
+                      </StudentSectionLink>
+                    }
+                  />
+                ) : (
+                  <ul
+                    aria-label="最近待完成作业"
+                    className="flex flex-col gap-3"
+                  >
+                    {focus.featuredTodo.map((assignment, index) => (
+                      <StudentAssignmentCard
+                        key={assignment.id}
+                        assignment={assignment}
+                        ctaVariant={
+                          index === 0 || assignment.status === "in_progress"
+                            ? "default"
+                            : "outline"
+                        }
+                      />
+                    ))}
+                  </ul>
+                ))}
+            </section>
+          )}
+
+          {coursesSection}
+        </div>
+
+        {/* 右侧复盘与诊断侧栏：错题本概览 + AI 学习报告 */}
+        <aside
+          aria-label="复盘与学情概览"
+          className="flex min-w-0 flex-col gap-6 lg:border-s lg:border-[var(--border-hairline)] lg:ps-7"
         >
           <section aria-labelledby="home-wrong">
             <StudentSectionTitle
@@ -267,57 +353,8 @@ export default function StudentHomePage() {
             />
           </section>
 
-          <section aria-labelledby="home-courses">
-            <StudentSectionTitle
-              id="home-courses"
-              icon={<School aria-hidden />}
-              title="我的课程"
-              action={
-                <Link
-                  to={routes.learning("lectures")}
-                  className="flex min-h-11 items-center gap-1 rounded-lg px-2 text-sm font-medium text-primary outline-none transition-colors hover:bg-accent focus-visible:ring-3 focus-visible:ring-ring/50"
-                >
-                  <BookOpen aria-hidden className="size-4 shrink-0" />
-                  按讲义浏览
-                </Link>
-              }
-            />
-
-            {coursesQuery.isPending && (
-              <StudentListSkeleton label="正在加载课程" rows={2} />
-            )}
-            {coursesQuery.isError && (
-              <StudentErrorPanel
-                title="课程加载失败"
-                message={
-                  coursesQuery.error instanceof Error
-                    ? coursesQuery.error.message
-                    : "网络异常，请稍后重试"
-                }
-                onRetry={() => void coursesQuery.refetch()}
-              />
-            )}
-            {coursesQuery.data &&
-              (coursesQuery.data.courses.length === 0 ? (
-                <StudentEmptyState
-                  compact
-                  icon={<School />}
-                  title="还没有加入课程"
-                  description={
-                    capabilities.assignments
-                      ? "老师把你加入课程后，这里的讲义和练习会自动出现。"
-                      : "切换到管理视角创建课程、导入资料，就能在这里开始学习。"
-                  }
-                />
-              ) : (
-                <ul className="flex flex-col gap-3">
-                  {coursesQuery.data.courses.map((course) => (
-                    <StudentCourseCard key={course.id} course={course} />
-                  ))}
-                </ul>
-              ))}
-          </section>
-        </div>
+          {me.data?.accountKind === "class" && <DiagnosticReportsCard />}
+        </aside>
       </div>
     </PageShellContainer>
   );

@@ -4,7 +4,7 @@ import type {
   StudentCourseSummary,
 } from "@tutor/contract";
 import { cn } from "cn";
-import { ArrowRight, CalendarClock, ChevronRight, School } from "lucide-react";
+import { ArrowRight, CalendarClock, ChevronRight } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "react-router";
 import {
@@ -23,11 +23,6 @@ import { isAssignmentTodo } from "./assignment-list-filters";
 
 export { isAssignmentTodo } from "./assignment-list-filters";
 
-/**
- * 学生端共享展示组件（v9 组件化收口：底层统一委托给 L1/L2 跨门户原语与模式组件，
- * 保留面向学习者的语义化 Props、>=44px 触控热区与全部现有单测无障碍契约）。
- */
-
 const STATUS_META: Record<
   AssignmentStatus,
   { label: string; className: string }
@@ -38,7 +33,6 @@ const STATUS_META: Record<
   graded: { label: "已批改", className: learningStatusClass.graded },
 };
 
-/** 完成状态徽章（复用 L1 Badge 基础结构与学习状态语义令牌） */
 export function AssignmentStatusBadge({
   status,
 }: {
@@ -48,14 +42,13 @@ export function AssignmentStatusBadge({
   return (
     <Badge
       variant="neutral"
-      className={cn("shrink-0 px-2.5 py-1 text-xs font-medium", meta.className)}
+      className={cn("shrink-0 px-2 py-0.5 text-xs font-medium", meta.className)}
     >
       {meta.label}
     </Badge>
   );
 }
 
-/** 截止紧迫度：overdue=已过截止、soon=48 小时内截止、normal=其他 */
 function dueUrgencyOf(dueAt: string, now: Date): "overdue" | "soon" | "normal" {
   const left = Date.parse(dueAt) - now.getTime();
   if (left < 0) return "overdue";
@@ -63,9 +56,6 @@ function dueUrgencyOf(dueAt: string, now: Date): "overdue" | "soon" | "normal" {
   return "normal";
 }
 
-/**
- * 截止时间展示：北京时间「10月1日 20:00 截止」/ 未设置时「不限截止」。
- */
 export function AssignmentDueLabel({
   dueAt,
   highlight = false,
@@ -82,7 +72,7 @@ export function AssignmentDueLabel({
   return (
     <span
       className={cn(
-        "flex items-center gap-1 text-xs",
+        "inline-flex items-center gap-1 text-xs",
         urgency === "overdue" && "font-medium text-[var(--status-danger-fg)]",
         urgency === "soon" && "font-medium text-[var(--status-warning-fg)]",
         urgency === "normal" && "text-muted-foreground",
@@ -104,38 +94,58 @@ const ENTRY_LABEL: Record<AssignmentStatus, string> = {
 };
 
 /**
- * 「我的作业」卡片（统一 v9 细线描边、阴影令牌与左侧状态色条）。
+ * 「我的作业」卡片（v11 纸墨排版：内缩胶囊状态色条消除圆角月牙穿帮，桌面端主次水平分布、窄屏全宽按钮）。
  */
 export function StudentAssignmentCard({
   assignment,
   returnTo,
   showCreatedAt = false,
+  ctaVariant,
 }: {
   assignment: StudentAssignment;
   returnTo?: string | undefined;
   showCreatedAt?: boolean | undefined;
+  ctaVariant?: "default" | "outline" | undefined;
 }) {
   const routes = usePortalRoutes();
   const unitNames = assignment.units.map((unit) => unit.title);
   const todo = isAssignmentTodo(assignment.status);
+  const hasProgress =
+    assignment.status === "in_progress" &&
+    assignment.practiceSubmittedCount !== undefined &&
+    assignment.questionCount > 0;
+  const progressPercent = hasProgress
+    ? Math.min(
+        100,
+        Math.round(
+          ((assignment.practiceSubmittedCount ?? 0) / assignment.questionCount) *
+            100,
+        ),
+      )
+    : 0;
+  const effectiveVariant = ctaVariant ?? (todo ? "default" : "outline");
 
   return (
     <li
       data-slot="student-assignment-card"
       className={cn(
-        "relative flex flex-col gap-3 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-card p-4 ps-5 text-card-foreground shadow-[var(--card-shadow)] transition-shadow hover:shadow-[var(--card-hover-shadow)]",
-        "before:absolute before:inset-y-0 before:start-0 before:w-1.5",
+        "relative flex flex-col gap-3.5 rounded-xl border bg-card p-4 ps-5 text-card-foreground shadow-[var(--card-shadow)] transition-[border-color,box-shadow] hover:border-[var(--border-strong)] hover:shadow-[var(--card-hover-shadow)] sm:flex-row sm:items-center sm:justify-between sm:gap-5",
+        assignment.status === "in_progress"
+          ? "border-[var(--border-strong)]"
+          : "border-[var(--border-hairline)]",
+        "before:absolute before:top-3 before:bottom-3 before:start-0 before:w-[3px] before:rounded-e-full",
         learningStatusAccent[assignment.status],
       )}
     >
-      <div className="flex flex-col gap-1.5">
-        <div className="flex items-start justify-between gap-2">
-          <p className="min-w-0 text-base font-semibold break-words">
-            {assignment.title}
-          </p>
+      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
           <AssignmentStatusBadge status={assignment.status} />
+          <AssignmentDueLabel dueAt={assignment.dueAt} highlight={todo} />
         </div>
-        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+        <p className="min-w-0 text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground break-words">
+          {assignment.title}
+        </p>
+        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs leading-relaxed text-muted-foreground">
           {unitNames.length > 1 ? (
             <span>
               {assignment.unitCount} 个单元（{unitNames.join("、")}）
@@ -143,26 +153,35 @@ export function StudentAssignmentCard({
           ) : (
             <span>单元：{unitNames[0] ?? "（内容整理中）"}</span>
           )}
-          <span>共 {assignment.questionCount} 题</span>
-          {assignment.status === "in_progress" &&
-          assignment.practiceSubmittedCount !== undefined &&
-          assignment.questionCount > 0 ? (
-            <span className="tabular-nums text-sky-700 dark:text-sky-300">
-              {`已提交 ${assignment.practiceSubmittedCount}/${assignment.questionCount} 题`}
+          <span className="tabular-nums">共 {assignment.questionCount} 题</span>
+          {showCreatedAt ? (
+            <span className="tabular-nums">
+              {formatCnTime(assignment.createdAt)} 布置
             </span>
           ) : null}
         </p>
-        {showCreatedAt ? (
-          <p className="text-sm text-muted-foreground">
-            {formatCnTime(assignment.createdAt)} 布置
-          </p>
+        {hasProgress ? (
+          <div className="mt-1 flex max-w-sm items-center gap-2.5">
+            <div
+              aria-hidden
+              className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--surface-subtle)]"
+            >
+              <div
+                className="h-full rounded-full bg-foreground transition-[width]"
+                style={{ width: `${progressPercent}%` }}
+              />
+            </div>
+            <span className="shrink-0 text-xs font-medium tabular-nums text-[var(--status-info-fg)]">
+              {`已提交 ${assignment.practiceSubmittedCount}/${assignment.questionCount} 题`}
+            </span>
+          </div>
         ) : null}
-        <AssignmentDueLabel dueAt={assignment.dueAt} highlight={todo} />
       </div>
+
       <Button
         asChild
-        variant={todo ? "default" : "outline"}
-        className="min-h-11 text-sm"
+        variant={effectiveVariant}
+        className="min-h-11 w-full shrink-0 px-4 text-sm sm:min-h-9 sm:w-auto"
       >
         <Link
           to={routes.learning(
@@ -176,7 +195,6 @@ export function StudentAssignmentCard({
   );
 }
 
-/** 页面标题区（委托给 L2 PageHeader） */
 export function StudentPageHeader({
   icon,
   title,
@@ -204,7 +222,6 @@ export function StudentPageHeader({
   );
 }
 
-/** 空态卡片（委托给 L2 EmptyState） */
 export function StudentEmptyState({
   icon,
   title,
@@ -234,7 +251,6 @@ export function StudentEmptyState({
 
 const SKELETON_ROWS = [0, 1, 2, 3, 4] as const;
 
-/** 三态兜底：加载骨架（复用 L1 Skeleton，保留 role="status" 与文案契约） */
 export function StudentListSkeleton({
   label,
   rows = 3,
@@ -247,7 +263,7 @@ export function StudentListSkeleton({
       {SKELETON_ROWS.slice(0, rows).map((row) => (
         <Skeleton
           key={row}
-          className="h-28 w-full rounded-xl border border-[var(--border-hairline)]"
+          className="h-24 w-full rounded-xl border border-[var(--border-hairline)]"
         />
       ))}
       <p className="text-sm text-muted-foreground">{label}…</p>
@@ -255,7 +271,6 @@ export function StudentListSkeleton({
   );
 }
 
-/** 三态兜底：错误态（委托给 L2 ErrorState，保留 role="alert" 与「重试」按钮契约） */
 export function StudentErrorPanel({
   title,
   message,
@@ -278,7 +293,6 @@ export function StudentErrorPanel({
   );
 }
 
-/** 详情后台读取失败时保留已打开的作答会话，提供显式重取入口。 */
 export function StudentRefreshWarning({
   title,
   onRetry,
@@ -289,10 +303,10 @@ export function StudentRefreshWarning({
   return (
     <div
       role="status"
-      className="fixed top-20 right-4 left-4 z-50 mx-auto flex max-w-lg flex-wrap items-center gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 shadow-lg dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-100"
+      className="fixed top-16 right-4 left-4 z-50 mx-auto flex max-w-lg flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--status-warning-bg)] px-4 py-3 text-sm text-[var(--status-warning-fg)] shadow-[var(--popover-shadow)]"
     >
-      <p>{title}</p>
-      <Button variant="outline" className="min-h-11" onClick={onRetry}>
+      <p className="font-medium">{title}</p>
+      <Button variant="outline" className="min-h-10" onClick={onRetry}>
         重试读取
       </Button>
     </div>
@@ -300,7 +314,7 @@ export function StudentRefreshWarning({
 }
 
 /**
- * 「我的课程」卡片（首页与 /s/courses 共用）：统一 v9 细线描边与悬停微阴影。
+ * 「我的课程」卡片（v11 纸墨风格：去除喧宾夺主的蓝色大图标块，突出课程标题、简介与极细墨黑进度条）。
  */
 export function StudentCourseCard({
   course,
@@ -315,66 +329,64 @@ export function StudentCourseCard({
       : 0;
 
   return (
-    <li>
+    <li className="h-full">
       <Link
         to={routes.learning(`courses/${course.id}`)}
         aria-label={`打开课程 ${course.name}`}
-        className="group flex min-h-14 items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-card px-3.5 py-3 text-card-foreground shadow-[var(--card-shadow)] outline-none transition-all hover:border-primary/40 hover:bg-[var(--surface-hover)] hover:shadow-[var(--card-hover-shadow)] focus-visible:ring-3 focus-visible:ring-ring/50"
+        className="group flex h-full min-h-28 flex-col justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-4 text-card-foreground shadow-[var(--card-shadow)] outline-none transition-[border-color,background-color,box-shadow] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:shadow-[var(--card-hover-shadow)] focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <span
-          aria-hidden
-          className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"
-        >
-          <School className="size-5" />
-        </span>
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <div className="flex items-center justify-between gap-2">
-            <p className="min-w-0 truncate text-base font-semibold">
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <div className="flex items-start justify-between gap-2">
+            <p className="min-w-0 truncate text-[15px] font-semibold tracking-[-0.01em] text-foreground">
               {course.name}
             </p>
             <ChevronRight
               aria-hidden
-              className="size-5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5"
+              className="mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground"
             />
           </div>
           {course.description ? (
-            <p className="line-clamp-2 text-sm text-muted-foreground">
+            <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
               {course.description}
             </p>
           ) : null}
-          <p className="text-xs text-muted-foreground">
-            {course.visibleLectureCount} 篇讲义 · {course.visibleUnitCount}{" "}
-            个练习
-          </p>
-          {visibleUnitCount > 0 ? (
-            <div className="flex items-center gap-2">
-              <div
-                role="progressbar"
-                aria-label={`${course.name} 的练习进度`}
-                aria-valuenow={percent}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                className="h-2 flex-1 overflow-hidden rounded-full bg-muted"
-              >
-                <div
-                  className="h-full rounded-full bg-primary transition-[width]"
-                  style={{ width: `${percent}%` }}
-                />
-              </div>
-              <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+        </div>
+
+        <div className="flex flex-col gap-1.5 pt-1">
+          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>
+              {course.visibleLectureCount} 篇讲义 · {course.visibleUnitCount}{" "}
+              个练习
+            </span>
+            {visibleUnitCount > 0 ? (
+              <span className="shrink-0 font-medium tabular-nums text-foreground">
                 {completedUnitCount}/{visibleUnitCount}
               </span>
+            ) : (
+              <span>练习即将开放</span>
+            )}
+          </div>
+          {visibleUnitCount > 0 ? (
+            <div
+              role="progressbar"
+              aria-label={`${course.name} 的练习进度`}
+              aria-valuenow={percent}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-subtle)]"
+            >
+              <div
+                className="h-full rounded-full bg-foreground/85 transition-[width]"
+                style={{ width: `${percent}%` }}
+              />
             </div>
-          ) : (
-            <p className="text-xs text-muted-foreground">练习即将开放</p>
-          )}
+          ) : null}
         </div>
       </Link>
     </li>
   );
 }
 
-/** 首页「去看看」类次级入口链接（文字 + 箭头，触控 ≥44px） */
 export function StudentSectionLink({
   to,
   children,
@@ -385,15 +397,14 @@ export function StudentSectionLink({
   return (
     <Link
       to={to}
-      className="flex min-h-11 items-center gap-1 rounded-lg px-2 text-sm font-medium text-primary outline-none transition-colors hover:bg-accent focus-visible:ring-3 focus-visible:ring-ring/50"
+      className="inline-flex min-h-9 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
     >
       {children}
-      <ArrowRight aria-hidden className="size-4 shrink-0" />
+      <ArrowRight aria-hidden className="size-3.5 shrink-0" />
     </Link>
   );
 }
 
-/** 首页分区标题（图标 + 标题 + 可选计数 + 右侧入口） */
 export function StudentSectionTitle({
   id,
   icon,
@@ -402,21 +413,24 @@ export function StudentSectionTitle({
   action,
 }: {
   id: string;
-  icon: ReactNode;
+  icon?: ReactNode | undefined;
   title: string;
   count?: number | undefined;
   action?: ReactNode | undefined;
 }) {
   return (
-    <div className="mb-3 flex min-h-11 items-center justify-between gap-2">
+    <div className="mb-3 flex min-h-9 items-center justify-between gap-2">
       <h2
         id={id}
-        className="flex items-center gap-2 text-base font-semibold [&_svg]:size-5 [&_svg]:text-primary"
+        className="flex items-center gap-2 text-[15px] font-semibold tracking-[-0.01em] text-foreground [&_svg]:size-4 [&_svg]:text-muted-foreground"
       >
         {icon}
-        {title}
+        <span>{title}</span>
         {count !== undefined ? (
-          <Badge variant="neutral" className="px-2 py-0.5 text-xs font-medium">
+          <Badge
+            variant="neutral"
+            className="px-1.5 py-0 text-[11px] font-medium tabular-nums"
+          >
             {count}
           </Badge>
         ) : null}
