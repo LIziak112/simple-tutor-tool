@@ -1,12 +1,3 @@
-/**
- * OwnClass v3 Teacher Manual Grading Workspace (v11 Split-Pane De-Glare Grading Desk)
- *
- * - Aligned with `PageShellContainer width="wide"` (16/24/32px horizontal axis)
- * - Enriched with student/course/assignment metadata, reference answers & collapsible solutions when available
- * - Synchronous `inFlightLocksRef` mutex prevents rapid conflicting verdict submissions
- * - Full WAI-ARIA landmarks (`<nav aria-label="批改目录">`, descriptive `aria-label` per tile, `role="alert"`)
- * - Zero dependency on `features/{attempt,answering,teacher-attempts,ink,annotation,student-ai}` (check-deps Rule 5)
- */
 import type {
   DeliveryId,
   OperationId,
@@ -18,11 +9,20 @@ import type {
 } from '@learning-kernel/core';
 import {
   type OwnClassKernelClient,
+  type ParsedQuestionMeta,
   type PublicRunSpec,
   parseQuestionSlotMeta,
   type RunBootstrapData,
 } from '@ownclass/web-sdk';
-import { formatQuestionAnswers, type TeacherAttemptDetailData } from '@tutor/contract';
+import {
+  dispatchBehavior,
+  emptyPublicStructure,
+  formatQuestionAnswers,
+  matchingPublicStructureOf,
+  orderingPublicStructureOf,
+  studentAnswerFromScalar,
+  type TeacherAttemptDetailData,
+} from '@tutor/contract';
 import { mathifyAiReferenceAnswer } from '@tutor/md-dsl';
 import { ArrowLeft, Check, ChevronDown, ClipboardCheck, Download, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -81,17 +81,54 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Unwraps scalar payloads (including historical migrated JSON strings) without touching .kind/.type */
-function formatSubmittedScalarValue(raw: unknown): string {
+function formatSubmittedScalarValue(raw: unknown, meta?: ParsedQuestionMeta): string {
   if (typeof raw === 'boolean') return raw ? '正确' : '错误';
   const str = String(raw ?? '').trim();
   if (!str) return '（未填写）';
   if (str === 'true') return '正确';
   if (str === 'false') return '错误';
+
+  if (meta?.questionType === 'matching' || meta?.questionType === 'ordering') {
+    const decoded = studentAnswerFromScalar(meta.questionType, str);
+    if (decoded) {
+      const slotOrdinals: Record<string, number> = {};
+      for (const s of meta.matchingSlots) {
+        slotOrdinals[s.id] = s.ordinal;
+      }
+      const formatted = dispatchBehavior(decoded, 'display', {
+        ...emptyPublicStructure,
+        matching:
+          meta.matchingOptions.length > 0
+            ? matchingPublicStructureOf(
+                {
+                  allowRepeat: meta.matchingAllowRepeat,
+                  options: meta.matchingOptions,
+                },
+                meta.matchingSlots.map((s) => s.id),
+                slotOrdinals
+              )
+            : emptyPublicStructure.matching,
+        ordering:
+          meta.orderingItems.length > 0
+            ? orderingPublicStructureOf(meta.orderingItems)
+            : emptyPublicStructure.ordering,
+      });
+      return formatted && formatted.trim().length > 0 ? formatted : '（未填写）';
+    }
+  }
+
   if (str.startsWith('{') && str.endsWith('}')) {
     try {
       const parsed: unknown = JSON.parse(str);
       if (isPlainRecord(parsed)) {
+        if (parsed['kind'] === 'matching' && isPlainRecord(parsed['pairs'])) {
+          const entries = Object.entries(parsed['pairs']).map(([k, v]) => `${k} = ${String(v)}`);
+          return entries.length > 0 ? entries.join('；') : '（未填写）';
+        }
+        if (parsed['kind'] === 'ordering' && Array.isArray(parsed['sequence'])) {
+          const seq = parsed['sequence'].map((v) => String(v));
+          return seq.length > 0 ? seq.join(' → ') : '（未填写）';
+        }
         if (typeof parsed['finalAnswer'] === 'string') return parsed['finalAnswer'] || '（未填写）';
         if (typeof parsed['answer'] === 'string') return parsed['answer'] || '（未填写）';
         if (typeof parsed['text'] === 'string') return parsed['text'] || '（未填写）';
@@ -297,7 +334,6 @@ export function KernelTeacherGradingWorkspace({
 
   return (
     <PageShellContainer as="section" width="wide" className="gap-5">
-      {/* v11 单卷批改与笔迹回放顶栏 */}
       <header className="flex flex-col gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-4 shadow-[var(--card-shadow)] sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <Link
@@ -376,7 +412,6 @@ export function KernelTeacherGradingWorkspace({
       </header>
 
       <div className="lg:grid lg:grid-cols-[224px_minmax(0,1fr)] lg:items-start lg:gap-5">
-        {/* Left Sticky Question Navigator Rail */}
         <aside className="mb-5 lg:sticky lg:top-16 lg:mb-0">
           <nav
             aria-label="批改目录"
@@ -446,7 +481,6 @@ export function KernelTeacherGradingWorkspace({
           </nav>
         </aside>
 
-        {/* Right Split-Pane Grading Desk */}
         <div className="min-w-0 space-y-5">
           {errorMsg ? (
             <div
@@ -480,10 +514,23 @@ export function KernelTeacherGradingWorkspace({
             const questionMetaRow = attemptMeta?.questions.find(
               (q) => q.questionId === nodeSpec.nodeId || q.no === idx + 1
             );
+
+            const slotOrdMap = new Map(meta.matchingSlots.map((s) => [s.id, s.ordinal]));
+            const optTextMap = new Map(meta.matchingOptions.map((o) => [o.id, o.text]));
+            const itemTextMap = new Map(meta.orderingItems.map((i) => [i.id, i.text]));
+
             const refAnswerSummary =
               questionMetaRow?.answers !== null && questionMetaRow?.answers !== undefined
                 ? formatQuestionAnswers(questionMetaRow.answers, {
                     mathify: mathifyAiReferenceAnswer,
+                    labels: {
+                      slot: (id) => {
+                        const ord = slotOrdMap.get(id);
+                        return ord !== undefined ? `第 ${ord} 空` : id;
+                      },
+                      option: (id) => optTextMap.get(id) ?? id,
+                      item: (id) => itemTextMap.get(id) ?? id,
+                    },
                   })
                 : null;
 
@@ -567,6 +614,7 @@ export function KernelTeacherGradingWorkspace({
                     const slotItem = slot.itemRef
                       ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
                       : undefined;
+                    const slotMeta = parseQuestionSlotMeta(slotItem ?? primaryItem);
                     const sub = latestBySlot.get(slot.slotId);
                     const projectedUnits = nodeView.feedback?.unitVerdicts;
                     const targets = (projectedUnits ?? [])
@@ -601,7 +649,6 @@ export function KernelTeacherGradingWorkspace({
                           </div>
                         ) : null}
 
-                        {/* v11 双栏对照批改：左「学生作答与笔迹原稿」 vs 右「参考答案与人工批改」 */}
                         <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
                           <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-4">
                             <div className="flex items-center justify-between gap-2 text-xs font-semibold text-foreground">
@@ -639,7 +686,7 @@ export function KernelTeacherGradingWorkspace({
                                 return (
                                   <div className="rounded-lg border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground">
                                     <RichMarkdown
-                                      source={formatSubmittedScalarValue(payload.value)}
+                                      source={formatSubmittedScalarValue(payload.value, slotMeta)}
                                       className="min-w-0 [&_p]:my-0"
                                     />
                                   </div>

@@ -1,11 +1,10 @@
-/**
- * OwnClass v3 Frontend Extensible Registries (Strict TS & Fail-Closed Props)
- */
+import type { ItemId } from '@learning-kernel/core';
 import {
-  BlockRendererRegistry,
   type BlockRenderContext,
-  SlotToolRegistry,
+  type BlockRenderItem,
+  BlockRendererRegistry,
   type SlotToolContext,
+  SlotToolRegistry,
 } from '@ownclass/web-sdk';
 
 export type BuiltinBlockComponent =
@@ -23,13 +22,13 @@ export type BuiltinBlockComponent =
   | 'UnknownBlock';
 
 export interface RenderedBlockNode {
-  /** Open union allowing custom external block renderers under strict TS (L-1). */
   readonly component: BuiltinBlockComponent | (string & {});
   readonly itemId: string;
   readonly kind: string;
   readonly mode: BlockRenderContext['mode'];
   readonly supportsAnnotations: boolean;
   readonly props: Readonly<Record<string, unknown>>;
+  readonly children?: readonly RenderedBlockNode[];
 }
 
 export interface RenderedToolNode {
@@ -45,7 +44,6 @@ export interface RenderedToolNode {
 
 const FORBIDDEN_PUBLIC_KEYS = new Set(['restrictedAssets', 'answers', 'solutionMd', 'sourceMd']);
 
-/** Runtime defense-in-depth sanitizer ensuring publicPayload is a plain object without reserved keys (M-4). */
 export function toSafePublicProps(payload: unknown): Readonly<Record<string, unknown>> {
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
     return {};
@@ -59,22 +57,53 @@ export function toSafePublicProps(payload: unknown): Readonly<Record<string, unk
   return clean;
 }
 
+export function extractNestedBlockItems(raw: unknown): readonly BlockRenderItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: BlockRenderItem[] = [];
+  for (const candidate of raw) {
+    if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) continue;
+    const itemId = Reflect.get(candidate, 'itemId');
+    const kind = Reflect.get(candidate, 'kind');
+    const publicPayload = Reflect.get(candidate, 'publicPayload');
+    if (typeof itemId === 'string' && typeof kind === 'string') {
+      items.push({
+        itemId: itemId as ItemId,
+        kind,
+        publicPayload: toSafePublicProps(publicPayload),
+      });
+    }
+  }
+  return items;
+}
+
 export function createOwnClassBlockRegistry(): BlockRendererRegistry<RenderedBlockNode> {
   const reg = new BlockRendererRegistry<RenderedBlockNode>();
 
-  const registerSimple = (kind: string, displayName: string, component: BuiltinBlockComponent, supportsAnnotations: boolean) => {
+  const registerSimple = (
+    kind: string,
+    displayName: string,
+    component: BuiltinBlockComponent,
+    supportsAnnotations: boolean
+  ) => {
     reg.register({
       kind,
       displayName,
       supportsAnnotations,
-      render: (ctx) => ({
-        component,
-        itemId: ctx.item.itemId,
-        kind: ctx.item.kind,
-        mode: ctx.mode,
-        supportsAnnotations,
-        props: toSafePublicProps(ctx.item.publicPayload),
-      }),
+      render: (ctx) => {
+        const props = toSafePublicProps(ctx.item.publicPayload);
+        const nested = extractNestedBlockItems(props['children']);
+        return {
+          component,
+          itemId: ctx.item.itemId,
+          kind: ctx.item.kind,
+          mode: ctx.mode,
+          supportsAnnotations,
+          props,
+          ...(nested.length > 0 && ctx.renderBlock
+            ? { children: nested.map((child) => ctx.renderBlock!(child)) }
+            : {}),
+        };
+      },
     });
   };
 
