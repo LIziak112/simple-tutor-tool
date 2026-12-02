@@ -52,8 +52,14 @@ interface HistoricalBootstrap {
   readonly view: ProjectedView;
 }
 
-export function isHistoricalTimedRun(anchor: RunAnchor | undefined): anchor is RunAnchor {
-  return !!anchor && anchor.specId.startsWith('v2_frozen_') && anchor.frozenPolicies.timing.mode === 'hard_deadline';
+export function isHistoricalTimedRun(db: Database.Database, anchor: RunAnchor): boolean {
+  const timing = anchor.frozenPolicies.timing;
+  // Imported host attempts restore an absolute cutoff. Native host attempts use a relative
+  // limit or no timer, and standalone Kernel runs do not have a host attempt row.
+  if (timing.mode !== 'hard_deadline' || timing.fixedDeadlineAt === undefined) return false;
+  return Boolean(db.prepare(
+    'SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND student_id=?',
+  ).get(anchor.namespaceId, anchor.runId, anchor.learnerId));
 }
 
 function draftEligibleForGrace(
@@ -104,7 +110,7 @@ export function projectHistoricalGraceView(db: Database.Database, ns: string, bo
 export async function readHistoricalGraceView(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, runId: RunId) {
   const { engine } = handle.app.kernel;
   const anchor = engine.getRunAnchor(runId);
-  if (!isHistoricalTimedRun(anchor) || anchor.learnerId !== actor.principalId) return engine.getView(actor, runId);
+  if (!anchor || anchor.learnerId !== actor.principalId || !isHistoricalTimedRun(db, anchor)) return engine.getView(actor, runId);
   const boot = await engine.getAuthorizedRunBootstrap(actor, runId);
   if (!boot.ok) return boot;
   return { ok: true as const, value: projectHistoricalGraceView(db, actor.namespaceId, boot.value) };

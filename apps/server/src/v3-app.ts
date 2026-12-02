@@ -444,10 +444,10 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       });
       return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
     }
-    if (cmd.kind === 'submit_delivery' && isHistoricalTimedRun(anchor)) {
+    const db = handle.app.kernel.store.db;
+    if (cmd.kind === 'submit_delivery' && anchor && isHistoricalTimedRun(db, anchor)) {
       const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
       if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
-      const db = handle.app.kernel.store.db;
       if (!allowsHistoricalGraceDelivery(db, auth.actor.namespaceId, boot.value, cmd)) {
         return c.json({ ok: false, error: { code: 'DRAFT_REQUIRED', message: '只能补传截止前保存的答案。', retryable: false } }, 409);
       }
@@ -529,8 +529,9 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     }
     const { spec, publicItems: rawPublicItems } = bootRes.value;
     const anchor = handle.app.kernel.engine.getRunAnchor(rawRunId);
-    const view = isHistoricalTimedRun(anchor) && anchor.learnerId === auth.actor.principalId
-      ? projectHistoricalGraceView(handle.app.kernel.store.db, auth.actor.namespaceId, bootRes.value)
+    const db = handle.app.kernel.store.db;
+    const view = anchor && anchor.learnerId === auth.actor.principalId && isHistoricalTimedRun(db, anchor)
+      ? projectHistoricalGraceView(db, auth.actor.namespaceId, bootRes.value)
       : bootRes.value.view;
     const review = await releasedHistoricalReview(auth.actor, rawRunId, bootRes.value);
     c.header('Cache-Control', 'private, no-store');

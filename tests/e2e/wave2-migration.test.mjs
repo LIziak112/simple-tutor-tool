@@ -147,6 +147,8 @@ function sourceFixture(source, onlyPapers) {
   assignment(20, '两个独立冲突组', [stable], collisions.map(q => response(q, 'A', correct)));
   assignment(21, '二十秒宽限', [stable], [response(stable)], { attemptFields: shortGrace });
   assignment(22, '零秒宽限', [stable], [response(stable)], { attemptFields: { ...shortGrace, grace_period_sec: 0 } });
+  assignment(23, '无旧响应且未保存', [stable], [], { attemptFields: shortGrace });
+  assignment(24, '无旧响应但截止前保存', [stable], [], { attemptFields: shortGrace });
   attempt('old-wrong-practice', null, [
     response(choice('draft_only', '仅草稿'), 'A', { answer_revision: 4 }),
     response(choice('submitted_only', '已交题'), 'A', { ...correct, submitted_at: at('10:02') }),
@@ -582,42 +584,90 @@ test('#203 review lists every response in both normalized-ID collision groups', 
   assert.equal((await f.teacher(`/api/teacher/attempts?assignmentId=${paperId(20)}`)).attempts.length, 0);
 });
 
+async function inspectTimedAssignment(f, number, expected, deadline = at('10:05')) {
+  const attempt = (await f.assignment(number)).attempt;
+  const boot = await f.boot(attempt.runId);
+  const { node } = nodesByQuestion(boot).stable;
+  for (const view of [attempt.view, boot.initialView, await f.view(attempt.runId)]) {
+    const projected = view.nodes[node.nodeId];
+    assert.equal(view.effectiveDeadline, deadline);
+    assert.equal(projected.allowedCommands.includes('submit_delivery'), expected);
+    assert.equal(projected.canStartNewAttempt, expected);
+  }
+  return { runId: attempt.runId, node,
+    draftUrl: `/api/kernel/runs/${attempt.runId}/answer-drafts/${node.nodeId}/${node.slots[0].slotId}` };
+}
+
 test('#204 projected delivery and command agree on usable drafts at the deadline and grace boundaries', async t => {
   const f = await fixture(t, [16, 21, 22]);
-  const inspect = async (n, expected) => {
-    const attempt = (await f.assignment(n)).attempt;
-    const boot = await f.boot(attempt.runId);
-    const { node } = nodesByQuestion(boot).stable;
-    assert.equal(attempt.view.effectiveDeadline, at('10:05'));
-    for (const view of [attempt.view, boot.initialView, await f.view(attempt.runId)]) {
-      const projected = view.nodes[node.nodeId];
-      assert.equal(projected.allowedCommands.includes('submit_delivery'), expected);
-      assert.equal(projected.canStartNewAttempt, expected);
-    }
-    return { runId: attempt.runId, node,
-      draftUrl: `/api/kernel/runs/${attempt.runId}/answer-drafts/${node.nodeId}/${node.slots[0].slotId}` };
-  };
-
   f.tick('2026-11-28T10:04:59.000Z');
-  const onTime = await inspect(16, true);
+  const onTime = await inspectTimedAssignment(f, 16, true);
   assert.deepEqual(await f.student(onTime.draftUrl), { revision: 0, value: null });
   await f.delivery(onTime.runId, onTime.node);
 
   await f.restart(f.repeat());
   f.tick(at('10:05'));
-  const noDraft = await inspect(16, false);
+  const noDraft = await inspectTimedAssignment(f, 16, false);
   assert.deepEqual(await f.student(noDraft.draftUrl), { revision: 0, value: null });
   assert.equal((await f.delivery(noDraft.runId, noDraft.node, 'A', { status: 409 })).error.code, 'DRAFT_REQUIRED');
-  const noGrace = await inspect(22, false);
+  const noGrace = await inspectTimedAssignment(f, 22, false);
   await f.delivery(noGrace.runId, noGrace.node, 'A', { status: 400 });
   f.tick('2026-11-28T10:05:19.000Z');
-  const usableDraft = await inspect(21, true);
+  const usableDraft = await inspectTimedAssignment(f, 21, true);
   assert.equal((await f.delivery(usableDraft.runId, usableDraft.node, 'B', { status: 409 })).error.code, 'DRAFT_REQUIRED');
   await f.delivery(usableDraft.runId, usableDraft.node);
 
   await f.restart();
   f.tick('2026-11-28T10:05:20.000Z');
-  const expired = await inspect(21, false);
+  const expired = await inspectTimedAssignment(f, 21, false);
+  await f.delivery(expired.runId, expired.node, 'A', { status: 400 });
+  assert.equal((await f.view(expired.runId)).nodes[expired.node.nodeId].attemptCount, 0);
+});
+
+
+test('#204 in-flight imports with zero source response rows use the same grace policy', async t => {
+  const f = await fixture(t, [23, 24]);
+  assert.equal(f.migrationExit, 0);
+  assert.deepEqual(f.report.needsReview, []);
+  await f.restart();
+
+  const before = '2026-11-28T10:04:59.000Z';
+  f.tick(before);
+  const saved = await inspectTimedAssignment(f, 24, true);
+  const draft = { revision: 1, value: 'A' };
+  const save = { expectedRevision: 0, value: draft.value };
+  assert.deepEqual(await f.student(saved.draftUrl, save, { method: 'PUT' }), draft);
+  const native = await f.open(2, { timeLimitMinutes: 1 });
+
+  f.tick('2026-11-28T10:05:10.000Z');
+  const empty = await inspectTimedAssignment(f, 23, false);
+  assert.deepEqual(await f.student(empty.draftUrl), { revision: 0, value: null });
+  await f.student(empty.draftUrl, save, { method: 'PUT', status: 409 });
+  assert.equal((await f.delivery(empty.runId, empty.node, 'A', { status: 409 })).error.code, 'DRAFT_REQUIRED');
+  const untouched = (await f.view(empty.runId)).nodes[empty.node.nodeId];
+  assert.equal(untouched.attemptCount, 0);
+  assert.equal(untouched.feedback?.verdictFields?.outcome, undefined);
+
+  const eligible = await inspectTimedAssignment(f, 24, true);
+  assert.deepEqual(await f.student(eligible.draftUrl), draft);
+  await f.delivery(eligible.runId, eligible.node, 'B', { status: 409 });
+  assert.equal((await f.delivery(eligible.runId, eligible.node)).fact.kind, 'delivery');
+
+  f.tick('2026-11-28T10:06:10.000Z');
+  const fresh = await inspectTimedAssignment(f, 2, true, '2026-11-28T10:05:59.000Z');
+  assert.equal(fresh.runId, native.runId);
+  assert.deepEqual(await f.student(fresh.draftUrl), { revision: 0, value: null });
+  await f.delivery(fresh.runId, fresh.node);
+
+  await f.restart(f.repeat());
+  f.tick(before);
+  const onTimeEmpty = await inspectTimedAssignment(f, 23, true);
+  assert.deepEqual(await f.student(onTimeEmpty.draftUrl), { revision: 0, value: null });
+  await f.delivery(onTimeEmpty.runId, onTimeEmpty.node);
+  const repeatSaved = await inspectTimedAssignment(f, 24, true);
+  assert.deepEqual(await f.student(repeatSaved.draftUrl, save, { method: 'PUT' }), draft);
+  f.tick('2026-11-28T10:05:20.000Z');
+  const expired = await inspectTimedAssignment(f, 24, false);
   await f.delivery(expired.runId, expired.node, 'A', { status: 400 });
   assert.equal((await f.view(expired.runId)).nodes[expired.node.nodeId].attemptCount, 0);
 });
