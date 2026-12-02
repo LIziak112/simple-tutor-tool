@@ -16,6 +16,21 @@ import {
 } from '@ownclass/workspace-shell/core';
 import type { AnswerDraftOfflineStoragePort } from './indexeddb-offline-adapter.js';
 
+export const INK_DRAFT_SLOT_SUFFIX = '__ink' as const;
+
+const INK_DRAFT_CODEC_BUDGET = {
+  maxBytes: 512 * 1024,
+  maxNodes: 80_000,
+} as const;
+
+export function toInkDraftSlotId(slotId: SlotId): SlotId {
+  return `${slotId}${INK_DRAFT_SLOT_SUFFIX}` as SlotId;
+}
+
+export function makeInkDraftUiKey(nodeId: NodeId, slotId: SlotId): string {
+  return `${nodeId}:${slotId}${INK_DRAFT_SLOT_SUFFIX}`;
+}
+
 export interface HostAnswerDraftSnapshot {
   readonly hydration: AnswerDraftHydrationState;
   readonly entries: Readonly<Record<string, SlotAnswerDraftEntry>>;
@@ -24,6 +39,7 @@ export interface HostAnswerDraftSnapshot {
 
 interface SlotSpecBinding {
   readonly uiKey: string;
+  readonly channel: 'scalar' | 'ink';
   readonly nodeId: NodeId;
   readonly frozenItemKey: string;
   readonly slotId: SlotId;
@@ -100,24 +116,50 @@ export class HostAnswerDraftPort {
 
     for (const node of input.spec.nodes) {
       for (const slot of node.slots) {
-        if (!slot.acceptKinds.includes('scalar')) continue;
         const frozenItemKey = resolveFrozenSlotItemKey(input.spec, slot);
-        const uiKey = `${node.nodeId}:${slot.slotId}`;
-        const scopeKey = makeAnswerDraftScopeKey({
-          namespaceId: this.namespaceId,
-          principalId: this.principalId,
-          runId: this.runId,
-          nodeId: node.nodeId,
-          frozenItemKey,
-          slotId: slot.slotId,
-        });
-        this.slotBindings.set(uiKey, {
-          uiKey,
-          nodeId: node.nodeId,
-          frozenItemKey,
-          slotId: slot.slotId,
-          scopeKey,
-        });
+        if (slot.acceptKinds.includes('scalar')) {
+          const uiKey = `${node.nodeId}:${slot.slotId}`;
+          const scopeKey = makeAnswerDraftScopeKey({
+            namespaceId: this.namespaceId,
+            principalId: this.principalId,
+            runId: this.runId,
+            nodeId: node.nodeId,
+            frozenItemKey,
+            slotId: slot.slotId,
+          });
+          this.slotBindings.set(uiKey, {
+            uiKey,
+            channel: 'scalar',
+            nodeId: node.nodeId,
+            frozenItemKey,
+            slotId: slot.slotId,
+            scopeKey,
+          });
+        }
+
+        if (
+          slot.acceptKinds.includes('artifact_ref') &&
+          slot.artifactDriverId === 'ownclass.ink'
+        ) {
+          const inkSlotId = toInkDraftSlotId(slot.slotId);
+          const inkUiKey = `${node.nodeId}:${inkSlotId}`;
+          const inkScopeKey = makeAnswerDraftScopeKey({
+            namespaceId: this.namespaceId,
+            principalId: this.principalId,
+            runId: this.runId,
+            nodeId: node.nodeId,
+            frozenItemKey,
+            slotId: inkSlotId,
+          });
+          this.slotBindings.set(inkUiKey, {
+            uiKey: inkUiKey,
+            channel: 'ink',
+            nodeId: node.nodeId,
+            frozenItemKey,
+            slotId: inkSlotId,
+            scopeKey: inkScopeKey,
+          });
+        }
       }
     }
   }
@@ -394,6 +436,8 @@ export class HostAnswerDraftPort {
     }
 
     this.entries = nextEntries;
+    const activeLocalSaveError =
+      Object.values(this.entries).find((e) => e.localSaveError !== null)?.localSaveError ?? null;
     if (localReadFailed) {
       this.hydration = 'read_error';
       this.storageAlert = '本机草稿存储读取失败，系统已阻止初始化空稿，以免覆盖已有作答记录。';
@@ -402,7 +446,7 @@ export class HostAnswerDraftPort {
       this.storageAlert = '云端草稿读取失败，系统未用空稿覆盖云端记录；后续保存将自动启用版本冲突保护。';
     } else {
       this.hydration = 'ready';
-      this.storageAlert = null;
+      this.storageAlert = activeLocalSaveError;
     }
     this.emit();
 
@@ -459,6 +503,41 @@ export class HostAnswerDraftPort {
       return;
     }
 
+    this.applyValidatedSlotEdit(binding, nextValue);
+  }
+
+  editInkSlot(nodeId: NodeId, slotId: SlotId, nextInkDraftJson: string): void {
+    if (this.disposed) return;
+    const uiKey = makeInkDraftUiKey(nodeId, slotId);
+    const binding = this.slotBindings.get(uiKey);
+    if (!binding) return;
+
+    if (nextInkDraftJson !== '') {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(nextInkDraftJson);
+      } catch {
+        this.storageAlert = '手写作答草稿格式校验失败，未能保存该笔变更。';
+        this.emit();
+        return;
+      }
+      const codecCheck = validateDraftWithApprovedCodec(
+        'codec.ink_strokes.v1',
+        parsed,
+        INK_DRAFT_CODEC_BUDGET
+      );
+      if (!codecCheck.ok) {
+        this.storageAlert = '手写作答草稿超出宿主单题容量上限，请精简笔迹后重试。';
+        this.emit();
+        return;
+      }
+    }
+
+    this.applyValidatedSlotEdit(binding, nextInkDraftJson);
+  }
+
+  private applyValidatedSlotEdit(binding: SlotSpecBinding, nextValue: string): void {
+    const uiKey = binding.uiKey;
     const now = Date.now();
     const seq = (this.slotEditSeq.get(uiKey) ?? 0) + 1;
     this.slotEditSeq.set(uiKey, seq);
