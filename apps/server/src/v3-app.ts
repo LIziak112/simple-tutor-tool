@@ -626,6 +626,9 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         spec: publicSpec,
         publicItems,
         initialView: view,
+        ...(anchor?.frozenPolicies.timing.mode === 'hard_deadline' && anchor.frozenPolicies.timing.fixedDeadlineAt ? {
+          historicalDeadline: { at: anchor.frozenPolicies.timing.fixedDeadlineAt, graceSeconds: anchor.frozenPolicies.timing.gracePeriodSeconds ?? 0 },
+        } : {}),
         ...(review ? { historicalReview: review.publicFeedback } : {}),
       },
     });

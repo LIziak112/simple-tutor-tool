@@ -4,7 +4,7 @@
  * Production-Grade Offline Migrator & Reconciler
  *
  * Usage:
- *   node scripts/migrate-v2-to-v3.mjs --source <v2_data_dir> --target <v3_data_dir> [--force]
+ *   node scripts/migrate-v2-to-v3.mjs --source <v2_data_dir> --target <v3_data_dir> [--force | --verify-target]
  *
  * Safety & fidelity guarantees:
  * - Zero source mutation: stages tutor.db (+ -wal/-shm if present) in a temporary snapshot directory
@@ -31,6 +31,7 @@ import { restoreLegacyRunFocus, restoreLegacyQuestionLearning } from '../apps/se
 import { recoverAnswerDraft } from '../apps/server/dist/host-answer-drafts.js';
 import { createOwnClassV3Server } from '../apps/server/dist/v3-app.js';
 import { assignmentPreset } from '../apps/server/dist/assignment-service.js';
+import { collectLegacyExpectations, runSemanticAudit } from './migrate-v2-semantic.mjs';
 import { makeLegacyInkEvidenceReaders, readLegacyAnnotation } from './migrate-v2-ink-evidence.mjs';
 import { restoreSubmittedEvidence } from '../apps/server/dist/host-submitted-evidence.js';
 import { makeLegacyUnitSourceReader } from './migrate-v2-content.mjs';
@@ -42,21 +43,23 @@ import {
 } from '../apps/server/dist/host-memo-store.js';
 
 function parseArgs(argv) {
-  const args = { source: '', target: '', force: false };
+  const args = { source: '', target: '', force: false, verifyTarget: false };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--source') args.source = argv[++i] ?? '';
     else if (token === '--target') args.target = argv[++i] ?? '';
     else if (token === '--force') args.force = true;
+    else if (token === '--verify-target') args.verifyTarget = true;
   }
-  if (!args.source || !args.target) {
-    process.stderr.write('Usage: node scripts/migrate-v2-to-v3.mjs --source <v2_data_dir> --target <v3_data_dir> [--force]\n');
+  if (!args.source || !args.target || args.force && args.verifyTarget) {
+    process.stderr.write('Usage: node scripts/migrate-v2-to-v3.mjs --source <v2_data_dir> --target <v3_data_dir> [--force | --verify-target]\n');
     process.exit(2);
   }
   return {
     source: path.resolve(args.source),
     target: path.resolve(args.target),
     force: args.force,
+    verifyTarget: args.verifyTarget,
   };
 }
 
@@ -99,7 +102,7 @@ function ensureLectureFrontmatter(rawMd, kind, unitDecl) {
   return `---\nkind: lecture\n---\n\n${text}`;
 }
 
-function copyTreeVerified(sourceDir, targetDir) {
+function copyTreeVerified(sourceDir, targetDir, verifyOnly = false) {
   const result = { fileCount: 0, totalBytes: 0, verified: 0, mismatches: [] };
   if (!fs.existsSync(sourceDir)) return result;
 
@@ -109,14 +112,16 @@ function copyTreeVerified(sourceDir, targetDir) {
       const rel = path.relative(sourceDir, srcPath);
       const dstPath = path.join(targetDir, rel);
       if (entry.isDirectory()) {
-        fs.mkdirSync(dstPath, { recursive: true });
+        if (!verifyOnly) fs.mkdirSync(dstPath, { recursive: true });
         walk(srcPath);
       } else if (entry.isFile()) {
-        fs.mkdirSync(path.dirname(dstPath), { recursive: true });
         const bytes = fs.readFileSync(srcPath);
         const srcHash = sha256Hex(bytes);
-        fs.writeFileSync(dstPath, bytes);
-        const dstHash = sha256Hex(fs.readFileSync(dstPath));
+        if (!verifyOnly) {
+          fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+          fs.writeFileSync(dstPath, bytes);
+        }
+        const dstHash = fs.existsSync(dstPath) ? sha256Hex(fs.readFileSync(dstPath)) : null;
         result.fileCount += 1;
         result.totalBytes += bytes.length;
         if (srcHash === dstHash) result.verified += 1;
@@ -233,8 +238,62 @@ async function publishAssignmentCompositeSpec(server, actor, assignmentId, units
   return { specId, origins };
 }
 
+function inspectTransport(v2, v3db, lessonSupportCourseItemsAdded, blobStats, sharedStats) {
+  const count = (db, sql) => db.prepare(sql).get().c;
+  const checks = [
+    { entity: 'teachers', source: count(v2, 'SELECT COUNT(*) AS c FROM teachers'), target: count(v3db, "SELECT COUNT(*) AS c FROM host_accounts WHERE role='teacher'") },
+    { entity: 'students', source: count(v2, 'SELECT COUNT(*) AS c FROM students'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_students') },
+    { entity: 'library_folders', source: count(v2, 'SELECT COUNT(*) AS c FROM library_folders'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_library_folders') },
+    { entity: 'courses', source: count(v2, 'SELECT COUNT(*) AS c FROM courses'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_courses') },
+    { entity: 'course_members', source: count(v2, 'SELECT COUNT(*) AS c FROM course_students'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_course_members') },
+    { entity: 'lectures', source: count(v2, 'SELECT COUNT(*) AS c FROM lectures'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_library_lectures') },
+    { entity: 'units', source: count(v2, 'SELECT COUNT(*) AS c FROM units'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_library_units') },
+    { entity: 'course_items (+lesson_unit_refs)', source: count(v2, 'SELECT COUNT(*) AS c FROM course_items') + lessonSupportCourseItemsAdded, target: count(v3db, 'SELECT COUNT(*) AS c FROM host_course_items') },
+    { entity: 'assignments', source: count(v2, 'SELECT COUNT(*) AS c FROM assignments'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_assignments') },
+    { entity: 'attempts -> runs', source: count(v2, 'SELECT COUNT(*) AS c FROM attempts'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_learning_attempts') },
+    { entity: 'active_memos', source: count(v2, 'SELECT COUNT(*) AS c FROM memos WHERE deleted_at IS NULL'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_memos') },
+    { entity: 'memo_shares', source: hasTable(v2, 'memo_shares') ? count(v2, 'SELECT COUNT(*) AS c FROM memo_shares') : 0, target: count(v3db, 'SELECT COUNT(*) AS c FROM host_memo_shares') },
+    { entity: 'blobs_sha256_verified', source: blobStats.fileCount, target: blobStats.verified },
+    { entity: 'shared_files_sha256_verified', source: sharedStats.fileCount, target: sharedStats.verified },
+  ].map((row) => ({ ...row, match: row.source === row.target }));
+
+  const allMatched = checks.every((c) => c.match);
+  const integrity = v3db.pragma('integrity_check');
+  return { checks, sqliteIntegrityCheck: integrity,
+    transport: { complete: allMatched && integrity.every(row => row.integrity_check === 'ok') } };
+}
+
+async function emitReconciliation(report, sourceDb, source, target, coordinates) {
+  let semantic;
+  try {
+    const expected = collectLegacyExpectations(sourceDb, source, coordinates, hasTable);
+    // Both old and new DB handles owned by the migration process must be closed before readback.
+    sourceDb.close();
+    semantic = await runSemanticAudit(target, expected, report.migratedAt);
+  } catch (error) {
+    semantic = { consistent: false, categories: {}, differences: [
+      { category: 'audit', status: 'failed', reason: error instanceof Error ? error.message : String(error), blocking: true },
+    ] };
+  }
+  const incomplete = !semantic.consistent && !semantic.differences.some(d => d.status === 'failed');
+  const status = report.needsReview.length > 0 || incomplete ? 'NEEDS_REVIEW'
+    : report.transport.complete && semantic.consistent ? 'VERIFIED_PASS' : 'MISMATCH_FOUND';
+  const output = { ...report, status, semantic, coordinates };
+  const serialized = JSON.stringify(output, null, 2) + '\n';
+  const reportPath = path.join(target, 'migration-reconciliation.json');
+  const temporary = `${reportPath}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, serialized, { flag: 'wx', mode: 0o600 });
+    fs.renameSync(temporary, reportPath);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+  process.stdout.write(serialized);
+  if (status !== 'VERIFIED_PASS') process.exitCode = 1;
+}
+
 async function main() {
-  const { source, target, force } = parseArgs(process.argv.slice(2));
+  const { source, target, force, verifyTarget } = parseArgs(process.argv.slice(2));
   const rawSourceDbPath = path.join(source, 'tutor.db');
   if (!fs.existsSync(rawSourceDbPath)) {
     throw new Error(`Source v2 database not found: ${rawSourceDbPath}`);
@@ -242,13 +301,13 @@ async function main() {
   if (source === target) {
     throw new Error('--target must be a separate directory from --source.');
   }
-  if (fs.existsSync(target) && fs.readdirSync(target).length > 0) {
+  if (!verifyTarget && fs.existsSync(target) && fs.readdirSync(target).length > 0) {
     if (!force) {
       throw new Error(`Target directory is not empty: ${target} (pass --force to overwrite)`);
     }
     fs.rmSync(target, { recursive: true, force: true });
   }
-  fs.mkdirSync(target, { recursive: true });
+  if (!verifyTarget) fs.mkdirSync(target, { recursive: true });
 
   // Stage SQLite DB (+ WAL/SHM if present) into temp dir so --source is NEVER touched or checkpointed in place
   const snapDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-v2-snap-'));
@@ -259,6 +318,30 @@ async function main() {
     if (fs.existsSync(sidecar)) {
       fs.copyFileSync(sidecar, snapDbPath + suffix);
     }
+  }
+
+  if (verifyTarget) {
+    const reportPath = path.join(target, 'migration-reconciliation.json');
+    const previous = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    if (previous.sourceDir !== source || previous.targetDir !== target || !previous.coordinates
+      || !fs.existsSync(path.join(target, 'ownclass.db'))) throw new Error('Verification requires the same source and a previously migrated destination.');
+    if (!process.env['OWNCLASS_SECRET_KEY']) {
+      process.env['OWNCLASS_SECRET_KEY'] = fs.readFileSync(path.join(target, 'secret.key'), 'utf8').trim();
+    }
+    const database = new Database(snapDbPath);
+    try {
+      const blobStats = copyTreeVerified(path.join(source, 'blobs'), path.join(target, 'blobs'), true);
+      const sharedStats = copyTreeVerified(path.join(source, 'shared'), path.join(target, 'shared'), true);
+      const destinationDb = new Database(path.join(target, 'ownclass.db'), { readonly: true, fileMustExist: true });
+      let inspection;
+      try { inspection = inspectTransport(database, destinationDb, previous.lessonSupportCourseItemsAdded, blobStats, sharedStats); }
+      finally { destinationDb.close(); }
+      await emitReconciliation({ ...previous, ...inspection, blobStats, sharedStats }, database, source, target, previous.coordinates);
+    } finally {
+      if (database.open) database.close();
+      fs.rmSync(snapDir, { recursive: true, force: true });
+    }
+    return;
   }
 
   // Preserve or generate secret key for the target v3 instance
@@ -317,6 +400,8 @@ async function main() {
   const assignmentMeta = new Map();
   const publishedCourseSpecs = new Set();
   const migratedPapers = new Map(); // Verified v2 attempt and frozen question coordinates
+  const coordinates = Object.create(null);
+  let serverClosed = false;
   const warnings = [];
   const needsReview = [];
   let lessonSupportCourseItemsAdded = 0;
@@ -995,6 +1080,8 @@ async function main() {
       }
 
       const runId = started.value.run.runId;
+      coordinates[att.id] = { namespaceId: ns, runId,
+        nodes: Object.fromEntries([...paper?.bindings ?? []].map(([responseId, binding]) => [responseId, binding.nodeId])) };
       if (paper) migratedPapers.set(att.id, { owner: att.student_id, runId, bindings: paper.bindings });
       migratedRuns += 1;
       restoreLegacyRunFocus(v3db, ns, runId, att.active_sec);
@@ -1285,33 +1372,12 @@ async function main() {
     const sharedStats = copyTreeVerified(path.join(source, 'shared'), path.join(target, 'shared'));
 
     // 12. Post-migration reconciliation
-    const count = (db, sql) => db.prepare(sql).get().c;
-    const checks = [
-      { entity: 'teachers', source: count(v2, 'SELECT COUNT(*) AS c FROM teachers'), target: count(v3db, "SELECT COUNT(*) AS c FROM host_accounts WHERE role='teacher'") },
-      { entity: 'students', source: count(v2, 'SELECT COUNT(*) AS c FROM students'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_students') },
-      { entity: 'library_folders', source: count(v2, 'SELECT COUNT(*) AS c FROM library_folders'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_library_folders') },
-      { entity: 'courses', source: count(v2, 'SELECT COUNT(*) AS c FROM courses'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_courses') },
-      { entity: 'course_members', source: count(v2, 'SELECT COUNT(*) AS c FROM course_students'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_course_members') },
-      { entity: 'lectures', source: count(v2, 'SELECT COUNT(*) AS c FROM lectures'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_library_lectures') },
-      { entity: 'units', source: count(v2, 'SELECT COUNT(*) AS c FROM units'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_library_units') },
-      { entity: 'course_items (+lesson_unit_refs)', source: count(v2, 'SELECT COUNT(*) AS c FROM course_items') + lessonSupportCourseItemsAdded, target: count(v3db, 'SELECT COUNT(*) AS c FROM host_course_items') },
-      { entity: 'assignments', source: count(v2, 'SELECT COUNT(*) AS c FROM assignments'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_assignments') },
-      { entity: 'attempts -> runs', source: count(v2, 'SELECT COUNT(*) AS c FROM attempts'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_learning_attempts') },
-      { entity: 'active_memos', source: count(v2, 'SELECT COUNT(*) AS c FROM memos WHERE deleted_at IS NULL'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_memos') },
-      { entity: 'memo_shares', source: hasTable(v2, 'memo_shares') ? count(v2, 'SELECT COUNT(*) AS c FROM memo_shares') : 0, target: count(v3db, 'SELECT COUNT(*) AS c FROM host_memo_shares') },
-      { entity: 'blobs_sha256_verified', source: blobStats.fileCount, target: blobStats.verified },
-      { entity: 'shared_files_sha256_verified', source: sharedStats.fileCount, target: sharedStats.verified },
-    ].map((row) => ({ ...row, match: row.source === row.target }));
-
-    const allMatched = checks.every((c) => c.match) && blobStats.mismatches.length === 0 && sharedStats.mismatches.length === 0;
-    const integrity = v3db.pragma('integrity_check');
     const report = {
       migratedAt: nowIso,
       sourceDir: source,
       targetDir: target,
-      status: needsReview.length > 0 ? 'NEEDS_REVIEW' : allMatched ? 'VERIFIED_PASS' : 'MISMATCH_FOUND',
+      ...inspectTransport(v2, v3db, lessonSupportCourseItemsAdded, blobStats, sharedStats),
       needsReview,
-      sqliteIntegrityCheck: integrity,
       publishedUnitSpecs,
       lessonSupportCourseItemsAdded,
       migratedRuns,
@@ -1321,16 +1387,15 @@ async function main() {
       migratedMemoShares,
       blobStats,
       sharedStats,
-      checks,
       warnings,
     };
 
-    fs.writeFileSync(path.join(target, 'migration-reconciliation.json'), JSON.stringify(report, null, 2));
-    process.stdout.write(JSON.stringify(report, null, 2) + '\n');
-    if (!allMatched || needsReview.length > 0) process.exitCode = 1;
-  } finally {
     server.close();
-    v2.close();
+    serverClosed = true;
+    await emitReconciliation(report, v2, source, target, coordinates);
+  } finally {
+    if (!serverClosed) server.close();
+    if (v2.open) v2.close();
     fs.rmSync(snapDir, { recursive: true, force: true });
   }
 }

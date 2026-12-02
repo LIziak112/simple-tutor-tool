@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { deflateSync, gzipSync, crc32 } from 'node:zlib';
+import { deflateSync, gzipSync, crc32, inflateRawSync } from 'node:zlib';
 import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { questionSchema } from '@tutor/contract';
@@ -103,7 +103,8 @@ function sourceFixture(dir) {
   }
   add('courses', { id: courseId, teacher_id: teacherId, title: 'Wave 3', description: '', order: 0, created_at: started });
   add('units', { id: unitId, teacher_id: teacherId, title: '图书单元', order: 0, updated_at: started });
-  questions.forEach((q, i) => add('questions', { id: q.id, teacher_id: teacherId, unit_id: unitId, order: 3 + i, source_md: q.sourceMd }));
+  questions.forEach((q, i) => add('questions', { id: q.id, teacher_id: teacherId, unit_id: unitId, order: 3 + i,
+    source_md: q.id === 'q3' ? q.sourceMd.replace(q.stemMd, q.stemMd + '\n::ref{material=books}') : q.sourceMd }));
   add('materials', { id: 'books', teacher_id: teacherId, unit_id: unitId, source_md: materialSource, order: 0 });
   add('question_groups', { id: 'group_a', teacher_id: teacherId, unit_id: unitId, source_md: groupSource, order: 1 });
   add('question_groups', { id: 'group_b', teacher_id: teacherId, unit_id: unitId, source_md: otherGroup, order: 2 });
@@ -264,7 +265,19 @@ async function fixture(t, modifySource) {
     try { migrate(repeatTarget); return repeatTarget; }
     finally { fs.renameSync(source, offline); }
   };
-  return { report, result, student, teacher, http, record, boot, view, detail, restart, repeat, stop, target, offline };
+  const verifyTarget = () => {
+    fs.renameSync(offline, source);
+    try {
+      const processResult = spawnSync(process.execPath, ['scripts/migrate-v2-to-v3.mjs', '--source', source,
+        '--target', target, '--verify-target'], { encoding: 'utf8', env });
+      assert.equal(processResult.signal, null);
+      assert.ok(processResult.stdout, processResult.stderr);
+      return { code: processResult.status, report: JSON.parse(processResult.stdout) };
+    } finally {
+      fs.renameSync(source, offline);
+    }
+  };
+  return { report, result, student, teacher, http, record, boot, view, detail, restart, repeat, stop, target, offline, verifyTarget };
 }
 
 function findQuestion(boot, id) {
@@ -368,6 +381,8 @@ test('W3-222 and W3-223 read edit count and unsure independently of published wo
     assert.equal(question.changeCount, changeCount);
     assert.equal(question.studentFlag, studentFlag);
     assert.equal(row(detail, 'q2').changeCount, null);
+    const student = await f.student(`/api/student/attempts/${record.attemptId}/context`);
+    assert.deepEqual([student.questionFacts[0].changeCount, student.questionFacts[0].studentFlag], [changeCount, studentFlag]);
     const node = findQuestion(await f.boot(record.runId), 'q1');
     const deliveries = (await f.view(record.runId)).nodes[node.nodeId].attempts.flatMap(a => a.deliveries);
     assert.equal(deliveries.length, n === 1 ? 0 : 1);
@@ -383,7 +398,21 @@ test('W3-207 migrated teacher source round trips material and ordered groups', a
   assert.equal(markdown.split(textOfMaterial).length, 2);
   assert.ok(markdown.includes(groupSource));
   assert.ok(markdown.includes(otherGroup));
-  assert.equal(lintDocument(markdown).issues.filter(item => item.level === 'error').length, 0);
+  const inspect = source => {
+    const { parsed, issues } = lintDocument(source);
+    assert.deepEqual(issues.filter(item => item.level === 'error'), []);
+    assert.deepEqual(parsed.materials.map(m => m.id), ['books']);
+    assert.deepEqual(parsed.groups.map(g => [g.title, g.questionIds]), [['第一组', ['q1', 'q2']], ['第二组', ['q3']]]);
+    assert.deepEqual(parsed.units[0].questions.find(q => q.id === 'q3').materialRefs.map(ref => ref.material), ['books']);
+    assert.equal(parsed.units[0].questions.find(q => q.id === 'q4').materialRefs, undefined);
+  };
+  inspect(markdown);
+  const edited = markdown.replace('第二段原文。', '重新发布第二段。');
+  const native = await f.teacher('/api/teacher/import/commit', { markdown: edited });
+  const republished = await f.teacher(`/api/teacher/library/units/${native.unitId}/publish`, {});
+  const reread = await f.teacher('/api/teacher/shared/preview', { filename: republished.filename });
+  assert.match(reread.markdown, /重新发布第二段/);
+  inspect(reread.markdown);
 });
 
 test('W3-209 migration maps both memo identities or keeps the text without a target', async t => {
@@ -487,4 +516,118 @@ test('W3-220 native frozen handwriting resolves from the delivery, not a later f
   const q = row(await f.detail({ attemptId: runId }), 'q1');
   assert.equal(q.inkState, 'frozen');
   assert.deepEqual((await f.teacher(q.ink.documentUrl)).representation.strokes, [stroke]);
+});
+
+test('W3-199 formal CLI reports authorized semantic reconciliation separately from transport', async t => {
+  const f = await fixture(t);
+  assert.equal(f.result.status, 0, JSON.stringify(f.report));
+  assert.equal(f.report.status, 'VERIFIED_PASS');
+  assert.equal(f.report.semantic.consistent, true);
+  for (const key of ['frozen_question', 'delivery', 'verdict', 'annotation', 'deadline']) {
+    assert.ok((f.report.semantic.categories[key].verified ?? 0) + (f.report.semantic.categories[key].not_applicable ?? 0) > 0, key);
+  }
+  const record = await f.record(2);
+  assert.deepEqual(row(await f.detail(record), 'q1').answer, { kind: 'final', finalAnswer: '4' });
+  assert.equal((await f.student(`/api/student/attempts/${record.attemptId}/context`)).questionFacts[0].inkState, 'frozen');
+});
+
+test('W3-199 formal gate fails for a saved draft that acquired a false delivery', async t => {
+  const f = await fixture(t);
+  assert.equal(f.result.status, 0, JSON.stringify(f.report));
+  const { runId } = await f.record(1);
+  const node = findQuestion(await f.boot(runId), 'q1');
+  await f.student(`/api/kernel/runs/${runId}/commands`, { kind: 'submit_delivery', operationId: 'w3_false_delivery',
+    runId, nodeId: node.nodeId, attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: '4' } }] });
+  await f.stop();
+  const { code, report } = f.verifyTarget();
+  assert.equal(code, 1, JSON.stringify(report));
+  assert.equal(report.transport.complete, true);
+  const failures = report.semantic.differences.filter(d => d.status === 'failed');
+  assert.deepEqual(failures.map(d => [d.category, d.responseId]), [['delivery', responseId(1, 1)]]);
+  assert.match(failures[0].reason, /Expected draft.*submitted/);
+});
+
+test('W3-199 formal gate fails for copied circles missing from the learner annotation route', async t => {
+  const f = await fixture(t);
+  assert.equal(f.result.status, 0, JSON.stringify(f.report));
+  const { runId } = await f.record(1);
+  const node = findQuestion(await f.boot(runId), 'q1');
+  await f.stop();
+  const db = new Database(path.join(f.target, 'ownclass.annotation.db'));
+  const removed = db.prepare('DELETE FROM historical_node_annotations WHERE scope_key LIKE ?').run(`%|${runId}|${node.nodeId}`);
+  db.close();
+  assert.equal(removed.changes, 1);
+  const { code, report } = f.verifyTarget();
+  assert.equal(code, 1, JSON.stringify(report));
+  assert.equal(report.blobStats.mismatches.length, 0);
+  assert.equal(report.transport.complete, true);
+  const failures = report.semantic.differences.filter(d => d.status === 'failed');
+  assert.deepEqual(failures.map(d => [d.category, d.responseId]), [['annotation', responseId(1, 1)]]);
+  assert.match(failures[0].reason, /Copied original annotation is unreadable/);
+});
+
+test('W3-199 formal gate fails when frozen response coordinates point at a neighboring question', async t => {
+  const f = await fixture(t);
+  assert.equal(f.result.status, 0, JSON.stringify(f.report));
+  await f.stop();
+  const file = path.join(f.target, 'migration-reconciliation.json');
+  const originalReport = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const nodes = originalReport.coordinates[oldId(2)].nodes;
+  const a = responseId(2, 3);
+  const b = responseId(2, 4);
+  [nodes[a], nodes[b]] = [nodes[b], nodes[a]];
+  fs.writeFileSync(file, JSON.stringify(originalReport));
+  const { code, report } = f.verifyTarget();
+  assert.equal(code, 1, JSON.stringify(report));
+  assert.equal(report.transport.complete, true);
+  assert.deepEqual(report.semantic.differences.filter(d => d.category === 'frozen_question' && d.status === 'failed').map(d => d.responseId), [a, b]);
+});
+
+test('W3-223 teacher trace export shares historical time and edit-count semantics', async t => {
+  const f = await fixture(t);
+  async function traces(n) {
+    const zip = await f.teacher('/api/teacher/export/learning-pack', {
+      scope: { studentIds: [studentId], assignmentId: oldId(n), days: 'all' },
+      modules: { summaries: true, traces: true }, goal: 'diagnose-weakness', asOf: now,
+    }, { raw: true });
+    assert.equal(zip.readUInt32LE(), 0x04034b50);
+    assert.equal(zip.readUInt16LE(8), 8);
+    const offset = 30 + zip.readUInt16LE(26) + zip.readUInt16LE(28);
+    assert.equal(zip.toString('utf8', 30, 30 + zip.readUInt16LE(26)), 'pack.json');
+    const pack = JSON.parse(inflateRawSync(zip.subarray(offset, offset + zip.readUInt32LE(18))).toString());
+    return pack.traces.questions;
+  }
+  for (const [n, seconds, edits] of [[2, 37, 4], [3, 0, 0]]) {
+    const questions = await traces(n);
+    assert.deepEqual(questions.filter(q => q.questionId === 'q1').map(q => [q.activeSec, q.changeCount]), [[seconds, edits]]);
+    assert.deepEqual(questions.filter(q => q.questionId === 'q2').map(q => [q.activeSec, q.changeCount]), [[null, null]]);
+  }
+});
+
+test('W3-219 native scratch seals the original draft on first submission and keeps later edits separate', async t => {
+  const f = await fixture(t);
+  const { runId } = await f.student(`/api/student/assignments/${oldId(2)}/attempt`, { redo: true });
+  const node = findQuestion(await f.boot(runId), 'q1');
+  const scratchUrl = `/api/v3/scratch-drafts/${runId}/${node.nodeId}`;
+  const first = await f.student(scratchUrl, { expectedRevision: 0, mutationId: 'native_scratch1', document: note([stroke]) }, { method: 'PUT' });
+  const commandUrl = `/api/kernel/runs/${runId}/commands`;
+  const command = { kind: 'submit_delivery', operationId: 'native_seal_1', runId, nodeId: node.nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: '4' } }] };
+  await f.student(commandUrl, command);
+  await f.student(scratchUrl, { expectedRevision: 1, mutationId: 'native_scratch2', document: note([later]) }, { method: 'PUT' });
+  await f.student(commandUrl, command);
+  await f.restart();
+  const teacher = row(await f.detail({ attemptId: runId }), 'q1');
+  assert.equal(teacher.hasScratch, true);
+  assert.equal(teacher.scratchEvidence.state, 'frozen');
+  assert.equal(teacher.scratchEvidence.revision, first.newRevision);
+  assert.deepEqual(teacher.scratchEvidence.document, note([stroke]));
+  assert.deepEqual((await f.student(scratchUrl)).document, note([later]));
+  const own = await f.student(`/api/student/attempts/${runId}/context`);
+  assert.deepEqual(own.questionFacts.find(q => q.nodeId === node.nodeId).scratchEvidence, teacher.scratchEvidence);
+  const view = await f.view(runId);
+  assert.equal(view.nodes[node.nodeId].attempts.flatMap(attempt => attempt.deliveries).length, 1);
+  await f.http('other', scratchUrl, undefined, { status: 403 });
 });

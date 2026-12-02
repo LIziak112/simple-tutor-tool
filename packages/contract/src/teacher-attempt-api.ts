@@ -250,6 +250,7 @@ export const teacherAttemptDetailQuestionSchema = reviewEvidenceMetadataSchema
     responseId: z.uuid().nullable(),
     /** 只读题面始终用公开冻结投影，与批注 responseId 的可空语义独立。 */
     publicQuestion: attemptQuestionPublicSchema.optional(),
+    frozenSourceRevision: z.string().optional(),
     /** 全卷连续题号（1 起 = attempt 单元顺序 × 单元内题序） */
     no: z.number().int().min(1),
     /** 所在单元 id */

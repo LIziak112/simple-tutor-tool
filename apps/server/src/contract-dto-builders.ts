@@ -560,7 +560,9 @@ export async function buildTeacherAttemptDetail(handle: RestartableOwnClassKerne
     const { autoCorrect, teacherMark, teacherComment, selfReview } = q.review;
     const finalCorrect = !submitted ? null : teacherMark !== null ? teacherMark === 'correct'
       : q.question?.gradingPolicy === 'reference_self' ? autoCorrect : q.outcome === undefined ? null : q.outcome === 'correct';
-    return { questionId: q.nodeId, responseId: submitted && q.delivery ? runIdToUuid(q.delivery.factId) : null,
+    return { questionId: q.nodeId,
+      ...(a.specId.startsWith('v2_frozen_') && q.questionOrigin ? { frozenSourceRevision: q.questionOrigin.revision } : {}),
+      responseId: submitted && q.delivery ? runIdToUuid(q.delivery.factId) : null,
       ...(q.question && q.questionRevisionId ? { publicQuestion: { ...q.question, questionRevisionId: q.questionRevisionId } } : {}),
       no: index + 1, unitId: a.source.unitId ?? a.specId, unitTitle: a.source.unitTitle ?? a.specId, ...questionMeta(q),
       answer: studentAnswer(q), autoCorrect: submitted ? autoCorrect : null, finalCorrect,
