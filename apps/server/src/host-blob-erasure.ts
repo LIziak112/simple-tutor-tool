@@ -1,3 +1,4 @@
+import { eraseSubmittedEvidence, importedInkOwnership } from './host-submitted-evidence.js';
 import { eraseQuestionLearning } from './host-question-learning.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -174,6 +175,14 @@ export class HostBlobErasure {
         }
       }
     }
+    for (const row of importedInkOwnership(this.handle.app.kernel.store.db)) {
+      const delivery = deliveries.get(row.delivery_id);
+      if (!delivery || delivery.runId !== row.run_id || runs.get(delivery.runId)?.namespaceId !== row.namespace_id) continue;
+      const k = artifactKey(row.ref);
+      const existing = artifacts.get(k);
+      if (existing) existing.runIds.add(delivery.runId);
+      else artifacts.set(k, { ref: row.ref, runIds: new Set([delivery.runId]) });
+    }
     return {
       runs,
       principals,
@@ -211,6 +220,7 @@ export class HostBlobErasure {
       index.erasedRunIds.add(runId);
       removeDrafts?.run(record.namespaceId, runId);
       eraseQuestionLearning(db, record.namespaceId, runId);
+      eraseSubmittedEvidence(db, record.namespaceId, runId);
     }
 
     let removedMemoCount = 0;

@@ -1,3 +1,4 @@
+import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
 import type { SqliteAuthorityStore } from '@ownclass/authority-store';
 import type { ActorOpaqueId } from '@learning-kernel/core';
 import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
@@ -41,6 +42,7 @@ import {
 } from '@tutor/contract';
 import {
   buildAiPromptSettings,
+  runIdToUuid,
   buildDeviceList,
   mergeStoredDevices,
   renameStoredDevice,
@@ -883,9 +885,15 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const found = runs.find(run => run.record.attemptId === reference.data || run.record.runId === reference.data);
     c.header('Cache-Control', 'private, no-store');
     if (!found) return c.json({ ok: false, error: 'NOT_FOUND', message: '作答不存在或无权访问。' }, 404);
-    const questionFacts = found.nodes.flatMap(node => node.question && node.revision ? [{
-      nodeId: node.nodeId, questionId: node.question.id, questionRevisionId: node.revision, ...node.learning,
-    }] : []);
+    const db = getDb();
+    const questionFacts = [];
+    for (const node of found.nodes) {
+      if (!node.question || !node.revision) continue;
+      const scope = { namespaceId: auth.namespaceId, runId: found.record.runId, nodeId: node.nodeId };
+      const evidence = await readSubmittedEvidence(handle, db, scope, node.latest);
+      questionFacts.push({ nodeId: node.nodeId, questionId: node.question.id, questionRevisionId: node.revision, ...node.learning,
+        ink: formatSubmittedInk(evidence, scope, runIdToUuid), inkState: evidence.inkState, scratchEvidence: evidence.scratchEvidence });
+    }
     return c.json({ ok: true, data: studentAttemptContextSchema.parse({ ...found.record, time: found.time, questionFacts }) });
   });
 

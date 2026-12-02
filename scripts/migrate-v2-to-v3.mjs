@@ -31,6 +31,8 @@ import { restoreLegacyRunFocus, restoreLegacyQuestionLearning } from '../apps/se
 import { recoverAnswerDraft } from '../apps/server/dist/host-answer-drafts.js';
 import { createOwnClassV3Server } from '../apps/server/dist/v3-app.js';
 import { assignmentPreset } from '../apps/server/dist/assignment-service.js';
+import { makeLegacyInkEvidenceReaders, readLegacyAnnotation } from './migrate-v2-ink-evidence.mjs';
+import { restoreSubmittedEvidence } from '../apps/server/dist/host-submitted-evidence.js';
 import { makeLegacyUnitSourceReader } from './migrate-v2-content.mjs';
 import { restoreLegacyMemoSource } from './migrate-v2-memo-source.mjs';
 import {
@@ -853,6 +855,7 @@ async function main() {
     }
 
     // 9. Restore historical papers through the same Kernel facts and draft storage used on readback.
+    const legacyInk = makeLegacyInkEvidenceReaders(v2, source, hasTable);
     const v2Attempts = v2.prepare('SELECT * FROM attempts ORDER BY started_at ASC, id ASC').all();
     const getAttemptResponses = v2.prepare('SELECT * FROM responses WHERE attempt_id = ? ORDER BY rowid ASC');
     const insertLearningAttempt = v3db.prepare(
@@ -996,6 +999,35 @@ async function main() {
       migratedRuns += 1;
       restoreLegacyRunFocus(v3db, ns, runId, att.active_sec);
 
+      const annotationRows = legacyInk.annotationRows(att.id);
+      const responsesById = new Map(responses.map(response => [response.id, response]));
+      const annotationsByQuestionAndPhase = new Map();
+      for (const row of annotationRows) {
+        const key = JSON.stringify([row.question_id, row.phase]);
+        const rows = annotationsByQuestionAndPhase.get(key) ?? [];
+        rows.push(row);
+        annotationsByQuestionAndPhase.set(key, rows);
+      }
+      for (const rows of annotationsByQuestionAndPhase.values()) {
+        const [row] = rows;
+        if (rows.length !== 1) {
+          needsReview.push({ attemptId: att.id, questionId: row.question_id, reason: 'Multiple original annotation drafts for this question and phase' });
+          continue;
+        }
+        const response = responsesById.get(row.question_revision_id);
+        const binding = response && paper?.bindings.get(response.id);
+        const restored = binding && row.question_id === binding.questionId ? readLegacyAnnotation(source, response, row) : null;
+        if (!restored?.ok) {
+          needsReview.push({ attemptId: att.id, questionId: row.question_id, annotationId: row.id,
+            reason: restored?.reason ?? 'Annotation does not identify a uniquely mapped frozen response' });
+          continue;
+        }
+        const { learnerOpaqueId } = started.value.run;
+        const scopeKey = [ns, learnerOpaqueId, runId, binding.nodeId].join('|');
+        server.annotationStore.restoreHistoricalAnnotation({ scopeKey, namespaceId: ns, learnerOpaqueId, runId, phase: row.phase,
+          originErasureSeq: server.authorityStore.getLatestErasureSeq() + 1, evidence: restored.value });
+      }
+
       const effectiveSubmittedAt = isSubmitted ? (att.submitted_at || att.frozen_at || att.last_activity_at || att.started_at || nowIso) : null;
       const sealed = new Set();
       const drafts = [];
@@ -1029,6 +1061,14 @@ async function main() {
           report(`${delivery.error.code}: ${delivery.error.message}`);
           continue;
         }
+        const ink = legacyInk.readHandwriting(r, recordedAt);
+        const frozen = ink?.ok ? await server.handle.app.freezeArtifact(studentActor, 'ownclass.ink@1.0.0', ink.value) : undefined;
+        const inkUnverified = ink !== null && !frozen?.ok;
+        const scratch = legacyInk.readScratch(r);
+        if (inkUnverified) report(`Submitted handwriting needs review: ${ink.reason ?? frozen?.error.message}`);
+        if (scratch.state === 'missing' && scratch.reason) report(`Sealed scratch needs review: ${scratch.reason}`);
+        restoreSubmittedEvidence(v3db, { namespaceId: ns, runId, nodeId }, delivery.value.fact.factId,
+          { scratch, ...(frozen?.ok ? { ink: frozen.value } : {}), inkUnverified });
         sealed.add(nodeId);
         migratedAnsweredResponses += 1;
         const target = { scope: 'slot', deliveryId: delivery.value.fact.factId, slotId, unitId: `auto_${slotId}` };
@@ -1081,6 +1121,11 @@ async function main() {
             entries: [{ slotId: n.slots[0].slotId, payload: { kind: 'explicit_blank' } }],
           });
           if (!blank.ok) needsReview.push({ attemptId: att.id, nodeId: n.nodeId, reason: blank.error.message });
+          else {
+            const original = responses.find(response => paper.bindings.get(response.id)?.nodeId === n.nodeId);
+            if (original) restoreSubmittedEvidence(v3db, { namespaceId: ns, runId, nodeId: n.nodeId }, blank.value.fact.factId,
+              { scratch: legacyInk.readScratch(original), inkUnverified: original.ink_id != null });
+          }
         }
       }
 

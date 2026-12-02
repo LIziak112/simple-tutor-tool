@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
+import { ensureSubmittedEvidenceSchema } from './host-submitted-evidence.js';
 import { ensureQuestionLearningSchema } from './host-question-learning.js';
 
 const learningAttemptColumns = `
@@ -121,4 +122,5 @@ export function ensureAssignmentSchema(db: Database.Database): void {
     );
   `);
   ensureQuestionLearningSchema(db);
+  ensureSubmittedEvidenceSchema(db);
 }

@@ -1,3 +1,5 @@
+import { teacherAttemptInkSchema } from "./teacher-attempt-api.ts";
+import { scratchEvidenceSchema, submittedInkStateSchema } from "./historical-learning-evidence.ts";
 import { attemptTimeSchema, responseTimeSchema } from "./attempt-time-ledger.ts";
 import { z } from "zod";
 import {
@@ -313,5 +315,8 @@ export const studentAttemptContextSchema = studentRecordRowSchema.extend({
     studentFlag: studentFlagSchema.nullable(),
     changeCount: z.number().int().nonnegative().nullable(),
     time: responseTimeSchema.optional(),
+    ink: teacherAttemptInkSchema.nullable().optional(),
+    inkState: submittedInkStateSchema.optional(),
+    scratchEvidence: scratchEvidenceSchema.optional(),
   })).optional(),
 });

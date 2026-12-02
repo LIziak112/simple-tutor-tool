@@ -26,6 +26,19 @@ CREATE INDEX IF NOT EXISTS idx_ann_ns_learner
 CREATE INDEX IF NOT EXISTS idx_ann_ns_run
   ON node_annotations(namespace_id, run_id);
 
+CREATE TABLE IF NOT EXISTS historical_node_annotations (
+  scope_key TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK(phase IN ('scratch','correction')),
+  namespace_id TEXT NOT NULL,
+  learner_opaque_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  origin_erasure_seq INTEGER NOT NULL,
+  evidence_json TEXT NOT NULL,
+  PRIMARY KEY(scope_key, phase)
+);
+CREATE INDEX IF NOT EXISTS idx_hann_run ON historical_node_annotations(namespace_id, run_id);
+CREATE INDEX IF NOT EXISTS idx_hann_learner ON historical_node_annotations(namespace_id, learner_opaque_id, origin_erasure_seq);
+
 -- Bounded idempotency window: retains ONLY the most recent successful mutation per scope_key.
 -- A/A => saved_replayed; same key + different payload => idempotency_conflict; A/B/A => revision_conflict.
 CREATE TABLE IF NOT EXISTS annotation_idempotency (
@@ -75,6 +88,7 @@ export class SqliteAnnotationStore {
     readonly nodeId: NodeId;
     readonly originErasureSeq: number;
     readonly expectedRevision: number;
+    readonly initialRevision?: number;
     readonly mutationId: string;
     readonly payloadSchemaVersion: number;
     readonly draft: unknown;
@@ -104,7 +118,7 @@ export class SqliteAnnotationStore {
       const existing = db
         .prepare('SELECT revision FROM node_annotations WHERE scope_key = ?')
         .get(input.scopeKey) as { revision: number } | undefined;
-      const currentRev = existing?.revision ?? 0;
+      const currentRev = existing?.revision ?? input.initialRevision ?? 0;
 
       if (input.expectedRevision !== currentRev) {
         return { status: 'revision_conflict' as const, latestRevision: currentRev };
@@ -147,6 +161,31 @@ export class SqliteAnnotationStore {
     });
   }
 
+  /** The imported original is immutable and independent of the current writable head. */
+  restoreHistoricalAnnotation(input: {
+    readonly scopeKey: string;
+    readonly namespaceId: string;
+    readonly learnerOpaqueId: string;
+    readonly runId: string;
+    readonly phase: 'scratch' | 'correction';
+    readonly originErasureSeq: number;
+    readonly evidence: unknown;
+  }): void {
+    this.db.prepare(`INSERT OR IGNORE INTO historical_node_annotations
+      (scope_key,phase,namespace_id,learner_opaque_id,run_id,origin_erasure_seq,evidence_json)
+      VALUES (?,?,?,?,?,?,?)`).run(input.scopeKey, input.phase, input.namespaceId, input.learnerOpaqueId,
+        input.runId, input.originErasureSeq, JSON.stringify(input.evidence));
+  }
+
+  getHistoricalAnnotation(scopeKey: string, phase: 'scratch' | 'correction'): unknown {
+    const row: unknown = this.db.prepare('SELECT evidence_json FROM historical_node_annotations WHERE scope_key=? AND phase=?').get(scopeKey, phase);
+    if (typeof row === 'object' && row !== null && 'evidence_json' in row && typeof row.evidence_json === 'string') {
+      return JSON.parse(row.evidence_json);
+    }
+    if (row !== undefined) throw new Error('Invalid historical annotation storage row');
+    return undefined;
+  }
+
   getAnnotation(scopeKey: string): { readonly revision: number; readonly draft: unknown } | undefined {
     const row = this.db
       .prepare('SELECT revision, draft_json FROM node_annotations WHERE scope_key = ?')
@@ -158,6 +197,8 @@ export class SqliteAnnotationStore {
   applyErasure(record: ErasureLedgerRecord): number {
     return this.runImmediate((db) => {
       if (record.scope.scope === 'run') {
+        this.db.prepare('DELETE FROM historical_node_annotations WHERE namespace_id=? AND run_id=?')
+          .run(record.namespaceId, record.scope.runId);
         const scopes = db
           .prepare('SELECT scope_key FROM node_annotations WHERE namespace_id = ? AND run_id = ?')
           .all(record.namespaceId, record.scope.runId) as { scope_key: string }[];
@@ -169,6 +210,8 @@ export class SqliteAnnotationStore {
           .run(record.namespaceId, record.scope.runId);
         return info.changes;
       } else {
+        this.db.prepare('DELETE FROM historical_node_annotations WHERE namespace_id=? AND learner_opaque_id=? AND origin_erasure_seq<=?')
+          .run(record.namespaceId, record.scope.learnerOpaqueId, record.scope.erasedThroughSeq);
         const scopes = db
           .prepare(
             'SELECT scope_key FROM node_annotations WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?'

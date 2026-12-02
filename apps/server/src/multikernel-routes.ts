@@ -1,3 +1,4 @@
+import { annotationDocSchema, annotationPhaseSchema, historicalAnnotationSchema } from '@tutor/contract';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Hono } from 'hono';
@@ -35,6 +36,7 @@ export interface MultiKernelHostDeps {
   readonly databasePath: string;
   readonly backupDir: string;
   readonly clock: { readonly nowIso: () => string };
+  readonly authorizeLearningRead: (actor: ActorContext, runId: RunId) => Promise<boolean>;
   readonly isSystemAdmin: (actor: ActorContext) => boolean;
   readonly resolvePortalAndActor: (c: any) =>
     | { readonly ok: true; readonly actor: ActorContext }
@@ -251,6 +253,7 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     }
     const runId = runIdRaw as RunId;
     const nodeId = nodeIdRaw as NodeId;
+    if (!await deps.authorizeLearningRead(actor, runId)) return { ok: false, status: 403, message: 'Learning access was revoked.' };
     const viewRes = await deps.handle.app.kernel.engine.getView(actor, runId);
     if (!viewRes.ok) {
       const status: ContentfulStatusCode = viewRes.error.code === 'UNAUTHORIZED' ? 403 : 404;
@@ -275,8 +278,15 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       return c.json({ ok: false, error: { code: check.status === 403 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED', message: check.message, retryable: false } }, check.status);
     }
     const scopeKey = `${auth.actor.namespaceId}|${check.learnerOpaqueId}|${check.runId}|${check.nodeId}`;
-    const record = annotationStore.getAnnotation(scopeKey);
-    return c.json({ ok: true, value: record ?? { revision: 0, draft: null } });
+    const phase = annotationPhaseSchema.safeParse(c.req.query('phase') ?? 'scratch');
+    if (!phase.success) return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid annotation phase.', retryable: false } }, 400);
+    const historical = historicalAnnotationSchema.optional().parse(annotationStore.getHistoricalAnnotation(scopeKey, phase.data));
+    const record = phase.data === 'scratch' ? annotationStore.getAnnotation(scopeKey) : undefined;
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ ok: true, value: {
+      ...(record ?? { revision: historical?.sourceRevision ?? 0, draft: historical?.document ?? null }),
+      ...(historical ? { historical } : {}),
+    } });
   });
 
   deps.app.post('/api/v3/annotations/:runId/:nodeId', async (c) => {
@@ -303,6 +313,22 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     // Server-derived originErasureSeq (NEVER trust client input to prevent erasure escape!)
     const serverOriginErasureSeq = authorityStore.getLatestErasureSeq() + 1;
     const scopeKey = `${auth.actor.namespaceId}|${check.learnerOpaqueId}|${check.runId}|${check.nodeId}`;
+    const historical = historicalAnnotationSchema.optional().parse(annotationStore.getHistoricalAnnotation(scopeKey, 'scratch'));
+    let draft: unknown = body.data['draft'];
+    if (historical) {
+      const anchor = deps.handle.app.kernel.engine.getRunAnchor(check.runId);
+      const db = deps.handle.app.kernel.store.db;
+      const inProgress = db.prepare('SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND student_id=? AND submitted_at IS NULL')
+        .get(auth.actor.namespaceId, check.runId, auth.actor.principalId);
+      if (historical.access !== 'editable' || auth.actor.principalId !== anchor?.learnerId || !inProgress) {
+        return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: 'Historical annotation is read only.', retryable: false } }, 409);
+      }
+      const parsed = annotationDocSchema.safeParse(draft);
+      if (!parsed.success || parsed.data.baseWidth !== historical.base.width || parsed.data.baseHeight !== historical.base.height) {
+        return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Draft must use the verified original base geometry.', retryable: false } }, 400);
+      }
+      draft = parsed.data;
+    }
     const res = annotationStore.saveAnnotation({
       scopeKey,
       namespaceId: auth.actor.namespaceId,
@@ -313,7 +339,8 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       expectedRevision,
       mutationId,
       payloadSchemaVersion,
-      draft: body.data['draft'],
+      ...(historical ? { initialRevision: historical.sourceRevision } : {}),
+      draft,
       nowMs: nowMs(),
     });
     const status: ContentfulStatusCode = res.status === 'saved' ? 200 : 409;

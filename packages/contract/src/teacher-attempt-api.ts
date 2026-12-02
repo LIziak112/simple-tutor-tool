@@ -1,3 +1,4 @@
+import { scratchEvidenceSchema, submittedInkStateSchema } from "./historical-learning-evidence.ts";
 import { z } from "zod";
 import {
   attemptQuestionPublicSchema,
@@ -218,6 +219,9 @@ export const teacherAttemptInkSchema = z.object({
   pngUrl: z.string().min(1),
   /** 是否有笔画（ink.strokeCount > 0；只写笔迹未填最终答案的题也为 true） */
   hasStrokes: z.boolean(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+  documentUrl: z.string().optional(),
 });
 
 /**
@@ -295,6 +299,8 @@ export const teacherAttemptDetailQuestionSchema = reviewEvidenceMetadataSchema
     changeCount: z.number().int().min(0).nullable(),
     /** 手写信息（口径见 teacherAttemptInkSchema 注释）；无笔迹为 null */
     ink: teacherAttemptInkSchema.nullable(),
+    inkState: submittedInkStateSchema.optional(),
+    scratchEvidence: scratchEvidenceSchema.optional(),
     /** 参考答案（快照 QuestionAnswers；仅已交卷下发——draft 缺省不发；无标准答案为 null） */
     answers: questionAnswersSchema.nullable().optional(),
     /** 详解（仅已交卷下发——draft 缺省不发；未提供为 null） */

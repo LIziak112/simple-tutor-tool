@@ -1,3 +1,4 @@
+import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
 /**
  * Canonical `@tutor/contract` DTO Builders for OwnClass v3 Original-Shell Compatibility.
  *
@@ -552,7 +553,9 @@ export async function buildTeacherAttemptDetail(handle: RestartableOwnClassKerne
   const proj = await projectNamespaceRuns(handle, db, actor);
   const a = proj.attempts.find(r => r.runId === runId || runIdToUuid(r.runId) === runId);
   if (!a) return null;
-  const questions = a.questions.map((q, index) => {
+  const questions = await Promise.all(a.questions.map(async (q, index) => {
+    const scope = { namespaceId: actor.namespaceId, runId: a.runId, nodeId: q.nodeId };
+    const evidence = await readSubmittedEvidence(handle, db, scope, q.delivery);
     const submitted = a.submittedAt !== null;
     const { autoCorrect, teacherMark, teacherComment, selfReview } = q.review;
     const finalCorrect = !submitted ? null : teacherMark !== null ? teacherMark === 'correct'
@@ -563,12 +566,14 @@ export async function buildTeacherAttemptDetail(handle: RestartableOwnClassKerne
       answer: studentAnswer(q), autoCorrect: submitted ? autoCorrect : null, finalCorrect,
       answered: q.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank') ?? false, studentFlag: q.learning.studentFlag,
       teacherMark: submitted ? teacherMark : null, teacherComment: submitted ? teacherComment : null,
-      ...(submitted && q.question?.gradingPolicy ? { gradingPolicy: q.question.gradingPolicy, selfReview } : {}), ink: null, hasScratch: false, materialIds: [], memoSequences: [], activeSec: q.activeSec, time: q.learning.time,
+      ...(submitted && q.question?.gradingPolicy ? { gradingPolicy: q.question.gradingPolicy, selfReview } : {}), ink: formatSubmittedInk(evidence, scope, runIdToUuid), inkState: evidence.inkState,
+      scratchEvidence: evidence.scratchEvidence, hasScratch: evidence.scratchEvidence.state === 'frozen',
+      materialIds: [], memoSequences: [], activeSec: q.activeSec, time: q.learning.time,
       hintsUsed: q.view.observations?.filter(o => o.observationType === 'hint').length ?? 0,
       changeCount: q.learning.changeCount,
       ...(submitted ? releasedAssets(q) : {}),
     };
-  });
+  }));
   const data = { ...a.source, attemptId: runIdToUuid(a.runId), studentId: publicStudentId(a.studentId), studentName: a.studentName,
     status: a.status, scoreAuto: a.scoreAuto, scoreFinal: a.status === 'graded' ? a.score : null, correctCount: a.correctCount,
     wrongCount: a.wrongCount, notDoneCount: a.unansweredCount, pendingCount: a.pendingCount, selfReviewPendingCount: a.selfReviewPendingCount,

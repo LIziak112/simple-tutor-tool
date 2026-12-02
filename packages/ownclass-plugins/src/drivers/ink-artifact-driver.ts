@@ -370,6 +370,15 @@ export class InkArtifactDriver implements ArtifactDriver {
     };
   }
 
+  /** The caller authorizes the exact delivery reference before reading the immutable PNG. */
+  readSnapshot(ref: ArtifactRef, expectedHash: string): Buffer | null {
+    if (!isSafeArtifactId(ref.artifactId) || !Number.isSafeInteger(ref.revision) || ref.revision < 1) return null;
+    const file = this.resolveSafePath(`${ref.artifactId}.r${ref.revision}.png`);
+    if (!file || !fs.existsSync(file) || fs.statSync(file).size > INK_MAX_UPLOAD_BYTES) return null;
+    const bytes = fs.readFileSync(file);
+    return crypto.createHash('sha256').update(bytes).digest('hex') === expectedHash ? bytes : null;
+  }
+
   async renderReadOnly(
     ref: ArtifactRef
   ): Promise<Result<{ readonly mimeType: string; readonly representation: unknown; readonly generatedFromRevision: number }>> {
@@ -396,12 +405,17 @@ export class InkArtifactDriver implements ArtifactDriver {
       // H-2 FIX: Bound gunzip output length to prevent gzip-bomb memory exhaustion
       const raw = zlib.gunzipSync(fs.readFileSync(blobPath), { maxOutputLength: INK_MAX_UPLOAD_BYTES }).toString('utf8');
       const parsed: unknown = JSON.parse(raw);
-      const pngPath = this.resolveSafePath(`${ref.artifactId}.r${ref.revision}.png`);
-      const hasPng = pngPath !== null && fs.existsSync(pngPath);
-      const strokeCount = isPlainRecord(parsed) && Array.isArray(parsed['strokes']) ? parsed['strokes'].length : undefined;
-      const representation = isPlainRecord(parsed)
-        ? { ...parsed, ...(strokeCount !== undefined ? { strokeCount } : {}), hasPng }
-        : { hasPng };
+      if (!isPlainRecord(parsed) || computeJcsDigest(parsed) !== ref.contentHash) {
+        return { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Frozen ink content hash mismatch.', retryable: false } };
+      }
+      const pngHash = parsed['pngSha256'];
+      const png = typeof pngHash === 'string' ? this.readSnapshot(ref, pngHash) : null;
+      const hasPng = png !== null;
+      const strokes = parsed['engine'] === 'atrament' ? parsed['strokes'] : parsed['elements'];
+      const strokeCount = Array.isArray(strokes) ? strokes.length : undefined;
+      const pngSize = png && png.length >= 24 && png.toString('ascii', 12, 16) === 'IHDR'
+        ? { width: png.readUInt32BE(16), height: png.readUInt32BE(20) } : undefined;
+      const representation = { ...parsed, ...(strokeCount === undefined ? {} : { strokeCount }), hasPng, ...(pngSize ? { pngSize } : {}) };
       return {
         ok: true,
         value: {

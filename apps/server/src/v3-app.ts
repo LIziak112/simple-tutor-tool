@@ -37,6 +37,7 @@ import {
 } from '@learning-kernel/core';
 import {
   AnnotationArtifactDriver,
+  InkArtifactDriver,
   OutboxWrongBookProjector,
   resolveActorFromCookies,
   RestartableOwnClassKernel,
@@ -57,6 +58,7 @@ import { mountMcpRoutes } from './mcp-routes.js';
 import { FormalAiTaskService } from './formal-ai-task-service.js';
 import { AttemptReviewService } from './attempt-review-service.js';
 import { mountAttemptReviewRoutes } from './attempt-review-routes.js';
+import { submittedInkRefs } from './host-submitted-evidence.js';
 import { HostBlobErasure } from './host-blob-erasure.js';
 import { HostMemoDurabilityStore } from './host-memo-store.js';
 import { HostMemoService } from './host-memo-service.js';
@@ -643,14 +645,19 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     if (!isValidArtifactId(rawArtifactId) || isLatestReq) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid artifactId or revision.', retryable: false } }, 400);
     }
+    const db = handle.app.kernel.store.db;
+    const matchesArtifact = (ref: ArtifactRef) => ref.driverId === driverId && ref.artifactId === rawArtifactId && ref.revision === parsedRev;
     let foundRef: ArtifactRef | undefined;
-    for (const nv of Object.values(viewRes.value.nodes ?? {})) {
+    for (const [nodeId, nv] of Object.entries(viewRes.value.nodes ?? {})) {
+      if (rawNodeId && rawNodeId !== nodeId) continue;
       for (const att of nv.attempts ?? []) {
         for (const del of att.deliveries) {
-          for (const entry of del.entries) {
-            const p = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
-            if (p?.kind === 'artifact_ref' && p.ref.driverId === driverId && p.ref.artifactId === rawArtifactId && p.ref.revision === parsedRev) {
-              foundRef = p.ref;
+          if (driverId === 'ownclass.ink') {
+            foundRef ??= submittedInkRefs(db, { namespaceId: auth.actor.namespaceId, runId: rawRunId, nodeId }, del).find(matchesArtifact);
+          } else {
+            for (const entry of del.entries) {
+              const p = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
+              if (p?.kind === 'artifact_ref' && matchesArtifact(p.ref)) foundRef ??= p.ref;
             }
           }
         }
@@ -660,6 +667,13 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Artifact not bound to authorized run.', retryable: false } }, 403);
     }
     const rendered = await driver.renderReadOnly(foundRef);
+    c.header('Cache-Control', 'private, no-store');
+    if (rendered.ok && driver instanceof InkArtifactDriver && c.req.query('format') === 'png') {
+      const verified = z.object({ pngSha256: z.string().regex(/^[0-9a-f]{64}$/) }).safeParse(rendered.value.representation);
+      const png = verified.success ? driver.readSnapshot(foundRef, verified.data.pngSha256) : null;
+      return png ? c.body(new Uint8Array(png), 200, { 'Content-Type': 'image/png' })
+        : c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Verified ink PNG is missing.', retryable: false } }, 404);
+    }
     return c.json(rendered, rendered.ok ? 200 : statusForKernelError(rendered.error.code));
   });
 
@@ -787,6 +801,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         backupDir: options.backupDir,
         clock,
         isSystemAdmin,
+        authorizeLearningRead,
         resolvePortalAndActor,
         readJsonBounded,
         onAuthorityErasure: () => wrongBookByNamespace.clear(),

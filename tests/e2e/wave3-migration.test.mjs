@@ -1,0 +1,490 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, scryptSync } from 'node:crypto';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { deflateSync, gzipSync, crc32 } from 'node:zlib';
+import Database from 'better-sqlite3';
+import { computeJcsDigest } from '@learning-kernel/core';
+import { questionSchema } from '@tutor/contract';
+import { lintDocument } from '@tutor/md-dsl';
+
+const teacherId = '30100000-0000-4000-8000-000000000001';
+const studentId = '30100000-0000-4000-8000-000000000002';
+const otherId = '30100000-0000-4000-8000-000000000003';
+const courseId = '30100000-0000-4000-8000-000000000004';
+const oldId = n => `30100000-0000-4000-8000-${String(n + 100).padStart(12, '0')}`;
+const responseId = (n, q) => oldId(1000 + 10 * n + q);
+const unitId = 'w3-unit';
+const password = 'Wave3-synthetic-only!';
+const started = '2026-12-01T08:00:00.000Z';
+const submitted = '2026-12-01T08:06:00.000Z';
+const now = '2026-12-01T08:10:00.000Z';
+const textOfMaterial = '甲班收到了二十八本书';
+const materialSource = `::::material{id=books title="图书统计"}\n${textOfMaterial}\n\n第二段原文。\n::::`;
+const groupSource = '::::group{id=group_a title="第一组"}\n::ref{material=books}\n::ref{question=q1}\n::ref{question=q2}\n::::';
+const otherGroup = '::::group{id=group_b title="第二组"}\n::ref{material=books}\n::ref{question=q3}\n::::';
+const questions = [1, 2, 3, 4].map(n => ({
+  id: `q${n}`, stemMd: `作答第 ${n} 题`, type: 'solve', difficulty: 1, hintCount: 0, knowledge: [],
+  sourceMd: `::::question{id=q${n} type=solve difficulty=1}\n作答第 ${n} 题\n\n:::answer\n4\n:::\n::::`,
+}));
+const stroke = { tool: 'pen', color: '#102030', weight: 6, points: [{ x: 12, y: 34, p: 0.5, t: 0 }, { x: 56, y: 78, p: 0.8, t: 25 }] };
+const later = { ...stroke, points: [{ x: 21, y: 43, p: 0.6, t: 0 }] };
+const annotation = (strokes = [stroke]) => ({ version: 1, baseWidth: 600, baseHeight: 400, strokes });
+const note = strokes => ({ version: 1, ink: { width: 1000, strokes }, paperHeightLogical: 900, background: 'grid' });
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const uint = n => { const data = Buffer.alloc(4); data.writeUInt32BE(n); return data; };
+function png(width, height) {
+  const chunk = (type, data) => {
+    const fields = Buffer.concat([Buffer.from(type), data]);
+    return Buffer.concat([uint(data.length), fields, uint(crc32(fields))]);
+  };
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', Buffer.concat([uint(width), uint(height), Buffer.from([8, 0, 0, 0, 0])])),
+    chunk('IDAT', deflateSync(Buffer.alloc((width + 1) * height))), chunk('IEND', Buffer.alloc(0))]);
+}
+const image = png(600, 400);
+
+function sourceFixture(dir) {
+  fs.mkdirSync(dir);
+  const db = new Database(path.join(dir, 'tutor.db'));
+  db.exec(`
+    CREATE TABLE teachers (id, login_name, password_hash, created_at);
+    CREATE TABLE students (id, teacher_id, display_name, link_token, link_enabled, password_enabled, created_at);
+    CREATE TABLE library_folders (id, teacher_id, name, "order", created_at);
+    CREATE TABLE courses (id, teacher_id, title, description, "order", created_at, archived_at);
+    CREATE TABLE course_students (course_id, student_id, joined_at);
+    CREATE TABLE lectures (id, teacher_id, title, "order", markdown);
+    CREATE TABLE units (id, teacher_id, title, "order", updated_at, deleted_at, lecture_id);
+    CREATE TABLE questions (id, teacher_id, unit_id, "order", source_md, deleted_at);
+    CREATE TABLE materials (id, teacher_id, unit_id, title, source_md, content_md, "order", deleted_at);
+    CREATE TABLE question_groups (id, teacher_id, unit_id, title, source_md, "order", deleted_at);
+    CREATE TABLE course_items (id, course_id, item_type, ref_id, title, "order", visible, created_at, parent_id);
+    CREATE TABLE assignments (id, teacher_id, course_id, unit_id, title, created_at, answer_release, due_at, allow_per_question_feedback, allow_redo);
+    CREATE TABLE assignment_units (assignment_id, unit_id, "order");
+    CREATE TABLE assignment_students (assignment_id, student_id, added_at, removed_at);
+    CREATE TABLE attempts (id, student_id, source_type, assignment_id, course_id, unit_id, started_at, submitted_at, last_activity_at,
+      status, feedback_mode, attempt_no, deadline_at, time_limit_sec, grace_period_sec, active_sec);
+    CREATE TABLE responses (id, attempt_id, question_id, unit_id, question_snapshot_json, answer_json, answered, submitted_at,
+      grading_policy, auto_correct, final_correct, answer_revision, question_version, active_sec, student_flag, change_count, ink_id);
+    CREATE TABLE annotation_bases (id, attempt_id, question_id, question_revision_id, phase, snapshot_hash,
+      base_render_version, layout_json, image_path, image_hash, pixel_width, pixel_height, state);
+    CREATE TABLE annotations (id, attempt_id, question_id, phase, base_id, revision, body_path, hash, stroke_count, point_count, sealed_at, updated_at);
+    CREATE TABLE notes (id, attempt_id, question_id, question_revision_id, phase, current_revision, current_version_id);
+    CREATE TABLE note_versions (id, note_id, revision, body_path, hash, stroke_count, point_count, paper_width, paper_height, server_saved_at, render_version);
+    CREATE TABLE submission_evidence (id, attempt_id, question_id, state, version_id, recorded_at);
+    CREATE TABLE ink (id, attempt_id, question_id, strokes_path, png_path, width, height, stroke_count, updated_at);
+    CREATE TABLE memos (id, client_id, deleted_at, student_id, seq, anchor_json, anchor_attempt_id, context_json, text, created_at);
+  `);
+  const add = (table, fields) => {
+    const keys = Object.keys(fields);
+    db.prepare(`INSERT INTO ${table} (${keys.map(key => `"${key}"`).join(',')}) VALUES (${keys.map(() => '?').join(',')})`).run(...Object.values(fields));
+  };
+  const save = (relative, bytes) => {
+    const file = path.join(dir, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+    return relative;
+  };
+  const saveDoc = (directory, doc) => {
+    const bytes = Buffer.from(JSON.stringify(doc));
+    const hash = digest(bytes);
+    return { hash, file: save(`blobs/${directory}/${hash}.json.gz`, gzipSync(bytes)) };
+  };
+  const salt = '00112233445566778899aabbccddeeff';
+  const key = scryptSync(password, Buffer.from(salt, 'hex'), 64).toString('hex');
+  add('teachers', { id: teacherId, login_name: 'wave3_teacher', password_hash: `scrypt$16384$8$1$${salt}$${key}`, created_at: started });
+  for (const [id, token] of [[studentId, 'wave3-synthetic-student'], [otherId, 'wave3-synthetic-other']]) {
+    add('students', { id, teacher_id: teacherId, display_name: token, link_token: token, link_enabled: 1, password_enabled: 0, created_at: started });
+    add('course_students', { course_id: courseId, student_id: id, joined_at: started });
+  }
+  add('courses', { id: courseId, teacher_id: teacherId, title: 'Wave 3', description: '', order: 0, created_at: started });
+  add('units', { id: unitId, teacher_id: teacherId, title: '图书单元', order: 0, updated_at: started });
+  questions.forEach((q, i) => add('questions', { id: q.id, teacher_id: teacherId, unit_id: unitId, order: 3 + i, source_md: q.sourceMd }));
+  add('materials', { id: 'books', teacher_id: teacherId, unit_id: unitId, source_md: materialSource, order: 0 });
+  add('question_groups', { id: 'group_a', teacher_id: teacherId, unit_id: unitId, source_md: groupSource, order: 1 });
+  add('question_groups', { id: 'group_b', teacher_id: teacherId, unit_id: unitId, source_md: otherGroup, order: 2 });
+  for (const [n, owner, closedAt, active] of [[1, studentId, null, null], [2, studentId, submitted, 37], [3, studentId, submitted, 0], [4, otherId, null, null]]) {
+    const id = oldId(n);
+    add('assignments', { id, teacher_id: teacherId, course_id: courseId, unit_id: unitId, title: `Wave3 #${n}`, created_at: started,
+      answer_release: 'on_submit', allow_per_question_feedback: 1, allow_redo: 1 });
+    add('assignment_units', { assignment_id: id, unit_id: unitId, order: 0 });
+    for (const learner of [studentId, otherId]) add('assignment_students', { assignment_id: id, student_id: learner, added_at: started });
+    add('attempts', { id, student_id: owner, source_type: 'assignment', assignment_id: id, course_id: courseId, unit_id: unitId,
+      started_at: started, submitted_at: closedAt, last_activity_at: submitted, status: closedAt ? 'submitted' : 'draft',
+      active_sec: active, feedback_mode: closedAt ? 'after_attempt' : 'per_question', attempt_no: 1 });
+    questions.forEach((q, i) => {
+      const answer = n === 1 && i > 1 ? null : JSON.stringify({ kind: 'final', finalAnswer: '4' });
+      const didSubmit = closedAt || (n === 1 && i === 1);
+      add('responses', { id: responseId(n, i + 1), attempt_id: id, question_id: q.id, unit_id: unitId, question_snapshot_json: JSON.stringify(q),
+        answer_json: answer, answered: Number(answer !== null), submitted_at: didSubmit ? submitted : null,
+        grading_policy: 'auto', auto_correct: didSubmit ? 1 : null, final_correct: didSubmit ? 1 : null,
+        answer_revision: answer === null ? 0 : 1, question_version: 3, active_sec: i === 0 ? active : null,
+        change_count: i === 0 ? n === 2 ? 4 : n === 3 ? 0 : null : null, student_flag: n === 2 && i === 0 ? 'unsure' : null,
+        ink_id: n === 2 && i === 0 ? oldId(840) : null });
+    });
+  }
+  const layoutFor = questionRevisionId => {
+    const signature = 'a'.repeat(64);
+    return { renderVersion: 4, renderProfile: 'whole-question-v1', questionRevisionId, cssWidth: 300, cssHeight: 200,
+      pixelRatio: 2, styleVersion: 1, contentSignature: signature, geometrySignature: signature, fontSignature: signature,
+      compatibility: { version: 1, contentSignature: signature,
+        blocks: [{ tag: 'div', x: 0, y: 0, width: 300, height: 200 }],
+        fonts: [['font', '16px', '400', 'normal', '20px']], textRects: [] } };
+  };
+  for (const [n, q, strokes, withLayout, sealed] of [[1, 1, [stroke], true, null], [1, 2, [stroke], false, null], [2, 1, [stroke], true, submitted], [4, 1, [later], true, null]]) {
+    const id = responseId(n, q);
+    const doc = saveDoc('annotation-bodies', annotation(strokes));
+    const imgHash = digest(image);
+    add('annotation_bases', { id, attempt_id: oldId(n), question_id: `q${q}`, question_revision_id: id, phase: 'scratch',
+      snapshot_hash: computeJcsDigest(questionSchema.parse(questions[q - 1])).split(':').at(-1), base_render_version: withLayout ? 4 : 1, layout_json: withLayout ? JSON.stringify(layoutFor(id)) : null,
+      image_path: save(`blobs/annotations/${imgHash}.png`, image), image_hash: imgHash, pixel_width: 600, pixel_height: 400, state: 'ready' });
+    add('annotations', { id, attempt_id: oldId(n), question_id: `q${q}`, phase: 'scratch', base_id: id, revision: 1,
+      body_path: doc.file, hash: doc.hash, stroke_count: 1, point_count: strokes[0].points.length, sealed_at: sealed, updated_at: started });
+  }
+  const oldNote = oldId(850);
+  const v1 = oldId(851);
+  const v2 = oldId(852);
+  add('notes', { id: oldNote, attempt_id: oldId(2), question_id: 'q1', question_revision_id: responseId(2, 1), phase: 'scratch', current_revision: 2, current_version_id: v2 });
+  for (const [id, revision, strokes] of [[v1, 1, [stroke]], [v2, 2, [later]]]) {
+    const doc = saveDoc(`notes/${oldNote}`, note(strokes));
+    add('note_versions', { id, note_id: oldNote, revision, body_path: doc.file, hash: doc.hash, stroke_count: 1,
+      point_count: strokes[0].points.length, paper_width: 1000, paper_height: 900, server_saved_at: started, render_version: 1 });
+  }
+  for (const [q, state] of [[1, 'frozen'], [2, 'none'], [3, 'missing'], [4, 'legacy_unverified']]) {
+    add('submission_evidence', { id: oldId(860 + q), attempt_id: oldId(2), question_id: `q${q}`, state,
+      version_id: q === 1 ? v1 : null, recorded_at: submitted });
+  }
+  const ink = saveDoc(`ink/${oldId(2)}`, { engine: 'atrament', version: 1, data: { width: 1000, strokes: [stroke] }, updatedAt: Date.parse(started) });
+  add('ink', { id: oldId(840), attempt_id: oldId(2), question_id: 'q1', strokes_path: ink.file,
+    png_path: save(`blobs/ink/${oldId(2)}/q1.png`, image), width: 600, height: 400, stroke_count: 1, updated_at: started });
+  for (const [i, attemptId, owner, text] of [[1, oldId(2), studentId, '有题目来源'], [2, null, studentId, '无锚正文'],
+    [3, oldId(90), studentId, '来源缺失'], [4, oldId(4), studentId, '他人的来源']]) {
+    const anchor = attemptId ? { kind: 'question', attemptId, questionId: 'q2', label: '题目 2' } : { kind: 'none' };
+    const context = attemptId ? { schemaVersion: 1,
+      content: { courseId, unitId, lectureId: null, sectionId: null, questionId: 'q2', titles: { course: 'Wave 3', unit: '图书单元', lecture: null } },
+      session: { attemptId, questionRevisionId: attemptId === oldId(2) ? responseId(2, 2) : responseId(4, 2),
+        questionNo: 2, questionCount: 4, settlementSeq: null }, view: null, deviceId: null } : null;
+    add('memos', { id: oldId(900 + i), client_id: oldId(900 + i), student_id: owner, seq: i,
+      anchor_json: JSON.stringify(anchor), anchor_attempt_id: attemptId, context_json: JSON.stringify(context), text, created_at: started });
+  }
+  db.close();
+}
+
+const server = `
+import fs from 'node:fs';
+import path from 'node:path';
+import { createServer } from 'node:http';
+import { getRequestListener } from '@hono/node-server';
+import { createOwnClassV3Server } from './apps/server/dist/v3-app.js';
+const data = process.env.OWNCLASS_DATA_DIR;
+process.env.OWNCLASS_SECRET_KEY = fs.readFileSync(path.join(data, 'secret.key'), 'utf8').trim();
+const nowIso = () => '${now}';
+const app = createOwnClassV3Server({
+  databasePath: path.join(data, 'ownclass.db'), blobDir: path.join(data, 'blobs'), backupDir: path.join(data, 'backups'),
+  sharedDir: path.join(data, 'shared'), clock: { nowIso, monotonicMs: () => Date.parse(nowIso()) },
+});
+const http = createServer(getRequestListener(app.app.fetch));
+http.listen(0, '127.0.0.1', () => process.stdout.write(String(http.address().port) + '\\n'));
+process.once('SIGTERM', () => http.close(() => { app.close(); process.exit(0); }));
+`;
+
+async function fixture(t, modifySource) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-wave3-'));
+  const source = path.join(dir, 'source');
+  const target = path.join(dir, 'target');
+  const env = { ...process.env, OWNCLASS_DATA_DIR: target };
+  delete env.OWNCLASS_SECRET_KEY;
+  const offline = path.join(dir, 'offline');
+  let proc;
+  let base;
+  const cookies = new Map();
+  async function stop() {
+    if (!proc || proc.exitCode !== null) return;
+    const exit = once(proc, 'exit');
+    proc.kill('SIGTERM');
+    assert.deepEqual(await exit, [0, null]);
+  }
+  t.after(async () => { try { await stop(); } finally { fs.rmSync(dir, { recursive: true, force: true }); } });
+  sourceFixture(source);
+  modifySource?.(source);
+  function migrate(destination) {
+    const result = spawnSync(process.execPath, ['scripts/migrate-v2-to-v3.mjs', '--source', source, '--target', destination],
+      { encoding: 'utf8', env: { ...env, OWNCLASS_DATA_DIR: destination } });
+    assert.equal(result.signal, null);
+    assert.ok(fs.existsSync(path.join(destination, 'migration-reconciliation.json')), result.stdout + result.stderr);
+    return { result, report: JSON.parse(fs.readFileSync(path.join(destination, 'migration-reconciliation.json'), 'utf8')) };
+  }
+  const { result, report } = migrate(target);
+  fs.renameSync(source, offline);
+  async function http(user, url, data, { status = 200, method = data === undefined ? 'GET' : 'POST', raw = false } = {}) {
+    const r = await fetch(base + url, { method, headers: { ...(user ? { cookie: cookies.get(user), 'x-portal': user === 'teacher' ? 'teacher' : 'student' } : {}), 'content-type': 'application/json' },
+      ...(data === undefined ? {} : { body: JSON.stringify(data) }) });
+    if (raw) {
+      assert.equal(r.status, status, url);
+      return Buffer.from(await r.arrayBuffer());
+    }
+    const body = await r.json();
+    assert.equal(r.status, status, url + ' ' + JSON.stringify(body));
+    return user ? body.data ?? body.value ?? body : r.headers.get('set-cookie')?.split(';')[0];
+  }
+  async function restart(data = target) {
+    await stop();
+    proc = spawn(process.execPath, ['--input-type=module', '-e', server], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...env, OWNCLASS_DATA_DIR: data } });
+    let stderr = '';
+    proc.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    const port = await Promise.race([
+      once(proc.stdout, 'data').then(([out]) => String(out).trim()),
+      once(proc, 'exit').then(() => { throw new Error(stderr || 'test server exited'); }),
+    ]);
+    assert.match(port, /^\d+$/);
+    base = `http://127.0.0.1:${port}`;
+    for (const role of ['student', 'other']) cookies.set(role, await http(null, '/api/auth/student-link-login', { loginToken: `wave3-synthetic-${role}` }));
+    cookies.set('teacher', await http(null, '/api/public/teacher/login', { loginName: 'wave3_teacher', password }));
+    assert.ok([...cookies.values()].every(Boolean));
+  }
+  await restart();
+  const student = (...args) => http('student', ...args);
+  const teacher = (...args) => http('teacher', ...args);
+  const record = async (n, user = 'student') => {
+    const { records } = await http(user, '/api/student/records');
+    const found = records.find(r => r.assignmentId === oldId(n));
+    assert.ok(found, `record ${n} for ${user}`);
+    return found;
+  };
+  const boot = runId => student(`/api/kernel/runs/${runId}/bootstrap`);
+  const view = runId => student(`/api/kernel/runs/${runId}/view`);
+  const detail = row => teacher(`/api/teacher/attempts/${row.attemptId}`);
+  const repeat = () => {
+    const repeatTarget = path.join(dir, 'repeat');
+    fs.renameSync(offline, source);
+    try { migrate(repeatTarget); return repeatTarget; }
+    finally { fs.renameSync(source, offline); }
+  };
+  return { report, result, student, teacher, http, record, boot, view, detail, restart, repeat, stop, target, offline };
+}
+
+function findQuestion(boot, id) {
+  const item = boot.publicItems.find(i => i.publicPayload?.id === id && i.kind.startsWith('ownclass.question.'));
+  const nodes = boot.spec.nodes.filter(n => n.slots.some(s => s.itemRef?.itemId === item?.itemId && s.itemRef?.version === item?.version));
+  assert.equal(nodes.length, 1, id);
+  return nodes[0];
+}
+const row = (detail, id) => detail.questions.find(q => q.publicQuestion?.id === id);
+
+test('W3-201 source annotation is attached to the authorized frozen node', async t => {
+  const f = await fixture(t);
+  const { runId } = await f.record(1);
+  const boot = await f.boot(runId);
+  const node = findQuestion(boot, 'q1');
+  const url = `/api/v3/annotations/${runId}/${node.nodeId}`;
+  const data = await f.student(url);
+  assert.equal(data.revision, 1);
+  assert.deepEqual(data.draft.strokes, [stroke]);
+  assert.equal(data.historical.access, 'editable');
+  assert.equal(data.historical.phase, 'scratch');
+  assert.equal(data.historical.layout.renderProfile, 'whole-question-v1');
+  assert.equal(data.historical.sourceResponseId, responseId(1, 1));
+  assert.equal(data.historical.bodySha256, digest(Buffer.from(JSON.stringify(annotation()))));
+  assert.deepEqual(Buffer.from(data.historical.base.pngBase64, 'base64'), image);
+  assert.equal((await f.view(runId)).nodes[node.nodeId].attempts.length, 0);
+  const withoutLayout = findQuestion(boot, 'q2');
+  const archiveUrl = `/api/v3/annotations/${runId}/${withoutLayout.nodeId}`;
+  assert.equal((await f.student(archiveUrl)).historical.access, 'view_only');
+  await f.student(archiveUrl, { expectedRevision: 1, mutationId: 'cannot_write', draft: annotation([later]) }, { status: 409 });
+  const sealed = await f.record(2);
+  const sealedNode = findQuestion(await f.boot(sealed.runId), 'q1');
+  const sealedUrl = `/api/v3/annotations/${sealed.runId}/${sealedNode.nodeId}`;
+  assert.equal((await f.student(sealedUrl)).historical.sealedAt, submitted);
+  await f.student(sealedUrl, { expectedRevision: 1, mutationId: 'cannot_write', draft: annotation([later]) }, { status: 409 });
+  const saved = await f.student(url, { expectedRevision: 1, mutationId: 'update_annotation', draft: annotation([later]) });
+  assert.equal(saved.newRevision, 2);
+  const changed = await f.student(url);
+  assert.deepEqual(changed.draft.strokes, [later]);
+  assert.deepEqual(changed.historical.document.strokes, [stroke]);
+  await f.http('other', url, undefined, { status: 403 });
+  await f.restart(f.repeat());
+  const repeated = await f.record(1);
+  const repeatedNode = findQuestion(await f.boot(repeated.runId), 'q1');
+  assert.deepEqual((await f.student(`/api/v3/annotations/${repeated.runId}/${repeatedNode.nodeId}`)).draft.strokes, [stroke]);
+});
+
+test('W3-219 sealed scratch uses the submitted version and exposes distinct evidence states', async t => {
+  const f = await fixture(t);
+  const record = await f.record(2);
+  const detail = await f.detail(record);
+  assert.deepEqual(detail.questions.map(q => q.hasScratch), [true, false, false, false]);
+  assert.deepEqual(detail.questions.map(q => q.scratchEvidence.state), ['frozen', 'none', 'missing', 'legacy_unverified']);
+  const q = detail.questions[0];
+  assert.equal(q.scratchEvidence.revision, 1);
+  assert.deepEqual(q.scratchEvidence.document, note([stroke]));
+  const own = `/api/student/attempts/${record.attemptId}/context`;
+  const result = await f.student(own);
+  assert.deepEqual(result.questionFacts[0].scratchEvidence, q.scratchEvidence);
+  await f.http('other', own, undefined, { status: 404 });
+  await f.restart();
+  assert.deepEqual((await f.student(own)).questionFacts[0].scratchEvidence, q.scratchEvidence);
+});
+
+test('W3-220 teacher and learner can read frozen handwriting alongside its scalar', async t => {
+  const f = await fixture(t);
+  const record = await f.record(2);
+  const q = row(await f.detail(record), 'q1');
+  assert.deepEqual(q.answer, { kind: 'final', finalAnswer: '4' });
+  assert.equal(q.ink?.hasStrokes, true);
+  assert.deepEqual([q.ink.width, q.ink.height], [600, 400]);
+  assert.equal(q.inkState, 'frozen');
+  const read = await f.teacher(q.ink.documentUrl);
+  assert.deepEqual(read.representation.strokes, [stroke]);
+  assert.deepEqual(await f.teacher(q.ink.pngUrl, undefined, { raw: true }), image);
+  const result = await f.student(`/api/student/attempts/${record.attemptId}/context`);
+  assert.deepEqual(await f.student(result.questionFacts[0].ink.pngUrl, undefined, { raw: true }), image);
+  await f.http('other', q.ink.documentUrl, undefined, { status: 403 });
+  assert.equal(row(await f.detail(record), 'q2').ink, null);
+  await f.restart();
+  assert.deepEqual((await f.student(q.ink.documentUrl)).representation.strokes, [stroke]);
+});
+
+test('W3-221 legacy focus seconds distinguish measured time, measured zero and unknown', async t => {
+  const f = await fixture(t);
+  for (const [n, activeSec] of [[2, 37], [3, 0], [1, null]]) {
+    const card = await f.detail(await f.record(n));
+    assert.equal(card.activeSec, activeSec);
+    assert.equal(row(card, 'q1').activeSec, activeSec);
+    assert.equal(row(card, 'q2').activeSec, null);
+    assert.deepEqual(card.time, { metric: 'legacy_focus', version: null, activeSec });
+  }
+});
+
+test('W3-222 and W3-223 read edit count and unsure independently of published work', async t => {
+  const f = await fixture(t);
+  for (const [n, changeCount, studentFlag] of [[2, 4, 'unsure'], [3, 0, null], [1, null, null]]) {
+    const record = await f.record(n);
+    const detail = await f.detail(record);
+    const question = row(detail, 'q1');
+    assert.equal(question.changeCount, changeCount);
+    assert.equal(question.studentFlag, studentFlag);
+    assert.equal(row(detail, 'q2').changeCount, null);
+    const node = findQuestion(await f.boot(record.runId), 'q1');
+    const deliveries = (await f.view(record.runId)).nodes[node.nodeId].attempts.flatMap(a => a.deliveries);
+    assert.equal(deliveries.length, n === 1 ? 0 : 1);
+  }
+});
+
+test('W3-207 migrated teacher source round trips material and ordered groups', async t => {
+  const f = await fixture(t);
+  const published = await f.teacher(`/api/teacher/library/units/${unitId}/publish`, {});
+  assert.ok(published.filename);
+  const { markdown } = await f.teacher('/api/teacher/shared/preview', { filename: published.filename });
+
+  assert.equal(markdown.split(textOfMaterial).length, 2);
+  assert.ok(markdown.includes(groupSource));
+  assert.ok(markdown.includes(otherGroup));
+  assert.equal(lintDocument(markdown).issues.filter(item => item.level === 'error').length, 0);
+});
+
+test('W3-209 migration maps both memo identities or keeps the text without a target', async t => {
+  const f = await fixture(t);
+  const record = await f.record(2);
+  const question = row(await f.detail(record), 'q2');
+  const verify = async () => {
+    const { memos } = await f.student('/api/student/memos');
+    assert.equal(memos.length, 4);
+    const located = memos.find(m => m.id === oldId(901));
+    const noTarget = memos.filter(m => m.id !== located.id);
+    assert.equal(located.anchor.attemptId, record.attemptId);
+    assert.equal(located.context.session.attemptId, record.attemptId);
+    assert.equal(located.context.session.questionRevisionId, question.publicQuestion.questionRevisionId);
+    assert.equal(located.context.session.questionNo, 2);
+    assert.deepEqual(noTarget.map(m => m.text).sort(), ['他人的来源', '无锚正文', '来源缺失'].sort());
+    assert.ok(noTarget.every(m => m.anchor.kind === 'none' && m.context?.session == null));
+  };
+  await verify();
+  await f.restart(f.repeat());
+  await verify();
+});
+
+test('W3-210 source resolver requires ownership and authorization of the exact target', async t => {
+  const f = await fixture(t);
+  const record = await f.record(2);
+  const endpoint = id => `/api/student/memos/${id}/source-target`;
+  assert.equal((await f.student(`/api/student/attempts/${record.attemptId}/context`)).attemptId, record.attemptId);
+  const expected = { kind: 'attempt', attemptId: record.attemptId, questionId: 'q2', replaced: false };
+  assert.deepEqual(await f.student(endpoint(oldId(901))), expected);
+  assert.deepEqual(await f.student(endpoint(oldId(902))), { kind: 'unavailable' });
+  assert.deepEqual(await f.student(endpoint(oldId(904))), { kind: 'unavailable' });
+  await f.http('other', endpoint(oldId(901)), undefined, { status: 404 });
+  const own = await f.student('/api/student/memos', { clientId: oldId(911), text: '原生来源',
+    anchor: { kind: 'question', attemptId: record.attemptId, questionId: 'q2', label: '原生记录' } }, { status: 201 });
+  assert.deepEqual(await f.student(endpoint(own.id)), expected);
+  const draft = await f.record(1);
+  const draftMemo = await f.student('/api/student/memos', { clientId: oldId(912), text: '撤回后保留正文',
+    anchor: { kind: 'question', attemptId: draft.attemptId, questionId: 'q2', label: '未交卷' } }, { status: 201 });
+  assert.equal((await f.student(endpoint(draftMemo.id))).attemptId, draft.attemptId);
+  await f.stop();
+  const db = new Database(path.join(f.target, 'ownclass.db'));
+  db.prepare('UPDATE host_assignment_students SET removed_at=? WHERE assignment_id=? AND student_id=?').run(now, oldId(1), studentId);
+  db.prepare('DELETE FROM host_assignments WHERE id=?').run(oldId(2));
+  db.close();
+  await f.restart();
+  await f.student(`/api/student/attempts/${draft.attemptId}/context`, undefined, { status: 404 });
+  for (const id of [draftMemo.id, own.id, oldId(901)]) assert.deepEqual(await f.student(endpoint(id)), { kind: 'unavailable' });
+  assert.equal((await f.student('/api/student/memos')).memos.find(m => m.id === draftMemo.id).text, '撤回后保留正文');
+});
+
+test('W3-222/W3-223 native draft CAS counts edits once and keeps flags on the same node', async t => {
+  const f = await fixture(t);
+  const { runId } = await f.student(`/api/student/assignments/${oldId(2)}/attempt`, { redo: true });
+  const node = findQuestion(await f.boot(runId), 'q1');
+  const url = `/api/kernel/runs/${runId}/answer-drafts/${node.nodeId}/${node.slots[0].slotId}`;
+  const write = (expectedRevision, value, fields = {}, status = 200) =>
+    f.student(url, { expectedRevision, value, ...fields }, { method: 'PUT', status });
+  await write(0, null, { studentFlag: 'unsure' });
+  const first = JSON.stringify({ kind: 'final', finalAnswer: '4' });
+  const changed = JSON.stringify({ kind: 'final', finalAnswer: '5' });
+  await write(1, first);
+  await write(2, changed);
+  await write(2, changed, {}, 409);
+  await write(3, changed);
+  const facts = async () => (await f.student(`/api/student/attempts/${runId}/context`)).questionFacts;
+  assert.deepEqual((await facts()).map(q => [q.changeCount, q.studentFlag]), [[1, 'unsure'], [null, null], [null, null], [null, null]]);
+  await write(4, changed, { studentFlag: null });
+  await f.restart();
+  assert.deepEqual((await facts()).map(q => [q.changeCount, q.studentFlag]), [[1, null], [null, null], [null, null], [null, null]]);
+  assert.equal((await f.view(runId)).nodes[node.nodeId].attempts.length, 0);
+});
+
+test('W3-220 missing vector remains unverified and scalar is unaffected', async t => {
+  const f = await fixture(t, source => {
+    const db = new Database(path.join(source, 'tutor.db'));
+    db.prepare('UPDATE ink SET strokes_path=?').run(`blobs/ink/${oldId(2)}/missing.json.gz`);
+    db.close();
+  });
+  const q = row(await f.detail(await f.record(2)), 'q1');
+  assert.equal(q.inkState, 'legacy_unverified');
+  assert.equal(q.ink, null);
+  assert.deepEqual(q.answer, { kind: 'final', finalAnswer: '4' });
+  assert.equal(f.result.status, 1);
+  assert.match(f.report.needsReview.find(r => r.responseId === responseId(2, 1)).reason, /Referenced blob is missing/);
+});
+
+test('W3-220 native frozen handwriting resolves from the delivery, not a later freeze', async t => {
+  const f = await fixture(t);
+  const { runId } = await f.student(`/api/student/assignments/${oldId(2)}/attempt`, { redo: true });
+  const node = findQuestion(await f.boot(runId), 'q1');
+  const freeze = strokes => f.student('/api/kernel/artifacts/freeze', {
+    driverKey: 'ownclass.ink@1.0.0',
+    rawContent: { engine: 'atrament', logicalWidth: 1000, strokes, snapshotPngBase64: image.toString('base64') },
+  });
+  const ref = await freeze([stroke]);
+  await f.student(`/api/kernel/runs/${runId}/commands`, { kind: 'submit_delivery', operationId: 'w3-native-ink',
+    runId, nodeId: node.nodeId, attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'artifact_ref', ref } }] });
+  await freeze([later]);
+  const q = row(await f.detail({ attemptId: runId }), 'q1');
+  assert.equal(q.inkState, 'frozen');
+  assert.deepEqual((await f.teacher(q.ink.documentUrl)).representation.strokes, [stroke]);
+});
