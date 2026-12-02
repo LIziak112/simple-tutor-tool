@@ -954,15 +954,15 @@ export class CourseLearningService {
   }
 
   async openLesson(actor: ActorContext, lectureId: string, courseId: string | undefined) {
-    const { course } = this.visibleLesson(actor, lectureId, courseId);
-    return this.exclusive(this.openKey(actor, course.course_id), async () => {
-      this.visibleLesson(actor, lectureId, course.course_id);
-      const previous = this.latestLessonAttempt(actor.namespaceId, actor.principalId, course.course_id, lectureId);
+    const sourceCourseId = courseId ?? this.visibleLesson(actor, lectureId, undefined).course.course_id;
+    return this.exclusive(this.openKey(actor, sourceCourseId), async () => {
+      // Keep the owner's settled history readable when current catalog access has changed.
+      const previous = this.latestLessonAttempt(actor.namespaceId, actor.principalId, sourceCourseId, lectureId);
       if (previous) {
         if (previous.submitted_at === null) this.lessonDraftContext(actor, previous, lectureId);
         return this.courseAttemptData(actor, previous);
       }
-      const context = this.lessonContext(actor, lectureId, course.course_id);
+      const context = this.lessonContext(actor, lectureId, sourceCourseId);
       return this.startCourseAttempt(actor, context, context.lecture);
     });
   }
