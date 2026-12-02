@@ -1,10 +1,3 @@
-/**
- * Stage 3C: Thin Kernel-Native Frontend SDK (`OwnClassKernelClient`)
- *
- * Hardened (M-3, H-1, M-1):
- * - Runtime `isResultEnvelope()` boundary guard — never blindly casts untrusted JSON `as Result<T>`
- * - Supports `PublicRunSpec` minimal bootstrap DTO, `revision: number | 'latest'`, and scoped annotation params
- */
 import type {
   ArtifactRef,
   ItemId,
@@ -62,6 +55,31 @@ export interface ResolvedCognitiveMemory {
   readonly content: string;
   readonly userEdited: boolean;
 }
+
+export interface ServerSlotDraftItem {
+  readonly nodeId: NodeId;
+  readonly frozenItemKey?: string;
+  readonly slotId: SlotId;
+  readonly revision: number;
+  readonly payloadSchemaVersion?: number;
+  readonly draft: string;
+  readonly updatedAtMs: number;
+}
+
+export type SaveSlotDraftOutcome =
+  | {
+      readonly status: 'saved';
+      readonly newRevision: number;
+      readonly replayed: boolean;
+      readonly updatedAtMs?: number;
+    }
+  | { readonly status: 'idempotency_conflict' }
+  | {
+      readonly status: 'revision_conflict';
+      readonly latestRevision: number;
+      readonly latestDraft: string;
+      readonly latestUpdatedAtMs?: number;
+    };
 
 export interface KernelClientOptions {
   readonly baseUrl: string;
@@ -122,6 +140,27 @@ function isResultEnvelope<T, ErrorCode extends string>(
       isErrorCode(code) &&
       typeof Reflect.get(rawError, 'message') === 'string' &&
       typeof Reflect.get(rawError, 'retryable') === 'boolean'
+    );
+  }
+  return false;
+}
+
+function isSaveSlotDraftOutcome(raw: unknown): raw is SaveSlotDraftOutcome {
+  if (typeof raw !== 'object' || raw === null) return false;
+  const status = Reflect.get(raw, 'status');
+  if (status === 'saved') {
+    return (
+      typeof Reflect.get(raw, 'newRevision') === 'number' &&
+      typeof Reflect.get(raw, 'replayed') === 'boolean'
+    );
+  }
+  if (status === 'idempotency_conflict') {
+    return true;
+  }
+  if (status === 'revision_conflict') {
+    return (
+      typeof Reflect.get(raw, 'latestRevision') === 'number' &&
+      typeof Reflect.get(raw, 'latestDraft') === 'string'
     );
   }
   return false;
@@ -286,6 +325,82 @@ export class OwnClassKernelClient {
     signal?: AbortSignal
   ): Promise<Result<{ readonly acceptedCount: number }>> {
     return this.request('POST', '/api/kernel/telemetry', { events }, signal);
+  }
+
+  listRunSlotDrafts(
+    runId: RunId,
+    signal?: AbortSignal
+  ): Promise<Result<{ readonly drafts: readonly ServerSlotDraftItem[] }>> {
+    return this.request('GET', `/api/v3/drafts/${encodeURIComponent(runId)}`, undefined, signal);
+  }
+
+  async saveSlotDraft(
+    input: {
+      readonly runId: RunId;
+      readonly nodeId: NodeId;
+      readonly slotId: SlotId;
+      readonly expectedRevision: number;
+      readonly mutationId: string;
+      readonly payloadSchemaVersion?: number;
+      readonly draft: string;
+    },
+    signal?: AbortSignal
+  ): Promise<Result<SaveSlotDraftOutcome>> {
+    try {
+      const res = await this.fetchImpl(
+        `${this.baseUrl}/api/v3/drafts/${encodeURIComponent(input.runId)}/${encodeURIComponent(input.nodeId)}/${encodeURIComponent(input.slotId)}`,
+        {
+          method: 'POST',
+          credentials: this.credentials,
+          headers: { 'content-type': 'application/json', ...this.headers },
+          body: JSON.stringify({
+            expectedRevision: input.expectedRevision,
+            mutationId: input.mutationId,
+            payloadSchemaVersion: input.payloadSchemaVersion ?? 1,
+            draft: input.draft,
+          }),
+          ...(signal !== undefined ? { signal } : {}),
+        }
+      );
+      const ct = res.headers.get('content-type') ?? '';
+      if (!ct.includes('application/json')) {
+        return {
+          ok: false,
+          error: {
+            code: res.status === 401 || res.status === 403 ? 'UNAUTHORIZED' : 'CAPABILITY_UNAVAILABLE',
+            message: `HTTP ${res.status}`,
+            retryable: res.status >= 500,
+          },
+        };
+      }
+      const parsed: unknown = await res.json();
+      if (typeof parsed === 'object' && parsed !== null) {
+        const rawVal = Reflect.get(parsed, 'value');
+        if (isSaveSlotDraftOutcome(rawVal)) {
+          return { ok: true, value: rawVal };
+        }
+        if (isResultEnvelope<SaveSlotDraftOutcome, KernelErrorCode>(parsed, isKernelErrorCode)) {
+          return parsed;
+        }
+      }
+      return {
+        ok: false,
+        error: {
+          code: res.status === 401 || res.status === 403 ? 'UNAUTHORIZED' : 'CAPABILITY_UNAVAILABLE',
+          message: `HTTP ${res.status}`,
+          retryable: res.status >= 500,
+        },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          code: 'CAPABILITY_UNAVAILABLE',
+          message: err instanceof Error ? err.message : 'Network error',
+          retryable: true,
+        },
+      };
+    }
   }
 
   getNodeAnnotation(
