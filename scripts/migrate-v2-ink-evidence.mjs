@@ -104,25 +104,48 @@ export function makeLegacyInkEvidenceReaders(db, source, hasTable) {
       b.question_revision_id, b.state, b.snapshot_hash, b.base_render_version, b.layout_json, b.image_path, b.image_hash,
       b.pixel_width, b.pixel_height FROM annotations a LEFT JOIN annotation_bases b ON b.id=a.base_id
       WHERE a.attempt_id=? AND a.revision>0 ORDER BY a.question_id,a.phase,a.id`) : undefined;
-  const scratch = hasTable(db, 'submission_evidence') && hasTable(db, 'note_versions') && hasTable(db, 'notes') ? db.prepare(`
-    SELECT e.state, e.version_id, v.revision, v.body_path, v.hash, v.stroke_count, v.point_count,
-      v.paper_width, v.paper_height, n.attempt_id, n.question_id, n.question_revision_id, n.phase
-      FROM submission_evidence e LEFT JOIN note_versions v ON v.id=e.version_id LEFT JOIN notes n ON n.id=v.note_id
-      WHERE e.attempt_id=? AND e.question_id=?`) : undefined;
+  const scratchDeclarations = hasTable(db, 'submission_evidence') ? db.prepare(
+    'SELECT state, version_id FROM submission_evidence WHERE attempt_id=? AND question_id=?',
+  ) : undefined;
+  const scratchVersions = hasTable(db, 'note_versions') ? db.prepare(
+    'SELECT note_id, revision, body_path, hash, stroke_count, point_count, paper_width, paper_height FROM note_versions WHERE id=?',
+  ) : undefined;
+  const scratchOwners = hasTable(db, 'notes') ? db.prepare(
+    'SELECT attempt_id, question_id, question_revision_id, phase FROM notes WHERE id=?',
+  ) : undefined;
   const ink = hasTable(db, 'ink') ? db.prepare('SELECT * FROM ink WHERE id=?') : undefined;
   function inspectScratch(response) {
-    const rows = scratch?.all(response.attempt_id, response.question_id) ?? [];
-    if (rows.length === 0) return { kind: 'unrecorded', value: { state: 'legacy_unverified', reason: 'No submission evidence row' } };
-    const [row] = rows;
-    const entityId = row.version_id ?? response.id;
-    // Preserve the public fallback while retaining the explicit source claim for reconciliation.
+    // The declaration is the source of none/missing/unknown. A version and its owner
+    // are needed only to prove a declared frozen document belongs to this response.
+    const unrecorded = reason => ({ kind: 'unrecorded', value: { state: 'legacy_unverified', reason } });
+    if (!scratchDeclarations) return unrecorded('No original submission_evidence table');
+    const rows = scratchDeclarations.all(response.attempt_id, response.question_id);
+    if (rows.length === 0) return unrecorded('No submission evidence row');
+    const [declaration] = rows;
+    const entityId = declaration.version_id ?? response.id;
+    // Keep the public fallback without dropping the explicit source claim from reconciliation.
     const invalidClaim = (reason, state = 'legacy_unverified') => ({ kind: 'invalid', entityId, reason, value: { state, reason } });
     if (rows.length !== 1) return invalidClaim('Ambiguous explicit submission evidence');
-    if (!row.version_id && row.state === 'legacy_unverified') return { kind: 'unrecorded', entityId, value: { state: row.state } };
-    if (!row.version_id && (row.state === 'none' || row.state === 'missing')) return { kind: 'declared', entityId, value: { state: row.state } };
-    if (row.state !== 'frozen' || !row.version_id || !Number.isSafeInteger(row.revision) || row.revision < 1
-      || row.attempt_id !== response.attempt_id || row.question_id !== response.question_id
-      || row.question_revision_id !== response.id || row.phase !== 'scratch') {
+    const { state, version_id: versionId } = declaration;
+    if (versionId == null && state === 'legacy_unverified') return { kind: 'unrecorded', entityId, value: { state } };
+    if (versionId == null && (state === 'none' || state === 'missing')) return { kind: 'declared', entityId, value: { state } };
+    if (state !== 'frozen' || typeof versionId !== 'string' || versionId.length === 0) {
+      return invalidClaim('Invalid original scratch declaration or version reference');
+    }
+
+    if (!scratchVersions) return invalidClaim('Original note_versions table is missing for the declared sealed version', 'missing');
+    const versions = scratchVersions.all(versionId);
+    if (versions.length === 0) return invalidClaim('Declared sealed scratch version row is missing', 'missing');
+    const [row] = versions;
+    if (versions.length !== 1 || !Number.isSafeInteger(row.revision) || row.revision < 1) {
+      return invalidClaim('Declared sealed scratch version is ambiguous or invalid');
+    }
+    if (!scratchOwners) return invalidClaim('Original notes table is missing; ownership of the declared sealed scratch version is unverified');
+    const owners = scratchOwners.all(row.note_id);
+    if (owners.length === 0) return invalidClaim('Original note ownership row is missing for the declared sealed scratch version');
+    const [owner] = owners;
+    if (owners.length !== 1 || owner.attempt_id !== response.attempt_id || owner.question_id !== response.question_id
+      || owner.question_revision_id !== response.id || owner.phase !== 'scratch') {
       return invalidClaim('Sealed note does not identify this response and scratch version');
     }
     const body = readDocument(source, 'blobs/notes', row.body_path, row.hash, noteDocSchema, 32 * 1024 * 1024);
@@ -133,7 +156,7 @@ export function makeLegacyInkEvidenceReaders(db, source, hasTable) {
       || document.ink.strokes.reduce((total, stroke) => total + stroke.points.length, 0) !== row.point_count) {
       return invalidClaim('Sealed note geometry or counts disagree with the version row');
     }
-    return { kind: 'declared', entityId, value: { state: 'frozen', versionId: row.version_id, revision: row.revision, bodySha256: digest, document } };
+    return { kind: 'declared', entityId, value: { state: 'frozen', versionId, revision: row.revision, bodySha256: digest, document } };
   }
 
   return {

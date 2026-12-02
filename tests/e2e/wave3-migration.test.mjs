@@ -937,3 +937,101 @@ test('W3-R3 evidence matrix rejects extra, missing and mismatched observations i
     }
   });
 });
+
+test('W3-R4 optional legacy scratch tables preserve authoritative declarations and exact bindings', async t => {
+  const { makeLegacyInkEvidenceReaders } = await import('../../scripts/migrate-v2-ink-evidence.mjs');
+  const cases = [
+    { name: 'all tables populated', state: 'frozen', kind: 'declared' },
+    { name: 'missing declaration table', sql: 'DROP TABLE submission_evidence', unrecorded: /No original submission_evidence table/ },
+    { name: 'empty declaration table', sql: 'DELETE FROM submission_evidence', unrecorded: /No submission evidence row/ },
+    { name: 'missing version table', sql: 'DROP TABLE note_versions', state: 'missing', reason: /note_versions table is missing/ },
+    { name: 'empty version table', sql: 'DELETE FROM note_versions', state: 'missing', reason: /version row is missing/ },
+    { name: 'version table has only the later edit', sql: "DELETE FROM note_versions WHERE revision=1", state: 'missing', reason: /version row is missing/ },
+    { name: 'missing owner table', sql: 'DROP TABLE notes', state: 'legacy_unverified', reason: /notes table is missing/ },
+    { name: 'empty owner table', sql: 'DELETE FROM notes', state: 'legacy_unverified', reason: /ownership row is missing/ },
+    { name: 'both support tables missing', sql: 'DROP TABLE notes; DROP TABLE note_versions', state: 'missing', reason: /note_versions table is missing/ },
+    { name: 'bound original body missing', sql: "UPDATE note_versions SET body_path='blobs/notes/not-present.json.gz' WHERE revision=1",
+      state: 'missing', reason: /Referenced blob is missing/ },
+  ];
+  for (const entry of cases) await t.test(entry.name, t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-scratch-shape-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const source = path.join(dir, 'source');
+    sourceFixture(source);
+    const db = new Database(path.join(source, 'tutor.db'));
+    try {
+      if (entry.sql) db.exec(entry.sql);
+      const reader = makeLegacyInkEvidenceReaders(db, source, (database, name) =>
+        database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name) !== undefined);
+      const rows = db.prepare('SELECT * FROM responses WHERE attempt_id=? ORDER BY question_id').all(oldId(2));
+      const inspected = rows.map(reader.inspectScratch);
+      assert.deepEqual(rows.map(reader.readScratch), inspected.map(e => e.value));
+      if (entry.unrecorded) {
+        for (const evidence of inspected) {
+          assert.deepEqual([evidence.kind, evidence.value.state], ['unrecorded', 'legacy_unverified']);
+          assert.match(evidence.value.reason, entry.unrecorded);
+        }
+        return;
+      }
+
+      const [sealed, none, missing, unknown] = inspected;
+      assert.deepEqual([none.kind, none.value.state, missing.kind, missing.value.state, unknown.kind, unknown.value.state],
+        ['declared', 'none', 'declared', 'missing', 'unrecorded', 'legacy_unverified']);
+      assert.deepEqual([sealed.kind, sealed.value.state, sealed.entityId], [entry.kind ?? 'invalid', entry.state, oldId(851)]);
+      if (entry.reason) assert.match(sealed.reason, entry.reason);
+      else {
+        assert.equal(sealed.value.revision, 1);
+        assert.deepEqual(sealed.value.document, note([stroke]));
+      }
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test('W3-R4 import and verify distinguish preserved states from known sealed evidence loss', async t => {
+  const controls = [
+    { name: 'only explicit declarations, both support tables absent',
+      sql: "UPDATE submission_evidence SET state='none',version_id=NULL WHERE state='frozen'; DROP TABLE notes; DROP TABLE note_versions",
+      state: 'none' },
+    { name: 'sealed link survives without its version table', sql: 'DROP TABLE note_versions', state: 'missing', reason: /note_versions table is missing/ },
+    { name: 'sealed version and original hash survive without the owner table', sql: 'DROP TABLE notes',
+      state: 'legacy_unverified', reason: /notes table is missing/ },
+    { name: 'verified owner and version survive without the original body',
+      sql: "UPDATE note_versions SET body_path='blobs/notes/not-present.json.gz' WHERE revision=1",
+      state: 'missing', reason: /Referenced blob is missing/ },
+  ];
+  for (const entry of controls) await t.test(entry.name, async t => {
+    const f = await fixture(t, source => {
+      const db = new Database(path.join(source, 'tutor.db'));
+      db.exec(entry.sql);
+      db.close();
+    });
+    await f.restart();
+    const paper = await f.record(2);
+    const teacher = await f.detail(paper);
+    const learner = await f.student('/api/student/attempts/' + paper.attemptId + '/context');
+    assert.deepEqual(teacher.questions.map(q => q.scratchEvidence.state), [entry.state, 'none', 'missing', 'legacy_unverified']);
+    for (const question of teacher.questions) {
+      assert.deepEqual(learner.questionFacts.find(fact => fact.nodeId === question.questionId).scratchEvidence, question.scratchEvidence);
+      assert.equal(question.hasScratch, false);
+    }
+    await f.stop();
+    const verify = f.verifyTarget();
+    const expectedExit = entry.reason ? 1 : 0;
+    assert.deepEqual([f.result.status, verify.code], [expectedExit, expectedExit]);
+    for (const report of [f.report, verify.report]) {
+      assert.equal(report.transport.complete, true);
+      const failures = report.semantic.differences.filter(d => d.blocking);
+      if (entry.reason) {
+        assert.notEqual(report.status, 'VERIFIED_PASS');
+        assert.deepEqual(failures.map(d => [d.category, d.responseId, d.entityId, d.status]),
+          [['scratch', responseId(2, 1), oldId(851), 'failed']]);
+        assert.match(failures[0].reason, entry.reason);
+      } else {
+        assert.equal(report.status, 'VERIFIED_PASS');
+        assert.deepEqual(failures, []);
+      }
+    }
+  });
+});
