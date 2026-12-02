@@ -1,4 +1,5 @@
 export * from './drivers/ink-artifact-driver.js';
+export { readableInkPngSize } from './ink-png.js';
 export * from './drivers/annotation-artifact-driver.js';
 export * from './drivers/objective-grading-driver.js';
 export * from './presets/spec-presets.js';

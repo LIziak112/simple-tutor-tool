@@ -62,8 +62,8 @@ export function collectLegacyExpectations(db, source, coordinates, hasTable) {
         const decoded = readLegacyAnnotation(source, row, original);
         if (!decoded.ok) return { id: original.id, unknown: decoded.reason, phase: original.phase };
         const a = decoded.value;
-        return { id: original.id, phase: original.phase, resolution: a.sourceRevision, bodyHash: a.bodySha256, baseHash: a.base.sha256,
-          document: a.document, access: a.access };
+        return { id: original.id, phase: a.phase, resolution: a.sourceRevision, bodyHash: a.bodySha256, baseHash: a.base.sha256,
+          width: a.base.width, height: a.base.height, document: a.document, access: a.access, sealedAt: a.sealedAt, layout: a.layout };
       });
       const scratch = delivery.kind !== 'draft' ? ink.readScratch(row) : null;
       const inkExpected = row.ink_id != null && delivery.kind === 'submitted'
@@ -73,9 +73,9 @@ export function collectLegacyExpectations(db, source, coordinates, hasTable) {
       return { id: row.id, questionId: row.question_id, nodeId: mapped?.nodes?.[row.id], index, type: snapshot?.type, publicStem, options, versionDigest,
         delivery, verdict, annotation, scratch,
         submittedInk: inkExpected?.ok ? {
-          payload: inkExpected.value.engine === 'atrament' ? inkExpected.value.strokes : inkExpected.value.elements,
+          id: row.ink_id, payload: inkExpected.value.engine === 'atrament' ? inkExpected.value.strokes : inkExpected.value.elements,
           sha256: sha256(Buffer.from(inkExpected.value.snapshotPngBase64, 'base64')),
-        } : inkExpected ? { unknown: inkExpected.reason } : null };
+        } : inkExpected ? { id: row.ink_id, unknown: inkExpected.reason } : null };
     });
     return { attemptId: attempt.id, runId: mapped?.runId, namespaceId: mapped?.namespaceId,
       teacherId: learner?.teacher_id, studentId: attempt.student_id, closed, questions,
@@ -187,11 +187,17 @@ export async function reconcileLegacyExpectations(papers, http, toPublicId) {
         }
         const got = await http(paper, 'student', `/api/v3/annotations/${runId}/${q.nodeId}?phase=${expected.phase}`);
         const hist = got.data?.historical;
+        const wrongLayout = hist && (!same(hist.layout, expected.layout)
+          || hist.layout != null && hist.layout.questionRevisionId !== q.id);
         compare(paper, 'annotation', hist?.sourceRevision === expected.resolution && hist.sourceResponseId === q.id
+          && hist.phase === expected.phase && hist.sealedAt === expected.sealedAt && !wrongLayout
           && hist.bodySha256 === expected.bodyHash && hist.base?.sha256 === expected.baseHash
+          && hist.base.width === expected.width && hist.base.height === expected.height
           && typeof hist.base.pngBase64 === 'string' && sha256(Buffer.from(hist.base.pngBase64, 'base64')) === expected.baseHash
           && same(hist.document, expected.document) && hist.access === expected.access,
-        got.error ?? 'Copied original annotation is unreadable or differs for the authorized frozen node', q, expected.id);
+        got.error ?? got.data?.historicalIssue ?? (wrongLayout
+          ? 'Authorized annotation layout differs from the original frozen response revision or geometry'
+          : 'Copied original annotation is unreadable or differs for the authorized frozen node'), q, expected.id);
       }
       if (!q.scratch) add(paper, 'scratch', 'not_applicable');
       else if (q.scratch.state === 'legacy_unverified') add(paper, 'scratch', 'insufficient_evidence', 'No verified original scratch version', q, undefined, false);
@@ -200,14 +206,14 @@ export async function reconcileLegacyExpectations(papers, http, toPublicId) {
         || row.scratchEvidence.versionId === q.scratch.versionId && row.scratchEvidence.bodySha256 === q.scratch.bodySha256
         && same(row.scratchEvidence.document, q.scratch.document)), 'Authorized original scratch does not match the sealed version', q);
       if (!q.submittedInk) add(paper, 'submitted_ink', 'not_applicable');
-      else if (q.submittedInk.unknown) add(paper, 'submitted_ink', 'insufficient_evidence', q.submittedInk.unknown, q);
+      else if (q.submittedInk.unknown) add(paper, 'submitted_ink', 'insufficient_evidence', q.submittedInk.unknown, q, q.submittedInk.id);
       else {
         const vector = row.ink?.documentUrl && await http(paper, 'student', row.ink.documentUrl);
         const png = row.ink?.pngUrl && await http(paper, 'student', row.ink.pngUrl, { binary: true });
         const representation = vector?.data?.representation;
         compare(paper, 'submitted_ink', row.inkState === 'frozen' && png?.bytes && sha256(png.bytes) === q.submittedInk.sha256
           && same(representation?.strokes ?? representation?.elements, q.submittedInk.payload),
-        'Submitted handwriting is not readable as its original vector and PNG at the authorized delivery', q);
+        'Submitted handwriting is not readable as its original vector and PNG at the authorized delivery', q, q.submittedInk.id);
       }
     }
   }

@@ -3,12 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { computeJcsDigest } from '@learning-kernel/core';
+import { readableInkPngSize } from '@ownclass/plugins';
 import {
   annotationDocSchema, annotationSurfaceLayoutSchema, historicalAnnotationSchema, inkDocSchema, noteDocSchema, questionSchema,
 } from '@tutor/contract';
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
-const PNG_HEADER = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const invalid = reason => ({ ok: false, reason });
 const evidence = value => ({ ok: true, value });
 
@@ -55,15 +55,16 @@ function readPng(source, directory, reference, width, height, expectedHash) {
   const bytes = readBlob(source, directory, reference, 8 * 1024 * 1024, '.png');
   if (!bytes.ok) return bytes;
   const image = bytes.value;
-  if (image.length < 33 || !image.subarray(0, 8).equals(PNG_HEADER) || image.toString('ascii', 12, 16) !== 'IHDR'
-    || width <= 0 || height <= 0 || image.readUInt32BE(16) !== width || image.readUInt32BE(20) !== height) return invalid('PNG geometry does not match its recorded dimensions');
+  const size = readableInkPngSize(image);
+  if (!size) return invalid('Original PNG cannot be decoded within the image budget');
+  if (size.width !== width || size.height !== height) return invalid('PNG geometry does not match its recorded dimensions');
   const digest = sha256(image);
   if (expectedHash !== undefined && digest !== expectedHash) return invalid('PNG does not match its recorded SHA-256');
   return evidence({ width, height, sha256: digest, pngBase64: image.toString('base64') });
 }
 
 export function readLegacyAnnotation(source, response, row) {
-  if (!['scratch', 'correction'].includes(row.phase) || row.base_attempt_id !== response.attempt_id
+  if (!['scratch', 'correction'].includes(row.phase) || row.question_id !== response.question_id || row.base_attempt_id !== response.attempt_id
     || row.base_question_id !== response.question_id || row.phase !== row.base_phase
     || row.question_revision_id !== response.id || row.state !== 'ready') return invalid('Annotation base is not bound to this frozen response and phase');
   const snapshot = questionSchema.safeParse(JSON.parse(response.question_snapshot_json));
@@ -80,9 +81,14 @@ export function readLegacyAnnotation(source, response, row) {
     try { raw = JSON.parse(row.layout_json); }
     catch (error) { return invalid(`Invalid annotation layout JSON: ${error.message}`); }
     const parsed = annotationSurfaceLayoutSchema.safeParse(raw);
-    if (parsed.success && parsed.data.questionRevisionId === response.id && parsed.data.renderVersion === row.base_render_version
-      && Math.ceil(parsed.data.cssWidth * parsed.data.pixelRatio) === base.value.width
-      && Math.ceil(parsed.data.cssHeight * parsed.data.pixelRatio) === base.value.height) layout = parsed.data;
+    if (!parsed.success) return invalid('Original annotation layout does not match its versioned schema');
+    if (parsed.data.questionRevisionId !== response.id) return invalid('Original annotation layout is bound to a different frozen response revision');
+    if (parsed.data.renderVersion !== row.base_render_version
+      || Math.ceil(parsed.data.cssWidth * parsed.data.pixelRatio) !== base.value.width
+      || Math.ceil(parsed.data.cssHeight * parsed.data.pixelRatio) !== base.value.height) {
+      return invalid('Original annotation layout does not match its frozen base render version and geometry');
+    }
+    layout = parsed.data;
   }
   const record = historicalAnnotationSchema.safeParse({
     sourceRevision: row.revision, phase: row.phase, sourceResponseId: response.id,

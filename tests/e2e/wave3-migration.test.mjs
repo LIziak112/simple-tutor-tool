@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { browserEnabled, checkMemoSourceInBrowser } from './wave3-memo-browser.mjs';
-import { deflateSync, gzipSync, crc32, inflateRawSync } from 'node:zlib';
+import { deflateSync, gzipSync, gunzipSync, crc32, inflateRawSync } from 'node:zlib';
 import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { questionSchema } from '@tutor/contract';
@@ -38,14 +38,14 @@ const annotation = (strokes = [stroke]) => ({ version: 1, baseWidth: 600, baseHe
 const note = strokes => ({ version: 1, ink: { width: 1000, strokes }, paperHeightLogical: 900, background: 'grid' });
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const uint = n => { const data = Buffer.alloc(4); data.writeUInt32BE(n); return data; };
-function png(width, height) {
+function png(width, height, scanlines = Buffer.alloc((width + 1) * height)) {
   const chunk = (type, data) => {
     const fields = Buffer.concat([Buffer.from(type), data]);
     return Buffer.concat([uint(data.length), fields, uint(crc32(fields))]);
   };
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     chunk('IHDR', Buffer.concat([uint(width), uint(height), Buffer.from([8, 0, 0, 0, 0])])),
-    chunk('IDAT', deflateSync(Buffer.alloc((width + 1) * height))), chunk('IEND', Buffer.alloc(0))]);
+    chunk('IDAT', deflateSync(scanlines)), chunk('IEND', Buffer.alloc(0))]);
 }
 const image = png(600, 400);
 
@@ -669,5 +669,145 @@ test('W3-210 browser migrated memo opens the second original question', { skip: 
   checkMemoSourceInBrowser({
     id: 'W3-210-BROWSER-MIGRATED', origin: f.origin(), token: 'wave3-synthetic-student',
     memo: '有题目来源', position: '第 2 题 / 共 4 题', stem: question.publicQuestion.stemMd.trim(), attemptId: record.attemptId,
+  });
+});
+
+test('W3-REVIEW source PNGs require decodable pixels and identify both affected entities', async t => {
+  const scanlines = Buffer.alloc(601 * 400);
+  scanlines[0] = 5; // Complete zlib and PNG checksums with an illegal filter.
+  const f = await fixture(t, source => {
+    const db = new Database(path.join(source, 'tutor.db'));
+    const cut = image.subarray(0, 33);
+    const newPath = 'blobs/annotations/truncated.png';
+    fs.writeFileSync(path.join(source, newPath), cut);
+    assert.equal(db.prepare('UPDATE annotation_bases SET image_path=?,image_hash=? WHERE id=?')
+      .run(newPath, digest(cut), responseId(1, 1)).changes, 1);
+    const { png_path } = db.prepare('SELECT png_path FROM ink WHERE id=?').get(oldId(840));
+    fs.writeFileSync(path.join(source, png_path), png(600, 400, scanlines));
+    db.close();
+  });
+  assert.equal(f.result.status, 1, JSON.stringify(f.report));
+  assert.notEqual(f.report.status, 'VERIFIED_PASS');
+  const draft = await f.record(1);
+  const boot = await f.boot(draft.runId);
+  const getAnnotation = node => f.student('/api/v3/annotations/' + draft.runId + '/' + node.nodeId);
+  const corrupt = await getAnnotation(findQuestion(boot, 'q1'));
+  assert.equal(corrupt.historical, undefined);
+  const good = await getAnnotation(findQuestion(boot, 'q2'));
+  assert.deepEqual(Buffer.from(good.historical.base.pngBase64, 'base64'), image);
+  const submitted = row(await f.detail(await f.record(2)), 'q1');
+  assert.deepEqual([submitted.answer, submitted.inkState, submitted.ink],
+    [{ kind: 'final', finalAnswer: '4' }, 'legacy_unverified', null]);
+
+  await f.stop();
+  const verify = f.verifyTarget();
+  assert.equal(verify.code, 1, JSON.stringify(verify.report));
+  for (const report of [f.report, verify.report]) {
+    const unreadable = report.semantic.differences.filter(d => d.blocking && /PNG cannot be decoded/.test(d.reason));
+    assert.deepEqual(unreadable.map(d => [d.category, d.responseId, d.entityId]), [
+      ['annotation', responseId(1, 1), responseId(1, 1)],
+      ['submitted_ink', responseId(2, 1), oldId(840)],
+    ]);
+  }
+});
+
+test('W3-REVIEW previously stored corrupt PNG is not served from either authorized surface', async t => {
+  const f = await fixture(t);
+  assert.equal(f.result.status, 0, JSON.stringify(f.report));
+  const draft = await f.record(1);
+  const node = findQuestion(await f.boot(draft.runId), 'q1');
+  const annotationUrl = '/api/v3/annotations/' + draft.runId + '/' + node.nodeId;
+  const historical = (await f.student(annotationUrl)).historical;
+  const submitted = await f.record(2);
+  const ink = row(await f.detail(submitted), 'q1').ink;
+  assert.deepEqual(await f.student(ink.pngUrl, undefined, { raw: true }), image);
+  await f.stop();
+
+  const cut = image.subarray(0, 33);
+  const cutHash = digest(cut);
+  const annotations = new Database(path.join(f.target, 'ownclass.annotation.db'));
+  const cutBase = { ...historical.base, sha256: cutHash, pngBase64: cut.toString('base64') };
+  assert.equal(annotations.prepare('UPDATE historical_node_annotations SET evidence_json=? WHERE scope_key LIKE ? AND phase=?')
+    .run(JSON.stringify({ ...historical, base: cutBase }), '%|' + draft.runId + '|' + node.nodeId, 'scratch').changes, 1);
+  annotations.close();
+
+  const db = new Database(path.join(f.target, 'ownclass.db'));
+  const storedInk = db.prepare('SELECT delivery_id,ink_ref_json FROM host_submitted_evidence WHERE run_id=? AND ink_ref_json IS NOT NULL').get(submitted.runId);
+  const ref = JSON.parse(storedInk.ink_ref_json);
+  const blob = path.join(f.target, 'blobs', ref.artifactId + '.r' + ref.revision);
+  const doc = JSON.parse(gunzipSync(fs.readFileSync(blob + '.json.gz')).toString());
+  doc.pngSha256 = cutHash;
+  fs.writeFileSync(blob + '.json.gz', gzipSync(Buffer.from(JSON.stringify(doc))));
+  fs.writeFileSync(blob + '.png', cut);
+  ref.contentHash = computeJcsDigest(doc);
+  assert.equal(db.prepare('UPDATE host_submitted_evidence SET ink_ref_json=? WHERE run_id=? AND delivery_id=?')
+    .run(JSON.stringify(ref), submitted.runId, storedInk.delivery_id).changes, 1);
+  db.close();
+
+  await f.restart();
+  const corrupted = await f.student(annotationUrl);
+  assert.equal(corrupted.historical, undefined);
+  assert.match(corrupted.historicalIssue, /PNG cannot be decoded/);
+  await f.student(annotationUrl, { expectedRevision: 1, mutationId: 'bad_base', draft: annotation() }, { status: 409 });
+  const submittedQ = row(await f.detail(submitted), 'q1');
+  assert.deepEqual([submittedQ.inkState, submittedQ.ink], ['legacy_unverified', null]);
+  await f.student(ink.pngUrl, undefined, { status: 404 });
+
+  await f.stop();
+  const { code, report } = f.verifyTarget();
+  assert.equal(code, 1);
+  assert.equal(report.transport.complete, true);
+  assert.deepEqual(report.semantic.differences.filter(d => d.status === 'failed').map(d => [d.category, d.responseId, d.entityId]), [
+    ['annotation', responseId(1, 1), responseId(1, 1)],
+    ['submitted_ink', responseId(2, 1), oldId(840)],
+  ]);
+});
+
+test('W3-REVIEW source and target annotation layouts stay bound to their original frozen question', async t => {
+  const first = responseId(1, 1);
+  const second = responseId(1, 2);
+  await t.test('source layout refers to a neighboring response', async t => {
+    const f = await fixture(t, source => {
+      const db = new Database(path.join(source, 'tutor.db'));
+      const raw = db.prepare('SELECT layout_json FROM annotation_bases WHERE id=?').get(first);
+      const layout = { ...JSON.parse(raw.layout_json), questionRevisionId: second };
+      assert.equal(db.prepare('UPDATE annotation_bases SET layout_json=? WHERE id=?').run(JSON.stringify(layout), first).changes, 1);
+      db.close();
+    });
+    assert.equal(f.result.status, 1);
+    const failure = f.report.semantic.differences.find(d => d.category === 'annotation' && d.blocking);
+    assert.deepEqual([failure.responseId, failure.entityId], [first, first]);
+    assert.match(failure.reason, /different frozen response revision/);
+  });
+  await t.test('target identifies a neighboring response or changes original layout evidence', async t => {
+    const f = await fixture(t);
+    assert.equal(f.result.status, 0);
+    const draft = await f.record(1);
+    const node = findQuestion(await f.boot(draft.runId), 'q1');
+    const url = '/api/v3/annotations/' + draft.runId + '/' + node.nodeId;
+    const original = (await f.student(url)).historical;
+    assert.equal(original.layout.questionRevisionId, first);
+
+    for (const change of [{ questionRevisionId: second }, { geometrySignature: 'b'.repeat(64) }]) {
+      await f.stop();
+      const db = new Database(path.join(f.target, 'ownclass.annotation.db'));
+      const altered = { ...original, layout: { ...original.layout, ...change } };
+      assert.equal(db.prepare('UPDATE historical_node_annotations SET evidence_json=? WHERE scope_key LIKE ? AND phase=?')
+        .run(JSON.stringify(altered), '%|' + draft.runId + '|' + node.nodeId, 'scratch').changes, 1);
+      db.close();
+      await f.restart();
+      if (change.questionRevisionId) {
+        const value = await f.student(url);
+        assert.equal(value.historical, undefined);
+        assert.match(value.historicalIssue, /different frozen response revision/);
+      }
+      await f.stop();
+      const { code, report } = f.verifyTarget();
+      assert.equal(code, 1, JSON.stringify(report));
+      assert.equal(report.transport.complete, true);
+      const [failure] = report.semantic.differences.filter(d => d.status === 'failed');
+      assert.deepEqual([failure.category, failure.responseId, failure.entityId], ['annotation', first, first]);
+      assert.match(failure.reason, /layout.*(frozen response revision|geometry)/);
+    }
   });
 });

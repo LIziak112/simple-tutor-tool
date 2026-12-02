@@ -1,4 +1,5 @@
 import { annotationDocSchema, annotationPhaseSchema, historicalAnnotationSchema } from '@tutor/contract';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Hono } from 'hono';
@@ -15,7 +16,7 @@ import {
   type VersionedDigest,
 } from '@learning-kernel/core';
 import { upgradeOutboxV1ToV2 } from '@learning-kernel/runtime';
-import type { RestartableOwnClassKernel } from '@ownclass/plugins';
+import { readableInkPngSize, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   ProductRecoveryCoordinator,
   SqliteAuthorityStore,
@@ -29,6 +30,27 @@ import {
   SqliteCognitiveStore,
   evaluateIttPromotionGate,
 } from '@ownclass/cognitive-core';
+
+function checkedHistoricalAnnotation(raw: unknown, requestedPhase: 'scratch' | 'correction') {
+  if (raw === undefined) return {};
+  const parsed = historicalAnnotationSchema.safeParse(raw);
+  if (!parsed.success || parsed.data.phase !== requestedPhase) return { issue: 'Stored annotation does not match its original phase or versioned schema.' };
+  const { base, layout, sourceResponseId, document, access, sealedAt } = parsed.data;
+  if (layout && (layout.questionRevisionId !== sourceResponseId
+    || Math.ceil(layout.cssWidth * layout.pixelRatio) !== base.width
+    || Math.ceil(layout.cssHeight * layout.pixelRatio) !== base.height)) {
+    return { issue: 'Stored annotation layout is bound to a different frozen response revision or base geometry.' };
+  }
+  if (access === 'editable' && (!layout || sealedAt !== null)) return { issue: 'Stored annotation layout or sealed state does not permit edits.' };
+  const bytes = Buffer.from(base.pngBase64, 'base64');
+  const png = readableInkPngSize(bytes);
+  if (!png || png.width !== base.width || png.height !== base.height
+    || document.baseWidth !== base.width || document.baseHeight !== base.height
+    || createHash('sha256').update(bytes).digest('hex') !== base.sha256) {
+    return { issue: 'Stored annotation PNG cannot be decoded or does not match its original base.' };
+  }
+  return { historical: parsed.data };
+}
 
 export interface MultiKernelHostDeps {
   readonly app: Hono;
@@ -280,12 +302,13 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     const scopeKey = `${auth.actor.namespaceId}|${check.learnerOpaqueId}|${check.runId}|${check.nodeId}`;
     const phase = annotationPhaseSchema.safeParse(c.req.query('phase') ?? 'scratch');
     if (!phase.success) return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid annotation phase.', retryable: false } }, 400);
-    const historical = historicalAnnotationSchema.optional().parse(annotationStore.getHistoricalAnnotation(scopeKey, phase.data));
+    const { historical, issue } = checkedHistoricalAnnotation(annotationStore.getHistoricalAnnotation(scopeKey, phase.data), phase.data);
     const record = phase.data === 'scratch' ? annotationStore.getAnnotation(scopeKey) : undefined;
     c.header('Cache-Control', 'private, no-store');
     return c.json({ ok: true, value: {
       ...(record ?? { revision: historical?.sourceRevision ?? 0, draft: historical?.document ?? null }),
       ...(historical ? { historical } : {}),
+      ...(issue ? { historicalIssue: issue } : {}),
     } });
   });
 
@@ -313,7 +336,8 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     // Server-derived originErasureSeq (NEVER trust client input to prevent erasure escape!)
     const serverOriginErasureSeq = authorityStore.getLatestErasureSeq() + 1;
     const scopeKey = `${auth.actor.namespaceId}|${check.learnerOpaqueId}|${check.runId}|${check.nodeId}`;
-    const historical = historicalAnnotationSchema.optional().parse(annotationStore.getHistoricalAnnotation(scopeKey, 'scratch'));
+    const { historical, issue } = checkedHistoricalAnnotation(annotationStore.getHistoricalAnnotation(scopeKey, 'scratch'), 'scratch');
+    if (issue) return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: issue, retryable: false } }, 409);
     let draft: unknown = body.data['draft'];
     if (historical) {
       const anchor = deps.handle.app.kernel.engine.getRunAnchor(check.runId);
