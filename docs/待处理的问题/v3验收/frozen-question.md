@@ -20,6 +20,20 @@
 - [ ] 改题之后新开的卷仍用新版本和服务端判分；不能通过回滚题库来还原历史卷。
 - [ ] 快照缺失或无效时明确列为待核对，不使用当前答案键重判并标为迁移成功。
 
+## 架构验收（与功能标准同时满足）
+
+**适用范围：** 历史迁入。旧库只作导入输入；读回不依赖旧库在线。
+
+- [ ] **责任与接口：** 宿主导入冻结题快照和明确的历史判定，绑定到不可变题版本；内核通过受支持的接口表达该作答的事实，师生读侧均据同一版本投影。
+- [ ] **拒绝的补丁：** 不得拿当前题库和评估器重判历史；不得在教师详情覆盖分数，或在宿主另造一份与内核竞争的成绩单。
+- [ ] **验收证据：** 同号改题后同时打开旧卷和新卷，核对版本、答案、历史判定及两端结果；快照不足应显式待核，而非用现题判分。
+
+修复 PR 须指出事实由谁写、经哪个接口读、在哪一层验证。优先复用现有接口；保持单向依赖，不跨层直写或复制另一套实现。若改变外部契约，先更新对应共享 schema，在 HTTP 或存储边界校验。 宿主专属映射留在 OwnClass；若缺跨宿主通用保证，用宿主无关失败用例在 learning-kernel 解决，宿主锁定验证过的不可变产物，不在本仓复制内核。
+
+实现提交须附 `npm run build && npm run gate:all` 的实际结果（锁、纯度、依赖方向和类型），以及本项正反例。触及 32 个锁定文件须事先获人工 CCR；本验收单不是批准。功能表现正确但越层，或仅门禁绿而行为未证实，均不通过。
+
+架构依据：[`AGENTS.md:5`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/AGENTS.md#L5)、[`packages/ownclass-plugins/src/compilers/md-dsl-compiler.ts:219`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/packages/ownclass-plugins/src/compilers/md-dsl-compiler.ts#L219)、[`AGENTS.md:24`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/AGENTS.md#L24)。
+
 ## 证据边界与代码定位
 
 本项基于合成旧库与隔离目标库；没有检查真实师生数据，没有完成生产迁移或回填验收。 此文档定义如何验收，不代表以下问题已经修复。
