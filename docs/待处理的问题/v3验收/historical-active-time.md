@@ -20,6 +20,20 @@
 - [ ] 给出计量口径和版本；不要把旧聚焦秒数直接填进新活动秒数字段，也不用交卷时间减开始时间补造。
 - [ ] 重开或回看旧卷不增加时长；教师详情和历史摘要使用同一口径。
 
+## 架构验收（与功能标准同时满足）
+
+**适用范围：** 迁入数据和 v3 原生数据共用读侧；两个入口分别验收。
+
+- [ ] **责任与接口：** 宿主保存旧焦点数据的来源、单位与版本，服务端时间投影明确区分历史焦点和新活动计时；详情及汇总共享同一读模型。
+- [ ] **拒绝的补丁：** 不得将旧列不加标识地填入新活动账、回造客户端事件，或让教师页用交卷减开始时间估算旧值。
+- [ ] **验收证据：** 在无旧库访问的情况下，检查同口径的 37、明确 0 和未知三态；用原生新卷证明新计时仍按自己的证据工作，回看不改账。
+
+修复 PR 须指出事实由谁写、经哪个接口读、在哪一层验证。优先复用现有接口；保持单向依赖，不跨层直写或复制另一套实现。若改变外部契约，先更新对应共享 schema，在 HTTP 或存储边界校验。 宿主专属映射留在 OwnClass；若缺跨宿主通用保证，用宿主无关失败用例在 learning-kernel 解决，宿主锁定验证过的不可变产物，不在本仓复制内核。
+
+实现提交须附 `npm run build && npm run gate:all` 的实际结果（锁、纯度、依赖方向和类型），以及本项正反例。触及 32 个锁定文件须事先获人工 CCR；本验收单不是批准。功能表现正确但越层，或仅门禁绿而行为未证实，均不通过。
+
+架构依据：[`AGENTS.md:5`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/AGENTS.md#L5)、[`apps/server/src/learning-time-projection.ts:7`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/apps/server/src/learning-time-projection.ts#L7)、[`apps/server/src/kernel-read-projections.ts:143`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/apps/server/src/kernel-read-projections.ts#L143)。
+
 ## 证据边界与代码定位
 
 本项基于合成旧库与隔离目标库；没有检查真实师生数据，没有完成生产迁移或回填验收。 此文档定义如何验收，不代表以下问题已经修复。
