@@ -12,8 +12,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version-file: .nvmrc
       - run: npm ci
+      - name: Verify SQLite workspace and disk persistence
+        run: node --test tests/gates/sqlite-workspace-smoke.test.mjs
+      - run: npm run build
       - name: Strict Typecheck & Type Isolation Assertions
         run: npm run typecheck
       - name: Complete V1 + V2 Verification Suite

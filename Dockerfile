@@ -1,17 +1,14 @@
 # syntax=docker/dockerfile:1
 # OwnClass v3: npm workspaces + TypeScript server + Vite web.
 # Do not use this image to open a legacy tutor.db; migration is a separate release gate.
-FROM node:24-slim AS build
+FROM node:24.19.0-slim AS build
 WORKDIR /repo
 COPY . .
-# better-sqlite3 ships platform prebuilds; do not invoke node-gyp implicitly.
-# esbuild is the one install script needed by the Vite build.
-RUN npm ci --ignore-scripts && npm rebuild esbuild \
-    && node --input-type=module -e "import Database from 'better-sqlite3'; const db=new Database(':memory:'); db.prepare('SELECT 1').get(); db.close();"
+RUN npm ci && node --test tests/gates/sqlite-workspace-smoke.test.mjs
 RUN npm run build && npm run gate:all && npm run build --workspace web
 RUN npm prune --omit=dev --ignore-scripts
 
-FROM node:24-slim AS runner
+FROM node:24.19.0-slim AS runner
 WORKDIR /app
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=8787 OWNCLASS_DATA_DIR=/app/data
 # Keep npm workspace symlink targets and their package exports together.
