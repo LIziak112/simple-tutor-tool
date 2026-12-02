@@ -116,7 +116,7 @@ export function FocusCard({ focus }: { focus: AnalyticsFocusCard }) {
 
               <Link
                 to={routes.management(
-                  `data/attempts/${point.representative.attemptId}`,
+                  `data/attempts/${point.representative.attemptId}#grade-${encodeURIComponent(point.representative.questionId)}`,
                 )}
                 className="inline-flex h-9 max-md:min-h-11 pointer-coarse:min-h-11 w-fit items-center gap-1.5 rounded-lg border border-[var(--border-control)] bg-card px-3 text-xs font-medium text-foreground outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring"
               >

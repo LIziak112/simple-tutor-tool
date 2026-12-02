@@ -10,6 +10,7 @@ const server = createOwnClassV3Server({
   databasePath: join(dir, 'ownclass.db'),
   blobDir: join(dir, 'blobs'),
   backupDir: join(dir, 'backups'),
+  webRoot: process.env.OWNCLASS_TEST_WEB_ROOT,
   clock: { nowIso: () => now, monotonicMs: () => Date.parse(now) },
 });
 const listener = serve({ fetch: server.app.fetch, hostname: '127.0.0.1', port: 0 }, ({ port }) => {

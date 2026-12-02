@@ -367,7 +367,7 @@ describe("InsightsOverviewPage 完成矩阵（D2）", () => {
     expect(pendingLink).toHaveAttribute("href", "/t/data/pending");
 
     const focusLink = screen.getByRole("link", { name: "查看作答详情" });
-    expect(focusLink).toHaveAttribute("href", `/t/data/attempts/${ATT_REP}`);
+    expect(focusLink).toHaveAttribute("href", `/t/data/attempts/${ATT_REP}#grade-unit-u1-3`);
 
     // 视图切换到题目视角（携带当前筛选）
     expect(screen.getByRole("link", { name: "题目视角" })).toHaveAttribute(

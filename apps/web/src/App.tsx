@@ -76,9 +76,7 @@ const teacherRoutes = (() => {
   const StudentsPage = lazy(() => import("./pages/teacher/StudentsPage"));
   const AssignmentsPage = lazy(() => import("./pages/teacher/AssignmentsPage"));
   const DataPage = lazy(() => import("./pages/teacher/DataPage"));
-  const AttemptDetailPage = lazy(() =>
-    import("./kernel/KernelMigratedPages").then((m) => ({ default: m.KernelTeacherAttemptDetailPage })),
-  );
+  const AttemptDetailPage = lazy(() => import("./pages/teacher/TeacherGradingPage"));
   const PendingMarkQueuePage = lazy(
     () => import("./pages/teacher/PendingMarkQueuePage"),
   );
