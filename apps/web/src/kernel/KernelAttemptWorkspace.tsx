@@ -1,14 +1,7 @@
-/**
- * OwnClass v3 Student Attempt Workspace (v11 Focus Cabin + Pluggable Slot Inputs + Dynamic Tool Mounts)
- *
- * - FocusCabinHeader + QuestionPillStrip top chrome (eliminating redundant 224px left rail)
- * - Automatic 42% / 58% desktop split workbench when reading materials exist (`nodeSpec.materialRefs.length > 0`),
- *   and centered max-w-[880px] focus card for standalone questions
- * - Preserves custom `toolPlacement` overrides, `inFlightLocksRef` mutex, `HostProjectionGate`, and `HostFrozenSubmissionQueue`
- * - Zero transform / filter / backdrop-filter / contain on any ancestor of handwriting canvases
- */
 import type {
   ArtifactRef,
+  ItemId,
+  ItemVersion,
   NamespaceId,
   NodeId,
   OperationId,
@@ -16,6 +9,7 @@ import type {
   ProjectedView,
   RunId,
   SlotDeliveryEntry,
+  SlotId,
 } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import {
@@ -24,8 +18,16 @@ import {
   type ToolPlacementConfig,
   type ToolPlacementOverride,
 } from '@ownclass/web-sdk';
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
-import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+import type { BlockHostSurface } from '@ownclass/workspace-shell';
+import {
+  deriveAnswerDraftSaveIndicator,
+  type LeaseEpoch,
+  LeaseEpochSchema,
+  nextLeaseEpoch,
+  resolveFrozenSlotItemKey,
+  shouldProtectBeforeUnload,
+} from '@ownclass/workspace-shell/core';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import {
   type QuestionPillItem,
@@ -33,13 +35,40 @@ import {
   QuestionPillStrip,
 } from '@/components/patterns/QuestionPillStrip';
 import { SelectionTutorPopover } from '@/components/patterns/SelectionTutorPopover';
+import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { BlockHost } from './BlockHost.js';
 import {
+  HostAnswerDraftPort,
+  type HostAnswerDraftSnapshot,
+  makeInkDraftUiKey,
+  toInkDraftSlotId,
+} from './host-answer-draft-port.js';
+import {
+  type FrozenSubmissionPersistenceContext,
   HostFrozenSubmissionQueue,
   HostProjectionGate,
   makeHostProjectionContext,
 } from './host-projection-gate.js';
-import { type KernelInkDoc, serializeKernelInkDoc } from './KernelInkPad.js';
+import {
+  type AnswerDraftOfflineStoragePort,
+  getSharedOfflineDraftStore,
+} from './indexeddb-offline-adapter.js';
+import {
+  KernelQuestionInkOverlay,
+  NodeAnnotationController,
+} from './KernelAnnotationPanel.js';
+import {
+  decodeKernelInkDraftString,
+  encodeKernelInkDraftString,
+  type KernelInkDoc,
+  serializeKernelInkDoc,
+} from './KernelInkPad.js';
+import { KernelInkViewer } from './KernelInkViewer.js';
+import {
+  HostScratchpadManager,
+  KernelSealedScratchpadCard,
+  useRunScratchpadSnapshot,
+} from './KernelScratchpadPanel.js';
 import {
   createReactBlockRegistry,
   createReactToolMountRegistry,
@@ -56,6 +85,9 @@ export interface KernelAttemptWorkspaceProps {
   readonly spec: PublicRunSpec;
   readonly publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>;
   readonly client: OwnClassKernelClient;
+  readonly offlineDraftStore?: AnswerDraftOfflineStoragePort | undefined;
+  readonly isOnline?: (() => boolean) | undefined;
+  readonly draftSyncDebounceMs?: number | undefined;
   readonly toolPlacement?: ToolPlacementConfig | undefined;
   readonly readOnly?: boolean | undefined;
   readonly initialView?: ProjectedView | undefined;
@@ -71,6 +103,56 @@ type ToolPresetMode = 'block-header' | 'page-header' | 'hidden';
 const SHARED_BLOCK_REGISTRY = createReactBlockRegistry();
 const SHARED_TOOL_REGISTRY = createReactToolMountRegistry();
 const SHARED_SLOT_INPUT_REGISTRY = createReactSlotInputRegistry();
+
+function ConnectedQuestionInkOverlay({
+  nodeId,
+  controller,
+  toolController,
+  canWrite,
+  surface,
+}: {
+  readonly nodeId: string;
+  readonly controller: NodeAnnotationController;
+  readonly toolController: ToolActivationController<ReactNode, KernelToolExtra>;
+  readonly canWrite: boolean;
+  readonly surface: BlockHostSurface;
+}) {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => toolController.subscribeScope(nodeId, onStoreChange),
+    [nodeId, toolController]
+  );
+  const getSnapshot = useCallback(
+    () => toolController.isActive(nodeId, 'ownclass.annotation'),
+    [nodeId, toolController]
+  );
+  const isAnnotationToolActive = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return (
+    <KernelQuestionInkOverlay
+      nodeId={nodeId}
+      controller={controller}
+      captureActive={canWrite && isAnnotationToolActive}
+      surface={surface}
+    />
+  );
+}
+
+function ConnectedSealedScratchpadSlot({
+  nodeId,
+  manager,
+}: {
+  readonly nodeId: NodeId;
+  readonly manager: HostScratchpadManager;
+}) {
+  const snap = useRunScratchpadSnapshot(manager);
+  const seal = snap.nodes[nodeId]?.seal;
+  if (!seal || seal.status === 'none') return null;
+  return (
+    <KernelSealedScratchpadCard
+      seal={seal}
+      testId={`sealed-scratchpad-${nodeId}`}
+    />
+  );
+}
 
 const KERNEL_QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = {
   choice: '单选',
@@ -175,12 +257,28 @@ function buildToolPlacement(
   return out;
 }
 
+function isStructuredContractJsonString(str: string): boolean {
+  const trimmed = str.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false;
+    const kind = Reflect.get(parsed, 'kind');
+    return kind === 'matching' || kind === 'ordering';
+  } catch {
+    return false;
+  }
+}
+
 function unwrapLegacyAnswerValue(raw: unknown): string {
   if (raw === null || raw === undefined) return '';
   if (typeof raw === 'boolean') return String(raw);
   if (typeof raw === 'number') return String(raw);
   if (typeof raw === 'object') {
     const obj = raw as Record<string, unknown>;
+    if (obj['kind'] === 'matching' || obj['kind'] === 'ordering') {
+      return JSON.stringify(obj);
+    }
     if (typeof obj['finalAnswer'] === 'string') return obj['finalAnswer'];
     if (typeof obj['content'] === 'string') return obj['content'];
     if (typeof obj['text'] === 'string') return obj['text'];
@@ -192,6 +290,9 @@ function unwrapLegacyAnswerValue(raw: unknown): string {
     return JSON.stringify(raw);
   }
   const str = String(raw);
+  if (isStructuredContractJsonString(str)) {
+    return str;
+  }
   const trimmed = str.trim();
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
@@ -206,12 +307,46 @@ function unwrapLegacyAnswerValue(raw: unknown): string {
   return str;
 }
 
+function formatDraftPreviewText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '（空白）';
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        const kind = Reflect.get(parsed, 'kind');
+        const pairs = Reflect.get(parsed, 'pairs');
+        if (kind === 'matching' && typeof pairs === 'object' && pairs !== null) {
+          const entries = Object.entries(pairs as Record<string, unknown>)
+            .filter(([, v]) => typeof v === 'string' && v.length > 0)
+            .map(([k, v]) => `${k} → ${String(v)}`);
+          return entries.length > 0 ? entries.join('，') : '（未配对）';
+        }
+        const seq = Reflect.get(parsed, 'sequence');
+        if (kind === 'ordering' && Array.isArray(seq)) {
+          return seq.length > 0 ? seq.map((v) => String(v)).join(' → ') : '（未排序）';
+        }
+      }
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+function formatInkDraftPreviewSummary(raw: string): string {
+  const doc = decodeKernelInkDraftString(raw);
+  if (!doc) return '（空白画布）';
+  const visibleCount = doc.strokes.filter((s) => !s.deleted && s.points.length > 0).length;
+  return visibleCount > 0 ? `共 ${visibleCount} 笔手写演算` : '（已清空画布）';
+}
+
 function formatFeedbackAssetMarkdown(raw: unknown): string {
   const unwrapped = typeof raw === 'boolean' ? String(raw) : unwrapLegacyAnswerValue(raw);
   const norm = unwrapped.trim().toLowerCase();
   if (norm === 'true') return '正确';
   if (norm === 'false') return '错误';
-  return unwrapped;
+  return formatDraftPreviewText(unwrapped);
 }
 
 function extractScalarDraftsFromView(view: ProjectedView): Record<string, string> {
@@ -236,6 +371,37 @@ function extractScalarDraftsFromView(view: ProjectedView): Record<string, string
   return seeded;
 }
 
+function extractInkArtifactRefsFromView(view: ProjectedView): Record<string, ArtifactRef> {
+  const refs: Record<string, ArtifactRef> = {};
+  if (!view.nodes) return refs;
+  for (const [nodeId, nodeView] of Object.entries(view.nodes)) {
+    const deliveries = nodeView.attempts?.at(-1)?.deliveries ?? [];
+    for (let i = deliveries.length - 1; i >= 0; i--) {
+      const d = deliveries[i];
+      if (!d) continue;
+      for (const entry of d.entries) {
+        const key = `${nodeId}:${entry.slotId}`;
+        if (key in refs) continue;
+        const payload =
+          entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
+        if (payload?.kind === 'artifact_ref' && payload.ref.driverId === 'ownclass.ink') {
+          refs[key] = payload.ref;
+        }
+      }
+    }
+  }
+  return refs;
+}
+
+function buildFrozenSpecSignature(spec: PublicRunSpec): string {
+  return `${spec.specId}@${spec.version}:${spec.nodes
+    .map(
+      (n) =>
+        `${n.nodeId}[${n.slots.map((s) => `${s.slotId}=${resolveFrozenSlotItemKey(spec, s)}`).join(',')}]`
+    )
+    .join(';')}`;
+}
+
 export function KernelAttemptWorkspace({
   runId,
   namespaceId,
@@ -244,6 +410,9 @@ export function KernelAttemptWorkspace({
   spec,
   publicItems,
   client,
+  offlineDraftStore,
+  isOnline,
+  draftSyncDebounceMs,
   toolPlacement,
   readOnly = false,
   initialView,
@@ -262,8 +431,29 @@ export function KernelAttemptWorkspace({
   const pendingOpIds = useRef<Map<string, OperationId>>(new Map());
   const projectionGateRef = useRef<HostProjectionGate>(new HostProjectionGate());
   const frozenQueueRef = useRef<HostFrozenSubmissionQueue>(new HostFrozenSubmissionQueue());
+  const frozenHydrationPromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const leaseEpochRef = useRef<LeaseEpoch>(LeaseEpochSchema.parse(0));
+  const draftPortRef = useRef<HostAnswerDraftPort | null>(null);
 
-  const contextIdentity = `${namespaceId ?? 'default'}|${principalId ?? 'current_actor'}|${authContextEpoch ?? 1}|${runId}`;
+  const resolvedNamespace = (namespaceId ?? ('default' as NamespaceId)) as NamespaceId;
+  const resolvedPrincipal = (principalId ?? ('current_actor' as PrincipalId)) as PrincipalId;
+  const frozenSpecSignature = useMemo(() => buildFrozenSpecSignature(spec), [spec]);
+  const contextIdentity = `${resolvedNamespace}|${resolvedPrincipal}|${authContextEpoch ?? 1}|${runId}|${frozenSpecSignature}`;
+
+  const [draftSnapshot, setDraftSnapshot] = useState<HostAnswerDraftSnapshot>(() => ({
+    hydration: readOnly ? 'ready' : 'loading',
+    entries: {},
+    storageAlert: null,
+  }));
+
+  const deliveryFallbacks = useMemo(
+    () => (view ? extractScalarDraftsFromView(view) : {}),
+    [view]
+  );
+  const submittedInkRefs = useMemo(
+    () => (view ? extractInkArtifactRefsFromView(view) : {}),
+    [view]
+  );
 
   const acceptServerProjection = (nextView: ProjectedView): boolean => {
     const decision = projectionGateRef.current.acceptServerProjection({
@@ -277,14 +467,12 @@ export function KernelAttemptWorkspace({
     });
     if (!decision.accepted) return false;
     setView(nextView);
+    draftPortRef.current?.applyServerDeliveryFallbacks(extractScalarDraftsFromView(nextView));
     return true;
   };
   const activeRunIdRef = useRef<RunId>(runId);
   const prevContextIdentityRef = useRef<string | null>(null);
 
-  const [scalarDrafts, setScalarDrafts] = useState<Record<string, string>>(() =>
-    initialView?.runId === runId ? extractScalarDraftsFromView(initialView) : {}
-  );
   const [inkDrafts, setInkDrafts] = useState<Record<string, KernelInkDoc>>({});
   const [activeNodeId, setActiveNodeId] = useState<NodeId | undefined>(
     () => spec.nodes[0]?.nodeId
@@ -312,6 +500,87 @@ export function KernelAttemptWorkspace({
     [registeredToolIds, toolMode, toolPlacement]
   );
 
+  const resolvedOfflineStore = useMemo(
+    () => offlineDraftStore ?? getSharedOfflineDraftStore(),
+    [offlineDraftStore]
+  );
+
+  const frozenPersistenceCtx = useMemo<FrozenSubmissionPersistenceContext>(
+    () => ({
+      store: resolvedOfflineStore,
+      namespaceId: resolvedNamespace,
+      principalId: resolvedPrincipal,
+      runId,
+    }),
+    [resolvedNamespace, resolvedOfflineStore, resolvedPrincipal, runId]
+  );
+
+  // Per-node Question Freehand Ink + Text Note controllers (PR #211)
+  const annotationControllers = useMemo(() => {
+    const map = new Map<string, NodeAnnotationController>();
+    for (const node of spec.nodes) {
+      map.set(
+        node.nodeId,
+        new NodeAnnotationController({
+          namespaceId: resolvedNamespace,
+          principalId: resolvedPrincipal,
+          runId,
+          nodeId: node.nodeId,
+          client,
+          offlineStore: resolvedOfflineStore,
+          ...(isOnline !== undefined ? { isOnline } : {}),
+        })
+      );
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contextIdentity, client, resolvedOfflineStore]);
+
+  useEffect(() => {
+    for (const ctrl of annotationControllers.values()) {
+      void ctrl.hydrate();
+    }
+    return () => {
+      for (const ctrl of annotationControllers.values()) {
+        ctrl.dispose();
+      }
+    };
+  }, [annotationControllers]);
+
+  // Per-run Question Scratchpad & Submission Seal Manager (PR #215)
+  const scratchpadManager = useMemo(
+    () =>
+      new HostScratchpadManager({
+        namespaceId: resolvedNamespace,
+        principalId: resolvedPrincipal,
+        runId,
+        nodeIds: spec.nodes.map((n) => n.nodeId),
+        client,
+        offlineStore: resolvedOfflineStore,
+        ...(isOnline !== undefined ? { isOnline } : {}),
+        ...(draftSyncDebounceMs !== undefined ? { syncDebounceMs: draftSyncDebounceMs } : {}),
+        readOnly,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [contextIdentity, client, readOnly, resolvedOfflineStore]
+  );
+
+  useEffect(() => {
+    void scratchpadManager.hydrate();
+    const onOnline = () => {
+      void scratchpadManager.flushAllDirtyToServer();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnline);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline);
+      }
+      scratchpadManager.dispose();
+    };
+  }, [scratchpadManager]);
+
   useEffect(() => {
     if (prevContextIdentityRef.current === contextIdentity) return;
     prevContextIdentityRef.current = contextIdentity;
@@ -331,12 +600,95 @@ export function KernelAttemptWorkspace({
 
     if (initialView?.runId === runId) {
       acceptServerProjection(initialView);
-      setScalarDrafts(extractScalarDraftsFromView(initialView));
     } else {
       setView(null);
-      setScalarDrafts({});
     }
   }, [contextIdentity, initialView, runId, spec.nodes, toolController]);
+
+  useEffect(() => {
+    draftPortRef.current?.dispose();
+    draftPortRef.current = null;
+    const nextEpoch = nextLeaseEpoch(leaseEpochRef.current);
+    leaseEpochRef.current = nextEpoch;
+
+    if (readOnly) {
+      frozenHydrationPromiseRef.current = Promise.resolve();
+      setDraftSnapshot({
+        hydration: 'ready',
+        entries: {},
+        storageAlert: null,
+      });
+      return;
+    }
+
+    const seededFallbacks =
+      initialView?.runId === runId ? extractScalarDraftsFromView(initialView) : {};
+    const port = new HostAnswerDraftPort({
+      namespaceId: resolvedNamespace,
+      principalId: resolvedPrincipal,
+      runId,
+      leaseEpoch: nextEpoch,
+      spec,
+      client,
+      offlineStore: resolvedOfflineStore,
+      onStateChange: (snap) => setDraftSnapshot(snap),
+      ...(isOnline !== undefined ? { isOnline } : {}),
+      ...(draftSyncDebounceMs !== undefined ? { syncDebounceMs: draftSyncDebounceMs } : {}),
+    });
+    draftPortRef.current = port;
+    setDraftSnapshot(port.getSnapshot());
+
+    frozenHydrationPromiseRef.current = frozenQueueRef.current.hydrateFromStore({
+      store: resolvedOfflineStore,
+      namespaceId: resolvedNamespace,
+      principalId: resolvedPrincipal,
+      runId,
+    });
+    void port.hydrate(seededFallbacks);
+
+    const onWindowOnline = () => {
+      void port.flushAllDirtyToServer();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onWindowOnline);
+    }
+
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onWindowOnline);
+      }
+      port.dispose();
+      if (draftPortRef.current === port) {
+        draftPortRef.current = null;
+      }
+    };
+  }, [
+    client,
+    contextIdentity,
+    draftSyncDebounceMs,
+    initialView,
+    isOnline,
+    readOnly,
+    resolvedNamespace,
+    resolvedOfflineStore,
+    resolvedPrincipal,
+    runId,
+    spec,
+  ]);
+
+  const protectUnload = !readOnly && shouldProtectBeforeUnload(draftSnapshot.entries);
+
+  useEffect(() => {
+    if (!protectUnload || typeof window === 'undefined') return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [protectUnload]);
 
   useEffect(() => {
     if (initialView?.runId === runId) return;
@@ -346,10 +698,7 @@ export function KernelAttemptWorkspace({
         const res = await client.getView(runId, ac.signal);
         if (ac.signal.aborted || activeRunIdRef.current !== runId) return;
         if (res.ok) {
-          if (acceptServerProjection(res.value)) {
-            const hydrated = extractScalarDraftsFromView(res.value);
-            setScalarDrafts((prev) => ({ ...hydrated, ...prev }));
-          }
+          acceptServerProjection(res.value);
         } else {
           setErrorMsg(res.error.message);
         }
@@ -360,6 +709,28 @@ export function KernelAttemptWorkspace({
     })();
     return () => ac.abort();
   }, [client, initialView, runId]);
+
+  const getSlotScalarValue = (nodeId: NodeId, slotId: SlotId): string => {
+    const key = `${nodeId}:${slotId}`;
+    if (!readOnly && key in draftSnapshot.entries) {
+      return draftSnapshot.entries[key]!.value;
+    }
+    return deliveryFallbacks[key] ?? '';
+  };
+
+  const getSlotInkDoc = (nodeId: NodeId, slotId: SlotId): KernelInkDoc | undefined => {
+    const inkUiKey = makeInkDraftUiKey(nodeId, slotId);
+    if (!readOnly && inkUiKey in draftSnapshot.entries) {
+      return decodeKernelInkDraftString(draftSnapshot.entries[inkUiKey]!.value);
+    }
+    return inkDrafts[`${nodeId}:${slotId}`];
+  };
+
+  const handleInkChange = (nodeId: NodeId, slotId: SlotId, doc: KernelInkDoc) => {
+    const localKey = `${nodeId}:${slotId}`;
+    setInkDrafts((prev) => ({ ...prev, [localKey]: doc }));
+    draftPortRef.current?.editInkSlot(nodeId, slotId, encodeKernelInkDraftString(doc));
+  };
 
   const handleToolModeChange = (nextMode: ToolPresetMode) => {
     setToolMode(nextMode);
@@ -385,18 +756,30 @@ export function KernelAttemptWorkspace({
     setPendingKeys((prev) => new Set(prev).add(lockKey));
     setErrorMsg(null);
     try {
+      await frozenHydrationPromiseRef.current;
+      if (activeRunIdRef.current !== capturedRunId) return;
+
       const existingPlan = frozenQueueRef.current.getPlan(lockKey);
       if (existingPlan.mode === 'replay_existing_frozen') {
+        await scratchpadManager.flushAndSealNodeForSubmission(nodeId);
         const replayRes = await client.executeCommand(capturedRunId, existingPlan.record.command);
         if (activeRunIdRef.current !== capturedRunId) return;
         if (replayRes.ok) {
-          frozenQueueRef.current.clearCommitted(lockKey, existingPlan.record.operationId);
+          frozenQueueRef.current.clearCommitted(
+            lockKey,
+            existingPlan.record.operationId,
+            frozenPersistenceCtx
+          );
           pendingOpIds.current.delete(lockKey);
           acceptServerProjection(replayRes.value.view);
           onCommandComplete?.();
         } else {
           if (!replayRes.error.retryable) {
-            frozenQueueRef.current.clearCommitted(lockKey, existingPlan.record.operationId);
+            frozenQueueRef.current.clearCommitted(
+              lockKey,
+              existingPlan.record.operationId,
+              frozenPersistenceCtx
+            );
             pendingOpIds.current.delete(lockKey);
           }
           setErrorMsg(replayRes.error.message);
@@ -407,8 +790,7 @@ export function KernelAttemptWorkspace({
       let primaryFrozenRef: ArtifactRef | undefined;
       const entries: SlotDeliveryEntry[] = [];
       for (const slot of nodeSpec.slots) {
-        const draftKey = `${nodeId}:${slot.slotId}`;
-        const inkDoc = inkDrafts[draftKey];
+        const inkDoc = getSlotInkDoc(nodeId, slot.slotId);
         const acceptsInk =
           slot.artifactDriverId === 'ownclass.ink' && slot.acceptKinds.includes('artifact_ref');
 
@@ -432,7 +814,7 @@ export function KernelAttemptWorkspace({
         }
 
         if (slot.acceptKinds.includes('scalar')) {
-          const val = scalarDrafts[draftKey] ?? '';
+          const val = getSlotScalarValue(nodeId, slot.slotId);
           entries.push({ slotId: slot.slotId, payload: { kind: 'scalar', value: val } });
         }
       }
@@ -441,6 +823,9 @@ export function KernelAttemptWorkspace({
         setErrorMsg('请先填写答案或完成手写作答后再提交。');
         return;
       }
+
+      await scratchpadManager.flushAndSealNodeForSubmission(nodeId);
+      if (activeRunIdRef.current !== capturedRunId) return;
 
       let opId = pendingOpIds.current.get(lockKey);
       if (!opId) {
@@ -463,24 +848,25 @@ export function KernelAttemptWorkspace({
               } as const),
         entries,
       };
-      frozenQueueRef.current.stageFrozenSubmission({
+      await frozenQueueRef.current.stageFrozenSubmissionDurable({
         scopeKey: lockKey,
         operationId: opId,
         ...(primaryFrozenRef ? { frozenArtifactRef: primaryFrozenRef } : {}),
         command: submitCmd,
         nowMs: Date.now(),
+        persistence: frozenPersistenceCtx,
       });
       const res = await client.executeCommand(capturedRunId, submitCmd);
 
       if (activeRunIdRef.current !== capturedRunId) return;
       if (res.ok) {
-        frozenQueueRef.current.clearCommitted(lockKey, opId);
+        frozenQueueRef.current.clearCommitted(lockKey, opId, frozenPersistenceCtx);
         pendingOpIds.current.delete(lockKey);
         acceptServerProjection(res.value.view);
         onCommandComplete?.();
       } else {
         if (!res.error.retryable) {
-          frozenQueueRef.current.clearCommitted(lockKey, opId);
+          frozenQueueRef.current.clearCommitted(lockKey, opId, frozenPersistenceCtx);
           pendingOpIds.current.delete(lockKey);
         }
         setErrorMsg(res.error.message);
@@ -567,8 +953,10 @@ export function KernelAttemptWorkspace({
   const focusedInkSlotId =
     focusedSpec?.slots.find((s) => s.artifactDriverId === 'ownclass.ink')?.slotId ??
     focusedSpec?.slots[0]?.slotId;
-  const focusedInkKey =
-    focusedSpec && focusedInkSlotId ? `${focusedSpec.nodeId}:${focusedInkSlotId}` : undefined;
+  const focusedInkDoc =
+    focusedSpec && focusedInkSlotId
+      ? getSlotInkDoc(focusedSpec.nodeId, focusedInkSlotId)
+      : undefined;
 
   const pageHeaderContext = {
     scopeKey: focusedSpec?.nodeId ?? 'page',
@@ -587,14 +975,18 @@ export function KernelAttemptWorkspace({
     runId,
     client,
     workspaceReadOnly: readOnly,
-    ...(focusedSpec ? { nodeId: focusedSpec.nodeId } : {}),
-    ...(focusedInkKey && inkDrafts[focusedInkKey]
-      ? { initialInkDoc: inkDrafts[focusedInkKey] }
+    scratchpadManager,
+    ...(focusedSpec
+      ? {
+          nodeId: focusedSpec.nodeId,
+          annotationController: annotationControllers.get(focusedSpec.nodeId),
+        }
       : {}),
-    ...(focusedInkKey
+    ...(focusedInkDoc ? { initialInkDoc: focusedInkDoc } : {}),
+    ...(focusedSpec && focusedInkSlotId
       ? {
           onInkChange: (doc: KernelInkDoc) =>
-            setInkDrafts((prev) => ({ ...prev, [focusedInkKey]: doc })),
+            handleInkChange(focusedSpec.nodeId, focusedInkSlotId, doc),
         }
       : {}),
   };
@@ -604,8 +996,11 @@ export function KernelAttemptWorkspace({
     const outcome = nv?.feedback?.verdictFields?.outcome;
     const hasSub = (nv?.attempts?.at(-1)?.deliveries?.length ?? 0) > 0;
     const hasLocalDraft = nodeSpec.slots.some((slot) => {
-      const k = `${nodeSpec.nodeId}:${slot.slotId}`;
-      return Boolean(scalarDrafts[k]?.trim()) || Boolean(inkDrafts[k]);
+      const inkDoc = getSlotInkDoc(nodeSpec.nodeId, slot.slotId);
+      const hasVisibleInk = Boolean(
+        inkDoc?.strokes.some((s) => !s.deleted && s.points.length > 0)
+      );
+      return Boolean(getSlotScalarValue(nodeSpec.nodeId, slot.slotId).trim()) || hasVisibleInk;
     });
     const isFocused = focusedSpec?.nodeId === nodeSpec.nodeId;
 
@@ -635,11 +1030,12 @@ export function KernelAttemptWorkspace({
     };
   });
 
-  const saveIndicator = readOnly
-    ? ({ tone: 'readonly', label: '已交卷 · 只读' } as const)
-    : pendingKeys.size > 0
-      ? ({ tone: 'saving', label: '正在保存…' } as const)
-      : ({ tone: 'saved', label: '实时保存' } as const);
+  const saveIndicator = deriveAnswerDraftSaveIndicator({
+    readOnly,
+    hasFormalSubmitInFlight: pendingKeys.size > 0,
+    hydration: draftSnapshot.hydration,
+    entries: draftSnapshot.entries,
+  });
 
   return (
     <div className="space-y-6">
@@ -710,7 +1106,6 @@ export function KernelAttemptWorkspace({
         className="-mx-3 sm:-mx-6"
       />
 
-      {/* Main Focus Cabin Canvas (Zero transform / filter / backdrop-filter / contain) */}
       <main ref={mainColumnRef} className="space-y-6">
         {quotedExcerpt ? (
           <div
@@ -733,6 +1128,16 @@ export function KernelAttemptWorkspace({
             >
               收起摘录
             </button>
+          </div>
+        ) : null}
+
+        {draftSnapshot.storageAlert ? (
+          <div
+            role="alert"
+            data-testid="draft-storage-alert"
+            className="mx-auto max-w-[880px] rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-4 py-3 text-xs font-medium text-[var(--status-warning-fg)]"
+          >
+            {draftSnapshot.storageAlert}
           </div>
         ) : null}
 
@@ -783,7 +1188,12 @@ export function KernelAttemptWorkspace({
             const meta = parseQuestionSlotMeta(primaryItem);
             const inkSlot =
               nodeSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? primarySlot;
-            const inkDraftKey = `${nodeSpec.nodeId}:${inkSlot.slotId}`;
+            const inkUiKey = makeInkDraftUiKey(nodeSpec.nodeId, inkSlot.slotId);
+            const inkConflict =
+              !readOnly && inkSlot.artifactDriverId === 'ownclass.ink'
+                ? draftSnapshot.entries[inkUiKey]?.conflict ?? null
+                : null;
+            const submittedInkRef = submittedInkRefs[`${nodeSpec.nodeId}:${inkSlot.slotId}`];
             const slotDriverIds = nodeSpec.slots
               .map((s) => s.artifactDriverId)
               .filter((d): d is string => typeof d === 'string');
@@ -795,6 +1205,7 @@ export function KernelAttemptWorkspace({
             const outcomeBadge = formatOutcomeBadge(nodeView.feedback?.verdictFields?.outcome);
             const typeLabel =
               KERNEL_QUESTION_TYPE_LABELS[meta.questionType] ?? meta.questionType ?? '题目';
+            const annController = annotationControllers.get(nodeSpec.nodeId);
 
             const toolCtx = {
               scopeKey: nodeSpec.nodeId,
@@ -808,9 +1219,11 @@ export function KernelAttemptWorkspace({
               client,
               workspaceReadOnly: readOnly,
               nodeId: nodeSpec.nodeId,
-              initialInkDoc: inkDrafts[inkDraftKey],
+              annotationController: annController,
+              scratchpadManager,
+              initialInkDoc: getSlotInkDoc(nodeSpec.nodeId, inkSlot.slotId),
               companionDraft: companionDrafts[nodeSpec.nodeId],
-              onInkChange: (doc) => setInkDrafts((prev) => ({ ...prev, [inkDraftKey]: doc })),
+              onInkChange: (doc) => handleInkChange(nodeSpec.nodeId, inkSlot.slotId, doc),
             };
 
             const hasOptionCards =
@@ -830,6 +1243,9 @@ export function KernelAttemptWorkspace({
                   }
                 : primaryItem;
 
+            const hostItemId = (stemItem?.itemId ?? (nodeSpec.nodeId as unknown as ItemId)) as ItemId;
+            const hostItemVersion = (stemItem?.version ?? ('1.0.0' as unknown as ItemVersion)) as ItemVersion;
+
             const cardElement = (
               <div
                 className={`min-w-0 flex-1 space-y-5 rounded-xl border bg-card p-5 text-card-foreground shadow-[var(--card-shadow)] transition-colors sm:p-6 ${
@@ -840,7 +1256,6 @@ export function KernelAttemptWorkspace({
                     : 'border-[var(--border-hairline)]'
                 }`}
               >
-                {/* Question Card Header */}
                 <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-hairline)] pb-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="inline-flex items-center rounded-md bg-[var(--surface-subtle)] px-2.5 py-1 text-xs font-semibold text-foreground tabular-nums">
@@ -878,21 +1293,172 @@ export function KernelAttemptWorkspace({
                   />
                 </div>
 
-                {/* Primary Question Stem */}
-                {stemItem ? (
-                  <BlockHost
-                    itemId={stemItem.itemId}
-                    itemVersion={stemItem.version}
-                    className="relative text-[15px] leading-[1.7] text-foreground"
-                  >
-                    {SHARED_BLOCK_REGISTRY.render({
-                      item: stemItem,
-                      mode: readOnly ? 'readonly' : 'interactive',
-                    })}
-                  </BlockHost>
-                ) : null}
+                <BlockHost
+                  itemId={hostItemId}
+                  itemVersion={hostItemVersion}
+                  className="relative space-y-4 text-[15px] leading-[1.7] text-foreground"
+                  {...(annController
+                    ? {
+                        renderOverlay: (surface: BlockHostSurface) => (
+                          <ConnectedQuestionInkOverlay
+                            nodeId={nodeSpec.nodeId}
+                            controller={annController}
+                            toolController={toolController}
+                            canWrite={canWrite}
+                            surface={surface}
+                          />
+                        ),
+                      }
+                    : {})}
+                >
+                  {stemItem
+                    ? SHARED_BLOCK_REGISTRY.render({
+                        item: stemItem,
+                        mode: readOnly ? 'readonly' : 'interactive',
+                      })
+                    : null}
 
-                {/* Block Overlay Tool Surface (Annotation Panel) */}
+                  <div className="space-y-4 pt-1">
+                    {inkConflict ? (
+                      <div
+                        role="alert"
+                        data-testid={`ink-draft-conflict-${nodeSpec.nodeId}-${inkSlot.slotId}`}
+                        className="space-y-2.5 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3.5 text-xs leading-relaxed text-foreground"
+                      >
+                        <div className="font-semibold text-[var(--status-warning-fg)]">
+                          检测到其他设备已更新本题手写草稿（云端版本 v{inkConflict.remoteRevision}），双方笔迹均已完整保留：
+                        </div>
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-2.5">
+                            <div className="text-[11px] font-semibold text-muted-foreground">
+                              本机未同步手写草稿
+                            </div>
+                            <div className="break-words text-xs font-medium text-foreground">
+                              {formatInkDraftPreviewSummary(inkConflict.localValue)}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                draftPortRef.current?.resolveConflictKeepLocal(
+                                  nodeSpec.nodeId,
+                                  toInkDraftSlotId(inkSlot.slotId)
+                                )
+                              }
+                              className="mt-1 min-h-8 rounded-md bg-primary px-2.5 py-1 text-[11px] font-semibold text-primary-foreground hover:bg-primary/90"
+                            >
+                              保留本机手写并同步
+                            </button>
+                          </div>
+                          <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-2.5">
+                            <div className="text-[11px] font-semibold text-muted-foreground">
+                              云端其他设备版本（v{inkConflict.remoteRevision}）
+                            </div>
+                            <div className="break-words text-xs font-medium text-foreground">
+                              {formatInkDraftPreviewSummary(inkConflict.remoteValue)}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                draftPortRef.current?.resolveConflictAcceptRemote(
+                                  nodeSpec.nodeId,
+                                  toInkDraftSlotId(inkSlot.slotId)
+                                )
+                              }
+                              className="mt-1 min-h-8 rounded-md border border-[var(--border-control)] bg-card px-2.5 py-1 text-[11px] font-semibold text-foreground hover:bg-[var(--surface-hover)]"
+                            >
+                              采用云端手写版本
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {nodeSpec.slots
+                      .filter((s) => s.acceptKinds.includes('scalar'))
+                      .map((slot) => {
+                        const draftKey = `${nodeSpec.nodeId}:${slot.slotId}`;
+                        const slotEntry = draftSnapshot.entries[draftKey];
+                        const conflict = !readOnly ? slotEntry?.conflict ?? null : null;
+                        const slotItem = slot.itemRef
+                          ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
+                          : primaryItem;
+                        const slotMeta = parseQuestionSlotMeta(slotItem);
+                        return (
+                          <div key={slot.slotId} className="space-y-3" data-anchor-id={`slot-${slot.slotId}`}>
+                            {conflict ? (
+                              <div
+                                role="alert"
+                                data-testid={`draft-conflict-${nodeSpec.nodeId}-${slot.slotId}`}
+                                className="space-y-2.5 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3.5 text-xs leading-relaxed text-foreground"
+                              >
+                                <div className="font-semibold text-[var(--status-warning-fg)]">
+                                  检测到其他设备已更新本题草稿（云端版本 v{conflict.remoteRevision}），双方版本均已完整保留：
+                                </div>
+                                <div className="grid gap-2 sm:grid-cols-2">
+                                  <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-2.5">
+                                    <div className="text-[11px] font-semibold text-muted-foreground">
+                                      本机未同步草稿
+                                    </div>
+                                    <div className="break-words text-xs font-medium text-foreground">
+                                      {formatDraftPreviewText(conflict.localValue)}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        draftPortRef.current?.resolveConflictKeepLocal(
+                                          nodeSpec.nodeId,
+                                          slot.slotId
+                                        )
+                                      }
+                                      className="mt-1 min-h-8 rounded-md bg-primary px-2.5 py-1 text-[11px] font-semibold text-primary-foreground hover:bg-primary/90"
+                                    >
+                                      保留本机草稿并同步
+                                    </button>
+                                  </div>
+                                  <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-2.5">
+                                    <div className="text-[11px] font-semibold text-muted-foreground">
+                                      云端其他设备版本（v{conflict.remoteRevision}）
+                                    </div>
+                                    <div className="break-words text-xs font-medium text-foreground">
+                                      {formatDraftPreviewText(conflict.remoteValue)}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        draftPortRef.current?.resolveConflictAcceptRemote(
+                                          nodeSpec.nodeId,
+                                          slot.slotId
+                                        )
+                                      }
+                                      className="mt-1 min-h-8 rounded-md border border-[var(--border-control)] bg-card px-2.5 py-1 text-[11px] font-semibold text-foreground hover:bg-[var(--surface-hover)]"
+                                    >
+                                      采用云端版本
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            ) : null}
+
+                            {SHARED_SLOT_INPUT_REGISTRY.render({
+                              nodeId: nodeSpec.nodeId,
+                              slot,
+                              item: slotItem,
+                              meta: slotMeta,
+                              value: getSlotScalarValue(nodeSpec.nodeId, slot.slotId),
+                              disabled: !canWrite,
+                              onChange: (nextVal) =>
+                                draftPortRef.current?.editSlot(
+                                  nodeSpec.nodeId,
+                                  slot.slotId,
+                                  nextVal
+                                ),
+                            })}
+                          </div>
+                        );
+                      })}
+                  </div>
+                </BlockHost>
+
                 <ToolSurfaceHost<KernelToolExtra>
                   mount="block-overlay"
                   registry={SHARED_TOOL_REGISTRY}
@@ -902,33 +1468,7 @@ export function KernelAttemptWorkspace({
                   extra={toolExtra}
                 />
 
-                {/* Pluggable Slot Inputs */}
-                <div className="space-y-4 pt-1">
-                  {nodeSpec.slots
-                    .filter((s) => s.acceptKinds.includes('scalar'))
-                    .map((slot) => {
-                      const draftKey = `${nodeSpec.nodeId}:${slot.slotId}`;
-                      const slotItem = slot.itemRef
-                        ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
-                        : primaryItem;
-                      const slotMeta = parseQuestionSlotMeta(slotItem);
-                      return (
-                        <div key={slot.slotId}>
-                          {SHARED_SLOT_INPUT_REGISTRY.render({
-                            nodeId: nodeSpec.nodeId,
-                            slot,
-                            item: slotItem,
-                            meta: slotMeta,
-                            value: scalarDrafts[draftKey] ?? '',
-                            disabled: !canWrite,
-                            onChange: (nextVal) =>
-                              setScalarDrafts((prev) => ({ ...prev, [draftKey]: nextVal })),
-                          })}
-                        </div>
-                      );
-                    })}
-
-                  {/* Inline Tool Surface (InkPad Canvas) */}
+                <div className="space-y-4">
                   <ToolSurfaceHost<KernelToolExtra>
                     mount="slot-inline"
                     registry={SHARED_TOOL_REGISTRY}
@@ -937,9 +1477,25 @@ export function KernelAttemptWorkspace({
                     context={toolCtx}
                     extra={toolExtra}
                   />
+
+                  {submittedInkRef && (readOnly || !canWrite) ? (
+                    <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/45 p-3">
+                      <KernelInkViewer
+                        runId={runId}
+                        artifactRef={submittedInkRef}
+                        client={client}
+                      />
+                    </div>
+                  ) : null}
+
+                  {readOnly || !canWrite ? (
+                    <ConnectedSealedScratchpadSlot
+                      nodeId={nodeSpec.nodeId}
+                      manager={scratchpadManager}
+                    />
+                  ) : null}
                 </div>
 
-                {/* Kernel-Projected Feedback & Reference Comparison */}
                 {nodeView.feedback ? (
                   <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/65 p-4 text-xs leading-relaxed">
                     {outcomeBadge ? (
@@ -959,10 +1515,12 @@ export function KernelAttemptWorkspace({
                         k === 'answer' || k === 'answers' || k === 'correctAnswer' || k === 'referenceAnswer'
                       );
                       const otherEntries = entries.filter(([k]) => k !== refEntry?.[0]);
-                      const studentRaw = scalarDrafts[`${nodeSpec.nodeId}:${primarySlot.slotId}`] ?? '';
+                      const studentRaw = getSlotScalarValue(nodeSpec.nodeId, primarySlot.slotId);
                       const studentDisplay = studentRaw.trim()
                         ? formatFeedbackAssetMarkdown(studentRaw)
-                        : '未作答';
+                        : submittedInkRef
+                          ? '已提交手写演算原稿'
+                          : '未作答';
                       return (
                         <>
                           {refEntry ? (
@@ -1004,7 +1562,6 @@ export function KernelAttemptWorkspace({
                   </div>
                 ) : null}
 
-                {/* Question Action Bar */}
                 {!readOnly ? (
                   <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3.5">
                     <span className="text-xs text-muted-foreground">
