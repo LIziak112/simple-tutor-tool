@@ -13,8 +13,8 @@
  * - Wraps legacy `lectures`/`lessons` with canonical v3 YAML frontmatter, preserves lesson-unit links,
  *   creates hidden course lesson-unit support rows, and records `host_content_lesson_supersessions`.
  * - Compiles assignments via canonical `assignmentPreset(false/true)` with `host_assignment_question_origins`,
- *   course/lesson runs via `course_<sha256>`, and wrong-book runs from `question_snapshot_json.sourceMd`.
- * - Replays historical student answers via `submitAndAutoGrade` + manual verdicts so scores & wrong-book match.
+ *   with immutable per-paper specs for historical runs.
+ * - Separates preserved drafts, authenticated delivery replay, and explicitly recorded historical verdicts.
  * - Copies both `blobs/` and `shared/` verbatim with SHA-256 verification, migrates `memo_shares` & `app_settings`,
  *   and writes `<target>/migration-reconciliation.json`.
  */
@@ -26,7 +26,8 @@ import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { lintDocument } from '@tutor/md-dsl';
 import { ATTEMPT_TIME_UP_GRACE_SEC, courseOrderSchema, questionPublicSchema, studentAnswerSchema } from '@tutor/contract';
-import { toKernelSafeId } from '@ownclass/plugins';
+import { HistoricalQuestionError, publishHistoricalPaper } from './migrate-v2-history.mjs';
+import { recoverAnswerDraft } from '../apps/server/dist/host-answer-drafts.js';
 import { createOwnClassV3Server } from '../apps/server/dist/v3-app.js';
 import { assignmentPreset } from '../apps/server/dist/assignment-service.js';
 import { runIdToUuid } from '../apps/server/dist/contract-dto-builders.js';
@@ -334,10 +335,11 @@ async function main() {
   const lectureByTeacherAndId = new Map(); // `${teacherId}\0${lectureId}` -> lecture row + normalizedMarkdown
   const unitMeta = new Map(); // `${teacherId}\0${v2UnitId}` -> { v3UnitId, namespaceId, teacherId, specId, specVersion, title, topic, questionCount, markdown, deletedAt, lectureId }
   const unitsByLecture = new Map(); // `${teacherId}\0${lectureId}` -> array of unitMeta entries
-  const assignmentMeta = new Map(); // assignmentId -> { namespaceId, teacherId, v3UnitId, blindSpecId, instantSpecId, blindNodeByQid, instantNodeByQid }
+  const assignmentMeta = new Map();
   const publishedCourseSpecs = new Set();
   const attemptToRun = new Map(); // v2 attempt_id -> v3 run_id
   const warnings = [];
+  const needsReview = [];
   let lessonSupportCourseItemsAdded = 0;
 
   try {
@@ -797,8 +799,6 @@ async function main() {
       const specVersion = '1.0.0';
       let blindSpecId = `assignment_${a.id}_blind_1_0_0`;
       let instantSpecId = `assignment_${a.id}_instant_1_0_0`;
-      const blindNodeByQid = new Map();
-      const instantNodeByQid = new Map();
 
       if (resolvedUnits.length > 0) {
         const blindPub = await publishAssignmentCompositeSpec(server, teacherActor, a.id, resolvedUnits, false, specVersion);
@@ -809,9 +809,7 @@ async function main() {
         insertAssignSpec.run(ns, blindSpecId, a.id);
         insertAssignSpec.run(ns, instantSpecId, a.id);
         for (const pubRes of [blindPub, instantPub]) {
-          const mapTarget = pubRes === blindPub ? blindNodeByQid : instantNodeByQid;
           for (const o of pubRes.origins) {
-            mapTarget.set(o.questionId, o.nodeId);
             insertAssignOrigin.run(
               ns,
               pubRes.specId,
@@ -870,12 +868,11 @@ async function main() {
         blindSpecId,
         instantSpecId,
         specVersion,
-        blindNodeByQid,
-        instantNodeByQid,
+        answerRelease,
       });
     }
 
-    // 9. Historical Attempts & Responses -> Real Kernel Runs with Auto + Manual Verdicts
+    // 9. Restore historical papers through the same Kernel facts and draft storage used on readback.
     const v2Attempts = v2.prepare('SELECT * FROM attempts ORDER BY started_at ASC, id ASC').all();
     const getAttemptResponses = v2.prepare('SELECT * FROM responses WHERE attempt_id = ? ORDER BY rowid ASC');
     const insertLearningAttempt = v3db.prepare(
@@ -894,7 +891,6 @@ async function main() {
 
     const usedAssignAttemptNos = new Map();
     let migratedRuns = 0;
-    let wrongSpecSeq = 0;
     let migratedAnsweredResponses = 0;
     let migratedManualVerdicts = 0;
 
@@ -916,161 +912,67 @@ async function main() {
         hostMeta: { role: 'teacher' },
       };
 
-      let specId = '';
-      let specVersion = '1.0.0';
-      let v3SourceType = 'course';
-      let resolvedCourseId = att.course_id ?? null;
-      let resolvedUnitId = null;
-      let precomputedNodeByQid = null;
-
-      if (att.source_type === 'assignment' && att.assignment_id && assignmentMeta.has(att.assignment_id)) {
-        v3SourceType = 'assignment';
-        const am = assignmentMeta.get(att.assignment_id);
-        specId = feedbackMode === 'per_question' ? am.instantSpecId : am.blindSpecId;
-        specVersion = am.specVersion;
-        resolvedUnitId = am.v3UnitId;
-        precomputedNodeByQid = feedbackMode === 'per_question' ? am.instantNodeByQid : am.blindNodeByQid;
-      } else if (att.source_type === 'wrong') {
-        v3SourceType = 'wrong';
-        wrongSpecSeq += 1;
-        specId = `v2_wrong_${att.id.replace(/[^A-Za-z0-9_]/g, '_')}`;
-        specVersion = `1.0.${wrongSpecSeq}`;
-        const qBlocks = responses.map((r, idx) => {
-          const snap = safeJsonParse(r.question_snapshot_json, null);
-          if (snap && typeof snap.sourceMd === 'string' && snap.sourceMd.trim()) {
-            return snap.sourceMd.trim();
-          }
-          const stem = sanitizeFallbackStem(snap?.stemMd || snap?.stem_md || `历史错题 ${idx + 1}`);
-          return `::::question{id=${yamlScalar(r.question_id || `q${idx + 1}`)} type=solve difficulty=1}\n${stem}\n::::`;
-        });
-        const wrongMd = [
-          '---',
-          'kind: practice',
-          `unit: ${yamlScalar(`错题巩固-${att.id.slice(0, 8)}`)}`,
-          '---',
-          '',
-          ...(qBlocks.length > 0 ? qBlocks : ['::::question{id="q1" type=solve difficulty=1}\n历史错题记录\n::::']),
-        ].join('\n\n');
-        const wrongPreset = feedbackMode === 'per_question' ? 'instant_practice' : 'timed_exam';
-        let pub = await server.handle.app.compileAndPublish(teacherActor, {
-          documentKind: 'ownclass.md-dsl',
-          specId,
-          specVersion,
-          presetId: wrongPreset,
-          source: wrongMd,
-        });
-        if (!pub.ok) {
-          const fallbackWrongMd = [
-            '---',
-            'kind: practice',
-            `unit: ${yamlScalar(`错题巩固-${att.id.slice(0, 8)}`)}`,
-            '---',
-            '',
-            ...responses.map((r, idx) => {
-              const snap = safeJsonParse(r.question_snapshot_json, null);
-              return `::::question{id=${yamlScalar(r.question_id || `q${idx + 1}`)} type=solve difficulty=1}\n${sanitizeFallbackStem(snap?.stemMd)}\n::::`;
-            }),
-          ].join('\n\n');
-          pub = await server.handle.app.compileAndPublish(teacherActor, {
-            documentKind: 'ownclass.md-dsl',
-            specId,
-            specVersion,
-            presetId: wrongPreset,
-            source: fallbackWrongMd,
-          });
-        }
-        if (!pub.ok) {
-          warnings.push(`Wrong attempt ${att.id} spec publish failed: ${pub.error.message}`);
+      const v3SourceType = att.source_type === 'assignment' ? 'assignment' : att.source_type === 'wrong' ? 'wrong' : 'course';
+      const am = v3SourceType === 'assignment' ? assignmentMeta.get(att.assignment_id) : undefined;
+      if (v3SourceType === 'assignment' && am?.namespaceId !== ns) {
+        needsReview.push({ attemptId: att.id, reason: 'Assignment identity was not found in the learner namespace' });
+        continue;
+      }
+      const resolvedCourseId = att.course_id ?? null;
+      let uInfo = att.unit_id ? unitMeta.get(`${teacherId}\0${att.unit_id}`) : undefined;
+      if (!uInfo && att.lecture_id) {
+        const units = unitsByLecture.get(`${teacherId}\0${att.lecture_id}`) ?? [];
+        uInfo = units.find(u => !u.deletedAt) ?? units[0];
+      }
+      const resolvedUnitId = am?.v3UnitId ?? uInfo?.v3UnitId ?? null;
+      const perQuestion = feedbackMode === 'per_question';
+      let preset = assignmentPreset(perQuestion);
+      if (v3SourceType !== 'assignment') {
+        const resolved = server.handle.app.presets.get(perQuestion ? 'instant_practice' : 'timed_exam');
+        if (!resolved.ok) throw new Error(resolved.error.message);
+        preset = { ...resolved.value, startRunOverridableKeys: [...new Set([...resolved.value.startRunOverridableKeys, 'timing'])] };
+      }
+      let specId = (perQuestion ? am?.instantSpecId : am?.blindSpecId) ?? uInfo?.specId;
+      let specVersion = am?.specVersion ?? uInfo?.specVersion;
+      let paper;
+      if (responses.length > 0) {
+        try {
+          paper = await publishHistoricalPaper(server.handle.app, teacherActor, att.id, responses, preset, att.unit_id ?? null);
+        } catch (error) {
+          if (!(error instanceof HistoricalQuestionError)) throw error;
+          needsReview.push({ attemptId: att.id, responseId: error.responseId, questionId: error.questionId, reason: error.message });
           continue;
         }
-        // Populate host_wrong_practice_sources so wrong-book origin tracking resolves cleanly
-        const snap = server.handle.app.kernel.engine.exportPersistenceSnapshot();
-        const compiledSpec = snap.compiledSpecs.find((s) => s.namespaceId === ns && s.specId === specId && s.version === specVersion);
-        if (compiledSpec) {
-          for (const node of compiledSpec.nodes) {
-            const ref = node.slots.find((s) => s.itemRef)?.itemRef;
-            const item = ref && snap.contentItems.find((ci) => ci.namespaceId === ns && ci.itemId === ref.itemId && ci.version === ref.version);
-            if (!item?.kind.startsWith('ownclass.question.')) continue;
-            const qPub = questionPublicSchema.safeParse(item.publicPayload);
-            if (!qPub.success) continue;
-            const rMatch = responses.find((r) => r.question_id === qPub.data.id);
-            const rUnitMeta = rMatch?.unit_id ? unitMeta.get(`${teacherId}\0${rMatch.unit_id}`) : undefined;
-            const identity = rUnitMeta ? ['unit', rUnitMeta.v3UnitId, qPub.data.id] : ['spec', specId, node.nodeId];
-            const qKey = `source_${sha256Hex(JSON.stringify([ns, ...identity]))}`;
-            insertWrongSource.run(
-              ns,
-              specId,
-              node.nodeId,
-              qKey,
-              rUnitMeta?.v3UnitId ?? null,
-              rUnitMeta?.title ?? null,
-              `${specId}@${specVersion}:${item.itemId}@${item.version}`,
-              computeJcsDigest(item.publicPayload),
-            );
+        ({ specId, specVersion } = paper);
+        for (const binding of paper.bindings.values()) {
+          const boundUnit = binding.unitId ? unitMeta.get(`${teacherId}\0${binding.unitId}`) : undefined;
+          const questionUnitId = boundUnit?.v3UnitId ?? binding.unitId;
+          if (v3SourceType === 'wrong') {
+            const identity = questionUnitId ? ['unit', questionUnitId, binding.questionId] : ['spec', specId, binding.nodeId];
+            insertWrongSource.run(ns, specId, binding.nodeId, `source_${sha256Hex(JSON.stringify([ns, ...identity]))}`,
+              questionUnitId, boundUnit?.title ?? null, binding.sourceRevision, binding.publicDigest);
+          } else if (questionUnitId) {
+            insertAssignOrigin.run(ns, specId, specVersion, binding.nodeId, questionUnitId, boundUnit?.title ?? questionUnitId,
+              binding.questionId, null, null, binding.sourceRevision, binding.publicDigest);
           }
         }
-      } else {
-        // 'course' or 'lesson' attempt
-        v3SourceType = 'course';
-        let uInfo = att.unit_id ? unitMeta.get(`${teacherId}\0${att.unit_id}`) : undefined;
-        if (!uInfo && att.lecture_id) {
-          const lecUnits = unitsByLecture.get(`${teacherId}\0${att.lecture_id}`) ?? [];
-          uInfo = lecUnits.find((m) => !m.deletedAt) ?? lecUnits[0];
-        }
-        if (uInfo && resolvedCourseId) {
-          resolvedUnitId = uInfo.v3UnitId;
-          specVersion = uInfo.specVersion;
-          if (feedbackMode === 'per_question') {
-            specId = uInfo.specId;
-          } else {
-            specId = `course_${sha256Hex(`${ns}:${resolvedCourseId}:${uInfo.v3UnitId}:${uInfo.specVersion}`)}`;
-            if (!publishedCourseSpecs.has(`${ns}\0${specId}`)) {
-              const pubCourse = await server.handle.app.compileAndPublish(teacherActor, {
-                documentKind: 'ownclass.md-dsl',
-                specId,
-                specVersion,
-                presetId: 'timed_exam',
-                source: uInfo.markdown,
-              });
-              if (pubCourse.ok) {
-                publishedCourseSpecs.add(`${ns}\0${specId}`);
-              } else {
-                specId = uInfo.specId;
-              }
-            }
-          }
-        } else if (uInfo) {
-          resolvedUnitId = uInfo.v3UnitId;
-          specId = uInfo.specId;
-          specVersion = uInfo.specVersion;
-        } else {
-          specId = `v2_attempt_${att.id.replace(/[^A-Za-z0-9_]/g, '_')}`;
-          const fallbackMd = [
-            '---',
-            'kind: practice',
-            `unit: ${yamlScalar(`历史练习-${att.id.slice(0, 8)}`)}`,
-            '---',
-            '',
-            ...(responses.length > 0
-              ? responses.map((r, idx) => {
-                  const snap = safeJsonParse(r.question_snapshot_json, null);
-                  return snap?.sourceMd?.trim()
-                    || `::::question{id=${yamlScalar(r.question_id || `q${idx + 1}`)} type=solve difficulty=1}\n${sanitizeFallbackStem(snap?.stemMd)}\n::::`;
-                })
-              : ['::::question{id="q1" type=solve difficulty=1}\n历史记录\n::::']),
-          ].join('\n\n');
-          const pub = await server.handle.app.compileAndPublish(teacherActor, {
-            documentKind: 'ownclass.md-dsl',
-            specId,
-            specVersion,
-            presetId: feedbackMode === 'per_question' ? 'instant_practice' : 'timed_exam',
-            source: fallbackMd,
+        if (am) insertAssignSpec.run(ns, specId, att.assignment_id);
+      } else if (uInfo && resolvedCourseId && !am && !perQuestion) {
+        specId = `course_${sha256Hex(`${ns}:${resolvedCourseId}:${uInfo.v3UnitId}:${uInfo.specVersion}`)}`;
+        if (!publishedCourseSpecs.has(`${ns}\0${specId}`)) {
+          const published = await server.handle.app.compileAndPublish(teacherActor, {
+            documentKind: 'ownclass.md-dsl', specId, specVersion, presetId: 'timed_exam', source: uInfo.markdown,
           });
-          if (!pub.ok) {
-            warnings.push(`Attempt ${att.id} fallback spec publish failed: ${pub.error.message}`);
+          if (!published.ok) {
+            needsReview.push({ attemptId: att.id, reason: published.error.message });
             continue;
           }
+          publishedCourseSpecs.add(`${ns}\0${specId}`);
         }
+      }
+      if (!specId || !specVersion) {
+        needsReview.push({ attemptId: att.id, reason: 'No source paper or unit could be identified' });
+        continue;
       }
 
       const studentActor = {
@@ -1091,7 +993,7 @@ async function main() {
       currentSimIso = att.started_at || nowIso;
       const started = await server.handle.app.kernel.startRun({
         actor: studentActor,
-        operationId: `mig_start_${att.id.replace(/[^A-Za-z0-9_]/g, '_')}`,
+        operationId: `mig_start_${sha256Hex(JSON.stringify([ns, att.id]))}`,
         spec: { kind: 'registered', specId, specVersion },
         ...(timing ? { policyOverrides: { timing } } : {}),
         hostAnchor: {
@@ -1108,97 +1010,73 @@ async function main() {
       attemptToRun.set(att.id, runId);
       migratedRuns += 1;
 
-      const boot = await server.handle.app.kernel.engine.getAuthorizedRunBootstrap(studentActor, runId);
-      const specNodes = boot.ok ? (boot.value.spec?.nodes ?? []) : [];
-      const publicItems = boot.ok ? (boot.value.publicItems ?? []) : [];
-      const nodeByQid = new Map(precomputedNodeByQid ?? []);
-      for (const n of specNodes) {
-        nodeByQid.set(n.nodeId, n.nodeId);
-        const ref = n.slots.find((s) => s.itemRef)?.itemRef;
-        const item = ref && publicItems.find((it) => it.itemId === ref.itemId && it.version === ref.version);
-        const rawQid = item?.publicPayload?.['id'];
-        if (typeof rawQid === 'string') {
-          nodeByQid.set(rawQid, n.nodeId);
-          nodeByQid.set(toKernelSafeId(rawQid, 'q'), n.nodeId);
+      const isSubmitted = att.status === 'submitted' || att.status === 'graded' || att.submitted_at != null;
+      const effectiveSubmittedAt = isSubmitted ? (att.submitted_at || att.frozen_at || att.last_activity_at || att.started_at || nowIso) : null;
+      const sealed = new Set();
+      const drafts = [];
+      for (const r of responses) {
+        const binding = paper.bindings.get(r.id);
+        const { nodeId, slotId } = binding;
+        const value = encodeReplayScalar(r.answer_json);
+        const submitted = r.submitted_at != null || (isSubmitted && !perQuestion);
+        const recordedAt = r.submitted_at || effectiveSubmittedAt || att.last_activity_at || att.started_at || nowIso;
+        const report = reason => needsReview.push({ attemptId: att.id, responseId: r.id, questionId: r.question_id, reason });
+        if (value === null && r.answer_json != null) {
+          report('Invalid saved answer');
+          continue;
         }
-      }
+        if (!submitted) {
+          if (value !== null) drafts.push({ nodeId, slotId, value, revision: r.answer_revision || 1, recordedAt });
+          continue;
+        }
+        if (value === null) continue;
 
-      const isSubmitted = att.status === 'submitted' || att.status === 'graded' || att.submitted_at !== null;
-      const effectiveSubmittedAt = isSubmitted
-        ? (att.submitted_at || att.frozen_at || att.last_activity_at || att.started_at || nowIso)
-        : null;
-      const deliveredNodeIds = new Set();
-
-      // Replay answered responses via submitAndAutoGrade (+ manual verdict if v2 had non-auto teacher/final mark)
-      for (let idx = 0; idx < responses.length; idx++) {
-        const r = responses[idx];
-        if (!r.answered && r.answer_json === null) continue;
-        const targetNodeId =
-          nodeByQid.get(r.question_id)
-          ?? nodeByQid.get(toKernelSafeId(r.question_id, 'q'))
-          ?? specNodes[idx]?.nodeId;
-        if (!targetNodeId || deliveredNodeIds.has(targetNodeId)) continue;
-
-        const scalarVal = encodeReplayScalar(r.answer_json);
-        if (scalarVal === null && !r.answered) continue;
-
-        currentSimIso = r.submitted_at || effectiveSubmittedAt || att.last_activity_at || att.started_at || nowIso;
-        const targetNode = specNodes.find((n) => n.nodeId === targetNodeId);
-        const slotId = targetNode?.slots?.[0]?.slotId ?? 'response';
-        const deliver = await server.handle.app.submitAndAutoGrade(studentActor, {
-          kind: 'submit_delivery',
-          runId,
-          nodeId: targetNodeId,
-          operationId: `mig_resp_${sha256Hex(r.id).slice(0, 20)}`,
+        currentSimIso = recordedAt;
+        const delivery = await server.handle.app.kernel.executeCommand(studentActor, {
+          kind: 'submit_delivery', runId, nodeId, operationId: `mig_resp_${sha256Hex(r.id)}`,
           attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
-          entries: [{ slotId, payload: { kind: 'scalar', value: scalarVal ?? '' } }],
+          entries: [{ slotId, payload: { kind: 'scalar', value } }],
         });
-        if (deliver.ok) {
-          deliveredNodeIds.add(targetNodeId);
-          migratedAnsweredResponses += 1;
-          if (r.teacher_mark !== null || (r.auto_correct === null && r.final_correct !== null)) {
-            const isCorrect = r.final_correct === 1 || r.teacher_mark === 'correct';
-            const verdictRes = await server.handle.app.kernel.executeCommand(teacherActor, {
-              kind: 'record_verdict',
-              action: 'assert',
-              operationId: `mig_verd_${sha256Hex(r.id).slice(0, 20)}`,
-              runId,
-              target: { scope: 'slot', deliveryId: deliver.value.fact.factId, slotId, unitId: 'teacher_rubric' },
-              lane: 'manual',
-              expectedRevision: 'append_only',
-              outcome: isCorrect ? 'correct' : 'incorrect',
-              score: isCorrect ? 1 : 0,
-              ...(r.teacher_comment ? { rationale: r.teacher_comment } : {}),
-            });
-            if (verdictRes.ok) migratedManualVerdicts += 1;
-          }
-        } else if (warnings.length < 25) {
-          warnings.push(`Response ${r.id} (${r.question_id}) replay failed: ${deliver.error?.code} ${deliver.error?.message}`);
+        if (!delivery.ok) {
+          report(`${delivery.error.code}: ${delivery.error.message}`);
+          continue;
+        }
+        sealed.add(nodeId);
+        migratedAnsweredResponses += 1;
+        const target = { scope: 'slot', deliveryId: delivery.value.fact.factId, slotId, unitId: `auto_${slotId}` };
+        async function restoreVerdict(lane, good, rationale) {
+          const verdict = await server.handle.app.kernel.executeCommand(teacherActor, {
+            kind: 'record_verdict', action: 'assert', runId, target, lane, expectedRevision: 'append_only',
+            operationId: `mig_${lane}_${sha256Hex(r.id)}`, outcome: good ? 'correct' : 'incorrect', score: good ? 1 : 0,
+            ...(typeof rationale === 'string' && rationale.length > 0 ? { rationale } : {}),
+          });
+          if (!verdict.ok) report(`${lane}: ${verdict.error.code} ${verdict.error.message}`);
+          return verdict.ok;
+        }
+        if (r.auto_correct === 0 || r.auto_correct === 1) await restoreVerdict('auto', r.auto_correct === 1);
+        if (r.teacher_mark === 'correct' || r.teacher_mark === 'wrong') {
+          if (await restoreVerdict('manual', r.teacher_mark === 'correct', r.teacher_comment)) migratedManualVerdicts += 1;
         }
       }
 
-      // Seal unanswered required nodes on submitted/graded historical runs with `explicit_blank` so runCompleted=true & LearningPack exports cleanly
       if (isSubmitted) {
-        currentSimIso = effectiveSubmittedAt || nowIso;
+        currentSimIso = effectiveSubmittedAt;
+        const specNodes = paper?.nodes ?? [];
         for (const n of specNodes) {
-          if (deliveredNodeIds.has(n.nodeId)) continue;
+          if (sealed.has(n.nodeId)) continue;
           if (n.completionRole !== 'required' && n.completionRole !== 'conditional_required') continue;
-          const slotId = n.slots?.[0]?.slotId ?? 'response';
-          const blankRes = await server.handle.app.submitAndAutoGrade(studentActor, {
-            kind: 'submit_delivery',
-            runId,
-            nodeId: n.nodeId,
-            operationId: `mig_blk_${sha256Hex(`${att.id}:${n.nodeId}`).slice(0, 20)}`,
+          const blank = await server.handle.app.kernel.executeCommand(studentActor, {
+            kind: 'submit_delivery', runId, nodeId: n.nodeId, operationId: `mig_blk_${sha256Hex(`${att.id}:${n.nodeId}`)}`,
             attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
-            entries: [{ slotId, payload: { kind: 'explicit_blank' } }],
+            entries: [{ slotId: n.slots[0].slotId, payload: { kind: 'explicit_blank' } }],
           });
-          if (blankRes.ok) deliveredNodeIds.add(n.nodeId);
+          if (!blank.ok) needsReview.push({ attemptId: att.id, nodeId: n.nodeId, reason: blank.error.message });
         }
       }
 
       currentSimIso = nowIso;
       server.authorityStore.recordRunOriginErasureSeq({ ...started.value.run, nowMs: Date.now() });
-      if (isSubmitted) {
+      if (isSubmitted && am?.answerRelease !== 'after_due') {
         const policyActor = {
           namespaceId: ns,
           principalId: v3SourceType === 'assignment' ? 'host.assignment-policy' : 'host.course-policy',
@@ -1236,10 +1114,14 @@ async function main() {
         resolvedCourseId,
         v3SourceType === 'wrong' ? null : resolvedUnitId,
         att.started_at || nowIso,
-        isSubmitted ? (att.submitted_at || att.frozen_at || att.last_activity_at || att.started_at || nowIso) : null,
+        effectiveSubmittedAt,
         attemptNo,
         feedbackMode,
       );
+
+      for (const { nodeId, slotId, revision, value, recordedAt } of drafts) {
+        recoverAnswerDraft(v3db, { namespaceId: ns, runId, nodeId, slotId }, { revision, value }, recordedAt);
+      }
 
       // CRITICAL: host_course_attempt_sources is strictly for `lesson` attempts (both course_id & lecture_id required; pure course unit attempts MUST NOT have a row here)
       if (att.lecture_id && resolvedCourseId && resolvedUnitId) {
@@ -1371,7 +1253,8 @@ async function main() {
       migratedAt: nowIso,
       sourceDir: source,
       targetDir: target,
-      status: allMatched ? 'VERIFIED_PASS' : 'MISMATCH_FOUND',
+      status: needsReview.length > 0 ? 'NEEDS_REVIEW' : allMatched ? 'VERIFIED_PASS' : 'MISMATCH_FOUND',
+      needsReview,
       sqliteIntegrityCheck: integrity,
       publishedUnitSpecs,
       lessonSupportCourseItemsAdded,
@@ -1388,7 +1271,7 @@ async function main() {
 
     fs.writeFileSync(path.join(target, 'migration-reconciliation.json'), JSON.stringify(report, null, 2));
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
-    if (!allMatched) process.exitCode = 1;
+    if (!allMatched || needsReview.length > 0) process.exitCode = 1;
   } finally {
     server.close();
     v2.close();

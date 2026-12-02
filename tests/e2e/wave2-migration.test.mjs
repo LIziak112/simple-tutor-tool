@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID, scryptSync } from 'node:crypto';
 import test from 'node:test';
 import Database from 'better-sqlite3';
+import { toKernelSafeId } from '@ownclass/plugins';
 
 const teacherId = '20000000-0000-4000-8000-000000000001';
 const learnerId = '20000000-0000-4000-8000-000000000002';
@@ -99,8 +100,8 @@ function sourceFixture(source) {
   ], { retired: [retired] });
   assignment(5, '缺快照', [newer], [response(old, 'A', { ...correct, question_snapshot_json: null })]);
   assignment(6, '坏快照', [newer], [response(old, 'A', { ...correct, question_snapshot_json: '{}' })]);
-  const collisionA = choice('collision.a', '冲突点号');
-  const collisionB = choice('collision_a', '冲突下划线');
+  const collisionA = choice('故意冲突', '冲突的原始号');
+  const collisionB = choice(toKernelSafeId(collisionA.id, 'q'), '冲突的规范化号');
   assignment(7, 'ID 规范化碰撞', [collisionB], [response(collisionA, 'A', correct), response(collisionB, 'A', correct)]);
   const inFlight = { status: 'draft', submitted_at: null, last_activity_at: at('10:03') };
   assignment(8, '限时旧卷', [stable], [response(stable, 'A')], {
@@ -253,7 +254,30 @@ test('#204 restored deadline, unlimited and native timed control', async t => {
   assert.deepEqual([unlimited.view.effectiveDeadline ?? null, unlimited.view.deadlinePassed], [null, false]);
   const next = await f.open(2, { redo: true, timeLimitMinutes: 5 });
   assert.equal(next.view.effectiveDeadline, at('10:25'));
+  const timedNode = nodesByQuestion(await f.boot(old.runId)).stable.node;
+  const canDeliver = async () => (await f.assignment(8)).attempt.view.nodes[timedNode.nodeId].allowedCommands.includes('submit_delivery');
+  const draftUrl = `/api/kernel/runs/${old.runId}/answer-drafts/${timedNode.nodeId}/${timedNode.slots[0].slotId}`;
+  f.tick(at('10:04'));
+  assert.equal((await f.assignment(8)).attempt.view.deadlinePassed, false);
+  assert.equal(await canDeliver(), true);
+  assert.deepEqual(await f.student(draftUrl), { revision: 1, value: 'A' });
+  assert.deepEqual(await f.student(draftUrl, { expectedRevision: 1, value: 'B' }, { method: 'PUT' }), { revision: 2, value: 'B' });
+  f.tick(at('10:05'));
+  assert.equal((await f.assignment(8)).attempt.view.deadlinePassed, true);
+  assert.equal(await canDeliver(), true);
+  await f.student(draftUrl, { expectedRevision: 2, value: 'A' }, { method: 'PUT', status: 409 });
+  await f.delivery(old.runId, timedNode, 'A', { status: 409 });
+  f.tick(at('10:06'));
+  assert.equal(await canDeliver(), true);
+  await f.delivery(old.runId, timedNode, 'B');
+  f.tick(at('10:07'));
+  assert.equal(await canDeliver(), false);
+  await f.delivery(old.runId, timedNode, 'B', { status: 400 });
+  await f.submit(8, old.runId);
+  await f.delivery(old.runId, timedNode, 'B', { status: 409 });
   await f.restart();
+  assert.equal((await f.assignment(8)).attempt.view.effectiveDeadline, at('10:05'));
+  await f.restart(f.repeat());
   assert.equal((await f.assignment(8)).attempt.view.effectiveDeadline, at('10:05'));
 });
 
@@ -281,5 +305,84 @@ test('#224 migrated native course order, ties, archives and membership', async t
   await f.restart();
   assert.deepEqual(await visible(), [...expected, 'Native Second', 'Native First']);
   await checkTeacher();
+});
+
+test('#200 saved/turned in/blank and a whole submitted paper', async t => {
+  const f = await fixture(t);
+  const wrong = (await f.records()).find(r => r.sourceType === 'wrong');
+  assert.ok(wrong);
+  const getDraftUrl = async runId => {
+    const { node } = nodesByQuestion(await f.boot(runId)).draft_only;
+    return `/api/kernel/runs/${runId}/answer-drafts/${node.nodeId}/${node.slots[0].slotId}`;
+  };
+  async function compare(runId, expectedDraft) {
+    const nodes = nodesByQuestion(await f.boot(runId));
+    const view = await f.view(runId);
+    const states = ['draft_only', 'submitted_only', 'blank_only'].map(id => view.nodes[nodes[id].node.nodeId]);
+    assert.deepEqual(states.map(n => [n.attempts?.flatMap(a => a.deliveries).length ?? 0, n.completed]), [[0, false], [1, true], [0, false]]);
+    assert.equal(states[0].feedback?.verdictFields?.outcome, undefined);
+    assert.equal(states[1].feedback?.verdictFields?.outcome, 'correct');
+    assert.deepEqual(await f.student(await getDraftUrl(runId)), expectedDraft);
+    const whole = await f.record(2);
+    const wholeNode = nodesByQuestion(await f.boot(whole.runId)).stable.node;
+    assert.equal(whole.score, 100);
+    assert.equal((await f.view(whole.runId)).nodes[wholeNode.nodeId].attempts.flatMap(a => a.deliveries).length, 1);
+  }
+  await compare(wrong.runId, { revision: 4, value: 'A' });
+  const draftUrl = await getDraftUrl(wrong.runId);
+  await f.teacher(draftUrl, undefined, { status: 403 });
+  assert.deepEqual(await f.student(draftUrl, { expectedRevision: 4, value: 'B' }, { method: 'PUT' }), { revision: 5, value: 'B' });
+  assert.deepEqual(await f.student(draftUrl, { expectedRevision: 4, value: 'A' }, { method: 'PUT', status: 409 }), { revision: 5, value: 'B' });
+  await f.restart();
+  await compare(wrong.runId, { revision: 5, value: 'B' });
+  await f.restart(f.repeat());
+  const replayed = (await f.records()).find(r => r.sourceType === 'wrong');
+  await compare(replayed.runId, { revision: 4, value: 'A' });
+});
+
+test('#202 same ID retains original frozen version and score; current version stays current', async t => {
+  const f = await fixture(t);
+  const changed = await f.record(1);
+  const control = await f.record(2);
+  const original = (await f.detail(changed)).questions[0];
+  assert.deepEqual([original.publicQuestion.stemMd, original.publicQuestion.options, changed.score, control.score],
+    ['一加一', ['二', '三'], 100, 100]);
+  assert.equal(original.answer.index, 0);
+  assert.equal(original.autoCorrect, true);
+  const studentOld = nodesByQuestion(await f.boot(changed.runId)).same_id;
+  assert.equal(studentOld.item.publicPayload.stemMd, '一加一');
+  const next = await f.open(1, { redo: true });
+  const current = nodesByQuestion(await f.boot(next.runId)).same_id;
+  assert.equal(current.item.publicPayload.stemMd, '一加二');
+  assert.notEqual(current.item.itemId, studentOld.item.itemId);
+  await f.delivery(next.runId, current.node, 'B');
+  assert.equal((await f.submit(1, next.runId)).view.summary.numerator, 1);
+  for (const n of [5, 6]) {
+    assert.ok(f.report.needsReview.some(e => e.attemptId === paperId(n) && e.responseId), `missing/invalid snapshot must be reconciled for ${paperId(n)}`);
+    assert.equal((await f.record(n))?.score ?? null, null);
+  }
+});
+
+test('#203 retired identities, inserted/reordered replacements, collision and repeat', async t => {
+  const f = await fixture(t);
+  for (const [n, ids] of [[3, ['retired_only']], [4, ['retired_only', 'stable']]]) {
+    const row = await f.record(n);
+    const boot = await f.boot(row.runId);
+    assert.deepEqual(Object.keys(nodesByQuestion(boot)), ids);
+    assert.equal(row.score, 100);
+    const detail = await f.detail(row);
+    assert.equal(detail.questions[0].publicQuestion.stemMd, '退役原题');
+    assert.equal(detail.questions[0].answer.index, 0);
+    const next = await f.open(n, { redo: true });
+    const nodes = nodesByQuestion(await f.boot(next.runId));
+    assert.ok(nodes.new_only);
+    assert.equal((await f.view(next.runId)).nodes[nodes.new_only.node.nodeId].attempts?.length ?? 0, 0);
+  }
+  assert.ok(f.report.needsReview.some(e => e.attemptId === paperId(7) && /colliding normalized/.test(e.reason)), 'collision has an explicit reconciliation entry');
+  assert.equal((await f.record(7))?.score ?? null, null);
+  await f.restart(f.repeat());
+  assert.equal((await f.record(3)).score, 100);
+  const r = await f.record(3);
+  assert.equal(Object.values((await f.view(r.runId)).nodes)[0].attempts.flatMap(a => a.deliveries).length, 1);
 });
 

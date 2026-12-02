@@ -16,6 +16,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { writeKernelAnswerDraftSchema } from '@tutor/contract';
+import { readAnswerDraft, saveAnswerDraft, wasSavedByDeadline } from './host-answer-drafts.js';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import {
   KERNEL_ID_PATTERN,
@@ -371,7 +373,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid registered startRun payload.', retryable: false } }, 400);
     }
     const startGuardInput = { spec: b.spec, ...(b.hostAnchor ? { hostAnchor: { ...b.hostAnchor } } : {}) };
-    if (assignments.blocksDirectStart(auth.actor.namespaceId, startGuardInput) || courseLearning.blocksDirectStart(auth.actor.namespaceId, startGuardInput) || wrongPractice.blocksDirectStart(startGuardInput)) {
+    if (b.spec.specId.startsWith('v2_frozen_') || assignments.blocksDirectStart(auth.actor.namespaceId, startGuardInput) || courseLearning.blocksDirectStart(auth.actor.namespaceId, startGuardInput) || wrongPractice.blocksDirectStart(startGuardInput)) {
       throw new AssignmentError('UNAUTHORIZED', '请通过作业或课程入口开卷，不能绕过名单与策略。', 403);
     }
     const out = await handle.app.kernel.startRun({
@@ -411,11 +413,60 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'URL runId does not match command.runId.', retryable: false } }, 400);
     }
     await authorizeLearningRun(auth.actor, urlRunId, cmd.kind);
+    if (cmd.kind === 'submit_delivery') {
+      const anchor = handle.app.kernel.engine.getRunAnchor(urlRunId);
+      if (anchor?.specId.startsWith('v2_frozen_') && anchor.frozenPolicies.timing.mode === 'hard_deadline') {
+        const view = await handle.app.kernel.engine.getView(auth.actor, urlRunId);
+        if (!view.ok) return c.json(view, statusForKernelError(view.error.code));
+        const deadline = view.value.effectiveDeadline;
+        if (view.value.deadlinePassed && deadline && !cmd.entries.every(entry =>
+          entry.payload.kind !== 'reuse_delivery' && wasSavedByDeadline(handle.app.kernel.store.db, {
+            namespaceId: auth.actor.namespaceId, runId: urlRunId, nodeId: cmd.nodeId, slotId: entry.slotId,
+          }, entry.payload, deadline))) {
+          return c.json({ ok: false, error: { code: 'DRAFT_REQUIRED', message: '只能补传截止前保存的答案。', retryable: false } }, 409);
+        }
+      }
+    }
     const out =
       cmd.kind === 'submit_delivery'
         ? await handle.app.submitAndAutoGrade(auth.actor, cmd)
         : await handle.app.kernel.executeCommand(auth.actor, cmd);
     return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
+  });
+
+  app.on(['GET', 'PUT'], '/api/kernel/runs/:runId/answer-drafts/:nodeId/:slotId', async c => {
+    if (isMaintenanceBusy()) return c.json({ ok: false, error: 'CAPABILITY_UNAVAILABLE' }, 503);
+    const auth = resolvePortalAndActor(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: auth.message }, auth.status);
+    const { runId, nodeId, slotId } = c.req.param();
+    if (!isValidRunId(runId)) return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
+    const writing = c.req.method === 'PUT';
+    const body = writing ? await readJsonBounded(c.req.raw) : undefined;
+    if (body && !body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
+    const actor = auth.actor;
+    const anchor = handle.app.kernel.engine.getRunAnchor(runId);
+    if (!anchor || anchor.namespaceId !== actor.namespaceId || anchor.learnerId !== actor.principalId) {
+      return c.json({ ok: false, error: 'UNAUTHORIZED' }, 403);
+    }
+    await authorizeLearningRun(actor, runId, writing ? 'submit_delivery' : undefined);
+    const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, runId);
+    if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
+    const node = boot.value.spec.nodes.find(n => n.nodeId === nodeId);
+    if (!node?.slots.some(s => s.slotId === slotId && s.acceptKinds.includes('scalar'))) {
+      return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
+    }
+    const db = handle.app.kernel.store.db;
+    const scope = { namespaceId: actor.namespaceId, runId, nodeId, slotId };
+    c.header('Cache-Control', 'private, no-store');
+    if (!writing) return c.json({ ok: true, data: readAnswerDraft(db, scope) });
+    if (!db.prepare('SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND student_id=? AND submitted_at IS NULL').get(actor.namespaceId, runId, actor.principalId)
+      || boot.value.view.deadlinePassed || !boot.value.view.nodes?.[node.nodeId]?.allowedCommands.includes('submit_delivery')) {
+      return c.json({ ok: false, error: 'DRAFT_LOCKED' }, 409);
+    }
+    const input = writeKernelAnswerDraftSchema.safeParse(body?.data);
+    if (!input.success) return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
+    const result = saveAnswerDraft(db, scope, input.data, clock.nowIso());
+    return c.json({ ok: result.status === 'saved', data: result.draft }, result.status === 'saved' ? 200 : 409);
   });
 
   app.get('/api/kernel/runs/:runId/view', async (c) => {

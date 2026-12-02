@@ -201,7 +201,15 @@ export class HostBlobErasure {
         }
       }
     }
-    for (const runId of targeted) index.erasedRunIds.add(runId);
+    const db = this.handle.app.kernel.store.db;
+    const draftTableExists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_learning_answer_drafts'").get();
+    const removeDrafts = draftTableExists
+      ? db.prepare('DELETE FROM host_learning_answer_drafts WHERE namespace_id=? AND run_id=?')
+      : undefined;
+    for (const runId of targeted) {
+      index.erasedRunIds.add(runId);
+      removeDrafts?.run(record.namespaceId, runId);
+    }
 
     let removedMemoCount = 0;
     let removedMemoShareCount = 0;

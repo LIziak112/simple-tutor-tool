@@ -67,6 +67,16 @@ export function ensureAssignmentSchema(db: Database.Database): void {
       PRIMARY KEY(namespace_id, operation_id)
     );
     CREATE TABLE IF NOT EXISTS host_learning_attempts (${learningAttemptColumns});
+    CREATE TABLE IF NOT EXISTS host_learning_answer_drafts (
+      namespace_id TEXT NOT NULL,
+      run_id TEXT NOT NULL REFERENCES host_learning_attempts(run_id) ON DELETE CASCADE,
+      node_id TEXT NOT NULL,
+      slot_id TEXT NOT NULL,
+      revision INTEGER NOT NULL CHECK(revision > 0),
+      value_json TEXT NOT NULL,
+      saved_at TEXT NOT NULL,
+      PRIMARY KEY(namespace_id, run_id, node_id, slot_id)
+    );
     CREATE TABLE IF NOT EXISTS host_wrong_practice_operations (
       namespace_id TEXT NOT NULL,
       student_id TEXT NOT NULL,
