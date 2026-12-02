@@ -431,6 +431,16 @@ test('W3-209 migration maps both memo identities or keeps the text without a tar
     assert.equal(located.context.session.questionNo, 2);
     assert.deepEqual(noTarget.map(m => m.text).sort(), ['他人的来源', '无锚正文', '来源缺失'].sort());
     assert.ok(noTarget.every(m => m.anchor.kind === 'none' && m.context?.session == null));
+    assert.equal(located.sourceUnavailable, undefined);
+    assert.equal(memos.find(m => m.id === oldId(902)).sourceUnavailable, undefined);
+    for (const id of [oldId(903), oldId(904)]) {
+      const unavailable = memos.find(m => m.id === id);
+      assert.equal(unavailable.sourceUnavailable, true);
+      assert.equal(unavailable.context, null);
+      for (const route of ['source-target', 'source-question']) {
+        assert.deepEqual(await f.student('/api/student/memos/' + id + '/' + route), { kind: 'unavailable' });
+      }
+    }
   };
   await verify();
   await f.restart(f.repeat());
@@ -669,6 +679,7 @@ test('W3-210 browser migrated memo opens the second original question', { skip: 
   checkMemoSourceInBrowser({
     id: 'W3-210-BROWSER-MIGRATED', origin: f.origin(), token: 'wave3-synthetic-student',
     memo: '有题目来源', position: '第 2 题 / 共 4 题', stem: question.publicQuestion.stemMd.trim(), attemptId: record.attemptId,
+    unavailableMemo: '来源缺失', unanchoredMemo: '无锚正文',
   });
 });
 

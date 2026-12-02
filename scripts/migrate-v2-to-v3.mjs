@@ -1291,7 +1291,7 @@ async function main() {
       const ownerKeyHash = hostMemoOwnerKeyHash(ns, m.student_id);
       const createdAt = m.created_at || nowIso;
       const recordedAt = m.recorded_at || createdAt;
-      const { runId, nodeId, anchor, context } = restoreLegacyMemoSource({
+      const { runId, nodeId, anchor, context, sourceUnavailable } = restoreLegacyMemoSource({
         owner: m.student_id,
         attemptId: m.anchor_attempt_id,
         anchor: safeJsonParse(m.anchor_json, null),
@@ -1306,6 +1306,7 @@ async function main() {
         context,
         deviceId: m.device_id ?? null,
         anchor,
+        sourceUnavailable,
         tags: Array.isArray(tags) ? tags : [],
         source: m.source === 'agent' ? 'agent' : 'self',
         device: m.device || 'desktop',

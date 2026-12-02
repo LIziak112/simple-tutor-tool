@@ -7,9 +7,12 @@ export function restoreLegacyMemoSource({ owner, anchor: rawAnchor, attemptId, c
   const anchor = anchorResult.success ? anchorResult.data : MEMO_ANCHOR_NONE;
   const contextResult = learningContextSchema.nullable().safeParse(rawContext);
   const context = contextResult.success ? contextResult.data : null;
+  const hadQuestionSource = anchor.kind === 'question' || anchor.kind === 'none'
+    && (rawAnchor?.kind === 'question' || attemptId != null || context?.session != null);
   const unresolved = { runId: null, nodeId: null,
     anchor: anchor.kind === 'lecture' ? anchor : MEMO_ANCHOR_NONE,
-    context: context?.session ? null : context };
+    context: hadQuestionSource || context?.session ? null : context,
+    ...(hadQuestionSource ? { sourceUnavailable: true } : {}) };
   if (anchor.kind !== 'question') return unresolved;
   const oldId = anchor.attemptId;
   const paper = papers.get(oldId);

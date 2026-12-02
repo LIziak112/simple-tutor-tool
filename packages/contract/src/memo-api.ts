@@ -179,7 +179,7 @@ export const memoSchema = z.object({
   /** 媒体元信息；文字随笔为 null */
   media: memoMediaSchema.nullable(),
   anchor: memoAnchorSchema,
-  /** An earlier question reference is omitted because it is currently unavailable. */
+  /** A previous question source could not be mapped or is no longer readable. */
   sourceUnavailable: z.literal(true).optional(),
   tags: memoTagsSchema,
   source: memoSourceSchema,

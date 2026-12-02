@@ -43,7 +43,7 @@ function format(row: MemoRow): Memo {
   const metadata = readHostMemoMetadata(row.tags_json, row.created_at);
   return memoSchema.parse({ id: publicStudentId(row.memo_id), seq: row.memo_seq, parentMemoSeq: metadata.parentMemoSeq,
     context: metadata.context, deviceId: metadata.deviceId, ...readHostMemoPresentation(row.tags_json, row.content),
-    anchor: metadata.anchor, tags: metadata.tags, source: metadata.source, device: metadata.device,
+    anchor: metadata.anchor, sourceUnavailable: metadata.sourceUnavailable, tags: metadata.tags, source: metadata.source, device: metadata.device,
     createdAt: row.created_at, recordedAt: row.recorded_at_utc });
 }
 function label(value: string): string { return value.trim().slice(0, MEMO_ANCHOR_LABEL_MAX) || '学习来源'; }
@@ -107,8 +107,10 @@ export class HostMemoService {
   }
 
   private projectSource(runs: Learning, memo: Memo): Memo {
-    if (memo.anchor.kind !== 'question' && !memo.context?.session && !memo.context?.content.questionId) return memo;
-    if (this.selectOwnedSource(runs, memo)) return memo;
+    if (!memo.sourceUnavailable) {
+      if (memo.anchor.kind !== 'question' && !memo.context?.session && !memo.context?.content.questionId) return memo;
+      if (this.selectOwnedSource(runs, memo)) return memo;
+    }
     return { ...memo, anchor: MEMO_ANCHOR_NONE, context: null, sourceUnavailable: true };
   }
 

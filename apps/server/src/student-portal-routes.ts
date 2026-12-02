@@ -150,6 +150,7 @@ function formatMemoRow(row: HostMemoRow, metadata: HostMemoMetadata): Memo {
     deviceId: metadata.deviceId,
     ...readHostMemoPresentation(row.tags_json, row.content),
     anchor: metadata.anchor,
+    sourceUnavailable: metadata.sourceUnavailable,
     tags: metadata.tags,
     source: metadata.source,
     device: metadata.device,

@@ -71,7 +71,7 @@ function formatMemo(row: MemoRow): Memo {
   return memoSchema.parse({
     id: publicStudentId(row.memo_id), seq: row.memo_seq, parentMemoSeq: metadata.parentMemoSeq,
     context: metadata.context, deviceId: metadata.deviceId,
-    ...readHostMemoPresentation(row.tags_json, row.content), anchor: metadata.anchor,
+    ...readHostMemoPresentation(row.tags_json, row.content), anchor: metadata.anchor, sourceUnavailable: metadata.sourceUnavailable,
     tags: metadata.tags, source: metadata.source, device: metadata.device,
     createdAt: row.created_at, recordedAt: row.recorded_at_utc,
   });
