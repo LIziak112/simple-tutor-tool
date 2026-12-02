@@ -8,7 +8,7 @@ import {
   type StudentRecordsQuery, type WrongQuestionsQuery,
 } from '@tutor/contract';
 import { runIdToUuid } from './contract-dto-builders.js';
-import { questionOriginsForRun } from './learning-question-origin.js';
+import { frozenQuestionRevision, questionOriginsForRun } from './learning-question-origin.js';
 import { historicalSelfRevision } from './learning-review-projection.js';
 
 export type AuthorizeLearningRead = (actor: ActorContext, runId: RunId) => Promise<boolean>;
@@ -51,7 +51,7 @@ export async function readStudentLearning(
       const latest = target?.scope === 'slot' ? deliveries.find(delivery => delivery.factId === target.deliveryId) : deliveries.at(-1);
       const questionOrigin = questionOrigins.get(node.nodeId);
       return [{ nodeId: node.nodeId, questionKey: questionOrigin?.questionKey ?? `${anchor.runId}:${node.nodeId}`, questionOrigin,
-        projected, question, revision: item ? `${anchor.runId}:${node.nodeId}:${item.itemId}@${item.version}` : null,
+        projected, question, revision: item ? frozenQuestionRevision(anchor.runId, node.nodeId, item.itemId, item.version) : null,
         latest, outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']) }];
     });
     const deliveryTimes = nodes.flatMap(n => n.projected.attempts?.flatMap(a => a.deliveries.map(d => d.recordedAt)) ?? []);

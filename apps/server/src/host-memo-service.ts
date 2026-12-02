@@ -5,8 +5,8 @@ import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   MEMO_ANCHOR_NONE, MEMO_ANCHOR_LABEL_MAX, MEMO_METADATA_MAX_BYTES,
   MEMO_METADATA_TOO_LARGE, MEMO_METADATA_LIMIT_MESSAGE, MEMO_STALE_UPLOAD,
-  memoAgentCreateSchema, memoCreateTextSchema, memoSchema, normalizeMemoTags,
-  type Memo, type MemoAgentCreate, type MemoAnchor, type MemoCreateText,
+  memoAgentCreateSchema, memoCreateTextSchema, memoSchema, memoSourceTargetSchema, normalizeMemoTags,
+  type Memo, type MemoAgentCreate, type MemoAnchor, type MemoCreateText, type MemoSourceTarget,
 } from '@tutor/contract';
 import { z } from 'zod';
 import {
@@ -68,6 +68,26 @@ export class HostMemoService {
 
   createText(actor: ActorContext, raw: unknown): { readonly created: boolean; readonly memo: Memo } {
     return this.persist(actor, parse(memoCreateTextSchema, raw), 'self', null, null);
+  }
+
+  /** Resolve a memo already checked for ownership by the portal. The same authorization as
+   * the attempt context endpoint is evaluated on each open, including removed assignments. */
+  async resolveSourceTarget(actor: ActorContext, memo: Memo): Promise<MemoSourceTarget> {
+    const anchor = memo.anchor;
+    if (anchor.kind !== 'question') return { kind: 'unavailable' };
+    const runs = await readStudentLearning(this.deps.handle, this.deps.getDb(), actor, this.deps.authorizeLearningRead);
+    const run = runs.find(({ record }) => record.attemptId === anchor.attemptId || record.runId === anchor.attemptId);
+    if (!run) return { kind: 'unavailable' };
+    const selected = run.nodes.filter(node => matches(node, anchor.questionId));
+    const node = selected[0];
+    if (!node?.question || selected.length !== 1) return { kind: 'unavailable' };
+    const session = memo.context?.session;
+    if (session && (session.attemptId !== run.record.attemptId || session.questionRevisionId !== node.revision
+      || session.questionNo !== run.nodes.indexOf(node) + 1 || session.questionCount !== run.nodes.length
+      || memo.context?.content.questionId && !matches(node, memo.context.content.questionId))) return { kind: 'unavailable' };
+    return memoSourceTargetSchema.parse({
+      kind: 'attempt', attemptId: run.record.attemptId, questionId: node.question.id, replaced: false,
+    });
   }
 
   async createAgent(actor: ActorContext, raw: unknown, liveContextEnabled: boolean): Promise<Memo> {

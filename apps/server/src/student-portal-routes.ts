@@ -57,7 +57,6 @@ import {
   memoSchema,
   memoShareInputSchema,
   memoShareStateSchema,
-  memoSourceTargetSchema,
   memoTagsSchema,
   studentRecordsQuerySchema,
   wrongQuestionsQuerySchema,
@@ -1132,7 +1131,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     return c.json({ ok: true, data: { tags } });
   });
 
-  app.get('/api/student/memos/:id/source-target', (c) => {
+  app.get('/api/student/memos/:id/source-target', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) {
       return c.json(
@@ -1154,11 +1153,8 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
         404,
       );
     }
-    // A stored anchor is not proof that its target is still authorized and navigable.
-    return c.json({
-      ok: true,
-      data: memoSourceTargetSchema.parse({ kind: 'unavailable' }),
-    });
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ ok: true, data: await deps.memos.resolveSourceTarget(auth.actor, existing.memo) });
   });
 
   app.get('/api/student/memos/:id/share', (c) => {

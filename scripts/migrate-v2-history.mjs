@@ -137,6 +137,7 @@ export async function publishHistoricalPaper(kernelApp, actor, attemptId, respon
       })),
     });
     bindings.set(response.id, { nodeId, slotId: slot.slotId, questionId: question.data.id, unitId,
+      itemId: remap(ref.itemId), itemVersion: ref.version, questionNo: nodes.length,
       publicDigest: computeJcsDigest(publicPayload), sourceRevision: hash(JSON.stringify([response.question_version ?? 0, snapshot.sourceMd])) });
   }
 

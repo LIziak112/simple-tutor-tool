@@ -76,3 +76,9 @@ export function questionOriginsForRun(
   }
   return result;
 }
+
+
+/** Run-scoped public identity used by authorized reviews and memo references. */
+export function frozenQuestionRevision(runId: string, nodeId: string, itemId: string, itemVersion: string): string {
+  return `${runId}:${nodeId}:${itemId}@${itemVersion}`;
+}

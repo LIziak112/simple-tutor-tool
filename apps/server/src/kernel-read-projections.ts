@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { ActorContext, DeliveryFact, ProjectedNodeView, RunId } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { questionPublicSchema, type QuestionPublic, type TeacherAttemptSource } from '@tutor/contract';
-import { questionOriginsForRun, type LearningQuestionOrigin } from './learning-question-origin.js';
+import { frozenQuestionRevision, questionOriginsForRun, type LearningQuestionOrigin } from './learning-question-origin.js';
 import { projectRunTiming } from './learning-time-projection.js';
 import { readAuthorizedReviewFacts, reviewOfDelivery } from './learning-review-projection.js';
 
@@ -135,7 +135,7 @@ export async function projectNamespaceRuns(
       const winningTarget = projected.feedback?.unitVerdicts?.find(v => v.status === 'resolved')?.target;
       const delivery = winningTarget?.scope === 'slot' ? deliveries.find(d => d.factId === winningTarget.deliveryId) : deliveries.at(-1);
       const questionOrigin = questionOrigins.get(node.nodeId);
-      return [{ nodeId: node.nodeId, question, questionRevisionId: item ? `${anchor.runId}:${node.nodeId}:${item.itemId}@${item.version}` : null,
+      return [{ nodeId: node.nodeId, question, questionRevisionId: item ? frozenQuestionRevision(anchor.runId, node.nodeId, item.itemId, item.version) : null,
         questionKey: questionOrigin?.questionKey ?? `${anchor.runId}:${node.nodeId}`, questionOrigin, activeSec: null,
         view: projected, delivery, review: reviewOfDelivery(verdicts, delivery), outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.outcome),
         required: node.completionRole === 'required' && projected.active }];

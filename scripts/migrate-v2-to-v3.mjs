@@ -30,7 +30,8 @@ import { HistoricalPaperError, publishHistoricalPaper } from './migrate-v2-histo
 import { recoverAnswerDraft } from '../apps/server/dist/host-answer-drafts.js';
 import { createOwnClassV3Server } from '../apps/server/dist/v3-app.js';
 import { assignmentPreset } from '../apps/server/dist/assignment-service.js';
-import { runIdToUuid } from '../apps/server/dist/contract-dto-builders.js';
+import { makeLegacyUnitSourceReader } from './migrate-v2-content.mjs';
+import { restoreLegacyMemoSource } from './migrate-v2-memo-source.mjs';
 import {
   hostMemoOwnerKeyHash,
   recordActiveHostMemoClientKey,
@@ -93,31 +94,6 @@ function ensureLectureFrontmatter(rawMd, kind, unitDecl) {
     return `---\nkind: lesson\nunit: ${yamlScalar(unitDecl || '未命名讲练')}\n---\n\n${text}`;
   }
   return `---\nkind: lecture\n---\n\n${text}`;
-}
-
-function buildUnitMarkdown(unit, questions) {
-  const lines = [
-    '---',
-    'kind: practice',
-    `unit: ${yamlScalar(unit.title || unit.id)}`,
-    ...(unit.topic ? [`topic: ${yamlScalar(unit.topic)}`] : []),
-    '---',
-    '',
-  ];
-  for (const q of questions) {
-    const src = typeof q.source_md === 'string' ? q.source_md.trim() : '';
-    if (src) {
-      lines.push(src, '');
-    } else {
-      lines.push(
-        `::::question{id=${yamlScalar(q.id)} type=solve difficulty=${q.difficulty || 1}}`,
-        sanitizeFallbackStem(q.stem_md || '(无题干)'),
-        '::::',
-        '',
-      );
-    }
-  }
-  return lines.join('\n');
 }
 
 function copyTreeVerified(sourceDir, targetDir) {
@@ -337,7 +313,7 @@ async function main() {
   const unitsByLecture = new Map(); // `${teacherId}\0${lectureId}` -> array of unitMeta entries
   const assignmentMeta = new Map();
   const publishedCourseSpecs = new Set();
-  const attemptToRun = new Map(); // v2 attempt_id -> v3 run_id
+  const migratedPapers = new Map(); // Verified v2 attempt and frozen question coordinates
   const warnings = [];
   const needsReview = [];
   let lessonSupportCourseItemsAdded = 0;
@@ -471,6 +447,9 @@ async function main() {
       'SELECT * FROM units ORDER BY CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END ASC, "order" ASC, updated_at DESC, id ASC',
     ).all();
     const preferredUnitDeclByLec = new Map();
+    const buildUnitMarkdown = makeLegacyUnitSourceReader(v2, hasTable, q =>
+      `::::question{id=${yamlScalar(q.id)} type=solve difficulty=${q.difficulty || 1}}\n${sanitizeFallbackStem(q.stem_md || '(无题干)')}\n::::`);
+
     for (const u of allV2UnitsRaw) {
       if (u.lecture_id) {
         const lk = `${u.teacher_id}\0${u.lecture_id}`;
@@ -1012,7 +991,7 @@ async function main() {
       }
 
       const runId = started.value.run.runId;
-      attemptToRun.set(att.id, runId);
+      if (paper) migratedPapers.set(att.id, { owner: att.student_id, runId, bindings: paper.bindings });
       migratedRuns += 1;
 
       const effectiveSubmittedAt = isSubmitted ? (att.submitted_at || att.frozen_at || att.last_activity_at || att.started_at || nowIso) : null;
@@ -1163,7 +1142,7 @@ async function main() {
     const v2Memos = v2.prepare('SELECT * FROM memos WHERE deleted_at IS NULL ORDER BY student_id ASC, seq ASC').all();
     const insertMemo = v3db.prepare(
       `INSERT INTO host_memos (memo_id, namespace_id, owner_principal_id, run_id, node_id, content, tags_json, created_at, memo_seq, origin_erasure_seq, recorded_at_utc)
-       VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
     );
 
     let migratedMemos = 0;
@@ -1175,13 +1154,13 @@ async function main() {
       const ownerKeyHash = hostMemoOwnerKeyHash(ns, m.student_id);
       const createdAt = m.created_at || nowIso;
       const recordedAt = m.recorded_at || createdAt;
-      const rawAnchor = safeJsonParse(m.anchor_json, { kind: 'none' });
-      const mappedRunId = m.anchor_attempt_id ? (attemptToRun.get(m.anchor_attempt_id) ?? null) : null;
-      const anchor =
-        rawAnchor && typeof rawAnchor === 'object' && rawAnchor.kind === 'question' && rawAnchor.attemptId && attemptToRun.has(rawAnchor.attemptId)
-          ? { ...rawAnchor, attemptId: runIdToUuid(attemptToRun.get(rawAnchor.attemptId)) }
-          : rawAnchor;
-      const context = safeJsonParse(m.context_json, null);
+      const { runId, nodeId, anchor, context } = restoreLegacyMemoSource({
+        owner: m.student_id,
+        attemptId: m.anchor_attempt_id,
+        anchor: safeJsonParse(m.anchor_json, null),
+        context: safeJsonParse(m.context_json, null),
+        papers: migratedPapers,
+      });
       const tags = safeJsonParse(m.tags_json, []);
       const metadata = {
         clientId,
@@ -1210,7 +1189,8 @@ async function main() {
         m.id,
         ns,
         m.student_id,
-        mappedRunId,
+        runId,
+        nodeId,
         m.text ?? '',
         JSON.stringify(metadata),
         createdAt,
