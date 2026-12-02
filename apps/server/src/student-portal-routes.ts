@@ -62,6 +62,7 @@ import {
   memoShareStateSchema,
   memoTagsSchema,
   studentRecordsQuerySchema,
+  lessonRestartRequestSchema,
   wrongQuestionsQuerySchema,
   type Memo,
   type MemoCreateText,
@@ -827,7 +828,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     }
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const parsed = courseAttemptRunRequestSchema.safeParse(body.data);
+    const parsed = z.union([lessonRestartRequestSchema, courseAttemptRunRequestSchema]).safeParse(body.data);
     if (!parsed.success) {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '讲练重做参数无效。' }, 400);
     }
@@ -838,7 +839,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
           auth.actor,
           c.req.param('id'),
           query.data.courseId,
-          parsed.data.runId,
+          parsed.data,
         ),
       });
     } catch (error) {

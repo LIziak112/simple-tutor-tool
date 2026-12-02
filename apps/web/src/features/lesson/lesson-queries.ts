@@ -1,8 +1,9 @@
+import { kernelAssignmentAttemptSchema } from "@tutor/contract";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { prepareLocalAttempt } from "@/features/persistence/attempt-reopen";
 import { useAttemptSessionEffects } from "@/features/persistence/use-attempt-session-effects";
 import { usePortalClients } from "@/features/runtime/portal-runtime";
-import { ApiError } from "@/lib/api-response";
+import { ApiError, callApiData } from "@/lib/api-response";
 
 import { useReplayableCreate } from "@/lib/use-replayable-create";
 
@@ -100,6 +101,28 @@ export function useRestartLesson(lectureId: string) {
         void queryClient.invalidateQueries({
           queryKey: ["student", "lesson", lectureId],
         });
+    },
+  });
+}
+
+export function useRedoCourseLesson(lectureId: string) {
+  const queryClient = useQueryClient();
+  const create = useReplayableCreate();
+  return useMutation({
+    mutationFn: ({ courseId, expectedAttemptId }: { courseId: string; expectedAttemptId: string }) =>
+      create([lectureId, courseId, expectedAttemptId], (operationId) =>
+        callApiData(kernelAssignmentAttemptSchema, () =>
+          fetch(`/api/student/lectures/${encodeURIComponent(lectureId)}/lesson/redo?courseId=${encodeURIComponent(courseId)}`, {
+            method: "POST",
+            credentials: "include",
+            headers: { "content-type": "application/json", "x-portal": "student" },
+            body: JSON.stringify({ expectedAttemptId, operationId }),
+          }),
+        ),
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["student", "lesson-landing"] });
+      void queryClient.invalidateQueries({ queryKey: ["student", "records"] });
     },
   });
 }

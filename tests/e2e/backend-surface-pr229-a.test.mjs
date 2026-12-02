@@ -49,7 +49,8 @@ async function syntheticServer(t) {
       method, headers: { cookie, 'x-portal': role, 'content-type': 'application/json' },
       ...(json === undefined ? {} : { body: JSON.stringify(json) }),
     });
-    const body = await response.json();
+    const body = response.headers.get('content-type')?.includes('application/json')
+      ? await response.json() : { ok: false, message: await response.text() };
     return { status: response.status, body, cookie: response.headers.get('set-cookie')?.split(';')[0] };
   }
   function session(role, cookie) {
@@ -173,4 +174,86 @@ test('#231 course detail, progress and the real member catalog share source and 
   await teacher.data(path + '/items/order', 'PUT', { ids: [material.id, practice.id] });
   await restart();
   await compareCatalog([material.id, practice.id]);
+});
+
+test('#232 a single published lesson has its own resumable and replayable course rounds', async t => {
+  const { pid, restart, tick, teacher, student } = await syntheticServer(t);
+  const member = await student('讲练成员');
+  const blocked = await student('讲练外人');
+  const publish = async (name, unit, stems, visible) => {
+    const folder = await teacher.data('/api/teacher/library/folders', 'POST', { name });
+    const imported = await teacher.data('/api/teacher/import/commit', 'POST', {
+      markdown: markdown('lesson', unit, '同名讲练', stems), folderId: folder.id,
+    });
+    const [lecture] = imported.lectures;
+    const course = await teacher.data('/api/teacher/courses', 'POST', { name });
+    const teacherPath = '/api/teacher/courses/' + course.id;
+    await teacher.data(teacherPath + '/members', 'POST', { studentIds: [member.id] });
+    const { added: [item] } = await teacher.data(teacherPath + '/items', 'POST', {
+      items: [{ kind: 'lecture', refId: lecture.id }], visible,
+    });
+    const route = '/api/student/lectures/' + lecture.id;
+    const suffix = '?courseId=' + course.id;
+    return { lecture, item, course, unitId: imported.unitId, teacherPath, route, action: name => route + '/lesson/' + name + suffix };
+  };
+  const left = await publish('讲练甲课程', 'lesson_left', ['甲课第一题私有标记', '甲课第二题私有标记'], true);
+  const right = await publish('讲练乙课程', 'lesson_right', ['乙课程的题'], false);
+  const landing = () => member.data(left.action('landing'));
+  const initial = await landing();
+  assert.deepEqual([initial.questionCount, initial.attempts.length, initial.summary], [2, 0, null]);
+  assert(!JSON.stringify(initial).includes('甲课第一题私有标记'));
+  const lectureDetail = await member.data(left.route + '?courseId=' + left.course.id);
+  assert.equal(lectureDetail.markdown, null);
+  const catalog = await member.data('/api/student/courses/' + left.course.id);
+  assert.deepEqual(catalog.items.map(({ id, kind }) => [id, kind]), [[left.item.id, 'lecture']]);
+  assert.equal((await blocked.raw(left.action('attempt'), 'POST', {})).status, 403);
+  assert.equal((await member.raw(right.action('landing'))).status, 404);
+  assert.equal((await member.raw(right.action('attempt'), 'POST', {})).status, 404);
+
+  const open = () => member.data(left.action('attempt'), 'POST', {});
+  const [first, duplicate] = await Promise.all([
+    open(), member.data(left.route + '/lesson/attempt', 'POST', {}),
+  ]);
+  assert.equal(first.runId, duplicate.runId);
+  assert.equal((await open()).attemptId, first.attemptId);
+  assert.equal((await member.raw(left.action('redo'), 'POST', { operationId: randomUUID(), expectedAttemptId: first.attemptId })).status, 409);
+  const firstBoot = await member.data('/api/kernel/runs/' + first.runId + '/bootstrap');
+  assert.deepEqual(firstBoot.publicItems.filter(item => item.kind.startsWith('ownclass.question.')).map(item => item.publicPayload.stemMd.trim()).sort(),
+    ['甲课第一题私有标记', '甲课第二题私有标记']);
+  assert(!JSON.stringify(firstBoot).includes('::::question'));
+  await deliver(member, first.runId, () => 'A');
+  await tick();
+  await member.data(left.action('submit'), 'POST', { runId: first.runId });
+  assert.equal((await landing()).summary.firstScore, 100);
+
+  const intent = { operationId: randomUUID(), expectedAttemptId: first.attemptId };
+  const redo = (body = intent) => member.data(left.action('redo'), 'POST', body);
+  assert.equal((await member.raw(left.route + '/lesson/restart', 'POST', intent)).status, 404);
+  assert.equal((await blocked.raw(left.action('redo'), 'POST', intent)).status, 403);
+  const [second, replay] = await Promise.all([redo(), redo({ ...intent, operationId: randomUUID() })]);
+  assert.notEqual(second.runId, first.runId);
+  assert.deepEqual(second, replay);
+  const drafted = await landing();
+  assert.deepEqual([drafted.summary.count, drafted.summary.submittedCount, drafted.summary.firstScore], [2, 1, 100]);
+  assert.notEqual(await restart(), pid);
+  assert.equal((await redo()).runId, second.runId);
+  assert.equal((await open()).runId, second.runId);
+  await deliver(member, second.runId, i => i === 0 ? 'A' : 'B');
+  await tick();
+  await member.data(left.action('submit'), 'POST', { runId: second.runId });
+  assert.equal((await redo()).runId, second.runId);
+  assert.equal((await member.raw(left.action('redo'), 'POST', { ...intent, expectedAttemptId: second.attemptId })).status, 409);
+  const finished = await landing();
+  assert.deepEqual(finished.attempts.map(row => [row.attemptId, row.score]), [[second.attemptId, 50], [first.attemptId, 100]]);
+  await restart();
+  assert.deepEqual(await landing(), finished);
+  for (const [round, score] of [[first, 100], [second, 50]]) {
+    const context = await member.data('/api/student/attempts/' + round.attemptId + '/context');
+    assert.deepEqual([context.runId, context.courseId, context.unitId, context.score], [round.runId, left.course.id, left.unitId, score]);
+  }
+  await teacher.data('/api/teacher/course-items/' + right.item.id, 'PATCH', { visible: true });
+  const other = await member.data(right.action('landing'));
+  assert.equal(other.questionCount, 1);
+  assert.deepEqual(other.attempts, []);
+  assert.equal((await member.raw(right.action('redo'), 'POST', { ...intent, operationId: randomUUID() })).status, 404);
 });
