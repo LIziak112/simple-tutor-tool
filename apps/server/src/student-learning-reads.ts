@@ -96,6 +96,24 @@ export async function readStudentLearning(
 
 type StudentLearning = Awaited<ReturnType<typeof readStudentLearning>>;
 
+type LearningNode = StudentLearning[number]['nodes'][number];
+
+export function learningQuestionMatches(node: LearningNode, reference: string): boolean {
+  return node.question !== null && [node.nodeId, node.questionKey, node.question.id].includes(reference);
+}
+
+/** Accept both the published record UUID and the already-authorized run identifier. */
+export function selectLearningQuestion(runs: StudentLearning, attemptRef: string, questionRef: string) {
+  const run = runs.find(({ record }) => record.attemptId === attemptRef || record.runId === attemptRef);
+  if (!run) return undefined;
+  const questions = run.nodes.filter(node => node.question !== null);
+  const matching = questions.filter(node => learningQuestionMatches(node, questionRef));
+  const node = matching[0];
+  if (matching.length !== 1 || !node?.question || !node.revision) return undefined;
+  return { run, node, question: node.question, revision: node.revision,
+    questionNo: questions.indexOf(node) + 1, questionCount: questions.length };
+}
+
 export function studentRecordRows(runs: StudentLearning, filters: StudentRecordsQuery) {
   const records = runs.map(r => r.record).filter(r =>
     (!filters.status || r.status === filters.status) && (!filters.sourceType || r.sourceType === filters.sourceType)

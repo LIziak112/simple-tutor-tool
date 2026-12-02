@@ -50,7 +50,7 @@ import {
   buildStudentQuickButtons,
 } from './contract-dto-builders.js';
 import { ensureAdvancedSchema, listDecryptedStudentAiConnections } from './advanced-portal-routes.js';
-import { readStudentLearning, studentRecordRows, studentWrongQuestions, studentNotebookQuestion, type AuthorizeLearningRead } from './student-learning-reads.js';
+import { readStudentLearning, selectLearningQuestion, studentRecordRows, studentWrongQuestions, studentNotebookQuestion, type AuthorizeLearningRead } from './student-learning-reads.js';
 import {
   MEMO_OUTBOX_ACCOUNT_CHANGED,
   MEMO_OUTBOX_ACCOUNT_HEADER,
@@ -1939,43 +1939,36 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       });
       return c.json({ ok: true, data: resolved });
     }
-    const row = db
-      .prepare(
-        `SELECT hla.run_id, hla.course_id, hla.unit_id, c.title AS course_title, u.title AS unit_title
-         FROM host_learning_attempts hla
-         LEFT JOIN host_courses c ON c.course_id = hla.course_id AND c.namespace_id = hla.namespace_id
-         LEFT JOIN host_library_units u ON u.id = hla.unit_id AND u.namespace_id = hla.namespace_id
-         WHERE hla.run_id = ? AND hla.namespace_id = ? AND hla.student_id = ? LIMIT 1`
-      )
-      .get(req.attemptId, auth.namespaceId, auth.principalId) as
-      | { run_id: string; course_id: string | null; unit_id: string | null; course_title: string | null; unit_title: string | null }
-      | undefined;
+    const runs = await readStudentLearning(handle, db, auth.actor, deps.authorizeLearningRead);
+    const target = selectLearningQuestion(runs, req.attemptId, req.questionId);
+    c.header('Cache-Control', 'private, no-store');
+    if (!target) return c.json({ ok: false, error: 'NOT_FOUND', message: '题目来源不存在或无权访问。' }, 404);
+    if (req.expectedQuestionRevisionId !== undefined && req.expectedQuestionRevisionId !== target.revision) {
+      return c.json({ ok: false, error: 'QUESTION_REVISION_CHANGED', message: '冻结题版本不匹配。' }, 409);
+    }
+    const { run, node, question, revision, questionNo, questionCount } = target;
     const resolved = learningContextSchema.parse({
       schemaVersion: 1,
       content: {
-        courseId: row?.course_id ?? null,
-        unitId: row?.unit_id ?? null,
+        courseId: run.source.courseId,
+        unitId: node.questionOrigin?.unitId ?? run.source.unitId,
         lectureId: null,
         sectionId: null,
-        questionId: req.questionId,
+        questionId: question.id,
         titles: {
-          course: row?.course_title ?? null,
-          unit: row?.unit_title ?? null,
+          course: run.source.courseName,
+          unit: node.questionOrigin?.unitTitle ?? run.source.unitTitle,
           lecture: null,
         },
       },
       session: {
-        attemptId: req.attemptId,
-        questionRevisionId: req.expectedQuestionRevisionId ?? `rev:${req.questionId}`,
-        questionNo: 1,
-        questionCount: 1,
+        attemptId: run.record.attemptId,
+        questionRevisionId: revision,
+        questionNo,
+        questionCount,
         settlementSeq: null,
       },
-      view: {
-        surface: req.surface,
-        layout: null,
-        viewId: `${req.surface}:${req.attemptId}`,
-      },
+      view: { surface: req.surface, layout: null, viewId: `${req.surface}:${run.record.attemptId}` },
       deviceId: null,
     });
     return c.json({ ok: true, data: resolved });

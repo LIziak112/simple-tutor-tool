@@ -18,7 +18,7 @@ import { readHostMemoPresentation } from './memo-media-service.js';
 import { publicStudentId } from './contract-dto-builders.js';
 import { ensureStageCSchema } from './teacher-portal-routes.js';
 import { CourseLearningError, type CourseLearningService } from './course-learning-service.js';
-import { readStudentLearning, type AuthorizeLearningRead } from './student-learning-reads.js';
+import { learningQuestionMatches as matches, readStudentLearning, selectLearningQuestion, type AuthorizeLearningRead } from './student-learning-reads.js';
 
 const rowSchema = z.object({ memo_id: z.string().min(1), content: z.string(), tags_json: z.string(),
   created_at: z.string().min(1), memo_seq: z.number().int().positive(), recorded_at_utc: z.string().min(1) });
@@ -44,9 +44,6 @@ function format(row: MemoRow): Memo {
     context: metadata.context, deviceId: metadata.deviceId, ...readHostMemoPresentation(row.tags_json, row.content),
     anchor: metadata.anchor, tags: metadata.tags, source: metadata.source, device: metadata.device,
     createdAt: row.created_at, recordedAt: row.recorded_at_utc });
-}
-function matches(node: LearningNode, questionId: string): boolean {
-  return node.question !== null && [node.nodeId, node.questionKey, node.question.id].includes(questionId);
 }
 function label(value: string): string { return value.trim().slice(0, MEMO_ANCHOR_LABEL_MAX) || '学习来源'; }
 
@@ -76,17 +73,15 @@ export class HostMemoService {
     const anchor = memo.anchor;
     if (anchor.kind !== 'question') return { kind: 'unavailable' };
     const runs = await readStudentLearning(this.deps.handle, this.deps.getDb(), actor, this.deps.authorizeLearningRead);
-    const run = runs.find(({ record }) => record.attemptId === anchor.attemptId || record.runId === anchor.attemptId);
-    if (!run) return { kind: 'unavailable' };
-    const selected = run.nodes.filter(node => matches(node, anchor.questionId));
-    const node = selected[0];
-    if (!node?.question || selected.length !== 1) return { kind: 'unavailable' };
+    const selected = selectLearningQuestion(runs, anchor.attemptId, anchor.questionId);
+    if (!selected) return { kind: 'unavailable' };
+    const { run, node, question, revision, questionNo, questionCount } = selected;
     const session = memo.context?.session;
-    if (session && (session.attemptId !== run.record.attemptId || session.questionRevisionId !== node.revision
-      || session.questionNo !== run.nodes.indexOf(node) + 1 || session.questionCount !== run.nodes.length
+    if (session && (session.attemptId !== run.record.attemptId || session.questionRevisionId !== revision
+      || session.questionNo !== questionNo || session.questionCount !== questionCount
       || memo.context?.content.questionId && !matches(node, memo.context.content.questionId))) return { kind: 'unavailable' };
     return memoSourceTargetSchema.parse({
-      kind: 'attempt', attemptId: run.record.attemptId, questionId: node.question.id, replaced: false,
+      kind: 'attempt', attemptId: run.record.attemptId, questionId: question.id, replaced: false,
     });
   }
 
