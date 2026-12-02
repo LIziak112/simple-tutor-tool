@@ -68,9 +68,24 @@ export interface MultiKernelHostBundle {
 const MAX_TOOL_TTL_MS = 3_600_000;
 const MIN_TOOL_TTL_MS = 1_000;
 const MAX_SCALAR_DRAFT_CHARS = 128 * 1024;
+const MAX_INK_DRAFT_CHARS = 512 * 1024;
+const INK_DRAFT_SLOT_SUFFIX = '__ink';
 
 function isValidKernelId(v: unknown): v is string {
   return typeof v === 'string' && v.length > 0 && v.length <= 128 && KERNEL_ID_PATTERN.test(v);
+}
+
+function isBoundedInkDraftJson(raw: string): boolean {
+  if (raw === '') return true;
+  if (raw.length > MAX_INK_DRAFT_CHARS) return false;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false;
+    const strokes = Reflect.get(parsed, 'strokes');
+    return Array.isArray(strokes) && strokes.length <= 5_000;
+  } catch {
+    return false;
+  }
 }
 
 export function authorityStorePathForDatabase(databasePath: string): string {
@@ -337,7 +352,12 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
         const frozenKey = slot.itemRef
           ? `${slot.itemRef.itemId}@${slot.itemRef.version}`
           : `${check.spec.specId}@${check.spec.version}`;
-        validFrozenKeys.add(`${node.nodeId}|${frozenKey}|${slot.slotId}`);
+        if (slot.acceptKinds.includes('scalar')) {
+          validFrozenKeys.add(`${node.nodeId}|${frozenKey}|${slot.slotId}`);
+        }
+        if (slot.acceptKinds.includes('artifact_ref') && slot.artifactDriverId === 'ownclass.ink') {
+          validFrozenKeys.add(`${node.nodeId}|${frozenKey}|${slot.slotId}${INK_DRAFT_SLOT_SUFFIX}`);
+        }
       }
     }
     const drafts = allDrafts.filter((d) =>
@@ -377,9 +397,26 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       );
     }
 
+    const isInkChannel = slotIdRaw.endsWith(INK_DRAFT_SLOT_SUFFIX);
+    const baseSlotId = isInkChannel
+      ? slotIdRaw.slice(0, -INK_DRAFT_SLOT_SUFFIX.length)
+      : slotIdRaw;
     const nodeSpec = check.spec.nodes.find((n) => n.nodeId === nodeIdRaw);
-    const slotSpec = nodeSpec?.slots.find((s) => s.slotId === slotIdRaw);
-    if (!nodeSpec || !slotSpec || !slotSpec.acceptKinds.includes('scalar')) {
+    const slotSpec = nodeSpec?.slots.find((s) => s.slotId === baseSlotId);
+    if (!nodeSpec || !slotSpec) {
+      return c.json(
+        { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Slot not found in frozen run spec.', retryable: false } },
+        404
+      );
+    }
+    if (isInkChannel) {
+      if (!slotSpec.acceptKinds.includes('artifact_ref') || slotSpec.artifactDriverId !== 'ownclass.ink') {
+        return c.json(
+          { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Handwriting ink slot not bound in frozen run spec.', retryable: false } },
+          404
+        );
+      }
+    } else if (!slotSpec.acceptKinds.includes('scalar')) {
       return c.json(
         { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Scalar slot not found in frozen run spec.', retryable: false } },
         404
@@ -397,21 +434,23 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     const mutationId = String(body.data['mutationId'] ?? '');
     const payloadSchemaVersion = Number(body.data['payloadSchemaVersion'] ?? 1);
     const draftRaw = body.data['draft'];
+    const isDraftValid =
+      typeof draftRaw === 'string' &&
+      (isInkChannel ? isBoundedInkDraftJson(draftRaw) : draftRaw.length <= MAX_SCALAR_DRAFT_CHARS);
     if (
       !Number.isInteger(expectedRevision) ||
       expectedRevision < 0 ||
       !isValidKernelId(mutationId) ||
       !Number.isInteger(payloadSchemaVersion) ||
       payloadSchemaVersion < 1 ||
-      typeof draftRaw !== 'string' ||
-      draftRaw.length > MAX_SCALAR_DRAFT_CHARS
+      !isDraftValid
     ) {
       return c.json(
         {
           ok: false,
           error: {
             code: 'VALIDATION_FAILED',
-            message: 'Invalid expectedRevision, mutationId, payloadSchemaVersion, or scalar draft string.',
+            message: 'Invalid expectedRevision, mutationId, payloadSchemaVersion, or draft payload.',
             retryable: false,
           },
         },
@@ -423,7 +462,7 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       ? `${slotSpec.itemRef.itemId}@${slotSpec.itemRef.version}`
       : `${check.spec.specId}@${check.spec.version}`;
     const serverOriginErasureSeq = authorityStore.getLatestErasureSeq() + 1;
-    const scopeKey = `${auth.actor.namespaceId}|${check.learnerOpaqueId}|${check.runId}|${nodeSpec.nodeId}|${frozenItemKey}|${slotSpec.slotId}`;
+    const scopeKey = `${auth.actor.namespaceId}|${check.learnerOpaqueId}|${check.runId}|${nodeSpec.nodeId}|${frozenItemKey}|${slotIdRaw}`;
 
     const res = annotationStore.saveSlotDraft({
       scopeKey,
@@ -432,7 +471,7 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       runId: check.runId,
       nodeId: nodeSpec.nodeId,
       frozenItemKey,
-      slotId: slotSpec.slotId as SlotId,
+      slotId: slotIdRaw as SlotId,
       originErasureSeq: serverOriginErasureSeq,
       expectedRevision,
       mutationId,
