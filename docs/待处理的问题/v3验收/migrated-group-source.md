@@ -20,6 +20,20 @@
 - [ ] 两组共用材料不重复造材料；不含组的普通题仍可编辑和重新发布。
 - [ ] 教师重开或重新发布不会把同卷内容丢失。学生组级材料的公开投影另行验证，不以教师原文存在作为其通过证据。
 
+## 架构验收（与功能标准同时满足）
+
+**适用范围：** 历史迁入。旧库只作导入输入；读回不依赖旧库在线。
+
+- [ ] **责任与接口：** 源材料、组、子题及其顺序在宿主内容导入侧恢复为一份可重解析的规范内容；复用现有 DSL 解析和编译入口，从它生成冻结内容。
+- [ ] **拒绝的补丁：** 不得在学生页面重新拼 Markdown、把材料复制到每个子题，或另建一套只供迁入旧卷使用的解析器。
+- [ ] **验收证据：** 取回迁入与原生导入的教师源文，分别经同一解析/编译链核对材料、组、稳定引用及顺序；编辑后再发布仍保持关系。
+
+修复 PR 须指出事实由谁写、经哪个接口读、在哪一层验证。优先复用现有接口；保持单向依赖，不跨层直写或复制另一套实现。若改变外部契约，先更新对应共享 schema，在 HTTP 或存储边界校验。 宿主专属映射留在 OwnClass；若缺跨宿主通用保证，用宿主无关失败用例在 learning-kernel 解决，宿主锁定验证过的不可变产物，不在本仓复制内核。
+
+实现提交须附 `npm run build && npm run gate:all` 的实际结果（锁、纯度、依赖方向和类型），以及本项正反例。触及 32 个锁定文件须事先获人工 CCR；本验收单不是批准。功能表现正确但越层，或仅门禁绿而行为未证实，均不通过。
+
+架构依据：[`AGENTS.md:5`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/AGENTS.md#L5)、[`scripts/migrate-v2-to-v3.mjs:97`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/scripts/migrate-v2-to-v3.mjs#L97)、[`packages/ownclass-plugins/src/compilers/md-dsl-compiler.ts:219`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/packages/ownclass-plugins/src/compilers/md-dsl-compiler.ts#L219)。
+
 ## 证据边界与代码定位
 
 本项基于合成旧库与隔离目标库；没有检查真实师生数据，没有完成生产迁移或回填验收。 此文档定义如何验收，不代表以下问题已经修复。
