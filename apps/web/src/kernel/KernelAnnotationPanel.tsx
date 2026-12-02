@@ -643,19 +643,7 @@ export function KernelQuestionInkOverlay({
   };
 
   if (!captureActive && snap.visibleStrokeCount === 0 && snap.activeStroke === null) {
-    return (
-      <canvas
-        ref={canvasRef}
-        width={1000}
-        height={QUESTION_OVERLAY_LOGICAL_HEIGHT}
-        aria-hidden="true"
-        data-testid={`question-ink-canvas-${nodeId}`}
-        data-capture-active="false"
-        data-stroke-count="0"
-        data-active-stroke="false"
-        className="pointer-events-none absolute inset-0 z-10 h-full w-full opacity-0"
-      />
-    );
+    return null;
   }
 
   return (
