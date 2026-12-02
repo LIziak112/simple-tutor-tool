@@ -3,7 +3,7 @@
 import json
 import re
 import sys
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -33,7 +33,15 @@ def mounted(browser, case):
             expect(page.get_by_text("编目甲讲义", exact=True)).to_be_visible()
             expect(page.get_by_text(re.compile(r"被 1 个课程引用"))).to_be_visible()
             search = page.get_by_label("搜索资源库")
-            search.fill("乙讲义")
+            def is_search(response):
+                url = urlsplit(response.url)
+                return (url.path == "/api/teacher/library/lectures"
+                        and parse_qs(url.query).get("q") == ["乙讲义"])
+
+            with page.expect_response(is_search) as filtered:
+                search.fill("乙讲义")
+            assert filtered.value.ok
+            assert [row["title"] for row in filtered.value.json()["data"]["lectures"]] == ["编目乙讲义"]
             expect(page.get_by_text("编目乙讲义", exact=True)).to_be_visible()
             expect(page.get_by_text("编目甲讲义", exact=True)).to_have_count(0)
             page.get_by_role("checkbox", name="选择讲义 编目乙讲义").check()
@@ -42,6 +50,57 @@ def mounted(browser, case):
             page.keyboard.press("Escape")
             page.get_by_role("button", name="编辑讲义 编目乙讲义").click()
             expect(page.get_by_text("未分类正文", exact=False).first).to_be_visible()
+            return {}
+        if case["action"] == "authoring":
+            cookie = case["cookie"].split("=", 1)
+            context.add_cookies([{"name": cookie[0], "value": cookie[1], "url": origin}])
+            page.goto(origin + "/t/library")
+            page.get_by_text("author_scope", exact=True).first.click()
+            question_id = case["questionId"]
+            edit = page.get_by_role("button", name=f"编辑题目 {question_id}", exact=True)
+            edit.click()
+            dialog = page.get_by_role("dialog")
+            editor = dialog.locator(".cm-content")
+            expect(editor).to_contain_text("甲题修订")
+            editor.fill(case["revisedQuestion"])
+            dialog.get_by_role("button", name="保存", exact=True).click()
+            expect(dialog.get_by_role("status")).to_contain_text("已保存为 v2")
+            dialog.get_by_role("button", name="关闭", exact=True).last.click()
+            edit.click()
+            expect(editor).to_contain_text("教师浏览器改题")
+            dialog.get_by_role("button", name="关闭", exact=True).last.click()
+            question_row = page.locator("tbody tr").filter(has=edit)
+            expect(question_row.get_by_text("v2", exact=True)).to_be_visible()
+
+            with page.expect_download() as practice_pack:
+                page.get_by_role("button", name="导出教学包 author_scope", exact=True).click()
+            assert practice_pack.value.suggested_filename.endswith(".zip")
+            page.get_by_role("tab", name="讲义库").click()
+            page.get_by_role("button", name="编辑讲义 讲义修订", exact=True).click()
+            expect(editor).to_contain_text("保存后的内容")
+            editor.fill(case["revisedLecture"])
+            dialog.get_by_role("button", name="保存", exact=True).click()
+            expect(dialog.get_by_role("status")).to_contain_text("已保存")
+            dialog.get_by_role("button", name="关闭", exact=True).last.click()
+            updated = page.get_by_role("button", name="编辑讲义 教师浏览器改讲义", exact=True)
+            updated.click()
+            expect(editor).to_contain_text("教师浏览器改正文")
+            dialog.get_by_role("button", name="关闭", exact=True).last.click()
+            with page.expect_download() as lecture_pack:
+                page.get_by_role("button", name="导出教学包 教师浏览器改讲义", exact=True).click()
+            assert lecture_pack.value.suggested_filename.endswith(".zip")
+            page.get_by_role("tab", name="题库").click()
+            page.get_by_text("author_scope", exact=True).first.click()
+            up = page.get_by_role("button", name=f"上移题目 {question_id}", exact=True)
+            up.click()
+            expect(up).to_be_disabled()
+            page.get_by_role("button", name=f"删除题目 {question_id}", exact=True).click()
+            page.get_by_role("button", name="确认删除", exact=True).click()
+            expect(edit).to_have_count(0)
+            page.reload()
+            page.get_by_text("author_scope", exact=True).first.click()
+            expect(page.get_by_role("button", name="编辑题目 author_scope_2", exact=True)).to_be_visible()
+            expect(edit).to_have_count(0)
             return {}
         login(page, origin, case)
         unit_path = f"/p/learn/courses/{case['courseId']}/units/{case['unitId']}"

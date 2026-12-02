@@ -177,6 +177,8 @@ test('#235 authoring revisions keep frozen answers, and both real teaching packs
   assert(detail.markdown.includes(src));
   const image = await destination.raw('/' + src);
   assert.deepEqual(Buffer.from(await image.arrayBuffer()), PNG);
+  if (chromium) target.browser({ action: 'authoring', cookie: destination.cookie, questionId: first.id,
+    revisedQuestion: question(first.id, '教师浏览器改题'), revisedLecture: '# 教师浏览器改讲义\n\n教师浏览器改正文。' });
   await teacher.data(questionApi(first.id), 'DELETE');
   assert.notEqual(await source.restart(), source.pid);
   assert.equal((await teacher.raw(questionApi(first.id))).status, 404);

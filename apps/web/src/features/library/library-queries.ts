@@ -22,7 +22,7 @@ export function useLibraryFolders() {
   });
 }
 
-/** 列表 query key：kind + 文件夹 + 回收站开关（q 由前端过滤，不参与 key） */
+/** 列表 query key：kind + 文件夹 + 回收站开关 + 搜索词 */
 export function libraryListKey(
   kind: "lectures" | "units",
   params: LibraryListParams,
@@ -34,6 +34,7 @@ export function libraryListKey(
     {
       folderId: params.folderId === undefined ? "all" : params.folderId,
       deleted: params.deleted === true,
+      q: params.q?.trim() || null,
     },
   ] as const;
 }

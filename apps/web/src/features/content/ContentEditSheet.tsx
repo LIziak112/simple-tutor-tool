@@ -131,6 +131,7 @@ export function QuestionEditSheet({
       setServerIssues(null);
       setServerError(null);
       void queryClient.invalidateQueries({ queryKey: contentTreeKey });
+      void queryClient.invalidateQueries({ queryKey: ["teacher", "library"] });
       void queryClient.invalidateQueries({
         queryKey: ["teacher", "question", questionId],
       });
@@ -357,6 +358,7 @@ export function LectureEditSheet({
       setServerIssues(null);
       setServerError(null);
       void queryClient.invalidateQueries({ queryKey: contentTreeKey });
+      void queryClient.invalidateQueries({ queryKey: ["teacher", "library"] });
       void queryClient.invalidateQueries({
         queryKey: ["teacher", "lecture", lectureId],
       });
