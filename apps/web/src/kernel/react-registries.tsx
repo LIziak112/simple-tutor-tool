@@ -1,25 +1,18 @@
-/**
- * OwnClass v3 Real React TSX Registries
- *
- * Truly imports and mounts OwnClass's real production components:
- * - `RichMarkdown` (`@/features/markdown/RichMarkdown`) -> BlockRendererRegistry
- * - `InkPad` (`./KernelInkPad` (`@ownclass/ink-kit`)) -> ToolMountRegistry (`ownclass.ink`, exclusiveGroup='pointer-capture')
- * - `AnnotationLayer` (`./KernelAnnotationPanel` (`annotation.db`)) -> ToolMountRegistry (`ownclass.annotation`, exclusiveGroup='pointer-capture')
- * - Scalar Input (`choice` / `multi` / `judge` / `fill` / `final`) -> ToolMountRegistry (`ownclass.scalar`)
- */
 import type { RunId } from '@learning-kernel/core';
 import {
+  type BlockRenderItem,
   BlockRendererRegistry,
   type OwnClassKernelClient,
   ToolMountRegistry,
 } from '@ownclass/web-sdk';
+import { slotNumberedContentOf } from '@tutor/md-dsl';
 import { Highlighter, PenLine, Sparkles } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
 import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
 import { KernelInkPad, type KernelInkDoc } from './KernelInkPad.js';
-import { toSafePublicProps } from './ownclass-registries.js';
+import { extractNestedBlockItems, toSafePublicProps } from './ownclass-registries.js';
 
 export interface KernelToolExtra {
   readonly runId: RunId;
@@ -42,7 +35,18 @@ const TOOL_TRIGGER_IDLE =
 const TOOL_TRIGGER_ACTIVE =
   'border-primary bg-[var(--surface-selected)] text-primary shadow-2xs';
 
-/** Real React BlockRendererRegistry backed by OwnClass's `RichMarkdown` pipeline. */
+function extractMaterialSlotIds(rawSlots: unknown): readonly { readonly id: string }[] {
+  if (!Array.isArray(rawSlots)) return [];
+  const out: { readonly id: string }[] = [];
+  for (const s of rawSlots) {
+    if (typeof s === 'object' && s !== null && typeof Reflect.get(s, 'id') === 'string') {
+      const id = String(Reflect.get(s, 'id')).trim();
+      if (id.length > 0) out.push({ id });
+    }
+  }
+  return out;
+}
+
 export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
   const reg = new BlockRendererRegistry<ReactNode>();
 
@@ -54,8 +58,11 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
       const props = toSafePublicProps(ctx.item.publicPayload);
       const title =
         typeof props['title'] === 'string' ? props['title'] : undefined;
-      const contentMd =
+      const rawContentMd =
         typeof props['contentMd'] === 'string' ? props['contentMd'] : '';
+      const slots = extractMaterialSlotIds(props['slots']);
+      const contentMd = slotNumberedContentOf(rawContentMd, slots);
+      const children: readonly BlockRenderItem[] = extractNestedBlockItems(props['children']);
       return (
         <section
           className="space-y-2.5 text-[15px] leading-[1.75] text-foreground"
@@ -64,7 +71,16 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
           {title ? (
             <h3 className="text-sm font-semibold text-foreground">{title}</h3>
           ) : null}
-          <RichMarkdown source={contentMd} />
+          {contentMd ? <RichMarkdown source={contentMd} /> : null}
+          {children.length > 0 ? (
+            <div className="space-y-3">
+              {children.map((child, idx) => (
+                <div key={`${child.itemId}-${idx}`}>
+                  {ctx.renderBlock?.(child)}
+                </div>
+              ))}
+            </div>
+          ) : null}
         </section>
       );
     },
@@ -97,19 +113,40 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
     supportsAnnotations: false,
     render: (ctx) => {
       const props = toSafePublicProps(ctx.item.publicPayload);
+      const label =
+        typeof props['label'] === 'string' ? props['label'] : undefined;
       const title =
         typeof props['title'] === 'string' ? props['title'] : undefined;
       const introMd =
         typeof props['introMd'] === 'string' ? props['introMd'] : '';
+      const children: readonly BlockRenderItem[] = extractNestedBlockItems(props['children']);
       return (
         <div
-          className="rounded-md border-l-2 border-primary/50 pl-3"
+          className="space-y-2.5 rounded-md border-l-2 border-primary/50 pl-3"
           data-block-kind={ctx.item.kind}
         >
-          {title ? (
-            <div className="text-sm font-medium text-foreground">{title}</div>
+          {label || title ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {label ? (
+                <span className="rounded-md bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
+                  {label}
+                </span>
+              ) : null}
+              {title ? (
+                <div className="text-sm font-medium text-foreground">{title}</div>
+              ) : null}
+            </div>
           ) : null}
           {introMd ? <RichMarkdown source={introMd} /> : null}
+          {children.length > 0 ? (
+            <div className="space-y-3 pt-1">
+              {children.map((child, idx) => (
+                <div key={`${child.itemId}-${idx}`}>
+                  {ctx.renderBlock?.(child)}
+                </div>
+              ))}
+            </div>
+          ) : null}
         </div>
       );
     },
@@ -158,19 +195,12 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
   return reg;
 }
 
-/**
- * Real React ToolMountRegistry wiring `InkPad` & `AnnotationLayer` with:
- * - Configurable trigger placement (`page-header` OR `block-header`)
- * - Lazy surface mounting (`activationMode: 'toggle'`)
- * - Shared `exclusiveGroup: 'pointer-capture'` so InkPad & AnnotationLayer never fight over touch/pen events
- */
 export function createReactToolMountRegistry(): ToolMountRegistry<
   ReactNode,
   KernelToolExtra
 > {
   const reg = new ToolMountRegistry<ReactNode, KernelToolExtra>();
 
-  // 1. Hand-writing InkPad tool (supports page-header OR block-header trigger, renders in slot-inline)
   reg.register({
     toolId: 'ownclass.ink',
     displayName: '手写作答',
@@ -208,7 +238,6 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
     ),
   });
 
-  // 2. Question Stem AnnotationLayer tool (supports page-header OR block-header trigger, renders in block-overlay)
   reg.register({
     toolId: 'ownclass.annotation',
     displayName: '圈画题干',
@@ -245,7 +274,6 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
       ) : null,
   });
 
-  // 3. Plane 2 Cognitive AI Companion & Memory Panel (backed by cognitive.db)
   reg.register({
     toolId: 'ownclass.ai_companion',
     displayName: 'AI 伴学与记忆',
