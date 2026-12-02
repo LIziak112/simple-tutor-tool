@@ -1,14 +1,6 @@
-/**
- * OwnClass v3 Tactile Slot Input Renderers (`createReactSlotInputRegistry`)
- *
- * Hardened (Subagent #7 Remediation):
- * - Matches canonical `@tutor/contract` types: `multi`, `choice`, `judge`, `response`, `solve`, `apply`, `find-error`.
- * - Uses native `<input type="radio" className="sr-only" />` inside styled `<label>` cards for
- *   full WAI-ARIA arrow-key navigation & roving focus, plus `focus-within` / `focus-visible` rings.
- * - Proper `<label htmlFor={inputId}>` + `id={inputId}` + `aria-describedby` associations.
- * - Accurate placeholder distinction: final-answer cue for `solve`/`apply`/`find-error` vs prose cue for `response`.
- */
 import {
+  decodeMatchingAnswerScalar,
+  encodeMatchingAnswerScalar,
   optionIndexToLetter,
   SlotInputRegistry,
   toggleMultiChoiceValue,
@@ -33,10 +25,226 @@ const FINAL_ANSWER_HANDWRITTEN_TYPES = new Set([
   'find-error',
 ]);
 
+function summarizePlainPreview(md: string, maxChars = 68): string {
+  const oneLine = md.replace(/\s+/g, ' ').trim();
+  if (oneLine.length <= maxChars) return oneLine;
+  return `${oneLine.slice(0, maxChars - 1)}…`;
+}
+
 export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
   const registry = new SlotInputRegistry<ReactNode>();
 
-  // 1. Single-Choice Tactile Option Cards (native radio inputs for full WAI-ARIA keyboard support)
+  registry.register({
+    id: 'ownclass.input.matching',
+    priority: 110,
+    matches: (ctx) =>
+      ctx.meta.questionType === 'matching' &&
+      ctx.meta.matchingOptions.length > 0 &&
+      ctx.meta.matchingSlots.length > 0,
+    render: (ctx) => {
+      const pairs = decodeMatchingAnswerScalar(ctx.value);
+      const { matchingSlots, matchingOptions, matchingAllowRepeat } = ctx.meta;
+      const optionById = new Map(matchingOptions.map((o, idx) => [o.id, { ...o, letter: optionIndexToLetter(idx) }]));
+      const slotOrdinalById = new Map(matchingSlots.map((s) => [s.id, s.ordinal]));
+
+      const assignedSlotsByOptionId = new Map<string, string[]>();
+      for (const s of matchingSlots) {
+        const chosen = pairs[s.id];
+        if (chosen && optionById.has(chosen)) {
+          const list = assignedSlotsByOptionId.get(chosen) ?? [];
+          list.push(s.id);
+          assignedSlotsByOptionId.set(chosen, list);
+        }
+      }
+
+      const filledCount = matchingSlots.filter((s) => {
+        const chosen = pairs[s.id];
+        return Boolean(chosen && optionById.has(chosen));
+      }).length;
+
+      const handleSelectSlot = (targetSlotId: string, nextOptionId: string) => {
+        const nextPairs: Record<string, string> = { ...pairs };
+        if (!nextOptionId) {
+          delete nextPairs[targetSlotId];
+        } else {
+          if (!matchingAllowRepeat) {
+            for (const [existingSlot, existingOpt] of Object.entries(nextPairs)) {
+              if (existingSlot !== targetSlotId && existingOpt === nextOptionId) {
+                delete nextPairs[existingSlot];
+              }
+            }
+          }
+          nextPairs[targetSlotId] = nextOptionId;
+        }
+        ctx.onChange(encodeMatchingAnswerScalar(nextPairs));
+      };
+
+      const handleClearAll = () => {
+        ctx.onChange('');
+      };
+
+      return (
+        <div className="space-y-4" data-slot-renderer="ownclass.input.matching">
+          <div
+            role="region"
+            aria-label="配对候选项池"
+            className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/45 p-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-foreground">
+                  候选项池（共 {matchingOptions.length} 项）
+                </span>
+                <span className="rounded-md border border-[var(--border-hairline)] bg-card px-2 py-0.5 text-[11px] text-muted-foreground">
+                  {matchingAllowRepeat ? '可重复选用' : '每项限选一次'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                <span>
+                  已配对 {filledCount} / {matchingSlots.length} 空
+                </span>
+                {filledCount > 0 && !ctx.disabled ? (
+                  <button
+                    type="button"
+                    onClick={handleClearAll}
+                    className="rounded-md border border-[var(--border-control)] bg-card px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                  >
+                    清空全部
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            <ol className="space-y-2">
+              {matchingOptions.map((opt, idx) => {
+                const letter = optionIndexToLetter(idx);
+                const boundSlotIds = assignedSlotsByOptionId.get(opt.id) ?? [];
+                const isUsed = boundSlotIds.length > 0;
+                const boundLabel = boundSlotIds
+                  .map((sid) => `第 ${slotOrdinalById.get(sid) ?? sid} 空`)
+                  .join('、');
+                return (
+                  <li
+                    key={opt.id}
+                    data-option-id={opt.id}
+                    className={`flex items-start gap-3 rounded-lg border px-3 py-2.5 text-sm leading-relaxed transition-colors ${
+                      isUsed
+                        ? 'border-primary/45 bg-[var(--surface-selected)]/70'
+                        : 'border-[var(--border-hairline)] bg-card'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold ${
+                        isUsed
+                          ? 'bg-primary text-primary-foreground'
+                          : 'border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-muted-foreground'
+                      }`}
+                    >
+                      {letter}
+                    </span>
+                    <div className="min-w-0 flex-1 text-foreground">
+                      <RichMarkdown source={opt.text} />
+                    </div>
+                    {isUsed ? (
+                      <span className="shrink-0 rounded-md border border-primary/30 bg-card px-2 py-0.5 text-[11px] font-medium text-primary tabular-nums">
+                        已选：{boundLabel}
+                      </span>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ol>
+          </div>
+
+          <fieldset className="space-y-2.5">
+            <legend className="text-xs font-semibold text-foreground">
+              逐空选择配对项
+            </legend>
+            <div className="space-y-2.5">
+              {matchingSlots.map((mSlot) => {
+                const selectId = `match-${ctx.nodeId}-${ctx.slot.slotId}-${mSlot.id}`;
+                const chosenId = pairs[mSlot.id] ?? '';
+                const chosenMeta = chosenId ? optionById.get(chosenId) : undefined;
+
+                return (
+                  <div
+                    key={mSlot.id}
+                    className={`space-y-2 rounded-xl border p-3 transition-colors ${
+                      chosenMeta
+                        ? 'border-primary/50 bg-[var(--surface-selected)]/40'
+                        : 'border-[var(--border-control)] bg-card'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <label
+                        htmlFor={selectId}
+                        className="inline-flex min-w-[4.5rem] shrink-0 items-center rounded-md bg-[var(--surface-subtle)] px-2.5 py-1 text-xs font-semibold text-foreground tabular-nums"
+                      >
+                        第 {mSlot.ordinal} 空
+                      </label>
+                      <select
+                        id={selectId}
+                        aria-label={`第 ${mSlot.ordinal} 空配对选择`}
+                        disabled={ctx.disabled}
+                        value={chosenMeta ? chosenId : ''}
+                        onChange={(e) => handleSelectSlot(mSlot.id, e.target.value)}
+                        className="min-h-10 max-md:min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5 text-sm text-foreground shadow-2xs transition-colors focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/30 disabled:opacity-60"
+                      >
+                        <option value="">— 请选择候选项 —</option>
+                        {matchingOptions.map((opt, idx) => {
+                          const letter = optionIndexToLetter(idx);
+                          const boundSlots = assignedSlotsByOptionId.get(opt.id) ?? [];
+                          const occupiedByOther =
+                            !matchingAllowRepeat &&
+                            boundSlots.some((sid) => sid !== mSlot.id);
+                          const otherSlotOrdinal = occupiedByOther
+                            ? slotOrdinalById.get(boundSlots.find((sid) => sid !== mSlot.id)!)
+                            : undefined;
+                          const suffix = occupiedByOther
+                            ? `（已选入第 ${otherSlotOrdinal ?? ''} 空）`
+                            : '';
+                          return (
+                            <option
+                              key={opt.id}
+                              value={opt.id}
+                              disabled={occupiedByOther}
+                            >
+                              {letter}. {summarizePlainPreview(opt.text)}{suffix}
+                            </option>
+                          );
+                        })}
+                      </select>
+                      {chosenMeta && !ctx.disabled ? (
+                        <button
+                          type="button"
+                          aria-label={`清空第 ${mSlot.ordinal} 空`}
+                          onClick={() => handleSelectSlot(mSlot.id, '')}
+                          className="min-h-9 max-md:min-h-11 shrink-0 rounded-lg border border-[var(--border-control)] bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                        >
+                          清空
+                        </button>
+                      ) : null}
+                    </div>
+
+                    {chosenMeta ? (
+                      <div className="rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2 text-xs leading-relaxed text-foreground">
+                        <span className="mr-1.5 font-mono font-semibold text-primary">
+                          {chosenMeta.letter}.
+                        </span>
+                        <RichMarkdown source={chosenMeta.text} className="inline [&_p]:inline" />
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </fieldset>
+        </div>
+      );
+    },
+  });
+
   registry.register({
     id: 'ownclass.input.choice',
     priority: 100,
@@ -96,7 +304,6 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     },
   });
 
-  // 2. Multi-Choice Tactile Option Cards (matches canonical `'multi'` + aliases)
   registry.register({
     id: 'ownclass.input.multi-choice',
     priority: 100,
@@ -164,7 +371,6 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     },
   });
 
-  // 3. True / False Judge Cards (native radio inputs)
   registry.register({
     id: 'ownclass.input.judge',
     priority: 100,
@@ -217,7 +423,6 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     },
   });
 
-  // 4. Long-Text / Response / Solve / Apply / Find-Error Editor
   registry.register({
     id: 'ownclass.input.long-text',
     priority: 80,
@@ -268,7 +473,6 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     },
   });
 
-  // 5. Refined Fill / Numeric Scalar Fallback
   registry.register({
     id: 'ownclass.input.scalar-fallback',
     priority: 0,

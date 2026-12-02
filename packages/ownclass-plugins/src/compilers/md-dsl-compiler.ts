@@ -111,9 +111,44 @@ function mergePublicMaterialRefs(
   return out;
 }
 
+function computePublicMatchingSlots(
+  q: Question,
+  effectiveMaterialRefs: readonly MaterialRef[],
+  materialByRawId: ReadonlyMap<string, Material>
+): readonly { readonly id: string; readonly ordinal: number }[] {
+  if (q.type !== 'matching') return [];
+  const out: { readonly id: string; readonly ordinal: number }[] = [];
+  const seen = new Set<string>();
+  const refsToInspect = q.materialRefs && q.materialRefs.length > 0 ? q.materialRefs : effectiveMaterialRefs;
+
+  for (const ref of refsToInspect) {
+    const mat = materialByRawId.get(ref.material);
+    if (!mat) continue;
+    const orderedIds = mat.slots.map((s) => s.id);
+    const ordinalById = new Map(mat.slots.map((s, idx) => [s.id, idx + 1]));
+    const expanded: string[] = [];
+    if (ref.slots !== undefined) {
+      expanded.push(...expandSelectionIds(ref.slots, orderedIds));
+    }
+    if (ref.slot !== undefined) {
+      expanded.push(ref.slot);
+    }
+    for (const slotId of expanded) {
+      if (seen.has(slotId)) continue;
+      const ord = ordinalById.get(slotId);
+      if (ord !== undefined) {
+        seen.add(slotId);
+        out.push({ id: slotId, ordinal: ord });
+      }
+    }
+  }
+  return out;
+}
+
 function buildPublicQuestionPayload(
   q: Question,
-  effectiveMaterialRefs: readonly MaterialRef[]
+  effectiveMaterialRefs: readonly MaterialRef[],
+  materialByRawId: ReadonlyMap<string, Material>
 ): Record<string, unknown> {
   const safeStem = studentStemMd({
     stemMd: q.stemMd,
@@ -139,6 +174,10 @@ function buildPublicQuestionPayload(
       allowRepeat: q.matchingOptions.allowRepeat,
       options: q.matchingOptions.options.map(({ id, text }) => ({ id, text })),
     };
+  }
+  const matchingSlots = computePublicMatchingSlots(q, effectiveMaterialRefs, materialByRawId);
+  if (matchingSlots.length > 0) {
+    rawPublic['matchingSlots'] = matchingSlots;
   }
   if (q.orderingItems !== undefined) {
     rawPublic['orderingItems'] = q.orderingItems.map(({ id, text, fixedPosition }) => ({
@@ -384,7 +423,7 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
           kind: `ownclass.question.${q.type}`,
           visibility: 'public',
           ownerPrincipalId: input.ownerPrincipalId,
-          publicPayload: buildPublicQuestionPayload(q, effectiveMaterialRefs),
+          publicPayload: buildPublicQuestionPayload(q, effectiveMaterialRefs, materialByRawId),
           restrictedAssetKeys: Object.keys(restrictedAssets),
           restrictedAssets,
           createdAt: input.nowIso,
