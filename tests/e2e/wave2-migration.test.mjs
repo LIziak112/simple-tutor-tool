@@ -19,7 +19,7 @@ const submittedAt = at('10:08');
 const courseId = n => `22400000-0000-4000-8000-00000000000${n}`;
 const paperId = n => `20200000-0000-4000-8000-000000000${String(n).padStart(3, '0')}`;
 const choice = (id, stem, correct = 'A', options = ['甲', '乙']) => ({
-  id, stemMd: stem, type: 'choice', difficulty: 1, hintCount: 0, knowledge: [], options,
+  id, stemMd: stem, type: 'choice', difficulty: 1, hintCount: 0, knowledge: [], options: options.map(text => ({ text })),
   sourceMd: `::::question{id="${id}" type=choice difficulty=1}\n${stem}\n- [${correct === 'A' ? 'x' : ' '}] ${options[0]}\n- [${correct === 'B' ? 'x' : ' '}] ${options[1]}\n::::`,
 });
 const openQuestion = id => ({
@@ -46,9 +46,9 @@ function sourceFixture(source) {
     CREATE TABLE assignment_units (assignment_id, unit_id, "order");
     CREATE TABLE assignment_students (assignment_id, student_id, added_at, removed_at);
     CREATE TABLE attempts (id, student_id, source_type, assignment_id, course_id, unit_id, started_at, submitted_at, last_activity_at,
-      status, feedback_mode, attempt_no, deadline_at, time_limit_sec, grace_period_sec);
+      status, feedback_mode, attempt_no, deadline_at, time_limit_sec);
     CREATE TABLE responses (id, attempt_id, question_id, unit_id, question_snapshot_json, answer_json, answered, submitted_at,
-      grading_policy, auto_correct, final_correct, teacher_mark, teacher_comment, self_review_verdict, self_review_revision, self_reviewed_at, answer_revision);
+      grading_policy, auto_correct, final_correct, teacher_mark, teacher_comment, self_review_verdict, self_review_revision, self_review_at, answer_revision, question_version);
     CREATE TABLE memos (id, deleted_at, student_id, seq);
   `);
   const insert = (table, fields) => {
@@ -69,10 +69,12 @@ function sourceFixture(source) {
       started_at: startedAt, submitted_at: submittedAt, last_activity_at: submittedAt, status: 'submitted', feedback_mode: 'after_attempt', attempt_no: 1, ...fields };
     insert('attempts', data);
     responses.forEach(({ question, answer, ...facts }, row) => {
+      const typedAnswer = answer === null ? null : question.type === 'choice'
+        ? { kind: 'choice', index: answer.charCodeAt(0) - 65 } : { kind: 'final', finalAnswer: answer };
       insert('responses', { id: `${id}-${row}`, attempt_id: id, question_id: question.id, unit_id: unitId,
-        question_snapshot_json: JSON.stringify(question), answer_json: answer === null ? null : JSON.stringify(answer), answered: Number(answer !== null),
+        question_snapshot_json: JSON.stringify(question), answer_json: typedAnswer === null ? null : JSON.stringify(typedAnswer), answered: Number(answer !== null),
         submitted_at: null, grading_policy: 'auto', auto_correct: null, final_correct: null, teacher_mark: null,
-        teacher_comment: null, self_review_verdict: null, self_review_revision: 0, self_reviewed_at: null, answer_revision: 1, ...facts });
+        teacher_comment: null, self_review_verdict: null, self_review_revision: 0, self_review_at: null, answer_revision: 1, question_version: 3, ...facts });
     });
   }
   function assignment(n, name, current, historical, { attemptFields, retired = [], release = 'on_submit' } = {}) {
@@ -88,6 +90,7 @@ function sourceFixture(source) {
     attempt(id, unitId, historical, attemptFields);
   }
   const old = choice('same_id', '一加一', 'A', ['二', '三']);
+  old.sourceMd = old.sourceMd.replace('id="same_id" ', '');
   const newer = choice('same_id', '一加二', 'B', ['二', '三']);
   const stable = choice('stable', '没改题', 'A');
   const retired = choice('retired_only', '退役原题', 'A');
@@ -95,7 +98,7 @@ function sourceFixture(source) {
   assignment(1, '同号改题', [newer], [response(old, 'A', correct)]);
   assignment(2, '未改对照', [stable], [response(stable, 'A', correct)]);
   assignment(3, '同位换题', [replacement], [response(retired, 'A', correct)], { retired: [retired] });
-  assignment(4, '首插调序', [choice('inserted', '首插题', 'B'), stable, replacement], [
+  assignment(4, '首插调序', [choice('inserted', '首插题', 'B'), replacement, stable], [
     response(retired, 'A', correct), response(stable, 'A', correct),
   ], { retired: [retired] });
   assignment(5, '缺快照', [newer], [response(old, 'A', { ...correct, question_snapshot_json: null })]);
@@ -105,7 +108,7 @@ function sourceFixture(source) {
   assignment(7, 'ID 规范化碰撞', [collisionB], [response(collisionA, 'A', correct), response(collisionB, 'A', correct)]);
   const inFlight = { status: 'draft', submitted_at: null, last_activity_at: at('10:03') };
   assignment(8, '限时旧卷', [stable], [response(stable, 'A')], {
-    attemptFields: { ...inFlight, deadline_at: at('10:05'), time_limit_sec: 300, grace_period_sec: 120 },
+    attemptFields: { ...inFlight, deadline_at: at('10:05'), time_limit_sec: 300 },
   });
   assignment(9, '不限时对照', [stable], [response(stable, null)], { attemptFields: inFlight });
   assignment(10, '须教师批改', [openQuestion('m1'), openQuestion('m2')], [
@@ -113,7 +116,7 @@ function sourceFixture(source) {
     response(openQuestion('m2'), '5', { grading_policy: 'manual_only' }),
   ]);
   const self = { grading_policy: 'reference_self' };
-  const selfCorrect = { ...self, self_review_verdict: 'correct', self_reviewed_at: at('10:09'), self_review_revision: 2 };
+  const selfCorrect = { ...self, self_review_verdict: 'correct', self_review_at: at('10:09'), self_review_revision: 2 };
   const teacherCorrect = { grading_policy: 'manual_only', teacher_mark: 'correct', teacher_comment: '论据充分', final_correct: 1 };
   assignment(11, '自评', ['s1', 's2', 's3'].map(openQuestion), [
     response(openQuestion('s1'), '已自评', selfCorrect), response(openQuestion('s2'), '待自评', self),
@@ -222,6 +225,15 @@ async function fixture(t) {
   const detail = row => teacher(`/api/teacher/attempts/${row.attemptId}`);
   const boot = async runId => student(`/api/kernel/runs/${runId}/bootstrap`);
   const view = runId => student(`/api/kernel/runs/${runId}/view`);
+  const verdict = async (role, runId, projected, value, options = {}) => {
+    const delivery = projected.attempts.flatMap(a => a.deliveries).at(-1);
+    const { slotId } = delivery.entries[0];
+    return http(role, `/api/kernel/runs/${runId}/commands`, {
+      kind: 'record_verdict', action: 'assert', lane: 'manual', expectedRevision: 'append_only',
+      runId, operationId: randomUUID(), target: { scope: 'slot', deliveryId: delivery.factId, slotId, unitId: `auto_${slotId}` },
+      outcome: value, ...options.details,
+    }, { status: options.status ?? 200 });
+  };
   const assignment = n => student(`/api/student/assignments/${paperId(n)}/session`);
   const open = (n, options) => student(`/api/student/assignments/${paperId(n)}/attempt`, options);
   const submit = (n, runId) => student(`/api/student/assignments/${paperId(n)}/submit`, { runId });
@@ -235,7 +247,7 @@ async function fixture(t) {
     try { const result = migrate(second); assert.ok(fs.existsSync(path.join(second, 'migration-reconciliation.json')), result.stderr); return second; }
     finally { fs.renameSync(source, path.join(dir, 'offline')); }
   };
-  return { tick, restart, repeat, report, student, teacher, records, record, detail, view, boot, assignment, open, submit, delivery };
+  return { tick, restart, repeat, report, student, teacher, records, record, detail, view, boot, assignment, open, submit, delivery, verdict };
 }
 
 function nodesByQuestion(boot) {
@@ -260,17 +272,17 @@ test('#204 restored deadline, unlimited and native timed control', async t => {
   f.tick(at('10:04'));
   assert.equal((await f.assignment(8)).attempt.view.deadlinePassed, false);
   assert.equal(await canDeliver(), true);
-  assert.deepEqual(await f.student(draftUrl), { revision: 1, value: 'A' });
-  assert.deepEqual(await f.student(draftUrl, { expectedRevision: 1, value: 'B' }, { method: 'PUT' }), { revision: 2, value: 'B' });
+  assert.deepEqual(await f.student(draftUrl), { revision: 1, value: JSON.stringify({ kind: 'choice', index: 0 }) });
+  assert.deepEqual(await f.student(draftUrl, { expectedRevision: 1, value: JSON.stringify({ kind: 'choice', index: 1 }) }, { method: 'PUT' }), { revision: 2, value: JSON.stringify({ kind: 'choice', index: 1 }) });
   f.tick(at('10:05'));
   assert.equal((await f.assignment(8)).attempt.view.deadlinePassed, true);
   assert.equal(await canDeliver(), true);
   await f.student(draftUrl, { expectedRevision: 2, value: 'A' }, { method: 'PUT', status: 409 });
   await f.delivery(old.runId, timedNode, 'A', { status: 409 });
-  f.tick(at('10:06'));
+  f.tick(at('10:14'));
   assert.equal(await canDeliver(), true);
   await f.delivery(old.runId, timedNode, 'B');
-  f.tick(at('10:07'));
+  f.tick(at('10:15'));
   assert.equal(await canDeliver(), false);
   await f.delivery(old.runId, timedNode, 'B', { status: 400 });
   await f.submit(8, old.runId);
@@ -278,7 +290,14 @@ test('#204 restored deadline, unlimited and native timed control', async t => {
   await f.restart();
   assert.equal((await f.assignment(8)).attempt.view.effectiveDeadline, at('10:05'));
   await f.restart(f.repeat());
-  assert.equal((await f.assignment(8)).attempt.view.effectiveDeadline, at('10:05'));
+  const untouched = (await f.assignment(8)).attempt;
+  assert.equal(untouched.view.effectiveDeadline, at('10:05'));
+  const untouchedNode = nodesByQuestion(await f.boot(untouched.runId)).stable.node;
+  const untouchedView = untouched.view.nodes[untouchedNode.nodeId];
+  assert.equal(untouchedView.completed, false);
+  assert.equal(untouchedView.allowedCommands.includes('submit_delivery'), false);
+  await f.delivery(untouched.runId, untouchedNode, 'A', { status: 400 });
+  assert.equal((await f.view(untouched.runId)).nodes[untouchedNode.nodeId].attempts?.length ?? 0, 0);
 });
 
 test('#224 migrated native course order, ties, archives and membership', async t => {
@@ -288,6 +307,8 @@ test('#224 migrated native course order, ties, archives and membership', async t
   assert.deepEqual(await visible(), expected);
   const first = await f.teacher(`/api/teacher/courses/${courseId(1)}`);
   assert.deepEqual(first.items.map(item => [item.title, item.order]), [['Unit 2', 0], ['Unit 1', 1]]);
+  const visibleItems = (await f.student(`/api/student/courses/${courseId(1)}`)).items;
+  assert.deepEqual(visibleItems.map(item => item.order), [0, 1]);
   const checkTeacher = async () => {
     const { courses } = await f.teacher('/api/teacher/courses');
     assert.deepEqual(courses.filter(c => c.memberIds.includes(learnerId)).map(c => c.name), await visible());
@@ -328,7 +349,7 @@ test('#200 saved/turned in/blank and a whole submitted paper', async t => {
     assert.equal(whole.score, 100);
     assert.equal((await f.view(whole.runId)).nodes[wholeNode.nodeId].attempts.flatMap(a => a.deliveries).length, 1);
   }
-  await compare(wrong.runId, { revision: 4, value: 'A' });
+  await compare(wrong.runId, { revision: 4, value: JSON.stringify({ kind: 'choice', index: 0 }) });
   const draftUrl = await getDraftUrl(wrong.runId);
   await f.teacher(draftUrl, undefined, { status: 403 });
   assert.deepEqual(await f.student(draftUrl, { expectedRevision: 4, value: 'B' }, { method: 'PUT' }), { revision: 5, value: 'B' });
@@ -337,7 +358,9 @@ test('#200 saved/turned in/blank and a whole submitted paper', async t => {
   await compare(wrong.runId, { revision: 5, value: 'B' });
   await f.restart(f.repeat());
   const replayed = (await f.records()).find(r => r.sourceType === 'wrong');
-  await compare(replayed.runId, { revision: 4, value: 'A' });
+  await compare(replayed.runId, { revision: 4, value: JSON.stringify({ kind: 'choice', index: 0 }) });
+  await f.restart();
+  await compare(wrong.runId, { revision: 5, value: 'B' });
 });
 
 test('#202 same ID retains original frozen version and score; current version stays current', async t => {
@@ -349,6 +372,8 @@ test('#202 same ID retains original frozen version and score; current version st
     ['一加一', ['二', '三'], 100, 100]);
   assert.equal(original.answer.index, 0);
   assert.equal(original.autoCorrect, true);
+  const unchanged = (await f.detail(control)).questions[0];
+  assert.deepEqual([unchanged.publicQuestion.stemMd, unchanged.answer.index, unchanged.autoCorrect], ['没改题', 0, true]);
   const studentOld = nodesByQuestion(await f.boot(changed.runId)).same_id;
   assert.equal(studentOld.item.publicPayload.stemMd, '一加一');
   const next = await f.open(1, { redo: true });
@@ -378,6 +403,7 @@ test('#203 retired identities, inserted/reordered replacements, collision and re
     assert.ok(nodes.new_only);
     assert.equal((await f.view(next.runId)).nodes[nodes.new_only.node.nodeId].attempts?.length ?? 0, 0);
   }
+  assert.equal(f.report.status, 'NEEDS_REVIEW');
   assert.ok(f.report.needsReview.some(e => e.attemptId === paperId(7) && /colliding normalized/.test(e.reason)), 'collision has an explicit reconciliation entry');
   assert.equal((await f.record(7))?.score ?? null, null);
   await f.restart(f.repeat());
@@ -386,3 +412,114 @@ test('#203 retired identities, inserted/reordered replacements, collision and re
   assert.equal(Object.values((await f.view(r.runId)).nodes)[0].attempts.flatMap(a => a.deliveries).length, 1);
 });
 
+test('#225 and #205 manual-only written replies remain pending with no historical automatic grade', async t => {
+  const f = await fixture(t);
+  const row = await f.record(10);
+  const detail = await f.detail(row);
+  assert.deepEqual([row.status, row.score, detail.status, detail.pendingCount], ['submitted', null, 'submitted', 2]);
+  assert.deepEqual(detail.questions.map(q => [q.answer.finalAnswer, q.autoCorrect, q.finalCorrect, q.teacherMark]), [
+    ['4', null, null, null], ['5', null, null, null],
+  ]);
+  assert.deepEqual(row.resultCounts, { correctCount: 0, totalCount: 2, pendingCount: 2, pendingSelfReviewCount: 0 });
+  const boot = await f.boot(row.runId);
+  const first = boot.initialView.nodes[nodesByQuestion(boot).m1.node.nodeId];
+  await f.verdict('student', row.runId, first, 'correct', { status: 409 });
+  assert.equal((await f.detail(row)).pendingCount, 2);
+  await f.verdict('teacher', row.runId, first, 'correct');
+  const partial = await f.detail(row);
+  assert.deepEqual([partial.correctCount, partial.pendingCount, partial.scoreFinal], [1, 1, null]);
+  assert.deepEqual(partial.questions.map(q => [q.autoCorrect, q.finalCorrect, q.teacherMark]), [
+    [null, true, 'correct'], [null, null, null],
+  ]);
+  assert.equal((await f.record(10)).score, null);
+  assert.equal((await f.record(2)).score, 100);
+  const next = await f.open(10, { redo: true });
+  const fresh = nodesByQuestion(await f.boot(next.runId));
+  await f.delivery(next.runId, fresh.m1.node, '4');
+  await f.delivery(next.runId, fresh.m2.node, '5');
+  assert.equal((await f.submit(10, next.runId)).view.summary.numerator, 1);
+});
+
+test('#205 preserves self, teacher and pending self-review independently', async t => {
+  const f = await fixture(t);
+  const row = await f.record(11);
+  const detail = await f.detail(row);
+  assert.deepEqual([detail.correctCount, detail.pendingCount, detail.selfReviewPendingCount], [2, 0, 1]);
+  assert.deepEqual(detail.questions.map(q => [q.gradingPolicy, q.selfReview, q.finalCorrect, q.teacherMark]), [
+    ['reference_self', { verdict: 'correct', at: at('10:09'), revision: 2 }, null, null],
+    ['reference_self', null, null, null],
+    ['manual_only', null, true, 'correct'],
+  ]);
+  assert.deepEqual(row.resultCounts, { correctCount: 2, totalCount: 3, pendingCount: 0, pendingSelfReviewCount: 1 });
+  assert.equal(row.score, null);
+  const blind = await f.record(12);
+  assert.equal(blind.answersReleased, false);
+  assert.equal(blind.score, null);
+  assert.equal(blind.resultCounts, null);
+  const blindTeacher = await f.detail(blind);
+  assert.deepEqual(blindTeacher.questions.map(q => [q.selfReview?.revision ?? null, q.finalCorrect, q.teacherMark]), [[2, false, 'wrong'], [null, null, null]]);
+  assert.equal(blindTeacher.selfReviewPendingCount, 1);
+  const blindBoot = await f.boot(blind.runId);
+  assert.doesNotMatch(JSON.stringify(blindBoot), /legacy-self|暂不公布/);
+  assert.equal(blindBoot.historicalReview, undefined);
+  const pendingNode = nodesByQuestion(blindBoot).s5.node;
+  const pendingView = blindBoot.initialView.nodes[pendingNode.nodeId];
+  const selfDetails = { lane: 'self', expectedRevision: 0, operationId: randomUUID() };
+  await f.verdict('student', blind.runId, pendingView, 'correct', { status: 409, details: selfDetails });
+  f.tick(at('11:01'));
+  const published = await f.record(12);
+  assert.equal(published.resultCounts.correctCount, 0);
+  assert.equal(published.resultCounts.pendingSelfReviewCount, 1);
+  const nodes = nodesByQuestion(await f.boot(blind.runId));
+  assert.equal((await f.view(blind.runId)).nodes[nodes.s4.node.nodeId].feedback.verdictFields.outcome, 'incorrect');
+  const publishedBoot = await f.boot(blind.runId);
+  assert.equal(publishedBoot.historicalReview[nodes.s4.node.nodeId].selfReviewAllowed, false);
+  assert.equal(publishedBoot.historicalReview[nodes.s5.node.nodeId].selfReviewAllowed, true);
+  await f.verdict('student', blind.runId, publishedBoot.initialView.nodes[nodes.s4.node.nodeId], 'correct', { status: 409, details: selfDetails });
+  await f.verdict('student', blind.runId, pendingView, 'correct', { details: selfDetails });
+  await f.verdict('student', blind.runId, pendingView, 'correct', { details: selfDetails });
+  const updated = await f.detail(blind);
+  assert.equal(updated.questions[1].selfReview.revision, 1);
+  assert.equal(updated.selfReviewPendingCount, 0);
+  assert.equal(updated.correctCount, 1);
+  assert.equal(updated.scoreFinal, null);
+  const initial = await f.boot(row.runId);
+  const priorSelf = initial.initialView.nodes[nodesByQuestion(initial).s1.node.nodeId];
+  await f.verdict('teacher', row.runId, priorSelf, 'incorrect', { details: { rationale: '复核改判' } });
+  const overridden = await f.detail(row);
+  assert.deepEqual([overridden.questions[0].selfReview.revision, overridden.questions[0].teacherMark, overridden.correctCount], [2, 'wrong', 1]);
+  assert.equal((await f.record(11)).resultCounts.correctCount, 1);
+});
+
+test('#206 and #205 restore teacher marks and rationale without leaking them before publication', async t => {
+  const f = await fixture(t);
+  const row = await f.record(13);
+  const detail = await f.detail(row);
+  assert.deepEqual(detail.questions.map(q => [q.autoCorrect, q.finalCorrect, q.teacherMark, q.teacherComment]), [
+    [false, true, 'correct', '暂不公布的论据'], [null, null, null, null],
+  ]);
+  assert.equal(row.answersReleased, false);
+  assert.doesNotMatch(JSON.stringify(await f.boot(row.runId)), /暂不公布的论据/);
+  const releasedReview = await f.detail(await f.record(11));
+  assert.equal(releasedReview.questions.find(q => q.teacherMark).teacherComment, '论据充分');
+  const native = await f.open(13, { redo: true });
+  const initial = nodesByQuestion(await f.boot(native.runId));
+  await f.delivery(native.runId, initial.stable.node, 'B');
+  await f.delivery(native.runId, initial.m3.node, '4');
+  await f.submit(13, native.runId);
+  const nativeBefore = await f.view(native.runId);
+  await f.verdict('teacher', native.runId, nativeBefore.nodes[initial.stable.node.nodeId], 'correct', {
+    details: { rationale: 'v3 原生评语' },
+  });
+  const nativeRow = (await f.records()).find(r => r.runId === native.runId);
+  assert.deepEqual((await f.detail(nativeRow)).questions.map(q => [q.autoCorrect, q.finalCorrect, q.teacherMark, q.teacherComment]), [
+    [false, true, 'correct', 'v3 原生评语'], [true, true, null, null],
+  ]);
+  assert.doesNotMatch(JSON.stringify(await f.boot(native.runId)), /v3 原生评语/);
+  await f.restart();
+  assert.deepEqual(await f.detail(row), detail);
+  f.tick(at('11:01'));
+  const migrated = await f.boot(row.runId);
+  assert.equal(migrated.historicalReview[nodesByQuestion(migrated).stable.node.nodeId].teacherComment, '暂不公布的论据');
+  assert.equal((await f.view(native.runId)).summary.numerator, 2);
+});

@@ -25,7 +25,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { lintDocument } from '@tutor/md-dsl';
-import { ATTEMPT_TIME_UP_GRACE_SEC, courseOrderSchema, questionPublicSchema, studentAnswerSchema } from '@tutor/contract';
+import { ATTEMPT_TIME_UP_GRACE_SEC, courseOrderSchema, questionPublicSchema, selfReviewRecordSchema, studentAnswerSchema } from '@tutor/contract';
 import { HistoricalQuestionError, publishHistoricalPaper } from './migrate-v2-history.mjs';
 import { recoverAnswerDraft } from '../apps/server/dist/host-answer-drafts.js';
 import { createOwnClassV3Server } from '../apps/server/dist/v3-app.js';
@@ -1029,13 +1029,13 @@ async function main() {
           if (value !== null) drafts.push({ nodeId, slotId, value, revision: r.answer_revision || 1, recordedAt });
           continue;
         }
-        if (value === null) continue;
+        if (value === null && !r.answered) continue;
 
         currentSimIso = recordedAt;
         const delivery = await server.handle.app.kernel.executeCommand(studentActor, {
           kind: 'submit_delivery', runId, nodeId, operationId: `mig_resp_${sha256Hex(r.id)}`,
           attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
-          entries: [{ slotId, payload: { kind: 'scalar', value } }],
+          entries: [{ slotId, payload: { kind: 'scalar', value: value ?? '' } }],
         });
         if (!delivery.ok) {
           report(`${delivery.error.code}: ${delivery.error.message}`);
@@ -1044,18 +1044,40 @@ async function main() {
         sealed.add(nodeId);
         migratedAnsweredResponses += 1;
         const target = { scope: 'slot', deliveryId: delivery.value.fact.factId, slotId, unitId: `auto_${slotId}` };
-        async function restoreVerdict(lane, good, rationale) {
-          const verdict = await server.handle.app.kernel.executeCommand(teacherActor, {
+        async function restoreVerdict(actor, lane, good, details = {}) {
+          const verdict = await server.handle.app.kernel.executeCommand(actor, {
             kind: 'record_verdict', action: 'assert', runId, target, lane, expectedRevision: 'append_only',
             operationId: `mig_${lane}_${sha256Hex(r.id)}`, outcome: good ? 'correct' : 'incorrect', score: good ? 1 : 0,
-            ...(typeof rationale === 'string' && rationale.length > 0 ? { rationale } : {}),
+            ...details,
           });
           if (!verdict.ok) report(`${lane}: ${verdict.error.code} ${verdict.error.message}`);
           return verdict.ok;
         }
-        if (r.auto_correct === 0 || r.auto_correct === 1) await restoreVerdict('auto', r.auto_correct === 1);
+        if (r.auto_correct === 0 || r.auto_correct === 1) {
+          if (r.grading_policy === 'manual_only' || r.grading_policy === 'reference_self') {
+            report('Stored automatic result conflicts with the frozen grading policy');
+          } else {
+            const historicalEvaluator = { ...teacherActor, principalId: 'host.legacy-evaluator', principalKind: 'system' };
+            await restoreVerdict(historicalEvaluator, 'auto', r.auto_correct === 1);
+          }
+        }
+        if (r.self_review_verdict != null) {
+          const review = selfReviewRecordSchema.safeParse({
+            verdict: r.self_review_verdict, at: r.self_review_at, revision: r.self_review_revision,
+          });
+          if (r.grading_policy === 'reference_self' && review.success && Number.isFinite(Date.parse(review.data.at))) {
+            currentSimIso = review.data.at;
+            await restoreVerdict(studentActor, 'self', review.data.verdict === 'correct', { grade: `legacy-self:${review.data.revision}` });
+          } else {
+            report('Invalid frozen self-review record');
+          }
+        }
         if (r.teacher_mark === 'correct' || r.teacher_mark === 'wrong') {
-          if (await restoreVerdict('manual', r.teacher_mark === 'correct', r.teacher_comment)) migratedManualVerdicts += 1;
+          currentSimIso = recordedAt;
+          const details = typeof r.teacher_comment === 'string' && r.teacher_comment.length > 0 ? { rationale: r.teacher_comment } : {};
+          if (await restoreVerdict(teacherActor, 'manual', r.teacher_mark === 'correct', details)) migratedManualVerdicts += 1;
+        } else if (r.final_correct != null && r.final_correct !== r.auto_correct) {
+          report('Final result has no matching automatic or teacher verdict');
         }
       }
 

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { computeJcsDigest } from '@learning-kernel/core';
-import { questionPublicSchema } from '@tutor/contract';
+import { gradingPolicySchema, questionPublicSchema } from '@tutor/contract';
 import { toKernelSafeId } from '@ownclass/plugins';
+import { hasExplicitQuestionId, withQuestionId, wrapSingleQuestionMd } from '@tutor/md-dsl';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 
@@ -25,9 +26,13 @@ export async function publishHistoricalPaper(kernelApp, actor, attemptId, respon
 
   for (const response of responses) {
     const invalid = message => { throw new HistoricalQuestionError(response, message); };
-    if (typeof response.question_id !== 'string' || !response.question_id || bindings.has(response.id)) {
+    if (typeof response.id !== 'string' || !response.id || bindings.has(response.id)
+      || typeof response.question_id !== 'string' || !response.question_id) {
       invalid('Invalid or repeated response identity');
     }
+    const grading = gradingPolicySchema.nullish().safeParse(response.grading_policy);
+    if (!grading.success) invalid('Invalid frozen grading policy');
+    const gradingPolicy = grading.data;
     const unitId = response.unit_id ?? defaultUnitId;
     const identity = JSON.stringify([unitId, toKernelSafeId(response.question_id, 'q')]);
     if (seen.has(identity)) invalid('Repeated or colliding normalized question identity');
@@ -41,13 +46,17 @@ export async function publishHistoricalPaper(kernelApp, actor, attemptId, respon
       invalid('Missing frozen question source or it belongs to a different question');
     }
 
+    const source = snapshot.sourceMd.trim();
+    if (snapshot.id !== response.question_id && !hasExplicitQuestionId(source)) {
+      invalid('A snapshot without an explicit DSL question ID must carry the original question identity');
+    }
     const prefix = `legacy_${hash(JSON.stringify([specId, unitId, response.question_id]))}`;
     const compiled = compiler.value.compile({
       namespaceId: actor.namespaceId,
       ownerPrincipalId: actor.principalId,
       specId: prefix,
       specVersion,
-      source: `---\nkind: practice\nunit: "Frozen question"\n---\n\n${snapshot.sourceMd.trim()}\n`,
+      source: wrapSingleQuestionMd(unitId ?? 'Frozen question', withQuestionId(source, response.question_id)),
       preset,
       nowIso: new Date().toISOString(),
     });
@@ -60,30 +69,48 @@ export async function publishHistoricalPaper(kernelApp, actor, attemptId, respon
     if (compiled.value.spec.nodes.length !== 1 || !question.success || question.data.id !== response.question_id || !ref) {
       invalid('Frozen question source did not resolve one node with the exact source identity');
     }
+    const options = Array.isArray(snapshot.options)
+      ? snapshot.options.map(option => typeof option === 'string' ? option : option?.text)
+      : snapshot.options;
     if ((snapshot.type !== undefined && snapshot.type !== question.data.type)
-      || (snapshot.options !== undefined && JSON.stringify(snapshot.options) !== JSON.stringify(question.data.options))) {
+      || (options !== undefined && JSON.stringify(options) !== JSON.stringify(question.data.options))) {
       invalid('Frozen public question data did not match its source');
     }
     const remap = id => `frozen_${hash(JSON.stringify([prefix, id]))}`;
     const nodeId = remap(node.nodeId);
-    for (const entry of compiled.value.items) items.push({ ...entry, itemId: remap(entry.itemId) });
+    const publicPayload = gradingPolicy ? { ...item.publicPayload, gradingPolicy } : item.publicPayload;
+    for (const entry of compiled.value.items) {
+      items.push({ ...entry, itemId: remap(entry.itemId), ...(entry === item ? { publicPayload } : {}) });
+    }
     nodes.push({
       ...node,
       nodeId,
       materialRefs: node.materialRefs.map(r => ({ ...r, itemId: remap(r.itemId) })),
-      slots: node.slots.map(s => ({ ...s, ...(s.itemRef ? { itemRef: { ...s.itemRef, itemId: remap(s.itemRef.itemId) } } : {}) })),
+      slots: node.slots.map(({ evaluatorDriverId, ...s }) => ({
+        ...s,
+        ...(evaluatorDriverId && gradingPolicy !== 'manual_only' && gradingPolicy !== 'reference_self' ? { evaluatorDriverId } : {}),
+        ...(s.itemRef ? { itemRef: { ...s.itemRef, itemId: remap(s.itemRef.itemId) } } : {}),
+      })),
     });
     bindings.set(response.id, { nodeId, slotId: slot.slotId, questionId: question.data.id, unitId,
-      publicDigest: computeJcsDigest(item.publicPayload), sourceRevision: hash(snapshot.sourceMd) });
+      publicDigest: computeJcsDigest(publicPayload), sourceRevision: hash(JSON.stringify([response.question_version ?? 0, snapshot.sourceMd])) });
   }
 
   for (const item of items) {
     const put = await kernelApp.kernel.putContentItem(actor, item);
     if (!put.ok) throw new Error(put.error.message);
   }
+  const policies = preset.buildPolicies();
+  const releaseFeedback = rule => ({ ...rule, verdictFields: [...new Set([...rule.verdictFields, 'grade'])] });
   const spec = await kernelApp.kernel.registerSpec(actor, {
     schemaVersion: 1, namespaceId: actor.namespaceId, specId, version: specVersion, ephemeral: false, nodes,
-    defaultPolicies: preset.buildPolicies(), lockedPolicyKeys: preset.lockedPolicyKeys,
+    defaultPolicies: {
+      ...policies,
+      feedback: { ...policies.feedback, onWrongOrIncomplete: releaseFeedback(policies.feedback.onWrongOrIncomplete),
+        onCorrectOrRevealed: releaseFeedback(policies.feedback.onCorrectOrRevealed) },
+      rollup: { ...policies.rollup, lanePrecedence: ['manual', 'ta', 'self', 'auto'] },
+    },
+    lockedPolicyKeys: preset.lockedPolicyKeys,
     startRunOverridableKeys: preset.startRunOverridableKeys, maxDisclosableAssetKeys: preset.maxDisclosableAssetKeys,
   });
   if (!spec.ok) throw new Error(spec.error.message);

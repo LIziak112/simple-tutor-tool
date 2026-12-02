@@ -9,6 +9,7 @@ import {
 } from '@tutor/contract';
 import { runIdToUuid } from './contract-dto-builders.js';
 import { questionOriginsForRun } from './learning-question-origin.js';
+import { historicalSelfRevision } from './learning-review-projection.js';
 
 export type AuthorizeLearningRead = (actor: ActorContext, runId: RunId) => Promise<boolean>;
 const originSchema = z.object({
@@ -66,14 +67,24 @@ export async function readStudentLearning(
       attemptNo: origin?.attempt_no ?? 1,
     };
     const summary = view.summary;
-    const status = !submittedAt ? 'draft' : summary && nodes.every(n => n.outcome !== undefined && !n.projected.hasPendingEval) ? 'graded' : 'submitted';
+    const migrated = anchor.specId.startsWith('v2_frozen_');
+    const unresolved = nodes.filter(n => n.latest?.entries.some(e => e.payload.kind !== 'explicit_blank') && n.outcome === undefined);
+    const selfPending = unresolved.filter(n => n.question?.gradingPolicy === 'reference_self').length;
+    const teacherPending = unresolved.filter(n => n.question?.gradingPolicy !== 'reference_self').length;
+    const objective = summary?.breakdown.objectiveCorrect ?? 0;
+    const selfCorrect = summary?.breakdown.selfAuthoredPassed ?? 0;
+    const hasFinal = migrated ? unresolved.length === 0 && !nodes.some(n => n.question?.gradingPolicy === 'reference_self'
+      && historicalSelfRevision(n.projected.feedback?.verdictFields?.grade) !== undefined)
+      : nodes.every(n => n.outcome !== undefined && !n.projected.hasPendingEval);
+    const status = !submittedAt ? 'draft' : summary && hasFinal ? 'graded' : 'submitted';
     const released = !!submittedAt && summary !== undefined;
     const record = {
       ...source, attemptId: runIdToUuid(anchor.runId), runId: anchor.runId, status,
-      score: released && summary.denominator > 0 ? Math.round(summary.numerator / summary.denominator * 100) : null,
-      resultCounts: released ? { correctCount: summary.numerator, totalCount: summary.denominator, pendingCount: summary.breakdown.pendingEval, pendingSelfReviewCount: 0 } : null,
+      score: released && (!migrated || hasFinal) && summary.denominator > 0 ? Math.round(summary.numerator / summary.denominator * 100) : null,
+      resultCounts: released ? { correctCount: migrated ? objective + selfCorrect : summary.numerator, totalCount: summary.denominator,
+        pendingCount: migrated ? teacherPending : summary.breakdown.pendingEval, pendingSelfReviewCount: migrated ? selfPending : 0 } : null,
       answerProgress: { answeredCount: view.progress?.submittedNodes ?? 0, totalCount: view.progress?.totalRequiredNodes ?? spec.nodes.filter(n => n.completionRole === 'required').length },
-      pendingCount: !submittedAt ? 0 : released ? summary.breakdown.pendingEval : null,
+      pendingCount: !submittedAt ? 0 : released ? migrated ? teacherPending : summary.breakdown.pendingEval : null,
       answersReleased: !submittedAt || released, startedAt: origin?.started_at ?? anchor.createdAt, submittedAt, lastActivityAt,
     };
     runs.push({ source, record, nodes, released });

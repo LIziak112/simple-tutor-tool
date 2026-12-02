@@ -384,7 +384,7 @@ function releasedAssets(q: ProjectedQuestion) {
 
 function resultCounts(a: ProjectedAttemptRow) {
   return {
-    correctCount: a.correctCount, totalCount: a.totalQuestions, pendingCount: a.pendingCount, pendingSelfReviewCount: 0,
+    correctCount: a.correctCount, totalCount: a.totalQuestions, pendingCount: a.pendingCount, pendingSelfReviewCount: a.selfReviewPendingCount,
   };
 }
 
@@ -540,7 +540,7 @@ export async function buildTeacherAttemptCards(handle: RestartableOwnClassKernel
     && (!filters.courseId || a.source.courseId === filters.courseId) && (!filters.assignmentId || a.source.assignmentId === filters.assignmentId)
     && (!filters.from || (a.submittedAt ?? a.createdAt) >= filters.from) && (!filters.to || (a.submittedAt ?? a.createdAt) <= filters.to))
     .map(a => ({ ...a.source, attemptId: runIdToUuid(a.runId), id: a.runId, runId: a.runId, studentId: publicStudentId(a.studentId), studentName: a.studentName,
-      unitCount: a.unitCount, questionCount: a.totalQuestions, status: a.status, scoreAuto: a.score, scoreFinal: a.status === 'graded' ? a.score : null,
+      unitCount: a.unitCount, questionCount: a.totalQuestions, status: a.status, scoreAuto: a.scoreAuto, scoreFinal: a.status === 'graded' ? a.score : null,
       correctCount: a.correctCount, wrongCount: a.wrongCount, pendingCount: a.pendingCount, submittedCount: a.answeredCount,
       startedAt: a.createdAt, submittedAt: a.submittedAt, activeSec: a.activeSec, resultCounts: resultCounts(a) }));
   const data = { attempts: rows, total: rows.length };
@@ -554,20 +554,24 @@ export async function buildTeacherAttemptDetail(handle: RestartableOwnClassKerne
   if (!a) return null;
   const questions = a.questions.map((q, index) => {
     const submitted = a.submittedAt !== null;
-    const finalCorrect = submitted && q.outcome !== undefined ? q.outcome === 'correct' : null;
+    const { autoCorrect, teacherMark, teacherComment, selfReview } = q.review;
+    const finalCorrect = !submitted ? null : teacherMark !== null ? teacherMark === 'correct'
+      : q.question?.gradingPolicy === 'reference_self' ? autoCorrect : q.outcome === undefined ? null : q.outcome === 'correct';
     return { questionId: q.nodeId, responseId: submitted && q.delivery ? runIdToUuid(q.delivery.factId) : null,
       ...(q.question && q.questionRevisionId ? { publicQuestion: { ...q.question, questionRevisionId: q.questionRevisionId } } : {}),
       no: index + 1, unitId: a.source.unitId ?? a.specId, unitTitle: a.source.unitTitle ?? a.specId, ...questionMeta(q),
-      answer: studentAnswer(q), autoCorrect: finalCorrect, finalCorrect, answered: Boolean(q.delivery?.entries.length), studentFlag: null,
-      teacherMark: null, teacherComment: null, ink: null, hasScratch: false, materialIds: [], memoSequences: [], activeSec: q.activeSec,
+      answer: studentAnswer(q), autoCorrect: submitted ? autoCorrect : null, finalCorrect,
+      answered: q.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank') ?? false, studentFlag: null,
+      teacherMark: submitted ? teacherMark : null, teacherComment: submitted ? teacherComment : null,
+      ...(submitted && q.question?.gradingPolicy ? { gradingPolicy: q.question.gradingPolicy, selfReview } : {}), ink: null, hasScratch: false, materialIds: [], memoSequences: [], activeSec: q.activeSec,
       hintsUsed: q.view.observations?.filter(o => o.observationType === 'hint').length ?? 0,
       changeCount: q.view.attempts?.reduce((n, att) => n + att.deliveries.length, 0) ?? 0,
       ...(submitted ? releasedAssets(q) : {}),
     };
   });
   const data = { ...a.source, attemptId: runIdToUuid(a.runId), studentId: publicStudentId(a.studentId), studentName: a.studentName,
-    status: a.status, scoreAuto: a.score, scoreFinal: a.status === 'graded' ? a.score : null, correctCount: a.correctCount,
-    wrongCount: a.wrongCount, notDoneCount: a.unansweredCount, pendingCount: a.pendingCount, selfReviewPendingCount: 0,
+    status: a.status, scoreAuto: a.scoreAuto, scoreFinal: a.status === 'graded' ? a.score : null, correctCount: a.correctCount,
+    wrongCount: a.wrongCount, notDoneCount: a.unansweredCount, pendingCount: a.pendingCount, selfReviewPendingCount: a.selfReviewPendingCount,
     startedAt: a.createdAt, submittedAt: a.submittedAt, activeSec: a.activeSec, resultCounts: resultCounts(a), questions };
   teacherAttemptDetailDataSchema.parse(data);
   return data;

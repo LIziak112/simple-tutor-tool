@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { DirectDeliveryPayload } from '@learning-kernel/core';
-import { kernelAnswerDraftSchema, type KernelAnswerDraft, type WriteKernelAnswerDraft } from '@tutor/contract';
+import { kernelAnswerDraftSchema, studentAnswerFromScalar, type KernelAnswerDraft, type QuestionType, type WriteKernelAnswerDraft } from '@tutor/contract';
 
 interface Scope {
   readonly namespaceId: string;
@@ -45,8 +45,11 @@ export function saveAnswerDraft(db: Database.Database, scope: Scope, request: Wr
   }).immediate();
 }
 
-export function wasSavedByDeadline(db: Database.Database, scope: Scope, payload: DirectDeliveryPayload, deadline: string): boolean {
+export function wasSavedByDeadline(db: Database.Database, scope: Scope, payload: DirectDeliveryPayload, deadline: string, questionType?: QuestionType): boolean {
   const stored = read(db, scope);
-  return payload.kind === 'scalar' && stored !== undefined && Date.parse(stored.savedAt) <= Date.parse(deadline)
-    && JSON.stringify(stored.draft.value) === JSON.stringify(payload.value);
+  if (payload.kind !== 'scalar' || !stored || stored.draft.value === null || !(Date.parse(stored.savedAt) <= Date.parse(deadline))) return false;
+  if (JSON.stringify(stored.draft.value) === JSON.stringify(payload.value)) return true;
+  if (!questionType) return false;
+  const saved = studentAnswerFromScalar(questionType, stored.draft.value);
+  return saved !== null && JSON.stringify(saved) === JSON.stringify(studentAnswerFromScalar(questionType, payload.value));
 }

@@ -20,6 +20,7 @@ export * from "./answer-kinds/index.ts";
 export * from "./assignment.ts";
 export * from "./kernel-assignment.ts";
 export * from "./kernel-answer-draft.ts";
+export * from "./kernel-review.ts";
 export * from "./attachment-api.ts";
 export * from "./attempt.ts";
 /** 作答生命周期契约（T2.6 起为权威定义）：attempt 创建/草稿/交卷/详情视图、错误码 */

@@ -16,8 +16,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { writeKernelAnswerDraftSchema } from '@tutor/contract';
+import { questionPublicSchema, writeKernelAnswerDraftSchema } from '@tutor/contract';
 import { readAnswerDraft, saveAnswerDraft, wasSavedByDeadline } from './host-answer-drafts.js';
+import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import {
   KERNEL_ID_PATTERN,
@@ -412,17 +413,49 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     if (cmd.runId !== urlRunId) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'URL runId does not match command.runId.', retryable: false } }, 400);
     }
-    await authorizeLearningRun(auth.actor, urlRunId, cmd.kind);
+    const anchor = handle.app.kernel.engine.getRunAnchor(urlRunId);
+    const historicalSelf = cmd.kind === 'record_verdict' && cmd.action === 'assert' && cmd.lane === 'self'
+      && anchor?.specId.startsWith('v2_frozen_') && auth.actor.hostMeta?.['role'] === 'student';
+    await authorizeLearningRun(auth.actor, urlRunId, historicalSelf ? undefined : cmd.kind);
+    if (historicalSelf) {
+      const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
+      if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
+      const released = await releasedHistoricalReview(auth.actor, urlRunId, boot.value);
+      const { target } = cmd;
+      const response = target.scope === 'slot' && target.objectiveId === undefined
+        ? released?.outcomes.find(row => row.target.deliveryId === target.deliveryId && row.target.slotId === target.slotId
+          && row.target.unitId === target.unitId)
+        : undefined;
+      if (!response?.public.selfReviewAllowed || (cmd.outcome !== 'correct' && cmd.outcome !== 'incorrect') || cmd.expectedRevision === 'append_only') {
+        return c.json({ ok: false, error: 'SELF_REVIEW_NOT_ALLOWED' }, 409);
+      }
+      const previous = response.related.find(v => v.operationId === cmd.operationId && v.lane === 'self' && v.isSelfAuthored);
+      const retry = previous && historicalSelfRevision(previous.grade) === cmd.expectedRevision + 1 && previous.outcome === cmd.outcome;
+      if (!retry && (response.public.selfReview?.revision ?? 0) !== cmd.expectedRevision) {
+        return c.json({ ok: false, error: 'SELF_REVIEW_REVISION_CONFLICT' }, 409);
+      }
+      const out = await handle.app.kernel.executeCommand(auth.actor, {
+        kind: 'record_verdict', action: 'assert', lane: 'self', runId: cmd.runId, operationId: cmd.operationId, target: response.target,
+        expectedRevision: retry ? previous.expectedRevision : response.casRevision,
+        outcome: cmd.outcome, score: cmd.outcome === 'correct' ? 1 : 0, grade: `legacy-self:${cmd.expectedRevision + 1}`,
+      });
+      return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
+    }
     if (cmd.kind === 'submit_delivery') {
-      const anchor = handle.app.kernel.engine.getRunAnchor(urlRunId);
       if (anchor?.specId.startsWith('v2_frozen_') && anchor.frozenPolicies.timing.mode === 'hard_deadline') {
-        const view = await handle.app.kernel.engine.getView(auth.actor, urlRunId);
-        if (!view.ok) return c.json(view, statusForKernelError(view.error.code));
-        const deadline = view.value.effectiveDeadline;
-        if (view.value.deadlinePassed && deadline && !cmd.entries.every(entry =>
-          entry.payload.kind !== 'reuse_delivery' && wasSavedByDeadline(handle.app.kernel.store.db, {
+        const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
+        if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
+        const { view, publicItems, spec } = boot.value;
+        const deadline = view.effectiveDeadline;
+        const node = spec.nodes.find(n => n.nodeId === cmd.nodeId);
+        if (view.deadlinePassed && deadline && !cmd.entries.every(entry => {
+          const ref = node?.slots.find(s => s.slotId === entry.slotId)?.itemRef;
+          const item = ref && publicItems.find(i => i.itemId === ref.itemId && i.version === ref.version);
+          const question = questionPublicSchema.safeParse(item?.publicPayload);
+          return entry.payload.kind !== 'reuse_delivery' && wasSavedByDeadline(handle.app.kernel.store.db, {
             namespaceId: auth.actor.namespaceId, runId: urlRunId, nodeId: cmd.nodeId, slotId: entry.slotId,
-          }, entry.payload, deadline))) {
+          }, entry.payload, deadline, question.success ? question.data.type : undefined);
+        })) {
           return c.json({ ok: false, error: { code: 'DRAFT_REQUIRED', message: '只能补传截止前保存的答案。', retryable: false } }, 409);
         }
       }
@@ -497,6 +530,8 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       return c.json(bootRes, statusForKernelError(bootRes.error.code));
     }
     const { spec, publicItems: rawPublicItems, view } = bootRes.value;
+    const review = await releasedHistoricalReview(auth.actor, rawRunId, bootRes.value);
+    c.header('Cache-Control', 'private, no-store');
 
     // Return minimal public Spec DTO (no evaluatorDriverId, activationCondition, customPlugin.params, or ownerPrincipalId)
     const publicSpec = {
@@ -534,6 +569,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         spec: publicSpec,
         publicItems,
         initialView: view,
+        ...(review ? { historicalReview: review.publicFeedback } : {}),
       },
     });
   });
@@ -819,6 +855,18 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     clock,
     readJsonBounded,
   });
+
+  async function releasedHistoricalReview(
+    actor: ActorContext,
+    runId: RunId,
+    boot: Parameters<typeof readReleasedHistoricalReview>[3],
+  ) {
+    if (actor.hostMeta?.['role'] !== 'student' || boot.view.summary === undefined || !boot.spec.specId.startsWith('v2_frozen_')) return;
+    const submitted = handle.app.kernel.store.db.prepare(
+      'SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND student_id=? AND submitted_at IS NOT NULL',
+    ).get(actor.namespaceId, runId, actor.principalId);
+    if (submitted) return readReleasedHistoricalReview(handle, actor, runId, boot);
+  }
 
   async function authorizeLearningRun(actor: ActorContext, runId: string, commandKind?: string) {
     await assignments.authorizeRun(actor, runId, commandKind);

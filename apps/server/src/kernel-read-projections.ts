@@ -6,6 +6,7 @@ import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { questionPublicSchema, type QuestionPublic, type TeacherAttemptSource } from '@tutor/contract';
 import { questionOriginsForRun, type LearningQuestionOrigin } from './learning-question-origin.js';
 import { projectRunTiming } from './learning-time-projection.js';
+import { readAuthorizedReviewFacts, reviewOfDelivery } from './learning-review-projection.js';
 
 const studentSchema = z.object({ student_id: z.string(), display_name: z.string() });
 const originSchema = z.object({
@@ -24,6 +25,7 @@ export interface ProjectedQuestion {
   readonly activeSec: number | null;
   readonly view: ProjectedNodeView;
   readonly delivery: DeliveryFact | undefined;
+  readonly review: ReturnType<typeof reviewOfDelivery>;
   readonly outcome: z.infer<typeof outcomeSchema>;
   readonly required: boolean;
 }
@@ -43,6 +45,8 @@ export interface ProjectedAttemptRow {
   readonly correctCount: number;
   readonly wrongCount: number;
   readonly pendingCount: number;
+  readonly selfReviewPendingCount: number;
+  readonly scoreAuto: number | null;
   readonly unansweredCount: number;
   readonly score: number | null;
   readonly createdAt: string;
@@ -87,6 +91,7 @@ export async function projectNamespaceRuns(
 }> {
   // Snapshot anchors enumerate candidates; telemetry is used only AFTER that run's authorization below.
   // Never replay raw facts or read unapproved spec/item payloads here.
+  const reviewFacts = await readAuthorizedReviewFacts(handle, actor);
   const snapshot = handle.app.kernel.engine.exportPersistenceSnapshot();
   const candidates = snapshot.runs.filter(r =>
     r.anchor.namespaceId === actor.namespaceId && (filterLearnerId === undefined || r.anchor.learnerId === filterLearnerId));
@@ -104,6 +109,7 @@ export async function projectNamespaceRuns(
       throw new Error(result.error.message);
     }
     const { spec, view, publicItems } = result.value;
+    const verdicts = reviewFacts.get(anchor.runId) ?? [];
     const origin = originSchema.optional().parse(db.prepare(`SELECT h.*, a.title AS assignment_title, c.title AS course_name, u.title AS unit_title,
       (SELECT COUNT(*) FROM host_assignment_units au WHERE au.namespace_id=h.namespace_id AND au.assignment_id=h.assignment_id) AS unit_count
       FROM host_learning_attempts h LEFT JOIN host_assignments a ON a.namespace_id=h.namespace_id AND a.id=h.assignment_id
@@ -131,7 +137,7 @@ export async function projectNamespaceRuns(
       const questionOrigin = questionOrigins.get(node.nodeId);
       return [{ nodeId: node.nodeId, question, questionRevisionId: item ? `${anchor.runId}:${node.nodeId}:${item.itemId}@${item.version}` : null,
         questionKey: questionOrigin?.questionKey ?? `${anchor.runId}:${node.nodeId}`, questionOrigin, activeSec: null,
-        view: projected, delivery, outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.outcome),
+        view: projected, delivery, review: reviewOfDelivery(verdicts, delivery), outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.outcome),
         required: node.completionRole === 'required' && projected.active }];
     });
     const deliveryTimes = questions.flatMap(q => q.view.attempts?.flatMap(a => a.deliveries.map(d => d.recordedAt)) ?? []);
@@ -142,20 +148,31 @@ export async function projectNamespaceRuns(
     const timing = projectRunTiming(questions, snapshot.telemetryEvents.filter(event => event.namespaceId === actor.namespaceId && event.runId === anchor.runId), origin?.started_at ?? anchor.createdAt, submittedAt);
     for (const [index, question] of questions.entries()) questions[index] = { ...question, activeSec: timing.questionSeconds.get(question.nodeId) ?? null };
     const required = questions.filter(q => q.required);
-    const unresolved = required.filter(q => q.delivery && q.delivery.entries.length > 0 && q.outcome === undefined);
+    const hasGradeableDelivery = (q: ProjectedQuestion) => q.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank') ?? false;
+    const unresolved = required.filter(q => hasGradeableDelivery(q) && q.outcome === undefined);
+    const needsTeacher = unresolved.filter(q => q.question?.gradingPolicy !== 'reference_self');
+    const needsSelfReview = unresolved.filter(q => q.question?.gradingPolicy === 'reference_self');
+    const awaitsAuthority = required.some(q => hasGradeableDelivery(q) && q.question?.gradingPolicy === 'reference_self'
+      && q.review.teacherMark === null && q.review.autoCorrect === null);
     const settled = submittedAt !== null;
     const summary = view.summary;
+    const officialScore = settled && summary && unresolved.length === 0 && !awaitsAuthority && summary.denominator > 0
+      ? Math.round(summary.numerator / summary.denominator * 100) : null;
+    const autoJudged = settled ? required.filter(q => q.review.autoCorrect !== null) : [];
+    const scoreAuto = autoJudged.length > 0 ? Math.round(autoJudged.filter(q => q.review.autoCorrect === true).length / autoJudged.length * 100) : null;
     const attempt: ProjectedAttemptRow = {
       id: anchor.runId, runId: anchor.runId, studentId: anchor.learnerId, studentName: names.get(anchor.learnerId) ?? anchor.learnerId,
       specId: anchor.specId, specVersion: anchor.specVersion, source, unitCount: source.sourceType === 'assignment' ? origin?.unit_count ?? 0 : 1,
-      status: !settled ? 'draft' : unresolved.length > 0 || summary === undefined ? 'submitted' : 'graded',
+      status: !settled ? 'draft' : unresolved.length > 0 || awaitsAuthority || summary === undefined ? 'submitted' : 'graded',
       totalQuestions: summary?.denominator ?? view.progress?.totalRequiredNodes ?? required.length,
       answeredCount: view.progress?.submittedNodes ?? 0,
-      correctCount: settled ? summary?.numerator ?? 0 : 0,
+      correctCount: settled ? (summary?.numerator ?? 0) + (anchor.specId.startsWith('v2_frozen_') ? summary?.breakdown.selfAuthoredPassed ?? 0 : 0) : 0,
       wrongCount: settled ? required.filter(q => q.outcome !== undefined && q.outcome !== 'correct').length : 0,
-      pendingCount: settled ? unresolved.length : 0,
+      pendingCount: settled ? needsTeacher.length : 0,
+      selfReviewPendingCount: settled ? needsSelfReview.length : 0,
+      scoreAuto,
       unansweredCount: settled ? (summary?.breakdown.unanswered ?? 0) + (summary?.breakdown.explicitBlank ?? 0) : 0,
-      score: settled && summary && summary.denominator > 0 ? Math.round(summary.numerator / summary.denominator * 100) : null,
+      score: anchor.specId.startsWith('v2_frozen_') ? officialScore : settled && summary && summary.denominator > 0 ? Math.round(summary.numerator / summary.denominator * 100) : null,
       createdAt: origin?.started_at ?? anchor.createdAt, submittedAt, questions,
       activeSec: timing.activeSec, knownActiveSec: timing.knownActiveSec, offlineSecTotal: timing.offlineSecTotal,
     };
@@ -166,7 +183,7 @@ export async function projectNamespaceRuns(
         wrongQuestions.push({ runId: anchor.runId, nodeId: q.nodeId, specId: anchor.specId, recordedAt: submittedAt, attempt, question: q });
       }
     }
-    for (const q of unresolved) {
+    for (const q of needsTeacher) {
       const delivery = q.delivery;
       if (!delivery) continue;
       for (const entry of delivery.entries) {
