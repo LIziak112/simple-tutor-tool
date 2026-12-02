@@ -20,6 +20,20 @@
 - [ ] 有较新演算稿或订正稿时，不用“最新版本”替换当时封存的版本。
 - [ ] 确无稿、明确缺稿、历史未核实和已封存四类不能坍缩为同一个“无草稿”；重迁不新增或改写历史证据。
 
+## 架构验收（与功能标准同时满足）
+
+**适用范围：** 迁入数据和 v3 原生数据共用读侧；两个入口分别验收。
+
+- [ ] **责任与接口：** 宿主证据服务按当次提交绑定的版本解析演算稿；经授权的只读投影提供给师生。封存证据、可编辑演算稿和正式答案共享身份线索，但不是同一个写入口。
+- [ ] **拒绝的补丁：** 不得让详情去找“最新笔记”或任意 blob、把 hasScratch 改成常量 true，或把演算稿改装成正式手写交付。
+- [ ] **验收证据：** 构造封存后又编辑的两个版本；通过师生正常路径取回封存的那一版，另测无稿、缺失与未知，不因回看产生写入。
+
+修复 PR 须指出事实由谁写、经哪个接口读、在哪一层验证。优先复用现有接口；保持单向依赖，不跨层直写或复制另一套实现。若改变外部契约，先更新对应共享 schema，在 HTTP 或存储边界校验。 宿主专属映射留在 OwnClass；若缺跨宿主通用保证，用宿主无关失败用例在 learning-kernel 解决，宿主锁定验证过的不可变产物，不在本仓复制内核。
+
+实现提交须附 `npm run build && npm run gate:all` 的实际结果（锁、纯度、依赖方向和类型），以及本项正反例。触及 32 个锁定文件须事先获人工 CCR；本验收单不是批准。功能表现正确但越层，或仅门禁绿而行为未证实，均不通过。
+
+架构依据：[`AGENTS.md:5`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/AGENTS.md#L5)、[`apps/server/src/contract-dto-builders.ts:551`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/apps/server/src/contract-dto-builders.ts#L551)、[`packages/workspace-shell/src/core/tool-plugin.ts:41`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/packages/workspace-shell/src/core/tool-plugin.ts#L41)。
+
 ## 证据边界与代码定位
 
 本项基于合成旧库与隔离目标库；没有检查真实师生数据，没有完成生产迁移或回填验收。 此文档定义如何验收，不代表以下问题已经修复。
