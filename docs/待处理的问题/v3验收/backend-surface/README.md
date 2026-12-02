@@ -16,6 +16,12 @@
 
 表中数字为失败/比较总数。每条断言只有一个计数归属；跨组用同一数据对照，不重复立案。
 
+直接打开各组验收 PR：
+
+- 教与学：[逐题回顾与作答列表](https://github.com/LIziak112/simple-tutor-tool/pull/230)、[课程目录与进度](https://github.com/LIziak112/simple-tutor-tool/pull/231)、[讲练开练与再做](https://github.com/LIziak112/simple-tutor-tool/pull/232)、[个人工作台](https://github.com/LIziak112/simple-tutor-tool/pull/233)、[随笔来源原单](https://github.com/LIziak112/simple-tutor-tool/pull/209)。
+- 内容：[资源库编目](https://github.com/LIziak112/simple-tutor-tool/pull/234)、[资源编辑与导出](https://github.com/LIziak112/simple-tutor-tool/pull/235)、[出题规范交付](https://github.com/LIziak112/simple-tutor-tool/pull/236)、[讲义事件回执](https://github.com/LIziak112/simple-tutor-tool/pull/237)。
+- 管理与设置：[教师账号管理](https://github.com/LIziak112/simple-tutor-tool/pull/238)、[账号偏好冲突](https://github.com/LIziak112/simple-tutor-tool/pull/239)、[AI 策略](https://github.com/LIziak112/simple-tutor-tool/pull/240)、[连接诊断](https://github.com/LIziak112/simple-tutor-tool/pull/241)。
+
 | 责任组（探针选择器 `group:` 后的名字） | 失败/总数 | 问题与交付边界 |
 | --- | ---: | --- |
 | `teacher-queries` | 6/6 | 教师学生主页的错题/存疑/订正以及作答列表；包含正常写入口中断的正例，不与[总览、画像及题目统计](https://github.com/LIziak112/simple-tutor-tool/pull/228)合计。原生存疑另与[旧题级标记](https://github.com/LIziak112/simple-tutor-tool/pull/222)对照。 |
@@ -25,7 +31,7 @@
 | `personal-workspace` | 1/1 | 个人课程落地与历史作答的两个消费者没有接到可用的本人工作台。 |
 | `library-catalog` | 9/9 | 资源库筛选、归类、引用计数、移动、回收站与文件夹回执。 |
 | `resource-authoring` | 6/6 | 教师编辑原题与讲义、排序、删题、单元元数据、用量明细及资源导出。 |
-| `spec-delivery` | 1/1 | 导入页出题助手读不到三份规范；相同教师经 MCP 能取到，不是规范生成失败。 |
+| `spec-delivery` | 1/1 | 导入页出题助手读不到三份规范；另一独立夹具的合成教师经 MCP 能取到三份非空文本，不是规范生成失败。 |
 | `lecture-events` | 1/1 | 合法讲义阅读事件首次及同 ID 重试，队列均拿不到确认。 |
 | `admin-accounts` | 3/3 | 创建、启停、改名与重设密码；分别验证实际效果与当前管理端的回执。 |
 | `preference-revisions` | 5/5 | 师生笔迹预设、师生提示词、学生快捷按钮的旧窗口覆盖新值；不是笔画丢失。 |
