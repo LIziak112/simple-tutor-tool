@@ -192,13 +192,13 @@ export function mountTeacherLibraryRoutes(deps: {
     return c.json({ ok: true, data: await imports.editQuestion(actor, resourceId(c), sourceMd, unitId) });
   }));
   app.delete(question, handle(async (actor, c) => {
-    await imports.deleteQuestion(actor, resourceId(c));
+    await imports.deleteQuestion(actor, resourceId(c), questionUnit(c));
     return c.json({ ok: true, data: null });
   }));
   app.post('/api/teacher/reorder', handle(async (actor, c) => {
     const input = await body(c, reorderRequestSchema);
     if (input.kind !== 'question') throw new LibraryError('VALIDATION_ERROR', '请选择单元内题目次序。', 400);
-    await imports.reorderQuestions(actor, input.ids);
+    await imports.reorderQuestions(actor, input.ids, input.unitId);
     return c.json({ ok: true, data: null });
   }));
 }

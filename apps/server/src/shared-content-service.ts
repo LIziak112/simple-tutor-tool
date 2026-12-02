@@ -295,20 +295,20 @@ export class ContentImportService {
     });
   }
 
-  deleteQuestion(actor: ActorContext, id: string) {
+  deleteQuestion(actor: ActorContext, id: string, unitId?: string) {
     return this.withAuthoringLock(actor, async () => {
-      const { row, questions, question } = this.findQuestion(actor, id);
+      const { row, questions, question } = this.findQuestion(actor, id, unitId);
       const remaining = questions.filter(item => item.id !== id);
       await this.reviseUnit(actor, row, questions.map(item => item.id === id ? '' : withQuestionId(item.sourceMd, item.id)),
         remaining.map(item => item.id), { id, deletedSource: question.sourceMd });
     });
   }
 
-  reorderQuestions(actor: ActorContext, ids: string[]) {
+  reorderQuestions(actor: ActorContext, ids: string[], unitId?: string) {
     return this.withAuthoringLock(actor, async () => {
       const first = ids[0];
       if (!first) return fail('VALIDATION_ERROR', '请提供题序。');
-      const { row, questions } = this.findQuestion(actor, first);
+      const { row, questions } = this.findQuestion(actor, first, unitId);
       const byId = new Map(questions.map(question => [question.id, question]));
       const ordered = ids.map(id => byId.get(id) ?? fail('VALIDATION_ERROR', '所有题目必须属于同一单元。'));
       if (ordered.length !== questions.length) fail('VALIDATION_ERROR', '请提供单元的完整题序。');

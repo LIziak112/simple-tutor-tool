@@ -190,7 +190,7 @@ test('#235 authoring revisions keep frozen answers, and both real teaching packs
   assert.match((await teacher.data(lectureApi(la))).markdown, /保存后的内容/);
 });
 
-test('#235 same DSL question ID can be opened and revised by its own library unit', async t => {
+test('#235 same DSL question ID uses the selected unit for editing, ordering and deletion', async t => {
   const app = await loopback(t);
   const teacher = await app.teacher('b_duplicate_owner');
   const stranger = await app.teacher('b_duplicate_other');
@@ -200,36 +200,56 @@ test('#235 same DSL question ID can be opened and revised by its own library uni
   const withSolution = (stem, solution) => question('shared_q', stem)
     .replace(/\n::::$/, `\n:::solution\n${solution}\n:::\n::::`);
   const prepare = async (label, source, solution) => {
-    const markdown = `---\nkind: practice\nunit: ${label}\n---\n\n${withSolution(source, solution)}\n`;
+    const firstId = label + '_first';
+    const markdown = `---\nkind: practice\nunit: ${label}\n---\n\n${question(firstId, label)}\n\n${withSolution(source, solution)}\n`;
     const { unitId } = await upload(teacher, markdown);
-    return { id: unitId, label, source };
+    return { id: unitId, label, source, firstId };
   };
   const alpha = await prepare('duplicate_alpha', '甲单元独有原文', alphaSecret);
   const beta = await prepare('duplicate_beta', '乙单元独有原文', betaSecret);
-  const unique = (await upload(teacher, practice('duplicate_unique', '唯一题对照'))).unitId;
+  const unique = (await upload(teacher, practice('duplicate_unique', '唯一题对照', '唯一题删除对照'))).unitId;
   const legacy = questionApi('shared_q');
   const query = unit => `${legacy}?${new URLSearchParams({ unitId: unit.id })}`;
   const read = unit => teacher.data(query(unit));
   const revisedStem = '仅甲单元修订';
   const revision = withSolution(revisedStem, alphaSecret);
+  const reorderPath = '/api/teacher/reorder';
+  const order = (ids, unitId) => ({ kind: 'question', ids, unitId });
+  const alphaOrder = ['shared_q', alpha.firstId];
 
-  for (const method of ['GET', 'PUT']) {
+  for (const method of ['GET', 'PUT', 'DELETE']) {
     const response = await teacher.raw(legacy, method, method === 'PUT' ? { sourceMd: revision } : undefined);
     assert.equal(response.status, 422);
     assert.equal((await response.json()).error, 'QUESTION_AMBIGUOUS');
   }
+  const ambiguousReorder = await teacher.raw(reorderPath, 'POST', order(alphaOrder));
+  assert.equal(ambiguousReorder.status, 422);
+  assert.equal((await ambiguousReorder.json()).error, 'QUESTION_AMBIGUOUS');
   const uniquePath = questionApi('duplicate_unique_1');
   const uniqueBefore = await teacher.data(uniquePath);
   assert.equal(uniqueBefore.unitId, unique);
   const uniqueUpdate = await teacher.data(uniquePath, 'PUT', { sourceMd: question('duplicate_unique_1', '唯一题合法修改') });
   assert.deepEqual([uniqueUpdate.id, uniqueUpdate.version], [uniqueBefore.id, 2]);
-  for (const method of ['GET', 'PUT']) {
+  await teacher.data(reorderPath, 'POST', order(['duplicate_unique_2', 'duplicate_unique_1']));
+  assert.equal((await teacher.data(uniquePath)).order, 1);
+  await teacher.data(questionApi('duplicate_unique_2'), 'DELETE');
+  assert.equal((await teacher.raw(questionApi('duplicate_unique_2'))).status, 404);
+  for (const method of ['GET', 'PUT', 'DELETE']) {
     const payload = method === 'PUT' ? { sourceMd: revision } : undefined;
     assert.equal((await stranger.raw(query(alpha), method, payload)).status, 404);
     assert.equal((await student.raw(query(alpha), method, payload)).status, 401);
     assert.equal((await teacher.raw(uniquePath + '?unitId=' + alpha.id, method, payload)).status, 404);
   }
   assert.equal((await teacher.raw(legacy + '?unitId=')).status, 400);
+  assert.equal((await stranger.raw(reorderPath, 'POST', order(alphaOrder, alpha.id))).status, 404);
+  assert.equal((await student.raw(reorderPath, 'POST', order(alphaOrder, alpha.id))).status, 401);
+  assert.equal((await teacher.raw(reorderPath, 'POST', order(alphaOrder, beta.id))).status, 400);
+  assert.equal((await teacher.raw(reorderPath, 'POST', order([alpha.firstId], alpha.id))).status, 400);
+  const readUnit = async unit => getById(await units(teacher), unit.id);
+  const betaBefore = await readUnit(beta);
+  const orderOf = row => row.questions.map(item => item.id);
+  assert.deepEqual(orderOf(await readUnit(alpha)), [alpha.firstId, 'shared_q']);
+  assert.deepEqual(orderOf(betaBefore), [beta.firstId, 'shared_q']);
 
   const before = await Promise.all([read(alpha), read(beta)]);
   assert.deepEqual(before.map(x => [x.id, x.unitId, x.version]), [
@@ -250,12 +270,14 @@ test('#235 same DSL question ID can be opened and revised by its own library uni
   const unpublished = JSON.stringify(draft);
   assert.match(unpublished, /甲单元独有原文/);
   assert.doesNotMatch(unpublished, /未公布甲题解析|未公布乙题解析|::::question/);
-  const [node] = draft.spec.nodes;
-  await student.data(kernelPath + '/commands', 'POST', {
-    kind: 'submit_delivery', operationId: randomUUID(), runId: frozen.runId, nodeId: node.nodeId,
-    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
-    entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: 'A' } }],
-  });
+  assert.equal(draft.spec.nodes.length, 2);
+  for (const node of draft.spec.nodes) {
+    await student.data(kernelPath + '/commands', 'POST', {
+      kind: 'submit_delivery', operationId: randomUUID(), runId: frozen.runId, nodeId: node.nodeId,
+      attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+      entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: 'A' } }],
+    });
+  }
   await student.data(entry + '/submit', 'POST', { runId: frozen.runId });
   const sealed = await bootstrap();
 
@@ -270,10 +292,26 @@ test('#235 same DSL question ID can be opened and revised by its own library uni
   assert.match(changed.sourceMd, new RegExp(revisedStem));
   assert.deepEqual(await read(beta), before[1]);
 
-  assert.notEqual(await app.restart(), app.pid);
+  const editedPid = await app.restart();
+  assert.notEqual(editedPid, app.pid);
   assert.deepEqual(await read(alpha), changed);
   assert.deepEqual(await read(beta), before[1]);
   assert.equal((await stranger.raw(query(alpha))).status, 404);
+  if (chromium) {
+    app.browser({ action: 'duplicate-question-mutations', cookie: teacher.cookie, units: [alpha, beta] });
+  } else {
+    await teacher.data(reorderPath, 'POST', order(alphaOrder, alpha.id));
+    assert.deepEqual(orderOf(await readUnit(alpha)), alphaOrder);
+    assert.deepEqual(await readUnit(beta), betaBefore);
+    await teacher.data(query(alpha), 'DELETE');
+  }
+  assert.equal((await teacher.raw(query(alpha), 'DELETE')).status, 404);
+  assert.equal((await teacher.raw(reorderPath, 'POST', order(alphaOrder, alpha.id))).status, 404);
+  assert.notEqual(await app.restart(), editedPid);
+  assert.deepEqual(orderOf(await readUnit(alpha)), [alpha.firstId]);
+  assert.deepEqual(await readUnit(beta), betaBefore);
+  assert.deepEqual(await read(beta), before[1]);
+  assert.equal((await teacher.raw(query(alpha))).status, 404);
   const reread = await bootstrap();
   assert.deepEqual([reread.spec, reread.publicItems], [sealed.spec, sealed.publicItems]);
   assert.doesNotMatch(JSON.stringify(reread), new RegExp(revisedStem));

@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type {
   LibraryLectureSummary,
+  LibraryQuestionRef,
   LibraryUnitSummary,
 } from "@tutor/contract";
 import {
@@ -132,15 +133,10 @@ export function LibraryPage() {
     selectAllUnits,
   } = useLibraryViewState();
 
-  const [editingQuestion, setEditingQuestion] = useState<{
-    id: string;
-    unitId: string;
-  } | null>(null);
+  const [editingQuestion, setEditingQuestion] = useState<LibraryQuestionRef | null>(null);
   const [editingLectureId, setEditingLectureId] = useState<string | null>(null);
   const [detailUnitId, setDetailUnitId] = useState<string | null>(null);
-  const [deletingQuestion, setDeletingQuestion] = useState<{
-    id: string;
-  } | null>(null);
+  const [deletingQuestion, setDeletingQuestion] = useState<LibraryQuestionRef | null>(null);
   const [deleting, setDeleting] = useState<ResourceDeleteTarget | null>(null);
   const [purging, setPurging] = useState<ResourceDeleteTarget | null>(null);
   const [batchMove, setBatchMove] = useState<BatchTarget | null>(null);
@@ -245,7 +241,7 @@ export function LibraryPage() {
   });
 
   const questionDeleteMutation = useMutation({
-    mutationFn: (id: string) => deleteQuestionApi(id),
+    mutationFn: ({ id, unitId }: LibraryQuestionRef) => deleteQuestionApi(id, unitId),
     onSuccess: async () => {
       setDeletingQuestion(null);
       await invalidateAll();
@@ -556,8 +552,8 @@ export function LibraryPage() {
               onDelete={(unit) =>
                 setDeleting({ kind: "unit", id: unit.id, name: unit.title })
               }
-              onEditQuestion={(id, unitId) => setEditingQuestion({ id, unitId })}
-              onDeleteQuestion={(id) => setDeletingQuestion({ id })}
+              onEditQuestion={setEditingQuestion}
+              onDeleteQuestion={setDeletingQuestion}
               onBatchMove={() =>
                 setBatchMove({ kind: "unit", ids: [...selectedUnits] })
               }
@@ -670,7 +666,7 @@ export function LibraryPage() {
           targetName={deletingQuestion.id}
           description="删除后该题不再出现在单元中。题目为软删除：历史作答与统计保留，重新导入包含该题的文档即可恢复。"
           pending={questionDeleteMutation.isPending}
-          onConfirm={() => questionDeleteMutation.mutate(deletingQuestion.id)}
+          onConfirm={() => questionDeleteMutation.mutate(deletingQuestion)}
           onCancel={() => setDeletingQuestion(null)}
         />
       ) : null}
@@ -929,8 +925,8 @@ function UnitListView({
   onExport: (id: string) => void;
   onExportPack: (id: string) => void;
   onDelete: (unit: LibraryUnitSummary) => void;
-  onEditQuestion: (id: string, unitId: string) => void;
-  onDeleteQuestion: (id: string) => void;
+  onEditQuestion: (ref: LibraryQuestionRef) => void;
+  onDeleteQuestion: (ref: LibraryQuestionRef) => void;
   onBatchMove: () => void;
   onBatchDelete: () => void;
   onBatchCourse: () => void;
@@ -1060,10 +1056,7 @@ function UnitListView({
                   ) : null}
                   <UnitQuestionTable
                     unit={unit}
-                    actions={{
-                      onEditQuestion: (id) => onEditQuestion(id, unit.id),
-                      onDeleteQuestion,
-                    }}
+                    actions={{ onEditQuestion, onDeleteQuestion }}
                   />
                 </div>
               </details>

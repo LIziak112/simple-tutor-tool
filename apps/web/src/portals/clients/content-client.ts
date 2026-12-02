@@ -30,7 +30,7 @@ export function createContentClient(
     return api.request(
       questionDetailSchema,
       `/api/teacher/questions/${encodeURIComponent(id)}`,
-      { query: unitId === undefined ? {} : { unitId } },
+      { query: { unitId } },
     );
   }
   function updateQuestion(
@@ -41,14 +41,14 @@ export function createContentClient(
     return api.request(
       questionUpdateDataSchema,
       `/api/teacher/questions/${encodeURIComponent(id)}`,
-      { method: "PUT", json: request, query: unitId === undefined ? {} : { unitId } },
+      { method: "PUT", json: request, query: { unitId } },
     );
   }
-  function deleteQuestionApi(id: string): Promise<null> {
+  function deleteQuestionApi(id: string, unitId?: string): Promise<null> {
     return api.request(
       nullDataSchema,
       `/api/teacher/questions/${encodeURIComponent(id)}`,
-      { method: "DELETE" },
+      { method: "DELETE", query: { unitId } },
     );
   }
   function fetchLectureDetail(id: string): Promise<LectureDetail> {

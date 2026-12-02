@@ -139,6 +139,50 @@ def mounted(browser, case):
                     expect(editor).not_to_contain_text(case["revisedStem"])
                 dialog.get_by_role("button", name="关闭", exact=True).last.click()
             return {}
+        if case["action"] == "duplicate-question-mutations":
+            cookie = case["cookie"].split("=", 1)
+            context.add_cookies([{"name": cookie[0], "value": cookie[1], "url": origin}])
+            page.goto(origin + "/t/library")
+            alpha, beta = case["units"]
+
+            def expand(unit):
+                title = page.get_by_test_id("unit-title").filter(has_text=re.compile("^" + re.escape(unit["label"]) + "$"))
+                details = page.locator("details").filter(has=title)
+                details.locator("summary").click()
+                return details
+
+            alpha_view = expand(alpha)
+            beta_view = expand(beta)
+            alpha_up = alpha_view.get_by_role("button", name="上移题目 shared_q", exact=True)
+            beta_up = beta_view.get_by_role("button", name="上移题目 shared_q", exact=True)
+
+            def request_for(response, method, path):
+                return response.request.method == method and urlsplit(response.url).path == path
+
+            with page.expect_response(lambda response: request_for(response, "POST", "/api/teacher/reorder")) as moved:
+                alpha_up.click()
+            assert moved.value.ok, (moved.value.status, moved.value.json())
+            assert moved.value.request.post_data_json == {
+                "kind": "question", "unitId": alpha["id"], "ids": ["shared_q", alpha["firstId"]],
+            }
+            expect(alpha_up).to_be_disabled()
+            expect(beta_up).to_be_enabled()
+
+            alpha_view.get_by_role("button", name="删除题目 shared_q", exact=True).click()
+            with page.expect_response(
+                lambda response: request_for(response, "DELETE", "/api/teacher/questions/shared_q")
+            ) as deleted:
+                page.get_by_role("button", name="确认删除", exact=True).click()
+            assert deleted.value.ok, (deleted.value.status, deleted.value.json())
+            assert parse_qs(urlsplit(deleted.value.url).query) == {"unitId": [alpha["id"]]}
+            expect(alpha_up).to_have_count(0)
+            expect(beta_up).to_be_enabled()
+            page.reload()
+            expect(expand(alpha).get_by_role("button", name="编辑题目 " + alpha["firstId"], exact=True)).to_be_visible()
+            expect(alpha_up).to_have_count(0)
+            expect(expand(beta).get_by_role("button", name="编辑题目 shared_q", exact=True)).to_be_visible()
+            expect(beta_up).to_be_enabled()
+            return {}
         login(page, origin, case)
         unit_path = f"/p/learn/courses/{case['courseId']}/units/{case['unitId']}"
         old_unit_path = unit_path.replace("/p/learn/", "/api/student/")

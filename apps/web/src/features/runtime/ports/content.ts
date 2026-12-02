@@ -17,7 +17,7 @@ export interface ContentPorts {
     request: QuestionUpdateRequest,
     unitId?: string,
   ): Promise<QuestionUpdateData>;
-  deleteQuestionApi(id: string): Promise<null>;
+  deleteQuestionApi(id: string, unitId?: string): Promise<null>;
   fetchLectureDetail(id: string): Promise<LectureDetail>;
   updateLecture(
     id: string,
