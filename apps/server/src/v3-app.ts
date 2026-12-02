@@ -881,7 +881,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     latestErasureSeq: () => multiKernel.authorityStore.getLatestErasureSeq(),
     ensureActorBinding: actor => { multiKernel.resolveActorOpaqueId(actor); },
   });
-  mountMemoMediaRoutes({ app, service: memoMedia, sessionStore, clock, isMaintenanceBusy });
   const assignments = new AssignmentService(() => handle.app.kernel.store.db, handle, clock, run => {
     multiKernel.authorityStore.recordRunOriginErasureSeq({ ...run, nowMs: Date.parse(clock.nowIso()) });
   });
@@ -964,6 +963,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     authorizeLearningRead,
     courseLearning: () => courseLearning,
   });
+  mountMemoMediaRoutes({ app, service: memoMedia, memos, sessionStore, clock, isMaintenanceBusy });
   const courseLearning = mountStudentPortalRoutes({
     authorizeLearningRead,
     memos,

@@ -68,19 +68,53 @@ export class HostMemoService {
     return this.persist(actor, parse(memoCreateTextSchema, raw), 'self', null, null);
   }
 
-  /** Resolve a memo already checked for ownership by the portal on each open. */
-  private async resolveOwnedSource(actor: ActorContext, memo: Memo) {
-    const anchor = memo.anchor;
-    if (anchor.kind !== 'question') return undefined;
-    const runs = await readStudentLearning(this.deps.handle, this.deps.getDb(), actor, this.deps.authorizeLearningRead);
-    const selected = selectLearningQuestion(runs, anchor.attemptId, anchor.questionId);
+  private async readSourceRuns(actor: ActorContext, memos: readonly Memo[]): Promise<Learning> {
+    const attemptRefs = new Set<string>();
+    for (const { anchor, context } of memos) {
+      if (anchor.kind === 'question') attemptRefs.add(anchor.attemptId);
+      else if (context?.session) attemptRefs.add(context.session.attemptId);
+    }
+    if (attemptRefs.size === 0) return [];
+    return readStudentLearning(this.deps.handle, this.deps.getDb(), actor, this.deps.authorizeLearningRead, attemptRefs);
+  }
+
+  private selectOwnedSource(runs: Learning, memo: Memo) {
+    const { anchor, context } = memo;
+    const session = context?.session;
+    const attemptRef = anchor.kind === 'question' ? anchor.attemptId : session?.attemptId;
+    const questionRef = anchor.kind === 'question' ? anchor.questionId : context?.content.questionId;
+    if (!attemptRef || !questionRef) return undefined;
+    const selected = selectLearningQuestion(runs, attemptRef, questionRef);
     if (!selected) return undefined;
     const { run, node, revision, questionNo, questionCount } = selected;
-    const session = memo.context?.session;
+    const content = context?.content;
+    if (content?.questionId && !matches(node, content.questionId)) return undefined;
+    if (content?.courseId && content.courseId !== run.source.courseId) return undefined;
+    if (content?.unitId && content.unitId !== (node.questionOrigin?.unitId ?? run.source.unitId)) return undefined;
     if (session && (session.attemptId !== run.record.attemptId || session.questionRevisionId !== revision
-      || session.questionNo !== questionNo || session.questionCount !== questionCount
-      || memo.context?.content.questionId && !matches(node, memo.context.content.questionId))) return undefined;
+      || session.questionNo !== questionNo || session.questionCount !== questionCount)) return undefined;
     return selected;
+  }
+
+  /** Read-time projection for a caller who has already proved memo ownership. */
+  async projectOwnedMemos(actor: ActorContext, memos: readonly Memo[]): Promise<Memo[]> {
+    const runs = await this.readSourceRuns(actor, memos);
+    return memos.map(memo => this.projectSource(runs, memo));
+  }
+
+  async projectOwnedMemo(actor: ActorContext, memo: Memo): Promise<Memo> {
+    return this.projectSource(await this.readSourceRuns(actor, [memo]), memo);
+  }
+
+  private projectSource(runs: Learning, memo: Memo): Memo {
+    if (memo.anchor.kind !== 'question' && !memo.context?.session && !memo.context?.content.questionId) return memo;
+    if (this.selectOwnedSource(runs, memo)) return memo;
+    return { ...memo, anchor: MEMO_ANCHOR_NONE, context: null, sourceUnavailable: true };
+  }
+
+  private async resolveOwnedSource(actor: ActorContext, memo: Memo) {
+    if (memo.anchor.kind !== 'question') return undefined;
+    return this.selectOwnedSource(await this.readSourceRuns(actor, [memo]), memo);
   }
 
   async resolveSourceTarget(actor: ActorContext, memo: Memo): Promise<MemoSourceTarget> {
@@ -141,7 +175,8 @@ export class HostMemoService {
     })).digest('hex');
     const data = memoCreateTextSchema.parse({ clientId: input.operationId ?? crypto.randomUUID(), text: input.text,
       context: input.context, tags: input.tags, anchor, device: 'agent', recordedAt: input.recordedAt });
-    return this.persist(actor, data, 'agent', input.parentMemoSeq ?? null, digest).memo;
+    const { memo } = this.persist(actor, data, 'agent', input.parentMemoSeq ?? null, digest);
+    return this.projectOwnedMemo(actor, memo);
   }
 
   private async resolveSources(actor: ActorContext, input: MemoAgentCreate, live: boolean): Promise<MemoAnchor> {

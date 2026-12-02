@@ -26,6 +26,16 @@ def check_source(case):
         assert login.ok, f"Synthetic login failed at {login.status}"
         page = context.new_page()
         page.goto(base + "/s/memos")
+        if case.get("unavailableMemo"):
+            denied = page.get_by_role("listitem").filter(has_text=case["unavailableMemo"])
+            expect(denied.get_by_text("来源当前不可用", exact=True)).to_be_visible()
+            expect(denied.get_by_role("button", name="查看来源", exact=False)).to_have_count(0)
+            expect(denied.locator("a[href*='/attempts/']")).to_have_count(0)
+        if case.get("unanchoredMemo"):
+            no_source = page.get_by_role("listitem").filter(has_text=case["unanchoredMemo"])
+            expect(no_source).to_be_visible()
+            expect(no_source.get_by_role("button", name="查看来源", exact=False)).to_have_count(0)
+            expect(no_source.get_by_text("来源当前不可用", exact=True)).to_have_count(0)
         card = page.get_by_role("listitem").filter(has_text=case["memo"])
         page.get_by_text(case["memo"], exact=True).wait_for(timeout=15_000)
         with page.expect_response(lambda response: response.url.endswith("/source-target")) as source:

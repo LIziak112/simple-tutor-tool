@@ -23,12 +23,14 @@ const outcomeSchema = z.enum(['correct', 'incorrect', 'partial', 'incomplete', '
 
 export async function readStudentLearning(
   handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, authorize: AuthorizeLearningRead,
+  attemptRefs?: ReadonlySet<string>,
 ) {
   // The snapshot supplies candidate anchors only; all learner-visible content and verdicts come from authorized projections.
   const candidates = handle.app.kernel.engine.exportPersistenceSnapshot().runs.filter(r => r.anchor.namespaceId === actor.namespaceId && r.anchor.learnerId === actor.principalId);
   const runs = [];
   for (const candidate of candidates) {
     const anchor = candidate.anchor;
+    if (attemptRefs && !attemptRefs.has(anchor.runId) && !attemptRefs.has(runIdToUuid(anchor.runId))) continue;
     if (!await authorize(actor, anchor.runId)) continue;
     const result = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, anchor.runId);
     if (!result.ok) {

@@ -474,7 +474,22 @@ test('W3-210 source resolver requires ownership and authorization of the exact t
     assert.deepEqual(await f.student(endpoint(id)), { kind: 'unavailable' });
     assert.deepEqual(await f.student(sourceQuestion(id)), { kind: 'unavailable' });
   }
-  assert.equal((await f.student('/api/student/memos')).memos.find(m => m.id === draftMemo.id).text, '撤回后保留正文');
+  const list = await f.student('/api/student/memos');
+  for (const [id, text] of [[draftMemo.id, '撤回后保留正文'], [own.id, '原生来源'], [oldId(901), '有题目来源']]) {
+    const item = list.memos.find(memo => memo.id === id);
+    assert.equal(item.text, text);
+    assert.deepEqual(item.anchor, { kind: 'none' });
+    assert.equal(item.context, null);
+    assert.equal(item.sourceUnavailable, true);
+    assert.ok(!JSON.stringify(item).includes(record.attemptId));
+    assert.ok(!JSON.stringify(item).includes(draft.attemptId));
+    assert.ok(!JSON.stringify(item).includes(frozen.question.questionRevisionId));
+  }
+  assert.equal(list.memos.find(memo => memo.id === oldId(902)).sourceUnavailable, undefined);
+  for (const attemptId of [draft.attemptId, record.attemptId]) {
+    assert.deepEqual((await f.student('/api/student/memos?attemptId=' + attemptId)).memos, []);
+  }
+  assert.deepEqual((await f.http('other', '/api/student/memos')).memos, []);
 });
 
 test('W3-222/W3-223 native draft CAS counts edits once and keeps flags on the same node', async t => {

@@ -57,6 +57,7 @@ export function MemoSource({ memo }: { memo: Memo }) {
     },
   });
   const label = memoSourceLabel(memo);
+  if (memo.sourceUnavailable) return <p className="text-xs">来源当前不可用</p>;
   if (label === null) return null;
   const href = source.data && !(portal === "student" && source.data.kind === "attempt")
     ? memoSourceHref(routes, source.data)

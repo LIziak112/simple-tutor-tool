@@ -258,15 +258,8 @@ function memoMatchesListQuery(memo: Memo, query: MemoListQuery): boolean {
   );
 }
 
-function listOwnedTextMemos(
-  db: Database.Database,
-  namespaceId: string,
-  principalId: string,
-  query: MemoListQuery,
-): MemoListData {
-  const ordered = readOwnedTextMemos(db, namespaceId, principalId)
-    .map((entry) => entry.memo)
-    .filter((memo) => memoMatchesListQuery(memo, query))
+function paginateOwnedMemos(memos: readonly Memo[], query: MemoListQuery): MemoListData {
+  const ordered = memos.filter((memo) => memoMatchesListQuery(memo, query))
     .sort((left, right) =>
       compareMemoOrder(left, {
         recordedAt: right.recordedAt,
@@ -280,10 +273,10 @@ function listOwnedTextMemos(
       ? ordered
       : ordered.filter((memo) => compareMemoOrder(memo, cursor) > 0);
   const limit = query.limit ?? 30;
-  const memos = remaining.slice(0, limit);
-  const lastMemo = memos[memos.length - 1];
+  const page = remaining.slice(0, limit);
+  const lastMemo = page[page.length - 1];
   return memoListDataSchema.parse({
-    memos,
+    memos: page,
     nextCursor:
       remaining.length > limit && lastMemo !== undefined
         ? encodeMemoListCursor(lastMemo)
@@ -906,7 +899,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   });
 
   // ---- Text memos (formal @tutor/contract DTOs; owner-isolated) ----
-  app.get('/api/student/memos', (c) => {
+  app.get('/api/student/memos', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) {
       return c.json(
@@ -923,16 +916,11 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     }
     const db = getDb();
     ensureStageCSchema(db);
+    const owned = readOwnedTextMemos(db, auth.namespaceId, auth.principalId).map(entry => entry.memo);
+    const visible = await deps.memos.projectOwnedMemos(auth.actor, owned);
+    c.header('Cache-Control', 'private, no-store');
     try {
-      return c.json({
-        ok: true,
-        data: listOwnedTextMemos(
-          db,
-          auth.namespaceId,
-          auth.principalId,
-          query.data,
-        ),
-      });
+      return c.json({ ok: true, data: paginateOwnedMemos(visible, query.data) });
     } catch (error) {
       return c.json(
         {
@@ -1000,7 +988,8 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     }
     try {
       const outcome = deps.memos.createText(auth.actor, input);
-      return c.json({ ok: true, data: outcome.memo }, outcome.created ? 201 : 200);
+      const memo = await deps.memos.projectOwnedMemo(auth.actor, outcome.memo);
+      return c.json({ ok: true, data: memo }, outcome.created ? 201 : 200);
     } catch (error) {
       if (error instanceof HostMemoError) {
         return c.json({ ok: false, error: error.code, message: error.message }, error.status);
@@ -1059,16 +1048,8 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       auth.namespaceId,
       auth.principalId,
     );
-    return c.json({
-      ok: true,
-      data: formatMemoRow(
-        hostMemoRowSchema.parse({
-          ...existing.row,
-          content: parsed.data.text,
-        }),
-        existing.metadata,
-      ),
-    });
+    const updated = formatMemoRow({ ...existing.row, content: parsed.data.text }, existing.metadata);
+    return c.json({ ok: true, data: await deps.memos.projectOwnedMemo(auth.actor, updated) });
   });
 
   app.delete('/api/student/memos/:id', (c) => {

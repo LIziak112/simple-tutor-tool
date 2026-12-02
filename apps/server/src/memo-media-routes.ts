@@ -6,6 +6,7 @@ import {
 } from '@tutor/contract';
 import type { Context, Hono } from 'hono';
 import { publicStudentId } from './contract-dto-builders.js';
+import type { HostMemoService } from './host-memo-service.js';
 import { MemoMediaError, type MemoMediaRead, type MemoMediaService } from './memo-media-service.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 
@@ -97,6 +98,7 @@ function sendMedia(c: Context, media: MemoMediaRead): Response {
 export interface MountMemoMediaRoutesDeps {
   readonly app: Hono;
   readonly service: MemoMediaService;
+  readonly memos: Pick<HostMemoService, 'projectOwnedMemo'>;
   readonly sessionStore: SqliteSessionStore;
   readonly clock: Clock;
   readonly isMaintenanceBusy: () => boolean;
@@ -138,7 +140,8 @@ export function mountMemoMediaRoutes(deps: MountMemoMediaRoutesDeps): void {
     if (!current || current.namespaceId !== actor.namespaceId || current.principalId !== actor.principalId) throw new MemoMediaError(MEMO_OUTBOX_ACCOUNT_CHANGED, '学生会话已变化，请用原账号补传。', 409);
     if (deps.isMaintenanceBusy()) throw new MemoMediaError('MEMO_STORAGE_BUSY', '数据恢复中，请稍后重试。', 409);
     const result = service.create(current, input.fields, input.bytes);
-    return c.json({ ok: true, data: result.memo }, result.created ? 201 : 200);
+    const memo = await deps.memos.projectOwnedMemo(current, result.memo);
+    return c.json({ ok: true, data: memo }, result.created ? 201 : 200);
   }));
   app.get('/api/student/memos/:id/media', c => respond(c, 'student', actor => sendMedia(c, service.readOwned(actor, c.req.param('id')))));
   app.get('/api/teacher/students/:studentId/memos/:id/media', c => respond(c, 'teacher', actor => sendMedia(c, service.readShared(actor, c.req.param('studentId'), c.req.param('id')))));

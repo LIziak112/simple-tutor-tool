@@ -85,6 +85,12 @@ test('W3-209 source-coordinate uses the exact third frozen question on a native 
       entries: [{ slotId: n.slots[0].slotId, payload: { kind: 'scalar', value: 'A' } }] });
   }
   await student(unit + '/submit', { runId });
+  const draftCourse = await teacher('/api/teacher/courses', { name: '授权撤回对照课程' });
+  const draftCatalog = '/api/teacher/courses/' + draftCourse.id;
+  await teacher(draftCatalog + '/members', { studentIds: [learner.student.id] });
+  await teacher(draftCatalog + '/items', { items: [{ kind: 'unit', refId: unitId }], visible: true });
+  const { runId: draftRunId } = await student('/api/student/courses/' + draftCourse.id + '/units/' + unitId + '/attempt', {});
+  assert.notEqual(draftRunId, runId);
   const record = (await student('/api/student/records')).records.find(r => r.runId === runId);
   assert.ok(record.attemptId && record.attemptId !== runId);
   const detail = await teacher('/api/teacher/attempts/' + record.attemptId);
@@ -103,6 +109,11 @@ test('W3-209 source-coordinate uses the exact third frozen question on a native 
     }
   };
   await verify();
+  const draft = (await student('/api/student/records')).records.find(r => r.runId === draftRunId);
+  const draftContext = await student(resolveUrl, { ...request(third), attemptId: draft.attemptId, questionId: third.publicQuestion.id });
+  const draftInput = { clientId: randomUUID(), text: '撤回后保留原生随笔', context: draftContext,
+    anchor: { kind: 'question', attemptId: draft.attemptId, questionId: third.publicQuestion.id, label: '未交卷第三题' } };
+  const draftMemo = await student('/api/student/memos', draftInput, { status: 201 });
   const context = await student(resolveUrl, request(third));
   const memo = await student('/api/student/memos', { clientId: randomUUID(), text: '第三题随笔', context,
     anchor: { kind: 'question', attemptId: record.attemptId, questionId: third.questionId, label: '第三题' } }, { status: 201 });
@@ -121,9 +132,31 @@ test('W3-209 source-coordinate uses the exact third frozen question on a native 
   assert.deepEqual([original.questionNo, original.questionCount, original.question.questionRevisionId],
     [3, 3, third.publicQuestion.questionRevisionId]);
   assert.equal(original.attemptPath, `/s/attempts/${record.attemptId}`);
+  const readList = async () => (await student('/api/student/memos')).memos;
+  assert.equal((await readList()).find(m => m.id === draftMemo.id).context.session.questionRevisionId, draftContext.session.questionRevisionId);
+  assert.equal((await student(sourcePath(draftMemo.id))).attemptId, draft.attemptId);
+  await teacher(draftCatalog + '/members', { studentIds: [learner.student.id] }, { method: 'DELETE' });
+  await restart();
+  const visible = await readList();
+  assert.deepEqual(visible.find(m => m.id === memo.id).context.session, context.session);
+  assert.deepEqual(visible.find(m => m.id === noAnchor.id).anchor, { kind: 'none' });
+  assert.equal(visible.find(m => m.id === noAnchor.id).sourceUnavailable, undefined);
+  const deniedDraft = visible.find(m => m.id === draftMemo.id);
+  assert.deepEqual([deniedDraft.text, deniedDraft.anchor, deniedDraft.context, deniedDraft.sourceUnavailable],
+    [draftInput.text, { kind: 'none' }, null, true]);
+  assert.deepEqual(await student(sourcePath(draftMemo.id)), { kind: 'unavailable' });
+  assert.deepEqual(await student('/api/student/memos/' + draftMemo.id + '/source-question'), { kind: 'unavailable' });
+  assert.equal((await student('/api/student/memos', draftInput, { status: 200 })).sourceUnavailable, true);
+  assert.deepEqual((await http('other', '/api/student/memos')).memos, []);
   if (browserEnabled) checkMemoSourceInBrowser({
     id: 'W3-210-BROWSER-NATIVE', origin: base, token: learner.linkToken,
     memo: '第三题随笔', position: '第 3 题 / 共 3 题', stem: third.publicQuestion.stemMd.trim(), attemptId: record.attemptId,
+    unavailableMemo: draftInput.text, unanchoredMemo: '无来源随笔',
   });
-
+  await teacher(draftCatalog + '/members', { studentIds: [learner.student.id] });
+  await restart();
+  const restored = (await readList()).find(m => m.id === draftMemo.id);
+  assert.deepEqual(restored.anchor, draftInput.anchor);
+  assert.deepEqual(restored.context.session, draftContext.session);
+  assert.equal((await student(sourcePath(draftMemo.id))).attemptId, draft.attemptId);
 });
