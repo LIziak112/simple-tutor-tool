@@ -20,6 +20,20 @@
 - [ ] 分别测试截止前、截止瞬间、宽限内和宽限后；投影和服务端允许操作一致，只在原策略允许的条件下补传已写稿。
 - [ ] 服务重启、换设备或重复迁移不延长时限，已提交卷不能因此变回可写。
 
+## 架构验收（与功能标准同时满足）
+
+**适用范围：** 历史迁入。旧库只作导入输入；读回不依赖旧库在线。
+
+- [ ] **责任与接口：** 宿主将冻结的开始、绝对截止及已有宽限交给内核的 timing 策略或经批准的恢复接口；执行命令与 ProjectedView 使用同一服务端时钟和策略。
+- [ ] **拒绝的补丁：** 不得在浏览器单设倒计时或只隐藏提交按钮，不为迁入卷启动另一套超时服务，也不以重开时间伪造原截止。
+- [ ] **验收证据：** 用注入的测试时钟跨过截止与宽限边界，对比投影和服务端实际允许的操作；同测旧限时、不限时及 v3 原生新卷。
+
+修复 PR 须指出事实由谁写、经哪个接口读、在哪一层验证。优先复用现有接口；保持单向依赖，不跨层直写或复制另一套实现。若改变外部契约，先更新对应共享 schema，在 HTTP 或存储边界校验。 宿主专属映射留在 OwnClass；若缺跨宿主通用保证，用宿主无关失败用例在 learning-kernel 解决，宿主锁定验证过的不可变产物，不在本仓复制内核。
+
+实现提交须附 `npm run build && npm run gate:all` 的实际结果（锁、纯度、依赖方向和类型），以及本项正反例。触及 32 个锁定文件须事先获人工 CCR；本验收单不是批准。功能表现正确但越层，或仅门禁绿而行为未证实，均不通过。
+
+架构依据：[`AGENTS.md:5`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/AGENTS.md#L5)、[`apps/server/src/assignment-service.ts:307`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/apps/server/src/assignment-service.ts#L307)、[`docs/ccr/CCR-001-denominator-and-grace-period.md:11`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/docs/ccr/CCR-001-denominator-and-grace-period.md#L11)、[`AGENTS.md:24`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/AGENTS.md#L24)。
+
 ## 证据边界与代码定位
 
 本项基于合成旧库与隔离目标库；没有检查真实师生数据，没有完成生产迁移或回填验收。 此文档定义如何验收，不代表以下问题已经修复。
