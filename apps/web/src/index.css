@@ -1,0 +1,517 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "@fontsource-variable/geist";
+@import "./styles/themes.css";
+
+@custom-variant dark (&:is(.dark *));
+@custom-variant pointer-coarse (@media (pointer: coarse));
+
+/* Radix Presence 等待 animationend；此空标记只保留退出生命周期，视觉由可反向的 transition 控制。 */
+@keyframes overlay-presence {
+  from {
+    --overlay-present: 1;
+  }
+  to {
+    --overlay-present: 1;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-slot="sheet-content"] {
+    transform: translateX(0);
+    transition:
+      transform 240ms var(--ease-drawer),
+      opacity 240ms var(--ease-drawer);
+  }
+
+  [data-slot="sheet-overlay"] {
+    transition: opacity 240ms var(--ease-drawer);
+  }
+
+  [data-slot="dropdown-menu-content"] {
+    transition: opacity 140ms var(--ease-out-quart);
+  }
+
+  :is(
+    [data-slot="sheet-content"],
+    [data-slot="sheet-overlay"]
+  )[data-state="closed"] {
+    animation: overlay-presence 240ms linear;
+    opacity: 0;
+  }
+
+  [data-slot="dropdown-menu-content"][data-state="closed"] {
+    animation: overlay-presence 140ms linear;
+    opacity: 0;
+  }
+
+  [data-slot="sheet-content"][data-state="closed"][data-side="left"] {
+    transform: translateX(-100%);
+  }
+
+  [data-slot="sheet-content"][data-state="closed"][data-side="right"] {
+    transform: translateX(100%);
+  }
+
+  @starting-style {
+    :is(
+        [data-slot="sheet-content"],
+        [data-slot="sheet-overlay"],
+        [data-slot="dropdown-menu-content"]
+      )[data-state="open"] {
+      opacity: 0;
+    }
+
+    [data-slot="sheet-content"][data-state="open"][data-side="left"] {
+      transform: translateX(-100%);
+    }
+
+    [data-slot="sheet-content"][data-state="open"][data-side="right"] {
+      transform: translateX(100%);
+    }
+  }
+}
+
+/* 按压仅缩放视觉内容，按钮本身维持原有触控命中范围，且绝不污染容器定位上下文。 */
+@media (prefers-reduced-motion: no-preference) {
+  [data-slot="button"] > [data-slot="button-content"] {
+    transition: transform 100ms var(--ease-out-quart);
+  }
+
+  [data-slot="button"]:active:not([aria-haspopup]):not(:disabled):not(
+      [aria-disabled="true"]
+    )
+    > [data-slot="button-content"] {
+    transform: scale(0.96);
+  }
+}
+
+/* 教师端以实体轮廓标识键盘焦点，避免透明焦点圈在浅色表面不够清楚。 */
+.teacher-theme :is(a, button, input, summary, textarea, select):focus-visible {
+  outline: 2px solid var(--foreground);
+  outline-offset: 2px;
+}
+
+@theme inline {
+  --font-heading: var(--font-sans);
+  --font-sans:
+    "Geist Variable", "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB",
+    "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono:
+    "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    monospace;
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-foreground: var(--foreground);
+  --color-background: var(--background);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+:root {
+  --chart-1: oklch(0.87 0 0);
+  --chart-2: oklch(0.556 0 0);
+  --chart-3: oklch(0.439 0 0);
+  --chart-4: oklch(0.371 0 0);
+  --chart-5: oklch(0.269 0 0);
+}
+
+/* .student-theme 与 .dark 变量由 styles/themes.css [data-theme] 统一驱动 */
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  html {
+    @apply font-sans;
+    font-synthesis-weight: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    color-scheme: var(--oc-color-scheme, light);
+  }
+  code,
+  kbd,
+  pre {
+    font-synthesis-weight: none;
+  }
+  a,
+  button,
+  label,
+  input,
+  select,
+  summary,
+  textarea,
+  [role="button"] {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+/* 暗色主题正文字距微补偿，消除深底亮字光渗粘连 */
+[data-theme="dark"] body {
+  letter-spacing: 0.006em;
+}
+
+/* iOS zooms focused inputs below 16px. Keep zoom enabled and size only text
+   controls on touch-capable devices (including tablets with a mouse). */
+@media (any-pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select {
+    font-size: max(16px, 1em);
+  }
+}
+
+/* 收敛 KaTeX 无障碍绝对定位节点锚点，根治窄屏公式块引发整页横向溢出 */
+.katex {
+  position: relative;
+}
+
+/* ---- RichMarkdown 正文排版（T1.8）：Markdown 基础元素 ----
+   指令组件（题卡/折叠/分栏等）自带 Tailwind 类，不在此处重复 */
+@layer components {
+  .rich-markdown {
+    @apply text-[0.9375rem] leading-[1.8666667] break-words;
+  }
+}
+
+/* 学生端焦点使用不透明外轮廓，兼容系统高对比度模式。 */
+.student-theme [data-slot="button"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+.rich-markdown > :first-child {
+  @apply mt-0;
+}
+/* 阅读工具栏高度由 ResizeObserver 实测；滚动间距由根滚动容器承担。 */
+.lecture-reading .rich-markdown :is(h1, h2, h3, h4, h5, h6) {
+  scroll-margin-top: 0;
+}
+.lecture-reading .rich-markdown :is(h2, h3):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 4px;
+}
+.lecture-reading .lecture-body {
+  font-size: 1rem;
+  line-height: 1.8;
+}
+/* 目录锚点滚动落点预留 sticky 顶栏高度（学生端讲义阅读页 scrollIntoView 用） */
+.rich-markdown h1,
+.rich-markdown h2,
+.rich-markdown h3,
+.rich-markdown h4,
+.rich-markdown h5,
+.rich-markdown h6 {
+  scroll-margin-top: 4.5rem;
+  letter-spacing: -0.005em;
+}
+.rich-markdown h1 {
+  @apply mt-8 mb-3 text-2xl font-semibold;
+}
+.rich-markdown h2 {
+  @apply mt-6 mb-2 text-xl font-semibold;
+}
+.rich-markdown h3 {
+  @apply mt-5 mb-2 text-lg font-semibold;
+}
+.rich-markdown h4,
+.rich-markdown h5,
+.rich-markdown h6 {
+  @apply mt-4 mb-1 text-base font-semibold;
+}
+.rich-markdown p {
+  @apply my-2;
+}
+/* 题面由外层控制分组间距；保留内部段落间距，不裁剪长选项、图片或公式。 */
+.rich-markdown.question-markdown > :first-child {
+  margin-block-start: 0;
+}
+.rich-markdown.question-markdown > :last-child {
+  margin-block-end: 0;
+}
+.rich-markdown ul {
+  @apply my-2 list-disc pl-6;
+}
+.rich-markdown ol {
+  @apply my-2 list-decimal pl-6;
+}
+.rich-markdown li {
+  @apply my-1;
+}
+.rich-markdown li > input[type="checkbox"] {
+  @apply mr-1.5 size-4 align-middle accent-primary;
+}
+.rich-markdown blockquote {
+  @apply my-3 border-l-4 border-border pl-4 text-muted-foreground;
+}
+.rich-markdown code {
+  @apply rounded bg-muted px-1.5 py-0.5 font-mono text-[0.9em];
+}
+.rich-markdown pre {
+  @apply my-3 overflow-x-auto rounded-xl bg-muted p-3 text-sm;
+}
+.rich-markdown pre code {
+  @apply bg-transparent p-0;
+}
+.rich-markdown table {
+  @apply my-3 w-full border-collapse text-sm;
+}
+.rich-markdown th {
+  @apply border border-border bg-muted px-2 py-1 text-left font-semibold;
+}
+.rich-markdown td {
+  @apply border border-border px-2 py-1;
+}
+.rich-markdown a {
+  @apply text-primary underline underline-offset-2;
+}
+.rich-markdown img {
+  @apply my-2 h-auto max-w-full rounded-xl;
+}
+.rich-markdown hr {
+  @apply my-6 border-border;
+}
+.rich-markdown .katex-display {
+  @apply my-3 overflow-x-auto py-1;
+}
+
+/* ---- AI 回复排版（伴学栏窄列）---- */
+.ai-reply-markdown {
+  @apply w-full text-base leading-[1.75];
+}
+.ai-reply-markdown :is(h1, h2, h3, h4) {
+  @apply mt-4 mb-1.5 text-base font-semibold;
+}
+.ai-reply-markdown p {
+  @apply my-2;
+}
+.ai-reply-markdown :is(ul, ol) {
+  @apply my-2 pl-5;
+}
+.ai-reply-markdown li {
+  @apply my-1;
+}
+.ai-reply-markdown li > p {
+  @apply my-0.5;
+}
+.ai-reply-markdown blockquote {
+  @apply my-3 pl-3;
+}
+.ai-reply-markdown .katex {
+  font-size: 1.02em;
+  line-height: 1.35;
+}
+.ai-reply-markdown .katex-display {
+  @apply my-2;
+}
+.ai-reply-markdown :is(.katex-display, pre, table) {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.ai-reply-markdown table {
+  display: block;
+}
+.material-reading {
+  overflow-x: auto;
+}
+.material-reading :is(.katex-display, pre, table) {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.material-reading table {
+  display: block;
+}
+.ai-reply-markdown .ai-reply-section > summary > :is(h1, h2, h3, h4, h5, h6) {
+  margin: 0;
+  font-size: 1.0625rem;
+  line-height: 1.6;
+}
+.ai-reply-section[open] > summary::before {
+  transform: rotate(90deg);
+}
+.ai-reply-section > div {
+  padding-bottom: 1rem;
+}
+[data-slot="ai-companion-panel"] {
+  scroll-margin-top: calc(var(--attempt-header-height, 64px) + 12px);
+}
+
+/* ---- 单行收敛形态（InlineMarkdown：错题本紧凑行等列表预览）---- */
+.rich-markdown.rich-markdown-inline {
+  display: inline;
+  font-size: inherit;
+  line-height: inherit;
+}
+.rich-markdown.rich-markdown-inline .katex-display,
+.rich-markdown.rich-markdown-inline .katex-display > .katex,
+.rich-markdown.rich-markdown-inline .katex-display > .katex > .katex-html {
+  display: inline;
+  margin: 0;
+  padding: 0;
+  text-align: inherit;
+}
+
+/* 教师页面统一内容轴线（与 UnifiedAppShell 顶栏及 PageShellContainer 严格共享 16/24/32px 等距内边距）。 */
+.teacher-page,
+.teacher-config-page {
+  width: 100%;
+  max-width: 80rem;
+  padding: 1.5rem 2rem 2.5rem;
+}
+.teacher-page-title {
+  font-size: 1.375rem;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.005em;
+  text-wrap: balance;
+}
+.teacher-config-section {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+.teacher-config-section h2 {
+  font-size: 1.0625rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.teacher-settings-link {
+  min-height: 2.75rem;
+  display: flex;
+  align-items: center;
+  border-bottom: 2px solid transparent;
+  padding-block: 0.75rem;
+  color: var(--muted-foreground);
+  font-size: 0.875rem;
+}
+.teacher-settings-link[aria-current="page"] {
+  color: var(--accent-foreground);
+  border-bottom-color: var(--accent-foreground);
+  font-weight: 600;
+}
+.teacher-theme .text-primary {
+  color: var(--accent-foreground);
+}
+.teacher-toggle {
+  appearance: none;
+  width: 2.5rem;
+  height: 1.5rem;
+  border-radius: 2rem;
+  background: var(--input);
+  position: relative;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.teacher-toggle::before {
+  content: "";
+  position: absolute;
+  top: 0.1875rem;
+  left: 0.1875rem;
+  width: 1.125rem;
+  height: 1.125rem;
+  border-radius: 50%;
+  background: var(--card);
+}
+.teacher-toggle:checked {
+  background: var(--primary);
+}
+.teacher-toggle:checked::before {
+  left: 1.1875rem;
+  background: var(--primary-foreground);
+}
+.teacher-theme
+  :is(
+    input:not([type="checkbox"]):not([type="radio"]),
+    textarea,
+    select
+  ):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+@media (max-width: 1023px) {
+  .teacher-page,
+  .teacher-config-page {
+    padding: 1.5rem 1.5rem 3rem;
+  }
+}
+@media (max-width: 767px) {
+  .teacher-page,
+  .teacher-config-page {
+    padding: 1.25rem 1rem 2.5rem;
+  }
+  .teacher-page-title {
+    font-size: 1.25rem;
+  }
+  .teacher-theme
+    :is(input:not([type="checkbox"]):not([type="radio"]), textarea, select) {
+    font-size: 1rem;
+  }
+}
+@media (forced-colors: active) {
+  .teacher-toggle {
+    appearance: auto;
+  }
+  .teacher-toggle::before {
+    display: none;
+  }
+  .teacher-settings-link[aria-current="page"] {
+    border-bottom-color: Highlight;
+  }
+}
+
+/* ---- RichMarkdown 单行收敛形态（compact）---- */
+.rich-markdown-compact {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.rich-markdown.rich-markdown-compact
+  :is(h1, h2, h3, h4, h5, h6, p, ul, ol, pre, blockquote, table) {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+/* 长列表离屏渲染加速（仅用于无全屏弹层/手写层的纯只读卡片行，绝不挂载于作答纸面祖先） */
+.oc-cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}

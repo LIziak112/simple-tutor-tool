@@ -1,0 +1,1156 @@
+/**
+ * OwnClass v3 Student Attempt Workspace (v11 Focus Cabin + Pluggable Slot Inputs + Dynamic Tool Mounts)
+ *
+ * - FocusCabinHeader + QuestionPillStrip top chrome (eliminating redundant 224px left rail)
+ * - Automatic 42% / 58% desktop split workbench when reading materials exist (`nodeSpec.materialRefs.length > 0`),
+ *   and centered max-w-[880px] focus card for standalone questions
+ * - Preserves custom `toolPlacement` overrides, `inFlightLocksRef` mutex, `HostProjectionGate`, and `HostFrozenSubmissionQueue`
+ * - Zero transform / filter / backdrop-filter / contain on any ancestor of handwriting canvases
+ */
+import type {
+  ArtifactRef,
+  NamespaceId,
+  NodeId,
+  OperationId,
+  PrincipalId,
+  ProjectedView,
+  RunId,
+  SlotDeliveryEntry,
+} from '@learning-kernel/core';
+import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
+import {
+  parseQuestionSlotMeta,
+  ToolActivationController,
+  type ToolPlacementConfig,
+  type ToolPlacementOverride,
+} from '@ownclass/web-sdk';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
+import {
+  type QuestionPillItem,
+  type QuestionPillStatus,
+  QuestionPillStrip,
+} from '@/components/patterns/QuestionPillStrip';
+import { SelectionTutorPopover } from '@/components/patterns/SelectionTutorPopover';
+import { BlockHost } from './BlockHost.js';
+import {
+  HostFrozenSubmissionQueue,
+  HostProjectionGate,
+  makeHostProjectionContext,
+} from './host-projection-gate.js';
+import { type KernelInkDoc, serializeKernelInkDoc } from './KernelInkPad.js';
+import {
+  createReactBlockRegistry,
+  createReactToolMountRegistry,
+  type KernelToolExtra,
+} from './react-registries.js';
+import { createReactSlotInputRegistry } from './slot-input-renderers.js';
+import { ToolMountHost, ToolSurfaceHost } from './ToolMountHost.js';
+
+export interface KernelAttemptWorkspaceProps {
+  readonly runId: RunId;
+  readonly namespaceId?: NamespaceId | undefined;
+  readonly principalId?: PrincipalId | undefined;
+  readonly authContextEpoch?: number | undefined;
+  readonly spec: PublicRunSpec;
+  readonly publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>;
+  readonly client: OwnClassKernelClient;
+  readonly toolPlacement?: ToolPlacementConfig | undefined;
+  readonly readOnly?: boolean | undefined;
+  readonly initialView?: ProjectedView | undefined;
+  readonly onCommandComplete?: (() => void) | undefined;
+  readonly headerTitle?: string | undefined;
+  readonly headerSubtitle?: ReactNode | undefined;
+  readonly backHref?: string | undefined;
+  readonly backLabel?: string | undefined;
+}
+
+type ToolPresetMode = 'block-header' | 'page-header' | 'hidden';
+
+const SHARED_BLOCK_REGISTRY = createReactBlockRegistry();
+const SHARED_TOOL_REGISTRY = createReactToolMountRegistry();
+const SHARED_SLOT_INPUT_REGISTRY = createReactSlotInputRegistry();
+
+const KERNEL_QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = {
+  choice: '单选',
+  'single-choice': '单选',
+  multi: '多选',
+  'multi-choice': '多选',
+  'multiple-choice': '多选',
+  judge: '判断',
+  'true-false': '判断',
+  fill: '填空',
+  solve: '手写解答',
+  apply: '应用题',
+  'find-error': '找错题',
+  findError: '找错题',
+  response: '简答',
+  matching: '连线配对',
+  ordering: '排序',
+};
+
+const OPTION_CARD_TYPES = new Set([
+  'choice',
+  'single-choice',
+  'multi',
+  'multi-choice',
+  'multiple-choice',
+]);
+
+const FEEDBACK_ASSET_LABELS: Readonly<Record<string, string>> = {
+  answer: '参考答案',
+  answers: '参考答案',
+  correctAnswer: '参考答案',
+  referenceAnswer: '参考答案',
+  solution: '参考解析',
+  explanation: '思路解析',
+  hint: '思路提示',
+  teacherComment: '老师评语',
+};
+
+function makeStableOpId(prefix: string): OperationId {
+  const rand =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}_${rand}` as OperationId;
+}
+
+function formatOutcomeBadge(outcome: unknown): { readonly label: string; readonly tone: string } | null {
+  if (outcome === 'correct') {
+    return {
+      label: '回答正确',
+      tone: 'border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success-fg)]',
+    };
+  }
+  if (outcome === 'incorrect') {
+    return {
+      label: '需要订正',
+      tone: 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]',
+    };
+  }
+  if (outcome === 'pending' || outcome === 'pending_review') {
+    return {
+      label: '待老师批改',
+      tone: 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]',
+    };
+  }
+  if (typeof outcome === 'string' && outcome.length > 0) {
+    return {
+      label: outcome,
+      tone: 'border-[var(--status-info-border)] bg-[var(--status-info-bg)] text-[var(--status-info-fg)]',
+    };
+  }
+  return null;
+}
+
+function inferInitialToolMode(base: ToolPlacementConfig | undefined): ToolPresetMode {
+  if (!base) return 'block-header';
+  const vals = Object.values(base);
+  if (vals.length > 0 && vals.every((v) => v.enabled === false)) return 'hidden';
+  if (vals.some((v) => v.enabled !== false && v.mount === 'page-header')) return 'page-header';
+  return 'block-header';
+}
+
+function buildToolPlacement(
+  base: ToolPlacementConfig | undefined,
+  mode: ToolPresetMode,
+  registeredIds: readonly string[]
+): ToolPlacementConfig {
+  const out: Record<string, ToolPlacementOverride> = {};
+  const allIds = new Set([...registeredIds, ...Object.keys(base ?? {})]);
+  for (const id of allIds) {
+    const prev = base?.[id];
+    if (mode === 'hidden') {
+      out[id] = { ...(prev ?? {}), enabled: false };
+    } else {
+      out[id] = {
+        ...(prev ?? {}),
+        enabled: prev?.enabled ?? true,
+        mount: mode,
+      };
+    }
+  }
+  return out;
+}
+
+function unwrapLegacyAnswerValue(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'boolean') return String(raw);
+  if (typeof raw === 'number') return String(raw);
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj['finalAnswer'] === 'string') return obj['finalAnswer'];
+    if (typeof obj['content'] === 'string') return obj['content'];
+    if (typeof obj['text'] === 'string') return obj['text'];
+    if (typeof obj['value'] === 'string' || typeof obj['value'] === 'boolean' || typeof obj['value'] === 'number') {
+      return String(obj['value']);
+    }
+    const arr = Array.isArray(obj['values']) ? obj['values'] : Array.isArray(obj['blanks']) ? obj['blanks'] : null;
+    if (arr) return arr.map((item) => String(item ?? '')).join('，');
+    return JSON.stringify(raw);
+  }
+  const str = String(raw);
+  const trimmed = str.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        return unwrapLegacyAnswerValue(parsed);
+      }
+    } catch {
+      return str;
+    }
+  }
+  return str;
+}
+
+function formatFeedbackAssetMarkdown(raw: unknown): string {
+  const unwrapped = typeof raw === 'boolean' ? String(raw) : unwrapLegacyAnswerValue(raw);
+  const norm = unwrapped.trim().toLowerCase();
+  if (norm === 'true') return '正确';
+  if (norm === 'false') return '错误';
+  return unwrapped;
+}
+
+function extractScalarDraftsFromView(view: ProjectedView): Record<string, string> {
+  const seeded: Record<string, string> = {};
+  if (!view.nodes) return seeded;
+  for (const [nodeId, nodeView] of Object.entries(view.nodes)) {
+    const deliveries = nodeView.attempts?.at(-1)?.deliveries ?? [];
+    for (let i = deliveries.length - 1; i >= 0; i--) {
+      const d = deliveries[i];
+      if (!d) continue;
+      for (const entry of d.entries) {
+        const key = `${nodeId}:${entry.slotId}`;
+        if (key in seeded) continue;
+        const payload =
+          entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
+        if (payload?.kind === 'scalar' && payload.value !== undefined && payload.value !== null) {
+          seeded[key] = unwrapLegacyAnswerValue(payload.value);
+        }
+      }
+    }
+  }
+  return seeded;
+}
+
+export function KernelAttemptWorkspace({
+  runId,
+  namespaceId,
+  principalId,
+  authContextEpoch,
+  spec,
+  publicItems,
+  client,
+  toolPlacement,
+  readOnly = false,
+  initialView,
+  onCommandComplete,
+  headerTitle,
+  headerSubtitle,
+  backHref = '/s/home',
+  backLabel = '返回首页',
+}: KernelAttemptWorkspaceProps) {
+  const [view, setView] = useState<ProjectedView | null>(() =>
+    initialView?.runId === runId ? initialView : null
+  );
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const inFlightLocksRef = useRef<Set<string>>(new Set());
+  const pendingOpIds = useRef<Map<string, OperationId>>(new Map());
+  const projectionGateRef = useRef<HostProjectionGate>(new HostProjectionGate());
+  const frozenQueueRef = useRef<HostFrozenSubmissionQueue>(new HostFrozenSubmissionQueue());
+
+  const contextIdentity = `${namespaceId ?? 'default'}|${principalId ?? 'current_actor'}|${authContextEpoch ?? 1}|${runId}`;
+
+  const acceptServerProjection = (nextView: ProjectedView): boolean => {
+    const decision = projectionGateRef.current.acceptServerProjection({
+      contextKey: makeHostProjectionContext({
+        runId: nextView.runId,
+        ...(namespaceId !== undefined ? { namespaceId } : {}),
+        ...(principalId !== undefined ? { principalId } : {}),
+      }),
+      view: nextView,
+      ...(authContextEpoch !== undefined ? { fallbackAuthEpoch: authContextEpoch } : {}),
+    });
+    if (!decision.accepted) return false;
+    setView(nextView);
+    return true;
+  };
+  const activeRunIdRef = useRef<RunId>(runId);
+  const prevContextIdentityRef = useRef<string | null>(null);
+
+  const [scalarDrafts, setScalarDrafts] = useState<Record<string, string>>(() =>
+    initialView?.runId === runId ? extractScalarDraftsFromView(initialView) : {}
+  );
+  const [inkDrafts, setInkDrafts] = useState<Record<string, KernelInkDoc>>({});
+  const [activeNodeId, setActiveNodeId] = useState<NodeId | undefined>(
+    () => spec.nodes[0]?.nodeId
+  );
+  const mainColumnRef = useRef<HTMLElement>(null);
+  const [quotedExcerpt, setQuotedExcerpt] = useState<{
+    readonly nodeId: NodeId;
+    readonly text: string;
+  } | null>(null);
+  const [companionDrafts, setCompanionDrafts] = useState<
+    Record<string, { readonly text: string; readonly seq: number }>
+  >({});
+  const companionSeqRef = useRef(0);
+  const [toolMode, setToolMode] = useState<ToolPresetMode>(() =>
+    inferInitialToolMode(toolPlacement)
+  );
+
+  const toolController = useMemo(() => new ToolActivationController(SHARED_TOOL_REGISTRY), []);
+  const registeredToolIds = useMemo(
+    () => SHARED_TOOL_REGISTRY.listAll().map((t) => t.toolId),
+    []
+  );
+  const effectivePlacement = useMemo(
+    () => buildToolPlacement(toolPlacement, toolMode, registeredToolIds),
+    [registeredToolIds, toolMode, toolPlacement]
+  );
+
+  useEffect(() => {
+    if (prevContextIdentityRef.current === contextIdentity) return;
+    prevContextIdentityRef.current = contextIdentity;
+    activeRunIdRef.current = runId;
+
+    setErrorMsg(null);
+    setPendingKeys(new Set());
+    inFlightLocksRef.current.clear();
+    pendingOpIds.current.clear();
+    frozenQueueRef.current.clearAll();
+    projectionGateRef.current.resetAll();
+    setInkDrafts({});
+    setCompanionDrafts({});
+    setQuotedExcerpt(null);
+    setActiveNodeId(spec.nodes[0]?.nodeId);
+    toolController.resetAll();
+
+    if (initialView?.runId === runId) {
+      acceptServerProjection(initialView);
+      setScalarDrafts(extractScalarDraftsFromView(initialView));
+    } else {
+      setView(null);
+      setScalarDrafts({});
+    }
+  }, [contextIdentity, initialView, runId, spec.nodes, toolController]);
+
+  useEffect(() => {
+    if (initialView?.runId === runId) return;
+    const ac = new AbortController();
+    void (async () => {
+      try {
+        const res = await client.getView(runId, ac.signal);
+        if (ac.signal.aborted || activeRunIdRef.current !== runId) return;
+        if (res.ok) {
+          if (acceptServerProjection(res.value)) {
+            const hydrated = extractScalarDraftsFromView(res.value);
+            setScalarDrafts((prev) => ({ ...hydrated, ...prev }));
+          }
+        } else {
+          setErrorMsg(res.error.message);
+        }
+      } catch (err) {
+        if (ac.signal.aborted || activeRunIdRef.current !== runId) return;
+        setErrorMsg(err instanceof Error ? err.message : '加载作答工作区失败。');
+      }
+    })();
+    return () => ac.abort();
+  }, [client, initialView, runId]);
+
+  const handleToolModeChange = (nextMode: ToolPresetMode) => {
+    setToolMode(nextMode);
+    if (nextMode === 'hidden') {
+      toolController.resetAll();
+    }
+  };
+
+  const handleSubmitOrAmendNode = async (nodeSpec: PublicRunSpec['nodes'][number]) => {
+    const nodeId = nodeSpec.nodeId;
+    const lockKey = `submit:${nodeId}`;
+    if (readOnly || !view || inFlightLocksRef.current.has(lockKey)) return;
+
+    const nodeView = view.nodes?.[nodeId];
+    if (!nodeView) return;
+
+    const canSubmit = nodeView.allowedCommands.includes('submit_delivery');
+    const canAmend = nodeView.allowedCommands.includes('amend_delivery');
+    if (!canSubmit && !canAmend) return;
+
+    const capturedRunId = runId;
+    inFlightLocksRef.current.add(lockKey);
+    setPendingKeys((prev) => new Set(prev).add(lockKey));
+    setErrorMsg(null);
+    try {
+      const existingPlan = frozenQueueRef.current.getPlan(lockKey);
+      if (existingPlan.mode === 'replay_existing_frozen') {
+        const replayRes = await client.executeCommand(capturedRunId, existingPlan.record.command);
+        if (activeRunIdRef.current !== capturedRunId) return;
+        if (replayRes.ok) {
+          frozenQueueRef.current.clearCommitted(lockKey, existingPlan.record.operationId);
+          pendingOpIds.current.delete(lockKey);
+          acceptServerProjection(replayRes.value.view);
+          onCommandComplete?.();
+        } else {
+          if (!replayRes.error.retryable) {
+            frozenQueueRef.current.clearCommitted(lockKey, existingPlan.record.operationId);
+            pendingOpIds.current.delete(lockKey);
+          }
+          setErrorMsg(replayRes.error.message);
+        }
+        return;
+      }
+
+      let primaryFrozenRef: ArtifactRef | undefined;
+      const entries: SlotDeliveryEntry[] = [];
+      for (const slot of nodeSpec.slots) {
+        const draftKey = `${nodeId}:${slot.slotId}`;
+        const inkDoc = inkDrafts[draftKey];
+        const acceptsInk =
+          slot.artifactDriverId === 'ownclass.ink' && slot.acceptKinds.includes('artifact_ref');
+
+        if (acceptsInk && inkDoc) {
+          const rawInkPayload = serializeKernelInkDoc(inkDoc);
+          if (rawInkPayload !== null) {
+            const frozen = await client.freezeArtifact({
+              driverKey: 'ownclass.ink@1.0.0',
+              rawContent: rawInkPayload,
+            });
+            if (activeRunIdRef.current !== capturedRunId) return;
+            if (!frozen.ok) {
+              setErrorMsg(frozen.error.message);
+              return;
+            }
+            const ref: ArtifactRef = frozen.value;
+            if (!primaryFrozenRef) primaryFrozenRef = ref;
+            entries.push({ slotId: slot.slotId, payload: { kind: 'artifact_ref', ref } });
+            continue;
+          }
+        }
+
+        if (slot.acceptKinds.includes('scalar')) {
+          const val = scalarDrafts[draftKey] ?? '';
+          entries.push({ slotId: slot.slotId, payload: { kind: 'scalar', value: val } });
+        }
+      }
+
+      if (entries.length === 0) {
+        setErrorMsg('请先填写答案或完成手写作答后再提交。');
+        return;
+      }
+
+      let opId = pendingOpIds.current.get(lockKey);
+      if (!opId) {
+        opId = makeStableOpId(canSubmit ? 'sub' : 'amd');
+        pendingOpIds.current.set(lockKey, opId);
+      }
+
+      const lastAttempt = nodeView.attempts?.at(-1);
+      const submitCmd = {
+        kind: 'submit_delivery' as const,
+        operationId: opId,
+        runId: capturedRunId,
+        nodeId,
+        attemptIntent:
+          !canSubmit && canAmend && lastAttempt
+            ? ({ mode: 'continue', attemptId: lastAttempt.attemptId } as const)
+            : ({
+                mode: 'start_new',
+                expectedAttemptCount: nodeView.attempts?.length ?? 0,
+              } as const),
+        entries,
+      };
+      frozenQueueRef.current.stageFrozenSubmission({
+        scopeKey: lockKey,
+        operationId: opId,
+        ...(primaryFrozenRef ? { frozenArtifactRef: primaryFrozenRef } : {}),
+        command: submitCmd,
+        nowMs: Date.now(),
+      });
+      const res = await client.executeCommand(capturedRunId, submitCmd);
+
+      if (activeRunIdRef.current !== capturedRunId) return;
+      if (res.ok) {
+        frozenQueueRef.current.clearCommitted(lockKey, opId);
+        pendingOpIds.current.delete(lockKey);
+        acceptServerProjection(res.value.view);
+        onCommandComplete?.();
+      } else {
+        if (!res.error.retryable) {
+          frozenQueueRef.current.clearCommitted(lockKey, opId);
+          pendingOpIds.current.delete(lockKey);
+        }
+        setErrorMsg(res.error.message);
+      }
+    } catch (err) {
+      if (activeRunIdRef.current !== capturedRunId) return;
+      setErrorMsg(err instanceof Error ? err.message : '提交请求异常。');
+    } finally {
+      inFlightLocksRef.current.delete(lockKey);
+      if (activeRunIdRef.current === capturedRunId) {
+        setPendingKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(lockKey);
+          return next;
+        });
+      }
+    }
+  };
+
+  const handleRequestHint = async (nodeId: NodeId) => {
+    const lockKey = `hint:${nodeId}`;
+    if (readOnly || inFlightLocksRef.current.has(lockKey)) return;
+    const capturedRunId = runId;
+    inFlightLocksRef.current.add(lockKey);
+    setPendingKeys((prev) => new Set(prev).add(lockKey));
+    try {
+      let opId = pendingOpIds.current.get(lockKey);
+      if (!opId) {
+        opId = makeStableOpId('hint');
+        pendingOpIds.current.set(lockKey, opId);
+      }
+      const res = await client.executeCommand(capturedRunId, {
+        kind: 'record_observation',
+        operationId: opId,
+        runId: capturedRunId,
+        nodeId,
+        observationType: 'hint',
+        meta: { source: 'student_workspace' },
+      });
+      if (activeRunIdRef.current !== capturedRunId) return;
+      if (res.ok) {
+        pendingOpIds.current.delete(lockKey);
+        acceptServerProjection(res.value.view);
+        onCommandComplete?.();
+      } else {
+        setErrorMsg(res.error.message);
+      }
+    } catch (err) {
+      if (activeRunIdRef.current !== capturedRunId) return;
+      setErrorMsg(err instanceof Error ? err.message : '获取提示异常。');
+    } finally {
+      inFlightLocksRef.current.delete(lockKey);
+      if (activeRunIdRef.current === capturedRunId) {
+        setPendingKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(lockKey);
+          return next;
+        });
+      }
+    }
+  };
+
+  if (!view) {
+    return (
+      <div className="mx-auto flex min-h-[55vh] max-w-3xl items-center justify-center p-8 text-sm text-muted-foreground">
+        {errorMsg ? `加载失败：${errorMsg}` : '正在打开练习工作区…'}
+      </div>
+    );
+  }
+
+  const submittedCount = spec.nodes.reduce((acc, n) => {
+    const nv = view.nodes?.[n.nodeId];
+    const hasDel = (nv?.attempts?.at(-1)?.deliveries?.length ?? 0) > 0;
+    return acc + (hasDel ? 1 : 0);
+  }, 0);
+
+  const focusedSpec = spec.nodes.find((n) => n.nodeId === activeNodeId) ?? spec.nodes[0];
+  const focusedNodeView = focusedSpec ? view.nodes?.[focusedSpec.nodeId] : undefined;
+  const focusedCanWrite = Boolean(
+    focusedNodeView &&
+      (focusedNodeView.allowedCommands.includes('submit_delivery') ||
+        focusedNodeView.allowedCommands.includes('amend_delivery'))
+  );
+  const focusedInkSlotId =
+    focusedSpec?.slots.find((s) => s.artifactDriverId === 'ownclass.ink')?.slotId ??
+    focusedSpec?.slots[0]?.slotId;
+  const focusedInkKey =
+    focusedSpec && focusedInkSlotId ? `${focusedSpec.nodeId}:${focusedInkSlotId}` : undefined;
+
+  const pageHeaderContext = {
+    scopeKey: focusedSpec?.nodeId ?? 'page',
+    ...(focusedSpec
+      ? { nodeId: focusedSpec.nodeId, companionDraft: companionDrafts[focusedSpec.nodeId] }
+      : {}),
+    slotDriverIds: focusedSpec
+      ? focusedSpec.slots
+          .map((s) => s.artifactDriverId)
+          .filter((d): d is string => typeof d === 'string')
+      : [],
+    readOnly: readOnly || !focusedCanWrite,
+    role: 'student' as const,
+  };
+  const pageHeaderExtra: KernelToolExtra = {
+    runId,
+    client,
+    workspaceReadOnly: readOnly,
+    ...(focusedSpec ? { nodeId: focusedSpec.nodeId } : {}),
+    ...(focusedInkKey && inkDrafts[focusedInkKey]
+      ? { initialInkDoc: inkDrafts[focusedInkKey] }
+      : {}),
+    ...(focusedInkKey
+      ? {
+          onInkChange: (doc: KernelInkDoc) =>
+            setInkDrafts((prev) => ({ ...prev, [focusedInkKey]: doc })),
+        }
+      : {}),
+  };
+
+  const pillItems: QuestionPillItem[] = spec.nodes.map((nodeSpec, idx) => {
+    const nv = view.nodes?.[nodeSpec.nodeId];
+    const outcome = nv?.feedback?.verdictFields?.outcome;
+    const hasSub = (nv?.attempts?.at(-1)?.deliveries?.length ?? 0) > 0;
+    const hasLocalDraft = nodeSpec.slots.some((slot) => {
+      const k = `${nodeSpec.nodeId}:${slot.slotId}`;
+      return Boolean(scalarDrafts[k]?.trim()) || Boolean(inkDrafts[k]);
+    });
+    const isFocused = focusedSpec?.nodeId === nodeSpec.nodeId;
+
+    let status: QuestionPillStatus = 'empty';
+    let statusText = '未作答';
+    if (outcome === 'correct') {
+      status = 'correct';
+      statusText = '回答正确';
+    } else if (outcome === 'incorrect') {
+      status = 'incorrect';
+      statusText = '待订正';
+    } else if (hasSub) {
+      status = 'submitted';
+      statusText = '已提交';
+    } else if (hasLocalDraft) {
+      status = 'partial';
+      statusText = '草稿已填';
+    }
+
+    return {
+      id: nodeSpec.nodeId,
+      index: idx,
+      href: `#node-${nodeSpec.nodeId}`,
+      ariaLabel: `第 ${idx + 1} 题（${statusText}）`,
+      current: isFocused,
+      status,
+    };
+  });
+
+  const saveIndicator = readOnly
+    ? ({ tone: 'readonly', label: '已交卷 · 只读' } as const)
+    : pendingKeys.size > 0
+      ? ({ tone: 'saving', label: '正在保存…' } as const)
+      : ({ tone: 'saved', label: '实时保存' } as const);
+
+  return (
+    <div className="space-y-6">
+      <FocusCabinHeader
+        title={headerTitle ?? '专注练习'}
+        subtitle={
+          <>
+            {headerSubtitle ? <span>{headerSubtitle} · </span> : null}
+            <span>
+              已提交 {submittedCount} / {spec.nodes.length} 题
+            </span>
+            {view.summary ? (
+              <span className="font-medium text-foreground">
+                · 答对 {view.summary.numerator} / {view.summary.denominator}
+              </span>
+            ) : null}
+          </>
+        }
+        backHref={backHref}
+        backLabel={backLabel}
+        saveStatus={saveIndicator}
+        centerSlot={
+          <QuestionPillStrip
+            items={pillItems}
+            onSelect={(id) => setActiveNodeId(id as NodeId)}
+          />
+        }
+        actionsSlot={
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div
+              role="group"
+              aria-label="工具栏位置"
+              className="hidden items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5 text-[11px] sm:inline-flex"
+            >
+              {(
+                [
+                  ['block-header', '题头工具'],
+                  ['page-header', '顶栏工具'],
+                  ['hidden', '简洁'],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={toolMode === mode}
+                  onClick={() => handleToolModeChange(mode)}
+                  className={`rounded-md px-2 py-1 font-medium transition-colors ${
+                    toolMode === mode
+                      ? 'bg-card text-foreground shadow-2xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <ToolMountHost<KernelToolExtra>
+              mount="page-header"
+              registry={SHARED_TOOL_REGISTRY}
+              controller={toolController}
+              placement={effectivePlacement}
+              context={pageHeaderContext}
+              extra={pageHeaderExtra}
+            />
+          </div>
+        }
+        className="-mx-3 sm:-mx-6"
+      />
+
+      {/* Main Focus Cabin Canvas (Zero transform / filter / backdrop-filter / contain) */}
+      <main ref={mainColumnRef} className="space-y-6">
+        {quotedExcerpt ? (
+          <div
+            role="region"
+            aria-label="题面摘录提示"
+            className="mx-auto flex max-w-[880px] flex-wrap items-start justify-between gap-3 rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-4 py-3 text-xs leading-relaxed"
+          >
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="font-semibold text-[var(--status-info-fg)]">
+                已摘录题面片段（可对照下方提示或手写演算）
+              </p>
+              <blockquote className="border-l-2 border-[var(--status-info-border)] pl-2.5 text-muted-foreground">
+                {quotedExcerpt.text}
+              </blockquote>
+            </div>
+            <button
+              type="button"
+              onClick={() => setQuotedExcerpt(null)}
+              className="min-h-8 rounded-lg border border-[var(--border-control)] bg-card px-2.5 text-xs text-muted-foreground hover:text-foreground"
+            >
+              收起摘录
+            </button>
+          </div>
+        ) : null}
+
+        {errorMsg ? (
+          <div
+            role="alert"
+            className="mx-auto max-w-[880px] rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-4 py-3 text-xs font-medium text-[var(--status-danger-fg)]"
+          >
+            {errorMsg}
+          </div>
+        ) : null}
+
+        {(() => {
+          type IndexedNode = {
+            readonly nodeSpec: PublicRunSpec['nodes'][number];
+            readonly idx: number;
+          };
+          type NodeSegment = {
+            readonly materialKey: string;
+            readonly materialRefs: PublicRunSpec['nodes'][number]['materialRefs'];
+            readonly items: IndexedNode[];
+          };
+          const segments: NodeSegment[] = [];
+          spec.nodes.forEach((nodeSpec, idx) => {
+            const materialKey = nodeSpec.materialRefs
+              .map((r) => `${r.itemId}@${r.version}`)
+              .join('|');
+            const prev = segments.at(-1);
+            if (materialKey.length > 0 && prev && prev.materialKey === materialKey) {
+              prev.items.push({ nodeSpec, idx });
+            } else {
+              segments.push({
+                materialKey,
+                materialRefs: nodeSpec.materialRefs,
+                items: [{ nodeSpec, idx }],
+              });
+            }
+          });
+
+          const renderQuestionNode = ({ nodeSpec, idx }: IndexedNode, inMaterialSplit: boolean) => {
+            const nodeView = view.nodes?.[nodeSpec.nodeId];
+            if (!nodeView) return null;
+            const primarySlot = nodeSpec.slots[0];
+            if (!primarySlot) return null;
+            const primaryItem = primarySlot.itemRef
+              ? publicItems.get(`${primarySlot.itemRef.itemId}@${primarySlot.itemRef.version}`)
+              : undefined;
+            const meta = parseQuestionSlotMeta(primaryItem);
+            const inkSlot =
+              nodeSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? primarySlot;
+            const inkDraftKey = `${nodeSpec.nodeId}:${inkSlot.slotId}`;
+            const slotDriverIds = nodeSpec.slots
+              .map((s) => s.artifactDriverId)
+              .filter((d): d is string => typeof d === 'string');
+            const canSubmit = !readOnly && nodeView.allowedCommands.includes('submit_delivery');
+            const canAmend = !readOnly && nodeView.allowedCommands.includes('amend_delivery');
+            const canWrite = canSubmit || canAmend;
+            const canHint = !readOnly && nodeView.allowedCommands.includes('request_hint');
+            const isFocused = focusedSpec?.nodeId === nodeSpec.nodeId;
+            const outcomeBadge = formatOutcomeBadge(nodeView.feedback?.verdictFields?.outcome);
+            const typeLabel =
+              KERNEL_QUESTION_TYPE_LABELS[meta.questionType] ?? meta.questionType ?? '题目';
+
+            const toolCtx = {
+              scopeKey: nodeSpec.nodeId,
+              nodeId: nodeSpec.nodeId,
+              slotDriverIds,
+              readOnly: !canWrite,
+              role: 'student' as const,
+            };
+            const toolExtra: KernelToolExtra = {
+              runId,
+              client,
+              workspaceReadOnly: readOnly,
+              nodeId: nodeSpec.nodeId,
+              initialInkDoc: inkDrafts[inkDraftKey],
+              companionDraft: companionDrafts[nodeSpec.nodeId],
+              onInkChange: (doc) => setInkDrafts((prev) => ({ ...prev, [inkDraftKey]: doc })),
+            };
+
+            const hasOptionCards =
+              OPTION_CARD_TYPES.has(meta.questionType) && meta.options.length > 0;
+            const stemItem =
+              primaryItem &&
+              hasOptionCards &&
+              typeof primaryItem.publicPayload === 'object' &&
+              primaryItem.publicPayload !== null &&
+              !Array.isArray(primaryItem.publicPayload)
+                ? {
+                    ...primaryItem,
+                    publicPayload: {
+                      ...(primaryItem.publicPayload as Record<string, unknown>),
+                      options: undefined,
+                    },
+                  }
+                : primaryItem;
+
+            const cardElement = (
+              <div
+                className={`min-w-0 flex-1 space-y-5 rounded-xl border bg-card p-5 text-card-foreground shadow-[var(--card-shadow)] transition-colors sm:p-6 ${
+                  inMaterialSplit ? 'w-full' : 'w-full max-w-[880px]'
+                } ${
+                  isFocused
+                    ? 'border-[var(--border-strong)]'
+                    : 'border-[var(--border-hairline)]'
+                }`}
+              >
+                {/* Question Card Header */}
+                <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-hairline)] pb-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center rounded-md bg-[var(--surface-subtle)] px-2.5 py-1 text-xs font-semibold text-foreground tabular-nums">
+                      第 {idx + 1} 题 · {typeLabel}
+                    </span>
+                    {meta.difficulty !== undefined ? (
+                      <span className="rounded-md bg-[var(--surface-subtle)]/70 px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
+                        难度 {meta.difficulty}
+                      </span>
+                    ) : null}
+                    {meta.knowledge.slice(0, 3).map((tag) => (
+                      <span
+                        key={tag}
+                        className="rounded-md border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] text-muted-foreground"
+                      >
+                        #{tag}
+                      </span>
+                    ))}
+                    {outcomeBadge ? (
+                      <span
+                        className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${outcomeBadge.tone}`}
+                      >
+                        {outcomeBadge.label}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <ToolMountHost<KernelToolExtra>
+                    mount="block-header"
+                    registry={SHARED_TOOL_REGISTRY}
+                    controller={toolController}
+                    placement={effectivePlacement}
+                    context={toolCtx}
+                    extra={toolExtra}
+                  />
+                </div>
+
+                {/* Primary Question Stem */}
+                {stemItem ? (
+                  <BlockHost
+                    itemId={stemItem.itemId}
+                    itemVersion={stemItem.version}
+                    className="relative text-[15px] leading-[1.7] text-foreground"
+                  >
+                    {SHARED_BLOCK_REGISTRY.render({
+                      item: stemItem,
+                      mode: readOnly ? 'readonly' : 'interactive',
+                    })}
+                  </BlockHost>
+                ) : null}
+
+                {/* Block Overlay Tool Surface (Annotation Panel) */}
+                <ToolSurfaceHost<KernelToolExtra>
+                  mount="block-overlay"
+                  registry={SHARED_TOOL_REGISTRY}
+                  controller={toolController}
+                  placement={effectivePlacement}
+                  context={toolCtx}
+                  extra={toolExtra}
+                />
+
+                {/* Pluggable Slot Inputs */}
+                <div className="space-y-4 pt-1">
+                  {nodeSpec.slots
+                    .filter((s) => s.acceptKinds.includes('scalar'))
+                    .map((slot) => {
+                      const draftKey = `${nodeSpec.nodeId}:${slot.slotId}`;
+                      const slotItem = slot.itemRef
+                        ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
+                        : primaryItem;
+                      const slotMeta = parseQuestionSlotMeta(slotItem);
+                      return (
+                        <div key={slot.slotId}>
+                          {SHARED_SLOT_INPUT_REGISTRY.render({
+                            nodeId: nodeSpec.nodeId,
+                            slot,
+                            item: slotItem,
+                            meta: slotMeta,
+                            value: scalarDrafts[draftKey] ?? '',
+                            disabled: !canWrite,
+                            onChange: (nextVal) =>
+                              setScalarDrafts((prev) => ({ ...prev, [draftKey]: nextVal })),
+                          })}
+                        </div>
+                      );
+                    })}
+
+                  {/* Inline Tool Surface (InkPad Canvas) */}
+                  <ToolSurfaceHost<KernelToolExtra>
+                    mount="slot-inline"
+                    registry={SHARED_TOOL_REGISTRY}
+                    controller={toolController}
+                    placement={effectivePlacement}
+                    context={toolCtx}
+                    extra={toolExtra}
+                  />
+                </div>
+
+                {/* Kernel-Projected Feedback & Reference Comparison */}
+                {nodeView.feedback ? (
+                  <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/65 p-4 text-xs leading-relaxed">
+                    {outcomeBadge ? (
+                      <div className="flex items-center gap-2 font-semibold text-foreground">
+                        <span>判分结果：</span>
+                        <span
+                          className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${outcomeBadge.tone}`}
+                        >
+                          {outcomeBadge.label}
+                        </span>
+                      </div>
+                    ) : null}
+                    {(() => {
+                      const assets = nodeView.feedback?.assets ?? {};
+                      const entries = Object.entries(assets);
+                      const refEntry = entries.find(([k]) =>
+                        k === 'answer' || k === 'answers' || k === 'correctAnswer' || k === 'referenceAnswer'
+                      );
+                      const otherEntries = entries.filter(([k]) => k !== refEntry?.[0]);
+                      const studentRaw = scalarDrafts[`${nodeSpec.nodeId}:${primarySlot.slotId}`] ?? '';
+                      const studentDisplay = studentRaw.trim()
+                        ? formatFeedbackAssetMarkdown(studentRaw)
+                        : '未作答';
+                      return (
+                        <>
+                          {refEntry ? (
+                            <div className="grid gap-2.5 sm:grid-cols-2">
+                              <div className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground">
+                                <div className="text-[11px] font-semibold text-muted-foreground">
+                                  我的作答
+                                </div>
+                                <div className="text-sm font-medium leading-relaxed">
+                                  <RichMarkdown source={studentDisplay} />
+                                </div>
+                              </div>
+                              <div className="space-y-1 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)]/55 px-3 py-2.5 text-foreground">
+                                <div className="text-[11px] font-semibold text-[var(--status-success-fg)]">
+                                  {FEEDBACK_ASSET_LABELS[refEntry[0]] ?? '参考答案'}
+                                </div>
+                                <div className="text-sm font-medium leading-relaxed">
+                                  <RichMarkdown source={formatFeedbackAssetMarkdown(refEntry[1])} />
+                                </div>
+                              </div>
+                            </div>
+                          ) : null}
+                          {otherEntries.map(([k, v]) => (
+                            <div
+                              key={k}
+                              className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground"
+                            >
+                              <div className="text-[11px] font-semibold text-muted-foreground">
+                                {FEEDBACK_ASSET_LABELS[k] ?? k}
+                              </div>
+                              <div className="text-sm leading-relaxed">
+                                <RichMarkdown source={formatFeedbackAssetMarkdown(v)} />
+                              </div>
+                            </div>
+                          ))}
+                        </>
+                      );
+                    })()}
+                  </div>
+                ) : null}
+
+                {/* Question Action Bar */}
+                {!readOnly ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3.5">
+                    <span className="text-xs text-muted-foreground">
+                      {canWrite
+                        ? '支持随时修改重交，保存后自动同步本轮结果'
+                        : '本题已锁定提交'}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {canHint ? (
+                        <button
+                          type="button"
+                          disabled={pendingKeys.has(`hint:${nodeSpec.nodeId}`)}
+                          onClick={() => void handleRequestHint(nodeSpec.nodeId)}
+                          className="min-h-9 max-md:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
+                        >
+                          查看思路提示
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        disabled={!canWrite || pendingKeys.has(`submit:${nodeSpec.nodeId}`)}
+                        onClick={() => void handleSubmitOrAmendNode(nodeSpec)}
+                        className="min-h-9 max-md:min-h-11 rounded-lg bg-primary px-4 text-xs font-semibold text-primary-foreground shadow-2xs transition-colors hover:bg-primary/90 disabled:opacity-50"
+                      >
+                        {pendingKeys.has(`submit:${nodeSpec.nodeId}`)
+                          ? '正在保存…'
+                          : !canSubmit && canAmend
+                            ? '保存修改'
+                            : '提交本题'}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            );
+
+            return (
+              <div
+                id={`node-${nodeSpec.nodeId}`}
+                data-question-id={nodeSpec.nodeId}
+                key={nodeSpec.nodeId}
+                onFocusCapture={() => setActiveNodeId(nodeSpec.nodeId)}
+                onClick={() => setActiveNodeId(nodeSpec.nodeId)}
+                className={
+                  inMaterialSplit
+                    ? 'scroll-mt-20 space-y-4'
+                    : 'scroll-mt-20 flex flex-col gap-5 lg:flex-row lg:items-start lg:justify-center'
+                }
+              >
+                {cardElement}
+                <ToolSurfaceHost<KernelToolExtra>
+                  mount="floating-panel"
+                  registry={SHARED_TOOL_REGISTRY}
+                  controller={toolController}
+                  placement={effectivePlacement}
+                  context={toolCtx}
+                  extra={toolExtra}
+                  className={
+                    inMaterialSplit
+                      ? 'w-full'
+                      : 'w-full shrink-0 lg:sticky lg:top-18 lg:w-[360px]'
+                  }
+                />
+              </div>
+            );
+          };
+
+          return segments.map((seg) => {
+            const firstIdx = seg.items[0]?.idx ?? 0;
+            if (seg.materialRefs.length === 0) {
+              const solo = seg.items[0];
+              return solo ? renderQuestionNode(solo, false) : null;
+            }
+            const rangeLabel =
+              seg.items.length > 1
+                ? `第 ${firstIdx + 1}–${(seg.items.at(-1)?.idx ?? firstIdx) + 1} 题共用材料`
+                : `第 ${firstIdx + 1} 题阅读材料`;
+            return (
+              <section
+                key={`mat-seg-${seg.items[0]?.nodeSpec.nodeId ?? firstIdx}`}
+                className="space-y-4 lg:grid lg:grid-cols-[42fr_58fr] lg:items-start lg:gap-6 lg:space-y-0"
+              >
+                <aside
+                  aria-label={rangeLabel}
+                  className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-sm leading-[1.75] shadow-[var(--card-shadow)] lg:sticky lg:top-18 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
+                    <span className="rounded-md bg-[var(--surface-subtle)] px-2 py-0.5 text-xs font-semibold text-foreground">
+                      阅读材料
+                    </span>
+                    {seg.items.length > 1 ? (
+                      <span className="text-xs text-muted-foreground tabular-nums">
+                        {rangeLabel}
+                      </span>
+                    ) : null}
+                  </div>
+                  {seg.materialRefs.map((mref) => {
+                    const item = publicItems.get(`${mref.itemId}@${mref.version}`);
+                    return item ? (
+                      <BlockHost
+                        key={`${mref.itemId}@${mref.version}`}
+                        itemId={item.itemId}
+                        itemVersion={item.version}
+                      >
+                        {SHARED_BLOCK_REGISTRY.render({
+                          item,
+                          mode: readOnly ? 'readonly' : 'interactive',
+                        })}
+                      </BlockHost>
+                    ) : null;
+                  })}
+                </aside>
+
+                <div className="min-w-0 space-y-5">
+                  {seg.items.map((entry) => renderQuestionNode(entry, true))}
+                </div>
+              </section>
+            );
+          });
+        })()}
+
+        <SelectionTutorPopover
+          containerRef={mainColumnRef}
+          disabled={readOnly}
+          allowAskTutor={
+            !readOnly &&
+            toolMode !== 'hidden' &&
+            effectivePlacement['ownclass.ai_companion']?.enabled !== false
+          }
+          onAskTutor={({ selectedText, questionId }) => {
+            const targetNode =
+              (questionId as NodeId | undefined) ?? activeNodeId ?? spec.nodes[0]?.nodeId;
+            if (!targetNode) return;
+            setActiveNodeId(targetNode);
+            setQuotedExcerpt({ nodeId: targetNode, text: selectedText });
+            companionSeqRef.current += 1;
+            const seq = companionSeqRef.current;
+            const formatted = `> ${selectedText.slice(0, 280)}\n\n针对这段题面内容，我想请教：`;
+            setCompanionDrafts((prev) => ({
+              ...prev,
+              [targetNode]: { text: formatted, seq },
+            }));
+            toolController.activate(targetNode, 'ownclass.ai_companion');
+          }}
+        />
+      </main>
+    </div>
+  );
+}

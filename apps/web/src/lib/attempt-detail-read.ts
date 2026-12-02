@@ -1,0 +1,67 @@
+import { replaceEqualDeep } from "@tanstack/react-query";
+import type { AttemptDetailData } from "@tutor/contract";
+import { withRequestDeadline } from "./request-deadline";
+
+// 版本只与持有的响应对象同寿命，清理账号查询时无需另清一份缓存。
+const attemptDetailEtags = new WeakMap<object, string>();
+
+export function shareAttemptDetail(previous: unknown, next: unknown): unknown {
+  const shared = replaceEqualDeep(previous, next);
+  if (
+    typeof next === "object" &&
+    next !== null &&
+    typeof shared === "object" &&
+    shared !== null
+  ) {
+    const etag = attemptDetailEtags.get(next);
+    if (etag === undefined) attemptDetailEtags.delete(shared);
+    else attemptDetailEtags.set(shared, etag);
+  }
+  return shared;
+}
+
+export class AttemptDetailReadTimeoutError extends Error {
+  constructor() {
+    super("读取练习超时，请检查网络后重试");
+    this.name = "AttemptDetailReadTimeoutError";
+  }
+}
+
+export function readAttemptDetail(
+  attemptId: string,
+  signal: AbortSignal | undefined,
+  cached: AttemptDetailData | undefined,
+  send: (init: RequestInit) => Promise<Response>,
+  decode: (
+    request: () => Promise<Response>,
+    reuse: (response: Response) => AttemptDetailData | undefined,
+  ) => Promise<AttemptDetailData>,
+): Promise<AttemptDetailData> {
+  const etag =
+    cached?.attempt.id === attemptId
+      ? attemptDetailEtags.get(cached)
+      : undefined;
+  return withRequestDeadline(
+    async (signal) => {
+      const headers = new Headers();
+      if (etag !== undefined) headers.set("If-None-Match", etag);
+      let responseTag: string | null = null;
+      const detail = await decode(
+        () => send({ signal, cache: "no-store", headers }),
+        (response) => {
+          responseTag = response.headers.get("ETag");
+          return response.status === 304 &&
+            etag !== undefined &&
+            responseTag === etag
+            ? cached
+            : undefined;
+        },
+      );
+      if (responseTag !== null) attemptDetailEtags.set(detail, responseTag);
+      return detail;
+    },
+    "练习读取",
+    signal,
+    () => new AttemptDetailReadTimeoutError(),
+  );
+}

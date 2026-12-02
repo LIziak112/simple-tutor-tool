@@ -1,13 +1,20 @@
-# OwnClass v3（重构版专属分支）
+# Learning Kernel v2.7 · Phase 0 基座
 
-## 分支定位与用途
+本目录为《学习平台内核参考架构 v2.7》与《可验证工程开发指南》的 **Phase 0 锁定基座**，包含：
 
-本分支（`v3`）专门用于承载与归档 **OwnClass v3 全栈架构重构后的版本**，与仓库原有的 `main`（v2 历史主干）及 `codex/*` 分支完全物理隔离。
+- `packages/kernel-core/src/contracts.ts`：完整 v2.7 第 3–4.1 章强类型契约 + 可注入 `Clock` 接口（零 I/O、零 `outboxSeq`、19 原子能力位）
+- `packages/kernel-core/tests/type-isolation.test-d.ts`：编译期隔离断言（阻断 `PublicContentItem` 暴露 `restrictedAssets`、阻断 `outboxSeq` 与已裁剪能力位）
+- `scripts/check-purity.mjs`：零依赖静态门禁（Layer 0 零 I/O、零 `outboxSeq`、零业务词、全内核禁裸 `Date.now()` / `new Date()` / `Math.random()`）
+- `scripts/check-locked-manifest.mjs` + `LOCKED_MANIFEST.sha256`：机器级 SHA-256 契约与测试锁
+- `.github/CODEOWNERS` + `.github/workflows/kernel-phase0-gates.yml` + `docs/CCR_TEMPLATE.md`：CI 阻断与正规契约变更通道
 
-### 主要承载内容（待后续按波次审定后推送）
-1. **内核插件化架构基座**：OwnClass v3 Kernel 与多门户解耦底座（学生端 `/s`、个人端 `/p`、教师端 `/t`、系统管理端 `/a`）。
-2. **v2 云端历史数据无损迁移适配**：支持含 WAL 日志、附件与共享库的离线一致性迁移对账，及 Windows / Node 内置 SQLite 免编译兼容。
-3. **零命令行可视化运维控制台**：跨平台一键启停、状态自检、零停机定时热备份、增量补丁拖拽升级与一键回滚。
-4. **Unified UI v11 统一设计体系演进**：按 Wave 0 至 Wave 4 分波次原位落地的原子提交记录，便于跨对话独立代码审查与断点接力。
+## 快速验证
 
-> **当前状态**：分支已初始化建立（暂未推送业务代码），待后续各阶段重构代码确认后按波次推送归档。
+```bash
+# 1. 无需 npm install 即可直接跑静态纯洁度与锁清单门禁
+npm run gate:phase0
+
+# 2. 安装 TypeScript 后运行严格类型与编译期隔离检查
+npm install
+npm run typecheck
+```

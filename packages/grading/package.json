@@ -1,0 +1,21 @@
+{
+  "name": "@tutor/grading",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test:coverage": "vitest run --root ../.. --coverage packages/grading"
+  },
+  "dependencies": {
+    "@tutor/contract": "0.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts"
+}

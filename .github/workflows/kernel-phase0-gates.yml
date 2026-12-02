@@ -1,0 +1,24 @@
+name: Learning Kernel v2.7 Complete Verification Suite
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  kernel-full-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm ci
+      - name: Strict Typecheck & Type Isolation Assertions
+        run: npm run typecheck
+      - name: Complete V1 + V2 Verification Suite
+        env:
+          CCR_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'ccr-approved') }}
+        run: npm run gate:all
+      - name: Key-Module Mutation Audit
+        run: npm run audit:mutants

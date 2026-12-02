@@ -1,0 +1,1192 @@
+import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
+import { z } from 'zod';
+import { lintDocument } from '@tutor/md-dsl';
+import {
+  KERNEL_ID_PATTERN,
+  type ActorContext,
+  type ActorOpaqueId,
+  type Clock,
+  type OperationId,
+  type PrincipalId,
+  type RunId,
+  type SpecId,
+  type SpecVersion,
+} from '@learning-kernel/core';
+import type { RestartableOwnClassKernel } from '@ownclass/plugins';
+import {
+  studentCourseDetailDataSchema,
+  studentCourseListDataSchema,
+  studentLectureDetailSchema,
+  studentLectureListDataSchema,
+  kernelAssignmentAttemptSchema,
+  lessonLandingDataSchema,
+  type StudentCourseItem,
+  type StudentUnitAttemptSummary,
+} from '@tutor/contract';
+
+export class CourseLearningError extends Error {
+  constructor(
+    readonly code:
+      | 'COURSE_ACCESS_DENIED'
+      | 'NOT_FOUND'
+      | 'ATTEMPT_NOT_FOUND'
+      | 'COURSE_INCOMPLETE'
+      | 'COURSE_NOT_SUBMITTED'
+      | 'ALREADY_SUBMITTED'
+      | 'UNAUTHORIZED',
+    message: string,
+    readonly status: 403 | 404 | 409,
+  ) {
+    super(message);
+  }
+}
+
+const fail = (
+  code: CourseLearningError['code'],
+  message: string,
+  status: CourseLearningError['status'],
+): never => {
+  throw new CourseLearningError(code, message, status);
+};
+
+const courseRowSchema = z.object({
+  course_id: z.string().uuid(),
+  title: z.string().min(1),
+  description: z.string(),
+  created_at: z.string().min(1),
+});
+
+const courseItemRowSchema = z.object({
+  id: z.string().uuid(),
+  item_type: z.enum(['section', 'lecture', 'unit']),
+  ref_id: z.string(),
+  title: z.string().min(1),
+  sort_order: z.number().int().min(0),
+  visible: z.number().int().min(0).max(1),
+  created_at: z.string().min(1),
+});
+
+const lectureRowSchema = z.object({
+  id: z.string().uuid(),
+  kind: z.enum(['lecture', 'lesson']),
+  title: z.string().min(1),
+  markdown: z.string().min(1),
+  deleted_at: z.string().nullable(),
+  updated_at: z.string().min(1),
+});
+
+const kernelIdSchema = z.string().min(1).max(128).regex(KERNEL_ID_PATTERN);
+const runIdSchema = kernelIdSchema.transform((value) => value as RunId);
+const specIdSchema = kernelIdSchema.transform((value) => value as SpecId);
+const principalIdSchema = kernelIdSchema.transform((value) => value as PrincipalId);
+const operationIdSchema = kernelIdSchema.transform((value) => value as OperationId);
+const specVersionSchema = z.string().max(64).regex(
+  /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/,
+).transform((value) => value as SpecVersion);
+
+const unitRowSchema = z.object({
+  id: z.string().min(1),
+  spec_id: specIdSchema,
+  spec_version: specVersionSchema,
+  title: z.string().min(1),
+  topic: z.string(),
+  question_count: z.number().int().min(0),
+  markdown: z.string().min(1),
+  deleted_at: z.string().nullable(),
+});
+
+const attemptRowSchema = z.object({
+  namespace_id: z.string().min(1),
+  run_id: runIdSchema,
+  student_id: principalIdSchema,
+  source_type: z.literal('course'),
+  assignment_id: z.null(),
+  course_id: z.string().uuid(),
+  unit_id: z.string().min(1),
+  attempt_no: z.number().int().min(1),
+  feedback_mode: z.enum(['after_attempt', 'per_question']),
+  started_at: z.string().min(1),
+  submitted_at: z.string().nullable(),
+});
+
+const courseMetaSchema = z.object({ archivedAt: z.string().nullable().optional() });
+const studentMetaSchema = z.object({ archived: z.boolean().optional() });
+const parentMapSchema = z.record(z.string().uuid(), z.string().uuid().nullable());
+const prefRowSchema = z.object({ value_json: z.string() });
+
+type CourseRow = z.infer<typeof courseRowSchema>;
+type LectureRow = z.infer<typeof lectureRowSchema>;
+type UnitRow = z.infer<typeof unitRowSchema>;
+type AttemptRow = z.infer<typeof attemptRowSchema>;
+type CourseUnitContext = {
+  readonly course: CourseRow;
+  readonly unit: UnitRow;
+};
+type LessonContext = CourseUnitContext & {
+  readonly lecture: LectureRow;
+};
+
+interface VisibleItem {
+  readonly raw: z.infer<typeof courseItemRowSchema>;
+  readonly lecture?: LectureRow | undefined;
+  readonly unit?: UnitRow | undefined;
+}
+
+function parseStoredJson<T>(raw: string, schema: z.ZodType<T>): T {
+  return schema.parse(JSON.parse(raw) as unknown);
+}
+
+function digest(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function publicAttemptId(runId: string): string {
+  if (z.uuid().safeParse(runId).success) return runId;
+  const value = digest(runId);
+  return `${value.slice(0, 8)}-${value.slice(8, 12)}-4${value.slice(13, 16)}-a${value.slice(17, 20)}-${value.slice(20, 32)}`;
+}
+
+export class CourseLearningService {
+  private readonly locks = new Map<string, Promise<unknown>>();
+
+  constructor(
+    private readonly getDb: () => Database.Database,
+    private readonly handle: RestartableOwnClassKernel,
+    private readonly clock: Clock,
+    private readonly recordOrigin?: ((run: {
+      readonly runId: RunId;
+      readonly namespaceId: ActorContext['namespaceId'];
+      readonly learnerOpaqueId: ActorOpaqueId;
+    }) => void) | undefined,
+  ) {
+    this.ensureSchema();
+  }
+
+  ensureSchema(): void {
+    this.getDb().exec(`
+      CREATE TABLE IF NOT EXISTS host_course_attempt_sources (
+        namespace_id TEXT NOT NULL,
+        run_id TEXT PRIMARY KEY,
+        course_id TEXT NOT NULL,
+        unit_id TEXT NOT NULL,
+        lecture_id TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_hcas_course_unit
+        ON host_course_attempt_sources(namespace_id, course_id, unit_id);
+    `);
+  }
+
+  private async exclusive<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.locks.get(key) ?? Promise.resolve();
+    const pending = previous.catch(() => undefined).then(operation);
+    this.locks.set(key, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.locks.get(key) === pending) this.locks.delete(key);
+    }
+  }
+
+  private pref<T>(namespaceId: string, scopeId: string, key: string, schema: z.ZodType<T>, fallback: T): T {
+    const raw = this.getDb()
+      .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
+      .get(namespaceId, scopeId, key);
+    if (!raw) return fallback;
+    const row = prefRowSchema.parse(raw);
+    return parseStoredJson(row.value_json, schema);
+  }
+
+  private studentArchived(actor: ActorContext): boolean {
+    return this.pref(actor.namespaceId, actor.principalId, 'student_meta', studentMetaSchema, {}).archived === true;
+  }
+
+  private courseArchived(namespaceId: string, courseId: string): boolean {
+    const meta = this.pref(namespaceId, courseId, 'course_meta', courseMetaSchema, {});
+    return typeof meta.archivedAt === 'string';
+  }
+
+  private findCourse(namespaceId: string, courseId: string): CourseRow | undefined {
+    const raw = this.getDb()
+      .prepare('SELECT course_id, title, description, created_at FROM host_courses WHERE namespace_id = ? AND course_id = ?')
+      .get(namespaceId, courseId);
+    return raw ? courseRowSchema.parse(raw) : undefined;
+  }
+
+  private member(namespaceId: string, courseId: string, studentId: string): boolean {
+    return !!this.getDb()
+      .prepare('SELECT 1 FROM host_course_members WHERE namespace_id = ? AND course_id = ? AND student_id = ?')
+      .get(namespaceId, courseId, studentId);
+  }
+
+  private authorizedCourse(actor: ActorContext, courseId: string): CourseRow {
+    const course = this.findCourse(actor.namespaceId, courseId);
+    if (!course) return fail('NOT_FOUND', '课程不存在。', 404);
+    if (this.studentArchived(actor) || this.courseArchived(actor.namespaceId, courseId) || !this.member(actor.namespaceId, courseId, actor.principalId)) {
+      return fail('COURSE_ACCESS_DENIED', '当前学生无权访问该课程。', 403);
+    }
+    return course;
+  }
+
+  private lecture(namespaceId: string, id: string): LectureRow | undefined {
+    const raw = this.getDb()
+      .prepare('SELECT id, kind, title, markdown, deleted_at, updated_at FROM host_library_lectures WHERE namespace_id = ? AND id = ?')
+      .get(namespaceId, id);
+    return raw ? lectureRowSchema.parse(raw) : undefined;
+  }
+
+  private unit(namespaceId: string, id: string): UnitRow | undefined {
+    const raw = this.getDb()
+      .prepare('SELECT id, spec_id, spec_version, title, topic, question_count, markdown, deleted_at FROM host_library_units WHERE namespace_id = ? AND id = ?')
+      .get(namespaceId, id);
+    return raw ? unitRowSchema.parse(raw) : undefined;
+  }
+
+  private visibleItems(namespaceId: string, courseId: string): VisibleItem[] {
+    const rows = z.array(courseItemRowSchema).parse(
+      this.getDb()
+        .prepare(
+          `SELECT id, item_type, ref_id, title, sort_order, visible, created_at
+           FROM host_course_items
+           WHERE namespace_id = ? AND course_id = ?
+           ORDER BY sort_order ASC, created_at ASC`,
+        )
+        .all(namespaceId, courseId),
+    );
+    const visible: VisibleItem[] = [];
+    for (const raw of rows) {
+      if (raw.visible !== 1) continue;
+      if (raw.item_type === 'section') {
+        visible.push({ raw });
+        continue;
+      }
+      if (raw.item_type === 'lecture') {
+        const lecture = this.lecture(namespaceId, raw.ref_id);
+        if (lecture && lecture.deleted_at === null) visible.push({ raw, lecture });
+        continue;
+      }
+      const unit = this.unit(namespaceId, raw.ref_id);
+      if (unit && unit.deleted_at === null && unit.question_count > 0) visible.push({ raw, unit });
+    }
+    return visible;
+  }
+
+  private linkedToLecture(unit: UnitRow, lecture: LectureRow): boolean {
+    const parsed = lintDocument(unit.markdown).parsed;
+    return parsed?.units.some((candidate) => candidate.lectureTitle === lecture.title) === true;
+  }
+
+  private parentMap(namespaceId: string, courseId: string): Readonly<Record<string, string | null>> {
+    return this.pref(namespaceId, courseId, 'course_item_parents', parentMapSchema, {});
+  }
+
+  private attempts(namespaceId: string, studentId: string, courseId: string, unitId: string): AttemptRow[] {
+    return z.array(attemptRowSchema).parse(
+      this.getDb()
+        .prepare(
+          `SELECT namespace_id, run_id, student_id, source_type, assignment_id, course_id,
+                  unit_id, attempt_no, feedback_mode, started_at, submitted_at
+           FROM host_learning_attempts
+           WHERE namespace_id = ? AND student_id = ? AND source_type = 'course'
+             AND assignment_id IS NULL AND course_id = ? AND unit_id = ?
+           ORDER BY attempt_no ASC`,
+        )
+        .all(namespaceId, studentId, courseId, unitId),
+    );
+  }
+
+  private async attemptSummary(actor: ActorContext, courseId: string, unitId: string): Promise<StudentUnitAttemptSummary | null> {
+    const rows = this.attempts(actor.namespaceId, actor.principalId, courseId, unitId);
+    if (rows.length === 0) return null;
+
+    const submitted: Array<{ readonly row: AttemptRow; readonly score: number | null; readonly pending: number }> = [];
+    for (const row of rows) {
+      if (row.submitted_at === null) continue;
+      const projected = await this.handle.app.kernel.engine.getView(actor, row.run_id);
+      if (!projected.ok) throw new Error(projected.error.message);
+      const summary = projected.value.summary;
+      const score = summary && summary.denominator > 0
+        ? Math.round((summary.numerator / summary.denominator) * 100)
+        : null;
+      const pending = summary?.breakdown.pendingEval
+        ?? Object.values(projected.value.nodes ?? {}).filter((node) => node.hasPendingEval).length;
+      submitted.push({ row, score, pending });
+    }
+    const scores = submitted.flatMap((entry) => entry.score === null ? [] : [entry.score]);
+    return {
+      count: rows.length,
+      submittedCount: submitted.length,
+      hasDraft: rows.some((row) => row.submitted_at === null),
+      firstScore: submitted[0]?.score ?? null,
+      latestScore: submitted.at(-1)?.score ?? null,
+      bestScore: scores.length > 0 ? Math.max(...scores) : null,
+      pendingCount: submitted.reduce((sum, entry) => sum + entry.pending, 0),
+    };
+  }
+
+  private async projectCourseItem(actor: ActorContext, courseId: string, item: VisibleItem): Promise<StudentCourseItem> {
+    const parents = this.parentMap(actor.namespaceId, courseId);
+    const parentId = parents[item.raw.id];
+    if (item.raw.item_type === 'section') {
+      return {
+        id: item.raw.id,
+        ...(parentId !== undefined ? { parentId } : {}),
+        kind: 'section',
+        docKind: null,
+        refId: null,
+        title: item.raw.title,
+        order: item.raw.sort_order,
+        questionCount: null,
+        attempt: null,
+      };
+    }
+    if (item.raw.item_type === 'lecture' && item.lecture) {
+      return {
+        id: item.raw.id,
+        ...(parentId !== undefined ? { parentId } : {}),
+        kind: 'lecture',
+        docKind: item.lecture.kind,
+        refId: item.lecture.id,
+        title: item.lecture.title,
+        order: item.raw.sort_order,
+        questionCount: null,
+        attempt: null,
+      };
+    }
+    if (item.raw.item_type === 'unit' && item.unit) {
+      return {
+        id: item.raw.id,
+        ...(parentId !== undefined ? { parentId } : {}),
+        kind: 'unit',
+        docKind: null,
+        refId: item.unit.id,
+        title: item.unit.title,
+        order: item.raw.sort_order,
+        questionCount: item.unit.question_count,
+        attempt: await this.attemptSummary(actor, courseId, item.unit.id),
+      };
+    }
+    throw new Error('可见课程条目缺少对应资源。');
+  }
+
+  async listCourses(actor: ActorContext) {
+    if (this.studentArchived(actor)) return studentCourseListDataSchema.parse({ courses: [] });
+    const rows = z.array(courseRowSchema).parse(
+      this.getDb()
+        .prepare(
+          `SELECT c.course_id, c.title, c.description, c.created_at
+           FROM host_courses c
+           INNER JOIN host_course_members m
+             ON m.namespace_id = c.namespace_id AND m.course_id = c.course_id
+           WHERE c.namespace_id = ? AND m.student_id = ?
+           ORDER BY c.created_at ASC, c.course_id ASC`,
+        )
+        .all(actor.namespaceId, actor.principalId),
+    );
+    const courses = rows
+      .filter((course) => !this.courseArchived(actor.namespaceId, course.course_id))
+      .map((course) => {
+        const items = this.visibleItems(actor.namespaceId, course.course_id);
+        const visibleUnits = items.filter((item) => item.raw.item_type === 'unit' && item.unit);
+        const completedRows = z.array(z.object({ unit_id: z.string() })).parse(
+          this.getDb()
+            .prepare(
+              `SELECT DISTINCT unit_id FROM host_learning_attempts
+               WHERE namespace_id = ? AND student_id = ? AND source_type = 'course'
+                 AND assignment_id IS NULL AND course_id = ? AND submitted_at IS NOT NULL`,
+            )
+            .all(actor.namespaceId, actor.principalId, course.course_id),
+        );
+        const completed = new Set(completedRows.map((row) => row.unit_id));
+        return {
+          id: course.course_id,
+          name: course.title,
+          description: course.description || null,
+          visibleLectureCount: items.filter((item) => item.raw.item_type === 'lecture').length,
+          visibleUnitCount: visibleUnits.length,
+          completedUnitCount: visibleUnits.filter((item) => item.unit && completed.has(item.unit.id)).length,
+        };
+      });
+    return studentCourseListDataSchema.parse({ courses });
+  }
+
+  async courseDetail(actor: ActorContext, courseId: string) {
+    const course = this.authorizedCourse(actor, courseId);
+    const visible = this.visibleItems(actor.namespaceId, courseId);
+    const items = await Promise.all(visible.map((item) => this.projectCourseItem(actor, courseId, item)));
+    return studentCourseDetailDataSchema.parse({
+      id: course.course_id,
+      name: course.title,
+      description: course.description || null,
+      items,
+    });
+  }
+
+  private availableCourseContexts(actor: ActorContext): Array<{ readonly course: CourseRow; readonly items: VisibleItem[] }> {
+    if (this.studentArchived(actor)) return [];
+    const courses = z.array(courseRowSchema).parse(
+      this.getDb()
+        .prepare(
+          `SELECT c.course_id, c.title, c.description, c.created_at
+           FROM host_courses c
+           INNER JOIN host_course_members m
+             ON m.namespace_id = c.namespace_id AND m.course_id = c.course_id
+           WHERE c.namespace_id = ? AND m.student_id = ?
+           ORDER BY c.created_at ASC, c.course_id ASC`,
+        )
+        .all(actor.namespaceId, actor.principalId),
+    );
+    return courses
+      .filter((course) => !this.courseArchived(actor.namespaceId, course.course_id))
+      .map((course) => ({ course, items: this.visibleItems(actor.namespaceId, course.course_id) }));
+  }
+
+  listLectures(actor: ActorContext) {
+    const contexts = this.availableCourseContexts(actor);
+    const groups = contexts.flatMap(({ course, items }) => {
+      const lectureItems = items.filter((item): item is VisibleItem & { readonly lecture: LectureRow } => item.raw.item_type === 'lecture' && item.lecture !== undefined);
+      if (lectureItems.length === 0) return [];
+      const summaries = lectureItems.map((item) => {
+        const linkedUnit = items.find((candidate) => candidate.unit && this.linkedToLecture(candidate.unit, item.lecture));
+        return {
+          id: item.lecture.id,
+          kind: item.lecture.kind,
+          title: item.lecture.title,
+          topic: linkedUnit?.unit?.topic || null,
+          updatedAt: item.lecture.updated_at,
+        };
+      });
+      return [{ courseId: course.course_id, courseName: course.title, lectures: summaries }];
+    });
+    const union = new Map<string, (typeof groups)[number]['lectures'][number]>();
+    for (const group of groups) {
+      for (const lecture of group.lectures) {
+        if (!union.has(lecture.id)) union.set(lecture.id, lecture);
+      }
+    }
+    return studentLectureListDataSchema.parse({ lectures: [...union.values()], courses: groups });
+  }
+
+  lectureDetail(actor: ActorContext, lectureId: string, courseId?: string | undefined) {
+    let course: CourseRow;
+    let items: VisibleItem[];
+    if (courseId !== undefined) {
+      course = this.authorizedCourse(actor, courseId);
+      items = this.visibleItems(actor.namespaceId, courseId);
+    } else {
+      const context = this.availableCourseContexts(actor).find(({ items: candidates }) =>
+        candidates.some((item) => item.lecture?.id === lectureId),
+      );
+      if (!context) return fail('NOT_FOUND', '讲义不存在或尚未开放。', 404);
+      course = context.course;
+      items = context.items;
+    }
+    const visibleLecture = items.find((item) => item.lecture?.id === lectureId)?.lecture;
+    if (!visibleLecture) return fail('NOT_FOUND', '讲义不存在或尚未开放。', 404);
+    const companionUnits = visibleLecture.kind === 'lesson'
+      ? []
+      : items.flatMap((item) => item.unit && this.linkedToLecture(item.unit, visibleLecture)
+        ? [{ id: item.unit.id, title: item.unit.title, questionCount: item.unit.question_count }]
+        : []);
+    return studentLectureDetailSchema.parse({
+      id: visibleLecture.id,
+      title: visibleLecture.title,
+      kind: visibleLecture.kind,
+      markdown: visibleLecture.kind === 'lesson' ? null : visibleLecture.markdown,
+      updatedAt: visibleLecture.updated_at,
+      courseId: course.course_id,
+      courseName: course.title,
+      companionUnits,
+      enabledCapabilities: this.enabledCapabilities(actor.namespaceId),
+    });
+  }
+
+  private unitContext(actor: ActorContext, courseId: string, unitId: string): CourseUnitContext {
+    const course = this.authorizedCourse(actor, courseId);
+    const unit = this.visibleItems(actor.namespaceId, courseId)
+      .find((item) => item.unit?.id === unitId)?.unit;
+    if (!unit) return fail('NOT_FOUND', '课程练习不存在或尚未开放。', 404);
+    return { course, unit };
+  }
+
+  private lessonContext(
+    actor: ActorContext,
+    lectureId: string,
+    requestedCourseId?: string | undefined,
+  ): LessonContext {
+    let course: CourseRow;
+    let visible: VisibleItem[];
+    if (requestedCourseId !== undefined) {
+      course = this.authorizedCourse(actor, requestedCourseId);
+      visible = this.visibleItems(actor.namespaceId, requestedCourseId);
+    } else {
+      const context = this.availableCourseContexts(actor).find(({ items }) =>
+        items.some((item) => item.lecture?.id === lectureId),
+      );
+      if (!context) return fail('NOT_FOUND', '讲练不存在或尚未开放。', 404);
+      course = context.course;
+      visible = context.items;
+    }
+    const lecture = visible.find((item) => item.lecture?.id === lectureId)?.lecture;
+    if (!lecture || lecture.kind !== 'lesson') {
+      return fail('NOT_FOUND', '讲练不存在或尚未开放。', 404);
+    }
+    const unitItems = z.array(courseItemRowSchema).parse(
+      this.getDb()
+        .prepare(
+          `SELECT id, item_type, ref_id, title, sort_order, visible, created_at
+           FROM host_course_items
+           WHERE namespace_id = ? AND course_id = ? AND item_type = 'unit'
+           ORDER BY sort_order ASC, created_at ASC`,
+        )
+        .all(actor.namespaceId, course.course_id),
+    );
+    for (const item of unitItems) {
+      const unit = this.unit(actor.namespaceId, item.ref_id);
+      if (unit && unit.deleted_at === null && unit.question_count > 0 && this.linkedToLecture(unit, lecture)) {
+        return { course, lecture, unit };
+      }
+    }
+    return fail('NOT_FOUND', '讲练未关联可用的真实练习单元。', 404);
+  }
+
+  private latestLessonAttempt(
+    namespaceId: string,
+    studentId: string,
+    courseId: string,
+    lectureId: string,
+  ): AttemptRow | undefined {
+    const raw = this.getDb()
+      .prepare(
+        `SELECT h.namespace_id, h.run_id, h.student_id, h.source_type, h.assignment_id,
+                h.course_id, h.unit_id, h.attempt_no, h.feedback_mode, h.started_at, h.submitted_at
+         FROM host_learning_attempts h
+         INNER JOIN host_course_attempt_sources s
+           ON s.namespace_id = h.namespace_id AND s.run_id = h.run_id
+         WHERE h.namespace_id = ? AND h.student_id = ? AND h.source_type = 'course'
+           AND h.assignment_id IS NULL AND h.course_id = ? AND s.lecture_id = ?
+         ORDER BY h.attempt_no DESC LIMIT 1`,
+      )
+      .get(namespaceId, studentId, courseId, lectureId);
+    return raw ? attemptRowSchema.parse(raw) : undefined;
+  }
+
+  private latestUnitAttempt(
+    namespaceId: string,
+    studentId: string,
+    courseId: string,
+    unitId: string,
+  ): AttemptRow | undefined {
+    const raw = this.getDb()
+      .prepare(
+        `SELECT h.namespace_id, h.run_id, h.student_id, h.source_type, h.assignment_id,
+                h.course_id, h.unit_id, h.attempt_no, h.feedback_mode, h.started_at, h.submitted_at
+         FROM host_learning_attempts h
+         LEFT JOIN host_course_attempt_sources s
+           ON s.namespace_id = h.namespace_id AND s.run_id = h.run_id
+         WHERE h.namespace_id = ? AND h.student_id = ? AND h.source_type = 'course'
+           AND h.assignment_id IS NULL AND h.course_id = ? AND h.unit_id = ?
+           AND s.run_id IS NULL
+         ORDER BY h.attempt_no DESC LIMIT 1`,
+      )
+      .get(namespaceId, studentId, courseId, unitId);
+    return raw ? attemptRowSchema.parse(raw) : undefined;
+  }
+
+  private attemptByRun(namespaceId: string, runId: string): AttemptRow | undefined {
+    const raw = this.getDb()
+      .prepare(
+        `SELECT namespace_id, run_id, student_id, source_type, assignment_id, course_id,
+                unit_id, attempt_no, feedback_mode, started_at, submitted_at
+         FROM host_learning_attempts
+         WHERE namespace_id = ? AND run_id = ? AND source_type = 'course'`,
+      )
+      .get(namespaceId, runId);
+    return raw ? attemptRowSchema.parse(raw) : undefined;
+  }
+
+  private authorActor(namespaceId: ActorContext['namespaceId']): ActorContext {
+    const row = z.object({ account_id: principalIdSchema }).optional().parse(
+      this.getDb()
+        .prepare("SELECT account_id FROM host_accounts WHERE namespace_id = ? AND role = 'teacher' ORDER BY created_at ASC LIMIT 1")
+        .get(namespaceId),
+    );
+    if (!row) return fail('UNAUTHORIZED', '课程命名空间缺少可审计的教师内容所有者。', 403);
+    return {
+      namespaceId,
+      principalId: row.account_id,
+      principalKind: 'human',
+      auditPurpose: 'course-spec-publication',
+      hostMeta: { role: 'teacher' },
+    };
+  }
+
+  private policyActor(actor: ActorContext): ActorContext {
+    return {
+      namespaceId: actor.namespaceId,
+      principalId: principalIdSchema.parse('host.course-policy'),
+      principalKind: 'system',
+      auditPurpose: 'course-feedback-release',
+      hostMeta: { role: 'assignment-policy' },
+    };
+  }
+
+  private courseSpecId(namespaceId: string, courseId: string, unit: UnitRow): SpecId {
+    return specIdSchema.parse(`course_${digest(`${namespaceId}:${courseId}:${unit.id}:${unit.spec_version}`)}`);
+  }
+
+  private async ensureCourseSpec(actor: ActorContext, courseId: string, unit: UnitRow): Promise<SpecId> {
+    const specId = this.courseSpecId(actor.namespaceId, courseId, unit);
+    const existing = this.handle.app.kernel.engine.exportPersistenceSnapshot().compiledSpecs.some(
+      (spec) => spec.namespaceId === actor.namespaceId && spec.specId === specId && spec.version === unit.spec_version,
+    );
+    if (existing) return specId;
+    const published = await this.handle.app.compileAndPublish(this.authorActor(actor.namespaceId), {
+      documentKind: 'ownclass.md-dsl',
+      specId,
+      specVersion: unit.spec_version,
+      presetId: 'timed_exam',
+      source: unit.markdown,
+    });
+    if (!published.ok) throw new Error(published.error.message);
+    return specId;
+  }
+
+  private canRedo(actor: ActorContext, attempt: AttemptRow): boolean {
+    if (attempt.submitted_at === null) return false;
+    const source = z.object({ lecture_id: z.string().uuid() }).optional().parse(
+      this.getDb()
+        .prepare('SELECT lecture_id FROM host_course_attempt_sources WHERE namespace_id = ? AND run_id = ?')
+        .get(actor.namespaceId, attempt.run_id),
+    );
+    try {
+      const current = source
+        ? this.lessonContext(actor, source.lecture_id, attempt.course_id)
+        : this.unitContext(actor, attempt.course_id, attempt.unit_id);
+      return current.unit.id === attempt.unit_id;
+    } catch (error) {
+      if (error instanceof CourseLearningError) return false;
+      throw error;
+    }
+  }
+
+  private async courseAttemptData(actor: ActorContext, attempt: AttemptRow) {
+    const projected = await this.handle.app.kernel.engine.getView(actor, attempt.run_id);
+    if (!projected.ok) throw new Error(projected.error.message);
+    return kernelAssignmentAttemptSchema.parse({
+      attemptId: publicAttemptId(attempt.run_id),
+      runId: attempt.run_id,
+      attemptNo: attempt.attempt_no,
+      submittedAt: attempt.submitted_at,
+      feedbackMode: attempt.feedback_mode,
+      allowPerQuestionFeedback: false,
+      allowedActions: {
+        submit: attempt.submitted_at === null && projected.value.runCompleted,
+        redo: this.canRedo(actor, attempt),
+      },
+    });
+  }
+
+  private async startCourseAttempt(
+    actor: ActorContext,
+    context: CourseUnitContext,
+    lecture?: LectureRow | undefined,
+  ) {
+    const attemptNoRow = z.object({ next_attempt: z.number().int().min(1) }).parse(
+      this.getDb()
+        .prepare(
+          `SELECT COALESCE(MAX(attempt_no), 0) + 1 AS next_attempt
+           FROM host_learning_attempts
+           WHERE namespace_id = ? AND student_id = ? AND source_type = 'course'
+             AND assignment_id IS NULL AND course_id = ? AND unit_id = ?`,
+        )
+        .get(actor.namespaceId, actor.principalId, context.course.course_id, context.unit.id),
+    );
+    const specId = await this.ensureCourseSpec(actor, context.course.course_id, context.unit);
+    const operationId = operationIdSchema.parse(
+      `course_${digest(`${actor.namespaceId}:${actor.principalId}:${context.course.course_id}:${context.unit.id}:${attemptNoRow.next_attempt}`)}`,
+    );
+    const started = await this.handle.app.kernel.startRun({
+      actor,
+      operationId,
+      spec: { kind: 'registered', specId, specVersion: context.unit.spec_version },
+      hostAnchor: { containerType: 'course', containerId: context.course.course_id },
+    });
+    if (!started.ok) throw new Error(started.error.message);
+    this.recordOrigin?.(started.value.run);
+    const nowIso = this.clock.nowIso();
+    this.getDb().transaction(() => {
+      this.getDb()
+        .prepare(
+          `INSERT INTO host_learning_attempts
+            (namespace_id, run_id, student_id, source_type, assignment_id, course_id,
+             unit_id, started_at, submitted_at, attempt_no, feedback_mode)
+           VALUES (?, ?, ?, 'course', NULL, ?, ?, ?, NULL, ?, 'after_attempt')`,
+        )
+        .run(
+          actor.namespaceId,
+          started.value.run.runId,
+          actor.principalId,
+          context.course.course_id,
+          context.unit.id,
+          nowIso,
+          attemptNoRow.next_attempt,
+        );
+      if (lecture) {
+        this.getDb()
+          .prepare(
+            `INSERT INTO host_course_attempt_sources
+              (namespace_id, run_id, course_id, unit_id, lecture_id)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(
+            actor.namespaceId,
+            started.value.run.runId,
+            context.course.course_id,
+            context.unit.id,
+            lecture.id,
+          );
+      }
+    })();
+    const stored = this.attemptByRun(actor.namespaceId, started.value.run.runId);
+    if (!stored) throw new Error('课程作答创建后未能读取。');
+    return this.courseAttemptData(actor, stored);
+  }
+
+  async lessonLanding(
+    actor: ActorContext,
+    lectureId: string,
+    requestedCourseId?: string | undefined,
+  ) {
+    let course: CourseRow;
+    let visible: VisibleItem[];
+    if (requestedCourseId !== undefined) {
+      course = this.authorizedCourse(actor, requestedCourseId);
+      visible = this.visibleItems(actor.namespaceId, requestedCourseId);
+    } else {
+      const context = this.availableCourseContexts(actor).find(({ items }) =>
+        items.some((item) => item.lecture?.id === lectureId),
+      );
+      if (!context) return fail('NOT_FOUND', '讲练不存在或尚未开放。', 404);
+      course = context.course;
+      visible = context.items;
+    }
+    const lecture = visible.find((item) => item.lecture?.id === lectureId)?.lecture;
+    if (!lecture || lecture.kind !== 'lesson') {
+      return fail('NOT_FOUND', '讲练不存在或尚未开放。', 404);
+    }
+
+    const parsedLecture = lintDocument(lecture.markdown).parsed;
+    const rawFm = (parsedLecture?.frontmatter ?? {}) as Record<string, unknown>;
+    const fmUnitRef = typeof rawFm['unit'] === 'string' ? rawFm['unit'].trim() : '';
+    const unitItems = z.array(courseItemRowSchema).parse(
+      this.getDb()
+        .prepare(
+          `SELECT id, item_type, ref_id, title, sort_order, visible, created_at
+           FROM host_course_items
+           WHERE namespace_id = ? AND course_id = ? AND item_type = 'unit'
+           ORDER BY sort_order ASC, created_at ASC`,
+        )
+        .all(actor.namespaceId, course.course_id),
+    );
+    let matchedUnit: UnitRow | undefined;
+    for (const item of unitItems) {
+      const candidate = this.unit(actor.namespaceId, item.ref_id);
+      if (!candidate || candidate.deleted_at !== null || candidate.question_count <= 0) continue;
+      if (
+        this.linkedToLecture(candidate, lecture) ||
+        (fmUnitRef.length > 0 && (candidate.id === fmUnitRef || candidate.title === fmUnitRef))
+      ) {
+        matchedUnit = candidate;
+        break;
+      }
+    }
+
+    const typeDistribution: Record<string, number> = {};
+    if (matchedUnit) {
+      const parsedUnit = lintDocument(matchedUnit.markdown).parsed;
+      for (const u of parsedUnit?.units ?? []) {
+        for (const q of u.questions) {
+          typeDistribution[q.type] = (typeDistribution[q.type] ?? 0) + 1;
+        }
+      }
+    }
+
+    const attemptRows = z.array(attemptRowSchema).parse(
+      this.getDb()
+        .prepare(
+          `SELECT h.namespace_id, h.run_id, h.student_id, h.source_type, h.assignment_id,
+                  h.course_id, h.unit_id, h.attempt_no, h.feedback_mode, h.started_at, h.submitted_at
+           FROM host_learning_attempts h
+           INNER JOIN host_course_attempt_sources s
+             ON s.namespace_id = h.namespace_id AND s.run_id = h.run_id
+           WHERE h.namespace_id = ? AND h.student_id = ? AND h.source_type = 'course'
+             AND h.assignment_id IS NULL AND h.course_id = ? AND s.lecture_id = ?
+           ORDER BY h.attempt_no DESC`,
+        )
+        .all(actor.namespaceId, actor.principalId, course.course_id, lectureId),
+    );
+
+    const attempts = [];
+    const submittedScores: Array<{ attemptNo: number; score: number | null; pending: number }> = [];
+    for (const row of attemptRows) {
+      if (row.submitted_at === null) {
+        attempts.push({
+          attemptId: publicAttemptId(row.run_id),
+          attemptNo: row.attempt_no,
+          status: 'draft' as const,
+          score: null,
+          startedAt: row.started_at,
+          submittedAt: null,
+        });
+        continue;
+      }
+      const projected = await this.handle.app.kernel.engine.getView(actor, row.run_id);
+      if (!projected.ok) throw new Error(projected.error.message);
+      const viewSummary = projected.value.summary;
+      const score = viewSummary && viewSummary.denominator > 0
+        ? Math.round((viewSummary.numerator / viewSummary.denominator) * 100)
+        : null;
+      const pending = viewSummary?.breakdown.pendingEval
+        ?? Object.values(projected.value.nodes ?? {}).filter((node) => node.hasPendingEval).length;
+      attempts.push({
+        attemptId: publicAttemptId(row.run_id),
+        attemptNo: row.attempt_no,
+        status: pending > 0 ? ('submitted' as const) : ('graded' as const),
+        score,
+        startedAt: row.started_at,
+        submittedAt: row.submitted_at,
+      });
+      submittedScores.push({ attemptNo: row.attempt_no, score, pending });
+    }
+
+    const chronologicalSubmitted = [...submittedScores].sort((a, b) => a.attemptNo - b.attemptNo);
+    const numericScores = chronologicalSubmitted.flatMap((entry) =>
+      entry.score === null ? [] : [entry.score],
+    );
+    const summary = attemptRows.length === 0
+      ? null
+      : {
+          count: attemptRows.length,
+          submittedCount: chronologicalSubmitted.length,
+          hasDraft: attemptRows.some((row) => row.submitted_at === null),
+          firstScore: chronologicalSubmitted[0]?.score ?? null,
+          latestScore: chronologicalSubmitted.at(-1)?.score ?? null,
+          bestScore: numericScores.length > 0 ? Math.max(...numericScores) : null,
+          pendingCount: chronologicalSubmitted.reduce((sum, entry) => sum + entry.pending, 0),
+        };
+
+    const fmTopic = typeof rawFm['topic'] === 'string' && rawFm['topic'].trim().length > 0
+      ? rawFm['topic'].trim()
+      : null;
+
+    return lessonLandingDataSchema.parse({
+      lectureId: lecture.id,
+      title: lecture.title,
+      topic: matchedUnit?.topic || fmTopic,
+      courseId: course.course_id,
+      courseName: course.title,
+      questionCount: matchedUnit?.question_count ?? 0,
+      typeDistribution,
+      attempts,
+      summary,
+    });
+  }
+
+  async openLesson(
+    actor: ActorContext,
+    lectureId: string,
+    requestedCourseId?: string | undefined,
+  ) {
+    const key = `${actor.namespaceId}:${actor.principalId}:${requestedCourseId ?? 'auto'}:${lectureId}`;
+    return this.exclusive(key, async () => {
+      const previousCourseId = requestedCourseId ?? this.availableCourseContexts(actor).find(({ items }) => items.some(item => item.lecture?.id === lectureId))?.course.course_id;
+      if (previousCourseId !== undefined) {
+        const previous = this.latestLessonAttempt(actor.namespaceId, actor.principalId, previousCourseId, lectureId);
+        if (previous) {
+          if (previous.submitted_at === null) this.lessonDraftContext(actor, previous, lectureId);
+          return this.courseAttemptData(actor, previous);
+        }
+      }
+      const context = this.lessonContext(actor, lectureId, requestedCourseId);
+      const latest = this.latestLessonAttempt(actor.namespaceId, actor.principalId, context.course.course_id, lectureId);
+      if (latest) return this.courseAttemptData(actor, latest);
+      return this.startCourseAttempt(actor, context, context.lecture);
+    });
+  }
+
+  async redoLesson(
+    actor: ActorContext,
+    lectureId: string,
+    requestedCourseId: string | undefined,
+    rawRunId: string,
+  ) {
+    const runId = runIdSchema.parse(rawRunId);
+    const key = `${actor.namespaceId}:${actor.principalId}:${requestedCourseId ?? 'auto'}:${lectureId}`;
+    return this.exclusive(key, async () => {
+      const attempt = this.attemptByRun(actor.namespaceId, runId);
+      if (!attempt || attempt.student_id !== actor.principalId) {
+        return fail('ATTEMPT_NOT_FOUND', '课程作答不存在。', 404);
+      }
+      const source = z.object({ course_id: z.string().uuid(), lecture_id: z.string().uuid() }).optional().parse(
+        this.getDb()
+          .prepare(
+            `SELECT course_id, lecture_id FROM host_course_attempt_sources
+             WHERE namespace_id = ? AND run_id = ?`,
+          )
+          .get(actor.namespaceId, runId),
+      );
+      if (!source || source.lecture_id !== lectureId || (requestedCourseId !== undefined && source.course_id !== requestedCourseId)) {
+        return fail('ATTEMPT_NOT_FOUND', '课程作答与当前讲练不匹配。', 404);
+      }
+      const context = this.lessonContext(actor, lectureId, source.course_id);
+      if (context.course.course_id !== attempt.course_id || context.unit.id !== attempt.unit_id) {
+        return fail('ATTEMPT_NOT_FOUND', '课程作答来源已失效。', 404);
+      }
+      const latest = this.latestLessonAttempt(actor.namespaceId, actor.principalId, source.course_id, lectureId);
+      if (latest && latest.run_id !== runId && latest.submitted_at === null) {
+        return this.courseAttemptData(actor, latest);
+      }
+      if (attempt.submitted_at === null) {
+        return fail('COURSE_NOT_SUBMITTED', '当前作答尚未交卷，不能开始下一次。', 409);
+      }
+      if (latest?.run_id !== runId) {
+        return fail('ALREADY_SUBMITTED', '该作答已不是最新一次，无法再次重开。', 409);
+      }
+      return this.startCourseAttempt(actor, context, context.lecture);
+    });
+  }
+
+  async openUnit(actor: ActorContext, courseId: string, unitId: string) {
+    const key = `${actor.namespaceId}:${actor.principalId}:${courseId}:${unitId}:unit`;
+    return this.exclusive(key, async () => {
+      const previous = this.latestUnitAttempt(actor.namespaceId, actor.principalId, courseId, unitId);
+      if (previous?.submitted_at) return this.courseAttemptData(actor, previous);
+      const context = this.unitContext(actor, courseId, unitId);
+      const latest = this.latestUnitAttempt(actor.namespaceId, actor.principalId, courseId, unitId);
+      if (latest) return this.courseAttemptData(actor, latest);
+      return this.startCourseAttempt(actor, context);
+    });
+  }
+
+  async redoUnit(actor: ActorContext, courseId: string, unitId: string, rawRunId: string) {
+    const runId = runIdSchema.parse(rawRunId);
+    const key = `${actor.namespaceId}:${actor.principalId}:${courseId}:${unitId}:unit`;
+    return this.exclusive(key, async () => {
+      const attempt = this.attemptByRun(actor.namespaceId, runId);
+      if (
+        !attempt ||
+        attempt.student_id !== actor.principalId ||
+        attempt.course_id !== courseId ||
+        attempt.unit_id !== unitId
+      ) {
+        return fail('ATTEMPT_NOT_FOUND', '课程作答与当前练习不匹配。', 404);
+      }
+      const lessonSource = this.getDb()
+        .prepare('SELECT 1 FROM host_course_attempt_sources WHERE namespace_id = ? AND run_id = ?')
+        .get(actor.namespaceId, runId);
+      if (lessonSource) return fail('ATTEMPT_NOT_FOUND', '课程作答与当前练习不匹配。', 404);
+      const context = this.unitContext(actor, courseId, unitId);
+      const latest = this.latestUnitAttempt(actor.namespaceId, actor.principalId, courseId, unitId);
+      if (latest && latest.run_id !== runId && latest.submitted_at === null) {
+        return this.courseAttemptData(actor, latest);
+      }
+      if (attempt.submitted_at === null) {
+        return fail('COURSE_NOT_SUBMITTED', '当前作答尚未交卷，不能开始下一次。', 409);
+      }
+      if (latest?.run_id !== runId) {
+        return fail('ALREADY_SUBMITTED', '该作答已不是最新一次，无法再次重开。', 409);
+      }
+      return this.startCourseAttempt(actor, context);
+    });
+  }
+
+  private async releaseCourseFeedback(actor: ActorContext, attempt: AttemptRow): Promise<void> {
+    const policy = this.policyActor(actor);
+    const bootstrap = await this.handle.app.kernel.engine.getAuthorizedRunBootstrap(policy, attempt.run_id);
+    if (!bootstrap.ok) throw new Error(bootstrap.error.message);
+    const view = bootstrap.value.view;
+    if (view.summary !== undefined) return;
+    const released = await this.handle.app.kernel.executeCommand(policy, {
+      kind: 'update_runtime_override',
+      operationId: operationIdSchema.parse(`course_release_${digest(`${attempt.run_id}:${view.policyRevision}`)}`),
+      runId: attempt.run_id,
+      expectedPolicyRevision: view.policyRevision,
+      patch: { reviewReleased: true },
+    });
+    if (!released.ok) throw new Error(released.error.message);
+  }
+
+  private async submitCourseAttempt(
+    actor: ActorContext,
+    attempt: AttemptRow,
+    context: CourseUnitContext,
+  ) {
+    if (context.course.course_id !== attempt.course_id || context.unit.id !== attempt.unit_id) {
+      return fail('ATTEMPT_NOT_FOUND', '课程作答来源已失效。', 404);
+    }
+    const projected = await this.handle.app.kernel.engine.getView(actor, attempt.run_id);
+    if (!projected.ok) throw new Error(projected.error.message);
+    if (!projected.value.runCompleted) {
+      return fail('COURSE_INCOMPLETE', '请先提交全部题目，再确认交卷。', 409);
+    }
+    await this.releaseCourseFeedback(actor, attempt);
+    const submittedAt = this.clock.nowIso();
+    this.getDb()
+      .prepare('UPDATE host_learning_attempts SET submitted_at = ? WHERE run_id = ? AND submitted_at IS NULL')
+      .run(submittedAt, attempt.run_id);
+    return this.courseAttemptData(actor, { ...attempt, submitted_at: submittedAt });
+  }
+
+  async submitLesson(
+    actor: ActorContext,
+    lectureId: string,
+    requestedCourseId: string | undefined,
+    rawRunId: string,
+  ) {
+    const runId = runIdSchema.parse(rawRunId);
+    return this.exclusive(`${actor.namespaceId}:${runId}:submit`, async () => {
+      const attempt = this.attemptByRun(actor.namespaceId, runId);
+      if (!attempt || attempt.student_id !== actor.principalId) {
+        return fail('ATTEMPT_NOT_FOUND', '课程作答不存在。', 404);
+      }
+      const source = z.object({ course_id: z.string().uuid(), unit_id: z.string(), lecture_id: z.string().uuid() }).optional().parse(
+        this.getDb()
+          .prepare(
+            `SELECT course_id, unit_id, lecture_id FROM host_course_attempt_sources
+             WHERE namespace_id = ? AND run_id = ?`,
+          )
+          .get(actor.namespaceId, runId),
+      );
+      if (!source || source.lecture_id !== lectureId || (requestedCourseId !== undefined && source.course_id !== requestedCourseId)) {
+        return fail('ATTEMPT_NOT_FOUND', '课程作答与当前讲练不匹配。', 404);
+      }
+      if (attempt.submitted_at !== null) {
+        await this.releaseCourseFeedback(actor, attempt);
+        return this.courseAttemptData(actor, attempt);
+      }
+      const context = this.lessonDraftContext(actor, attempt, lectureId);
+      return this.submitCourseAttempt(actor, attempt, context);
+    });
+  }
+
+  async submitUnit(actor: ActorContext, courseId: string, unitId: string, rawRunId: string) {
+    const runId = runIdSchema.parse(rawRunId);
+    return this.exclusive(`${actor.namespaceId}:${runId}:submit`, async () => {
+      const attempt = this.attemptByRun(actor.namespaceId, runId);
+      if (
+        !attempt ||
+        attempt.student_id !== actor.principalId ||
+        attempt.course_id !== courseId ||
+        attempt.unit_id !== unitId
+      ) {
+        return fail('ATTEMPT_NOT_FOUND', '课程作答与当前练习不匹配。', 404);
+      }
+      const lessonSource = this.getDb()
+        .prepare('SELECT 1 FROM host_course_attempt_sources WHERE namespace_id = ? AND run_id = ?')
+        .get(actor.namespaceId, runId);
+      if (lessonSource) return fail('ATTEMPT_NOT_FOUND', '课程作答与当前练习不匹配。', 404);
+      if (attempt.submitted_at !== null) {
+        await this.releaseCourseFeedback(actor, attempt);
+        return this.courseAttemptData(actor, attempt);
+      }
+      const context = this.unitContext(actor, courseId, unitId);
+      return this.submitCourseAttempt(actor, attempt, context);
+    });
+  }
+
+  private lessonDraftContext(actor: ActorContext, attempt: AttemptRow, lectureId: string): CourseUnitContext {
+    const source = z.object({ course_id: z.string(), unit_id: z.string(), lecture_id: z.string() }).optional().parse(this.getDb().prepare(
+      'SELECT course_id,unit_id,lecture_id FROM host_course_attempt_sources WHERE namespace_id=? AND run_id=?',
+    ).get(actor.namespaceId, attempt.run_id));
+    if (attempt.student_id !== actor.principalId || !source || source.course_id !== attempt.course_id || source.unit_id !== attempt.unit_id || source.lecture_id !== lectureId) {
+      return fail('UNAUTHORIZED', '课程作答来源不匹配。', 403);
+    }
+    const course = this.authorizedCourse(actor, attempt.course_id);
+    const lecture = this.visibleItems(actor.namespaceId, attempt.course_id).find(item => item.lecture?.id === lectureId)?.lecture;
+    if (!lecture) return fail('NOT_FOUND', '讲练不存在或尚未开放。', 404);
+    const parsed = lecture.kind === 'lesson' ? lintDocument(lecture.markdown).parsed : undefined;
+    const emptyLesson = parsed?.frontmatter?.kind === 'lesson' && parsed.units.length === 0 && !parsed.issues.some(issue => issue.level === 'error');
+    const current = lecture.kind === 'lesson' && !emptyLesson ? this.lessonContext(actor, lectureId, attempt.course_id) : undefined;
+    if (current?.unit.id === attempt.unit_id) return current;
+    const historicalUnit = this.unit(actor.namespaceId, attempt.unit_id);
+    if (!historicalUnit || !this.getDb().prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_content_lesson_supersessions'").get()) {
+      return fail('UNAUTHORIZED', '课程作答来源已失效。', 403);
+    }
+    // Only importer-recorded transitions of this exact lecture may retain an old
+    // draft. Membership, archival, current visibility and identity remain required.
+    // The context carries the old unit ID only; Kernel still supplies the frozen
+    // run's spec/content and never recompiles from the current library Markdown.
+    const transitions = z.array(z.object({ old_unit_id: z.string(), new_unit_id: z.string().nullable() })).parse(this.getDb().prepare(
+      'SELECT old_unit_id,new_unit_id FROM host_content_lesson_supersessions WHERE namespace_id=? AND lecture_id=?',
+    ).all(actor.namespaceId, lectureId));
+    const target = current?.unit.id ?? null;
+    const queue = [attempt.unit_id]; const visited = new Set<string>();
+    for (let i = 0; i < queue.length; i++) {
+      const from = queue[i]; if (from === undefined || visited.has(from)) continue;
+      visited.add(from);
+      for (const edge of transitions.filter(value => value.old_unit_id === from)) {
+        if (edge.new_unit_id === target) return { course, unit: historicalUnit };
+        if (edge.new_unit_id !== null && !visited.has(edge.new_unit_id)) queue.push(edge.new_unit_id);
+      }
+    }
+    return fail('UNAUTHORIZED', '课程作答来源已失效。', 403);
+  }
+
+  private validateDraftAttempt(actor: ActorContext, attempt: AttemptRow): void {
+    const source = z.object({ lecture_id: z.string().uuid() }).optional().parse(
+      this.getDb()
+        .prepare('SELECT lecture_id FROM host_course_attempt_sources WHERE namespace_id = ? AND run_id = ?')
+        .get(actor.namespaceId, attempt.run_id),
+    );
+    const current = source
+      ? this.lessonDraftContext(actor, attempt, source.lecture_id)
+      : this.unitContext(actor, attempt.course_id, attempt.unit_id);
+    if (current.unit.id !== attempt.unit_id) {
+      return fail('UNAUTHORIZED', '课程作答来源已失效。', 403);
+    }
+  }
+
+  async authorizeRun(actor: ActorContext, rawRunId: string, commandKind?: string | undefined): Promise<void> {
+    const parsed = runIdSchema.safeParse(rawRunId);
+    if (!parsed.success) return;
+    const attempt = this.attemptByRun(actor.namespaceId, parsed.data);
+    if (!attempt) return;
+    if (commandKind === 'update_runtime_override') {
+      return fail('UNAUTHORIZED', '课程反馈公布由宿主策略管理。', 403);
+    }
+    if (attempt.submitted_at !== null && commandKind !== undefined) {
+      return fail('ALREADY_SUBMITTED', '已交卷，不能继续修改。', 409);
+    }
+    if (actor.hostMeta?.['role'] === 'teacher') return;
+    if (attempt.student_id !== actor.principalId) {
+      return fail('UNAUTHORIZED', '无权访问该课程作答。', 403);
+    }
+    if (attempt.submitted_at !== null) {
+      await this.releaseCourseFeedback(actor, attempt);
+      return;
+    }
+    this.validateDraftAttempt(actor, attempt);
+  }
+
+  blocksDirectStart(
+    namespaceId: string,
+    body: { readonly spec: Readonly<Record<string, unknown>>; readonly hostAnchor?: Readonly<Record<string, unknown>> | undefined },
+  ): boolean {
+    const specId = body.spec['specId'];
+    return body.hostAnchor?.['containerType'] === 'course'
+      || typeof specId === 'string' && (
+        specId.startsWith('course_')
+        || this.handle.app.kernel.engine.exportPersistenceSnapshot().compiledSpecs.some(
+          (spec) => spec.namespaceId === namespaceId && spec.specId === specId && spec.specId.startsWith('course_'),
+        )
+      );
+  }
+
+  private enabledCapabilities(namespaceId: string): readonly ('steps' | 'ink')[] {
+    const schema = z.object({ enabledCapabilities: z.array(z.enum(['steps', 'ink'])) });
+    const raw = this.pref<Record<string, unknown>>(namespaceId, '__ns__', 'capability_profile', z.record(z.string(), z.unknown()), {});
+    const parsed = schema.safeParse(raw);
+    return parsed.success ? parsed.data.enabledCapabilities : ['steps', 'ink'];
+  }
+}

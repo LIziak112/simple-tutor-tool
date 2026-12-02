@@ -1,0 +1,9 @@
+# Require human owner approval for all locked contracts, specs, tests, baselines, and gate scripts.
+/packages/kernel-core/src/contracts.ts @kernel-owner
+/packages/kernel-core/tests/ @kernel-owner
+/specs/ @kernel-owner
+/tests/ @kernel-owner
+/baselines/ @kernel-owner
+/scripts/check-purity.mjs @kernel-owner
+/scripts/check-locked-manifest.mjs @kernel-owner
+/LOCKED_MANIFEST.sha256 @kernel-owner
