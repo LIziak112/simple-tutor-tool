@@ -24,7 +24,6 @@ import {
   type ArtifactRef,
   type PublicContentItem,
   type Clock,
-  type KernelCommand,
   type KernelErrorCode,
   type NamespaceId,
   type RunId,
@@ -114,11 +113,9 @@ function deriveScopedAnnotationArtifactId(namespaceId: string, runId: string, no
   return `ann_${digest}` as ArtifactId;
 }
 
-function isValidArtifactId(raw: string): raw is ArtifactId {
+function isValidArtifactId(raw: string): boolean {
   return /^[a-zA-Z0-9._-]{1,64}$/.test(raw) && !raw.includes('..');
 }
-
-
 
 const publishDocumentBodySchema = z.object({
   documentKind: z.string().trim().min(1).max(128),
@@ -173,10 +170,8 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     clock,
     sessionStore: sessionStoreProxy,
   });
-  // Dynamic getter guarantees rollback or hot-restore NEVER leaves a closed DB handle (H-1)
   sessionStore = new SqliteSessionStore(() => handle.app.kernel.store.db);
 
-  // Per-namespace isolated WrongBook projectors (C-2)
   const wrongBookByNamespace = new Map<NamespaceId, OutboxWrongBookProjector>();
   let maintenanceBusy = false;
   const isMaintenanceBusy = () => maintenanceBusy || multiKernel.recoveryCoordinator.isWritesPaused();
@@ -284,7 +279,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     c.json({ ok: true, version: '3.0.0-kernel-v2.7', openGeneration: handle.openGeneration })
   );
 
-  // H-3 FIX: Shared maintenance guard covering ALL /api/* routes (kernel + outer) except health & admin
   app.use('*', async (c, next) => {
     const pathname = new URL(c.req.url).pathname;
     if ((!pathname.startsWith('/api/') && !pathname.startsWith('/mcp')) || pathname === '/api/health' || pathname === '/api/admin/backup' || pathname === '/api/admin/restore' || pathname.startsWith('/api/teacher/backup/')) {
@@ -327,8 +321,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     const b = body.data;
     const driverKey = String(b['driverKey'] ?? '');
 
-    // C-1 FIX: Never trust caller-supplied existingArtifactId!
-    // For ownclass.annotation, require authorized (runId, nodeId) and derive server-side scoped ID.
     let serverDerivedId: string | undefined;
     if (driverKey.startsWith('ownclass.annotation@')) {
       const rawRunId = typeof b['runId'] === 'string' ? b['runId'] : '';
@@ -363,7 +355,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } }, body.status);
     const b = body.data;
-    // No HTTP session role has spec:author_ad_hoc; authored content must use the publish boundary.
     if (isPlainObject(b) && isPlainObject(b['spec']) && b['spec']['kind'] === 'ad_hoc') {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: '临时试卷编写不对门户会话开放。', retryable: false } }, 403);
     }
@@ -415,6 +406,13 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       cmd.kind === 'submit_delivery'
         ? await handle.app.submitAndAutoGrade(auth.actor, cmd)
         : await handle.app.kernel.executeCommand(auth.actor, cmd);
+    if (out.ok && cmd.kind === 'submit_delivery') {
+      await multiKernel.sealScratchpadsForSubmission(auth.actor, urlRunId, {
+        nodeIds: [cmd.nodeId],
+        preserveExisting: false,
+        sealSource: 'submit_delivery',
+      });
+    }
     return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
   });
 
@@ -440,14 +438,12 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid runId format.', retryable: false } }, 400);
     }
     await authorizeLearningRun(auth.actor, rawRunId);
-    // Kernel v2.8 M-2 FIX: O(1) targeted authorized bootstrap (zero exportPersistenceSnapshot calls!)
     const bootRes = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, rawRunId);
     if (!bootRes.ok) {
       return c.json(bootRes, statusForKernelError(bootRes.error.code));
     }
     const { spec, publicItems: rawPublicItems, view } = bootRes.value;
 
-    // Return minimal public Spec DTO (no evaluatorDriverId, activationCondition, customPlugin.params, or ownerPrincipalId)
     const publicSpec = {
       specId: spec.specId,
       version: spec.version,
@@ -521,13 +517,11 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: `ArtifactDriver "${driverId}" not registered.`, retryable: false } }, 404);
     }
 
-    // H-1 & H-2 FIX: For ownclass.annotation, derive exact server-side SHA-256 artifactId from (namespaceId, runId, nodeId)
     if (driverId === 'ownclass.annotation') {
       if (!rawNodeId || !KERNEL_ID_PATTERN.test(rawNodeId) || !viewRes.value.nodes?.[rawNodeId as keyof typeof viewRes.value.nodes]) {
         return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Annotation read requires valid nodeId belonging to run.', retryable: false } }, 400);
       }
       const derivedId = deriveScopedAnnotationArtifactId(auth.actor.namespaceId, rawRunId, rawNodeId);
-      // If caller passed a specific artifactId (other than 'by-node'), it MUST match the derived ID!
       if (rawArtifactId !== 'by-node' && rawArtifactId !== derivedId) {
         return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Artifact does not belong to authorized run/node.', retryable: false } }, 403);
       }
@@ -549,7 +543,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       return c.json(rendered, rendered.ok ? 200 : statusForKernelError(rendered.error.code));
     }
 
-    // Non-annotation artifacts (e.g. ownclass.ink): MUST exist in a delivery of the authorized run!
     if (!isValidArtifactId(rawArtifactId) || isLatestReq) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid artifactId or revision.', retryable: false } }, 400);
     }
@@ -603,7 +596,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     if (!auth.ok || auth.actor.hostMeta?.['role'] !== 'teacher') {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Teacher session required.', retryable: false } }, 401);
     }
-    // C-2 FIX: Strict per-namespace projector isolation
     let projector = wrongBookByNamespace.get(auth.actor.namespaceId);
     if (!projector) {
       projector = new OutboxWrongBookProjector();
@@ -699,6 +691,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         isSystemAdmin,
         resolvePortalAndActor,
         readJsonBounded,
+        authorizeLearningRead: (actor, rid) => authorizeLearningRead(actor, rid),
         onAuthorityErasure: () => wrongBookByNamespace.clear(),
         onBeforeAuthorityErasure: record => { blobErasure.eraseLive(record); },
         onKernelStoreReopened: reinitializeHostAfterRestore,
@@ -726,8 +719,16 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     multiKernel.authorityStore.recordRunOriginErasureSeq({ ...run, nowMs: Date.parse(clock.nowIso()) });
   });
   mountAssignmentRoutes({
-    app, service: assignments, readJsonBounded,
+    app,
+    service: assignments,
+    readJsonBounded,
     resolveActor: (c, portal) => resolveActorFromCookies({ cookieHeader: c.req.header('cookie'), portal, sessions: sessionStoreProxy, nowIso: clock.nowIso() }),
+    onAttemptSubmitted: async (submittedActor, rid) => {
+      await multiKernel.sealScratchpadsForSubmission(submittedActor, rid, {
+        preserveExisting: true,
+        sealSource: 'attempt_submit',
+      });
+    },
   });
 
   mountOuterBusinessRoutes({

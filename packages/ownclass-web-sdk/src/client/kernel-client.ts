@@ -1,10 +1,3 @@
-/**
- * Stage 3C: Thin Kernel-Native Frontend SDK (`OwnClassKernelClient`)
- *
- * Hardened (M-3, H-1, M-1):
- * - Runtime `isResultEnvelope()` boundary guard — never blindly casts untrusted JSON `as Result<T>`
- * - Supports `PublicRunSpec` minimal bootstrap DTO, `revision: number | 'latest'`, and scoped annotation params
- */
 import type {
   ArtifactRef,
   ItemId,
@@ -61,6 +54,64 @@ export interface ResolvedCognitiveMemory {
   readonly memoryId: string;
   readonly content: string;
   readonly userEdited: boolean;
+}
+
+export interface ServerSlotDraftItem {
+  readonly nodeId: NodeId;
+  readonly frozenItemKey?: string;
+  readonly slotId: SlotId;
+  readonly revision: number;
+  readonly payloadSchemaVersion?: number;
+  readonly draft: string;
+  readonly updatedAtMs: number;
+}
+
+export type SaveSlotDraftOutcome =
+  | {
+      readonly status: 'saved';
+      readonly newRevision: number;
+      readonly replayed: boolean;
+      readonly updatedAtMs?: number;
+    }
+  | { readonly status: 'idempotency_conflict' }
+  | {
+      readonly status: 'revision_conflict';
+      readonly latestRevision: number;
+      readonly latestDraft: string;
+      readonly latestUpdatedAtMs?: number;
+    };
+
+export type SaveNodeAnnotationOutcome =
+  | { readonly status: 'saved'; readonly newRevision: number; readonly replayed: boolean }
+  | { readonly status: 'idempotency_conflict' }
+  | {
+      readonly status: 'revision_conflict';
+      readonly latestRevision: number;
+      readonly latestDraft?: unknown;
+      readonly latestUpdatedAtMs?: number;
+    };
+
+export interface ScratchpadSealView {
+  readonly status: 'sealed' | 'none' | 'missing' | 'unverified';
+  readonly boundVersion: number | null;
+  readonly sealedStrokes: readonly unknown[];
+  readonly sealedAtMs: number;
+}
+
+export interface RunScratchpadNodeItem {
+  readonly nodeId: NodeId;
+  readonly latestVersion?: number;
+  readonly latestStrokes?: readonly unknown[];
+  readonly updatedAtMs?: number;
+  readonly seal: ScratchpadSealView | null;
+}
+
+export interface SaveScratchpadOutcome {
+  readonly status: 'saved';
+  readonly version: number;
+  readonly strokeCount: number;
+  readonly replayed: boolean;
+  readonly updatedAtMs: number;
 }
 
 export interface KernelClientOptions {
@@ -122,6 +173,27 @@ function isResultEnvelope<T, ErrorCode extends string>(
       isErrorCode(code) &&
       typeof Reflect.get(rawError, 'message') === 'string' &&
       typeof Reflect.get(rawError, 'retryable') === 'boolean'
+    );
+  }
+  return false;
+}
+
+function isSaveSlotDraftOutcome(raw: unknown): raw is SaveSlotDraftOutcome {
+  if (typeof raw !== 'object' || raw === null) return false;
+  const status = Reflect.get(raw, 'status');
+  if (status === 'saved') {
+    return (
+      typeof Reflect.get(raw, 'newRevision') === 'number' &&
+      typeof Reflect.get(raw, 'replayed') === 'boolean'
+    );
+  }
+  if (status === 'idempotency_conflict') {
+    return true;
+  }
+  if (status === 'revision_conflict') {
+    return (
+      typeof Reflect.get(raw, 'latestRevision') === 'number' &&
+      typeof Reflect.get(raw, 'latestDraft') === 'string'
     );
   }
   return false;
@@ -288,11 +360,87 @@ export class OwnClassKernelClient {
     return this.request('POST', '/api/kernel/telemetry', { events }, signal);
   }
 
+  listRunSlotDrafts(
+    runId: RunId,
+    signal?: AbortSignal
+  ): Promise<Result<{ readonly drafts: readonly ServerSlotDraftItem[] }>> {
+    return this.request('GET', `/api/v3/drafts/${encodeURIComponent(runId)}`, undefined, signal);
+  }
+
+  async saveSlotDraft(
+    input: {
+      readonly runId: RunId;
+      readonly nodeId: NodeId;
+      readonly slotId: SlotId;
+      readonly expectedRevision: number;
+      readonly mutationId: string;
+      readonly payloadSchemaVersion?: number;
+      readonly draft: string;
+    },
+    signal?: AbortSignal
+  ): Promise<Result<SaveSlotDraftOutcome>> {
+    try {
+      const res = await this.fetchImpl(
+        `${this.baseUrl}/api/v3/drafts/${encodeURIComponent(input.runId)}/${encodeURIComponent(input.nodeId)}/${encodeURIComponent(input.slotId)}`,
+        {
+          method: 'POST',
+          credentials: this.credentials,
+          headers: { 'content-type': 'application/json', ...this.headers },
+          body: JSON.stringify({
+            expectedRevision: input.expectedRevision,
+            mutationId: input.mutationId,
+            payloadSchemaVersion: input.payloadSchemaVersion ?? 1,
+            draft: input.draft,
+          }),
+          ...(signal !== undefined ? { signal } : {}),
+        }
+      );
+      const ct = res.headers.get('content-type') ?? '';
+      if (!ct.includes('application/json')) {
+        return {
+          ok: false,
+          error: {
+            code: res.status === 401 || res.status === 403 ? 'UNAUTHORIZED' : 'CAPABILITY_UNAVAILABLE',
+            message: `HTTP ${res.status}`,
+            retryable: res.status >= 500,
+          },
+        };
+      }
+      const parsed: unknown = await res.json();
+      if (typeof parsed === 'object' && parsed !== null) {
+        const rawVal = Reflect.get(parsed, 'value');
+        if (isSaveSlotDraftOutcome(rawVal)) {
+          return { ok: true, value: rawVal };
+        }
+        if (isResultEnvelope<SaveSlotDraftOutcome, KernelErrorCode>(parsed, isKernelErrorCode)) {
+          return parsed;
+        }
+      }
+      return {
+        ok: false,
+        error: {
+          code: res.status === 401 || res.status === 403 ? 'UNAUTHORIZED' : 'CAPABILITY_UNAVAILABLE',
+          message: `HTTP ${res.status}`,
+          retryable: res.status >= 500,
+        },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          code: 'CAPABILITY_UNAVAILABLE',
+          message: err instanceof Error ? err.message : 'Network error',
+          retryable: true,
+        },
+      };
+    }
+  }
+
   getNodeAnnotation(
     runId: RunId,
     nodeId: string,
     signal?: AbortSignal
-  ): Promise<Result<{ readonly revision: number; readonly draft: unknown }>> {
+  ): Promise<Result<{ readonly revision: number; readonly draft: unknown; readonly updatedAtMs?: number }>> {
     return this.request(
       'GET',
       `/api/v3/annotations/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}`,
@@ -311,13 +459,7 @@ export class OwnClassKernelClient {
       readonly draft: unknown;
     },
     signal?: AbortSignal
-  ): Promise<
-    Result<
-      | { readonly status: 'saved'; readonly newRevision: number; readonly replayed: boolean }
-      | { readonly status: 'idempotency_conflict' }
-      | { readonly status: 'revision_conflict'; readonly latestRevision: number }
-    >
-  > {
+  ): Promise<Result<SaveNodeAnnotationOutcome>> {
     try {
       const res = await this.fetchImpl(
         `${this.baseUrl}/api/v3/annotations/${encodeURIComponent(input.runId)}/${encodeURIComponent(input.nodeId)}`,
@@ -343,13 +485,32 @@ export class OwnClassKernelClient {
       }
       const parsed = (await res.json()) as {
         ok?: boolean;
-        value?:
-          | { readonly status: 'saved'; readonly newRevision: number; readonly replayed: boolean }
-          | { readonly status: 'idempotency_conflict' }
-          | { readonly status: 'revision_conflict'; readonly latestRevision: number };
+        value?: SaveNodeAnnotationOutcome;
         error?: { code: string; message: string; retryable: boolean };
       };
-      if (parsed && parsed.value && (parsed.value.status === 'saved' || parsed.value.status === 'revision_conflict' || parsed.value.status === 'idempotency_conflict')) {
+      if (
+        parsed &&
+        parsed.value &&
+        (parsed.value.status === 'saved' ||
+          parsed.value.status === 'revision_conflict' ||
+          parsed.value.status === 'idempotency_conflict')
+      ) {
+        if (parsed.value.status === 'revision_conflict' && parsed.value.latestDraft === undefined) {
+          const latest = await this.getNodeAnnotation(input.runId, input.nodeId, signal);
+          if (latest.ok) {
+            return {
+              ok: true,
+              value: {
+                ...parsed.value,
+                latestRevision: latest.value.revision,
+                latestDraft: latest.value.draft,
+                ...(latest.value.updatedAtMs !== undefined
+                  ? { latestUpdatedAtMs: latest.value.updatedAtMs }
+                  : {}),
+              },
+            };
+          }
+        }
         return { ok: true, value: parsed.value };
       }
       if (parsed?.error) {
@@ -369,6 +530,54 @@ export class OwnClassKernelClient {
         },
       };
     }
+  }
+
+  getRunScratchpads(
+    runId: RunId,
+    signal?: AbortSignal
+  ): Promise<Result<{ readonly items: readonly RunScratchpadNodeItem[] }>> {
+    return this.request('GET', `/api/v3/scratchpads/${encodeURIComponent(runId)}`, undefined, signal);
+  }
+
+  saveNodeScratchpad(
+    input: {
+      readonly runId: RunId;
+      readonly nodeId: string;
+      readonly mutationId: string;
+      readonly strokes: readonly unknown[];
+    },
+    signal?: AbortSignal
+  ): Promise<Result<SaveScratchpadOutcome>> {
+    return this.request(
+      'POST',
+      `/api/v3/scratchpads/${encodeURIComponent(input.runId)}/${encodeURIComponent(input.nodeId)}`,
+      {
+        mutationId: input.mutationId,
+        strokes: input.strokes,
+      },
+      signal
+    );
+  }
+
+  sealRunScratchpads(
+    input: {
+      readonly runId: RunId;
+      readonly nodeIds?: readonly string[];
+      readonly unverifiedNodeIds?: readonly string[];
+      readonly preserveExisting?: boolean;
+    },
+    signal?: AbortSignal
+  ): Promise<Result<{ readonly sealedCount: number }>> {
+    return this.request(
+      'POST',
+      `/api/v3/scratchpads/${encodeURIComponent(input.runId)}/seal`,
+      {
+        ...(input.nodeIds ? { nodeIds: input.nodeIds } : {}),
+        ...(input.unverifiedNodeIds ? { unverifiedNodeIds: input.unverifiedNodeIds } : {}),
+        ...(input.preserveExisting !== undefined ? { preserveExisting: input.preserveExisting } : {}),
+      },
+      signal
+    );
   }
 
   syncCognitive(signal?: AbortSignal): Promise<Result<{ readonly syncedCount: number; readonly cursor: string }>> {
