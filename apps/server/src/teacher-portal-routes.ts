@@ -28,6 +28,9 @@ import {
   courseOrderSchema,
   inkProfileUpdateSchema,
   inkProfileWriteSchema,
+  questionReviewQuerySchema,
+  teacherAttemptListQuerySchema,
+  exportCsvQuerySchema,
   sharedMemoSchema,
   teacherPracticeFeedbackSettingsSchema,
 } from '@tutor/contract';
@@ -1240,7 +1243,11 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       .parse(db.prepare('SELECT student_id FROM host_students WHERE namespace_id = ?').all(auth.namespaceId))
       .find(s => s.student_id === requestedStudentId || publicStudentId(s.student_id) === requestedStudentId);
     if (!stu) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
-    return c.json({ ok: true, data: await buildQuestionReview(handle, db, auth.actor, stu.student_id) });
+    const query = questionReviewQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '逐题筛选参数无效。' }, 400);
+    const data = await buildQuestionReview(handle, db, auth.actor, stu.student_id, query.data);
+    if (data === null) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '请从第一页重新查询。' }, 400);
+    return c.json({ ok: true, data });
   });
 
 
@@ -1248,15 +1255,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.get('/api/teacher/attempts', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const data = await buildTeacherAttemptCards(handle, getDb(), auth.actor, {
-      studentId: c.req.query('studentId'),
-      courseId: c.req.query('courseId'),
-      assignmentId: c.req.query('assignmentId'),
-      sourceType: c.req.query('sourceType'),
-      status: c.req.query('status'),
-      from: c.req.query('from'),
-      to: c.req.query('to'),
-    });
+    const query = teacherAttemptListQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '逐卷筛选参数无效。' }, 400);
+    const data = await buildTeacherAttemptCards(handle, getDb(), auth.actor, query.data);
     return c.json({ ok: true, data });
   });
 
@@ -1278,14 +1279,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.get('/api/teacher/export/csv', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const data = await buildTeacherAttemptCards(handle, getDb(), auth.actor, {
-      studentId: c.req.query('studentId'),
-      courseId: c.req.query('courseId'),
-      assignmentId: c.req.query('assignmentId'),
-      sourceType: c.req.query('sourceType'),
-      from: c.req.query('from'),
-      to: c.req.query('to'),
-    });
+    const query = exportCsvQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '导出筛选参数无效。' }, 400);
+    const data = await buildTeacherAttemptCards(handle, getDb(), auth.actor, query.data);
     const lines = [
       'attemptId,studentId,studentName,unitId,status,scoreAuto,scoreFinal,pendingCount,startedAt,submittedAt',
       ...data.attempts.map((a) =>

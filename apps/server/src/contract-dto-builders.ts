@@ -18,6 +18,10 @@ import {
   dispatchBehavior,
   emptyPublicStructure,
   teacherAttemptListDataSchema,
+  questionReviewDataSchema,
+  effectiveVerdictOf,
+  type QuestionReviewQuery,
+  type TeacherAttemptListQuery,
   teacherAttemptDetailDataSchema,
   pendingMarkListDataSchema,
   analyticsOverviewDataSchema,
@@ -748,37 +752,84 @@ export async function buildAnalyticsQuestions(
   return data;
 }
 
-export async function buildQuestionReview(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, studentId: string) {
-  const proj = await projectNamespaceRuns(handle, db, actor);
-  const questions = proj.wrongQuestions.filter(w => studentMatches(w.attempt, studentId)).map(w => ({
-    questionId: w.nodeId, attemptId: runIdToUuid(w.runId), ...questionMeta(w.question), finalCorrect: false,
-    studentFlag: w.question.learning.studentFlag, hasCorrection: false, hasAiHelp: false, redoCount: 0, lastAt: w.recordedAt,
-  }));
-  return { total: questions.length, nextCursor: null, questions };
+function inTimeRange(timestamp: string, from: string | undefined, to: string | undefined) {
+  const time = Date.parse(timestamp);
+  return (from === undefined || time >= Date.parse(from)) && (to === undefined || time <= Date.parse(to));
 }
 
-export interface AttemptListFilters {
-  readonly studentId?: string | undefined;
-  readonly courseId?: string | undefined;
-  readonly assignmentId?: string | undefined;
-  readonly sourceType?: string | undefined;
-  readonly status?: string | undefined;
-  readonly from?: string | undefined;
-  readonly to?: string | undefined;
-  readonly sort?: string | undefined;
+const reviewCursorSchema = z.tuple([z.string(), z.string(), z.string()]);
+
+export async function buildQuestionReview(
+  handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, studentId: string, query: QuestionReviewQuery,
+) {
+  const { kind, courseId, from, to, limit, cursor } = query;
+  const scope = crypto.createHash('sha256').update(JSON.stringify([actor.namespaceId, studentId, kind, courseId, from, to])).digest('hex');
+  let after: { lastAt: string; key: string } | undefined;
+  if (cursor !== undefined) {
+    try {
+      if (!/^[A-Za-z0-9_-]{1,1024}$/.test(cursor)) return null;
+      const [cursorScope, lastAt, key] = reviewCursorSchema.parse(JSON.parse(Buffer.from(cursor, 'base64url').toString()));
+      if (cursorScope !== scope || !z.iso.datetime().safeParse(lastAt).success) return null;
+      after = { lastAt, key };
+    } catch { return null; }
+  }
+  const { attempts } = await projectNamespaceRuns(handle, db, actor, studentId);
+  const bySource = new Map<string, { key: string; row: z.infer<typeof questionReviewDataSchema>['questions'][number] }>();
+  for (const attempt of attempts) {
+    if (courseId !== undefined && attempt.hostOrigin?.courseId !== courseId) continue;
+    const lastAt = attempt.submittedAt ?? attempt.createdAt;
+    for (const q of attempt.questions) {
+      if (!q.question || !q.delivery || !inTimeRange(q.delivery.recordedAt, from, to)) continue;
+      const { teacherMark, autoCorrect, selfReview } = q.review;
+      const finalCorrect = teacherMark === null ? autoCorrect : teacherMark === 'correct';
+      const effectiveVerdict = effectiveVerdictOf(autoCorrect, teacherMark, selfReview);
+      const answered = q.delivery.entries.some(e => e.payload.kind !== 'explicit_blank');
+      const hasCorrection = false;
+      const studentFlag = q.learning.studentFlag;
+      if (kind === 'wrong' && (!(answered || teacherMark !== null || selfReview !== null) || (effectiveVerdict?.value ?? (q.outcome === undefined ? null : q.outcome === 'correct')) !== false)) continue;
+      if (kind === 'unsure' && studentFlag !== 'unsure') continue;
+      if (kind === 'corrected' && !hasCorrection) continue;
+      const prior = bySource.get(q.questionKey);
+      if (prior) {
+        prior.row.redoCount += 1;
+        continue;
+      }
+      const { type, difficulty, knowledge, stemMd } = q.question;
+      bySource.set(q.questionKey, { key: q.questionKey, row: {
+        questionId: q.nodeId, attemptId: runIdToUuid(attempt.runId), type, difficulty, knowledge,
+        stemMd: [...stemMd].slice(0, 120).join(''), finalCorrect, effectiveVerdict,
+        studentFlag, hasCorrection, hasAiHelp: false, redoCount: 0, lastAt,
+      } });
+    }
+  }
+  const order = (a: { lastAt: string; key: string }, b: { lastAt: string; key: string }) =>
+    Date.parse(b.lastAt) - Date.parse(a.lastAt) || a.key.localeCompare(b.key);
+  const rows = [...bySource.values()].map(({ key, row }) => ({ key, lastAt: row.lastAt, row })).sort(order);
+  const remaining = after ? rows.filter(row => order(row, after) > 0) : rows;
+  const page = remaining.slice(0, limit);
+  const last = page.at(-1);
+  const nextCursor = last && remaining.length > limit
+    ? Buffer.from(JSON.stringify([scope, last.lastAt, last.key])).toString('base64url') : null;
+  return questionReviewDataSchema.parse({ total: rows.length, nextCursor, questions: page.map(({ row }) => row) });
 }
+
+type AttemptListFilters = Partial<TeacherAttemptListQuery>;
 
 export async function buildTeacherAttemptCards(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, filters: AttemptListFilters) {
   const proj = await projectNamespaceRuns(handle, db, actor);
-  const rows = proj.attempts.filter(a => studentMatches(a, filters.studentId)
+  const matches = proj.attempts.filter(a => studentMatches(a, filters.studentId)
     && (!filters.status || a.status === filters.status) && (!filters.sourceType || a.source.sourceType === filters.sourceType)
-    && (!filters.courseId || a.source.courseId === filters.courseId) && (!filters.assignmentId || a.source.assignmentId === filters.assignmentId)
-    && (!filters.from || (a.submittedAt ?? a.createdAt) >= filters.from) && (!filters.to || (a.submittedAt ?? a.createdAt) <= filters.to))
-    .map(a => ({ ...a.source, attemptId: runIdToUuid(a.runId), id: a.runId, runId: a.runId, studentId: publicStudentId(a.studentId), studentName: a.studentName,
-      unitCount: a.unitCount, questionCount: a.totalQuestions, status: a.status, scoreAuto: a.scoreAuto, scoreFinal: a.status === 'graded' ? a.score : null,
-      correctCount: a.correctCount, wrongCount: a.wrongCount, pendingCount: a.pendingCount, submittedCount: a.answeredCount,
-      startedAt: a.createdAt, submittedAt: a.submittedAt, activeSec: a.activeSec, time: a.time, resultCounts: resultCounts(a) }));
-  const data = { attempts: rows, total: rows.length };
+    && (!filters.courseId || a.hostOrigin?.courseId === filters.courseId) && (!filters.assignmentId || a.source.assignmentId === filters.assignmentId)
+    && (!filters.unitId || (a.source.sourceType === 'course' && a.source.unitId === filters.unitId))
+    && inTimeRange(a.submittedAt ?? a.createdAt, filters.from, filters.to)
+    && inTimeRange(a.createdAt, filters.startedFrom, filters.startedTo));
+  const offset = filters.offset ?? 0;
+  const page = filters.limit === undefined ? matches.slice(offset) : matches.slice(offset, offset + filters.limit);
+  const rows = page.map(a => ({ ...a.source, attemptId: runIdToUuid(a.runId), id: a.runId, runId: a.runId, studentId: publicStudentId(a.studentId), studentName: a.studentName,
+    unitCount: a.unitCount, questionCount: a.totalQuestions, status: a.status, scoreAuto: a.scoreAuto, scoreFinal: a.status === 'graded' ? a.score : null,
+    correctCount: a.correctCount, wrongCount: a.wrongCount, pendingCount: a.pendingCount, submittedCount: a.answeredCount,
+    startedAt: a.createdAt, submittedAt: a.submittedAt, activeSec: a.activeSec, time: a.time, resultCounts: resultCounts(a) }));
+  const data = { attempts: rows, total: matches.length };
   teacherAttemptListDataSchema.parse(data);
   return data;
 }
