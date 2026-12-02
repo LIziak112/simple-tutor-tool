@@ -495,6 +495,22 @@ export class OwnClassKernelClient {
           parsed.value.status === 'revision_conflict' ||
           parsed.value.status === 'idempotency_conflict')
       ) {
+        if (parsed.value.status === 'revision_conflict' && parsed.value.latestDraft === undefined) {
+          const latest = await this.getNodeAnnotation(input.runId, input.nodeId, signal);
+          if (latest.ok) {
+            return {
+              ok: true,
+              value: {
+                ...parsed.value,
+                latestRevision: latest.value.revision,
+                latestDraft: latest.value.draft,
+                ...(latest.value.updatedAtMs !== undefined
+                  ? { latestUpdatedAtMs: latest.value.updatedAtMs }
+                  : {}),
+              },
+            };
+          }
+        }
         return { ok: true, value: parsed.value };
       }
       if (parsed?.error) {

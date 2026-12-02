@@ -542,20 +542,6 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       nowMs: nowMs(),
     });
     const status: ContentfulStatusCode = res.status === 'saved' ? 200 : 409;
-    if (res.status === 'revision_conflict') {
-      const latestRec = annotationStore.getAnnotation(scopeKey);
-      return c.json(
-        {
-          ok: false,
-          value: {
-            ...res,
-            latestDraft: latestRec?.draft ?? null,
-            latestUpdatedAtMs: latestRec?.updatedAtMs ?? 0,
-          },
-        },
-        status
-      );
-    }
     return c.json({ ok: res.status === 'saved', value: res }, status);
   });
 
@@ -790,20 +776,6 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       nowMs: nowMs(),
     });
     const status: ContentfulStatusCode = res.status === 'saved' ? 200 : 409;
-    if (res.status === 'revision_conflict') {
-      const latestRec = annotationStore.getAnnotation(scopeKey);
-      return c.json(
-        {
-          ok: false,
-          value: {
-            ...res,
-            latestDraft: latestRec?.draft ?? null,
-            latestUpdatedAtMs: latestRec?.updatedAtMs ?? 0,
-          },
-        },
-        status
-      );
-    }
     return c.json({ ok: res.status === 'saved', value: res }, status);
   });
 
