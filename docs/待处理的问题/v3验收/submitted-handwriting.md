@@ -20,6 +20,20 @@
 - [ ] 只有文字的题仍没有手写；同题另一作答或另一学生的手写不串入，后写草稿不覆盖已交版本。
 - [ ] 重启后仍可按题读取；源矢量或图片缺失时明确标为待核对，不伪造空白手写图。
 
+## 架构验收（与功能标准同时满足）
+
+**适用范围：** 迁入数据和 v3 原生数据共用读侧；两个入口分别验收。
+
+- [ ] **责任与接口：** 手写资产经正式 artifact driver 冻结；授权读侧从该次交付的 ArtifactRef 取证据，宿主教师/学生 DTO 投影，UI 只读展示。迁入同样要建立可核实的版本绑定。
+- [ ] **拒绝的补丁：** 不得从草稿、最新图片或公开文件路径补一张看似相同的图；不要把答题文字当成手写，或让页面直读存储。
+- [ ] **验收证据：** 对同题两次作答、纯文字题和已有新草稿分别读回；验证所读来源就是目标交付的冻结引用、点列与图片，且访问范围正确。
+
+修复 PR 须指出事实由谁写、经哪个接口读、在哪一层验证。优先复用现有接口；保持单向依赖，不跨层直写或复制另一套实现。若改变外部契约，先更新对应共享 schema，在 HTTP 或存储边界校验。 宿主专属映射留在 OwnClass；若缺跨宿主通用保证，用宿主无关失败用例在 learning-kernel 解决，宿主锁定验证过的不可变产物，不在本仓复制内核。
+
+实现提交须附 `npm run build && npm run gate:all` 的实际结果（锁、纯度、依赖方向和类型），以及本项正反例。触及 32 个锁定文件须事先获人工 CCR；本验收单不是批准。功能表现正确但越层，或仅门禁绿而行为未证实，均不通过。
+
+架构依据：[`AGENTS.md:5`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/AGENTS.md#L5)、[`packages/ownclass-plugins/src/drivers/ink-artifact-driver.ts:1`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/packages/ownclass-plugins/src/drivers/ink-artifact-driver.ts#L1)、[`packages/workspace-shell/src/core/frozen-replay-model.ts:8`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/packages/workspace-shell/src/core/frozen-replay-model.ts#L8)、[`apps/server/src/contract-dto-builders.ts:551`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/apps/server/src/contract-dto-builders.ts#L551)。
+
 ## 证据边界与代码定位
 
 本项基于合成旧库与隔离目标库；没有检查真实师生数据，没有完成生产迁移或回填验收。 此文档定义如何验收，不代表以下问题已经修复。
