@@ -26,7 +26,7 @@ import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { lintDocument } from '@tutor/md-dsl';
 import { ATTEMPT_TIME_UP_GRACE_SEC, courseOrderSchema, questionPublicSchema, selfReviewRecordSchema, studentAnswerSchema } from '@tutor/contract';
-import { HistoricalQuestionError, publishHistoricalPaper } from './migrate-v2-history.mjs';
+import { HistoricalPaperError, publishHistoricalPaper } from './migrate-v2-history.mjs';
 import { recoverAnswerDraft } from '../apps/server/dist/host-answer-drafts.js';
 import { createOwnClassV3Server } from '../apps/server/dist/v3-app.js';
 import { assignmentPreset } from '../apps/server/dist/assignment-service.js';
@@ -902,6 +902,11 @@ async function main() {
       }
       const { namespaceId: ns, teacherId } = stu;
       const responses = getAttemptResponses.all(att.id);
+      const isSubmitted = att.status === 'submitted' || att.status === 'graded' || att.submitted_at != null;
+      if (isSubmitted && responses.length === 0) {
+        needsReview.push({ attemptId: att.id, reason: 'Submitted legacy attempt has no frozen question rows' });
+        continue;
+      }
       const feedbackMode = att.feedback_mode === 'per_question' ? 'per_question' : 'after_attempt';
 
       const teacherActor = {
@@ -939,8 +944,8 @@ async function main() {
         try {
           paper = await publishHistoricalPaper(server.handle.app, teacherActor, att.id, responses, preset, att.unit_id ?? null);
         } catch (error) {
-          if (!(error instanceof HistoricalQuestionError)) throw error;
-          needsReview.push({ attemptId: att.id, responseId: error.responseId, questionId: error.questionId, reason: error.message });
+          if (!(error instanceof HistoricalPaperError)) throw error;
+          for (const issue of error.issues) needsReview.push({ attemptId: att.id, ...issue });
           continue;
         }
         ({ specId, specVersion } = paper);
@@ -1010,7 +1015,6 @@ async function main() {
       attemptToRun.set(att.id, runId);
       migratedRuns += 1;
 
-      const isSubmitted = att.status === 'submitted' || att.status === 'graded' || att.submitted_at != null;
       const effectiveSubmittedAt = isSubmitted ? (att.submitted_at || att.frozen_at || att.last_activity_at || att.started_at || nowIso) : null;
       const sealed = new Set();
       const drafts = [];

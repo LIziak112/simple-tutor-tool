@@ -29,7 +29,7 @@ const openQuestion = id => ({
 const correct = { auto_correct: 1, final_correct: 1 };
 const response = (question, answer = 'A', fields = {}) => ({ question, answer, ...fields });
 
-function sourceFixture(source) {
+function sourceFixture(source, onlyPapers) {
   fs.mkdirSync(source);
   const db = new Database(path.join(source, 'tutor.db'));
   db.exec(`
@@ -46,7 +46,7 @@ function sourceFixture(source) {
     CREATE TABLE assignment_units (assignment_id, unit_id, "order");
     CREATE TABLE assignment_students (assignment_id, student_id, added_at, removed_at);
     CREATE TABLE attempts (id, student_id, source_type, assignment_id, course_id, unit_id, started_at, submitted_at, last_activity_at,
-      status, feedback_mode, attempt_no, deadline_at, time_limit_sec);
+      status, feedback_mode, attempt_no, deadline_at, time_limit_sec, grace_period_sec);
     CREATE TABLE responses (id, attempt_id, question_id, unit_id, question_snapshot_json, answer_json, answered, submitted_at,
       grading_policy, auto_correct, final_correct, teacher_mark, teacher_comment, self_review_verdict, self_review_revision, self_review_at, answer_revision, question_version);
     CREATE TABLE memos (id, deleted_at, student_id, seq);
@@ -65,6 +65,7 @@ function sourceFixture(source) {
     if (n !== 6) insert('course_students', { course_id: courseId(n), student_id: learnerId, joined_at: startedAt });
   }
   function attempt(id, unitId, responses, fields = {}) {
+    if (onlyPapers && !onlyPapers.includes(id)) return;
     const data = { id, student_id: learnerId, source_type: 'assignment', assignment_id: id, course_id: null, unit_id: unitId,
       started_at: startedAt, submitted_at: submittedAt, last_activity_at: submittedAt, status: 'submitted', feedback_mode: 'after_attempt', attempt_no: 1, ...fields };
     insert('attempts', data);
@@ -130,6 +131,22 @@ function sourceFixture(source) {
     response(stable, 'B', { auto_correct: 0, ...teacherCorrect, grading_policy: 'auto', teacher_comment: '暂不公布的论据' }),
     response(openQuestion('m3'), '未批', { grading_policy: 'manual_only' }),
   ], { release: 'after_due' });
+  const conflicted = choice('conflict', '冲突题干甲');
+  const conflictingDsl = choice('conflict', '冲突题干乙');
+  assignment(14, '同号题干快照冲突', [conflictingDsl], [
+    response({ ...conflicted, sourceMd: conflictingDsl.sourceMd }, 'A', correct),
+  ]);
+  assignment(15, '整个卷都缺少冻结行', [newer], []);
+  const shortGrace = { ...inFlight, time_limit_sec: 300, grace_period_sec: 20 };
+  assignment(16, '截止前未保存的题', [stable], [response(stable, null, { answer_revision: 0 })], { attemptFields: shortGrace });
+  const legacyStem = `${stable.stemMd}\r\n- [x] 甲\r\n- [ ] 乙`;
+  assignment(17, '冻结判定和参考项不同', [stable], [response({ ...stable, stemMd: legacyStem }, 'B', correct)]);
+  const otherCollision = choice('第二组碰撞', '另一组原始号');
+  const otherNormalized = choice(toKernelSafeId(otherCollision.id, 'q'), '另一组规范化号');
+  const collisions = [collisionA, collisionB, otherCollision, otherNormalized];
+  assignment(20, '两个独立冲突组', [stable], collisions.map(q => response(q, 'A', correct)));
+  assignment(21, '二十秒宽限', [stable], [response(stable)], { attemptFields: shortGrace });
+  assignment(22, '零秒宽限', [stable], [response(stable)], { attemptFields: { ...shortGrace, grace_period_sec: 0 } });
   attempt('old-wrong-practice', null, [
     response(choice('draft_only', '仅草稿'), 'A', { answer_revision: 4 }),
     response(choice('submitted_only', '已交题'), 'A', { ...correct, submitted_at: at('10:02') }),
@@ -160,7 +177,7 @@ http.listen(0, '127.0.0.1', () => process.stdout.write(String(http.address().por
 process.once('SIGTERM', () => http.close(() => { app.close(); process.exit(0); }));
 `;
 
-async function fixture(t) {
+async function fixture(t, onlyPapers) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-wave2-'));
   const source = path.join(dir, 'source');
   const target = path.join(dir, 'target');
@@ -180,7 +197,7 @@ async function fixture(t) {
     assert.deepEqual(await exit, [0, null]);
   }
   t.after(async () => { try { await stop(); } finally { fs.rmSync(dir, { recursive: true, force: true }); } });
-  sourceFixture(source);
+  sourceFixture(source, onlyPapers?.map(paperId));
   const migrate = (destination = target) => spawnSync(process.execPath,
     ['scripts/migrate-v2-to-v3.mjs', '--source', source, '--target', destination],
     { encoding: 'utf8', env: { ...env, OWNCLASS_DATA_DIR: destination } });
@@ -247,7 +264,7 @@ async function fixture(t) {
     try { const result = migrate(second); assert.ok(fs.existsSync(path.join(second, 'migration-reconciliation.json')), result.stderr); return second; }
     finally { fs.renameSync(source, path.join(dir, 'offline')); }
   };
-  return { tick, restart, repeat, report, student, teacher, records, record, detail, view, boot, assignment, open, submit, delivery, verdict };
+  return { tick, restart, repeat, report, migrationExit: migrated.status, student, teacher, records, record, detail, view, boot, assignment, open, submit, delivery, verdict };
 }
 
 function nodesByQuestion(boot) {
@@ -522,4 +539,85 @@ test('#206 and #205 restore teacher marks and rationale without leaking them bef
   const migrated = await f.boot(row.runId);
   assert.equal(migrated.historicalReview[nodesByQuestion(migrated).stable.node.nodeId].teacherComment, '暂不公布的论据');
   assert.equal((await f.view(native.runId)).summary.numerator, 2);
+});
+
+
+test('#202 contradictory public stems and submitted papers without frozen rows are quarantined', async t => {
+  const f = await fixture(t, [14, 15, 17]);
+  await f.restart();
+  assert.equal(f.migrationExit, 1);
+  assert.equal(f.report.status, 'NEEDS_REVIEW');
+  assert.deepEqual(f.report.needsReview.map(({ attemptId, responseId, questionId, reason }) => [
+    attemptId, responseId ?? null, questionId ?? null, reason,
+  ]), [
+    [paperId(14), `${paperId(14)}-0`, 'conflict', 'Frozen public stemMd did not match its DSL source'],
+    [paperId(15), null, null, 'Submitted legacy attempt has no frozen question rows'],
+  ]);
+  for (const n of [14, 15]) {
+    assert.equal(await f.record(n), undefined);
+    assert.equal((await f.teacher(`/api/teacher/attempts?assignmentId=${paperId(n)}`)).attempts.length, 0);
+    assert.equal((await f.assignment(n)).attempt, null);
+  }
+  const valid = await f.record(17);
+  assert.equal(valid.score, 100);
+  const [question] = (await f.detail(valid)).questions;
+  assert.deepEqual([question.publicQuestion.stemMd, question.answer.index, question.autoCorrect], ['没改题', 1, true]);
+  assert.equal(nodesByQuestion(await f.boot(valid.runId)).stable.item.publicPayload.stemMd, '没改题');
+  const reopened = await f.open(15, {});
+  assert.equal(nodesByQuestion(await f.boot(reopened.runId)).same_id.item.publicPayload.stemMd, '一加二');
+});
+
+test('#203 review lists every response in both normalized-ID collision groups', async t => {
+  const f = await fixture(t, [20]);
+  await f.restart();
+  assert.equal(f.migrationExit, 1);
+  assert.equal(f.report.status, 'NEEDS_REVIEW');
+  const issues = f.report.needsReview.filter(issue => issue.attemptId === paperId(20));
+  assert.deepEqual(issues.map(issue => issue.responseId), [0, 1, 2, 3].map(i => `${paperId(20)}-${i}`));
+  assert.ok(issues.every(issue => /colliding normalized question identity/.test(issue.reason)));
+  assert.equal(issues[0].reason, issues[1].reason);
+  assert.equal(issues[2].reason, issues[3].reason);
+  assert.notEqual(issues[0].reason, issues[2].reason);
+  assert.equal(await f.record(20), undefined);
+  assert.equal((await f.teacher(`/api/teacher/attempts?assignmentId=${paperId(20)}`)).attempts.length, 0);
+});
+
+test('#204 projected delivery and command agree on usable drafts at the deadline and grace boundaries', async t => {
+  const f = await fixture(t, [16, 21, 22]);
+  const inspect = async (n, expected) => {
+    const attempt = (await f.assignment(n)).attempt;
+    const boot = await f.boot(attempt.runId);
+    const { node } = nodesByQuestion(boot).stable;
+    assert.equal(attempt.view.effectiveDeadline, at('10:05'));
+    for (const view of [attempt.view, boot.initialView, await f.view(attempt.runId)]) {
+      const projected = view.nodes[node.nodeId];
+      assert.equal(projected.allowedCommands.includes('submit_delivery'), expected);
+      assert.equal(projected.canStartNewAttempt, expected);
+    }
+    return { runId: attempt.runId, node,
+      draftUrl: `/api/kernel/runs/${attempt.runId}/answer-drafts/${node.nodeId}/${node.slots[0].slotId}` };
+  };
+
+  f.tick('2026-11-28T10:04:59.000Z');
+  const onTime = await inspect(16, true);
+  assert.deepEqual(await f.student(onTime.draftUrl), { revision: 0, value: null });
+  await f.delivery(onTime.runId, onTime.node);
+
+  await f.restart(f.repeat());
+  f.tick(at('10:05'));
+  const noDraft = await inspect(16, false);
+  assert.deepEqual(await f.student(noDraft.draftUrl), { revision: 0, value: null });
+  assert.equal((await f.delivery(noDraft.runId, noDraft.node, 'A', { status: 409 })).error.code, 'DRAFT_REQUIRED');
+  const noGrace = await inspect(22, false);
+  await f.delivery(noGrace.runId, noGrace.node, 'A', { status: 400 });
+  f.tick('2026-11-28T10:05:19.000Z');
+  const usableDraft = await inspect(21, true);
+  assert.equal((await f.delivery(usableDraft.runId, usableDraft.node, 'B', { status: 409 })).error.code, 'DRAFT_REQUIRED');
+  await f.delivery(usableDraft.runId, usableDraft.node);
+
+  await f.restart();
+  f.tick('2026-11-28T10:05:20.000Z');
+  const expired = await inspect(21, false);
+  await f.delivery(expired.runId, expired.node, 'A', { status: 400 });
+  assert.equal((await f.view(expired.runId)).nodes[expired.node.nodeId].attemptCount, 0);
 });

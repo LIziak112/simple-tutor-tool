@@ -6,6 +6,7 @@ import {
   type ActorContext, type Clock, type ContentItem, type ItemId, type NodeId,
   type OperationId, type PrincipalId, type RunId, type SpecDocument, type SpecId, type SpecVersion,
 } from '@learning-kernel/core';
+import { readHistoricalGraceView } from './host-answer-drafts.js';
 import type { RestartableOwnClassKernel, SpecPreset } from '@ownclass/plugins';
 import {
   assignmentDetailDataSchema, assignmentCheckDataSchema, teacherAssignmentSchema,
@@ -328,7 +329,7 @@ export class AssignmentService {
   }
   private async attemptData(actor: ActorContext, a: AssignmentRow, attempt: AttemptRow) {
     await this.refreshRelease(actor, a, attempt);
-    const view = await this.handle.app.kernel.engine.getView(actor, attempt.run_id);
+    const view = await readHistoricalGraceView(this.handle, this.getDb(), actor, attempt.run_id);
     if (!view.ok) return fail(view.error.code, view.error.message);
     return { attemptId: publicStudentId(attempt.run_id), runId: attempt.run_id, attemptNo: attempt.attempt_no, submittedAt: attempt.submitted_at,
       feedbackMode: attempt.feedback_mode, allowPerQuestionFeedback: a.allow_per_question_feedback === 1,

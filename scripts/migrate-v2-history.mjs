@@ -2,53 +2,87 @@ import { createHash } from 'node:crypto';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { gradingPolicySchema, questionPublicSchema } from '@tutor/contract';
 import { toKernelSafeId } from '@ownclass/plugins';
-import { hasExplicitQuestionId, withQuestionId, wrapSingleQuestionMd } from '@tutor/md-dsl';
+import { hasExplicitQuestionId, studentStemMd, withQuestionId, wrapSingleQuestionMd } from '@tutor/md-dsl';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 
-export class HistoricalQuestionError extends Error {
-  constructor(response, message) {
-    super(message);
-    this.responseId = response.id;
-    this.questionId = response.question_id;
+export class HistoricalPaperError extends Error {
+  constructor(issues) {
+    super('Historical paper needs review');
+    this.issues = issues;
   }
 }
+
+function addToGroup(groups, key, row) {
+  const group = groups.get(key);
+  if (group) group.push(row);
+  else groups.set(key, [row]);
+}
+
+function identityIssues(responses, defaultUnitId) {
+  const responsesById = new Map();
+  const responsesByQuestion = new Map();
+  const issues = new Map();
+  for (const row of responses) {
+    if (typeof row.id !== 'string' || !row.id || typeof row.question_id !== 'string' || !row.question_id) {
+      issues.set(row, ['Invalid response or question identity']);
+      continue;
+    }
+    const identity = JSON.stringify([row.unit_id ?? defaultUnitId, toKernelSafeId(row.question_id, 'q')]);
+    addToGroup(responsesById, row.id, row);
+    addToGroup(responsesByQuestion, identity, row);
+  }
+  for (const [groups, reason] of [
+    [responsesById, 'Repeated response identity'],
+    [responsesByQuestion, 'Repeated or colliding normalized question identity'],
+  ]) {
+    for (const [identity, rows] of groups) {
+      if (rows.length < 2) continue;
+      for (const row of rows) addToGroup(issues, row, `${reason}: ${identity}`);
+    }
+  }
+  return issues;
+}
+
+const comparableStem = stem => stem.replace(/\r\n/g, '\n').trim();
 
 export async function publishHistoricalPaper(kernelApp, actor, attemptId, responses, preset, defaultUnitId) {
   const specId = `v2_frozen_${hash(JSON.stringify([actor.namespaceId, attemptId]))}`;
   const specVersion = '1.0.0';
   const compiler = kernelApp.compilers.get('ownclass.md-dsl');
   if (!compiler.ok) throw new Error(compiler.error.message);
-  const seen = new Set();
+  const issues = identityIssues(responses, defaultUnitId);
   const bindings = new Map();
   const nodes = [];
   const items = [];
 
   for (const response of responses) {
-    const invalid = message => { throw new HistoricalQuestionError(response, message); };
-    if (typeof response.id !== 'string' || !response.id || bindings.has(response.id)
-      || typeof response.question_id !== 'string' || !response.question_id) {
-      invalid('Invalid or repeated response identity');
-    }
+    if (issues.has(response)) continue;
+    const invalid = message => { addToGroup(issues, response, message); };
     const grading = gradingPolicySchema.nullish().safeParse(response.grading_policy);
-    if (!grading.success) invalid('Invalid frozen grading policy');
+    if (!grading.success) {
+      invalid('Invalid frozen grading policy');
+      continue;
+    }
     const gradingPolicy = grading.data;
     const unitId = response.unit_id ?? defaultUnitId;
-    const identity = JSON.stringify([unitId, toKernelSafeId(response.question_id, 'q')]);
-    if (seen.has(identity)) invalid('Repeated or colliding normalized question identity');
-    seen.add(identity);
 
     let snapshot;
     try { snapshot = JSON.parse(response.question_snapshot_json); }
-    catch { invalid('Invalid frozen question JSON'); }
+    catch {
+      invalid('Invalid frozen question JSON');
+      continue;
+    }
     if (!snapshot || (snapshot.id !== undefined && snapshot.id !== response.question_id)
       || typeof snapshot.sourceMd !== 'string' || !snapshot.sourceMd.trim()) {
       invalid('Missing frozen question source or it belongs to a different question');
+      continue;
     }
 
     const source = snapshot.sourceMd.trim();
     if (snapshot.id !== response.question_id && !hasExplicitQuestionId(source)) {
       invalid('A snapshot without an explicit DSL question ID must carry the original question identity');
+      continue;
     }
     const prefix = `legacy_${hash(JSON.stringify([specId, unitId, response.question_id]))}`;
     const compiled = compiler.value.compile({
@@ -60,7 +94,10 @@ export async function publishHistoricalPaper(kernelApp, actor, attemptId, respon
       preset,
       nowIso: new Date().toISOString(),
     });
-    if (!compiled.ok) invalid(compiled.error.message);
+    if (!compiled.ok) {
+      invalid(compiled.error.message);
+      continue;
+    }
     const node = compiled.value.spec.nodes[0];
     const slot = node?.slots[0];
     const ref = slot?.itemRef;
@@ -68,13 +105,20 @@ export async function publishHistoricalPaper(kernelApp, actor, attemptId, respon
     const question = questionPublicSchema.safeParse(item?.publicPayload);
     if (compiled.value.spec.nodes.length !== 1 || !question.success || question.data.id !== response.question_id || !ref) {
       invalid('Frozen question source did not resolve one node with the exact source identity');
+      continue;
     }
     const options = Array.isArray(snapshot.options)
       ? snapshot.options.map(option => typeof option === 'string' ? option : option?.text)
       : snapshot.options;
     if ((snapshot.type !== undefined && snapshot.type !== question.data.type)
       || (options !== undefined && JSON.stringify(options) !== JSON.stringify(question.data.options))) {
-      invalid('Frozen public question data did not match its source');
+      invalid('Frozen public question type or options did not match its DSL source');
+      continue;
+    }
+    if (snapshot.stemMd !== undefined && (typeof snapshot.stemMd !== 'string'
+      || comparableStem(studentStemMd({ stemMd: snapshot.stemMd, options: question.data.options })) !== comparableStem(question.data.stemMd))) {
+      invalid('Frozen public stemMd did not match its DSL source');
+      continue;
     }
     const remap = id => `frozen_${hash(JSON.stringify([prefix, id]))}`;
     const nodeId = remap(node.nodeId);
@@ -94,6 +138,12 @@ export async function publishHistoricalPaper(kernelApp, actor, attemptId, respon
     });
     bindings.set(response.id, { nodeId, slotId: slot.slotId, questionId: question.data.id, unitId,
       publicDigest: computeJcsDigest(publicPayload), sourceRevision: hash(JSON.stringify([response.question_version ?? 0, snapshot.sourceMd])) });
+  }
+
+  if (issues.size > 0) {
+    throw new HistoricalPaperError(responses.filter(row => issues.has(row)).map(row => ({
+      responseId: row.id, questionId: row.question_id, reason: issues.get(row).join(' | '),
+    })));
   }
 
   for (const item of items) {

@@ -16,8 +16,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { questionPublicSchema, writeKernelAnswerDraftSchema } from '@tutor/contract';
-import { readAnswerDraft, saveAnswerDraft, wasSavedByDeadline } from './host-answer-drafts.js';
+import { writeKernelAnswerDraftSchema } from '@tutor/contract';
+import {
+  allowsHistoricalGraceDelivery, isHistoricalTimedRun, projectHistoricalGraceView,
+  readAnswerDraft, readHistoricalGraceView, saveAnswerDraft,
+} from './host-answer-drafts.js';
 import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import {
@@ -441,24 +444,19 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       });
       return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
     }
-    if (cmd.kind === 'submit_delivery') {
-      if (anchor?.specId.startsWith('v2_frozen_') && anchor.frozenPolicies.timing.mode === 'hard_deadline') {
-        const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
-        if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
-        const { view, publicItems, spec } = boot.value;
-        const deadline = view.effectiveDeadline;
-        const node = spec.nodes.find(n => n.nodeId === cmd.nodeId);
-        if (view.deadlinePassed && deadline && !cmd.entries.every(entry => {
-          const ref = node?.slots.find(s => s.slotId === entry.slotId)?.itemRef;
-          const item = ref && publicItems.find(i => i.itemId === ref.itemId && i.version === ref.version);
-          const question = questionPublicSchema.safeParse(item?.publicPayload);
-          return entry.payload.kind !== 'reuse_delivery' && wasSavedByDeadline(handle.app.kernel.store.db, {
-            namespaceId: auth.actor.namespaceId, runId: urlRunId, nodeId: cmd.nodeId, slotId: entry.slotId,
-          }, entry.payload, deadline, question.success ? question.data.type : undefined);
-        })) {
-          return c.json({ ok: false, error: { code: 'DRAFT_REQUIRED', message: '只能补传截止前保存的答案。', retryable: false } }, 409);
-        }
+    if (cmd.kind === 'submit_delivery' && isHistoricalTimedRun(anchor)) {
+      const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
+      if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
+      const db = handle.app.kernel.store.db;
+      if (!allowsHistoricalGraceDelivery(db, auth.actor.namespaceId, boot.value, cmd)) {
+        return c.json({ ok: false, error: { code: 'DRAFT_REQUIRED', message: '只能补传截止前保存的答案。', retryable: false } }, 409);
       }
+      const result = await handle.app.submitAndAutoGrade(auth.actor, cmd);
+      if (!result.ok) return c.json(result, statusForKernelError(result.error.code));
+      const view = anchor.learnerId === auth.actor.principalId
+        ? projectHistoricalGraceView(db, auth.actor.namespaceId, { ...boot.value, view: result.value.view })
+        : result.value.view;
+      return c.json({ ok: true, value: { ...result.value, view } });
     }
     const out =
       cmd.kind === 'submit_delivery'
@@ -511,7 +509,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid runId format.', retryable: false } }, 400);
     }
     await authorizeLearningRun(auth.actor, rawRunId);
-    const out = await handle.app.kernel.engine.getView(auth.actor, rawRunId);
+    const out = await readHistoricalGraceView(handle, handle.app.kernel.store.db, auth.actor, rawRunId);
     return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
   });
 
@@ -529,7 +527,11 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     if (!bootRes.ok) {
       return c.json(bootRes, statusForKernelError(bootRes.error.code));
     }
-    const { spec, publicItems: rawPublicItems, view } = bootRes.value;
+    const { spec, publicItems: rawPublicItems } = bootRes.value;
+    const anchor = handle.app.kernel.engine.getRunAnchor(rawRunId);
+    const view = isHistoricalTimedRun(anchor) && anchor.learnerId === auth.actor.principalId
+      ? projectHistoricalGraceView(handle.app.kernel.store.db, auth.actor.namespaceId, bootRes.value)
+      : bootRes.value.view;
     const review = await releasedHistoricalReview(auth.actor, rawRunId, bootRes.value);
     c.header('Cache-Control', 'private, no-store');
 

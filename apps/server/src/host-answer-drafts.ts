@@ -1,7 +1,8 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import type { DirectDeliveryPayload } from '@learning-kernel/core';
-import { kernelAnswerDraftSchema, studentAnswerFromScalar, type KernelAnswerDraft, type QuestionType, type WriteKernelAnswerDraft } from '@tutor/contract';
+import type { ActorContext, CompiledSpec, KernelCommand, NodeSpec, ProjectedView, PublicContentItem, RunAnchor, RunId, SlotId } from '@learning-kernel/core';
+import type { RestartableOwnClassKernel } from '@ownclass/plugins';
+import { dispatchIsAnswered, kernelAnswerDraftSchema, questionPublicSchema, studentAnswerFromScalar, type KernelAnswerDraft, type WriteKernelAnswerDraft } from '@tutor/contract';
 
 interface Scope {
   readonly namespaceId: string;
@@ -45,11 +46,66 @@ export function saveAnswerDraft(db: Database.Database, scope: Scope, request: Wr
   }).immediate();
 }
 
-export function wasSavedByDeadline(db: Database.Database, scope: Scope, payload: DirectDeliveryPayload, deadline: string, questionType?: QuestionType): boolean {
-  const stored = read(db, scope);
-  if (payload.kind !== 'scalar' || !stored || stored.draft.value === null || !(Date.parse(stored.savedAt) <= Date.parse(deadline))) return false;
-  if (JSON.stringify(stored.draft.value) === JSON.stringify(payload.value)) return true;
-  if (!questionType) return false;
-  const saved = studentAnswerFromScalar(questionType, stored.draft.value);
-  return saved !== null && JSON.stringify(saved) === JSON.stringify(studentAnswerFromScalar(questionType, payload.value));
+interface HistoricalBootstrap {
+  readonly spec: CompiledSpec;
+  readonly publicItems: readonly PublicContentItem[];
+  readonly view: ProjectedView;
+}
+
+export function isHistoricalTimedRun(anchor: RunAnchor | undefined): anchor is RunAnchor {
+  return !!anchor && anchor.specId.startsWith('v2_frozen_') && anchor.frozenPolicies.timing.mode === 'hard_deadline';
+}
+
+function draftEligibleForGrace(
+  db: Database.Database, ns: string, boot: HistoricalBootstrap, node: NodeSpec, slotId: SlotId, deadline: string,
+) {
+  const slot = node.slots.find(s => s.slotId === slotId && s.acceptKinds.includes('scalar'));
+  const ref = slot?.itemRef;
+  const item = ref && boot.publicItems.find(i => i.itemId === ref.itemId && i.version === ref.version);
+  const question = questionPublicSchema.safeParse(item?.publicPayload);
+  if (!question.success) return undefined;
+  const stored = read(db, { namespaceId: ns, runId: boot.view.runId, nodeId: node.nodeId, slotId });
+  if (!stored || !(Date.parse(stored.savedAt) <= Date.parse(deadline))) return undefined;
+  const answer = studentAnswerFromScalar(question.data.type, stored.draft.value);
+  return answer && dispatchIsAnswered(answer) ? { answer, questionType: question.data.type } : undefined;
+}
+
+export function allowsHistoricalGraceDelivery(
+  db: Database.Database, ns: string, boot: HistoricalBootstrap, command: Extract<KernelCommand, { kind: 'submit_delivery' }>,
+): boolean {
+  const deadline = boot.view.effectiveDeadline;
+  if (!boot.view.deadlinePassed || !deadline) return true;
+  const node = boot.spec.nodes.find(n => n.nodeId === command.nodeId);
+  return node !== undefined && command.entries.every(({ slotId, payload }) => {
+    if (payload.kind !== 'scalar') return false;
+    const saved = draftEligibleForGrace(db, ns, boot, node, slotId, deadline);
+    return saved !== undefined && JSON.stringify(saved.answer) === JSON.stringify(studentAnswerFromScalar(saved.questionType, payload.value));
+  });
+}
+
+export function projectHistoricalGraceView(db: Database.Database, ns: string, boot: HistoricalBootstrap): ProjectedView {
+  const { view } = boot;
+  const { effectiveDeadline: deadline } = view;
+  if (!view.nodes || !view.deadlinePassed || !deadline) return view;
+  const nodes = { ...view.nodes };
+  for (const node of boot.spec.nodes) {
+    const projected = nodes[node.nodeId];
+    if (!projected?.allowedCommands.includes('submit_delivery')) continue;
+    const eligible = (slot: NodeSpec['slots'][number]) => draftEligibleForGrace(db, ns, boot, node, slot.slotId, deadline) !== undefined;
+    const hasDraft = node.submissionMode === 'atomic_all_slots' ? node.slots.every(eligible) : node.slots.some(eligible);
+    if (!hasDraft) {
+      nodes[node.nodeId] = { ...projected, canStartNewAttempt: false,
+        allowedCommands: projected.allowedCommands.filter(kind => kind !== 'submit_delivery') };
+    }
+  }
+  return { ...view, nodes };
+}
+
+export async function readHistoricalGraceView(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, runId: RunId) {
+  const { engine } = handle.app.kernel;
+  const anchor = engine.getRunAnchor(runId);
+  if (!isHistoricalTimedRun(anchor) || anchor.learnerId !== actor.principalId) return engine.getView(actor, runId);
+  const boot = await engine.getAuthorizedRunBootstrap(actor, runId);
+  if (!boot.ok) return boot;
+  return { ok: true as const, value: projectHistoricalGraceView(db, actor.namespaceId, boot.value) };
 }
