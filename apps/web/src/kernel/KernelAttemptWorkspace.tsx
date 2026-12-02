@@ -65,6 +65,11 @@ import {
 } from './KernelInkPad.js';
 import { KernelInkViewer } from './KernelInkViewer.js';
 import {
+  KernelMaterialInkOverlay,
+  KernelMaterialInkToolbar,
+  MaterialInkController,
+} from './KernelMaterialInkPanel.js';
+import {
   HostScratchpadManager,
   KernelSealedScratchpadCard,
   useRunScratchpadSnapshot,
@@ -515,6 +520,50 @@ export function KernelAttemptWorkspace({
     [resolvedNamespace, resolvedOfflineStore, resolvedPrincipal, runId]
   );
 
+  // Shared Reading Material Local-Only Freehand Ink controllers (PR #216)
+  const uniqueMaterialKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const node of spec.nodes) {
+      for (const mref of node.materialRefs) {
+        keys.add(`${mref.itemId}@${mref.version}`);
+      }
+    }
+    return Array.from(keys);
+  }, [spec.nodes]);
+  const uniqueMaterialSig = uniqueMaterialKeys.join('|');
+  const [activeMaterialCaptureKey, setActiveMaterialCaptureKey] = useState<string | null>(null);
+
+  const materialInkControllers = useMemo(() => {
+    const map = new Map<string, MaterialInkController>();
+    for (const matKey of uniqueMaterialKeys) {
+      map.set(
+        matKey,
+        new MaterialInkController({
+          namespaceId: resolvedNamespace,
+          principalId: resolvedPrincipal,
+          runId,
+          frozenMaterialKey: matKey,
+          offlineStore: resolvedOfflineStore,
+          readOnly,
+        })
+      );
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contextIdentity, uniqueMaterialSig, resolvedOfflineStore, readOnly]);
+
+  useEffect(() => {
+    setActiveMaterialCaptureKey(null);
+    for (const ctrl of materialInkControllers.values()) {
+      void ctrl.hydrate();
+    }
+    return () => {
+      for (const ctrl of materialInkControllers.values()) {
+        ctrl.dispose();
+      }
+    };
+  }, [materialInkControllers]);
+
   // Per-node Question Freehand Ink + Text Note controllers (PR #211)
   const annotationControllers = useMemo(() => {
     const map = new Map<string, NodeAnnotationController>();
@@ -736,6 +785,7 @@ export function KernelAttemptWorkspace({
     setToolMode(nextMode);
     if (nextMode === 'hidden') {
       toolController.resetAll();
+      setActiveMaterialCaptureKey(null);
     }
   };
 
@@ -1659,18 +1709,49 @@ export function KernelAttemptWorkspace({
                     ) : null}
                   </div>
                   {seg.materialRefs.map((mref) => {
-                    const item = publicItems.get(`${mref.itemId}@${mref.version}`);
+                    const matKey = `${mref.itemId}@${mref.version}`;
+                    const item = publicItems.get(matKey);
+                    const matCtrl = materialInkControllers.get(matKey);
+                    const captureActive =
+                      !readOnly && toolMode !== 'hidden' && activeMaterialCaptureKey === matKey;
                     return item ? (
-                      <BlockHost
-                        key={`${mref.itemId}@${mref.version}`}
-                        itemId={item.itemId}
-                        itemVersion={item.version}
-                      >
-                        {SHARED_BLOCK_REGISTRY.render({
-                          item,
-                          mode: readOnly ? 'readonly' : 'interactive',
-                        })}
-                      </BlockHost>
+                      <div key={matKey} className="space-y-2.5">
+                        {matCtrl ? (
+                          <KernelMaterialInkToolbar
+                            controller={matCtrl}
+                            captureActive={captureActive}
+                            onToggleCapture={() =>
+                              setActiveMaterialCaptureKey((prev) =>
+                                prev === matKey ? null : matKey
+                              )
+                            }
+                            readOnly={readOnly}
+                            hidden={!readOnly && toolMode === 'hidden'}
+                          />
+                        ) : null}
+                        <BlockHost
+                          itemId={item.itemId}
+                          itemVersion={item.version}
+                          className="relative"
+                          {...(matCtrl
+                            ? {
+                                renderOverlay: (surface: BlockHostSurface) => (
+                                  <KernelMaterialInkOverlay
+                                    controller={matCtrl}
+                                    captureActive={captureActive}
+                                    readOnly={readOnly}
+                                    surface={surface}
+                                  />
+                                ),
+                              }
+                            : {})}
+                        >
+                          {SHARED_BLOCK_REGISTRY.render({
+                            item,
+                            mode: readOnly ? 'readonly' : 'interactive',
+                          })}
+                        </BlockHost>
+                      </div>
                     ) : null;
                   })}
                 </aside>

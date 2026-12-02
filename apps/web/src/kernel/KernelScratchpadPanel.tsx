@@ -216,7 +216,7 @@ export class HostScratchpadManager {
         readonly seal: ScratchpadSealView | null;
       }
     >();
-    if (remoteRes && remoteRes.ok) {
+    if (remoteRes && remoteRes.ok && Array.isArray(remoteRes.value?.items)) {
       for (const item of remoteRes.value.items) {
         remoteByNode.set(item.nodeId, {
           latestVersion: item.latestVersion ?? 0,
