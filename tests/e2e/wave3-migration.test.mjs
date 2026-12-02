@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { browserEnabled, checkMemoSourceInBrowser } from './wave3-memo-browser.mjs';
 import { deflateSync, gzipSync, crc32, inflateRawSync } from 'node:zlib';
 import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
@@ -186,7 +187,7 @@ process.env.OWNCLASS_SECRET_KEY = fs.readFileSync(path.join(data, 'secret.key'),
 const nowIso = () => '${now}';
 const app = createOwnClassV3Server({
   databasePath: path.join(data, 'ownclass.db'), blobDir: path.join(data, 'blobs'), backupDir: path.join(data, 'backups'),
-  sharedDir: path.join(data, 'shared'), clock: { nowIso, monotonicMs: () => Date.parse(nowIso()) },
+  sharedDir: path.join(data, 'shared'), webRoot: process.env.W3_MEMO_BROWSER === '1' ? path.resolve('apps/web/dist') : undefined, clock: { nowIso, monotonicMs: () => Date.parse(nowIso()) },
 });
 const http = createServer(getRequestListener(app.app.fetch));
 http.listen(0, '127.0.0.1', () => process.stdout.write(String(http.address().port) + '\\n'));
@@ -277,7 +278,7 @@ async function fixture(t, modifySource) {
       fs.renameSync(source, offline);
     }
   };
-  return { report, result, student, teacher, http, record, boot, view, detail, restart, repeat, stop, target, offline, verifyTarget };
+  return { report, result, student, teacher, http, record, boot, view, detail, restart, repeat, stop, target, offline, verifyTarget, origin: () => base };
 }
 
 function findQuestion(boot, id) {
@@ -440,12 +441,21 @@ test('W3-210 source resolver requires ownership and authorization of the exact t
   const f = await fixture(t);
   const record = await f.record(2);
   const endpoint = id => `/api/student/memos/${id}/source-target`;
+  const sourceQuestion = id => `/api/student/memos/${id}/source-question`;
   assert.equal((await f.student(`/api/student/attempts/${record.attemptId}/context`)).attemptId, record.attemptId);
   const expected = { kind: 'attempt', attemptId: record.attemptId, questionId: 'q2', replaced: false };
   assert.deepEqual(await f.student(endpoint(oldId(901))), expected);
+  const frozen = await f.student(sourceQuestion(oldId(901)));
+  const q2 = row(await f.detail(record), 'q2');
+  assert.deepEqual([frozen.kind, frozen.attemptPath, frozen.questionNo, frozen.questionCount],
+    ['question', `/s/attempts/${record.attemptId}`, 2, 4]);
+  assert.deepEqual(frozen.question, q2.publicQuestion);
+  assert.deepEqual(frozen.answer, q2.answer);
   assert.deepEqual(await f.student(endpoint(oldId(902))), { kind: 'unavailable' });
+  assert.deepEqual(await f.student(sourceQuestion(oldId(902))), { kind: 'unavailable' });
   assert.deepEqual(await f.student(endpoint(oldId(904))), { kind: 'unavailable' });
   await f.http('other', endpoint(oldId(901)), undefined, { status: 404 });
+  await f.http('other', sourceQuestion(oldId(901)), undefined, { status: 404 });
   const own = await f.student('/api/student/memos', { clientId: oldId(911), text: '原生来源',
     anchor: { kind: 'question', attemptId: record.attemptId, questionId: 'q2', label: '原生记录' } }, { status: 201 });
   assert.deepEqual(await f.student(endpoint(own.id)), expected);
@@ -460,7 +470,10 @@ test('W3-210 source resolver requires ownership and authorization of the exact t
   db.close();
   await f.restart();
   await f.student(`/api/student/attempts/${draft.attemptId}/context`, undefined, { status: 404 });
-  for (const id of [draftMemo.id, own.id, oldId(901)]) assert.deepEqual(await f.student(endpoint(id)), { kind: 'unavailable' });
+  for (const id of [draftMemo.id, own.id, oldId(901)]) {
+    assert.deepEqual(await f.student(endpoint(id)), { kind: 'unavailable' });
+    assert.deepEqual(await f.student(sourceQuestion(id)), { kind: 'unavailable' });
+  }
   assert.equal((await f.student('/api/student/memos')).memos.find(m => m.id === draftMemo.id).text, '撤回后保留正文');
 });
 
@@ -630,4 +643,16 @@ test('W3-219 native scratch seals the original draft on first submission and kee
   const view = await f.view(runId);
   assert.equal(view.nodes[node.nodeId].attempts.flatMap(attempt => attempt.deliveries).length, 1);
   await f.http('other', scratchUrl, undefined, { status: 403 });
+});
+
+test('W3-210 browser migrated memo opens the second original question', { skip: !browserEnabled }, async t => {
+  const f = await fixture(t);
+  assert.equal(f.result.status, 0, JSON.stringify(f.report));
+  const record = await f.record(2);
+  const question = row(await f.detail(record), 'q2');
+  await f.restart();
+  checkMemoSourceInBrowser({
+    id: 'W3-210-BROWSER-MIGRATED', origin: f.origin(), token: 'wave3-synthetic-student',
+    memo: '有题目来源', position: '第 2 题 / 共 4 题', stem: question.publicQuestion.stemMd.trim(), attemptId: record.attemptId,
+  });
 });

@@ -1,5 +1,6 @@
 import {
   memoShareStateSchema,
+  memoSourceQuestionSchema,
   memoSourceTargetSchema,
   sharedMemoSchema,
 } from "@tutor/contract";
@@ -37,6 +38,8 @@ export function createMemoSharingClient(http: HttpRuntime) {
     request("/api/student/memos/tags", z.object({ tags: z.array(z.string()) }));
   const memoSourceTargetApi = (id: string) =>
     request(`${memoPath(id)}/source-target`, memoSourceTargetSchema);
+  const memoSourceQuestionApi = (id: string) =>
+    request(`${memoPath(id)}/source-question`, memoSourceQuestionSchema);
   const memoShareStateApi = (id: string) =>
     request(`${memoPath(id)}/share`, memoShareStateSchema);
   const shareMemoApi = (id: string, teacherId: string) =>
@@ -56,6 +59,7 @@ export function createMemoSharingClient(http: HttpRuntime) {
   return {
     memoTagSuggestionsApi,
     memoSourceTargetApi,
+    memoSourceQuestionApi,
     memoShareStateApi,
     shareMemoApi,
     revokeMemoShareApi,

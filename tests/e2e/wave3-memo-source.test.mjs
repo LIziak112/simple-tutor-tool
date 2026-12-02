@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { browserEnabled, checkMemoSourceInBrowser } from './wave3-memo-browser.mjs';
 
 const childCode = `
 import path from 'node:path';
@@ -16,7 +17,7 @@ const data = process.env.OWNCLASS_DATA_DIR;
 const nowIso = () => '2026-12-01T08:10:00.000Z';
 const server = createOwnClassV3Server({
   databasePath: path.join(data, 'ownclass.db'), blobDir: path.join(data, 'blobs'), backupDir: path.join(data, 'backups'),
-  sharedDir: path.join(data, 'shared'), clock: { nowIso, monotonicMs: () => Date.parse(nowIso()) },
+  sharedDir: path.join(data, 'shared'), webRoot: process.env.W3_MEMO_BROWSER === '1' ? path.resolve('apps/web/dist') : undefined, clock: { nowIso, monotonicMs: () => Date.parse(nowIso()) },
 });
 const listener = createServer(getRequestListener(server.app.fetch));
 listener.listen(0, '127.0.0.1', () => process.stdout.write(String(listener.address().port) + '\\n'));
@@ -116,4 +117,13 @@ test('W3-209 source-coordinate uses the exact third frozen question on a native 
   assert.equal(JSON.stringify(denied).includes(third.questionId), false);
   await http('other', sourcePath(memo.id), undefined, { status: 404 });
   await student(resolveUrl, { ...request(third), expectedQuestionRevisionId: first.publicQuestion.questionRevisionId }, { status: 409 });
+  const original = await student(`/api/student/memos/${memo.id}/source-question`);
+  assert.deepEqual([original.questionNo, original.questionCount, original.question.questionRevisionId],
+    [3, 3, third.publicQuestion.questionRevisionId]);
+  assert.equal(original.attemptPath, `/s/attempts/${record.attemptId}`);
+  if (browserEnabled) checkMemoSourceInBrowser({
+    id: 'W3-210-BROWSER-NATIVE', origin: base, token: learner.linkToken,
+    memo: '第三题随笔', position: '第 3 题 / 共 3 题', stem: third.publicQuestion.stemMd.trim(), attemptId: record.attemptId,
+  });
+
 });

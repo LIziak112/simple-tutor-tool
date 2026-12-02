@@ -54,7 +54,7 @@ export async function readStudentLearning(
       const questionOrigin = questionOrigins.get(node.nodeId);
       return [{ nodeId: node.nodeId, questionKey: questionOrigin?.questionKey ?? `${anchor.runId}:${node.nodeId}`, questionOrigin,
         projected, question, revision: item ? frozenQuestionRevision(anchor.runId, node.nodeId, item.itemId, item.version) : null,
-        latest, learning: readQuestionLearning(db, { namespaceId: actor.namespaceId, runId: anchor.runId, nodeId: node.nodeId }), outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']) }];
+        latest, materialRefs: node.materialRefs, learning: readQuestionLearning(db, { namespaceId: actor.namespaceId, runId: anchor.runId, nodeId: node.nodeId }), outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']) }];
     });
     const deliveryTimes = nodes.flatMap(n => n.projected.attempts?.flatMap(a => a.deliveries.map(d => d.recordedAt)) ?? []);
     const lastActivityAt = [anchor.createdAt, ...(origin?.submitted_at ? [origin.submitted_at] : []), ...deliveryTimes].sort().at(-1) ?? anchor.createdAt;
@@ -89,7 +89,7 @@ export async function readStudentLearning(
       pendingCount: !submittedAt ? 0 : released ? migrated ? teacherPending : summary.breakdown.pendingEval : null,
       answersReleased: !submittedAt || released, startedAt: origin?.started_at ?? anchor.createdAt, submittedAt, lastActivityAt,
     };
-    runs.push({ source, record, nodes, released, time: readLegacyRunFocus(db, actor.namespaceId, anchor.runId) });
+    runs.push({ source, record, nodes, publicItems, released, time: readLegacyRunFocus(db, actor.namespaceId, anchor.runId) });
   }
   return runs;
 }

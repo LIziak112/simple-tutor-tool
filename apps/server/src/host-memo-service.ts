@@ -5,8 +5,9 @@ import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   MEMO_ANCHOR_NONE, MEMO_ANCHOR_LABEL_MAX, MEMO_METADATA_MAX_BYTES,
   MEMO_METADATA_TOO_LARGE, MEMO_METADATA_LIMIT_MESSAGE, MEMO_STALE_UPLOAD,
-  memoAgentCreateSchema, memoCreateTextSchema, memoSchema, memoSourceTargetSchema, normalizeMemoTags,
-  type Memo, type MemoAgentCreate, type MemoAnchor, type MemoCreateText, type MemoSourceTarget,
+  materialPublicSchema, memoAgentCreateSchema, memoCreateTextSchema, memoSchema, memoSourceQuestionSchema, memoSourceTargetSchema,
+  normalizeMemoTags, studentAnswerFromScalar,
+  type Memo, type MemoAgentCreate, type MemoAnchor, type MemoCreateText, type MemoSourceQuestion, type MemoSourceTarget,
 } from '@tutor/contract';
 import { z } from 'zod';
 import {
@@ -67,21 +68,44 @@ export class HostMemoService {
     return this.persist(actor, parse(memoCreateTextSchema, raw), 'self', null, null);
   }
 
-  /** Resolve a memo already checked for ownership by the portal. The same authorization as
-   * the attempt context endpoint is evaluated on each open, including removed assignments. */
-  async resolveSourceTarget(actor: ActorContext, memo: Memo): Promise<MemoSourceTarget> {
+  /** Resolve a memo already checked for ownership by the portal on each open. */
+  private async resolveOwnedSource(actor: ActorContext, memo: Memo) {
     const anchor = memo.anchor;
-    if (anchor.kind !== 'question') return { kind: 'unavailable' };
+    if (anchor.kind !== 'question') return undefined;
     const runs = await readStudentLearning(this.deps.handle, this.deps.getDb(), actor, this.deps.authorizeLearningRead);
     const selected = selectLearningQuestion(runs, anchor.attemptId, anchor.questionId);
-    if (!selected) return { kind: 'unavailable' };
-    const { run, node, question, revision, questionNo, questionCount } = selected;
+    if (!selected) return undefined;
+    const { run, node, revision, questionNo, questionCount } = selected;
     const session = memo.context?.session;
     if (session && (session.attemptId !== run.record.attemptId || session.questionRevisionId !== revision
       || session.questionNo !== questionNo || session.questionCount !== questionCount
-      || memo.context?.content.questionId && !matches(node, memo.context.content.questionId))) return { kind: 'unavailable' };
+      || memo.context?.content.questionId && !matches(node, memo.context.content.questionId))) return undefined;
+    return selected;
+  }
+
+  async resolveSourceTarget(actor: ActorContext, memo: Memo): Promise<MemoSourceTarget> {
+    const selected = await this.resolveOwnedSource(actor, memo);
+    if (!selected) return { kind: 'unavailable' };
     return memoSourceTargetSchema.parse({
-      kind: 'attempt', attemptId: run.record.attemptId, questionId: question.id, replaced: false,
+      kind: 'attempt', attemptId: selected.run.record.attemptId, questionId: selected.question.id, replaced: false,
+    });
+  }
+
+  async readSourceQuestion(actor: ActorContext, memo: Memo): Promise<MemoSourceQuestion> {
+    const selected = await this.resolveOwnedSource(actor, memo);
+    if (!selected) return { kind: 'unavailable' };
+    const { run, node, question, revision, questionNo, questionCount } = selected;
+    const materials = node.materialRefs.flatMap(ref => {
+      const item = run.publicItems.find(candidate => candidate.kind === 'ownclass.material'
+        && candidate.itemId === ref.itemId && candidate.version === ref.version);
+      return item ? [materialPublicSchema.parse(item.publicPayload)] : [];
+    });
+    const payload = node.latest?.entries.find(entry => entry.payload.kind === 'scalar')?.payload;
+    return memoSourceQuestionSchema.parse({
+      kind: 'question', paperTitle: run.source.assignmentTitle ?? node.questionOrigin?.unitTitle ?? run.source.unitTitle ?? '作答记录',
+      attemptPath: `/s/attempts/${run.record.attemptId}`, question: { ...question, questionRevisionId: revision },
+      questionNo, questionCount, materials,
+      answer: payload?.kind === 'scalar' ? studentAnswerFromScalar(question.type, payload.value) : null,
     });
   }
 

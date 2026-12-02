@@ -452,6 +452,7 @@ const studentRoutes = (() => {
   const StudentMemosPage = lazy(
     () => import("./pages/student/StudentMemosPage"),
   );
+  const MemoSourcePage = lazy(() => import("./features/memos/MemoSourcePage"));
   const StudentQuestionNotebookPage = lazy(
     () => import("./pages/student/StudentQuestionNotebookPage"),
   );
@@ -645,6 +646,14 @@ const studentRoutes = (() => {
           element={
             <Suspense fallback={pageFallback}>
               <StudentMemosPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="memos/:memoId/source"
+          element={
+            <Suspense fallback={pageFallback}>
+              <MemoSourcePage />
             </Suspense>
           }
         />

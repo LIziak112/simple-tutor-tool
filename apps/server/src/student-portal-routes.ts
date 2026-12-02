@@ -1143,31 +1143,36 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     return c.json({ ok: true, data: { tags } });
   });
 
-  app.get('/api/student/memos/:id/source-target', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
+  for (const resource of ['source-target', 'source-question'] as const) {
+    app.get(`/api/student/memos/:id/${resource}`, async (c) => {
+      const auth = requireStudent(c);
+      if (!auth.ok) {
+        return c.json(
+          { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
+          401,
+        );
+      }
+      const db = getDb();
+      ensureStageCSchema(db);
+      const existing = findOwnedTextMemo(
+        db,
+        auth.namespaceId,
+        auth.principalId,
+        c.req.param('id'),
       );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    const existing = findOwnedTextMemo(
-      db,
-      auth.namespaceId,
-      auth.principalId,
-      c.req.param('id'),
-    );
-    if (existing === null) {
-      return c.json(
-        { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
-        404,
-      );
-    }
-    c.header('Cache-Control', 'private, no-store');
-    return c.json({ ok: true, data: await deps.memos.resolveSourceTarget(auth.actor, existing.memo) });
-  });
+      if (existing === null) {
+        return c.json(
+          { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
+          404,
+        );
+      }
+      c.header('Cache-Control', 'private, no-store');
+      const data = resource === 'source-question'
+        ? await deps.memos.readSourceQuestion(auth.actor, existing.memo)
+        : await deps.memos.resolveSourceTarget(auth.actor, existing.memo);
+      return c.json({ ok: true, data });
+    });
+  }
 
   app.get('/api/student/memos/:id/share', (c) => {
     const auth = requireStudent(c);
