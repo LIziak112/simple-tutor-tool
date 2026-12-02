@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { KERNEL_ID_PATTERN, type ArtifactRef, type DeliveryFact } from '@learning-kernel/core';
+import { KERNEL_ID_PATTERN, computeJcsDigest, type ArtifactRef, type DeliveryFact, type KernelCommand } from '@learning-kernel/core';
 import { InkArtifactDriver, type RestartableOwnClassKernel } from '@ownclass/plugins';
-import { scratchEvidenceSchema, type ScratchEvidence } from '@tutor/contract';
+import { noteDocSchema, scratchEvidenceSchema, type ScratchEvidence } from '@tutor/contract';
 import { z } from 'zod';
 
 const artifactSchema = z.object({
@@ -30,6 +31,11 @@ export function ensureSubmittedEvidenceSchema(db: Database.Database) {
     namespace_id TEXT NOT NULL, run_id TEXT NOT NULL, node_id TEXT NOT NULL, delivery_id TEXT NOT NULL,
     scratch_json TEXT NOT NULL, ink_ref_json TEXT, ink_unverified INTEGER NOT NULL,
     PRIMARY KEY(namespace_id, run_id, node_id, delivery_id)
+  );
+  CREATE TABLE IF NOT EXISTS host_native_submission_scratch (
+    namespace_id TEXT NOT NULL, run_id TEXT NOT NULL, node_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+    command_hash TEXT NOT NULL, scratch_json TEXT NOT NULL,
+    PRIMARY KEY(namespace_id, run_id, node_id, operation_id, command_hash)
   )`);
 }
 
@@ -40,6 +46,31 @@ export function restoreSubmittedEvidence(db: Database.Database, scope: Scope, de
   const ink = input.ink && artifactSchema.parse(input.ink);
   db.prepare('INSERT OR IGNORE INTO host_submitted_evidence VALUES (?,?,?,?,?,?,?)')
     .run(...key(scope), deliveryId, JSON.stringify(scratch), ink ? JSON.stringify(ink) : null, Number(input.inkUnverified));
+}
+
+/** Prestage the original before Kernel submission. The exact committed delivery hash is
+ * required on read, so a rejected command never exposes a scratch snapshot. */
+export function stageNativeSubmissionScratch(
+  db: Database.Database, scope: Scope,
+  command: Extract<KernelCommand, { kind: 'submit_delivery' }>,
+  draft: { readonly revision: number; readonly draft: unknown } | undefined,
+) {
+  const document = draft ? noteDocSchema.parse(draft.draft) : null;
+  const bodySha256 = document && createHash('sha256').update(JSON.stringify(document)).digest('hex');
+  const scratch = scratchEvidenceSchema.parse(draft && bodySha256 && document?.ink.strokes.length ? {
+    state: 'frozen',
+    versionId: createHash('sha256').update(JSON.stringify([...key(scope), draft.revision, bodySha256])).digest('hex'),
+    revision: draft.revision, bodySha256, document,
+  } : { state: 'none' });
+  db.prepare('INSERT OR IGNORE INTO host_native_submission_scratch VALUES (?,?,?,?,?,?)')
+    .run(...key(scope), command.operationId, computeJcsDigest(command), JSON.stringify(scratch));
+}
+
+function readNativeSubmissionScratch(db: Database.Database, scope: Scope, delivery: DeliveryFact) {
+  const row = z.object({ scratch_json: z.string() }).optional().parse(db.prepare(`SELECT scratch_json FROM host_native_submission_scratch
+    WHERE namespace_id=? AND run_id=? AND node_id=? AND operation_id=? AND command_hash=?`)
+    .get(...key(scope), delivery.operationId, delivery.payloadHash));
+  return row ? scratchEvidenceSchema.parse(JSON.parse(row.scratch_json)) : undefined;
 }
 
 function importedEvidence(db: Database.Database, scope: Scope, deliveryId: string) {
@@ -60,7 +91,8 @@ export function submittedInkRefs(db: Database.Database, scope: Scope, delivery: 
 export async function readSubmittedEvidence(handle: RestartableOwnClassKernel, db: Database.Database, scope: Scope, delivery?: DeliveryFact) {
   const imported = delivery && importedEvidence(db, scope, delivery.factId);
   const scratchEvidence = imported ? scratchEvidenceSchema.parse(JSON.parse(imported.scratch_json))
-    : scratchEvidenceSchema.parse({ state: delivery ? 'legacy_unverified' : 'none' });
+    : delivery ? readNativeSubmissionScratch(db, scope, delivery) ?? { state: 'legacy_unverified' as const }
+      : { state: 'none' as const };
   const inkRefs = delivery ? submittedInkRefs(db, scope, delivery) : [];
   const inkRef = inkRefs.length === 1 ? inkRefs[0] : undefined;
   const driver = inkRef && handle.app.artifactDrivers.get(`${inkRef.driverId}@${inkRef.driverVersion}`);
@@ -71,8 +103,9 @@ export async function readSubmittedEvidence(handle: RestartableOwnClassKernel, d
 }
 
 export function eraseSubmittedEvidence(db: Database.Database, namespaceId: string, runId: string) {
-  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_submitted_evidence'").get()) {
-    db.prepare('DELETE FROM host_submitted_evidence WHERE namespace_id=? AND run_id=?').run(namespaceId, runId);
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+  for (const table of ['host_submitted_evidence', 'host_native_submission_scratch']) {
+    if (exists.get(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id=? AND run_id=?`).run(namespaceId, runId);
   }
 }
 

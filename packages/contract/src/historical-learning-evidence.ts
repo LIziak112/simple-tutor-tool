@@ -32,3 +32,10 @@ export const scratchEvidenceSchema = z.discriminatedUnion("state", [
 ]);
 export type ScratchEvidence = z.infer<typeof scratchEvidenceSchema>;
 export const submittedInkStateSchema = z.enum(["none", "frozen", "legacy_unverified"]);
+
+/** Independently editable native scratch; delivery records only a sealed snapshot. */
+export const writeKernelScratchDraftSchema = z.strictObject({
+  expectedRevision: z.number().int().nonnegative(),
+  mutationId: z.string().regex(/^[0-9A-Za-z_.:-]{1,128}$/u),
+  document: noteDocSchema,
+});

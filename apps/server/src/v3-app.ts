@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { writeKernelAnswerDraftSchema } from '@tutor/contract';
+import { noteDocSchema, writeKernelAnswerDraftSchema, writeKernelScratchDraftSchema } from '@tutor/contract';
 import {
   allowsHistoricalGraceDelivery, isHistoricalTimedRun, projectHistoricalGraceView,
   readAnswerDraft, readHistoricalGraceView, saveAnswerDraft,
@@ -33,6 +33,7 @@ import {
   type KernelCommand,
   type KernelErrorCode,
   type NamespaceId,
+  type NodeId,
   type RunId,
 } from '@learning-kernel/core';
 import {
@@ -58,7 +59,7 @@ import { mountMcpRoutes } from './mcp-routes.js';
 import { FormalAiTaskService } from './formal-ai-task-service.js';
 import { AttemptReviewService } from './attempt-review-service.js';
 import { mountAttemptReviewRoutes } from './attempt-review-routes.js';
-import { submittedInkRefs } from './host-submitted-evidence.js';
+import { stageNativeSubmissionScratch, submittedInkRefs } from './host-submitted-evidence.js';
 import { HostBlobErasure } from './host-blob-erasure.js';
 import { HostMemoDurabilityStore } from './host-memo-store.js';
 import { HostMemoService } from './host-memo-service.js';
@@ -447,6 +448,17 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
     }
     const db = handle.app.kernel.store.db;
+    if (cmd.kind === 'submit_delivery' && anchor?.namespaceId === auth.actor.namespaceId && anchor.learnerId === auth.actor.principalId) {
+      const view = await handle.app.kernel.engine.getView(auth.actor, urlRunId);
+      if (!view.ok) return c.json(view, statusForKernelError(view.error.code));
+      const node = view.value.nodes?.[cmd.nodeId];
+      const prior = node?.attempts?.some(attempt => attempt.deliveries.some(delivery => delivery.operationId === cmd.operationId));
+      if (node && !prior) {
+        const scope = { namespaceId: auth.actor.namespaceId, runId: urlRunId, nodeId: cmd.nodeId };
+        const scratchKey = [scope.namespaceId, anchor.learnerOpaqueId, scope.runId, scope.nodeId, 'scratch'].join('|');
+        stageNativeSubmissionScratch(db, scope, cmd, multiKernel.annotationStore.getAnnotation(scratchKey));
+      }
+    }
     if (cmd.kind === 'submit_delivery' && anchor && isHistoricalTimedRun(db, anchor)) {
       const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
       if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
@@ -500,6 +512,46 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     if (!input.success) return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
     const result = saveAnswerDraft(db, scope, input.data, clock.nowIso());
     return c.json({ ok: result.status === 'saved', data: result.draft }, result.status === 'saved' ? 200 : 409);
+  });
+
+  app.on(['GET', 'PUT'], '/api/v3/scratch-drafts/:runId/:nodeId', async (c) => {
+    if (isMaintenanceBusy()) return c.json({ ok: false, error: 'CAPABILITY_UNAVAILABLE' }, 503);
+    const authentication = resolvePortalAndActor(c);
+    if (!authentication.ok) return c.json({ ok: false, error: 'UNAUTHORIZED' }, authentication.status);
+    const actor = authentication.actor;
+    if (actor.hostMeta?.['role'] !== 'student') return c.json({ ok: false, error: 'UNAUTHORIZED' }, 403);
+    const writing = c.req.method === 'PUT';
+    const runId = c.req.param('runId');
+    const rawNode = c.req.param('nodeId');
+    if (!isValidRunId(runId) || !KERNEL_ID_PATTERN.test(rawNode)) return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
+    const anchor = handle.app.kernel.engine.getRunAnchor(runId);
+    if (!anchor || anchor.namespaceId !== actor.namespaceId || anchor.learnerId !== actor.principalId) {
+      return c.json({ ok: false, error: 'UNAUTHORIZED' }, 403);
+    }
+    await authorizeLearningRun(actor, runId, writing ? 'submit_delivery' : undefined);
+    const view = await handle.app.kernel.engine.getView(actor, runId);
+    if (!view.ok) return c.json(view, statusForKernelError(view.error.code));
+    const nodeId = rawNode as NodeId;
+    if (!view.value.nodes?.[nodeId]) return c.json({ ok: false, error: 'NOT_FOUND' }, 404);
+    const scopeKey = [actor.namespaceId, anchor.learnerOpaqueId, runId, nodeId, 'scratch'].join('|');
+    const store = multiKernel.annotationStore;
+    c.header('Cache-Control', 'private, no-store');
+    if (!writing) {
+      const draft = store.getAnnotation(scopeKey);
+      return c.json({ ok: true, value: draft ? { revision: draft.revision, document: noteDocSchema.parse(draft.draft) }
+        : { revision: 0, document: null } });
+    }
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
+    const write = writeKernelScratchDraftSchema.safeParse(body.data);
+    if (!write.success) return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
+    const result = store.saveAnnotation({
+      scopeKey, namespaceId: actor.namespaceId, learnerOpaqueId: anchor.learnerOpaqueId, runId, nodeId,
+      originErasureSeq: multiKernel.authorityStore.getLatestErasureSeq() + 1,
+      expectedRevision: write.data.expectedRevision, mutationId: write.data.mutationId, payloadSchemaVersion: 1,
+      draft: write.data.document, nowMs: Date.parse(clock.nowIso()),
+    });
+    return c.json({ ok: result.status === 'saved', value: result }, result.status === 'saved' ? 200 : 409);
   });
 
   app.get('/api/kernel/runs/:runId/view', async (c) => {
