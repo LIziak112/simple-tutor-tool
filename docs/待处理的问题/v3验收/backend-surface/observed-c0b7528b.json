@@ -1,0 +1,920 @@
+{
+  "learning": {
+    "controls": {
+      "wrongByRound": [
+        [
+          "同题再错",
+          "作业独错"
+        ],
+        [
+          "同题再错",
+          "课程独错"
+        ]
+      ],
+      "submitted": [
+        "2026-11-18T02:00:13.000Z",
+        "2026-11-18T03:00:26.000Z"
+      ],
+      "matrix": [
+        1,
+        33,
+        "graded"
+      ],
+      "restartEqual": true
+    },
+    "results": [
+      {
+        "id": "review-representative",
+        "pass": false,
+        "expected": {
+          "total": 3,
+          "rows": [
+            "作业独错",
+            "同题再错",
+            "课程独错"
+          ],
+          "representative": [
+            "课程:1"
+          ]
+        },
+        "actual": {
+          "total": 4,
+          "rows": [
+            "作业独错",
+            "同题再错",
+            "同题再错",
+            "课程独错"
+          ],
+          "representative": [
+            "作业:0",
+            "课程:0"
+          ]
+        }
+      },
+      {
+        "id": "review-kind",
+        "pass": false,
+        "expected": [
+          [],
+          []
+        ],
+        "actual": [
+          [
+            "作业独错",
+            "同题再错",
+            "同题再错",
+            "课程独错"
+          ],
+          [
+            "作业独错",
+            "同题再错",
+            "同题再错",
+            "课程独错"
+          ]
+        ]
+      },
+      {
+        "id": "review-scope",
+        "pass": false,
+        "expected": [
+          [
+            "同题再错",
+            "课程独错"
+          ],
+          [
+            "同题再错",
+            "课程独错"
+          ],
+          [
+            "作业独错",
+            "同题再错"
+          ]
+        ],
+        "actual": [
+          [
+            "作业独错",
+            "同题再错",
+            "同题再错",
+            "课程独错"
+          ],
+          [
+            "作业独错",
+            "同题再错",
+            "同题再错",
+            "课程独错"
+          ],
+          [
+            "作业独错",
+            "同题再错",
+            "同题再错",
+            "课程独错"
+          ]
+        ]
+      },
+      {
+        "id": "review-pages",
+        "pass": false,
+        "expected": {
+          "totals": 3,
+          "sizes": [
+            1,
+            1,
+            1
+          ],
+          "rows": [
+            "作业独错",
+            "同题再错",
+            "课程独错"
+          ]
+        },
+        "actual": {
+          "totals": 4,
+          "sizes": [
+            4
+          ],
+          "rows": [
+            "作业独错",
+            "同题再错",
+            "同题再错",
+            "课程独错"
+          ]
+        }
+      },
+      {
+        "id": "record-pages",
+        "pass": false,
+        "expected": [
+          [
+            "课程"
+          ],
+          [
+            "作业"
+          ],
+          [
+            "课程"
+          ]
+        ],
+        "actual": [
+          [
+            "课程",
+            "作业"
+          ],
+          [
+            "课程",
+            "作业"
+          ],
+          [
+            "课程",
+            "作业"
+          ]
+        ]
+      },
+      {
+        "id": "course-progress",
+        "pass": false,
+        "expected": [
+          [
+            1,
+            1,
+            33,
+            1,
+            "课程"
+          ]
+        ],
+        "actual": []
+      },
+      {
+        "id": "course-detail",
+        "pass": false,
+        "expected": {
+          "hasAttempts": true,
+          "questionCount": 3
+        },
+        "actual": {
+          "hasAttempts": false,
+          "questionCount": 1
+        }
+      },
+      {
+        "id": "course-preview",
+        "pass": false,
+        "expected": [
+          200,
+          true
+        ],
+        "actual": [
+          404,
+          false
+        ]
+      },
+      {
+        "id": "source-coordinate",
+        "pass": false,
+        "expected": [
+          3,
+          3,
+          true
+        ],
+        "actual": [
+          1,
+          1,
+          false
+        ]
+      }
+    ]
+  },
+  "learningFacts": {
+    "controls": {
+      "judgedRows": 2,
+      "onlySecondWrong": true
+    },
+    "status": {
+      "flag": 404,
+      "correction": 404
+    },
+    "results": [
+      {
+        "id": "review-positive-facts",
+        "pass": false,
+        "expected": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false,
+          false,
+          false
+        ]
+      }
+    ]
+  },
+  "catalog": {
+    "controls": {
+      "units": [
+        "audit_in",
+        "audit_out"
+      ],
+      "lectures": [
+        "乙讲义",
+        "甲讲义"
+      ],
+      "studentRead": true,
+      "restoredUnit": true,
+      "restartEqual": true
+    },
+    "results": [
+      {
+        "id": "folder-count",
+        "pass": false,
+        "expected": [
+          1,
+          1
+        ],
+        "actual": [
+          0,
+          0
+        ]
+      },
+      {
+        "id": "library-filter",
+        "pass": false,
+        "expected": [
+          [
+            "甲讲义"
+          ],
+          [
+            "乙讲义"
+          ],
+          [
+            "乙讲义"
+          ],
+          [
+            "audit_out"
+          ]
+        ],
+        "actual": [
+          [
+            "乙讲义",
+            "甲讲义"
+          ],
+          [
+            "乙讲义",
+            "甲讲义"
+          ],
+          [
+            "乙讲义",
+            "甲讲义"
+          ],
+          [
+            "audit_in",
+            "audit_out"
+          ]
+        ]
+      },
+      {
+        "id": "lecture-usage",
+        "pass": false,
+        "expected": 1,
+        "actual": 0
+      },
+      {
+        "id": "batch-course-picker",
+        "pass": false,
+        "expected": true,
+        "actual": false
+      },
+      {
+        "id": "library-bin",
+        "pass": false,
+        "expected": [
+          "audit_out"
+        ],
+        "actual": [
+          "audit_in"
+        ]
+      },
+      {
+        "id": "folder-delete",
+        "pass": false,
+        "expected": [
+          1,
+          1,
+          true,
+          true
+        ],
+        "actual": [
+          null,
+          null,
+          false,
+          false
+        ]
+      },
+      {
+        "id": "library-actions",
+        "pass": false,
+        "expected": [
+          true,
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false,
+          false
+        ]
+      },
+      {
+        "id": "course-item-visibility",
+        "pass": false,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false
+        ]
+      },
+      {
+        "id": "lecture-receipt",
+        "pass": false,
+        "expected": [
+          [
+            1,
+            true
+          ],
+          [
+            0,
+            true
+          ]
+        ],
+        "actual": [
+          [
+            0,
+            false
+          ],
+          [
+            0,
+            false
+          ]
+        ]
+      }
+    ],
+    "status": {
+      "unitEdit": 404,
+      "lectureUsage": 404,
+      "unitExport": 404,
+      "itemEdit": 404
+    }
+  },
+  "settings": {
+    "controls": {
+      "feedback": {
+        "practiceFeedbackPolicy": "after_attempt",
+        "studentSelfReviewEnabled": true
+      },
+      "capability": {
+        "enabledCapabilities": [
+          "ink"
+        ]
+      },
+      "deviceCounts": [
+        1,
+        1
+      ],
+      "adminListTracksStatus": true,
+      "personalPairedSession": true,
+      "connectionCreateReadDelete": true
+    },
+    "results": [
+      {
+        "id": "teacher-ink-revision",
+        "pass": false,
+        "expected": [
+          409,
+          "新笔",
+          2
+        ],
+        "actual": [
+          200,
+          "旧窗口",
+          2
+        ]
+      },
+      {
+        "id": "student-ink-revision",
+        "pass": false,
+        "expected": [
+          409,
+          "新笔",
+          2
+        ],
+        "actual": [
+          200,
+          "旧窗口",
+          2
+        ]
+      },
+      {
+        "id": "admin-create",
+        "pass": false,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false
+        ]
+      },
+      {
+        "id": "admin-state-receipts",
+        "pass": false,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false
+        ]
+      },
+      {
+        "id": "admin-account-actions",
+        "pass": false,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false
+        ]
+      },
+      {
+        "id": "ai-connection-test",
+        "pass": false,
+        "expected": true,
+        "actual": false
+      }
+    ],
+    "status": {
+      "createGenerated": 400,
+      "createSupplied": 201,
+      "disable": 200,
+      "enable": 200,
+      "rename": 404,
+      "reset": 404,
+      "testConnection": 404
+    },
+    "tools": {
+      "teacher": [
+        "add_course_content",
+        "create_assignment",
+        "delete_assignment",
+        "describe_capabilities",
+        "get_course_catalog",
+        "get_dsl_spec",
+        "get_lecture",
+        "get_library_catalog",
+        "get_question_learning_record",
+        "get_question_stats",
+        "get_report",
+        "get_student_learning_pack",
+        "get_unit",
+        "import_markdown",
+        "import_zip",
+        "lint_markdown",
+        "list_assignments",
+        "list_courses",
+        "list_students",
+        "manage_course_catalog",
+        "query_student_attempts",
+        "query_student_responses",
+        "save_report",
+        "search_questions",
+        "upload_image"
+      ],
+      "student": [
+        "add_memo",
+        "claim_ai_task",
+        "claim_attempt_review",
+        "create_wrong_practice",
+        "describe_capabilities",
+        "get_memo_media",
+        "get_question_learning_record",
+        "list_my_ai_tasks",
+        "query_student_attempts",
+        "query_student_responses",
+        "submit_ai_reply",
+        "submit_attempt_review_result"
+      ],
+      "personal": [
+        "add_course_content",
+        "add_memo",
+        "claim_ai_task",
+        "claim_attempt_review",
+        "create_wrong_practice",
+        "describe_capabilities",
+        "get_course_catalog",
+        "get_dsl_spec",
+        "get_lecture",
+        "get_library_catalog",
+        "get_memo_media",
+        "get_question_learning_record",
+        "get_student_learning_pack",
+        "get_unit",
+        "import_markdown",
+        "import_zip",
+        "lint_markdown",
+        "list_courses",
+        "list_my_ai_tasks",
+        "manage_course_catalog",
+        "query_student_attempts",
+        "query_student_responses",
+        "search_questions",
+        "submit_ai_reply",
+        "submit_attempt_review_result",
+        "upload_image"
+      ]
+    }
+  },
+  "workflows": {
+    "controls": {
+      "importedQuestions": 2,
+      "withUnit": [
+        1,
+        100,
+        1
+      ],
+      "promptAndButtonCurrentWrite": true
+    },
+    "results": [
+      {
+        "id": "embedded-lesson",
+        "pass": false,
+        "expected": [
+          2,
+          true
+        ],
+        "actual": [
+          0,
+          false
+        ]
+      },
+      {
+        "id": "lesson-restart",
+        "pass": false,
+        "expected": [
+          true,
+          2
+        ],
+        "actual": [
+          false,
+          1
+        ]
+      },
+      {
+        "id": "batch-move",
+        "pass": false,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false
+        ]
+      },
+      {
+        "id": "ai-settings",
+        "pass": false,
+        "expected": [
+          true,
+          true,
+          true,
+          "guided_only",
+          "请分两步讲解"
+        ],
+        "actual": [
+          false,
+          false,
+          false,
+          null,
+          "请分两步讲解"
+        ]
+      },
+      {
+        "id": "ai-override",
+        "pass": false,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false
+        ]
+      },
+      {
+        "id": "teacher-prompt-revision",
+        "pass": false,
+        "expected": [
+          409,
+          "第一稿"
+        ],
+        "actual": [
+          200,
+          "迟到稿"
+        ]
+      },
+      {
+        "id": "student-prompt-revision",
+        "pass": false,
+        "expected": [
+          409,
+          "第一稿"
+        ],
+        "actual": [
+          200,
+          "迟到稿"
+        ]
+      },
+      {
+        "id": "quick-button-revision",
+        "pass": false,
+        "expected": [
+          409,
+          "首个按钮"
+        ],
+        "actual": [
+          200,
+          "旧按钮"
+        ]
+      }
+    ],
+    "status": {
+      "lessonOnly": 404,
+      "restart": 404,
+      "batchMove": 404
+    }
+  },
+  "operations": {
+    "controls": {
+      "healthAndSdkRoster": true,
+      "ownMemoEdit": true,
+      "folderOrderAndRemovals": true,
+      "assignmentBeforeAfter": true,
+      "studentWholeProfile": true,
+      "newStudentLink": true
+    },
+    "results": [
+      {
+        "id": "folder-rename-receipt",
+        "pass": false,
+        "expected": [
+          true,
+          true,
+          true
+        ],
+        "actual": [
+          true,
+          false,
+          false
+        ]
+      },
+      {
+        "id": "catalog-item-order",
+        "pass": true,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          true,
+          true
+        ]
+      }
+    ]
+  },
+  "authoring": {
+    "controls": {
+      "unitQuestions": 2,
+      "lectureInLibrary": true
+    },
+    "status": {
+      "rules.md": 404,
+      "example.md": 404,
+      "prompt.md": 404,
+      "questionRead": 404,
+      "questionWrite": 404,
+      "questionAgain": 404,
+      "questionOrder": 404,
+      "lectureRead": 404,
+      "lectureWrite": 404,
+      "lectureAgain": 404,
+      "unitsPack": 404,
+      "lecturesPack": 404,
+      "questionDelete": 404,
+      "lectureDelete": 404
+    },
+    "results": [
+      {
+        "id": "author-spec-docs",
+        "pass": false,
+        "expected": [
+          true,
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false,
+          false
+        ]
+      },
+      {
+        "id": "author-question-edit",
+        "pass": false,
+        "expected": [
+          true,
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false,
+          false
+        ]
+      },
+      {
+        "id": "author-question-order",
+        "pass": false,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false
+        ]
+      },
+      {
+        "id": "author-lecture-edit",
+        "pass": false,
+        "expected": [
+          true,
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false,
+          false
+        ]
+      },
+      {
+        "id": "resource-pack-export",
+        "pass": false,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false
+        ]
+      },
+      {
+        "id": "author-question-delete",
+        "pass": false,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false
+        ]
+      },
+      {
+        "id": "lecture-trash-roundtrip",
+        "pass": false,
+        "expected": [
+          true,
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false,
+          false
+        ]
+      }
+    ]
+  },
+  "personal": {
+    "controls": {
+      "pair": true,
+      "visibleUnit": true,
+      "kernelQuestionCount": 1,
+      "submittedRecord": true,
+      "contextMatches": true,
+      "logoutAlias": true
+    },
+    "status": {
+      "landing": 404,
+      "record": 404
+    },
+    "results": [
+      {
+        "id": "personal-learning-consumers",
+        "pass": false,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false
+        ]
+      }
+    ]
+  },
+  "diagnostics": {
+    "controls": {
+      "savedConnection": true,
+      "offlineOnly": true
+    },
+    "status": {
+      "models": 404,
+      "probe": 404
+    },
+    "results": [
+      {
+        "id": "ai-draft-diagnostics",
+        "pass": false,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          false,
+          false
+        ]
+      }
+    ]
+  },
+  "deviceReceipts": {
+    "controls": {
+      "student-device": true,
+      "student-unassigned": true,
+      "teacher-device": true,
+      "teacher-unassigned": true
+    },
+    "results": []
+  }
+}
