@@ -11,10 +11,11 @@ import type {
   ReorderRequest,
 } from "@tutor/contract";
 export interface ContentPorts {
-  fetchQuestionDetail(id: string): Promise<QuestionDetail>;
+  fetchQuestionDetail(id: string, unitId?: string): Promise<QuestionDetail>;
   updateQuestion(
     id: string,
     request: QuestionUpdateRequest,
+    unitId?: string,
   ): Promise<QuestionUpdateData>;
   deleteQuestionApi(id: string): Promise<null>;
   fetchLectureDetail(id: string): Promise<LectureDetail>;

@@ -50,7 +50,7 @@ it("加载中可关闭，卸载后的迟到模块不重新打开抽屉", async (
   });
   const close = vi.fn();
   const view = render(
-    <ContentEditLoader kind="question" id="q1" onClose={close} />,
+    <ContentEditLoader kind="question" id="q1" unitId="unit-a" onClose={close} />,
   );
   expect(
     await screen.findByRole("dialog", { name: "正在加载编辑器…" }),

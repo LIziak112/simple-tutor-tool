@@ -561,8 +561,13 @@ export const contentTreeOkSchema = apiOkExtend(contentTreeSchema);
 
 // ---------- T1.12：单条编辑 / 删除 / 排序 / 课程 CRUD ----------
 
+/** GET/PUT /api/teacher/questions/:id：unitId 使用资源库单元 ID，缺省时仅接受唯一题号。 */
+export const questionAuthoringQuerySchema = z.object({
+  unitId: z.string().min(1).optional(),
+});
+
 /**
- * GET /api/teacher/questions/:id 响应 data：编辑抽屉按 id 取题目完整内容。
+ * GET /api/teacher/questions/:id 响应 data：编辑抽屉按所属资源单元和题号取题目完整内容。
  * sourceMd 为该题原始 Markdown 片段（::::question 容器），编辑提交即此格式；
  * order/unitId 供前端本地 lint 复现缺省 id（questionStartNumber = order + 1）。
  */

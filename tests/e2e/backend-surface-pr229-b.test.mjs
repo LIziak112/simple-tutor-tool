@@ -190,6 +190,98 @@ test('#235 authoring revisions keep frozen answers, and both real teaching packs
   assert.match((await teacher.data(lectureApi(la))).markdown, /保存后的内容/);
 });
 
+test('#235 same DSL question ID can be opened and revised by its own library unit', async t => {
+  const app = await loopback(t);
+  const teacher = await app.teacher('b_duplicate_owner');
+  const stranger = await app.teacher('b_duplicate_other');
+  const student = await app.student(teacher);
+  const alphaSecret = '未公布甲题解析';
+  const betaSecret = '未公布乙题解析';
+  const withSolution = (stem, solution) => question('shared_q', stem)
+    .replace(/\n::::$/, `\n:::solution\n${solution}\n:::\n::::`);
+  const prepare = async (label, source, solution) => {
+    const markdown = `---\nkind: practice\nunit: ${label}\n---\n\n${withSolution(source, solution)}\n`;
+    const { unitId } = await upload(teacher, markdown);
+    return { id: unitId, label, source };
+  };
+  const alpha = await prepare('duplicate_alpha', '甲单元独有原文', alphaSecret);
+  const beta = await prepare('duplicate_beta', '乙单元独有原文', betaSecret);
+  const unique = (await upload(teacher, practice('duplicate_unique', '唯一题对照'))).unitId;
+  const legacy = questionApi('shared_q');
+  const query = unit => `${legacy}?${new URLSearchParams({ unitId: unit.id })}`;
+  const read = unit => teacher.data(query(unit));
+  const revisedStem = '仅甲单元修订';
+  const revision = withSolution(revisedStem, alphaSecret);
+
+  for (const method of ['GET', 'PUT']) {
+    const response = await teacher.raw(legacy, method, method === 'PUT' ? { sourceMd: revision } : undefined);
+    assert.equal(response.status, 422);
+    assert.equal((await response.json()).error, 'QUESTION_AMBIGUOUS');
+  }
+  const uniquePath = questionApi('duplicate_unique_1');
+  const uniqueBefore = await teacher.data(uniquePath);
+  assert.equal(uniqueBefore.unitId, unique);
+  const uniqueUpdate = await teacher.data(uniquePath, 'PUT', { sourceMd: question('duplicate_unique_1', '唯一题合法修改') });
+  assert.deepEqual([uniqueUpdate.id, uniqueUpdate.version], [uniqueBefore.id, 2]);
+  for (const method of ['GET', 'PUT']) {
+    const payload = method === 'PUT' ? { sourceMd: revision } : undefined;
+    assert.equal((await stranger.raw(query(alpha), method, payload)).status, 404);
+    assert.equal((await student.raw(query(alpha), method, payload)).status, 401);
+    assert.equal((await teacher.raw(uniquePath + '?unitId=' + alpha.id, method, payload)).status, 404);
+  }
+  assert.equal((await teacher.raw(legacy + '?unitId=')).status, 400);
+
+  const before = await Promise.all([read(alpha), read(beta)]);
+  assert.deepEqual(before.map(x => [x.id, x.unitId, x.version]), [
+    ['shared_q', alpha.id, 1], ['shared_q', beta.id, 1],
+  ]);
+  assert.match(before[0].sourceMd, new RegExp(alphaSecret));
+  assert.match(before[1].sourceMd, new RegExp(betaSecret));
+
+  const course = await teacher.data('/api/teacher/courses', 'POST', { name: '同题号冻结对照课' });
+  const coursePath = '/api/teacher/courses/' + course.id;
+  await teacher.data(coursePath + '/members', 'POST', { studentIds: [student.id] });
+  await items(teacher, course.id, [{ kind: 'unit', refId: alpha.id }]);
+  const entry = `/api/student/courses/${course.id}/units/${alpha.id}`;
+  const frozen = await student.data(entry + '/attempt', 'POST', {});
+  const kernelPath = '/api/kernel/runs/' + frozen.runId;
+  const bootstrap = () => student.data(kernelPath + '/bootstrap');
+  const draft = await bootstrap();
+  const unpublished = JSON.stringify(draft);
+  assert.match(unpublished, /甲单元独有原文/);
+  assert.doesNotMatch(unpublished, /未公布甲题解析|未公布乙题解析|::::question/);
+  const [node] = draft.spec.nodes;
+  await student.data(kernelPath + '/commands', 'POST', {
+    kind: 'submit_delivery', operationId: randomUUID(), runId: frozen.runId, nodeId: node.nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: 'A' } }],
+  });
+  await student.data(entry + '/submit', 'POST', { runId: frozen.runId });
+  const sealed = await bootstrap();
+
+  if (chromium) {
+    app.browser({ action: 'duplicate-question', cookie: teacher.cookie, units: [alpha, beta], revision, revisedStem });
+  } else {
+    const receipt = await teacher.data(query(alpha), 'PUT', { sourceMd: revision });
+    assert.deepEqual([receipt.id, receipt.version], ['shared_q', 2]);
+  }
+  const changed = await read(alpha);
+  assert.deepEqual([changed.id, changed.unitId, changed.version], ['shared_q', alpha.id, 2]);
+  assert.match(changed.sourceMd, new RegExp(revisedStem));
+  assert.deepEqual(await read(beta), before[1]);
+
+  assert.notEqual(await app.restart(), app.pid);
+  assert.deepEqual(await read(alpha), changed);
+  assert.deepEqual(await read(beta), before[1]);
+  assert.equal((await stranger.raw(query(alpha))).status, 404);
+  const reread = await bootstrap();
+  assert.deepEqual([reread.spec, reread.publicItems], [sealed.spec, sealed.publicItems]);
+  assert.doesNotMatch(JSON.stringify(reread), new RegExp(revisedStem));
+  const record = await student.data('/api/student/attempts/' + frozen.attemptId + '/context');
+  assert.equal(record.runId, frozen.runId);
+  assert(record.submittedAt);
+});
+
 test('#233 mounted personal pages use one owned frozen run and never send the old reads', { skip: !chromium }, async t => {
   const app = await loopback(t);
   const invite = randomUUID();

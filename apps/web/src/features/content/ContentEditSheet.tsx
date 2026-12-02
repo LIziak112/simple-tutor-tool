@@ -39,19 +39,24 @@ function warn(line: number, message: string): LintIssue {
 
 export interface QuestionEditSheetProps {
   questionId: string;
+  unitId?: string;
   onClose: () => void;
 }
 
 export function QuestionEditSheet({
   questionId,
+  unitId,
   onClose,
 }: QuestionEditSheetProps) {
   const { fetchQuestionDetail, updateQuestion } = usePortalClients();
 
   const queryClient = useQueryClient();
+  const questionKey = ["teacher", "question", questionId, unitId ?? null] as const;
   const detailQuery = useQuery({
-    queryKey: ["teacher", "question", questionId] as const,
-    queryFn: () => fetchQuestionDetail(questionId),
+    queryKey: questionKey,
+    queryFn: () => unitId === undefined
+      ? fetchQuestionDetail(questionId)
+      : fetchQuestionDetail(questionId, unitId),
     retry: false,
   });
 
@@ -126,14 +131,14 @@ export function QuestionEditSheet({
   }, [detailQuery.data, debouncedText]);
 
   const saveMutation = useMutation({
-    mutationFn: () => updateQuestion(questionId, { sourceMd: text }),
+    mutationFn: () => updateQuestion(questionId, { sourceMd: text }, unitId),
     onSuccess: (result) => {
       setServerIssues(null);
       setServerError(null);
       void queryClient.invalidateQueries({ queryKey: contentTreeKey });
       void queryClient.invalidateQueries({ queryKey: ["teacher", "library"] });
       void queryClient.invalidateQueries({
-        queryKey: ["teacher", "question", questionId],
+        queryKey: questionKey,
       });
       setSavedHint(`已保存为 v${result.version}（题目 id 不变）`);
     },

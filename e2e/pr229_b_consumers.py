@@ -102,6 +102,43 @@ def mounted(browser, case):
             expect(page.get_by_role("button", name="编辑题目 author_scope_2", exact=True)).to_be_visible()
             expect(edit).to_have_count(0)
             return {}
+        if case["action"] == "duplicate-question":
+            cookie = case["cookie"].split("=", 1)
+            context.add_cookies([{"name": cookie[0], "value": cookie[1], "url": origin}])
+            page.goto(origin + "/t/library")
+            dialog = page.get_by_role("dialog")
+            editor = dialog.locator(".cm-content")
+            question_path = "/api/teacher/questions/shared_q"
+
+            def response_for(response, method):
+                return urlsplit(response.url).path == question_path and response.request.method == method
+
+            def assert_scope(response, unit):
+                assert response.ok, (response.status, response.json().get("error"))
+                assert parse_qs(urlsplit(response.url).query) == {"unitId": [unit["id"]]}
+                return response.json()["data"]
+
+            for index, unit in enumerate(case["units"]):
+                title = page.get_by_test_id("unit-title").filter(has_text=re.compile("^" + re.escape(unit["label"]) + "$"))
+                details = page.locator("details").filter(has=title)
+                details.locator("summary").click()
+                with page.expect_response(lambda response: response_for(response, "GET")) as opened:
+                    details.get_by_role("button", name="编辑题目 shared_q", exact=True).click()
+                record = assert_scope(opened.value, unit)
+                assert (record["id"], record["unitId"], record["version"]) == ("shared_q", unit["id"], 1)
+                expect(editor).to_contain_text(unit["source"])
+                expect(editor).not_to_contain_text(case["units"][1 - index]["source"])
+                if index == 0:
+                    editor.fill(case["revision"])
+                    with page.expect_response(lambda response: response_for(response, "PUT")) as saved:
+                        dialog.get_by_role("button", name="保存", exact=True).click()
+                    receipt = assert_scope(saved.value, unit)
+                    assert (receipt["id"], receipt["version"]) == ("shared_q", 2)
+                    expect(dialog.get_by_role("status")).to_contain_text("已保存为 v2")
+                else:
+                    expect(editor).not_to_contain_text(case["revisedStem"])
+                dialog.get_by_role("button", name="关闭", exact=True).last.click()
+            return {}
         login(page, origin, case)
         unit_path = f"/p/learn/courses/{case['courseId']}/units/{case['unitId']}"
         old_unit_path = unit_path.replace("/p/learn/", "/api/student/")

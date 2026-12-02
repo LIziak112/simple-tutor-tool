@@ -132,9 +132,10 @@ export function LibraryPage() {
     selectAllUnits,
   } = useLibraryViewState();
 
-  const [editingQuestionId, setEditingQuestionId] = useState<string | null>(
-    null,
-  );
+  const [editingQuestion, setEditingQuestion] = useState<{
+    id: string;
+    unitId: string;
+  } | null>(null);
   const [editingLectureId, setEditingLectureId] = useState<string | null>(null);
   const [detailUnitId, setDetailUnitId] = useState<string | null>(null);
   const [deletingQuestion, setDeletingQuestion] = useState<{
@@ -555,7 +556,7 @@ export function LibraryPage() {
               onDelete={(unit) =>
                 setDeleting({ kind: "unit", id: unit.id, name: unit.title })
               }
-              onEditQuestion={setEditingQuestionId}
+              onEditQuestion={(id, unitId) => setEditingQuestion({ id, unitId })}
               onDeleteQuestion={(id) => setDeletingQuestion({ id })}
               onBatchMove={() =>
                 setBatchMove({ kind: "unit", ids: [...selectedUnits] })
@@ -578,11 +579,12 @@ export function LibraryPage() {
         </div>
       </div>
 
-      {editingQuestionId !== null ? (
+      {editingQuestion !== null ? (
         <ContentEditLoader
           kind="question"
-          id={editingQuestionId}
-          onClose={() => setEditingQuestionId(null)}
+          id={editingQuestion.id}
+          unitId={editingQuestion.unitId}
+          onClose={() => setEditingQuestion(null)}
         />
       ) : null}
       {editingLectureId !== null ? (
@@ -927,7 +929,7 @@ function UnitListView({
   onExport: (id: string) => void;
   onExportPack: (id: string) => void;
   onDelete: (unit: LibraryUnitSummary) => void;
-  onEditQuestion: (id: string) => void;
+  onEditQuestion: (id: string, unitId: string) => void;
   onDeleteQuestion: (id: string) => void;
   onBatchMove: () => void;
   onBatchDelete: () => void;
@@ -1059,7 +1061,7 @@ function UnitListView({
                   <UnitQuestionTable
                     unit={unit}
                     actions={{
-                      onEditQuestion,
+                      onEditQuestion: (id) => onEditQuestion(id, unit.id),
                       onDeleteQuestion,
                     }}
                   />

@@ -3,7 +3,8 @@ import type { ActorContext, Clock } from '@learning-kernel/core';
 import {
   lectureDetailSchema, lectureMetaUpdateSchema, lectureUpdateDataSchema, lectureUpdateRequestSchema,
   libraryBatchDataSchema, libraryBatchRequestSchema, libraryFolderCreateSchema, libraryFolderReorderSchema,
-  libraryListQuerySchema, listDirectives, questionUpdateRequestSchema, reorderRequestSchema, unitMetaUpdateSchema,
+  libraryListQuerySchema, listDirectives, questionAuthoringQuerySchema, questionUpdateRequestSchema,
+  reorderRequestSchema, unitMetaUpdateSchema,
 } from '@tutor/contract';
 import { lintDocument, processor, renderCapabilitiesManifest } from '@tutor/md-dsl';
 import { z } from 'zod';
@@ -177,10 +178,19 @@ export function mountTeacherLibraryRoutes(deps: {
   }));
 
   const question = '/api/teacher/questions/:id';
-  app.get(question, handle((actor, c) => c.json({ ok: true, data: imports.question(actor, resourceId(c)) })));
-  app.put(question, handle(async (actor, c) => c.json({
-    ok: true, data: await imports.editQuestion(actor, resourceId(c), (await body(c, questionUpdateRequestSchema)).sourceMd),
+  const questionUnit = (c: Context) => {
+    const query = questionAuthoringQuerySchema.safeParse(c.req.query());
+    if (!query.success) throw new LibraryError('VALIDATION_ERROR', '题目所属单元标识无效。', 400);
+    return query.data.unitId;
+  };
+  app.get(question, handle((actor, c) => c.json({
+    ok: true, data: imports.question(actor, resourceId(c), questionUnit(c)),
   })));
+  app.put(question, handle(async (actor, c) => {
+    const unitId = questionUnit(c);
+    const { sourceMd } = await body(c, questionUpdateRequestSchema);
+    return c.json({ ok: true, data: await imports.editQuestion(actor, resourceId(c), sourceMd, unitId) });
+  }));
   app.delete(question, handle(async (actor, c) => {
     await imports.deleteQuestion(actor, resourceId(c));
     return c.json({ ok: true, data: null });

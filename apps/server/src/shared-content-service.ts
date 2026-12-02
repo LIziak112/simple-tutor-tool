@@ -244,10 +244,12 @@ export class ContentImportService {
     });
   }
 
-  private findQuestion(actor: ActorContext, id: string) {
-    const rows = z.array(unitSource).parse(this.getDb().prepare(
-      'SELECT * FROM host_library_units WHERE namespace_id=? AND deleted_at IS NULL ORDER BY id',
-    ).all(actor.namespaceId));
+  private findQuestion(actor: ActorContext, id: string, unitId?: string) {
+    const db = this.getDb();
+    const activeUnits = 'SELECT * FROM host_library_units WHERE namespace_id=? AND deleted_at IS NULL';
+    const rows = z.array(unitSource).parse(unitId === undefined
+      ? db.prepare(`${activeUnits} ORDER BY id`).all(actor.namespaceId)
+      : db.prepare(`${activeUnits} AND id=?`).all(actor.namespaceId, unitId));
     const hits = rows.flatMap(row => {
       const questions = unitQuestions(row);
       const order = questions.findIndex(question => question.id === id);
@@ -265,14 +267,14 @@ export class ContentImportService {
     });
   }
 
-  question(actor: ActorContext, id: string) {
-    const { row, question, order } = this.findQuestion(actor, id);
+  question(actor: ActorContext, id: string, unitId?: string) {
+    const { row, question, order } = this.findQuestion(actor, id, unitId);
     return this.questionData(actor, row.id, order, question);
   }
 
-  editQuestion(actor: ActorContext, id: string, source: string) {
+  editQuestion(actor: ActorContext, id: string, source: string, unitId?: string) {
     return this.withAuthoringLock(actor, async () => {
-      const { row, question, order, questions } = this.findQuestion(actor, id);
+      const { row, question, order, questions } = this.findQuestion(actor, id, unitId);
       const fragments = questions.map(item => withQuestionId(item.sourceMd, item.id));
       const blocks = processor.parse(source.trim()).children;
       if (blocks.length !== 1 || blocks[0]?.type !== 'containerDirective' || blocks[0].name !== 'question') {
