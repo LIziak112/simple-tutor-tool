@@ -19,6 +19,13 @@ export interface ParsedOrderingItem {
   readonly fixedPosition: number | null;
 }
 
+export interface OrderingBoardRow {
+  readonly position: number;
+  readonly item: ParsedOrderingItem | null;
+  readonly isFixed: boolean;
+  readonly movableIndex: number | null;
+}
+
 export interface ParsedQuestionMeta {
   readonly questionType: string;
   readonly options: readonly string[];
@@ -230,6 +237,128 @@ export function encodeOrderingAnswerScalar(sequence: readonly string[]): string 
   const cleaned = sequence.map((s) => s.trim()).filter((s) => s.length > 0);
   if (cleaned.length === 0) return '';
   return JSON.stringify({ kind: 'ordering', sequence: cleaned });
+}
+
+export function resolveOrderingSortableCount(
+  orderingItems: readonly ParsedOrderingItem[],
+  sortableCount?: number | undefined
+): number {
+  const movableTotal = orderingItems.filter((it) => it.fixedPosition === null).length;
+  if (sortableCount === undefined) return movableTotal;
+  return Math.max(0, Math.min(sortableCount, movableTotal));
+}
+
+export function extractOrderingMovableIds(
+  rawScalar: string,
+  orderingItems: readonly ParsedOrderingItem[],
+  sortableCount?: number | undefined
+): readonly string[] {
+  const rawSeq = decodeOrderingAnswerScalar(rawScalar);
+  if (rawSeq.length === 0) return [];
+  const expectedMovable = resolveOrderingSortableCount(orderingItems, sortableCount);
+  const movableIdSet = new Set(
+    orderingItems.filter((it) => it.fixedPosition === null).map((it) => it.id)
+  );
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of rawSeq) {
+    if (!movableIdSet.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= expectedMovable) break;
+  }
+  return out;
+}
+
+export function buildOrderingBoardRows(
+  movableIds: readonly string[],
+  orderingItems: readonly ParsedOrderingItem[],
+  sortableCount?: number | undefined
+): readonly OrderingBoardRow[] {
+  const expectedMovable = resolveOrderingSortableCount(orderingItems, sortableCount);
+  const fixedItems = orderingItems.filter((it) => it.fixedPosition !== null);
+  const totalRows = expectedMovable + fixedItems.length;
+
+  const fixedByPosition = new Map<number, ParsedOrderingItem>();
+  for (const fixed of fixedItems) {
+    if (fixed.fixedPosition !== null && fixed.fixedPosition >= 1 && fixed.fixedPosition <= totalRows) {
+      fixedByPosition.set(fixed.fixedPosition, fixed);
+    }
+  }
+
+  const movableById = new Map<string, ParsedOrderingItem>();
+  for (const it of orderingItems) {
+    if (it.fixedPosition === null) {
+      movableById.set(it.id, it);
+    }
+  }
+
+  const validMovable: ParsedOrderingItem[] = [];
+  const seen = new Set<string>();
+  for (const id of movableIds) {
+    const clean = id.trim();
+    const matched = movableById.get(clean);
+    if (!matched || seen.has(clean)) continue;
+    seen.add(clean);
+    validMovable.push(matched);
+    if (validMovable.length >= expectedMovable) break;
+  }
+
+  const rows: OrderingBoardRow[] = [];
+  let cursor = 0;
+  for (let pos = 1; pos <= totalRows; pos += 1) {
+    const fixed = fixedByPosition.get(pos);
+    if (fixed !== undefined) {
+      rows.push({
+        position: pos,
+        item: fixed,
+        isFixed: true,
+        movableIndex: null,
+      });
+    } else if (cursor < validMovable.length) {
+      rows.push({
+        position: pos,
+        item: validMovable[cursor] ?? null,
+        isFixed: false,
+        movableIndex: cursor,
+      });
+      cursor += 1;
+    } else {
+      rows.push({
+        position: pos,
+        item: null,
+        isFixed: false,
+        movableIndex: null,
+      });
+    }
+  }
+
+  return rows;
+}
+
+export function encodeOrderingFromMovableIds(
+  movableIds: readonly string[],
+  orderingItems: readonly ParsedOrderingItem[],
+  sortableCount?: number | undefined
+): string {
+  const rows = buildOrderingBoardRows(movableIds, orderingItems, sortableCount);
+  const placedMovableCount = rows.filter((r) => !r.isFixed && r.item !== null).length;
+  if (placedMovableCount === 0) return '';
+
+  const sequence: string[] = [];
+  let anchored = true;
+  for (const row of rows) {
+    if (row.item === null) {
+      anchored = false;
+      continue;
+    }
+    if (row.isFixed && !anchored) {
+      continue;
+    }
+    sequence.push(row.item.id);
+  }
+
+  return encodeOrderingAnswerScalar(sequence);
 }
 
 export function optionIndexToLetter(index: number): string {
