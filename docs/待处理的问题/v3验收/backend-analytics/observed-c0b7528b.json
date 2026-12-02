@@ -1,0 +1,544 @@
+{
+  "schemaVersion": 1,
+  "restartMatches": true,
+  "controls": {
+    "details": [
+      {
+        "attempt": "A1",
+        "submittedAt": "2026-11-01T16:03:23.000Z",
+        "source": "assignment",
+        "choices": [
+          "B",
+          "B",
+          "A"
+        ],
+        "seconds": [
+          10,
+          10,
+          null
+        ],
+        "correct": [
+          false,
+          false,
+          true
+        ]
+      },
+      {
+        "attempt": "A2",
+        "submittedAt": "2026-11-15T16:03:53.000Z",
+        "source": "assignment",
+        "choices": [
+          "C",
+          "B",
+          "A"
+        ],
+        "seconds": [
+          30,
+          20,
+          null
+        ],
+        "correct": [
+          false,
+          false,
+          true
+        ]
+      },
+      {
+        "attempt": "C1",
+        "submittedAt": "2026-11-16T10:00:23.000Z",
+        "source": "course",
+        "choices": [
+          "A",
+          "A",
+          "A"
+        ],
+        "seconds": [
+          10,
+          10,
+          null
+        ],
+        "correct": [
+          true,
+          true,
+          true
+        ]
+      },
+      {
+        "attempt": "C2",
+        "submittedAt": "2026-11-16T11:00:23.000Z",
+        "source": "course",
+        "choices": [
+          "B",
+          "B",
+          "B"
+        ],
+        "seconds": [
+          10,
+          10,
+          null
+        ],
+        "correct": [
+          false,
+          false,
+          false
+        ]
+      }
+    ],
+    "overall": [
+      5,
+      9
+    ],
+    "questionWrongCounts": [
+      2,
+      2,
+      0
+    ],
+    "mediansAll": [
+      10,
+      10,
+      null
+    ],
+    "mediansOneDay": [
+      20,
+      15,
+      null
+    ],
+    "courseOverview": [
+      3,
+      3
+    ],
+    "redoDraft": {
+      "matrix": {
+        "attempts": 2,
+        "redos": 1,
+        "first": 100,
+        "status": "in-progress"
+      },
+      "submittedRedos": 0
+    },
+    "redoSubmitted": {
+      "matrix": {
+        "attempts": 2,
+        "redos": 1,
+        "first": 100,
+        "status": "graded"
+      },
+      "submittedRedos": 1
+    },
+    "wrongPractice": {
+      "source": "wrong",
+      "score": 100,
+      "personalRounds": 5
+    }
+  },
+  "results": [
+    {
+      "id": "wrong-practice-scope",
+      "pass": false,
+      "expected": {
+        "overview": [
+          5,
+          9
+        ],
+        "profile": [
+          5,
+          9
+        ],
+        "questions": [
+          [
+            1,
+            3
+          ],
+          [
+            1,
+            3
+          ],
+          [
+            3,
+            3
+          ]
+        ]
+      },
+      "actual": {
+        "overview": [
+          6,
+          10
+        ],
+        "profile": [
+          6,
+          10
+        ],
+        "questions": [
+          [
+            2,
+            4
+          ],
+          [
+            1,
+            3
+          ],
+          [
+            3,
+            3
+          ]
+        ]
+      }
+    },
+    {
+      "id": "course-filter",
+      "pass": false,
+      "expected": {
+        "profile": [
+          3,
+          3
+        ],
+        "questions": [
+          [
+            1,
+            1
+          ],
+          [
+            1,
+            1
+          ],
+          [
+            1,
+            1
+          ]
+        ]
+      },
+      "actual": {
+        "profile": [
+          5,
+          9
+        ],
+        "questions": [
+          [
+            1,
+            3
+          ],
+          [
+            1,
+            3
+          ],
+          [
+            3,
+            3
+          ]
+        ]
+      }
+    },
+    {
+      "id": "knowledge",
+      "pass": false,
+      "expected": {
+        "focus": [
+          [
+            "分数运算",
+            4,
+            9,
+            0.5556
+          ],
+          [
+            "约分",
+            2,
+            3,
+            0.3333
+          ]
+        ],
+        "profile": [
+          [
+            "分数运算",
+            4,
+            9,
+            0.5556
+          ],
+          [
+            "约分",
+            2,
+            3,
+            0.3333
+          ]
+        ]
+      },
+      "actual": {
+        "focus": [
+          [
+            "分数运算",
+            2,
+            3,
+            0.3333
+          ],
+          [
+            "分数运算",
+            2,
+            3,
+            0.3333
+          ]
+        ],
+        "profile": [
+          [
+            "分数运算",
+            0,
+            3,
+            1
+          ],
+          [
+            "分数运算",
+            2,
+            3,
+            0.3333
+          ],
+          [
+            "分数运算",
+            2,
+            3,
+            0.3333
+          ]
+        ]
+      }
+    },
+    {
+      "id": "wrong-history",
+      "pass": false,
+      "expected": [
+        [
+          "Q1",
+          "A2",
+          "C"
+        ],
+        [
+          "Q2",
+          "A2",
+          "B"
+        ]
+      ],
+      "actual": [
+        [
+          "Q1",
+          "A1",
+          "B"
+        ],
+        [
+          "Q1",
+          "A2",
+          "C"
+        ],
+        [
+          "Q2",
+          "A1",
+          "B"
+        ],
+        [
+          "Q2",
+          "A2",
+          "B"
+        ]
+      ]
+    },
+    {
+      "id": "wrong-choice-distribution",
+      "pass": false,
+      "expected": [
+        [
+          [
+            "B",
+            1
+          ],
+          [
+            "C",
+            1
+          ]
+        ],
+        [
+          [
+            "B",
+            2
+          ]
+        ],
+        []
+      ],
+      "actual": [
+        [],
+        [],
+        []
+      ]
+    },
+    {
+      "id": "empty-week",
+      "pass": false,
+      "expected": {
+        "overview": [
+          [
+            "2026-11-02",
+            1,
+            1,
+            3,
+            0.3333
+          ],
+          [
+            "2026-11-09",
+            0,
+            0,
+            0,
+            null
+          ],
+          [
+            "2026-11-16",
+            2,
+            4,
+            6,
+            0.6667
+          ]
+        ],
+        "profile": [
+          [
+            "2026-11-02",
+            1,
+            1,
+            3,
+            0.3333
+          ],
+          [
+            "2026-11-09",
+            0,
+            0,
+            0,
+            null
+          ],
+          [
+            "2026-11-16",
+            2,
+            4,
+            6,
+            0.6667
+          ]
+        ]
+      },
+      "actual": {
+        "overview": [
+          [
+            "2026-11-02",
+            1,
+            1,
+            3,
+            0.3333
+          ],
+          [
+            "2026-11-16",
+            2,
+            4,
+            6,
+            0.6667
+          ]
+        ],
+        "profile": [
+          [
+            "2026-11-02",
+            1,
+            1,
+            3,
+            0.3333
+          ],
+          [
+            "2026-11-16",
+            2,
+            4,
+            6,
+            0.6667
+          ]
+        ]
+      }
+    },
+    {
+      "id": "course-redo",
+      "pass": false,
+      "expected": {
+        "draft": [
+          {
+            "sameCourseAndUnit": true,
+            "attempts": 2,
+            "redos": 1,
+            "first": 100,
+            "latest": "2026-11-16T10:00:23.000Z"
+          }
+        ],
+        "submitted": [
+          {
+            "sameCourseAndUnit": true,
+            "attempts": 2,
+            "redos": 1,
+            "first": 100,
+            "latest": "2026-11-16T11:00:23.000Z"
+          }
+        ]
+      },
+      "actual": {
+        "draft": [],
+        "submitted": []
+      }
+    },
+    {
+      "id": "slow-question",
+      "pass": false,
+      "expected": {
+        "all": {
+          "counts": [
+            1,
+            0,
+            0
+          ],
+          "rows": [
+            [
+              "Q1",
+              "A2",
+              30,
+              10,
+              3,
+              [
+                "slow"
+              ]
+            ]
+          ]
+        },
+        "oneDay": {
+          "counts": [
+            1,
+            0,
+            0
+          ],
+          "rows": [
+            [
+              "Q1",
+              "A2",
+              30,
+              10,
+              3,
+              [
+                "slow"
+              ]
+            ]
+          ]
+        }
+      },
+      "actual": {
+        "all": {
+          "counts": [
+            0,
+            0,
+            0
+          ],
+          "rows": []
+        },
+        "oneDay": {
+          "counts": [
+            0,
+            0,
+            0
+          ],
+          "rows": []
+        }
+      }
+    }
+  ]
+}
