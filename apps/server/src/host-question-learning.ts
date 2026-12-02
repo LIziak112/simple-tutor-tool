@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import { studentFlagSchema, type StudentFlag } from '@tutor/contract';
+import { studentCorrectionNoteSchema, studentFlagSchema, type StudentFlag } from '@tutor/contract';
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const legacyFocus = count.nullable().transform(activeSec => ({ metric: 'legacy_focus' as const, version: null, activeSec }));
@@ -29,6 +29,11 @@ export function ensureQuestionLearningSchema(db: Database.Database) {
       namespace_id TEXT NOT NULL, run_id TEXT NOT NULL, node_id TEXT NOT NULL,
       source TEXT NOT NULL CHECK(source IN ('v2_response','answer_draft')),
       active_sec INTEGER, change_count INTEGER, student_flag TEXT, answered_once INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(namespace_id, run_id, node_id)
+    );
+    CREATE TABLE IF NOT EXISTS host_question_corrections (
+      namespace_id TEXT NOT NULL, run_id TEXT NOT NULL, node_id TEXT NOT NULL,
+      text TEXT NOT NULL, revision INTEGER NOT NULL, updated_at TEXT NOT NULL,
       PRIMARY KEY(namespace_id, run_id, node_id)
     );
   `);
@@ -84,9 +89,43 @@ export function recordDraftLearning(
     .run(...key(scope), changeCount, flag === undefined ? row?.student_flag ?? null : flag, Number(hasAnswer || row?.answered_once === 1));
 }
 
+export function setQuestionFlag(db: Database.Database, scope: QuestionScope, flag: StudentFlag | null) {
+  const hasPriorDraft = db.prepare(`SELECT 1 FROM host_learning_answer_drafts
+    WHERE namespace_id=? AND run_id=? AND node_id=? LIMIT 1`).get(...key(scope));
+  db.prepare(`INSERT INTO host_question_learning(namespace_id,run_id,node_id,source,student_flag,change_count)
+    VALUES (?,?,?,'answer_draft',?,?)
+    ON CONFLICT(namespace_id,run_id,node_id) DO UPDATE SET student_flag=excluded.student_flag`)
+    .run(...key(scope), flag, hasPriorDraft ? null : 0);
+}
+
+export function hasQuestionCorrection(db: Database.Database, scope: QuestionScope): boolean {
+  return Boolean(db.prepare(
+    'SELECT 1 FROM host_question_corrections WHERE namespace_id=? AND run_id=? AND node_id=?',
+  ).get(...key(scope)));
+}
+
+export function readQuestionCorrection(db: Database.Database, scope: QuestionScope) {
+  return studentCorrectionNoteSchema.optional().parse(db.prepare(
+    'SELECT text,revision,updated_at AS updatedAt FROM host_question_corrections WHERE namespace_id=? AND run_id=? AND node_id=?',
+  ).get(...key(scope))) ?? null;
+}
+
+export function saveQuestionCorrection(db: Database.Database, scope: QuestionScope, text: string, expectedRevision: number, updatedAt: string) {
+  return db.transaction(() => {
+    const current = readQuestionCorrection(db, scope);
+    if (current?.text === text) return true;
+    if ((current?.revision ?? 0) !== expectedRevision) return false;
+    db.prepare(`INSERT INTO host_question_corrections(namespace_id,run_id,node_id,text,revision,updated_at)
+      VALUES (?,?,?,?,?,?) ON CONFLICT(namespace_id,run_id,node_id) DO UPDATE SET
+      text=excluded.text,revision=excluded.revision,updated_at=excluded.updated_at`)
+      .run(...key(scope), text, expectedRevision + 1, updatedAt);
+    return true;
+  })();
+}
+
 export function eraseQuestionLearning(db: Database.Database, namespaceId: string, runId: string) {
   const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
-  for (const table of ['host_question_learning', 'host_legacy_run_focus']) {
+  for (const table of ['host_question_learning', 'host_legacy_run_focus', 'host_question_corrections']) {
     if (exists.get(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id=? AND run_id=?`).run(namespaceId, runId);
   }
 }

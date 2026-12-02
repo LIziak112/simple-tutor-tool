@@ -122,3 +122,37 @@ export type QuestionReviewKind = z.infer<typeof questionReviewKindSchema>;
 export type QuestionReviewQuery = z.infer<typeof questionReviewQuerySchema>;
 export type QuestionReviewRow = z.infer<typeof questionReviewRowSchema>;
 export type QuestionReviewData = z.infer<typeof questionReviewDataSchema>;
+
+const correctionTextSchema = z.string().trim().min(1).max(8000);
+
+export const studentCorrectionNoteSchema = z.object({
+  text: correctionTextSchema,
+  revision: z.number().int().positive(),
+  updatedAt: z.iso.datetime(),
+});
+
+export const studentQuestionReviewFactSchema = z.object({
+  nodeId: z.string().min(1),
+  questionNo: z.number().int().positive(),
+  stemMd: z.string().max(120),
+  studentFlag: studentFlagSchema.nullable(),
+  canFlag: z.boolean(),
+  canCorrect: z.boolean(),
+  correction: studentCorrectionNoteSchema.nullable(),
+});
+
+export const studentQuestionReviewFactsSchema = z.object({
+  questions: z.array(studentQuestionReviewFactSchema),
+});
+
+export const studentQuestionReviewFactWriteSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("flag"), flag: studentFlagSchema.nullable() }),
+  z.strictObject({
+    kind: z.literal("correction"),
+    text: correctionTextSchema,
+    expectedRevision: z.number().int().nonnegative(),
+  }),
+]);
+
+export type StudentQuestionReviewFact = z.infer<typeof studentQuestionReviewFactSchema>;
+export type StudentQuestionReviewFactWrite = z.infer<typeof studentQuestionReviewFactWriteSchema>;

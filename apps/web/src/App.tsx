@@ -415,7 +415,7 @@ const studentRoutes = (() => {
     import("./kernel/KernelMigratedPages").then((m) => ({ default: m.KernelStudentAssignmentAttemptPage })),
   );
   const StudentAttemptPage = lazy(() =>
-    import("./kernel/KernelMigratedPages").then((m) => ({ default: m.KernelStudentAttemptPage })),
+    import("./pages/student/StudentAttemptReviewPage"),
   );
   const StudentCourseUnitPage = lazy(() =>
     import("./kernel/KernelMigratedPages").then((m) => ({ default: m.KernelStudentCourseUnitRunPage })),

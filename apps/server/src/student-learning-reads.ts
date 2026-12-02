@@ -5,13 +5,13 @@ import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   attemptQuestionPublicSchema, questionPublicSchema, questionAnswersSchema,
   studentRecordsDataSchema, wrongQuestionsDataSchema, studentNotebookDataSchema, notebookKernelEvidenceSchema,
-  type StudentRecordsQuery, type WrongQuestionsQuery,
+  type StudentRecordsQuery, type WrongQuestionsQuery, type StudentQuestionReviewFact,
 } from '@tutor/contract';
 import { runIdToUuid } from './contract-dto-builders.js';
 import { frozenQuestionRevision, questionOriginsForRun } from './learning-question-origin.js';
 import { historicalSelfRevision } from './learning-review-projection.js';
 
-import { readLegacyRunFocus, readQuestionLearning } from './host-question-learning.js';
+import { readLegacyRunFocus, readQuestionCorrection, readQuestionLearning } from './host-question-learning.js';
 
 export type AuthorizeLearningRead = (actor: ActorContext, runId: RunId) => Promise<boolean>;
 const originSchema = z.object({
@@ -91,12 +91,24 @@ export async function readStudentLearning(
       pendingCount: !submittedAt ? 0 : released ? migrated ? teacherPending : summary.breakdown.pendingEval : null,
       answersReleased: !submittedAt || released, startedAt: origin?.started_at ?? anchor.createdAt, submittedAt, lastActivityAt,
     };
-    runs.push({ source, record, nodes, publicItems, released, time: readLegacyRunFocus(db, actor.namespaceId, anchor.runId) });
+    runs.push({ source, record, nodes, publicItems, released, deadlinePassed: view.deadlinePassed, time: readLegacyRunFocus(db, actor.namespaceId, anchor.runId) });
   }
   return runs;
 }
 
 type StudentLearning = Awaited<ReturnType<typeof readStudentLearning>>;
+
+export function studentQuestionReviewFacts(db: Database.Database, namespaceId: string, run: StudentLearning[number]): StudentQuestionReviewFact[] {
+  return run.nodes.filter(node => node.question !== null).flatMap((node, index) => {
+    if (!node.question || !node.projected.active) return [];
+    const scope = { namespaceId, runId: run.record.runId, nodeId: node.nodeId };
+    return [{
+      nodeId: node.nodeId, questionNo: index + 1, stemMd: node.question.stemMd.slice(0, 120),
+      studentFlag: node.learning.studentFlag, canFlag: run.record.status === 'draft' && !run.deadlinePassed,
+      canCorrect: run.released && node.latest !== undefined, correction: readQuestionCorrection(db, scope),
+    }];
+  });
+}
 
 type LearningNode = StudentLearning[number]['nodes'][number];
 

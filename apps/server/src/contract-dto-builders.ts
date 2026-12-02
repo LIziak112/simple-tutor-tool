@@ -1,3 +1,4 @@
+import { hasQuestionCorrection } from './host-question-learning.js';
 import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
 /**
  * Canonical `@tutor/contract` DTO Builders for OwnClass v3 Original-Shell Compatibility.
@@ -782,11 +783,11 @@ export async function buildQuestionReview(
       if (!q.question || !q.delivery || !inTimeRange(q.delivery.recordedAt, from, to)) continue;
       const { teacherMark, autoCorrect, selfReview } = q.review;
       const finalCorrect = teacherMark === null ? autoCorrect : teacherMark === 'correct';
-      const effectiveVerdict = effectiveVerdictOf(autoCorrect, teacherMark, selfReview);
+      const effectiveVerdict = effectiveVerdictOf(q.outcome === undefined ? autoCorrect : q.outcome === 'correct', teacherMark, selfReview);
       const answered = q.delivery.entries.some(e => e.payload.kind !== 'explicit_blank');
-      const hasCorrection = false;
+      const hasCorrection = hasQuestionCorrection(db, { namespaceId: actor.namespaceId, runId: attempt.runId, nodeId: q.nodeId });
       const studentFlag = q.learning.studentFlag;
-      if (kind === 'wrong' && (!(answered || teacherMark !== null || selfReview !== null) || (effectiveVerdict?.value ?? (q.outcome === undefined ? null : q.outcome === 'correct')) !== false)) continue;
+      if (kind === 'wrong' && (!(answered || teacherMark !== null || selfReview !== null) || effectiveVerdict?.value !== false)) continue;
       if (kind === 'unsure' && studentFlag !== 'unsure') continue;
       if (kind === 'corrected' && !hasCorrection) continue;
       const prior = bySource.get(q.questionKey);
@@ -820,7 +821,7 @@ export async function buildTeacherAttemptCards(handle: RestartableOwnClassKernel
   const matches = proj.attempts.filter(a => studentMatches(a, filters.studentId)
     && (!filters.status || a.status === filters.status) && (!filters.sourceType || a.source.sourceType === filters.sourceType)
     && (!filters.courseId || a.hostOrigin?.courseId === filters.courseId) && (!filters.assignmentId || a.source.assignmentId === filters.assignmentId)
-    && (!filters.unitId || (a.source.sourceType === 'course' && a.source.unitId === filters.unitId))
+    && (!filters.unitId || (a.source.sourceType === 'course' && a.source.courseId !== null && a.source.unitId === filters.unitId))
     && inTimeRange(a.submittedAt ?? a.createdAt, filters.from, filters.to)
     && inTimeRange(a.createdAt, filters.startedFrom, filters.startedTo));
   const offset = filters.offset ?? 0;

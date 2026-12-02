@@ -1,3 +1,4 @@
+import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
 import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
 import type { SqliteAuthorityStore } from '@ownclass/authority-store';
 import type { ActorOpaqueId } from '@learning-kernel/core';
@@ -50,7 +51,7 @@ import {
   buildStudentQuickButtons,
 } from './contract-dto-builders.js';
 import { ensureAdvancedSchema, listDecryptedStudentAiConnections } from './advanced-portal-routes.js';
-import { readStudentLearning, selectLearningQuestion, studentRecordRows, studentWrongQuestions, studentNotebookQuestion, type AuthorizeLearningRead } from './student-learning-reads.js';
+import { readStudentLearning, selectLearningQuestion, studentRecordRows, studentWrongQuestions, studentNotebookQuestion, studentQuestionReviewFacts, type AuthorizeLearningRead } from './student-learning-reads.js';
 import {
   MEMO_OUTBOX_ACCOUNT_CHANGED,
   MEMO_OUTBOX_ACCOUNT_HEADER,
@@ -63,6 +64,8 @@ import {
   memoTagsSchema,
   studentRecordsQuerySchema,
   lessonRestartRequestSchema,
+  studentQuestionReviewFactsSchema,
+  studentQuestionReviewFactWriteSchema,
   wrongQuestionsQuerySchema,
   type Memo,
   type MemoCreateText,
@@ -890,6 +893,43 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
         ink: formatSubmittedInk(evidence, scope, runIdToUuid), inkState: evidence.inkState, scratchEvidence: evidence.scratchEvidence });
     }
     return c.json({ ok: true, data: studentAttemptContextSchema.parse({ ...found.record, time: found.time, questionFacts }) });
+  });
+
+  app.get('/api/student/attempts/:id/review-facts', async (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const db = getDb();
+    const [run] = await readStudentLearning(handle, db, auth.actor, authorizeLearningRead, new Set([c.req.param('id')]));
+    if (!run) return c.json({ ok: false, error: 'NOT_FOUND', message: '作答不存在或无权访问。' }, 404);
+    c.header('Cache-Control', 'private, no-store');
+    const questions = studentQuestionReviewFacts(db, auth.namespaceId, run);
+    return c.json({ ok: true, data: studentQuestionReviewFactsSchema.parse({ questions }) });
+  });
+
+  app.put('/api/student/attempts/:id/review-facts/:nodeId', async (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const input = studentQuestionReviewFactWriteSchema.safeParse(body.data);
+    if (!input.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '题目复盘参数无效。' }, 400);
+    const db = getDb();
+    const [run] = await readStudentLearning(handle, db, auth.actor, authorizeLearningRead, new Set([c.req.param('id')]));
+    const nodeId = c.req.param('nodeId');
+    const question = run && studentQuestionReviewFacts(db, auth.namespaceId, run).find(item => item.nodeId === nodeId);
+    if (!run || !question) return c.json({ ok: false, error: 'NOT_FOUND', message: '题目不存在或无权访问。' }, 404);
+    const scope = { namespaceId: auth.namespaceId, runId: run.record.runId, nodeId };
+    if (input.data.kind === 'flag') {
+      if (!question.canFlag) return c.json({ ok: false, error: 'DRAFT_LOCKED', message: '此轮已不可修改标记。' }, 409);
+      setQuestionFlag(db, scope, input.data.flag);
+    } else {
+      if (!question.canCorrect) return c.json({ ok: false, error: 'CORRECTION_UNAVAILABLE', message: '作答公布后可以记录订正。' }, 409);
+      if (!saveQuestionCorrection(db, scope, input.data.text, input.data.expectedRevision, clock.nowIso())) {
+        return c.json({ ok: false, error: 'REVISION_CONFLICT', message: '笔记已在另一处更新，请刷新后再保存。' }, 409);
+      }
+    }
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ ok: true, data: null });
   });
 
   app.get('/api/student/notebook/questions/:questionId', async (c) => {
