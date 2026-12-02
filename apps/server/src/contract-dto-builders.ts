@@ -554,7 +554,7 @@ function analyticsFocus(rows: readonly AnalyticsOccurrence[]): AnalyticsFocusPoi
     const { attempt, attemptId, question } = representative;
     const { wrongCount, judgedCount, selfJudgedCount, correctRate } = topic.totals;
     points.push({ knowledge: topic.knowledge, wrongCount, judgedCount, selfJudgedCount, correctRate,
-      representative: { questionId: question.questionKey, ...questionMeta(question), attemptId,
+      representative: { questionId: question.nodeId, sourceQuestionId: question.questionKey, ...questionMeta(question), attemptId,
         studentId: publicStudentId(attempt.studentId), studentName: attempt.studentName,
         answerText: analyticsAnswerText(question), submittedAt: attempt.submittedAt } });
   }

@@ -523,3 +523,52 @@ test('228 D6 reference includes out-of-window and redo samples across courses', 
   ]);
   assert.equal(result.profile.redo[0].redoCount, 1);
 });
+
+test('228 focus representative resolves to one frozen question in its own paper', async t => {
+  const f = await fixture(t);
+  const stem = 'Identical question text';
+  const knowledge = 'Identical topic';
+  const unitA = await f.importUnit('focus_source_a', choice(stem, knowledge));
+  const unitB = await f.importUnit('focus_source_b', choice(stem, knowledge));
+  const wrongAnswer = { [stem]: { value: 'B' } };
+  await f.finish(await f.assignment(unitA), wrongAnswer);
+  await f.move('2026-11-01T16:01:00.000Z');
+  const mergedRun = await f.finish(await f.assignment(unitA, { unitIds: [unitA, unitB] }), wrongAnswer);
+  const foreignTeacher = await f.register('foreign_focus_owner');
+
+  await f.acrossRestart(async () => {
+    const overview = await f.overview();
+    const point = overview.focus.points.find(row => row.knowledge === knowledge);
+    assert.ok(point);
+    assert.deepEqual([point.wrongCount, point.judgedCount], [3, 3]);
+    const rep = point.representative;
+    assert.equal(rep.attemptId, (await f.detail(mergedRun)).attemptId);
+    const detail = await f.api(f.teacher, '/api/teacher/attempts/' + rep.attemptId);
+    assert.equal(detail.questions.length, 2);
+    assert.equal(new Set(detail.questions.map(q => q.questionId)).size, 2);
+    for (const question of detail.questions) {
+      assert.deepEqual([question.publicQuestion.stemMd.trim(), question.knowledge, question.answer, question.finalCorrect],
+        [stem, [knowledge], { kind: 'choice', index: 1 }, false]);
+    }
+    const targets = detail.questions.filter(question => question.questionId === rep.questionId);
+    assert.equal(targets.length, 1, 'representative must identify one frozen detail row');
+    const history = (await f.profile()).wrongQuestions;
+    const expected = history.find(question => question.unitId === unitA);
+    assert.ok(expected);
+    assert.equal(rep.questionId, expected.questionId, 'the source with two qualifying wrong answers supplies the representative');
+    assert.equal(rep.attemptId, expected.attemptId);
+
+    const stats = await f.questions();
+    const repeated = stats.find(question => question.unitId === unitA);
+    const distinct = stats.find(question => question.unitId === unitB);
+    assert.ok(repeated && distinct);
+    assert.deepEqual([tally(repeated), tally(distinct)], [[0, 2], [0, 1]]);
+    assert.equal(rep.sourceQuestionId, repeated.questionId);
+    assert.notEqual(rep.sourceQuestionId, distinct.questionId);
+
+    assert.deepEqual((await f.overview('days=all', foreignTeacher)).focus.points, []);
+    const denied = await f.request(foreignTeacher, '/api/teacher/attempts/' + rep.attemptId, undefined, 404);
+    assert.equal(denied.json.error, 'ATTEMPT_NOT_FOUND');
+    return rep;
+  });
+});

@@ -250,7 +250,10 @@ export const analyticsTrendPointSchema = z.object({
  * 题干取该次作答的 questionSnapshotJson 快照原文（教师端不受泄露约束）。
  */
 export const analyticsFocusQuestionSchema = z.object({
+  /** 与 attemptId 联合定位该卷作答明细中的冻结题。 */
   questionId: z.string().min(1),
+  /** 跨卷统计采用的来源题 ID；较早的响应可缺省。 */
+  sourceQuestionId: z.string().min(1).optional(),
   /** 题干 Markdown（快照原文，含 [[答案]] 标记） */
   stemMd: z.string(),
   type: questionTypeSchema,

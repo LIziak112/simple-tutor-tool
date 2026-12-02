@@ -72,7 +72,10 @@ test('same immutable source aggregates two assignments into one wrong card and t
   assert.equal(wrong[0].wrongCount, 2); assert.equal(wrong[0].originUnitId, f.unit.unitId);
   const overview = await f.overview();
   assert.equal(overview.focus.points[0].knowledge, '未标注知识点', 'source keys are identities, not invented knowledge labels');
-  assert.equal(overview.focus.points[0].representative.questionId, wrong[0].questionId);
+  const representative = overview.focus.points[0].representative;
+  assert.equal(representative.sourceQuestionId, wrong[0].questionId);
+  const detail = await f.req(f.tc, '/api/teacher/attempts/' + representative.attemptId);
+  assert.equal(detail.questions.filter(q => q.questionId === representative.questionId).length, 1);
   const stats = await f.req(f.tc, '/api/teacher/analytics/student/' + f.learner.id + '?days=all');
   assert.equal(stats.knowledge[0].knowledge, '未标注知识点');
   const notebook = studentNotebookDataSchema.parse(await f.notebook(wrong[0].questionId));
