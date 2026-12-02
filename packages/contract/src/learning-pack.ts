@@ -507,8 +507,8 @@ export const learningPackQuestionTraceSchema = z.object({
   activeSec: z.number().int().min(0).nullable(),
   /** 已解锁提示数（去重集合大小） */
   hintsUsed: z.number().int().min(0),
-  /** 改答次数 */
-  changeCount: z.number().int().min(0),
+  /** 改答次数；未采集题级编辑历史为 null。 */
+  changeCount: z.number().int().min(0).nullable(),
   /** 首次开提示距首次聚焦（秒；未用提示为 null） */
   timeToFirstHintSec: z.number().min(0).nullable(),
   /** 提示停留累计（秒） */
