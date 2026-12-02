@@ -110,29 +110,36 @@ export function makeLegacyInkEvidenceReaders(db, source, hasTable) {
       FROM submission_evidence e LEFT JOIN note_versions v ON v.id=e.version_id LEFT JOIN notes n ON n.id=v.note_id
       WHERE e.attempt_id=? AND e.question_id=?`) : undefined;
   const ink = hasTable(db, 'ink') ? db.prepare('SELECT * FROM ink WHERE id=?') : undefined;
+  function inspectScratch(response) {
+    const rows = scratch?.all(response.attempt_id, response.question_id) ?? [];
+    if (rows.length === 0) return { kind: 'unrecorded', value: { state: 'legacy_unverified', reason: 'No submission evidence row' } };
+    const [row] = rows;
+    const entityId = row.version_id ?? response.id;
+    // Preserve the public fallback while retaining the explicit source claim for reconciliation.
+    const invalidClaim = (reason, state = 'legacy_unverified') => ({ kind: 'invalid', entityId, reason, value: { state, reason } });
+    if (rows.length !== 1) return invalidClaim('Ambiguous explicit submission evidence');
+    if (!row.version_id && row.state === 'legacy_unverified') return { kind: 'unrecorded', entityId, value: { state: row.state } };
+    if (!row.version_id && (row.state === 'none' || row.state === 'missing')) return { kind: 'declared', entityId, value: { state: row.state } };
+    if (row.state !== 'frozen' || !row.version_id || !Number.isSafeInteger(row.revision) || row.revision < 1
+      || row.attempt_id !== response.attempt_id || row.question_id !== response.question_id
+      || row.question_revision_id !== response.id || row.phase !== 'scratch') {
+      return invalidClaim('Sealed note does not identify this response and scratch version');
+    }
+    const body = readDocument(source, 'blobs/notes', row.body_path, row.hash, noteDocSchema, 32 * 1024 * 1024);
+    if (!body.ok) return invalidClaim(body.reason, 'missing');
+    const { document, digest } = body.value;
+    if (document.ink.width !== row.paper_width || document.paperHeightLogical !== row.paper_height
+      || document.ink.strokes.length !== row.stroke_count
+      || document.ink.strokes.reduce((total, stroke) => total + stroke.points.length, 0) !== row.point_count) {
+      return invalidClaim('Sealed note geometry or counts disagree with the version row');
+    }
+    return { kind: 'declared', entityId, value: { state: 'frozen', versionId: row.version_id, revision: row.revision, bodySha256: digest, document } };
+  }
+
   return {
     annotationRows: attemptId => annotations?.all(attemptId) ?? [],
-    readScratch(response) {
-      const rows = scratch?.all(response.attempt_id, response.question_id) ?? [];
-      if (rows.length === 0) return { state: 'legacy_unverified', reason: 'No submission evidence row' };
-      if (rows.length !== 1) return { state: 'legacy_unverified', reason: 'Ambiguous submission evidence' };
-      const [row] = rows;
-      if (row.state === 'none' || row.state === 'missing' || row.state === 'legacy_unverified') return { state: row.state };
-      if (row.state !== 'frozen' || !row.version_id || !Number.isSafeInteger(row.revision) || row.revision < 1
-        || row.attempt_id !== response.attempt_id || row.question_id !== response.question_id
-        || row.question_revision_id !== response.id || row.phase !== 'scratch') {
-        return { state: 'legacy_unverified', reason: 'Sealed note does not identify this response and scratch version' };
-      }
-      const body = readDocument(source, 'blobs/notes', row.body_path, row.hash, noteDocSchema, 32 * 1024 * 1024);
-      if (!body.ok) return { state: 'missing', reason: body.reason };
-      const { document, digest } = body.value;
-      if (document.ink.width !== row.paper_width || document.paperHeightLogical !== row.paper_height
-        || document.ink.strokes.length !== row.stroke_count
-        || document.ink.strokes.reduce((total, stroke) => total + stroke.points.length, 0) !== row.point_count) {
-        return { state: 'legacy_unverified', reason: 'Sealed note geometry or counts disagree with the version row' };
-      }
-      return { state: 'frozen', versionId: row.version_id, revision: row.revision, bodySha256: digest, document };
-    },
+    inspectScratch,
+    readScratch: response => inspectScratch(response).value,
     readHandwriting(response, submittedAt) {
       if (response.ink_id == null) return null;
       const row = ink?.get(response.ink_id);
@@ -145,9 +152,10 @@ export function makeLegacyInkEvidenceReaders(db, source, hasTable) {
       if (!png.ok) return png;
       const { document } = body.value;
       const snapshotPngBase64 = png.value.pngBase64;
-      return evidence(document.engine === 'atrament'
+      const value = document.engine === 'atrament'
         ? { engine: document.engine, logicalWidth: document.data.width, strokes: document.data.strokes, deleted: document.data.deleted, snapshotPngBase64 }
-        : { engine: document.engine, logicalWidth: 1000, elements: document.data.scene.elements, snapshotPngBase64 });
+        : { engine: document.engine, logicalWidth: 1000, elements: document.data.scene.elements, snapshotPngBase64 };
+      return { ...evidence(value), size: { width: png.value.width, height: png.value.height } };
     },
   };
 }

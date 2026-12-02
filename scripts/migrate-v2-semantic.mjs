@@ -3,11 +3,15 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { ATTEMPT_TIME_UP_GRACE_SEC, dispatchIsAnswered, studentAnswerSchema } from '@tutor/contract';
 import { studentStemMd } from '@tutor/md-dsl';
-import { makeLegacyInkEvidenceReaders, readLegacyAnnotation } from './migrate-v2-ink-evidence.mjs';
+import { makeLegacyInkEvidenceReaders } from './migrate-v2-ink-evidence.mjs';
+import { collectEvidence, reconcileEvidence } from './migrate-v2-semantic-evidence.mjs';
+import { frozenQuestionRevision } from '../apps/server/dist/learning-question-origin.js';
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const stem = value => value.replaceAll('\r\n', '\n').trim();
+const nonnegative = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+const legacyFocus = value => ({ metric: 'legacy_focus', version: null, activeSec: nonnegative(value) });
 
 function json(raw) {
   if (typeof raw !== 'string') return null;
@@ -58,39 +62,29 @@ export function collectLegacyExpectations(db, source, coordinates, hasTable) {
       const verdict = hasVerdict ? { auto: row.auto_correct == null ? undefined : Boolean(row.auto_correct),
         teacher: row.teacher_mark ?? undefined, final: row.final_correct == null ? undefined : Boolean(row.final_correct),
         self: row.self_review_verdict ?? undefined, comment: row.teacher_comment ?? undefined } : null;
-      const annotation = originals.filter(original => original.question_revision_id === row.id).map(original => {
-        const decoded = readLegacyAnnotation(source, row, original);
-        if (!decoded.ok) return { id: original.id, unknown: decoded.reason, phase: original.phase };
-        const a = decoded.value;
-        return { id: original.id, phase: a.phase, resolution: a.sourceRevision, bodyHash: a.bodySha256, baseHash: a.base.sha256,
-          width: a.base.width, height: a.base.height, document: a.document, access: a.access, sealedAt: a.sealedAt, layout: a.layout };
-      });
-      const scratch = delivery.kind !== 'draft' ? ink.readScratch(row) : null;
-      const inkExpected = row.ink_id != null && delivery.kind === 'submitted'
-        ? ink.readHandwriting(row, row.submitted_at ?? attempt.submitted_at ?? attempt.frozen_at ?? attempt.last_activity_at ?? attempt.started_at) : null;
+      const evidence = collectEvidence(source, ink, attempt, row, delivery.kind, originals);
+      const learning = { time: legacyFocus(row.active_sec), changeCount: nonnegative(row.change_count),
+        studentFlag: row.student_flag === 'unsure' ? 'unsure' : null };
       const versionDigest = typeof snapshot?.sourceMd === 'string'
         ? sha256(JSON.stringify([row.question_version ?? 0, snapshot.sourceMd])) : undefined;
       return { id: row.id, questionId: row.question_id, nodeId: mapped?.nodes?.[row.id], index, type: snapshot?.type, publicStem, options, versionDigest,
-        delivery, verdict, annotation, scratch,
-        submittedInk: inkExpected?.ok ? {
-          id: row.ink_id, payload: inkExpected.value.engine === 'atrament' ? inkExpected.value.strokes : inkExpected.value.elements,
-          sha256: sha256(Buffer.from(inkExpected.value.snapshotPngBase64, 'base64')),
-        } : inkExpected ? { id: row.ink_id, unknown: inkExpected.reason } : null };
+        delivery, verdict, evidence, learning };
     });
     return { attemptId: attempt.id, runId: mapped?.runId, namespaceId: mapped?.namespaceId,
       teacherId: learner?.teacher_id, studentId: attempt.student_id, closed, questions,
       assignmentId: attempt.source_type === 'assignment' ? attempt.assignment_id : null, courseId: attempt.course_id ?? null,
-      deadline: deadlineExpectation(attempt), orphanAnnotations: originals.filter(original => !responses.some(row => row.id === original.question_revision_id)).map(row => row.id) };
+      time: legacyFocus(attempt.active_sec), deadline: deadlineExpectation(attempt), orphanAnnotations: originals.filter(original => !responses.some(row => row.id === original.question_revision_id)).map(row => row.id) };
   });
 }
 
-const categories = ['frozen_question', 'delivery', 'verdict', 'annotation', 'scratch', 'submitted_ink', 'deadline'];
+const categories = ['frozen_question', 'delivery', 'verdict', 'annotation', 'scratch', 'submitted_ink', 'learning_facts', 'deadline'];
 const statuses = ['verified', 'not_applicable', 'insufficient_evidence', 'failed'];
 const isApplicable = (value, when = true) => when && value !== undefined;
 
 export async function reconcileLegacyExpectations(papers, http, toPublicId) {
   const counts = Object.fromEntries(categories.map(category => [category, Object.fromEntries(statuses.map(name => [name, 0]))]));
   const differences = [];
+  const claimedInk = new Map();
   const add = (paper, category, status, reason, question, entityId, blocking = true) => {
     counts[category][status] += 1;
     if (status === 'failed' || status === 'insufficient_evidence') {
@@ -108,12 +102,14 @@ export async function reconcileLegacyExpectations(papers, http, toPublicId) {
       continue;
     }
     const runPath = `/api/kernel/runs/${encodeURIComponent(runId)}`;
-    const [bootstrap, view, teacher] = await Promise.all([
+    const publicId = toPublicId(runId);
+    const [bootstrap, view, teacher, student] = await Promise.all([
       http(paper, 'student', runPath + '/bootstrap'),
       http(paper, 'student', runPath + '/view'),
-      http(paper, 'teacher', `/api/teacher/attempts/${toPublicId(runId)}`),
+      http(paper, 'teacher', '/api/teacher/attempts/' + publicId),
+      http(paper, 'student', '/api/student/attempts/' + publicId + '/context'),
     ]);
-    const error = bootstrap.error ?? view.error ?? teacher.error;
+    const error = bootstrap.error ?? view.error ?? teacher.error ?? student.error;
     if (error) {
       add(paper, 'frozen_question', 'failed', error);
       continue;
@@ -132,26 +128,34 @@ export async function reconcileLegacyExpectations(papers, http, toPublicId) {
       add(paper, 'frozen_question', paper.closed ? 'insufficient_evidence' : 'not_applicable', 'Source attempt has no frozen responses');
       continue;
     }
-    compare(paper, 'frozen_question', boot.spec.nodes.length === questions.length
-      && (paper.assignmentId === null || release.assignmentId === paper.assignmentId)
-      && (paper.courseId === null || release.courseId === paper.courseId),
+    const owners = [release, student.data];
+    const studentFacts = student.data.questionFacts ?? [];
+    compare(paper, 'frozen_question', student.data.runId === runId && boot.spec.nodes.length === questions.length
+      && release.questions.length === questions.length && studentFacts.length === questions.length
+      && owners.every(owner => owner.attemptId === publicId && (paper.assignmentId === null || owner.assignmentId === paper.assignmentId)
+        && (paper.courseId === null || owner.courseId === paper.courseId)),
     'Authorized run has a different frozen question count or course/assignment identity');
+    compare(paper, 'learning_facts', owners.every(owner => same(owner.time, paper.time)),
+      'Authorized student or teacher attempt focus differs from the original run evidence');
     const used = new Set();
     for (const q of questions) {
       const node = boot.spec.nodes.find(candidate => candidate.nodeId === q.nodeId);
       const ref = node?.slots[0]?.itemRef;
       const publicQuestion = ref && boot.publicItems.find(item => item.itemId === ref.itemId && item.version === ref.version)?.publicPayload;
       const row = release.questions.find(question => question.questionId === q.nodeId);
-      if (!q.nodeId || !publicQuestion || !row || used.has(q.nodeId)) {
+      const fact = studentFacts.find(question => question.nodeId === q.nodeId);
+      if (!q.nodeId || !ref || !publicQuestion || !row || !fact || used.has(q.nodeId)) {
         add(paper, 'frozen_question', 'insufficient_evidence', 'Source response has no unique authorized frozen question', q);
         continue;
       }
       used.add(q.nodeId);
+      const revision = frozenQuestionRevision(runId, q.nodeId, ref.itemId, ref.version);
       compare(paper, 'frozen_question', publicQuestion.id === q.questionId && row.no === q.index + 1
         && (!isApplicable(q.type) || q.type === publicQuestion.type)
         && (!isApplicable(q.publicStem) || q.publicStem === stem(publicQuestion.stemMd))
         && (!isApplicable(q.options) || same(q.options, publicQuestion.options))
-        && row.publicQuestion?.id === publicQuestion.id
+        && fact.questionId === q.questionId && fact.questionRevisionId === revision
+        && row.publicQuestion?.id === publicQuestion.id && row.publicQuestion.questionRevisionId === revision
         && (!q.versionDigest || row.frozenSourceRevision?.split(/[@:]/).includes(q.versionDigest)),
       'Frozen source identity, order or public revision content differs between original and authorized bootstrap', q);
 
@@ -159,10 +163,11 @@ export async function reconcileLegacyExpectations(papers, http, toPublicId) {
       const kind = actual.length === 0 ? 'draft' : actual.length === 1
         ? actual[0].entries.every(entry => entry.payload.kind === 'explicit_blank') ? 'explicit_blank' : 'submitted'
         : 'multiple';
+      const responseId = paper.closed && actual.length === 1 ? toPublicId(actual[0].factId) : null;
       if (q.delivery.invalid) add(paper, 'delivery', 'insufficient_evidence', 'Stored source answer is inconsistent or unreadable', q);
-      else compare(paper, 'delivery', kind === q.delivery.kind
+      else compare(paper, 'delivery', kind === q.delivery.kind && row.responseId === responseId
         && (!q.delivery.answer || q.delivery.kind !== 'submitted' || same(q.delivery.answer, row.answer)),
-      `Expected ${q.delivery.kind} from source settlement evidence, authorized read returned ${kind} or a different answer`, q);
+      `Expected ${q.delivery.kind} from source settlement evidence, authorized read returned ${kind} or a different delivery identity or answer`, q);
 
       if (!q.verdict || q.delivery.kind !== 'submitted') add(paper, 'verdict', 'not_applicable');
       else if (!paper.closed) {
@@ -179,42 +184,12 @@ export async function reconcileLegacyExpectations(papers, http, toPublicId) {
         && (!isApplicable(q.verdict.self) || row.selfReview?.verdict === q.verdict.self || row.selfReview?.record?.verdict === q.verdict.self),
       'Authorized verdict or attribution differs from source evidence', q);
 
-      if (q.annotation.length === 0) add(paper, 'annotation', 'not_applicable');
-      for (const expected of q.annotation) {
-        if (expected.unknown) {
-          add(paper, 'annotation', 'insufficient_evidence', expected.unknown, q, expected.id);
-          continue;
-        }
-        const got = await http(paper, 'student', `/api/v3/annotations/${runId}/${q.nodeId}?phase=${expected.phase}`);
-        const hist = got.data?.historical;
-        const wrongLayout = hist && (!same(hist.layout, expected.layout)
-          || hist.layout != null && hist.layout.questionRevisionId !== q.id);
-        compare(paper, 'annotation', hist?.sourceRevision === expected.resolution && hist.sourceResponseId === q.id
-          && hist.phase === expected.phase && hist.sealedAt === expected.sealedAt && !wrongLayout
-          && hist.bodySha256 === expected.bodyHash && hist.base?.sha256 === expected.baseHash
-          && hist.base.width === expected.width && hist.base.height === expected.height
-          && typeof hist.base.pngBase64 === 'string' && sha256(Buffer.from(hist.base.pngBase64, 'base64')) === expected.baseHash
-          && same(hist.document, expected.document) && hist.access === expected.access,
-        got.error ?? got.data?.historicalIssue ?? (wrongLayout
-          ? 'Authorized annotation layout differs from the original frozen response revision or geometry'
-          : 'Copied original annotation is unreadable or differs for the authorized frozen node'), q, expected.id);
-      }
-      if (!q.scratch) add(paper, 'scratch', 'not_applicable');
-      else if (q.scratch.state === 'legacy_unverified') add(paper, 'scratch', 'insufficient_evidence', 'No verified original scratch version', q, undefined, false);
-      else if (q.scratch.state === 'missing' && q.scratch.reason) add(paper, 'scratch', 'insufficient_evidence', q.scratch.reason, q);
-      else compare(paper, 'scratch', row.scratchEvidence?.state === q.scratch.state && (q.scratch.state !== 'frozen'
-        || row.scratchEvidence.versionId === q.scratch.versionId && row.scratchEvidence.bodySha256 === q.scratch.bodySha256
-        && same(row.scratchEvidence.document, q.scratch.document)), 'Authorized original scratch does not match the sealed version', q);
-      if (!q.submittedInk) add(paper, 'submitted_ink', 'not_applicable');
-      else if (q.submittedInk.unknown) add(paper, 'submitted_ink', 'insufficient_evidence', q.submittedInk.unknown, q, q.submittedInk.id);
-      else {
-        const vector = row.ink?.documentUrl && await http(paper, 'student', row.ink.documentUrl);
-        const png = row.ink?.pngUrl && await http(paper, 'student', row.ink.pngUrl, { binary: true });
-        const representation = vector?.data?.representation;
-        compare(paper, 'submitted_ink', row.inkState === 'frozen' && png?.bytes && sha256(png.bytes) === q.submittedInk.sha256
-          && same(representation?.strokes ?? representation?.elements, q.submittedInk.payload),
-        'Submitted handwriting is not readable as its original vector and PNG at the authorized delivery', q, q.submittedInk.id);
-      }
+      const surfaces = { teacher: row, student: fact };
+      compare(paper, 'learning_facts', Object.values(surfaces).every(observed => same(observed.time, q.learning.time)
+        && observed.studentFlag === q.learning.studentFlag && observed.changeCount === q.learning.changeCount),
+      'Authorized student or teacher focus, flag, or answer-change count differs from the original response', q);
+      await reconcileEvidence(paper, q, surfaces, http,
+        (category, status, reason, entityId, blocking) => add(paper, category, status, reason, q, entityId, blocking), claimedInk);
     }
   }
   return { consistent: differences.every(issue => !issue.blocking), categories: counts, differences };

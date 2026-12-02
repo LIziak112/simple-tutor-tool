@@ -822,3 +822,118 @@ test('W3-REVIEW source and target annotation layouts stay bound to their origina
     }
   });
 });
+
+test('W3-R3 explicit old sealed binding is blocking when it names the neighboring response', async t => {
+  const f = await fixture(t, source => {
+    const db = new Database(path.join(source, 'tutor.db'));
+    assert.equal(db.prepare('UPDATE notes SET question_revision_id=? WHERE id=?')
+      .run(responseId(2, 2), oldId(850)).changes, 1);
+    db.close();
+  });
+  await f.restart();
+  const submitted = await f.record(2);
+  const teacher = row(await f.detail(submitted), 'q1');
+  const student = await f.student('/api/student/attempts/' + submitted.attemptId + '/context');
+  assert.equal(teacher.scratchEvidence.state, 'legacy_unverified');
+  assert.deepEqual(student.questionFacts.find(q => q.nodeId === teacher.questionId).scratchEvidence, teacher.scratchEvidence);
+  await f.stop();
+  const verify = f.verifyTarget();
+  assert.equal(f.result.status, 1);
+  assert.equal(verify.code, 1);
+  for (const report of [f.report, verify.report]) {
+    const failures = report.semantic.differences.filter(d => d.blocking);
+    assert.deepEqual(failures.map(d => [d.category, d.responseId, d.entityId, d.status]),
+      [['scratch', responseId(2, 1), oldId(851), 'failed']]);
+    assert.match(failures[0].reason, /does not identify this response/);
+  }
+});
+
+test('W3-R3 evidence matrix rejects extra, missing and mismatched observations independently', async t => {
+  const f = await fixture(t);
+  assert.equal(f.result.status, 0, JSON.stringify(f.report));
+  const paper = await f.record(2);
+  const boot = await f.boot(paper.runId);
+  const [first, second] = ['q1', 'q2'].map(id => findQuestion(boot, id).nodeId);
+  const teacher = await f.detail(paper);
+  const textOnly = row(teacher, 'q2');
+  const withInk = row(teacher, 'q1');
+  const own = await f.student('/api/student/attempts/' + paper.attemptId + '/context');
+  assert.deepEqual([textOnly.inkState, textOnly.ink], ['none', null]);
+  assert.equal(withInk.inkState, 'frozen');
+  assert.deepEqual(own.questionFacts.find(q => q.nodeId === first).ink, withInk.ink);
+  await f.stop();
+  const clean = f.verifyTarget();
+  assert.equal(clean.code, 0);
+  assert.equal(clean.report.status, 'VERIFIED_PASS');
+  assert.ok(clean.report.semantic.differences.some(d => d.category === 'scratch'
+    && d.responseId === responseId(2, 4) && d.status === 'insufficient_evidence' && !d.blocking));
+
+  const cases = [
+    {
+      name: 'neighboring text-only response acquires handwriting', category: 'submitted_ink', response: responseId(2, 2),
+      entity: withInk.ink.inkId, reason: /No original handwriting delivery/,
+      table: 'host_submitted_evidence', column: 'ink_ref_json', node: second,
+      altered: db => db.prepare('SELECT ink_ref_json FROM host_submitted_evidence WHERE run_id=? AND node_id=?').get(paper.runId, first).ink_ref_json,
+    }, {
+      name: 'original delivered handwriting disappears', category: 'submitted_ink', response: responseId(2, 1),
+      entity: oldId(840), reason: /not readable as its original vector and PNG/,
+      table: 'host_submitted_evidence', column: 'ink_ref_json', node: first, altered: () => null,
+    }, {
+      name: 'declared sealed scratch becomes unverified at the destination', category: 'scratch', response: responseId(2, 1),
+      entity: oldId(851), reason: /does not match the sealed version/,
+      table: 'host_submitted_evidence', column: 'scratch_json', node: first, altered: () => JSON.stringify({ state: 'legacy_unverified' }),
+    }, {
+      name: 'source response count changes', category: 'learning_facts', response: responseId(2, 2),
+      entity: null, reason: /answer-change count differs/,
+      table: 'host_question_learning', column: 'change_count', node: second, altered: () => 1,
+    },
+  ];
+  for (const entry of cases) await t.test(entry.name, () => {
+    const { table, column, node } = entry;
+    const database = () => new Database(path.join(f.target, 'ownclass.db'));
+    const db = database();
+    const read = db.prepare('SELECT ' + column + ' AS original FROM ' + table + ' WHERE run_id=? AND node_id=?');
+    const update = connection => connection.prepare('UPDATE ' + table + ' SET ' + column + '=? WHERE run_id=? AND node_id=?');
+    const { original } = read.get(paper.runId, node);
+    assert.equal(update(db).run(entry.altered(db), paper.runId, node).changes, 1);
+    db.close();
+    try {
+      const { code, report } = f.verifyTarget();
+      assert.equal(code, 1, JSON.stringify(report));
+      assert.equal(report.status, 'MISMATCH_FOUND');
+      assert.equal(report.transport.complete, true);
+      const failures = report.semantic.differences.filter(d => d.blocking);
+      assert.deepEqual(failures.map(d => [d.category, d.responseId, d.entityId]), [[entry.category, entry.response, entry.entity]]);
+      assert.match(failures[0].reason, entry.reason);
+    } finally {
+      const restore = database();
+      assert.equal(update(restore).run(original, paper.runId, node).changes, 1);
+      restore.close();
+    }
+  });
+
+  await t.test('an annotation appears under a role absent in the source', () => {
+    const file = path.join(f.target, 'ownclass.annotation.db');
+    const db = new Database(file);
+    const id = '%|' + paper.runId + '|' + first;
+    const { evidence_json } = db.prepare('SELECT evidence_json FROM historical_node_annotations WHERE scope_key LIKE ? AND phase=?').get(id, 'scratch');
+    const altered = { ...JSON.parse(evidence_json), phase: 'correction' };
+    assert.equal(db.prepare(`INSERT INTO historical_node_annotations
+      SELECT scope_key, 'correction', namespace_id, learner_opaque_id, run_id, origin_erasure_seq, ?
+      FROM historical_node_annotations WHERE scope_key LIKE ? AND phase=?`)
+      .run(JSON.stringify(altered), id, 'scratch').changes, 1);
+    db.close();
+    try {
+      const { code, report } = f.verifyTarget();
+      assert.equal(code, 1, JSON.stringify(report));
+      const [failure, ...other] = report.semantic.differences.filter(d => d.blocking);
+      assert.equal(other.length, 0);
+      assert.deepEqual([failure.category, failure.responseId, failure.entityId], ['annotation', responseId(2, 1), responseId(2, 1)]);
+      assert.match(failure.reason, /No original annotation exists/);
+    } finally {
+      const restore = new Database(file);
+      assert.equal(restore.prepare('DELETE FROM historical_node_annotations WHERE scope_key LIKE ? AND phase=?').run(id, 'correction').changes, 1);
+      restore.close();
+    }
+  });
+});
