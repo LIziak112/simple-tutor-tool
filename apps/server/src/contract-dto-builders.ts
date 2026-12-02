@@ -12,8 +12,11 @@ import type { ActorContext } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   AI_PROMPT_SLOTS,
+  ANALYTICS_WRONG_ANSWER_TOP_N,
   DEFAULT_QUICK_BUTTONS,
   defaultAiPromptBodyOf,
+  dispatchBehavior,
+  emptyPublicStructure,
   teacherAttemptListDataSchema,
   teacherAttemptDetailDataSchema,
   pendingMarkListDataSchema,
@@ -26,8 +29,10 @@ import {
   deviceRegisterSchema,
   deviceRenameSchema,
   deviceSchema,
+  type AnalyticsFocusPoint,
   type AnalyticsQuery,
   type AnalyticsRedoRow,
+  type AnalyticsWrongQuestionRow,
   type Device,
   questionAnswersSchema,
   studentAnswerFromScalar,
@@ -417,15 +422,17 @@ async function projectAnalyticsScope(handle: RestartableOwnClassKernel, db: Data
   const projection = await projectNamespaceRuns(handle, db, actor);
   const attempts = projection.attempts.filter(a => a.hasHostOrigin && owned.has(a.studentId)
     && (courseId === undefined || a.source.courseId === courseId));
-  return { students, attempts, wrongQuestions: projection.wrongQuestions };
+  return { students, attempts };
 }
 
-function submittedWithin(attempt: ProjectedAttemptRow, range: ReturnType<typeof computeRange>): boolean {
+type SubmittedAnalyticsAttempt = ProjectedAttemptRow & { readonly submittedAt: string };
+
+function submittedWithin(attempt: ProjectedAttemptRow, range: ReturnType<typeof computeRange>): attempt is SubmittedAnalyticsAttempt {
   return attempt.submittedAt !== null && (range.from === null || attempt.submittedAt >= range.from) && attempt.submittedAt <= range.to;
 }
 
 function regularAnalyticsAttempts(attempts: readonly ProjectedAttemptRow[], range: ReturnType<typeof computeRange>) {
-  return attempts.filter(a => (a.source.sourceType === 'assignment' || (a.source.sourceType === 'course' && a.source.attemptNo === 1))
+  return attempts.filter((a): a is SubmittedAnalyticsAttempt => (a.source.sourceType === 'assignment' || (a.source.sourceType === 'course' && a.source.attemptNo === 1))
     && submittedWithin(a, range));
 }
 
@@ -452,11 +459,129 @@ function analyticsRedo(attempts: readonly ProjectedAttemptRow[]): AnalyticsRedoR
     || (a.courseId ?? '').localeCompare(b.courseId ?? '') || a.unitId.localeCompare(b.unitId));
 }
 
-function analyticsTotals(attempts: readonly ProjectedAttemptRow[]) {
-  const judgedCount = attempts.reduce((n, a) => n + a.correctCount + a.wrongCount, 0);
-  const correctCount = attempts.reduce((n, a) => n + a.correctCount, 0);
-  return { judgedCount, correctCount, pendingCount: attempts.reduce((n, a) => n + a.pendingCount, 0), selfJudgedCount: 0,
+interface AnalyticsOccurrence {
+  readonly attempt: SubmittedAnalyticsAttempt;
+  readonly attemptId: string;
+  readonly question: ProjectedQuestion;
+}
+
+function compareRecent(a: AnalyticsOccurrence, b: AnalyticsOccurrence) {
+  return b.attempt.submittedAt.localeCompare(a.attempt.submittedAt) || b.attemptId.localeCompare(a.attemptId)
+    || b.question.nodeId.localeCompare(a.question.nodeId);
+}
+
+function analyticsOccurrences(attempts: readonly SubmittedAnalyticsAttempt[]): AnalyticsOccurrence[] {
+  return attempts.flatMap(attempt => {
+    const attemptId = runIdToUuid(attempt.runId);
+    return attempt.questions.filter(question => question.required).map(question => ({ attempt, attemptId, question }));
+  }).sort(compareRecent);
+}
+
+function analyticsVerdict({ question }: AnalyticsOccurrence) {
+  const { teacherMark, selfReview } = question.review;
+  return teacherMark ?? selfReview?.verdict
+    ?? (question.outcome === undefined ? null : question.outcome === 'correct' ? 'correct' : 'wrong');
+}
+
+function analyticsTotals(rows: readonly AnalyticsOccurrence[]) {
+  let correctCount = 0;
+  let wrongCount = 0;
+  let pendingCount = 0;
+  let selfJudgedCount = 0;
+  for (const row of rows) {
+    const verdict = analyticsVerdict(row);
+    if (verdict === 'correct') correctCount += 1;
+    else if (verdict === 'wrong') wrongCount += 1;
+    else pendingCount += 1;
+    if (row.question.review.teacherMark === null && row.question.review.selfReview !== null) selfJudgedCount += 1;
+  }
+  const judgedCount = correctCount + wrongCount;
+  return { correctCount, wrongCount, pendingCount, judgedCount, selfJudgedCount,
     correctRate: judgedCount > 0 ? Number((correctCount / judgedCount).toFixed(4)) : null };
+}
+
+function questionsBySource(rows: readonly AnalyticsOccurrence[]) {
+  const grouped = new Map<string, AnalyticsOccurrence[]>();
+  for (const row of rows) {
+    const key = row.question.questionKey;
+    const group = grouped.get(key) ?? [];
+    group.push(row);
+    grouped.set(key, group);
+  }
+  return grouped;
+}
+
+function analyticsKnowledge(rows: readonly AnalyticsOccurrence[]) {
+  const topics = new Map<string, AnalyticsOccurrence[]>();
+  for (const row of rows) {
+    const tags = row.question.question?.knowledge;
+    for (const knowledge of new Set(tags?.length ? tags : ['未标注知识点'])) {
+      const group = topics.get(knowledge) ?? [];
+      group.push(row);
+      topics.set(knowledge, group);
+    }
+  }
+  return [...topics].map(([knowledge, occurrences]) => ({ knowledge, occurrences, totals: analyticsTotals(occurrences) }))
+    .sort((a, b) => b.totals.wrongCount - a.totals.wrongCount || a.knowledge.localeCompare(b.knowledge));
+}
+
+function analyticsAnswerText(question: ProjectedQuestion) {
+  const answer = studentAnswer(question);
+  return answer ? dispatchBehavior(answer, 'teacher-queue', emptyPublicStructure) : null;
+}
+
+function analyticsQuestionUnit({ attempt, question }: AnalyticsOccurrence) {
+  return { unitId: question.questionOrigin?.unitId ?? attempt.source.unitId,
+    unitTitle: question.questionOrigin?.unitTitle ?? attempt.source.unitTitle };
+}
+
+function analyticsFocus(rows: readonly AnalyticsOccurrence[]): AnalyticsFocusPoint[] {
+  const topics = analyticsKnowledge(rows).filter(row => row.totals.wrongCount > 0).slice(0, 3);
+  const points: AnalyticsFocusPoint[] = [];
+  for (const topic of topics) {
+    const wrongBySource = questionsBySource(topic.occurrences.filter(row => analyticsVerdict(row) === 'wrong'));
+    const candidates = [...wrongBySource.values()].flatMap(([latest, ...rest]) => latest ? [{ latest, frequency: rest.length + 1 }] : []);
+    candidates.sort((a, b) => b.frequency - a.frequency || compareRecent(a.latest, b.latest));
+    const representative = candidates[0]?.latest;
+    if (!representative) continue;
+    const { attempt, attemptId, question } = representative;
+    const { wrongCount, judgedCount, selfJudgedCount, correctRate } = topic.totals;
+    points.push({ knowledge: topic.knowledge, wrongCount, judgedCount, selfJudgedCount, correctRate,
+      representative: { questionId: question.questionKey, ...questionMeta(question), attemptId,
+        studentId: publicStudentId(attempt.studentId), studentName: attempt.studentName,
+        answerText: analyticsAnswerText(question), submittedAt: attempt.submittedAt } });
+  }
+  return points;
+}
+
+function analyticsWrongHistory(rows: readonly AnalyticsOccurrence[]): AnalyticsWrongQuestionRow[] {
+  const seen = new Set<string>();
+  const wrong: AnalyticsWrongQuestionRow[] = [];
+  for (const row of rows) {
+    const { attempt, attemptId, question } = row;
+    if (analyticsVerdict(row) !== 'wrong' || seen.has(question.questionKey)) continue;
+    seen.add(question.questionKey);
+    wrong.push({ ...analyticsQuestionUnit(row), ...questionMeta(question), questionId: question.nodeId,
+      attemptId, submittedAt: attempt.submittedAt, answerText: analyticsAnswerText(question) });
+    if (wrong.length === 200) break;
+  }
+  return wrong;
+}
+
+function analyticsWrongAnswers(rows: readonly AnalyticsOccurrence[]) {
+  const counts = new Map<string | null, number>();
+  for (const row of rows) {
+    const type = row.question.question?.type;
+    if (analyticsVerdict(row) !== 'wrong' || (type !== 'choice' && type !== 'fill' && type !== 'multi')) continue;
+    const answer = studentAnswer(row.question);
+    // Only a blank or a readable answer can be represented in the distribution.
+    if (!answer && row.question.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank')) continue;
+    const text = answer ? dispatchBehavior(answer, 'teacher-queue', emptyPublicStructure) : null;
+    counts.set(text, (counts.get(text) ?? 0) + 1);
+  }
+  return [...counts].map(([answerText, count]) => ({ answerText, count }))
+    .sort((a, b) => b.count - a.count || Number(a.answerText === null) - Number(b.answerText === null)
+      || (a.answerText ?? '').localeCompare(b.answerText ?? '')).slice(0, ANALYTICS_WRONG_ANSWER_TOP_N);
 }
 
 function analyticsOffline(attempts: readonly ProjectedAttemptRow[]) {
@@ -465,10 +590,9 @@ function analyticsOffline(attempts: readonly ProjectedAttemptRow[]) {
   return { activeSecTotal, offlineSecTotal, offlineShare: activeSecTotal > 0 ? Math.min(1, offlineSecTotal / activeSecTotal) : 0 };
 }
 
-function analyticsTrend(attempts: readonly ProjectedAttemptRow[]) {
-  const weeks = new Map<string, ProjectedAttemptRow[]>();
+function analyticsTrend(attempts: readonly SubmittedAnalyticsAttempt[]) {
+  const weeks = new Map<string, SubmittedAnalyticsAttempt[]>();
   for (const a of attempts) {
-    if (!a.submittedAt) continue;
     const week = weekStartBeijing(a.submittedAt);
     const rows = weeks.get(week) ?? [];
     rows.push(a);
@@ -482,7 +606,8 @@ function analyticsTrend(attempts: readonly ProjectedAttemptRow[]) {
   for (let ms = Date.parse(first); ms <= Date.parse(last); ms += 7 * DAY_MS) {
     const weekStart = new Date(ms).toISOString().slice(0, 10);
     const rows = weeks.get(weekStart) ?? [];
-    trend.push({ weekStart, attemptCount: rows.length, ...analyticsTotals(rows) });
+    const { correctCount, judgedCount, selfJudgedCount, correctRate } = analyticsTotals(analyticsOccurrences(rows));
+    trend.push({ weekStart, attemptCount: rows.length, correctCount, judgedCount, selfJudgedCount, correctRate });
   }
   return trend;
 }
@@ -500,16 +625,8 @@ export async function buildAnalyticsOverview(
   const students = members === null ? projection.students : projection.students.filter(s => members.has(s.student_id));
   const attempts = regularAnalyticsAttempts(projection.attempts, range);
   const focused = regularAnalyticsAttempts(projection.attempts, { ...range, from: focusFrom });
-  const focusPoints = questionStatistics(focused).filter(q => q.wrongCount > 0)
-    .sort((a, b) => b.wrongCount - a.wrongCount || a.questionId.localeCompare(b.questionId)).slice(0, 3).map(q => {
-      const wrong = projection.wrongQuestions.find(w => w.question.questionKey === q.questionId && focused.includes(w.attempt));
-      const sample = wrong?.question ?? q.sample; const attempt = wrong?.attempt ?? q.attempt;
-      const judged = q.correctCount + q.wrongCount;
-      return { knowledge: sample.question?.knowledge[0] ?? '未标注知识点', wrongCount: q.wrongCount, judgedCount: judged, selfJudgedCount: 0,
-        correctRate: judged > 0 ? Number((q.correctCount / judged).toFixed(4)) : null,
-        representative: { questionId: q.questionId, ...questionMeta(sample), attemptId: runIdToUuid(attempt.runId), studentId: publicStudentId(attempt.studentId),
-          studentName: attempt.studentName, answerText: answerText(sample), submittedAt: attempt.submittedAt } };
-    });
+  const focusPoints = analyticsFocus(analyticsOccurrences(focused));
+  const { correctCount, judgedCount, selfJudgedCount, correctRate } = analyticsTotals(analyticsOccurrences(attempts));
   const data = {
     range, focusDays,
     matrix: buildLearningMatrix(db, actor.namespaceId, students, projection.attempts, courseId),
@@ -517,7 +634,7 @@ export async function buildAnalyticsOverview(
     pendingMarkCount: projection.attempts.reduce((n, a) => n + a.pendingCount, 0),
     studentCount: students.length, redoCount: projection.attempts.filter(a =>
       a.source.sourceType === 'course' && a.source.attemptNo > 1 && submittedWithin(a, range)).length,
-    offline: analyticsOffline(attempts), overall: analyticsTotals(attempts),
+    offline: analyticsOffline(attempts), overall: { correctCount, judgedCount, selfJudgedCount, correctRate },
   };
   analyticsOverviewDataSchema.parse(data);
   return data;
@@ -531,17 +648,12 @@ export async function buildAnalyticsStudent(
   const projection = await projectAnalyticsScope(handle, db, actor, courseId);
   const studentAttempts = projection.attempts.filter(a => studentMatches(a, studentId));
   const attempts = regularAnalyticsAttempts(studentAttempts, range);
-  const knowledge = questionStatistics(attempts).map(q => {
-    const judgedCount = q.correctCount + q.wrongCount;
-    return { knowledge: q.sample.question?.knowledge[0] ?? '未标注知识点', correctCount: q.correctCount, wrongCount: q.wrongCount, pendingCount: q.pendingCount,
-      judgedCount, selfJudgedCount: 0, correctRate: judgedCount > 0 ? Number((q.correctCount / judgedCount).toFixed(4)) : null };
-  });
-  const wrongQuestions = projection.wrongQuestions.filter(w => attempts.includes(w.attempt)).map(w => ({
-    ...w.attempt.source, questionId: w.nodeId, attemptId: runIdToUuid(w.runId), ...questionMeta(w.question),
-    answerText: answerText(w.question), submittedAt: w.recordedAt, wrongCount: 1,
-  }));
+  const rows = analyticsOccurrences(attempts);
+  const knowledge = analyticsKnowledge(rows).map(({ knowledge, totals }) => ({ knowledge, ...totals }));
+  const { correctCount, judgedCount, pendingCount, selfJudgedCount, correctRate } = analyticsTotals(rows);
   const data = { studentId: publicStudentId(studentId), studentName, archived, range, trend: analyticsTrend(attempts), knowledge,
-    totals: analyticsTotals(attempts), anomalies: [], redo: analyticsRedo(studentAttempts), wrongQuestions, offline: analyticsOffline(attempts), lectures: [] };
+    totals: { correctCount, judgedCount, pendingCount, selfJudgedCount, correctRate }, anomalies: [],
+    redo: analyticsRedo(studentAttempts), wrongQuestions: analyticsWrongHistory(rows), offline: analyticsOffline(attempts), lectures: [] };
   analyticsStudentDataSchema.parse(data);
   return data;
 }
@@ -551,16 +663,16 @@ export async function buildAnalyticsQuestions(
 ) {
   const range = computeRange(days, nowIso);
   const projection = await projectAnalyticsScope(handle, db, actor, courseId);
-  const questions = questionStatistics(regularAnalyticsAttempts(projection.attempts, range)).map(q => {
-    const judgedCount = q.correctCount + q.wrongCount;
-    const times = [...q.times].sort((a, b) => a - b);
+  const rows = analyticsOccurrences(regularAnalyticsAttempts(projection.attempts, range));
+  const questions = [...questionsBySource(rows)].flatMap(([questionId, occurrences]) => {
+    const latest = occurrences[0];
+    if (!latest) return [];
+    const times = occurrences.flatMap(({ question }) => question.activeSec === null ? [] : [question.activeSec]).sort((a, b) => a - b);
     const middle = Math.floor(times.length / 2);
     const median = times.length ? times.length % 2 ? times[middle] ?? null : ((times[middle - 1] ?? 0) + (times[middle] ?? 0)) / 2 : null;
-    return { questionId: q.questionId, unitId: q.sample.questionOrigin?.unitId ?? q.attempt.source.unitId, unitTitle: q.sample.questionOrigin?.unitTitle ?? q.attempt.source.unitTitle, ...questionMeta(q.sample),
-      submittedCount: q.submittedCount, judgedCount, correctCount: q.correctCount, wrongCount: q.wrongCount, pendingCount: q.pendingCount, selfJudgedCount: 0,
-      correctRate: judgedCount > 0 ? Number((q.correctCount / judgedCount).toFixed(4)) : null,
-      avgSec: times.length ? times.reduce((sum, value) => sum + value, 0) / times.length : null, medianSec: median, anomalyCount: 0,
-      wrongAnswers: [], lastSubmittedAt: q.attempt.submittedAt };
+    return [{ questionId, ...analyticsQuestionUnit(latest), ...questionMeta(latest.question), submittedCount: occurrences.length,
+      ...analyticsTotals(occurrences), avgSec: times.length ? times.reduce((sum, value) => sum + value, 0) / times.length : null,
+      medianSec: median, anomalyCount: 0, wrongAnswers: analyticsWrongAnswers(occurrences), lastSubmittedAt: latest.attempt.submittedAt }];
   });
   const data = { range, questions };
   analyticsQuestionsDataSchema.parse(data);

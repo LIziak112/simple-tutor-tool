@@ -150,7 +150,7 @@ async function fixture(t) {
     for (const node of spec.nodes) {
       const [slot] = node.slots;
       const item = publicItems.find(i => i.itemId === slot.itemRef.itemId && i.version === slot.itemRef.version);
-      const entry = entries[item.publicPayload.stemMd.trim()];
+      const entry = entries[item.publicPayload.stemMd.trim()] ?? entries[item.publicPayload.id];
       assert.ok(entry, item.publicPayload.stemMd);
       const { value, hints = 0, seconds } = entry;
       for (let i = 0; i < hints; i++) {
@@ -305,4 +305,154 @@ test('228 scope, weeks and redo survive independent process restarts', async t =
       assert.equal((await f.request(f.teacher, `/api/teacher/analytics/${path}?${query}`, undefined, 400)).json.error, 'VALIDATION_ERROR');
     }
   }
+});
+
+test('228 frozen identity, effective judgments and wrong answer ranking survive restart', async t => {
+  const f = await fixture(t);
+  const stem = 'Two source units share this exact stem';
+  const unitA = await f.importUnit('analytics_source_a', choice(stem, 'Topic|Alpha'));
+  const unitB = await f.importUnit('analytics_source_b', choice(stem, 'Topic|Beta'));
+  const first = await f.finish(await f.assignment(unitA), { [stem]: { value: 'B' } });
+  assert.equal(await f.importUnit('analytics_source_a', choice(stem, 'Topic|Gamma')), unitA);
+  const second = await f.finish(await f.assignment(unitA), { [stem]: { value: 'C' } });
+  const distinct = await f.finish(await f.assignment(unitB), { [stem]: { value: 'B' } });
+  const judge = 'Synthetic true or false';
+  const solve = 'Synthetic handwritten reasoning';
+  const other = await f.importUnit('analytics_other_kinds',
+    '::::question{id=judge type=judge difficulty=1 knowledge="Judge"}\n' + judge + ' [[正确]]\n::::',
+    '::::question{id=solve type=solve difficulty=1 knowledge="Pending"}\n' + solve + '\n::::');
+  await f.finish(await f.assignment(other), {
+    judge: { value: 'false' }, solve: { value: 'Waiting for manual judgment' },
+  });
+  const [one, two, separate] = await Promise.all([f.detail(first), f.detail(second), f.detail(distinct)]);
+  assert.equal(one.submittedAt, two.submittedAt);
+  assert.equal(one.submittedAt, separate.submittedAt);
+  assert.notEqual(one.questions[0].questionId, two.questions[0].questionId);
+  assert.deepEqual([one, two, separate].map(r => r.questions[0].finalCorrect), [false, false, false]);
+  assert.deepEqual([one, two, separate].map(r => r.questions[0].knowledge), [['Topic', 'Alpha'], ['Topic', 'Gamma'], ['Topic', 'Beta']]);
+
+  const newest = [one, two].sort((a, b) => b.attemptId.localeCompare(a.attemptId))[0];
+  const older = newest === one ? two : one;
+  const winnerRun = newest === one ? first : second;
+  const displayChoice = row => row === one || row === separate ? 'B' : 'C';
+  async function read() {
+    const [profile, overview, questions] = await Promise.all([f.profile(), f.overview(), f.questions()]);
+    const statA = questions.find(q => q.unitId === unitA);
+    const statB = questions.find(q => q.unitId === unitB);
+    assert.ok(statA && statB);
+    assert.notEqual(statA.questionId, statB.questionId);
+    assert.equal(statA.stemMd, statB.stemMd);
+    assert.notEqual(statA.submittedCount, statB.submittedCount);
+    const row = type => questions.find(q => q.type === type);
+    return {
+      totals: [profile.totals.correctCount, profile.totals.judgedCount, profile.totals.pendingCount],
+      overall: tally(overview.overall),
+      byTopic: Object.fromEntries(profile.knowledge.map(q => [q.knowledge, [q.correctCount, q.wrongCount, q.judgedCount, q.pendingCount]])),
+      focus: overview.focus.points.map(q => [q.knowledge, q.wrongCount, q.judgedCount, q.representative.attemptId]),
+      sameStemWrong: profile.wrongQuestions.filter(q => q.stemMd === stem).map(q => [q.unitId, q.attemptId, q.questionId, q.answerText]),
+      distributions: [statA.wrongAnswers, statB.wrongAnswers, row('judge').wrongAnswers, row('solve').wrongAnswers],
+      otherVerdicts: [tally(row('judge')), tally(row('solve')), row('solve').pendingCount],
+    };
+  }
+  const expectedWrong = rows => rows.sort((a, b) => b[1].localeCompare(a[1]) || b[2].localeCompare(a[2]));
+  const wrongRow = (unit, row) => [unit, row.attemptId, row.questions[0].questionId, displayChoice(row)];
+  const before = await read();
+  assert.deepEqual(before.totals, [0, 4, 1]);
+  assert.deepEqual(before.overall, [0, 4]);
+  assert.deepEqual(before.byTopic, {
+    Topic: [0, 3, 3, 0], Alpha: [0, 1, 1, 0], Gamma: [0, 1, 1, 0], Beta: [0, 1, 1, 0],
+    Judge: [0, 1, 1, 0], Pending: [0, 0, 0, 1],
+  });
+  assert.deepEqual(before.focus, [
+    ['Topic', 3, 3, newest.attemptId], ['Alpha', 1, 1, one.attemptId], ['Beta', 1, 1, separate.attemptId],
+  ]);
+  assert.deepEqual(before.sameStemWrong, expectedWrong([wrongRow(unitA, newest), wrongRow(unitB, separate)]));
+  assert.deepEqual(before.distributions, [
+    [{ answerText: 'B', count: 1 }, { answerText: 'C', count: 1 }], [{ answerText: 'B', count: 1 }], [], [],
+  ]);
+  assert.deepEqual(before.otherVerdicts, [[0, 1], [0, 0], 1]);
+  for (const [unit, attemptId, nodeId, selected] of before.sameStemWrong) {
+    const detail = await f.api(f.teacher, '/api/teacher/attempts/' + attemptId);
+    const frozen = detail.questions.find(q => q.questionId === nodeId);
+    assert.equal(frozen.publicQuestion.stemMd, stem);
+    assert.equal(frozen.answer.index, 'ABC'.indexOf(selected));
+    assert.ok(unit === unitA || unit === unitB);
+  }
+
+  const { initialView } = await f.boot(f.teacher, winnerRun);
+  const [initial] = initialView.nodes[newest.questions[0].questionId].feedback.unitVerdicts;
+  assert.equal(initial.outcome, 'incorrect');
+  await f.command(f.teacher, winnerRun, {
+    kind: 'record_verdict', action: 'assert', target: initial.target, lane: 'manual',
+    expectedRevision: initial.latestCasRevision, outcome: 'correct',
+  });
+  const after = await f.acrossRestart(read);
+  const overridden = (await f.detail(winnerRun)).questions[0];
+  assert.deepEqual([overridden.autoCorrect, overridden.teacherMark, overridden.finalCorrect], [false, 'correct', true]);
+  assert.deepEqual(overridden.answer, newest.questions[0].answer);
+  assert.deepEqual(after.totals, [1, 4, 1]);
+  assert.deepEqual(after.overall, [1, 4]);
+  assert.deepEqual(after.byTopic.Topic, [1, 2, 3, 0]);
+  assert.deepEqual(after.sameStemWrong, expectedWrong([wrongRow(unitA, older), wrongRow(unitB, separate)]));
+  assert.deepEqual(after.distributions[0], [{ answerText: displayChoice(older), count: 1 }]);
+  const { questions: cards } = await f.api(f.student, '/api/student/wrong-questions?includeResolved=true');
+  const card = cards.find(q => q.originUnitId === unitA && q.stemMd === stem);
+  assert.equal(card.rounds.length, 2);
+
+  for (const route of ['overview', 'questions', 'student/' + f.student.id]) {
+    const raw = await f.api(f.teacher, '/api/teacher/analytics/' + route + '?days=all');
+    assert.doesNotMatch(JSON.stringify(raw), /"(?:events|delivery|deliveries|observations|payload|verdictFields|teacherComment)":/);
+  }
+});
+
+
+test('228 wrong-answer distributions cap at five and preserve supported answer types', async t => {
+  const f = await fixture(t);
+  const stem = 'Pick one with seven options';
+  const unit = await f.importUnit('analytics_answer_cap',
+    '::::question{id=choice type=choice difficulty=1}\n' + stem + '\n- [x] First\n' +
+      ['Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh'].map(option => '- [ ] ' + option).join('\n') + '\n::::',
+    '::::question{id=fill type=fill difficulty=1}\nFind the missing number [[4]].\n::::',
+    '::::question{id=multi type=multi difficulty=1}\nSelect two entries\n- [x] First\n- [ ] Second\n- [x] Third\n::::');
+  for (const [index, value] of [...'BCDEFGG'].entries()) {
+    const runId = await f.finish(await f.assignment(unit), {
+      [stem]: { value },
+      fill: { value: [index % 2 === 0 ? '5' : '4'] },
+      multi: { value: index % 2 === 0 ? ['C', 'B'] : ['B', 'C'] },
+    });
+    if (index % 2 === 0) {
+      const { marks } = await f.api(f.teacher, '/api/teacher/pending-marks');
+      const mark = marks.find(row => row.runId === runId && row.type === 'fill');
+      assert.ok(mark);
+      await f.command(f.teacher, runId, {
+        kind: 'record_verdict', action: 'assert', lane: 'manual', expectedRevision: 'append_only', outcome: 'incorrect',
+        target: { scope: 'slot', deliveryId: mark.deliveryId, slotId: mark.slotId, unitId: 'manual_response' },
+      });
+    }
+  }
+  const questions = await f.questions();
+  const choices = type => questions.find(row => row.type === type).wrongAnswers.map(row => [row.answerText, row.count]);
+  assert.deepEqual(choices('choice'), [['G', 2], ['B', 1], ['C', 1], ['D', 1], ['E', 1]]);
+  assert.deepEqual(choices('fill'), [['5', 4]]);
+  assert.equal(questions.find(row => row.type === 'fill').pendingCount, 3);
+  assert.deepEqual(choices('multi'), [['B、C', 7]]);
+});
+
+test('228 profile keeps the newest 200 distinct source questions', async t => {
+  const f = await fixture(t);
+  const older = await f.importUnit('analytics_older', choice('Old excluded representative', 'Limit'));
+  const oldestRun = await f.finish(await f.assignment(older), { 'Old excluded representative': { value: 'B' } });
+  await f.move('2026-11-01T16:01:00.000Z');
+  const stems = Array.from({ length: 200 }, (_, i) => 'Recent question ' + i);
+  const recent = await f.importUnit('analytics_recent', ...stems.map((stem, i) => choice(stem, 'Limit').replace('id=q1 ', `id=q${i} `)));
+  const newestRun = await f.finish(await f.assignment(recent), Object.fromEntries(stems.map(stem => [stem, { value: 'B' }])));
+  const profile = await f.profile();
+  const olderId = (await f.detail(oldestRun)).attemptId;
+  const newerId = (await f.detail(newestRun)).attemptId;
+  assert.equal(profile.wrongQuestions.length, 200);
+  assert.ok(profile.wrongQuestions.every(row => row.attemptId === newerId && row.attemptId !== olderId));
+  assert.deepEqual(new Set(profile.wrongQuestions.map(row => row.stemMd)), new Set(stems));
+  const nodeIds = profile.wrongQuestions.map(row => row.questionId);
+  assert.deepEqual(nodeIds, [...nodeIds].sort((a, b) => b.localeCompare(a)));
+  assert.equal((await f.questions()).length, 201);
 });
