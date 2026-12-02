@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { reviewTemplateIdSchema } from "./review-template.ts";
 
+export const courseOrderSchema = z.number().int().nonnegative();
+
 /**
  * POST /api/teacher/courses 请求体。title 即课程名（映射 courses.title 列）；
  * T2A.4 起可选 description（课程编辑页新建对话框填写，缺省 null）。
@@ -9,6 +11,7 @@ export const courseCreateRequestSchema = z.object({
   examType: z.string().trim().max(80).nullable().optional(),
   reviewTemplateId: reviewTemplateIdSchema.nullable().optional(),
   title: z.string().trim().min(1, "课程名不能为空"),
+  order: courseOrderSchema.optional(),
   description: z.string().trim().max(500, "课程简介最多 500 个字符").optional(),
 });
 
@@ -31,6 +34,7 @@ export const courseUpdateRequestSchema = z
       .nullable()
       .optional(),
     archived: z.boolean().optional(),
+    order: courseOrderSchema.optional(),
   })
   .refine(
     (body) => !(body.title !== undefined && body.name !== undefined),
@@ -48,7 +52,7 @@ export const courseDataSchema = z.object({
   id: z.uuid(),
   title: z.string().min(1),
   /** 同级排序（小在前） */
-  order: z.number().int().min(0),
+  order: courseOrderSchema,
   description: z.string().nullable(),
   /** 是否已归档（archivedAt 非空） */
   archived: z.boolean(),

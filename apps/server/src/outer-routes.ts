@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS host_courses (
   namespace_id TEXT NOT NULL,
   title TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0)
 );
 CREATE INDEX IF NOT EXISTS idx_host_courses_ns ON host_courses(namespace_id);
 
@@ -240,6 +241,9 @@ export interface MountOuterRoutesDeps {
 
 export function ensureOuterSchema(db: Database.Database): void {
   db.exec(OUTER_SCHEMA_SQL);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('host_courses') WHERE name = 'sort_order'").get()) {
+    db.exec('ALTER TABLE host_courses ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0)');
+  }
 }
 
 export function mountOuterBusinessRoutes(deps: MountOuterRoutesDeps): void {

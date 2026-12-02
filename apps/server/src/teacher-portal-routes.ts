@@ -18,11 +18,13 @@ import { CourseCatalogError, HostCourseCatalogService } from './host-course-cata
 import { mountTeacherSharedRoutes } from './shared-content-routes.js';
 import type { ActorContext, Clock, NamespaceId, PrincipalId } from '@learning-kernel/core';
 import { TEACHER_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
+import { courseDirectoryOrderSql } from './course-learning-service.js';
 import { ensureOuterSchema } from './outer-routes.js';
 import { ensureAssignmentSchema } from './assignment-schema.js';
 import {
   aiPromptSettingsPutRequestSchema,
   capabilityProfileSchema,
+  courseOrderSchema,
   inkProfileUpdateSchema,
   inkProfileWriteSchema,
   sharedMemoSchema,
@@ -213,6 +215,7 @@ const courseCreateSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   title: z.string().trim().min(1).max(120).optional(),
   description: z.string().max(1000).nullable().optional(),
+  order: courseOrderSchema.optional(),
 }).refine((v) => Boolean(v.name || v.title), '请输入有效的课程名称。');
 const studentCreateSchema = z.object({
   displayName: z.string().trim().min(1).max(64),
@@ -570,9 +573,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     ensureStageCSchema(db);
     const wantArchived = c.req.query('archived') === 'true';
     const rows = db
-      .prepare('SELECT course_id, title, description, created_at FROM host_courses WHERE namespace_id = ? ORDER BY created_at DESC')
-      .all(auth.namespaceId) as Array<{ course_id: string; title: string; description: string; created_at: string }>;
-    const courses = rows.map((r, idx) => {
+      .prepare(`SELECT course_id, title, description, created_at, sort_order FROM host_courses c WHERE namespace_id = ? ORDER BY ${courseDirectoryOrderSql}`)
+      .all(auth.namespaceId) as Array<{ course_id: string; title: string; description: string; created_at: string; sort_order: number }>;
+    const courses = rows.map((r) => {
       const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, r.course_id, 'course_meta', {});
       const archivedAt = typeof meta.archivedAt === 'string' ? meta.archivedAt : null;
       const memberRows = db
@@ -590,7 +593,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
         description: r.description || null,
         archived: archivedAt !== null,
         archivedAt,
-        order: idx,
+        order: r.sort_order,
         examType: null,
         reviewTemplateId: null,
         memberCount: memberIds.length,
@@ -616,8 +619,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     ensureStageCSchema(db);
     const id = crypto.randomUUID();
     const createdAt = clock.nowIso();
-    db.prepare('INSERT INTO host_courses (course_id, namespace_id, title, description, created_at) VALUES (?, ?, ?, ?, ?)').run(
-      id, auth.namespaceId, courseName, parsed.data.description ?? '', createdAt
+    const order = parsed.data.order ?? 0;
+    db.prepare('INSERT INTO host_courses (course_id, namespace_id, title, description, created_at, sort_order) VALUES (?, ?, ?, ?, ?, ?)').run(
+      id, auth.namespaceId, courseName, parsed.data.description ?? '', createdAt, order
     );
     return c.json(
       {
@@ -629,7 +633,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
           description: parsed.data.description ?? null,
           archived: false,
           archivedAt: null,
-          order: 0,
+          order,
           memberCount: 0,
           memberIds: [],
           itemCount: 0,
@@ -651,10 +655,12 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const db = getDb();
     ensureStageCSchema(db);
+    const orderInput = courseOrderSchema.optional().safeParse(body.data['order']);
+    if (!orderInput.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '课程顺序必须为非负整数。' }, 400);
     const courseId = c.req.param('id');
     const row = db
-      .prepare('SELECT course_id, title, description, created_at FROM host_courses WHERE course_id = ? AND namespace_id = ?')
-      .get(courseId, auth.namespaceId) as { course_id: string; title: string; description: string; created_at: string } | undefined;
+      .prepare('SELECT course_id, title, description, created_at, sort_order FROM host_courses WHERE course_id = ? AND namespace_id = ?')
+      .get(courseId, auth.namespaceId) as { course_id: string; title: string; description: string; created_at: string; sort_order: number } | undefined;
     if (!row) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
     const nextTitle = typeof body.data['title'] === 'string' && body.data['title'].trim()
       ? body.data['title'].trim()
@@ -664,8 +670,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const nextDesc = body.data['description'] !== undefined
       ? (typeof body.data['description'] === 'string' ? body.data['description'] : '')
       : row.description;
-    db.prepare('UPDATE host_courses SET title = ?, description = ? WHERE course_id = ? AND namespace_id = ?').run(
-      nextTitle, nextDesc, courseId, auth.namespaceId
+    const order = orderInput.data ?? row.sort_order;
+    db.prepare('UPDATE host_courses SET title = ?, description = ?, sort_order = ? WHERE course_id = ? AND namespace_id = ?').run(
+      nextTitle, nextDesc, order, courseId, auth.namespaceId
     );
     const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, courseId, 'course_meta', {});
     let archivedAt = typeof meta.archivedAt === 'string' ? meta.archivedAt : null;
@@ -685,7 +692,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
         description: nextDesc || null,
         archived: archivedAt !== null,
         archivedAt,
-        order: 0,
+        order,
         memberCount: memberRows.length,
         memberIds: memberRows.map((m) => m.student_id),
         itemCount: 0,
@@ -702,8 +709,8 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const db = getDb();
     ensureStageCSchema(db);
     const row = db
-      .prepare('SELECT course_id, title, description, created_at FROM host_courses WHERE course_id = ? AND namespace_id = ?')
-      .get(c.req.param('id'), auth.namespaceId) as { course_id: string; title: string; description: string; created_at: string } | undefined;
+      .prepare('SELECT course_id, title, description, created_at, sort_order FROM host_courses WHERE course_id = ? AND namespace_id = ?')
+      .get(c.req.param('id'), auth.namespaceId) as { course_id: string; title: string; description: string; created_at: string; sort_order: number } | undefined;
     if (!row) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
     const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, row.course_id, 'course_meta', {});
     const archivedAt = typeof meta.archivedAt === 'string' ? meta.archivedAt : null;
@@ -722,7 +729,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
         description: row.description || null,
         archived: archivedAt !== null,
         archivedAt,
-        order: 0,
+        order: row.sort_order,
         hasAttempts: false,
         items: items.map((it) => {
           const kind = it.item_type === 'section' || it.item_type === 'lecture' || it.item_type === 'unit' ? it.item_type : 'unit';

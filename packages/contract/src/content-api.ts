@@ -6,6 +6,7 @@ import type {
 
 export {
   courseCreateRequestSchema,
+  courseOrderSchema,
   courseDataSchema,
   courseUpdateRequestSchema,
 } from "./course-metadata.ts";

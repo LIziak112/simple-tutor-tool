@@ -25,7 +25,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { lintDocument } from '@tutor/md-dsl';
-import { questionPublicSchema, studentAnswerSchema } from '@tutor/contract';
+import { ATTEMPT_TIME_UP_GRACE_SEC, courseOrderSchema, questionPublicSchema, studentAnswerSchema } from '@tutor/contract';
 import { toKernelSafeId } from '@ownclass/plugins';
 import { createOwnClassV3Server } from '../apps/server/dist/v3-app.js';
 import { assignmentPreset } from '../apps/server/dist/assignment-service.js';
@@ -151,6 +151,17 @@ function copyTreeVerified(sourceDir, targetDir) {
 
 function hasTable(db, tableName) {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tableName));
+}
+
+function historicalTiming(attempt) {
+  const explicit = attempt.deadline_at;
+  const limit = attempt.time_limit_sec;
+  if (explicit == null && limit == null) return undefined;
+  if (explicit == null && (!Number.isSafeInteger(limit) || limit <= 0)) throw new Error('Invalid historical time limit');
+  const deadline = explicit == null ? Date.parse(attempt.started_at) + limit * 1000 : Date.parse(explicit);
+  const grace = attempt.grace_period_sec ?? ATTEMPT_TIME_UP_GRACE_SEC;
+  if (!Number.isFinite(deadline) || !Number.isSafeInteger(grace) || grace < 0) throw new Error('Invalid historical deadline or grace');
+  return { mode: 'hard_deadline', fixedDeadlineAt: new Date(deadline).toISOString(), sharedClockScope: 'run', gracePeriodSeconds: grace };
 }
 
 function encodeReplayScalar(answerJson) {
@@ -422,14 +433,14 @@ async function main() {
     // 4. Courses & Course Members
     const v2Courses = v2.prepare('SELECT * FROM courses ORDER BY "order" ASC, created_at ASC').all();
     const insertCourse = v3db.prepare(
-      'INSERT INTO host_courses (course_id, namespace_id, title, description, created_at) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO host_courses (course_id, namespace_id, title, description, created_at, sort_order) VALUES (?, ?, ?, ?, ?, ?)',
     );
     const courseInfo = new Map();
     for (const c of v2Courses) {
       const ns = teacherNs.get(c.teacher_id);
       if (!ns) continue;
       courseInfo.set(c.id, { namespaceId: ns, teacherId: c.teacher_id });
-      insertCourse.run(c.id, ns, c.title, c.description ?? '', c.created_at || nowIso);
+      insertCourse.run(c.id, ns, c.title, c.description ?? '', c.created_at || nowIso, courseOrderSchema.parse(c.order ?? 0));
       upsertPref.run(
         ns,
         c.id,
@@ -1070,11 +1081,19 @@ async function main() {
         auditPurpose: 'v2-migration',
         hostMeta: { role: 'student' },
       };
+      let timing;
+      try {
+        timing = historicalTiming(att);
+      } catch (error) {
+        warnings.push(`Attempt ${att.id} timing needs review: ${error.message}`);
+        continue;
+      }
       currentSimIso = att.started_at || nowIso;
       const started = await server.handle.app.kernel.startRun({
         actor: studentActor,
         operationId: `mig_start_${att.id.replace(/[^A-Za-z0-9_]/g, '_')}`,
         spec: { kind: 'registered', specId, specVersion },
+        ...(timing ? { policyOverrides: { timing } } : {}),
         hostAnchor: {
           containerType: v3SourceType,
           containerId: v3SourceType === 'assignment' ? (att.assignment_id || att.id) : (resolvedCourseId || att.id),

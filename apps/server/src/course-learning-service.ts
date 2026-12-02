@@ -110,6 +110,7 @@ const attemptRowSchema = z.object({
   submitted_at: z.string().nullable(),
 });
 
+export const courseDirectoryOrderSql = 'c.sort_order ASC, c.title COLLATE BINARY ASC, c.course_id ASC';
 const courseMetaSchema = z.object({ archivedAt: z.string().nullable().optional() });
 const studentMetaSchema = z.object({ archived: z.boolean().optional() });
 const parentMapSchema = z.record(z.string().uuid(), z.string().uuid().nullable());
@@ -379,7 +380,7 @@ export class CourseLearningService {
            INNER JOIN host_course_members m
              ON m.namespace_id = c.namespace_id AND m.course_id = c.course_id
            WHERE c.namespace_id = ? AND m.student_id = ?
-           ORDER BY c.created_at ASC, c.course_id ASC`,
+           ORDER BY ${courseDirectoryOrderSql}`,
         )
         .all(actor.namespaceId, actor.principalId),
     );

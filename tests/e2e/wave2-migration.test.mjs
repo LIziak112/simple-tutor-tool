@@ -1,0 +1,285 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { randomUUID, scryptSync } from 'node:crypto';
+import test from 'node:test';
+import Database from 'better-sqlite3';
+
+const teacherId = '20000000-0000-4000-8000-000000000001';
+const learnerId = '20000000-0000-4000-8000-000000000002';
+const password = 'Synthetic-only-123!';
+const loginToken = 'wave2-synthetic-student-token';
+const at = time => `2026-11-28T${time}:00.000Z`;
+const startedAt = at('10:00');
+const submittedAt = at('10:08');
+const courseId = n => `22400000-0000-4000-8000-00000000000${n}`;
+const paperId = n => `20200000-0000-4000-8000-000000000${String(n).padStart(3, '0')}`;
+const choice = (id, stem, correct = 'A', options = ['甲', '乙']) => ({
+  id, stemMd: stem, type: 'choice', difficulty: 1, hintCount: 0, knowledge: [], options,
+  sourceMd: `::::question{id="${id}" type=choice difficulty=1}\n${stem}\n- [${correct === 'A' ? 'x' : ' '}] ${options[0]}\n- [${correct === 'B' ? 'x' : ' '}] ${options[1]}\n::::`,
+});
+const openQuestion = id => ({
+  id, stemMd: `作答 ${id}`, type: 'solve', difficulty: 1, hintCount: 0, knowledge: [],
+  sourceMd: `::::question{id="${id}" type=solve difficulty=1}\n作答 ${id}\n\n:::answer\n4\n:::\n::::`,
+});
+const correct = { auto_correct: 1, final_correct: 1 };
+const response = (question, answer = 'A', fields = {}) => ({ question, answer, ...fields });
+
+function sourceFixture(source) {
+  fs.mkdirSync(source);
+  const db = new Database(path.join(source, 'tutor.db'));
+  db.exec(`
+    CREATE TABLE teachers (id, login_name, password_hash, created_at);
+    CREATE TABLE students (id, teacher_id, display_name, link_token, link_enabled, password_enabled, created_at);
+    CREATE TABLE library_folders (id, teacher_id, name, "order", created_at);
+    CREATE TABLE courses (id, teacher_id, title, description, "order", created_at, archived_at);
+    CREATE TABLE course_students (course_id, student_id, joined_at);
+    CREATE TABLE lectures (id, teacher_id, title, "order", markdown);
+    CREATE TABLE units (id, teacher_id, title, "order", updated_at, deleted_at, lecture_id);
+    CREATE TABLE questions (id, teacher_id, unit_id, "order", source_md, deleted_at);
+    CREATE TABLE course_items (id, course_id, item_type, ref_id, title, "order", visible, created_at, parent_id);
+    CREATE TABLE assignments (id, teacher_id, course_id, unit_id, title, created_at, answer_release, due_at, allow_per_question_feedback, allow_redo);
+    CREATE TABLE assignment_units (assignment_id, unit_id, "order");
+    CREATE TABLE assignment_students (assignment_id, student_id, added_at, removed_at);
+    CREATE TABLE attempts (id, student_id, source_type, assignment_id, course_id, unit_id, started_at, submitted_at, last_activity_at,
+      status, feedback_mode, attempt_no, deadline_at, time_limit_sec, grace_period_sec);
+    CREATE TABLE responses (id, attempt_id, question_id, unit_id, question_snapshot_json, answer_json, answered, submitted_at,
+      grading_policy, auto_correct, final_correct, teacher_mark, teacher_comment, self_review_verdict, self_review_revision, self_reviewed_at, answer_revision);
+    CREATE TABLE memos (id, deleted_at, student_id, seq);
+  `);
+  const insert = (table, fields) => {
+    const columns = Object.keys(fields).map(key => `"${key}"`).join(', ');
+    db.prepare(`INSERT INTO ${table} (${columns}) VALUES (${Object.keys(fields).map(() => '?').join(', ')})`).run(...Object.values(fields));
+  };
+  const salt = '00112233445566778899aabbccddeeff';
+  const key = scryptSync(password, Buffer.from(salt, 'hex'), 64).toString('hex');
+  insert('teachers', { id: teacherId, login_name: 'wave2_teacher', password_hash: `scrypt$16384$8$1$${salt}$${key}`, created_at: startedAt });
+  insert('students', { id: learnerId, teacher_id: teacherId, display_name: 'Wave 2 learner', link_token: loginToken, link_enabled: 1, password_enabled: 0, created_at: startedAt });
+  for (const [n, title, order, archived] of [[2, '第二门', 2, false], [1, '第一门', 1, false], [3, '归档课', 0, true], [4, 'Zeta', 3, false], [5, 'Alpha', 3, false], [6, '非成员课程', 0, false]]) {
+    insert('courses', { id: courseId(n), teacher_id: teacherId, title, description: '', order, archived_at: archived ? startedAt : null,
+      created_at: at(`09:0${n === 2 ? 0 : n + 1}`) });
+    if (n !== 6) insert('course_students', { course_id: courseId(n), student_id: learnerId, joined_at: startedAt });
+  }
+  function attempt(id, unitId, responses, fields = {}) {
+    const data = { id, student_id: learnerId, source_type: 'assignment', assignment_id: id, course_id: null, unit_id: unitId,
+      started_at: startedAt, submitted_at: submittedAt, last_activity_at: submittedAt, status: 'submitted', feedback_mode: 'after_attempt', attempt_no: 1, ...fields };
+    insert('attempts', data);
+    responses.forEach(({ question, answer, ...facts }, row) => {
+      insert('responses', { id: `${id}-${row}`, attempt_id: id, question_id: question.id, unit_id: unitId,
+        question_snapshot_json: JSON.stringify(question), answer_json: answer === null ? null : JSON.stringify(answer), answered: Number(answer !== null),
+        submitted_at: null, grading_policy: 'auto', auto_correct: null, final_correct: null, teacher_mark: null,
+        teacher_comment: null, self_review_verdict: null, self_review_revision: 0, self_reviewed_at: null, answer_revision: 1, ...facts });
+    });
+  }
+  function assignment(n, name, current, historical, { attemptFields, retired = [], release = 'on_submit' } = {}) {
+    const id = paperId(n);
+    const unitId = `wave2_u${n}`;
+    insert('units', { id: unitId, teacher_id: teacherId, title: `Wave2 unit ${n}`, order: n, updated_at: at('10:15'), deleted_at: null });
+    [...current, ...retired].forEach((q, order) => insert('questions', { id: q.id, teacher_id: teacherId, unit_id: unitId, order,
+      source_md: q.sourceMd, deleted_at: order < current.length ? null : at('10:15') }));
+    insert('assignments', { id, teacher_id: teacherId, unit_id: unitId, title: name, created_at: startedAt,
+      answer_release: release, due_at: release === 'after_due' ? at('11:00') : null, allow_per_question_feedback: 1, allow_redo: 1 });
+    insert('assignment_units', { assignment_id: id, unit_id: unitId, order: 0 });
+    insert('assignment_students', { assignment_id: id, student_id: learnerId, added_at: startedAt });
+    attempt(id, unitId, historical, attemptFields);
+  }
+  const old = choice('same_id', '一加一', 'A', ['二', '三']);
+  const newer = choice('same_id', '一加二', 'B', ['二', '三']);
+  const stable = choice('stable', '没改题', 'A');
+  const retired = choice('retired_only', '退役原题', 'A');
+  const replacement = choice('new_only', '未作答的新题', 'B');
+  assignment(1, '同号改题', [newer], [response(old, 'A', correct)]);
+  assignment(2, '未改对照', [stable], [response(stable, 'A', correct)]);
+  assignment(3, '同位换题', [replacement], [response(retired, 'A', correct)], { retired: [retired] });
+  assignment(4, '首插调序', [choice('inserted', '首插题', 'B'), stable, replacement], [
+    response(retired, 'A', correct), response(stable, 'A', correct),
+  ], { retired: [retired] });
+  assignment(5, '缺快照', [newer], [response(old, 'A', { ...correct, question_snapshot_json: null })]);
+  assignment(6, '坏快照', [newer], [response(old, 'A', { ...correct, question_snapshot_json: '{}' })]);
+  const collisionA = choice('collision.a', '冲突点号');
+  const collisionB = choice('collision_a', '冲突下划线');
+  assignment(7, 'ID 规范化碰撞', [collisionB], [response(collisionA, 'A', correct), response(collisionB, 'A', correct)]);
+  const inFlight = { status: 'draft', submitted_at: null, last_activity_at: at('10:03') };
+  assignment(8, '限时旧卷', [stable], [response(stable, 'A')], {
+    attemptFields: { ...inFlight, deadline_at: at('10:05'), time_limit_sec: 300, grace_period_sec: 120 },
+  });
+  assignment(9, '不限时对照', [stable], [response(stable, null)], { attemptFields: inFlight });
+  assignment(10, '须教师批改', [openQuestion('m1'), openQuestion('m2')], [
+    response(openQuestion('m1'), '4', { grading_policy: 'manual_only' }),
+    response(openQuestion('m2'), '5', { grading_policy: 'manual_only' }),
+  ]);
+  const self = { grading_policy: 'reference_self' };
+  const selfCorrect = { ...self, self_review_verdict: 'correct', self_reviewed_at: at('10:09'), self_review_revision: 2 };
+  const teacherCorrect = { grading_policy: 'manual_only', teacher_mark: 'correct', teacher_comment: '论据充分', final_correct: 1 };
+  assignment(11, '自评', ['s1', 's2', 's3'].map(openQuestion), [
+    response(openQuestion('s1'), '已自评', selfCorrect), response(openQuestion('s2'), '待自评', self),
+    response(openQuestion('s3'), '已批', teacherCorrect),
+  ]);
+  assignment(12, '晚公布自评', ['s4', 's5'].map(openQuestion), [
+    response(openQuestion('s4'), '覆盖', { ...selfCorrect, teacher_mark: 'wrong', teacher_comment: '暂不公布', final_correct: 0 }),
+    response(openQuestion('s5'), '从未自评', self),
+  ], { release: 'after_due' });
+  assignment(13, '待公布教师意见', [stable, openQuestion('m3')], [
+    response(stable, 'B', { auto_correct: 0, ...teacherCorrect, grading_policy: 'auto', teacher_comment: '暂不公布的论据' }),
+    response(openQuestion('m3'), '未批', { grading_policy: 'manual_only' }),
+  ], { release: 'after_due' });
+  attempt('old-wrong-practice', null, [
+    response(choice('draft_only', '仅草稿'), 'A', { answer_revision: 4 }),
+    response(choice('submitted_only', '已交题'), 'A', { ...correct, submitted_at: at('10:02') }),
+    response(choice('blank_only', '空白题'), null, { answer_revision: 0 }),
+  ], { ...inFlight, source_type: 'wrong', assignment_id: null, feedback_mode: 'per_question' });
+  for (const [index, ref] of [2, 1].entries()) insert('course_items', {
+    id: `22400000-0000-4000-8000-00000000001${index}`, course_id: courseId(1), item_type: 'unit',
+    ref_id: `wave2_u${ref}`, title: `Unit ${ref}`, order: index, visible: 1, created_at: startedAt,
+  });
+  db.close();
+}
+
+const server = `
+import fs from 'node:fs';
+import path from 'node:path';
+import { createServer } from 'node:http';
+import { getRequestListener } from '@hono/node-server';
+import { createOwnClassV3Server } from './apps/server/dist/v3-app.js';
+const data = process.env.OWNCLASS_DATA_DIR;
+process.env.OWNCLASS_SECRET_KEY = fs.readFileSync(path.join(data, 'secret.key'), 'utf8').trim();
+const nowIso = () => fs.readFileSync(process.env.WAVE2_TEST_CLOCK, 'utf8');
+const app = createOwnClassV3Server({
+  databasePath: path.join(data, 'ownclass.db'), blobDir: path.join(data, 'blobs'), backupDir: path.join(data, 'backups'),
+  sharedDir: path.join(data, 'shared'), clock: { nowIso, monotonicMs: () => Date.parse(nowIso()) },
+});
+const http = createServer(getRequestListener(app.app.fetch));
+http.listen(0, '127.0.0.1', () => process.stdout.write(String(http.address().port) + '\\n'));
+process.once('SIGTERM', () => http.close(() => { app.close(); process.exit(0); }));
+`;
+
+async function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-wave2-'));
+  const source = path.join(dir, 'source');
+  const target = path.join(dir, 'target');
+  const time = path.join(dir, 'clock');
+  const env = { ...process.env, OWNCLASS_DATA_DIR: target, WAVE2_TEST_CLOCK: time };
+  delete env.OWNCLASS_SECRET_KEY;
+  const tick = date => fs.writeFileSync(time, date);
+  tick(at('10:20'));
+  let proc;
+  let base;
+  let sc;
+  let tc;
+  async function stop() {
+    if (!proc || proc.exitCode !== null) return;
+    const exit = once(proc, 'exit');
+    proc.kill('SIGTERM');
+    assert.deepEqual(await exit, [0, null]);
+  }
+  t.after(async () => { try { await stop(); } finally { fs.rmSync(dir, { recursive: true, force: true }); } });
+  sourceFixture(source);
+  const migrate = (destination = target) => spawnSync(process.execPath,
+    ['scripts/migrate-v2-to-v3.mjs', '--source', source, '--target', destination],
+    { encoding: 'utf8', env: { ...env, OWNCLASS_DATA_DIR: destination } });
+  const migrated = migrate();
+  assert.equal(migrated.signal, null);
+  assert.ok(fs.existsSync(path.join(target, 'migration-reconciliation.json')), migrated.stderr || migrated.stdout);
+  const report = JSON.parse(fs.readFileSync(path.join(target, 'migration-reconciliation.json'), 'utf8'));
+  fs.renameSync(source, path.join(dir, 'offline'));
+  async function http(role, url, data, { status = 200, method = data === undefined ? 'GET' : 'POST' } = {}) {
+    const cookie = role === 'teacher' ? tc : role === 'student' ? sc : undefined;
+    const r = await fetch(base + url, { method, headers: { ...(cookie ? { cookie, 'x-portal': role } : {}), 'content-type': 'application/json' },
+      ...(data === undefined ? {} : { body: JSON.stringify(data) }) });
+    const body = await r.json();
+    assert.equal(r.status, status, url + ' ' + JSON.stringify(body));
+    if (!role) return r.headers.get('set-cookie')?.split(';')[0];
+    return body.data ?? body.value ?? body;
+  }
+  async function restart(data = target) {
+    await stop();
+    tc = undefined;
+    sc = undefined;
+    proc = spawn(process.execPath, ['--input-type=module', '-e', server], {
+      stdio: ['ignore', 'pipe', 'pipe'], env: { ...env, OWNCLASS_DATA_DIR: data },
+    });
+    let stderr = '';
+    proc.stderr.setEncoding('utf8').on('data', data => { stderr += data; });
+    const port = await Promise.race([
+      once(proc.stdout, 'data').then(([data]) => String(data).trim()),
+      once(proc, 'exit').then(() => { throw new Error(stderr || 'test server exited'); }),
+    ]);
+    assert.match(port, /^\d+$/);
+    base = `http://127.0.0.1:${port}`;
+    sc = await http(null, '/api/auth/student-link-login', { loginToken });
+    tc = await http(null, '/api/public/teacher/login', { loginName: 'wave2_teacher', password });
+    assert.ok(tc && sc);
+  }
+  await restart();
+  const student = (...args) => http('student', ...args);
+  const teacher = (...args) => http('teacher', ...args);
+  const records = async () => (await student('/api/student/records')).records;
+  const record = async n => (await records()).find(r => r.assignmentId === paperId(n));
+  const detail = row => teacher(`/api/teacher/attempts/${row.attemptId}`);
+  const boot = async runId => student(`/api/kernel/runs/${runId}/bootstrap`);
+  const view = runId => student(`/api/kernel/runs/${runId}/view`);
+  const assignment = n => student(`/api/student/assignments/${paperId(n)}/session`);
+  const open = (n, options) => student(`/api/student/assignments/${paperId(n)}/attempt`, options);
+  const submit = (n, runId) => student(`/api/student/assignments/${paperId(n)}/submit`, { runId });
+  const delivery = (runId, node, data = 'A', options) => student(`/api/kernel/runs/${runId}/commands`, {
+    kind: 'submit_delivery', operationId: randomUUID(), runId, nodeId: node.nodeId, attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: data } }],
+  }, options);
+  const repeat = () => {
+    const second = path.join(dir, 'target-repeat');
+    fs.renameSync(path.join(dir, 'offline'), source);
+    try { const result = migrate(second); assert.ok(fs.existsSync(path.join(second, 'migration-reconciliation.json')), result.stderr); return second; }
+    finally { fs.renameSync(source, path.join(dir, 'offline')); }
+  };
+  return { tick, restart, repeat, report, student, teacher, records, record, detail, view, boot, assignment, open, submit, delivery };
+}
+
+function nodesByQuestion(boot) {
+  return Object.fromEntries(boot.spec.nodes.flatMap(node => {
+    const ref = node.slots.find(slot => slot.itemRef)?.itemRef;
+    const item = boot.publicItems.find(item => ref && item.itemId === ref.itemId && item.version === ref.version);
+    return item?.publicPayload?.id ? [[item.publicPayload.id, { node, item }]] : [];
+  }));
+}
+
+test('#204 restored deadline, unlimited and native timed control', async t => {
+  const f = await fixture(t);
+  const old = (await f.assignment(8)).attempt;
+  const unlimited = (await f.assignment(9)).attempt;
+  assert.deepEqual([old.view.effectiveDeadline, old.view.deadlinePassed], [at('10:05'), true]);
+  assert.deepEqual([unlimited.view.effectiveDeadline ?? null, unlimited.view.deadlinePassed], [null, false]);
+  const next = await f.open(2, { redo: true, timeLimitMinutes: 5 });
+  assert.equal(next.view.effectiveDeadline, at('10:25'));
+  await f.restart();
+  assert.equal((await f.assignment(8)).attempt.view.effectiveDeadline, at('10:05'));
+});
+
+test('#224 migrated native course order, ties, archives and membership', async t => {
+  const f = await fixture(t);
+  const visible = async () => (await f.student('/api/student/courses')).courses.map(c => c.name);
+  const expected = ['第一门', '第二门', 'Alpha', 'Zeta'];
+  assert.deepEqual(await visible(), expected);
+  const first = await f.teacher(`/api/teacher/courses/${courseId(1)}`);
+  assert.deepEqual(first.items.map(item => [item.title, item.order]), [['Unit 2', 0], ['Unit 1', 1]]);
+  const checkTeacher = async () => {
+    const { courses } = await f.teacher('/api/teacher/courses');
+    assert.deepEqual(courses.filter(c => c.memberIds.includes(learnerId)).map(c => c.name), await visible());
+    assert.equal(courses.find(c => c.name === '第一门').order, 1);
+  };
+  await checkTeacher();
+  const second = await f.teacher('/api/teacher/courses', { title: 'Native Second', order: 9 }, { status: 201 });
+  const native = await f.teacher('/api/teacher/courses', { title: 'Native First', order: 8 }, { status: 201 });
+  for (const c of [second, native]) {
+    await f.teacher(`/api/teacher/courses/${c.id}/members`, { studentIds: [learnerId] });
+  }
+  assert.deepEqual(await visible(), [...expected, 'Native First', 'Native Second']);
+  await f.teacher(`/api/teacher/courses/${second.id}`, { order: 7 }, { method: 'PATCH' });
+  await f.teacher(`/api/teacher/courses/${second.id}`, { order: -1 }, { method: 'PATCH', status: 400 });
+  await f.restart();
+  assert.deepEqual(await visible(), [...expected, 'Native Second', 'Native First']);
+  await checkTeacher();
+});
+
