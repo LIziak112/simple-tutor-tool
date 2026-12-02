@@ -20,6 +20,20 @@
 - [ ] 同排序值时有稳定次序，归档课程仍不出现；成员关系和课程内的条目顺序不受影响。
 - [ ] 验证迁移的课程与 v3 新建的课程，学生列表和教师配置的显示顺序能互相对照。
 
+## 架构验收（与功能标准同时满足）
+
+**适用范围：** 迁入数据和 v3 原生数据共用读侧；两个入口分别验收。
+
+- [ ] **责任与接口：** 排序、成员、归档都由宿主课程目录拥有；宿主写入和导入保存显式顺序，授权目录读服务提供确定的次序，门户只呈现返回结果。
+- [ ] **拒绝的补丁：** 不得往通用内核加入课程排序规则、靠迁移时篡改 created_at 达到看似正确的顺序，或在学生页面单独硬排。
+- [ ] **验收证据：** 旧库关闭后比较原生与迁入课程的目录 API；创建先后颠倒、同序、归档和非成员情形均核验，课程内部条目顺序不变。
+
+修复 PR 须指出事实由谁写、经哪个接口读、在哪一层验证。优先复用现有接口；保持单向依赖，不跨层直写或复制另一套实现。若改变外部契约，先更新对应共享 schema，在 HTTP 或存储边界校验。 宿主专属映射留在 OwnClass；若缺跨宿主通用保证，用宿主无关失败用例在 learning-kernel 解决，宿主锁定验证过的不可变产物，不在本仓复制内核。
+
+实现提交须附 `npm run build && npm run gate:all` 的实际结果（锁、纯度、依赖方向和类型），以及本项正反例。触及 32 个锁定文件须事先获人工 CCR；本验收单不是批准。功能表现正确但越层，或仅门禁绿而行为未证实，均不通过。
+
+架构依据：[`AGENTS.md:5`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/AGENTS.md#L5)、[`apps/server/src/course-learning-service.ts:382`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/apps/server/src/course-learning-service.ts#L382)、[`scripts/migrate-v2-to-v3.mjs:423`](https://github.com/LIziak112/simple-tutor-tool/blob/c0b7528bdc8b9b18f9443236d6db8a2dae67a8c8/scripts/migrate-v2-to-v3.mjs#L423)。
+
 ## 证据边界与代码定位
 
 本项基于合成旧库与隔离目标库；没有检查真实师生数据，没有完成生产迁移或回填验收。 此文档定义如何验收，不代表以下问题已经修复。
