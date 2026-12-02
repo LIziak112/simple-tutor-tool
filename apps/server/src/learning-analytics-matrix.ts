@@ -8,6 +8,24 @@ const preferenceRow = z.object({ scope_id: z.string(), pref_key: z.string(), val
 const courseMeta = z.object({ archivedAt: z.string().nullable().optional() });
 const studentMeta = z.object({ archived: z.boolean().optional() });
 
+export function orderLearningAttempts(rows: readonly ProjectedAttemptRow[]) {
+  return [...rows].sort((a, b) =>
+    a.source.attemptNo - b.source.attemptNo || a.createdAt.localeCompare(b.createdAt) || a.runId.localeCompare(b.runId));
+}
+
+export function summarizeCourseAttempts(rows: readonly ProjectedAttemptRow[]) {
+  const ordered = orderLearningAttempts(rows);
+  const submitted = ordered.filter(a => a.submittedAt !== null);
+  const first = submitted[0];
+  const latest = submitted.at(-1);
+  const draft = ordered.filter(a => a.status === 'draft').at(-1);
+  return { submitted, latest, draft, attemptCount: ordered.length, redoCount: Math.max(0, ordered.length - 1),
+    firstScore: first?.status === 'graded' ? first.score ?? first.scoreAuto : first?.scoreAuto ?? null,
+    firstResultCounts: first ? { correctCount: first.correctCount, totalCount: first.totalQuestions,
+      pendingCount: first.pendingCount, pendingSelfReviewCount: first.selfReviewPendingCount } : null,
+    latestSubmittedAt: latest?.submittedAt ?? null };
+}
+
 export function buildLearningMatrix(db: Database.Database, namespaceId: string,
   students: readonly { student_id: string; display_name: string }[], attempts: readonly ProjectedAttemptRow[], courseId?: string): AnalyticsMatrix {
   const preferences = z.array(preferenceRow).parse(db.prepare("SELECT scope_id,pref_key,value_json FROM host_kv_prefs WHERE namespace_id=? AND pref_key IN ('course_meta','student_meta')").all(namespaceId));
@@ -31,11 +49,10 @@ export function buildLearningMatrix(db: Database.Database, namespaceId: string,
   const assigned = new Set(rosters.map(r => JSON.stringify([r.student_id, r.assignment_id])));
   const enrolled = new Set(members.map(r => JSON.stringify([r.student_id, r.course_id])));
   const cells: AnalyticsMatrix['cells'] = [];
-  const ordered = (rows: readonly ProjectedAttemptRow[]) => [...rows].sort((a, b) => a.source.attemptNo - b.source.attemptNo || a.createdAt.localeCompare(b.createdAt) || a.runId.localeCompare(b.runId));
   for (const student of students) {
     const studentId = publicStudentId(student.student_id); const own = attempts.filter(a => a.studentId === student.student_id);
     for (const assignment of assignments) {
-      const rows = ordered(own.filter(a => a.source.sourceType === 'assignment' && a.source.assignmentId === assignment.id));
+      const rows = orderLearningAttempts(own.filter(a => a.source.sourceType === 'assignment' && a.source.assignmentId === assignment.id));
       const draft = rows.filter(a => a.status === 'draft').at(-1); const latest = rows.filter(a => a.submittedAt !== null).at(-1);
       const selected = draft ?? latest;
       cells.push({ kind: 'assignment', studentId, assignmentId: publicStudentId(assignment.id),
@@ -43,14 +60,12 @@ export function buildLearningMatrix(db: Database.Database, namespaceId: string,
         attemptId: selected ? runIdToUuid(selected.runId) : null, submittedAt: latest?.submittedAt ?? null });
     }
     for (const unit of units) {
-      const rows = ordered(own.filter(a => a.source.sourceType === 'course' && a.source.courseId === unit.course_id && a.source.unitId === unit.unit_id));
-      const submitted = rows.filter(a => a.submittedAt !== null); const draft = rows.filter(a => a.status === 'draft').at(-1);
-      const first = submitted[0]; const latest = submitted.at(-1);
+      const rows = own.filter(a => a.source.sourceType === 'course' && a.source.courseId === unit.course_id && a.source.unitId === unit.unit_id);
+      const { submitted, latest, draft, ...rounds } = summarizeCourseAttempts(rows);
       cells.push({ kind: 'course-unit', studentId, courseId: publicStudentId(unit.course_id), unitId: unit.unit_id,
         status: !enrolled.has(JSON.stringify([student.student_id, unit.course_id])) ? 'not-assigned' : draft ? 'in-progress' : latest ? latest.status === 'graded' ? 'graded' : 'submitted' : 'not-started',
-        attemptCount: rows.length, redoCount: Math.max(0, rows.length - 1), firstScore: first?.score ?? null,
-        firstResultCounts: first ? { correctCount: first.correctCount, totalCount: first.totalQuestions, pendingCount: first.pendingCount, pendingSelfReviewCount: 0 } : null,
-        pendingCount: submitted.reduce((sum, a) => sum + a.pendingCount, 0), latestSubmittedAt: latest?.submittedAt ?? null,
+        ...rounds,
+        pendingCount: submitted.reduce((sum, a) => sum + a.pendingCount, 0),
         ...(draft ? { practiceSubmittedCount: draft.answeredCount, practiceQuestionCount: draft.totalQuestions } : {}) });
     }
   }

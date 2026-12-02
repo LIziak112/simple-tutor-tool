@@ -26,6 +26,8 @@ import {
   deviceRegisterSchema,
   deviceRenameSchema,
   deviceSchema,
+  type AnalyticsQuery,
+  type AnalyticsRedoRow,
   type Device,
   questionAnswersSchema,
   studentAnswerFromScalar,
@@ -33,7 +35,7 @@ import {
   type AiPromptSlotKey,
 } from '@tutor/contract';
 import { projectNamespaceRuns, type ProjectedAttemptRow, type ProjectedQuestion } from './kernel-read-projections.js';
-import { buildLearningMatrix } from './learning-analytics-matrix.js';
+import { buildLearningMatrix, summarizeCourseAttempts } from './learning-analytics-matrix.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -302,12 +304,10 @@ export function revokeStoredDeviceSessions(
   return { ok: true, data: { revoked: target.activeSessionCount } };
 }
 
-function computeRange(daysRaw: string | undefined, nowIso: string): { days: number | 'all'; from: string | null; to: string } {
-  if (daysRaw === 'all') return { days: 'all', from: null, to: nowIso };
-  const parsed = Number(daysRaw);
-  const days = Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 30;
-  const from = new Date(Date.parse(nowIso) - days * 86_400_000).toISOString();
-  return { days, from, to: nowIso };
+const DAY_MS = 86_400_000;
+
+function computeRange(days: AnalyticsQuery['days'], nowIso: string) {
+  return { days, from: days === 'all' ? null : new Date(Date.parse(nowIso) - days * DAY_MS).toISOString(), to: nowIso };
 }
 
 function weekStartBeijing(iso: string): string {
@@ -410,6 +410,48 @@ export function questionStatistics(attempts: readonly ProjectedAttemptRow[]) {
   return [...rows.values()];
 }
 
+async function projectAnalyticsScope(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, courseId?: string) {
+  const students = z.array(z.object({ student_id: z.string(), display_name: z.string() })).parse(
+    db.prepare('SELECT student_id, display_name FROM host_students WHERE namespace_id=? ORDER BY display_name, student_id').all(actor.namespaceId));
+  const owned = new Set(students.map(s => s.student_id));
+  const projection = await projectNamespaceRuns(handle, db, actor);
+  const attempts = projection.attempts.filter(a => a.hasHostOrigin && owned.has(a.studentId)
+    && (courseId === undefined || a.source.courseId === courseId));
+  return { students, attempts, wrongQuestions: projection.wrongQuestions };
+}
+
+function submittedWithin(attempt: ProjectedAttemptRow, range: ReturnType<typeof computeRange>): boolean {
+  return attempt.submittedAt !== null && (range.from === null || attempt.submittedAt >= range.from) && attempt.submittedAt <= range.to;
+}
+
+function regularAnalyticsAttempts(attempts: readonly ProjectedAttemptRow[], range: ReturnType<typeof computeRange>) {
+  return attempts.filter(a => (a.source.sourceType === 'assignment' || (a.source.sourceType === 'course' && a.source.attemptNo === 1))
+    && submittedWithin(a, range));
+}
+
+function analyticsRedo(attempts: readonly ProjectedAttemptRow[]): AnalyticsRedoRow[] {
+  const units = new Map<string, ProjectedAttemptRow[]>();
+  for (const attempt of attempts) {
+    const { courseId, unitId, sourceType } = attempt.source;
+    if (sourceType !== 'course' || unitId === null) continue;
+    const key = JSON.stringify([courseId, unitId]);
+    const rows = units.get(key) ?? [];
+    rows.push(attempt);
+    units.set(key, rows);
+  }
+  const result: AnalyticsRedoRow[] = [];
+  for (const rows of units.values()) {
+    const source = rows[0]?.source;
+    if (!source?.unitId) continue;
+    const { attemptCount, redoCount, firstScore, firstResultCounts, latestSubmittedAt } = summarizeCourseAttempts(rows);
+    result.push({ courseId: source.courseId === null ? null : publicStudentId(source.courseId), courseName: source.courseName,
+      unitId: source.unitId, unitTitle: source.unitTitle ?? source.unitId,
+      attemptCount, redoCount, firstScore, firstResultCounts, latestSubmittedAt });
+  }
+  return result.sort((a, b) => (b.latestSubmittedAt ?? '').localeCompare(a.latestSubmittedAt ?? '')
+    || (a.courseId ?? '').localeCompare(b.courseId ?? '') || a.unitId.localeCompare(b.unitId));
+}
+
 function analyticsTotals(attempts: readonly ProjectedAttemptRow[]) {
   const judgedCount = attempts.reduce((n, a) => n + a.correctCount + a.wrongCount, 0);
   const correctCount = attempts.reduce((n, a) => n + a.correctCount, 0);
@@ -428,29 +470,39 @@ function analyticsTrend(attempts: readonly ProjectedAttemptRow[]) {
   for (const a of attempts) {
     if (!a.submittedAt) continue;
     const week = weekStartBeijing(a.submittedAt);
-    weeks.set(week, [...(weeks.get(week) ?? []), a]);
+    const rows = weeks.get(week) ?? [];
+    rows.push(a);
+    weeks.set(week, rows);
   }
-  return [...weeks.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([weekStart, rows]) => ({ weekStart, attemptCount: rows.length, ...analyticsTotals(rows) }));
+  const sortedWeeks = [...weeks.keys()].sort();
+  const first = sortedWeeks[0];
+  const last = sortedWeeks.at(-1);
+  if (first === undefined || last === undefined) return [];
+  const trend = [];
+  for (let ms = Date.parse(first); ms <= Date.parse(last); ms += 7 * DAY_MS) {
+    const weekStart = new Date(ms).toISOString().slice(0, 10);
+    const rows = weeks.get(weekStart) ?? [];
+    trend.push({ weekStart, attemptCount: rows.length, ...analyticsTotals(rows) });
+  }
+  return trend;
 }
 
 export async function buildAnalyticsOverview(
   handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, nowIso: string,
-  daysRaw: string | undefined, focusDaysRaw: string | undefined, courseId?: string,
+  { days, focusDays, courseId }: AnalyticsQuery,
 ) {
-  const range = computeRange(daysRaw, nowIso);
-  const parsedFocus = Number(focusDaysRaw);
-  const focusDays = Number.isFinite(parsedFocus) && parsedFocus >= 1 ? Math.floor(parsedFocus) : 14;
-  const focusFrom = new Date(Date.parse(nowIso) - focusDays * 86_400_000).toISOString();
-  const proj = await projectNamespaceRuns(handle, db, actor);
-  const students = z.array(z.object({ student_id: z.string(), display_name: z.string() })).parse(courseId
-    ? db.prepare(`SELECT s.student_id, s.display_name FROM host_students s INNER JOIN host_course_members m
-        ON m.student_id=s.student_id AND m.namespace_id=s.namespace_id WHERE s.namespace_id=? AND m.course_id=? ORDER BY s.display_name`).all(actor.namespaceId, courseId)
-    : db.prepare('SELECT student_id, display_name FROM host_students WHERE namespace_id=? ORDER BY display_name').all(actor.namespaceId));
-  const attempts = qualifyingAttempts(proj.attempts, range, courseId);
-  const focused = qualifyingAttempts(proj.attempts, { ...range, from: focusFrom }, courseId);
+  const range = computeRange(days, nowIso);
+  const focusFrom = new Date(Date.parse(nowIso) - focusDays * DAY_MS).toISOString();
+  const projection = await projectAnalyticsScope(handle, db, actor, courseId);
+  const members = courseId === undefined ? null : new Set(z.array(z.object({ student_id: z.string() })).parse(
+    db.prepare('SELECT student_id FROM host_course_members WHERE namespace_id=? AND course_id=?').all(actor.namespaceId, courseId))
+    .map(s => s.student_id));
+  const students = members === null ? projection.students : projection.students.filter(s => members.has(s.student_id));
+  const attempts = regularAnalyticsAttempts(projection.attempts, range);
+  const focused = regularAnalyticsAttempts(projection.attempts, { ...range, from: focusFrom });
   const focusPoints = questionStatistics(focused).filter(q => q.wrongCount > 0)
     .sort((a, b) => b.wrongCount - a.wrongCount || a.questionId.localeCompare(b.questionId)).slice(0, 3).map(q => {
-      const wrong = proj.wrongQuestions.find(w => w.question.questionKey === q.questionId && focused.includes(w.attempt));
+      const wrong = projection.wrongQuestions.find(w => w.question.questionKey === q.questionId && focused.includes(w.attempt));
       const sample = wrong?.question ?? q.sample; const attempt = wrong?.attempt ?? q.attempt;
       const judged = q.correctCount + q.wrongCount;
       return { knowledge: sample.question?.knowledge[0] ?? '未标注知识点', wrongCount: q.wrongCount, judgedCount: judged, selfJudgedCount: 0,
@@ -460,11 +512,11 @@ export async function buildAnalyticsOverview(
     });
   const data = {
     range, focusDays,
-    matrix: buildLearningMatrix(db, actor.namespaceId, students, proj.attempts, courseId),
+    matrix: buildLearningMatrix(db, actor.namespaceId, students, projection.attempts, courseId),
     trend: analyticsTrend(attempts), focus: { focusDays, from: focusFrom, points: focusPoints },
-    pendingMarkCount: proj.attempts.filter(a => !courseId || a.source.courseId === courseId).reduce((n, a) => n + a.pendingCount, 0),
-    studentCount: students.length, redoCount: proj.attempts.filter(a => a.source.sourceType === 'course' && a.source.attemptNo > 1 && a.submittedAt
-      && (!range.from || a.submittedAt >= range.from) && a.submittedAt <= range.to && (!courseId || a.source.courseId === courseId)).length,
+    pendingMarkCount: projection.attempts.reduce((n, a) => n + a.pendingCount, 0),
+    studentCount: students.length, redoCount: projection.attempts.filter(a =>
+      a.source.sourceType === 'course' && a.source.attemptNo > 1 && submittedWithin(a, range)).length,
     offline: analyticsOffline(attempts), overall: analyticsTotals(attempts),
   };
   analyticsOverviewDataSchema.parse(data);
@@ -473,32 +525,33 @@ export async function buildAnalyticsOverview(
 
 export async function buildAnalyticsStudent(
   handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, studentId: string, studentName: string,
-  archived: boolean, nowIso: string, daysRaw: string | undefined,
+  archived: boolean, nowIso: string, { days, courseId }: AnalyticsQuery,
 ) {
-  const range = computeRange(daysRaw, nowIso);
-  const proj = await projectNamespaceRuns(handle, db, actor);
-  const attempts = qualifyingAttempts(proj.attempts.filter(a => studentMatches(a, studentId)), range);
+  const range = computeRange(days, nowIso);
+  const projection = await projectAnalyticsScope(handle, db, actor, courseId);
+  const studentAttempts = projection.attempts.filter(a => studentMatches(a, studentId));
+  const attempts = regularAnalyticsAttempts(studentAttempts, range);
   const knowledge = questionStatistics(attempts).map(q => {
     const judgedCount = q.correctCount + q.wrongCount;
     return { knowledge: q.sample.question?.knowledge[0] ?? '未标注知识点', correctCount: q.correctCount, wrongCount: q.wrongCount, pendingCount: q.pendingCount,
       judgedCount, selfJudgedCount: 0, correctRate: judgedCount > 0 ? Number((q.correctCount / judgedCount).toFixed(4)) : null };
   });
-  const wrongQuestions = proj.wrongQuestions.filter(w => attempts.includes(w.attempt)).map(w => ({
+  const wrongQuestions = projection.wrongQuestions.filter(w => attempts.includes(w.attempt)).map(w => ({
     ...w.attempt.source, questionId: w.nodeId, attemptId: runIdToUuid(w.runId), ...questionMeta(w.question),
     answerText: answerText(w.question), submittedAt: w.recordedAt, wrongCount: 1,
   }));
   const data = { studentId: publicStudentId(studentId), studentName, archived, range, trend: analyticsTrend(attempts), knowledge,
-    totals: analyticsTotals(attempts), anomalies: [], redo: [], wrongQuestions, offline: analyticsOffline(attempts), lectures: [] };
+    totals: analyticsTotals(attempts), anomalies: [], redo: analyticsRedo(studentAttempts), wrongQuestions, offline: analyticsOffline(attempts), lectures: [] };
   analyticsStudentDataSchema.parse(data);
   return data;
 }
 
 export async function buildAnalyticsQuestions(
-  handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, nowIso: string, daysRaw: string | undefined,
+  handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, nowIso: string, { days, courseId }: AnalyticsQuery,
 ) {
-  const range = computeRange(daysRaw, nowIso);
-  const proj = await projectNamespaceRuns(handle, db, actor);
-  const questions = questionStatistics(qualifyingAttempts(proj.attempts, range)).map(q => {
+  const range = computeRange(days, nowIso);
+  const projection = await projectAnalyticsScope(handle, db, actor, courseId);
+  const questions = questionStatistics(regularAnalyticsAttempts(projection.attempts, range)).map(q => {
     const judgedCount = q.correctCount + q.wrongCount;
     const times = [...q.times].sort((a, b) => a - b);
     const middle = Math.floor(times.length / 2);

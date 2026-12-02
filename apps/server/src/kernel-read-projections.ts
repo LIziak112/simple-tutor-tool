@@ -40,6 +40,7 @@ export interface ProjectedAttemptRow {
   readonly specId: string;
   readonly specVersion: string;
   readonly source: TeacherAttemptSource;
+  readonly hasHostOrigin: boolean;
   readonly unitCount: number;
   readonly status: 'draft' | 'submitted' | 'graded';
   readonly totalQuestions: number;
@@ -170,7 +171,7 @@ export async function projectNamespaceRuns(
     const scoreAuto = autoJudged.length > 0 ? Math.round(autoJudged.filter(q => q.review.autoCorrect === true).length / autoJudged.length * 100) : null;
     const attempt: ProjectedAttemptRow = {
       id: anchor.runId, runId: anchor.runId, studentId: anchor.learnerId, studentName: names.get(anchor.learnerId) ?? anchor.learnerId,
-      specId: anchor.specId, specVersion: anchor.specVersion, source, unitCount: source.sourceType === 'assignment' ? origin?.unit_count ?? 0 : 1,
+      specId: anchor.specId, specVersion: anchor.specVersion, source, hasHostOrigin: origin !== undefined, unitCount: source.sourceType === 'assignment' ? origin?.unit_count ?? 0 : 1,
       status: !settled ? 'draft' : unresolved.length > 0 || awaitsAuthority || summary === undefined ? 'submitted' : 'graded',
       totalQuestions: summary?.denominator ?? view.progress?.totalRequiredNodes ?? required.length,
       answeredCount: view.progress?.submittedNodes ?? 0,

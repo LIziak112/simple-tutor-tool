@@ -23,6 +23,7 @@ import { ensureOuterSchema } from './outer-routes.js';
 import { ensureAssignmentSchema } from './assignment-schema.js';
 import {
   aiPromptSettingsPutRequestSchema,
+  analyticsQuerySchema,
   capabilityProfileSchema,
   courseOrderSchema,
   inkProfileUpdateSchema,
@@ -1214,6 +1215,8 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.get('/api/teacher/analytics/student/:id', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    const query = analyticsQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message }, 400);
     const db = getDb();
     ensureStageCSchema(db);
     const requestedStudentId = c.req.param('id');
@@ -1223,7 +1226,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!stu) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
     const sid = stu.student_id;
     const meta = getKvPref<{ archived?: boolean }>(db, auth.namespaceId, sid, 'student_meta', {});
-    const data = await buildAnalyticsStudent(handle, db, auth.actor, sid, stu.display_name, meta.archived === true, clock.nowIso(), c.req.query('days'));
+    const data = await buildAnalyticsStudent(handle, db, auth.actor, sid, stu.display_name, meta.archived === true, clock.nowIso(), query.data);
     return c.json({ ok: true, data });
   });
 
@@ -1308,18 +1311,22 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.get('/api/teacher/analytics/overview', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    const query = analyticsQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message }, 400);
     const db = getDb();
     ensureStageCSchema(db);
     return c.json({
       ok: true,
-      data: await buildAnalyticsOverview(handle, db, auth.actor, clock.nowIso(), c.req.query('days'), c.req.query('focusDays'), c.req.query('courseId')),
+      data: await buildAnalyticsOverview(handle, db, auth.actor, clock.nowIso(), query.data),
     });
   });
 
   app.get('/api/teacher/analytics/questions', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const data = await buildAnalyticsQuestions(handle, getDb(), auth.actor, clock.nowIso(), c.req.query('days'));
+    const query = analyticsQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message }, 400);
+    const data = await buildAnalyticsQuestions(handle, getDb(), auth.actor, clock.nowIso(), query.data);
     return c.json({ ok: true, data: { ...data, total: data.questions.length } });
   });
 
