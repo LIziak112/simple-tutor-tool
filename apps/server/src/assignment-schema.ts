@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
+import { ensureQuestionLearningSchema } from './host-question-learning.js';
 
 const learningAttemptColumns = `
   namespace_id TEXT NOT NULL,
@@ -119,4 +120,5 @@ export function ensureAssignmentSchema(db: Database.Database): void {
       PRIMARY KEY(namespace_id, spec_id)
     );
   `);
+  ensureQuestionLearningSchema(db);
 }

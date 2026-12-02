@@ -517,7 +517,7 @@ export async function buildQuestionReview(handle: RestartableOwnClassKernel, db:
   const proj = await projectNamespaceRuns(handle, db, actor);
   const questions = proj.wrongQuestions.filter(w => studentMatches(w.attempt, studentId)).map(w => ({
     questionId: w.nodeId, attemptId: runIdToUuid(w.runId), ...questionMeta(w.question), finalCorrect: false,
-    studentFlag: null, hasCorrection: false, hasAiHelp: false, redoCount: 0, lastAt: w.recordedAt,
+    studentFlag: w.question.learning.studentFlag, hasCorrection: false, hasAiHelp: false, redoCount: 0, lastAt: w.recordedAt,
   }));
   return { total: questions.length, nextCursor: null, questions };
 }
@@ -542,7 +542,7 @@ export async function buildTeacherAttemptCards(handle: RestartableOwnClassKernel
     .map(a => ({ ...a.source, attemptId: runIdToUuid(a.runId), id: a.runId, runId: a.runId, studentId: publicStudentId(a.studentId), studentName: a.studentName,
       unitCount: a.unitCount, questionCount: a.totalQuestions, status: a.status, scoreAuto: a.scoreAuto, scoreFinal: a.status === 'graded' ? a.score : null,
       correctCount: a.correctCount, wrongCount: a.wrongCount, pendingCount: a.pendingCount, submittedCount: a.answeredCount,
-      startedAt: a.createdAt, submittedAt: a.submittedAt, activeSec: a.activeSec, resultCounts: resultCounts(a) }));
+      startedAt: a.createdAt, submittedAt: a.submittedAt, activeSec: a.activeSec, time: a.time, resultCounts: resultCounts(a) }));
   const data = { attempts: rows, total: rows.length };
   teacherAttemptListDataSchema.parse(data);
   return data;
@@ -561,18 +561,18 @@ export async function buildTeacherAttemptDetail(handle: RestartableOwnClassKerne
       ...(q.question && q.questionRevisionId ? { publicQuestion: { ...q.question, questionRevisionId: q.questionRevisionId } } : {}),
       no: index + 1, unitId: a.source.unitId ?? a.specId, unitTitle: a.source.unitTitle ?? a.specId, ...questionMeta(q),
       answer: studentAnswer(q), autoCorrect: submitted ? autoCorrect : null, finalCorrect,
-      answered: q.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank') ?? false, studentFlag: null,
+      answered: q.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank') ?? false, studentFlag: q.learning.studentFlag,
       teacherMark: submitted ? teacherMark : null, teacherComment: submitted ? teacherComment : null,
-      ...(submitted && q.question?.gradingPolicy ? { gradingPolicy: q.question.gradingPolicy, selfReview } : {}), ink: null, hasScratch: false, materialIds: [], memoSequences: [], activeSec: q.activeSec,
+      ...(submitted && q.question?.gradingPolicy ? { gradingPolicy: q.question.gradingPolicy, selfReview } : {}), ink: null, hasScratch: false, materialIds: [], memoSequences: [], activeSec: q.activeSec, time: q.learning.time,
       hintsUsed: q.view.observations?.filter(o => o.observationType === 'hint').length ?? 0,
-      changeCount: q.view.attempts?.reduce((n, att) => n + att.deliveries.length, 0) ?? 0,
+      changeCount: q.learning.changeCount,
       ...(submitted ? releasedAssets(q) : {}),
     };
   });
   const data = { ...a.source, attemptId: runIdToUuid(a.runId), studentId: publicStudentId(a.studentId), studentName: a.studentName,
     status: a.status, scoreAuto: a.scoreAuto, scoreFinal: a.status === 'graded' ? a.score : null, correctCount: a.correctCount,
     wrongCount: a.wrongCount, notDoneCount: a.unansweredCount, pendingCount: a.pendingCount, selfReviewPendingCount: a.selfReviewPendingCount,
-    startedAt: a.createdAt, submittedAt: a.submittedAt, activeSec: a.activeSec, resultCounts: resultCounts(a), questions };
+    startedAt: a.createdAt, submittedAt: a.submittedAt, activeSec: a.activeSec, time: a.time, resultCounts: resultCounts(a), questions };
   teacherAttemptDetailDataSchema.parse(data);
   return data;
 }
@@ -584,10 +584,10 @@ export async function buildPendingMarkCards(
   const marks = proj.pendingMarks.filter(m => studentMatches(m.attempt, filters.studentId)).map(m => ({
     ...m.attempt.source, id: m.id, responseId: runIdToUuid(m.deliveryId), attemptId: runIdToUuid(m.runId), runId: m.runId,
     questionId: m.nodeId, nodeId: m.nodeId, deliveryId: m.deliveryId, slotId: m.slotId, studentId: publicStudentId(m.studentId), studentName: m.studentName,
-    ...questionMeta(m.question), answers: releasedAssets(m.question).answers, answerText: answerText(m.question), ink: null, activeSec: m.question.activeSec,
+    ...questionMeta(m.question), answers: releasedAssets(m.question).answers, answerText: answerText(m.question), ink: null, activeSec: m.question.activeSec, time: m.question.learning.time,
     submittedAt: m.submittedAt, hasScratch: false, materialIds: [], memoSequences: [],
     hintsUsed: m.question.view.observations?.filter(o => o.observationType === 'hint').length ?? 0,
-    changeCount: m.question.view.attempts?.reduce((n, a) => n + a.deliveries.length, 0) ?? 0,
+    changeCount: m.question.learning.changeCount,
   }));
   const data = { marks };
   pendingMarkListDataSchema.parse(data);

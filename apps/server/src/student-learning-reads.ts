@@ -11,6 +11,8 @@ import { runIdToUuid } from './contract-dto-builders.js';
 import { frozenQuestionRevision, questionOriginsForRun } from './learning-question-origin.js';
 import { historicalSelfRevision } from './learning-review-projection.js';
 
+import { readLegacyRunFocus, readQuestionLearning } from './host-question-learning.js';
+
 export type AuthorizeLearningRead = (actor: ActorContext, runId: RunId) => Promise<boolean>;
 const originSchema = z.object({
   source_type: z.enum(['assignment', 'course', 'wrong']), assignment_id: z.string().nullable(), assignment_title: z.string().nullable(),
@@ -52,7 +54,7 @@ export async function readStudentLearning(
       const questionOrigin = questionOrigins.get(node.nodeId);
       return [{ nodeId: node.nodeId, questionKey: questionOrigin?.questionKey ?? `${anchor.runId}:${node.nodeId}`, questionOrigin,
         projected, question, revision: item ? frozenQuestionRevision(anchor.runId, node.nodeId, item.itemId, item.version) : null,
-        latest, outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']) }];
+        latest, learning: readQuestionLearning(db, { namespaceId: actor.namespaceId, runId: anchor.runId, nodeId: node.nodeId }), outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']) }];
     });
     const deliveryTimes = nodes.flatMap(n => n.projected.attempts?.flatMap(a => a.deliveries.map(d => d.recordedAt)) ?? []);
     const lastActivityAt = [anchor.createdAt, ...(origin?.submitted_at ? [origin.submitted_at] : []), ...deliveryTimes].sort().at(-1) ?? anchor.createdAt;
@@ -87,7 +89,7 @@ export async function readStudentLearning(
       pendingCount: !submittedAt ? 0 : released ? migrated ? teacherPending : summary.breakdown.pendingEval : null,
       answersReleased: !submittedAt || released, startedAt: origin?.started_at ?? anchor.createdAt, submittedAt, lastActivityAt,
     };
-    runs.push({ source, record, nodes, released });
+    runs.push({ source, record, nodes, released, time: readLegacyRunFocus(db, actor.namespaceId, anchor.runId) });
   }
   return runs;
 }
@@ -123,12 +125,12 @@ export function studentWrongQuestions(runs: StudentLearning, filters: WrongQuest
   const questions = [...grouped.entries()].flatMap(([questionId, entries]) => {
     const judged = entries.filter(e => e.node.outcome !== undefined).sort((a, b) => (a.run.record.submittedAt ?? '').localeCompare(b.run.record.submittedAt ?? '') || a.run.record.attemptId.localeCompare(b.run.record.attemptId));
     const first = judged[0]; const last = judged.at(-1);
-    if (!first || !last || !judged.some(e => e.node.outcome !== 'correct')) return [];
+    if (!first || !last || !judged.some(e => e.node.outcome !== 'correct' || e.node.learning.studentFlag === 'unsure')) return [];
     const question = last.node.question;
     if (!question || !filters.includeResolved && last.node.outcome === 'correct' || filters.knowledge && !question.knowledge.includes(filters.knowledge)) return [];
     const rounds = judged.map(({ run, node }) => ({
       attemptId: run.record.attemptId, sourceType: run.source.sourceType, correct: node.outcome === 'correct', answered: !!node.latest?.entries.length,
-      studentFlag: null, submittedAt: run.record.submittedAt, sourceTitle: run.source.assignmentTitle ?? `${run.source.unitTitle} · 第 ${run.source.attemptNo} 次`,
+      studentFlag: node.learning.studentFlag, submittedAt: run.record.submittedAt, sourceTitle: run.source.assignmentTitle ?? `${run.source.unitTitle} · 第 ${run.source.attemptNo} 次`,
       courseId: run.source.courseId, courseName: run.source.courseName,
     }));
     const payload = last.node.latest?.entries[0]?.payload;

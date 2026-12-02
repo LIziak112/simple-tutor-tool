@@ -32,6 +32,7 @@ import {
   learningContextSchema,
   inkProfileWriteSchema,
   studentAssignmentListDataSchema,
+  studentAttemptContextSchema,
   studentLectureDetailQuerySchema,
   type AiTaskListData,
   type AiTaskListQuery,
@@ -882,7 +883,10 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const found = runs.find(run => run.record.attemptId === reference.data || run.record.runId === reference.data);
     c.header('Cache-Control', 'private, no-store');
     if (!found) return c.json({ ok: false, error: 'NOT_FOUND', message: '作答不存在或无权访问。' }, 404);
-    return c.json({ ok: true, data: found.record });
+    const questionFacts = found.nodes.flatMap(node => node.question && node.revision ? [{
+      nodeId: node.nodeId, questionId: node.question.id, questionRevisionId: node.revision, ...node.learning,
+    }] : []);
+    return c.json({ ok: true, data: studentAttemptContextSchema.parse({ ...found.record, time: found.time, questionFacts }) });
   });
 
   app.get('/api/student/notebook/questions/:questionId', async (c) => {

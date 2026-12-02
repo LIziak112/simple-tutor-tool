@@ -27,6 +27,7 @@ import { computeJcsDigest } from '@learning-kernel/core';
 import { lintDocument } from '@tutor/md-dsl';
 import { ATTEMPT_TIME_UP_GRACE_SEC, courseOrderSchema, questionPublicSchema, selfReviewRecordSchema, studentAnswerSchema } from '@tutor/contract';
 import { HistoricalPaperError, publishHistoricalPaper } from './migrate-v2-history.mjs';
+import { restoreLegacyRunFocus, restoreLegacyQuestionLearning } from '../apps/server/dist/host-question-learning.js';
 import { recoverAnswerDraft } from '../apps/server/dist/host-answer-drafts.js';
 import { createOwnClassV3Server } from '../apps/server/dist/v3-app.js';
 import { assignmentPreset } from '../apps/server/dist/assignment-service.js';
@@ -993,6 +994,7 @@ async function main() {
       const runId = started.value.run.runId;
       if (paper) migratedPapers.set(att.id, { owner: att.student_id, runId, bindings: paper.bindings });
       migratedRuns += 1;
+      restoreLegacyRunFocus(v3db, ns, runId, att.active_sec);
 
       const effectiveSubmittedAt = isSubmitted ? (att.submitted_at || att.frozen_at || att.last_activity_at || att.started_at || nowIso) : null;
       const sealed = new Set();
@@ -1000,6 +1002,9 @@ async function main() {
       for (const r of responses) {
         const binding = paper.bindings.get(r.id);
         const { nodeId, slotId } = binding;
+        restoreLegacyQuestionLearning(v3db, { namespaceId: ns, runId, nodeId }, {
+          activeSec: r.active_sec, changeCount: r.change_count, studentFlag: r.student_flag,
+        });
         const value = encodeReplayScalar(r.answer_json);
         const submitted = r.submitted_at != null || (isSubmitted && !perQuestion);
         const recordedAt = r.submitted_at || effectiveSubmittedAt || att.last_activity_at || att.started_at || nowIso;

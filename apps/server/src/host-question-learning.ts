@@ -1,0 +1,92 @@
+import type Database from 'better-sqlite3';
+import { z } from 'zod';
+import { studentFlagSchema, type StudentFlag } from '@tutor/contract';
+
+const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const legacyFocus = count.nullable().transform(activeSec => ({ metric: 'legacy_focus' as const, version: null, activeSec }));
+const questionRow = z.object({
+  source: z.enum(['v2_response', 'answer_draft']),
+  active_sec: count.nullable(),
+  answered_once: z.union([z.literal(0), z.literal(1)]),
+  change_count: count.nullable(),
+  student_flag: studentFlagSchema.nullable(),
+});
+
+interface QuestionScope {
+  readonly namespaceId: string;
+  readonly runId: string;
+  readonly nodeId: string;
+}
+const key = ({ namespaceId, runId, nodeId }: QuestionScope) => [namespaceId, runId, nodeId] as const;
+
+export function ensureQuestionLearningSchema(db: Database.Database) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS host_legacy_run_focus (
+      namespace_id TEXT NOT NULL, run_id TEXT NOT NULL, active_sec INTEGER,
+      PRIMARY KEY(namespace_id, run_id)
+    );
+    CREATE TABLE IF NOT EXISTS host_question_learning (
+      namespace_id TEXT NOT NULL, run_id TEXT NOT NULL, node_id TEXT NOT NULL,
+      source TEXT NOT NULL CHECK(source IN ('v2_response','answer_draft')),
+      active_sec INTEGER, change_count INTEGER, student_flag TEXT, answered_once INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(namespace_id, run_id, node_id)
+    );
+  `);
+}
+
+export function restoreLegacyRunFocus(db: Database.Database, namespaceId: string, runId: string, activeSec: unknown) {
+  db.prepare('INSERT OR IGNORE INTO host_legacy_run_focus (namespace_id, run_id, active_sec) VALUES (?,?,?)')
+    .run(namespaceId, runId, count.safeParse(activeSec).data ?? null);
+}
+
+export function restoreLegacyQuestionLearning(
+  db: Database.Database, scope: QuestionScope, facts: { activeSec: unknown; changeCount: unknown; studentFlag: unknown },
+) {
+  db.prepare(`INSERT OR IGNORE INTO host_question_learning
+    (namespace_id, run_id, node_id, source, active_sec, change_count, student_flag) VALUES (?,?,?,'v2_response',?,?,?)`)
+    .run(...key(scope), count.safeParse(facts.activeSec).data ?? null, count.safeParse(facts.changeCount).data ?? null,
+      studentFlagSchema.safeParse(facts.studentFlag).data ?? null);
+}
+
+function questionFacts(db: Database.Database, scope: QuestionScope) {
+  return questionRow.optional().parse(db.prepare(`SELECT source, active_sec, change_count, student_flag, answered_once FROM host_question_learning
+    WHERE namespace_id=? AND run_id=? AND node_id=?`).get(...key(scope)));
+}
+
+export function readQuestionLearning(db: Database.Database, scope: QuestionScope) {
+  const row = questionFacts(db, scope);
+  return {
+    time: row?.source === 'v2_response' ? legacyFocus.parse(row.active_sec) : undefined,
+    changeCount: row?.change_count ?? null,
+    studentFlag: row?.student_flag ?? null,
+  };
+}
+
+export function readLegacyRunFocus(db: Database.Database, namespaceId: string, runId: string) {
+  const row = z.object({ active_sec: count.nullable() }).optional().parse(db.prepare(
+    'SELECT active_sec FROM host_legacy_run_focus WHERE namespace_id=? AND run_id=?',
+  ).get(namespaceId, runId));
+  return row ? legacyFocus.parse(row.active_sec) : undefined;
+}
+
+/** Called within the answer draft CAS transaction, after the expected revision matches. */
+export function recordDraftLearning(
+  db: Database.Database, scope: QuestionScope, previousRevision: number, changed: boolean, hasAnswer: boolean, flag: StudentFlag | null | undefined,
+) {
+  const row = questionFacts(db, scope);
+  if (row?.source === 'v2_response' || (!changed && flag === undefined)) return;
+  // An existing draft predating collection does not prove the number of past edits.
+  const edits = row ? row.change_count : previousRevision === 0 ? 0 : null;
+  const changeCount = edits === null ? null : edits + Number(changed && row?.answered_once === 1);
+  db.prepare(`INSERT INTO host_question_learning (namespace_id, run_id, node_id, source, active_sec, change_count, student_flag, answered_once)
+    VALUES (?,?,?,'answer_draft',NULL,?,?,?) ON CONFLICT(namespace_id, run_id, node_id) DO UPDATE SET
+    change_count=excluded.change_count, student_flag=excluded.student_flag, answered_once=excluded.answered_once`)
+    .run(...key(scope), changeCount, flag === undefined ? row?.student_flag ?? null : flag, Number(hasAnswer || row?.answered_once === 1));
+}
+
+export function eraseQuestionLearning(db: Database.Database, namespaceId: string, runId: string) {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+  for (const table of ['host_question_learning', 'host_legacy_run_focus']) {
+    if (exists.get(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id=? AND run_id=?`).run(namespaceId, runId);
+  }
+}

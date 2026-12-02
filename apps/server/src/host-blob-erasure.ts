@@ -1,3 +1,4 @@
+import { eraseQuestionLearning } from './host-question-learning.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -209,6 +210,7 @@ export class HostBlobErasure {
     for (const runId of targeted) {
       index.erasedRunIds.add(runId);
       removeDrafts?.run(record.namespaceId, runId);
+      eraseQuestionLearning(db, record.namespaceId, runId);
     }
 
     let removedMemoCount = 0;

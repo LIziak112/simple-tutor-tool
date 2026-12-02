@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { studentFlagSchema } from "./attempt.ts";
 
 export const kernelDraftValueSchema = z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]);
 
@@ -9,6 +10,7 @@ export const kernelAnswerDraftSchema = z.object({
 
 export const writeKernelAnswerDraftSchema = z.object({
   expectedRevision: z.number().int().nonnegative(),
+  studentFlag: studentFlagSchema.nullable().optional(),
   value: kernelDraftValueSchema.nullable(),
 }).strict();
 

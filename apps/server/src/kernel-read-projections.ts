@@ -5,6 +5,7 @@ import type { ActorContext, DeliveryFact, ProjectedNodeView, RunId } from '@lear
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { questionPublicSchema, type QuestionPublic, type TeacherAttemptSource } from '@tutor/contract';
 import { frozenQuestionRevision, questionOriginsForRun, type LearningQuestionOrigin } from './learning-question-origin.js';
+import { readLegacyRunFocus, readQuestionLearning } from './host-question-learning.js';
 import { projectRunTiming } from './learning-time-projection.js';
 import { readAuthorizedReviewFacts, reviewOfDelivery } from './learning-review-projection.js';
 
@@ -23,6 +24,7 @@ export interface ProjectedQuestion {
   readonly questionKey: string;
   readonly questionOrigin: LearningQuestionOrigin | undefined;
   readonly activeSec: number | null;
+  readonly learning: ReturnType<typeof readQuestionLearning>;
   readonly view: ProjectedNodeView;
   readonly delivery: DeliveryFact | undefined;
   readonly review: ReturnType<typeof reviewOfDelivery>;
@@ -52,6 +54,7 @@ export interface ProjectedAttemptRow {
   readonly createdAt: string;
   readonly submittedAt: string | null;
   readonly activeSec: number | null;
+  readonly time: ReturnType<typeof readLegacyRunFocus>;
   readonly knownActiveSec: number;
   readonly offlineSecTotal: number;
   readonly questions: readonly ProjectedQuestion[];
@@ -137,6 +140,7 @@ export async function projectNamespaceRuns(
       const questionOrigin = questionOrigins.get(node.nodeId);
       return [{ nodeId: node.nodeId, question, questionRevisionId: item ? frozenQuestionRevision(anchor.runId, node.nodeId, item.itemId, item.version) : null,
         questionKey: questionOrigin?.questionKey ?? `${anchor.runId}:${node.nodeId}`, questionOrigin, activeSec: null,
+        learning: readQuestionLearning(db, { namespaceId: actor.namespaceId, runId: anchor.runId, nodeId: node.nodeId }),
         view: projected, delivery, review: reviewOfDelivery(verdicts, delivery), outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.outcome),
         required: node.completionRole === 'required' && projected.active }];
     });
@@ -145,8 +149,12 @@ export async function projectNamespaceRuns(
     // A standalone Kernel run has no host submit operation; preserve its completion boundary.
     const standaloneSubmitted = view.progress !== undefined && view.progress.totalRequiredNodes > 0 && view.progress.submittedNodes === view.progress.totalRequiredNodes;
     const submittedAt = origin ? origin.submitted_at : standaloneSubmitted ? lastDeliveryAt : null;
+    const time = readLegacyRunFocus(db, actor.namespaceId, anchor.runId);
     const timing = projectRunTiming(questions, snapshot.telemetryEvents.filter(event => event.namespaceId === actor.namespaceId && event.runId === anchor.runId), origin?.started_at ?? anchor.createdAt, submittedAt);
-    for (const [index, question] of questions.entries()) questions[index] = { ...question, activeSec: timing.questionSeconds.get(question.nodeId) ?? null };
+    for (const [index, question] of questions.entries()) {
+      const activeSec = time ? question.learning.time?.activeSec ?? null : timing.questionSeconds.get(question.nodeId) ?? null;
+      questions[index] = { ...question, activeSec };
+    }
     const required = questions.filter(q => q.required);
     const hasGradeableDelivery = (q: ProjectedQuestion) => q.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank') ?? false;
     const unresolved = required.filter(q => hasGradeableDelivery(q) && q.outcome === undefined);
@@ -174,7 +182,9 @@ export async function projectNamespaceRuns(
       unansweredCount: settled ? (summary?.breakdown.unanswered ?? 0) + (summary?.breakdown.explicitBlank ?? 0) : 0,
       score: anchor.specId.startsWith('v2_frozen_') ? officialScore : settled && summary && summary.denominator > 0 ? Math.round(summary.numerator / summary.denominator * 100) : null,
       createdAt: origin?.started_at ?? anchor.createdAt, submittedAt, questions,
-      activeSec: timing.activeSec, knownActiveSec: timing.knownActiveSec, offlineSecTotal: timing.offlineSecTotal,
+      time, activeSec: time ? time.activeSec : timing.activeSec,
+      // Old focus totals carry no evidence about online/offline shares.
+      knownActiveSec: time ? 0 : timing.knownActiveSec, offlineSecTotal: time ? 0 : timing.offlineSecTotal,
     };
     attempts.push(attempt);
     if (!submittedAt) continue;

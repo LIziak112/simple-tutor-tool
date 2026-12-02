@@ -292,7 +292,7 @@ export const teacherAttemptDetailQuestionSchema = reviewEvidenceMetadataSchema
     /** 已解锁提示数 */
     hintsUsed: z.number().int().min(0),
     /** 答案保存（改答案）次数 */
-    changeCount: z.number().int().min(0),
+    changeCount: z.number().int().min(0).nullable(),
     /** 手写信息（口径见 teacherAttemptInkSchema 注释）；无笔迹为 null */
     ink: teacherAttemptInkSchema.nullable(),
     /** 参考答案（快照 QuestionAnswers；仅已交卷下发——draft 缺省不发；无标准答案为 null） */
@@ -458,7 +458,7 @@ export const pendingMarkCardSchema = teacherAttemptSourceSchema.extend({
   /** 已解锁提示数 */
   hintsUsed: z.number().int().min(0),
   /** 答案保存（改答案）次数 */
-  changeCount: z.number().int().min(0),
+  changeCount: z.number().int().min(0).nullable(),
   /** 交卷时间：UTC ISO（待批题必属已交卷 attempt，恒非空） */
   submittedAt: z.string().min(1),
 });

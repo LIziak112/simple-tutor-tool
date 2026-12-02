@@ -4,6 +4,8 @@ import type { ActorContext, CompiledSpec, KernelCommand, NodeSpec, ProjectedView
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { dispatchIsAnswered, kernelAnswerDraftSchema, questionPublicSchema, studentAnswerFromScalar, type KernelAnswerDraft, type WriteKernelAnswerDraft } from '@tutor/contract';
 
+import { recordDraftLearning } from './host-question-learning.js';
+
 interface Scope {
   readonly namespaceId: string;
   readonly runId: string;
@@ -38,6 +40,7 @@ export function saveAnswerDraft(db: Database.Database, scope: Scope, request: Wr
     const current = readAnswerDraft(db, scope);
     if (current.revision !== request.expectedRevision) return { status: 'conflict' as const, draft: current };
     const draft = kernelAnswerDraftSchema.parse({ revision: current.revision + 1, value: request.value });
+    recordDraftLearning(db, scope, current.revision, JSON.stringify(current.value) !== JSON.stringify(draft.value), draft.value !== null, request.studentFlag);
     db.prepare(`INSERT INTO host_learning_answer_drafts(namespace_id, run_id, node_id, slot_id, revision, value_json, saved_at)
       VALUES (?,?,?,?,?,?,?) ON CONFLICT(namespace_id, run_id, node_id, slot_id) DO UPDATE SET
       revision=excluded.revision, value_json=excluded.value_json, saved_at=excluded.saved_at`)
