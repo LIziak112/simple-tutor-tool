@@ -13,8 +13,15 @@ import {
   type SpecId,
   type SpecVersion,
 } from '@learning-kernel/core';
+import { publicStudentId, runIdToUuid } from './contract-dto-builders.js';
+import { projectNamespaceRuns } from './kernel-read-projections.js';
+import { orderLearningAttempts, summarizeCourseAttempts } from './learning-analytics-matrix.js';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
+  courseItemDataSchema,
+  courseProgressDataSchema,
+  courseStudentViewDataSchema,
+  type CourseItemUpdateRequest,
   studentCourseDetailDataSchema,
   studentCourseListDataSchema,
   studentLectureDetailSchema,
@@ -34,9 +41,10 @@ export class CourseLearningError extends Error {
       | 'COURSE_INCOMPLETE'
       | 'COURSE_NOT_SUBMITTED'
       | 'ALREADY_SUBMITTED'
-      | 'UNAUTHORIZED',
+      | 'UNAUTHORIZED'
+      | 'VALIDATION_ERROR',
     message: string,
-    readonly status: 403 | 404 | 409,
+    readonly status: 403 | 404 | 409 | 422,
   ) {
     super(message);
   }
@@ -94,6 +102,7 @@ const unitRowSchema = z.object({
   question_count: z.number().int().min(0),
   markdown: z.string().min(1),
   deleted_at: z.string().nullable(),
+  updated_at: z.string(),
 });
 
 const attemptRowSchema = z.object({
@@ -198,8 +207,8 @@ export class CourseLearningService {
     return parseStoredJson(row.value_json, schema);
   }
 
-  private studentArchived(actor: ActorContext): boolean {
-    return this.pref(actor.namespaceId, actor.principalId, 'student_meta', studentMetaSchema, {}).archived === true;
+  private studentArchived(namespaceId: string, studentId: string): boolean {
+    return this.pref(namespaceId, studentId, 'student_meta', studentMetaSchema, {}).archived === true;
   }
 
   private courseArchived(namespaceId: string, courseId: string): boolean {
@@ -223,7 +232,7 @@ export class CourseLearningService {
   private authorizedCourse(actor: ActorContext, courseId: string): CourseRow {
     const course = this.findCourse(actor.namespaceId, courseId);
     if (!course) return fail('NOT_FOUND', '课程不存在。', 404);
-    if (this.studentArchived(actor) || this.courseArchived(actor.namespaceId, courseId) || !this.member(actor.namespaceId, courseId, actor.principalId)) {
+    if (this.studentArchived(actor.namespaceId, actor.principalId) || this.courseArchived(actor.namespaceId, courseId) || !this.member(actor.namespaceId, courseId, actor.principalId)) {
       return fail('COURSE_ACCESS_DENIED', '当前学生无权访问该课程。', 403);
     }
     return course;
@@ -238,38 +247,128 @@ export class CourseLearningService {
 
   private unit(namespaceId: string, id: string): UnitRow | undefined {
     const raw = this.getDb()
-      .prepare('SELECT id, spec_id, spec_version, title, topic, question_count, markdown, deleted_at FROM host_library_units WHERE namespace_id = ? AND id = ?')
+      .prepare('SELECT id, spec_id, spec_version, title, topic, question_count, markdown, deleted_at, updated_at FROM host_library_units WHERE namespace_id = ? AND id = ?')
       .get(namespaceId, id);
     return raw ? unitRowSchema.parse(raw) : undefined;
   }
 
+  private catalogRows(namespaceId: string, courseId: string) {
+    return z.array(courseItemRowSchema).parse(this.getDb().prepare(
+      `SELECT id,item_type,ref_id,title,sort_order,visible,created_at FROM host_course_items
+       WHERE namespace_id=? AND course_id=? ORDER BY sort_order,created_at,id`,
+    ).all(namespaceId, courseId));
+  }
+
+  private itemState(namespaceId: string, raw: z.infer<typeof courseItemRowSchema>) {
+    const lecture = raw.item_type === 'lecture' ? this.lecture(namespaceId, raw.ref_id) : undefined;
+    const unit = raw.item_type === 'unit' ? this.unit(namespaceId, raw.ref_id) : undefined;
+    const publishAt = this.pref(namespaceId, raw.id, 'course_item_publish_at', z.iso.datetime().nullable(), null);
+    const resource = lecture ?? unit;
+    const status = raw.item_type !== 'section' && (!resource || resource.deleted_at !== null) ? 'deleted'
+      : unit?.question_count === 0 ? 'no-questions'
+      : raw.visible !== 1 ? 'hidden'
+      : publishAt !== null && Date.parse(publishAt) > Date.parse(this.clock.nowIso()) ? 'scheduled' : 'visible';
+    return { lecture, unit, resource, publishAt, status } as const;
+  }
+
   private visibleItems(namespaceId: string, courseId: string): VisibleItem[] {
-    const rows = z.array(courseItemRowSchema).parse(
-      this.getDb()
-        .prepare(
-          `SELECT id, item_type, ref_id, title, sort_order, visible, created_at
-           FROM host_course_items
-           WHERE namespace_id = ? AND course_id = ?
-           ORDER BY sort_order ASC, created_at ASC`,
-        )
-        .all(namespaceId, courseId),
-    );
-    const visible: VisibleItem[] = [];
-    for (const raw of rows) {
-      if (raw.visible !== 1) continue;
-      if (raw.item_type === 'section') {
-        visible.push({ raw });
-        continue;
+    const rows = this.catalogRows(namespaceId, courseId);
+    const parents = this.parentMap(namespaceId, courseId);
+    const items = new Map(rows.map(raw => [raw.id, { raw, ...this.itemState(namespaceId, raw) }]));
+    return [...items.values()].filter(item => {
+      const seen = new Set<string>();
+      let current: typeof item | undefined = item;
+      while (current !== undefined && current.status === 'visible' && !seen.has(current.raw.id)) {
+        seen.add(current.raw.id);
+        const parent = parents[current.raw.id];
+        if (parent == null) return true;
+        current = items.get(parent);
       }
-      if (raw.item_type === 'lecture') {
-        const lecture = this.lecture(namespaceId, raw.ref_id);
-        if (lecture && lecture.deleted_at === null) visible.push({ raw, lecture });
-        continue;
+      return false;
+    });
+  }
+
+  teacherCatalog(namespaceId: string, courseId: string) {
+    const parents = this.parentMap(namespaceId, courseId);
+    return this.catalogRows(namespaceId, courseId).map(raw => {
+      const { unit, resource, publishAt, status } = this.itemState(namespaceId, raw);
+      return courseItemDataSchema.parse({
+        id: raw.id, parentId: parents[raw.id] ?? null, kind: raw.item_type, itemType: raw.item_type,
+        refId: raw.item_type === 'section' ? null : raw.ref_id, title: raw.title,
+        order: raw.sort_order, visible: raw.visible === 1, publishAt, status,
+        questionCount: unit?.question_count ?? null, resourceUpdatedAt: resource?.updated_at ?? null,
+        createdAt: raw.created_at,
+      });
+    });
+  }
+
+  updateCatalogItem(actor: ActorContext, id: string, input: CourseItemUpdateRequest) {
+    const db = this.getDb();
+    return db.transaction(() => {
+      const target = z.object({ course_id: z.string(), item_type: z.string() }).optional().parse(
+        db.prepare('SELECT course_id,item_type FROM host_course_items WHERE namespace_id=? AND id=?').get(actor.namespaceId, id),
+      );
+      if (!target) return fail('NOT_FOUND', '课程条目不存在。', 404);
+      if (input.title !== undefined && target.item_type !== 'section') return fail('VALIDATION_ERROR', '只能修改分节标题。', 422);
+      db.prepare('UPDATE host_course_items SET visible=COALESCE(?,visible), title=COALESCE(?,title) WHERE namespace_id=? AND id=?')
+        .run(input.visible === undefined ? null : Number(input.visible), input.title ?? null, actor.namespaceId, id);
+      if (input.publishAt !== undefined) {
+        db.prepare(`INSERT INTO host_kv_prefs(namespace_id,scope_id,pref_key,value_json,updated_at)
+          VALUES (?,?,'course_item_publish_at',?,?) ON CONFLICT(namespace_id,scope_id,pref_key)
+          DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`)
+          .run(actor.namespaceId, id, JSON.stringify(input.publishAt), this.clock.nowIso());
       }
-      const unit = this.unit(namespaceId, raw.ref_id);
-      if (unit && unit.deleted_at === null && unit.question_count > 0) visible.push({ raw, unit });
-    }
-    return visible;
+      const receipt = this.teacherCatalog(actor.namespaceId, target.course_id).find(item => item.id === id);
+      if (!receipt) throw new Error('课程条目更新后无法读取。');
+      return receipt;
+    })();
+  }
+
+  teacherStudentView(namespaceId: string, courseId: string, studentId: string, studentName: string) {
+    if (!this.findCourse(namespaceId, courseId)) return null;
+    const courseArchived = this.courseArchived(namespaceId, courseId);
+    const studentArchived = this.studentArchived(namespaceId, studentId);
+    const isMember = this.member(namespaceId, courseId, studentId);
+    const parents = this.parentMap(namespaceId, courseId);
+    const visible = courseArchived || studentArchived || !isMember ? [] : this.visibleItems(namespaceId, courseId);
+    return courseStudentViewDataSchema.parse({ studentId: publicStudentId(studentId), studentName, courseArchived, studentArchived, isMember,
+      items: visible.map(({ raw, unit, lecture }) => ({
+        id: raw.id, parentId: parents[raw.id], kind: raw.item_type, refId: raw.item_type === 'section' ? null : raw.ref_id,
+        title: unit?.title ?? lecture?.title ?? raw.title, order: raw.sort_order,
+      })),
+    });
+  }
+
+  async teacherProgress(actor: ActorContext, courseId: string, members: readonly { studentId: string; displayName: string; archived: boolean }[]) {
+    const units = this.visibleItems(actor.namespaceId, courseId).flatMap(({ unit, raw }) =>
+      unit ? [{ unitId: unit.id, title: unit.title, order: raw.sort_order }] : []);
+    const { attempts } = await projectNamespaceRuns(this.handle, this.getDb(), actor);
+    const course = attempts.filter(row => row.source.sourceType === 'course' && row.source.courseId === courseId);
+    const cells = members.flatMap(member => units.flatMap(unit => {
+      const rows = course.filter(row => publicStudentId(row.studentId) === member.studentId && row.source.unitId === unit.unitId);
+      if (rows.length === 0) return [];
+      const { submitted, latest, firstScore, firstResultCounts, latestSubmittedAt } = summarizeCourseAttempts(rows);
+      const scoreOf = (row: (typeof rows)[number]) => row.status === 'graded' ? row.score : null;
+      const best = submitted.reduce<(typeof rows)[number] | undefined>((top, row) => {
+        const score = scoreOf(row);
+        return score !== null && (top === undefined || score > (scoreOf(top) ?? -1)) ? row : top;
+      }, undefined);
+      const resultOf = (row: (typeof rows)[number] | undefined) => row ? {
+        correctCount: row.correctCount, totalCount: row.totalQuestions, pendingCount: row.pendingCount,
+        pendingSelfReviewCount: row.selfReviewPendingCount,
+      } : null;
+      return [{
+        studentId: member.studentId, unitId: unit.unitId, count: rows.length, submittedCount: submitted.length,
+        firstScore, firstResultCounts, latestScore: latest ? scoreOf(latest) : null,
+        latestResultCounts: resultOf(latest), bestScore: best ? scoreOf(best) : null, bestResultCounts: resultOf(best),
+        pendingCount: submitted.reduce((sum, row) => sum + row.pendingCount, 0), latestSubmittedAt,
+        history: orderLearningAttempts(rows).reverse().map(row => ({
+          attemptId: runIdToUuid(row.runId), attemptNo: row.source.attemptNo, status: row.status, score: scoreOf(row),
+          ...(row.submittedAt !== null ? { resultCounts: resultOf(row) } : {}), submittedAt: row.submittedAt,
+        })),
+      }];
+    }));
+    return courseProgressDataSchema.parse({ courseId, members, units, cells });
   }
 
   private linkedToLecture(unit: UnitRow, lecture: LectureRow): boolean {
@@ -371,7 +470,7 @@ export class CourseLearningService {
   }
 
   async listCourses(actor: ActorContext) {
-    if (this.studentArchived(actor)) return studentCourseListDataSchema.parse({ courses: [] });
+    if (this.studentArchived(actor.namespaceId, actor.principalId)) return studentCourseListDataSchema.parse({ courses: [] });
     const rows = z.array(courseRowSchema).parse(
       this.getDb()
         .prepare(
@@ -424,7 +523,7 @@ export class CourseLearningService {
   }
 
   private availableCourseContexts(actor: ActorContext): Array<{ readonly course: CourseRow; readonly items: VisibleItem[] }> {
-    if (this.studentArchived(actor)) return [];
+    if (this.studentArchived(actor.namespaceId, actor.principalId)) return [];
     const courses = z.array(courseRowSchema).parse(
       this.getDb()
         .prepare(

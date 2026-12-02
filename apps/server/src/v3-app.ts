@@ -919,6 +919,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   const imports = new ContentImportService(() => handle.app.kernel.store.db, handle, clock);
   mountTeacherPortalRoutes({
     imports,
+    courseLearning: () => courseLearning,
     ...(options.sharedDir === undefined ? {} : { sharedDir: options.sharedDir }),
     app,
     getDb: () => handle.app.kernel.store.db,

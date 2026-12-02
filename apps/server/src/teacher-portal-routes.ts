@@ -18,7 +18,7 @@ import { CourseCatalogError, HostCourseCatalogService } from './host-course-cata
 import { mountTeacherSharedRoutes } from './shared-content-routes.js';
 import type { ActorContext, Clock, NamespaceId, PrincipalId } from '@learning-kernel/core';
 import { TEACHER_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
-import { courseDirectoryOrderSql } from './course-learning-service.js';
+import { CourseLearningError, type CourseLearningService, courseDirectoryOrderSql } from './course-learning-service.js';
 import { ensureOuterSchema } from './outer-routes.js';
 import { ensureAssignmentSchema } from './assignment-schema.js';
 import {
@@ -26,6 +26,9 @@ import {
   analyticsQuerySchema,
   capabilityProfileSchema,
   courseOrderSchema,
+  courseDetailDataSchema,
+  courseItemUpdateRequestSchema,
+  courseStudentViewQuerySchema,
   inkProfileUpdateSchema,
   inkProfileWriteSchema,
   questionReviewQuerySchema,
@@ -290,6 +293,7 @@ export interface MountTeacherPortalDeps {
   readonly clock: Clock;
   readonly sharedDir?: string;
   readonly imports: ContentImportService;
+  readonly courseLearning: () => CourseLearningService;
   readonly readJsonBounded: (
     req: Request
   ) => Promise<{ readonly ok: true; readonly data: Record<string, unknown> } | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }>;
@@ -707,88 +711,65 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     });
   });
 
+  const courseById = (db: Database.Database, namespaceId: string, courseId: string) =>
+    z.object({ course_id: z.uuid(), title: z.string(), description: z.string(), created_at: z.string(), sort_order: z.number() }).optional().parse(
+      db.prepare('SELECT course_id,title,description,created_at,sort_order FROM host_courses WHERE namespace_id=? AND course_id=?').get(namespaceId, courseId),
+    );
+  const courseMembers = (db: Database.Database, namespaceId: string, courseId: string) =>
+    z.array(z.object({ student_id: z.string(), display_name: z.string(), added_at: z.string() })).parse(db.prepare(
+      `SELECT m.student_id,s.display_name,m.added_at FROM host_course_members m
+       JOIN host_students s ON s.namespace_id=m.namespace_id AND s.student_id=m.student_id
+       WHERE m.namespace_id=? AND m.course_id=? ORDER BY s.display_name,s.student_id`,
+    ).all(namespaceId, courseId)).map(row => ({
+      studentId: publicStudentId(row.student_id), displayName: row.display_name, joinedAt: row.added_at,
+      archived: getKvPref<{ archived?: boolean }>(db, namespaceId, row.student_id, 'student_meta', {}).archived === true,
+    }));
+  const hasCourseWork = (db: Database.Database, namespaceId: string, courseId: string) => Boolean(db.prepare(
+    `SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND course_id=? AND source_type='course'
+     UNION ALL SELECT 1 FROM host_assignments WHERE namespace_id=? AND course_id=? AND deleted_at IS NULL LIMIT 1`,
+  ).get(namespaceId, courseId, namespaceId, courseId));
+
   app.get('/api/teacher/courses/:id', (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
-    const row = db
-      .prepare('SELECT course_id, title, description, created_at, sort_order FROM host_courses WHERE course_id = ? AND namespace_id = ?')
-      .get(c.req.param('id'), auth.namespaceId) as { course_id: string; title: string; description: string; created_at: string; sort_order: number } | undefined;
+    const courseId = c.req.param('id');
+    const row = courseById(db, auth.namespaceId, courseId);
     if (!row) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
-    const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, row.course_id, 'course_meta', {});
-    const archivedAt = typeof meta.archivedAt === 'string' ? meta.archivedAt : null;
-    const members = db
-      .prepare('SELECT m.student_id, s.display_name, m.added_at FROM host_course_members m JOIN host_students s ON m.student_id = s.student_id AND s.namespace_id = m.namespace_id WHERE m.course_id = ? AND m.namespace_id = ?')
-      .all(row.course_id, auth.namespaceId) as Array<{ student_id: string; display_name: string; added_at: string }>;
-    const items = db
-      .prepare('SELECT id, item_type, ref_id, title, sort_order, visible, created_at FROM host_course_items WHERE course_id = ? AND namespace_id = ? ORDER BY sort_order ASC, created_at ASC')
-      .all(row.course_id, auth.namespaceId) as Array<{ id: string; item_type: string; ref_id: string; title: string; sort_order: number; visible: number; created_at: string }>;
-    const itemParents = getKvPref<Record<string, string | null>>(db, auth.namespaceId, row.course_id, 'course_item_parents', {});
-    return c.json({
-      ok: true,
-      data: {
-        id: row.course_id,
-        name: row.title,
-        description: row.description || null,
-        archived: archivedAt !== null,
-        archivedAt,
-        order: row.sort_order,
-        hasAttempts: false,
-        items: items.map((it) => {
-          const kind = it.item_type === 'section' || it.item_type === 'lecture' || it.item_type === 'unit' ? it.item_type : 'unit';
-          const visible = it.visible === 1;
-          return {
-            id: it.id,
-            parentId: itemParents[it.id] ?? null,
-            kind,
-            itemType: kind,
-            refId: kind === 'section' ? null : (it.ref_id || null),
-            title: it.title,
-            order: it.sort_order,
-            visible,
-            publishAt: null,
-            status: visible ? 'visible' : 'hidden',
-            questionCount: kind === 'unit' ? 1 : null,
-            resourceUpdatedAt: kind === 'section' ? null : it.created_at,
-            createdAt: it.created_at,
-          };
-        }),
-        members: members.map((m) => ({
-          studentId: m.student_id,
-          displayName: m.display_name,
-          joinedAt: m.added_at,
-          addedAt: m.added_at,
-          archived: false,
-        })),
-        createdAt: row.created_at,
-      },
+    const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, courseId, 'course_meta', {});
+    const archivedAt = meta.archivedAt ?? null;
+    const data = courseDetailDataSchema.parse({
+      id: courseId, name: row.title, description: row.description || null, archived: archivedAt !== null,
+      archivedAt, order: row.sort_order, hasAttempts: hasCourseWork(db, auth.namespaceId, courseId),
+      items: deps.courseLearning().teacherCatalog(auth.namespaceId, courseId),
+      members: courseMembers(db, auth.namespaceId, courseId), createdAt: row.created_at,
     });
+    return c.json({ ok: true, data });
   });
 
-  app.get('/api/teacher/courses/:id/progress', (c) => {
+  app.get('/api/teacher/courses/:id/progress', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     const courseId = c.req.param('id');
-    const owns = db.prepare('SELECT 1 FROM host_courses WHERE course_id = ? AND namespace_id = ?').get(courseId, auth.namespaceId);
-    if (!owns) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
-    const members = db
-      .prepare('SELECT m.student_id, s.display_name FROM host_course_members m JOIN host_students s ON m.student_id = s.student_id AND s.namespace_id = m.namespace_id WHERE m.course_id = ? AND m.namespace_id = ?')
-      .all(courseId, auth.namespaceId) as Array<{ student_id: string; display_name: string }>;
-    const unitItems = db
-      .prepare("SELECT ref_id, title FROM host_course_items WHERE course_id = ? AND namespace_id = ? AND item_type = 'unit' AND visible = 1 ORDER BY sort_order ASC")
-      .all(courseId, auth.namespaceId) as Array<{ ref_id: string; title: string }>;
-    return c.json({
-      ok: true,
-      data: {
-        courseId,
-        members: members.map((m) => ({ studentId: m.student_id, displayName: m.display_name, archived: false })),
-        units: unitItems.map((u, idx) => ({ unitId: u.ref_id, title: u.title, order: idx, questionCount: 1 })),
-        cells: [],
-      },
-    });
+    if (!courseById(db, auth.namespaceId, courseId)) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
+    const data = await deps.courseLearning().teacherProgress(auth.actor, courseId, courseMembers(db, auth.namespaceId, courseId));
+    return c.json({ ok: true, data });
+  });
+
+  app.get('/api/teacher/courses/:id/student-view', (c) => {
+    const auth = requireTeacher(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    const parsed = courseStudentViewQuerySchema.safeParse(c.req.query());
+    if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '请选择有效的学生。' }, 400);
+    const students = z.array(z.object({ student_id: z.string(), display_name: z.string() })).parse(getDb().prepare(
+      'SELECT student_id,display_name FROM host_students WHERE namespace_id=?',
+    ).all(auth.namespaceId));
+    const student = students.find(row => publicStudentId(row.student_id) === parsed.data.studentId);
+    if (!student) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
+    const data = deps.courseLearning().teacherStudentView(auth.namespaceId, c.req.param('id'), student.student_id, student.display_name);
+    if (!data) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
+    return c.json({ ok: true, data });
   });
 
   app.delete('/api/teacher/courses/:id', (c) => {
@@ -886,6 +867,21 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const stmt = getDb().prepare('UPDATE host_course_items SET sort_order = ? WHERE id = ? AND course_id = ? AND namespace_id = ?');
     ids.forEach((id, idx) => stmt.run(idx, id, c.req.param('id'), auth.namespaceId));
     return c.json({ ok: true, data: null });
+  });
+
+  app.patch('/api/teacher/course-items/:id', async (c) => {
+    const auth = requireTeacher(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const parsed = courseItemUpdateRequestSchema.safeParse(body.data);
+    if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '目录条目参数无效。' }, 400);
+    try {
+      return c.json({ ok: true, data: deps.courseLearning().updateCatalogItem(auth.actor, c.req.param('id'), parsed.data) });
+    } catch (error) {
+      if (error instanceof CourseLearningError) return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      throw error;
+    }
   });
 
   app.delete('/api/teacher/course-items/:id', (c) => {
