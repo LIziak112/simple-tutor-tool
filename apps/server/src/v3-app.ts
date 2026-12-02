@@ -916,9 +916,11 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     readJsonBounded,
   });
 
+  const media = new HostMediaService(options.blobDir);
   const imports = new ContentImportService(() => handle.app.kernel.store.db, handle, clock);
   mountTeacherPortalRoutes({
     imports,
+    media,
     courseLearning: () => courseLearning,
     ...(options.sharedDir === undefined ? {} : { sharedDir: options.sharedDir }),
     app,
@@ -1023,7 +1025,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     secret: getSecretMaterialForBackup,
   });
   mountAttemptReviewRoutes({ app, attemptReviews, sessionStore, clock, readJsonBounded });
-  const media = new HostMediaService(options.blobDir);
   mountHostMediaRoutes({ app, media, sessionStore, clock });
   mountMcpRoutes({
     app, getDb: () => handle.app.kernel.store.db, handle, reports, formalAiTasks, attemptReviews, wrongPractice, memos, memoMedia, media,
