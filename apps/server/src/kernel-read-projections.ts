@@ -7,11 +7,12 @@ import { questionPublicSchema, type QuestionPublic, type TeacherAttemptSource } 
 import { frozenQuestionRevision, questionOriginsForRun, type LearningQuestionOrigin } from './learning-question-origin.js';
 import { readLegacyRunFocus, readQuestionLearning } from './host-question-learning.js';
 import { projectRunTiming } from './learning-time-projection.js';
-import { readAuthorizedReviewFacts, reviewOfDelivery } from './learning-review-projection.js';
+import { readAuthorizedReviewEvidence, reviewOfDelivery } from './learning-review-projection.js';
 
 const studentSchema = z.object({ student_id: z.string(), display_name: z.string() });
 const originSchema = z.object({
   source_type: z.enum(['assignment', 'course', 'wrong']), assignment_id: z.string().nullable(), assignment_title: z.string().nullable(),
+  assignment_course_id: z.string().nullable(),
   course_id: z.string().nullable(), course_name: z.string().nullable(), unit_id: z.string().nullable(), unit_title: z.string().nullable(),
   attempt_no: z.number().int().positive(), started_at: z.string(), submitted_at: z.string().nullable(), unit_count: z.number().int().nonnegative(),
 });
@@ -24,6 +25,7 @@ export interface ProjectedQuestion {
   readonly questionKey: string;
   readonly questionOrigin: LearningQuestionOrigin | undefined;
   readonly activeSec: number | null;
+  readonly hintsUsed: number;
   readonly learning: ReturnType<typeof readQuestionLearning>;
   readonly view: ProjectedNodeView;
   readonly delivery: DeliveryFact | undefined;
@@ -40,7 +42,7 @@ export interface ProjectedAttemptRow {
   readonly specId: string;
   readonly specVersion: string;
   readonly source: TeacherAttemptSource;
-  readonly hasHostOrigin: boolean;
+  readonly hostOrigin: { readonly courseId: string | null } | undefined;
   readonly unitCount: number;
   readonly status: 'draft' | 'submitted' | 'graded';
   readonly totalQuestions: number;
@@ -95,7 +97,7 @@ export async function projectNamespaceRuns(
 }> {
   // Snapshot anchors enumerate candidates; telemetry is used only AFTER that run's authorization below.
   // Never replay raw facts or read unapproved spec/item payloads here.
-  const reviewFacts = await readAuthorizedReviewFacts(handle, actor);
+  const { verdictsByRun, hintsByRun } = await readAuthorizedReviewEvidence(handle, actor);
   const snapshot = handle.app.kernel.engine.exportPersistenceSnapshot();
   const candidates = snapshot.runs.filter(r =>
     r.anchor.namespaceId === actor.namespaceId && (filterLearnerId === undefined || r.anchor.learnerId === filterLearnerId));
@@ -113,8 +115,8 @@ export async function projectNamespaceRuns(
       throw new Error(result.error.message);
     }
     const { spec, view, publicItems } = result.value;
-    const verdicts = reviewFacts.get(anchor.runId) ?? [];
-    const origin = originSchema.optional().parse(db.prepare(`SELECT h.*, a.title AS assignment_title, c.title AS course_name, u.title AS unit_title,
+    const verdicts = verdictsByRun.get(anchor.runId) ?? [];
+    const origin = originSchema.optional().parse(db.prepare(`SELECT h.*, a.title AS assignment_title, a.course_id AS assignment_course_id, c.title AS course_name, u.title AS unit_title,
       (SELECT COUNT(*) FROM host_assignment_units au WHERE au.namespace_id=h.namespace_id AND au.assignment_id=h.assignment_id) AS unit_count
       FROM host_learning_attempts h LEFT JOIN host_assignments a ON a.namespace_id=h.namespace_id AND a.id=h.assignment_id
       LEFT JOIN host_courses c ON c.namespace_id=h.namespace_id AND c.course_id=h.course_id
@@ -140,7 +142,7 @@ export async function projectNamespaceRuns(
       const delivery = winningTarget?.scope === 'slot' ? deliveries.find(d => d.factId === winningTarget.deliveryId) : deliveries.at(-1);
       const questionOrigin = questionOrigins.get(node.nodeId);
       return [{ nodeId: node.nodeId, question, questionRevisionId: item ? frozenQuestionRevision(anchor.runId, node.nodeId, item.itemId, item.version) : null,
-        questionKey: questionOrigin?.questionKey ?? `${anchor.runId}:${node.nodeId}`, questionOrigin, activeSec: null,
+        questionKey: questionOrigin?.questionKey ?? `${anchor.runId}:${node.nodeId}`, questionOrigin, activeSec: null, hintsUsed: 0,
         learning: readQuestionLearning(db, { namespaceId: actor.namespaceId, runId: anchor.runId, nodeId: node.nodeId }),
         view: projected, delivery, review: reviewOfDelivery(verdicts, delivery), outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.outcome),
         required: node.completionRole === 'required' && projected.active }];
@@ -152,9 +154,17 @@ export async function projectNamespaceRuns(
     const submittedAt = origin ? origin.submitted_at : standaloneSubmitted ? lastDeliveryAt : null;
     const time = readLegacyRunFocus(db, actor.namespaceId, anchor.runId);
     const timing = projectRunTiming(questions, snapshot.telemetryEvents.filter(event => event.namespaceId === actor.namespaceId && event.runId === anchor.runId), origin?.started_at ?? anchor.createdAt, submittedAt);
+    const hintsByNode = new Map<string, number>();
+    if (submittedAt !== null) {
+      for (const hint of hintsByRun.get(anchor.runId) ?? []) {
+        if (!hint.nodeId || hint.actorOpaqueId !== anchor.learnerOpaqueId || hint.recordedAt > submittedAt) continue;
+        hintsByNode.set(hint.nodeId, (hintsByNode.get(hint.nodeId) ?? 0) + 1);
+      }
+    }
     for (const [index, question] of questions.entries()) {
       const activeSec = time ? question.learning.time?.activeSec ?? null : timing.questionSeconds.get(question.nodeId) ?? null;
-      questions[index] = { ...question, activeSec };
+      const hintsUsed = Math.min(question.question?.hintCount ?? 0, hintsByNode.get(question.nodeId) ?? 0);
+      questions[index] = { ...question, activeSec, hintsUsed };
     }
     const required = questions.filter(q => q.required);
     const hasGradeableDelivery = (q: ProjectedQuestion) => q.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank') ?? false;
@@ -171,7 +181,9 @@ export async function projectNamespaceRuns(
     const scoreAuto = autoJudged.length > 0 ? Math.round(autoJudged.filter(q => q.review.autoCorrect === true).length / autoJudged.length * 100) : null;
     const attempt: ProjectedAttemptRow = {
       id: anchor.runId, runId: anchor.runId, studentId: anchor.learnerId, studentName: names.get(anchor.learnerId) ?? anchor.learnerId,
-      specId: anchor.specId, specVersion: anchor.specVersion, source, hasHostOrigin: origin !== undefined, unitCount: source.sourceType === 'assignment' ? origin?.unit_count ?? 0 : 1,
+      specId: anchor.specId, specVersion: anchor.specVersion, source,
+      hostOrigin: origin && { courseId: origin.source_type === 'assignment' ? origin.assignment_course_id : origin.course_id },
+      unitCount: source.sourceType === 'assignment' ? origin?.unit_count ?? 0 : 1,
       status: !settled ? 'draft' : unresolved.length > 0 || awaitsAuthority || summary === undefined ? 'submitted' : 'graded',
       totalQuestions: summary?.denominator ?? view.progress?.totalRequiredNodes ?? required.length,
       answeredCount: view.progress?.submittedNodes ?? 0,

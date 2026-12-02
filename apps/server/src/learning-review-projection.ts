@@ -1,23 +1,31 @@
-import type { ActorContext, CompiledSpec, DeliveryFact, ProjectedView, PublicContentItem, RunId, VerdictFact } from '@learning-kernel/core';
+import type { ActorContext, CompiledSpec, DeliveryFact, ObservationFact, ProjectedView, PublicContentItem, RunId, VerdictFact } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { questionPublicSchema, releasedKernelReviewSchema, selfReviewRecordSchema, type TeacherMark } from '@tutor/contract';
 
-export async function readAuthorizedReviewFacts(handle: RestartableOwnClassKernel, actor: ActorContext, onlyRun?: RunId) {
-  const byRun = new Map<RunId, VerdictFact[]>();
+export async function readAuthorizedReviewEvidence(handle: RestartableOwnClassKernel, actor: ActorContext, onlyRun?: RunId) {
+  const verdictsByRun = new Map<RunId, VerdictFact[]>();
+  const hintsByRun = new Map<RunId, ObservationFact[]>();
   let cursor: string | undefined;
   do {
     const page = await handle.app.kernel.engine.pollOutboxSince(actor, { ...(cursor ? { cursor } : {}), limit: 500 });
     if (!page.ok) throw new Error(page.error.message);
     if (page.value.entries.length === 0) break;
     for (const entry of page.value.entries) {
-      if (entry.kind !== 'fact' || entry.fact.kind !== 'verdict' || (onlyRun && entry.fact.runId !== onlyRun)) continue;
-      const existing = byRun.get(entry.fact.runId) ?? [];
-      existing.push(entry.fact);
-      byRun.set(entry.fact.runId, existing);
+      if (entry.kind !== 'fact' || (onlyRun && entry.fact.runId !== onlyRun)) continue;
+      const { fact } = entry;
+      if (fact.kind === 'verdict') {
+        const verdicts = verdictsByRun.get(fact.runId) ?? [];
+        verdicts.push(fact);
+        verdictsByRun.set(fact.runId, verdicts);
+      } else if (fact.kind === 'observation' && fact.observationType === 'hint' && fact.nodeId !== undefined) {
+        const hints = hintsByRun.get(fact.runId) ?? [];
+        hints.push(fact);
+        hintsByRun.set(fact.runId, hints);
+      }
     }
     cursor = page.value.nextCursor;
   } while (cursor);
-  return byRun;
+  return { verdictsByRun, hintsByRun };
 }
 
 function correctness(fact: VerdictFact | undefined): boolean | null {
@@ -63,7 +71,8 @@ export async function readReleasedHistoricalReview(
     auditPurpose: 'released historical feedback',
     hostMeta: { role: 'teacher' },
   };
-  const verdicts = (await readAuthorizedReviewFacts(handle, reviewer, runId)).get(runId) ?? [];
+  const { verdictsByRun } = await readAuthorizedReviewEvidence(handle, reviewer, runId);
+  const verdicts = verdictsByRun.get(runId) ?? [];
   const outcomes = boot.spec.nodes.flatMap(node => {
     const view = boot.view.nodes?.[node.nodeId];
     const delivery = view?.attempts?.flatMap(a => a.deliveries).at(-1);

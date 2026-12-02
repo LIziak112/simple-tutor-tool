@@ -29,6 +29,7 @@ import {
   deviceRegisterSchema,
   deviceRenameSchema,
   deviceSchema,
+  type AnalyticsAnomalyQuestion,
   type AnalyticsFocusPoint,
   type AnalyticsQuery,
   type AnalyticsRedoRow,
@@ -315,9 +316,9 @@ function computeRange(days: AnalyticsQuery['days'], nowIso: string) {
   return { days, from: days === 'all' ? null : new Date(Date.parse(nowIso) - days * DAY_MS).toISOString(), to: nowIso };
 }
 
-function weekStartBeijing(iso: string): string {
+function weekStartBeijing(iso: string): string | null {
   const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return '2026-01-05';
+  if (!Number.isFinite(ms)) return null;
   const d = new Date(ms + 8 * 3600_000);
   const day = d.getUTCDay();
   const diff = day === 0 ? -6 : 1 - day;
@@ -415,14 +416,17 @@ export function questionStatistics(attempts: readonly ProjectedAttemptRow[]) {
   return [...rows.values()];
 }
 
-async function projectAnalyticsScope(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, courseId?: string) {
+async function projectAnalyticsScope(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, requestedCourse?: string) {
   const students = z.array(z.object({ student_id: z.string(), display_name: z.string() })).parse(
     db.prepare('SELECT student_id, display_name FROM host_students WHERE namespace_id=? ORDER BY display_name, student_id').all(actor.namespaceId));
   const owned = new Set(students.map(s => s.student_id));
   const projection = await projectNamespaceRuns(handle, db, actor);
-  const attempts = projection.attempts.filter(a => a.hasHostOrigin && owned.has(a.studentId)
-    && (courseId === undefined || a.source.courseId === courseId));
-  return { students, attempts };
+  const domainAttempts = projection.attempts.filter(a => a.hostOrigin !== undefined && owned.has(a.studentId));
+  const courseId = requestedCourse === undefined ? undefined : z.array(z.object({ course_id: z.string() })).parse(
+    db.prepare('SELECT course_id FROM host_courses WHERE namespace_id=?').all(actor.namespaceId))
+    .find(row => publicStudentId(row.course_id).toLowerCase() === requestedCourse.toLowerCase())?.course_id ?? requestedCourse;
+  const attempts = courseId === undefined ? domainAttempts : domainAttempts.filter(a => a.hostOrigin?.courseId === courseId);
+  return { students, attempts, domainAttempts, courseId };
 }
 
 type SubmittedAnalyticsAttempt = ProjectedAttemptRow & { readonly submittedAt: string };
@@ -540,7 +544,10 @@ function analyticsFocus(rows: readonly AnalyticsOccurrence[]): AnalyticsFocusPoi
   const points: AnalyticsFocusPoint[] = [];
   for (const topic of topics) {
     const wrongBySource = questionsBySource(topic.occurrences.filter(row => analyticsVerdict(row) === 'wrong'));
-    const candidates = [...wrongBySource.values()].flatMap(([latest, ...rest]) => latest ? [{ latest, frequency: rest.length + 1 }] : []);
+    const candidates = [...wrongBySource.values()].flatMap(group => {
+      const latest = group[0];
+      return latest ? [{ latest, frequency: group.length }] : [];
+    });
     candidates.sort((a, b) => b.frequency - a.frequency || compareRecent(a.latest, b.latest));
     const representative = candidates[0]?.latest;
     if (!representative) continue;
@@ -584,6 +591,61 @@ function analyticsWrongAnswers(rows: readonly AnalyticsOccurrence[]) {
       || (a.answerText ?? '').localeCompare(b.answerText ?? '')).slice(0, ANALYTICS_WRONG_ANSWER_TOP_N);
 }
 
+function timeCohort({ attempt, question }: AnalyticsOccurrence) {
+  const time = question.learning.time ?? attempt.time;
+  return time ? `${time.metric}:${time.version}` : 'native';
+}
+
+function analyticsTimes(rows: readonly AnalyticsOccurrence[]) {
+  const cohorts = new Map<string, number[]>();
+  for (const row of rows) {
+    const seconds = row.question.activeSec;
+    if (seconds === null) continue;
+    const cohort = timeCohort(row);
+    const times = cohorts.get(cohort) ?? [];
+    times.push(seconds);
+    cohorts.set(cohort, times);
+  }
+  const statistics = new Map<string, { avgSec: number; medianSec: number }>();
+  for (const [cohort, times] of cohorts) {
+    times.sort((a, b) => a - b);
+    const lower = times[Math.floor((times.length - 1) / 2)];
+    const upper = times[Math.floor(times.length / 2)];
+    if (lower === undefined || upper === undefined) continue;
+    statistics.set(cohort, { avgSec: times.reduce((sum, seconds) => sum + seconds, 0) / times.length, medianSec: (lower + upper) / 2 });
+  }
+  return statistics;
+}
+
+function analyticsAnomalies(rows: readonly AnalyticsOccurrence[], domain: readonly ProjectedAttemptRow[], to: string) {
+  const range = computeRange('all', to);
+  const submitted = domain.filter(attempt => submittedWithin(attempt, range));
+  const references = new Map([...questionsBySource(analyticsOccurrences(submitted))].map(([key, samples]) => [key, analyticsTimes(samples)]));
+  const anomalies: Array<{ row: AnalyticsOccurrence; medianSec: number | null; reasons: AnalyticsAnomalyQuestion['reasons'] }> = [];
+  for (const row of rows) {
+    const { question } = row;
+    const { activeSec, hintsUsed } = question;
+    const medianSec = references.get(question.questionKey)?.get(timeCohort(row))?.medianSec ?? null;
+    const reasons: AnalyticsAnomalyQuestion['reasons'] = [];
+    if (activeSec !== null && medianSec !== null && activeSec > 2 * medianSec) reasons.push('slow');
+    if (hintsUsed >= 2) reasons.push('hints');
+    if (reasons.length > 0) anomalies.push({ row, medianSec, reasons });
+  }
+  return anomalies;
+}
+
+function analyticsAnomalyDetails(anomalies: ReturnType<typeof analyticsAnomalies>): AnalyticsAnomalyQuestion[] {
+  return anomalies.map(({ row, medianSec, reasons }) => {
+    const { attempt, attemptId, question } = row;
+    const { activeSec, hintsUsed } = question;
+    const multipleOfMedian = activeSec === null || medianSec === null || medianSec === 0 ? null
+      : Number((activeSec / medianSec).toFixed(2));
+    return { attemptId, questionId: question.nodeId, ...questionMeta(question),
+      activeSec, medianSec, multipleOfMedian, hintsUsed, reasons, submittedAt: attempt.submittedAt,
+      ...(question.learning.time ? { time: question.learning.time } : {}) };
+  });
+}
+
 function analyticsOffline(attempts: readonly ProjectedAttemptRow[]) {
   const activeSecTotal = attempts.reduce((sum, attempt) => sum + attempt.knownActiveSec, 0);
   const offlineSecTotal = attempts.reduce((sum, attempt) => sum + attempt.offlineSecTotal, 0);
@@ -594,6 +656,7 @@ function analyticsTrend(attempts: readonly SubmittedAnalyticsAttempt[]) {
   const weeks = new Map<string, SubmittedAnalyticsAttempt[]>();
   for (const a of attempts) {
     const week = weekStartBeijing(a.submittedAt);
+    if (week === null) continue;
     const rows = weeks.get(week) ?? [];
     rows.push(a);
     weeks.set(week, rows);
@@ -614,11 +677,12 @@ function analyticsTrend(attempts: readonly SubmittedAnalyticsAttempt[]) {
 
 export async function buildAnalyticsOverview(
   handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, nowIso: string,
-  { days, focusDays, courseId }: AnalyticsQuery,
+  { days, focusDays, courseId: requestedCourse }: AnalyticsQuery,
 ) {
   const range = computeRange(days, nowIso);
   const focusFrom = new Date(Date.parse(nowIso) - focusDays * DAY_MS).toISOString();
-  const projection = await projectAnalyticsScope(handle, db, actor, courseId);
+  const projection = await projectAnalyticsScope(handle, db, actor, requestedCourse);
+  const { courseId } = projection;
   const members = courseId === undefined ? null : new Set(z.array(z.object({ student_id: z.string() })).parse(
     db.prepare('SELECT student_id FROM host_course_members WHERE namespace_id=? AND course_id=?').all(actor.namespaceId, courseId))
     .map(s => s.student_id));
@@ -652,7 +716,8 @@ export async function buildAnalyticsStudent(
   const knowledge = analyticsKnowledge(rows).map(({ knowledge, totals }) => ({ knowledge, ...totals }));
   const { correctCount, judgedCount, pendingCount, selfJudgedCount, correctRate } = analyticsTotals(rows);
   const data = { studentId: publicStudentId(studentId), studentName, archived, range, trend: analyticsTrend(attempts), knowledge,
-    totals: { correctCount, judgedCount, pendingCount, selfJudgedCount, correctRate }, anomalies: [],
+    totals: { correctCount, judgedCount, pendingCount, selfJudgedCount, correctRate },
+    anomalies: analyticsAnomalyDetails(analyticsAnomalies(rows, projection.domainAttempts, nowIso)),
     redo: analyticsRedo(studentAttempts), wrongQuestions: analyticsWrongHistory(rows), offline: analyticsOffline(attempts), lectures: [] };
   analyticsStudentDataSchema.parse(data);
   return data;
@@ -664,15 +729,19 @@ export async function buildAnalyticsQuestions(
   const range = computeRange(days, nowIso);
   const projection = await projectAnalyticsScope(handle, db, actor, courseId);
   const rows = analyticsOccurrences(regularAnalyticsAttempts(projection.attempts, range));
+  const anomalyCounts = new Map<string, number>();
+  for (const { row } of analyticsAnomalies(rows, projection.domainAttempts, nowIso)) {
+    const key = row.question.questionKey;
+    anomalyCounts.set(key, (anomalyCounts.get(key) ?? 0) + 1);
+  }
   const questions = [...questionsBySource(rows)].flatMap(([questionId, occurrences]) => {
     const latest = occurrences[0];
     if (!latest) return [];
-    const times = occurrences.flatMap(({ question }) => question.activeSec === null ? [] : [question.activeSec]).sort((a, b) => a - b);
-    const middle = Math.floor(times.length / 2);
-    const median = times.length ? times.length % 2 ? times[middle] ?? null : ((times[middle - 1] ?? 0) + (times[middle] ?? 0)) / 2 : null;
+    // The page has one median field. Use the most recent measured cohort in its window.
+    const times = analyticsTimes(occurrences).values().next().value;
     return [{ questionId, ...analyticsQuestionUnit(latest), ...questionMeta(latest.question), submittedCount: occurrences.length,
-      ...analyticsTotals(occurrences), avgSec: times.length ? times.reduce((sum, value) => sum + value, 0) / times.length : null,
-      medianSec: median, anomalyCount: 0, wrongAnswers: analyticsWrongAnswers(occurrences), lastSubmittedAt: latest.attempt.submittedAt }];
+      ...analyticsTotals(occurrences), avgSec: times?.avgSec ?? null, medianSec: times?.medianSec ?? null,
+      anomalyCount: anomalyCounts.get(questionId) ?? 0, wrongAnswers: analyticsWrongAnswers(occurrences), lastSubmittedAt: latest.attempt.submittedAt }];
   });
   const data = { range, questions };
   analyticsQuestionsDataSchema.parse(data);

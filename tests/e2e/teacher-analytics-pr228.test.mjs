@@ -74,7 +74,7 @@ async function fixture(t) {
     await stop();
     assert.equal(originalProcess.exitCode, 0);
     await start();
-    assert.notEqual(child, originalProcess);
+    assert.notEqual(child.pid, originalProcess.pid);
     const after = await read();
     assert.deepEqual(after, before, 'new process, same database and sessions');
     return after;
@@ -152,11 +152,13 @@ async function fixture(t) {
       const item = publicItems.find(i => i.itemId === slot.itemRef.itemId && i.version === slot.itemRef.version);
       const entry = entries[item.publicPayload.stemMd.trim()] ?? entries[item.publicPayload.id];
       assert.ok(entry, item.publicPayload.stemMd);
-      const { value, hints = 0, seconds } = entry;
+      const { value, hints = 0, seconds, openFocus = false } = entry;
+      assert.ok(hints <= item.publicPayload.hintCount);
       for (let i = 0; i < hints; i++) {
-        await command(session, runId, {
+        const { fact } = await command(session, runId, {
           kind: 'record_observation', nodeId: node.nodeId, observationType: 'hint', meta: { source: 'student_workspace' },
         });
+        assert.deepEqual([fact.kind, fact.observationType, fact.nodeId], ['observation', 'hint', node.nodeId]);
       }
       if (seconds !== undefined) {
         const begin = time;
@@ -166,6 +168,12 @@ async function fixture(t) {
           { runId, nodeId: node.nodeId, eventType: 'question_blur', clientAt: time, payload: {} },
         ] });
         await move(new Date(Date.parse(time) + 1000).toISOString());
+      }
+      if (openFocus) {
+        await api(session, '/api/kernel/telemetry', { events: [
+          { runId, nodeId: node.nodeId, eventType: 'question_focus', clientAt: time, payload: {} },
+        ] });
+        await move(new Date(Date.parse(time) + 30_000).toISOString());
       }
       await command(session, runId, {
         kind: 'submit_delivery', nodeId: node.nodeId,
@@ -455,4 +463,63 @@ test('228 profile keeps the newest 200 distinct source questions', async t => {
   const nodeIds = profile.wrongQuestions.map(row => row.questionId);
   assert.deepEqual(nodeIds, [...nodeIds].sort((a, b) => b.localeCompare(a)));
   assert.equal((await f.questions()).length, 201);
+});
+
+test('228 D6 counts accepted hints independently of slow or unknown time', async t => {
+  const f = await fixture(t);
+  const stem = 'Two real hints are authored here';
+  const hints = '\n:::hint\nTry comparing the terms.\n:::\n\n:::hint\nSimplify the first term.\n:::\n';
+  const unit = await f.importUnit('analytics_hints', choice(stem, 'Hints', hints));
+  const course = await f.course('Hints course');
+  const assignment = () => f.assignment(unit, { courseId: course, allowPerQuestionFeedback: true });
+  const controls = [];
+  for (const [hintCount, seconds, openFocus] of [[1, 10, false], [2, undefined, false], [0, 10, false], [0, undefined, true]]) {
+    const runId = await f.finish(await assignment(), { [stem]: { value: 'A', hints: hintCount, seconds, openFocus } });
+    const detail = await f.detail(runId);
+    const [question] = detail.questions;
+    assert.equal(question.publicQuestion.hintCount, 2);
+    assert.deepEqual([question.activeSec, question.finalCorrect], [seconds ?? null, true]);
+    controls.push({ runId, attemptId: detail.attemptId, nodeId: question.questionId });
+  }
+  const query = 'days=all&courseId=' + course;
+  const result = await f.acrossRestart(async () => {
+    const { entries } = await f.api(f.teacher, '/api/v3/outbox/v2?limit=200');
+    const hintFacts = entries.flatMap(entry => entry.fact?.kind === 'observation' && entry.fact.observationType === 'hint' ? [entry.fact] : []);
+    assert.deepEqual(controls.map(control => hintFacts.filter(fact => fact.runId === control.runId && fact.nodeId === control.nodeId).length),
+      [1, 2, 0, 0]);
+    return { profile: (await f.profile(query)).anomalies, questions: await f.questions(query) };
+  });
+  assert.deepEqual(result.profile.map(q => [q.attemptId, q.questionId, q.hintsUsed, q.activeSec, q.medianSec, q.multipleOfMedian, q.reasons]), [
+    [controls[1].attemptId, controls[1].nodeId, 2, null, 10, null, ['hints']],
+  ]);
+  assert.deepEqual(result.questions.map(q => [q.submittedCount, q.medianSec, q.anomalyCount]), [[4, 10, 1]]);
+});
+
+test('228 D6 reference includes out-of-window and redo samples across courses', async t => {
+  const f = await fixture(t);
+  const stem = 'Keep the teacher-domain D6 reference';
+  const unit = await f.importUnit('analytics_timing_scope', choice(stem, 'Timing'));
+  const course = await f.course('Scoped timing');
+  await f.api(f.teacher, '/api/teacher/courses/' + course + '/members', { studentIds: [f.student.id] });
+  await f.api(f.teacher, '/api/teacher/courses/' + course + '/items', { items: [{ kind: 'unit', refId: unit }] }, 201);
+  const route = '/api/student/courses/' + course + '/units/' + unit;
+  const answer = seconds => ({ [stem]: { value: 'A', seconds } });
+  await f.finish(await f.assignment(unit), answer(10));
+  await f.finish(await f.assignment(unit), answer(10));
+  const first = await f.finish(route, answer(30));
+  const { runId: redo } = await f.api(f.student, route + '/redo', { runId: first });
+  await f.answer(redo, answer(10));
+  await f.submit(route, redo);
+  await f.move('2026-11-04T16:00:00.000Z');
+  await f.renew(f.teacher, f.student);
+  const slow = await f.finish(await f.assignment(unit, { courseId: course }), answer(30));
+  const detail = await f.detail(slow);
+  assert.equal(detail.questions[0].activeSec, 30);
+  const query = 'days=1&courseId=' + course;
+  const result = await f.acrossRestart(async () => ({ profile: await f.profile(query), questions: await f.questions(query) }));
+  assert.deepEqual(result.questions.map(q => [q.unitId, q.submittedCount, q.medianSec, q.anomalyCount]), [[unit, 1, 30, 1]]);
+  assert.deepEqual(result.profile.anomalies.map(q => [q.attemptId, q.medianSec, q.multipleOfMedian, q.reasons]), [
+    [detail.attemptId, 10, 3, ['slow']],
+  ]);
+  assert.equal(result.profile.redo[0].redoCount, 1);
 });
