@@ -45,6 +45,7 @@ export interface MultiKernelHostDeps {
     | { readonly ok: true; readonly data: Record<string, unknown> }
     | { readonly ok: false; readonly status: ContentfulStatusCode; readonly message: string }
   >;
+  readonly authorizeLearningRead?: (actor: ActorContext, runId: string) => Promise<boolean>;
   readonly onAuthorityErasure?: () => void;
   readonly onBeforeAuthorityErasure?: (record: ErasureLedgerRecord) => void;
   readonly onKernelStoreReopened?: () => void;
@@ -57,6 +58,16 @@ export interface MultiKernelHostBundle {
   readonly recoveryCoordinator: ProductRecoveryCoordinator;
   readonly toolExecutor: AuthorityBackedToolExecutor;
   resolveActorOpaqueId(actor: ActorContext): ActorOpaqueId;
+  sealScratchpadsForSubmission(
+    actor: ActorContext,
+    runId: RunId,
+    options?: {
+      readonly nodeIds?: readonly NodeId[];
+      readonly unverifiedNodeIds?: readonly NodeId[];
+      readonly preserveExisting?: boolean;
+      readonly sealSource?: string;
+    }
+  ): Promise<number>;
   backupCompanionStores(backupName: string): void;
   restoreWithAuthority(
     backupName: string,
@@ -69,6 +80,7 @@ const MAX_TOOL_TTL_MS = 3_600_000;
 const MIN_TOOL_TTL_MS = 1_000;
 const MAX_SCALAR_DRAFT_CHARS = 128 * 1024;
 const MAX_INK_DRAFT_CHARS = 512 * 1024;
+const MAX_SCRATCHPAD_BYTES = 512 * 1024;
 const INK_DRAFT_SLOT_SUFFIX = '__ink';
 
 function isValidKernelId(v: unknown): v is string {
@@ -86,6 +98,12 @@ function isBoundedInkDraftJson(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isBoundedScratchpadStrokes(raw: unknown): raw is readonly unknown[] {
+  if (!Array.isArray(raw) || raw.length > 5_000) return false;
+  const serialized = JSON.stringify(raw);
+  return Buffer.byteLength(serialized, 'utf8') <= MAX_SCRATCHPAD_BYTES;
 }
 
 export function authorityStorePathForDatabase(databasePath: string): string {
@@ -245,6 +263,50 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       deps.handle.app.kernel.store.persist(deps.handle.app.kernel.engine, deps.handle.app.kernel.subsystems);
     }
     return res.actorOpaqueId;
+  }
+
+  async function sealScratchpadsForSubmission(
+    actor: ActorContext,
+    runId: RunId,
+    options?: {
+      readonly nodeIds?: readonly NodeId[];
+      readonly unverifiedNodeIds?: readonly NodeId[];
+      readonly preserveExisting?: boolean;
+      readonly sealSource?: string;
+    }
+  ): Promise<number> {
+    const anchor = deps.handle.app.kernel.engine.getRunAnchor(runId);
+    if (!anchor) return 0;
+    const bootRes = await deps.handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, runId);
+    const allRunNodeIds: readonly NodeId[] = bootRes.ok
+      ? bootRes.value.spec.nodes.map((n) => n.nodeId)
+      : (options?.nodeIds ?? []);
+    const allowedSet = new Set<string>(allRunNodeIds);
+    const targets: readonly NodeId[] = options?.nodeIds
+      ? options.nodeIds.filter((nid) => allowedSet.has(nid))
+      : allRunNodeIds;
+    const unverifiedSet = new Set<string>(options?.unverifiedNodeIds ?? []);
+    const serverOriginErasureSeq = authorityStore.getLatestErasureSeq() + 1;
+    const ts = nowMs();
+
+    for (const nodeId of targets) {
+      const scopeKey = `${anchor.namespaceId}|${anchor.learnerOpaqueId}|${runId}|${nodeId}`;
+      annotationStore.sealNodeScratchpad({
+        scopeKey,
+        namespaceId: anchor.namespaceId,
+        learnerOpaqueId: anchor.learnerOpaqueId,
+        runId,
+        nodeId,
+        originErasureSeq: serverOriginErasureSeq,
+        sealSource: options?.sealSource ?? 'submit',
+        forceUnverified: unverifiedSet.has(nodeId),
+        ...(options?.preserveExisting !== undefined
+          ? { preserveExisting: options.preserveExisting }
+          : {}),
+        nowMs: ts,
+      });
+    }
+    return targets.length;
   }
 
   recoveryCoordinator.registerRebuildableProjection(
@@ -480,7 +542,203 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       nowMs: nowMs(),
     });
     const status: ContentfulStatusCode = res.status === 'saved' ? 200 : 409;
+    if (res.status === 'revision_conflict') {
+      const latestRec = annotationStore.getAnnotation(scopeKey);
+      return c.json(
+        {
+          ok: false,
+          value: {
+            ...res,
+            latestDraft: latestRec?.draft ?? null,
+            latestUpdatedAtMs: latestRec?.updatedAtMs ?? 0,
+          },
+        },
+        status
+      );
+    }
     return c.json({ ok: res.status === 'saved', value: res }, status);
+  });
+
+  deps.app.get('/api/v3/scratchpads/:runId', async (c) => {
+    const auth = deps.resolvePortalAndActor(c);
+    if (!auth.ok) {
+      return c.json(
+        { ok: false, error: { code: 'UNAUTHORIZED', message: auth.message, retryable: false } },
+        auth.status
+      );
+    }
+    const runIdRaw = c.req.param('runId');
+    if (!isValidKernelId(runIdRaw)) {
+      return c.json(
+        { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid runId format.', retryable: false } },
+        400
+      );
+    }
+    const runId = runIdRaw as RunId;
+    if (deps.authorizeLearningRead) {
+      const okRead = await deps.authorizeLearningRead(auth.actor, runId);
+      if (!okRead) {
+        return c.json(
+          { ok: false, error: { code: 'UNAUTHORIZED', message: 'Not authorized to inspect run scratchpads.', retryable: false } },
+          403
+        );
+      }
+    }
+    const bootRes = await deps.handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, runId);
+    if (!bootRes.ok) {
+      const status: ContentfulStatusCode = bootRes.error.code === 'UNAUTHORIZED' ? 403 : 404;
+      return c.json(
+        { ok: false, error: { code: bootRes.error.code, message: bootRes.error.message, retryable: false } },
+        status
+      );
+    }
+    const anchor = deps.handle.app.kernel.engine.getRunAnchor(runId);
+    if (!anchor) {
+      return c.json(
+        { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Run anchor not found.', retryable: false } },
+        404
+      );
+    }
+    const actorOpaqueId = resolveActorOpaqueId(auth.actor);
+    const isOwningLearner = actorOpaqueId === anchor.learnerOpaqueId;
+    const nodeIds = bootRes.value.spec.nodes.map((n) => n.nodeId);
+    const items = annotationStore.listRunScratchpads({
+      namespaceId: anchor.namespaceId,
+      learnerOpaqueId: anchor.learnerOpaqueId,
+      runId,
+      nodeIds,
+      includeUnsealedLatest: isOwningLearner,
+    });
+    return c.json({ ok: true, value: { items } });
+  });
+
+  deps.app.post('/api/v3/scratchpads/:runId/seal', async (c) => {
+    const auth = deps.resolvePortalAndActor(c);
+    if (!auth.ok) {
+      return c.json(
+        { ok: false, error: { code: 'UNAUTHORIZED', message: auth.message, retryable: false } },
+        auth.status
+      );
+    }
+    const check = await authorizeOwnRunForDrafts(auth.actor, c.req.param('runId'));
+    if (!check.ok) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: check.status === 403 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED',
+            message: check.message,
+            retryable: false,
+          },
+        },
+        check.status
+      );
+    }
+    const body = await deps.readJsonBounded(c.req.raw);
+    if (!body.ok) {
+      return c.json(
+        { ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } },
+        body.status
+      );
+    }
+    const rawNodeIds = Array.isArray(body.data['nodeIds'])
+      ? (body.data['nodeIds'].filter((id): id is string => isValidKernelId(id)) as NodeId[])
+      : undefined;
+    const rawUnverified = Array.isArray(body.data['unverifiedNodeIds'])
+      ? (body.data['unverifiedNodeIds'].filter((id): id is string => isValidKernelId(id)) as NodeId[])
+      : undefined;
+    const preserveExisting = body.data['preserveExisting'] === true;
+
+    const sealedCount = await sealScratchpadsForSubmission(auth.actor, check.runId, {
+      ...(rawNodeIds ? { nodeIds: rawNodeIds } : {}),
+      ...(rawUnverified ? { unverifiedNodeIds: rawUnverified } : {}),
+      preserveExisting,
+      sealSource: 'client_seal',
+    });
+    return c.json({ ok: true, value: { sealedCount } });
+  });
+
+  deps.app.post('/api/v3/scratchpads/:runId/:nodeId', async (c) => {
+    const auth = deps.resolvePortalAndActor(c);
+    if (!auth.ok) {
+      return c.json(
+        { ok: false, error: { code: 'UNAUTHORIZED', message: auth.message, retryable: false } },
+        auth.status
+      );
+    }
+    const nodeIdRaw = c.req.param('nodeId');
+    if (!isValidKernelId(nodeIdRaw)) {
+      return c.json(
+        { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid nodeId format.', retryable: false } },
+        400
+      );
+    }
+    const check = await authorizeOwnRunForDrafts(auth.actor, c.req.param('runId'));
+    if (!check.ok) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: check.status === 403 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED',
+            message: check.message,
+            retryable: false,
+          },
+        },
+        check.status
+      );
+    }
+    const nodeSpec = check.spec.nodes.find((n) => n.nodeId === nodeIdRaw);
+    if (!nodeSpec) {
+      return c.json(
+        { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Question node not found in run spec.', retryable: false } },
+        404
+      );
+    }
+    const body = await deps.readJsonBounded(c.req.raw);
+    if (!body.ok) {
+      return c.json(
+        { ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } },
+        body.status
+      );
+    }
+    const mutationId = String(body.data['mutationId'] ?? '');
+    const strokesRaw = body.data['strokes'];
+    if (!isValidKernelId(mutationId) || !isBoundedScratchpadStrokes(strokesRaw)) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'VALIDATION_FAILED',
+            message: 'Invalid mutationId or oversized scratchpad strokes payload.',
+            retryable: false,
+          },
+        },
+        400
+      );
+    }
+    const serverOriginErasureSeq = authorityStore.getLatestErasureSeq() + 1;
+    const scopeKey = `${auth.actor.namespaceId}|${check.learnerOpaqueId}|${check.runId}|${nodeSpec.nodeId}`;
+    const res = annotationStore.saveScratchpadVersion({
+      scopeKey,
+      namespaceId: auth.actor.namespaceId,
+      learnerOpaqueId: check.learnerOpaqueId,
+      runId: check.runId,
+      nodeId: nodeSpec.nodeId,
+      originErasureSeq: serverOriginErasureSeq,
+      mutationId,
+      strokes: strokesRaw,
+      nowMs: nowMs(),
+    });
+    if (res.status === 'idempotency_conflict') {
+      return c.json(
+        {
+          ok: false,
+          error: { code: 'IDEMPOTENCY_CONFLICT', message: 'Scratchpad mutationId reused with different strokes.', retryable: false },
+        },
+        409
+      );
+    }
+    return c.json({ ok: true, value: res });
   });
 
   deps.app.get('/api/v3/annotations/:runId/:nodeId', async (c) => {
@@ -532,6 +790,20 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       nowMs: nowMs(),
     });
     const status: ContentfulStatusCode = res.status === 'saved' ? 200 : 409;
+    if (res.status === 'revision_conflict') {
+      const latestRec = annotationStore.getAnnotation(scopeKey);
+      return c.json(
+        {
+          ok: false,
+          value: {
+            ...res,
+            latestDraft: latestRec?.draft ?? null,
+            latestUpdatedAtMs: latestRec?.updatedAtMs ?? 0,
+          },
+        },
+        status
+      );
+    }
     return c.json({ ok: res.status === 'saved', value: res }, status);
   });
 
@@ -1048,6 +1320,7 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     recoveryCoordinator,
     toolExecutor,
     resolveActorOpaqueId,
+    sealScratchpadsForSubmission,
     backupCompanionStores(backupName: string) {
       fs.mkdirSync(path.resolve(deps.backupDir), { recursive: true });
       annotationStore.backupToFile(companionBackupPath(backupName, 'annotation.db'));

@@ -13,6 +13,7 @@ import {
   type PublicRunSpec,
   parseQuestionSlotMeta,
   type RunBootstrapData,
+  type ScratchpadSealView,
 } from '@ownclass/web-sdk';
 import {
   dispatchBehavior,
@@ -32,6 +33,7 @@ import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { formatCnTime } from '@/lib/time';
 import { KernelInkViewer } from './KernelInkViewer.js';
+import { KernelSealedScratchpadCard } from './KernelScratchpadPanel.js';
 import { createReactBlockRegistry } from './react-registries.js';
 
 export interface KernelTeacherGradingWorkspaceProps {
@@ -217,6 +219,7 @@ export function KernelTeacherGradingWorkspace({
   attemptMeta,
 }: KernelTeacherGradingWorkspaceProps) {
   const [view, setView] = useState<ProjectedView | null>(() => (initialView?.runId === runId ? initialView : null));
+  const [scratchpadSeals, setScratchpadSeals] = useState<Readonly<Record<string, ScratchpadSealView | null>>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const inFlightLocksRef = useRef<Set<string>>(new Set());
@@ -229,8 +232,25 @@ export function KernelTeacherGradingWorkspace({
 
     setErrorMsg(null);
     setPendingKeys(new Set());
+    setScratchpadSeals({});
     inFlightLocksRef.current.clear();
     pendingOpIds.current.clear();
+
+    void (async () => {
+      try {
+        const res = await client.getRunScratchpads(runId, ac.signal);
+        if (ac.signal.aborted || activeRunIdRef.current !== runId) return;
+        if (res.ok) {
+          const map: Record<string, ScratchpadSealView | null> = {};
+          for (const item of res.value.items) {
+            map[item.nodeId] = item.seal;
+          }
+          setScratchpadSeals(map);
+        }
+      } catch {
+        // Optional scratchpad evidence read; grading workspace remains available
+      }
+    })();
 
     if (initialView?.runId === runId) {
       setView(initialView);
@@ -547,6 +567,7 @@ export function KernelTeacherGradingWorkspace({
                 }
               }
             }
+            const nodeScratchSeal = scratchpadSeals[nodeSpec.nodeId] ?? null;
 
             return (
               <section
@@ -610,7 +631,7 @@ export function KernelTeacherGradingWorkspace({
                 ) : null}
 
                 <div className="space-y-4">
-                  {nodeSpec.slots.map((slot) => {
+                  {nodeSpec.slots.map((slot, slotIdx) => {
                     const slotItem = slot.itemRef
                       ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
                       : undefined;
@@ -698,6 +719,14 @@ export function KernelTeacherGradingWorkspace({
                                 </pre>
                               );
                             })()}
+
+                            {slotIdx === 0 && nodeScratchSeal ? (
+                              <KernelSealedScratchpadCard
+                                seal={nodeScratchSeal}
+                                testId={`teacher-sealed-scratchpad-${nodeSpec.nodeId}`}
+                                showNoneBadge={true}
+                              />
+                            ) : null}
                           </div>
 
                           <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-4">

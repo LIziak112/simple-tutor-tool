@@ -58,6 +58,43 @@ CREATE TABLE IF NOT EXISTS slot_answer_draft_idempotency (
   last_payload_hash TEXT NOT NULL,
   last_revision INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS question_scratchpad_versions (
+  scope_key TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  namespace_id TEXT NOT NULL,
+  learner_opaque_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  origin_erasure_seq INTEGER NOT NULL,
+  mutation_id TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  strokes_json TEXT NOT NULL,
+  stroke_count INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (scope_key, version)
+);
+CREATE INDEX IF NOT EXISTS idx_scratch_ver_ns_learner
+  ON question_scratchpad_versions(namespace_id, learner_opaque_id, origin_erasure_seq);
+CREATE INDEX IF NOT EXISTS idx_scratch_ver_ns_run
+  ON question_scratchpad_versions(namespace_id, run_id);
+
+CREATE TABLE IF NOT EXISTS question_scratchpad_seals (
+  scope_key TEXT PRIMARY KEY,
+  namespace_id TEXT NOT NULL,
+  learner_opaque_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  origin_erasure_seq INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  bound_version INTEGER,
+  seal_source TEXT NOT NULL,
+  sealed_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scratch_seal_ns_learner
+  ON question_scratchpad_seals(namespace_id, learner_opaque_id, origin_erasure_seq);
+CREATE INDEX IF NOT EXISTS idx_scratch_seal_ns_run
+  ON question_scratchpad_seals(namespace_id, run_id);
 `;
 
 export type SaveAnnotationResult =
@@ -89,6 +126,50 @@ export type SaveSlotDraftResult =
       readonly latestDraft: string;
       readonly latestUpdatedAtMs: number;
     };
+
+export type ScratchpadSealStatus = 'sealed' | 'none' | 'missing' | 'unverified';
+
+export interface ScratchpadSealRecordView {
+  readonly status: ScratchpadSealStatus;
+  readonly boundVersion: number | null;
+  readonly sealedStrokes: readonly unknown[];
+  readonly sealedAtMs: number;
+}
+
+export interface RunScratchpadItemView {
+  readonly nodeId: NodeId;
+  readonly latestVersion?: number;
+  readonly latestStrokes?: readonly unknown[];
+  readonly updatedAtMs?: number;
+  readonly seal: ScratchpadSealRecordView | null;
+}
+
+export type SaveScratchpadVersionResult =
+  | {
+      readonly status: 'saved';
+      readonly version: number;
+      readonly strokeCount: number;
+      readonly replayed: boolean;
+      readonly updatedAtMs: number;
+    }
+  | { readonly status: 'idempotency_conflict' };
+
+function countVisibleStrokes(strokes: readonly unknown[]): number {
+  let count = 0;
+  for (const s of strokes) {
+    if (
+      typeof s === 'object' &&
+      s !== null &&
+      !Array.isArray(s) &&
+      Reflect.get(s, 'deleted') !== true &&
+      Array.isArray(Reflect.get(s, 'points')) &&
+      (Reflect.get(s, 'points') as unknown[]).length > 0
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 export class SqliteAnnotationStore {
   public readonly dbPath: string;
@@ -149,8 +230,8 @@ export class SqliteAnnotationStore {
       }
 
       const existing = db
-        .prepare('SELECT revision FROM node_annotations WHERE scope_key = ?')
-        .get(input.scopeKey) as { revision: number } | undefined;
+        .prepare('SELECT revision, draft_json, updated_at_ms FROM node_annotations WHERE scope_key = ?')
+        .get(input.scopeKey) as { revision: number; draft_json: string; updated_at_ms: number } | undefined;
       const currentRev = existing?.revision ?? 0;
 
       if (input.expectedRevision !== currentRev) {
@@ -193,12 +274,12 @@ export class SqliteAnnotationStore {
     });
   }
 
-  getAnnotation(scopeKey: string): { readonly revision: number; readonly draft: unknown } | undefined {
+  getAnnotation(scopeKey: string): { readonly revision: number; readonly draft: unknown; readonly updatedAtMs: number } | undefined {
     const row = this.db
-      .prepare('SELECT revision, draft_json FROM node_annotations WHERE scope_key = ?')
-      .get(scopeKey) as { revision: number; draft_json: string } | undefined;
+      .prepare('SELECT revision, draft_json, updated_at_ms FROM node_annotations WHERE scope_key = ?')
+      .get(scopeKey) as { revision: number; draft_json: string; updated_at_ms: number } | undefined;
     if (!row) return undefined;
-    return { revision: row.revision, draft: JSON.parse(row.draft_json) };
+    return { revision: row.revision, draft: JSON.parse(row.draft_json), updatedAtMs: row.updated_at_ms };
   }
 
   saveSlotDraft(input: {
@@ -332,6 +413,255 @@ export class SqliteAnnotationStore {
     }));
   }
 
+  saveScratchpadVersion(input: {
+    readonly scopeKey: string;
+    readonly namespaceId: NamespaceId;
+    readonly learnerOpaqueId: ActorOpaqueId;
+    readonly runId: RunId;
+    readonly nodeId: NodeId;
+    readonly originErasureSeq: number;
+    readonly mutationId: string;
+    readonly strokes: readonly unknown[];
+    readonly nowMs: number;
+  }): SaveScratchpadVersionResult {
+    const payloadHash = computeJcsDigest({ strokes: input.strokes });
+    const strokeCount = countVisibleStrokes(input.strokes);
+
+    return this.runImmediate((db) => {
+      const sameMut = db
+        .prepare(
+          `SELECT version, payload_hash, stroke_count, updated_at_ms
+           FROM question_scratchpad_versions
+           WHERE scope_key = ? AND mutation_id = ?
+           LIMIT 1`
+        )
+        .get(input.scopeKey, input.mutationId) as
+        | { version: number; payload_hash: string; stroke_count: number; updated_at_ms: number }
+        | undefined;
+
+      if (sameMut) {
+        if (sameMut.payload_hash === payloadHash) {
+          return {
+            status: 'saved' as const,
+            version: sameMut.version,
+            strokeCount: sameMut.stroke_count,
+            replayed: true,
+            updatedAtMs: sameMut.updated_at_ms,
+          };
+        }
+        return { status: 'idempotency_conflict' as const };
+      }
+
+      const latest = db
+        .prepare(
+          `SELECT version, payload_hash, stroke_count, updated_at_ms
+           FROM question_scratchpad_versions
+           WHERE scope_key = ?
+           ORDER BY version DESC
+           LIMIT 1`
+        )
+        .get(input.scopeKey) as
+        | { version: number; payload_hash: string; stroke_count: number; updated_at_ms: number }
+        | undefined;
+
+      if (latest && latest.payload_hash === payloadHash) {
+        return {
+          status: 'saved' as const,
+          version: latest.version,
+          strokeCount: latest.stroke_count,
+          replayed: true,
+          updatedAtMs: latest.updated_at_ms,
+        };
+      }
+
+      const nextVer = (latest?.version ?? 0) + 1;
+      db.prepare(
+        `INSERT INTO question_scratchpad_versions
+          (scope_key, version, namespace_id, learner_opaque_id, run_id, node_id, origin_erasure_seq, mutation_id, payload_hash, strokes_json, stroke_count, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        input.scopeKey,
+        nextVer,
+        input.namespaceId,
+        input.learnerOpaqueId,
+        input.runId,
+        input.nodeId,
+        input.originErasureSeq,
+        input.mutationId,
+        payloadHash,
+        JSON.stringify(input.strokes),
+        strokeCount,
+        input.nowMs
+      );
+
+      return {
+        status: 'saved' as const,
+        version: nextVer,
+        strokeCount,
+        replayed: false,
+        updatedAtMs: input.nowMs,
+      };
+    });
+  }
+
+  sealNodeScratchpad(input: {
+    readonly scopeKey: string;
+    readonly namespaceId: NamespaceId;
+    readonly learnerOpaqueId: ActorOpaqueId;
+    readonly runId: RunId;
+    readonly nodeId: NodeId;
+    readonly originErasureSeq: number;
+    readonly sealSource: string;
+    readonly forceUnverified?: boolean;
+    readonly preserveExisting?: boolean;
+    readonly nowMs: number;
+  }): { readonly status: 'sealed' | 'none' | 'unverified'; readonly boundVersion: number | null } {
+    return this.runImmediate((db) => {
+      if (input.preserveExisting) {
+        const prev = db
+          .prepare('SELECT status, bound_version FROM question_scratchpad_seals WHERE scope_key = ?')
+          .get(input.scopeKey) as { status: string; bound_version: number | null } | undefined;
+        if (prev) {
+          return {
+            status: (prev.status === 'sealed' || prev.status === 'unverified' ? prev.status : 'none') as
+              | 'sealed'
+              | 'none'
+              | 'unverified',
+            boundVersion: prev.bound_version,
+          };
+        }
+      }
+
+      let status: 'sealed' | 'none' | 'unverified' = 'none';
+      let boundVersion: number | null = null;
+
+      if (input.forceUnverified) {
+        status = 'unverified';
+        boundVersion = null;
+      } else {
+        const latest = db
+          .prepare(
+            `SELECT version, stroke_count
+             FROM question_scratchpad_versions
+             WHERE scope_key = ?
+             ORDER BY version DESC
+             LIMIT 1`
+          )
+          .get(input.scopeKey) as { version: number; stroke_count: number } | undefined;
+
+        if (latest && latest.stroke_count > 0) {
+          status = 'sealed';
+          boundVersion = latest.version;
+        } else {
+          status = 'none';
+          boundVersion = null;
+        }
+      }
+
+      db.prepare(
+        `INSERT INTO question_scratchpad_seals
+          (scope_key, namespace_id, learner_opaque_id, run_id, node_id, origin_erasure_seq, status, bound_version, seal_source, sealed_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(scope_key) DO UPDATE SET
+           status = excluded.status,
+           bound_version = excluded.bound_version,
+           seal_source = excluded.seal_source,
+           sealed_at_ms = excluded.sealed_at_ms`
+      ).run(
+        input.scopeKey,
+        input.namespaceId,
+        input.learnerOpaqueId,
+        input.runId,
+        input.nodeId,
+        input.originErasureSeq,
+        status,
+        boundVersion,
+        input.sealSource,
+        input.nowMs
+      );
+
+      return { status, boundVersion };
+    });
+  }
+
+  listRunScratchpads(input: {
+    readonly namespaceId: NamespaceId;
+    readonly learnerOpaqueId: ActorOpaqueId;
+    readonly runId: RunId;
+    readonly nodeIds: readonly NodeId[];
+    readonly includeUnsealedLatest: boolean;
+  }): readonly RunScratchpadItemView[] {
+    return input.nodeIds.map((nodeId) => {
+      const scopeKey = `${input.namespaceId}|${input.learnerOpaqueId}|${input.runId}|${nodeId}`;
+      const sealRow = this.db
+        .prepare(
+          'SELECT status, bound_version, sealed_at_ms FROM question_scratchpad_seals WHERE scope_key = ?'
+        )
+        .get(scopeKey) as
+        | { status: string; bound_version: number | null; sealed_at_ms: number }
+        | undefined;
+
+      let seal: ScratchpadSealRecordView | null = null;
+      if (sealRow) {
+        if (sealRow.status === 'sealed' && sealRow.bound_version !== null) {
+          const boundRow = this.db
+            .prepare(
+              'SELECT strokes_json FROM question_scratchpad_versions WHERE scope_key = ? AND version = ?'
+            )
+            .get(scopeKey, sealRow.bound_version) as { strokes_json: string } | undefined;
+          if (!boundRow) {
+            seal = {
+              status: 'missing',
+              boundVersion: sealRow.bound_version,
+              sealedStrokes: [],
+              sealedAtMs: sealRow.sealed_at_ms,
+            };
+          } else {
+            seal = {
+              status: 'sealed',
+              boundVersion: sealRow.bound_version,
+              sealedStrokes: JSON.parse(boundRow.strokes_json) as readonly unknown[],
+              sealedAtMs: sealRow.sealed_at_ms,
+            };
+          }
+        } else {
+          seal = {
+            status: sealRow.status === 'unverified' ? 'unverified' : 'none',
+            boundVersion: null,
+            sealedStrokes: [],
+            sealedAtMs: sealRow.sealed_at_ms,
+          };
+        }
+      }
+
+      if (!input.includeUnsealedLatest) {
+        return { nodeId, seal };
+      }
+
+      const latestRow = this.db
+        .prepare(
+          `SELECT version, strokes_json, updated_at_ms
+           FROM question_scratchpad_versions
+           WHERE scope_key = ?
+           ORDER BY version DESC
+           LIMIT 1`
+        )
+        .get(scopeKey) as
+        | { version: number; strokes_json: string; updated_at_ms: number }
+        | undefined;
+
+      return {
+        nodeId,
+        latestVersion: latestRow?.version ?? 0,
+        latestStrokes: latestRow
+          ? (JSON.parse(latestRow.strokes_json) as readonly unknown[])
+          : [],
+        updatedAtMs: latestRow?.updated_at_ms ?? 0,
+        seal,
+      };
+    });
+  }
+
   applyErasure(record: ErasureLedgerRecord): number {
     return this.runImmediate((db) => {
       if (record.scope.scope === 'run') {
@@ -353,7 +683,13 @@ export class SqliteAnnotationStore {
         const draftInfo = db
           .prepare('DELETE FROM slot_answer_drafts WHERE namespace_id = ? AND run_id = ?')
           .run(record.namespaceId, record.scope.runId);
-        return info.changes + draftInfo.changes;
+        const scrVerInfo = db
+          .prepare('DELETE FROM question_scratchpad_versions WHERE namespace_id = ? AND run_id = ?')
+          .run(record.namespaceId, record.scope.runId);
+        const scrSealInfo = db
+          .prepare('DELETE FROM question_scratchpad_seals WHERE namespace_id = ? AND run_id = ?')
+          .run(record.namespaceId, record.scope.runId);
+        return info.changes + draftInfo.changes + scrVerInfo.changes + scrSealInfo.changes;
       } else {
         const scopes = db
           .prepare(
@@ -385,7 +721,17 @@ export class SqliteAnnotationStore {
             'DELETE FROM slot_answer_drafts WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?'
           )
           .run(record.namespaceId, record.scope.learnerOpaqueId, record.scope.erasedThroughSeq);
-        return info.changes + draftInfo.changes;
+        const scrVerInfo = db
+          .prepare(
+            'DELETE FROM question_scratchpad_versions WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?'
+          )
+          .run(record.namespaceId, record.scope.learnerOpaqueId, record.scope.erasedThroughSeq);
+        const scrSealInfo = db
+          .prepare(
+            'DELETE FROM question_scratchpad_seals WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?'
+          )
+          .run(record.namespaceId, record.scope.learnerOpaqueId, record.scope.erasedThroughSeq);
+        return info.changes + draftInfo.changes + scrVerInfo.changes + scrSealInfo.changes;
       }
     });
   }

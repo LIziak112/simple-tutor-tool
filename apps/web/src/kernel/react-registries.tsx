@@ -1,4 +1,4 @@
-import type { RunId } from '@learning-kernel/core';
+import type { NodeId, RunId } from '@learning-kernel/core';
 import {
   type BlockRenderItem,
   BlockRendererRegistry,
@@ -6,12 +6,20 @@ import {
   ToolMountRegistry,
 } from '@ownclass/web-sdk';
 import { slotNumberedContentOf } from '@tutor/md-dsl';
-import { Highlighter, PenLine, Sparkles } from 'lucide-react';
+import { Highlighter, NotebookPen, PenLine, Sparkles } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
-import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
+import {
+  KernelAnnotationPanel,
+  type NodeAnnotationController,
+} from './KernelAnnotationPanel.js';
 import { KernelInkPad, type KernelInkDoc } from './KernelInkPad.js';
+import {
+  type HostScratchpadManager,
+  KernelScratchpadPanel,
+  useRunScratchpadSnapshot,
+} from './KernelScratchpadPanel.js';
 import { extractNestedBlockItems, toSafePublicProps } from './ownclass-registries.js';
 
 export interface KernelToolExtra {
@@ -23,6 +31,8 @@ export interface KernelToolExtra {
   readonly onScalarChange?: (val: unknown) => void;
   readonly onInkChange?: (doc: KernelInkDoc) => void;
   readonly initialInkDoc?: KernelInkDoc | undefined;
+  readonly annotationController?: NodeAnnotationController | undefined;
+  readonly scratchpadManager?: HostScratchpadManager | undefined;
   readonly companionDraft?:
     | { readonly text: string; readonly seq: number }
     | undefined;
@@ -34,6 +44,26 @@ const TOOL_TRIGGER_IDLE =
   'border-[var(--border-control)] bg-card text-foreground hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]';
 const TOOL_TRIGGER_ACTIVE =
   'border-primary bg-[var(--surface-selected)] text-primary shadow-2xs';
+
+function ConnectedScratchpadSurface({
+  nodeId,
+  manager,
+  inputEnabled,
+}: {
+  readonly nodeId: NodeId;
+  readonly manager: HostScratchpadManager;
+  readonly inputEnabled: boolean;
+}) {
+  const snap = useRunScratchpadSnapshot(manager);
+  return (
+    <KernelScratchpadPanel
+      nodeId={nodeId}
+      state={snap.nodes[nodeId]}
+      inputEnabled={inputEnabled}
+      onDocChange={(doc) => manager.editScratchpad(nodeId, doc)}
+    />
+  );
+}
 
 function extractMaterialSlotIds(rawSlots: unknown): readonly { readonly id: string }[] {
   if (!Array.isArray(rawSlots)) return [];
@@ -67,6 +97,7 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
         <section
           className="space-y-2.5 text-[15px] leading-[1.75] text-foreground"
           data-block-kind={ctx.item.kind}
+          data-anchor-id={`material-${ctx.item.itemId}`}
         >
           {title ? (
             <h3 className="text-sm font-semibold text-foreground">{title}</h3>
@@ -164,7 +195,7 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
         ? (props['options'] as string[])
         : undefined;
       return (
-        <div className="space-y-2" data-block-kind={ctx.item.kind}>
+        <div className="space-y-2" data-block-kind={ctx.item.kind} data-anchor-id="stem">
           <RichMarkdown source={stemMd} />
           {options && options.length > 0 ? (
             <ul className="space-y-1 pl-4 text-sm">
@@ -239,6 +270,41 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
   });
 
   reg.register({
+    toolId: 'ext.scratchpad',
+    displayName: '演算纸',
+    iconKey: 'notebook-pen',
+    allowedMounts: ['block-header', 'page-header'],
+    defaultMount: 'block-header',
+    surfaceMount: 'slot-inline',
+    activationMode: 'toggle',
+    keepAlive: true,
+    exclusiveGroup: 'pointer-capture',
+    defaultOrder: 15,
+    isAvailable: (ctx) => Boolean(ctx.nodeId) && !ctx.readOnly,
+    renderTrigger: (ctx) => (
+      <button
+        type="button"
+        onClick={ctx.toggle}
+        aria-pressed={ctx.isActive}
+        className={`${TOOL_TRIGGER_BASE} ${
+          ctx.isActive ? TOOL_TRIGGER_ACTIVE : TOOL_TRIGGER_IDLE
+        }`}
+      >
+        <NotebookPen aria-hidden className="size-3.5" />
+        <span>{ctx.isActive ? '收起演算纸' : '演算纸'}</span>
+      </button>
+    ),
+    renderSurface: (ctx) =>
+      ctx.nodeId && ctx.extra?.scratchpadManager ? (
+        <ConnectedScratchpadSurface
+          nodeId={ctx.nodeId as NodeId}
+          manager={ctx.extra.scratchpadManager}
+          inputEnabled={!ctx.readOnly && ctx.isActive}
+        />
+      ) : null,
+  });
+
+  reg.register({
     toolId: 'ownclass.annotation',
     displayName: '圈画题干',
     iconKey: 'highlighter',
@@ -268,6 +334,7 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
           runId={ctx.extra.runId}
           nodeId={ctx.nodeId}
           client={ctx.extra.client}
+          controller={ctx.extra.annotationController}
           readOnly={ctx.readOnly}
           onClose={ctx.deactivate}
         />

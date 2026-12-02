@@ -1,6 +1,6 @@
 import type { Hono, Context } from 'hono';
 import { z } from 'zod';
-import type { ActorContext } from '@learning-kernel/core';
+import type { ActorContext, RunId } from '@learning-kernel/core';
 import { assignmentCheckRequestSchema, assignmentCreateRequestSchema, assignmentListQuerySchema, assignmentUpdateRequestSchema, attemptStartOptionsRequestSchema } from '@tutor/contract';
 import type { AssignmentService } from './assignment-service.js';
 import { AssignmentError } from './assignment-service.js';
@@ -10,6 +10,7 @@ export function mountAssignmentRoutes(deps: {
   service: AssignmentService;
   resolveActor: (c: Context, portal: 'teacher' | 'student') => ActorContext | null;
   readJsonBounded: (req: Request) => Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: 400 | 413 | 415; message: string }>;
+  onAttemptSubmitted?: (actor: ActorContext, runId: RunId) => void | Promise<void>;
 }): void {
   const { app, service } = deps;
   const actor = (c: Context, portal: 'teacher' | 'student') => {
@@ -46,6 +47,9 @@ export function mountAssignmentRoutes(deps: {
   app.post('/api/student/assignments/:id/submit', async c => {
     const input = await body(c, z.object({ runId: z.string().min(1).max(128) }).strict());
     c.header('Cache-Control', 'private, no-store');
-    return c.json({ ok: true, data: await service.submit(actor(c, 'student'), c.req.param('id'), input.runId) });
+    const resolvedActor = actor(c, 'student');
+    const out = await service.submit(resolvedActor, c.req.param('id'), input.runId);
+    await deps.onAttemptSubmitted?.(resolvedActor, input.runId as RunId);
+    return c.json({ ok: true, data: out });
   });
 }

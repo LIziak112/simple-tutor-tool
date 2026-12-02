@@ -81,6 +81,39 @@ export type SaveSlotDraftOutcome =
       readonly latestUpdatedAtMs?: number;
     };
 
+export type SaveNodeAnnotationOutcome =
+  | { readonly status: 'saved'; readonly newRevision: number; readonly replayed: boolean }
+  | { readonly status: 'idempotency_conflict' }
+  | {
+      readonly status: 'revision_conflict';
+      readonly latestRevision: number;
+      readonly latestDraft?: unknown;
+      readonly latestUpdatedAtMs?: number;
+    };
+
+export interface ScratchpadSealView {
+  readonly status: 'sealed' | 'none' | 'missing' | 'unverified';
+  readonly boundVersion: number | null;
+  readonly sealedStrokes: readonly unknown[];
+  readonly sealedAtMs: number;
+}
+
+export interface RunScratchpadNodeItem {
+  readonly nodeId: NodeId;
+  readonly latestVersion?: number;
+  readonly latestStrokes?: readonly unknown[];
+  readonly updatedAtMs?: number;
+  readonly seal: ScratchpadSealView | null;
+}
+
+export interface SaveScratchpadOutcome {
+  readonly status: 'saved';
+  readonly version: number;
+  readonly strokeCount: number;
+  readonly replayed: boolean;
+  readonly updatedAtMs: number;
+}
+
 export interface KernelClientOptions {
   readonly baseUrl: string;
   readonly headers?: Readonly<Record<string, string>>;
@@ -407,7 +440,7 @@ export class OwnClassKernelClient {
     runId: RunId,
     nodeId: string,
     signal?: AbortSignal
-  ): Promise<Result<{ readonly revision: number; readonly draft: unknown }>> {
+  ): Promise<Result<{ readonly revision: number; readonly draft: unknown; readonly updatedAtMs?: number }>> {
     return this.request(
       'GET',
       `/api/v3/annotations/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}`,
@@ -426,13 +459,7 @@ export class OwnClassKernelClient {
       readonly draft: unknown;
     },
     signal?: AbortSignal
-  ): Promise<
-    Result<
-      | { readonly status: 'saved'; readonly newRevision: number; readonly replayed: boolean }
-      | { readonly status: 'idempotency_conflict' }
-      | { readonly status: 'revision_conflict'; readonly latestRevision: number }
-    >
-  > {
+  ): Promise<Result<SaveNodeAnnotationOutcome>> {
     try {
       const res = await this.fetchImpl(
         `${this.baseUrl}/api/v3/annotations/${encodeURIComponent(input.runId)}/${encodeURIComponent(input.nodeId)}`,
@@ -458,13 +485,16 @@ export class OwnClassKernelClient {
       }
       const parsed = (await res.json()) as {
         ok?: boolean;
-        value?:
-          | { readonly status: 'saved'; readonly newRevision: number; readonly replayed: boolean }
-          | { readonly status: 'idempotency_conflict' }
-          | { readonly status: 'revision_conflict'; readonly latestRevision: number };
+        value?: SaveNodeAnnotationOutcome;
         error?: { code: string; message: string; retryable: boolean };
       };
-      if (parsed && parsed.value && (parsed.value.status === 'saved' || parsed.value.status === 'revision_conflict' || parsed.value.status === 'idempotency_conflict')) {
+      if (
+        parsed &&
+        parsed.value &&
+        (parsed.value.status === 'saved' ||
+          parsed.value.status === 'revision_conflict' ||
+          parsed.value.status === 'idempotency_conflict')
+      ) {
         return { ok: true, value: parsed.value };
       }
       if (parsed?.error) {
@@ -484,6 +514,54 @@ export class OwnClassKernelClient {
         },
       };
     }
+  }
+
+  getRunScratchpads(
+    runId: RunId,
+    signal?: AbortSignal
+  ): Promise<Result<{ readonly items: readonly RunScratchpadNodeItem[] }>> {
+    return this.request('GET', `/api/v3/scratchpads/${encodeURIComponent(runId)}`, undefined, signal);
+  }
+
+  saveNodeScratchpad(
+    input: {
+      readonly runId: RunId;
+      readonly nodeId: string;
+      readonly mutationId: string;
+      readonly strokes: readonly unknown[];
+    },
+    signal?: AbortSignal
+  ): Promise<Result<SaveScratchpadOutcome>> {
+    return this.request(
+      'POST',
+      `/api/v3/scratchpads/${encodeURIComponent(input.runId)}/${encodeURIComponent(input.nodeId)}`,
+      {
+        mutationId: input.mutationId,
+        strokes: input.strokes,
+      },
+      signal
+    );
+  }
+
+  sealRunScratchpads(
+    input: {
+      readonly runId: RunId;
+      readonly nodeIds?: readonly string[];
+      readonly unverifiedNodeIds?: readonly string[];
+      readonly preserveExisting?: boolean;
+    },
+    signal?: AbortSignal
+  ): Promise<Result<{ readonly sealedCount: number }>> {
+    return this.request(
+      'POST',
+      `/api/v3/scratchpads/${encodeURIComponent(input.runId)}/seal`,
+      {
+        ...(input.nodeIds ? { nodeIds: input.nodeIds } : {}),
+        ...(input.unverifiedNodeIds ? { unverifiedNodeIds: input.unverifiedNodeIds } : {}),
+        ...(input.preserveExisting !== undefined ? { preserveExisting: input.preserveExisting } : {}),
+      },
+      signal
+    );
   }
 
   syncCognitive(signal?: AbortSignal): Promise<Result<{ readonly syncedCount: number; readonly cursor: string }>> {

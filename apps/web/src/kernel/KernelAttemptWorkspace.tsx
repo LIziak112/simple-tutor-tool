@@ -1,5 +1,7 @@
 import type {
   ArtifactRef,
+  ItemId,
+  ItemVersion,
   NamespaceId,
   NodeId,
   OperationId,
@@ -16,6 +18,7 @@ import {
   type ToolPlacementConfig,
   type ToolPlacementOverride,
 } from '@ownclass/web-sdk';
+import type { BlockHostSurface } from '@ownclass/workspace-shell';
 import {
   deriveAnswerDraftSaveIndicator,
   type LeaseEpoch,
@@ -24,7 +27,7 @@ import {
   resolveFrozenSlotItemKey,
   shouldProtectBeforeUnload,
 } from '@ownclass/workspace-shell/core';
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import {
   type QuestionPillItem,
@@ -51,12 +54,21 @@ import {
   getSharedOfflineDraftStore,
 } from './indexeddb-offline-adapter.js';
 import {
+  KernelQuestionInkOverlay,
+  NodeAnnotationController,
+} from './KernelAnnotationPanel.js';
+import {
   decodeKernelInkDraftString,
   encodeKernelInkDraftString,
   type KernelInkDoc,
   serializeKernelInkDoc,
 } from './KernelInkPad.js';
 import { KernelInkViewer } from './KernelInkViewer.js';
+import {
+  HostScratchpadManager,
+  KernelSealedScratchpadCard,
+  useRunScratchpadSnapshot,
+} from './KernelScratchpadPanel.js';
 import {
   createReactBlockRegistry,
   createReactToolMountRegistry,
@@ -91,6 +103,56 @@ type ToolPresetMode = 'block-header' | 'page-header' | 'hidden';
 const SHARED_BLOCK_REGISTRY = createReactBlockRegistry();
 const SHARED_TOOL_REGISTRY = createReactToolMountRegistry();
 const SHARED_SLOT_INPUT_REGISTRY = createReactSlotInputRegistry();
+
+function ConnectedQuestionInkOverlay({
+  nodeId,
+  controller,
+  toolController,
+  canWrite,
+  surface,
+}: {
+  readonly nodeId: string;
+  readonly controller: NodeAnnotationController;
+  readonly toolController: ToolActivationController<ReactNode, KernelToolExtra>;
+  readonly canWrite: boolean;
+  readonly surface: BlockHostSurface;
+}) {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => toolController.subscribeScope(nodeId, onStoreChange),
+    [nodeId, toolController]
+  );
+  const getSnapshot = useCallback(
+    () => toolController.isActive(nodeId, 'ownclass.annotation'),
+    [nodeId, toolController]
+  );
+  const isAnnotationToolActive = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return (
+    <KernelQuestionInkOverlay
+      nodeId={nodeId}
+      controller={controller}
+      captureActive={canWrite && isAnnotationToolActive}
+      surface={surface}
+    />
+  );
+}
+
+function ConnectedSealedScratchpadSlot({
+  nodeId,
+  manager,
+}: {
+  readonly nodeId: NodeId;
+  readonly manager: HostScratchpadManager;
+}) {
+  const snap = useRunScratchpadSnapshot(manager);
+  const seal = snap.nodes[nodeId]?.seal;
+  if (!seal || seal.status === 'none') return null;
+  return (
+    <KernelSealedScratchpadCard
+      seal={seal}
+      testId={`sealed-scratchpad-${nodeId}`}
+    />
+  );
+}
 
 const KERNEL_QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = {
   choice: '单选',
@@ -453,6 +515,72 @@ export function KernelAttemptWorkspace({
     [resolvedNamespace, resolvedOfflineStore, resolvedPrincipal, runId]
   );
 
+  // Per-node Question Freehand Ink + Text Note controllers (PR #211)
+  const annotationControllers = useMemo(() => {
+    const map = new Map<string, NodeAnnotationController>();
+    for (const node of spec.nodes) {
+      map.set(
+        node.nodeId,
+        new NodeAnnotationController({
+          namespaceId: resolvedNamespace,
+          principalId: resolvedPrincipal,
+          runId,
+          nodeId: node.nodeId,
+          client,
+          offlineStore: resolvedOfflineStore,
+          ...(isOnline !== undefined ? { isOnline } : {}),
+        })
+      );
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contextIdentity, client, resolvedOfflineStore]);
+
+  useEffect(() => {
+    for (const ctrl of annotationControllers.values()) {
+      void ctrl.hydrate();
+    }
+    return () => {
+      for (const ctrl of annotationControllers.values()) {
+        ctrl.dispose();
+      }
+    };
+  }, [annotationControllers]);
+
+  // Per-run Question Scratchpad & Submission Seal Manager (PR #215)
+  const scratchpadManager = useMemo(
+    () =>
+      new HostScratchpadManager({
+        namespaceId: resolvedNamespace,
+        principalId: resolvedPrincipal,
+        runId,
+        nodeIds: spec.nodes.map((n) => n.nodeId),
+        client,
+        offlineStore: resolvedOfflineStore,
+        ...(isOnline !== undefined ? { isOnline } : {}),
+        ...(draftSyncDebounceMs !== undefined ? { syncDebounceMs: draftSyncDebounceMs } : {}),
+        readOnly,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [contextIdentity, client, readOnly, resolvedOfflineStore]
+  );
+
+  useEffect(() => {
+    void scratchpadManager.hydrate();
+    const onOnline = () => {
+      void scratchpadManager.flushAllDirtyToServer();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnline);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline);
+      }
+      scratchpadManager.dispose();
+    };
+  }, [scratchpadManager]);
+
   useEffect(() => {
     if (prevContextIdentityRef.current === contextIdentity) return;
     prevContextIdentityRef.current = contextIdentity;
@@ -633,6 +761,7 @@ export function KernelAttemptWorkspace({
 
       const existingPlan = frozenQueueRef.current.getPlan(lockKey);
       if (existingPlan.mode === 'replay_existing_frozen') {
+        await scratchpadManager.flushAndSealNodeForSubmission(nodeId);
         const replayRes = await client.executeCommand(capturedRunId, existingPlan.record.command);
         if (activeRunIdRef.current !== capturedRunId) return;
         if (replayRes.ok) {
@@ -694,6 +823,9 @@ export function KernelAttemptWorkspace({
         setErrorMsg('请先填写答案或完成手写作答后再提交。');
         return;
       }
+
+      await scratchpadManager.flushAndSealNodeForSubmission(nodeId);
+      if (activeRunIdRef.current !== capturedRunId) return;
 
       let opId = pendingOpIds.current.get(lockKey);
       if (!opId) {
@@ -843,7 +975,13 @@ export function KernelAttemptWorkspace({
     runId,
     client,
     workspaceReadOnly: readOnly,
-    ...(focusedSpec ? { nodeId: focusedSpec.nodeId } : {}),
+    scratchpadManager,
+    ...(focusedSpec
+      ? {
+          nodeId: focusedSpec.nodeId,
+          annotationController: annotationControllers.get(focusedSpec.nodeId),
+        }
+      : {}),
     ...(focusedInkDoc ? { initialInkDoc: focusedInkDoc } : {}),
     ...(focusedSpec && focusedInkSlotId
       ? {
@@ -1067,6 +1205,7 @@ export function KernelAttemptWorkspace({
             const outcomeBadge = formatOutcomeBadge(nodeView.feedback?.verdictFields?.outcome);
             const typeLabel =
               KERNEL_QUESTION_TYPE_LABELS[meta.questionType] ?? meta.questionType ?? '题目';
+            const annController = annotationControllers.get(nodeSpec.nodeId);
 
             const toolCtx = {
               scopeKey: nodeSpec.nodeId,
@@ -1080,6 +1219,8 @@ export function KernelAttemptWorkspace({
               client,
               workspaceReadOnly: readOnly,
               nodeId: nodeSpec.nodeId,
+              annotationController: annController,
+              scratchpadManager,
               initialInkDoc: getSlotInkDoc(nodeSpec.nodeId, inkSlot.slotId),
               companionDraft: companionDrafts[nodeSpec.nodeId],
               onInkChange: (doc) => handleInkChange(nodeSpec.nodeId, inkSlot.slotId, doc),
@@ -1101,6 +1242,9 @@ export function KernelAttemptWorkspace({
                     },
                   }
                 : primaryItem;
+
+            const hostItemId = (stemItem?.itemId ?? (nodeSpec.nodeId as unknown as ItemId)) as ItemId;
+            const hostItemVersion = (stemItem?.version ?? ('1.0.0' as unknown as ItemVersion)) as ItemVersion;
 
             const cardElement = (
               <div
@@ -1149,18 +1293,171 @@ export function KernelAttemptWorkspace({
                   />
                 </div>
 
-                {stemItem ? (
-                  <BlockHost
-                    itemId={stemItem.itemId}
-                    itemVersion={stemItem.version}
-                    className="relative text-[15px] leading-[1.7] text-foreground"
-                  >
-                    {SHARED_BLOCK_REGISTRY.render({
-                      item: stemItem,
-                      mode: readOnly ? 'readonly' : 'interactive',
-                    })}
-                  </BlockHost>
-                ) : null}
+                <BlockHost
+                  itemId={hostItemId}
+                  itemVersion={hostItemVersion}
+                  className="relative space-y-4 text-[15px] leading-[1.7] text-foreground"
+                  {...(annController
+                    ? {
+                        renderOverlay: (surface: BlockHostSurface) => (
+                          <ConnectedQuestionInkOverlay
+                            nodeId={nodeSpec.nodeId}
+                            controller={annController}
+                            toolController={toolController}
+                            canWrite={canWrite}
+                            surface={surface}
+                          />
+                        ),
+                      }
+                    : {})}
+                >
+                  {stemItem
+                    ? SHARED_BLOCK_REGISTRY.render({
+                        item: stemItem,
+                        mode: readOnly ? 'readonly' : 'interactive',
+                      })
+                    : null}
+
+                  <div className="space-y-4 pt-1">
+                    {inkConflict ? (
+                      <div
+                        role="alert"
+                        data-testid={`ink-draft-conflict-${nodeSpec.nodeId}-${inkSlot.slotId}`}
+                        className="space-y-2.5 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3.5 text-xs leading-relaxed text-foreground"
+                      >
+                        <div className="font-semibold text-[var(--status-warning-fg)]">
+                          检测到其他设备已更新本题手写草稿（云端版本 v{inkConflict.remoteRevision}），双方笔迹均已完整保留：
+                        </div>
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-2.5">
+                            <div className="text-[11px] font-semibold text-muted-foreground">
+                              本机未同步手写草稿
+                            </div>
+                            <div className="break-words text-xs font-medium text-foreground">
+                              {formatInkDraftPreviewSummary(inkConflict.localValue)}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                draftPortRef.current?.resolveConflictKeepLocal(
+                                  nodeSpec.nodeId,
+                                  toInkDraftSlotId(inkSlot.slotId)
+                                )
+                              }
+                              className="mt-1 min-h-8 rounded-md bg-primary px-2.5 py-1 text-[11px] font-semibold text-primary-foreground hover:bg-primary/90"
+                            >
+                              保留本机手写并同步
+                            </button>
+                          </div>
+                          <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-2.5">
+                            <div className="text-[11px] font-semibold text-muted-foreground">
+                              云端其他设备版本（v{inkConflict.remoteRevision}）
+                            </div>
+                            <div className="break-words text-xs font-medium text-foreground">
+                              {formatInkDraftPreviewSummary(inkConflict.remoteValue)}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                draftPortRef.current?.resolveConflictAcceptRemote(
+                                  nodeSpec.nodeId,
+                                  toInkDraftSlotId(inkSlot.slotId)
+                                )
+                              }
+                              className="mt-1 min-h-8 rounded-md border border-[var(--border-control)] bg-card px-2.5 py-1 text-[11px] font-semibold text-foreground hover:bg-[var(--surface-hover)]"
+                            >
+                              采用云端手写版本
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {nodeSpec.slots
+                      .filter((s) => s.acceptKinds.includes('scalar'))
+                      .map((slot) => {
+                        const draftKey = `${nodeSpec.nodeId}:${slot.slotId}`;
+                        const slotEntry = draftSnapshot.entries[draftKey];
+                        const conflict = !readOnly ? slotEntry?.conflict ?? null : null;
+                        const slotItem = slot.itemRef
+                          ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
+                          : primaryItem;
+                        const slotMeta = parseQuestionSlotMeta(slotItem);
+                        return (
+                          <div key={slot.slotId} className="space-y-3" data-anchor-id={`slot-${slot.slotId}`}>
+                            {conflict ? (
+                              <div
+                                role="alert"
+                                data-testid={`draft-conflict-${nodeSpec.nodeId}-${slot.slotId}`}
+                                className="space-y-2.5 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3.5 text-xs leading-relaxed text-foreground"
+                              >
+                                <div className="font-semibold text-[var(--status-warning-fg)]">
+                                  检测到其他设备已更新本题草稿（云端版本 v{conflict.remoteRevision}），双方版本均已完整保留：
+                                </div>
+                                <div className="grid gap-2 sm:grid-cols-2">
+                                  <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-2.5">
+                                    <div className="text-[11px] font-semibold text-muted-foreground">
+                                      本机未同步草稿
+                                    </div>
+                                    <div className="break-words text-xs font-medium text-foreground">
+                                      {formatDraftPreviewText(conflict.localValue)}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        draftPortRef.current?.resolveConflictKeepLocal(
+                                          nodeSpec.nodeId,
+                                          slot.slotId
+                                        )
+                                      }
+                                      className="mt-1 min-h-8 rounded-md bg-primary px-2.5 py-1 text-[11px] font-semibold text-primary-foreground hover:bg-primary/90"
+                                    >
+                                      保留本机草稿并同步
+                                    </button>
+                                  </div>
+                                  <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-2.5">
+                                    <div className="text-[11px] font-semibold text-muted-foreground">
+                                      云端其他设备版本（v{conflict.remoteRevision}）
+                                    </div>
+                                    <div className="break-words text-xs font-medium text-foreground">
+                                      {formatDraftPreviewText(conflict.remoteValue)}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        draftPortRef.current?.resolveConflictAcceptRemote(
+                                          nodeSpec.nodeId,
+                                          slot.slotId
+                                        )
+                                      }
+                                      className="mt-1 min-h-8 rounded-md border border-[var(--border-control)] bg-card px-2.5 py-1 text-[11px] font-semibold text-foreground hover:bg-[var(--surface-hover)]"
+                                    >
+                                      采用云端版本
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            ) : null}
+
+                            {SHARED_SLOT_INPUT_REGISTRY.render({
+                              nodeId: nodeSpec.nodeId,
+                              slot,
+                              item: slotItem,
+                              meta: slotMeta,
+                              value: getSlotScalarValue(nodeSpec.nodeId, slot.slotId),
+                              disabled: !canWrite,
+                              onChange: (nextVal) =>
+                                draftPortRef.current?.editSlot(
+                                  nodeSpec.nodeId,
+                                  slot.slotId,
+                                  nextVal
+                                ),
+                            })}
+                          </div>
+                        );
+                      })}
+                  </div>
+                </BlockHost>
 
                 <ToolSurfaceHost<KernelToolExtra>
                   mount="block-overlay"
@@ -1171,145 +1468,7 @@ export function KernelAttemptWorkspace({
                   extra={toolExtra}
                 />
 
-                <div className="space-y-4 pt-1">
-                  {inkConflict ? (
-                    <div
-                      role="alert"
-                      data-testid={`ink-draft-conflict-${nodeSpec.nodeId}-${inkSlot.slotId}`}
-                      className="space-y-2.5 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3.5 text-xs leading-relaxed text-foreground"
-                    >
-                      <div className="font-semibold text-[var(--status-warning-fg)]">
-                        检测到其他设备已更新本题手写草稿（云端版本 v{inkConflict.remoteRevision}），双方笔迹均已完整保留：
-                      </div>
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-2.5">
-                          <div className="text-[11px] font-semibold text-muted-foreground">
-                            本机未同步手写草稿
-                          </div>
-                          <div className="break-words text-xs font-medium text-foreground">
-                            {formatInkDraftPreviewSummary(inkConflict.localValue)}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              draftPortRef.current?.resolveConflictKeepLocal(
-                                nodeSpec.nodeId,
-                                toInkDraftSlotId(inkSlot.slotId)
-                              )
-                            }
-                            className="mt-1 min-h-8 rounded-md bg-primary px-2.5 py-1 text-[11px] font-semibold text-primary-foreground hover:bg-primary/90"
-                          >
-                            保留本机手写并同步
-                          </button>
-                        </div>
-                        <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-2.5">
-                          <div className="text-[11px] font-semibold text-muted-foreground">
-                            云端其他设备版本（v{inkConflict.remoteRevision}）
-                          </div>
-                          <div className="break-words text-xs font-medium text-foreground">
-                            {formatInkDraftPreviewSummary(inkConflict.remoteValue)}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              draftPortRef.current?.resolveConflictAcceptRemote(
-                                nodeSpec.nodeId,
-                                toInkDraftSlotId(inkSlot.slotId)
-                              )
-                            }
-                            className="mt-1 min-h-8 rounded-md border border-[var(--border-control)] bg-card px-2.5 py-1 text-[11px] font-semibold text-foreground hover:bg-[var(--surface-hover)]"
-                          >
-                            采用云端手写版本
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {nodeSpec.slots
-                    .filter((s) => s.acceptKinds.includes('scalar'))
-                    .map((slot) => {
-                      const draftKey = `${nodeSpec.nodeId}:${slot.slotId}`;
-                      const slotEntry = draftSnapshot.entries[draftKey];
-                      const conflict = !readOnly ? slotEntry?.conflict ?? null : null;
-                      const slotItem = slot.itemRef
-                        ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
-                        : primaryItem;
-                      const slotMeta = parseQuestionSlotMeta(slotItem);
-                      return (
-                        <div key={slot.slotId} className="space-y-3">
-                          {conflict ? (
-                            <div
-                              role="alert"
-                              data-testid={`draft-conflict-${nodeSpec.nodeId}-${slot.slotId}`}
-                              className="space-y-2.5 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3.5 text-xs leading-relaxed text-foreground"
-                            >
-                              <div className="font-semibold text-[var(--status-warning-fg)]">
-                                检测到其他设备已更新本题草稿（云端版本 v{conflict.remoteRevision}），双方版本均已完整保留：
-                              </div>
-                              <div className="grid gap-2 sm:grid-cols-2">
-                                <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-2.5">
-                                  <div className="text-[11px] font-semibold text-muted-foreground">
-                                    本机未同步草稿
-                                  </div>
-                                  <div className="break-words text-xs font-medium text-foreground">
-                                    {formatDraftPreviewText(conflict.localValue)}
-                                  </div>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      draftPortRef.current?.resolveConflictKeepLocal(
-                                        nodeSpec.nodeId,
-                                        slot.slotId
-                                      )
-                                    }
-                                    className="mt-1 min-h-8 rounded-md bg-primary px-2.5 py-1 text-[11px] font-semibold text-primary-foreground hover:bg-primary/90"
-                                  >
-                                    保留本机草稿并同步
-                                  </button>
-                                </div>
-                                <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-2.5">
-                                  <div className="text-[11px] font-semibold text-muted-foreground">
-                                    云端其他设备版本（v{conflict.remoteRevision}）
-                                  </div>
-                                  <div className="break-words text-xs font-medium text-foreground">
-                                    {formatDraftPreviewText(conflict.remoteValue)}
-                                  </div>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      draftPortRef.current?.resolveConflictAcceptRemote(
-                                        nodeSpec.nodeId,
-                                        slot.slotId
-                                      )
-                                    }
-                                    className="mt-1 min-h-8 rounded-md border border-[var(--border-control)] bg-card px-2.5 py-1 text-[11px] font-semibold text-foreground hover:bg-[var(--surface-hover)]"
-                                  >
-                                    采用云端版本
-                                  </button>
-                                </div>
-                              </div>
-                            </div>
-                          ) : null}
-
-                          {SHARED_SLOT_INPUT_REGISTRY.render({
-                            nodeId: nodeSpec.nodeId,
-                            slot,
-                            item: slotItem,
-                            meta: slotMeta,
-                            value: getSlotScalarValue(nodeSpec.nodeId, slot.slotId),
-                            disabled: !canWrite,
-                            onChange: (nextVal) =>
-                              draftPortRef.current?.editSlot(
-                                nodeSpec.nodeId,
-                                slot.slotId,
-                                nextVal
-                              ),
-                          })}
-                        </div>
-                      );
-                    })}
-
+                <div className="space-y-4">
                   <ToolSurfaceHost<KernelToolExtra>
                     mount="slot-inline"
                     registry={SHARED_TOOL_REGISTRY}
@@ -1327,6 +1486,13 @@ export function KernelAttemptWorkspace({
                         client={client}
                       />
                     </div>
+                  ) : null}
+
+                  {readOnly || !canWrite ? (
+                    <ConnectedSealedScratchpadSlot
+                      nodeId={nodeSpec.nodeId}
+                      manager={scratchpadManager}
+                    />
                   ) : null}
                 </div>
 
