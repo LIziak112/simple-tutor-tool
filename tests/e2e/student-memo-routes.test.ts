@@ -529,6 +529,54 @@ describe("student memo routes", { timeout: 30_000 }, () => {
     });
   });
 
+  it("authenticates and validates a share request before looking up its memo", async () => {
+    const path = `/api/student/memos/${randomUUID()}/share`;
+    const request = { method: "PUT", body: "{}", headers: { "content-type": "application/json" } };
+    const unauthenticated = await fixture.server.app.request(path, request);
+    expect(unauthenticated.status).toBe(401);
+    expect(await json(unauthenticated)).toMatchObject({ ok: false, error: "UNAUTHORIZED" });
+
+    const headers = studentHeaders(fixture.firstStudent);
+    const invalid = await fixture.server.app.request(path, { ...request, headers });
+    expect(invalid.status).toBe(400);
+    expect(await json(invalid)).toMatchObject({ ok: false, error: "VALIDATION_ERROR" });
+
+    const missing = await fixture.server.app.request(path, {
+      ...request, headers, body: JSON.stringify({ teacherId: fixture.teacher.id }),
+    });
+    expect(missing.status).toBe(404);
+    expect(await json(missing)).toMatchObject({ ok: false, error: "MEMO_NOT_FOUND" });
+  });
+
+  it("shares a legacy memo by public ID and returns that ID on repeated revocation", async () => {
+    const student = fixture.firstStudent;
+    const namespaceId = studentNamespaceId(fixture, student.id);
+    const db = fixture.server.handle.app.kernel.store.db;
+    const storedId = "legacy-memo-before-public-ids";
+    db.prepare(
+      `INSERT INTO host_memos (memo_id, namespace_id, owner_principal_id, content, tags_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(storedId, namespaceId, student.id, "Legacy share", "[]", "2026-11-27T01:00:00.000Z");
+
+    const headers = { cookie: student.cookie };
+    const listed = await fixture.server.app.request("/api/student/memos", { headers });
+    const [memo] = memoListShellSchema.parse(await json(listed)).data.memos;
+    if (!memo) throw new Error("Expected the legacy memo in the student's list");
+    expect(memo.id).not.toBe(storedId);
+    await shareMemo(fixture, student, memo.id);
+
+    const storedShare = db.prepare(
+      "SELECT teacher_id FROM host_memo_shares WHERE namespace_id = ? AND owner_principal_id = ? AND memo_id = ?",
+    );
+    expect(storedShare.get(namespaceId, student.id, storedId)).toEqual({ teacher_id: fixture.teacher.id });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const revoked = await fixture.server.app.request(`/api/student/memos/${memo.id}/share`, { method: "DELETE", headers });
+      expect(revoked.status).toBe(200);
+      expect(deleteShellSchema.parse(await json(revoked)).data.id).toBe(memo.id);
+    }
+    expect(storedShare.get(namespaceId, student.id, storedId)).toBeUndefined();
+  });
+
   it("shares one owned memo only with its verified teacher and revokes that projection", async () => {
     const created = await createMemo(fixture, fixture.firstStudent, {
       clientId: randomUUID(),

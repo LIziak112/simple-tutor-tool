@@ -1,3 +1,4 @@
+import { mountStudentMemoShareRoutes } from './student-memo-share-routes.js';
 import { mountLectureEventRoutes } from './lecture-event-routes.js';
 import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
 import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
@@ -14,7 +15,7 @@ import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
  */
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import type { ActorContext, Clock, NamespaceId, OperationId, PrincipalId, SpecId, SpecVersion } from '@learning-kernel/core';
 import { STUDENT_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
@@ -66,8 +67,6 @@ import {
   memoListDataSchema,
   memoListQuerySchema,
   memoSchema,
-  memoShareInputSchema,
-  memoShareStateSchema,
   memoTagsSchema,
   studentRecordsQuerySchema,
   lessonRestartRequestSchema,
@@ -149,8 +148,6 @@ const legacyMemoCreateTextSchema = z
     tags: memoTagsSchema.optional(),
   })
   .strict();
-const memoTeacherRowSchema = z.object({ account_id: z.string().min(1) }).strict();
-const memoShareRowSchema = z.object({ teacher_id: z.string().min(1) }).strict();
 
 function formatMemoRow(row: HostMemoRow, metadata: HostMemoMetadata): Memo {
   return memoSchema.parse({
@@ -295,60 +292,6 @@ function paginateOwnedMemos(memos: readonly Memo[], query: MemoListQuery): MemoL
         : null,
   });
 }
-
-function availableMemoTeacherId(
-  db: Database.Database,
-  namespaceId: string,
-): string | null {
-  const teachers = z.array(memoTeacherRowSchema).parse(
-    db
-      .prepare(
-        `SELECT account_id
-         FROM host_accounts
-         WHERE namespace_id = ? AND role = 'teacher'
-         ORDER BY created_at ASC, account_id ASC`,
-      )
-      .all(namespaceId),
-  );
-  return (
-    teachers.find(
-      (teacher) =>
-        getKvPref<string>(
-          db,
-          namespaceId,
-          teacher.account_id,
-          'account_kind',
-          'class',
-        ) !== 'personal',
-    )?.account_id ?? null
-  );
-}
-
-function memoShareState(
-  db: Database.Database,
-  namespaceId: string,
-  principalId: string,
-  memo: OwnedTextMemo,
-) {
-  const availableTeacherId = availableMemoTeacherId(db, namespaceId);
-  const row = memoShareRowSchema.optional().parse(
-    db
-      .prepare(
-        `SELECT teacher_id
-         FROM host_memo_shares
-         WHERE namespace_id = ? AND owner_principal_id = ? AND memo_id = ?`,
-      )
-      .get(namespaceId, principalId, memo.row.memo_id),
-  );
-  return memoShareStateSchema.parse({
-    teacherId:
-      row !== undefined && row.teacher_id === availableTeacherId
-        ? row.teacher_id
-        : null,
-    availableTeacherId,
-  });
-}
-
 
 const courseAttemptRequestSchema = z.object({}).strict();
 const formalAiQueueActionSchema = z.enum([
@@ -600,6 +543,11 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
         hostMeta: { role: 'student' },
       },
     };
+  };
+
+  const studentActor = (c: Context) => {
+    const auth = requireStudent(c);
+    return auth.ok ? auth.actor : null;
   };
 
   // ---- Courses & Lectures ----
@@ -1196,135 +1144,10 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     });
   }
 
-  app.get('/api/student/memos/:id/share', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    const existing = findOwnedTextMemo(
-      db,
-      auth.namespaceId,
-      auth.principalId,
-      c.req.param('id'),
-    );
-    if (existing === null) {
-      return c.json(
-        { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
-        404,
-      );
-    }
-    return c.json({
-      ok: true,
-      data: memoShareState(
-        db,
-        auth.namespaceId,
-        auth.principalId,
-        existing,
-      ),
-    });
-  });
-
-  app.put('/api/student/memos/:id/share', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: body.message },
-        body.status,
-      );
-    }
-    const parsed = memoShareInputSchema.strict().safeParse(body.data);
-    if (!parsed.success) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: parsed.error.message },
-        400,
-      );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    const existing = findOwnedTextMemo(
-      db,
-      auth.namespaceId,
-      auth.principalId,
-      c.req.param('id'),
-    );
-    const availableTeacherId = availableMemoTeacherId(db, auth.namespaceId);
-    if (
-      existing === null ||
-      availableTeacherId === null ||
-      parsed.data.teacherId !== availableTeacherId
-    ) {
-      return c.json(
-        {
-          ok: false,
-          error: 'MEMO_NOT_FOUND',
-          message: '随笔或归属教师不存在。',
-        },
-        404,
-      );
-    }
-    db.prepare(
-      `INSERT INTO host_memo_shares
-       (namespace_id, owner_principal_id, memo_id, teacher_id, shared_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(namespace_id, owner_principal_id, memo_id)
-       DO NOTHING`,
-    ).run(
-      auth.namespaceId,
-      auth.principalId,
-      existing.row.memo_id,
-      availableTeacherId,
-      clock.nowIso(),
-    );
-    return c.json({
-      ok: true,
-      data: memoShareState(
-        db,
-        auth.namespaceId,
-        auth.principalId,
-        existing,
-      ),
-    });
-  });
-
-  app.delete('/api/student/memos/:id/share', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    const existing = findOwnedTextMemo(
-      db,
-      auth.namespaceId,
-      auth.principalId,
-      c.req.param('id'),
-    );
-    if (existing === null) {
-      return c.json(
-        { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
-        404,
-      );
-    }
-    db.prepare(
-      `DELETE FROM host_memo_shares
-       WHERE namespace_id = ? AND owner_principal_id = ? AND memo_id = ?`,
-    ).run(auth.namespaceId, auth.principalId, existing.row.memo_id);
-    return c.json({ ok: true, data: { id: existing.memo.id } });
+  mountStudentMemoShareRoutes({
+    app, getDb, clock, readJsonBounded, studentActor,
+    findOwnedMemoId: (db, actor, publicId) =>
+      findOwnedTextMemo(db, actor.namespaceId, actor.principalId, publicId)?.row.memo_id,
   });
 
   // ---- Devices & Ink Profiles CRUD ----
@@ -2045,10 +1868,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
 
   mountLectureEventRoutes({
     app, getDb, clock, readJsonBounded, courseLearning,
-    studentActor: (c) => {
-      const auth = requireStudent(c);
-      return auth.ok ? auth.actor : null;
-    },
+    studentActor,
   });
 
   return courseLearning;
