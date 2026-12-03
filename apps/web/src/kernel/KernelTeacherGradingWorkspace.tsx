@@ -22,7 +22,7 @@ import {
   parseQuestionSlotMeta,
   type RunBootstrapData,
 } from '@ownclass/web-sdk';
-import { formatQuestionAnswers, type TeacherAttemptDetailData } from '@tutor/contract';
+import { formatQuestionAnswers, studentAnswerFromScalar, type TeacherAttemptDetailData } from '@tutor/contract';
 import { mathifyAiReferenceAnswer } from '@tutor/md-dsl';
 import { ArrowLeft, Check, ChevronDown, ClipboardCheck, Download, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -35,6 +35,7 @@ import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
 import { KernelSealedScratchpad } from './KernelScratchpadPanel.js';
 import { KernelInkViewer } from './KernelInkViewer.js';
 import { createReactBlockRegistry } from './react-registries.js';
+import { readMatchingInput } from './slot-input-renderers.js';
 
 export interface KernelTeacherGradingWorkspaceProps {
   readonly runId: RunId;
@@ -84,7 +85,17 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** Unwraps scalar payloads (including historical migrated JSON strings) without touching .kind/.type */
-function formatSubmittedScalarValue(raw: unknown): string {
+function formatSubmittedScalarValue(
+  raw: unknown,
+  questionType: string,
+  labels?: NonNullable<Parameters<typeof formatQuestionAnswers>[1]>['labels'],
+): string {
+  if (questionType === 'matching') {
+    const answer = studentAnswerFromScalar('matching', raw);
+    if (answer?.kind === 'matching') {
+      return formatQuestionAnswers(answer, labels ? { labels } : undefined) || '（未填写）';
+    }
+  }
   if (typeof raw === 'boolean') return raw ? '正确' : '错误';
   const str = String(raw ?? '').trim();
   if (!str) return '（未填写）';
@@ -510,9 +521,17 @@ export function KernelTeacherGradingWorkspace({
               ? publicItems.get(`${nodeSpec.slots[0].itemRef.itemId}@${nodeSpec.slots[0].itemRef.version}`)
               : undefined;
             const meta = parseQuestionSlotMeta(primaryItem);
+            const matching = readMatchingInput(primaryItem, nodeSpec.materialRefs, publicItems);
+            const matchingLabels = matching ? {
+              slot: (id: string) => {
+                const slot = matching.slots.find((slot) => slot.id === id);
+                return slot ? `第 ${slot.ordinal} 空` : id;
+              },
+              option: (id: string) => matching.pool.options.find((option) => option.id === id)?.text ?? id,
+            } : undefined;
             const currentOutcome = nodeView.feedback?.verdictFields?.outcome;
             const questionMetaRow = attemptMeta?.questions.find(
-              (q) => q.questionId === nodeSpec.nodeId || q.no === idx + 1
+              (q) => q.questionId === nodeSpec.nodeId || (meta.questionType !== 'matching' && q.no === idx + 1)
             );
             const scratchEvidence = attemptMeta?.questions.find((question) => question.questionId === nodeSpec.nodeId)?.scratchEvidence;
             const annotationTargetId = 'grade-annotation-target-' + nodeSpec.nodeId;
@@ -520,6 +539,7 @@ export function KernelTeacherGradingWorkspace({
               questionMetaRow?.answers !== null && questionMetaRow?.answers !== undefined
                 ? formatQuestionAnswers(questionMetaRow.answers, {
                     mathify: mathifyAiReferenceAnswer,
+                    ...(matchingLabels ? { labels: matchingLabels } : {}),
                   })
                 : null;
 
@@ -681,7 +701,7 @@ export function KernelTeacherGradingWorkspace({
                                 return (
                                   <div className="rounded-lg border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground">
                                     <RichMarkdown
-                                      source={formatSubmittedScalarValue(payload.value)}
+                                      source={formatSubmittedScalarValue(payload.value, meta.questionType, matchingLabels)}
                                       className="min-w-0 [&_p]:my-0"
                                     />
                                   </div>

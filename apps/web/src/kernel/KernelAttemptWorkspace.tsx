@@ -55,7 +55,7 @@ import {
   createReactToolMountRegistry,
   type KernelToolExtra,
 } from './react-registries.js';
-import { createReactSlotInputRegistry } from './slot-input-renderers.js';
+import { createReactSlotInputRegistry, readMatchingInput } from './slot-input-renderers.js';
 import { KernelSealedScratchpad, useStudentScratchEvidence } from './KernelScratchpadPanel.js';
 import { ToolMountHost, ToolSurfaceHost } from './ToolMountHost.js';
 
@@ -1107,7 +1107,10 @@ function AttemptWorkspace({
                         const slotItem = slot.itemRef
                           ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
                           : primaryItem;
-                        const slotMeta = parseQuestionSlotMeta(slotItem);
+                        const slotMeta = {
+                          ...parseQuestionSlotMeta(slotItem),
+                          matching: readMatchingInput(slotItem, nodeSpec.materialRefs, publicItems),
+                        };
                         return (
                           <div key={slot.slotId}>
                             {SHARED_SLOT_INPUT_REGISTRY.render({
