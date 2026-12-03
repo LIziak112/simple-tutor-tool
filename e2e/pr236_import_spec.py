@@ -18,6 +18,19 @@ def check_panel(case):
         "## 完整样例", documents["example.md"].strip(),
         "## 出题提示词模板", documents["prompt.md"].strip(),
     ])
+    def native_clipboard_text(text):
+        return re.sub(r"(?<!\r)\n", "\r\n", text) if sys.platform == "win32" else text
+
+    def check_copied_payload(page):
+        payload = page.evaluate("window.specClipboardPayload")
+        assert isinstance(payload, str), "the panel must call navigator.clipboard.writeText"
+        assert material in payload
+        assert topic in payload and "## 输出要求" in payload
+        copied = page.evaluate("navigator.clipboard.readText()")
+        assert native_clipboard_text(material) in copied
+        assert copied == native_clipboard_text(payload), "native clipboard differs outside the platform line endings"
+        return copied
+
     prefix = "/api/public/spec/"
     spec_calls = []
     invalid_prompt = None
@@ -53,6 +66,14 @@ def check_panel(case):
 
                 def open_panel():
                     expect(page.get_by_role("heading", name="导入内容")).to_be_visible()
+                    page.evaluate("""() => {
+                        const clipboard = navigator.clipboard;
+                        const writeText = clipboard.writeText.bind(clipboard);
+                        clipboard.writeText = text => {
+                            window.specClipboardPayload = text;
+                            return writeText(text);
+                        };
+                    }""")
                     page.get_by_role("button", name=re.compile("AI 出题助手")).click()
                     return page.get_by_role("region", name="AI 出题助手")
 
@@ -61,9 +82,7 @@ def check_panel(case):
                 panel.get_by_label("主题 / 考点（可选）").fill(topic)
                 panel.get_by_role("button", name="一键复制给 AI").click()
                 expect(panel.get_by_role("status")).to_contain_text("已复制")
-                copied = page.evaluate("navigator.clipboard.readText()")
-                assert material in copied
-                assert topic in copied and "## 输出要求" in copied
+                copied = check_copied_payload(page)
                 assert sorted(spec_calls) == sorted(documents)
 
                 failures = [
@@ -81,9 +100,11 @@ def check_panel(case):
                 invalid_prompt = None
                 panel.get_by_role("button", name="重试", exact=True).click()
                 expect(panel.get_by_role("alert")).to_have_count(0)
+                panel.get_by_role("button", name="讲义", exact=True).click()
+                panel.get_by_label("主题 / 考点（可选）").fill(topic)
                 panel.get_by_role("button", name="一键复制给 AI").click()
                 expect(panel.get_by_role("status")).to_contain_text("已复制")
-                assert material in page.evaluate("navigator.clipboard.readText()")
+                assert check_copied_payload(page) == copied
 
 
 if __name__ == "__main__":

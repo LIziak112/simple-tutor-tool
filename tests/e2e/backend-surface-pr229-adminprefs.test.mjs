@@ -132,11 +132,15 @@ test('#238 admin receipts match the roster and persisted teacher credentials', a
 });
 
 async function race(actor, route, first, second, errorCode) {
-  const responses = await Promise.all([actor.raw(route, 'PUT', first), actor.raw(route, 'PUT', second)]);
-  const statuses = responses.map(({ status }) => status).sort();
-  assert.deepEqual(statuses, [200, 409]);
-  await expectError(responses.find(({ status }) => status === 409), 409, errorCode);
-  return (await responses.find(({ status }) => status === 200).json()).data;
+  const send = async (body) => {
+    const response = await actor.raw(route, 'PUT', body);
+    return { status: response.status, payload: await response.json() };
+  };
+  const responses = await Promise.all([send(first), send(second)]);
+  const [winner, conflict] = responses.sort((a, b) => a.status - b.status);
+  assert.deepEqual([winner.status, conflict.status], [200, 409]);
+  assert.equal(conflict.payload.error, errorCode);
+  return winner.payload.data;
 }
 
 test('#239 same-tick wins and retries retain per-resource revisions after process restart', async (t) => {
@@ -165,7 +169,9 @@ test('#239 same-tick wins and retries retain per-resource revisions after proces
     await expectError(await actor.raw(ink, 'PUT', { profiles: [won] }), 409, 'INK_PROFILE_STALE');
     assert.deepEqual(await actor.data(ink, 'PUT', { profiles: [won, independent] }), { profiles: [won, independent] });
     const deleted = inkProfileSchema.parse(await actor.data(ink, 'POST', { name: '临时笔', config: {} }));
-    assert.equal((await actor.raw(ink + '/' + deleted.id, 'DELETE')).status, 200);
+    const removal = await actor.raw(ink + '/' + deleted.id, 'DELETE');
+    await removal.arrayBuffer();
+    assert.equal(removal.status, 200);
     await expectError(await actor.raw(ink, 'PUT', { profiles: [won, independent, deleted] }), 409, 'INK_PROFILE_STALE');
     assert.deepEqual(await readInk(), [won, independent]);
     const retried = inkProfileSchema.parse(await actor.data(item, 'PUT', { ...write('重读再写'), revision: won.revision }));
