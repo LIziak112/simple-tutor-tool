@@ -147,6 +147,7 @@ export interface MultiKernelHostDeps {
   readonly app: Hono;
   readonly handle: RestartableOwnClassKernel;
   readonly databasePath: string;
+  readonly authorityPath: string;
   readonly backupDir: string;
   readonly clock: { readonly nowIso: () => string };
   readonly authorizeLearningRead: (actor: ActorContext, runId: RunId) => Promise<boolean>;
@@ -194,13 +195,12 @@ export function authorityStorePathForDatabase(databasePath: string): string {
 export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKernelHostBundle {
   const baseDir = path.dirname(path.resolve(deps.databasePath));
   const stem = path.basename(deps.databasePath, path.extname(deps.databasePath));
-  const authorityPath = authorityStorePathForDatabase(deps.databasePath);
   const inMemory = deps.databasePath === ':memory:';
   const annotationPath = inMemory ? ':memory:' : path.join(baseDir, `${stem}.annotation.db`);
   const cognitivePath = inMemory ? ':memory:' : path.join(baseDir, `${stem}.cognitive.db`);
 
   const nowMs = () => Date.parse(deps.clock.nowIso()) || 1_700_000_000_000;
-  const authorityStore = new SqliteAuthorityStore(authorityPath, nowMs);
+  const authorityStore = new SqliteAuthorityStore(deps.authorityPath, nowMs);
   const annotationStore = new SqliteAnnotationStore(annotationPath);
   const cognitiveStore = new SqliteCognitiveStore(cognitivePath);
   const recoveryCoordinator = new ProductRecoveryCoordinator(authorityStore);

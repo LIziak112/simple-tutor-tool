@@ -821,11 +821,13 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     }
   });
 
+  // Both authority connections share this instance's SQLite memory database.
+  const authorityPath = resolvedDatabasePath === ':memory:'
+    ? `file:ownclass-authority-${crypto.randomUUID()}?mode=memory&cache=shared`
+    : authorityStorePathForDatabase(resolvedDatabasePath);
   const memoDurability = (() => {
     try {
-      return new HostMemoDurabilityStore(
-        authorityStorePathForDatabase(resolvedDatabasePath),
-      );
+      return new HostMemoDurabilityStore(authorityPath);
     } catch (error) {
       handle.close();
       throw error;
@@ -854,6 +856,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         app,
         handle,
         databasePath: resolvedDatabasePath,
+        authorityPath,
         backupDir: options.backupDir,
         clock,
         isSystemAdmin,
