@@ -40,9 +40,9 @@ function readSettings(db: Database.Database, namespaceId: string): AiTeacherSett
   const stored = storedSettingsSchema.safeParse(row === undefined ? {} : row.value);
   const settings = stored.data;
   return {
-    defaultMode: settings?.defaultMode ?? (
-      stored.success && settings?.allowStudentAi !== false ? DEFAULT_AI_TEACHER_MODE : 'post_submit_only'
-    ),
+    defaultMode: !stored.success || stored.data.allowStudentAi === false
+      ? 'post_submit_only'
+      : stored.data.defaultMode ?? DEFAULT_AI_TEACHER_MODE,
     promptsOpen: settings?.promptsOpen ?? null,
     promptsGuided: settings?.promptsGuided ?? null,
     promptsReview: settings?.promptsReview ?? null,

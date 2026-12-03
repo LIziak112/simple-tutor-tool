@@ -338,6 +338,37 @@ describe("v3 真实路由联调（AI 设置）", { timeout: 30_000 }, () => {
       writeLegacy.run(env.namespaceId, JSON.stringify(invalid));
       expect((await read()).defaultMode).toBe("post_submit_only");
     }
+
+    for (const defaultMode of ["open_study", "guided_only", "post_submit_only"]) {
+      writeLegacy.run(env.namespaceId, JSON.stringify({
+        allowStudentAi: false, defaultMode, promptsOpen: "原开放模板",
+      }));
+      expect(await read()).toMatchObject({
+        defaultMode: "post_submit_only", promptsOpen: "原开放模板",
+      });
+    }
+
+    writeLegacy.run(env.namespaceId, JSON.stringify({
+      allowStudentAi: false, defaultMode: "open_study", promptsOpen: "原开放模板",
+    }));
+    const save = async (changes: object) => teacherAiSettingsShellSchema.parse(
+      await (await env.app.request("/api/teacher/ai/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json", cookie: env.teacherCookie },
+        body: JSON.stringify(changes),
+      })).json(),
+    ).data;
+    const promptsOnly = await save({
+      promptsGuided: "新版启发模板", baseUpdatedAt: (await read()).updatedAt,
+    });
+    expect(promptsOnly).toMatchObject({
+      defaultMode: "post_submit_only", promptsOpen: "原开放模板", promptsGuided: "新版启发模板",
+    });
+    const enabled = await save({ defaultMode: "open_study", baseUpdatedAt: promptsOnly.updatedAt });
+    expect(enabled).toMatchObject({
+      defaultMode: "open_study", promptsOpen: "原开放模板", promptsGuided: "新版启发模板",
+    });
+    expect(await read()).toEqual(enabled);
   });
 
   it("教师设置拒绝学生会话，本班学生覆盖返回正式回执", async () => {
