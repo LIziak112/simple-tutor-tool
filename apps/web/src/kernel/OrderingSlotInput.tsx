@@ -10,6 +10,16 @@ export function readOrderingInput(item: PublicItemDto | undefined) {
   return parsed.success && parsed.data.orderingItems?.length ? parsed.data : undefined;
 }
 
+export function fixedOrderingScalar(item: PublicItemDto | undefined): string | undefined {
+  const data = readOrderingInput(item);
+  if (data?.sortableCount !== 0 || !data.orderingItems) return undefined;
+  const fixed = data.orderingItems.flatMap(candidate => candidate.fixedPosition === null
+    ? [] : [{ id: candidate.id, position: candidate.fixedPosition }]);
+  fixed.sort((a, b) => a.position - b.position);
+  if (!fixed.length || fixed.some((candidate, index) => candidate.position !== index + 1)) return undefined;
+  return JSON.stringify({ kind: 'ordering', sequence: fixed.map(candidate => candidate.id) });
+}
+
 const buttonClass = 'min-h-11 rounded-lg border border-[var(--border-control)] px-3 text-sm focus-visible:outline-2 disabled:opacity-50';
 
 export function OrderingSlotInput({ item, value, onChange, disabled }: SlotInputRenderContext) {

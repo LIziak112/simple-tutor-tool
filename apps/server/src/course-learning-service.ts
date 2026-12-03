@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import { orderingReviewLocator } from './ordering-review-policy.js';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { lintDocument } from '@tutor/md-dsl';
@@ -809,7 +808,8 @@ export class CourseLearningService {
       actor,
       operationId,
       spec: { kind: 'registered', specId, specVersion: context.unit.spec_version },
-      hostAnchor: { containerType: 'course', containerId: context.course.course_id, locator: orderingReviewLocator(this.getDb(), actor.namespaceId) },
+      // The course's timed_exam preset does not publish references for unjudged answers.
+      hostAnchor: { containerType: 'course', containerId: context.course.course_id, locator: { orderingSelfReviewEnabled: false } },
     });
     if (!started.ok) throw new Error(started.error.message);
     this.recordOrigin?.(started.value.run);
@@ -1207,7 +1207,7 @@ export class CourseLearningService {
     }
   }
 
-  async authorizeRun(actor: ActorContext, rawRunId: string, commandKind?: string | undefined): Promise<void> {
+  async authorizeRun(actor: ActorContext, rawRunId: string, commandKind?: string, manualGrade = false): Promise<void> {
     const parsed = runIdSchema.safeParse(rawRunId);
     if (!parsed.success) return;
     const attempt = this.attemptByRun(actor.namespaceId, parsed.data);
@@ -1215,10 +1215,12 @@ export class CourseLearningService {
     if (commandKind === 'update_runtime_override') {
       return fail('UNAUTHORIZED', '课程反馈公布由宿主策略管理。', 403);
     }
-    if (attempt.submitted_at !== null && commandKind !== undefined) {
+    const teacher = actor.hostMeta?.['role'] === 'teacher';
+    if (attempt.submitted_at !== null && commandKind !== undefined
+      && !(teacher && commandKind === 'record_verdict' && manualGrade)) {
       return fail('ALREADY_SUBMITTED', '已交卷，不能继续修改。', 409);
     }
-    if (actor.hostMeta?.['role'] === 'teacher') return;
+    if (teacher) return;
     if (attempt.student_id !== actor.principalId) {
       return fail('UNAUTHORIZED', '无权访问该课程作答。', 403);
     }

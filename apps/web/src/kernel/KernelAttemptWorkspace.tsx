@@ -57,7 +57,7 @@ import {
   type KernelToolExtra,
 } from './react-registries.js';
 import { createReactSlotInputRegistry, readMatchingInput } from './slot-input-renderers.js';
-import { readOrderingInput } from './OrderingSlotInput.js';
+import { fixedOrderingScalar, readOrderingInput } from './OrderingSlotInput.js';
 import { formatQuestionAnswers, questionAnswersSchema, releasedKernelReviewSchema } from '@tutor/contract';
 import { KernelSealedScratchpad, useStudentScratchEvidence } from './KernelScratchpadPanel.js';
 import { ToolMountHost, ToolSurfaceHost } from './ToolMountHost.js';
@@ -649,7 +649,10 @@ function AttemptWorkspace({
             doc.strokes.some(stroke => !stroke.deleted && stroke.points.length)) {
             entries.push({ kind: 'ink', slotId: slot.slotId, value: doc });
           } else if (slot.acceptKinds.includes('scalar')) {
-            entries.push({ kind: 'scalar', slotId: slot.slotId, value: scalarDrafts[key] ?? '' });
+            const ref = slot.itemRef;
+            const item = ref ? publicItems.get(`${ref.itemId}@${ref.version}`) : undefined;
+            const value = fixedOrderingScalar(item) ?? scalarDrafts[key] ?? '';
+            entries.push({ kind: 'scalar', slotId: slot.slotId, value });
           }
         }
         if (!entries.length) throw new Error('请先填写答案或完成手写作答后再提交。');

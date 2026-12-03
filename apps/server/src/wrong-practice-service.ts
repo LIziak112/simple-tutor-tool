@@ -7,6 +7,7 @@ import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { attemptStartDataSchema, kernelAssignmentAttemptSchema, replayableWrongPracticeRequestSchema, wrongPracticeScopeSchema, wrongScopeLabelOf } from '@tutor/contract';
 import { AssignmentError, assignmentPreset } from './assignment-service.js';
 import { runIdToUuid } from './contract-dto-builders.js';
+import { readReleasedPracticeGrades } from './learning-review-projection.js';
 import { readStudentLearning, studentWrongQuestions, type AuthorizeLearningRead } from './student-learning-reads.js';
 
 const id = z.string().min(1).max(128).regex(KERNEL_ID_PATTERN);
@@ -158,15 +159,19 @@ export class WrongPracticeService {
 
   private async data(actor: ActorContext, row: AttemptRow) {
     await this.release(actor, row);
-    const projected = await this.deps.handle.app.kernel.engine.getView(actor, row.run_id);
+    const projected = await this.deps.handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, row.run_id);
     if (!projected.ok) return fail(projected.error.code, projected.error.message);
-    const view = projected.value;
+    const { view } = projected.value;
     const summary = view.summary;
+    const grades = row.submitted_at && summary ? await readReleasedPracticeGrades(this.deps.handle, actor, projected.value) : [];
+    const automatic = grades.flatMap(grade => grade.autoCorrect === null ? [] : [grade.autoCorrect]);
+    const scoreAuto = automatic.length ? Math.round(automatic.filter(Boolean).length / automatic.length * 100) : null;
+    const awaitingOrderingMark = grades.some(grade => grade.isOrdering && grade.teacherMark === null && grade.autoCorrect === null);
     const stored = z.object({ scope_json: z.string().nullable() }).optional().parse(this.deps.getDb().prepare('SELECT scope_json FROM host_wrong_practice_operations WHERE namespace_id=? AND run_id=?').get(actor.namespaceId, row.run_id));
     const scope = stored?.scope_json ? wrongPracticeScopeSchema.parse(JSON.parse(stored.scope_json)) : undefined;
     return { ...attemptStartDataSchema.parse({ id: runIdToUuid(row.run_id), sourceType: 'wrong', assignmentId: null, courseId: null, unitId: null, lectureId: null,
-      attemptNo: row.attempt_no, status: !row.submitted_at ? 'draft' : summary && summary.breakdown.pendingEval === 0 ? 'graded' : 'submitted',
-      startedAt: row.started_at, submittedAt: row.submitted_at, scoreAuto: row.submitted_at && summary && summary.denominator > 0 ? Math.round(summary.numerator / summary.denominator * 100) : null,
+      attemptNo: row.attempt_no, status: !row.submitted_at ? 'draft' : summary && summary.breakdown.pendingEval === 0 && !awaitingOrderingMark ? 'graded' : 'submitted',
+      startedAt: row.started_at, submittedAt: row.submitted_at, scoreAuto,
       wrongScopeLabel: scope ? wrongScopeLabelOf(scope) : null }),
       ...kernelAssignmentAttemptSchema.parse({ attemptId: runIdToUuid(row.run_id), runId: row.run_id, attemptNo: row.attempt_no, submittedAt: row.submitted_at,
         feedbackMode: row.feedback_mode, allowPerQuestionFeedback: true, allowedActions: { submit: !row.submitted_at && view.runCompleted, redo: false } }), view };

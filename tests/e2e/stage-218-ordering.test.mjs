@@ -66,6 +66,7 @@ for (const enabled of [true, false]) {
       const paper = await app.admin.data('/api/teacher/attempts/' + attempt.attemptId);
       const row = await read();
       assert.deepEqual(row.answer, expected);
+      if (index === 2) assert.equal(paper.questions.find(question => question.questionId !== nodeId).answer, null);
       assert.equal(row.autoCorrect, null);
       assert.equal(row.finalCorrect, null);
       assert.equal(row.gradingPolicy, enabled ? 'reference_self' : 'manual_only');
@@ -132,7 +133,14 @@ test('stage #218 zero movable positions stay fixed for keyboard and touch', { sk
   assert.equal(boot.publicItems.find(item => item.itemId === itemRef.itemId).publicPayload.sortableCount, 0);
   const origin = new URL((await student.raw('/api/student/assignments')).url).origin;
   const browser = fileURLToPath(new URL('./stage-218-ordering.py', import.meta.url));
-  const input = JSON.stringify({ fixedOnly: true, chromium, origin, nodeId, assignmentId: assignment.id, cookie: student.cookie });
+  const sequence = ['it-2', 'it-4', 'it-5', 'it-1', 'it-3'];
+  const input = JSON.stringify({ fixedOnly: true, chromium, origin, nodeId, sequence, assignmentId: assignment.id, cookie: student.cookie });
   const python = process.platform === 'win32' ? 'py.exe' : 'python3';
   console.log(execFileSync(python, [browser], { input, encoding: 'utf8', timeout: 45000 }).trim());
+  const view = await student.data('/api/kernel/runs/' + runId + '/view');
+  const submission = view.nodes[nodeId].attempts.at(-1).deliveries.at(-1).entries[0];
+  const { attempts } = await app.admin.data('/api/teacher/attempts');
+  const paper = await app.admin.data('/api/teacher/attempts/' + attempts.find(a => a.runId === runId).attemptId);
+  assert.deepEqual(JSON.parse(submission.payload.value), { kind: 'ordering', sequence });
+  assert.deepEqual(paper.questions[0].answer, { kind: 'ordering', sequence });
 });

@@ -59,19 +59,44 @@ export function historicalSelfRevision(grade: unknown): number | undefined {
   return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-export async function readReleasedHistoricalReview(
-  handle: RestartableOwnClassKernel,
-  learner: ActorContext,
-  runId: RunId,
-  boot: { spec: CompiledSpec; view: ProjectedView; publicItems: readonly PublicContentItem[] },
-) {
-  const reviewer: ActorContext = {
+function releasedRunReviewer(learner: ActorContext): ActorContext {
+  return {
     namespaceId: learner.namespaceId,
     principalId: 'host.legacy-review' as ActorContext['principalId'],
     principalKind: 'system',
     auditPurpose: 'released historical feedback',
     hostMeta: { role: 'teacher' },
   };
+}
+
+export async function readReleasedPracticeGrades(
+  handle: RestartableOwnClassKernel,
+  learner: ActorContext,
+  boot: { spec: CompiledSpec; view: ProjectedView; publicItems: readonly PublicContentItem[] },
+) {
+  const runId = boot.view.runId;
+  const { verdictsByRun } = await readAuthorizedReviewEvidence(handle, releasedRunReviewer(learner), runId);
+  const verdicts = verdictsByRun.get(runId) ?? [];
+  return boot.spec.nodes.flatMap(node => {
+    const view = boot.view.nodes?.[node.nodeId];
+    if (node.completionRole !== 'required' || !view?.active) return [];
+    // Formal wrong practice uses a single delivery attempt. Read its automatic lane separately
+    // from any effective manual or self verdict in the learner's feedback.
+    const delivery = view.attempts?.flatMap(attempt => attempt.deliveries).at(-1);
+    const ref = node.slots.find(slot => slot.itemRef)?.itemRef;
+    const isOrdering = ref !== undefined && boot.publicItems.some(item => item.itemId === ref.itemId && item.version === ref.version
+      && item.kind === 'ownclass.question.ordering');
+    return [{ ...reviewOfDelivery(verdicts, delivery), isOrdering }];
+  });
+}
+
+export async function readReleasedHistoricalReview(
+  handle: RestartableOwnClassKernel,
+  learner: ActorContext,
+  runId: RunId,
+  boot: { spec: CompiledSpec; view: ProjectedView; publicItems: readonly PublicContentItem[] },
+) {
+  const reviewer = releasedRunReviewer(learner);
   const { verdictsByRun } = await readAuthorizedReviewEvidence(handle, reviewer, runId);
   const verdicts = verdictsByRun.get(runId) ?? [];
   const anchor = handle.app.kernel.engine.getRunAnchor(runId);

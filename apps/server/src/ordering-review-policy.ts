@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import type { HostAnchor, RunAnchor } from '@learning-kernel/core';
+import type { RunAnchor } from '@learning-kernel/core';
 import { teacherPracticeFeedbackSettingsSchema, type QuestionPublic } from '@tutor/contract';
 import { z } from 'zod';
 import { getKvPref } from './host-kv-prefs.js';
@@ -13,12 +13,16 @@ export function orderingReviewLocator(db: Database.Database, namespaceId: string
   return { orderingSelfReviewEnabled: settings.success && settings.data.studentSelfReviewEnabled };
 }
 
-export function frozenOrderingReview(anchor: Pick<RunAnchor, 'hostAnchor'> | undefined): boolean | undefined {
-  const host: HostAnchor | undefined = anchor?.hostAnchor;
+export function frozenOrderingReview(anchor: RunAnchor | undefined): boolean | undefined {
+  if (!anchor) return undefined;
+  const host = anchor.hostAnchor;
   // Direct client opens cannot supply a protected learning container type.
   if (!host || !['assignment', 'course', 'wrong'].includes(host.containerType)) return undefined;
   const result = hostPolicy.safeParse(host.locator);
-  return result.success ? result.data.orderingSelfReviewEnabled : undefined;
+  if (!result.success) return undefined;
+  // Earlier native course rounds could freeze the preference even in a blind preset.
+  if (host.containerType === 'course' && !anchor.frozenPolicies.feedback.onWrongOrIncomplete.assetKeys.includes('answer')) return false;
+  return result.data.orderingSelfReviewEnabled;
 }
 
 export function effectiveOrderingQuestion(question: QuestionPublic, anchor: RunAnchor | undefined): QuestionPublic {

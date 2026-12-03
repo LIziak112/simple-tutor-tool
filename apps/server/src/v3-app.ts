@@ -426,7 +426,8 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     const frozenSelfReview = cmd.kind === 'record_verdict' && cmd.action === 'assert' && cmd.lane === 'self'
       && (anchor?.specId.startsWith('v2_frozen_') || frozenOrderingReview(anchor) !== undefined)
       && auth.actor.hostMeta?.['role'] === 'student';
-    await authorizeLearningRun(auth.actor, urlRunId, frozenSelfReview ? undefined : cmd.kind);
+    const manualGrade = cmd.kind === 'record_verdict' && cmd.action === 'assert' && cmd.lane === 'manual';
+    await authorizeLearningRun(auth.actor, urlRunId, frozenSelfReview ? undefined : cmd.kind, manualGrade);
     if (frozenSelfReview) {
       const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
       if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
@@ -959,9 +960,9 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     if (submitted) return readReleasedHistoricalReview(handle, actor, runId, boot);
   }
 
-  async function authorizeLearningRun(actor: ActorContext, runId: string, commandKind?: string) {
+  async function authorizeLearningRun(actor: ActorContext, runId: string, commandKind?: string, manualGrade = false) {
     await assignments.authorizeRun(actor, runId, commandKind);
-    await courseLearning.authorizeRun(actor, runId, commandKind);
+    await courseLearning.authorizeRun(actor, runId, commandKind, manualGrade);
     await wrongPractice.authorizeRun(actor, runId, commandKind);
   }
   async function authorizeLearningRead(actor: ActorContext, runId: string): Promise<boolean> {
