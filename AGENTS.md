@@ -34,7 +34,8 @@ The build and repository gates must pass before completing any task.
 npm run build && npm run gate:all
 ```
 
-- `gate:all` runs `gate:lock`, `gate:purity`, `gate:deps` and the full `typecheck`.
+- `gate:all` runs `gate:lock`, `gate:purity`, `gate:deps`, `lint:file-size` and the full `typecheck`.
+- `npm run lint:file-size` counts physical lines in tracked and non-ignored new JS/TS source files. Above 400 lines, consider splitting by responsibility. Above 1000, the gate fails. Existing oversized files in `scripts/file-size-baseline.json` may only shrink. Lower their cap as they shrink and remove the entry at 1000 lines or fewer. Tests, fixtures and generated files are exempt.
 - After committing, run `npm run gate:repowise -- <base> HEAD`. Choose the commit before the changes under review as `<base>` (for a single commit, use `HEAD~1`). Check the printed range and file list against `git diff --name-status <base>...HEAD`. Pending edits are outside the commit diff. The standalone doc-drift check reads the whole working tree.
 - For changes to `packages/grading` or its coverage setup, run `npm run repowise:coverage:grading` on the resulting commit to record measured coverage for that revision.
 
