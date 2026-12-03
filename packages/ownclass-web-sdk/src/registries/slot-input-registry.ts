@@ -41,6 +41,15 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function stringEntries(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const entries: string[] = [];
+  for (const entry of value) {
+    if (typeof entry === 'string') entries.push(entry);
+  }
+  return entries;
+}
+
 /** Safely extracts typed question metadata from a PublicContentItem without blind `as` casts. */
 export function parseQuestionSlotMeta(item?: PublicItemDto): ParsedQuestionMeta {
   const payload = item && isPlainRecord(item.publicPayload) ? item.publicPayload : null;
@@ -51,19 +60,8 @@ export function parseQuestionSlotMeta(item?: PublicItemDto): ParsedQuestionMeta 
         ? item.kind.slice('ownclass.question.'.length)
         : 'scalar';
 
-  const options: string[] = [];
-  if (Array.isArray(payload?.['options'])) {
-    for (const opt of payload['options']) {
-      if (typeof opt === 'string') options.push(opt);
-    }
-  }
-
-  const knowledge: string[] = [];
-  if (Array.isArray(payload?.['knowledge'])) {
-    for (const k of payload['knowledge']) {
-      if (typeof k === 'string' && k.trim().length > 0) knowledge.push(k);
-    }
-  }
+  const options = stringEntries(payload?.['options']);
+  const knowledge = stringEntries(payload?.['knowledge']).filter(entry => entry.trim().length > 0);
 
   const difficulty =
     typeof payload?.['difficulty'] === 'number' && Number.isFinite(payload['difficulty'])
