@@ -167,9 +167,10 @@ def check_combined_run(browser, case):
     student.close()
 
 
-case = json.load(sys.stdin)
-assert urlsplit(case["origin"]).hostname == "127.0.0.1"
-with sync_playwright() as playwright:
-    browser = playwright.chromium.launch(headless=True, executable_path=case["chromium"])
-    check_combined_run(browser, case)
-    browser.close()
+if __name__ == "__main__":
+    case = json.load(sys.stdin)
+    assert urlsplit(case["origin"]).hostname == "127.0.0.1"
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, executable_path=case["chromium"])
+        check_combined_run(browser, case)
+        browser.close()

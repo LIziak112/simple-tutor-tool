@@ -6,7 +6,7 @@ import {
   type AnnotationDoc,
   type HistoricalAnnotation,
 } from '@tutor/contract';
-import { type PointerEvent, useEffect, useRef, useState } from 'react';
+import { type PointerEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { z } from 'zod';
 
@@ -57,10 +57,34 @@ const responseSchema = z.object({
 
 const MARK_KIND_LABELS = { highlight: '荧光标记', callout: '重点批注', underline: '下划线' } as const;
 
-type ReadableDraft =
-  | { kind: 'native'; revision: number; anchor: string; marks: AnnotationMark[]; strokes: NativeStroke[] }
+const nativeDraftSchema = z.strictObject({
+  kind: z.literal('native'),
+  revision: responseSchema.shape.revision,
+  anchor: inkDraftSchema.shape.anchorTargetId,
+  marks: z.array(markSchema),
+  strokes: inkDraftSchema.shape.strokes,
+});
+const pendingInkSchema = z.strictObject({
+  draft: nativeDraftSchema,
+  mutationId: z.uuid(),
+});
+const storedInkSchema = z.strictObject({
+  confirmed: nativeDraftSchema,
+  pending: pendingInkSchema.optional(),
+});
+type NativeDraft = z.infer<typeof nativeDraftSchema>;
+type PendingInk = z.infer<typeof pendingInkSchema>;
+type ReadableDraft = NativeDraft
   | { kind: 'historical'; revision: number; source: HistoricalAnnotation; document: AnnotationDoc };
 type AnnotationState = ReadableDraft | { kind: 'loading' | 'unavailable'; message: string };
+type AnnotationChange = { draft: ReadableDraft; payload: unknown; mutationId: string; note: boolean };
+
+function inkChange({ draft, mutationId }: PendingInk): AnnotationChange {
+  return {
+    draft, mutationId, note: false,
+    payload: { anchorTargetId: draft.anchor, logicalWidth: 1000, strokes: draft.strokes },
+  };
+}
 
 function readDraft(raw: unknown, nodeId: string): AnnotationState {
   const parsed = responseSchema.safeParse(raw);
@@ -283,7 +307,7 @@ function replayStroke(stroke: NativeStroke, destination?: InkPlacement): Evidenc
 }
 
 export function KernelAnnotationPanel({
-  runId, nodeId, client, readOnly, onClose, active = true, targetId,
+  runId, nodeId, client, readOnly, onClose, active = true, targetId, draftScope,
 }: {
   readonly runId: RunId;
   readonly nodeId: string;
@@ -292,42 +316,54 @@ export function KernelAnnotationPanel({
   readonly onClose: () => void;
   readonly active?: boolean;
   readonly targetId?: string | undefined;
+  readonly draftScope?: string | undefined;
 }) {
   const [state, setState] = useState<AnnotationState>({ kind: 'loading', message: '正在读取题干圈画…' });
   const [noteText, setNoteText] = useState('');
   const [status, setStatus] = useState('');
   const [baseStatus, setBaseStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [retry, setRetry] = useState(() => 0);
-  const [pending, setPending] = useState<{ draft: ReadableDraft; payload: unknown; mutationId: string; note: boolean } | null>(null);
+  const localKey = draftScope && !readOnly
+    ? 'ownclass:question-ink:v1:' + JSON.stringify([draftScope, runId, nodeId])
+    : undefined;
+  const [pending, setPendingState] = useState<AnnotationChange | null>(null);
+  const [localSaved, setLocalSaved] = useState<boolean>();
   const [saving, setSaving] = useState(false);
   const request = useRef<AbortController | null>(null);
   const locked = useRef(false);
+  const pendingRef = useRef<AnnotationChange | null>(null);
+  const localCopy = useRef<{ key: string; raw: string | null } | null>(null);
 
-  useEffect(() => {
-    const ac = new AbortController();
-    request.current = ac;
-    setState({ kind: 'loading', message: '正在读取题干圈画…' });
-    setPending(null);
-    setSaving(false);
-    setStatus('');
-    setBaseStatus('loading');
-    locked.current = false;
-    void client.getNodeAnnotation(runId, nodeId, ac.signal).then((result) => {
-      if (!ac.signal.aborted) {
-        setState(result.ok ? readDraft(result.value, nodeId) : { kind: 'unavailable', message: '题干圈画暂时无法读取。' });
-      }
-    }).catch(() => {
-      if (!ac.signal.aborted) setState({ kind: 'unavailable', message: '题干圈画暂时无法读取。' });
-    });
-    return () => ac.abort();
-  }, [client, nodeId, runId, retry]);
+  const setPending = useCallback((change: AnnotationChange | null) => {
+    pendingRef.current = change;
+    setPendingState(change);
+  }, []);
 
-  async function save(change: NonNullable<typeof pending>) {
+  const remember = useCallback((confirmed: NativeDraft, unconfirmed?: PendingInk) => {
+    const copy = localCopy.current;
+    if (!copy || copy.key !== localKey) return false;
+    try {
+      // Leave newer edits from another tab alone, including after a slow cloud receipt.
+      if (window.localStorage.getItem(copy.key) !== copy.raw) return false;
+      const raw = JSON.stringify({ confirmed, pending: unconfirmed });
+      if (raw !== copy.raw) window.localStorage.setItem(copy.key, raw);
+      copy.raw = raw;
+      return true;
+    } catch {
+      return false;
+    }
+  }, [localKey]);
+
+  const save = useCallback(async (change: AnnotationChange, confirmed?: NativeDraft) => {
     if (readOnly || locked.current) return;
     const ac = request.current;
     if (!ac || ac.signal.aborted) return;
     locked.current = true;
     setPending(change);
+    const localInk = Boolean(localKey && confirmed && change.draft.kind === 'native' && !change.note);
+    if (localKey && confirmed && change.draft.kind === 'native' && !change.note) {
+      setLocalSaved(remember(confirmed, { draft: change.draft, mutationId: change.mutationId }));
+    }
     setSaving(true);
     setStatus('正在保存…');
     try {
@@ -337,12 +373,15 @@ export function KernelAnnotationPanel({
       }, ac.signal);
       if (ac.signal.aborted) return;
       if (result.ok && result.value.status === 'saved') {
-        setState({ ...change.draft, revision: result.value.newRevision });
+        const saved = { ...change.draft, revision: result.value.newRevision };
+        setState(saved);
+        if (saved.kind === 'native') remember(saved);
         setPending(null);
+        setLocalSaved(undefined);
         if (change.note) setNoteText('');
         setStatus(change.note ? '题干批注已保存' : '题干圈画已保存');
       } else if (result.ok && result.value.status === 'revision_conflict') {
-        setStatus('圈画已在其他窗口更新。重新读取后可继续。');
+        setStatus(localInk ? '云端圈画已在其他窗口更新，本机待同步笔迹仍保留。' : '圈画已在其他窗口更新。重新读取后可继续。');
       } else {
         setStatus('题干圈画保存失败。');
       }
@@ -354,7 +393,76 @@ export function KernelAnnotationPanel({
         setSaving(false);
       }
     }
-  }
+  }, [client, localKey, nodeId, readOnly, remember, runId, setPending]);
+
+  useEffect(() => {
+    const ac = new AbortController();
+    request.current = ac;
+    const unavailable = { kind: 'unavailable', message: '题干圈画暂时无法读取。' } as const;
+    const oldPending = localKey && localCopy.current?.key === localKey ? pendingRef.current : null;
+    localCopy.current = null;
+    let cached: z.infer<typeof storedInkSchema> | undefined;
+    if (localKey) {
+      try {
+        const raw = window.localStorage.getItem(localKey);
+        if (raw !== null) cached = storedInkSchema.parse(JSON.parse(raw));
+        localCopy.current = { key: localKey, raw };
+      } catch {
+        // A corrupt or inaccessible local record must not be overwritten.
+      }
+    }
+    const restored = oldPending?.draft.kind === 'native' && !oldPending.note
+      ? oldPending
+      : cached?.pending ? inkChange(cached.pending) : null;
+    setState({ kind: 'loading', message: '正在读取题干圈画…' });
+    setPending(null);
+    setLocalSaved(undefined);
+    setSaving(false);
+    setStatus('');
+    setBaseStatus('loading');
+    locked.current = false;
+
+    function showLocal() {
+      if (ac.signal.aborted) return;
+      if (!cached) {
+        setState(unavailable);
+        return;
+      }
+      setState(cached.confirmed);
+      setPending(restored);
+      if (restored) {
+        setLocalSaved(restored.mutationId === cached.pending?.mutationId);
+        setStatus('题干圈画保存失败。');
+      }
+    }
+
+    void client.getNodeAnnotation(runId, nodeId, ac.signal).then((result) => {
+      if (ac.signal.aborted) return;
+      if (!result.ok) {
+        if (result.error.retryable) showLocal();
+        else setState(unavailable);
+        return;
+      }
+      const remote = readDraft(result.value, nodeId);
+      setState(remote);
+      if (remote.kind !== 'native') return;
+      if (restored) {
+        // The queued write retains its original revision, snapshot and mutation ID.
+        // An older GET is only the confirmed view; it cannot replace the queued ink.
+        void save(restored, remote);
+      } else {
+        remember(remote);
+      }
+    }).catch(showLocal);
+    const onOnline = () => {
+      const change = pendingRef.current;
+      if (localKey && !locked.current && change?.draft.kind === 'native' && !change.note) {
+        setRetry(value => value + 1);
+      }
+    };
+    window.addEventListener('online', onOnline, { signal: ac.signal });
+    return () => ac.abort();
+  }, [client, localKey, nodeId, remember, retry, runId, save, setPending]);
 
   const shown = pending?.draft ?? state;
   const editable = active && !readOnly && !pending;
@@ -372,9 +480,12 @@ export function KernelAnnotationPanel({
       points: stroke.points.map(({ x, y, p, t }) => ({ x, y, pressure: p, timestampMs: t })),
       ...(placement ? { placement } : {}),
     };
-    const strokes = [...state.strokes, next];
-    void save({ draft: { ...state, strokes }, note: false, mutationId: crypto.randomUUID(),
-      payload: { anchorTargetId: state.anchor, logicalWidth: 1000, strokes } });
+    void saveInk([...state.strokes, next]);
+  }
+
+  function saveInk(strokes: NativeStroke[]) {
+    if (state.kind !== 'native' || !editable) return;
+    void save(inkChange({ draft: { ...state, strokes }, mutationId: crypto.randomUUID() }), state);
   }
 
   function addHistoricalStroke(stroke: EvidenceStroke) {
@@ -478,10 +589,18 @@ export function KernelAnnotationPanel({
               </button>
             </form>
           ) : null}
+          {localKey && shown.kind === 'native' && shown.strokes.some(stroke => !stroke.deleted) ? (
+            <button type="button" disabled={!editable} onClick={() => saveInk([])}>
+              清除题干笔迹
+            </button>
+          ) : null}
           {status ? <p role="status">{status}</p> : null}
+          {localSaved !== undefined && pending ? (
+            <p role="status">{localSaved ? '本机已存 · 待云端确认' : '本机未能保存 · 待云端确认'}</p>
+          ) : null}
           {pending && !saving && !readOnly ? (
             <div className="flex gap-3">
-              <button type="button" onClick={() => void save(pending)}>重试保存圈画</button>
+              <button type="button" onClick={() => void save(pending, state.kind === 'native' ? state : undefined)}>重试保存圈画</button>
               <button type="button" onClick={() => setRetry((value) => value + 1)}>重新读取圈画</button>
             </div>
           ) : null}

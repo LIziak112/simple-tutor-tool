@@ -1001,6 +1001,7 @@ function AttemptWorkspace({
               runId,
               client,
               annotationTargetId,
+              annotationDraftScope: localScope,
               scratchScope: localScope,
               scratchBusy: pendingKeys.has('submit:' + nodeSpec.nodeId),
               onScratchSettling: (write) => {

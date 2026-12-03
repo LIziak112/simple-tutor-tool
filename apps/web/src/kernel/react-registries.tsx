@@ -30,6 +30,7 @@ export interface KernelToolExtra {
   readonly workspaceReadOnly?: boolean | undefined;
   readonly nodeId?: string;
   readonly annotationTargetId?: string | undefined;
+  readonly annotationDraftScope?: string | undefined;
   readonly scratchScope?: string | undefined;
   readonly scratchBusy?: boolean | undefined;
   readonly onScratchSettling?: ((pending: Promise<void>) => void) | undefined;
@@ -293,6 +294,7 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
           readOnly={ctx.readOnly}
           active={ctx.isActive}
           targetId={ctx.extra.annotationTargetId}
+          draftScope={ctx.extra.annotationDraftScope}
           onClose={ctx.deactivate}
         />
       ) : null,

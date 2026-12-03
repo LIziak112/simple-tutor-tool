@@ -27,3 +27,13 @@ flock /workspace/shared/ownclass-v3-parity-yUdrJyZq/parallel-229/heavy.lock \
   env W3_MEMO_BROWSER=1 W3_CHROMIUM=/tmp/legacy-seven-d17hp4wv/chromium-pkg/chromium \
   node --test --test-concurrency=1 --test-name-pattern='stage #211/#215 cross-flow' tests/e2e/wave3-migration.test.mjs
 ```
+
+## #211 待同步笔迹修复
+
+独立 Judge 对 `f3b23a0385f9603a902fede2b3f79b0f8b3757a2` 的 [原复现](/workspace/library-files/ownclass-211215-judge.V4d2xL1X/pending.log) 在候选原构建上重现。离线第二笔在刷新后消失，A 区像素为 0。修复在普通学生工作台沿用命名空间、主体、认证/恢复代次与卷的本机作用域，另按题键隔离。已确认稿和原修订号、原操作号对应的待同步笔迹分别缓存。重读服务端时继续显示待同步稿，现有标注接口和 CAS 确认后清理待同步标记。教师及历史只读入口不消费本机稿。
+
+基于同一合成卷的原夹具现读回题干 344、A 343 像素和两笔，交付命令为零。新增定向用例覆盖标注接口离线时刷新、恢复网络后直接刷新、旧修订读回、空白清除、跨题与跨账号隔离。保持本机待同步快照，再次联网使用同一操作号确认。重启后的独立服务器读回两题修订 3 和 2（分别为空稿和两笔），交付数为零。
+
+联合夹具用新服务实例读回持久结果。Judge 复验保持教师纵排题干／A／B 为 330／367／0，师生历史回看均零写请求，保有一份封存演算。根构建、Web 构建、32 锁和受影响模块定向类型检查通过；完整 `gate:all` 的 Web 全量 `tsc` 仍被系统终止（137）。执行器未挂载 cgroup 文件系统，重型步骤使用同一共享锁，未改变原门禁。
+
+本轮证据在 `.audit/stage-211-215-port/pending-211/`。含 `red.log`、`judge-green.log`、`offline-focused-final.log`、`cross-restart.log`、`judge-cross-final.log`、`gate.log` 和 `memory.log`。在 Web 构建后，使用上述共享锁和 Chromium 环境运行 `node --test --test-concurrency=1 --test-name-pattern='stage #211 offline question ink|stage #211/#215 cross-flow' tests/e2e/wave3-migration.test.mjs`。

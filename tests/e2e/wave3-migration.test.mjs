@@ -1094,9 +1094,7 @@ test('native #212 browser retries a durable formal submission after storage and 
   assert.equal((await f.view(runId)).nodes[node.nodeId].attempts.flatMap(attempt => attempt.deliveries).length, 1);
 });
 
-test('stage #211/#215 cross-flow preserves grouped material, formal drafts and teacher option alignment', {
-  skip: !browserEnabled,
-}, async t => {
+async function stageQuestionInkFixture(t) {
   const f = await fixture(t, source => {
     const db = new Database(path.join(source, 'tutor.db'));
     db.prepare('UPDATE materials SET source_md = ? WHERE id = ?')
@@ -1115,6 +1113,13 @@ test('stage #211/#215 cross-flow preserves grouped material, formal drafts and t
   });
   const boot = await f.boot(runId);
   const nodes = questions.map(({ id }) => findQuestion(boot, id));
+  return { f, assignmentId, runId, nodes };
+}
+
+test('stage #211/#215 cross-flow preserves grouped material, formal drafts and teacher option alignment', {
+  skip: !browserEnabled,
+}, async t => {
+  const { f, assignmentId, runId, nodes } = await stageQuestionInkFixture(t);
   assert.equal(nodes[0].materialRefs.length, 1);
   assert.deepEqual(nodes[0].materialRefs, nodes[1].materialRefs);
   const browser = spawnSync('python3', ['tests/e2e/stage-211-215-cross-browser.py'], {
@@ -1127,7 +1132,45 @@ test('stage #211/#215 cross-flow preserves grouped material, formal drafts and t
   });
   if (browser.stdout) process.stdout.write(browser.stdout);
   assert.equal(browser.status, 0, browser.error?.message ?? browser.stderr);
+  // Chromium may leave connections on the temporary HTTP server. Read durable
+  // evidence through a fresh server (same database, new listener and sessions).
+  await f.restart();
+  const detail = await f.detail({ attemptId: runId });
+  assert.ok(detail.questions.every(question => question.inkState === 'none' && question.ink == null));
+  assert.equal(detail.questions.filter(question => question.scratchEvidence?.state === 'frozen').length, 1);
   const view = await f.view(runId);
   assert.deepEqual(nodes.map(({ nodeId }) => view.nodes[nodeId].attempts.flatMap(attempt => attempt.deliveries).length),
     [1, 1, 1, 1]);
+});
+
+test('stage #211 offline question ink survives both refresh timings, stays scoped and does not submit', {
+  skip: !browserEnabled,
+}, async t => {
+  const { f, assignmentId, runId, nodes } = await stageQuestionInkFixture(t);
+  const other = await f.http('other', '/api/student/assignments/' + assignmentId + '/attempt', {
+    redo: true, workflowVersion: 1, feedbackMode: 'per_question',
+  });
+  const otherBoot = await f.http('other', '/api/kernel/runs/' + other.runId + '/bootstrap');
+  const otherNodeId = findQuestion(otherBoot, 'q1').nodeId;
+  const browser = spawnSync('python3', ['tests/e2e/stage-211-question-ink-offline.py'], {
+    encoding: 'utf8', timeout: 75_000,
+    input: JSON.stringify({
+      origin: f.origin(), chromium: process.env.W3_CHROMIUM ?? '/usr/bin/chromium',
+      token: 'wave3-synthetic-student', password, assignmentId, runId, otherRunId: other.runId, otherNodeId,
+      nodes: nodes.map(node => node.nodeId),
+    }),
+  });
+  if (browser.stdout) process.stdout.write(browser.stdout);
+  assert.equal(browser.status, 0, browser.error?.message ?? browser.stderr);
+  await f.restart();
+  const [first, second] = await Promise.all(nodes.slice(0, 2).map(({ nodeId }) =>
+    f.student(`/api/v3/annotations/${runId}/${nodeId}`)));
+  assert.equal(first.revision, 3);
+  assert.deepEqual(first.draft.strokes, []);
+  assert.equal(second.revision, 2);
+  assert.equal(second.draft.strokes.length, 2);
+  const otherAnnotation = await f.http('other', `/api/v3/annotations/${other.runId}/${otherNodeId}`);
+  assert.deepEqual(otherAnnotation, { revision: 0, draft: null });
+  const view = await f.view(runId);
+  assert.ok(nodes.every(({ nodeId }) => view.nodes[nodeId].attempts.every(attempt => attempt.deliveries.length === 0)));
 });
