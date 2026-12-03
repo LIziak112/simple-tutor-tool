@@ -38,8 +38,8 @@ export async function loopback(t) {
     origin = 'http://127.0.0.1:' + port;
     return child.pid;
   }
-  async function tick() {
-    time += 1000;
+  async function tick(seconds = 1) {
+    time += seconds * 1000;
     const received = once(child, 'message');
     child.send({ time: new Date(time).toISOString() });
     await received;

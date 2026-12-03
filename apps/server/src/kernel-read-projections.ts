@@ -1,6 +1,7 @@
 /** Teacher read models: Kernel-authorized views supply verdict truth; host rows supply workflow origin. */
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
+import { effectiveOrderingQuestion } from './ordering-review-policy.js';
 import type { ActorContext, DeliveryFact, ProjectedNodeView, RunId } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { questionPublicSchema, type QuestionPublic, type TeacherAttemptSource } from '@tutor/contract';
@@ -135,7 +136,8 @@ export async function projectNamespaceRuns(
       if (!projected) return [];
       const ref = node.slots.find(slot => slot.itemRef)?.itemRef;
       const item = ref ? publicItems.find(i => i.itemId === ref.itemId && i.version === ref.version) : undefined;
-      const question = item?.kind.startsWith('ownclass.question.') ? questionPublicSchema.parse(item.publicPayload) : null;
+      const question = item?.kind.startsWith('ownclass.question.')
+        ? effectiveOrderingQuestion(questionPublicSchema.parse(item.publicPayload), anchor) : null;
       const deliveries = projected.attempts?.flatMap(a => a.deliveries) ?? [];
       // The effective verdict can select an earlier attempt (e.g. first-success); use its delivery when present.
       const winningTarget = projected.feedback?.unitVerdicts?.find(v => v.status === 'resolved')?.target;
@@ -169,6 +171,8 @@ export async function projectNamespaceRuns(
     const required = questions.filter(q => q.required);
     const hasGradeableDelivery = (q: ProjectedQuestion) => q.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank') ?? false;
     const unresolved = required.filter(q => hasGradeableDelivery(q) && q.outcome === undefined);
+    const usesFrozenReview = anchor.specId.startsWith('v2_frozen_')
+      || required.some(q => q.question?.type === 'ordering' && q.question.gradingPolicy !== undefined);
     const needsTeacher = unresolved.filter(q => q.question?.gradingPolicy !== 'reference_self');
     const needsSelfReview = unresolved.filter(q => q.question?.gradingPolicy === 'reference_self');
     const awaitsAuthority = required.some(q => hasGradeableDelivery(q) && q.question?.gradingPolicy === 'reference_self'
@@ -193,7 +197,7 @@ export async function projectNamespaceRuns(
       selfReviewPendingCount: settled ? needsSelfReview.length : 0,
       scoreAuto,
       unansweredCount: settled ? (summary?.breakdown.unanswered ?? 0) + (summary?.breakdown.explicitBlank ?? 0) : 0,
-      score: anchor.specId.startsWith('v2_frozen_') ? officialScore : settled && summary && summary.denominator > 0 ? Math.round(summary.numerator / summary.denominator * 100) : null,
+      score: usesFrozenReview ? officialScore : settled && summary && summary.denominator > 0 ? Math.round(summary.numerator / summary.denominator * 100) : null,
       createdAt: origin?.started_at ?? anchor.createdAt, submittedAt, questions,
       time, activeSec: time ? time.activeSec : timing.activeSec,
       // Old focus totals carry no evidence about online/offline shares.

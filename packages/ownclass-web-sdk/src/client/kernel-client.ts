@@ -49,6 +49,8 @@ export interface RunBootstrapData {
   readonly spec: PublicRunSpec;
   readonly publicItems: readonly Omit<PublicContentItem, 'ownerPrincipalId' | 'restrictedAssetKeys'>[];
   readonly initialView: ProjectedView;
+  readonly historicalReview?: unknown;
+  readonly orderingReferences?: unknown;
 }
 
 export interface RenderedArtifactData {

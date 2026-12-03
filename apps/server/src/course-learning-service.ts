@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { orderingReviewLocator } from './ordering-review-policy.js';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { lintDocument } from '@tutor/md-dsl';
@@ -808,7 +809,7 @@ export class CourseLearningService {
       actor,
       operationId,
       spec: { kind: 'registered', specId, specVersion: context.unit.spec_version },
-      hostAnchor: { containerType: 'course', containerId: context.course.course_id },
+      hostAnchor: { containerType: 'course', containerId: context.course.course_id, locator: orderingReviewLocator(this.getDb(), actor.namespaceId) },
     });
     if (!started.ok) throw new Error(started.error.message);
     this.recordOrigin?.(started.value.run);

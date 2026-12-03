@@ -15,7 +15,7 @@ with sync_playwright() as playwright:
     )
     try:
         context = browser.new_context(
-            service_workers="block", has_touch=case["index"] == 1,
+            service_workers="block", has_touch=case.get("fixedOnly", False) or case.get("index") == 1,
             viewport={"width": 1400, "height": 950},
         )
         context.route("**/*", lambda route: route.continue_()
@@ -24,10 +24,46 @@ with sync_playwright() as playwright:
             name, value = pair.split("=", 1)
             context.add_cookies([{"name": name, "value": value, "url": origin}])
         page = context.new_page()
+        if case.get("teacherGrade"):
+            page.goto(origin + "/t/data/attempts/" + case["attemptId"])
+            target = page.locator("#grade-" + case["nodeId"])
+            label = "判对（人工 · 1 分）" if case["outcome"] == "correct" else "判错（人工 · 0 分）"
+            with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/commands")) as grade:
+                target.get_by_role("button", name=label, exact=True).click()
+            assert grade.value.ok, grade.value.text()
+            print("Teacher graded the submitted order from the normal grading page.")
+            sys.exit(0)
+
         page.goto(origin + "/s/assignments/" + case["assignmentId"])
+        if case.get("selfGrade"):
+            review = page.locator("#node-" + case["nodeId"]).get_by_role("region", name="排序自评")
+            expect(review.get_by_text("参考顺序", exact=True)).to_be_visible()
+            is_correct = case["outcome"] == "correct"
+            label = "自评正确" if is_correct else "自评错误"
+            with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/commands")) as grade:
+                review.get_by_role("button", name=label, exact=True).click()
+            assert grade.value.ok, grade.value.text()
+            expect(review.get_by_role("status")).to_contain_text("已自评 " + ("正确" if is_correct else "错误"))
+            page.reload()
+            expect(review.get_by_role("status")).to_contain_text("已自评")
+            print("Learner compared the released reference, self-reviewed and reloaded the recorded decision.")
+            sys.exit(0)
+
         question = page.locator("#node-" + case["nodeId"])
         board = question.get_by_role("region", name="目标排序序列")
         expect(board).to_be_visible()
+        expect(question.get_by_role("region", name="排序自评")).to_have_count(0)
+        if case.get("fixedOnly"):
+            expect(board.get_by_role("listitem")).to_have_count(5)
+            expect(board.get_by_text("固定项", exact=True)).to_have_count(5)
+            expect(board.get_by_role("button")).to_have_count(0)
+            spare = question.locator('[data-candidate-id="it-6"]')
+            expect(spare).to_be_disabled()
+            spare.press("Enter")
+            spare.tap(force=True)
+            expect(board.locator("[data-item-id]")).to_have_count(5)
+            print("Explicit zero: five fixed rows; no candidate can be added by keyboard or touch.")
+            sys.exit(0)
         fixed = board.get_by_role("listitem").first
         expect(fixed).to_contain_text("固定项")
         expect(fixed.get_by_role("button")).to_have_count(0)

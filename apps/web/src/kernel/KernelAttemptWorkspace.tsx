@@ -18,6 +18,7 @@ import type {
   PrincipalId,
   ProjectedView,
   RunId,
+  VerdictTarget,
 } from '@learning-kernel/core';
 import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
@@ -56,6 +57,8 @@ import {
   type KernelToolExtra,
 } from './react-registries.js';
 import { createReactSlotInputRegistry, readMatchingInput } from './slot-input-renderers.js';
+import { readOrderingInput } from './OrderingSlotInput.js';
+import { formatQuestionAnswers, questionAnswersSchema, releasedKernelReviewSchema } from '@tutor/contract';
 import { KernelSealedScratchpad, useStudentScratchEvidence } from './KernelScratchpadPanel.js';
 import { ToolMountHost, ToolSurfaceHost } from './ToolMountHost.js';
 
@@ -72,6 +75,8 @@ export interface KernelAttemptWorkspaceProps {
   readonly toolPlacement?: ToolPlacementConfig | undefined;
   readonly readOnly?: boolean | undefined;
   readonly initialView?: ProjectedView | undefined;
+  readonly releasedOrderingReferences?: unknown;
+  readonly releasedReviews?: unknown;
   readonly onCommandComplete?: (() => void) | undefined;
   readonly headerTitle?: string | undefined;
   readonly headerSubtitle?: ReactNode | undefined;
@@ -327,6 +332,8 @@ function AttemptWorkspace({
   toolPlacement,
   readOnly = false,
   initialView,
+  releasedOrderingReferences,
+  releasedReviews,
   onCommandComplete,
   headerTitle,
   headerSubtitle,
@@ -337,6 +344,9 @@ function AttemptWorkspace({
   const [view, setView] = useState<ProjectedView | null>(() =>
     initialView?.runId === runId ? initialView : null
   );
+  const [reviewUpdate, setReviewUpdate] = useState<unknown>();
+  const reviewData = useMemo(() => releasedKernelReviewSchema.safeParse(reviewUpdate ?? releasedReviews), [reviewUpdate, releasedReviews]);
+  const orderingReferences = useMemo(() => z.record(z.string(), questionAnswersSchema).safeParse(releasedOrderingReferences), [releasedOrderingReferences]);
   const scratchWrites = useRef(new Map<string, Promise<void>>());
   const deliveryIds = spec.nodes.flatMap(({ nodeId }) =>
     view?.nodes?.[nodeId]?.attempts?.at(-1)?.deliveries.map((delivery) => delivery.factId) ?? []);
@@ -347,6 +357,34 @@ function AttemptWorkspace({
   const inFlightLocksRef = useRef<Set<string>>(new Set());
   const pendingOpIds = useRef<Map<string, OperationId>>(new Map());
   const projectionGateRef = useRef<HostProjectionGate>(new HostProjectionGate());
+  async function saveOrderingReview(nodeId: NodeId, target: Extract<VerdictTarget, { scope: 'slot' }>, revision: number, outcome: 'correct' | 'incorrect') {
+    const key = 'ordering-self:' + nodeId;
+    if (inFlightLocksRef.current.has(key)) return;
+    inFlightLocksRef.current.add(key);
+    setPendingKeys(prev => new Set(prev).add(key));
+    setErrorMsg(null);
+
+    const attemptKey = [key, target.deliveryId, revision, outcome].join(':');
+    const opId = pendingOpIds.current.get(attemptKey) ?? makeStableOpId('self');
+    pendingOpIds.current.set(attemptKey, opId);
+    try {
+      const result = await client.executeCommand(runId, {
+        kind: 'record_verdict', action: 'assert', runId, operationId: opId, lane: 'self',
+        target, expectedRevision: revision, outcome,
+      });
+      if (result.ok) pendingOpIds.current.delete(attemptKey);
+      const refreshed = await client.getBootstrap(runId);
+      if (!mounted.current) return;
+      if (refreshed.ok) setReviewUpdate(refreshed.value.historicalReview);
+      if (!result.ok || !refreshed.ok) setErrorMsg('自评回执读取失败，请重试。');
+    } catch {
+      if (mounted.current) setErrorMsg('自评回执读取失败，请重试。');
+    } finally {
+      inFlightLocksRef.current.delete(key);
+      if (mounted.current) setPendingKeys(prev => new Set([...prev].filter(value => value !== key)));
+    }
+  }
+
   const failedDraftWrites = useRef(new Map<string, string>());
   const frozenInMemory = useRef(new Map<NodeId, Extract<SubmissionJournal, { state: 'frozen' }>>());
   const [draftReceipt, setDraftReceipt] = useState<'loading' | 'ready' | 'saved' | 'read_error' | 'write_error'>('loading');
@@ -973,6 +1011,10 @@ function AttemptWorkspace({
               ? publicItems.get(`${primarySlot.itemRef.itemId}@${primarySlot.itemRef.version}`)
               : undefined;
             const meta = parseQuestionSlotMeta(primaryItem);
+            const reference = orderingReferences.success ? orderingReferences.data[nodeSpec.nodeId] : undefined;
+            const selfReview = reviewData.success ? reviewData.data[nodeSpec.nodeId] : undefined;
+            const ordering = reference?.kind === 'ordering' ? readOrderingInput(primaryItem) : undefined;
+            const delivered = ordering ? nodeView.attempts?.flatMap(attempt => attempt.deliveries).at(-1) : undefined;
             const inkSlot =
               nodeSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? primarySlot;
             const inkDraftKey = `${nodeSpec.nodeId}:${inkSlot.slotId}`;
@@ -1159,6 +1201,33 @@ function AttemptWorkspace({
 
                 {idx === 0 && scratchHistory.error ? (
                   <p role="status" className="text-xs text-muted-foreground">随交演算纸记录暂时无法读取。</p>
+                ) : null}
+
+                {ordering && reference?.kind === 'ordering' && selfReview && delivered ? (
+                  <section aria-label="排序自评" className="space-y-2 rounded-xl border border-[var(--border-hairline)] p-4">
+                    <p className="font-medium">参考顺序</p>
+                    <RichMarkdown source={formatQuestionAnswers(reference, {
+                      labels: { item: id => ordering.orderingItems?.find(candidate => candidate.id === id)?.text ?? id },
+                    })} />
+                    {selfReview.selfReview ? <p role="status">已自评 {selfReview.selfReview.verdict === 'correct' ? '正确' : '错误'}</p> : null}
+                    {selfReview.selfReviewAllowed ? (
+                      <div className="flex flex-wrap gap-2">
+                        {(['correct', 'incorrect'] as const).map(outcome => {
+                          const key = 'ordering-self:' + nodeSpec.nodeId;
+                          const revision = selfReview.selfReview?.revision ?? 0;
+                          return (
+                            <button key={outcome} type="button" disabled={pendingKeys.has(key)}
+                              className="min-h-11 rounded-lg border border-[var(--border-control)] px-3 text-sm focus-visible:outline-2"
+                              onClick={() => void saveOrderingReview(nodeSpec.nodeId, {
+                                scope: 'slot', deliveryId: delivered.factId, slotId: primarySlot.slotId, unitId: 'auto_' + primarySlot.slotId,
+                              }, revision, outcome)}>
+                              {outcome === 'correct' ? '自评正确' : '自评错误'}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </section>
                 ) : null}
 
                 {/* Kernel-Projected Feedback & Reference Comparison */}

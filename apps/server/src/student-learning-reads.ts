@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
+import { effectiveOrderingQuestion } from './ordering-review-policy.js';
 import type { ActorContext, DirectDeliveryPayload, DeliveryPayload, ProjectedNodeView, RunId } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
@@ -9,7 +10,7 @@ import {
 } from '@tutor/contract';
 import { runIdToUuid } from './contract-dto-builders.js';
 import { frozenQuestionRevision, questionOriginsForRun } from './learning-question-origin.js';
-import { historicalSelfRevision } from './learning-review-projection.js';
+import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
 
 import { readLegacyRunFocus, readQuestionCorrection, readQuestionLearning } from './host-question-learning.js';
 
@@ -49,7 +50,8 @@ export async function readStudentLearning(
       if (!projected) return [];
       const ref = node.slots.find(slot => slot.itemRef)?.itemRef;
       const item = ref ? publicItems.find(i => i.itemId === ref.itemId && i.version === ref.version) : undefined;
-      const question = item?.kind.startsWith('ownclass.question.') ? questionPublicSchema.parse(item.publicPayload) : null;
+      const question = item?.kind.startsWith('ownclass.question.')
+        ? effectiveOrderingQuestion(questionPublicSchema.parse(item.publicPayload), anchor) : null;
       const deliveries = projected.attempts?.flatMap(a => a.deliveries) ?? [];
       const target = projected.feedback?.unitVerdicts?.find(verdict => verdict.status === 'resolved')?.target;
       const latest = target?.scope === 'slot' ? deliveries.find(delivery => delivery.factId === target.deliveryId) : deliveries.at(-1);
@@ -72,23 +74,29 @@ export async function readStudentLearning(
     };
     const summary = view.summary;
     const migrated = anchor.specId.startsWith('v2_frozen_');
+    const usesFrozenReview = migrated || nodes.some(n => n.question?.type === 'ordering' && n.question.gradingPolicy !== undefined);
     const unresolved = nodes.filter(n => n.latest?.entries.some(e => e.payload.kind !== 'explicit_blank') && n.outcome === undefined);
     const selfPending = unresolved.filter(n => n.question?.gradingPolicy === 'reference_self').length;
     const teacherPending = unresolved.filter(n => n.question?.gradingPolicy !== 'reference_self').length;
     const objective = summary?.breakdown.objectiveCorrect ?? 0;
     const selfCorrect = summary?.breakdown.selfAuthoredPassed ?? 0;
-    const hasFinal = migrated ? unresolved.length === 0 && !nodes.some(n => n.question?.gradingPolicy === 'reference_self'
-      && historicalSelfRevision(n.projected.feedback?.verdictFields?.grade) !== undefined)
+    const waitingForTeacher = !migrated && submittedAt !== null && summary !== undefined && unresolved.length === 0
+      && nodes.some(n => n.question?.type === 'ordering' && n.question.gradingPolicy === 'reference_self')
+      && (await readReleasedHistoricalReview(handle, actor, anchor.runId, result.value)).outcomes
+        .some(row => row.public.selfReview !== null && row.public.teacherMark === null);
+    const hasFinal = usesFrozenReview ? unresolved.length === 0 && !waitingForTeacher
+      && !nodes.some(n => n.question?.gradingPolicy === 'reference_self'
+        && historicalSelfRevision(n.projected.feedback?.verdictFields?.grade) !== undefined)
       : nodes.every(n => n.outcome !== undefined && !n.projected.hasPendingEval);
     const status = !submittedAt ? 'draft' : summary && hasFinal ? 'graded' : 'submitted';
     const released = !!submittedAt && summary !== undefined;
     const record = {
       ...source, attemptId: runIdToUuid(anchor.runId), runId: anchor.runId, status,
-      score: released && (!migrated || hasFinal) && summary.denominator > 0 ? Math.round(summary.numerator / summary.denominator * 100) : null,
+      score: released && (!usesFrozenReview || hasFinal) && summary.denominator > 0 ? Math.round(summary.numerator / summary.denominator * 100) : null,
       resultCounts: released ? { correctCount: migrated ? objective + selfCorrect : summary.numerator, totalCount: summary.denominator,
-        pendingCount: migrated ? teacherPending : summary.breakdown.pendingEval, pendingSelfReviewCount: migrated ? selfPending : 0 } : null,
+        pendingCount: usesFrozenReview ? teacherPending : summary.breakdown.pendingEval, pendingSelfReviewCount: usesFrozenReview ? selfPending : 0 } : null,
       answerProgress: { answeredCount: view.progress?.submittedNodes ?? 0, totalCount: view.progress?.totalRequiredNodes ?? spec.nodes.filter(n => n.completionRole === 'required').length },
-      pendingCount: !submittedAt ? 0 : released ? migrated ? teacherPending : summary.breakdown.pendingEval : null,
+      pendingCount: !submittedAt ? 0 : released ? usesFrozenReview ? teacherPending : summary.breakdown.pendingEval : null,
       answersReleased: !submittedAt || released, startedAt: origin?.started_at ?? anchor.createdAt, submittedAt, lastActivityAt,
     };
     runs.push({ source, record, nodes, publicItems, released, deadlinePassed: view.deadlinePassed, time: readLegacyRunFocus(db, actor.namespaceId, anchor.runId) });

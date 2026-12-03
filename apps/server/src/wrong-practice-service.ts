@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { orderingReviewLocator } from './ordering-review-policy.js';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { KERNEL_ID_PATTERN, computeJcsDigest, type ActorContext, type Clock, type NodeId, type OperationId, type PrincipalId, type RunId, type SpecDocument, type SpecId, type SpecVersion } from '@learning-kernel/core';
@@ -121,7 +122,7 @@ export class WrongPracticeService {
       if (!published.ok) return fail(published.error.code, published.error.message);
       const started = await kernel.startRun({ actor,
         operationId: operationId.parse(`wrong_start_${hash(`${actor.namespaceId}:${actor.principalId}:${key}`)}`),
-        spec: { kind: 'registered', specId: spec, specVersion: version }, hostAnchor: { containerType: 'wrong', containerId: key },
+        spec: { kind: 'registered', specId: spec, specVersion: version }, hostAnchor: { containerType: 'wrong', containerId: key, locator: orderingReviewLocator(db, actor.namespaceId) },
       });
       if (changed() && started.ok) {
         // Kernel start can yield after source authorization. A stale run must not become a new erasure generation.

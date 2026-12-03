@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { orderingReviewLocator } from './ordering-review-policy.js';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
@@ -319,7 +320,7 @@ export class AssignmentService {
             },
           },
         }),
-        hostAnchor: { containerType: 'assignment', containerId: id },
+        hostAnchor: { containerType: 'assignment', containerId: id, locator: orderingReviewLocator(this.getDb(), actor.namespaceId) },
       });
       if (!start.ok) return fail(start.error.code, start.error.message);
       this.recordOrigin(start.value.run);

@@ -18,8 +18,7 @@ export function OrderingSlotInput({ item, value, onChange, disabled }: SlotInput
   if (!candidates) return <p role="status">当前题目的排序候选项不可用。</p>;
 
   const movable = candidates.filter((candidate) => candidate.fixedPosition === null);
-  // Earlier frozen payloads counted null positions as fixed and could report zero here.
-  const knownCount = data.sortableCount || undefined;
+  const knownCount = data.sortableCount;
   const limit = Math.min(knownCount ?? movable.length, movable.length);
   const fixed = new Map(candidates.flatMap((candidate) =>
     candidate.fixedPosition === null ? [] : [[candidate.fixedPosition, candidate] as const]

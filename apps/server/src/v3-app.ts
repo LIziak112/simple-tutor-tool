@@ -22,6 +22,8 @@ import {
   readAnswerDraft, readHistoricalGraceView, saveAnswerDraft,
 } from './host-answer-drafts.js';
 import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
+import { effectiveOrderingQuestion, frozenOrderingReview } from './ordering-review-policy.js';
+import { questionPublicSchema } from '@tutor/contract';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import {
   KERNEL_ID_PATTERN,
@@ -421,10 +423,11 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'URL runId does not match command.runId.', retryable: false } }, 400);
     }
     const anchor = handle.app.kernel.engine.getRunAnchor(urlRunId);
-    const historicalSelf = cmd.kind === 'record_verdict' && cmd.action === 'assert' && cmd.lane === 'self'
-      && anchor?.specId.startsWith('v2_frozen_') && auth.actor.hostMeta?.['role'] === 'student';
-    await authorizeLearningRun(auth.actor, urlRunId, historicalSelf ? undefined : cmd.kind);
-    if (historicalSelf) {
+    const frozenSelfReview = cmd.kind === 'record_verdict' && cmd.action === 'assert' && cmd.lane === 'self'
+      && (anchor?.specId.startsWith('v2_frozen_') || frozenOrderingReview(anchor) !== undefined)
+      && auth.actor.hostMeta?.['role'] === 'student';
+    await authorizeLearningRun(auth.actor, urlRunId, frozenSelfReview ? undefined : cmd.kind);
+    if (frozenSelfReview) {
       const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
       if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
       const released = await releasedHistoricalReview(auth.actor, urlRunId, boot.value);
@@ -607,16 +610,20 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       })),
     };
 
-    const publicItems: Omit<PublicContentItem, 'ownerPrincipalId' | 'restrictedAssetKeys'>[] = rawPublicItems.map((ci) => ({
-      schemaVersion: ci.schemaVersion,
-      namespaceId: ci.namespaceId,
-      itemId: ci.itemId,
-      version: ci.version,
-      kind: ci.kind,
-      visibility: ci.visibility,
-      publicPayload: ci.publicPayload,
-      createdAt: ci.createdAt,
-    }));
+    const publicItems: Omit<PublicContentItem, 'ownerPrincipalId' | 'restrictedAssetKeys'>[] = rawPublicItems.map(ci => {
+      const ordering = ci.kind === 'ownclass.question.ordering'
+        ? questionPublicSchema.safeParse(ci.publicPayload) : undefined;
+      return {
+        schemaVersion: ci.schemaVersion,
+        namespaceId: ci.namespaceId,
+        itemId: ci.itemId,
+        version: ci.version,
+        kind: ci.kind,
+        visibility: ci.visibility,
+        publicPayload: ordering?.success ? effectiveOrderingQuestion(ordering.data, anchor) : ci.publicPayload,
+        createdAt: ci.createdAt,
+      };
+    });
 
     return c.json({
       ok: true,
@@ -630,7 +637,9 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         ...(anchor?.frozenPolicies.timing.mode === 'hard_deadline' && anchor.frozenPolicies.timing.fixedDeadlineAt ? {
           historicalDeadline: { at: anchor.frozenPolicies.timing.fixedDeadlineAt, graceSeconds: anchor.frozenPolicies.timing.gracePeriodSeconds ?? 0 },
         } : {}),
-        ...(review ? { historicalReview: review.publicFeedback } : {}),
+        ...(review ? { historicalReview: review.publicFeedback,
+          ...(Object.keys(review.orderingReferences).length ? { orderingReferences: review.orderingReferences } : {}),
+        } : {}),
       },
     });
   });
@@ -940,7 +949,10 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     runId: RunId,
     boot: Parameters<typeof readReleasedHistoricalReview>[3],
   ) {
-    if (actor.hostMeta?.['role'] !== 'student' || boot.view.summary === undefined || !boot.spec.specId.startsWith('v2_frozen_')) return;
+    if (actor.hostMeta?.['role'] !== 'student' || boot.view.summary === undefined) return;
+    const nativeOrdering = frozenOrderingReview(handle.app.kernel.engine.getRunAnchor(runId)) === true
+      && boot.publicItems.some(item => item.kind === 'ownclass.question.ordering');
+    if (!boot.spec.specId.startsWith('v2_frozen_') && !nativeOrdering) return;
     const submitted = handle.app.kernel.store.db.prepare(
       'SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND student_id=? AND submitted_at IS NOT NULL',
     ).get(actor.namespaceId, runId, actor.principalId);

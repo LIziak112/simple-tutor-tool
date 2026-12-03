@@ -1,6 +1,7 @@
 import type { ActorContext, CompiledSpec, DeliveryFact, ObservationFact, ProjectedView, PublicContentItem, RunId, VerdictFact } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
-import { questionPublicSchema, releasedKernelReviewSchema, selfReviewRecordSchema, type TeacherMark } from '@tutor/contract';
+import { questionAnswersSchema, questionPublicSchema, releasedKernelReviewSchema, selfReviewRecordSchema, type QuestionAnswers, type TeacherMark } from '@tutor/contract';
+import { effectiveOrderingQuestion, frozenOrderingReview } from './ordering-review-policy.js';
 
 export async function readAuthorizedReviewEvidence(handle: RestartableOwnClassKernel, actor: ActorContext, onlyRun?: RunId) {
   const verdictsByRun = new Map<RunId, VerdictFact[]>();
@@ -73,6 +74,9 @@ export async function readReleasedHistoricalReview(
   };
   const { verdictsByRun } = await readAuthorizedReviewEvidence(handle, reviewer, runId);
   const verdicts = verdictsByRun.get(runId) ?? [];
+  const anchor = handle.app.kernel.engine.getRunAnchor(runId);
+  const orderingEnabled = frozenOrderingReview(anchor);
+  const historical = boot.spec.specId.startsWith('v2_frozen_');
   const outcomes = boot.spec.nodes.flatMap(node => {
     const view = boot.view.nodes?.[node.nodeId];
     const delivery = view?.attempts?.flatMap(a => a.deliveries).at(-1);
@@ -81,9 +85,10 @@ export async function readReleasedHistoricalReview(
     const ref = node.slots.find(s => s.slotId === entry.slotId)?.itemRef;
     const item = ref && boot.publicItems.find(i => i.itemId === ref.itemId && i.version === ref.version);
     const question = questionPublicSchema.safeParse(item?.publicPayload);
-    if (!question.success) return [];
+    if (!question.success || (!historical && question.data.type !== 'ordering')) return [];
     const review = reviewOfDelivery(verdicts, delivery);
-    const selfReviewAllowed = question.data.gradingPolicy === 'reference_self'
+    const policy = effectiveOrderingQuestion(question.data, anchor).gradingPolicy;
+    const selfReviewAllowed = policy === 'reference_self'
       && review.teacherMark === null && review.autoCorrect === null;
     const target = { scope: 'slot' as const, deliveryId: delivery.factId, slotId: entry.slotId, unitId: `auto_${entry.slotId}` };
     const related = verdicts.filter(v => v.target.scope === target.scope && v.target.deliveryId === target.deliveryId
@@ -93,5 +98,24 @@ export async function readReleasedHistoricalReview(
       teacherMark: review.teacherMark, teacherComment: review.teacherComment, selfReview: review.selfReview, selfReviewAllowed,
     } }];
   });
-  return { outcomes, publicFeedback: releasedKernelReviewSchema.parse(Object.fromEntries(outcomes.map(r => [r.nodeId, r.public]))) };
+  const orderingReferences: Record<string, Extract<QuestionAnswers, { kind: 'ordering' }>> = {};
+  if (!historical && orderingEnabled && boot.spec.resolvedMaxDisclosableAssetKeys.includes('answer')
+    && outcomes.some(row => row.public.selfReviewAllowed || row.public.selfReview !== null)) {
+    const referenceView = await handle.app.kernel.engine.getAuthorizedRunBootstrap(reviewer, runId);
+    if (referenceView.ok) {
+      for (const row of outcomes) {
+        if (!row.public.selfReviewAllowed && row.public.selfReview === null) continue;
+        const node = boot.spec.nodes.find(candidate => candidate.nodeId === row.nodeId);
+        const feedback = node?.policyOverrides?.feedback ?? anchor?.frozenPolicies.feedback;
+        if (!feedback?.onWrongOrIncomplete.assetKeys.includes('answer')) continue;
+        const reference = questionAnswersSchema.safeParse(referenceView.value.view.nodes?.[row.nodeId]?.feedback?.assets?.['answer']);
+        if (reference.success && reference.data.kind === 'ordering') orderingReferences[row.nodeId] = reference.data;
+      }
+    }
+  }
+  // A learner can self-review only when the frozen reference can actually be disclosed.
+  if (!historical) {
+    for (const row of outcomes) if (!(row.nodeId in orderingReferences)) row.public.selfReviewAllowed = false;
+  }
+  return { outcomes, orderingReferences, publicFeedback: releasedKernelReviewSchema.parse(Object.fromEntries(outcomes.map(r => [r.nodeId, r.public]))) };
 }

@@ -27,6 +27,7 @@ import type {
 import { computeJcsDigest, KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import {
   defaultSegmentIdOf,
+  gradingPolicyOf,
   type Material,
   type MaterialRef,
   materialPublicSchema,
@@ -160,6 +161,7 @@ function buildPublicQuestionPayload(
       ...(fixedPosition !== undefined ? { fixedPosition } : {}),
     }));
     rawPublic['sortableCount'] = q.orderingItems.filter((it) => !it.distractor && it.fixedPosition == null).length;
+    rawPublic['gradingPolicy'] = gradingPolicyOf(q);
   }
   if (q.wordMin !== undefined) rawPublic['wordMin'] = q.wordMin;
   if (q.wordMax !== undefined) rawPublic['wordMax'] = q.wordMax;
