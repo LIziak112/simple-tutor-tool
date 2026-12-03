@@ -14,6 +14,7 @@ import {
   type ImportPreviewRequest,
   publicConfigDataSchema,
   type PublicConfigData,
+  specFileContentTypes,
   type SpecFileName,
   teacherInfoSchema,
   type TeacherInfo,
@@ -76,7 +77,13 @@ export function createGeneralClient(
       throw new Error("规范文档不存在（spec 文件缺失，请检查服务端部署）");
     }
     if (!res.ok) throw invalidApiResponse(res.status);
-    return res.text();
+    const contentType = res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    if (contentType !== specFileContentTypes[file].split(";")[0]) {
+      throw new Error("规范文档响应格式无效");
+    }
+    const content = await res.text();
+    if (!content.trim()) throw new Error("规范文档响应为空");
+    return content;
   }
   function setupTeacher(request: TeacherSetupRequest): Promise<TeacherInfo> {
     return api.request(teacherInfoSchema, "/api/public/teacher/setup", {
