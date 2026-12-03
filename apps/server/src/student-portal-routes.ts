@@ -1630,7 +1630,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     }
   });
 
-  app.get('/api/student/ai/tasks/:id', (c) => {
+  app.get('/api/student/ai/tasks/:id', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) {
       return c.json(
@@ -1658,7 +1658,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     try {
       return c.json({
         ok: true,
-        data: formalAiTasks.getTaskDetail(auth.actor, taskId.data),
+        data: await formalAiTasks.getTaskDetail(auth.actor, taskId.data),
       });
     } catch (error) {
       if (error instanceof FormalAiTaskError) {

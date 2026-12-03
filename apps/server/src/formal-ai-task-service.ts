@@ -15,8 +15,6 @@ import {
   AI_TASK_ALLOWED_ACTIONS,
   AI_TASK_QUEUE_BUCKETS,
   AI_TURNS_MAX,
-  DEFAULT_AI_PROMPT_TEMPLATES,
-  DEFAULT_AI_TEACHER_MODE,
   aiContextSnapshotSchema,
   aiFactSchema,
   aiMcpClaimViewSchema,
@@ -35,6 +33,8 @@ import {
   type AiContextSnapshot,
   type AiFact,
   type AiMessage,
+  type AiPolicyResolution,
+  type AiTeachingMode,
   type AiStatusData,
   type AiTaskCreateRequest,
   type AiTaskDetailData,
@@ -46,6 +46,7 @@ import {
   readStudentLearning,
   type AuthorizeLearningRead,
 } from './student-learning-reads.js';
+import { readStudentAiPolicy } from './ai-policy-service.js';
 
 const formalAiTaskLeaseSchema = z
   .object({
@@ -98,6 +99,7 @@ export type FormalAiTaskUpdatePendingInput = z.infer<
 
 export type FormalAiTaskErrorCode =
   | 'AI_CONNECTION_REQUIRED'
+  | 'AI_POLICY_DISABLED'
   | 'AI_TASK_CONFLICT'
   | 'CAPABILITY_UNAVAILABLE'
   | 'NOT_FOUND'
@@ -107,11 +109,19 @@ export class FormalAiTaskError extends Error {
   constructor(
     public readonly code: FormalAiTaskErrorCode,
     message: string,
-    public readonly status: 400 | 404 | 409 | 503,
+    public readonly status: 400 | 403 | 404 | 409 | 503,
   ) {
     super(message);
     this.name = 'FormalAiTaskError';
   }
+}
+
+function requireUsableMode(resolution: AiPolicyResolution, dispatchedMode?: AiTeachingMode): AiTeachingMode {
+  if (!resolution.usable || resolution.mode === undefined ||
+      (dispatchedMode === 'open_study' && resolution.mode === 'guided_only')) {
+    throw new FormalAiTaskError('AI_POLICY_DISABLED', '当前教学策略不允许此 AI 操作。', 403);
+  }
+  return resolution.mode;
 }
 
 export interface FormalAiTaskServiceDeps {
@@ -309,27 +319,35 @@ export class FormalAiTaskService {
     });
   }
 
-  private async beforeSubmitNow(
-    actor: ActorContext,
-    task: AiTaskPublic,
-  ): Promise<boolean> {
+  private async readAiQuestion(actor: ActorContext, attemptId: string, questionId: string) {
     const runs = await readStudentLearning(
       this.deps.handle,
       this.deps.getDb(),
       actor,
       this.deps.authorizeLearningRead,
+      new Set([attemptId]),
     );
     const run = runs.find(
-      (candidate) => candidate.record.attemptId === task.attemptId,
+      (candidate) => candidate.record.attemptId === attemptId,
     );
-    if (!run || !run.nodes.some((node) => node.nodeId === task.questionId)) {
+    if (!run) {
       throw new FormalAiTaskError(
         'NOT_FOUND',
         '学习记录不存在或无权访问。',
         404,
       );
     }
-    return run.record.submittedAt === null;
+    const node = run.nodes.find(
+      (candidate) => candidate.nodeId === questionId,
+    );
+    if (!node || !node.question || !node.revision) {
+      throw new FormalAiTaskError(
+        'NOT_FOUND',
+        '题目不存在或无权访问。',
+        404,
+      );
+    }
+    return { node, question: node.question, revision: node.revision, beforeSubmit: run.record.submittedAt === null };
   }
 
   private async assembleContextSnapshot(
@@ -344,36 +362,13 @@ export class FormalAiTaskService {
     readonly contextSnapshot: AiContextSnapshot;
     readonly beforeSubmit: boolean;
     readonly snapshotAt: string;
+    readonly resolution: AiPolicyResolution;
   }> {
-    const runs = await readStudentLearning(
-      this.deps.handle,
-      this.deps.getDb(),
-      actor,
-      this.deps.authorizeLearningRead,
-    );
-    const run = runs.find(
-      (candidate) => candidate.record.attemptId === input.attemptId,
-    );
-    if (!run) {
-      throw new FormalAiTaskError(
-        'NOT_FOUND',
-        '学习记录不存在或无权访问。',
-        404,
-      );
-    }
-    const node = run.nodes.find(
-      (candidate) => candidate.nodeId === input.questionId,
-    );
-    if (!node || !node.question || !node.revision) {
-      throw new FormalAiTaskError(
-        'NOT_FOUND',
-        '题目不存在或无权访问。',
-        404,
-      );
-    }
+    const { node, question, revision, beforeSubmit } =
+      await this.readAiQuestion(actor, input.attemptId, input.questionId);
     if (
       input.expectedRevision !== undefined &&
-      input.expectedRevision !== node.revision
+      input.expectedRevision !== revision
     ) {
       throw new FormalAiTaskError(
         'AI_TASK_CONFLICT',
@@ -381,7 +376,7 @@ export class FormalAiTaskService {
         409,
       );
     }
-    if (node.question.stemMd.trim().length === 0) {
+    if (question.stemMd.trim().length === 0) {
       throw new FormalAiTaskError(
         'VALIDATION_ERROR',
         '题目快照缺少题干。',
@@ -389,34 +384,40 @@ export class FormalAiTaskService {
       );
     }
     const snapshotAt = this.deps.clock.nowIso();
-    const beforeSubmit = run.record.submittedAt === null;
     const answerAsset = node.projected.feedback?.assets?.['answer'];
     const solutionAsset = node.projected.feedback?.assets?.['solution'];
     const referenceAnswerMd = referenceAnswerMarkdown(answerAsset);
     const parsedSolution = z.string().safeParse(solutionAsset);
     const solutionMd = parsedSolution.success ? parsedSolution.data : null;
-    const promptSnapshotMd = beforeSubmit
-      ? DEFAULT_AI_PROMPT_TEMPLATES.open
-      : DEFAULT_AI_PROMPT_TEMPLATES.review;
+    const { resolution, prompt: promptSnapshotMd } =
+      readStudentAiPolicy(this.deps.getDb(), actor, !beforeSubmit);
     const contextSnapshot = aiContextSnapshotSchema.parse({
-      questionRevisionId: node.revision,
+      questionRevisionId: revision,
       questionId: node.nodeId,
-      questionType: node.question.type,
-      stemMd: node.question.stemMd,
-      knowledgePoints: node.question.knowledge,
-      difficulty: node.question.difficulty,
+      questionType: question.type,
+      stemMd: question.stemMd,
+      knowledgePoints: question.knowledge,
+      difficulty: question.difficulty,
       studentAnswerText: studentAnswerText(node.latest?.entries),
       referenceAnswerMd,
       solutionMd,
       missingNote: missingNoteFor(referenceAnswerMd, solutionMd),
       promptSnapshotMd,
-      ...(node.question.rubric === undefined
+      ...(question.rubric === undefined
         ? {}
-        : { rubric: node.question.rubric }),
+        : { rubric: question.rubric }),
       ...(input.purpose === undefined ? {} : { purpose: input.purpose }),
       capturedAt: snapshotAt,
     });
-    return { contextSnapshot, beforeSubmit, snapshotAt };
+    return { contextSnapshot, beforeSubmit, snapshotAt, resolution };
+  }
+
+  private async currentTaskPolicy(
+    actor: ActorContext,
+    target: Pick<AiTaskPublic, 'attemptId' | 'questionId'>,
+  ) {
+    const { beforeSubmit } = await this.readAiQuestion(actor, target.attemptId, target.questionId);
+    return { beforeSubmit, ...readStudentAiPolicy(this.deps.getDb(), actor, !beforeSubmit) };
   }
 
   async getStatus(
@@ -425,7 +426,7 @@ export class FormalAiTaskService {
     questionId: string,
     connections: readonly AiConnectionPublic[],
   ): Promise<AiStatusData> {
-    const { beforeSubmit } = await this.assembleContextSnapshot(actor, {
+    const { beforeSubmit, resolution } = await this.currentTaskPolicy(actor, {
       attemptId,
       questionId,
     });
@@ -445,13 +446,7 @@ export class FormalAiTaskService {
       null;
     const completed = !beforeSubmit;
     return aiStatusDataSchema.parse({
-      resolution: completed
-        ? { usable: true, mode: 'open_study', reason: 'completed' }
-        : {
-            usable: true,
-            mode: DEFAULT_AI_TEACHER_MODE,
-            reason: 'teacher_default',
-          },
+      resolution,
       completed,
       channelDefault: defaultConnection?.channel ?? null,
       connectionReady:
@@ -534,7 +529,10 @@ export class FormalAiTaskService {
         409,
       );
     }
-    const beforeSubmit = await this.beforeSubmitNow(actor, record.task);
+    const { beforeSubmit, resolution, prompt } = await this.currentTaskPolicy(actor, record.task);
+    const hasReplies = record.messages.some((message) => message.role === 'assistant');
+    const modeAtSend = requireUsableMode(resolution, hasReplies ? record.task.modeAtSend : undefined);
+    const contextSnapshot: AiContextSnapshot = { ...record.contextSnapshot, promptSnapshotMd: prompt };
     const leaseToken = `stai_lease_${crypto.randomBytes(32).toString('base64url')}`;
     const leaseUntil = new Date(
       Date.parse(nowIso) + AI_MCP_LEASE_MINUTES * 60_000,
@@ -542,6 +540,8 @@ export class FormalAiTaskService {
     const task = aiTaskPublicSchema.parse({
       ...record.task,
       status: 'claimed',
+      modeAtSend,
+      contextVersion: contextVersionOf(contextSnapshot),
       allowedActions: [...AI_TASK_ALLOWED_ACTIONS.claimed],
       updatedAt: nowIso,
     });
@@ -559,6 +559,7 @@ export class FormalAiTaskService {
       ...record,
       task,
       facts,
+      contextSnapshot,
       lease: {
         tokenHash: crypto
           .createHash('sha256')
@@ -608,7 +609,7 @@ export class FormalAiTaskService {
       throw new FormalAiTaskError('NOT_FOUND', 'AI 任务不存在。', 404);
     }
     const nowIso = this.deps.clock.nowIso();
-    const beforeSubmit = await this.beforeSubmitNow(actor, record.task);
+    const { beforeSubmit, resolution } = await this.currentTaskPolicy(actor, record.task);
     const providedHash = crypto
       .createHash('sha256')
       .update(parsed.data.leaseToken, 'utf8')
@@ -670,6 +671,7 @@ export class FormalAiTaskService {
         409,
       );
     }
+    requireUsableMode(resolution, record.task.modeAtSend);
     const bounded = boundReply(parsed.data.replyMarkdown);
     const message = aiMessageSchema.parse({
       id: crypto.randomUUID(),
@@ -803,7 +805,8 @@ export class FormalAiTaskService {
     if (action === 'archive' && record.task.archivedAt !== null) {
       return record.task;
     }
-    const beforeSubmit = await this.beforeSubmitNow(actor, record.task);
+    const { beforeSubmit, resolution } = await this.currentTaskPolicy(actor, record.task);
+    if (action === 'resume' || action === 'retry') requireUsableMode(resolution);
     const nowIso = this.deps.clock.nowIso();
     let task: AiTaskPublic;
     let factType: 'archived' | 'cancelled' | 'resumed' | null = null;
@@ -937,6 +940,8 @@ export class FormalAiTaskService {
     if (!record) {
       throw new FormalAiTaskError('NOT_FOUND', 'AI 任务不存在。', 404);
     }
+    const { resolution } = await this.currentTaskPolicy(actor, record.task);
+    requireUsableMode(resolution, record.task.modeAtSend);
     const prior = record.followups?.find(
       (followup) => followup.mutationId === parsed.data.mutationId,
     );
@@ -970,7 +975,6 @@ export class FormalAiTaskService {
         409,
       );
     }
-    await this.beforeSubmitNow(actor, record.task);
     const nowIso = this.deps.clock.nowIso();
     const message = aiMessageSchema.parse({
       id: crypto.randomUUID(),
@@ -1029,10 +1033,11 @@ export class FormalAiTaskService {
         409,
       );
     }
+    const { beforeSubmit, resolution } = await this.currentTaskPolicy(actor, record.task);
+    requireUsableMode(resolution, record.task.modeAtSend);
     if (record.task.replyDeliveredAt !== null) return record.task;
 
     const nowIso = this.deps.clock.nowIso();
-    const beforeSubmit = await this.beforeSubmitNow(actor, record.task);
     const task = aiTaskPublicSchema.parse({
       ...record.task,
       replyDeliveredAt: nowIso,
@@ -1055,10 +1060,14 @@ export class FormalAiTaskService {
     return task;
   }
 
-  getTaskDetail(actor: ActorContext, taskId: string): AiTaskDetailData {
+  async getTaskDetail(actor: ActorContext, taskId: string): Promise<AiTaskDetailData> {
     const record = this.findRecord(actor, taskId);
     if (!record) {
       throw new FormalAiTaskError('NOT_FOUND', 'AI 任务不存在。', 404);
+    }
+    if (record.messages.some((message) => message.role === 'assistant')) {
+      const { resolution } = await this.currentTaskPolicy(actor, record.task);
+      requireUsableMode(resolution, record.task.modeAtSend);
     }
     return aiTaskDetailDataSchema.parse({
       task: record.task,
@@ -1092,7 +1101,7 @@ export class FormalAiTaskService {
     }
 
     this.assertChannelConfigured(actor, request.channel);
-    const { contextSnapshot, beforeSubmit, snapshotAt } =
+    const { contextSnapshot, beforeSubmit, snapshotAt, resolution } =
       await this.assembleContextSnapshot(actor, {
         attemptId: request.attemptId,
         questionId: request.questionId,
@@ -1101,6 +1110,7 @@ export class FormalAiTaskService {
           : { expectedRevision: request.questionRevisionId }),
         ...(request.purpose === undefined ? {} : { purpose: request.purpose }),
       });
+    const modeAtSend = requireUsableMode(resolution);
     const id = crypto.randomUUID();
     const task = aiTaskPublicSchema.parse({
       id,
@@ -1109,7 +1119,7 @@ export class FormalAiTaskService {
       questionRevisionId: contextSnapshot.questionRevisionId,
       channel: request.channel,
       status: 'created',
-      modeAtSend: DEFAULT_AI_TEACHER_MODE,
+      modeAtSend,
       question: request.question,
       beforeSubmit,
       contextVersion: contextVersionOf(contextSnapshot),

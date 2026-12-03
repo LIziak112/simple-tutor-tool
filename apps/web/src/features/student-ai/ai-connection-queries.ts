@@ -72,6 +72,7 @@ export function useCreateStudentAiConnection() {
     mutationFn: (request: AiConnectionCreateRequest) =>
       createStudentAiConnectionApi(request),
     onSuccess: apply,
+    gcTime: 0,
   });
 }
 
@@ -84,6 +85,7 @@ export function usePatchStudentAiConnection() {
     mutationFn: (input: { id: string; request: AiConnectionPatchRequest }) =>
       patchStudentAiConnectionApi(input.id, input.request),
     onSuccess: apply,
+    gcTime: 0,
   });
 }
 

@@ -23,6 +23,7 @@ import { ensureOuterSchema } from './outer-routes.js';
 import { getKvPref, setKvPref } from './host-kv-prefs.js';
 import { buildAiPromptSettings, saveAiPromptSettings, updateInkProfile, writeInkProfileSnapshot } from './host-account-preferences.js';
 import { ensureAssignmentSchema } from './assignment-schema.js';
+import { mountAiPolicyRoutes } from './ai-policy-service.js';
 import {
   analyticsQuerySchema,
   capabilityProfileSchema,
@@ -1246,24 +1247,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     return c.json({ ok: true, data: parsed.data });
   });
 
-  app.get('/api/teacher/ai/settings', (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const db = getDb();
-    ensureStageCSchema(db);
-    return c.json({ ok: true, data: getKvPref(db, auth.namespaceId, '__ns__', 'ai_settings', { enabled: false, allowStudentAi: true }) });
-  });
-
-  app.put('/api/teacher/ai/settings', async (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const db = getDb();
-    ensureStageCSchema(db);
-    setKvPref(db, auth.namespaceId, '__ns__', 'ai_settings', body.data, clock.nowIso());
-    return c.json({ ok: true, data: body.data });
-  });
+  mountAiPolicyRoutes({ app, getDb, clock, resolveTeacher, readJsonBounded });
 
   app.get('/api/teacher/ai/prompts', (c) => {
     const auth = requireTeacher(c);

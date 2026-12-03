@@ -358,11 +358,15 @@ describe("AiConnectionManager(SAI-18 学生连接设置)", () => {
     const { client, unmount } = renderManager();
     await createView();
     fillInappForm({ baseUrl: "https://keep.example.com/v1" });
+    expect(
+      client.getQueryData(["student", "ai-connection-draft"]),
+    ).toMatchObject({ apiKey: "" });
     unmount();
     const second = renderManager(client);
     expect(screen.getByLabelText("接口地址")).toHaveValue(
       "https://keep.example.com/v1",
     );
+    expect(screen.getByLabelText("API Key")).toHaveValue("");
     second.unmount();
     client.removeQueries({ queryKey: ["student"] });
     renderManager(client);

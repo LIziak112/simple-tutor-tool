@@ -669,6 +669,9 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     if (!isValidKernelId(transcriptId)) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid transcriptId.', retryable: false } }, 400);
     }
+    if (transcriptId.startsWith('ai_task_')) {
+      return c.json({ ok: false, error: { code: 'NOT_FOUND', message: 'Chat transcript not found.', retryable: false } }, 404);
+    }
     const learnerOpaqueId = resolveActorOpaqueId(auth.actor);
     const item = cognitiveStore.getChatTranscript(auth.actor.namespaceId, learnerOpaqueId, transcriptId);
     if (!item) {
