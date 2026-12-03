@@ -20,9 +20,10 @@ import type { ActorContext, Clock, NamespaceId, PrincipalId } from '@learning-ke
 import { TEACHER_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import { CourseLearningError, type CourseLearningService, courseDirectoryOrderSql } from './course-learning-service.js';
 import { ensureOuterSchema } from './outer-routes.js';
+import { getKvPref, setKvPref } from './host-kv-prefs.js';
+import { buildAiPromptSettings, saveAiPromptSettings, updateInkProfile, writeInkProfileSnapshot } from './host-account-preferences.js';
 import { ensureAssignmentSchema } from './assignment-schema.js';
 import {
-  aiPromptSettingsPutRequestSchema,
   analyticsQuerySchema,
   capabilityProfileSchema,
   courseOrderSchema,
@@ -41,7 +42,6 @@ import { HostLibraryService, ensureLibrarySchema } from './host-library-service.
 import { mountTeacherLibraryRoutes } from './teacher-library-routes.js';
 import type { HostMediaService } from './host-media-service.js';
 import {
-  buildAiPromptSettings,
   buildAnalyticsOverview,
   buildAnalyticsQuestions,
   buildAnalyticsStudent,
@@ -200,25 +200,7 @@ function toUuidLike(id: string): string {
 }
 
 
-export function getKvPref<T>(db: Database.Database, ns: string, scope: string, key: string, fallback: T): T {
-  const row = db
-    .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
-    .get(ns, scope, key) as { value_json: string } | undefined;
-  if (!row) return fallback;
-  try {
-    return JSON.parse(row.value_json) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-export function setKvPref(db: Database.Database, ns: string, scope: string, key: string, value: unknown, nowIso: string): void {
-  db.prepare(
-    `INSERT INTO host_kv_prefs (namespace_id, scope_id, pref_key, value_json, updated_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(namespace_id, scope_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-  ).run(ns, scope, key, JSON.stringify(value), nowIso);
-}
+export { getKvPref, setKvPref };
 
 const courseCreateSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
@@ -1157,9 +1139,13 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '笔迹预设参数无效。' }, 400);
     const db = getDb();
     ensureStageCSchema(db);
-    const cur = getKvPref<{ profiles: Array<Record<string, unknown>> }>(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] });
-    const profile = { id: crypto.randomUUID(), name: parsed.data.name, config: parsed.data.config, revision: 1, updatedAt: clock.nowIso() };
-    setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [...cur.profiles, profile] }, clock.nowIso());
+    const profile = db.transaction(() => {
+      const cur = getKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] as unknown[] });
+      const nowIso = clock.nowIso();
+      const created = { id: crypto.randomUUID(), ...parsed.data, revision: 1, updatedAt: nowIso };
+      setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [...cur.profiles, created] }, nowIso);
+      return created;
+    }).immediate();
     return c.json({ ok: true, data: profile }, 201);
   });
 
@@ -1172,12 +1158,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '笔迹预设参数无效。' }, 400);
     const db = getDb();
     ensureStageCSchema(db);
-    const cur = getKvPref<{ profiles: Array<Record<string, unknown>> }>(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] });
-    const idx = cur.profiles.findIndex((p) => p['id'] === c.req.param('id'));
-    if (idx < 0) return c.json({ ok: false, error: 'NOT_FOUND', message: '配置不存在。' }, 404);
-    const updated = { id: c.req.param('id'), name: parsed.data.name, config: parsed.data.config, revision: parsed.data.revision + 1, updatedAt: clock.nowIso() };
-    cur.profiles[idx] = updated;
-    setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', cur, clock.nowIso());
+    const updated = updateInkProfile(db, auth.namespaceId, auth.principalId, 'teacher', c.req.param('id'), parsed.data, clock.nowIso());
+    if (updated === 'missing') return c.json({ ok: false, error: 'NOT_FOUND', message: '配置不存在。' }, 404);
+    if (updated === 'stale') return c.json({ ok: false, error: 'INK_PROFILE_STALE', message: '配置已在其他页面被修改。' }, 409);
     return c.json({ ok: true, data: updated });
   });
 
@@ -1186,8 +1169,10 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
     ensureStageCSchema(db);
-    const cur = getKvPref<{ profiles: Array<Record<string, unknown>> }>(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] });
-    setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: cur.profiles.filter((p) => p['id'] !== c.req.param('id')) }, clock.nowIso());
+    db.transaction(() => {
+      const cur = getKvPref<{ profiles: Array<Record<string, unknown>> }>(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] });
+      setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: cur.profiles.filter((p) => p?.['id'] !== c.req.param('id')) }, clock.nowIso());
+    }).immediate();
     return c.json({ ok: true, data: null });
   });
 
@@ -1199,7 +1184,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const profiles = Array.isArray(body.data['profiles']) ? body.data['profiles'] : [];
     const db = getDb();
     ensureStageCSchema(db);
-    setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles }, clock.nowIso());
+    if (!writeInkProfileSnapshot(db, auth.namespaceId, auth.principalId, 'teacher', profiles, clock.nowIso())) {
+      return c.json({ ok: false, error: 'INK_PROFILE_STALE', message: '请重新载入后逐项修改配置。' }, 409);
+    }
     return c.json({ ok: true, data: { profiles } });
   });
 
@@ -1283,7 +1270,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
     ensureStageCSchema(db);
-    return c.json({ ok: true, data: buildAiPromptSettings(db, auth.namespaceId, '__ns__', 'teacher', clock.nowIso()) });
+    return c.json({ ok: true, data: buildAiPromptSettings(db, auth.namespaceId, '__ns__', 'teacher') });
   });
 
   app.put('/api/teacher/ai/prompts', async (c) => {
@@ -1293,19 +1280,10 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const db = getDb();
     ensureStageCSchema(db);
-    const nowIso = clock.nowIso();
-    const parsed = aiPromptSettingsPutRequestSchema.safeParse(body.data);
-    if (parsed.success) {
-      const current = getKvPref<Record<string, { body: string; updatedAt: string }>>(db, auth.namespaceId, '__ns__', 'ai_prompts_slots', {});
-      for (const u of parsed.data.updates) {
-        if (u.body === null) delete current[u.key];
-        else current[u.key] = { body: u.body, updatedAt: nowIso };
-      }
-      setKvPref(db, auth.namespaceId, '__ns__', 'ai_prompts_slots', current, nowIso);
-    } else {
-      setKvPref(db, auth.namespaceId, '__ns__', 'ai_prompts', body.data, nowIso);
-    }
-    return c.json({ ok: true, data: buildAiPromptSettings(db, auth.namespaceId, '__ns__', 'teacher', nowIso) });
+    const result = saveAiPromptSettings(db, auth.namespaceId, '__ns__', 'teacher', body.data, clock.nowIso());
+    if (result === 'invalid') return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '提示词参数无效。' }, 400);
+    if (result === 'stale') return c.json({ ok: false, error: 'AI_SETTINGS_STALE', message: '提示词已在其他页面被修改。' }, 409);
+    return c.json({ ok: true, data: result });
   });
 
   app.get('/api/teacher/api-token', (c) => {

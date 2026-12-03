@@ -189,23 +189,33 @@ export default function InkFeelPage({
     setStatus("");
   }
 
-  async function refresh() {
+  async function refresh(reload = false) {
     if (!account) return;
+    if (
+      reload &&
+      dirtyRef.current &&
+      !window.confirm("放弃未保存的调整并重新载入？")
+    ) return;
+    if (reload) setBusy(true);
     try {
       const list = await fetchInkProfiles(account);
       if (same(account)) {
         setProfiles(list);
         reconcileInkProfiles(list);
         setError("");
-        if (!dirtyRef.current && selected) {
+        if ((reload || !dirtyRef.current) && selected) {
           const current = list.find((p) => p.id === selected.id);
           setSelected(current ?? null);
           setName(current?.name ?? "");
           setConfig(current?.config ?? DEFAULT_INK_PROFILE_CONFIG);
+          setDirty(false);
+          setStatus("");
         }
       }
     } catch (e) {
       if (same(account)) setError(e instanceof Error ? e.message : "读取失败");
+    } finally {
+      if (reload) setBusy(false);
     }
   }
 
@@ -352,7 +362,7 @@ export default function InkFeelPage({
                   variant="outline"
                   className="min-h-10"
                   disabled={busy}
-                  onClick={() => choose(selected.id)}
+                  onClick={() => void refresh(true)}
                 >
                   重新载入配置
                 </Button>

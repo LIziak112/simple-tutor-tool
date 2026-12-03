@@ -177,3 +177,16 @@ it("任一区域加载失败时不能误报全部已保存", async () => {
   expect(screen.getByRole("button", { name: "保存 AI 设置" })).toBeDisabled();
   expect(screen.queryByText("当前 AI 设置已保存")).not.toBeInTheDocument();
 });
+
+it("AI 伴学策略未加载时可独立保存提示词", async () => {
+  vi.mocked(fetchTeacherAiSettingsApi).mockRejectedValue(new Error("策略读取失败"));
+  renderPanel();
+  fireEvent.click(await screen.findByText("AI 出题助手"));
+  fireEvent.change(screen.getByRole("textbox", { name: "出题助手开场指令提示词正文" }), {
+    target: { value: "自定义出题" },
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "保存提示词" }));
+  expect(await screen.findByText("提示词已保存")).toBeVisible();
+  expect(saveTeacherAiPromptsApi).toHaveBeenCalledTimes(1);
+  expect(saveTeacherAiSettingsApi).not.toHaveBeenCalled();
+});

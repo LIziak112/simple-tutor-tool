@@ -21,7 +21,6 @@ import { STUDENT_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclas
 import { ensureStageCSchema, getKvPref, setKvPref } from './teacher-portal-routes.js';
 import {
   AI_TASK_QUEUE_BUCKETS,
-  aiPromptSettingsPutRequestSchema,
   aiQueueSummaryDataSchema,
   aiStatusQuerySchema,
   aiTaskCreateRequestSchema,
@@ -43,14 +42,20 @@ import {
   type AssignmentStatus,
 } from '@tutor/contract';
 import {
-  buildAiPromptSettings,
   runIdToUuid,
   buildDeviceList,
   mergeStoredDevices,
   renameStoredDevice,
   revokeStoredDeviceSessions,
-  buildStudentQuickButtons,
 } from './contract-dto-builders.js';
+import {
+  buildAiPromptSettings,
+  buildStudentQuickButtons,
+  saveAiPromptSettings,
+  saveStudentQuickButtons,
+  updateInkProfile,
+  writeInkProfileSnapshot,
+} from './host-account-preferences.js';
 import { ensureAdvancedSchema, listDecryptedStudentAiConnections } from './advanced-portal-routes.js';
 import { readStudentLearning, selectLearningQuestion, studentRecordRows, studentWrongQuestions, studentNotebookQuestion, studentQuestionReviewFacts, type AuthorizeLearningRead } from './student-learning-reads.js';
 import {
@@ -1392,9 +1397,13 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const parsed = inkProfileWriteSchema.safeParse(body.data);
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '笔迹预设参数无效。' }, 400);
     const db = getDb();
-    const list = getKvPref<Array<Record<string, unknown>>>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
-    const profile = { id: crypto.randomUUID(), name: parsed.data.name, config: parsed.data.config, revision: 1, updatedAt: clock.nowIso() };
-    setKvPref(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', [...list, profile], clock.nowIso());
+    const profile = db.transaction(() => {
+      const list = getKvPref<unknown[]>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
+      const nowIso = clock.nowIso();
+      const created = { id: crypto.randomUUID(), ...parsed.data, revision: 1, updatedAt: nowIso };
+      setKvPref(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', [...list, created], nowIso);
+      return created;
+    }).immediate();
     return c.json({ ok: true, data: profile }, 201);
   });
 
@@ -1406,12 +1415,9 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const parsed = inkProfileUpdateSchema.safeParse(body.data);
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '笔迹预设参数无效。' }, 400);
     const db = getDb();
-    const list = getKvPref<Array<Record<string, unknown>>>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
-    const idx = list.findIndex((p: Record<string, unknown>) => p['id'] === c.req.param('id'));
-    if (idx < 0) return c.json({ ok: false, error: 'NOT_FOUND', message: '配置不存在。' }, 404);
-    const updated = { id: c.req.param('id'), name: parsed.data.name, config: parsed.data.config, revision: parsed.data.revision + 1, updatedAt: clock.nowIso() };
-    list[idx] = updated;
-    setKvPref(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', list, clock.nowIso());
+    const updated = updateInkProfile(db, auth.namespaceId, auth.principalId, 'student', c.req.param('id'), parsed.data, clock.nowIso());
+    if (updated === 'missing') return c.json({ ok: false, error: 'NOT_FOUND', message: '配置不存在。' }, 404);
+    if (updated === 'stale') return c.json({ ok: false, error: 'INK_PROFILE_STALE', message: '配置已在其他页面被修改。' }, 409);
     return c.json({ ok: true, data: updated });
   });
 
@@ -1419,8 +1425,10 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const db = getDb();
-    const list = getKvPref<Array<Record<string, unknown>>>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
-    setKvPref(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', list.filter((p: Record<string, unknown>) => p['id'] !== c.req.param('id')), clock.nowIso());
+    db.transaction(() => {
+      const list = getKvPref<Array<Record<string, unknown>>>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
+      setKvPref(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', list.filter((p) => p?.['id'] !== c.req.param('id')), clock.nowIso());
+    }).immediate();
     return c.json({ ok: true, data: null });
   });
 
@@ -1430,7 +1438,9 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const profiles = Array.isArray(body.data['profiles']) ? body.data['profiles'] : [];
-    setKvPref(getDb(), auth.namespaceId, auth.principalId, 'student_ink_profiles', profiles, clock.nowIso());
+    if (!writeInkProfileSnapshot(getDb(), auth.namespaceId, auth.principalId, 'student', profiles, clock.nowIso())) {
+      return c.json({ ok: false, error: 'INK_PROFILE_STALE', message: '请重新载入后逐项修改配置。' }, 409);
+    }
     return c.json({ ok: true, data: { profiles } });
   });
 
@@ -1868,7 +1878,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.get('/api/student/ai/prompts', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: buildAiPromptSettings(getDb(), auth.namespaceId, auth.principalId, 'student', clock.nowIso()) });
+    return c.json({ ok: true, data: buildAiPromptSettings(getDb(), auth.namespaceId, auth.principalId, 'student') });
   });
 
   app.put('/api/student/ai/prompts', async (c) => {
@@ -1876,26 +1886,16 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const db = getDb();
-    const nowIso = clock.nowIso();
-    const parsed = aiPromptSettingsPutRequestSchema.safeParse(body.data);
-    if (parsed.success) {
-      const current = getKvPref<Record<string, { body: string; updatedAt: string }>>(db, auth.namespaceId, auth.principalId, 'ai_prompts_slots', {});
-      for (const u of parsed.data.updates) {
-        if (u.body === null) delete current[u.key];
-        else current[u.key] = { body: u.body, updatedAt: nowIso };
-      }
-      setKvPref(db, auth.namespaceId, auth.principalId, 'ai_prompts_slots', current, nowIso);
-    } else {
-      setKvPref(db, auth.namespaceId, auth.principalId, 'student_ai_prompts', body.data, nowIso);
-    }
-    return c.json({ ok: true, data: buildAiPromptSettings(db, auth.namespaceId, auth.principalId, 'student', nowIso) });
+    const result = saveAiPromptSettings(getDb(), auth.namespaceId, auth.principalId, 'student', body.data, clock.nowIso());
+    if (result === 'invalid') return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '提示词参数无效。' }, 400);
+    if (result === 'stale') return c.json({ ok: false, error: 'AI_SETTINGS_STALE', message: '提示词已在其他页面被修改。' }, 409);
+    return c.json({ ok: true, data: result });
   });
 
   app.get('/api/student/ai/quick-buttons', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: buildStudentQuickButtons(getDb(), auth.namespaceId, auth.principalId, clock.nowIso()) });
+    return c.json({ ok: true, data: buildStudentQuickButtons(getDb(), auth.namespaceId, auth.principalId) });
   });
 
   app.put('/api/student/ai/quick-buttons', async (c) => {
@@ -1903,10 +1903,10 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const buttons = Array.isArray(body.data['buttons']) ? body.data['buttons'] : [];
-    const nowIso = clock.nowIso();
-    setKvPref(getDb(), auth.namespaceId, auth.principalId, 'student_ai_quick_buttons', buttons, nowIso);
-    return c.json({ ok: true, data: { buttons, updatedAt: nowIso } });
+    const result = saveStudentQuickButtons(getDb(), auth.namespaceId, auth.principalId, body.data, clock.nowIso());
+    if (result === 'invalid') return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '快捷按钮参数无效。' }, 400);
+    if (result === 'stale') return c.json({ ok: false, error: 'AI_SETTINGS_STALE', message: '快捷按钮已在其他页面被修改。' }, 409);
+    return c.json({ ok: true, data: result });
   });
 
   app.post('/api/student/learning-context/resolve', async (c) => {

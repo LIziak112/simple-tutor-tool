@@ -1,4 +1,7 @@
-import { AI_PROMPT_BODY_MAX_CHARS } from "@tutor/contract";
+import {
+  AI_PROMPT_BODY_MAX_CHARS,
+  type AiPromptSettingsData,
+} from "@tutor/contract";
 import { Loader2, RotateCcw, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -23,15 +26,19 @@ export function StudentAiPromptsSection({
 } = {}) {
   const promptsQuery = useStudentAiPrompts();
   const saveMutation = useSaveStudentAiPrompts();
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{
+    base: AiPromptSettingsData;
+    body: string;
+  } | null>(null);
   const [conflict, setConflict] = useState(false);
   const [saved, setSaved] = useState(false);
 
   const data = promptsQuery.data;
-  const slot = data?.slots[0];
+  const base = draft?.base ?? data;
+  const slot = base?.slots[0];
   const baselineBody = slot?.body ?? "";
-  const checked = draft ?? baselineBody;
-  const dirty = draft !== null && draft !== baselineBody;
+  const checked = draft?.body ?? baselineBody;
+  const dirty = checked !== baselineBody;
   const blankChanged = dirty && checked.trim().length === 0;
 
   useEffect(() => {
@@ -39,13 +46,14 @@ export function StudentAiPromptsSection({
   }, [dirty, onDirtyChange]);
 
   function setDraftValue(value: string): void {
-    setDraft(value);
+    if (base === undefined) return;
+    setDraft((previous) => ({ base: previous?.base ?? base, body: value }));
     setSaved(false);
     setConflict(false);
   }
 
   function handleSave(): void {
-    if (slot === undefined || data === undefined) return;
+    if (slot === undefined || base === undefined) return;
     saveMutation.mutate(
       {
         updates: [
@@ -55,7 +63,7 @@ export function StudentAiPromptsSection({
             body: checked.trim() === slot.defaultBody.trim() ? null : checked,
           },
         ],
-        baseUpdatedAt: data.updatedAt,
+        baseUpdatedAt: base.updatedAt,
       },
       {
         onSuccess: () => {
@@ -156,6 +164,7 @@ export function StudentAiPromptsSection({
                 onClick={() => {
                   setDraft(null);
                   setConflict(false);
+                  saveMutation.reset();
                   void promptsQuery.refetch();
                 }}
               >
