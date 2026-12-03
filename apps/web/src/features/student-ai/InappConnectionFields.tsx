@@ -91,9 +91,9 @@ export function InappConnectionFields({
   const credentialKey = JSON.stringify([
     connectionId,
     values.baseUrl,
-    values.apiKey,
+    credentialVersion.current,
   ]);
-  const probeKey = JSON.stringify([credentialKey, values.model]);
+  const probeKey = JSON.stringify([credentialKey, values.model, probeVersion.current]);
   const currentModels = modelResult?.key === credentialKey ? modelResult : null;
   const currentProbe = probeResult?.key === probeKey ? probeResult : null;
   const filteredModels =
@@ -132,6 +132,8 @@ export function InappConnectionFields({
     } catch (error) {
       if (version !== credentialVersion.current) return;
       setModelResult({ key: credentialKey, error: diagnosticError(error) });
+    } finally {
+      modelsMutation.reset();
     }
   }
 
@@ -160,6 +162,8 @@ export function InappConnectionFields({
         ok: false,
         text: diagnosticError(error),
       });
+    } finally {
+      probeMutation.reset();
     }
   }
 

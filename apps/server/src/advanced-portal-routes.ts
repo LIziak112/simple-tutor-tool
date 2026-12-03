@@ -8,11 +8,10 @@
  * - Multi-Teacher Admin Console (`/api/admin/overview`, `/api/admin/teachers/*`, `/api/admin/settings`)
  */
 import crypto from 'node:crypto';
-import net from 'node:net';
 import { HostAttachmentService, ensureHostAttachmentSchema } from './host-attachment-service.js';
 import { mountHostAttachmentRoutes } from './host-attachment-routes.js';
 import type Database from 'better-sqlite3';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import type { ActorContext, ActorOpaqueId, Clock, NamespaceId, PrincipalId } from '@learning-kernel/core';
 import type { SqliteAuthorityStore } from '@ownclass/authority-store';
@@ -22,6 +21,8 @@ import {
   AI_SHARE_DEFAULT_VALID_HOURS,
   AI_SHARE_MAX_VALID_HOURS,
   aiConnectionCreateRequestSchema,
+  aiConnectionModelsRequestSchema,
+  aiConnectionProbeRequestSchema,
   aiConnectionPatchRequestSchema,
   aiConnectionPublicSchema,
   aiConnectionVerifyStatusSchema,
@@ -29,6 +30,8 @@ import {
   learningPackExportRequestSchema,
   type AiConnectionCreateData,
   type AiConnectionPatchData,
+  type AiConnectionProbeData,
+  type AiConnectionTestData,
   type AiConnectionPublic,
 } from '@tutor/contract';
 import {
@@ -42,6 +45,9 @@ import { prepareLearningPack } from './learning-pack-export.js';
 import { createLearningPackZip } from './learning-pack-zip.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 import { ensureStageCSchema } from './teacher-portal-routes.js';
+import { fetchDiagnosticModels, isAllowedHttpsUrl, testDiagnosticModel } from './ai-provider-diagnostics.js';
+
+export { isAllowedHttpsUrl } from './ai-provider-diagnostics.js';
 
 export const ADVANCED_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS host_student_ai_connections (
@@ -97,104 +103,6 @@ export function ensureAdvancedSchema(db: Database.Database): void {
   ensureStageCSchema(db);
   db.exec(ADVANCED_SCHEMA_SQL);
   ensureHostAttachmentSchema(db);
-}
-
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split('.').map((n) => Number(n));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts as [number, number, number, number];
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
-  if (a === 169 && b === 254) return true; // link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 192 && b === 0) return true;
-  if (a === 198 && (b === 18 || b === 19)) return true;
-  if (a >= 224) return true; // multicast & reserved
-  return false;
-}
-
-function expandIpv6(raw: string): number[] | null {
-  let ip = raw.toLowerCase();
-  const zoneIdx = ip.indexOf('%');
-  if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
-  // Handle embedded IPv4 tail (e.g. ::ffff:127.0.0.1)
-  const lastColon = ip.lastIndexOf(':');
-  if (lastColon >= 0 && ip.slice(lastColon + 1).includes('.')) {
-    const ipv4 = ip.slice(lastColon + 1);
-    const octets = ipv4.split('.').map((n) => Number(n));
-    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
-    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
-    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
-    ip = `${ip.slice(0, lastColon)}:${hi}:${lo}`;
-  }
-  const halves = ip.split('::');
-  if (halves.length > 2) return null;
-  const left = halves[0] ? halves[0].split(':') : [];
-  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-  const missing = 8 - (left.length + right.length);
-  if (halves.length === 1 && missing !== 0) return null;
-  if (missing < 0) return null;
-  const full = [...left, ...Array<string>(missing).fill('0'), ...right];
-  if (full.length !== 8) return null;
-  const groups: number[] = [];
-  for (const g of full) {
-    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
-    groups.push(parseInt(g, 16));
-  }
-  return groups;
-}
-
-function isPrivateIpv6(ip: string): boolean {
-  const g = expandIpv6(ip);
-  if (!g) return true;
-  const isAllZero = g.every((x) => x === 0);
-  if (isAllZero) return true; // ::/128
-  const isLoopback = g.slice(0, 7).every((x) => x === 0) && g[7] === 1;
-  if (isLoopback) return true; // ::1/128
-  if ((g[0]! & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-  if ((g[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  if ((g[0]! & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // 2001:db8::/32
-  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return true; // NAT64
-  // IPv4-mapped ::ffff:0:0/96
-  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
-    const a = (g[6]! >> 8) & 0xff;
-    const b = g[6]! & 0xff;
-    const c = (g[7]! >> 8) & 0xff;
-    const d = g[7]! & 0xff;
-    return isPrivateIpv4(`${a}.${b}.${c}.${d}`);
-  }
-  return false;
-}
-
-export function isAllowedHttpsUrl(raw: string): boolean {
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    return false;
-  }
-  if (u.protocol !== 'https:') return false;
-  if (u.username || u.password) return false;
-  let host = u.hostname.toLowerCase();
-  if (host.startsWith('[') && host.endsWith(']')) {
-    host = host.slice(1, -1);
-  }
-  host = host.replace(/\.+$/, '');
-  if (!host) return false;
-  if (
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal')
-  ) {
-    return false;
-  }
-  const ipKind = net.isIP(host);
-  if (ipKind === 4) return !isPrivateIpv4(host);
-  if (ipKind === 6) return !isPrivateIpv6(host);
-  return true;
 }
 
 const EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString('hex');
@@ -295,6 +203,20 @@ const storedAiConnectionRowSchema = z
   })
   .strict();
 type StoredAiConnectionRow = z.infer<typeof storedAiConnectionRowSchema>;
+
+function readOwnedAiConnection(
+  db: Database.Database, namespaceId: string, studentId: string, id: string,
+): StoredAiConnectionRow | undefined {
+  return storedAiConnectionRowSchema.optional().parse(db.prepare(
+    `SELECT id, label, base_url, model_name, api_key_ciphertext, created_at, updated_at
+     FROM host_student_ai_connections WHERE id = ? AND namespace_id = ? AND student_id = ?`,
+  ).get(id, namespaceId, studentId));
+}
+
+function sameDiagnosticBaseUrl(left: string, right: string): boolean {
+  if (!isAllowedHttpsUrl(left) || !isAllowedHttpsUrl(right)) return false;
+  return new URL(left).href.replace(/\/+$/, '') === new URL(right).href.replace(/\/+$/, '');
+}
 
 function storedAiConnectionChannel(
   row: Pick<StoredAiConnectionRow, 'base_url'>
@@ -607,6 +529,103 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     return c.json({ ok: true, data }, 201);
   });
 
+  const connectionsPath = '/api/student/ai/connections';
+  app.post(`${connectionsPath}/:id/test`, async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const auth = requireStudent(c);
+    if (!auth) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const id = z.uuid().safeParse(c.req.param('id'));
+    if (!id.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '连接 ID 无效。' }, 400);
+    const row = readOwnedAiConnection(getDb(), auth.namespaceId, auth.principalId, id.data);
+    if (!row) return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 连接不存在。' }, 404);
+    if (storedAiConnectionChannel(row) !== 'inapp') {
+      return c.json({ ok: false, error: 'AI_CONNECTION_INVALID', message: '只支持测试页内 AI 连接。' }, 400);
+    }
+
+    const apiKey = decryptSecret(row.api_key_ciphertext);
+    const verified = apiKey !== null && await testDiagnosticModel(row.base_url, apiKey, row.model_name);
+    const testedAt = clock.nowIso();
+    const data: AiConnectionTestData = apiKey === null
+      ? { verifyStatus: 'needs_rekey', verifiedAt: null, message: '请重新保存 API Key 后再测试。' }
+      : verified
+        ? { verifyStatus: 'verified', verifiedAt: testedAt, message: '连接成功，已收到模型回复。' }
+        : { verifyStatus: 'failed', verifiedAt: null, message: '连接失败，请检查接口地址、密钥和模型。' };
+
+    const db = getDb();
+    const applied = db.transaction(() => {
+      const current = readOwnedAiConnection(db, auth.namespaceId, auth.principalId, id.data);
+      if (!current) return 'missing';
+      const meta = parseStoredAiConnectionMeta(current);
+      if (current.base_url !== row.base_url || current.model_name !== row.model_name ||
+          current.api_key_ciphertext !== row.api_key_ciphertext ||
+          meta.imageCapability !== parseStoredAiConnectionMeta(row).imageCapability) {
+        return 'changed';
+      }
+      db.prepare(
+        `UPDATE host_student_ai_connections SET label = ?, updated_at = ?
+         WHERE id = ? AND namespace_id = ? AND student_id = ?`,
+      ).run(
+        JSON.stringify({ ...meta, verifyStatus: data.verifyStatus, verifiedAt: data.verifiedAt }),
+        testedAt, id.data, auth.namespaceId, auth.principalId,
+      );
+      return 'saved';
+    }).immediate();
+    if (applied === 'missing') return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 连接不存在。' }, 404);
+    if (applied === 'changed') {
+      return c.json({ ok: false, error: 'CONCURRENCY_CONFLICT', message: '测试期间配置已更改，请重新测试。' }, 409);
+    }
+    return c.json({ ok: true, data });
+  });
+
+  const draftDiagnostic = (probe: boolean) => async (c: Context) => {
+    c.header('Cache-Control', 'no-store');
+    const auth = requireStudent(c);
+    if (!auth) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const parsed = (probe ? aiConnectionProbeRequestSchema : aiConnectionModelsRequestSchema).safeParse(body.data);
+    if (!parsed.success || !isAllowedHttpsUrl(parsed.data.baseUrl)) {
+      return c.json({ ok: false, error: 'AI_CONNECTION_INVALID', message: '请填写公开 HTTPS 接口和有效的连接配置。' }, 400);
+    }
+
+    const input = parsed.data;
+    let apiKey = input.apiKey;
+    if (input.connectionId !== undefined) {
+      const row = readOwnedAiConnection(getDb(), auth.namespaceId, auth.principalId, input.connectionId);
+      if (!row) return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 连接不存在。' }, 404);
+      if (storedAiConnectionChannel(row) !== 'inapp') {
+        return c.json({ ok: false, error: 'AI_CONNECTION_INVALID', message: '请选择页内 AI 连接。' }, 400);
+      }
+      if (apiKey === undefined && sameDiagnosticBaseUrl(input.baseUrl, row.base_url)) {
+        apiKey = decryptSecret(row.api_key_ciphertext) ?? undefined;
+      }
+    }
+    if (apiKey === undefined) {
+      return c.json({ ok: false, error: 'AI_CONNECTION_INVALID', message: '请重新填写此接口地址的 API Key。' }, 400);
+    }
+
+    if ('model' in input && typeof input.model === 'string') {
+      const start = performance.now();
+      const verified = await testDiagnosticModel(input.baseUrl, apiKey, input.model);
+      const data: AiConnectionProbeData = {
+        verifyStatus: verified ? 'verified' : 'failed',
+        verifiedAt: verified ? clock.nowIso() : null,
+        message: verified ? '已收到模型回复，当前配置尚未保存。' : '连接失败，请检查接口地址、密钥和模型。',
+        durationMs: Math.max(0, Math.floor(performance.now() - start)),
+      };
+      return c.json({ ok: true, data });
+    }
+
+    try {
+      const models = await fetchDiagnosticModels(input.baseUrl, apiKey);
+      return c.json({ ok: true, data: { models, fetchedAt: clock.nowIso() } });
+    } catch {
+      return c.json({ ok: false, error: 'AI_OUTBOUND_FAILED', message: '无法读取模型列表，请检查接口地址和密钥。' }, 502);
+    }
+  };
+  app.post(`${connectionsPath}/models`, draftDiagnostic(false));
+  app.post(`${connectionsPath}/probe`, draftDiagnostic(true));
+
   app.patch('/api/student/ai/connections/:id', async (c) => {
     const auth = requireStudent(c);
     if (!auth) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
@@ -622,19 +641,10 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
 
     const db = getDb();
     ensureAdvancedSchema(db);
-    const rowResult = storedAiConnectionRowSchema.safeParse(
-      db
-        .prepare(
-          `SELECT id, label, base_url, model_name, api_key_ciphertext, created_at, updated_at
-           FROM host_student_ai_connections
-           WHERE id = ? AND namespace_id = ? AND student_id = ?`
-        )
-        .get(c.req.param('id'), auth.namespaceId, auth.principalId)
-    );
-    if (!rowResult.success) {
+    const row = readOwnedAiConnection(db, auth.namespaceId, auth.principalId, c.req.param('id'));
+    if (!row) {
       return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 连接不存在。' }, 404);
     }
-    const row = rowResult.data;
     const storedChannel = storedAiConnectionChannel(row);
     if (parsed.data.channel !== storedChannel) {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '连接类型不可修改。' }, 400);
@@ -653,6 +663,9 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
             { ok: false, error: 'VALIDATION_ERROR', message: 'baseUrl must be a public https:// URL.' },
             400
           );
+        }
+        if (parsed.data.baseUrl !== undefined && !sameDiagnosticBaseUrl(baseUrl, row.base_url) && parsed.data.apiKey === undefined) {
+          return c.json({ ok: false, error: 'AI_CONNECTION_INVALID', message: '接口地址已更改，请重新填写 API Key。' }, 400);
         }
         const model = parsed.data.model ?? row.model_name;
         const imageCapability = parsed.data.imageCapability ?? currentMeta.imageCapability ?? 'unknown';
@@ -835,6 +848,9 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
         return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 任务不存在。' }, 404);
       }
       const d = item.content as Record<string, unknown>;
+      if (d['kind'] !== 'student_ai_task') {
+        return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 任务不存在。' }, 404);
+      }
       return c.json({
         ok: true,
         data: {
@@ -871,6 +887,9 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
       if (item && item.content && typeof item.content === 'object') {
         const nowIso = clock.nowIso();
         const d = item.content as Record<string, unknown>;
+        if (d['kind'] !== 'student_ai_task') {
+          return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 任务不存在。' }, 404);
+        }
         cognitiveStore.saveChatTranscript({
           transcriptId: `ai_task_${taskId}`,
           namespaceId: auth.namespaceId,

@@ -94,13 +94,11 @@ export function AiConnectionManager() {
   const from = aiDisplayReturnTo(routes, searchParams.get("from"));
   const queryClient = useQueryClient();
 
-  // 草稿经 queryClient 缓存读回(gcTime Infinity):切页/卸载重挂不丢,
-  // 登出 removeQueries(["student"]) 随账号缓存隔离归零(同快捷按钮纪律)
-  const [draft, setDraft] = useState<ConnectionDraft>(
-    () =>
-      queryClient.getQueryData<ConnectionDraft>(studentAiConnectionDraftKey) ??
-      EMPTY_DRAFT,
-  );
+  // API Key stays in the mounted form while other draft fields can survive navigation.
+  const [draft, setDraft] = useState<ConnectionDraft>(() => ({
+    ...(queryClient.getQueryData<ConnectionDraft>(studentAiConnectionDraftKey) ?? EMPTY_DRAFT),
+    apiKey: "",
+  }));
   const [view, setView] = useState<"overview" | "form" | "detail">(() =>
     draft.touched || draft.editingId !== null ? "form" : "overview",
   );
@@ -143,7 +141,7 @@ export function AiConnectionManager() {
     });
   }, [queryClient]);
   useEffect(() => {
-    queryClient.setQueryData(studentAiConnectionDraftKey, draft);
+    queryClient.setQueryData(studentAiConnectionDraftKey, { ...draft, apiKey: "" });
   }, [queryClient, draft]);
   useEffect(() => {
     if (!draft.touched) return;
@@ -293,6 +291,7 @@ export function AiConnectionManager() {
               tone: "error",
               text: `${errorTextOf(error, "网络异常")}。更改仍保留,请重试保存。`,
             }),
+          onSettled: () => patchMutation.reset(),
         },
       );
       return;
@@ -309,6 +308,7 @@ export function AiConnectionManager() {
           tone: "error",
           text: `${errorTextOf(error, "网络异常")}。填写的内容仍保留,请调整后重试。`,
         }),
+      onSettled: () => createMutation.reset(),
     });
   }
 
