@@ -76,3 +76,33 @@ test('legacy ops restore rejects a valid snapshot before touching storage or the
     await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   }
 });
+
+test('first-run CLI rejects restore before initializing ops configuration', t => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-ops-first-run-'));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  fs.cpSync(new URL('../../ops/', import.meta.url), path.join(project, 'ops'), { recursive: true });
+  const shared = path.join(project, 'data-v3', 'shared');
+  fs.mkdirSync(shared, { recursive: true });
+  fs.writeFileSync(path.join(shared, 'lesson.md'), '# Sample lesson');
+
+  const cli = (...args) => spawnSync(process.execPath, ['ops/cli.mjs', ...args], {
+    cwd: project, encoding: 'utf8', timeout: 15_000,
+  });
+  const before = readTree(project);
+  for (const args of [['restore', 'backup-synthetic'], ['restore']]) {
+    const result = cli(...args);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /教师端「设置 → 备份与恢复」/);
+    assert.deepEqual(fs.readdirSync(project).sort(), ['data-v3', 'ops']);
+    assert.deepEqual(readTree(project), before);
+  }
+
+  const backup = cli('backup');
+  assert.equal(backup.status, 0, backup.stderr);
+  const backupId = backup.stdout.match(/backup-[\d_-]+[a-f0-9]{4}/)?.[0];
+  assert.ok(backupId, backup.stdout);
+  const list = cli('list-backups');
+  assert.equal(list.status, 0, list.stderr);
+  assert.ok(list.stdout.includes(backupId), list.stdout);
+  assert.equal(verifyBackupIntegrity(project, backupId).ok, true);
+});
