@@ -12,7 +12,7 @@ import net from 'node:net';
 import { HostAttachmentService, ensureHostAttachmentSchema } from './host-attachment-service.js';
 import { mountHostAttachmentRoutes } from './host-attachment-routes.js';
 import type Database from 'better-sqlite3';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import type { ActorContext, ActorOpaqueId, Clock, NamespaceId, PrincipalId } from '@learning-kernel/core';
 import type { SqliteAuthorityStore } from '@ownclass/authority-store';
@@ -21,6 +21,11 @@ import {
   AI_MCP_TOKEN_BYTES,
   AI_SHARE_DEFAULT_VALID_HOURS,
   AI_SHARE_MAX_VALID_HOURS,
+  adminTeacherCreateRequestSchema,
+  adminTeacherListQuerySchema,
+  adminTeacherResetPasswordRequestSchema,
+  adminTeacherUpdateRequestSchema,
+  type AdminTeacherSummary,
   aiConnectionCreateRequestSchema,
   aiConnectionPatchRequestSchema,
   aiConnectionPublicSchema,
@@ -40,6 +45,8 @@ import { SharedContentService } from './shared-content-service.js';
 import { mountAdminSharedRoutes } from './shared-content-routes.js';
 import { prepareLearningPack } from './learning-pack-export.js';
 import { createLearningPackZip } from './learning-pack-zip.js';
+import { publicHostId } from './contract-dto-builders.js';
+import { hashHostPassword } from './password-auth.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 import { ensureStageCSchema } from './teacher-portal-routes.js';
 
@@ -237,10 +244,6 @@ export function decryptSecret(encoded: string): string | null {
   }
 }
 
-function hashPassword(password: string, saltHex: string): string {
-  return crypto.scryptSync(password, saltHex, 64).toString('hex');
-}
-
 function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
   if (!cookieHeader) return null;
   for (const part of cookieHeader.split(';')) {
@@ -407,12 +410,6 @@ function clearDefaultStudentAiConnections(
 const createAiTaskSchema = z.object({
   connectionId: z.string().max(128).optional().nullable(),
   prompt: z.string().trim().min(1).max(4000),
-});
-
-const adminTeacherCreateSchema = z.object({
-  loginName: z.string().trim().min(3).max(64).regex(/^[a-zA-Z0-9._-]+$/),
-  password: z.string().min(8).max(128),
-  isAdmin: z.boolean().optional(),
 });
 
 const adminSettingsPatchSchema = z.object({
@@ -1018,117 +1015,190 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     });
   });
 
+  const teacherSelect = `
+    SELECT a.account_id, a.username, a.created_at, d.disabled_at, adm.account_id AS admin_id,
+           kv.value_json AS account_kind_json,
+           (SELECT COUNT(*) FROM host_students s WHERE s.namespace_id = a.namespace_id) AS student_count
+    FROM host_accounts a
+    LEFT JOIN host_disabled_accounts d ON a.account_id = d.account_id
+    LEFT JOIN host_admin_accounts adm ON a.account_id = adm.account_id
+    LEFT JOIN host_kv_prefs kv
+      ON kv.namespace_id = a.namespace_id AND kv.scope_id = a.account_id AND kv.pref_key = 'account_kind'
+    WHERE a.role = 'teacher'`;
+  const teacherRow = z.object({
+    account_id: z.string(), username: z.string(), created_at: z.string(), disabled_at: z.string().nullable(),
+    admin_id: z.string().nullable(), account_kind_json: z.string().nullable(), student_count: z.number(),
+  });
+  const teacherSummary = (row: z.infer<typeof teacherRow>): AdminTeacherSummary => {
+    const isPersonal = row.account_kind_json === '"personal"';
+    return {
+      id: publicHostId(row.account_id), loginName: row.username, createdAt: row.created_at,
+      isAdmin: row.admin_id !== null || adminPrincipalIds.has(row.account_id),
+      accountKind: isPersonal ? 'personal' : 'class',
+      disabledAt: row.disabled_at, studentCount: row.student_count,
+    };
+  };
+  const readTeacher = (db: Database.Database, id: string) => {
+    const row = teacherRow.optional().parse(db.prepare(teacherSelect + ' AND a.account_id = ?').get(id));
+    return row && teacherSummary(row);
+  };
+  const resolveTeacherId = (db: Database.Database, id: string): string | undefined => {
+    const teacherIds = z.object({ account_id: z.string() });
+    const exact = db.prepare("SELECT account_id FROM host_accounts WHERE role = 'teacher' AND account_id = ?").get(id);
+    if (exact) return teacherIds.parse(exact).account_id;
+    // SDK-created accounts predate UUID route IDs. Match their public alias without modifying the account or its namespace.
+    const rows = teacherIds.array().parse(db.prepare("SELECT account_id FROM host_accounts WHERE role = 'teacher'").all());
+    return rows.find((row) => publicHostId(row.account_id) === id)?.account_id;
+  };
+  const activeAdmins = (db: Database.Database) => {
+    const rows = z.array(z.object({ account_id: z.string(), admin_id: z.string().nullable() })).parse(db.prepare(
+      `SELECT a.account_id, adm.account_id AS admin_id FROM host_accounts a
+       LEFT JOIN host_admin_accounts adm ON a.account_id = adm.account_id
+       WHERE a.role = 'teacher' AND NOT EXISTS
+         (SELECT 1 FROM host_disabled_accounts d WHERE d.account_id = a.account_id)`
+    ).all());
+    return rows.filter((row) => row.admin_id !== null || adminPrincipalIds.has(row.account_id)).length;
+  };
+  const adminDenied = (c: Context) =>
+    requireTeacher(c) || requireStudent(c)
+      ? c.json({ ok: false, error: 'ADMIN_ONLY', message: '需要系统管理员权限。' }, 403)
+      : c.json({ ok: false, error: 'UNAUTHORIZED', message: '请先登录。' }, 401);
+  const teacherMissing = (c: Context) =>
+    c.json({ ok: false, error: 'TEACHER_NOT_FOUND', message: '教师账号不存在。' }, 404);
+  const loginNameConflict = (c: Context) =>
+    c.json({ ok: false, error: 'TEACHER_LOGIN_EXISTS', message: '登录名已存在。' }, 409);
+  const lastAdmin = (c: Context) =>
+    c.json({ ok: false, error: 'LAST_ADMIN', message: '必须保留至少一位活跃管理员。' }, 409);
+
   app.get('/api/admin/teachers', (c) => {
-    const auth = requireAdmin(c);
-    if (!auth) return c.json({ ok: false, error: 'ADMIN_ONLY', message: '需要系统管理员权限。' }, 403);
-    const db = getDb();
-    ensureAdvancedSchema(db);
-    const statusFilter = c.req.query('status') ?? 'all';
-    const rows = db
-      .prepare(
-        `SELECT a.account_id, a.namespace_id, a.username, a.created_at, d.disabled_at,
-                kv.value_json AS account_kind_json,
-                (SELECT COUNT(1) FROM host_students s WHERE s.namespace_id = a.namespace_id) AS student_count
-         FROM host_accounts a
-         LEFT JOIN host_disabled_accounts d ON a.account_id = d.account_id
-         LEFT JOIN host_kv_prefs kv ON kv.namespace_id = a.namespace_id AND kv.scope_id = a.account_id AND kv.pref_key = 'account_kind'
-         WHERE a.role = 'teacher'
-         ORDER BY a.created_at DESC`
-      )
-      .all() as Array<{ account_id: string; namespace_id: string; username: string; created_at: string; disabled_at: string | null; account_kind_json: string | null; student_count: number }>;
-    const filtered = rows.filter((r) => {
-      if (statusFilter === 'disabled') return r.disabled_at !== null;
-      if (statusFilter === 'active') return r.disabled_at === null;
-      return true;
-    });
-    return c.json({
-      ok: true,
-      data: {
-        teachers: filtered.map((r) => {
-          const isPersonal = r.account_kind_json === '"personal"';
-          return {
-            id: r.account_id,
-            loginName: r.username,
-            isAdmin: isAdminPrincipal(r.account_id),
-            accountKind: isPersonal ? ('personal' as const) : ('class' as const),
-            disabledAt: r.disabled_at,
-            createdAt: r.created_at,
-            studentCount: isPersonal ? 0 : (r.student_count ?? 0),
-          };
-        }),
-      },
-    });
+    if (!requireAdmin(c)) return adminDenied(c);
+    const query = adminTeacherListQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '无效的账号状态筛选。' }, 400);
+    const { status } = query.data;
+    const rows = teacherRow.array().parse(getDb().prepare(teacherSelect + ' ORDER BY a.created_at DESC').all());
+    const teachers = rows.filter((row) =>
+      status === 'all' || (status === 'disabled') === (row.disabled_at !== null),
+    ).map(teacherSummary);
+    return c.json({ ok: true, data: { teachers } });
   });
 
   mountAdminSharedRoutes({ app, shared: adminShared, resolveAdmin: requireAdmin });
 
   app.post('/api/admin/teachers', async (c) => {
-    const auth = requireAdmin(c);
-    if (!auth) return c.json({ ok: false, error: 'FORBIDDEN', message: '需要系统管理员权限。' }, 403);
+    if (!requireAdmin(c)) return adminDenied(c);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
-    const parsed = adminTeacherCreateSchema.safeParse(body.data);
+    const parsed = adminTeacherCreateRequestSchema.safeParse(body.data);
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '教师参数无效。' }, 400);
+    const { loginName, password } = parsed.data;
     const db = getDb();
-    ensureAdvancedSchema(db);
-    const dup = db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(parsed.data.loginName);
-    if (dup) return c.json({ ok: false, error: 'CONFLICT', message: '登录名已存在。' }, 409);
+    return db.transaction(() => {
+      if (!requireAdmin(c)) return adminDenied(c);
+      if (db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(loginName)) return loginNameConflict(c);
 
-    const accountId = crypto.randomUUID();
-    const namespaceId = `ns_${accountId.replace(/-/g, '').slice(0, 16)}`;
-    const salt = crypto.randomBytes(16).toString('hex');
-    const pwHash = hashPassword(parsed.data.password, salt);
-    const nowIso = clock.nowIso();
-    const grantAdmin = parsed.data.isAdmin === true;
-    db.prepare(
-      `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
-       VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)`
-    ).run(accountId, namespaceId, parsed.data.loginName, salt, pwHash, parsed.data.loginName, nowIso);
-    if (grantAdmin) {
-      db.prepare('INSERT OR IGNORE INTO host_admin_accounts (account_id, granted_at) VALUES (?, ?)').run(accountId, nowIso);
-    }
-    return c.json(
-      { ok: true, data: { id: accountId, loginName: parsed.data.loginName, isAdmin: grantAdmin, accountKind: 'class', disabledAt: null, createdAt: nowIso } },
-      201
-    );
+      const accountId = crypto.randomUUID();
+      const namespaceId = `ns_${accountId.replace(/-/g, '').slice(0, 16)}`;
+      const effectivePassword = password ?? crypto.randomBytes(9).toString('base64url');
+      const initialPassword = password === undefined ? effectivePassword : null;
+      const salt = crypto.randomBytes(16).toString('hex');
+      const pwHash = hashHostPassword(effectivePassword, salt);
+      db.prepare(
+        `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
+         VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)`
+      ).run(accountId, namespaceId, loginName, salt, pwHash, loginName, clock.nowIso());
+      c.header('Cache-Control', 'no-store');
+      return c.json({ ok: true, data: { teacher: readTeacher(db, accountId), initialPassword } }, 201);
+    }).immediate();
+  });
+
+  app.patch('/api/admin/teachers/:id', async (c) => {
+    if (!requireAdmin(c)) return adminDenied(c);
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
+    const parsed = adminTeacherUpdateRequestSchema.safeParse(body.data);
+    if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '教师参数无效。' }, 400);
+    const { loginName, isAdmin } = parsed.data;
+    const db = getDb();
+    return db.transaction(() => {
+      if (!requireAdmin(c)) return adminDenied(c);
+      const id = resolveTeacherId(db, c.req.param('id'));
+      if (!id) return teacherMissing(c);
+      const target = readTeacher(db, id);
+      if (!target) return teacherMissing(c);
+      if (isAdmin !== undefined && target.accountKind === 'personal') {
+        return c.json({ ok: false, error: 'PERSONAL_ACCOUNT_RESTRICTED', message: '个人账号不能更改管理员权限。' }, 409);
+      }
+      if (isAdmin === false && target.isAdmin) {
+        if (adminPrincipalIds.has(id)) {
+          return c.json({ ok: false, error: 'ADMIN_ONLY', message: '不能撤销由主机配置授予的管理员权限。' }, 403);
+        }
+        if (target.disabledAt === null && activeAdmins(db) <= 1) return lastAdmin(c);
+      }
+      if (loginName !== undefined && loginName !== target.loginName) {
+        if (db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(loginName)) return loginNameConflict(c);
+        db.prepare('UPDATE host_accounts SET username = ? WHERE account_id = ?').run(loginName, id);
+      }
+      if (isAdmin === true) {
+        db.prepare('INSERT OR IGNORE INTO host_admin_accounts (account_id, granted_at) VALUES (?, ?)').run(id, clock.nowIso());
+      } else if (isAdmin === false) {
+        db.prepare('DELETE FROM host_admin_accounts WHERE account_id = ?').run(id);
+      }
+      return c.json({ ok: true, data: readTeacher(db, id) });
+    }).immediate();
+  });
+
+  app.post('/api/admin/teachers/:id/reset-password', async (c) => {
+    if (!requireAdmin(c)) return adminDenied(c);
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
+    const parsed = adminTeacherResetPasswordRequestSchema.safeParse(body.data);
+    if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '密码参数无效。' }, 400);
+    const db = getDb();
+    return db.transaction(() => {
+      if (!requireAdmin(c)) return adminDenied(c);
+      const id = resolveTeacherId(db, c.req.param('id'));
+      if (!id) return teacherMissing(c);
+      if (adminPrincipalIds.has(id)) {
+        return c.json({ ok: false, error: 'BACKUP_OPERATOR_PASSWORD_PROTECTED', message: '主机配置的备份操作员密码受保护。' }, 403);
+      }
+      const password = parsed.data.password ?? crypto.randomBytes(9).toString('base64url');
+      const salt = crypto.randomBytes(16).toString('hex');
+      db.prepare('UPDATE host_accounts SET password_salt = ?, password_hash = ? WHERE account_id = ?')
+        .run(salt, hashHostPassword(password, salt), id);
+      sessionStore.revokeBySubject('teacher', id);
+      c.header('Cache-Control', 'no-store');
+      return c.json({ ok: true, data: { password } });
+    }).immediate();
   });
 
   app.post('/api/admin/teachers/:id/disable', (c) => {
-    const auth = requireAdmin(c);
-    if (!auth) return c.json({ ok: false, error: 'FORBIDDEN', message: '需要系统管理员权限。' }, 403);
     const db = getDb();
-    ensureAdvancedSchema(db);
-    const targetId = c.req.param('id');
-    if (targetId === auth.principalId) {
-      return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '不能禁用当前登录的管理员账号。' }, 400);
-    }
-    const exists = db.prepare("SELECT 1 FROM host_accounts WHERE account_id = ? AND role = 'teacher'").get(targetId);
-    if (!exists) {
-      return c.json({ ok: false, error: 'NOT_FOUND', message: '教师账号不存在。' }, 404);
-    }
-    if (isAdminPrincipal(targetId)) {
-      const teachers = db
-        .prepare(
-          `SELECT a.account_id FROM host_accounts a
-           LEFT JOIN host_disabled_accounts d ON a.account_id = d.account_id
-           WHERE a.role = 'teacher' AND d.account_id IS NULL`
-        )
-        .all() as Array<{ account_id: string }>;
-      const activeAdmins = teachers.filter((t) => isAdminPrincipal(t.account_id));
-      if (activeAdmins.length <= 1) {
-        return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '不能禁用最后一个活跃管理员账号。' }, 400);
+    return db.transaction(() => {
+      const auth = requireAdmin(c);
+      if (!auth) return adminDenied(c);
+      const id = resolveTeacherId(db, c.req.param('id'));
+      if (!id) return teacherMissing(c);
+      if (id === auth.principalId) {
+        return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '不能禁用当前登录的管理员账号。' }, 400);
       }
-    }
-    db.prepare('INSERT OR REPLACE INTO host_disabled_accounts (account_id, disabled_at) VALUES (?, ?)').run(targetId, clock.nowIso());
-    sessionStore.revokeBySubject('teacher', targetId);
-    return c.json({ ok: true, data: null });
+      const target = readTeacher(db, id);
+      if (!target) return teacherMissing(c);
+      if (target.isAdmin && target.disabledAt === null && activeAdmins(db) <= 1) return lastAdmin(c);
+      db.prepare('INSERT OR IGNORE INTO host_disabled_accounts (account_id, disabled_at) VALUES (?, ?)').run(id, clock.nowIso());
+      sessionStore.revokeBySubject('teacher', id);
+      return c.json({ ok: true, data: readTeacher(db, id) });
+    }).immediate();
   });
 
   app.post('/api/admin/teachers/:id/enable', (c) => {
-    const auth = requireAdmin(c);
-    if (!auth) return c.json({ ok: false, error: 'FORBIDDEN', message: '需要系统管理员权限。' }, 403);
-    getDb().prepare('DELETE FROM host_disabled_accounts WHERE account_id = ?').run(c.req.param('id'));
-    return c.json({ ok: true, data: null });
+    const db = getDb();
+    return db.transaction(() => {
+      if (!requireAdmin(c)) return adminDenied(c);
+      const id = resolveTeacherId(db, c.req.param('id'));
+      if (!id) return teacherMissing(c);
+      db.prepare('DELETE FROM host_disabled_accounts WHERE account_id = ?').run(id);
+      return c.json({ ok: true, data: readTeacher(db, id) });
+    }).immediate();
   });
 
   const readAdminSettings = (db: Database.Database): { allowRegistration: boolean; personalInviteCode: string | null } => {

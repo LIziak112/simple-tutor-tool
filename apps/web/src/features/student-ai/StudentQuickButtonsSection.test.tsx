@@ -275,7 +275,7 @@ describe("StudentQuickButtonsSection（SAI-08 快捷按钮管理）", () => {
     );
   });
 
-  it("后台 refetch 不覆盖未保存草稿；卸载重挂草稿仍在", async () => {
+  it("后台 refetch 与重挂均保留草稿和原始版本", async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -294,12 +294,21 @@ describe("StudentQuickButtonsSection（SAI-08 快捷按钮管理）", () => {
       ).toMatchObject({ updatedAt: "2026-10-15T00:00:03.000Z" }),
     );
     expect(screen.getByLabelText("第 1 项按钮名称")).toHaveValue("离线草稿");
-    // 卸载重挂：草稿从 queryClient 缓存恢复
+    mockedFetch.mockResolvedValue({
+      buttons: [],
+      updatedAt: "2026-10-15T00:00:03.000Z",
+    });
     first.unmount();
     renderSection(client);
     expect(await screen.findByLabelText("第 1 项按钮名称")).toHaveValue(
       "离线草稿",
     );
+    mockedSave.mockRejectedValueOnce(new ApiError("AI_SETTINGS_STALE", "已在其他页面被修改", 409));
+    fireEvent.click(screen.getByRole("button", { name: "保存快捷按钮" }));
+    expect(
+      await screen.findByRole("button", { name: "放弃本地更改并重新加载" }),
+    ).toBeVisible();
+    expect(mockedSave.mock.calls[0]?.[0]?.baseUpdatedAt).toBe(UNSET.updatedAt);
   });
 
   it("加载失败提供重新加载；保存失败保留编辑可重试", async () => {

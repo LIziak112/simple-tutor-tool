@@ -41,14 +41,18 @@ const GROUP_ORDER: ReadonlyArray<AiPromptSlotState["group"]> = [
   "review-pack",
 ];
 
-/** 本地草稿：槽位键 → 正文（与 baseline 同形；null = 无草稿） */
-type PromptsDraft = Record<string, string>;
+type PromptBodies = Record<string, string>;
+
+type PromptsDraft = {
+  base: AiPromptSettingsData;
+  bodies: PromptBodies;
+};
 
 function toBaseline(data: AiPromptSettingsData): {
-  bodies: PromptsDraft;
+  bodies: PromptBodies;
   slotsByKey: Record<string, AiPromptSlotState>;
 } {
-  const bodies: PromptsDraft = {};
+  const bodies: PromptBodies = {};
   const slotsByKey: Record<string, AiPromptSlotState> = {};
   for (const slot of data.slots) {
     bodies[slot.key] = slot.body;
@@ -73,8 +77,9 @@ export function TeacherAiPromptsSection() {
   const [saved, setSaved] = useState(false);
 
   const data = promptsQuery.data;
-  const baseline = useMemo(() => (data ? toBaseline(data) : null), [data]);
-  const checked = draft ?? baseline?.bodies ?? null;
+  const base = draft?.base ?? data;
+  const baseline = useMemo(() => (base ? toBaseline(base) : null), [base]);
+  const checked = draft?.bodies ?? baseline?.bodies ?? null;
   const dirty =
     baseline !== null &&
     checked !== null &&
@@ -114,8 +119,11 @@ export function TeacherAiPromptsSection() {
   }, [dirty, queryClient, setNavigationDraft]);
 
   function setSlotDraft(key: string, value: string): void {
-    if (baseline === null) return;
-    setDraft((prev) => ({ ...(prev ?? baseline.bodies), [key]: value }));
+    if (base === undefined || baseline === null) return;
+    setDraft((previous) => ({
+      base: previous?.base ?? base,
+      bodies: { ...(previous?.bodies ?? baseline.bodies), [key]: value },
+    }));
     setSaved(false);
     setConflict(false);
   }
@@ -126,7 +134,7 @@ export function TeacherAiPromptsSection() {
   }
 
   async function handleSave(): Promise<void> {
-    if (baseline === null || checked === null || data === undefined) return;
+    if (baseline === null || checked === null || base === undefined) return;
     const updates = Object.keys(baseline.bodies)
       .filter((key) => checked[key] !== baseline.bodies[key])
       .map((key) => {
@@ -142,7 +150,7 @@ export function TeacherAiPromptsSection() {
       });
     if (updates.length === 0) return;
     await saveMutation.mutateAsync(
-      { updates, baseUpdatedAt: data.updatedAt },
+      { updates, baseUpdatedAt: base.updatedAt },
       {
         onSuccess: () => {
           setDraft(null);
@@ -328,6 +336,7 @@ export function TeacherAiPromptsSection() {
                 onClick={() => {
                   setDraft(null);
                   setConflict(false);
+                  saveMutation.reset();
                   void queryClient.invalidateQueries({
                     queryKey: teacherAiPromptsKey,
                   });

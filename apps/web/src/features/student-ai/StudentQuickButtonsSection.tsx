@@ -6,6 +6,7 @@ import {
   type AiMaterialPreference,
   DEFAULT_QUICK_BUTTONS,
   type StudentQuickButton,
+  type StudentQuickButtonsData,
 } from "@tutor/contract";
 import {
   ArrowUp,
@@ -56,6 +57,11 @@ function cloneDefaultButtons(): StudentQuickButton[] {
   }));
 }
 
+type QuickButtonsDraft = {
+  base: StudentQuickButtonsData;
+  buttons: StudentQuickButton[];
+};
+
 export function StudentQuickButtonsSection({
   onDirtyChange,
 }: {
@@ -64,20 +70,19 @@ export function StudentQuickButtonsSection({
   const quickButtonsQuery = useStudentQuickButtons();
   const saveMutation = useSaveStudentQuickButtons();
   const queryClient = useQueryClient();
-  const [draft, setDraft] = useState<StudentQuickButton[] | null>(
+  const [draft, setDraft] = useState<QuickButtonsDraft | null>(
     // getQueryData 未命中返回 undefined，折算 null 表示「无草稿」
     () =>
-      queryClient.getQueryData<StudentQuickButton[]>(
+      queryClient.getQueryData<QuickButtonsDraft>(
         studentQuickButtonsDraftKey,
       ) ?? null,
   );
   const [confirmReset, setConfirmReset] = useState(false);
 
   const data = quickButtonsQuery.data;
-  const baseline = data ? data.buttons : null;
-  const checked = draft ?? baseline;
-  const dirty =
-    draft !== null && baseline !== null && !quickButtonsEqual(draft, baseline);
+  const base = draft?.base ?? data;
+  const checked = draft?.buttons ?? base?.buttons ?? null;
+  const dirty = draft !== null && !quickButtonsEqual(draft.buttons, draft.base.buttons);
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
@@ -103,13 +108,18 @@ export function StudentQuickButtonsSection({
     return () => window.removeEventListener("beforeunload", warn);
   }, [dirty]);
 
+  function editButtons(buttons: StudentQuickButton[]): void {
+    if (base === undefined) return;
+    setDraft((previous) => ({ base: previous?.base ?? base, buttons }));
+  }
+
   /** 就地改第 index 项（不动其他项） */
   function updateButton(
     index: number,
     patch: Partial<Omit<StudentQuickButton, "attachmentPref">>,
   ): void {
     if (checked === null) return;
-    setDraft(
+    editButtons(
       checked.map((button, i) =>
         i === index ? { ...button, ...patch } : button,
       ),
@@ -123,7 +133,7 @@ export function StudentQuickButtonsSection({
     value: boolean,
   ): void {
     if (checked === null) return;
-    setDraft(
+    editButtons(
       checked.map((button, i) =>
         i === index
           ? {
@@ -141,17 +151,17 @@ export function StudentQuickButtonsSection({
     const [moved] = next.splice(index, 1);
     if (moved === undefined) return;
     next.splice(index - 1, 0, moved);
-    setDraft(next);
+    editButtons(next);
   }
 
   function removeButton(index: number): void {
     if (checked === null) return;
-    setDraft(checked.filter((_, i) => i !== index));
+    editButtons(checked.filter((_, i) => i !== index));
   }
 
   function addButton(): void {
     if (checked === null || checked.length >= AI_QUICK_BUTTON_MAX_COUNT) return;
-    setDraft([
+    editButtons([
       ...checked,
       {
         id: randomUuid(),
@@ -166,14 +176,14 @@ export function StudentQuickButtonsSection({
 
   /** 整组保存：orderIndex 按当前位次重排为 0..n-1 + 版本锚点 */
   function handleSave(): void {
-    if (checked === null || data === undefined) return;
+    if (checked === null || base === undefined) return;
     saveMutation.mutate(
       {
         buttons: checked.map((button, index) => ({
           ...button,
           orderIndex: index,
         })),
-        baseUpdatedAt: data.updatedAt,
+        baseUpdatedAt: base.updatedAt,
       },
       { onSuccess: () => setDraft(null) },
     );
@@ -182,6 +192,7 @@ export function StudentQuickButtonsSection({
   /** 版本冲突（其他设备已保存）：显式放弃本地编辑，重新拉服务器值 */
   function discardAndReload(): void {
     setDraft(null);
+    saveMutation.reset();
     queryClient.removeQueries({ queryKey: studentQuickButtonsDraftKey });
     void queryClient.invalidateQueries({ queryKey: studentQuickButtonsKey });
   }
@@ -490,7 +501,7 @@ export function StudentQuickButtonsSection({
             <Button
               className="min-h-11"
               onClick={() => {
-                setDraft(cloneDefaultButtons());
+                editButtons(cloneDefaultButtons());
                 setConfirmReset(false);
               }}
             >

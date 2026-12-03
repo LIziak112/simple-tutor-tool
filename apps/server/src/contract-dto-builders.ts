@@ -12,10 +12,7 @@ import { z } from 'zod';
 import type { ActorContext } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
-  AI_PROMPT_SLOTS,
   ANALYTICS_WRONG_ANSWER_TOP_N,
-  DEFAULT_QUICK_BUTTONS,
-  defaultAiPromptBodyOf,
   dispatchBehavior,
   emptyPublicStructure,
   teacherAttemptListDataSchema,
@@ -43,7 +40,6 @@ import {
   questionAnswersSchema,
   studentAnswerFromScalar,
   type StudentAnswer,
-  type AiPromptSlotKey,
 } from '@tutor/contract';
 import { projectNamespaceRuns, type ProjectedAttemptRow, type ProjectedQuestion } from './kernel-read-projections.js';
 import { buildLearningMatrix, summarizeCourseAttempts } from './learning-analytics-matrix.js';
@@ -57,90 +53,6 @@ export function runIdToUuid(runId: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
-
-export function buildAiPromptSettings(
-  db: Database.Database,
-  namespaceId: string,
-  scopeId: string,
-  audience: 'teacher' | 'student',
-  nowIso: string
-): {
-  slots: Array<{
-    key: AiPromptSlotKey;
-    title: string;
-    description: string;
-    group: 'content-ai' | 'learning-pack' | 'review-pack';
-    body: string;
-    defaultBody: string;
-    isCustom: boolean;
-    updatedAt: string;
-  }>;
-  updatedAt: string;
-} {
-  let overrides: Record<string, { body: string; updatedAt: string }> = {};
-  let groupUpdatedAt = nowIso;
-  try {
-    const row = db
-      .prepare('SELECT value_json, updated_at FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
-      .get(namespaceId, scopeId, 'ai_prompts_slots') as { value_json: string; updated_at: string } | undefined;
-    if (row) {
-      groupUpdatedAt = row.updated_at || nowIso;
-      const parsed = JSON.parse(row.value_json) as Record<string, unknown>;
-      if (parsed && typeof parsed === 'object') {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (v && typeof v === 'object' && typeof (v as Record<string, unknown>)['body'] === 'string') {
-            overrides[k] = {
-              body: String((v as Record<string, unknown>)['body']),
-              updatedAt: typeof (v as Record<string, unknown>)['updatedAt'] === 'string'
-                ? String((v as Record<string, unknown>)['updatedAt'])
-                : groupUpdatedAt,
-            };
-          }
-        }
-      }
-    }
-  } catch { /* fallback defaults */ }
-
-  const slots = AI_PROMPT_SLOTS.filter((s) => s.audience === audience).map((s) => {
-    const defaultBody = defaultAiPromptBodyOf(s.key);
-    const ov = overrides[s.key];
-    return {
-      key: s.key,
-      title: s.title,
-      description: s.description,
-      group: s.group,
-      body: ov ? ov.body : defaultBody,
-      defaultBody,
-      isCustom: Boolean(ov),
-      updatedAt: ov ? ov.updatedAt : groupUpdatedAt,
-    };
-  });
-
-  return { slots, updatedAt: groupUpdatedAt };
-}
-
-export function buildStudentQuickButtons(
-  db: Database.Database,
-  namespaceId: string,
-  studentId: string,
-  nowIso: string
-): { buttons: readonly unknown[]; updatedAt: string } {
-  try {
-    const row = db
-      .prepare('SELECT value_json, updated_at FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
-      .get(namespaceId, studentId, 'student_ai_quick_buttons') as { value_json: string; updated_at: string } | undefined;
-    if (row) {
-      const parsed = JSON.parse(row.value_json) as unknown;
-      if (Array.isArray(parsed)) {
-        return { buttons: parsed, updatedAt: row.updated_at || nowIso };
-      }
-      if (parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>)['buttons'])) {
-        return { buttons: (parsed as Record<string, unknown>)['buttons'] as unknown[], updatedAt: row.updated_at || nowIso };
-      }
-    }
-  } catch { /* fallback */ }
-  return { buttons: DEFAULT_QUICK_BUTTONS, updatedAt: nowIso };
-}
 
 function ensureKvTable(db: Database.Database): void {
   db.exec(`CREATE TABLE IF NOT EXISTS host_kv_prefs (
@@ -332,11 +244,13 @@ function weekStartBeijing(iso: string): string | null {
 }
 
 // Same public alias as the original portal's student list; native IDs remain internal.
-export function publicStudentId(id: string): string {
+export function publicHostId(id: string): string {
   if (UUID_RE.test(id)) return id;
   const h = crypto.createHash('sha256').update(id, 'utf8').digest('hex');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
+
+export const publicStudentId = publicHostId;
 
 function studentMatches(attempt: ProjectedAttemptRow, studentId: string | undefined) {
   return studentId === undefined || attempt.studentId === studentId || publicStudentId(attempt.studentId) === studentId;
