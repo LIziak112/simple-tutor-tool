@@ -12,6 +12,7 @@ import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { questionSchema } from '@tutor/contract';
 import { lintDocument } from '@tutor/md-dsl';
+import { assertSeparateMigrationDirectories } from '../../scripts/migrate-v2-to-v3.mjs';
 
 const teacherId = '30100000-0000-4000-8000-000000000001';
 const studentId = '30100000-0000-4000-8000-000000000002';
@@ -554,6 +555,71 @@ test('W3-220 native frozen handwriting resolves from the delivery, not a later f
   const q = row(await f.detail({ attemptId: runId }), 'q1');
   assert.equal(q.inkState, 'frozen');
   assert.deepEqual((await f.teacher(q.ink.documentUrl)).representation.strokes, [stroke]);
+});
+
+test('Migration path preflight detects overlapping directories and link entries without writes', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-preflight-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, 'source-parent', 'source');
+  fs.mkdirSync(source, { recursive: true });
+  const other = path.join(dir, 'source-parent', 'source-v3');
+  fs.mkdirSync(other);
+  const sourceLink = path.join(dir, 'source-link');
+  const linkInSource = path.join(source, 'other-link');
+  fs.symlinkSync(source, sourceLink, 'junction');
+  fs.symlinkSync(other, linkInSource, 'junction');
+  const overlap = /paths must not overlap/;
+  for (const target of [source, path.dirname(source), path.join(source, 'new', 'child'),
+    sourceLink, path.join(sourceLink, 'new', 'child'), path.join(sourceLink, 'other-link')]) {
+    assert.throws(() => assertSeparateMigrationDirectories(source, target), overlap, target);
+  }
+  assert.throws(() => assertSeparateMigrationDirectories(path.join(sourceLink, 'other-link'), source), overlap);
+  assert.doesNotThrow(() => assertSeparateMigrationDirectories(source, path.join(other, 'new', 'child')));
+  const dangling = path.join(dir, 'dangling');
+  fs.symlinkSync(path.join(dir, 'no-such-directory'), dangling, 'junction');
+  assert.throws(() => assertSeparateMigrationDirectories(source, path.join(dangling, 'nested')), { code: 'ENOENT' });
+});
+
+test('Migration path preflight guards the CLI and permits a separate forced migration', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-preflight-cli-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, 'source');
+  sourceFixture(source);
+  const sourceDb = path.join(source, 'tutor.db');
+  const marker = path.join(source, 'source.marker');
+  fs.writeFileSync(marker, 'keep source');
+  const before = digest(fs.readFileSync(sourceDb));
+  const sourceEntries = fs.readdirSync(source);
+  const migrate = (target) => {
+    const env = { ...process.env, OWNCLASS_DATA_DIR: target };
+    delete env.OWNCLASS_SECRET_KEY;
+    return spawnSync(process.execPath, ['scripts/migrate-v2-to-v3.mjs', '--source', source, '--target', target, '--force'],
+      { encoding: 'utf8', env, timeout: 30_000 });
+  };
+  const assertSourcePreserved = () => {
+    assert.equal(digest(fs.readFileSync(sourceDb)), before);
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'keep source');
+    assert.deepEqual(fs.readdirSync(source), sourceEntries);
+  };
+
+  const nested = path.join(source, 'uncreated-target');
+  const rejected = migrate(nested);
+  assert.ifError(rejected.error);
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /paths must not overlap/);
+  assert.equal(fs.existsSync(nested), false);
+  assertSourcePreserved();
+
+  const separate = path.join(dir, 'source-v3');
+  fs.mkdirSync(separate);
+  const stale = path.join(separate, 'stale.marker');
+  fs.writeFileSync(stale, 'overwrite this target file');
+  const migrated = migrate(separate);
+  assert.ifError(migrated.error);
+  assert.equal(migrated.status, 0, migrated.stderr || migrated.stdout);
+  assert.equal(JSON.parse(migrated.stdout).status, 'VERIFIED_PASS');
+  assert.equal(fs.existsSync(stale), false);
+  assertSourcePreserved();
 });
 
 test('W3-199 formal CLI reports authorized semantic reconciliation separately from transport', async t => {

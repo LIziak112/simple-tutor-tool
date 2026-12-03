@@ -63,6 +63,41 @@ function parseArgs(argv) {
   };
 }
 
+function directoryLocations(directory) {
+  const root = path.parse(directory).root;
+  let resolved = fs.realpathSync.native(root);
+  const entries = [resolved];
+  for (const part of directory.slice(root.length).split(path.sep).filter(Boolean)) {
+    const entry = path.join(resolved, part);
+    entries.push(entry);
+    try {
+      resolved = fs.realpathSync.native(entry);
+    } catch (error) {
+      // Keep the unresolved suffix of a new path, but fail closed on dangling links.
+      if (error.code !== 'ENOENT' || fs.lstatSync(entry, { throwIfNoEntry: false })) throw error;
+      resolved = entry;
+    }
+  }
+  entries.push(resolved);
+  return { resolved, entries };
+}
+
+function isWithin(root, entry) {
+  const relative = path.relative(root, entry);
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+export function assertSeparateMigrationDirectories(source, target) {
+  const sourcePath = directoryLocations(path.resolve(source));
+  const targetPath = directoryLocations(path.resolve(target));
+  // Check both the resolved directories and the entries traversed to reach them.
+  // Removing a target link can affect a source path even if its referent is elsewhere.
+  if (targetPath.entries.some((entry) => isWithin(sourcePath.resolved, entry))
+      || sourcePath.entries.some((entry) => isWithin(targetPath.resolved, entry))) {
+    throw new Error('--target must be a separate directory from --source; the paths must not overlap.');
+  }
+}
+
 function sha256Hex(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
 }
@@ -298,9 +333,7 @@ async function main() {
   if (!fs.existsSync(rawSourceDbPath)) {
     throw new Error(`Source v2 database not found: ${rawSourceDbPath}`);
   }
-  if (source === target) {
-    throw new Error('--target must be a separate directory from --source.');
-  }
+  assertSeparateMigrationDirectories(source, target);
   if (!verifyTarget && fs.existsSync(target) && fs.readdirSync(target).length > 0) {
     if (!force) {
       throw new Error(`Target directory is not empty: ${target} (pass --force to overwrite)`);
@@ -1401,4 +1434,4 @@ async function main() {
   }
 }
 
-await main();
+if (import.meta.main ?? (process.argv[1] && import.meta.filename === path.resolve(process.argv[1]))) await main();
