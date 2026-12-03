@@ -26,13 +26,23 @@ import type {
 } from '@learning-kernel/core';
 import { computeJcsDigest, KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import {
+  defaultSegmentIdOf,
+  type Material,
+  type MaterialRef,
   materialPublicSchema,
   type Question,
+  type QuestionGroup,
   questionCapabilityBindings,
   questionGroupPublicSchema,
   questionPublicSchema,
 } from '@tutor/contract';
-import { lintDocument, stemMdLeaksAnswers, studentStemMd } from '@tutor/md-dsl';
+import {
+  expandSelectionIds,
+  lintDocument,
+  processor,
+  stemMdLeaksAnswers,
+  studentStemMd,
+} from '@tutor/md-dsl';
 import type { CompiledDocumentBundle, CompileDocumentInput, ContentCompiler } from './registry.js';
 
 /** Convert any arbitrary OwnClass entity ID (including CJK) into a deterministic KERNEL_ID_PATTERN-safe ID. */
@@ -43,7 +53,81 @@ export function toKernelSafeId(rawId: string, prefix = 'id'): string {
   return asciiPart ? `${prefix}_${asciiPart}_${hash}` : `${prefix}_${hash}`;
 }
 
-function buildPublicQuestionPayload(q: Question): Record<string, unknown> {
+const SLOT_MARKER_SCAN_RE = /\{\{([^{}]*)\}\}/g;
+
+function extractAuthorizedMaterialSlice(
+  mat: Material,
+  authorizedSegIds: readonly string[]
+): {
+  readonly contentMd: string;
+  readonly anchors: Material['anchors'];
+  readonly slots: Material['slots'];
+  readonly mediaPaths: Material['mediaPaths'];
+} {
+  const authorizedSet = new Set(authorizedSegIds);
+  const tree = processor.parse(mat.contentMd);
+  const lines = mat.contentMd.split('\n');
+  const slicedBlocks: string[] = [];
+
+  let segOrdinal = 0;
+  for (const child of tree.children) {
+    if (child.type !== 'containerDirective') continue;
+    const directive = child as {
+      readonly name?: string;
+      readonly attributes?: Record<string, string | null | undefined>;
+      readonly position?: {
+        readonly start?: { readonly line?: number };
+        readonly end?: { readonly line?: number };
+      };
+    };
+    if (directive.name !== 'seg') continue;
+    segOrdinal += 1;
+    const explicit = directive.attributes?.['id']?.trim() ?? '';
+    const segId = explicit.length > 0 ? explicit : defaultSegmentIdOf(segOrdinal);
+    if (!authorizedSet.has(segId)) continue;
+    const startLine = directive.position?.start?.line ?? 1;
+    const endLine = directive.position?.end?.line ?? startLine;
+    slicedBlocks.push(lines.slice(startLine - 1, endLine).join('\n'));
+  }
+
+  const contentMd = slicedBlocks.join('\n\n').trim();
+  const anchors = mat.anchors
+    .filter((a) => authorizedSet.has(a.id))
+    .map((a, idx) => ({ id: a.id, order: idx }));
+
+  const referencedSlotIds = new Set<string>();
+  for (const m of contentMd.matchAll(SLOT_MARKER_SCAN_RE)) {
+    const id = (m[1] ?? '').trim();
+    if (id.length > 0) referencedSlotIds.add(id);
+  }
+  const slots = mat.slots
+    .filter((s) => referencedSlotIds.has(s.id))
+    .map((s, idx) => ({ ...s, order: idx }));
+  const mediaPaths = mat.mediaPaths.filter((mp) => contentMd.includes(mp));
+
+  return { contentMd, anchors, slots, mediaPaths };
+}
+
+function mergePublicMaterialRefs(
+  groupRefs: readonly MaterialRef[],
+  questionRefs: readonly MaterialRef[]
+): MaterialRef[] {
+  const combined = [...groupRefs, ...questionRefs];
+  const seen = new Set<string>();
+  const out: MaterialRef[] = [];
+  for (const ref of combined) {
+    const sig = `${ref.material}\0${ref.segs ?? ''}\0${ref.slot ?? ''}\0${ref.slots ?? ''}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    out.push(ref);
+  }
+  return out;
+}
+
+function buildPublicQuestionPayload(
+  q: Question,
+  effectiveMaterialRefs: readonly MaterialRef[],
+): Record<string, unknown> {
   const safeStem = studentStemMd({
     stemMd: q.stemMd,
     ...(q.options !== undefined ? { options: q.options } : {}),
@@ -79,7 +163,9 @@ function buildPublicQuestionPayload(q: Question): Record<string, unknown> {
   }
   if (q.wordMin !== undefined) rawPublic['wordMin'] = q.wordMin;
   if (q.wordMax !== undefined) rawPublic['wordMax'] = q.wordMax;
-  if (q.materialRefs !== undefined) rawPublic['materialRefs'] = q.materialRefs;
+  if (effectiveMaterialRefs.length > 0) {
+    rawPublic['materialRefs'] = effectiveMaterialRefs;
+  }
 
   // Enforce OwnClass fail-closed whitelist schema (`questionPublicSchema`)
   return questionPublicSchema.parse(rawPublic) as unknown as Record<string, unknown>;
@@ -118,11 +204,14 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
 
     const doc = linted.parsed;
     const items: ContentItem[] = [];
+    const emittedItemIds = new Set<string>();
     const itemVersion = input.specVersion as ItemVersion;
+    const materialByRawId = new Map<string, Material>();
     const materialItemIdByRawId = new Map<string, ItemId>();
 
     // 2. Compile top-level Materials (fail-closed via materialPublicSchema)
     for (const mat of doc.materials ?? []) {
+      materialByRawId.set(mat.id, mat);
       const safeId = toKernelSafeId(mat.id, 'mat') as ItemId;
       materialItemIdByRawId.set(mat.id, safeId);
       const pubMat = materialPublicSchema.parse({
@@ -146,14 +235,20 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
         restrictedAssets: {},
         createdAt: input.nowIso,
       });
+      emittedItemIds.add(safeId);
     }
 
     // 3. Compile top-level QuestionGroups (fail-closed via questionGroupPublicSchema)
+    const groupByQuestionId = new Map<string, QuestionGroup>();
     for (const grp of doc.groups ?? []) {
+      for (const qid of grp.questionIds) {
+        groupByQuestionId.set(qid, grp);
+      }
       const safeId = toKernelSafeId(grp.id, 'grp') as ItemId;
       const pubGrp = questionGroupPublicSchema.parse({
         id: grp.id,
         ...(grp.title !== undefined ? { title: grp.title } : {}),
+        ...(grp.label !== undefined ? { label: grp.label } : {}),
         ...(grp.introMd !== undefined ? { introMd: grp.introMd } : {}),
         materialRefs: grp.materialRefs,
         questionIds: grp.questionIds,
@@ -171,6 +266,7 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
         restrictedAssets: {},
         createdAt: input.nowIso,
       });
+      emittedItemIds.add(safeId);
     }
 
     // 4. Compile Lectures (lecture / mixed / lesson documents)
@@ -193,7 +289,84 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
         restrictedAssets: {},
         createdAt: input.nowIso,
       });
+      emittedItemIds.add(safeId);
     });
+
+    const resolveNodeMaterialRefs = (
+      effectiveRefs: readonly MaterialRef[]
+    ): { readonly itemId: ItemId; readonly version: ItemVersion }[] => {
+      const groupedByMaterial = new Map<string, MaterialRef[]>();
+      for (const mr of effectiveRefs) {
+        const bucket = groupedByMaterial.get(mr.material);
+        if (bucket) {
+          bucket.push(mr);
+        } else {
+          groupedByMaterial.set(mr.material, [mr]);
+        }
+      }
+
+      const resolved: { readonly itemId: ItemId; readonly version: ItemVersion }[] = [];
+      const seenResolved = new Set<string>();
+
+      for (const [rawMatId, refsForMat] of groupedByMaterial.entries()) {
+        const mat = materialByRawId.get(rawMatId);
+        const fullItemId = materialItemIdByRawId.get(rawMatId);
+        if (!mat || !fullItemId) continue;
+
+        const allowsFullMaterial = refsForMat.some((r) => r.segs === undefined);
+        let targetItemId = fullItemId;
+
+        if (!allowsFullMaterial) {
+          const orderedAnchorIds = mat.anchors.map((a) => a.id);
+          const selectedSet = new Set<string>();
+          for (const r of refsForMat) {
+            if (r.segs !== undefined) {
+              for (const id of expandSelectionIds(r.segs, orderedAnchorIds)) {
+                selectedSet.add(id);
+              }
+            }
+          }
+          const orderedSelected = orderedAnchorIds.filter((id) => selectedSet.has(id));
+          if (orderedSelected.length === 0) continue;
+          const sliced = extractAuthorizedMaterialSlice(mat, orderedSelected);
+          if (!sliced.contentMd) continue;
+          const sliceKey = `mat_slice_${computeJcsDigest([mat.id, mat.title ?? null, orderedSelected, sliced])}`;
+          targetItemId = toKernelSafeId(sliceKey, 'mat') as ItemId;
+          if (!emittedItemIds.has(targetItemId)) {
+            const pubSliced = materialPublicSchema.parse({
+              id: mat.id,
+              ...(mat.title !== undefined ? { title: mat.title } : {}),
+              contentMd: sliced.contentMd,
+              anchors: sliced.anchors,
+              slots: sliced.slots,
+              mediaPaths: sliced.mediaPaths,
+            });
+            items.push({
+              schemaVersion: 1,
+              namespaceId: input.namespaceId,
+              itemId: targetItemId,
+              version: itemVersion,
+              kind: 'ownclass.material',
+              visibility: 'public',
+              ownerPrincipalId: input.ownerPrincipalId,
+              publicPayload: pubSliced as unknown as Record<string, unknown>,
+              restrictedAssetKeys: [],
+              restrictedAssets: {},
+              createdAt: input.nowIso,
+            });
+            emittedItemIds.add(targetItemId);
+          }
+        }
+
+        const dedupKey = `${targetItemId}@${itemVersion}`;
+        if (!seenResolved.has(dedupKey)) {
+          seenResolved.add(dedupKey);
+          resolved.push({ itemId: targetItemId, version: itemVersion });
+        }
+      }
+
+      return resolved;
+    };
 
     // 5. Compile Questions -> ContentItem + Kernel NodeSpec
     const allQuestions = doc.units.flatMap((u) => u.questions);
@@ -205,6 +378,12 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
       const binding = questionCapabilityBindings[q.type];
       const acceptInk = binding.inputType === 'ink' || binding.evidence.format === 'ink-strokes';
       const canAutoGrade = binding.validation.shape === 'exact' && q.answers !== undefined;
+
+      const enclosingGroup = groupByQuestionId.get(q.id);
+      const effectiveMaterialRefs = mergePublicMaterialRefs(
+        enclosingGroup?.materialRefs ?? [],
+        q.materialRefs ?? []
+      );
 
       const restrictedAssets: Record<string, unknown> = {
         question: q,
@@ -224,7 +403,7 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
         kind: `ownclass.question.${q.type}`,
         visibility: 'public',
         ownerPrincipalId: input.ownerPrincipalId,
-        publicPayload: buildPublicQuestionPayload(q),
+        publicPayload: buildPublicQuestionPayload(q, effectiveMaterialRefs),
         restrictedAssetKeys: Object.keys(restrictedAssets),
         restrictedAssets,
         createdAt: input.nowIso,
@@ -244,15 +423,7 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
         },
       ];
 
-      const matRefs: { readonly itemId: ItemId; readonly version: ItemVersion }[] = [];
-      const seenMat = new Set<string>();
-      for (const mr of q.materialRefs ?? []) {
-        const mapped = materialItemIdByRawId.get(mr.material);
-        if (mapped && !seenMat.has(mapped)) {
-          seenMat.add(mapped);
-          matRefs.push({ itemId: mapped, version: itemVersion });
-        }
-      }
+      const matRefs = resolveNodeMaterialRefs(effectiveMaterialRefs);
 
       nodes.push({
         nodeId: safeId as NodeId,

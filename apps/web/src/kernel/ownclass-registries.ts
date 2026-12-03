@@ -1,9 +1,11 @@
 /**
  * OwnClass v3 Frontend Extensible Registries (Strict TS & Fail-Closed Props)
  */
+import { KERNEL_ID_PATTERN, type ItemId } from '@learning-kernel/core';
 import {
   BlockRendererRegistry,
   type BlockRenderContext,
+  type BlockRenderItem,
   SlotToolRegistry,
   type SlotToolContext,
 } from '@ownclass/web-sdk';
@@ -30,6 +32,7 @@ export interface RenderedBlockNode {
   readonly mode: BlockRenderContext['mode'];
   readonly supportsAnnotations: boolean;
   readonly props: Readonly<Record<string, unknown>>;
+  readonly children?: readonly RenderedBlockNode[];
 }
 
 export interface RenderedToolNode {
@@ -59,6 +62,29 @@ export function toSafePublicProps(payload: unknown): Readonly<Record<string, unk
   return clean;
 }
 
+export function extractNestedBlockItems(value: unknown): readonly BlockRenderItem[] {
+  if (!Array.isArray(value)) return [];
+  const children: BlockRenderItem[] = [];
+  for (const child of value) {
+    if (typeof child !== 'object' || child === null || Array.isArray(child)) continue;
+    const itemId: unknown = Reflect.get(child, 'itemId');
+    const kind: unknown = Reflect.get(child, 'kind');
+    if (
+      typeof itemId === 'string' &&
+      KERNEL_ID_PATTERN.test(itemId) &&
+      typeof kind === 'string' &&
+      kind.trim().length > 0
+    ) {
+      children.push({
+        itemId: itemId as ItemId,
+        kind,
+        publicPayload: toSafePublicProps(Reflect.get(child, 'publicPayload')),
+      });
+    }
+  }
+  return children;
+}
+
 export function createOwnClassBlockRegistry(): BlockRendererRegistry<RenderedBlockNode> {
   const reg = new BlockRendererRegistry<RenderedBlockNode>();
 
@@ -67,14 +93,22 @@ export function createOwnClassBlockRegistry(): BlockRendererRegistry<RenderedBlo
       kind,
       displayName,
       supportsAnnotations,
-      render: (ctx) => ({
-        component,
-        itemId: ctx.item.itemId,
-        kind: ctx.item.kind,
-        mode: ctx.mode,
-        supportsAnnotations,
-        props: toSafePublicProps(ctx.item.publicPayload),
-      }),
+      render: (ctx) => {
+        const props = toSafePublicProps(ctx.item.publicPayload);
+        const { renderBlock } = ctx;
+        const children = renderBlock && (component === 'MaterialBlock' || component === 'GroupBlock')
+          ? extractNestedBlockItems(props['children']).map(renderBlock)
+          : [];
+        return {
+          component,
+          itemId: ctx.item.itemId,
+          kind: ctx.item.kind,
+          mode: ctx.mode,
+          supportsAnnotations,
+          props,
+          ...(children.length > 0 ? { children } : {}),
+        };
+      },
     });
   };
 
