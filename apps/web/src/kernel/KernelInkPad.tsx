@@ -4,18 +4,23 @@
  * Powered directly by `@ownclass/ink-kit` (`InkCanvasEngine`) with ZERO dependency on
  * legacy `apps/web/src/features/ink/*` (`atrament` / `excalidraw`).
  *
- * - Supports pointer capture, palm rejection, pen/highlighter/eraser tombstone mode, undo/redo.
- * - Serializes cleanly to `ownclass.ink@1.0.0` (`InkDocPayload`) for Plane 1 `freezeArtifact`.
+ * - Renders accepted & predicted active-stroke points frame-by-frame during drag BEFORE pointerup (PR #214).
+ * - Emits confirmed `onDocChange` only after a confirmed gesture, undo, or redo,
+ *   keeping transient predicted points out of persisted drafts and frozen artifacts (PR #214 & PR #213).
+ * - Rejects touch-scroll gestures (`allowTouchDraw: false`, `touch-pan-y`) while capturing pen & mouse.
  * - Preserves warm `#F1EFE9` `--paper-surface` across light, paper, and dark themes with zero transform/filter.
  */
 import {
+  type ActiveInkStrokeSnapshot,
   DEFAULT_INK_TOOLBAR,
   InkCanvasEngine,
   type InkKitStroke,
+  type InkStrokePoint,
   type InkToolbarState,
+  type PointerSample,
 } from '@ownclass/ink-kit';
 import { Eraser, Highlighter, PenLine, Redo2, Undo2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 export interface KernelInkDoc {
   readonly engine: 'ink-kit';
@@ -44,11 +49,78 @@ export interface SerializedInkArtifactPayload {
   }[];
 }
 
-const INK_COLORS = [
+export const INK_COLORS = [
   { hex: '#1C1B1A', label: '墨黑' },
   { hex: '#1D4ED8', label: '靛蓝' },
   { hex: '#B91C1C', label: '朱红' },
 ] as const;
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+export function encodeKernelInkDraftString(doc: KernelInkDoc): string {
+  const visibleOrDeleted = doc.strokes.filter((s) => s.points.length > 0);
+  if (visibleOrDeleted.every((s) => s.deleted === true) && visibleOrDeleted.length === 0) {
+    return '';
+  }
+  return JSON.stringify({
+    kind: 'ink_draft_v1',
+    engine: 'ink-kit',
+    logicalWidth: 1000,
+    strokes: visibleOrDeleted,
+  });
+}
+
+export function decodeKernelInkDraftString(raw: string | undefined | null): KernelInkDoc | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!isPlainRecord(parsed) || !Array.isArray(parsed['strokes'])) return undefined;
+    const strokes: InkKitStroke[] = [];
+    for (const s of parsed['strokes']) {
+      if (!isPlainRecord(s) || !Array.isArray(s['points'])) continue;
+      const tool = s['tool'] === 'highlighter' ? 'highlighter' : 'pen';
+      const color = typeof s['color'] === 'string' && s['color'].length > 0 ? s['color'] : '#1C1B1A';
+      const width =
+        typeof s['width'] === 'number' && Number.isFinite(s['width'])
+          ? s['width']
+          : typeof s['weight'] === 'number' && Number.isFinite(s['weight'])
+            ? s['weight']
+            : 2.5;
+      const points: InkStrokePoint[] = [];
+      for (const pt of s['points']) {
+        if (!isPlainRecord(pt)) continue;
+        const x = Number(pt['x']);
+        const y = Number(pt['y']);
+        const pressure = Number(pt['pressure'] ?? pt['p'] ?? 0.5);
+        const timestampMs = Number(pt['timestampMs'] ?? pt['t'] ?? 0);
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(pressure) && Number.isFinite(timestampMs)) {
+          points.push({ x, y, pressure, timestampMs });
+        }
+      }
+      if (points.length === 0) continue;
+      strokes.push({
+        strokeId: typeof s['strokeId'] === 'string' ? s['strokeId'] : typeof s['id'] === 'string' ? s['id'] : `stk_${strokes.length + 1}`,
+        tool,
+        color,
+        width,
+        points,
+        ...(s['deleted'] === true ? { deleted: true } : {}),
+        ...(typeof s['layoutRevision'] === 'number' ? { layoutRevision: s['layoutRevision'] } : {}),
+      });
+    }
+    return {
+      engine: 'ink-kit',
+      logicalWidth: 1000,
+      strokes,
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 export function serializeKernelInkDoc(doc: KernelInkDoc): SerializedInkArtifactPayload | null {
   const active = doc.strokes.filter((s) => !s.deleted && s.points.length > 0);
@@ -75,77 +147,167 @@ export function serializeKernelInkDoc(doc: KernelInkDoc): SerializedInkArtifactP
   };
 }
 
+export function drawInkStrokesOnCanvas(
+  canvas: HTMLCanvasElement,
+  strokes: readonly InkKitStroke[],
+  activeStroke: ActiveInkStrokeSnapshot | null,
+  logicalHeight = 400
+): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const scaleX = canvas.width / 1000;
+  const scaleY = canvas.height / logicalHeight;
+
+  const paintPath = (
+    points: readonly InkStrokePoint[],
+    color: string,
+    width: number,
+    tool: 'pen' | 'highlighter'
+  ) => {
+    if (points.length === 0) return;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = width * scaleX;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.globalAlpha = tool === 'highlighter' ? 0.35 : 1;
+    const first = points[0]!;
+    if (points.length === 1) {
+      ctx.beginPath();
+      ctx.arc(first.x * scaleX, first.y * scaleY, Math.max(1, (width * scaleX) / 2), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      return;
+    }
+    ctx.beginPath();
+    ctx.moveTo(first.x * scaleX, first.y * scaleY);
+    for (let i = 1; i < points.length; i++) {
+      const pt = points[i]!;
+      ctx.lineTo(pt.x * scaleX, pt.y * scaleY);
+    }
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  for (const s of strokes) {
+    if (s.deleted || s.points.length === 0) continue;
+    paintPath(s.points, s.color, s.width, s.tool);
+  }
+
+  if (activeStroke && activeStroke.points.length > 0) {
+    const combined =
+      activeStroke.transientPoints.length > 0
+        ? [...activeStroke.points, ...activeStroke.transientPoints]
+        : activeStroke.points;
+    paintPath(combined, activeStroke.color, activeStroke.width, activeStroke.tool);
+  }
+}
+
 export interface KernelInkPadProps {
   readonly inputEnabled: boolean;
   readonly initial?: KernelInkDoc | undefined;
   readonly label?: string | undefined;
+  readonly headingText?: string | undefined;
+  readonly statusBadge?: React.ReactNode | undefined;
+  readonly logicalHeight?: number | undefined;
   readonly onDocChange?: ((doc: KernelInkDoc) => void) | undefined;
 }
 
-export function KernelInkPad({ inputEnabled, initial, label = '手写作答画布', onDocChange }: KernelInkPadProps) {
+export function KernelInkPad({
+  inputEnabled,
+  initial,
+  label = '手写作答画布',
+  headingText = '手写演算与解答纸',
+  statusBadge,
+  logicalHeight = 400,
+  onDocChange,
+}: KernelInkPadProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<InkCanvasEngine>(
     new InkCanvasEngine({
       ...(initial?.strokes ? { initialStrokes: initial.strokes } : {}),
+      allowTouchDraw: false,
+      deferEraseUntilPointerUp: true,
     })
   );
+  const lastSyncedSignatureRef = useRef<string>(
+    initial ? encodeKernelInkDraftString(initial) : ''
+  );
   const [toolbar, setToolbar] = useState<InkToolbarState>(DEFAULT_INK_TOOLBAR);
-  const [tick, setTick] = useState(0);
+  const [visibleStrokeCount, setVisibleStrokeCount] = useState<number>(
+    () => engineRef.current.getVisibleStrokes().length
+  );
+  const [hasActiveStroke, setHasActiveStroke] = useState(false);
 
-  const emitAndRedraw = () => {
+  const paintNow = useCallback(() => {
+    const canvas = canvasRef.current;
+    const engine = engineRef.current;
+    const active = engine.getActiveStroke();
+    const visible = engine.getVisibleStrokes();
+    setVisibleStrokeCount(visible.length);
+    setHasActiveStroke(active !== null);
+    if (!canvas) return;
+    drawInkStrokesOnCanvas(canvas, visible, active, logicalHeight);
+  }, [logicalHeight]);
+
+  useEffect(() => {
+    paintNow();
+  }, [paintNow]);
+
+  // Synchronize external hydrated / conflict-resolved strokes into the engine without clobbering active gestures
+  const incomingSig = initial ? encodeKernelInkDraftString(initial) : '';
+  useEffect(() => {
+    if (incomingSig === lastSyncedSignatureRef.current) return;
+    if (engineRef.current.isDrawing()) return;
+    lastSyncedSignatureRef.current = incomingSig;
+    engineRef.current.replaceStrokes(initial?.strokes ?? []);
+    paintNow();
+  }, [incomingSig, initial, paintNow]);
+
+  const emitConfirmedChange = () => {
     const strokes = engineRef.current.getStrokes();
-    onDocChange?.({
+    const doc: KernelInkDoc = {
       engine: 'ink-kit',
       logicalWidth: 1000,
       strokes,
-    });
-    setTick((n) => n + 1);
+    };
+    lastSyncedSignatureRef.current = encodeKernelInkDraftString(doc);
+    paintNow();
+    onDocChange?.(doc);
   };
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const scaleX = canvas.width / 1000;
-    const scaleY = canvas.height / 400;
+  const cancelPointerGesture = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    engineRef.current.onPointerCancel(e.pointerId);
+    paintNow();
+  };
 
-    for (const s of engineRef.current.getStrokes()) {
-      if (s.deleted || s.points.length === 0) continue;
-      ctx.save();
-      ctx.strokeStyle = s.color;
-      ctx.lineWidth = s.width * scaleX;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.globalAlpha = s.tool === 'highlighter' ? 0.35 : 1;
-      ctx.beginPath();
-      const first = s.points[0]!;
-      ctx.moveTo(first.x * scaleX, first.y * scaleY);
-      for (let i = 1; i < s.points.length; i++) {
-        const pt = s.points[i]!;
-        ctx.lineTo(pt.x * scaleX, pt.y * scaleY);
-      }
-      ctx.stroke();
-      ctx.restore();
+  const toPointSample = (
+    rect: DOMRect,
+    raw: {
+      readonly pointerId: number;
+      readonly pointerType: string;
+      readonly clientX: number;
+      readonly clientY: number;
+      readonly pressure: number;
+      readonly width?: number;
+      readonly height?: number;
     }
-  }, [tick]);
-
-  const toSample = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const normX = rect.width > 0 ? ((e.clientX - rect.left) / rect.width) * 1000 : 0;
-    const normY = rect.height > 0 ? ((e.clientY - rect.top) / rect.height) * 400 : 0;
-    const pointerType = e.pointerType === 'pen' || e.pointerType === 'touch' ? e.pointerType : 'mouse';
+  ): PointerSample => {
+    const normX = rect.width > 0 ? ((raw.clientX - rect.left) / rect.width) * 1000 : 0;
+    const normY = rect.height > 0 ? ((raw.clientY - rect.top) / rect.height) * logicalHeight : 0;
+    const pointerType = raw.pointerType === 'pen' || raw.pointerType === 'touch' ? raw.pointerType : 'mouse';
     return {
-      pointerId: e.pointerId,
+      pointerId: raw.pointerId,
       pointerType,
       x: normX,
       y: normY,
-      pressure: e.pressure > 0 ? e.pressure : 0.5,
-      contactWidth: e.width,
-      contactHeight: e.height,
+      pressure: raw.pressure > 0 ? raw.pressure : 0.5,
+      ...(raw.width !== undefined ? { contactWidth: raw.width } : {}),
+      ...(raw.height !== undefined ? { contactHeight: raw.height } : {}),
       timestampMs: Date.now(),
-    } as const;
+    };
   };
 
   const selectTool = (activeTool: InkToolbarState['activeTool']) => {
@@ -165,7 +327,8 @@ export function KernelInkPad({ inputEnabled, initial, label = '手写作答画�
     >
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-muted-foreground">手写演算与解答纸</span>
+          <span className="text-xs font-medium text-muted-foreground">{headingText}</span>
+          {statusBadge}
           <div className="flex items-center gap-1" role="group" aria-label="墨水颜色">
             {INK_COLORS.map((swatch) => {
               const active = toolbar.color.toLowerCase() === swatch.hex.toLowerCase() && toolbar.activeTool !== 'eraser';
@@ -224,8 +387,11 @@ export function KernelInkPad({ inputEnabled, initial, label = '手写作答画�
               type="button"
               disabled={!inputEnabled}
               onClick={() => {
-                engineRef.current.undo();
-                emitAndRedraw();
+                if (engineRef.current.undo()) {
+                  emitConfirmedChange();
+                } else {
+                  paintNow();
+                }
               }}
               className="inline-flex min-h-8 max-md:min-h-10 items-center gap-1 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
             >
@@ -236,8 +402,9 @@ export function KernelInkPad({ inputEnabled, initial, label = '手写作答画�
               type="button"
               disabled={!inputEnabled}
               onClick={() => {
-                engineRef.current.redo();
-                emitAndRedraw();
+                if (engineRef.current.redo()) {
+                  emitConfirmedChange();
+                }
               }}
               className="inline-flex min-h-8 max-md:min-h-10 items-center gap-1 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
             >
@@ -251,34 +418,55 @@ export function KernelInkPad({ inputEnabled, initial, label = '手写作答画�
       <canvas
         ref={canvasRef}
         width={1000}
-        height={400}
+        height={logicalHeight}
+        data-stroke-count={visibleStrokeCount}
+        data-active-stroke={hasActiveStroke ? 'true' : 'false'}
         onPointerDown={(e) => {
           if (!inputEnabled) return;
-          e.currentTarget.setPointerCapture(e.pointerId);
-          engineRef.current.onPointerDown(toSample(e));
-          emitAndRedraw();
+          const rect = e.currentTarget.getBoundingClientRect();
+          const sample = toPointSample(rect, e);
+          const down = engineRef.current.onPointerDown(sample);
+          if (!down.accepted) return;
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Synthetic or detached pointer events may omit capture support
+          }
+          paintNow();
         }}
         onPointerMove={(e) => {
           if (!inputEnabled) return;
           if (e.buttons === 0 && e.pointerType === 'mouse') return;
-          engineRef.current.onPointerMove(toSample(e));
-          emitAndRedraw();
+          const rect = e.currentTarget.getBoundingClientRect();
+          const sample = toPointSample(rect, e);
+          const nativeEvt = e.nativeEvent as PointerEvent & {
+            getPredictedEvents?: () => PointerEvent[];
+          };
+          const rawPredicted =
+            typeof nativeEvt.getPredictedEvents === 'function' ? nativeEvt.getPredictedEvents() : [];
+          const predicted = rawPredicted.map((pe) => toPointSample(rect, pe));
+          const moved = engineRef.current.onPointerMove(sample, predicted);
+          if (!moved.accepted) return;
+          paintNow();
         }}
         onPointerUp={(e) => {
-          if (!inputEnabled) return;
-          engineRef.current.onPointerUp(e.pointerId);
-          emitAndRedraw();
+          if (!inputEnabled) {
+            cancelPointerGesture(e);
+            return;
+          }
+          if (engineRef.current.finishPointerGesture(e.pointerId)) {
+            emitConfirmedChange();
+          } else {
+            paintNow();
+          }
         }}
-        onPointerCancel={(e) => {
-          if (!inputEnabled) return;
-          engineRef.current.onPointerCancel(e.pointerId);
-          emitAndRedraw();
-        }}
+        onPointerCancel={cancelPointerGesture}
+        onLostPointerCapture={cancelPointerGesture}
         style={{
           backgroundImage: 'radial-gradient(rgba(28, 27, 26, 0.085) 1px, transparent 1px)',
           backgroundSize: '18px 18px',
         }}
-        className="h-60 w-full touch-none rounded-lg border border-[var(--border-control)] bg-[var(--paper-surface,#F1EFE9)]"
+        className="h-60 w-full touch-pan-y rounded-lg border border-[var(--border-control)] bg-[var(--paper-surface,#F1EFE9)]"
       />
     </div>
   );
