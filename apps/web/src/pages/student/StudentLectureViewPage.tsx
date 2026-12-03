@@ -19,7 +19,7 @@ import {
   MemoQuickCaptureButton,
   useMemoQuickCaptureScope,
 } from "@/features/memos/MemoQuickCapture";
-import { usePortalRoutes } from "@/features/runtime/portal-runtime";
+import { usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { lessonHref } from "@/features/student/lesson-navigation";
 import { useStudentLecture } from "@/features/student/student-queries";
 import {
@@ -33,7 +33,7 @@ import {
 } from "@/features/student/student-ui";
 import { useStudentWorkspace } from "@/features/student/student-workspace-layout";
 import { useReadingToolbar } from "@/features/student/use-reading-toolbar";
-import { createEventQueue } from "@/lib/event-queue";
+import type { EventQueueApi } from "@/lib/event-queue-core";
 import { useDesktopViewport } from "@/lib/use-desktop-viewport";
 
 const LectureMarkdown = memo(RichMarkdown);
@@ -59,7 +59,8 @@ const LectureMarkdown = memo(RichMarkdown);
  */
 
 export default function StudentLectureViewPage() {
-  const routes = usePortalRoutes();
+  const { clients, routes, subject } = usePortalRuntime();
+  const studentId = subject?.type === "student" ? subject.id : undefined;
 
   useStudentWorkspace();
   const { id = "" } = useParams<{ id: string }>();
@@ -128,18 +129,20 @@ export default function StudentLectureViewPage() {
   // 学习痕迹（T2.10 + T4.0a/b）：lecture scope 队列（无 attempt 上下文，带
   // lectureId 供队列层注入 lecture_visible/hidden、net、idle）。回调经 ref 转发——
   // RichMarkdown 不因队列创建而重渲染/重挂载。
-  const queueRef = useRef<ReturnType<typeof createEventQueue> | null>(null);
+  const queueRef = useRef<EventQueueApi | null>(null);
+  const readable = lectureQuery.data?.id === id && lectureQuery.data.markdown !== null;
   useEffect(() => {
-    if (id === "") return;
-    const queue = createEventQueue({
+    if (!studentId || !readable) return;
+    const queue = clients.createEventQueue({
       scope: { kind: "lecture", lectureId: id },
+      owner: { origin: window.location.origin, studentId },
     });
     queueRef.current = queue;
     return () => {
       queue.dispose();
       queueRef.current = null;
     };
-  }, [id]);
+  }, [clients, id, readable, studentId]);
 
   /** 讲义版本定位（§4.4.2 前提 1）：正文加载后填入位置/交互事件 payload；
    *  经 ref 转发——数据晚于稳定回调创建到达，不重建回调引用 */

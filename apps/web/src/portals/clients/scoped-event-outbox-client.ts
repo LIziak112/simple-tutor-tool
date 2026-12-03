@@ -141,12 +141,13 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
           if (!(await acknowledge(entry))) continue;
         } catch (error) {
           if (
+            scope.kind === "attempt" &&
             error instanceof ApiError &&
             ((error.status === 403 && error.code !== "EVENT_ACCOUNT_CHANGED") ||
               error.code === "EVENT_TARGET_UNAVAILABLE" ||
               error.code === "ATTEMPT_ABANDONED")
           ) {
-            // 键只属于当前账号和当前练习/讲义，其他范围仍可补发。
+            // 键只属于当前账号和当前练习，其他范围仍可补发。
             denied = true;
             for (const pendingKey of entries.keys()) {
               inMemory.delete(pendingKey);

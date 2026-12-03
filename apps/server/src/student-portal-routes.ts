@@ -1,3 +1,4 @@
+import { mountLectureEventRoutes } from './lecture-event-routes.js';
 import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
 import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
 import type { SqliteAuthorityStore } from '@ownclass/authority-store';
@@ -2002,10 +2003,12 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     return c.json({ ok: true, data: resolved });
   });
 
-  app.post('/api/student/events/deliver', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: { accepted: 0 } });
+  mountLectureEventRoutes({
+    app, getDb, clock, readJsonBounded, courseLearning,
+    studentActor: (c) => {
+      const auth = requireStudent(c);
+      return auth.ok ? auth.actor : null;
+    },
   });
 
   return courseLearning;
