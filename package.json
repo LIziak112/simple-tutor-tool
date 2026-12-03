@@ -25,6 +25,8 @@
     "build:core": "tsc -p packages/kernel-core/tsconfig.json",
     "build:runtime": "tsc -p packages/kernel-runtime/tsconfig.json",
     "build": "npm run build:core && npm run build:runtime && npm run build:tutor && npm run build:plugins && npm run build:web-sdk && npm run build:kits && npm run build:workspace-shell && npm run build:authority && npm run build:annotation && npm run build:cognitive && npm run build:server && npm run build:extensions && npm run build:authoring",
+    "repowise:ui": "repowise update --index-only --working-tree && repowise serve",
+    "gate:repowise": "repowise security check v3...HEAD && repowise health check v3...HEAD && repowise doc-drift --check --baseline .doc-drift-baseline.json && repowise check v3...HEAD",
     "gate:purity": "node scripts/check-purity.mjs",
     "gate:lock": "node scripts/check-locked-manifest.mjs",
     "gate:lock:update": "node scripts/check-locked-manifest.mjs --update",

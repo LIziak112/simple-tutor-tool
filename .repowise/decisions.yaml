@@ -1,0 +1,79 @@
+# Accepted architectural decisions for this repository.
+#
+# Generated and rewritten by repowise; edits survive, comments do not.
+# Commit this file: it is the source of truth, and the index is a copy.
+# Candidates and evidence stay out of it on purpose.
+version: 1
+decisions:
+- id: 32a3b2190d9bf6cce567385582e0db8c
+  title: Layer 0 纯净度与确定性时钟/随机数
+  decision: kernel-core 与 workspace-shell/src/core 禁止引入 I/O、DOM 或业务角色词汇。kernel-core 与 kernel-runtime 禁止裸调
+    Date.now()、new Date() 或 Math.random()。
+  reason: 隔离宿主环境并保证内核行为可重放、可重复验证。
+  scope:
+  - packages/kernel-core/src
+  - packages/kernel-runtime/src
+  - packages/workspace-shell/src/core
+  currency: active
+  source: agent
+  accepted_at: '2026-12-03T16:17:08.296145'
+  base_token: e4ac897b65045755
+  accepted_by: codex
+  evidence:
+  - AGENTS.md
+  - scripts/check-purity.mjs
+- id: 876bd87661de2bbf0ef55102e0fac161
+  title: 单向依赖分层与同级插件隔离
+  decision: 依赖只能沿 apps → plugins/web-sdk → kernel-runtime → kernel-core 向下。具体插件与扩展禁止横向互引，跨插件协作须经 Kernel
+    SPI 或 SDK 注册表。
+  reason: 防止业务依赖渗入内核，保证具体插件可以独立替换。
+  scope:
+  - extensions
+  - packages/kernel-core
+  - packages/kernel-runtime
+  - packages/ownclass-plugins
+  - packages/ownclass-web-sdk
+  currency: active
+  source: agent
+  accepted_at: '2026-12-03T16:17:01.549914'
+  base_token: 97cac114d5c55a7e
+  accepted_by: codex
+  evidence:
+  - AGENTS.md
+  - scripts/check-deps.mjs
+- id: db42b457e62e575da31d978765146c12
+  title: 32 个锁定内核文件受 CCR 保护
+  decision: 未经人工明确批准 CCR，禁止修改 LOCKED_MANIFEST.sha256 中列出的任何受控文件。
+  reason: 锁定清单固定了已验收的内核行为和验证材料，变更必须经过人工审查。
+  scope:
+  - LOCKED_MANIFEST.sha256
+  - packages/kernel-core/src
+  - packages/kernel-runtime/src/schema.sql
+  - packages/kernel-runtime/src/sqlite-store.ts
+  currency: active
+  source: agent
+  accepted_at: '2026-12-03T16:17:04.812931'
+  base_token: 13f932be16c07c45
+  accepted_by: codex
+  evidence:
+  - AGENTS.md
+  - LOCKED_MANIFEST.sha256
+  - scripts/check-locked-manifest.mjs
+- id: e9f72d17ef8f9abfb44dbe7336a9a96d
+  title: 服务端投影唯一真相与旧胶水隔离
+  decision: apps/web/src/kernel 必须以服务端 ProjectedView 为唯一状态源，禁止引用 features/attempt、features/answering、features/teacher-attempts
+    退役胶水层。
+  reason: 统一命令权限、反馈与汇总的来源，防止旧工作区逻辑重新进入内核界面。
+  scope:
+  - apps/web/src/features/answering
+  - apps/web/src/features/attempt
+  - apps/web/src/features/teacher-attempts
+  - apps/web/src/kernel
+  currency: active
+  source: agent
+  accepted_at: '2026-12-03T16:17:11.704136'
+  base_token: 25fee377ca742291
+  accepted_by: codex
+  evidence:
+  - AGENTS.md
+  - scripts/check-deps.mjs
