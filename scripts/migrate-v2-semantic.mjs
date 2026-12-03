@@ -6,6 +6,7 @@ import { studentStemMd } from '@tutor/md-dsl';
 import { makeLegacyInkEvidenceReaders } from './migrate-v2-ink-evidence.mjs';
 import { collectEvidence, reconcileEvidence } from './migrate-v2-semantic-evidence.mjs';
 import { decodeLegacyResponseAnswer, hasHandwritingOnlyAnswer } from './migrate-v2-response-answer.mjs';
+import { readLegacyAssignmentIds } from './migrate-v2-assignment-identities.mjs';
 import { frozenQuestionRevision } from '../apps/server/dist/learning-question-origin.js';
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -47,6 +48,7 @@ function deadlineExpectation(attempt) {
 /** Source inputs only. Migrated node IDs are read coordinates and never test expectations. */
 export function collectLegacyExpectations(db, source, coordinates, hasTable) {
   const ink = makeLegacyInkEvidenceReaders(db, source, hasTable);
+  const assignmentIds = readLegacyAssignmentIds(db);
   const readResponses = db.prepare('SELECT * FROM responses WHERE attempt_id=? ORDER BY rowid');
   const readTeacher = db.prepare('SELECT teacher_id FROM students WHERE id=?');
   return db.prepare('SELECT * FROM attempts ORDER BY started_at,id').all().map(attempt => {
@@ -74,7 +76,7 @@ export function collectLegacyExpectations(db, source, coordinates, hasTable) {
     });
     return { attemptId: attempt.id, runId: mapped?.runId, namespaceId: mapped?.namespaceId,
       teacherId: learner?.teacher_id, studentId: attempt.student_id, closed, questions,
-      assignmentId: attempt.source_type === 'assignment' ? attempt.assignment_id : null, courseId: attempt.course_id ?? null,
+      assignmentId: attempt.source_type === 'assignment' ? assignmentIds.get(attempt.assignment_id) : null, courseId: attempt.course_id ?? null,
       time: legacyFocus(attempt.active_sec), deadline: deadlineExpectation(attempt), orphanAnnotations: originals.filter(original => !responses.some(row => row.id === original.question_revision_id)).map(row => row.id) };
   });
 }

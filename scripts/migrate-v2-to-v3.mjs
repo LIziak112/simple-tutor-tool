@@ -37,6 +37,7 @@ import { restoreSubmittedEvidence } from '../apps/server/dist/host-submitted-evi
 import { makeLegacyUnitSourceReader } from './migrate-v2-content.mjs';
 import { restoreLegacyMemoSource } from './migrate-v2-memo-source.mjs';
 import { decodeLegacyResponseAnswer, hasHandwritingOnlyAnswer } from './migrate-v2-response-answer.mjs';
+import { planLegacyAssignmentIds, readLegacyAssignmentIds } from './migrate-v2-assignment-identities.mjs';
 import {
   hostMemoOwnerKeyHash,
   recordActiveHostMemoClientKey,
@@ -259,6 +260,17 @@ async function publishAssignmentCompositeSpec(server, actor, assignmentId, units
 
 function inspectTransport(v2, v3db, lessonSupportCourseItemsAdded, blobStats, sharedStats) {
   const count = (db, sql) => db.prepare(sql).get().c;
+  const assignmentIds = readLegacyAssignmentIds(v2);
+  const legacyAssignmentIds = [...assignmentIds].filter(([sourceId, assignmentId]) => sourceId !== assignmentId)
+    .map(([sourceId, assignmentId]) => ({ sourceId, assignmentId }));
+  const storedAssignmentIds = hasTable(v3db, 'host_legacy_assignment_ids')
+    ? v3db.prepare(`SELECT legacy.source_id, legacy.assignment_id, a.id AS matched_assignment_id
+        FROM host_legacy_assignment_ids legacy LEFT JOIN host_assignments a
+        ON a.namespace_id=legacy.namespace_id AND a.id=legacy.assignment_id`).all()
+    : [];
+  const remappedIds = new Map(legacyAssignmentIds.map(({ sourceId, assignmentId }) => [sourceId, assignmentId]));
+  const assignmentIdsMatch = storedAssignmentIds.length === remappedIds.size
+    && storedAssignmentIds.every(row => row.matched_assignment_id === row.assignment_id && remappedIds.get(row.source_id) === row.assignment_id);
   const checks = [
     { entity: 'teachers', source: count(v2, 'SELECT COUNT(*) AS c FROM teachers'), target: count(v3db, "SELECT COUNT(*) AS c FROM host_accounts WHERE role='teacher'") },
     { entity: 'students', source: count(v2, 'SELECT COUNT(*) AS c FROM students'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_students') },
@@ -269,16 +281,17 @@ function inspectTransport(v2, v3db, lessonSupportCourseItemsAdded, blobStats, sh
     { entity: 'units', source: count(v2, 'SELECT COUNT(*) AS c FROM units'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_library_units') },
     { entity: 'course_items (+lesson_unit_refs)', source: count(v2, 'SELECT COUNT(*) AS c FROM course_items') + lessonSupportCourseItemsAdded, target: count(v3db, 'SELECT COUNT(*) AS c FROM host_course_items') },
     { entity: 'assignments', source: count(v2, 'SELECT COUNT(*) AS c FROM assignments'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_assignments') },
+    { entity: 'legacy_assignment_ids', source: remappedIds.size, target: storedAssignmentIds.length, match: assignmentIdsMatch },
     { entity: 'attempts -> runs', source: count(v2, 'SELECT COUNT(*) AS c FROM attempts'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_learning_attempts') },
     { entity: 'active_memos', source: count(v2, 'SELECT COUNT(*) AS c FROM memos WHERE deleted_at IS NULL'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_memos') },
     { entity: 'memo_shares', source: hasTable(v2, 'memo_shares') ? count(v2, 'SELECT COUNT(*) AS c FROM memo_shares') : 0, target: count(v3db, 'SELECT COUNT(*) AS c FROM host_memo_shares') },
     { entity: 'blobs_sha256_verified', source: blobStats.fileCount, target: blobStats.verified },
     { entity: 'shared_files_sha256_verified', source: sharedStats.fileCount, target: sharedStats.verified },
-  ].map((row) => ({ ...row, match: row.source === row.target }));
+  ].map((row) => ({ ...row, match: row.match ?? (row.source === row.target) }));
 
   const allMatched = checks.every((c) => c.match);
   const integrity = v3db.pragma('integrity_check');
-  return { checks, sqliteIntegrityCheck: integrity,
+  return { checks, legacyAssignmentIds, sqliteIntegrityCheck: integrity,
     transport: { complete: allMatched && integrity.every(row => row.integrity_check === 'ok') } };
 }
 
@@ -831,12 +844,20 @@ async function main() {
 
     // 8. Assignments (compile canonical blind + instant specs with question origins)
     const v2Assignments = v2.prepare('SELECT * FROM assignments ORDER BY created_at ASC').all();
+    const assignmentIds = planLegacyAssignmentIds(v2Assignments);
     const v2AssignUnits = v2.prepare('SELECT * FROM assignment_units WHERE assignment_id = ? ORDER BY "order" ASC');
     const v2AssignStudents = v2.prepare('SELECT * FROM assignment_students WHERE assignment_id = ?');
     const insertAssign = v3db.prepare(
       `INSERT INTO host_assignments (id, namespace_id, course_id, unit_id, spec_id, spec_version, title, due_at, deleted_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
+    v3db.exec(`CREATE TABLE IF NOT EXISTS host_legacy_assignment_ids (
+      namespace_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      assignment_id TEXT NOT NULL UNIQUE REFERENCES host_assignments(id),
+      PRIMARY KEY(namespace_id, source_id)
+    )`);
+    const insertLegacyAssignmentId = v3db.prepare('INSERT INTO host_legacy_assignment_ids VALUES (?, ?, ?)');
     const insertAssignPolicy = v3db.prepare(
       `INSERT INTO host_assignment_policies (namespace_id, assignment_id, answer_release, allow_per_question_feedback, allow_redo)
        VALUES (?, ?, ?, ?, ?)`,
@@ -861,6 +882,7 @@ async function main() {
     for (const a of v2Assignments) {
       const ns = teacherNs.get(a.teacher_id);
       if (!ns) continue;
+      const assignmentId = assignmentIds.get(a.id);
       const auRows = v2AssignUnits.all(a.id);
       const resolvedUnits = [];
       for (const au of auRows) {
@@ -881,17 +903,17 @@ async function main() {
       };
 
       const specVersion = '1.0.0';
-      let blindSpecId = `assignment_${a.id}_blind_1_0_0`;
-      let instantSpecId = `assignment_${a.id}_instant_1_0_0`;
+      let blindSpecId = `assignment_${assignmentId}_blind_1_0_0`;
+      let instantSpecId = `assignment_${assignmentId}_instant_1_0_0`;
 
       if (resolvedUnits.length > 0) {
-        const blindPub = await publishAssignmentCompositeSpec(server, teacherActor, a.id, resolvedUnits, false, specVersion);
-        const instantPub = await publishAssignmentCompositeSpec(server, teacherActor, a.id, resolvedUnits, true, specVersion);
+        const blindPub = await publishAssignmentCompositeSpec(server, teacherActor, assignmentId, resolvedUnits, false, specVersion);
+        const instantPub = await publishAssignmentCompositeSpec(server, teacherActor, assignmentId, resolvedUnits, true, specVersion);
         blindSpecId = blindPub.specId;
         instantSpecId = instantPub.specId;
 
-        insertAssignSpec.run(ns, blindSpecId, a.id);
-        insertAssignSpec.run(ns, instantSpecId, a.id);
+        insertAssignSpec.run(ns, blindSpecId, assignmentId);
+        insertAssignSpec.run(ns, instantSpecId, assignmentId);
         for (const pubRes of [blindPub, instantPub]) {
           for (const o of pubRes.origins) {
             insertAssignOrigin.run(
@@ -919,7 +941,7 @@ async function main() {
       const answerRelease = a.answer_release === 'after_due' ? 'after_due' : 'on_submit';
 
       insertAssign.run(
-        a.id,
+        assignmentId,
         ns,
         a.course_id ?? null,
         primaryUnitId,
@@ -930,9 +952,10 @@ async function main() {
         a.deleted_at ?? null,
         a.created_at || nowIso,
       );
+      if (assignmentId !== a.id) insertLegacyAssignmentId.run(ns, a.id, assignmentId);
       insertAssignPolicy.run(
         ns,
-        a.id,
+        assignmentId,
         answerRelease,
         a.allow_per_question_feedback ? 1 : 0,
         a.allow_redo ? 1 : 0,
@@ -940,13 +963,14 @@ async function main() {
       for (const u of resolvedUnits) {
         const liveCountRow = v3db.prepare('SELECT question_count FROM host_library_units WHERE namespace_id=? AND id=?').get(ns, u.v3UnitId);
         const qCount = liveCountRow?.question_count || lintDocument(u.markdown).parsed.units.reduce((acc, item) => acc + item.questions.length, 0);
-        insertAssignUnit.run(ns, a.id, u.v3UnitId, u.sortOrder, u.title, qCount, u.markdown);
+        insertAssignUnit.run(ns, assignmentId, u.v3UnitId, u.sortOrder, u.title, qCount, u.markdown);
       }
       for (const asRow of v2AssignStudents.all(a.id)) {
-        insertAssignStudent.run(ns, a.id, asRow.student_id, asRow.added_at || a.created_at || nowIso, asRow.removed_at ?? null);
+        insertAssignStudent.run(ns, assignmentId, asRow.student_id, asRow.added_at || a.created_at || nowIso, asRow.removed_at ?? null);
       }
       assignmentMeta.set(a.id, {
         namespaceId: ns,
+        assignmentId,
         teacherId: a.teacher_id,
         v3UnitId: primaryUnitId,
         blindSpecId,
@@ -1049,7 +1073,7 @@ async function main() {
               binding.questionId, null, null, binding.sourceRevision, binding.publicDigest);
           }
         }
-        if (am) insertAssignSpec.run(ns, specId, att.assignment_id);
+        if (am) insertAssignSpec.run(ns, specId, am.assignmentId);
       } else if (uInfo && resolvedCourseId && !am && !perQuestion) {
         specId = `course_${sha256Hex(`${ns}:${resolvedCourseId}:${uInfo.v3UnitId}:${uInfo.specVersion}`)}`;
         if (!publishedCourseSpecs.has(`${ns}\0${specId}`)) {
@@ -1091,7 +1115,7 @@ async function main() {
         ...(timing ? { policyOverrides: { timing } } : {}),
         hostAnchor: {
           containerType: v3SourceType,
-          containerId: v3SourceType === 'assignment' ? (att.assignment_id || att.id) : (resolvedCourseId || att.id),
+          containerId: am?.assignmentId ?? (resolvedCourseId || att.id),
         },
       });
       if (!started.ok) {
@@ -1275,8 +1299,8 @@ async function main() {
       }
 
       let attemptNo = att.attempt_no ?? 1;
-      if (v3SourceType === 'assignment' && att.assignment_id) {
-        const aKey = `${ns}\0${att.student_id}\0${att.assignment_id}`;
+      if (am) {
+        const aKey = `${ns}\0${att.student_id}\0${am.assignmentId}`;
         const usedSet = usedAssignAttemptNos.get(aKey) ?? new Set();
         while (usedSet.has(attemptNo)) attemptNo += 1;
         usedSet.add(attemptNo);
@@ -1288,7 +1312,7 @@ async function main() {
         runId,
         att.student_id,
         v3SourceType,
-        v3SourceType === 'assignment' ? (att.assignment_id ?? null) : null,
+        am?.assignmentId ?? null,
         resolvedCourseId,
         v3SourceType === 'wrong' ? null : resolvedUnitId,
         att.started_at || nowIso,

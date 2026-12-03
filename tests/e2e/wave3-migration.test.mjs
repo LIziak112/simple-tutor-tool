@@ -13,6 +13,7 @@ import { computeJcsDigest } from '@learning-kernel/core';
 import { questionSchema } from '@tutor/contract';
 import { lintDocument } from '@tutor/md-dsl';
 import { assertSeparateMigrationDirectories } from '../../scripts/migrate-v2-to-v3.mjs';
+import { planLegacyAssignmentIds } from '../../scripts/migrate-v2-assignment-identities.mjs';
 
 const teacherId = '30100000-0000-4000-8000-000000000001';
 const studentId = '30100000-0000-4000-8000-000000000002';
@@ -690,6 +691,66 @@ test('FMEA-07 preserves ink-only submission, text, blank, and draft as distinct 
   assert.equal(f.report.status, 'VERIFIED_PASS');
   await f.stop();
   assert.equal(f.verifyTarget().report.status, 'VERIFIED_PASS');
+});
+
+test('FMEA-07 preserves existing assignment UUIDs and resolves destination collisions deterministically', () => {
+  const slug = { id: 'book-count-practice', teacher_id: teacherId };
+  const other = { id: 'fractions-practice', teacher_id: teacherId };
+  const initial = planLegacyAssignmentIds([slug]).get(slug.id);
+  const reserved = { id: initial.toUpperCase(), teacher_id: teacherId };
+  const inputs = [slug, other, reserved];
+  const first = planLegacyAssignmentIds(inputs);
+  const second = planLegacyAssignmentIds([...inputs].reverse());
+  assert.equal(first.get(reserved.id), reserved.id);
+  assert.notEqual(first.get(slug.id), initial);
+  assert.equal(new Set([...first.values()].map(id => id.toLowerCase())).size, inputs.length);
+  assert.deepEqual(first, second);
+});
+
+test('FMEA-07 normalizes assignment slugs across teacher and student reads', async t => {
+  const sourceId = 'book-count-practice';
+  const f = await fixture(t, source => {
+    const db = new Database(path.join(source, 'tutor.db'));
+    try {
+      db.transaction(() => {
+        const original = oldId(2);
+        assert.equal(db.prepare('UPDATE assignments SET id=? WHERE id=?').run(sourceId, original).changes, 1);
+        assert.ok(db.prepare('UPDATE assignment_units SET assignment_id=? WHERE assignment_id=?').run(sourceId, original).changes);
+        assert.ok(db.prepare('UPDATE assignment_students SET assignment_id=? WHERE assignment_id=?').run(sourceId, original).changes);
+        assert.ok(db.prepare('UPDATE attempts SET assignment_id=? WHERE assignment_id=?').run(sourceId, original).changes);
+      })();
+    } finally {
+      db.close();
+    }
+  });
+
+  const control = oldId(3);
+  assert.equal((await f.teacher(`/api/teacher/assignments/${control}`)).id, control);
+  assert.equal((await f.student(`/api/student/assignments/${control}/session`)).title, 'Wave3 #3');
+  const fromTeacher = (await f.teacher('/api/teacher/assignments')).assignments.find(a => a.title === 'Wave3 #2');
+  const fromStudent = (await f.student('/api/student/assignments')).assignments.find(a => a.title === 'Wave3 #2');
+  assert.match(fromTeacher.id, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
+  assert.equal(fromStudent.id, fromTeacher.id);
+  const assignment = await f.teacher(`/api/teacher/assignments/${fromTeacher.id}`);
+  const session = await f.student(`/api/student/assignments/${fromTeacher.id}/session`);
+  assert.equal(assignment.id, fromTeacher.id);
+  assert.equal(session.title, assignment.title);
+  const records = (await f.student('/api/student/records')).records;
+  const record = records.find(r => r.assignmentId === assignment.id);
+  assert.ok(record);
+  assert.equal((await f.detail(record)).assignmentId, assignment.id);
+  const context = await f.student(`/api/student/attempts/${record.attemptId}/context`);
+  assert.equal(context.assignmentId, assignment.id);
+  assert.equal(row(await f.detail(record), 'q1').answer.finalAnswer, '4');
+  assert.equal(f.result.status, 0, JSON.stringify(f.report));
+  assert.equal(f.report.status, 'VERIFIED_PASS');
+  assert.deepEqual(f.report.legacyAssignmentIds, [{ sourceId, assignmentId: assignment.id }]);
+  assert.deepEqual(f.report.checks.find(check => check.entity === 'legacy_assignment_ids'),
+    { entity: 'legacy_assignment_ids', source: 1, target: 1, match: true });
+  await f.stop();
+  const verified = f.verifyTarget();
+  assert.equal(verified.code, 0, JSON.stringify(verified.report));
+  assert.deepEqual(verified.report.legacyAssignmentIds, f.report.legacyAssignmentIds);
 });
 
 test('W3-199 formal gate fails for a saved draft that acquired a false delivery', async t => {
