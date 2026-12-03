@@ -73,6 +73,7 @@ import {
   mountMultiKernelHostRoutes,
 } from './multikernel-routes.js';
 import { mountProductionWeb } from './production-web.js';
+import { mountSpecDocumentRoutes } from './spec-documents.js';
 import { AssignmentError, AssignmentService } from './assignment-service.js';
 import { CourseLearningError } from './course-learning-service.js';
 import { mountAssignmentRoutes } from './assignment-routes.js';
@@ -1043,6 +1044,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     isOperator: isSystemAdmin, withMaintenance, isMaintenanceBusy,
   });
 
+  mountSpecDocumentRoutes(app);
   if (options.webRoot) mountProductionWeb(app, options.webRoot);
 
   return {
