@@ -40,6 +40,55 @@ async function post(app, url, cookie, portal, body) {
   });
 }
 
+test('a backup taken before the first opaque ID cannot restore an erased profile or session', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'host-subject-erasure-'));
+  const options = { databasePath: path.join(dir, 'db'), blobDir: path.join(dir, 'blobs'), backupDir: path.join(dir, 'backups') };
+  const server = createOwnClassV3Server(options);
+  t.after(() => { server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const { app } = server;
+  const password = 'Synthetic-only-123!';
+  const setup = await post(app, '/api/public/teacher/setup', '', 'teacher', {
+    loginName: 'subject_erasure_teacher', password,
+  });
+  assert.equal(setup.status, 201, await setup.clone().text());
+  const teacherCookie = cookiePair(setup);
+  const added = await post(app, '/api/teacher/students', teacherCookie, 'teacher', {
+    displayName: 'Learner before the first run', loginName: 'first_enrollment',
+  });
+  assert.equal(added.status, 201, await added.clone().text());
+  const { student, linkToken } = (await added.json()).data;
+  const login = await app.request(`/api/public/s/${encodeURIComponent(linkToken)}`);
+  assert.equal(login.status, 200);
+  const studentCookie = cookiePair(login);
+  const studentToken = studentCookie.split('=')[1];
+  const { namespaceId } = server.sessionStore.findByToken(studentToken);
+  assert.equal(server.handle.app.kernel.engine.getPrincipalOpaqueId(namespaceId, student.id), undefined);
+  assert.deepEqual([...server.handle.app.kernel.engine.readRunAnchors(namespaceId, student.id)], []);
+
+  const backup = await app.request('/api/teacher/backup/download', { headers: { cookie: teacherCookie, 'x-portal': 'teacher' } });
+  assert.equal(backup.status, 200, await backup.clone().text());
+  const zip = await backup.arrayBuffer();
+  const chat = await post(app, '/api/v3/cognitive/chats/first_chat', studentCookie, 'student', { content: { text: 'Private note' } });
+  assert.equal(chat.status, 200);
+  const { learnerOpaqueId } = (await chat.json()).value;
+  const erased = await post(app, '/api/v3/authority/erasure', teacherCookie, 'teacher', {
+    eraseOpId: 'erase_before_first_run', scope: { scope: 'subject', learnerOpaqueId },
+  });
+  assert.equal(erased.status, 200);
+  assert.equal(server.sessionStore.findByToken(studentToken), null);
+
+  const form = new FormData();
+  form.set('password', password);
+  form.set('zip', new File([zip], 'before-first-binding.zip', { type: 'application/zip' }));
+  const restored = await app.request('/api/teacher/backup/restore', {
+    method: 'POST', headers: { cookie: teacherCookie, 'x-portal': 'teacher' }, body: form,
+  });
+  assert.equal(restored.status, 200, await restored.clone().text());
+  assert.equal(server.sessionStore.findByToken(studentToken), null);
+  assert.equal(server.handle.app.kernel.store.db.prepare('SELECT 1 FROM host_students WHERE student_id = ?').get(student.id), undefined);
+  assert.deepEqual(server.cognitiveStore.listChatTranscripts(namespaceId, learnerOpaqueId), []);
+});
+
 test('recovery blob erasure waits until every run sharing an ArtifactRef is erased', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'host-blob-erasure-'));
   const blobDir = path.join(dir, 'blobs');

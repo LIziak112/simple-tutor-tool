@@ -26,7 +26,7 @@ import {
 } from '@tutor/contract';
 import { expandSelectionIds } from '@tutor/md-dsl';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
-import { optionInkAnchor } from './KernelAnnotationPanel.js';
+import { optionInkAnchor, questionInkAnchor } from './question-ink-anchors.js';
 import { OrderingSlotInput } from './OrderingSlotInput.js';
 
 const LONG_TEXT_TYPES = new Set([
@@ -120,7 +120,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
       if (!matching) return null;
       const { slots: matchingSlots, pool: { options: matchingOptions, allowRepeat: matchingAllowRepeat } } = matching;
       const answer = studentAnswerFromScalar('matching', ctx.value);
-      const pairs = new Map(Object.entries(answer?.kind === 'matching' ? answer.pairs : {}));
+      const pairs = new Map(Object.entries(answer?.pairs ?? {}));
       const optionById = new Map(matchingOptions.map((o, idx) => [o.id, { ...o, letter: optionIndexToLetter(idx) }]));
       const slotOrdinalById = new Map(matchingSlots.map((s) => [s.id, s.ordinal]));
 
@@ -205,6 +205,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                   <li
                     key={opt.id}
                     data-option-id={opt.id}
+                    data-question-ink-anchor={ctx.item ? questionInkAnchor(ctx.item, 'option', opt.id) : undefined}
                     className={`flex items-start gap-3 rounded-lg border px-3 py-2.5 text-sm leading-relaxed transition-colors ${
                       isUsed
                         ? 'border-primary/45 bg-[var(--surface-selected)]/70'
@@ -248,6 +249,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                 return (
                   <div
                     key={mSlot.id}
+                    data-question-ink-anchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', mSlot.id) : undefined}
                     className={`space-y-2 rounded-xl border p-3 transition-colors ${
                       chosenMeta
                         ? 'border-primary/50 bg-[var(--surface-selected)]/40'
@@ -470,6 +472,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
               return (
                 <label
                   key={c.val}
+                  data-question-ink-anchor={ctx.item ? questionInkAnchor(ctx.item, 'option', c.val) : undefined}
                   className={`flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-xl border px-4 text-sm font-medium transition-colors focus-within:ring-2 focus-within:ring-ring/35 ${
                     ctx.disabled ? 'cursor-not-allowed opacity-60' : ''
                   } ${
@@ -563,7 +566,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
           ? '填写答案'
           : `填写答案（${ctx.slot.slotId}）`;
       return (
-        <div className="space-y-1.5">
+        <div className="space-y-1.5" data-question-ink-anchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', ctx.slot.slotId) : undefined}>
           <label
             htmlFor={inputId}
             className="block text-xs font-medium text-foreground"

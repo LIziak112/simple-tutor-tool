@@ -814,7 +814,7 @@ export const hintOpenDataSchema = z.object({
  * 整体拒绝，不再静默解析进错误分支。混入的异视图多余键按对象 strip 语义
  * 剥离（fail closed：只少给不多给），不影响本校验。
  */
-export const attemptDetailDataSchema = z
+export const attemptDetailDataSchema: z.ZodType<AttemptDraftData | AttemptResultData> = z
   .union([attemptDraftDataSchema, attemptResultDataSchema])
   .superRefine((data, ctx) => {
     // union 解析成功后只可能是两种形态之一：含 drafts/hintsOpened（草稿）或
@@ -891,7 +891,7 @@ export type HintOpenedEntry = z.infer<typeof hintOpenedEntrySchema>;
 export type HintOpenData = z.infer<typeof hintOpenDataSchema>;
 /** 错题重练组卷请求（2026-10） */
 /** 详情响应 data：草稿视图或结果视图（服务端按 attempt.status 返回其一） */
-export type AttemptDetailData = z.infer<typeof attemptDetailDataSchema>;
+export type AttemptDetailData = AttemptDraftData | AttemptResultData;
 /** 讲练页切段（2026-10：md 段 / 题目槽） */
 export type LessonBlock = z.infer<typeof lessonBlockSchema>;
 /** 讲练开卷投影（草稿与完成态共用一形态，由 attempt.status 区分；2026-10） */

@@ -493,7 +493,9 @@ export const lectureEventSchema = z.union([
 ]);
 
 /** 全部 25 种事件的联合（供服务端入库与计算层使用） */
-export const learningEventSchema = z.union([
+export const learningEventSchema: z.ZodType<AttemptEvent | LectureEvent> & {
+  readonly options: ReadonlyArray<(typeof attemptEventSchema.options)[number] | (typeof lectureEventSchema.options)[number]>;
+} = z.union([
   ...attemptEventSchema.options,
   ...lectureEventSchema.options,
 ]);
@@ -556,7 +558,7 @@ export const learningEventBatchDataSchema = z.object({
 export type LearningEventType = z.infer<typeof learningEventTypeSchema>;
 export type AttemptEvent = z.infer<typeof attemptEventSchema>;
 export type LectureEvent = z.infer<typeof lectureEventSchema>;
-export type LearningEvent = z.infer<typeof learningEventSchema>;
+export type LearningEvent = AttemptEvent | LectureEvent;
 /** 讲义域 directive_interact（open/close 与 reveal 两形态的联合） */
 /** directive_interact 全量事件（host=lecture|question|result） */
 export type LearningEventBatchData = z.infer<

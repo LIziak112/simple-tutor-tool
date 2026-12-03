@@ -5,7 +5,7 @@ import { InkArtifactDriver, type RestartableOwnClassKernel } from '@ownclass/plu
 import { noteDocSchema, scratchEvidenceSchema, type ScratchEvidence } from '@tutor/contract';
 import { z } from 'zod';
 
-const artifactSchema = z.object({
+export const inkArtifactRefSchema = z.object({
   schemaVersion: z.literal(1),
   artifactId: z.custom<ArtifactRef['artifactId']>(value => typeof value === 'string' && KERNEL_ID_PATTERN.test(value)),
   revision: z.number().int().positive(),
@@ -43,13 +43,12 @@ export function restoreSubmittedEvidence(db: Database.Database, scope: Scope, de
   scratch: ScratchEvidence; ink?: ArtifactRef; inkUnverified: boolean;
 }) {
   const scratch = scratchEvidenceSchema.parse(input.scratch);
-  const ink = input.ink && artifactSchema.parse(input.ink);
+  const ink = input.ink && inkArtifactRefSchema.parse(input.ink);
   db.prepare('INSERT OR IGNORE INTO host_submitted_evidence VALUES (?,?,?,?,?,?,?)')
     .run(...key(scope), deliveryId, JSON.stringify(scratch), ink ? JSON.stringify(ink) : null, Number(input.inkUnverified));
 }
 
-/** Prestage the original before Kernel submission. The exact committed delivery hash is
- * required on read, so a rejected command never exposes a scratch snapshot. */
+/** Seal the scratch snapshot inside the SQLite transaction that persists its delivery. */
 export function stageNativeSubmissionScratch(
   db: Database.Database, scope: Scope,
   command: Extract<KernelCommand, { kind: 'submit_delivery' }>,
@@ -62,7 +61,8 @@ export function stageNativeSubmissionScratch(
     versionId: createHash('sha256').update(JSON.stringify([...key(scope), draft.revision, bodySha256])).digest('hex'),
     revision: draft.revision, bodySha256, document,
   } : { state: 'none' });
-  db.prepare('INSERT OR IGNORE INTO host_native_submission_scratch VALUES (?,?,?,?,?,?)')
+  db.prepare(`INSERT INTO host_native_submission_scratch VALUES (?,?,?,?,?,?)
+    ON CONFLICT(namespace_id,run_id,node_id,operation_id,command_hash) DO UPDATE SET scratch_json=excluded.scratch_json`)
     .run(...key(scope), command.operationId, computeJcsDigest(command), JSON.stringify(scratch));
 }
 
@@ -84,7 +84,7 @@ export function submittedInkRefs(db: Database.Database, scope: Scope, delivery: 
     return direct?.kind === 'artifact_ref' && direct.ref.driverId === 'ownclass.ink' ? [direct.ref] : [];
   });
   const imported = importedEvidence(db, scope, delivery.factId);
-  return imported?.ink_ref_json ? [...refs, artifactSchema.parse(JSON.parse(imported.ink_ref_json))] : refs;
+  return imported?.ink_ref_json ? [...refs, inkArtifactRefSchema.parse(JSON.parse(imported.ink_ref_json))] : refs;
 }
 
 /** An authorized effective delivery is the only read input. Draft/latest artifacts have no role here. */
@@ -114,7 +114,7 @@ export function importedInkOwnership(db: Database.Database) {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_submitted_evidence'").get()) return [];
   return z.array(artifactRow).parse(db.prepare(
     'SELECT namespace_id, run_id, delivery_id, ink_ref_json FROM host_submitted_evidence WHERE ink_ref_json IS NOT NULL',
-  ).all()).map(row => ({ ...row, ref: artifactSchema.parse(JSON.parse(row.ink_ref_json)) }));
+  ).all()).map(row => ({ ...row, ref: inkArtifactRefSchema.parse(JSON.parse(row.ink_ref_json)) }));
 }
 
 export function formatSubmittedInk(evidence: Awaited<ReturnType<typeof readSubmittedEvidence>>, scope: Scope, toUuid: (id: string) => string) {

@@ -18,7 +18,6 @@ import {
 import { getInkProfileSelection } from "../ink-profile-store";
 import { createFeelSurface } from "../lab/feel-surface";
 import { createAtramentSurface } from "./atrament-adapter.ts";
-import { createExcalidrawSurface } from "./excalidraw-adapter.ts";
 import { InkStore } from "./history";
 import type { InkChangeReason, ToolAwareSurface } from "./surface.ts";
 import type {
@@ -115,6 +114,66 @@ export interface InkEngine {
   destroy(): void;
 }
 
+function lazyExcalidrawSurface(opts: InkEngineOptions): ToolAwareSurface {
+  let surface: ToolAwareSurface | undefined;
+  let loading: Promise<ToolAwareSurface | undefined> | undefined;
+  let disposed = false;
+  let pendingDoc: InkDoc = { engine: "excalidraw", version: 1, data: { scene: { elements: [] } }, updatedAt: 0 };
+  const pending: Array<(loaded: ToolAwareSurface) => void> = [];
+  const run = (action: (loaded: ToolAwareSurface) => void) => {
+    if (surface) action(surface);
+    else if (!disposed) pending.push(action);
+  };
+  return {
+    mount(container, initial) {
+      if (initial) pendingDoc = initial;
+      loading = import("./excalidraw-adapter.ts").then(({ createExcalidrawSurface }) => {
+        if (disposed) return undefined;
+        const loaded = createExcalidrawSurface({
+          ...(opts.onReady ? { onReady: opts.onReady } : {}),
+          ...(opts.onError ? { onError: opts.onError } : {}),
+        });
+        surface = loaded;
+        loaded.mount(container, initial);
+        for (const action of pending.splice(0)) action(loaded);
+        return loaded;
+      }).catch((error: unknown) => {
+        pending.length = 0;
+        surface?.destroy();
+        surface = undefined;
+        if (!disposed) opts.onError?.(error instanceof Error ? error : new Error("Excalidraw 加载失败"));
+        return undefined;
+      });
+    },
+    getDoc: () => surface?.getDoc() ?? pendingDoc,
+    load: (doc) => run(loaded => loaded.load(doc)),
+    async exportPng() {
+      const loaded = await loading;
+      if (!loaded || disposed) throw new Error("Excalidraw 加载失败");
+      return loaded.exportPng();
+    },
+    undo: () => run(loaded => loaded.undo()),
+    redo: () => run(loaded => loaded.redo()),
+    clear: () => run(loaded => loaded.clear()),
+    setTool: (tool) => run(loaded => loaded.setTool(tool)),
+    setInputEnabled: (enabled) => run(loaded => loaded.setInputEnabled?.(enabled)),
+    canUndo: () => surface?.canUndo() ?? false,
+    canRedo: () => surface?.canRedo() ?? false,
+    onChange(cb) {
+      let off: (() => void) | undefined;
+      let subscribed = true;
+      run(loaded => { if (subscribed) off = loaded.onChange(cb); });
+      return () => { subscribed = false; off?.(); };
+    },
+    destroy() {
+      disposed = true;
+      pending.length = 0;
+      surface?.destroy();
+      surface = undefined;
+    },
+  };
+}
+
 /**
  * 创建手写引擎并挂载到容器。excalidraw 的资源加载是异步的：mount 内部动态
  * import，期间 getData() 返回初始/空文档，其余操作在就绪后生效。
@@ -147,10 +206,7 @@ export function create(
   let unsubscribe: (() => void) | null = null;
   const build = (): ToolAwareSurface =>
     opts.engine === "excalidraw"
-      ? createExcalidrawSurface({
-          ...(opts.onReady ? { onReady: opts.onReady } : {}),
-          ...(opts.onError ? { onError: opts.onError } : {}),
-        })
+      ? lazyExcalidrawSurface(opts)
       : config.renderer === "freehand"
         ? createFeelSurface(
             { ...config, smoothing: Math.min(1, config.smoothing) },

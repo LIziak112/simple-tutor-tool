@@ -19,6 +19,10 @@ export default function StudentLoginPage() {
   const navigate = useNavigate();
   const [loginName, setLoginName] = useState("");
   const [password, setPassword] = useState("");
+  const [teacherLoginName, setTeacherLoginName] = useState("");
+  const [teacherRequiredFor, setTeacherRequiredFor] = useState<string | null>(null);
+  const normalizedLoginName = loginName.trim();
+  const needsTeacher = teacherRequiredFor === normalizedLoginName;
 
   if (meQuery.isSuccess && (loginMutation.isIdle || loginMutation.isSuccess)) {
     return (
@@ -36,8 +40,11 @@ export default function StudentLoginPage() {
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     loginMutation.mutate(
-      { loginName: loginName.trim(), password },
+      { loginName: normalizedLoginName, password, ...(needsTeacher ? { teacherLoginName: teacherLoginName.trim() } : {}) },
       {
+        onError: (error) => {
+          if (error instanceof ApiError && error.code === "TEACHER_LOGIN_REQUIRED") setTeacherRequiredFor(normalizedLoginName);
+        },
         onSuccess: (_data, _request, confirmation) =>
           confirmation.confirm(() =>
             navigate(safeReturnTo(returnTo, "student"), { replace: true }),
@@ -46,7 +53,7 @@ export default function StudentLoginPage() {
     );
   }
 
-  const errorMessage = loginMutation.isError
+  const errorMessage = loginMutation.isError && loginMutation.variables?.loginName === normalizedLoginName
     ? loginMutation.error instanceof ApiError
       ? loginMutation.error.code === "INVALID_CREDENTIALS"
         ? "登录名或密码不正确，请检查后再试"
@@ -75,10 +82,18 @@ export default function StudentLoginPage() {
               id="student-login-name"
               name="loginName"
               value={loginName}
-              onChange={(e) => setLoginName(e.target.value)}
+              onChange={(event) => {
+                const value = event.target.value;
+                setLoginName(value);
+                if (value.trim() !== normalizedLoginName) {
+                  setTeacherRequiredFor(null);
+                  setTeacherLoginName("");
+                  if (loginMutation.isError) loginMutation.reset();
+                }
+              }}
               placeholder="如：张三"
               required
-              maxLength={32}
+              maxLength={64}
               autoComplete="username"
               spellCheck={false}
               className="h-10 max-md:min-h-11 pointer-coarse:min-h-11"
@@ -102,6 +117,14 @@ export default function StudentLoginPage() {
               aria-invalid={errorMessage != null}
             />
           </div>
+
+          {needsTeacher && (
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="teacher-login-name" className="text-sm font-medium">任课老师的登录名</label>
+              <Input id="teacher-login-name" value={teacherLoginName} required maxLength={64}
+                onChange={(event) => setTeacherLoginName(event.target.value)} />
+            </div>
+          )}
 
           {errorMessage !== null ? (
             <p

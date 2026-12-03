@@ -79,6 +79,11 @@ export function ensureAssignmentSchema(db: Database.Database): void {
       saved_at TEXT NOT NULL,
       PRIMARY KEY(namespace_id, run_id, node_id, slot_id)
     );
+    CREATE TABLE IF NOT EXISTS host_frozen_draft_ink (
+      namespace_id TEXT NOT NULL, run_id TEXT NOT NULL, node_id TEXT NOT NULL,
+      artifact_id TEXT NOT NULL, revision INTEGER NOT NULL, ref_json TEXT NOT NULL,
+      PRIMARY KEY(namespace_id, run_id, node_id, artifact_id, revision)
+    );
     CREATE TABLE IF NOT EXISTS host_wrong_practice_operations (
       namespace_id TEXT NOT NULL,
       student_id TEXT NOT NULL,

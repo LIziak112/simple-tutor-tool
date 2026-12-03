@@ -1,5 +1,5 @@
 import type { ManifestOptions } from "vite-plugin-pwa";
-import { BRAND_NAME, BRAND_TAGLINE } from "./brand";
+import { BRAND_NAME, BRAND_TAGLINE } from "./brand.ts";
 
 /**
  * PWA manifest 配置（T2.12）。

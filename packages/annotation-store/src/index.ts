@@ -212,41 +212,17 @@ export class SqliteAnnotationStore {
     return { revision: row.revision, draft: JSON.parse(row.draft_json) };
   }
 
-  applyErasure(record: ErasureLedgerRecord): number {
+  applyErasure(record: ErasureLedgerRecord, subjectRunIds: readonly RunId[] = []): number {
     return this.runImmediate((db) => {
-      if (record.scope.scope === 'run') {
-        this.db.prepare('DELETE FROM historical_node_annotations WHERE namespace_id=? AND run_id=?')
-          .run(record.namespaceId, record.scope.runId);
-        const scopes = db
-          .prepare('SELECT scope_key FROM node_annotations WHERE namespace_id = ? AND run_id = ?')
-          .all(record.namespaceId, record.scope.runId) as { scope_key: string }[];
-        for (const s of scopes) {
-          db.prepare('DELETE FROM annotation_idempotency WHERE scope_key = ?').run(s.scope_key);
-        }
-        const info = db
-          .prepare('DELETE FROM node_annotations WHERE namespace_id = ? AND run_id = ?')
-          .run(record.namespaceId, record.scope.runId);
-        return info.changes;
-      } else {
-        this.db.prepare('DELETE FROM historical_node_annotations WHERE namespace_id=? AND learner_opaque_id=? AND origin_erasure_seq<=?')
-          .run(record.namespaceId, record.scope.learnerOpaqueId, record.scope.erasedThroughSeq);
-        const scopes = db
-          .prepare(
-            'SELECT scope_key FROM node_annotations WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?'
-          )
-          .all(record.namespaceId, record.scope.learnerOpaqueId, record.scope.erasedThroughSeq) as {
-          scope_key: string;
-        }[];
-        for (const s of scopes) {
-          db.prepare('DELETE FROM annotation_idempotency WHERE scope_key = ?').run(s.scope_key);
-        }
-        const info = db
-          .prepare(
-            'DELETE FROM node_annotations WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?'
-          )
-          .run(record.namespaceId, record.scope.learnerOpaqueId, record.scope.erasedThroughSeq);
-        return info.changes;
-      }
+      const { namespaceId, scope } = record;
+      const where = scope.scope === 'run'
+        ? 'namespace_id = ? AND run_id = ?'
+        : 'namespace_id = ? AND learner_opaque_id = ? AND (origin_erasure_seq <= ? OR run_id IN (SELECT value FROM json_each(?)))';
+      const bindings = scope.scope === 'run' ? [namespaceId, scope.runId]
+        : [namespaceId, scope.learnerOpaqueId, scope.erasedThroughSeq, JSON.stringify(subjectRunIds)];
+      db.prepare(`DELETE FROM annotation_idempotency WHERE scope_key IN (SELECT scope_key FROM node_annotations WHERE ${where})`).run(...bindings);
+      db.prepare(`DELETE FROM historical_node_annotations WHERE ${where}`).run(...bindings);
+      return db.prepare(`DELETE FROM node_annotations WHERE ${where}`).run(...bindings).changes;
     });
   }
 
@@ -256,7 +232,7 @@ export class SqliteAnnotationStore {
   }
 
   /** Continuous integration into ProductRecoveryCoordinator (Step 3 mandatory rule). */
-  asRecoveryParticipant(backupResolver: (backupId: string) => string): AuthoritativeStoreParticipant {
+  asRecoveryParticipant(backupResolver: (backupId: string) => string, resolveRunIds?: (record: ErasureLedgerRecord) => readonly RunId[]): AuthoritativeStoreParticipant {
     return {
       storeId: 'annotation.db',
       restoreFromBackup: (backupId: string) => {
@@ -285,7 +261,7 @@ export class SqliteAnnotationStore {
         this.preRestoreBackupPath = null;
       },
       forceApplyErasure: (record: ErasureLedgerRecord) => {
-        this.applyErasure(record);
+        this.applyErasure(record, resolveRunIds?.(record));
       },
     };
   }

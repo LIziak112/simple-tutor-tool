@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Memo, MemoListData } from "@tutor/contract";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes, useNavigate, useParams } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   publishLearningFocus,
@@ -123,6 +123,16 @@ const LIST: MemoListData = {
   nextCursor: null,
 };
 
+function MemoSourceStub() {
+  const navigate = useNavigate();
+  const { memoId } = useParams();
+  return <>
+    <p>原题来源页</p>
+    <p>{memoId}</p>
+    <button onClick={() => navigate(-1)}>返回关联条目</button>
+  </>;
+}
+
 function renderPage(path = "/s/memos") {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -132,7 +142,7 @@ function renderPage(path = "/s/memos") {
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route path="/s/memos" element={<StudentMemosPage />} />
-          <Route path="/s/memos/:memoId/source" element={<p>原题来源页</p>} />
+          <Route path="/s/memos/:memoId/source" element={<MemoSourceStub />} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -348,10 +358,10 @@ describe("随笔关联入口", () => {
       screen.getByRole("link", { name: "关联原随笔 #12" }),
     ).toHaveAttribute("href", "/s/memos?seq=12");
     fireEvent.click(screen.getByRole("button", { name: /第 7 题/ }));
-    expect(
-      await screen.findByRole("link", { name: /第 7 题/ }),
-    ).toHaveAttribute("href", `/s/attempts/${ATTEMPT}?q=q-7`);
-    fireEvent.click(screen.getByRole("button", { name: "加载更早的" }));
+    expect(await screen.findByText("原题来源页")).toBeInTheDocument();
+    expect(screen.getByText(child.id)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "返回关联条目" }));
+    fireEvent.click(await screen.findByRole("button", { name: "加载更早的" }));
     expect(await screen.findByText("更早关联")).toBeInTheDocument();
     expect(mockedList).toHaveBeenCalledWith({
       parentMemoSeq: 12,

@@ -11,6 +11,8 @@
     // 第三方声明（Excalidraw/Workbox 等）含与当前 TS/React 不兼容的内部类型；
     // 跳过依赖声明检查，但仍完整检查本工作区的生产与测试源码。
     "skipLibCheck": true,
+    "incremental": true,
+    "tsBuildInfoFile": "node_modules/.cache/ownclass/web.tsbuildinfo",
     // vite/client 提供 import.meta.env；node 供 vite.config.ts 使用
     "types": ["vite/client", "node"],
     // shadcn/ui 约定的 @ 别名（与 vite.config.ts 的 resolve.alias 保持一致）。

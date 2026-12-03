@@ -21,6 +21,7 @@ import { STUDENT_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclas
 import { ensureStageCSchema, getKvPref, setKvPref } from './teacher-portal-routes.js';
 import {
   AI_TASK_QUEUE_BUCKETS,
+  aiTaskShareRequestSchema,
   aiQueueSummaryDataSchema,
   aiStatusQuerySchema,
   aiTaskCreateRequestSchema,
@@ -135,7 +136,7 @@ type HostMemoRow = z.infer<typeof hostMemoRowSchema>;
 
 const memoListCursorSchema = z
   .object({
-    recordedAt: z.string().min(1),
+    recordedAt: z.iso.datetime({ offset: true }).refine(value => Number.isFinite(Date.parse(value))),
     seq: z.number().int().positive(),
     id: z.uuid(),
   })
@@ -459,6 +460,7 @@ export interface MountStudentPortalDeps {
   readonly memos: HostMemoService;
   readonly pruneMemoMedia: () => void;
   readonly resolveActorOpaqueId?: (actor: ActorContext) => ActorOpaqueId;
+  readonly formalAiTasks: FormalAiTaskService;
 }
 
 export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLearningService {
@@ -486,18 +488,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       })
       : undefined,
   );
-  const formalAiTasks =
-    cognitiveStore && authorityStore && resolveActorOpaqueId
-      ? new FormalAiTaskService({
-        getDb,
-        handle,
-        clock,
-        cognitiveStore,
-        authorityStore,
-        resolveActorOpaqueId,
-        authorizeLearningRead,
-      })
-      : null;
+  const { formalAiTasks } = deps;
   const listCognitiveAiTasks = (actor: ActorContext, limit?: number) => {
     if (!cognitiveStore) return null;
     const opq = resolveActorOpaqueId ? resolveActorOpaqueId(actor) : (actor.principalId as unknown as ActorOpaqueId);
@@ -587,6 +578,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     readonly actor: ActorContext;
     readonly namespaceId: NamespaceId;
     readonly principalId: PrincipalId;
+    readonly token: string;
   } | { readonly ok: false } => {
     const token = readCookieValue(c.req.header('cookie'), STUDENT_SESSION_COOKIE);
     if (!token) return { ok: false };
@@ -598,6 +590,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       ok: true,
       namespaceId,
       principalId,
+      token,
       actor: {
         namespaceId,
         principalId,
@@ -1338,13 +1331,13 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.get('/api/student/devices', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h)) });
+    return c.json({ ok: true, data: buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h), 'student', id => sessionStore.bindDevice(auth.token, id)) });
   });
 
   app.post('/api/student/devices/register', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h));
+    buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h), 'student', id => sessionStore.bindDevice(auth.token, id));
     return c.json({ ok: true, data: null });
   });
 
@@ -1363,7 +1356,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const res = mergeStoredDevices(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), body.data, clock.nowIso());
+    const res = mergeStoredDevices(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), body.data, clock.nowIso(), 'student');
     if (!res.ok) return c.json({ ok: false, error: res.error, message: res.message }, res.status);
     return c.json({ ok: true, data: res.data });
   });
@@ -1371,7 +1364,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.post('/api/student/devices/:id/revoke-sessions', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    const res = revokeStoredDeviceSessions(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), clock.nowIso());
+    const res = revokeStoredDeviceSessions(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), clock.nowIso(), 'student');
     if (!res.ok) return c.json({ ok: false, error: res.error, message: res.message }, res.status);
     return c.json({ ok: true, data: res.data });
   });
@@ -1379,7 +1372,9 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.post('/api/student/devices/unassigned-sessions/revoke', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: { revoked: 0 } });
+    const res = revokeStoredDeviceSessions(getDb(), auth.namespaceId, auth.principalId, null, clock.nowIso(), 'student');
+    if (!res.ok) return c.json({ ok: false, error: res.error, message: res.message }, res.status);
+    return c.json({ ok: true, data: res.data });
   });
 
   app.get('/api/student/ink-profiles', (c) => {
@@ -1503,31 +1498,26 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.get('/api/student/ai/queue-summary', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    const cognitiveSummary = summarizeCognitiveAiTasks(auth.actor);
-    if (cognitiveSummary !== null) {
-      return c.json({
-        ok: true,
-        data: aiQueueSummaryDataSchema.parse(cognitiveSummary),
-      });
-    }
+    const cognitive = summarizeCognitiveAiTasks(auth.actor);
     const db = getDb();
     ensureAdvancedSchema(db);
-    const counts = db.prepare(`SELECT
+    const counts = aiQueueSummaryDataSchema.parse(db.prepare(`SELECT
       COUNT(*) FILTER (WHERE status = 'queued') AS pendingCount,
       COUNT(*) FILTER (WHERE status = 'running') AS processingCount,
       COUNT(*) FILTER (WHERE status = 'completed' AND opened_at IS NULL) AS unreadReplyCount
       FROM host_student_ai_tasks WHERE namespace_id = ? AND student_id = ?`)
-      .get(auth.namespaceId, auth.principalId);
-    return c.json({ ok: true, data: aiQueueSummaryDataSchema.parse(counts) });
+      .get(auth.namespaceId, auth.principalId));
+    return c.json({ ok: true, data: {
+      pendingCount: counts.pendingCount + (cognitive?.pendingCount ?? 0),
+      processingCount: counts.processingCount + (cognitive?.processingCount ?? 0),
+      unreadReplyCount: counts.unreadReplyCount + (cognitive?.unreadReplyCount ?? 0),
+    } });
   });
 
   app.get('/api/student/ai/companion-tasks', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const cognitiveTasks = listCognitiveAiTasks(auth.actor, 50);
-    if (cognitiveTasks !== null) {
-      return c.json({ ok: true, data: { tasks: cognitiveTasks } });
-    }
     const db = getDb();
     ensureAdvancedSchema(db);
     const tasks = companionAiTaskSqlRowSchema.array().parse(
@@ -1540,7 +1530,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
          LIMIT 50`
       ).all(auth.namespaceId, auth.principalId)
     );
-    return c.json({ ok: true, data: { tasks } });
+    return c.json({ ok: true, data: { tasks: [...tasks, ...(cognitiveTasks ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 50) } });
   });
 
   app.post('/api/student/ai/tasks', async (c) => {
@@ -1817,6 +1807,56 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
           error.status,
         );
       }
+      throw error;
+    }
+  });
+
+  app.post('/api/student/ai/tasks/:id/share', async (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const request = aiTaskShareRequestSchema.safeParse(body.data);
+    if (!request.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '链接有效期无效。' }, 400);
+    const connection = listDecryptedStudentAiConnections(getDb(), auth.namespaceId, auth.principalId).find(conn => conn.channel === 'link');
+    if (!connection) return c.json({ ok: false, error: 'AI_CONNECTION_REQUIRED', message: '请先配置链接通道。' }, 409);
+    try {
+      const origin = process.env['PUBLIC_URL'] ?? new URL(c.req.url).origin;
+      const data = await formalAiTasks.createShareTicket(auth.actor, c.req.param('id'), origin, request.data.validHours ?? connection.defaultValidHours);
+      c.header('Cache-Control', 'no-store');
+      return c.json({ ok: true, data });
+    } catch (error) {
+      if (error instanceof FormalAiTaskError) return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.delete('/api/student/ai/tasks/:id/share', (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    try { return c.json({ ok: true, data: formalAiTasks.revokeShareTickets(auth.actor, c.req.param('id')) }); }
+    catch (error) {
+      if (error instanceof FormalAiTaskError) return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.get('/api/student/ai/tasks/:id/share/status', (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    try { return c.json({ ok: true, data: formalAiTasks.getShareStatus(auth.actor, c.req.param('id')) }); }
+    catch (error) {
+      if (error instanceof FormalAiTaskError) return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.get('/api/public/ai/share/:ticket', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('Referrer-Policy', 'no-referrer');
+    try { return c.json({ ok: true, data: await formalAiTasks.openShareTicket(c.req.param('ticket')) }); }
+    catch (error) {
+      if (error instanceof FormalAiTaskError) return c.json({ ok: false, error: error.code, message: error.message }, error.status);
       throw error;
     }
   });

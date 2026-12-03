@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "tsBuildInfoFile": "node_modules/.cache/ownclass/feature-tests.tsbuildinfo" },
+  "include": ["src/features/**/*.test.*", "src/**/*.d.ts", "src/test/setup.ts"]
+}

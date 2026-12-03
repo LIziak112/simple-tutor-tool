@@ -8,6 +8,7 @@ import { useState, type FormEvent } from "react";
 import { useParams } from "react-router";
 import { z } from "zod";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
+import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 import { Button } from "@/components/ui/button";
 import { callApiData } from "@/lib/api-response";
 import { KernelStudentAttemptPage } from "@/kernel/KernelStudentAttemptPage";
@@ -26,13 +27,14 @@ function QuestionReviewForm({
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = new FormData(event.currentTarget).get("correction");
-    if (typeof text !== "string" || !text.trim()) return;
+    if (typeof text !== "string") return;
     save({ kind: "correction", text, expectedRevision: question.correction?.revision ?? 0 });
   }
 
   return (
     <li className="space-y-2 rounded-lg border p-3">
-      <p className="text-sm">第 {question.questionNo} 题 {question.stemMd}</p>
+      <p className="text-sm">第 {question.questionNo} 题</p>
+      <RichMarkdown source={question.stemMd} />
       {question.canFlag ? (
         <Button type="button" variant="outline" disabled={busy} aria-pressed={question.studentFlag === "unsure"}
           onClick={() => save({ kind: "flag", flag: question.studentFlag ? null : "unsure" })}>
@@ -43,12 +45,12 @@ function QuestionReviewForm({
         <form className="space-y-2" onSubmit={submit}>
           <label className="block text-sm">
             第 {question.questionNo} 题订正笔记
-            <textarea name="correction" required maxLength={8000} defaultValue={question.correction?.text}
+            <textarea name="correction" maxLength={8000} defaultValue={question.correction?.text}
               className="mt-1 block min-h-20 w-full rounded-md border bg-background p-2" />
           </label>
           <Button type="submit" variant="outline" disabled={busy}>保存订正</Button>
         </form>
-      ) : question.correction ? <p className="whitespace-pre-wrap text-sm">{question.correction.text}</p> : null}
+      ) : question.correction?.text ? <p className="whitespace-pre-wrap text-sm">{question.correction.text}</p> : null}
     </li>
   );
 }

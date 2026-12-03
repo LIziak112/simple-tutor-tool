@@ -8,6 +8,7 @@ import { randomUUID, scryptSync } from 'node:crypto';
 import test from 'node:test';
 import Database from 'better-sqlite3';
 import { toKernelSafeId } from '@ownclass/plugins';
+import { serializeKernelInkDoc } from '@tutor/contract';
 
 const teacherId = '20000000-0000-4000-8000-000000000001';
 const learnerId = '20000000-0000-4000-8000-000000000002';
@@ -149,6 +150,7 @@ function sourceFixture(source, onlyPapers) {
   assignment(22, '零秒宽限', [stable], [response(stable)], { attemptFields: { ...shortGrace, grace_period_sec: 0 } });
   assignment(23, '无旧响应且未保存', [stable], [], { attemptFields: shortGrace });
   assignment(24, '无旧响应但截止前保存', [stable], [], { attemptFields: shortGrace });
+  assignment(25, '截止前保存手写', [openQuestion('timed_ink')], [], { attemptFields: shortGrace });
   attempt('old-wrong-practice', null, [
     response(choice('draft_only', '仅草稿'), 'A', { answer_revision: 4 }),
     response(choice('submitted_only', '已交题'), 'A', { ...correct, submitted_at: at('10:02') }),
@@ -176,7 +178,7 @@ const app = createOwnClassV3Server({
 });
 const http = createServer(getRequestListener(app.app.fetch));
 http.listen(0, '127.0.0.1', () => process.stdout.write(String(http.address().port) + '\\n'));
-process.once('SIGTERM', () => http.close(() => { app.close(); process.exit(0); }));
+process.once('message', () => http.close(() => { app.close(); process.exit(0); }));
 `;
 
 async function fixture(t, onlyPapers) {
@@ -193,9 +195,9 @@ async function fixture(t, onlyPapers) {
   let sc;
   let tc;
   async function stop() {
-    if (!proc || proc.exitCode !== null) return;
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
     const exit = once(proc, 'exit');
-    proc.kill('SIGTERM');
+    proc.send('close');
     assert.deepEqual(await exit, [0, null]);
   }
   t.after(async () => { try { await stop(); } finally { fs.rmSync(dir, { recursive: true, force: true }); } });
@@ -222,7 +224,7 @@ async function fixture(t, onlyPapers) {
     tc = undefined;
     sc = undefined;
     proc = spawn(process.execPath, ['--input-type=module', '-e', server], {
-      stdio: ['ignore', 'pipe', 'pipe'], env: { ...env, OWNCLASS_DATA_DIR: data },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: { ...env, OWNCLASS_DATA_DIR: data },
     });
     let stderr = '';
     proc.stderr.setEncoding('utf8').on('data', data => { stderr += data; });
@@ -584,10 +586,10 @@ test('#203 review lists every response in both normalized-ID collision groups', 
   assert.equal((await f.teacher(`/api/teacher/attempts?assignmentId=${paperId(20)}`)).attempts.length, 0);
 });
 
-async function inspectTimedAssignment(f, number, expected, deadline = at('10:05')) {
+async function inspectTimedAssignment(f, number, expected, deadline = at('10:05'), questionId = 'stable') {
   const attempt = (await f.assignment(number)).attempt;
   const boot = await f.boot(attempt.runId);
-  const { node } = nodesByQuestion(boot).stable;
+  const { node } = nodesByQuestion(boot)[questionId];
   for (const view of [attempt.view, boot.initialView, await f.view(attempt.runId)]) {
     const projected = view.nodes[node.nodeId];
     assert.equal(view.effectiveDeadline, deadline);
@@ -670,4 +672,65 @@ test('#204 in-flight imports with zero source response rows use the same grace p
   const expired = await inspectTimedAssignment(f, 24, false);
   await f.delivery(expired.runId, expired.node, 'A', { status: 400 });
   assert.equal((await f.view(expired.runId)).nodes[expired.node.nodeId].attemptCount, 0);
+});
+
+test('#204 a pre-cutoff ink draft can be submitted from its frozen artifact during grace', async t => {
+  const f = await fixture(t, [25]);
+  f.tick('2026-11-28T10:04:59.000Z');
+  const { runId, node, draftUrl } = await inspectTimedAssignment(f, 25, true, at('10:05'), 'timed_ink');
+  const slot = node.slots.find(candidate => candidate.artifactDriverId === 'ownclass.ink');
+  assert.ok(slot);
+  const ink = {
+    engine: 'ink-kit', logicalWidth: 1000, strokes: [{
+      strokeId: 'answer-stroke', tool: 'pen', color: '#1d4ed8', width: 2.5,
+      points: [{ x: 12, y: 40, pressure: 0.5, timestampMs: 1 }],
+    }],
+  };
+  const url = draftUrl + (slot.acceptKinds.includes('scalar') ? '__ink' : '');
+  const draft = { expectedRevision: 0, value: JSON.stringify({ kind: 'ink_draft_v1', ...ink }) };
+  assert.deepEqual(await f.student(url, draft, { method: 'PUT' }), { revision: 1, value: draft.value });
+
+  f.tick('2026-11-28T10:05:10.000Z');
+  await inspectTimedAssignment(f, 25, true, at('10:05'), 'timed_ink');
+  const ref = await f.student('/api/kernel/artifacts/freeze', { driverKey: 'ownclass.ink@1.0.0', rawContent: serializeKernelInkDoc(ink) });
+  const delivery = await f.student(`/api/kernel/runs/${runId}/commands`, {
+    kind: 'submit_delivery', operationId: randomUUID(), runId, nodeId: node.nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: slot.slotId, payload: { kind: 'artifact_ref', ref } }],
+  });
+  assert.equal(delivery.fact.entries[0].payload.ref.contentHash, ref.contentHash);
+});
+
+test('Grace submission uses the exact saved ink revision and locks scratch at the deadline', async t => {
+  const f = await fixture(t, [25]);
+  f.tick('2026-11-28T10:04:59.000Z');
+  const { runId, node, draftUrl } = await inspectTimedAssignment(f, 25, true, at('10:05'), 'timed_ink');
+  const slot = node.slots.find(candidate => candidate.artifactDriverId === 'ownclass.ink');
+  const scope = { runId, nodeId: node.nodeId };
+  const ink = { engine: 'atrament', logicalWidth: 1000, strokes: [{ tool: 'pen', color: '#111111', weight: 2,
+    points: [{ x: 4, y: 6, p: 0.5, t: 1 }] }] };
+  const freeze = () => f.student('/api/kernel/artifacts/freeze', { driverKey: 'ownclass.ink@1.0.0', ...scope, rawContent: ink });
+  const original = await freeze();
+  const another = await freeze();
+  assert.equal(original.contentHash, another.contentHash);
+  assert.notEqual(original.revision, another.revision);
+  const url = draftUrl + (slot.acceptKinds.includes('scalar') ? '__ink' : '');
+  const value = JSON.stringify({ kind: 'frozen_ink_draft_v1', ref: original });
+  await f.student(url, { expectedRevision: 0, value }, { method: 'PUT' });
+  const scratchUrl = `/api/v3/scratch-drafts/${runId}/${node.nodeId}`;
+  const write = { expectedRevision: 0, mutationId: 'before-cutoff', document: {
+    version: 1, ink: { width: 1000, strokes: ink.strokes }, paperHeightLogical: 900, background: 'grid',
+  } };
+  await f.student(scratchUrl, write, { method: 'PUT' });
+  f.tick(at('10:05'));
+  await f.student(scratchUrl, { ...write, expectedRevision: 1, mutationId: 'at-cutoff' }, { method: 'PUT', status: 409 });
+  assert.equal((await f.student(scratchUrl)).revision, 1);
+  const operationId = randomUUID();
+  const submit = (ref, status) => f.student(`/api/kernel/runs/${runId}/commands`, {
+    kind: 'submit_delivery', ...scope, operationId, attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: slot.slotId, payload: { kind: 'artifact_ref', ref } }],
+  }, { status });
+  f.tick('2026-11-28T10:05:10.000Z');
+  assert.equal((await submit(another, 409)).error.code, 'DRAFT_REQUIRED');
+  assert.deepEqual((await submit(original, 200)).fact.entries[0].payload.ref, original);
 });

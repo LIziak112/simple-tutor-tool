@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { verifyHostPassword, dummyHostPasswordWork } from './password-auth.js';
 import type Database from 'better-sqlite3';
 import type { Hono, Context } from 'hono';
@@ -14,6 +15,7 @@ export interface HostBackupRouteDeps {
   readonly isOperator: (actor: ActorContext) => boolean;
   readonly withMaintenance: <T>(fn: () => Promise<T> | T) => Promise<T>;
   readonly isMaintenanceBusy: () => boolean;
+  readonly secret: () => string;
 }
 async function boundedMultipart(request: Request): Promise<FormData> {
   if (!request.headers.get('content-type')?.startsWith('multipart/form-data;')) throw new BackupError('BACKUP_ZIP_INVALID', '请上传 multipart ZIP 与登录密码。');
@@ -36,6 +38,23 @@ async function boundedMultipart(request: Request): Promise<FormData> {
 
 export function mountHostBackupRoutes(deps: HostBackupRouteDeps): void {
   const { app, service } = deps;
+  const usedChallenges = new Map<string, number>();
+  // The ops process reads the ZIP from the instance filesystem. Only its filename crosses HTTP.
+  app.post('/api/teacher/backup/ops-snapshot', async c => {
+    const challenge = c.req.header('x-ownclass-backup-challenge') ?? '';
+    const signature = c.req.header('x-ownclass-backup-signature') ?? '';
+    const now = Date.now();
+    for (const [key, expires] of usedChallenges) if (expires < now) usedChallenges.delete(key);
+    if (!/^\d{13}\.[a-f0-9]{32}$/.test(challenge) || !/^[a-f0-9]{64}$/.test(signature) ||
+        Math.abs(now - Number(challenge.slice(0, 13))) > 30_000 || usedChallenges.has(challenge)) {
+      return c.json({ ok: false }, 403);
+    }
+    const mac = crypto.createHmac('sha256', deps.secret()).update('ops-snapshot-v1:' + challenge).digest();
+    if (!crypto.timingSafeEqual(mac, Buffer.from(signature, 'hex'))) return c.json({ ok: false }, 403);
+    usedChallenges.set(challenge, now + 60_000);
+    const { filename, fileCount } = await deps.withMaintenance(() => service.snapshot());
+    return c.json({ filename, fileCount });
+  });
   const run = async (c: Context, fn: (actor: ActorContext) => Promise<Response> | Response) => {
     c.header('Cache-Control', 'no-store');
     if (deps.isMaintenanceBusy()) return c.json({ ok: false, error: 'BACKUP_RESTORE_FAILED', message: '维护操作正在进行。' }, 409);

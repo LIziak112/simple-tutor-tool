@@ -28,7 +28,7 @@ What is 1 + 1?
 ::::
 `;
 
-async function fixture(t) {
+async function fixture(t, assignmentSettings = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'formal-ai-task-'));
   let currentIso = NOW;
   const options = {
@@ -120,6 +120,7 @@ async function fixture(t) {
         unitGrouping: 'merged',
         allowPerQuestionFeedback: false,
         allowRedo: false,
+        ...assignmentSettings,
       },
       201,
     )
@@ -176,6 +177,7 @@ async function fixture(t) {
     otherActor,
     learnerOpaqueId,
     attemptId: record.attemptId,
+    assignmentId: assignment.id,
     runId: attempt.runId,
     nodeId: node.nodeId,
     revision: `${attempt.runId}:${node.nodeId}:${itemRef.itemId}@${itemRef.version}`,
@@ -219,6 +221,9 @@ async function fixture(t) {
     restart() {
       server.close();
       server = createOwnClassV3Server(options);
+    },
+    readTranscript(taskId) {
+      return server.cognitiveStore.getChatTranscript(actor.namespaceId, learnerOpaqueId, `ai_task_${taskId}`);
     },
   };
 }
@@ -469,10 +474,8 @@ test('subject erasure purges formal task snapshots and remains purged after rest
   );
 
   f.restart();
-  assert.deepEqual(
-    (await f.req(f.studentCookie, '/api/student/ai/tasks')).tasks,
-    [],
-  );
+  assert.equal(f.readTranscript(task.id), null);
+  await f.req(f.studentCookie, '/api/student/ai/tasks', undefined, 401);
 });
 
 test('MCP claims expose the frozen task context through the formal service', async (t) => {
@@ -877,4 +880,81 @@ test('a created formal task can rebuild its pending snapshot and replace its fir
     [['student', 'Please inspect my newest attempt.']],
   );
   assert.deepEqual(detail.facts.map((fact) => fact.type), ['task_created']);
+});
+
+test('after-due formal AI and link sharing both follow the released projection', async (t) => {
+  const dueAt = '2026-11-27T17:00:00.000Z';
+  const f = await fixture(t, { answerRelease: 'after_due', dueAt });
+  const { studentCookie: learner, teacherCookie: teacher } = f;
+  assert.equal((await f.req(learner, '/api/student/records')).records[0].answersReleased, false);
+  await f.req(teacher, '/api/teacher/ai/settings', { defaultMode: 'guided_only' }, 200, 'PUT');
+  await f.req(learner, '/api/student/ai/connections', { channel: 'link', defaultValidHours: 12 }, 201);
+  const bootstrap = await f.req(learner, `/api/kernel/runs/${f.runId}/bootstrap`);
+  await f.req(learner, `/api/kernel/runs/${f.runId}/commands`, {
+    kind: 'submit_delivery', runId: f.runId, nodeId: f.nodeId, operationId: randomUUID(),
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: bootstrap.spec.nodes[0].slots[0].slotId, payload: { kind: 'scalar', value: 'A' } }],
+  });
+  await f.req(learner, `/api/student/assignments/${f.assignmentId}/submit`, { runId: f.runId });
+  const endpoint = `/api/student/ai/status?attemptId=${f.attemptId}&questionId=${f.nodeId}`;
+  const status = await f.req(learner, endpoint);
+  assert.equal(status.completed, false);
+  assert.equal(status.resolution.mode, 'guided_only');
+  const task = await f.req(learner, '/api/student/ai/tasks', { ...createRequest(f, randomUUID()), channel: 'link' }, 201);
+  const path = `/api/student/ai/tasks/${task.id}/share`;
+  const receipt = await f.req(learner, path, {});
+  const share = await f.req('', new URL(receipt.ticketUrl).pathname);
+  assert.equal(share.context.referenceAnswerMd, null);
+  assert.equal(share.context.solutionMd, null);
+  assert.equal((await f.req(learner, path + '/status')).viewCount, 1);
+  assert.equal((await f.req(learner, `/api/student/ai/tasks/${task.id}`)).task.status, 'paused');
+  assert.equal((await f.req(learner, path, undefined, 200, 'DELETE')).revokedCount, 1);
+  await f.req('', new URL(receipt.ticketUrl).pathname, undefined, 404);
+  f.advanceClock(3600_001);
+  assert.equal((await f.req(learner, endpoint)).completed, true);
+  assert.equal((await f.req(learner, endpoint)).resolution.mode, 'open_study');
+});
+
+test('the background queue completes both in-app and companion tasks through the guarded provider', async (t) => {
+  const { default: https } = await import('node:https');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { PassThrough } = await import('node:stream');
+  const { EventEmitter } = await import('node:events');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const prompts = [];
+  const stub = t.mock.method(https, 'request', (url, options, read) => {
+    assert.equal(url.href, 'https://1.1.1.1/v1/chat/completions');
+    assert.equal(options.method, 'POST');
+    assert.equal(typeof options.lookup, 'function');
+    assert.ok(options.signal instanceof AbortSignal);
+    return Object.assign(new EventEmitter(), {
+      end(payload) {
+        prompts.push(JSON.parse(payload).messages[0].content);
+        const response = Object.assign(new PassThrough(), { statusCode: 200 });
+        read(response);
+        response.end(JSON.stringify({ choices: [{ message: { content: 'Verified provider reply' } }] }));
+      },
+    });
+  });
+  syncBuiltinESMExports();
+  t.after(() => { stub.mock.restore(); syncBuiltinESMExports(); });
+  const f = await fixture(t);
+  const learner = f.studentCookie;
+  await f.req(learner, '/api/student/ai/connections', { channel: 'inapp', baseUrl: 'https://1.1.1.1/v1', model: 'fixture', apiKey: 'fixture-provider-secret' }, 201);
+  const formal = await f.req(learner, '/api/student/ai/tasks', { ...createRequest(f, randomUUID()), channel: 'inapp' }, 201);
+  const companion = await f.req(learner, '/api/student/ai/companion-tasks', { prompt: 'Practice a short explanation.' }, 201);
+  f.restart();
+  let detail, companionDetail;
+  for (let index = 0; index < 50; index++) {
+    detail = await f.req(learner, `/api/student/ai/tasks/${formal.id}`);
+    companionDetail = await f.req(learner, `/api/student/ai/companion-tasks/${companion.id}`);
+    if (detail.task.status === 'replied' && companionDetail.status === 'completed') break;
+    await delay(25);
+  }
+  assert.equal(detail.task.status, 'replied');
+  assert.equal(detail.messages.at(-1).contentMd, 'Verified provider reply');
+  assert.equal(companionDetail.status, 'completed');
+  assert.equal(companionDetail.resultText, 'Verified provider reply');
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts.some(prompt => prompt.includes('Practice a short explanation.')));
 });

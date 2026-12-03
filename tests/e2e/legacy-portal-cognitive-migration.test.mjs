@@ -157,11 +157,13 @@ test('Legacy Portal -> Plane 2 Migration E2E: /api/student/ai/companion-tasks pe
     });
     assert.equal(eraseRes.status, 200);
 
-    const listAfterErase = await (await srv.app.request('/api/student/ai/companion-tasks', { method: 'GET', headers: studentHeaders })).json();
-    assert.equal(listAfterErase.data.tasks.length, 0);
+    const listAfterErase = await srv.app.request('/api/student/ai/companion-tasks', { method: 'GET', headers: studentHeaders });
+    assert.equal(listAfterErase.status, 401);
+    assert.deepEqual(srv.cognitiveStore.listChatTranscripts('default', learnerOpaqueId), []);
 
     const chatAfterErase = await sdk.getCognitiveChat('sdk_chat_1');
     assert.equal(chatAfterErase.ok, false);
+    assert.equal(chatAfterErase.error.code, 'UNAUTHORIZED');
   } finally {
     srv.close();
     fs.rmSync(dir, { recursive: true, force: true });

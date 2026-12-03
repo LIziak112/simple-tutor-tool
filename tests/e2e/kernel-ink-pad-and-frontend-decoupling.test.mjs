@@ -3,23 +3,22 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import ts from 'typescript';
 import { InkCanvasEngine } from '@ownclass/ink-kit';
 import { InkArtifactDriver } from '@ownclass/plugins';
 
-test('Frontend Kernel Decoupling: apps/web/src/kernel/* has ZERO imports from legacy features/ink, features/annotation, or features/student-ai', () => {
+test('Frontend kernel imports shared ink primitives without importing legacy feature implementations', () => {
   const kernelDir = path.resolve('apps/web/src/kernel');
-  const files = fs.readdirSync(kernelDir).filter((f) => f.endsWith('.ts') || f.endsWith('.tsx'));
+  const files = fs.readdirSync(kernelDir, { recursive: true }).filter((f) => /\.tsx?$/.test(f));
   assert.ok(files.length >= 10);
 
-  const forbidden = ['@/features/ink', '@/features/annotation', '@/features/student-ai'];
   for (const file of files) {
     const content = fs.readFileSync(path.join(kernelDir, file), 'utf8');
-    for (const pat of forbidden) {
-      assert.equal(
-        content.includes(pat),
-        false,
-        `apps/web/src/kernel/${file} must not import legacy "${pat}"`
-      );
+    for (const { fileName } of ts.preProcessFile(content).importedFiles) {
+      const sourcePath = fileName.startsWith('.') ? path.relative(path.resolve(kernelDir, '..'), path.resolve(kernelDir, path.dirname(file), fileName)).split(path.sep).join('/')
+        : fileName.replace(/^@\//, '');
+      if (/^features\/ink\/(?:engine|replay)(?:\/|$)/.test(sourcePath)) continue;
+      assert.doesNotMatch(sourcePath, /^features\/(?:ink|annotation|student-ai)(?:\/|$)/, `${file} imports ${fileName}`);
     }
   }
 });

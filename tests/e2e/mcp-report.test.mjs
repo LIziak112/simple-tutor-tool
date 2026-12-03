@@ -34,6 +34,21 @@ async function fixture(t) {
     assert.equal(res.status, 200);
     return { id: created.student.id, cookie: res.headers.get('set-cookie').split(';')[0] };
   }
+  async function personal(name) {
+    const password = 'Synthetic-only-123!';
+    const setup = await raw('', '/api/public/teacher/setup', { loginName: 'fixture_admin', password });
+    assert.equal(setup.status, 201);
+    const adminCookie = setup.headers.getSetCookie()[0].split(';')[0];
+    const inviteCode = randomUUID();
+    await req(adminCookie, '/api/admin/settings', { personalInviteCode: inviteCode }, 200, 'PATCH');
+    const registration = await raw('', '/api/public/personal/register', { loginName: name, password, inviteCode });
+    assert.equal(registration.status, 201);
+    const cookies = registration.headers.getSetCookie().map(cookie => cookie.split(';')[0]);
+    const teacherCookie = cookies.find(cookie => cookie.startsWith('tutor_session='));
+    const studentCookie = cookies.find(cookie => cookie.startsWith('tutor_student_session='));
+    assert.ok(teacherCookie && studentCookie);
+    return { teacherCookie, studentCookie };
+  }
   async function rpc(token, method, params = {}, endpoint = '/mcp', extraHeaders = {}) {
     const res = await server.app.request('http://localhost' + endpoint, { method: 'POST', headers: { Authorization: `Bearer ${token}`, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json', ...extraHeaders }, body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }) });
     const text = await res.text();
@@ -46,7 +61,7 @@ async function fixture(t) {
     assert.notEqual(r.body.result.isError, true, JSON.stringify(r.body));
     return r.body.result.structuredContent ?? JSON.parse(r.body.result.content[0].text);
   };
-  return { raw, req, teacher, student, rpc, call, tick: value => { time = value; }, app: () => server.app, server: () => server, restart: () => { server.close(); server = createOwnClassV3Server(options); } };
+  return { raw, req, teacher, student, personal, rpc, call, tick: value => { time = value; }, app: () => server.app, server: () => server, restart: () => { server.close(); server = createOwnClassV3Server(options); } };
 }
 
 test('MCP content reads use tenant-owned source and real DSL validation', async t => {
@@ -79,18 +94,20 @@ test('MCP content reads use tenant-owned source and real DSL validation', async 
 });
 
 test('personal content tools use the bound owner namespace and never appear on class student tokens', async t => {
-  const f = await fixture(t); const teacher = await f.teacher('personal_content'); const learner = await f.student(teacher.cookie, 'Me');
-  const connection = await f.req(learner.cookie, '/api/student/ai/connections', { channel: 'mcp' }, 201);
-  const unit = await f.req(teacher.cookie, '/api/teacher/import/commit', { markdown: '---\nkind: practice\nunit: Personal authoring\n---\n\n::::question{id=personal-q type=choice}\nOwn authored question\n- [x] First\n- [ ] Second\n::::\n' });
-  const before = await f.rpc(connection.credential.token, 'tools/list', {}, '/mcp/student');
-  assert.ok(!before.body.result.tools.some(tool => ['get_unit', 'search_questions', 'get_library_catalog'].includes(tool.name)));
-  const owner = f.server().sessionStore.findByToken(teacher.cookie.split('=')[1]);
-  f.server().handle.app.kernel.store.db.prepare("INSERT INTO host_kv_prefs(namespace_id,scope_id,pref_key,value_json,updated_at) VALUES (?,?,'account_kind','\"personal\"',?)").run(owner.namespaceId, owner.subjectId, '2026-11-27T12:00:00Z');
+  const f = await fixture(t);
+  const { teacherCookie, studentCookie } = await f.personal('personal_content');
+  const teacher = await f.teacher('class_content');
+  const learner = await f.student(teacher.cookie, 'Class learner');
+  const classConnection = await f.req(learner.cookie, '/api/student/ai/connections', { channel: 'mcp' }, 201);
+  const classTools = await f.rpc(classConnection.credential.token, 'tools/list', {}, '/mcp/student');
+  assert.ok(!classTools.body.result.tools.some(tool => ['get_unit', 'search_questions', 'get_library_catalog'].includes(tool.name)));
+  const connection = await f.req(studentCookie, '/api/student/ai/connections', { channel: 'mcp' }, 201);
+  const unit = await f.req(teacherCookie, '/api/teacher/import/commit', { markdown: '---\nkind: practice\nunit: Personal authoring\n---\n\n::::question{id=personal-q type=choice}\nOwn authored question\n- [x] First\n- [ ] Second\n::::\n' });
   assert.equal((await f.call(connection.credential.token, 'get_library_catalog', {}, '/mcp/personal')).units[0].id, unit.units[0].id);
   assert.ok((await f.call(connection.credential.token, 'get_dsl_spec', {}, '/mcp/personal')).content.includes('question'));
   const input = { scope: { days: 'all' }, modules: { summaries: true }, goal: 'period-summary' };
   assert.equal((await f.rpc(connection.credential.token, 'tools/call', { name: 'get_student_learning_pack', arguments: input }, '/mcp/personal')).body.result.isError, true);
-  await f.req(learner.cookie, `/api/student/ai/connections/${connection.connection.id}`, { channel: 'mcp', liveContextEnabled: true }, 200, 'PATCH');
+  await f.req(studentCookie, `/api/student/ai/connections/${connection.connection.id}`, { channel: 'mcp', liveContextEnabled: true }, 200, 'PATCH');
   const pack = await f.call(connection.credential.token, 'get_student_learning_pack', input, '/mcp/personal');
   assert.equal(pack.pack.students.length, 1);
   const denied = await f.rpc(connection.credential.token, 'tools/call', { name: 'get_student_learning_pack', arguments: { ...input, scope: { studentIds: [randomUUID()] } } }, '/mcp/personal');
@@ -210,10 +227,9 @@ test('shared course commands preserve legacy HTTP, reject cycles and roll back m
 });
 
 test('personal authoring is confined to owned content and has no class assignment tools', async t => {
-  const f = await fixture(t); const teacher = await f.teacher('personal_author'); const learner = await f.student(teacher.cookie, 'Personal');
-  const connection = await f.req(learner.cookie, '/api/student/ai/connections', { channel: 'mcp' }, 201);
-  const owner = f.server().sessionStore.findByToken(teacher.cookie.split('=')[1]);
-  f.server().handle.app.kernel.store.db.prepare("INSERT INTO host_kv_prefs(namespace_id,scope_id,pref_key,value_json,updated_at) VALUES (?,?,'account_kind','\"personal\"',?)").run(owner.namespaceId, owner.subjectId, '2026-11-27T12:00:00Z');
+  const f = await fixture(t);
+  const { studentCookie } = await f.personal('personal_author');
+  const connection = await f.req(studentCookie, '/api/student/ai/connections', { channel: 'mcp' }, 201);
   const tools = await f.rpc(connection.credential.token, 'tools/list', {}, '/mcp/personal');
   assert.ok(!tools.body.result.tools.some(tool => ['create_assignment', 'delete_assignment', 'list_assignments'].includes(tool.name)));
   const imported = await f.call(connection.credential.token, 'import_markdown', { markdown: '---\nkind: lecture\n---\n\n# My personal notes\n\nOwned source\n', mode: 'commit' }, '/mcp/personal');
@@ -221,11 +237,13 @@ test('personal authoring is confined to owned content and has no class assignmen
 });
 
 test('personal accounts cannot issue or retrieve teacher API tokens', async t => {
-  const f = await fixture(t); const teacher = await f.teacher('personal_restriction');
-  const owner = f.server().sessionStore.findByToken(teacher.cookie.split('=')[1]);
-  f.server().handle.app.kernel.store.db.prepare("INSERT INTO host_kv_prefs(namespace_id,scope_id,pref_key,value_json,updated_at) VALUES (?,?,'account_kind','\"personal\"',?)").run(owner.namespaceId, owner.subjectId, '2026-11-27T12:00:00Z');
-  await f.req(teacher.cookie, '/api/teacher/api-token', undefined, 409);
-  await f.req(teacher.cookie, '/api/teacher/api-token', {}, 409);
+  const f = await fixture(t);
+  const { teacherCookie } = await f.personal('personal_restriction');
+  for (const method of ['GET', 'POST']) {
+    const response = await f.raw(teacherCookie, '/api/teacher/api-token', method === 'POST' ? {} : undefined, method);
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).error, 'PERSONAL_ACCOUNT_RESTRICTED');
+  }
 });
 
 test('generic cognitive chat writes cannot forge teacher report records', async t => {
@@ -426,9 +444,11 @@ test('report subject erasure survives recovery of a pre-erasure backup', async t
   await f.req(teacher.cookie, '/api/admin/backup', { filename: 'before-erasure.db' });
   await f.req(teacher.cookie, '/api/v3/authority/erasure', { eraseOpId: 'mcp-report-erasure', scope: { scope: 'subject', learnerOpaqueId: opaque } });
   await f.req(teacher.cookie, `/api/teacher/reports/${saved.id}`, undefined, 404);
+  await f.req(learner.cookie, '/api/student/reports', undefined, 401);
   await f.req(teacher.cookie, '/api/admin/restore', { filename: 'before-erasure.db' });
   await f.req(teacher.cookie, `/api/teacher/reports/${saved.id}`, undefined, 404);
+  await f.req(learner.cookie, '/api/student/reports', undefined, 401);
   f.restart();
-  assert.deepEqual((await f.req(learner.cookie, '/api/student/reports')).reports, []);
-  assert.ok(!JSON.stringify(f.server().cognitiveStore.listChatTranscriptRecords(ss.namespaceId, opaque, 'learning-report:')).includes('ERASABLE-SYNTHETIC-BODY'));
+  await f.req(learner.cookie, '/api/student/reports', undefined, 401);
+  assert.deepEqual(f.server().cognitiveStore.listChatTranscriptRecords(ss.namespaceId, opaque, 'learning-report:'), []);
 });

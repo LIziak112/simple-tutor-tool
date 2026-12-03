@@ -30,18 +30,14 @@ export const mcpWrongPracticeRequestSchema = z.strictObject({
 });
 
 export class WrongPracticeService {
-  private readonly locks = new Map<string, Promise<unknown>>();
   constructor(private readonly deps: {
     getDb: () => Database.Database; handle: RestartableOwnClassKernel; clock: Clock; authorizeLearningRead: AuthorizeLearningRead;
     latestErasureSeq: () => number; currentIncarnation: () => number;
     recordOrigin: (run: { runId: RunId; namespaceId: ActorContext['namespaceId']; learnerOpaqueId: import('@learning-kernel/core').ActorOpaqueId }) => void;
   }) {}
 
-  private async exclusive<T>(key: string, operation: () => Promise<T>): Promise<T> {
-    const previous = this.locks.get(key) ?? Promise.resolve();
-    const pending = previous.catch(() => undefined).then(operation);
-    this.locks.set(key, pending);
-    try { return await pending; } finally { if (this.locks.get(key) === pending) this.locks.delete(key); }
+  private exclusive<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    return this.deps.handle.app.kernel.engine._withWriteLock(key, operation);
   }
 
   private owned(actor: ActorContext, reference: string): AttemptRow {
@@ -127,8 +123,10 @@ export class WrongPracticeService {
       });
       if (changed() && started.ok) {
         // Kernel start can yield after source authorization. A stale run must not become a new erasure generation.
-        kernel.engine.forceEraseForAuthority({ namespaceId: actor.namespaceId, scope: { scope: 'run', runId: started.value.run.runId } });
-        if (kernel === this.deps.handle.app.kernel) kernel.store.persist(kernel.engine, kernel.subsystems);
+        if (kernel === this.deps.handle.app.kernel) kernel.withSynchronousPersistence(() => {
+          const erased = kernel.engine.forceEraseForAuthority({ namespaceId: actor.namespaceId, scope: { scope: 'run', runId: started.value.run.runId } });
+          kernel.subsystems.forceEraseRuns(erased);
+        });
       }
       assertCurrent();
       if (!started.ok) return fail(started.error.code, started.error.message);

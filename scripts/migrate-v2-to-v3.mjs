@@ -25,7 +25,8 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { lintDocument } from '@tutor/md-dsl';
-import { ATTEMPT_TIME_UP_GRACE_SEC, courseOrderSchema, questionPublicSchema, selfReviewRecordSchema } from '@tutor/contract';
+import { ATTEMPT_TIME_UP_GRACE_SEC, courseOrderSchema, questionPublicSchema, selfReviewRecordSchema, teacherPracticeFeedbackSettingsSchema } from '@tutor/contract';
+import { encryptSecret } from '../apps/server/dist/instance-secrets.js';
 import { HistoricalPaperError, publishHistoricalPaper } from './migrate-v2-history.mjs';
 import { restoreLegacyRunFocus, restoreLegacyQuestionLearning } from '../apps/server/dist/host-question-learning.js';
 import { recoverAnswerDraft } from '../apps/server/dist/host-answer-drafts.js';
@@ -37,9 +38,12 @@ import { restoreSubmittedEvidence } from '../apps/server/dist/host-submitted-evi
 import { makeLegacyUnitSourceReader } from './migrate-v2-content.mjs';
 import { restoreLegacyMemoSource } from './migrate-v2-memo-source.mjs';
 import { decodeLegacyResponseAnswer, hasHandwritingOnlyAnswer } from './migrate-v2-response-answer.mjs';
+import { legacyResponseMetadata } from './migrate-v2-response-metadata.mjs';
 import { planLegacyAssignmentIds, readLegacyAssignmentIds } from './migrate-v2-assignment-identities.mjs';
+import { preflightLegacyAssets, restoreLegacyAssets, verifyLegacyAssets } from './migrate-v2-assets.mjs';
 import {
   hostMemoOwnerKeyHash,
+  nextHostMemoOriginErasureSeq,
   recordActiveHostMemoClientKey,
   recordHostMemoOwnerSequenceAtLeast,
 } from '../apps/server/dist/host-memo-store.js';
@@ -258,8 +262,31 @@ async function publishAssignmentCompositeSpec(server, actor, assignmentId, units
   return { specId, origins };
 }
 
-function inspectTransport(v2, v3db, lessonSupportCourseItemsAdded, blobStats, sharedStats) {
+function inspectTransport(v2, v3db, lessonSupportCourseItemsAdded, blobStats, sharedStats, coordinates, quarantinedAttempts = []) {
   const count = (db, sql) => db.prepare(sql).get().c;
+  const sourceAttempts = v2.prepare(`SELECT a.id,a.student_id,a.started_at, EXISTS(SELECT 1 FROM responses q WHERE q.attempt_id=a.id) AS frozen
+    FROM attempts a`).all();
+  const targetRuns = v3db.prepare(`SELECT h.namespace_id,h.run_id,h.student_id,h.started_at,r.learner_id,r.spec_id
+    FROM host_learning_attempts h LEFT JOIN runs r USING (run_id, namespace_id)`).all();
+  const targetByScope = new Map(targetRuns.map(row => [JSON.stringify([row.namespace_id, row.run_id]), row]));
+  const quarantine = new Set(quarantinedAttempts);
+  const claimedRuns = new Set();
+  let sourceQuarantine = 0;
+  const attemptRowsMatch = sourceAttempts.map(source => {
+    const mapped = Object.hasOwn(coordinates, source.id) ? coordinates[source.id] : undefined;
+    if (quarantine.has(source.id)) {
+      sourceQuarantine += 1;
+      return mapped === undefined;
+    }
+    if (!mapped) return false;
+    const id = JSON.stringify([mapped.namespaceId, mapped.runId]);
+    const target = targetByScope.get(id);
+    if (!target || claimedRuns.has(id) || source.student_id !== target.student_id || source.student_id !== target.learner_id
+      || (source.started_at && source.started_at !== target.started_at)
+      || (source.frozen && target.spec_id !== `v2_frozen_${sha256Hex(JSON.stringify([mapped.namespaceId, source.id]))}`)) return false;
+    claimedRuns.add(id);
+    return true;
+  }).every(Boolean);
   const assignmentIds = readLegacyAssignmentIds(v2);
   const legacyAssignmentIds = [...assignmentIds].filter(([sourceId, assignmentId]) => sourceId !== assignmentId)
     .map(([sourceId, assignmentId]) => ({ sourceId, assignmentId }));
@@ -282,7 +309,9 @@ function inspectTransport(v2, v3db, lessonSupportCourseItemsAdded, blobStats, sh
     { entity: 'course_items (+lesson_unit_refs)', source: count(v2, 'SELECT COUNT(*) AS c FROM course_items') + lessonSupportCourseItemsAdded, target: count(v3db, 'SELECT COUNT(*) AS c FROM host_course_items') },
     { entity: 'assignments', source: count(v2, 'SELECT COUNT(*) AS c FROM assignments'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_assignments') },
     { entity: 'legacy_assignment_ids', source: remappedIds.size, target: storedAssignmentIds.length, match: assignmentIdsMatch },
-    { entity: 'attempts -> runs', source: count(v2, 'SELECT COUNT(*) AS c FROM attempts'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_learning_attempts') },
+    { entity: 'attempts -> runs', source: sourceAttempts.length, target: targetRuns.length, quarantined: sourceQuarantine,
+      match: attemptRowsMatch && sourceQuarantine === quarantinedAttempts.length && claimedRuns.size === targetRuns.length
+        && Object.keys(coordinates).length === claimedRuns.size },
     { entity: 'active_memos', source: count(v2, 'SELECT COUNT(*) AS c FROM memos WHERE deleted_at IS NULL'), target: count(v3db, 'SELECT COUNT(*) AS c FROM host_memos') },
     { entity: 'memo_shares', source: hasTable(v2, 'memo_shares') ? count(v2, 'SELECT COUNT(*) AS c FROM memo_shares') : 0, target: count(v3db, 'SELECT COUNT(*) AS c FROM host_memo_shares') },
     { entity: 'blobs_sha256_verified', source: blobStats.fileCount, target: blobStats.verified },
@@ -295,7 +324,7 @@ function inspectTransport(v2, v3db, lessonSupportCourseItemsAdded, blobStats, sh
     transport: { complete: allMatched && integrity.every(row => row.integrity_check === 'ok') } };
 }
 
-async function emitReconciliation(report, sourceDb, source, target, coordinates) {
+async function emitReconciliation(report, sourceDb, source, target, coordinates, printReport = true) {
   let semantic;
   try {
     const expected = collectLegacyExpectations(sourceDb, source, coordinates, hasTable);
@@ -307,9 +336,8 @@ async function emitReconciliation(report, sourceDb, source, target, coordinates)
       { category: 'audit', status: 'failed', reason: error instanceof Error ? error.message : String(error), blocking: true },
     ] };
   }
-  const incomplete = !semantic.consistent && !semantic.differences.some(d => d.status === 'failed');
-  const status = report.needsReview.length > 0 || incomplete ? 'NEEDS_REVIEW'
-    : report.transport.complete && semantic.consistent ? 'VERIFIED_PASS' : 'MISMATCH_FOUND';
+  const status = !report.transport.complete || semantic.differences.some(d => d.status === 'failed') ? 'MISMATCH_FOUND'
+    : report.needsReview.length > 0 || !semantic.consistent ? 'NEEDS_REVIEW' : 'VERIFIED_PASS';
   const output = { ...report, status, semantic, coordinates };
   const serialized = JSON.stringify(output, null, 2) + '\n';
   const reportPath = path.join(target, 'migration-reconciliation.json');
@@ -320,35 +348,114 @@ async function emitReconciliation(report, sourceDb, source, target, coordinates)
   } finally {
     fs.rmSync(temporary, { force: true });
   }
-  process.stdout.write(serialized);
+  if (printReport) process.stdout.write(serialized);
   if (status !== 'VERIFIED_PASS') process.exitCode = 1;
+  return status;
 }
 
 async function main() {
-  const { source, target, force, verifyTarget } = parseArgs(process.argv.slice(2));
+  const { source, target: destination, force, verifyTarget } = parseArgs(process.argv.slice(2));
   const rawSourceDbPath = path.join(source, 'tutor.db');
   if (!fs.existsSync(rawSourceDbPath)) {
     throw new Error(`Source v2 database not found: ${rawSourceDbPath}`);
   }
-  assertSeparateMigrationDirectories(source, target);
-  if (!verifyTarget && fs.existsSync(target) && fs.readdirSync(target).length > 0) {
-    if (!force) {
-      throw new Error(`Target directory is not empty: ${target} (pass --force to overwrite)`);
-    }
-    fs.rmSync(target, { recursive: true, force: true });
+  assertSeparateMigrationDirectories(source, destination);
+  const canonicalTarget = path.join(directoryLocations(path.dirname(destination)).resolved, path.basename(destination));
+  const targetKey = sha256Hex(process.platform === 'win32' ? canonicalTarget.toLowerCase() : canonicalTarget);
+  const swap = path.join(path.dirname(destination), `.migrate-staging-${targetKey}`);
+  assertSeparateMigrationDirectories(source, swap);
+  // SQLite releases this OS lock on process death. Independent destinations use independent locks.
+  const lock = new Database(path.join(os.tmpdir(), `ownclass-migration-${targetKey}.lock.sqlite`));
+  try {
+    lock.exec('BEGIN IMMEDIATE');
+    recoverPublication(destination, swap, targetKey);
+    await runMigration(source, destination, force, verifyTarget, swap, targetKey);
+  } finally { lock.close(); }
+}
+
+function recoverPublication(destination, swap, targetKey) {
+  const journal = fs.lstatSync(swap, { throwIfNoEntry: false });
+  if (!journal) return;
+  if (!journal.isDirectory()) throw new Error(`Invalid migration journal: ${swap}`);
+  const receipt = path.join(swap, 'target');
+  if (!fs.existsSync(receipt)) {
+    fs.rmdirSync(swap); // Only an empty journal can precede the receipt.
+    return;
   }
-  if (!verifyTarget) fs.mkdirSync(target, { recursive: true });
+  if (fs.readFileSync(receipt, 'utf8') !== targetKey) throw new Error(`Unrecognized migration journal: ${swap}`);
+  const previous = path.join(swap, 'previous');
+  if (fs.lstatSync(previous, { throwIfNoEntry: false })) {
+    if (fs.lstatSync(destination, { throwIfNoEntry: false })) fs.rmSync(previous, { recursive: true });
+    else fs.renameSync(previous, destination);
+  }
+  fs.rmSync(path.join(swap, 'next'), { recursive: true, force: true });
+  fs.rmSync(path.join(swap, 'source-snapshot'), { recursive: true, force: true });
+  fs.unlinkSync(receipt);
+  fs.rmdirSync(swap);
+}
+
+async function runMigration(source, destination, force, verifyTarget, swap, targetKey) {
+  const checkDestination = () => {
+    if (!force && fs.existsSync(destination) && fs.readdirSync(destination).length > 0) {
+      throw new Error(`Target directory is not empty: ${destination} (pass --force to overwrite)`);
+    }
+  };
+  if (!verifyTarget) checkDestination();
 
   // Stage SQLite DB (+ WAL/SHM if present) into temp dir so --source is NEVER touched or checkpointed in place
-  const snapDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-v2-snap-'));
-  const snapDbPath = path.join(snapDir, 'tutor.db');
-  fs.copyFileSync(rawSourceDbPath, snapDbPath);
-  for (const suffix of ['-wal', '-shm']) {
-    const sidecar = rawSourceDbPath + suffix;
-    if (fs.existsSync(sidecar)) {
-      fs.copyFileSync(sidecar, snapDbPath + suffix);
+  const snapDir = verifyTarget ? fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-v2-snap-')) : path.join(swap, 'source-snapshot');
+  try {
+    if (!verifyTarget) {
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.mkdirSync(swap, { mode: 0o700 });
+      fs.writeFileSync(path.join(swap, 'target'), targetKey, { flag: 'wx', mode: 0o600, flush: true });
+      fs.mkdirSync(snapDir);
     }
+    const snapDbPath = path.join(snapDir, 'tutor.db');
+    const rawSourceDbPath = path.join(source, 'tutor.db');
+    fs.copyFileSync(rawSourceDbPath, snapDbPath);
+    for (const suffix of ['-wal', '-shm']) {
+      if (fs.existsSync(rawSourceDbPath + suffix)) fs.copyFileSync(rawSourceDbPath + suffix, snapDbPath + suffix);
+    }
+    if (verifyTarget) return await migrateSnapshot(source, destination, destination, snapDbPath, true);
+
+    const preflightDb = new Database(snapDbPath);
+    let assetPreflight;
+    try {
+      const studentColumns = new Set(preflightDb.pragma('table_info(students)').map(column => column.name));
+      if (studentColumns.has('login_name') && studentColumns.has('password_hash')) {
+        const collisions = preflightDb.prepare(`SELECT teacher_id, login_name, group_concat(id) AS student_ids FROM students
+          WHERE login_name IS NOT NULL AND login_name<>'' AND password_hash IS NOT NULL AND password_hash<>''
+          GROUP BY teacher_id,login_name HAVING COUNT(*)>1 ORDER BY teacher_id,login_name`).all();
+        if (collisions.length) throw new Error(`Ambiguous student logins within teacher namespaces: ${JSON.stringify(collisions)}`);
+      }
+      assetPreflight = preflightLegacyAssets(preflightDb);
+    }
+    finally { preflightDb.close(); }
+    if (assetPreflight.length) process.stderr.write(`Legacy asset preflight: ${JSON.stringify(assetPreflight)}\n`);
+
+    const stage = path.join(swap, 'next');
+    fs.mkdirSync(stage);
+    process.env.OWNCLASS_DATA_DIR = stage;
+    const status = await migrateSnapshot(source, stage, destination, snapDbPath, false, assetPreflight);
+    const report = fs.readFileSync(path.join(stage, 'migration-reconciliation.json'), 'utf8');
+    if (status === 'MISMATCH_FOUND') {
+      process.stdout.write(report);
+      return;
+    }
+
+    // A rename can publish a complete tree, but cannot replace a nonempty directory on Windows.
+    checkDestination();
+    if (fs.existsSync(destination)) fs.renameSync(destination, path.join(swap, 'previous'));
+    fs.renameSync(stage, destination);
+    process.stdout.write(report);
+  } finally {
+    if (verifyTarget) fs.rmSync(snapDir, { recursive: true, force: true });
+    else recoverPublication(destination, swap, targetKey);
   }
+}
+
+async function migrateSnapshot(source, target, destination, snapDbPath, verifyTarget, assetPreflight) {
 
   if (verifyTarget) {
     const reportPath = path.join(target, 'migration-reconciliation.json');
@@ -364,12 +471,16 @@ async function main() {
       const sharedStats = copyTreeVerified(path.join(source, 'shared'), path.join(target, 'shared'), true);
       const destinationDb = new Database(path.join(target, 'ownclass.db'), { readonly: true, fileMustExist: true });
       let inspection;
-      try { inspection = inspectTransport(database, destinationDb, previous.lessonSupportCourseItemsAdded, blobStats, sharedStats); }
+      let assetMigration;
+      try {
+        inspection = inspectTransport(database, destinationDb, previous.lessonSupportCourseItemsAdded, blobStats, sharedStats, previous.coordinates, previous.quarantinedAttempts);
+        assetMigration = verifyLegacyAssets(database, destinationDb, target, previous.assetMigration);
+        inspection.transport.complete &&= assetMigration.verification.complete;
+      }
       finally { destinationDb.close(); }
-      await emitReconciliation({ ...previous, ...inspection, blobStats, sharedStats }, database, source, target, previous.coordinates);
+      await emitReconciliation({ ...previous, ...inspection, assetMigration, blobStats, sharedStats }, database, source, target, previous.coordinates);
     } finally {
       if (database.open) database.close();
-      fs.rmSync(snapDir, { recursive: true, force: true });
     }
     return;
   }
@@ -434,6 +545,7 @@ async function main() {
   let serverClosed = false;
   const warnings = [];
   const needsReview = [];
+  const quarantinedAttempts = [];
   let lessonSupportCourseItemsAdded = 0;
 
   try {
@@ -453,6 +565,11 @@ async function main() {
 
     // 1. Teachers
     const v2Teachers = v2.prepare('SELECT * FROM teachers ORDER BY created_at ASC').all();
+    const namespaceCounts = new Map();
+    for (const teacher of v2Teachers) {
+      const prefix = namespaceForTeacher(teacher.id);
+      namespaceCounts.set(prefix, (namespaceCounts.get(prefix) ?? 0) + 1);
+    }
     const insertAccount = v3db.prepare(
       `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
        VALUES (?, ?, 'teacher', ?, '', ?, ?, ?)`,
@@ -461,7 +578,8 @@ async function main() {
     const insertDisabled = v3db.prepare('INSERT OR IGNORE INTO host_disabled_accounts (account_id, disabled_at) VALUES (?, ?)');
 
     for (const t of v2Teachers) {
-      const ns = namespaceForTeacher(t.id);
+      const prefix = namespaceForTeacher(t.id);
+      const ns = namespaceCounts.get(prefix) === 1 ? prefix : `ns_${sha256Hex(t.id)}`;
       teacherNs.set(t.id, ns);
       insertAccount.run(t.id, ns, t.login_name, t.password_hash, t.login_name, t.created_at || nowIso);
       if (t.is_admin) insertAdmin.run(t.id, t.created_at || nowIso);
@@ -469,17 +587,18 @@ async function main() {
       if (t.account_kind) upsertPref.run(ns, t.id, 'account_kind', JSON.stringify(t.account_kind), nowIso);
       if (t.personal_student_id) upsertPref.run(ns, t.id, 'personal_student_id', JSON.stringify(t.personal_student_id), nowIso);
       if (t.api_token) {
-        upsertPref.run(ns, t.id, 'api_token', JSON.stringify({ hash: sha256Hex(t.api_token) }), nowIso);
+        upsertPref.run(ns, t.id, 'api_token', JSON.stringify({ hash: sha256Hex(t.api_token), enc: encryptSecret(t.api_token), updatedAt: nowIso }), nowIso);
       }
-      if (t.practice_feedback_policy) {
-        upsertPref.run(ns, t.id, 'practice_feedback_policy', JSON.stringify(t.practice_feedback_policy), nowIso);
+      if (t.practice_feedback_policy != null || t.student_self_review_enabled != null) {
+        const settings = teacherPracticeFeedbackSettingsSchema.parse({
+          practiceFeedbackPolicy: t.practice_feedback_policy ?? null,
+          studentSelfReviewEnabled: Boolean(t.student_self_review_enabled),
+        });
+        upsertPref.run(ns, '__ns__', 'practice_feedback', JSON.stringify(settings), nowIso);
       }
       if (t.capability_profile_json) {
         upsertPref.run(ns, t.id, 'capability_profile', t.capability_profile_json, nowIso);
         upsertPref.run(ns, '__ns__', 'capability_profile', t.capability_profile_json, nowIso);
-      }
-      if (t.student_self_review_enabled !== undefined && t.student_self_review_enabled !== null) {
-        upsertPref.run(ns, t.id, 'student_self_review_enabled', JSON.stringify(Boolean(t.student_self_review_enabled)), nowIso);
       }
     }
 
@@ -809,6 +928,9 @@ async function main() {
         ci.visible ? 1 : 0,
         ci.created_at || nowIso,
       );
+      if (ci.publish_at != null) {
+        upsertPref.run(ns, ci.id, 'course_item_publish_at', JSON.stringify(new Date(ci.publish_at).toISOString()), nowIso);
+      }
       maxOrderByCourse.set(ci.course_id, Math.max(maxOrderByCourse.get(ci.course_id) ?? -1, orderVal));
       if (!parentsByCourse.has(ci.course_id)) parentsByCourse.set(ci.course_id, {});
       parentsByCourse.get(ci.course_id)[ci.id] = ci.parent_id ?? null;
@@ -1013,6 +1135,7 @@ async function main() {
       const responses = getAttemptResponses.all(att.id);
       const isSubmitted = att.status === 'submitted' || att.status === 'graded' || att.submitted_at != null;
       if (isSubmitted && responses.length === 0) {
+        quarantinedAttempts.push(att.id);
         needsReview.push({ attemptId: att.id, reason: 'Submitted legacy attempt has no frozen question rows' });
         continue;
       }
@@ -1050,13 +1173,14 @@ async function main() {
       let specVersion = am?.specVersion ?? uInfo?.specVersion;
       let paper;
       if (responses.length > 0) {
-        const handwritingOnly = new Set(responses.filter(response =>
-          (response.submitted_at != null || isSubmitted && !perQuestion)
-          && hasHandwritingOnlyAnswer(response, decodeLegacyResponseAnswer(response.answer_json))).map(response => response.id));
+        const handwritingSlots = new Set(responses.filter(response => response.ink_id != null &&
+          (!isSubmitted && response.submitted_at == null
+            || hasHandwritingOnlyAnswer(response, decodeLegacyResponseAnswer(response.answer_json)))).map(response => response.id));
         try {
-          paper = await publishHistoricalPaper(server.handle.app, teacherActor, att.id, responses, preset, att.unit_id ?? null, handwritingOnly);
+          paper = await publishHistoricalPaper(server.handle.app, teacherActor, att.id, responses, preset, att.unit_id ?? null, handwritingSlots);
         } catch (error) {
           if (!(error instanceof HistoricalPaperError)) throw error;
+          quarantinedAttempts.push(att.id);
           for (const issue of error.issues) needsReview.push({ attemptId: att.id, ...issue });
           continue;
         }
@@ -1166,18 +1290,43 @@ async function main() {
         const binding = paper.bindings.get(r.id);
         const { nodeId, slotId } = binding;
         restoreLegacyQuestionLearning(v3db, { namespaceId: ns, runId, nodeId }, {
-          activeSec: r.active_sec, changeCount: r.change_count, studentFlag: r.student_flag,
+          activeSec: r.active_sec, changeCount: r.change_count, studentFlag: r.student_flag, legacyMetadata: legacyResponseMetadata(r, legacyInk),
         });
         const answer = decodeLegacyResponseAnswer(r.answer_json);
         const submitted = r.submitted_at != null || (isSubmitted && !perQuestion);
         const recordedAt = r.submitted_at || effectiveSubmittedAt || att.last_activity_at || att.started_at || nowIso;
         const report = reason => needsReview.push({ attemptId: att.id, responseId: r.id, questionId: r.question_id, reason });
+        if (!submitted && !isSubmitted) {
+          const scratch = legacyInk.readScratchDraft(r);
+          if (scratch?.ok) {
+            const { learnerOpaqueId } = started.value.run;
+            const { revision, document } = scratch.value;
+            const saved = server.annotationStore.saveAnnotation({
+              scopeKey: [ns, learnerOpaqueId, runId, nodeId, 'scratch'].join('|'),
+              namespaceId: ns, runId, nodeId, learnerOpaqueId,
+              originErasureSeq: server.authorityStore.getLatestErasureSeq() + 1,
+              expectedRevision: revision - 1, initialRevision: revision - 1, payloadSchemaVersion: 1,
+              mutationId: `mig_scratch_${sha256Hex(r.id)}`, draft: document, nowMs: Date.parse(recordedAt),
+            });
+            if (saved.status !== 'saved') report(`Scratch draft restore failed: ${saved.status}`);
+          } else if (scratch) report(`Scratch draft needs review: ${scratch.reason}`);
+          const handwriting = legacyInk.readHandwriting(r, null);
+          if (handwriting?.ok) {
+            currentSimIso = handwriting.savedAt ?? recordedAt;
+            const frozenDraft = await server.handle.app.freezeArtifact(studentActor, 'ownclass.ink@1.0.0', handwriting.value);
+            if (frozenDraft.ok) {
+              drafts.push({ nodeId, slotId: `${slotId}__ink`, revision: handwriting.revision, recordedAt: currentSimIso,
+                value: JSON.stringify({ kind: 'frozen_ink_draft_v1', ref: frozenDraft.value }), frozenInk: true });
+            } else report(`Handwriting draft needs review: ${frozenDraft.error.message}`);
+          } else if (handwriting) report(`Handwriting draft needs review: ${handwriting.reason}`);
+        }
         if (answer.kind === 'unreadable') {
           report('Invalid saved answer');
           continue;
         }
         if (!submitted) {
-          if (answer.value !== null) drafts.push({ nodeId, slotId, value: answer.value, revision: r.answer_revision || 1, recordedAt });
+          if (answer.value !== null) drafts.push({ nodeId, slotId, value: answer.value,
+            revision: Number.isSafeInteger(r.answer_revision) && r.answer_revision > 0 ? r.answer_revision : 1, recordedAt });
           continue;
         }
         if (answer.kind === 'empty' && !hasHandwritingOnlyAnswer(r, answer)) {
@@ -1321,8 +1470,8 @@ async function main() {
         feedbackMode,
       );
 
-      for (const { nodeId, slotId, revision, value, recordedAt } of drafts) {
-        recoverAnswerDraft(v3db, { namespaceId: ns, runId, nodeId, slotId }, { revision, value }, recordedAt);
+      for (const { nodeId, slotId, revision, value, recordedAt, frozenInk } of drafts) {
+        recoverAnswerDraft(v3db, { namespaceId: ns, runId, nodeId, slotId }, { revision, value }, recordedAt, frozenInk);
       }
 
       // CRITICAL: host_course_attempt_sources is strictly for `lesson` attempts (both course_id & lecture_id required; pure course unit attempts MUST NOT have a row here)
@@ -1339,7 +1488,7 @@ async function main() {
     const v2Memos = v2.prepare('SELECT * FROM memos WHERE deleted_at IS NULL ORDER BY student_id ASC, seq ASC').all();
     const insertMemo = v3db.prepare(
       `INSERT INTO host_memos (memo_id, namespace_id, owner_principal_id, run_id, node_id, content, tags_json, created_at, memo_seq, origin_erasure_seq, recorded_at_utc)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
 
     let migratedMemos = 0;
@@ -1349,6 +1498,7 @@ async function main() {
       const ns = stu.namespaceId;
       const clientId = m.client_id || m.id;
       const ownerKeyHash = hostMemoOwnerKeyHash(ns, m.student_id);
+      const originErasureSeq = nextHostMemoOriginErasureSeq(server.authorityStore.getLatestErasureSeq());
       const createdAt = m.created_at || nowIso;
       const recordedAt = m.recorded_at || createdAt;
       const { runId, nodeId, anchor, context, sourceUnavailable } = restoreLegacyMemoSource({
@@ -1393,6 +1543,7 @@ async function main() {
         JSON.stringify(metadata),
         createdAt,
         m.seq,
+        originErasureSeq,
         recordedAt,
       );
       recordHostMemoOwnerSequenceAtLeast(v3db, ownerKeyHash, m.seq);
@@ -1401,14 +1552,14 @@ async function main() {
         ownerKeyHash,
         memoId: m.id,
         memoSeq: m.seq,
-        originErasureSeq: 0,
+        originErasureSeq,
       });
       recordActiveHostMemoClientKey(authorityDb, {
         clientId,
         ownerKeyHash,
         memoId: m.id,
         memoSeq: m.seq,
-        originErasureSeq: 0,
+        originErasureSeq,
       });
       recordHostMemoOwnerSequenceAtLeast(authorityDb, ownerKeyHash, m.seq);
       migratedMemos += 1;
@@ -1431,13 +1582,18 @@ async function main() {
     // 11. Copy all blobs/ and shared/ verbatim with SHA-256 verification
     const blobStats = copyTreeVerified(path.join(source, 'blobs'), path.join(target, 'blobs'));
     const sharedStats = copyTreeVerified(path.join(source, 'shared'), path.join(target, 'shared'));
+    const assetMigration = await restoreLegacyAssets({ sourceDb: v2, db: v3db, server, source, target,
+      teacherNs, studentNs, coordinates, preflight: assetPreflight });
+    needsReview.push(...assetMigration.review);
 
     // 12. Post-migration reconciliation
     const report = {
       migratedAt: nowIso,
       sourceDir: source,
-      targetDir: target,
-      ...inspectTransport(v2, v3db, lessonSupportCourseItemsAdded, blobStats, sharedStats),
+      targetDir: destination,
+      ...inspectTransport(v2, v3db, lessonSupportCourseItemsAdded, blobStats, sharedStats, coordinates, quarantinedAttempts),
+      quarantinedAttempts,
+      assetMigration,
       needsReview,
       publishedUnitSpecs,
       lessonSupportCourseItemsAdded,
@@ -1453,11 +1609,10 @@ async function main() {
 
     server.close();
     serverClosed = true;
-    await emitReconciliation(report, v2, source, target, coordinates);
+    return await emitReconciliation(report, v2, source, target, coordinates, false);
   } finally {
     if (!serverClosed) server.close();
     if (v2.open) v2.close();
-    fs.rmSync(snapDir, { recursive: true, force: true });
   }
 }
 

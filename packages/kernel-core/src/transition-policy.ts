@@ -13,26 +13,9 @@ import type {
   TransitionDecision,
   TransitionPolicy,
 } from './contracts.js';
-import { DefaultRollupPolicy, getLatestLeafDeliveriesBySlot } from './rollup-policy.js';
+import { DefaultRollupPolicy, computeEffectiveDeadline, getLatestLeafDeliveriesBySlot } from './rollup-policy.js';
 import { mergePolicyBundle } from './spec-compiler.js';
 import { sanitizeSnapshotForPlugin } from './blind-sanitize.js';
-
-function computeEffectiveDeadline(input: PolicyEvalInput): string | undefined {
-  const { run } = input.snapshot;
-  if (run.runtimeOverrides.deadlineExtendedTo) {
-    return run.runtimeOverrides.deadlineExtendedTo;
-  }
-  const timing = run.frozenPolicies.timing;
-  if (timing.mode === 'none') return undefined;
-  if (timing.fixedDeadlineAt) return timing.fixedDeadlineAt;
-  if (typeof timing.limitSeconds === 'number' && timing.limitSeconds > 0) {
-    const startMs = Date.parse(run.createdAt);
-    if (Number.isFinite(startMs)) {
-      return new Date(startMs + timing.limitSeconds * 1000).toISOString();
-    }
-  }
-  return undefined;
-}
 
 export class DefaultTransitionPolicy implements TransitionPolicy {
   private readonly rollup: DefaultRollupPolicy;
@@ -55,7 +38,7 @@ export class DefaultTransitionPolicy implements TransitionPolicy {
       snapshot.run.frozenPolicies.timing.mode === 'hard_deadline' &&
       nowMs >= deadlineMs + graceMs;
 
-    const rollupDetail = this.rollup.evaluateRun(input);
+    const { rollup: rollupDetail, activeNodes, completedNodes, runCompleted } = this.rollup.evaluateWithActivation(input);
     const nodeMap = new Map<NodeId, NodeSpec>();
     for (const n of spec.nodes) nodeMap.set(n.nodeId, n);
 
@@ -69,51 +52,7 @@ export class DefaultTransitionPolicy implements TransitionPolicy {
       const observations = snapshot.stateObservationsByNode[nodeId] ?? [];
       const nodeRollup = rollupDetail.nodes[nodeId]!;
 
-      // 1. Activation (sticky_on_delivery default)
-      let active = true;
-      if (node.activationCondition && node.activationCondition.kind !== 'always') {
-        const sticky = (node.activationMode ?? 'sticky_on_delivery') === 'sticky_on_delivery';
-        if (sticky && deliveries.length > 0) {
-          active = true;
-        } else {
-          const cond = node.activationCondition;
-          const upRollup = rollupDetail.nodes[cond.nodeId];
-          if (cond.kind === 'on_upstream_outcome') {
-            active = Boolean(
-              upRollup && upRollup.effective.outcome && cond.outcomes.includes(upRollup.effective.outcome)
-            );
-          } else if (cond.kind === 'on_diagnostic_tag') {
-            // SPI-4: default reads latest resolved attempt tags; OR semantics by default
-            let tags: readonly string[] = upRollup?.effective.diagnosticTags ?? [];
-            if ((cond.source ?? 'latest_resolved_attempt') === 'latest_resolved_attempt') {
-              const upNode = nodeMap.get(cond.nodeId);
-              const upAttempts = [...(snapshot.attemptsByNode[cond.nodeId] ?? [])].sort((a, b) => a.sequence - b.sequence);
-              const upDeliveries = snapshot.deliveriesByNode[cond.nodeId] ?? [];
-              if (upNode && upAttempts.length > 0) {
-                const upPolicy = mergePolicyBundle(snapshot.run.frozenPolicies, upNode.policyOverrides);
-                let prev;
-                let latestResolvedTags: readonly string[] | undefined;
-                for (const att of upAttempts) {
-                  const res = this.rollup.evaluateAttempt(upNode, att, upDeliveries, prev, snapshot, upPolicy.rollup);
-                  if (res.effective.status === 'resolved') latestResolvedTags = res.effective.diagnosticTags;
-                  prev = res;
-                }
-                if (latestResolvedTags !== undefined) tags = latestResolvedTags;
-              }
-            }
-            const tagSet = new Set(tags);
-            active =
-              (cond.matchMode ?? 'any') === 'all'
-                ? cond.tags.every((t) => tagSet.has(t))
-                : cond.tags.some((t) => tagSet.has(t));
-          } else if (cond.kind === 'on_scaffold_used') {
-            const upObs = snapshot.stateObservationsByNode[cond.nodeId] ?? [];
-            active = upObs.some(
-              (o) => o.observationType === 'scaffold_used' && o.meta?.['scaffoldId'] === cond.scaffoldId
-            );
-          }
-        }
-      }
+      const active = activeNodes.has(nodeId);
 
       // 2. Unlocked strictly depends on node.dependsOn (SPI-4: activationCondition does NOT block unlock)
       const unlocked = active && node.dependsOn.every((depId) => nodes[depId]?.completed === true);
@@ -219,15 +158,11 @@ export class DefaultTransitionPolicy implements TransitionPolicy {
         }
       }
 
-      const completed =
-        active &&
-        (deliveries.length > 0 && (isLocked || maxAttemptsReached || nodeRollup.effective.outcome === 'correct' || !node.slots.some((s) => s.evaluatorDriverId) && !node.nodeEvaluatorDriverId));
-
       nodes[nodeId] = {
         nodeId,
         active,
         unlocked,
-        completed,
+        completed: completedNodes.has(nodeId),
         revealed,
         attemptCount,
         allowedCommands,
@@ -236,15 +171,6 @@ export class DefaultTransitionPolicy implements TransitionPolicy {
         ...(activeAmendTargetsBySlot !== undefined ? { activeAmendTargetsBySlot } : {}),
       };
     }
-
-    const requiredActiveNodes = spec.nodes.filter(
-      (n) =>
-        nodes[n.nodeId]?.active &&
-        (n.completionRole === 'required' || n.completionRole === 'conditional_required')
-    );
-    const runCompleted =
-      hardLockedByDeadline ||
-      (requiredActiveNodes.length > 0 && requiredActiveNodes.every((n) => nodes[n.nodeId]?.completed === true));
 
     let decision: TransitionDecision = {
       runCompleted,

@@ -13,6 +13,40 @@ import {
   evaluateIttPromotionGate,
 } from '../dist/index.js';
 
+test('Run erasure removes run-owned transcripts, trails and memories within its tenant', t => {
+  const store = new SqliteCognitiveStore(':memory:');
+  t.after(() => store.close());
+  const runId = 'run_shared';
+  const learnerOpaqueId = 'opq_L';
+  const now = '2026-11-26T00:00:00Z';
+  const artifactId = 'art_1';
+  const contentHash = computeJcsDigest({ artifactId });
+  for (const namespaceId of ['default', 'other']) {
+    store.saveChatTranscript({ namespaceId, learnerOpaqueId, transcriptId: 'ai_task_1',
+      originErasureSeq: 1, content: { task: { attemptId: runId } }, createdAt: now });
+    store.saveExplorationTrail({ namespaceId, learnerOpaqueId, originErasureSeq: 1, updatedAt: now,
+      trail: { trailId: 'tr_1', state: 'RUNNING', entries: [{ runId, nodeId: 'n1', skillVersion: '1.0.0', checkpointDigest: 'sha' }] } });
+    store.pinAssetForRun({ namespaceId, runId, artifactId, revision: 1, contentHash });
+    store.ingestOutboxV2Batch([{ kind: 'fact', cursor: 'seq:1', recordedAt: now, namespaceId,
+      runContext: { runId, learnerOpaqueId, authorityErasureSeq: 1 },
+      fact: { factId: 'f1', kind: 'delivery' },
+    }]);
+  }
+  const namespaceId = 'default';
+  const memoryId = store.queryResolvedMemories(namespaceId, learnerOpaqueId)[0].memoryId;
+  store.applyUserMemoryOverride({ namespaceId, learnerOpaqueId, memoryId,
+    originErasureSeq: 1, kind: 'user_edit', updatedAt: now, editedContent: 'Private edit' });
+  store.forceApplyErasure({ namespaceId, scope: { scope: 'run', runId } });
+  assert.equal(store.listChatTranscripts(namespaceId, learnerOpaqueId).length, 0);
+  assert.equal(store.listExplorationTrails(namespaceId, learnerOpaqueId).length, 0);
+  assert.equal(store.queryResolvedMemories(namespaceId, learnerOpaqueId).length, 0);
+  assert.equal(store.getAssetPinCount(artifactId, 1, namespaceId).count, 0);
+  assert.equal(store.listChatTranscripts('other', learnerOpaqueId).length, 1);
+  assert.equal(store.listExplorationTrails('other', learnerOpaqueId).length, 1);
+  assert.equal(store.queryResolvedMemories('other', learnerOpaqueId).length, 1);
+  assert.equal(store.getAssetPinCount(artifactId, 1, 'other').count, 1);
+});
+
 test('V-6: deterministic memoryId preserves user_edit & user_delete_tombstone across projection rebuild, and subject erasure purges overrides + chat without resurrection', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-step4-cog-'));
   try {

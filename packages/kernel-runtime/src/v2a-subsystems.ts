@@ -491,12 +491,27 @@ export class V2RuntimeSubsystems implements KernelLifecycleAdmin {
   }
 
   /** @internal Export EvalJob & erasure queue state for SqliteKernelStore persistence. */
+  forceEraseRuns(runIds: readonly RunId[]): void {
+    const targets = new Set(runIds);
+    for (const [id, job] of this.jobs) {
+      if (!targets.has(job.runId)) continue;
+      this.jobs.delete(id);
+      if (job.executionId) this.committedExecutionIds.delete(job.executionId);
+    }
+    for (const runId of targets) this.settledSnapshots.delete(runId);
+    for (let i = this.erasedRunQueue.length - 1; i >= 0; i--) {
+      const entry = this.erasedRunQueue[i];
+      if (entry && targets.has(entry.runId)) this.erasedRunQueue.splice(i, 1);
+    }
+  }
+
   exportPersistenceSnapshot() {
     return {
       jobs: Array.from(this.jobs.values()).map((j) => ({ ...j })),
       committedExecutionIds: Array.from(this.committedExecutionIds),
       erasedRuns: Array.from(this.erasedRunSet),
       erasedRunQueue: this.erasedRunQueue.map((q) => ({ ...q })),
+      settledSnapshots: [...this.settledSnapshots],
       jobCounter: this.jobCounter,
       execCounter: this.execCounter,
     };
@@ -504,13 +519,17 @@ export class V2RuntimeSubsystems implements KernelLifecycleAdmin {
 
   /** @internal Hydrate EvalJob & erasure queue state from SqliteKernelStore on process restart. */
   hydrateFromPersistenceSnapshot(
-    snap: Omit<ReturnType<V2RuntimeSubsystems['exportPersistenceSnapshot']>, 'erasedRunQueue'> & {
+    snap: Omit<ReturnType<V2RuntimeSubsystems['exportPersistenceSnapshot']>, 'erasedRunQueue' | 'settledSnapshots'> & {
       readonly erasedRunQueue?: readonly { readonly namespaceId: NamespaceId; readonly runId: RunId }[];
+      readonly settledSnapshots?: ReturnType<V2RuntimeSubsystems['exportPersistenceSnapshot']>['settledSnapshots'];
     }
   ): void {
     this.jobs.clear();
     for (const j of snap.jobs) {
       this.jobs.set(j.jobId, { ...j });
+      if (j.status === 'queued' || j.status === 'leased' || j.status === 'failed_retryable') {
+        this.engine._markDeliveryPending(j.runId, j.triggerDeliveryId, true);
+      }
     }
     this.committedExecutionIds.clear();
     for (const eid of snap.committedExecutionIds) {
@@ -526,6 +545,8 @@ export class V2RuntimeSubsystems implements KernelLifecycleAdmin {
         this.erasedRunQueue.push({ namespaceId: item.namespaceId, runId: item.runId });
       }
     }
+    this.settledSnapshots.clear();
+    for (const [id, settled] of snap.settledSnapshots ?? []) this.settledSnapshots.set(id, settled);
     this.jobCounter = snap.jobCounter;
     this.execCounter = snap.execCounter;
   }

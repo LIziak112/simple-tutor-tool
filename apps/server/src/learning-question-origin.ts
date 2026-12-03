@@ -8,6 +8,51 @@ import { questionPublicSchema } from '@tutor/contract';
 const digest = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
 const sourceSchema = z.object({ node_id: z.string(), unit_id: z.string(), unit_title: z.string(), question_id: z.string(),
   source_spec_id: z.string().nullable(), source_spec_version: z.string().nullable(), source_revision: z.string(), public_digest: z.string() });
+const wrongSourceSchema = z.object({ spec_id: z.string(), node_id: z.string(), question_key: z.string(),
+  unit_id: z.string().nullable(), unit_title: z.string().nullable(), source_revision: z.string(), public_digest: z.string(),
+});
+const assignmentUnitSchema = z.object({ assignment_id: z.string(), unit_id: z.string(), title: z.string(),
+  sort_order: z.number().int(), markdown: z.string(),
+});
+const specKey = (specId: string, version: string) => JSON.stringify([specId, version]);
+function groupBy<Key, Row>(rows: readonly Row[], keyOf: (row: Row) => Key) {
+  const groups = new Map<Key, Row[]>();
+  for (const row of rows) {
+    const key = keyOf(row);
+    const group = groups.get(key) ?? [];
+    group.push(row);
+    groups.set(key, group);
+  }
+  return groups;
+}
+
+export function readLearningQuestionSources(db: Database.Database, namespaceId: string,
+  runs: readonly { runId: string; spec: CompiledSpec }[],
+  origins: ReadonlyMap<string, { source_type: 'assignment' | 'course' | 'wrong'; assignment_id: string | null }>,
+) {
+  const refs = `[${[...new Set(runs.map(({ spec }) => specKey(spec.specId, spec.version)))].join(',')}]`;
+  const assignmentOrigins = sourceSchema.extend({ spec_id: z.string(), spec_version: z.string() }).array().parse(db.prepare(`
+    SELECT o.* FROM host_assignment_question_origins o WHERE o.namespace_id=? AND (o.spec_id, o.spec_version) IN
+    (SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]') FROM json_each(?))`).all(namespaceId, refs));
+  const wrongOrigins = wrongSourceSchema.array().parse(db.prepare(`
+    SELECT o.* FROM host_wrong_practice_sources o WHERE o.namespace_id=? AND o.spec_id IN
+    (SELECT json_extract(value,'$[0]') FROM json_each(?))`).all(namespaceId, refs));
+  const assignmentsBySpec = groupBy(assignmentOrigins, row => specKey(row.spec_id, row.spec_version));
+  const assignmentIds = new Set<string>();
+  for (const { runId, spec } of runs) {
+    const origin = origins.get(runId);
+    if (origin?.source_type === 'assignment' && origin.assignment_id && (assignmentsBySpec.get(specKey(spec.specId, spec.version))?.length ?? 0) < spec.nodes.length) {
+      assignmentIds.add(origin.assignment_id);
+    }
+  }
+  const assignmentUnits = assignmentUnitSchema.array().parse(db.prepare(`
+    SELECT assignment_id,unit_id,title,sort_order,markdown FROM host_assignment_units WHERE namespace_id=?
+    AND assignment_id IN (SELECT value FROM json_each(?)) ORDER BY assignment_id,sort_order`)
+    .all(namespaceId, JSON.stringify([...assignmentIds])));
+  return { assignmentsBySpec, wrongBySpec: groupBy(wrongOrigins, row => row.spec_id),
+    unitsByAssignment: groupBy(assignmentUnits, row => row.assignment_id) };
+}
+
 export interface LearningQuestionOrigin {
   readonly questionKey: string;
   readonly unitId: string | null;
@@ -17,22 +62,18 @@ export interface LearningQuestionOrigin {
 
 /** Call only after authorizing this run. Frozen Host origin identifies a question; the bootstrap supplies all displayed content. */
 export function questionOriginsForRun(
-  handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, runId: string,
+  handle: RestartableOwnClassKernel, data: ReturnType<typeof readLearningQuestionSources>, actor: ActorContext, runId: string,
   spec: CompiledSpec, publicItems: readonly PublicContentItem[],
   origin: { readonly source_type: 'assignment' | 'course' | 'wrong'; readonly assignment_id: string | null; readonly unit_id: string | null; readonly unit_title: string | null } | undefined,
 ): ReadonlyMap<string, LearningQuestionOrigin> {
-  const rows = z.array(sourceSchema).parse(db.prepare(`SELECT * FROM host_assignment_question_origins
-    WHERE namespace_id=? AND spec_id=? AND spec_version=?`).all(actor.namespaceId, spec.specId, spec.version));
-  const sources = new Map(rows.map(row => [row.node_id, row]));
-  const wrongSources = new Map(z.array(z.object({ node_id: z.string(), question_key: z.string(),
-    unit_id: z.string().nullable(), unit_title: z.string().nullable(), source_revision: z.string(), public_digest: z.string(),
-  })).parse(origin?.source_type === 'wrong' ? db.prepare(`SELECT * FROM host_wrong_practice_sources
-    WHERE namespace_id=? AND spec_id=?`).all(actor.namespaceId, spec.specId) : []).map(row => [row.node_id, row]));
+  const rows = data.assignmentsBySpec.get(specKey(spec.specId, spec.version)) ?? [];
+  const sources = new Map<string, z.infer<typeof sourceSchema>>(rows.map(row => [row.node_id, row]));
+  const wrongRows = origin?.source_type === 'wrong' ? data.wrongBySpec.get(spec.specId) ?? [] : [];
+  const wrongSources = new Map(wrongRows.map(row => [row.node_id, row]));
   if (origin?.source_type === 'assignment' && origin.assignment_id && sources.size < spec.nodes.length) {
     // Legacy rows have frozen Markdown but no composition map. Reproduce only the original deterministic
     // node remap and require exact public-payload equality below. Never infer origin from q.id or live library rows.
-    const units = z.array(z.object({ unit_id: z.string(), title: z.string(), sort_order: z.number().int(), markdown: z.string() })).parse(
-      db.prepare('SELECT unit_id,title,sort_order,markdown FROM host_assignment_units WHERE namespace_id=? AND assignment_id=? ORDER BY sort_order').all(actor.namespaceId, origin.assignment_id));
+    const units = data.unitsByAssignment.get(origin.assignment_id) ?? [];
     const compiler = handle.app.compilers.get('ownclass.md-dsl'); const preset = handle.app.presets.get('instant_practice');
     if (compiler.ok && preset.ok) for (const unit of units) {
       const compiled = compiler.value.compile({ namespaceId: actor.namespaceId, ownerPrincipalId: actor.principalId,

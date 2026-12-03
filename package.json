@@ -32,6 +32,9 @@
     "test:mapping": "node --test specs/tests/refinement-mapping.test.mjs",
     "test:compiler": "npm run build:core && node --test packages/kernel-core/tests/spec-compiler.test.mjs",
     "test:core": "npm run build:core && node --test packages/kernel-core/tests/layer0-core.test.mjs",
+    "test:unit:nobuild": "node --test \"packages/**/tests/*.test.mjs\" \"specs/tests/*.test.mjs\" \"tests/{auth,dst,recovery,redteam,shadow,tck}/*.test.mjs\" \"examples/**/*.test.mjs\"",
+    "test:e2e": "npm run build && npm run build --workspace web && npm run test:e2e:nobuild",
+    "test:e2e:nobuild": "node --test \"tests/e2e/*.test.mjs\"",
     "test:runtime": "npm run build && node --test packages/kernel-runtime/tests/runtime-engine.test.mjs",
     "test:v2a": "npm run build && node --test packages/kernel-runtime/tests/v2a-async-lifecycle.test.mjs",
     "test:dst": "npm run build && node --test tests/dst/dst-and-metamorphic.test.mjs",
@@ -105,6 +108,10 @@
     "better-sqlite3": "file:packages/better-sqlite3"
   },
   "devDependencies": {
+    "@ownclass/authoring-studio": "1.0.0",
+    "@ownclass/ext-annotation": "1.0.0",
+    "@ownclass/ext-handwriting": "1.0.0",
+    "@ownclass/ext-scratchpad": "1.0.0",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.7",
     "@types/react": "^19.3.1",

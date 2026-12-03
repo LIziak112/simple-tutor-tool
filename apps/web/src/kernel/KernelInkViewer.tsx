@@ -6,7 +6,7 @@
  * on legacy `features/ink/*` (`atrament` / `excalidraw`).
  * Uses `--paper-surface` (`#F1EFE9`) de-glare warm paper background across all themes.
  */
-import type { ArtifactRef, RunId } from '@learning-kernel/core';
+import type { RunId } from '@learning-kernel/core';
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
 import { PenLine, RotateCcw } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -26,13 +26,26 @@ interface ParsedStroke {
 type InkLoadState =
   | { readonly kind: 'loading' }
   | { readonly kind: 'error'; readonly message: string }
+  | { readonly kind: 'snapshot'; readonly url: string }
   | { readonly kind: 'ready_strokes'; readonly strokes: readonly ParsedStroke[]; readonly itemCount: number }
   | { readonly kind: 'ready_scene'; readonly itemCount: number };
 
 export interface KernelInkViewerProps {
   readonly runId: RunId;
-  readonly artifactRef: ArtifactRef;
+  readonly nodeId?: string;
+  readonly artifactRef: { readonly driverId: string; readonly artifactId: string; readonly revision: number };
   readonly client: OwnClassKernelClient;
+}
+
+export function submittedInkLocator(url: string | undefined, runId: RunId, nodeId: string): KernelInkViewerProps['artifactRef'] | undefined {
+  const match = /^\/api\/kernel\/artifacts\/ownclass\.ink\/([A-Za-z0-9_-]+)\/([1-9][0-9]*)\?(.+)$/.exec(url ?? '');
+  const [, artifactId, version, scope] = match ?? [];
+  if (!artifactId || !version || !scope) return;
+  const revision = Number(version);
+  const query = new URLSearchParams(scope);
+  if (Number.isSafeInteger(revision) && query.get('runId') === runId && query.get('nodeId') === nodeId) {
+    return { driverId: 'ownclass.ink', artifactId, revision };
+  }
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -155,26 +168,34 @@ function StrokeReplayCanvas({ strokes }: { readonly strokes: readonly ParsedStro
   );
 }
 
-export function KernelInkViewer({ runId, artifactRef, client }: KernelInkViewerProps) {
+export function KernelInkViewer({ runId, nodeId, artifactRef, client }: KernelInkViewerProps) {
   const [state, setState] = useState<InkLoadState>({ kind: 'loading' });
+  const { driverId, artifactId, revision } = artifactRef;
 
   useEffect(() => {
     const ac = new AbortController();
+    let snapshotUrl: string | undefined;
     setState({ kind: 'loading' });
     void (async () => {
       try {
         const res = await client.renderArtifact(
           {
-            driverId: artifactRef.driverId,
-            artifactId: artifactRef.artifactId,
-            revision: artifactRef.revision,
+            driverId,
+            artifactId,
+            revision,
             runId,
+            ...(nodeId ? { nodeId } : {}),
           },
           ac.signal
         );
         if (ac.signal.aborted) return;
         if (!res.ok) {
           setState({ kind: 'error', message: res.error.message });
+        } else if (nodeId && isPlainRecord(res.value.representation) && res.value.representation.hasPng === true) {
+          const png = await client.readInkSnapshot(runId, nodeId, { artifactId, revision }, ac.signal);
+          if (ac.signal.aborted) return;
+          snapshotUrl = URL.createObjectURL(png);
+          setState({ kind: 'snapshot', url: snapshotUrl });
         } else {
           setState(parseInkRepresentation(res.value.representation));
         }
@@ -183,14 +204,19 @@ export function KernelInkViewer({ runId, artifactRef, client }: KernelInkViewerP
         setState({ kind: 'error', message: err instanceof Error ? err.message : '加载手写数据异常。' });
       }
     })();
-    return () => ac.abort();
-  }, [artifactRef.artifactId, artifactRef.driverId, artifactRef.revision, client, runId]);
+    return () => {
+      ac.abort();
+      if (snapshotUrl) URL.revokeObjectURL(snapshotUrl);
+    };
+  }, [driverId, artifactId, revision, client, runId, nodeId]);
 
   switch (state.kind) {
     case 'loading':
       return <div className="text-xs text-muted-foreground">正在加载手写回放…</div>;
     case 'error':
       return <div className="text-xs text-destructive">手写加载失败：{state.message}</div>;
+    case 'snapshot':
+      return <img src={state.url} alt="已保存的手写作答" className="max-w-full" />;
     case 'ready_strokes':
       return (
         <div className="space-y-1.5">

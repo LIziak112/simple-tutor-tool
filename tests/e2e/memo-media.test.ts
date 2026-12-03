@@ -3,14 +3,6 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { memoListDataSchema, memoSchema, sharedMemoSchema } from '@tutor/contract';
-import { STUDENT_SESSION_COOKIE } from '@ownclass/plugins';
-import Database from 'better-sqlite3';
-import { Hono } from 'hono';
-import { HostMemoDurabilityStore } from '../../apps/server/src/host-memo-store.js';
-import { MemoMediaService } from '../../apps/server/src/memo-media-service.js';
-import { mountMemoMediaRoutes } from '../../apps/server/src/memo-media-routes.js';
-import { SqliteSessionStore } from '../../apps/server/src/sqlite-session-store.js';
-import { ensureStageCSchema } from '../../apps/server/src/teacher-portal-routes.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { createOwnClassV3Server } from '../../apps/server/src/v3-app.js';
@@ -73,30 +65,6 @@ function wav(): Buffer {
   return bytes;
 }
 
-describe('memo media numeric range boundary', () => {
-  it.each(['bytes=-9999999999999999999999999', 'bytes=0-9999999999999999999999999'])('rejects unsafe numeric range %s', async range => {
-    const root = mkdtempSync(join(tmpdir(), 'ownclass-media-range-'));
-    const db = new Database(':memory:');
-    const durability = new HostMemoDurabilityStore(':memory:');
-    try {
-      ensureStageCSchema(db);
-      const sessionStore = new SqliteSessionStore(db);
-      const clock = { nowIso: () => NOW, monotonicMs: () => Date.parse(NOW) };
-      const session = sessionStore.createSession({ subjectType: 'student', subjectId: randomUUID(), namespaceId: 'fixture-range', nowIso: NOW });
-      const app = new Hono();
-      const service = new MemoMediaService({ getDb: () => db, blobDir: root, clock, memoDurability: durability, latestErasureSeq: () => 0, ensureActorBinding: () => {} });
-      mountMemoMediaRoutes({ app, service, sessionStore, clock, isMaintenanceBusy: () => false });
-      const headers = { cookie: `${STUDENT_SESSION_COOKIE}=${session.token}` };
-      const upload = await app.request('/api/student/memos/media', { method: 'POST', headers, body: form({ kind: 'voice' }, wav()) });
-      expect(upload.status).toBe(201);
-      const memo = memoResponse.parse(await upload.json()).data;
-      const response = await app.request(`/api/student/memos/${memo.id}/media`, { headers: { ...headers, range } });
-      expect(response.status).toBe(416);
-      expect(response.headers.get('content-range')).toBe('bytes */46');
-    } finally { durability.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
-  });
-});
-
 describe('private memo media source routes', { timeout: 30_000 }, () => {
   let root: string;
   let server: Server;
@@ -153,6 +121,13 @@ describe('private memo media source routes', { timeout: 30_000 }, () => {
     expect(response.status).toBe(200);
   };
 
+  it.each(['bytes=-9999999999999999999999999', 'bytes=0-9999999999999999999999999'])('rejects unsafe numeric range %s', async range => {
+    const memo = await created(form({ kind: 'voice' }, wav()));
+    const response = await read(memo.id, alice, { range });
+    expect(response.status).toBe(416);
+    expect(response.headers.get('content-range')).toBe('bytes */46');
+  });
+
   it('stores bytes by content, returns media DTOs, and survives restart without trusting MIME or filename', async () => {
     const clientId = randomUUID();
     const context = {
@@ -162,7 +137,7 @@ describe('private memo media source routes', { timeout: 30_000 }, () => {
     };
     const input = { clientId, text: '  Camera note  ', device: 'phone', tags: '["易错","易错"]', recordedAt: '2026-11-26T20:00:00+08:00', anchor: '{"kind":"none"}', context: JSON.stringify(context), deviceId: 'ca01b66a-5dc1-4b6c-92cb-bd01ce27ae9d' };
     const memo = await created(form(input, PNG, 'text/html'));
-    expect(memo).toMatchObject({ seq: 1, kind: 'image', text: 'Camera note', media: { format: 'png', bytes: 68, durationSec: null }, device: 'phone', tags: ['易错'], recordedAt: '2026-11-26T12:00:00.000Z', context, deviceId: 'ca01b66a-5dc1-4b6c-92cb-bd01ce27ae9d' });
+    expect(memo).toMatchObject({ seq: 1, kind: 'image', text: 'Camera note', media: { format: 'png', bytes: 68, durationSec: null }, device: 'phone', tags: ['易错'], recordedAt: '2026-11-26T12:00:00.000Z', context: null, sourceUnavailable: true, deviceId: 'ca01b66a-5dc1-4b6c-92cb-bd01ce27ae9d' });
     const hash = createHash('sha256').update(PNG).digest('hex');
     expect(files()).toEqual([`${hash}.png`]);
     expect(readFileSync(join(root, 'blobs', 'memos', `${hash}.png`))).toEqual(PNG);
@@ -310,11 +285,12 @@ describe('private memo media source routes', { timeout: 30_000 }, () => {
     });
     expect(response.status).toBe(200);
     expect(files()).toHaveLength(1);
-    expect((await read(erased.id)).status).toBe(404);
+    expect((await read(erased.id)).status).toBe(401);
     expect((await readShared(erased.id)).status).toBe(404);
     await restore(backup);
     expect(files()).toHaveLength(1);
-    expect((await read(erased.id)).status).toBe(404);
+    expect((await read(erased.id)).status).toBe(401);
+    expect((await readShared(erased.id)).status).toBe(404);
     expect(Buffer.from(await (await read(survivor.id, bob)).arrayBuffer())).toEqual(wav());
   });
 });

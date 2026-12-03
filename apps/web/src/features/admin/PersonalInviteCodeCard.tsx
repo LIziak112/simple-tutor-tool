@@ -17,6 +17,7 @@ export function PersonalInviteCodeCard() {
   const [draft, setDraft] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const current = settingsQuery.data?.personalInviteCode ?? null;
+  const baseUpdatedAt = settingsQuery.data?.updatedAt;
   // 服务端值落定 / 变化时同步到输入框（保存成功后回显 trim 后的值）
   useEffect(() => {
     setDraft(current ?? "");
@@ -63,11 +64,15 @@ export function PersonalInviteCodeCard() {
       return;
     }
     setFormError(null);
-    update.mutate({ personalInviteCode: parsed.data });
+    update.mutate({ personalInviteCode: parsed.data,
+      ...(baseUpdatedAt && { baseUpdatedAt }),
+    });
   }
   function handleClose() {
     setFormError(null);
-    update.mutate({ personalInviteCode: null });
+    update.mutate({ personalInviteCode: null,
+      ...(baseUpdatedAt && { baseUpdatedAt }),
+    });
   }
 
   const open = current !== null;

@@ -23,7 +23,7 @@ const settingsPath = '/api/teacher/ai/settings';
 const connectionPath = '/api/student/ai/connections';
 const policyPath = id => `/api/teacher/students/${id}/ai-policy`;
 const browserScript = fileURLToPath(new URL('../../e2e/pr229_ai_consumers.py', import.meta.url));
-const transport = fileURLToPath(new URL('../../test-support/ai-diagnostics-test-transport.mjs', import.meta.url));
+const transport = new URL('../../test-support/ai-diagnostics-test-transport.mjs', import.meta.url);
 
 async function runBrowser(action, session, extra = {}) {
   const response = await session.raw(action === 'policy' ? settingsPath : connectionPath);

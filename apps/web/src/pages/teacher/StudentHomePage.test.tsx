@@ -616,13 +616,20 @@ describe("StudentHomePage 指标区", () => {
     });
   });
 
-  it("错题与存疑空态与超出单页时的总数提示", async () => {
+  it("错题与存疑空态", async () => {
     mockedStudent.mockResolvedValue(makeStudent());
     renderPage();
     await screen.findByRole("heading", { name: /^错题与存疑/ });
     expect(screen.getByText("当前筛选下没有这一类题目。")).toBeInTheDocument();
+  });
 
-    mockedReview.mockResolvedValue({
+  it("错题与存疑按游标翻页并显示总题数", async () => {
+    mockedStudent.mockResolvedValue(makeStudent());
+    mockedReview.mockImplementation(async (_studentId, query) => query?.cursor === "50" ? {
+      total: 60,
+      nextCursor: null,
+      questions: [makeReviewRow({ questionId: "q-50" })],
+    } : {
       total: 60,
       nextCursor: "50",
       questions: Array.from({ length: 50 }, (_, i) =>
@@ -630,9 +637,16 @@ describe("StudentHomePage 指标区", () => {
       ),
     });
     renderPage();
-    expect(
-      await screen.findByText(/已显示前 50 题（共 60 题）/),
-    ).toBeInTheDocument();
+    const pagination = await screen.findByRole("navigation", { name: "逐题回顾分页" });
+    expect(within(pagination).getByText("第 1 页 · 共 60 题")).toBeInTheDocument();
+    expect(within(pagination).getByRole("button", { name: "上一页" })).toBeDisabled();
+    const next = within(pagination).getByRole("button", { name: "下一页" });
+    expect(next).toBeEnabled();
+    fireEvent.click(next);
+    expect(await screen.findByText("第 2 页 · 共 60 题")).toBeInTheDocument();
+    expect(mockedReview).toHaveBeenLastCalledWith(S2, expect.objectContaining({ cursor: "50" }));
+    expect(screen.getByRole("button", { name: "上一页" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "下一页" })).toBeDisabled();
   });
 
   it("重做概览与离线作答占比", async () => {

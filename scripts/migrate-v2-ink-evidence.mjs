@@ -113,7 +113,23 @@ export function makeLegacyInkEvidenceReaders(db, source, hasTable) {
   const scratchOwners = hasTable(db, 'notes') ? db.prepare(
     'SELECT attempt_id, question_id, question_revision_id, phase FROM notes WHERE id=?',
   ) : undefined;
+  const responseNotes = hasTable(db, 'notes') ? db.prepare(
+    'SELECT * FROM notes WHERE attempt_id=? AND question_id=? ORDER BY rowid',
+  ) : undefined;
   const ink = hasTable(db, 'ink') ? db.prepare('SELECT * FROM ink WHERE id=?') : undefined;
+
+  function readNoteDocument(row) {
+    const body = readDocument(source, 'blobs/notes', row.body_path, row.hash, noteDocSchema, 32 * 1024 * 1024);
+    if (!body.ok) return body;
+    const { document } = body.value;
+    if (document.ink.width !== row.paper_width || document.paperHeightLogical !== row.paper_height
+      || document.ink.strokes.length !== row.stroke_count
+      || document.ink.strokes.reduce((total, stroke) => total + stroke.points.length, 0) !== row.point_count) {
+      return invalid('Note geometry or counts disagree with the version row');
+    }
+    return body;
+  }
+
   function inspectScratch(response) {
     // The declaration is the source of none/missing/unknown. A version and its owner
     // are needed only to prove a declared frozen document belongs to this response.
@@ -148,14 +164,9 @@ export function makeLegacyInkEvidenceReaders(db, source, hasTable) {
       || owner.question_revision_id !== response.id || owner.phase !== 'scratch') {
       return invalidClaim('Sealed note does not identify this response and scratch version');
     }
-    const body = readDocument(source, 'blobs/notes', row.body_path, row.hash, noteDocSchema, 32 * 1024 * 1024);
+    const body = readNoteDocument(row);
     if (!body.ok) return invalidClaim(body.reason, 'missing');
     const { document, digest } = body.value;
-    if (document.ink.width !== row.paper_width || document.paperHeightLogical !== row.paper_height
-      || document.ink.strokes.length !== row.stroke_count
-      || document.ink.strokes.reduce((total, stroke) => total + stroke.points.length, 0) !== row.point_count) {
-      return invalidClaim('Sealed note geometry or counts disagree with the version row');
-    }
     return { kind: 'declared', entityId, value: { state: 'frozen', versionId, revision: row.revision, bodySha256: digest, document } };
   }
 
@@ -163,11 +174,32 @@ export function makeLegacyInkEvidenceReaders(db, source, hasTable) {
     annotationRows: attemptId => annotations?.all(attemptId) ?? [],
     inspectScratch,
     readScratch: response => inspectScratch(response).value,
+    readScratchDraft(response) {
+      const notes = responseNotes?.all(response.attempt_id, response.question_id).filter(note => note.phase === 'scratch') ?? [];
+      const [note] = notes;
+      if (!note) return null;
+      if (notes.length !== 1 || note.question_revision_id !== response.id) return invalid('Scratch draft does not identify this frozen response');
+      if (note.current_version_id == null && (note.current_revision ?? 0) === 0) return null;
+      const versions = scratchVersions?.all(note.current_version_id) ?? [];
+      const [version] = versions;
+      if (versions.length !== 1 || version.note_id !== note.id || version.revision !== note.current_revision
+        || !Number.isSafeInteger(version.revision) || version.revision < 1) return invalid('Scratch draft head does not identify a valid note revision');
+      const body = readNoteDocument(version);
+      return body.ok ? evidence({ revision: version.revision, document: body.value.document }) : body;
+    },
+    readReflections(response) {
+      return (responseNotes?.all(response.attempt_id, response.question_id) ?? [])
+        .filter(note => note.question_revision_id === response.id && (note.reflection_stuck_at != null || note.reflection_error_cause != null))
+        .map(note => ({ noteId: note.id, phase: note.phase, revision: note.current_revision ?? 0,
+          sealedAt: note.sealed_at ?? null, stuckAt: note.reflection_stuck_at ?? null, errorCause: note.reflection_error_cause ?? null }));
+    },
     readHandwriting(response, submittedAt) {
       if (response.ink_id == null) return null;
       const row = ink?.get(response.ink_id);
-      if (!row || row.attempt_id !== response.attempt_id || row.question_id !== response.question_id) return invalid('Ink identity does not match the submitted response');
-      if (row.updated_at && !(Date.parse(row.updated_at) <= Date.parse(submittedAt))) return invalid('Ink row reflects a write after the submission');
+      if (!row || row.attempt_id !== response.attempt_id || row.question_id !== response.question_id) return invalid('Ink identity does not match the response');
+      if (row.updated_at && (!Number.isFinite(Date.parse(row.updated_at)) || (submittedAt != null && !(Date.parse(row.updated_at) <= Date.parse(submittedAt))))) {
+        return invalid('Ink row has an invalid save time or reflects a write after the submission');
+      }
       const dir = path.join('blobs', 'ink', row.attempt_id);
       const body = readDocument(source, dir, row.strokes_path, undefined, inkDocSchema, 32 * 1024 * 1024);
       if (!body.ok) return body;
@@ -178,7 +210,9 @@ export function makeLegacyInkEvidenceReaders(db, source, hasTable) {
       const value = document.engine === 'atrament'
         ? { engine: document.engine, logicalWidth: document.data.width, strokes: document.data.strokes, deleted: document.data.deleted, snapshotPngBase64 }
         : { engine: document.engine, logicalWidth: 1000, elements: document.data.scene.elements, snapshotPngBase64 };
-      return { ...evidence(value), size: { width: png.value.width, height: png.value.height } };
+      return { ...evidence(value), size: { width: png.value.width, height: png.value.height },
+        revision: Number.isSafeInteger(row.revision) && row.revision > 0 ? row.revision : 1,
+        savedAt: row.updated_at ?? null };
     },
   };
 }

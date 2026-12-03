@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { z } from 'zod';
 import {
   computeJcsDigest,
   type ActorOpaqueId,
@@ -117,6 +118,13 @@ CREATE TABLE IF NOT EXISTS cognitive_projection_cursors (
 );
 `;
 
+const transcriptOwnerRow = z.object({ namespace_id: z.string(), learner_opaque_id: z.string() });
+const transcriptWorkRow = transcriptOwnerRow.extend({
+  transcript_id: z.string(),
+  content_json: z.string(),
+  created_at: z.string(),
+});
+
 /**
  * P-A4: Deterministic stable memoryId so user overrides & delete tombstones hit 100% accurately after rebuild.
  */
@@ -142,6 +150,12 @@ export interface ResolvedMemoryItem {
   readonly userEdited: boolean;
 }
 
+type RunErasureContext = {
+  readonly runIds: readonly RunId[];
+  readonly attemptRefs?: readonly string[];
+  readonly legacyMemoryIds?: readonly VersionedDigest[];
+};
+
 export class SqliteCognitiveStore {
   public readonly dbPath: string;
   private db: Database.Database;
@@ -153,7 +167,14 @@ export class SqliteCognitiveStore {
       fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
     }
     this.db = new Database(dbPath);
+    this.ensureSchema();
+  }
+
+  private ensureSchema(): void {
     this.db.exec(SCHEMA_SQL);
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('memory_auto_projections') WHERE name = 'source_run_id'").get()) {
+      this.db.exec('ALTER TABLE memory_auto_projections ADD COLUMN source_run_id TEXT');
+    }
   }
 
   private runImmediate<T>(fn: (db: Database.Database) => T): T {
@@ -184,19 +205,21 @@ export class SqliteCognitiveStore {
           });
           db.prepare(
             `INSERT INTO memory_auto_projections
-              (memory_id, namespace_id, learner_opaque_id, origin_erasure_seq, content, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(namespace_id, learner_opaque_id, memory_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`
+              (memory_id, namespace_id, learner_opaque_id, origin_erasure_seq, content, updated_at, source_run_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(namespace_id, learner_opaque_id, memory_id) DO UPDATE SET
+              content = excluded.content, updated_at = excluded.updated_at, source_run_id = excluded.source_run_id`
           ).run(
             memoryId,
             entry.namespaceId,
             entry.runContext.learnerOpaqueId,
             entry.runContext.authorityErasureSeq,
             `derived:${entry.fact.kind}:${entry.fact.factId}`,
-            entry.recordedAt
+            entry.recordedAt,
+            entry.runContext.runId,
           );
         } else if (entry.kind === 'run_erased') {
-          db.prepare('DELETE FROM asset_pin_ledger WHERE pinned_by_run_id = ?').run(entry.runId);
+          this.eraseRuns(db, entry.namespaceId, { runIds: [entry.runId] });
         } else if (entry.kind === 'learner_erased') {
           db.prepare(
             'DELETE FROM memory_auto_projections WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?'
@@ -240,6 +263,14 @@ export class SqliteCognitiveStore {
     });
   }
 
+  getProjectedMemoryOrigin(namespaceId: NamespaceId, learnerOpaqueId: ActorOpaqueId, memoryId: VersionedDigest) {
+    const row = z.object({ origin_erasure_seq: z.number().int().nonnegative() }).optional().parse(
+      this.db.prepare(`SELECT origin_erasure_seq FROM memory_auto_projections
+        WHERE namespace_id = ? AND learner_opaque_id = ? AND memory_id = ?`).get(namespaceId, learnerOpaqueId, memoryId),
+    );
+    return row?.origin_erasure_seq;
+  }
+
   saveChatTranscript(input: {
     readonly transcriptId: string;
     readonly namespaceId: NamespaceId;
@@ -270,6 +301,12 @@ export class SqliteCognitiveStore {
       .prepare('SELECT transcript_id FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? ORDER BY transcript_id ASC')
       .all(namespaceId, learnerOpaqueId) as { transcript_id: string }[];
     return rows.map((r) => r.transcript_id);
+  }
+
+  updateChatTranscript(input: { namespaceId: NamespaceId; learnerOpaqueId: ActorOpaqueId; transcriptId: string; content: unknown }): boolean {
+    return this.runImmediate(db => db.prepare(`UPDATE chat_session_transcripts SET content_json = ?
+      WHERE namespace_id = ? AND learner_opaque_id = ? AND transcript_id = ?`)
+      .run(JSON.stringify(input.content), input.namespaceId, input.learnerOpaqueId, input.transcriptId).changes > 0);
   }
 
   getChatTranscript(
@@ -305,6 +342,28 @@ export class SqliteCognitiveStore {
             .all(namespaceId, learnerOpaqueId)
     ) as { transcript_id: string; content_json: string; created_at: string }[];
     return rows.map((r) => ({ transcriptId: r.transcript_id, content: JSON.parse(r.content_json), createdAt: r.created_at }));
+  }
+
+  findChatTranscriptOwner(transcriptId: string) {
+    const row = transcriptOwnerRow.safeParse(this.db.prepare(`SELECT namespace_id, learner_opaque_id FROM chat_session_transcripts
+      WHERE transcript_id = ? LIMIT 1`).get(transcriptId));
+    return row.success ? { namespaceId: row.data.namespace_id, learnerOpaqueId: row.data.learner_opaque_id } : null;
+  }
+
+  listChatTranscriptWork(filters: readonly { kind: string; statePath: string; states: readonly string[]; channel?: string }[],
+    after: { createdAt: string; transcriptId: string } | null) {
+    const rows = this.db.prepare(`SELECT namespace_id, learner_opaque_id, transcript_id, content_json, created_at
+      FROM chat_session_transcripts
+      WHERE (? IS NULL OR (created_at, transcript_id) > (?, ?)) AND EXISTS (
+        SELECT 1 FROM json_each(?) f WHERE json_extract(content_json, '$.kind') = json_extract(f.value, '$.kind')
+        AND (json_extract(f.value, '$.channel') IS NULL OR json_extract(content_json, '$.task.channel') = json_extract(f.value, '$.channel'))
+        AND json_extract(content_json, json_extract(f.value, '$.statePath')) IN (SELECT value FROM json_each(f.value, '$.states'))
+      ) ORDER BY created_at, transcript_id LIMIT 32`)
+      .all(after?.createdAt ?? null, after?.createdAt ?? null, after?.transcriptId ?? null, JSON.stringify(filters));
+    return z.array(transcriptWorkRow).parse(rows).map(row => {
+      const content: unknown = JSON.parse(row.content_json);
+      return { namespaceId: row.namespace_id, learnerOpaqueId: row.learner_opaque_id, transcriptId: row.transcript_id, createdAt: row.created_at, content };
+    });
   }
 
   saveExplorationTrail(input: {
@@ -543,14 +602,44 @@ export class SqliteCognitiveStore {
     });
   }
 
-  forceApplyErasure(record: ErasureLedgerRecord): void {
+  private eraseRuns(db: Database.Database, namespaceId: NamespaceId, context: RunErasureContext): void {
+    if (context.runIds.length === 0) return;
+    const runIds = JSON.stringify(context.runIds);
+    const attemptRefs = JSON.stringify([...context.runIds, ...(context.attemptRefs ?? [])]);
+    const legacyIds = JSON.stringify(context.legacyMemoryIds ?? []);
+    db.prepare('DELETE FROM asset_pin_ledger WHERE namespace_id = ? AND pinned_by_run_id IN (SELECT value FROM json_each(?))')
+      .run(namespaceId, runIds);
+    db.prepare(`DELETE FROM chat_session_transcripts WHERE namespace_id = @namespaceId AND json_valid(content_json)
+      AND (json_extract(content_json, '$.runId') IN (SELECT value FROM json_each(@runIds))
+        OR json_extract(content_json, '$.attemptId') IN (SELECT value FROM json_each(@attemptRefs))
+        OR json_extract(content_json, '$.task.attemptId') IN (SELECT value FROM json_each(@attemptRefs))
+        OR json_extract(content_json, '$.snapshot.attemptId') IN (SELECT value FROM json_each(@attemptRefs)))`)
+      .run({ namespaceId, runIds, attemptRefs });
+    db.prepare(`DELETE FROM exploration_trails AS trail WHERE namespace_id = ? AND EXISTS (
+      SELECT 1 FROM json_each(CASE WHEN json_valid(trail.trail_json) THEN trail.trail_json ELSE '{}' END, '$.entries') AS entry
+      WHERE json_extract(entry.value, '$.runId') IN (SELECT value FROM json_each(?)))`).run(namespaceId, runIds);
+    db.prepare(`DELETE FROM memory_user_overrides AS override WHERE namespace_id = ?
+      AND (memory_id IN (SELECT value FROM json_each(?)) OR EXISTS (
+        SELECT 1 FROM memory_auto_projections AS projection WHERE projection.namespace_id = override.namespace_id
+          AND projection.learner_opaque_id = override.learner_opaque_id AND projection.memory_id = override.memory_id
+          AND projection.source_run_id IN (SELECT value FROM json_each(?))))`).run(namespaceId, legacyIds, runIds);
+    db.prepare(`DELETE FROM memory_auto_projections WHERE namespace_id = ?
+      AND (source_run_id IN (SELECT value FROM json_each(?)) OR memory_id IN (SELECT value FROM json_each(?)))`)
+      .run(namespaceId, runIds, legacyIds);
+  }
+
+  forceApplyErasure(record: ErasureLedgerRecord, context?: RunErasureContext): void {
     this.runImmediate((db) => {
       if (record.scope.scope === 'run') {
-        db.prepare('DELETE FROM asset_pin_ledger WHERE pinned_by_run_id = ?').run(record.scope.runId);
+        this.eraseRuns(db, record.namespaceId, context ?? { runIds: [record.scope.runId] });
       } else {
         const ns = record.namespaceId;
         const opq = record.scope.learnerOpaqueId;
         const seq = record.scope.erasedThroughSeq;
+        const projectedRuns = db.prepare(`SELECT DISTINCT source_run_id FROM memory_auto_projections
+          WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ? AND source_run_id IS NOT NULL`)
+          .pluck().all(ns, opq, seq) as RunId[];
+        this.eraseRuns(db, ns, { ...context, runIds: [...new Set([...(context?.runIds ?? []), ...projectedRuns])] });
         db.prepare('DELETE FROM memory_user_overrides WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?').run(ns, opq, seq);
         db.prepare('DELETE FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?').run(ns, opq, seq);
         db.prepare('DELETE FROM exploration_trails WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?').run(ns, opq, seq);
@@ -567,7 +656,10 @@ export class SqliteCognitiveStore {
     this.db.exec(`VACUUM INTO '${targetPath.replace(/'/g, "''")}'`);
   }
 
-  asAuthoritativeRecoveryParticipant(backupResolver: (backupId: string) => string): AuthoritativeStoreParticipant {
+  asAuthoritativeRecoveryParticipant(
+    backupResolver: (backupId: string) => string,
+    resolveErasureContext?: (record: ErasureLedgerRecord) => RunErasureContext,
+  ): AuthoritativeStoreParticipant {
     return {
       storeId: 'cognitive.db:authoritative',
       restoreFromBackup: (backupId: string) => {
@@ -583,7 +675,7 @@ export class SqliteCognitiveStore {
         }
         fs.copyFileSync(src, this.dbPath);
         this.db = new Database(this.dbPath);
-        this.db.exec(SCHEMA_SQL);
+        this.ensureSchema();
       },
       rollbackRestore: () => {
         if (!this.preRestoreBackupPath) return;
@@ -591,11 +683,11 @@ export class SqliteCognitiveStore {
         this.db.close();
         fs.copyFileSync(this.preRestoreBackupPath, this.dbPath);
         this.db = new Database(this.dbPath);
-        this.db.exec(SCHEMA_SQL);
+        this.ensureSchema();
         this.preRestoreBackupPath = null;
       },
       forceApplyErasure: (record: ErasureLedgerRecord) => {
-        this.forceApplyErasure(record);
+        this.forceApplyErasure(record, resolveErasureContext?.(record));
       },
     };
   }

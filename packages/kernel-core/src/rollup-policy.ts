@@ -29,8 +29,25 @@ import type {
   VerdictOutcome,
   VerdictTarget,
 } from './contracts.js';
-import { mergePolicyBundle } from './spec-compiler.js';
-import { sanitizeSnapshotForPlugin } from './blind-sanitize.js';
+import { isBlindFeedbackPolicy, mergePolicyBundle } from './spec-compiler.js';
+import { isFeedbackReleased, sanitizeSnapshotForPlugin } from './blind-sanitize.js';
+
+export function computeEffectiveDeadline(input: PolicyEvalInput): string | undefined {
+  const { run } = input.snapshot;
+  if (run.runtimeOverrides.deadlineExtendedTo) {
+    return run.runtimeOverrides.deadlineExtendedTo;
+  }
+  const timing = run.frozenPolicies.timing;
+  if (timing.mode === 'none') return undefined;
+  if (timing.fixedDeadlineAt) return timing.fixedDeadlineAt;
+  if (typeof timing.limitSeconds === 'number' && timing.limitSeconds > 0) {
+    const startMs = Date.parse(run.createdAt);
+    if (Number.isFinite(startMs)) {
+      return new Date(startMs + timing.limitSeconds * 1000).toISOString();
+    }
+  }
+  return undefined;
+}
 
 const OUTCOME_SEVERITY: Readonly<Record<VerdictOutcome, number>> = {
   correct: 5,
@@ -320,8 +337,13 @@ export class DefaultRollupPolicy implements RollupPolicy {
         }
       }
 
+      const isTeacherOverride = (result: EffectiveVerdict) => result.status === 'resolved' &&
+        result.unitVerdicts.some(unit => unit.winningLane === 'manual' && !unit.winningIsSelfAuthored);
       const maxDeliveryRunSeq = attemptDeliveries.reduce((m, d) => Math.max(m, d.runSeq), 0);
       if (maxWm < 0) {
+        if (!anyAttemptPending && node.slots.length > 0 && node.slots.every(slot => isTeacherOverride(slotResults[slot.slotId]!))) {
+          return this.aggregateSlots(node, attempt, slotResults, node.slots.map(slot => ({ slot, res: slotResults[slot.slotId]! })));
+        }
         return {
           attemptId: attempt.attemptId,
           sequence: attempt.sequence,
@@ -351,11 +373,22 @@ export class DefaultRollupPolicy implements RollupPolicy {
         (v) => v.target.scope === 'attempt_joint' && v.target.deliveryWatermarkRunSeq === maxWm
       );
       const effective = this.resolveEffectiveVerdict(topWmVerdicts, false, config);
-      return { attemptId: attempt.attemptId, sequence: attempt.sequence, effective, slotResults };
+      const manualSlots = node.slots.filter(({ slotId }) => {
+        const result = slotResults[slotId]!;
+        return isTeacherOverride(result) &&
+          laneRank('manual', config.lanePrecedence) <= laneRank(effective.winningLane ?? '', config.lanePrecedence);
+      });
+      if (manualSlots.length === 0) return { attemptId: attempt.attemptId, sequence: attempt.sequence, effective, slotResults };
+      const reviewed = new Set(manualSlots.map(slot => slot.slotId));
+      const results = node.slots.map(slot => ({ slot, res: reviewed.has(slot.slotId) ? slotResults[slot.slotId]! : effective }));
+      return this.aggregateSlots(node, attempt, slotResults, results);
     }
+    return this.aggregateSlots(node, attempt, slotResults, node.slots.map(slot => ({ slot, res: slotResults[slot.slotId]! })));
+  }
 
+  private aggregateSlots(node: NodeSpec, attempt: AttemptAnchor, slotResults: AttemptRollupResult['slotResults'],
+    slotList: readonly { slot: NodeSpec['slots'][number]; res: EffectiveVerdict }[]): AttemptRollupResult {
     // Slot-aggregated attempt effective verdict
-    const slotList = node.slots.map((s) => ({ slot: s, res: slotResults[s.slotId]! }));
     const anyPending = slotList.some((x) => x.res.status === 'pending');
     const resolvedSlots = slotList.filter((x) => x.res.status === 'resolved');
     if (resolvedSlots.length === 0) {
@@ -368,10 +401,10 @@ export class DefaultRollupPolicy implements RollupPolicy {
     }
 
     const tags = new Set<string>();
-    const allUnits: UnitEffectiveVerdict[] = [];
+    const allUnits = new Set<UnitEffectiveVerdict>();
     for (const { res } of resolvedSlots) {
       for (const t of res.diagnosticTags) tags.add(t);
-      for (const u of res.unitVerdicts) allUnits.push(u);
+      for (const u of res.unitVerdicts) allUnits.add(u);
     }
     const anySelf = resolvedSlots.some((x) => x.res.winningIsSelfAuthored === true);
     const winningLane = resolvedSlots[0]!.res.winningLane;
@@ -406,7 +439,7 @@ export class DefaultRollupPolicy implements RollupPolicy {
         diagnosticTags: [...tags].sort(),
         ...(winningLane !== undefined ? { winningLane } : {}),
         winningIsSelfAuthored: anySelf,
-        unitVerdicts: allUnits,
+        unitVerdicts: [...allUnits],
       },
       slotResults,
     };
@@ -416,7 +449,23 @@ export class DefaultRollupPolicy implements RollupPolicy {
     input: PolicyEvalInput,
     customBasis?: RollupPolicyConfig['summaryBasis']
   ): RunRollupDetail {
+    return this.evaluateWithActivation(input, customBasis).rollup;
+  }
+
+  evaluateWithActivation(
+    input: PolicyEvalInput,
+    customBasis?: RollupPolicyConfig['summaryBasis'],
+    releaseCheckpoint = false
+  ): { rollup: RunRollupDetail; activeNodes: ReadonlySet<NodeId>; completedNodes: ReadonlySet<NodeId>; runCompleted: boolean } {
     const { spec, snapshot } = input;
+    const deadline = computeEffectiveDeadline(input);
+    const timing = snapshot.run.frozenPolicies.timing;
+    const closedByDeadline = timing.mode === 'hard_deadline' && deadline !== undefined &&
+      Date.parse(snapshot.now) >= Date.parse(deadline) + (timing.gracePeriodSeconds ?? 0) * 1000;
+    const completedNodes = new Set<NodeId>();
+    const latestResolvedTags = new Map<NodeId, readonly string[]>();
+    let deferredBranch = false;
+    let completedRequired = 0;
     const baseRollupCfg = snapshot.run.frozenPolicies.rollup;
     const summaryBasis = customBasis ?? baseRollupCfg.summaryBasis;
     const objectiveLaneSet = new Set(baseRollupCfg.objectiveLanes);
@@ -457,12 +506,19 @@ export class DefaultRollupPolicy implements RollupPolicy {
         } else {
           const cond = node.activationCondition;
           const upResult = nodes[cond.nodeId];
-          if (cond.kind === 'on_upstream_outcome') {
+          const upstream = nodeMap.get(cond.nodeId)!;
+          const upstreamPolicy = mergePolicyBundle(snapshot.run.frozenPolicies, upstream.policyOverrides);
+          if (cond.kind !== 'on_scaffold_used' &&
+              !isFeedbackReleased(upstreamPolicy, releaseCheckpoint, snapshot.run.runtimeOverrides.reviewReleased)) {
+            isActive = false;
+            if (isFeedbackReleased(upstreamPolicy, true, snapshot.run.runtimeOverrides.reviewReleased)) deferredBranch = true;
+          } else if (cond.kind === 'on_upstream_outcome') {
             isActive = Boolean(
               upResult && upResult.effective.outcome && cond.outcomes.includes(upResult.effective.outcome)
             );
           } else if (cond.kind === 'on_diagnostic_tag') {
-            const upTags = new Set(upResult?.effective.diagnosticTags ?? []);
+            const selectedTags = upResult?.effective.diagnosticTags ?? [];
+            const upTags = new Set(cond.source === 'rollup_effective' ? selectedTags : latestResolvedTags.get(cond.nodeId) ?? selectedTags);
             const matchMode = cond.matchMode ?? 'any';
             isActive =
               matchMode === 'all'
@@ -482,7 +538,9 @@ export class DefaultRollupPolicy implements RollupPolicy {
       const attemptResults: AttemptRollupResult[] = [];
       for (const att of attempts) {
         const prior = attemptResults[attemptResults.length - 1];
-        attemptResults.push(this.evaluateAttempt(node, att, deliveries, prior, snapshot, nodePolicy.rollup));
+        const result = this.evaluateAttempt(node, att, deliveries, prior, snapshot, nodePolicy.rollup);
+        attemptResults.push(result);
+        if (result.effective.status === 'resolved') latestResolvedTags.set(nodeId, result.effective.diagnosticTags);
       }
 
       // Select winning attempt per attemptAggregation
@@ -528,6 +586,14 @@ export class DefaultRollupPolicy implements RollupPolicy {
         hadPostRevealOnly,
       };
 
+      const hasEvaluator = Boolean(node.nodeEvaluatorDriverId) || node.slots.some(s => Boolean(s.evaluatorDriverId));
+      const reachedLimit = nodePolicy.retry.maxAttempts !== 'unlimited' && attempts.length >= nodePolicy.retry.maxAttempts;
+      const revealedAndLocked = nodePolicy.retry.lockOn.includes('revealed') && !nodePolicy.retry.allowPostRevealPractice &&
+        (snapshot.stateObservationsByNode[nodeId] ?? []).some(o => o.observationType === 'reveal');
+      if (isActive && deliveries.length > 0 && (isBlindFeedbackPolicy(nodePolicy) || closedByDeadline ||
+          nodePolicy.retry.lockOn.includes('any_submit') || reachedLimit || revealedAndLocked || !hasEvaluator ||
+          effective.outcome === 'correct')) completedNodes.add(nodeId);
+
       // Count required / active conditional_required nodes (exclude optional_scaffold)
       const countsTowardRun =
         isActive &&
@@ -535,7 +601,7 @@ export class DefaultRollupPolicy implements RollupPolicy {
       if (!countsTowardRun) continue;
 
       totalRequiredNodes++;
-      const hasEvaluator = Boolean(node.nodeEvaluatorDriverId) || node.slots.some((s) => Boolean(s.evaluatorDriverId));
+      if (completedNodes.has(nodeId)) completedRequired++;
       const allExplicitBlank =
         deliveries.length > 0 &&
         deliveries.every((d) => d.entries.every((e) => e.payload.kind === 'explicit_blank'));
@@ -604,23 +670,27 @@ export class DefaultRollupPolicy implements RollupPolicy {
       nodes,
     };
 
+    // Evaluate release against requirements visible before revealing conditional follow-up work.
+    const runCompleted = releaseCheckpoint || closedByDeadline ||
+      (totalRequiredNodes > 0 && completedRequired === totalRequiredNodes);
+    if (deferredBranch && runCompleted && !releaseCheckpoint) return this.evaluateWithActivation(input, customBasis, true);
+
     // Optional CustomPolicyPlugin.evaluateRollup (blind-sanitized; can ONLY attach customMetrics)
     const pluginRef = snapshot.run.frozenPolicies.customPlugin;
     if (pluginRef) {
       const plugin = this.plugins.get(`${pluginRef.pluginId}@${pluginRef.version}`);
       if (plugin?.evaluateRollup) {
-        const runDone = totalRequiredNodes > 0 && unansweredNodes === 0;
         const sanitizedInput: PolicyEvalInput = {
           ...input,
-          snapshot: sanitizeSnapshotForPlugin(snapshot, snapshot.run.frozenPolicies, runDone),
+          snapshot: sanitizeSnapshotForPlugin(snapshot, snapshot.run.frozenPolicies, runCompleted),
         };
         const patch = plugin.evaluateRollup(sanitizedInput, baseResult);
         if (patch.customMetrics !== undefined) {
-          return { ...baseResult, customMetrics: patch.customMetrics };
+          return { rollup: { ...baseResult, customMetrics: patch.customMetrics }, activeNodes, completedNodes, runCompleted };
         }
       }
     }
 
-    return baseResult;
+    return { rollup: baseResult, activeNodes, completedNodes, runCompleted };
   }
 }

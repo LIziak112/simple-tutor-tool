@@ -1,17 +1,21 @@
-import { eraseSubmittedEvidence, importedInkOwnership } from './host-submitted-evidence.js';
+import { eraseSubmittedEvidence, importedInkOwnership, inkArtifactRefSchema } from './host-submitted-evidence.js';
 import { eraseQuestionLearning } from './host-question-learning.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { z } from 'zod';
+import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import type {
   ArtifactRef,
   DeliveryFact,
   DeliveryPayload,
   RunId,
 } from '@learning-kernel/core';
-import type { ErasureLedgerRecord } from '@ownclass/authority-store';
+import type { ErasureLedgerRecord, SqliteAuthorityStore } from '@ownclass/authority-store';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   eraseHostMemosForSubject,
+  hostMemoOwnerKeyHash,
+  tombstoneDeletedHostMemo,
   type HostMemoDurabilityStore,
 } from './host-memo-store.js';
 import { pruneHostMemoMedia } from './memo-media-service.js';
@@ -22,6 +26,8 @@ const MAX_REUSE_DEPTH = 32;
 type RunOwner = {
   readonly namespaceId: string;
   readonly learnerOpaqueId: string;
+  readonly principalId: string;
+  readonly originErasureSeq: number;
 };
 
 type ArtifactOwner = {
@@ -32,6 +38,7 @@ type ArtifactOwner = {
 type OwnershipIndex = {
   readonly runs: Map<RunId, RunOwner>;
   readonly principals: Map<string, string>;
+  readonly currentOpaqueByPrincipal: Map<string, string>;
   readonly artifacts: Map<string, ArtifactOwner>;
   readonly erasedRunIds: Set<RunId>;
   readonly removedArtifacts: Set<string>;
@@ -113,6 +120,7 @@ export class HostBlobErasure {
     private readonly handle: RestartableOwnClassKernel,
     blobDir: string,
     private readonly memoDurability: HostMemoDurabilityStore,
+    private readonly authorityStore?: () => SqliteAuthorityStore,
   ) {
     fs.mkdirSync(path.resolve(blobDir), { recursive: true });
     this.root = fs.realpathSync(path.resolve(blobDir));
@@ -145,15 +153,22 @@ export class HostBlobErasure {
       runs.set(run.anchor.runId, {
         namespaceId: run.anchor.namespaceId,
         learnerOpaqueId: run.anchor.learnerOpaqueId,
+        principalId: run.anchor.learnerId,
+        originErasureSeq: this.authorityStore?.().getRunOriginErasureSeq(run.anchor.runId) ?? 0,
       });
     }
 
     const principals = new Map<string, string>();
+    const currentOpaqueByPrincipal = new Map<string, string>();
+    for (const owner of runs.values()) {
+      principals.set(principalKey(owner.namespaceId, owner.learnerOpaqueId), owner.principalId);
+    }
     for (const binding of snapshot.principalBindings) {
       principals.set(
         principalKey(binding.namespaceId, binding.actorOpaqueId),
         binding.principalId,
       );
+      currentOpaqueByPrincipal.set(principalKey(binding.namespaceId, binding.principalId), binding.actorOpaqueId);
     }
 
     const deliveries = new Map<string, DeliveryFact>();
@@ -183,9 +198,24 @@ export class HostBlobErasure {
       if (existing) existing.runIds.add(delivery.runId);
       else artifacts.set(k, { ref: row.ref, runIds: new Set([delivery.runId]) });
     }
+    const db = this.handle.app.kernel.store.db;
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_frozen_draft_ink'").get()) {
+      const draftBinding = z.object({ namespace_id: z.string(), ref_json: z.string(),
+        run_id: z.custom<RunId>(id => typeof id === 'string' && KERNEL_ID_PATTERN.test(id)) });
+      for (const raw of db.prepare('SELECT namespace_id,run_id,ref_json FROM host_frozen_draft_ink').iterate()) {
+        const row = draftBinding.parse(raw);
+        if (runs.get(row.run_id)?.namespaceId !== row.namespace_id) continue;
+        const ref = inkArtifactRefSchema.parse(JSON.parse(row.ref_json));
+        const key = artifactKey(ref);
+        const existing = artifacts.get(key);
+        if (existing) existing.runIds.add(row.run_id);
+        else artifacts.set(key, { ref, runIds: new Set([row.run_id]) });
+      }
+    }
     return {
       runs,
       principals,
+      currentOpaqueByPrincipal,
       artifacts,
       erasedRunIds: new Set(),
       removedArtifacts: new Set(),
@@ -198,49 +228,103 @@ export class HostBlobErasure {
     importLiveMemoState: boolean,
   ): HostBlobErasureReport {
     const targeted = new Set<RunId>();
-    if (record.scope.scope === 'run') {
-      const owner = index.runs.get(record.scope.runId);
-      if (owner?.namespaceId === record.namespaceId) targeted.add(record.scope.runId);
+    const { namespaceId, scope } = record;
+    if (scope.scope === 'run') {
+      const owner = index.runs.get(scope.runId);
+      if (!owner || owner.namespaceId === namespaceId) targeted.add(scope.runId);
     } else {
       for (const [runId, owner] of index.runs) {
         if (
-          owner.namespaceId === record.namespaceId &&
-          owner.learnerOpaqueId === record.scope.learnerOpaqueId
+          owner.namespaceId === namespaceId &&
+          owner.learnerOpaqueId === scope.learnerOpaqueId &&
+          owner.originErasureSeq <= scope.erasedThroughSeq
         ) {
           targeted.add(runId);
         }
       }
-    }
-    const db = this.handle.app.kernel.store.db;
-    const draftTableExists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_learning_answer_drafts'").get();
-    const removeDrafts = draftTableExists
-      ? db.prepare('DELETE FROM host_learning_answer_drafts WHERE namespace_id=? AND run_id=?')
-      : undefined;
-    for (const runId of targeted) {
-      index.erasedRunIds.add(runId);
-      removeDrafts?.run(record.namespaceId, runId);
-      eraseQuestionLearning(db, record.namespaceId, runId);
-      eraseSubmittedEvidence(db, record.namespaceId, runId);
-    }
-
-    let removedMemoCount = 0;
-    let removedMemoShareCount = 0;
-    if (record.scope.scope === 'subject') {
-      const principalId = index.principals.get(
-        principalKey(record.namespaceId, record.scope.learnerOpaqueId),
-      );
-      if (principalId !== undefined) {
-        const db = this.handle.app.kernel.store.db;
-        const removed = eraseHostMemosForSubject(db, this.memoDurability, {
-          namespaceId: record.namespaceId,
-          principalId,
-          erasedThroughSeq: record.scope.erasedThroughSeq,
-          importLiveState: importLiveMemoState,
-        });
-        removedMemoCount = removed.removedMemoCount;
-        removedMemoShareCount = removed.removedMemoShareCount;
+      for (const origin of this.authorityStore?.().listRunOrigins(namespaceId, scope.learnerOpaqueId) ?? []) {
+        if (origin.originErasureSeq <= scope.erasedThroughSeq) targeted.add(origin.runId);
       }
     }
+    const db = this.handle.app.kernel.store.db;
+    let removedMemoCount = 0;
+    let removedMemoShareCount = 0;
+    const tables = new Set(z.array(z.string()).parse(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").pluck().all()));
+    db.transaction(() => {
+      const targetedRuns = JSON.stringify([...targeted]);
+      const runSelector = 'IN (SELECT value FROM json_each(?))';
+      if (scope.scope === 'subject' && tables.has('host_learning_attempts')) {
+        const key = principalKey(namespaceId, scope.learnerOpaqueId);
+        if (!index.principals.has(key)) {
+          const owners = z.array(z.string()).parse(db.prepare(`SELECT DISTINCT attempt.student_id
+            FROM host_learning_attempts AS attempt JOIN host_students AS student
+              ON student.student_id = attempt.student_id AND student.namespace_id = attempt.namespace_id
+            WHERE attempt.namespace_id = ? AND attempt.run_id ${runSelector}`).pluck().all(namespaceId, targetedRuns));
+          if (owners.length === 1 && owners[0]) index.principals.set(key, owners[0]);
+        }
+      }
+      for (const table of ['host_frozen_draft_ink', 'host_learning_answer_drafts', 'host_course_attempt_sources', 'host_wrong_practice_operations', 'host_learning_attempts']) {
+        if (tables.has(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id = ? AND run_id ${runSelector}`).run(namespaceId, targetedRuns);
+      }
+      if (tables.has('host_lesson_redo_operations')) {
+        db.prepare(`DELETE FROM host_lesson_redo_operations WHERE namespace_id = ?
+          AND (previous_run_id ${runSelector} OR next_run_id ${runSelector})`).run(namespaceId, targetedRuns, targetedRuns);
+      }
+      for (const runId of targeted) {
+        eraseQuestionLearning(db, namespaceId, runId);
+        eraseSubmittedEvidence(db, namespaceId, runId);
+      }
+      const memoIds = z.array(z.string()).parse(db.prepare(`SELECT memo_id FROM host_memos WHERE namespace_id = ? AND run_id ${runSelector}`)
+        .pluck().all(namespaceId, targetedRuns));
+      for (const id of memoIds) {
+        this.memoDurability.tombstoneDeletedMemo(id);
+        tombstoneDeletedHostMemo(db, id);
+      }
+      removedMemoShareCount += db.prepare(`DELETE FROM host_memo_shares WHERE namespace_id = ?
+        AND memo_id IN (SELECT value FROM json_each(?))`).run(namespaceId, JSON.stringify(memoIds)).changes;
+      removedMemoCount += db.prepare(`DELETE FROM host_memos WHERE namespace_id = ? AND run_id ${runSelector}`).run(namespaceId, targetedRuns).changes;
+
+      if (scope.scope === 'subject') {
+        const authority = this.authorityStore?.();
+        const key = principalKey(namespaceId, scope.learnerOpaqueId);
+        let principalId = index.principals.get(key);
+        if (principalId === undefined) {
+          const ownerHash = authority?.getErasedSubjectOwner(namespaceId, scope.learnerOpaqueId);
+          if (ownerHash !== undefined) {
+            const students = z.array(z.string()).parse(db.prepare('SELECT student_id FROM host_students WHERE namespace_id = ?')
+              .pluck().all(namespaceId));
+            principalId = students.find(studentId => hostMemoOwnerKeyHash(namespaceId, studentId) === ownerHash);
+            if (principalId !== undefined) index.principals.set(key, principalId);
+          }
+        }
+        if (principalId === undefined) return;
+        // Older backups may contain the account and its sessions but predate the first opaque ID allocation.
+        authority?.rememberErasedSubjectOwner(namespaceId, scope.learnerOpaqueId, hostMemoOwnerKeyHash(namespaceId, principalId));
+        const removed = eraseHostMemosForSubject(db, this.memoDurability, {
+          namespaceId,
+          principalId,
+          erasedThroughSeq: scope.erasedThroughSeq,
+          importLiveState: importLiveMemoState,
+        });
+        removedMemoCount += removed.removedMemoCount;
+        removedMemoShareCount += removed.removedMemoShareCount;
+        const retainedEnrollment = [...index.runs].some(([runId, owner]) => owner.namespaceId === namespaceId
+          && owner.principalId === principalId && !targeted.has(runId) && !index.erasedRunIds.has(runId));
+        const currentOpaqueId = index.currentOpaqueByPrincipal.get(principalKey(namespaceId, principalId));
+        if (retainedEnrollment || (currentOpaqueId && currentOpaqueId !== scope.learnerOpaqueId)) return;
+        const student = db.prepare('SELECT created_at FROM host_students WHERE namespace_id = ? AND student_id = ?').pluck().get(namespaceId, principalId);
+        if (typeof student === 'string' && Date.parse(student) > record.acceptedAtMs) return;
+        for (const table of [
+          'host_lecture_events', 'host_student_ai_connections', 'host_student_ai_tasks',
+          'host_student_passwords', 'host_course_members', 'host_assignment_students', 'host_students',
+        ]) {
+          if (tables.has(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id = ? AND student_id = ?`).run(namespaceId, principalId);
+        }
+        db.prepare('DELETE FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ?').run(namespaceId, principalId);
+        db.prepare("DELETE FROM host_sessions WHERE namespace_id = ? AND subject_type = 'student' AND subject_id = ?").run(namespaceId, principalId);
+      }
+    }).immediate();
+    for (const runId of targeted) index.erasedRunIds.add(runId);
 
     let removedArtifactCount = 0;
     let removedFileCount = pruneHostMemoMedia(this.handle.app.kernel.store.db, this.root);

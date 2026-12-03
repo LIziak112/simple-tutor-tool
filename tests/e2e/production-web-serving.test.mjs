@@ -59,6 +59,7 @@ test('production startup rejects a missing encryption key before opening any dat
 });
 
 test('production entrypoint serves the build and releases the DB lock on graceful shutdown', { timeout: 20000 }, async () => {
+  assert.ok(fs.existsSync(new URL('../../apps/web/dist/index.html', import.meta.url)), 'Build the production fixture with npm run build --workspace web');
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ownclass-production-start-'));
   // IPC emits the same signal event on Windows, whose kill(SIGTERM) otherwise force-kills.
   const child=spawn(process.execPath,['--input-type=module','-e',"process.on('message',()=>process.emit('SIGTERM'));await import('./apps/server/dist/start.js');"],{cwd:process.cwd(),env:{...process.env,NODE_ENV:'production',OWNCLASS_SECRET_KEY:'synthetic-production-key-32-characters-only',HOST:'127.0.0.1',PORT:'0',OWNCLASS_DATA_DIR:dir},stdio:['ignore','pipe','pipe','ipc']});

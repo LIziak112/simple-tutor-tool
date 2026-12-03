@@ -1,4 +1,4 @@
-import type { ActorOpaqueId, NamespaceId, PrincipalId, RunId } from '@learning-kernel/core';
+import type { NamespaceId, PrincipalId } from '@learning-kernel/core';
 import {
   type ActiveInkStrokeSnapshot,
   DEFAULT_INK_TOOLBAR,
@@ -8,14 +8,16 @@ import {
   type InkToolbarState,
   type PointerSample,
 } from '@ownclass/ink-kit';
-import type { BlockHostSurface, OfflineSaveResult } from '@ownclass/workspace-shell';
+import type { BlockHostSurface, OfflineSaveResult, StoredDraftRecord } from '@ownclass/workspace-shell';
 import { ScopeKeySchema, validateDraftWithApprovedCodec } from '@ownclass/workspace-shell/core';
+import { kernelInkStrokeSchema } from '@tutor/contract';
+import { z } from 'zod';
 import { type ReactNode, useCallback, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
-import type { BrowserIndexedDbOfflineStore } from './indexeddb-offline-adapter.js';
-import { drawInkStrokesOnCanvas } from './KernelInkPad.js';
+import { appliesOfflineTombstone, type BrowserIndexedDbOfflineStore } from './indexeddb-offline-adapter.js';
+import { drawInkStrokesOnCanvas } from '@/features/ink/engine/canvas-stroke';
 import './material-ink.css';
 
-type MaterialInkStore = Pick<BrowserIndexedDbOfflineStore, 'loadDraft' | 'saveDraft'>;
+type MaterialInkStore = Pick<BrowserIndexedDbOfflineStore, 'loadDraft' | 'saveDraft' | 'onTombstone'>;
 
 const LOGICAL_WIDTH = 1000;
 const LEGACY_LOGICAL_HEIGHT = 1000;
@@ -58,6 +60,7 @@ export interface MaterialInkSnapshot {
   readonly activeStroke: ActiveInkStrokeSnapshot | null;
   readonly toolbar: InkToolbarState;
   readonly hydrated: boolean;
+  readonly erased: boolean;
   readonly cssWidth: number | null;
   readonly localSaved: boolean;
   readonly localSavePending: boolean;
@@ -113,11 +116,13 @@ export class MaterialInkController {
   readonly frozenMaterialKey: string;
   private readonly namespaceId: NamespaceId;
   private readonly principalId: PrincipalId;
-  private readonly runId: RunId;
+  private readonly origin: StoredDraftRecord['meta'];
   private readonly offlineStore: MaterialInkStore;
   private readonly readOnly: boolean;
 
   private hydrated = false;
+  private erased = false;
+  private unwatchTombstone: (() => void) | undefined;
   private cssWidth: number | null = null;
   private savedStrokes: readonly InkKitStroke[] | null = null;
   private localSavePending = false;
@@ -134,20 +139,21 @@ export class MaterialInkController {
   constructor(deps: {
     readonly namespaceId: NamespaceId;
     readonly principalId: PrincipalId;
-    readonly runId: RunId;
+    readonly origin: StoredDraftRecord['meta'];
     readonly frozenMaterialKey: string;
     readonly offlineStore: MaterialInkStore;
     readonly readOnly?: boolean;
   }) {
     this.namespaceId = deps.namespaceId;
     this.principalId = deps.principalId;
-    this.runId = deps.runId;
+    this.origin = deps.origin;
     this.frozenMaterialKey = deps.frozenMaterialKey;
     this.offlineStore = deps.offlineStore;
     this.readOnly = deps.readOnly ?? false;
     this.engine = new InkCanvasEngine({
       toolbar: { ...DEFAULT_INK_TOOLBAR, color: '#C83E37', width: 2.5 },
       allowTouchDraw: false,
+      deferEraseUntilPointerUp: true,
     });
     this.snapshotCache = this.computeSnapshot();
   }
@@ -155,7 +161,7 @@ export class MaterialInkController {
   private localScopeKey(version: 1 | 2) {
     const safeKey = this.frozenMaterialKey.replace(/\|/g, '_');
     return ScopeKeySchema.parse(
-      `mat_local_ink:v${version}|${this.namespaceId}|${this.principalId}|${this.runId}|${safeKey}`
+      `mat_local_ink:v${version}|${this.namespaceId}|${this.principalId}|${this.origin.runId}|${safeKey}`
     );
   }
 
@@ -169,6 +175,7 @@ export class MaterialInkController {
       activeStroke: this.engine.getActiveStroke(),
       toolbar: this.engine.getToolbar(),
       hydrated: this.hydrated,
+      erased: this.erased,
       cssWidth: this.cssWidth,
       localSaved: this.savedStrokes === strokes,
       localSavePending: this.localSavePending,
@@ -199,12 +206,15 @@ export class MaterialInkController {
 
   async hydrate(): Promise<void> {
     this.disposed = false;
+    this.unwatchTombstone ??= this.offlineStore.onTombstone(signal => {
+      if (appliesOfflineTombstone(signal, this.origin)) this.clearErasedDraft();
+    });
     if (this.hydrated) return;
     const revision = ++this.loadRevision;
     try {
       const [current, prior] = await Promise.allSettled([
-        this.offlineStore.loadDraft(this.localScopeKey(2)),
-        this.offlineStore.loadDraft(this.localScopeKey(1)),
+        this.offlineStore.loadDraft(this.localScopeKey(2), this.origin, this.principalId),
+        this.offlineStore.loadDraft(this.localScopeKey(1), this.origin, this.principalId),
       ]);
       if (this.disposed || revision !== this.loadRevision) return;
       if (prior.status === 'fulfilled') {
@@ -231,7 +241,7 @@ export class MaterialInkController {
         draft['kind'] === 'shared_material_ink_local_v3' &&
         isLayoutWidth(draft['cssWidth'])
       ) {
-        const strokes = parseMaterialStrokes(draft['strokes']);
+        const strokes = z.array(kernelInkStrokeSchema).parse(draft['strokes']);
         this.engine.replaceStrokes(strokes);
         this.savedStrokes = this.engine.getStrokes();
         if (strokes.length > 0) this.cssWidth = draft['cssWidth'];
@@ -263,7 +273,7 @@ export class MaterialInkController {
   }
 
   commitStrokesMutation(): void {
-    if (this.disposed || this.readOnly || this.cssWidth === null) return;
+    if (this.disposed || this.erased || this.readOnly || this.cssWidth === null) return;
     const revision = ++this.saveRevision;
     const allStrokes = this.engine.getStrokes();
     const codecCheck = validateDraftWithApprovedCodec(
@@ -307,16 +317,13 @@ export class MaterialInkController {
   }
 
   private async persistLocal(draft: StoredLocalMaterialInkEnvelope, revision: number): Promise<void> {
+    if (this.erased) return;
     let result: OfflineSaveResult;
     try {
       result = await this.offlineStore.saveDraft({
         scopeKey: this.localScopeKey(2),
         draft,
-        meta: {
-          runId: this.runId,
-          learnerOpaqueId: this.principalId as unknown as ActorOpaqueId,
-          originErasureSeq: 0,
-        },
+        meta: this.origin,
       });
     } catch (error) {
       if (this.disposed || revision !== this.saveRevision) return;
@@ -333,14 +340,29 @@ export class MaterialInkController {
     if (result.status === 'saved') {
       this.savedStrokes = draft.strokes;
     } else {
-      this.savedStrokes = null;
-      this.localSaveError = '本机存储拒绝了这份草稿，当前材料圈画仅保留在内存中';
+      this.clearErasedDraft();
+      return;
     }
+    this.emit();
+  }
+
+  private clearErasedDraft(): void {
+    this.erased = true;
+    this.loadRevision += 1;
+    this.saveRevision += 1;
+    this.engine.replaceStrokes([]);
+    this.savedStrokes = null;
+    this.legacy = null;
+    this.showLegacy = false;
+    this.localSavePending = false;
+    this.localSaveError = '该作答的本机材料圈画已擦除';
     this.emit();
   }
 
   dispose(): void {
     this.disposed = true;
+    this.unwatchTombstone?.();
+    this.unwatchTombstone = undefined;
     this.listeners.clear();
   }
 }
@@ -576,7 +598,6 @@ export function KernelMaterialInkOverlay({
 }: KernelMaterialInkOverlayProps) {
   const snap = useMaterialInkSnapshot(controller);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const eraserDirtyRef = useRef(false);
 
   const repaint = useCallback(() => {
     const canvas = canvasRef.current;
@@ -585,6 +606,7 @@ export function KernelMaterialInkOverlay({
     const canvasLogicalHeight = logicalHeightFor(rect);
     if (canvasLogicalHeight <= 0) return;
     const height = Math.min(MAX_CANVAS_HEIGHT, Math.ceil(canvasLogicalHeight));
+    if (canvas.width !== LOGICAL_WIDTH) canvas.width = LOGICAL_WIDTH;
     if (canvas.height !== height) canvas.height = height;
     const snapshot = controller.getSnapshot();
     const legacy = snapshot.showLegacy ? snapshot.legacy : null;
@@ -603,7 +625,7 @@ export function KernelMaterialInkOverlay({
   }, [controller]);
 
   const layoutRev = surface?.currentLayoutRevision ?? 0;
-  const interactive = captureActive && !readOnly && snap.hydrated && !snap.showLegacy;
+  const interactive = captureActive && !readOnly && snap.hydrated && !snap.erased && !snap.showLegacy;
   const hasCanvas = interactive || snap.showLegacy || snap.visibleStrokeCount > 0 || snap.activeStroke !== null;
 
   useLayoutEffect(() => {
@@ -620,6 +642,7 @@ export function KernelMaterialInkOverlay({
     return () => {
       resize?.disconnect();
       theme.disconnect();
+      canvas.width = canvas.height = 0;
     };
   }, [hasCanvas, repaint]);
 
@@ -679,7 +702,6 @@ export function KernelMaterialInkOverlay({
         } catch {
           // Synthetic test events may omit setPointerCapture
         }
-        eraserDirtyRef.current = Boolean(down.erasedIds && down.erasedIds.length > 0);
         controller.notifyLivePointerFrame();
         repaint();
       }}
@@ -696,18 +718,12 @@ export function KernelMaterialInkOverlay({
             : [];
         const moved = controller.engine.onPointerMove(toSample(rect, e), predicted);
         if (!moved.accepted) return;
-        if (moved.erasedIds && moved.erasedIds.length > 0) {
-          eraserDirtyRef.current = true;
-        }
         controller.notifyLivePointerFrame();
         repaint();
       }}
       onPointerUp={(e) => {
         if (!interactive) return;
-        const finalized = controller.engine.onPointerUp(e.pointerId);
-        const erased = eraserDirtyRef.current;
-        eraserDirtyRef.current = false;
-        if (finalized || erased) {
+        if (controller.engine.finishPointerGesture(e.pointerId)) {
           controller.commitStrokesMutation();
         } else {
           controller.notifyLivePointerFrame();
@@ -715,12 +731,13 @@ export function KernelMaterialInkOverlay({
         repaint();
       }}
       onPointerCancel={(e) => {
-        if (!interactive) return;
-        const erased = eraserDirtyRef.current;
-        eraserDirtyRef.current = false;
         controller.engine.onPointerCancel(e.pointerId);
-        if (erased) controller.commitStrokesMutation();
-        else controller.notifyLivePointerFrame();
+        controller.notifyLivePointerFrame();
+        repaint();
+      }}
+      onLostPointerCapture={(e) => {
+        controller.engine.onPointerCancel(e.pointerId);
+        controller.notifyLivePointerFrame();
         repaint();
       }}
     />

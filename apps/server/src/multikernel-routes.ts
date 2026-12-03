@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { runIdToUuid } from './contract-dto-builders.js';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
@@ -14,6 +15,7 @@ import {
   type NamespaceId,
   type NodeId,
   type OutboxEnvelopeV2,
+  type RunAnchor,
   type RunId,
   type VersionedDigest,
 } from '@learning-kernel/core';
@@ -32,6 +34,7 @@ import {
 } from '@ownclass/annotation-store';
 import {
   AuthorityBackedToolExecutor,
+  computeDeterministicMemoryId,
   ExplorationTrailViewSchema,
   SqliteCognitiveStore,
   evaluateIttPromotionGate,
@@ -63,6 +66,7 @@ const nativeInkAnnotation = z.strictObject({
   logicalWidth: z.literal(1000).optional(),
   marks: textMarks.optional(),
   strokes: z.array(inkStroke.extend({
+    coordinateHeight: z.number().positive().optional(),
     placement: z.strictObject({
       key: z.string().regex(/^sha256:jcs-v1:[a-f0-9]{64}$/),
       x: z.number(), y: z.number(), width: z.number().positive(), height: z.number().positive(),
@@ -75,6 +79,15 @@ const declaredAnnotationFormat = z.object({
   format: z.string().min(1).refine(format => format.trim() === format),
   marks: z.array(z.unknown()),
 });
+
+const erasureRequest = z.discriminatedUnion('scope', [
+  z.object({ scope: z.literal('run'), runId: z.custom<RunId>(isValidKernelId) }),
+  z.object({
+    scope: z.literal('subject'),
+    learnerOpaqueId: z.custom<ActorOpaqueId>(isValidKernelId),
+    erasedThroughSeq: z.number().int().nonnegative().optional(),
+  }),
+]);
 
 function canReplaceOpaqueAnnotation(previous: VersionedAnnotationDraft, request: VersionedAnnotationDraft) {
   if (previous.payloadSchemaVersion !== request.payloadSchemaVersion) return false;
@@ -151,6 +164,7 @@ export interface MultiKernelHostDeps {
   readonly backupDir: string;
   readonly clock: { readonly nowIso: () => string };
   readonly authorizeLearningRead: (actor: ActorContext, runId: RunId) => Promise<boolean>;
+  readonly authorizeLearningWrite: (actor: ActorContext, runId: RunId) => Promise<void>;
   readonly isSystemAdmin: (actor: ActorContext) => boolean;
   readonly resolvePortalAndActor: (c: any) =>
     | { readonly ok: true; readonly actor: ActorContext }
@@ -171,6 +185,8 @@ export interface MultiKernelHostBundle {
   readonly recoveryCoordinator: ProductRecoveryCoordinator;
   readonly toolExecutor: AuthorityBackedToolExecutor;
   resolveActorOpaqueId(actor: ActorContext): ActorOpaqueId;
+  getWritableRunOrigin(actor: ActorContext, runId: RunId, authorizedAnchor?: RunAnchor): number | undefined;
+  replayAcceptedErasures(): void;
   backupCompanionStores(backupName: string): void;
   restoreWithAuthority(
     backupName: string,
@@ -186,18 +202,22 @@ function isValidKernelId(v: unknown): v is string {
   return typeof v === 'string' && v.length > 0 && v.length <= 128 && KERNEL_ID_PATTERN.test(v);
 }
 
-export function authorityStorePathForDatabase(databasePath: string): string {
-  const baseDir = path.dirname(path.resolve(databasePath));
-  const stem = path.basename(databasePath, path.extname(databasePath));
-  return path.join(baseDir, `${stem}.authority.db`);
+function isReservedChatTranscriptId(id: string): boolean {
+  return ['ai_task_', 'attempt_review_', 'learning-report:', 'v2-history:'].some(prefix => id.startsWith(prefix));
+}
+
+export function authorityStorePathForDatabase(databasePath: string, connection = databasePath): string {
+  const authorityPath = (name: string) => path.join(path.dirname(path.resolve(name)), path.parse(name).name + '.authority.db');
+  // On POSIX, existing URI-based instances may already have companions with a literal "file:" prefix.
+  const legacy = authorityPath(connection);
+  return databasePath !== connection && fs.existsSync(legacy) ? legacy : authorityPath(databasePath);
 }
 
 export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKernelHostBundle {
-  const baseDir = path.dirname(path.resolve(deps.databasePath));
-  const stem = path.basename(deps.databasePath, path.extname(deps.databasePath));
   const inMemory = deps.databasePath === ':memory:';
-  const annotationPath = inMemory ? ':memory:' : path.join(baseDir, `${stem}.annotation.db`);
-  const cognitivePath = inMemory ? ':memory:' : path.join(baseDir, `${stem}.cognitive.db`);
+  const base = deps.authorityPath.slice(0, -'.authority.db'.length);
+  const annotationPath = inMemory ? ':memory:' : base + '.annotation.db';
+  const cognitivePath = inMemory ? ':memory:' : base + '.cognitive.db';
 
   const nowMs = () => Date.parse(deps.clock.nowIso()) || 1_700_000_000_000;
   const authorityStore = new SqliteAuthorityStore(deps.authorityPath, nowMs);
@@ -205,6 +225,79 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
   const cognitiveStore = new SqliteCognitiveStore(cognitivePath);
   const recoveryCoordinator = new ProductRecoveryCoordinator(authorityStore);
   const toolExecutor = new AuthorityBackedToolExecutor(authorityStore);
+
+  function getWritableRunOrigin(actor: ActorContext, runId: RunId, authorizedAnchor?: RunAnchor): number | undefined {
+    const anchor = deps.handle.app.kernel.engine.getRunAnchor(runId);
+    if (!anchor || (authorizedAnchor && anchor !== authorizedAnchor)
+      || anchor.namespaceId !== actor.namespaceId || anchor.learnerId !== actor.principalId) return;
+    const originErasureSeq = authorityStore.getRunOriginErasureSeq(runId) ?? 0;
+    if (authorityStore.isRunErased({ namespaceId: anchor.namespaceId, runId, learnerOpaqueId: anchor.learnerOpaqueId, originErasureSeq })) return;
+    return originErasureSeq;
+  }
+
+  function isCurrentRun(namespaceId: NamespaceId, runId: RunId): boolean {
+    const anchor = deps.handle.app.kernel.engine.getRunAnchor(runId);
+    return anchor?.namespaceId === namespaceId && !authorityStore.isRunErased({
+      namespaceId, runId, learnerOpaqueId: anchor.learnerOpaqueId,
+      originErasureSeq: authorityStore.getRunOriginErasureSeq(runId) ?? 0,
+    });
+  }
+
+  function forceKernelErasure(record: ErasureLedgerRecord, runIds: readonly RunId[]): void {
+    const { kernel } = deps.handle.app;
+    const removed = kernel.engine.forceEraseForAuthority({
+      namespaceId: record.namespaceId,
+      scope: record.scope,
+      runOriginErasureSeq: runId => authorityStore.getRunOriginErasureSeq(runId),
+      knownSubjectRunIds: runIds,
+    });
+    kernel.subsystems.forceEraseRuns(removed);
+  }
+
+  function erasureRunIds(record: ErasureLedgerRecord): readonly RunId[] {
+    if (record.scope.scope === 'run') return [record.scope.runId];
+    const { erasedThroughSeq, learnerOpaqueId } = record.scope;
+    const origins = authorityStore.listRunOrigins(record.namespaceId, learnerOpaqueId);
+    const known = new Map(origins.map(origin => [origin.runId, origin.originErasureSeq]));
+    const legacy = deps.handle.app.kernel.store.db.prepare('SELECT run_id FROM runs WHERE namespace_id = ? AND learner_opaque_id = ?')
+      .pluck().all(record.namespaceId, learnerOpaqueId) as RunId[];
+    for (const runId of legacy) if (!known.has(runId)) known.set(runId, 0);
+    return [...known].filter(([, sequence]) => sequence <= erasedThroughSeq).map(([runId]) => runId);
+  }
+
+  function cognitiveErasureContext(record: ErasureLedgerRecord) {
+    const runIds = erasureRunIds(record);
+    const { kernel } = deps.handle.app;
+    const facts = z.array(z.object({ fact_id: z.string(), learner_opaque_id: z.custom<ActorOpaqueId>(isValidKernelId) }))
+      .parse(kernel.store.db.prepare(`SELECT facts.fact_id, runs.learner_opaque_id FROM facts JOIN runs USING (run_id)
+        WHERE runs.namespace_id = ? AND runs.run_id IN (SELECT value FROM json_each(?))`)
+        .all(record.namespaceId, JSON.stringify(runIds)));
+    return {
+      runIds,
+      attemptRefs: runIds.map(runIdToUuid),
+      legacyMemoryIds: facts.map(({ fact_id, learner_opaque_id }) => computeDeterministicMemoryId({
+        namespaceId: record.namespaceId, learnerOpaqueId: learner_opaque_id,
+        sourceKind: 'kernel_fact', sourceRefId: fact_id, extractorRuleId: 'rule.fact_summary.v1',
+      })),
+    };
+  }
+
+  function applyLiveErasure(record: ErasureLedgerRecord): void {
+    const { kernel } = deps.handle.app;
+    const context = cognitiveErasureContext(record);
+    deps.onBeforeAuthorityErasure?.(record);
+    annotationStore.applyErasure(record, context.runIds);
+    cognitiveStore.forceApplyErasure(record, context);
+    kernel.withSynchronousPersistence(() => forceKernelErasure(record, context.runIds));
+    deps.onAuthorityErasure?.();
+    const ack = { eraseOpId: record.eraseOpId, scope: record.scope, purgedAtMs: nowMs() };
+    for (const participantId of ['kernel.db', 'annotation.db', 'cognitive.db:authoritative']) {
+      authorityStore.recordPurgeAck({ ...ack, participantId });
+    }
+    if (deps.onBeforeAuthorityErasure) authorityStore.recordPurgeAck({ ...ack, participantId: 'host-attachments' });
+    kernel.store.db.prepare(`INSERT INTO kernel_meta_counters (counter_key, value) VALUES ('authorityErasureReplayV2', ?)
+      ON CONFLICT(counter_key) DO UPDATE SET value = MAX(value, excluded.value)`).run(record.erasureSeq);
+  }
 
   const startupInc = authorityStore.getCurrentIncarnation();
   if (startupInc > 1) {
@@ -218,6 +311,9 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
   // P0-3 FIX: Register kernel.db itself inside ProductRecoveryCoordinator so all 3 authoritative DBs
   // restore and roll back atomically together (eliminating split-brain on mid-restore failure).
   let pendingKernelBackupPath: string | null = null;
+  let currentRecoveryErasure: { record: ErasureLedgerRecord; context: ReturnType<typeof cognitiveErasureContext> } | undefined;
+  const recoveryErasureContext = (record: ErasureLedgerRecord) =>
+    currentRecoveryErasure?.record === record ? currentRecoveryErasure.context : cognitiveErasureContext(record);
   let preRestoreKernelPath: string | null = null;
   recoveryCoordinator.registerAuthoritativeStore({
     storeId: 'kernel.db',
@@ -249,25 +345,22 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       }
     },
     forceApplyErasure: (record) => {
-      const erased = deps.handle.app.kernel.engine.forceEraseForAuthority({
-        namespaceId: record.namespaceId,
-        scope:
-          record.scope.scope === 'run'
-            ? { scope: 'run', runId: record.scope.runId }
-            : { scope: 'subject', learnerOpaqueId: record.scope.learnerOpaqueId },
-      });
-      if (erased.length > 0) {
-        deps.handle.app.kernel.store.persist(deps.handle.app.kernel.engine, deps.handle.app.kernel.subsystems);
-      }
+      currentRecoveryErasure = { record, context: cognitiveErasureContext(record) };
+      const { context } = currentRecoveryErasure;
+      deps.handle.app.kernel.withSynchronousPersistence(() => forceKernelErasure(record, context.runIds));
       deps.onAuthorityErasure?.();
     },
   });
 
   recoveryCoordinator.registerAuthoritativeStore(
-    annotationStore.asRecoveryParticipant((backupId) => companionBackupPath(backupId, 'annotation.db'))
+    annotationStore.asRecoveryParticipant((backupId) => companionBackupPath(backupId, 'annotation.db'), record => recoveryErasureContext(record).runIds)
   );
   recoveryCoordinator.registerAuthoritativeStore(
-    cognitiveStore.asAuthoritativeRecoveryParticipant((backupId) => companionBackupPath(backupId, 'cognitive.db'))
+    cognitiveStore.asAuthoritativeRecoveryParticipant((backupId) => companionBackupPath(backupId, 'cognitive.db'), record => {
+      const context = recoveryErasureContext(record);
+      currentRecoveryErasure = undefined;
+      return context;
+    })
   );
   function parseSeqCursor(cursor: string): number {
     const m = /^seq:(\d+)$/.exec(cursor);
@@ -339,11 +432,9 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
 
   /** P0-3 & P1-3: Single authoritative A5 opaque ID via KernelEngine (persisted immediately on first allocation). */
   function resolveActorOpaqueId(actor: ActorContext): ActorOpaqueId {
-    const res = deps.handle.app.kernel.engine.ensurePrincipalOpaqueId(actor.namespaceId, actor.principalId);
-    if (res.created) {
-      deps.handle.app.kernel.store.persist(deps.handle.app.kernel.engine, deps.handle.app.kernel.subsystems);
-    }
-    return res.actorOpaqueId;
+    const { kernel } = deps.handle.app;
+    const existing = kernel.engine.getPrincipalOpaqueId(actor.namespaceId, actor.principalId);
+    return existing ?? kernel.withSynchronousPersistence(() => kernel.engine.ensurePrincipalOpaqueId(actor.namespaceId, actor.principalId).actorOpaqueId);
   }
 
   recoveryCoordinator.registerRebuildableProjection(
@@ -359,7 +450,7 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     runIdRaw: string,
     nodeIdRaw: string
   ): Promise<
-    | { readonly ok: true; readonly runId: RunId; readonly nodeId: NodeId; readonly learnerOpaqueId: ActorOpaqueId }
+    | { readonly ok: true; readonly runId: RunId; readonly nodeId: NodeId; readonly learnerOpaqueId: ActorOpaqueId; readonly writable: boolean }
     | { readonly ok: false; readonly status: ContentfulStatusCode; readonly message: string }
   > {
     if (!isValidKernelId(runIdRaw) || !isValidKernelId(nodeIdRaw)) {
@@ -373,14 +464,15 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       const status: ContentfulStatusCode = viewRes.error.code === 'UNAUTHORIZED' ? 403 : 404;
       return { ok: false, status, message: viewRes.error.message };
     }
-    if (!viewRes.value.nodes || !(nodeId in viewRes.value.nodes)) {
+    const node = viewRes.value.nodes?.[nodeId];
+    if (!node) {
       return { ok: false, status: 404, message: `Node "${nodeId}" not found in run "${runId}".` };
     }
     const anchor = deps.handle.app.kernel.engine.getRunAnchor(runId);
-    if (!anchor) {
+    if (!anchor || !isCurrentRun(actor.namespaceId, runId)) {
       return { ok: false, status: 404, message: `Run "${runId}" not found.` };
     }
-    return { ok: true, runId, nodeId, learnerOpaqueId: anchor.learnerOpaqueId };
+    return { ok: true, runId, nodeId, learnerOpaqueId: anchor.learnerOpaqueId, writable: node.allowedCommands.includes('submit_delivery') };
   }
 
   // 1. Independent Node Annotation Store Routes (P0-1 hardened: Guard + node membership + A5 opaqueId + server-derived originErasureSeq)
@@ -407,10 +499,6 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
   deps.app.post('/api/v3/annotations/:runId/:nodeId', async (c) => {
     const auth = deps.resolvePortalAndActor(c);
     if (!auth.ok) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: auth.message, retryable: false } }, auth.status);
-    const check = await authorizeRunNodeAndResolveOpaqueId(auth.actor, c.req.param('runId'), c.req.param('nodeId'));
-    if (!check.ok) {
-      return c.json({ ok: false, error: { code: check.status === 403 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED', message: check.message, retryable: false } }, check.status);
-    }
     const body = await deps.readJsonBounded(c.req.raw);
     if (!body.ok) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } }, body.status);
@@ -418,56 +506,67 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     const expectedRevision = Number(body.data['expectedRevision']);
     const mutationId = String(body.data['mutationId'] ?? '');
     const payloadSchemaVersion = Number(body.data['payloadSchemaVersion'] ?? 1);
-    if (!Number.isInteger(expectedRevision) || expectedRevision < 0 || !isValidKernelId(mutationId)) {
+    if (!Number.isInteger(expectedRevision) || expectedRevision < 0 || !isValidKernelId(mutationId)
+      || !Number.isSafeInteger(payloadSchemaVersion) || payloadSchemaVersion < 1 || body.data['draft'] === undefined) {
       return c.json(
-        { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid expectedRevision or mutationId.', retryable: false } },
+        { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid annotation draft or revision.', retryable: false } },
         400
       );
     }
-
-    // Server-derived originErasureSeq (NEVER trust client input to prevent erasure escape!)
-    const serverOriginErasureSeq = authorityStore.getLatestErasureSeq() + 1;
-    const scopeKey = `${auth.actor.namespaceId}|${check.learnerOpaqueId}|${check.runId}|${check.nodeId}`;
-    const { historical, issue } = checkedHistoricalAnnotation(annotationStore.getHistoricalAnnotation(scopeKey, 'scratch'), 'scratch');
-    if (issue) return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: issue, retryable: false } }, 409);
-    let draft: unknown = body.data['draft'];
-    if (historical) {
-      const anchor = deps.handle.app.kernel.engine.getRunAnchor(check.runId);
+    return deps.handle.app.kernel.engine._withWriteLock(c.req.param('runId'), async () => {
+      const check = await authorizeRunNodeAndResolveOpaqueId(auth.actor, c.req.param('runId'), c.req.param('nodeId'));
+      if (!check.ok) {
+        return c.json({ ok: false, error: { code: check.status === 403 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED', message: check.message, retryable: false } }, check.status);
+      }
+      await deps.authorizeLearningWrite(auth.actor, check.runId);
+      const serverOriginErasureSeq = getWritableRunOrigin(auth.actor, check.runId);
+      if (serverOriginErasureSeq === undefined) {
+        return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'This run cannot be edited by this actor.', retryable: false } }, 403);
+      }
       const db = deps.handle.app.kernel.store.db;
-      const inProgress = db.prepare('SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND student_id=? AND submitted_at IS NULL')
-        .get(auth.actor.namespaceId, check.runId, auth.actor.principalId);
-      if (historical.access !== 'editable' || auth.actor.principalId !== anchor?.learnerId || !inProgress) {
-        return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: 'Historical annotation is read only.', retryable: false } }, 409);
+      if (!check.writable || db.prepare('SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND submitted_at IS NOT NULL').get(auth.actor.namespaceId, check.runId)) {
+        return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: 'Annotation is read only.', retryable: false } }, 409);
       }
-      const parsed = annotationDocSchema.safeParse(draft);
-      if (!parsed.success || parsed.data.baseWidth !== historical.base.width || parsed.data.baseHeight !== historical.base.height) {
-        return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Draft must use the verified original base geometry.', retryable: false } }, 400);
+      const scopeKey = `${auth.actor.namespaceId}|${check.learnerOpaqueId}|${check.runId}|${check.nodeId}`;
+      const { historical, issue } = checkedHistoricalAnnotation(annotationStore.getHistoricalAnnotation(scopeKey, 'scratch'), 'scratch');
+      if (issue) return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: issue, retryable: false } }, 409);
+      let draft: unknown = body.data['draft'];
+      if (historical) {
+        const inProgress = db.prepare('SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND student_id=? AND submitted_at IS NULL')
+          .get(auth.actor.namespaceId, check.runId, auth.actor.principalId);
+        if (historical.access !== 'editable' || !inProgress) {
+          return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: 'Historical annotation is read only.', retryable: false } }, 409);
+        }
+        const parsed = annotationDocSchema.safeParse(draft);
+        if (!parsed.success || parsed.data.baseWidth !== historical.base.width || parsed.data.baseHeight !== historical.base.height) {
+          return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Draft must use the verified original base geometry.', retryable: false } }, 400);
+        }
+        draft = parsed.data;
       }
-      draft = parsed.data;
-    }
-    const res = annotationStore.saveAnnotation({
-      scopeKey,
-      namespaceId: auth.actor.namespaceId,
-      learnerOpaqueId: check.learnerOpaqueId,
-      runId: check.runId,
-      nodeId: check.nodeId,
-      originErasureSeq: serverOriginErasureSeq,
-      expectedRevision,
-      mutationId,
-      payloadSchemaVersion,
-      ...(historical
-        ? { initialRevision: historical.sourceRevision }
-        : { mergeDraft: (previous: VersionedAnnotationDraft) => mergeNativeAnnotation(previous, { payloadSchemaVersion, draft }) }),
-      draft,
-      nowMs: nowMs(),
+      const res = annotationStore.saveAnnotation({
+        scopeKey,
+        namespaceId: auth.actor.namespaceId,
+        learnerOpaqueId: check.learnerOpaqueId,
+        runId: check.runId,
+        nodeId: check.nodeId,
+        originErasureSeq: serverOriginErasureSeq,
+        expectedRevision,
+        mutationId,
+        payloadSchemaVersion,
+        ...(historical
+          ? { initialRevision: historical.sourceRevision }
+          : { mergeDraft: (previous: VersionedAnnotationDraft) => mergeNativeAnnotation(previous, { payloadSchemaVersion, draft }) }),
+        draft,
+        nowMs: nowMs(),
+      });
+      if (res.status === 'draft_format_conflict') {
+        return c.json({ ok: false, error: {
+          code: 'CONCURRENCY_CONFLICT', message: 'Existing annotation draft is incompatible with this edit.', retryable: false,
+        } }, 409);
+      }
+      const status: ContentfulStatusCode = res.status === 'saved' ? 200 : 409;
+      return c.json({ ok: res.status === 'saved', value: res }, status);
     });
-    if (res.status === 'draft_format_conflict') {
-      return c.json({ ok: false, error: {
-        code: 'CONCURRENCY_CONFLICT', message: 'Existing annotation draft is incompatible with this edit.', retryable: false,
-      } }, 409);
-    }
-    const status: ContentfulStatusCode = res.status === 'saved' ? 200 : 409;
-    return c.json({ ok: res.status === 'saved', value: res }, status);
   });
 
   // 2. Outbox v2 Endpoint (CCR-004, Guard-protected via pollOutboxSince)
@@ -544,63 +643,41 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     }
     const body = await deps.readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } }, body.status);
-    const rawScope = body.data['scope'] as ErasureScope;
+    const requestedScope = erasureRequest.safeParse(body.data['scope']);
     const eraseOpId = body.data['eraseOpId'];
-    if (!isValidKernelId(eraseOpId) || !rawScope || (rawScope.scope !== 'run' && rawScope.scope !== 'subject')) {
+    if (!isValidKernelId(eraseOpId) || !requestedScope.success) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid eraseOpId or scope.', retryable: false } }, 400);
     }
-    if (rawScope.scope === 'run' && !isValidKernelId(rawScope.runId)) {
-      return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid scope.runId.', retryable: false } }, 400);
-    }
-    if (rawScope.scope === 'subject' && !isValidKernelId(rawScope.learnerOpaqueId)) {
-      return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid scope.learnerOpaqueId.', retryable: false } }, 400);
-    }
-    // Server-controlled watermark (never allow client-supplied erasedThroughSeq > nextWatermark to poison future writes)
-    const nextWatermark = authorityStore.getLatestErasureSeq() + 1;
-    const scope: ErasureScope =
-      rawScope.scope === 'subject'
-        ? {
-            scope: 'subject',
-            learnerOpaqueId: rawScope.learnerOpaqueId,
-            erasedThroughSeq:
-              typeof rawScope.erasedThroughSeq === 'number' &&
-              Number.isInteger(rawScope.erasedThroughSeq) &&
-              rawScope.erasedThroughSeq >= 0 &&
-              rawScope.erasedThroughSeq <= nextWatermark
-                ? rawScope.erasedThroughSeq
-                : nextWatermark,
-          }
-        : rawScope;
-    const accepted = authorityStore.acceptErasure({
-      eraseOpId,
-      namespaceId: auth.actor.namespaceId,
-      scope,
-      baselineParticipants: ['kernel.db', 'annotation.db', 'cognitive.db:authoritative', ...(deps.onBeforeAuthorityErasure ? ['host-attachments'] : [])],
-      nowMs: nowMs(),
-    });
-    const latest = authorityStore.listAllErasures().find((e) => e.eraseOpId === eraseOpId);
-    if (latest) {
-      deps.onBeforeAuthorityErasure?.(latest);
-      const erasedRuns = deps.handle.app.kernel.engine.forceEraseForAuthority({
-        namespaceId: latest.namespaceId,
-        scope:
-          latest.scope.scope === 'run'
-            ? { scope: 'run', runId: latest.scope.runId }
-            : { scope: 'subject', learnerOpaqueId: latest.scope.learnerOpaqueId },
-      });
-      if (erasedRuns.length > 0) {
-        deps.handle.app.kernel.store.persist(deps.handle.app.kernel.engine, deps.handle.app.kernel.subsystems);
+    const rawScope = requestedScope.data;
+    return deps.handle.app.kernel.engine._withWriteLock('__authority_erasure__', () => {
+      const existing = authorityStore.listAllErasures().find(record => record.eraseOpId === eraseOpId);
+      if (existing && existing.namespaceId !== auth.actor.namespaceId) {
+        return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: 'Erasure operation already exists.', retryable: false } }, 409);
       }
-      annotationStore.applyErasure(latest);
-      cognitiveStore.forceApplyErasure(latest);
-      deps.onAuthorityErasure?.();
-      const ackTime = nowMs();
-      authorityStore.recordPurgeAck({ eraseOpId, participantId: 'kernel.db', scope: latest.scope, purgedAtMs: ackTime });
-      authorityStore.recordPurgeAck({ eraseOpId, participantId: 'annotation.db', scope: latest.scope, purgedAtMs: ackTime });
-      authorityStore.recordPurgeAck({ eraseOpId, participantId: 'cognitive.db:authoritative', scope: latest.scope, purgedAtMs: ackTime });
-      if (deps.onBeforeAuthorityErasure) authorityStore.recordPurgeAck({ eraseOpId, participantId: 'host-attachments', scope: latest.scope, purgedAtMs: ackTime });
-    }
-    return c.json({ ok: true, value: accepted });
+      // Server-controlled watermark (never allow client-supplied erasedThroughSeq > nextWatermark to poison future writes)
+      const nextWatermark = authorityStore.getLatestErasureSeq() + 1;
+      const scope: ErasureScope =
+        rawScope.scope === 'subject'
+          ? {
+              scope: 'subject',
+              learnerOpaqueId: rawScope.learnerOpaqueId,
+              erasedThroughSeq: Math.min(rawScope.erasedThroughSeq ?? nextWatermark, nextWatermark),
+            }
+          : rawScope;
+      const accepted = authorityStore.acceptErasure({
+        eraseOpId,
+        namespaceId: auth.actor.namespaceId,
+        scope,
+        baselineParticipants: ['kernel.db', 'annotation.db', 'cognitive.db:authoritative', ...(deps.onBeforeAuthorityErasure ? ['host-attachments'] : [])],
+        nowMs: nowMs(),
+      });
+      const latest = existing ?? authorityStore.listAllErasures().find(e => e.eraseOpId === eraseOpId);
+      if (!latest) throw new Error('Accepted erasure record is missing.');
+      applyLiveErasure(latest);
+      const tombstone = latest.scope.scope === 'run' ? { kind: 'run_erased', runId: latest.scope.runId }
+        : { kind: 'subject_erased', learnerOpaqueId: latest.scope.learnerOpaqueId, erasedThroughSeq: latest.scope.erasedThroughSeq };
+      return c.json({ ok: true, value: accepted, tombstone });
+    });
   });
 
   deps.app.get('/api/v3/authority/erasure/:eraseOpId', (c) => {
@@ -608,7 +685,9 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     if (!auth.ok || !deps.isSystemAdmin(auth.actor)) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Admin privileges required.', retryable: false } }, 403);
     }
-    return c.json({ ok: true, value: authorityStore.getErasureStatus(c.req.param('eraseOpId')) });
+    const eraseOpId = c.req.param('eraseOpId');
+    const owned = authorityStore.listAllErasures().some(record => record.eraseOpId === eraseOpId && record.namespaceId === auth.actor.namespaceId);
+    return c.json({ ok: true, value: owned ? authorityStore.getErasureStatus(eraseOpId) : null });
   });
 
   // 4. Cognitive Core Routes (P0-2 hardened: admin/teacher auth, namespace-scoped ITT, strict tool validation & 409 conflict mapping)
@@ -739,8 +818,12 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     if (kind === 'user_edit' && (!editedContent || editedContent.trim().length === 0 || editedContent.length > 4000)) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'editedContent must be 1..4000 characters for user_edit.', retryable: false } }, 400);
     }
+    if (!deps.resolvePortalAndActor(c).ok) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Session expired.', retryable: false } }, 401);
     const learnerOpaqueId = resolveActorOpaqueId(auth.actor);
-    const serverOriginErasureSeq = authorityStore.getLatestErasureSeq() + 1;
+    const serverOriginErasureSeq = cognitiveStore.getProjectedMemoryOrigin(auth.actor.namespaceId, learnerOpaqueId, memoryId);
+    if (serverOriginErasureSeq === undefined) {
+      return c.json({ ok: false, error: { code: 'NOT_FOUND', message: 'Memory not found.', retryable: false } }, 404);
+    }
     cognitiveStore.applyUserMemoryOverride({
       memoryId,
       namespaceId: auth.actor.namespaceId,
@@ -757,7 +840,8 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     const auth = deps.resolvePortalAndActor(c);
     if (!auth.ok) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: auth.message, retryable: false } }, auth.status);
     const learnerOpaqueId = resolveActorOpaqueId(auth.actor);
-    const transcriptIds = cognitiveStore.listChatTranscripts(auth.actor.namespaceId, learnerOpaqueId);
+    const transcriptIds = cognitiveStore.listChatTranscripts(auth.actor.namespaceId, learnerOpaqueId)
+      .filter(id => !isReservedChatTranscriptId(id));
     return c.json({ ok: true, value: { learnerOpaqueId, transcriptIds } });
   });
 
@@ -765,11 +849,11 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     const auth = deps.resolvePortalAndActor(c);
     if (!auth.ok) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: auth.message, retryable: false } }, auth.status);
     const transcriptId = c.req.param('transcriptId');
+    if (isReservedChatTranscriptId(transcriptId)) {
+      return c.json({ ok: false, error: { code: 'NOT_FOUND', message: 'Chat transcript not found.', retryable: false } }, 404);
+    }
     if (!isValidKernelId(transcriptId)) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid transcriptId.', retryable: false } }, 400);
-    }
-    if (transcriptId.startsWith('ai_task_')) {
-      return c.json({ ok: false, error: { code: 'NOT_FOUND', message: 'Chat transcript not found.', retryable: false } }, 404);
     }
     const learnerOpaqueId = resolveActorOpaqueId(auth.actor);
     const item = cognitiveStore.getChatTranscript(auth.actor.namespaceId, learnerOpaqueId, transcriptId);
@@ -783,11 +867,12 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     const auth = deps.resolvePortalAndActor(c);
     if (!auth.ok) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: auth.message, retryable: false } }, auth.status);
     const transcriptId = c.req.param('transcriptId');
-    if (!isValidKernelId(transcriptId) || transcriptId.startsWith('ai_task_') || transcriptId.startsWith('learning-report:')) {
+    if (!isValidKernelId(transcriptId) || isReservedChatTranscriptId(transcriptId)) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid or reserved transcriptId.', retryable: false } }, 400);
     }
     const body = await deps.readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } }, body.status);
+    if (!deps.resolvePortalAndActor(c).ok) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Session expired.', retryable: false } }, 401);
     const learnerOpaqueId = resolveActorOpaqueId(auth.actor);
     const serverOriginErasureSeq = authorityStore.getLatestErasureSeq() + 1;
     cognitiveStore.saveChatTranscript({
@@ -828,6 +913,10 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
         return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: `Unauthorized runId "${entry.runId}" in trail.`, retryable: false } }, 403);
       }
     }
+    if (parsed.data.entries.some(entry => !isCurrentRun(auth.actor.namespaceId, entry.runId))) {
+      return c.json({ ok: false, error: { code: 'STATE_NOT_ALLOWED', message: 'An exploration trail run was erased.', retryable: false } }, 409);
+    }
+    if (!deps.resolvePortalAndActor(c).ok) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Session expired.', retryable: false } }, 401);
     const learnerOpaqueId = resolveActorOpaqueId(auth.actor);
     const serverOriginErasureSeq = authorityStore.getLatestErasureSeq() + 1;
     const saved = cognitiveStore.saveExplorationTrail({
@@ -862,6 +951,9 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     const viewRes = await deps.handle.app.kernel.engine.getView(auth.actor, runIdRaw as RunId);
     if (!viewRes.ok) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: viewRes.error.message, retryable: false } }, 403);
+    }
+    if (!isCurrentRun(auth.actor.namespaceId, runIdRaw as RunId)) {
+      return c.json({ ok: false, error: { code: 'STATE_NOT_ALLOWED', message: 'This run was erased.', retryable: false } }, 409);
     }
     cognitiveStore.pinAssetForRun({
       namespaceId: auth.actor.namespaceId,
@@ -991,6 +1083,18 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     recoveryCoordinator,
     toolExecutor,
     resolveActorOpaqueId,
+    getWritableRunOrigin,
+    replayAcceptedErasures() {
+      const db = deps.handle.app.kernel.store.db;
+      const checkpoint = db.prepare("SELECT value FROM kernel_meta_counters WHERE counter_key = 'authorityErasureReplayV2'").pluck().get();
+      for (const record of authorityStore.listAllErasures()) {
+        const status = authorityStore.getErasureStatus(record.eraseOpId);
+        if (typeof checkpoint !== 'number' || record.erasureSeq > checkpoint
+          || status.missingParticipants.some(participant => ['kernel.db', 'annotation.db', 'cognitive.db:authoritative', 'host-attachments'].includes(participant))) {
+          applyLiveErasure(record);
+        }
+      }
+    },
     backupCompanionStores(backupName: string) {
       fs.mkdirSync(path.resolve(deps.backupDir), { recursive: true });
       annotationStore.backupToFile(companionBackupPath(backupName, 'annotation.db'));
@@ -1032,16 +1136,11 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       deps.onKernelStoreReopened?.();
       const erasures = authorityStore.listAllErasures();
       for (const e of erasures) {
+        const context = cognitiveErasureContext(e);
         deps.onBeforeAuthorityErasure?.(e);
-        deps.handle.app.kernel.engine.forceEraseForAuthority({
-          namespaceId: e.namespaceId,
-          scope:
-            e.scope.scope === 'run'
-              ? { scope: 'run', runId: e.scope.runId }
-              : { scope: 'subject', learnerOpaqueId: e.scope.learnerOpaqueId },
-        });
-        annotationStore.applyErasure(e);
-        cognitiveStore.forceApplyErasure(e);
+        forceKernelErasure(e, context.runIds);
+        annotationStore.applyErasure(e, context.runIds);
+        cognitiveStore.forceApplyErasure(e, context);
       }
       deps.handle.app.kernel.store.persist(deps.handle.app.kernel.engine, deps.handle.app.kernel.subsystems);
       cognitiveStore.clearRebuildableProjections();

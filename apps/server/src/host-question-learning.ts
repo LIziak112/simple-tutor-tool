@@ -4,12 +4,20 @@ import { studentCorrectionNoteSchema, studentFlagSchema, type StudentFlag } from
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const legacyFocus = count.nullable().transform(activeSec => ({ metric: 'legacy_focus' as const, version: null, activeSec }));
+const legacyMetadata = z.object({
+  fields: z.record(z.string(), z.union([z.string(), z.number(), z.null()])),
+  reflections: z.array(z.object({
+    noteId: z.string(), phase: z.enum(['scratch', 'correction', 'supplement']), revision: count,
+    sealedAt: z.string().nullable(), stuckAt: z.string().nullable(), errorCause: z.string().nullable(),
+  })),
+});
 const questionRow = z.object({
   source: z.enum(['v2_response', 'answer_draft']),
   active_sec: count.nullable(),
   answered_once: z.union([z.literal(0), z.literal(1)]),
   change_count: count.nullable(),
   student_flag: studentFlagSchema.nullable(),
+  metadata_json: z.string().nullable().optional(),
 });
 
 interface QuestionScope {
@@ -36,6 +44,10 @@ export function ensureQuestionLearningSchema(db: Database.Database) {
       text TEXT NOT NULL, revision INTEGER NOT NULL, updated_at TEXT NOT NULL,
       PRIMARY KEY(namespace_id, run_id, node_id)
     );
+    CREATE TABLE IF NOT EXISTS host_legacy_response_metadata (
+      namespace_id TEXT NOT NULL, run_id TEXT NOT NULL, node_id TEXT NOT NULL, metadata_json TEXT NOT NULL,
+      PRIMARY KEY(namespace_id, run_id, node_id)
+    );
   `);
 }
 
@@ -45,26 +57,56 @@ export function restoreLegacyRunFocus(db: Database.Database, namespaceId: string
 }
 
 export function restoreLegacyQuestionLearning(
-  db: Database.Database, scope: QuestionScope, facts: { activeSec: unknown; changeCount: unknown; studentFlag: unknown },
+  db: Database.Database, scope: QuestionScope, facts: { activeSec: unknown; changeCount: unknown; studentFlag: unknown; legacyMetadata?: unknown },
 ) {
   db.prepare(`INSERT OR IGNORE INTO host_question_learning
     (namespace_id, run_id, node_id, source, active_sec, change_count, student_flag) VALUES (?,?,?,'v2_response',?,?,?)`)
     .run(...key(scope), count.safeParse(facts.activeSec).data ?? null, count.safeParse(facts.changeCount).data ?? null,
       studentFlagSchema.safeParse(facts.studentFlag).data ?? null);
+  if (facts.legacyMetadata !== undefined) {
+    const metadata = legacyMetadata.parse(facts.legacyMetadata);
+    db.prepare('INSERT OR IGNORE INTO host_legacy_response_metadata VALUES (?,?,?,?)').run(...key(scope), JSON.stringify(metadata));
+  }
 }
 
 function questionFacts(db: Database.Database, scope: QuestionScope) {
-  return questionRow.optional().parse(db.prepare(`SELECT source, active_sec, change_count, student_flag, answered_once FROM host_question_learning
-    WHERE namespace_id=? AND run_id=? AND node_id=?`).get(...key(scope)));
+  return questionRow.optional().parse(db.prepare(`SELECT source, active_sec, change_count, student_flag, answered_once, m.metadata_json
+    FROM host_question_learning q LEFT JOIN host_legacy_response_metadata m USING (namespace_id, run_id, node_id)
+    WHERE q.namespace_id=? AND q.run_id=? AND q.node_id=?`).get(...key(scope)));
 }
 
 export function readQuestionLearning(db: Database.Database, scope: QuestionScope) {
-  const row = questionFacts(db, scope);
+  return projectQuestionLearning(questionFacts(db, scope));
+}
+
+function projectQuestionLearning(row: z.infer<typeof questionRow> | undefined) {
+  const metadata = row?.metadata_json == null ? undefined : legacyMetadata.parse(JSON.parse(row.metadata_json));
   return {
     time: row?.source === 'v2_response' ? legacyFocus.parse(row.active_sec) : undefined,
     changeCount: row?.change_count ?? null,
     studentFlag: row?.student_flag ?? null,
+    legacyHintsUsed: count.safeParse(metadata?.fields['hints_used']).data,
+    legacyMetadata: metadata,
   };
+}
+
+export function readLearningFactsForRuns(db: Database.Database, namespaceId: string, runIds: readonly string[]) {
+  const runs = JSON.stringify(runIds);
+  const focus = z.array(z.object({ run_id: z.string(), active_sec: count.nullable() })).parse(db.prepare(`
+    SELECT run_id,active_sec FROM host_legacy_run_focus WHERE namespace_id=? AND run_id IN (SELECT value FROM json_each(?))`)
+    .all(namespaceId, runs));
+  const questionFacts = questionRow.extend({ run_id: z.string(), node_id: z.string() }).array().parse(db.prepare(`
+    SELECT q.run_id,q.node_id,source,active_sec,change_count,student_flag,answered_once,m.metadata_json
+    FROM host_question_learning q LEFT JOIN host_legacy_response_metadata m USING (namespace_id, run_id, node_id)
+    WHERE q.namespace_id=? AND q.run_id IN (SELECT value FROM json_each(?))`).all(namespaceId, runs));
+  const byRun = new Map<string, Map<string, z.infer<typeof questionRow>>>();
+  for (const row of questionFacts) {
+    const nodes = byRun.get(row.run_id) ?? new Map();
+    nodes.set(row.node_id, row);
+    byRun.set(row.run_id, nodes);
+  }
+  const runFocus = new Map(focus.map(row => [row.run_id, legacyFocus.parse(row.active_sec)]));
+  return { runFocus, questionLearning: (runId: string, nodeId: string) => projectQuestionLearning(byRun.get(runId)?.get(nodeId)) };
 }
 
 export function readLegacyRunFocus(db: Database.Database, namespaceId: string, runId: string) {
@@ -100,7 +142,7 @@ export function setQuestionFlag(db: Database.Database, scope: QuestionScope, fla
 
 export function hasQuestionCorrection(db: Database.Database, scope: QuestionScope): boolean {
   return Boolean(db.prepare(
-    'SELECT 1 FROM host_question_corrections WHERE namespace_id=? AND run_id=? AND node_id=?',
+    "SELECT 1 FROM host_question_corrections WHERE namespace_id=? AND run_id=? AND node_id=? AND text <> ''",
   ).get(...key(scope)));
 }
 
@@ -113,7 +155,7 @@ export function readQuestionCorrection(db: Database.Database, scope: QuestionSco
 export function saveQuestionCorrection(db: Database.Database, scope: QuestionScope, text: string, expectedRevision: number, updatedAt: string) {
   return db.transaction(() => {
     const current = readQuestionCorrection(db, scope);
-    if (current?.text === text) return true;
+    if ((current?.text ?? '') === text) return true;
     if ((current?.revision ?? 0) !== expectedRevision) return false;
     db.prepare(`INSERT INTO host_question_corrections(namespace_id,run_id,node_id,text,revision,updated_at)
       VALUES (?,?,?,?,?,?) ON CONFLICT(namespace_id,run_id,node_id) DO UPDATE SET
@@ -125,7 +167,7 @@ export function saveQuestionCorrection(db: Database.Database, scope: QuestionSco
 
 export function eraseQuestionLearning(db: Database.Database, namespaceId: string, runId: string) {
   const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
-  for (const table of ['host_question_learning', 'host_legacy_run_focus', 'host_question_corrections']) {
+  for (const table of ['host_question_learning', 'host_legacy_run_focus', 'host_question_corrections', 'host_legacy_response_metadata']) {
     if (exists.get(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id=? AND run_id=?`).run(namespaceId, runId);
   }
 }

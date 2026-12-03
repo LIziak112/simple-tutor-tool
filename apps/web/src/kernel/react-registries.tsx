@@ -19,7 +19,8 @@ import { Highlighter, NotebookPen, PenLine, Sparkles } from 'lucide-react';
 import { Fragment, type ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
-import { KernelAnnotationPanel, optionInkAnchor, questionInkAnchor } from './KernelAnnotationPanel.js';
+import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
+import { optionInkAnchor, questionInkAnchor } from './question-ink-anchors.js';
 import { KernelInkPad, type KernelInkDoc } from './KernelInkPad.js';
 import { KernelScratchpadPanel } from './KernelScratchpadPanel.js';
 import { extractNestedBlockItems, toSafePublicProps } from './ownclass-registries.js';
@@ -33,7 +34,7 @@ export interface KernelToolExtra {
   readonly annotationDraftScope?: string | undefined;
   readonly scratchScope?: string | undefined;
   readonly scratchBusy?: boolean | undefined;
-  readonly onScratchSettling?: ((pending: Promise<void>) => void) | undefined;
+  readonly onScratchSettling?: ((flush: (() => Promise<boolean>) | undefined) => void) | undefined;
   readonly scalarValue?: unknown;
   readonly onScalarChange?: (val: unknown) => void;
   readonly onInkChange?: (doc: KernelInkDoc) => void;

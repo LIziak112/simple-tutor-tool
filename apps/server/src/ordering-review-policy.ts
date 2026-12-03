@@ -25,8 +25,13 @@ export function frozenOrderingReview(anchor: RunAnchor | undefined): boolean | u
   return result.data.orderingSelfReviewEnabled;
 }
 
+/** Shared binding between ordering questions and the host's frozen self-review policy. */
+export function isOrderingQuestion(question: QuestionPublic | null | undefined): question is QuestionPublic & { type: 'ordering' } {
+  return question?.type === 'ordering';
+}
+
 export function effectiveOrderingQuestion(question: QuestionPublic, anchor: RunAnchor | undefined): QuestionPublic {
-  if (question.type !== 'ordering' || anchor?.specId.startsWith('v2_frozen_')) return question;
+  if (!isOrderingQuestion(question) || anchor?.specId.startsWith('v2_frozen_')) return question;
   const enabled = frozenOrderingReview(anchor);
   if (enabled === undefined && question.gradingPolicy === undefined) return question;
   return {

@@ -12,6 +12,7 @@
     }
   },
   "dependencies": {
-    "@learning-kernel/core": "2.7.0"
+    "@learning-kernel/core": "2.7.0",
+    "@tutor/contract": "0.0.0"
   }
 }

@@ -1,3 +1,5 @@
+import { decryptSecret, encryptSecret } from './instance-secrets.js';
+export { decryptSecret, encryptSecret, getSecretMaterialForBackup } from './instance-secrets.js';
 /**
  * Stage C Item 4: Advanced Outer Business Routes on Hono v3 + SQLite
  *
@@ -110,46 +112,6 @@ export function ensureAdvancedSchema(db: Database.Database): void {
   ensureStageCSchema(db);
   db.exec(ADVANCED_SCHEMA_SQL);
   ensureHostAttachmentSchema(db);
-}
-
-const EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString('hex');
-
-export function getSecretMaterialForBackup(): string {
-  const envKey = process.env['OWNCLASS_SECRET_KEY'];
-  if (process.env['NODE_ENV'] === 'production' && (!envKey || envKey.length < 32)) {
-    throw new Error('OWNCLASS_SECRET_KEY must be set (>= 32 chars) in production.');
-  }
-  return envKey && envKey.length >= 16 ? envKey : EPHEMERAL_DEV_SECRET;
-}
-
-function deriveSecretKey(): Buffer {
-  const ikm = getSecretMaterialForBackup();
-  return Buffer.from(crypto.hkdfSync('sha256', ikm, 'ownclass-v3-ai-secret-salt', 'student-ai-api-key-v1', 32));
-}
-
-export function encryptSecret(plaintext: string): string {
-  const key = deriveSecretKey();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
-}
-
-export function decryptSecret(encoded: string): string | null {
-  const parts = encoded.split('.');
-  if (parts.length !== 3) return null;
-  try {
-    const key = deriveSecretKey();
-    const iv = Buffer.from(parts[0]!, 'base64url');
-    const tag = Buffer.from(parts[1]!, 'base64url');
-    const ciphertext = Buffer.from(parts[2]!, 'base64url');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-  } catch {
-    return null;
-  }
 }
 
 function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
@@ -337,6 +299,7 @@ const createAiTaskSchema = z.object({
 const adminSettingsPatchSchema = z.object({
   allowRegistration: z.boolean().optional(),
   personalInviteCode: z.string().max(64).optional().nullable(),
+  baseUpdatedAt: z.iso.datetime().optional(),
 });
 
 export interface MountAdvancedPortalDeps {
@@ -354,6 +317,7 @@ export interface MountAdvancedPortalDeps {
   readonly cognitiveStore?: SqliteCognitiveStore;
   readonly authorityStore?: SqliteAuthorityStore;
   readonly resolveActorOpaqueId?: (actor: ActorContext) => ActorOpaqueId;
+  readonly wakeAiWorker?: () => void;
 }
 
 export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
@@ -831,6 +795,7 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
          VALUES (?, ?, ?, ?, ?, 'queued', '', NULL, ?, ?)`
       ).run(id, auth.namespaceId, auth.principalId, parsed.data.connectionId ?? null, parsed.data.prompt, nowIso, nowIso);
     }
+    deps.wakeAiWorker?.();
     return c.json({ ok: true, data: { id, status: 'queued', prompt: parsed.data.prompt, createdAt: nowIso } }, 201);
   });
 
@@ -841,24 +806,13 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     if (cognitiveStore) {
       const learnerOpaqueId = studentActorOpaqueId(auth.namespaceId, auth.principalId);
       const item = cognitiveStore.getChatTranscript(auth.namespaceId, learnerOpaqueId, `ai_task_${taskId}`);
-      if (!item || !item.content || typeof item.content !== 'object') {
-        return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 任务不存在。' }, 404);
+      const d = z.object({ kind: z.literal('student_ai_task'), id: z.uuid(), prompt: z.string(),
+        status: z.enum(['queued', 'running', 'completed', 'failed']), resultText: z.string(), openedAt: z.string().nullable(), createdAt: z.string(),
+      }).safeParse(item?.content);
+      if (d.success) {
+        const { kind: _kind, ...data } = d.data;
+        return c.json({ ok: true, data });
       }
-      const d = item.content as Record<string, unknown>;
-      if (d['kind'] !== 'student_ai_task') {
-        return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 任务不存在。' }, 404);
-      }
-      return c.json({
-        ok: true,
-        data: {
-          id: String(d['id'] ?? taskId),
-          prompt: String(d['prompt'] ?? ''),
-          status: String(d['status'] ?? 'queued'),
-          resultText: String(d['resultText'] ?? ''),
-          openedAt: (d['openedAt'] as string | null) ?? null,
-          createdAt: String(d['createdAt'] ?? item.createdAt),
-        },
-      });
     }
     const db = getDb();
     ensureAdvancedSchema(db);
@@ -887,16 +841,14 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
         if (d['kind'] !== 'student_ai_task') {
           return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 任务不存在。' }, 404);
         }
-        cognitiveStore.saveChatTranscript({
+        cognitiveStore.updateChatTranscript({
           transcriptId: `ai_task_${taskId}`,
           namespaceId: auth.namespaceId,
           learnerOpaqueId,
-          originErasureSeq: (authorityStore?.getLatestErasureSeq() ?? 0) + 1,
           content: { ...d, openedAt: nowIso, updatedAt: nowIso },
-          createdAt: item.createdAt,
         });
+        return c.json({ ok: true, data: null });
       }
-      return c.json({ ok: true, data: null });
     }
     getDb()
       .prepare('UPDATE host_student_ai_tasks SET opened_at = ? WHERE id = ? AND namespace_id = ? AND student_id = ?')
@@ -992,23 +944,6 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
   });
 
   // ==================== 4. Multi-Teacher Admin Console (`/api/admin/*`) ====================
-  const readAdminSettingsTop = (db: Database.Database): { allowRegistration: boolean; personalInviteCode: string | null } => {
-    const row = db
-      .prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id = '__system__' AND scope_id = '__admin__' AND pref_key = 'settings'")
-      .get() as { value_json: string } | undefined;
-    let settings = { allowRegistration: true, personalInviteCode: null as string | null };
-    if (row) {
-      try {
-        const parsedObj = JSON.parse(row.value_json) as Record<string, unknown>;
-        if (typeof parsedObj['allowRegistration'] === 'boolean') settings.allowRegistration = parsedObj['allowRegistration'];
-        if (typeof parsedObj['personalInviteCode'] === 'string' || parsedObj['personalInviteCode'] === null) {
-          settings.personalInviteCode = parsedObj['personalInviteCode'] as string | null;
-        }
-      } catch { /* fallback */ }
-    }
-    return settings;
-  };
-
   const adminShared = new SharedContentService(getDb, clock, deps.sharedDir);
 
   app.get('/api/admin/overview', (c) => {
@@ -1020,7 +955,7 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     const disabledCount = (db.prepare('SELECT COUNT(1) AS cnt FROM host_disabled_accounts').get() as { cnt: number })?.cnt ?? 0;
     const studentCount = (db.prepare('SELECT COUNT(1) AS cnt FROM host_students').get() as { cnt: number })?.cnt ?? 0;
     const snap = handle.app.kernel.engine.exportPersistenceSnapshot();
-    const settings = readAdminSettingsTop(db);
+    const settings = readAdminSettings(db);
     return c.json({
       ok: true,
       data: {
@@ -1030,6 +965,7 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
         attemptCount: snap.runs.length,
         sharedFileCount: adminShared.list(auth.principalId, true).files.length,
         registrationOpen: settings.allowRegistration,
+        settingsUpdatedAt: settings.updatedAt,
       },
     });
   });
@@ -1205,6 +1141,10 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
       if (target.isAdmin && target.disabledAt === null && activeAdmins(db) <= 1) return lastAdmin(c);
       db.prepare('INSERT OR IGNORE INTO host_disabled_accounts (account_id, disabled_at) VALUES (?, ?)').run(id, clock.nowIso());
       sessionStore.revokeBySubject('teacher', id);
+      if (target.accountKind === 'personal') {
+        const owner = z.object({ namespace_id: z.string() }).parse(db.prepare('SELECT namespace_id FROM host_accounts WHERE account_id = ?').get(id));
+        sessionStore.revokePersonalStudents(owner.namespace_id);
+      }
       return c.json({ ok: true, data: readTeacher(db, id) });
     }).immediate();
   });
@@ -1220,21 +1160,16 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     }).immediate();
   });
 
-  const readAdminSettings = (db: Database.Database): { allowRegistration: boolean; personalInviteCode: string | null } => {
-    const row = db
-      .prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id = '__system__' AND scope_id = '__admin__' AND pref_key = 'settings'")
-      .get() as { value_json: string } | undefined;
-    let settings = { allowRegistration: true, personalInviteCode: null as string | null };
+  const readAdminSettings = (db: Database.Database) => {
+    const row = z.object({ value_json: z.string(), updated_at: z.iso.datetime() }).optional().parse(db.prepare(`
+      SELECT value_json, updated_at FROM host_kv_prefs WHERE namespace_id = '__system__' AND scope_id = '__admin__' AND pref_key = 'settings'`).get());
+    let settings: z.infer<typeof adminSettingsPatchSchema> = {};
     if (row) {
-      try {
-        const parsedObj = JSON.parse(row.value_json) as Record<string, unknown>;
-        if (typeof parsedObj['allowRegistration'] === 'boolean') settings.allowRegistration = parsedObj['allowRegistration'];
-        if (typeof parsedObj['personalInviteCode'] === 'string' || parsedObj['personalInviteCode'] === null) {
-          settings.personalInviteCode = parsedObj['personalInviteCode'] as string | null;
-        }
-      } catch { /* fallback default */ }
+      try { settings = adminSettingsPatchSchema.safeParse(JSON.parse(row.value_json)).data ?? {}; }
+      catch { /* Legacy corrupted settings use registration defaults. */ }
     }
-    return settings;
+    return { allowRegistration: settings.allowRegistration ?? true, personalInviteCode: settings.personalInviteCode ?? null,
+      updatedAt: row?.updated_at ?? '1970-01-01T00:00:00.000Z' };
   };
 
   app.get('/api/admin/settings', (c) => {
@@ -1254,17 +1189,22 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '设置参数无效。' }, 400);
     const db = getDb();
     ensureAdvancedSchema(db);
-    const current = readAdminSettings(db);
-    const next = {
-      allowRegistration: parsed.data.allowRegistration !== undefined ? parsed.data.allowRegistration : current.allowRegistration,
-      personalInviteCode: parsed.data.personalInviteCode !== undefined ? parsed.data.personalInviteCode : current.personalInviteCode,
-    };
-    db.prepare(
-      `INSERT INTO host_kv_prefs (namespace_id, scope_id, pref_key, value_json, updated_at)
-       VALUES ('__system__', '__admin__', 'settings', ?, ?)
-       ON CONFLICT(namespace_id, scope_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-    ).run(JSON.stringify(next), clock.nowIso());
-    return c.json({ ok: true, data: next });
+    return db.transaction(() => {
+      if (!requireAdmin(c)) return adminDenied(c);
+      const current = readAdminSettings(db);
+      const { baseUpdatedAt, ...changes } = parsed.data;
+      if (baseUpdatedAt !== undefined && baseUpdatedAt !== current.updatedAt) {
+        return c.json({ ok: false, error: 'ADMIN_SETTINGS_STALE', message: '系统设置已更新，请刷新后再保存。' }, 409);
+      }
+      const { updatedAt, ...settings } = current;
+      const next = { ...settings, ...changes };
+      const nextUpdatedAt = new Date(Math.max(Date.parse(clock.nowIso()), Date.parse(updatedAt) + 1)).toISOString();
+      db.prepare(`INSERT INTO host_kv_prefs (namespace_id, scope_id, pref_key, value_json, updated_at)
+        VALUES ('__system__', '__admin__', 'settings', ?, ?)
+        ON CONFLICT(namespace_id, scope_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`)
+        .run(JSON.stringify(next), nextUpdatedAt);
+      return c.json({ ok: true, data: { ...next, updatedAt: nextUpdatedAt } });
+    }).immediate();
   });
 }
 

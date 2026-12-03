@@ -1,6 +1,7 @@
 import { questionPublicSchema, studentAnswerFromScalar } from '@tutor/contract';
 import type { PublicItemDto, SlotInputRenderContext } from '@ownclass/web-sdk';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+import { questionInkAnchor } from './question-ink-anchors.js';
 
 const orderingSchema = questionPublicSchema.pick({ orderingItems: true, sortableCount: true });
 
@@ -40,11 +41,12 @@ export function OrderingSlotInput({ item, value, onChange, disabled }: SlotInput
 
   const byId = new Map(movable.map((candidate) => [candidate.id, candidate]));
   const draft = studentAnswerFromScalar('ordering', value);
-  const selected = draft?.kind === 'ordering'
+  const selected = draft
     ? [...new Set(draft.sequence.filter((id) => byId.has(id)))].slice(0, limit)
     : [];
   const movablePositions = positions.filter((position) => !fixed.has(position));
   const selectedByPosition = new Map(movablePositions.map((position, index) => [position, selected[index]]));
+  const anchor = (id: string) => item ? questionInkAnchor(item, 'option', id) : undefined;
 
   function save(next: readonly string[]) {
     if (!next.length) {
@@ -74,21 +76,24 @@ export function OrderingSlotInput({ item, value, onChange, disabled }: SlotInput
   return (
     <div className="space-y-4" data-slot-renderer="ownclass.input.ordering">
       <section aria-label="目标排序序列" className="space-y-2">
-        <p role="status" className="text-sm text-muted-foreground">已选 {selected.length}{knownCount !== undefined ? " / " + limit : ""} 项</p>
+        <p role="status" className="text-sm text-muted-foreground">
+          {limit === 0 && fixed.size > 0 ? `已填入 ${fixed.size} 个固定项`
+            : `已选 ${selected.length}${knownCount !== undefined ? ' / ' + limit : ''} 项`}
+        </p>
         <ol className="list-decimal space-y-2 pl-6">
           {positions.map((position) => {
             const fixedItem = fixed.get(position);
             if (fixedItem) {
-              return <li key={fixedItem.id} data-item-id={fixedItem.id}>
+              return <li key={fixedItem.id} data-item-id={fixedItem.id} data-question-ink-anchor={anchor(fixedItem.id)}>
                 <span className="text-sm font-semibold">固定项</span>
                 <RichMarkdown source={fixedItem.text} />
               </li>;
             }
             const id = selectedByPosition.get(position);
             const candidate = id === undefined ? undefined : byId.get(id);
-            if (!candidate) return <li key={position} className="text-sm text-muted-foreground">待选择</li>;
+            if (!candidate) return <li key={position} data-question-ink-anchor={item ? questionInkAnchor(item, 'slot', String(position)) : undefined} className="text-sm text-muted-foreground">待选择</li>;
             const index = selected.indexOf(candidate.id);
-            return <li key={candidate.id} data-item-id={candidate.id}>
+            return <li key={candidate.id} data-item-id={candidate.id} data-question-ink-anchor={anchor(candidate.id)}>
               <RichMarkdown source={candidate.text} />
               {!disabled ? <div className="flex flex-wrap gap-2">
                 <button type="button" className={buttonClass} disabled={index === 0}
@@ -105,7 +110,7 @@ export function OrderingSlotInput({ item, value, onChange, disabled }: SlotInput
       {!disabled ? <section aria-label="候选段落">
         <ul className="space-y-2">
           {movable.map((candidate, index) => (
-            <li key={candidate.id} className="flex items-start gap-2">
+            <li key={candidate.id} data-question-ink-anchor={selected.includes(candidate.id) ? undefined : anchor(candidate.id)} className="flex items-start gap-2">
               <button type="button" className={buttonClass} data-candidate-id={candidate.id}
                 aria-label={`选择候选项 ${index + 1}`}
                 disabled={selected.includes(candidate.id) || selected.length >= limit}

@@ -159,6 +159,7 @@ export const teacherPracticeFeedbackSettingsSchema = z
   .object({
     practiceFeedbackPolicy: teacherPracticeFeedbackPolicySchema.nullable(),
     studentSelfReviewEnabled: z.boolean(),
+    updatedAt: z.iso.datetime().optional(),
   })
   .strict();
 
@@ -169,6 +170,7 @@ export const teacherPracticeFeedbackSettingsUpdateRequestSchema = z
   .object({
     practiceFeedbackPolicy: teacherPracticeFeedbackPolicySchema.optional(),
     studentSelfReviewEnabled: z.boolean().optional(),
+    baseUpdatedAt: z.iso.datetime().optional(),
   })
   .strict()
   .refine(

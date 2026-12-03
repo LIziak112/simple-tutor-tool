@@ -6,6 +6,9 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
+import { serve } from '@hono/node-server';
+import { once } from 'node:events';
+import { runHotBackup, exportBackupAsZip } from '../../ops/hot-backup.mjs';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
 import { createLearningPackZip } from '../../apps/server/dist/learning-pack-zip.js';
 import { CourseLearningService } from '../../apps/server/dist/course-learning-service.js';
@@ -63,6 +66,7 @@ async function fixture(t, configure = () => {}) {
   return {
     dir, admin, teacher, get server() { return server; },
     restart() { server.close(); server = createOwnClassV3Server(options); },
+    async whileStopped(fn) { server.close(); try { return await fn(); } finally { server = createOwnClassV3Server(options); } },
     async call(url, headers = admin, body) {
       return server.app.request('http://localhost' + url, {
         headers: { ...headers, ...(body ? { 'content-type': 'application/json' } : {}) },
@@ -453,4 +457,52 @@ test('backup refuses symlink directories rather than packaging files outside the
   const res = await f.call('/api/teacher/backup/download');
   assert.equal(res.status, 400);
   assert.doesNotMatch(await res.text(), /synthetic-private/);
+});
+
+for (const online of [true, false]) {
+  test('teacher restore accepts a signed ' + (online ? 'online' : 'offline') + ' ops backup', async t => {
+    const f = await fixture(t);
+    if (online) fs.writeFileSync(path.join(f.dir, 'secret.key'), process.env.OWNCLASS_SECRET_KEY);
+    fs.mkdirSync(path.join(f.dir, 'shared'), { recursive: true });
+    const evidence = path.join(f.dir, 'shared', 'example.md');
+    fs.writeFileSync(evidence, 'saved content');
+    let http;
+    const config = { dataDir: f.dir, autoBackup: { enabled: false } };
+    let backup;
+    if (online) {
+      http = serve({ fetch: f.server.app.fetch, hostname: '127.0.0.1', port: 0 });
+      try {
+        await once(http, 'listening');
+        backup = await runHotBackup(f.dir, { ...config, port: http.address().port });
+      } finally { await new Promise(resolve => http.close(resolve)); }
+    } else {
+      backup = await f.whileStopped(() => runHotBackup(f.dir, config));
+    }
+    assert.equal(backup.sqliteSnapshotMethod, online ? 'maintenance' : 'exclusive');
+    fs.writeFileSync(evidence, 'changed after backup');
+    const restored = await f.restore(await exportBackupAsZip(f.dir, backup.backupId));
+    assert.equal(restored.status, 200, await restored.text());
+    assert.equal(fs.readFileSync(evidence, 'utf8'), 'saved content');
+  });
+}
+
+test('complete legacy ops inventory converts to a restorable ZIP with only its verified files', async t => {
+  const f = await fixture(t);
+  const original = unpack(Buffer.from(await (await f.call('/api/teacher/backup/download')).arrayBuffer()));
+  const backupId = 'backup-legacy';
+  const dir = path.join(f.dir, 'ops-data', 'backups', backupId);
+  fs.mkdirSync(path.join(dir, 'shared'), { recursive: true });
+  const files = [];
+  for (const [canonical, legacy] of [['kernel.db', 'ownclass.db'], ['authority.db', 'ownclass.authority.db'],
+    ['cognitive.db', 'ownclass.cognitive.db'], ['annotation.db', 'ownclass.annotation.db'], ['secret.key', 'secret.key']]) {
+    const bytes = original.get(canonical);
+    fs.writeFileSync(path.join(dir, legacy), bytes);
+    files.push({ path: legacy, size: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex') });
+  }
+  fs.writeFileSync(path.join(dir, 'shared', 'unlisted.md'), 'added after the snapshot');
+  fs.writeFileSync(path.join(dir, 'backup-manifest.json'), JSON.stringify({ format: 'ownclass-ops-hotbackup-v1', files }));
+  const converted = await exportBackupAsZip(f.dir, backupId);
+  assert.equal(unpack(converted).has('shared/unlisted.md'), false);
+  const restored = await f.restore(converted);
+  assert.equal(restored.status, 200, await restored.text());
 });

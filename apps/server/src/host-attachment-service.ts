@@ -20,6 +20,7 @@ const rowSchema = z.object({
   storage_rel_path: z.string().min(1), created_at: z.string().min(1), updated_at: z.string().nullable(),
   visibility: attachmentVisibilitySchema, format: attachmentFormatSchema.nullable(),
   sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable(), upload_id: z.uuid().nullable(), deleted_at: z.string().nullable(),
+  page_count: z.number().int().positive().nullable(),
 });
 type Row = z.infer<typeof rowSchema>;
 const legacySchema = z.strictObject({
@@ -29,7 +30,7 @@ const legacySchema = z.strictObject({
 });
 const schemaColumns = {
   updated_at: 'TEXT', visibility: "TEXT NOT NULL DEFAULT 'teacher_only'", format: 'TEXT',
-  sha256: 'TEXT', upload_id: 'TEXT', deleted_at: 'TEXT',
+  sha256: 'TEXT', upload_id: 'TEXT', deleted_at: 'TEXT', page_count: 'INTEGER',
 };
 
 export function ensureHostAttachmentSchema(db: Database.Database): void {
@@ -165,7 +166,7 @@ export class HostAttachmentService {
       courseTitle = raw ? z.object({ title: z.string() }).parse(raw).title : null;
     }
     return attachmentSchema.parse({ id: row.id, courseId: row.course_id, courseTitle,
-      fileName: fileName(row.filename), format: row.format, bytes: row.size_bytes, pageCount: null,
+      fileName: fileName(row.filename), format: row.format, bytes: row.size_bytes, pageCount: row.page_count,
       visibility: row.visibility, createdAt: row.created_at, updatedAt: row.updated_at ?? row.created_at });
   }
 

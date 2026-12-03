@@ -649,7 +649,7 @@ test('course lesson drafts enforce membership, archival, visibility, deletion, a
     ).run(fixture.namespaceId, fixture.courseId, 'course_meta');
 
     setPreference(lesson.db, fixture.namespaceId, fixture.studentId, 'student_meta', { archived: true });
-    assert.equal((await attempt(fixture.studentCookie)).status, 403, 'archived student must reject a draft');
+    assert.equal((await attempt(fixture.studentCookie)).status, 401, 'an archived student session cannot open a draft');
     lesson.db.prepare(
       'DELETE FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?',
     ).run(fixture.namespaceId, fixture.studentId, 'student_meta');
@@ -791,8 +791,6 @@ test('submitted course lesson history stays readable but rejects every later wri
     setPreference(lesson.db, fixture.namespaceId, fixture.courseId, 'course_meta', {
       archivedAt: '2026-11-27T09:10:00.000Z',
     });
-    setPreference(lesson.db, fixture.namespaceId, fixture.studentId, 'student_meta', { archived: true });
-
     const historicalView = await fixture.app.request(`http://localhost/api/kernel/runs/${runId}/view`, {
       headers: { Cookie: fixture.studentCookie, 'x-portal': 'student' },
     });
@@ -843,6 +841,19 @@ test('submitted course lesson history stays readable but rejects every later wri
       'SELECT COUNT(*) AS count FROM host_learning_attempts WHERE run_id = ?',
     ).get(runId).count;
     assert.equal(count, 1, 'historical reopen must not create another host attempt');
+
+    const archive = async archived => fixture.app.request(`http://localhost/api/teacher/students/${fixture.studentId}`, {
+      method: 'PATCH', headers: { Cookie: fixture.teacherCookie, 'Content-Type': 'application/json', 'x-portal': 'teacher' },
+      body: JSON.stringify({ archived }),
+    });
+    assert.equal((await archive(true)).status, 200);
+    const history = async (cookie, portal) => fixture.app.request(`http://localhost/api/kernel/runs/${runId}/view`, {
+      headers: { Cookie: cookie, 'x-portal': portal },
+    });
+    assert.equal((await history(fixture.studentCookie, 'student')).status, 401);
+    assert.equal((await history(fixture.teacherCookie, 'teacher')).status, 200, 'archiving a student preserves submitted history');
+    assert.equal((await archive(false)).status, 200);
+    assert.equal((await history(fixture.studentCookie, 'student')).status, 401, 'unarchiving does not revive revoked sessions');
   } finally {
     cleanupFixture(fixture);
   }

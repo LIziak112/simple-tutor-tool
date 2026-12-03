@@ -778,12 +778,13 @@
         <div class="card-header">
           <div>
             <h2 class="card-title">历史热备份快照列表</h2>
-            <p class="card-desc">恢复任意快照前，系统会自动对当前数据再拍一份“恢复前保护快照”并清理旧 WAL 残留，确保万无一失。</p>
+            <p class="card-desc">每份快照收录四个数据库、附件和共享文件。</p>
           </div>
           <button type="button" class="btn-sm" id="btn-refresh-backups">刷新列表</button>
         </div>
         <div class="table-wrap">
           <table>
+            <caption>下载签名 ZIP 后，在同一实例的教师端「设置 → 备份与恢复」中上传恢复。</caption>
             <thead>
               <tr>
                 <th>快照编号 / 备注</th>
@@ -855,7 +856,7 @@
           <div class="card-header">
             <div>
               <h2 class="card-title">云服务器 (Linux) 远程安全与开机自启配置</h2>
-              <p class="card-desc">在本地电脑访问时自动免密直连；部署到云服务器绑定 0.0.0.0 时，自动启用下方的访问口令保护。</p>
+              <p class="card-desc">本机打开控制台会建立安全会话。远程访问需要使用运维口令。</p>
             </div>
           </div>
 
@@ -980,7 +981,12 @@
       });
 
       async function opsFetch(url, opts = {}) {
-        const res = await fetch(url, opts);
+        const headers = new Headers(opts.headers);
+        if (opts.method === 'POST') {
+          if (url === '/ops-api/updates/preview' || url === '/ops-api/updates/apply') headers.set('x-ownclass-ops-request', '1');
+          else headers.set('content-type', 'application/json');
+        }
+        const res = await fetch(url, { ...opts, headers });
         if (res.status === 401) {
           $('login-modal').classList.add('open');
           throw new Error('请先完成远程访问口令验证');
@@ -1515,38 +1521,19 @@
             const mb = (b.totalBytes / (1024 * 1024)).toFixed(2) + ' MB';
             const trigLabel = b.trigger === 'scheduled' ? '定时自动' : b.trigger === 'pre-restore' ? '恢复前保护' : '手动备份';
             tr.innerHTML =
-              '<td><code class="mono">' + b.backupId + '</code><div style="font-size:12px;color:var(--ink-secondary);">' + (b.note || '') + '</div></td>' +
+              '<td><code class="mono"></code><div class="backup-note"></div></td>' +
               '<td>' + b.createdAt.replace('T', ' ').slice(0, 19) + '</td>' +
               '<td><span class="pill pill-stopped">' + trigLabel + '</span></td>' +
               '<td>' + b.fileCount + ' 个文件 · ' + mb + '</td>' +
               '<td style="text-align:right;white-space:nowrap;"><div class="td-actions"></div></td>';
 
+            tr.querySelector('code').textContent = b.backupId;
+            tr.querySelector('.backup-note').textContent = b.note || '';
             const actionsWrap = tr.querySelector('.td-actions');
             const dlLink = document.createElement('a');
             dlLink.className = 'btn-link btn-sm';
             dlLink.href = '/ops-api/backups/' + encodeURIComponent(b.backupId) + '/download';
-            dlLink.textContent = '⬇ 下载 .zip';
-
-            const resBtn = document.createElement('button');
-            resBtn.className = 'btn-sm';
-            resBtn.textContent = '↺ 恢复此版本';
-            resBtn.addEventListener('click', () => {
-              askConfirm(
-                '确认恢复到此热备份版本？',
-                '系统将先为您当前的实时数据自动拍一份保护快照，随后校验 SHA-256 并平滑恢复至 ' + b.backupId + '。',
-                async () => {
-                  try {
-                    const r = await opsFetch('/ops-api/backups/restore', {
-                      method: 'POST',
-                      headers: { 'content-type': 'application/json' },
-                      body: JSON.stringify({ backupId: b.backupId }),
-                    });
-                    showToast('数据已成功恢复至 ' + r.result.restoredBackupId + '！', 'ok');
-                    loadBackups();
-                  } catch (err) { showToast(err.message, 'err'); }
-                }
-              );
-            });
+            dlLink.textContent = '下载签名 ZIP';
 
             const delBtn = document.createElement('button');
             delBtn.className = 'btn-sm btn-danger';
@@ -1565,7 +1552,6 @@
             });
 
             actionsWrap.appendChild(dlLink);
-            actionsWrap.appendChild(resBtn);
             actionsWrap.appendChild(delBtn);
             tbody.appendChild(tr);
           });

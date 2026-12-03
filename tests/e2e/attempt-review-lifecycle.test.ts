@@ -60,9 +60,9 @@ async function fixture({ afterDue = false } = {}) {
     }
     await req(students[0].cookie, `/api/student/assignments/${assignment.id}/submit`, { runId });
   }
-  async function rpc(name: string, args: unknown, student: StudentFixture = students[0]) {
+  async function rpc(name: string, args: unknown, student: StudentFixture = students[0], status = 200) {
     const res = await server.app.request('http://localhost/mcp/student', { method: 'POST', headers: { Authorization: `Bearer ${student.token}`, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }) });
-    const text = await res.text(); assert.equal(res.status, 200, text);
+    const text = await res.text(); assert.equal(res.status, status, text);
     const event = text.split('\n').find(line => line.startsWith('data: '));
     if (res.headers.get('content-type')?.includes('text/event-stream')) { assert.ok(event); return JSON.parse(event.slice(6)); }
     return JSON.parse(text);
@@ -190,7 +190,9 @@ test('subject erasure purges frozen reports and their leases across restart', as
   assert.equal((await f.http('')).tasks.length, 0);
   await f.http(`/${created.task.id}`, undefined, 404);
   assert.equal((await f.rpc('submit_attempt_review_result', submission(claim))).result.isError, true);
-  f.restart(); await f.http(`/${created.task.id}`, undefined, 404);
+  f.restart(); await f.http(`/${created.task.id}`, undefined, 401);
+  await f.rpc('submit_attempt_review_result', submission(claim), f.students[0], 401);
+  assert.deepEqual(f.server().cognitiveStore.listChatTranscriptRecords(actor.namespaceId, learnerOpaqueId, 'attempt_review_'), []);
 });
 
 test('real ZIP restore pauses in-flight review leases and replays later erasure without resurrecting snapshots', async () => {
@@ -209,9 +211,10 @@ test('real ZIP restore pauses in-flight review leases and replays later erasure 
   const learnerOpaqueId = f.server().handle.app.kernel.engine.ensurePrincipalOpaqueId(actor.namespaceId, actor.principalId).actorOpaqueId;
   await f.req(f.teacherCookie, '/api/v3/authority/erasure', { eraseOpId: randomUUID(), scope: { scope: 'subject', learnerOpaqueId } });
   await f.restore(bytes);
-  await f.http(`/${created.task.id}`, undefined, 404);
-  assert.equal((await f.rpc('submit_attempt_review_result', submission(after))).result.isError, true);
-  assert.deepEqual((await f.http('')).tasks, []);
+  await f.http(`/${created.task.id}`, undefined, 401);
+  await f.rpc('submit_attempt_review_result', submission(after), f.students[0], 401);
+  await f.http('', undefined, 401);
+  assert.deepEqual(f.server().cognitiveStore.listChatTranscriptRecords(actor.namespaceId, learnerOpaqueId, 'attempt_review_'), []);
 });
 
 test('parallel idempotent creates and claims are serialized, and list cursors cannot duplicate rows', async () => {

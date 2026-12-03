@@ -4,7 +4,7 @@ import { InkCanvasEngine } from '@ownclass/ink-kit';
 import { createHandwritingToolDescriptor } from '@ownclass/ext-handwriting';
 import { createAnnotationToolDescriptor } from '@ownclass/ext-annotation';
 import { createScratchpadToolDescriptor } from '@ownclass/ext-scratchpad';
-import { AuthoringStudioSession } from '../../apps/authoring-studio/dist/index.js';
+import { AuthoringStudioSession } from '@ownclass/authoring-studio';
 import {
   AnchorIdSchema,
   FakeBlockHostSurface,

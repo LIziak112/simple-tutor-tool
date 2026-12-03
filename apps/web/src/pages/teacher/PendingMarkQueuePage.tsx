@@ -242,8 +242,33 @@ function QueueInkThumbnail({
   const ink = card.ink;
   const zoomTriggerRef = useRef<HTMLButtonElement>(null);
   const [zoomed, setZoomed] = useState(false);
-  const [available, setAvailable] = useState(true);
-  if (ink === null || !available) return null;
+  const [unavailableUrl, setUnavailableUrl] = useState<string>();
+  const [loaded, setLoaded] = useState<{ source: string; url: string }>();
+  const protectedUrl = ink?.pngUrl.startsWith('/api/kernel/artifacts/ownclass.ink/') ? ink.pngUrl : undefined;
+  useEffect(() => {
+    if (!protectedUrl) return;
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    void fetch(protectedUrl, { credentials: 'include', headers: { 'x-portal': 'teacher' }, signal: controller.signal })
+      .then(response => {
+        if (!response.ok || response.headers.get('content-type') !== 'image/png') throw new Error('Handwriting image unavailable');
+        return response.blob();
+      })
+      .then(blob => {
+        if (controller.signal.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        setLoaded({ source: protectedUrl, url: objectUrl });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setUnavailableUrl(protectedUrl);
+      });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [protectedUrl]);
+  const pngUrl = protectedUrl === undefined ? ink?.pngUrl : loaded?.source === protectedUrl ? loaded.url : undefined;
+  if (!ink || unavailableUrl === ink.pngUrl || !pngUrl) return null;
   return (
     <div className="flex flex-col gap-1.5">
       <p className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-muted-foreground">
@@ -266,16 +291,16 @@ function QueueInkThumbnail({
         }}
       >
         <img
-          src={ink.pngUrl}
+          src={pngUrl}
           alt={`${card.studentName} 这道题的手写笔迹`}
           loading="lazy"
           className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--paper-surface,#F1EFE9)]"
-          onError={() => setAvailable(false)}
+          onError={() => setUnavailableUrl(ink.pngUrl)}
         />
       </button>
       {zoomed && (
         <InkLightbox
-          pngUrl={ink.pngUrl}
+          pngUrl={pngUrl}
           alt={`${card.studentName} 这道题的手写笔迹`}
           triggerRef={zoomTriggerRef}
           onClose={() => {

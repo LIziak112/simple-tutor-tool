@@ -4,6 +4,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import type Database from 'better-sqlite3';
 import { readQuestionLearning } from './host-question-learning.js';
+import { submittedInkRefs } from './host-submitted-evidence.js';
 import {
   computeJcsDigest,
   DefaultRollupPolicy,
@@ -454,7 +455,7 @@ function traceOf(
     time: learning.time,
     activeSec: learning.time ? learning.time.activeSec : delivery.clientElapsedMs === undefined
       ? null : Math.max(0, Math.round(delivery.clientElapsedMs / 1000)),
-    hintsUsed: hintIds.size,
+    hintsUsed: learning.legacyHintsUsed ?? hintIds.size,
     changeCount: learning.changeCount,
     timeToFirstHintSec: null,
     hintDwellSec: Math.round(hintDwellMs / 1000),
@@ -554,6 +555,8 @@ function projectAttempt(
         Date.parse(fact.recordedAt) <= asOfMs,
     );
     const trace = traceOf(delivery, learning, observations, submittedAt);
+    const inkRefs = submittedInkRefs(db, { namespaceId: run.anchor.namespaceId, runId: run.anchor.runId, nodeId: node.nodeId }, delivery);
+    const directArtifact = artifactRefOf(delivery);
     responses.push({
       attemptId: runIdToUuid(run.anchor.runId),
       studentId: run.anchor.learnerId,
@@ -566,7 +569,7 @@ function projectAttempt(
       teacherMark: manualUnits.length > 0 && finalCorrect !== null ? finalCorrect ? 'correct' : 'wrong' : null,
       teacherComment: [...new Set(manualUnits.flatMap(unit => unit.rationale ? [unit.rationale] : []))].join('\n') || null,
       question,
-      artifactRef: artifactRefOf(delivery),
+      artifactRef: directArtifact && directArtifact.driverId !== 'ownclass.ink' ? directArtifact : inkRefs.length === 1 ? inkRefs[0] ?? null : null,
       ...trace,
     });
   }
@@ -1029,7 +1032,8 @@ export async function prepareLearningPack(input: {
   );
   const courseNameById = new Map(courseRows.map((row) => [row.course_id, row.title]));
 
-  const snapshot = handle.app.kernel.engine.exportPersistenceSnapshot();
+  const { engine } = handle.app.kernel;
+  const snapshot = await engine._withWriteLock('__learning_export__', () => engine.exportPersistenceSnapshot());
   const factsByRun = new Map<string, SnapshotFact[]>();
   for (const fact of snapshot.facts) {
     const facts = factsByRun.get(fact.runId) ?? [];

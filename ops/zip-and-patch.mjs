@@ -34,6 +34,8 @@ const PROTECTED_TOP_DIRS = new Set([
   'node_modules',
   '.git',
   'ops-data',
+  'ops',
+  'locked_manifest.sha256',
   'data',
   'data-v3',
 ]);
@@ -41,15 +43,33 @@ const PROTECTED_TOP_DIRS = new Set([
 export function sanitizeRelPath(rawPath) {
   const normalized = String(rawPath || '')
     .replace(/\\/g, '/')
-    .replace(/^\/+/, '')
     .trim();
   if (!normalized || normalized.includes('\0')) return null;
   const parts = normalized.split('/');
   for (const seg of parts) {
-    if (!seg || seg === '.' || seg === '..') return null;
+    if (!seg || /[\x00-\x1f:*?"<>|\[\]]|[. ]$/.test(seg) ||
+        /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(seg) || seg.toLowerCase() === '.git') return null;
   }
-  if (PROTECTED_TOP_DIRS.has(parts[0])) return null;
+  if (PROTECTED_TOP_DIRS.has(parts[0].toLowerCase())) return null;
   return parts.join('/');
+}
+
+function checkUpdatePaths(projectRoot, paths) {
+  const manifest = fs.readFileSync(path.join(projectRoot, 'LOCKED_MANIFEST.sha256'), 'utf8');
+  const locked = new Set(manifest.trim().split(/\r?\n/).map(line => {
+    const entry = /^[a-f0-9]{64}  (.+)$/.exec(line);
+    if (!entry) throw new Error('内核锁定清单无效。');
+    return entry[1].toLowerCase();
+  }));
+  for (const rel of paths) {
+    if (!sanitizeRelPath(rel) || locked.has(rel.toLowerCase())) throw new Error('更新包涉及受保护路径 ' + rel);
+    let current = projectRoot;
+    for (const part of rel.split('/')) {
+      current = path.join(current, part);
+      const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink() || (stat?.isFile() && stat.nlink > 1)) throw new Error('更新路径包含文件链接 ' + rel);
+    }
+  }
 }
 
 /**
@@ -144,6 +164,8 @@ export function readZipEntries(zipBuf) {
     'scripts',
     'ops',
     'specs',
+    'baselines',
+    'examples',
     'docs',
     'samples',
     'tests',
@@ -155,7 +177,7 @@ export function readZipEntries(zipBuf) {
   let stripSingleRoot = false;
   if (firstSegments.size === 1 && rawEntries.every((e) => e.rawName.includes('/'))) {
     const onlyRoot = [...firstSegments][0];
-    if (!knownRootEntries.has(onlyRoot)) {
+    if (!knownRootEntries.has(onlyRoot.toLowerCase()) && !PROTECTED_TOP_DIRS.has(onlyRoot.toLowerCase())) {
       stripSingleRoot = true;
     }
   }
@@ -164,7 +186,7 @@ export function readZipEntries(zipBuf) {
   for (const entry of rawEntries) {
     const candidate = stripSingleRoot ? entry.rawName.slice(entry.rawName.indexOf('/') + 1) : entry.rawName;
     const safePath = sanitizeRelPath(candidate);
-    if (!safePath) continue;
+    if (!safePath) throw new Error('更新包涉及受保护或无效路径 ' + candidate);
     normalized.push({ relPath: safePath, data: entry.data, executable: entry.executable });
   }
   return normalized;
@@ -393,7 +415,7 @@ export function parseUnifiedDiff(patchText) {
 
     const effectiveOld = oldPath ? sanitizeRelPath(oldPath) : null;
     const effectiveNew = newPath ? sanitizeRelPath(newPath) : null;
-    if (!effectiveOld && !effectiveNew) {
+    if ((!effectiveOld && !effectiveNew) || (oldPath && !effectiveOld) || (newPath && !effectiveNew)) {
       throw new Error(`补丁包含受保护或非法的路径: ${oldPath || newPath}`);
     }
     filePatches.push({
@@ -552,6 +574,7 @@ export function previewUpdatePackage(projectRoot, filename, fileBuf) {
     if (entries.length === 0) {
       throw new Error('ZIP 压缩包中没有可导入的项目文件（注意：请勿在此上传旧数据库分卷包，旧数据迁移请前往“数据迁移”标签页）。');
     }
+    checkUpdatePaths(projectRoot, entries.map(entry => entry.relPath));
     const files = entries.map((e) => {
       const abs = path.join(projectRoot, e.relPath);
       const exists = fs.existsSync(abs);
@@ -577,6 +600,8 @@ export function previewUpdatePackage(projectRoot, filename, fileBuf) {
   if (lower.endsWith('.patch') || lower.endsWith('.diff')) {
     const text = fileBuf.toString('utf8');
     const parsed = parseUnifiedDiff(text);
+    const paths = parsed.filePatches.flatMap(fp => [fp.oldPath, fp.newPath].filter(Boolean));
+    checkUpdatePaths(projectRoot, paths);
     const files = [];
     const conflicts = [];
     for (const fp of parsed.filePatches) {
@@ -600,7 +625,7 @@ export function previewUpdatePackage(projectRoot, filename, fileBuf) {
       fs.mkdirSync(path.dirname(tmpPatch), { recursive: true });
       fs.writeFileSync(tmpPatch, fileBuf);
       try {
-        execFileSync('git', ['apply', '--check', '--3way', tmpPatch], { cwd: projectRoot, stdio: 'pipe' });
+        execFileSync('git', ['apply', '--check', '--3way', ...new Set(paths.map(p => '--include=' + p)), tmpPatch], { cwd: projectRoot, stdio: 'pipe' });
         canUseGit3Way = true;
       } catch {
         canUseGit3Way = false;
@@ -693,7 +718,7 @@ export function applyUpdatePackage(projectRoot, filename, fileBuf) {
     if (preview.usedGit3WayFallback) {
       const tmpPatch = path.join(snapDir, 'incoming.patch');
       fs.writeFileSync(tmpPatch, fileBuf);
-      execFileSync('git', ['apply', '--3way', tmpPatch], { cwd: projectRoot, stdio: 'pipe' });
+      execFileSync('git', ['apply', '--3way', ...[...allPaths].map(p => '--include=' + p), tmpPatch], { cwd: projectRoot, stdio: 'pipe' });
     } else {
       for (const fp of parsed.filePatches) {
         const sim = simulateFilePatch(projectRoot, fp);
@@ -769,6 +794,7 @@ export function rollbackUpdate(projectRoot, updateId) {
   if (mf.rolledBackAt) {
     throw new Error('该次更新已经执行过回滚。');
   }
+  checkUpdatePaths(projectRoot, mf.touchedFiles.map(item => item.path));
   const beforeDir = path.join(snapDir, 'before');
   for (const item of [...mf.touchedFiles].reverse()) {
     const safeRel = sanitizeRelPath(item.path);

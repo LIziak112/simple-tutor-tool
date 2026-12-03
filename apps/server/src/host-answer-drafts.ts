@@ -1,8 +1,9 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import type { ActorContext, CompiledSpec, KernelCommand, NodeSpec, ProjectedView, PublicContentItem, RunAnchor, RunId, SlotId } from '@learning-kernel/core';
-import type { RestartableOwnClassKernel } from '@ownclass/plugins';
-import { dispatchIsAnswered, kernelAnswerDraftSchema, questionPublicSchema, studentAnswerFromScalar, type KernelAnswerDraft, type WriteKernelAnswerDraft } from '@tutor/contract';
+import { computeJcsDigest, type ActorContext, type CompiledSpec, type KernelCommand, type NodeSpec, type ProjectedView, type PublicContentItem, type RunAnchor, type RunId, type SlotId } from '@learning-kernel/core';
+import { deriveInkArtifactId, type RestartableOwnClassKernel } from '@ownclass/plugins';
+import { dispatchIsAnswered, kernelAnswerDraftSchema, parseFrozenKernelInkDraft, parseKernelInkDraftString, questionPublicSchema, serializeKernelInkDoc, studentAnswerFromScalar, type KernelAnswerDraft, type WriteKernelAnswerDraft } from '@tutor/contract';
+import { inkArtifactRefSchema } from './host-submitted-evidence.js';
 
 import { recordDraftLearning } from './host-question-learning.js';
 
@@ -28,11 +29,24 @@ export function readAnswerDraft(db: Database.Database, scope: Scope): KernelAnsw
   return read(db, scope)?.draft ?? { revision: 0, value: null };
 }
 
-export function recoverAnswerDraft(db: Database.Database, scope: Scope, input: KernelAnswerDraft, savedAt: string) {
+export function recoverAnswerDraft(db: Database.Database, scope: Scope, input: KernelAnswerDraft, savedAt: string, frozenInk = false) {
   const draft = kernelAnswerDraftSchema.parse(input);
   if (draft.revision === 0 || draft.value === null) throw new Error('A restored draft must have a positive revision and an answer');
+  if (frozenInk) bindFrozenDraftInk(db, scope, inkArtifactRefSchema.parse(parseFrozenKernelInkDraft(draft.value)));
   db.prepare(`INSERT INTO host_learning_answer_drafts(namespace_id, run_id, node_id, slot_id, revision, value_json, saved_at)
     VALUES (?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`).run(...scopeParams(scope), draft.revision, JSON.stringify(draft.value), savedAt);
+}
+
+export function bindFrozenDraftInk(db: Database.Database, scope: Omit<Scope, 'slotId'>, ref: z.infer<typeof inkArtifactRefSchema>) {
+  db.prepare('INSERT OR IGNORE INTO host_frozen_draft_ink VALUES (?,?,?,?,?,?)')
+    .run(scope.namespaceId, scope.runId, scope.nodeId, ref.artifactId, ref.revision, JSON.stringify(ref));
+}
+
+export function boundFrozenDraftInk(db: Database.Database, scope: Omit<Scope, 'slotId'>, artifactId: string, revision: number) {
+  const raw = db.prepare(`SELECT ref_json FROM host_frozen_draft_ink
+    WHERE namespace_id=? AND run_id=? AND node_id=? AND artifact_id=? AND revision=?`).pluck()
+    .get(scope.namespaceId, scope.runId, scope.nodeId, artifactId, revision);
+  return typeof raw === 'string' ? inkArtifactRefSchema.parse(JSON.parse(raw)) : undefined;
 }
 
 export function saveAnswerDraft(db: Database.Database, scope: Scope, request: WriteKernelAnswerDraft, savedAt: string) {
@@ -67,16 +81,34 @@ export function isHistoricalTimedRun(db: Database.Database, anchor: RunAnchor): 
 
 function draftEligibleForGrace(
   db: Database.Database, ns: string, boot: HistoricalBootstrap, node: NodeSpec, slotId: SlotId, deadline: string,
+  kind: 'scalar' | 'artifact_ref',
 ) {
-  const slot = node.slots.find(s => s.slotId === slotId && s.acceptKinds.includes('scalar'));
+  const slot = node.slots.find(s => s.slotId === slotId);
+  if (!slot) return undefined;
+  const scalar = slot.acceptKinds.includes('scalar');
+  const stored = read(db, {
+    namespaceId: ns, runId: boot.view.runId, nodeId: node.nodeId,
+    slotId: kind === 'artifact_ref' && scalar ? slotId + '__ink' : slotId,
+  });
+  if (!stored || !(Date.parse(stored.savedAt) <= Date.parse(deadline))) return undefined;
+  if (kind === 'artifact_ref') {
+    if (slot.artifactDriverId !== 'ownclass.ink' || !slot.acceptKinds.includes('artifact_ref')) return undefined;
+    const frozen = parseFrozenKernelInkDraft(stored.draft.value);
+    if (frozen) {
+      const bound = boundFrozenDraftInk(db, { namespaceId: ns, runId: boot.view.runId, nodeId: node.nodeId }, frozen.artifactId, frozen.revision);
+      return bound && computeJcsDigest(bound) === computeJcsDigest(frozen) ? { kind: 'frozen' as const, ref: frozen } : undefined;
+    }
+    const doc = parseKernelInkDraftString(stored.draft.value);
+    const artifact = doc && serializeKernelInkDoc(doc);
+    return artifact ? { kind: 'ink' as const, contentHash: computeJcsDigest(artifact) } : undefined;
+  }
+  if (!scalar) return undefined;
   const ref = slot?.itemRef;
   const item = ref && boot.publicItems.find(i => i.itemId === ref.itemId && i.version === ref.version);
   const question = questionPublicSchema.safeParse(item?.publicPayload);
   if (!question.success) return undefined;
-  const stored = read(db, { namespaceId: ns, runId: boot.view.runId, nodeId: node.nodeId, slotId });
-  if (!stored || !(Date.parse(stored.savedAt) <= Date.parse(deadline))) return undefined;
   const answer = studentAnswerFromScalar(question.data.type, stored.draft.value);
-  return answer && dispatchIsAnswered(answer) ? { answer, questionType: question.data.type } : undefined;
+  return answer && dispatchIsAnswered(answer) ? { kind: 'scalar' as const, answer, questionType: question.data.type } : undefined;
 }
 
 export function allowsHistoricalGraceDelivery(
@@ -86,9 +118,16 @@ export function allowsHistoricalGraceDelivery(
   if (!boot.view.deadlinePassed || !deadline) return true;
   const node = boot.spec.nodes.find(n => n.nodeId === command.nodeId);
   return node !== undefined && command.entries.every(({ slotId, payload }) => {
-    if (payload.kind !== 'scalar') return false;
-    const saved = draftEligibleForGrace(db, ns, boot, node, slotId, deadline);
-    return saved !== undefined && JSON.stringify(saved.answer) === JSON.stringify(studentAnswerFromScalar(saved.questionType, payload.value));
+    if (payload.kind !== 'scalar' && payload.kind !== 'artifact_ref') return false;
+    const saved = draftEligibleForGrace(db, ns, boot, node, slotId, deadline, payload.kind);
+    if (saved?.kind === 'frozen') return payload.kind === 'artifact_ref' && computeJcsDigest(saved.ref) === computeJcsDigest(payload.ref);
+    if (saved?.kind === 'ink') {
+      return payload.kind === 'artifact_ref' && payload.ref.driverId === 'ownclass.ink' &&
+        payload.ref.driverVersion === '1.0.0' && payload.ref.contentHash === saved.contentHash &&
+        payload.ref.artifactId === deriveInkArtifactId(ns, saved.contentHash);
+    }
+    return saved?.kind === 'scalar' && payload.kind === 'scalar' &&
+      computeJcsDigest(saved.answer) === computeJcsDigest(studentAnswerFromScalar(saved.questionType, payload.value));
   });
 }
 
@@ -100,7 +139,9 @@ export function projectHistoricalGraceView(db: Database.Database, ns: string, bo
   for (const node of boot.spec.nodes) {
     const projected = nodes[node.nodeId];
     if (!projected?.allowedCommands.includes('submit_delivery')) continue;
-    const eligible = (slot: NodeSpec['slots'][number]) => draftEligibleForGrace(db, ns, boot, node, slot.slotId, deadline) !== undefined;
+    const eligible = (slot: NodeSpec['slots'][number]) =>
+      draftEligibleForGrace(db, ns, boot, node, slot.slotId, deadline, 'scalar') !== undefined ||
+      draftEligibleForGrace(db, ns, boot, node, slot.slotId, deadline, 'artifact_ref') !== undefined;
     const hasDraft = node.submissionMode === 'atomic_all_slots' ? node.slots.every(eligible) : node.slots.some(eligible);
     if (!hasDraft) {
       nodes[node.nodeId] = { ...projected, canStartNewAttempt: false,

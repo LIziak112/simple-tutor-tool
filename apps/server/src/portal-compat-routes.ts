@@ -10,8 +10,11 @@ import { verifyHostPassword } from './password-auth.js';
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { Hono } from 'hono';
+import { z } from 'zod';
 import {
+  DEVICE_ID_HEADER,
   personalRegisterRequestSchema,
+  studentLoginRequestSchema,
   teacherLoginRequestSchema,
   teacherRegisterRequestSchema,
   teacherSetupRequestSchema,
@@ -22,7 +25,7 @@ import {
   TEACHER_SESSION_COOKIE,
 } from '@ownclass/plugins';
 import { ensureOuterSchema } from './outer-routes.js';
-import type { SqliteSessionStore } from './sqlite-session-store.js';
+import { isAccountDisabled, personalAccountOwner, type SqliteSessionStore } from './sqlite-session-store.js';
 import { readStudentLoginSettings } from './student-login-settings.js';
 
 const DUMMY_SALT = '00000000000000000000000000000000';
@@ -176,6 +179,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     db.prepare('INSERT OR IGNORE INTO host_admin_accounts (account_id, granted_at) VALUES (?, ?)').run(accountId, nowIso);
 
     const sess = sessionStore.createSession({
+      deviceId: c.req.header(DEVICE_ID_HEADER),
       subjectType: 'teacher',
       subjectId: accountId,
       namespaceId,
@@ -229,6 +233,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     ).run(accountId, namespaceId, parsed.data.loginName, salt, pwHash, parsed.data.loginName, nowIso);
 
     const sess = sessionStore.createSession({
+      deviceId: c.req.header(DEVICE_ID_HEADER),
       subjectType: 'teacher',
       subjectId: accountId,
       namespaceId,
@@ -275,12 +280,21 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     if (!verifyPassword(parsed.data.password, row.password_salt, row.password_hash)) {
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
-    try {
-      const dis = db.prepare('SELECT 1 FROM host_disabled_accounts WHERE account_id = ?').get(row.account_id);
-      if (dis) return c.json({ ok: false, error: 'ACCOUNT_DISABLED', message: '该教师账号已被禁用。' }, 403);
-    } catch { /* table may not exist yet */ }
+    if (isAccountDisabled(db, row.account_id)) return c.json({ ok: false, error: 'ACCOUNT_DISABLED', message: '该教师账号已被禁用。' }, 403);
+    if (personalAccountOwner(db, row.namespace_id) === row.account_id) {
+      const paired = sessionStore.createPersonalSessions({ accountId: row.account_id, namespaceId: row.namespace_id,
+        nowIso: clock.nowIso(), ttlMs: SESSION_MAX_AGE_SECONDS * 1000, deviceId: c.req.header(DEVICE_ID_HEADER) });
+      if (!paired) return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '个人学习档案异常。' }, 401);
+      c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, paired.teacherSession.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+      c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, paired.studentSession.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)), { append: true });
+      return c.json({ ok: true, data: { id: row.account_id, loginName: row.username, isAdmin: false, canManageInstanceBackup: false,
+        accountKind: 'personal' as const, createdAt: row.created_at,
+        student: { id: paired.student.student_id, displayName: paired.student.display_name, loginName: row.username,
+          linkEnabled: false, passwordEnabled: true, accountKind: 'personal' as const } } });
+    }
 
     const sess = sessionStore.createSession({
+      deviceId: c.req.header(DEVICE_ID_HEADER),
       subjectType: 'teacher',
       subjectId: row.account_id,
       namespaceId: row.namespace_id,
@@ -321,8 +335,8 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       data: {
         id: sess.subjectId,
         loginName: row?.username ?? sess.subjectId,
-        isAdmin: deps.isAdminPrincipal(sess.subjectId),
-        canManageInstanceBackup: deps.isAdminPrincipal(sess.subjectId),
+        isAdmin: !sess.isPersonalAccount && deps.isAdminPrincipal(sess.subjectId),
+        canManageInstanceBackup: !sess.isPersonalAccount && deps.isAdminPrincipal(sess.subjectId),
         accountKind: sess.isPersonalAccount ? ('personal' as const) : ('class' as const),
         createdAt: row?.created_at ?? clock.nowIso(),
       },
@@ -340,33 +354,34 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
   app.post('/api/public/student/login', async (c) => {
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
-    const loginName = typeof body.data['loginName'] === 'string' ? body.data['loginName'].trim() : '';
-    const password = typeof body.data['password'] === 'string' ? body.data['password'] : '';
-    if (!loginName || !password) {
+    const parsed = studentLoginRequestSchema.safeParse(body.data);
+    if (!parsed.success) {
       return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '请输入登录名和密码。' }, 400);
     }
     const db = getDb();
     ensureOuterSchema(db);
-    db.exec(`CREATE TABLE IF NOT EXISTS host_student_passwords (
-      student_id TEXT PRIMARY KEY,
-      namespace_id TEXT NOT NULL,
-      login_name TEXT NOT NULL UNIQUE,
-      password_salt TEXT NOT NULL,
-      password_hash TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );`);
-    const row = db
-      .prepare('SELECT p.student_id, p.namespace_id, p.password_salt, p.password_hash, s.display_name FROM host_student_passwords p JOIN host_students s ON p.student_id = s.student_id WHERE p.login_name = ?')
-      .get(loginName) as { student_id: string; namespace_id: string; password_salt: string; password_hash: string; display_name: string } | undefined;
+    const { loginName, teacherLoginName, password } = parsed.data;
+    const matches = z.array(z.object({
+      student_id: z.string(), namespace_id: z.string(), password_salt: z.string(), password_hash: z.string(), display_name: z.string(),
+    })).parse(db.prepare(`SELECT p.student_id, p.namespace_id, p.password_salt, p.password_hash, s.display_name
+      FROM host_student_passwords p JOIN host_students s ON s.student_id=p.student_id AND s.namespace_id=p.namespace_id
+      WHERE p.login_name=? AND (? IS NULL OR EXISTS (SELECT 1 FROM host_accounts t
+        WHERE t.role='teacher' AND t.namespace_id=p.namespace_id AND t.username=?)) LIMIT 2`)
+      .all(loginName, teacherLoginName ?? null, teacherLoginName ?? null));
+    if (matches.length > 1) {
+      return c.json({ ok: false, error: 'TEACHER_LOGIN_REQUIRED', message: '此登录名用于多个班级，请填写任课老师的登录名。' }, 409);
+    }
+    const row = matches[0];
     if (!row) {
       hashPassword(password, DUMMY_SALT);
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
     const settings = readStudentLoginSettings(db, row.namespace_id, row.student_id);
-    if (!verifyPassword(password, row.password_salt, row.password_hash) || !settings?.passwordEnabled) {
+    if (!verifyPassword(password, row.password_salt, row.password_hash) || !settings?.passwordEnabled || settings.archived || personalAccountOwner(db, row.namespace_id)) {
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
     const sess = sessionStore.createSession({
+      deviceId: c.req.header(DEVICE_ID_HEADER),
       subjectType: 'student',
       subjectId: row.student_id,
       namespaceId: row.namespace_id,
@@ -407,11 +422,12 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       | undefined;
 
     const settings = student ? readStudentLoginSettings(db, student.namespace_id, student.student_id) : null;
-    if (!student || !settings?.linkEnabled) {
+    if (!student || !settings?.linkEnabled || settings.archived || personalAccountOwner(db, student.namespace_id)) {
       return c.json({ ok: false, error: 'UNAUTHORIZED', message: '登录链接无效或已过期。' }, 401);
     }
 
     const sess = sessionStore.createSession({
+      deviceId: c.req.header(DEVICE_ID_HEADER),
       subjectType: 'student',
       subjectId: student.student_id,
       namespaceId: student.namespace_id,
@@ -528,8 +544,8 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
        VALUES (?, ?, ?, ?, ?, ?)`
     ).run(studentId, namespaceId, displayName, tokenHash, expiresIso, nowIso);
 
-    const tSess = sessionStore.createSession({ subjectType: 'teacher', subjectId: accountId, namespaceId, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
-    const sSess = sessionStore.createSession({ subjectType: 'student', subjectId: studentId, namespaceId, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
+    const tSess = sessionStore.createSession({ deviceId: c.req.header(DEVICE_ID_HEADER), subjectType: 'teacher', subjectId: accountId, namespaceId, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
+    const sSess = sessionStore.createSession({ deviceId: c.req.header(DEVICE_ID_HEADER), subjectType: 'student', subjectId: studentId, namespaceId, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
     c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, tSess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
     c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, sSess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)), { append: true });
     return c.json(
@@ -565,25 +581,16 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     if (!verifyHostPassword(parsed.data.password, row.password_salt, row.password_hash)) {
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
-    let kindRow: { value_json: string } | undefined;
-    try {
-      kindRow = db
-        .prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = 'account_kind'")
-        .get(row.namespace_id, row.account_id) as { value_json: string } | undefined;
-    } catch { /* ignore */ }
-    const isPersonal = kindRow && kindRow.value_json === '"personal"';
-    if (!isPersonal) {
+    if (isAccountDisabled(db, row.account_id)) return c.json({ ok: false, error: 'ACCOUNT_DISABLED', message: '该教师账号已被禁用。' }, 403);
+    if (personalAccountOwner(db, row.namespace_id) !== row.account_id) {
       return c.json({ ok: false, error: 'ACCOUNT_KIND_MISMATCH', message: '该账号为班级教师账号，请从教师入口登录。' }, 403);
     }
-    const stu = db
-      .prepare('SELECT student_id, display_name FROM host_students WHERE namespace_id = ? ORDER BY created_at ASC LIMIT 1')
-      .get(row.namespace_id) as { student_id: string; display_name: string } | undefined;
-    if (!stu) {
+    const paired = sessionStore.createPersonalSessions({ accountId: row.account_id, namespaceId: row.namespace_id,
+      nowIso: clock.nowIso(), ttlMs: SESSION_MAX_AGE_SECONDS * 1000, deviceId: c.req.header(DEVICE_ID_HEADER) });
+    if (!paired) {
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '个人学习档案异常。' }, 401);
     }
-    const nowIso = clock.nowIso();
-    const tSess = sessionStore.createSession({ subjectType: 'teacher', subjectId: row.account_id, namespaceId: row.namespace_id, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
-    const sSess = sessionStore.createSession({ subjectType: 'student', subjectId: stu.student_id, namespaceId: row.namespace_id, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
+    const { student: stu, teacherSession: tSess, studentSession: sSess } = paired;
     c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, tSess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
     c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, sSess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)), { append: true });
     return c.json({

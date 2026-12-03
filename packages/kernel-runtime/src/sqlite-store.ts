@@ -47,6 +47,12 @@ function resolveSchemaSqlPath(): string {
   throw new Error(`schema.sql not found in: ${candidates.join(', ')}`);
 }
 
+type SqlValue = string | number | null;
+type EngineSnapshot = ReturnType<TransactionalKernelEngine['exportPersistenceSnapshot']>;
+type SubsystemSnapshot = ReturnType<V2RuntimeSubsystems['exportPersistenceSnapshot']>;
+const FAR_FUTURE = '2099-12-31T23:59:59.000Z';
+const EPOCH = '2026-01-01T00:00:00.000Z';
+
 export class SqliteKernelStore {
   public readonly db: Database.Database;
   public readonly databasePath: string;
@@ -74,213 +80,127 @@ export class SqliteKernelStore {
     `);
   }
 
-  /** Atomically persist all normalized engine & V2 subsystem tables to SQLite. */
-  persist(engine: TransactionalKernelEngine, subsystems?: V2RuntimeSubsystems): void {
+  private persisted = new Map<string, Map<string, readonly SqlValue[]>>();
+  private telemetryIds = new Map<EngineSnapshot['telemetryEvents'][number], number | bigint>();
+  private readonly jsonCache = new WeakMap<object, string>();
+
+  private json(value: object): string {
+    const cached = this.jsonCache.get(value);
+    if (cached !== undefined) return cached;
+    const json = JSON.stringify(value);
+    this.jsonCache.set(value, json);
+    return json;
+  }
+
+  /** Atomically persist changed normalized rows and optional writes in the same SQLite database. */
+  persist(engine: TransactionalKernelEngine, subsystems?: V2RuntimeSubsystems, writeCompanion?: () => void): void {
     const snap = engine.exportPersistenceSnapshot();
     const subSnap = subsystems?.exportPersistenceSnapshot();
-    const farFuture = '2099-12-31T23:59:59.000Z';
-
-    const tx = this.db.transaction(() => {
-      // Clear & upsert inside a single atomic BEGIN IMMEDIATE transaction.
-      // Deleting in FK-safe order ensures erased runs cascade cleanly.
-      this.db.exec(`
-        DELETE FROM eval_jobs;
-        DELETE FROM command_idempotency;
-        DELETE FROM facts;
-        DELETE FROM attempts;
-        DELETE FROM runs;
-        DELETE FROM start_run_idempotency;
-        DELETE FROM principal_bindings;
-        DELETE FROM compiled_specs;
-        DELETE FROM content_items;
-        DELETE FROM outbox;
-        DELETE FROM telemetry_events;
-      `);
-
-      const insItem = this.db.prepare(`
-        INSERT INTO content_items (namespace_id, item_id, version, schema_version, kind, visibility, owner_principal_id, payload_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      for (const item of snap.contentItems) {
-        insItem.run(
-          item.namespaceId,
-          item.itemId,
-          item.version,
-          item.schemaVersion,
-          item.kind,
-          item.visibility,
-          item.ownerPrincipalId,
-          JSON.stringify(item),
-          item.createdAt
-        );
+    const changes = this.normalizedRows(snap, subSnap);
+    const nextTelemetryIds = new Map(this.telemetryIds);
+    this.db.transaction(() => {
+      for (const { table, columns, keyCount, rows } of [...changes].reverse()) {
+        const previous = this.persisted.get(table);
+        if (!previous) continue;
+        const where = columns.split(', ', keyCount).map(column => column + ' = ?').join(' AND ');
+        const remove = this.db.prepare('DELETE FROM ' + table + ' WHERE ' + where);
+        for (const [key, old] of previous) {
+          if (!rows.has(key)) remove.run(...old.slice(0, keyCount));
+        }
       }
 
-      const insSpec = this.db.prepare(`
-        INSERT INTO compiled_specs (namespace_id, spec_id, version, ephemeral, integrity_digest, spec_json, ref_count, compiled_at)
-        VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-      `);
-      for (const spec of snap.compiledSpecs) {
-        insSpec.run(
-          spec.namespaceId,
-          spec.specId,
-          spec.version,
-          spec.ephemeral ? 1 : 0,
-          spec.integrityDigest,
-          JSON.stringify(spec),
-          spec.compiledAt
-        );
+      for (const { table, columns, keyCount, rows } of changes) {
+        const previous = this.persisted.get(table);
+        const names = columns.split(', ');
+        const keys = names.slice(0, keyCount).join(', ');
+        const updated = names.slice(keyCount).map(column => column + ' = excluded.' + column).join(', ');
+        const upsert = this.db.prepare('INSERT INTO ' + table + ' (' + columns + ') VALUES (' +
+          names.map(() => '?').join(', ') + ') ON CONFLICT(' + keys + ') DO UPDATE SET ' + updated);
+        for (const [key, values] of rows) {
+          const old = previous?.get(key);
+          if (!old || values.some((value, index) => value !== old[index])) upsert.run(...values);
+        }
       }
 
-      const insBinding = this.db.prepare(`
-        INSERT INTO principal_bindings (namespace_id, actor_opaque_id, principal_id, tombstoned_at, created_at)
-        VALUES (?, ?, ?, NULL, ?)
-      `);
-      for (const b of snap.principalBindings) {
-        insBinding.run(b.namespaceId, b.actorOpaqueId, b.principalId, '2026-01-01T00:00:00.000Z');
+      const liveEvents = new Set(snap.telemetryEvents);
+      const removeEvent = this.db.prepare('DELETE FROM telemetry_events WHERE event_id = ?');
+      for (const [event, id] of this.telemetryIds) {
+        if (liveEvents.has(event)) continue;
+        removeEvent.run(id);
+        nextTelemetryIds.delete(event);
       }
-
-      const insRun = this.db.prepare(`
-        INSERT INTO runs (run_id, namespace_id, schema_version, spec_id, spec_version, spec_integrity_digest, learner_id, learner_opaque_id, cohort_id, rollup_rule_version, policy_revision, deadline_revision, status, run_json, next_run_seq, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      for (const r of snap.runs) {
-        insRun.run(
-          r.anchor.runId,
-          r.anchor.namespaceId,
-          r.anchor.schemaVersion,
-          r.anchor.specId,
-          r.anchor.specVersion,
-          r.anchor.specIntegrityDigest,
-          r.anchor.learnerId,
-          r.anchor.learnerOpaqueId,
-          r.anchor.cohortId ?? null,
-          r.anchor.rollupRuleVersion,
-          r.anchor.policyRevision,
-          r.anchor.deadlineRevision,
-          r.status,
-          JSON.stringify(r.anchor),
-          r.nextRunSeq,
-          r.anchor.createdAt
-        );
-      }
-
-      const insAttempt = this.db.prepare(`
-        INSERT INTO attempts (attempt_id, run_id, node_id, sequence, created_at)
-        VALUES (?, ?, ?, ?, ?)
-      `);
-      for (const a of snap.attempts) {
-        insAttempt.run(a.attemptId, a.runId, a.nodeId, a.sequence, a.createdAt);
-      }
-
-      const insFact = this.db.prepare(`
-        INSERT INTO facts (fact_id, run_id, run_seq, kind, node_id, attempt_id, operation_id, execution_id, fact_json, recorded_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      for (const f of snap.facts) {
-        const nodeId = 'nodeId' in f ? (f.nodeId ?? null) : null;
-        const attemptId = 'attemptId' in f ? (f.attemptId ?? null) : null;
-        insFact.run(
-          f.factId,
-          f.runId,
-          f.runSeq,
-          f.kind,
-          nodeId,
-          attemptId,
-          f.operationId,
-          null,
-          JSON.stringify(f),
-          f.recordedAt
-        );
-      }
-
-      const insStartIdem = this.db.prepare(`
-        INSERT INTO start_run_idempotency (namespace_id, actor_id, operation_id, payload_hash, run_id, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `);
-      for (const s of snap.startRunIdem) {
-        insStartIdem.run(s.namespaceId, s.actorId, s.operationId, s.payloadHash, s.runId, farFuture);
-      }
-
-      const insCmdIdem = this.db.prepare(`
-        INSERT INTO command_idempotency (run_id, operation_id, payload_hash, fact_id, expires_at)
-        VALUES (?, ?, ?, ?, ?)
-      `);
-      for (const c of snap.cmdIdem) {
-        insCmdIdem.run(c.runId, c.operationId, c.payloadHash, c.factId, farFuture);
-      }
-
-      const insOutbox = this.db.prepare(`
-        INSERT INTO outbox (outbox_seq, namespace_id, run_id, kind, entry_json, recorded_at, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `);
-      for (const o of snap.outbox) {
-        const ns = o.entry.namespaceId;
-        const rid = o.entry.kind === 'fact' ? o.entry.fact.runId : ('runId' in o.entry.event ? o.entry.event.runId : null);
-        const recAt = o.entry.recordedAt;
-        insOutbox.run(o.seq, ns, rid, o.entry.kind, JSON.stringify(o.entry), recAt, farFuture);
-      }
-
-      const insTel = this.db.prepare(`
+      const addEvent = this.db.prepare(`
         INSERT INTO telemetry_events (namespace_id, run_id, node_id, event_type, client_at, recorded_at, expires_at, payload_json)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      for (const t of snap.telemetryEvents) {
-        insTel.run(t.namespaceId, t.runId, t.nodeId ?? null, t.eventType, t.clientAt, t.recordedAt, farFuture, JSON.stringify(t.payload));
+      for (const event of liveEvents) {
+        if (nextTelemetryIds.has(event)) continue;
+        const result = addEvent.run(event.namespaceId, event.runId, event.nodeId ?? null, event.eventType,
+          event.clientAt, event.recordedAt, FAR_FUTURE, this.json(event.payload));
+        nextTelemetryIds.set(event, result.lastInsertRowid);
       }
 
-      if (subSnap) {
-        const insJob = this.db.prepare(`
-          INSERT INTO eval_jobs (job_id, run_id, node_id, attempt_id, trigger_delivery_id, watermark_run_seq, status, execution_id, attempts, payload_json, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const j of subSnap.jobs) {
-          if (!snap.runs.some((r) => r.anchor.runId === j.runId)) continue;
-          insJob.run(
-            j.jobId,
-            j.runId,
-            j.nodeId,
-            j.attemptId,
-            j.triggerDeliveryId,
-            j.deliveryWatermarkRunSeq,
-            j.status,
-            j.executionId ?? null,
-            j.attempts,
-            JSON.stringify(j),
-            '2026-01-01T00:00:00.000Z'
-          );
-        }
-
-        // Persist erased run set & Stage-2 pending deletion queue so restart never drops pending erasures
-        this.db.exec('DELETE FROM erased_runs_queue;');
-        const insErased = this.db.prepare(
-          'INSERT OR REPLACE INTO erased_runs_queue (run_id, namespace_id, queued) VALUES (?, ?, ?)'
-        );
-        const queuedByRun = new Map<string, string>();
-        for (const q of subSnap.erasedRunQueue) {
-          queuedByRun.set(q.runId, q.namespaceId);
-        }
-        for (const rid of subSnap.erasedRuns) {
-          const qNs = queuedByRun.get(rid);
-          insErased.run(rid, qNs ?? '', qNs !== undefined ? 1 : 0);
-        }
-        for (const q of subSnap.erasedRunQueue) {
-          insErased.run(q.runId, q.namespaceId, 1);
-        }
-      }
-
-      // Persist monotonic high-water counters so row erasure + restart can never rewind IDs
       const upsertCounter = this.db.prepare(`
         INSERT INTO kernel_meta_counters (counter_key, value) VALUES (?, ?)
-        ON CONFLICT(counter_key) DO UPDATE SET value = MAX(kernel_meta_counters.value, excluded.value)
+        ON CONFLICT(counter_key) DO UPDATE SET value = excluded.value WHERE excluded.value > kernel_meta_counters.value
       `);
       upsertCounter.run('idCounter', snap.idCounter);
+      upsertCounter.run('outboxSeqCounter', snap.outboxSeqCounter);
       if (subSnap) {
         upsertCounter.run('jobCounter', subSnap.jobCounter);
         upsertCounter.run('execCounter', subSnap.execCounter);
       }
-    });
+      writeCompanion?.();
+    }).immediate();
 
-    tx.immediate();
+    for (const { table, rows } of changes) this.persisted.set(table, rows);
+    this.telemetryIds = nextTelemetryIds;
+  }
+
+  private normalizedRows(snap: EngineSnapshot, subSnap?: SubsystemSnapshot) {
+    const changes: Array<{ table: string; columns: string; keyCount: number; rows: Map<string, readonly SqlValue[]> }> = [];
+    function add<T>(table: string, columns: string, keyCount: number, items: Iterable<T>, fields: (item: T) => readonly SqlValue[]) {
+      const rows = new Map<string, readonly SqlValue[]>();
+      for (const item of items) {
+        const values = fields(item);
+        rows.set(JSON.stringify(values.slice(0, keyCount)), values);
+      }
+      changes.push({ table, columns, keyCount, rows });
+    }
+
+    add('content_items', 'namespace_id, item_id, version, schema_version, kind, visibility, owner_principal_id, payload_json, created_at',
+      3, snap.contentItems, x => [x.namespaceId, x.itemId, x.version, x.schemaVersion, x.kind, x.visibility, x.ownerPrincipalId, this.json(x), x.createdAt]);
+    add('compiled_specs', 'namespace_id, spec_id, version, ephemeral, integrity_digest, spec_json, ref_count, compiled_at',
+      3, snap.compiledSpecs, x => [x.namespaceId, x.specId, x.version, Number(x.ephemeral), x.integrityDigest, this.json(x), 0, x.compiledAt]);
+    add('principal_bindings', 'namespace_id, actor_opaque_id, principal_id, tombstoned_at, created_at', 2,
+      snap.principalBindings, x => [x.namespaceId, x.actorOpaqueId, x.principalId, null, EPOCH]);
+    add('runs', 'run_id, namespace_id, schema_version, spec_id, spec_version, spec_integrity_digest, learner_id, learner_opaque_id, cohort_id, rollup_rule_version, policy_revision, deadline_revision, status, run_json, next_run_seq, created_at',
+      1, snap.runs, ({ anchor: a, status, nextRunSeq }) => [a.runId, a.namespaceId, a.schemaVersion, a.specId, a.specVersion, a.specIntegrityDigest,
+        a.learnerId, a.learnerOpaqueId, a.cohortId ?? null, a.rollupRuleVersion, a.policyRevision, a.deadlineRevision, status, this.json(a), nextRunSeq, a.createdAt]);
+    add('attempts', 'attempt_id, run_id, node_id, sequence, created_at', 1,
+      snap.attempts, x => [x.attemptId, x.runId, x.nodeId, x.sequence, x.createdAt]);
+    add('facts', 'fact_id, run_id, run_seq, kind, node_id, attempt_id, operation_id, execution_id, fact_json, recorded_at', 1,
+      snap.facts, x => [x.factId, x.runId, x.runSeq, x.kind, 'nodeId' in x ? x.nodeId ?? null : null,
+        'attemptId' in x ? x.attemptId ?? null : null, x.operationId, null, this.json(x), x.recordedAt]);
+    add('start_run_idempotency', 'namespace_id, actor_id, operation_id, payload_hash, run_id, expires_at', 3,
+      snap.startRunIdem, x => [x.namespaceId, x.actorId, x.operationId, x.payloadHash, x.runId, FAR_FUTURE]);
+    add('command_idempotency', 'run_id, operation_id, payload_hash, fact_id, expires_at', 2,
+      snap.cmdIdem, x => [x.runId, x.operationId, x.payloadHash, x.factId, FAR_FUTURE]);
+    add('outbox', 'outbox_seq, namespace_id, run_id, kind, entry_json, recorded_at, expires_at', 1, snap.outbox,
+      ({ seq, entry }) => [seq, entry.namespaceId, entry.kind === 'fact' ? entry.fact.runId : ('runId' in entry.event ? entry.event.runId : null),
+        entry.kind, this.json(entry), entry.recordedAt, FAR_FUTURE]);
+
+    if (subSnap) {
+      const runs = new Set(snap.runs.map(r => r.anchor.runId));
+      add('eval_jobs', 'job_id, run_id, node_id, attempt_id, trigger_delivery_id, watermark_run_seq, status, execution_id, attempts, payload_json, created_at', 1,
+        subSnap.jobs.filter(job => runs.has(job.runId)),
+        j => [j.jobId, j.runId, j.nodeId, j.attemptId, j.triggerDeliveryId, j.deliveryWatermarkRunSeq, j.status,
+          j.executionId ?? null, j.attempts, JSON.stringify(j), EPOCH]);
+      const queued = new Map(subSnap.erasedRunQueue.map(q => [q.runId, q.namespaceId]));
+      const erased = new Set([...subSnap.erasedRuns, ...queued.keys()]);
+      add('erased_runs_queue', 'run_id, namespace_id, queued', 1, erased, id => [id, queued.get(id) ?? '', Number(queued.has(id))]);
+    }
+    return changes;
   }
 
   /** Hydrate engine & V2 subsystem state from the persisted SQLite tables. */
@@ -370,10 +290,11 @@ export class SqliteKernelStore {
       }[]
     ).map((r) => ({ seq: r.outbox_seq, entry: JSON.parse(r.entry_json) as OutboxEntry }));
 
-    const telemetryEvents = (
+    const telemetryRows = (
       this.db
-        .prepare('SELECT namespace_id, run_id, node_id, event_type, client_at, recorded_at, payload_json FROM telemetry_events ORDER BY event_id ASC')
+        .prepare('SELECT event_id, namespace_id, run_id, node_id, event_type, client_at, recorded_at, payload_json FROM telemetry_events ORDER BY event_id ASC')
         .all() as {
+        event_id: number;
         namespace_id: NamespaceId;
         run_id: RunId;
         node_id: NodeId | null;
@@ -382,7 +303,8 @@ export class SqliteKernelStore {
         recorded_at: string;
         payload_json: string;
       }[]
-    ).map((r) => ({
+    );
+    const telemetryEvents = telemetryRows.map((r) => ({
       namespaceId: r.namespace_id,
       runId: r.run_id,
       ...(r.node_id !== null ? { nodeId: r.node_id } : {}),
@@ -391,6 +313,8 @@ export class SqliteKernelStore {
       recordedAt: r.recorded_at,
       payload: JSON.parse(r.payload_json) as Readonly<Record<string, unknown>>,
     }));
+
+    this.telemetryIds = new Map(telemetryEvents.map((event, index) => [event, telemetryRows[index]!.event_id]));
 
     const maxNumericSuffix = (ids: readonly string[]): number => {
       let max = 0;
@@ -416,7 +340,10 @@ export class SqliteKernelStore {
       ...facts.map((f) => f.factId),
       ...principalBindings.map((b) => b.actorOpaqueId),
     ]);
-    const maxOutboxSeq = outbox.reduce((m, o) => Math.max(m, o.seq), 0);
+    const sqliteOutboxSeq = this.db.prepare("SELECT seq FROM sqlite_sequence WHERE name='outbox'").pluck().get();
+    const maxOutboxSeq = outbox.reduce((m, o) => Math.max(m, o.seq), Math.max(
+      persistedCounters.get('outboxSeqCounter') ?? 0, typeof sqliteOutboxSeq === 'number' ? sqliteOutboxSeq : 0,
+    ));
     const idCounter = Math.max(
       persistedCounters.get('idCounter') ?? 0,
       maxExistingId,
@@ -434,6 +361,7 @@ export class SqliteKernelStore {
       cmdIdem,
       outbox,
       telemetryEvents,
+      pendingEvals: [],
       idCounter,
       outboxSeqCounter: maxOutboxSeq,
     });
@@ -461,6 +389,9 @@ export class SqliteKernelStore {
         execCounter: Math.max(persistedCounters.get('execCounter') ?? 0, maxExecId, jobs.length + 100),
       });
     }
+    this.persisted = new Map(this.normalizedRows(
+      engine.exportPersistenceSnapshot(), subsystems?.exportPersistenceSnapshot(),
+    ).map(({ table, rows }) => [table, rows]));
   }
 
   /** Run SQLite integrity_check and foreign_key_check. */
@@ -483,45 +414,78 @@ export class PersistentSqliteKernel {
   public readonly store: SqliteKernelStore;
   public readonly engine: TransactionalKernelEngine;
   public readonly subsystems: V2RuntimeSubsystems;
+  private committing = false;
 
   constructor(options: KernelEngineOptions & { readonly databasePath: string }) {
     this.engine = new TransactionalKernelEngine(options);
     this.subsystems = new V2RuntimeSubsystems(this.engine);
-    this.store = new SqliteKernelStore(options.databasePath);
-    this.store.hydrate(this.engine, this.subsystems);
+    try {
+      this.store = new SqliteKernelStore(options.databasePath);
+      try {
+        this.store.hydrate(this.engine, this.subsystems);
+      } catch (error) {
+        this.store.close();
+        throw error;
+      }
+    } catch (error) {
+      this.engine.close();
+      throw error;
+    }
   }
 
   async putContentItem(actor: ActorContext, item: ContentItem) {
-    const res = await this.engine.putContentItem(actor, item);
-    if (res.ok) this.store.persist(this.engine, this.subsystems);
-    return res;
+    return this.withCommitVisiblePersistence(() => this.engine.putContentItem(actor, item));
   }
 
   async registerSpec(actor: ActorContext, doc: SpecDocument) {
-    const res = await this.engine.registerSpec(actor, doc);
-    if (res.ok) this.store.persist(this.engine, this.subsystems);
-    return res;
+    return this.withCommitVisiblePersistence(() => this.engine.registerSpec(actor, doc));
   }
 
-  private async withCommitVisiblePersistence<T extends { readonly ok: boolean }>(fn: () => Promise<T>): Promise<T> {
-    const preEngine = this.engine.exportPersistenceSnapshot();
-    const preSubsystems = this.subsystems.exportPersistenceSnapshot();
-    this.engine._setDeferOutboxWakeup(true);
-    try {
-      const res = await fn();
-      if (res.ok) {
-        this.store.persist(this.engine, this.subsystems);
+  withCommitVisiblePersistence<T extends { readonly ok: boolean }>(fn: () => T | Promise<T>, writeCompanion?: (result: T) => void): Promise<T> {
+    return this.engine._withWriteLock('__persist__', async () => {
+      if (this.committing) throw new Error('A persistent write cannot open a nested transaction.');
+      const rollback = this.captureRollback();
+      this.committing = true;
+      this.engine._setDeferOutboxWakeup(true);
+      try {
+        const result = await fn();
+        if (result.ok) this.store.persist(this.engine, this.subsystems, writeCompanion && (() => writeCompanion(result)));
+        else rollback();
+        return result;
+      } catch (error) {
+        rollback();
+        throw error;
+      } finally {
+        this.committing = false;
+        this.engine._setDeferOutboxWakeup(false);
         this.engine._flushPendingOutboxWakeups();
       }
-      return res;
-    } catch (err) {
-      // P-A4: Roll back in-memory outbox & state on SQLite persist failure so uncommitted facts are NEVER visible
+    });
+  }
+
+  private captureRollback(): () => void {
+    const preEngine = this.engine.exportPersistenceSnapshot();
+    const preSubsystems = this.subsystems.exportPersistenceSnapshot();
+    return () => {
       this.engine.hydrateFromPersistenceSnapshot(preEngine);
       this.subsystems.hydrateFromPersistenceSnapshot(preSubsystems);
-      throw err;
-    } finally {
-      this.engine._setDeferOutboxWakeup(false);
-    }
+      this.engine._discardPendingOutboxWakeups();
+    };
+  }
+
+  withSynchronousPersistence<T>(fn: () => T): T {
+    return this.engine._withSyncWriteLock(() => {
+      if (this.committing) throw new Error('A persistent write cannot open a nested transaction.');
+      const rollback = this.captureRollback();
+      try {
+        const result = fn();
+        this.store.persist(this.engine, this.subsystems);
+        return result;
+      } catch (error) {
+        rollback();
+        throw error;
+      }
+    });
   }
 
   async startRun(input: Parameters<TransactionalKernelEngine['startRun']>[0]) {
@@ -533,21 +497,15 @@ export class PersistentSqliteKernel {
   }
 
   async recordTelemetry(actor: ActorContext, events: readonly TelemetryEventInput[]) {
-    const res = await this.engine.recordTelemetry(actor, events);
-    if (res.ok) this.store.persist(this.engine, this.subsystems);
-    return res;
+    return this.withCommitVisiblePersistence(() => this.engine.recordTelemetry(actor, events));
   }
 
   enqueueEvalJob(input: Parameters<V2RuntimeSubsystems['enqueueEvalJob']>[0]) {
-    const job = this.subsystems.enqueueEvalJob(input);
-    this.store.persist(this.engine, this.subsystems);
-    return job;
+    return this.withSynchronousPersistence(() => this.subsystems.enqueueEvalJob(input));
   }
 
   leaseJob(jobId: string) {
-    const res = this.subsystems.leaseJob(jobId);
-    this.store.persist(this.engine, this.subsystems);
-    return res;
+    return this.withSynchronousPersistence(() => this.subsystems.leaseJob(jobId));
   }
 
   async commitJobResult(jobId: string, executionId: string, drafts: readonly CandidateVerdictDraft[]) {
@@ -559,9 +517,11 @@ export class PersistentSqliteKernel {
   }
 
   async runBackgroundErasureBatch(batchSize = 500) {
-    const res = await this.subsystems.runBackgroundErasureBatch(batchSize);
-    this.store.persist(this.engine, this.subsystems);
-    return res;
+    const result = await this.withCommitVisiblePersistence(async () => ({
+      ok: true,
+      value: await this.subsystems.runBackgroundErasureBatch(batchSize),
+    }));
+    return result.value;
   }
 
   close(): void {

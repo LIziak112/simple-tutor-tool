@@ -1,11 +1,12 @@
 import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { ATTEMPT_TIME_UP_GRACE_SEC } from '@tutor/contract';
+import { ATTEMPT_TIME_UP_GRACE_SEC, parseFrozenKernelInkDraft } from '@tutor/contract';
 import { studentStemMd } from '@tutor/md-dsl';
 import { makeLegacyInkEvidenceReaders } from './migrate-v2-ink-evidence.mjs';
-import { collectEvidence, reconcileEvidence } from './migrate-v2-semantic-evidence.mjs';
+import { collectEvidence, matchesOriginalHandwriting, reconcileEvidence } from './migrate-v2-semantic-evidence.mjs';
 import { decodeLegacyResponseAnswer, hasHandwritingOnlyAnswer } from './migrate-v2-response-answer.mjs';
+import { legacyResponseMetadata } from './migrate-v2-response-metadata.mjs';
 import { readLegacyAssignmentIds } from './migrate-v2-assignment-identities.mjs';
 import { frozenQuestionRevision } from '../apps/server/dist/learning-question-origin.js';
 
@@ -30,6 +31,8 @@ function deliveryExpectation(row, attemptClosed, individuallySubmitted) {
   return {
     kind: handwritingOnly || responseSubmitted && answer.kind === 'text' ? 'submitted' : attemptClosed ? 'explicit_blank' : 'draft',
     answer: answer.answer,
+    value: answer.value,
+    revision: nonnegative(row.answer_revision) || 1,
     handwritingOnly,
     invalid: answer.kind === 'unreadable' || responseSubmitted && answer.kind === 'empty' && Number(row.answered) === 1 && !handwritingOnly,
   };
@@ -50,11 +53,27 @@ export function collectLegacyExpectations(db, source, coordinates, hasTable) {
   const ink = makeLegacyInkEvidenceReaders(db, source, hasTable);
   const assignmentIds = readLegacyAssignmentIds(db);
   const readResponses = db.prepare('SELECT * FROM responses WHERE attempt_id=? ORDER BY rowid');
-  const readTeacher = db.prepare('SELECT teacher_id FROM students WHERE id=?');
+  const readLearner = db.prepare('SELECT * FROM students WHERE id=?');
+  const readTeacher = db.prepare('SELECT * FROM teachers WHERE id=?');
+  const readAssignment = db.prepare('SELECT * FROM assignments WHERE id=?');
+  const readAssignmentStudent = db.prepare('SELECT * FROM assignment_students WHERE assignment_id=? AND student_id=?');
+  const readCourse = db.prepare('SELECT * FROM courses WHERE id=?');
+  const readCourseStudent = db.prepare('SELECT * FROM course_students WHERE course_id=? AND student_id=?');
   return db.prepare('SELECT * FROM attempts ORDER BY started_at,id').all().map(attempt => {
     const mapped = coordinates[attempt.id];
-    const learner = readTeacher.get(attempt.student_id);
+    const learner = readLearner.get(attempt.student_id);
     const closed = ['submitted', 'graded'].includes(attempt.status) || attempt.submitted_at != null;
+    const teacher = learner?.teacher_id == null ? undefined : readTeacher.get(learner.teacher_id);
+    const teacherDisabled = Boolean(teacher?.disabled_at);
+    const loginDisabled = teacher?.account_kind === 'personal' ? teacherDisabled
+      : !learner?.link_enabled && !(learner?.password_enabled && learner?.login_name && learner?.password_hash);
+    const assignment = attempt.source_type === 'assignment' && attempt.assignment_id != null;
+    const course = ['course', 'lesson'].includes(attempt.source_type) && attempt.course_id != null;
+    const assignmentStudent = assignment ? readAssignmentStudent.get(attempt.assignment_id, attempt.student_id) : null;
+    const courseStudent = course ? readCourseStudent.get(attempt.course_id, attempt.student_id) : null;
+    const learnerRestricted = learner?.archived_at != null || loginDisabled
+      || !closed && (assignment && (readAssignment.get(attempt.assignment_id)?.deleted_at != null || !assignmentStudent || assignmentStudent.removed_at != null)
+        || course && (readCourse.get(attempt.course_id)?.archived_at != null || !courseStudent || courseStudent.removed_at != null));
     const responses = readResponses.all(attempt.id);
     const originals = ink.annotationRows(attempt.id);
     const questions = responses.map((row, index) => {
@@ -72,20 +91,21 @@ export function collectLegacyExpectations(db, source, coordinates, hasTable) {
       const versionDigest = typeof snapshot?.sourceMd === 'string'
         ? sha256(JSON.stringify([row.question_version ?? 0, snapshot.sourceMd])) : undefined;
       return { id: row.id, questionId: row.question_id, nodeId: mapped?.nodes?.[row.id], index, type: snapshot?.type, publicStem, options, versionDigest,
-        delivery, verdict, evidence, learning };
+        delivery, verdict, evidence, learning, legacyMetadata: legacyResponseMetadata(row, ink),
+        draftSavedAt: attempt.last_activity_at || attempt.started_at };
     });
     return { attemptId: attempt.id, runId: mapped?.runId, namespaceId: mapped?.namespaceId,
-      teacherId: learner?.teacher_id, studentId: attempt.student_id, closed, questions,
+      teacherId: learner?.teacher_id, studentId: attempt.student_id, closed, learnerRestricted, teacherDisabled, questions,
       assignmentId: attempt.source_type === 'assignment' ? assignmentIds.get(attempt.assignment_id) : null, courseId: attempt.course_id ?? null,
       time: legacyFocus(attempt.active_sec), deadline: deadlineExpectation(attempt), orphanAnnotations: originals.filter(original => !responses.some(row => row.id === original.question_revision_id)).map(row => row.id) };
   });
 }
 
-const categories = ['frozen_question', 'delivery', 'verdict', 'annotation', 'scratch', 'submitted_ink', 'learning_facts', 'deadline'];
+const categories = ['frozen_question', 'delivery', 'answer_draft', 'scratch_draft', 'verdict', 'annotation', 'scratch', 'submitted_ink', 'learning_facts', 'deadline'];
 const statuses = ['verified', 'not_applicable', 'insufficient_evidence', 'failed'];
 const isApplicable = (value, when = true) => when && value !== undefined;
 
-export async function reconcileLegacyExpectations(papers, http, toPublicId) {
+export async function reconcileLegacyExpectations(papers, http, toPublicId, probe) {
   const counts = Object.fromEntries(categories.map(category => [category, Object.fromEntries(statuses.map(name => [name, 0]))]));
   const differences = [];
   const claimedInk = new Map();
@@ -107,16 +127,29 @@ export async function reconcileLegacyExpectations(papers, http, toPublicId) {
     }
     const runPath = `/api/kernel/runs/${encodeURIComponent(runId)}`;
     const publicId = toPublicId(runId);
+    const read = async (paper, role, route, options) => {
+      const result = await http(paper, role, route, options);
+      if ((role === 'student' ? paper.learnerRestricted : paper.teacherDisabled) && [401, 403, 404].includes(result.status)) {
+        return { ...await probe(paper, role, route, options), denied: true };
+      }
+      return result;
+    };
     const [bootstrap, view, teacher, student] = await Promise.all([
-      http(paper, 'student', runPath + '/bootstrap'),
-      http(paper, 'student', runPath + '/view'),
-      http(paper, 'teacher', '/api/teacher/attempts/' + publicId),
-      http(paper, 'student', '/api/student/attempts/' + publicId + '/context'),
+      read(paper, 'student', runPath + '/bootstrap'),
+      read(paper, 'student', runPath + '/view'),
+      read(paper, 'teacher', '/api/teacher/attempts/' + publicId),
+      read(paper, 'student', '/api/student/attempts/' + publicId + '/context'),
     ]);
     const error = bootstrap.error ?? view.error ?? teacher.error ?? student.error;
     if (error) {
       add(paper, 'frozen_question', 'failed', error);
       continue;
+    }
+    if (paper.learnerRestricted && !bootstrap.denied) {
+      add(paper, 'frozen_question', 'failed', 'Student bootstrap grants access to a run whose source authorization was withdrawn');
+    }
+    if (paper.teacherDisabled && !teacher.denied) {
+      add(paper, 'frozen_question', 'failed', 'Teacher portal grants access to a disabled source account');
     }
     const release = teacher.data;
     const boot = bootstrap.data;
@@ -197,7 +230,54 @@ export async function reconcileLegacyExpectations(papers, http, toPublicId) {
       compare(paper, 'learning_facts', Object.values(surfaces).every(observed => same(observed.time, q.learning.time)
         && observed.studentFlag === q.learning.studentFlag && observed.changeCount === q.learning.changeCount),
       'Authorized student or teacher focus, flag, or answer-change count differs from the original response', q);
-      await reconcileEvidence(paper, q, surfaces, http,
+      if (q.legacyMetadata) {
+        const observed = await probe(paper, 'student', `/internal/learning/${encodeURIComponent(q.nodeId)}`);
+        compare(paper, 'learning_facts', same(observed.data?.legacyMetadata, q.legacyMetadata)
+          && (nonnegative(q.legacyMetadata.fields.hints_used) === null || row.hintsUsed === q.legacyMetadata.fields.hints_used),
+        'Original response metadata or projected hint count differs from the imported learning facts', q);
+      }
+      if (q.delivery.kind === 'draft') {
+        const target = `${runPath}/answer-drafts/${encodeURIComponent(q.nodeId)}/`;
+        const scalarSlot = node.slots.find(slot => slot.acceptKinds.includes('scalar'));
+        if (!q.delivery.invalid && scalarSlot) {
+          const route = target + encodeURIComponent(scalarSlot.slotId);
+          const scalar = await read(paper, 'student', route);
+          const original = q.delivery.value ?? null;
+          const saved = original === null ? undefined : await probe(paper, 'student',
+            `/internal/answer-draft/${encodeURIComponent(q.nodeId)}/${encodeURIComponent(scalarSlot.slotId)}`);
+          const matches = original === null ? scalar.data?.value === null && scalar.data.revision === 0
+            : same(original, scalar.data?.value) && scalar.data?.revision === q.delivery.revision
+              && (!q.draftSavedAt || saved?.savedAt === q.draftSavedAt);
+          if (original === null && matches) add(paper, 'answer_draft', 'not_applicable');
+          else compare(paper, 'answer_draft', matches, scalar.error ?? 'Scalar draft value, revision or saved time differs from the source', q);
+        }
+        const handwriting = q.evidence.handwriting;
+        const inkSlot = node.slots.find(slot => slot.artifactDriverId === 'ownclass.ink' && slot.acceptKinds.includes('artifact_ref'));
+        if (handwriting.kind === 'draft') {
+          const slotId = inkSlot && (inkSlot.acceptKinds.includes('scalar') ? inkSlot.slotId + '__ink' : inkSlot.slotId);
+          const draft = slotId ? await read(paper, 'student', target + encodeURIComponent(slotId)) : {};
+          const original = parseFrozenKernelInkDraft(draft.data?.value);
+          const validated = original && await probe(paper, 'student', `/internal/answer-ink/${encodeURIComponent(q.nodeId)}/${encodeURIComponent(slotId)}`);
+          compare(paper, 'answer_draft', Boolean(draft.data?.revision === handwriting.revision
+            && validated?.savedAt === handwriting.savedAt && same(original, validated?.ref)
+            && matchesOriginalHandwriting(validated?.data?.representation, validated?.bytes, handwriting)),
+          draft.error ?? 'Handwriting draft reference, save time, revision, vector or PNG differs from the source', q, handwriting.id);
+        } else if (inkSlot && handwriting.kind === 'absent') {
+          const slotId = inkSlot.acceptKinds.includes('scalar') ? inkSlot.slotId + '__ink' : inkSlot.slotId;
+          const draft = await read(paper, 'student', target + encodeURIComponent(slotId));
+          if (draft.data?.revision === 0 && draft.data.value === null) add(paper, 'answer_draft', 'not_applicable');
+          else add(paper, 'answer_draft', 'failed', draft.error ?? 'No original handwriting draft exists for this response', q);
+        }
+        const scratch = q.evidence.scratchDraft;
+        if (scratch && !scratch.ok) add(paper, 'scratch_draft', 'insufficient_evidence', scratch.reason, q);
+        else {
+          const observed = await read(paper, 'student', `/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(q.nodeId)}`);
+          const matches = same(scratch?.value ?? { revision: 0, document: null }, observed.data);
+          if (!scratch && matches) add(paper, 'scratch_draft', 'not_applicable');
+          else compare(paper, 'scratch_draft', matches, observed.error ?? 'Scratch draft document or revision differs from the original current version', q);
+        }
+      }
+      await reconcileEvidence(paper, q, surfaces, read,
         (category, status, reason, entityId, blocking) => add(paper, category, status, reason, q, entityId, blocking), claimedInk);
     }
   }

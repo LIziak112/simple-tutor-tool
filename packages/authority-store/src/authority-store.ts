@@ -126,6 +126,13 @@ CREATE TABLE IF NOT EXISTS run_erasure_origins (
   origin_erasure_seq INTEGER NOT NULL,
   created_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS erased_subject_owners (
+  namespace_id TEXT NOT NULL,
+  learner_opaque_id TEXT NOT NULL,
+  owner_key_hash TEXT NOT NULL,
+  PRIMARY KEY (namespace_id, learner_opaque_id)
+);
 `;
 
 export class SqliteAuthorityStore {
@@ -257,6 +264,52 @@ export class SqliteAuthorityStore {
       .prepare('SELECT origin_erasure_seq FROM run_erasure_origins WHERE run_id = ?')
       .get(runId) as { origin_erasure_seq: number } | undefined;
     return row?.origin_erasure_seq;
+  }
+
+  rememberErasedSubjectOwner(namespaceId: NamespaceId, learnerOpaqueId: ActorOpaqueId, ownerKeyHash: string): void {
+    this.runImmediate(db => {
+      db.prepare(`INSERT OR IGNORE INTO erased_subject_owners (namespace_id, learner_opaque_id, owner_key_hash)
+        VALUES (?, ?, ?)`).run(namespaceId, learnerOpaqueId, ownerKeyHash);
+      if (this.getErasedSubjectOwner(namespaceId, learnerOpaqueId) !== ownerKeyHash) {
+        throw new Error('Erased subject owner does not match the authority ledger.');
+      }
+    });
+  }
+
+  getErasedSubjectOwner(namespaceId: NamespaceId, learnerOpaqueId: ActorOpaqueId): string | undefined {
+    const value = this.requireDb().prepare(`SELECT owner_key_hash FROM erased_subject_owners
+      WHERE namespace_id = ? AND learner_opaque_id = ?`).pluck().get(namespaceId, learnerOpaqueId);
+    return value === undefined ? undefined : z.string().regex(/^[0-9a-f]{64}$/).parse(value);
+  }
+
+  listRunOrigins(namespaceId: NamespaceId, learnerOpaqueId: ActorOpaqueId): readonly { runId: RunId; originErasureSeq: number }[] {
+    return this.requireDb().prepare(`SELECT run_id AS runId, origin_erasure_seq AS originErasureSeq
+      FROM run_erasure_origins WHERE namespace_id = ? AND learner_opaque_id = ?`).all(namespaceId, learnerOpaqueId) as {
+      runId: RunId; originErasureSeq: number;
+    }[];
+  }
+
+  isRunErased(input: { namespaceId: NamespaceId; runId: RunId; learnerOpaqueId: ActorOpaqueId; originErasureSeq: number }): boolean {
+    return Boolean(this.requireDb().prepare(`SELECT 1 FROM erasure_ledger WHERE namespace_id = ?
+      AND ((scope_kind = 'run' AND run_id = ?)
+        OR (scope_kind = 'subject' AND learner_opaque_id = ? AND erased_through_seq >= ?)) LIMIT 1`)
+      .get(input.namespaceId, input.runId, input.learnerOpaqueId, input.originErasureSeq));
+  }
+
+  getRunTombstone(namespaceId: NamespaceId, runId: RunId, learnerOpaqueId: ActorOpaqueId) {
+    const row = z.object({ scope_kind: z.enum(['run', 'subject']), erased_through_seq: z.number().nullable() }).optional().parse(
+      this.requireDb().prepare(`SELECT ledger.scope_kind, ledger.erased_through_seq
+        FROM run_erasure_origins AS origin JOIN erasure_ledger AS ledger ON ledger.namespace_id = origin.namespace_id
+        WHERE origin.namespace_id = ? AND origin.run_id = ? AND origin.learner_opaque_id = ?
+          AND ((ledger.scope_kind = 'run' AND ledger.run_id = origin.run_id)
+            OR (ledger.scope_kind = 'subject' AND ledger.learner_opaque_id = origin.learner_opaque_id
+              AND ledger.erased_through_seq >= origin.origin_erasure_seq))
+        ORDER BY ledger.erased_through_seq DESC LIMIT 1`).get(namespaceId, runId, learnerOpaqueId),
+    );
+    if (row?.scope_kind === 'run') return { kind: 'run_erased' as const, runId };
+    if (row?.scope_kind === 'subject' && row.erased_through_seq !== null) {
+      return { kind: 'subject_erased' as const, learnerOpaqueId, erasedThroughSeq: row.erased_through_seq };
+    }
   }
 
   getCurrentIncarnation(): number {

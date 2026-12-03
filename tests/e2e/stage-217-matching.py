@@ -24,7 +24,13 @@ def check_student(context, case):
     def slot(n):
         return question.get_by_role("combobox", name=f"第 {n} 空配对选择", exact=True)
 
-    slot(1).select_option(case["submittedPairs"]["slot-1"])
+    expect(slot(3)).to_have_value("opt-7")
+    with page.expect_response(
+        lambda response: "/answer-drafts/" in response.url and response.request.method == "PUT"
+    ) as saved:
+        slot(1).select_option(case["submittedPairs"]["slot-1"])
+        slot(1).blur()
+    assert saved.value.ok, (saved.value.status, saved.value.text(), saved.value.request.post_data_json)
     expect(slot(2).locator('option[value="opt-2"]')).to_be_disabled()
     expect(page.get_by_text("草稿已存到本机", exact=True)).to_be_visible()
     page.reload()

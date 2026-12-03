@@ -233,23 +233,36 @@ test('Stage C Items 1+2+3+4 Complete E2E & Security Regressions', async () => {
     assert.equal(s2Wrong.data.questions.length, 0, 'Student 2 must NOT see Student 1 wrong questions');
 
     // ---- ITEM 3: Persisted Settings, Ink Profiles & Hashed API Token ----
-    const putInk = await app.request('http://localhost/api/teacher/ink-profiles', {
-      method: 'PUT',
+    const createInk = await app.request('http://localhost/api/teacher/ink-profiles', {
+      method: 'POST',
       headers: tHdr,
-      body: JSON.stringify({ profiles: [{ id: 'p1', name: 'Apple Pencil', smoothing: 0.6 }] }),
+      body: JSON.stringify({ name: 'Apple Pencil', config: { smoothing: 0.6 } }),
     });
+    assert.equal(createInk.status, 201);
+    const { data: profile } = await createInk.json();
+    const updateInk = () => app.request(`http://localhost/api/teacher/ink-profiles/${profile.id}`, {
+      method: 'PUT', headers: tHdr,
+      body: JSON.stringify({ revision: profile.revision, name: profile.name, config: { smoothing: 0.7 } }),
+    });
+    const putInk = await updateInk();
     assert.equal(putInk.status, 200);
+    const { data: updatedProfile } = await putInk.json();
+    assert.equal(updatedProfile.revision, profile.revision + 1);
+    assert.equal(updatedProfile.config.smoothing, 0.7);
+    assert.equal((await updateInk()).status, 409);
     const getInk = await (await app.request('http://localhost/api/teacher/ink-profiles', { headers: { Cookie: tCookie } })).json();
-    assert.equal(getInk.data.profiles.length, 1);
+    assert.deepEqual(getInk.data.profiles, [updatedProfile]);
 
+    const feedback = { practiceFeedbackPolicy: 'after_attempt', studentSelfReviewEnabled: false };
     const putFb = await app.request('http://localhost/api/teacher/settings/practice-feedback', {
       method: 'PUT',
       headers: tHdr,
-      body: JSON.stringify({ mode: 'after_submit', showAnswer: false }),
+      body: JSON.stringify(feedback),
     });
     assert.equal(putFb.status, 200);
     const getFb = await (await app.request('http://localhost/api/teacher/settings/practice-feedback', { headers: { Cookie: tCookie } })).json();
-    assert.equal(getFb.data.mode, 'after_submit');
+    assert.equal(getFb.data.practiceFeedbackPolicy, feedback.practiceFeedbackPolicy);
+    assert.equal(getFb.data.studentSelfReviewEnabled, feedback.studentSelfReviewEnabled);
 
     const genTok = await app.request('http://localhost/api/teacher/api-token', { method: 'POST', headers: tHdr, body: '{}' });
     assert.equal(genTok.status, 200);

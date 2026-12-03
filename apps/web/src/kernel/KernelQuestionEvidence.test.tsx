@@ -2,7 +2,7 @@
 import type { RunId } from '@learning-kernel/core';
 import { OwnClassKernelClient } from '@ownclass/web-sdk';
 import type { ScratchEvidence } from '@tutor/contract';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
 import { KernelScratchpadPanel, KernelSealedScratchpad } from './KernelScratchpadPanel.js';
@@ -83,5 +83,65 @@ it('does not replace another tab’s paper when the cloud read finishes', async 
     expect(window.localStorage.getItem(key)).toBe(newDraft);
   } finally {
     window.localStorage.removeItem(key);
+  }
+});
+
+it('rebases pending circles once and keeps the strokes from both revisions', async () => {
+  const stroke = (strokeId: string) => ({
+    strokeId, tool: 'pen', color: '#1d4ed8', width: 6,
+    points: [{ x: 10, y: 10, pressure: 1, timestampMs: 0 }],
+  });
+  const localStroke = stroke('local-stroke');
+  const remoteStroke = stroke('remote-stroke');
+  const scope = 'annotation-conflict';
+  const key = 'ownclass:question-ink:v1:' + JSON.stringify([scope, runId, nodeId]);
+  const confirmed = { kind: 'native', revision: 1, anchor: nodeId, marks: [], strokes: [] };
+  localStorage.setItem(key, JSON.stringify({
+    confirmed, pending: { draft: { ...confirmed, strokes: [localStroke] }, mutationId: crypto.randomUUID() },
+  }));
+  const cloud = () => Response.json({ ok: true, value: {
+    revision: 2, draft: { anchorTargetId: nodeId, strokes: [remoteStroke] },
+  } });
+  const fetchImpl = vi.fn<typeof fetch>()
+    .mockImplementationOnce(async () => cloud())
+    .mockImplementationOnce(async () => Response.json({ ok: false, value: { status: 'revision_conflict', latestRevision: 2 } }, { status: 409 }))
+    .mockImplementationOnce(async () => cloud())
+    .mockImplementationOnce(async () => Response.json({ ok: true, value: { status: 'saved', newRevision: 3, replayed: false } }));
+  const client = new OwnClassKernelClient({ baseUrl: '', fetchImpl });
+  try {
+    render(<KernelAnnotationPanel runId={runId} nodeId={nodeId} client={client} readOnly={false} draftScope={scope} onClose={() => {}} />);
+    await screen.findByText('题干圈画已保存');
+    expect(JSON.parse(String(fetchImpl.mock.calls[3]?.[1]?.body))).toMatchObject({
+      expectedRevision: 2, draft: { strokes: [remoteStroke, localStroke] },
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+  } finally {
+    localStorage.removeItem(key);
+  }
+});
+
+it('leaves a conflicting scratchpad pending until the learner chooses a revision', async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+  const scope = 'scratch-conflict';
+  const key = 'ownclass:scratchpad:v1:' + JSON.stringify([scope, nodeId]);
+  const local = { ...note, background: 'line' };
+  localStorage.setItem(key, JSON.stringify({ revision: 1, document: local, mutationId: crypto.randomUUID() }));
+  const fetchImpl = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ ok: true, value: { revision: 2, document: note } }))
+    .mockResolvedValueOnce(Response.json({ ok: true, value: { status: 'saved', newRevision: 3 } }));
+  vi.stubGlobal('fetch', fetchImpl);
+  let flush: (() => Promise<boolean>) | undefined;
+  try {
+    render(<KernelScratchpadPanel runId={runId} nodeId={nodeId} scope={scope} inputEnabled onSettling={value => { flush = value; }} />);
+    const overwrite = await screen.findByRole('button', { name: '用本机演算纸覆盖云端' });
+    expect(await flush?.()).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    fireEvent.click(overwrite);
+    await screen.findByText('本机已存 · 云端已确认 v3');
+    expect(JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body))).toMatchObject({
+      expectedRevision: 2, document: local,
+    });
+  } finally {
+    localStorage.removeItem(key);
   }
 });

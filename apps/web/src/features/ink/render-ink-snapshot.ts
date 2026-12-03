@@ -26,7 +26,7 @@ export function planInkSnapshot(
 export async function renderInkSnapshot(doc: InkDoc): Promise<Blob> {
   if (doc.engine === "excalidraw") {
     const { renderExcalidrawSnapshot } = await import(
-      "./engine/excalidraw-adapter"
+      "./engine/excalidraw-adapter.ts"
     );
     return renderExcalidrawSnapshot(doc);
   }

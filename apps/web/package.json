@@ -8,7 +8,7 @@
     "dev:ink-feel": "node scripts/ink-feel-server.mjs",
     "build": "vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "node --max-old-space-size=4096 ../../node_modules/typescript/bin/tsc --noEmit -p tsconfig.app.json && node --max-old-space-size=4096 ../../node_modules/typescript/bin/tsc --noEmit -p tsconfig.feature-tests.json"
   },
   "dependencies": {
     "@codemirror/lang-markdown": "^6.5.2",
