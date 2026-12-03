@@ -1278,6 +1278,23 @@ test('native #212 browser retries a durable formal submission after storage and 
   assert.equal((await f.view(runId)).nodes[node.nodeId].attempts.flatMap(attempt => attempt.deliveries).length, 1);
 });
 
+test('native #214 browser eraser cancel restores the exact formal ink snapshot', { skip: !browserEnabled }, async t => {
+  const f = await fixture(t);
+  const { runId } = await f.student(`/api/student/assignments/${oldId(2)}/attempt`, { redo: true });
+  const node = findQuestion(await f.boot(runId), 'q1');
+  const python = process.platform === 'win32' ? 'py.exe' : 'python3';
+  const browser = spawnSync(python, ['tests/e2e/native-formal-ink-browser.py'], {
+    encoding: 'utf8', timeout: 45000,
+    env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+    input: JSON.stringify({
+      mode: 'eraser-cancel', chromium: process.env.W3_CHROMIUM ?? '/usr/bin/chromium', origin: f.origin(),
+      token: 'wave3-synthetic-student', runId, nodeId: node.nodeId,
+    }),
+  });
+  if (browser.stdout) process.stdout.write(browser.stdout);
+  assert.equal(browser.status, 0, browser.error?.message ?? browser.stderr);
+});
+
 async function stageQuestionInkFixture(t) {
   const f = await fixture(t, source => {
     const db = new Database(path.join(source, 'tutor.db'));

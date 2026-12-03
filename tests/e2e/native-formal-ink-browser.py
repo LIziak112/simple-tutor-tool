@@ -239,9 +239,91 @@ def check_durable_replay(case):
         browser.close()
 
 
+def check_eraser_cancel(case):
+    origin = case["origin"]
+    assert urlsplit(origin).hostname == "127.0.0.1"
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, executable_path=case["chromium"], chromium_sandbox=True)
+        try:
+            context = browser.new_context(service_workers="block", viewport={"width": 1440, "height": 950})
+            context.route("**/*", lambda route: route.continue_()
+                          if route.request.url.startswith(origin + "/") else route.abort())
+            assert context.request.post(
+                origin + "/api/auth/student-link-login", data={"loginToken": case["token"]},
+            ).ok
+            page = context.new_page()
+            page.goto(origin + "/s/runs/" + case["runId"])
+            question = page.locator("#node-" + case["nodeId"])
+            pad = question.locator('[data-tool-surface="ownclass.ink"]')
+            canvas = pad.locator("canvas")
+
+            def open_pad():
+                question.get_by_role("button", name="手写作答", exact=True).click()
+                canvas.scroll_into_view_if_needed()
+
+            def snapshot():
+                # Reading the interactive canvas repeatedly can change Chromium's raster backend.
+                return canvas.evaluate("""source => {
+                    const copy = document.createElement('canvas');
+                    copy.width = source.width;
+                    copy.height = source.height;
+                    const ctx = copy.getContext('2d', { willReadFrequently: true });
+                    ctx.drawImage(source, 0, 0);
+                    const rgba = ctx.getImageData(0, 0, copy.width, copy.height).data;
+                    let pixels = 0;
+                    for (let i = 3; i < rgba.length; i += 4) if (rgba[i]) pixels++;
+                    return { png: copy.toDataURL(), pixels };
+                }""")
+
+            def begin_stroke(dx, dy):
+                box = canvas.bounding_box()
+                assert box is not None
+                x, y = box["x"] + 70, box["y"] + 65
+                page.mouse.move(x, y)
+                page.mouse.down()
+                page.mouse.move(x + dx, y + dy, steps=8)
+
+            open_pad()
+            assert snapshot()["pixels"] == 0
+            begin_stroke(66, 20)
+            assert snapshot()["pixels"] > 0
+            page.mouse.up()
+            saved = snapshot()
+            assert saved["pixels"] > 0
+            page.reload()
+            open_pad()
+            assert snapshot() == saved
+
+            pad.get_by_role("button", name="橡皮擦", exact=True).click()
+            canvas.evaluate("""el => el.addEventListener('pointerdown',
+                event => { el.dataset.testPointerId = event.pointerId; }, { once: true })""")
+            begin_stroke(12, 3)
+            assert snapshot()["pixels"] == 0
+            canvas.evaluate("""el => el.dispatchEvent(new PointerEvent('pointercancel',
+                { pointerId: Number(el.dataset.testPointerId), pointerType: 'mouse', bubbles: true }))""")
+            page.mouse.up()
+            assert snapshot() == saved
+            page.reload()
+            open_pad()
+            assert snapshot() == saved
+
+            pad.get_by_role("button", name="橡皮擦", exact=True).click()
+            begin_stroke(12, 3)
+            page.mouse.up()
+            assert snapshot()["pixels"] == 0
+            page.reload()
+            open_pad()
+            assert snapshot()["pixels"] == 0
+            print(f"Chromium: cancel restored byte-identical PNG ({saved['pixels']} pixels); confirmed erase survived reload.")
+        finally:
+            browser.close()
+
+
 if __name__ == "__main__":
     case = json.load(sys.stdin)
     if case.get("mode") == "durable-replay":
         check_durable_replay(case)
+    elif case.get("mode") == "eraser-cancel":
+        check_eraser_cancel(case)
     else:
         check_formal_ink(case)
