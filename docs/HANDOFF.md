@@ -63,3 +63,57 @@
   - 15 个 Workspace 全仓 `npm run typecheck` + 前后端生产构建：PASS
   - 前端全量 Vitest 单元测试：**452 / 452 套测试文件（4139 / 4139 条测试用例）100% 通过**
   - 跨四端 CDP 真机视觉回归：**36 / 36 张 2x Retina 截图通过（`fixedDrift === 0px`、深夜 `--paper-surface === #F1EFE9`、零横向溢出、零工程黑话外泄）**
+
+## Repowise 架构整洁度第一轮（2026-12-04）
+
+本地分支 `refactor/v3-repowise-wave1`，基线为 `v3` 的 `015e39f8`，代码终点为 `1adbcc1a`。死代码队列的 62 项均为中置信度，高置信度和可直接删除项均为 0。本轮清理 0 项，选取了 3 个未锁定、具有高置信度机械配方的生产文件。
+
+### 原子提交与验证
+
+分数取自各切片的 `repowise health --score <path> --against v3`。每个切片均先在原实现上跑通新增表征测试，再重构并重跑关联测试。
+
+| 本地提交 | 文件 | 重构前 | 重构后 | 验证的行为 |
+| --- | --- | ---: | ---: | --- |
+| `2de5737e` | `apps/web/src/features/markdown/remark/remark-directive-host.ts` | 8.75 | 10.00 | 提取指令编号逻辑，保留原有属性和分组计数 |
+| `2de5737e` | `apps/web/src/features/markdown/remark/remark-directive-host.test.ts` | 新增 | 10.00 | 编号、渲染及消费方共 73 个测试通过 |
+| `1a4ba812` | `packages/ownclass-web-sdk/src/registries/slot-input-registry.ts` | 8.06 | 8.75 | 复用字符串列表读取，保留选项顺序、重复值以及知识点的空白过滤规则 |
+| `1a4ba812` | `packages/ownclass-web-sdk/tests/slot-input-registry.test.mjs` | 10.00 | 10.00 | 4 个 SDK 测试与 6 个学生端、教师端关联测试通过 |
+| `1adbcc1a` | `apps/authoring-studio/src/index.ts` | 9.23 | 10.00 | 提取冻结内容条目组装，保留空字段省略规则及 JCS 摘要 |
+| `1adbcc1a` | `tests/e2e/plane3-ui-extraction.test.mjs` | 9.70 | 9.70 | 显式空笔迹覆盖、可选字段及固定摘要得到验证，4 个端到端测试通过 |
+
+### 全仓状态与门禁
+
+下表比较基线与第三个代码提交的索引快照。`get_change_risk(v3..HEAD)` 对本轮改动报告 2 项消除、1 项改善、新增和恶化均为 0。按基线代码行数加权的变更结构分从 9.33 升至 9.75。
+
+| `repowise status` 指标 | `015e39f8` | `1adbcc1a` |
+| --- | ---: | ---: |
+| 健康分析文件 | 1898 | 1899 |
+| 全仓平均健康分 / 热点健康分 | 8.53 / 4.92 | 8.53 / 4.92 |
+| 未关闭健康问题 | 1802 | 1800 |
+| 未使用导出 / 不可达文件候选 | 49 / 13 | 49 / 13 |
+| Wiki 总页数 / 标记待刷新的页数 | 1513 / 0 | 1514 / 9 |
+
+代码、契约与死代码索引已同步。9 个待刷新页为 5 个模块页、3 个入门页和 1 个仓库概览页。
+
+| 门禁 | 三个切片及最终复核 |
+| --- | --- |
+| `npm run build` | 全部通过 |
+| `npm run gate:all` | 全部通过，32 个锁定文件校验通过 |
+| `npm run gate:repowise` | 全部通过，每次提交后另以 `v3...HEAD` 复核已提交差异 |
+
+### 下一轮优先目标
+
+按代码终点的高置信度重构队列筛选，下列三个文件均在锁定清单之外。
+
+| 优先级 | 文件与函数 | 配方与需要保留的行为 |
+| ---: | --- | --- |
+| 1 | `packages/md-dsl/src/v2/parse.ts` · `parseLessonDocument` | `refac4_ed921ab46558eeff7f41`，提取讲练单元关联本篇标题的逻辑 |
+| 2 | `packages/contract/src/review-pack.ts` · `renderReviewPackPrompt` | `refac4_ca85a7812599e6a28ea7`，提取使用说明的组装，保留缺失附件提示 |
+| 3 | `packages/authority-store/src/recovery-coordinator.ts` · `restoreFromManifest` | `refac4_5fc288cdfca78affdbda`，先验证参与存储恢复失败时的回滚及擦除顺序，再提取恢复步骤 |
+
+### 需人工 CCR 审批项
+
+| 受控文件 | 留待审批事项 |
+| --- | --- |
+| `packages/kernel-core/src/transition-policy.ts` | `evaluate` 有中置信度提取配方 `refac4_0dd3c9a2a998bcb472f7`。改动状态转移策略需要人工批准 CCR。 |
+| `packages/kernel-runtime/src/sqlite-store.ts` | 已核实在锁定清单内，本次查询未给出具体提取配方。存储实现的后续改动同样需要人工批准 CCR。 |
