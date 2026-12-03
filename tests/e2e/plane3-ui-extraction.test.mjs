@@ -177,6 +177,24 @@ test('extensions/* (handwriting / annotation / scratchpad): strict 3-mode paired
   unmountSp();
 });
 
+test('authoring preserves the canonical plain item when an empty diagram overrides session ink', () => {
+  const studio = new AuthoringStudioSession();
+  studio.diagramEngine.onPointerDown({ pointerId: 1, pointerType: 'pen', x: 1, y: 2, pressure: 0.5, timestampMs: 1 }, 0);
+  studio.diagramEngine.onPointerUp(1);
+
+  const result = studio.compileAndLint({
+    namespaceId: 'default', ownerPrincipalId: 'author_1', itemId: 'q_plain', version: '1.0.0',
+    stemMarkdown: '  Question  ', referenceSolutionMarkdown: '', groundingExcerpt: '', diagramStrokes: [],
+    nowIso: '2026-11-26T00:00:00.000Z',
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.item.publicPayload, { stemMd: 'Question', diagramStrokes: [] });
+  assert.equal(Object.hasOwn(result.item, 'grounding'), false);
+  assert.equal(Object.hasOwn(result.item, 'restrictedAssets'), false);
+  assert.equal(result.contentDigest, 'sha256:jcs-v1:b5e6f415fa07c5f94327a6e350e8c0bc39522c76807df918976d111898ec00e7');
+});
+
 test('apps/authoring-studio: isolated CMS composes ink-kit and produces linted grounded ContentItem', () => {
   const studio = new AuthoringStudioSession();
   studio.diagramEngine.onPointerDown({ pointerId: 1, pointerType: 'pen', x: 1, y: 2, pressure: 0.5, timestampMs: 1 }, 0);
