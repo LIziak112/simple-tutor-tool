@@ -2,7 +2,9 @@ import { annotationDocSchema, annotationPhaseSchema, historicalAnnotationSchema 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { Hono } from 'hono';
+import { z } from 'zod';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import {
   KERNEL_ID_PATTERN,
@@ -23,13 +25,102 @@ import {
   type ErasureScope,
   type ErasureLedgerRecord,
 } from '@ownclass/authority-store';
-import { SqliteAnnotationStore } from '@ownclass/annotation-store';
+import {
+  SqliteAnnotationStore,
+  type MergeAnnotationDraftResult,
+  type VersionedAnnotationDraft,
+} from '@ownclass/annotation-store';
 import {
   AuthorityBackedToolExecutor,
   ExplorationTrailViewSchema,
   SqliteCognitiveStore,
   evaluateIttPromotionGate,
 } from '@ownclass/cognitive-core';
+
+const annotationAnchor = z.string().min(1);
+const textMarks = z.array(z.strictObject({
+  id: z.string(),
+  kind: z.enum(['highlight', 'callout', 'underline']),
+  range: z.tuple([z.number(), z.number()]),
+  note: z.string().optional(),
+}));
+const inkStroke = z.strictObject({
+  strokeId: z.string().min(1),
+  tool: z.enum(['pen', 'highlighter']),
+  color: z.string(),
+  width: z.number().positive(),
+  points: z.array(z.strictObject({
+    x: z.number(), y: z.number(), pressure: z.number(), timestampMs: z.number(),
+  })).min(1),
+  layoutRevision: z.number().int().nonnegative().optional(),
+  deleted: z.boolean().optional(),
+});
+const inkStrokes = z.array(inkStroke);
+const legacyTextAnnotation = z.strictObject({ anchorTargetId: annotationAnchor, marks: textMarks });
+const extensionInkAnnotation = z.strictObject({ anchorTargetId: annotationAnchor, marks: inkStrokes.min(1) });
+const nativeInkAnnotation = z.strictObject({
+  anchorTargetId: annotationAnchor,
+  logicalWidth: z.literal(1000).optional(),
+  marks: textMarks.optional(),
+  strokes: z.array(inkStroke.extend({
+    placement: z.strictObject({
+      key: z.string().regex(/^sha256:jcs-v1:[a-f0-9]{64}$/),
+      x: z.number(), y: z.number(), width: z.number().positive(), height: z.number().positive(),
+    }).optional(),
+  })),
+});
+
+const declaredAnnotationFormat = z.object({
+  anchorTargetId: annotationAnchor,
+  format: z.string().min(1).refine(format => format.trim() === format),
+  marks: z.array(z.unknown()),
+});
+
+function canReplaceOpaqueAnnotation(previous: VersionedAnnotationDraft, request: VersionedAnnotationDraft) {
+  if (previous.payloadSchemaVersion !== request.payloadSchemaVersion) return false;
+  if (isDeepStrictEqual(previous.draft, request.draft)) return true;
+
+  const existing = declaredAnnotationFormat.safeParse(previous.draft);
+  const incoming = declaredAnnotationFormat.safeParse(request.draft);
+  return existing.success && incoming.success
+    && existing.data.format === incoming.data.format
+    && existing.data.anchorTargetId === incoming.data.anchorTargetId;
+}
+
+function decodeNativeAnnotation(record: VersionedAnnotationDraft) {
+  if (record.payloadSchemaVersion !== 1) return undefined;
+  const native = nativeInkAnnotation.safeParse(record.draft);
+  if (native.success) return native.data;
+  // An empty marks array is ambiguous. Keep it on the text side; ink can be
+  // cleared explicitly via top-level strokes: [] or marked deleted by the extension.
+  const text = legacyTextAnnotation.safeParse(record.draft);
+  if (text.success) return { ...text.data, strokes: undefined, logicalWidth: undefined };
+  const extension = extensionInkAnnotation.safeParse(record.draft);
+  if (extension.success) return {
+    anchorTargetId: extension.data.anchorTargetId, marks: undefined, strokes: extension.data.marks, logicalWidth: undefined,
+  };
+  return undefined;
+}
+
+function mergeNativeAnnotation(previous: VersionedAnnotationDraft, request: VersionedAnnotationDraft): MergeAnnotationDraftResult {
+  const existing = decodeNativeAnnotation(previous);
+  const incoming = decodeNativeAnnotation(request);
+  // Same protocol version does not identify the extension's document format.
+  if (!existing && !incoming && canReplaceOpaqueAnnotation(previous, request)) {
+    return { status: 'merged', draft: request.draft };
+  }
+  if (!existing || !incoming || existing.anchorTargetId !== incoming.anchorTargetId) {
+    return { status: 'draft_format_conflict' };
+  }
+  const marks = incoming.marks ?? existing.marks;
+  const strokes = incoming.strokes ?? existing.strokes;
+  if (marks === undefined || strokes === undefined) return { status: 'merged', draft: request.draft };
+  const logicalWidth = incoming.logicalWidth ?? existing.logicalWidth;
+  return { status: 'merged', draft: {
+    anchorTargetId: incoming.anchorTargetId, marks, strokes,
+    ...(logicalWidth === undefined ? {} : { logicalWidth }),
+  } };
+}
 
 function checkedHistoricalAnnotation(raw: unknown, requestedPhase: 'scratch' | 'correction') {
   if (raw === undefined) return {};
@@ -363,10 +454,17 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       expectedRevision,
       mutationId,
       payloadSchemaVersion,
-      ...(historical ? { initialRevision: historical.sourceRevision } : {}),
+      ...(historical
+        ? { initialRevision: historical.sourceRevision }
+        : { mergeDraft: (previous: VersionedAnnotationDraft) => mergeNativeAnnotation(previous, { payloadSchemaVersion, draft }) }),
       draft,
       nowMs: nowMs(),
     });
+    if (res.status === 'draft_format_conflict') {
+      return c.json({ ok: false, error: {
+        code: 'CONCURRENCY_CONFLICT', message: 'Existing annotation draft is incompatible with this edit.', retryable: false,
+      } }, 409);
+    }
     const status: ContentfulStatusCode = res.status === 'saved' ? 200 : 409;
     return c.json({ ok: res.status === 'saved', value: res }, status);
   });

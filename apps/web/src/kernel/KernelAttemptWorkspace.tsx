@@ -56,6 +56,7 @@ import {
   type KernelToolExtra,
 } from './react-registries.js';
 import { createReactSlotInputRegistry } from './slot-input-renderers.js';
+import { KernelSealedScratchpad, useStudentScratchEvidence } from './KernelScratchpadPanel.js';
 import { ToolMountHost, ToolSurfaceHost } from './ToolMountHost.js';
 
 let materialInkStore: BrowserIndexedDbOfflineStore | undefined;
@@ -336,6 +337,11 @@ function AttemptWorkspace({
   const [view, setView] = useState<ProjectedView | null>(() =>
     initialView?.runId === runId ? initialView : null
   );
+  const scratchWrites = useRef(new Map<string, Promise<void>>());
+  const deliveryIds = spec.nodes.flatMap(({ nodeId }) =>
+    view?.nodes?.[nodeId]?.attempts?.at(-1)?.deliveries.map((delivery) => delivery.factId) ?? []);
+  const scratchHistory = useStudentScratchEvidence(runId,
+    readOnly || deliveryIds.length > 0 ? JSON.stringify(deliveryIds) : null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const inFlightLocksRef = useRef<Set<string>>(new Set());
@@ -594,6 +600,8 @@ function AttemptWorkspace({
       }
 
       if (!journal) {
+        await scratchWrites.current.get(nodeId);
+        if (!mounted.current) return;
         if (failedDraftWrites.current.size) throw new Error('请先重试保存本机草稿。');
         const entries: Extract<SubmissionJournal, { state: 'prepared' }>['entries'] = [];
         for (const slot of nodeSpec.slots) {
@@ -987,9 +995,21 @@ function AttemptWorkspace({
               readOnly: !canWrite,
               role: 'student' as const,
             };
+            const annotationTargetId = 'question-annotation-target-' + nodeSpec.nodeId;
+            const scratchEvidence = scratchHistory.evidence?.get(nodeSpec.nodeId);
             const toolExtra: KernelToolExtra = {
               runId,
               client,
+              annotationTargetId,
+              scratchScope: localScope,
+              scratchBusy: pendingKeys.has('submit:' + nodeSpec.nodeId),
+              onScratchSettling: (write) => {
+                const writes = scratchWrites.current;
+                writes.set(nodeSpec.nodeId, write);
+                void write.then(() => {
+                  if (writes.get(nodeSpec.nodeId) === write) writes.delete(nodeSpec.nodeId);
+                });
+              },
               workspaceReadOnly: readOnly,
               nodeId: nodeSpec.nodeId,
               initialInkDoc: inkDrafts[inkDraftKey],
@@ -1062,19 +1082,50 @@ function AttemptWorkspace({
                   />
                 </div>
 
-                {/* Primary Question Stem */}
-                {stemItem ? (
-                  <BlockHost
-                    itemId={stemItem.itemId}
-                    itemVersion={stemItem.version}
-                    className="relative text-[15px] leading-[1.7] text-foreground"
-                  >
-                    {SHARED_BLOCK_REGISTRY.render({
-                      item: stemItem,
-                      mode: readOnly ? 'readonly' : 'interactive',
-                    })}
-                  </BlockHost>
-                ) : null}
+                <div id={annotationTargetId} className="relative space-y-4">
+                  {/* Primary Question Stem */}
+                  {stemItem ? (
+                    <BlockHost
+                      itemId={stemItem.itemId}
+                      itemVersion={stemItem.version}
+                      className="relative text-[15px] leading-[1.7] text-foreground"
+                    >
+                      {SHARED_BLOCK_REGISTRY.render({
+                        item: stemItem,
+                        mode: readOnly ? 'readonly' : 'interactive',
+                      })}
+                    </BlockHost>
+                  ) : null}
+
+                  {/* Pluggable Slot Inputs */}
+                  <div className="space-y-4 pt-1">
+                    {nodeSpec.slots
+                      .filter((s) => s.acceptKinds.includes('scalar'))
+                      .map((slot) => {
+                        const draftKey = `${nodeSpec.nodeId}:${slot.slotId}`;
+                        const slotItem = slot.itemRef
+                          ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
+                          : primaryItem;
+                        const slotMeta = parseQuestionSlotMeta(slotItem);
+                        return (
+                          <div key={slot.slotId}>
+                            {SHARED_SLOT_INPUT_REGISTRY.render({
+                              nodeId: nodeSpec.nodeId,
+                              slot,
+                              item: slotItem,
+                              meta: slotMeta,
+                              value: scalarDrafts[draftKey] ?? '',
+                              disabled: !canWrite,
+                              onChange: (nextVal) => {
+                                setScalarDrafts((prev) => ({ ...prev, [draftKey]: nextVal }));
+                                storeDraft('scalar', draftKey, nextVal);
+                              },
+                            })}
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
 
                 {/* Block Overlay Tool Surface (Annotation Panel) */}
                 <ToolSurfaceHost<KernelToolExtra>
@@ -1086,34 +1137,7 @@ function AttemptWorkspace({
                   extra={toolExtra}
                 />
 
-                {/* Pluggable Slot Inputs */}
-                <div className="space-y-4 pt-1">
-                  {nodeSpec.slots
-                    .filter((s) => s.acceptKinds.includes('scalar'))
-                    .map((slot) => {
-                      const draftKey = `${nodeSpec.nodeId}:${slot.slotId}`;
-                      const slotItem = slot.itemRef
-                        ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
-                        : primaryItem;
-                      const slotMeta = parseQuestionSlotMeta(slotItem);
-                      return (
-                        <div key={slot.slotId}>
-                          {SHARED_SLOT_INPUT_REGISTRY.render({
-                            nodeId: nodeSpec.nodeId,
-                            slot,
-                            item: slotItem,
-                            meta: slotMeta,
-                            value: scalarDrafts[draftKey] ?? '',
-                            disabled: !canWrite,
-                            onChange: (nextVal) => {
-                              setScalarDrafts((prev) => ({ ...prev, [draftKey]: nextVal }));
-                              storeDraft('scalar', draftKey, nextVal);
-                            },
-                          })}
-                        </div>
-                      );
-                    })}
-
+                <div className="space-y-4">
                   {/* Inline Tool Surface (InkPad Canvas) */}
                   <ToolSurfaceHost<KernelToolExtra>
                     mount="slot-inline"
@@ -1124,6 +1148,14 @@ function AttemptWorkspace({
                     extra={toolExtra}
                   />
                 </div>
+
+                {scratchEvidence && (readOnly || (nodeView.attempts?.at(-1)?.deliveries.length ?? 0) > 0) ? (
+                  <KernelSealedScratchpad evidence={scratchEvidence} />
+                ) : null}
+
+                {idx === 0 && scratchHistory.error ? (
+                  <p role="status" className="text-xs text-muted-foreground">随交演算纸记录暂时无法读取。</p>
+                ) : null}
 
                 {/* Kernel-Projected Feedback & Reference Comparison */}
                 {nodeView.feedback ? (

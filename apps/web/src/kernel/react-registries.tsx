@@ -15,12 +15,13 @@ import {
   ToolMountRegistry,
 } from '@ownclass/web-sdk';
 import { slotNumberedContentOf } from '@tutor/md-dsl';
-import { Highlighter, PenLine, Sparkles } from 'lucide-react';
+import { Highlighter, NotebookPen, PenLine, Sparkles } from 'lucide-react';
 import { Fragment, type ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
-import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
+import { KernelAnnotationPanel, optionInkAnchor, questionInkAnchor } from './KernelAnnotationPanel.js';
 import { KernelInkPad, type KernelInkDoc } from './KernelInkPad.js';
+import { KernelScratchpadPanel } from './KernelScratchpadPanel.js';
 import { extractNestedBlockItems, toSafePublicProps } from './ownclass-registries.js';
 
 export interface KernelToolExtra {
@@ -28,6 +29,10 @@ export interface KernelToolExtra {
   readonly client?: OwnClassKernelClient;
   readonly workspaceReadOnly?: boolean | undefined;
   readonly nodeId?: string;
+  readonly annotationTargetId?: string | undefined;
+  readonly scratchScope?: string | undefined;
+  readonly scratchBusy?: boolean | undefined;
+  readonly onScratchSettling?: ((pending: Promise<void>) => void) | undefined;
   readonly scalarValue?: unknown;
   readonly onScalarChange?: (val: unknown) => void;
   readonly onInkChange?: (doc: KernelInkDoc) => void;
@@ -168,14 +173,16 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
         typeof props['stemMd'] === 'string' ? props['stemMd'] : '';
       const options = Array.isArray(props['options'])
         ? (props['options'] as string[])
-        : undefined;
+        : [];
       return (
         <div className="space-y-2" data-block-kind={ctx.item.kind}>
-          <RichMarkdown source={stemMd} />
-          {options && options.length > 0 ? (
+          <div data-question-ink-anchor={questionInkAnchor(ctx.item, 'stem', stemMd)}>
+            <RichMarkdown source={stemMd} />
+          </div>
+          {options.length > 0 ? (
             <ul className="space-y-1 pl-4 text-sm">
               {options.map((opt, idx) => (
-                <li key={idx} className="flex gap-2">
+                <li key={idx} data-question-ink-anchor={optionInkAnchor(ctx.item, options, idx)} className="flex gap-2">
                   <span className="font-mono font-semibold">
                     {String.fromCharCode(65 + idx)}.
                   </span>
@@ -261,6 +268,7 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
     surfaceMount: 'block-overlay',
     activationMode: 'toggle',
     exclusiveGroup: 'pointer-capture',
+    keepAlive: true,
     defaultOrder: 20,
     isAvailable: (ctx) => Boolean(ctx.nodeId),
     renderTrigger: (ctx) => (
@@ -273,7 +281,7 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
         }`}
       >
         <Highlighter aria-hidden className="size-3.5" />
-        <span>{ctx.isActive ? '完成圈画' : '圈画题干'}</span>
+        <span>{ctx.isActive ? (ctx.readOnly ? '收起圈画' : '完成圈画') : (ctx.readOnly ? '查看题干圈画' : '圈画题干')}</span>
       </button>
     ),
     renderSurface: (ctx) =>
@@ -283,9 +291,45 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
           nodeId={ctx.nodeId}
           client={ctx.extra.client}
           readOnly={ctx.readOnly}
+          active={ctx.isActive}
+          targetId={ctx.extra.annotationTargetId}
           onClose={ctx.deactivate}
         />
       ) : null,
+  });
+
+  reg.register({
+    toolId: 'ownclass.scratchpad',
+    displayName: '演算纸',
+    iconKey: 'notebook-pen',
+    allowedMounts: ['block-header', 'page-header'],
+    defaultMount: 'block-header',
+    surfaceMount: 'slot-inline',
+    activationMode: 'toggle',
+    exclusiveGroup: 'pointer-capture',
+    keepAlive: true,
+    defaultOrder: 25,
+    isAvailable: (ctx) => ctx.role === 'student' && Boolean(ctx.nodeId) && !ctx.readOnly,
+    renderTrigger: (ctx) => (
+      <button
+        type="button"
+        onClick={ctx.toggle}
+        aria-pressed={ctx.isActive}
+        className={TOOL_TRIGGER_BASE + ' ' + (ctx.isActive ? TOOL_TRIGGER_ACTIVE : TOOL_TRIGGER_IDLE)}
+      >
+        <NotebookPen aria-hidden className="size-3.5" />
+        <span>{ctx.isActive ? '收起演算纸' : '演算纸'}</span>
+      </button>
+    ),
+    renderSurface: (ctx) => ctx.extra && ctx.nodeId ? (
+      <KernelScratchpadPanel
+        runId={ctx.extra.runId}
+        nodeId={ctx.nodeId}
+        scope={ctx.extra.scratchScope}
+        inputEnabled={ctx.isActive && !ctx.readOnly && !ctx.extra.scratchBusy}
+        onSettling={ctx.extra.onScratchSettling}
+      />
+    ) : null,
   });
 
   // 3. Plane 2 Cognitive AI Companion & Memory Panel (backed by cognitive.db)

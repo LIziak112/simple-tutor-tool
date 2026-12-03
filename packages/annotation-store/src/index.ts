@@ -52,7 +52,17 @@ CREATE TABLE IF NOT EXISTS annotation_idempotency (
 export type SaveAnnotationResult =
   | { readonly status: 'saved'; readonly newRevision: number; readonly replayed: boolean }
   | { readonly status: 'idempotency_conflict' }
-  | { readonly status: 'revision_conflict'; readonly latestRevision: number };
+  | { readonly status: 'revision_conflict'; readonly latestRevision: number }
+  | { readonly status: 'draft_format_conflict' };
+
+export interface VersionedAnnotationDraft {
+  readonly payloadSchemaVersion: number;
+  readonly draft: unknown;
+}
+
+export type MergeAnnotationDraftResult =
+  | { readonly status: 'merged'; readonly draft: unknown }
+  | { readonly status: 'draft_format_conflict' };
 
 export class SqliteAnnotationStore {
   public readonly dbPath: string;
@@ -92,6 +102,7 @@ export class SqliteAnnotationStore {
     readonly mutationId: string;
     readonly payloadSchemaVersion: number;
     readonly draft: unknown;
+    readonly mergeDraft?: (previous: VersionedAnnotationDraft) => MergeAnnotationDraftResult;
     readonly nowMs: number;
   }): SaveAnnotationResult {
     const payloadHash = computeJcsDigest({
@@ -116,8 +127,8 @@ export class SqliteAnnotationStore {
 
       // 2. CAS check on expectedRevision
       const existing = db
-        .prepare('SELECT revision FROM node_annotations WHERE scope_key = ?')
-        .get(input.scopeKey) as { revision: number } | undefined;
+        .prepare('SELECT revision, payload_schema_version, draft_json FROM node_annotations WHERE scope_key = ?')
+        .get(input.scopeKey) as { revision: number; payload_schema_version: number; draft_json: string } | undefined;
       const currentRev = existing?.revision ?? input.initialRevision ?? 0;
 
       if (input.expectedRevision !== currentRev) {
@@ -125,6 +136,13 @@ export class SqliteAnnotationStore {
       }
 
       const nextRev = currentRev + 1;
+      // Mutation identity belongs to the original request. Merge only after CAS succeeds.
+      const merged = existing && input.mergeDraft?.({
+        payloadSchemaVersion: existing.payload_schema_version,
+        draft: JSON.parse(existing.draft_json),
+      });
+      if (merged?.status === 'draft_format_conflict') return merged;
+      const draft = merged ? merged.draft : input.draft;
       db.prepare(
         `INSERT INTO node_annotations
           (scope_key, namespace_id, learner_opaque_id, run_id, node_id, origin_erasure_seq, revision, payload_schema_version, draft_json, updated_at_ms)
@@ -143,7 +161,7 @@ export class SqliteAnnotationStore {
         input.originErasureSeq,
         nextRev,
         input.payloadSchemaVersion,
-        JSON.stringify(input.draft),
+        JSON.stringify(draft),
         input.nowMs
       );
 

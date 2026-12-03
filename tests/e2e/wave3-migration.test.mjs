@@ -1093,3 +1093,41 @@ test('native #212 browser retries a durable formal submission after storage and 
   assert.equal(replay.fact.factId, factId);
   assert.equal((await f.view(runId)).nodes[node.nodeId].attempts.flatMap(attempt => attempt.deliveries).length, 1);
 });
+
+test('stage #211/#215 cross-flow preserves grouped material, formal drafts and teacher option alignment', {
+  skip: !browserEnabled,
+}, async t => {
+  const f = await fixture(t, source => {
+    const db = new Database(path.join(source, 'tutor.db'));
+    db.prepare('UPDATE materials SET source_md = ? WHERE id = ?')
+      .run(materialSource.replace(textOfMaterial, textOfMaterial + ' {{slot-1}}。'), 'books');
+    const update = db.prepare('UPDATE questions SET source_md = ? WHERE id = ?');
+    for (const { id, stemMd } of questions) {
+      const binding = id === 'q1' ? '\n::ref{material=books slot=slot-1}' : '';
+      update.run('::::question{id=' + id + ' type=choice difficulty=1}\n' + stemMd +
+        binding + '\n\n- [x] 第一个选项\n- [ ] 第二个选项\n::::', id);
+    }
+    db.close();
+  });
+  const assignmentId = oldId(2);
+  const { runId } = await f.student('/api/student/assignments/' + assignmentId + '/attempt', {
+    redo: true, workflowVersion: 1, feedbackMode: 'per_question',
+  });
+  const boot = await f.boot(runId);
+  const nodes = questions.map(({ id }) => findQuestion(boot, id));
+  assert.equal(nodes[0].materialRefs.length, 1);
+  assert.deepEqual(nodes[0].materialRefs, nodes[1].materialRefs);
+  const browser = spawnSync('python3', ['tests/e2e/stage-211-215-cross-browser.py'], {
+    encoding: 'utf8', timeout: 70_000,
+    input: JSON.stringify({
+      origin: f.origin(), chromium: process.env.W3_CHROMIUM ?? '/usr/bin/chromium',
+      token: 'wave3-synthetic-student', password, assignmentId, runId,
+      nodes: nodes.map(node => node.nodeId),
+    }),
+  });
+  if (browser.stdout) process.stdout.write(browser.stdout);
+  assert.equal(browser.status, 0, browser.error?.message ?? browser.stderr);
+  const view = await f.view(runId);
+  assert.deepEqual(nodes.map(({ nodeId }) => view.nodes[nodeId].attempts.flatMap(attempt => attempt.deliveries).length),
+    [1, 1, 1, 1]);
+});

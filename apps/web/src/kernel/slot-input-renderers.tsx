@@ -15,6 +15,7 @@ import {
 } from '@ownclass/web-sdk';
 import type { ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+import { optionInkAnchor } from './KernelAnnotationPanel.js';
 
 const LONG_TEXT_TYPES = new Set([
   'response',
@@ -57,6 +58,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
               return (
                 <label
                   key={`${groupName}:${letter}`}
+                  data-question-ink-anchor={ctx.item ? optionInkAnchor(ctx.item, ctx.meta.options, idx) : undefined}
                   className={`group flex min-h-[50px] cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-within:ring-2 focus-within:ring-ring/35 ${
                     ctx.disabled ? 'cursor-not-allowed opacity-60' : ''
                   } ${
@@ -124,6 +126,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
               return (
                 <label
                   key={`${ctx.nodeId}:${ctx.slot.slotId}:${letter}`}
+                  data-question-ink-anchor={ctx.item ? optionInkAnchor(ctx.item, ctx.meta.options, idx) : undefined}
                   className={`group flex min-h-[50px] cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-within:ring-2 focus-within:ring-ring/35 ${
                     ctx.disabled ? 'cursor-not-allowed opacity-60' : ''
                   } ${

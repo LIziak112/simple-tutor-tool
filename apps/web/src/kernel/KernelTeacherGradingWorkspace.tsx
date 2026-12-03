@@ -31,6 +31,8 @@ import { PageShellContainer } from '@/components/patterns/PageShellContainer';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { formatCnTime } from '@/lib/time';
+import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
+import { KernelSealedScratchpad } from './KernelScratchpadPanel.js';
 import { KernelInkViewer } from './KernelInkViewer.js';
 import { createReactBlockRegistry } from './react-registries.js';
 
@@ -166,6 +168,38 @@ function KernelSolutionFold({ solutionMd }: { readonly solutionMd: string }) {
         <div className="rounded-lg border border-[var(--border-hairline)] bg-card p-3.5 text-sm">
           <RichMarkdown source={solutionMd} className="text-sm" />
         </div>
+      ) : null}
+    </div>
+  );
+}
+
+function TeacherQuestionAnnotation({ runId, nodeId, client, targetId }: {
+  readonly runId: RunId;
+  readonly nodeId: string;
+  readonly client: OwnClassKernelClient;
+  readonly targetId: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [opened, setOpened] = useState(false);
+  return (
+    <div className="space-y-2">
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        aria-expanded={open}
+        onClick={() => {
+          setOpened(true);
+          setOpen(!open);
+        }}
+      >
+        {open ? '收起圈画' : '查看题干圈画'}
+      </Button>
+      {opened ? (
+        <KernelAnnotationPanel
+          runId={runId} nodeId={nodeId} client={client} targetId={targetId}
+          readOnly active={open} onClose={() => setOpen(false)}
+        />
       ) : null}
     </div>
   );
@@ -480,6 +514,8 @@ export function KernelTeacherGradingWorkspace({
             const questionMetaRow = attemptMeta?.questions.find(
               (q) => q.questionId === nodeSpec.nodeId || q.no === idx + 1
             );
+            const scratchEvidence = attemptMeta?.questions.find((question) => question.questionId === nodeSpec.nodeId)?.scratchEvidence;
+            const annotationTargetId = 'grade-annotation-target-' + nodeSpec.nodeId;
             const refAnswerSummary =
               questionMetaRow?.answers !== null && questionMetaRow?.answers !== undefined
                 ? formatQuestionAnswers(questionMetaRow.answers, {
@@ -563,7 +599,8 @@ export function KernelTeacherGradingWorkspace({
                 ) : null}
 
                 <div className="space-y-4">
-                  {nodeSpec.slots.map((slot) => {
+                  {scratchEvidence ? <KernelSealedScratchpad evidence={scratchEvidence} /> : null}
+                  {nodeSpec.slots.map((slot, slotIndex) => {
                     const slotItem = slot.itemRef
                       ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
                       : undefined;
@@ -596,9 +633,14 @@ export function KernelTeacherGradingWorkspace({
                     return (
                       <div key={slot.slotId} className="space-y-3.5">
                         {slotItem ? (
-                          <div className="text-sm leading-relaxed">
+                          <div id={slotIndex === 0 ? annotationTargetId : undefined} className="relative text-sm leading-relaxed">
                             {SHARED_BLOCK_REGISTRY.render({ item: slotItem, mode: 'readonly' })}
                           </div>
+                        ) : null}
+                        {slotIndex === 0 ? (
+                          <TeacherQuestionAnnotation
+                            runId={runId} nodeId={nodeSpec.nodeId} client={client} targetId={annotationTargetId}
+                          />
                         ) : null}
 
                         {/* v11 双栏对照批改：左「学生作答与笔迹原稿」 vs 右「参考答案与人工批改」 */}
