@@ -402,6 +402,62 @@ describe("student memo routes", { timeout: 30_000 }, () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it("requires a student session before validating or reading a memo", async () => {
+    const base = "/api/student/memos";
+    for (const [method, path] of [
+      ["GET", base + "?limit=0"], ["POST", base],
+      ["PATCH", base + "/missing"], ["DELETE", base + "/missing"],
+    ]) {
+      const response = await fixture.server.app.request(path, { method });
+      expect(response.status).toBe(401);
+      expect(await json(response)).toEqual({ ok: false, error: "UNAUTHORIZED", message: "未登录学生账号。" });
+    }
+  });
+
+  it("accepts legacy text input and lets only its owner patch the original", async () => {
+    const headers = studentHeaders(fixture.firstStudent);
+    const created = await fixture.server.app.request("/api/student/memos", {
+      method: "POST", headers, body: JSON.stringify({ content: "  Legacy text  ", tags: ["复习"] }),
+    });
+    expect(created.status).toBe(201);
+    const { data: original } = memoShellSchema.parse(await json(created));
+    expect(original.text).toBe("Legacy text");
+
+    const path = `/api/student/memos/${original.id}`;
+    const patch = { method: "PATCH", body: JSON.stringify({ text: "  Revised text  " }) };
+    const foreign = await fixture.server.app.request(path, { ...patch, headers: studentHeaders(fixture.secondStudent) });
+    expect(foreign.status).toBe(404);
+    expect(await json(foreign)).toMatchObject({ ok: false, error: "MEMO_NOT_FOUND" });
+
+    const edited = await fixture.server.app.request(path, { ...patch, headers });
+    expect(edited.status).toBe(200);
+    expect(memoShellSchema.parse(await json(edited)).data).toEqual({ ...original, text: "Revised text" });
+  });
+
+  it("continues tied timestamps by sequence and keeps cursor responses private", async () => {
+    const student = fixture.firstStudent;
+    const headers = studentHeaders(student);
+    const recordedAt = "2026-11-27T01:00:00.000Z";
+    const first = await createMemo(fixture, student, { clientId: randomUUID(), text: "First", recordedAt });
+    const second = await createMemo(fixture, student, { clientId: randomUUID(), text: "Second", recordedAt });
+    const list = "/api/student/memos?limit=1";
+    const response = await fixture.server.app.request(list, { headers });
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    const page = memoListShellSchema.parse(await json(response)).data;
+    expect(page.memos.map(memo => memo.id)).toEqual([second.memo.id]);
+    if (!page.nextCursor) throw new Error("Expected a cursor for the second page");
+
+    const next = await fixture.server.app.request(list + "&cursor=" + encodeURIComponent(page.nextCursor), { headers });
+    const last = memoListShellSchema.parse(await json(next)).data;
+    expect(last.memos.map(memo => memo.id)).toEqual([first.memo.id]);
+    expect(last.nextCursor).toBeNull();
+
+    const invalid = await fixture.server.app.request(list + "&cursor=invalid", { headers });
+    expect(invalid.status).toBe(400);
+    expect(invalid.headers.get("cache-control")).toBe("private, no-store");
+    expect(await json(invalid)).toEqual({ ok: false, error: "VALIDATION_ERROR", message: "随笔分页游标无效。" });
+  });
+
   it("keeps text memo idempotency owner-safe and honors tag, kind, and sequence filters", async () => {
     const sharedClientId = randomUUID();
     const first = await createMemo(fixture, fixture.firstStudent, {

@@ -1,3 +1,5 @@
+import { mountStudentMemoRoutes } from './student-memo-routes.js';
+import { findOwnedMemo, readOwnedMemos } from './student-memo-reads.js';
 import { mountStudentMemoShareRoutes } from './student-memo-share-routes.js';
 import { mountLectureEventRoutes } from './lecture-event-routes.js';
 import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
@@ -61,22 +63,11 @@ import {
 import { ensureAdvancedSchema, listDecryptedStudentAiConnections } from './advanced-portal-routes.js';
 import { readStudentLearning, selectLearningQuestion, studentRecordRows, studentWrongQuestions, studentNotebookQuestion, studentQuestionReviewFacts, type AuthorizeLearningRead } from './student-learning-reads.js';
 import {
-  MEMO_OUTBOX_ACCOUNT_CHANGED,
-  MEMO_OUTBOX_ACCOUNT_HEADER,
-  memoCreateTextSchema,
-  memoListDataSchema,
-  memoListQuerySchema,
-  memoSchema,
-  memoTagsSchema,
   studentRecordsQuerySchema,
   lessonRestartRequestSchema,
   studentQuestionReviewFactsSchema,
   studentQuestionReviewFactWriteSchema,
   wrongQuestionsQuerySchema,
-  type Memo,
-  type MemoCreateText,
-  type MemoListData,
-  type MemoListQuery,
 } from '@tutor/contract';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 import { CourseLearningError, CourseLearningService } from './course-learning-service.js';
@@ -85,14 +76,8 @@ import {
   FormalAiTaskService,
   type FormalAiQueueAction,
 } from './formal-ai-task-service.js';
-import {
-  readHostMemoMetadata,
-  tombstoneDeletedHostMemo,
-  type HostMemoDurabilityStore,
-  type HostMemoMetadata,
-} from './host-memo-store.js';
-import { readHostMemoPresentation } from './memo-media-service.js';
-import { HostMemoError, type HostMemoService } from './host-memo-service.js';
+import type { HostMemoDurabilityStore } from './host-memo-store.js';
+import type { HostMemoService } from './host-memo-service.js';
 
 function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
   if (!cookieHeader) return null;
@@ -108,189 +93,6 @@ function readCookieValue(cookieHeader: string | undefined, name: string): string
     }
   }
   return null;
-}
-
-function sha256Hex(raw: string): string {
-  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
-}
-
-function toUuidLike(id: string): string {
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return id;
-  const h = sha256Hex(id);
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
-}
-
-const hostMemoRowSchema = z
-  .object({
-    memo_id: z.string().min(1),
-    content: z.string(),
-    tags_json: z.string(),
-    created_at: z.string().min(1),
-    memo_seq: z.number().int().positive(),
-    origin_erasure_seq: z.number().int().nonnegative(),
-    recorded_at_utc: z.string().min(1),
-  })
-  .strict();
-type HostMemoRow = z.infer<typeof hostMemoRowSchema>;
-
-const memoListCursorSchema = z
-  .object({
-    recordedAt: z.iso.datetime({ offset: true }).refine(value => Number.isFinite(Date.parse(value))),
-    seq: z.number().int().positive(),
-    id: z.uuid(),
-  })
-  .strict();
-type MemoListCursor = z.infer<typeof memoListCursorSchema>;
-const memoTextPatchSchema = z.object({ text: z.string().trim().min(1).max(5000) }).strict();
-const legacyMemoCreateTextSchema = z
-  .object({
-    content: z.string().trim().min(1).max(5000),
-    tags: memoTagsSchema.optional(),
-  })
-  .strict();
-
-function formatMemoRow(row: HostMemoRow, metadata: HostMemoMetadata): Memo {
-  return memoSchema.parse({
-    id: toUuidLike(row.memo_id),
-    seq: row.memo_seq,
-    parentMemoSeq: metadata.parentMemoSeq,
-    context: metadata.context,
-    deviceId: metadata.deviceId,
-    ...readHostMemoPresentation(row.tags_json, row.content),
-    anchor: metadata.anchor,
-    sourceUnavailable: metadata.sourceUnavailable,
-    tags: metadata.tags,
-    source: metadata.source,
-    device: metadata.device,
-    createdAt: row.created_at,
-    recordedAt: row.recorded_at_utc,
-  });
-}
-
-interface OwnedTextMemo {
-  readonly row: HostMemoRow;
-  readonly metadata: HostMemoMetadata;
-  readonly memo: Memo;
-}
-
-function readOwnedTextMemos(
-  db: Database.Database,
-  namespaceId: string,
-  principalId: string,
-): readonly OwnedTextMemo[] {
-  const rows = z.array(hostMemoRowSchema).parse(
-    db
-      .prepare(
-        `SELECT memo_id, content, tags_json, created_at, memo_seq,
-                origin_erasure_seq, recorded_at_utc
-         FROM host_memos
-         WHERE namespace_id = ? AND owner_principal_id = ?
-         ORDER BY created_at ASC, memo_id ASC`,
-      )
-      .all(namespaceId, principalId),
-  );
-  return rows.map((row) => {
-    const metadata = readHostMemoMetadata(row.tags_json, row.created_at);
-    return { row, metadata, memo: formatMemoRow(row, metadata) };
-  });
-}
-
-function findOwnedTextMemo(
-  db: Database.Database,
-  namespaceId: string,
-  principalId: string,
-  publicId: string,
-): OwnedTextMemo | null {
-  return (
-    readOwnedTextMemos(db, namespaceId, principalId).find(
-      (entry) => entry.memo.id === publicId,
-    ) ?? null
-  );
-}
-
-function compareMemoOrder(
-  left: Pick<Memo, 'recordedAt' | 'seq' | 'id'>,
-  right: MemoListCursor,
-): number {
-  return (
-    Date.parse(right.recordedAt) - Date.parse(left.recordedAt) ||
-    (right.seq ?? 0) - (left.seq ?? 0) ||
-    right.id.localeCompare(left.id)
-  );
-}
-
-function encodeMemoListCursor(memo: Memo): string {
-  return Buffer.from(
-    JSON.stringify({ recordedAt: memo.recordedAt, seq: memo.seq, id: memo.id }),
-    'utf8',
-  ).toString('base64url');
-}
-
-function decodeMemoListCursor(cursor: string): MemoListCursor {
-  let decoded: unknown;
-  try {
-    decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
-  } catch {
-    throw new Error('随笔分页游标无效。');
-  }
-  const parsed = memoListCursorSchema.safeParse(decoded);
-  if (!parsed.success) throw new Error('随笔分页游标无效。');
-  return parsed.data;
-}
-
-function memoMatchesListQuery(memo: Memo, query: MemoListQuery): boolean {
-  const content = memo.context?.content;
-  const session = memo.context?.session;
-  return (
-    (query.seq === undefined || memo.seq === query.seq) &&
-    (query.seqFrom === undefined || (memo.seq ?? 0) >= query.seqFrom) &&
-    (query.seqTo === undefined || (memo.seq ?? 0) <= query.seqTo) &&
-    (query.kind === undefined || memo.kind === query.kind) &&
-    (query.tag === undefined || memo.tags.includes(query.tag)) &&
-    (query.parentMemoSeq === undefined || memo.parentMemoSeq === query.parentMemoSeq) &&
-    (query.courseId === undefined || content?.courseId === query.courseId) &&
-    (query.unitId === undefined || content?.unitId === query.unitId) &&
-    (query.questionId === undefined ||
-      (memo.anchor.kind === 'question'
-        ? memo.anchor.questionId === query.questionId
-        : content?.questionId === query.questionId)) &&
-    (query.attemptId === undefined ||
-      (memo.anchor.kind === 'question'
-        ? memo.anchor.attemptId === query.attemptId
-        : session?.attemptId === query.attemptId)) &&
-    (query.lectureId === undefined ||
-      (memo.anchor.kind === 'lecture'
-        ? memo.anchor.lectureId === query.lectureId
-        : content?.lectureId === query.lectureId)) &&
-    (query.since === undefined ||
-      Date.parse(memo.recordedAt) >= Date.parse(query.since))
-  );
-}
-
-function paginateOwnedMemos(memos: readonly Memo[], query: MemoListQuery): MemoListData {
-  const ordered = memos.filter((memo) => memoMatchesListQuery(memo, query))
-    .sort((left, right) =>
-      compareMemoOrder(left, {
-        recordedAt: right.recordedAt,
-        seq: right.seq ?? 1,
-        id: right.id,
-      }),
-    );
-  const cursor = query.cursor === undefined ? null : decodeMemoListCursor(query.cursor);
-  const remaining =
-    cursor === null
-      ? ordered
-      : ordered.filter((memo) => compareMemoOrder(memo, cursor) > 0);
-  const limit = query.limit ?? 30;
-  const page = remaining.slice(0, limit);
-  const lastMemo = page[page.length - 1];
-  return memoListDataSchema.parse({
-    memos: page,
-    nextCursor:
-      remaining.length > limit && lastMemo !== undefined
-        ? encodeMemoListCursor(lastMemo)
-        : null,
-  });
 }
 
 const courseAttemptRequestSchema = z.object({}).strict();
@@ -416,7 +218,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     readJsonBounded,
     cognitiveStore,
     authorityStore,
-    memoDurability,
     resolveActorOpaqueId,
     authorizeLearningRead,
   } = deps;
@@ -887,202 +688,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     return c.json({ ok: true, data: studentNotebookQuestion(runs, c.req.param('questionId')) });
   });
 
-  // ---- Text memos (formal @tutor/contract DTOs; owner-isolated) ----
-  app.get('/api/student/memos', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const query = memoListQuerySchema.safeParse(c.req.query());
-    if (!query.success) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: query.error.message },
-        400,
-      );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    const owned = readOwnedTextMemos(db, auth.namespaceId, auth.principalId).map(entry => entry.memo);
-    const visible = await deps.memos.projectOwnedMemos(auth.actor, owned);
-    c.header('Cache-Control', 'private, no-store');
-    try {
-      return c.json({ ok: true, data: paginateOwnedMemos(visible, query.data) });
-    } catch (error) {
-      return c.json(
-        {
-          ok: false,
-          error: 'VALIDATION_ERROR',
-          message:
-            error instanceof Error ? error.message : '随笔分页参数无效。',
-        },
-        400,
-      );
-    }
-  });
-
-  app.post('/api/student/memos', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const declaredAccount = c.req.header(MEMO_OUTBOX_ACCOUNT_HEADER);
-    if (
-      declaredAccount !== undefined &&
-      declaredAccount !== auth.principalId &&
-      declaredAccount !== toUuidLike(auth.principalId)
-    ) {
-      return c.json(
-        {
-          ok: false,
-          error: MEMO_OUTBOX_ACCOUNT_CHANGED,
-          message: '随笔补传账号与当前登录账号不一致。',
-        },
-        409,
-      );
-    }
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: body.message },
-        body.status,
-      );
-    }
-    const formal = memoCreateTextSchema.safeParse(body.data);
-    let input: MemoCreateText;
-    if (formal.success) {
-      input = formal.data;
-    } else {
-      const legacy = legacyMemoCreateTextSchema.safeParse(body.data);
-      if (!legacy.success) {
-        return c.json(
-          {
-            ok: false,
-            error: 'VALIDATION_ERROR',
-            message: formal.error.issues[0]?.message ?? '随笔参数无效。',
-          },
-          400,
-        );
-      }
-      input = memoCreateTextSchema.parse({
-        clientId: crypto.randomUUID(),
-        text: legacy.data.content,
-        tags: legacy.data.tags,
-      });
-    }
-    try {
-      const outcome = deps.memos.createText(auth.actor, input);
-      const memo = await deps.memos.projectOwnedMemo(auth.actor, outcome.memo);
-      return c.json({ ok: true, data: memo }, outcome.created ? 201 : 200);
-    } catch (error) {
-      if (error instanceof HostMemoError) {
-        return c.json({ ok: false, error: error.code, message: error.message }, error.status);
-      }
-      throw error;
-    }
-  });
-
-  // Legacy route kept bounded for older clients; the current UI only creates and deletes originals.
-  app.patch('/api/student/memos/:id', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: body.message },
-        body.status,
-      );
-    }
-    const parsed = memoTextPatchSchema.safeParse(body.data);
-    if (!parsed.success) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: parsed.error.message },
-        400,
-      );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    const existing = findOwnedTextMemo(
-      db,
-      auth.namespaceId,
-      auth.principalId,
-      c.req.param('id'),
-    );
-    if (existing === null) {
-      return c.json(
-        { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
-        404,
-      );
-    }
-    if (existing.memo.kind !== 'text') {
-      return c.json({ ok: false, error: 'MEMO_IMMUTABLE', message: '媒体随笔原件不可通过文本编辑修改。' }, 409);
-    }
-    db.prepare(
-      `UPDATE host_memos
-       SET content = ?
-       WHERE memo_id = ? AND namespace_id = ? AND owner_principal_id = ?`,
-    ).run(
-      parsed.data.text,
-      existing.row.memo_id,
-      auth.namespaceId,
-      auth.principalId,
-    );
-    const updated = formatMemoRow({ ...existing.row, content: parsed.data.text }, existing.metadata);
-    return c.json({ ok: true, data: await deps.memos.projectOwnedMemo(auth.actor, updated) });
-  });
-
-  app.delete('/api/student/memos/:id', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    memoDurability.reconcileBusinessDb(db, true);
-    const existing = findOwnedTextMemo(
-      db,
-      auth.namespaceId,
-      auth.principalId,
-      c.req.param('id'),
-    );
-    if (existing === null) {
-      return c.json(
-        { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
-        404,
-      );
-    }
-    memoDurability.tombstoneDeletedMemo(existing.row.memo_id);
-    db.transaction(() => {
-      tombstoneDeletedHostMemo(db, existing.row.memo_id);
-      db.prepare(
-        `DELETE FROM host_memo_shares
-         WHERE namespace_id = ? AND owner_principal_id = ? AND memo_id = ?`,
-      ).run(auth.namespaceId, auth.principalId, existing.row.memo_id);
-      db.prepare(
-        `DELETE FROM host_memos
-         WHERE memo_id = ? AND namespace_id = ? AND owner_principal_id = ?`,
-      ).run(
-        existing.row.memo_id,
-        auth.namespaceId,
-        auth.principalId,
-      );
-    })();
-    deps.pruneMemoMedia();
-    return c.json({ ok: true, data: { id: existing.memo.id } });
-  });
+  mountStudentMemoRoutes(deps, studentActor);
 
   app.get('/api/student/memos/tags', (c) => {
     const auth = requireStudent(c);
@@ -1096,7 +702,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     ensureStageCSchema(db);
     const seen = new Set<string>();
     const tags: string[] = [];
-    const memos = readOwnedTextMemos(
+    const memos = readOwnedMemos(
       db,
       auth.namespaceId,
       auth.principalId,
@@ -1124,7 +730,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       }
       const db = getDb();
       ensureStageCSchema(db);
-      const existing = findOwnedTextMemo(
+      const existing = findOwnedMemo(
         db,
         auth.namespaceId,
         auth.principalId,
@@ -1147,7 +753,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   mountStudentMemoShareRoutes({
     app, getDb, clock, readJsonBounded, studentActor,
     findOwnedMemoId: (db, actor, publicId) =>
-      findOwnedTextMemo(db, actor.namespaceId, actor.principalId, publicId)?.row.memo_id,
+      findOwnedMemo(db, actor.namespaceId, actor.principalId, publicId)?.row.memo_id,
   });
 
   // ---- Devices & Ink Profiles CRUD ----
