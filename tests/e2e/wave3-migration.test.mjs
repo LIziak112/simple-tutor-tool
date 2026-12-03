@@ -1035,3 +1035,61 @@ test('W3-R4 import and verify distinguish preserved states from known sealed evi
     }
   });
 });
+
+test('native #212 browser unsubmitted formal handwriting and explicit delivery control', {
+  skip: !browserEnabled || !['lost', 'recovered'].includes(process.env.NATIVE_INK_EXPECTATION),
+}, async t => {
+  const f = await fixture(t);
+  const { runId } = await f.student(`/api/student/assignments/${oldId(2)}/attempt`, { redo: true });
+  const node = findQuestion(await f.boot(runId), 'q1');
+  const browser = spawnSync('python3', ['tests/e2e/native-formal-ink-browser.py'], {
+    encoding: 'utf8', timeout: 45_000,
+    input: JSON.stringify({
+      chromium: process.env.W3_CHROMIUM ?? '/usr/bin/chromium', origin: f.origin(), token: 'wave3-synthetic-student', runId,
+      nodeId: node.nodeId, expected: process.env.NATIVE_INK_EXPECTATION,
+    }),
+  });
+  if (browser.stdout) process.stdout.write(browser.stdout);
+  assert.equal(browser.status, 0, browser.error?.message ?? browser.stderr);
+  const ref = JSON.parse(browser.stdout.trim().split('\n').at(-1));
+  const route = `/api/kernel/artifacts/${ref.driverId}/${ref.artifactId}/${ref.revision}?runId=${runId}&nodeId=${node.nodeId}`;
+  const learner = await f.student(route);
+  const teacher = await f.teacher(route);
+  assert.equal(learner.representation.strokes.length, 1);
+  assert.deepEqual(teacher, learner);
+  assert.equal((await f.view(runId)).nodes[node.nodeId].attempts.flatMap(attempt => attempt.deliveries).length, 1);
+});
+
+test('native #212 browser retries a durable formal submission after storage and transport failures', {
+  skip: !browserEnabled || process.env.NATIVE_INK_EXPECTATION !== 'recovered',
+}, async t => {
+  const f = await fixture(t);
+  const url = `/api/student/assignments/${oldId(2)}/attempt`;
+  const { runId } = await f.student(url, { redo: true });
+  const { runId: otherRunId } = await f.http('other', url, { redo: true });
+  const boot = await f.boot(runId);
+  const node = findQuestion(boot, 'q1');
+  const route = id => `/api/kernel/runs/${id}/bootstrap`;
+  const browser = spawnSync('python3', ['tests/e2e/native-formal-ink-browser.py'], {
+    encoding: 'utf8', timeout: 70_000,
+    input: JSON.stringify({
+      mode: 'durable-replay', chromium: process.env.W3_CHROMIUM ?? '/usr/bin/chromium', origin: f.origin(),
+      token: 'wave3-synthetic-student', otherToken: 'wave3-synthetic-other', runId, otherRunId,
+      nodeId: node.nodeId, neighborNodeId: findQuestion(boot, 'q2').nodeId,
+      otherNodeId: findQuestion(await f.http('other', route(otherRunId)), 'q1').nodeId,
+    }),
+  });
+  if (browser.stdout) process.stdout.write(browser.stdout);
+  assert.equal(browser.status, 0, browser.error?.message ?? browser.stderr);
+  const { factId, command, ink } = JSON.parse(browser.stdout.trim().split('\n').at(-1));
+  const { ref } = command.entries.find(entry => entry.payload.kind === 'artifact_ref').payload;
+  await f.restart();
+  const path = `/api/kernel/artifacts/${ref.driverId}/${ref.artifactId}/${ref.revision}?runId=${runId}&nodeId=${node.nodeId}`;
+  const learner = await f.student(path);
+  assert.deepEqual(await f.teacher(path), learner);
+  assert.deepEqual(learner.representation.strokes[0].points,
+    ink.strokes[0].points.map(({ x, y, pressure, timestampMs }) => ({ x, y, p: pressure, t: timestampMs })));
+  const replay = await f.student(`/api/kernel/runs/${runId}/commands`, command);
+  assert.equal(replay.fact.factId, factId);
+  assert.equal((await f.view(runId)).nodes[node.nodeId].attempts.flatMap(attempt => attempt.deliveries).length, 1);
+});
