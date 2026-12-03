@@ -195,8 +195,9 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
   const baseDir = path.dirname(path.resolve(deps.databasePath));
   const stem = path.basename(deps.databasePath, path.extname(deps.databasePath));
   const authorityPath = authorityStorePathForDatabase(deps.databasePath);
-  const annotationPath = path.join(baseDir, `${stem}.annotation.db`);
-  const cognitivePath = path.join(baseDir, `${stem}.cognitive.db`);
+  const inMemory = deps.databasePath === ':memory:';
+  const annotationPath = inMemory ? ':memory:' : path.join(baseDir, `${stem}.annotation.db`);
+  const cognitivePath = inMemory ? ':memory:' : path.join(baseDir, `${stem}.cognitive.db`);
 
   const nowMs = () => Date.parse(deps.clock.nowIso()) || 1_700_000_000_000;
   const authorityStore = new SqliteAuthorityStore(authorityPath, nowMs);
@@ -996,6 +997,7 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       cognitiveStore.backupToFile(companionBackupPath(backupName, 'cognitive.db'));
     },
     async restoreWithAuthority(backupName: string, kernelBackupPath: string) {
+      if (inMemory) throw new Error('Cannot restore a file backup into an in-memory server.');
       const hasCompanionBackups =
         fs.existsSync(companionBackupPath(backupName, 'annotation.db')) &&
         fs.existsSync(companionBackupPath(backupName, 'cognitive.db'));
