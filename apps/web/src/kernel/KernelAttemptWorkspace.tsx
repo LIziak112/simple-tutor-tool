@@ -42,7 +42,14 @@ import {
   HostProjectionGate,
   makeHostProjectionContext,
 } from './host-projection-gate.js';
+import { BrowserIndexedDbOfflineStore } from './indexeddb-offline-adapter.js';
 import { type KernelInkDoc, serializeKernelInkDoc } from './KernelInkPad.js';
+import {
+  KernelMaterialInkFrame,
+  KernelMaterialInkOverlay,
+  KernelMaterialInkToolbar,
+  MaterialInkController,
+} from './KernelMaterialInkPanel.js';
 import {
   createReactBlockRegistry,
   createReactToolMountRegistry,
@@ -50,6 +57,8 @@ import {
 } from './react-registries.js';
 import { createReactSlotInputRegistry } from './slot-input-renderers.js';
 import { ToolMountHost, ToolSurfaceHost } from './ToolMountHost.js';
+
+let materialInkStore: BrowserIndexedDbOfflineStore | undefined;
 
 export interface KernelAttemptWorkspaceProps {
   readonly runId: RunId;
@@ -390,6 +399,37 @@ function AttemptWorkspace({
     inferInitialToolMode(toolPlacement)
   );
 
+  const [activeMaterialCaptureKey, setActiveMaterialCaptureKey] = useState<string | null>(null);
+  const materialInkControllers = useMemo(() => {
+    const controllers = new Map<string, MaterialInkController>();
+    if (!namespaceId || !principalId) return controllers;
+
+    for (const node of spec.nodes) {
+      for (const ref of node.materialRefs) {
+        const key = `${ref.itemId}@${ref.version}`;
+        if (controllers.has(key)) continue;
+        materialInkStore ??= new BrowserIndexedDbOfflineStore();
+        controllers.set(key, new MaterialInkController({
+          namespaceId,
+          principalId,
+          runId,
+          frozenMaterialKey: key,
+          offlineStore: materialInkStore,
+          readOnly,
+        }));
+      }
+    }
+    return controllers;
+  }, [namespaceId, principalId, readOnly, runId, spec.nodes]);
+
+  useEffect(() => {
+    setActiveMaterialCaptureKey(null);
+    for (const controller of materialInkControllers.values()) void controller.hydrate();
+    return () => {
+      for (const controller of materialInkControllers.values()) controller.dispose();
+    };
+  }, [materialInkControllers]);
+
   const toolController = useMemo(() => new ToolActivationController(SHARED_TOOL_REGISTRY), []);
   const registeredToolIds = useMemo(
     () => SHARED_TOOL_REGISTRY.listAll().map((t) => t.toolId),
@@ -452,6 +492,7 @@ function AttemptWorkspace({
     setToolMode(nextMode);
     if (nextMode === 'hidden') {
       toolController.resetAll();
+      setActiveMaterialCaptureKey(null);
     }
   };
 
@@ -1234,7 +1275,7 @@ function AttemptWorkspace({
               >
                 <aside
                   aria-label={rangeLabel}
-                  className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-sm leading-[1.75] shadow-[var(--card-shadow)] lg:sticky lg:top-18 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto"
+                  className="min-w-0 space-y-3 rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-sm leading-[1.75] shadow-[var(--card-shadow)] lg:sticky lg:top-18 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto"
                 >
                   <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
                     <span className="rounded-md bg-[var(--surface-subtle)] px-2 py-0.5 text-xs font-semibold text-foreground">
@@ -1247,19 +1288,52 @@ function AttemptWorkspace({
                     ) : null}
                   </div>
                   {seg.materialRefs.map((mref) => {
-                    const item = publicItems.get(`${mref.itemId}@${mref.version}`);
-                    return item ? (
-                      <BlockHost
-                        key={`${mref.itemId}@${mref.version}`}
-                        itemId={item.itemId}
-                        itemVersion={item.version}
-                      >
-                        {SHARED_BLOCK_REGISTRY.render({
-                          item,
-                          mode: readOnly ? 'readonly' : 'interactive',
-                        })}
-                      </BlockHost>
-                    ) : null;
+                    const matKey = `${mref.itemId}@${mref.version}`;
+                    const item = publicItems.get(matKey);
+                    const matCtrl = materialInkControllers.get(matKey);
+                    const captureActive =
+                      !readOnly && toolMode !== 'hidden' && activeMaterialCaptureKey === matKey;
+                    if (!item) return null;
+                    const material = SHARED_BLOCK_REGISTRY.render({
+                      item,
+                      mode: readOnly ? 'readonly' : 'interactive',
+                    });
+                    if (!matCtrl) {
+                      return (
+                        <BlockHost key={matKey} itemId={item.itemId} itemVersion={item.version}>
+                          {material}
+                        </BlockHost>
+                      );
+                    }
+                    return (
+                      <div key={matKey} className="space-y-2.5">
+                        <KernelMaterialInkToolbar
+                          controller={matCtrl}
+                          captureActive={captureActive}
+                          onToggleCapture={() =>
+                            setActiveMaterialCaptureKey((prev) => prev === matKey ? null : matKey)
+                          }
+                          readOnly={readOnly}
+                          hidden={!readOnly && toolMode === 'hidden'}
+                        />
+                        <KernelMaterialInkFrame controller={matCtrl}>
+                          <BlockHost
+                            itemId={item.itemId}
+                            itemVersion={item.version}
+                            renderOverlay={(surface) => (
+                              <KernelMaterialInkOverlay
+                                controller={matCtrl}
+                                captureActive={captureActive}
+                                readOnly={readOnly}
+                                surface={surface}
+                              />
+                            )}
+                          >
+                            {material}
+                          </BlockHost>
+                        </KernelMaterialInkFrame>
+                      </div>
+                    );
                   })}
                 </aside>
 

@@ -80,6 +80,35 @@ export class BrowserIndexedDbOfflineStore {
     this.channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(TOMBSTONE_CHANNEL) : null;
   }
 
+  async loadDraft(scopeKey: ScopeKey): Promise<StoredDraftRecord | undefined> {
+    const db = await this.dbPromise;
+    const tx = db.transaction([STORE_DRAFTS, STORE_TOMBSTONES], 'readonly');
+    const tombStore = tx.objectStore(STORE_TOMBSTONES);
+    const draftStore = tx.objectStore(STORE_DRAFTS);
+
+    const rec = (await reqToPromise(draftStore.get(scopeKey))) as StoredDraftRecord | undefined;
+    if (!rec) {
+      await txDone(tx);
+      return undefined;
+    }
+    const runTomb = (await reqToPromise(tombStore.get(`run:${rec.meta.runId}`))) as TombstoneRow | undefined;
+    if (runTomb) {
+      await txDone(tx);
+      return undefined;
+    }
+    const subjTomb = (await reqToPromise(tombStore.get(`subj:${rec.meta.learnerOpaqueId}`))) as TombstoneRow | undefined;
+    if (
+      subjTomb &&
+      subjTomb.erasedThroughSeq !== undefined &&
+      rec.meta.originErasureSeq <= subjTomb.erasedThroughSeq
+    ) {
+      await txDone(tx);
+      return undefined;
+    }
+    await txDone(tx);
+    return rec;
+  }
+
   async saveDraft(input: StoredDraftRecord): Promise<OfflineSaveResult> {
     const db = await this.dbPromise;
     const tx = db.transaction([STORE_DRAFTS, STORE_TOMBSTONES, STORE_BASE_IMAGES], 'readwrite');

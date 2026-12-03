@@ -1,0 +1,33 @@
+/* CSS pixels are part of the material ink layout. Keep these metrics independent
+ * of the surrounding theme and root font size. Browser zoom scales the whole page. */
+.material-ink-page {
+  --spacing: 4px;
+  --text-xs: 12px;
+  --text-sm: 14px;
+  --text-base: 16px;
+  --text-lg: 18px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+  --font-sans:
+    "Geist Variable", "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB",
+    "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  font: 400 16px / 1.5 var(--font-sans);
+  text-rendering: optimizeLegibility;
+  letter-spacing: normal;
+  word-spacing: normal;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+}
+
+.material-ink-page .rich-markdown:not(.rich-markdown-inline) {
+  font-size: 15px;
+}
+
+[data-theme="dark"] {
+  --material-ink-red: #f58e87;
+  --material-ink-ink: #f5eee2;
+  --material-ink-blue: #8daeff;
+  --material-ink-yellow: #f7d04a;
+}
