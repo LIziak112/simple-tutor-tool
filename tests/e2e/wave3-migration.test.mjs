@@ -635,6 +635,63 @@ test('W3-199 formal CLI reports authorized semantic reconciliation separately fr
   assert.equal((await f.student(`/api/student/attempts/${record.attemptId}/context`)).questionFacts[0].inkState, 'frozen');
 });
 
+test('FMEA-07 preserves ink-only submission, text, blank, and draft as distinct historical answers', async t => {
+  const pixels = Buffer.alloc(601 * 400);
+  for (let y = 0; y < 400; y++) pixels.fill(255, y * 601 + 1, (y + 1) * 601);
+  for (let x = 12; x <= 56; x++) pixels[(34 + x - 12) * 601 + 1 + x] = 0;
+  const writtenImage = png(600, 400, pixels);
+  const f = await fixture(t, source => {
+    const db = new Database(path.join(source, 'tutor.db'));
+    try {
+      const inkId = oldId(840);
+      db.exec('ALTER TABLE responses ADD COLUMN teacher_mark TEXT');
+      assert.equal(db.prepare(`UPDATE responses SET answer_json=NULL, grading_policy='manual_only', auto_correct=NULL,
+        final_correct=1, teacher_mark='correct' WHERE id=? AND answered=1 AND ink_id=?`).run(responseId(2, 1), inkId).changes, 1);
+      const { png_path } = db.prepare('SELECT png_path FROM ink WHERE id=?').get(inkId);
+      fs.writeFileSync(path.join(source, png_path), writtenImage);
+      assert.equal(db.prepare(`UPDATE responses SET answer_json=?, answered=0, auto_correct=NULL, final_correct=NULL
+        WHERE id=?`).run(JSON.stringify({ kind: 'final', finalAnswer: '' }), responseId(2, 3)).changes, 1);
+    } finally {
+      db.close();
+    }
+  });
+
+  const record = await f.record(2);
+  const node = findQuestion(await f.boot(record.runId), 'q1');
+  const detail = await f.detail(record);
+  const teacherInk = row(detail, 'q1');
+  const context = await f.student(`/api/student/attempts/${record.attemptId}/context`);
+  const studentInk = context.questionFacts.find(question => question.nodeId === node.nodeId);
+  assert.equal(teacherInk.answer, null);
+  assert.equal(teacherInk.answered, true);
+  assert.equal(teacherInk.finalCorrect, true);
+  assert.equal(teacherInk.autoCorrect, null);
+  assert.equal(teacherInk.teacherMark, 'correct');
+  assert.ok(teacherInk.responseId);
+  const view = await f.view(record.runId);
+  const [inkDelivery] = view.nodes[node.nodeId].attempts.flatMap(attempt => attempt.deliveries);
+  assert.deepEqual(inkDelivery.entries.map(entry => entry.payload.kind), ['artifact_ref']);
+  for (const [get, question] of [[f.teacher, teacherInk], [f.student, studentInk]]) {
+    assert.equal(question.inkState, 'frozen');
+    assert.deepEqual(await get(question.ink.pngUrl, undefined, { raw: true }), writtenImage);
+    assert.deepEqual((await get(question.ink.documentUrl)).representation.strokes, [stroke]);
+  }
+  assert.deepEqual(row(detail, 'q2').answer, { kind: 'final', finalAnswer: '4' });
+  const blank = row(detail, 'q3');
+  assert.equal(blank.answer, null);
+  assert.equal(blank.answered, false);
+  assert.equal(blank.inkState, 'none');
+  assert.equal(view.nodes[blank.questionId].attempts[0].deliveries[0].entries[0].payload.kind, 'explicit_blank');
+  const unsubmitted = row(await f.detail(await f.record(1)), 'q1');
+  assert.equal(unsubmitted.answer, null);
+  assert.equal(unsubmitted.answered, false);
+  assert.equal(unsubmitted.responseId, null);
+  assert.equal(f.result.status, 0, JSON.stringify(f.report));
+  assert.equal(f.report.status, 'VERIFIED_PASS');
+  await f.stop();
+  assert.equal(f.verifyTarget().report.status, 'VERIFIED_PASS');
+});
+
 test('W3-199 formal gate fails for a saved draft that acquired a false delivery', async t => {
   const f = await fixture(t);
   assert.equal(f.result.status, 0, JSON.stringify(f.report));

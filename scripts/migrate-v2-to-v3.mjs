@@ -25,7 +25,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { lintDocument } from '@tutor/md-dsl';
-import { ATTEMPT_TIME_UP_GRACE_SEC, courseOrderSchema, questionPublicSchema, selfReviewRecordSchema, studentAnswerSchema } from '@tutor/contract';
+import { ATTEMPT_TIME_UP_GRACE_SEC, courseOrderSchema, questionPublicSchema, selfReviewRecordSchema } from '@tutor/contract';
 import { HistoricalPaperError, publishHistoricalPaper } from './migrate-v2-history.mjs';
 import { restoreLegacyRunFocus, restoreLegacyQuestionLearning } from '../apps/server/dist/host-question-learning.js';
 import { recoverAnswerDraft } from '../apps/server/dist/host-answer-drafts.js';
@@ -36,6 +36,7 @@ import { makeLegacyInkEvidenceReaders, readLegacyAnnotation } from './migrate-v2
 import { restoreSubmittedEvidence } from '../apps/server/dist/host-submitted-evidence.js';
 import { makeLegacyUnitSourceReader } from './migrate-v2-content.mjs';
 import { restoreLegacyMemoSource } from './migrate-v2-memo-source.mjs';
+import { decodeLegacyResponseAnswer, hasHandwritingOnlyAnswer } from './migrate-v2-response-answer.mjs';
 import {
   hostMemoOwnerKeyHash,
   recordActiveHostMemoClientKey,
@@ -182,23 +183,6 @@ function historicalTiming(attempt) {
   const grace = attempt.grace_period_sec ?? ATTEMPT_TIME_UP_GRACE_SEC;
   if (!Number.isFinite(deadline) || !Number.isSafeInteger(grace) || grace < 0) throw new Error('Invalid historical deadline or grace');
   return { mode: 'hard_deadline', fixedDeadlineAt: new Date(deadline).toISOString(), sharedClockScope: 'run', gracePeriodSeconds: grace };
-}
-
-function encodeReplayScalar(answerJson) {
-  if (typeof answerJson !== 'string' || !answerJson.trim()) return null;
-  const parsed = safeJsonParse(answerJson, undefined);
-  if (parsed === undefined || parsed === null) return null;
-  if (typeof parsed === 'object' && !Array.isArray(parsed)) {
-    const valid = studentAnswerSchema.safeParse(parsed);
-    if (valid.success) return JSON.stringify(valid.data);
-    if ('finalAnswer' in parsed && typeof parsed.finalAnswer === 'string') return parsed.finalAnswer;
-    if ('value' in parsed && (typeof parsed.value === 'string' || typeof parsed.value === 'boolean' || typeof parsed.value === 'number')) {
-      return String(parsed.value);
-    }
-    return JSON.stringify(parsed);
-  }
-  if (Array.isArray(parsed)) return parsed.map(String);
-  return String(parsed);
 }
 
 async function publishAssignmentCompositeSpec(server, actor, assignmentId, units, perQuestion, revision = '1.0.0') {
@@ -1042,8 +1026,11 @@ async function main() {
       let specVersion = am?.specVersion ?? uInfo?.specVersion;
       let paper;
       if (responses.length > 0) {
+        const handwritingOnly = new Set(responses.filter(response =>
+          (response.submitted_at != null || isSubmitted && !perQuestion)
+          && hasHandwritingOnlyAnswer(response, decodeLegacyResponseAnswer(response.answer_json))).map(response => response.id));
         try {
-          paper = await publishHistoricalPaper(server.handle.app, teacherActor, att.id, responses, preset, att.unit_id ?? null);
+          paper = await publishHistoricalPaper(server.handle.app, teacherActor, att.id, responses, preset, att.unit_id ?? null, handwritingOnly);
         } catch (error) {
           if (!(error instanceof HistoricalPaperError)) throw error;
           for (const issue of error.issues) needsReview.push({ attemptId: att.id, ...issue });
@@ -1157,38 +1144,54 @@ async function main() {
         restoreLegacyQuestionLearning(v3db, { namespaceId: ns, runId, nodeId }, {
           activeSec: r.active_sec, changeCount: r.change_count, studentFlag: r.student_flag,
         });
-        const value = encodeReplayScalar(r.answer_json);
+        const answer = decodeLegacyResponseAnswer(r.answer_json);
         const submitted = r.submitted_at != null || (isSubmitted && !perQuestion);
         const recordedAt = r.submitted_at || effectiveSubmittedAt || att.last_activity_at || att.started_at || nowIso;
         const report = reason => needsReview.push({ attemptId: att.id, responseId: r.id, questionId: r.question_id, reason });
-        if (value === null && r.answer_json != null) {
+        if (answer.kind === 'unreadable') {
           report('Invalid saved answer');
           continue;
         }
         if (!submitted) {
-          if (value !== null) drafts.push({ nodeId, slotId, value, revision: r.answer_revision || 1, recordedAt });
+          if (answer.value !== null) drafts.push({ nodeId, slotId, value: answer.value, revision: r.answer_revision || 1, recordedAt });
           continue;
         }
-        if (value === null && !r.answered) continue;
+        if (answer.kind === 'empty' && !hasHandwritingOnlyAnswer(r, answer)) {
+          if (Number(r.answered) === 1) report('Submitted answer has neither text nor recorded handwriting');
+          continue;
+        }
 
         currentSimIso = recordedAt;
+        const ink = legacyInk.readHandwriting(r, recordedAt);
+        const freezeInk = () => ink?.ok ? server.handle.app.freezeArtifact(studentActor, 'ownclass.ink@1.0.0', ink.value) : undefined;
+        let frozen;
+        let payload;
+        if (answer.kind === 'empty') {
+          frozen = await freezeInk();
+          if (!frozen?.ok) {
+            report(`Submitted handwriting needs review: ${ink?.reason ?? frozen?.error.message}`);
+            continue;
+          }
+          payload = { kind: 'artifact_ref', ref: frozen.value };
+        } else {
+          payload = { kind: 'scalar', value: answer.value };
+        }
         const delivery = await server.handle.app.kernel.executeCommand(studentActor, {
           kind: 'submit_delivery', runId, nodeId, operationId: `mig_resp_${sha256Hex(r.id)}`,
           attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
-          entries: [{ slotId, payload: { kind: 'scalar', value: value ?? '' } }],
+          entries: [{ slotId, payload }],
         });
         if (!delivery.ok) {
           report(`${delivery.error.code}: ${delivery.error.message}`);
           continue;
         }
-        const ink = legacyInk.readHandwriting(r, recordedAt);
-        const frozen = ink?.ok ? await server.handle.app.freezeArtifact(studentActor, 'ownclass.ink@1.0.0', ink.value) : undefined;
+        if (payload.kind === 'scalar') frozen = await freezeInk();
         const inkUnverified = ink !== null && !frozen?.ok;
         const scratch = legacyInk.readScratch(r);
         if (inkUnverified) report(`Submitted handwriting needs review: ${ink.reason ?? frozen?.error.message}`);
         if (scratch.state === 'missing' && scratch.reason) report(`Sealed scratch needs review: ${scratch.reason}`);
         restoreSubmittedEvidence(v3db, { namespaceId: ns, runId, nodeId }, delivery.value.fact.factId,
-          { scratch, ...(frozen?.ok ? { ink: frozen.value } : {}), inkUnverified });
+          { scratch, ...(payload.kind === 'scalar' && frozen?.ok ? { ink: frozen.value } : {}), inkUnverified });
         sealed.add(nodeId);
         migratedAnsweredResponses += 1;
         const target = { scope: 'slot', deliveryId: delivery.value.fact.factId, slotId, unitId: `auto_${slotId}` };

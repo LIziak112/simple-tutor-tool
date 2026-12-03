@@ -46,7 +46,7 @@ function identityIssues(responses, defaultUnitId) {
 
 const comparableStem = stem => stem.replace(/\r\n/g, '\n').trim();
 
-export async function publishHistoricalPaper(kernelApp, actor, attemptId, responses, preset, defaultUnitId) {
+export async function publishHistoricalPaper(kernelApp, actor, attemptId, responses, preset, defaultUnitId, handwritingOnly = new Set()) {
   const specId = `v2_frozen_${hash(JSON.stringify([actor.namespaceId, attemptId]))}`;
   const specVersion = '1.0.0';
   const compiler = kernelApp.compilers.get('ownclass.md-dsl');
@@ -132,6 +132,8 @@ export async function publishHistoricalPaper(kernelApp, actor, attemptId, respon
       materialRefs: node.materialRefs.map(r => ({ ...r, itemId: remap(r.itemId) })),
       slots: node.slots.map(({ evaluatorDriverId, ...s }) => ({
         ...s,
+        ...(s.slotId !== slot.slotId || !handwritingOnly.has(response.id) || s.acceptKinds.includes('artifact_ref') ? {}
+          : { acceptKinds: [...s.acceptKinds, 'artifact_ref'], artifactDriverId: 'ownclass.ink' }),
         ...(evaluatorDriverId && gradingPolicy !== 'manual_only' && gradingPolicy !== 'reference_self' ? { evaluatorDriverId } : {}),
         ...(s.itemRef ? { itemRef: { ...s.itemRef, itemId: remap(s.itemRef.itemId) } } : {}),
       })),

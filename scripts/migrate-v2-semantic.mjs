@@ -1,10 +1,11 @@
 import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { ATTEMPT_TIME_UP_GRACE_SEC, dispatchIsAnswered, studentAnswerSchema } from '@tutor/contract';
+import { ATTEMPT_TIME_UP_GRACE_SEC } from '@tutor/contract';
 import { studentStemMd } from '@tutor/md-dsl';
 import { makeLegacyInkEvidenceReaders } from './migrate-v2-ink-evidence.mjs';
 import { collectEvidence, reconcileEvidence } from './migrate-v2-semantic-evidence.mjs';
+import { decodeLegacyResponseAnswer, hasHandwritingOnlyAnswer } from './migrate-v2-response-answer.mjs';
 import { frozenQuestionRevision } from '../apps/server/dist/learning-question-origin.js';
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -22,14 +23,15 @@ function json(raw) {
 function deliveryExpectation(row, attemptClosed, individuallySubmitted) {
   // Legacy finalization stamps either the response or its whole-paper settlement.
   // The answered bit can be set while the paper is still editable.
-  const answer = json(row.answer_json);
-  const known = studentAnswerSchema.safeParse(answer);
-  const hasAnswer = known.success ? dispatchIsAnswered(known.data) : answer != null
-    ? typeof answer === 'string' ? answer.trim().length > 0 : !Array.isArray(answer) || answer.length > 0
-    : row.answered === 1;
+  const answer = decodeLegacyResponseAnswer(row.answer_json);
   const responseSubmitted = row.submitted_at != null || attemptClosed && !individuallySubmitted;
-  return { kind: responseSubmitted && hasAnswer ? 'submitted' : attemptClosed ? 'explicit_blank' : 'draft', answer: known.data,
-    invalid: answer === undefined || Number(row.answered) === 1 && known.success && !hasAnswer };
+  const handwritingOnly = responseSubmitted && hasHandwritingOnlyAnswer(row, answer);
+  return {
+    kind: handwritingOnly || responseSubmitted && answer.kind === 'text' ? 'submitted' : attemptClosed ? 'explicit_blank' : 'draft',
+    answer: answer.answer,
+    handwritingOnly,
+    invalid: answer.kind === 'unreadable' || responseSubmitted && answer.kind === 'empty' && Number(row.answered) === 1 && !handwritingOnly,
+  };
 }
 
 function deadlineExpectation(attempt) {
@@ -164,9 +166,14 @@ export async function reconcileLegacyExpectations(papers, http, toPublicId) {
         ? actual[0].entries.every(entry => entry.payload.kind === 'explicit_blank') ? 'explicit_blank' : 'submitted'
         : 'multiple';
       const responseId = paper.closed && actual.length === 1 ? toPublicId(actual[0].factId) : null;
+      const expectedAnswer = q.delivery.handwritingOnly || q.delivery.kind === 'explicit_blank' ? null : q.delivery.answer;
+      const inkOnlyPayload = actual[0]?.entries.length === 1 && actual[0].entries[0].payload.kind === 'artifact_ref'
+        && actual[0].entries[0].payload.ref.driverId === 'ownclass.ink';
       if (q.delivery.invalid) add(paper, 'delivery', 'insufficient_evidence', 'Stored source answer is inconsistent or unreadable', q);
       else compare(paper, 'delivery', kind === q.delivery.kind && row.responseId === responseId
-        && (!q.delivery.answer || q.delivery.kind !== 'submitted' || same(q.delivery.answer, row.answer)),
+        && (expectedAnswer === undefined || q.delivery.kind === 'draft' || same(expectedAnswer, row.answer))
+        && (!q.delivery.handwritingOnly || row.answered === true && inkOnlyPayload)
+        && (q.delivery.kind !== 'explicit_blank' || row.answered === false),
       `Expected ${q.delivery.kind} from source settlement evidence, authorized read returned ${kind} or a different delivery identity or answer`, q);
 
       if (!q.verdict || q.delivery.kind !== 'submitted') add(paper, 'verdict', 'not_applicable');
