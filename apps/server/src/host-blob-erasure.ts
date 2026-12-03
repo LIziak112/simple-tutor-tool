@@ -1,3 +1,5 @@
+import { eraseSubmittedEvidence, importedInkOwnership } from './host-submitted-evidence.js';
+import { eraseQuestionLearning } from './host-question-learning.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -173,6 +175,14 @@ export class HostBlobErasure {
         }
       }
     }
+    for (const row of importedInkOwnership(this.handle.app.kernel.store.db)) {
+      const delivery = deliveries.get(row.delivery_id);
+      if (!delivery || delivery.runId !== row.run_id || runs.get(delivery.runId)?.namespaceId !== row.namespace_id) continue;
+      const k = artifactKey(row.ref);
+      const existing = artifacts.get(k);
+      if (existing) existing.runIds.add(delivery.runId);
+      else artifacts.set(k, { ref: row.ref, runIds: new Set([delivery.runId]) });
+    }
     return {
       runs,
       principals,
@@ -201,7 +211,17 @@ export class HostBlobErasure {
         }
       }
     }
-    for (const runId of targeted) index.erasedRunIds.add(runId);
+    const db = this.handle.app.kernel.store.db;
+    const draftTableExists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_learning_answer_drafts'").get();
+    const removeDrafts = draftTableExists
+      ? db.prepare('DELETE FROM host_learning_answer_drafts WHERE namespace_id=? AND run_id=?')
+      : undefined;
+    for (const runId of targeted) {
+      index.erasedRunIds.add(runId);
+      removeDrafts?.run(record.namespaceId, runId);
+      eraseQuestionLearning(db, record.namespaceId, runId);
+      eraseSubmittedEvidence(db, record.namespaceId, runId);
+    }
 
     let removedMemoCount = 0;
     let removedMemoShareCount = 0;

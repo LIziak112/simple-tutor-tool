@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { gradingPolicySchema } from "./self-review.ts";
 import {
   materialRefSchema,
   materialSchema,
@@ -390,6 +391,7 @@ export const questionSchema = z.object({
  */
 export const questionPublicSchema = z.object({
   id: z.string().min(1),
+  gradingPolicy: gradingPolicySchema.optional(),
   type: questionTypeSchema,
   difficulty: z.number().int().min(1).max(5),
   knowledge: z.array(z.string().min(1)),

@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { attemptQuestionPublicSchema } from "./attempt.ts";
+import { studentAnswerSchema } from "./grading.ts";
+import { materialPublicSchema } from "./material.ts";
 import { memoKindSchema, memoMediaSchema, memoTagsSchema } from "./memo-api.ts";
 /** 分享只授予当前归属教师这一条随笔；不授予来源资源或其他随笔。 */
 export const memoShareInputSchema = z.object({ teacherId: z.string().min(1) });
@@ -39,3 +42,19 @@ export const memoSourceTargetSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("course"), courseId: z.string() }),
 ]);
 export type MemoSourceTarget = z.infer<typeof memoSourceTargetSchema>;
+
+/** The memo destination exposes one frozen question after rechecking the owner and run. */
+export const memoSourceQuestionSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("unavailable") }),
+  z.object({
+    kind: z.literal("question"),
+    paperTitle: z.string().min(1),
+    attemptPath: z.templateLiteral(["/s/attempts/", z.uuid()]),
+    question: attemptQuestionPublicSchema,
+    questionNo: z.number().int().positive(),
+    questionCount: z.number().int().positive(),
+    materials: z.array(materialPublicSchema),
+    answer: studentAnswerSchema.nullable(),
+  }).refine(({ questionNo, questionCount }) => questionNo <= questionCount),
+]);
+export type MemoSourceQuestion = z.infer<typeof memoSourceQuestionSchema>;

@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { LibraryUnitSummary } from "@tutor/contract";
+import type { LibraryQuestionRef, LibraryUnitSummary } from "@tutor/contract";
 import { cn } from "cn";
 import { ArrowDown, ArrowUp, PencilLine, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -17,23 +17,26 @@ import { usePortalClients } from "@/features/runtime/portal-runtime";
 
 /** 题目操作回调 */
 export interface QuestionRowActions {
-  onEditQuestion: (id: string) => void;
-  onDeleteQuestion: (id: string) => void;
+  onEditQuestion: (ref: LibraryQuestionRef) => void;
+  onDeleteQuestion: (ref: LibraryQuestionRef) => void;
 }
 
 function SortableQuestionRow({
   question,
+  unitId,
   index,
   total,
   actions,
   onMove,
 }: {
   question: LibraryUnitSummary["questions"][number];
+  unitId: string;
   index: number;
   total: number;
   actions: QuestionRowActions;
   onMove: (index: number, delta: -1 | 1) => void;
 }) {
+  const ref = { id: question.id, unitId };
   return (
     <SortableItem id={question.id}>
       {({ rowProps, handleListeners }) => (
@@ -117,7 +120,7 @@ function SortableQuestionRow({
                 variant="ghost"
                 className="size-9 pointer-coarse:size-11"
                 aria-label={`编辑题目 ${question.id}`}
-                onClick={() => actions.onEditQuestion(question.id)}
+                onClick={() => actions.onEditQuestion(ref)}
               >
                 <PencilLine aria-hidden className="size-3.5" />
               </Button>
@@ -126,7 +129,7 @@ function SortableQuestionRow({
                 variant="ghost"
                 className="size-9 text-destructive hover:bg-destructive/10 hover:text-destructive pointer-coarse:size-11"
                 aria-label={`删除题目 ${question.id}`}
-                onClick={() => actions.onDeleteQuestion(question.id)}
+                onClick={() => actions.onDeleteQuestion(ref)}
               >
                 <Trash2 aria-hidden className="size-3.5" />
               </Button>
@@ -149,7 +152,8 @@ export function UnitQuestionTable({
 
   const queryClient = useQueryClient();
   const reorderMutation = useMutation({
-    mutationFn: (ids: string[]) => reorderContentApi({ kind: "question", ids }),
+    mutationFn: (ids: string[]) =>
+      reorderContentApi({ kind: "question", unitId: unit.id, ids }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["teacher", "library"] });
       await queryClient.invalidateQueries({ queryKey: ["teacher", "content"] });
@@ -212,6 +216,7 @@ export function UnitQuestionTable({
               <SortableQuestionRow
                 key={question.id}
                 question={question}
+                unitId={unit.id}
                 index={index}
                 total={unit.questions.length}
                 actions={actions}

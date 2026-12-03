@@ -25,8 +25,8 @@ export const personalRoutes = (() => {
   const PersonalStudentAiConnectionPage = lazy(
     () => import("../../pages/student/StudentAiConnectionPage"),
   );
-  const PersonalStudentAttemptPage = lazy(
-    () => import("../../pages/student/StudentAttemptPage"),
+  const PersonalStudentAttemptPage = lazy(() =>
+    import("./PersonalLearningWorkspace").then(module => ({ default: module.PersonalAttemptReviewPage })),
   );
   const PersonalStudentCoursesPage = lazy(
     () => import("../../pages/student/StudentCoursesPage"),
@@ -34,8 +34,8 @@ export const personalRoutes = (() => {
   const PersonalStudentCourseDetailPage = lazy(
     () => import("../../pages/student/StudentCourseDetailPage"),
   );
-  const PersonalStudentCourseUnitPage = lazy(
-    () => import("../../pages/student/StudentCourseUnitPage"),
+  const PersonalStudentCourseUnitPage = lazy(() =>
+    import("./PersonalLearningWorkspace").then(module => ({ default: module.PersonalCourseUnitPage })),
   );
   const PersonalStudentLecturesPage = lazy(
     () => import("../../pages/student/StudentLecturesPage"),

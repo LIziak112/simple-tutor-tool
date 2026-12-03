@@ -4,19 +4,23 @@
  * - FocusCabinHeader + QuestionPillStrip top chrome (eliminating redundant 224px left rail)
  * - Automatic 42% / 58% desktop split workbench when reading materials exist (`nodeSpec.materialRefs.length > 0`),
  *   and centered max-w-[880px] focus card for standalone questions
- * - Preserves custom `toolPlacement` overrides, `inFlightLocksRef` mutex, `HostProjectionGate`, and `HostFrozenSubmissionQueue`
+ * - Preserves custom tool placement and server-projected command availability.
  * - Zero transform / filter / backdrop-filter / contain on any ancestor of handwriting canvases
  */
 import type {
   ArtifactRef,
+  AttemptId,
+  KernelCommand,
+  SlotId,
   NamespaceId,
   NodeId,
   OperationId,
   PrincipalId,
   ProjectedView,
   RunId,
-  SlotDeliveryEntry,
+  VerdictTarget,
 } from '@learning-kernel/core';
+import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import {
   parseQuestionSlotMeta,
@@ -25,6 +29,7 @@ import {
   type ToolPlacementOverride,
 } from '@ownclass/web-sdk';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { z } from 'zod';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import {
@@ -35,18 +40,29 @@ import {
 import { SelectionTutorPopover } from '@/components/patterns/SelectionTutorPopover';
 import { BlockHost } from './BlockHost.js';
 import {
-  HostFrozenSubmissionQueue,
   HostProjectionGate,
   makeHostProjectionContext,
 } from './host-projection-gate.js';
+import { BrowserIndexedDbOfflineStore } from './indexeddb-offline-adapter.js';
 import { type KernelInkDoc, serializeKernelInkDoc } from './KernelInkPad.js';
+import {
+  KernelMaterialInkFrame,
+  KernelMaterialInkOverlay,
+  KernelMaterialInkToolbar,
+  MaterialInkController,
+} from './KernelMaterialInkPanel.js';
 import {
   createReactBlockRegistry,
   createReactToolMountRegistry,
   type KernelToolExtra,
 } from './react-registries.js';
-import { createReactSlotInputRegistry } from './slot-input-renderers.js';
+import { createReactSlotInputRegistry, readMatchingInput } from './slot-input-renderers.js';
+import { fixedOrderingScalar, readOrderingInput } from './OrderingSlotInput.js';
+import { formatQuestionAnswers, questionAnswersSchema, releasedKernelReviewSchema } from '@tutor/contract';
+import { KernelSealedScratchpad, useStudentScratchEvidence } from './KernelScratchpadPanel.js';
 import { ToolMountHost, ToolSurfaceHost } from './ToolMountHost.js';
+
+let materialInkStore: BrowserIndexedDbOfflineStore | undefined;
 
 export interface KernelAttemptWorkspaceProps {
   readonly runId: RunId;
@@ -59,6 +75,8 @@ export interface KernelAttemptWorkspaceProps {
   readonly toolPlacement?: ToolPlacementConfig | undefined;
   readonly readOnly?: boolean | undefined;
   readonly initialView?: ProjectedView | undefined;
+  readonly releasedOrderingReferences?: unknown;
+  readonly releasedReviews?: unknown;
   readonly onCommandComplete?: (() => void) | undefined;
   readonly headerTitle?: string | undefined;
   readonly headerSubtitle?: ReactNode | undefined;
@@ -236,7 +254,74 @@ function extractScalarDraftsFromView(view: ProjectedView): Record<string, string
   return seeded;
 }
 
-export function KernelAttemptWorkspace({
+const kernelIdSchema = <T extends string>() =>
+  z.custom<T>(value => typeof value === 'string' && KERNEL_ID_PATTERN.test(value));
+const localInkDoc: z.ZodType<KernelInkDoc> = z.object({
+  engine: z.literal('ink-kit'), logicalWidth: z.literal(1000),
+  strokes: z.array(z.object({
+    strokeId: z.string(), tool: z.enum(['pen', 'highlighter']), color: z.string(), width: z.number(),
+    points: z.array(z.object({ x: z.number(), y: z.number(), pressure: z.number(), timestampMs: z.number() })),
+    deleted: z.boolean().optional(), layoutRevision: z.number().optional(),
+  }).transform(({ deleted, layoutRevision, ...stroke }) => ({
+    ...stroke,
+    ...(deleted === undefined ? {} : { deleted }),
+    ...(layoutRevision === undefined ? {} : { layoutRevision }),
+  }))),
+});
+const slotId = kernelIdSchema<SlotId>();
+const operationId = kernelIdSchema<OperationId>();
+const attemptIntent = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('start_new'), expectedAttemptCount: z.number().int().nonnegative() }),
+  z.object({ mode: z.literal('continue'), attemptId: kernelIdSchema<AttemptId>() }),
+]);
+const formalInkRef: z.ZodType<ArtifactRef> = z.object({
+  schemaVersion: z.literal(1), revision: z.number().int().positive(),
+  artifactId: kernelIdSchema<ArtifactRef['artifactId']>(), driverId: z.literal('ownclass.ink'),
+  driverVersion: z.string(), mimeType: z.string(),
+  contentHash: z.custom<ArtifactRef['contentHash']>(value =>
+    typeof value === 'string' && /^sha256:jcs-v1:[a-f0-9]{64}$/.test(value)),
+});
+type SubmitCommand = Extract<KernelCommand, { readonly kind: 'submit_delivery' }>;
+const submissionJournal = z.discriminatedUnion('state', [
+  z.object({
+    state: z.literal('prepared'), operationId, attemptIntent,
+    entries: z.array(z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('scalar'), slotId, value: z.string() }),
+      z.object({ kind: z.literal('ink'), slotId, value: localInkDoc }),
+    ])).min(1),
+  }),
+  z.object({
+    state: z.literal('frozen'), operationId, attemptIntent,
+    entries: z.array(z.object({
+      slotId,
+      payload: z.discriminatedUnion('kind', [
+        z.object({ kind: z.literal('scalar'), value: z.string() }),
+        z.object({ kind: z.literal('artifact_ref'), ref: formalInkRef }),
+      ]),
+    })).min(1),
+  }),
+]);
+type SubmissionJournal = z.infer<typeof submissionJournal>;
+
+function draftStorageKey(scope: string, kind: 'scalar' | 'ink' | 'submission', key: string) {
+  return `ownclass:formal-answer:v1:${JSON.stringify([scope, kind, key])}`;
+}
+
+function readLocalDraft<T>(key: string, schema: z.ZodType<T>): T | undefined {
+  const raw = window.localStorage.getItem(key);
+  return raw === null ? undefined : schema.parse(JSON.parse(raw));
+}
+
+export function KernelAttemptWorkspace(props: KernelAttemptWorkspaceProps) {
+  const contextIdentity = JSON.stringify([
+    props.namespaceId, props.principalId, props.authContextEpoch ?? 1, props.runId,
+    props.initialView?.projectionVersion?.restoreIncarnation ?? 1,
+  ]);
+  const localScope = props.namespaceId && props.principalId ? contextIdentity : undefined;
+  return <AttemptWorkspace key={contextIdentity} {...props} localScope={localScope} />;
+}
+
+function AttemptWorkspace({
   runId,
   namespaceId,
   principalId,
@@ -247,21 +332,77 @@ export function KernelAttemptWorkspace({
   toolPlacement,
   readOnly = false,
   initialView,
+  releasedOrderingReferences,
+  releasedReviews,
   onCommandComplete,
   headerTitle,
   headerSubtitle,
   backHref = '/s/home',
   backLabel = '返回首页',
-}: KernelAttemptWorkspaceProps) {
+  localScope,
+}: KernelAttemptWorkspaceProps & { readonly localScope: string | undefined }) {
   const [view, setView] = useState<ProjectedView | null>(() =>
     initialView?.runId === runId ? initialView : null
   );
+  const [reviewUpdate, setReviewUpdate] = useState<unknown>();
+  const reviewData = useMemo(() => releasedKernelReviewSchema.safeParse(reviewUpdate ?? releasedReviews), [reviewUpdate, releasedReviews]);
+  const orderingReferences = useMemo(() => z.record(z.string(), questionAnswersSchema).safeParse(releasedOrderingReferences), [releasedOrderingReferences]);
+  const scratchWrites = useRef(new Map<string, Promise<void>>());
+  const deliveryIds = spec.nodes.flatMap(({ nodeId }) =>
+    view?.nodes?.[nodeId]?.attempts?.at(-1)?.deliveries.map((delivery) => delivery.factId) ?? []);
+  const scratchHistory = useStudentScratchEvidence(runId,
+    readOnly || deliveryIds.length > 0 ? JSON.stringify(deliveryIds) : null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const inFlightLocksRef = useRef<Set<string>>(new Set());
   const pendingOpIds = useRef<Map<string, OperationId>>(new Map());
   const projectionGateRef = useRef<HostProjectionGate>(new HostProjectionGate());
-  const frozenQueueRef = useRef<HostFrozenSubmissionQueue>(new HostFrozenSubmissionQueue());
+  async function saveOrderingReview(nodeId: NodeId, target: Extract<VerdictTarget, { scope: 'slot' }>, revision: number, outcome: 'correct' | 'incorrect') {
+    const key = 'ordering-self:' + nodeId;
+    if (inFlightLocksRef.current.has(key)) return;
+    inFlightLocksRef.current.add(key);
+    setPendingKeys(prev => new Set(prev).add(key));
+    setErrorMsg(null);
+
+    const attemptKey = [key, target.deliveryId, revision, outcome].join(':');
+    const opId = pendingOpIds.current.get(attemptKey) ?? makeStableOpId('self');
+    pendingOpIds.current.set(attemptKey, opId);
+    try {
+      const result = await client.executeCommand(runId, {
+        kind: 'record_verdict', action: 'assert', runId, operationId: opId, lane: 'self',
+        target, expectedRevision: revision, outcome,
+      });
+      if (result.ok) pendingOpIds.current.delete(attemptKey);
+      const refreshed = await client.getBootstrap(runId);
+      if (!mounted.current) return;
+      if (refreshed.ok) setReviewUpdate(refreshed.value.historicalReview);
+      if (!result.ok || !refreshed.ok) setErrorMsg('自评回执读取失败，请重试。');
+    } catch {
+      if (mounted.current) setErrorMsg('自评回执读取失败，请重试。');
+    } finally {
+      inFlightLocksRef.current.delete(key);
+      if (mounted.current) setPendingKeys(prev => new Set([...prev].filter(value => value !== key)));
+    }
+  }
+
+  const failedDraftWrites = useRef(new Map<string, string>());
+  const frozenInMemory = useRef(new Map<NodeId, Extract<SubmissionJournal, { state: 'frozen' }>>());
+  const [draftReceipt, setDraftReceipt] = useState<'loading' | 'ready' | 'saved' | 'read_error' | 'write_error'>('loading');
+  const [draftReadAttempt, retryDraftRead] = useState(0);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    const guard = (event: BeforeUnloadEvent) => {
+      if (failedDraftWrites.current.size === 0 && frozenInMemory.current.size === 0) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', guard);
+    return () => {
+      mounted.current = false;
+      window.removeEventListener('beforeunload', guard);
+    };
+  }, []);
 
   const contextIdentity = `${namespaceId ?? 'default'}|${principalId ?? 'current_actor'}|${authContextEpoch ?? 1}|${runId}`;
 
@@ -302,6 +443,37 @@ export function KernelAttemptWorkspace({
     inferInitialToolMode(toolPlacement)
   );
 
+  const [activeMaterialCaptureKey, setActiveMaterialCaptureKey] = useState<string | null>(null);
+  const materialInkControllers = useMemo(() => {
+    const controllers = new Map<string, MaterialInkController>();
+    if (!namespaceId || !principalId) return controllers;
+
+    for (const node of spec.nodes) {
+      for (const ref of node.materialRefs) {
+        const key = `${ref.itemId}@${ref.version}`;
+        if (controllers.has(key)) continue;
+        materialInkStore ??= new BrowserIndexedDbOfflineStore();
+        controllers.set(key, new MaterialInkController({
+          namespaceId,
+          principalId,
+          runId,
+          frozenMaterialKey: key,
+          offlineStore: materialInkStore,
+          readOnly,
+        }));
+      }
+    }
+    return controllers;
+  }, [namespaceId, principalId, readOnly, runId, spec.nodes]);
+
+  useEffect(() => {
+    setActiveMaterialCaptureKey(null);
+    for (const controller of materialInkControllers.values()) void controller.hydrate();
+    return () => {
+      for (const controller of materialInkControllers.values()) controller.dispose();
+    };
+  }, [materialInkControllers]);
+
   const toolController = useMemo(() => new ToolActivationController(SHARED_TOOL_REGISTRY), []);
   const registeredToolIds = useMemo(
     () => SHARED_TOOL_REGISTRY.listAll().map((t) => t.toolId),
@@ -321,7 +493,6 @@ export function KernelAttemptWorkspace({
     setPendingKeys(new Set());
     inFlightLocksRef.current.clear();
     pendingOpIds.current.clear();
-    frozenQueueRef.current.clearAll();
     projectionGateRef.current.resetAll();
     setInkDrafts({});
     setCompanionDrafts({});
@@ -365,13 +536,70 @@ export function KernelAttemptWorkspace({
     setToolMode(nextMode);
     if (nextMode === 'hidden') {
       toolController.resetAll();
+      setActiveMaterialCaptureKey(null);
     }
   };
+
+  useEffect(() => {
+    if (readOnly || !localScope) {
+      setDraftReceipt('ready');
+      return;
+    }
+    try {
+      const scalars: Record<string, string> = {};
+      const inks: Record<string, KernelInkDoc> = {};
+      for (const node of spec.nodes) {
+        for (const slot of node.slots) {
+          const key = `${node.nodeId}:${slot.slotId}`;
+          if (slot.acceptKinds.includes('scalar')) {
+            const value = readLocalDraft(draftStorageKey(localScope, 'scalar', key), z.string());
+            if (value !== undefined) scalars[key] = value;
+          }
+          if (slot.artifactDriverId === 'ownclass.ink' && slot.acceptKinds.includes('artifact_ref')) {
+            const doc = readLocalDraft(draftStorageKey(localScope, 'ink', key), localInkDoc);
+            if (doc !== undefined) inks[key] = doc;
+          }
+        }
+      }
+      setScalarDrafts(prev => ({ ...prev, ...scalars }));
+      setInkDrafts(inks);
+      setDraftReceipt(Object.keys(scalars).length || Object.keys(inks).length ? 'saved' : 'ready');
+    } catch {
+      setDraftReceipt('read_error');
+    }
+  }, [draftReadAttempt, localScope, readOnly, spec.nodes]);
+
+  function storeDraft(kind: 'scalar' | 'ink', key: string, value: string | KernelInkDoc) {
+    if (!localScope) return;
+    const storageKey = draftStorageKey(localScope, kind, key);
+    failedDraftWrites.current.set(storageKey, JSON.stringify(value));
+    retryLocalDraftWrites();
+  }
+
+  function retryLocalDraftWrites() {
+    try {
+      for (const [key, json] of failedDraftWrites.current) {
+        window.localStorage.setItem(key, json);
+        failedDraftWrites.current.delete(key);
+      }
+      setDraftReceipt('saved');
+    } catch {
+      setDraftReceipt('write_error');
+    }
+  }
+
+  function changeInkDraft(key: string, doc: KernelInkDoc) {
+    const existing = inkDrafts[key];
+    // InkPad also notifies on pointer moves when committed strokes have not changed.
+    if (existing?.strokes === doc.strokes || (!existing && !doc.strokes.length)) return;
+    setInkDrafts(prev => ({ ...prev, [key]: doc }));
+    storeDraft('ink', key, doc);
+  }
 
   const handleSubmitOrAmendNode = async (nodeSpec: PublicRunSpec['nodes'][number]) => {
     const nodeId = nodeSpec.nodeId;
     const lockKey = `submit:${nodeId}`;
-    if (readOnly || !view || inFlightLocksRef.current.has(lockKey)) return;
+    if (readOnly || !view || draftReceipt === 'loading' || draftReceipt === 'read_error' || inFlightLocksRef.current.has(lockKey)) return;
 
     const nodeView = view.nodes?.[nodeId];
     if (!nodeView) return;
@@ -385,112 +613,104 @@ export function KernelAttemptWorkspace({
     setPendingKeys((prev) => new Set(prev).add(lockKey));
     setErrorMsg(null);
     try {
-      const existingPlan = frozenQueueRef.current.getPlan(lockKey);
-      if (existingPlan.mode === 'replay_existing_frozen') {
-        const replayRes = await client.executeCommand(capturedRunId, existingPlan.record.command);
-        if (activeRunIdRef.current !== capturedRunId) return;
-        if (replayRes.ok) {
-          frozenQueueRef.current.clearCommitted(lockKey, existingPlan.record.operationId);
-          pendingOpIds.current.delete(lockKey);
-          acceptServerProjection(replayRes.value.view);
-          onCommandComplete?.();
-        } else {
-          if (!replayRes.error.retryable) {
-            frozenQueueRef.current.clearCommitted(lockKey, existingPlan.record.operationId);
-            pendingOpIds.current.delete(lockKey);
-          }
-          setErrorMsg(replayRes.error.message);
+      if (!localScope) throw new Error('无法确认本机草稿所属的账号。');
+      const journalKey = draftStorageKey(localScope, 'submission', nodeId);
+      function clearJournal(submittedOperationId: OperationId) {
+        if (readLocalDraft(journalKey, submissionJournal)?.operationId === submittedOperationId) {
+          window.localStorage.removeItem(journalKey);
         }
+      }
+      let journal = frozenInMemory.current.get(nodeId) ?? readLocalDraft(journalKey, submissionJournal);
+      if (journal && nodeView.attempts?.some(attempt =>
+        attempt.deliveries.some(delivery => delivery.operationId === journal?.operationId))) {
+        clearJournal(journal.operationId);
+        frozenInMemory.current.delete(nodeId);
+        onCommandComplete?.();
         return;
       }
 
-      let primaryFrozenRef: ArtifactRef | undefined;
-      const entries: SlotDeliveryEntry[] = [];
-      for (const slot of nodeSpec.slots) {
-        const draftKey = `${nodeId}:${slot.slotId}`;
-        const inkDoc = inkDrafts[draftKey];
-        const acceptsInk =
-          slot.artifactDriverId === 'ownclass.ink' && slot.acceptKinds.includes('artifact_ref');
+      function persistJournal(record: SubmissionJournal) {
+        try {
+          window.localStorage.setItem(journalKey, JSON.stringify(record));
+        } catch {
+          throw new Error('提交记录未能存到本机，请重试。');
+        }
+      }
 
-        if (acceptsInk && inkDoc) {
-          const rawInkPayload = serializeKernelInkDoc(inkDoc);
-          if (rawInkPayload !== null) {
-            const frozen = await client.freezeArtifact({
-              driverKey: 'ownclass.ink@1.0.0',
-              rawContent: rawInkPayload,
-            });
-            if (activeRunIdRef.current !== capturedRunId) return;
+      if (!journal) {
+        await scratchWrites.current.get(nodeId);
+        if (!mounted.current) return;
+        if (failedDraftWrites.current.size) throw new Error('请先重试保存本机草稿。');
+        const entries: Extract<SubmissionJournal, { state: 'prepared' }>['entries'] = [];
+        for (const slot of nodeSpec.slots) {
+          const key = `${nodeId}:${slot.slotId}`;
+          const doc = inkDrafts[key];
+          if (slot.artifactDriverId === 'ownclass.ink' && slot.acceptKinds.includes('artifact_ref') && doc &&
+            doc.strokes.some(stroke => !stroke.deleted && stroke.points.length)) {
+            entries.push({ kind: 'ink', slotId: slot.slotId, value: doc });
+          } else if (slot.acceptKinds.includes('scalar')) {
+            const ref = slot.itemRef;
+            const item = ref ? publicItems.get(`${ref.itemId}@${ref.version}`) : undefined;
+            const value = fixedOrderingScalar(item) ?? scalarDrafts[key] ?? '';
+            entries.push({ kind: 'scalar', slotId: slot.slotId, value });
+          }
+        }
+        if (!entries.length) throw new Error('请先填写答案或完成手写作答后再提交。');
+        const lastAttempt = nodeView.attempts?.at(-1);
+        journal = {
+          state: 'prepared', operationId: makeStableOpId(canSubmit ? 'sub' : 'amd'),
+          attemptIntent: !canSubmit && canAmend && lastAttempt
+            ? { mode: 'continue', attemptId: lastAttempt.attemptId }
+            : { mode: 'start_new', expectedAttemptCount: nodeView.attempts?.length ?? 0 },
+          entries,
+        };
+        persistJournal(journal);
+      }
+
+      if (journal.state === 'prepared') {
+        const entries: Extract<SubmissionJournal, { state: 'frozen' }>['entries'] = [];
+        for (const entry of journal.entries) {
+          if (entry.kind === 'scalar') {
+            entries.push({ slotId: entry.slotId, payload: { kind: 'scalar', value: entry.value } });
+          } else {
+            const rawContent = serializeKernelInkDoc(entry.value);
+            if (!rawContent) throw new Error('待提交的手写稿为空。');
+            const frozen = await client.freezeArtifact({ driverKey: 'ownclass.ink@1.0.0', rawContent });
+            if (!mounted.current) return;
             if (!frozen.ok) {
-              setErrorMsg(frozen.error.message);
-              return;
+              if (!frozen.error.retryable) clearJournal(journal.operationId);
+              throw new Error(frozen.error.message);
             }
-            const ref: ArtifactRef = frozen.value;
-            if (!primaryFrozenRef) primaryFrozenRef = ref;
-            entries.push({ slotId: slot.slotId, payload: { kind: 'artifact_ref', ref } });
-            continue;
+            entries.push({ slotId: entry.slotId, payload: { kind: 'artifact_ref', ref: frozen.value } });
           }
         }
-
-        if (slot.acceptKinds.includes('scalar')) {
-          const val = scalarDrafts[draftKey] ?? '';
-          entries.push({ slotId: slot.slotId, payload: { kind: 'scalar', value: val } });
-        }
+        journal = { state: 'frozen', operationId: journal.operationId, attemptIntent: journal.attemptIntent, entries };
+        frozenInMemory.current.set(nodeId, journal);
       }
-
-      if (entries.length === 0) {
-        setErrorMsg('请先填写答案或完成手写作答后再提交。');
-        return;
+      if (frozenInMemory.current.has(nodeId)) {
+        // Dispatch only after the exact command and references survive a page reload.
+        persistJournal(journal);
+        frozenInMemory.current.delete(nodeId);
       }
-
-      let opId = pendingOpIds.current.get(lockKey);
-      if (!opId) {
-        opId = makeStableOpId(canSubmit ? 'sub' : 'amd');
-        pendingOpIds.current.set(lockKey, opId);
-      }
-
-      const lastAttempt = nodeView.attempts?.at(-1);
-      const submitCmd = {
-        kind: 'submit_delivery' as const,
-        operationId: opId,
-        runId: capturedRunId,
-        nodeId,
-        attemptIntent:
-          !canSubmit && canAmend && lastAttempt
-            ? ({ mode: 'continue', attemptId: lastAttempt.attemptId } as const)
-            : ({
-                mode: 'start_new',
-                expectedAttemptCount: nodeView.attempts?.length ?? 0,
-              } as const),
-        entries,
+      const command: SubmitCommand = {
+        kind: 'submit_delivery', runId: capturedRunId, nodeId, operationId: journal.operationId,
+        attemptIntent: journal.attemptIntent, entries: journal.entries,
       };
-      frozenQueueRef.current.stageFrozenSubmission({
-        scopeKey: lockKey,
-        operationId: opId,
-        ...(primaryFrozenRef ? { frozenArtifactRef: primaryFrozenRef } : {}),
-        command: submitCmd,
-        nowMs: Date.now(),
-      });
-      const res = await client.executeCommand(capturedRunId, submitCmd);
-
-      if (activeRunIdRef.current !== capturedRunId) return;
+      const res = await client.executeCommand(capturedRunId, command);
+      if (res.ok || !res.error.retryable) clearJournal(command.operationId);
+      if (!mounted.current) return;
       if (res.ok) {
-        frozenQueueRef.current.clearCommitted(lockKey, opId);
-        pendingOpIds.current.delete(lockKey);
         acceptServerProjection(res.value.view);
         onCommandComplete?.();
       } else {
-        if (!res.error.retryable) {
-          frozenQueueRef.current.clearCommitted(lockKey, opId);
-          pendingOpIds.current.delete(lockKey);
-        }
         setErrorMsg(res.error.message);
       }
     } catch (err) {
-      if (activeRunIdRef.current !== capturedRunId) return;
+      if (!mounted.current) return;
       setErrorMsg(err instanceof Error ? err.message : '提交请求异常。');
     } finally {
       inFlightLocksRef.current.delete(lockKey);
-      if (activeRunIdRef.current === capturedRunId) {
+      if (mounted.current) {
         setPendingKeys((prev) => {
           const next = new Set(prev);
           next.delete(lockKey);
@@ -543,6 +763,14 @@ export function KernelAttemptWorkspace({
     }
   };
 
+  if (!readOnly && (draftReceipt === 'loading' || draftReceipt === 'read_error')) {
+    return <div role="status" className="mx-auto max-w-3xl p-8 text-sm">
+      {draftReceipt === 'loading' ? '正在读取本机草稿…' : (
+        <button type="button" onClick={() => retryDraftRead(attempt => attempt + 1)}>本机草稿读取失败 · 重试</button>
+      )}
+    </div>;
+  }
+
   if (!view) {
     return (
       <div className="mx-auto flex min-h-[55vh] max-w-3xl items-center justify-center p-8 text-sm text-muted-foreground">
@@ -594,7 +822,7 @@ export function KernelAttemptWorkspace({
     ...(focusedInkKey
       ? {
           onInkChange: (doc: KernelInkDoc) =>
-            setInkDrafts((prev) => ({ ...prev, [focusedInkKey]: doc })),
+            changeInkDraft(focusedInkKey, doc),
         }
       : {}),
   };
@@ -639,10 +867,15 @@ export function KernelAttemptWorkspace({
     ? ({ tone: 'readonly', label: '已交卷 · 只读' } as const)
     : pendingKeys.size > 0
       ? ({ tone: 'saving', label: '正在保存…' } as const)
-      : ({ tone: 'saved', label: '实时保存' } as const);
+      : draftReceipt === 'write_error' ? ({ tone: 'error', label: '本机草稿保存失败' } as const)
+        : draftReceipt === 'saved' ? ({ tone: 'saved', label: '草稿已存到本机' } as const)
+          : undefined;
 
   return (
     <div className="space-y-6">
+      {draftReceipt === 'write_error' ? (
+        <button type="button" onClick={retryLocalDraftWrites} className="text-sm underline">重试保存草稿</button>
+      ) : null}
       <FocusCabinHeader
         title={headerTitle ?? '专注练习'}
         subtitle={
@@ -781,6 +1014,10 @@ export function KernelAttemptWorkspace({
               ? publicItems.get(`${primarySlot.itemRef.itemId}@${primarySlot.itemRef.version}`)
               : undefined;
             const meta = parseQuestionSlotMeta(primaryItem);
+            const reference = orderingReferences.success ? orderingReferences.data[nodeSpec.nodeId] : undefined;
+            const selfReview = reviewData.success ? reviewData.data[nodeSpec.nodeId] : undefined;
+            const ordering = reference?.kind === 'ordering' ? readOrderingInput(primaryItem) : undefined;
+            const delivered = ordering ? nodeView.attempts?.flatMap(attempt => attempt.deliveries).at(-1) : undefined;
             const inkSlot =
               nodeSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? primarySlot;
             const inkDraftKey = `${nodeSpec.nodeId}:${inkSlot.slotId}`;
@@ -803,14 +1040,27 @@ export function KernelAttemptWorkspace({
               readOnly: !canWrite,
               role: 'student' as const,
             };
+            const annotationTargetId = 'question-annotation-target-' + nodeSpec.nodeId;
+            const scratchEvidence = scratchHistory.evidence?.get(nodeSpec.nodeId);
             const toolExtra: KernelToolExtra = {
               runId,
               client,
+              annotationTargetId,
+              annotationDraftScope: localScope,
+              scratchScope: localScope,
+              scratchBusy: pendingKeys.has('submit:' + nodeSpec.nodeId),
+              onScratchSettling: (write) => {
+                const writes = scratchWrites.current;
+                writes.set(nodeSpec.nodeId, write);
+                void write.then(() => {
+                  if (writes.get(nodeSpec.nodeId) === write) writes.delete(nodeSpec.nodeId);
+                });
+              },
               workspaceReadOnly: readOnly,
               nodeId: nodeSpec.nodeId,
               initialInkDoc: inkDrafts[inkDraftKey],
               companionDraft: companionDrafts[nodeSpec.nodeId],
-              onInkChange: (doc) => setInkDrafts((prev) => ({ ...prev, [inkDraftKey]: doc })),
+              onInkChange: (doc) => changeInkDraft(inkDraftKey, doc),
             };
 
             const hasOptionCards =
@@ -878,19 +1128,53 @@ export function KernelAttemptWorkspace({
                   />
                 </div>
 
-                {/* Primary Question Stem */}
-                {stemItem ? (
-                  <BlockHost
-                    itemId={stemItem.itemId}
-                    itemVersion={stemItem.version}
-                    className="relative text-[15px] leading-[1.7] text-foreground"
-                  >
-                    {SHARED_BLOCK_REGISTRY.render({
-                      item: stemItem,
-                      mode: readOnly ? 'readonly' : 'interactive',
-                    })}
-                  </BlockHost>
-                ) : null}
+                <div id={annotationTargetId} className="relative space-y-4">
+                  {/* Primary Question Stem */}
+                  {stemItem ? (
+                    <BlockHost
+                      itemId={stemItem.itemId}
+                      itemVersion={stemItem.version}
+                      className="relative text-[15px] leading-[1.7] text-foreground"
+                    >
+                      {SHARED_BLOCK_REGISTRY.render({
+                        item: stemItem,
+                        mode: readOnly ? 'readonly' : 'interactive',
+                      })}
+                    </BlockHost>
+                  ) : null}
+
+                  {/* Pluggable Slot Inputs */}
+                  <div className="space-y-4 pt-1">
+                    {nodeSpec.slots
+                      .filter((s) => s.acceptKinds.includes('scalar'))
+                      .map((slot) => {
+                        const draftKey = `${nodeSpec.nodeId}:${slot.slotId}`;
+                        const slotItem = slot.itemRef
+                          ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
+                          : primaryItem;
+                        const slotMeta = {
+                          ...parseQuestionSlotMeta(slotItem),
+                          matching: readMatchingInput(slotItem, nodeSpec.materialRefs, publicItems),
+                        };
+                        return (
+                          <div key={slot.slotId}>
+                            {SHARED_SLOT_INPUT_REGISTRY.render({
+                              nodeId: nodeSpec.nodeId,
+                              slot,
+                              item: slotItem,
+                              meta: slotMeta,
+                              value: scalarDrafts[draftKey] ?? '',
+                              disabled: !canWrite,
+                              onChange: (nextVal) => {
+                                setScalarDrafts((prev) => ({ ...prev, [draftKey]: nextVal }));
+                                storeDraft('scalar', draftKey, nextVal);
+                              },
+                            })}
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
 
                 {/* Block Overlay Tool Surface (Annotation Panel) */}
                 <ToolSurfaceHost<KernelToolExtra>
@@ -902,32 +1186,7 @@ export function KernelAttemptWorkspace({
                   extra={toolExtra}
                 />
 
-                {/* Pluggable Slot Inputs */}
-                <div className="space-y-4 pt-1">
-                  {nodeSpec.slots
-                    .filter((s) => s.acceptKinds.includes('scalar'))
-                    .map((slot) => {
-                      const draftKey = `${nodeSpec.nodeId}:${slot.slotId}`;
-                      const slotItem = slot.itemRef
-                        ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
-                        : primaryItem;
-                      const slotMeta = parseQuestionSlotMeta(slotItem);
-                      return (
-                        <div key={slot.slotId}>
-                          {SHARED_SLOT_INPUT_REGISTRY.render({
-                            nodeId: nodeSpec.nodeId,
-                            slot,
-                            item: slotItem,
-                            meta: slotMeta,
-                            value: scalarDrafts[draftKey] ?? '',
-                            disabled: !canWrite,
-                            onChange: (nextVal) =>
-                              setScalarDrafts((prev) => ({ ...prev, [draftKey]: nextVal })),
-                          })}
-                        </div>
-                      );
-                    })}
-
+                <div className="space-y-4">
                   {/* Inline Tool Surface (InkPad Canvas) */}
                   <ToolSurfaceHost<KernelToolExtra>
                     mount="slot-inline"
@@ -938,6 +1197,41 @@ export function KernelAttemptWorkspace({
                     extra={toolExtra}
                   />
                 </div>
+
+                {scratchEvidence && (readOnly || (nodeView.attempts?.at(-1)?.deliveries.length ?? 0) > 0) ? (
+                  <KernelSealedScratchpad evidence={scratchEvidence} />
+                ) : null}
+
+                {idx === 0 && scratchHistory.error ? (
+                  <p role="status" className="text-xs text-muted-foreground">随交演算纸记录暂时无法读取。</p>
+                ) : null}
+
+                {ordering && reference?.kind === 'ordering' && selfReview && delivered ? (
+                  <section aria-label="排序自评" className="space-y-2 rounded-xl border border-[var(--border-hairline)] p-4">
+                    <p className="font-medium">参考顺序</p>
+                    <RichMarkdown source={formatQuestionAnswers(reference, {
+                      labels: { item: id => ordering.orderingItems?.find(candidate => candidate.id === id)?.text ?? id },
+                    })} />
+                    {selfReview.selfReview ? <p role="status">已自评 {selfReview.selfReview.verdict === 'correct' ? '正确' : '错误'}</p> : null}
+                    {selfReview.selfReviewAllowed ? (
+                      <div className="flex flex-wrap gap-2">
+                        {(['correct', 'incorrect'] as const).map(outcome => {
+                          const key = 'ordering-self:' + nodeSpec.nodeId;
+                          const revision = selfReview.selfReview?.revision ?? 0;
+                          return (
+                            <button key={outcome} type="button" disabled={pendingKeys.has(key)}
+                              className="min-h-11 rounded-lg border border-[var(--border-control)] px-3 text-sm focus-visible:outline-2"
+                              onClick={() => void saveOrderingReview(nodeSpec.nodeId, {
+                                scope: 'slot', deliveryId: delivered.factId, slotId: primarySlot.slotId, unitId: 'auto_' + primarySlot.slotId,
+                              }, revision, outcome)}>
+                              {outcome === 'correct' ? '自评正确' : '自评错误'}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </section>
+                ) : null}
 
                 {/* Kernel-Projected Feedback & Reference Comparison */}
                 {nodeView.feedback ? (
@@ -1089,7 +1383,7 @@ export function KernelAttemptWorkspace({
               >
                 <aside
                   aria-label={rangeLabel}
-                  className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-sm leading-[1.75] shadow-[var(--card-shadow)] lg:sticky lg:top-18 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto"
+                  className="min-w-0 space-y-3 rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-sm leading-[1.75] shadow-[var(--card-shadow)] lg:sticky lg:top-18 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto"
                 >
                   <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
                     <span className="rounded-md bg-[var(--surface-subtle)] px-2 py-0.5 text-xs font-semibold text-foreground">
@@ -1102,19 +1396,52 @@ export function KernelAttemptWorkspace({
                     ) : null}
                   </div>
                   {seg.materialRefs.map((mref) => {
-                    const item = publicItems.get(`${mref.itemId}@${mref.version}`);
-                    return item ? (
-                      <BlockHost
-                        key={`${mref.itemId}@${mref.version}`}
-                        itemId={item.itemId}
-                        itemVersion={item.version}
-                      >
-                        {SHARED_BLOCK_REGISTRY.render({
-                          item,
-                          mode: readOnly ? 'readonly' : 'interactive',
-                        })}
-                      </BlockHost>
-                    ) : null;
+                    const matKey = `${mref.itemId}@${mref.version}`;
+                    const item = publicItems.get(matKey);
+                    const matCtrl = materialInkControllers.get(matKey);
+                    const captureActive =
+                      !readOnly && toolMode !== 'hidden' && activeMaterialCaptureKey === matKey;
+                    if (!item) return null;
+                    const material = SHARED_BLOCK_REGISTRY.render({
+                      item,
+                      mode: readOnly ? 'readonly' : 'interactive',
+                    });
+                    if (!matCtrl) {
+                      return (
+                        <BlockHost key={matKey} itemId={item.itemId} itemVersion={item.version}>
+                          {material}
+                        </BlockHost>
+                      );
+                    }
+                    return (
+                      <div key={matKey} className="space-y-2.5">
+                        <KernelMaterialInkToolbar
+                          controller={matCtrl}
+                          captureActive={captureActive}
+                          onToggleCapture={() =>
+                            setActiveMaterialCaptureKey((prev) => prev === matKey ? null : matKey)
+                          }
+                          readOnly={readOnly}
+                          hidden={!readOnly && toolMode === 'hidden'}
+                        />
+                        <KernelMaterialInkFrame controller={matCtrl}>
+                          <BlockHost
+                            itemId={item.itemId}
+                            itemVersion={item.version}
+                            renderOverlay={(surface) => (
+                              <KernelMaterialInkOverlay
+                                controller={matCtrl}
+                                captureActive={captureActive}
+                                readOnly={readOnly}
+                                surface={surface}
+                              />
+                            )}
+                          >
+                            {material}
+                          </BlockHost>
+                        </KernelMaterialInkFrame>
+                      </div>
+                    );
                   })}
                 </aside>
 

@@ -1,3 +1,4 @@
+import { scratchEvidenceSchema, submittedInkStateSchema } from "./historical-learning-evidence.ts";
 import { z } from "zod";
 import {
   attemptQuestionPublicSchema,
@@ -218,6 +219,9 @@ export const teacherAttemptInkSchema = z.object({
   pngUrl: z.string().min(1),
   /** 是否有笔画（ink.strokeCount > 0；只写笔迹未填最终答案的题也为 true） */
   hasStrokes: z.boolean(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+  documentUrl: z.string().optional(),
 });
 
 /**
@@ -246,6 +250,7 @@ export const teacherAttemptDetailQuestionSchema = reviewEvidenceMetadataSchema
     responseId: z.uuid().nullable(),
     /** 只读题面始终用公开冻结投影，与批注 responseId 的可空语义独立。 */
     publicQuestion: attemptQuestionPublicSchema.optional(),
+    frozenSourceRevision: z.string().optional(),
     /** 全卷连续题号（1 起 = attempt 单元顺序 × 单元内题序） */
     no: z.number().int().min(1),
     /** 所在单元 id */
@@ -292,9 +297,11 @@ export const teacherAttemptDetailQuestionSchema = reviewEvidenceMetadataSchema
     /** 已解锁提示数 */
     hintsUsed: z.number().int().min(0),
     /** 答案保存（改答案）次数 */
-    changeCount: z.number().int().min(0),
+    changeCount: z.number().int().min(0).nullable(),
     /** 手写信息（口径见 teacherAttemptInkSchema 注释）；无笔迹为 null */
     ink: teacherAttemptInkSchema.nullable(),
+    inkState: submittedInkStateSchema.optional(),
+    scratchEvidence: scratchEvidenceSchema.optional(),
     /** 参考答案（快照 QuestionAnswers；仅已交卷下发——draft 缺省不发；无标准答案为 null） */
     answers: questionAnswersSchema.nullable().optional(),
     /** 详解（仅已交卷下发——draft 缺省不发；未提供为 null） */
@@ -458,7 +465,7 @@ export const pendingMarkCardSchema = teacherAttemptSourceSchema.extend({
   /** 已解锁提示数 */
   hintsUsed: z.number().int().min(0),
   /** 答案保存（改答案）次数 */
-  changeCount: z.number().int().min(0),
+  changeCount: z.number().int().min(0).nullable(),
   /** 交卷时间：UTC ISO（待批题必属已交卷 attempt，恒非空） */
   submittedAt: z.string().min(1),
 });

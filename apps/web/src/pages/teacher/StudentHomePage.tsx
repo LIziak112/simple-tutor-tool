@@ -12,7 +12,7 @@ import {
   List,
   TriangleAlert,
 } from "lucide-react";
-import { type MouseEvent, useLayoutEffect, useMemo, useRef } from "react";
+import { type MouseEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
@@ -234,14 +234,19 @@ export function StudentHomePage() {
         : new Date(Date.now() - state.days * 86_400_000).toISOString(),
     [state.days],
   );
+  const reviewScope = JSON.stringify([id, kind, state.courseId, reviewFrom]);
+  const [reviewPages, setReviewPages] = useState<{ scope: string; cursors: string[] }>({ scope: reviewScope, cursors: [] });
+  const reviewCursors = reviewPages.scope === reviewScope ? reviewPages.cursors : [];
+  const reviewCursor = reviewCursors.at(-1);
   const reviewParams = useMemo(
     () => ({
       kind,
       ...(state.courseId !== null ? { courseId: state.courseId } : {}),
       ...(reviewFrom !== undefined ? { from: reviewFrom } : {}),
       limit: REVIEW_PAGE_LIMIT,
+      ...(reviewCursor !== undefined ? { cursor: reviewCursor } : {}),
     }),
-    [kind, state.courseId, reviewFrom],
+    [kind, state.courseId, reviewFrom, reviewCursor],
   );
   const reviewQuery = useQuestionReview(id, reviewParams);
 
@@ -584,14 +589,20 @@ export function StudentHomePage() {
                 <>
                   <ul className="flex flex-col gap-2">
                     {reviewQuery.data.questions.map((row) => (
-                      <QuestionReviewRowCard key={row.questionId} row={row} />
+                      <QuestionReviewRowCard key={`${row.attemptId}:${row.questionId}`} row={row} />
                     ))}
                   </ul>
-                  {reviewQuery.data.nextCursor !== null && (
-                    <p className="text-xs text-muted-foreground tabular-nums">
-                      已显示前 {reviewQuery.data.questions.length} 题（共{" "}
-                      {reviewQuery.data.total} 题）
-                    </p>
+                  {(reviewCursors.length > 0 || reviewQuery.data.nextCursor !== null) && (
+                    <nav aria-label="逐题回顾分页" className="flex items-center gap-2">
+                      <Button variant="outline" disabled={reviewCursors.length === 0}
+                        onClick={() => setReviewPages({ scope: reviewScope, cursors: reviewCursors.slice(0, -1) })}>上一页</Button>
+                      <p className="text-xs text-muted-foreground">第 {reviewCursors.length + 1} 页 · 共 {reviewQuery.data.total} 题</p>
+                      <Button variant="outline" disabled={reviewQuery.data.nextCursor === null}
+                        onClick={() => {
+                          const next = reviewQuery.data?.nextCursor;
+                          if (next) setReviewPages({ scope: reviewScope, cursors: [...reviewCursors, next] });
+                        }}>下一页</Button>
+                    </nav>
                   )}
                 </>
               ))}

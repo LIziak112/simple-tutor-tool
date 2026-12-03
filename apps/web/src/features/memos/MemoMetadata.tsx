@@ -1,12 +1,12 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import type { Memo } from "@tutor/contract";
 import { useContext, useState } from "react";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { useDevices } from "@/features/devices/device-queries";
 import { LearningPrincipalContext } from "@/features/learning-context/learning-principal";
 import {
   usePortalClients,
-  usePortalRoutes,
+  usePortalRuntime,
 } from "@/features/runtime/portal-runtime";
 
 import { formatRelativeTime } from "@/lib/time";
@@ -46,22 +46,22 @@ export function MemoDeviceName({ memo }: { memo: Memo }) {
   );
 }
 export function MemoSource({ memo }: { memo: Memo }) {
-  const routes = usePortalRoutes();
-
-  const { memoSourceTargetApi } = usePortalClients();
-
-  const account = useContext(LearningPrincipalContext);
-  const [resolve, setResolve] = useState(false);
-  const query = useQuery({
-    queryKey: ["student", "memo-source", account, memo.id],
-    queryFn: () => memoSourceTargetApi(memo.id),
-    enabled: resolve,
-    retry: false,
-    staleTime: 0,
+  const { routes, portal, clients } = usePortalRuntime();
+  const navigate = useNavigate();
+  const source = useMutation({
+    mutationFn: () => clients.memoSourceTargetApi(memo.id),
+    onSuccess: (target) => {
+      if (portal === "student" && target.kind === "attempt") {
+        void navigate(routes.learning(`memos/${encodeURIComponent(memo.id)}/source`));
+      }
+    },
   });
   const label = memoSourceLabel(memo);
+  if (memo.sourceUnavailable) return <p className="text-xs">来源当前不可用</p>;
   if (label === null) return null;
-  const href = query.data ? memoSourceHref(routes, query.data) : null;
+  const href = source.data && !(portal === "student" && source.data.kind === "attempt")
+    ? memoSourceHref(routes, source.data)
+    : null;
   return (
     <div className="text-xs break-words">
       {href ? (
@@ -72,23 +72,20 @@ export function MemoSource({ memo }: { memo: Memo }) {
         <button
           type="button"
           className="min-h-11 text-primary underline"
-          onClick={() => {
-            setResolve(true);
-            if (resolve) void query.refetch();
-          }}
-          disabled={query.isFetching}
+          onClick={() => source.mutate()}
+          disabled={source.isPending}
         >
           {label} ·{" "}
-          {query.isFetching
+          {source.isPending
             ? "确认来源…"
-            : query.isError
+            : source.isError
               ? "来源待联网确认"
-              : query.data?.kind === "unavailable"
+              : source.data?.kind === "unavailable"
                 ? "来源当前不可用"
                 : "查看来源"}
         </button>
       )}
-      {query.data?.kind === "attempt" && query.data.replaced && (
+      {source.data?.kind === "attempt" && source.data.replaced && (
         <span>（已定位到最近一次作答）</span>
       )}
     </div>

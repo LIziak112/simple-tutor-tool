@@ -76,9 +76,7 @@ const teacherRoutes = (() => {
   const StudentsPage = lazy(() => import("./pages/teacher/StudentsPage"));
   const AssignmentsPage = lazy(() => import("./pages/teacher/AssignmentsPage"));
   const DataPage = lazy(() => import("./pages/teacher/DataPage"));
-  const AttemptDetailPage = lazy(() =>
-    import("./kernel/KernelMigratedPages").then((m) => ({ default: m.KernelTeacherAttemptDetailPage })),
-  );
+  const AttemptDetailPage = lazy(() => import("./pages/teacher/TeacherGradingPage"));
   const PendingMarkQueuePage = lazy(
     () => import("./pages/teacher/PendingMarkQueuePage"),
   );
@@ -417,7 +415,7 @@ const studentRoutes = (() => {
     import("./kernel/KernelMigratedPages").then((m) => ({ default: m.KernelStudentAssignmentAttemptPage })),
   );
   const StudentAttemptPage = lazy(() =>
-    import("./kernel/KernelMigratedPages").then((m) => ({ default: m.KernelStudentAttemptPage })),
+    import("./pages/student/StudentAttemptReviewPage"),
   );
   const StudentCourseUnitPage = lazy(() =>
     import("./kernel/KernelMigratedPages").then((m) => ({ default: m.KernelStudentCourseUnitRunPage })),
@@ -452,6 +450,7 @@ const studentRoutes = (() => {
   const StudentMemosPage = lazy(
     () => import("./pages/student/StudentMemosPage"),
   );
+  const MemoSourcePage = lazy(() => import("./features/memos/MemoSourcePage"));
   const StudentQuestionNotebookPage = lazy(
     () => import("./pages/student/StudentQuestionNotebookPage"),
   );
@@ -645,6 +644,14 @@ const studentRoutes = (() => {
           element={
             <Suspense fallback={pageFallback}>
               <StudentMemosPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="memos/:memoId/source"
+          element={
+            <Suspense fallback={pageFallback}>
+              <MemoSourcePage />
             </Suspense>
           }
         />

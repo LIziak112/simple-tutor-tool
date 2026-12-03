@@ -1,6 +1,10 @@
+import { annotationDocSchema, annotationPhaseSchema, historicalAnnotationSchema } from '@tutor/contract';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { Hono } from 'hono';
+import { z } from 'zod';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import {
   KERNEL_ID_PATTERN,
@@ -14,14 +18,18 @@ import {
   type VersionedDigest,
 } from '@learning-kernel/core';
 import { upgradeOutboxV1ToV2 } from '@learning-kernel/runtime';
-import type { RestartableOwnClassKernel } from '@ownclass/plugins';
+import { readableInkPngSize, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   ProductRecoveryCoordinator,
   SqliteAuthorityStore,
   type ErasureScope,
   type ErasureLedgerRecord,
 } from '@ownclass/authority-store';
-import { SqliteAnnotationStore } from '@ownclass/annotation-store';
+import {
+  SqliteAnnotationStore,
+  type MergeAnnotationDraftResult,
+  type VersionedAnnotationDraft,
+} from '@ownclass/annotation-store';
 import {
   AuthorityBackedToolExecutor,
   ExplorationTrailViewSchema,
@@ -29,12 +37,120 @@ import {
   evaluateIttPromotionGate,
 } from '@ownclass/cognitive-core';
 
+const annotationAnchor = z.string().min(1);
+const textMarks = z.array(z.strictObject({
+  id: z.string(),
+  kind: z.enum(['highlight', 'callout', 'underline']),
+  range: z.tuple([z.number(), z.number()]),
+  note: z.string().optional(),
+}));
+const inkStroke = z.strictObject({
+  strokeId: z.string().min(1),
+  tool: z.enum(['pen', 'highlighter']),
+  color: z.string(),
+  width: z.number().positive(),
+  points: z.array(z.strictObject({
+    x: z.number(), y: z.number(), pressure: z.number(), timestampMs: z.number(),
+  })).min(1),
+  layoutRevision: z.number().int().nonnegative().optional(),
+  deleted: z.boolean().optional(),
+});
+const inkStrokes = z.array(inkStroke);
+const legacyTextAnnotation = z.strictObject({ anchorTargetId: annotationAnchor, marks: textMarks });
+const extensionInkAnnotation = z.strictObject({ anchorTargetId: annotationAnchor, marks: inkStrokes.min(1) });
+const nativeInkAnnotation = z.strictObject({
+  anchorTargetId: annotationAnchor,
+  logicalWidth: z.literal(1000).optional(),
+  marks: textMarks.optional(),
+  strokes: z.array(inkStroke.extend({
+    placement: z.strictObject({
+      key: z.string().regex(/^sha256:jcs-v1:[a-f0-9]{64}$/),
+      x: z.number(), y: z.number(), width: z.number().positive(), height: z.number().positive(),
+    }).optional(),
+  })),
+});
+
+const declaredAnnotationFormat = z.object({
+  anchorTargetId: annotationAnchor,
+  format: z.string().min(1).refine(format => format.trim() === format),
+  marks: z.array(z.unknown()),
+});
+
+function canReplaceOpaqueAnnotation(previous: VersionedAnnotationDraft, request: VersionedAnnotationDraft) {
+  if (previous.payloadSchemaVersion !== request.payloadSchemaVersion) return false;
+  if (isDeepStrictEqual(previous.draft, request.draft)) return true;
+
+  const existing = declaredAnnotationFormat.safeParse(previous.draft);
+  const incoming = declaredAnnotationFormat.safeParse(request.draft);
+  return existing.success && incoming.success
+    && existing.data.format === incoming.data.format
+    && existing.data.anchorTargetId === incoming.data.anchorTargetId;
+}
+
+function decodeNativeAnnotation(record: VersionedAnnotationDraft) {
+  if (record.payloadSchemaVersion !== 1) return undefined;
+  const native = nativeInkAnnotation.safeParse(record.draft);
+  if (native.success) return native.data;
+  // An empty marks array is ambiguous. Keep it on the text side; ink can be
+  // cleared explicitly via top-level strokes: [] or marked deleted by the extension.
+  const text = legacyTextAnnotation.safeParse(record.draft);
+  if (text.success) return { ...text.data, strokes: undefined, logicalWidth: undefined };
+  const extension = extensionInkAnnotation.safeParse(record.draft);
+  if (extension.success) return {
+    anchorTargetId: extension.data.anchorTargetId, marks: undefined, strokes: extension.data.marks, logicalWidth: undefined,
+  };
+  return undefined;
+}
+
+function mergeNativeAnnotation(previous: VersionedAnnotationDraft, request: VersionedAnnotationDraft): MergeAnnotationDraftResult {
+  const existing = decodeNativeAnnotation(previous);
+  const incoming = decodeNativeAnnotation(request);
+  // Same protocol version does not identify the extension's document format.
+  if (!existing && !incoming && canReplaceOpaqueAnnotation(previous, request)) {
+    return { status: 'merged', draft: request.draft };
+  }
+  if (!existing || !incoming || existing.anchorTargetId !== incoming.anchorTargetId) {
+    return { status: 'draft_format_conflict' };
+  }
+  const marks = incoming.marks ?? existing.marks;
+  const strokes = incoming.strokes ?? existing.strokes;
+  if (marks === undefined || strokes === undefined) return { status: 'merged', draft: request.draft };
+  const logicalWidth = incoming.logicalWidth ?? existing.logicalWidth;
+  return { status: 'merged', draft: {
+    anchorTargetId: incoming.anchorTargetId, marks, strokes,
+    ...(logicalWidth === undefined ? {} : { logicalWidth }),
+  } };
+}
+
+function checkedHistoricalAnnotation(raw: unknown, requestedPhase: 'scratch' | 'correction') {
+  if (raw === undefined) return {};
+  const parsed = historicalAnnotationSchema.safeParse(raw);
+  if (!parsed.success || parsed.data.phase !== requestedPhase) return { issue: 'Stored annotation does not match its original phase or versioned schema.' };
+  const { base, layout, sourceResponseId, document, access, sealedAt } = parsed.data;
+  if (layout && (layout.questionRevisionId !== sourceResponseId
+    || Math.ceil(layout.cssWidth * layout.pixelRatio) !== base.width
+    || Math.ceil(layout.cssHeight * layout.pixelRatio) !== base.height)) {
+    return { issue: 'Stored annotation layout is bound to a different frozen response revision or base geometry.' };
+  }
+  if (access === 'editable' && (!layout || sealedAt !== null)) return { issue: 'Stored annotation layout or sealed state does not permit edits.' };
+  const bytes = Buffer.from(base.pngBase64, 'base64');
+  const png = readableInkPngSize(bytes);
+  if (!png || png.width !== base.width || png.height !== base.height
+    || document.baseWidth !== base.width || document.baseHeight !== base.height
+    || createHash('sha256').update(bytes).digest('hex') !== base.sha256) {
+    return { issue: 'Stored annotation PNG cannot be decoded or does not match its original base.' };
+  }
+  return { historical: parsed.data };
+}
+
 export interface MultiKernelHostDeps {
   readonly app: Hono;
   readonly handle: RestartableOwnClassKernel;
   readonly databasePath: string;
+  readonly authorityPath: string;
   readonly backupDir: string;
   readonly clock: { readonly nowIso: () => string };
+  readonly authorizeLearningRead: (actor: ActorContext, runId: RunId) => Promise<boolean>;
   readonly isSystemAdmin: (actor: ActorContext) => boolean;
   readonly resolvePortalAndActor: (c: any) =>
     | { readonly ok: true; readonly actor: ActorContext }
@@ -79,12 +195,12 @@ export function authorityStorePathForDatabase(databasePath: string): string {
 export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKernelHostBundle {
   const baseDir = path.dirname(path.resolve(deps.databasePath));
   const stem = path.basename(deps.databasePath, path.extname(deps.databasePath));
-  const authorityPath = authorityStorePathForDatabase(deps.databasePath);
-  const annotationPath = path.join(baseDir, `${stem}.annotation.db`);
-  const cognitivePath = path.join(baseDir, `${stem}.cognitive.db`);
+  const inMemory = deps.databasePath === ':memory:';
+  const annotationPath = inMemory ? ':memory:' : path.join(baseDir, `${stem}.annotation.db`);
+  const cognitivePath = inMemory ? ':memory:' : path.join(baseDir, `${stem}.cognitive.db`);
 
   const nowMs = () => Date.parse(deps.clock.nowIso()) || 1_700_000_000_000;
-  const authorityStore = new SqliteAuthorityStore(authorityPath, nowMs);
+  const authorityStore = new SqliteAuthorityStore(deps.authorityPath, nowMs);
   const annotationStore = new SqliteAnnotationStore(annotationPath);
   const cognitiveStore = new SqliteCognitiveStore(cognitivePath);
   const recoveryCoordinator = new ProductRecoveryCoordinator(authorityStore);
@@ -251,6 +367,7 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     }
     const runId = runIdRaw as RunId;
     const nodeId = nodeIdRaw as NodeId;
+    if (!await deps.authorizeLearningRead(actor, runId)) return { ok: false, status: 403, message: 'Learning access was revoked.' };
     const viewRes = await deps.handle.app.kernel.engine.getView(actor, runId);
     if (!viewRes.ok) {
       const status: ContentfulStatusCode = viewRes.error.code === 'UNAUTHORIZED' ? 403 : 404;
@@ -275,8 +392,16 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       return c.json({ ok: false, error: { code: check.status === 403 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED', message: check.message, retryable: false } }, check.status);
     }
     const scopeKey = `${auth.actor.namespaceId}|${check.learnerOpaqueId}|${check.runId}|${check.nodeId}`;
-    const record = annotationStore.getAnnotation(scopeKey);
-    return c.json({ ok: true, value: record ?? { revision: 0, draft: null } });
+    const phase = annotationPhaseSchema.safeParse(c.req.query('phase') ?? 'scratch');
+    if (!phase.success) return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid annotation phase.', retryable: false } }, 400);
+    const { historical, issue } = checkedHistoricalAnnotation(annotationStore.getHistoricalAnnotation(scopeKey, phase.data), phase.data);
+    const record = phase.data === 'scratch' ? annotationStore.getAnnotation(scopeKey) : undefined;
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ ok: true, value: {
+      ...(record ?? { revision: historical?.sourceRevision ?? 0, draft: historical?.document ?? null }),
+      ...(historical ? { historical } : {}),
+      ...(issue ? { historicalIssue: issue } : {}),
+    } });
   });
 
   deps.app.post('/api/v3/annotations/:runId/:nodeId', async (c) => {
@@ -303,6 +428,23 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     // Server-derived originErasureSeq (NEVER trust client input to prevent erasure escape!)
     const serverOriginErasureSeq = authorityStore.getLatestErasureSeq() + 1;
     const scopeKey = `${auth.actor.namespaceId}|${check.learnerOpaqueId}|${check.runId}|${check.nodeId}`;
+    const { historical, issue } = checkedHistoricalAnnotation(annotationStore.getHistoricalAnnotation(scopeKey, 'scratch'), 'scratch');
+    if (issue) return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: issue, retryable: false } }, 409);
+    let draft: unknown = body.data['draft'];
+    if (historical) {
+      const anchor = deps.handle.app.kernel.engine.getRunAnchor(check.runId);
+      const db = deps.handle.app.kernel.store.db;
+      const inProgress = db.prepare('SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND student_id=? AND submitted_at IS NULL')
+        .get(auth.actor.namespaceId, check.runId, auth.actor.principalId);
+      if (historical.access !== 'editable' || auth.actor.principalId !== anchor?.learnerId || !inProgress) {
+        return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: 'Historical annotation is read only.', retryable: false } }, 409);
+      }
+      const parsed = annotationDocSchema.safeParse(draft);
+      if (!parsed.success || parsed.data.baseWidth !== historical.base.width || parsed.data.baseHeight !== historical.base.height) {
+        return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Draft must use the verified original base geometry.', retryable: false } }, 400);
+      }
+      draft = parsed.data;
+    }
     const res = annotationStore.saveAnnotation({
       scopeKey,
       namespaceId: auth.actor.namespaceId,
@@ -313,9 +455,17 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       expectedRevision,
       mutationId,
       payloadSchemaVersion,
-      draft: body.data['draft'],
+      ...(historical
+        ? { initialRevision: historical.sourceRevision }
+        : { mergeDraft: (previous: VersionedAnnotationDraft) => mergeNativeAnnotation(previous, { payloadSchemaVersion, draft }) }),
+      draft,
       nowMs: nowMs(),
     });
+    if (res.status === 'draft_format_conflict') {
+      return c.json({ ok: false, error: {
+        code: 'CONCURRENCY_CONFLICT', message: 'Existing annotation draft is incompatible with this edit.', retryable: false,
+      } }, 409);
+    }
     const status: ContentfulStatusCode = res.status === 'saved' ? 200 : 409;
     return c.json({ ok: res.status === 'saved', value: res }, status);
   });
@@ -618,6 +768,9 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
     if (!isValidKernelId(transcriptId)) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid transcriptId.', retryable: false } }, 400);
     }
+    if (transcriptId.startsWith('ai_task_')) {
+      return c.json({ ok: false, error: { code: 'NOT_FOUND', message: 'Chat transcript not found.', retryable: false } }, 404);
+    }
     const learnerOpaqueId = resolveActorOpaqueId(auth.actor);
     const item = cognitiveStore.getChatTranscript(auth.actor.namespaceId, learnerOpaqueId, transcriptId);
     if (!item) {
@@ -844,6 +997,7 @@ export function mountMultiKernelHostRoutes(deps: MultiKernelHostDeps): MultiKern
       cognitiveStore.backupToFile(companionBackupPath(backupName, 'cognitive.db'));
     },
     async restoreWithAuthority(backupName: string, kernelBackupPath: string) {
+      if (inMemory) throw new Error('Cannot restore a file backup into an in-memory server.');
       const hasCompanionBackups =
         fs.existsSync(companionBackupPath(backupName, 'annotation.db')) &&
         fs.existsSync(companionBackupPath(backupName, 'cognitive.db'));

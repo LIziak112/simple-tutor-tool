@@ -1,3 +1,5 @@
+import https from "node:https";
+import { syncBuiltinESMExports } from "node:module";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   aiConnectionCreateDataSchema,
@@ -267,7 +269,7 @@ describe("v3 真实路由联调（学生连接设置）", { timeout: 30_000 }, (
     ).toBe(false);
   });
 
-  it("v3 未挂载连接探针时界面如实报失败且连接密文不变", async () => {
+  it("离线供应商返回可读诊断且连接密文不变", async () => {
     const cookie = env.studentCookie("student-sai18-a");
     expect(
       (
@@ -292,8 +294,19 @@ describe("v3 真实路由联调（学生连接设置）", { timeout: 30_000 }, (
       await screen.findByText(/ai-unreachable\.invalid/u),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "查看配置" }));
-    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
-    expect(await screen.findByText(/连接测试失败/u)).toBeInTheDocument();
+    const offline = vi.spyOn(https, "request").mockImplementation(() => {
+      throw new Error("Synthetic provider is offline");
+    });
+    syncBuiltinESMExports();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+      expect(await screen.findByText(/连接测试未通过/u)).toBeInTheDocument();
+      expect(await screen.findByText("测试未通过,暂不可用")).toBeInTheDocument();
+      expect(offline).toHaveBeenCalledTimes(1);
+    } finally {
+      offline.mockRestore();
+      syncBuiltinESMExports();
+    }
     const after = connectionRowSchema.parse(
       env.db
         .prepare(

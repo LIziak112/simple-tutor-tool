@@ -5,13 +5,15 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { ActorContext, Clock } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
-import { lintDocument, processor, QUESTION_FENCE_RE } from '@tutor/md-dsl';
+import { lintDocument, processor, QUESTION_FENCE_RE, withQuestionId } from '@tutor/md-dsl';
 import {
   IMPORT_MAX_FILE_BYTES, IMPORT_MAX_BATCH_BYTES, IMPORT_MAX_FILES_PER_BATCH,
   importPreviewDataSchema, importCommitDataSchema, importPreviewBatchDataSchema, importBatchDataSchema, sharedFilenameSchema, sharedFileListSchema,
-  teacherLoginNameSchema, type ImportAction, type ImportPreviewWarning, type ImportPreviewRequest, type ImportCommitRequest, type SharedFileSummary,
+  teacherLoginNameSchema, questionDetailSchema, questionUpdateDataSchema, type ImportAction, type ImportPreviewWarning, type ImportPreviewRequest, type ImportCommitRequest, type SharedFileSummary,
   type ImportPreviewBatchRequest, type ImportBatchConflict,
 } from '@tutor/contract';
+
+import { unitQuestions, unitSource, questionRevisions } from './host-library-service.js';
 
 export class SharedContentError extends Error {
   constructor(readonly code: string, message: string, readonly status: 400 | 401 | 403 | 404 | 413 | 415 | 422 = 400) { super(message); }
@@ -223,13 +225,164 @@ export class ContentImportService {
       return { importId: row.id, filename: row.filename, sourcePath: row.source_path, folderId: report.data.folderId, createdAt: row.created_at, report: report.data };
     }) });
   }
-  async commit(actor: ActorContext, input: ImportCommitRequest) {
+  private async withAuthoringLock<T>(actor: ActorContext, action: () => Promise<T>): Promise<T> {
     const prior = this.locks.get(actor.namespaceId) ?? Promise.resolve();
     let unlock = () => {};
     const current = new Promise<void>(resolve => { unlock = resolve; });
-    this.locks.set(actor.namespaceId, current); await prior;
-    try { return await this.commitLocked(actor, input); }
+    this.locks.set(actor.namespaceId, current);
+    await prior;
+    try { return await action(); }
     finally { unlock(); if (this.locks.get(actor.namespaceId) === current) this.locks.delete(actor.namespaceId); }
+  }
+
+  commit(actor: ActorContext, input: ImportCommitRequest, options?: { activeLectureOnly?: boolean }) {
+    return this.withAuthoringLock(actor, async () => {
+      if (options?.activeLectureOnly && !this.getDb().prepare(
+        'SELECT 1 FROM host_library_lectures WHERE namespace_id=? AND id=? AND deleted_at IS NULL',
+      ).get(actor.namespaceId, input.replaceLectureId)) fail('LECTURE_NOT_FOUND', '讲义不存在。', 404);
+      return this.commitLocked(actor, input);
+    });
+  }
+
+  private findQuestion(actor: ActorContext, id: string, unitId?: string) {
+    const db = this.getDb();
+    const activeUnits = 'SELECT * FROM host_library_units WHERE namespace_id=? AND deleted_at IS NULL';
+    const rows = z.array(unitSource).parse(unitId === undefined
+      ? db.prepare(`${activeUnits} ORDER BY id`).all(actor.namespaceId)
+      : db.prepare(`${activeUnits} AND id=?`).all(actor.namespaceId, unitId));
+    const hits = rows.flatMap(row => {
+      const questions = unitQuestions(row);
+      const order = questions.findIndex(question => question.id === id);
+      const question = questions[order];
+      return question ? [{ row, questions, question, order }] : [];
+    });
+    if (hits.length > 1) return fail('QUESTION_AMBIGUOUS', '当前资源库内有重名题目。', 422);
+    return hits[0] ?? fail('QUESTION_NOT_FOUND', '题目不存在。', 404);
+  }
+
+  private questionData(actor: ActorContext, unitId: string, order: number, question: ReturnType<typeof unitQuestions>[number]) {
+    return questionDetailSchema.parse({
+      ...question, sourceMd: withQuestionId(question.sourceMd, question.id), unitId, order,
+      version: questionRevisions(this.getDb(), actor.namespaceId, unitId).get(question.id) ?? 1,
+    });
+  }
+
+  question(actor: ActorContext, id: string, unitId?: string) {
+    const { row, question, order } = this.findQuestion(actor, id, unitId);
+    return this.questionData(actor, row.id, order, question);
+  }
+
+  editQuestion(actor: ActorContext, id: string, source: string, unitId?: string) {
+    return this.withAuthoringLock(actor, async () => {
+      const { row, question, order, questions } = this.findQuestion(actor, id, unitId);
+      const fragments = questions.map(item => withQuestionId(item.sourceMd, item.id));
+      const blocks = processor.parse(source.trim()).children;
+      if (blocks.length !== 1 || blocks[0]?.type !== 'containerDirective' || blocks[0].name !== 'question') {
+        return fail('VALIDATION_ERROR', '每次只可提交一个完整题块。', 422);
+      }
+      const proposed = withQuestionId(source.trim(), id);
+      if (fragments[order] === proposed) {
+        const current = this.questionData(actor, row.id, order, question);
+        if (current.version > 1) return questionUpdateDataSchema.parse({ ...current, issues: [] });
+      }
+      fragments[order] = proposed;
+      const revised = await this.reviseUnit(actor, row, fragments, questions.map(item => item.id), { id, deletedSource: null });
+      const updated = revised.questions[order];
+      if (!updated) throw new Error('Updated question was not found after publication.');
+      return questionUpdateDataSchema.parse({
+        ...this.questionData(actor, row.id, order, updated), issues: [], lessonSynced: revised.lessonSynced,
+      });
+    });
+  }
+
+  deleteQuestion(actor: ActorContext, id: string, unitId?: string) {
+    return this.withAuthoringLock(actor, async () => {
+      const { row, questions, question } = this.findQuestion(actor, id, unitId);
+      const remaining = questions.filter(item => item.id !== id);
+      await this.reviseUnit(actor, row, questions.map(item => item.id === id ? '' : withQuestionId(item.sourceMd, item.id)),
+        remaining.map(item => item.id), { id, deletedSource: question.sourceMd });
+    });
+  }
+
+  reorderQuestions(actor: ActorContext, ids: string[], unitId?: string) {
+    return this.withAuthoringLock(actor, async () => {
+      const first = ids[0];
+      if (!first) return fail('VALIDATION_ERROR', '请提供题序。');
+      const { row, questions } = this.findQuestion(actor, first, unitId);
+      const byId = new Map(questions.map(question => [question.id, question]));
+      const ordered = ids.map(id => byId.get(id) ?? fail('VALIDATION_ERROR', '所有题目必须属于同一单元。'));
+      if (ordered.length !== questions.length) fail('VALIDATION_ERROR', '请提供单元的完整题序。');
+      if (ordered.every((question, index) => question.id === questions[index]?.id)) return;
+      await this.reviseUnit(actor, row, ordered.map(question => withQuestionId(question.sourceMd, question.id)), ids);
+    });
+  }
+
+  private async reviseUnit(
+    actor: ActorContext, row: z.infer<typeof unitSource>, fragments: string[], expected: string[],
+    changed?: { id: string; deletedSource: string | null },
+  ) {
+    const db = this.getDb();
+    const nodes = processor.parse(row.markdown).children.filter(node => node.type === 'containerDirective' && node.name === 'question');
+    if (nodes.length !== fragments.length) return fail('QUESTION_SOURCE_CHANGED', '无法定位原文中的题块。', 422);
+    let markdown = row.markdown;
+    for (let index = nodes.length - 1; index >= 0; index--) {
+      const position = nodes[index]?.position;
+      const start = position?.start.offset;
+      const end = position?.end.offset;
+      if (start === undefined || end === undefined) return fail('QUESTION_SOURCE_CHANGED', '无法定位原文中的题块。', 422);
+      markdown = markdown.slice(0, start) + (fragments[index] ?? '') + markdown.slice(end);
+    }
+    if (Buffer.byteLength(markdown, 'utf8') > IMPORT_MAX_FILE_BYTES) fail('IMPORT_TOO_LARGE', '单文件不能超过 1MB。', 413);
+    const linted = lintDocument(markdown, { fallbackUnitId: row.id });
+    const questions = linted.parsed.units.flatMap(unit => unit.questions);
+    if (questions.length !== expected.length || questions.some((question, index) => question.id !== expected[index])) {
+      fail('VALIDATION_ERROR', '编辑必须保留每道现有题的标识，且只能修改指定题块。', 422);
+    }
+    const errors = linted.issues.filter(issue => issue.level === 'error');
+    if (errors.length && expected.length > 0) fail('LINT_ERROR', errors.map(issue => issue.message).join('\n'), 422);
+    const linked = z.array(z.object({ id: z.string(), markdown: z.string() })).parse(db.prepare(`
+      SELECT l.id,l.markdown FROM host_library_lectures l
+      WHERE l.namespace_id=? AND l.kind='lesson' AND EXISTS
+        (SELECT 1 FROM host_content_lesson_units r WHERE r.namespace_id=l.namespace_id AND r.lecture_id=l.id AND r.unit_id=?)
+    `).all(actor.namespaceId, row.id));
+    const sourceWasLesson = lintDocument(row.markdown).parsed.frontmatter?.kind === 'lesson';
+    const lessons = linked.length || !sourceWasLesson ? linked : z.array(z.object({ id: z.string(), markdown: z.string() })).parse(db.prepare(
+      "SELECT id,markdown FROM host_library_lectures WHERE namespace_id=? AND kind='lesson' AND markdown=?",
+    ).all(actor.namespaceId, row.markdown));
+    if (lessons.length > 1 || lessons.some(lecture => lecture.markdown !== row.markdown)) {
+      fail('QUESTION_SOURCE_CHANGED', '讲练页与题库原文已经不一致。', 422);
+    }
+
+    let specVersion = row.spec_version;
+    if (questions.length) {
+      specVersion = this.nextSpecVersion(actor);
+      const published = await this.handle.app.compileAndPublish(actor, {
+        documentKind: 'ownclass.md-dsl', specId: row.spec_id, specVersion, presetId: 'instant_practice', source: markdown,
+      });
+      if (!published.ok) fail(published.error.code, published.error.message, 422);
+    }
+    const now = this.clock.nowIso();
+    db.transaction(() => {
+      const result = db.prepare(`UPDATE host_library_units SET markdown=?,spec_version=?,question_count=?,updated_at=?
+        WHERE namespace_id=? AND id=? AND markdown=? AND deleted_at IS NULL`)
+        .run(markdown, specVersion, questions.length, now, actor.namespaceId, row.id, row.markdown);
+      if (!result.changes) fail('QUESTION_SOURCE_CHANGED', '原文已被修改，请刷新后重试。', 422);
+      for (const lesson of lessons) {
+        const saved = db.prepare('UPDATE host_library_lectures SET markdown=?,updated_at=? WHERE namespace_id=? AND id=? AND markdown=?')
+          .run(markdown, now, actor.namespaceId, lesson.id, row.markdown);
+        if (!saved.changes) fail('QUESTION_SOURCE_CHANGED', '讲练原文已被修改，请刷新后重试。', 422);
+        db.prepare('INSERT OR IGNORE INTO host_content_lesson_units(namespace_id,lecture_id,unit_id) VALUES (?,?,?)')
+          .run(actor.namespaceId, lesson.id, row.id);
+      }
+      if (changed) this.writeQuestionRevision(actor, row.id, changed.id, changed.deletedSource);
+    })();
+    return { questions, lessonSynced: lessons.length > 0 };
+  }
+
+  private writeQuestionRevision(actor: ActorContext, unitId: string, id: string, deletedSource: string | null) {
+    this.getDb().prepare(`INSERT INTO host_library_question_edits(namespace_id,unit_id,question_id,revision,deleted_source)
+      VALUES (?,?,?,2,?) ON CONFLICT(namespace_id,unit_id,question_id) DO UPDATE
+      SET revision=revision+1,deleted_source=excluded.deleted_source`).run(actor.namespaceId, unitId, id, deletedSource);
   }
   private nextSpecVersion(actor: ActorContext) {
     // Compiler item versions equal spec versions. Select a fresh revision across
@@ -278,7 +431,7 @@ export class ContentImportService {
     if (linted.parsed.units.length > 1) fail('VALIDATION_ERROR', '请按单元拆分文件后导入。');
     const db = this.getDb(); const now = this.clock.nowIso();
     const units = []; let inserted = 0; let updated = 0;
-    const prepared: { id: string; specId: string; specVersion: string; source: string; unit: (typeof linted.parsed.units)[number]; folderId: string | null; questionCount: number }[] = [];
+    const prepared: { id: string; specId: string; specVersion: string; source: string; unit: (typeof linted.parsed.units)[number]; folderId: string | null; questionCount: number; changedIds: string[] }[] = [];
     for (const unit of linted.parsed.units) {
       const old = this.existingUnit(actor, unit.id);
       const id = old?.id ?? crypto.randomUUID(); const specId = old?.spec_id ?? `unit_${crypto.randomBytes(10).toString('hex')}`;
@@ -292,12 +445,19 @@ export class ContentImportService {
       if (!pub.ok) fail(pub.error.code, pub.error.message, 422);
       inserted += unit.questions.filter(q => !oldIds.has(q.id)).length;
       updated += unit.questions.filter(q => oldIds.has(q.id)).length;
-      prepared.push({ id, specId, specVersion, source, unit, folderId: old ? old.folder_id : target.folderId, questionCount: unit.questions.length + kept.length });
+      const priorSource = new Map(oldQuestions.map(question => [question.id, question.sourceMd]));
+      const revisions = old ? questionRevisions(db, actor.namespaceId, old.id) : new Map<string, number>();
+      const changedIds = unit.questions.filter(question =>
+        priorSource.has(question.id) ? priorSource.get(question.id) !== question.sourceMd : revisions.has(question.id),
+      ).map(question => question.id);
+      prepared.push({ id, specId, specVersion, source, unit, folderId: old ? old.folder_id : target.folderId,
+        questionCount: unit.questions.length + kept.length, changedIds });
       units.push({ id, title: unit.title, inserted: !old, updated: !!old });
     }
     const lectures = plannedLectures.map(({ lecture, old, superseded }) => ({
       id: old?.id ?? crypto.randomUUID(), title: lecture.title, inserted: !old, updated: !!old, old, superseded,
-      markdown: preview.summary.kind === 'lesson' ? normalizedSource : `---\nkind: lecture\n---\n\n${lecture.markdown}`,
+      markdown: preview.summary.kind === 'lesson' || (preview.summary.kind === 'lecture' && plannedLectures.length === 1)
+        ? normalizedSource : `---\nkind: lecture\n---\n\n${lecture.markdown}`,
     }));
     const report = importCommitDataSchema.parse({ importId: crypto.randomUUID(), kind: preview.summary.kind, courseId: target.course?.id ?? null, folderId: target.folderId, units, lectures, questions: { inserted, updated } });
     db.transaction(() => {
@@ -308,6 +468,7 @@ export class ContentImportService {
           VALUES (?,?,?,?,?,?,?,?,?,NULL,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, topic=excluded.topic, spec_version=excluded.spec_version,
           question_count=excluded.question_count, markdown=excluded.markdown, deleted_at=NULL, updated_at=excluded.updated_at`).run(u.id, actor.namespaceId, u.folderId, u.specId, u.specVersion, u.unit.title, u.unit.topic ?? '', u.questionCount, u.source, now);
         db.prepare('INSERT OR REPLACE INTO host_content_import_keys VALUES (?,?,?)').run(actor.namespaceId, u.unit.id, u.id);
+        for (const id of u.changedIds) this.writeQuestionRevision(actor, u.id, id, null);
       }
       for (const lecture of lectures) {
         db.prepare(`INSERT INTO host_library_lectures(id,namespace_id,folder_id,kind,title,markdown,deleted_at,updated_at)

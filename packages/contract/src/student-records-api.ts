@@ -1,10 +1,12 @@
+import { teacherAttemptInkSchema } from "./teacher-attempt-api.ts";
+import { scratchEvidenceSchema, submittedInkStateSchema } from "./historical-learning-evidence.ts";
+import { attemptTimeSchema, responseTimeSchema } from "./attempt-time-ledger.ts";
 import { z } from "zod";
 import {
   attemptSourceSchema,
   attemptStatusSchema,
   studentFlagSchema,
 } from "./attempt.ts";
-import { attemptTimeSchema } from "./attempt-time-ledger.ts";
 import { questionAnswersSchema, questionTypeSchema } from "./content.ts";
 import {
   attemptAnswerProgressSchema,
@@ -302,3 +304,19 @@ export type WrongQuestionsQuery = z.infer<typeof wrongQuestionsQuerySchema>;
 export type WrongQuestionRound = z.infer<typeof wrongQuestionRoundSchema>;
 export type WrongQuestionCard = z.infer<typeof wrongQuestionCardSchema>;
 export type WrongQuestionsData = z.infer<typeof wrongQuestionsDataSchema>;
+
+/** A single authorized learner record, including run-scoped question facts. */
+export const studentAttemptContextSchema = studentRecordRowSchema.extend({
+  time: attemptTimeSchema.optional(),
+  questionFacts: z.array(z.object({
+    nodeId: z.string(),
+    questionId: z.string(),
+    questionRevisionId: z.string(),
+    studentFlag: studentFlagSchema.nullable(),
+    changeCount: z.number().int().nonnegative().nullable(),
+    time: responseTimeSchema.optional(),
+    ink: teacherAttemptInkSchema.nullable().optional(),
+    inkState: submittedInkStateSchema.optional(),
+    scratchEvidence: scratchEvidenceSchema.optional(),
+  })).optional(),
+});

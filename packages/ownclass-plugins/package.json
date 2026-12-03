@@ -16,6 +16,7 @@
     "@learning-kernel/runtime": "2.7.0",
     "@tutor/contract": "0.0.0",
     "@tutor/md-dsl": "0.0.0",
-    "@tutor/grading": "0.0.0"
+    "@tutor/grading": "0.0.0",
+    "better-sqlite3": "file:../better-sqlite3"
   }
 }

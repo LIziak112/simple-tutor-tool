@@ -22,7 +22,7 @@ import {
   parseQuestionSlotMeta,
   type RunBootstrapData,
 } from '@ownclass/web-sdk';
-import { formatQuestionAnswers, type TeacherAttemptDetailData } from '@tutor/contract';
+import { formatQuestionAnswers, studentAnswerFromScalar, type TeacherAttemptDetailData } from '@tutor/contract';
 import { mathifyAiReferenceAnswer } from '@tutor/md-dsl';
 import { ArrowLeft, Check, ChevronDown, ClipboardCheck, Download, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -31,8 +31,12 @@ import { PageShellContainer } from '@/components/patterns/PageShellContainer';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { formatCnTime } from '@/lib/time';
+import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
+import { KernelSealedScratchpad } from './KernelScratchpadPanel.js';
 import { KernelInkViewer } from './KernelInkViewer.js';
 import { createReactBlockRegistry } from './react-registries.js';
+import { readMatchingInput } from './slot-input-renderers.js';
+import { readOrderingInput } from './OrderingSlotInput.js';
 
 export interface KernelTeacherGradingWorkspaceProps {
   readonly runId: RunId;
@@ -82,7 +86,17 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** Unwraps scalar payloads (including historical migrated JSON strings) without touching .kind/.type */
-function formatSubmittedScalarValue(raw: unknown): string {
+function formatSubmittedScalarValue(
+  raw: unknown,
+  questionType: string,
+  labels?: NonNullable<Parameters<typeof formatQuestionAnswers>[1]>['labels'],
+): string {
+  if (questionType === 'matching' || questionType === 'ordering') {
+    const answer = studentAnswerFromScalar(questionType, raw);
+    if (answer?.kind === 'matching' || answer?.kind === 'ordering') {
+      return formatQuestionAnswers(answer, labels ? { labels } : undefined) || '（未填写）';
+    }
+  }
   if (typeof raw === 'boolean') return raw ? '正确' : '错误';
   const str = String(raw ?? '').trim();
   if (!str) return '（未填写）';
@@ -166,6 +180,38 @@ function KernelSolutionFold({ solutionMd }: { readonly solutionMd: string }) {
         <div className="rounded-lg border border-[var(--border-hairline)] bg-card p-3.5 text-sm">
           <RichMarkdown source={solutionMd} className="text-sm" />
         </div>
+      ) : null}
+    </div>
+  );
+}
+
+function TeacherQuestionAnnotation({ runId, nodeId, client, targetId }: {
+  readonly runId: RunId;
+  readonly nodeId: string;
+  readonly client: OwnClassKernelClient;
+  readonly targetId: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [opened, setOpened] = useState(false);
+  return (
+    <div className="space-y-2">
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        aria-expanded={open}
+        onClick={() => {
+          setOpened(true);
+          setOpen(!open);
+        }}
+      >
+        {open ? '收起圈画' : '查看题干圈画'}
+      </Button>
+      {opened ? (
+        <KernelAnnotationPanel
+          runId={runId} nodeId={nodeId} client={client} targetId={targetId}
+          readOnly active={open} onClose={() => setOpen(false)}
+        />
       ) : null}
     </div>
   );
@@ -476,14 +522,28 @@ export function KernelTeacherGradingWorkspace({
               ? publicItems.get(`${nodeSpec.slots[0].itemRef.itemId}@${nodeSpec.slots[0].itemRef.version}`)
               : undefined;
             const meta = parseQuestionSlotMeta(primaryItem);
+            const matching = readMatchingInput(primaryItem, nodeSpec.materialRefs, publicItems);
+            const ordering = readOrderingInput(primaryItem);
+            const answerLabels = matching ? {
+              slot: (id: string) => {
+                const slot = matching.slots.find((slot) => slot.id === id);
+                return slot ? `第 ${slot.ordinal} 空` : id;
+              },
+              option: (id: string) => matching.pool.options.find((option) => option.id === id)?.text ?? id,
+            } : ordering ? {
+              item: (id: string) => ordering.orderingItems?.find((candidate) => candidate.id === id)?.text ?? id,
+            } : undefined;
             const currentOutcome = nodeView.feedback?.verdictFields?.outcome;
             const questionMetaRow = attemptMeta?.questions.find(
-              (q) => q.questionId === nodeSpec.nodeId || q.no === idx + 1
+              (q) => q.questionId === nodeSpec.nodeId || (meta.questionType !== 'matching' && q.no === idx + 1)
             );
+            const scratchEvidence = attemptMeta?.questions.find((question) => question.questionId === nodeSpec.nodeId)?.scratchEvidence;
+            const annotationTargetId = 'grade-annotation-target-' + nodeSpec.nodeId;
             const refAnswerSummary =
               questionMetaRow?.answers !== null && questionMetaRow?.answers !== undefined
                 ? formatQuestionAnswers(questionMetaRow.answers, {
                     mathify: mathifyAiReferenceAnswer,
+                    ...(answerLabels ? { labels: answerLabels } : {}),
                   })
                 : null;
 
@@ -563,7 +623,8 @@ export function KernelTeacherGradingWorkspace({
                 ) : null}
 
                 <div className="space-y-4">
-                  {nodeSpec.slots.map((slot) => {
+                  {scratchEvidence ? <KernelSealedScratchpad evidence={scratchEvidence} /> : null}
+                  {nodeSpec.slots.map((slot, slotIndex) => {
                     const slotItem = slot.itemRef
                       ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`)
                       : undefined;
@@ -596,9 +657,14 @@ export function KernelTeacherGradingWorkspace({
                     return (
                       <div key={slot.slotId} className="space-y-3.5">
                         {slotItem ? (
-                          <div className="text-sm leading-relaxed">
+                          <div id={slotIndex === 0 ? annotationTargetId : undefined} className="relative text-sm leading-relaxed">
                             {SHARED_BLOCK_REGISTRY.render({ item: slotItem, mode: 'readonly' })}
                           </div>
+                        ) : null}
+                        {slotIndex === 0 ? (
+                          <TeacherQuestionAnnotation
+                            runId={runId} nodeId={nodeSpec.nodeId} client={client} targetId={annotationTargetId}
+                          />
                         ) : null}
 
                         {/* v11 双栏对照批改：左「学生作答与笔迹原稿」 vs 右「参考答案与人工批改」 */}
@@ -639,7 +705,7 @@ export function KernelTeacherGradingWorkspace({
                                 return (
                                   <div className="rounded-lg border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground">
                                     <RichMarkdown
-                                      source={formatSubmittedScalarValue(payload.value)}
+                                      source={formatSubmittedScalarValue(payload.value, meta.questionType, answerLabels)}
                                       className="min-w-0 [&_p]:my-0"
                                     />
                                   </div>

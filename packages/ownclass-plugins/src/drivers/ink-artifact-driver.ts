@@ -22,6 +22,7 @@ import type {
   SlotSpec,
 } from '@learning-kernel/core';
 import { computeJcsDigest } from '@learning-kernel/core';
+import { readableInkPngSize } from '../ink-png.js';
 
 export const INK_LOGICAL_WIDTH = 1000 as const;
 export const INK_MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
@@ -31,7 +32,6 @@ const MAX_TOTAL_POINTS = 200_000;
 const MAX_EXCALIDRAW_ELEMENTS = 5_000;
 const MAX_EEXIST_RETRIES = 4;
 const SAFE_ARTIFACT_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 export interface InkStrokePoint {
   readonly x: number;
@@ -226,12 +226,12 @@ export class InkArtifactDriver implements ArtifactDriver {
       }
       const cleanB64 = payload.snapshotPngBase64.replace(/^data:image\/png;base64,/, '');
       pngBytes = Buffer.from(cleanB64, 'base64');
-      if (pngBytes.byteLength < PNG_MAGIC.byteLength || !pngBytes.subarray(0, 8).equals(PNG_MAGIC)) {
+      if (pngBytes.byteLength > INK_MAX_UPLOAD_BYTES || !readableInkPngSize(pngBytes)) {
         return {
           ok: false,
           error: {
             code: 'VALIDATION_FAILED',
-            message: 'Invalid PNG snapshot: missing PNG magic header.',
+            message: 'Invalid PNG snapshot: image is incomplete, undecodable or exceeds the image budget.',
             retryable: false,
           },
         };
@@ -370,6 +370,21 @@ export class InkArtifactDriver implements ArtifactDriver {
     };
   }
 
+  /** The caller authorizes the exact delivery reference before reading the immutable PNG. */
+  readSnapshot(ref: ArtifactRef, expectedHash: string): Buffer | null {
+    return this.readVerifiedSnapshot(ref, expectedHash)?.bytes ?? null;
+  }
+
+  private readVerifiedSnapshot(ref: ArtifactRef, expectedHash: string) {
+    if (!isSafeArtifactId(ref.artifactId) || !Number.isSafeInteger(ref.revision) || ref.revision < 1) return null;
+    const file = this.resolveSafePath(`${ref.artifactId}.r${ref.revision}.png`);
+    if (!file || !fs.existsSync(file) || fs.statSync(file).size > INK_MAX_UPLOAD_BYTES) return null;
+    const bytes = fs.readFileSync(file);
+    if (crypto.createHash('sha256').update(bytes).digest('hex') !== expectedHash) return null;
+    const size = readableInkPngSize(bytes);
+    return size ? { bytes, size } : null;
+  }
+
   async renderReadOnly(
     ref: ArtifactRef
   ): Promise<Result<{ readonly mimeType: string; readonly representation: unknown; readonly generatedFromRevision: number }>> {
@@ -396,12 +411,16 @@ export class InkArtifactDriver implements ArtifactDriver {
       // H-2 FIX: Bound gunzip output length to prevent gzip-bomb memory exhaustion
       const raw = zlib.gunzipSync(fs.readFileSync(blobPath), { maxOutputLength: INK_MAX_UPLOAD_BYTES }).toString('utf8');
       const parsed: unknown = JSON.parse(raw);
-      const pngPath = this.resolveSafePath(`${ref.artifactId}.r${ref.revision}.png`);
-      const hasPng = pngPath !== null && fs.existsSync(pngPath);
-      const strokeCount = isPlainRecord(parsed) && Array.isArray(parsed['strokes']) ? parsed['strokes'].length : undefined;
-      const representation = isPlainRecord(parsed)
-        ? { ...parsed, ...(strokeCount !== undefined ? { strokeCount } : {}), hasPng }
-        : { hasPng };
+      if (!isPlainRecord(parsed) || computeJcsDigest(parsed) !== ref.contentHash) {
+        return { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Frozen ink content hash mismatch.', retryable: false } };
+      }
+      const pngHash = parsed['pngSha256'];
+      const png = typeof pngHash === 'string' ? this.readVerifiedSnapshot(ref, pngHash) : null;
+      const hasPng = png !== null;
+      const strokes = parsed['engine'] === 'atrament' ? parsed['strokes'] : parsed['elements'];
+      const strokeCount = Array.isArray(strokes) ? strokes.length : undefined;
+      const pngSize = png?.size;
+      const representation = { ...parsed, ...(strokeCount === undefined ? {} : { strokeCount }), hasPng, ...(pngSize ? { pngSize } : {}) };
       return {
         ok: true,
         value: {

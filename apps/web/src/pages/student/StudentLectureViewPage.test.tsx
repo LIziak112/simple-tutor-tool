@@ -1,12 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { StudentLectureDetail } from "@tutor/contract";
+import {
+  type LectureEvent,
+  type StudentLectureDetail,
+  lectureEventSchema,
+} from "@tutor/contract";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  ApiError,
-  fetchStudentLectureApi,
-  postLectureEventsApi,
-} from "@/lib/api";
+import { z } from "zod";
+import { ApiError, fetchStudentLectureApi } from "@/lib/api";
 import { installEventStore, memoryEventStore } from "@/lib/event-queue";
 import {
   act,
@@ -34,7 +35,7 @@ function LocationProbe() {
  * 讲义阅读页组件测试（T2.3）：RichMarkdown 全文渲染、自动目录（H2/H3）
  * 条目与正文标题一一配对、目录点击滚动到对应标题、目录可折叠、
  * :::solution 讲解块以折叠件呈现、错误态。API 层 mock。
- * T2.10 追加：折叠/逐步揭晓展开上报 lecture_expand（unmount 时队列 flush 出网）。
+ * 折叠/逐步揭晓与目录交互进入讲义队列（unmount 时 flush 出网）。
  * T2A.5 追加：课程上下文（?courseId= → 请求带参、返回课程目录、标题下课程名）
  * 与「本课配套练习」区块（D8：T2A.6 起链接进单元落地页）。
  */
@@ -44,12 +45,15 @@ vi.mock("@/lib/api", async (importOriginal) => {
   return {
     ...actual,
     fetchStudentLectureApi: vi.fn(),
-    postLectureEventsApi: vi.fn(async () => ({ accepted: 1 })),
   };
 });
 
 const mockedLecture = vi.mocked(fetchStudentLectureApi);
-const mockedPostEvents = vi.mocked(postLectureEventsApi);
+const mockedPostEvents = vi.fn<(events: LectureEvent[]) => void>();
+const lectureDeliverySchema = z.object({
+  events: z.array(lectureEventSchema),
+  delivery: z.object({ ownerId: z.literal("test"), eventIds: z.array(z.uuid()) }),
+});
 
 const LECTURE_ID = "33333333-3333-4333-8333-333333333333";
 const COURSE_ID = "12121212-1212-4121-8121-121212121212";
@@ -96,6 +100,17 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = scrollIntoViewMock;
   installEventStore(memoryEventStore());
   mockedPostEvents.mockClear();
+  vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+    expect(input).toBe("/api/student/events/deliver");
+    expect(init.method).toBe("POST");
+    if (typeof init.body !== "string") throw new Error("Expected lecture delivery JSON");
+    const { events, delivery } = lectureDeliverySchema.parse(JSON.parse(init.body));
+    mockedPostEvents(events);
+    return Response.json({
+      ok: true,
+      data: { accepted: events.length, acknowledgedIds: delivery.eventIds },
+    });
+  });
   desktop = true;
   reducedMotion = false;
   vi.stubGlobal("matchMedia", (query: string) => ({
@@ -619,9 +634,7 @@ describe("StudentLectureViewPage：指令交互埋点（T4.0b directive_interact
 
     unmount();
     await waitFor(() => expect(mockedPostEvents).toHaveBeenCalled());
-    const events = mockedPostEvents.mock.calls.flatMap(
-      (call) => call[0] as unknown as Array<Record<string, unknown>>,
-    );
+    const events = mockedPostEvents.mock.calls.flatMap(([batch]) => batch);
     const interactions = events.filter((e) => e.type === "directive_interact");
     // 新客户端不再产生 lecture_expand（§6 决策 1）
     expect(events.filter((e) => e.type === "lecture_expand")).toHaveLength(0);
@@ -649,9 +662,7 @@ describe("StudentLectureViewPage：指令交互埋点（T4.0b directive_interact
 
     unmount();
     await waitFor(() => expect(mockedPostEvents).toHaveBeenCalled());
-    const events = mockedPostEvents.mock.calls.flatMap(
-      (call) => call[0] as unknown as Array<Record<string, unknown>>,
-    );
+    const events = mockedPostEvents.mock.calls.flatMap(([batch]) => batch);
     expect(events).toContainEqual(
       expect.objectContaining({
         type: "directive_interact",
@@ -676,9 +687,7 @@ describe("StudentLectureViewPage：指令交互埋点（T4.0b directive_interact
 
     unmount();
     await waitFor(() => expect(mockedPostEvents).toHaveBeenCalled());
-    const events = mockedPostEvents.mock.calls.flatMap(
-      (call) => call[0] as unknown as Array<Record<string, unknown>>,
-    );
+    const events = mockedPostEvents.mock.calls.flatMap(([batch]) => batch);
     expect(events).toContainEqual(
       expect.objectContaining({
         type: "lecture_toc_jump",

@@ -29,7 +29,7 @@ import { effectiveVerdictSchema } from "./self-review.ts";
  * 约定（与 teacher-attempt-api.ts 一致）：本文件只定义查询参数与 data 部分，
  * 成功壳由局部 helper 具体化（避免循环依赖）；时间一律 UTC ISO 字符串
  * （带 Z 后缀）；from / to 按 responses.submittedAt（单题提交时刻，与 MCP-A
- * 同轴）过滤；分页为 offset 型不透明 cursor（同 MCP-A decodeCursorOffset）。
+ * 同轴）过滤；分页以当前筛选和代表行位置签发不透明 cursor。
  */
 
 /** 在本文件内把成功响应壳的 data 具体化（不从 index.ts 导入，避免循环依赖） */
@@ -56,7 +56,7 @@ export const questionReviewKindSchema = z.enum([
  * - courseId / from / to：可选筛选（course 按 attempt.courseId；时间按单题
  *   提交时刻，UTC ISO）；
  * - limit / cursor：分页（limit 默认 50、1–200；cursor 为上一页返回的
- *   nextCursor，offset 不透明编码）。
+ *   nextCursor）。
  */
 export const questionReviewQuerySchema = z.object({
   kind: questionReviewKindSchema.default("wrong"),
@@ -107,7 +107,7 @@ export const questionReviewDataSchema = z.object({
   total: z.number().int().min(0),
   /** 下一页游标；没有更多为 null */
   nextCursor: z.string().nullable(),
-  /** 聚合行（按 lastAt 倒序，同刻按 questionId 稳定） */
+  /** 聚合行（按 lastAt 倒序，同刻按源题标识稳定） */
   questions: z.array(questionReviewRowSchema),
 });
 
@@ -122,3 +122,37 @@ export type QuestionReviewKind = z.infer<typeof questionReviewKindSchema>;
 export type QuestionReviewQuery = z.infer<typeof questionReviewQuerySchema>;
 export type QuestionReviewRow = z.infer<typeof questionReviewRowSchema>;
 export type QuestionReviewData = z.infer<typeof questionReviewDataSchema>;
+
+const correctionTextSchema = z.string().trim().min(1).max(8000);
+
+export const studentCorrectionNoteSchema = z.object({
+  text: correctionTextSchema,
+  revision: z.number().int().positive(),
+  updatedAt: z.iso.datetime(),
+});
+
+export const studentQuestionReviewFactSchema = z.object({
+  nodeId: z.string().min(1),
+  questionNo: z.number().int().positive(),
+  stemMd: z.string().max(120),
+  studentFlag: studentFlagSchema.nullable(),
+  canFlag: z.boolean(),
+  canCorrect: z.boolean(),
+  correction: studentCorrectionNoteSchema.nullable(),
+});
+
+export const studentQuestionReviewFactsSchema = z.object({
+  questions: z.array(studentQuestionReviewFactSchema),
+});
+
+export const studentQuestionReviewFactWriteSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("flag"), flag: studentFlagSchema.nullable() }),
+  z.strictObject({
+    kind: z.literal("correction"),
+    text: correctionTextSchema,
+    expectedRevision: z.number().int().nonnegative(),
+  }),
+]);
+
+export type StudentQuestionReviewFact = z.infer<typeof studentQuestionReviewFactSchema>;
+export type StudentQuestionReviewFactWrite = z.infer<typeof studentQuestionReviewFactWriteSchema>;

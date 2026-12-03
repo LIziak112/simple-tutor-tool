@@ -1,20 +1,17 @@
-import fs from 'node:fs';
 import type Database from 'better-sqlite3';
 import type { McpServer } from '@modelcontextprotocol/server';
 import type { ActorContext, Clock } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   IMPORT_MAX_FILE_BYTES, learningPackExportRequestSchema, learningPackSchema, learningPackV2Schema,
-  listDirectives, parsedDocumentSchema, specFileNameSchema, type SpecFileName,
+  specFileNameSchema,
 } from '@tutor/contract';
-import {
-  lintDocument, parseDocument, LINT_RULES, renderSpecMarkdown,
-  renderPromptTemplateMarkdown, renderCapabilitiesManifest,
-} from '@tutor/md-dsl';
+import { lintDocument, parseDocument } from '@tutor/md-dsl';
 import { z } from 'zod';
 import { principalIdSchema, type McpIdentity } from './mcp-auth.js';
 import { publicStudentId } from './contract-dto-builders.js';
 import { prepareLearningPack } from './learning-pack-export.js';
+import { readSpecDocument } from './spec-documents.js';
 import { McpTeacherLearningError, McpTeacherLearningReads, teacherQuestionRecordInputSchema, teacherQuestionStatsInputSchema } from './mcp-teacher-learning-tools.js';
 
 export class McpContentError extends Error {}
@@ -46,18 +43,6 @@ export function ownerActor(identity: McpIdentity): ActorContext {
   if (identity.endpoint !== 'personal') throw new McpContentError('FORBIDDEN');
   const owner = principalIdSchema.parse(identity.actor.hostMeta?.['teacherId']);
   return { ...identity.actor, principalId: owner, hostMeta: { role: 'teacher' } };
-}
-
-function specContent(file: SpecFileName): string {
-  const directives = listDirectives();
-  switch (file) {
-    case 'rules.md': return renderSpecMarkdown({ directives, rules: LINT_RULES });
-    case 'prompt.md': return renderPromptTemplateMarkdown(directives);
-    case 'capabilities.json': return renderCapabilitiesManifest(directives);
-    case 'schema.json': return JSON.stringify(z.toJSONSchema(parsedDocumentSchema));
-    case 'example.md': return fs.readFileSync(new URL('../../../docs/dsl/完整样例.md', import.meta.url), 'utf8');
-    default: { const exhaustive: never = file; return exhaustive; }
-  }
 }
 
 /** The host library stores authoring source; learning truth still comes from Kernel/export services. */
@@ -154,7 +139,7 @@ export function registerMcpContentTools(server: McpServer, deps: McpContentDeps,
   server.registerTool('get_dsl_spec', {
     description: '读取当前注册表生成的 DSL 规范、提示模板、JSON schema、能力清单或完整样例。',
     inputSchema: z.object({ file: specFileNameSchema.default('rules.md') }).strict(), annotations: readAnnotations,
-  }, ({ file }) => guarded(() => ({ file, content: specContent(file) })));
+  }, ({ file }) => guarded(() => ({ file, content: readSpecDocument(file) })));
   server.registerTool('lint_markdown', {
     description: '使用正式 DSL 解析器与规则检查 Markdown，不导入、不发布、不写库。',
     inputSchema: z.object({ markdown: z.string().min(1).max(IMPORT_MAX_FILE_BYTES) }).strict(), annotations: readAnnotations,

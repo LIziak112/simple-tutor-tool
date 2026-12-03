@@ -16,6 +16,8 @@ const PROJECT_ROOT = path.resolve(OPS_DIR, '..');
 
 async function main() {
   const [cmd = 'help', ...rest] = process.argv.slice(2);
+  if (cmd === 'restore') return restoreBackupSnapshot();
+
   const cfg = loadOpsConfig(PROJECT_ROOT);
 
   if (cmd === 'panel') {
@@ -89,14 +91,6 @@ async function main() {
     return;
   }
 
-  if (cmd === 'restore') {
-    const backupId = rest[0];
-    if (!backupId) throw new Error('用法: node ops/cli.mjs restore <backupId>');
-    const res = await restoreBackupSnapshot(PROJECT_ROOT, cfg, backupId);
-    console.log(`[OK] 已恢复至快照 ${res.restoredBackupId} (恢复前自动备份: ${res.preRestoreBackupId || '无'})`);
-    return;
-  }
-
   if (cmd === 'apply-update') {
     const pkgPath = rest[0];
     if (!pkgPath || !fs.existsSync(pkgPath)) throw new Error('用法: node ops/cli.mjs apply-update <file.patch|file.zip>');
@@ -118,7 +112,7 @@ async function main() {
   node ops/cli.mjs check [--json]                    执行全维度环境、数据库与接口自检
   node ops/cli.mjs backup [--note "说明"]            执行零停机 SQLite + 附件在线热备份
   node ops/cli.mjs list-backups                      查看所有热备份快照
-  node ops/cli.mjs restore <backupId>                校验 SHA-256 并安全恢复指定快照
+  node ops/cli.mjs restore                         旧版恢复已停用，请使用教师端「设置 → 备份与恢复」
   node ops/cli.mjs apply-update <patch-or-zip>       导入 .patch 或增量 .zip 更新包（自动建立回滚点）
   node ops/cli.mjs generate-cloud                    生成 Linux 云端 systemd 与定时热备份 crontab 配置`);
 }

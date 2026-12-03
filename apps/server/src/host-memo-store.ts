@@ -7,6 +7,7 @@ import {
   MEMO_ANCHOR_NONE,
   memoAnchorSchema,
   memoDeviceSchema,
+  memoSchema,
   memoSourceSchema,
   normalizeMemoTags,
   type MemoAnchor,
@@ -22,6 +23,7 @@ const hostMemoMetadataEnvelopeSchema = z
     context: z.unknown().optional(),
     deviceId: z.unknown().optional(),
     anchor: z.unknown().optional(),
+    sourceUnavailable: z.unknown().optional(),
     tags: z.unknown().optional(),
     device: z.unknown().optional(),
     source: z.unknown().optional(),
@@ -78,6 +80,7 @@ export interface HostMemoMetadata {
   readonly context: z.infer<typeof learningContextSchema> | null;
   readonly deviceId: string | null;
   readonly anchor: MemoAnchor;
+  readonly sourceUnavailable: true | undefined;
   readonly tags: readonly string[];
   readonly device: MemoDevice;
   readonly source: z.infer<typeof memoSourceSchema>;
@@ -485,6 +488,7 @@ export function readHostMemoMetadata(
     context: context.success ? context.data : null,
     deviceId: deviceId.success ? deviceId.data : null,
     anchor: anchor.success ? anchor.data : MEMO_ANCHOR_NONE,
+    sourceUnavailable: memoSchema.shape.sourceUnavailable.safeParse(value.sourceUnavailable).data,
     tags: normalizeMemoTags(tags.success ? tags.data : []),
     device: device.success ? device.data : 'desktop',
     source: source.success ? source.data : 'self',

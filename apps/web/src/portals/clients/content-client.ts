@@ -26,27 +26,29 @@ export function createContentClient(
   _deps: () => ClientServices,
 ) {
   const { api } = http;
-  function fetchQuestionDetail(id: string): Promise<QuestionDetail> {
+  function fetchQuestionDetail(id: string, unitId?: string): Promise<QuestionDetail> {
     return api.request(
       questionDetailSchema,
       `/api/teacher/questions/${encodeURIComponent(id)}`,
+      { query: { unitId } },
     );
   }
   function updateQuestion(
     id: string,
     request: QuestionUpdateRequest,
+    unitId?: string,
   ): Promise<QuestionUpdateData> {
     return api.request(
       questionUpdateDataSchema,
       `/api/teacher/questions/${encodeURIComponent(id)}`,
-      { method: "PUT", json: request },
+      { method: "PUT", json: request, query: { unitId } },
     );
   }
-  function deleteQuestionApi(id: string): Promise<null> {
+  function deleteQuestionApi(id: string, unitId?: string): Promise<null> {
     return api.request(
       nullDataSchema,
       `/api/teacher/questions/${encodeURIComponent(id)}`,
-      { method: "DELETE" },
+      { method: "DELETE", query: { unitId } },
     );
   }
   function fetchLectureDetail(id: string): Promise<LectureDetail> {

@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import {
   isStaleLessonRestart,
   useLessonLanding,
-  useRestartLesson,
+  useRedoCourseLesson,
 } from "@/features/lesson/lesson-queries";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { lessonRunHref } from "@/features/student/lesson-navigation";
@@ -36,7 +36,7 @@ export default function StudentLessonLandingPage() {
     id.length > 0 ? id : undefined,
     courseId,
   );
-  const restart = useRestartLesson(id);
+  const restart = useRedoCourseLesson(id);
   const redoTriggerRef = useRef<HTMLButtonElement>(null);
   const [restartTarget, setRestartTarget] = useState<string | null>(null);
 
@@ -92,7 +92,7 @@ export default function StudentLessonLandingPage() {
   const hasDraft = summary?.hasDraft === true;
   const nextAttemptNo = (summary?.count ?? 0) + 1;
   const busy = restart.isPending;
-  const runTo = lessonRunHref(routes, landing.lectureId, courseId);
+  const runTo = lessonRunHref(routes, landing.lectureId, landing.courseId ?? courseId);
 
   const enterRun = () => {
     void navigate(runTo);
@@ -108,8 +108,8 @@ export default function StudentLessonLandingPage() {
     setRestartTarget(latest?.attemptId ?? null);
   };
   const onRestart = () => {
-    if (restartTarget === null) return;
-    restart.mutate(restartTarget, {
+    if (restartTarget === null || landing.courseId === null) return;
+    restart.mutate({ courseId: landing.courseId, expectedAttemptId: restartTarget }, {
       onSuccess: enterRun,
       onError: (error) => {
         if (isStaleLessonRestart(error)) {
@@ -188,28 +188,10 @@ export default function StudentLessonLandingPage() {
               开始练习
             </Button>
           ) : hasDraft ? (
-            <>
-              <Button
-                className="min-h-11 px-6 text-sm"
-                disabled={busy}
-                onClick={enterRun}
-                aria-label="继续作答"
-              >
-                <Play aria-hidden className="size-4" />
-                {busy ? "正在打开…" : "继续作答"}
-              </Button>
-              <Button
-                variant="outline"
-                className="min-h-11 px-5 text-sm"
-                disabled={busy}
-                ref={redoTriggerRef}
-                onClick={openRestart}
-                aria-label="重新开始"
-              >
-                <RotateCcw aria-hidden className="size-4" />
-                重新开始
-              </Button>
-            </>
+            <Button className="min-h-11 px-6 text-sm" onClick={enterRun} aria-label="继续作答">
+              <Play aria-hidden className="size-4" />
+              继续作答
+            </Button>
           ) : (
             <Button
               className="min-h-11 px-6 text-sm"
@@ -249,7 +231,7 @@ export default function StudentLessonLandingPage() {
 
       <PracticeRestartConfirmDialog
         open={restartTarget !== null}
-        mode={hasDraft ? "abandon" : "redo"}
+        mode="redo"
         nextAttemptNo={nextAttemptNo}
         busy={busy}
         onClosed={() => redoTriggerRef.current?.focus()}

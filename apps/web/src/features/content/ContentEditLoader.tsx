@@ -14,22 +14,21 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 
-interface EditorProps {
-  kind: "question" | "lecture";
-  id: string;
-  onClose: () => void;
-}
+type EditorProps = { id: string; onClose: () => void } & (
+  | { kind: "question"; unitId: string }
+  | { kind: "lecture" }
+);
 
 async function loadEditor(): Promise<{ default: ComponentType<EditorProps> }> {
   const { QuestionEditSheet, LectureEditSheet } = await import(
     "./ContentEditSheet"
   );
   return {
-    default: function Editor({ kind, id, onClose }) {
-      return kind === "question" ? (
-        <QuestionEditSheet questionId={id} onClose={onClose} />
+    default: function Editor(props) {
+      return props.kind === "question" ? (
+        <QuestionEditSheet questionId={props.id} unitId={props.unitId} onClose={props.onClose} />
       ) : (
-        <LectureEditSheet lectureId={id} onClose={onClose} />
+        <LectureEditSheet lectureId={props.id} onClose={props.onClose} />
       );
     },
   };

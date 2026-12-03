@@ -41,22 +41,24 @@ export function useLibraryViewState() {
 
   const isRecycle = tab === "recycle";
 
-  const listParams = useMemo(
-    () => ({
-      folderId: folder === undefined ? undefined : folder,
-      deleted: isRecycle === false ? undefined : true,
-    }),
-    [folder, isRecycle],
-  );
-
   const foldersQuery = useLibraryFolders();
-  const lecturesQuery = useLibraryLectures(listParams);
-  const unitsQuery = useLibraryUnits(listParams);
+  const allLectures = useLibraryLectures({ deleted: false });
+  const allUnits = useLibraryUnits({ deleted: false });
   const effectiveSearch = useAdaptiveDeferredValue(
     search,
-    (lecturesQuery.data?.lectures.length ?? 0) +
-      (unitsQuery.data?.units.length ?? 0),
+    (allLectures.data?.lectures.length ?? 0) +
+      (allUnits.data?.units.length ?? 0),
   );
+  const listParams = useMemo(
+    () => ({
+      folderId: folder,
+      deleted: isRecycle || undefined,
+      q: effectiveSearch.trim() || undefined,
+    }),
+    [folder, isRecycle, effectiveSearch],
+  );
+  const lecturesQuery = useLibraryLectures(listParams);
+  const unitsQuery = useLibraryUnits(listParams);
 
   useEffect(() => {
     setRememberedTab(tab);
@@ -77,29 +79,8 @@ export function useLibraryViewState() {
     }
   }, [foldersQuery.isSuccess, folderList, folder]);
 
-  const keyword = effectiveSearch.trim().toLowerCase();
-  const lectures = useMemo(
-    () =>
-      (lecturesQuery.data?.lectures ?? []).filter((l) =>
-        keyword.length === 0 ? true : l.title.toLowerCase().includes(keyword),
-      ),
-    [lecturesQuery.data?.lectures, keyword],
-  );
-  const units = useMemo(
-    () =>
-      (unitsQuery.data?.units ?? []).filter((u) =>
-        keyword.length === 0
-          ? true
-          : u.title.toLowerCase().includes(keyword) ||
-            u.id.toLowerCase().includes(keyword) ||
-            (u.topic?.toLowerCase().includes(keyword) ?? false) ||
-            u.knowledge.some((name) => name.toLowerCase().includes(keyword)),
-      ),
-    [unitsQuery.data?.units, keyword],
-  );
-
-  const allLectures = useLibraryLectures({ deleted: false });
-  const allUnits = useLibraryUnits({ deleted: false });
+  const lectures = lecturesQuery.data?.lectures ?? [];
+  const units = unitsQuery.data?.units ?? [];
   const uncategorized = {
     lectures: (allLectures.data?.lectures ?? []).filter(
       (l) => l.folderId === null,

@@ -11,26 +11,38 @@
  */
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { ContentImportService, SharedContentService } from './shared-content-service.js';
 import { CourseCatalogError, HostCourseCatalogService } from './host-course-catalog-service.js';
 import { mountTeacherSharedRoutes } from './shared-content-routes.js';
 import type { ActorContext, Clock, NamespaceId, PrincipalId } from '@learning-kernel/core';
 import { TEACHER_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
+import { CourseLearningError, type CourseLearningService, courseDirectoryOrderSql } from './course-learning-service.js';
 import { ensureOuterSchema } from './outer-routes.js';
+import { getKvPref, setKvPref } from './host-kv-prefs.js';
+import { buildAiPromptSettings, saveAiPromptSettings, updateInkProfile, writeInkProfileSnapshot } from './host-account-preferences.js';
 import { ensureAssignmentSchema } from './assignment-schema.js';
+import { mountAiPolicyRoutes } from './ai-policy-service.js';
 import {
-  aiPromptSettingsPutRequestSchema,
+  analyticsQuerySchema,
   capabilityProfileSchema,
+  courseOrderSchema,
+  courseDetailDataSchema,
+  courseItemUpdateRequestSchema,
+  courseStudentViewQuerySchema,
   inkProfileUpdateSchema,
   inkProfileWriteSchema,
+  questionReviewQuerySchema,
+  teacherAttemptListQuerySchema,
+  exportCsvQuerySchema,
   sharedMemoSchema,
   teacherPracticeFeedbackSettingsSchema,
 } from '@tutor/contract';
-import { parseDocument } from '@tutor/md-dsl';
+import { HostLibraryService, ensureLibrarySchema } from './host-library-service.js';
+import { mountTeacherLibraryRoutes } from './teacher-library-routes.js';
+import type { HostMediaService } from './host-media-service.js';
 import {
-  buildAiPromptSettings,
   buildAnalyticsOverview,
   buildAnalyticsQuestions,
   buildAnalyticsStudent,
@@ -159,6 +171,7 @@ export function ensureStageCSchema(db: Database.Database): void {
   db.exec(STAGE_C_SCHEMA_SQL);
   ensureHostMemoSchema(db);
   ensureAssignmentSchema(db);
+  ensureLibrarySchema(db);
 }
 
 function sha256Hex(raw: string): string {
@@ -188,31 +201,13 @@ function toUuidLike(id: string): string {
 }
 
 
-export function getKvPref<T>(db: Database.Database, ns: string, scope: string, key: string, fallback: T): T {
-  const row = db
-    .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
-    .get(ns, scope, key) as { value_json: string } | undefined;
-  if (!row) return fallback;
-  try {
-    return JSON.parse(row.value_json) as T;
-  } catch {
-    return fallback;
-  }
-}
+export { getKvPref, setKvPref };
 
-export function setKvPref(db: Database.Database, ns: string, scope: string, key: string, value: unknown, nowIso: string): void {
-  db.prepare(
-    `INSERT INTO host_kv_prefs (namespace_id, scope_id, pref_key, value_json, updated_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(namespace_id, scope_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-  ).run(ns, scope, key, JSON.stringify(value), nowIso);
-}
-
-const folderNameSchema = z.object({ name: z.string().trim().min(1).max(80) });
 const courseCreateSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   title: z.string().trim().min(1).max(120).optional(),
   description: z.string().max(1000).nullable().optional(),
+  order: courseOrderSchema.optional(),
 }).refine((v) => Boolean(v.name || v.title), '请输入有效的课程名称。');
 const studentCreateSchema = z.object({
   displayName: z.string().trim().min(1).max(64),
@@ -283,6 +278,8 @@ export interface MountTeacherPortalDeps {
   readonly clock: Clock;
   readonly sharedDir?: string;
   readonly imports: ContentImportService;
+  readonly media: HostMediaService;
+  readonly courseLearning: () => CourseLearningService;
   readonly readJsonBounded: (
     req: Request
   ) => Promise<{ readonly ok: true; readonly data: Record<string, unknown> } | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }>;
@@ -318,249 +315,17 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     };
   };
 
-  // ---- Library Folders ----
-  app.get('/api/teacher/library/folders', (c) => {
+  const shared = new SharedContentService(getDb, clock, deps.sharedDir);
+  const courseCatalog = new HostCourseCatalogService(getDb, clock);
+  const resolveTeacher = (c: Context) => {
     const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const db = getDb();
-    ensureStageCSchema(db);
-    const rows = db
-      .prepare('SELECT id, name, sort_order, created_at FROM host_library_folders WHERE namespace_id = ? ORDER BY sort_order ASC, created_at ASC')
-      .all(auth.namespaceId) as Array<{ id: string; name: string; sort_order: number; created_at: string }>;
-    return c.json({
-      ok: true,
-      data: {
-        folders: rows.map((r) => ({
-          id: r.id,
-          name: r.name,
-          order: r.sort_order,
-          lectureCount: 0,
-          unitCount: 0,
-          createdAt: r.created_at,
-        })),
-      },
-    });
+    return auth.ok ? auth.actor : null;
+  };
+  mountTeacherLibraryRoutes({
+    app, library: new HostLibraryService(getDb, clock), courses: courseCatalog, shared,
+    imports: deps.imports, media: deps.media, clock, readJsonBounded, resolveTeacher,
   });
-
-  app.post('/api/teacher/library/folders', async (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
-    const parsed = folderNameSchema.safeParse(body.data);
-    if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '目录名称无效。' }, 400);
-    const db = getDb();
-    ensureStageCSchema(db);
-    const id = crypto.randomUUID();
-    const createdAt = clock.nowIso();
-    db.prepare('INSERT INTO host_library_folders (id, namespace_id, name, sort_order, created_at) VALUES (?, ?, ?, 0, ?)').run(
-      id,
-      auth.namespaceId,
-      parsed.data.name,
-      createdAt
-    );
-    return c.json({ ok: true, data: { id, name: parsed.data.name, order: 0, lectureCount: 0, unitCount: 0, createdAt } }, 201);
-  });
-
-  app.patch('/api/teacher/library/folders/:id', async (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
-    const parsed = folderNameSchema.safeParse(body.data);
-    if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '目录名称无效。' }, 400);
-    const db = getDb();
-    ensureStageCSchema(db);
-    db.prepare('UPDATE host_library_folders SET name = ? WHERE id = ? AND namespace_id = ?').run(
-      parsed.data.name,
-      c.req.param('id'),
-      auth.namespaceId
-    );
-    return c.json({ ok: true, data: { id: c.req.param('id'), name: parsed.data.name, order: 0, lectureCount: 0, unitCount: 0, createdAt: clock.nowIso() } });
-  });
-
-  app.delete('/api/teacher/library/folders/:id', (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const db = getDb();
-    ensureStageCSchema(db);
-    db.prepare('DELETE FROM host_library_folders WHERE id = ? AND namespace_id = ?').run(c.req.param('id'), auth.namespaceId);
-    return c.json({ ok: true, data: null });
-  });
-
-  app.post('/api/teacher/library/folders/reorder', async (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
-    const ids = Array.isArray(body.data['ids']) ? body.data['ids'].filter((x): x is string => typeof x === 'string') : [];
-    const db = getDb();
-    ensureStageCSchema(db);
-    const stmt = db.prepare('UPDATE host_library_folders SET sort_order = ? WHERE id = ? AND namespace_id = ?');
-    ids.forEach((id, idx) => stmt.run(idx, id, auth.namespaceId));
-    return c.json({ ok: true, data: null });
-  });
-
-  // ---- Library Units & Lectures & Content Tree & Shared ----
-  app.get('/api/teacher/library/units', (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const db = getDb();
-    ensureStageCSchema(db);
-    const deleted = c.req.query('deleted') === 'true';
-    const folderFilter = c.req.query('folderId');
-    const rows = db
-      .prepare(
-        `SELECT id, folder_id, spec_id, spec_version, title, topic, question_count, markdown, deleted_at, updated_at
-         FROM host_library_units WHERE namespace_id = ? AND ${deleted ? 'deleted_at IS NOT NULL' : 'deleted_at IS NULL'}
-         ORDER BY updated_at DESC`
-      )
-      .all(auth.namespaceId) as Array<{
-      id: string;
-      folder_id: string | null;
-      spec_id: string;
-      spec_version: string;
-      title: string;
-      topic: string;
-      question_count: number;
-      markdown: string;
-      deleted_at: string | null;
-      updated_at: string;
-    }>;
-    const filteredRows =
-      folderFilter === 'none'
-        ? rows.filter((r) => r.folder_id === null)
-        : folderFilter
-          ? rows.filter((r) => r.folder_id === folderFilter)
-          : rows;
-    return c.json({
-      ok: true,
-      data: {
-        units: filteredRows.map((r) => {
-          const parsedDoc = parseDocument(r.markdown || '', { unitId: r.id });
-          const qs = parsedDoc.units.flatMap((u) => u.questions).map((q) => ({
-            id: q.id,
-            type: q.type,
-            difficulty: q.difficulty,
-            knowledge: q.knowledge,
-            version: 1,
-          }));
-          const typeDist: Record<string, number> = {};
-          const knowSet = new Set<string>();
-          for (const q of qs) {
-            typeDist[q.type] = (typeDist[q.type] ?? 0) + 1;
-            for (const k of q.knowledge) knowSet.add(k);
-          }
-          const courseCount =
-            (
-              db
-                .prepare('SELECT COUNT(DISTINCT course_id) AS cnt FROM host_course_items WHERE namespace_id = ? AND item_type = ? AND ref_id = ?')
-                .get(auth.namespaceId, 'unit', r.id) as { cnt: number } | undefined
-            )?.cnt ?? 0;
-          const assignmentCount =
-            (
-              db
-                .prepare('SELECT COUNT(DISTINCT u.assignment_id) AS cnt FROM host_assignment_units u INNER JOIN host_assignments a ON a.id = u.assignment_id AND a.namespace_id = u.namespace_id WHERE u.namespace_id = ? AND u.unit_id = ? AND a.deleted_at IS NULL')
-                .get(auth.namespaceId, r.id) as { cnt: number } | undefined
-            )?.cnt ?? 0;
-          const effectiveCount = qs.length > 0 ? qs.length : r.question_count;
-          return {
-            id: r.id,
-            specId: r.spec_id,
-            specVersion: r.spec_version,
-            title: r.title,
-            topic: r.topic || null,
-            folderId: r.folder_id,
-            lectureId: null,
-            lectureTitle: null,
-            questionCount: effectiveCount,
-            typeDistribution: Object.keys(typeDist).length > 0 ? typeDist : effectiveCount > 0 ? { response: effectiveCount } : {},
-            knowledge: [...knowSet],
-            courseCount,
-            assignmentCount,
-            questions: qs,
-            updatedAt: r.updated_at,
-            deletedAt: r.deleted_at,
-          };
-        }),
-      },
-    });
-  });
-
-  app.get('/api/teacher/library/lectures', (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const db = getDb();
-    ensureStageCSchema(db);
-    const deleted = c.req.query('deleted') === 'true';
-    const rows = db
-      .prepare(
-        `SELECT id, folder_id, kind, title, deleted_at, updated_at
-         FROM host_library_lectures WHERE namespace_id = ? AND ${deleted ? 'deleted_at IS NOT NULL' : 'deleted_at IS NULL'}
-         ORDER BY updated_at DESC`
-      )
-      .all(auth.namespaceId) as Array<{
-      id: string;
-      folder_id: string | null;
-      kind: string;
-      title: string;
-      deleted_at: string | null;
-      updated_at: string;
-    }>;
-    return c.json({
-      ok: true,
-      data: {
-        lectures: rows.map((r) => ({
-          id: r.id,
-          kind: r.kind,
-          title: r.title,
-          folderId: r.folder_id,
-          updatedAt: r.updated_at,
-          deletedAt: r.deleted_at,
-          courseCount: 0,
-        })),
-      },
-    });
-  });
-
-  app.delete('/api/teacher/units/:id', (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    getDb()
-      .prepare('UPDATE host_library_units SET deleted_at = ? WHERE id = ? AND namespace_id = ?')
-      .run(clock.nowIso(), c.req.param('id'), auth.namespaceId);
-    return c.json({ ok: true, data: null });
-  });
-
-  app.post('/api/teacher/units/:id/restore', (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    getDb()
-      .prepare('UPDATE host_library_units SET deleted_at = NULL WHERE id = ? AND namespace_id = ?')
-      .run(c.req.param('id'), auth.namespaceId);
-    return c.json({ ok: true, data: null });
-  });
-
-  app.delete('/api/teacher/units/:id/purge', (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    getDb().prepare('DELETE FROM host_library_units WHERE id = ? AND namespace_id = ?').run(c.req.param('id'), auth.namespaceId);
-    return c.json({ ok: true, data: null });
-  });
-
-  app.get('/api/teacher/content', (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    return c.json({ ok: true, data: { courses: [] } });
-  });
-
-  mountTeacherSharedRoutes({
-    app,
-    shared: new SharedContentService(getDb, clock, deps.sharedDir),
-    imports: deps.imports,
-    readJsonBounded,
-    resolveTeacher: c => { const auth = requireTeacher(c); return auth.ok ? auth.actor : null; },
-  });
+  mountTeacherSharedRoutes({ app, shared, imports: deps.imports, readJsonBounded, resolveTeacher });
 
   // ---- Courses CRUD, Catalog & Progress (Teacher) ----
   app.get('/api/teacher/courses', (c) => {
@@ -570,9 +335,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     ensureStageCSchema(db);
     const wantArchived = c.req.query('archived') === 'true';
     const rows = db
-      .prepare('SELECT course_id, title, description, created_at FROM host_courses WHERE namespace_id = ? ORDER BY created_at DESC')
-      .all(auth.namespaceId) as Array<{ course_id: string; title: string; description: string; created_at: string }>;
-    const courses = rows.map((r, idx) => {
+      .prepare(`SELECT course_id, title, description, created_at, sort_order FROM host_courses c WHERE namespace_id = ? ORDER BY ${courseDirectoryOrderSql}`)
+      .all(auth.namespaceId) as Array<{ course_id: string; title: string; description: string; created_at: string; sort_order: number }>;
+    const courses = rows.map((r) => {
       const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, r.course_id, 'course_meta', {});
       const archivedAt = typeof meta.archivedAt === 'string' ? meta.archivedAt : null;
       const memberRows = db
@@ -590,7 +355,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
         description: r.description || null,
         archived: archivedAt !== null,
         archivedAt,
-        order: idx,
+        order: r.sort_order,
         examType: null,
         reviewTemplateId: null,
         memberCount: memberIds.length,
@@ -616,8 +381,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     ensureStageCSchema(db);
     const id = crypto.randomUUID();
     const createdAt = clock.nowIso();
-    db.prepare('INSERT INTO host_courses (course_id, namespace_id, title, description, created_at) VALUES (?, ?, ?, ?, ?)').run(
-      id, auth.namespaceId, courseName, parsed.data.description ?? '', createdAt
+    const order = parsed.data.order ?? 0;
+    db.prepare('INSERT INTO host_courses (course_id, namespace_id, title, description, created_at, sort_order) VALUES (?, ?, ?, ?, ?, ?)').run(
+      id, auth.namespaceId, courseName, parsed.data.description ?? '', createdAt, order
     );
     return c.json(
       {
@@ -629,7 +395,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
           description: parsed.data.description ?? null,
           archived: false,
           archivedAt: null,
-          order: 0,
+          order,
           memberCount: 0,
           memberIds: [],
           itemCount: 0,
@@ -651,10 +417,12 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const db = getDb();
     ensureStageCSchema(db);
+    const orderInput = courseOrderSchema.optional().safeParse(body.data['order']);
+    if (!orderInput.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '课程顺序必须为非负整数。' }, 400);
     const courseId = c.req.param('id');
     const row = db
-      .prepare('SELECT course_id, title, description, created_at FROM host_courses WHERE course_id = ? AND namespace_id = ?')
-      .get(courseId, auth.namespaceId) as { course_id: string; title: string; description: string; created_at: string } | undefined;
+      .prepare('SELECT course_id, title, description, created_at, sort_order FROM host_courses WHERE course_id = ? AND namespace_id = ?')
+      .get(courseId, auth.namespaceId) as { course_id: string; title: string; description: string; created_at: string; sort_order: number } | undefined;
     if (!row) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
     const nextTitle = typeof body.data['title'] === 'string' && body.data['title'].trim()
       ? body.data['title'].trim()
@@ -664,8 +432,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const nextDesc = body.data['description'] !== undefined
       ? (typeof body.data['description'] === 'string' ? body.data['description'] : '')
       : row.description;
-    db.prepare('UPDATE host_courses SET title = ?, description = ? WHERE course_id = ? AND namespace_id = ?').run(
-      nextTitle, nextDesc, courseId, auth.namespaceId
+    const order = orderInput.data ?? row.sort_order;
+    db.prepare('UPDATE host_courses SET title = ?, description = ?, sort_order = ? WHERE course_id = ? AND namespace_id = ?').run(
+      nextTitle, nextDesc, order, courseId, auth.namespaceId
     );
     const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, courseId, 'course_meta', {});
     let archivedAt = typeof meta.archivedAt === 'string' ? meta.archivedAt : null;
@@ -685,7 +454,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
         description: nextDesc || null,
         archived: archivedAt !== null,
         archivedAt,
-        order: 0,
+        order,
         memberCount: memberRows.length,
         memberIds: memberRows.map((m) => m.student_id),
         itemCount: 0,
@@ -696,88 +465,65 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     });
   });
 
+  const courseById = (db: Database.Database, namespaceId: string, courseId: string) =>
+    z.object({ course_id: z.uuid(), title: z.string(), description: z.string(), created_at: z.string(), sort_order: z.number() }).optional().parse(
+      db.prepare('SELECT course_id,title,description,created_at,sort_order FROM host_courses WHERE namespace_id=? AND course_id=?').get(namespaceId, courseId),
+    );
+  const courseMembers = (db: Database.Database, namespaceId: string, courseId: string) =>
+    z.array(z.object({ student_id: z.string(), display_name: z.string(), added_at: z.string() })).parse(db.prepare(
+      `SELECT m.student_id,s.display_name,m.added_at FROM host_course_members m
+       JOIN host_students s ON s.namespace_id=m.namespace_id AND s.student_id=m.student_id
+       WHERE m.namespace_id=? AND m.course_id=? ORDER BY s.display_name,s.student_id`,
+    ).all(namespaceId, courseId)).map(row => ({
+      studentId: publicStudentId(row.student_id), displayName: row.display_name, joinedAt: row.added_at,
+      archived: getKvPref<{ archived?: boolean }>(db, namespaceId, row.student_id, 'student_meta', {}).archived === true,
+    }));
+  const hasCourseWork = (db: Database.Database, namespaceId: string, courseId: string) => Boolean(db.prepare(
+    `SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND course_id=? AND source_type='course'
+     UNION ALL SELECT 1 FROM host_assignments WHERE namespace_id=? AND course_id=? AND deleted_at IS NULL LIMIT 1`,
+  ).get(namespaceId, courseId, namespaceId, courseId));
+
   app.get('/api/teacher/courses/:id', (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
-    const row = db
-      .prepare('SELECT course_id, title, description, created_at FROM host_courses WHERE course_id = ? AND namespace_id = ?')
-      .get(c.req.param('id'), auth.namespaceId) as { course_id: string; title: string; description: string; created_at: string } | undefined;
+    const courseId = c.req.param('id');
+    const row = courseById(db, auth.namespaceId, courseId);
     if (!row) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
-    const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, row.course_id, 'course_meta', {});
-    const archivedAt = typeof meta.archivedAt === 'string' ? meta.archivedAt : null;
-    const members = db
-      .prepare('SELECT m.student_id, s.display_name, m.added_at FROM host_course_members m JOIN host_students s ON m.student_id = s.student_id AND s.namespace_id = m.namespace_id WHERE m.course_id = ? AND m.namespace_id = ?')
-      .all(row.course_id, auth.namespaceId) as Array<{ student_id: string; display_name: string; added_at: string }>;
-    const items = db
-      .prepare('SELECT id, item_type, ref_id, title, sort_order, visible, created_at FROM host_course_items WHERE course_id = ? AND namespace_id = ? ORDER BY sort_order ASC, created_at ASC')
-      .all(row.course_id, auth.namespaceId) as Array<{ id: string; item_type: string; ref_id: string; title: string; sort_order: number; visible: number; created_at: string }>;
-    const itemParents = getKvPref<Record<string, string | null>>(db, auth.namespaceId, row.course_id, 'course_item_parents', {});
-    return c.json({
-      ok: true,
-      data: {
-        id: row.course_id,
-        name: row.title,
-        description: row.description || null,
-        archived: archivedAt !== null,
-        archivedAt,
-        order: 0,
-        hasAttempts: false,
-        items: items.map((it) => {
-          const kind = it.item_type === 'section' || it.item_type === 'lecture' || it.item_type === 'unit' ? it.item_type : 'unit';
-          const visible = it.visible === 1;
-          return {
-            id: it.id,
-            parentId: itemParents[it.id] ?? null,
-            kind,
-            itemType: kind,
-            refId: kind === 'section' ? null : (it.ref_id || null),
-            title: it.title,
-            order: it.sort_order,
-            visible,
-            publishAt: null,
-            status: visible ? 'visible' : 'hidden',
-            questionCount: kind === 'unit' ? 1 : null,
-            resourceUpdatedAt: kind === 'section' ? null : it.created_at,
-            createdAt: it.created_at,
-          };
-        }),
-        members: members.map((m) => ({
-          studentId: m.student_id,
-          displayName: m.display_name,
-          joinedAt: m.added_at,
-          addedAt: m.added_at,
-          archived: false,
-        })),
-        createdAt: row.created_at,
-      },
+    const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, courseId, 'course_meta', {});
+    const archivedAt = meta.archivedAt ?? null;
+    const data = courseDetailDataSchema.parse({
+      id: courseId, name: row.title, description: row.description || null, archived: archivedAt !== null,
+      archivedAt, order: row.sort_order, hasAttempts: hasCourseWork(db, auth.namespaceId, courseId),
+      items: deps.courseLearning().teacherCatalog(auth.namespaceId, courseId),
+      members: courseMembers(db, auth.namespaceId, courseId), createdAt: row.created_at,
     });
+    return c.json({ ok: true, data });
   });
 
-  app.get('/api/teacher/courses/:id/progress', (c) => {
+  app.get('/api/teacher/courses/:id/progress', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     const courseId = c.req.param('id');
-    const owns = db.prepare('SELECT 1 FROM host_courses WHERE course_id = ? AND namespace_id = ?').get(courseId, auth.namespaceId);
-    if (!owns) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
-    const members = db
-      .prepare('SELECT m.student_id, s.display_name FROM host_course_members m JOIN host_students s ON m.student_id = s.student_id AND s.namespace_id = m.namespace_id WHERE m.course_id = ? AND m.namespace_id = ?')
-      .all(courseId, auth.namespaceId) as Array<{ student_id: string; display_name: string }>;
-    const unitItems = db
-      .prepare("SELECT ref_id, title FROM host_course_items WHERE course_id = ? AND namespace_id = ? AND item_type = 'unit' AND visible = 1 ORDER BY sort_order ASC")
-      .all(courseId, auth.namespaceId) as Array<{ ref_id: string; title: string }>;
-    return c.json({
-      ok: true,
-      data: {
-        courseId,
-        members: members.map((m) => ({ studentId: m.student_id, displayName: m.display_name, archived: false })),
-        units: unitItems.map((u, idx) => ({ unitId: u.ref_id, title: u.title, order: idx, questionCount: 1 })),
-        cells: [],
-      },
-    });
+    if (!courseById(db, auth.namespaceId, courseId)) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
+    const data = await deps.courseLearning().teacherProgress(auth.actor, courseId, courseMembers(db, auth.namespaceId, courseId));
+    return c.json({ ok: true, data });
+  });
+
+  app.get('/api/teacher/courses/:id/student-view', (c) => {
+    const auth = requireTeacher(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    const parsed = courseStudentViewQuerySchema.safeParse(c.req.query());
+    if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '请选择有效的学生。' }, 400);
+    const students = z.array(z.object({ student_id: z.string(), display_name: z.string() })).parse(getDb().prepare(
+      'SELECT student_id,display_name FROM host_students WHERE namespace_id=?',
+    ).all(auth.namespaceId));
+    const student = students.find(row => publicStudentId(row.student_id) === parsed.data.studentId);
+    if (!student) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
+    const data = deps.courseLearning().teacherStudentView(auth.namespaceId, c.req.param('id'), student.student_id, student.display_name);
+    if (!data) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
+    return c.json({ ok: true, data });
   });
 
   app.delete('/api/teacher/courses/:id', (c) => {
@@ -825,7 +571,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     return c.json({ ok: true, data: null });
   });
 
-  const courseCatalog = new HostCourseCatalogService(getDb, clock);
   app.post('/api/teacher/courses/:id/items', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
@@ -875,6 +620,21 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const stmt = getDb().prepare('UPDATE host_course_items SET sort_order = ? WHERE id = ? AND course_id = ? AND namespace_id = ?');
     ids.forEach((id, idx) => stmt.run(idx, id, c.req.param('id'), auth.namespaceId));
     return c.json({ ok: true, data: null });
+  });
+
+  app.patch('/api/teacher/course-items/:id', async (c) => {
+    const auth = requireTeacher(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const parsed = courseItemUpdateRequestSchema.safeParse(body.data);
+    if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '目录条目参数无效。' }, 400);
+    try {
+      return c.json({ ok: true, data: deps.courseLearning().updateCatalogItem(auth.actor, c.req.param('id'), parsed.data) });
+    } catch (error) {
+      if (error instanceof CourseLearningError) return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      throw error;
+    }
   });
 
   app.delete('/api/teacher/course-items/:id', (c) => {
@@ -1207,6 +967,8 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.get('/api/teacher/analytics/student/:id', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    const query = analyticsQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message }, 400);
     const db = getDb();
     ensureStageCSchema(db);
     const requestedStudentId = c.req.param('id');
@@ -1216,7 +978,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!stu) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
     const sid = stu.student_id;
     const meta = getKvPref<{ archived?: boolean }>(db, auth.namespaceId, sid, 'student_meta', {});
-    const data = await buildAnalyticsStudent(handle, db, auth.actor, sid, stu.display_name, meta.archived === true, clock.nowIso(), c.req.query('days'));
+    const data = await buildAnalyticsStudent(handle, db, auth.actor, sid, stu.display_name, meta.archived === true, clock.nowIso(), query.data);
     return c.json({ ok: true, data });
   });
 
@@ -1230,7 +992,11 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       .parse(db.prepare('SELECT student_id FROM host_students WHERE namespace_id = ?').all(auth.namespaceId))
       .find(s => s.student_id === requestedStudentId || publicStudentId(s.student_id) === requestedStudentId);
     if (!stu) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
-    return c.json({ ok: true, data: await buildQuestionReview(handle, db, auth.actor, stu.student_id) });
+    const query = questionReviewQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '逐题筛选参数无效。' }, 400);
+    const data = await buildQuestionReview(handle, db, auth.actor, stu.student_id, query.data);
+    if (data === null) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '请从第一页重新查询。' }, 400);
+    return c.json({ ok: true, data });
   });
 
 
@@ -1238,15 +1004,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.get('/api/teacher/attempts', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const data = await buildTeacherAttemptCards(handle, getDb(), auth.actor, {
-      studentId: c.req.query('studentId'),
-      courseId: c.req.query('courseId'),
-      assignmentId: c.req.query('assignmentId'),
-      sourceType: c.req.query('sourceType'),
-      status: c.req.query('status'),
-      from: c.req.query('from'),
-      to: c.req.query('to'),
-    });
+    const query = teacherAttemptListQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '逐卷筛选参数无效。' }, 400);
+    const data = await buildTeacherAttemptCards(handle, getDb(), auth.actor, query.data);
     return c.json({ ok: true, data });
   });
 
@@ -1268,14 +1028,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.get('/api/teacher/export/csv', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const data = await buildTeacherAttemptCards(handle, getDb(), auth.actor, {
-      studentId: c.req.query('studentId'),
-      courseId: c.req.query('courseId'),
-      assignmentId: c.req.query('assignmentId'),
-      sourceType: c.req.query('sourceType'),
-      from: c.req.query('from'),
-      to: c.req.query('to'),
-    });
+    const query = exportCsvQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '导出筛选参数无效。' }, 400);
+    const data = await buildTeacherAttemptCards(handle, getDb(), auth.actor, query.data);
     const lines = [
       'attemptId,studentId,studentName,unitId,status,scoreAuto,scoreFinal,pendingCount,startedAt,submittedAt',
       ...data.attempts.map((a) =>
@@ -1301,18 +1056,22 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.get('/api/teacher/analytics/overview', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    const query = analyticsQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message }, 400);
     const db = getDb();
     ensureStageCSchema(db);
     return c.json({
       ok: true,
-      data: await buildAnalyticsOverview(handle, db, auth.actor, clock.nowIso(), c.req.query('days'), c.req.query('focusDays'), c.req.query('courseId')),
+      data: await buildAnalyticsOverview(handle, db, auth.actor, clock.nowIso(), query.data),
     });
   });
 
   app.get('/api/teacher/analytics/questions', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const data = await buildAnalyticsQuestions(handle, getDb(), auth.actor, clock.nowIso(), c.req.query('days'));
+    const query = analyticsQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message }, 400);
+    const data = await buildAnalyticsQuestions(handle, getDb(), auth.actor, clock.nowIso(), query.data);
     return c.json({ ok: true, data: { ...data, total: data.questions.length } });
   });
 
@@ -1381,9 +1140,13 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '笔迹预设参数无效。' }, 400);
     const db = getDb();
     ensureStageCSchema(db);
-    const cur = getKvPref<{ profiles: Array<Record<string, unknown>> }>(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] });
-    const profile = { id: crypto.randomUUID(), name: parsed.data.name, config: parsed.data.config, revision: 1, updatedAt: clock.nowIso() };
-    setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [...cur.profiles, profile] }, clock.nowIso());
+    const profile = db.transaction(() => {
+      const cur = getKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] as unknown[] });
+      const nowIso = clock.nowIso();
+      const created = { id: crypto.randomUUID(), ...parsed.data, revision: 1, updatedAt: nowIso };
+      setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [...cur.profiles, created] }, nowIso);
+      return created;
+    }).immediate();
     return c.json({ ok: true, data: profile }, 201);
   });
 
@@ -1396,12 +1159,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '笔迹预设参数无效。' }, 400);
     const db = getDb();
     ensureStageCSchema(db);
-    const cur = getKvPref<{ profiles: Array<Record<string, unknown>> }>(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] });
-    const idx = cur.profiles.findIndex((p) => p['id'] === c.req.param('id'));
-    if (idx < 0) return c.json({ ok: false, error: 'NOT_FOUND', message: '配置不存在。' }, 404);
-    const updated = { id: c.req.param('id'), name: parsed.data.name, config: parsed.data.config, revision: parsed.data.revision + 1, updatedAt: clock.nowIso() };
-    cur.profiles[idx] = updated;
-    setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', cur, clock.nowIso());
+    const updated = updateInkProfile(db, auth.namespaceId, auth.principalId, 'teacher', c.req.param('id'), parsed.data, clock.nowIso());
+    if (updated === 'missing') return c.json({ ok: false, error: 'NOT_FOUND', message: '配置不存在。' }, 404);
+    if (updated === 'stale') return c.json({ ok: false, error: 'INK_PROFILE_STALE', message: '配置已在其他页面被修改。' }, 409);
     return c.json({ ok: true, data: updated });
   });
 
@@ -1410,8 +1170,10 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
     ensureStageCSchema(db);
-    const cur = getKvPref<{ profiles: Array<Record<string, unknown>> }>(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] });
-    setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: cur.profiles.filter((p) => p['id'] !== c.req.param('id')) }, clock.nowIso());
+    db.transaction(() => {
+      const cur = getKvPref<{ profiles: Array<Record<string, unknown>> }>(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] });
+      setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: cur.profiles.filter((p) => p?.['id'] !== c.req.param('id')) }, clock.nowIso());
+    }).immediate();
     return c.json({ ok: true, data: null });
   });
 
@@ -1423,7 +1185,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const profiles = Array.isArray(body.data['profiles']) ? body.data['profiles'] : [];
     const db = getDb();
     ensureStageCSchema(db);
-    setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles }, clock.nowIso());
+    if (!writeInkProfileSnapshot(db, auth.namespaceId, auth.principalId, 'teacher', profiles, clock.nowIso())) {
+      return c.json({ ok: false, error: 'INK_PROFILE_STALE', message: '请重新载入后逐项修改配置。' }, 409);
+    }
     return c.json({ ok: true, data: { profiles } });
   });
 
@@ -1483,31 +1247,14 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     return c.json({ ok: true, data: parsed.data });
   });
 
-  app.get('/api/teacher/ai/settings', (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const db = getDb();
-    ensureStageCSchema(db);
-    return c.json({ ok: true, data: getKvPref(db, auth.namespaceId, '__ns__', 'ai_settings', { enabled: false, allowStudentAi: true }) });
-  });
-
-  app.put('/api/teacher/ai/settings', async (c) => {
-    const auth = requireTeacher(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const db = getDb();
-    ensureStageCSchema(db);
-    setKvPref(db, auth.namespaceId, '__ns__', 'ai_settings', body.data, clock.nowIso());
-    return c.json({ ok: true, data: body.data });
-  });
+  mountAiPolicyRoutes({ app, getDb, clock, resolveTeacher, readJsonBounded });
 
   app.get('/api/teacher/ai/prompts', (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
     ensureStageCSchema(db);
-    return c.json({ ok: true, data: buildAiPromptSettings(db, auth.namespaceId, '__ns__', 'teacher', clock.nowIso()) });
+    return c.json({ ok: true, data: buildAiPromptSettings(db, auth.namespaceId, '__ns__', 'teacher') });
   });
 
   app.put('/api/teacher/ai/prompts', async (c) => {
@@ -1517,19 +1264,10 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const db = getDb();
     ensureStageCSchema(db);
-    const nowIso = clock.nowIso();
-    const parsed = aiPromptSettingsPutRequestSchema.safeParse(body.data);
-    if (parsed.success) {
-      const current = getKvPref<Record<string, { body: string; updatedAt: string }>>(db, auth.namespaceId, '__ns__', 'ai_prompts_slots', {});
-      for (const u of parsed.data.updates) {
-        if (u.body === null) delete current[u.key];
-        else current[u.key] = { body: u.body, updatedAt: nowIso };
-      }
-      setKvPref(db, auth.namespaceId, '__ns__', 'ai_prompts_slots', current, nowIso);
-    } else {
-      setKvPref(db, auth.namespaceId, '__ns__', 'ai_prompts', body.data, nowIso);
-    }
-    return c.json({ ok: true, data: buildAiPromptSettings(db, auth.namespaceId, '__ns__', 'teacher', nowIso) });
+    const result = saveAiPromptSettings(db, auth.namespaceId, '__ns__', 'teacher', body.data, clock.nowIso());
+    if (result === 'invalid') return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '提示词参数无效。' }, 400);
+    if (result === 'stale') return c.json({ ok: false, error: 'AI_SETTINGS_STALE', message: '提示词已在其他页面被修改。' }, 409);
+    return c.json({ ok: true, data: result });
   });
 
   app.get('/api/teacher/api-token', (c) => {

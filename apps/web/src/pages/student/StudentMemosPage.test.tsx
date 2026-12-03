@@ -132,7 +132,7 @@ function renderPage(path = "/s/memos") {
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route path="/s/memos" element={<StudentMemosPage />} />
-          <Route path="/s/attempts/:attemptId" element={<p>作答页</p>} />
+          <Route path="/s/memos/:memoId/source" element={<p>原题来源页</p>} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -159,11 +159,6 @@ describe("StudentMemosPage", () => {
     renderPage();
     expect(await screen.findByText("基期现期别搞反")).toBeInTheDocument();
     expect(screen.getByText("#易错")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /第 7 题 · 资料分析/ }));
-    const anchorLink = await screen.findByRole("link", {
-      name: /第 7 题 · 资料分析/,
-    });
-    expect(anchorLink).toHaveAttribute("href", `/s/attempts/${ATTEMPT}?q=q-7`);
     const audio = document.querySelector("audio");
     expect(audio).not.toBeNull();
     expect(audio?.getAttribute("src")).toBe("/api/student/memos/m-voice/media");
@@ -177,6 +172,8 @@ describe("StudentMemosPage", () => {
     expect(
       await screen.findByRole("link", { name: /第二讲 比例/ }),
     ).toHaveAttribute("href", `/s/lectures/${LECTURE}`);
+    fireEvent.click(screen.getByRole("button", { name: /第 7 题 · 资料分析/ }));
+    expect(await screen.findByText("原题来源页")).toBeInTheDocument();
   });
 
   it("记录端：带当前题锚保存文字 → 调创建接口（含锚与标签）并刷新列表；锚可去掉", async () => {

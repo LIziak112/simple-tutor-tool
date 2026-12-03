@@ -1,5 +1,5 @@
 /**
- * OwnClass v3 Zero-Downtime Online Hot Backup & Atomic Restore Engine (`ops/hot-backup.mjs`)
+ * OwnClass v3 Zero-Downtime Online Hot Backup (`ops/hot-backup.mjs`)
  *
  * Safely snapshots all 4 active WAL-mode SQLite databases (`ownclass.db`,
  * `ownclass.authority.db`, `ownclass.annotation.db`, `ownclass.cognitive.db`)
@@ -285,59 +285,10 @@ export function exportBackupAsZip(projectRoot, backupId) {
   return createZipBuffer(entries);
 }
 
-export async function restoreBackupSnapshot(projectRoot, config, backupId, hooks = {}) {
-  const check = verifyBackupIntegrity(projectRoot, backupId);
-  if (!check.ok) {
-    throw new Error(`备份文件校验失败，已中止恢复：${check.mismatches.join('；')}`);
-  }
-
-  const wasRunning = hooks.isRunning ? hooks.isRunning() : false;
-  if (wasRunning && hooks.stopService) {
-    await hooks.stopService();
-  }
-
-  const dataDir = path.resolve(projectRoot, config.dataDir || './data-v3');
-  fs.mkdirSync(dataDir, { recursive: true });
-
-  let preRestoreBackupId = null;
-  if (fs.existsSync(path.join(dataDir, 'ownclass.db'))) {
-    const safety = await runHotBackup(projectRoot, config, {
-      trigger: 'pre-restore',
-      note: `恢复至 ${backupId} 前自动生成的保护快照`,
-    });
-    preRestoreBackupId = safety.backupId;
-  }
-
-  for (const dbName of DB_FILES) {
-    for (const suffix of ['', '-wal', '-shm']) {
-      fs.rmSync(path.join(dataDir, `${dbName}${suffix}`), { force: true });
-    }
-  }
-  fs.rmSync(path.join(dataDir, 'blobs'), { recursive: true, force: true });
-  fs.rmSync(path.join(dataDir, 'shared'), { recursive: true, force: true });
-
-  for (const f of check.manifest.files) {
-    const srcAbs = path.join(check.dir, f.path);
-    const dstAbs = path.join(dataDir, f.path);
-    fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
-    fs.copyFileSync(srcAbs, dstAbs);
-    if (f.path === 'secret.key' && process.platform !== 'win32') {
-      try {
-        fs.chmodSync(dstAbs, 0o600);
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  if (wasRunning && hooks.startService) {
-    await hooks.startService();
-  }
-
-  return {
-    restoredBackupId: backupId,
-    preRestoreBackupId,
-    restartedService: wasRunning,
-    targetDataDir: dataDir,
-  };
+export async function restoreBackupSnapshot() {
+  // Only the host's coordinated restore can preserve the live authority ledger.
+  throw new Error(
+    '旧版运维热备份快照的直接恢复已停用。请以实例管理员身份打开教师端「设置 → 备份与恢复」，' +
+    '上传由同一实例的教师端导出的完整备份 ZIP。该入口仅接受教师端签名的备份。'
+  );
 }

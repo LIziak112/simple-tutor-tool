@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import type Database from 'better-sqlite3';
+import { readQuestionLearning } from './host-question-learning.js';
 import {
   computeJcsDigest,
   DefaultRollupPolicy,
@@ -161,7 +162,8 @@ interface ResponseProjection {
   readonly question: QuestionProjection;
   readonly activeSec: number | null;
   readonly hintsUsed: number;
-  readonly changeCount: number;
+  readonly changeCount: number | null;
+  readonly time: ReturnType<typeof readQuestionLearning>['time'];
   readonly timeToFirstHintSec: number | null;
   readonly hintDwellSec: number;
   readonly inkEditCount: number;
@@ -402,12 +404,13 @@ function booleanMeta(meta: Readonly<Record<string, unknown>>, key: string): bool
 
 function traceOf(
   delivery: DeliveryFact,
-  nodeDeliveries: readonly DeliveryFact[],
+  learning: ReturnType<typeof readQuestionLearning>,
   observations: readonly ObservationFact[],
   submittedAt: string,
 ): Pick<
   ResponseProjection,
   | 'activeSec'
+  | 'time'
   | 'hintsUsed'
   | 'changeCount'
   | 'timeToFirstHintSec'
@@ -448,9 +451,11 @@ function traceOf(
       (fact.meta['target'] === 'solution' || fact.meta['solution'] === true),
   );
   return {
-    activeSec: delivery.clientElapsedMs === undefined ? null : Math.max(0, Math.round(delivery.clientElapsedMs / 1000)),
+    time: learning.time,
+    activeSec: learning.time ? learning.time.activeSec : delivery.clientElapsedMs === undefined
+      ? null : Math.max(0, Math.round(delivery.clientElapsedMs / 1000)),
     hintsUsed: hintIds.size,
-    changeCount: Math.max(0, nodeDeliveries.length - 1),
+    changeCount: learning.changeCount,
     timeToFirstHintSec: null,
     hintDwellSec: Math.round(hintDwellMs / 1000),
     inkEditCount,
@@ -492,6 +497,7 @@ function questionForNode(
 }
 
 function projectAttempt(
+  db: Database.Database,
   snapshot: Snapshot,
   run: SnapshotRun,
   hostAttempt: HostLearningAttempt,
@@ -540,14 +546,14 @@ function projectAttempt(
     else if (finalCorrect === false) wrongCount += 1;
     else pendingCount += 1;
 
-    const nodeDeliveries = deliveries.filter((candidate) => candidate.nodeId === node.nodeId);
+    const learning = readQuestionLearning(db, { namespaceId: run.anchor.namespaceId, runId: run.anchor.runId, nodeId: node.nodeId });
     const observations = facts.filter(
       (fact): fact is ObservationFact =>
         fact.kind === 'observation' &&
         fact.nodeId === node.nodeId &&
         Date.parse(fact.recordedAt) <= asOfMs,
     );
-    const trace = traceOf(delivery, nodeDeliveries, observations, submittedAt);
+    const trace = traceOf(delivery, learning, observations, submittedAt);
     responses.push({
       attemptId: runIdToUuid(run.anchor.runId),
       studentId: run.anchor.learnerId,
@@ -872,6 +878,7 @@ function traceJson(response: ResponseProjection): Record<string, unknown> {
     studentId: publicStudentId(response.studentId),
     questionId: response.questionId,
     activeSec: response.activeSec,
+    ...(response.time ? { time: response.time } : {}),
     hintsUsed: response.hintsUsed,
     changeCount: response.changeCount,
     timeToFirstHintSec: response.timeToFirstHintSec,
@@ -1083,6 +1090,7 @@ export async function prepareLearningPack(input: {
       );
     }
     const attempt = projectAttempt(
+      db,
       snapshot,
       run,
       hostAttempt,

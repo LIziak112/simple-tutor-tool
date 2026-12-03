@@ -161,6 +161,8 @@ export function KernelRunPage({
             client={client}
             initialView={state.data.initialView}
             toolPlacement={toolPlacement}
+            releasedOrderingReferences={state.data.orderingReferences}
+            releasedReviews={state.data.historicalReview}
             onCommandComplete={onCommandComplete}
             readOnly={readOnly}
             headerTitle={headerTitle}

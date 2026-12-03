@@ -10,22 +10,30 @@
 import type { RunId } from '@learning-kernel/core';
 import {
   BlockRendererRegistry,
+  type BlockRenderContext,
   type OwnClassKernelClient,
   ToolMountRegistry,
 } from '@ownclass/web-sdk';
-import { Highlighter, PenLine, Sparkles } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { slotNumberedContentOf } from '@tutor/md-dsl';
+import { Highlighter, NotebookPen, PenLine, Sparkles } from 'lucide-react';
+import { Fragment, type ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
-import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
+import { KernelAnnotationPanel, optionInkAnchor, questionInkAnchor } from './KernelAnnotationPanel.js';
 import { KernelInkPad, type KernelInkDoc } from './KernelInkPad.js';
-import { toSafePublicProps } from './ownclass-registries.js';
+import { KernelScratchpadPanel } from './KernelScratchpadPanel.js';
+import { extractNestedBlockItems, toSafePublicProps } from './ownclass-registries.js';
 
 export interface KernelToolExtra {
   readonly runId: RunId;
   readonly client?: OwnClassKernelClient;
   readonly workspaceReadOnly?: boolean | undefined;
   readonly nodeId?: string;
+  readonly annotationTargetId?: string | undefined;
+  readonly annotationDraftScope?: string | undefined;
+  readonly scratchScope?: string | undefined;
+  readonly scratchBusy?: boolean | undefined;
+  readonly onScratchSettling?: ((pending: Promise<void>) => void) | undefined;
   readonly scalarValue?: unknown;
   readonly onScalarChange?: (val: unknown) => void;
   readonly onInkChange?: (doc: KernelInkDoc) => void;
@@ -42,6 +50,33 @@ const TOOL_TRIGGER_IDLE =
 const TOOL_TRIGGER_ACTIVE =
   'border-primary bg-[var(--surface-selected)] text-primary shadow-2xs';
 
+function materialSlotIds(value: unknown): readonly { readonly id: string }[] {
+  if (!Array.isArray(value)) return [];
+  const slots: { id: string }[] = [];
+  for (const slot of value) {
+    if (typeof slot !== 'object' || slot === null || Array.isArray(slot)) continue;
+    const id: unknown = Reflect.get(slot, 'id');
+    if (typeof id === 'string' && id.trim().length > 0) slots.push({ id: id.trim() });
+  }
+  return slots;
+}
+
+function renderNestedBlocks(
+  value: unknown,
+  renderBlock: BlockRenderContext<ReactNode>['renderBlock'],
+): ReactNode {
+  if (!renderBlock) return null;
+  const children = extractNestedBlockItems(value);
+  if (children.length === 0) return null;
+  return (
+    <div className="space-y-3">
+      {children.map((child, index) => (
+        <Fragment key={`${child.itemId}-${index}`}>{renderBlock(child)}</Fragment>
+      ))}
+    </div>
+  );
+}
+
 /** Real React BlockRendererRegistry backed by OwnClass's `RichMarkdown` pipeline. */
 export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
   const reg = new BlockRendererRegistry<ReactNode>();
@@ -54,8 +89,9 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
       const props = toSafePublicProps(ctx.item.publicPayload);
       const title =
         typeof props['title'] === 'string' ? props['title'] : undefined;
-      const contentMd =
+      const rawContentMd =
         typeof props['contentMd'] === 'string' ? props['contentMd'] : '';
+      const contentMd = slotNumberedContentOf(rawContentMd, materialSlotIds(props['slots']));
       return (
         <section
           className="space-y-2.5 text-[15px] leading-[1.75] text-foreground"
@@ -64,7 +100,8 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
           {title ? (
             <h3 className="text-sm font-semibold text-foreground">{title}</h3>
           ) : null}
-          <RichMarkdown source={contentMd} />
+          {contentMd ? <RichMarkdown source={contentMd} /> : null}
+          {renderNestedBlocks(props['children'], ctx.renderBlock)}
         </section>
       );
     },
@@ -97,19 +134,31 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
     supportsAnnotations: false,
     render: (ctx) => {
       const props = toSafePublicProps(ctx.item.publicPayload);
+      const label =
+        typeof props['label'] === 'string' ? props['label'] : undefined;
       const title =
         typeof props['title'] === 'string' ? props['title'] : undefined;
       const introMd =
         typeof props['introMd'] === 'string' ? props['introMd'] : '';
       return (
         <div
-          className="rounded-md border-l-2 border-primary/50 pl-3"
+          className="space-y-2.5 rounded-md border-l-2 border-primary/50 pl-3"
           data-block-kind={ctx.item.kind}
         >
-          {title ? (
-            <div className="text-sm font-medium text-foreground">{title}</div>
+          {label || title ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {label ? (
+                <span className="rounded-md bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
+                  {label}
+                </span>
+              ) : null}
+              {title ? (
+                <div className="text-sm font-medium text-foreground">{title}</div>
+              ) : null}
+            </div>
           ) : null}
           {introMd ? <RichMarkdown source={introMd} /> : null}
+          {renderNestedBlocks(props['children'], ctx.renderBlock)}
         </div>
       );
     },
@@ -125,14 +174,16 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
         typeof props['stemMd'] === 'string' ? props['stemMd'] : '';
       const options = Array.isArray(props['options'])
         ? (props['options'] as string[])
-        : undefined;
+        : [];
       return (
         <div className="space-y-2" data-block-kind={ctx.item.kind}>
-          <RichMarkdown source={stemMd} />
-          {options && options.length > 0 ? (
+          <div data-question-ink-anchor={questionInkAnchor(ctx.item, 'stem', stemMd)}>
+            <RichMarkdown source={stemMd} />
+          </div>
+          {options.length > 0 ? (
             <ul className="space-y-1 pl-4 text-sm">
               {options.map((opt, idx) => (
-                <li key={idx} className="flex gap-2">
+                <li key={idx} data-question-ink-anchor={optionInkAnchor(ctx.item, options, idx)} className="flex gap-2">
                   <span className="font-mono font-semibold">
                     {String.fromCharCode(65 + idx)}.
                   </span>
@@ -218,6 +269,7 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
     surfaceMount: 'block-overlay',
     activationMode: 'toggle',
     exclusiveGroup: 'pointer-capture',
+    keepAlive: true,
     defaultOrder: 20,
     isAvailable: (ctx) => Boolean(ctx.nodeId),
     renderTrigger: (ctx) => (
@@ -230,7 +282,7 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
         }`}
       >
         <Highlighter aria-hidden className="size-3.5" />
-        <span>{ctx.isActive ? '完成圈画' : '圈画题干'}</span>
+        <span>{ctx.isActive ? (ctx.readOnly ? '收起圈画' : '完成圈画') : (ctx.readOnly ? '查看题干圈画' : '圈画题干')}</span>
       </button>
     ),
     renderSurface: (ctx) =>
@@ -240,9 +292,46 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
           nodeId={ctx.nodeId}
           client={ctx.extra.client}
           readOnly={ctx.readOnly}
+          active={ctx.isActive}
+          targetId={ctx.extra.annotationTargetId}
+          draftScope={ctx.extra.annotationDraftScope}
           onClose={ctx.deactivate}
         />
       ) : null,
+  });
+
+  reg.register({
+    toolId: 'ownclass.scratchpad',
+    displayName: '演算纸',
+    iconKey: 'notebook-pen',
+    allowedMounts: ['block-header', 'page-header'],
+    defaultMount: 'block-header',
+    surfaceMount: 'slot-inline',
+    activationMode: 'toggle',
+    exclusiveGroup: 'pointer-capture',
+    keepAlive: true,
+    defaultOrder: 25,
+    isAvailable: (ctx) => ctx.role === 'student' && Boolean(ctx.nodeId) && !ctx.readOnly,
+    renderTrigger: (ctx) => (
+      <button
+        type="button"
+        onClick={ctx.toggle}
+        aria-pressed={ctx.isActive}
+        className={TOOL_TRIGGER_BASE + ' ' + (ctx.isActive ? TOOL_TRIGGER_ACTIVE : TOOL_TRIGGER_IDLE)}
+      >
+        <NotebookPen aria-hidden className="size-3.5" />
+        <span>{ctx.isActive ? '收起演算纸' : '演算纸'}</span>
+      </button>
+    ),
+    renderSurface: (ctx) => ctx.extra && ctx.nodeId ? (
+      <KernelScratchpadPanel
+        runId={ctx.extra.runId}
+        nodeId={ctx.nodeId}
+        scope={ctx.extra.scratchScope}
+        inputEnabled={ctx.isActive && !ctx.readOnly && !ctx.extra.scratchBusy}
+        onSettling={ctx.extra.onScratchSettling}
+      />
+    ) : null,
   });
 
   // 3. Plane 2 Cognitive AI Companion & Memory Panel (backed by cognitive.db)

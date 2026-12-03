@@ -5,8 +5,9 @@ import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   MEMO_ANCHOR_NONE, MEMO_ANCHOR_LABEL_MAX, MEMO_METADATA_MAX_BYTES,
   MEMO_METADATA_TOO_LARGE, MEMO_METADATA_LIMIT_MESSAGE, MEMO_STALE_UPLOAD,
-  memoAgentCreateSchema, memoCreateTextSchema, memoSchema, normalizeMemoTags,
-  type Memo, type MemoAgentCreate, type MemoAnchor, type MemoCreateText,
+  materialPublicSchema, memoAgentCreateSchema, memoCreateTextSchema, memoSchema, memoSourceQuestionSchema, memoSourceTargetSchema,
+  normalizeMemoTags, studentAnswerFromScalar,
+  type Memo, type MemoAgentCreate, type MemoAnchor, type MemoCreateText, type MemoSourceQuestion, type MemoSourceTarget,
 } from '@tutor/contract';
 import { z } from 'zod';
 import {
@@ -18,7 +19,7 @@ import { readHostMemoPresentation } from './memo-media-service.js';
 import { publicStudentId } from './contract-dto-builders.js';
 import { ensureStageCSchema } from './teacher-portal-routes.js';
 import { CourseLearningError, type CourseLearningService } from './course-learning-service.js';
-import { readStudentLearning, type AuthorizeLearningRead } from './student-learning-reads.js';
+import { learningQuestionMatches as matches, readStudentLearning, selectLearningQuestion, type AuthorizeLearningRead } from './student-learning-reads.js';
 
 const rowSchema = z.object({ memo_id: z.string().min(1), content: z.string(), tags_json: z.string(),
   created_at: z.string().min(1), memo_seq: z.number().int().positive(), recorded_at_utc: z.string().min(1) });
@@ -42,11 +43,8 @@ function format(row: MemoRow): Memo {
   const metadata = readHostMemoMetadata(row.tags_json, row.created_at);
   return memoSchema.parse({ id: publicStudentId(row.memo_id), seq: row.memo_seq, parentMemoSeq: metadata.parentMemoSeq,
     context: metadata.context, deviceId: metadata.deviceId, ...readHostMemoPresentation(row.tags_json, row.content),
-    anchor: metadata.anchor, tags: metadata.tags, source: metadata.source, device: metadata.device,
+    anchor: metadata.anchor, sourceUnavailable: metadata.sourceUnavailable, tags: metadata.tags, source: metadata.source, device: metadata.device,
     createdAt: row.created_at, recordedAt: row.recorded_at_utc });
-}
-function matches(node: LearningNode, questionId: string): boolean {
-  return node.question !== null && [node.nodeId, node.questionKey, node.question.id].includes(questionId);
 }
 function label(value: string): string { return value.trim().slice(0, MEMO_ANCHOR_LABEL_MAX) || '学习来源'; }
 
@@ -68,6 +66,83 @@ export class HostMemoService {
 
   createText(actor: ActorContext, raw: unknown): { readonly created: boolean; readonly memo: Memo } {
     return this.persist(actor, parse(memoCreateTextSchema, raw), 'self', null, null);
+  }
+
+  private async readSourceRuns(actor: ActorContext, memos: readonly Memo[]): Promise<Learning> {
+    const attemptRefs = new Set<string>();
+    for (const { anchor, context } of memos) {
+      if (anchor.kind === 'question') attemptRefs.add(anchor.attemptId);
+      else if (context?.session) attemptRefs.add(context.session.attemptId);
+    }
+    if (attemptRefs.size === 0) return [];
+    return readStudentLearning(this.deps.handle, this.deps.getDb(), actor, this.deps.authorizeLearningRead, attemptRefs);
+  }
+
+  private selectOwnedSource(runs: Learning, memo: Memo) {
+    const { anchor, context } = memo;
+    const session = context?.session;
+    const attemptRef = anchor.kind === 'question' ? anchor.attemptId : session?.attemptId;
+    const questionRef = anchor.kind === 'question' ? anchor.questionId : context?.content.questionId;
+    if (!attemptRef || !questionRef) return undefined;
+    const selected = selectLearningQuestion(runs, attemptRef, questionRef);
+    if (!selected) return undefined;
+    const { run, node, revision, questionNo, questionCount } = selected;
+    const content = context?.content;
+    if (content?.questionId && !matches(node, content.questionId)) return undefined;
+    if (content?.courseId && content.courseId !== run.source.courseId) return undefined;
+    if (content?.unitId && content.unitId !== (node.questionOrigin?.unitId ?? run.source.unitId)) return undefined;
+    if (session && (session.attemptId !== run.record.attemptId || session.questionRevisionId !== revision
+      || session.questionNo !== questionNo || session.questionCount !== questionCount)) return undefined;
+    return selected;
+  }
+
+  /** Read-time projection for a caller who has already proved memo ownership. */
+  async projectOwnedMemos(actor: ActorContext, memos: readonly Memo[]): Promise<Memo[]> {
+    const runs = await this.readSourceRuns(actor, memos);
+    return memos.map(memo => this.projectSource(runs, memo));
+  }
+
+  async projectOwnedMemo(actor: ActorContext, memo: Memo): Promise<Memo> {
+    return this.projectSource(await this.readSourceRuns(actor, [memo]), memo);
+  }
+
+  private projectSource(runs: Learning, memo: Memo): Memo {
+    if (!memo.sourceUnavailable) {
+      if (memo.anchor.kind !== 'question' && !memo.context?.session && !memo.context?.content.questionId) return memo;
+      if (this.selectOwnedSource(runs, memo)) return memo;
+    }
+    return { ...memo, anchor: MEMO_ANCHOR_NONE, context: null, sourceUnavailable: true };
+  }
+
+  private async resolveOwnedSource(actor: ActorContext, memo: Memo) {
+    if (memo.anchor.kind !== 'question') return undefined;
+    return this.selectOwnedSource(await this.readSourceRuns(actor, [memo]), memo);
+  }
+
+  async resolveSourceTarget(actor: ActorContext, memo: Memo): Promise<MemoSourceTarget> {
+    const selected = await this.resolveOwnedSource(actor, memo);
+    if (!selected) return { kind: 'unavailable' };
+    return memoSourceTargetSchema.parse({
+      kind: 'attempt', attemptId: selected.run.record.attemptId, questionId: selected.question.id, replaced: false,
+    });
+  }
+
+  async readSourceQuestion(actor: ActorContext, memo: Memo): Promise<MemoSourceQuestion> {
+    const selected = await this.resolveOwnedSource(actor, memo);
+    if (!selected) return { kind: 'unavailable' };
+    const { run, node, question, revision, questionNo, questionCount } = selected;
+    const materials = node.materialRefs.flatMap(ref => {
+      const item = run.publicItems.find(candidate => candidate.kind === 'ownclass.material'
+        && candidate.itemId === ref.itemId && candidate.version === ref.version);
+      return item ? [materialPublicSchema.parse(item.publicPayload)] : [];
+    });
+    const payload = node.latest?.entries.find(entry => entry.payload.kind === 'scalar')?.payload;
+    return memoSourceQuestionSchema.parse({
+      kind: 'question', paperTitle: run.source.assignmentTitle ?? node.questionOrigin?.unitTitle ?? run.source.unitTitle ?? '作答记录',
+      attemptPath: `/s/attempts/${run.record.attemptId}`, question: { ...question, questionRevisionId: revision },
+      questionNo, questionCount, materials,
+      answer: payload?.kind === 'scalar' ? studentAnswerFromScalar(question.type, payload.value) : null,
+    });
   }
 
   async createAgent(actor: ActorContext, raw: unknown, liveContextEnabled: boolean): Promise<Memo> {
@@ -102,7 +177,8 @@ export class HostMemoService {
     })).digest('hex');
     const data = memoCreateTextSchema.parse({ clientId: input.operationId ?? crypto.randomUUID(), text: input.text,
       context: input.context, tags: input.tags, anchor, device: 'agent', recordedAt: input.recordedAt });
-    return this.persist(actor, data, 'agent', input.parentMemoSeq ?? null, digest).memo;
+    const { memo } = this.persist(actor, data, 'agent', input.parentMemoSeq ?? null, digest);
+    return this.projectOwnedMemo(actor, memo);
   }
 
   private async resolveSources(actor: ActorContext, input: MemoAgentCreate, live: boolean): Promise<MemoAnchor> {

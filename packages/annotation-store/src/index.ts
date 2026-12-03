@@ -26,6 +26,19 @@ CREATE INDEX IF NOT EXISTS idx_ann_ns_learner
 CREATE INDEX IF NOT EXISTS idx_ann_ns_run
   ON node_annotations(namespace_id, run_id);
 
+CREATE TABLE IF NOT EXISTS historical_node_annotations (
+  scope_key TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK(phase IN ('scratch','correction')),
+  namespace_id TEXT NOT NULL,
+  learner_opaque_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  origin_erasure_seq INTEGER NOT NULL,
+  evidence_json TEXT NOT NULL,
+  PRIMARY KEY(scope_key, phase)
+);
+CREATE INDEX IF NOT EXISTS idx_hann_run ON historical_node_annotations(namespace_id, run_id);
+CREATE INDEX IF NOT EXISTS idx_hann_learner ON historical_node_annotations(namespace_id, learner_opaque_id, origin_erasure_seq);
+
 -- Bounded idempotency window: retains ONLY the most recent successful mutation per scope_key.
 -- A/A => saved_replayed; same key + different payload => idempotency_conflict; A/B/A => revision_conflict.
 CREATE TABLE IF NOT EXISTS annotation_idempotency (
@@ -39,7 +52,17 @@ CREATE TABLE IF NOT EXISTS annotation_idempotency (
 export type SaveAnnotationResult =
   | { readonly status: 'saved'; readonly newRevision: number; readonly replayed: boolean }
   | { readonly status: 'idempotency_conflict' }
-  | { readonly status: 'revision_conflict'; readonly latestRevision: number };
+  | { readonly status: 'revision_conflict'; readonly latestRevision: number }
+  | { readonly status: 'draft_format_conflict' };
+
+export interface VersionedAnnotationDraft {
+  readonly payloadSchemaVersion: number;
+  readonly draft: unknown;
+}
+
+export type MergeAnnotationDraftResult =
+  | { readonly status: 'merged'; readonly draft: unknown }
+  | { readonly status: 'draft_format_conflict' };
 
 export class SqliteAnnotationStore {
   public readonly dbPath: string;
@@ -75,9 +98,11 @@ export class SqliteAnnotationStore {
     readonly nodeId: NodeId;
     readonly originErasureSeq: number;
     readonly expectedRevision: number;
+    readonly initialRevision?: number;
     readonly mutationId: string;
     readonly payloadSchemaVersion: number;
     readonly draft: unknown;
+    readonly mergeDraft?: (previous: VersionedAnnotationDraft) => MergeAnnotationDraftResult;
     readonly nowMs: number;
   }): SaveAnnotationResult {
     const payloadHash = computeJcsDigest({
@@ -102,15 +127,22 @@ export class SqliteAnnotationStore {
 
       // 2. CAS check on expectedRevision
       const existing = db
-        .prepare('SELECT revision FROM node_annotations WHERE scope_key = ?')
-        .get(input.scopeKey) as { revision: number } | undefined;
-      const currentRev = existing?.revision ?? 0;
+        .prepare('SELECT revision, payload_schema_version, draft_json FROM node_annotations WHERE scope_key = ?')
+        .get(input.scopeKey) as { revision: number; payload_schema_version: number; draft_json: string } | undefined;
+      const currentRev = existing?.revision ?? input.initialRevision ?? 0;
 
       if (input.expectedRevision !== currentRev) {
         return { status: 'revision_conflict' as const, latestRevision: currentRev };
       }
 
       const nextRev = currentRev + 1;
+      // Mutation identity belongs to the original request. Merge only after CAS succeeds.
+      const merged = existing && input.mergeDraft?.({
+        payloadSchemaVersion: existing.payload_schema_version,
+        draft: JSON.parse(existing.draft_json),
+      });
+      if (merged?.status === 'draft_format_conflict') return merged;
+      const draft = merged ? merged.draft : input.draft;
       db.prepare(
         `INSERT INTO node_annotations
           (scope_key, namespace_id, learner_opaque_id, run_id, node_id, origin_erasure_seq, revision, payload_schema_version, draft_json, updated_at_ms)
@@ -129,7 +161,7 @@ export class SqliteAnnotationStore {
         input.originErasureSeq,
         nextRev,
         input.payloadSchemaVersion,
-        JSON.stringify(input.draft),
+        JSON.stringify(draft),
         input.nowMs
       );
 
@@ -147,6 +179,31 @@ export class SqliteAnnotationStore {
     });
   }
 
+  /** The imported original is immutable and independent of the current writable head. */
+  restoreHistoricalAnnotation(input: {
+    readonly scopeKey: string;
+    readonly namespaceId: string;
+    readonly learnerOpaqueId: string;
+    readonly runId: string;
+    readonly phase: 'scratch' | 'correction';
+    readonly originErasureSeq: number;
+    readonly evidence: unknown;
+  }): void {
+    this.db.prepare(`INSERT OR IGNORE INTO historical_node_annotations
+      (scope_key,phase,namespace_id,learner_opaque_id,run_id,origin_erasure_seq,evidence_json)
+      VALUES (?,?,?,?,?,?,?)`).run(input.scopeKey, input.phase, input.namespaceId, input.learnerOpaqueId,
+        input.runId, input.originErasureSeq, JSON.stringify(input.evidence));
+  }
+
+  getHistoricalAnnotation(scopeKey: string, phase: 'scratch' | 'correction'): unknown {
+    const row: unknown = this.db.prepare('SELECT evidence_json FROM historical_node_annotations WHERE scope_key=? AND phase=?').get(scopeKey, phase);
+    if (typeof row === 'object' && row !== null && 'evidence_json' in row && typeof row.evidence_json === 'string') {
+      return JSON.parse(row.evidence_json);
+    }
+    if (row !== undefined) throw new Error('Invalid historical annotation storage row');
+    return undefined;
+  }
+
   getAnnotation(scopeKey: string): { readonly revision: number; readonly draft: unknown } | undefined {
     const row = this.db
       .prepare('SELECT revision, draft_json FROM node_annotations WHERE scope_key = ?')
@@ -158,6 +215,8 @@ export class SqliteAnnotationStore {
   applyErasure(record: ErasureLedgerRecord): number {
     return this.runImmediate((db) => {
       if (record.scope.scope === 'run') {
+        this.db.prepare('DELETE FROM historical_node_annotations WHERE namespace_id=? AND run_id=?')
+          .run(record.namespaceId, record.scope.runId);
         const scopes = db
           .prepare('SELECT scope_key FROM node_annotations WHERE namespace_id = ? AND run_id = ?')
           .all(record.namespaceId, record.scope.runId) as { scope_key: string }[];
@@ -169,6 +228,8 @@ export class SqliteAnnotationStore {
           .run(record.namespaceId, record.scope.runId);
         return info.changes;
       } else {
+        this.db.prepare('DELETE FROM historical_node_annotations WHERE namespace_id=? AND learner_opaque_id=? AND origin_erasure_seq<=?')
+          .run(record.namespaceId, record.scope.learnerOpaqueId, record.scope.erasedThroughSeq);
         const scopes = db
           .prepare(
             'SELECT scope_key FROM node_annotations WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?'

@@ -20,6 +20,7 @@
     "@dnd-kit/sortable": "^10.0.0",
     "@excalidraw/excalidraw": "0.18.1",
     "@fontsource-variable/geist": "^5.3.0",
+    "@learning-kernel/core": "2.7.0",
     "@ownclass/ink-kit": "1.0.0",
     "@ownclass/web-sdk": "2.7.0",
     "@ownclass/workspace-shell": "1.1.0",

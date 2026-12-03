@@ -1,3 +1,6 @@
+import { mountLectureEventRoutes } from './lecture-event-routes.js';
+import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
+import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
 import type { SqliteAuthorityStore } from '@ownclass/authority-store';
 import type { ActorOpaqueId } from '@learning-kernel/core';
 import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
@@ -18,7 +21,6 @@ import { STUDENT_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclas
 import { ensureStageCSchema, getKvPref, setKvPref } from './teacher-portal-routes.js';
 import {
   AI_TASK_QUEUE_BUCKETS,
-  aiPromptSettingsPutRequestSchema,
   aiQueueSummaryDataSchema,
   aiStatusQuerySchema,
   aiTaskCreateRequestSchema,
@@ -32,6 +34,7 @@ import {
   learningContextSchema,
   inkProfileWriteSchema,
   studentAssignmentListDataSchema,
+  studentAttemptContextSchema,
   studentLectureDetailQuerySchema,
   type AiTaskListData,
   type AiTaskListQuery,
@@ -39,15 +42,22 @@ import {
   type AssignmentStatus,
 } from '@tutor/contract';
 import {
-  buildAiPromptSettings,
+  runIdToUuid,
   buildDeviceList,
   mergeStoredDevices,
   renameStoredDevice,
   revokeStoredDeviceSessions,
-  buildStudentQuickButtons,
 } from './contract-dto-builders.js';
+import {
+  buildAiPromptSettings,
+  buildStudentQuickButtons,
+  saveAiPromptSettings,
+  saveStudentQuickButtons,
+  updateInkProfile,
+  writeInkProfileSnapshot,
+} from './host-account-preferences.js';
 import { ensureAdvancedSchema, listDecryptedStudentAiConnections } from './advanced-portal-routes.js';
-import { readStudentLearning, studentRecordRows, studentWrongQuestions, studentNotebookQuestion, type AuthorizeLearningRead } from './student-learning-reads.js';
+import { readStudentLearning, selectLearningQuestion, studentRecordRows, studentWrongQuestions, studentNotebookQuestion, studentQuestionReviewFacts, type AuthorizeLearningRead } from './student-learning-reads.js';
 import {
   MEMO_OUTBOX_ACCOUNT_CHANGED,
   MEMO_OUTBOX_ACCOUNT_HEADER,
@@ -57,9 +67,11 @@ import {
   memoSchema,
   memoShareInputSchema,
   memoShareStateSchema,
-  memoSourceTargetSchema,
   memoTagsSchema,
   studentRecordsQuerySchema,
+  lessonRestartRequestSchema,
+  studentQuestionReviewFactsSchema,
+  studentQuestionReviewFactWriteSchema,
   wrongQuestionsQuerySchema,
   type Memo,
   type MemoCreateText,
@@ -148,6 +160,7 @@ function formatMemoRow(row: HostMemoRow, metadata: HostMemoMetadata): Memo {
     deviceId: metadata.deviceId,
     ...readHostMemoPresentation(row.tags_json, row.content),
     anchor: metadata.anchor,
+    sourceUnavailable: metadata.sourceUnavailable,
     tags: metadata.tags,
     source: metadata.source,
     device: metadata.device,
@@ -256,15 +269,8 @@ function memoMatchesListQuery(memo: Memo, query: MemoListQuery): boolean {
   );
 }
 
-function listOwnedTextMemos(
-  db: Database.Database,
-  namespaceId: string,
-  principalId: string,
-  query: MemoListQuery,
-): MemoListData {
-  const ordered = readOwnedTextMemos(db, namespaceId, principalId)
-    .map((entry) => entry.memo)
-    .filter((memo) => memoMatchesListQuery(memo, query))
+function paginateOwnedMemos(memos: readonly Memo[], query: MemoListQuery): MemoListData {
+  const ordered = memos.filter((memo) => memoMatchesListQuery(memo, query))
     .sort((left, right) =>
       compareMemoOrder(left, {
         recordedAt: right.recordedAt,
@@ -278,10 +284,10 @@ function listOwnedTextMemos(
       ? ordered
       : ordered.filter((memo) => compareMemoOrder(memo, cursor) > 0);
   const limit = query.limit ?? 30;
-  const memos = remaining.slice(0, limit);
-  const lastMemo = memos[memos.length - 1];
+  const page = remaining.slice(0, limit);
+  const lastMemo = page[page.length - 1];
   return memoListDataSchema.parse({
-    memos,
+    memos: page,
     nextCursor:
       remaining.length > limit && lastMemo !== undefined
         ? encodeMemoListCursor(lastMemo)
@@ -831,7 +837,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     }
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const parsed = courseAttemptRunRequestSchema.safeParse(body.data);
+    const parsed = z.union([lessonRestartRequestSchema, courseAttemptRunRequestSchema]).safeParse(body.data);
     if (!parsed.success) {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '讲练重做参数无效。' }, 400);
     }
@@ -842,7 +848,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
           auth.actor,
           c.req.param('id'),
           query.data.courseId,
-          parsed.data.runId,
+          parsed.data,
         ),
       });
     } catch (error) {
@@ -883,7 +889,53 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const found = runs.find(run => run.record.attemptId === reference.data || run.record.runId === reference.data);
     c.header('Cache-Control', 'private, no-store');
     if (!found) return c.json({ ok: false, error: 'NOT_FOUND', message: '作答不存在或无权访问。' }, 404);
-    return c.json({ ok: true, data: found.record });
+    const db = getDb();
+    const questionFacts = [];
+    for (const node of found.nodes) {
+      if (!node.question || !node.revision) continue;
+      const scope = { namespaceId: auth.namespaceId, runId: found.record.runId, nodeId: node.nodeId };
+      const evidence = await readSubmittedEvidence(handle, db, scope, node.latest);
+      questionFacts.push({ nodeId: node.nodeId, questionId: node.question.id, questionRevisionId: node.revision, ...node.learning,
+        ink: formatSubmittedInk(evidence, scope, runIdToUuid), inkState: evidence.inkState, scratchEvidence: evidence.scratchEvidence });
+    }
+    return c.json({ ok: true, data: studentAttemptContextSchema.parse({ ...found.record, time: found.time, questionFacts }) });
+  });
+
+  app.get('/api/student/attempts/:id/review-facts', async (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const db = getDb();
+    const [run] = await readStudentLearning(handle, db, auth.actor, authorizeLearningRead, new Set([c.req.param('id')]));
+    if (!run) return c.json({ ok: false, error: 'NOT_FOUND', message: '作答不存在或无权访问。' }, 404);
+    c.header('Cache-Control', 'private, no-store');
+    const questions = studentQuestionReviewFacts(db, auth.namespaceId, run);
+    return c.json({ ok: true, data: studentQuestionReviewFactsSchema.parse({ questions }) });
+  });
+
+  app.put('/api/student/attempts/:id/review-facts/:nodeId', async (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const input = studentQuestionReviewFactWriteSchema.safeParse(body.data);
+    if (!input.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '题目复盘参数无效。' }, 400);
+    const db = getDb();
+    const [run] = await readStudentLearning(handle, db, auth.actor, authorizeLearningRead, new Set([c.req.param('id')]));
+    const nodeId = c.req.param('nodeId');
+    const question = run && studentQuestionReviewFacts(db, auth.namespaceId, run).find(item => item.nodeId === nodeId);
+    if (!run || !question) return c.json({ ok: false, error: 'NOT_FOUND', message: '题目不存在或无权访问。' }, 404);
+    const scope = { namespaceId: auth.namespaceId, runId: run.record.runId, nodeId };
+    if (input.data.kind === 'flag') {
+      if (!question.canFlag) return c.json({ ok: false, error: 'DRAFT_LOCKED', message: '此轮已不可修改标记。' }, 409);
+      setQuestionFlag(db, scope, input.data.flag);
+    } else {
+      if (!question.canCorrect) return c.json({ ok: false, error: 'CORRECTION_UNAVAILABLE', message: '作答公布后可以记录订正。' }, 409);
+      if (!saveQuestionCorrection(db, scope, input.data.text, input.data.expectedRevision, clock.nowIso())) {
+        return c.json({ ok: false, error: 'REVISION_CONFLICT', message: '笔记已在另一处更新，请刷新后再保存。' }, 409);
+      }
+    }
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ ok: true, data: null });
   });
 
   app.get('/api/student/notebook/questions/:questionId', async (c) => {
@@ -895,7 +947,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   });
 
   // ---- Text memos (formal @tutor/contract DTOs; owner-isolated) ----
-  app.get('/api/student/memos', (c) => {
+  app.get('/api/student/memos', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) {
       return c.json(
@@ -912,16 +964,11 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     }
     const db = getDb();
     ensureStageCSchema(db);
+    const owned = readOwnedTextMemos(db, auth.namespaceId, auth.principalId).map(entry => entry.memo);
+    const visible = await deps.memos.projectOwnedMemos(auth.actor, owned);
+    c.header('Cache-Control', 'private, no-store');
     try {
-      return c.json({
-        ok: true,
-        data: listOwnedTextMemos(
-          db,
-          auth.namespaceId,
-          auth.principalId,
-          query.data,
-        ),
-      });
+      return c.json({ ok: true, data: paginateOwnedMemos(visible, query.data) });
     } catch (error) {
       return c.json(
         {
@@ -989,7 +1036,8 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     }
     try {
       const outcome = deps.memos.createText(auth.actor, input);
-      return c.json({ ok: true, data: outcome.memo }, outcome.created ? 201 : 200);
+      const memo = await deps.memos.projectOwnedMemo(auth.actor, outcome.memo);
+      return c.json({ ok: true, data: memo }, outcome.created ? 201 : 200);
     } catch (error) {
       if (error instanceof HostMemoError) {
         return c.json({ ok: false, error: error.code, message: error.message }, error.status);
@@ -1048,16 +1096,8 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       auth.namespaceId,
       auth.principalId,
     );
-    return c.json({
-      ok: true,
-      data: formatMemoRow(
-        hostMemoRowSchema.parse({
-          ...existing.row,
-          content: parsed.data.text,
-        }),
-        existing.metadata,
-      ),
-    });
+    const updated = formatMemoRow({ ...existing.row, content: parsed.data.text }, existing.metadata);
+    return c.json({ ok: true, data: await deps.memos.projectOwnedMemo(auth.actor, updated) });
   });
 
   app.delete('/api/student/memos/:id', (c) => {
@@ -1132,34 +1172,36 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     return c.json({ ok: true, data: { tags } });
   });
 
-  app.get('/api/student/memos/:id/source-target', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
+  for (const resource of ['source-target', 'source-question'] as const) {
+    app.get(`/api/student/memos/:id/${resource}`, async (c) => {
+      const auth = requireStudent(c);
+      if (!auth.ok) {
+        return c.json(
+          { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
+          401,
+        );
+      }
+      const db = getDb();
+      ensureStageCSchema(db);
+      const existing = findOwnedTextMemo(
+        db,
+        auth.namespaceId,
+        auth.principalId,
+        c.req.param('id'),
       );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    const existing = findOwnedTextMemo(
-      db,
-      auth.namespaceId,
-      auth.principalId,
-      c.req.param('id'),
-    );
-    if (existing === null) {
-      return c.json(
-        { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
-        404,
-      );
-    }
-    // A stored anchor is not proof that its target is still authorized and navigable.
-    return c.json({
-      ok: true,
-      data: memoSourceTargetSchema.parse({ kind: 'unavailable' }),
+      if (existing === null) {
+        return c.json(
+          { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
+          404,
+        );
+      }
+      c.header('Cache-Control', 'private, no-store');
+      const data = resource === 'source-question'
+        ? await deps.memos.readSourceQuestion(auth.actor, existing.memo)
+        : await deps.memos.resolveSourceTarget(auth.actor, existing.memo);
+      return c.json({ ok: true, data });
     });
-  });
+  }
 
   app.get('/api/student/memos/:id/share', (c) => {
     const auth = requireStudent(c);
@@ -1355,9 +1397,13 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const parsed = inkProfileWriteSchema.safeParse(body.data);
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '笔迹预设参数无效。' }, 400);
     const db = getDb();
-    const list = getKvPref<Array<Record<string, unknown>>>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
-    const profile = { id: crypto.randomUUID(), name: parsed.data.name, config: parsed.data.config, revision: 1, updatedAt: clock.nowIso() };
-    setKvPref(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', [...list, profile], clock.nowIso());
+    const profile = db.transaction(() => {
+      const list = getKvPref<unknown[]>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
+      const nowIso = clock.nowIso();
+      const created = { id: crypto.randomUUID(), ...parsed.data, revision: 1, updatedAt: nowIso };
+      setKvPref(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', [...list, created], nowIso);
+      return created;
+    }).immediate();
     return c.json({ ok: true, data: profile }, 201);
   });
 
@@ -1369,12 +1415,9 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const parsed = inkProfileUpdateSchema.safeParse(body.data);
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '笔迹预设参数无效。' }, 400);
     const db = getDb();
-    const list = getKvPref<Array<Record<string, unknown>>>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
-    const idx = list.findIndex((p: Record<string, unknown>) => p['id'] === c.req.param('id'));
-    if (idx < 0) return c.json({ ok: false, error: 'NOT_FOUND', message: '配置不存在。' }, 404);
-    const updated = { id: c.req.param('id'), name: parsed.data.name, config: parsed.data.config, revision: parsed.data.revision + 1, updatedAt: clock.nowIso() };
-    list[idx] = updated;
-    setKvPref(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', list, clock.nowIso());
+    const updated = updateInkProfile(db, auth.namespaceId, auth.principalId, 'student', c.req.param('id'), parsed.data, clock.nowIso());
+    if (updated === 'missing') return c.json({ ok: false, error: 'NOT_FOUND', message: '配置不存在。' }, 404);
+    if (updated === 'stale') return c.json({ ok: false, error: 'INK_PROFILE_STALE', message: '配置已在其他页面被修改。' }, 409);
     return c.json({ ok: true, data: updated });
   });
 
@@ -1382,8 +1425,10 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const db = getDb();
-    const list = getKvPref<Array<Record<string, unknown>>>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
-    setKvPref(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', list.filter((p: Record<string, unknown>) => p['id'] !== c.req.param('id')), clock.nowIso());
+    db.transaction(() => {
+      const list = getKvPref<Array<Record<string, unknown>>>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
+      setKvPref(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', list.filter((p) => p?.['id'] !== c.req.param('id')), clock.nowIso());
+    }).immediate();
     return c.json({ ok: true, data: null });
   });
 
@@ -1393,7 +1438,9 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const profiles = Array.isArray(body.data['profiles']) ? body.data['profiles'] : [];
-    setKvPref(getDb(), auth.namespaceId, auth.principalId, 'student_ink_profiles', profiles, clock.nowIso());
+    if (!writeInkProfileSnapshot(getDb(), auth.namespaceId, auth.principalId, 'student', profiles, clock.nowIso())) {
+      return c.json({ ok: false, error: 'INK_PROFILE_STALE', message: '请重新载入后逐项修改配置。' }, 409);
+    }
     return c.json({ ok: true, data: { profiles } });
   });
 
@@ -1583,7 +1630,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     }
   });
 
-  app.get('/api/student/ai/tasks/:id', (c) => {
+  app.get('/api/student/ai/tasks/:id', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) {
       return c.json(
@@ -1611,7 +1658,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     try {
       return c.json({
         ok: true,
-        data: formalAiTasks.getTaskDetail(auth.actor, taskId.data),
+        data: await formalAiTasks.getTaskDetail(auth.actor, taskId.data),
       });
     } catch (error) {
       if (error instanceof FormalAiTaskError) {
@@ -1831,7 +1878,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.get('/api/student/ai/prompts', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: buildAiPromptSettings(getDb(), auth.namespaceId, auth.principalId, 'student', clock.nowIso()) });
+    return c.json({ ok: true, data: buildAiPromptSettings(getDb(), auth.namespaceId, auth.principalId, 'student') });
   });
 
   app.put('/api/student/ai/prompts', async (c) => {
@@ -1839,26 +1886,16 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const db = getDb();
-    const nowIso = clock.nowIso();
-    const parsed = aiPromptSettingsPutRequestSchema.safeParse(body.data);
-    if (parsed.success) {
-      const current = getKvPref<Record<string, { body: string; updatedAt: string }>>(db, auth.namespaceId, auth.principalId, 'ai_prompts_slots', {});
-      for (const u of parsed.data.updates) {
-        if (u.body === null) delete current[u.key];
-        else current[u.key] = { body: u.body, updatedAt: nowIso };
-      }
-      setKvPref(db, auth.namespaceId, auth.principalId, 'ai_prompts_slots', current, nowIso);
-    } else {
-      setKvPref(db, auth.namespaceId, auth.principalId, 'student_ai_prompts', body.data, nowIso);
-    }
-    return c.json({ ok: true, data: buildAiPromptSettings(db, auth.namespaceId, auth.principalId, 'student', nowIso) });
+    const result = saveAiPromptSettings(getDb(), auth.namespaceId, auth.principalId, 'student', body.data, clock.nowIso());
+    if (result === 'invalid') return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '提示词参数无效。' }, 400);
+    if (result === 'stale') return c.json({ ok: false, error: 'AI_SETTINGS_STALE', message: '提示词已在其他页面被修改。' }, 409);
+    return c.json({ ok: true, data: result });
   });
 
   app.get('/api/student/ai/quick-buttons', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: buildStudentQuickButtons(getDb(), auth.namespaceId, auth.principalId, clock.nowIso()) });
+    return c.json({ ok: true, data: buildStudentQuickButtons(getDb(), auth.namespaceId, auth.principalId) });
   });
 
   app.put('/api/student/ai/quick-buttons', async (c) => {
@@ -1866,10 +1903,10 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const buttons = Array.isArray(body.data['buttons']) ? body.data['buttons'] : [];
-    const nowIso = clock.nowIso();
-    setKvPref(getDb(), auth.namespaceId, auth.principalId, 'student_ai_quick_buttons', buttons, nowIso);
-    return c.json({ ok: true, data: { buttons, updatedAt: nowIso } });
+    const result = saveStudentQuickButtons(getDb(), auth.namespaceId, auth.principalId, body.data, clock.nowIso());
+    if (result === 'invalid') return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '快捷按钮参数无效。' }, 400);
+    if (result === 'stale') return c.json({ ok: false, error: 'AI_SETTINGS_STALE', message: '快捷按钮已在其他页面被修改。' }, 409);
+    return c.json({ ok: true, data: result });
   });
 
   app.post('/api/student/learning-context/resolve', async (c) => {
@@ -1931,52 +1968,47 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       });
       return c.json({ ok: true, data: resolved });
     }
-    const row = db
-      .prepare(
-        `SELECT hla.run_id, hla.course_id, hla.unit_id, c.title AS course_title, u.title AS unit_title
-         FROM host_learning_attempts hla
-         LEFT JOIN host_courses c ON c.course_id = hla.course_id AND c.namespace_id = hla.namespace_id
-         LEFT JOIN host_library_units u ON u.id = hla.unit_id AND u.namespace_id = hla.namespace_id
-         WHERE hla.run_id = ? AND hla.namespace_id = ? AND hla.student_id = ? LIMIT 1`
-      )
-      .get(req.attemptId, auth.namespaceId, auth.principalId) as
-      | { run_id: string; course_id: string | null; unit_id: string | null; course_title: string | null; unit_title: string | null }
-      | undefined;
+    const runs = await readStudentLearning(handle, db, auth.actor, deps.authorizeLearningRead);
+    const target = selectLearningQuestion(runs, req.attemptId, req.questionId);
+    c.header('Cache-Control', 'private, no-store');
+    if (!target) return c.json({ ok: false, error: 'NOT_FOUND', message: '题目来源不存在或无权访问。' }, 404);
+    if (req.expectedQuestionRevisionId !== undefined && req.expectedQuestionRevisionId !== target.revision) {
+      return c.json({ ok: false, error: 'QUESTION_REVISION_CHANGED', message: '冻结题版本不匹配。' }, 409);
+    }
+    const { run, node, question, revision, questionNo, questionCount } = target;
     const resolved = learningContextSchema.parse({
       schemaVersion: 1,
       content: {
-        courseId: row?.course_id ?? null,
-        unitId: row?.unit_id ?? null,
+        courseId: run.source.courseId,
+        unitId: node.questionOrigin?.unitId ?? run.source.unitId,
         lectureId: null,
         sectionId: null,
-        questionId: req.questionId,
+        questionId: question.id,
         titles: {
-          course: row?.course_title ?? null,
-          unit: row?.unit_title ?? null,
+          course: run.source.courseName,
+          unit: node.questionOrigin?.unitTitle ?? run.source.unitTitle,
           lecture: null,
         },
       },
       session: {
-        attemptId: req.attemptId,
-        questionRevisionId: req.expectedQuestionRevisionId ?? `rev:${req.questionId}`,
-        questionNo: 1,
-        questionCount: 1,
+        attemptId: run.record.attemptId,
+        questionRevisionId: revision,
+        questionNo,
+        questionCount,
         settlementSeq: null,
       },
-      view: {
-        surface: req.surface,
-        layout: null,
-        viewId: `${req.surface}:${req.attemptId}`,
-      },
+      view: { surface: req.surface, layout: null, viewId: `${req.surface}:${run.record.attemptId}` },
       deviceId: null,
     });
     return c.json({ ok: true, data: resolved });
   });
 
-  app.post('/api/student/events/deliver', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: { accepted: 0 } });
+  mountLectureEventRoutes({
+    app, getDb, clock, readJsonBounded, courseLearning,
+    studentActor: (c) => {
+      const auth = requireStudent(c);
+      return auth.ok ? auth.actor : null;
+    },
   });
 
   return courseLearning;

@@ -6,6 +6,7 @@ import type {
 
 export {
   courseCreateRequestSchema,
+  courseOrderSchema,
   courseDataSchema,
   courseUpdateRequestSchema,
 } from "./course-metadata.ts";
@@ -560,16 +561,24 @@ export const contentTreeOkSchema = apiOkExtend(contentTreeSchema);
 
 // ---------- T1.12：单条编辑 / 删除 / 排序 / 课程 CRUD ----------
 
+export const libraryQuestionRefSchema = z.object({
+  /** 题目 ID（来自 DSL，仅在单元内唯一）。 */
+  id: z.string().min(1),
+  /** 所属资源库单元 ID。 */
+  unitId: z.string().min(1),
+});
+
+/** GET/PUT/DELETE /api/teacher/questions/:id 的单元作用域。旧请求可省略。 */
+export const questionAuthoringQuerySchema = libraryQuestionRefSchema
+  .pick({ unitId: true })
+  .partial();
+
 /**
- * GET /api/teacher/questions/:id 响应 data：编辑抽屉按 id 取题目完整内容。
+ * GET /api/teacher/questions/:id 响应 data：编辑抽屉按所属资源单元和题号取题目完整内容。
  * sourceMd 为该题原始 Markdown 片段（::::question 容器），编辑提交即此格式；
  * order/unitId 供前端本地 lint 复现缺省 id（questionStartNumber = order + 1）。
  */
-export const questionDetailSchema = z.object({
-  /** 题目 id（来自 DSL，编辑保持不变） */
-  id: z.string().min(1),
-  /** 所属单元 id（编辑不改变归属） */
-  unitId: z.string().min(1),
+export const questionDetailSchema = libraryQuestionRefSchema.extend({
   /** 单元内题序（0 起；单题重新解析的 questionStartNumber = order + 1） */
   order: z.number().int().min(0),
   type: questionTypeSchema,
@@ -656,7 +665,8 @@ export const reorderKindSchema = z.enum([
   "course",
 ]);
 
-export const reorderRequestSchema = z.object({
+/** 题目排序可指定资源库单元；ids 始终为该单元完整顺序。 */
+export const reorderRequestSchema = questionAuthoringQuerySchema.extend({
   kind: reorderKindSchema,
   /** 完整新顺序（order 按数组下标 0 起重写）；题目传其所属单元内的题目 id */
   ids: z
@@ -947,6 +957,7 @@ export type ImportBatchData = z.infer<typeof importBatchDataSchema>;
 export type ContentTreeQuestion = z.infer<typeof contentTreeQuestionSchema>;
 export type ContentTreeCourse = z.infer<typeof contentTreeCourseSchema>;
 export type ContentTree = z.infer<typeof contentTreeSchema>;
+export type LibraryQuestionRef = z.infer<typeof libraryQuestionRefSchema>;
 export type QuestionDetail = z.infer<typeof questionDetailSchema>;
 export type QuestionUpdateRequest = z.infer<typeof questionUpdateRequestSchema>;
 export type QuestionUpdateData = z.infer<typeof questionUpdateDataSchema>;
