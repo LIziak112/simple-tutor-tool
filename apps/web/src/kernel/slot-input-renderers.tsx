@@ -27,6 +27,7 @@ import {
 import { expandSelectionIds } from '@tutor/md-dsl';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { optionInkAnchor } from './KernelAnnotationPanel.js';
+import { OrderingSlotInput } from './OrderingSlotInput.js';
 
 const LONG_TEXT_TYPES = new Set([
   'response',
@@ -102,6 +103,13 @@ function summarizePlainPreview(md: string, maxChars = 68): string {
 
 export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
   const registry = new SlotInputRegistry<ReactNode>();
+
+  registry.register({
+    id: 'ownclass.input.ordering',
+    priority: 110,
+    matches: (ctx) => ctx.meta.questionType === 'ordering',
+    render: (ctx) => <OrderingSlotInput {...ctx} />,
+  });
 
   registry.register({
     id: 'ownclass.input.matching',

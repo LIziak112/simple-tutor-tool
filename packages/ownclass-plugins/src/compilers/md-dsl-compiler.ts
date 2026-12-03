@@ -159,7 +159,7 @@ function buildPublicQuestionPayload(
       text,
       ...(fixedPosition !== undefined ? { fixedPosition } : {}),
     }));
-    rawPublic['sortableCount'] = q.orderingItems.filter((it) => !it.distractor && it.fixedPosition === undefined).length;
+    rawPublic['sortableCount'] = q.orderingItems.filter((it) => !it.distractor && it.fixedPosition == null).length;
   }
   if (q.wordMin !== undefined) rawPublic['wordMin'] = q.wordMin;
   if (q.wordMax !== undefined) rawPublic['wordMax'] = q.wordMax;

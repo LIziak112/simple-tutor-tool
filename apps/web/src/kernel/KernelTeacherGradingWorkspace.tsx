@@ -36,6 +36,7 @@ import { KernelSealedScratchpad } from './KernelScratchpadPanel.js';
 import { KernelInkViewer } from './KernelInkViewer.js';
 import { createReactBlockRegistry } from './react-registries.js';
 import { readMatchingInput } from './slot-input-renderers.js';
+import { readOrderingInput } from './OrderingSlotInput.js';
 
 export interface KernelTeacherGradingWorkspaceProps {
   readonly runId: RunId;
@@ -90,9 +91,9 @@ function formatSubmittedScalarValue(
   questionType: string,
   labels?: NonNullable<Parameters<typeof formatQuestionAnswers>[1]>['labels'],
 ): string {
-  if (questionType === 'matching') {
-    const answer = studentAnswerFromScalar('matching', raw);
-    if (answer?.kind === 'matching') {
+  if (questionType === 'matching' || questionType === 'ordering') {
+    const answer = studentAnswerFromScalar(questionType, raw);
+    if (answer?.kind === 'matching' || answer?.kind === 'ordering') {
       return formatQuestionAnswers(answer, labels ? { labels } : undefined) || '（未填写）';
     }
   }
@@ -522,12 +523,15 @@ export function KernelTeacherGradingWorkspace({
               : undefined;
             const meta = parseQuestionSlotMeta(primaryItem);
             const matching = readMatchingInput(primaryItem, nodeSpec.materialRefs, publicItems);
-            const matchingLabels = matching ? {
+            const ordering = readOrderingInput(primaryItem);
+            const answerLabels = matching ? {
               slot: (id: string) => {
                 const slot = matching.slots.find((slot) => slot.id === id);
                 return slot ? `第 ${slot.ordinal} 空` : id;
               },
               option: (id: string) => matching.pool.options.find((option) => option.id === id)?.text ?? id,
+            } : ordering ? {
+              item: (id: string) => ordering.orderingItems?.find((candidate) => candidate.id === id)?.text ?? id,
             } : undefined;
             const currentOutcome = nodeView.feedback?.verdictFields?.outcome;
             const questionMetaRow = attemptMeta?.questions.find(
@@ -539,7 +543,7 @@ export function KernelTeacherGradingWorkspace({
               questionMetaRow?.answers !== null && questionMetaRow?.answers !== undefined
                 ? formatQuestionAnswers(questionMetaRow.answers, {
                     mathify: mathifyAiReferenceAnswer,
-                    ...(matchingLabels ? { labels: matchingLabels } : {}),
+                    ...(answerLabels ? { labels: answerLabels } : {}),
                   })
                 : null;
 
@@ -701,7 +705,7 @@ export function KernelTeacherGradingWorkspace({
                                 return (
                                   <div className="rounded-lg border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground">
                                     <RichMarkdown
-                                      source={formatSubmittedScalarValue(payload.value, meta.questionType, matchingLabels)}
+                                      source={formatSubmittedScalarValue(payload.value, meta.questionType, answerLabels)}
                                       className="min-w-0 [&_p]:my-0"
                                     />
                                   </div>
