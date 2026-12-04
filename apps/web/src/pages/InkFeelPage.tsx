@@ -1,11 +1,6 @@
-import {
-  DEFAULT_INK_PROFILE_CONFIG,
-  type InkProfile,
-  type InkProfileConfig,
-} from "@tutor/contract";
+import type { InkProfileConfig } from "@tutor/contract";
 import { PenLine } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useLocation } from "react-router";
+import { Link } from "react-router";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { SectionCard } from "@/components/patterns/SectionCard";
@@ -18,272 +13,22 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { createAtramentSurface } from "@/features/ink/engine/atrament-adapter";
-import { InkStore } from "@/features/ink/engine/history";
-import type { ToolAwareSurface } from "@/features/ink/engine/surface";
+import { InkFeelTrialPaper } from "./InkFeelTrialPaper";
 import {
-  bindInkProfileAccount,
-  clearInkProfileSelection,
-  getInkProfileSelection,
-  type InkProfileAccount,
-  reconcileInkProfiles,
-  selectInkProfile,
-  useInkProfileSelection,
-} from "@/features/ink/ink-profile-store";
-import { createFeelSurface } from "@/features/ink/lab/feel-surface";
-import { PaperPresentation } from "@/features/ink/PaperPresentation";
-import {
-  usePortalClients,
-  usePortalRoutes,
-} from "@/features/runtime/portal-runtime";
-import { ApiError } from "@/lib/api-response";
-import { resolveInkProfileAccount } from "@/portals/ink-profile-account";
-
-const PRESETS = [
-  { name: "标准硬笔", config: DEFAULT_INK_PROFILE_CONFIG },
-  {
-    name: "跟手硬笔",
-    config: {
-      ...DEFAULT_INK_PROFILE_CONFIG,
-      renderer: "freehand" as const,
-      smoothing: 0.3,
-    },
-  },
-  {
-    name: "自然压感",
-    config: {
-      ...DEFAULT_INK_PROFILE_CONFIG,
-      renderer: "freehand" as const,
-      thinning: 0.6,
-      smoothing: 0.55,
-      streamline: 0.38,
-    },
-  },
-  {
-    name: "等宽书写",
-    config: {
-      ...DEFAULT_INK_PROFILE_CONFIG,
-      renderer: "freehand" as const,
-      thinning: 0,
-      smoothing: 0.3,
-    },
-  },
-];
+  INK_FEEL_PRESETS,
+  useInkProfileWorkbench,
+} from "./use-ink-profile-workbench";
 
 /**
- * 笔感试写与配置实验室（严守 PaperPresentation 祖先链零 transform / filter / backdrop-filter / contain 铁律）。
+ * 笔感试写与配置实验室（严守 `PaperPresentation` 祖先链零 `transform` / `filter` / `backdrop-filter` / `contain` 铁律）。
  */
 export default function InkFeelPage({
   embedded = false,
 }: {
   embedded?: boolean;
 }) {
-  const {
-    fetchTeacherMe,
-    fetchStudentMe,
-    fetchInkProfiles,
-    saveInkProfileApi,
-    deleteInkProfileApi,
-  } = usePortalClients();
-
-  const { pathname } = useLocation();
-  const routes = usePortalRoutes();
-  const device = useInkProfileSelection();
-  const [account, setAccount] = useState<InkProfileAccount | null>(null);
-  const accountRef = useRef<InkProfileAccount | null>(null);
-  const [profiles, setProfiles] = useState<InkProfile[]>([]);
-  const [selected, setSelected] = useState<InkProfile | null>(null);
-  const [config, setConfig] = useState<InkProfileConfig>(
-    DEFAULT_INK_PROFILE_CONFIG,
-  );
-  const [name, setName] = useState("");
-  const [dirty, setDirty] = useState(false);
-  const dirtyRef = useRef(false);
-  dirtyRef.current = dirty;
-  const [busy, setBusy] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [status, setStatus] = useState("");
-
-  const same = (a: InkProfileAccount) =>
-    accountRef.current?.id === a.id && accountRef.current.role === a.role;
-
-  useEffect(() => {
-    let active = true;
-    async function load() {
-      try {
-        const a = await resolveInkProfileAccount(routes, pathname, {
-          fetchTeacherMe,
-          fetchStudentMe,
-        });
-        if (!active) return;
-        accountRef.current = a;
-        setAccount(a);
-        bindInkProfileAccount(a);
-        const list = await fetchInkProfiles(a);
-        if (!active) return;
-        setProfiles(list);
-        reconcileInkProfiles(list);
-        if (!dirtyRef.current) {
-          const choice = list.find(
-            (p) => p.id === getInkProfileSelection().profileId,
-          );
-          setSelected(choice ?? null);
-          setName(choice?.name ?? "");
-          setConfig(choice?.config ?? getInkProfileSelection().config);
-        }
-      } catch (e) {
-        if (active && !(e instanceof ApiError && e.code === "UNAUTHORIZED"))
-          setError(e instanceof Error ? e.message : "读取失败，请重试");
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
-    void load();
-    return () => {
-      active = false;
-      accountRef.current = null;
-    };
-  }, [pathname, fetchTeacherMe, fetchStudentMe, fetchInkProfiles, routes]);
-
-  useEffect(() => {
-    const before = (e: BeforeUnloadEvent) => {
-      if (dirtyRef.current) {
-        e.preventDefault();
-        e.returnValue = "";
-      }
-    };
-    const navigation = (e: MouseEvent) => {
-      if (
-        e.target instanceof Element &&
-        e.target.closest("a[href]") &&
-        dirtyRef.current &&
-        !window.confirm("调整尚未保存，放弃调整并离开？")
-      ) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-    };
-    window.addEventListener("beforeunload", before);
-    document.addEventListener("click", navigation, true);
-    return () => {
-      window.removeEventListener("beforeunload", before);
-      document.removeEventListener("click", navigation, true);
-    };
-  }, []);
-
-  function edit(next: InkProfileConfig) {
-    setConfig(next);
-    setDirty(true);
-    setStatus("");
-  }
-
-  function choose(id: string) {
-    if (dirty && !window.confirm("调整尚未保存，放弃调整并切换？")) return;
-    const p = profiles.find((item) => item.id === id);
-    setSelected(p ?? null);
-    setName(p?.name ?? "");
-    setConfig(p?.config ?? DEFAULT_INK_PROFILE_CONFIG);
-    setDirty(false);
-    setError("");
-    setStatus("");
-  }
-
-  async function refresh(reload = false) {
-    if (!account) return;
-    if (
-      reload &&
-      dirtyRef.current &&
-      !window.confirm("放弃未保存的调整并重新载入？")
-    ) return;
-    if (reload) setBusy(true);
-    try {
-      const list = await fetchInkProfiles(account);
-      if (same(account)) {
-        setProfiles(list);
-        reconcileInkProfiles(list);
-        setError("");
-        if ((reload || !dirtyRef.current) && selected) {
-          const current = list.find((p) => p.id === selected.id);
-          setSelected(current ?? null);
-          setName(current?.name ?? "");
-          setConfig(current?.config ?? DEFAULT_INK_PROFILE_CONFIG);
-          setDirty(false);
-          setStatus("");
-        }
-      }
-    } catch (e) {
-      if (same(account)) setError(e instanceof Error ? e.message : "读取失败");
-    } finally {
-      if (reload) setBusy(false);
-    }
-  }
-
-  function apply(p: InkProfile | null = selected, saved = false) {
-    try {
-      if (p) selectInkProfile(p);
-      else clearInkProfileSelection();
-      setStatus(
-        saved ? "配置已保存到账号，并在本设备使用" : "本设备已选用配置",
-      );
-    } catch {
-      setError(
-        `${saved ? "配置已保存到账号，但" : ""}浏览器未能记住设备选择，请检查存储权限。`,
-      );
-    }
-  }
-
-  async function save(asNew: boolean) {
-    if (!account) return;
-    setBusy(true);
-    setError("");
-    try {
-      const p = await saveInkProfileApi(
-        account,
-        { name, config },
-        asNew ? undefined : selected?.id,
-        selected?.revision,
-      );
-      if (!same(account)) return;
-      setProfiles((list) => [...list.filter((item) => item.id !== p.id), p]);
-      setSelected(p);
-      setName(p.name);
-      setDirty(false);
-      setStatus("配置已保存到账号");
-      apply(p, true);
-    } catch (e) {
-      if (same(account))
-        setError(e instanceof Error ? e.message : "保存失败，请重试");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function remove() {
-    if (
-      !account ||
-      !selected ||
-      !window.confirm("删除这份配置？笔迹不会删除。")
-    )
-      return;
-    setBusy(true);
-    try {
-      await deleteInkProfileApi(account, selected.id);
-      if (!same(account)) return;
-      const next = profiles.filter((p) => p.id !== selected.id);
-      setProfiles(next);
-      reconcileInkProfiles(next);
-      setSelected(null);
-      setName("");
-      setConfig(DEFAULT_INK_PROFILE_CONFIG);
-      setDirty(false);
-      setStatus("配置已删除");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "删除失败");
-    } finally {
-      setBusy(false);
-    }
-  }
+  const wb = useInkProfileWorkbench();
+  const { config } = wb;
 
   return (
     <PageShellContainer
@@ -295,13 +40,13 @@ export default function InkFeelPage({
         {embedded && (
           <Link
             to={
-              account?.role === "teacher"
-                ? routes.management("settings")
-                : routes.learning("settings")
+              wb.account?.role === "teacher"
+                ? wb.routes.management("settings")
+                : wb.routes.learning("settings")
             }
             className="inline-flex min-h-9 items-center rounded-md text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
           >
-            ← 返回{account?.role === "teacher" ? "管理" : "学生"}设置
+            ← 返回{wb.account?.role === "teacher" ? "管理" : "学生"}设置
           </Link>
         )}
         <PageHeader
@@ -313,11 +58,11 @@ export default function InkFeelPage({
       </div>
 
       <SectionCard aria-label="我的配置" className="space-y-3">
-        {loading ? (
+        {wb.loading ? (
           <p role="status" className="text-sm text-muted-foreground">
             正在读取配置…
           </p>
-        ) : account ? (
+        ) : wb.account ? (
           <>
             <div className="flex flex-wrap items-center gap-2.5">
               <div className="flex min-w-52 flex-1 items-center gap-2.5 text-sm">
@@ -328,9 +73,9 @@ export default function InkFeelPage({
                   我的配置
                 </label>
                 <Select
-                  disabled={busy}
-                  value={selected?.id ?? ""}
-                  onValueChange={(val) => choose(val)}
+                  disabled={wb.busy}
+                  value={wb.selected?.id ?? ""}
+                  onValueChange={(val) => wb.choose(val)}
                 >
                   <SelectTrigger
                     id="ink-feel-profile-select"
@@ -341,7 +86,7 @@ export default function InkFeelPage({
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="">默认手感／新配置</SelectItem>
-                    {profiles.map((p) => (
+                    {wb.profiles.map((p) => (
                       <SelectItem key={p.id} value={p.id}>
                         {p.name}
                       </SelectItem>
@@ -352,24 +97,27 @@ export default function InkFeelPage({
               <Button
                 variant="outline"
                 className="min-h-10"
-                disabled={busy}
-                onClick={() => void refresh()}
+                disabled={wb.busy}
+                onClick={() => void wb.refresh()}
               >
                 刷新列表
               </Button>
-              {selected && (
+              {wb.selected && (
                 <Button
                   variant="outline"
                   className="min-h-10"
-                  disabled={busy}
-                  onClick={() => void refresh(true)}
+                  disabled={wb.busy}
+                  onClick={() => void wb.refresh(true)}
                 >
                   重新载入配置
                 </Button>
               )}
             </div>
             <p className="text-xs text-muted-foreground">
-              本设备正在使用：<span className="font-medium text-foreground">{device.name}</span>
+              本设备正在使用：
+              <span className="font-medium text-foreground">
+                {wb.device.name}
+              </span>
               。配置随账号同步，每台设备可独立选用不同手感档位。
             </p>
           </>
@@ -394,20 +142,20 @@ export default function InkFeelPage({
         )}
       </SectionCard>
 
-      <TrialPaper config={config} />
+      <InkFeelTrialPaper config={config} />
 
       <SectionCard aria-label="调整手感" className="space-y-4">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs font-medium text-muted-foreground">
             推荐预设：
           </span>
-          {PRESETS.map((p) => (
+          {INK_FEEL_PRESETS.map((p) => (
             <Button
               key={p.name}
               size="sm"
               className="min-h-9"
               variant="outline"
-              onClick={() => edit({ ...p.config })}
+              onClick={() => wb.edit({ ...p.config })}
             >
               {p.name}
             </Button>
@@ -418,7 +166,9 @@ export default function InkFeelPage({
           <label className="space-y-1 text-xs font-medium text-muted-foreground">
             <span className="flex items-center justify-between text-foreground">
               <span>线条平滑</span>
-              <span className="tabular-nums">{config.smoothing.toFixed(2)}</span>
+              <span className="tabular-nums">
+                {config.smoothing.toFixed(2)}
+              </span>
             </span>
             <input
               aria-label="线条平滑"
@@ -429,7 +179,7 @@ export default function InkFeelPage({
               step="0.05"
               value={config.smoothing}
               onChange={(e) =>
-                edit({ ...config, smoothing: Number(e.target.value) })
+                wb.edit({ ...config, smoothing: Number(e.target.value) })
               }
             />
             <span className="block text-xs font-normal text-muted-foreground">
@@ -447,7 +197,7 @@ export default function InkFeelPage({
             <Select
               value={config.inputMode}
               onValueChange={(val) =>
-                edit({
+                wb.edit({
                   ...config,
                   inputMode: val as InkProfileConfig["inputMode"],
                 })
@@ -477,7 +227,7 @@ export default function InkFeelPage({
             <Select
               value={config.color}
               onValueChange={(val) =>
-                edit({
+                wb.edit({
                   ...config,
                   color: val as InkProfileConfig["color"],
                 })
@@ -508,7 +258,7 @@ export default function InkFeelPage({
             <Select
               value={config.size}
               onValueChange={(val) =>
-                edit({
+                wb.edit({
                   ...config,
                   size: val as InkProfileConfig["size"],
                 })
@@ -543,10 +293,15 @@ export default function InkFeelPage({
                   { key: "sizeScale", label: "笔宽倍率", min: 0.5, max: 2 },
                 ] as const
               ).map((item) => (
-                <label className="text-xs font-medium text-foreground" key={item.key}>
+                <label
+                  className="text-xs font-medium text-foreground"
+                  key={item.key}
+                >
                   <span className="flex justify-between">
                     <span>{item.label}</span>
-                    <span className="tabular-nums">{config[item.key].toFixed(2)}</span>
+                    <span className="tabular-nums">
+                      {config[item.key].toFixed(2)}
+                    </span>
                   </span>
                   <input
                     aria-label={item.label}
@@ -557,7 +312,10 @@ export default function InkFeelPage({
                     step="0.05"
                     value={config[item.key]}
                     onChange={(e) =>
-                      edit({ ...config, [item.key]: Number(e.target.value) })
+                      wb.edit({
+                        ...config,
+                        [item.key]: Number(e.target.value),
+                      })
                     }
                   />
                 </label>
@@ -568,7 +326,7 @@ export default function InkFeelPage({
                   className="accent-primary"
                   checked={config.prediction}
                   onChange={(e) =>
-                    edit({ ...config, prediction: e.target.checked })
+                    wb.edit({ ...config, prediction: e.target.checked })
                   }
                 />
                 增强跟手感
@@ -579,7 +337,7 @@ export default function InkFeelPage({
                   className="accent-primary"
                   checked={config.simulatePressure}
                   onChange={(e) =>
-                    edit({ ...config, simulatePressure: e.target.checked })
+                    wb.edit({ ...config, simulatePressure: e.target.checked })
                   }
                 />
                 鼠标模拟压感
@@ -594,28 +352,25 @@ export default function InkFeelPage({
             className="min-h-10 min-w-48 flex-1"
             maxLength={40}
             placeholder="例如：平板硬笔、手机手指"
-            value={name}
-            onChange={(e) => {
-              setName(e.target.value);
-              setDirty(true);
-            }}
+            value={wb.name}
+            onChange={(e) => wb.rename(e.target.value)}
           />
         </label>
 
         <div className="flex flex-wrap gap-2">
           <Button
             className="min-h-10"
-            disabled={!account || busy || !name.trim()}
-            onClick={() => void save(!selected)}
+            disabled={!wb.account || wb.busy || !wb.name.trim()}
+            onClick={() => void wb.save(!wb.selected)}
           >
-            {selected ? "保存修改" : "保存为新配置"}
+            {wb.selected ? "保存修改" : "保存为新配置"}
           </Button>
-          {selected && (
+          {wb.selected && (
             <Button
               className="min-h-10"
               variant="outline"
-              disabled={!account || busy || !name.trim()}
-              onClick={() => void save(true)}
+              disabled={!wb.account || wb.busy || !wb.name.trim()}
+              onClick={() => void wb.save(true)}
             >
               另存为新配置
             </Button>
@@ -623,177 +378,42 @@ export default function InkFeelPage({
           <Button
             className="min-h-10"
             variant="outline"
-            disabled={!account || busy || dirty}
-            onClick={() => apply()}
+            disabled={!wb.account || wb.busy || wb.dirty}
+            onClick={() => wb.apply()}
           >
             在本设备使用
           </Button>
-          {selected && (
+          {wb.selected && (
             <Button
               className="min-h-10"
               variant="ghost"
-              disabled={busy}
-              onClick={() => void remove()}
+              disabled={wb.busy}
+              onClick={() => void wb.remove()}
             >
               删除配置
             </Button>
           )}
         </div>
 
-        {dirty && (
+        {wb.dirty && (
           <p className="text-xs text-muted-foreground">
             调整尚未保存，实际作答继续使用已选配置。
           </p>
         )}
-        {status && (
-          <p role="status" className="text-xs font-medium text-[var(--status-success-fg)]">
-            {status}
+        {wb.status && (
+          <p
+            role="status"
+            className="text-xs font-medium text-[var(--status-success-fg)]"
+          >
+            {wb.status}
           </p>
         )}
-        {error && (
+        {wb.error && (
           <p role="alert" className="text-xs text-destructive">
-            {error}
+            {wb.error}
           </p>
         )}
       </SectionCard>
     </PageShellContainer>
-  );
-}
-
-function TrialPaper({ config }: { config: InkProfileConfig }) {
-  const host = useRef<HTMLDivElement>(null);
-  const store = useRef(new InkStore());
-  const surface = useRef<ToolAwareSurface | null>(null);
-  const [fullscreen, setFullscreen] = useState(false);
-  const [history, setHistory] = useState({ undo: false, redo: false });
-  const [tool, setTool] = useState<"pen" | "eraser">("pen");
-
-  const update = useCallback(
-    () =>
-      setHistory({
-        undo: surface.current?.canUndo() ?? false,
-        redo: surface.current?.canRedo() ?? false,
-      }),
-    [],
-  );
-
-  useEffect(() => {
-    if (!host.current) return;
-    const active =
-      config.renderer === "freehand"
-        ? createFeelSurface(config, { store: store.current })
-        : createAtramentSurface({
-            store: store.current,
-            smoothing: config.smoothing,
-            inputMode: config.inputMode,
-          });
-    surface.current = active;
-    active.mount(host.current);
-    active.setInputMode?.(config.inputMode);
-    active.setTool({ type: "pen", color: config.color, size: config.size });
-    setTool("pen");
-    update();
-    const off = active.onChange(update);
-    return () => {
-      active.finish?.();
-      off();
-      active.destroy();
-      surface.current = null;
-    };
-  }, [config, update]);
-
-  return (
-    <section
-      aria-label="试写"
-      className="rounded-xl border border-[var(--border-hairline)] bg-card p-4 shadow-[var(--card-shadow)]"
-    >
-      <PaperPresentation
-        fullscreen={fullscreen}
-        label="全屏试写"
-        heading="试写手感"
-        onClose={() => {
-          surface.current?.finish?.();
-          setFullscreen(false);
-        }}
-      >
-        <div className="space-y-3">
-          <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              className="min-h-9 min-w-12"
-              variant={tool === "pen" ? "default" : "outline"}
-              onClick={() => {
-                surface.current?.setTool({
-                  type: "pen",
-                  color: config.color,
-                  size: config.size,
-                });
-                setTool("pen");
-              }}
-            >
-              笔
-            </Button>
-            <Button
-              size="sm"
-              className="min-h-9"
-              variant={tool === "eraser" ? "default" : "outline"}
-              onClick={() => {
-                surface.current?.setTool({ type: "eraser" });
-                setTool("eraser");
-              }}
-            >
-              整笔橡皮
-            </Button>
-            <Button
-              size="sm"
-              className="min-h-9"
-              variant="outline"
-              disabled={!history.undo}
-              onClick={() => surface.current?.undo()}
-            >
-              撤销
-            </Button>
-            <Button
-              size="sm"
-              className="min-h-9"
-              variant="outline"
-              disabled={!history.redo}
-              onClick={() => surface.current?.redo()}
-            >
-              重做
-            </Button>
-            <Button
-              size="sm"
-              className="min-h-9"
-              variant="outline"
-              onClick={() => surface.current?.clear()}
-            >
-              清空试写
-            </Button>
-            {!fullscreen && (
-              <Button
-                size="sm"
-                className="min-h-9 sm:ml-auto"
-                variant="outline"
-                onClick={() => {
-                  surface.current?.finish?.();
-                  setFullscreen(true);
-                }}
-              >
-                全屏试写
-              </Button>
-            )}
-          </div>
-          <div
-            data-testid="feel-paper"
-            ref={host}
-            className="relative h-[380px] w-full overflow-hidden rounded-xl border border-[var(--border-control)] bg-[var(--paper-surface,#F1EFE9)]"
-          />
-          <p className="text-xs leading-5 text-muted-foreground">
-            写几个字、数学符号和连笔，比较轻重与转折。试写笔迹不会作为作答提交；深夜模式下纸面仍自动保持护眼浅底。
-          </p>
-        </div>
-      </PaperPresentation>
-    </section>
   );
 }

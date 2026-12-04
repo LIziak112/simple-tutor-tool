@@ -6,7 +6,7 @@ import {
   MEDIA_UPLOAD_CONCURRENCY,
   pairImageRefs,
 } from "./companion-media";
-import type { PickedFile } from "./ImportPage";
+import type { PickedFile } from "./import-file-intake";
 
 /**
  * 导入随行图片的编排 hook（配对/上传/改写映射，全部前端完成、服务端零改动）：

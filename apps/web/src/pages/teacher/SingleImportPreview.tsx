@@ -59,7 +59,7 @@ import {
 } from "@/features/runtime/portal-runtime";
 import { ApiError } from "@/lib/api-response";
 import { formatRelativeTime } from "@/lib/time";
-import type { ImportMediaSummary, ImportOptions } from "./ImportPage";
+import type { ImportMediaSummary, ImportOptions } from "./import-file-intake";
 
 const REPREVIEW_DEBOUNCE_MS = 400;
 

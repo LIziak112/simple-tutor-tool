@@ -43,7 +43,7 @@ import type {
   ImportMediaSummary,
   ImportOptions,
   PickedFile,
-} from "./ImportPage";
+} from "./import-file-intake";
 import { ImportMediaSummaryCard, StatsBar } from "./SingleImportPreview";
 
 interface FileCommitState {

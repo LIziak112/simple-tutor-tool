@@ -28,7 +28,8 @@ import {
   within,
 } from "@/test/render-with-portal";
 import { chooseSelectOption, openSelect } from "@/test/select-test-utils";
-import ImportPage, { renamedPath } from "./ImportPage";
+import { renamedPath } from "./import-file-intake";
+import ImportPage from "./ImportPage";
 
 /**
  * 导入页组件测试（T1.11 建立；T2A.3 重构；内容模型方案 §5 统一待导入清单；
