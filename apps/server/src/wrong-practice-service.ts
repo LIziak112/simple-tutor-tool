@@ -6,7 +6,7 @@ import { KERNEL_ID_PATTERN, computeJcsDigest, type ActorContext, type Clock, typ
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { attemptStartDataSchema, kernelAssignmentAttemptSchema, replayableWrongPracticeRequestSchema, wrongPracticeScopeSchema, wrongScopeLabelOf } from '@tutor/contract';
 import { AssignmentError, assignmentPreset } from './assignment-service.js';
-import { runIdToUuid } from './contract-dto-builders.js';
+import { runIdToUuid } from './portal-primitives.js';
 import { readReleasedPracticeGrades } from './learning-review-projection.js';
 import { readStudentLearning, studentWrongQuestions, type AuthorizeLearningRead } from './student-learning-reads.js';
 

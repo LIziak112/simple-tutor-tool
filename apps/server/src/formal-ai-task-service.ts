@@ -86,25 +86,25 @@ export const formalAiTaskRecordSchema = z
   })
   .strict();
 
-export type FormalAiTaskRecord = z.infer<typeof formalAiTaskRecordSchema>;
-export type FormalAiMcpListData = z.infer<
+type FormalAiTaskRecord = z.infer<typeof formalAiTaskRecordSchema>;
+type FormalAiMcpListData = z.infer<
   typeof aiMcpListMyTasksDataSchema
 >;
-export type FormalAiMcpClaimView = z.infer<typeof aiMcpClaimViewSchema>;
-export type FormalAiMcpSubmitReplyInput = z.infer<
+type FormalAiMcpClaimView = z.infer<typeof aiMcpClaimViewSchema>;
+type FormalAiMcpSubmitReplyInput = z.infer<
   typeof aiMcpSubmitReplyRequestSchema
 >;
-export interface FormalAiMcpReplyResult {
+type FormalAiMcpReplyResult = {
   readonly task: AiTaskPublic;
   readonly message: AiMessage;
   readonly truncated: boolean;
 }
-export type FormalAiQueueAction = 'archive' | 'cancel' | 'resume' | 'retry';
-export type FormalAiTaskUpdatePendingInput = z.infer<
+type FormalAiQueueAction = 'archive' | 'cancel' | 'resume' | 'retry';
+type FormalAiTaskUpdatePendingInput = z.infer<
   typeof aiTaskUpdatePendingRequestSchema
 >;
 
-export type FormalAiTaskErrorCode =
+type FormalAiTaskErrorCode =
   | 'AI_CONNECTION_REQUIRED'
   | 'AI_POLICY_DISABLED'
   | 'AI_TASK_CONFLICT'
@@ -131,7 +131,7 @@ function requireUsableMode(resolution: AiPolicyResolution, dispatchedMode?: AiTe
   return resolution.mode;
 }
 
-export interface FormalAiTaskServiceDeps {
+type FormalAiTaskServiceDeps = {
   readonly getDb: () => Database.Database;
   readonly handle: RestartableOwnClassKernel;
   readonly clock: Clock;

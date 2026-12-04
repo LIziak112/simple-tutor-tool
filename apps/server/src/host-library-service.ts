@@ -16,7 +16,7 @@ export class LibraryError extends Error {
   }
 }
 
-export const libraryTables = { unit: 'host_library_units', lecture: 'host_library_lectures' } as const;
+const libraryTables = { unit: 'host_library_units', lecture: 'host_library_lectures' } as const;
 const common = z.object({
   id: z.string(), title: z.string(), folder_id: z.string().nullable(), markdown: z.string(),
   deleted_at: z.string().nullable(), updated_at: z.string(),
@@ -24,7 +24,7 @@ const common = z.object({
 export const unitSource = common.extend({
   topic: z.string(), spec_id: z.string(), spec_version: z.string(), question_count: z.number().int().nonnegative(),
 });
-export const lectureSource = common.extend({ kind: z.enum(['lecture', 'lesson']) });
+const lectureSource = common.extend({ kind: z.enum(['lecture', 'lesson']) });
 const folderRow = z.object({
   id: z.string(), name: z.string(), sort_order: z.number(), created_at: z.string(),
   units: z.number(), lectures: z.number(),
@@ -32,7 +32,6 @@ const folderRow = z.object({
 const numberRow = z.object({ count: z.number() });
 const revisionRow = z.object({ question_id: z.string(), revision: z.number().int().positive() });
 
-export { ensureLibrarySchema } from './host-stagec-kv.js';
 
 export function unitQuestions(row: z.infer<typeof unitSource>) {
   return parseDocument(row.markdown, { fallbackUnitId: row.id }).units.flatMap(unit => unit.questions);

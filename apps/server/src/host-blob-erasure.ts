@@ -44,7 +44,7 @@ type OwnershipIndex = {
   readonly removedArtifacts: Set<string>;
 };
 
-export type HostBlobErasureReport = {
+type HostBlobErasureReport = {
   readonly targetedRunCount: number;
   readonly removedArtifactCount: number;
   readonly removedFileCount: number;

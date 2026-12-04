@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { runIdToUuid } from '../../apps/server/dist/contract-dto-builders.js';
+import { runIdToUuid } from '../../apps/server/dist/portal-primitives.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

@@ -22,7 +22,7 @@ const CRC_TABLE = (() => {
   return t;
 })();
 
-export function crc32Buf(buf) {
+function crc32Buf(buf) {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
     c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
@@ -40,7 +40,7 @@ const PROTECTED_TOP_DIRS = new Set([
   'data-v3',
 ]);
 
-export function sanitizeRelPath(rawPath) {
+function sanitizeRelPath(rawPath) {
   const normalized = String(rawPath || '')
     .replace(/\\/g, '/')
     .trim();
@@ -75,7 +75,7 @@ function checkUpdatePaths(projectRoot, paths) {
 /**
  * Pure Node.js PKZIP reader (Central Directory driven; supports Stored=0 and Deflate=8).
  */
-export function readZipEntries(zipBuf) {
+function readZipEntries(zipBuf) {
   if (!Buffer.isBuffer(zipBuf) || zipBuf.length < 22) {
     throw new Error('无效的 ZIP 压缩包（文件过小或已损坏）。');
   }
@@ -298,7 +298,7 @@ function unquoteGitPath(raw) {
 /**
  * Parses `git format-patch` or `git diff` text into structured file operations & hunks.
  */
-export function parseUnifiedDiff(patchText) {
+function parseUnifiedDiff(patchText) {
   const normalized = patchText.replace(/\r\n/g, '\n');
   const lines = normalized.split('\n');
   let subject = '';
@@ -467,7 +467,7 @@ function findSequenceNear(haystack, needle, hintIndex, maxDrift = 250) {
  * Pure-JS simulation & application of a single file patch.
  * Returns `{ status: 'ready' | 'already_applied' | 'conflict', resultContent?: string, message?: string }`.
  */
-export function simulateFilePatch(projectRoot, fp) {
+function simulateFilePatch(projectRoot, fp) {
   const targetRel = fp.newPath || fp.oldPath;
   const sourceRel = fp.oldPath || fp.newPath;
   const sourceAbs = path.join(projectRoot, sourceRel);

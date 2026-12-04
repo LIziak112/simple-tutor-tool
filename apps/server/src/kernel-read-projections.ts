@@ -59,7 +59,7 @@ export interface ProjectedAttemptRow {
   readonly questions: readonly ProjectedQuestion[];
 }
 
-export interface ProjectedPendingMark {
+type ProjectedPendingMark = {
   readonly id: string;
   readonly runId: RunId;
   readonly nodeId: string;
@@ -72,7 +72,7 @@ export interface ProjectedPendingMark {
   readonly question: ProjectedQuestion;
 }
 
-export interface ProjectedWrongQuestion {
+type ProjectedWrongQuestion = {
   readonly runId: RunId;
   readonly nodeId: string;
   readonly specId: string;

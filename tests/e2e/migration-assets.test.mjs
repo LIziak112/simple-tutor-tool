@@ -8,7 +8,7 @@ import Database from 'better-sqlite3';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
 import { decryptSecret } from '../../apps/server/dist/instance-secrets.js';
 import { resolveMcpIdentity } from '../../apps/server/dist/mcp-auth.js';
-import { runIdToUuid } from '../../apps/server/dist/contract-dto-builders.js';
+import { runIdToUuid } from '../../apps/server/dist/portal-primitives.js';
 import { preflightLegacyAssets, restoreLegacyAssets, verifyLegacyAssets } from '../../scripts/migrate-v2-assets.mjs';
 
 const at = '2026-11-27T16:00:00.000Z';

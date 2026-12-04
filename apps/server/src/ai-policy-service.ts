@@ -13,7 +13,7 @@ import {
   type AiTeacherSettingsData,
   type AiTeachingMode,
 } from '@tutor/contract';
-import { setKvPref } from './host-stagec-kv.js';
+import { setKvPref } from './host-kv-prefs.js';
 
 const INITIAL_REVISION = new Date(0).toISOString();
 const malformed = Symbol('malformed AI settings');
@@ -56,7 +56,7 @@ function readStudentOverride(db: Database.Database, namespaceId: string, student
 }
 
 // The student/default branches of the established teaching-policy resolver.
-export function resolveAiPolicy(
+function resolveAiPolicy(
   teacherDefault: AiTeachingMode,
   studentMode: AiPolicyInheritableMode,
   completed: boolean,

@@ -101,7 +101,7 @@ export type DeliveryFact = Extract<SnapshotFact, { readonly kind: 'delivery' }>;
 export type ObservationFact = Extract<SnapshotFact, { readonly kind: 'observation' }>;
 export type VerdictFact = Extract<SnapshotFact, { readonly kind: 'verdict' }>;
 export type ParsedQuestion = z.infer<typeof questionSchema>;
-export type PublicQuestion = z.infer<typeof questionPublicSchema>;
+type PublicQuestion = z.infer<typeof questionPublicSchema>;
 export type HostLearningAttempt = z.infer<typeof hostLearningAttemptRowSchema>;
 
 export interface UnitSpecSummary {

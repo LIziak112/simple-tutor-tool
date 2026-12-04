@@ -9,10 +9,12 @@ import {
   aiConnectionVerifyStatusSchema, aiTeacherSettingsPutRequestSchema,
   aiPolicyInheritableModeSchema, aiPromptTemplateBodySchema, attachmentSchema,
   deviceSchema, importBatchFileRecordSchema, inkProfileSchema, lectureEventSchema,
-  reportDetailSchema, studentQuickButtonsDataSchema,
+  learningContextSchema, memoAnchorSchema, MEMO_ANCHOR_NONE, reportDetailSchema, studentQuickButtonsDataSchema,
 } from '@tutor/contract';
+import { withQuestionId } from '@tutor/md-dsl';
 import { isAllowedHttpsUrl } from '../apps/server/dist/ai-provider-diagnostics.js';
-import { publicStudentId } from '../apps/server/dist/contract-dto-builders.js';
+import { publicStudentId, runIdToUuid } from '../apps/server/dist/portal-primitives.js';
+import { frozenQuestionRevision } from '../apps/server/dist/learning-question-origin.js';
 import { detectDocumentFormat } from '../apps/server/dist/host-attachment-content.js';
 import { encryptSecret } from '../apps/server/dist/instance-secrets.js';
 import { ensureLectureEventSchema } from '../apps/server/dist/lecture-event-routes.js';
@@ -433,4 +435,66 @@ export function verifyLegacyAssets(sourceDb, db, target, previous) {
     if (!/^(?:SQLITE_|ERR_SQLITE_)/.test(error?.code ?? '')) throw error;
     return { ...previous, currentPreflight, verification: { integrityOk: false, mismatches: ['sqlite'], complete: false } };
   } finally { cognitive?.close(); }
+}
+
+export function makeLegacyUnitSourceReader(db, hasTableFn, fallbackQuestion) {
+  const query = table => hasTableFn(db, table)
+    ? db.prepare(`SELECT id, source_md, "order", deleted_at FROM ${table} WHERE teacher_id=? AND unit_id=? ORDER BY "order", id`)
+    : undefined;
+  const materials = query('materials');
+  const groups = query('question_groups');
+
+  return function buildUnitMarkdown(unit, questions) {
+    const key = [unit.teacher_id, unit.id];
+    const definitions = [
+      ...[materials, groups].flatMap(statement => (statement?.all(...key) ?? [])
+        .filter(row => unit.deleted_at || !row.deleted_at)
+        .map(row => ({ id: row.id, source: row.source_md?.trim() }))),
+      ...questions.map(row => ({
+        ...row, source: row.source_md?.trim() ? withQuestionId(row.source_md.trim(), row.id) : fallbackQuestion(row),
+      })),
+    ];
+    const header = ['---', 'kind: practice', `unit: ${JSON.stringify(unit.title || unit.id)}`,
+      ...(unit.topic ? [`topic: ${JSON.stringify(unit.topic)}`] : []), '---'];
+    const missing = definitions.find(block => !block.source);
+    if (missing) throw new Error(`Legacy unit ${unit.id} is missing stored DSL for ${missing.id}`);
+    return [header.join('\n'), ...definitions.map(block => block.source), ''].join('\n\n');
+  };
+}
+
+export function restoreLegacyMemoSource({ owner, anchor: rawAnchor, attemptId, context: rawContext, papers }) {
+  const anchorResult = memoAnchorSchema.safeParse(rawAnchor);
+  const anchor = anchorResult.success ? anchorResult.data : MEMO_ANCHOR_NONE;
+  const contextResult = learningContextSchema.nullable().safeParse(rawContext);
+  const context = contextResult.success ? contextResult.data : null;
+  const hadQuestionSource = anchor.kind === 'question' || anchor.kind === 'none'
+    && (rawAnchor?.kind === 'question' || attemptId != null || context?.session != null);
+  const unresolved = { runId: null, nodeId: null,
+    anchor: anchor.kind === 'lecture' ? anchor : MEMO_ANCHOR_NONE,
+    context: hadQuestionSource || context?.session ? null : context,
+    ...(hadQuestionSource ? { sourceUnavailable: true } : {}) };
+  if (anchor.kind !== 'question') return unresolved;
+  const oldId = anchor.attemptId;
+  const paper = papers.get(oldId);
+  if (!paper || paper.owner !== owner || (attemptId != null && attemptId !== oldId)) return unresolved;
+  const byQuestion = [...paper.bindings.values()].filter(binding => binding.questionId === anchor.questionId);
+  const binding = byQuestion.length === 1 ? byQuestion[0] : undefined;
+  if (!binding) return unresolved;
+  if (context?.session && (context.session.attemptId !== oldId
+    || paper.bindings.get(context.session.questionRevisionId) !== binding
+    || (context.content.questionId !== null && context.content.questionId !== anchor.questionId))) return unresolved;
+  if (!contextResult.success && rawContext != null) return unresolved;
+
+  const mappedAttempt = runIdToUuid(paper.runId);
+  return {
+    runId: paper.runId,
+    nodeId: binding.nodeId,
+    anchor: memoAnchorSchema.parse({ ...anchor, attemptId: mappedAttempt }),
+    context: context?.session ? learningContextSchema.parse({
+      ...context,
+      session: { ...context.session, attemptId: mappedAttempt,
+        questionRevisionId: frozenQuestionRevision(paper.runId, binding.nodeId, binding.itemId, binding.itemVersion),
+        questionNo: binding.questionNo, questionCount: paper.bindings.size },
+    }) : context,
+  };
 }

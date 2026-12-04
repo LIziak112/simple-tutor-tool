@@ -35,8 +35,7 @@ import {
   type HostMemoDurabilityStore,
 } from './host-memo-store.js';
 
-import { OUTER_SCHEMA_SQL, ensureOuterSchema } from './host-stagec-kv.js';
-export { OUTER_SCHEMA_SQL, ensureOuterSchema };
+import { ensureOuterSchema } from './host-stagec-kv.js';
 
 // C-1 FIX: Strict schema without caller-supplied namespaceId!
 const registerTeacherSchema = z.object({
@@ -136,7 +135,7 @@ function buildSessionCookie(name: string, token: string, maxAgeSeconds: number, 
   return `${name}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure ? '; Secure' : ''}`;
 }
 
-export interface MountOuterRoutesDeps {
+type MountOuterRoutesDeps = {
   readonly app: Hono;
   readonly getDb: () => Database.Database;
   readonly handle: RestartableOwnClassKernel;

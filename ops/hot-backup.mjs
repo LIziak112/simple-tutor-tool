@@ -119,7 +119,7 @@ export function listBackups(projectRoot) {
   return list.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 }
 
-export function pruneOldBackups(projectRoot, keepCount = 14) {
+function pruneOldBackups(projectRoot, keepCount = 14) {
   const all = listBackups(projectRoot);
   const nowMs = Date.now();
   const regular = all.filter((b) => !(b.trigger === 'pre-restore' && nowMs - Date.parse(b.createdAt) < 24 * 3600_000));

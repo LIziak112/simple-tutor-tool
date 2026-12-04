@@ -62,7 +62,7 @@ export function loadOpsConfig(projectRoot) {
   return merged;
 }
 
-export function saveOpsConfig(projectRoot, nextConfig) {
+function saveOpsConfig(projectRoot, nextConfig) {
   const opsDir = path.join(projectRoot, 'ops-data');
   fs.mkdirSync(opsDir, { recursive: true });
   const cfgPath = path.join(opsDir, 'ops-config.json');

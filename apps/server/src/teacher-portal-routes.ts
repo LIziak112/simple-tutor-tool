@@ -20,7 +20,8 @@ import type { ActorContext, Clock, NamespaceId, PrincipalId } from '@learning-ke
 import { TEACHER_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import { readStudentLoginSettings } from './student-login-settings.js';
 import { CourseLearningError, type CourseLearningService, courseDirectoryOrderSql } from './course-learning-service.js';
-import { STAGE_C_SCHEMA_SQL, ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
+import { getKvPref, setKvPref } from './host-kv-prefs.js';
+import { ensureStageCSchema } from './host-stagec-kv.js';
 import { buildAiPromptSettings, saveAiPromptSettings, updateInkProfile, writeInkProfileSnapshot } from './host-account-preferences.js';
 import { mountAiPolicyRoutes } from './ai-policy-service.js';
 import {
@@ -53,9 +54,9 @@ import {
   buildQuestionReview,
   buildTeacherAttemptCards,
   buildTeacherAttemptDetail,
-  publicStudentId,
 } from './contract-dto-builders.js';
-import { decryptSecret, encryptSecret, escapeCsvCell } from './portal-primitives.js';
+import { decryptSecret, encryptSecret } from './instance-secrets.js';
+import { escapeCsvCell, publicStudentId } from './portal-primitives.js';
 import { studentUpdateRequestSchema } from '@tutor/contract';
 import { readHostMemoMetadata } from './host-memo-store.js';
 import { readHostMemoPresentation } from './memo-media-service.js';
@@ -88,7 +89,6 @@ function toUuidLike(id: string): string {
 }
 
 
-export { STAGE_C_SCHEMA_SQL, ensureStageCSchema, getKvPref, setKvPref };
 
 const courseCreateSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
@@ -157,7 +157,7 @@ function formatSharedTextMemo(row: z.infer<typeof sharedTextMemoRowSchema>) {
   });
 }
 
-export interface MountTeacherPortalDeps {
+type MountTeacherPortalDeps = {
   readonly app: Hono;
   readonly getDb: () => Database.Database;
   readonly handle: RestartableOwnClassKernel;

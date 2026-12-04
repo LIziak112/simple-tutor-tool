@@ -11,7 +11,6 @@ import {
   studentAttachmentSchema, type Attachment, type AttachmentFormat,
 } from '@tutor/contract';
 import { detectDocumentFormat, validateLegacyAttachmentBytes, HostAttachmentError } from './host-attachment-content.js';
-export { HostAttachmentError } from './host-attachment-content.js';
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const rowSchema = z.object({

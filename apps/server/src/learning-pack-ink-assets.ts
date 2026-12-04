@@ -20,7 +20,7 @@ export interface InkEvidenceAsset {
   readonly logicalHeight: number;
 }
 
-export type InkEvidenceAssetResult =
+type InkEvidenceAssetResult =
   | { readonly ok: true; readonly value: InkEvidenceAsset }
   | { readonly ok: false; readonly message: string };
 

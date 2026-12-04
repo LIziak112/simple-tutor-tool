@@ -16,14 +16,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { noteDocSchema, parseFrozenKernelInkDraft, parseKernelInkDraftString, writeKernelAnswerDraftSchema, writeKernelScratchDraftSchema } from '@tutor/contract';
+import { noteDocSchema, parseFrozenKernelInkDraft, parseKernelInkDraftString, questionPublicSchema, writeKernelAnswerDraftSchema, writeKernelScratchDraftSchema } from '@tutor/contract';
 import {
   allowsHistoricalGraceDelivery, bindFrozenDraftInk, boundFrozenDraftInk, isHistoricalTimedRun, projectHistoricalGraceView,
   readAnswerDraft, readHistoricalGraceView, saveAnswerDraft,
 } from './host-answer-drafts.js';
 import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
 import { effectiveOrderingQuestion, frozenOrderingReview } from './ordering-review-policy.js';
-import { questionPublicSchema } from '@tutor/contract';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import {
   KERNEL_ID_PATTERN,
@@ -34,9 +33,7 @@ import {
   type Clock,
   type KernelCommand,
   type KernelErrorCode,
-  type NamespaceId,
-  type NodeId,
-  type RunId,
+  type NamespaceId, type NodeId, type RunId,
 } from '@learning-kernel/core';
 import { sqliteFilePath, WriteQueueBusyError } from '@learning-kernel/runtime';
 import {
@@ -47,13 +44,15 @@ import {
   RestartableOwnClassKernel,
   type OwnClassRole,
 } from '@ownclass/plugins';
-import { ensureOuterSchema, mountOuterBusinessRoutes } from './outer-routes.js';
+import { ensureOuterSchema, ensureStageCSchema } from './host-stagec-kv.js';
+import { mountOuterBusinessRoutes } from './outer-routes.js';
 import { mountOriginalPortalShellRoutes } from './portal-compat-routes.js';
-import { ensureStageCSchema, mountTeacherPortalRoutes } from './teacher-portal-routes.js';
+import { mountTeacherPortalRoutes } from './teacher-portal-routes.js';
 import { isKernelCommand, isKernelTelemetryBody } from './kernel-command-validation.js';
 import { isRegisteredKernelStart } from './kernel-start-validation.js';
 import { mountStudentPortalRoutes } from './student-portal-routes.js';
-import { ensureAdvancedSchema, mountAdvancedPortalRoutes, getSecretMaterialForBackup } from './advanced-portal-routes.js';
+import { ensureAdvancedSchema, mountAdvancedPortalRoutes } from './advanced-portal-routes.js';
+import { getSecretMaterialForBackup } from './instance-secrets.js';
 import { BackupError, HostBackupService } from './host-backup-service.js';
 import { mountHostBackupRoutes } from './host-backup-routes.js';
 import { ReportService } from './report-service.js';
@@ -85,7 +84,7 @@ import { mountAssignmentRoutes } from './assignment-routes.js';
 import { WrongPracticeService } from './wrong-practice-service.js';
 import { mountWrongPracticeRoutes } from './wrong-practice-routes.js';
 
-export interface CreateV3ServerOptions {
+type CreateV3ServerOptions = {
   readonly databasePath?: string;
   readonly dbPath?: string;
   readonly blobDir: string;

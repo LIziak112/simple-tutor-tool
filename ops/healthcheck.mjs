@@ -79,7 +79,7 @@ function checkLockedManifest(projectRoot) {
   return { ok: mismatches.length === 0, total: lines.length, mismatches };
 }
 
-export async function resolveBetterSqlite3(projectRoot) {
+async function resolveBetterSqlite3(projectRoot) {
   const candidates = [
     path.join(projectRoot, 'package.json'),
     path.join(projectRoot, 'apps', 'server', 'package.json'),

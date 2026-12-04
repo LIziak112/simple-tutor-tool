@@ -10,7 +10,6 @@ import { listDecryptedStudentAiConnections } from './advanced-portal-routes.js';
 import { FormalAiTaskError } from './formal-ai-task-service.js';
 import { mountStudentAiQueueRoutes } from './student-ai-queue-routes.js';
 import type { MountStudentPortalDeps, StudentAiEnv } from './student-portal-types.js';
-export type { StudentAiEnv };
 type TaskDeps = Pick<MountStudentPortalDeps,
   'app' | 'formalAiTasks' | 'getDb' | 'readJsonBounded' | 'cognitiveStore' | 'resolveActorOpaqueId'>;
 const queueActionSchema = z.enum(['cancel', 'resume', 'retry', 'archive']);

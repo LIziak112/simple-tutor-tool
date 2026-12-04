@@ -1,5 +1,5 @@
-import { decryptSecret, encryptSecret, escapeCsvCell, getSecretMaterialForBackup, publicHostId } from './portal-primitives.js';
-export { decryptSecret, encryptSecret, escapeCsvCell, getSecretMaterialForBackup };
+import { decryptSecret, encryptSecret } from './instance-secrets.js';
+import { publicHostId } from './portal-primitives.js';
 /**
  * Stage C Item 4: Advanced Outer Business Routes on Hono v3 + SQLite
  *
@@ -55,9 +55,8 @@ import type { SqliteSessionStore } from './sqlite-session-store.js';
 import { ensureStageCSchema } from './host-stagec-kv.js';
 import { fetchDiagnosticModels, isAllowedHttpsUrl, testDiagnosticModel } from './ai-provider-diagnostics.js';
 
-export { isAllowedHttpsUrl } from './ai-provider-diagnostics.js';
 
-export const ADVANCED_SCHEMA_SQL = `
+const ADVANCED_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS host_student_ai_connections (
   id TEXT PRIMARY KEY,
   namespace_id TEXT NOT NULL,
@@ -291,7 +290,7 @@ const adminSettingsPatchSchema = z.object({
   baseUpdatedAt: z.iso.datetime().optional(),
 });
 
-export interface MountAdvancedPortalDeps {
+type MountAdvancedPortalDeps = {
   readonly app: Hono;
   readonly getDb: () => Database.Database;
   readonly handle: RestartableOwnClassKernel;

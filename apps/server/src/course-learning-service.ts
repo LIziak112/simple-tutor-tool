@@ -13,7 +13,7 @@ import {
   type SpecId,
   type SpecVersion,
 } from '@learning-kernel/core';
-import { publicStudentId, runIdToUuid } from './contract-dto-builders.js';
+import { publicStudentId, runIdToUuid } from './portal-primitives.js';
 import { projectNamespaceRuns } from './kernel-read-projections.js';
 import { orderLearningAttempts, summarizeCourseAttempts } from './learning-analytics-matrix.js';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';

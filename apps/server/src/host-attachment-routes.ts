@@ -4,7 +4,8 @@ import { resolveActorFromCookies } from '@ownclass/plugins';
 import { ATTACHMENT_MAX_UPLOAD_BYTES } from '@tutor/contract';
 import { z } from 'zod';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
-import { HostAttachmentError, type HostAttachmentService } from './host-attachment-service.js';
+import { HostAttachmentError } from './host-attachment-content.js';
+import type { HostAttachmentService } from './host-attachment-service.js';
 
 const MULTIPART_BODY_LIMIT = ATTACHMENT_MAX_UPLOAD_BYTES + 64 * 1024;
 const JSON_BODY_LIMIT = 7_100_000;

@@ -36,15 +36,14 @@ const idSchema = z.uuid();
 const isoSchema = z.iso.datetime();
 const leaseSchema = z.strictObject({ tokenHash: z.string().regex(/^[a-f0-9]{64}$/), leaseUntil: isoSchema, connectionId: idSchema });
 const receiptSchema = z.strictObject({ tokenHash: z.string().regex(/^[a-f0-9]{64}$/), connectionId: idSchema, reportHash: z.string(), generation: z.number().int().positive() });
-const recordSchema = z.strictObject({
+export const attemptReviewRecordSchema = z.strictObject({
   kind: z.literal('attempt_review'), schemaVersion: z.literal(1),
   mutations: z.array(z.strictObject({ id: z.string().min(1), digest: z.string().min(1) })).min(1),
   originErasureSeq: z.number().int().nonnegative(), incarnation: z.number().int().positive(),
   task: aiAttemptReviewTaskPublicSchema, snapshot: aiAttemptReviewSnapshotSchema,
   result: aiAttemptReviewReportSchema.nullable(), lease: leaseSchema.nullable(), receipt: receiptSchema.nullable(),
 });
-export { recordSchema as attemptReviewRecordSchema };
-type RecordRow = z.infer<typeof recordSchema>;
+type RecordRow = z.infer<typeof attemptReviewRecordSchema>;
 type LearningRun = Awaited<ReturnType<typeof readStudentLearning>>[number];
 const cursorSchema = z.strictObject({ at: isoSchema, id: idSchema });
 const hash = (value: string): string => crypto.createHash('sha256').update(value, 'utf8').digest('hex');
@@ -54,7 +53,7 @@ export const attemptReviewSubmitSchema = z.strictObject({
   taskId: idSchema, leaseToken: z.string().min(1).max(256), generation: z.number().int().positive(),
   snapshotVersion: z.string().min(1).max(256), report: aiAttemptReviewReportSchema,
 });
-export interface AttemptReviewServiceDeps {
+type AttemptReviewServiceDeps = {
   readonly getDb: () => Database.Database;
   readonly handle: RestartableOwnClassKernel;
   readonly clock: Clock;
@@ -151,7 +150,7 @@ export class AttemptReviewService {
   private save(actor: ActorContext, record: RecordRow) {
     this.deps.cognitiveStore.saveChatTranscript({ transcriptId: transcriptId(record.task.id), namespaceId: actor.namespaceId,
       learnerOpaqueId: this.opaque(actor), originErasureSeq: record.originErasureSeq,
-      content: recordSchema.parse(record), createdAt: record.task.createdAt });
+      content: attemptReviewRecordSchema.parse(record), createdAt: record.task.createdAt });
   }
   private reconcile(actor: ActorContext, record: RecordRow): RecordRow {
     const incarnation = this.deps.authorityStore.getCurrentIncarnation();
@@ -161,7 +160,7 @@ export class AttemptReviewService {
     if (!restored && !expired) return record;
     const active = record.task.status === 'created' || record.task.status === 'claimed';
     const status = restored && active ? 'paused' : expired ? 'created' : record.task.status;
-    const next = recordSchema.parse({ ...record, incarnation, lease: null, receipt: restored ? null : record.receipt,
+    const next = attemptReviewRecordSchema.parse({ ...record, incarnation, lease: null, receipt: restored ? null : record.receipt,
       task: { ...record.task, status, allowedActions: [...AI_ATTEMPT_REVIEW_ALLOWED_ACTIONS[status]],
         errorText: restored && active ? '恢复后已暂停；请确认后重试。' : record.task.errorText,
         updatedAt: active ? now : record.task.updatedAt } });
@@ -169,13 +168,13 @@ export class AttemptReviewService {
   }
   private records(actor: ActorContext) {
     return this.deps.cognitiveStore.listChatTranscriptRecords(actor.namespaceId, this.opaque(actor), 'attempt_review_')
-      .map(stored => this.reconcile(actor, recordSchema.parse(stored.content)));
+      .map(stored => this.reconcile(actor, attemptReviewRecordSchema.parse(stored.content)));
   }
   private record(actor: ActorContext, id: unknown): RecordRow {
     const taskId = parse(idSchema, id);
     const stored = this.deps.cognitiveStore.getChatTranscript(actor.namespaceId, this.opaque(actor), transcriptId(taskId));
     if (!stored) return fail('NOT_FOUND', '复盘任务不存在或无权访问。', 404);
-    return this.reconcile(actor, recordSchema.parse(stored.content));
+    return this.reconcile(actor, attemptReviewRecordSchema.parse(stored.content));
   }
   private learning(actor: ActorContext) {
     return readStudentLearning(this.deps.handle, this.deps.getDb(), actor, this.deps.authorizeLearningRead);
@@ -240,7 +239,7 @@ export class AttemptReviewService {
         return aiAttemptReviewCreateDataSchema.parse({ task: existing.task, created: false });
       }
       const now = this.deps.clock.nowIso();
-      const record = recordSchema.parse({ kind: 'attempt_review', schemaVersion: 1, mutations: [{ id: data.mutationId, digest }],
+      const record = attemptReviewRecordSchema.parse({ kind: 'attempt_review', schemaVersion: 1, mutations: [{ id: data.mutationId, digest }],
         incarnation: this.deps.authorityStore.getCurrentIncarnation(), originErasureSeq: this.deps.authorityStore.getLatestErasureSeq() + 1,
         snapshot, result: null, lease: null, receipt: null,
         task: { id: crypto.randomUUID(), attemptId: data.attemptId, status: 'created', purpose: data.purpose,

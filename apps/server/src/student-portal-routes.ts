@@ -1,5 +1,4 @@
 import { mountStudentAiTaskRoutes } from './student-ai-task-routes.js';
-export { paginateStudentAiTasks } from './student-ai-task-reads.js';
 import { mountStudentMemoRoutes } from './student-memo-routes.js';
 import { findOwnedMemo, readOwnedMemos } from './student-memo-reads.js';
 import { mountStudentMemoShareRoutes } from './student-memo-share-routes.js';
@@ -7,7 +6,6 @@ import { mountLectureEventRoutes } from './lecture-event-routes.js';
 import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
 import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
 import type { MountStudentPortalDeps } from './student-portal-types.js';
-export type { MountStudentPortalDeps } from './student-portal-types.js';
 /**
  * Stage C: Full Student Portal Business Routes (`/api/student/*`) on Hono v3 + SQLite + Kernel v2.8
  *
@@ -22,7 +20,8 @@ import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import type { ActorContext, Clock, NamespaceId, OperationId, PrincipalId, SpecId, SpecVersion } from '@learning-kernel/core';
 import { STUDENT_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
-import { ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
+import { getKvPref, setKvPref } from './host-kv-prefs.js';
+import { ensureStageCSchema } from './host-stagec-kv.js';
 import {
   inkProfileUpdateSchema,
   learningContextRequestSchema,
@@ -33,8 +32,8 @@ import {
   studentLectureDetailQuerySchema,
   type AssignmentStatus,
 } from '@tutor/contract';
+import { runIdToUuid } from './portal-primitives.js';
 import {
-  runIdToUuid,
   buildDeviceList,
   mergeStoredDevices,
   renameStoredDevice,

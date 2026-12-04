@@ -35,12 +35,12 @@ import { assignmentPreset } from '../apps/server/dist/assignment-service.js';
 import { collectLegacyExpectations, runSemanticAudit } from './migrate-v2-semantic.mjs';
 import { makeLegacyInkEvidenceReaders, readLegacyAnnotation } from './migrate-v2-ink-evidence.mjs';
 import { restoreSubmittedEvidence } from '../apps/server/dist/host-submitted-evidence.js';
-import { makeLegacyUnitSourceReader } from './migrate-v2-content.mjs';
-import { restoreLegacyMemoSource } from './migrate-v2-memo-source.mjs';
-import { decodeLegacyResponseAnswer, hasHandwritingOnlyAnswer } from './migrate-v2-response-answer.mjs';
-import { legacyResponseMetadata } from './migrate-v2-response-metadata.mjs';
-import { planLegacyAssignmentIds, readLegacyAssignmentIds } from './migrate-v2-assignment-identities.mjs';
-import { preflightLegacyAssets, restoreLegacyAssets, verifyLegacyAssets } from './migrate-v2-assets.mjs';
+import {
+  decodeLegacyResponseAnswer, hasHandwritingOnlyAnswer, legacyResponseMetadata, planLegacyAssignmentIds, readLegacyAssignmentIds,
+} from './migrate-v2-legacy-codecs.mjs';
+import {
+  makeLegacyUnitSourceReader, preflightLegacyAssets, restoreLegacyAssets, restoreLegacyMemoSource, verifyLegacyAssets,
+} from './migrate-v2-assets.mjs';
 import {
   hostMemoOwnerKeyHash,
   nextHostMemoOriginErasureSeq,

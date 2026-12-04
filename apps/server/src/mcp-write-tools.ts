@@ -19,7 +19,8 @@ import { HostMediaError, MEDIA_MAX_UPLOAD_BYTES, type HostMediaService } from '.
 import { SharedContentError, type ContentImportService } from './shared-content-service.js';
 import { type AssignmentService } from './assignment-service.js';
 import type { McpIdentity } from './mcp-auth.js';
-import { ownerActor, type McpContentDeps, type Guard } from './mcp-content-tools.js';
+import { ownerActor } from './mcp-content-tools.js';
+import type { Guard, McpContentDeps } from './mcp-content-types.js';
 
 export interface McpWriteDeps extends McpContentDeps {
   readonly imports: ContentImportService;
@@ -280,4 +281,3 @@ export function registerMcpWriteTools(server: McpServer, deps: McpWriteDeps, ide
   }, ({ assignmentId }) => guarded(async () => { await deps.assignments.delete(actor, assignmentId); return { deleted: true }; }));
 }
 
-export { HostMediaError };

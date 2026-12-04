@@ -5,9 +5,9 @@ import { ATTEMPT_TIME_UP_GRACE_SEC, parseFrozenKernelInkDraft } from '@tutor/con
 import { studentStemMd } from '@tutor/md-dsl';
 import { makeLegacyInkEvidenceReaders } from './migrate-v2-ink-evidence.mjs';
 import { collectEvidence, matchesOriginalHandwriting, reconcileEvidence } from './migrate-v2-semantic-evidence.mjs';
-import { decodeLegacyResponseAnswer, hasHandwritingOnlyAnswer } from './migrate-v2-response-answer.mjs';
-import { legacyResponseMetadata } from './migrate-v2-response-metadata.mjs';
-import { readLegacyAssignmentIds } from './migrate-v2-assignment-identities.mjs';
+import {
+  decodeLegacyResponseAnswer, hasHandwritingOnlyAnswer, legacyResponseMetadata, readLegacyAssignmentIds,
+} from './migrate-v2-legacy-codecs.mjs';
 import { frozenQuestionRevision } from '../apps/server/dist/learning-question-origin.js';
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');

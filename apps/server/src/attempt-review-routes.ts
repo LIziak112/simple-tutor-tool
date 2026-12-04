@@ -5,7 +5,7 @@ import { aiAttemptReviewPreviewQuerySchema } from '@tutor/contract';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 import { AttemptReviewError, type AttemptReviewService } from './attempt-review-service.js';
 
-export interface MountAttemptReviewRoutesDeps {
+type MountAttemptReviewRoutesDeps = {
   readonly app: Hono;
   readonly attemptReviews: AttemptReviewService;
   readonly sessionStore: SqliteSessionStore;

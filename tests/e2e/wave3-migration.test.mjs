@@ -12,10 +12,10 @@ import { deflateSync, gzipSync, gunzipSync, crc32, inflateRawSync } from 'node:z
 import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { questionSchema } from '@tutor/contract';
-import { ensureStageCSchema } from '../../apps/server/dist/teacher-portal-routes.js';
+import { ensureStageCSchema } from '../../apps/server/dist/host-stagec-kv.js';
 import { lintDocument } from '@tutor/md-dsl';
 import { assertSeparateMigrationDirectories } from '../../scripts/migrate-v2-to-v3.mjs';
-import { planLegacyAssignmentIds } from '../../scripts/migrate-v2-assignment-identities.mjs';
+import { planLegacyAssignmentIds } from '../../scripts/migrate-v2-legacy-codecs.mjs';
 
 const teacherId = '30100000-0000-4000-8000-000000000001';
 const studentId = '30100000-0000-4000-8000-000000000002';

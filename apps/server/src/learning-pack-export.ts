@@ -6,7 +6,7 @@ import {
   renderLearningPackPrompt, type LearningPackExportRequest, type LearningPackPreviewData,
 } from '@tutor/contract';
 import { z } from 'zod';
-import { publicStudentId } from './contract-dto-builders.js';
+import { publicStudentId } from './portal-primitives.js';
 import type { LearningPackZipEntry } from './learning-pack-zip.js';
 import {
   collectInkFiles, projectedDelivery, readInkEvidenceAsset, sameArtifactIdentity, type InkEvidenceAsset,
@@ -23,7 +23,6 @@ import {
   type SnapshotFact, type SnapshotRun, type StudentProjection,
 } from './learning-pack-types.js';
 
-export type { LearningPackFailure, LearningPackPreparationResult, PreparedLearningPack };
 
 type StepResult<T> = { readonly ok: true; readonly value: T } | LearningPackFailureResult;
 

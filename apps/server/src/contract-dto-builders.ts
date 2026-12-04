@@ -45,8 +45,6 @@ import { projectNamespaceRuns, type ProjectedAttemptRow, type ProjectedQuestion 
 import { publicHostId, publicStudentId, runIdToUuid } from './portal-primitives.js';
 import { buildLearningMatrix, summarizeCourseAttempts } from './learning-analytics-matrix.js';
 
-export { publicHostId, publicStudentId, runIdToUuid };
-
 
 function ensureKvTable(db: Database.Database): void {
   db.exec(`CREATE TABLE IF NOT EXISTS host_kv_prefs (

@@ -10,7 +10,7 @@ import {
   memoSchema, normalizeMemoTags, type Memo, type MemoMediaFormat,
 } from '@tutor/contract';
 import { z } from 'zod';
-import { publicStudentId } from './contract-dto-builders.js';
+import { publicStudentId } from './portal-primitives.js';
 import {
   canonicalMemoIso, hostMemoOwnerKeyHash, nextHostMemoOriginErasureSeq,
   readHostMemoMetadata, recordActiveHostMemoClientKey,
@@ -178,7 +178,7 @@ export function pruneHostMemoMedia(db: Database.Database, blobDir: string): numb
   return removed;
 }
 
-export interface MemoMediaServiceDeps {
+type MemoMediaServiceDeps = {
   readonly getDb: () => Database.Database;
   readonly blobDir: string;
   readonly clock: Clock;

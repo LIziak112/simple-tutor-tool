@@ -1,11 +1,9 @@
 import type Database from 'better-sqlite3';
 import { ensureAssignmentSchema } from './assignment-schema.js';
-import { getKvPref, setKvPref } from './host-kv-prefs.js';
 import { ensureHostMemoSchema } from './host-memo-store.js';
 
-export { getKvPref, setKvPref };
 
-export const OUTER_SCHEMA_SQL = `
+const OUTER_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS host_accounts (
   account_id TEXT PRIMARY KEY,
   namespace_id TEXT NOT NULL,
@@ -65,7 +63,7 @@ export function ensureOuterSchema(db: Database.Database): void {
   }
 }
 
-export function ensureLibrarySchema(db: Database.Database): void {
+function ensureLibrarySchema(db: Database.Database): void {
   db.exec(`CREATE TABLE IF NOT EXISTS host_library_question_edits (
     namespace_id TEXT NOT NULL, unit_id TEXT NOT NULL, question_id TEXT NOT NULL,
     revision INTEGER NOT NULL, deleted_source TEXT,
@@ -87,7 +85,7 @@ const studentPasswordTable = `CREATE TABLE IF NOT EXISTS host_student_passwords 
   UNIQUE(namespace_id, login_name)
 )`;
 
-export const STAGE_C_SCHEMA_SQL = `
+const STAGE_C_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS host_library_folders (
   id TEXT PRIMARY KEY,
   namespace_id TEXT NOT NULL,

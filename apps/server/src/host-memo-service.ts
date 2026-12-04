@@ -48,7 +48,7 @@ function format(row: MemoRow): Memo {
 }
 function label(value: string): string { return value.trim().slice(0, MEMO_ANCHOR_LABEL_MAX) || '学习来源'; }
 
-export interface HostMemoServiceDeps {
+type HostMemoServiceDeps = {
   readonly getDb: () => Database.Database;
   readonly handle: RestartableOwnClassKernel;
   readonly clock: Clock;

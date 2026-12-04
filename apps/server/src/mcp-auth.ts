@@ -2,10 +2,10 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { ActorContext, NamespaceId, PrincipalId } from '@learning-kernel/core';
-import { decryptSecret } from './portal-primitives.js';
+import { decryptSecret } from './instance-secrets.js';
 
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_:@.\-]{1,256}$/.test(value);
-export const namespaceIdSchema = z.custom<NamespaceId>((value): value is NamespaceId => validId(value));
+const namespaceIdSchema = z.custom<NamespaceId>((value): value is NamespaceId => validId(value));
 export const principalIdSchema = z.custom<PrincipalId>((value): value is PrincipalId => validId(value));
 const ownerSchema = z.object({ account_id: principalIdSchema, namespace_id: namespaceIdSchema });
 const prefSchema = z.object({ value_json: z.string() });

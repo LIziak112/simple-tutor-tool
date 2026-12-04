@@ -55,9 +55,9 @@ const hostMemoClientKeyRowSchema = z
     state: z.enum(['active', 'deleted', 'erased']),
   })
   .strict();
-export type HostMemoClientKey = z.infer<typeof hostMemoClientKeyRowSchema>;
+type HostMemoClientKey = z.infer<typeof hostMemoClientKeyRowSchema>;
 
-export type HostMemoClientReservation =
+type HostMemoClientReservation =
   | { readonly kind: 'existing'; readonly key: HostMemoClientKey }
   | { readonly kind: 'conflict' }
   | { readonly kind: 'stale' }
@@ -87,7 +87,7 @@ export interface HostMemoMetadata {
   readonly recordedAt: string;
 }
 
-export interface HostMemoErasureReport {
+type HostMemoErasureReport = {
   readonly removedMemoCount: number;
   readonly removedMemoShareCount: number;
 }
@@ -123,7 +123,7 @@ export function hostMemoOwnerKeyHash(
   return sha256(`${namespaceId}\0${principalId}`);
 }
 
-export function hostMemoClientIdHash(clientId: string): string {
+function hostMemoClientIdHash(clientId: string): string {
   return sha256(clientId);
 }
 
@@ -645,7 +645,7 @@ export function ensureHostMemoSchema(db: Database.Database): void {
   db.transaction(() => backfillHostMemoRows(db)).immediate();
 }
 
-export function readHostMemoClientKey(
+function readHostMemoClientKey(
   db: Database.Database,
   clientId: string,
 ): HostMemoClientKey | null {
@@ -663,7 +663,7 @@ export function readHostMemoClientKey(
   );
 }
 
-export function allocateHostMemoSequence(
+function allocateHostMemoSequence(
   db: Database.Database,
   ownerKeyHash: string,
 ): number {

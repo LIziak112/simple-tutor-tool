@@ -10,7 +10,7 @@ const metadataSchema = z.object({
 });
 const passwordSchema = z.object({ login_name: z.string().min(1) }).optional();
 
-export interface StudentLoginSettings {
+type StudentLoginSettings = {
   readonly loginName: string | null;
   readonly linkEnabled: boolean;
   readonly passwordEnabled: boolean;

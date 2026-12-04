@@ -5,7 +5,7 @@ import type { ActorContext, ActorOpaqueId, Clock } from '@learning-kernel/core';
 import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
 import type { SqliteAuthorityStore } from '@ownclass/authority-store';
 import { reportCreateRequestSchema, reportDetailSchema, reportSummarySchema } from '@tutor/contract';
-import { publicStudentId } from './contract-dto-builders.js';
+import { publicStudentId } from './portal-primitives.js';
 import { principalIdSchema } from './mcp-auth.js';
 
 const prefix = 'learning-report:';
@@ -17,7 +17,7 @@ const storedSchema = z.discriminatedUnion('state', [
 export class ReportError extends Error {
   constructor(readonly code: 'STUDENT_NOT_FOUND' | 'REPORT_NOT_FOUND' | 'FORBIDDEN', readonly status: 403 | 404) { super(code); }
 }
-export interface ReportServiceDeps {
+type ReportServiceDeps = {
   readonly getDb: () => Database.Database;
   readonly cognitiveStore: SqliteCognitiveStore;
   readonly authorityStore: SqliteAuthorityStore;

@@ -140,7 +140,7 @@ export function createHostSnapshot(options: {
   } finally { fs.rmSync(staging, { recursive: true, force: true }); }
 }
 
-export interface HostBackupDeps {
+type HostBackupDeps = {
   readonly handle: RestartableOwnClassKernel;
   readonly multiKernel: MultiKernelHostBundle;
   readonly blobErasure: HostBlobErasure;

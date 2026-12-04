@@ -5,7 +5,7 @@ import {
   type ArtifactRef, type AttemptAnchor, type FactSnapshot, type PublicContentItem,
 } from '@learning-kernel/core';
 import { questionPublicSchema, questionSchema } from '@tutor/contract';
-import { runIdToUuid } from './contract-dto-builders.js';
+import { runIdToUuid } from './portal-primitives.js';
 import { readQuestionLearning } from './host-question-learning.js';
 import { submittedInkRefs } from './host-submitted-evidence.js';
 import {
@@ -16,7 +16,7 @@ import {
   type UnitSpecSummary, type VerdictFact,
 } from './learning-pack-types.js';
 
-export interface HistoricalEvaluationInput {
+type HistoricalEvaluationInput = {
   readonly persisted: Snapshot;
   readonly run: SnapshotRun;
   readonly spec: SnapshotSpec;
@@ -24,7 +24,7 @@ export interface HistoricalEvaluationInput {
   readonly asOfMs: number;
 }
 
-export interface ProjectAttemptInput {
+type ProjectAttemptInput = {
   readonly db: Database.Database;
   readonly snapshot: Snapshot;
   readonly run: SnapshotRun;

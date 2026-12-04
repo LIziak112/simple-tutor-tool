@@ -8,7 +8,7 @@ import {
   studentRecordsDataSchema, wrongQuestionsDataSchema, studentNotebookDataSchema, notebookKernelEvidenceSchema,
   type StudentRecordsQuery, type WrongQuestionsQuery, type StudentQuestionReviewFact,
 } from '@tutor/contract';
-import { runIdToUuid } from './contract-dto-builders.js';
+import { runIdToUuid } from './portal-primitives.js';
 import { frozenQuestionRevision, questionOriginsForRun, readLearningQuestionSources } from './learning-question-origin.js';
 import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
 

@@ -7,7 +7,7 @@ import { BACKUP_MAX_UPLOAD_BYTES, BACKUP_UPLOAD_BODY_LIMIT, backupRestoreResultS
 import type { ActorContext } from '@learning-kernel/core';
 import { BackupError, type HostBackupService } from './host-backup-service.js';
 
-export interface HostBackupRouteDeps {
+type HostBackupRouteDeps = {
   readonly app: Hono;
   readonly service: HostBackupService;
   readonly getDb: () => Database.Database;

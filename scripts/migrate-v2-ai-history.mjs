@@ -5,7 +5,7 @@ import {
 } from '@tutor/contract';
 import { z } from 'zod';
 import { attemptReviewRecordSchema } from '../apps/server/dist/attempt-review-service.js';
-import { runIdToUuid } from '../apps/server/dist/contract-dto-builders.js';
+import { runIdToUuid } from '../apps/server/dist/portal-primitives.js';
 import { formalAiTaskRecordSchema } from '../apps/server/dist/formal-ai-task-service.js';
 
 const epoch = '1970-01-01T00:00:00.000Z';

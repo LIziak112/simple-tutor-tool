@@ -1,7 +1,8 @@
 import type { ActorContext } from '@learning-kernel/core';
 import { attemptQuestionPublicSchema } from '@tutor/contract';
 import { z } from 'zod';
-import { publicStudentId, qualifyingAttempts, questionStatistics, runIdToUuid } from './contract-dto-builders.js';
+import { qualifyingAttempts, questionStatistics } from './contract-dto-builders.js';
+import { publicStudentId, runIdToUuid } from './portal-primitives.js';
 import { projectNamespaceRuns, type ProjectedAttemptRow } from './kernel-read-projections.js';
 import type { McpContentDeps } from './mcp-content-types.js';
 

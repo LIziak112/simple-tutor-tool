@@ -25,7 +25,6 @@ const courseItemSchema = z.object({ id: z.string(), item_type: z.enum(['section'
 const unitColumns = 'id,title,topic,folder_id,spec_id,spec_version,question_count,updated_at';
 const lectureColumns = 'id,title,kind,folder_id,updated_at';
 
-export type { Guard, McpContentDeps };
 
 export function ownerActor(identity: McpIdentity): ActorContext {
   if (identity.endpoint === 'teacher') return identity.actor;
@@ -35,7 +34,7 @@ export function ownerActor(identity: McpIdentity): ActorContext {
 }
 
 /** The host library stores authoring source; learning truth still comes from Kernel/export services. */
-export class McpContentReads {
+class McpContentReads {
   constructor(private readonly getDb: () => Database.Database) {}
 
   catalog(actor: ActorContext, limit: number, offset: number) {

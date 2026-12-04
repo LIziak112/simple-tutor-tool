@@ -2,16 +2,16 @@ import {
   LEARNING_PACK_GOAL_LABELS, learningPackSchema, learningPackV2Schema,
   type LearningPackExportRequest,
 } from '@tutor/contract';
-import { publicStudentId } from './contract-dto-builders.js';
+import { publicStudentId } from './portal-primitives.js';
 import {
   TEACHER_COMMENT_NOTE,
   type AttemptProjection, type PackFile, type QuestionProjection,
   type ResponseProjection, type StudentProjection,
 } from './learning-pack-types.js';
 
-export type LearningPackSummary = ReturnType<typeof buildSummary>;
+type LearningPackSummary = ReturnType<typeof buildSummary>;
 
-export interface RenderSummaryMarkdownInput {
+type RenderSummaryMarkdownInput = {
   readonly request: LearningPackExportRequest;
   readonly students: readonly StudentProjection[];
   readonly summary: LearningPackSummary;
@@ -19,7 +19,7 @@ export interface RenderSummaryMarkdownInput {
   readonly asOf: string;
 }
 
-export interface SerializePackInput {
+type SerializePackInput = {
   readonly request: LearningPackExportRequest;
   readonly generatedAt: string;
   readonly from: string | null;

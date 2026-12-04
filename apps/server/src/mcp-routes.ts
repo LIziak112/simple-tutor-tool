@@ -2,7 +2,8 @@ import type { Hono } from 'hono';
 import { z } from 'zod';
 import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
 import { reportCreateRequestSchema, aiMcpSubmitReplyRequestSchema } from '@tutor/contract';
-import { buildTeacherAttemptCards, buildTeacherAttemptDetail, publicStudentId } from './contract-dto-builders.js';
+import { buildTeacherAttemptCards, buildTeacherAttemptDetail } from './contract-dto-builders.js';
+import { publicStudentId } from './portal-primitives.js';
 import { readStudentLearning, studentNotebookQuestion, type AuthorizeLearningRead } from './student-learning-reads.js';
 import { resolveMcpIdentity, type McpIdentity, type McpEndpoint } from './mcp-auth.js';
 import { ReportError, type ReportService } from './report-service.js';
@@ -20,7 +21,7 @@ import { registerMcpMemoTools } from './mcp-memo-tools.js';
 import { MemoMediaError, type MemoMediaService } from './memo-media-service.js';
 import { HostMediaError } from './host-media-service.js';
 
-export interface MountMcpRoutesDeps extends McpWriteDeps {
+type MountMcpRoutesDeps = McpWriteDeps & {
   readonly app: Hono;
   readonly reports: ReportService;
   readonly formalAiTasks: FormalAiTaskService;
