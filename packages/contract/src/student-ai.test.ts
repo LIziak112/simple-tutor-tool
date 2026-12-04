@@ -40,9 +40,11 @@ import {
   aiConnectionPatchDataSchema,
   aiConnectionPatchRequestSchema,
   aiConnectionTestDataSchema,
+} from "./ai-connection-api.ts";
+import {
   aiTaskShareRequestSchema,
   aiTaskShareRevokeDataSchema,
-} from "./student-ai-api";
+} from "./student-ai-api.ts";
 
 /**
  * SAI-03 任务、材料与连接领域契约测试（B01 批次断言逐条落地）。

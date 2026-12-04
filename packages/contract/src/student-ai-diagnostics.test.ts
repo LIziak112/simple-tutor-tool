@@ -3,7 +3,7 @@ import {
   aiConnectionModelsDataSchema,
   aiConnectionModelsRequestSchema,
   aiConnectionProbeRequestSchema,
-} from "./student-ai-api.ts";
+} from "./ai-connection-api.ts";
 
 describe("连接草稿诊断契约", () => {
   const credentials = {

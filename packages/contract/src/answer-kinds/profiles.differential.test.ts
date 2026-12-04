@@ -1,14 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { lettersOf } from "../content.ts";
 import type { StudentAnswer } from "../grading.ts";
-import {
-  dispatchBehavior,
-  dispatchIsAnswered,
-  emptyPublicStructure,
-  type OptionsPublicStructure,
-  optionsPublicStructureOf,
-  type PublicStructureByKind,
-} from "../answer-kinds.ts";
+import type { OptionsPublicStructure, PublicStructureByKind } from "../answer-kinds/types.ts";
+import { dispatchBehavior, dispatchIsAnswered, emptyPublicStructure, optionsPublicStructureOf } from "../answer-kinds.ts";
 
 /**
  * I15 三口径差分测试：登记表 dispatchBehavior/dispatchIsAnswered vs 迁移前

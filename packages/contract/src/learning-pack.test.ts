@@ -2,18 +2,22 @@ import { describe, expect, it } from "vitest";
 import {
   LEARNING_PACK_GOAL_LABELS,
   LEARNING_PACK_MAX_BYTES,
-  learningPackAliasOf,
   learningPackErrorCodeSchema,
   learningPackExportRequestSchema,
   learningPackGoalSchema,
   learningPackJsonSchema,
-  learningPackPreviewDataSchema,
   learningPackQuestionTraceSchema,
   learningPackSchema,
+} from "./learning-pack.ts";
+import {
+  learningPackAliasOf,
+  renderLearningPackPrompt,
+} from "./learning-pack-prompt.ts";
+import {
+  learningPackPreviewDataSchema,
   learningPackV2JsonSchema,
   learningPackV2Schema,
-  renderLearningPackPrompt,
-} from "./learning-pack.ts";
+} from "./learning-pack-v2.ts";
 import {
   NOTE_ANALYSIS_SLICE_OVERLAP_LOGICAL,
   NOTE_PHASE_LABELS,

@@ -9,11 +9,11 @@ import {
   renderContentAiInstruction,
   reviewPackPromptSlotKeyOf,
 } from "./ai-prompt-settings.ts";
+import { learningPackGoalSchema } from "./learning-pack.ts";
 import {
   type LearningPackPromptInput,
-  learningPackGoalSchema,
   renderLearningPackPrompt,
-} from "./learning-pack.ts";
+} from "./learning-pack-prompt.ts";
 import { type ReviewPackPromptInput, renderReviewPackPrompt } from "./review-pack.ts";
 
 /**

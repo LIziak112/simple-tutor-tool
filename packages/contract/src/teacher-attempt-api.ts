@@ -1,6 +1,7 @@
 import { scratchEvidenceSchema, submittedInkStateSchema } from "./historical-learning-evidence.ts";
 import { z } from "zod";
-import { attemptQuestionPublicSchema, studentFlagSchema, teacherMarkSchema, wrongScopeSchema } from "./attempt.ts";
+import { attemptQuestionPublicSchema, studentFlagSchema, teacherMarkSchema } from "./attempt.ts";
+import { wrongScopeSchema } from "./wrong-practice.ts";
 import { attemptSourceSchema, attemptStatusSchema } from "./attempt-summary.ts";
 import {
   attemptTimeSchema,

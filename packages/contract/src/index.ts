@@ -2,9 +2,11 @@ import { z } from "zod";
 
 export * from "./content.ts";
 export * from "./admin-api.ts";
+export * from "./ai-connection-api.ts";
 export * from "./ai-prompt-settings.ts";
 export * from "./analytics-api.ts";
 export * from "./annotation.ts";
+export * from "./answer-kinds/types.ts";
 export * from "./answer-kinds.ts";
 export * from "./assignment-errors.ts";
 export * from "./assignment.ts";
@@ -31,14 +33,18 @@ export * from "./device-api.ts";
 export * from "./directives.ts";
 export * from "./grading.ts";
 export * from "./historical-learning-evidence.ts";
+export * from "./import-api.ts";
 export * from "./ink-profile.ts";
 export * from "./ink.ts";
 export * from "./kernel-answer-draft.ts";
 export * from "./keyboard.ts";
 export * from "./learning-context.ts";
 export * from "./learning-event.ts";
+export * from "./learning-pack-prompt.ts";
+export * from "./learning-pack-v2.ts";
 export * from "./learning-pack.ts";
 export * from "./learning-record.ts";
+export * from "./lesson-attempt-api.ts";
 export * from "./library-api.ts";
 export * from "./material.ts";
 export * from "./mcp-api.ts";
@@ -71,8 +77,10 @@ export * from "./student-mcp-live-focus.ts";
 export * from "./student-notebook-api.ts";
 export * from "./student-records-api.ts";
 export * from "./student.ts";
+export * from "./teacher-ai-records-api.ts";
 export * from "./teacher-attempt-api.ts";
 export * from "./teacher-mark-errors.ts";
+export * from "./wrong-practice.ts";
 
 /** 错误码：大写字母开头，只含大写字母/数字/下划线 */
 export const errorCodeSchema = z

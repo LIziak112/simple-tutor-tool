@@ -5,13 +5,15 @@ import {
   AI_REPLY_MAX_CHARS,
 } from "./student-ai";
 import {
+  aiConnectionCreateDataSchema,
+  aiConnectionCreateRequestSchema,
+  aiConnectionPatchRequestSchema,
+} from "./ai-connection-api.ts";
+import {
   aiBatchCreateDataSchema,
   aiBatchCreateItemResultSchema,
   aiBatchCreateOkSchema,
   aiBatchReviewCreateRequestSchema,
-  aiConnectionCreateDataSchema,
-  aiConnectionCreateRequestSchema,
-  aiConnectionPatchRequestSchema,
   aiMaterialUploadReceiptDataSchema,
   aiMcpSubmitReplyRequestSchema,
   aiStatusQuerySchema,
@@ -21,8 +23,8 @@ import {
   aiTaskListQuerySchema,
   aiTaskShareRequestSchema,
   aiTaskUpdatePendingRequestSchema,
-  aiTeacherAttemptRecordsDataSchema,
-} from "./student-ai-api";
+} from "./student-ai-api.ts";
+import { aiTeacherAttemptRecordsDataSchema } from "./teacher-ai-records-api.ts";
 
 /**
  * SAI-03 API 契约测试（B00 §4.2 API 表）：

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { LearningPackGoal } from "./learning-pack.ts";
-import { defaultLearningPackGoalInstructionOf } from "./learning-pack.ts";
+import { defaultLearningPackGoalInstructionOf } from "./learning-pack-prompt.ts";
 import type { ReviewPackRole } from "./review-pack.ts";
 import { defaultReviewPackInstructionOf } from "./review-pack.ts";
 import {

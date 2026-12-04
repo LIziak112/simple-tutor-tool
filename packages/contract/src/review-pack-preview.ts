@@ -2,7 +2,7 @@ import { z } from "zod";
 import {
   learningPackEvidenceStateSchema,
   learningPackManifestMissingSchema,
-} from "./learning-pack.ts";
+} from "./learning-pack-v2.ts";
 
 // ---------- 预览响应（POST …/review-pack/preview） ----------
 

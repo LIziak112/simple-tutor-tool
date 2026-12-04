@@ -1,6 +1,6 @@
 import { z } from "zod";
+import { LEARNING_PACK_MAX_BYTES } from "./learning-pack.ts";
 import {
-  LEARNING_PACK_MAX_BYTES,
   learningPackEvidenceImageSchema,
   learningPackEvidenceStateSchema,
   learningPackEvidenceVersionSchema,
@@ -8,7 +8,7 @@ import {
   learningPackSnapshotHashSchema,
   learningPackV2QuestionSchema,
   PACK_REF_EVIDENCE_RE,
-} from "./learning-pack.ts";
+} from "./learning-pack-v2.ts";
 import {
   NOTE_ANALYSIS_SLICE_OVERLAP_LOGICAL,
   notePhaseSchema,

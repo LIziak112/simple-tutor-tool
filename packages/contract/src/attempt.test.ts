@@ -1,5 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { attemptAnswerSaveDataSchema, attemptAnswerSaveRequestSchema, attemptDetailDataSchema, attemptDraftDataSchema, attemptResultDataSchema, attemptStartDataSchema, hintOpenDataSchema, hintOpenRequestSchema, lessonBlockSchema, lessonLandingDataSchema, lessonQuestionSubmitDataSchema, lessonStartDataSchema, wrongPracticeRequestSchema, wrongPracticeScopeSchema, wrongScopeLabelOf } from "./attempt.ts";
+import {
+  attemptAnswerSaveDataSchema,
+  attemptAnswerSaveRequestSchema,
+  attemptDetailDataSchema,
+  attemptDraftDataSchema,
+  attemptResultDataSchema,
+  attemptStartDataSchema,
+  hintOpenDataSchema,
+  hintOpenRequestSchema,
+} from "./attempt.ts";
+import {
+  lessonBlockSchema,
+  lessonLandingDataSchema,
+  lessonQuestionSubmitDataSchema,
+  lessonStartDataSchema,
+} from "./lesson-attempt-api.ts";
+import {
+  wrongPracticeRequestSchema,
+  wrongPracticeScopeSchema,
+  wrongScopeLabelOf,
+} from "./wrong-practice.ts";
 import { attemptContextGroupSchema, attemptContextMaterialSchema } from "./attempt-context.ts";
 import { attemptErrorCodeSchema } from "./attempt-errors.ts";
 import { attemptSourceSchema, attemptStatusSchema, attemptSummarySchema } from "./attempt-summary.ts";

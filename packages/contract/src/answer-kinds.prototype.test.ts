@@ -1,13 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type {
-  AnswerKindBehavior,
-  AnswerKindBehaviorTable,
-  AnswerOf,
-  OptionsPublicStructure,
-  PublicStructureByKind,
-  ReferenceOf,
-  ShapeIssue,
-} from "./answer-kinds.ts";
+import type { AnswerKindBehavior, AnswerKindBehaviorTable, AnswerOf, OptionsPublicStructure, PublicStructureByKind, ReferenceOf, ShapeIssue } from "./answer-kinds/types.ts";
 import {
   answerKindBehaviors,
   choiceMultiBehavior,

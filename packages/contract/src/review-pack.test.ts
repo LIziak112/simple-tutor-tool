@@ -6,7 +6,7 @@ import { formatQuestionAnswers, lettersOf } from "./content.ts";
 import {
   learningPackManifestMissingSchema,
   learningPackManifestSchema,
-} from "./learning-pack.ts";
+} from "./learning-pack-v2.ts";
 import { NOTE_ANALYSIS_SLICE_OVERLAP_LOGICAL } from "./note.ts";
 import { renderReviewPackPrompt, reviewPackJsonSchema, reviewPackSchema, sizeTextOf } from "./review-pack.ts";
 import { reviewPackPreviewDataSchema } from "./review-pack-preview.ts";

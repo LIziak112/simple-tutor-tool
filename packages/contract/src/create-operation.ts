@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { wrongPracticeRequestSchema } from "./attempt.ts";
+import { wrongPracticeRequestSchema } from "./wrong-practice.ts";
 
 export const createOperationIdSchema = z.uuid();
 export const replayableWrongPracticeRequestSchema =

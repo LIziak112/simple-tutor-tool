@@ -18,7 +18,6 @@ import type {
   SlotsPublicStructure,
 } from "./answer-kinds/types.ts";
 
-export * from "./answer-kinds/types.ts";
 
 function queueOptionLabel(index: number): string {
   return index >= 0 && index < 26

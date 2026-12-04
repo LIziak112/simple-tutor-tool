@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { teacherLoginNameSchema } from "./auth.ts";
-import { importCommitDataSchema, importPreviewDataSchema } from "./content-api.ts";
+import { importCommitDataSchema, importPreviewDataSchema } from "./import-api.ts";
 
 /** 共享文件名：禁止路径分隔符、`.` / `..` 与 NUL，防路径穿越 */
 export const sharedFilenameSchema = z

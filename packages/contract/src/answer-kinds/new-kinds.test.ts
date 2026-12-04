@@ -5,20 +5,8 @@ import type {
   ResponseStudentAnswer,
   StudentAnswer,
 } from "../grading.ts";
-import {
-  type AnswerKindBehaviorTable,
-  answerKindBehaviors,
-  countResponseWords,
-  dispatchBehavior,
-  dispatchIsAnswered,
-  emptyPublicStructure,
-  inspectShapeOfAnswer,
-  type MatchingPublicStructure,
-  matchingPublicStructureOf,
-  type OrderingPublicStructure,
-  orderingPublicStructureOf,
-  type PublicStructureByKind,
-} from "../answer-kinds.ts";
+import type { AnswerKindBehaviorTable, MatchingPublicStructure, OrderingPublicStructure, PublicStructureByKind } from "../answer-kinds/types.ts";
+import { answerKindBehaviors, countResponseWords, dispatchBehavior, dispatchIsAnswered, emptyPublicStructure, inspectShapeOfAnswer, matchingPublicStructureOf, orderingPublicStructureOf } from "../answer-kinds.ts";
 
 // ---------- 编译期负例（@ts-expect-error 带原因；tsc 消费，运行时零执行） ----------
 

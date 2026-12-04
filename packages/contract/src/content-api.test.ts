@@ -1,5 +1,38 @@
 import { describe, expect, it } from "vitest";
-import { contentTreeOkSchema, contentTreeSchema, importBatchDataSchema, importCommitDataSchema, importCommitOkSchema, importCommitRequestSchema, importLintErrorBodySchema, importPreviewBatchDataSchema, importPreviewBatchRequestSchema, importPreviewDataSchema, importPreviewOkSchema, importPreviewRequestSchema, importSummarySchema, lectureDetailSchema, materialDeleteDataSchema, materialDetailSchema, materialUpdateDataSchema, materialUpdateRequestSchema, questionGroupDeleteDataSchema, questionGroupDetailSchema, questionGroupUpdateDataSchema, studentLectureDetailOkSchema, studentLectureDetailQuerySchema, studentLectureDetailSchema, studentLectureListOkSchema, studentLectureSummarySchema } from "./content-api.ts";
+import {
+  contentTreeOkSchema,
+  contentTreeSchema,
+  lectureDetailSchema,
+} from "./content-api.ts";
+import {
+  importBatchDataSchema,
+  importCommitDataSchema,
+  importCommitOkSchema,
+  importCommitRequestSchema,
+  importLintErrorBodySchema,
+  importPreviewBatchDataSchema,
+  importPreviewBatchRequestSchema,
+  importPreviewDataSchema,
+  importPreviewOkSchema,
+  importPreviewRequestSchema,
+  importSummarySchema,
+} from "./import-api.ts";
+import {
+  materialDeleteDataSchema,
+  materialDetailSchema,
+  materialUpdateDataSchema,
+  materialUpdateRequestSchema,
+  questionGroupDeleteDataSchema,
+  questionGroupDetailSchema,
+  questionGroupUpdateDataSchema,
+} from "./material.ts";
+import {
+  studentLectureDetailOkSchema,
+  studentLectureDetailQuerySchema,
+  studentLectureDetailSchema,
+  studentLectureListOkSchema,
+  studentLectureSummarySchema,
+} from "./student-course-api.ts";
 
 /**
  * 内容导入 API 契约测试（T1.10）：请求体校验（markdown/filename 非空、courseId 可选 UUID）、
