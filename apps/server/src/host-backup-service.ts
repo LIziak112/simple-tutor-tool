@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { BACKUP_KEEP_COUNT, BACKUP_MAX_UPLOAD_BYTES, type BackupRestoreResult, type BackupSnapshotList } from '@tutor/contract';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import type { HostBlobErasure } from './host-blob-erasure.js';
-import type { MultiKernelHostBundle } from './multikernel-routes.js';
+import type { MultiKernelHostBundle } from './multikernel-coordinator.js';
 import { createLearningPackZip, type LearningPackZipEntry } from './learning-pack-zip.js';
 
 const SNAPSHOT_NAME = /^ownclass-[0-9T-]+-[0-9a-f-]+\.zip$/;
