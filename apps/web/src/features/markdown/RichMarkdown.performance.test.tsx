@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@/test/render-with-portal";
-import { BlankAnswersProvider } from "./BlankAnswersContext";
+import { DirectiveSessionProvider } from "./directives/session-context";
 import { richMarkdownRemarkPlugins } from "./pipeline";
 import { RichMarkdown } from "./RichMarkdown";
 
@@ -34,28 +34,28 @@ it("相同题面下外层填空值、禁用态和回调更新仍传入输入控�
   const before = vi.fn();
   const after = vi.fn();
   const view = render(
-    <BlankAnswersProvider
-      state={{ values: ["原值"], disabled: false, onChange: before }}
+    <DirectiveSessionProvider
+      fill={{ values: ["原值"], disabled: false, onChange: before }}
     >
       <RichMarkdown source="填写 [[]]" />
-    </BlankAnswersProvider>,
+    </DirectiveSessionProvider>,
   );
   expect(screen.getByRole("textbox")).toHaveValue("原值");
   view.rerender(
-    <BlankAnswersProvider
-      state={{ values: ["新值"], disabled: true, onChange: after }}
+    <DirectiveSessionProvider
+      fill={{ values: ["新值"], disabled: true, onChange: after }}
     >
       <RichMarkdown source="填写 [[]]" />
-    </BlankAnswersProvider>,
+    </DirectiveSessionProvider>,
   );
   expect(screen.getByRole("textbox")).toHaveValue("新值");
   expect(screen.getByRole("textbox")).toBeDisabled();
   view.rerender(
-    <BlankAnswersProvider
-      state={{ values: ["新值"], disabled: false, onChange: after }}
+    <DirectiveSessionProvider
+      fill={{ values: ["新值"], disabled: false, onChange: after }}
     >
       <RichMarkdown source="填写 [[]]" />
-    </BlankAnswersProvider>,
+    </DirectiveSessionProvider>,
   );
   fireEvent.change(screen.getByRole("textbox"), {
     target: { value: "编辑值" },

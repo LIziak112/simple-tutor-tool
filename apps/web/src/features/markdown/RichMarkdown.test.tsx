@@ -8,7 +8,7 @@ import {
   DirectiveTextHost,
 } from "./directives";
 import { RichMarkdown } from "./RichMarkdown";
-import { renderMd } from "./test-support/render-md";
+const renderMd = (source: string) => render(<RichMarkdown source={source} />);
 
 /**
  * RichMarkdown 组件测试（T1.8 验收项）：

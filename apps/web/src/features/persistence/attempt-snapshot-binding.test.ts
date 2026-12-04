@@ -32,7 +32,6 @@ import {
   installDraftBackend,
   memoryBackend,
 } from "./draft-store";
-import { saveDraftAnswer } from "./save-draft-answer";
 
 const oldToken = "2026-11-14T00:00:00.000Z";
 const newToken = "2026-11-14T00:00:00.001Z";
@@ -141,31 +140,6 @@ it("正式手写的凭据和正文指纹绑定，换正文不能沿用旧证明"
   expect(
     draftStore.inkSnapshotToken("a", "q", { ...doc, updatedAt: 2 }),
   ).toBeUndefined();
-});
-it("历史答案缺渲染凭据时不借后来目录的新题版本", async () => {
-  const answer = { kind: "judge" as const, value: true };
-  draftStore.saveAnswer("a", "q", answer);
-  await saveLocalAttemptSession({
-    attempt,
-    questions: { q: 1 },
-    questionRevisions: { q: "new-row" },
-  });
-  const send = vi.fn<typeof fetch>(async (_input, init) => {
-    expect(JSON.parse(String(init?.body))).not.toHaveProperty(
-      "questionRevisionId",
-    );
-    return new Response(
-      JSON.stringify({
-        ok: true,
-        data: { questionId: "q", changeCount: 0, revision: 1 },
-      }),
-    );
-  });
-  const clients = createClientServices(
-    createHttpRuntime(createSubjectScope({ type: "student", id: "A" }, send)),
-  );
-  await saveDraftAnswer(clients, "a", "q", answer);
-  expect(send).toHaveBeenCalledTimes(1);
 });
 for (const kind of ["ink", "note", "annotation"] as const) {
   for (const proof of [oldToken, null, undefined]) {

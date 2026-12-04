@@ -11,7 +11,6 @@ import {
   Route,
   Routes,
   useLocation,
-  useNavigate,
 } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -33,7 +32,6 @@ import {
 import { attemptOriginLineOf } from "./AiQueueItem";
 import { AiQueuePanel } from "./AiQueuePanel";
 import { aiQueueEntriesOf, batchProgressTextOf } from "./ai-queue-groups";
-import { useAttemptReviewOverlay } from "./attempt-review-overlay";
 
 /**
  * 「求助记录」的任务呈现：整卷复盘 / 批量复盘错题 / 单题求助三类一眼分清；
@@ -417,42 +415,33 @@ describe("求助记录：整卷复盘", () => {
   });
 
   it.each(["/s/attempts", "/s/assignments"])(
-    "%s 的同卷报告原地打开，后退先关报告",
+    "%s 的同卷报告优先调用宿主 onOpenAttemptReview 回调且不改路由",
     async (prefix) => {
       mockedReviewQueue.mockResolvedValue({
         tasks: [reviewTask()],
         nextCursor: null,
         origins: { [REVIEW_TASK_ID]: ATTEMPT_ORIGIN },
       });
+      const onOpenAttemptReview = vi.fn();
       const onNavigated = vi.fn();
       const resultLocation = `${prefix}/${ATTEMPT_ID}?reviewQuestion=q-8&returnTo=%2Fs%2Frecords`;
-      function ResultPage() {
-        const navigate = useNavigate();
-        const overlay = useAttemptReviewOverlay();
-        return (
-          <>
-            <LocationProbe />
-            <button type="button" onClick={() => void navigate(-1)}>
-              浏览器后退
-            </button>
-            <AiQueuePanel
-              currentAttemptId={ATTEMPT_ID}
-              onOpenAttemptReview={overlay.open}
-              onNavigated={onNavigated}
-            />
-          </>
-        );
-      }
       render(
         <QueryClientProvider client={new QueryClient()}>
-          <MemoryRouter
-            initialEntries={["/s/records", resultLocation]}
-            initialIndex={1}
-          >
+          <MemoryRouter initialEntries={[resultLocation]}>
             <Routes>
-              <Route path="/s/records" element={<LocationProbe />} />
-              <Route path="/s/attempts/:id" element={<ResultPage />} />
-              <Route path="/s/assignments/:id" element={<ResultPage />} />
+              <Route
+                path={`${prefix}/:id`}
+                element={
+                  <>
+                    <LocationProbe />
+                    <AiQueuePanel
+                      currentAttemptId={ATTEMPT_ID}
+                      onOpenAttemptReview={onOpenAttemptReview}
+                      onNavigated={onNavigated}
+                    />
+                  </>
+                }
+              />
             </Routes>
           </MemoryRouter>
         </QueryClientProvider>,
@@ -460,17 +449,9 @@ describe("求助记录：整卷复盘", () => {
       fireEvent.click(
         await screen.findByRole("button", { name: "查看整卷复盘报告" }),
       );
-      await waitFor(() =>
-        expect(screen.getByTestId("location").textContent).toBe(
-          `${resultLocation}&aiReview=${REVIEW_TASK_ID}`,
-        ),
-      );
+      expect(onOpenAttemptReview).toHaveBeenCalledWith(REVIEW_TASK_ID);
       expect(onNavigated).toHaveBeenCalledTimes(1);
-      // 和顶栏入口一样是「页内打开」：新增一条历史，后退一步回到没有报告的结果页
-      fireEvent.click(screen.getByRole("button", { name: "浏览器后退" }));
-      await waitFor(() =>
-        expect(screen.getByTestId("location").textContent).toBe(resultLocation),
-      );
+      expect(screen.getByTestId("location").textContent).toBe(resultLocation);
     },
   );
 

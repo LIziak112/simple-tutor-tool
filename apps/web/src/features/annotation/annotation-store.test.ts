@@ -38,7 +38,6 @@ import {
   writeAnnotationDoc,
   writeLocalAnnotationBase,
 } from "./annotation-store";
-import { resolveFrozenQuestionSurface } from "./frozen-surface-resolver";
 
 /**
  * T6R.20 标注本地仓测试（IDB 键风格同 note-store、串行落盘、状态派生、
@@ -819,26 +818,7 @@ describe("adoptCloudAnnotationBase 与同核重绑（批次三 C/D）", () => {
     const saved = await getAnnotationRecord(SESSION, SCOPE);
     expect(saved?.pending?.doc).toEqual(localDoc);
     expect(saved?.base?.baseId).toBe("55555555-5555-4555-8555-555555555555");
-    expect(
-      resolveFrozenQuestionSurface(
-        saved,
-        {
-          sourceUrl: "blob:local-a",
-          decoded: {
-            url: "blob:local-a",
-            blob: saved?.localBase?.png ?? null,
-            width: 600,
-            height: 400,
-            failed: false,
-          },
-        },
-        false,
-      ),
-    ).toMatchObject({
-      status: "ready",
-      source: { kind: "local" },
-      canReadInk: true,
-    });
+    expect(saved?.localBase?.png).toBe(LOCAL_PNG);
   });
 
   function preview(

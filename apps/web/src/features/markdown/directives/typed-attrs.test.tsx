@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { screen } from "@/test/render-with-portal";
-import { renderMd } from "../test-support/render-md";
+import { render, screen } from "@/test/render-with-portal";
+import { RichMarkdown } from "../RichMarkdown";
+
+const renderMd = (source: string) => render(<RichMarkdown source={source} />);
 
 /**
  * T7.2 宿主消费 Zod 属性解析（类型化 props）：

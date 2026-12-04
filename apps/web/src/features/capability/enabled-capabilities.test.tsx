@@ -6,7 +6,6 @@ import {
   useEnabledCapabilities,
 } from "@/features/capability/enabled-capabilities";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
-import { renderMd } from "@/features/markdown/test-support/render-md";
 import { prepareQuestion } from "@/features/question-display/prepare-question";
 import { finalView } from "@/features/question-display/views/final";
 import { fireEvent, render, screen } from "@/test/render-with-portal";
@@ -22,6 +21,8 @@ vi.mock("mathlive", () => {
   return { MathfieldElement: FakeMathfield };
 });
 vi.mock("mathlive/fonts.css", () => ({}));
+
+const renderMd = (source: string) => render(<RichMarkdown source={source} />);
 
 const STEPS_MD = `::::steps
 :::step{title="第一步"}

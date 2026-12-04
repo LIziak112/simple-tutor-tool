@@ -1,8 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@/test/render-with-portal";
-import { BlankAnswersProvider } from "../BlankAnswersContext";
 import { RichMarkdown } from "../RichMarkdown";
-import { renderMd } from "../test-support/render-md";
+const renderMd = (source: string) => render(<RichMarkdown source={source} />);
 // 旧导入路径（兼容层）：探针刻意经 shim 取 useDirectiveTelemetry，
 // 与 canonical 导入比对同一引用——锁定 re-export 不是平行副本
 import { useDirectiveTelemetry as useLegacyTelemetry } from "./expand-context";
@@ -92,9 +91,9 @@ describe("DirectiveSessionContext（T7.3）", () => {
   it("填空 Provider 包 RichMarkdown：输入回显 values[i]，onChange 按空序上报", () => {
     const state = fillState({ values: ["42"] });
     render(
-      <BlankAnswersProvider state={state}>
+      <DirectiveSessionProvider fill={state}>
         <RichMarkdown source="计算：$40+2=$ [[42]]。" />
-      </BlankAnswersProvider>,
+      </DirectiveSessionProvider>,
     );
     const input = screen.getByTestId("blank-1");
     expect((input as HTMLInputElement).value).toBe("42");
@@ -105,12 +104,12 @@ describe("DirectiveSessionContext（T7.3）", () => {
   it("内层遥测 Provider 不覆盖外层填空状态（题卡外层 → RichMarkdown 内层嵌套）", () => {
     const events: DirectiveTelemetryInfo[] = [];
     render(
-      <BlankAnswersProvider state={fillState({ values: ["7"] })}>
+      <DirectiveSessionProvider fill={fillState({ values: ["7"] })}>
         <RichMarkdown
           source={`${FOLD_MD}\n\n计算：$3+4=$ [[7]]。`}
           onDirectiveTelemetry={(event) => events.push(event)}
         />
-      </BlankAnswersProvider>,
+      </DirectiveSessionProvider>,
     );
     // 外层 fill 穿透内层遥测 Provider：输入框仍在且显示外层值
     expect((screen.getByTestId("blank-1") as HTMLInputElement).value).toBe("7");
@@ -122,14 +121,14 @@ describe("DirectiveSessionContext（T7.3）", () => {
   it("填空与遥测同时工作：事件字段与 T4.0b 形态逐字段一致（含 reveal 的 step）", () => {
     const events: DirectiveTelemetryInfo[] = [];
     render(
-      <BlankAnswersProvider state={fillState({ values: ["7"] })}>
+      <DirectiveSessionProvider fill={fillState({ values: ["7"] })}>
         <RichMarkdown
           source={[FOLD_MD, "", STEPS_MD, "", "计算：$3+4=$ [[7]]。"].join(
             "\n",
           )}
           onDirectiveTelemetry={(event) => events.push(event)}
         />
-      </BlankAnswersProvider>,
+      </DirectiveSessionProvider>,
     );
     expect((screen.getByTestId("blank-1") as HTMLInputElement).value).toBe("7");
     fireEvent.click(screen.getByRole("button", { name: "看细节" }));
@@ -143,9 +142,9 @@ describe("DirectiveSessionContext（T7.3）", () => {
 
   it("只读态（结果视图契约）：disabled=true 时填空输入禁用", () => {
     render(
-      <BlankAnswersProvider state={fillState({ disabled: true })}>
+      <DirectiveSessionProvider fill={fillState({ disabled: true })}>
         <RichMarkdown source="填空：[[答案]]。" />
-      </BlankAnswersProvider>,
+      </DirectiveSessionProvider>,
     );
     expect((screen.getByTestId("blank-1") as HTMLInputElement).disabled).toBe(
       true,
@@ -240,14 +239,12 @@ function slotsState(
 }
 
 describe("DirectiveSessionContext slots 子命名空间（UA-02，§8.2）", () => {
-  it("BlankAnswersProvider 内部委托 slots：slots 命名空间可读、fill 不再由其提供", () => {
+  it("DirectiveSessionProvider slots 提供时：slots 命名空间可读、fill 保持缺省", () => {
     render(
-      <BlankAnswersProvider state={fillState({ values: ["甲"] })}>
+      <DirectiveSessionProvider slots={slotsState("fill", ["甲"], () => {})}>
         <SlotsProbe />
-      </BlankAnswersProvider>,
+      </DirectiveSessionProvider>,
     );
-    // 委托后：slots 命名空间可读（scopeId 缺省 "fill"），fill 不再提供——
-    // 避免 fill/slots 双供冲突诊断；fill 的直接提供方不受影响（见下例）
     expect(screen.getByTestId("slots-probe").getAttribute("data-slots")).toBe(
       "fill",
     );
@@ -330,8 +327,8 @@ describe("DirectiveSessionContext slots 子命名空间（UA-02，§8.2）", () 
     // 中性 slots（公开底图语义）——就近 Provider 优先，内层输入为空且阻断更新
     const outerChange = vi.fn();
     render(
-      <BlankAnswersProvider
-        state={fillState({ values: ["真实答案"], onChange: outerChange })}
+      <DirectiveSessionProvider
+        slots={slotsState("fill", ["真实答案"], outerChange)}
       >
         <RichMarkdown source="外层真实题：[[ ]]" />
         <DirectiveSessionProvider
@@ -343,7 +340,7 @@ describe("DirectiveSessionContext slots 子命名空间（UA-02，§8.2）", () 
         >
           <RichMarkdown source="内层公开副本：[[ ]]" />
         </DirectiveSessionProvider>
-      </BlankAnswersProvider>,
+      </DirectiveSessionProvider>,
     );
     const inputs = screen.getAllByTestId("blank-1");
     expect((inputs[0] as HTMLInputElement).value).toBe("真实答案");
@@ -366,12 +363,12 @@ describe("DirectiveSessionContext slots 子命名空间（UA-02，§8.2）", () 
             <RichMarkdown source="内层：[[ ]]" />
           </DirectiveSessionProvider>
         </DirectiveSessionProvider>
-        <BlankAnswersProvider state={fillState({ values: ["slots 外层值"] })}>
+        <DirectiveSessionProvider slots={slotsState("fill", ["slots 外层值"], () => {})}>
           <RichMarkdown source="slots 外层：[[ ]]" />
           <DirectiveSessionProvider slots={null}>
             <RichMarkdown source="内层二：[[ ]]" />
           </DirectiveSessionProvider>
-        </BlankAnswersProvider>
+        </DirectiveSessionProvider>
       </>,
     );
     expect(
@@ -474,9 +471,9 @@ describe("DirectiveSessionContext slots 子命名空间（UA-02，§8.2）", () 
     const onChange = vi.fn();
     const stem = Array.from({ length: N }, () => "[[ ]]").join("，");
     render(
-      <BlankAnswersProvider state={fillState({ values, onChange })}>
+      <DirectiveSessionProvider slots={slotsState("fill", values, onChange)}>
         <RichMarkdown source={stem} />
-      </BlankAnswersProvider>,
+      </DirectiveSessionProvider>,
     );
     for (let i = 0; i < N; i++) {
       expect(
