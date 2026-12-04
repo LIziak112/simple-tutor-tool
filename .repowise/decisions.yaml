@@ -77,3 +77,59 @@ decisions:
   evidence:
   - AGENTS.md
   - scripts/check-deps.mjs
+- id: f11a9c408e2b47d19a6305c8e2104b11
+  title: 前端 v11 四层单向边界、零桶文件与中文人话微文案
+  decision: apps/web/src/components/ui（L1）与 apps/web/src/components/patterns（L2）禁止反向依赖 apps/web/src/features（L3）；全仓严禁新建目录聚合导出桶文件（Barrel
+    Files）；面向师生的微文案统一收口至 apps/web/src/lib/copy.ts，禁止向界面暴露底层工程术语。
+  reason: 防止前端组件分层腐化、打包体积膨胀及工程黑话外泄到师生界面。
+  scope:
+  - apps/web/src/components/patterns
+  - apps/web/src/components/ui
+  - apps/web/src/features
+  - apps/web/src/kernel
+  - apps/web/src/lib/copy.ts
+  currency: active
+  source: human
+  accepted_at: '2026-12-04T04:00:00.000000'
+  accepted_by: LIziak112
+  evidence:
+  - AGENTS.md
+  - docs/OwnClass-v9-Merge-Architecture-Plan.md
+- id: a72d5e914c034f82b8d190e47c326a22
+  title: 手写视口零漂移保护、护眼纸底与双端触控笔平权
+  decision: PaperPresentation.tsx 整条祖先容器链（含 UnifiedAppShell、PageShellContainer、SplitWorkbench、SectionCard）严禁设置
+    transform、filter、backdrop-filter 或 contain；深色模式下手写画布保持 --paper-surface 为暖白纸色（#F1EFE9）；iPad Apple Pencil
+    与安卓触控笔同等作为一等公民支持，粗指针热区不小于 44x44px。
+  reason: 防止 fixed 手写层发生视口坐标偏移、暗色背景吞噬墨迹对比度或安卓触控笔防误触失效。
+  scope:
+  - apps/web/src/components/patterns
+  - apps/web/src/components/shell
+  - apps/web/src/features/annotation
+  - apps/web/src/features/ink
+  - apps/web/src/kernel
+  - packages/kits/ink-kit
+  currency: active
+  source: human
+  accepted_at: '2026-12-04T04:00:00.000000'
+  accepted_by: LIziak112
+  evidence:
+  - AGENTS.md
+  - docs/OwnClass-v9-Merge-Architecture-Plan.md
+- id: c94b8f120d654e3981a274f65b908d33
+  title: 退役归并目录冻结（禁止刷分式翻修）
+  decision: extensions、apps/authoring-studio 及 apps/web/src/features/{attempt,answering,teacher-attempts}
+    属于待归并退役目录，未经明确指令禁止对其做机械重构或新增业务依赖。
+  reason: 避免将研发与重构预算浪费在零入度或即将淘汰的历史遗留模块上。
+  scope:
+  - apps/authoring-studio
+  - apps/web/src/features/answering
+  - apps/web/src/features/attempt
+  - apps/web/src/features/teacher-attempts
+  - extensions
+  currency: active
+  source: human
+  accepted_at: '2026-12-04T04:00:00.000000'
+  accepted_by: LIziak112
+  evidence:
+  - .repowise/components.yaml
+  - AGENTS.md
