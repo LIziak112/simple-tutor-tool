@@ -28,6 +28,7 @@ import { Button } from "../components/ui/button.js";
 import { Input } from "../components/ui/input.js";
 import { Skeleton } from "../components/ui/skeleton.js";
 import { RichMarkdown } from "../features/markdown/RichMarkdown.js";
+import { useOptionalPortalRuntime } from "../features/runtime/portal-runtime.js";
 import { useStudentWorkspace } from "../features/student/student-workspace-layout.js";
 import { KernelAiCompanionPanel } from "./KernelAiCompanionPanel.js";
 import { type KernelInkDoc, KernelInkPad } from "./KernelInkPad.js";
@@ -53,6 +54,11 @@ type TeacherAttemptRouteState =
  */
 export function KernelTeacherAttemptDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const runtime = useOptionalPortalRuntime();
+  const dataHref = runtime ? runtime.routes.management("data") : "/t/data";
+  const pendingQueueHref = runtime
+    ? runtime.routes.management("data/pending")
+    : "/t/data/pending";
   const [state, setState] = useState<TeacherAttemptRouteState>({
     kind: "loading",
   });
@@ -150,7 +156,7 @@ export function KernelTeacherAttemptDetailPage() {
             className="h-9 max-md:min-h-11 pointer-coarse:min-h-11"
             asChild
           >
-            <Link to="/t/data">
+            <Link to={dataHref}>
               <ArrowLeft aria-hidden className="size-4" />
               返回数据页
             </Link>
@@ -169,6 +175,9 @@ export function KernelTeacherAttemptDetailPage() {
       portal="teacher"
       runIdOverride={state.resolvedRunId}
       attemptMeta={state.meta}
+      backHref={dataHref}
+      backLabel="返回数据页"
+      pendingQueueHref={pendingQueueHref}
     />
   );
 }

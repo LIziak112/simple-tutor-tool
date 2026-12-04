@@ -5,15 +5,17 @@ import {
   kernelAssignmentAttemptSchema,
   studentAttemptContextSchema,
   type KernelAssignmentAttempt,
-  type StudentRecordRow,
   type StudentCourseItem,
+  type StudentRecordRow,
 } from "@tutor/contract";
 import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 import { AttemptStickyActionBar } from "@/components/patterns/AttemptStickyActionBar";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { usePortalRuntime } from "@/features/runtime/portal-runtime";
+import { Skeleton } from "@/components/ui/skeleton";
+import { type PortalRoutes, usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { recordsReturnTarget } from "@/features/student/record-review-navigation";
 import { studentCoursesKey } from "@/features/student/student-queries";
 import { useStudentWorkspace } from "@/features/student/student-workspace-layout";
@@ -29,12 +31,22 @@ function validRunId(value: string): value is RunId {
 const unitEndpoint = (courseId: string, unitId: string) =>
   `/api/student/courses/${encodeURIComponent(courseId)}/units/${encodeURIComponent(unitId)}`;
 
-function courseAction(endpoint: string, action: "attempt" | "submit", signal: AbortSignal, runId?: string) {
-  return callApiData(kernelAssignmentAttemptSchema, () => fetch(`${endpoint}/${action}`, {
-    credentials: "include", method: "POST", signal,
-    headers: { ...studentHeaders, "content-type": "application/json" },
-    body: JSON.stringify(runId === undefined ? {} : { runId }),
-  }));
+function courseAction(
+  endpoint: string,
+  action: "attempt" | "submit" | "redo",
+  signal: AbortSignal,
+  runId?: string,
+  querySuffix = "",
+) {
+  return callApiData(kernelAssignmentAttemptSchema, () =>
+    fetch(`${endpoint}/${action}${querySuffix}`, {
+      credentials: "include",
+      method: "POST",
+      signal,
+      headers: { ...studentHeaders, "content-type": "application/json" },
+      body: JSON.stringify(runId === undefined ? {} : { runId }),
+    }),
+  );
 }
 
 function PersonalRun({
@@ -130,6 +142,147 @@ export function PersonalCourseUnitPage() {
   const { routes } = usePortalRuntime();
   return <CourseEntry key={`${id}:${unitId}`} courseId={id} unitId={unitId}
     backHref={routes.learning(id ? `courses/${encodeURIComponent(id)}` : "courses")} />;
+}
+
+function lessonBackHref(routes: PortalRoutes, id: string, courseId: string | null) {
+  const suffix = courseId ? `?courseId=${encodeURIComponent(courseId)}` : "";
+  if (id) return routes.learning(`lectures/${encodeURIComponent(id)}/lesson${suffix}`);
+  return routes.learning(courseId ? `courses/${encodeURIComponent(courseId)}` : "lectures");
+}
+
+function LessonErrorCard({ message, backHref }: { message: string; backHref: string }) {
+  return (
+    <PageShellContainer width="reading" className="my-8 space-y-3 rounded-xl border border-[var(--status-danger-border)] bg-card p-6 text-sm shadow-[var(--card-shadow)]">
+      <div className="font-medium text-destructive" role="alert">加载失败：{message}</div>
+      <Button asChild variant="outline" size="sm">
+        <Link to={backHref}>返回讲练概览</Link>
+      </Button>
+    </PageShellContainer>
+  );
+}
+
+function LessonRunProgress({ attemptNo, submitted }: { attemptNo: number; submitted: boolean }) {
+  return (
+    <span className="flex flex-wrap items-center gap-2">
+      <span className="font-medium text-foreground">第 {attemptNo} 次作答</span>
+      {submitted ? (
+        <Badge variant="success" role="status">已交卷，当前为只读结果</Badge>
+      ) : (
+        <span className="text-xs text-muted-foreground">各题保存提交后，点击右侧按钮确认整卷交卷</span>
+      )}
+    </span>
+  );
+}
+
+function LessonRunActions({
+  attempt, busy, onAct,
+}: {
+  attempt: KernelAssignmentAttempt;
+  busy: boolean;
+  onAct: (action: "submit" | "redo") => void;
+}) {
+  if (attempt.submittedAt === null) {
+    return (
+      <Button type="button" disabled={busy || !attempt.allowedActions.submit} onClick={() => onAct("submit")}>
+        {busy ? "正在交卷…" : "确认交卷"}
+      </Button>
+    );
+  }
+  if (!attempt.allowedActions.redo) return null;
+  return (
+    <Button type="button" variant="outline" disabled={busy} onClick={() => onAct("redo")}>
+      {busy ? "正在开始…" : "再做一次"}
+    </Button>
+  );
+}
+
+function LessonRunFooter({
+  attempt, busy, errorMessage, onAct,
+}: {
+  attempt: KernelAssignmentAttempt;
+  busy: boolean;
+  errorMessage?: string | undefined;
+  onAct: (action: "submit" | "redo") => void;
+}) {
+  return (
+    <AttemptStickyActionBar
+      variant="fixed-bottom"
+      progressText={<LessonRunProgress attemptNo={attempt.attemptNo} submitted={attempt.submittedAt !== null} />}
+      noticesSlot={errorMessage ? <p className="text-destructive" role="alert">{errorMessage}</p> : undefined}
+      actionsSlot={<LessonRunActions attempt={attempt} busy={busy} onAct={onAct} />}
+    />
+  );
+}
+
+function LessonRunSession({ id, querySuffix, backHref }: { id: string; querySuffix: string; backHref: string }) {
+  const { signal, subject } = usePortalRuntime();
+  const cache = useQueryClient();
+  const [generation, setGeneration] = useState(0);
+  const endpoint = `/api/student/lectures/${encodeURIComponent(id)}/lesson`;
+  const lessonKey = ["student", "personal-lesson-attempt", subject?.id, id, querySuffix] as const;
+  const lesson = useQuery({
+    queryKey: lessonKey,
+    staleTime: 0,
+    retry: false,
+    queryFn: ({ signal: querySignal }) => courseAction(endpoint, "attempt", querySignal, undefined, querySuffix),
+  });
+  const act = useMutation({
+    mutationFn: (vars: { action: "submit" | "redo"; runId: string }) =>
+      courseAction(endpoint, vars.action, signal, vars.runId, querySuffix),
+    onSuccess: (updated) => {
+      cache.setQueryData(lessonKey, updated);
+      setGeneration((value) => value + 1);
+      void cache.invalidateQueries({ queryKey: studentCoursesKey });
+      void cache.invalidateQueries({ queryKey: ["student", "records"] });
+      void cache.invalidateQueries({ queryKey: ["student", "lesson"] });
+    },
+  });
+  if (lesson.isPending) {
+    return (
+      <div className="mx-auto max-w-[880px] space-y-4 py-8" role="status">
+        <p className="text-sm text-muted-foreground">正在打开边学边练工作区…</p>
+        <Skeleton className="h-32 w-full rounded-xl" />
+        <Skeleton className="h-44 w-full rounded-xl" />
+      </div>
+    );
+  }
+  if (lesson.isError) return <LessonErrorCard message={lesson.error.message} backHref={backHref} />;
+  const attempt = lesson.data;
+  return (
+    <div aria-label="讲练交卷状态">
+      <KernelRunPage
+        key={`${attempt.runId}:${generation}`}
+        portal="student"
+        runIdOverride={attempt.runId}
+        reviewAttemptId={attempt.attemptId}
+        readOnly={attempt.submittedAt !== null}
+        headerTitle="边学边练"
+        headerSubtitle={`第 ${attempt.attemptNo} 次作答`}
+        backHref={backHref}
+        backLabel="返回讲练概览"
+        hasFixedBottomBar
+        onCommandComplete={() => { void lesson.refetch(); }}
+      />
+      <LessonRunFooter
+        attempt={attempt}
+        busy={act.isPending}
+        errorMessage={act.error?.message}
+        onAct={(action) => act.mutate({ action, runId: attempt.runId })}
+      />
+    </div>
+  );
+}
+
+export function PersonalLessonRunPage() {
+  useStudentWorkspace();
+  const { id = "" } = useParams<{ id: string }>();
+  const [search] = useSearchParams();
+  const { routes } = usePortalRuntime();
+  const courseId = search.get("courseId");
+  const querySuffix = courseId ? `?courseId=${encodeURIComponent(courseId)}` : "";
+  const backHref = lessonBackHref(routes, id, courseId);
+  if (!id) return <LessonErrorCard message="缺少讲义 ID。" backHref={backHref} />;
+  return <LessonRunSession key={`${id}:${querySuffix}`} id={id} querySuffix={querySuffix} backHref={backHref} />;
 }
 
 function attemptTitle(record: StudentRecordRow) {

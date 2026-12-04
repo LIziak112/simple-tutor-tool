@@ -67,6 +67,9 @@ export function PortalRuntimeProvider({
     </RuntimeContext.Provider>
   );
 }
+export function useOptionalPortalRuntime(): PortalRuntime | null {
+  return useContext(RuntimeContext);
+}
 export function usePortalRuntime(): PortalRuntime {
   const runtime = useContext(RuntimeContext);
   if (runtime === null) throw new Error("领域引擎缺少门户宿主");

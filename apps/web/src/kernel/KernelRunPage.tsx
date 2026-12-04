@@ -41,6 +41,7 @@ export interface KernelRunPageProps {
   readonly headerSubtitle?: ReactNode | undefined;
   readonly backHref?: string | undefined;
   readonly backLabel?: string | undefined;
+  readonly pendingQueueHref?: string | undefined;
   readonly hasFixedBottomBar?: boolean | undefined;
 }
 
@@ -57,6 +58,7 @@ export function KernelRunPage({
   headerSubtitle,
   backHref,
   backLabel,
+  pendingQueueHref,
   hasFixedBottomBar,
 }: KernelRunPageProps) {
   const { runId: routeRunId } = useParams<{ runId: string }>();
@@ -149,6 +151,9 @@ export function KernelRunPage({
             client={client}
             initialView={state.data.initialView}
             attemptMeta={attemptMeta}
+            backHref={backHref}
+            backLabel={backLabel}
+            pendingQueueHref={pendingQueueHref}
           />
         );
       }

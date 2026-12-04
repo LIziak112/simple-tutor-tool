@@ -46,8 +46,10 @@ export const personalRoutes = (() => {
   const PersonalStudentLessonLandingPage = lazy(
     () => import("../../pages/student/StudentLessonLandingPage"),
   );
-  const PersonalStudentLessonPage = lazy(
-    () => import("../../pages/student/StudentLessonPage"),
+  const PersonalStudentLessonPage = lazy(() =>
+    import("./PersonalLearningWorkspace").then((module) => ({
+      default: module.PersonalLessonRunPage,
+    })),
   );
   const PersonalStudentRecordsPage = lazy(
     () => import("../../pages/student/StudentRecordsPage"),
@@ -81,7 +83,7 @@ export const personalRoutes = (() => {
   );
   const PersonalDataPage = lazy(() => import("../../pages/teacher/DataPage"));
   const PersonalAttemptDetailPage = lazy(
-    () => import("../../pages/teacher/AttemptDetailPage"),
+    () => import("../../pages/teacher/TeacherGradingPage"),
   );
   const PersonalPendingMarkQueuePage = lazy(
     () => import("../../pages/teacher/PendingMarkQueuePage"),

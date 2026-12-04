@@ -45,6 +45,9 @@ export interface KernelTeacherGradingWorkspaceProps {
   readonly client: OwnClassKernelClient;
   readonly initialView?: ProjectedView | undefined;
   readonly attemptMeta?: TeacherAttemptDetailData | null | undefined;
+  readonly backHref?: string | undefined;
+  readonly backLabel?: string | undefined;
+  readonly pendingQueueHref?: string | undefined;
 }
 
 const SHARED_BLOCK_REGISTRY = createReactBlockRegistry();
@@ -222,6 +225,9 @@ export function KernelTeacherGradingWorkspace({
   client,
   initialView,
   attemptMeta,
+  backHref,
+  backLabel,
+  pendingQueueHref,
 }: KernelTeacherGradingWorkspaceProps) {
   const [view, setView] = useState<ProjectedView | null>(() => (initialView?.runId === runId ? initialView : null));
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -345,11 +351,11 @@ export function KernelTeacherGradingWorkspace({
       <header className="flex flex-col gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-4 shadow-[var(--card-shadow)] sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <Link
-            to="/t/data"
+            to={backHref ?? '/t/data'}
             className="inline-flex h-8 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg border border-[var(--border-control)] bg-background px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
           >
             <ArrowLeft aria-hidden className="size-3.5" />
-            返回数据页
+            {backLabel ?? '返回数据页'}
           </Link>
           <div className="flex flex-wrap items-center gap-2">
             {attemptMeta ? (
@@ -369,7 +375,7 @@ export function KernelTeacherGradingWorkspace({
               className="h-8 max-md:min-h-11 pointer-coarse:min-h-11 text-xs"
               asChild
             >
-              <Link to="/t/data/pending">
+              <Link to={pendingQueueHref ?? '/t/data/pending'}>
                 <ClipboardCheck aria-hidden className="size-3.5" />
                 进入跨卷待批队列
               </Link>
