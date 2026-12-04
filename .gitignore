@@ -29,3 +29,4 @@ secret.key
 !/.repowise/components.yaml
 !/.repowise/policies.yaml
 !/.repowise/teams.yaml
+!/.repowise/health-rules.json

@@ -3,16 +3,23 @@ name: Learning Kernel v2.7 Complete Verification Suite
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, v3]
 
 jobs:
   kernel-full-gates:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Repowise CLI
+        run: python -m pip install repowise==0.63.0
       - run: npm ci
       - name: Verify SQLite workspace and disk persistence
         run: node --test tests/gates/sqlite-workspace-smoke.test.mjs
@@ -23,6 +30,18 @@ jobs:
         env:
           CCR_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'ccr-approved') }}
         run: npm run gate:all
+      - name: Gate Self-Tests
+        run: npm run test:gates
+      - name: Formal Models & Invariant Verification
+        run: npm run gate:models
+      - name: Repowise Architecture, Health & Component Gates
+        run: |
+          repowise components check
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node scripts/check-repowise.mjs "${{ github.event.pull_request.base.sha }}" HEAD
+          else
+            node scripts/check-repowise.mjs "${{ github.event.before }}" "${{ github.sha }}"
+          fi
       - name: Key-Module Mutation Audit
         run: npm run audit:mutants
 

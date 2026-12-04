@@ -379,17 +379,8 @@ export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAu
       }
 
       if (method === 'POST' && pathname === '/ops-api/backups/restore') {
-        const body = await readJsonBody(req);
-        const result = await restoreBackupSnapshot(projectRoot, supervisor.config, String(body.backupId || ''), {
-          isRunning: () => supervisor.isRunning(),
-          stopService: () => supervisor.stopService(),
-          startService: () => supervisor.startService(),
-        });
-        supervisor.appendLog(
-          'BACKUP',
-          `已安全恢复备份 ${result.restoredBackupId}（恢复前保护快照=${result.preRestoreBackupId || '无'}）`,
-        );
-        sendJson(res, 200, { ok: true, result });
+        await readJsonBody(req);
+        await restoreBackupSnapshot();
         return;
       }
 
