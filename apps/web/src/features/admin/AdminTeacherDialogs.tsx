@@ -1,7 +1,8 @@
 import type { AdminTeacherSummary } from "@tutor/contract";
 import { teacherLoginNameSchema, teacherPasswordSchema } from "@tutor/contract";
-import { Copy, Loader2, Plus } from "lucide-react";
+import { Loader2, Plus } from "lucide-react";
 import { useState } from "react";
+import type { OneTimeValue } from "@/components/patterns/OneTimeValueDialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -20,18 +21,10 @@ import {
   useUpdateAdminTeacher,
 } from "@/features/admin/admin-queries";
 import { ApiError } from "@/lib/api-response";
-import { copyText } from "@/lib/copy";
 
 export interface ConfirmAction {
   kind: "disable" | "enable" | "grant" | "revoke";
   teacher: AdminTeacherSummary;
-}
-
-export interface OneTimeValue {
-  title: string;
-  description: string;
-  value: string;
-  copyLabel: string;
 }
 
 export function CreateTeacherDialog({
@@ -497,56 +490,4 @@ function confirmCopy(
   }
 }
 
-export function OneTimeValueDialog({
-  value,
-  onClose,
-}: {
-  value: OneTimeValue;
-  onClose: () => void;
-}) {
-  const [copied, setCopied] = useState<"ok" | "fail" | null>(null);
-
-  async function handleCopy() {
-    const ok = await copyText(value.value);
-    setCopied(ok ? "ok" : "fail");
-  }
-
-  return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>{value.title}</DialogTitle>
-          <DialogDescription>{value.description}</DialogDescription>
-        </DialogHeader>
-        <p
-          data-testid="one-time-password"
-          className="rounded-lg border border-[var(--border-hairline)] bg-muted/60 px-4 py-3 text-center font-mono text-lg break-all select-all"
-        >
-          {value.value}
-        </p>
-        <p aria-live="polite" className="min-h-5 text-sm text-muted-foreground">
-          {copied === "ok" && "已复制"}
-          {copied === "fail" && "复制失败，请长按上方内容手动复制"}
-        </p>
-        <DialogFooter>
-          <Button
-            type="button"
-            variant="outline"
-            className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 px-4"
-            onClick={() => void handleCopy()}
-          >
-            <Copy aria-hidden />
-            {value.copyLabel}
-          </Button>
-          <Button
-            type="button"
-            className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 px-4"
-            onClick={onClose}
-          >
-            完成
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
+export { OneTimeValueDialog, type OneTimeValue } from "@/components/patterns/OneTimeValueDialog";

@@ -1,44 +1,54 @@
-import type { AccountSettingsPorts } from "./account-settings";
-import type { AdministrationPorts } from "./administration";
-import type { AiConnectionsPorts } from "./ai-connections";
-import type { AiConversationsPorts } from "./ai-conversations";
-import type { AiPolicyPorts } from "./ai-policy";
-import type { AiTasksPorts } from "./ai-tasks";
-import type { AnalyticsPorts } from "./analytics";
-import type { AnnotationPorts } from "./annotation";
-import type { AssignmentsPorts } from "./assignments";
-import type { AttachmentsPorts } from "./attachments";
-import type { BackupPorts } from "./backup";
-import type { ContentPorts } from "./content";
-import type { CoursesPorts } from "./courses";
-import type { DevicesPorts } from "./devices";
-import type { EventsPorts } from "./events";
-import type { ExportPorts } from "./export";
-import type { GeneralPorts } from "./general";
-import type { InkPorts } from "./ink";
-import type { InkProfilesPorts } from "./ink-profiles";
-import type { LearnerRecordsPorts } from "./learner-records";
-import type { LearnerSessionPorts } from "./learner-session";
-import type { LearningSourcePorts } from "./learning-source";
-import type { LessonPorts } from "./lesson";
-import type { LessonRestartPorts } from "./lesson-restart";
-import type { LibraryPorts } from "./library";
-import type { MediaPorts } from "./media";
-import type { MemoSharingPorts } from "./memo-sharing";
-import type { MemosPorts } from "./memos";
-import type { NoteReadPorts } from "./note-read";
-import type { NoteWritePorts } from "./note-write";
-import type { PersonalSessionPorts } from "./personal-session";
+import type {
+  AdministrationPorts,
+  AiConnectionsPorts,
+  AiConversationsPorts,
+  AiPolicyPorts,
+  AiTasksPorts,
+  BackupPorts,
+  ReviewQueuePorts,
+  ReviewV2Ports,
+} from "./ai-admin-ports";
+import type {
+  AssignmentsPorts,
+  AttachmentsPorts,
+  ContentPorts,
+  CoursesPorts,
+  LibraryPorts,
+  MediaPorts,
+  SharedPorts,
+} from "./content-course-ports";
+import type {
+  AnnotationPorts,
+  InkPorts,
+  InkProfilesPorts,
+  MemoSharingPorts,
+  MemosPorts,
+  NoteReadPorts,
+  NoteWritePorts,
+} from "./ink-note-ports";
 import type { PlatformPorts } from "./platform";
-import type { PracticePorts } from "./practice";
-import type { PracticeMaterialsPorts } from "./practice-materials";
-import type { ReportsPorts } from "./reports";
-import type { ReviewQueuePorts } from "./review-queue";
-import type { ReviewV2Ports } from "./review-v2";
-import type { SharedPorts } from "./shared";
-import type { StudentLinkPorts } from "./student-link";
-import type { StudentsPorts } from "./students";
-import type { TeacherRecordsPorts } from "./teacher-records";
+import type {
+  AnalyticsPorts,
+  EventsPorts,
+  ExportPorts,
+  LearnerRecordsPorts,
+  LearningSourcePorts,
+  LessonPorts,
+  LessonRestartPorts,
+  PracticeMaterialsPorts,
+  PracticePorts,
+  ReportsPorts,
+  TeacherRecordsPorts,
+} from "./practice-record-ports";
+import type {
+  AccountSettingsPorts,
+  DevicesPorts,
+  GeneralPorts,
+  LearnerSessionPorts,
+  PersonalSessionPorts,
+  StudentLinkPorts,
+  StudentsPorts,
+} from "./session-auth-ports";
 
 export interface ApiServices
   extends PlatformPorts,

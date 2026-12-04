@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ReportDetail } from '@tutor/contract';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ReportsPorts } from '@/features/runtime/ports/reports';
+import type { ReportsPorts } from '@/features/runtime/ports/practice-record-ports';
 import { ApiError } from '@/lib/api-response';
 import StudentReportsPage from './StudentReportsPage';
 

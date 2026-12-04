@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
+import { OneTimeValueDialog, type OneTimeValue } from "@/components/patterns/OneTimeValueDialog";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
@@ -530,12 +531,6 @@ function LoginMethodToggle({
   );
 }
 
-interface OneTimeValue {
-  title: string;
-  description: string;
-  value: string;
-  copyLabel: string;
-}
 
 function CreateStudentDialog({
   activeCourses,
@@ -749,52 +744,6 @@ function CreateStudentDialog({
   );
 }
 
-function OneTimeValueDialog({
-  value,
-  onClose,
-}: {
-  value: OneTimeValue;
-  onClose: () => void;
-}) {
-  const [copied, setCopied] = useState<"ok" | "fail" | null>(null);
-
-  async function handleCopy() {
-    const ok = await copyText(value.value);
-    setCopied(ok ? "ok" : "fail");
-  }
-
-  return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>{value.title}</DialogTitle>
-          <DialogDescription>{value.description}</DialogDescription>
-        </DialogHeader>
-        <p className="rounded-lg bg-muted px-4 py-3 text-center font-mono text-lg break-all select-all">
-          {value.value}
-        </p>
-        <p aria-live="polite" className="min-h-5 text-sm text-muted-foreground">
-          {copied === "ok" && "已复制"}
-          {copied === "fail" && "复制失败，请长按上方内容手动复制"}
-        </p>
-        <DialogFooter>
-          <Button type="button" className="min-h-11 px-4" onClick={onClose}>
-            完成
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            className="min-h-11 px-4"
-            onClick={() => void handleCopy()}
-          >
-            <Copy aria-hidden />
-            {value.copyLabel}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
 
 function ManageCoursesDialog({
   student,

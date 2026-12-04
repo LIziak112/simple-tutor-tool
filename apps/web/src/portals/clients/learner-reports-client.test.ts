@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTypedApiClient } from '@/lib/typed-api-client';
-import { createLearnerReportsClient } from './learner-reports-client';
+import { createLearnerReportsClient } from './practice-record-clients';
 
 const send = vi.fn<typeof fetch>();
 const clients = createLearnerReportsClient({

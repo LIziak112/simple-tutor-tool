@@ -2,7 +2,7 @@
  * 剪贴板复制降级工具 + 全站人话化微文案字典（UI v11 Wave 4 收官基准）。
  *
  * 1. `copyText` / `copyPngBlobToClipboard`：在非 HTTPS 内网 / IP 部署环境下提供诚实降级；
- * 2. `UI_COPY`：集中收口四端门户（学生 / 教师 / 个人学习 / 系统管理）56 项核心微文案，
+ * 2. `UI_COPY`：集中收口四端门户（学生 / 教师 / 个人学习 / 系统管理）核心微文案，
  *    将底层工程术语（Plane 1/2/3、cognitive.db、幂等、投影、旁路追问、墓碑、CAS、回执等）
  *    统一转化为师生自然易懂的教学语言；协议级参数仅保留在可折叠排障详情内。
  */
@@ -103,6 +103,11 @@ export const UI_COPY = {
       "下载前会先拍摄当前时刻的数据库快照，备份内容始终为下载时的最新数据。",
     restoreDeletionHint:
       "已永久删除的记录不会因恢复而重新出现；完成后可能需要重新登录。",
+  },
+  oneTimeDialog: {
+    copiedSuccess: "已复制",
+    copiedFallback: "复制失败，请长按上方内容手动复制",
+    doneAction: "完成",
   },
 } as const;
 

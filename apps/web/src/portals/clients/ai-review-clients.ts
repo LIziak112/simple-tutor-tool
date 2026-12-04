@@ -1,4 +1,8 @@
 import {
+  aiAttemptReviewDetailDataSchema,
+  type AiAttemptReviewDetailData,
+  aiAttemptReviewListDataSchema,
+  type AiAttemptReviewListData,
   type ReviewV2Create,
   reviewV2DetailSchema,
   reviewV2PreviewSchema,
@@ -13,6 +17,38 @@ const reviewRunListDataSchema = z.object({
 });
 const reviewRunDataSchema = z.object({ run: reviewV2RunPublicSchema });
 const reviewRunCancelledDataSchema = z.object({ cancelled: z.literal(true) });
+
+export function createReviewQueueClient(http: HttpRuntime) {
+  const { fetch } = http;
+  function listStudentAiAttemptReviewQueueApi(
+    archived: "exclude" | "only",
+    attemptId?: string,
+  ): Promise<AiAttemptReviewListData> {
+    const params = new URLSearchParams({ archived, limit: "50" });
+    if (attemptId !== undefined) {
+      params.set("attemptId", attemptId);
+      params.set("includeOrigins", "1");
+    }
+    return callApiData(aiAttemptReviewListDataSchema, () =>
+      fetch(`/api/student/ai/attempt-reviews?${params}`),
+    );
+  }
+  function fetchStudentAiAttemptReviewDetailApi(
+    taskId: string,
+    signal: AbortSignal,
+  ): Promise<AiAttemptReviewDetailData> {
+    return callApiData(aiAttemptReviewDetailDataSchema, () =>
+      fetch(`/api/student/ai/attempt-reviews/${encodeURIComponent(taskId)}`, {
+        cache: "no-store",
+        signal,
+      }),
+    );
+  }
+  return {
+    listStudentAiAttemptReviewQueueApi,
+    fetchStudentAiAttemptReviewDetailApi,
+  };
+}
 
 export function createReviewV2Client(http: HttpRuntime) {
   const { fetch } = http;

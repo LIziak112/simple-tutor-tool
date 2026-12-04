@@ -1,31 +1,31 @@
-import { createAccountSettingsClient } from "./account-settings-client";
 import { createAdministrationClient } from "./administration-client";
 import { createAiConnectionsClient } from "./ai-connections-client";
 import { createAiConversationsClient } from "./ai-conversations-client";
 import { createAiPolicyClient } from "./ai-policy-client";
+import {
+  createReviewQueueClient,
+  createReviewV2Client,
+} from "./ai-review-clients";
 import { createAiTasksClient } from "./ai-tasks-client";
 import { createAnalyticsClient } from "./analytics-client";
 import { createAnnotationClient } from "./annotation-client";
-import { createAssignmentsClient } from "./assignments-client";
 import { createAttachmentsClient } from "./attachments-client";
 import { createBackupClient } from "./backup-client";
 import { createContentClient } from "./content-client";
+import {
+  createAssignmentsClient,
+  createMediaClient,
+} from "./content-course-clients";
 import { createCoursesClient } from "./courses-client";
 import { createDevicesClient } from "./devices-client";
-import { createEventsClient } from "./events-client";
 import { createExportClient } from "./export-client";
 import { createGeneralClient } from "./general-client";
 import type { HttpRuntime } from "./http-runtime";
 import { createInkClient } from "./ink-client";
 import { createInkProfilesClient } from "./ink-profiles-client";
 import { createLearnerRecordsClient } from "./learner-records-client";
-import { createLearnerReportsClient } from "./learner-reports-client";
-import { createLearnerSessionClient } from "./learner-session-client";
-import { createLearningSourceClient } from "./learning-source-client";
 import { createLessonClient } from "./lesson-client";
-import { createLessonRestartClient } from "./lesson-restart-client";
 import { createLibraryClient } from "./library-client";
-import { createMediaClient } from "./media-client";
 import { createMemoSharingClient } from "./memo-sharing-client";
 import { createMemosClient } from "./memos-client";
 import { createNoteHeadBatchClient } from "./note-head-batch-client";
@@ -35,12 +35,20 @@ import { createPersonalSessionClient } from "./personal-session-client";
 import { createPlatformClient } from "./platform-client";
 import { createPracticeClient } from "./practice-client";
 import { createPracticeMaterialsClient } from "./practice-materials-client";
-import { createReportsClient } from "./reports-client";
-import { createReviewQueueClient } from "./review-queue-client";
-import { createReviewV2Client } from "./review-v2-client";
+import {
+  createEventsClient,
+  createLearnerReportsClient,
+  createLearningSourceClient,
+  createLessonRestartClient,
+  createReportsClient,
+} from "./practice-record-clients";
 import type { ClientServices } from "./service-types";
+import {
+  createAccountSettingsClient,
+  createLearnerSessionClient,
+  createStudentLinkClient,
+} from "./session-auth-clients";
 import { createSharedClient } from "./shared-client";
-import { createStudentLinkClient } from "./student-link-client";
 import { createStudentsClient } from "./students-client";
 import { createTeacherRecordsClient } from "./teacher-records-client";
 import { createTelemetryClient } from "./telemetry-client";
