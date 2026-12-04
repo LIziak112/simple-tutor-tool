@@ -9,10 +9,10 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { z } from 'zod';
-import { KernelEvidenceCanvas, type EvidenceStroke } from '@/components/ui/ink-evidence-canvas';
+import { KernelEvidenceCanvas, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
 import { questionInkAnchor } from './question-ink-anchors.js';
 
-export { KernelEvidenceCanvas, type EvidencePoint, type EvidenceStroke } from '@/components/ui/ink-evidence-canvas';
+export { KernelEvidenceCanvas, type EvidencePoint, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
 export { optionInkAnchor, questionInkAnchor } from './question-ink-anchors.js';
 
 const markSchema = z.strictObject({

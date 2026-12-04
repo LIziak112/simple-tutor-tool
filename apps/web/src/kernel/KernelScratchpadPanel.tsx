@@ -2,7 +2,7 @@ import type { RunId } from '@learning-kernel/core';
 import { noteDocSchema, scratchEvidenceSchema, writeKernelScratchDraftSchema, type NoteDoc, type ScratchEvidence } from '@tutor/contract';
 import { useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
-import { KernelEvidenceCanvas, type EvidenceStroke } from '@/components/ui/ink-evidence-canvas';
+import { KernelEvidenceCanvas, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
 
 const submittedQuestionEvidence = z.object({
   nodeId: z.string(),

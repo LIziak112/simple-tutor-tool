@@ -32,17 +32,7 @@ const folderRow = z.object({
 const numberRow = z.object({ count: z.number() });
 const revisionRow = z.object({ question_id: z.string(), revision: z.number().int().positive() });
 
-export function ensureLibrarySchema(db: Database.Database): void {
-  db.exec(`CREATE TABLE IF NOT EXISTS host_library_question_edits (
-    namespace_id TEXT NOT NULL, unit_id TEXT NOT NULL, question_id TEXT NOT NULL,
-    revision INTEGER NOT NULL, deleted_source TEXT,
-    PRIMARY KEY(namespace_id, unit_id, question_id)
-  );
-  CREATE TABLE IF NOT EXISTS host_library_unit_companions (
-    namespace_id TEXT NOT NULL, unit_id TEXT NOT NULL, lecture_id TEXT,
-    PRIMARY KEY(namespace_id, unit_id)
-  );`);
-}
+export { ensureLibrarySchema } from './host-stagec-kv.js';
 
 export function unitQuestions(row: z.infer<typeof unitSource>) {
   return parseDocument(row.markdown, { fallbackUnitId: row.id }).units.flatMap(unit => unit.questions);

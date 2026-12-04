@@ -6,9 +6,8 @@ import { mountStudentMemoShareRoutes } from './student-memo-share-routes.js';
 import { mountLectureEventRoutes } from './lecture-event-routes.js';
 import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
 import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
-import type { SqliteAuthorityStore } from '@ownclass/authority-store';
-import type { ActorOpaqueId } from '@learning-kernel/core';
-import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
+import type { MountStudentPortalDeps } from './student-portal-types.js';
+export type { MountStudentPortalDeps } from './student-portal-types.js';
 /**
  * Stage C: Full Student Portal Business Routes (`/api/student/*`) on Hono v3 + SQLite + Kernel v2.8
  *
@@ -23,7 +22,7 @@ import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import type { ActorContext, Clock, NamespaceId, OperationId, PrincipalId, SpecId, SpecVersion } from '@learning-kernel/core';
 import { STUDENT_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
-import { ensureStageCSchema, getKvPref, setKvPref } from './teacher-portal-routes.js';
+import { ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
 import {
   inkProfileUpdateSchema,
   learningContextRequestSchema,
@@ -50,7 +49,7 @@ import {
   writeInkProfileSnapshot,
 } from './host-account-preferences.js';
 import { listDecryptedStudentAiConnections } from './advanced-portal-routes.js';
-import { readStudentLearning, selectLearningQuestion, studentRecordRows, studentWrongQuestions, studentNotebookQuestion, studentQuestionReviewFacts, type AuthorizeLearningRead } from './student-learning-reads.js';
+import { readStudentLearning, selectLearningQuestion, studentRecordRows, studentWrongQuestions, studentNotebookQuestion, studentQuestionReviewFacts } from './student-learning-reads.js';
 import {
   studentRecordsQuerySchema,
   lessonRestartRequestSchema,
@@ -58,11 +57,7 @@ import {
   studentQuestionReviewFactWriteSchema,
   wrongQuestionsQuerySchema,
 } from '@tutor/contract';
-import type { SqliteSessionStore } from './sqlite-session-store.js';
 import { CourseLearningError, CourseLearningService } from './course-learning-service.js';
-import type { FormalAiTaskService } from './formal-ai-task-service.js';
-import type { HostMemoDurabilityStore } from './host-memo-store.js';
-import type { HostMemoService } from './host-memo-service.js';
 
 function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
   if (!cookieHeader) return null;
@@ -84,25 +79,6 @@ const courseAttemptRequestSchema = z.object({}).strict();
 const courseAttemptRunRequestSchema = z.object({
   runId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/),
 }).strict();
-
-export interface MountStudentPortalDeps {
-  readonly authorizeLearningRead: AuthorizeLearningRead;
-  readonly app: Hono;
-  readonly getDb: () => Database.Database;
-  readonly handle: RestartableOwnClassKernel;
-  readonly sessionStore: SqliteSessionStore;
-  readonly clock: Clock;
-  readonly readJsonBounded: (
-    req: Request
-  ) => Promise<{ readonly ok: true; readonly data: Record<string, unknown> } | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }>;
-  readonly cognitiveStore?: SqliteCognitiveStore;
-  readonly authorityStore?: SqliteAuthorityStore;
-  readonly memoDurability: HostMemoDurabilityStore;
-  readonly memos: HostMemoService;
-  readonly pruneMemoMedia: () => void;
-  readonly resolveActorOpaqueId?: (actor: ActorContext) => ActorOpaqueId;
-  readonly formalAiTasks: FormalAiTaskService;
-}
 
 export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLearningService {
   const {

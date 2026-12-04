@@ -1,10 +1,10 @@
 {
-  "apps/server/src/advanced-portal-routes.ts": 1228,
+  "apps/server/src/advanced-portal-routes.ts": 1218,
   "apps/server/src/course-learning-service.ts": 1245,
   "apps/server/src/formal-ai-task-service.ts": 1320,
   "apps/server/src/learning-pack-export.ts": 1473,
   "apps/server/src/multikernel-routes.ts": 1162,
-  "apps/server/src/teacher-portal-routes.ts": 1327,
+  "apps/server/src/teacher-portal-routes.ts": 1200,
   "apps/server/src/v3-app.ts": 1223,
   "apps/web/src/features/annotation/annotation-store.ts": 1368,
   "apps/web/src/features/attempt/AttemptSession.tsx": 1462,

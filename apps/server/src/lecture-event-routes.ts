@@ -5,7 +5,7 @@ import {
   lectureEventBatchRequestSchema,
 } from '@tutor/contract';
 import { CourseLearningError, type CourseLearningService } from './course-learning-service.js';
-import type { MountStudentPortalDeps } from './student-portal-routes.js';
+import type { MountStudentPortalDeps } from './student-portal-types.js';
 
 const LECTURE_EVENT_SCHEMA = `
 CREATE TABLE IF NOT EXISTS host_lecture_events (

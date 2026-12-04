@@ -1,0 +1,200 @@
+import type Database from 'better-sqlite3';
+import { ensureAssignmentSchema } from './assignment-schema.js';
+import { getKvPref, setKvPref } from './host-kv-prefs.js';
+import { ensureHostMemoSchema } from './host-memo-store.js';
+
+export { getKvPref, setKvPref };
+
+export const OUTER_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS host_accounts (
+  account_id TEXT PRIMARY KEY,
+  namespace_id TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('teacher', 'student')),
+  username TEXT NOT NULL UNIQUE,
+  password_salt TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_courses (
+  course_id TEXT PRIMARY KEY,
+  namespace_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_host_courses_ns ON host_courses(namespace_id);
+
+CREATE TABLE IF NOT EXISTS host_students (
+  student_id TEXT PRIMARY KEY,
+  namespace_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  login_token_hash TEXT NOT NULL UNIQUE,
+  login_token_expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_host_students_ns ON host_students(namespace_id);
+
+CREATE TABLE IF NOT EXISTS host_memos (
+  memo_id TEXT PRIMARY KEY,
+  namespace_id TEXT NOT NULL,
+  owner_principal_id TEXT NOT NULL,
+  run_id TEXT,
+  node_id TEXT,
+  content TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_host_memos_owner ON host_memos(namespace_id, owner_principal_id);
+
+CREATE TABLE IF NOT EXISTS host_ai_configs (
+  namespace_id TEXT PRIMARY KEY,
+  provider_base_url TEXT NOT NULL,
+  model_name TEXT NOT NULL,
+  api_key_ciphertext TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`;
+
+export function ensureOuterSchema(db: Database.Database): void {
+  db.exec(OUTER_SCHEMA_SQL);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('host_courses') WHERE name = 'sort_order'").get()) {
+    db.exec('ALTER TABLE host_courses ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0)');
+  }
+}
+
+export function ensureLibrarySchema(db: Database.Database): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS host_library_question_edits (
+    namespace_id TEXT NOT NULL, unit_id TEXT NOT NULL, question_id TEXT NOT NULL,
+    revision INTEGER NOT NULL, deleted_source TEXT,
+    PRIMARY KEY(namespace_id, unit_id, question_id)
+  );
+  CREATE TABLE IF NOT EXISTS host_library_unit_companions (
+    namespace_id TEXT NOT NULL, unit_id TEXT NOT NULL, lecture_id TEXT,
+    PRIMARY KEY(namespace_id, unit_id)
+  );`);
+}
+
+const studentPasswordTable = `CREATE TABLE IF NOT EXISTS host_student_passwords (
+  student_id TEXT PRIMARY KEY,
+  namespace_id TEXT NOT NULL,
+  login_name TEXT NOT NULL,
+  password_salt TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(namespace_id, login_name)
+)`;
+
+export const STAGE_C_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS host_library_folders (
+  id TEXT PRIMARY KEY,
+  namespace_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hlf_ns ON host_library_folders(namespace_id);
+
+CREATE TABLE IF NOT EXISTS host_library_units (
+  id TEXT PRIMARY KEY,
+  namespace_id TEXT NOT NULL,
+  folder_id TEXT,
+  spec_id TEXT NOT NULL,
+  spec_version TEXT NOT NULL DEFAULT '1.0.0',
+  title TEXT NOT NULL,
+  topic TEXT NOT NULL DEFAULT '',
+  question_count INTEGER NOT NULL DEFAULT 0,
+  markdown TEXT NOT NULL,
+  deleted_at TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hlu_ns ON host_library_units(namespace_id);
+
+CREATE TABLE IF NOT EXISTS host_library_lectures (
+  id TEXT PRIMARY KEY,
+  namespace_id TEXT NOT NULL,
+  folder_id TEXT,
+  kind TEXT NOT NULL DEFAULT 'lecture',
+  title TEXT NOT NULL,
+  markdown TEXT NOT NULL,
+  deleted_at TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hll_ns ON host_library_lectures(namespace_id);
+
+CREATE TABLE IF NOT EXISTS host_course_members (
+  course_id TEXT NOT NULL,
+  student_id TEXT NOT NULL,
+  namespace_id TEXT NOT NULL,
+  added_at TEXT NOT NULL,
+  PRIMARY KEY (namespace_id, course_id, student_id)
+);
+
+CREATE TABLE IF NOT EXISTS host_course_items (
+  id TEXT PRIMARY KEY,
+  course_id TEXT NOT NULL,
+  namespace_id TEXT NOT NULL,
+  item_type TEXT NOT NULL,
+  ref_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  visible INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_assignments (
+  id TEXT PRIMARY KEY,
+  namespace_id TEXT NOT NULL,
+  course_id TEXT,
+  unit_id TEXT,
+  spec_id TEXT NOT NULL,
+  spec_version TEXT NOT NULL DEFAULT '1.0.0',
+  title TEXT NOT NULL,
+  due_at TEXT,
+  deleted_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ha_ns ON host_assignments(namespace_id);
+
+${studentPasswordTable};
+
+CREATE TABLE IF NOT EXISTS host_kv_prefs (
+  namespace_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  pref_key TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (namespace_id, scope_id, pref_key)
+);
+
+CREATE TABLE IF NOT EXISTS host_memo_shares (
+  namespace_id TEXT NOT NULL,
+  owner_principal_id TEXT NOT NULL,
+  memo_id TEXT NOT NULL,
+  teacher_id TEXT NOT NULL,
+  shared_at TEXT NOT NULL,
+  PRIMARY KEY (namespace_id, owner_principal_id, memo_id)
+);
+CREATE INDEX IF NOT EXISTS idx_host_memo_shares_teacher
+  ON host_memo_shares(namespace_id, teacher_id, owner_principal_id, shared_at);
+`;
+
+export function ensureStageCSchema(db: Database.Database): void {
+  ensureOuterSchema(db);
+  db.exec(STAGE_C_SCHEMA_SQL);
+  const oldConstraint = db.prepare(`SELECT 1 FROM pragma_index_list('host_student_passwords') i
+    WHERE i.[unique]=1 AND (SELECT group_concat(name) FROM pragma_index_info(i.name))='login_name'`).get();
+  if (oldConstraint) {
+    db.transaction(() => db.exec(`ALTER TABLE host_student_passwords RENAME TO host_student_passwords_old;
+      ${studentPasswordTable};
+      INSERT INTO host_student_passwords(student_id,namespace_id,login_name,password_salt,password_hash,updated_at)
+        SELECT student_id,namespace_id,login_name,password_salt,password_hash,updated_at FROM host_student_passwords_old;
+      DROP TABLE host_student_passwords_old;`)).immediate();
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_host_student_password_login ON host_student_passwords(login_name)');
+  ensureHostMemoSchema(db);
+  ensureAssignmentSchema(db);
+  ensureLibrarySchema(db);
+}

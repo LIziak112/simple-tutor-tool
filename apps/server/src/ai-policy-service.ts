@@ -13,7 +13,7 @@ import {
   type AiTeacherSettingsData,
   type AiTeachingMode,
 } from '@tutor/contract';
-import { setKvPref } from './teacher-portal-routes.js';
+import { setKvPref } from './host-stagec-kv.js';
 
 const INITIAL_REVISION = new Date(0).toISOString();
 const malformed = Symbol('malformed AI settings');

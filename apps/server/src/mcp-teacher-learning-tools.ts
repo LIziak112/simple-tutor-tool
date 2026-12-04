@@ -3,7 +3,7 @@ import { attemptQuestionPublicSchema } from '@tutor/contract';
 import { z } from 'zod';
 import { publicStudentId, qualifyingAttempts, questionStatistics, runIdToUuid } from './contract-dto-builders.js';
 import { projectNamespaceRuns, type ProjectedAttemptRow } from './kernel-read-projections.js';
-import type { McpContentDeps } from './mcp-content-tools.js';
+import type { McpContentDeps } from './mcp-content-types.js';
 
 const page = { limit: z.number().int().min(1).max(100).default(30), offset: z.number().int().min(0).max(100000).default(0) };
 const questionIdSchema = z.string().min(1).max(512);

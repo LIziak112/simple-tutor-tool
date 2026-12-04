@@ -85,3 +85,127 @@ test('VG-8 negative proof: check-deps rejects packages/cognitive-core importing 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Rule 10 negative proof: check-deps rejects components/ui and components/patterns importing @/features, @/pages, or @/kernel', () => {
+  const cleanTmp = makeTempRoot({
+    'apps/web/src/components/ui/button.tsx': `export const Button = () => null;`,
+    'apps/web/src/components/patterns/card.tsx': `
+      import { Button } from '@/components/ui/button';
+      import { copy } from '@/lib/copy';
+      export const Card = () => [Button, copy];
+    `,
+  });
+  try {
+    const okRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', cleanTmp], { encoding: 'utf8' });
+    assert.equal(okRes.status, 0, `clean L1/L2 UI imports must pass: ${okRes.stderr}`);
+  } finally {
+    fs.rmSync(cleanTmp, { recursive: true, force: true });
+  }
+
+  const badTmp = makeTempRoot({
+    'apps/web/src/components/ui/bad-canvas.tsx': `
+      import { drawCanvasStroke } from '@/features/ink/engine/canvas-stroke';
+      export const loadPage = () => import('@/pages/student/HomePage');
+      export const ref = drawCanvasStroke;
+    `,
+    'apps/web/src/components/patterns/bad-pattern.tsx': `
+      export { something } from '../../kernel/workspace-controller';
+    `,
+  });
+  try {
+    const res = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', badTmp], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0, 'check-deps must exit non-zero when L1/L2 UI reverse-imports upper layers');
+    assert.match(res.stderr, /apps\/web\/src\/components\/ui\/bad-canvas\.tsx -> "@\/features\/ink\/engine\/canvas-stroke"/);
+    assert.match(res.stderr, /apps\/web\/src\/components\/ui\/bad-canvas\.tsx -> "@\/pages\/student\/HomePage"/);
+    assert.match(res.stderr, /apps\/web\/src\/components\/patterns\/bad-pattern\.tsx -> "\.\.\/\.\.\/kernel\/workspace-controller"/);
+  } finally {
+    fs.rmSync(badTmp, { recursive: true, force: true });
+  }
+});
+
+test('Rule 11 negative proof: check-deps rejects unauthorized index.ts/index.tsx barrel files in apps/web/src while allowing grandfathered barrels', () => {
+  const allowedTmp = makeTempRoot({
+    'apps/web/src/kernel/index.ts': `export const ok = 1;`,
+    'apps/web/src/features/ink/engine/index.ts': `export const ok = 2;`,
+    'apps/web/src/features/answering/index.tsx': `export const ok = 3;`,
+    'apps/web/src/features/markdown/directives/index.tsx': `export const ok = 4;`,
+  });
+  try {
+    const okRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', allowedTmp], { encoding: 'utf8' });
+    assert.equal(okRes.status, 0, `grandfathered barrels should pass: ${okRes.stderr}`);
+  } finally {
+    fs.rmSync(allowedTmp, { recursive: true, force: true });
+  }
+
+  const blockedTmp = makeTempRoot({
+    'apps/web/src/features/ink/components/index.ts': `export * from './ink-evidence-canvas';`,
+    'apps/web/src/components/ui/index.tsx': `export * from './button';`,
+  });
+  try {
+    const badRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', blockedTmp], { encoding: 'utf8' });
+    assert.notEqual(badRes.status, 0, 'check-deps must reject new unauthorized barrel files in apps/web/src');
+    assert.match(badRes.stderr, /apps\/web\/src\/features\/ink\/components\/index\.ts: unauthorized barrel file/);
+    assert.match(badRes.stderr, /apps\/web\/src\/components\/ui\/index\.tsx: unauthorized barrel file/);
+  } finally {
+    fs.rmSync(blockedTmp, { recursive: true, force: true });
+  }
+});
+
+test('Rule 12 negative & positive proof: check-deps rejects runtime value cycles in apps/server/src and packages/*/src but allows pure import type cycles', () => {
+  const typeOnlyTmp = makeTempRoot({
+    'apps/server/src/a.ts': `
+      import type { BType } from './b.js';
+      import { type AnotherB, type ThirdB as AliasedB } from './b.js';
+      export type AType = { b?: BType; other?: AnotherB; third?: AliasedB };
+      export const aVal = 1;
+    `,
+    'apps/server/src/b.ts': `
+      import type { AType } from './a.js';
+      export type { AType as ReExportedA } from './a.js';
+      export type BType = { a: AType };
+      export type AnotherB = string;
+      export type ThirdB = number;
+      export const bVal = 2;
+    `,
+  });
+  try {
+    const okRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', typeOnlyTmp], { encoding: 'utf8' });
+    assert.equal(okRes.status, 0, `pure type-only mutual imports must pass: ${okRes.stderr}`);
+  } finally {
+    fs.rmSync(typeOnlyTmp, { recursive: true, force: true });
+  }
+
+  const runtimeCycleTmp = makeTempRoot({
+    'apps/server/src/alpha.ts': `
+      import { betaFn, type BetaType } from './beta.js';
+      export type AlphaType = BetaType;
+      export function alphaFn() { return betaFn(); }
+    `,
+    'apps/server/src/beta.ts': `
+      import { alphaFn } from './alpha.js';
+      export type BetaType = string;
+      export function betaFn() { return alphaFn; }
+    `,
+    'packages/sample-pkg/src/one.ts': `
+      import './two';
+      export const one = 1;
+    `,
+    'packages/sample-pkg/src/two/index.ts': `
+      export const loadOne = () => import('../one.js');
+    `,
+  });
+  try {
+    const badRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', runtimeCycleTmp], { encoding: 'utf8' });
+    assert.notEqual(badRes.status, 0, 'check-deps must reject mutual runtime value cycles');
+    assert.match(
+      badRes.stderr,
+      /runtime value circular dependency in apps\/server\/src \(2 module\(s\)\): apps\/server\/src\/alpha\.ts -> apps\/server\/src\/beta\.ts -> apps\/server\/src\/alpha\.ts/,
+    );
+    assert.match(
+      badRes.stderr,
+      /runtime value circular dependency in packages\/sample-pkg\/src \(2 module\(s\)\): packages\/sample-pkg\/src\/one\.ts -> packages\/sample-pkg\/src\/two\/index\.ts -> packages\/sample-pkg\/src\/one\.ts/,
+    );
+  } finally {
+    fs.rmSync(runtimeCycleTmp, { recursive: true, force: true });
+  }
+});

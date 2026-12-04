@@ -16,8 +16,8 @@ import {
   type HostMemoDurabilityStore,
 } from './host-memo-store.js';
 import { readHostMemoPresentation } from './memo-media-service.js';
-import { publicStudentId } from './contract-dto-builders.js';
-import { ensureStageCSchema } from './teacher-portal-routes.js';
+import { publicStudentId } from './contract-id-codecs.js';
+import { ensureStageCSchema } from './host-stagec-kv.js';
 import { CourseLearningError, type CourseLearningService } from './course-learning-service.js';
 import { learningQuestionMatches as matches, readStudentLearning, selectLearningQuestion, type AuthorizeLearningRead } from './student-learning-reads.js';
 

@@ -3,8 +3,7 @@ import type { Context, MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import { ensureAdvancedSchema } from './advanced-portal-routes.js';
 import { companionTasks, paginateStudentAiTasks, publicTasks, queueCounts, readTaskRecords } from './student-ai-task-reads.js';
-import type { StudentAiEnv } from './student-ai-task-routes.js';
-import type { MountStudentPortalDeps } from './student-portal-routes.js';
+import type { MountStudentPortalDeps, StudentAiEnv } from './student-portal-types.js';
 
 const companionAiTaskSqlRowSchema = z.object({
   id: z.string().min(1),
