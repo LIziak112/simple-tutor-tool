@@ -57,7 +57,7 @@ async function createShare(c: Context<StudentAiEnv, '/api/student/ai/tasks/:id/s
   });
 }
 
-function getStatus(c: Context<StudentAiEnv>, { getDb, formalAiTasks }: TaskDeps) {
+async function getStatus(c: Context<StudentAiEnv>, { getDb, formalAiTasks }: TaskDeps) {
   const input = aiStatusQuerySchema.safeParse(c.req.query());
   if (!input.success) {
     return c.json({ ok: false, error: 'VALIDATION_ERROR', message: input.error.issues[0]?.message ?? 'AI 状态查询参数无效。' }, 400);
@@ -80,12 +80,12 @@ export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Conte
     await next();
   });
 
-  app.get('/api/student/ai/status', requireStudent, requireFormalTasks, c => getStatus(c, deps));
+  app.get('/api/student/ai/status', requireStudent, requireFormalTasks, async c => getStatus(c, deps));
   mountStudentAiQueueRoutes(deps, requireStudent);
   app.post('/api/student/ai/tasks', requireStudent, requireFormalTasks, c =>
     taskWithBody(c, readJsonBounded, aiTaskCreateRequestSchema, '任务参数无效。',
       input => formalAiTasks.createTask(c.var.actor, input), 201));
-  app.get('/api/student/ai/tasks/:id', requireStudent, requireFormalTasks, c => {
+  app.get('/api/student/ai/tasks/:id', requireStudent, requireFormalTasks, async c => {
     const id = z.uuid().safeParse(c.req.param('id'));
     if (!id.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '任务 ID 无效。' }, 400);
     return taskResponse(c, () => formalAiTasks.getTaskDetail(c.var.actor, id.data));
@@ -110,7 +110,7 @@ export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Conte
     return taskResponse(c, () => formalAiTasks.openShareTicket(c.req.param('ticket')));
   });
 
-  app.post('/api/student/ai/tasks/:id/:action', requireStudent, requireFormalTasks, c => {
+  app.post('/api/student/ai/tasks/:id/:action', requireStudent, requireFormalTasks, async c => {
     const action = queueActionSchema.safeParse(c.req.param('action'));
     if (!action.success) return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 任务操作不存在。' }, 404);
     return taskResponse(c, () => formalAiTasks.applyQueueAction(c.var.actor, c.req.param('id'), action.data));
