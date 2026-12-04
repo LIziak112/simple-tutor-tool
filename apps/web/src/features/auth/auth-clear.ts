@@ -1,7 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { resetAnnotationSession } from "@/features/annotation/annotation-sync";
-import { bindGroupMaterialLayoutAccount } from "@/features/practice-prefs/group-material-layout-store";
 import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
 import { bindKeyboardBindingsAccount } from "@/features/keyboard/keyboard-binding-store";
 import { resetNoteSession } from "@/features/notes/note-sync";
@@ -56,7 +55,6 @@ export function useClearIdentitySessions() {
             () => bindAiDisplayAccount(null),
             () => bindPracticePreferenceAccount(null),
             () => bindKeyboardBindingsAccount(null),
-            () => bindGroupMaterialLayoutAccount(null),
             resetNoteSession,
             resetAnnotationSession,
           ]) {

@@ -5,7 +5,6 @@ import {
   currentAnnotationSession,
   resetAnnotationSession,
 } from "@/features/annotation/annotation-sync";
-import { bindGroupMaterialLayoutAccount } from "@/features/practice-prefs/group-material-layout-store";
 import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
 import { bindKeyboardBindingsAccount } from "@/features/keyboard/keyboard-binding-store";
 import {
@@ -84,7 +83,6 @@ export function useApplyIdentity() {
             bindAiDisplayAccount,
             bindPracticePreferenceAccount,
             bindKeyboardBindingsAccount,
-            bindGroupMaterialLayoutAccount,
           ]) {
             check();
             bind(student.id);

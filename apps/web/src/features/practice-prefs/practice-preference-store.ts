@@ -141,3 +141,15 @@ window.addEventListener("storage", (event) => {
     publish({ ...defaultPreference });
   }
 });
+
+/**
+ * 建卷工作流选项（M3-D1.5；M5-D2 未设置态）：执行时同步读本机偏好——只传
+ * 学生偏好，教师约束由服务端 resolver 裁决；feedbackMode 仅在已设置时携带。
+ */
+export function workflowStartOptions() {
+  const feedback = getPracticePreference().feedback;
+  return {
+    workflowVersion: 1 as const,
+    ...(feedback !== null ? { feedbackMode: feedback } : {}),
+  };
+}

@@ -2,7 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import type { WrongPracticeScope, WrongQuestionCard } from "@tutor/contract";
 import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
-import { workflowStartOptions } from "@/features/practice-prefs/practice-start-queries";
+import { workflowStartOptions } from "@/features/practice-prefs/practice-preference-store";
 import {
   type PortalRoutes,
   usePortalClients,
