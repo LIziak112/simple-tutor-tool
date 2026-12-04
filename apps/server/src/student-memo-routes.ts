@@ -1,23 +1,30 @@
 import crypto from 'node:crypto';
 import type { ActorContext } from '@learning-kernel/core';
 import {
-  MEMO_OUTBOX_ACCOUNT_CHANGED, MEMO_OUTBOX_ACCOUNT_HEADER, memoCreateTextSchema,
-  memoListQuerySchema, memoTagsSchema,
+  MEMO_OUTBOX_ACCOUNT_CHANGED,
+  MEMO_OUTBOX_ACCOUNT_HEADER,
+  memoCreateTextSchema,
+  memoListQuerySchema,
+  memoTagsSchema,
 } from '@tutor/contract';
 import type { Context } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import { z } from 'zod';
+import { toUuidLike } from './host-crypto-primitives.js';
 import { HostMemoError } from './host-memo-service.js';
 import { tombstoneDeletedHostMemo } from './host-memo-store.js';
-import { toUuidLike } from './host-crypto-primitives.js';
-import {
-  findOwnedMemo, formatMemoRow, paginateOwnedMemos, readOwnedMemos,
-} from './student-memo-reads.js';
 import { ensureStageCSchema } from './host-stagec-kv.js';
+import {
+  findOwnedMemo,
+  formatMemoRow,
+  paginateOwnedMemos,
+  readOwnedMemos,
+} from './student-memo-reads.js';
 import type { MountStudentPortalDeps } from './student-portal-types.js';
 
 type MemoRouteDeps = Pick<
-  MountStudentPortalDeps, 'app' | 'getDb' | 'memos' | 'readJsonBounded' | 'memoDurability' | 'pruneMemoMedia'
+  MountStudentPortalDeps,
+  'app' | 'getDb' | 'memos' | 'readJsonBounded' | 'memoDurability' | 'pruneMemoMedia'
 >;
 type MemoEnv = { Variables: { memoActor: ActorContext } };
 type MemoItemContext = Context<MemoEnv, '/api/student/memos/:id'>;
@@ -34,14 +41,11 @@ async function listMemos(c: Context<MemoEnv>, { getDb, memos }: MemoRouteDeps) {
   const actor = c.var.memoActor;
   const query = memoListQuerySchema.safeParse(c.req.query());
   if (!query.success) {
-    return c.json(
-      { ok: false, error: 'VALIDATION_ERROR', message: query.error.message },
-      400,
-    );
+    return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.message }, 400);
   }
   const db = getDb();
   ensureStageCSchema(db);
-  const owned = readOwnedMemos(db, actor.namespaceId, actor.principalId).map(entry => entry.memo);
+  const owned = readOwnedMemos(db, actor.namespaceId, actor.principalId).map((entry) => entry.memo);
   const visible = await memos.projectOwnedMemos(actor, owned);
   c.header('Cache-Control', 'private, no-store');
   try {
@@ -51,12 +55,30 @@ async function listMemos(c: Context<MemoEnv>, { getDb, memos }: MemoRouteDeps) {
       {
         ok: false,
         error: 'VALIDATION_ERROR',
-        message:
-          error instanceof Error ? error.message : '随笔分页参数无效。',
+        message: error instanceof Error ? error.message : '随笔分页参数无效。',
       },
       400,
     );
   }
+}
+
+function listMemoTags(c: Context<MemoEnv>, { getDb }: MemoRouteDeps) {
+  const actor = c.var.memoActor;
+  const db = getDb();
+  ensureStageCSchema(db);
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  const memos = readOwnedMemos(db, actor.namespaceId, actor.principalId)
+    .map((entry) => entry.memo)
+    .sort((left, right) => right.recordedAt.localeCompare(left.recordedAt));
+  for (const memo of memos) {
+    for (const tag of memo.tags) {
+      if (seen.has(tag)) continue;
+      seen.add(tag);
+      tags.push(tag);
+    }
+  }
+  return c.json({ ok: true, data: { tags } });
 }
 
 function parseMemoCreate(raw: unknown): ReturnType<typeof memoCreateTextSchema.safeParse> {
@@ -93,10 +115,7 @@ async function createMemo(c: Context<MemoEnv>, { readJsonBounded, memos }: MemoR
   }
   const body = await readJsonBounded(c.req.raw);
   if (!body.ok) {
-    return c.json(
-      { ok: false, error: 'VALIDATION_ERROR', message: body.message },
-      body.status,
-    );
+    return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
   }
   const input = parseMemoCreate(body.data);
   if (!input.success) {
@@ -117,36 +136,21 @@ async function createMemo(c: Context<MemoEnv>, { readJsonBounded, memos }: MemoR
   }
 }
 
-// Older clients can edit text originals. Media originals remain immutable.
 async function patchMemo(c: MemoItemContext, { getDb, readJsonBounded, memos }: MemoRouteDeps) {
   const actor = c.var.memoActor;
   const body = await readJsonBounded(c.req.raw);
   if (!body.ok) {
-    return c.json(
-      { ok: false, error: 'VALIDATION_ERROR', message: body.message },
-      body.status,
-    );
+    return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
   }
   const parsed = memoTextPatchSchema.safeParse(body.data);
   if (!parsed.success) {
-    return c.json(
-      { ok: false, error: 'VALIDATION_ERROR', message: parsed.error.message },
-      400,
-    );
+    return c.json({ ok: false, error: 'VALIDATION_ERROR', message: parsed.error.message }, 400);
   }
   const db = getDb();
   ensureStageCSchema(db);
-  const existing = findOwnedMemo(
-    db,
-    actor.namespaceId,
-    actor.principalId,
-    c.req.param('id'),
-  );
+  const existing = findOwnedMemo(db, actor.namespaceId, actor.principalId, c.req.param('id'));
   if (existing === null) {
-    return c.json(
-      { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
-      404,
-    );
+    return c.json({ ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' }, 404);
   }
   if (existing.memo.kind !== 'text') {
     return c.json({ ok: false, error: 'MEMO_IMMUTABLE', message: '媒体随笔原件不可通过文本编辑修改。' }, 409);
@@ -155,12 +159,7 @@ async function patchMemo(c: MemoItemContext, { getDb, readJsonBounded, memos }: 
     `UPDATE host_memos
      SET content = ?
      WHERE memo_id = ? AND namespace_id = ? AND owner_principal_id = ?`,
-  ).run(
-    parsed.data.text,
-    existing.row.memo_id,
-    actor.namespaceId,
-    actor.principalId,
-  );
+  ).run(parsed.data.text, existing.row.memo_id, actor.namespaceId, actor.principalId);
   const updated = formatMemoRow({ ...existing.row, content: parsed.data.text }, existing.metadata);
   return c.json({ ok: true, data: await memos.projectOwnedMemo(actor, updated) });
 }
@@ -171,17 +170,9 @@ function deleteMemo(c: MemoItemContext, deps: MemoRouteDeps) {
   const db = getDb();
   ensureStageCSchema(db);
   memoDurability.reconcileBusinessDb(db, true);
-  const existing = findOwnedMemo(
-    db,
-    actor.namespaceId,
-    actor.principalId,
-    c.req.param('id'),
-  );
+  const existing = findOwnedMemo(db, actor.namespaceId, actor.principalId, c.req.param('id'));
   if (existing === null) {
-    return c.json(
-      { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
-      404,
-    );
+    return c.json({ ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' }, 404);
   }
   memoDurability.tombstoneDeletedMemo(existing.row.memo_id);
   db.transaction(() => {
@@ -193,14 +184,30 @@ function deleteMemo(c: MemoItemContext, deps: MemoRouteDeps) {
     db.prepare(
       `DELETE FROM host_memos
        WHERE memo_id = ? AND namespace_id = ? AND owner_principal_id = ?`,
-    ).run(
-      existing.row.memo_id,
-      actor.namespaceId,
-      actor.principalId,
-    );
+    ).run(existing.row.memo_id, actor.namespaceId, actor.principalId);
   })();
   deps.pruneMemoMedia();
   return c.json({ ok: true, data: { id: existing.memo.id } });
+}
+
+async function readMemoSource(
+  c: Context<MemoEnv>,
+  deps: MemoRouteDeps,
+  resource: 'source-target' | 'source-question',
+) {
+  const actor = c.var.memoActor;
+  const db = deps.getDb();
+  ensureStageCSchema(db);
+  const existing = findOwnedMemo(db, actor.namespaceId, actor.principalId, c.req.param('id') ?? '');
+  if (existing === null) {
+    return c.json({ ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' }, 404);
+  }
+  c.header('Cache-Control', 'private, no-store');
+  const data =
+    resource === 'source-question'
+      ? await deps.memos.readSourceQuestion(actor, existing.memo)
+      : await deps.memos.resolveSourceTarget(actor, existing.memo);
+  return c.json({ ok: true, data });
 }
 
 export function mountStudentMemoRoutes(deps: MemoRouteDeps, studentActor: (c: Context) => ActorContext | null) {
@@ -212,8 +219,11 @@ export function mountStudentMemoRoutes(deps: MemoRouteDeps, studentActor: (c: Co
     await next();
   });
 
-  app.get('/api/student/memos', requireStudent, c => listMemos(c, deps));
-  app.post('/api/student/memos', requireStudent, c => createMemo(c, deps));
-  app.patch('/api/student/memos/:id', requireStudent, c => patchMemo(c, deps));
-  app.delete('/api/student/memos/:id', requireStudent, c => deleteMemo(c, deps));
+  app.get('/api/student/memos', requireStudent, (c) => listMemos(c, deps));
+  app.get('/api/student/memos/tags', requireStudent, (c) => listMemoTags(c, deps));
+  app.post('/api/student/memos', requireStudent, (c) => createMemo(c, deps));
+  app.get('/api/student/memos/:id/source-target', requireStudent, (c) => readMemoSource(c, deps, 'source-target'));
+  app.get('/api/student/memos/:id/source-question', requireStudent, (c) => readMemoSource(c, deps, 'source-question'));
+  app.patch('/api/student/memos/:id', requireStudent, (c) => patchMemo(c, deps));
+  app.delete('/api/student/memos/:id', requireStudent, (c) => deleteMemo(c, deps));
 }

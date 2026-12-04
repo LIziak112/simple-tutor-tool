@@ -434,6 +434,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     imports,
     media,
     courseLearning: () => courseLearning,
+    blobDir: options.blobDir,
     ...(options.sharedDir === undefined ? {} : { sharedDir: options.sharedDir }),
     app,
     getDb: () => handle.app.kernel.store.db,

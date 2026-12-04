@@ -1,11 +1,3 @@
-import { hasQuestionCorrection } from './host-question-learning.js';
-import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
-/**
- * Canonical `@tutor/contract` DTO Builders for OwnClass v3 Original-Shell Compatibility.
- *
- * Bridges Kernel v2.8 read projections + SQLite host tables to the exact Zod contracts
- * consumed by the inherited `TeacherLayout`, `StudentLayout`, and `AdminLayout` pages.
- */
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -13,231 +5,32 @@ import type { ActorContext } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   ANALYTICS_WRONG_ANSWER_TOP_N,
-  dispatchBehavior,
-  emptyPublicStructure,
-  teacherAttemptListDataSchema,
-  questionReviewDataSchema,
-  effectiveVerdictOf,
-  type QuestionReviewQuery,
-  type TeacherAttemptListQuery,
-  teacherAttemptDetailDataSchema,
-  pendingMarkListDataSchema,
   analyticsOverviewDataSchema,
-  analyticsStudentDataSchema,
   analyticsQuestionsDataSchema,
-  DEVICE_ID_HEADER,
-  DEVICE_INFO_HEADER,
-  deviceMergeSchema,
-  deviceRegisterSchema,
-  deviceRenameSchema,
-  deviceSchema,
+  analyticsStudentDataSchema,
+  dispatchBehavior,
+  effectiveVerdictOf,
+  emptyPublicStructure,
+  pendingMarkListDataSchema,
+  questionAnswersSchema,
+  questionReviewDataSchema,
+  studentAnswerFromScalar,
+  teacherAttemptDetailDataSchema,
+  teacherAttemptListDataSchema,
   type AnalyticsAnomalyQuestion,
   type AnalyticsFocusPoint,
   type AnalyticsQuery,
   type AnalyticsRedoRow,
   type AnalyticsWrongQuestionRow,
-  type Device,
-  questionAnswersSchema,
-  studentAnswerFromScalar,
+  type QuestionReviewQuery,
   type StudentAnswer,
+  type TeacherAttemptListQuery,
 } from '@tutor/contract';
+import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
+import { hasQuestionCorrection } from './host-question-learning.js';
+import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
 import { projectNamespaceRuns, type ProjectedAttemptRow, type ProjectedQuestion } from './kernel-read-projections.js';
-import { publicHostId, publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 import { buildLearningMatrix, summarizeCourseAttempts } from './learning-analytics-matrix.js';
-
-
-function ensureKvTable(db: Database.Database): void {
-  db.exec(`CREATE TABLE IF NOT EXISTS host_kv_prefs (
-    namespace_id TEXT NOT NULL,
-    scope_id TEXT NOT NULL,
-    pref_key TEXT NOT NULL,
-    value_json TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (namespace_id, scope_id, pref_key)
-  );`);
-}
-
-function readStoredDevices(db: Database.Database, namespaceId: string, scopeId: string): Device[] {
-  try {
-    const row = db
-      .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
-      .get(namespaceId, scopeId, 'registered_devices') as { value_json: string } | undefined;
-    if (row) {
-      const parsed = JSON.parse(row.value_json) as unknown;
-      if (Array.isArray(parsed)) {
-        return parsed.flatMap((item) => {
-          const v = deviceSchema.safeParse(item);
-          return v.success ? [v.data] : [];
-        });
-      }
-    }
-  } catch { /* empty */ }
-  return [];
-}
-
-function writeStoredDevices(db: Database.Database, namespaceId: string, scopeId: string, devices: readonly Device[], nowIso: string): void {
-  ensureKvTable(db);
-  db.prepare(
-    `INSERT INTO host_kv_prefs (namespace_id, scope_id, pref_key, value_json, updated_at)
-     VALUES (?, ?, 'registered_devices', ?, ?)
-     ON CONFLICT(namespace_id, scope_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-  ).run(namespaceId, scopeId, JSON.stringify(devices), nowIso);
-}
-
-export function buildDeviceList(
-  db: Database.Database,
-  namespaceId: string,
-  scopeId: string,
-  nowIso: string,
-  headerGetter: (name: string) => string | undefined,
-  subjectType: 'teacher' | 'student',
-  bindDevice: (deviceId: string | undefined) => string | null,
-): { devices: Device[]; unassignedSessionCount: number; currentDeviceId: string | null } {
-  const ts = nowIso;
-  let devices = readStoredDevices(db, namespaceId, scopeId);
-  const rawId = headerGetter?.(DEVICE_ID_HEADER)?.trim();
-  const rawInfo = headerGetter?.(DEVICE_INFO_HEADER);
-  const currentDeviceId = bindDevice(rawId);
-
-  if (rawInfo) {
-    try {
-      const parsedInfo = deviceRegisterSchema.safeParse(JSON.parse(rawInfo));
-      if (parsedInfo.success && parsedInfo.data.deviceId === currentDeviceId) {
-        const info = parsedInfo.data;
-        const autoName = [info.os, info.browser].filter(Boolean).join(' · ') || '当前浏览器';
-        const idx = devices.findIndex((d) => d.deviceId === info.deviceId);
-        if (idx >= 0) {
-          const prev = devices[idx]!;
-          devices[idx] = {
-            ...prev,
-            type: info.type,
-            os: info.os ?? prev.os,
-            browser: info.browser ?? prev.browser,
-            standalone: info.standalone ?? prev.standalone,
-            automaticName: autoName,
-            displayName: prev.name ?? autoName,
-            lastSeenAt: ts,
-            activeSessionCount: Math.max(1, prev.activeSessionCount),
-          };
-        } else {
-          devices = [
-            {
-              deviceId: info.deviceId,
-              type: info.type,
-              os: info.os ?? null,
-              browser: info.browser ?? null,
-              standalone: Boolean(info.standalone),
-              automaticName: autoName,
-              name: null,
-              displayName: autoName,
-              firstSeenAt: ts,
-              lastSeenAt: ts,
-              activeSessionCount: 1,
-            },
-            ...devices,
-          ];
-        }
-        writeStoredDevices(db, namespaceId, scopeId, devices, ts);
-      }
-    } catch { /* ignore malformed header */ }
-  }
-
-  const counts = z.array(z.object({ device_id: z.string().nullable(), count: z.number() })).parse(db.prepare(`
-    SELECT device_id, count(*) AS count FROM host_sessions
-    WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND expires_at > ? GROUP BY device_id`)
-    .all(namespaceId, scopeId, subjectType, nowIso));
-  const byDevice = new Map(counts.map(row => [row.device_id, row.count]));
-
-  return {
-    devices: devices.map(device => ({ ...device, activeSessionCount: byDevice.get(device.deviceId) ?? 0 })),
-    unassignedSessionCount: byDevice.get(null) ?? 0,
-    currentDeviceId,
-  };
-}
-
-export function renameStoredDevice(
-  db: Database.Database,
-  namespaceId: string,
-  scopeId: string,
-  deviceId: string,
-  rawBody: unknown,
-  nowIso: string
-): { ok: true; data: Device } | { ok: false; status: 400 | 404; error: string; message: string } {
-  const parsed = deviceRenameSchema.safeParse(rawBody);
-  if (!parsed.success) return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '设备名称格式无效。' };
-  const devices = readStoredDevices(db, namespaceId, scopeId);
-  const idx = devices.findIndex((d) => d.deviceId === deviceId);
-  if (idx < 0) return { ok: false, status: 404, error: 'NOT_FOUND', message: '设备记录不存在。' };
-  const cur = devices[idx]!;
-  const updated: Device = {
-    ...cur,
-    name: parsed.data.name,
-    displayName: parsed.data.name ?? cur.automaticName,
-    lastSeenAt: nowIso,
-  };
-  devices[idx] = updated;
-  writeStoredDevices(db, namespaceId, scopeId, devices, nowIso);
-  return { ok: true, data: updated };
-}
-
-export function mergeStoredDevices(
-  db: Database.Database,
-  namespaceId: string,
-  scopeId: string,
-  sourceId: string,
-  rawBody: unknown,
-  nowIso: string,
-  subjectType: 'teacher' | 'student',
-): { ok: true; data: Device } | { ok: false; status: 400 | 404; error: string; message: string } {
-  const parsed = deviceMergeSchema.safeParse(rawBody);
-  if (!parsed.success) return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '设备合并参数无效。' };
-  const targetId = parsed.data.targetDeviceId;
-  if (sourceId === targetId) return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '不能将设备合并到自身。' };
-  const devices = readStoredDevices(db, namespaceId, scopeId);
-  const src = devices.find((d) => d.deviceId === sourceId);
-  const dstIdx = devices.findIndex((d) => d.deviceId === targetId);
-  if (!src || dstIdx < 0) return { ok: false, status: 404, error: 'NOT_FOUND', message: '待合并的设备记录不存在。' };
-  const dst = devices[dstIdx]!;
-  const merged: Device = {
-    ...dst,
-    firstSeenAt: src.firstSeenAt < dst.firstSeenAt ? src.firstSeenAt : dst.firstSeenAt,
-    lastSeenAt: src.lastSeenAt > dst.lastSeenAt ? src.lastSeenAt : dst.lastSeenAt,
-    activeSessionCount: dst.activeSessionCount + src.activeSessionCount,
-  };
-  const next = devices.filter((d) => d.deviceId !== sourceId).map((d) => (d.deviceId === targetId ? merged : d));
-  const activeSessionCount = db.transaction(() => {
-    db.prepare('UPDATE host_sessions SET device_id = ? WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND device_id = ?')
-      .run(targetId, namespaceId, scopeId, subjectType, sourceId);
-    const { count } = z.object({ count: z.number() }).parse(db.prepare(`SELECT count(*) AS count FROM host_sessions
-      WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND device_id = ? AND expires_at > ?`)
-      .get(namespaceId, scopeId, subjectType, targetId, nowIso));
-    writeStoredDevices(db, namespaceId, scopeId, next, nowIso);
-    return count;
-  }).immediate();
-  return { ok: true, data: { ...merged, activeSessionCount } };
-}
-
-export function revokeStoredDeviceSessions(
-  db: Database.Database,
-  namespaceId: string,
-  scopeId: string,
-  deviceId: string | null,
-  nowIso: string,
-  subjectType: 'teacher' | 'student',
-): { ok: true; data: { revoked: number } } | { ok: false; status: 404; error: string; message: string } {
-  const devices = readStoredDevices(db, namespaceId, scopeId);
-  return db.transaction(() => {
-    const { changes } = db.prepare(`DELETE FROM host_sessions
-      WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND device_id IS ? AND expires_at > ?`)
-      .run(namespaceId, scopeId, subjectType, deviceId, nowIso);
-    if (deviceId !== null) {
-      const next = devices.filter(d => d.deviceId !== deviceId);
-      if (next.length === devices.length && changes === 0) return { ok: false, status: 404, error: 'NOT_FOUND', message: '设备记录不存在。' } as const;
-      writeStoredDevices(db, namespaceId, scopeId, next, nowIso);
-    }
-    return { ok: true, data: { revoked: changes } } as const;
-  }).immediate();
-}
 
 const DAY_MS = 86_400_000;
 
@@ -385,11 +178,11 @@ function analyticsRedo(attempts: readonly ProjectedAttemptRow[]): AnalyticsRedoR
     || (a.courseId ?? '').localeCompare(b.courseId ?? '') || a.unitId.localeCompare(b.unitId));
 }
 
-interface AnalyticsOccurrence {
+type AnalyticsOccurrence = {
   readonly attempt: SubmittedAnalyticsAttempt;
   readonly attemptId: string;
   readonly question: ProjectedQuestion;
-}
+};
 
 function compareRecent(a: AnalyticsOccurrence, b: AnalyticsOccurrence) {
   return b.attempt.submittedAt.localeCompare(a.attempt.submittedAt) || b.attemptId.localeCompare(a.attemptId)
@@ -497,7 +290,6 @@ function analyticsWrongHistory(rows: readonly AnalyticsOccurrence[]): AnalyticsW
   return wrong;
 }
 
-// Only these objective responses have a wrong-answer distribution in the analytics DTO.
 const wrongAnswerDistributionTypes = z.enum(['choice', 'fill', 'multi']);
 
 function analyticsWrongAnswers(rows: readonly AnalyticsOccurrence[]) {
@@ -505,7 +297,6 @@ function analyticsWrongAnswers(rows: readonly AnalyticsOccurrence[]) {
   for (const row of rows) {
     if (analyticsVerdict(row) !== 'wrong' || !wrongAnswerDistributionTypes.safeParse(row.question.question?.type).success) continue;
     const answer = studentAnswer(row.question);
-    // Only a blank or a readable answer can be represented in the distribution.
     if (!answer && row.question.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank')) continue;
     const text = answer ? dispatchBehavior(answer, 'teacher-queue', emptyPublicStructure) : null;
     counts.set(text, (counts.get(text) ?? 0) + 1);
@@ -661,7 +452,6 @@ export async function buildAnalyticsQuestions(
   const questions = [...questionsBySource(rows)].flatMap(([questionId, occurrences]) => {
     const latest = occurrences[0];
     if (!latest) return [];
-    // The page has one median field. Use the most recent measured cohort in its window.
     const times = analyticsTimes(occurrences).values().next().value;
     return [{ questionId, ...analyticsQuestionUnit(latest), ...questionMeta(latest.question), submittedCount: occurrences.length,
       ...analyticsTotals(occurrences), avgSec: times?.avgSec ?? null, medianSec: times?.medianSec ?? null,

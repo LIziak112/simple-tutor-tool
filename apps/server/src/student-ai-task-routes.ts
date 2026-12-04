@@ -17,8 +17,8 @@ import {
 import type { Context, MiddlewareHandler } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import { z } from 'zod';
-import { ensureAdvancedSchema, listDecryptedStudentAiConnections } from './advanced-portal-routes.js';
 import { FormalAiTaskError } from './formal-ai-task-service.js';
+import { ensureStudentAiSchema, listDecryptedStudentAiConnections } from './student-ai-connection-service.js';
 import type { MountStudentPortalDeps, StudentAiEnv } from './student-portal-types.js';
 
 type TaskStore = Pick<MountStudentPortalDeps, 'cognitiveStore' | 'resolveActorOpaqueId'>;
@@ -178,7 +178,7 @@ function getQueueSummary(c: Context<StudentAiEnv>, deps: QueueDeps) {
   const { actor } = c.var;
   const cognitive = queueCounts(readTaskRecords(deps, actor) ?? []);
   const db = getDb();
-  ensureAdvancedSchema(db);
+  ensureStudentAiSchema(db);
   const counts = aiQueueSummaryDataSchema.parse(
     db
       .prepare(
@@ -205,7 +205,7 @@ function listCompanionTasks(c: Context<StudentAiEnv>, deps: QueueDeps) {
   const { actor } = c.var;
   const cognitiveTasks = companionTasks(readTaskRecords(deps, actor) ?? []);
   const db = getDb();
-  ensureAdvancedSchema(db);
+  ensureStudentAiSchema(db);
   const tasks = companionAiTaskSqlRowSchema.array().parse(
     db
       .prepare(
@@ -247,7 +247,7 @@ function listFormalTasks(c: Context<StudentAiEnv>, deps: QueueDeps) {
     if (records !== null) {
       return c.json({ ok: true, data: paginateStudentAiTasks(publicTasks(records), query.data) });
     }
-    ensureAdvancedSchema(getDb());
+    ensureStudentAiSchema(getDb());
     return c.json({ ok: true, data: paginateStudentAiTasks([], query.data) });
   } catch (error) {
     if (error instanceof Error && error.message === '分页游标无效。') {
