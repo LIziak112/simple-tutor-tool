@@ -35,58 +35,8 @@ import {
   type HostMemoDurabilityStore,
 } from './host-memo-store.js';
 
-export const OUTER_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS host_accounts (
-  account_id TEXT PRIMARY KEY,
-  namespace_id TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('teacher', 'student')),
-  username TEXT NOT NULL UNIQUE,
-  password_salt TEXT NOT NULL,
-  password_hash TEXT NOT NULL,
-  display_name TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS host_courses (
-  course_id TEXT PRIMARY KEY,
-  namespace_id TEXT NOT NULL,
-  title TEXT NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0)
-);
-CREATE INDEX IF NOT EXISTS idx_host_courses_ns ON host_courses(namespace_id);
-
-CREATE TABLE IF NOT EXISTS host_students (
-  student_id TEXT PRIMARY KEY,
-  namespace_id TEXT NOT NULL,
-  display_name TEXT NOT NULL,
-  login_token_hash TEXT NOT NULL UNIQUE,
-  login_token_expires_at TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_host_students_ns ON host_students(namespace_id);
-
-CREATE TABLE IF NOT EXISTS host_memos (
-  memo_id TEXT PRIMARY KEY,
-  namespace_id TEXT NOT NULL,
-  owner_principal_id TEXT NOT NULL,
-  run_id TEXT,
-  node_id TEXT,
-  content TEXT NOT NULL,
-  tags_json TEXT NOT NULL DEFAULT '[]',
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_host_memos_owner ON host_memos(namespace_id, owner_principal_id);
-
-CREATE TABLE IF NOT EXISTS host_ai_configs (
-  namespace_id TEXT PRIMARY KEY,
-  provider_base_url TEXT NOT NULL,
-  model_name TEXT NOT NULL,
-  api_key_ciphertext TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-`;
+import { OUTER_SCHEMA_SQL, ensureOuterSchema } from './host-stagec-kv.js';
+export { OUTER_SCHEMA_SQL, ensureOuterSchema };
 
 // C-1 FIX: Strict schema without caller-supplied namespaceId!
 const registerTeacherSchema = z.object({
@@ -205,12 +155,6 @@ export interface MountOuterRoutesDeps {
   ) => Promise<{ readonly ok: true; readonly data: Record<string, unknown> } | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }>;
 }
 
-export function ensureOuterSchema(db: Database.Database): void {
-  db.exec(OUTER_SCHEMA_SQL);
-  if (!db.prepare("SELECT 1 FROM pragma_table_info('host_courses') WHERE name = 'sort_order'").get()) {
-    db.exec('ALTER TABLE host_courses ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0)');
-  }
-}
 
 export function mountOuterBusinessRoutes(deps: MountOuterRoutesDeps): void {
   const {

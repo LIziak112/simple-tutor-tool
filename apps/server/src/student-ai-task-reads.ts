@@ -3,7 +3,7 @@ import {
   AI_TASK_QUEUE_BUCKETS, aiTaskListDataSchema, aiTaskPublicSchema, type AiTaskListData, type AiTaskListQuery, type AiTaskPublic,
 } from '@tutor/contract';
 import { z } from 'zod';
-import type { MountStudentPortalDeps } from './student-portal-routes.js';
+import type { MountStudentPortalDeps } from './student-portal-types.js';
 
 const companionAiTaskRecordSchema = z.object({
   kind: z.literal('student_ai_task'),

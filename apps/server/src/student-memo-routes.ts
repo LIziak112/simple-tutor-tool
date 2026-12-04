@@ -12,8 +12,8 @@ import { tombstoneDeletedHostMemo } from './host-memo-store.js';
 import {
   findOwnedMemo, formatMemoRow, paginateOwnedMemos, readOwnedMemos, toUuidLike,
 } from './student-memo-reads.js';
-import type { MountStudentPortalDeps } from './student-portal-routes.js';
-import { ensureStageCSchema } from './teacher-portal-routes.js';
+import { ensureStageCSchema } from './host-stagec-kv.js';
+import type { MountStudentPortalDeps } from './student-portal-types.js';
 
 type MemoRouteDeps = Pick<
   MountStudentPortalDeps, 'app' | 'getDb' | 'memos' | 'readJsonBounded' | 'memoDurability' | 'pruneMemoMedia'

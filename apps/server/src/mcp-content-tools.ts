@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import type { McpServer } from '@modelcontextprotocol/server';
-import type { ActorContext, Clock } from '@learning-kernel/core';
-import type { RestartableOwnClassKernel } from '@ownclass/plugins';
+import type { ActorContext } from '@learning-kernel/core';
+import type { Guard, McpContentDeps } from './mcp-content-types.js';
 import {
   IMPORT_MAX_FILE_BYTES, learningPackExportRequestSchema, learningPackSchema, learningPackV2Schema,
   specFileNameSchema,
@@ -9,7 +9,7 @@ import {
 import { lintDocument, parseDocument } from '@tutor/md-dsl';
 import { z } from 'zod';
 import { principalIdSchema, type McpIdentity } from './mcp-auth.js';
-import { publicStudentId } from './contract-dto-builders.js';
+import { publicStudentId } from './contract-id-codecs.js';
 import { prepareLearningPack } from './learning-pack-export.js';
 import { readSpecDocument } from './spec-documents.js';
 import { McpTeacherLearningError, McpTeacherLearningReads, teacherQuestionRecordInputSchema, teacherQuestionStatsInputSchema } from './mcp-teacher-learning-tools.js';
@@ -25,18 +25,7 @@ const courseItemSchema = z.object({ id: z.string(), item_type: z.enum(['section'
 const unitColumns = 'id,title,topic,folder_id,spec_id,spec_version,question_count,updated_at';
 const lectureColumns = 'id,title,kind,folder_id,updated_at';
 
-export interface McpContentDeps {
-  readonly getDb: () => Database.Database;
-  readonly handle: RestartableOwnClassKernel;
-  readonly clock: Clock;
-  readonly blobDir: string;
-}
-
-export type Guard = (operation: () => Record<string, unknown> | Promise<Record<string, unknown>>) => Promise<{
-  content: { type: 'text'; text: string }[];
-  structuredContent?: Record<string, unknown>;
-  isError?: boolean;
-}>;
+export type { Guard, McpContentDeps };
 
 export function ownerActor(identity: McpIdentity): ActorContext {
   if (identity.endpoint === 'teacher') return identity.actor;

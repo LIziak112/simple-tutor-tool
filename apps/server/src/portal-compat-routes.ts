@@ -24,7 +24,7 @@ import {
   STUDENT_SESSION_COOKIE,
   TEACHER_SESSION_COOKIE,
 } from '@ownclass/plugins';
-import { ensureOuterSchema } from './outer-routes.js';
+import { ensureOuterSchema } from './host-stagec-kv.js';
 import { isAccountDisabled, personalAccountOwner, type SqliteSessionStore } from './sqlite-session-store.js';
 import { readStudentLoginSettings } from './student-login-settings.js';
 

@@ -4,8 +4,8 @@ import type Database from 'better-sqlite3';
 import type { Context } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import { z } from 'zod';
-import type { MountStudentPortalDeps } from './student-portal-routes.js';
-import { ensureStageCSchema, getKvPref } from './teacher-portal-routes.js';
+import { ensureStageCSchema, getKvPref } from './host-stagec-kv.js';
+import type { MountStudentPortalDeps } from './student-portal-types.js';
 
 type MemoShareDeps = Pick<MountStudentPortalDeps, 'app' | 'getDb' | 'clock' | 'readJsonBounded'> & {
   studentActor(c: Context): ActorContext | null;

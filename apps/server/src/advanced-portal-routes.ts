@@ -1,5 +1,5 @@
-import { decryptSecret, encryptSecret } from './instance-secrets.js';
-export { decryptSecret, encryptSecret, getSecretMaterialForBackup } from './instance-secrets.js';
+import { decryptSecret, encryptSecret, escapeCsvCell, getSecretMaterialForBackup } from './portal-crypto-csv.js';
+export { decryptSecret, encryptSecret, escapeCsvCell, getSecretMaterialForBackup };
 /**
  * Stage C Item 4: Advanced Outer Business Routes on Hono v3 + SQLite
  *
@@ -50,10 +50,10 @@ import { SharedContentService } from './shared-content-service.js';
 import { mountAdminSharedRoutes } from './shared-content-routes.js';
 import { prepareLearningPack } from './learning-pack-export.js';
 import { createLearningPackZip } from './learning-pack-zip.js';
-import { publicHostId } from './contract-dto-builders.js';
+import { publicHostId } from './contract-id-codecs.js';
 import { hashHostPassword } from './password-auth.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
-import { ensureStageCSchema } from './teacher-portal-routes.js';
+import { ensureStageCSchema } from './host-stagec-kv.js';
 import { fetchDiagnosticModels, isAllowedHttpsUrl, testDiagnosticModel } from './ai-provider-diagnostics.js';
 
 export { isAllowedHttpsUrl } from './ai-provider-diagnostics.js';
@@ -128,16 +128,6 @@ function readCookieValue(cookieHeader: string | undefined, name: string): string
     }
   }
   return null;
-}
-
-/** Neutralizes Excel/Sheets CSV formula injection (=, +, -, @, tab, CR). */
-export function escapeCsvCell(raw: string | number): string {
-  const s = String(raw);
-  const safe = /^[\t\r\n]|^\s*[=+\-@]/.test(s) ? `'${s}` : s;
-  if (safe.includes(',') || safe.includes('"') || safe.includes('\n') || safe.includes('\r')) {
-    return `"${safe.replace(/"/g, '""')}"`;
-  }
-  return safe;
 }
 
 const storedAiConnectionMetaSchema = z
