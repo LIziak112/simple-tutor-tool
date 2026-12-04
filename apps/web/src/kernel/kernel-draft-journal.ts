@@ -31,7 +31,7 @@ export const formalInkRef: z.ZodType<ArtifactRef> = z.object({
   driverVersion: z.string(), mimeType: z.string(),
   contentHash: z.custom<ArtifactRef['contentHash']>((v) => typeof v === 'string' && /^sha256:jcs-v1:[a-f0-9]{64}$/.test(v)),
 });
-export const localInkDraft = z.union([localInkDoc, formalInkRef]);
+const localInkDraft = z.union([localInkDoc, formalInkRef]);
 const amendments = z.record(z.string(), kernelIdSchema<DeliveryId>()).optional();
 
 export const submissionJournal = z.discriminatedUnion('state', [

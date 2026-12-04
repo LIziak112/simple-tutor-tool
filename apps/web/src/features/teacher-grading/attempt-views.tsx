@@ -10,7 +10,7 @@ import { Link } from "react-router";
 import { learningStatusClass } from "@/components/learning-status";
 import { PaginationBar } from "@/components/patterns/PaginationBar";
 import { SourceBadge } from "@/components/source-badge";
-import { formatResultCounts } from "@/features/question-display/result-counts";
+import { formatResultCounts } from "@/features/question-display/attempt-time-label";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { formatRelativeTime } from "@/lib/time";
 import type { AttemptViewMode } from "./attempt-filters";

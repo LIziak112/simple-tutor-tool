@@ -9,7 +9,7 @@ import {
 import { lintDocument, parseDocument } from '@tutor/md-dsl';
 import { z } from 'zod';
 import { principalIdSchema, type McpIdentity } from './mcp-auth.js';
-import { publicStudentId } from './contract-id-codecs.js';
+import { publicStudentId } from './portal-primitives.js';
 import { prepareLearningPack } from './learning-pack-export.js';
 import { readSpecDocument } from './spec-documents.js';
 import { McpTeacherLearningError, McpTeacherLearningReads, teacherQuestionRecordInputSchema, teacherQuestionStatsInputSchema } from './mcp-teacher-learning-tools.js';

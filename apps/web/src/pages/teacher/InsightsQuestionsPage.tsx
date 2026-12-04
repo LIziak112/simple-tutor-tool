@@ -19,7 +19,7 @@ import {
 import { useAnalyticsQuestions } from "@/features/insights/analytics-queries";
 import { formatPercent } from "@/features/insights/insights-format";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
-import { formatActiveSec } from "@/features/teacher-grading/format-active-sec";
+import { formatActiveSec } from "@/features/question-display/attempt-time-label";
 import { formatDueTime } from "@/lib/time";
 import { StatsViewSwitcher } from "./StatsViewSwitcher";
 

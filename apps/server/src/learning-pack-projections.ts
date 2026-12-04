@@ -115,7 +115,7 @@ function buildHistoricalFactSnapshot(input: HistoricalEvaluationInput, automatic
   };
 }
 
-export function historicalEvaluation(input: HistoricalEvaluationInput, automaticOnly = false) {
+function historicalEvaluation(input: HistoricalEvaluationInput, automaticOnly = false) {
   const { persisted, run, spec } = input;
   const publicItems = new Map<string, PublicContentItem>();
   for (const item of persisted.contentItems) {
@@ -192,7 +192,7 @@ function countInkEdits(observations: readonly ObservationFact[]): number {
   return observations.filter((f) => f.observationType.startsWith('custom:') && editActions.has(f.meta['action'])).length;
 }
 
-export function traceOf(
+function traceOf(
   delivery: DeliveryFact,
   learning: ReturnType<typeof readQuestionLearning>,
   observations: readonly ObservationFact[],
@@ -219,7 +219,7 @@ export function traceOf(
   };
 }
 
-export function questionForNode(
+function questionForNode(
   snapshot: Snapshot, spec: SnapshotSpec, node: SnapshotNode, unitBySpec: ReadonlyMap<string, UnitSpecSummary>,
 ): QuestionProjection | null {
   const itemRef = node.slots.find((slot) => slot.itemRef !== undefined)?.itemRef;

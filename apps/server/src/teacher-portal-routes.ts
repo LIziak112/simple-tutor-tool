@@ -55,7 +55,7 @@ import {
   buildTeacherAttemptDetail,
   publicStudentId,
 } from './contract-dto-builders.js';
-import { decryptSecret, encryptSecret, escapeCsvCell } from './portal-crypto-csv.js';
+import { decryptSecret, encryptSecret, escapeCsvCell } from './portal-primitives.js';
 import { studentUpdateRequestSchema } from '@tutor/contract';
 import { readHostMemoMetadata } from './host-memo-store.js';
 import { readHostMemoPresentation } from './memo-media-service.js';

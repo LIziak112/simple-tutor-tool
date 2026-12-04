@@ -17,8 +17,7 @@ import { Link, useParams, useSearchParams } from "react-router";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
 import { QUESTION_TYPE_LABELS } from "@/features/question-display/answer-format";
-import { responseTimeLabel } from "@/features/question-display/attempt-time-label";
-import { formatResultCounts } from "@/features/question-display/result-counts";
+import { formatActiveSec, formatResultCounts, responseTimeLabel } from "@/features/question-display/attempt-time-label";
 import { useTeacherCourses } from "@/features/courses/course-queries";
 import {
   AnalyticsFilterBar,
@@ -38,7 +37,6 @@ import { ReportsDisclosure } from "@/features/insights/ReportsDisclosure";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 import { SharedMemosSection } from "@/features/memos/SharedMemosSection";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
-import { formatActiveSec } from "@/features/teacher-grading/format-active-sec";
 import {
   AttemptStatusBadge,
   sourceContextOf,

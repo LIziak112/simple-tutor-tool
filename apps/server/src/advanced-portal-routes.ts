@@ -1,4 +1,4 @@
-import { decryptSecret, encryptSecret, escapeCsvCell, getSecretMaterialForBackup } from './portal-crypto-csv.js';
+import { decryptSecret, encryptSecret, escapeCsvCell, getSecretMaterialForBackup, publicHostId } from './portal-primitives.js';
 export { decryptSecret, encryptSecret, escapeCsvCell, getSecretMaterialForBackup };
 /**
  * Stage C Item 4: Advanced Outer Business Routes on Hono v3 + SQLite
@@ -50,7 +50,6 @@ import { SharedContentService } from './shared-content-service.js';
 import { mountAdminSharedRoutes } from './shared-content-routes.js';
 import { prepareLearningPack } from './learning-pack-export.js';
 import { createLearningPackZip } from './learning-pack-zip.js';
-import { publicHostId } from './contract-id-codecs.js';
 import { hashHostPassword } from './password-auth.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 import { ensureStageCSchema } from './host-stagec-kv.js';

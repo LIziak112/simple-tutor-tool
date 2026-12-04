@@ -2,7 +2,7 @@ import type { StudentCourseItem } from "@tutor/contract";
 import { ArrowLeft, BookOpen, CircleCheck, LoaderCircle } from "lucide-react";
 import { Link, useParams } from "react-router";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
-import { formatResultCounts } from "@/features/question-display/result-counts";
+import { formatResultCounts } from "@/features/question-display/attempt-time-label";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { StudentCourseAttachments } from "@/features/student/StudentCourseAttachments";
 import { StudentCourseCatalog } from "@/features/student/StudentCourseCatalog";

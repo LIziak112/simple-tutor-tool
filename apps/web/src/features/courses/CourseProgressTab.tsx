@@ -3,7 +3,7 @@ import type { CourseProgressData } from "@tutor/contract";
 import { Table2 } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router";
-import { formatResultCounts } from "@/features/question-display/result-counts";
+import { formatResultCounts } from "@/features/question-display/attempt-time-label";
 import {
   usePortalClients,
   usePortalRoutes,

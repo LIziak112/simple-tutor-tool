@@ -6,7 +6,7 @@ import type {
 } from "@tutor/contract";
 import { Link } from "react-router";
 import { learningStatusClass } from "@/components/learning-status";
-import { formatResultCounts } from "@/features/question-display/result-counts";
+import { formatResultCounts } from "@/features/question-display/attempt-time-label";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { CELL_STATUS_LABELS } from "./insights-format";
 

@@ -30,7 +30,7 @@ import {
   practiceLayoutOptions,
   practiceRhythmLabel,
 } from "@/features/practice-prefs/practice-protocol";
-import { formatResultCounts } from "@/features/question-display/result-counts";
+import { formatResultCounts } from "@/features/question-display/attempt-time-label";
 import {
   initialTimeLimitOf,
   TimeLimitPicker,

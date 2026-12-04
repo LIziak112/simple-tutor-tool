@@ -21,7 +21,7 @@ import { type QuestionPillItem, QuestionPillStrip } from '@/components/patterns/
 import { SelectionTutorPopover } from '@/components/patterns/SelectionTutorPopover';
 import type { KernelInkDoc } from './KernelInkPad.js';
 import { KernelMaterialSegmentSection, useMaterialInkControllers } from './KernelMaterialSplitSection.js';
-import { type KernelWorkspaceSharedProps, SHARED_TOOL_REGISTRY } from './KernelQuestionNodeCard.js';
+import { KernelQuestionNodeCard, type KernelWorkspaceSharedProps, SHARED_TOOL_REGISTRY } from './KernelQuestionNodeCard.js';
 import { useStudentSubmittedEvidence } from './KernelScratchpadPanel.js';
 import {
   buildToolPlacement, groupNodeSegments, inferInitialToolMode,
@@ -303,8 +303,12 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
         {groupNodeSegments(p.spec.nodes).map((seg, segIdx) => (
           <KernelMaterialSegmentSection
             key={seg.materialRefs.length === 0 ? (seg.items[0]?.nodeSpec.nodeId ?? `solo-${segIdx}`) : `mat-seg-${seg.items[0]?.nodeSpec.nodeId ?? segIdx}`}
-            seg={seg} shared={shared} materialInkControllers={materialInkControllers} activeMaterialCaptureKey={activeMaterialCaptureKey}
+            seg={seg} publicItems={p.publicItems} readOnly={readOnly} toolMode={toolMode}
+            materialInkControllers={materialInkControllers} activeMaterialCaptureKey={activeMaterialCaptureKey}
             onToggleMaterialCapture={(matKey) => setActiveMaterialCaptureKey((prev) => (prev === matKey ? null : matKey))}
+            renderQuestionCard={(entry, inMaterialSplit) => (
+              <KernelQuestionNodeCard key={entry.nodeSpec.nodeId} entry={entry} inMaterialSplit={inMaterialSplit} shared={shared} />
+            )}
           />
         ))}
         <SelectionTutorPopover

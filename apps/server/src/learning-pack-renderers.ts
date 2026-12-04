@@ -37,7 +37,7 @@ function definedProps(entries: Record<string, unknown>): Record<string, unknown>
   return Object.fromEntries(Object.entries(entries).filter(([, value]) => value !== undefined));
 }
 
-export function renderQuestion(question: QuestionProjection, level: 'stem' | 'answer' | 'solution'): Record<string, unknown> {
+function renderQuestion(question: QuestionProjection, level: 'stem' | 'answer' | 'solution'): Record<string, unknown> {
   const full = question.full;
   const base: Record<string, unknown> = {
     questionId: question.questionId, unitId: question.unitId, unitTitle: question.unitTitle,
@@ -110,7 +110,7 @@ export function renderSummaryMarkdown(input: RenderSummaryMarkdownInput): string
   return `${lines.join('\n')}\n`;
 }
 
-export function responseJson(response: ResponseProjection): Record<string, unknown> {
+function responseJson(response: ResponseProjection): Record<string, unknown> {
   return {
     attemptId: response.attemptId, studentId: publicStudentId(response.studentId),
     questionId: response.questionId, no: response.no, answerText: response.answerText,
@@ -120,7 +120,7 @@ export function responseJson(response: ResponseProjection): Record<string, unkno
   };
 }
 
-export function summaryJson(attempt: AttemptProjection): Record<string, unknown> {
+function summaryJson(attempt: AttemptProjection): Record<string, unknown> {
   return {
     attemptId: attempt.attemptId, studentId: publicStudentId(attempt.studentId),
     sourceType: attempt.sourceType, assignmentId: attempt.assignment?.id ?? null,
@@ -134,7 +134,7 @@ export function summaryJson(attempt: AttemptProjection): Record<string, unknown>
   };
 }
 
-export function traceJson(response: ResponseProjection): Record<string, unknown> {
+function traceJson(response: ResponseProjection): Record<string, unknown> {
   return {
     attemptId: response.attemptId, studentId: publicStudentId(response.studentId),
     questionId: response.questionId, activeSec: response.activeSec,

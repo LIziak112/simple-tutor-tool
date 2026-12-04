@@ -24,12 +24,12 @@ export type InkEvidenceAssetResult =
   | { readonly ok: true; readonly value: InkEvidenceAsset }
   | { readonly ok: false; readonly message: string };
 
-export function safeFilenamePart(value: string): string {
+function safeFilenamePart(value: string): string {
   const cleaned = value.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim();
   return (cleaned || 'item').slice(0, 80);
 }
 
-export function readSafeBlob(blobDir: string, filename: string): Buffer | null {
+function readSafeBlob(blobDir: string, filename: string): Buffer | null {
   const root = fs.realpathSync(path.resolve(blobDir));
   const candidate = path.resolve(root, filename);
   if (!candidate.startsWith(root + path.sep) || !fs.existsSync(candidate)) return null;
@@ -40,7 +40,7 @@ export function readSafeBlob(blobDir: string, filename: string): Buffer | null {
   return fs.readFileSync(real);
 }
 
-export function readInkPng(blobDir: string, artifactId: string, revision: number): Buffer | null {
+function readInkPng(blobDir: string, artifactId: string, revision: number): Buffer | null {
   if (!SAFE_ARTIFACT_ID_RE.test(artifactId) || !Number.isInteger(revision) || revision < 1) return null;
   return readSafeBlob(blobDir, `${artifactId}.r${revision}.png`);
 }

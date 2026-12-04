@@ -2,11 +2,12 @@
  * Shared reading material 42% / 58% split section and MaterialInkController lifecycle
  * for KernelAttemptWorkspace.
  *
- * Preserves zero transform / filter / backdrop-filter / contain on handwriting canvas ancestors.
+ * Uses explicit renderQuestionCard composition instead of tunneling workspace-wide prop bags,
+ * and preserves zero transform / filter / backdrop-filter / contain on handwriting canvas ancestors.
  */
 import type { ActorOpaqueId, NamespaceId, PrincipalId, RunId } from '@learning-kernel/core';
 import type { PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
-import { useEffect, useMemo } from 'react';
+import { type ReactNode, useEffect, useMemo } from 'react';
 import { BlockHost } from './BlockHost.js';
 import { getBrowserOfflineStore } from './indexeddb-offline-adapter.js';
 import {
@@ -15,12 +16,8 @@ import {
   KernelMaterialInkToolbar,
   MaterialInkController,
 } from './KernelMaterialInkPanel.js';
-import {
-  KernelQuestionNodeCard,
-  type KernelWorkspaceSharedProps,
-  SHARED_BLOCK_REGISTRY,
-} from './KernelQuestionNodeCard.js';
-import type { NodeSegment, ToolPresetMode } from './kernel-attempt-formatters.js';
+import { SHARED_BLOCK_REGISTRY } from './KernelQuestionNodeCard.js';
+import type { IndexedNode, NodeSegment, ToolPresetMode } from './kernel-attempt-formatters.js';
 
 type PublicItem = RunBootstrapData['publicItems'][number];
 
@@ -116,15 +113,20 @@ function formatMaterialRangeLabel(seg: NodeSegment): string {
 }
 
 export function KernelMaterialSegmentSection({
-  seg, shared, materialInkControllers, activeMaterialCaptureKey, onToggleMaterialCapture,
+  seg, publicItems, readOnly, toolMode, materialInkControllers, activeMaterialCaptureKey, onToggleMaterialCapture, renderQuestionCard,
 }: {
-  readonly seg: NodeSegment; readonly shared: KernelWorkspaceSharedProps;
+  readonly seg: NodeSegment;
+  readonly publicItems: ReadonlyMap<string, PublicItem>;
+  readonly readOnly: boolean;
+  readonly toolMode: ToolPresetMode;
   readonly materialInkControllers: ReadonlyMap<string, MaterialInkController>;
-  readonly activeMaterialCaptureKey: string | null; readonly onToggleMaterialCapture: (matKey: string) => void;
+  readonly activeMaterialCaptureKey: string | null;
+  readonly onToggleMaterialCapture: (matKey: string) => void;
+  readonly renderQuestionCard: (entry: IndexedNode, inMaterialSplit: boolean) => ReactNode;
 }) {
   if (seg.materialRefs.length === 0) {
     const solo = seg.items[0];
-    return solo ? <KernelQuestionNodeCard entry={solo} inMaterialSplit={false} shared={shared} /> : null;
+    return solo ? <>{renderQuestionCard(solo, false)}</> : null;
   }
   const rangeLabel = formatMaterialRangeLabel(seg);
   return (
@@ -141,16 +143,14 @@ export function KernelMaterialSegmentSection({
           const matKey = `${mref.itemId}@${mref.version}`;
           return (
             <KernelMaterialItemBlock
-              key={matKey} matKey={matKey} item={shared.publicItems.get(matKey)} matCtrl={materialInkControllers.get(matKey)}
-              readOnly={shared.readOnly} toolMode={shared.toolMode} activeCaptureKey={activeMaterialCaptureKey} onToggleCapture={onToggleMaterialCapture}
+              key={matKey} matKey={matKey} item={publicItems.get(matKey)} matCtrl={materialInkControllers.get(matKey)}
+              readOnly={readOnly} toolMode={toolMode} activeCaptureKey={activeMaterialCaptureKey} onToggleCapture={onToggleMaterialCapture}
             />
           );
         })}
       </aside>
       <div className="min-w-0 space-y-5">
-        {seg.items.map((entry) => (
-          <KernelQuestionNodeCard key={entry.nodeSpec.nodeId} entry={entry} inMaterialSplit={true} shared={shared} />
-        ))}
+        {seg.items.map((entry) => renderQuestionCard(entry, true))}
       </div>
     </section>
   );
