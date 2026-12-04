@@ -18,7 +18,7 @@ import { usePortalClients } from "@/features/runtime/portal-runtime";
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { parseNoteDocOrThrow } from "@/features/notes/note-fixtures";
+import { parseNoteDocOrThrow } from "@/features/notes/note-key";
 import {
   type RenderedNotePage,
   renderNoteImages,

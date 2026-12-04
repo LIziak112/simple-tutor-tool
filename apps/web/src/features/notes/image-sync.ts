@@ -25,7 +25,7 @@
  */
 import type { NoteDoc, NoteImageMeta, NoteImageSpec } from "@tutor/contract";
 import { paddedStrokeBoxesOf } from "@/features/ink/engine/bounds.ts";
-import { parseNoteDocOrThrow } from "@/features/notes/note-fixtures";
+import { parseNoteDocOrThrow } from "@/features/notes/note-key";
 import type { NoteRole } from "@/features/runtime/client-types";
 import type { ApiServices } from "@/features/runtime/ports/api-services";
 

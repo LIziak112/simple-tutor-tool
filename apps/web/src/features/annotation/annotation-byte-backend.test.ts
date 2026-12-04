@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { memoryKVBackend } from "@/lib/kv-backend";
-import { annotationByteBackend } from "./annotation-byte-backend";
+import { annotationByteBackend } from "./annotation-storage-codec";
 
 it("底图以字节与正文原子保存，读取与扫描恢复 Blob，保留待传和绑定身份", async () => {
   const raw = memoryKVBackend();

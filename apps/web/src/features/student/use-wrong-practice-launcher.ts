@@ -9,7 +9,7 @@ import {
   usePortalRoutes,
 } from "@/features/runtime/portal-runtime";
 import { useReplayableCreate } from "@/lib/use-replayable-create";
-import type { WrongGroupMode } from "./wrong-questions-ui";
+import type { WrongGroupMode } from "./wrong-questions-model";
 
 export interface WrongPracticeLaunchResult {
   readonly id?: string | undefined;
@@ -17,11 +17,6 @@ export interface WrongPracticeLaunchResult {
   readonly runId?: string | undefined;
 }
 
-/**
- * 解析错题重练创建结果的目标跳转路径：
- * - 当响应显式携带非空 `runId`（三平面内核运行标识）时，优先跳转 `runs/:runId`（即 `/s/runs/:runId`）；
- * - 否则按 `attemptId ?? id` 跳转 `attempts/:attemptId`（兼容既有契约与个人门户会话）。
- */
 export function resolveWrongPracticeHref(
   routes: Pick<PortalRoutes, "learning">,
   result: WrongPracticeLaunchResult,

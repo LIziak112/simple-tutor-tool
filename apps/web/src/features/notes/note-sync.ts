@@ -43,7 +43,7 @@ import type {
 import { noteConflictSummarySchema, noteDocSchema } from "@tutor/contract";
 import { gzipOrRaw } from "@/features/ink/gzip";
 import { repairNoteDoc } from "@/features/notes/note-doc-repair.ts";
-import { parseNoteDocOrThrow } from "@/features/notes/note-fixtures";
+import { parseNoteDocOrThrow } from "@/features/notes/note-key";
 import type { ApiServices } from "@/features/runtime/ports/api-services";
 import {
   bindServiceLease,

@@ -16,7 +16,7 @@ import {
   type WrongQuestionsUrlState,
   wrongKnowledgeOptions,
   wrongQuestionsUrlQuery,
-} from "./wrong-questions-ui";
+} from "./wrong-questions-model";
 
 export interface WrongBookFilterState {
   readonly state: WrongQuestionsUrlState;
@@ -46,7 +46,7 @@ export interface WrongBookFilterState {
 }
 
 /**
- * 错题本 URL 筛选同步、本地掌握度分流与跨分区选题状态机 Hook（行为不变解耦）。
+ * 错题本 URL 筛选同步、本地掌握度分流与跨分区选题状态机 Hook。
  */
 export function useWrongBookFilterState(
   questions: WrongQuestionCard[],
