@@ -1,0 +1,345 @@
+/**
+ * Submission, amendment, hint, ordering self-review, idempotent operation IDs,
+ * in-flight re-entrancy locks, and HostProjectionGate projection updates.
+ */
+import type {
+  KernelCommand, NamespaceId, NodeId, OperationId,
+  PrincipalId, ProjectedNodeView, ProjectedView, RunId, SlotId, VerdictTarget,
+} from '@learning-kernel/core';
+import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
+import { parseFrozenKernelInkDraft, parseKernelInkDraftString } from '@tutor/contract';
+import { type MutableRefObject, useEffect, useRef, useState } from 'react';
+import { HostProjectionGate, makeHostProjectionContext } from './host-projection-gate.js';
+import { serializeKernelInkDoc } from './KernelInkPad.js';
+import { flushStoredScratchpad } from './KernelScratchpadPanel.js';
+import { extractScalarDraftsFromView, makeStableOpId, unwrapLegacyAnswerValue } from './kernel-attempt-formatters.js';
+import {
+  clearSubmissionJournal, draftStorageKey, formalInkRef, type FrozenSubmissionJournal,
+  hasActiveInkStrokes, type KernelDraftJournalController, persistSubmissionJournal,
+  type PreparedSubmissionJournal, readLocalDraft, type SubmissionJournal, submissionJournal,
+} from './kernel-draft-journal.js';
+import { fixedOrderingScalar } from './OrderingSlotInput.js';
+
+type SubmitCommand = Extract<KernelCommand, { readonly kind: 'submit_delivery' }>;
+type SpecNode = PublicRunSpec['nodes'][number];
+type SpecNodeSlot = SpecNode['slots'][number];
+type PublicItemMap = ReadonlyMap<string, RunBootstrapData['publicItems'][number]>;
+
+export interface KernelProjectionParams {
+  readonly runId: RunId; readonly namespaceId: NamespaceId | undefined;
+  readonly principalId: PrincipalId | undefined; readonly authContextEpoch: number | undefined;
+  readonly initialView: ProjectedView | undefined;
+}
+export interface KernelProjectionController {
+  readonly view: ProjectedView | null;
+  readonly setView: React.Dispatch<React.SetStateAction<ProjectedView | null>>;
+  readonly acceptServerProjection: (nextView: ProjectedView) => boolean;
+}
+
+export function useKernelProjectionState(p: KernelProjectionParams): KernelProjectionController {
+  const [view, setView] = useState<ProjectedView | null>(() => (p.initialView?.runId === p.runId ? p.initialView : null));
+  const projectionGateRef = useRef<HostProjectionGate>(new HostProjectionGate());
+  const acceptServerProjection = (nextView: ProjectedView): boolean => {
+    const decision = projectionGateRef.current.acceptServerProjection({
+      contextKey: makeHostProjectionContext({
+        runId: nextView.runId,
+        ...(p.namespaceId !== undefined ? { namespaceId: p.namespaceId } : {}),
+        ...(p.principalId !== undefined ? { principalId: p.principalId } : {}),
+      }),
+      view: nextView,
+      ...(p.authContextEpoch !== undefined ? { fallbackAuthEpoch: p.authContextEpoch } : {}),
+    });
+    if (!decision.accepted) return false;
+    setView(nextView);
+    return true;
+  };
+  return { view, setView, acceptServerProjection };
+}
+
+function isOperationDelivered(nodeView: ProjectedNodeView, opId: OperationId): boolean {
+  return Boolean(nodeView.attempts?.some((a) => a.deliveries.some((d) => d.operationId === opId)));
+}
+function isSlotAlreadyDelivered(openAttempt: NonNullable<ProjectedNodeView['attempts']>[number] | undefined, amendedSlots: ProjectedNodeView['activeAmendTargetsBySlot'] | undefined, slotId: SlotId): boolean {
+  if (!openAttempt || amendedSlots?.[slotId]) return false;
+  return openAttempt.deliveries.some((d) => d.entries.some((e) => e.slotId === slotId));
+}
+function resolveSlotCloudOrLocalInk(key: string, drafts: KernelDraftJournalController) {
+  const cloudInk = drafts.cloudDrafts.valueAt(`ink:${key}`);
+  if (cloudInk === undefined) return { ref: drafts.frozenInk[key], doc: drafts.inkDrafts[key] };
+  const saved = parseFrozenKernelInkDraft(cloudInk);
+  return { ref: saved ? formalInkRef.parse(saved) : undefined, doc: parseKernelInkDraftString(cloudInk) };
+}
+function resolveSlotInkEntry(slot: SpecNodeSlot, key: string, drafts: KernelDraftJournalController): PreparedSubmissionJournal['entries'][number] | null {
+  if (!slot.acceptKinds.includes('artifact_ref')) return null;
+  const { ref, doc } = resolveSlotCloudOrLocalInk(key, drafts);
+  if (ref && slot.artifactDriverId === ref.driverId) return { kind: 'artifact_ref', slotId: slot.slotId, ref };
+  if (slot.artifactDriverId === 'ownclass.ink' && doc && hasActiveInkStrokes(doc)) return { kind: 'ink', slotId: slot.slotId, value: doc };
+  return null;
+}
+function resolveSlotScalarEntry(slot: SpecNodeSlot, key: string, publicItems: PublicItemMap, drafts: KernelDraftJournalController): PreparedSubmissionJournal['entries'][number] | null {
+  if (!slot.acceptKinds.includes('scalar')) return null;
+  const item = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
+  const fixed = fixedOrderingScalar(item);
+  if (fixed !== undefined) return { kind: 'scalar', slotId: slot.slotId, value: fixed };
+  const cloudScalar = drafts.cloudDrafts.valueAt(`scalar:${key}`);
+  return { kind: 'scalar', slotId: slot.slotId, value: cloudScalar === undefined ? (drafts.scalarDrafts[key] ?? '') : unwrapLegacyAnswerValue(cloudScalar) };
+}
+
+function collectPreparedNodeEntries(nodeSpec: SpecNode, openAttempt: NonNullable<ProjectedNodeView['attempts']>[number] | undefined, amendedSlots: ProjectedNodeView['activeAmendTargetsBySlot'] | undefined, publicItems: PublicItemMap, drafts: KernelDraftJournalController): PreparedSubmissionJournal['entries'] {
+  const entries: PreparedSubmissionJournal['entries'] = [];
+  for (const slot of nodeSpec.slots) {
+    if (isSlotAlreadyDelivered(openAttempt, amendedSlots, slot.slotId)) continue;
+    const key = `${nodeSpec.nodeId}:${slot.slotId}`;
+    const entry = resolveSlotInkEntry(slot, key, drafts) ?? resolveSlotScalarEntry(slot, key, publicItems, drafts);
+    if (entry) entries.push(entry);
+  }
+  return entries;
+}
+
+function buildPreparedJournal(nodeSpec: SpecNode, nodeView: ProjectedNodeView, canAmend: boolean, publicItems: PublicItemMap, drafts: KernelDraftJournalController): PreparedSubmissionJournal {
+  if (drafts.failedDraftWrites.current.size) throw new Error('请先重试保存本机草稿。');
+  const openAttemptId = nodeView.currentOpenAttemptId;
+  const openAttempt = nodeView.attempts?.find((a) => a.attemptId === openAttemptId);
+  const amendedSlots = canAmend && openAttemptId ? nodeView.activeAmendTargetsBySlot : undefined;
+  const entries = collectPreparedNodeEntries(nodeSpec, openAttempt, amendedSlots, publicItems, drafts);
+  if (!entries.length) throw new Error('请先填写答案或完成手写作答后再提交。');
+  return {
+    state: 'prepared', operationId: makeStableOpId(amendedSlots ? 'amd' : 'sub'), amendments: amendedSlots,
+    attemptIntent: openAttemptId ? { mode: 'continue', attemptId: openAttemptId } : { mode: 'start_new', expectedAttemptCount: nodeView.attemptCount },
+    entries,
+  };
+}
+
+interface SubmissionExecContext {
+  readonly runId: RunId; readonly nodeId: NodeId; readonly localScope: string; readonly journalKey: string;
+  readonly client: OwnClassKernelClient; readonly mounted: MutableRefObject<boolean>;
+  readonly acceptServerProjection: (nextView: ProjectedView) => boolean;
+  readonly onCommandComplete: (() => void) | undefined; readonly setErrorMsg: (msg: string | null) => void;
+  readonly drafts: KernelDraftJournalController; readonly scratchFlushers: MutableRefObject<Map<string, () => Promise<boolean>>>;
+}
+
+async function freezePreparedEntry(ctx: SubmissionExecContext, journalOpId: OperationId, entry: PreparedSubmissionJournal['entries'][number]): Promise<FrozenSubmissionJournal['entries'][number] | null> {
+  if (entry.kind === 'scalar') return { slotId: entry.slotId, payload: { kind: 'scalar', value: entry.value } };
+  if (entry.kind === 'artifact_ref') return { slotId: entry.slotId, payload: { kind: 'artifact_ref', ref: entry.ref } };
+  const rawContent = serializeKernelInkDoc(entry.value);
+  if (!rawContent) throw new Error('待提交的手写稿为空。');
+  const frozen = await ctx.client.freezeArtifact({ driverKey: 'ownclass.ink@1.0.0', rawContent, runId: ctx.runId, nodeId: ctx.nodeId });
+  if (!ctx.mounted.current) return null;
+  if (!frozen.ok) {
+    if (!frozen.error.retryable) clearSubmissionJournal(ctx.journalKey, journalOpId);
+    throw new Error(frozen.error.message);
+  }
+  return { slotId: entry.slotId, payload: { kind: 'artifact_ref', ref: frozen.value } };
+}
+
+async function freezeJournalEntries(ctx: SubmissionExecContext, journal: PreparedSubmissionJournal): Promise<FrozenSubmissionJournal | null> {
+  const entries: FrozenSubmissionJournal['entries'] = [];
+  for (const entry of journal.entries) {
+    const frozenEntry = await freezePreparedEntry(ctx, journal.operationId, entry);
+    if (!frozenEntry) return null;
+    entries.push(frozenEntry);
+  }
+  return { state: 'frozen', operationId: journal.operationId, attemptIntent: journal.attemptIntent, amendments: journal.amendments, entries };
+}
+
+function buildSubmitCommand(runId: RunId, nodeId: NodeId, journal: FrozenSubmissionJournal): SubmitCommand {
+  const amended = journal.amendments;
+  return {
+    kind: 'submit_delivery', runId, nodeId, operationId: journal.operationId, attemptIntent: journal.attemptIntent,
+    entries: journal.entries.map((entry) => {
+      const prior = amended?.[entry.slotId];
+      return prior ? { ...entry, amendsDeliveryId: prior } : entry;
+    }),
+  };
+}
+
+function isAttemptIntentStale(latestNode: ProjectedNodeView, intent: SubmitCommand['attemptIntent']): boolean {
+  if (intent.mode === 'start_new') return latestNode.attemptCount > intent.expectedAttemptCount;
+  return Boolean(latestNode.attempts && !latestNode.attempts.some((a) => a.attemptId === intent.attemptId));
+}
+
+async function handleSubmitConflict(ctx: SubmissionExecContext, command: SubmitCommand): Promise<boolean> {
+  const latest = await ctx.client.getView(ctx.runId);
+  if (!ctx.mounted.current || !latest.ok) return !ctx.mounted.current;
+  ctx.acceptServerProjection(latest.value);
+  const latestNode = latest.value.nodes?.[ctx.nodeId];
+  if (!latestNode) return false;
+  if (isOperationDelivered(latestNode, command.operationId)) {
+    clearSubmissionJournal(ctx.journalKey, command.operationId); ctx.onCommandComplete?.(); return true;
+  }
+  if (!isAttemptIntentStale(latestNode, command.attemptIntent)) return false;
+  clearSubmissionJournal(ctx.journalKey, command.operationId);
+  ctx.setErrorMsg('检测到其他窗口已更新作答，请确认当前答案后重新提交。');
+  return true;
+}
+
+async function reconcileSubmitJournal(ctx: SubmissionExecContext, command: SubmitCommand, res: Awaited<ReturnType<OwnClassKernelClient['executeCommand']>>): Promise<boolean> {
+  if (!res.ok && res.error.code === 'CONCURRENCY_CONFLICT') return handleSubmitConflict(ctx, command);
+  if (res.ok || !res.error.retryable) clearSubmissionJournal(ctx.journalKey, command.operationId);
+  return false;
+}
+
+async function finalizeSubmitCommand(ctx: SubmissionExecContext, command: SubmitCommand, res: Awaited<ReturnType<OwnClassKernelClient['executeCommand']>>): Promise<void> {
+  if (await reconcileSubmitJournal(ctx, command, res)) return;
+  if (!ctx.mounted.current) return;
+  if (res.ok) { ctx.acceptServerProjection(res.value.view); ctx.onCommandComplete?.(); return; }
+  ctx.setErrorMsg(res.error.message);
+  if (res.error.code !== 'STATE_NOT_ALLOWED') return;
+  const latest = await ctx.client.getView(ctx.runId);
+  if (ctx.mounted.current && latest.ok) ctx.acceptServerProjection(latest.value);
+}
+
+async function verifyDraftAndScratchSync(ctx: SubmissionExecContext, hasJournal: boolean, deadlinePassed: boolean): Promise<boolean> {
+  if (!hasJournal) {
+    const sync = await ctx.drafts.cloudDrafts.flush(ctx.nodeId);
+    if (sync.conflicted) throw new Error('请先选择本机或云端作答草稿。');
+    if (deadlinePassed && sync.unsettled) throw new Error('只能补交已在截止前同步到云端的作答。');
+  }
+  const flushScratch = ctx.scratchFlushers.current.get(ctx.nodeId);
+  const confirmed = await (flushScratch ? flushScratch() : flushStoredScratchpad(ctx.runId, ctx.nodeId, ctx.localScope));
+  if (!ctx.mounted.current) return false;
+  return confirmed || window.confirm('本机演算纸尚未同步。继续提交只会封存云端已确认的演算纸，确定继续吗？');
+}
+
+async function prepareAndFreezeJournal(ctx: SubmissionExecContext, existing: SubmissionJournal | undefined, nodeSpec: SpecNode, nodeView: ProjectedNodeView, canAmend: boolean, publicItems: PublicItemMap): Promise<FrozenSubmissionJournal | null> {
+  let journal = existing;
+  if (!journal) {
+    if (!ctx.mounted.current) return null;
+    journal = buildPreparedJournal(nodeSpec, nodeView, canAmend, publicItems, ctx.drafts);
+    persistSubmissionJournal(ctx.journalKey, journal);
+  }
+  if (journal.state === 'prepared') {
+    const frozen = await freezeJournalEntries(ctx, journal);
+    if (!frozen) return null;
+    journal = frozen;
+    ctx.drafts.frozenInMemory.current.set(ctx.nodeId, journal);
+  }
+  if (ctx.drafts.frozenInMemory.current.has(ctx.nodeId)) {
+    persistSubmissionJournal(ctx.journalKey, journal);
+    ctx.drafts.frozenInMemory.current.delete(ctx.nodeId);
+  }
+  return journal;
+}
+
+async function runNodeSubmissionFlow(ctx: SubmissionExecContext, nodeSpec: SpecNode, nodeView: ProjectedNodeView, deadlinePassed: boolean, canAmend: boolean, publicItems: PublicItemMap): Promise<void> {
+  const existing = ctx.drafts.frozenInMemory.current.get(ctx.nodeId) ?? readLocalDraft(ctx.journalKey, submissionJournal);
+  if (existing && isOperationDelivered(nodeView, existing.operationId)) {
+    clearSubmissionJournal(ctx.journalKey, existing.operationId); ctx.drafts.frozenInMemory.current.delete(ctx.nodeId); ctx.onCommandComplete?.(); return;
+  }
+  if (!(await verifyDraftAndScratchSync(ctx, Boolean(existing), deadlinePassed))) return;
+  const frozen = await prepareAndFreezeJournal(ctx, existing, nodeSpec, nodeView, canAmend, publicItems);
+  if (!frozen) return;
+  const command = buildSubmitCommand(ctx.runId, ctx.nodeId, frozen);
+  await finalizeSubmitCommand(ctx, command, await ctx.client.executeCommand(ctx.runId, command));
+}
+
+function resolveSubmittableNode(readOnly: boolean, view: ProjectedView | null, nodeId: NodeId, receipt: string) {
+  if (readOnly || !view || receipt === 'loading' || receipt === 'read_error') return null;
+  const nodeView = view.nodes?.[nodeId];
+  if (!nodeView) return null;
+  const canAmend = nodeView.allowedCommands.includes('amend_delivery');
+  return nodeView.allowedCommands.includes('submit_delivery') || canAmend ? { view, nodeView, canAmend } : null;
+}
+
+async function executeOrderingReviewFlow(runId: RunId, target: Extract<VerdictTarget, { scope: 'slot' }>, revision: number, outcome: 'correct' | 'incorrect', attemptKey: string, pendingOpIds: MutableRefObject<Map<string, OperationId>>, client: OwnClassKernelClient, mounted: MutableRefObject<boolean>, projection: KernelProjectionController, onCommandComplete: (() => void) | undefined, setReviewUpdate: (v: unknown) => void, setErrorMsg: (m: string | null) => void): Promise<void> {
+  const opId = pendingOpIds.current.get(attemptKey) ?? makeStableOpId('self');
+  pendingOpIds.current.set(attemptKey, opId);
+  const result = await client.executeCommand(runId, { kind: 'record_verdict', action: 'assert', runId, operationId: opId, lane: 'self', target, expectedRevision: revision, outcome });
+  if (result.ok) { pendingOpIds.current.delete(attemptKey); if (mounted.current && projection.acceptServerProjection(result.value.view)) onCommandComplete?.(); }
+  const refreshed = await client.getBootstrap(runId);
+  if (!mounted.current) return;
+  if (refreshed.ok) setReviewUpdate(refreshed.value.historicalReview);
+  if (!result.ok || !refreshed.ok) setErrorMsg('自评回执读取失败，请重试。');
+}
+
+async function executeHintRequestFlow(capturedRunId: RunId, nodeId: NodeId, lockKey: string, pendingOpIds: MutableRefObject<Map<string, OperationId>>, activeRunIdRef: MutableRefObject<RunId>, client: OwnClassKernelClient, projection: KernelProjectionController, onCommandComplete: (() => void) | undefined, setErrorMsg: (m: string | null) => void): Promise<void> {
+  const opId = pendingOpIds.current.get(lockKey) ?? makeStableOpId('hint');
+  pendingOpIds.current.set(lockKey, opId);
+  const res = await client.executeCommand(capturedRunId, { kind: 'record_observation', operationId: opId, runId: capturedRunId, nodeId, observationType: 'hint', meta: { source: 'student_workspace' } });
+  if (activeRunIdRef.current !== capturedRunId) return;
+  if (!res.ok) { setErrorMsg(res.error.message); return; }
+  pendingOpIds.current.delete(lockKey); projection.acceptServerProjection(res.value.view); onCommandComplete?.();
+}
+
+function applyFetchedRunView(res: Awaited<ReturnType<OwnClassKernelClient['getView']>>, projection: KernelProjectionController, setScalarDrafts: KernelDraftJournalController['setScalarDrafts'], setErrorMsg: (m: string | null) => void): void {
+  if (!res.ok) { setErrorMsg(res.error.message); return; }
+  if (!projection.acceptServerProjection(res.value)) return;
+  const hydrated = extractScalarDraftsFromView(res.value);
+  setScalarDrafts((prev) => ({ ...hydrated, ...prev }));
+}
+
+async function fetchInitialViewEffect(runId: RunId, signal: AbortSignal, activeRunIdRef: MutableRefObject<RunId>, client: OwnClassKernelClient, projection: KernelProjectionController, setScalarDrafts: KernelDraftJournalController['setScalarDrafts'], setErrorMsg: (m: string | null) => void): Promise<void> {
+  try {
+    const res = await client.getView(runId, signal);
+    if (!signal.aborted && activeRunIdRef.current === runId) applyFetchedRunView(res, projection, setScalarDrafts, setErrorMsg);
+  } catch (err) {
+    if (!signal.aborted && activeRunIdRef.current === runId) setErrorMsg(err instanceof Error ? err.message : '加载作答工作区失败。');
+  }
+}
+
+export interface UseKernelSubmissionActionsParams {
+  readonly runId: RunId; readonly localScope: string | undefined; readonly readOnly: boolean;
+  readonly client: OwnClassKernelClient; readonly publicItems: PublicItemMap; readonly initialView: ProjectedView | undefined;
+  readonly projection: KernelProjectionController; readonly drafts: KernelDraftJournalController; readonly onCommandComplete: (() => void) | undefined;
+}
+
+function canRecordNodeVerdict(view: ProjectedView | null, nodeId: NodeId): boolean {
+  return Boolean(view?.nodes?.[nodeId]?.allowedCommands.includes('record_verdict'));
+}
+
+export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) {
+  const [reviewUpdate, setReviewUpdate] = useState<unknown>();
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const inFlightLocksRef = useRef<Set<string>>(new Set());
+  const pendingOpIds = useRef<Map<string, OperationId>>(new Map());
+  const scratchFlushers = useRef(new Map<string, () => Promise<boolean>>());
+  const mounted = useRef(false);
+  const activeRunIdRef = useRef<RunId>(p.runId);
+  const addPending = (k: string) => setPendingKeys((prev) => new Set(prev).add(k));
+  const removePending = (k: string) => setPendingKeys((prev) => new Set([...prev].filter((v) => v !== k)));
+
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => {
+    activeRunIdRef.current = p.runId;
+    if (p.initialView?.runId === p.runId) { p.projection.acceptServerProjection(p.initialView); return; }
+    const ac = new AbortController();
+    void fetchInitialViewEffect(p.runId, ac.signal, activeRunIdRef, p.client, p.projection, p.drafts.setScalarDrafts, setErrorMsg);
+    return () => ac.abort();
+  }, [p.client, p.initialView, p.runId]);
+
+  const saveOrderingReview = async (nodeId: NodeId, target: Extract<VerdictTarget, { scope: 'slot' }>, revision: number, outcome: 'correct' | 'incorrect') => {
+    const key = `ordering-self:${nodeId}`;
+    if (!canRecordNodeVerdict(p.projection.view, nodeId) || inFlightLocksRef.current.has(key)) return;
+    inFlightLocksRef.current.add(key); addPending(key); setErrorMsg(null);
+    try { await executeOrderingReviewFlow(p.runId, target, revision, outcome, [key, target.deliveryId, revision, outcome].join(':'), pendingOpIds, p.client, mounted, p.projection, p.onCommandComplete, setReviewUpdate, setErrorMsg); }
+    catch { if (mounted.current) setErrorMsg('自评回执读取失败，请重试。'); }
+    finally { inFlightLocksRef.current.delete(key); if (mounted.current) removePending(key); }
+  };
+
+  const handleSubmitOrAmendNode = async (nodeSpec: SpecNode) => {
+    const nodeId = nodeSpec.nodeId;
+    const lockKey = `submit:${nodeId}`;
+    const target = resolveSubmittableNode(p.readOnly, p.projection.view, nodeId, p.drafts.draftReceipt);
+    if (!target || inFlightLocksRef.current.has(lockKey)) return;
+    inFlightLocksRef.current.add(lockKey); addPending(lockKey); setErrorMsg(null);
+    try {
+      if (!p.localScope) throw new Error('无法确认本机草稿所属的账号。');
+      const ctx: SubmissionExecContext = { runId: p.runId, nodeId, localScope: p.localScope, journalKey: draftStorageKey(p.localScope, 'submission', nodeId), client: p.client, mounted, acceptServerProjection: p.projection.acceptServerProjection, onCommandComplete: p.onCommandComplete, setErrorMsg, drafts: p.drafts, scratchFlushers };
+      await runNodeSubmissionFlow(ctx, nodeSpec, target.nodeView, target.view.deadlinePassed, target.canAmend, p.publicItems);
+    } catch (err) { if (mounted.current) setErrorMsg(err instanceof Error ? err.message : '提交请求异常。'); }
+    finally { inFlightLocksRef.current.delete(lockKey); if (mounted.current) removePending(lockKey); }
+  };
+
+  const handleRequestHint = async (nodeId: NodeId) => {
+    const lockKey = `hint:${nodeId}`;
+    if (p.readOnly || inFlightLocksRef.current.has(lockKey)) return;
+    const capturedRunId = p.runId;
+    inFlightLocksRef.current.add(lockKey); addPending(lockKey);
+    try { await executeHintRequestFlow(capturedRunId, nodeId, lockKey, pendingOpIds, activeRunIdRef, p.client, p.projection, p.onCommandComplete, setErrorMsg); }
+    catch (err) { if (activeRunIdRef.current === capturedRunId) setErrorMsg(err instanceof Error ? err.message : '获取提示异常。'); }
+    finally { inFlightLocksRef.current.delete(lockKey); if (activeRunIdRef.current === capturedRunId) removePending(lockKey); }
+  };
+
+  return { reviewUpdate, errorMsg, pendingKeys, scratchFlushers, saveOrderingReview, handleSubmitOrAmendNode, handleRequestHint };
+}
