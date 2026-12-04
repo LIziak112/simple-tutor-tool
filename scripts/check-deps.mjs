@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Architecture Dependency Boundary Gate (`npm run gate:deps`)
+ * Architecture Dependency Boundary & Ink Redlines Gate (`npm run gate:deps`)
  *
  * 1. `packages/kernel-core/src` -> zero imports from runtime, plugins, web-sdk, @tutor/<pkg>, or apps/<app>.
  * 2. `packages/kernel-runtime/src` -> zero imports from plugins, web-sdk, @tutor/<pkg>, or apps/<app>.
@@ -15,9 +15,12 @@
  * 11. `apps/web/src` -> barrel file ratchet; ONLY the 3 grandfathered `index.ts(x)` files are permitted.
  * 12. `apps/server/src`, `packages/<pkg>/src`, `packages/kits/<kit>/src` -> ZERO runtime value circular dependencies (Tarjan SCC).
  * 13. `AGENTS.md` -> zero stale repository path or npm script references (doc-drift guard).
+ * 14. `apps/web/src` -> ZERO runtime value circular dependencies across `@/` alias & relative imports (Tarjan SCC).
+ * 15. `[INK-REDLINES]` -> `PaperPresentation` ancestor chain coordinate-trap guard & dark `--paper-surface: #F1EFE9` lock.
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { checkInkRedlines } from './check-ink-redlines.mjs';
 
 function resolveRoot() {
   const idx = process.argv.indexOf('--root');
@@ -243,7 +246,7 @@ for (const file of walkFiles(path.join(ROOT, 'apps/web/src'))) {
   }
 }
 
-// Rule 12: Zero runtime value circular dependencies in apps/server/src, packages/<pkg>/src, packages/kits/<kit>/src
+// Rule 12 & Rule 14: Zero runtime value circular dependencies across server, packages, kits, AND apps/web/src
 function listChildSrcDirs(parentDir, excludeName = '') {
   if (!fs.existsSync(parentDir)) return [];
   return fs
@@ -255,9 +258,11 @@ function listChildSrcDirs(parentDir, excludeName = '') {
 
 function discoverRuntimeCycleRoots() {
   const serverSrc = path.join(ROOT, 'apps/server/src');
+  const webSrc = path.join(ROOT, 'apps/web/src');
   const pkgsDir = path.join(ROOT, 'packages');
   const roots = [
     ...(fs.existsSync(serverSrc) ? [serverSrc] : []),
+    ...(fs.existsSync(webSrc) ? [webSrc] : []),
     ...listChildSrcDirs(pkgsDir, 'kits'),
     ...listChildSrcDirs(path.join(pkgsDir, 'kits')),
   ];
@@ -278,21 +283,28 @@ function buildTargetCandidates(raw) {
   return [...mapped.map((e) => `${stem}${e}`), raw];
 }
 
-function resolveLocalRuntimeTarget(fromFile, spec, srcRoot, fileSet) {
-  if (!spec.startsWith('.')) return null;
-  const raw = path.resolve(path.dirname(fromFile), spec.split(/[?#]/, 1)[0]);
+function resolveLocalRuntimeTarget(fromFile, spec, srcRoot, fileSet, allowWebAlias) {
+  const cleanSpec = spec.split(/[?#]/, 1)[0];
+  let raw;
+  if (cleanSpec.startsWith('.')) {
+    raw = path.resolve(path.dirname(fromFile), cleanSpec);
+  } else if (allowWebAlias && cleanSpec.startsWith('@/')) {
+    raw = path.resolve(srcRoot, cleanSpec.slice(2));
+  } else {
+    return null;
+  }
   const relPrefix = srcRoot.endsWith(path.sep) ? srcRoot : `${srcRoot}${path.sep}`;
   return buildTargetCandidates(raw).find((c) => c.startsWith(relPrefix) && fileSet.has(c)) ?? null;
 }
 
-function buildRuntimeGraph(srcRoot) {
+function buildRuntimeGraph(srcRoot, allowWebAlias) {
   const files = walkFiles(srcRoot).filter((f) => !RUNTIME_GRAPH_EXCLUDED_RE.test(f)).sort();
   const fileSet = new Set(files);
   const sources = new Map(files.map((f) => [f, fs.readFileSync(f, 'utf8')]));
   const adj = new Map();
   for (const [file, code] of sources) {
     const targets = extractSpecifiers(code, { runtimeOnly: true })
-      .map((spec) => resolveLocalRuntimeTarget(file, spec, srcRoot, fileSet))
+      .map((spec) => resolveLocalRuntimeTarget(file, spec, srcRoot, fileSet, allowWebAlias))
       .filter(Boolean);
     adj.set(file, [...new Set(targets)].sort());
   }
@@ -368,8 +380,8 @@ function findCyclicSccs(files, adj) {
 }
 
 for (const srcRoot of discoverRuntimeCycleRoots()) {
-  const { files, adj } = buildRuntimeGraph(srcRoot);
   const relSrcRoot = path.relative(ROOT, srcRoot).replace(/\\/g, '/');
+  const { files, adj } = buildRuntimeGraph(srcRoot, relSrcRoot === 'apps/web/src');
   for (const scc of findCyclicSccs(files, adj)) {
     violations.push(
       `runtime value circular dependency in ${relSrcRoot} (${scc.length} module(s)): ${formatSccCycle(scc, adj)}`,
@@ -380,7 +392,7 @@ for (const srcRoot of discoverRuntimeCycleRoots()) {
 // Rule 13: AGENTS.md path & npm script doc-drift guard
 const DOC_CODE_SEGMENT_RE = /```[^\n]*\n([\s\S]*?)```|`([^`\n]+)`/g;
 const DOC_TOKEN_SPLIT_RE = /[\s→;()"'<>|&+=\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+/;
-const DOC_REL_PATH_RE = /^(?:apps|packages|extensions|scripts|specs|tests|docs|ops)\/[A-Za-z0-9._/-]+$/;
+const DOC_REL_PATH_RE = /^(?:apps|packages|extensions|scripts|specs|tests|docs|ops|tools)\/[A-Za-z0-9._/-]+$/;
 const DOC_NPM_RUN_RE = /\bnpm run ([A-Za-z0-9:_-]+)/g;
 
 function checkAgentsDocDrift() {
@@ -415,6 +427,9 @@ function checkAgentsDocDrift() {
 
 checkAgentsDocDrift();
 
+// Rule 15: [INK-REDLINES] PaperPresentation ancestor chain & dark --paper-surface guard
+violations.push(...checkInkRedlines(ROOT));
+
 if (violations.length > 0) {
   console.error(`DEPS GATE FAILED (${violations.length} violation(s)):`);
   for (const v of violations) console.error(`  - ${v}`);
@@ -422,5 +437,5 @@ if (violations.length > 0) {
 }
 
 console.log(
-  'DEPS GATE PASSED (3-kernel unidirectional layering, legacy glue seal, L1/L2 UI purity, barrel ratchet, zero runtime cycles, and AGENTS.md doc-drift guard verified).',
+  'DEPS GATE PASSED (3-kernel unidirectional layering, legacy glue seal, L1/L2 UI purity, barrel ratchet, zero server/pkg/web runtime cycles, AGENTS.md doc-drift, and ink redlines verified).',
 );

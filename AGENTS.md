@@ -37,5 +37,5 @@ Plane 2 存储 → packages/authority-store / packages/annotation-store / packag
 npm run build && npm run gate:all
 ```
 
-- **静态与体量门禁**：`gate:all` 依次校验 `gate:lock`、`gate:purity`、`gate:deps`（已含 `AGENTS.md` 路径与脚本防漂移校验）、`lint:file-size` 与全仓 `typecheck`（内存受限时为 `apps/web` 类型检查加 `NODE_OPTIONS="--max-old-space-size=4096"`）。单文件超过 500 行时，按 `lint:file-size` 输出的 `[Cohesion Self-Check]` 内聚判据自行评估保持单文件或按正交职责剥离（严禁为凑行数碎拆浅模块或透传层）；硬上限 1000 行；`scripts/file-size-baseline.json` 存量上限只降不升。
+- **静态与体量门禁**：`gate:all` 依次校验 `gate:lock`、`gate:purity`、`gate:deps`（已含前端运行时环检测、手写视口红线与 `AGENTS.md` 路径/脚本防漂移校验）、`lint:file-size` 与全仓 `typecheck`（内存受限时为 `apps/web` 类型检查加 `NODE_OPTIONS="--max-old-space-size=4096"`）；日常开发可执行 `npm run hooks:install` 启用本地提交前钩子，或运行 `npm run gate:fast` 秒级执行全套静态守卫（无 Go 环境自动无缝回退原生 Node 门禁）。单文件超过 500 行时，按 `lint:file-size` 输出的 `[Cohesion Self-Check]` 内聚判据自行评估保持单文件或按正交职责剥离（严禁为凑行数碎拆浅模块或透传层）；硬上限 1000 行；`scripts/file-size-baseline.json` 存量上限只降不升。
 - **必跑真实测试（拒绝零测试绿灯）**：修改业务逻辑、契约、判分、迁移或前端交互组件后，**必须实跑并通过受影响的单元测试、Vitest 组件测试或 E2E 用例**（如 `npm run test:unit:nobuild`、`npm test --workspace web` 或定向测试文件）；涉及状态机与跨平面不变量时加跑 `npm run gate:models`。

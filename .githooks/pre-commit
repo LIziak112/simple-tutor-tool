@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+if [ -d "$HOME/.local/node24/bin" ]; then
+  PATH="$HOME/.local/node24/bin:$PATH"
+  export PATH
+fi
+
+REPO_ROOT="$(git --no-optional-locks rev-parse --show-toplevel)"
+exec node "$REPO_ROOT/scripts/run-fast-guard.mjs" --root "$REPO_ROOT"

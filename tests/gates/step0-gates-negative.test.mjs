@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 const REPO_ROOT = process.cwd();
 const PURITY_SCRIPT = path.join(REPO_ROOT, 'scripts', 'check-purity.mjs');
 const DEPS_SCRIPT = path.join(REPO_ROOT, 'scripts', 'check-deps.mjs');
+const FAST_GUARD_SCRIPT = path.join(REPO_ROOT, 'scripts', 'run-fast-guard.mjs');
 
 function makeTempRoot(files) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-step0-gate-'));
@@ -286,5 +287,127 @@ test('Rule 13 positive & negative proof: check-deps validates AGENTS.md reposito
     );
   } finally {
     fs.rmSync(driftTmp, { recursive: true, force: true });
+  }
+});
+
+test('Rule 14 positive & negative proof: check-deps rejects apps/web/src @/ alias & relative runtime cycles while allowing pure import type cycles', () => {
+  const cleanWebTmp = makeTempRoot({
+    'apps/web/src/features/a.tsx': `
+      import type { BProps } from '@/features/b';
+      export interface AProps { b?: BProps }
+      export const AView = () => null;
+    `,
+    'apps/web/src/features/b.tsx': `
+      import type { AProps } from './a';
+      export interface BProps { a?: AProps }
+      export const BView = () => null;
+    `,
+  });
+  try {
+    const okRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', cleanWebTmp], { encoding: 'utf8' });
+    assert.equal(okRes.status, 0, `pure import type cycle in apps/web/src must pass: ${okRes.stderr}`);
+  } finally {
+    fs.rmSync(cleanWebTmp, { recursive: true, force: true });
+  }
+
+  const badWebCycleTmp = makeTempRoot({
+    'apps/web/src/features/editor/pane-a.tsx': `
+      import { renderPaneB } from '@/features/editor/pane-b';
+      export function renderPaneA() { return renderPaneB(); }
+    `,
+    'apps/web/src/features/editor/pane-b.tsx': `
+      import { renderPaneA } from './pane-a';
+      export function renderPaneB() { return renderPaneA; }
+    `,
+  });
+  try {
+    const badRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', badWebCycleTmp], { encoding: 'utf8' });
+    assert.notEqual(badRes.status, 0, 'check-deps must reject apps/web/src runtime value cycles');
+    assert.match(
+      badRes.stderr,
+      /runtime value circular dependency in apps\/web\/src \(2 module\(s\)\): apps\/web\/src\/features\/editor\/pane-a\.tsx -> apps\/web\/src\/features\/editor\/pane-b\.tsx -> apps\/web\/src\/features\/editor\/pane-a\.tsx/,
+    );
+  } finally {
+    fs.rmSync(badWebCycleTmp, { recursive: true, force: true });
+  }
+});
+
+test('Rule 15 positive & negative proof: ink-redlines blocks ancestor transform/backdrop-blur & dark --paper-surface drift while allowing sibling <nav> and <svg>', () => {
+  const cleanInkTmp = makeTempRoot({
+    'apps/web/src/components/shell/UnifiedAppShell.tsx': `
+      export function UnifiedAppShell({ children }: { children: unknown }) {
+        return (
+          <div className="flex min-h-dvh">
+            <aside className="hidden md:flex">
+              <button type="button"><svg className="rotate-90 scale-105" /></button>
+            </aside>
+            <main className="min-w-0 flex-1 overscroll-contain">{children}</main>
+            <nav className="fixed inset-x-0 bottom-0 backdrop-blur-md md:hidden">Tabs</nav>
+          </div>
+        );
+      }
+    `,
+    'apps/web/src/styles/themes.css': `
+      :root { --paper-surface: #ffffff; }
+      [data-theme="paper"] { --paper-surface: #fcf9f3; }
+      .dark, [data-theme="dark"] { --paper-surface: #F1EFE9; }
+    `,
+  });
+  try {
+    const okRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', cleanInkTmp], { encoding: 'utf8' });
+    assert.equal(okRes.status, 0, `sibling <nav> backdrop-blur and #F1EFE9 dark paper must pass: ${okRes.stderr}`);
+  } finally {
+    fs.rmSync(cleanInkTmp, { recursive: true, force: true });
+  }
+
+  const badInkTmp = makeTempRoot({
+    'apps/web/src/components/shell/UnifiedAppShell.tsx': `
+      export function UnifiedAppShell({ children }: { children: unknown }) {
+        return (
+          <div className="flex min-h-dvh backdrop-blur-md" style={{ transform: 'translateZ(0)' }}>
+            <main className="min-w-0 flex-1">{children}</main>
+          </div>
+        );
+      }
+    `,
+    'apps/web/src/styles/themes.css': `
+      :root { --paper-surface: #ffffff; }
+      .dark { --paper-surface: #1c1e22; }
+    `,
+  });
+  try {
+    const badRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', badInkTmp], { encoding: 'utf8' });
+    assert.notEqual(badRes.status, 0, 'check-deps must reject ancestor coordinate trap and dark --paper-surface drift');
+    assert.match(badRes.stderr, /\[INK_ANCESTOR_COORDINATE_TRAP\].*backdrop-blur-md/);
+    assert.match(badRes.stderr, /\[INK_ANCESTOR_COORDINATE_TRAP\].*transform/);
+    assert.match(badRes.stderr, /\[INK_PAPER_SURFACE\].*Dark theme --paper-surface must remain #F1EFE9/);
+  } finally {
+    fs.rmSync(badInkTmp, { recursive: true, force: true });
+  }
+});
+
+test('run-fast-guard.mjs parity: succeeds on repo and rejects violations in both native Go and Node fallback modes', () => {
+  const badTmp = makeTempRoot({
+    'apps/web/src/components/shell/UnifiedAppShell.tsx': `
+      export function UnifiedAppShell({ children }: { children: unknown }) {
+        return <div className="contain-paint">{children}</div>;
+      }
+    `,
+  });
+  try {
+    const goMode = spawnSync(process.execPath, [FAST_GUARD_SCRIPT, '--root', badTmp, '--fast-hook'], {
+      encoding: 'utf8',
+    });
+    assert.notEqual(goMode.status, 0, 'native Go guard must reject contain-paint on ancestor');
+    assert.match(goMode.stderr, /INK_ANCESTOR_COORDINATE_TRAP/);
+
+    const nodeFallback = spawnSync(process.execPath, [FAST_GUARD_SCRIPT, '--root', badTmp, '--fast-hook'], {
+      encoding: 'utf8',
+      env: { ...process.env, OC_GUARD_NO_GO: '1' },
+    });
+    assert.notEqual(nodeFallback.status, 0, 'Node fallback must also reject contain-paint on ancestor');
+    assert.match(nodeFallback.stderr, /INK_ANCESTOR_COORDINATE_TRAP/);
+  } finally {
+    fs.rmSync(badTmp, { recursive: true, force: true });
   }
 });

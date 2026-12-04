@@ -28,6 +28,8 @@
     "gate:purity": "node scripts/check-purity.mjs",
     "gate:lock": "node scripts/check-locked-manifest.mjs",
     "gate:lock:update": "node scripts/check-locked-manifest.mjs --update",
+    "gate:fast": "node scripts/run-fast-guard.mjs",
+    "hooks:install": "node scripts/install-hooks.mjs",
     "gate:models": "node specs/verify-models.mjs",
     "test:mapping": "node --test specs/tests/refinement-mapping.test.mjs",
     "test:compiler": "npm run build:core && node --test packages/kernel-core/tests/spec-compiler.test.mjs",
