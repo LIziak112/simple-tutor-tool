@@ -3,7 +3,6 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter, Outlet, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { KernelTeacherAttemptDetailPage } from "@/kernel/KernelMigratedPages";
 import TeacherGradingPage from "@/pages/teacher/TeacherGradingPage";
 import { createPortalRoutes } from "@/portals/routes";
 import { createTestRuntime, TestPortalProvider } from "@/test/portal-fixture";
@@ -232,7 +231,7 @@ describe("个人端漏切路由对齐与返回边界（Phase 1.1）", () => {
         <Routes>
           <Route
             path="/t/data/attempts/:id"
-            element={<KernelTeacherAttemptDetailPage />}
+            element={<TeacherGradingPage />}
           />
         </Routes>
       </MemoryRouter>,
