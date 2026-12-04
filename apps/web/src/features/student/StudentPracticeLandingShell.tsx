@@ -11,7 +11,7 @@ import {
   DialogFooter,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { formatResultCounts } from "@/features/attempt/result-counts";
+import { formatResultCounts } from "@/features/question-display/result-counts";
 import { formatRelativeTime } from "@/lib/time";
 
 export const PRACTICE_QUESTION_TYPE_LABELS: Record<string, string> = {

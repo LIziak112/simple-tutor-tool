@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import {
   isImeComposing,
   isTextEditingEvent,
-} from "@/features/attempt/practice-keyboard";
+} from "@/features/practice-prefs/practice-keyboard";
 import { createExternalPrefStore } from "@/lib/create-external-pref-store";
 
 /**

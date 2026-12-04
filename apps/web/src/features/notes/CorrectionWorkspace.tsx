@@ -57,12 +57,12 @@ import {
   AttemptEditorNotice,
   AttemptEditorProvider,
   useAttemptEditor,
-} from "@/features/answering/AttemptEditorContext";
+} from "@/features/question-display/AttemptEditorContext";
 import {
   QUESTION_TYPE_BADGE_CLASS,
   QUESTION_TYPE_LABELS,
-} from "@/features/answering/answer-format";
-import { QuestionSurface } from "@/features/answering/QuestionSurface";
+} from "@/features/question-display/answer-format";
+import { QuestionSurface } from "@/features/question-display/QuestionSurface";
 import { NoteLayer } from "@/features/notes/NoteLayer";
 import {
   effectiveNoteLayout,

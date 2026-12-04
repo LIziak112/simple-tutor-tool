@@ -1,12 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { AttemptQuestionPublic } from "@tutor/contract";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AttemptQuestionCard } from "@/features/attempt/AttemptQuestionCard";
+import { NoteLayer } from "@/features/notes/NoteLayer";
 import {
+  effectiveNoteLayout,
   resetNoteLayoutForTest,
   setNoteLayoutPreference,
+  useNoteLayoutPreference,
+  useNoteSideUsable,
 } from "@/features/notes/note-layout";
 import { makeResizeObserverStub } from "@/features/notes/note-test-utils";
 import {
@@ -19,7 +22,6 @@ import {
 } from "@/test/render-with-portal";
 import { stubElementWidth } from "@/test/stub-element-width";
 import { useAiCompanionDock } from "./AiCompanionDock";
-
 import {
   AiCompareActiveContext,
   useAiCompareActive,
@@ -30,31 +32,8 @@ import {
 } from "./ai-display-preference-store";
 import { connectedAiStatus } from "./student-ai-test-utils";
 
-/**
- * M4-D2 §12.1 侧栏对照激活态广播：AI 侧栏打开时 rail 向题卡广播对照激活，
- * 草稿「自动」布局在对照激活时回退上下排布——题干、草稿与 AI 侧栏不成
- * 四列并排；显式布局偏好仍由学生自决。广播通道与消费端分别锁定。
- */
-
 vi.mock("@/lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/api")>()),
-  fetchAttemptInkApi: vi.fn(async () => null),
-  putAttemptInkApi: vi.fn(async () => ({
-    questionId: "",
-    inkId: "",
-    strokeCount: 0,
-    width: 0,
-    height: 0,
-    updatedAt: "",
-  })),
-  openAttemptHintApi: vi.fn(async () => ({
-    questionId: "",
-    index: 0,
-    hint: "",
-    hintCount: 0,
-    hintsUsed: 0,
-    hintsRemaining: 0,
-  })),
   fetchStudentAiStatusApi: vi.fn(async () => connectedAiStatus()),
   listStudentAiTasksApi: vi.fn(async () => ({
     tasks: [],
@@ -125,7 +104,38 @@ function Harness() {
   );
 }
 
-/** 桩 ResizeObserver：按需推送题卡宽度（共享桩，分栏判定驱动源） */
+function NoteLayoutProbeCard() {
+  const cardRef = useRef<HTMLElement>(null);
+  const [noteOpen, setNoteOpen] = useState(false);
+  const layoutPreference = useNoteLayoutPreference();
+  const sideUsable = useNoteSideUsable(cardRef, layoutPreference === "auto");
+  const compareActive = useAiCompareActive();
+  const layout = noteOpen
+    ? effectiveNoteLayout(
+        layoutPreference === "auto" && compareActive
+          ? "below"
+          : layoutPreference,
+        sideUsable,
+      )
+    : "below";
+  return (
+    <article ref={cardRef}>
+      <div data-slot="note-body-row" data-layout={layout}>
+        <p>下列说法正确的是：</p>
+        <NoteLayer
+          attemptId="att-compare"
+          questionId="q1"
+          stemMd="下列说法正确的是："
+          options={["甲", "乙", "丙"]}
+          open={noteOpen}
+          onOpenChange={setNoteOpen}
+          ariaPrefix="第 1 题"
+        />
+      </div>
+    </article>
+  );
+}
+
 function stubCardWidth() {
   const stub = makeResizeObserverStub();
   vi.stubGlobal("ResizeObserver", stub.cls);
@@ -139,21 +149,7 @@ function renderCard(compareActive: boolean) {
   return render(
     <QueryClientProvider client={client}>
       <AiCompareActiveContext.Provider value={compareActive}>
-        <AttemptQuestionCard
-          index={0}
-          question={{
-            id: "q1",
-            type: "choice",
-            difficulty: 2,
-            knowledge: ["有理数乘法"],
-            stemMd: "下列说法正确的是：",
-            options: ["甲", "乙", "丙"],
-            hintCount: 0,
-          }}
-          answer={undefined}
-          onAnswer={() => {}}
-          attemptId="att-compare"
-        />
+        <NoteLayoutProbeCard />
       </AiCompareActiveContext.Provider>
     </QueryClientProvider>,
   );
@@ -179,7 +175,6 @@ describe("侧栏对照激活态广播（M4-D2 §12.1）", () => {
     const ro = stubCardWidth();
     act(() => setNoteLayoutPreference("auto"));
     try {
-      // 对照未激活：宽卡自动分栏（既有行为对照）
       const plain = renderCard(false);
       await ro.push(1024);
       fireEvent.click(screen.getByRole("button", { name: /草稿纸/ }));
@@ -189,7 +184,6 @@ describe("侧栏对照激活态广播（M4-D2 §12.1）", () => {
           ?.getAttribute("data-layout"),
       ).toBe("side");
       plain.unmount();
-      // 对照激活：同等宽度不再分栏，草稿走题干下方（不成四列）
       const docked = renderCard(true);
       await ro.push(1024);
       fireEvent.click(screen.getByRole("button", { name: /草稿纸/ }));

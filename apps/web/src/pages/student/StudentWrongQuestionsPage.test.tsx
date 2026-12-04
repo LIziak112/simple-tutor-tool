@@ -10,7 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   bindPracticePreferenceAccount,
   getPracticePreference,
-} from "@/features/attempt/practice-preference-store";
+} from "@/features/practice-prefs/practice-preference-store";
 import {
   filterWrongQuestions,
   filterWrongQuestionsByCourse,

@@ -8,7 +8,7 @@ import {
   MaterialPanel,
   materialVersionKey,
   materialVersionNotesOf,
-} from "@/features/attempt/MaterialPanel";
+} from "@/features/question-display/MaterialPanel";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 
 /**

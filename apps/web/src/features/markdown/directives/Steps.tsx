@@ -1,7 +1,7 @@
 import type { FoldDirectiveAttrs, StepDirectiveAttrs } from "@tutor/contract";
 import { BookOpen, ChevronDown, KeyRound, Lightbulb } from "lucide-react";
 import { Children, createContext, useContext, useState } from "react";
-import { QuestionDslContext } from "@/features/answering/question-render-context";
+import { QuestionDslContext } from "@/features/question-display/question-render-context";
 import { useEnabledCapabilities } from "@/features/capability/enabled-capabilities";
 import { useDirectiveTelemetry } from "./expand-context";
 import { LabeledFold } from "./LabeledFold";

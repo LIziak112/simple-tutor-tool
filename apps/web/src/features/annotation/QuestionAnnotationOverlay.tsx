@@ -10,7 +10,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
-import { useAttemptEditor } from "@/features/answering/AttemptEditorContext";
+import { useAttemptEditor } from "@/features/question-display/AttemptEditorContext";
 import { canvasToPngBlob } from "@/features/ink/engine/canvas-png";
 import type { InkPenColor, InkPenSize } from "@/features/ink/engine/index";
 import { PAPER_KEEPALIVE_MS } from "@/features/ink/use-retained-paper";

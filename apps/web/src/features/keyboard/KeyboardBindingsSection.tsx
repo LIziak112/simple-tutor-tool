@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import {
   isImeComposing,
   isTextEditingEvent,
-} from "@/features/attempt/practice-keyboard";
+} from "@/features/practice-prefs/practice-keyboard";
 import {
   findConflicts,
   formatKeys,

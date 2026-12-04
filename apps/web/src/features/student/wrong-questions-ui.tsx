@@ -44,12 +44,12 @@ import {
 import {
   formatReferenceAnswers,
   QUESTION_TYPE_LABELS,
-} from "@/features/answering/answer-format";
+} from "@/features/question-display/answer-format";
 import {
   OptionComparisonList,
   optionCorrectOf,
-} from "@/features/answering/views/choice";
-import { SolutionFold } from "@/features/attempt/AttemptResultView";
+} from "@/features/question-display/views/choice-comparison";
+import { SolutionFold } from "@/features/question-display/SolutionFold";
 import { InlineMarkdown } from "@/features/markdown/InlineMarkdown";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";

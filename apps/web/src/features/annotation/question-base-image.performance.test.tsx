@@ -1,7 +1,7 @@
 import type { AttemptQuestionPublic } from "@tutor/contract";
 import { toBlob } from "html-to-image";
 import { afterEach, expect, it, vi } from "vitest";
-import { QuestionSurface } from "@/features/answering/QuestionSurface";
+import { QuestionSurface } from "@/features/question-display/QuestionSurface";
 import { collectFontEmbedCss } from "@/features/notes/rasterize-utils";
 import { render } from "@/test/render-with-portal";
 import {
@@ -237,7 +237,7 @@ it("旧排序按真实候选 DOM 的证据选择横排，均不符时保稿", as
     },
   );
   const { QuestionRenderContext } = await import(
-    "@/features/answering/question-render-context"
+    "@/features/question-display/question-render-context"
   );
   const {
     measureQuestionSurface,

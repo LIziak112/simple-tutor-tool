@@ -15,13 +15,13 @@ import { Button } from "@/components/ui/button";
 import {
   formatReferenceAnswers,
   letterOf,
-} from "@/features/answering/answer-format";
-import { SolutionFold } from "@/features/attempt/AttemptResultView";
+} from "@/features/question-display/answer-format";
+import { SolutionFold } from "@/features/question-display/SolutionFold";
 import {
   MaterialPanel,
   materialVersionKey,
   materialVersionNotesOf,
-} from "@/features/attempt/MaterialPanel";
+} from "@/features/question-display/MaterialPanel";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 import {
   ReflectionColumns,

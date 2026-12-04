@@ -6,7 +6,7 @@ import { EmptyState } from "@/components/patterns/EmptyState";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
-import { QUESTION_TYPE_LABELS } from "@/features/answering/answer-format";
+import { QUESTION_TYPE_LABELS } from "@/features/question-display/answer-format";
 import { useTeacherCourses } from "@/features/courses/course-queries";
 import {
   AnalyticsFilterBar,

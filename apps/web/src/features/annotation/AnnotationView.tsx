@@ -33,7 +33,7 @@ import {
   useState,
 } from "react";
 import { Button } from "@/components/ui/button";
-import { QuestionSurface } from "@/features/answering/QuestionSurface";
+import { QuestionSurface } from "@/features/question-display/QuestionSurface";
 import { usePortalClients } from "@/features/runtime/portal-runtime";
 
 import { copyPngBlobToClipboard } from "@/lib/copy";

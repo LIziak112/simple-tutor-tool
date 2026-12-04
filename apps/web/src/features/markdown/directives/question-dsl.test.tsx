@@ -1,9 +1,9 @@
 import { expect, it } from "vitest";
-import { QuestionSurface } from "@/features/answering/QuestionSurface";
+import { QuestionSurface } from "@/features/question-display/QuestionSurface";
 import {
   QuestionDslContext,
   QuestionRenderContext,
-} from "@/features/answering/question-render-context";
+} from "@/features/question-display/question-render-context";
 import { fireEvent, render, screen } from "@/test/render-with-portal";
 import { FoldDirective, StepDirective, StepsDirective } from "./Steps";
 

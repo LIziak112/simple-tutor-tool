@@ -16,7 +16,7 @@ import { Link, useLocation, useSearchParams } from "react-router";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { SplitWorkbench } from "@/components/shell/SplitWorkbench";
-import { StudentPracticePreferenceSection } from "@/features/attempt/StudentPracticePreferenceSection";
+import { StudentPracticePreferenceSection } from "@/features/practice-prefs/StudentPracticePreferenceSection";
 import { useStudentMe } from "@/features/auth/student-auth";
 import { DeviceSettingsSection } from "@/features/devices/DeviceSettingsSection";
 import { useInkProfileSelection } from "@/features/ink/ink-profile-store";

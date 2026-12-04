@@ -49,7 +49,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
-import { useAttemptEditor } from "@/features/answering/AttemptEditorContext";
+import { useAttemptEditor } from "@/features/question-display/AttemptEditorContext";
 import { PaperEditor } from "@/features/ink/PaperEditor";
 import { PaperPresentation } from "@/features/ink/PaperPresentation";
 import {

@@ -10,8 +10,8 @@ import {
   AttemptEditorNotice,
   AttemptEditorProvider,
   useAttemptEditor,
-} from "@/features/answering/AttemptEditorContext";
-import { QuestionSurface } from "@/features/answering/QuestionSurface";
+} from "@/features/question-display/AttemptEditorContext";
+import { QuestionSurface } from "@/features/question-display/QuestionSurface";
 import type { InkChangeReason } from "@/features/ink/engine/surface";
 import { preparePwaUpdate } from "@/lib/pwa-update-safety";
 import { testClientServices } from "@/test/portal-fixture";

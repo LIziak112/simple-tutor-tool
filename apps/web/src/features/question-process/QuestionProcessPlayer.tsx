@@ -19,7 +19,7 @@ import {
   useState,
 } from "react";
 import { Button } from "@/components/ui/button";
-import { QuestionSurface } from "@/features/answering/QuestionSurface";
+import { QuestionSurface } from "@/features/question-display/QuestionSurface";
 import { createAtramentReplayCanvas } from "@/features/ink/replay/draw";
 import { ExcalidrawReplay } from "@/features/ink/replay/ExcalidrawReplay";
 import {

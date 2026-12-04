@@ -1,10 +1,10 @@
 import type { StudentUnitLandingData } from "@tutor/contract";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { consumeAttemptStartLayoutIntent } from "@/features/attempt/attempt-start-intent";
+import { consumeAttemptStartLayoutIntent } from "@/features/practice-prefs/attempt-start-intent";
 import {
   bindPracticePreferenceAccount,
   savePracticePreference,
-} from "@/features/attempt/practice-preference-store";
+} from "@/features/practice-prefs/practice-preference-store";
 import { fetchStudentUnitLandingApi, startCourseAttemptApi } from "@/lib/api";
 import { act, fireEvent, screen, waitFor } from "@/test/render-with-portal";
 import { renderWithStudentRoutes } from "@/test/student-routes";

@@ -1,7 +1,7 @@
 import type { StudentMeData } from "@tutor/contract";
 import { useEffect } from "react";
 import { useBindAnnotationSession } from "@/features/annotation/use-annotation-session";
-import { bindPracticePreferenceAccount } from "@/features/attempt/practice-preference-store";
+import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
 import { useBindInkProfiles } from "@/features/ink/use-ink-profiles";
 import { bindKeyboardBindingsAccount } from "@/features/keyboard/keyboard-binding-store";
 import { bindMemoOutboxAccount } from "@/features/memos/memo-outbox";

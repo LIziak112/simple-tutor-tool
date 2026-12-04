@@ -5,7 +5,7 @@ import type {
 import { stableContentHash64 } from "@tutor/contract";
 import { toBlob } from "html-to-image";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { QuestionSurface } from "@/features/answering/QuestionSurface";
+import { QuestionSurface } from "@/features/question-display/QuestionSurface";
 import { collectFontEmbedCss } from "@/features/notes/rasterize-utils";
 import { render } from "@/test/render-with-portal";
 import {

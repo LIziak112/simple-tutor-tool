@@ -10,7 +10,7 @@ import { createRoot } from "react-dom/client";
 import {
   materialVersionKey,
   materialVersionNotesOf,
-} from "@/features/attempt/MaterialPanel";
+} from "@/features/question-display/MaterialPanel";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 import {
   collectFontEmbedCss,

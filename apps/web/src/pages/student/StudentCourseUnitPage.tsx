@@ -14,28 +14,28 @@ import {
   useStartCourseAttempt,
   useStudentUnitLanding,
   workflowStartOptions,
-} from "@/features/attempt/attempt-queries";
-import { setAttemptStartLayoutIntent } from "@/features/attempt/attempt-start-intent";
+} from "@/features/practice-prefs/practice-start-queries";
+import { setAttemptStartLayoutIntent } from "@/features/practice-prefs/attempt-start-intent";
 import {
   readAutoSubmitChoice,
   saveAutoSubmitChoice,
-} from "@/features/attempt/choice-submit-mode";
-import { ChoiceSubmitOptions } from "@/features/attempt/PracticeWorkspace";
+} from "@/features/practice-prefs/choice-submit-mode";
+import { ChoiceSubmitOptions } from "@/features/practice-prefs/ChoiceSubmitOptions";
 import {
   getPracticePreference,
   usePracticePreference,
-} from "@/features/attempt/practice-preference-store";
+} from "@/features/practice-prefs/practice-preference-store";
 import {
   practiceLayoutLabel,
   practiceLayoutOptions,
   practiceRhythmLabel,
-} from "@/features/attempt/practice-protocol";
-import { formatResultCounts } from "@/features/attempt/result-counts";
+} from "@/features/practice-prefs/practice-protocol";
+import { formatResultCounts } from "@/features/question-display/result-counts";
 import {
   initialTimeLimitOf,
   TimeLimitPicker,
   timeLimitStartOption,
-} from "@/features/attempt/TimeLimitPicker";
+} from "@/features/practice-prefs/TimeLimitPicker";
 import { LocalAttemptStartFailure } from "@/features/persistence/LocalAttemptArchive";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";

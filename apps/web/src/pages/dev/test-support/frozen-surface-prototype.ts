@@ -3,7 +3,7 @@ import {
   ANNOTATION_SURFACE_PIXEL_RATIO,
   type AttemptQuestionPublic,
 } from "@tutor/contract";
-import { analyzeSlots } from "@/features/answering/prepare-question";
+import { analyzeSlots } from "@/features/question-display/prepare-question";
 
 // 开发页原型的内存快照；不进入持久化、接口或正式契约。
 export interface FrozenQuestionManifest {

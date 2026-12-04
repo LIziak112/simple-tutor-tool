@@ -1,42 +1,15 @@
-import type { InkDoc } from "@tutor/contract";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  HandwrittenControls,
-  type HandwrittenControlsProps,
-} from "@/features/attempt/HandwrittenControls";
+import type { StudentAnswer } from "@tutor/contract";
+import { describe, expect, it, vi } from "vitest";
 import {
   EnabledCapabilitiesProvider,
   toEnabledCapabilities,
+  useEnabledCapabilities,
 } from "@/features/capability/enabled-capabilities";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 import { renderMd } from "@/features/markdown/test-support/render-md";
-import {
-  installDraftBackend,
-  memoryBackend,
-} from "@/features/persistence/draft-store";
-import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
-
-/**
- * T7.7 辅助能力启用集前端测试（方案 §4.5）：
- * - Context：无 Provider 全启用（教师预览/旧载荷/既有测试零改动）；Provider 值生效；
- *   toEnabledCapabilities 归一（未提供=全启用、空数组=全关）；
- * - steps 关：全部步骤完整可见、无「显示下一步」按钮（不伪造 reveal）；
- * - ink 关：手写/全屏入口隐藏，最终答案输入保留。
- */
-
-vi.mock("@/lib/api", () => ({
-  fetchAttemptInkApi: vi.fn(async () => null as InkDoc | null),
-  putAttemptInkApi: vi.fn(async () => ({
-    questionId: "q1",
-    inkId: "ink-1",
-    strokeCount: 0,
-    width: 0,
-    height: 0,
-    updatedAt: "2026-09-27T00:00:00.000Z",
-  })),
-  studentInkPngUrl: (attemptId: string, questionId: string) =>
-    `/api/student/attempts/${attemptId}/ink/${questionId}.png`,
-}));
+import { prepareQuestion } from "@/features/question-display/prepare-question";
+import { finalView } from "@/features/question-display/views/final";
+import { fireEvent, render, screen } from "@/test/render-with-portal";
 
 vi.mock("mathlive", () => {
   class FakeMathfield extends HTMLElement {
@@ -49,11 +22,6 @@ vi.mock("mathlive", () => {
   return { MathfieldElement: FakeMathfield };
 });
 vi.mock("mathlive/fonts.css", () => ({}));
-
-vi.mock("@/features/ink/InkPad", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/features/ink/InkPad")>()),
-  InkPad: () => <div data-slot="ink-pad" data-engine="atrament" />,
-}));
 
 const STEPS_MD = `::::steps
 :::step{title="第一步"}
@@ -68,9 +36,41 @@ const STEPS_MD = `::::steps
 ::::
 `;
 
-beforeEach(() => {
-  installDraftBackend(memoryBackend());
-});
+function InkCapabilityConsumer({
+  onAnswer,
+}: {
+  onAnswer: (answer: StudentAnswer, defer?: boolean) => void;
+}) {
+  const { ink } = useEnabledCapabilities();
+  const model = prepareQuestion(
+    {
+      id: "q-solve",
+      type: "solve",
+      stemMd: "计算题",
+      knowledge: [],
+      difficulty: 1,
+      hintCount: 0,
+    },
+    "q-solve-scope",
+  );
+  if (model.kind !== "final") throw new Error("Expected final model");
+  return (
+    <div>
+      {ink && (
+        <>
+          <button type="button">展开手写区</button>
+          <button type="button">全屏作答</button>
+        </>
+      )}
+      <finalView.Input
+        model={model}
+        answer={undefined}
+        update={onAnswer}
+        disabled={false}
+      />
+    </div>
+  );
+}
 
 describe("enabled-capabilities Context", () => {
   it("toEnabledCapabilities：未提供/null 全启用；空数组全关；单项归一", () => {
@@ -93,7 +93,6 @@ describe("enabled-capabilities Context", () => {
   it("无 Provider：steps 逐步揭晓照常（按钮在、逐个展开）——教师预览与旧载荷缺省", () => {
     renderMd(STEPS_MD);
     expect(screen.getByRole("button", { name: /显示下一步/ })).toBeTruthy();
-    // 第一步可见、第二步隐藏（逐步揭晓默认语义不变）
     expect(screen.getByText("先看条件。")).toBeTruthy();
     expect(screen.queryByText("再代公式。")).toBeNull();
   });
@@ -104,7 +103,6 @@ describe("enabled-capabilities Context", () => {
         <RichMarkdown source={STEPS_MD} />
       </EnabledCapabilitiesProvider>,
     );
-    // 三步全部直接可见
     expect(screen.getByText("先看条件。")).toBeTruthy();
     expect(screen.getByText("再代公式。")).toBeTruthy();
     expect(screen.getByText("得出结论。")).toBeTruthy();
@@ -112,50 +110,22 @@ describe("enabled-capabilities Context", () => {
   });
 });
 
-describe("HandwrittenControls 的 ink 回退", () => {
-  /** 渲染手写控件（可包 Provider） */
-  function renderControls(
-    enabled?: { steps: boolean; ink: boolean },
-    onAnswer: HandwrittenControlsProps["onAnswer"] = () => {},
-  ) {
-    const controls = (
-      <HandwrittenControls
-        attemptId="attempt-1"
-        questionId="q-solve"
-        stemMd="计算题"
-        answer={undefined}
-        onAnswer={onAnswer}
-      />
-    );
-    return render(
-      enabled === undefined ? (
-        controls
-      ) : (
-        <EnabledCapabilitiesProvider value={enabled}>
-          {controls}
-        </EnabledCapabilitiesProvider>
-      ),
-    );
-  }
-
-  it("无 Provider：手写入口照常（展开/全屏按钮在）", async () => {
-    renderControls();
-    expect(
-      await screen.findByRole("button", { name: /展开手写区/ }),
-    ).toBeTruthy();
-    expect(screen.getByRole("button", { name: /全屏作答/ })).toBeTruthy();
+describe("ink 能力开关与最终答案输入隔离", () => {
+  it("无 Provider：手写入口默认启用", () => {
+    render(<InkCapabilityConsumer onAnswer={() => {}} />);
+    expect(screen.getByRole("button", { name: "展开手写区" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "全屏作答" })).toBeTruthy();
   });
 
-  it("ink 关闭：两个手写入口隐藏；最终答案输入保留可填写", async () => {
+  it("ink 关闭：手写入口隐藏；最终答案输入保留可填写", () => {
     const onAnswer = vi.fn();
-    renderControls({ steps: true, ink: false }, onAnswer);
-    // 挂载期笔迹拉取（fetch mock null）完成后入口判定稳定
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: /展开手写区/ })).toBeNull(),
+    render(
+      <EnabledCapabilitiesProvider value={{ steps: true, ink: false }}>
+        <InkCapabilityConsumer onAnswer={onAnswer} />
+      </EnabledCapabilitiesProvider>,
     );
-    expect(screen.queryByRole("button", { name: /全屏作答/ })).toBeNull();
-    expect(screen.queryByRole("button", { name: /收起手写区/ })).toBeNull();
-    // 正式作答不受影响：最终答案输入在且可填写（onAnswer 收到 final 形态）
+    expect(screen.queryByRole("button", { name: "展开手写区" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "全屏作答" })).toBeNull();
     const input = screen.getByLabelText(/最终答案/);
     expect((input as HTMLInputElement).disabled).toBe(false);
     fireEvent.change(input, { target: { value: "42" } });

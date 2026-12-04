@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DEFAULT_QUICK_BUTTONS } from "@tutor/contract";
 import { MemoryRouter } from "react-router";
 import { expect, it, vi } from "vitest";
-import { bindPracticePreferenceAccount } from "@/features/attempt/practice-preference-store";
+import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
 import { bindKeyboardBindingsAccount } from "@/features/keyboard/keyboard-binding-store";
 import {
   detectKeyboardDeviceForTest,

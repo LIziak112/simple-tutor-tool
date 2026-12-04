@@ -37,9 +37,9 @@ import {
   letterOf,
   QUESTION_TYPE_BADGE_CLASS,
   QUESTION_TYPE_LABELS,
-} from "@/features/answering/answer-format";
+} from "@/features/question-display/answer-format";
 import { useTeacherAssignments } from "@/features/assignments/assignment-queries";
-import { responseTimeLabel } from "@/features/attempt/attempt-time-label";
+import { responseTimeLabel } from "@/features/question-display/attempt-time-label";
 import { useTeacherCourses } from "@/features/courses/course-queries";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 import { NoteOriginalView } from "@/features/notes/NoteOriginalView";

@@ -16,9 +16,9 @@ import { type MouseEvent, useLayoutEffect, useMemo, useRef, useState } from "rea
 import { Link, useParams, useSearchParams } from "react-router";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
-import { QUESTION_TYPE_LABELS } from "@/features/answering/answer-format";
-import { responseTimeLabel } from "@/features/attempt/attempt-time-label";
-import { formatResultCounts } from "@/features/attempt/result-counts";
+import { QUESTION_TYPE_LABELS } from "@/features/question-display/answer-format";
+import { responseTimeLabel } from "@/features/question-display/attempt-time-label";
+import { formatResultCounts } from "@/features/question-display/result-counts";
 import { useTeacherCourses } from "@/features/courses/course-queries";
 import {
   AnalyticsFilterBar,

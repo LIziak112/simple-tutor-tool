@@ -1,6 +1,6 @@
 import type { QuestionReviewRow } from "@tutor/contract";
 import { Link } from "react-router";
-import { QUESTION_TYPE_LABELS } from "@/features/answering/answer-format";
+import { QUESTION_TYPE_LABELS } from "@/features/question-display/answer-format";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { formatRelativeTime } from "@/lib/time";

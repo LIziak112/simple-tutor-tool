@@ -12,9 +12,9 @@ import {
 import { toBlob } from "html-to-image";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { formatStudentAnswer } from "@/features/answering/answer-format";
-import { QuestionSurface } from "@/features/answering/QuestionSurface";
-import { QuestionRenderContext } from "@/features/answering/question-render-context";
+import { formatStudentAnswer } from "@/features/question-display/answer-format";
+import { QuestionSurface } from "@/features/question-display/QuestionSurface";
+import { QuestionRenderContext } from "@/features/question-display/question-render-context";
 import { createProgrammaticAtrament } from "@/features/ink/engine/atrament-adapter";
 import { canvasToPngBlob } from "@/features/ink/engine/canvas-png";
 import {
