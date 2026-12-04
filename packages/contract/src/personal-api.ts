@@ -42,24 +42,24 @@ export const personalSessionDataSchema = z.object({
 });
 
 /** 携带双侧身份的成功响应壳（personal/register 与 personal/login 共用） */
-export const personalSessionOkSchema = apiOkExtend(personalSessionDataSchema);
+const personalSessionOkSchema = apiOkExtend(personalSessionDataSchema);
 
 /** 教师入口登录个人账号时附带学习者身份，班级账号保留原响应。 */
 export const teacherLoginDataSchema = teacherInfoSchema.extend({
   student: studentMeDataSchema.optional(),
 });
 
-export const teacherLoginOkSchema = apiOkExtend(teacherLoginDataSchema);
+const teacherLoginOkSchema = apiOkExtend(teacherLoginDataSchema);
 
 /** 当前视角只用于选择要验证的会话 Cookie。 */
-export const personalSessionActionSchema = z.object({
+const personalSessionActionSchema = z.object({
   role: z.enum(["teacher", "student"]),
 });
 
 export const personalSessionCheckOkSchema = apiOkExtend(
   personalSessionDataSchema.nullable(),
 );
-export const personalLogoutOkSchema = apiOkExtend(
+const personalLogoutOkSchema = apiOkExtend(
   z.object({ paired: z.boolean() }),
 );
 
@@ -76,7 +76,7 @@ export const PERSONAL_MCP_PATH = "/mcp/personal";
  * get_report / save_report / get_question_stats / update_response_answer /
  * update_response_snapshot（班级名册、作业、报告与教师改答案面）。
  */
-export const PERSONAL_TEACHER_TOOL_NAMES = [
+const PERSONAL_TEACHER_TOOL_NAMES = [
   // 规范与能力
   "describe_capabilities",
   "get_dsl_spec",
@@ -107,5 +107,5 @@ export type PersonalSessionRole = z.infer<
   typeof personalSessionActionSchema
 >["role"];
 export type PersonalLogoutData = z.infer<typeof personalLogoutOkSchema>["data"];
-export type PersonalTeacherToolName =
+type PersonalTeacherToolName =
   (typeof PERSONAL_TEACHER_TOOL_NAMES)[number];

@@ -2,13 +2,13 @@ import { z } from "zod";
 import type { AttemptStatus } from "./attempt-summary.ts";
 import { attemptTimeSchema } from "./attempt-time-ledger.ts";
 
-export const attemptPhaseSchema = z.enum([
+const attemptPhaseSchema = z.enum([
   "opened",
   "active",
   "finished",
   "abandoned",
 ]);
-export type AttemptPhase = z.infer<typeof attemptPhaseSchema>;
+type AttemptPhase = z.infer<typeof attemptPhaseSchema>;
 /** 新服务端始终下发；旧缓存与旧SDK载荷允许缺省。 */
 export const attemptSessionFields = {
   activatedAt: z.iso.datetime().nullable().optional(),
@@ -20,7 +20,7 @@ export const attemptSessionFields = {
 export const attemptWriteProofFields = {
   expectedFrozenAt: z.iso.datetime().nullable().optional(),
 };
-export const attemptWriteProofSchema = z.object(attemptWriteProofFields);
+const attemptWriteProofSchema = z.object(attemptWriteProofFields);
 export type AttemptWriteProof = z.infer<typeof attemptWriteProofSchema>;
 
 /**
@@ -71,7 +71,7 @@ export const attemptActivateDataSchema = z
 export type AttemptActivateData = z.infer<typeof attemptActivateDataSchema>;
 
 /** 本机稿恢复预检：只读原冻结卷，必须先于 start 的版本重冻。 */
-export const attemptOpenedQuerySchema = z.discriminatedUnion("sourceType", [
+const attemptOpenedQuerySchema = z.discriminatedUnion("sourceType", [
   z
     .object({
       sourceType: z.literal("course"),
@@ -113,4 +113,4 @@ export const attemptSettlementSchema = z.discriminatedUnion("kind", [
   settlementFields.extend({ kind: z.literal("final") }),
 ]);
 
-export type AttemptSettlement = z.infer<typeof attemptSettlementSchema>;
+type AttemptSettlement = z.infer<typeof attemptSettlementSchema>;

@@ -2,11 +2,8 @@ import { teacherAttemptInkSchema } from "./teacher-attempt-api.ts";
 import { scratchEvidenceSchema, submittedInkStateSchema } from "./historical-learning-evidence.ts";
 import { attemptTimeSchema, responseTimeSchema } from "./attempt-time-ledger.ts";
 import { z } from "zod";
-import {
-  attemptSourceSchema,
-  attemptStatusSchema,
-  studentFlagSchema,
-} from "./attempt.ts";
+import { attemptSourceSchema, attemptStatusSchema } from "./attempt-summary.ts";
+import { studentFlagSchema } from "./attempt.ts";
 import { questionAnswersSchema, questionTypeSchema } from "./content.ts";
 import {
   attemptAnswerProgressSchema,
@@ -49,7 +46,7 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
 // ---------- 我的记录（GET /api/student/records，D10） ----------
 
 /** 分页 limit：默认 50，最小 1，最大 200（D6 同口径） */
-export const STUDENT_RECORDS_PAGE_MAX = 200;
+const STUDENT_RECORDS_PAGE_MAX = 200;
 
 /**
  * GET /api/student/records 查询参数（全部可选，可任意组合）：
@@ -291,7 +288,7 @@ export const wrongQuestionsDataSchema = z.object({
 // ---------- 具体化的成功壳 ----------
 
 /** 携带记录索引的成功响应壳 */
-export const studentRecordsOkSchema = apiOkExtend(studentRecordsDataSchema);
+const studentRecordsOkSchema = apiOkExtend(studentRecordsDataSchema);
 /** 携带错题本的成功响应壳 */
 export const wrongQuestionsOkSchema = apiOkExtend(wrongQuestionsDataSchema);
 
@@ -301,7 +298,7 @@ export type StudentRecordsQuery = z.infer<typeof studentRecordsQuerySchema>;
 export type StudentRecordRow = z.infer<typeof studentRecordRowSchema>;
 export type StudentRecordsData = z.infer<typeof studentRecordsDataSchema>;
 export type WrongQuestionsQuery = z.infer<typeof wrongQuestionsQuerySchema>;
-export type WrongQuestionRound = z.infer<typeof wrongQuestionRoundSchema>;
+type WrongQuestionRound = z.infer<typeof wrongQuestionRoundSchema>;
 export type WrongQuestionCard = z.infer<typeof wrongQuestionCardSchema>;
 export type WrongQuestionsData = z.infer<typeof wrongQuestionsDataSchema>;
 

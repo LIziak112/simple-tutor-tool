@@ -24,13 +24,13 @@ import { z } from "zod";
  */
 
 /** API Token 随机字节数（randomBytes(32) → base64url 43 字符；D22 格式定稿） */
-export const API_TOKEN_BYTES = 32;
+const API_TOKEN_BYTES = 32;
 
 /** 报告标题长度上限（字符） */
-export const REPORT_TITLE_MAX = 200;
+const REPORT_TITLE_MAX = 200;
 
 /** 报告正文长度上限（字符；AI 学情报告远小于此值，防御异常输入） */
-export const REPORT_MARKDOWN_MAX = 1_000_000;
+const REPORT_MARKDOWN_MAX = 1_000_000;
 
 // ---------- apiToken（D22） ----------
 
@@ -48,7 +48,7 @@ export const teacherApiTokenResetDataSchema = z.object({
 // ---------- reports（D24） ----------
 
 /** 报告来源：mcp = AI 经 save_report 写入；manual = 教师手写（预留，本任务无入口） */
-export const reportSourceSchema = z.enum(["mcp", "manual"]);
+const reportSourceSchema = z.enum(["mcp", "manual"]);
 
 /** 报告写入参数（MCP save_report 工具与服务层 createReport 共用同一份校验） */
 export const reportCreateRequestSchema = z.object({
@@ -107,9 +107,9 @@ export type TeacherApiTokenData = z.infer<typeof teacherApiTokenDataSchema>;
 export type TeacherApiTokenResetData = z.infer<
   typeof teacherApiTokenResetDataSchema
 >;
-export type ReportSource = z.infer<typeof reportSourceSchema>;
-export type ReportCreateRequest = z.infer<typeof reportCreateRequestSchema>;
+type ReportSource = z.infer<typeof reportSourceSchema>;
+type ReportCreateRequest = z.infer<typeof reportCreateRequestSchema>;
 export type ReportSummary = z.infer<typeof reportSummarySchema>;
 export type ReportListData = z.infer<typeof reportListDataSchema>;
 export type ReportDetail = z.infer<typeof reportDetailSchema>;
-export type ReportCreateData = z.infer<typeof reportCreateDataSchema>;
+type ReportCreateData = z.infer<typeof reportCreateDataSchema>;

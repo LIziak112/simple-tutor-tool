@@ -11,7 +11,7 @@ export const reviewGroupDimensionSchema = z.enum([
   "material",
   "knowledge",
 ]);
-export type ReviewGroupDimension = z.infer<typeof reviewGroupDimensionSchema>;
+type ReviewGroupDimension = z.infer<typeof reviewGroupDimensionSchema>;
 /** 只记录服务端已授权事实；null 表示没有可靠数据，不推测旧记录。 */
 export const reviewQuestionFactSchema = z.object({
   questionId: z.string().min(1),
@@ -36,7 +36,7 @@ export const reviewQuestionFactSchema = z.object({
   hasScratch: z.boolean().nullable(),
   memoSequences: z.array(z.number().int().positive()).nullable(),
 });
-export type ReviewQuestionFact = z.infer<typeof reviewQuestionFactSchema>;
+type ReviewQuestionFact = z.infer<typeof reviewQuestionFactSchema>;
 
 /** 服务端结果投影新增的可空证据字段，旧接口缺省合法。 */
 export const reviewEvidenceMetadataSchema = z.object({

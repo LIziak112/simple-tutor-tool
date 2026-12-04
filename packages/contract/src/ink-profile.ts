@@ -34,7 +34,7 @@ export const inkRenderingSchema = inkProfileConfigSchema
     simulatePressure:
       inkProfileConfigSchema.shape.simulatePressure.removeDefault(),
   });
-export const INK_PROFILE_MAX_COUNT = 20;
+const INK_PROFILE_MAX_COUNT = 20;
 export const inkProfileWriteSchema = z
   .object({
     name: z.string().trim().min(1).max(40),

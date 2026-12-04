@@ -7,14 +7,14 @@ import type {
   PublicStructureByKind,
   ReferenceOf,
   ShapeIssue,
-} from "./answer-kinds/index.ts";
+} from "./answer-kinds.ts";
 import {
   answerKindBehaviors,
   choiceMultiBehavior,
   dispatchBehavior,
   fillBehavior,
   judgeBehavior,
-} from "./answer-kinds/index.ts";
+} from "./answer-kinds.ts";
 import type { QuestionAnswers } from "./content.ts";
 import type { StudentAnswer } from "./grading.ts";
 

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { attemptSourceSchema } from "./attempt.ts";
+import { attemptSourceSchema } from "./attempt-summary.ts";
 
 /**
  * 学生端 AI 伴学：任务来源摘要（「求助记录」列表的附加视图）。

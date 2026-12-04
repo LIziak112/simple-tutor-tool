@@ -3,7 +3,7 @@ import {
   specFileContentTypes,
   specFileNameSchema,
   specFileNames,
-} from "./spec.ts";
+} from "./shared-api.ts";
 
 /**
  * spec 文件契约测试（T1.13）：/api/public/spec/:file 的文件名枚举与

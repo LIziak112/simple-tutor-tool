@@ -1,16 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  markRequestSchema,
-  pendingMarkCardSchema,
-  pendingMarkListQuerySchema,
-  TEACHER_COMMENT_MAX,
-  teacherAttemptCardSchema,
-  teacherAttemptDetailDataSchema,
-  teacherAttemptDetailQuestionSchema,
-  teacherAttemptErrorCodeSchema,
-  teacherAttemptListQuerySchema,
-  teacherMarkErrorCodeSchema,
-} from "./teacher-attempt-api.ts";
+import { markRequestSchema, pendingMarkCardSchema, pendingMarkListQuerySchema, TEACHER_COMMENT_MAX, teacherAttemptCardSchema, teacherAttemptDetailDataSchema, teacherAttemptDetailQuestionSchema, teacherAttemptErrorCodeSchema, teacherAttemptListQuerySchema } from "./teacher-attempt-api.ts";
+import { teacherMarkErrorCodeSchema } from "./teacher-mark-errors.ts";
 
 /**
  * 教师端作答数据契约测试（T3.1）：查询参数（分页 coerce/边界/默认值）、

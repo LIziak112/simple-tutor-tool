@@ -32,4 +32,4 @@ export const attemptAnswerProgressSchema = z
     (value) => value.answeredCount <= value.totalCount,
     "已做题数不能超过总题数",
   );
-export type AttemptAnswerProgress = z.infer<typeof attemptAnswerProgressSchema>;
+type AttemptAnswerProgress = z.infer<typeof attemptAnswerProgressSchema>;

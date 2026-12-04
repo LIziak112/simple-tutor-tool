@@ -7,7 +7,7 @@ import {
 // ---------- 预览响应（POST …/review-pack/preview） ----------
 
 /** 预览文件清单行（zip 内路径 + 用户可读分类 + 预估字节） */
-export const reviewPackPreviewFileSchema = z.object({
+const reviewPackPreviewFileSchema = z.object({
   path: z.string().min(1),
   kind: z.enum([
     "pack",
@@ -28,7 +28,7 @@ export const reviewPackPreviewFileSchema = z.object({
 });
 
 /** 逐张图片附件行（真实图片单独下载用；missing 附原因） */
-export const reviewPackAttachmentSchema = z.object({
+const reviewPackAttachmentSchema = z.object({
   path: z.string().min(1),
   kind: z.enum(["media", "evidence", "ink", "annotation"]),
   state: z.enum(["ready", "missing"]),
@@ -64,6 +64,6 @@ export const reviewPackPreviewDataSchema = z.object({
   questionMd: z.string(),
 });
 
-export type ReviewPackPreviewFile = z.infer<typeof reviewPackPreviewFileSchema>;
-export type ReviewPackAttachment = z.infer<typeof reviewPackAttachmentSchema>;
+type ReviewPackPreviewFile = z.infer<typeof reviewPackPreviewFileSchema>;
+type ReviewPackAttachment = z.infer<typeof reviewPackAttachmentSchema>;
 export type ReviewPackPreviewData = z.infer<typeof reviewPackPreviewDataSchema>;

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { analyticsLectureReadingMapSchema } from "./analytics-api.ts";
-import { attemptSourceSchema, attemptStatusSchema } from "./attempt.ts";
+import { attemptSourceSchema, attemptStatusSchema } from "./attempt-summary.ts";
 import {
   attemptTimeSchema,
   responseTimeSchema,
@@ -10,10 +10,6 @@ import {
   questionAnswersSchema,
   questionTypeSchema,
 } from "./content.ts";
-import {
-  type learningPackStudentSummarySchema,
-  learningPackSummarySectionSchema,
-} from "./learning-pack-time-summary.ts";
 import {
   NOTE_ANALYSIS_SLICE_OVERLAP_LOGICAL,
   type NotePhase,
@@ -27,49 +23,7 @@ import {
   verdictSourceSchema,
 } from "./self-review.ts";
 
-/**
- * AI 学情数据包契约（T4.3 起为权威定义，依据 Phase4 清单 §2 D14–D19 与架构
- * 文档 §5.9 第二层）：
- * - POST /api/teacher/export/learning-pack/preview（文件清单 + 预估大小 + 超限标志）；
- * - POST /api/teacher/export/learning-pack（返回 zip 流：pack.json / summary.md /
- *   prompt.md / schema.json / 映射.txt〔化名模式〕/ ink/*.png〔勾选且默认关〕）。
- *
- * 设计决策落点（服务端实现必须与本注释一致）：
- * - **D14 模块化定向导出**：范围（学生多选/课程/作业/时间，可交叉）× 内容模块
- *   勾选 × 任务目标 × 隐私，preview 与生成共用同一请求 schema；
- * - **D15 历次口径**：数据包收录**全部历次已交卷作答**（attemptNo 与 isFirst
- *   标记；draft 不收录——未交卷无判定无快照）；T4.1 指标层「课程练习默认首次」
- *   的 D1 口径不适用于数据包；
- * - **D16 化名与隐私**：默认化名（学生A/学生B…，按请求学生名单顺序编号）；
- *   zip 附独立的 映射.txt（化名 ↔ 真名，**不进 pack.json**，仅教师本地保存）；
- *   privacy.anonymize=false 即「包含真实姓名」（向导 UI 需二次确认）。学生字段
- *   在化名模式下只有化名与 id。**教师评语原文一律不改动**——评语由教师手写
- *   可能含真名，pack 头部 meta.note 与 summary.md 头部均注明；
- * - **D18 大小上限**：内容合计 ≤ 50MB（LEARNING_PACK_MAX_BYTES）；preview 超限
- *   返回 overLimit=true + 精简建议（减学生/减 ink/缩时间范围），生成接口 413
- *   EXPORT_TOO_LARGE。手写 PNG 默认不勾选；
- * - **D19 模块化 schema**：pack.json 按勾选模块分 section（content/attempts/
- *   traces/summary），**未勾选的 section 不出现在 pack.json**；summary.md 只
- *   统计勾选模块。LearningPack JSON Schema 纳入 pnpm schema:export
- *   （docs/dsl/schema/learning-pack.json），zip 内 schema.json 即该文件内容
- *   （learningPackJsonSchema() 单一来源）；
- * - **D13 红线**：traces 只放派生指标（responses 列 + T4.0 computeAttemptTrace
- *   Metrics 输出）与讲义阅读地图（聚合结果），**原始 events 绝不出库**；
- * - **D7 教师域**：请求携带的学生/课程/作业/讲义 id 逐个域校验，不属于本教师
- *   → 404（不暴露存在性，T2B 口径）；范围内数据全部经 attempt → student →
- *   teacherId 归属过滤。
- *
- * 题目答案/详解只进教师侧导出（本契约全部接口为教师端），无学生端泄露问题。
- *
- * T6R.16（批量 v2，方案 §9）扩展落点：
- * - goal 增 per-question-review（逐题评析，v2 专属——superRefine 强制
- *   packVersion=2）；
- * - modules.evidencePhases（证据收录阶段，缺省 ["scratch"] 零漂移）；
- * - request.asOf（固定选择：预览响应回传装配时刻，生成接口原样回传）；
- * - v2 responses 行 evidenceRef（单值）→ evidenceRefs（数组，多阶段）；
- * - 证据条目增 sealedAt/stuckAt/errorCause（只增，T6R.15 封存语义）；
- * - preview 响应增 asOf 与 evidenceImages（真实图片预览）。
- */
+/** AI 学情数据包契约：导出请求、v1/v2 数据包结构、预览响应与提示词模板渲染器。 */
 
 // ---------- 常量 ----------
 
@@ -85,7 +39,7 @@ export const LEARNING_PACK_MAX_BYTES = 50 * 1024 * 1024;
 const AS_OF_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 /** 学生多选上限（化名编号与包体积的一对一规模防线） */
-export const LEARNING_PACK_MAX_STUDENTS = 200;
+const LEARNING_PACK_MAX_STUDENTS = 200;
 
 /** 讲义模块单包篇数上限（大纲导出很便宜，上限只是防御） */
 export const LEARNING_PACK_MAX_LECTURES = 100;
@@ -127,7 +81,7 @@ export const LEARNING_PACK_GOAL_LABELS: Record<LearningPackGoal, string> = {
 // ---------- 导出请求（preview 与生成共用，D14） ----------
 
 /** 讲义模块勾选项：一篇讲义 + 勾选全文的小节索引（空数组 = 仅大纲） */
-export const learningPackLecturePickSchema = z.object({
+const learningPackLecturePickSchema = z.object({
   /** 讲义（lectures.id；非本教师或已软删 → 404 LECTURE_NOT_FOUND） */
   lectureId: z.uuid("lectureId 必须是 UUID 格式"),
   /**
@@ -147,7 +101,7 @@ export const learningPackLecturePickSchema = z.object({
  * - ink：手写过程 PNG（默认关，体积大，D18）；
  * - traces：每题派生指标 + 讲义阅读地图（D13：只放派生结果）。
  */
-export const learningPackModulesSchema = z.object({
+const learningPackModulesSchema = z.object({
   lectures: z
     .array(learningPackLecturePickSchema)
     .max(
@@ -190,7 +144,7 @@ export const learningPackModulesSchema = z.object({
  *   不受时间过滤；讲义阅读地图按讲义聚合、同样不受 days（与学情页口径一致）。
  * 三个 id 维度全部缺省时 = 域内全部学生（时间窗内），属 D14 合法范围。
  */
-export const learningPackScopeSchema = z.object({
+const learningPackScopeSchema = z.object({
   studentIds: z
     .array(z.uuid("studentId 必须是 UUID 格式"))
     .max(
@@ -215,7 +169,7 @@ export const learningPackScopeSchema = z.object({
  *   （T4.4 D14 ④；本 schema 只表达语义，不承载确认状态）；
  * - 无论化名与否，教师评语原文一律不改动（可能含真名），meta.note 注明。
  */
-export const learningPackPrivacySchema = z.object({
+const learningPackPrivacySchema = z.object({
   anonymize: z.boolean().default(true),
 });
 
@@ -334,7 +288,7 @@ export const learningPackExportRequestSchema = z
  * pack 头部元数据。note 为固定文案：评语为教师原文，可能包含真实姓名
  * （D16 红线——不改动教师评语原文）。
  */
-export const learningPackMetaSchema = z.object({
+const learningPackMetaSchema = z.object({
   /** pack 结构版本（字段只增不改，与 DSL 兼容规则同精神） */
   version: z.literal(1),
   /** 生成时间：UTC ISO */
@@ -360,7 +314,7 @@ export const learningPackMetaSchema = z.object({
 });
 
 /** 学生行：化名模式下 name=学生A/学生B…，只有化名与 id（D16）；真名在 映射.txt */
-export const learningPackStudentSchema = z.object({
+const learningPackStudentSchema = z.object({
   id: z.uuid(),
   /** 化名（anonymize=true）或真实姓名（anonymize=false） */
   name: z.string().min(1),
@@ -371,19 +325,19 @@ export const learningPackStudentSchema = z.object({
 // ---------- content section（讲义 + 题目） ----------
 
 /** 讲义目录项（H2/H3，与 lectureHeadingSchema 同构） */
-export const learningPackOutlineItemSchema = z.object({
+const learningPackOutlineItemSchema = z.object({
   level: z.union([z.literal(2), z.literal(3)]),
   text: z.string().min(1),
 });
 
 /** 勾选了全文的小节（markdown 含标题行；按 headingIndex 升序） */
-export const learningPackLectureSectionSchema = z.object({
+const learningPackLectureSectionSchema = z.object({
   headingIndex: z.number().int().min(0),
   markdown: z.string(),
 });
 
 /** 讲义条目：大纲（H2/H3 目录）+ 勾选小节的全文 */
-export const learningPackLectureSchema = z.object({
+const learningPackLectureSchema = z.object({
   lectureId: z.uuid(),
   title: z.string().min(1),
   outline: z.array(learningPackOutlineItemSchema),
@@ -398,7 +352,7 @@ export const learningPackLectureSchema = z.object({
  * - answers：questions 层级 ≥ answer 才出现；
  * - solutionMd：questions 层级 = solution 才出现。
  */
-export const learningPackQuestionSchema = z.object({
+const learningPackQuestionSchema = z.object({
   questionId: z.string().min(1),
   /** 所属单元（当前库值；题已软删/移出时为 null） */
   unitId: z.string().min(1).nullable(),
@@ -414,7 +368,7 @@ export const learningPackQuestionSchema = z.object({
 });
 
 /** content section：讲义或题目任一勾选才出现（D19） */
-export const learningPackContentSchema = z.object({
+const learningPackContentSchema = z.object({
   lectures: z.array(learningPackLectureSchema).optional(),
   questions: z.array(learningPackQuestionSchema).optional(),
 });
@@ -425,7 +379,7 @@ export const learningPackContentSchema = z.object({
  * 逐题作答行（D14「逐题答案与对错判定、教师评语」；D15 全部历次）。
  * 教师评语原文不改动（可能含真名，meta.note 注明）。
  */
-export const learningPackResponseSchema = z.object({
+const learningPackResponseSchema = z.object({
   time: responseTimeSchema.optional(),
   attemptId: z.uuid(),
   studentId: z.uuid(),
@@ -453,7 +407,7 @@ export const learningPackResponseSchema = z.object({
 });
 
 /** 历次作答汇总行（D15：attemptNo 与 isFirst；已交卷 attempt 才收录） */
-export const learningPackAttemptSummarySchema = z.object({
+const learningPackAttemptSummarySchema = z.object({
   time: attemptTimeSchema.optional(),
   attemptId: z.uuid(),
   studentId: z.uuid(),
@@ -485,7 +439,7 @@ export const learningPackAttemptSummarySchema = z.object({
 });
 
 /** attempts section：逐题作答或汇总任一勾选才出现（D19） */
-export const learningPackAttemptsSectionSchema = z.object({
+const learningPackAttemptsSectionSchema = z.object({
   responses: z.array(learningPackResponseSchema).optional(),
   summaries: z.array(learningPackAttemptSummarySchema).optional(),
 });
@@ -530,7 +484,7 @@ export const learningPackQuestionTraceSchema = z.object({
 });
 
 /** 讲义阅读地图条目（T4.0 §4.4.4：逐项地图直接进 pack.json；行为推断） */
-export const learningPackLectureTraceSchema = z.object({
+const learningPackLectureTraceSchema = z.object({
   studentId: z.uuid(),
   lectureId: z.uuid(),
   title: z.string().min(1),
@@ -539,15 +493,41 @@ export const learningPackLectureTraceSchema = z.object({
 });
 
 /** traces section：派生指标勾选才出现（D19）；两子模块随勾选语境生成 */
-export const learningPackTracesSectionSchema = z.object({
+const learningPackTracesSectionSchema = z.object({
   questions: z.array(learningPackQuestionTraceSchema).optional(),
   lectures: z.array(learningPackLectureTraceSchema).optional(),
 });
 
-export {
-  learningPackStudentSummarySchema,
-  learningPackSummarySectionSchema,
-} from "./learning-pack-time-summary.ts";
+const learningPackStudentSummarySchema = z.object({
+  studentId: z.uuid(),
+  name: z.string().min(1),
+  attemptCount: z.number().int().min(0),
+  judgedCount: z.number().int().min(0),
+  correctCount: z.number().int().min(0),
+  pendingCount: z.number().int().min(0),
+  selfJudgedCount: z.number().int().min(0).optional(),
+  correctRate: z.number().min(0).max(1).nullable(),
+  timeCohorts: z.array(attemptTimeSchema).optional(),
+  activeSecTotal: z.number().int().min(0),
+  offlineShare: z.number().min(0).max(1),
+});
+
+const learningPackSummarySectionSchema = z.object({
+  students: z.array(learningPackStudentSummarySchema),
+  overall: z.object({
+    studentCount: z.number().int().min(0),
+    attemptCount: z.number().int().min(0),
+    questionCount: z.number().int().min(0),
+    judgedCount: z.number().int().min(0),
+    correctCount: z.number().int().min(0),
+    pendingCount: z.number().int().min(0),
+    selfJudgedCount: z.number().int().min(0).optional(),
+    correctRate: z.number().min(0).max(1).nullable(),
+    timeCohorts: z.array(attemptTimeSchema).optional(),
+    activeSecTotal: z.number().int().min(0),
+    offlineShare: z.number().min(0).max(1),
+  }),
+});
 // ---------- pack 根对象 ----------
 
 /**
@@ -573,10 +553,10 @@ export const learningPackSchema = z.object({
  * attempt/version id**；pack.json 内保留 attemptId/studentId/questionId（与
  * v1 一致——化名口径只约束称呼与文件名，id 是教师域内的定位键）。
  */
-export const PACK_REF_QUESTION_RE = /^q\d{3,}$/;
+const PACK_REF_QUESTION_RE = /^q\d{3,}$/;
 export const PACK_REF_EVIDENCE_RE = /^e\d{3,}$/;
 /** 材料条目编号（m001…；TT-13 学情包材料节） */
-export const PACK_REF_MATERIAL_RE = /^m\d{3,}$/;
+const PACK_REF_MATERIAL_RE = /^m\d{3,}$/;
 
 /**
  * 快照内容身份（64 位小写 hex sha-256）：对快照对象做**递归键序排序的
@@ -608,7 +588,7 @@ export const learningPackEvidenceVersionSchema = z.object({
  * ArtifactRef 时保留公开、不可变的内容身份，不把 artifactId 伪造成 note UUID，
  * 也不携带 sourceRef.locator 等非导出必需的来源细节。
  */
-export const learningPackKernelArtifactRefSchema = z.object({
+const learningPackKernelArtifactRefSchema = z.object({
   schemaVersion: z.number().int().min(1),
   artifactId: z.string().min(1).max(128),
   revision: z.number().int().min(1),
@@ -667,7 +647,7 @@ export const learningPackV2QuestionSchema = learningPackQuestionSchema.extend({
  *   证据（原稿/订正/补充稿）需挂同一作答行。**顺序固定由装配端保证**：
  *   scratch → correction（sealedAt 升序）→ supplement（serverSavedAt 升序）。
  */
-export const learningPackV2ResponseSchema = learningPackResponseSchema.extend({
+const learningPackV2ResponseSchema = learningPackResponseSchema.extend({
   questionRef: z.string().regex(PACK_REF_QUESTION_RE, "题目条目编号形如 q001"),
   /** 本行交卷快照的内容身份（历史缺失为 null） */
   snapshotHash: learningPackSnapshotHashSchema.nullable(),
@@ -715,7 +695,7 @@ export const learningPackEvidenceImageSchema = z.object({
  * 在 manifest.contextNotes 说明该口径）。supplement 按行收录，版本取
  * serverSavedAt ≤ asOf 的最新 note_version（asOf 钉住可变正文）。
  */
-export const learningPackEvidenceSchema = z.object({
+const learningPackEvidenceSchema = z.object({
   ref: z.string().regex(PACK_REF_EVIDENCE_RE, "证据条目编号形如 e001"),
   attemptId: z.uuid(),
   studentId: z.uuid(),
@@ -750,7 +730,7 @@ export const learningPackEvidenceSchema = z.object({
 });
 
 /** manifest 文件清单行（zip 内全部附件；pack.json 自身不列——自引尺寸无意义） */
-export const learningPackManifestFileSchema = z.object({
+const learningPackManifestFileSchema = z.object({
   /** zip 内路径（相对、可移植：无盘符/绝对路径/.. 段） */
   path: z.string().min(1),
   kind: z.enum([
@@ -810,7 +790,7 @@ export const learningPackManifestSchema = z.object({
 });
 
 /** v2 meta：version 字面量 2 + modules 回显多一档 evidence 与 evidencePhases */
-export const learningPackV2MetaSchema = learningPackMetaSchema.extend({
+const learningPackV2MetaSchema = learningPackMetaSchema.extend({
   version: z.literal(2),
   modules: learningPackMetaSchema.shape.modules.extend({
     evidence: z.boolean(),
@@ -832,7 +812,7 @@ export const learningPackV2MetaSchema = learningPackMetaSchema.extend({
  * 白名单无答案键通道（materialPublicSchema——sourceMd/教师域键不进包）。
  * ::image 配图随包 media 附件附上（缺失进 manifest.missing）。
  */
-export const learningPackMaterialSchema = z.object({
+const learningPackMaterialSchema = z.object({
   ref: z.string().regex(PACK_REF_MATERIAL_RE, "材料条目编号形如 m001"),
   /** 材料 id（教师域定位键，与题目条目的 questionId 同口径） */
   materialId: z.string().min(1),
@@ -845,14 +825,14 @@ export const learningPackMaterialSchema = z.object({
 });
 
 /** v2 content section：题目条目换 v2 形状（ref/present/snapshotHash/media） */
-export const learningPackV2ContentSchema = learningPackContentSchema.extend({
+const learningPackV2ContentSchema = learningPackContentSchema.extend({
   questions: z.array(learningPackV2QuestionSchema).optional(),
   /** 材料节（TT-13）：随 questions 模块装配，题目经 materialRefs 引用 */
   materials: z.array(learningPackMaterialSchema).optional(),
 });
 
 /** v2 attempts section：逐题作答行换 v2 形状（快照关联三字段） */
-export const learningPackAttemptsV2SectionSchema =
+const learningPackAttemptsV2SectionSchema =
   learningPackAttemptsSectionSchema.extend({
     responses: z.array(learningPackV2ResponseSchema).optional(),
   });
@@ -881,7 +861,7 @@ export const learningPackV2Schema = z.object({
 // ---------- preview 响应 ----------
 
 /** 预览文件清单行（路径 + 预估字节数；按内容字节合计，不含 zip 容器开销） */
-export const learningPackPreviewFileSchema = z.object({
+const learningPackPreviewFileSchema = z.object({
   /** zip 内路径（pack.json / summary.md / prompt.md / schema.json / 映射.txt / ink/…） */
   path: z.string().min(1),
   estimatedBytes: z.number().int().min(0),
@@ -894,7 +874,7 @@ export const learningPackPreviewFileSchema = z.object({
  * 仅 missing 行携带（软约束：由装配端保证，契约不 superRefine 硬拒——
  * 避免未来直出策略微调时契约先行爆破）。
  */
-export const learningPackPreviewEvidenceImageSchema = z.object({
+const learningPackPreviewEvidenceImageSchema = z.object({
   /** 压缩包内路径（evidence/<编号>-<阶段>-<页号>.png；与生成 zip 一致） */
   file: z.string().min(1),
   /** 所属证据条目编号（e001…） */
@@ -1426,59 +1406,59 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
 }
 
 /** 携带 preview 数据的成功响应壳 */
-export const learningPackPreviewOkSchema = apiOkExtend(
+const learningPackPreviewOkSchema = apiOkExtend(
   learningPackPreviewDataSchema,
 );
 
 // ---------- 推断类型导出 ----------
 
 export type LearningPackGoal = z.infer<typeof learningPackGoalSchema>;
-export type LearningPackModules = z.infer<typeof learningPackModulesSchema>;
+type LearningPackModules = z.infer<typeof learningPackModulesSchema>;
 export type LearningPackExportRequest = z.infer<
   typeof learningPackExportRequestSchema
 >;
-export type LearningPackLecture = z.infer<typeof learningPackLectureSchema>;
-export type LearningPackQuestion = z.infer<typeof learningPackQuestionSchema>;
-export type LearningPackResponse = z.infer<typeof learningPackResponseSchema>;
-export type LearningPackAttemptSummary = z.infer<
+type LearningPackLecture = z.infer<typeof learningPackLectureSchema>;
+type LearningPackQuestion = z.infer<typeof learningPackQuestionSchema>;
+type LearningPackResponse = z.infer<typeof learningPackResponseSchema>;
+type LearningPackAttemptSummary = z.infer<
   typeof learningPackAttemptSummarySchema
 >;
-export type LearningPackQuestionTrace = z.infer<
+type LearningPackQuestionTrace = z.infer<
   typeof learningPackQuestionTraceSchema
 >;
-export type LearningPackLectureTrace = z.infer<
+type LearningPackLectureTrace = z.infer<
   typeof learningPackLectureTraceSchema
 >;
-export type LearningPackStudentSummary = z.infer<
+type LearningPackStudentSummary = z.infer<
   typeof learningPackStudentSummarySchema
 >;
-export type LearningPackSummarySection = z.infer<
+type LearningPackSummarySection = z.infer<
   typeof learningPackSummarySectionSchema
 >;
 export type LearningPack = z.infer<typeof learningPackSchema>;
-export type LearningPackPreviewFile = z.infer<
+type LearningPackPreviewFile = z.infer<
   typeof learningPackPreviewFileSchema
 >;
 export type LearningPackPreviewData = z.infer<
   typeof learningPackPreviewDataSchema
 >;
-export type LearningPackPreviewEvidenceImage = z.infer<
+type LearningPackPreviewEvidenceImage = z.infer<
   typeof learningPackPreviewEvidenceImageSchema
 >;
 // ---------- v2（T6R.12） ----------
-export type LearningPackV2Question = z.infer<
+type LearningPackV2Question = z.infer<
   typeof learningPackV2QuestionSchema
 >;
-export type LearningPackMaterial = z.infer<typeof learningPackMaterialSchema>;
-export type LearningPackV2Response = z.infer<
+type LearningPackMaterial = z.infer<typeof learningPackMaterialSchema>;
+type LearningPackV2Response = z.infer<
   typeof learningPackV2ResponseSchema
 >;
-export type LearningPackEvidenceState = z.infer<
+type LearningPackEvidenceState = z.infer<
   typeof learningPackEvidenceStateSchema
 >;
-export type LearningPackEvidence = z.infer<typeof learningPackEvidenceSchema>;
-export type LearningPackManifestMissing = z.infer<
+type LearningPackEvidence = z.infer<typeof learningPackEvidenceSchema>;
+type LearningPackManifestMissing = z.infer<
   typeof learningPackManifestMissingSchema
 >;
-export type LearningPackManifest = z.infer<typeof learningPackManifestSchema>;
-export type LearningPackV2 = z.infer<typeof learningPackV2Schema>;
+type LearningPackManifest = z.infer<typeof learningPackManifestSchema>;
+type LearningPackV2 = z.infer<typeof learningPackV2Schema>;

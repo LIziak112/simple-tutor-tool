@@ -1,16 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  assignmentCheckRequestSchema,
-  assignmentCreateDataSchema,
-  assignmentCreateRequestSchema,
-  assignmentErrorCodeSchema,
-  assignmentListQuerySchema,
-  assignmentUpdateRequestSchema,
-  defaultAssignmentTitle,
-  studentAssignmentSchema,
-  studentPaperDataSchema,
-  teacherAssignmentSchema,
-} from "./assignment.ts";
+import { assignmentCheckRequestSchema, assignmentCreateDataSchema, assignmentCreateRequestSchema, assignmentListQuerySchema, assignmentUpdateRequestSchema, defaultAssignmentTitle, studentAssignmentSchema, studentPaperDataSchema, teacherAssignmentSchema } from "./assignment.ts";
+import { assignmentErrorCodeSchema } from "./assignment-errors.ts";
 // assignmentDueAtSchema 已下移 content.ts（T6R.3 收敛），从定义处导入
 import { assignmentDueAtSchema } from "./content.ts";
 

@@ -1,9 +1,6 @@
 import type { ZodIssue } from "zod";
 import { z } from "zod";
-import {
-  ATTEMPT_SUBMIT_MAX_QUESTIONS,
-  questionRevisionIdSchema,
-} from "./attempt.ts";
+import { ATTEMPT_SUBMIT_MAX_QUESTIONS, questionRevisionIdSchema } from "./attempt-submission.ts";
 import { attemptWriteProofFields } from "./attempt-session.ts";
 import { INK_LOGICAL_WIDTH, inkAtramentDataSchema } from "./ink.ts";
 
@@ -241,7 +238,7 @@ export const noteServerBodyStateSchema = z.enum([
 ]);
 
 /** 派生图状态：pending=排队/生成中 / ready=可用 / failed=生成失败 / missing=文件缺失 */
-export const noteImageStateSchema = z.enum([
+const noteImageStateSchema = z.enum([
   "pending",
   "ready",
   "failed",
@@ -467,7 +464,7 @@ export const noteVersionMetaSchema = z.object({
 export const NOTE_ANALYSIS_SLICE_OVERLAP_LOGICAL = 40;
 
 /** 派生图规格：thumbnail=缩略图（低分辨率）/ analysis=分析图（约 1000 逻辑宽，可切片） */
-export const noteImageSpecSchema = z.enum(["thumbnail", "analysis"]);
+const noteImageSpecSchema = z.enum(["thumbnail", "analysis"]);
 
 /**
  * 逻辑裁剪区（切片范围）：整数逻辑坐标。同一版本可有缩略图与多张分析切片；
@@ -613,7 +610,7 @@ export const noteUploadMetaSchema = z.object({
  * serverSavedAt 为 null——五字段可空规则与服务端 revisionConflict 组装
  * 一致（服务端组装经本 schema parse，漂移即编程错误）。
  */
-export const noteRevisionConflictCurrentSchema = z.object({
+const noteRevisionConflictCurrentSchema = z.object({
   /** 冲突笔记的 notes.id；无 head 时为 null */
   noteId: z.uuid().nullable(),
   /** 服务端当前 head revision（0 = 无版本） */
@@ -823,7 +820,7 @@ export const noteHeadsRequestSchema = z.object({
  * 批量头响应单条：题目 id + 头投影（同 noteHeadData 的零泄露口径——只含
  * 版本指针/计数/图片元信息，不含正文与图片字节；AGENTS.md 第 3 条）。
  */
-export const noteHeadEntrySchema = z.object({
+const noteHeadEntrySchema = z.object({
   questionId: z.string().min(1),
   head: noteHeadDataSchema,
 });
@@ -872,20 +869,20 @@ export type NoteBackground = z.infer<typeof noteBackgroundSchema>;
 export type NoteLocalBodyState = z.infer<typeof noteLocalBodyStateSchema>;
 export type NoteServerBodyState = z.infer<typeof noteServerBodyStateSchema>;
 export type NoteImageState = z.infer<typeof noteImageStateSchema>;
-export type NoteSubmissionEvidenceState = z.infer<
+type NoteSubmissionEvidenceState = z.infer<
   typeof noteSubmissionEvidenceStateSchema
 >;
 export type NoteStatusOverview = z.infer<typeof noteStatusOverviewSchema>;
 export type NotePhase = z.infer<typeof notePhaseSchema>;
 export type NoteRecordMeta = z.infer<typeof noteRecordMetaSchema>;
-export type NoteVersionMeta = z.infer<typeof noteVersionMetaSchema>;
+type NoteVersionMeta = z.infer<typeof noteVersionMetaSchema>;
 export type NoteImageSpec = z.infer<typeof noteImageSpecSchema>;
 export type NoteCropRect = z.infer<typeof noteCropRectSchema>;
 export type NoteImageMeta = z.infer<typeof noteImageMetaSchema>;
 export type NoteSubmissionEvidenceMeta = z.infer<
   typeof noteSubmissionEvidenceMetaSchema
 >;
-export type NoteUploadMeta = z.infer<typeof noteUploadMetaSchema>;
+type NoteUploadMeta = z.infer<typeof noteUploadMetaSchema>;
 /**
  * NoteUploadMeta 的输入类型（T6R.15）：phase 可缺省（缺省 = scratch，旧
  * 客户端零变化）。客户端组装上传参数（api.putNoteDocumentApi）以此类型为

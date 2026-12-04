@@ -1,13 +1,7 @@
 import { scratchEvidenceSchema, submittedInkStateSchema } from "./historical-learning-evidence.ts";
 import { z } from "zod";
-import {
-  attemptQuestionPublicSchema,
-  attemptSourceSchema,
-  attemptStatusSchema,
-  studentFlagSchema,
-  teacherMarkSchema,
-  wrongScopeSchema,
-} from "./attempt.ts";
+import { attemptQuestionPublicSchema, studentFlagSchema, teacherMarkSchema, wrongScopeSchema } from "./attempt.ts";
+import { attemptSourceSchema, attemptStatusSchema } from "./attempt-summary.ts";
 import {
   attemptTimeSchema,
   responseTimeSchema,
@@ -53,7 +47,7 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
 }
 
 /** 分页 limit：默认 50，最小 1，最大 200（D6） */
-export const TEACHER_ATTEMPT_PAGE_MAX = 200;
+const TEACHER_ATTEMPT_PAGE_MAX = 200;
 
 const teacherResponseEditSchema = z.strictObject({
   attemptId: z.uuid().describe("进行中的练习 ID"),
@@ -66,18 +60,18 @@ const teacherResponseEditSchema = z.strictObject({
   reason: z.string().trim().min(1).max(1000).describe("修正原因，写入审计"),
 });
 
-export const teacherResponseSnapshotEditSchema =
+const teacherResponseSnapshotEditSchema =
   teacherResponseEditSchema.extend({
     snapshot: questionSchema.describe("同题型的完整替换快照"),
   });
 
-export const teacherResponseAnswerEditSchema = teacherResponseEditSchema.extend(
+const teacherResponseAnswerEditSchema = teacherResponseEditSchema.extend(
   {
     answer: studentAnswerSchema.describe("对应题型的完整答案"),
   },
 );
 
-export type TeacherResponseEdit =
+type TeacherResponseEdit =
   | z.infer<typeof teacherResponseSnapshotEditSchema>
   | z.infer<typeof teacherResponseAnswerEditSchema>;
 
@@ -511,7 +505,7 @@ export const exportCsvQuerySchema = z.object({
  */
 
 /** 复现事件条目：events 表行投影（payloadJson 已解析；未知键原样保留） */
-export const teacherAttemptReplayEventSchema = z.object({
+const teacherAttemptReplayEventSchema = z.object({
   /** 事件类型（learning-event 契约枚举之一；放开为 string 做前向兼容） */
   type: z.string().min(1),
   /** 客户端事件时间（epoch ms） */
@@ -525,7 +519,7 @@ export const teacherAttemptReplayEventSchema = z.object({
 });
 
 /** 草稿版本定位点：时间轴上「草稿第 N 版」（元信息，不含正文） */
-export const teacherAttemptReplayNoteVersionSchema = z.object({
+const teacherAttemptReplayNoteVersionSchema = z.object({
   questionId: z.string().min(1),
   /** note_versions.revision（1 起） */
   revision: z.number().int().min(1),
@@ -536,7 +530,7 @@ export const teacherAttemptReplayNoteVersionSchema = z.object({
 });
 
 /** 手写更新点：一次笔迹上传（同题幂等覆盖）在时间轴上的投影 */
-export const teacherAttemptReplayInkPointSchema = z.object({
+const teacherAttemptReplayInkPointSchema = z.object({
   questionId: z.string().min(1),
   /** 上传时间（UTC ISO） */
   updatedAt: z.iso.datetime({ offset: false }),
@@ -545,7 +539,7 @@ export const teacherAttemptReplayInkPointSchema = z.object({
 });
 
 /** 逐题提交点：responses 行的提交时刻（冻结事实） */
-export const teacherAttemptReplaySubmitPointSchema = z.object({
+const teacherAttemptReplaySubmitPointSchema = z.object({
   questionId: z.string().min(1),
   /** 提交时刻（UTC ISO） */
   submittedAt: z.iso.datetime({ offset: false }),
@@ -565,16 +559,16 @@ export const teacherAttemptReplayDataSchema = z.object({
   submitPoints: z.array(teacherAttemptReplaySubmitPointSchema),
 });
 
-export type TeacherAttemptReplayEvent = z.infer<
+type TeacherAttemptReplayEvent = z.infer<
   typeof teacherAttemptReplayEventSchema
 >;
-export type TeacherAttemptReplayNoteVersion = z.infer<
+type TeacherAttemptReplayNoteVersion = z.infer<
   typeof teacherAttemptReplayNoteVersionSchema
 >;
-export type TeacherAttemptReplayInkPoint = z.infer<
+type TeacherAttemptReplayInkPoint = z.infer<
   typeof teacherAttemptReplayInkPointSchema
 >;
-export type TeacherAttemptReplaySubmitPoint = z.infer<
+type TeacherAttemptReplaySubmitPoint = z.infer<
   typeof teacherAttemptReplaySubmitPointSchema
 >;
 export type TeacherAttemptReplayData = z.infer<
@@ -585,7 +579,7 @@ export type TeacherAttemptReplayData = z.infer<
 
 /** 携带教师作答列表的成功响应壳 */
 /** 携带教师作答详情的成功响应壳 */
-export const teacherAttemptDetailOkSchema = apiOkExtend(
+const teacherAttemptDetailOkSchema = apiOkExtend(
   teacherAttemptDetailDataSchema,
 );
 /** 携带批注结果的成功响应壳（T3.2b） */
@@ -601,8 +595,8 @@ export type TeacherAttemptCard = z.infer<typeof teacherAttemptCardSchema>;
 export type TeacherAttemptListData = z.infer<
   typeof teacherAttemptListDataSchema
 >;
-export type TeacherAttemptInkInfo = z.infer<typeof teacherAttemptInkSchema>;
-export type TeacherAttemptDetailQuestion = z.infer<
+type TeacherAttemptInkInfo = z.infer<typeof teacherAttemptInkSchema>;
+type TeacherAttemptDetailQuestion = z.infer<
   typeof teacherAttemptDetailQuestionSchema
 >;
 export type TeacherAttemptDetailData = z.infer<
@@ -610,9 +604,8 @@ export type TeacherAttemptDetailData = z.infer<
 >;
 export type MarkRequest = z.output<typeof markRequestSchema>;
 export type MarkResponseData = z.infer<typeof markResponseDataSchema>;
-export type PendingMarkListQuery = z.infer<typeof pendingMarkListQuerySchema>;
+type PendingMarkListQuery = z.infer<typeof pendingMarkListQuerySchema>;
 export type PendingMarkCard = z.infer<typeof pendingMarkCardSchema>;
 export type PendingMarkListData = z.infer<typeof pendingMarkListDataSchema>;
-export type ExportCsvQuery = z.infer<typeof exportCsvQuerySchema>;
+type ExportCsvQuery = z.infer<typeof exportCsvQuerySchema>;
 
-export { teacherMarkErrorCodeSchema } from "./teacher-mark-errors.ts";

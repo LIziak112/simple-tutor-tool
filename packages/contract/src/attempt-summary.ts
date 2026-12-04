@@ -38,7 +38,7 @@ export const attemptSourceSchema = z.enum([
 ]);
 
 const courseIdSchema = z.uuid();
-export const attemptIdSchema = z.uuid().brand<"AttemptId">();
+const attemptIdSchema = z.uuid().brand<"AttemptId">();
 const unitIdSchema = z.string().min(1);
 const withoutAssignment = {
   assignmentId: z.null(),
@@ -47,7 +47,7 @@ const withoutAssignment = {
 const noLecture = { lectureId: z.null() };
 
 /** 来源决定哪些归属字段有意义。历史作业单元在响应投影时归一。 */
-export const attemptOwnershipSchema = z.discriminatedUnion("sourceType", [
+const attemptOwnershipSchema = z.discriminatedUnion("sourceType", [
   z.object({
     sourceType: z.literal("assignment"),
     assignmentId: z.uuid(),
@@ -103,5 +103,5 @@ export const attemptSummarySchema = z.discriminatedUnion("sourceType", [
 export type AttemptStatus = z.infer<typeof attemptStatusSchema>;
 export type AttemptId = z.infer<typeof attemptIdSchema>;
 export type AttemptSource = z.infer<typeof attemptSourceSchema>;
-export type AttemptOwnership = z.infer<typeof attemptOwnershipSchema>;
+type AttemptOwnership = z.infer<typeof attemptOwnershipSchema>;
 export type AttemptSummary = z.infer<typeof attemptSummarySchema>;

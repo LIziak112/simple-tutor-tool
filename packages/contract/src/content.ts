@@ -8,7 +8,14 @@ import {
 } from "./material.ts";
 import { practiceRecommendationSchema } from "./practice-workflow.ts";
 import { rubricSchema } from "./rubric.ts";
-import { teachingPackSchema } from "./teaching-pack.ts";
+
+export const teachingPackSchema = z.strictObject({
+  formatVersion: z.literal(1).default(1),
+  name: z.string().min(1, "teachingPack.name 不能为空"),
+  version: z.string().min(1, "teachingPack.version 不能为空").default("1"),
+  directives: z.array(z.string().min(1)).default([]),
+  validators: z.array(z.string().min(1)).default([]),
+});
 
 /**
  * 内容契约（DSL v2）：练习题、讲义、单元与解析结果的权威数据结构。
@@ -182,7 +189,7 @@ export const optionSchema = z.object({
  * matching 干扰选项在池内、学生可选，选错是答案错误而非形状错误）；allowRepeat
  * 缺省 false（同一选项不得被多槽占用，七选五默认即够）。
  */
-export const matchingOptionSchema = z.object({
+const matchingOptionSchema = z.object({
   id: z.string().min(1),
   text: z.string(),
   distractor: z.boolean().default(false),
@@ -255,7 +262,7 @@ export type MatchingOptionsStudent = z.infer<
   typeof matchingOptionsStudentSchema
 >;
 /** ordering 学生面排序项（教师全量 orderingItemSchema 的剥离变体） */
-export type OrderingItemStudent = z.infer<typeof orderingItemStudentSchema>;
+type OrderingItemStudent = z.infer<typeof orderingItemStudentSchema>;
 /** matching 槽位行（id + 材料槽位序 ordinal，审查 P2-2） */
 export type MatchingSlot = z.infer<typeof matchingSlotSchema>;
 
@@ -267,7 +274,7 @@ export type MatchingSlot = z.infer<typeof matchingSlotSchema>;
  * - judge：value 为布尔语义值（DSL 写法 `[[正确]]`/`[[错误]]` 由解析器映射）；
  * - final：solve/apply/find-error 手写题可选的"最终答案"文本，用于自动判分；未提供时该题交由教师批改。
  */
-export const fillAnswersSchema = z.object({
+const fillAnswersSchema = z.object({
   kind: z.literal("fill"),
   blanks: z.array(z.array(z.string().min(1))),
 });
@@ -277,17 +284,17 @@ export const choiceAnswersSchema = z.object({
   index: z.number().int().min(0),
 });
 
-export const multiAnswersSchema = z.object({
+const multiAnswersSchema = z.object({
   kind: z.literal("multi"),
   indexes: z.array(z.number().int().min(0)).min(1),
 });
 
-export const judgeAnswersSchema = z.object({
+const judgeAnswersSchema = z.object({
   kind: z.literal("judge"),
   value: z.boolean(),
 });
 
-export const finalAnswersSchema = z.object({
+const finalAnswersSchema = z.object({
   kind: z.literal("final"),
   answer: z.string(),
 });
@@ -299,7 +306,7 @@ export const finalAnswersSchema = z.object({
  * answers 允许缺省**（无参考答案题：reference_self 不成立，行策略落 manual_only，
  * §5.6）。word-min/word-max 只是作答提示，不进参考结构。
  */
-export const responseAnswersSchema = z.object({
+const responseAnswersSchema = z.object({
   kind: z.literal("response"),
   referenceMd: z.string().min(1),
   variantsMd: z.array(z.string().min(1)).optional(),
@@ -487,7 +494,7 @@ export const unitSchema = z.object({
 });
 
 /** 讲义目录项：只收 H2/H3（H1 用于切分多篇讲义，H4 以下不进目录） */
-export const lectureHeadingSchema = z.object({
+const lectureHeadingSchema = z.object({
   level: z.union([z.literal(2), z.literal(3)]),
   text: z.string().min(1),
 });
@@ -565,7 +572,7 @@ export const parsedDocumentSchema = z.object({
 
 export type QuestionType = z.infer<typeof questionTypeSchema>;
 export type DocumentKind = z.infer<typeof documentKindSchema>;
-export type QuestionOption = z.infer<typeof optionSchema>;
+type QuestionOption = z.infer<typeof optionSchema>;
 export type QuestionAnswers = z.infer<typeof questionAnswersSchema>;
 export type Question = z.infer<typeof questionSchema>;
 export type QuestionPublic = z.infer<typeof questionPublicSchema>;

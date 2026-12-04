@@ -78,27 +78,27 @@ const clientTsSchema = z
 const questionIdSchema = z.string().min(1, "questionId 不能为空");
 
 /** 进入答题页/开始一次作答会话（每次进入答题页一条） */
-export const attemptStartEventSchema = z.object({
+const attemptStartEventSchema = z.object({
   type: z.literal("attempt_start"),
   clientTs: clientTsSchema,
 });
 
 /** 题目进入视口（每题首次进入报一次） */
-export const questionViewEventSchema = z.object({
+const questionViewEventSchema = z.object({
   type: z.literal("question_view"),
   clientTs: clientTsSchema,
   questionId: questionIdSchema,
 });
 
 /** 题目获得焦点（「当前聚焦题」= 最近交互的题，视口占比最大兜底，§5.5） */
-export const questionFocusEventSchema = z.object({
+const questionFocusEventSchema = z.object({
   type: z.literal("question_focus"),
   clientTs: clientTsSchema,
   questionId: questionIdSchema,
 });
 
 /** 题目失去焦点（跨题切换时由前端显式补发，服务端也按隐式切换处理） */
-export const questionBlurEventSchema = z.object({
+const questionBlurEventSchema = z.object({
   type: z.literal("question_blur"),
   clientTs: clientTsSchema,
   questionId: questionIdSchema,
@@ -109,7 +109,7 @@ export const questionBlurEventSchema = z.object({
  * 是学生自己的输入而非标准答案）。from 缺省 = 首次作答（无前值）；
  * to 缺省 = 清空（本地存草稿时可能先清后填，不强制）。
  */
-export const answerChangeEventSchema = z.object({
+const answerChangeEventSchema = z.object({
   type: z.literal("answer_change"),
   clientTs: clientTsSchema,
   questionId: questionIdSchema,
@@ -118,7 +118,7 @@ export const answerChangeEventSchema = z.object({
 });
 
 /** 打开第 index 条提示（只存序号，提示内容按需下发是 T2.11 的事） */
-export const hintOpenEventSchema = z.object({
+const hintOpenEventSchema = z.object({
   type: z.literal("hint_open"),
   clientTs: clientTsSchema,
   questionId: questionIdSchema,
@@ -127,7 +127,7 @@ export const hintOpenEventSchema = z.object({
 });
 
 /** 一批手写笔画结束（只存本批笔画数；笔迹本体走 T2.8 multipart 通道） */
-export const inkStrokeBatchEventSchema = z.object({
+const inkStrokeBatchEventSchema = z.object({
   type: z.literal("ink_stroke_batch"),
   clientTs: clientTsSchema,
   questionId: questionIdSchema,
@@ -136,19 +136,19 @@ export const inkStrokeBatchEventSchema = z.object({
 });
 
 /** 页面隐藏（visibilitychange → hidden；隐藏期间不计时，服务端口径） */
-export const pageHiddenEventSchema = z.object({
+const pageHiddenEventSchema = z.object({
   type: z.literal("page_hidden"),
   clientTs: clientTsSchema,
 });
 
 /** 页面重新可见（visibilitychange → visible） */
-export const pageVisibleEventSchema = z.object({
+const pageVisibleEventSchema = z.object({
   type: z.literal("page_visible"),
   clientTs: clientTsSchema,
 });
 
 /** 交卷（前端在 POST submit 之前上报；服务端计算用时的截止事件） */
-export const submitEventSchema = z.object({
+const submitEventSchema = z.object({
   type: z.literal("submit"),
   clientTs: clientTsSchema,
 });
@@ -159,7 +159,7 @@ export const submitEventSchema = z.object({
  * 统计逐题用时与提交节奏，与整卷 submit 的截止语义互补）。attempt 域
  * （POST /api/student/attempts/:id/events）。
  */
-export const questionSubmitEventSchema = z.object({
+const questionSubmitEventSchema = z.object({
   type: z.literal("question_submit"),
   clientTs: clientTsSchema,
   questionId: questionIdSchema,
@@ -174,7 +174,7 @@ export const questionSubmitEventSchema = z.object({
  * 让旧前端多活几天），**新客户端不再产生**（改发 directive_interact）；读侧把
  * 存量行归一为 directive_interact{action:"open"}。
  */
-export const lectureExpandEventSchema = z.object({
+const lectureExpandEventSchema = z.object({
   type: z.literal("lecture_expand"),
   clientTs: clientTsSchema,
   /** 讲义 id（lectures.id） */
@@ -214,14 +214,14 @@ const viewIdSchema = z.string().min(1, "viewId 不能为空").max(64);
  * （先到的先入队），服务端聚合按「重复 hidden 忽略」容错（与 active-time
  * 规则 3 同构），前端不做防重锁（§5.0-A4）。
  */
-export const lectureVisibleEventSchema = z.object({
+const lectureVisibleEventSchema = z.object({
   type: z.literal("lecture_visible"),
   clientTs: clientTsSchema,
   lectureId: lectureIdSchema,
   viewId: viewIdSchema,
 });
 
-export const lectureHiddenEventSchema = z.object({
+const lectureHiddenEventSchema = z.object({
   type: z.literal("lecture_hidden"),
   clientTs: clientTsSchema,
   lectureId: lectureIdSchema,
@@ -236,12 +236,12 @@ export const lectureHiddenEventSchema = z.object({
  * 服务不可达的时段不标 offline。scope 创建时若已离线主动补一条
  * net_offline（离线打开 PWA 壳没有翻转事件可听）。
  */
-export const netOfflineEventSchema = z.object({
+const netOfflineEventSchema = z.object({
   type: z.literal("net_offline"),
   clientTs: clientTsSchema,
 });
 
-export const netOnlineEventSchema = z.object({
+const netOnlineEventSchema = z.object({
   type: z.literal("net_online"),
   clientTs: clientTsSchema,
 });
@@ -253,12 +253,12 @@ export const netOnlineEventSchema = z.object({
  * 秒级阈值会系统性低估阅读时长）；每个空闲期只一对。只供新指标扣减，
  * **不进 activeSec 计算**（既有 26 条时间规则用例锁定口径零变化）。
  */
-export const idleStartEventSchema = z.object({
+const idleStartEventSchema = z.object({
   type: z.literal("idle_start"),
   clientTs: clientTsSchema,
 });
 
-export const idleEndEventSchema = z.object({
+const idleEndEventSchema = z.object({
   type: z.literal("idle_end"),
   clientTs: clientTsSchema,
 });
@@ -268,7 +268,7 @@ export const idleEndEventSchema = z.object({
  * 「当前聚焦题 = 视口占比最大」对称；替代滚动深度（折叠架构下百分比会倒退，
  * 方案 §6）。事件量 = 标题数，节流天然满足。
  */
-export const lectureSectionFocusEventSchema = z.object({
+const lectureSectionFocusEventSchema = z.object({
   type: z.literal("lecture_section_focus"),
   clientTs: clientTsSchema,
   lectureId: lectureIdSchema,
@@ -279,7 +279,7 @@ export const lectureSectionFocusEventSchema = z.object({
 });
 
 /** 目录跳转（页面层目录点击注入）；headingIndex 口径同 lecture_section_focus */
-export const lectureTocJumpEventSchema = z.object({
+const lectureTocJumpEventSchema = z.object({
   type: z.literal("lecture_toc_jump"),
   clientTs: clientTsSchema,
   lectureId: lectureIdSchema,
@@ -305,7 +305,7 @@ const directiveNameSchema = z.string().min(1, "name 不能为空");
 const directiveIndexSchema = z.number().int().min(0);
 
 /** host=lecture：讲义域（讲义端点接收） */
-export const directiveInteractLectureToggleEventSchema = z.object({
+const directiveInteractLectureToggleEventSchema = z.object({
   type: z.literal("directive_interact"),
   clientTs: clientTsSchema,
   host: z.literal("lecture"),
@@ -317,7 +317,7 @@ export const directiveInteractLectureToggleEventSchema = z.object({
   lectureUpdatedAt: lectureUpdatedAtSchema,
 });
 
-export const directiveInteractLectureRevealEventSchema = z.object({
+const directiveInteractLectureRevealEventSchema = z.object({
   type: z.literal("directive_interact"),
   clientTs: clientTsSchema,
   host: z.literal("lecture"),
@@ -332,7 +332,7 @@ export const directiveInteractLectureRevealEventSchema = z.object({
 });
 
 /** host=question：答题页提示解锁（attempt 端点接收；与 hint_open 服务端直记一一配对） */
-export const directiveInteractQuestionEventSchema = z.object({
+const directiveInteractQuestionEventSchema = z.object({
   type: z.literal("directive_interact"),
   clientTs: clientTsSchema,
   host: z.literal("question"),
@@ -343,7 +343,7 @@ export const directiveInteractQuestionEventSchema = z.object({
 });
 
 /** host=result：结果页复盘（attempt 端点接收；补齐「错后有没有看解析」缺口） */
-export const directiveInteractResultEventSchema = z.object({
+const directiveInteractResultEventSchema = z.object({
   type: z.literal("directive_interact"),
   clientTs: clientTsSchema,
   host: z.literal("result"),
@@ -355,7 +355,7 @@ export const directiveInteractResultEventSchema = z.object({
 });
 
 /** 讲义域 directive_interact（open/close 与 reveal 两形态） */
-export const directiveInteractLectureEventSchema = z.discriminatedUnion(
+const directiveInteractLectureEventSchema = z.discriminatedUnion(
   "action",
   [
     directiveInteractLectureToggleEventSchema,
@@ -364,7 +364,7 @@ export const directiveInteractLectureEventSchema = z.discriminatedUnion(
 );
 
 /** directive_interact 全量联合（按 host 分支；reveal 仅 lecture 且带 step，§5.0-B8） */
-export const directiveInteractEventSchema = z.discriminatedUnion("host", [
+const directiveInteractEventSchema = z.discriminatedUnion("host", [
   directiveInteractLectureEventSchema,
   directiveInteractQuestionEventSchema,
   directiveInteractResultEventSchema,
@@ -374,7 +374,7 @@ export const directiveInteractEventSchema = z.discriminatedUnion("host", [
  * 手写编辑批次（橡皮/撤销/重做/清空的聚合计数，与 ink_stroke_batch 同一
  * 防抖窗口聚合，页面层注入）：四个计数一条事件，杜绝逐操作上报。
  */
-export const inkEditBatchEventSchema = z.object({
+const inkEditBatchEventSchema = z.object({
   type: z.literal("ink_edit_batch"),
   clientTs: clientTsSchema,
   questionId: questionIdSchema,
@@ -389,7 +389,7 @@ export const inkEditBatchEventSchema = z.object({
 });
 
 /** 手写全屏进出（一个事件带布尔，不拆 enter/exit；页面层注入） */
-export const inkFullscreenEventSchema = z.object({
+const inkFullscreenEventSchema = z.object({
   type: z.literal("ink_fullscreen"),
   clientTs: clientTsSchema,
   questionId: questionIdSchema,
@@ -405,7 +405,7 @@ export const inkFullscreenEventSchema = z.object({
  * strokes 为同步后正文笔画数（只存计数，不存笔迹本体——同 ink_stroke_batch
  * 口径）；首版前 revision=0 的「尚未同步」不构成事件。
  */
-export const noteSyncEventSchema = z.object({
+const noteSyncEventSchema = z.object({
   type: z.literal("note_sync"),
   clientTs: clientTsSchema,
   questionId: questionIdSchema,
@@ -424,7 +424,7 @@ export const noteSyncEventSchema = z.object({
  * questionId+editor 即可读出使用区间；整页纸面（paper）维度不重报——其进出
  * 已有 ink_fullscreen 信号。
  */
-export const editorToggleEventSchema = z.object({
+const editorToggleEventSchema = z.object({
   type: z.literal("editor_toggle"),
   clientTs: clientTsSchema,
   questionId: questionIdSchema,
@@ -510,8 +510,8 @@ const eventDeliverySchema = z.object({
 const lectureEventDeliverySchema = eventDeliverySchema.extend({
   lectureId: z.uuid(),
 });
-export type EventDelivery = z.infer<typeof eventDeliverySchema>;
-export type LectureEventDelivery = z.infer<typeof lectureEventDeliverySchema>;
+type EventDelivery = z.infer<typeof eventDeliverySchema>;
+type LectureEventDelivery = z.infer<typeof lectureEventDeliverySchema>;
 
 /**
  * POST /api/student/attempts/:id/events 请求体（1–200 条，逐条校验 type/payload）。
@@ -555,7 +555,7 @@ export const learningEventBatchDataSchema = z.object({
 
 // ---------- 推断类型导出 ----------
 
-export type LearningEventType = z.infer<typeof learningEventTypeSchema>;
+type LearningEventType = z.infer<typeof learningEventTypeSchema>;
 export type AttemptEvent = z.infer<typeof attemptEventSchema>;
 export type LectureEvent = z.infer<typeof lectureEventSchema>;
 export type LearningEvent = AttemptEvent | LectureEvent;

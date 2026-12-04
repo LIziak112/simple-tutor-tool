@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { attemptActivitySchema } from "./attempt-activity.ts";
-import { attemptScoreSummarySchema } from "./attempt-score-summary.ts";
-import { attemptWriteProofFields } from "./attempt-session.ts";
-import { attemptSettlementProgressSchema } from "./attempt-settlement-progress.ts";
+import {
+  attemptSettlementSchema,
+  attemptWriteProofFields,
+} from "./attempt-session.ts";
 import { questionRevisionIdSchema } from "./attempt-submission.ts";
 import { attemptSummarySchema } from "./attempt-summary.ts";
 import {
@@ -44,28 +45,23 @@ import {
   studentUnitAttemptSummarySchema,
 } from "./student-course-api.ts";
 
-export * from "./attempt-context.ts";
-export {
-  ATTEMPT_QUESTION_LIMIT_EXCEEDED,
-  attemptErrorCodeSchema,
-} from "./attempt-errors.ts";
-export { attemptScoreSummarySchema } from "./attempt-score-summary.ts";
-export {
-  ATTEMPT_SUBMIT_MAX_QUESTIONS,
-  type AttemptAnswerConflictCurrent,
-  type AttemptSubmitRequest,
-  type AttemptSubmitRevision,
-  attemptAnswerConflictCurrentSchema,
-  attemptSubmissionConflictSchema,
-  attemptSubmitRequestSchema,
-  attemptSubmitRevisionSchema,
-  type LessonQuestionSubmitRequest,
-  lessonQuestionSubmitRequestSchema,
-  questionRevisionIdSchema,
-  type SubmitEvidenceDeclaration,
-  submitEvidenceDeclarationSchema,
-} from "./attempt-submission.ts";
-export * from "./attempt-summary.ts";
+const attemptSettlementProgressSchema = z.strictObject({
+  settlements: z.array(attemptSettlementSchema),
+  nextQuestionId: z.string().min(1).nullable(),
+  membership: z.record(z.string(), z.number().int().positive()),
+});
+
+const attemptScoreSummarySchema = z.object({
+  total: z.number().int().min(0),
+  answered: z.number().int().min(0),
+  correct: z.number().int().min(0),
+  wrong: z.number().int().min(0),
+  pending: z.number().int().min(0),
+  unanswered: z.number().int().min(0),
+  autoGradable: z.number().int().min(0),
+  scoreFinal: z.number().int().min(0).max(100).nullable(),
+  pendingCount: z.number().int().min(0).nullable(),
+});
 
 /**
  * 作答生命周期契约（T2.6 起为权威定义）：attempt 的创建（幂等）、草稿保存、
@@ -203,7 +199,7 @@ export const wrongScopeSchema = z.object({
     }),
   ),
 });
-export type WrongScope = z.infer<typeof wrongScopeSchema>;
+type WrongScope = z.infer<typeof wrongScopeSchema>;
 
 /**
  * 错题重练标题（师生两端单源格式化；记录卡、答题页来源行、结果页、错题本
@@ -282,7 +278,7 @@ export const wrongPracticeRequestSchema = z
   .superRefine(rejectInconsistentWrongScope);
 
 /** POST /api/student/wrong-practice 响应（新建 wrong 来源 attempt；201） */
-export const wrongPracticeOkSchema = apiOkExtend(attemptStartDataSchema);
+const wrongPracticeOkSchema = apiOkExtend(attemptStartDataSchema);
 
 /**
  * 已解锁的提示条目（T2.11）：草稿视图/结果视图回显、解锁响应共用的最小形态。
@@ -290,7 +286,7 @@ export const wrongPracticeOkSchema = apiOkExtend(attemptStartDataSchema);
  * - text：提示内容（RichMarkdown 渲染）。**只有已解锁（学生自己请求过）的条目携带
  *   text**；未解锁条目的内容绝不进任何学生端响应（AGENTS 第 3 条）。
  */
-export const hintOpenedEntrySchema = z.object({
+const hintOpenedEntrySchema = z.object({
   index: z.number().int().min(0),
   text: z.string(),
 });
@@ -331,7 +327,7 @@ export const studentPaperQuestionSchema = attemptQuestionPublicSchema.partial({
  * assignment 来源按 assignment_units.order 排列（题号全卷连续）；course 来源
  * 恒为单组（单元标题）。T6R.3 起题目来自建卷冻结快照（教师改题库不影响）。
  */
-export const attemptDraftUnitSchema = z.object({
+const attemptDraftUnitSchema = z.object({
   /** 练习单元 id（来自 DSL；wrong 来源为 attemptId——卷无单元语义，仅作分组键） */
   id: z.string().min(1),
   /** 单元标题（当前值；答题页分节标题。wrong 来源恒「错题重练」） */
@@ -527,7 +523,7 @@ export const selfReviewDataSchema = z.object({
 export type SelfReviewData = z.infer<typeof selfReviewDataSchema>;
 
 /** 结果视图的单元分组（T2A.7）：逐题结果按交卷时的单元归属分节（单元序+题序） */
-export const attemptResultUnitSchema = z.object({
+const attemptResultUnitSchema = z.object({
   /** 练习单元 id（来自 DSL） */
   id: z.string().min(1),
   /** 单元标题（当前值；结果页分节标题） */
@@ -852,20 +848,20 @@ export const attemptFlagDataSchema = z.object({
 });
 
 /** 携带创建/取回 attempt 结果的成功响应壳 */
-export const attemptStartOkSchema = apiOkExtend(attemptStartDataSchema);
+const attemptStartOkSchema = apiOkExtend(attemptStartDataSchema);
 /** 携带草稿视图的成功响应壳 */
-export const attemptDraftOkSchema = apiOkExtend(attemptDraftDataSchema);
+const attemptDraftOkSchema = apiOkExtend(attemptDraftDataSchema);
 /** 携带结果视图的成功响应壳 */
-export const attemptResultOkSchema = apiOkExtend(attemptResultDataSchema);
+const attemptResultOkSchema = apiOkExtend(attemptResultDataSchema);
 /** 携带草稿保存回执的成功响应壳 */
 /** 携带提示解锁结果的成功响应壳（hint 是唯一放行的提示内容键） */
-export const hintOpenOkSchema = apiOkExtend(hintOpenDataSchema);
+const hintOpenOkSchema = apiOkExtend(hintOpenDataSchema);
 /** 携带讲练开卷投影的成功响应壳（start/restart 共用；2026-10） */
-export const lessonStartOkSchema = apiOkExtend(lessonStartDataSchema);
+const lessonStartOkSchema = apiOkExtend(lessonStartDataSchema);
 /** 携带讲练落地信息的成功响应壳（三态入口 + 历次；2026-10） */
-export const lessonLandingOkSchema = apiOkExtend(lessonLandingDataSchema);
+const lessonLandingOkSchema = apiOkExtend(lessonLandingDataSchema);
 /** 携带单题提交结果的成功响应壳（当题释放；2026-10） */
-export const lessonQuestionSubmitOkSchema = apiOkExtend(
+const lessonQuestionSubmitOkSchema = apiOkExtend(
   lessonQuestionSubmitDataSchema,
 );
 
@@ -873,16 +869,16 @@ export const lessonQuestionSubmitOkSchema = apiOkExtend(
 
 export type AttemptStartData = z.infer<typeof attemptStartDataSchema>;
 export type AttemptDraftData = z.infer<typeof attemptDraftDataSchema>;
-export type AttemptDraftUnit = z.infer<typeof attemptDraftUnitSchema>;
+type AttemptDraftUnit = z.infer<typeof attemptDraftUnitSchema>;
 /** attempt 视图公开题目（QuestionPublic + questionRevisionId，T6R.3） */
 export type AttemptQuestionPublic = z.infer<typeof attemptQuestionPublicSchema>;
 /** 题目版本引用（T6R.3；随 schema 自 note.ts 移入本文件） */
 /** 试卷题目的可选版本形态（仅通用取卷携带 revisionId） */
 export type AttemptResultQuestion = z.infer<typeof attemptResultQuestionSchema>;
 export type AttemptFlagData = z.infer<typeof attemptFlagDataSchema>;
-export type AttemptResultUnit = z.infer<typeof attemptResultUnitSchema>;
-export type AttemptScoreSummary = z.infer<typeof attemptScoreSummarySchema>;
-export type AttemptResultData = z.infer<typeof attemptResultDataSchema>;
+type AttemptResultUnit = z.infer<typeof attemptResultUnitSchema>;
+type AttemptScoreSummary = z.infer<typeof attemptScoreSummarySchema>;
+type AttemptResultData = z.infer<typeof attemptResultDataSchema>;
 export type AttemptAnswerSaveRequest = z.infer<
   typeof attemptAnswerSaveRequestSchema
 >;
@@ -912,3 +908,13 @@ export type LessonQuestionSubmitData = z.infer<
  * 本文件的 AttemptStatus（库三态）与 assignment.ts 的 AssignmentStatus（学生端
  * 四态）在此声明对应关系，避免两处枚举各自漂移。
  */
+
+export const attemptSettlementResultSchema = z.strictObject({
+  settlement: attemptSettlementSchema,
+  questions: z.array(attemptResultQuestionSchema),
+  answersReleased: z.boolean(),
+  questionNos: z.record(z.string(), z.number().int().positive()),
+});
+export type AttemptSettlementResult = z.infer<
+  typeof attemptSettlementResultSchema
+>;

@@ -23,8 +23,8 @@ export const REVIEW_V2_SECTIONS = {
     { key: "revisions", title: "修改建议" },
   ],
 } as const;
-export const reviewV2ProfileSchema = z.enum(["objective", "essay"]);
-export const reviewV2ScopeSchema = z.discriminatedUnion("kind", [
+const reviewV2ProfileSchema = z.enum(["objective", "essay"]);
+const reviewV2ScopeSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("attempt") }),
   z.strictObject({
     kind: z.literal("settlement"),
@@ -95,7 +95,7 @@ const base = {
   snapshotVersion: z.string().min(1),
   capturedAt: z.string().min(1),
 };
-export const reviewV2SnapshotSchema = z.discriminatedUnion("kind", [
+const reviewV2SnapshotSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     ...base,
     kind: z.literal("questions"),
@@ -127,7 +127,7 @@ export const reviewV2SnapshotSchema = z.discriminatedUnion("kind", [
       .max(1000),
   }),
 ]);
-export const reviewV2TaskStatusSchema = z.enum([
+const reviewV2TaskStatusSchema = z.enum([
   "blocked",
   "created",
   "claimed",
@@ -135,7 +135,7 @@ export const reviewV2TaskStatusSchema = z.enum([
   "paused",
   "cancelled",
 ]);
-export const reviewV2TaskPublicSchema = z.strictObject({
+const reviewV2TaskPublicSchema = z.strictObject({
   id: z.uuid(),
   kind: z.enum(["questions", "summary"]),
   status: reviewV2TaskStatusSchema,
@@ -156,9 +156,9 @@ export const reviewV2RunPublicSchema = z.strictObject({
 });
 export type ReviewV2Scope = z.infer<typeof reviewV2ScopeSchema>;
 export type ReviewV2Create = z.infer<typeof reviewV2CreateSchema>;
-export type ReviewV2Report = z.infer<typeof reviewV2ReportSchema>;
-export type ReviewV2Snapshot = z.infer<typeof reviewV2SnapshotSchema>;
-export type ReviewV2Question = z.infer<typeof questionSchema>;
+type ReviewV2Report = z.infer<typeof reviewV2ReportSchema>;
+type ReviewV2Snapshot = z.infer<typeof reviewV2SnapshotSchema>;
+type ReviewV2Question = z.infer<typeof questionSchema>;
 export type ReviewV2RunPublic = z.infer<typeof reviewV2RunPublicSchema>;
 export const reviewV2PreviewSchema = z.strictObject({
   schemaVersion: z.literal(2),

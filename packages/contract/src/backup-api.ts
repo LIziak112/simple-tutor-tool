@@ -119,13 +119,13 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
   });
 }
 
-export const backupSnapshotListOkSchema = apiOkExtend(
+const backupSnapshotListOkSchema = apiOkExtend(
   backupSnapshotListDataSchema,
 );
-export const backupRestoreOkSchema = apiOkExtend(backupRestoreResultSchema);
+const backupRestoreOkSchema = apiOkExtend(backupRestoreResultSchema);
 
 // ---------- 推断类型导出 ----------
 
-export type BackupSnapshot = z.infer<typeof backupSnapshotSchema>;
+type BackupSnapshot = z.infer<typeof backupSnapshotSchema>;
 export type BackupSnapshotList = z.infer<typeof backupSnapshotListDataSchema>;
 export type BackupRestoreResult = z.infer<typeof backupRestoreResultSchema>;

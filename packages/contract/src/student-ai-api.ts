@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { questionRevisionIdSchema } from "./attempt.ts";
+import { questionRevisionIdSchema } from "./attempt-submission.ts";
 import {
   AI_API_KEY_MAX_CHARS,
   AI_BATCH_MAX_QUESTIONS,
@@ -132,7 +132,7 @@ export const aiTaskCreateRequestSchema = z
   .strict();
 export type AiTaskCreateRequest = z.infer<typeof aiTaskCreateRequestSchema>;
 
-export const aiTaskOkSchema = apiOkExtend(aiTaskPublicSchema);
+const aiTaskOkSchema = apiOkExtend(aiTaskPublicSchema);
 
 // ---------- POST /api/student/ai/tasks/:id/update-pending ----------
 
@@ -170,7 +170,7 @@ export const aiTaskFollowupDataSchema = z
   })
   .strict();
 export type AiTaskFollowupData = z.infer<typeof aiTaskFollowupDataSchema>;
-export const aiTaskFollowupOkSchema = apiOkExtend(aiTaskFollowupDataSchema);
+const aiTaskFollowupOkSchema = apiOkExtend(aiTaskFollowupDataSchema);
 
 // ---------- POST /api/student/ai/tasks/:id/share ----------
 
@@ -194,7 +194,7 @@ export const aiTaskShareDataSchema = z
   })
   .strict();
 export type AiTaskShareData = z.infer<typeof aiTaskShareDataSchema>;
-export const aiTaskShareOkSchema = apiOkExtend(aiTaskShareDataSchema);
+const aiTaskShareOkSchema = apiOkExtend(aiTaskShareDataSchema);
 
 /**
  * 票据撤销（DELETE /api/student/ai/tasks/:id/share，SAI-28）：撤销该任务全部
@@ -211,7 +211,7 @@ export const aiTaskShareRevokeDataSchema = z
 // ---------- GET /api/student/ai/tasks（分页） ----------
 
 /** 分页游标：不透明字符串 token（服务端签发/校验），不接受任意查询结构 */
-export const aiTaskListCursorSchema = z
+const aiTaskListCursorSchema = z
   .string()
   .regex(/^[A-Za-z0-9_-]{1,128}$/, "分页游标格式非法");
 
@@ -241,7 +241,7 @@ export const aiTaskListDataSchema = z
   })
   .strict();
 export type AiTaskListData = z.infer<typeof aiTaskListDataSchema>;
-export const aiTaskListOkSchema = apiOkExtend(aiTaskListDataSchema);
+const aiTaskListOkSchema = apiOkExtend(aiTaskListDataSchema);
 
 /** GET /api/student/ai/tasks/:id 响应 data：任务 + 对话 + facts（学生投影，无 detail） */
 export const aiTaskDetailDataSchema = z
@@ -252,7 +252,7 @@ export const aiTaskDetailDataSchema = z
   })
   .strict();
 export type AiTaskDetailData = z.infer<typeof aiTaskDetailDataSchema>;
-export const aiTaskDetailOkSchema = apiOkExtend(aiTaskDetailDataSchema);
+const aiTaskDetailOkSchema = apiOkExtend(aiTaskDetailDataSchema);
 
 // ---------- GET /api/student/ai/queue-summary ----------
 
@@ -268,7 +268,7 @@ export const aiQueueSummaryDataSchema = z
   })
   .strict();
 export type AiQueueSummaryData = z.infer<typeof aiQueueSummaryDataSchema>;
-export const aiQueueSummaryOkSchema = apiOkExtend(aiQueueSummaryDataSchema);
+const aiQueueSummaryOkSchema = apiOkExtend(aiQueueSummaryDataSchema);
 
 // ---------- POST /api/student/ai/tasks/:id/materials（multipart） ----------
 
@@ -282,7 +282,7 @@ export const aiMaterialUploadReceiptDataSchema = z
 export type AiMaterialUploadReceiptData = z.infer<
   typeof aiMaterialUploadReceiptDataSchema
 >;
-export const aiMaterialUploadReceiptOkSchema = apiOkExtend(
+const aiMaterialUploadReceiptOkSchema = apiOkExtend(
   aiMaterialUploadReceiptDataSchema,
 );
 
@@ -361,7 +361,7 @@ export const aiConnectionListDataSchema = z
   })
   .strict();
 export type AiConnectionListData = z.infer<typeof aiConnectionListDataSchema>;
-export const aiConnectionListOkSchema = apiOkExtend(aiConnectionListDataSchema);
+const aiConnectionListOkSchema = apiOkExtend(aiConnectionListDataSchema);
 
 /**
  * 连接创建响应 data：credential 仅 mcp 创建/重置时非 null（明文 token 一次性）；
@@ -376,7 +376,7 @@ export const aiConnectionCreateDataSchema = z
 export type AiConnectionCreateData = z.infer<
   typeof aiConnectionCreateDataSchema
 >;
-export const aiConnectionCreateOkSchema = apiOkExtend(
+const aiConnectionCreateOkSchema = apiOkExtend(
   aiConnectionCreateDataSchema,
 );
 
@@ -389,7 +389,7 @@ export const aiConnectionTestDataSchema = z
   })
   .strict();
 export type AiConnectionTestData = z.infer<typeof aiConnectionTestDataSchema>;
-export const aiConnectionTestOkSchema = apiOkExtend(aiConnectionTestDataSchema);
+const aiConnectionTestOkSchema = apiOkExtend(aiConnectionTestDataSchema);
 
 /** 保存前诊断：可显式传入新密钥，或引用本人连接的原密钥。 */
 const aiConnectionDiagnosticInputSchema = z
@@ -438,7 +438,7 @@ export const aiConnectionModelsDataSchema = z
 export type AiConnectionModelsData = z.infer<
   typeof aiConnectionModelsDataSchema
 >;
-export const aiConnectionModelsOkSchema = apiOkExtend(
+const aiConnectionModelsOkSchema = apiOkExtend(
   aiConnectionModelsDataSchema,
 );
 
@@ -447,7 +447,7 @@ export const aiConnectionProbeDataSchema = aiConnectionTestDataSchema.extend({
   durationMs: z.number().int().min(0),
 });
 export type AiConnectionProbeData = z.infer<typeof aiConnectionProbeDataSchema>;
-export const aiConnectionProbeOkSchema = apiOkExtend(
+const aiConnectionProbeOkSchema = apiOkExtend(
   aiConnectionProbeDataSchema,
 );
 
@@ -461,7 +461,7 @@ export const aiShareAccessStatusDataSchema = z
 export type AiShareAccessStatusData = z.infer<
   typeof aiShareAccessStatusDataSchema
 >;
-export const aiShareAccessStatusOkSchema = apiOkExtend(
+const aiShareAccessStatusOkSchema = apiOkExtend(
   aiShareAccessStatusDataSchema,
 );
 
@@ -471,7 +471,7 @@ export const aiShareAccessStatusOkSchema = apiOkExtend(
  */
 export const aiConnectionPatchDataSchema = aiConnectionCreateDataSchema;
 export type AiConnectionPatchData = AiConnectionCreateData;
-export const aiConnectionPatchOkSchema = apiOkExtend(
+const aiConnectionPatchOkSchema = apiOkExtend(
   aiConnectionPatchDataSchema,
 );
 
@@ -484,14 +484,14 @@ export const aiConnectionDeleteDataSchema = z
 export type AiConnectionDeleteData = z.infer<
   typeof aiConnectionDeleteDataSchema
 >;
-export const aiConnectionDeleteOkSchema = apiOkExtend(
+const aiConnectionDeleteOkSchema = apiOkExtend(
   aiConnectionDeleteDataSchema,
 );
 
 // ---------- 学生 MCP 工具载荷（/mcp/student，JSON-RPC 参数体） ----------
 
 /** list_my_ai_tasks 条目：待领取任务的只读引用 */
-export const aiMcpTaskRefSchema = z
+const aiMcpTaskRefSchema = z
   .object({
     taskId: z.uuid(),
     attemptId: z.uuid(),
@@ -524,18 +524,18 @@ export const aiMcpSubmitReplyRequestSchema = z
 // ---------- GET /api/public/ai/share/:ticket（无会话，票据即授权） ----------
 
 /** 票据读响应 data 即分享视图本体（与领域层 aiShareViewSchema 同源，非复制） */
-export const aiShareViewDataSchema = aiShareViewSchema;
+const aiShareViewDataSchema = aiShareViewSchema;
 
 // ---------- 批量复盘（B16 预留契约，错误码 AI_BATCH_LIMIT） ----------
 
 /** 批量条目：只收作答与题目定位，逐项可定位结果 */
-export const aiBatchReviewItemSchema = z
+const aiBatchReviewItemSchema = z
   .object({
     attemptId: z.uuid(),
     questionId: z.string().min(1),
   })
   .strict();
-export type AiBatchReviewItem = z.infer<typeof aiBatchReviewItemSchema>;
+type AiBatchReviewItem = z.infer<typeof aiBatchReviewItemSchema>;
 
 export const aiBatchReviewCreateRequestSchema = z
   .object({
@@ -601,7 +601,7 @@ export const aiBatchCreateOkSchema = apiOkExtend(aiBatchCreateDataSchema);
 // ---------- 教师端督学记录（B00 §4.2 教师表；B13 实现接口） ----------
 
 /** 按卷求助记录的任务行（抽屉时间线的轻量形态：无回信正文、无材料图） */
-export const aiTeacherTaskRecordSchema = z
+const aiTeacherTaskRecordSchema = z
   .object({
     taskId: z.uuid(),
     questionId: z.string().min(1),
@@ -628,7 +628,7 @@ export const aiTeacherTaskRecordSchema = z
     facts: z.array(aiTeacherFactSchema),
   })
   .strict();
-export type AiTeacherTaskRecord = z.infer<typeof aiTeacherTaskRecordSchema>;
+type AiTeacherTaskRecord = z.infer<typeof aiTeacherTaskRecordSchema>;
 
 /**
  * GET /api/teacher/attempts/:id/ai-records 响应 data：按卷求助记录抽屉。
@@ -655,7 +655,7 @@ export const aiTeacherAttemptRecordsDataSchema = z
 export type AiTeacherAttemptRecordsData = z.infer<
   typeof aiTeacherAttemptRecordsDataSchema
 >;
-export const aiTeacherAttemptRecordsOkSchema = apiOkExtend(
+const aiTeacherAttemptRecordsOkSchema = apiOkExtend(
   aiTeacherAttemptRecordsDataSchema,
 );
 
@@ -670,6 +670,6 @@ export const aiTeacherTaskDetailDataSchema = z
 export type AiTeacherTaskDetailData = z.infer<
   typeof aiTeacherTaskDetailDataSchema
 >;
-export const aiTeacherTaskDetailOkSchema = apiOkExtend(
+const aiTeacherTaskDetailOkSchema = apiOkExtend(
   aiTeacherTaskDetailDataSchema,
 );

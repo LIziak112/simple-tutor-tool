@@ -5,7 +5,7 @@ export const studentAiDisplayPreferenceSchema = z.object({
   version: z.literal(1).default(1),
   layout: z.enum(["inline", "side", "dialog"]).default("inline"),
 });
-export type StudentAiDisplayPreference = z.infer<
+type StudentAiDisplayPreference = z.infer<
   typeof studentAiDisplayPreferenceSchema
 >;
 export type StudentAiDisplayLayout = StudentAiDisplayPreference["layout"];

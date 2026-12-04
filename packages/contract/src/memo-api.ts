@@ -44,7 +44,7 @@ export const MEMO_METADATA_TOO_LARGE = "MEMO_METADATA_TOO_LARGE";
 export const MEMO_METADATA_LIMIT_MESSAGE =
   "随笔请求或来源元数据过大，请精简后重试";
 /** 单个标签长度上限（字符）与每条标签个数上限 */
-export const MEMO_TAG_MAX = 20;
+const MEMO_TAG_MAX = 20;
 export const MEMO_TAGS_MAX = 5;
 /** 快捷标签只在契约定义，所有输入仍受相同数量与长度限制。 */
 export const MEMO_PRESET_TAGS = [
@@ -83,7 +83,7 @@ export const memoDeviceSchema = z.enum([
 export type MemoDevice = z.infer<typeof memoDeviceSchema>;
 
 /** 语音文件格式（按内容魔数识别；浏览器 MediaRecorder 原格式：Safari mp4/m4a、Chrome webm/ogg） */
-export const memoVoiceFormatSchema = z.enum([
+const memoVoiceFormatSchema = z.enum([
   "webm",
   "mp4",
   "m4a",
@@ -91,11 +91,11 @@ export const memoVoiceFormatSchema = z.enum([
   "wav",
   "mp3",
 ]);
-export type MemoVoiceFormat = z.infer<typeof memoVoiceFormatSchema>;
+type MemoVoiceFormat = z.infer<typeof memoVoiceFormatSchema>;
 
 /** 图片 / 手写格式（与 ::image 媒体管线同一白名单） */
-export const memoImageFormatSchema = z.enum(["png", "jpg", "webp", "gif"]);
-export type MemoImageFormat = z.infer<typeof memoImageFormatSchema>;
+const memoImageFormatSchema = z.enum(["png", "jpg", "webp", "gif"]);
+type MemoImageFormat = z.infer<typeof memoImageFormatSchema>;
 
 export const memoMediaFormatSchema = z.enum([
   ...memoVoiceFormatSchema.options,
@@ -143,7 +143,7 @@ export type MemoAnchor = z.infer<typeof memoAnchorSchema>;
 export const MEMO_ANCHOR_NONE: MemoAnchor = { kind: "none" };
 
 /** 写入口与来源展开后的元数据共用计量；读侧不截断历史记录。 */
-export interface MemoMetadataInput {
+interface MemoMetadataInput {
   readonly anchor?: unknown;
   readonly context?: unknown;
   readonly tags?: unknown;
@@ -163,7 +163,7 @@ export const memoMediaSchema = z.object({
   /** 语音时长（秒，客户端录制时自报；图片为 null） */
   durationSec: z.number().int().nonnegative().nullable(),
 });
-export type MemoMedia = z.infer<typeof memoMediaSchema>;
+type MemoMedia = z.infer<typeof memoMediaSchema>;
 
 /** 一条随笔（列表 / 创建响应 / MCP 共用） */
 export const memoSchema = z.object({
@@ -192,7 +192,7 @@ export const memoSchema = z.object({
 export type Memo = z.infer<typeof memoSchema>;
 
 /** 创建随笔共用字段（文字 JSON 与媒体 multipart 文本字段都按它校验） */
-export const memoCreateBaseSchema = z.object({
+const memoCreateBaseSchema = z.object({
   /** 客户端生成的 UUID；(学生, clientId) 幂等键——离线补传重复只落一行 */
   clientId: z.uuid(),
   context: learningContextSchema.optional(),
@@ -291,8 +291,8 @@ export const memoAgentCreateSchema = z.object({
 });
 export type MemoAgentCreate = z.infer<typeof memoAgentCreateSchema>;
 
-export const memoOkSchema = apiOkExtend(memoSchema);
-export const memoListOkSchema = apiOkExtend(memoListDataSchema);
+const memoOkSchema = apiOkExtend(memoSchema);
+const memoListOkSchema = apiOkExtend(memoListDataSchema);
 
 /** 媒体直出 URL（<audio> / <img> 直接引用；同源 Cookie 鉴权，仅本人） */
 export function memoMediaUrl(memoId: string): string {

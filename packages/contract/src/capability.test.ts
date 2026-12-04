@@ -12,7 +12,7 @@ import {
   questionEvidenceBindingsSchema,
 } from "./capability";
 import { questionTypeSchema } from "./content";
-import { listDirectives } from "./directives";
+import { listDirectives } from "./directives.ts";
 
 /**
  * 能力三面词表与题型桥接表测试（T7.4 / 方案 §4.3）：

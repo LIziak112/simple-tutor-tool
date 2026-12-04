@@ -42,21 +42,21 @@ export const AI_ATTEMPT_REVIEW_PROMPT_VERSION = "attempt-review-prompt-v2";
 // ---------- 作答态与判分态（§3.3：两态分离，互斥四桶） ----------
 
 /** 是否有正式作答（answered=有；unanswered=可证明无；unknown=无法核对） */
-export const aiAttemptAnswerStateSchema = z.enum([
+const aiAttemptAnswerStateSchema = z.enum([
   "answered",
   "unanswered",
   "unknown",
 ]);
 
 /** 判分态：只用最终判定 finalCorrect（教师判定优先；不使用自动判分或 AI 猜测） */
-export const aiAttemptGradingStateSchema = z.enum([
+const aiAttemptGradingStateSchema = z.enum([
   "correct",
   "incorrect",
   "pending",
 ]);
 
 /** 互斥展示桶：正确 / 判错 / 未作答（判分待定且无作答）/ 待批（判分待定且有作答或无法核对） */
-export const aiAttemptDisplayStatusSchema = z.enum([
+const aiAttemptDisplayStatusSchema = z.enum([
   "correct",
   "incorrect",
   "unanswered",
@@ -261,7 +261,7 @@ export const aiAttemptReviewFindingSchema = z
   })
   .strict();
 
-export const aiAttemptReviewPlanItemSchema = z
+const aiAttemptReviewPlanItemSchema = z
   .object({
     /** 关联知识点（快照已有标签或模型建议的关联；后者须在 statement 说明） */
     knowledgePoint: z.string().min(1).nullable(),
@@ -290,7 +290,7 @@ export const aiAttemptReviewReportSchema = z
     limitations: z.array(z.string().min(1)),
   })
   .strict();
-export type AiAttemptReviewReport = z.infer<typeof aiAttemptReviewReportSchema>;
+type AiAttemptReviewReport = z.infer<typeof aiAttemptReviewReportSchema>;
 
 // ---------- 任务状态机与公开视图 ----------
 
@@ -299,7 +299,7 @@ export type AiAttemptReviewReport = z.infer<typeof aiAttemptReviewReportSchema>;
  * 过期惰性回 created（可再领取）兜底，当前没有代码路径写 failed——后续
  * 若加页内派发管线，按交接方案 §7.2 启用（失败落 failed + 学生显式重试）。
  */
-export const aiAttemptReviewStatusSchema = z.enum([
+const aiAttemptReviewStatusSchema = z.enum([
   "created",
   "claimed",
   "replied",
@@ -307,9 +307,9 @@ export const aiAttemptReviewStatusSchema = z.enum([
   "paused",
   "cancelled",
 ]);
-export type AiAttemptReviewStatus = z.infer<typeof aiAttemptReviewStatusSchema>;
+type AiAttemptReviewStatus = z.infer<typeof aiAttemptReviewStatusSchema>;
 
-export const aiAttemptReviewActionSchema = z.enum([
+const aiAttemptReviewActionSchema = z.enum([
   "retry",
   "cancel",
   "archive",
@@ -409,7 +409,7 @@ export const aiAttemptReviewPreviewDataSchema = z
 export type AiAttemptReviewPreviewData = z.infer<
   typeof aiAttemptReviewPreviewDataSchema
 >;
-export const aiAttemptReviewPreviewOkSchema = apiOkExtend(
+const aiAttemptReviewPreviewOkSchema = apiOkExtend(
   aiAttemptReviewPreviewDataSchema,
 );
 
@@ -445,7 +445,7 @@ export const aiAttemptReviewCreateDataSchema = z
 export type AiAttemptReviewCreateData = z.infer<
   typeof aiAttemptReviewCreateDataSchema
 >;
-export const aiAttemptReviewCreateOkSchema = apiOkExtend(
+const aiAttemptReviewCreateOkSchema = apiOkExtend(
   aiAttemptReviewCreateDataSchema,
 );
 
@@ -479,7 +479,7 @@ export const aiAttemptReviewListDataSchema = z
 export type AiAttemptReviewListData = z.infer<
   typeof aiAttemptReviewListDataSchema
 >;
-export const aiAttemptReviewListOkSchema = apiOkExtend(
+const aiAttemptReviewListOkSchema = apiOkExtend(
   aiAttemptReviewListDataSchema,
 );
 
@@ -502,7 +502,7 @@ export const aiAttemptReviewDetailDataSchema = z
 export type AiAttemptReviewDetailData = z.infer<
   typeof aiAttemptReviewDetailDataSchema
 >;
-export const aiAttemptReviewDetailOkSchema = apiOkExtend(
+const aiAttemptReviewDetailOkSchema = apiOkExtend(
   aiAttemptReviewDetailDataSchema,
 );
 

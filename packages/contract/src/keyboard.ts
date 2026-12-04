@@ -69,6 +69,6 @@ export const studentKeyboardBindingsSchema = z
 
 // ---------- 推断类型导出 ----------
 
-export type StudentKeyboardBindings = z.infer<
+type StudentKeyboardBindings = z.infer<
   typeof studentKeyboardBindingsSchema
 >;

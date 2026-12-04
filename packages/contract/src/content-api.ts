@@ -4,12 +4,6 @@ import type {
   courseUpdateRequestSchema,
 } from "./course-metadata.ts";
 
-export {
-  courseCreateRequestSchema,
-  courseOrderSchema,
-  courseDataSchema,
-  courseUpdateRequestSchema,
-} from "./course-metadata.ts";
 
 import { z } from "zod";
 import { enabledCapabilitiesFieldSchema } from "./capability.ts";
@@ -53,7 +47,7 @@ export const IMPORT_MAX_BATCH_BYTES = 10 * 1024 * 1024;
  * 1.5–2 倍，在进入 parseBody（整包进内存）之前按 content-length 拦截（约 30MB），
  * 超出直接 413，不读 body。精确限额（按原文字节合计）仍由服务层校验。
  */
-export const IMPORT_BATCH_BODY_LIMIT = 30 * 1024 * 1024;
+const IMPORT_BATCH_BODY_LIMIT = 30 * 1024 * 1024;
 
 /**
  * POST /api/teacher/import/preview 请求体。
@@ -145,7 +139,7 @@ export const importSummarySchema = z.object({
 // ---------- T2A.3：动作清单（D19）与预览 warning（D18/D19） ----------
 
 /** 导入动作类型（D19 动作清单） */
-export const importActionKindSchema = z.enum([
+const importActionKindSchema = z.enum([
   /** 新增单元 */
   "createUnit",
   /** 更新单元（同 unit id 命中，保留其原文件夹，D18） */
@@ -165,7 +159,7 @@ export const importActionKindSchema = z.enum([
 ]);
 
 /** 更新单元的题目细分（D19）：新增题 / 更新题（version+1）/ 保留题（文件中未出现） */
-export const importUnitQuestionPlanSchema = z.object({
+const importUnitQuestionPlanSchema = z.object({
   /** 文件中出现、库中不存在的题目数（version=1 插入） */
   inserted: z.number().int().min(0),
   /** 文件中出现、库中已存在（含回收站软删，将恢复）的题目数（version+1） */
@@ -181,7 +175,7 @@ export const importUnitQuestionPlanSchema = z.object({
 });
 
 /** 预览动作清单条目（D19：预览必须展示「将发生什么」） */
-export const importActionSchema = z.object({
+const importActionSchema = z.object({
   kind: importActionKindSchema,
   /** 资源标题（单元 title / 讲义 H1 标题） */
   title: z.string().min(1),
@@ -196,7 +190,7 @@ export const importActionSchema = z.object({
 });
 
 /** 预览 warning 的结构化编码（D18/D19；message 为可直接展示的中文） */
-export const importPreviewWarningSchema = z.object({
+const importPreviewWarningSchema = z.object({
   code: z.enum([
     /** 其他文件夹已有同名讲义，确认不是重复导入（D18 讲义） */
     "DUPLICATE_LECTURE_TITLE_IN_OTHER_FOLDER",
@@ -253,7 +247,7 @@ export const importPreviewDataSchema = z.object({
 });
 
 /** 单元导入结果：id 来自 DSL；inserted/updated 互斥（按 unit.id 全局匹配） */
-export const importUnitReportSchema = z.object({
+const importUnitReportSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   inserted: z.boolean(),
@@ -261,7 +255,7 @@ export const importUnitReportSchema = z.object({
 });
 
 /** 讲义导入结果：按 (courseId, title) 匹配替换 markdown；id 为导入时生成的 UUID */
-export const importLectureReportSchema = z.object({
+const importLectureReportSchema = z.object({
   id: z.uuid(),
   title: z.string().min(1),
   inserted: z.boolean(),
@@ -269,7 +263,7 @@ export const importLectureReportSchema = z.object({
 });
 
 /** 题目导入统计：inserted = 新 id 插入（version=1）；updated = id 已存在更新（version+1） */
-export const importQuestionsReportSchema = z.object({
+const importQuestionsReportSchema = z.object({
   inserted: z.number().int().min(0),
   updated: z.number().int().min(0),
 });
@@ -303,7 +297,7 @@ export const importCommitDataSchema = z.object({
 // ---------- tt-06b / QM-05：材料/题组编辑与删除（教师端，片段原文提交） ----------
 
 /** 材料被引用处摘要（修改/删除/跨单元移动的受影响引用报告） */
-export const materialAffectedRefSchema = z.object({
+const materialAffectedRefSchema = z.object({
   /** 引用方类型（material_refs.ownerKind 值域） */
   ownerKind: z.enum(["group", "question"]),
   /** 引用方 id（组 id 或题 id，教师域 DSL id） */
@@ -311,7 +305,7 @@ export const materialAffectedRefSchema = z.object({
   /** 引用序（owner 的 materialRefs 数组下标） */
   refOrder: z.number().int().min(0),
 });
-export type MaterialAffectedRef = z.infer<typeof materialAffectedRefSchema>;
+type MaterialAffectedRef = z.infer<typeof materialAffectedRefSchema>;
 
 /** GET /api/teacher/materials/:id 响应 data（编辑抽屉用；教师侧完整形态含 sourceMd） */
 export const materialDetailSchema = z.object({
@@ -322,7 +316,7 @@ export const materialDetailSchema = z.object({
   version: z.number().int().min(1),
   updatedAt: z.string(),
 });
-export type MaterialDetail = z.infer<typeof materialDetailSchema>;
+type MaterialDetail = z.infer<typeof materialDetailSchema>;
 
 /** PUT /api/teacher/materials/:id 请求体：材料容器片段原文（::::material 围栏完整） */
 export const materialUpdateRequestSchema = z.object({
@@ -356,28 +350,28 @@ export const questionGroupDetailSchema = z.object({
   version: z.number().int().min(1),
   updatedAt: z.string(),
 });
-export type QuestionGroupDetail = z.infer<typeof questionGroupDetailSchema>;
+type QuestionGroupDetail = z.infer<typeof questionGroupDetailSchema>;
 /** PUT /api/teacher/materials/:id 请求体（材料容器片段原文） */
-export type MaterialUpdateRequest = z.infer<typeof materialUpdateRequestSchema>;
+type MaterialUpdateRequest = z.infer<typeof materialUpdateRequestSchema>;
 /** PUT /api/teacher/materials/:id 响应 data */
-export type MaterialUpdateData = z.infer<typeof materialUpdateDataSchema>;
+type MaterialUpdateData = z.infer<typeof materialUpdateDataSchema>;
 /** DELETE /api/teacher/materials/:id 响应 data */
-export type MaterialDeleteData = z.infer<typeof materialDeleteDataSchema>;
+type MaterialDeleteData = z.infer<typeof materialDeleteDataSchema>;
 /** PUT /api/teacher/groups/:id 请求体（组容器片段原文） */
-export type QuestionGroupUpdateRequest = z.infer<
+type QuestionGroupUpdateRequest = z.infer<
   typeof questionGroupUpdateRequestSchema
 >;
 /** PUT /api/teacher/groups/:id 响应 data */
-export type QuestionGroupUpdateData = z.infer<
+type QuestionGroupUpdateData = z.infer<
   typeof questionGroupUpdateDataSchema
 >;
 /** DELETE /api/teacher/groups/:id 响应 data */
-export type QuestionGroupDeleteData = z.infer<
+type QuestionGroupDeleteData = z.infer<
   typeof questionGroupDeleteDataSchema
 >;
 
 /** PUT /api/teacher/groups/:id 请求体：组容器片段原文 */
-export const questionGroupUpdateRequestSchema = z.object({
+const questionGroupUpdateRequestSchema = z.object({
   sourceMd: z.string().min(1, "sourceMd 不能为空"),
 });
 
@@ -520,7 +514,7 @@ export const contentTreeQuestionSchema = z.object({
 });
 
 /** 内容树中的讲义节点：标题 + 更新时间（讲义无题目，不挂题目摘要） */
-export const contentTreeLectureSchema = z.object({
+const contentTreeLectureSchema = z.object({
   /** 讲义 id（导入时生成的 UUID） */
   id: z.uuid(),
   title: z.string().min(1),
@@ -529,7 +523,7 @@ export const contentTreeLectureSchema = z.object({
 });
 
 /** 内容树中的练习单元节点：展开显示题目摘要表 */
-export const contentTreeUnitSchema = z.object({
+const contentTreeUnitSchema = z.object({
   /** 单元 id（来自 DSL） */
   id: z.string().min(1),
   title: z.string().min(1),
@@ -542,7 +536,7 @@ export const contentTreeUnitSchema = z.object({
 });
 
 /** 内容树中的课程节点：教师端内容页的顶层分组 */
-export const contentTreeCourseSchema = z.object({
+const contentTreeCourseSchema = z.object({
   id: z.uuid(),
   title: z.string().min(1),
   /** 课程下的讲义列表（order 升序） */
@@ -561,7 +555,7 @@ export const contentTreeOkSchema = apiOkExtend(contentTreeSchema);
 
 // ---------- T1.12：单条编辑 / 删除 / 排序 / 课程 CRUD ----------
 
-export const libraryQuestionRefSchema = z.object({
+const libraryQuestionRefSchema = z.object({
   /** 题目 ID（来自 DSL，仅在单元内唯一）。 */
   id: z.string().min(1),
   /** 所属资源库单元 ID。 */
@@ -658,7 +652,7 @@ export const lectureUpdateDataSchema = z.object({
 });
 
 /** POST /api/teacher/reorder 请求体：ids 为该 kind 下本次排序作用域内实体的完整新顺序 */
-export const reorderKindSchema = z.enum([
+const reorderKindSchema = z.enum([
   "question",
   "lecture",
   "unit",
@@ -707,7 +701,7 @@ export const studentLectureSummarySchema = z.object({
  * order 排序）。同一讲义在多个分组中重复出现是设计行为（分组视图各自完整）；
  * 跨课程去重由 lectures 字段承担（并集只列一次）。
  */
-export const studentLectureCourseGroupSchema = z.object({
+const studentLectureCourseGroupSchema = z.object({
   courseId: z.uuid(),
   courseName: z.string().min(1),
   /** 该课程可见讲义摘要（目录条目顺序） */
@@ -739,7 +733,7 @@ export const studentLectureDetailQuerySchema = z.object({
  * 不出现——零信息）。questionCount 为该单元未删除题目数；作答入口 T2A.6 开放
  * （前端显示「n 题 · 即将开放」）。
  */
-export const studentLectureCompanionUnitSchema = z.object({
+const studentLectureCompanionUnitSchema = z.object({
   /** 单元 id（来自 DSL，非 UUID） */
   id: z.string().min(1),
   /** 单元标题 */
@@ -844,7 +838,7 @@ export const studentLectureDetailOkSchema = apiOkExtend(
 // ---------- T2A.3：批量导入（D20） ----------
 
 /** preview-batch 的单文件输入：path 为相对路径（文件夹选择时含子目录） */
-export const importBatchFileInputSchema = z.object({
+const importBatchFileInputSchema = z.object({
   /** 文件相对路径（如 "chapter1/练习.md"）；同一批次内不应重复 */
   path: z.string().min(1, "path 不能为空").max(512, "path 过长"),
   markdown: z.string().min(1, "markdown 不能为空"),
@@ -865,7 +859,7 @@ export const importPreviewBatchRequestSchema = z.object({
 });
 
 /** 批内跨文件冲突（D20：视为 error，涉及文件都标红） */
-export const importBatchConflictSchema = z.object({
+const importBatchConflictSchema = z.object({
   code: z.enum([
     /** 两个文件定义了同一 unit id */
     "DUPLICATE_UNIT_ID",
@@ -879,7 +873,7 @@ export const importBatchConflictSchema = z.object({
 });
 
 /** preview-batch 的单文件条目：目标文件夹 + 单文件预览 + 跨文件冲突 */
-export const importBatchFilePreviewSchema = z.object({
+const importBatchFilePreviewSchema = z.object({
   /** 文件相对路径（与请求一一对应） */
   path: z.string().min(1),
   /** 该文件的目标文件夹 id；null = 未归类 */
@@ -936,12 +930,12 @@ export const importBatchDataSchema = z.object({
 
 export type ImportPreviewRequest = z.infer<typeof importPreviewRequestSchema>;
 export type ImportCommitRequest = z.infer<typeof importCommitRequestSchema>;
-export type ImportSummary = z.infer<typeof importSummarySchema>;
+type ImportSummary = z.infer<typeof importSummarySchema>;
 export type ImportPreviewData = z.infer<typeof importPreviewDataSchema>;
 export type ImportAction = z.infer<typeof importActionSchema>;
 export type ImportPreviewWarning = z.infer<typeof importPreviewWarningSchema>;
-export type ImportUnitReport = z.infer<typeof importUnitReportSchema>;
-export type ImportLectureReport = z.infer<typeof importLectureReportSchema>;
+type ImportUnitReport = z.infer<typeof importUnitReportSchema>;
+type ImportLectureReport = z.infer<typeof importLectureReportSchema>;
 export type ImportCommitData = z.infer<typeof importCommitDataSchema>;
 export type ImportPreviewBatchRequest = z.infer<
   typeof importPreviewBatchRequestSchema
@@ -954,8 +948,8 @@ export type ImportPreviewBatchData = z.infer<
   typeof importPreviewBatchDataSchema
 >;
 export type ImportBatchData = z.infer<typeof importBatchDataSchema>;
-export type ContentTreeQuestion = z.infer<typeof contentTreeQuestionSchema>;
-export type ContentTreeCourse = z.infer<typeof contentTreeCourseSchema>;
+type ContentTreeQuestion = z.infer<typeof contentTreeQuestionSchema>;
+type ContentTreeCourse = z.infer<typeof contentTreeCourseSchema>;
 export type ContentTree = z.infer<typeof contentTreeSchema>;
 export type LibraryQuestionRef = z.infer<typeof libraryQuestionRefSchema>;
 export type QuestionDetail = z.infer<typeof questionDetailSchema>;
@@ -968,8 +962,8 @@ export type ReorderRequest = z.infer<typeof reorderRequestSchema>;
 export type CourseCreateRequest = z.infer<typeof courseCreateRequestSchema>;
 export type CourseUpdateRequest = z.infer<typeof courseUpdateRequestSchema>;
 export type CourseData = z.infer<typeof courseDataSchema>;
-export type StudentLectureSummary = z.infer<typeof studentLectureSummarySchema>;
-export type StudentLectureCourseGroup = z.infer<
+type StudentLectureSummary = z.infer<typeof studentLectureSummarySchema>;
+type StudentLectureCourseGroup = z.infer<
   typeof studentLectureCourseGroupSchema
 >;
 export type StudentLectureListData = z.infer<

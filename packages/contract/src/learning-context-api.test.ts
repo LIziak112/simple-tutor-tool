@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { learningContextRequestSchema } from "./learning-context-api";
+import { learningContextRequestSchema } from "./learning-context.ts";
 import { studentMcpLiveFocusRequestSchema } from "./student-mcp-live-focus";
 
 it("读取来源不接受伪造节id，未知事实必须省略", () => {

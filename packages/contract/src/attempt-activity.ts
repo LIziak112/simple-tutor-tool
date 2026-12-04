@@ -22,9 +22,9 @@ import { z } from "zod";
  * - **信息不足如实标**：没有任何事件的题不出现在 byQuestion（前端标「无可用
  *   记录」）；只有进入视野（question_view）没聚焦的题 viewed=true、时长 0。
  */
-export const ATTEMPT_ACTIVITY_VERSION = 1;
+const ATTEMPT_ACTIVITY_VERSION = 1;
 
-export const questionActivitySchema = z.object({
+const questionActivitySchema = z.object({
   /** 有题级动作的前台聚焦时段合计（秒） */
   activeSec: z.number().int().min(0),
   /** 只看过、没动作的前台聚焦时段合计（秒） */
@@ -34,7 +34,7 @@ export const questionActivitySchema = z.object({
   /** 进入过视野（question_view 或任一聚焦 / 动作） */
   viewed: z.boolean(),
 });
-export type QuestionActivity = z.infer<typeof questionActivitySchema>;
+type QuestionActivity = z.infer<typeof questionActivitySchema>;
 
 export const attemptActivitySchema = z.object({
   version: z.literal(ATTEMPT_ACTIVITY_VERSION),
@@ -53,10 +53,10 @@ export const attemptActivitySchema = z.object({
    */
   concurrentSessionsMax: z.number().int().min(1),
 });
-export type AttemptActivity = z.infer<typeof attemptActivitySchema>;
+type AttemptActivity = z.infer<typeof attemptActivitySchema>;
 
 /** 计入「题级动作」的事件类型（有 questionId 的交互事件；focus/view 不算） */
-export const QUESTION_ACTIVITY_ACTION_TYPES: ReadonlySet<string> = new Set([
+const QUESTION_ACTIVITY_ACTION_TYPES: ReadonlySet<string> = new Set([
   "answer_change",
   "ink_stroke_batch",
   "ink_edit_batch",

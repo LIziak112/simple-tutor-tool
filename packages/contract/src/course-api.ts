@@ -31,7 +31,7 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
  * 列表查询参数：archived 缺省 / false = 只列未归档课程；true = 只列已归档
  * （教师端「归档筛选」两个视图；D4：归档课程学生端不可见，教师可查看、可恢复）。
  */
-export const courseListQuerySchema = z.object({
+const courseListQuerySchema = z.object({
   archived: z.stringbool().optional(),
 });
 
@@ -95,7 +95,7 @@ export const courseListDataSchema = z.object({
  * - scheduled：visible=true 且 publishAt 在未来；
  * - visible：其余（visible=true，publishAt 为空或已到点，资源正常）。
  */
-export const courseItemStatusSchema = z.enum([
+const courseItemStatusSchema = z.enum([
   "visible",
   "hidden",
   "scheduled",
@@ -128,7 +128,7 @@ export const courseDetailItemSchema = z.object({
 });
 
 /** 课程详情中的成员（含学生归档标记，供成员页签展示） */
-export const courseMemberSchema = z.object({
+const courseMemberSchema = z.object({
   studentId: z.uuid(),
   displayName: z.string().min(1),
   joinedAt: z.string().min(1),
@@ -156,7 +156,7 @@ export const courseDetailDataSchema = z.object({
 // ---------- 目录条目：批量添加（POST /api/teacher/courses/:id/items） ----------
 
 /** 批量添加的单条输入（kind 决定 refId/title 必填性，服务层校验） */
-export const courseItemInputSchema = z.object({
+const courseItemInputSchema = z.object({
   kind: z.enum(["section", "lecture", "unit"]),
   /** lecture/unit 必填（资源 id）；section 必须为空 */
   refId: z.string().min(1).optional(),
@@ -181,7 +181,7 @@ export const courseItemsAddRequestSchema = z.object({
 });
 
 /** 批量添加成功落入的新条目 */
-export const courseItemAddedSchema = z.object({
+const courseItemAddedSchema = z.object({
   id: z.uuid(),
   kind: z.enum(["section", "lecture", "unit"]),
   refId: z.string().nullable(),
@@ -194,7 +194,7 @@ export const courseItemAddedSchema = z.object({
 });
 
 /** 批量添加被跳过的条目（reason 为可直接展示的中文） */
-export const courseItemSkippedSchema = z.object({
+const courseItemSkippedSchema = z.object({
   kind: z.enum(["section", "lecture", "unit"]),
   refId: z.string().nullable(),
   /** 显示标题（尽力取资源当前标题；分节为传入标题） */
@@ -287,7 +287,7 @@ export const courseStudentViewQuerySchema = z.object({
 });
 
 /** 学生可见目录条目（listVisibleItems 按 D5 过滤后的形状） */
-export const courseStudentViewItemSchema = z.object({
+const courseStudentViewItemSchema = z.object({
   id: z.uuid(),
   parentId: z.uuid().nullable().optional(),
   kind: z.enum(["section", "lecture", "unit"]),
@@ -324,7 +324,7 @@ export const courseStudentViewDataSchema = z.object({
  * - history：历次作答列表（attemptNo 降序；点击单元格展开显示，详情页属 T3.1）；
  * 该生在该单元从未做过时整个单元格为 null。
  */
-export const courseProgressCellSchema = z.object({
+const courseProgressCellSchema = z.object({
   studentId: z.uuid(),
   unitId: z.string().min(1),
   count: z.number().int().min(0),
@@ -352,7 +352,7 @@ export const courseProgressCellSchema = z.object({
 });
 
 /** 矩阵的单元列：可见单元（visible=true 且已到发布时间且资源未删且有题，D5 教师侧口径） */
-export const courseProgressUnitSchema = z.object({
+const courseProgressUnitSchema = z.object({
   unitId: z.string().min(1),
   title: z.string().min(1),
   /** 目录条目顺序（矩阵列顺序） */
@@ -392,7 +392,7 @@ export const courseProgressDataSchema = z.object({
  * - COURSE_HAS_ATTEMPTS：删除被拒——课程有作答记录或按课程布置的作业
  *   （409，D4，提示改用归档）。
  */
-export const courseErrorCodeSchema = z.enum([
+const courseErrorCodeSchema = z.enum([
   "COURSE_NOT_FOUND",
   "COURSE_ITEM_NOT_FOUND",
   "DUPLICATE_COURSE_ITEM",
@@ -403,22 +403,22 @@ export const courseErrorCodeSchema = z.enum([
 // ---------- 具体化的成功壳 ----------
 
 export const courseListOkSchema = apiOkExtend(courseListDataSchema);
-export const courseDetailOkSchema = apiOkExtend(courseDetailDataSchema);
-export const courseStudentViewOkSchema = apiOkExtend(
+const courseDetailOkSchema = apiOkExtend(courseDetailDataSchema);
+const courseStudentViewOkSchema = apiOkExtend(
   courseStudentViewDataSchema,
 );
 
 // ---------- 推断类型导出 ----------
 
-export type CourseListQuery = z.infer<typeof courseListQuerySchema>;
+type CourseListQuery = z.infer<typeof courseListQuerySchema>;
 export type CourseSummary = z.infer<typeof courseSummarySchema>;
 export type CourseListData = z.infer<typeof courseListDataSchema>;
 export type CourseDetailItem = z.infer<typeof courseDetailItemSchema>;
 export type CourseDetailData = z.infer<typeof courseDetailDataSchema>;
-export type CourseItemInput = z.infer<typeof courseItemInputSchema>;
+type CourseItemInput = z.infer<typeof courseItemInputSchema>;
 export type CourseItemsAddRequest = z.infer<typeof courseItemsAddRequestSchema>;
-export type CourseItemAdded = z.infer<typeof courseItemAddedSchema>;
-export type CourseItemSkipped = z.infer<typeof courseItemSkippedSchema>;
+type CourseItemAdded = z.infer<typeof courseItemAddedSchema>;
+type CourseItemSkipped = z.infer<typeof courseItemSkippedSchema>;
 export type CourseItemsAddData = z.infer<typeof courseItemsAddDataSchema>;
 export type CourseItemUpdateRequest = z.infer<
   typeof courseItemUpdateRequestSchema
@@ -428,6 +428,6 @@ export type CourseItemsReorderRequest = z.infer<
 >;
 export type CourseMembersRequest = z.infer<typeof courseMembersRequestSchema>;
 export type CourseStudentViewData = z.infer<typeof courseStudentViewDataSchema>;
-export type CourseProgressCell = z.infer<typeof courseProgressCellSchema>;
-export type CourseProgressUnit = z.infer<typeof courseProgressUnitSchema>;
+type CourseProgressCell = z.infer<typeof courseProgressCellSchema>;
+type CourseProgressUnit = z.infer<typeof courseProgressUnitSchema>;
 export type CourseProgressData = z.infer<typeof courseProgressDataSchema>;

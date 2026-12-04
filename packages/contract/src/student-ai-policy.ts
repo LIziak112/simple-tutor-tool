@@ -49,7 +49,7 @@ export type AiPolicyInheritableMode = z.infer<
 >;
 
 /** 裁决原因（B00 §2.2 两步合并算法的七种输出，服务端单源推导） */
-export const aiPolicyReasonSchema = z.enum([
+const aiPolicyReasonSchema = z.enum([
   "teacher_default",
   "student_override",
   "assignment_override",
@@ -58,7 +58,7 @@ export const aiPolicyReasonSchema = z.enum([
   "teacher_default_closed",
   "completed",
 ]);
-export type AiPolicyReason = z.infer<typeof aiPolicyReasonSchema>;
+type AiPolicyReason = z.infer<typeof aiPolicyReasonSchema>;
 
 /**
  * 有效裁决结果：服务端输出，不是学生可提交的可信字段。
@@ -91,7 +91,7 @@ export type AiPolicyResolution = z.infer<typeof aiPolicyResolutionSchema>;
 export const AI_PROMPT_TEMPLATE_MAX_CHARS = 8000;
 
 /** 模板键：开放伴学 / 仅启发 / 完成后复盘（需求 §5.1 三模板） */
-export const aiPromptTemplateKeySchema = z.enum(["open", "guided", "review"]);
+const aiPromptTemplateKeySchema = z.enum(["open", "guided", "review"]);
 export type AiPromptTemplateKey = z.infer<typeof aiPromptTemplateKeySchema>;
 
 /** 模板正文：提供时 trim 后 1–8000 字符；null = 使用默认模板（恢复默认） */
@@ -187,7 +187,7 @@ export const aiPolicyOverridePutRequestSchema = z
     mode: aiPolicyInheritableModeSchema,
   })
   .strict();
-export type AiPolicyOverridePutRequest = z.infer<
+type AiPolicyOverridePutRequest = z.infer<
   typeof aiPolicyOverridePutRequestSchema
 >;
 
@@ -230,7 +230,7 @@ export const aiMaterialPreferenceSchema = z
 export type AiMaterialPreference = z.infer<typeof aiMaterialPreferenceSchema>;
 
 /** 单个快捷按钮（稳定 ID + 名称 + 提示词 + 顺序 + 启用 + 附件偏好） */
-export const studentQuickButtonSchema = z
+const studentQuickButtonSchema = z
   .object({
     /** 稳定 ID：默认按钮用固定语义 id，自定义按钮用 uuid；重复 ID 整体拒绝 */
     id: z.string().min(1),
@@ -302,7 +302,7 @@ export type StudentQuickButtonsData = z.infer<
 >;
 
 /** 携带快捷按钮的成功响应壳 */
-export const studentQuickButtonsOkSchema = apiOkExtend(
+const studentQuickButtonsOkSchema = apiOkExtend(
   studentQuickButtonsDataSchema,
 );
 

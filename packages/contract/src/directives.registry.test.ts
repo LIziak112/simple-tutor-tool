@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import type { DirectiveCapability } from "./capability";
-import { defineDirective, getDirective, listDirectives } from "./directives";
+import { defineDirective, getDirective, listDirectives } from "./directives.ts";
 
 /**
  * 注册表「机制」测试：注册/查询/别名/唯一性/定义校验。

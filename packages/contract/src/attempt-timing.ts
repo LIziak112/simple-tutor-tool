@@ -15,7 +15,7 @@ import { z } from "zod";
  */
 
 /** 自选时长上限 10 小时（分钟整数）；下限 1 分钟 */
-export const ATTEMPT_TIME_LIMIT_MINUTES_MAX = 600;
+const ATTEMPT_TIME_LIMIT_MINUTES_MAX = 600;
 export const attemptTimeLimitMinutesSchema = z
   .number()
   .int()
@@ -32,8 +32,8 @@ export const ATTEMPT_TIME_UP_GRACE_SEC = 10 * 60;
  *   「到时，待确认交卷」；
  * - locked：宽限已过——答案写入 409 ATTEMPT_TIME_UP，只能交卷。
  */
-export const attemptTimingPhaseSchema = z.enum(["running", "grace", "locked"]);
-export type AttemptTimingPhase = z.infer<typeof attemptTimingPhaseSchema>;
+const attemptTimingPhaseSchema = z.enum(["running", "grace", "locked"]);
+type AttemptTimingPhase = z.infer<typeof attemptTimingPhaseSchema>;
 
 /**
  * 草稿视图随卷下发的限时信息（非限时卷为 null）。前端用 serverNow 和响应
@@ -52,10 +52,10 @@ export const attemptTimingSchema = z
     phase: attemptTimingPhaseSchema,
   })
   .strict();
-export type AttemptTiming = z.infer<typeof attemptTimingSchema>;
+type AttemptTiming = z.infer<typeof attemptTimingSchema>;
 
 /** 纯函数：按截止 / 宽限 / 当前时刻判阶段（服务端与前端共用同一口径） */
-export function attemptTimingPhaseOf(
+function attemptTimingPhaseOf(
   deadlineAt: string,
   graceSec: number,
   now: number,

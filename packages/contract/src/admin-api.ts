@@ -184,18 +184,18 @@ export const adminErrorCodeSchema = z.enum([
 
 /** 携带教师列表的成功响应壳 */
 /** 携带创建结果（含一次性初始密码）的成功响应壳 */
-export const adminTeacherCreateOkSchema = apiOkExtend(
+const adminTeacherCreateOkSchema = apiOkExtend(
   adminTeacherCreateDataSchema,
 );
 /** 携带教师摘要的成功响应壳（PATCH） */
-export const adminTeacherUpdateOkSchema = apiOkExtend(
+const adminTeacherUpdateOkSchema = apiOkExtend(
   adminTeacherSummarySchema,
 );
 /** 携带重置密码结果（一次性明文）的成功响应壳 */
 /** 携带注册开关的成功响应壳（GET / PATCH settings） */
-export const adminSettingsOkSchema = apiOkExtend(adminSettingsDataSchema);
+const adminSettingsOkSchema = apiOkExtend(adminSettingsDataSchema);
 /** 携带概览计数的成功响应壳 */
-export const adminOverviewOkSchema = apiOkExtend(adminOverviewDataSchema);
+const adminOverviewOkSchema = apiOkExtend(adminOverviewDataSchema);
 
 // ---------- 推断类型导出 ----------
 

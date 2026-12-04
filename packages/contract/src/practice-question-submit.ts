@@ -1,10 +1,7 @@
 import { z } from "zod";
-import {
-  attemptResultQuestionSchema,
-  attemptSummarySchema,
-  questionRevisionIdSchema,
-  submitEvidenceDeclarationSchema,
-} from "./attempt.ts";
+import { attemptResultQuestionSchema } from "./attempt.ts";
+import { attemptSummarySchema } from "./attempt-summary.ts";
+import { questionRevisionIdSchema, submitEvidenceDeclarationSchema } from "./attempt-submission.ts";
 import { answerRevisionSchema } from "./attempt-submission.ts";
 import { studentAnswerSchema } from "./grading.ts";
 import {
@@ -104,11 +101,11 @@ const practiceQuestionSubmitWithAnswerSchema =
     answer: studentAnswerSchema.optional(),
   });
 
-export type PracticeQuestionSubmitWithAnswer = z.infer<
+type PracticeQuestionSubmitWithAnswer = z.infer<
   typeof practiceQuestionSubmitWithAnswerSchema
 >;
 
-export const studentMcpPracticeQuestionSubmitSchema =
+const studentMcpPracticeQuestionSubmitSchema =
   practiceQuestionSubmitWithAnswerSchema.extend({
     practiceId: z.uuid(),
     questionId: z.string().min(1),
@@ -162,14 +159,14 @@ export const practiceQuestionSubmitOkSchema = apiOkExtend(
   practiceQuestionSubmitDataSchema,
 );
 /** 携带题级反馈的成功响应壳（M2 新增端点） */
-export const practiceQuestionFeedbackOkSchema = apiOkExtend(
+const practiceQuestionFeedbackOkSchema = apiOkExtend(
   practiceQuestionFeedbackDataSchema,
 );
 
 // ---------- 推断类型导出 ----------
 
 /** 单题授权反馈（共用投影的判别联合） */
-export type PracticeQuestionFeedback = z.infer<
+type PracticeQuestionFeedback = z.infer<
   typeof practiceQuestionFeedbackSchema
 >;
 /** M2 新协议逐题提交请求体 */

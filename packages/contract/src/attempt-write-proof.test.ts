@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { annotationUploadMetaSchema } from "./annotation.ts";
-import {
-  attemptAnswerSaveRequestSchema,
-  attemptFlagRequestSchema,
-  hintOpenRequestSchema,
-} from "./attempt.ts";
+import { attemptAnswerSaveRequestSchema, attemptFlagRequestSchema, hintOpenRequestSchema } from "./attempt.ts";
 import { inkWriteMetaSchema } from "./ink.ts";
 import { noteUploadMetaSchema } from "./note.ts";
 import { aiTaskCreateRequestSchema } from "./student-ai-api.ts";

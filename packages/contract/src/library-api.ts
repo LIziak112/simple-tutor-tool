@@ -49,7 +49,7 @@ export const libraryFolderCreateSchema = z.object({
 });
 
 /** PATCH /api/teacher/library/folders/:id 请求体（改名） */
-export const libraryFolderUpdateSchema = z.object({
+const libraryFolderUpdateSchema = z.object({
   name: z.string().trim().min(1, "文件夹名不能为空"),
 });
 
@@ -98,7 +98,7 @@ export const libraryLectureListSchema = z.object({
 });
 
 /** 题库列表项的题目摘要（与内容树同一形状，单元展开显示用） */
-export const libraryUnitQuestionSchema = contentTreeQuestionSchema;
+const libraryUnitQuestionSchema = contentTreeQuestionSchema;
 
 /** 题库列表项：题数、题型分布、考点、引用数、使用作业数（§4-3 找得到） */
 export const libraryUnitSummarySchema = z.object({
@@ -181,7 +181,7 @@ export const lectureMetaDataSchema = z.object({
 // ---------- 使用情况（D3 删除确认弹层 / purge 条件判断） ----------
 
 /** 使用情况中的课程引用（条目级「当前对学生是否可见」） */
-export const libraryUsageCourseSchema = z.object({
+const libraryUsageCourseSchema = z.object({
   id: z.uuid(),
   name: z.string().min(1),
   /** 条目此刻是否满足条目级可见（visible 且 publishAt 已到） */
@@ -189,7 +189,7 @@ export const libraryUsageCourseSchema = z.object({
 });
 
 /** 使用情况中的作业引用（未删除作业） */
-export const libraryUsageAssignmentSchema = z.object({
+const libraryUsageAssignmentSchema = z.object({
   id: z.uuid(),
   title: z.string().min(1),
   /** 截止时间；未设置为 null */
@@ -207,7 +207,7 @@ export const libraryUsageSchema = z.object({
 // ---------- 批量操作（§4-2） ----------
 
 /** 批量动作：移动到文件夹 / 软删 / 从回收站恢复 / 加入课程 / 发布到共享目录 */
-export const libraryBatchActionSchema = z.enum([
+const libraryBatchActionSchema = z.enum([
   "move",
   "delete",
   "restore",
@@ -216,7 +216,7 @@ export const libraryBatchActionSchema = z.enum([
 ]);
 
 /** 批量资源类型 */
-export const libraryBatchKindSchema = z.enum(["lecture", "unit"]);
+const libraryBatchKindSchema = z.enum(["lecture", "unit"]);
 
 /**
  * POST /api/teacher/library/batch 请求体：
@@ -292,7 +292,7 @@ export const libraryBatchDataSchema = z.object({
  * - COURSE_NOT_FOUND：addToCourse 的 courseId 不存在（404）；
  * - RESOURCE_IN_USE：彻底删除被拒——存在作答记录或作业引用（409，D3）。
  */
-export const libraryErrorCodeSchema = z.enum([
+const libraryErrorCodeSchema = z.enum([
   "FOLDER_NOT_FOUND",
   "FOLDER_NAME_EXISTS",
   "UNIT_NOT_FOUND",
@@ -305,9 +305,9 @@ export const libraryErrorCodeSchema = z.enum([
 
 // ---------- 成功响应壳 ----------
 
-export const libraryFolderListOkSchema = apiOkExtend(libraryFolderListSchema);
-export const libraryUnitListOkSchema = apiOkExtend(libraryUnitListSchema);
-export const libraryUsageOkSchema = apiOkExtend(libraryUsageSchema);
+const libraryFolderListOkSchema = apiOkExtend(libraryFolderListSchema);
+const libraryUnitListOkSchema = apiOkExtend(libraryUnitListSchema);
+const libraryUsageOkSchema = apiOkExtend(libraryUsageSchema);
 
 export type LibraryFolder = z.infer<typeof libraryFolderSchema>;
 export type LibraryFolderCreate = z.infer<typeof libraryFolderCreateSchema>;

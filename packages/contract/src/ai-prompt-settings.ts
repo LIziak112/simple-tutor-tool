@@ -27,7 +27,7 @@ import {
  */
 
 /** 槽位键：出题助手 1 + 学情包五任务目标 + 复习包学生/教师两套 */
-export const aiPromptSlotKeySchema = z.enum([
+const aiPromptSlotKeySchema = z.enum([
   "content-ai-instruction",
   "learning-pack.diagnose-weakness",
   "learning-pack.lesson-prep",
@@ -40,17 +40,17 @@ export const aiPromptSlotKeySchema = z.enum([
 export type AiPromptSlotKey = z.infer<typeof aiPromptSlotKeySchema>;
 
 /** 槽位受众：教师端设置 / 学生端设置（决定挂在哪个 GET/PUT 与哪个设置页） */
-export const aiPromptSlotAudienceSchema = z.enum(["teacher", "student"]);
+const aiPromptSlotAudienceSchema = z.enum(["teacher", "student"]);
 
 /** 设置页分组：出题助手 / 学情数据包 / 单题复习包 */
-export const aiPromptSlotGroupSchema = z.enum([
+const aiPromptSlotGroupSchema = z.enum([
   "content-ai",
   "learning-pack",
   "review-pack",
 ]);
 
 /** 槽位元数据（标题与描述供设置 UI 单源展示，禁止前端另抄一份文案） */
-export interface AiPromptSlotMeta {
+interface AiPromptSlotMeta {
   readonly key: AiPromptSlotKey;
   readonly audience: "teacher" | "student";
   readonly group: z.infer<typeof aiPromptSlotGroupSchema>;
@@ -188,7 +188,7 @@ export function renderContentAiInstruction(
 // ---------- 读模型 / 写请求（GET/PUT /ai/prompts 的 data 契约） ----------
 
 /** 单槽位状态（GET 返回；body=当前生效正文，defaultBody=默认正文，isCustom=是否有覆盖行） */
-export const aiPromptSlotStateSchema = z
+const aiPromptSlotStateSchema = z
   .object({
     key: aiPromptSlotKeySchema,
     title: z.string().min(1),
@@ -241,4 +241,4 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
 }
 
 /** 携带提示词设置的成功响应壳 */
-export const aiPromptSettingsOkSchema = apiOkExtend(aiPromptSettingsDataSchema);
+const aiPromptSettingsOkSchema = apiOkExtend(aiPromptSettingsDataSchema);

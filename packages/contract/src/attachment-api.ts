@@ -106,7 +106,7 @@ export const studentAttachmentSchema = z.object({
   pageCount: z.number().int().positive().nullable(),
   createdAt: z.string().min(1),
 });
-export type StudentAttachment = z.infer<typeof studentAttachmentSchema>;
+type StudentAttachment = z.infer<typeof studentAttachmentSchema>;
 
 /** GET /api/student/courses/:id/attachments 响应 data（按上传时间倒序） */
 export const studentAttachmentListDataSchema = z.object({
@@ -116,9 +116,9 @@ export type StudentAttachmentListData = z.infer<
   typeof studentAttachmentListDataSchema
 >;
 
-export const attachmentOkSchema = apiOkExtend(attachmentSchema);
-export const attachmentListOkSchema = apiOkExtend(attachmentListDataSchema);
-export const studentAttachmentListOkSchema = apiOkExtend(
+const attachmentOkSchema = apiOkExtend(attachmentSchema);
+const attachmentListOkSchema = apiOkExtend(attachmentListDataSchema);
+const studentAttachmentListOkSchema = apiOkExtend(
   studentAttachmentListDataSchema,
 );
 

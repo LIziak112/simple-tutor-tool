@@ -3,7 +3,7 @@ import { z } from "zod";
 /** 本机随机 UUID，不采集硬件标识或浏览器指纹。 */
 export const DEVICE_ID_HEADER = "x-tutor-device-id";
 export const DEVICE_INFO_HEADER = "x-tutor-device-info";
-export const deviceTypeSchema = z.enum([
+const deviceTypeSchema = z.enum([
   "phone",
   "tablet",
   "desktop",
@@ -22,7 +22,7 @@ export const deviceRenameSchema = z.object({
   name: z.string().trim().min(1).max(80).nullable(),
 });
 /** 新 UI 的确认前提只约束合并意图，不代替 owner/session 鉴权。 */
-export const deviceMergeIntentSchema = z.object({
+const deviceMergeIntentSchema = z.object({
   sourceDeviceId: z.uuid(),
   targetDeviceId: z.uuid(),
   allowActiveSource: z.boolean(),

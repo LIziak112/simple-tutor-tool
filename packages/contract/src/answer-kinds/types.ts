@@ -121,7 +121,7 @@ export interface SlotsPublicStructure {
  * 公开结构标记（§6.1 调整 6）：干扰选项在池内、学生可选——选错是答案错误
  * 而非形状错误，inspectShape 不报。
  */
-export interface PublicMatchingOption {
+interface PublicMatchingOption {
   readonly key: string;
   readonly text: string;
   readonly distractor: boolean;
@@ -146,7 +146,7 @@ export interface MatchingPublicStructure {
  * §6.1 调整 3：公开来源，不泄露其余项顺序）；distractor 标记公开但形状检查
  * 口径与 matching 相反——干扰项不得进入序列。
  */
-export interface PublicOrderingItem {
+interface PublicOrderingItem {
   readonly key: string;
   readonly text: string;
   readonly fixedPosition: number | null;

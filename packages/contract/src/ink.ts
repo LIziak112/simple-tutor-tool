@@ -21,7 +21,7 @@ import { inkRenderingSchema } from "./ink-profile.ts";
 export const INK_LOGICAL_WIDTH = 1000 as const;
 
 /** 底层绘制引擎标识（web 侧 InkSurface 适配层后面的实现） */
-export const inkEngineKindSchema = z.enum(["atrament", "excalidraw"]);
+const inkEngineKindSchema = z.enum(["atrament", "excalidraw"]);
 
 /**
  * 单题笔迹上传限额（413 INK_TOO_LARGE 的口径）：
@@ -32,7 +32,7 @@ export const inkEngineKindSchema = z.enum(["atrament", "excalidraw"]);
 export const INK_MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
 
 /** 一个笔迹点：x/y 归一化坐标、p 压力（0–1，无压感恒 0.5）、t 相对本笔起点毫秒数 */
-export const inkStrokePointSchema = z.object({
+const inkStrokePointSchema = z.object({
   x: z.number(),
   y: z.number(),
   p: z.number().min(0).max(1),
@@ -53,7 +53,7 @@ export const inkStrokeIdSchema = z
   .regex(/^[0-9A-Za-z_-]+$/);
 
 /** LR-1：落笔输入来源（PointerEvent.pointerType 直录；教师看「笔还是手指」） */
-export const inkPointerKindSchema = z.enum(["pen", "touch", "mouse"]);
+const inkPointerKindSchema = z.enum(["pen", "touch", "mouse"]);
 export type InkPointerKind = z.infer<typeof inkPointerKindSchema>;
 
 /** 一笔完整笔画（整笔橡皮删除笔画本身，不产生橡皮笔画） */
@@ -76,7 +76,7 @@ export const inkStrokeSchema = z.object({
 });
 
 /** LR-2：墓碑的删除来源（整笔橡皮 / 清空 / 撤销时回收新增笔画） */
-export const inkDeletedBySchema = z.enum(["eraser", "clear", "undo"]);
+const inkDeletedBySchema = z.enum(["eraser", "clear", "undo"]);
 
 /**
  * LR-2（设计稿 §4.2）：擦除墓碑——被删除笔画的完整几何 + 删除时刻/来源。
@@ -278,7 +278,7 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
 /** 携带上传回执的成功响应壳 */
 export const inkUploadOkSchema = apiOkExtend(inkUploadDataSchema);
 /** 携带 InkDoc 的取回成功响应壳 */
-export const inkFetchOkSchema = apiOkExtend(inkFetchDataSchema);
+const inkFetchOkSchema = apiOkExtend(inkFetchDataSchema);
 /** 携带元数据的成功响应壳（教师端） */
 
 // ---------- 推断类型导出 ----------
@@ -290,7 +290,7 @@ export type InkAtramentData = z.infer<typeof inkAtramentDataSchema>;
 export type InkExcalidrawData = z.infer<typeof inkExcalidrawDataSchema>;
 export type InkDoc = z.infer<typeof inkDocSchema>;
 export type InkUploadData = z.infer<typeof inkUploadDataSchema>;
-export type InkMeta = z.infer<typeof inkMetaSchema>;
+type InkMeta = z.infer<typeof inkMetaSchema>;
 
 // ---------- 与 web 引擎层的关系 ----------
 

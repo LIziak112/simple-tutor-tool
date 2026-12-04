@@ -8,7 +8,7 @@ import {
   type OptionsPublicStructure,
   optionsPublicStructureOf,
   type PublicStructureByKind,
-} from "./index.ts";
+} from "../answer-kinds.ts";
 
 /**
  * I15 三口径差分测试：登记表 dispatchBehavior/dispatchIsAnswered vs 迁移前

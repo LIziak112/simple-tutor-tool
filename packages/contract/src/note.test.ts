@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ATTEMPT_SUBMIT_MAX_QUESTIONS } from "./attempt.ts";
+import { ATTEMPT_SUBMIT_MAX_QUESTIONS } from "./attempt-submission.ts";
 import { INK_LOGICAL_WIDTH } from "./ink.ts";
 import {
   correctionCreateRequestSchema,

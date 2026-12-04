@@ -14,10 +14,7 @@ import {
   learningPackGoalSchema,
   renderLearningPackPrompt,
 } from "./learning-pack.ts";
-import {
-  type ReviewPackPromptInput,
-  renderReviewPackPrompt,
-} from "./review-pack.ts";
+import { type ReviewPackPromptInput, renderReviewPackPrompt } from "./review-pack.ts";
 
 /**
  * AI 提示词设置契约测试（hall-9533）：

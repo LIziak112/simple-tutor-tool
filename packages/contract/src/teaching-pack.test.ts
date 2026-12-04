@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { frontmatterSchema } from "./content.ts";
-import { teachingPackSchema } from "./teaching-pack.ts";
+import { teachingPackSchema } from "./content.ts";
 
 /** T7.8 / 方案 §4.6：教学包声明的最小契约——依赖声明，不是能力定义 */
 describe("teachingPackSchema", () => {

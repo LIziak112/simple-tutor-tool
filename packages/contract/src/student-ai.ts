@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { questionRevisionIdSchema } from "./attempt.ts";
+import { questionRevisionIdSchema } from "./attempt-submission.ts";
 import { rubricSchema } from "./rubric.ts";
 import { aiTeachingModeSchema } from "./student-ai-policy.ts";
 
@@ -44,7 +44,7 @@ export const AI_CONNECTION_TEST_TIMEOUT_MS = 10_000;
 /** MCP 租约时长（分钟；过期回队，迟到写回仅记 late_reply 事实） */
 export const AI_MCP_LEASE_MINUTES = 10;
 /** MCP 租约累计占用上限（ms；自本次领取起 60 分钟，续租不得无限占用） */
-export const AI_MCP_LEASE_MAX_TOTAL_MS = 60 * 60 * 1000;
+const AI_MCP_LEASE_MAX_TOTAL_MS = 60 * 60 * 1000;
 /** 票据默认有效期（小时） */
 export const AI_SHARE_DEFAULT_VALID_HOURS = 24;
 /** 票据有效期上限（小时） */
@@ -65,7 +65,7 @@ export const aiTaskStatusSchema = z.enum([
   "failed",
   "cancelled",
 ]);
-export type AiTaskStatus = z.infer<typeof aiTaskStatusSchema>;
+type AiTaskStatus = z.infer<typeof aiTaskStatusSchema>;
 
 /** 任务允许动作（状态机级；教学策略门禁是另一层，出站前服务端重校验） */
 export const aiTaskActionSchema = z.enum([
@@ -77,7 +77,7 @@ export const aiTaskActionSchema = z.enum([
   "retry",
   "archive",
 ]);
-export type AiTaskAction = z.infer<typeof aiTaskActionSchema>;
+type AiTaskAction = z.infer<typeof aiTaskActionSchema>;
 
 /**
  * 状态 → 允许动作表（B00 §3.4/§6；SAI-23 增 archive）：
@@ -120,12 +120,12 @@ export const AI_TASK_QUEUE_BUCKETS: Readonly<{
 // ---------- 上下文快照（内部视图：受控 AI 出口合法携带答案解析） ----------
 
 /** 参考内容缺失说明（需求 §4.1 三缺失态；两者齐全为 null） */
-export const aiContextMissingNoteSchema = z.enum([
+const aiContextMissingNoteSchema = z.enum([
   "no_solution",
   "no_reference_answer",
   "neither",
 ]);
-export type AiContextMissingNote = z.infer<typeof aiContextMissingNoteSchema>;
+type AiContextMissingNote = z.infer<typeof aiContextMissingNoteSchema>;
 
 // ---------- 材料类别（快照 recordRefs 与材料行共用；先于快照定义避免同模块前向引用） ----------
 
@@ -145,7 +145,7 @@ export type AiMaterialKind = z.infer<typeof aiMaterialKindSchema>;
  */
 /** 任务目的：普通求助（缺省）/ 量表判卷意见（模块 3） */
 export const aiTaskPurposeSchema = z.enum(["help", "rubric_opinion"]);
-export type AiTaskPurpose = z.infer<typeof aiTaskPurposeSchema>;
+type AiTaskPurpose = z.infer<typeof aiTaskPurposeSchema>;
 
 export const aiContextSnapshotSchema = z
   .object({
@@ -268,7 +268,7 @@ export const aiTaskMaterialSchema = z
       });
     }
   });
-export type AiTaskMaterial = z.infer<typeof aiTaskMaterialSchema>;
+type AiTaskMaterial = z.infer<typeof aiTaskMaterialSchema>;
 
 /** 材料内部行（服务端/出站执行专用）：附带文件路径（相对 DATA_DIR，不可变） */
 export const aiTaskMaterialInternalSchema = aiTaskMaterialSchema
@@ -276,14 +276,14 @@ export const aiTaskMaterialInternalSchema = aiTaskMaterialSchema
     pngPath: z.string().min(1),
   })
   .strict();
-export type AiTaskMaterialInternal = z.infer<
+type AiTaskMaterialInternal = z.infer<
   typeof aiTaskMaterialInternalSchema
 >;
 
 // ---------- 对话消息与事实 ----------
 
-export const aiMessageRoleSchema = z.enum(["student", "assistant"]);
-export type AiMessageRole = z.infer<typeof aiMessageRoleSchema>;
+const aiMessageRoleSchema = z.enum(["student", "assistant"]);
+type AiMessageRole = z.infer<typeof aiMessageRoleSchema>;
 
 /** 同题对话消息：绑定单一 taskId（追问只引用本题当前对话，不混入其他题） */
 export const aiMessageSchema = z
@@ -298,7 +298,7 @@ export const aiMessageSchema = z
 export type AiMessage = z.infer<typeof aiMessageSchema>;
 
 /** 审计事实类型（B00 §3.5；append-only，永不 UPDATE/DELETE） */
-export const aiFactTypeSchema = z.enum([
+const aiFactTypeSchema = z.enum([
   "task_created",
   "link_generated",
   "dispatched",
@@ -312,7 +312,7 @@ export const aiFactTypeSchema = z.enum([
   "late_reply",
   "archived",
 ]);
-export type AiFactType = z.infer<typeof aiFactTypeSchema>;
+type AiFactType = z.infer<typeof aiFactTypeSchema>;
 
 /** 事实行（学生投影）：beforeSubmit 由服务端按当时完成态判定，客户端上报不改写 */
 export const aiFactSchema = z
@@ -332,7 +332,7 @@ export const aiTeacherFactSchema = aiFactSchema
     detail: z.record(z.string(), z.unknown()).nullable(),
   })
   .strict();
-export type AiTeacherFact = z.infer<typeof aiTeacherFactSchema>;
+type AiTeacherFact = z.infer<typeof aiTeacherFactSchema>;
 
 /**
  * 单题求助事实摘要（SAI-14 服务层 AiHelpQuestionFacts 的契约镜像，SAI-24
@@ -372,7 +372,7 @@ export const aiHelpQuestionFactsSchema = z
     outboundStatusUnknown: z.boolean(),
   })
   .strict();
-export type AiHelpQuestionFactsContract = z.infer<
+type AiHelpQuestionFactsContract = z.infer<
   typeof aiHelpQuestionFactsSchema
 >;
 
@@ -389,7 +389,7 @@ export const aiConnectionVerifyStatusSchema = z.enum([
   /** secret.key 丢失导致解密失败：连接置待重填，不静默失效 */
   "needs_rekey",
 ]);
-export type AiConnectionVerifyStatus = z.infer<
+type AiConnectionVerifyStatus = z.infer<
   typeof aiConnectionVerifyStatusSchema
 >;
 
@@ -529,12 +529,12 @@ export const aiTaskTeacherSchema = aiTaskPublicSchema
     contextSnapshot: aiContextSnapshotSchema,
   })
   .strict();
-export type AiTaskTeacher = z.infer<typeof aiTaskTeacherSchema>;
+type AiTaskTeacher = z.infer<typeof aiTaskTeacherSchema>;
 
 // ---------- MCP 领取视图（领取即授权外发，携带全量上下文与租约） ----------
 
 /** 领取视图的材料条目：服务端签发的下载 URL（不暴露内部路径） */
-export const aiMcpClaimMaterialSchema = z
+const aiMcpClaimMaterialSchema = z
   .object({
     index: z.number().int().min(0),
     kind: aiMaterialKindSchema,
@@ -568,7 +568,7 @@ export const aiMcpClaimViewSchema = z
 // ---------- 分享视图（票据读端点，单快照只读） ----------
 
 /** 分享视图附件条目：仅本题已选材料，URL 绑定票据 */
-export const aiShareMaterialSchema = z
+const aiShareMaterialSchema = z
   .object({
     index: z.number().int().min(0),
     kind: aiMaterialKindSchema,

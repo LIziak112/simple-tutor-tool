@@ -8,14 +8,14 @@ import {
 } from "./ink.ts";
 import { noteBackgroundSchema } from "./note.ts";
 
-export const QUESTION_PROCESS_RETENTION_DAYS = 30;
+const QUESTION_PROCESS_RETENTION_DAYS = 30;
 export const QUESTION_PROCESS_MAX_BATCH_BYTES = 2 * 1024 * 1024;
 export const QUESTION_PROCESS_MAX_QUESTION_BYTES = 8 * 1024 * 1024;
 export const QUESTION_PROCESS_MAX_EVENTS = 2500;
 
 const index = z.number().int().min(0).max(100_000);
 const layer = z.enum(["annotation", "scratch", "answer"]);
-export const questionProcessFinishSchema = z.enum([
+const questionProcessFinishSchema = z.enum([
   "up",
   "cancel",
   "lostpointercapture",
@@ -54,7 +54,7 @@ const order = {
 };
 const requestId = z.string().min(1).max(64);
 
-export const questionProcessEventSchema = z.discriminatedUnion("kind", [
+const questionProcessEventSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     ...order,
     kind: z.literal("start"),

@@ -8,14 +8,14 @@ export const REVIEW_EXAM_TYPES = [
   "阅读理解",
   "资料分析",
 ] as const;
-export const reviewAgentProfileSchema = z.enum(["objective", "essay"]);
+const reviewAgentProfileSchema = z.enum(["objective", "essay"]);
 export const reviewTemplateIdSchema = z.enum([
   "objective",
   "exam",
   "material",
   "longform",
 ]);
-export const reviewSectionKindSchema = z.enum([
+const reviewSectionKindSchema = z.enum([
   "summary",
   "group_stats",
   "questions",
@@ -26,8 +26,8 @@ export const reviewSectionKindSchema = z.enum([
   "agent_report",
   "memo_excerpt",
 ]);
-export type ReviewSectionKind = z.infer<typeof reviewSectionKindSchema>;
-export const reviewSectionSchema = z.strictObject({
+type ReviewSectionKind = z.infer<typeof reviewSectionKindSchema>;
+const reviewSectionSchema = z.strictObject({
   id: z.string().min(1).max(80),
   kind: reviewSectionKindSchema,
   visible: z.boolean().default(true),
@@ -57,13 +57,13 @@ export const reviewTemplateSchema = z
       new Set(t.sections.map((s) => s.kind)).size === t.sections.length,
     "分区标识不能重复",
   );
-export type ReviewTemplate = z.infer<typeof reviewTemplateSchema>;
+type ReviewTemplate = z.infer<typeof reviewTemplateSchema>;
 export const reviewPresentationSchema = z.object({
   examType: z.string().nullable(),
   templateId: z.string().nullable(),
   unitTemplateIds: z.array(z.string()),
 });
-export type ReviewPresentation = z.infer<typeof reviewPresentationSchema>;
+type ReviewPresentation = z.infer<typeof reviewPresentationSchema>;
 const section = (
   kind: ReviewSectionKind,
   dimension?: z.infer<typeof reviewGroupDimensionSchema>,
@@ -134,7 +134,7 @@ export const REVIEW_TEMPLATE_PRESETS: readonly ReviewTemplate[] = [
   },
 ];
 const defaultTemplate = () => REVIEW_TEMPLATE_PRESETS[0] as ReviewTemplate;
-export function validateReviewTemplate(config: unknown): {
+function validateReviewTemplate(config: unknown): {
   template: ReviewTemplate;
   warning: string | null;
 } {

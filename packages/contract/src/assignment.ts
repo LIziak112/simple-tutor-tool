@@ -6,7 +6,6 @@ import {
 } from "./content.ts";
 import { createOperationIdSchema } from "./create-operation.ts";
 
-export { assignmentErrorCodeSchema } from "./assignment-errors.ts";
 
 /**
  * 作业契约（T2.2 起为权威定义；T2A.7 大改——多单元内容 + 按课程布置 + 名单增删
@@ -39,7 +38,7 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
 // ---------- 字段策略 ----------
 
 /** 作业标题最大长度（缺省用单元标题组合，见 defaultAssignmentTitle） */
-export const ASSIGNMENT_TITLE_MAX = 100;
+const ASSIGNMENT_TITLE_MAX = 100;
 
 /**
  * 完成状态（§5.8 完成矩阵，T2.2 契约先定枚举）：
@@ -50,7 +49,7 @@ export const ASSIGNMENT_TITLE_MAX = 100;
  * 计算收敛在服务端纯函数 computeAssignmentStatus（assignment-service）：
  * 优先级 graded > submitted > in_progress > not_started。
  */
-export const assignmentStatusSchema = z.enum([
+const assignmentStatusSchema = z.enum([
   "not_started",
   "in_progress",
   "submitted",
@@ -58,7 +57,7 @@ export const assignmentStatusSchema = z.enum([
 ]);
 
 /** 作业标题：trim 后 1–100 字符（缺省规则见 assignmentCreateRequestSchema） */
-export const assignmentTitleSchema = z
+const assignmentTitleSchema = z
   .string()
   .trim()
   .min(1, "作业标题不能为空")
@@ -82,7 +81,7 @@ const studentIdSchema = z.uuid("studentId 必须是 UUID 格式");
  * - merged：合并为一份作业（旧行为）——所有单元合成一份试卷，一次作答一次交卷。
  * 缺省/不传 = merged：向后兼容，契约发布前既有调用行为不变（服务端 ?? "merged"）。
  */
-export const assignmentUnitGroupingSchema = z.enum(["separate", "merged"]);
+const assignmentUnitGroupingSchema = z.enum(["separate", "merged"]);
 
 /**
  * 单元 id（来自 DSL，如 "unit-一元一次方程"——非 UUID）；不存在由服务端 404。
@@ -225,7 +224,7 @@ export const assignmentCheckRequestSchema = z.object({
 });
 
 /** D15 提示行：一名学生在一个课程中对一个单元的已交卷次数 */
-export const assignmentCheckHintSchema = z.object({
+const assignmentCheckHintSchema = z.object({
   /** 学生 id */
   studentId: z.uuid(),
   /** 学生姓名 */
@@ -261,7 +260,7 @@ export const assignmentListQuerySchema = z.object({
 });
 
 /** 教师端作业卡片的单元投影（D12/D16：含软删标记与 live 题数） */
-export const teacherAssignmentUnitSchema = z.object({
+const teacherAssignmentUnitSchema = z.object({
   /** 练习单元 id（来自 DSL） */
   unitId: z.string().min(1),
   /** 单元标题（当前值；软删后仍返回） */
@@ -273,7 +272,7 @@ export const teacherAssignmentUnitSchema = z.object({
 });
 
 /** 名单四态统计（在册成员按人计，优先级 graded > submitted > in_progress > not_started） */
-export const assignmentRosterStatsSchema = z.object({
+const assignmentRosterStatsSchema = z.object({
   notStarted: z.number().int().min(0),
   inProgress: z.number().int().min(0),
   submitted: z.number().int().min(0),
@@ -346,10 +345,10 @@ export const assignmentCreateDataSchema = z.object({
 });
 
 /** PATCH /api/teacher/assignments/:id 响应 data（同列表行结构） */
-export const assignmentUpdateDataSchema = teacherAssignmentSchema;
+const assignmentUpdateDataSchema = teacherAssignmentSchema;
 
 /** 详情名单行（D13：每人状态徽章数据；在册成员，按加入时间后姓名排序） */
-export const assignmentRosterEntrySchema = z.object({
+const assignmentRosterEntrySchema = z.object({
   runId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/).nullable().optional(),
   studentId: z.uuid(),
   displayName: z.string().min(1),
@@ -366,7 +365,7 @@ export const assignmentRosterEntrySchema = z.object({
 });
 
 /** 「课程新成员」（D13：当前课程成员 − 在册名单；无课程时空数组） */
-export const assignmentCourseMemberSchema = z.object({
+const assignmentCourseMemberSchema = z.object({
   studentId: z.uuid(),
   displayName: z.string().min(1),
 });
@@ -386,7 +385,7 @@ export const assignmentDetailDataSchema = teacherAssignmentSchema.extend({
 // ---------- 学生端：我的作业 ----------
 
 /** 学生端作业卡片的单元公开元信息（无题数——题数聚合在作业级 questionCount） */
-export const studentAssignmentUnitSchema = z.object({
+const studentAssignmentUnitSchema = z.object({
   /** 练习单元 id（来自 DSL） */
   id: z.string().min(1),
   /** 单元标题（当前值） */
@@ -442,7 +441,7 @@ export const studentAssignmentListDataSchema = z.object({
  * 建卷冻结快照）携带**；作业预览（GET /assignments/:id/paper，开卷前的当前
  * 题库）没有 attempt 语境，不带该字段（可选语义，缺省合法）。
  */
-export const studentPaperUnitSchema = z.object({
+const studentPaperUnitSchema = z.object({
   /** 练习单元 id（来自 DSL） */
   id: z.string().min(1),
   /** 单元标题（当前值；答题页分节标题。软删单元行保留在回收站，标题仍可读） */
@@ -480,12 +479,12 @@ export const studentPaperDataSchema = z.object({
 });
 
 /** 携带学生试卷的成功响应壳 */
-export const studentPaperOkSchema = apiOkExtend(studentPaperDataSchema);
+const studentPaperOkSchema = apiOkExtend(studentPaperDataSchema);
 
 // ---------- 具体化的成功壳 ----------
 
 /** 携带教师作业列表的成功响应壳 */
-export const teacherAssignmentListOkSchema = apiOkExtend(
+const teacherAssignmentListOkSchema = apiOkExtend(
   teacherAssignmentListDataSchema,
 );
 /** 携带创建结果的成功响应壳 */
@@ -494,14 +493,14 @@ export const assignmentCreateOkSchema = apiOkExtend(assignmentCreateDataSchema);
 /** 携带作业详情的成功响应壳（T2A.7） */
 /** 携带 D15 已做过检查结果的成功响应壳（T2A.7） */
 /** 携带学生作业列表的成功响应壳 */
-export const studentAssignmentListOkSchema = apiOkExtend(
+const studentAssignmentListOkSchema = apiOkExtend(
   studentAssignmentListDataSchema,
 );
 
 // ---------- 推断类型导出 ----------
 
 export type AssignmentStatus = z.infer<typeof assignmentStatusSchema>;
-export type AssignmentAnswerRelease = z.infer<
+type AssignmentAnswerRelease = z.infer<
   typeof assignmentAnswerReleaseSchema
 >;
 export type AssignmentCreateRequest = z.infer<
@@ -515,7 +514,7 @@ export type AssignmentCheckRequest = z.infer<
 >;
 export type AssignmentCheckHint = z.infer<typeof assignmentCheckHintSchema>;
 export type AssignmentCheckData = z.infer<typeof assignmentCheckDataSchema>;
-export type TeacherAssignmentUnit = z.infer<typeof teacherAssignmentUnitSchema>;
+type TeacherAssignmentUnit = z.infer<typeof teacherAssignmentUnitSchema>;
 export type TeacherAssignment = z.infer<typeof teacherAssignmentSchema>;
 export type AssignmentCreateData = z.infer<typeof assignmentCreateDataSchema>;
 export type TeacherAssignmentListData = z.infer<
@@ -526,5 +525,5 @@ export type StudentAssignment = z.infer<typeof studentAssignmentSchema>;
 export type StudentAssignmentListData = z.infer<
   typeof studentAssignmentListDataSchema
 >;
-export type StudentPaperUnit = z.infer<typeof studentPaperUnitSchema>;
-export type StudentPaperData = z.infer<typeof studentPaperDataSchema>;
+type StudentPaperUnit = z.infer<typeof studentPaperUnitSchema>;
+type StudentPaperData = z.infer<typeof studentPaperDataSchema>;

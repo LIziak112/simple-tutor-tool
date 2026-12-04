@@ -1,29 +1,9 @@
 import { describe, expect, it } from "vitest";
-import {
-  attemptAnswerSaveDataSchema,
-  attemptAnswerSaveRequestSchema,
-  attemptContextGroupSchema,
-  attemptContextMaterialSchema,
-  attemptDetailDataSchema,
-  attemptDraftDataSchema,
-  attemptErrorCodeSchema,
-  attemptResultDataSchema,
-  attemptSourceSchema,
-  attemptStartDataSchema,
-  attemptStatusSchema,
-  attemptSubmitRequestSchema,
-  attemptSummarySchema,
-  hintOpenDataSchema,
-  hintOpenRequestSchema,
-  lessonBlockSchema,
-  lessonLandingDataSchema,
-  lessonQuestionSubmitDataSchema,
-  lessonQuestionSubmitRequestSchema,
-  lessonStartDataSchema,
-  wrongPracticeRequestSchema,
-  wrongPracticeScopeSchema,
-  wrongScopeLabelOf,
-} from "./attempt.ts";
+import { attemptAnswerSaveDataSchema, attemptAnswerSaveRequestSchema, attemptDetailDataSchema, attemptDraftDataSchema, attemptResultDataSchema, attemptStartDataSchema, hintOpenDataSchema, hintOpenRequestSchema, lessonBlockSchema, lessonLandingDataSchema, lessonQuestionSubmitDataSchema, lessonStartDataSchema, wrongPracticeRequestSchema, wrongPracticeScopeSchema, wrongScopeLabelOf } from "./attempt.ts";
+import { attemptContextGroupSchema, attemptContextMaterialSchema } from "./attempt-context.ts";
+import { attemptErrorCodeSchema } from "./attempt-errors.ts";
+import { attemptSourceSchema, attemptStatusSchema, attemptSummarySchema } from "./attempt-summary.ts";
+import { attemptSubmitRequestSchema, lessonQuestionSubmitRequestSchema } from "./attempt-submission.ts";
 
 /**
  * 作答生命周期契约自测（T2.6；T2A.6 扩展作答来源）：锁定四个接口的请求/响应形态——

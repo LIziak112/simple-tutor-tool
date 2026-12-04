@@ -36,10 +36,10 @@ export const directiveInputTypeSchema = z.enum([
 ]);
 
 /** 证据形式（evidence 面）：描述既有采集形态，不新增存储格式 */
-export const evidenceFormatSchema = z.enum(["snapshot", "ink-strokes", "none"]);
+const evidenceFormatSchema = z.enum(["snapshot", "ink-strokes", "none"]);
 
 /** 校验方式（validation 面）：partial 仅保留词表，本阶段无实现无声明 */
-export const validationShapeSchema = z.enum([
+const validationShapeSchema = z.enum([
   "exact",
   "partial",
   "rubric",
@@ -75,13 +75,13 @@ export type DirectiveCapability = z.infer<typeof directiveCapabilitySchema>;
  * 为面内单字段）。evidence.format 是"可采集形式"——手写题未书写笔迹不视为
  * 错误，最终答案照常保存（容忍语义由 T7.5 判分链保证，本表只声明）。
  */
-export const questionCapabilityBindingSchema = z.strictObject({
+const questionCapabilityBindingSchema = z.strictObject({
   inputType: directiveInputTypeSchema,
   evidence: evidenceFacetSchema,
   validatorId: z.string().min(1),
   validation: validationFacetSchema,
 });
-export type QuestionCapabilityBinding = z.infer<
+type QuestionCapabilityBinding = z.infer<
   typeof questionCapabilityBindingSchema
 >;
 
@@ -109,7 +109,7 @@ export type DirectiveKind = z.infer<typeof directiveKindSchema>;
  * attrDocs，渲染在 md-dsl gen.ts）。default 为原始值（数字/布尔/字符串），
  * 非规范.md 的展示串；id/class 通用底座不列（说明统一在规范总则）。
  */
-export const capabilityAttrSchema = z.strictObject({
+const capabilityAttrSchema = z.strictObject({
   name: z.string().min(1),
   type: z.string().min(1),
   required: z.boolean(),
@@ -123,7 +123,7 @@ export type CapabilityAttr = z.infer<typeof capabilityAttrSchema>;
  * 的指令 capability 为 null——AI 消费需要完整指令面，null 即「无输入/证据
  * 能力声明，行为与现状一致」。
  */
-export const directiveCapabilityEntrySchema = z.strictObject({
+const directiveCapabilityEntrySchema = z.strictObject({
   name: z.string().min(1),
   kind: directiveKindSchema,
   attrs: z.array(capabilityAttrSchema),
@@ -280,7 +280,7 @@ export const questionCapabilityBindings: Record<
  * answer kind 推导。placement（输入位置）仍仅属 web（UA-02/03 的
  * question-binding.ts），不进本契约。
  */
-export const paperRoleSchema = z.enum(["scratch", "answerInk"]);
+const paperRoleSchema = z.enum(["scratch", "answerInk"]);
 export type PaperRole = z.infer<typeof paperRoleSchema>;
 
 /** 答案 kind 全集（与 StudentAnswer 判别联合互证，不手抄漂移） */
@@ -304,11 +304,11 @@ const _answerKindCheck: _AnswerKindExhaustive = true;
 void _answerKindCheck;
 
 /** 题型 → 答案 kind + 纸面角色（跨端证据角色绑定项） */
-export const questionEvidenceBindingSchema = z.strictObject({
+const questionEvidenceBindingSchema = z.strictObject({
   answerKind: z.enum(answerKindLiterals),
   paperRole: paperRoleSchema,
 });
-export type QuestionEvidenceBinding = z.infer<
+type QuestionEvidenceBinding = z.infer<
   typeof questionEvidenceBindingSchema
 >;
 

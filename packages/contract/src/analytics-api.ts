@@ -98,7 +98,7 @@ export const analyticsQuerySchema = z.object({
  * from = now - days（days="all" 时为 null=不设下限）；to = 请求时刻。
  * 完成矩阵虽不受 days 过滤，但窗口含义对全部指标统一声明在此。
  */
-export const analyticsRangeSchema = z.object({
+const analyticsRangeSchema = z.object({
   /** 请求的 days 原样回显（数字或 "all"） */
   days: z.union([z.number().int().min(1), z.literal("all")]),
   /** 窗口下界：UTC ISO；days="all" 时为 null（全部） */
@@ -110,7 +110,7 @@ export const analyticsRangeSchema = z.object({
 // ---------- 完成矩阵（D2） ----------
 
 /** 矩阵/画像的学生行（含已归档——教师侧保留统计视角，与 T2A.6 一致） */
-export const analyticsStudentRowSchema = z.object({
+const analyticsStudentRowSchema = z.object({
   studentId: z.uuid(),
   displayName: z.string().min(1),
   /** 是否已归档 */
@@ -118,7 +118,7 @@ export const analyticsStudentRowSchema = z.object({
 });
 
 /** 作业列（教师布置的作业；courseId 筛选时只保留挂该课程的作业，D3） */
-export const analyticsAssignmentColumnSchema = z.object({
+const analyticsAssignmentColumnSchema = z.object({
   assignmentId: z.uuid(),
   /** 作业标题（布置时快照） */
   title: z.string().min(1),
@@ -131,7 +131,7 @@ export const analyticsAssignmentColumnSchema = z.object({
 });
 
 /** 课程单元列（对学生可见的单元条目，可见性口径与 T2A.6 进度矩阵一致） */
-export const analyticsUnitColumnSchema = z.object({
+const analyticsUnitColumnSchema = z.object({
   courseId: z.uuid(),
   courseName: z.string().min(1),
   unitId: z.string().min(1),
@@ -151,7 +151,7 @@ export const analyticsUnitColumnSchema = z.object({
  * 课程单元列取该生该单元全部 course 来源作答的最优状态
  * （draft 存在即 in-progress；否则按最近一次已交卷状态）。
  */
-export const analyticsCellStatusSchema = z.enum([
+const analyticsCellStatusSchema = z.enum([
   "not-assigned",
   "not-started",
   "in-progress",
@@ -249,7 +249,7 @@ export const analyticsTrendPointSchema = z.object({
  * 重点考点的代表错题（周期内该考点错误次数最多的题；同次数取最近提交）：
  * 题干取该次作答的 questionSnapshotJson 快照原文（教师端不受泄露约束）。
  */
-export const analyticsFocusQuestionSchema = z.object({
+const analyticsFocusQuestionSchema = z.object({
   /** 与 attemptId 联合定位该卷作答明细中的冻结题。 */
   questionId: z.string().min(1),
   /** 跨卷统计采用的来源题 ID；较早的响应可缺省。 */
@@ -270,7 +270,7 @@ export const analyticsFocusQuestionSchema = z.object({
 });
 
 /** 重点考点行（周期内错误最多的考点，最多 3 行） */
-export const analyticsFocusPointSchema = z.object({
+const analyticsFocusPointSchema = z.object({
   knowledge: z.string().min(1),
   /** 周期内该考点的判错题次（有效判定口径：教师判 > 自评 > 自动） */
   wrongCount: z.number().int().min(0),
@@ -285,7 +285,7 @@ export const analyticsFocusPointSchema = z.object({
 });
 
 /** 「下节课重点」卡片：错误最多 3 考点 + 代表错题（D5：周期默认 14 天可调） */
-export const analyticsFocusCardSchema = z.object({
+const analyticsFocusCardSchema = z.object({
   /** 周期天数（请求值回显） */
   focusDays: z.number().int().min(1),
   /** 周期下界：UTC ISO（now - focusDays） */
@@ -303,7 +303,7 @@ export const analyticsFocusCardSchema = z.object({
  * 无任何可用 activeSec 时 share=0）。offlineSecTotal 由每题 share×activeSec
  * 反推的合计（展示「离线作答 X 分钟 / 有效作答 Y 分钟」用）。
  */
-export const analyticsOfflineSchema = z.object({
+const analyticsOfflineSchema = z.object({
   /** 离线作答时长占比 ∈ [0,1]；无数据为 0 */
   offlineShare: z.number().min(0).max(1),
   /** 有效作答总时长（秒；统计范围内有事件证据的题） */
@@ -347,7 +347,7 @@ export const analyticsOverviewDataSchema = z.object({
 // ---------- 学生画像 ----------
 
 /** 学生 × 考点正确率行（D1 口径作答；有效判定口径：未判断单独计数不进分母） */
-export const analyticsKnowledgeRowSchema = z.object({
+const analyticsKnowledgeRowSchema = z.object({
   knowledge: z.string().min(1),
   correctCount: z.number().int().min(0),
   wrongCount: z.number().int().min(0),
@@ -367,7 +367,7 @@ export const analyticsKnowledgeRowSchema = z.object({
  * 作答计算（不受 days/D1 限制）。multipleOfMedian = activeSec ÷ medianSec
  * （无中位数为 null）。
  */
-export const analyticsAnomalyQuestionSchema = z.object({
+const analyticsAnomalyQuestionSchema = z.object({
   time: responseTimeSchema.optional(),
   timeMedianSec: z.number().min(0).nullable().optional(),
   /** 异常作答所属 attempt（点击跳作答详情） */
@@ -393,7 +393,7 @@ export const analyticsAnomalyQuestionSchema = z.object({
 });
 
 /** 画像页重做概览行（独立指标 D1；不受 days 限制——重做是该生的结构性事实） */
-export const analyticsRedoRowSchema = z.object({
+const analyticsRedoRowSchema = z.object({
   courseId: z.uuid().nullable(),
   courseName: z.string().nullable(),
   unitId: z.string().min(1),
@@ -423,7 +423,7 @@ export const analyticsRedoRowSchema = z.object({
  * - 排序按提交时间倒序（同刻按 attemptId、questionId 降序兜底稳定），
  *   上限 200 条（一对一规模防御，超出只保留最近的）。
  */
-export const analyticsWrongQuestionRowSchema = z.object({
+const analyticsWrongQuestionRowSchema = z.object({
   questionId: z.string().min(1),
   /** 所属单元 id（当前库值；题已软删/移出时为 null） */
   unitId: z.string().min(1).nullable(),
@@ -445,7 +445,7 @@ export const analyticsWrongQuestionRowSchema = z.object({
 // ---------- 讲义阅读地图（T4.0b 聚合输出镜像，画像页直接渲染） ----------
 
 /** 节状态（阈值口径见服务端 TRACE_THRESHOLDS；全部为时间代理的行为推断） */
-export const analyticsSectionStatusSchema = z.enum([
+const analyticsSectionStatusSchema = z.enum([
   "not-reached",
   "skimmed",
   "partial",
@@ -454,7 +454,7 @@ export const analyticsSectionStatusSchema = z.enum([
 ]);
 
 /** 阅读地图的节行（H2/H3 逐节） */
-export const analyticsLectureSectionRowSchema = z.object({
+const analyticsLectureSectionRowSchema = z.object({
   headingIndex: z.number().int().min(0),
   level: z.union([z.literal(2), z.literal(3)]),
   text: z.string().min(1),
@@ -469,14 +469,14 @@ export const analyticsLectureSectionRowSchema = z.object({
 });
 
 /** 折叠指令状态 */
-export const analyticsFoldStatusSchema = z.enum([
+const analyticsFoldStatusSchema = z.enum([
   "not-opened",
   "opened-unread",
   "read",
 ]);
 
 /** 阅读地图的折叠指令行（hint/solution/fold/example 内嵌 solution） */
-export const analyticsLectureFoldRowSchema = z.object({
+const analyticsLectureFoldRowSchema = z.object({
   /** 文档全局指令序号（directive_interact 的 index 口径） */
   docIndex: z.number().int().min(0),
   name: z.string().min(1),
@@ -492,7 +492,7 @@ export const analyticsLectureFoldRowSchema = z.object({
 });
 
 /** steps 容器状态 */
-export const analyticsStepsStatusSchema = z.enum([
+const analyticsStepsStatusSchema = z.enum([
   "not-started",
   "rush-skipped",
   "step-by-step",
@@ -500,7 +500,7 @@ export const analyticsStepsStatusSchema = z.enum([
 ]);
 
 /** 阅读地图的 steps 容器行 */
-export const analyticsLectureStepsRowSchema = z.object({
+const analyticsLectureStepsRowSchema = z.object({
   docIndex: z.number().int().min(0),
   hostHeadingIndex: z.number().int().min(0),
   revealedCount: z.number().int().min(0),
@@ -511,7 +511,7 @@ export const analyticsLectureStepsRowSchema = z.object({
 });
 
 /** 阅读地图汇总（从地图求和；口径见服务端 lecture-insights） */
-export const analyticsLectureMapSummarySchema = z.object({
+const analyticsLectureMapSummarySchema = z.object({
   readSec: z.number().int().min(0),
   totalVisibleSec: z.number().int().min(0),
   sectionCoverage: z.number().min(0).max(1),
@@ -534,7 +534,7 @@ export const analyticsLectureReadingMapSchema = z.object({
 });
 
 /** 画像页的讲义阅读条目（学生读过/存在事件的讲义才出现） */
-export const analyticsLectureMapEntrySchema = z.object({
+const analyticsLectureMapEntrySchema = z.object({
   lectureId: z.uuid(),
   title: z.string().min(1),
   /** 讲义当前版本时间（地图判定的版本基准）：UTC ISO */
@@ -586,7 +586,7 @@ export const analyticsStudentDataSchema = z.object({
 // ---------- 题目视角 ----------
 
 /** 高频错误答案分布条目（answerText=null 表示「未作答」） */
-export const analyticsWrongAnswerSchema = z.object({
+const analyticsWrongAnswerSchema = z.object({
   /** 错误答案（人类可读序列化；null=未作答——Phase3 D1 判错口径） */
   answerText: z.string().nullable(),
   count: z.number().int().min(0),
@@ -604,7 +604,7 @@ export const analyticsWrongAnswerSchema = z.object({
  * - anomalyCount：命中 D6 的作答数（slow 或 hints）；
  * - 题干取最近一次提交的 questionSnapshotJson 快照原文。
  */
-export const analyticsQuestionRowSchema = z.object({
+const analyticsQuestionRowSchema = z.object({
   timeCohorts: z
     .array(
       z.object({
@@ -670,37 +670,37 @@ export const analyticsErrorCodeSchema = z.enum([
 // ---------- 具体化的成功壳 ----------
 
 /** 携带学情总览的成功响应壳 */
-export const analyticsOverviewOkSchema = apiOkExtend(
+const analyticsOverviewOkSchema = apiOkExtend(
   analyticsOverviewDataSchema,
 );
 /** 携带学生画像的成功响应壳 */
-export const analyticsStudentOkSchema = apiOkExtend(analyticsStudentDataSchema);
+const analyticsStudentOkSchema = apiOkExtend(analyticsStudentDataSchema);
 /** 携带题目统计的成功响应壳 */
-export const analyticsQuestionsOkSchema = apiOkExtend(
+const analyticsQuestionsOkSchema = apiOkExtend(
   analyticsQuestionsDataSchema,
 );
 
 // ---------- 推断类型导出 ----------
 
 export type AnalyticsQuery = z.infer<typeof analyticsQuerySchema>;
-export type AnalyticsRange = z.infer<typeof analyticsRangeSchema>;
-export type AnalyticsStudentRow = z.infer<typeof analyticsStudentRowSchema>;
-export type AnalyticsAssignmentColumn = z.infer<
+type AnalyticsRange = z.infer<typeof analyticsRangeSchema>;
+type AnalyticsStudentRow = z.infer<typeof analyticsStudentRowSchema>;
+type AnalyticsAssignmentColumn = z.infer<
   typeof analyticsAssignmentColumnSchema
 >;
-export type AnalyticsUnitColumn = z.infer<typeof analyticsUnitColumnSchema>;
+type AnalyticsUnitColumn = z.infer<typeof analyticsUnitColumnSchema>;
 export type AnalyticsCellStatus = z.infer<typeof analyticsCellStatusSchema>;
 export type AnalyticsAssignmentCell = z.infer<
   typeof analyticsAssignmentCellSchema
 >;
 export type AnalyticsUnitCell = z.infer<typeof analyticsUnitCellSchema>;
 export type AnalyticsMatrix = z.infer<typeof analyticsMatrixSchema>;
-export type AnalyticsTrendPoint = z.infer<typeof analyticsTrendPointSchema>;
+type AnalyticsTrendPoint = z.infer<typeof analyticsTrendPointSchema>;
 export type AnalyticsFocusPoint = z.infer<typeof analyticsFocusPointSchema>;
 export type AnalyticsFocusCard = z.infer<typeof analyticsFocusCardSchema>;
-export type AnalyticsOffline = z.infer<typeof analyticsOfflineSchema>;
+type AnalyticsOffline = z.infer<typeof analyticsOfflineSchema>;
 export type AnalyticsOverviewData = z.infer<typeof analyticsOverviewDataSchema>;
-export type AnalyticsKnowledgeRow = z.infer<typeof analyticsKnowledgeRowSchema>;
+type AnalyticsKnowledgeRow = z.infer<typeof analyticsKnowledgeRowSchema>;
 export type AnalyticsAnomalyQuestion = z.infer<
   typeof analyticsAnomalyQuestionSchema
 >;
@@ -726,7 +726,7 @@ export type AnalyticsLectureMapEntry = z.infer<
   typeof analyticsLectureMapEntrySchema
 >;
 export type AnalyticsStudentData = z.infer<typeof analyticsStudentDataSchema>;
-export type AnalyticsWrongAnswer = z.infer<typeof analyticsWrongAnswerSchema>;
+type AnalyticsWrongAnswer = z.infer<typeof analyticsWrongAnswerSchema>;
 export type AnalyticsQuestionRow = z.infer<typeof analyticsQuestionRowSchema>;
 export type AnalyticsQuestionsData = z.infer<
   typeof analyticsQuestionsDataSchema

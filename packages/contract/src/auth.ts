@@ -22,12 +22,12 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
 }
 
 /** 教师密码策略：至少 8 个字符，最长 128 个字符（防超大输入撑爆 scrypt） */
-export const TEACHER_PASSWORD_MIN = 8;
-export const TEACHER_PASSWORD_MAX = 128;
+const TEACHER_PASSWORD_MIN = 8;
+const TEACHER_PASSWORD_MAX = 128;
 
 /** 教师登录名长度（D2：2–32 个字符） */
-export const TEACHER_LOGIN_NAME_MIN = 2;
-export const TEACHER_LOGIN_NAME_MAX = 32;
+const TEACHER_LOGIN_NAME_MIN = 2;
+const TEACHER_LOGIN_NAME_MAX = 32;
 
 /**
  * 教师登录名（D2）：全局唯一，字符集为中文/字母/数字/下划线/连字符——
@@ -148,7 +148,7 @@ export const personalRegisterRequestSchema = z.object({
 });
 
 /** POST /api/public/personal/login 请求体：与教师登录同形（登录名 + 密码） */
-export const personalLoginRequestSchema = teacherLoginRequestSchema;
+const personalLoginRequestSchema = teacherLoginRequestSchema;
 
 /**
  * auth 相关错误码（UPPER_SNAKE_CODE 的固定子集）：

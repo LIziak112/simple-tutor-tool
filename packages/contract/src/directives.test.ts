@@ -1,38 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { questionTypeSchema } from "./content";
-import {
-  answerDirective,
-  blankDirective,
-  boxDirective,
-  colDirective,
-  columnsDirective,
-  defineDirective,
-  directiveLocationSchema,
-  exampleDirective,
-  foldDirective,
-  getDirective,
-  graphDirective,
-  groupDirective,
-  hintDirective,
-  imageDirective,
-  itemDirective,
-  listDirectives,
-  markDirective,
-  materialDirective,
-  optionDirective,
-  optionsDirective,
-  questionDirective,
-  type RegisteredDirective,
-  refDirective,
-  segDirective,
-  solutionDirective,
-  stepDirective,
-  stepsDirective,
-  tipDirective,
-  variantDirective,
-  warningDirective,
-} from "./directives";
+import { answerDirective, blankDirective, boxDirective, colDirective, columnsDirective, defineDirective, directiveLocationSchema, exampleDirective, foldDirective, getDirective, graphDirective, groupDirective, hintDirective, imageDirective, itemDirective, listDirectives, markDirective, materialDirective, optionDirective, optionsDirective, questionDirective, type RegisteredDirective, refDirective, segDirective, solutionDirective, stepDirective, stepsDirective, tipDirective, variantDirective, warningDirective } from "./directives.ts";
 
 /**
  * 首发指令（§5.1.1(5) 表）清单与各指令契约的回归测试。

@@ -19,7 +19,6 @@ import {
   verdictSourceSchema,
 } from "./self-review.ts";
 
-export * from "./review-pack-preview.ts";
 
 /**
  * 单题完整导出（review-pack）契约（T6R.13，方案 §8/§9.1）：
@@ -49,7 +48,7 @@ export * from "./review-pack-preview.ts";
 // ---------- 常量 ----------
 
 /** 单题包内容合计大小上限（与学情数据包同口径；防御性——单题远小于此） */
-export const REVIEW_PACK_MAX_BYTES = LEARNING_PACK_MAX_BYTES;
+const REVIEW_PACK_MAX_BYTES = LEARNING_PACK_MAX_BYTES;
 
 // ---------- pack.json（zip 内主文件） ----------
 
@@ -65,7 +64,7 @@ export const REVIEW_PACK_MAX_BYTES = LEARNING_PACK_MAX_BYTES;
  * 单题包装配侧不产出（材料以「材料 A/B…」文本行内嵌），包内亦无 materials
  * 节可解析 m 编号——消费方不得依赖该键。
  */
-export const reviewPackQuestionSchema = learningPackV2QuestionSchema
+const reviewPackQuestionSchema = learningPackV2QuestionSchema
   .omit({
     // v2 独有：媒体清单/单元展示/必填 questionId（单题包 questionId 为教师域
     // 可选键——学生包由 superRefine 拒绝携带）
@@ -94,7 +93,7 @@ export const reviewPackQuestionSchema = learningPackV2QuestionSchema
  * 作答条目：学生自己的答案（两角色都携带——学生答案不是秘密）。
  * 教师域键（attemptId/studentId/判定/评语）只出现在教师包。
  */
-export const reviewPackResponseSchema = z.object({
+const reviewPackResponseSchema = z.object({
   no: z.number().int().min(1),
   /** 学生答案（人类可读序列化；未作为 null） */
   answerText: z.string().nullable(),
@@ -117,11 +116,11 @@ export const reviewPackResponseSchema = z.object({
  * 证据条目的图片行：复用 learning-pack v2 形状（omit spec——单题包只出
  * analysis 规格，字段恒定不再单列；ready=随包附上/missing=进缺失清单）。
  */
-export const reviewPackEvidenceImageSchema =
+const reviewPackEvidenceImageSchema =
   learningPackEvidenceImageSchema.omit({ spec: true });
 
 /** 证据条目：本次作答本题的手写原稿声明（phase 首版恒 scratch） */
-export const reviewPackEvidenceSchema = z.object({
+const reviewPackEvidenceSchema = z.object({
   ref: z.string().regex(PACK_REF_EVIDENCE_RE, "证据条目编号形如 e001"),
   phase: notePhaseSchema,
   state: learningPackEvidenceStateSchema,
@@ -198,7 +197,7 @@ export const reviewPackSchema = z
  * - EXPORT_ASSEMBLY_BROKEN：装配不变量破坏或打包期间文件消失（500）；
  * - UNAUTHORIZED / VALIDATION_ERROR / FORBIDDEN：与既有模块同义。
  */
-export const reviewPackErrorCodeSchema = z.enum([
+const reviewPackErrorCodeSchema = z.enum([
   "UNAUTHORIZED",
   "VALIDATION_ERROR",
   "FORBIDDEN",
@@ -490,4 +489,4 @@ export function renderReviewPackPrompt(input: ReviewPackPromptInput): string {
 // ---------- 推断类型导出 ----------
 
 export type ReviewPackRole = z.infer<typeof reviewPackSchema>["role"];
-export type ReviewPack = z.infer<typeof reviewPackSchema>;
+type ReviewPack = z.infer<typeof reviewPackSchema>;

@@ -60,4 +60,4 @@ export const questionNodeSchema = z.object({
 
 export type QuestionNode = z.infer<typeof questionNodeSchema>;
 export type QuestionNodeKind = z.infer<typeof questionNodeKindSchema>;
-export type QuestionNodeKey = z.infer<typeof questionNodeKeySchema>;
+type QuestionNodeKey = z.infer<typeof questionNodeKeySchema>;

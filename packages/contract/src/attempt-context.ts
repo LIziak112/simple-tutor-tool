@@ -34,7 +34,7 @@ export const attemptContextDataSchema = z.object({
 });
 
 /** 携带开卷上下文的成功响应壳 */
-export const attemptContextOkSchema = z.object({
+const attemptContextOkSchema = z.object({
   ok: z.literal(true),
   data: attemptContextDataSchema,
 });

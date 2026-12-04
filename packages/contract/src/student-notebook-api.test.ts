@@ -1,10 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import {
-  attemptContextGroupSchema,
-  attemptContextMaterialSchema,
-  attemptQuestionPublicSchema,
-} from "./attempt.ts";
+import { attemptContextGroupSchema, attemptContextMaterialSchema } from "./attempt-context.ts";
+import { attemptQuestionPublicSchema } from "./attempt.ts";
 import {
   notebookKernelEvidenceSchema,
   notebookRoundContextSchema,

@@ -1,10 +1,7 @@
 import { z } from "zod";
 import { annotationSurfaceLayoutSchema } from "./annotation.ts";
-import {
-  attemptSourceSchema,
-  attemptStatusSchema,
-  questionRevisionIdSchema,
-} from "./attempt.ts";
+import { attemptSourceSchema, attemptStatusSchema } from "./attempt-summary.ts";
+import { questionRevisionIdSchema } from "./attempt-submission.ts";
 import { questionAnswersSchema } from "./content.ts";
 import { studentAnswerSchema } from "./grading.ts";
 import {
@@ -39,11 +36,11 @@ import { aiMaterialKindSchema } from "./student-ai.ts";
 export const LEARNING_RECORD_VERSION = 1;
 
 /** 投影角色：决定各面的裁剪（装配层按角色取数；学生禁携清单见 superRefine） */
-export const learningRecordRoleSchema = z.enum(["student", "teacher", "ai"]);
+const learningRecordRoleSchema = z.enum(["student", "teacher", "ai"]);
 
 // ---------- 身份面 identity（§3.2） ----------
 
-export const learningRecordIdentitySchema = z.object({
+const learningRecordIdentitySchema = z.object({
   /** 唯一必带的定位键（= responses.id；学生视角本就下发） */
   questionRevisionId: questionRevisionIdSchema,
   /** 卷内题号（冻结序，1 起） */
@@ -58,7 +55,7 @@ export const learningRecordIdentitySchema = z.object({
 
 // ---------- 题面面 question（§3.3） ----------
 
-export const questionFacetSchema = z.object({
+const questionFacetSchema = z.object({
   /** 冻结快照是否存在（升级遗留缺失行为 false，不回填） */
   snapshotPresent: z.boolean(),
   /** 来自快照（题型标识 / 难度 1–5 / 考点列表） */
@@ -84,13 +81,13 @@ export const questionFacetSchema = z.object({
 // ---------- 作答面 answer（§3.4） ----------
 
 /** 作答修改史条目：由 events.answer_change 现算；无事件为 [] */
-export const answerHistoryEntrySchema = z.object({
+const answerHistoryEntrySchema = z.object({
   at: z.number().int().positive(),
   from: z.union([studentAnswerSchema, z.null()]).optional(),
   to: z.union([studentAnswerSchema, z.null()]).optional(),
 });
 
-export const answerFacetSchema = z.object({
+const answerFacetSchema = z.object({
   /** 学生自己的答案（非秘密，两角色都带）；null = 未作答 */
   current: z.union([studentAnswerSchema, z.null()]),
   /** 人类可读序列化（复用 review-pack 的 answerText 实现） */
@@ -105,7 +102,7 @@ export const answerFacetSchema = z.object({
 // ---------- 材料面 ink（§3.5）：三类材料 annotation / draft / formal_ink ----------
 
 /** 材料定位版本：teacher 必带；student 剥离 id 只留 revision/hash（P6） */
-export const inkMaterialVersionSchema = z
+const inkMaterialVersionSchema = z
   .object({
     revision: z.number().int().min(0),
     hash: z
@@ -119,7 +116,7 @@ export const inkMaterialVersionSchema = z
   .optional();
 
 /** 材料坐标系：纸面（逻辑宽 1000，草稿/正式手写）或底图像素域（圈画） */
-export const inkMaterialFrameSchema = z.discriminatedUnion("kind", [
+const inkMaterialFrameSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("paper"),
     width: z.literal(1000),
@@ -138,7 +135,7 @@ export const inkMaterialFrameSchema = z.discriminatedUnion("kind", [
 ]);
 
 /** 派生图引用：投影缓存，不是事实（P1）——只是附件引用 */
-export const inkMaterialImageSchema = z.object({
+const inkMaterialImageSchema = z.object({
   kind: z.enum(["snapshot", "analysis", "thumbnail", "base", "composite"]),
   pageIndex: z.number().int().min(0),
   pixelWidth: z.number().int().positive(),
@@ -148,7 +145,7 @@ export const inkMaterialImageSchema = z.object({
   state: z.enum(["ready", "missing"]),
 });
 
-export const inkMaterialFacetSchema = z.object({
+const inkMaterialFacetSchema = z.object({
   kind: aiMaterialKindSchema,
   present: z.boolean(),
   phase: notePhaseSchema.optional(),
@@ -190,7 +187,7 @@ export const inkMaterialFacetSchema = z.object({
  * 时间列，`teacher_marked_at` 可选迁移**不做**（拍板 D2：不做也不影响主线；
  * teacherMark 值只出现在 grading 面）。后续若做迁移，在此**追加**枚举值。
  */
-export const timelineKindSchema = z.enum([
+const timelineKindSchema = z.enum([
   "view",
   "focus",
   "blur",
@@ -215,7 +212,7 @@ export const timelineKindSchema = z.enum([
   "ai_reply",
 ]);
 
-export const timelineEntrySchema = z.strictObject({
+const timelineEntrySchema = z.strictObject({
   /** epoch ms（客户端时钟；serverSkewMs 供校正提示，服务端不改写时间） */
   at: z.number().int().positive(),
   kind: timelineKindSchema,
@@ -239,7 +236,7 @@ export const timelineEntrySchema = z.strictObject({
     .optional(),
 });
 
-export const timelineFacetSchema = z.object({
+const timelineFacetSchema = z.object({
   /** 按 at 升序（排序由装配层保证） */
   entries: z.array(timelineEntrySchema),
   clock: z.object({
@@ -252,7 +249,7 @@ export const timelineFacetSchema = z.object({
 
 // ---------- 判定面 grading（§3.7） ----------
 
-export const gradingFacetSchema = z.object({
+const gradingFacetSchema = z.object({
   answered: z.boolean(),
   // 判定域：teacher 全带；student 仅在「已公布」时带 autoCorrect/finalCorrect
   //（与结果页同一公布 gate——公布与否由装配层裁决，schema 不区分）
@@ -319,10 +316,10 @@ export const learningRecordSchema = z
     }
   });
 
-export type LearningRecord = z.infer<typeof learningRecordSchema>;
-export type LearningRecordRole = z.infer<typeof learningRecordRoleSchema>;
-export type InkMaterialFacet = z.infer<typeof inkMaterialFacetSchema>;
-export type TimelineEntry = z.infer<typeof timelineEntrySchema>;
+type LearningRecord = z.infer<typeof learningRecordSchema>;
+type LearningRecordRole = z.infer<typeof learningRecordRoleSchema>;
+type InkMaterialFacet = z.infer<typeof inkMaterialFacetSchema>;
+type TimelineEntry = z.infer<typeof timelineEntrySchema>;
 
 // ---------- 过程 / AI 常量（§6.2 / §7.3；拍板见 PR 描述） ----------
 
@@ -342,4 +339,4 @@ export const AI_MAX_POINTS_PER_MATERIAL = 6000;
 export const AI_STROKE_EPSILON_RATIO = 0.003;
 
 /** record.json 随包的 JSON Schema（§7.2；zod v4 运行时导出，与契约同源） */
-export const learningRecordJsonSchema = z.toJSONSchema(learningRecordSchema);
+const learningRecordJsonSchema = z.toJSONSchema(learningRecordSchema);

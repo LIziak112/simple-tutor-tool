@@ -8,13 +8,8 @@ import {
   learningPackManifestSchema,
 } from "./learning-pack.ts";
 import { NOTE_ANALYSIS_SLICE_OVERLAP_LOGICAL } from "./note.ts";
-import {
-  renderReviewPackPrompt,
-  reviewPackJsonSchema,
-  reviewPackPreviewDataSchema,
-  reviewPackSchema,
-  sizeTextOf,
-} from "./review-pack.ts";
+import { renderReviewPackPrompt, reviewPackJsonSchema, reviewPackSchema, sizeTextOf } from "./review-pack.ts";
+import { reviewPackPreviewDataSchema } from "./review-pack-preview.ts";
 
 /**
  * T6R.13 单题完整导出契约测试：

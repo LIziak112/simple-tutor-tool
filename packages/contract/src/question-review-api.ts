@@ -41,10 +41,10 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
 }
 
 /** question-review 单页行数上限（与教师作答列表同上限） */
-export const QUESTION_REVIEW_PAGE_MAX = 200;
+const QUESTION_REVIEW_PAGE_MAX = 200;
 
 /** 「错题与存疑」三档 kind（行级筛选口径见文件头注释） */
-export const questionReviewKindSchema = z.enum([
+const questionReviewKindSchema = z.enum([
   "wrong",
   "unsure",
   "corrected",
@@ -73,7 +73,7 @@ export const questionReviewQuerySchema = z.object({
 });
 
 /** 「错题与存疑」聚合行：一行 = (questionId, 该 kind 口径下最新代表作答) */
-export const questionReviewRowSchema = z.object({
+const questionReviewRowSchema = z.object({
   /** questions.id（来自 DSL） */
   questionId: z.string().min(1),
   /** 代表行所属 attempts.id（整行点击跳作答详情用） */
@@ -114,7 +114,7 @@ export const questionReviewDataSchema = z.object({
 // ---------- 具体化的成功壳 ----------
 
 /** 携带「错题与存疑」聚合结果的成功响应壳 */
-export const questionReviewOkSchema = apiOkExtend(questionReviewDataSchema);
+const questionReviewOkSchema = apiOkExtend(questionReviewDataSchema);
 
 // ---------- 推断类型导出 ----------
 
@@ -132,7 +132,7 @@ export const studentCorrectionNoteSchema = z.object({
   updatedAt: z.iso.datetime(),
 });
 
-export const studentQuestionReviewFactSchema = z.object({
+const studentQuestionReviewFactSchema = z.object({
   nodeId: z.string().min(1),
   questionNo: z.number().int().positive(),
   stemMd: z.string(),

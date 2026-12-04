@@ -13,18 +13,18 @@ export const RUBRIC_LEVEL_MAX = 4;
 export const RUBRIC_ITEMS_MAX = 8;
 export const RUBRIC_ITEM_TITLE_MAX_CHARS = 40;
 export const RUBRIC_ITEM_DESC_MAX_CHARS = 200;
-export const RUBRIC_NOTE_MAX_CHARS = 300;
-export const RUBRIC_EVIDENCE_MAX_CHARS = 300;
+const RUBRIC_NOTE_MAX_CHARS = 300;
+const RUBRIC_EVIDENCE_MAX_CHARS = 300;
 
 /** 量表的一项：id 由解析器按序生成（r1…），title 是显示名，desc 说明评什么 */
-export const rubricItemSchema = z
+const rubricItemSchema = z
   .object({
     id: z.string().min(1),
     title: z.string().min(1).max(RUBRIC_ITEM_TITLE_MAX_CHARS),
     desc: z.string().max(RUBRIC_ITEM_DESC_MAX_CHARS).optional(),
   })
   .strict();
-export type RubricItem = z.infer<typeof rubricItemSchema>;
+type RubricItem = z.infer<typeof rubricItemSchema>;
 
 /** 量表：首版档位固定 4（1–4），items 1–8 项 */
 export const rubricSchema = z
@@ -35,23 +35,23 @@ export const rubricSchema = z
   .strict();
 export type Rubric = z.infer<typeof rubricSchema>;
 
-export const rubricLevelSchema = z.number().int().min(1).max(RUBRIC_LEVEL_MAX);
+const rubricLevelSchema = z.number().int().min(1).max(RUBRIC_LEVEL_MAX);
 
 /** 一项评定：档位 + 可选证据句（Agent 用来指出原文段落 / 量表依据） */
-export const rubricRatingSchema = z
+const rubricRatingSchema = z
   .object({
     id: z.string().min(1),
     level: rubricLevelSchema,
     evidence: z.string().max(RUBRIC_EVIDENCE_MAX_CHARS).optional(),
   })
   .strict();
-export type RubricRating = z.infer<typeof rubricRatingSchema>;
+type RubricRating = z.infer<typeof rubricRatingSchema>;
 
-export const rubricSourceSchema = z.enum(["self", "agent"]);
-export type RubricSource = z.infer<typeof rubricSourceSchema>;
+const rubricSourceSchema = z.enum(["self", "agent"]);
+type RubricSource = z.infer<typeof rubricSourceSchema>;
 
 /** 一份完整评定（自评或 Agent 意见）：逐项档位 + 一句依据 + 时间 */
-export const rubricAssessmentSchema = z
+const rubricAssessmentSchema = z
   .object({
     source: rubricSourceSchema,
     ratings: z.array(rubricRatingSchema).min(1),
@@ -61,13 +61,13 @@ export const rubricAssessmentSchema = z
     taskId: z.uuid().optional(),
   })
   .strict();
-export type RubricAssessment = z.infer<typeof rubricAssessmentSchema>;
+type RubricAssessment = z.infer<typeof rubricAssessmentSchema>;
 
 /** 本人裁定：保留自评 / 采纳 Agent / 自行改写（custom 必带逐项档位） */
-export const rubricDecisionSchema = z.enum(["self", "agent", "custom"]);
-export type RubricDecision = z.infer<typeof rubricDecisionSchema>;
+const rubricDecisionSchema = z.enum(["self", "agent", "custom"]);
+type RubricDecision = z.infer<typeof rubricDecisionSchema>;
 
-export const rubricAdjudicationSchema = z
+const rubricAdjudicationSchema = z
   .object({
     decision: rubricDecisionSchema,
     ratings: z.array(rubricRatingSchema).min(1),
@@ -75,7 +75,7 @@ export const rubricAdjudicationSchema = z
     at: z.string().min(1),
   })
   .strict();
-export type RubricAdjudication = z.infer<typeof rubricAdjudicationSchema>;
+type RubricAdjudication = z.infer<typeof rubricAdjudicationSchema>;
 
 /**
  * 结果页单题的量表视图：量表 + 三份记录（缺省 null）+ 在途 Agent 任务。
@@ -114,13 +114,13 @@ export const rubricFinalRequestSchema = z
 export type RubricFinalRequest = z.infer<typeof rubricFinalRequestSchema>;
 
 /** Agent 经 MCP 写回的意见（taskId / leaseToken 走任务租约校验） */
-export const rubricOpinionInputSchema = z
+const rubricOpinionInputSchema = z
   .object({
     ratings: z.array(rubricRatingSchema).min(1),
     note: z.string().min(1).max(RUBRIC_NOTE_MAX_CHARS),
   })
   .strict();
-export type RubricOpinionInput = z.infer<typeof rubricOpinionInputSchema>;
+type RubricOpinionInput = z.infer<typeof rubricOpinionInputSchema>;
 
 // ---------- 纯函数 ----------
 
@@ -196,7 +196,7 @@ export function rubricRatingsEqual(
  * 服务端解析后落 Agent 记录，并把块替换成可读的量表意见段。MCP 通道仍走
  * submit_rubric_opinion 工具，不用这个块。
  */
-export const RUBRIC_OPINION_FENCE = "rubric-opinion";
+const RUBRIC_OPINION_FENCE = "rubric-opinion";
 
 /** 只认独占一行的开栏 / 闭栏：正文里内联提到 ```rubric-opinion 不算块 */
 const RUBRIC_OPINION_BLOCK_RE = new RegExp(
@@ -222,7 +222,7 @@ const rubricOpinionModelBlockSchema = z.object({
   note: z.string().optional(),
 });
 
-export type RubricOpinionBlockParse =
+type RubricOpinionBlockParse =
   /** 回信里没有块 */
   | { readonly kind: "none" }
   /** 有块但 JSON 不合法 / 不符口径；rest 已去掉全部块 */

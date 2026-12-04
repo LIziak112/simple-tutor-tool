@@ -29,15 +29,15 @@ import { z } from "zod";
  * choice 为材料内选择空位（完形：槽位映射 choice 子题）；match 为配对槽位
  * （matching 题声明其槽位集合）。
  */
-export const slotKindSchema = z.enum(["text", "choice", "match"]);
+const slotKindSchema = z.enum(["text", "choice", "match"]);
 export type SlotKind = z.infer<typeof slotKindSchema>;
 
 /** 片段锚点（:::seg 容器的抽取副本；order 为材料内出现顺序 0 起） */
-export const materialAnchorSchema = z.object({
+const materialAnchorSchema = z.object({
   id: z.string().min(1),
   order: z.number().int().min(0),
 });
-export type MaterialAnchor = z.infer<typeof materialAnchorSchema>;
+type MaterialAnchor = z.infer<typeof materialAnchorSchema>;
 
 /** 材料槽位（{{slot}} 文本标记的抽取副本；槽位身份 = (scopeId, slotId)，此处只存槽位自身） */
 export const materialSlotSchema = z.object({
@@ -94,7 +94,7 @@ export const materialPublicSchema = z.object({
   slots: z.array(materialSlotSchema).default([]),
   mediaPaths: z.array(z.string().min(1)).default([]),
 });
-export type MaterialPublic = z.infer<typeof materialPublicSchema>;
+type MaterialPublic = z.infer<typeof materialPublicSchema>;
 
 /**
  * 题组（教师侧完整形态）。组是叠加元数据（§5.2.4）：不产生题行、不出现在
@@ -131,7 +131,7 @@ export const questionGroupPublicSchema = z.object({
   materialRefs: z.array(materialRefSchema).default([]),
   questionIds: z.array(z.string().min(1)).default([]),
 });
-export type QuestionGroupPublic = z.infer<typeof questionGroupPublicSchema>;
+type QuestionGroupPublic = z.infer<typeof questionGroupPublicSchema>;
 
 /**
  * unit.groups 的叠加元数据形态（§5.2.4 定稿原文：`[{ id, title, label?,
@@ -145,7 +145,7 @@ export const unitGroupSchema = z.object({
   materialRefs: z.array(materialRefSchema).default([]),
   questionIds: z.array(z.string().min(1)).default([]),
 });
-export type UnitGroup = z.infer<typeof unitGroupSchema>;
+type UnitGroup = z.infer<typeof unitGroupSchema>;
 
 // ---------- 稳定 ID（§5.2.3 定稿表；TT-06 解析器/导入规范化的单一出处） ----------
 
@@ -154,12 +154,12 @@ export type UnitGroup = z.infer<typeof unitGroupSchema>;
  * 属性解析不歧义。缺省生成仅在「源文缺 id 且首次导入」时发生，生成后**回写
  * 源文**；重排、reparse、编辑、导出重导不重新生成（§5.2.3 / §4.3）。
  */
-export const MATERIAL_ID_PREFIX = "mat-";
-export const GROUP_ID_PREFIX = "grp-";
-export const SEGMENT_ID_PREFIX = "seg-";
-export const SLOT_ID_PREFIX = "slot-";
-export const OPTION_ID_PREFIX = "opt-";
-export const ITEM_ID_PREFIX = "item-";
+const MATERIAL_ID_PREFIX = "mat-";
+const GROUP_ID_PREFIX = "grp-";
+const SEGMENT_ID_PREFIX = "seg-";
+const SLOT_ID_PREFIX = "slot-";
+const OPTION_ID_PREFIX = "opt-";
+const ITEM_ID_PREFIX = "item-";
 
 /** 材料：`mat-{unitId}-{n}`（n 按文档出现顺序 1 起） */
 export function defaultMaterialIdOf(unitId: string, ordinal: number): string {

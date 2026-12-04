@@ -84,7 +84,7 @@ export const responseStudentAnswerSchema = z.object({
  * allowRepeat=false 的重复占用由 answer-kinds matching 行为的 inspectShape
  * 报告（只报告不拦截）。
  */
-export const matchingStudentAnswerSchema = z.object({
+const matchingStudentAnswerSchema = z.object({
   kind: z.literal("matching"),
   pairs: z.record(z.string().min(1), z.string().min(1)),
 });
@@ -94,7 +94,7 @@ export const matchingStudentAnswerSchema = z.object({
  * 不得进入、固定项在位为结构约束（inspectShape 报告，DISTRACTOR_IN_SEQUENCE
  * 等），schema 层不拦截。
  */
-export const orderingStudentAnswerSchema = z.object({
+const orderingStudentAnswerSchema = z.object({
   kind: z.literal("ordering"),
   sequence: z.array(z.string().min(1)),
 });

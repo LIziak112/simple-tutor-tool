@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { publicConfigDataSchema } from "./public-config.ts";
+import { publicConfigDataSchema } from "./shared-api.ts";
 
 /** 运行时公开配置契约测试（T2.12）：字段、类型与拒绝口径 */
 

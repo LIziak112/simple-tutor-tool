@@ -26,7 +26,7 @@ import type { Question, QuestionType } from "./content.ts";
 
 /** 判定来源三值（AI 评判接入时另行扩展，本轮不预设——设计方案 §6.2） */
 export const verdictSourceSchema = z.enum(["auto", "teacher", "self"]);
-export type VerdictSource = z.infer<typeof verdictSourceSchema>;
+type VerdictSource = z.infer<typeof verdictSourceSchema>;
 
 /**
  * 自评状态（合并基线共享 schema：v2 学习记录 learning-record 的 reviewSource
@@ -45,19 +45,19 @@ export const selfReviewStateSchema = z
     awaitingSelfReview: z.boolean(),
   })
   .strict();
-export type SelfReviewState = z.infer<typeof selfReviewStateSchema>;
+type SelfReviewState = z.infer<typeof selfReviewStateSchema>;
 
 /**
  * 自评 verdict：correct/wrong 是判断；undecided = 撤回自评（回到暂不判断）。
  * 「暂不判断」不是一次写入——undecided 是清除自评记录的幂等写（revision
  * 递增）；从未自评的行天然处于暂不判断。
  */
-export const selfReviewVerdictSchema = z.enum([
+const selfReviewVerdictSchema = z.enum([
   "correct",
   "wrong",
   "undecided",
 ]);
-export type SelfReviewVerdict = z.infer<typeof selfReviewVerdictSchema>;
+type SelfReviewVerdict = z.infer<typeof selfReviewVerdictSchema>;
 
 /** 自评记录（只存实际判断，correct/wrong；at 为 UTC ISO） */
 export const selfReviewRecordSchema = z.object({
@@ -92,11 +92,11 @@ export const effectiveVerdictSchema = z.object({
 export type EffectiveVerdict = z.infer<typeof effectiveVerdictSchema>;
 
 /** 409 SELF_REVIEW_REVISION_CONFLICT 附 _current：最新自评与 revision */
-export const selfReviewConflictCurrentSchema = z.object({
+const selfReviewConflictCurrentSchema = z.object({
   selfReview: selfReviewRecordSchema.nullable(),
   revision: z.number().int().nonnegative(),
 });
-export type SelfReviewConflictCurrent = z.infer<
+type SelfReviewConflictCurrent = z.infer<
   typeof selfReviewConflictCurrentSchema
 >;
 
@@ -152,7 +152,7 @@ export function effectiveVerdictOf(
  * 行级判定 = gradingPolicy === "reference_self"（§5.6 衔接：行上直接可判，
  * 不必反解快照 answers）。
  */
-export type SelfReviewQuestionState =
+type SelfReviewQuestionState =
   | "not_submitted"
   | "pending_release"
   | "teacher_judged"
@@ -161,7 +161,7 @@ export type SelfReviewQuestionState =
   | "self_reviewed"
   | "teacher_pending";
 
-export interface SelfReviewStateInput {
+interface SelfReviewStateInput {
   readonly submitted: boolean;
   /** 公布 gate 四态是否为 released（resolvePracticeQuestionFeedbackState 单一出处） */
   readonly released: boolean;
@@ -197,7 +197,7 @@ export const gradingPolicySchema = z.enum([
   "reference_self",
   "manual_only",
 ]);
-export type GradingPolicy = z.infer<typeof gradingPolicySchema>;
+type GradingPolicy = z.infer<typeof gradingPolicySchema>;
 
 /**
  * 开卷冻结规则（§5.6 表）：新建 attempt 每一行按**题目快照内容**写入策略——
@@ -234,7 +234,7 @@ export function gradingPolicyOf(
  * - 新题型行 NULL 只可能是异常数据（开卷即冻结）：兜底 manual_only——
  *   判定来源枯竭，唯一出口是教师，不伪造自动判定。
  */
-export type RowGradingSemantics =
+type RowGradingSemantics =
   | { readonly kind: "auto" }
   | { readonly kind: "reference_self" }
   | { readonly kind: "manual_only" }

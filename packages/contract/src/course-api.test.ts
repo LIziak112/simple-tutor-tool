@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { courseUpdateRequestSchema } from "./content-api.ts";
+import { courseUpdateRequestSchema } from "./course-metadata.ts";
 import {
   courseDetailDataSchema,
   courseDetailItemSchema,

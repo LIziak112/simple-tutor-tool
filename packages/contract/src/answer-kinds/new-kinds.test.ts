@@ -18,7 +18,7 @@ import {
   type OrderingPublicStructure,
   orderingPublicStructureOf,
   type PublicStructureByKind,
-} from "./index.ts";
+} from "../answer-kinds.ts";
 
 // ---------- 编译期负例（@ts-expect-error 带原因；tsc 消费，运行时零执行） ----------
 

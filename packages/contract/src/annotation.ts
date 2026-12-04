@@ -1,6 +1,6 @@
 import type { ZodIssue } from "zod";
 import { z } from "zod";
-import { questionRevisionIdSchema } from "./attempt.ts";
+import { questionRevisionIdSchema } from "./attempt-submission.ts";
 import { attemptWriteProofFields } from "./attempt-session.ts";
 import {
   inkDeletedStrokeSchema,
@@ -380,7 +380,7 @@ const annotationSurfaceLayoutV2Schema = z.strictObject({
   fontSignature: annotationHashSchema,
   compatibility: annotationSurfaceCompatibilitySchema.optional(),
 });
-export const annotationFrozenControlSchema = z.strictObject({
+const annotationFrozenControlSchema = z.strictObject({
   slotId: z.string().min(1).max(128),
   kind: z.literal("text"),
   x: z.number().finite().nonnegative(),
@@ -388,7 +388,7 @@ export const annotationFrozenControlSchema = z.strictObject({
   width: z.number().finite().positive(),
   height: z.number().finite().positive(),
 });
-export type AnnotationFrozenControl = z.infer<
+type AnnotationFrozenControl = z.infer<
   typeof annotationFrozenControlSchema
 >;
 const annotationSurfaceLayoutV3Schema = annotationSurfaceLayoutV2Schema.extend({
@@ -441,7 +441,7 @@ export function annotationSurfaceLayoutCore<T extends AnnotationSurfaceLayout>(
 }
 
 /** 运维重置的作答标画代次；缺省 0，其他作答与历史只读数据不受影响。 */
-export const annotationResetVersionSchema = z
+const annotationResetVersionSchema = z
   .number()
   .int()
   .nonnegative()
@@ -674,7 +674,7 @@ export const annotationBasePreviewDataSchema = z
 // ---------- 回看视图 ----------
 
 /** 标注元信息（视图内嵌；正文 doc 同响应携带，无需单独取文档端点） */
-export const annotationMetaSchema = z.object({
+const annotationMetaSchema = z.object({
   annotationId: z.uuid(),
   revision: z.number().int().min(1),
   hash: annotationHashSchema,
@@ -864,9 +864,9 @@ export function annotationBaseImageUrl(
 // ---------- 推断类型导出 ----------
 
 export type AnnotationPhase = z.infer<typeof annotationPhaseSchema>;
-export type AnnotationBaseState = z.infer<typeof annotationBaseStateSchema>;
+type AnnotationBaseState = z.infer<typeof annotationBaseStateSchema>;
 export type AnnotationDoc = z.infer<typeof annotationDocSchema>;
-export type AnnotationUploadMeta = z.infer<typeof annotationUploadMetaSchema>;
+type AnnotationUploadMeta = z.infer<typeof annotationUploadMetaSchema>;
 /** 输入类型：phase 可缺省（缺省 = scratch，旧客户端零变化） */
 export type AnnotationUploadMetaInput = z.input<
   typeof annotationUploadMetaSchema

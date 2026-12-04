@@ -26,17 +26,17 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
 // ---------- 字段策略 ----------
 
 /** 学生密码策略：至少 6 个字符（面向中小学生，比教师的 8 位放宽），最长 128（防超大输入撑爆 scrypt） */
-export const STUDENT_PASSWORD_MIN = 6;
-export const STUDENT_PASSWORD_MAX = 128;
+const STUDENT_PASSWORD_MIN = 6;
+const STUDENT_PASSWORD_MAX = 128;
 
 /** 姓名 / 登录名最大长度（登录名默认等于姓名，允许中文，§5.7） */
-export const STUDENT_NAME_MAX = 32;
+const STUDENT_NAME_MAX = 32;
 
 /** 备注最大长度 */
-export const STUDENT_NOTE_MAX = 200;
+const STUDENT_NOTE_MAX = 200;
 
 /** 学生显示姓名：trim 后 1–32 字符 */
-export const studentDisplayNameSchema = z
+const studentDisplayNameSchema = z
   .string()
   .trim()
   .min(1, "姓名不能为空")
@@ -46,20 +46,20 @@ export const studentDisplayNameSchema = z
  * 登录名：trim 后 1–32 字符，允许中文（默认等于姓名，重名时改成「张三2」之类，§5.7）；
  * 全局唯一（大小写敏感精确匹配，见 student-service）。
  */
-export const studentLoginNameSchema = z
+const studentLoginNameSchema = z
   .string()
   .trim()
   .min(1, "登录名不能为空")
   .max(STUDENT_NAME_MAX, `登录名最多 ${STUDENT_NAME_MAX} 个字符`);
 
 /** 学生密码（创建提供初始密码 / 自助修改新密码时校验；登录时只要求非空） */
-export const studentPasswordSchema = z
+const studentPasswordSchema = z
   .string()
   .min(STUDENT_PASSWORD_MIN, `密码至少需要 ${STUDENT_PASSWORD_MIN} 个字符`)
   .max(STUDENT_PASSWORD_MAX, `密码最多 ${STUDENT_PASSWORD_MAX} 个字符`);
 
 /** 备注：trim 后可为空（空按无备注存 null）；最多 200 字符 */
-export const studentNoteSchema = z
+const studentNoteSchema = z
   .string()
   .trim()
   .max(STUDENT_NOTE_MAX, `备注最多 ${STUDENT_NOTE_MAX} 个字符`);
@@ -210,7 +210,7 @@ export const studentPasswordChangeRequestSchema = z.object({
  * - LOCKED：连续失败达到阈值被临时锁定（§5.7）；
  * - UNAUTHORIZED / VALIDATION_ERROR：与 auth 模块同义。
  */
-export const studentErrorCodeSchema = z.enum([
+const studentErrorCodeSchema = z.enum([
   "STUDENT_NOT_FOUND",
   "LOGIN_NAME_TAKEN",
   "LINK_INVALID",
@@ -223,14 +223,14 @@ export const studentErrorCodeSchema = z.enum([
 // ---------- 具体化的成功壳 ----------
 
 /** 携带学生列表的成功响应壳 */
-export const studentListOkSchema = apiOkExtend(studentListDataSchema);
+const studentListOkSchema = apiOkExtend(studentListDataSchema);
 /** 携带创建结果（含一次性初始密码）的成功响应壳 */
-export const studentCreateOkSchema = apiOkExtend(studentCreateDataSchema);
+const studentCreateOkSchema = apiOkExtend(studentCreateDataSchema);
 /** 携带学生摘要的成功响应壳（PATCH） */
 /** 携带重置密码结果的成功响应壳 */
 /** 携带重置链接结果的成功响应壳 */
 /** 携带学生基本信息（登录成功 / me）的成功响应壳 */
-export const studentMeOkSchema = apiOkExtend(studentMeDataSchema);
+const studentMeOkSchema = apiOkExtend(studentMeDataSchema);
 
 // ---------- 推断类型导出 ----------
 
@@ -245,6 +245,6 @@ export type StudentResetPasswordData = z.infer<
 export type StudentResetLinkData = z.infer<typeof studentResetLinkDataSchema>;
 export type StudentLoginRequest = z.infer<typeof studentLoginRequestSchema>;
 export type StudentMeData = z.infer<typeof studentMeDataSchema>;
-export type StudentPasswordChangeRequest = z.infer<
+type StudentPasswordChangeRequest = z.infer<
   typeof studentPasswordChangeRequestSchema
 >;

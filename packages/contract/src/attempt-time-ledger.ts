@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 /** 首提交封存，客户端时钟活动证据；与旧动态 activity v1 分开版本化。 */
-export const ATTEMPT_TIME_LEDGER_VERSION = 1 as const;
+const ATTEMPT_TIME_LEDGER_VERSION = 1 as const;
 const seconds = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 export const sealedQuestionTimeSchema = z.discriminatedUnion("state", [
   z
@@ -22,8 +22,8 @@ export const sealedQuestionTimeSchema = z.discriminatedUnion("state", [
     })
     .strict(),
 ]);
-export type SealedQuestionTime = z.infer<typeof sealedQuestionTimeSchema>;
-export const sealedTimeAggregateSchema = z
+type SealedQuestionTime = z.infer<typeof sealedQuestionTimeSchema>;
+const sealedTimeAggregateSchema = z
   .object({
     metric: z.literal("question_activity_sealed"),
     version: z.literal(1),
@@ -47,7 +47,7 @@ export const sealedTimeAggregateSchema = z
       ctx.addIssue({ code: "custom", message: "用时覆盖与合计不一致" });
     }
   });
-export type SealedTimeAggregate = z.infer<typeof sealedTimeAggregateSchema>;
+type SealedTimeAggregate = z.infer<typeof sealedTimeAggregateSchema>;
 export const attemptTimeSchema = z.union([
   sealedTimeAggregateSchema,
   z
@@ -104,7 +104,7 @@ export function aggregateSealedTime(
 }
 
 /** 跨卷统计分指标输出，绝不把历史焦点秒混进活动秒。 */
-export function aggregateResponseTimes(
+function aggregateResponseTimes(
   rows: readonly ResponseTime[],
 ): AttemptTime[] {
   const activity = rows.filter(

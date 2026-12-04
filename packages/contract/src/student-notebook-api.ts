@@ -1,10 +1,7 @@
 import { z } from "zod";
-import {
-  attemptContextGroupSchema,
-  attemptContextMaterialSchema,
-  attemptQuestionPublicSchema,
-  attemptSourceSchema,
-} from "./attempt.ts";
+import { attemptContextGroupSchema, attemptContextMaterialSchema } from "./attempt-context.ts";
+import { attemptQuestionPublicSchema } from "./attempt.ts";
+import { attemptSourceSchema } from "./attempt-summary.ts";
 import { questionAnswersSchema } from "./content.ts";
 import {
   noteRecordMetaSchema,
