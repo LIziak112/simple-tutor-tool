@@ -22,11 +22,3 @@ secret.key
 .codex/
 .agents/
 .workbuddy-ai/
-
-# Repowise 本地索引缓存忽略，仅保留团队共享的架构治理规则文件
-/.repowise/*
-!/.repowise/decisions.yaml
-!/.repowise/components.yaml
-!/.repowise/policies.yaml
-!/.repowise/teams.yaml
-!/.repowise/health-rules.json

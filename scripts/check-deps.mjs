@@ -14,6 +14,7 @@
  * 10. `apps/web/src/components/{ui,patterns}` -> L1/L2 UI purity; ZERO static/dynamic/re-export imports into `features`, `pages`, or `kernel`.
  * 11. `apps/web/src` -> barrel file ratchet; ONLY the 3 grandfathered `index.ts(x)` files are permitted.
  * 12. `apps/server/src`, `packages/<pkg>/src`, `packages/kits/<kit>/src` -> ZERO runtime value circular dependencies (Tarjan SCC).
+ * 13. `AGENTS.md` -> zero stale repository path or npm script references (doc-drift guard).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -376,6 +377,44 @@ for (const srcRoot of discoverRuntimeCycleRoots()) {
   }
 }
 
+// Rule 13: AGENTS.md path & npm script doc-drift guard
+const DOC_CODE_SEGMENT_RE = /```[^\n]*\n([\s\S]*?)```|`([^`\n]+)`/g;
+const DOC_TOKEN_SPLIT_RE = /[\s→;()"'<>|&+=\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+/;
+const DOC_REL_PATH_RE = /^(?:apps|packages|extensions|scripts|specs|tests|docs|ops)\/[A-Za-z0-9._/-]+$/;
+const DOC_NPM_RUN_RE = /\bnpm run ([A-Za-z0-9:_-]+)/g;
+
+function checkAgentsDocDrift() {
+  const agentsPath = path.join(ROOT, 'AGENTS.md');
+  if (!fs.existsSync(agentsPath)) return;
+  const markdown = fs.readFileSync(agentsPath, 'utf8');
+  const referencedPaths = new Set();
+  for (const match of markdown.matchAll(DOC_CODE_SEGMENT_RE)) {
+    const segment = match[1] ?? match[2] ?? '';
+    for (const rawToken of segment.split(DOC_TOKEN_SPLIT_RE)) {
+      const token = rawToken.replace(/\/+$/, '');
+      if (token === 'LOCKED_MANIFEST.sha256' || DOC_REL_PATH_RE.test(token)) referencedPaths.add(token);
+    }
+  }
+  for (const relPath of referencedPaths) {
+    if (!fs.existsSync(path.join(ROOT, relPath))) {
+      violations.push(`AGENTS.md -> "${relPath}": referenced path does not exist in repository (doc drift)`);
+    }
+  }
+  const pkgJsonPath = path.join(ROOT, 'package.json');
+  if (!fs.existsSync(pkgJsonPath)) return;
+  const pkgScripts = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'))?.scripts ?? {};
+  const referencedScripts = new Set(Array.from(markdown.matchAll(DOC_NPM_RUN_RE), (m) => m[1]));
+  for (const scriptName of referencedScripts) {
+    if (!Object.hasOwn(pkgScripts, scriptName)) {
+      violations.push(
+        `AGENTS.md -> "npm run ${scriptName}": referenced npm script does not exist in package.json (doc drift)`,
+      );
+    }
+  }
+}
+
+checkAgentsDocDrift();
+
 if (violations.length > 0) {
   console.error(`DEPS GATE FAILED (${violations.length} violation(s)):`);
   for (const v of violations) console.error(`  - ${v}`);
@@ -383,5 +422,5 @@ if (violations.length > 0) {
 }
 
 console.log(
-  'DEPS GATE PASSED (3-kernel unidirectional layering, legacy glue seal, L1/L2 UI purity, barrel ratchet, and zero runtime cycles verified).',
+  'DEPS GATE PASSED (3-kernel unidirectional layering, legacy glue seal, L1/L2 UI purity, barrel ratchet, zero runtime cycles, and AGENTS.md doc-drift guard verified).',
 );

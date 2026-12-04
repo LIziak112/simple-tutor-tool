@@ -235,3 +235,56 @@ test('Rule 12 negative & positive proof: check-deps rejects runtime value cycles
     fs.rmSync(runtimeCycleTmp, { recursive: true, force: true });
   }
 });
+
+test('Rule 13 positive & negative proof: check-deps validates AGENTS.md repository paths and npm run scripts against doc drift', () => {
+  const validTmp = makeTempRoot({
+    'AGENTS.md': [
+      '# Charter',
+      '- Core dir: `packages/kernel-core/src`',
+      '- Manifest: `LOCKED_MANIFEST.sha256`',
+      '- Gate: `npm run gate:deps`',
+    ].join('\n'),
+    'packages/kernel-core/src/contracts.ts': 'export const ok = true;\n',
+    'LOCKED_MANIFEST.sha256': '0000000000000000000000000000000000000000000000000000000000000000  contracts.ts\n',
+    'package.json': JSON.stringify({
+      name: 'doc-drift-valid-fixture',
+      private: true,
+      scripts: { 'gate:deps': 'node scripts/check-deps.mjs' },
+    }),
+  });
+  try {
+    const okRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', validTmp], { encoding: 'utf8' });
+    assert.equal(okRes.status, 0, `valid AGENTS.md references must pass: ${okRes.stderr}`);
+  } finally {
+    fs.rmSync(validTmp, { recursive: true, force: true });
+  }
+
+  const driftTmp = makeTempRoot({
+    'AGENTS.md': [
+      '# Charter',
+      '- Missing module: `apps/web/src/features/ghost-mod/Ghost.tsx`',
+      '```bash',
+      'npm run gate:nonexistent',
+      '```',
+    ].join('\n'),
+    'package.json': JSON.stringify({
+      name: 'doc-drift-invalid-fixture',
+      private: true,
+      scripts: { 'gate:deps': 'node scripts/check-deps.mjs' },
+    }),
+  });
+  try {
+    const badRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', driftTmp], { encoding: 'utf8' });
+    assert.notEqual(badRes.status, 0, 'check-deps must exit non-zero on stale AGENTS.md path or npm script');
+    assert.match(
+      badRes.stderr,
+      /AGENTS\.md -> "apps\/web\/src\/features\/ghost-mod\/Ghost\.tsx": referenced path does not exist in repository \(doc drift\)/,
+    );
+    assert.match(
+      badRes.stderr,
+      /AGENTS\.md -> "npm run gate:nonexistent": referenced npm script does not exist in package\.json \(doc drift\)/,
+    );
+  } finally {
+    fs.rmSync(driftTmp, { recursive: true, force: true });
+  }
+});
