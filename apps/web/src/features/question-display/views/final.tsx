@@ -1,7 +1,10 @@
 import { dispatchBehavior, emptyPublicStructure } from "@tutor/contract";
-import { formatReferenceAnswers } from "@/features/question-display/answer-format";
-import { FinalAnswerInput } from "@/features/question-display/FinalAnswerInput";
+import { cn } from "cn";
+import { Keyboard, Sigma } from "lucide-react";
+import type { MathfieldElement } from "mathlive";
+import { useEffect, useRef, useState } from "react";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
+import { formatReferenceAnswers } from "@/features/question-display/answer-format";
 import type {
   AnswerKindView,
   PreparedOf,
@@ -17,6 +20,135 @@ import { AnswerComparisonShell, referenceColumnOf } from "./comparison";
  * 控件区（HandwrittenControls）托管本视图，题面不重复（§10 final 不重复）。
  * 控制器所有权不变：登记表不接管纸面引擎/收笔/落盘（I03，§3 证据层）。
  */
+
+let mathliveLoaded = false;
+
+async function ensureMathfield(): Promise<boolean> {
+  if (mathliveLoaded || customElements.get("math-field")) {
+    mathliveLoaded = true;
+    return true;
+  }
+  await import("mathlive/fonts.css");
+  const { MathfieldElement } = await import("mathlive");
+  MathfieldElement.fontsDirectory = null;
+  MathfieldElement.soundsDirectory = null;
+  customElements.define("math-field", MathfieldElement);
+  mathliveLoaded = true;
+  return true;
+}
+
+function FinalAnswerInput({
+  value,
+  onChange,
+  label = "最终答案",
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  label?: string;
+}) {
+  const [mode, setMode] = useState<"plain" | "math">("plain");
+  const [mathReady, setMathReady] = useState<boolean | null>(null);
+  const mathRef = useRef<MathfieldElement | null>(null);
+
+  useEffect(() => {
+    if (mode !== "math" || mathReady !== null) return;
+    let alive = true;
+    ensureMathfield()
+      .then((ok) => {
+        if (alive) setMathReady(ok);
+      })
+      .catch(() => {
+        if (alive) setMathReady(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [mode, mathReady]);
+
+  useEffect(() => {
+    if (mode === "math" && mathRef.current && mathRef.current.value !== value) {
+      mathRef.current.value = value;
+    }
+  }, [mode, value]);
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm font-medium">{label}</span>
+        <fieldset
+          aria-label="输入方式"
+          className="m-0 flex overflow-hidden rounded-lg border border-border p-0"
+        >
+          {(
+            [
+              ["plain", "普通输入", Keyboard],
+              ["math", "数学键盘", Sigma],
+            ] as const
+          ).map(([m, text, Icon]) => (
+            <button
+              key={m}
+              type="button"
+              aria-pressed={mode === m}
+              disabled={m === "math" && mathReady === false}
+              onClick={() => setMode(m)}
+              className={cn(
+                "flex h-11 items-center gap-1.5 px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
+                mode === m
+                  ? "bg-primary text-primary-foreground"
+                  : "bg-background hover:bg-muted",
+              )}
+            >
+              <Icon aria-hidden className="size-4" />
+              {text}
+            </button>
+          ))}
+        </fieldset>
+      </div>
+
+      {mode === "plain" && (
+        <input
+          type="text"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          placeholder="填写最终答案（如计算结果）"
+          aria-label={label}
+          className="h-11 min-w-0 rounded-md border border-border bg-background px-3 text-base outline-none transition-colors focus-visible:border-primary focus-visible:ring-3 focus-visible:ring-ring/50"
+        />
+      )}
+
+      {mode === "math" && mathReady === null && (
+        <p
+          aria-live="polite"
+          className="flex h-11 items-center rounded-md border border-border bg-muted/40 px-3 text-sm text-muted-foreground"
+        >
+          数学键盘加载中…
+        </p>
+      )}
+      {mode === "math" && mathReady === false && (
+        <div className="flex h-11 items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 text-sm text-destructive">
+          <span>数学键盘加载失败，请先用普通输入</span>
+          <button
+            type="button"
+            className="h-11 shrink-0 font-medium underline underline-offset-2"
+            onClick={() => setMathReady(null)}
+          >
+            重试
+          </button>
+        </div>
+      )}
+      {mode === "math" && mathReady === true && (
+        <math-field
+          ref={mathRef}
+          aria-label={label}
+          class="math-field-final-answer block h-11 w-full rounded-md border border-border bg-background px-3 text-base outline-none"
+          onInput={(event) => {
+            onChange(event.currentTarget.getValue("plain-text"));
+          }}
+        />
+      )}
+    </div>
+  );
+}
 
 export const finalView: AnswerKindView<
   StudentAnswerOfKind<"final">,

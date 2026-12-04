@@ -32,7 +32,7 @@ const KIND_LABELS: Record<AiPromptKind, string> = {
   mixed: "混合",
 };
 
-export interface AiPromptInput {
+interface AiPromptInput {
   /** 生成内容的 kind */
   kind: AiPromptKind;
   /** 主题/考点（可选；空时提示词里写「教师自定」） */

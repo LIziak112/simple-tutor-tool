@@ -14,7 +14,7 @@ import {
   slicePreviewEvidenceImages,
 } from "./export-wizard-model";
 
-export interface ExportWizardPreviewStepProps {
+interface ExportWizardPreviewStepProps {
   previewMutation: ReturnType<typeof useLearningPackPreview>;
   previewBuildError: string | null;
   studentCount: number;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { testPortalRoutes } from "@/test/portal-fixture";
-import { memoAbsoluteTime, memoSourceHref } from "./memo-display";
+import { memoAbsoluteTime, memoSourceHref } from "./MemoMetadata";
 
 describe("随笔本地分钟", () => {
   it("按记录日期使用DST偏移，无效日期降级", () => {

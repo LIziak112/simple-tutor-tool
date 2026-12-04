@@ -29,7 +29,7 @@ import type { CSSProperties, ReactNode } from "react";
  * 顺序计算/乐观更新/请求都在 reorder-logic + 页面层，本文件只管手势与可访问性。
  */
 
-export interface SortableZoneProps {
+interface SortableZoneProps {
   /** 本列表全部 item id（完整顺序，作为 SortableContext items） */
   ids: readonly string[];
   /** 松手后新的完整顺序（父组件做乐观更新 + 调 reorder 接口 + 失败回滚） */
@@ -88,14 +88,14 @@ export function SortableZone({
 }
 
 /** useSortable 的结果（调用方把 ref/style/attributes 落到行元素上） */
-export type SortableHandleProps = ReturnType<
+type SortableHandleProps = ReturnType<
   typeof useSortable
 >["attributes"] & {
   ref: (element: HTMLElement | null) => void;
   style: CSSProperties;
 };
 
-export interface SortableItemProps {
+interface SortableItemProps {
   id: string;
   children: (handle: {
     /** 展开到行元素（ref + transform 样式 + role/aria） */

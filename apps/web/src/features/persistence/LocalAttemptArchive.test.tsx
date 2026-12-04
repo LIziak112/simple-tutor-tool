@@ -15,7 +15,7 @@ import {
 import {
   DownloadLocalAttempt,
   localAttemptArchive,
-} from "./LocalAttemptArchive";
+} from "./use-local-attempt-activation";
 
 const attempt: AttemptSummary = {
   id: "old",

@@ -10,7 +10,7 @@ import { usePortalClients } from "@/features/runtime/portal-runtime";
  */
 
 /** 策略查询键（保存成功后失效重取） */
-export const practiceFeedbackSettingsKey = [
+const practiceFeedbackSettingsKey = [
   "teacher",
   "practice-feedback",
 ] as const;

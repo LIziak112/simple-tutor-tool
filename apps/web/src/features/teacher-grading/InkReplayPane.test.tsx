@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, fetchTeacherInkStrokesApi } from "@/lib/api";
 import { cleanup, render, screen } from "@/test/render-with-portal";
-import { InkReplayPane } from "./InkReplayPane.tsx";
+import { InkReplayPane } from "./InkLightbox";
 
 /**
  * InkReplayPane（T3.3 教师端回放三态）测试：

@@ -37,7 +37,7 @@ function warn(line: number, message: string): LintIssue {
   return { level: "warning", line, column: 1, code: "EDIT_CHECK", message };
 }
 
-export interface QuestionEditSheetProps {
+interface QuestionEditSheetProps {
   questionId: string;
   unitId?: string;
   onClose: () => void;
@@ -291,7 +291,7 @@ export function QuestionEditSheet({
   );
 }
 
-export interface LectureEditSheetProps {
+interface LectureEditSheetProps {
   lectureId: string;
   onClose: () => void;
 }

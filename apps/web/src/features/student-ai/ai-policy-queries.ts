@@ -20,7 +20,7 @@ export const teacherAiSettingsDraftKey = [
 ] as const;
 
 /** 学生/作业覆盖查询键（按对象分 key） */
-export const aiPolicyOverrideKey = (type: string, id: string) =>
+const aiPolicyOverrideKey = (type: string, id: string) =>
   ["teacher", "ai-policy", type, id] as const;
 
 /** 学生/作业覆盖草稿键（gcTime Infinity，弹层重开不丢未保存编辑） */

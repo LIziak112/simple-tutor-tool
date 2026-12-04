@@ -6,7 +6,7 @@ import {
 } from "@tutor/contract";
 import { describe, expect, it } from "vitest";
 import { HANDWRITTEN_TYPES } from "@/features/question-display/answer-format";
-import { questionBindings } from "./question-binding";
+import { questionBindings } from "./prepare-question";
 
 /**
  * 题型绑定测试（方案 §4.1，UA-02）：

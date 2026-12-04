@@ -68,7 +68,7 @@ import {
  *   "session" 订阅会话偏好并提供「手指书写」切换。
  * - 工具栏触控目标不小于 44px（ui-conventions iPad 硬性要求）。
  */
-export interface InkPadProps {
+interface InkPadProps {
   /** 底层引擎：atrament（页内答题区，默认）/ excalidraw（全屏作答） */
   engine?: InkEngineKind;
   /** 保活纸面收起时停止输入，默认开启以兼容其他调用方。 */
@@ -126,7 +126,7 @@ export interface InkPadProps {
 }
 
 /** auto=旧行为；pen=手指只滚动；session=会话输入偏好。 */
-export type InkPadInputMode = "auto" | "pen" | "session";
+type InkPadInputMode = "auto" | "pen" | "session";
 
 /** 颜色按钮的色块（黑/蓝/红） */
 const COLOR_SWATCH: Record<InkPenColor, string> = {

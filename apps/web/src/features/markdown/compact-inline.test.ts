@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compactInlineSource } from "./compact-inline";
+import { compactInlineSource } from "./RichMarkdown";
 
 /**
  * compactInlineSource 单测：单行收敛形态的源文降级口径——图片/表格占位、

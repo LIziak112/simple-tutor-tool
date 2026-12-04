@@ -19,7 +19,7 @@ export const teacherAiPromptsDraftKey = [
 ] as const;
 
 /** 学生 AI 提示词查询键 */
-export const studentAiPromptsKey = ["student", "ai-prompts"] as const;
+const studentAiPromptsKey = ["student", "ai-prompts"] as const;
 
 /** 读教师 AI 提示词槽位 */
 export function useTeacherAiPrompts() {

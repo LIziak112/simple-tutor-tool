@@ -3,7 +3,6 @@ import { ChevronDown, ChevronRight, FileArchive, Loader2, TriangleAlert } from "
 import { useState } from "react";
 import { ErrorRetry } from "@/components/ErrorRetry";
 import { Button } from "@/components/ui/button";
-import { QUESTION_LEVEL_OPTIONS } from "@/features/export/export-wizard-options";
 import type { useLibraryLectures } from "@/features/library/library-queries";
 import type { OutlineItem } from "@/features/markdown/outline";
 import { useLectureOutline } from "./export-queries";
@@ -11,12 +10,13 @@ import {
   EVIDENCE_PHASE_ITEMS,
   errorMessageOf,
   hasContentModuleOf,
+  QUESTION_LEVEL_OPTIONS,
   type QuestionLevelValue,
 } from "./export-wizard-model";
 
 const EMPTY_SET: ReadonlySet<number> = new Set();
 
-export interface ExportWizardModulesStepProps {
+interface ExportWizardModulesStepProps {
   lecturesQuery: ReturnType<typeof useLibraryLectures>;
   lecturePicks: ReadonlyMap<string, Set<number>>;
   questionLevel: QuestionLevelValue;

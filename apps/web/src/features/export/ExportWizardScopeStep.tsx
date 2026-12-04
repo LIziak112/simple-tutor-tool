@@ -19,7 +19,7 @@ type StudentRosterItem = NonNullable<
   ReturnType<typeof useStudents>["data"]
 >["students"][number];
 
-export interface ExportWizardScopeStepProps {
+interface ExportWizardScopeStepProps {
   studentsQuery: ReturnType<typeof useStudents>;
   coursesQuery: ReturnType<typeof useTeacherCourses>;
   assignmentsQuery: ReturnType<typeof useTeacherAssignments>;

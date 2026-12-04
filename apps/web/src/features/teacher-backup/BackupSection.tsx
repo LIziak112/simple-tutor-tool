@@ -1,4 +1,9 @@
-import type { BackupRestoreResult } from "@tutor/contract";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  BACKUP_OPERATOR_REQUIRED,
+  type BackupRestoreResult,
+  type TeacherInfo,
+} from "@tutor/contract";
 import {
   Download,
   History,
@@ -20,13 +25,68 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { usePortalRoutes } from "@/features/runtime/portal-runtime";
+import { teacherMeKey } from "@/features/auth/teacher-auth";
 import {
-  useBackupSnapshots,
-  useDownloadBackup,
-  useRestoreBackup,
-} from "@/features/teacher-backup/backup-queries";
+  usePortalClients,
+  usePortalRoutes,
+} from "@/features/runtime/portal-runtime";
+import { ApiError } from "@/lib/api-response";
 import { formatCnTime } from "@/lib/time";
+
+const backupSnapshotsKey = ["teacher", "backup", "snapshots"] as const;
+
+function useUpdateBackupAccessOnDenial() {
+  const queryClient = useQueryClient();
+  return async <T,>(run: () => Promise<T>): Promise<T> => {
+    const teacherId = queryClient.getQueryData<TeacherInfo>(teacherMeKey)?.id;
+    try {
+      return await run();
+    } catch (error) {
+      if (
+        error instanceof ApiError &&
+        error.code === BACKUP_OPERATOR_REQUIRED
+      ) {
+        queryClient.setQueryData<TeacherInfo>(teacherMeKey, (teacher) =>
+          teacher && teacher.id === teacherId
+            ? { ...teacher, canManageInstanceBackup: false }
+            : teacher,
+        );
+      }
+      throw error;
+    }
+  };
+}
+
+function useBackupSnapshots() {
+  const { fetchBackupSnapshots } = usePortalClients();
+  const updateAccessOnDenial = useUpdateBackupAccessOnDenial();
+  return useQuery({
+    queryKey: backupSnapshotsKey,
+    queryFn: () => updateAccessOnDenial(fetchBackupSnapshots),
+    refetchOnWindowFocus: false,
+  });
+}
+
+function useDownloadBackup() {
+  const { downloadBackupApi } = usePortalClients();
+  const updateAccessOnDenial = useUpdateBackupAccessOnDenial();
+  return useMutation({
+    mutationFn: () => updateAccessOnDenial(downloadBackupApi),
+  });
+}
+
+function useRestoreBackup() {
+  const { restoreBackupApi } = usePortalClients();
+  const queryClient = useQueryClient();
+  const updateAccessOnDenial = useUpdateBackupAccessOnDenial();
+  return useMutation({
+    mutationFn: (input: { zip: File; password: string }) =>
+      updateAccessOnDenial(() => restoreBackupApi(input.zip, input.password)),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: backupSnapshotsKey });
+    },
+  });
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;

@@ -5,7 +5,7 @@ import { AuthCancelledError } from "@/features/auth/auth-operation";
 import { usePortalClients } from "@/features/runtime/portal-runtime";
 import type { DeviceOwner } from "@/features/runtime/ports/devices-types";
 
-export const deviceListKey = (owner: DeviceOwner) =>
+const deviceListKey = (owner: DeviceOwner) =>
   [owner.type, "devices", owner.id] as const;
 export function useDevices(owner: DeviceOwner) {
   const { listDevicesApi } = usePortalClients();
@@ -16,7 +16,7 @@ export function useDevices(owner: DeviceOwner) {
     retry: false,
   });
 }
-export type DeviceAction =
+type DeviceAction =
   | { kind: "rename"; id: string; name: string | null }
   | { kind: "merge"; source: string; target: string; allowActive: boolean }
   | { kind: "revoke"; id: string; current: boolean }

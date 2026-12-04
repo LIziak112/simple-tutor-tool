@@ -33,7 +33,7 @@ import {
  * （React 默认属性比较，与 RichMarkdown 同一约定）。
  */
 
-export interface InlineMarkdownProps {
+interface InlineMarkdownProps {
   /** Markdown 原文（学生端题干须已经 displayStemMd / studentStemMd 投影） */
   source: string;
   /** 追加到根 <span> 的样式类 */

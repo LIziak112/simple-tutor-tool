@@ -1,11 +1,17 @@
-import type { Memo, MemoAnchor, MemoDevice, MemoKind } from "@tutor/contract";
+import type {
+  Memo,
+  MemoAnchor,
+  MemoCreateMedia,
+  MemoCreateText,
+  MemoDevice,
+  MemoKind,
+} from "@tutor/contract";
 import { MEMO_OUTBOX_ACCOUNT_CHANGED } from "@tutor/contract";
 import { useSyncExternalStore } from "react";
 import type { ApiServices } from "@/features/runtime/ports/api-services";
 import { ApiError } from "@/lib/api-response";
 
 import { idbKVBackend, type KVStoreBackend } from "@/lib/kv-backend";
-import { uploadMemoOutboxItem } from "./memo-outbox-upload";
 
 /**
  * 随笔待补传队列（模块 5 第一步，计划 §8.2 第 3 条「离线也能记，联网后自动合并
@@ -49,6 +55,73 @@ export type MemoOutboxInput = Omit<
   readonly clientId?: string | undefined;
   readonly recordedAt?: string | undefined;
 };
+
+async function uploadMemoOutboxItem(
+  clients: ApiServices,
+  item: MemoOutboxItem,
+  account: string,
+  isCurrent: () => boolean,
+): Promise<Memo> {
+  const { resolveLearningContext, createTextMemoApi, uploadMemoMediaApi } =
+    clients;
+
+  let context = item.context;
+  if (context === undefined && item.reference !== undefined) {
+    try {
+      context = await resolveLearningContext(item.reference);
+      if (
+        item.sourceDisplay &&
+        context.session &&
+        (context.session.questionNo !== item.sourceDisplay.questionNo ||
+          context.session.questionCount !== item.sourceDisplay.questionCount)
+      )
+        throw new ApiError(
+          "LEARNING_CONTEXT_STALE",
+          "题目来源已变化，记录仍保留在本机",
+          409,
+        );
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 404) throw error;
+    }
+  }
+  if (!isCurrent())
+    throw new ApiError(
+      "MEMO_OUTBOX_ACCOUNT_CHANGED",
+      "学生会话已变化，请用原账号补传",
+      409,
+    );
+  if (context !== undefined)
+    context = {
+      ...context,
+      view: item.sourceView ?? context.view,
+      deviceId: item.deviceId ?? context.deviceId,
+    };
+  const common = {
+    clientId: item.clientId,
+    ...(context === undefined ? {} : { context }),
+    ...(item.deviceId === undefined ? {} : { deviceId: item.deviceId }),
+    anchor: item.anchor,
+    tags: [...item.tags],
+    device: item.device,
+    recordedAt: item.recordedAt,
+  };
+  if (item.kind === "text") {
+    const body: MemoCreateText = { ...common, text: item.text ?? "" };
+    return createTextMemoApi(body, account);
+  }
+  if (item.blob === undefined) {
+    throw new ApiError("MEMO_MEDIA_MISSING", "这条随笔的媒体内容丢失", 400);
+  }
+  const fields: MemoCreateMedia = {
+    ...common,
+    kind: item.kind,
+    ...(item.text !== undefined && item.text !== "" ? { text: item.text } : {}),
+    ...(item.durationSec !== undefined
+      ? { durationSec: item.durationSec }
+      : {}),
+  };
+  return uploadMemoMediaApi(item.blob, fields, account);
+}
 
 const IDB_DB = "tutor-memos";
 const IDB_STORE = "outbox";

@@ -14,7 +14,10 @@ import {
   aiQueueTargetOf,
   QueueTypeTag,
 } from "@/features/student-ai/AiQueueItem";
-import { AiQueueReviewSection } from "@/features/student-ai/AiQueueReviewSection";
+import {
+  AiQueueReviewSection,
+  useAttemptReviewQueue,
+} from "@/features/student-ai/AiQueueReviewSection";
 import { aiQueueEntriesOf } from "@/features/student-ai/ai-queue-groups";
 import {
   type AiQueueAction,
@@ -27,7 +30,6 @@ import {
   ATTEMPT_REVIEW_PARAM,
   attemptReviewHref,
 } from "@/features/student-ai/attempt-review-entry";
-import { useAttemptReviewQueue } from "@/features/student-ai/attempt-review-queue";
 import { errorMessageOf } from "@/features/student-ai/error-text";
 
 /**

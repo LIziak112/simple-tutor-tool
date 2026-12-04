@@ -9,7 +9,7 @@ import type {
  * 来源由服务端在来源摘要里给出，前端不按时间或问题文字猜），其余各自成条。
  */
 
-export interface AiQueueBatchItem {
+interface AiQueueBatchItem {
   readonly task: AiTaskPublic;
   readonly origin: AiTaskOriginSummary;
 }

@@ -11,7 +11,7 @@ import { renderHook, waitFor } from "@/test/render-with-portal";
 import {
   useAttemptSessionEffects,
   useCachedAttempt,
-} from "./use-attempt-session-effects";
+} from "./use-local-attempt-activation";
 
 const opened: AttemptSummary = {
   id: "88888888-8888-4888-8888-888888888888",

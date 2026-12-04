@@ -10,11 +10,11 @@ import { usePortalClients } from "@/features/runtime/portal-runtime";
  */
 
 /** 报告列表 key（学生维度） */
-export const studentReportsKey = (studentId: string) =>
+const studentReportsKey = (studentId: string) =>
   ["teacher", "reports", studentId] as const;
 
 /** 报告详情 key（报告维度；展开行按需启用） */
-export const reportDetailKey = (reportId: string) =>
+const reportDetailKey = (reportId: string) =>
   ["teacher", "report", reportId] as const;
 
 /** 学生报告列表（id 为空〔路由未就绪〕不查） */

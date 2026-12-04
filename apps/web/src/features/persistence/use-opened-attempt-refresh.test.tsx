@@ -3,7 +3,7 @@ import type { AttemptSummary } from "@tutor/contract";
 import type { ReactNode } from "react";
 import { expect, it } from "vitest";
 import { renderHook } from "@/test/render-with-portal";
-import { useOpenedAttemptListRefresh } from "./use-opened-attempt-refresh";
+import { useOpenedAttemptListRefresh } from "./use-local-attempt-activation";
 
 const opened: AttemptSummary = {
   id: "88888888-8888-4888-8888-888888888888",

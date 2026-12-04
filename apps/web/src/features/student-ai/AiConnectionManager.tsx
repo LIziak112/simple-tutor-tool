@@ -21,8 +21,7 @@ import {
 } from "@/components/ui/dialog";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { ApiError } from "@/lib/api-response";
-import { AiConnectionCard } from "./AiConnectionCard";
-import { CHANNEL_LABEL } from "./ai-channel-label";
+import { AiConnectionCard, CHANNEL_LABEL } from "./AiConnectionCard";
 import {
   studentAiConnectionDraftKey,
   useCreateStudentAiConnection,

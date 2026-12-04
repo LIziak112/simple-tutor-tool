@@ -1,10 +1,89 @@
 import { cn } from "cn";
-import { X } from "lucide-react";
+import { Loader2, PenLine, X } from "lucide-react";
 import { Dialog as DialogPrimitive } from "radix-ui";
-import { type RefObject, useRef, useState } from "react";
+import { type RefObject, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog";
-import { InkReplayPane } from "./InkReplayPane";
+import { InkReplay } from "@/features/ink/replay/InkReplay";
+import { parseInkReplayData } from "@/features/ink/replay/model";
+import { useTeacherInkReplay } from "./teacher-attempt-queries";
+
+export function InkReplayPane({
+  inkId,
+  pngUrl,
+  alt,
+  layout = "embed",
+  hasStrokes = true,
+}: {
+  inkId: string;
+  pngUrl: string;
+  alt: string;
+  layout?: "embed" | "fill";
+  hasStrokes?: boolean;
+}) {
+  const query = useTeacherInkReplay(hasStrokes ? inkId : undefined);
+  const model = useMemo(
+    () => (query.data === undefined ? null : parseInkReplayData(query.data)),
+    [query.data],
+  );
+
+  if (hasStrokes && query.isPending) {
+    return (
+      <div
+        className={cn(
+          "flex min-h-11 items-center justify-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-muted/40 px-3 text-sm text-muted-foreground",
+          layout === "fill" && "h-full",
+        )}
+      >
+        <Loader2 aria-hidden className="size-4 animate-spin" />
+        正在加载回放数据…
+      </div>
+    );
+  }
+
+  if (!hasStrokes || model === null) {
+    const reason = !hasStrokes
+      ? "该题未书写笔迹"
+      : query.error instanceof Error
+        ? query.error.message
+        : undefined;
+    return (
+      <div
+        className={cn(
+          "flex flex-col gap-1.5",
+          layout === "fill" && "h-full min-h-0",
+        )}
+      >
+        <div className="flex min-h-0 flex-1 items-center justify-center">
+          <img
+            src={pngUrl}
+            alt={alt}
+            loading="lazy"
+            className={cn(
+              "rounded-lg border border-[var(--border-hairline)] bg-[var(--paper-surface,#F1EFE9)]",
+              layout === "fill"
+                ? "max-h-full max-w-full object-contain"
+                : "w-full",
+            )}
+          />
+        </div>
+        <p
+          className={cn(
+            "flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground",
+            layout === "embed" &&
+              "rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2",
+          )}
+        >
+          <PenLine aria-hidden className="size-3.5 shrink-0" />
+          无回放数据，已显示快照图片
+          {reason && <span className="text-xs">（{reason}）</span>}
+        </p>
+      </div>
+    );
+  }
+
+  return <InkReplay data={model} layout={layout} showEraserToggle />;
+}
 
 /** 快照 / 回放 双视图的取值（题卡与放大层共用） */
 export type InkViewTab = "snapshot" | "replay";

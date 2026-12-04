@@ -1,11 +1,89 @@
-import type { PublicOption, PublicSlot, QuestionPublic } from "@tutor/contract";
-import { optionsPublicStructureOf } from "@tutor/contract";
+import type {
+  AnswerKind,
+  PaperRole,
+  PublicOption,
+  PublicSlot,
+  QuestionPublic,
+  QuestionType,
+} from "@tutor/contract";
+import {
+  optionsPublicStructureOf,
+  questionEvidenceBindings,
+} from "@tutor/contract";
 import { processor } from "@tutor/md-dsl";
 import { blankSlotIdOf } from "@/features/markdown/directives/session-context";
 import type { MdNode } from "@/features/markdown/remark/mdast-interop";
 import { remarkBlank } from "@/features/markdown/remark/remark-blank";
 import { remarkDirectiveHost } from "@/features/markdown/remark/remark-directive-host";
-import { questionBindings } from "./question-binding";
+
+type InputPlacement =
+  | "judge-buttons"
+  | "options-radio"
+  | "options-checkbox"
+  | "inline-slots"
+  | "handwritten-final"
+  | "text-below-stem"
+  | "match-controls"
+  | "order-controls";
+
+interface QuestionBinding {
+  readonly answerKind: AnswerKind;
+  readonly placement: InputPlacement;
+  readonly paperRole: PaperRole;
+}
+
+export const questionBindings = {
+  judge: {
+    answerKind: questionEvidenceBindings.judge.answerKind,
+    placement: "judge-buttons",
+    paperRole: questionEvidenceBindings.judge.paperRole,
+  },
+  choice: {
+    answerKind: questionEvidenceBindings.choice.answerKind,
+    placement: "options-radio",
+    paperRole: questionEvidenceBindings.choice.paperRole,
+  },
+  multi: {
+    answerKind: questionEvidenceBindings.multi.answerKind,
+    placement: "options-checkbox",
+    paperRole: questionEvidenceBindings.multi.paperRole,
+  },
+  fill: {
+    answerKind: questionEvidenceBindings.fill.answerKind,
+    placement: "inline-slots",
+    paperRole: questionEvidenceBindings.fill.paperRole,
+  },
+  solve: {
+    answerKind: questionEvidenceBindings.solve.answerKind,
+    placement: "handwritten-final",
+    paperRole: questionEvidenceBindings.solve.paperRole,
+  },
+  apply: {
+    answerKind: questionEvidenceBindings.apply.answerKind,
+    placement: "handwritten-final",
+    paperRole: questionEvidenceBindings.apply.paperRole,
+  },
+  "find-error": {
+    answerKind: questionEvidenceBindings["find-error"].answerKind,
+    placement: "handwritten-final",
+    paperRole: questionEvidenceBindings["find-error"].paperRole,
+  },
+  response: {
+    answerKind: questionEvidenceBindings.response.answerKind,
+    placement: "text-below-stem",
+    paperRole: questionEvidenceBindings.response.paperRole,
+  },
+  matching: {
+    answerKind: questionEvidenceBindings.matching.answerKind,
+    placement: "match-controls",
+    paperRole: questionEvidenceBindings.matching.paperRole,
+  },
+  ordering: {
+    answerKind: questionEvidenceBindings.ordering.answerKind,
+    placement: "order-controls",
+    paperRole: questionEvidenceBindings.ordering.paperRole,
+  },
+} satisfies Record<QuestionType, QuestionBinding>;
 
 /**
  * 公开内容 → PreparedQuestion 的准备入口（方案 §4.2/§8.1，UA-02 落地）。

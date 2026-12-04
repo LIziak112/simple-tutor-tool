@@ -40,10 +40,24 @@ import {
   splitMemoTagInput,
 } from "./memo-format";
 import { enqueueMemo, type MemoOutboxInput } from "./memo-outbox";
-import { memoSourceFields } from "./memo-source-fields";
+import { currentDevice } from "@/lib/device-identity";
 import { useVoiceRecorder, type VoiceRecording } from "./use-voice-recorder";
 
 const MemoInkSheet = lazy(() => import("./MemoInkSheet"));
+
+function memoSourceFields(source: LearningSource, dropped: boolean) {
+  return {
+    anchor: dropped ? MEMO_ANCHOR_NONE : source.anchor,
+    ...(!dropped && source.context ? { context: source.context } : {}),
+    ...(!dropped && source.reference ? { reference: source.reference } : {}),
+    ...(!dropped && source.view ? { sourceView: source.view } : {}),
+    ...(!dropped && source.expectedDisplay
+      ? { sourceDisplay: source.expectedDisplay }
+      : {}),
+    ...(source.principal != null ? { sourcePrincipal: source.principal } : {}),
+    deviceId: currentDevice().deviceId,
+  };
+}
 
 /**
  * 随笔记录端（模块 5 第一步）：一个输入框 + 三个媒体入口（语音 / 图片 / 手写）。

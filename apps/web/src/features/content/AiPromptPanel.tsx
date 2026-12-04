@@ -15,7 +15,9 @@ import {
   type AiPromptKind,
   buildAiPrompt,
 } from "./ai-prompt";
-import { useSpecDocs } from "./spec-queries";
+import { useQuery } from "@tanstack/react-query";
+import { usePortalClients } from "@/features/runtime/portal-runtime";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
 
 /**
  * "AI 出题助手"面板（T1.13，§5.1 规范文档化）：导入页顶部的可折叠卡片。
@@ -30,6 +32,29 @@ import { useSpecDocs } from "./spec-queries";
 
 /** 复制成功的轻提示自动消失时长 */
 const COPIED_HINT_MS = 3000;
+const specDocsKey = ["public", "spec-docs"] as const;
+
+async function fetchSpecDocs(clients: ApiServices) {
+  const { fetchSpecFile } = clients;
+  const [rules, example, prompt] = await Promise.all([
+    fetchSpecFile("rules.md"),
+    fetchSpecFile("example.md"),
+    fetchSpecFile("prompt.md"),
+  ]);
+  return { rules, example, prompt };
+}
+
+function useSpecDocs(enabled: boolean) {
+  const clients = usePortalClients();
+  return useQuery({
+    queryKey: specDocsKey,
+    queryFn: () => fetchSpecDocs(clients),
+    enabled,
+    staleTime: 10 * 60_000,
+    retry: 1,
+    refetchOnWindowFocus: false,
+  });
+}
 
 export function AiPromptPanel() {
   const [open, setOpen] = useState(false);

@@ -3,7 +3,7 @@ import { BookOpen, ChevronDown, KeyRound, Lightbulb } from "lucide-react";
 import { Children, createContext, useContext, useState } from "react";
 import { QuestionDslContext } from "@/features/question-display/question-render-context";
 import { useEnabledCapabilities } from "@/features/capability/enabled-capabilities";
-import { useDirectiveTelemetry } from "./expand-context";
+import { useDirectiveTelemetry } from "./session-context";
 import { LabeledFold } from "./LabeledFold";
 import type { DirectiveBaseProps, DirectiveProps } from "./types";
 

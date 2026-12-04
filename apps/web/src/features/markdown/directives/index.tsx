@@ -83,7 +83,7 @@ import { UnknownDirective } from "./UnknownDirective";
  * 宿主据此降级 UnknownDirective（正文保留）。渲染器不得用 null 表达
  * 「合法的空输出」（请返回空 fragment），该约定由 withTypedAttrs 保证。
  */
-export type DirectiveRenderer = (
+type DirectiveRenderer = (
   props: DirectiveProps<Readonly<Record<string, string>>>,
 ) => ReactNode;
 

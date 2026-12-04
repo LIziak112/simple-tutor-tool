@@ -10,7 +10,7 @@ import { usePortalClients } from "@/features/runtime/portal-runtime";
  */
 
 /** 启用集查询键（保存成功后失效重取） */
-export const capabilityProfileKey = ["teacher", "capability-profile"] as const;
+const capabilityProfileKey = ["teacher", "capability-profile"] as const;
 
 /** 查看当前启用集（未配置 → 全启用） */
 export function useCapabilityProfile() {

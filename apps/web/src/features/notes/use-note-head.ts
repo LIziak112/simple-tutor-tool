@@ -57,7 +57,7 @@ export function useNoteSessionRef(): NoteSessionRef | null {
 }
 
 /** head 查询键（含学生 id：切账号不回放缓存的他人 head） */
-export const studentNoteHeadKey = (
+const studentNoteHeadKey = (
   studentId: string,
   attemptId: string,
   questionId: string,

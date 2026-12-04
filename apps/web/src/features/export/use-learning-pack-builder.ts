@@ -13,7 +13,6 @@ import { useNavigate } from "react-router";
 import { z } from "zod";
 import { useTeacherAssignments } from "@/features/assignments/assignment-queries";
 import { useTeacherCourses } from "@/features/courses/course-queries";
-import { requestBuildErrorTextOf } from "@/features/export/request-build-error";
 import { useLibraryLectures } from "@/features/library/library-queries";
 import type { OutlineItem } from "@/features/markdown/outline";
 import {
@@ -33,12 +32,19 @@ export const DAYS_OPTIONS = [
 
 export type DaysValue = (typeof DAYS_OPTIONS)[number]["value"];
 
+function requestBuildErrorTextOf(err: unknown): string {
+  if (err instanceof z.ZodError) {
+    return `请求组装失败：${err.issues[0]?.message ?? "参数不合法"}`;
+  }
+  return err instanceof Error ? err.message : "请求组装失败，请稍后重试";
+}
+
 function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
 /** ⑤步顶部与右侧实时摘要共用：本次导出内容概要 */
-export function moduleSummaryText(modules: {
+function moduleSummaryText(modules: {
   lectures: number;
   questionLevel: "stem" | "answer" | "solution" | null;
   responses: boolean;

@@ -14,9 +14,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { GOAL_OPTIONS } from "@/features/export/export-wizard-options";
+import { GOAL_OPTIONS } from "./export-wizard-model";
 
-export interface ExportWizardGoalStepProps {
+interface ExportWizardGoalStepProps {
   goal: LearningPackGoal;
   customPrompt: string;
   goalAutoMessage: string | null;
@@ -105,7 +105,7 @@ export function ExportWizardGoalStep({
   );
 }
 
-export interface ExportWizardPrivacyStepProps {
+interface ExportWizardPrivacyStepProps {
   anonymize: boolean;
   onAnonymizeChange: (anonymize: boolean) => void;
 }

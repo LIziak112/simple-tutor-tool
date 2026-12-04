@@ -19,7 +19,7 @@ import { usePortalClients } from "@/features/runtime/portal-runtime";
  */
 
 /** 连接列表查询键(所有写操作成功后失效重取) */
-export const studentAiConnectionsKey = ["student", "ai-connections"] as const;
+const studentAiConnectionsKey = ["student", "ai-connections"] as const;
 
 /** 连接表单草稿键(gcTime Infinity,切页/卸载重挂不丢未保存编辑) */
 export const studentAiConnectionDraftKey = [

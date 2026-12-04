@@ -1,19 +1,56 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   AiAttemptOriginSummary,
+  AiAttemptReviewAction,
   AiAttemptReviewTaskPublic,
 } from "@tutor/contract";
 import { FileText } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { usePortalClients } from "@/features/runtime/portal-runtime";
 import { attemptOriginLineOf, QueueTypeTag, shortTimeOf } from "./AiQueueItem";
+import { studentAiQueueSummaryKey } from "./ai-queue-queries";
 import {
   ATTEMPT_REVIEW_PANEL_TARGET,
   ATTEMPT_REVIEW_STATUS_LABEL,
+  attemptReviewListKey,
+  attemptReviewPreviewKey,
+  attemptReviewQueueKey,
 } from "./attempt-review-entry";
-import {
-  type useAttemptReviewQueue,
-  useAttemptReviewQueueAction,
-} from "./attempt-review-queue";
 import { errorMessageOf } from "./error-text";
+
+export function useAttemptReviewQueue(
+  archived: "exclude" | "only",
+  attemptId?: string,
+) {
+  const { listStudentAiAttemptReviewQueueApi } = usePortalClients();
+  return useQuery({
+    queryKey: [...attemptReviewQueueKey, archived, attemptId],
+    queryFn: () => listStudentAiAttemptReviewQueueApi(archived, attemptId),
+    refetchOnWindowFocus: false,
+  });
+}
+
+function useAttemptReviewQueueAction() {
+  const { postStudentAiAttemptReviewActionApi } = usePortalClients();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: {
+      taskId: string;
+      attemptId: string;
+      action: Exclude<AiAttemptReviewAction, "open">;
+    }) => postStudentAiAttemptReviewActionApi(input.taskId, input.action),
+    onSuccess: (_task, input) => {
+      for (const queryKey of [
+        attemptReviewQueueKey,
+        studentAiQueueSummaryKey,
+        attemptReviewListKey(input.attemptId),
+        attemptReviewPreviewKey(input.attemptId),
+      ]) {
+        void queryClient.invalidateQueries({ queryKey });
+      }
+    },
+  });
+}
 
 /**
  * 「求助记录」的整卷复盘段：每条整卷任务一张卡（类型、状态、发起时间、

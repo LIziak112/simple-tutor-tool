@@ -1,7 +1,7 @@
 import { kernelAssignmentAttemptSchema } from "@tutor/contract";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { prepareLocalAttempt } from "@/features/persistence/attempt-reopen";
-import { useAttemptSessionEffects } from "@/features/persistence/use-attempt-session-effects";
+import { useAttemptSessionEffects } from "@/features/persistence/use-local-attempt-activation";
 import { usePortalClients } from "@/features/runtime/portal-runtime";
 import { ApiError, callApiData } from "@/lib/api-response";
 

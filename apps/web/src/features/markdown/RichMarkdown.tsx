@@ -3,7 +3,6 @@ import "katex/dist/katex.min.css";
 import { cn } from "cn";
 import { memo } from "react";
 import type { Components } from "react-markdown";
-import { compactInlineSource } from "./compact-inline";
 import {
   DirectiveContainerHost,
   DirectiveLeafHost,
@@ -31,6 +30,19 @@ import { renderMarkdownCached } from "./render-cache";
 // 自定义宿主标签（directive-container 等）不在 react-markdown Components
 // 类型（JSX.IntrinsicElements）的键集合内；以变量合并传入，避开对象字面量的
 // 多余属性检查。宿主组件内部只读 node.properties，不依赖 DOM 属性透传。
+const TABLE_BLOCK = /(?:^[^\S\n]*\|.*(?:\n|$))+/gm;
+const IMAGE = /!\[[^\]]*\]\([^)]*\)/g;
+const DISPLAY_MATH = /\$\$([\s\S]+?)\$\$/g;
+const DIRECTIVE_FENCE_LINE = /^[^\S\n]*:::+[a-zA-Z-]*[^\S\n]*\n?/gm;
+
+export function compactInlineSource(md: string): string {
+  return md
+    .replace(TABLE_BLOCK, "[表格]\n")
+    .replace(IMAGE, "[图]")
+    .replace(DISPLAY_MATH, (_, body: string) => `$${body.trim()}$`)
+    .replace(DIRECTIVE_FENCE_LINE, "");
+}
+
 const directiveHostComponents = {
   "directive-container": DirectiveContainerHost,
   "directive-leaf": DirectiveLeafHost,
