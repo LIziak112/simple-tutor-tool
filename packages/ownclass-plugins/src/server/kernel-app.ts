@@ -13,6 +13,7 @@ import type {
   ActorContext,
   ArtifactDriver,
   Clock,
+  DeliveryFact,
   EvaluatorDriver,
   KernelCommand,
   NamespaceId,
@@ -154,7 +155,7 @@ export class OwnClassKernelApp {
     for (const item of compiled.value.items) {
       const key = this.itemCacheKey(item.namespaceId, item.itemId, item.version);
       if (this.itemCache.has(key)) continue;
-      const r = await this.kernel.engine.putContentItem(actor, item);
+      const r = await this.kernel.putContentItem(actor, item);
       if (!r.ok) {
         if (r.error.message.includes('already exists')) {
           this.getCachedContentItem(item.namespaceId, item.itemId, item.version);
@@ -199,14 +200,15 @@ export class OwnClassKernelApp {
 
   async submitAndAutoGrade(
     actor: ActorContext,
-    command: Extract<KernelCommand, { readonly kind: 'submit_delivery' }>
+    command: Extract<KernelCommand, { readonly kind: 'submit_delivery' }>,
+    writeCompanion?: (delivery: DeliveryFact) => void,
   ) {
-    let preEngine: ReturnType<PersistentSqliteKernel['engine']['exportPersistenceSnapshot']> | undefined;
-    let preSubsystems: ReturnType<PersistentSqliteKernel['subsystems']['exportPersistenceSnapshot']> | undefined;
-    this.kernel.engine._setDeferOutboxWakeup(true);
-    try {
+    let newlySubmitted = false;
+    return this.kernel.withCommitVisiblePersistence(async () => {
+      const replay = this.kernel.engine._hasRecordedOperation(command.runId, command.operationId);
       const res = await this.kernel.engine.executeCommand(actor, command);
-      if (!res.ok || res.value.fact.kind !== 'delivery') return res;
+      if (!res.ok || replay || res.value.fact.kind !== 'delivery') return res;
+      newlySubmitted = true;
 
       const delivery = res.value.fact;
       const anchor = this.kernel.engine.getRunAnchor(command.runId);
@@ -251,29 +253,18 @@ export class OwnClassKernelApp {
             restrictedAssetsByMaterial: {},
             ruleVersion: driver.version,
           });
-          if (drafts.ok) {
-            await this.kernel.subsystems.commitJobResult(job.jobId, lease.executionId, drafts.value);
-          }
+          if (!drafts.ok) return drafts;
+          const committed = await this.kernel.subsystems.commitJobResult(job.jobId, lease.executionId, drafts.value);
+          if (!committed.ok) return committed;
         }
       }
-
-      preEngine = this.kernel.engine.exportPersistenceSnapshot();
-      preSubsystems = this.kernel.subsystems.exportPersistenceSnapshot();
-      this.kernel.store.persist(this.kernel.engine, this.kernel.subsystems);
-      this.kernel.engine._flushPendingOutboxWakeups();
 
       const latestView = await this.kernel.engine.getView(actor, command.runId);
       if (!latestView.ok) return res;
       return { ok: true as const, value: { fact: delivery, view: latestView.value } };
-    } catch (err) {
-      if (preEngine && preSubsystems) {
-        this.kernel.engine.hydrateFromPersistenceSnapshot(preEngine);
-        this.kernel.subsystems.hydrateFromPersistenceSnapshot(preSubsystems);
-      }
-      throw err;
-    } finally {
-      this.kernel.engine._setDeferOutboxWakeup(false);
-    }
+    }, writeCompanion && (result => {
+      if (newlySubmitted && result.ok && result.value.fact.kind === 'delivery') writeCompanion(result.value.fact);
+    }));
   }
 
   private resolveHttpActor(req: http.IncomingMessage): ActorContext | null {

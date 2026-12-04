@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { stopIpcServer } from './stop-ipc-server.mjs';
 
 const worker = fileURLToPath(new URL('./pr228-analytics-server.mjs', import.meta.url));
 const browserScript = fileURLToPath(new URL('../../../e2e/pr229_b_consumers.py', import.meta.url));
@@ -17,17 +18,11 @@ export async function loopback(t) {
   const dir = await mkdtemp(join(tmpdir(), 'ownclass-pr229-b-'));
   const secret = randomUUID() + randomUUID();
   let child, origin, time = Date.now();
-  async function stop() {
-    if (!child || child.exitCode !== null) return;
-    const exited = once(child, 'exit');
-    child.kill('SIGTERM');
-    assert.deepEqual(await exited, [0, null]);
-  }
   t.after(async () => {
-    try { await stop(); } finally { await rm(dir, { recursive: true, force: true }); }
+    try { await stopIpcServer(child); } finally { await rm(dir, { recursive: true, force: true }); }
   });
   async function restart() {
-    await stop();
+    await stopIpcServer(child);
     child = fork(worker, {
       env: { ...process.env, OWNCLASS_DATA_DIR: dir, OWNCLASS_SECRET_KEY: secret, OWNCLASS_TEST_TIME: new Date(time).toISOString(),
         ...(chromium ? { OWNCLASS_TEST_WEB_ROOT: webRoot } : {}) },

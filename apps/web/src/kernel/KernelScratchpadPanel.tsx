@@ -2,18 +2,24 @@ import type { RunId } from '@learning-kernel/core';
 import { noteDocSchema, scratchEvidenceSchema, writeKernelScratchDraftSchema, type NoteDoc, type ScratchEvidence } from '@tutor/contract';
 import { useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
-import { KernelEvidenceCanvas, type EvidenceStroke } from './KernelAnnotationPanel.js';
+import { KernelEvidenceCanvas, type EvidenceStroke } from '@/components/ui/ink-evidence-canvas';
+
+const submittedQuestionEvidence = z.object({
+  nodeId: z.string(),
+  scratchEvidence: scratchEvidenceSchema.optional(),
+  ink: z.object({ documentUrl: z.string() }).nullish(),
+});
 
 const studentEvidenceProjection = z.object({
   ok: z.literal(true),
   data: z.object({
     runId: z.string(),
-    questionFacts: z.array(z.object({ nodeId: z.string(), scratchEvidence: scratchEvidenceSchema.optional() })),
+    questionFacts: z.array(submittedQuestionEvidence),
   }),
 });
 
-export function useStudentScratchEvidence(runId: RunId, deliveryKey: string | null) {
-  const [evidence, setEvidence] = useState<ReadonlyMap<string, ScratchEvidence>>();
+export function useStudentSubmittedEvidence(runId: RunId, deliveryKey: string | null) {
+  const [evidence, setEvidence] = useState<ReadonlyMap<string, z.infer<typeof submittedQuestionEvidence>>>();
   const [error, setError] = useState(false);
   useEffect(() => {
     if (deliveryKey === null) return;
@@ -27,11 +33,7 @@ export function useStudentScratchEvidence(runId: RunId, deliveryKey: string | nu
       const { data } = studentEvidenceProjection.parse(await response.json());
       if (data.runId !== runId) throw new Error('Attempt evidence belongs to another run');
       if (ac.signal.aborted) return;
-      const byNode = new Map<string, ScratchEvidence>();
-      for (const question of data.questionFacts) {
-        if (question.scratchEvidence) byNode.set(question.nodeId, question.scratchEvidence);
-      }
-      setEvidence(byNode);
+      setEvidence(new Map(data.questionFacts.map(question => [question.nodeId, question])));
     }).catch(() => {
       if (!ac.signal.aborted) setError(true);
     });
@@ -96,6 +98,53 @@ type LocalVersion = z.infer<typeof localVersion>;
 
 const blankPaper: NoteDoc = { version: 1, ink: { width: 1000, strokes: [] }, paperHeightLogical: 400, background: 'grid' };
 
+function scratchDraftKey(scope: string, nodeId: string) {
+  return 'ownclass:scratchpad:v1:' + JSON.stringify([scope, nodeId]);
+}
+
+function scratchDraftUrl(runId: RunId, nodeId: string) {
+  return '/api/v3/scratch-drafts/' + encodeURIComponent(runId) + '/' + encodeURIComponent(nodeId);
+}
+
+async function readCloud(url: string, signal: AbortSignal): Promise<LocalVersion> {
+  const response = await fetch(url, {
+    headers: { 'x-portal': 'student' }, credentials: 'include', signal,
+  });
+  if (!response.ok) throw new Error('Scratch draft unavailable');
+  const { value } = cloudRead.parse(await response.json());
+  return { revision: value.revision, document: value.document ?? blankPaper };
+}
+
+async function writeCloud(url: string, version: LocalVersion, signal: AbortSignal) {
+  const response = await fetch(url, {
+    method: 'PUT', headers: { 'content-type': 'application/json', 'x-portal': 'student' },
+    credentials: 'include', signal,
+    body: JSON.stringify({ expectedRevision: version.revision, mutationId: version.mutationId, document: version.document }),
+  });
+  if (response.status === 409) return { conflict: await readCloud(url, signal) };
+  if (!response.ok) throw new Error('Scratch draft save failed');
+  const { value } = cloudWrite.parse(await response.json());
+  return { revision: value.newRevision };
+}
+
+export async function flushStoredScratchpad(runId: RunId, nodeId: string, scope: string): Promise<boolean> {
+  try {
+    const key = scratchDraftKey(scope, nodeId);
+    const raw = localStorage.getItem(key);
+    if (raw === null) return true;
+    const version = localVersion.parse(JSON.parse(raw));
+    if (!version.mutationId) return true;
+    const result = await writeCloud(scratchDraftUrl(runId, nodeId), version, AbortSignal.timeout(8_000));
+    const revision = result.revision ?? (JSON.stringify(result.conflict?.document) === JSON.stringify(version.document)
+      ? result.conflict?.revision : undefined);
+    if (revision === undefined || localStorage.getItem(key) !== raw) return false;
+    localStorage.setItem(key, JSON.stringify({ revision, document: version.document }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function KernelScratchpadPanel({
   runId, nodeId, scope, inputEnabled, onSettling,
 }: {
@@ -103,18 +152,27 @@ export function KernelScratchpadPanel({
   readonly nodeId: string;
   readonly scope: string | undefined;
   readonly inputEnabled: boolean;
-  readonly onSettling: ((pending: Promise<void>) => void) | undefined;
+  readonly onSettling: ((flush: (() => Promise<boolean>) | undefined) => void) | undefined;
 }) {
-  const url = '/api/v3/scratch-drafts/' + encodeURIComponent(runId) + '/' + encodeURIComponent(nodeId);
-  const key = scope ? 'ownclass:scratchpad:v1:' + JSON.stringify([scope, nodeId]) : undefined;
+  const url = scratchDraftUrl(runId, nodeId);
+  const key = scope ? scratchDraftKey(scope, nodeId) : undefined;
   const [current, setCurrent] = useState<LocalVersion>();
   const [localSaved, setLocalSaved] = useState<boolean>();
   const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'offline' | 'failed' | 'conflict'>('idle');
   const [limitError, setLimitError] = useState(false);
   const controller = useRef<AbortController | null>(null);
-  const inFlight = useRef(false);
+  const live = useRef<LocalVersion>(undefined);
+  const draftRead = useRef<Promise<void>>(undefined);
+  const inFlight = useRef<Promise<boolean>>(undefined);
+  const conflict = useRef<LocalVersion>(undefined);
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const localReadError = useRef(false);
   const localSnapshot = useRef<string | null>(null);
+
+  function update(version: LocalVersion | undefined) {
+    live.current = version;
+    setCurrent(version);
+  }
 
   function persistLocal(version: LocalVersion): boolean {
     if (!key || localReadError.current) return false;
@@ -132,10 +190,11 @@ export function KernelScratchpadPanel({
   useEffect(() => {
     const ac = new AbortController();
     controller.current = ac;
-    inFlight.current = false;
+    inFlight.current = undefined;
+    conflict.current = undefined;
     localReadError.current = false;
     localSnapshot.current = null;
-    setCurrent(undefined);
+    update(undefined);
     setLocalSaved(undefined);
     setSyncStatus('idle');
     setLimitError(false);
@@ -158,86 +217,123 @@ export function KernelScratchpadPanel({
     window.addEventListener('storage', (event) => {
       if (key && (event.key === key || event.key === null) && event.newValue !== localSnapshot.current) setLocalSaved(false);
     }, { signal: ac.signal });
-    void (async () => {
+    draftRead.current = (async () => {
       try {
-        const response = await fetch(url, {
-          headers: { 'x-portal': 'student' }, credentials: 'include',
-          signal: AbortSignal.any([ac.signal, AbortSignal.timeout(8000)]),
-        });
-        if (!response.ok) throw new Error('Scratch draft unavailable');
-        const { value } = cloudRead.parse(await response.json());
+        const value = await readCloud(url, AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]));
         if (ac.signal.aborted) return;
         const sameDoc = value.document && local && JSON.stringify(value.document) === JSON.stringify(local.document);
         if (local?.mutationId && !sameDoc) {
           setLocalSaved(localIsCurrent());
-          setCurrent(local);
-          if (value.revision !== local.revision) setSyncStatus('conflict');
+          update(local);
+          if (value.revision !== local.revision) {
+            conflict.current = value;
+            setSyncStatus('conflict');
+          } else {
+            timer.current = setTimeout(() => { void flush(); }, 300);
+          }
           return;
         }
-        const confirmed = { revision: value.revision, document: value.document ?? blankPaper };
+        const confirmed = value;
         if (!localReadError.current && (value.document || local)) setLocalSaved(persistLocal(confirmed));
-        setCurrent(confirmed);
+        update(confirmed);
       } catch {
         if (ac.signal.aborted) return;
-        setCurrent(local ?? { revision: 0, document: blankPaper });
+        update(local ?? { revision: 0, document: blankPaper });
         if (local) setLocalSaved(localIsCurrent());
         setSyncStatus(navigator.onLine ? 'failed' : 'offline');
       }
     })();
-    return () => ac.abort();
+    const retry = () => { if (live.current?.mutationId) void flush(); };
+    const onVisibility = () => { if (document.visibilityState === 'hidden') retry(); };
+    window.addEventListener('online', retry, { signal: ac.signal });
+    document.addEventListener('visibilitychange', onVisibility, { signal: ac.signal });
+    return () => {
+      ac.abort();
+      clearTimeout(timer.current);
+    };
   }, [key, url]);
 
-  function sync(version: LocalVersion) {
+  async function flush(): Promise<boolean> {
+    clearTimeout(timer.current);
     const ac = controller.current;
-    if (!ac || ac.signal.aborted || inFlight.current || !version.mutationId || !inputEnabled) return;
-    inFlight.current = true;
+    if (!ac || ac.signal.aborted) return false;
+    await draftRead.current;
+    if (ac.signal.aborted || conflict.current) return false;
+    if (inFlight.current) return inFlight.current;
+    if (!live.current?.mutationId) return true;
     setSyncStatus('syncing');
     const pending = (async () => {
       try {
-        const response = await fetch(url, {
-          method: 'PUT', headers: { 'content-type': 'application/json', 'x-portal': 'student' },
-          credentials: 'include', signal: AbortSignal.any([ac.signal, AbortSignal.timeout(8000)]),
-          body: JSON.stringify({ expectedRevision: version.revision, mutationId: version.mutationId, document: version.document }),
-        });
-        if (ac.signal.aborted) return;
-        if (response.status === 409) {
-          setSyncStatus('conflict');
-          return;
+        while (live.current?.mutationId) {
+          const version = live.current;
+          const result = await writeCloud(url, version, AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]));
+          if (ac.signal.aborted) return false;
+          let revision = result.revision;
+          if (result.conflict) {
+            if (JSON.stringify(result.conflict.document) !== JSON.stringify(version.document)) {
+              conflict.current = result.conflict;
+              setSyncStatus('conflict');
+              return false;
+            }
+            revision = result.conflict.revision;
+          }
+          if (revision === undefined) return false;
+          const next = live.current !== version && live.current
+            ? { ...live.current, revision }
+            : { revision, document: version.document };
+          update(next);
+          setLocalSaved(persistLocal(next));
         }
-        if (!response.ok) throw new Error('Scratch draft save failed');
-        const { value } = cloudWrite.parse(await response.json());
-        if (ac.signal.aborted) return;
-        const confirmed = { revision: value.newRevision, document: version.document };
-        setLocalSaved(persistLocal(confirmed));
-        setCurrent(confirmed);
         setSyncStatus('idle');
+        return true;
       } catch {
         if (!ac.signal.aborted) setSyncStatus(navigator.onLine ? 'failed' : 'offline');
+        return false;
       } finally {
-        if (!ac.signal.aborted) inFlight.current = false;
+        if (!ac.signal.aborted) inFlight.current = undefined;
       }
     })();
-    onSettling?.(pending);
+    inFlight.current = pending;
+    return pending;
   }
 
-  function change(strokes: NoteDoc['ink']['strokes']) {
-    if (!current || inFlight.current || !inputEnabled) return;
-    const parsed = noteDocSchema.safeParse({ ...current.document, ink: { ...current.document.ink, strokes } });
+  useEffect(() => {
+    onSettling?.(flush);
+    return () => onSettling?.(undefined);
+  }, [onSettling, url, key]);
+
+  function resolve(useLocal: boolean) {
+    const remote = conflict.current;
+    if (!remote || !live.current) return;
+    conflict.current = undefined;
+    const version = useLocal ? { ...live.current, revision: remote.revision, mutationId: crypto.randomUUID() } : remote;
+    update(version);
+    setLocalSaved(persistLocal(version));
+    setSyncStatus('idle');
+    if (useLocal) void flush();
+  }
+
+  function change(edit: (strokes: NoteDoc['ink']['strokes']) => NoteDoc['ink']['strokes']) {
+    const latest = live.current;
+    if (!latest || !inputEnabled) return;
+    const doc = latest.document;
+    const parsed = noteDocSchema.safeParse({ ...doc, ink: { ...doc.ink, strokes: edit(doc.ink.strokes) } });
     if (!parsed.success) {
       setLimitError(true);
       return;
     }
     setLimitError(false);
-    const version = { revision: current.revision, document: parsed.data, mutationId: crypto.randomUUID() };
-    setCurrent(version);
+    const version = { revision: latest.revision, document: parsed.data, mutationId: crypto.randomUUID() };
+    update(version);
     setLocalSaved(persistLocal(version));
-    sync(version);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => { void flush(); }, 300);
   }
 
   if (!current) return <p role="status" className="text-xs">正在读取本题演算纸…</p>;
 
   const doc = current.document;
-  const writable = inputEnabled && syncStatus !== 'syncing';
+  const writable = inputEnabled;
   const cloudReceipt = syncStatus === 'syncing' ? '正在同步云端…'
     : syncStatus === 'conflict' ? '云端版本已更新 · 本稿待确认'
     : current.mutationId ? (syncStatus === 'offline' ? '离线待云端确认' : '待云端确认')
@@ -255,19 +351,22 @@ export function KernelScratchpadPanel({
       {current.mutationId ? <p className="text-xs text-muted-foreground">提交时仅封存云端已确认的版本。</p> : null}
       {limitError ? <p role="alert" className="text-xs">本题演算纸已达笔迹上限。</p> : null}
       <div className="flex flex-wrap gap-3 text-xs">
-        <button type="button" disabled={!writable || doc.ink.strokes.length === 0} onClick={() => change(doc.ink.strokes.slice(0, -1))}>
+        <button type="button" disabled={!writable || doc.ink.strokes.length === 0} onClick={() => change(strokes => strokes.slice(0, -1))}>
           撤销演算纸末笔
         </button>
-        {current.mutationId && syncStatus !== 'conflict' ? (
-          <button type="button" disabled={!writable} onClick={() => sync(current)}>重试同步演算纸</button>
+        {syncStatus === 'conflict' ? <>
+          <button type="button" disabled={!writable} onClick={() => resolve(false)}>采用云端演算纸</button>
+          <button type="button" disabled={!writable} onClick={() => resolve(true)}>用本机演算纸覆盖云端</button>
+        </> : current.mutationId ? (
+          <button type="button" disabled={!writable || syncStatus === 'syncing'} onClick={() => void flush()}>重试同步演算纸</button>
         ) : null}
       </div>
       <div className="w-full overflow-hidden rounded-md border" style={paperStyle(doc)}>
         <KernelEvidenceCanvas
           width={doc.ink.width} height={doc.paperHeightLogical}
           strokes={doc.ink.strokes} label="独立演算纸画布" className="block h-full w-full"
-          onStroke={writable ? (stroke: EvidenceStroke) => change([
-            ...doc.ink.strokes, { ...stroke, points: [...stroke.points], id: crypto.randomUUID() },
+          onStroke={writable ? (stroke: EvidenceStroke) => change(strokes => [
+            ...strokes, { ...stroke, points: [...stroke.points], id: crypto.randomUUID() },
           ]) : undefined}
         />
       </div>

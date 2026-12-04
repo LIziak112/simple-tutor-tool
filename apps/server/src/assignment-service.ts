@@ -67,15 +67,11 @@ export function assignmentPreset(perQuestion: boolean): SpecPreset {
 }
 
 export class AssignmentService {
-  private readonly locks = new Map<string, Promise<unknown>>();
   constructor(private readonly getDb: () => Database.Database, private readonly handle: RestartableOwnClassKernel, private readonly clock: Clock,
     private readonly recordOrigin: (run: { runId: RunId; namespaceId: ActorContext['namespaceId']; learnerOpaqueId: import('@learning-kernel/core').ActorOpaqueId }) => void) {}
 
-  async exclusive<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const previous = this.locks.get(key) ?? Promise.resolve();
-    const pending = previous.catch(() => undefined).then(fn);
-    this.locks.set(key, pending);
-    try { return await pending; } finally { if (this.locks.get(key) === pending) this.locks.delete(key); }
+  exclusive<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    return this.handle.app.kernel.engine._withWriteLock(key, fn);
   }
 
   private assignment(ns: string, id: string): AssignmentRow {
@@ -180,7 +176,7 @@ export class AssignmentService {
       }
     }
     for (const item of items) {
-      const put = await this.handle.app.kernel.engine.putContentItem(actor, item);
+      const put = await this.handle.app.kernel.putContentItem(actor, item);
       if (!put.ok && !put.error.message.includes('already exists')) return fail(put.error.code, put.error.message);
     }
     const registered = await this.handle.app.kernel.registerSpec(actor, {

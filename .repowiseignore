@@ -1,0 +1,6 @@
+dsl-kit/tutor-lint.mjs
+packages/better-sqlite3/**
+baselines/**
+samples/**
+**/*.snap
+scripts/migrate-v2-*.mjs

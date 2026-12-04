@@ -127,6 +127,7 @@ export const adminSettingsDataSchema = z.object({
   allowRegistration: z.boolean(),
   /** 个人注册邀请码；null = 未配置（个人注册关闭） */
   personalInviteCode: adminPersonalInviteCodeSchema,
+  updatedAt: z.iso.datetime().optional(),
 });
 
 /**
@@ -137,6 +138,7 @@ export const adminSettingsUpdateRequestSchema = z
   .object({
     allowRegistration: z.boolean().optional(),
     personalInviteCode: adminPersonalInviteCodeSchema.optional(),
+    baseUpdatedAt: z.iso.datetime().optional(),
   })
   .refine(
     (value) =>
@@ -161,6 +163,7 @@ export const adminOverviewDataSchema = z.object({
   sharedFileCount: z.number().int().min(0),
   /** 注册开关当前状态（与 GET /api/admin/settings 同源） */
   registrationOpen: z.boolean(),
+  settingsUpdatedAt: z.iso.datetime().optional(),
 });
 
 // ---------- 错误码 ----------

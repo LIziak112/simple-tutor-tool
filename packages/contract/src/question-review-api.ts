@@ -123,7 +123,8 @@ export type QuestionReviewQuery = z.infer<typeof questionReviewQuerySchema>;
 export type QuestionReviewRow = z.infer<typeof questionReviewRowSchema>;
 export type QuestionReviewData = z.infer<typeof questionReviewDataSchema>;
 
-const correctionTextSchema = z.string().trim().min(1).max(8000);
+// A cleared note retains its revision so stale editors cannot resurrect it.
+const correctionTextSchema = z.string().trim().max(8000);
 
 export const studentCorrectionNoteSchema = z.object({
   text: correctionTextSchema,
@@ -134,7 +135,7 @@ export const studentCorrectionNoteSchema = z.object({
 export const studentQuestionReviewFactSchema = z.object({
   nodeId: z.string().min(1),
   questionNo: z.number().int().positive(),
-  stemMd: z.string().max(120),
+  stemMd: z.string(),
   studentFlag: studentFlagSchema.nullable(),
   canFlag: z.boolean(),
   canCorrect: z.boolean(),

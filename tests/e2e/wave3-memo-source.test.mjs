@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { stopIpcServer } from './fixtures/stop-ipc-server.mjs';
 import { browserEnabled, checkMemoSourceInBrowser } from './wave3-memo-browser.mjs';
 
 const childCode = `
@@ -21,7 +22,11 @@ const server = createOwnClassV3Server({
 });
 const listener = createServer(getRequestListener(server.app.fetch));
 listener.listen(0, '127.0.0.1', () => process.stdout.write(String(listener.address().port) + '\\n'));
-process.once('SIGTERM', () => listener.close(() => { server.close(); process.exit(0); }));
+process.on('message', message => {
+  if (message?.type !== 'ownclass.shutdown') return;
+  listener.close(error => { server.close(); process.exit(error ? 1 : 0); });
+  listener.closeIdleConnections();
+});
 `;
 
 test('W3-209 source-coordinate uses the exact third frozen question on a native course attempt', async t => {
@@ -30,19 +35,13 @@ test('W3-209 source-coordinate uses the exact third frozen question on a native 
   let proc;
   let base;
   const cookies = new Map();
-  async function stop() {
-    if (proc?.exitCode !== null) return;
-    const exit = once(proc, 'exit');
-    proc.kill('SIGTERM');
-    assert.deepEqual(await exit, [0, null]);
-  }
   t.after(async () => {
-    try { await stop(); }
+    try { await stopIpcServer(proc); }
     finally { fs.rmSync(data, { recursive: true, force: true }); }
   });
   async function restart() {
-    await stop();
-    proc = spawn(process.execPath, ['--input-type=module', '-e', childCode], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    await stopIpcServer(proc);
+    proc = spawn(process.execPath, ['--input-type=module', '-e', childCode], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     const [port] = await Promise.race([once(proc.stdout, 'data'), once(proc, 'exit')]);
     assert.match(String(port).trim(), /^\d+$/);
     base = 'http://127.0.0.1:' + String(port).trim();

@@ -66,6 +66,8 @@ import {
   DefaultSpecCompiler,
   DefaultTransitionPolicy,
   computeJcsDigest,
+  isFeedbackReleased,
+  mergePolicyBundle,
 } from '@learning-kernel/core';
 import { SingleWriterQueue, StartupExclusiveLock } from './write-lock.js';
 
@@ -152,7 +154,8 @@ export class TransactionalKernelEngine implements KernelEngine {
   private idCounter = 0;
   private restoreIncarnation = 1;
   private useIncarnationPrefix = false;
-  private deferWakeups = false;
+  private deferWakeups = 0;
+  private committedOutboxSeq: number | undefined;
   private pendingWakeups: { ns: NamespaceId; cursor: string }[] = [];
   private outboxSeqCounter = 0;
 
@@ -189,9 +192,17 @@ export class TransactionalKernelEngine implements KernelEngine {
     return this.writeQueue.withRunWriteLock(key, fn);
   }
 
+  _withSyncWriteLock<T>(fn: () => T): T {
+    return this.writeQueue.withSyncWriteLock(fn);
+  }
+
   _hasActiveRun(runId: RunId): boolean {
     const r = this.runs.get(runId);
     return Boolean(r && r.status === 'active');
+  }
+
+  _hasRecordedOperation(runId: RunId, operationId: OperationId): boolean {
+    return this.cmdIdem.has(`${runId}|${operationId}`);
   }
 
   _markDeliveryPending(runId: RunId, deliveryId: DeliveryId, pending: boolean): void {
@@ -352,32 +363,43 @@ export class TransactionalKernelEngine implements KernelEngine {
       event,
     };
     this.outbox.push({ seq: this.outboxSeqCounter, entry });
-    for (const sub of this.wakeupHandlers) {
-      if (sub.namespaces.has(namespaceId)) sub.handler(cursor);
-    }
+    this.notifyOutbox(namespaceId, cursor);
     return cursor;
   }
 
-  _purgeErasedRunStage2(runId: RunId): number {
-    const facts = this.factsByRun.get(runId) ?? [];
-    for (const f of facts) {
-      this.factById.delete(f.factId);
-      this.cmdIdem.delete(`${runId}|${f.operationId}`);
-    }
-    this.factsByRun.delete(runId);
-    this.attemptsByRun.delete(runId);
-    this.pendingEvals.delete(runId);
-    this.runs.delete(runId);
+  _purgeErasedRunStage2(runId: RunId, namespaceId = this.runs.get(runId)?.anchor.namespaceId): number {
+    return this.purgeRunRows(new Set([runId]), namespaceId);
+  }
 
-    // Physically delete outbox `kind='fact'` rows belonging to erased runId (never reuses outboxSeq!)
-    let removed = 0;
-    for (let i = this.outbox.length - 1; i >= 0; i--) {
-      const item = this.outbox[i]!;
-      if (item.entry.kind === 'fact' && item.entry.fact.runId === runId) {
-        this.outbox.splice(i, 1);
-        removed += 1;
-      }
+  private purgeRunRows(runIds: ReadonlySet<string>, namespaceId?: NamespaceId): number {
+    for (const runId of this.runs.keys()) {
+      if (!runIds.has(runId)) continue;
+      for (const fact of this.factsByRun.get(runId) ?? []) this.factById.delete(fact.factId);
+      this.factsByRun.delete(runId);
+      this.attemptsByRun.delete(runId);
+      this.pendingEvals.delete(runId);
+      this.runs.delete(runId);
     }
+    for (const [key, entry] of this.startRunIdem) {
+      if (!this.runs.has(entry.runId) && (!namespaceId || key.startsWith(`${namespaceId}|`))) this.startRunIdem.delete(key);
+    }
+    for (const key of this.cmdIdem.keys()) {
+      if (runIds.has(key.slice(0, key.indexOf('|')))) this.cmdIdem.delete(key);
+    }
+    let nextTelemetry = 0;
+    for (const event of this.telemetryEvents) {
+      if (runIds.has(event.runId) && (!namespaceId || event.namespaceId === namespaceId)) continue;
+      this.telemetryEvents[nextTelemetry++] = event;
+    }
+    this.telemetryEvents.length = nextTelemetry;
+
+    let nextOutbox = 0;
+    for (const item of this.outbox) {
+      if (item.entry.kind === 'fact' && runIds.has(item.entry.fact.runId) && (!namespaceId || item.entry.namespaceId === namespaceId)) continue;
+      this.outbox[nextOutbox++] = item;
+    }
+    const removed = this.outbox.length - nextOutbox;
+    this.outbox.length = nextOutbox;
     return removed;
   }
 
@@ -513,17 +535,32 @@ export class TransactionalKernelEngine implements KernelEngine {
   }
 
   _setDeferOutboxWakeup(defer: boolean): void {
-    this.deferWakeups = defer;
-    if (!defer) this.pendingWakeups = [];
+    if (defer && this.deferWakeups === 0) this.committedOutboxSeq = this.outboxSeqCounter;
+    this.deferWakeups += defer ? 1 : -1;
+    if (this.deferWakeups === 0) this.committedOutboxSeq = undefined;
+  }
+
+  _discardPendingOutboxWakeups(): void {
+    this.pendingWakeups = [];
   }
 
   _flushPendingOutboxWakeups(): void {
+    if (this.deferWakeups > 0) return;
     const batch = this.pendingWakeups;
     this.pendingWakeups = [];
     for (const item of batch) {
-      for (const sub of this.wakeupHandlers) {
-        if (sub.namespaces.has(item.ns)) sub.handler(item.cursor);
-      }
+      this.notifyOutbox(item.ns, item.cursor);
+    }
+  }
+
+  private notifyOutbox(ns: NamespaceId, cursor: string): void {
+    if (this.deferWakeups > 0) {
+      this.pendingWakeups.push({ ns, cursor });
+      return;
+    }
+    for (const sub of this.wakeupHandlers) {
+      if (!sub.namespaces.has(ns)) continue;
+      try { sub.handler(cursor); } catch { /* One subscriber cannot undo a committed write. */ }
     }
   }
 
@@ -556,13 +593,7 @@ export class TransactionalKernelEngine implements KernelEngine {
       fact,
     };
     this.outbox.push({ seq: this.outboxSeqCounter, entry });
-    if (this.deferWakeups) {
-      this.pendingWakeups.push({ ns, cursor });
-    } else {
-      for (const sub of this.wakeupHandlers) {
-        if (sub.namespaces.has(ns)) sub.handler(cursor);
-      }
-    }
+    this.notifyOutbox(ns, cursor);
     return cursor;
   }
 
@@ -648,10 +679,16 @@ export class TransactionalKernelEngine implements KernelEngine {
     const input = { spec, publicItems, snapshot, actor };
     const transition = this.transitionPolicy.evaluate(input);
     const rollup = this.rollupPolicy.evaluateRun(input, summaryBasis);
-    const baseView = this.projectionPolicy.project(input, transition, rollup, grant, restrictedAssets);
+    const { summary, ...baseView } = this.projectionPolicy.project(input, transition, rollup, grant, restrictedAssets);
+    const { frozenPolicies, runtimeOverrides } = snapshot.run;
+    // One unreleased contribution can be isolated by subtracting the published node results.
+    const summaryReleased = summary !== undefined && (grant.capabilities.has('read:verdicts_raw') || spec.nodes.every(node =>
+      (node.completionRole === 'optional_scaffold' && frozenPolicies.customPlugin === undefined) ||
+      isFeedbackReleased(mergePolicyBundle(frozenPolicies, node.policyOverrides), transition.runCompleted, runtimeOverrides.reviewReleased)));
     const runRec = this.runs.get(runId);
     return {
       ...baseView,
+      ...(summaryReleased ? { summary } : {}),
       projectionVersion: {
         restoreIncarnation: this.restoreIncarnation,
         runSeq: Math.max(0, (runRec?.nextRunSeq ?? 1) - 1),
@@ -758,10 +795,13 @@ export class TransactionalKernelEngine implements KernelEngine {
       const idemKey = `${input.actor.namespaceId}|${input.actor.principalId}|${input.operationId}`;
       const existing = this.startRunIdem.get(idemKey);
       if (existing) {
+        const runRec = this.runs.get(existing.runId);
+        if (!runRec || runRec.status === 'erasing') {
+          return err('STATE_NOT_ALLOWED', 'The run associated with this operation was erased.');
+        }
         if (existing.payloadHash !== payloadHash) {
           return err('IDEMPOTENCY_CONFLICT', 'operationId reused with a different startRun payload or learnerId.');
         }
-        const runRec = this.runs.get(existing.runId)!;
         const view = this.projectForGrant(existing.runId, input.actor, auth.value);
         return ok({ run: runRec.anchor, view });
       }
@@ -1120,7 +1160,10 @@ export class TransactionalKernelEngine implements KernelEngine {
 
     return this.writeQueue.withRunWriteLock('__telemetry__', () => {
       const recordedAt = this.clock.nowIso();
+      let acceptedCount = 0;
       for (const ev of events) {
+        const run = this.runs.get(ev.runId);
+        if (!run || run.status === 'erasing' || run.anchor.namespaceId !== actor.namespaceId) continue;
         this.telemetryEvents.push({
           namespaceId: actor.namespaceId,
           runId: ev.runId,
@@ -1130,8 +1173,9 @@ export class TransactionalKernelEngine implements KernelEngine {
           recordedAt,
           payload: ev.payload,
         });
+        acceptedCount += 1;
       }
-      return ok({ acceptedCount: events.length });
+      return ok({ acceptedCount });
     });
   }
 
@@ -1140,25 +1184,27 @@ export class TransactionalKernelEngine implements KernelEngine {
     runId: RunId,
     options?: { readonly summaryBasis?: RollupPolicyConfig['summaryBasis'] }
   ): Promise<Result<ProjectedView>> {
-    const runRec = this.runs.get(runId);
-    if (!runRec || runRec.status === 'erasing') return err('VALIDATION_FAILED', `Run "${runId}" not found.`);
-    const auth = await this.guard.authorize({
-      actor,
-      required: ['read:run_status'],
-      resource: { namespaceId: runRec.anchor.namespaceId, run: runRec.anchor },
+    return this._withWriteLock(runId, async () => {
+      const runRec = this.runs.get(runId);
+      if (!runRec || runRec.status === 'erasing') return err('VALIDATION_FAILED', `Run "${runId}" not found.`);
+      const auth = await this.guard.authorize({
+        actor,
+        required: ['read:run_status'],
+        resource: { namespaceId: runRec.anchor.namespaceId, run: runRec.anchor },
+      });
+      if (!auth.ok) return auth;
+
+      if (
+        options?.summaryBasis &&
+        options.summaryBasis !== runRec.anchor.frozenPolicies.rollup.summaryBasis &&
+        !runRec.anchor.frozenPolicies.rollup.allowQuerySummaryBasisSwitch &&
+        !auth.value.capabilities.has('read:verdicts_raw')
+      ) {
+        return err('UNAUTHORIZED', 'Switching summaryBasis is forbidden.');
+      }
+
+      return ok(this.projectForGrant(runId, actor, auth.value, options?.summaryBasis));
     });
-    if (!auth.ok) return auth;
-
-    if (
-      options?.summaryBasis &&
-      options.summaryBasis !== runRec.anchor.frozenPolicies.rollup.summaryBasis &&
-      !runRec.anchor.frozenPolicies.rollup.allowQuerySummaryBasisSwitch &&
-      !auth.value.capabilities.has('read:verdicts_raw')
-    ) {
-      return err('UNAUTHORIZED', 'Switching summaryBasis is forbidden.');
-    }
-
-    return ok(this.projectForGrant(runId, actor, auth.value, options?.summaryBasis));
   }
 
   async queryRunObservations(
@@ -1227,8 +1273,8 @@ export class TransactionalKernelEngine implements KernelEngine {
 
     const afterSeq = query.cursor ? Number(query.cursor.replace('seq:', '')) : 0;
     const allowedNs = new Set(auth.value.readableNamespaces ?? []);
-    const matched = this.outbox
-      .filter((o) => o.seq > afterSeq && allowedNs.has(o.entry.namespaceId))
+    const matched = this.readOutboxSlice({ afterSeq })
+      .filter((o) => allowedNs.has(o.entry.namespaceId))
       .filter((o) => !(o.entry.kind === 'fact' && this.runs.get(o.entry.fact.runId)?.status === 'erasing'))
       .slice(0, query.limit);
     const nextCursor = matched.length > 0 ? matched[matched.length - 1]!.entry.cursor : query.cursor ?? 'seq:0';
@@ -1293,49 +1339,55 @@ export class TransactionalKernelEngine implements KernelEngine {
       readonly view: ProjectedView;
     }>
   > {
-    const viewRes = await this.getView(actor, runId);
-    if (!viewRes.ok) return viewRes;
+    return this._withWriteLock(runId, async () => {
+      const viewRes = await this.getView(actor, runId);
+      if (!viewRes.ok) return viewRes;
 
-    const runRec = this.runs.get(runId);
-    if (!runRec) {
-      return err('VALIDATION_FAILED', `Run "${runId}" not found.`);
-    }
-    const spec = this.compiledSpecs.get(
-      `${runRec.anchor.namespaceId}|${runRec.anchor.specId}@${runRec.anchor.specVersion}`
-    );
-    if (!spec) {
-      return err('VALIDATION_FAILED', `CompiledSpec not found for run "${runId}".`);
-    }
-
-    const seen = new Set<string>();
-    const publicItems: PublicContentItem[] = [];
-    const collectItem = (itemId: string, version: string) => {
-      const refKey = `${itemId}@${version}`;
-      if (seen.has(refKey)) return;
-      seen.add(refKey);
-      const item = this.contentItems.get(`${runRec.anchor.namespaceId}|${refKey}`);
-      if (item) {
-        publicItems.push(stripRestrictedAssets(item));
+      const runRec = this.runs.get(runId);
+      if (!runRec) {
+        return err('VALIDATION_FAILED', `Run "${runId}" not found.`);
       }
-    };
-
-    for (const node of spec.nodes) {
-      for (const mref of node.materialRefs) collectItem(mref.itemId, mref.version);
-      for (const slot of node.slots) {
-        if (slot.itemRef) collectItem(slot.itemRef.itemId, slot.itemRef.version);
+      const spec = this.compiledSpecs.get(
+        `${runRec.anchor.namespaceId}|${runRec.anchor.specId}@${runRec.anchor.specVersion}`
+      );
+      if (!spec) {
+        return err('VALIDATION_FAILED', `CompiledSpec not found for run "${runId}".`);
       }
-    }
 
-    return ok({
-      runId,
-      spec,
-      publicItems,
-      view: viewRes.value,
+      const seen = new Set<string>();
+      const publicItems: PublicContentItem[] = [];
+      const collectItem = (itemId: string, version: string) => {
+        const refKey = `${itemId}@${version}`;
+        if (seen.has(refKey)) return;
+        seen.add(refKey);
+        const item = this.contentItems.get(`${runRec.anchor.namespaceId}|${refKey}`);
+        if (item) {
+          publicItems.push(stripRestrictedAssets(item));
+        }
+      };
+
+      for (const node of spec.nodes) {
+        for (const mref of node.materialRefs) collectItem(mref.itemId, mref.version);
+        for (const slot of node.slots) {
+          if (slot.itemRef) collectItem(slot.itemRef.itemId, slot.itemRef.version);
+        }
+      }
+
+      return ok({
+        runId,
+        spec,
+        publicItems,
+        view: viewRes.value,
+      });
     });
   }
 
   /** @internal Export normalized state mirroring schema.sql for SqliteKernelStore persistence. */
   /** P0-3 / P1-3: O(1) authoritative A5 opaque ID lookup/creation aligned with startRun. */
+  getPrincipalOpaqueId(namespaceId: NamespaceId, principalId: PrincipalId): ActorOpaqueId | undefined {
+    return this.principalBindings.get(`${namespaceId}|${principalId}`);
+  }
+
   ensurePrincipalOpaqueId(namespaceId: NamespaceId, principalId: PrincipalId): { readonly actorOpaqueId: ActorOpaqueId; readonly created: boolean } {
     const key = `${namespaceId}|${principalId}`;
     const existing = this.principalBindings.get(key);
@@ -1349,12 +1401,43 @@ export class TransactionalKernelEngine implements KernelEngine {
     return this.runs.get(runId)?.anchor;
   }
 
+  *readRunAnchors(namespaceId: NamespaceId, learnerId?: string): IterableIterator<RunAnchor> {
+    for (const { anchor, status } of this.runs.values()) {
+      if (status !== 'erasing' && anchor.namespaceId === namespaceId && (learnerId === undefined || anchor.learnerId === learnerId)) yield anchor;
+    }
+  }
+
+  async readRunReviewEvidence(actor: ActorContext, runId: RunId) {
+    return this._withWriteLock(runId, async () => {
+      const run = this.runs.get(runId);
+      if (!run || run.status === 'erasing') return err<readonly (VerdictFact | ObservationFact)[]>('UNAUTHORIZED', 'Run evidence is unavailable.');
+      const auth = await this.guard.authorize({ actor, required: ['read:outbox', 'read:verdicts_raw'],
+        resource: { namespaceId: run.anchor.namespaceId, run: run.anchor } });
+      if (!auth.ok) return auth;
+      return ok<readonly (VerdictFact | ObservationFact)[]>((this.factsByRun.get(runId) ?? []).filter((fact): fact is VerdictFact | ObservationFact => fact.kind === 'verdict'
+        || (fact.kind === 'observation' && fact.observationType === 'hint' && fact.nodeId !== undefined)));
+    });
+  }
+
+  readRunTelemetry(namespaceId: NamespaceId, runIds: ReadonlySet<RunId>): ReadonlyMap<RunId, readonly Readonly<(typeof this.telemetryEvents)[number]>[]> {
+    const eventsByRun = new Map<RunId, typeof this.telemetryEvents>();
+    for (const event of this.telemetryEvents) {
+      if (event.namespaceId !== namespaceId || !runIds.has(event.runId)) continue;
+      const events = eventsByRun.get(event.runId) ?? [];
+      events.push(event);
+      eventsByRun.set(event.runId, events);
+    }
+    return eventsByRun;
+  }
+
   /** P1-3: O(delta) outbox slice without full snapshot clone. */
   readOutboxSlice(options?: { readonly namespaceId?: NamespaceId; readonly afterSeq?: number }): readonly { readonly seq: number; readonly entry: OutboxEntry }[] {
     const afterSeq = options?.afterSeq ?? 0;
     const ns = options?.namespaceId;
+    const throughSeq = this.committedOutboxSeq ?? this.outboxSeqCounter;
     const out: { readonly seq: number; readonly entry: OutboxEntry }[] = [];
     for (const o of this.outbox) {
+      if (o.seq > throughSeq) break;
       if (o.seq <= afterSeq) continue;
       if (ns && o.entry.namespaceId !== ns) continue;
       out.push({ seq: o.seq, entry: o.entry });
@@ -1365,34 +1448,41 @@ export class TransactionalKernelEngine implements KernelEngine {
   /** P1-2: Authority-driven forced erasure of in-memory kernel runs/facts/outbox (caller persists to sqlite). */
   forceEraseForAuthority(input: {
     readonly namespaceId: NamespaceId;
-    readonly scope: { readonly scope: 'run'; readonly runId: RunId } | { readonly scope: 'subject'; readonly learnerOpaqueId: ActorOpaqueId };
+    readonly scope: { readonly scope: 'run'; readonly runId: RunId } | {
+      readonly scope: 'subject'; readonly learnerOpaqueId: ActorOpaqueId; readonly erasedThroughSeq: number;
+    };
+    readonly runOriginErasureSeq?: (runId: RunId) => number | undefined;
+    readonly knownSubjectRunIds?: readonly RunId[];
   }): readonly RunId[] {
     const targetRunIds = new Set<RunId>();
     if (input.scope.scope === 'run') {
       const rec = this.runs.get(input.scope.runId);
-      if (rec && rec.anchor.namespaceId === input.namespaceId) {
+      if (!rec || rec.anchor.namespaceId === input.namespaceId) {
         targetRunIds.add(input.scope.runId);
       }
     } else {
+      for (const runId of input.knownSubjectRunIds ?? []) {
+        if (!this.runs.has(runId)) targetRunIds.add(runId);
+      }
+      let retainedRun = false;
       for (const [rid, rec] of this.runs.entries()) {
         if (rec.anchor.namespaceId === input.namespaceId && rec.anchor.learnerOpaqueId === input.scope.learnerOpaqueId) {
-          targetRunIds.add(rid);
+          if ((input.runOriginErasureSeq?.(rid) ?? 0) <= input.scope.erasedThroughSeq) targetRunIds.add(rid);
+          else retainedRun = true;
+        }
+      }
+      if (!retainedRun) {
+        for (const [key, opaqueId] of this.principalBindings) {
+          if (key.startsWith(`${input.namespaceId}|`) && opaqueId === input.scope.learnerOpaqueId) this.principalBindings.delete(key);
         }
       }
     }
-    for (const rid of targetRunIds) {
-      this.runs.delete(rid);
-      this.attemptsByRun.delete(rid);
-      this.factsByRun.delete(rid);
-      for (const k of Array.from(this.cmdIdem.keys())) {
-        if (k.startsWith(`${rid}|`)) this.cmdIdem.delete(k);
-      }
-    }
+    this.purgeRunRows(targetRunIds, input.namespaceId);
     for (let i = this.outbox.length - 1; i >= 0; i--) {
-      const item = this.outbox[i]!;
-      if (item.entry.kind === 'fact' && targetRunIds.has(item.entry.fact.runId)) {
-        this.outbox.splice(i, 1);
-      }
+      const entry = this.outbox[i]?.entry;
+      if (entry?.kind !== 'lifecycle' || entry.namespaceId !== input.namespaceId) continue;
+      if ('runId' in entry.event && targetRunIds.has(entry.event.runId)) this.outbox.splice(i, 1);
+      else if ('erasedRunIds' in entry.event && entry.event.erasedRunIds.some(rid => targetRunIds.has(rid))) this.outbox.splice(i, 1);
     }
     return Array.from(targetRunIds);
   }
@@ -1405,7 +1495,7 @@ export class TransactionalKernelEngine implements KernelEngine {
         const idx = k.indexOf('|');
         return { namespaceId: k.slice(0, idx) as NamespaceId, principalId: k.slice(idx + 1) as PrincipalId, actorOpaqueId };
       }),
-      runs: Array.from(this.runs.values()),
+      runs: Array.from(this.runs.values(), r => ({ ...r })),
       attempts: Array.from(this.attemptsByRun.values()).flat(),
       facts: Array.from(this.factsByRun.values()).flat(),
       startRunIdem: Array.from(this.startRunIdem.entries()).map(([k, v]) => {
@@ -1429,6 +1519,7 @@ export class TransactionalKernelEngine implements KernelEngine {
       }),
       outbox: this.outbox.map((o) => ({ seq: o.seq, entry: o.entry })),
       telemetryEvents: this.telemetryEvents.slice(),
+      pendingEvals: Array.from(this.pendingEvals, ([runId, deliveryIds]) => ({ runId, deliveryIds: [...deliveryIds] })),
       idCounter: this.idCounter,
       outboxSeqCounter: this.outboxSeqCounter,
     };
@@ -1457,7 +1548,9 @@ export class TransactionalKernelEngine implements KernelEngine {
       this.runs.set(r.anchor.runId, { anchor: r.anchor, nextRunSeq: r.nextRunSeq, status: r.status });
       this.attemptsByRun.set(r.anchor.runId, []);
       this.factsByRun.set(r.anchor.runId, []);
+      this.pendingEvals.set(r.anchor.runId, new Set());
     }
+    for (const pending of snap.pendingEvals) this.pendingEvals.set(pending.runId, new Set(pending.deliveryIds));
     for (const a of snap.attempts) {
       const list = this.attemptsByRun.get(a.runId);
       if (list) list.push(a);

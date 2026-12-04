@@ -133,14 +133,41 @@ test('2. Same Markdown DSL document runs across 4 SpecPresets with zero backend 
     spec: { kind: 'registered', specId: 'spec_timed_exam', specVersion: '1.0.0' },
   })).value.run.runId;
 
-  const examSub = await app.submitAndAutoGrade(student, {
+  const examCommand = {
     kind: 'submit_delivery',
     operationId: 'sub-exam-1',
     runId: examRun,
     nodeId: 'q_solve',
     attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
     entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '\\frac{1}{2}' } }],
+  };
+  const evaluator = app.evaluatorDrivers.get('ownclass.objective-grading@1.0.0');
+  assert.ok(evaluator);
+  const evaluate = evaluator.evaluate;
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  evaluator.evaluate = async () => {
+    entered.resolve();
+    await resume.promise;
+    throw new Error('EVALUATOR_FAILED');
+  };
+  const failing = app.submitAndAutoGrade(student, examCommand);
+  await Promise.race([entered.promise, failing.then(() => assert.fail('Expected evaluator to start'))]);
+  let readFinished = false;
+  const reader = app.kernel.engine.getView(student, examRun).then(result => {
+    readFinished = true;
+    return result;
   });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(readFinished, false);
+  assert.equal(app.kernel.engine.readOutboxSlice().length, 0);
+  resume.resolve();
+  await assert.rejects(failing, /EVALUATOR_FAILED/);
+  assert.equal((await reader).value.projectionVersion.runSeq, 0);
+  assert.equal(app.kernel.store.db.prepare('SELECT COUNT(*) FROM facts').pluck().get(), 0);
+  assert.equal(app.kernel.subsystems.exportPersistenceSnapshot().jobs.length, 0);
+  evaluator.evaluate = evaluate;
+  const examSub = await app.submitAndAutoGrade(student, examCommand);
   assert.equal(examSub.ok, true);
   assert.equal(examSub.value.view.summary, undefined, 'Blind timed_exam must hide summary before release');
   assert.equal(examSub.value.view.nodes['q_solve'].feedback, undefined, 'Blind timed_exam must hide feedback before release');

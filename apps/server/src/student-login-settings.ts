@@ -6,6 +6,7 @@ const metadataSchema = z.object({
   loginName: z.string().min(1).optional(),
   linkEnabled: z.boolean().optional(),
   passwordEnabled: z.boolean().optional(),
+  archived: z.boolean().optional(),
 });
 const passwordSchema = z.object({ login_name: z.string().min(1) }).optional();
 
@@ -13,6 +14,7 @@ export interface StudentLoginSettings {
   readonly loginName: string | null;
   readonly linkEnabled: boolean;
   readonly passwordEnabled: boolean;
+  readonly archived: boolean;
 }
 
 export function readStudentLoginSettings(
@@ -49,5 +51,6 @@ export function readStudentLoginSettings(
     loginName: password.data?.login_name ?? metadata.loginName ?? legacyLoginName,
     linkEnabled: metadata.linkEnabled !== false,
     passwordEnabled: Boolean(password.data) && metadata.passwordEnabled !== false,
+    archived: metadata.archived === true,
   };
 }

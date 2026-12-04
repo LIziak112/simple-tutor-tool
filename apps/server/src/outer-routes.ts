@@ -1,3 +1,5 @@
+import { isAllowedHttpsUrl, resolvesToPublicAddresses } from './ai-provider-diagnostics.js';
+import { decryptSecret, encryptSecret } from './instance-secrets.js';
 import { verifyHostPassword } from './password-auth.js';
 /**
  * P1-4: Unified Outer Business Routes mounted on OwnClass v3 Hono Server
@@ -14,6 +16,7 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { Hono } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
+import { DEVICE_ID_HEADER } from '@tutor/contract';
 import { z } from 'zod';
 import { KERNEL_ID_PATTERN, type ActorContext, type Clock, type KernelErrorCode, type RunId } from '@learning-kernel/core';
 import {
@@ -21,7 +24,7 @@ import {
   TEACHER_SESSION_COOKIE,
   type RestartableOwnClassKernel,
 } from '@ownclass/plugins';
-import type { SqliteSessionStore } from './sqlite-session-store.js';
+import { isAccountDisabled, personalAccountOwner, type SqliteSessionStore } from './sqlite-session-store.js';
 import { readStudentLoginSettings } from './student-login-settings.js';
 import {
   canonicalMemoIso,
@@ -117,39 +120,12 @@ const createMemoSchema = z.object({
   tags: z.array(z.string().trim().min(1).max(32)).max(10).optional(),
 });
 
-// M-4 FIX: SSRF-hardened providerBaseUrl validation
-function isAllowedProviderUrl(raw: string): boolean {
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    return false;
-  }
-  if (u.protocol !== 'https:') return false;
-  const host = u.hostname.toLowerCase();
-  if (
-    host === 'localhost' ||
-    host === '::1' ||
-    host === '0.0.0.0' ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    /^127\./.test(host) ||
-    /^10\./.test(host) ||
-    /^169\.254\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-  ) {
-    return false;
-  }
-  return true;
-}
-
 const aiConfigSchema = z.object({
   providerBaseUrl: z
     .string()
     .url()
     .max(256)
-    .refine(isAllowedProviderUrl, 'providerBaseUrl must be a public https:// URL.'),
+    .refine(isAllowedHttpsUrl, 'providerBaseUrl must be a public https:// URL.'),
   modelName: z.string().trim().min(1).max(128),
   apiKey: z.string().min(4).max(256),
 });
@@ -169,25 +145,15 @@ function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
 }
 
-function deriveSecretKey(): Buffer {
-  const raw = process.env['OWNCLASS_SECRET_KEY'] ?? 'ownclass-v3-dev-local-ephemeral-key';
-  return crypto.createHash('sha256').update(raw, 'utf8').digest();
-}
-
-function encryptSecret(plaintext: string): string {
-  const key = deriveSecretKey();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
-}
-
-function decryptSecret(encoded: string): string | null {
+function decryptStoredAiConfig(encoded: string): string | null {
+  const decrypted = decryptSecret(encoded);
+  if (decrypted !== null) return decrypted;
+  const legacyKey = process.env['OWNCLASS_SECRET_KEY'];
+  if (!legacyKey) return null;
   const parts = encoded.split('.');
   if (parts.length !== 3) return null;
   try {
-    const key = deriveSecretKey();
+    const key = crypto.createHash('sha256').update(legacyKey, 'utf8').digest();
     const iv = Buffer.from(parts[0]!, 'base64url');
     const tag = Buffer.from(parts[1]!, 'base64url');
     const ciphertext = Buffer.from(parts[2]!, 'base64url');
@@ -291,6 +257,7 @@ export function mountOuterBusinessRoutes(deps: MountOuterRoutesDeps): void {
     ).run(accountId, namespaceId, parsed.data.username, salt, pwHash, parsed.data.displayName, nowIso);
 
     const sess = sessionStore.createSession({
+      deviceId: c.req.header(DEVICE_ID_HEADER),
       subjectType: 'teacher',
       subjectId: accountId,
       namespaceId,
@@ -327,7 +294,28 @@ export function mountOuterBusinessRoutes(deps: MountOuterRoutesDeps): void {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid username or password.', retryable: false } }, 401);
     }
 
+    if (isAccountDisabled(db, row.account_id)) {
+      return c.json({ ok: false, error: { code: 'ACCOUNT_DISABLED', message: 'Account disabled.', retryable: false } }, 403);
+    }
+    const owner = personalAccountOwner(db, row.namespace_id);
+    if (owner && row.role === 'teacher' && owner === row.account_id) {
+      const paired = sessionStore.createPersonalSessions({ accountId: row.account_id, namespaceId: row.namespace_id,
+        nowIso: clock.nowIso(), ttlMs: 7 * 24 * 3600 * 1000, deviceId: c.req.header(DEVICE_ID_HEADER) });
+      if (!paired) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Personal learning account is unavailable.', retryable: false } }, 401);
+      const secure = isSecureContext(c);
+      c.header('Set-Cookie', buildSessionCookie(TEACHER_SESSION_COOKIE, paired.teacherSession.token, 7 * 24 * 3600, secure));
+      c.header('Set-Cookie', buildSessionCookie(STUDENT_SESSION_COOKIE, paired.studentSession.token, 7 * 24 * 3600, secure), { append: true });
+      return c.json({ ok: true, value: { accountId: row.account_id, namespaceId: row.namespace_id, role: row.role, displayName: row.display_name, accountKind: 'personal' } });
+    }
+    if (row.role === 'student') {
+      const settings = readStudentLoginSettings(db, row.namespace_id, row.account_id);
+      if (owner || !settings?.passwordEnabled || settings.archived) {
+        return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Student login is unavailable.', retryable: false } }, 401);
+      }
+    }
+
     const sess = sessionStore.createSession({
+      deviceId: c.req.header(DEVICE_ID_HEADER),
       subjectType: row.role,
       subjectId: row.account_id,
       namespaceId: row.namespace_id,
@@ -362,11 +350,13 @@ export function mountOuterBusinessRoutes(deps: MountOuterRoutesDeps): void {
       | { student_id: string; namespace_id: string; display_name: string; login_token_expires_at: string }
       | undefined;
 
-    if (!student || !readStudentLoginSettings(db, student.namespace_id, student.student_id)?.linkEnabled) {
+    const settings = student && readStudentLoginSettings(db, student.namespace_id, student.student_id);
+    if (!student || !settings?.linkEnabled || settings.archived || personalAccountOwner(db, student.namespace_id)) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid or expired student login link.', retryable: false } }, 401);
     }
 
     const sess = sessionStore.createSession({
+      deviceId: c.req.header(DEVICE_ID_HEADER),
       subjectType: 'student',
       subjectId: student.student_id,
       namespaceId: student.namespace_id,
@@ -434,7 +424,7 @@ export function mountOuterBusinessRoutes(deps: MountOuterRoutesDeps): void {
   app.post('/api/students', async (c) => {
     const auth = resolvePortalAndActor(c);
     if (!auth.ok) return c.json({ ok: false, error: { code: auth.status === 401 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED', message: auth.message, retryable: false } }, auth.status);
-    if (auth.actor.hostMeta?.['role'] !== 'teacher') {
+    if (auth.actor.hostMeta?.['role'] !== 'teacher' || auth.actor.hostMeta['accountKind'] === 'personal') {
       return c.json({ ok: false, error: { code: 'FORBIDDEN', message: 'Only teachers can create students.', retryable: false } }, 403);
     }
     const body = await readJsonBounded(c.req.raw);
@@ -576,6 +566,13 @@ export function mountOuterBusinessRoutes(deps: MountOuterRoutesDeps): void {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: parsed.error.issues[0]?.message ?? 'Invalid AI config.', retryable: false } }, 400);
     }
 
+    if (!await resolvesToPublicAddresses(parsed.data.providerBaseUrl)) {
+      return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Provider address must resolve to public IP addresses.', retryable: false } }, 400);
+    }
+    const currentAuth = resolvePortalAndActor(c);
+    if (!currentAuth.ok || currentAuth.actor.principalId !== auth.actor.principalId) {
+      return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Session is no longer valid.', retryable: false } }, 401);
+    }
     const db = getDb();
     ensureOuterSchema(db);
     const updatedAt = clock.nowIso();
@@ -616,7 +613,7 @@ export function mountOuterBusinessRoutes(deps: MountOuterRoutesDeps): void {
       | undefined;
 
     if (!row) return c.json({ ok: true, value: null });
-    const decrypted = decryptSecret(row.api_key_ciphertext);
+    const decrypted = decryptStoredAiConfig(row.api_key_ciphertext);
     return c.json({
       ok: true,
       value: {

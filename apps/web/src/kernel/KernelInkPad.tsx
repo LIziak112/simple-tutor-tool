@@ -11,43 +11,19 @@
  * - Preserves warm `#F1EFE9` `--paper-surface` across light, paper, and dark themes with zero transform/filter.
  */
 import {
-  type ActiveInkStrokeSnapshot,
   DEFAULT_INK_TOOLBAR,
   InkCanvasEngine,
-  type InkKitStroke,
-  type InkStrokePoint,
   type InkToolbarState,
   type PointerSample,
 } from '@ownclass/ink-kit';
 import { Eraser, Highlighter, PenLine, Redo2, Undo2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-export interface KernelInkDoc {
-  readonly engine: 'ink-kit';
-  readonly logicalWidth: 1000;
-  readonly strokes: readonly InkKitStroke[];
-}
+import type { KernelInkDoc } from '@tutor/contract';
+import { drawInkStrokesOnCanvas } from '@/features/ink/engine/canvas-stroke';
 
-export interface SerializedInkArtifactPayload {
-  readonly engine: 'atrament';
-  readonly logicalWidth: 1000;
-  readonly strokes: readonly {
-    readonly id: string;
-    readonly tool: 'pen' | 'highlighter';
-    readonly color: string;
-    readonly weight: number;
-    readonly points: readonly { readonly x: number; readonly y: number; readonly p: number; readonly t: number }[];
-  }[];
-  readonly deleted: readonly {
-    readonly id: string;
-    readonly tool: 'pen' | 'highlighter';
-    readonly color: string;
-    readonly weight: number;
-    readonly points: readonly { readonly x: number; readonly y: number; readonly p: number; readonly t: number }[];
-    readonly deletedAt: number;
-    readonly deletedBy: 'eraser';
-  }[];
-}
+export { drawInkStrokesOnCanvas } from '@/features/ink/engine/canvas-stroke';
+export { serializeKernelInkDoc, type KernelInkDoc } from '@tutor/contract';
 
 export const INK_COLORS = [
   { hex: '#1C1B1A', label: '墨黑' },
@@ -55,13 +31,9 @@ export const INK_COLORS = [
   { hex: '#B91C1C', label: '朱红' },
 ] as const;
 
-function isPlainRecord(val: unknown): val is Record<string, unknown> {
-  return typeof val === 'object' && val !== null && !Array.isArray(val);
-}
-
 export function encodeKernelInkDraftString(doc: KernelInkDoc): string {
   const visibleOrDeleted = doc.strokes.filter((s) => s.points.length > 0);
-  if (visibleOrDeleted.every((s) => s.deleted === true) && visibleOrDeleted.length === 0) {
+  if (visibleOrDeleted.length === 0) {
     return '';
   }
   return JSON.stringify({
@@ -70,139 +42,6 @@ export function encodeKernelInkDraftString(doc: KernelInkDoc): string {
     logicalWidth: 1000,
     strokes: visibleOrDeleted,
   });
-}
-
-export function decodeKernelInkDraftString(raw: string | undefined | null): KernelInkDoc | undefined {
-  if (!raw || typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('{')) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (!isPlainRecord(parsed) || !Array.isArray(parsed['strokes'])) return undefined;
-    const strokes: InkKitStroke[] = [];
-    for (const s of parsed['strokes']) {
-      if (!isPlainRecord(s) || !Array.isArray(s['points'])) continue;
-      const tool = s['tool'] === 'highlighter' ? 'highlighter' : 'pen';
-      const color = typeof s['color'] === 'string' && s['color'].length > 0 ? s['color'] : '#1C1B1A';
-      const width =
-        typeof s['width'] === 'number' && Number.isFinite(s['width'])
-          ? s['width']
-          : typeof s['weight'] === 'number' && Number.isFinite(s['weight'])
-            ? s['weight']
-            : 2.5;
-      const points: InkStrokePoint[] = [];
-      for (const pt of s['points']) {
-        if (!isPlainRecord(pt)) continue;
-        const x = Number(pt['x']);
-        const y = Number(pt['y']);
-        const pressure = Number(pt['pressure'] ?? pt['p'] ?? 0.5);
-        const timestampMs = Number(pt['timestampMs'] ?? pt['t'] ?? 0);
-        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(pressure) && Number.isFinite(timestampMs)) {
-          points.push({ x, y, pressure, timestampMs });
-        }
-      }
-      if (points.length === 0) continue;
-      strokes.push({
-        strokeId: typeof s['strokeId'] === 'string' ? s['strokeId'] : typeof s['id'] === 'string' ? s['id'] : `stk_${strokes.length + 1}`,
-        tool,
-        color,
-        width,
-        points,
-        ...(s['deleted'] === true ? { deleted: true } : {}),
-        ...(typeof s['layoutRevision'] === 'number' ? { layoutRevision: s['layoutRevision'] } : {}),
-      });
-    }
-    return {
-      engine: 'ink-kit',
-      logicalWidth: 1000,
-      strokes,
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-export function serializeKernelInkDoc(doc: KernelInkDoc): SerializedInkArtifactPayload | null {
-  const active = doc.strokes.filter((s) => !s.deleted && s.points.length > 0);
-  if (active.length === 0) return null;
-  const mapStroke = (s: InkKitStroke) => ({
-    id: s.strokeId,
-    tool: s.tool,
-    color: s.color,
-    weight: s.width,
-    points: s.points.map((pt) => ({ x: pt.x, y: pt.y, p: pt.pressure, t: pt.timestampMs })),
-  });
-  const deleted = doc.strokes
-    .filter((s) => s.deleted && s.points.length > 0)
-    .map((s) => ({
-      ...mapStroke(s),
-      deletedAt: s.points[s.points.length - 1]?.timestampMs ?? Date.now(),
-      deletedBy: 'eraser' as const,
-    }));
-  return {
-    engine: 'atrament',
-    logicalWidth: 1000,
-    strokes: active.map(mapStroke),
-    deleted,
-  };
-}
-
-export function drawInkStrokesOnCanvas(
-  canvas: HTMLCanvasElement,
-  strokes: readonly InkKitStroke[],
-  activeStroke: ActiveInkStrokeSnapshot | null,
-  logicalHeight = 400
-): void {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  const scaleX = canvas.width / 1000;
-  const scaleY = canvas.height / logicalHeight;
-
-  const paintPath = (
-    points: readonly InkStrokePoint[],
-    color: string,
-    width: number,
-    tool: 'pen' | 'highlighter'
-  ) => {
-    if (points.length === 0) return;
-    ctx.save();
-    ctx.strokeStyle = color;
-    ctx.fillStyle = color;
-    ctx.lineWidth = width * scaleX;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.globalAlpha = tool === 'highlighter' ? 0.35 : 1;
-    const first = points[0]!;
-    if (points.length === 1) {
-      ctx.beginPath();
-      ctx.arc(first.x * scaleX, first.y * scaleY, Math.max(1, (width * scaleX) / 2), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-      return;
-    }
-    ctx.beginPath();
-    ctx.moveTo(first.x * scaleX, first.y * scaleY);
-    for (let i = 1; i < points.length; i++) {
-      const pt = points[i]!;
-      ctx.lineTo(pt.x * scaleX, pt.y * scaleY);
-    }
-    ctx.stroke();
-    ctx.restore();
-  };
-
-  for (const s of strokes) {
-    if (s.deleted || s.points.length === 0) continue;
-    paintPath(s.points, s.color, s.width, s.tool);
-  }
-
-  if (activeStroke && activeStroke.points.length > 0) {
-    const combined =
-      activeStroke.transientPoints.length > 0
-        ? [...activeStroke.points, ...activeStroke.transientPoints]
-        : activeStroke.points;
-    paintPath(combined, activeStroke.color, activeStroke.width, activeStroke.tool);
-  }
 }
 
 export interface KernelInkPadProps {

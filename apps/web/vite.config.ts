@@ -5,7 +5,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin, type ViteDevServer } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
-import { pwaManifest } from "./src/lib/pwa-manifest";
+import { pwaManifest } from "./src/lib/pwa-manifest.ts";
 
 // Vite 配置：React + Tailwind v4（无 tailwind.config，样式全在 src/index.css）
 // 注意：web 测试由同目录 vitest.config.ts 定义 jsdom 环境、setup 与 @ 别名；

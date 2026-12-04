@@ -20,6 +20,10 @@ CREATE TABLE IF NOT EXISTS host_lecture_events (
 ) WITHOUT ROWID;
 `;
 
+export function ensureLectureEventSchema(db: ReturnType<MountStudentPortalDeps['getDb']>): void {
+  db.exec(LECTURE_EVENT_SCHEMA);
+}
+
 class LectureEventIdConflict extends Error {}
 
 export function mountLectureEventRoutes({
@@ -56,7 +60,7 @@ export function mountLectureEventRoutes({
     }
 
     const db = getDb();
-    db.exec(LECTURE_EVENT_SCHEMA);
+    ensureLectureEventSchema(db);
     try {
       const accepted = db.transaction(() => {
         const lecture = courseLearning.lectureDetail(actor, lectureId);

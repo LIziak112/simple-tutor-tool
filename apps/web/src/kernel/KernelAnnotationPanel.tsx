@@ -1,4 +1,4 @@
-import { computeJcsDigest, type RunId } from '@learning-kernel/core';
+import type { RunId } from '@learning-kernel/core';
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
 import {
   annotationDocSchema,
@@ -6,9 +6,14 @@ import {
   type AnnotationDoc,
   type HistoricalAnnotation,
 } from '@tutor/contract';
-import { type PointerEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { z } from 'zod';
+import { KernelEvidenceCanvas, type EvidenceStroke } from '@/components/ui/ink-evidence-canvas';
+import { questionInkAnchor } from './question-ink-anchors.js';
+
+export { KernelEvidenceCanvas, type EvidencePoint, type EvidenceStroke } from '@/components/ui/ink-evidence-canvas';
+export { optionInkAnchor, questionInkAnchor } from './question-ink-anchors.js';
 
 const markSchema = z.strictObject({
   id: z.string(),
@@ -35,17 +40,21 @@ const nativeStrokeSchema = z.strictObject({
   layoutRevision: z.number().int().nonnegative().optional(),
   deleted: z.boolean().optional(),
 });
-type NativeStroke = z.infer<typeof nativeStrokeSchema> & { placement?: InkPlacement | undefined };
 
 const textDraftSchema = z.strictObject({ anchorTargetId: z.string().min(1), marks: z.array(markSchema) });
 const extensionDraftSchema = z.strictObject({
   anchorTargetId: z.string().min(1), marks: z.array(nativeStrokeSchema).min(1),
 });
+const placedStrokeSchema = nativeStrokeSchema.extend({
+  placement: placementSchema.optional(),
+  coordinateHeight: z.number().positive().optional(),
+});
+type NativeStroke = z.infer<typeof placedStrokeSchema>;
 const inkDraftSchema = z.strictObject({
   anchorTargetId: z.string().min(1),
   logicalWidth: z.literal(1000).optional(),
   marks: z.array(markSchema).optional(),
-  strokes: z.array(nativeStrokeSchema.extend({ placement: placementSchema.optional() })),
+  strokes: z.array(placedStrokeSchema),
 });
 
 const responseSchema = z.object({
@@ -86,6 +95,17 @@ function inkChange({ draft, mutationId }: PendingInk): AnnotationChange {
   };
 }
 
+function mergeStrokes(base: NativeDraft | undefined, local: NativeDraft, remote: NativeDraft): NativeStroke[] {
+  const original = new Set(base?.strokes.map(stroke => stroke.strokeId));
+  const localIds = new Set(local.strokes.map(stroke => stroke.strokeId));
+  const next = new Map(remote.strokes.filter(stroke => !original.has(stroke.strokeId) || localIds.has(stroke.strokeId))
+    .map(stroke => [stroke.strokeId, stroke]));
+  for (const stroke of local.strokes) {
+    if (!original.has(stroke.strokeId) && !next.has(stroke.strokeId)) next.set(stroke.strokeId, stroke);
+  }
+  return [...next.values()];
+}
+
 function readDraft(raw: unknown, nodeId: string): AnnotationState {
   const parsed = responseSchema.safeParse(raw);
   const unavailable = { kind: 'unavailable', message: '题干圈画暂时无法读取。' } as const;
@@ -118,190 +138,95 @@ function readDraft(raw: unknown, nodeId: string): AnnotationState {
   return { kind: 'unavailable', message: '此格式的旧圈画无法在当前题目中回放。' };
 }
 
-export type EvidencePoint = { x: number; y: number; p: number; t: number };
-export interface EvidenceStroke {
-  readonly tool: 'pen' | 'highlighter';
-  readonly color: string;
-  readonly weight: number;
-  readonly points: readonly EvidencePoint[];
-}
-
-/** Canvas uses the document's coordinate domain, including an archived PNG's pixel dimensions. */
-export function KernelEvidenceCanvas({
-  width, height, strokes, label, className, onStroke, weight = 6,
-}: {
-  readonly width: number;
-  readonly height: number;
-  readonly strokes: readonly EvidenceStroke[];
-  readonly label: string;
-  readonly className: string;
-  readonly onStroke?: ((stroke: EvidenceStroke) => void) | undefined;
-  readonly weight?: number;
-}) {
-  const ref = useRef<HTMLCanvasElement>(null);
-  const gesture = useRef<{ pointer: number; startedAt: number; points: EvidencePoint[] } | null>(null);
-
-  function paint(live?: EvidenceStroke) {
-    const ctx = ref.current?.getContext('2d');
-    if (!ctx) return;
-    ctx.clearRect(0, 0, width, height);
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    for (const stroke of live ? [...strokes, live] : strokes) {
-      const [first, ...rest] = stroke.points;
-      if (!first) continue;
-      ctx.strokeStyle = ctx.fillStyle = stroke.color;
-      ctx.globalAlpha = stroke.tool === 'highlighter' ? 0.35 : 1;
-      ctx.lineWidth = stroke.weight;
-      ctx.beginPath();
-      if (rest.length === 0) {
-        ctx.arc(first.x, first.y, stroke.weight / 2, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.moveTo(first.x, first.y);
-        for (const point of rest) ctx.lineTo(point.x, point.y);
-        ctx.stroke();
-      }
-    }
-  }
-
-  useEffect(() => {
-    if (!onStroke) gesture.current = null;
-    paint();
-  });
-
-  function point(e: PointerEvent<HTMLCanvasElement>, startedAt: number): EvidencePoint {
-    const box = e.currentTarget.getBoundingClientRect();
-    const clamp = (n: number) => Math.max(0, Math.min(1, n));
-    return {
-      x: width * clamp((e.clientX - box.left) / box.width),
-      y: height * clamp((e.clientY - box.top) / box.height),
-      p: e.pressure > 0 ? e.pressure : 0.5,
-      t: Math.max(0, Math.round(e.timeStamp - startedAt)),
-    };
-  }
-
-  const ink = (points: EvidencePoint[]): EvidenceStroke => ({ tool: 'pen', color: '#1d4ed8', weight, points });
-
-  return (
-    <canvas
-      ref={ref}
-      role="img"
-      aria-label={label}
-      className={className}
-      width={width}
-      height={height}
-      data-stroke-count={strokes.filter((stroke) => stroke.points.length > 0).length}
-      style={{ pointerEvents: onStroke ? 'auto' : 'none', touchAction: onStroke ? 'none' : undefined }}
-      onPointerDown={onStroke ? (e) => {
-        if (!e.isPrimary || e.button !== 0 || gesture.current) return;
-        e.currentTarget.setPointerCapture(e.pointerId);
-        const points = [point(e, e.timeStamp)];
-        gesture.current = { pointer: e.pointerId, startedAt: e.timeStamp, points };
-        paint(ink(points));
-      } : undefined}
-      onPointerMove={onStroke ? (e) => {
-        const live = gesture.current;
-        if (!live || live.pointer !== e.pointerId || live.points.length >= 1999) return;
-        live.points.push(point(e, live.startedAt));
-        paint(ink(live.points));
-      } : undefined}
-      onPointerUp={onStroke ? (e) => {
-        const live = gesture.current;
-        if (!live || live.pointer !== e.pointerId) return;
-        gesture.current = null;
-        if (live.points.length > 1) live.points.push(point(e, live.startedAt));
-        onStroke(ink(live.points));
-      } : undefined}
-      onLostPointerCapture={(e) => {
-        if (gesture.current?.pointer !== e.pointerId) return;
-        gesture.current = null;
-        paint();
-      }}
-    />
-  );
-}
-
 const QUESTION_INK_SIZE = 1000;
 
-export function questionInkAnchor(
-  item: { readonly itemId: string },
-  kind: 'stem' | 'option',
-  content: string,
-  duplicate = 0,
-): string {
-  return computeJcsDigest([item.itemId, kind, content, duplicate]);
-}
-
-export function optionInkAnchor(
-  item: Parameters<typeof questionInkAnchor>[0],
-  options: readonly string[],
-  index: number,
-): string | undefined {
-  const text = options[index];
-  if (text === undefined) return undefined;
-  const duplicate = options.slice(0, index).filter((option) => option === text).length;
-  return questionInkAnchor(item, 'option', text, duplicate);
-}
-
-function measureAnchors(target: HTMLElement): InkPlacement[] {
+function measureAnchors(target: HTMLElement): { anchors: InkPlacement[]; height: number } {
   const box = target.getBoundingClientRect();
-  if (!(box.width > 0 && box.height > 0)) return [];
-  const scaleX = QUESTION_INK_SIZE / box.width;
-  const scaleY = QUESTION_INK_SIZE / box.height;
+  if (!(box.width > 0 && box.height > 0)) return { anchors: [], height: QUESTION_INK_SIZE };
+  const scale = QUESTION_INK_SIZE / box.width;
+  const height = Math.ceil(box.height * scale);
   const elements = Array.from(target.querySelectorAll<HTMLElement>('[data-question-ink-anchor]'));
   const counts = new Map<string, number>();
   for (const element of elements) {
     const key = element.dataset['questionInkAnchor'];
     if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  return elements.flatMap((element) => {
+  const anchors = elements.flatMap((element) => {
     const key = element.dataset['questionInkAnchor'];
     const rect = element.getBoundingClientRect();
     if (!key || counts.get(key) !== 1 || rect.width <= 0 || rect.height <= 0) return [];
     return [{
-      key, x: (rect.left - box.left) * scaleX, y: (rect.top - box.top) * scaleY,
-      width: rect.width * scaleX, height: rect.height * scaleY,
+      key, x: (rect.left - box.left) * scale, y: (rect.top - box.top) * scale,
+      width: rect.width * scale, height: rect.height * scale,
     }];
   });
+  anchors.push({ key: questionInkAnchor({ itemId: target.id }, 'root', ''), x: 0, y: 0, width: QUESTION_INK_SIZE, height });
+  return { anchors, height };
 }
 
 function useQuestionInkPlacements(target: HTMLElement | null) {
-  const [placements, setPlacements] = useState<readonly InkPlacement[]>([]);
+  const [placements, setPlacements] = useState<{ anchors: InkPlacement[]; height: number }>({ anchors: [], height: QUESTION_INK_SIZE });
   useEffect(() => {
     if (!target) return;
     const measure = () => setPlacements(measureAnchors(target));
-    const resize = new ResizeObserver(measure);
-    resize.observe(target);
-    for (const anchor of target.querySelectorAll('[data-question-ink-anchor]')) resize.observe(anchor);
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    resize?.observe(target);
+    for (const anchor of target.querySelectorAll('[data-question-ink-anchor]')) resize?.observe(anchor);
+    const layout = new MutationObserver(() => {
+      for (const anchor of target.querySelectorAll('[data-question-ink-anchor]')) resize?.observe(anchor);
+      measure();
+    });
+    layout.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-question-ink-anchor'] });
     window.addEventListener('resize', measure);
     measure();
     return () => {
-      resize.disconnect();
+      resize?.disconnect();
+      layout.disconnect();
       window.removeEventListener('resize', measure);
     };
   }, [target]);
   return placements;
 }
 
-/** Anchor each complete stroke to the content enclosing the centre of its bounds. */
-function choosePlacement(target: HTMLElement, stroke: EvidenceStroke): InkPlacement | undefined {
-  const xs = stroke.points.map((point) => point.x);
-  const ys = stroke.points.map((point) => point.y);
-  const centreX = (Math.min(...xs) + Math.max(...xs)) / 2;
-  const centreY = (Math.min(...ys) + Math.max(...ys)) / 2;
-  return measureAnchors(target).find(({ x, y, width, height }) =>
-    x <= centreX && centreX <= x + width && y <= centreY && centreY <= y + height);
+function strokeCentre(points: readonly { x: number; y: number }[]) {
+  let minX = points[0]?.x ?? 0;
+  let maxX = minX;
+  let minY = points[0]?.y ?? 0;
+  let maxY = minY;
+  for (const { x, y } of points) {
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+  }
+  return { x: (minX + maxX) / 2, y: (minY + maxY) / 2 };
 }
 
-function replayStroke(stroke: NativeStroke, destination?: InkPlacement): EvidenceStroke {
+/** Anchor each complete stroke to the content enclosing the centre of its bounds. */
+function choosePlacement(target: HTMLElement, stroke: EvidenceStroke): InkPlacement | undefined {
+  const centre = strokeCentre(stroke.points);
+  const { anchors } = measureAnchors(target);
+  return anchors.find(({ x, y, width, height }) =>
+    x <= centre.x && centre.x <= x + width && y <= centre.y && centre.y <= y + height);
+}
+
+function replayStroke(stroke: NativeStroke, canvasHeight: number, destination?: InkPlacement): EvidenceStroke {
   const source = stroke.placement;
+  const scaleX = source && destination ? destination.width / source.width : 1;
+  const scaleY = source && destination ? destination.height / source.height : 1;
+  const scale = stroke.coordinateHeight ? Math.min(scaleX, scaleY) : 1;
+  const center = strokeCentre(stroke.points);
+  const mapX = (x: number) => source && destination
+    ? destination.x + (center.x - source.x) * scaleX + (x - center.x) * (stroke.coordinateHeight ? scale : scaleX)
+    : x;
+  const mapY = (y: number) => source && destination
+    ? destination.y + (center.y - source.y) * scaleY + (y - center.y) * (stroke.coordinateHeight ? scale : scaleY)
+    : y * canvasHeight / (stroke.coordinateHeight ?? QUESTION_INK_SIZE);
   return {
-    weight: stroke.width, tool: stroke.tool, color: stroke.color,
+    weight: stroke.width * scale,
+    tool: stroke.tool, color: stroke.color,
     points: stroke.points.map(({ x, y, pressure, timestampMs }) => ({
-      x: source && destination ? destination.x + (x - source.x) / source.width * destination.width : x,
-      y: source && destination ? destination.y + (y - source.y) / source.height * destination.height : y,
-      p: pressure, t: timestampMs,
+      x: mapX(x), y: mapY(y), p: pressure, t: timestampMs,
     })),
   };
 }
@@ -333,6 +258,7 @@ export function KernelAnnotationPanel({
   const locked = useRef(false);
   const pendingRef = useRef<AnnotationChange | null>(null);
   const localCopy = useRef<{ key: string; raw: string | null } | null>(null);
+  const discardNext = useRef(false);
 
   const setPending = useCallback((change: AnnotationChange | null) => {
     pendingRef.current = change;
@@ -366,14 +292,33 @@ export function KernelAnnotationPanel({
     }
     setSaving(true);
     setStatus('正在保存…');
+    const send = (next: AnnotationChange) => client.saveNodeAnnotation({
+      runId, nodeId, mutationId: next.mutationId,
+      expectedRevision: next.draft.revision, draft: next.payload,
+    }, AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]));
     try {
-      const result = await client.saveNodeAnnotation({
-        runId, nodeId, mutationId: change.mutationId,
-        expectedRevision: change.draft.revision, draft: change.payload,
-      }, ac.signal);
+      let result = await send(change);
+      if (ac.signal.aborted) return;
+      if (result.ok && result.value.status === 'revision_conflict' && change.draft.kind === 'native' && !change.note) {
+        const latest = await client.getNodeAnnotation(runId, nodeId, AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]));
+        if (ac.signal.aborted) return;
+        const remote = latest.ok ? readDraft(latest.value, nodeId) : undefined;
+        if (remote?.kind === 'native') {
+          change = inkChange({
+            draft: { ...remote, strokes: mergeStrokes(confirmed, change.draft, remote) },
+            mutationId: crypto.randomUUID(),
+          });
+          setState(remote);
+          setPending(change);
+          if (change.draft.kind === 'native') setLocalSaved(remember(remote, { draft: change.draft, mutationId: change.mutationId }));
+          result = await send(change);
+        }
+      }
       if (ac.signal.aborted) return;
       if (result.ok && result.value.status === 'saved') {
-        const saved = { ...change.draft, revision: result.value.newRevision };
+        const saved = change.draft.kind === 'native' && confirmed && change.note
+          ? { ...change.draft, strokes: confirmed.strokes, revision: result.value.newRevision }
+          : { ...change.draft, revision: result.value.newRevision };
         setState(saved);
         if (saved.kind === 'native') remember(saved);
         setPending(null);
@@ -399,7 +344,9 @@ export function KernelAnnotationPanel({
     const ac = new AbortController();
     request.current = ac;
     const unavailable = { kind: 'unavailable', message: '题干圈画暂时无法读取。' } as const;
-    const oldPending = localKey && localCopy.current?.key === localKey ? pendingRef.current : null;
+    const discard = discardNext.current;
+    discardNext.current = false;
+    const oldPending = !discard && localKey && localCopy.current?.key === localKey ? pendingRef.current : null;
     localCopy.current = null;
     let cached: z.infer<typeof storedInkSchema> | undefined;
     if (localKey) {
@@ -411,9 +358,13 @@ export function KernelAnnotationPanel({
         // A corrupt or inaccessible local record must not be overwritten.
       }
     }
-    const restored = oldPending?.draft.kind === 'native' && !oldPending.note
+    const restored = discard ? null : oldPending?.draft.kind === 'native' && !oldPending.note
       ? oldPending
       : cached?.pending ? inkChange(cached.pending) : null;
+    if (discard && cached) {
+      remember(cached.confirmed);
+      cached = { confirmed: cached.confirmed };
+    }
     setState({ kind: 'loading', message: '正在读取题干圈画…' });
     setPending(null);
     setLocalSaved(undefined);
@@ -449,7 +400,7 @@ export function KernelAnnotationPanel({
       if (restored) {
         // The queued write retains its original revision, snapshot and mutation ID.
         // An older GET is only the confirmed view; it cannot replace the queued ink.
-        void save(restored, remote);
+        void save(restored, cached?.confirmed ?? remote);
       } else {
         remember(remote);
       }
@@ -478,6 +429,7 @@ export function KernelAnnotationPanel({
     const next: NativeStroke = {
       strokeId: crypto.randomUUID(), tool: stroke.tool, color: stroke.color, width: stroke.weight,
       points: stroke.points.map(({ x, y, p, t }) => ({ x, y, pressure: p, timestampMs: t })),
+      coordinateHeight: placements.height,
       ...(placement ? { placement } : {}),
     };
     void saveInk([...state.strokes, next]);
@@ -502,17 +454,17 @@ export function KernelAnnotationPanel({
   const attached: EvidenceStroke[] = [];
   const unplaced: EvidenceStroke[] = [];
   if (shown.kind === 'native') {
-    const destinations = new Map(placements.map((placement) => [placement.key, placement]));
+    const destinations = new Map(placements.anchors.map((placement) => [placement.key, placement]));
     for (const stroke of shown.strokes) {
       if (stroke.deleted) continue;
       const destination = stroke.placement && destinations.get(stroke.placement.key);
-      if (destination) attached.push(replayStroke(stroke, destination));
-      else unplaced.push(replayStroke(stroke));
+      if (destination) attached.push(replayStroke(stroke, placements.height, destination));
+      else unplaced.push(replayStroke(stroke, QUESTION_INK_SIZE));
     }
   }
   const nativeCanvas = shown.kind === 'native' && target && (editable || attached.length > 0) ? (
     <KernelEvidenceCanvas
-      width={QUESTION_INK_SIZE} height={QUESTION_INK_SIZE} label="题干圈画画布"
+      width={QUESTION_INK_SIZE} height={placements.height} label="题干圈画画布" adaptToTheme
       className="absolute inset-0 z-10 h-full w-full"
       strokes={attached} onStroke={editable ? addNativeStroke : undefined}
     />
@@ -532,8 +484,8 @@ export function KernelAnnotationPanel({
             <div className="space-y-2">
               <p>部分笔迹无法和当前题面定位，下面保留其原始画布坐标。</p>
               <KernelEvidenceCanvas
-                width={QUESTION_INK_SIZE} height={QUESTION_INK_SIZE} label="未定位的原始圈画"
-                className="block aspect-video w-full rounded border"
+                width={QUESTION_INK_SIZE} height={QUESTION_INK_SIZE} label="未定位的原始圈画" adaptToTheme
+                className="block aspect-square w-full rounded border"
                 strokes={unplaced}
               />
             </div>
@@ -601,7 +553,10 @@ export function KernelAnnotationPanel({
           {pending && !saving && !readOnly ? (
             <div className="flex gap-3">
               <button type="button" onClick={() => void save(pending, state.kind === 'native' ? state : undefined)}>重试保存圈画</button>
-              <button type="button" onClick={() => setRetry((value) => value + 1)}>重新读取圈画</button>
+              <button type="button" onClick={() => {
+                discardNext.current = true;
+                setRetry(value => value + 1);
+              }}>放弃本机改动并重新读取云端圈画</button>
             </div>
           ) : null}
         </section>

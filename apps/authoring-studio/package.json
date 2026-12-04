@@ -11,7 +11,6 @@
   },
   "dependencies": {
     "@learning-kernel/core": "2.7.0",
-    "@ownclass/ink-kit": "1.0.0",
-    "@tutor/md-dsl": "0.0.0"
+    "@ownclass/ink-kit": "1.0.0"
   }
 }

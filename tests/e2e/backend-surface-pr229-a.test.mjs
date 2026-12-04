@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { stopIpcServer } from './fixtures/stop-ipc-server.mjs';
 
 const worker = fileURLToPath(new URL('./fixtures/pr228-analytics-server.mjs', import.meta.url));
 
@@ -18,17 +19,11 @@ async function syntheticServer(t) {
   const dir = await mkdtemp(join(tmpdir(), 'ownclass-pr229-'));
   let now = Date.now(), child, origin;
   const secret = randomUUID() + randomUUID();
-  async function stop() {
-    if (!child || child.exitCode !== null) return;
-    const exited = once(child, 'exit');
-    child.kill('SIGTERM');
-    assert.deepEqual(await exited, [0, null]);
-  }
   t.after(async () => {
-    try { await stop(); } finally { await rm(dir, { recursive: true, force: true }); }
+    try { await stopIpcServer(child); } finally { await rm(dir, { recursive: true, force: true }); }
   });
   async function restart() {
-    await stop();
+    await stopIpcServer(child);
     const next = fork(worker, {
       env: {
         ...process.env, OWNCLASS_DATA_DIR: dir, OWNCLASS_SECRET_KEY: secret, OWNCLASS_TEST_TIME: new Date(now).toISOString(),
@@ -193,7 +188,7 @@ test('#231 course detail, progress and the real member catalog share source and 
   await teacher.data('/api/teacher/students/' + member.id, 'PATCH', { archived: true });
   const archivedMember = await preview();
   assert.deepEqual([archivedMember.studentArchived, archivedMember.isMember, archivedMember.items], [true, true, []]);
-  assert.equal((await member.raw(studentPath)).status, 403);
+  assert.equal((await member.raw(studentPath)).status, 401);
   await restart();
   assert.deepEqual(await preview(), archivedMember);
 });
@@ -393,4 +388,12 @@ test('#230 review filters frozen sources before grouping and reads only actual r
   assert.equal((await list({ limit: '1', offset: '2' })).attempts[0].attemptId, firstRecord.attemptId);
   assert.deepEqual((await list({ limit: '1', offset: '3' })).attempts, []);
   if (chromium) teacher.browser('teacher', '/t/students/' + learner.id + '?days=all', { attemptId: firstRecord.attemptId });
+  const clearNote = { ...note, text: '', expectedRevision: 1 };
+  await write(wrong.nodeId, clearNote);
+  await write(wrong.nodeId, clearNote);
+  const clearedNote = (await learner.data(facts)).questions.find(row => row.nodeId === wrong.nodeId).correction;
+  assert.equal(clearedNote.text, '');
+  assert.equal(clearedNote.revision, 2);
+  assert.deepEqual((await review({ kind: 'corrected' })).questions, []);
+  assert.equal((await learner.raw(facts + '/' + wrong.nodeId, 'PUT', { ...note, text: 'stale change', expectedRevision: 1 })).status, 409);
 });

@@ -174,6 +174,7 @@ export function PracticeFeedbackSection({
               onClick={() =>
                 saveMutation.mutate(
                   {
+                    ...(settingsQuery.data?.updatedAt && { baseUpdatedAt: settingsQuery.data.updatedAt }),
                     ...(dirty && { practiceFeedbackPolicy: checked }),
                     ...(selfReview.dirty && {
                       studentSelfReviewEnabled: selfReview.checked,

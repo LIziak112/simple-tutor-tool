@@ -116,7 +116,12 @@ def check_combined_run(browser, case):
     expect(paper).to_have_attribute("data-stroke-count", "1")
     expect(q.get_by_text("本机已存 · 云端已确认 v1", exact=True)).to_be_visible()
     expect(radio).not_to_be_checked()
-    a.click()
+    with page.expect_response(
+        lambda response: "/answer-drafts/" in response.url and response.request.method == "PUT"
+    ) as saved:
+        a.click()
+        radio.blur()
+    assert saved.value.ok, (saved.value.status, saved.value.text())
     expect(radio).to_be_checked()
     expect(page.get_by_text("草稿已存到本机", exact=True)).to_be_visible()
     assert not commands, commands

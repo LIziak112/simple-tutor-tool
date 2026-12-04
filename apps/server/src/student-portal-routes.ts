@@ -1,3 +1,8 @@
+import { mountStudentAiTaskRoutes } from './student-ai-task-routes.js';
+export { paginateStudentAiTasks } from './student-ai-task-reads.js';
+import { mountStudentMemoRoutes } from './student-memo-routes.js';
+import { findOwnedMemo, readOwnedMemos } from './student-memo-reads.js';
+import { mountStudentMemoShareRoutes } from './student-memo-share-routes.js';
 import { mountLectureEventRoutes } from './lecture-event-routes.js';
 import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
 import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
@@ -14,21 +19,12 @@ import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
  */
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import type { ActorContext, Clock, NamespaceId, OperationId, PrincipalId, SpecId, SpecVersion } from '@learning-kernel/core';
 import { STUDENT_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import { ensureStageCSchema, getKvPref, setKvPref } from './teacher-portal-routes.js';
 import {
-  AI_TASK_QUEUE_BUCKETS,
-  aiQueueSummaryDataSchema,
-  aiStatusQuerySchema,
-  aiTaskCreateRequestSchema,
-  aiTaskFollowupRequestSchema,
-  aiTaskListDataSchema,
-  aiTaskListQuerySchema,
-  aiTaskPublicSchema,
-  aiTaskUpdatePendingRequestSchema,
   inkProfileUpdateSchema,
   learningContextRequestSchema,
   learningContextSchema,
@@ -36,9 +32,6 @@ import {
   studentAssignmentListDataSchema,
   studentAttemptContextSchema,
   studentLectureDetailQuerySchema,
-  type AiTaskListData,
-  type AiTaskListQuery,
-  type AiTaskPublic,
   type AssignmentStatus,
 } from '@tutor/contract';
 import {
@@ -56,43 +49,20 @@ import {
   updateInkProfile,
   writeInkProfileSnapshot,
 } from './host-account-preferences.js';
-import { ensureAdvancedSchema, listDecryptedStudentAiConnections } from './advanced-portal-routes.js';
+import { listDecryptedStudentAiConnections } from './advanced-portal-routes.js';
 import { readStudentLearning, selectLearningQuestion, studentRecordRows, studentWrongQuestions, studentNotebookQuestion, studentQuestionReviewFacts, type AuthorizeLearningRead } from './student-learning-reads.js';
 import {
-  MEMO_OUTBOX_ACCOUNT_CHANGED,
-  MEMO_OUTBOX_ACCOUNT_HEADER,
-  memoCreateTextSchema,
-  memoListDataSchema,
-  memoListQuerySchema,
-  memoSchema,
-  memoShareInputSchema,
-  memoShareStateSchema,
-  memoTagsSchema,
   studentRecordsQuerySchema,
   lessonRestartRequestSchema,
   studentQuestionReviewFactsSchema,
   studentQuestionReviewFactWriteSchema,
   wrongQuestionsQuerySchema,
-  type Memo,
-  type MemoCreateText,
-  type MemoListData,
-  type MemoListQuery,
 } from '@tutor/contract';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 import { CourseLearningError, CourseLearningService } from './course-learning-service.js';
-import {
-  FormalAiTaskError,
-  FormalAiTaskService,
-  type FormalAiQueueAction,
-} from './formal-ai-task-service.js';
-import {
-  readHostMemoMetadata,
-  tombstoneDeletedHostMemo,
-  type HostMemoDurabilityStore,
-  type HostMemoMetadata,
-} from './host-memo-store.js';
-import { readHostMemoPresentation } from './memo-media-service.js';
-import { HostMemoError, type HostMemoService } from './host-memo-service.js';
+import type { FormalAiTaskService } from './formal-ai-task-service.js';
+import type { HostMemoDurabilityStore } from './host-memo-store.js';
+import type { HostMemoService } from './host-memo-service.js';
 
 function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
   if (!cookieHeader) return null;
@@ -110,338 +80,10 @@ function readCookieValue(cookieHeader: string | undefined, name: string): string
   return null;
 }
 
-function sha256Hex(raw: string): string {
-  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
-}
-
-function toUuidLike(id: string): string {
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return id;
-  const h = sha256Hex(id);
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
-}
-
-const hostMemoRowSchema = z
-  .object({
-    memo_id: z.string().min(1),
-    content: z.string(),
-    tags_json: z.string(),
-    created_at: z.string().min(1),
-    memo_seq: z.number().int().positive(),
-    origin_erasure_seq: z.number().int().nonnegative(),
-    recorded_at_utc: z.string().min(1),
-  })
-  .strict();
-type HostMemoRow = z.infer<typeof hostMemoRowSchema>;
-
-const memoListCursorSchema = z
-  .object({
-    recordedAt: z.string().min(1),
-    seq: z.number().int().positive(),
-    id: z.uuid(),
-  })
-  .strict();
-type MemoListCursor = z.infer<typeof memoListCursorSchema>;
-const memoTextPatchSchema = z.object({ text: z.string().trim().min(1).max(5000) }).strict();
-const legacyMemoCreateTextSchema = z
-  .object({
-    content: z.string().trim().min(1).max(5000),
-    tags: memoTagsSchema.optional(),
-  })
-  .strict();
-const memoTeacherRowSchema = z.object({ account_id: z.string().min(1) }).strict();
-const memoShareRowSchema = z.object({ teacher_id: z.string().min(1) }).strict();
-
-function formatMemoRow(row: HostMemoRow, metadata: HostMemoMetadata): Memo {
-  return memoSchema.parse({
-    id: toUuidLike(row.memo_id),
-    seq: row.memo_seq,
-    parentMemoSeq: metadata.parentMemoSeq,
-    context: metadata.context,
-    deviceId: metadata.deviceId,
-    ...readHostMemoPresentation(row.tags_json, row.content),
-    anchor: metadata.anchor,
-    sourceUnavailable: metadata.sourceUnavailable,
-    tags: metadata.tags,
-    source: metadata.source,
-    device: metadata.device,
-    createdAt: row.created_at,
-    recordedAt: row.recorded_at_utc,
-  });
-}
-
-interface OwnedTextMemo {
-  readonly row: HostMemoRow;
-  readonly metadata: HostMemoMetadata;
-  readonly memo: Memo;
-}
-
-function readOwnedTextMemos(
-  db: Database.Database,
-  namespaceId: string,
-  principalId: string,
-): readonly OwnedTextMemo[] {
-  const rows = z.array(hostMemoRowSchema).parse(
-    db
-      .prepare(
-        `SELECT memo_id, content, tags_json, created_at, memo_seq,
-                origin_erasure_seq, recorded_at_utc
-         FROM host_memos
-         WHERE namespace_id = ? AND owner_principal_id = ?
-         ORDER BY created_at ASC, memo_id ASC`,
-      )
-      .all(namespaceId, principalId),
-  );
-  return rows.map((row) => {
-    const metadata = readHostMemoMetadata(row.tags_json, row.created_at);
-    return { row, metadata, memo: formatMemoRow(row, metadata) };
-  });
-}
-
-function findOwnedTextMemo(
-  db: Database.Database,
-  namespaceId: string,
-  principalId: string,
-  publicId: string,
-): OwnedTextMemo | null {
-  return (
-    readOwnedTextMemos(db, namespaceId, principalId).find(
-      (entry) => entry.memo.id === publicId,
-    ) ?? null
-  );
-}
-
-function compareMemoOrder(
-  left: Pick<Memo, 'recordedAt' | 'seq' | 'id'>,
-  right: MemoListCursor,
-): number {
-  return (
-    Date.parse(right.recordedAt) - Date.parse(left.recordedAt) ||
-    (right.seq ?? 0) - (left.seq ?? 0) ||
-    right.id.localeCompare(left.id)
-  );
-}
-
-function encodeMemoListCursor(memo: Memo): string {
-  return Buffer.from(
-    JSON.stringify({ recordedAt: memo.recordedAt, seq: memo.seq, id: memo.id }),
-    'utf8',
-  ).toString('base64url');
-}
-
-function decodeMemoListCursor(cursor: string): MemoListCursor {
-  let decoded: unknown;
-  try {
-    decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
-  } catch {
-    throw new Error('随笔分页游标无效。');
-  }
-  const parsed = memoListCursorSchema.safeParse(decoded);
-  if (!parsed.success) throw new Error('随笔分页游标无效。');
-  return parsed.data;
-}
-
-function memoMatchesListQuery(memo: Memo, query: MemoListQuery): boolean {
-  const content = memo.context?.content;
-  const session = memo.context?.session;
-  return (
-    (query.seq === undefined || memo.seq === query.seq) &&
-    (query.seqFrom === undefined || (memo.seq ?? 0) >= query.seqFrom) &&
-    (query.seqTo === undefined || (memo.seq ?? 0) <= query.seqTo) &&
-    (query.kind === undefined || memo.kind === query.kind) &&
-    (query.tag === undefined || memo.tags.includes(query.tag)) &&
-    (query.parentMemoSeq === undefined || memo.parentMemoSeq === query.parentMemoSeq) &&
-    (query.courseId === undefined || content?.courseId === query.courseId) &&
-    (query.unitId === undefined || content?.unitId === query.unitId) &&
-    (query.questionId === undefined ||
-      (memo.anchor.kind === 'question'
-        ? memo.anchor.questionId === query.questionId
-        : content?.questionId === query.questionId)) &&
-    (query.attemptId === undefined ||
-      (memo.anchor.kind === 'question'
-        ? memo.anchor.attemptId === query.attemptId
-        : session?.attemptId === query.attemptId)) &&
-    (query.lectureId === undefined ||
-      (memo.anchor.kind === 'lecture'
-        ? memo.anchor.lectureId === query.lectureId
-        : content?.lectureId === query.lectureId)) &&
-    (query.since === undefined ||
-      Date.parse(memo.recordedAt) >= Date.parse(query.since))
-  );
-}
-
-function paginateOwnedMemos(memos: readonly Memo[], query: MemoListQuery): MemoListData {
-  const ordered = memos.filter((memo) => memoMatchesListQuery(memo, query))
-    .sort((left, right) =>
-      compareMemoOrder(left, {
-        recordedAt: right.recordedAt,
-        seq: right.seq ?? 1,
-        id: right.id,
-      }),
-    );
-  const cursor = query.cursor === undefined ? null : decodeMemoListCursor(query.cursor);
-  const remaining =
-    cursor === null
-      ? ordered
-      : ordered.filter((memo) => compareMemoOrder(memo, cursor) > 0);
-  const limit = query.limit ?? 30;
-  const page = remaining.slice(0, limit);
-  const lastMemo = page[page.length - 1];
-  return memoListDataSchema.parse({
-    memos: page,
-    nextCursor:
-      remaining.length > limit && lastMemo !== undefined
-        ? encodeMemoListCursor(lastMemo)
-        : null,
-  });
-}
-
-function availableMemoTeacherId(
-  db: Database.Database,
-  namespaceId: string,
-): string | null {
-  const teachers = z.array(memoTeacherRowSchema).parse(
-    db
-      .prepare(
-        `SELECT account_id
-         FROM host_accounts
-         WHERE namespace_id = ? AND role = 'teacher'
-         ORDER BY created_at ASC, account_id ASC`,
-      )
-      .all(namespaceId),
-  );
-  return (
-    teachers.find(
-      (teacher) =>
-        getKvPref<string>(
-          db,
-          namespaceId,
-          teacher.account_id,
-          'account_kind',
-          'class',
-        ) !== 'personal',
-    )?.account_id ?? null
-  );
-}
-
-function memoShareState(
-  db: Database.Database,
-  namespaceId: string,
-  principalId: string,
-  memo: OwnedTextMemo,
-) {
-  const availableTeacherId = availableMemoTeacherId(db, namespaceId);
-  const row = memoShareRowSchema.optional().parse(
-    db
-      .prepare(
-        `SELECT teacher_id
-         FROM host_memo_shares
-         WHERE namespace_id = ? AND owner_principal_id = ? AND memo_id = ?`,
-      )
-      .get(namespaceId, principalId, memo.row.memo_id),
-  );
-  return memoShareStateSchema.parse({
-    teacherId:
-      row !== undefined && row.teacher_id === availableTeacherId
-        ? row.teacher_id
-        : null,
-    availableTeacherId,
-  });
-}
-
-
 const courseAttemptRequestSchema = z.object({}).strict();
-const formalAiQueueActionSchema = z.enum([
-  'cancel',
-  'resume',
-  'retry',
-  'archive',
-]);
 const courseAttemptRunRequestSchema = z.object({
   runId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/),
 }).strict();
-
-const companionAiTaskRecordSchema = z.object({
-  kind: z.literal('student_ai_task'),
-  id: z.string().min(1).optional(),
-  prompt: z.string().optional(),
-  status: z.enum(['queued', 'running', 'completed', 'failed']).optional(),
-  resultText: z.string().optional(),
-  openedAt: z.string().nullable().optional(),
-  createdAt: z.string().optional(),
-});
-
-const companionAiTaskSummaryRecordSchema = z.object({
-  status: z.enum(['queued', 'running', 'completed', 'failed']),
-  openedAt: z.string().nullable().optional(),
-});
-
-const companionAiTaskSqlRowSchema = z.object({
-  id: z.string().min(1),
-  prompt: z.string(),
-  status: z.enum(['queued', 'running', 'completed', 'failed']),
-  resultText: z.string(),
-  openedAt: z.string().nullable(),
-  createdAt: z.string().min(1),
-}).strict();
-
-const aiTaskListCursorPayloadSchema = z
-  .object({
-    createdAt: z.string().min(1),
-    id: z.uuid(),
-  })
-  .strict();
-type AiTaskListCursorPayload = z.infer<typeof aiTaskListCursorPayloadSchema>;
-
-function compareAiTaskOrder(
-  left: Pick<AiTaskPublic, 'createdAt' | 'id'>,
-  right: Pick<AiTaskPublic, 'createdAt' | 'id'>
-): number {
-  return right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id);
-}
-
-function encodeAiTaskListCursor(task: Pick<AiTaskPublic, 'createdAt' | 'id'>): string {
-  return Buffer.from(
-    JSON.stringify({ createdAt: task.createdAt, id: task.id }),
-    'utf8'
-  ).toString('base64url');
-}
-
-function decodeAiTaskListCursor(cursor: string): AiTaskListCursorPayload {
-  let decoded: unknown;
-  try {
-    decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
-  } catch {
-    throw new Error('分页游标无效。');
-  }
-  const parsed = aiTaskListCursorPayloadSchema.safeParse(decoded);
-  if (!parsed.success) throw new Error('分页游标无效。');
-  return parsed.data;
-}
-
-export function paginateStudentAiTasks(
-  tasks: readonly AiTaskPublic[],
-  query: AiTaskListQuery
-): AiTaskListData {
-  const filtered = tasks
-    .filter((task) => query.attemptId === undefined || task.attemptId === query.attemptId)
-    .filter((task) => query.questionId === undefined || task.questionId === query.questionId)
-    .filter((task) => query.status === undefined || task.status === query.status)
-    .filter((task) => {
-      if (query.archived === 'exclude') return task.archivedAt === null;
-      if (query.archived === 'only') return task.archivedAt !== null;
-      return true;
-    })
-    .sort(compareAiTaskOrder);
-  const cursor = query.cursor === undefined ? null : decodeAiTaskListCursor(query.cursor);
-  const remaining = cursor === null
-    ? filtered
-    : filtered.filter((task) => compareAiTaskOrder(task, cursor) > 0);
-  const page = remaining.slice(0, query.limit);
-  const nextCursor = remaining.length > query.limit && page.length > 0
-    ? encodeAiTaskListCursor(page[page.length - 1]!)
-    : null;
-  return aiTaskListDataSchema.parse({ tasks: page, nextCursor });
-}
 
 export interface MountStudentPortalDeps {
   readonly authorizeLearningRead: AuthorizeLearningRead;
@@ -459,6 +101,7 @@ export interface MountStudentPortalDeps {
   readonly memos: HostMemoService;
   readonly pruneMemoMedia: () => void;
   readonly resolveActorOpaqueId?: (actor: ActorContext) => ActorOpaqueId;
+  readonly formalAiTasks: FormalAiTaskService;
 }
 
 export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLearningService {
@@ -469,10 +112,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     sessionStore,
     clock,
     readJsonBounded,
-    cognitiveStore,
     authorityStore,
-    memoDurability,
-    resolveActorOpaqueId,
     authorizeLearningRead,
   } = deps;
   const courseLearning = new CourseLearningService(
@@ -486,107 +126,12 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       })
       : undefined,
   );
-  const formalAiTasks =
-    cognitiveStore && authorityStore && resolveActorOpaqueId
-      ? new FormalAiTaskService({
-        getDb,
-        handle,
-        clock,
-        cognitiveStore,
-        authorityStore,
-        resolveActorOpaqueId,
-        authorizeLearningRead,
-      })
-      : null;
-  const listCognitiveAiTasks = (actor: ActorContext, limit?: number) => {
-    if (!cognitiveStore) return null;
-    const opq = resolveActorOpaqueId ? resolveActorOpaqueId(actor) : (actor.principalId as unknown as ActorOpaqueId);
-    const recs = cognitiveStore.listChatTranscriptRecords(actor.namespaceId, opq, 'ai_task_');
-    const out = recs.flatMap((rec) => {
-      const parsed = companionAiTaskRecordSchema.safeParse(rec.content);
-      if (!parsed.success) return [];
-      const task = parsed.data;
-      return [{
-        id: task.id ?? rec.transcriptId.slice('ai_task_'.length),
-        prompt: task.prompt ?? '',
-        status: task.status ?? 'queued',
-        resultText: task.resultText ?? '',
-        openedAt: task.openedAt ?? null,
-        createdAt: task.createdAt ?? rec.createdAt,
-      }];
-    });
-    out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return limit !== undefined ? out.slice(0, limit) : out;
-  };
-  const listCognitiveAiTaskPublic = (actor: ActorContext): AiTaskPublic[] | null => {
-    if (!cognitiveStore) return null;
-    const opq = resolveActorOpaqueId
-      ? resolveActorOpaqueId(actor)
-      : (actor.principalId as unknown as ActorOpaqueId);
-    const records = cognitiveStore.listChatTranscriptRecords(
-      actor.namespaceId,
-      opq,
-      'ai_task_'
-    );
-    const tasks: AiTaskPublic[] = [];
-    for (const record of records) {
-      const direct = aiTaskPublicSchema.safeParse(record.content);
-      if (direct.success) {
-        tasks.push(direct.data);
-        continue;
-      }
-      const envelope = z.object({ task: aiTaskPublicSchema }).safeParse(record.content);
-      if (envelope.success) tasks.push(envelope.data.task);
-    }
-    return tasks;
-  };
-  const summarizeCognitiveAiTasks = (actor: ActorContext) => {
-    if (!cognitiveStore) return null;
-    const opq = resolveActorOpaqueId
-      ? resolveActorOpaqueId(actor)
-      : (actor.principalId as unknown as ActorOpaqueId);
-    const records = cognitiveStore.listChatTranscriptRecords(
-      actor.namespaceId,
-      opq,
-      'ai_task_'
-    );
-    let pendingCount = 0;
-    let processingCount = 0;
-    let unreadReplyCount = 0;
-    for (const record of records) {
-      const direct = aiTaskPublicSchema.safeParse(record.content);
-      const envelope = direct.success
-        ? null
-        : z.object({ task: aiTaskPublicSchema }).safeParse(record.content);
-      const formal = direct.success
-        ? direct.data
-        : envelope?.success === true
-          ? envelope.data.task
-          : null;
-      if (formal !== null) {
-        if (AI_TASK_QUEUE_BUCKETS.pending.includes(formal.status)) pendingCount += 1;
-        if (AI_TASK_QUEUE_BUCKETS.processing.includes(formal.status)) processingCount += 1;
-        if (formal.status === 'replied' && formal.replyDeliveredAt === null) {
-          unreadReplyCount += 1;
-        }
-        continue;
-      }
-      const companion = companionAiTaskSummaryRecordSchema.safeParse(record.content);
-      if (!companion.success) continue;
-      if (companion.data.status === 'queued') pendingCount += 1;
-      if (companion.data.status === 'running') processingCount += 1;
-      if (companion.data.status === 'completed' && companion.data.openedAt == null) {
-        unreadReplyCount += 1;
-      }
-    }
-    return { pendingCount, processingCount, unreadReplyCount };
-  };
-
   const requireStudent = (c: { req: { header: (name: string) => string | undefined } }): {
     readonly ok: true;
     readonly actor: ActorContext;
     readonly namespaceId: NamespaceId;
     readonly principalId: PrincipalId;
+    readonly token: string;
   } | { readonly ok: false } => {
     const token = readCookieValue(c.req.header('cookie'), STUDENT_SESSION_COOKIE);
     if (!token) return { ok: false };
@@ -598,6 +143,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       ok: true,
       namespaceId,
       principalId,
+      token,
       actor: {
         namespaceId,
         principalId,
@@ -607,6 +153,11 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
         hostMeta: { role: 'student' },
       },
     };
+  };
+
+  const studentActor = (c: Context) => {
+    const auth = requireStudent(c);
+    return auth.ok ? auth.actor : null;
   };
 
   // ---- Courses & Lectures ----
@@ -946,202 +497,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     return c.json({ ok: true, data: studentNotebookQuestion(runs, c.req.param('questionId')) });
   });
 
-  // ---- Text memos (formal @tutor/contract DTOs; owner-isolated) ----
-  app.get('/api/student/memos', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const query = memoListQuerySchema.safeParse(c.req.query());
-    if (!query.success) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: query.error.message },
-        400,
-      );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    const owned = readOwnedTextMemos(db, auth.namespaceId, auth.principalId).map(entry => entry.memo);
-    const visible = await deps.memos.projectOwnedMemos(auth.actor, owned);
-    c.header('Cache-Control', 'private, no-store');
-    try {
-      return c.json({ ok: true, data: paginateOwnedMemos(visible, query.data) });
-    } catch (error) {
-      return c.json(
-        {
-          ok: false,
-          error: 'VALIDATION_ERROR',
-          message:
-            error instanceof Error ? error.message : '随笔分页参数无效。',
-        },
-        400,
-      );
-    }
-  });
-
-  app.post('/api/student/memos', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const declaredAccount = c.req.header(MEMO_OUTBOX_ACCOUNT_HEADER);
-    if (
-      declaredAccount !== undefined &&
-      declaredAccount !== auth.principalId &&
-      declaredAccount !== toUuidLike(auth.principalId)
-    ) {
-      return c.json(
-        {
-          ok: false,
-          error: MEMO_OUTBOX_ACCOUNT_CHANGED,
-          message: '随笔补传账号与当前登录账号不一致。',
-        },
-        409,
-      );
-    }
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: body.message },
-        body.status,
-      );
-    }
-    const formal = memoCreateTextSchema.safeParse(body.data);
-    let input: MemoCreateText;
-    if (formal.success) {
-      input = formal.data;
-    } else {
-      const legacy = legacyMemoCreateTextSchema.safeParse(body.data);
-      if (!legacy.success) {
-        return c.json(
-          {
-            ok: false,
-            error: 'VALIDATION_ERROR',
-            message: formal.error.issues[0]?.message ?? '随笔参数无效。',
-          },
-          400,
-        );
-      }
-      input = memoCreateTextSchema.parse({
-        clientId: crypto.randomUUID(),
-        text: legacy.data.content,
-        tags: legacy.data.tags,
-      });
-    }
-    try {
-      const outcome = deps.memos.createText(auth.actor, input);
-      const memo = await deps.memos.projectOwnedMemo(auth.actor, outcome.memo);
-      return c.json({ ok: true, data: memo }, outcome.created ? 201 : 200);
-    } catch (error) {
-      if (error instanceof HostMemoError) {
-        return c.json({ ok: false, error: error.code, message: error.message }, error.status);
-      }
-      throw error;
-    }
-  });
-
-  // Legacy route kept bounded for older clients; the current UI only creates and deletes originals.
-  app.patch('/api/student/memos/:id', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: body.message },
-        body.status,
-      );
-    }
-    const parsed = memoTextPatchSchema.safeParse(body.data);
-    if (!parsed.success) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: parsed.error.message },
-        400,
-      );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    const existing = findOwnedTextMemo(
-      db,
-      auth.namespaceId,
-      auth.principalId,
-      c.req.param('id'),
-    );
-    if (existing === null) {
-      return c.json(
-        { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
-        404,
-      );
-    }
-    if (existing.memo.kind !== 'text') {
-      return c.json({ ok: false, error: 'MEMO_IMMUTABLE', message: '媒体随笔原件不可通过文本编辑修改。' }, 409);
-    }
-    db.prepare(
-      `UPDATE host_memos
-       SET content = ?
-       WHERE memo_id = ? AND namespace_id = ? AND owner_principal_id = ?`,
-    ).run(
-      parsed.data.text,
-      existing.row.memo_id,
-      auth.namespaceId,
-      auth.principalId,
-    );
-    const updated = formatMemoRow({ ...existing.row, content: parsed.data.text }, existing.metadata);
-    return c.json({ ok: true, data: await deps.memos.projectOwnedMemo(auth.actor, updated) });
-  });
-
-  app.delete('/api/student/memos/:id', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    memoDurability.reconcileBusinessDb(db, true);
-    const existing = findOwnedTextMemo(
-      db,
-      auth.namespaceId,
-      auth.principalId,
-      c.req.param('id'),
-    );
-    if (existing === null) {
-      return c.json(
-        { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
-        404,
-      );
-    }
-    memoDurability.tombstoneDeletedMemo(existing.row.memo_id);
-    db.transaction(() => {
-      tombstoneDeletedHostMemo(db, existing.row.memo_id);
-      db.prepare(
-        `DELETE FROM host_memo_shares
-         WHERE namespace_id = ? AND owner_principal_id = ? AND memo_id = ?`,
-      ).run(auth.namespaceId, auth.principalId, existing.row.memo_id);
-      db.prepare(
-        `DELETE FROM host_memos
-         WHERE memo_id = ? AND namespace_id = ? AND owner_principal_id = ?`,
-      ).run(
-        existing.row.memo_id,
-        auth.namespaceId,
-        auth.principalId,
-      );
-    })();
-    deps.pruneMemoMedia();
-    return c.json({ ok: true, data: { id: existing.memo.id } });
-  });
+  mountStudentMemoRoutes(deps, studentActor);
 
   app.get('/api/student/memos/tags', (c) => {
     const auth = requireStudent(c);
@@ -1155,7 +511,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     ensureStageCSchema(db);
     const seen = new Set<string>();
     const tags: string[] = [];
-    const memos = readOwnedTextMemos(
+    const memos = readOwnedMemos(
       db,
       auth.namespaceId,
       auth.principalId,
@@ -1183,7 +539,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       }
       const db = getDb();
       ensureStageCSchema(db);
-      const existing = findOwnedTextMemo(
+      const existing = findOwnedMemo(
         db,
         auth.namespaceId,
         auth.principalId,
@@ -1203,148 +559,23 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     });
   }
 
-  app.get('/api/student/memos/:id/share', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    const existing = findOwnedTextMemo(
-      db,
-      auth.namespaceId,
-      auth.principalId,
-      c.req.param('id'),
-    );
-    if (existing === null) {
-      return c.json(
-        { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
-        404,
-      );
-    }
-    return c.json({
-      ok: true,
-      data: memoShareState(
-        db,
-        auth.namespaceId,
-        auth.principalId,
-        existing,
-      ),
-    });
-  });
-
-  app.put('/api/student/memos/:id/share', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: body.message },
-        body.status,
-      );
-    }
-    const parsed = memoShareInputSchema.strict().safeParse(body.data);
-    if (!parsed.success) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: parsed.error.message },
-        400,
-      );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    const existing = findOwnedTextMemo(
-      db,
-      auth.namespaceId,
-      auth.principalId,
-      c.req.param('id'),
-    );
-    const availableTeacherId = availableMemoTeacherId(db, auth.namespaceId);
-    if (
-      existing === null ||
-      availableTeacherId === null ||
-      parsed.data.teacherId !== availableTeacherId
-    ) {
-      return c.json(
-        {
-          ok: false,
-          error: 'MEMO_NOT_FOUND',
-          message: '随笔或归属教师不存在。',
-        },
-        404,
-      );
-    }
-    db.prepare(
-      `INSERT INTO host_memo_shares
-       (namespace_id, owner_principal_id, memo_id, teacher_id, shared_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(namespace_id, owner_principal_id, memo_id)
-       DO NOTHING`,
-    ).run(
-      auth.namespaceId,
-      auth.principalId,
-      existing.row.memo_id,
-      availableTeacherId,
-      clock.nowIso(),
-    );
-    return c.json({
-      ok: true,
-      data: memoShareState(
-        db,
-        auth.namespaceId,
-        auth.principalId,
-        existing,
-      ),
-    });
-  });
-
-  app.delete('/api/student/memos/:id/share', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    const db = getDb();
-    ensureStageCSchema(db);
-    const existing = findOwnedTextMemo(
-      db,
-      auth.namespaceId,
-      auth.principalId,
-      c.req.param('id'),
-    );
-    if (existing === null) {
-      return c.json(
-        { ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' },
-        404,
-      );
-    }
-    db.prepare(
-      `DELETE FROM host_memo_shares
-       WHERE namespace_id = ? AND owner_principal_id = ? AND memo_id = ?`,
-    ).run(auth.namespaceId, auth.principalId, existing.row.memo_id);
-    return c.json({ ok: true, data: { id: existing.memo.id } });
+  mountStudentMemoShareRoutes({
+    app, getDb, clock, readJsonBounded, studentActor,
+    findOwnedMemoId: (db, actor, publicId) =>
+      findOwnedMemo(db, actor.namespaceId, actor.principalId, publicId)?.row.memo_id,
   });
 
   // ---- Devices & Ink Profiles CRUD ----
   app.get('/api/student/devices', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h)) });
+    return c.json({ ok: true, data: buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h), 'student', id => sessionStore.bindDevice(auth.token, id)) });
   });
 
   app.post('/api/student/devices/register', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h));
+    buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h), 'student', id => sessionStore.bindDevice(auth.token, id));
     return c.json({ ok: true, data: null });
   });
 
@@ -1363,7 +594,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const res = mergeStoredDevices(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), body.data, clock.nowIso());
+    const res = mergeStoredDevices(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), body.data, clock.nowIso(), 'student');
     if (!res.ok) return c.json({ ok: false, error: res.error, message: res.message }, res.status);
     return c.json({ ok: true, data: res.data });
   });
@@ -1371,7 +602,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.post('/api/student/devices/:id/revoke-sessions', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    const res = revokeStoredDeviceSessions(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), clock.nowIso());
+    const res = revokeStoredDeviceSessions(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), clock.nowIso(), 'student');
     if (!res.ok) return c.json({ ok: false, error: res.error, message: res.message }, res.status);
     return c.json({ ok: true, data: res.data });
   });
@@ -1379,7 +610,9 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.post('/api/student/devices/unassigned-sessions/revoke', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: { revoked: 0 } });
+    const res = revokeStoredDeviceSessions(getDb(), auth.namespaceId, auth.principalId, null, clock.nowIso(), 'student');
+    if (!res.ok) return c.json({ ok: false, error: res.error, message: res.message }, res.status);
+    return c.json({ ok: true, data: res.data });
   });
 
   app.get('/api/student/ink-profiles', (c) => {
@@ -1444,430 +677,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     return c.json({ ok: true, data: { profiles } });
   });
 
-  // ---- Student AI Status, Queue, Prompts & Quick Buttons ----
-  app.get('/api/student/ai/status', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    if (!formalAiTasks) {
-      return c.json(
-        {
-          ok: false,
-          error: 'CAPABILITY_UNAVAILABLE',
-          message: '正式 AI 任务存储不可用。',
-        },
-        503,
-      );
-    }
-    const parsed = aiStatusQuerySchema.safeParse(c.req.query());
-    if (!parsed.success) {
-      return c.json(
-        {
-          ok: false,
-          error: 'VALIDATION_ERROR',
-          message: parsed.error.issues[0]?.message ?? 'AI 状态查询参数无效。',
-        },
-        400,
-      );
-    }
-    const connections = listDecryptedStudentAiConnections(
-      getDb(),
-      auth.namespaceId,
-      auth.principalId,
-    );
-    try {
-      return c.json({
-        ok: true,
-        data: await formalAiTasks.getStatus(
-          auth.actor,
-          parsed.data.attemptId,
-          parsed.data.questionId,
-          connections,
-        ),
-      });
-    } catch (error) {
-      if (error instanceof FormalAiTaskError) {
-        return c.json(
-          { ok: false, error: error.code, message: error.message },
-          error.status,
-        );
-      }
-      throw error;
-    }
-  });
-
-  app.get('/api/student/ai/queue-summary', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    const cognitiveSummary = summarizeCognitiveAiTasks(auth.actor);
-    if (cognitiveSummary !== null) {
-      return c.json({
-        ok: true,
-        data: aiQueueSummaryDataSchema.parse(cognitiveSummary),
-      });
-    }
-    const db = getDb();
-    ensureAdvancedSchema(db);
-    const counts = db.prepare(`SELECT
-      COUNT(*) FILTER (WHERE status = 'queued') AS pendingCount,
-      COUNT(*) FILTER (WHERE status = 'running') AS processingCount,
-      COUNT(*) FILTER (WHERE status = 'completed' AND opened_at IS NULL) AS unreadReplyCount
-      FROM host_student_ai_tasks WHERE namespace_id = ? AND student_id = ?`)
-      .get(auth.namespaceId, auth.principalId);
-    return c.json({ ok: true, data: aiQueueSummaryDataSchema.parse(counts) });
-  });
-
-  app.get('/api/student/ai/companion-tasks', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    const cognitiveTasks = listCognitiveAiTasks(auth.actor, 50);
-    if (cognitiveTasks !== null) {
-      return c.json({ ok: true, data: { tasks: cognitiveTasks } });
-    }
-    const db = getDb();
-    ensureAdvancedSchema(db);
-    const tasks = companionAiTaskSqlRowSchema.array().parse(
-      db.prepare(
-        `SELECT id, prompt, status, result_text AS resultText,
-                opened_at AS openedAt, created_at AS createdAt
-         FROM host_student_ai_tasks
-         WHERE namespace_id = ? AND student_id = ?
-         ORDER BY created_at DESC
-         LIMIT 50`
-      ).all(auth.namespaceId, auth.principalId)
-    );
-    return c.json({ ok: true, data: { tasks } });
-  });
-
-  app.post('/api/student/ai/tasks', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    if (!formalAiTasks) {
-      return c.json(
-        {
-          ok: false,
-          error: 'CAPABILITY_UNAVAILABLE',
-          message: '正式 AI 任务存储不可用。',
-        },
-        503,
-      );
-    }
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: body.message },
-        body.status,
-      );
-    }
-    const parsed = aiTaskCreateRequestSchema.safeParse(body.data);
-    if (!parsed.success) {
-      return c.json(
-        {
-          ok: false,
-          error: 'VALIDATION_ERROR',
-          message: parsed.error.issues[0]?.message ?? '任务参数无效。',
-        },
-        400,
-      );
-    }
-    try {
-      return c.json(
-        { ok: true, data: await formalAiTasks.createTask(auth.actor, parsed.data) },
-        201,
-      );
-    } catch (error) {
-      if (error instanceof FormalAiTaskError) {
-        return c.json(
-          { ok: false, error: error.code, message: error.message },
-          error.status,
-        );
-      }
-      throw error;
-    }
-  });
-
-  app.get('/api/student/ai/tasks', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    const rawLimit = c.req.query('limit');
-    const query = aiTaskListQuerySchema.safeParse({
-      attemptId: c.req.query('attemptId'),
-      questionId: c.req.query('questionId'),
-      status: c.req.query('status'),
-      archived: c.req.query('archived'),
-      limit: rawLimit === undefined ? undefined : Number(rawLimit),
-      cursor: c.req.query('cursor'),
-    });
-    if (!query.success) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message ?? '任务查询参数无效。' },
-        400
-      );
-    }
-    try {
-      const cognitiveTasks = listCognitiveAiTaskPublic(auth.actor);
-      if (cognitiveTasks !== null) {
-        return c.json({ ok: true, data: paginateStudentAiTasks(cognitiveTasks, query.data) });
-      }
-      // The SQLite compatibility table contains companion prompts, not formal
-      // attempt/question tasks. Never fabricate authority or snapshot fields.
-      ensureAdvancedSchema(getDb());
-      return c.json({ ok: true, data: paginateStudentAiTasks([], query.data) });
-    } catch (error) {
-      if (error instanceof Error && error.message === '分页游标无效。') {
-        return c.json({ ok: false, error: 'VALIDATION_ERROR', message: error.message }, 400);
-      }
-      throw error;
-    }
-  });
-
-  app.get('/api/student/ai/tasks/:id', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    if (!formalAiTasks) {
-      return c.json(
-        {
-          ok: false,
-          error: 'CAPABILITY_UNAVAILABLE',
-          message: '正式 AI 任务存储不可用。',
-        },
-        503,
-      );
-    }
-    const taskId = z.uuid().safeParse(c.req.param('id'));
-    if (!taskId.success) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: '任务 ID 无效。' },
-        400,
-      );
-    }
-    try {
-      return c.json({
-        ok: true,
-        data: await formalAiTasks.getTaskDetail(auth.actor, taskId.data),
-      });
-    } catch (error) {
-      if (error instanceof FormalAiTaskError) {
-        return c.json(
-          { ok: false, error: error.code, message: error.message },
-          error.status,
-        );
-      }
-      throw error;
-    }
-  });
-
-  app.post('/api/student/ai/tasks/:id/update-pending', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    if (!formalAiTasks) {
-      return c.json(
-        {
-          ok: false,
-          error: 'CAPABILITY_UNAVAILABLE',
-          message: '正式 AI 任务存储不可用。',
-        },
-        503,
-      );
-    }
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: body.message },
-        body.status,
-      );
-    }
-    const parsed = aiTaskUpdatePendingRequestSchema.safeParse(body.data);
-    if (!parsed.success) {
-      return c.json(
-        {
-          ok: false,
-          error: 'VALIDATION_ERROR',
-          message:
-            parsed.error.issues[0]?.message ?? '待处理任务参数无效。',
-        },
-        400,
-      );
-    }
-    try {
-      return c.json({
-        ok: true,
-        data: await formalAiTasks.updatePendingTask(
-          auth.actor,
-          c.req.param('id'),
-          parsed.data,
-        ),
-      });
-    } catch (error) {
-      if (error instanceof FormalAiTaskError) {
-        return c.json(
-          { ok: false, error: error.code, message: error.message },
-          error.status,
-        );
-      }
-      throw error;
-    }
-  });
-
-  app.post('/api/student/ai/tasks/:id/followup', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    if (!formalAiTasks) {
-      return c.json(
-        {
-          ok: false,
-          error: 'CAPABILITY_UNAVAILABLE',
-          message: '正式 AI 任务存储不可用。',
-        },
-        503,
-      );
-    }
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) {
-      return c.json(
-        { ok: false, error: 'VALIDATION_ERROR', message: body.message },
-        body.status,
-      );
-    }
-    const parsed = aiTaskFollowupRequestSchema.safeParse(body.data);
-    if (!parsed.success) {
-      return c.json(
-        {
-          ok: false,
-          error: 'VALIDATION_ERROR',
-          message: parsed.error.issues[0]?.message ?? '追问参数无效。',
-        },
-        400,
-      );
-    }
-    try {
-      return c.json({
-        ok: true,
-        data: await formalAiTasks.followupTask(
-          auth.actor,
-          c.req.param('id'),
-          parsed.data,
-        ),
-      });
-    } catch (error) {
-      if (error instanceof FormalAiTaskError) {
-        return c.json(
-          { ok: false, error: error.code, message: error.message },
-          error.status,
-        );
-      }
-      throw error;
-    }
-  });
-
-  app.post('/api/student/ai/tasks/:id/opened', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    if (!formalAiTasks) {
-      return c.json(
-        {
-          ok: false,
-          error: 'CAPABILITY_UNAVAILABLE',
-          message: '正式 AI 任务存储不可用。',
-        },
-        503,
-      );
-    }
-    try {
-      return c.json({
-        ok: true,
-        data: await formalAiTasks.markReplyOpened(
-          auth.actor,
-          c.req.param('id'),
-        ),
-      });
-    } catch (error) {
-      if (error instanceof FormalAiTaskError) {
-        return c.json(
-          { ok: false, error: error.code, message: error.message },
-          error.status,
-        );
-      }
-      throw error;
-    }
-  });
-
-  app.post('/api/student/ai/tasks/:id/:action', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) {
-      return c.json(
-        { ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' },
-        401,
-      );
-    }
-    if (!formalAiTasks) {
-      return c.json(
-        {
-          ok: false,
-          error: 'CAPABILITY_UNAVAILABLE',
-          message: '正式 AI 任务存储不可用。',
-        },
-        503,
-      );
-    }
-    const parsedAction = formalAiQueueActionSchema.safeParse(
-      c.req.param('action'),
-    );
-    if (!parsedAction.success) {
-      return c.json(
-        { ok: false, error: 'NOT_FOUND', message: 'AI 任务操作不存在。' },
-        404,
-      );
-    }
-    const action: FormalAiQueueAction = parsedAction.data;
-    try {
-      return c.json({
-        ok: true,
-        data: await formalAiTasks.applyQueueAction(
-          auth.actor,
-          c.req.param('id'),
-          action,
-        ),
-      });
-    } catch (error) {
-      if (error instanceof FormalAiTaskError) {
-        return c.json(
-          { ok: false, error: error.code, message: error.message },
-          error.status,
-        );
-      }
-      throw error;
-    }
-  });
+  mountStudentAiTaskRoutes(deps, studentActor);
 
   app.get('/api/student/ai/connections', (c) => {
     const auth = requireStudent(c);
@@ -2005,10 +815,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
 
   mountLectureEventRoutes({
     app, getDb, clock, readJsonBounded, courseLearning,
-    studentActor: (c) => {
-      const auth = requireStudent(c);
-      return auth.ok ? auth.actor : null;
-    },
+    studentActor,
   });
 
   return courseLearning;

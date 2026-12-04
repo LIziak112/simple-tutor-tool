@@ -10,6 +10,7 @@ import { intersectFullKernelGrants, type TrustedAgentDelegation } from './guard-
 import type {
   ActorContext,
   HostAuthResolver,
+  KernelCapability,
   KernelGrant,
   NamespaceId,
   PrincipalId,
@@ -105,7 +106,7 @@ export function resolveActorFromCookies(input: {
       principalKind: 'human',
       ...(input.targetLearnerId ? { learnerId: input.targetLearnerId as PrincipalId } : {}),
       auditPurpose: 'teacher-portal',
-      hostMeta: { role: 'teacher' },
+      hostMeta: { role: 'teacher', ...(teacherOk.isPersonalAccount ? { accountKind: 'personal' } : {}) },
     };
   }
 
@@ -150,8 +151,9 @@ async function resolveBaseHumanGrant(
         };
       }
       if (role === 'teacher') {
+        const canReadRawVerdicts = actor.hostMeta?.['accountKind'] !== 'personal' || resource.runId === undefined;
         return {
-          capabilities: new Set([
+          capabilities: new Set<KernelCapability>([
             'content:write',
             'spec:publish',
             'run:start',
@@ -160,8 +162,9 @@ async function resolveBaseHumanGrant(
             'observation:write',
             'read:run_status',
             'read:deliveries',
-            'read:verdicts_raw',
-            'read:outbox',
+            'read:verdicts_gated',
+            ...(canReadRawVerdicts ? ['read:verdicts_raw' as const] : []),
+            ...(actor.hostMeta?.['accountKind'] === 'personal' ? [] : ['read:outbox' as const]),
           ]),
           readableNamespaces: [actor.namespaceId],
           assertableVerdictLanes: ['manual', 'auto'],
@@ -186,11 +189,10 @@ async function resolveBaseHumanGrant(
             'read:run_status',
             'read:deliveries',
             'read:verdicts_gated',
-            'read:verdicts_raw',
           ]),
           assertableVerdictLanes: ['self', 'auto'],
           revocableVerdictLanes: ['self'],
-          allowAssetDisclosure: true,
+          allowAssetDisclosure: resource.runId === undefined,
         };
       }
       if (role === 'student') {

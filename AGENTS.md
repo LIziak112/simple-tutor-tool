@@ -3,32 +3,91 @@
 All contributors and AI coding assistants working in this repository MUST follow these non-negotiable rules:
 
 ## 1. Unidirectional Dependency Layering (Enforced by `npm run gate:deps`)
+
+```text
+apps/server → packages/ownclass-plugins → packages/kernel-runtime → packages/kernel-core
+apps/web    → packages/ownclass-web-sdk → packages/kernel-core
 ```
-apps/web & apps/server
-        ↓
-packages/ownclass-plugins & packages/ownclass-web-sdk
-        ↓
-packages/kernel-runtime   (domain-neutral)
-        ↓
-packages/kernel-core      (pure Layer 0: zero I/O, zero bare clock/random)
-```
+
+- Kernel Runtime is domain-neutral. Kernel Core is pure Layer 0, with zero I/O and no direct calls to the clock or random generators.
+- The Web SDK may import `@learning-kernel/core` and `@tutor/contract`. Keep server runtime, server plugins and application code out of the SDK.
 - **Never touch the 32 locked kernel files** listed in `LOCKED_MANIFEST.sha256` without an explicit human-approved CCR (`npm run gate:lock`).
 - **Never import retired legacy glue** (`apps/web/src/features/attempt`, `features/answering`, `features/teacher-attempts`) from `apps/web/src/kernel/**`.
 - **Concrete plugins must never cross-import sibling plugin implementations** (`drivers/*`, `evaluators/*`, `compilers/*`, `presets/*`). Communicate strictly via Kernel SPI or SDK registries.
 
 ## 2. Shared UI Primitives vs. Business Plugins
-- **Shared Primitives** (`apps/web/src/components/ui/*`, `features/markdown/RichMarkdown`, `features/ink/engine/*`, `features/ink/replay/*`) may be imported by any frontend plugin.
+
+- **Shared UI primitives** in `apps/web/src/components/ui`, `apps/web/src/features/markdown/RichMarkdown.tsx`, `apps/web/src/features/ink/engine` and `apps/web/src/features/ink/replay` may be imported by host code and plugins inside `apps/web`.
 - **Nested Document/Block Composition** MUST use the host-injected `ctx.renderBlock(childItem)` provided by `BlockRendererRegistry` (with built-in `maxDepth` cycle guard) — NEVER directly `import` another block plugin.
-- **Cross-Tool Coordination** (e.g. InkPad vs. Annotation vs. AI panel) MUST go through `ToolActivationController` (`exclusiveGroup: 'pointer-capture'`, `keepAlive`) and Kernel `ArtifactRef` / `ProjectedView` — never reach into another tool's internal React state.
+- **Cross-tool coordination** uses `ToolActivationController` for activation and Kernel `ArtifactRef` / `ProjectedView` for shared data. Only tools that compete for pointer input (ink, annotation and scratchpad) use `exclusiveGroup: 'pointer-capture'`. The AI panel toggles independently. Set `keepAlive` when a tool needs to remain mounted while inactive. Never access another tool's internal React state.
 
 ## 3. Server-Projected Truth & TypeScript Discipline
-- Frontend workspaces MUST treat Kernel `ProjectedView` (`allowedCommands`, `feedback`, `summary`) as the single source of truth; never compute grades or unlock buttons locally.
+
+- Frontend workspaces MUST use the server's `ProjectedView` as the source of truth. Read the run summary from `view.summary`, available actions from `view.nodes?.[nodeId]?.allowedCommands`, and feedback from `view.nodes?.[nodeId]?.feedback`. Never compute grades or unlock actions locally.
 - Validate every external HTTP/storage boundary with Zod or verifying type guards; avoid `any`, blind `as` casts, and `console.log` in production code.
 - Use discriminated unions with exhaustive `const _exhaustive: never` checks for multi-engine/multi-state flows.
 
 ## 4. Mandatory Verification Gate Before Completing Any Task
-Always run and pass:
+The build and repository gates must pass before completing any task.
+
 ```bash
 npm run build && npm run gate:all
 ```
-(`gate:all` runs `gate:lock`, `gate:purity`, `gate:deps`, and full `typecheck` across all packages.)
+
+- `gate:all` runs `gate:lock`, `gate:purity`, `gate:deps`, `lint:file-size` and the full `typecheck`.
+- `npm run lint:file-size` counts physical lines in tracked and non-ignored new JS/TS source files. Above 400 lines, consider splitting by responsibility. Above 1000, the gate fails. Existing oversized files in `scripts/file-size-baseline.json` may only shrink. Lower their cap as they shrink and remove the entry at 1000 lines or fewer. Tests, fixtures and generated files are exempt.
+- After committing, run `npm run gate:repowise -- <base> HEAD`. Choose the commit before the changes under review as `<base>` (for a single commit, use `HEAD~1`). Check the printed range and file list against `git diff --name-status <base>...HEAD`. Pending edits are outside the commit diff. The standalone doc-drift check reads the whole working tree.
+- For changes to `packages/grading` or its coverage setup, run `npm run repowise:coverage:grading` on the resulting commit to record measured coverage for that revision.
+
+Use `repowise status` to confirm the current indexed commit. The date and commit in the generated section below describe its last refresh.
+
+<!-- REPOWISE:START -->
+<!-- REPOWISE_AGENTS:START — Do not edit below this line. Auto-generated by Repowise. -->
+## Codebase Intelligence for simple-tutor-tool (Repowise)
+
+Last indexed: 2026-12-03 (commit f45771b).
+
+For any question about this codebase, call a Repowise tool first (get_answer for how/where/why questions, search_codebase for an identifier, get_context for callers or a file).
+- Before a rename: `get_context(targets=["<symbol>"], include=["references"])`.
+- Before editing a file: `get_risk(targets=["<file>"])`; before changing how it works: `get_why(targets=["<file>"])`, as recorded decisions govern some files.
+- Before finishing: `get_change_risk(revspec="<base>..HEAD")`.
+- Noisy commands (tests, builds): `repowise distill <cmd>`.
+- Settings: `repowise config list`, then `config explain <key>`.
+- Record a decision you reasoned out: `repowise decision add --help`.
+- Pinned decision: 单向依赖分层与同级插件隔离 [accepted by codex, not a person]
+- Pinned decision: 32 个锁定内核文件受 CCR 保护 [accepted by codex, not a person]
+- Pinned decision: Layer 0 纯净度与确定性时钟/随机数 [accepted by codex, not a person]
+- Pinned decision: 服务端投影唯一真相与旧胶水隔离 [accepted by codex, not a person]
+
+### Key modules
+- `apps/web/src/lib`: Web Library covers 53 typescript files across 1 directory, exposing 351 public symbols
+- `apps/web/src/features/attempt`: Attempt covers 106 typescript files across 1 directory, exposing 255 public symbols
+- `apps/web/src/portals/clients`: Clients covers 55 typescript files across 1 directory, exposing 59 public symbols
+- `packages/kernel-core/src`: Kernel Core covers 8 typescript files across 1 directory, exposing 132 public symbols
+- `apps/web/src/features/runtime/ports`: Ports covers 48 typescript files across 1 directory, exposing 50 public symbols
+- `apps/server/src`: Server covers 72 typescript files across 1 directory, exposing 450 public symbols
+
+### Files that need care (by bug-fix history, then churn)
+- `tests/e2e/wave3-migration.test.mjs`: 15 bug fixes in 6 months, last fix 2026-12-03 (bug magnet); 16 commits/90d
+- `apps/server/src/v3-app.ts`: 15 bug fixes in 6 months, last fix 2026-12-03 (bug magnet); 16 commits/90d
+- `apps/server/src/student-portal-routes.ts`: 15 bug fixes in 6 months, last fix 2026-12-03 (bug magnet); 17 commits/90d
+- `apps/server/src/contract-dto-builders.ts`: 14 bug fixes in 6 months, last fix 2026-12-03 (bug magnet); 15 commits/90d
+- `scripts/migrate-v2-to-v3.mjs`: 13 bug fixes in 6 months, last fix 2026-12-03 (bug magnet); 15 commits/90d
+
+### Commands
+- Build: `npm run build`
+- Typecheck: `npm run typecheck`
+
+<!-- REPOWISE_AGENTS:END -->
+
+<!-- REPOWISE_DISTILL:START — Do not edit below this line. Auto-generated by Repowise. -->
+For any question about this codebase, call a Repowise tool first (get_answer for how/where/why questions, search_codebase for an identifier, get_context for callers or a file).
+
+### Output Distillation
+
+- Prefer `repowise distill <cmd>` for noisy commands: test runs, builds, `git status`/`log`/`diff`, searches, file listings. It runs the command unchanged (exit code preserved) and prints a compact, errors-first rendering; every error line survives.
+- Output may contain a marker like `[repowise#a1b2c3d4e5f6: 230 lines omitted (~6.1k tokens); restore: repowise expand a1b2c3d4e5f6]`. The omitted content is fully preserved: run `repowise expand <ref>` to retrieve it, or `repowise expand <ref> -q <regex>` for just the matching lines.
+- Never re-run a command to see omitted output; expand the marker instead.
+- For structure-level questions about a large indexed file ("what's in here", "which function handles X"), `get_context(["path"], include=["skeleton"])` returns the file with bodies elided (every signature plus the bodies of the most central symbols) at a fraction of the cost of a full Read.
+<!-- REPOWISE_DISTILL:END -->
+<!-- REPOWISE:END -->

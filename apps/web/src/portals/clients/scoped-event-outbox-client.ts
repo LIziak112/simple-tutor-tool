@@ -1,4 +1,6 @@
+import { z } from "zod";
 import {
+  learningEventSchema,
   type AttemptEvent,
   type LearningEvent,
   type LectureEvent,
@@ -17,6 +19,12 @@ interface OutboxEntry {
   eventIds: string[];
 }
 
+const storedEntry = z.object({
+  events: z.array(learningEventSchema),
+  viewId: z.string(),
+  eventIds: z.array(z.string()),
+}).refine(entry => entry.events.length === entry.eventIds.length);
+
 export function createScopedEventOutboxClient(http: HttpRuntime) {
   const { api } = http;
   return function createScopedEventOutbox({
@@ -26,7 +34,9 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
     isCurrent,
     send,
     beacon,
+    onFailure,
   }: {
+    onFailure?: (operation: "read" | "send" | "acknowledge" | "write") => void;
     scope: EventScope;
     owner: EventOwner;
     store: () => EventStoreBackend;
@@ -117,12 +127,11 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
       const entries = new Map(inMemory);
       try {
         for (const key of await backend.keys(prefix)) {
-          const value = (await backend.get(key)) as OutboxEntry | undefined;
-          if (value?.events && value.eventIds?.length === value.events.length)
-            entries.set(key, value);
+          const parsed = storedEntry.safeParse(await backend.get(key));
+          if (parsed.success) entries.set(key, parsed.data);
         }
-      } catch (error) {
-        console.warn("事件离线仓读取失败（保留积压）", error);
+      } catch {
+        onFailure?.("read");
       }
       for (const [key, entry] of entries) {
         if (!isCurrent()) break;
@@ -155,13 +164,13 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
             }
             break;
           }
-          console.warn("事件批量上报失败（已留待重发）", error);
+          onFailure?.("send");
           continue;
         }
         inMemory.delete(key);
         await backend
           .del(key)
-          .catch((error) => console.warn("清除已确认事件失败", error));
+          .catch(() => onFailure?.("acknowledge"));
       }
     }
 
@@ -180,8 +189,8 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
           try {
             await store().set(key, entry);
             inMemory.delete(key);
-          } catch (error) {
-            console.warn("事件离线仓写入失败（事件留在内存队列）", error);
+          } catch {
+            onFailure?.("write");
           }
         }
       });

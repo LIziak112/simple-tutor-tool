@@ -70,3 +70,6 @@ const shutdown = () => {
 };
 process.once('SIGTERM', shutdown);
 process.once('SIGINT', shutdown);
+process.on('message', message => {
+  if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'ownclass.shutdown') shutdown();
+});

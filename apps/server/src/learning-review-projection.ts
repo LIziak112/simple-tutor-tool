@@ -1,19 +1,18 @@
 import type { ActorContext, CompiledSpec, DeliveryFact, ObservationFact, ProjectedView, PublicContentItem, RunId, VerdictFact } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
-import { questionAnswersSchema, questionPublicSchema, releasedKernelReviewSchema, selfReviewRecordSchema, type QuestionAnswers, type TeacherMark } from '@tutor/contract';
-import { effectiveOrderingQuestion, frozenOrderingReview } from './ordering-review-policy.js';
+import { orderingAnswersSchema, questionPublicSchema, releasedKernelReviewSchema, selfReviewRecordSchema, type QuestionAnswers, type TeacherMark } from '@tutor/contract';
+import { effectiveOrderingQuestion, frozenOrderingReview, isOrderingQuestion } from './ordering-review-policy.js';
 
-export async function readAuthorizedReviewEvidence(handle: RestartableOwnClassKernel, actor: ActorContext, onlyRun?: RunId) {
+export async function readAuthorizedReviewEvidence(handle: RestartableOwnClassKernel, actor: ActorContext, runIds: readonly RunId[]) {
   const verdictsByRun = new Map<RunId, VerdictFact[]>();
   const hintsByRun = new Map<RunId, ObservationFact[]>();
-  let cursor: string | undefined;
-  do {
-    const page = await handle.app.kernel.engine.pollOutboxSince(actor, { ...(cursor ? { cursor } : {}), limit: 500 });
-    if (!page.ok) throw new Error(page.error.message);
-    if (page.value.entries.length === 0) break;
-    for (const entry of page.value.entries) {
-      if (entry.kind !== 'fact' || (onlyRun && entry.fact.runId !== onlyRun)) continue;
-      const { fact } = entry;
+  for (const runId of runIds) {
+    const evidence = await handle.app.kernel.engine.readRunReviewEvidence(actor, runId);
+    if (!evidence.ok) {
+      if (evidence.error.code === 'UNAUTHORIZED') continue;
+      throw new Error(evidence.error.message);
+    }
+    for (const fact of evidence.value) {
       if (fact.kind === 'verdict') {
         const verdicts = verdictsByRun.get(fact.runId) ?? [];
         verdicts.push(fact);
@@ -24,8 +23,7 @@ export async function readAuthorizedReviewEvidence(handle: RestartableOwnClassKe
         hintsByRun.set(fact.runId, hints);
       }
     }
-    cursor = page.value.nextCursor;
-  } while (cursor);
+  }
   return { verdictsByRun, hintsByRun };
 }
 
@@ -75,7 +73,7 @@ export async function readReleasedPracticeGrades(
   boot: { spec: CompiledSpec; view: ProjectedView; publicItems: readonly PublicContentItem[] },
 ) {
   const runId = boot.view.runId;
-  const { verdictsByRun } = await readAuthorizedReviewEvidence(handle, releasedRunReviewer(learner), runId);
+  const { verdictsByRun } = await readAuthorizedReviewEvidence(handle, releasedRunReviewer(learner), [runId]);
   const verdicts = verdictsByRun.get(runId) ?? [];
   return boot.spec.nodes.flatMap(node => {
     const view = boot.view.nodes?.[node.nodeId];
@@ -97,7 +95,7 @@ export async function readReleasedHistoricalReview(
   boot: { spec: CompiledSpec; view: ProjectedView; publicItems: readonly PublicContentItem[] },
 ) {
   const reviewer = releasedRunReviewer(learner);
-  const { verdictsByRun } = await readAuthorizedReviewEvidence(handle, reviewer, runId);
+  const { verdictsByRun } = await readAuthorizedReviewEvidence(handle, reviewer, [runId]);
   const verdicts = verdictsByRun.get(runId) ?? [];
   const anchor = handle.app.kernel.engine.getRunAnchor(runId);
   const orderingEnabled = frozenOrderingReview(anchor);
@@ -110,7 +108,7 @@ export async function readReleasedHistoricalReview(
     const ref = node.slots.find(s => s.slotId === entry.slotId)?.itemRef;
     const item = ref && boot.publicItems.find(i => i.itemId === ref.itemId && i.version === ref.version);
     const question = questionPublicSchema.safeParse(item?.publicPayload);
-    if (!question.success || (!historical && question.data.type !== 'ordering')) return [];
+    if (!question.success || (!historical && !isOrderingQuestion(question.data))) return [];
     const review = reviewOfDelivery(verdicts, delivery);
     const policy = effectiveOrderingQuestion(question.data, anchor).gradingPolicy;
     const selfReviewAllowed = policy === 'reference_self'
@@ -133,8 +131,8 @@ export async function readReleasedHistoricalReview(
         const node = boot.spec.nodes.find(candidate => candidate.nodeId === row.nodeId);
         const feedback = node?.policyOverrides?.feedback ?? anchor?.frozenPolicies.feedback;
         if (!feedback?.onWrongOrIncomplete.assetKeys.includes('answer')) continue;
-        const reference = questionAnswersSchema.safeParse(referenceView.value.view.nodes?.[row.nodeId]?.feedback?.assets?.['answer']);
-        if (reference.success && reference.data.kind === 'ordering') orderingReferences[row.nodeId] = reference.data;
+        const reference = orderingAnswersSchema.safeParse(referenceView.value.view.nodes?.[row.nodeId]?.feedback?.assets?.['answer']);
+        if (reference.success) orderingReferences[row.nodeId] = reference.data;
       }
     }
   }

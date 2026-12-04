@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "basis": "Documentation drift accepted as known. A listed finding does not fail the gate; it is keyed on document, kind and target, not line.",
+  "entries": [
+    {
+      "fingerprint": "6da32fdeb3a7db8dae0c2db2b7cd0985",
+      "file_path": "README.md",
+      "kind": "path",
+      "target": "docs/CCR_TEMPLATE.md"
+    }
+  ]
+}

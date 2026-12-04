@@ -18,6 +18,7 @@ import { CourseCatalogError, HostCourseCatalogService } from './host-course-cata
 import { mountTeacherSharedRoutes } from './shared-content-routes.js';
 import type { ActorContext, Clock, NamespaceId, PrincipalId } from '@learning-kernel/core';
 import { TEACHER_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
+import { readStudentLoginSettings } from './student-login-settings.js';
 import { CourseLearningError, type CourseLearningService, courseDirectoryOrderSql } from './course-learning-service.js';
 import { ensureOuterSchema } from './outer-routes.js';
 import { getKvPref, setKvPref } from './host-kv-prefs.js';
@@ -64,6 +65,16 @@ import {
 } from './host-memo-store.js';
 import { readHostMemoPresentation } from './memo-media-service.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
+
+const studentPasswordTable = `CREATE TABLE IF NOT EXISTS host_student_passwords (
+  student_id TEXT PRIMARY KEY,
+  namespace_id TEXT NOT NULL,
+  login_name TEXT NOT NULL,
+  password_salt TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(namespace_id, login_name)
+)`;
 
 export const STAGE_C_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS host_library_folders (
@@ -136,14 +147,7 @@ CREATE TABLE IF NOT EXISTS host_assignments (
 );
 CREATE INDEX IF NOT EXISTS idx_ha_ns ON host_assignments(namespace_id);
 
-CREATE TABLE IF NOT EXISTS host_student_passwords (
-  student_id TEXT PRIMARY KEY,
-  namespace_id TEXT NOT NULL,
-  login_name TEXT NOT NULL UNIQUE,
-  password_salt TEXT NOT NULL,
-  password_hash TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
+${studentPasswordTable};
 
 CREATE TABLE IF NOT EXISTS host_kv_prefs (
   namespace_id TEXT NOT NULL,
@@ -169,6 +173,16 @@ CREATE INDEX IF NOT EXISTS idx_host_memo_shares_teacher
 export function ensureStageCSchema(db: Database.Database): void {
   ensureOuterSchema(db);
   db.exec(STAGE_C_SCHEMA_SQL);
+  const oldConstraint = db.prepare(`SELECT 1 FROM pragma_index_list('host_student_passwords') i
+    WHERE i.[unique]=1 AND (SELECT group_concat(name) FROM pragma_index_info(i.name))='login_name'`).get();
+  if (oldConstraint) {
+    db.transaction(() => db.exec(`ALTER TABLE host_student_passwords RENAME TO host_student_passwords_old;
+      ${studentPasswordTable};
+      INSERT INTO host_student_passwords(student_id,namespace_id,login_name,password_salt,password_hash,updated_at)
+        SELECT student_id,namespace_id,login_name,password_salt,password_hash,updated_at FROM host_student_passwords_old;
+      DROP TABLE host_student_passwords_old;`)).immediate();
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_host_student_password_login ON host_student_passwords(login_name)');
   ensureHostMemoSchema(db);
   ensureAssignmentSchema(db);
   ensureLibrarySchema(db);
@@ -294,6 +308,8 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     readonly actor: ActorContext;
     readonly namespaceId: NamespaceId;
     readonly principalId: PrincipalId;
+    readonly token: string;
+    readonly isPersonalAccount: boolean;
   } | { readonly ok: false } => {
     const token = readCookieValue(c.req.header('cookie'), TEACHER_SESSION_COOKIE);
     if (!token) return { ok: false };
@@ -305,12 +321,14 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       ok: true,
       namespaceId,
       principalId,
+      token,
+      isPersonalAccount: sess.isPersonalAccount === true,
       actor: {
         namespaceId,
         principalId,
         principalKind: 'human',
         auditPurpose: 'instruction',
-        hostMeta: { role: 'teacher' },
+        hostMeta: { role: 'teacher', ...(sess.isPersonalAccount ? { accountKind: 'personal' } : {}) },
       },
     };
   };
@@ -532,9 +550,11 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const db = getDb();
     ensureStageCSchema(db);
     const courseId = c.req.param('id');
-    db.prepare('DELETE FROM host_course_members WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
-    db.prepare('DELETE FROM host_course_items WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
-    db.prepare('DELETE FROM host_courses WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
+    db.transaction(() => {
+      db.prepare('DELETE FROM host_course_members WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
+      db.prepare('DELETE FROM host_course_items WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
+      db.prepare('DELETE FROM host_courses WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
+    }).immediate();
     return c.json({ ok: true, data: null });
   });
 
@@ -547,16 +567,18 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const db = getDb();
     ensureStageCSchema(db);
     const courseId = c.req.param('id');
-    const ownsCourse = db.prepare('SELECT 1 FROM host_courses WHERE course_id = ? AND namespace_id = ?').get(courseId, auth.namespaceId);
-    if (!ownsCourse) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
-    for (const sid of ids) {
-      const ownsStudent = db.prepare('SELECT 1 FROM host_students WHERE student_id = ? AND namespace_id = ?').get(sid, auth.namespaceId);
-      if (!ownsStudent) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '包含不存在或非本租户的学生。' }, 404);
-    }
-    const nowIso = clock.nowIso();
-    const stmt = db.prepare('INSERT OR IGNORE INTO host_course_members (course_id, student_id, namespace_id, added_at) VALUES (?, ?, ?, ?)');
-    for (const sid of ids) stmt.run(courseId, sid, auth.namespaceId, nowIso);
-    return c.json({ ok: true, data: null });
+    return db.transaction(() => {
+      const ownsCourse = db.prepare('SELECT 1 FROM host_courses WHERE course_id = ? AND namespace_id = ?').get(courseId, auth.namespaceId);
+      if (!ownsCourse) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
+      for (const sid of ids) {
+        const ownsStudent = db.prepare('SELECT 1 FROM host_students WHERE student_id = ? AND namespace_id = ?').get(sid, auth.namespaceId);
+        if (!ownsStudent) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '包含不存在或非本租户的学生。' }, 404);
+      }
+      const nowIso = clock.nowIso();
+      const stmt = db.prepare('INSERT OR IGNORE INTO host_course_members (course_id, student_id, namespace_id, added_at) VALUES (?, ?, ?, ?)');
+      for (const sid of ids) stmt.run(courseId, sid, auth.namespaceId, nowIso);
+      return c.json({ ok: true, data: null });
+    }).immediate();
   });
 
   app.delete('/api/teacher/courses/:id/members', async (c) => {
@@ -616,9 +638,22 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const ids = Array.isArray(body.data['ids']) ? body.data['ids'].filter((x): x is string => typeof x === 'string') : [];
-    const stmt = getDb().prepare('UPDATE host_course_items SET sort_order = ? WHERE id = ? AND course_id = ? AND namespace_id = ?');
-    ids.forEach((id, idx) => stmt.run(idx, id, c.req.param('id'), auth.namespaceId));
+    const parsed = z.array(z.string().min(1)).safeParse(body.data['ids']);
+    if (!parsed.success || new Set(parsed.data).size !== parsed.data.length) {
+      return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '课程目录排序参数无效。' }, 400);
+    }
+    const db = getDb();
+    const courseId = c.req.param('id');
+    const applied = db.transaction(() => {
+      const current = z.object({ id: z.string() }).array().parse(db.prepare('SELECT id FROM host_course_items WHERE course_id = ? AND namespace_id = ?')
+        .all(courseId, auth.namespaceId));
+      const valid = new Set(current.map(row => row.id));
+      if (parsed.data.some(id => !valid.has(id))) return false;
+      const stmt = db.prepare('UPDATE host_course_items SET sort_order = ? WHERE id = ? AND course_id = ? AND namespace_id = ?');
+      parsed.data.forEach((id, index) => stmt.run(index, id, courseId, auth.namespaceId));
+      return true;
+    }).immediate();
+    if (!applied) return c.json({ ok: false, error: 'COURSE_ITEM_NOT_FOUND', message: '目录已更改，请刷新后重试。' }, 409);
     return c.json({ ok: true, data: null });
   });
 
@@ -798,6 +833,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.post('/api/teacher/students', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    if (auth.isPersonalAccount) return c.json({ ok: false, error: 'PERSONAL_ACCOUNT_RESTRICTED', message: '个人账号不可创建班级学生。' }, 403);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const parsed = studentCreateSchema.safeParse(body.data);
@@ -808,44 +844,29 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const loginToken = `stulnk_${crypto.randomBytes(18).toString('hex')}`;
     const createdAt = clock.nowIso();
     const expiresAt = new Date(Date.parse(createdAt) + 30 * 24 * 3600 * 1000).toISOString();
-    let loginName = (parsed.data.loginName && parsed.data.loginName.trim()) ? parsed.data.loginName.trim() : parsed.data.displayName;
-    if (!parsed.data.loginName && db.prepare('SELECT 1 FROM host_student_passwords WHERE login_name = ?').get(loginName)) {
-      loginName = `${loginName.slice(0, 23)}_${crypto.randomBytes(4).toString('hex')}`;
-    }
     const password = parsed.data.password ?? crypto.randomBytes(12).toString('base64url');
     const initialPassword = parsed.data.password === undefined ? password : null;
-    const note = parsed.data.note && parsed.data.note.trim() ? parsed.data.note.trim() : null;
-
-    db.prepare(
-      'INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(studentId, auth.namespaceId, parsed.data.displayName, sha256Hex(loginToken), expiresAt, createdAt);
-
+    const note = parsed.data.note?.trim() || null;
     const salt = crypto.randomBytes(16).toString('hex');
     const pwHash = crypto.scryptSync(password, salt, 64).toString('hex');
-    try {
-      db.prepare(
-        `INSERT INTO host_student_passwords (student_id, namespace_id, login_name, password_salt, password_hash, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(studentId, auth.namespaceId, loginName, salt, pwHash, createdAt);
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('UNIQUE')) {
-        db.prepare('DELETE FROM host_students WHERE student_id = ?').run(studentId);
-        return c.json({ ok: false, error: 'LOGIN_NAME_TAKEN', message: '该学生登录名已被占用。' }, 409);
+    const linkTokenEnc = encryptSecret(loginToken);
+    const student = db.transaction(() => {
+      const existingLogin = db.prepare('SELECT 1 FROM host_student_passwords WHERE namespace_id = ? AND login_name = ?');
+      let loginName = parsed.data.loginName?.trim() || parsed.data.displayName;
+      if (existingLogin.get(auth.namespaceId, loginName)) {
+        if (parsed.data.loginName) return null;
+        loginName = `${loginName.slice(0, 23)}_${crypto.randomBytes(4).toString('hex')}`;
+        if (existingLogin.get(auth.namespaceId, loginName)) return null;
       }
-      throw err;
-    }
-
-    setKvPref(db, auth.namespaceId, studentId, 'login_name', loginName, createdAt);
-    setKvPref(
-      db,
-      auth.namespaceId,
-      studentId,
-      'student_meta',
-      { loginName, note, linkEnabled: true, passwordEnabled: true, archived: false, linkTokenEnc: encryptSecret(loginToken) },
-      createdAt
-    );
-
-    const student = formatTeacherStudent(db, auth.namespaceId, { student_id: studentId, display_name: parsed.data.displayName, created_at: createdAt });
+      db.prepare('INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(studentId, auth.namespaceId, parsed.data.displayName, sha256Hex(loginToken), expiresAt, createdAt);
+      db.prepare(`INSERT INTO host_student_passwords (student_id, namespace_id, login_name, password_salt, password_hash, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(studentId, auth.namespaceId, loginName, salt, pwHash, createdAt);
+      setKvPref(db, auth.namespaceId, studentId, 'login_name', loginName, createdAt);
+      setKvPref(db, auth.namespaceId, studentId, 'student_meta', { loginName, note, linkEnabled: true, passwordEnabled: true, archived: false, linkTokenEnc }, createdAt);
+      return formatTeacherStudent(db, auth.namespaceId, { student_id: studentId, display_name: parsed.data.displayName, created_at: createdAt });
+    }).immediate();
+    if (!student) return c.json({ ok: false, error: 'LOGIN_NAME_TAKEN', message: '该学生登录名已被占用。' }, 409);
     return c.json(
       {
         ok: true,
@@ -878,7 +899,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const nextDisplayName = changes.displayName ?? row.display_name;
     const applied = db.transaction(() => {
       if (changes.loginName !== undefined) {
-        const collision = db.prepare('SELECT 1 FROM host_student_passwords WHERE login_name = ? AND student_id <> ?').get(changes.loginName, sid);
+        const collision = db.prepare('SELECT 1 FROM host_student_passwords WHERE namespace_id = ? AND login_name = ? AND student_id <> ?').get(auth.namespaceId, changes.loginName, sid);
         if (collision) return false;
       }
       db.prepare('UPDATE host_students SET display_name = ? WHERE student_id = ? AND namespace_id = ?').run(nextDisplayName, sid, auth.namespaceId);
@@ -893,6 +914,8 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       if (changes.archived !== undefined) meta['archived'] = changes.archived;
       if (changes.note !== undefined) meta['note'] = changes.note || null;
       setKvPref(db, auth.namespaceId, sid, 'student_meta', meta, nowIso);
+      const settings = readStudentLoginSettings(db, auth.namespaceId, sid);
+      if (!settings || settings.archived || (!settings.linkEnabled && !settings.passwordEnabled)) sessionStore.revokeBySubject('student', sid);
       return true;
     }).immediate();
     if (!applied) return c.json({ ok: false, error: 'LOGIN_NAME_TAKEN', message: '登录名已存在。' }, 409);
@@ -1079,13 +1102,13 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.get('/api/teacher/devices', (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    return c.json({ ok: true, data: buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h)) });
+    return c.json({ ok: true, data: buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h), 'teacher', id => sessionStore.bindDevice(auth.token, id)) });
   });
 
   app.post('/api/teacher/devices/register', (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h));
+    buildDeviceList(getDb(), auth.namespaceId, auth.principalId, clock.nowIso(), (h) => c.req.header(h), 'teacher', id => sessionStore.bindDevice(auth.token, id));
     return c.json({ ok: true, data: null });
   });
 
@@ -1104,7 +1127,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const res = mergeStoredDevices(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), body.data, clock.nowIso());
+    const res = mergeStoredDevices(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), body.data, clock.nowIso(), 'teacher');
     if (!res.ok) return c.json({ ok: false, error: res.error, message: res.message }, res.status);
     return c.json({ ok: true, data: res.data });
   });
@@ -1112,7 +1135,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.post('/api/teacher/devices/:id/revoke-sessions', (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const res = revokeStoredDeviceSessions(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), clock.nowIso());
+    const res = revokeStoredDeviceSessions(getDb(), auth.namespaceId, auth.principalId, c.req.param('id'), clock.nowIso(), 'teacher');
     if (!res.ok) return c.json({ ok: false, error: res.error, message: res.message }, res.status);
     return c.json({ ok: true, data: res.data });
   });
@@ -1120,7 +1143,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.post('/api/teacher/devices/unassigned-sessions/revoke', (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    return c.json({ ok: true, data: { revoked: 0 } });
+    const res = revokeStoredDeviceSessions(getDb(), auth.namespaceId, auth.principalId, null, clock.nowIso(), 'teacher');
+    if (!res.ok) return c.json({ ok: false, error: res.error, message: res.message }, res.status);
+    return c.json({ ok: true, data: res.data });
   });
 
   app.get('/api/teacher/ink-profiles', (c) => {
@@ -1191,15 +1216,19 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     return c.json({ ok: true, data: { profiles } });
   });
 
+  const readPracticeSettings = (db: Database.Database, namespaceId: string) => {
+    const fallback = { practiceFeedbackPolicy: null, studentSelfReviewEnabled: false };
+    const raw = getKvPref<unknown>(db, namespaceId, '__ns__', 'practice_feedback', fallback);
+    const settings = teacherPracticeFeedbackSettingsSchema.safeParse(raw).data ?? fallback;
+    const row = z.object({ updated_at: z.iso.datetime() }).optional().parse(db.prepare(`SELECT updated_at FROM host_kv_prefs
+      WHERE namespace_id=? AND scope_id='__ns__' AND pref_key='practice_feedback'`).get(namespaceId));
+    return { ...settings, updatedAt: row?.updated_at ?? '1970-01-01T00:00:00.000Z' };
+  };
+
   app.get('/api/teacher/settings/practice-feedback', (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const db = getDb();
-    ensureStageCSchema(db);
-    const fallback = { practiceFeedbackPolicy: null, studentSelfReviewEnabled: false };
-    const raw = getKvPref<unknown>(db, auth.namespaceId, '__ns__', 'practice_feedback', fallback);
-    const parsed = teacherPracticeFeedbackSettingsSchema.safeParse(raw);
-    return c.json({ ok: true, data: parsed.success ? parsed.data : fallback });
+    return c.json({ ok: true, data: readPracticeSettings(getDb(), auth.namespaceId) });
   });
 
   app.put('/api/teacher/settings/practice-feedback', async (c) => {
@@ -1207,20 +1236,21 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const parsed = teacherPracticeFeedbackSettingsSchema.partial().omit({ updatedAt: true })
+      .extend({ baseUpdatedAt: z.iso.datetime().optional() }).safeParse(body.data);
+    if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '练习反馈策略参数无效。' }, 400);
+    const { baseUpdatedAt, ...changes } = parsed.data;
     const db = getDb();
-    ensureStageCSchema(db);
-    const fallback = { practiceFeedbackPolicy: null, studentSelfReviewEnabled: false };
-    const prevRaw = getKvPref<unknown>(db, auth.namespaceId, '__ns__', 'practice_feedback', fallback);
-    const prev = teacherPracticeFeedbackSettingsSchema.safeParse(prevRaw);
-    const base = prev.success ? prev.data : fallback;
-    const merged = {
-      practiceFeedbackPolicy: 'practiceFeedbackPolicy' in body.data ? body.data['practiceFeedbackPolicy'] : base.practiceFeedbackPolicy,
-      studentSelfReviewEnabled: typeof body.data['studentSelfReviewEnabled'] === 'boolean' ? body.data['studentSelfReviewEnabled'] : base.studentSelfReviewEnabled,
-    };
-    const next = teacherPracticeFeedbackSettingsSchema.safeParse(merged);
-    if (!next.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '练习反馈策略参数无效。' }, 400);
-    setKvPref(db, auth.namespaceId, '__ns__', 'practice_feedback', next.data, clock.nowIso());
-    return c.json({ ok: true, data: next.data });
+    const data = db.transaction(() => {
+      const { updatedAt, ...settings } = readPracticeSettings(db, auth.namespaceId);
+      if (baseUpdatedAt !== undefined && baseUpdatedAt !== updatedAt) return null;
+      const next = { ...settings, ...changes };
+      const nextUpdatedAt = new Date(Math.max(Date.parse(clock.nowIso()), Date.parse(updatedAt) + 1)).toISOString();
+      setKvPref(db, auth.namespaceId, '__ns__', 'practice_feedback', next, nextUpdatedAt);
+      return { ...next, updatedAt: nextUpdatedAt };
+    }).immediate();
+    if (!data) return c.json({ ok: false, error: 'PRACTICE_SETTINGS_STALE', message: '练习反馈设置已更新，请刷新后再保存。' }, 409);
+    return c.json({ ok: true, data });
   });
 
   app.get('/api/teacher/settings/capability-profile', (c) => {

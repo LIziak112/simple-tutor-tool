@@ -157,6 +157,7 @@ export function AdminOverviewPage() {
               onClick={() =>
                 updateSettings.mutate({
                   allowRegistration: !data.registrationOpen,
+                  ...(data.settingsUpdatedAt && { baseUpdatedAt: data.settingsUpdatedAt }),
                 })
               }
             >

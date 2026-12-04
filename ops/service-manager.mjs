@@ -127,46 +127,35 @@ function inspectAndCleanDependencies(projectRoot, logFn) {
 }
 
 function terminateChildGracefully(child) {
-  return new Promise((resolve) => {
-    if (!child || child.exitCode !== null) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let expiry;
+    const onExit = () => {
+      clearTimeout(escalation);
+      clearTimeout(expiry);
       resolve();
-      return;
-    }
-    const timer = setTimeout(() => {
-      try {
-        if (process.platform === 'win32') {
-          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-        } else {
-          try {
-            process.kill(-child.pid, 'SIGKILL');
-          } catch {
-            child.kill('SIGKILL');
-          }
-        }
-      } catch {}
-      resolve();
+    };
+    const signalGroup = (signal) => {
+      try { process.kill(-child.pid, signal); }
+      catch { child.kill(signal); }
+    };
+    const taskkill = (force) => {
+      spawn('taskkill', ['/pid', String(child.pid), '/T', ...(force ? ['/F'] : [])], {
+        stdio: 'ignore', windowsHide: true,
+      }).on('error', () => child.kill(force ? 'SIGKILL' : 'SIGTERM'));
+    };
+    const escalation = setTimeout(() => {
+      expiry = setTimeout(() => {
+        child.removeListener('exit', onExit);
+        reject(new Error('服务未能在等待时间内退出，请检查运行日志。'));
+      }, 4000);
+      if (process.platform === 'win32') taskkill(true);
+      else signalGroup('SIGKILL');
     }, 6000);
-    timer.unref?.();
-
-    child.once('exit', () => {
-      clearTimeout(timer);
-      resolve();
-    });
-
-    try {
-      if (process.platform === 'win32') {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-      } else {
-        try {
-          process.kill(-child.pid, 'SIGTERM');
-        } catch {
-          child.kill('SIGTERM');
-        }
-      }
-    } catch {
-      clearTimeout(timer);
-      resolve();
-    }
+    child.once('exit', onExit);
+    if (process.platform !== 'win32') signalGroup('SIGTERM');
+    else if (child.connected) child.send({ type: 'ownclass.shutdown' }, () => {});
+    else taskkill(false);
   });
 }
 
@@ -230,6 +219,7 @@ export class OpsServiceSupervisor {
   }
 
   getStatus() {
+    const { opsAccessToken, ...displayConfig } = this.config;
     const running = this.isRunning();
     const webRunning = Boolean(this.webProc && this.webProc.exitCode === null);
     const port = Number(this.config.port || 8787);
@@ -244,8 +234,8 @@ export class OpsServiceSupervisor {
       startedAt: running ? this.startedAt : null,
       activeTask: this.activeTask,
       config: {
-        ...this.config,
-        opsAccessTokenMasked: this.config.opsAccessToken
+        ...displayConfig,
+        opsAccessTokenMasked: opsAccessToken
           ? `${this.config.opsAccessToken.slice(0, 4)}••••${this.config.opsAccessToken.slice(-4)}`
           : '',
       },
@@ -497,7 +487,8 @@ export class OpsServiceSupervisor {
       cwd: this.projectRoot,
       env,
       detached: process.platform !== 'win32',
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      windowsHide: true,
     });
     this.serverProc = srv;
     this.startedAt = new Date().toISOString();
@@ -555,11 +546,7 @@ export class OpsServiceSupervisor {
   async stopService() {
     const pWeb = this.webProc;
     const pSrv = this.serverProc;
-    this.webProc = null;
-    this.serverProc = null;
-    this.startedAt = null;
-    if (pWeb) await terminateChildGracefully(pWeb);
-    if (pSrv) await terminateChildGracefully(pSrv);
+    await Promise.all([terminateChildGracefully(pWeb), terminateChildGracefully(pSrv)]);
     this.appendLog('SYS', '■ 服务已安全停止。');
     return this.getStatus();
   }
@@ -578,21 +565,15 @@ export class OpsServiceSupervisor {
   }
 }
 
-export function browseDirectories(projectRoot, requestedDir) {
-  if (process.platform === 'win32' && requestedDir === '__DRIVES__') {
-    const drives = [];
-    for (let code = 67; code <= 90; code++) {
-      const letter = `${String.fromCharCode(code)}:\\`;
-      if (fs.existsSync(letter)) drives.push({ name: letter, path: letter, hasTutorDb: false, hasOwnclassDb: false });
-    }
-    return { current: '此电脑', parent: null, entries: drives };
+export function browseDirectories(projectRoot, requestedDir, allowedRoots) {
+  const roots = allowedRoots.filter(dir => fs.existsSync(dir)).map(dir => fs.realpathSync(dir));
+  if (!requestedDir) {
+    return { current: '', parent: null, entries: [...new Set(roots)].map(dir => ({ name: dir, path: dir })) };
   }
-
-  const target = requestedDir ? path.resolve(projectRoot, requestedDir) : projectRoot;
-  if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
-    throw new Error(`目录不存在: ${target}`);
-  }
-  const parent = path.dirname(target) !== target ? path.dirname(target) : process.platform === 'win32' ? '__DRIVES__' : null;
+  const target = fs.realpathSync(path.resolve(projectRoot, requestedDir));
+  const root = roots.find(dir => dir === target || target.startsWith(dir + path.sep));
+  if (!root || !fs.statSync(target).isDirectory()) throw new Error('仅可浏览已配置的数据与备份目录。');
+  const parent = root === target ? null : path.dirname(target);
   const entries = [];
   for (const ent of fs.readdirSync(target, { withFileTypes: true })) {
     if (!ent.isDirectory()) continue;

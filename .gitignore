@@ -1,0 +1,31 @@
+node_modules/
+dist/
+packages/*/dist/
+packages/kits/*/dist/
+apps/*/dist/
+extensions/*/dist/
+coverage/
+
+# 本地运行态数据库、备份快照与运维密钥
+data/
+data-v3/
+ops-data/
+*.db
+*.db-wal
+*.db-shm
+*.db.lock
+secret.key
+.env
+.env.*
+
+# 本地 AI 客户端环境配置（含本机绝对路径，保留在本地磁盘但避免提交冲突）
+.codex/
+.agents/
+.workbuddy-ai/
+
+# Repowise 本地索引缓存忽略，仅保留团队共享的架构治理规则文件
+/.repowise/*
+!/.repowise/decisions.yaml
+!/.repowise/components.yaml
+!/.repowise/policies.yaml
+!/.repowise/teams.yaml

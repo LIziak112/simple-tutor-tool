@@ -84,6 +84,11 @@ function isSafeArtifactId(id: string): boolean {
   return SAFE_ARTIFACT_ID_RE.test(id) && !id.includes('..') && !id.includes('/') && !id.includes('\\');
 }
 
+export function deriveInkArtifactId(namespaceId: string, contentHash: string): ArtifactId {
+  const tenantHash = crypto.createHash('sha256').update(`${namespaceId}\0${contentHash}`).digest('hex').slice(0, 24);
+  return `ink_${tenantHash}` as ArtifactId;
+}
+
 function isValidStroke(raw: unknown, pointBudget: { total: number }): raw is InkStroke {
   if (!isPlainRecord(raw)) return false;
   if (raw['tool'] !== 'pen' && raw['tool'] !== 'highlighter') return false;
@@ -292,12 +297,9 @@ export class InkArtifactDriver implements ArtifactDriver {
     const gzipped = zlib.gzipSync(Buffer.from(serialized, 'utf8'));
 
     // M-1 FIX: Tenant-scoped derived artifactId prevents cross-tenant revision oracle
-    const tenantHash = crypto
-      .createHash('sha256')
-      .update(`${input.actor.namespaceId}\0${contentHash}`)
-      .digest('hex')
-      .slice(0, 24);
-    const artifactId = (input.existingArtifactId ?? `ink_${tenantHash}`) as ArtifactId;
+    const artifactId = input.existingArtifactId !== undefined
+      ? input.existingArtifactId as ArtifactId
+      : deriveInkArtifactId(input.actor.namespaceId, contentHash);
 
     // M-1 FIX: Bounded retry loop on EEXIST for concurrent writers
     let writtenRevision = 0;

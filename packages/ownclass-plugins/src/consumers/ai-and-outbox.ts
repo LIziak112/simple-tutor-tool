@@ -41,7 +41,11 @@ export async function processNextAiEvalJob(
   provider: AiGraderProvider,
   context: { readonly stemMd: string; readonly studentSummary: string; readonly referenceSolution?: string }
 ): Promise<Result<{ readonly committed: boolean }>> {
-  const lease = app.kernel.leaseJob(jobId);
+  const leaseResult = await app.kernel.withCommitVisiblePersistence(() => ({
+    ok: true as const,
+    value: app.kernel.subsystems.leaseJob(jobId),
+  }));
+  const lease = leaseResult.value;
   if (!lease) {
     return {
       ok: false,
@@ -77,8 +81,7 @@ export async function processNextAiEvalJob(
     return { ok: true, value: { committed: true } };
   } catch (err) {
     // Permanent failure -> kernel records unscorable fallback & clears hasPendingEval
-    await app.kernel.subsystems.failJob(jobId, lease.executionId, true);
-    app.kernel.store.persist(app.kernel.engine, app.kernel.subsystems);
+    await app.kernel.withCommitVisiblePersistence(() => app.kernel.subsystems.failJob(jobId, lease.executionId, true));
     return { ok: true, value: { committed: false } };
   }
 }

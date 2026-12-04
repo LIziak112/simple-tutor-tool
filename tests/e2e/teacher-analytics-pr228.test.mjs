@@ -9,6 +9,7 @@ import test from 'node:test';
 import {
   analyticsOverviewDataSchema, analyticsQuestionsDataSchema, analyticsStudentDataSchema,
 } from '@tutor/contract';
+import { stopIpcServer } from './fixtures/stop-ipc-server.mjs';
 
 const initialTime = '2026-11-01T16:00:00.000Z';
 const serverEntry = new URL('./fixtures/pr228-analytics-server.mjs', import.meta.url);
@@ -29,20 +30,6 @@ async function fixture(t) {
   let child;
   let address;
 
-  async function stop() {
-    if (!child) return;
-    const current = child;
-    child = undefined;
-    if (current.exitCode !== null || current.signalCode !== null) return;
-    const exited = once(current, 'exit', { signal: AbortSignal.timeout(5000) });
-    current.kill('SIGTERM');
-    try {
-      assert.deepEqual(await exited, [0, null], 'server must close SQLite before restart');
-    } finally {
-      if (current.exitCode === null && current.signalCode === null) current.kill('SIGKILL');
-    }
-  }
-
   async function start() {
     child = fork(serverEntry, [], {
       execArgv: [],
@@ -58,7 +45,7 @@ async function fixture(t) {
   }
 
   t.after(async () => {
-    try { await stop(); } finally { await rm(dir, { recursive: true, force: true }); }
+    try { await stopIpcServer(child); } finally { await rm(dir, { recursive: true, force: true }); }
   });
   await start();
 
@@ -73,7 +60,7 @@ async function fixture(t) {
   async function acrossRestart(read) {
     const originalProcess = child;
     const before = await read();
-    await stop();
+    await stopIpcServer(child);
     assert.equal(originalProcess.exitCode, 0);
     await start();
     assert.notEqual(child.pid, originalProcess.pid);

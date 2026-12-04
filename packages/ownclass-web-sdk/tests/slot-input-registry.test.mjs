@@ -8,6 +8,18 @@ import {
   toggleMultiChoiceValue,
 } from '../dist/index.js';
 
+test('slot metadata preserves blank options and removes only blank knowledge entries', () => {
+  const kind = 'ownclass.question.multi';
+  const values = [null, '  ', ' A ', 2, ' A ', ''];
+  const meta = parseQuestionSlotMeta({ kind, publicPayload: { options: values, knowledge: values } });
+  assert.deepEqual(meta.options, ['  ', ' A ', ' A ', '']);
+  assert.deepEqual(meta.knowledge, [' A ', ' A ']);
+
+  const malformed = parseQuestionSlotMeta({ kind, publicPayload: { options: 'A', knowledge: {} } });
+  assert.deepEqual(malformed.options, []);
+  assert.deepEqual(malformed.knowledge, []);
+});
+
 test('SlotInputRegistry: priority dispatch, canonical multi/response meta, and case-insensitive toggleMultiChoiceValue', () => {
   const reg = new SlotInputRegistry();
   reg.register({

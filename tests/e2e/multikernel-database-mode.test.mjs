@@ -117,7 +117,7 @@ for (const [label, mode] of [
 
 for (const [label, companionPrefix, mode] of [
   ['database path', 'class', dir => ({ databasePath: path.join(dir, 'class.sqlite'), dbPath: ':memory:' })],
-  ['SQLite disk URI', 'file:class', () => ({ dbPath: 'file:class.sqlite?mode=rwc' })],
+  ['SQLite disk URI', 'class', () => ({ dbPath: 'file:class.sqlite?mode=rwc' })],
 ]) {
   test(`explicit ${label} persists across restart`, async t => {
     const dir = useTemporaryCwd(t, 'ownclass-db-persistent-');

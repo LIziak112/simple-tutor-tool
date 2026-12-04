@@ -43,6 +43,7 @@ const recordSchema = z.strictObject({
   task: aiAttemptReviewTaskPublicSchema, snapshot: aiAttemptReviewSnapshotSchema,
   result: aiAttemptReviewReportSchema.nullable(), lease: leaseSchema.nullable(), receipt: receiptSchema.nullable(),
 });
+export { recordSchema as attemptReviewRecordSchema };
 type RecordRow = z.infer<typeof recordSchema>;
 type LearningRun = Awaited<ReturnType<typeof readStudentLearning>>[number];
 const cursorSchema = z.strictObject({ at: isoSchema, id: idSchema });

@@ -253,13 +253,16 @@ test('Plane 2 Runtime Closed-Loop E2E: Outbox->Cognitive sync, memory user_edit 
     });
     assert.equal(eraseRes.status, 200);
 
-    // Student 2's memories, chat transcripts, and trails are all purged immediately
-    const s2MemAfterErase = await (await srv.app.request('/api/v3/cognitive/memories', { method: 'GET', headers: s2Headers })).json();
-    assert.equal(s2MemAfterErase.value.memories.length, 0);
-    const s2ChatsAfterErase = await (await srv.app.request('/api/v3/cognitive/chats', { method: 'GET', headers: s2Headers })).json();
-    assert.equal(s2ChatsAfterErase.value.transcriptIds.length, 0);
-    const s2TrailsAfterErase = await (await srv.app.request('/api/v3/cognitive/trails', { method: 'GET', headers: s2Headers })).json();
-    assert.equal(s2TrailsAfterErase.value.trails.length, 0);
+    const assertPurged = async () => {
+      assert.equal(srv.cognitiveStore.queryResolvedMemories('default', run2.learnerOpaqueId).length, 0);
+      assert.equal(srv.cognitiveStore.listChatTranscripts('default', run2.learnerOpaqueId).length, 0);
+      assert.equal(srv.cognitiveStore.listExplorationTrails('default', run2.learnerOpaqueId).length, 0);
+      for (const part of ['memories', 'chats', 'trails']) {
+        const response = await srv.app.request(`/api/v3/cognitive/${part}`, { headers: s2Headers });
+        assert.equal(response.status, 401);
+      }
+    };
+    await assertPurged();
 
     // Restore the OLD backup (which contained Student 2's data AND before Student 1's projection rebuild)
     const restoreRes = await srv.app.request('/api/admin/restore', {
@@ -279,13 +282,7 @@ test('Plane 2 Runtime Closed-Loop E2E: Outbox->Cognitive sync, memory user_edit 
     assert.equal(mem1PostRestore.value.memories[0].content, 'Student refined note for m1');
     assert.equal(mem1PostRestore.value.memories[0].userEdited, true);
 
-    // Verify Student 2 NEVER resurrects after restoring old backup + projection rebuild!
-    const s2MemPostRestore = await (await srv.app.request('/api/v3/cognitive/memories', { method: 'GET', headers: s2Headers })).json();
-    assert.equal(s2MemPostRestore.value.memories.length, 0);
-    const s2ChatsPostRestore = await (await srv.app.request('/api/v3/cognitive/chats', { method: 'GET', headers: s2Headers })).json();
-    assert.equal(s2ChatsPostRestore.value.transcriptIds.length, 0);
-    const s2TrailsPostRestore = await (await srv.app.request('/api/v3/cognitive/trails', { method: 'GET', headers: s2Headers })).json();
-    assert.equal(s2TrailsPostRestore.value.trails.length, 0);
+    await assertPurged();
 
     // 6. ITT Experiment Write + Read HTTP Loop
     for (let i = 1; i <= 5; i++) {

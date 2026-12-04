@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import { effectiveOrderingQuestion } from './ordering-review-policy.js';
+import { effectiveOrderingQuestion, isOrderingQuestion } from './ordering-review-policy.js';
 import type { ActorContext, DirectDeliveryPayload, DeliveryPayload, ProjectedNodeView, RunId } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
@@ -9,42 +9,42 @@ import {
   type StudentRecordsQuery, type WrongQuestionsQuery, type StudentQuestionReviewFact,
 } from '@tutor/contract';
 import { runIdToUuid } from './contract-dto-builders.js';
-import { frozenQuestionRevision, questionOriginsForRun } from './learning-question-origin.js';
+import { frozenQuestionRevision, questionOriginsForRun, readLearningQuestionSources } from './learning-question-origin.js';
 import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
 
-import { readLegacyRunFocus, readQuestionCorrection, readQuestionLearning } from './host-question-learning.js';
+import { readLearningFactsForRuns, readQuestionCorrection } from './host-question-learning.js';
+import { readLearningRunOrigins } from './learning-run-origins.js';
 
 export type AuthorizeLearningRead = (actor: ActorContext, runId: RunId) => Promise<boolean>;
-const originSchema = z.object({
-  source_type: z.enum(['assignment', 'course', 'wrong']), assignment_id: z.string().nullable(), assignment_title: z.string().nullable(),
-  course_id: z.string().nullable(), course_name: z.string().nullable(), unit_id: z.string().nullable(), unit_title: z.string().nullable(),
-  attempt_no: z.number().int().positive(), started_at: z.string(), submitted_at: z.string().nullable(),
-});
 const outcomeSchema = z.enum(['correct', 'incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable']).optional();
 
 export async function readStudentLearning(
   handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, authorize: AuthorizeLearningRead,
   attemptRefs?: ReadonlySet<string>,
 ) {
-  // The snapshot supplies candidate anchors only; all learner-visible content and verdicts come from authorized projections.
-  const candidates = handle.app.kernel.engine.exportPersistenceSnapshot().runs.filter(r => r.anchor.namespaceId === actor.namespaceId && r.anchor.learnerId === actor.principalId);
-  const runs = [];
-  for (const candidate of candidates) {
-    const anchor = candidate.anchor;
+  const engine = handle.app.kernel.engine;
+  const authorized = [];
+  for (const anchor of [...engine.readRunAnchors(actor.namespaceId, actor.principalId)]) {
     if (attemptRefs && !attemptRefs.has(anchor.runId) && !attemptRefs.has(runIdToUuid(anchor.runId))) continue;
     if (!await authorize(actor, anchor.runId)) continue;
-    const result = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, anchor.runId);
+    const result = await engine.getAuthorizedRunBootstrap(actor, anchor.runId);
     if (!result.ok) {
-      if (result.error.code === 'UNAUTHORIZED') continue;
+      if (result.error.code === 'UNAUTHORIZED' || !engine.getRunAnchor(anchor.runId)) continue;
       throw new Error(result.error.message);
     }
-    const { view, spec, publicItems } = result.value;
-    const origin = originSchema.optional().parse(db.prepare(`SELECT h.*, a.title AS assignment_title, c.title AS course_name, u.title AS unit_title
-      FROM host_learning_attempts h LEFT JOIN host_assignments a ON a.namespace_id=h.namespace_id AND a.id=h.assignment_id
-      LEFT JOIN host_courses c ON c.namespace_id=h.namespace_id AND c.course_id=h.course_id
-      LEFT JOIN host_library_units u ON u.namespace_id=h.namespace_id AND u.id=h.unit_id
-      WHERE h.namespace_id=? AND h.run_id=? AND h.student_id=?`).get(actor.namespaceId, anchor.runId, actor.principalId));
-    const questionOrigins = questionOriginsForRun(handle, db, actor, anchor.runId, spec, publicItems, origin);
+    authorized.push({ anchor, bootstrap: result.value });
+  }
+  const anchors = authorized.map(({ anchor }) => anchor);
+  const { runFocus, questionLearning } = readLearningFactsForRuns(db, actor.namespaceId, anchors.map(anchor => anchor.runId));
+  const origins = readLearningRunOrigins(db, actor.namespaceId, anchors);
+  const questionSources = readLearningQuestionSources(db, actor.namespaceId,
+    authorized.map(({ anchor, bootstrap }) => ({ runId: anchor.runId, spec: bootstrap.spec })), origins);
+  const runs = [];
+  for (const { anchor, bootstrap } of authorized) {
+    if (!engine.getRunAnchor(anchor.runId)) continue;
+    const { view, spec, publicItems } = bootstrap;
+    const origin = origins.get(anchor.runId);
+    const questionOrigins = questionOriginsForRun(handle, questionSources, actor, anchor.runId, spec, publicItems, origin);
     const nodes = spec.nodes.flatMap(node => {
       const projected = view.nodes?.[node.nodeId];
       if (!projected) return [];
@@ -58,7 +58,7 @@ export async function readStudentLearning(
       const questionOrigin = questionOrigins.get(node.nodeId);
       return [{ nodeId: node.nodeId, questionKey: questionOrigin?.questionKey ?? `${anchor.runId}:${node.nodeId}`, questionOrigin,
         projected, question, revision: item ? frozenQuestionRevision(anchor.runId, node.nodeId, item.itemId, item.version) : null,
-        latest, materialRefs: node.materialRefs, learning: readQuestionLearning(db, { namespaceId: actor.namespaceId, runId: anchor.runId, nodeId: node.nodeId }), outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']) }];
+        latest, materialRefs: node.materialRefs, learning: questionLearning(anchor.runId, node.nodeId), outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']) }];
     });
     const deliveryTimes = nodes.flatMap(n => n.projected.attempts?.flatMap(a => a.deliveries.map(d => d.recordedAt)) ?? []);
     const lastActivityAt = [anchor.createdAt, ...(origin?.submitted_at ? [origin.submitted_at] : []), ...deliveryTimes].sort().at(-1) ?? anchor.createdAt;
@@ -74,15 +74,15 @@ export async function readStudentLearning(
     };
     const summary = view.summary;
     const migrated = anchor.specId.startsWith('v2_frozen_');
-    const usesFrozenReview = migrated || nodes.some(n => n.question?.type === 'ordering' && n.question.gradingPolicy !== undefined);
+    const usesFrozenReview = migrated || nodes.some(n => isOrderingQuestion(n.question) && n.question.gradingPolicy !== undefined);
     const unresolved = nodes.filter(n => n.latest?.entries.some(e => e.payload.kind !== 'explicit_blank') && n.outcome === undefined);
     const selfPending = unresolved.filter(n => n.question?.gradingPolicy === 'reference_self').length;
     const teacherPending = unresolved.filter(n => n.question?.gradingPolicy !== 'reference_self').length;
     const objective = summary?.breakdown.objectiveCorrect ?? 0;
     const selfCorrect = summary?.breakdown.selfAuthoredPassed ?? 0;
     const waitingForTeacher = !migrated && submittedAt !== null && summary !== undefined && unresolved.length === 0
-      && nodes.some(n => n.question?.type === 'ordering' && n.question.gradingPolicy === 'reference_self')
-      && (await readReleasedHistoricalReview(handle, actor, anchor.runId, result.value)).outcomes
+      && nodes.some(n => isOrderingQuestion(n.question) && n.question.gradingPolicy === 'reference_self')
+      && (await readReleasedHistoricalReview(handle, actor, anchor.runId, bootstrap)).outcomes
         .some(row => row.public.selfReview !== null && row.public.teacherMark === null);
     const hasFinal = usesFrozenReview ? unresolved.length === 0 && !waitingForTeacher
       && !nodes.some(n => n.question?.gradingPolicy === 'reference_self'
@@ -97,9 +97,10 @@ export async function readStudentLearning(
         pendingCount: usesFrozenReview ? teacherPending : summary.breakdown.pendingEval, pendingSelfReviewCount: usesFrozenReview ? selfPending : 0 } : null,
       answerProgress: { answeredCount: view.progress?.submittedNodes ?? 0, totalCount: view.progress?.totalRequiredNodes ?? spec.nodes.filter(n => n.completionRole === 'required').length },
       pendingCount: !submittedAt ? 0 : released ? usesFrozenReview ? teacherPending : summary.breakdown.pendingEval : null,
-      answersReleased: !submittedAt || released, startedAt: origin?.started_at ?? anchor.createdAt, submittedAt, lastActivityAt,
+      answersReleased: released || (!submittedAt && summary !== undefined && nodes.some(node => node.projected.feedback !== undefined)),
+      startedAt: origin?.started_at ?? anchor.createdAt, submittedAt, lastActivityAt,
     };
-    runs.push({ source, record, nodes, publicItems, released, deadlinePassed: view.deadlinePassed, time: readLegacyRunFocus(db, actor.namespaceId, anchor.runId) });
+    runs.push({ source, record, nodes, publicItems, released, deadlinePassed: view.deadlinePassed, time: runFocus.get(anchor.runId) });
   }
   return runs;
 }
@@ -111,7 +112,7 @@ export function studentQuestionReviewFacts(db: Database.Database, namespaceId: s
     if (!node.question || !node.projected.active) return [];
     const scope = { namespaceId, runId: run.record.runId, nodeId: node.nodeId };
     return [{
-      nodeId: node.nodeId, questionNo: index + 1, stemMd: node.question.stemMd.slice(0, 120),
+      nodeId: node.nodeId, questionNo: index + 1, stemMd: node.question.stemMd,
       studentFlag: node.learning.studentFlag, canFlag: run.record.status === 'draft' && !run.deadlinePassed,
       canCorrect: run.released && node.latest !== undefined, correction: readQuestionCorrection(db, scope),
     }];

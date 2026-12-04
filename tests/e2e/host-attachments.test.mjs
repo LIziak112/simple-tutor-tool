@@ -92,7 +92,7 @@ test('teacher namespace and live course-member visibility gates apply to every s
   await f.json(foreign.cookie, `/api/teacher/attachments/${visible.id}`, undefined, 200, 'DELETE'); await f.file(f.owner, visible.id);
   await f.json(f.owner.cookie, `/api/teacher/attachments/${visible.id}`, { visibility: 'teacher_only' }, 200, 'PATCH'); await f.file(learner, visible.id, 'student', 404);
   await f.json(f.owner.cookie, `/api/teacher/attachments/${visible.id}`, { visibility: 'students' }, 200, 'PATCH');
-  f.pref(f.owner, learner.subjectId, 'student_meta', { archived: true }); await f.file(learner, visible.id, 'student', 404); await f.json(learner.cookie, `/api/student/courses/${course.id}/attachments`, undefined, 404);
+  f.pref(f.owner, learner.subjectId, 'student_meta', { archived: true }); await f.file(learner, visible.id, 'student', 401); await f.json(learner.cookie, `/api/student/courses/${course.id}/attachments`, undefined, 401);
   f.pref(f.owner, learner.subjectId, 'student_meta', { archived: false }); f.pref(f.owner, course.id, 'course_meta', { archivedAt: stamp }); await f.file(learner, visible.id, 'student', 404);
   f.pref(f.owner, course.id, 'course_meta', {}); await f.file(learner, visible.id, 'student');
   f.server.handle.app.kernel.store.db.prepare('DELETE FROM host_course_members WHERE namespace_id=? AND course_id=? AND student_id=?').run(f.owner.namespaceId, course.id, learner.subjectId);

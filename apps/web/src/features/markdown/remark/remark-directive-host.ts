@@ -52,37 +52,45 @@ interface DirectiveCounters {
   global: number;
 }
 
+function numberDirective(
+  node: DirectiveNode,
+  counters: DirectiveCounters,
+): Record<string, string | number> {
+  const props: Record<string, string | number> = { directive: node.name };
+
+  if (node.type !== "textDirective") {
+    counters.global += 1;
+    props.dindex = counters.global;
+  }
+
+  if (node.name === "question") {
+    counters.question += 1;
+    counters.hint = 0;
+    counters.blank = 0;
+    props.index = counters.question;
+  } else if (node.name === "hint") {
+    if (counters.question > 0) {
+      counters.hint += 1;
+      props.index = counters.hint;
+    }
+  } else if (node.name === "blank") {
+    counters.blank += 1;
+    props.index = counters.blank;
+  } else if (node.name === "steps") {
+    counters.step = 0;
+  } else if (node.name === "step") {
+    counters.step += 1;
+    props.index = counters.step;
+  }
+  return props;
+}
+
 function annotate(
   node: DirectiveNode,
   counters: DirectiveCounters,
 ): DirectiveCounters {
   const next: DirectiveCounters = { ...counters };
-  const props: Record<string, string | number> = { directive: node.name };
-
-  if (node.type !== "textDirective") {
-    next.global += 1;
-    props.dindex = next.global;
-  }
-
-  if (node.name === "question") {
-    next.question += 1;
-    next.hint = 0;
-    next.blank = 0;
-    props.index = next.question;
-  } else if (node.name === "hint") {
-    if (counters.question > 0) {
-      next.hint += 1;
-      props.index = next.hint;
-    }
-  } else if (node.name === "blank") {
-    next.blank += 1;
-    props.index = next.blank;
-  } else if (node.name === "steps") {
-    next.step = 0;
-  } else if (node.name === "step") {
-    next.step += 1;
-    props.index = next.step;
-  }
+  const props = numberDirective(node, next);
 
   for (const [key, value] of Object.entries(node.attributes ?? {})) {
     if (key === "class" || key === "id") continue; // class 走 dclass；id 被 sanitize 视为 clobber 属性，不透传

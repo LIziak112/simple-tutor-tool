@@ -1,4 +1,5 @@
 import { lookup } from 'node:dns';
+import { lookup as lookupAll } from 'node:dns/promises';
 import { request } from 'node:https';
 import net from 'node:net';
 import { z } from 'zod';
@@ -11,13 +12,14 @@ import {
 function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split('.').map((n) => Number(n));
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts as [number, number, number, number];
+  const [a = 0, b = 0, c = 0] = parts;
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
   if (a === 169 && b === 254) return true; // link-local / cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
-  if (a === 192 && b === 0) return true;
+  if (a === 192 && b === 0) return true; // Includes TEST-NET-1.
+  if ((a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113)) return true;
   if (a === 198 && (b === 18 || b === 19)) return true;
   if (a >= 224) return true; // multicast & reserved
   return false;
@@ -74,8 +76,16 @@ function isPrivateIpv6(ip: string): boolean {
     const d = g[7]! & 0xff;
     return isPrivateIpv4(`${a}.${b}.${c}.${d}`);
   }
+  if (g[0] === 0x2001 && g[1]! < 0x0200) return true; // IETF protocol assignments, including benchmarking and ORCHID.
+  if (g[4] === 0x0000 || g[4] === 0x0200) {
+    if (g[5] === 0x5efe) {
+      const high = g[6]!;
+      const low = g[7]!;
+      if (isPrivateIpv4(`${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`)) return true;
+    }
+  }
   // Only globally routed unicast blocks, excluding transition mechanisms.
-  return (g[0]! & 0xe000) !== 0x2000 || g[0] === 0x2002 || (g[0] === 0x2001 && g[1] === 0);
+  return (g[0]! & 0xe000) !== 0x2000 || g[0] === 0x2002;
 }
 
 export function isAllowedHttpsUrl(raw: string): boolean {
@@ -113,29 +123,44 @@ function isAllowedAddress(ip: string): boolean {
 }
 
 const guardedLookup: net.LookupFunction = (hostname, options, callback) => {
-  lookup(hostname, { ...options, all: true }, (error, addresses) => {
+  lookup(hostname, { all: true }, (error, addresses) => {
     if (error) return callback(error, '', 0);
-    const allowed = addresses.filter(({ address }) => isAllowedAddress(address));
-    const first = allowed[0];
-    if (!first) return callback(new Error('Blocked AI provider address'), '', 0);
-    if (options.all) return callback(null, allowed);
+    const first = addresses[0];
+    if (!first || addresses.some(({ address }) => !isAllowedAddress(address))) {
+      return callback(new Error('Blocked AI provider address'), '', 0);
+    }
+    if (options.all) return callback(null, addresses);
     callback(null, first.address, first.family);
   });
 };
 
+export async function resolvesToPublicAddresses(raw: string): Promise<boolean> {
+  if (!isAllowedHttpsUrl(raw)) return false;
+  const hostname = new URL(raw).hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(hostname)) return true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), AI_CONNECTION_TEST_TIMEOUT_MS); });
+    return await Promise.race([deadline, lookupAll(hostname, { all: true }).then(addresses =>
+      addresses.length > 0 && addresses.every(({ address }) => isAllowedAddress(address)))]);
+  } catch { return false; }
+  finally { clearTimeout(timer); }
+}
+
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
-function requestProviderJson(baseUrl: string, apiKey: string, model?: string): Promise<unknown> {
+function requestProviderJson(baseUrl: string, apiKey: string, completion?: { model: string; prompt: string; maxTokens: number; signal?: AbortSignal }): Promise<unknown> {
   if (!isAllowedHttpsUrl(baseUrl)) return Promise.reject(new Error('Invalid AI provider address'));
   const url = new URL(baseUrl);
-  url.pathname = url.pathname.replace(/\/+$/, '') + (model === undefined ? '/models' : '/chat/completions');
-  const payload = model === undefined ? undefined : JSON.stringify({
-    model,
-    messages: [{ role: 'user', content: 'Reply with OK.' }],
-    max_tokens: 16,
+  url.pathname = url.pathname.replace(/\/+$/, '') + (completion === undefined ? '/models' : '/chat/completions');
+  const payload = completion === undefined ? undefined : JSON.stringify({
+    model: completion.model,
+    messages: [{ role: 'user', content: completion.prompt }],
+    max_tokens: completion.maxTokens,
     stream: false,
   });
-  const signal = AbortSignal.timeout(AI_CONNECTION_TEST_TIMEOUT_MS);
+  const signal = completion?.signal === undefined ? AbortSignal.timeout(AI_CONNECTION_TEST_TIMEOUT_MS)
+    : AbortSignal.any([completion.signal, AbortSignal.timeout(45_000)]);
   return new Promise((resolve, reject) => {
     // The addresses checked by guardedLookup are the ones passed to the socket.
     const outgoing = request(url, {
@@ -194,8 +219,13 @@ export async function fetchDiagnosticModels(baseUrl: string, apiKey: string): Pr
 
 export async function testDiagnosticModel(baseUrl: string, apiKey: string, model: string): Promise<boolean> {
   try {
-    return providerReplySchema.safeParse(await requestProviderJson(baseUrl, apiKey, model)).success;
+    return providerReplySchema.safeParse(await requestProviderJson(baseUrl, apiKey, { model, prompt: 'Reply with OK.', maxTokens: 16 })).success;
   } catch {
     return false;
   }
+}
+
+export async function completeProviderPrompt(baseUrl: string, apiKey: string, model: string, prompt: string, signal: AbortSignal): Promise<string> {
+  const reply = providerReplySchema.parse(await requestProviderJson(baseUrl, apiKey, { model, prompt, maxTokens: 2048, signal }));
+  return reply.choices[0]!.message.content;
 }

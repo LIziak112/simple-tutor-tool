@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { memoSchema, memoListDataSchema, kernelAssignmentAttemptSchema } from '@tutor/contract';
+import { memoSchema, memoListDataSchema, kernelAssignmentAttemptSchema, personalSessionDataSchema } from '@tutor/contract';
 import { createOwnClassV3Server } from '../../apps/server/src/v3-app.js';
 
 const PASSWORD = 'MemoFixture-only-123!';
@@ -172,13 +172,22 @@ describe('MCP add_memo shared Host persistence', { timeout: 30_000 }, () => {
   });
 
   it('binds personal MCP to its learner rather than the owner or a second student', async () => {
-    const owner = server.sessionStore.findByToken(teacher.split('=')[1] ?? ''); if (!owner) throw new Error('Missing owner session');
-    server.handle.app.kernel.store.db.prepare("INSERT INTO host_kv_prefs(namespace_id,scope_id,pref_key,value_json,updated_at) VALUES (?,?,'account_kind','\"personal\"',?)").run(owner.namespaceId, owner.subjectId, '2026-11-27T12:00:00Z');
-    const memo = await create({ text: 'Personal memo' }, alice, '/mcp/personal');
-    expect((await list()).some(entry => entry.id === memo.id && entry.source === 'agent')).toBe(true);
+    const inviteCode = randomUUID();
+    await request(teacher, '/api/admin/settings', { personalInviteCode: inviteCode }, 200, 'PATCH');
+    const registration = await request('', '/api/public/personal/register', { loginName: 'memo_personal', password: PASSWORD, inviteCode }, 201);
+    const pair = await payload(registration, personalSessionDataSchema);
+    const auth = registration.headers.getSetCookie().find(value => value.startsWith('tutor_student_session='))?.split(';')[0];
+    if (!auth) throw new Error('Missing personal learner session');
+    const connection = await payload(await request(auth, '/api/student/ai/connections', { channel: 'mcp' }, 201), connectionSchema);
+    const personal = { id: pair.student.id, cookie: auth, connection };
+    const memo = await create({ text: 'Personal memo' }, personal, '/mcp/personal');
+    expect((await list(personal)).some(entry => entry.id === memo.id && entry.source === 'agent')).toBe(true);
+    expect(await list(alice)).toEqual([]);
     await expect(withClient(bob.connection.credential.token, client => client.listTools(), '/mcp/personal')).rejects.toThrow();
-    await expect(withClient(alice.connection.credential.token, client => client.listTools(), '/mcp/student')).rejects.toThrow();
-    expect(z.object({ owner_principal_id: z.string() }).parse(server.handle.app.kernel.store.db.prepare('SELECT owner_principal_id FROM host_memos WHERE memo_id=?').get(memo.id)).owner_principal_id).toBe(alice.id);
+    await expect(withClient(connection.credential.token, client => client.listTools(), '/mcp/student')).rejects.toThrow();
+    const memoOwner = z.object({ owner_principal_id: z.string() }).parse(server.handle.app.kernel.store.db.prepare('SELECT owner_principal_id FROM host_memos WHERE memo_id=?').get(memo.id));
+    expect(memoOwner.owner_principal_id).toBe(personal.id);
+    expect(memoOwner.owner_principal_id).not.toBe(pair.teacher.id);
   });
 
   it('never resurrects a deleted operation across signed restore and restart', async () => {
@@ -192,10 +201,24 @@ describe('MCP add_memo shared Host persistence', { timeout: 30_000 }, () => {
 
   it('replays subject erasure for agent memos and operation tombstones after signed restore', async () => {
     const args = { text: 'Erase once', operationId: randomUUID() }; await create(args); const survivor = await create({ text: 'Other owner' }, bob); const bytes = await backup();
-    const binding = z.object({ actor_opaque_id: z.string() }).parse(server.handle.app.kernel.store.db.prepare('SELECT actor_opaque_id FROM principal_bindings WHERE principal_id=?').get(alice.id));
+    const binding = z.object({ namespace_id: z.string(), actor_opaque_id: z.string() })
+      .parse(server.handle.app.kernel.store.db.prepare('SELECT namespace_id, actor_opaque_id FROM principal_bindings WHERE principal_id=?').get(alice.id));
     await request(teacher, '/api/v3/authority/erasure', { eraseOpId: `memo_${randomUUID()}`, scope: { scope: 'subject', learnerOpaqueId: binding.actor_opaque_id } });
-    await restore(bytes); expect(await list()).toEqual([]); expect((await list(bob)).map(memo => memo.id)).toEqual([survivor.id]);
-    expect(JSON.stringify(await invoke(args))).toContain('MEMO_STALE_UPLOAD');
+    await restore(bytes);
+    await request(alice.cookie, '/api/student/memos', undefined, 401);
+    await expect(invoke(args)).rejects.toThrow();
+    expect((await list(bob)).map(memo => memo.id)).toEqual([survivor.id]);
+
+    const now = new Date().toISOString();
+    server.handle.app.kernel.store.db.prepare(`INSERT INTO host_students
+      (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(alice.id, binding.namespace_id, 'Returning learner', randomUUID(), '2099-01-01T00:00:00.000Z', now);
+    const session = server.sessionStore.createSession({ subjectType: 'student', subjectId: alice.id, namespaceId: binding.namespace_id, nowIso: now });
+    const auth = `tutor_student_session=${session.token}`;
+    const connection = await payload(await request(auth, '/api/student/ai/connections', { channel: 'mcp' }, 201), connectionSchema);
+    const reenrolled = { id: alice.id, cookie: auth, connection };
+    expect(await list(reenrolled)).toEqual([]);
+    expect(JSON.stringify(await invoke(args, reenrolled))).toContain('MEMO_STALE_UPLOAD');
   });
 
   it.each(['erasure', 'incarnation'])('rejects an authorized snapshot across an async %s boundary', async boundary => {
@@ -220,8 +243,15 @@ describe('MCP add_memo shared Host persistence', { timeout: 30_000 }, () => {
     try {
       const denied = await invoke({ text: 'Must not enter a new erasure generation', anchor: origin.anchor });
       expect(boundaryError).toBeUndefined();
-      expect(denied.isError).toBe(true); expect(JSON.stringify(denied)).toContain('MEMO_CONTEXT_CHANGED'); expect(erased).toBe(true);
-      expect((await list()).map(memo => memo.text)).toEqual(boundary === 'erasure' ? [] : ['Bind learner for erasure']);
+      expect(denied.isError).toBe(true); expect(erased).toBe(true);
+      if (boundary === 'erasure') {
+        expect(JSON.stringify(denied)).toContain('MEMO_SOURCE_NOT_FOUND');
+        await request(alice.cookie, '/api/student/memos', undefined, 401);
+        expect(server.handle.app.kernel.store.db.prepare('SELECT 1 FROM host_memos WHERE owner_principal_id = ?').get(alice.id)).toBeUndefined();
+      } else {
+        expect(JSON.stringify(denied)).toContain('MEMO_CONTEXT_CHANGED');
+        expect((await list()).map(memo => memo.text)).toEqual(['Bind learner for erasure']);
+      }
     } finally { spy.mockRestore(); }
   });
 

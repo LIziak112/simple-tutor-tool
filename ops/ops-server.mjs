@@ -34,7 +34,7 @@ const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
 const SESSION_COOKIE = 'ownclass_ops_sess';
 
 function parseCookies(cookieHeader = '') {
-  const out = {};
+  const out = Object.create(null);
   for (const part of cookieHeader.split(';')) {
     const idx = part.indexOf('=');
     if (idx <= 0) continue;
@@ -94,23 +94,52 @@ function openSystemBrowser(url) {
   } catch {}
 }
 
+function validateConfigPatch(root, body) {
+  const allowed = ['mode', 'port', 'webDevPort', 'host', 'adminIds', 'dataDir', 'autoBackup'];
+  const objectWithKeys = (obj, keys) => obj && typeof obj === 'object' && !Array.isArray(obj) &&
+    Object.keys(obj).every(key => keys.includes(key));
+  const port = value => Number.isSafeInteger(value) && value > 0 && value <= 65535;
+  if (!objectWithKeys(body, allowed) ||
+      ('mode' in body && !['dev', 'prod'].includes(body.mode)) ||
+      ('host' in body && !['127.0.0.1', '0.0.0.0', '::1', '::'].includes(body.host)) ||
+      ['port', 'webDevPort'].some(key => key in body && !port(body[key])) ||
+      ('adminIds' in body && (!Array.isArray(body.adminIds) || body.adminIds.length > 256 ||
+        !body.adminIds.every(id => typeof id === 'string' && /^[a-zA-Z0-9._:@-]{1,128}$/.test(id)))) ||
+      ('dataDir' in body && (typeof body.dataDir !== 'string' || !body.dataDir ||
+        /[\x00-\x1f"$\`%]/.test(body.dataDir) ||
+        path.dirname(path.resolve(root, body.dataDir)) === path.resolve(root, body.dataDir)))) {
+    throw new Error('运维配置字段或取值无效。');
+  }
+  if ('autoBackup' in body) {
+    const a = body.autoBackup;
+    if (!objectWithKeys(a, ['enabled', 'intervalHours', 'keepCount']) ||
+        ('enabled' in a && typeof a.enabled !== 'boolean') ||
+        ('intervalHours' in a && !(Number.isFinite(a.intervalHours) && a.intervalHours >= 0.5 && a.intervalHours <= 168)) ||
+        ('keepCount' in a && !(Number.isInteger(a.keepCount) && a.keepCount >= 2 && a.keepCount <= 100))) {
+      throw new Error('自动备份参数无效。');
+    }
+  }
+}
+
 export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAuth = false } = {}) {
   const supervisor = new OpsServiceSupervisor(projectRoot);
-  const validSessions = new Set();
-
-  const isRequestAuthorized = (req) => {
-    const remoteIp = req.socket?.remoteAddress || '';
-    const boundLocalOnly = isLoopbackAddress(supervisor.config.opsBindHost);
-    if (!forceRequireAuth && boundLocalOnly && isLoopbackAddress(remoteIp)) {
-      return true;
-    }
-    const cookies = parseCookies(req.headers.cookie || '');
-    const sid = cookies[SESSION_COOKIE];
-    if (sid && validSessions.has(sid)) return true;
-    const bearer = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-    if (bearer && bearer === supervisor.config.opsAccessToken) return true;
-    return false;
+  const sessions = new Map();
+  const failures = new Map();
+  const ttl = 7 * 24 * 60 * 60 * 1000;
+  const publicOrigin = process.env.OPS_PUBLIC_ORIGIN ? new URL(process.env.OPS_PUBLIC_ORIGIN).origin : null;
+  const dataRoots = [supervisor.config.dataDir, 'data', 'data-v3'].map(dir => path.resolve(projectRoot, dir));
+  const browseRoots = [...dataRoots, path.join(projectRoot, 'ops-data', 'backups')];
+  const matchesToken = token => typeof token === 'string' && token.length > 0 && token.length <= 1024 &&
+    crypto.timingSafeEqual(crypto.hash('sha256', token, 'buffer'), crypto.hash('sha256', supervisor.config.opsAccessToken, 'buffer'));
+  const expire = (map, now) => { for (const [id, item] of map) if (item.expires <= now) map.delete(id); };
+  const issueSession = secure => {
+    if (sessions.size >= 256) sessions.delete(sessions.keys().next().value);
+    const sid = crypto.randomBytes(32).toString('hex');
+    sessions.set(sid, { expires: Date.now() + ttl });
+    return SESSION_COOKIE + '=' + sid + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=' + ttl / 1000 + (secure ? '; Secure' : '');
   };
+  const isRequestAuthorized = req => sessions.has(parseCookies(req.headers.cookie)[SESSION_COOKIE]) ||
+    (/^Bearer /i.test(req.headers.authorization || '') && matchesToken(req.headers.authorization.slice(7)));
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -118,9 +147,36 @@ export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAu
       const pathname = url.pathname;
       const method = req.method || 'GET';
 
+      const socketHost = req.socket.localAddress?.replace(/^::ffff:/, '') || '';
+      const port = req.socket.localPort;
+      const authorities = [socketHost, supervisor.config.opsBindHost].filter(host => host && !['0.0.0.0', '::'].includes(host));
+      if (isLoopbackAddress(socketHost)) authorities.push('localhost');
+      const origins = authorities.map(host => new URL('http://' + (host.includes(':') ? '[' + host + ']' : host) + ':' + port).origin);
+      if (publicOrigin) origins.unshift(publicOrigin);
+      const expectedOrigin = origins.find(origin => new URL(origin).host === req.headers.host?.toLowerCase());
+      if (!expectedOrigin || req.headers['sec-fetch-site'] === 'cross-site') {
+        return sendJson(res, 403, { ok: false, error: '请求来源未获准访问运维控制台。' });
+      }
+      const secure = expectedOrigin.startsWith('https://');
+      const now = Date.now();
+      expire(sessions, now);
+      if (!['GET', 'HEAD'].includes(method)) {
+        if (req.headers.origin !== expectedOrigin) return sendJson(res, 403, { ok: false, error: '运维写操作需要同源请求。' });
+        const upload = ['/ops-api/updates/preview', '/ops-api/updates/apply'].includes(pathname);
+        if (upload ? req.headers['x-ownclass-ops-request'] !== '1' :
+            (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') {
+          return sendJson(res, 415, { ok: false, error: '运维请求的内容类型无效。' });
+        }
+      }
+
       if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
         const html = fs.readFileSync(path.join(projectRoot, 'ops', 'ui', 'index.html'));
+        const local = !forceRequireAuth && !publicOrigin && isLoopbackAddress(supervisor.config.opsBindHost) &&
+          isLoopbackAddress(req.socket.remoteAddress) && !isRequestAuthorized(req);
         res.writeHead(200, {
+          ...(local ? { 'set-cookie': issueSession(secure) } : {}),
+          'content-security-policy': "frame-ancestors 'none'",
+          'x-content-type-options': 'nosniff',
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
           'content-length': String(html.length),
@@ -136,20 +192,20 @@ export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAu
       }
 
       if (method === 'POST' && pathname === '/ops-api/login') {
+        expire(failures, now);
+        const ip = req.socket.remoteAddress;
+        const attempts = failures.get(ip);
+        if (attempts?.count >= 5 || (!attempts && failures.size >= 1024)) {
+          return sendJson(res, 429, { ok: false, error: '登录尝试过于频繁，请稍后重试。' }, { 'retry-after': '60' });
+        }
         const body = await readJsonBody(req);
-        const token = String(body.token || '').trim();
-        if (!token || token !== supervisor.config.opsAccessToken) {
+        if (!matchesToken(body?.token)) {
+          failures.set(ip, { count: (attempts?.count ?? 0) + 1, expires: attempts?.expires ?? now + 60_000 });
           sendJson(res, 401, { ok: false, error: '运维访问口令不正确，请查看服务器启动终端或 ops-data/ops-config.json。' });
           return;
         }
-        const sid = crypto.randomBytes(24).toString('hex');
-        validSessions.add(sid);
-        sendJson(
-          res,
-          200,
-          { ok: true },
-          { 'set-cookie': `${SESSION_COOKIE}=${sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800` },
-        );
+        failures.delete(ip);
+        sendJson(res, 200, { ok: true }, { 'set-cookie': issueSession(secure) });
         return;
       }
 
@@ -181,14 +237,16 @@ export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAu
 
       if (method === 'POST' && pathname === '/ops-api/config') {
         const body = await readJsonBody(req);
-        const updated = supervisor.updateConfig(body);
-        sendJson(res, 200, { ok: true, status: supervisor.getStatus(), config: updated });
+        validateConfigPatch(projectRoot, body);
+        supervisor.updateConfig(body);
+        sendJson(res, 200, { ok: true, status: supervisor.getStatus(), config: supervisor.getStatus().config });
         return;
       }
 
       if (method === 'POST' && pathname === '/ops-api/token/rotate') {
         const nextToken = crypto.randomBytes(12).toString('hex');
         supervisor.updateConfig({ opsAccessToken: nextToken });
+        sessions.clear();
         sendJson(res, 200, { ok: true, opsAccessToken: nextToken });
         return;
       }
@@ -310,7 +368,7 @@ export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAu
 
       if (method === 'GET' && pathname.startsWith('/ops-api/backups/') && pathname.endsWith('/download')) {
         const backupId = decodeURIComponent(pathname.split('/')[3] || '');
-        const zipBuf = exportBackupAsZip(projectRoot, backupId);
+        const zipBuf = await exportBackupAsZip(projectRoot, backupId);
         res.writeHead(200, {
           'content-type': 'application/zip',
           'content-disposition': `attachment; filename="${backupId}.zip"`,
@@ -344,7 +402,7 @@ export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAu
 
       if (method === 'GET' && pathname === '/ops-api/fs/browse') {
         const dirParam = url.searchParams.get('dir') || '';
-        const listing = browseDirectories(projectRoot, dirParam);
+        const listing = browseDirectories(projectRoot, dirParam, browseRoots);
         sendJson(res, 200, { ok: true, listing });
         return;
       }

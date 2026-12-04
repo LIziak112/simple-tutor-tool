@@ -17,14 +17,19 @@ const listener = serve({ fetch: server.app.fetch, hostname: '127.0.0.1', port: 0
   process.send({ port });
 });
 
-process.on('message', ({ time }) => {
-  now = time;
-  process.send({ time });
+process.on('message', message => {
+  if (message?.type === 'ownclass.shutdown') {
+    shutdown();
+  } else if (typeof message?.time === 'string') {
+    now = message.time;
+    process.send({ time: now });
+  }
 });
-process.once('SIGTERM', () => {
+function shutdown() {
   listener.close(error => {
     server.close();
     process.exit(error ? 1 : 0);
   });
   listener.closeIdleConnections();
-});
+}
+process.once('SIGTERM', shutdown);

@@ -117,6 +117,25 @@ describe("StudentLoginPage", () => {
     );
   });
 
+  it("切换登录名后清除上一个账号的任课老师要求", async () => {
+    mockedLogin.mockRejectedValueOnce(new ApiError("TEACHER_LOGIN_REQUIRED", "请输入任课老师的登录名", 409));
+    mockedLogin.mockResolvedValueOnce(STUDENT);
+    renderPage();
+    const login = await screen.findByLabelText("登录名");
+    fireEvent.change(login, { target: { value: "重名学生" } });
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "sample-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+    const teacher = await screen.findByLabelText("任课老师的登录名");
+    fireEvent.change(teacher, { target: { value: "teacher_a" } });
+
+    fireEvent.change(login, { target: { value: "张三" } });
+    expect(screen.queryByLabelText("任课老师的登录名")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+    expect(await screen.findByTestId("route-stub")).toHaveTextContent("学生首页");
+    expect(mockedLogin).toHaveBeenLastCalledWith({ loginName: "张三", password: "sample-password" });
+  });
+
   it("已登录访问直接跳 /s/home（不显示表单）", async () => {
     mockedMe.mockResolvedValue(STUDENT);
     renderPage();

@@ -13,6 +13,7 @@ const teacherTokenSchema = z.object({ hash: z.string().regex(/^[a-f0-9]{64}$/) }
 const connectionSchema = z.object({ id: z.string(), namespace_id: namespaceIdSchema, student_id: principalIdSchema, api_key_ciphertext: z.string(), model_name: z.string() });
 const connectionMetaSchema = z.object({ channel: z.literal('mcp'), liveContextEnabled: z.boolean().default(false) });
 const studentMetaSchema = z.object({ archived: z.boolean().optional() });
+const legacyMcpTokenHash = /^v2-mcp-sha256:([a-f0-9]{64})$/;
 export type McpEndpoint = 'teacher' | 'student' | 'personal';
 export interface McpIdentity {
   readonly actor: ActorContext;
@@ -57,7 +58,10 @@ export function resolveMcpIdentity(db: Database.Database, authorization: string 
     const meta = connectionMetaSchema.safeParse(jsonValue(connection.model_name)); if (!meta.success) continue;
     const studentMeta = studentMetaSchema.safeParse(pref(db, owner.namespace_id, connection.student_id, 'student_meta'));
     if (studentMeta.success && studentMeta.data.archived) continue;
-    const stored = decryptSecret(connection.api_key_ciphertext); if (!stored || !sameToken(token, createHash('sha256').update(stored).digest('hex'))) continue;
+    const legacyHash = legacyMcpTokenHash.exec(connection.api_key_ciphertext)?.[1];
+    const stored = legacyHash ? null : decryptSecret(connection.api_key_ciphertext);
+    if (legacyHash ? !sameToken(`ai-mcp-token:${token}`, legacyHash)
+      : !stored || !sameToken(token, createHash('sha256').update(stored).digest('hex'))) continue;
     return { endpoint, connectionId: connection.id, liveContextEnabled: meta.data.liveContextEnabled, actor: {
       namespaceId: connection.namespace_id, principalId: connection.student_id, learnerId: connection.student_id,
       principalKind: 'human', auditPurpose: `mcp-${endpoint}`, hostMeta: personal ? { role: 'personal', teacherId: owner.account_id } : { role: 'student' },

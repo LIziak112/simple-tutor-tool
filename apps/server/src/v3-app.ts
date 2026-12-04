@@ -16,9 +16,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { noteDocSchema, writeKernelAnswerDraftSchema, writeKernelScratchDraftSchema } from '@tutor/contract';
+import { noteDocSchema, parseFrozenKernelInkDraft, parseKernelInkDraftString, writeKernelAnswerDraftSchema, writeKernelScratchDraftSchema } from '@tutor/contract';
 import {
-  allowsHistoricalGraceDelivery, isHistoricalTimedRun, projectHistoricalGraceView,
+  allowsHistoricalGraceDelivery, bindFrozenDraftInk, boundFrozenDraftInk, isHistoricalTimedRun, projectHistoricalGraceView,
   readAnswerDraft, readHistoricalGraceView, saveAnswerDraft,
 } from './host-answer-drafts.js';
 import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
@@ -38,6 +38,7 @@ import {
   type NodeId,
   type RunId,
 } from '@learning-kernel/core';
+import { sqliteFilePath, WriteQueueBusyError } from '@learning-kernel/runtime';
 import {
   AnnotationArtifactDriver,
   InkArtifactDriver,
@@ -59,9 +60,10 @@ import { ReportService } from './report-service.js';
 import { mountReportRoutes } from './report-routes.js';
 import { mountMcpRoutes } from './mcp-routes.js';
 import { FormalAiTaskService } from './formal-ai-task-service.js';
+import { AiTaskWorker } from './ai-task-worker.js';
 import { AttemptReviewService } from './attempt-review-service.js';
 import { mountAttemptReviewRoutes } from './attempt-review-routes.js';
-import { stageNativeSubmissionScratch, submittedInkRefs } from './host-submitted-evidence.js';
+import { inkArtifactRefSchema, stageNativeSubmissionScratch, submittedInkRefs } from './host-submitted-evidence.js';
 import { HostBlobErasure } from './host-blob-erasure.js';
 import { HostMemoDurabilityStore } from './host-memo-store.js';
 import { HostMemoService } from './host-memo-service.js';
@@ -73,6 +75,7 @@ import { SqliteSessionStore } from './sqlite-session-store.js';
 import {
   authorityStorePathForDatabase,
   mountMultiKernelHostRoutes,
+  type MultiKernelHostBundle,
 } from './multikernel-routes.js';
 import { mountProductionWeb } from './production-web.js';
 import { mountSpecDocumentRoutes } from './spec-documents.js';
@@ -147,7 +150,8 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     monotonicMs: () => Date.now(),
   };
 
-  const resolvedDatabasePath = options.databasePath ?? options.dbPath ?? ':memory:';
+  const databaseConnection = options.databasePath ?? options.dbPath ?? ':memory:';
+  const resolvedDatabasePath = sqliteFilePath(databaseConnection);
   const storageRoots = [options.backupDir, options.blobDir, options.sharedDir ?? path.join(path.dirname(path.resolve(resolvedDatabasePath)), 'shared')];
   const normalizedPath = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
   const roots = storageRoots.map(normalizedPath);
@@ -180,7 +184,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   };
 
   handle = new RestartableOwnClassKernel({
-    databasePath: resolvedDatabasePath,
+    databasePath: databaseConnection,
     blobDir: options.blobDir,
     clock,
     sessionStore: sessionStoreProxy,
@@ -191,6 +195,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   // Per-namespace isolated WrongBook projectors (C-2)
   const wrongBookByNamespace = new Map<NamespaceId, OutboxWrongBookProjector>();
   let maintenanceBusy = false;
+  let aiWorker: AiTaskWorker | undefined;
   const isMaintenanceBusy = () => maintenanceBusy || multiKernel.recoveryCoordinator.isWritesPaused();
   let activeRequests = 0;
   let backupTimer: ReturnType<typeof setInterval> | undefined;
@@ -198,6 +203,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   const withMaintenance = async <T>(fn: () => T | Promise<T>): Promise<T> => {
     if (isMaintenanceBusy()) throw new BackupError('BACKUP_RESTORE_FAILED', '维护操作正在进行。', 409);
     maintenanceBusy = true;
+    aiWorker?.interrupt();
     try {
       if (activeRequests > 0) await new Promise<void>((resolve, reject) => {
         const finish = () => { clearTimeout(timer); drained.delete(finish); resolve(); };
@@ -205,13 +211,17 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         drained.add(finish);
       });
       return await fn();
-    } finally { maintenanceBusy = multiKernel.recoveryCoordinator.isWritesPaused(); }
+    } finally {
+      maintenanceBusy = multiKernel.recoveryCoordinator.isWritesPaused();
+      aiWorker?.wake();
+    }
   };
 
   const app = new Hono();
 
   app.onError((error, c) => {
     if (error instanceof AssignmentError || error instanceof CourseLearningError) return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+    if (error instanceof WriteQueueBusyError) return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: error.message, retryable: true } }, 503);
     return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Internal server error.', retryable: true } }, 500);
   });
 
@@ -342,6 +352,27 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     // C-1 FIX: Never trust caller-supplied existingArtifactId!
     // For ownclass.annotation, require authorized (runId, nodeId) and derive server-side scoped ID.
     let serverDerivedId: string | undefined;
+    if (driverKey === 'ownclass.ink@1.0.0' && (b['runId'] !== undefined || b['nodeId'] !== undefined)) {
+      const runId = b['runId'], nodeId = b['nodeId'];
+      if (typeof runId !== 'string' || !isValidRunId(runId) || typeof nodeId !== 'string' || !KERNEL_ID_PATTERN.test(nodeId)) {
+        return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid ink scope.', retryable: false } }, 400);
+      }
+      return handle.app.kernel.engine._withWriteLock(runId, async () => {
+        const anchor = handle.app.kernel.engine.getRunAnchor(runId);
+        await authorizeLearningRun(auth.actor, runId, 'freeze_artifact');
+        if (!anchor || anchor.learnerId !== auth.actor.principalId || multiKernel.getWritableRunOrigin(auth.actor, runId, anchor) === undefined) {
+          return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid ink owner.', retryable: false } }, 403);
+        }
+        const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, runId);
+        if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
+        if (!boot.value.spec.nodes.some(node => node.nodeId === nodeId && node.slots.some(slot => slot.artifactDriverId === 'ownclass.ink'))) {
+          return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Node has no ink slot.', retryable: false } }, 400);
+        }
+        const out = await handle.app.freezeArtifact(auth.actor, driverKey, b['rawContent']);
+        if (out.ok) bindFrozenDraftInk(handle.app.kernel.store.db, { namespaceId: auth.actor.namespaceId, runId, nodeId }, inkArtifactRefSchema.parse(out.value));
+        return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
+      });
+    }
     if (driverKey.startsWith('ownclass.annotation@')) {
       const rawRunId = typeof b['runId'] === 'string' ? b['runId'] : '';
       const rawNodeId = typeof b['nodeId'] === 'string' ? b['nodeId'] : '';
@@ -386,23 +417,26 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     if (b.spec.specId.startsWith('v2_frozen_') || assignments.blocksDirectStart(auth.actor.namespaceId, startGuardInput) || courseLearning.blocksDirectStart(auth.actor.namespaceId, startGuardInput) || wrongPractice.blocksDirectStart(startGuardInput)) {
       throw new AssignmentError('UNAUTHORIZED', '请通过作业或课程入口开卷，不能绕过名单与策略。', 403);
     }
-    const out = await handle.app.kernel.startRun({
-      actor: auth.actor,
-      operationId: b.operationId,
-      spec: b.spec,
-      ...(b.policyOverrides !== undefined ? { policyOverrides: b.policyOverrides } : {}),
-      ...(b.cohortId !== undefined ? { cohortId: b.cohortId } : {}),
-      ...(b.hostAnchor !== undefined ? { hostAnchor: b.hostAnchor } : {}),
-    });
-    if (out.ok) {
-      multiKernel.authorityStore.recordRunOriginErasureSeq({
-        runId: out.value.run.runId,
-        namespaceId: out.value.run.namespaceId,
-        learnerOpaqueId: out.value.run.learnerOpaqueId,
-        nowMs: Date.parse(clock.nowIso()) || Date.now(),
+    return handle.app.kernel.engine._withWriteLock('__host_start_run__', async () => {
+      if (!resolvePortalAndActor(c).ok) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Session expired.', retryable: false } }, 401);
+      const out = await handle.app.kernel.startRun({
+        actor: auth.actor,
+        operationId: b.operationId,
+        spec: b.spec,
+        ...(b.policyOverrides !== undefined ? { policyOverrides: b.policyOverrides } : {}),
+        ...(b.cohortId !== undefined ? { cohortId: b.cohortId } : {}),
+        ...(b.hostAnchor !== undefined ? { hostAnchor: b.hostAnchor } : {}),
       });
-    }
-    return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
+      if (out.ok) {
+        multiKernel.authorityStore.recordRunOriginErasureSeq({
+          runId: out.value.run.runId,
+          namespaceId: out.value.run.namespaceId,
+          learnerOpaqueId: out.value.run.learnerOpaqueId,
+          nowMs: Date.parse(clock.nowIso()) || Date.now(),
+        });
+      }
+      return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
+    });
   });
 
   app.post('/api/kernel/runs/:runId/commands', async (c) => {
@@ -422,66 +456,84 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     if (cmd.runId !== urlRunId) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'URL runId does not match command.runId.', retryable: false } }, 400);
     }
-    const anchor = handle.app.kernel.engine.getRunAnchor(urlRunId);
-    const frozenSelfReview = cmd.kind === 'record_verdict' && cmd.action === 'assert' && cmd.lane === 'self'
-      && (anchor?.specId.startsWith('v2_frozen_') || frozenOrderingReview(anchor) !== undefined)
-      && auth.actor.hostMeta?.['role'] === 'student';
-    const manualGrade = cmd.kind === 'record_verdict' && cmd.action === 'assert' && cmd.lane === 'manual';
-    await authorizeLearningRun(auth.actor, urlRunId, frozenSelfReview ? undefined : cmd.kind, manualGrade);
-    if (frozenSelfReview) {
-      const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
-      if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
-      const released = await releasedHistoricalReview(auth.actor, urlRunId, boot.value);
-      const { target } = cmd;
-      const response = target.scope === 'slot' && target.objectiveId === undefined
-        ? released?.outcomes.find(row => row.target.deliveryId === target.deliveryId && row.target.slotId === target.slotId
-          && row.target.unitId === target.unitId)
-        : undefined;
-      if (!response?.public.selfReviewAllowed || (cmd.outcome !== 'correct' && cmd.outcome !== 'incorrect') || cmd.expectedRevision === 'append_only') {
-        return c.json({ ok: false, error: 'SELF_REVIEW_NOT_ALLOWED' }, 409);
+    return handle.app.kernel.engine._withWriteLock(urlRunId, async () => {
+      const anchor = handle.app.kernel.engine.getRunAnchor(urlRunId);
+      if (anchor && multiKernel.authorityStore.isRunErased({ namespaceId: anchor.namespaceId, runId: urlRunId,
+        learnerOpaqueId: anchor.learnerOpaqueId, originErasureSeq: multiKernel.authorityStore.getRunOriginErasureSeq(urlRunId) ?? 0 })) {
+        return c.json({ ok: false, error: { code: 'STATE_NOT_ALLOWED', message: 'This run was erased.', retryable: false } }, 409);
       }
-      const previous = response.related.find(v => v.operationId === cmd.operationId && v.lane === 'self' && v.isSelfAuthored);
-      const retry = previous && historicalSelfRevision(previous.grade) === cmd.expectedRevision + 1 && previous.outcome === cmd.outcome;
-      if (!retry && (response.public.selfReview?.revision ?? 0) !== cmd.expectedRevision) {
-        return c.json({ ok: false, error: 'SELF_REVIEW_REVISION_CONFLICT' }, 409);
+      const frozenSelfReview = cmd.kind === 'record_verdict' && cmd.action === 'assert' && cmd.lane === 'self'
+        && (anchor?.specId.startsWith('v2_frozen_') || frozenOrderingReview(anchor) !== undefined)
+        && auth.actor.hostMeta?.['role'] === 'student';
+      const manualGrade = cmd.kind === 'record_verdict' && cmd.action === 'assert' && cmd.lane === 'manual';
+      await authorizeLearningRun(auth.actor, urlRunId, frozenSelfReview ? undefined : cmd.kind, manualGrade);
+      if (frozenSelfReview) {
+        const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
+        if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
+        const released = await releasedHistoricalReview(auth.actor, urlRunId, boot.value);
+        const { target } = cmd;
+        const response = target.scope === 'slot' && target.objectiveId === undefined
+          ? released?.outcomes.find(row => row.target.deliveryId === target.deliveryId && row.target.slotId === target.slotId
+            && row.target.unitId === target.unitId)
+          : undefined;
+        if (!response?.public.selfReviewAllowed || (cmd.outcome !== 'correct' && cmd.outcome !== 'incorrect') || cmd.expectedRevision === 'append_only') {
+          return c.json({ ok: false, error: 'SELF_REVIEW_NOT_ALLOWED' }, 409);
+        }
+        const previous = response.related.find(v => v.operationId === cmd.operationId && v.lane === 'self' && v.isSelfAuthored);
+        const retry = previous && historicalSelfRevision(previous.grade) === cmd.expectedRevision + 1 && previous.outcome === cmd.outcome;
+        if (!retry && (response.public.selfReview?.revision ?? 0) !== cmd.expectedRevision) {
+          return c.json({ ok: false, error: 'SELF_REVIEW_REVISION_CONFLICT' }, 409);
+        }
+        const out = await handle.app.kernel.executeCommand(auth.actor, {
+          kind: 'record_verdict', action: 'assert', lane: 'self', runId: cmd.runId, operationId: cmd.operationId, target: response.target,
+          expectedRevision: retry ? previous.expectedRevision : response.casRevision,
+          outcome: cmd.outcome, score: cmd.outcome === 'correct' ? 1 : 0, grade: `legacy-self:${cmd.expectedRevision + 1}`,
+        });
+        return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
       }
-      const out = await handle.app.kernel.executeCommand(auth.actor, {
-        kind: 'record_verdict', action: 'assert', lane: 'self', runId: cmd.runId, operationId: cmd.operationId, target: response.target,
-        expectedRevision: retry ? previous.expectedRevision : response.casRevision,
-        outcome: cmd.outcome, score: cmd.outcome === 'correct' ? 1 : 0, grade: `legacy-self:${cmd.expectedRevision + 1}`,
-      });
+      const db = handle.app.kernel.store.db;
+      let writeScratch: (() => void) | undefined;
+      if (cmd.kind === 'submit_delivery' && anchor?.namespaceId === auth.actor.namespaceId && anchor.learnerId === auth.actor.principalId) {
+        const view = await handle.app.kernel.engine.getView(auth.actor, urlRunId);
+        if (!view.ok) return c.json(view, statusForKernelError(view.error.code));
+        const node = view.value.nodes?.[cmd.nodeId];
+        const prior = node?.attempts?.some(attempt => attempt.deliveries.some(delivery => delivery.operationId === cmd.operationId));
+        if (node && !prior) {
+          const scope = { namespaceId: auth.actor.namespaceId, runId: urlRunId, nodeId: cmd.nodeId };
+          const scratchKey = [scope.namespaceId, anchor.learnerOpaqueId, scope.runId, scope.nodeId, 'scratch'].join('|');
+          const draft = multiKernel.annotationStore.getAnnotation(scratchKey);
+          writeScratch = () => stageNativeSubmissionScratch(db, scope, cmd, draft);
+        }
+      }
+      if (cmd.kind === 'submit_delivery' && anchor && isHistoricalTimedRun(db, anchor)) {
+        const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
+        if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
+        const alreadyRecorded = handle.app.kernel.engine._hasRecordedOperation(urlRunId, cmd.operationId);
+        if (!alreadyRecorded && !allowsHistoricalGraceDelivery(db, auth.actor.namespaceId, boot.value, cmd)) {
+          return c.json({ ok: false, error: { code: 'DRAFT_REQUIRED', message: '只能补传截止前保存的答案。', retryable: false } }, 409);
+        }
+        if (!alreadyRecorded && boot.value.view.deadlinePassed) {
+          for (const { payload } of cmd.entries) {
+            if (payload.kind !== 'artifact_ref') continue;
+            const driver = handle.app.artifactDrivers.get(payload.ref.driverId + '@' + payload.ref.driverVersion);
+            if (!(await driver?.renderReadOnly?.(payload.ref))?.ok) {
+              return c.json({ ok: false, error: { code: 'DRAFT_REQUIRED', message: '无法核验补传的手写作答。', retryable: false } }, 409);
+            }
+          }
+        }
+        const result = await handle.app.submitAndAutoGrade(auth.actor, cmd, writeScratch);
+        if (!result.ok) return c.json(result, statusForKernelError(result.error.code));
+        const view = anchor.learnerId === auth.actor.principalId
+          ? projectHistoricalGraceView(db, auth.actor.namespaceId, { ...boot.value, view: result.value.view })
+          : result.value.view;
+        return c.json({ ok: true, value: { ...result.value, view } });
+      }
+      const out =
+        cmd.kind === 'submit_delivery'
+          ? await handle.app.submitAndAutoGrade(auth.actor, cmd, writeScratch)
+          : await handle.app.kernel.executeCommand(auth.actor, cmd);
       return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
-    }
-    const db = handle.app.kernel.store.db;
-    if (cmd.kind === 'submit_delivery' && anchor?.namespaceId === auth.actor.namespaceId && anchor.learnerId === auth.actor.principalId) {
-      const view = await handle.app.kernel.engine.getView(auth.actor, urlRunId);
-      if (!view.ok) return c.json(view, statusForKernelError(view.error.code));
-      const node = view.value.nodes?.[cmd.nodeId];
-      const prior = node?.attempts?.some(attempt => attempt.deliveries.some(delivery => delivery.operationId === cmd.operationId));
-      if (node && !prior) {
-        const scope = { namespaceId: auth.actor.namespaceId, runId: urlRunId, nodeId: cmd.nodeId };
-        const scratchKey = [scope.namespaceId, anchor.learnerOpaqueId, scope.runId, scope.nodeId, 'scratch'].join('|');
-        stageNativeSubmissionScratch(db, scope, cmd, multiKernel.annotationStore.getAnnotation(scratchKey));
-      }
-    }
-    if (cmd.kind === 'submit_delivery' && anchor && isHistoricalTimedRun(db, anchor)) {
-      const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
-      if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
-      if (!allowsHistoricalGraceDelivery(db, auth.actor.namespaceId, boot.value, cmd)) {
-        return c.json({ ok: false, error: { code: 'DRAFT_REQUIRED', message: '只能补传截止前保存的答案。', retryable: false } }, 409);
-      }
-      const result = await handle.app.submitAndAutoGrade(auth.actor, cmd);
-      if (!result.ok) return c.json(result, statusForKernelError(result.error.code));
-      const view = anchor.learnerId === auth.actor.principalId
-        ? projectHistoricalGraceView(db, auth.actor.namespaceId, { ...boot.value, view: result.value.view })
-        : result.value.view;
-      return c.json({ ok: true, value: { ...result.value, view } });
-    }
-    const out =
-      cmd.kind === 'submit_delivery'
-        ? await handle.app.submitAndAutoGrade(auth.actor, cmd)
-        : await handle.app.kernel.executeCommand(auth.actor, cmd);
-    return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
+    });
   });
 
   app.on(['GET', 'PUT'], '/api/kernel/runs/:runId/answer-drafts/:nodeId/:slotId', async c => {
@@ -494,29 +546,51 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     const body = writing ? await readJsonBounded(c.req.raw) : undefined;
     if (body && !body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
     const actor = auth.actor;
-    const anchor = handle.app.kernel.engine.getRunAnchor(runId);
-    if (!anchor || anchor.namespaceId !== actor.namespaceId || anchor.learnerId !== actor.principalId) {
-      return c.json({ ok: false, error: 'UNAUTHORIZED' }, 403);
-    }
-    await authorizeLearningRun(actor, runId, writing ? 'submit_delivery' : undefined);
-    const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, runId);
-    if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
-    const node = boot.value.spec.nodes.find(n => n.nodeId === nodeId);
-    if (!node?.slots.some(s => s.slotId === slotId && s.acceptKinds.includes('scalar'))) {
-      return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
-    }
-    const db = handle.app.kernel.store.db;
-    const scope = { namespaceId: actor.namespaceId, runId, nodeId, slotId };
-    c.header('Cache-Control', 'private, no-store');
-    if (!writing) return c.json({ ok: true, data: readAnswerDraft(db, scope) });
-    if (!db.prepare('SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND student_id=? AND submitted_at IS NULL').get(actor.namespaceId, runId, actor.principalId)
-      || boot.value.view.deadlinePassed || !boot.value.view.nodes?.[node.nodeId]?.allowedCommands.includes('submit_delivery')) {
-      return c.json({ ok: false, error: 'DRAFT_LOCKED' }, 409);
-    }
-    const input = writeKernelAnswerDraftSchema.safeParse(body?.data);
-    if (!input.success) return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
-    const result = saveAnswerDraft(db, scope, input.data, clock.nowIso());
-    return c.json({ ok: result.status === 'saved', data: result.draft }, result.status === 'saved' ? 200 : 409);
+    const handleDraft = async () => {
+      const anchor = handle.app.kernel.engine.getRunAnchor(runId);
+      if (!anchor || anchor.namespaceId !== actor.namespaceId || anchor.learnerId !== actor.principalId) {
+        return c.json({ ok: false, error: 'UNAUTHORIZED' }, 403);
+      }
+      await authorizeLearningRun(actor, runId, writing ? 'submit_delivery' : undefined);
+      const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, runId);
+      if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
+      const node = boot.value.spec.nodes.find(n => n.nodeId === nodeId);
+      const slot = node?.slots.find(s => s.slotId === slotId);
+      const inkAlias = !slot && node?.slots.some(s => s.slotId + '__ink' === slotId && s.acceptKinds.includes('scalar')
+        && s.artifactDriverId === 'ownclass.ink' && s.acceptKinds.includes('artifact_ref'));
+      const inkDraft = inkAlias || (slot?.artifactDriverId === 'ownclass.ink'
+        && slot.acceptKinds.includes('artifact_ref') && !slot.acceptKinds.includes('scalar'));
+      if (!node || (!inkDraft && !slot?.acceptKinds.includes('scalar'))) {
+        return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
+      }
+      const db = handle.app.kernel.store.db;
+      const scope = { namespaceId: actor.namespaceId, runId, nodeId, slotId };
+      c.header('Cache-Control', 'private, no-store');
+      if (multiKernel.getWritableRunOrigin(actor, runId, anchor) === undefined) {
+        return c.json({ ok: false, error: 'UNAUTHORIZED' }, 403);
+      }
+      if (!writing) return c.json({ ok: true, data: readAnswerDraft(db, scope) });
+      const savedAt = clock.nowIso();
+      const commands = boot.value.view.nodes?.[node.nodeId]?.allowedCommands;
+      const deadline = boot.value.view.effectiveDeadline;
+      if (db.prepare('SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND student_id=? AND submitted_at IS NOT NULL').get(actor.namespaceId, runId, actor.principalId) ||
+        boot.value.view.deadlinePassed || (deadline && Date.parse(savedAt) >= Date.parse(deadline)) ||
+        !(commands?.includes('submit_delivery') || commands?.includes('amend_delivery'))) {
+        return c.json({ ok: false, error: 'DRAFT_LOCKED' }, 409);
+      }
+      const input = writeKernelAnswerDraftSchema.safeParse(body?.data);
+      if (!input.success) return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
+      const frozen = inkDraft && parseFrozenKernelInkDraft(input.data.value);
+      if (frozen) {
+        const bound = boundFrozenDraftInk(db, scope, frozen.artifactId, frozen.revision);
+        if (!bound || bound.contentHash !== frozen.contentHash) return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
+      } else if (inkDraft && input.data.value !== null && !parseKernelInkDraftString(input.data.value)) {
+        return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
+      }
+      const result = saveAnswerDraft(db, scope, input.data, savedAt);
+      return c.json({ ok: result.status === 'saved', data: result.draft }, result.status === 'saved' ? 200 : 409);
+    };
+    return writing ? handle.app.kernel.engine._withWriteLock(runId, handleDraft) : handleDraft();
   });
 
   app.on(['GET', 'PUT'], '/api/v3/scratch-drafts/:runId/:nodeId', async (c) => {
@@ -529,34 +603,46 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     const runId = c.req.param('runId');
     const rawNode = c.req.param('nodeId');
     if (!isValidRunId(runId) || !KERNEL_ID_PATTERN.test(rawNode)) return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
-    const anchor = handle.app.kernel.engine.getRunAnchor(runId);
-    if (!anchor || anchor.namespaceId !== actor.namespaceId || anchor.learnerId !== actor.principalId) {
-      return c.json({ ok: false, error: 'UNAUTHORIZED' }, 403);
-    }
-    await authorizeLearningRun(actor, runId, writing ? 'submit_delivery' : undefined);
-    const view = await handle.app.kernel.engine.getView(actor, runId);
-    if (!view.ok) return c.json(view, statusForKernelError(view.error.code));
-    const nodeId = rawNode as NodeId;
-    if (!view.value.nodes?.[nodeId]) return c.json({ ok: false, error: 'NOT_FOUND' }, 404);
-    const scopeKey = [actor.namespaceId, anchor.learnerOpaqueId, runId, nodeId, 'scratch'].join('|');
-    const store = multiKernel.annotationStore;
-    c.header('Cache-Control', 'private, no-store');
-    if (!writing) {
-      const draft = store.getAnnotation(scopeKey);
-      return c.json({ ok: true, value: draft ? { revision: draft.revision, document: noteDocSchema.parse(draft.draft) }
-        : { revision: 0, document: null } });
-    }
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
-    const write = writeKernelScratchDraftSchema.safeParse(body.data);
-    if (!write.success) return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
-    const result = store.saveAnnotation({
-      scopeKey, namespaceId: actor.namespaceId, learnerOpaqueId: anchor.learnerOpaqueId, runId, nodeId,
-      originErasureSeq: multiKernel.authorityStore.getLatestErasureSeq() + 1,
-      expectedRevision: write.data.expectedRevision, mutationId: write.data.mutationId, payloadSchemaVersion: 1,
-      draft: write.data.document, nowMs: Date.parse(clock.nowIso()),
+    const body = writing ? await readJsonBounded(c.req.raw) : undefined;
+    if (body && !body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
+    return handle.app.kernel.engine._withWriteLock(runId, async () => {
+      const anchor = handle.app.kernel.engine.getRunAnchor(runId);
+      if (!anchor || anchor.namespaceId !== actor.namespaceId || anchor.learnerId !== actor.principalId) {
+        return c.json({ ok: false, error: 'UNAUTHORIZED' }, 403);
+      }
+      await authorizeLearningRun(actor, runId, writing ? 'submit_delivery' : undefined);
+      const view = await handle.app.kernel.engine.getView(actor, runId);
+      if (!view.ok) return c.json(view, statusForKernelError(view.error.code));
+      const nodeId = rawNode as NodeId;
+      const node = view.value.nodes?.[nodeId];
+      if (!node) return c.json({ ok: false, error: 'NOT_FOUND' }, 404);
+      const originErasureSeq = multiKernel.getWritableRunOrigin(actor, runId, anchor);
+      if (originErasureSeq === undefined) return c.json({ ok: false, error: 'NOT_FOUND' }, 404);
+      const scopeKey = [actor.namespaceId, anchor.learnerOpaqueId, runId, nodeId, 'scratch'].join('|');
+      const store = multiKernel.annotationStore;
+      c.header('Cache-Control', 'private, no-store');
+      if (!writing) {
+        const draft = store.getAnnotation(scopeKey);
+        return c.json({ ok: true, value: draft ? { revision: draft.revision, document: noteDocSchema.parse(draft.draft) }
+          : { revision: 0, document: null } });
+      }
+      const nowMs = Date.parse(clock.nowIso());
+      const deadline = view.value.effectiveDeadline;
+      if (view.value.deadlinePassed || (deadline && nowMs >= Date.parse(deadline))
+        || !(node.allowedCommands.includes('submit_delivery') || node.allowedCommands.includes('amend_delivery'))
+        || handle.app.kernel.store.db.prepare('SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND submitted_at IS NOT NULL').get(actor.namespaceId, runId)) {
+        return c.json({ ok: false, error: 'DRAFT_LOCKED' }, 409);
+      }
+      const write = writeKernelScratchDraftSchema.safeParse(body?.data);
+      if (!write.success) return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
+      const result = store.saveAnnotation({
+        scopeKey, namespaceId: actor.namespaceId, learnerOpaqueId: anchor.learnerOpaqueId, runId, nodeId,
+        originErasureSeq,
+        expectedRevision: write.data.expectedRevision, mutationId: write.data.mutationId, payloadSchemaVersion: 1,
+        draft: write.data.document, nowMs,
+      });
+      return c.json({ ok: result.status === 'saved', value: result }, result.status === 'saved' ? 200 : 409);
     });
-    return c.json({ ok: result.status === 'saved', value: result }, result.status === 'saved' ? 200 : 409);
   });
 
   app.get('/api/kernel/runs/:runId/view', async (c) => {
@@ -567,6 +653,9 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     if (!isValidRunId(rawRunId)) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid runId format.', retryable: false } }, 400);
     }
+    c.header('Cache-Control', 'private, no-store');
+    const tombstone = getRunTombstone(auth.actor, rawRunId);
+    if (tombstone) return c.json({ ok: false, error: { code: 'STATE_NOT_ALLOWED', message: 'This run was erased.', retryable: false }, tombstone }, 404);
     await authorizeLearningRun(auth.actor, rawRunId);
     const out = await readHistoricalGraceView(handle, handle.app.kernel.store.db, auth.actor, rawRunId);
     return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
@@ -580,6 +669,9 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     if (!isValidRunId(rawRunId)) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid runId format.', retryable: false } }, 400);
     }
+    c.header('Cache-Control', 'private, no-store');
+    const tombstone = getRunTombstone(auth.actor, rawRunId);
+    if (tombstone) return c.json({ ok: false, error: { code: 'STATE_NOT_ALLOWED', message: 'This run was erased.', retryable: false }, tombstone }, 404);
     await authorizeLearningRun(auth.actor, rawRunId);
     // Kernel v2.8 M-2 FIX: O(1) targeted authorized bootstrap (zero exportPersistenceSnapshot calls!)
     const bootRes = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, rawRunId);
@@ -593,7 +685,12 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       ? projectHistoricalGraceView(db, auth.actor.namespaceId, bootRes.value)
       : bootRes.value.view;
     const review = await releasedHistoricalReview(auth.actor, rawRunId, bootRes.value);
-    c.header('Cache-Control', 'private, no-store');
+    const originErasureSeq = multiKernel.authorityStore.getRunOriginErasureSeq(rawRunId) ?? 0;
+    if (!anchor || handle.app.kernel.engine.getRunAnchor(rawRunId) !== anchor
+      || multiKernel.authorityStore.isRunErased({ namespaceId: anchor.namespaceId, runId: rawRunId,
+        learnerOpaqueId: anchor.learnerOpaqueId, originErasureSeq })) {
+      return c.json({ ok: false, error: { code: 'STATE_NOT_ALLOWED', message: 'This run was erased.', retryable: false } }, 404);
+    }
 
     // Return minimal public Spec DTO (no evaluatorDriverId, activationCondition, customPlugin.params, or ownerPrincipalId)
     const publicSpec = {
@@ -632,6 +729,8 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         runId: rawRunId,
         namespaceId: auth.actor.namespaceId,
         principalId: auth.actor.principalId,
+        learnerOpaqueId: anchor.learnerOpaqueId,
+        originErasureSeq,
         spec: publicSpec,
         publicItems,
         initialView: view,
@@ -707,13 +806,19 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       return c.json(rendered, rendered.ok ? 200 : statusForKernelError(rendered.error.code));
     }
 
-    // Non-annotation artifacts (e.g. ownclass.ink): MUST exist in a delivery of the authorized run!
+    // Submitted evidence is visible through the projected run. Draft ink is also visible to its owner.
     if (!isValidArtifactId(rawArtifactId) || isLatestReq) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid artifactId or revision.', retryable: false } }, 400);
     }
     const db = handle.app.kernel.store.db;
     const matchesArtifact = (ref: ArtifactRef) => ref.driverId === driverId && ref.artifactId === rawArtifactId && ref.revision === parsedRev;
     let foundRef: ArtifactRef | undefined;
+    if (driverId === 'ownclass.ink' && rawNodeId) {
+      const anchor = handle.app.kernel.engine.getRunAnchor(rawRunId);
+      if (anchor && anchor.learnerId === auth.actor.principalId && multiKernel.getWritableRunOrigin(auth.actor, rawRunId, anchor) !== undefined) {
+        foundRef = boundFrozenDraftInk(db, { namespaceId: auth.actor.namespaceId, runId: rawRunId, nodeId: rawNodeId }, rawArtifactId, parsedRev);
+      }
+    }
     for (const [nodeId, nv] of Object.entries(viewRes.value.nodes ?? {})) {
       if (rawNodeId && rawNodeId !== nodeId) continue;
       for (const att of nv.attempts ?? []) {
@@ -823,7 +928,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid or missing backup file.', retryable: false } }, 400);
     }
     try {
-      const authRes = await withMaintenance(() => multiKernel.restoreWithAuthority(name, target));
+      const authRes = await withMaintenance(() => backupService.restoreDatabaseSnapshot(name, target));
       return c.json({ ok: true, value: { openGeneration: handle.openGeneration, restoreIncarnation: authRes.newIncarnation, replayedErasureCount: authRes.replayedErasureCount } });
     } catch {
       if (multiKernel.recoveryCoordinator.isWritesPaused()) return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Restore rollback failed; instance remains paused.', retryable: false } }, 503);
@@ -834,7 +939,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   // Both authority connections share this instance's SQLite memory database.
   const authorityPath = resolvedDatabasePath === ':memory:'
     ? `file:ownclass-authority-${crypto.randomUUID()}?mode=memory&cache=shared`
-    : authorityStorePathForDatabase(resolvedDatabasePath);
+    : authorityStorePathForDatabase(resolvedDatabasePath, databaseConnection);
   const memoDurability = (() => {
     try {
       return new HostMemoDurabilityStore(authorityPath);
@@ -859,8 +964,9 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     handle,
     options.blobDir,
     memoDurability,
+    () => multiKernel.authorityStore,
   );
-  const multiKernel = (() => {
+  const multiKernel: MultiKernelHostBundle = (() => {
     try {
       return mountMultiKernelHostRoutes({
         app,
@@ -871,6 +977,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         clock,
         isSystemAdmin,
         authorizeLearningRead,
+        authorizeLearningWrite: (actor, runId) => authorizeLearningRun(actor, runId, 'submit_delivery'),
         resolvePortalAndActor,
         readJsonBounded,
         onAuthorityErasure: () => wrongBookByNamespace.clear(),
@@ -972,6 +1079,10 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       throw error;
     }
   }
+  function getRunTombstone(actor: ActorContext, runId: RunId) {
+    const opaqueId = handle.app.kernel.engine.getPrincipalOpaqueId(actor.namespaceId, actor.principalId);
+    return opaqueId ? multiKernel.authorityStore.getRunTombstone(actor.namespaceId, runId, opaqueId) : undefined;
+  }
   const memos = new HostMemoService({
     getDb: () => handle.app.kernel.store.db,
     handle,
@@ -984,6 +1095,12 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     courseLearning: () => courseLearning,
   });
   mountMemoMediaRoutes({ app, service: memoMedia, memos, sessionStore, clock, isMaintenanceBusy });
+  const formalAiTasks = new FormalAiTaskService({
+    getDb: () => handle.app.kernel.store.db, handle, clock,
+    cognitiveStore: multiKernel.cognitiveStore, authorityStore: multiKernel.authorityStore,
+    resolveActorOpaqueId: multiKernel.resolveActorOpaqueId, authorizeLearningRead,
+    wakeWorker: () => aiWorker?.wake(),
+  });
   const courseLearning = mountStudentPortalRoutes({
     authorizeLearningRead,
     memos,
@@ -998,6 +1115,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     memoDurability,
     pruneMemoMedia: () => { pruneHostMemoMedia(handle.app.kernel.store.db, options.blobDir); },
     resolveActorOpaqueId: multiKernel.resolveActorOpaqueId,
+    formalAiTasks,
   });
 
   mountAdvancedPortalRoutes({
@@ -1013,6 +1131,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     cognitiveStore: multiKernel.cognitiveStore,
     authorityStore: multiKernel.authorityStore,
     resolveActorOpaqueId: multiKernel.resolveActorOpaqueId,
+    wakeAiWorker: () => aiWorker?.wake(),
   });
 
   const reports = new ReportService({
@@ -1030,11 +1149,8 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   mountWrongPracticeRoutes({ app, service: wrongPractice, readJsonBounded,
     resolveActor: c => resolveActorFromCookies({ cookieHeader: c.req.header('cookie'), portal: 'student', sessions: sessionStoreProxy, nowIso: clock.nowIso() }),
   });
-  const formalAiTasks = new FormalAiTaskService({
-    getDb: () => handle.app.kernel.store.db, handle, clock,
-    cognitiveStore: multiKernel.cognitiveStore, authorityStore: multiKernel.authorityStore,
-    resolveActorOpaqueId: multiKernel.resolveActorOpaqueId, authorizeLearningRead,
-  });
+  aiWorker = new AiTaskWorker({ getDb: () => handle.app.kernel.store.db, cognitiveStore: multiKernel.cognitiveStore,
+    formal: formalAiTasks, clock, isMaintenanceBusy });
   const attemptReviews = new AttemptReviewService({
     getDb: () => handle.app.kernel.store.db, handle, clock,
     cognitiveStore: multiKernel.cognitiveStore, authorityStore: multiKernel.authorityStore,
@@ -1057,11 +1173,19 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   mountHostBackupRoutes({
     app, service: backupService, getDb: () => handle.app.kernel.store.db,
     resolveActor: c => resolveActorFromCookies({ cookieHeader: c.req.header('cookie'), portal: 'teacher', sessions: sessionStoreProxy, nowIso: clock.nowIso() }),
-    isOperator: isSystemAdmin, withMaintenance, isMaintenanceBusy,
+    isOperator: isSystemAdmin, withMaintenance, isMaintenanceBusy, secret: getSecretMaterialForBackup,
   });
 
   mountSpecDocumentRoutes(app);
   if (options.webRoot) mountProductionWeb(app, options.webRoot);
+  try {
+    if (!multiKernel.recoveryCoordinator.isWritesPaused()) multiKernel.replayAcceptedErasures();
+  } catch (error) {
+    multiKernel.close();
+    memoDurability.close();
+    handle.close();
+    throw error;
+  }
 
   return {
     app,
@@ -1089,6 +1213,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       backupTimer.unref();
     },
     close() {
+      aiWorker?.close();
       if (backupTimer) clearInterval(backupTimer);
       memoDurability.close();
       multiKernel.close();

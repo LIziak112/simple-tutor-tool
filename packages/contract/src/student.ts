@@ -170,7 +170,8 @@ export const studentResetLinkDataSchema = z.object({
 
 /** POST /api/public/student/login 请求体（登录页输入，密码只要求非空） */
 export const studentLoginRequestSchema = z.object({
-  loginName: z.string().trim().min(1, "请输入登录名").max(STUDENT_NAME_MAX),
+  loginName: z.string().trim().min(1, "请输入登录名").max(64),
+  teacherLoginName: z.string().trim().min(1).max(64).optional(),
   password: z.string().min(1, "请输入密码").max(STUDENT_PASSWORD_MAX),
 });
 

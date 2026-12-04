@@ -5,12 +5,14 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { browserEnabled, checkMemoSourceInBrowser } from './wave3-memo-browser.mjs';
 import { deflateSync, gzipSync, gunzipSync, crc32, inflateRawSync } from 'node:zlib';
 import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { questionSchema } from '@tutor/contract';
+import { ensureStageCSchema } from '../../apps/server/dist/teacher-portal-routes.js';
 import { lintDocument } from '@tutor/md-dsl';
 import { assertSeparateMigrationDirectories } from '../../scripts/migrate-v2-to-v3.mjs';
 import { planLegacyAssignmentIds } from '../../scripts/migrate-v2-assignment-identities.mjs';
@@ -193,7 +195,7 @@ const app = createOwnClassV3Server({
 });
 const http = createServer(getRequestListener(app.app.fetch));
 http.listen(0, '127.0.0.1', () => process.stdout.write(String(http.address().port) + '\\n'));
-process.once('SIGTERM', () => http.close(() => { app.close(); process.exit(0); }));
+process.once('message', () => http.close(() => { app.close(); process.exit(0); }));
 `;
 
 async function fixture(t, modifySource) {
@@ -207,9 +209,9 @@ async function fixture(t, modifySource) {
   let base;
   const cookies = new Map();
   async function stop() {
-    if (!proc || proc.exitCode !== null) return;
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
     const exit = once(proc, 'exit');
-    proc.kill('SIGTERM');
+    proc.send('close');
     assert.deepEqual(await exit, [0, null]);
   }
   t.after(async () => { try { await stop(); } finally { fs.rmSync(dir, { recursive: true, force: true }); } });
@@ -237,7 +239,7 @@ async function fixture(t, modifySource) {
   }
   async function restart(data = target) {
     await stop();
-    proc = spawn(process.execPath, ['--input-type=module', '-e', server], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...env, OWNCLASS_DATA_DIR: data } });
+    proc = spawn(process.execPath, ['--input-type=module', '-e', server], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: { ...env, OWNCLASS_DATA_DIR: data } });
     let stderr = '';
     proc.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
     const port = await Promise.race([
@@ -621,6 +623,100 @@ test('Migration path preflight guards the CLI and permits a separate forced migr
   assert.equal(JSON.parse(migrated.stdout).status, 'VERIFIED_PASS');
   assert.equal(fs.existsSync(stale), false);
   assertSourcePreserved();
+
+  const publishedDb = path.join(separate, 'ownclass.db');
+  const publishedHash = digest(fs.readFileSync(publishedDb));
+  const crashHook = path.join(dir, 'interrupt-publication.mjs');
+  fs.writeFileSync(crashHook, `import fs from 'node:fs';
+    import path from 'node:path';
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (from === process.env.OWNCLASS_TEST_DEST && path.basename(to) === 'previous') process.exit(77);
+    };`);
+  const interrupted = spawnSync(process.execPath, ['--import', pathToFileURL(crashHook).href, 'scripts/migrate-v2-to-v3.mjs',
+    '--source', source, '--target', separate, '--force'], { encoding: 'utf8', env: { ...process.env, OWNCLASS_TEST_DEST: separate } });
+  assert.equal(interrupted.status, 77, interrupted.stderr);
+  assert.equal(fs.existsSync(separate), false);
+  const broken = new Database(sourceDb);
+  broken.exec('DROP TABLE responses');
+  broken.close();
+  assert.equal(migrate(separate).status, 1);
+  assert.equal(digest(fs.readFileSync(publishedDb)), publishedHash);
+  const fresh = path.join(dir, 'fresh');
+  assert.equal(migrate(fresh).status, 1);
+  assert.equal(fs.existsSync(fresh), false);
+  const duplicates = new Database(sourceDb);
+  duplicates.exec("ALTER TABLE students ADD COLUMN login_name TEXT; ALTER TABLE students ADD COLUMN password_hash TEXT; UPDATE students SET login_name='duplicate',password_hash='historical'");
+  duplicates.close();
+  const ambiguous = migrate(separate);
+  assert.equal(ambiguous.status, 1);
+  assert.match(ambiguous.stderr, /Ambiguous student logins/);
+  assert.ok([studentId, otherId].every(id => ambiguous.stderr.includes(id)));
+  assert.equal(digest(fs.readFileSync(publishedDb)), publishedHash);
+  assert.deepEqual(fs.readdirSync(dir).filter(name => name.startsWith('.migrate-')), []);
+});
+
+test('An existing v3 credentials table upgrades in place to per-teacher uniqueness', () => {
+  const db = new Database(':memory:');
+  try {
+    db.exec(`CREATE TABLE host_student_passwords(student_id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL, login_name TEXT NOT NULL UNIQUE,
+      password_salt TEXT NOT NULL, password_hash TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO host_student_passwords VALUES ('first','ns1','same','salt','old-hash','date')`);
+    ensureStageCSchema(db);
+    ensureStageCSchema(db);
+    assert.equal(db.prepare('SELECT password_hash FROM host_student_passwords WHERE student_id=?').pluck().get('first'), 'old-hash');
+    const insert = db.prepare("INSERT INTO host_student_passwords VALUES (?,?,'same','salt','new-hash','date')");
+    insert.run('second', 'ns2');
+    assert.throws(() => insert.run('third', 'ns1'), /UNIQUE/);
+  } finally { db.close(); }
+});
+
+test('Migration preserves teacher-scoped student logins, preferences, scheduled catalog entries and memo watermarks', async t => {
+  const token = 'octok_synthetic_teacher_migration';
+  const sharedLogin = 'student_'.padEnd(64, 'x');
+  const itemId = oldId(981);
+  const secondStudent = oldId(982);
+  const f = await fixture(t, source => {
+    const db = new Database(path.join(source, 'tutor.db'));
+    try {
+      db.exec(`ALTER TABLE teachers ADD COLUMN api_token TEXT;
+        ALTER TABLE teachers ADD COLUMN practice_feedback_policy TEXT;
+        ALTER TABLE teachers ADD COLUMN student_self_review_enabled INTEGER;
+        ALTER TABLE students ADD COLUMN login_name TEXT;
+        ALTER TABLE students ADD COLUMN password_hash TEXT;
+        ALTER TABLE course_items ADD COLUMN publish_at TEXT`);
+      db.prepare('UPDATE teachers SET api_token=?, practice_feedback_policy=?, student_self_review_enabled=1').run(token, 'after_attempt');
+      db.prepare('INSERT INTO teachers(id, login_name, password_hash, created_at) SELECT ?,?,password_hash,created_at FROM teachers').run(oldId(983), 'second_teacher');
+      db.prepare('UPDATE students SET login_name=?, password_enabled=1, password_hash=(SELECT password_hash FROM teachers WHERE id=?) WHERE id=?')
+        .run(sharedLogin, teacherId, studentId);
+      db.prepare(`INSERT INTO students(id,teacher_id,display_name,login_name,link_token,link_enabled,password_enabled,password_hash,created_at)
+        SELECT ?,?,'Second learner',login_name,'second-synthetic',1,1,password_hash,created_at FROM students WHERE id=?`)
+        .run(secondStudent, oldId(983), studentId);
+      db.prepare(`INSERT INTO course_items(id,course_id,item_type,ref_id,title,"order",visible,created_at,publish_at)
+        VALUES (?,?,'unit',?,'Scheduled',0,1,?,?)`).run(itemId, courseId, unitId, started, '2099-01-01T00:00:00.000Z');
+    } finally { db.close(); }
+  });
+  assert.equal(f.result.status, 0, f.result.stderr || f.result.stdout);
+  const login = async teacherLoginName => {
+    const result = await fetch(f.origin() + '/api/public/student/login', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ loginName: sharedLogin, password, teacherLoginName }) });
+    return [result.status, await result.json()];
+  };
+  assert.equal((await login())[1].error, 'TEACHER_LOGIN_REQUIRED');
+  assert.equal((await login('wave3_teacher'))[1].data.id, studentId);
+  assert.equal((await login('second_teacher'))[1].data.id, secondStudent);
+  assert.equal((await login('absent_teacher'))[0], 401);
+  const settings = await f.teacher('/api/teacher/settings/practice-feedback');
+  assert.deepEqual([settings.practiceFeedbackPolicy, settings.studentSelfReviewEnabled], ['after_attempt', true]);
+  assert.equal((await f.teacher('/api/teacher/api-token')).token, token);
+  assert.ok(!(await f.student(`/api/student/courses/${courseId}`)).items.some(item => item.id === itemId));
+  const inspect = new Database(path.join(f.target, 'ownclass.db'), { readonly: true });
+  try {
+    assert.equal(inspect.prepare("SELECT value_json FROM host_kv_prefs WHERE scope_id=? AND pref_key='course_item_publish_at'").pluck().get(itemId), '"2099-01-01T00:00:00.000Z"');
+    assert.deepEqual(inspect.prepare('SELECT DISTINCT origin_erasure_seq FROM host_memos').pluck().all(), [1]);
+    assert.deepEqual(inspect.prepare('SELECT DISTINCT origin_erasure_seq FROM host_memo_client_keys').pluck().all(), [1]);
+  } finally { inspect.close(); }
 });
 
 test('W3-199 formal CLI reports authorized semantic reconciliation separately from transport', async t => {
@@ -764,10 +860,20 @@ test('W3-199 formal gate fails for a saved draft that acquired a false delivery'
   await f.stop();
   const { code, report } = f.verifyTarget();
   assert.equal(code, 1, JSON.stringify(report));
-  assert.equal(report.transport.complete, true);
+  assert.equal(report.transport.complete, true, JSON.stringify(report.assetMigration?.verification));
   const failures = report.semantic.differences.filter(d => d.status === 'failed');
   assert.deepEqual(failures.map(d => [d.category, d.responseId]), [['delivery', responseId(1, 1)]]);
   assert.match(failures[0].reason, /Expected draft.*submitted/);
+
+  const db = new Database(path.join(f.target, 'ownclass.db'));
+  try {
+    assert.equal(db.prepare('UPDATE principal_bindings SET created_at = ? WHERE principal_id = ?')
+      .run('1999-01-01T00:00:00.000Z', studentId).changes, 1);
+  } finally { db.close(); }
+  const changed = f.verifyTarget();
+  assert.equal(changed.code, 1);
+  assert.equal(changed.report.transport.complete, false);
+  assert.ok(changed.report.assetMigration.verification.mismatches.includes('principals'));
 });
 
 test('W3-199 formal gate fails for copied circles missing from the learner annotation route', async t => {
@@ -827,10 +933,12 @@ test('W3-223 teacher trace export shares historical time and edit-count semantic
   }
 });
 
-test('W3-219 native scratch seals the original draft on first submission and keeps later edits separate', async t => {
+test('W3-219 native scratch seals the original draft and rejects edits after settlement', async t => {
   const f = await fixture(t);
-  const { runId } = await f.student(`/api/student/assignments/${oldId(2)}/attempt`, { redo: true });
-  const node = findQuestion(await f.boot(runId), 'q1');
+  const assignmentId = oldId(2);
+  const { runId } = await f.student(`/api/student/assignments/${assignmentId}/attempt`, { redo: true });
+  const boot = await f.boot(runId);
+  const node = findQuestion(boot, 'q1');
   const scratchUrl = `/api/v3/scratch-drafts/${runId}/${node.nodeId}`;
   const first = await f.student(scratchUrl, { expectedRevision: 0, mutationId: 'native_scratch1', document: note([stroke]) }, { method: 'PUT' });
   const commandUrl = `/api/kernel/runs/${runId}/commands`;
@@ -838,15 +946,36 @@ test('W3-219 native scratch seals the original draft on first submission and kee
     attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
     entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: '4' } }] };
   await f.student(commandUrl, command);
-  await f.student(scratchUrl, { expectedRevision: 1, mutationId: 'native_scratch2', document: note([later]) }, { method: 'PUT' });
+  const canWriteScratch = nodeView => nodeView.allowedCommands.some(kind => kind === 'submit_delivery' || kind === 'amend_delivery');
+  const afterDelivery = await f.view(runId);
+  assert.equal(canWriteScratch(afterDelivery.nodes[node.nodeId]), false);
+  const locked = await f.student(scratchUrl, { expectedRevision: 1, mutationId: 'native_scratch2', document: note([later]) }, { method: 'PUT', status: 409 });
+  assert.equal(locked.error, 'DRAFT_LOCKED');
+
+  const otherNodes = questions.filter(q => q.id !== 'q1').map(q => findQuestion(boot, q.id));
+  const openNode = otherNodes[0];
+  assert.equal(canWriteScratch(afterDelivery.nodes[openNode.nodeId]), true);
+  const openScratchUrl = `/api/v3/scratch-drafts/${runId}/${openNode.nodeId}`;
+  await f.student(openScratchUrl, { expectedRevision: 0, mutationId: 'open_node_scratch', document: note([later]) }, { method: 'PUT' });
   await f.student(commandUrl, command);
+  for (const otherNode of otherNodes) {
+    await f.student(commandUrl, { ...command, operationId: `native_seal_${otherNode.nodeId}`, nodeId: otherNode.nodeId,
+      entries: [{ slotId: otherNode.slots[0].slotId, payload: { kind: 'scalar', value: '4' } }] });
+  }
+  const settlement = await f.student(`/api/student/assignments/${assignmentId}/submit`, { runId });
+  assert.ok(settlement.submittedAt);
+  const submitted = await f.student(openScratchUrl, { expectedRevision: 1, mutationId: 'submitted_scratch', document: note([stroke]) },
+    { method: 'PUT', status: 409 });
+  assert.equal(submitted.error, 'ALREADY_SUBMITTED');
+
   await f.restart();
   const teacher = row(await f.detail({ attemptId: runId }), 'q1');
   assert.equal(teacher.hasScratch, true);
   assert.equal(teacher.scratchEvidence.state, 'frozen');
   assert.equal(teacher.scratchEvidence.revision, first.newRevision);
   assert.deepEqual(teacher.scratchEvidence.document, note([stroke]));
-  assert.deepEqual((await f.student(scratchUrl)).document, note([later]));
+  assert.deepEqual((await f.student(scratchUrl)).document, note([stroke]));
+  assert.deepEqual((await f.student(openScratchUrl)).document, note([later]));
   const own = await f.student(`/api/student/attempts/${runId}/context`);
   assert.deepEqual(own.questionFacts.find(q => q.nodeId === node.nodeId).scratchEvidence, teacher.scratchEvidence);
   const view = await f.view(runId);
@@ -882,7 +1011,7 @@ test('W3-REVIEW source PNGs require decodable pixels and identify both affected 
     db.close();
   });
   assert.equal(f.result.status, 1, JSON.stringify(f.report));
-  assert.notEqual(f.report.status, 'VERIFIED_PASS');
+  assert.equal(f.report.status, 'NEEDS_REVIEW');
   const draft = await f.record(1);
   const boot = await f.boot(draft.runId);
   const getAnnotation = node => f.student('/api/v3/annotations/' + draft.runId + '/' + node.nodeId);
@@ -904,6 +1033,12 @@ test('W3-REVIEW source PNGs require decodable pixels and identify both affected 
       ['submitted_ink', responseId(2, 1), oldId(840)],
     ]);
   }
+  fs.writeFileSync(path.join(f.target, 'blobs/annotations/truncated.png'), Buffer.from('transport corruption'));
+  const corrupted = f.verifyTarget();
+  assert.equal(corrupted.code, 1);
+  assert.equal(corrupted.report.status, 'MISMATCH_FOUND');
+  assert.equal(corrupted.report.transport.complete, false);
+  assert.ok(corrupted.report.needsReview.length > 0);
 });
 
 test('W3-REVIEW previously stored corrupt PNG is not served from either authorized surface', async t => {
@@ -1027,9 +1162,105 @@ test('W3-R3 explicit old sealed binding is blocking when it names the neighborin
   for (const report of [f.report, verify.report]) {
     const failures = report.semantic.differences.filter(d => d.blocking);
     assert.deepEqual(failures.map(d => [d.category, d.responseId, d.entityId, d.status]),
-      [['scratch', responseId(2, 1), oldId(851), 'failed']]);
+      [['scratch', responseId(2, 1), oldId(851), 'insufficient_evidence']]);
     assert.match(failures[0].reason, /does not identify this response/);
   }
+});
+
+test('v2 draft answers, handwritten artifacts, scratch heads and response metadata survive migration and verification', async t => {
+  const draftAttempt = oldId(1);
+  const response = responseId(1, 3);
+  const handwritingId = oldId(870);
+  const noteId = oldId(871);
+  const versionId = oldId(872);
+  const sceneInkId = oldId(873);
+  const elements = [{ id: 'historical-line', type: 'line', x: 10, y: 12, points: [[0, 0], [40, 40]] }];
+  const answer = { kind: 'final', finalAnswer: '4' };
+  const f = await fixture(t, source => {
+    const db = new Database(path.join(source, 'tutor.db'));
+    db.exec(`ALTER TABLE ink ADD COLUMN revision INTEGER DEFAULT 1;
+      ALTER TABLE notes ADD COLUMN reflection_stuck_at TEXT;
+      ALTER TABLE notes ADD COLUMN reflection_error_cause TEXT;
+      ALTER TABLE responses ADD COLUMN hints_used INTEGER;
+      ALTER TABLE responses ADD COLUMN hints_opened_json TEXT;
+      ALTER TABLE responses ADD COLUMN rubric_agent_json TEXT;`);
+    const oldInk = db.prepare('SELECT strokes_path,png_path FROM ink WHERE id=?').get(oldId(840));
+    const inkPath = `blobs/ink/${draftAttempt}`;
+    fs.mkdirSync(path.join(source, inkPath), { recursive: true });
+    const strokesPath = `${inkPath}/draft.json.gz`;
+    const scenePath = `${inkPath}/scene.json.gz`;
+    const pngPath = `${inkPath}/draft.png`;
+    fs.copyFileSync(path.join(source, oldInk.strokes_path), path.join(source, strokesPath));
+    fs.copyFileSync(path.join(source, oldInk.png_path), path.join(source, pngPath));
+    fs.writeFileSync(path.join(source, scenePath), gzipSync(Buffer.from(JSON.stringify({ engine: 'excalidraw', version: 1,
+      data: { scene: { elements } }, updatedAt: Date.parse(started) }))));
+    const insertInk = db.prepare('INSERT INTO ink (id,attempt_id,question_id,strokes_path,png_path,width,height,stroke_count,updated_at,revision) VALUES (?,?,?,?,?,600,400,1,?,3)');
+    insertInk.run(handwritingId, draftAttempt, 'q3', strokesPath, pngPath, started);
+    insertInk.run(sceneInkId, draftAttempt, 'q4', scenePath, pngPath, started);
+    db.prepare('UPDATE responses SET ink_id=? WHERE id=?').run(sceneInkId, responseId(1, 4));
+    db.prepare(`UPDATE responses SET answer_json=?,answer_revision=4,ink_id=?,hints_used=2,hints_opened_json='[0,1]',rubric_agent_json=? WHERE id=?`)
+      .run(JSON.stringify(answer), handwritingId, '{"summary":"original"}', response);
+    db.prepare("UPDATE responses SET grading_policy='manual_only',auto_correct=NULL,final_correct=NULL WHERE id=?").run(responseId(2, 1));
+    db.prepare(`INSERT INTO notes VALUES (?,?,?,?, 'scratch',2,?,'移项','符号写反')`).run(noteId, draftAttempt, 'q3', response, versionId);
+    db.prepare(`INSERT INTO note_versions SELECT ?,?,revision,body_path,hash,stroke_count,point_count,paper_width,paper_height,server_saved_at,render_version
+      FROM note_versions WHERE id=?`).run(versionId, noteId, oldId(852));
+    db.close();
+  });
+  assert.equal(f.report.status, 'VERIFIED_PASS', JSON.stringify(f.report));
+  const record = await f.record(1);
+  const boot = await f.boot(record.runId);
+  const node = findQuestion(boot, 'q3');
+  const slotId = node.slots[0].slotId;
+  const route = `/api/kernel/runs/${record.runId}/answer-drafts/${node.nodeId}/${slotId}`;
+  assert.deepEqual(await f.student(route), { revision: 4, value: JSON.stringify(answer) });
+  const frozen = await f.student(route + '__ink');
+  assert.equal(frozen.revision, 3);
+  assert.equal(JSON.parse(frozen.value).ref.driverId, 'ownclass.ink');
+  const sceneNode = findQuestion(boot, 'q4');
+  const sceneDraft = await f.student(`/api/kernel/runs/${record.runId}/answer-drafts/${sceneNode.nodeId}/${sceneNode.slots[0].slotId}__ink`);
+  const sceneRef = JSON.parse(sceneDraft.value).ref;
+  const documentUrl = `/api/kernel/artifacts/ownclass.ink/${sceneRef.artifactId}/${sceneRef.revision}?runId=${record.runId}&nodeId=${sceneNode.nodeId}`;
+  assert.deepEqual((await f.student(documentUrl)).representation.elements, elements);
+  assert.deepEqual(await f.student(documentUrl + '&format=png', undefined, { raw: true }), image);
+  assert.deepEqual(await f.student(`/api/v3/scratch-drafts/${record.runId}/${node.nodeId}`), { revision: 2, document: note([later]) });
+  assert.equal(row(await f.detail(record), 'q3').hintsUsed, 2);
+  const pending = row(await f.detail(await f.record(2)), 'q1');
+  assert.deepEqual((await f.teacher('/api/teacher/pending-marks')).marks.find(mark => mark.responseId === pending.responseId)?.ink, pending.ink);
+  await f.stop();
+  const db = new Database(path.join(f.target, 'ownclass.db'));
+  const saved = db.prepare('SELECT metadata_json FROM host_legacy_response_metadata WHERE run_id=? AND node_id=?').get(record.runId, node.nodeId);
+  assert.deepEqual(JSON.parse(saved.metadata_json), {
+    fields: { hints_used: 2, hints_opened_json: '[0,1]', rubric_agent_json: '{"summary":"original"}' },
+    reflections: [{ noteId, phase: 'scratch', revision: 2, sealedAt: null, stuckAt: '移项', errorCause: '符号写反' }],
+  });
+  assert.equal(f.verifyTarget().code, 0);
+  assert.equal(db.prepare('DELETE FROM host_learning_answer_drafts WHERE run_id=? AND node_id=? AND slot_id=?').run(record.runId, node.nodeId, slotId).changes, 1);
+  db.close();
+  const verify = f.verifyTarget();
+  assert.equal(verify.code, 1);
+  assert.equal(verify.report.status, 'MISMATCH_FOUND');
+  assert.ok(verify.report.semantic.differences.some(d => d.category === 'answer_draft' && d.status === 'failed' && d.responseId === response));
+});
+
+test('v2 revoked assignment access still verifies the preserved draft and frozen nodes', async t => {
+  const f = await fixture(t, source => {
+    const db = new Database(path.join(source, 'tutor.db'));
+    db.exec('ALTER TABLE assignments ADD COLUMN deleted_at TEXT');
+    db.prepare('UPDATE assignments SET deleted_at=? WHERE id=?').run(submitted, oldId(1));
+    db.close();
+  });
+  assert.equal(f.report.status, 'VERIFIED_PASS', JSON.stringify(f.report));
+  const paper = f.report.coordinates[oldId(1)];
+  await f.student(`/api/kernel/runs/${paper.runId}/bootstrap`, undefined, { status: 403 });
+  assert.equal((await f.detail({ attemptId: paper.runId })).questions.length, questions.length);
+  await f.stop();
+  assert.equal(f.verifyTarget().code, 0);
+  const db = new Database(path.join(f.target, 'ownclass.db'));
+  assert.equal(db.prepare('UPDATE host_question_learning SET change_count=99 WHERE run_id=? AND node_id=?').run(paper.runId, paper.nodes[responseId(1, 3)]).changes, 1);
+  db.close();
+  const verify = f.verifyTarget();
+  assert.equal(verify.report.status, 'MISMATCH_FOUND');
+  assert.ok(verify.report.semantic.differences.some(d => d.category === 'learning_facts' && d.status === 'failed' && d.responseId === responseId(1, 3)));
 });
 
 test('W3-R3 evidence matrix rejects extra, missing and mismatched observations independently', async t => {
@@ -1210,7 +1441,7 @@ test('W3-R4 import and verify distinguish preserved states from known sealed evi
       if (entry.reason) {
         assert.notEqual(report.status, 'VERIFIED_PASS');
         assert.deepEqual(failures.map(d => [d.category, d.responseId, d.entityId, d.status]),
-          [['scratch', responseId(2, 1), oldId(851), 'failed']]);
+          [['scratch', responseId(2, 1), oldId(851), 'insufficient_evidence']]);
         assert.match(failures[0].reason, entry.reason);
       } else {
         assert.equal(report.status, 'VERIFIED_PASS');
@@ -1323,8 +1554,10 @@ test('stage #211/#215 cross-flow preserves grouped material, formal drafts and t
   const { f, assignmentId, runId, nodes } = await stageQuestionInkFixture(t);
   assert.equal(nodes[0].materialRefs.length, 1);
   assert.deepEqual(nodes[0].materialRefs, nodes[1].materialRefs);
-  const browser = spawnSync('python3', ['tests/e2e/stage-211-215-cross-browser.py'], {
+  const python = process.platform === 'win32' ? 'py.exe' : 'python3';
+  const browser = spawnSync(python, ['tests/e2e/stage-211-215-cross-browser.py'], {
     encoding: 'utf8', timeout: 70_000,
+    env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
     input: JSON.stringify({
       origin: f.origin(), chromium: process.env.W3_CHROMIUM ?? '/usr/bin/chromium',
       token: 'wave3-synthetic-student', password, assignmentId, runId,

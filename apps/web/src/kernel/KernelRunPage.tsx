@@ -17,6 +17,7 @@ import { useStudentWorkspace } from '@/features/student/student-workspace-layout
 import { KernelAttemptReviewPanel } from './KernelAttemptReviewPanel.js';
 import { KernelAttemptWorkspace } from './KernelAttemptWorkspace.js';
 import { KernelTeacherGradingWorkspace } from './KernelTeacherGradingWorkspace.js';
+import { getBrowserOfflineStore } from './indexeddb-offline-adapter.js';
 
 type BootstrapState =
   | { readonly kind: 'loading' }
@@ -67,6 +68,7 @@ export function KernelRunPage({
       new OwnClassKernelClient({
         baseUrl,
         headers: { 'x-portal': portal },
+        onTombstone: (signal) => { void getBrowserOfflineStore()?.applyTombstonePurge(signal).catch(() => {}); },
       }),
     [baseUrl, portal]
   );
@@ -156,6 +158,8 @@ export function KernelRunPage({
             runId={state.data.runId}
             namespaceId={state.data.namespaceId}
             principalId={state.data.principalId}
+            learnerOpaqueId={state.data.learnerOpaqueId}
+            originErasureSeq={state.data.originErasureSeq}
             spec={state.data.spec}
             publicItems={publicItemMap}
             client={client}

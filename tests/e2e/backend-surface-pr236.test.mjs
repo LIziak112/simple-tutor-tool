@@ -23,11 +23,11 @@ async function startProduct(dataDir, secret) {
     cwd: dataDir,
     env: { ...process.env, NODE_ENV: 'production', OWNCLASS_DATA_DIR: dataDir, OWNCLASS_SECRET_KEY: secret,
       OWNCLASS_ADMIN_IDS: '', HOST: '127.0.0.1', PORT: '0' },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   const exited = once(child, 'exit');
   async function stop() {
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    if (child.exitCode === null && child.signalCode === null) child.send({ type: 'ownclass.shutdown' });
     assert.deepEqual(await exited, [0, null]);
   }
   let stdout = '', stderr = '';
@@ -88,8 +88,8 @@ test('#236 production DSL delivery from the generator, MCP and the import page',
     'example.md': await official('完整样例.md'),
     'prompt.md': renderPromptTemplateMarkdown(directives),
   };
-  assert.equal(documents['rules.md'], await official('规范.md'));
-  assert.equal(documents['prompt.md'], await official('提示词模板.md'));
+  assert.equal(documents['rules.md'], (await official('规范.md')).replaceAll('\r\n', '\n'));
+  assert.equal(documents['prompt.md'], (await official('提示词模板.md')).replaceAll('\r\n', '\n'));
 
   const compare = async origin => {
     await mcp(origin, '/mcp', token, async client => {

@@ -13,6 +13,7 @@ export function collectEvidence(source, ink, attempt, response, delivery, origin
       : { id: original.id, phase: original.phase, unknown: decoded.reason };
   });
   let scratch = ink.inspectScratch(response);
+  const scratchDraft = delivery === 'draft' ? ink.readScratchDraft(response) : null;
   if (delivery === 'draft' && scratch.kind !== 'invalid') {
     scratch = scratch.value.state === 'frozen'
       ? { ...scratch, kind: 'invalid', reason: 'Explicit sealed scratch has no original delivery for this response' }
@@ -23,19 +24,20 @@ export function collectEvidence(source, ink, attempt, response, delivery, origin
   if (response.ink_id != null && delivery === 'explicit_blank') {
     // A historical blank can point to draft ink. The destination must not expose it as a delivery.
     handwriting = { kind: 'unrecorded', state: 'legacy_unverified', id: response.ink_id };
-  } else if (response.ink_id != null && delivery === 'submitted') {
+  } else if (response.ink_id != null && (delivery === 'submitted' || delivery === 'draft')) {
     const at = response.submitted_at ?? attempt.submitted_at ?? attempt.frozen_at ?? attempt.last_activity_at ?? attempt.started_at;
-    const expected = ink.readHandwriting(response, at);
+    const expected = ink.readHandwriting(response, delivery === 'draft' ? null : at);
     if (expected?.ok) {
       const { engine, logicalWidth, strokes, deleted, elements, snapshotPngBase64 } = expected.value;
-      handwriting = { kind: 'bound', id: response.ink_id, engine, logicalWidth, strokes,
+      handwriting = { kind: delivery === 'draft' ? 'draft' : 'bound', state: 'none', id: response.ink_id, engine, logicalWidth, strokes,
         deleted: engine === 'atrament' ? deleted ?? [] : undefined, elements,
-        sha256: sha256(Buffer.from(snapshotPngBase64, 'base64')), size: expected.size };
+        sha256: sha256(Buffer.from(snapshotPngBase64, 'base64')), size: expected.size,
+        revision: expected.revision, savedAt: expected.savedAt ?? at };
     } else {
       handwriting = { kind: 'invalid', id: response.ink_id, reason: expected?.reason ?? 'No original delivered handwriting evidence' };
     }
   }
-  return { annotations, scratch, handwriting };
+  return { annotations, scratch, handwriting, scratchDraft };
 }
 
 async function compareAnnotations(paper, q, http, record) {
@@ -81,7 +83,7 @@ async function compareAnnotations(paper, q, http, record) {
 function compareScratch(q, surfaces, record) {
   const { kind, value, entityId, reason } = q.evidence.scratch;
   if (kind === 'invalid') {
-    record('scratch', 'failed', reason, entityId);
+    record('scratch', 'insufficient_evidence', reason, entityId);
     return;
   }
   const wrong = roles.find(role => {
@@ -147,14 +149,17 @@ async function compareHandwriting(paper, q, surfaces, http, record, claimedInk) 
       http(paper, role, ink.documentUrl),
       http(paper, role, ink.pngUrl, { binary: true }),
     ]);
-    const original = vector.data?.representation;
-    return png.bytes && sha256(png.bytes) === expected.sha256 && original?.engine === expected.engine
-      && original.logicalWidth === expected.logicalWidth && same(original.strokes, expected.strokes)
-      && same(original.deleted, expected.deleted) && same(original.elements, expected.elements);
+    return matchesOriginalHandwriting(vector.data?.representation, png.bytes, expected);
   }));
   const missing = roles.find((_, index) => !observed[index]);
   if (missing) record('submitted_ink', 'failed', 'Submitted handwriting is not readable as its original vector and PNG on ' + missing, expected.id);
   else record('submitted_ink', 'verified');
+}
+
+export function matchesOriginalHandwriting(vector, png, expected) {
+  return Boolean(png && sha256(png) === expected.sha256 && vector?.engine === expected.engine
+    && vector.logicalWidth === expected.logicalWidth && same(vector.strokes, expected.strokes)
+    && same(vector.deleted, expected.deleted) && same(vector.elements, expected.elements));
 }
 
 export async function reconcileEvidence(paper, q, surfaces, http, record, claimedInk) {

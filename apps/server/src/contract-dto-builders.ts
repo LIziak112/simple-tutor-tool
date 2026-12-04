@@ -96,18 +96,21 @@ export function buildDeviceList(
   db: Database.Database,
   namespaceId: string,
   scopeId: string,
-  nowIso?: string,
-  headerGetter?: (name: string) => string | undefined
+  nowIso: string,
+  headerGetter: (name: string) => string | undefined,
+  subjectType: 'teacher' | 'student',
+  bindDevice: (deviceId: string | undefined) => string | null,
 ): { devices: Device[]; unassignedSessionCount: number; currentDeviceId: string | null } {
-  const ts = nowIso ?? new Date().toISOString();
+  const ts = nowIso;
   let devices = readStoredDevices(db, namespaceId, scopeId);
   const rawId = headerGetter?.(DEVICE_ID_HEADER)?.trim();
   const rawInfo = headerGetter?.(DEVICE_INFO_HEADER);
+  const currentDeviceId = bindDevice(rawId);
 
   if (rawInfo) {
     try {
       const parsedInfo = deviceRegisterSchema.safeParse(JSON.parse(rawInfo));
-      if (parsedInfo.success) {
+      if (parsedInfo.success && parsedInfo.data.deviceId === currentDeviceId) {
         const info = parsedInfo.data;
         const autoName = [info.os, info.browser].filter(Boolean).join(' · ') || '当前浏览器';
         const idx = devices.findIndex((d) => d.deviceId === info.deviceId);
@@ -147,14 +150,15 @@ export function buildDeviceList(
     } catch { /* ignore malformed header */ }
   }
 
-  const currentDeviceId =
-    rawId && devices.some((d) => d.deviceId === rawId)
-      ? rawId
-      : devices[0]?.deviceId ?? null;
+  const counts = z.array(z.object({ device_id: z.string().nullable(), count: z.number() })).parse(db.prepare(`
+    SELECT device_id, count(*) AS count FROM host_sessions
+    WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND expires_at > ? GROUP BY device_id`)
+    .all(namespaceId, scopeId, subjectType, nowIso));
+  const byDevice = new Map(counts.map(row => [row.device_id, row.count]));
 
   return {
-    devices,
-    unassignedSessionCount: devices.length === 0 ? 1 : 0,
+    devices: devices.map(device => ({ ...device, activeSessionCount: byDevice.get(device.deviceId) ?? 0 })),
+    unassignedSessionCount: byDevice.get(null) ?? 0,
     currentDeviceId,
   };
 }
@@ -190,7 +194,8 @@ export function mergeStoredDevices(
   scopeId: string,
   sourceId: string,
   rawBody: unknown,
-  nowIso: string
+  nowIso: string,
+  subjectType: 'teacher' | 'student',
 ): { ok: true; data: Device } | { ok: false; status: 400 | 404; error: string; message: string } {
   const parsed = deviceMergeSchema.safeParse(rawBody);
   if (!parsed.success) return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '设备合并参数无效。' };
@@ -208,23 +213,38 @@ export function mergeStoredDevices(
     activeSessionCount: dst.activeSessionCount + src.activeSessionCount,
   };
   const next = devices.filter((d) => d.deviceId !== sourceId).map((d) => (d.deviceId === targetId ? merged : d));
-  writeStoredDevices(db, namespaceId, scopeId, next, nowIso);
-  return { ok: true, data: merged };
+  const activeSessionCount = db.transaction(() => {
+    db.prepare('UPDATE host_sessions SET device_id = ? WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND device_id = ?')
+      .run(targetId, namespaceId, scopeId, subjectType, sourceId);
+    const { count } = z.object({ count: z.number() }).parse(db.prepare(`SELECT count(*) AS count FROM host_sessions
+      WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND device_id = ? AND expires_at > ?`)
+      .get(namespaceId, scopeId, subjectType, targetId, nowIso));
+    writeStoredDevices(db, namespaceId, scopeId, next, nowIso);
+    return count;
+  }).immediate();
+  return { ok: true, data: { ...merged, activeSessionCount } };
 }
 
 export function revokeStoredDeviceSessions(
   db: Database.Database,
   namespaceId: string,
   scopeId: string,
-  deviceId: string,
-  nowIso: string
+  deviceId: string | null,
+  nowIso: string,
+  subjectType: 'teacher' | 'student',
 ): { ok: true; data: { revoked: number } } | { ok: false; status: 404; error: string; message: string } {
   const devices = readStoredDevices(db, namespaceId, scopeId);
-  const target = devices.find((d) => d.deviceId === deviceId);
-  if (!target) return { ok: false, status: 404, error: 'NOT_FOUND', message: '设备记录不存在。' };
-  const next = devices.filter((d) => d.deviceId !== deviceId);
-  writeStoredDevices(db, namespaceId, scopeId, next, nowIso);
-  return { ok: true, data: { revoked: target.activeSessionCount } };
+  return db.transaction(() => {
+    const { changes } = db.prepare(`DELETE FROM host_sessions
+      WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND device_id IS ? AND expires_at > ?`)
+      .run(namespaceId, scopeId, subjectType, deviceId, nowIso);
+    if (deviceId !== null) {
+      const next = devices.filter(d => d.deviceId !== deviceId);
+      if (next.length === devices.length && changes === 0) return { ok: false, status: 404, error: 'NOT_FOUND', message: '设备记录不存在。' } as const;
+      writeStoredDevices(db, namespaceId, scopeId, next, nowIso);
+    }
+    return { ok: true, data: { revoked: changes } } as const;
+  }).immediate();
 }
 
 const DAY_MS = 86_400_000;
@@ -494,11 +514,13 @@ function analyticsWrongHistory(rows: readonly AnalyticsOccurrence[]): AnalyticsW
   return wrong;
 }
 
+// Only these objective responses have a wrong-answer distribution in the analytics DTO.
+const wrongAnswerDistributionTypes = z.enum(['choice', 'fill', 'multi']);
+
 function analyticsWrongAnswers(rows: readonly AnalyticsOccurrence[]) {
   const counts = new Map<string | null, number>();
   for (const row of rows) {
-    const type = row.question.question?.type;
-    if (analyticsVerdict(row) !== 'wrong' || (type !== 'choice' && type !== 'fill' && type !== 'multi')) continue;
+    if (analyticsVerdict(row) !== 'wrong' || !wrongAnswerDistributionTypes.safeParse(row.question.question?.type).success) continue;
     const answer = studentAnswer(row.question);
     // Only a blank or a readable answer can be represented in the distribution.
     if (!answer && row.question.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank')) continue;
@@ -771,7 +793,7 @@ export async function buildTeacherAttemptDetail(handle: RestartableOwnClassKerne
       ...(submitted && q.question?.gradingPolicy ? { gradingPolicy: q.question.gradingPolicy, selfReview } : {}), ink: formatSubmittedInk(evidence, scope, runIdToUuid), inkState: evidence.inkState,
       scratchEvidence: evidence.scratchEvidence, hasScratch: evidence.scratchEvidence.state === 'frozen',
       materialIds: [], memoSequences: [], activeSec: q.activeSec, time: q.learning.time,
-      hintsUsed: q.view.observations?.filter(o => o.observationType === 'hint').length ?? 0,
+      hintsUsed: q.learning.legacyHintsUsed ?? (q.view.observations?.filter(o => o.observationType === 'hint').length ?? 0),
       changeCount: q.learning.changeCount,
       ...(submitted ? releasedAssets(q) : {}),
     };
@@ -788,13 +810,19 @@ export async function buildPendingMarkCards(
   handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, filters: { studentId?: string | undefined },
 ) {
   const proj = await projectNamespaceRuns(handle, db, actor);
-  const marks = proj.pendingMarks.filter(m => studentMatches(m.attempt, filters.studentId)).map(m => ({
-    ...m.attempt.source, id: m.id, responseId: runIdToUuid(m.deliveryId), attemptId: runIdToUuid(m.runId), runId: m.runId,
-    questionId: m.nodeId, nodeId: m.nodeId, deliveryId: m.deliveryId, slotId: m.slotId, studentId: publicStudentId(m.studentId), studentName: m.studentName,
-    ...questionMeta(m.question), answers: releasedAssets(m.question).answers, answerText: answerText(m.question), ink: null, activeSec: m.question.activeSec, time: m.question.learning.time,
-    submittedAt: m.submittedAt, hasScratch: false, materialIds: [], memoSequences: [],
-    hintsUsed: m.question.view.observations?.filter(o => o.observationType === 'hint').length ?? 0,
-    changeCount: m.question.learning.changeCount,
+  const marks = await Promise.all(proj.pendingMarks.filter(m => studentMatches(m.attempt, filters.studentId)).map(async m => {
+    const scope = { namespaceId: actor.namespaceId, runId: m.runId, nodeId: m.nodeId };
+    const delivery = m.question.delivery?.factId === m.deliveryId ? m.question.delivery : undefined;
+    const evidence = await readSubmittedEvidence(handle, db, scope, delivery);
+    return {
+      ...m.attempt.source, id: m.id, responseId: runIdToUuid(m.deliveryId), attemptId: runIdToUuid(m.runId), runId: m.runId,
+      questionId: m.nodeId, nodeId: m.nodeId, deliveryId: m.deliveryId, slotId: m.slotId, studentId: publicStudentId(m.studentId), studentName: m.studentName,
+      ...questionMeta(m.question), answers: releasedAssets(m.question).answers, answerText: answerText(m.question),
+      ink: formatSubmittedInk(evidence, scope, runIdToUuid), activeSec: m.question.activeSec, time: m.question.learning.time,
+      submittedAt: m.submittedAt, hasScratch: false, materialIds: [], memoSequences: [],
+      hintsUsed: m.question.learning.legacyHintsUsed ?? (m.question.view.observations?.filter(o => o.observationType === 'hint').length ?? 0),
+      changeCount: m.question.learning.changeCount,
+    };
   }));
   const data = { marks };
   pendingMarkListDataSchema.parse(data);

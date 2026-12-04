@@ -8,6 +8,7 @@
  */
 import fs from 'node:fs';
 import Database from 'better-sqlite3';
+import { sqliteFilePath } from '@learning-kernel/runtime';
 import { OwnClassKernelApp, type OwnClassKernelAppOptions } from '../server/kernel-app.js';
 
 export class RestartableOwnClassKernel {
@@ -70,19 +71,20 @@ export class RestartableOwnClassKernel {
     }
 
     // 2. Save rollback snapshot of live DB before closing
-    const rollbackPath = `${this.options.databasePath}.pre-restore.bak`;
-    const stagingPath = `${this.options.databasePath}.restore-stage`;
+    const source = sqliteFilePath(this.options.databasePath);
+    const rollbackPath = `${source}.pre-restore.bak`;
+    const stagingPath = `${source}.restore-stage`;
     this.backupToFile(rollbackPath);
 
     this.restoring = true;
     try {
       this.current.close();
       for (const suffix of ['-wal', '-shm']) {
-        const sidecar = `${this.options.databasePath}${suffix}`;
+        const sidecar = `${source}${suffix}`;
         if (fs.existsSync(sidecar)) fs.rmSync(sidecar, { force: true });
       }
       fs.copyFileSync(backupFilePath, stagingPath);
-      fs.renameSync(stagingPath, this.options.databasePath);
+      fs.renameSync(stagingPath, source);
       this.current = new OwnClassKernelApp(this.options);
       this.generation += 1;
       if (fs.existsSync(rollbackPath)) fs.rmSync(rollbackPath, { force: true });
@@ -90,7 +92,7 @@ export class RestartableOwnClassKernel {
       // Automatic rollback to pre-restore snapshot
       if (fs.existsSync(stagingPath)) fs.rmSync(stagingPath, { force: true });
       if (fs.existsSync(rollbackPath)) {
-        fs.copyFileSync(rollbackPath, this.options.databasePath);
+        fs.copyFileSync(rollbackPath, source);
         this.current = new OwnClassKernelApp(this.options);
         fs.rmSync(rollbackPath, { force: true });
       }

@@ -154,8 +154,6 @@ function digest(value: string): string {
 }
 
 export class CourseLearningService {
-  private readonly locks = new Map<string, Promise<unknown>>();
-
   constructor(
     private readonly getDb: () => Database.Database,
     private readonly handle: RestartableOwnClassKernel,
@@ -190,15 +188,8 @@ export class CourseLearningService {
     `);
   }
 
-  private async exclusive<T>(key: string, operation: () => Promise<T>): Promise<T> {
-    const previous = this.locks.get(key) ?? Promise.resolve();
-    const pending = previous.catch(() => undefined).then(operation);
-    this.locks.set(key, pending);
-    try {
-      return await pending;
-    } finally {
-      if (this.locks.get(key) === pending) this.locks.delete(key);
-    }
+  private exclusive<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    return this.handle.app.kernel.engine._withWriteLock(key, operation);
   }
 
   private pref<T>(namespaceId: string, scopeId: string, key: string, schema: z.ZodType<T>, fallback: T): T {

@@ -155,6 +155,17 @@ test('Stage C Full Portal E2E: Zero 404s across all TeacherLayout & StudentLayou
       body: JSON.stringify({ studentIds: [stuId] }),
     });
     assert.equal(enrollRes.status, 200);
+    const lectureRes = await app.request('http://localhost/api/teacher/import/commit', {
+      method: 'POST', headers: tHeaders,
+      body: JSON.stringify({ markdown: '---\nkind: lecture\n---\n\n# 阶段 C 讲义\n\n## 第一节\n\n作答前阅读。\n' }),
+    });
+    assert.equal(lectureRes.status, 200);
+    const { data: { lectures: [{ id: lectureId }] } } = await lectureRes.json();
+    const itemRes = await app.request(`http://localhost/api/teacher/courses/${courseId}/items`, {
+      method: 'POST', headers: tHeaders,
+      body: JSON.stringify({ visible: true, items: [{ kind: 'lecture', refId: lectureId }] }),
+    });
+    assert.ok(itemRes.ok, await itemRes.text());
 
     // 5. Student link login via original /api/public/s/:token
     const sLoginRes = await app.request(`http://localhost/api/public/s/${encodeURIComponent(stuLinkToken)}`);
@@ -223,12 +234,19 @@ test('Stage C Full Portal E2E: Zero 404s across all TeacherLayout & StudentLayou
     const memo = memoSchema.parse((await memoRes.json()).data);
     assert.equal(memo.text, '阶段 C 随手记测试');
     assert.deepEqual(memo.tags, ['数学']);
-    const evRes = await app.request('http://localhost/api/student/events/deliver', {
+    const deliver = (body) => app.request('http://localhost/api/student/events/deliver', {
       method: 'POST',
       headers: sHeaders,
-      body: JSON.stringify({ events: [] }),
+      body: JSON.stringify(body),
     });
+    const eventId = randomUUID();
+    const events = [{ type: 'lecture_visible', clientTs: Date.now(), lectureId, viewId: randomUUID() }];
+    const missingScope = await deliver({ events });
+    assert.equal(missingScope.status, 400);
+    assert.equal((await missingScope.json()).error, 'VALIDATION_ERROR');
+    const evRes = await deliver({ events, delivery: { ownerId: stuId, lectureId, eventIds: [eventId] } });
     assert.equal(evRes.status, 200);
+    assert.deepEqual((await evRes.json()).data, { accepted: 1, acknowledgedIds: [eventId] });
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

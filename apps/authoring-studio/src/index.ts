@@ -34,6 +34,40 @@ export interface CompiledAuthoringPackage {
   readonly contentDigest?: string;
 }
 
+function buildAuthoredItem(
+  input: AuthoringDraftInput,
+  trimmedStem: string,
+  strokes: readonly InkKitStroke[],
+): ContentItem {
+  const grounding: GroundingSnapshot | undefined = input.groundingExcerpt
+    ? {
+        authoringSource: 'human',
+        frozenExcerpt: input.groundingExcerpt,
+      }
+    : undefined;
+
+  const restrictedAssets = input.referenceSolutionMarkdown
+    ? { reference_solution: input.referenceSolutionMarkdown }
+    : undefined;
+
+  return {
+    schemaVersion: 1,
+    namespaceId: input.namespaceId,
+    itemId: input.itemId,
+    version: input.version,
+    kind: 'ownclass.question.authored',
+    visibility: 'owner_only',
+    ownerPrincipalId: input.ownerPrincipalId,
+    publicPayload: {
+      stemMd: trimmedStem,
+      diagramStrokes: strokes,
+    },
+    ...(restrictedAssets ? { restrictedAssetKeys: Object.keys(restrictedAssets), restrictedAssets } : {}),
+    ...(grounding ? { grounding } : {}),
+    createdAt: input.nowIso,
+  };
+}
+
 /**
  * Independent Authoring Studio Host App (`apps/authoring-studio`):
  * Physically decoupled from `apps/web` student/teacher runtime; composes `@ownclass/ink-kit`
@@ -65,34 +99,7 @@ export class AuthoringStudioSession {
       return { ok: false, issues };
     }
 
-    const grounding: GroundingSnapshot | undefined = input.groundingExcerpt
-      ? {
-          authoringSource: 'human',
-          frozenExcerpt: input.groundingExcerpt,
-        }
-      : undefined;
-
-    const restrictedAssets = input.referenceSolutionMarkdown
-      ? { reference_solution: input.referenceSolutionMarkdown }
-      : undefined;
-
-    const item: ContentItem = {
-      schemaVersion: 1,
-      namespaceId: input.namespaceId,
-      itemId: input.itemId,
-      version: input.version,
-      kind: 'ownclass.question.authored',
-      visibility: 'owner_only',
-      ownerPrincipalId: input.ownerPrincipalId,
-      publicPayload: {
-        stemMd: trimmedStem,
-        diagramStrokes: strokes,
-      },
-      ...(restrictedAssets ? { restrictedAssetKeys: Object.keys(restrictedAssets), restrictedAssets } : {}),
-      ...(grounding ? { grounding } : {}),
-      createdAt: input.nowIso,
-    };
-
+    const item = buildAuthoredItem(input, trimmedStem, strokes);
     return {
       ok: true,
       issues,

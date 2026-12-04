@@ -1,4 +1,9 @@
-import { studentAnswerSchema, type StudentAnswer } from "../grading.ts";
+import {
+  studentAnswerSchema,
+  type MatchingStudentAnswer,
+  type OrderingStudentAnswer,
+  type StudentAnswer,
+} from "../grading.ts";
 import { questionEvidenceBindings } from "../capability.ts";
 import type { QuestionType } from "../content.ts";
 import { choiceMultiBehavior } from "./choice.ts";
@@ -78,6 +83,9 @@ export const emptyPublicStructure: PublicStructureByKind = {
  * never grading. Matching/ordering require their structured answer; free text cannot
  * faithfully encode their stable IDs. Question-to-answer binding stays centralized.
  */
+export function studentAnswerFromScalar(type: 'matching', raw: unknown): MatchingStudentAnswer | null;
+export function studentAnswerFromScalar(type: 'ordering', raw: unknown): OrderingStudentAnswer | null;
+export function studentAnswerFromScalar(type: QuestionType, raw: unknown): StudentAnswer | null;
 export function studentAnswerFromScalar(type: QuestionType, raw: unknown): StudentAnswer | null {
   if (raw === null || raw === undefined) return null;
   const kind = questionEvidenceBindings[type].answerKind;
@@ -116,6 +124,16 @@ export function studentAnswerFromScalar(type: QuestionType, raw: unknown): Stude
     case 'matching': case 'ordering': return null;
     default: return assertNever(kind);
   }
+}
+
+const structuredScalarDecoders = new Map([
+  ['matching', (raw: unknown): MatchingStudentAnswer | OrderingStudentAnswer | null => studentAnswerFromScalar('matching', raw)],
+  ['ordering', (raw: unknown) => studentAnswerFromScalar('ordering', raw)],
+]);
+
+/** Structured scalars need label formatting, while legacy scalar text keeps its display format. */
+export function structuredStudentAnswerFromScalar(type: string, raw: unknown) {
+  return structuredScalarDecoders.get(type)?.(raw) ?? null;
 }
 
 /** 唯一调度边界收尾用（§4.4：允许中央 switch + assertNever，不追求零 switch） */

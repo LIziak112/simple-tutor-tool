@@ -237,6 +237,19 @@ function studentHeaders(student: StudentFixture): Record<string, string> {
   };
 }
 
+function reenrollStudent(fixture: MemoFixture, namespaceId: string): StudentFixture {
+  const { id, cookie } = fixture.firstStudent;
+  expect(fixture.server.sessionStore.findByToken(cookie.split("=")[1] ?? "")).toBeNull();
+  // Reuse the stable principal to test that memo tombstones and sequence counters survive enrollment.
+  const now = "2026-11-27T00:00:01.000Z";
+  fixture.setNow(now);
+  fixture.server.handle.app.kernel.store.db.prepare(`INSERT INTO host_students
+    (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)`).run(id, namespaceId, "Returning memo student", randomUUID(), "2027-11-27T00:00:00Z", now);
+  const session = fixture.server.sessionStore.createSession({ subjectType: "student", subjectId: id, namespaceId, nowIso: now });
+  return { id, cookie: `tutor_student_session=${session.token}` };
+}
+
 async function createMemo(
   fixture: MemoFixture,
   student: StudentFixture,
@@ -357,6 +370,7 @@ async function eraseSubject(
   fixture: MemoFixture,
   principalId: string,
   eraseOpId: string,
+  opaqueId = learnerOpaqueId(fixture, principalId),
 ): Promise<Response> {
   return fixture.server.app.request(
     "http://localhost/api/v3/authority/erasure",
@@ -367,7 +381,7 @@ async function eraseSubject(
         eraseOpId,
         scope: {
           scope: "subject",
-          learnerOpaqueId: learnerOpaqueId(fixture, principalId),
+          learnerOpaqueId: opaqueId,
         },
       }),
     },
@@ -386,6 +400,62 @@ describe("student memo routes", { timeout: 30_000 }, () => {
   afterEach(() => {
     fixture.server.close();
     rmSync(root, { recursive: true, force: true });
+  });
+
+  it("requires a student session before validating or reading a memo", async () => {
+    const base = "/api/student/memos";
+    for (const [method, path] of [
+      ["GET", base + "?limit=0"], ["POST", base],
+      ["PATCH", base + "/missing"], ["DELETE", base + "/missing"],
+    ]) {
+      const response = await fixture.server.app.request(path, { method });
+      expect(response.status).toBe(401);
+      expect(await json(response)).toEqual({ ok: false, error: "UNAUTHORIZED", message: "未登录学生账号。" });
+    }
+  });
+
+  it("accepts legacy text input and lets only its owner patch the original", async () => {
+    const headers = studentHeaders(fixture.firstStudent);
+    const created = await fixture.server.app.request("/api/student/memos", {
+      method: "POST", headers, body: JSON.stringify({ content: "  Legacy text  ", tags: ["复习"] }),
+    });
+    expect(created.status).toBe(201);
+    const { data: original } = memoShellSchema.parse(await json(created));
+    expect(original.text).toBe("Legacy text");
+
+    const path = `/api/student/memos/${original.id}`;
+    const patch = { method: "PATCH", body: JSON.stringify({ text: "  Revised text  " }) };
+    const foreign = await fixture.server.app.request(path, { ...patch, headers: studentHeaders(fixture.secondStudent) });
+    expect(foreign.status).toBe(404);
+    expect(await json(foreign)).toMatchObject({ ok: false, error: "MEMO_NOT_FOUND" });
+
+    const edited = await fixture.server.app.request(path, { ...patch, headers });
+    expect(edited.status).toBe(200);
+    expect(memoShellSchema.parse(await json(edited)).data).toEqual({ ...original, text: "Revised text" });
+  });
+
+  it("continues tied timestamps by sequence and keeps cursor responses private", async () => {
+    const student = fixture.firstStudent;
+    const headers = studentHeaders(student);
+    const recordedAt = "2026-11-27T01:00:00.000Z";
+    const first = await createMemo(fixture, student, { clientId: randomUUID(), text: "First", recordedAt });
+    const second = await createMemo(fixture, student, { clientId: randomUUID(), text: "Second", recordedAt });
+    const list = "/api/student/memos?limit=1";
+    const response = await fixture.server.app.request(list, { headers });
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    const page = memoListShellSchema.parse(await json(response)).data;
+    expect(page.memos.map(memo => memo.id)).toEqual([second.memo.id]);
+    if (!page.nextCursor) throw new Error("Expected a cursor for the second page");
+
+    const next = await fixture.server.app.request(list + "&cursor=" + encodeURIComponent(page.nextCursor), { headers });
+    const last = memoListShellSchema.parse(await json(next)).data;
+    expect(last.memos.map(memo => memo.id)).toEqual([first.memo.id]);
+    expect(last.nextCursor).toBeNull();
+
+    const invalid = await fixture.server.app.request(list + "&cursor=invalid", { headers });
+    expect(invalid.status).toBe(400);
+    expect(invalid.headers.get("cache-control")).toBe("private, no-store");
+    expect(await json(invalid)).toEqual({ ok: false, error: "VALIDATION_ERROR", message: "随笔分页游标无效。" });
   });
 
   it("keeps text memo idempotency owner-safe and honors tag, kind, and sequence filters", async () => {
@@ -513,6 +583,54 @@ describe("student memo routes", { timeout: 30_000 }, () => {
     expect(deleteShellSchema.parse(await json(deletedResponse)).data).toEqual({
       id: first.memo.id,
     });
+  });
+
+  it("authenticates and validates a share request before looking up its memo", async () => {
+    const path = `/api/student/memos/${randomUUID()}/share`;
+    const request = { method: "PUT", body: "{}", headers: { "content-type": "application/json" } };
+    const unauthenticated = await fixture.server.app.request(path, request);
+    expect(unauthenticated.status).toBe(401);
+    expect(await json(unauthenticated)).toMatchObject({ ok: false, error: "UNAUTHORIZED" });
+
+    const headers = studentHeaders(fixture.firstStudent);
+    const invalid = await fixture.server.app.request(path, { ...request, headers });
+    expect(invalid.status).toBe(400);
+    expect(await json(invalid)).toMatchObject({ ok: false, error: "VALIDATION_ERROR" });
+
+    const missing = await fixture.server.app.request(path, {
+      ...request, headers, body: JSON.stringify({ teacherId: fixture.teacher.id }),
+    });
+    expect(missing.status).toBe(404);
+    expect(await json(missing)).toMatchObject({ ok: false, error: "MEMO_NOT_FOUND" });
+  });
+
+  it("shares a legacy memo by public ID and returns that ID on repeated revocation", async () => {
+    const student = fixture.firstStudent;
+    const namespaceId = studentNamespaceId(fixture, student.id);
+    const db = fixture.server.handle.app.kernel.store.db;
+    const storedId = "legacy-memo-before-public-ids";
+    db.prepare(
+      `INSERT INTO host_memos (memo_id, namespace_id, owner_principal_id, content, tags_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(storedId, namespaceId, student.id, "Legacy share", "[]", "2026-11-27T01:00:00.000Z");
+
+    const headers = { cookie: student.cookie };
+    const listed = await fixture.server.app.request("/api/student/memos", { headers });
+    const [memo] = memoListShellSchema.parse(await json(listed)).data.memos;
+    if (!memo) throw new Error("Expected the legacy memo in the student's list");
+    expect(memo.id).not.toBe(storedId);
+    await shareMemo(fixture, student, memo.id);
+
+    const storedShare = db.prepare(
+      "SELECT teacher_id FROM host_memo_shares WHERE namespace_id = ? AND owner_principal_id = ? AND memo_id = ?",
+    );
+    expect(storedShare.get(namespaceId, student.id, storedId)).toEqual({ teacher_id: fixture.teacher.id });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const revoked = await fixture.server.app.request(`/api/student/memos/${memo.id}/share`, { method: "DELETE", headers });
+      expect(revoked.status).toBe(200);
+      expect(deleteShellSchema.parse(await json(revoked)).data.id).toBe(memo.id);
+    }
+    expect(storedShare.get(namespaceId, student.id, storedId)).toBeUndefined();
   });
 
   it("shares one owned memo only with its verified teacher and revokes that projection", async () => {
@@ -813,40 +931,28 @@ describe("student memo routes", { timeout: 30_000 }, () => {
     );
     expect(erased.status).toBe(200);
 
-    const liveStudentList = memoListShellSchema.parse(
-      await json(
-        await fixture.server.app.request(
-          "http://localhost/api/student/memos",
-          { headers: { cookie: fixture.firstStudent.cookie } },
-        ),
-      ),
-    ).data;
-    expect(liveStudentList.memos).toEqual([]);
-    const liveTeacherList = sharedListShellSchema.parse(
-      await json(
-        await fixture.server.app.request(
-          `http://localhost/api/teacher/students/${encodeURIComponent(fixture.firstStudent.id)}/memos`,
-          { headers: { cookie: fixture.teacher.cookie } },
-        ),
-      ),
-    ).data;
-    expect(liveTeacherList.memos).toEqual([]);
-    const staleLive = await fixture.server.app.request(
-      "http://localhost/api/student/memos",
-      {
-        method: "POST",
-        headers: studentHeaders(fixture.firstStudent),
-        body: JSON.stringify({
-          clientId,
-          text: "Must never resurrect",
-          recordedAt: "2026-11-27T06:00:00.000Z",
-          anchor: { kind: "none" },
-          device: "desktop",
-        }),
-      },
-    );
-    expect(staleLive.status).toBe(409);
-    staleMemoShellSchema.parse(await json(staleLive));
+    const assertErased = async () => {
+      expect((await fixture.server.app.request("http://localhost/api/student/memos",
+        { headers: { cookie: fixture.firstStudent.cookie } })).status).toBe(401);
+      expect((await fixture.server.app.request(
+        `http://localhost/api/teacher/students/${encodeURIComponent(fixture.firstStudent.id)}/memos`,
+        { headers: { cookie: fixture.teacher.cookie } },
+      )).status).toBe(404);
+      const db = fixture.server.handle.app.kernel.store.db;
+      expect(db.prepare("SELECT 1 FROM host_memos WHERE memo_id = ?").get(created.memo.id)).toBeUndefined();
+      expect(db.prepare("SELECT 1 FROM host_memo_shares WHERE memo_id = ?").get(created.memo.id)).toBeUndefined();
+    };
+    const assertStale = async (student: StudentFixture) => {
+      const response = await fixture.server.app.request("http://localhost/api/student/memos", {
+        method: "POST", headers: studentHeaders(student),
+        body: JSON.stringify({ clientId, text: "Must never resurrect", recordedAt: "2026-11-27T06:00:00.000Z",
+          anchor: { kind: "none" }, device: "desktop" }),
+      });
+      expect(response.status).toBe(409);
+      staleMemoShellSchema.parse(await json(response));
+    };
+    await assertErased();
+    await assertStale(reenrollStudent(fixture, binding.namespace_id));
 
     const restored = await fixture.server.app.request(
       "http://localhost/api/admin/restore",
@@ -858,50 +964,19 @@ describe("student memo routes", { timeout: 30_000 }, () => {
     );
     expect(restored.status).toBe(200);
 
-    const restoredStudentList = memoListShellSchema.parse(
-      await json(
-        await fixture.server.app.request(
-          "http://localhost/api/student/memos",
-          { headers: { cookie: fixture.firstStudent.cookie } },
-        ),
-      ),
-    ).data;
-    expect(restoredStudentList.memos).toEqual([]);
-    const restoredTeacherList = sharedListShellSchema.parse(
-      await json(
-        await fixture.server.app.request(
-          `http://localhost/api/teacher/students/${encodeURIComponent(fixture.firstStudent.id)}/memos`,
-          { headers: { cookie: fixture.teacher.cookie } },
-        ),
-      ),
-    ).data;
-    expect(restoredTeacherList.memos).toEqual([]);
-    const staleAfterRestore = await fixture.server.app.request(
-      "http://localhost/api/student/memos",
-      {
-        method: "POST",
-        headers: studentHeaders(fixture.firstStudent),
-        body: JSON.stringify({
-          clientId,
-          text: "Must never resurrect",
-          recordedAt: "2026-11-27T06:00:00.000Z",
-          anchor: { kind: "none" },
-          device: "desktop",
-        }),
-      },
-    );
-    expect(staleAfterRestore.status).toBe(409);
-    staleMemoShellSchema.parse(await json(staleAfterRestore));
+    await assertErased();
+    await assertStale(reenrollStudent(fixture, binding.namespace_id));
   });
 
   it("gives the native memo writer the same generation, sequence, and actor-binding guarantees", async () => {
+    let student = fixture.firstStudent;
     const createOuterMemo = async (content: string): Promise<string> => {
       const response = await fixture.server.app.request(
         "http://localhost/api/memos",
         {
           method: "POST",
           headers: {
-            cookie: fixture.firstStudent.cookie,
+            cookie: student.cookie,
             "content-type": "application/json",
             "x-portal": "student",
           },
@@ -916,7 +991,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         "http://localhost/api/memos",
         {
           headers: {
-            cookie: fixture.firstStudent.cookie,
+            cookie: student.cookie,
             "x-portal": "student",
           },
         },
@@ -928,7 +1003,8 @@ describe("student memo routes", { timeout: 30_000 }, () => {
     };
 
     const oldMemoId = await createOuterMemo("Native before erasure");
-    expect(learnerOpaqueId(fixture, fixture.firstStudent.id)).toBeTruthy();
+    const namespaceId = studentNamespaceId(fixture, student.id);
+    const opaqueId = learnerOpaqueId(fixture, student.id);
     const eraseOpId = `erase-native-memo-${randomUUID()}`;
     expect(
       (
@@ -939,6 +1015,10 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         )
       ).status,
     ).toBe(200);
+    expect((await fixture.server.app.request("http://localhost/api/memos", {
+      headers: { cookie: student.cookie, "x-portal": "student" },
+    })).status).toBe(401);
+    student = reenrollStudent(fixture, namespaceId);
     expect(await listOuterMemos()).not.toContain(oldMemoId);
 
     const freshMemoId = await createOuterMemo("Native after erasure");
@@ -953,7 +1033,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
           .get(freshMemoId),
       ),
     ).toEqual({ memo_seq: 2, origin_erasure_seq: 2 });
-    expect((await eraseSubject(fixture, fixture.firstStudent.id, eraseOpId)).status).toBe(200);
+    expect((await eraseSubject(fixture, student.id, eraseOpId, opaqueId)).status).toBe(200);
     expect(await listOuterMemos()).toEqual([freshMemoId]);
 
     const backup = await fixture.server.app.request(
@@ -978,6 +1058,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
   });
 
   it("keeps erased client tombstones and sequence high-water across an older restore and restart", async () => {
+    const namespaceId = studentNamespaceId(fixture, fixture.firstStudent.id);
     const backup = await fixture.server.app.request(
       "http://localhost/api/admin/backup",
       {
@@ -1056,10 +1137,14 @@ describe("student memo routes", { timeout: 30_000 }, () => {
     );
     expect(restored.status).toBe(200);
 
+    expect((await fixture.server.app.request("http://localhost/api/student/memos", {
+      headers: { cookie: fixture.firstStudent.cookie },
+    })).status).toBe(401);
+    const student = reenrollStudent(fixture, namespaceId);
     const retry = async (): Promise<Response> =>
       fixture.server.app.request("http://localhost/api/student/memos", {
         method: "POST",
-        headers: studentHeaders(fixture.firstStudent),
+        headers: studentHeaders(student),
         body: JSON.stringify({
           clientId: erasedClientId,
           text: "Created after the old backup",
@@ -1072,7 +1157,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
     expect(staleAfterRestore.status).toBe(409);
     staleMemoShellSchema.parse(await json(staleAfterRestore));
 
-    const afterRestore = await createMemo(fixture, fixture.firstStudent, {
+    const afterRestore = await createMemo(fixture, student, {
       clientId: randomUUID(),
       text: "Sequence after the old restore",
       recordedAt: "2026-11-27T08:00:00.000Z",
@@ -1083,7 +1168,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
     const staleAfterRestart = await retry();
     expect(staleAfterRestart.status).toBe(409);
     staleMemoShellSchema.parse(await json(staleAfterRestart));
-    const afterRestart = await createMemo(fixture, fixture.firstStudent, {
+    const afterRestart = await createMemo(fixture, student, {
       clientId: randomUUID(),
       text: "Sequence after restart",
       recordedAt: "2026-11-27T09:00:00.000Z",
@@ -1213,6 +1298,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
   });
 
   it("does not let an idempotent erasure retry remove post-erasure memos", async () => {
+    const namespaceId = studentNamespaceId(fixture, fixture.firstStudent.id);
     await createMemo(fixture, fixture.firstStudent, {
       clientId: randomUUID(),
       text: "Before erasure",
@@ -1234,7 +1320,8 @@ describe("student memo routes", { timeout: 30_000 }, () => {
       );
     expect((await erase()).status).toBe(200);
 
-    const fresh = await createMemo(fixture, fixture.firstStudent, {
+    const student = reenrollStudent(fixture, namespaceId);
+    const fresh = await createMemo(fixture, student, {
       clientId: randomUUID(),
       text: "After erasure",
       recordedAt: "2026-11-27T08:00:00.000Z",
@@ -1244,7 +1331,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
       await json(
         await fixture.server.app.request(
           "http://localhost/api/student/memos",
-          { headers: { cookie: fixture.firstStudent.cookie } },
+          { headers: { cookie: student.cookie } },
         ),
       ),
     ).data;
@@ -1252,6 +1339,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
   });
 
   it("keeps a post-erasure memo when recovery replays an older erasure", async () => {
+    const namespaceId = studentNamespaceId(fixture, fixture.firstStudent.id);
     await createMemo(fixture, fixture.firstStudent, {
       clientId: randomUUID(),
       text: "Old generation",
@@ -1264,7 +1352,8 @@ describe("student memo routes", { timeout: 30_000 }, () => {
       eraseOpId,
     );
     expect(erased.status).toBe(200);
-    const fresh = await createMemo(fixture, fixture.firstStudent, {
+    const student = reenrollStudent(fixture, namespaceId);
+    const fresh = await createMemo(fixture, student, {
       clientId: randomUUID(),
       text: "Fresh generation",
       recordedAt: "2026-11-27T08:00:00.000Z",
@@ -1292,7 +1381,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
       await json(
         await fixture.server.app.request(
           "http://localhost/api/student/memos",
-          { headers: { cookie: fixture.firstStudent.cookie } },
+          { headers: { cookie: student.cookie } },
         ),
       ),
     ).data;

@@ -2,16 +2,19 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
 import { getRequestListener } from '@hono/node-server';
 import { studentAnswerFromScalar } from '@tutor/contract';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
 
+const chromium = process.env.OWNCLASS_PR229_CHROMIUM;
+const webRoot = fileURLToPath(new URL('../../apps/web/dist', import.meta.url));
 const submittedPairs = {
   'slot-1': 'opt-2', 'slot-2': 'opt-1', 'slot-3': 'opt-3', 'slot-4': 'opt-4', 'slot-5': 'opt-6',
 };
@@ -45,30 +48,39 @@ function historicalEvidence() {
   };
 }
 
-async function browser(caseData) {
-  const child = spawn('python3', ['tests/e2e/stage-217-matching.py'], {
+async function browser(caseData, signal) {
+  const python = process.platform === 'win32' ? 'py.exe' : 'python3';
+  const child = spawn(python, [fileURLToPath(new URL('./stage-217-matching.py', import.meta.url))], {
     stdio: ['pipe', 'inherit', 'inherit'],
+    env: { ...process.env, PYTHONIOENCODING: 'utf-8', CHROMIUM: chromium },
+    signal,
   });
+  const completed = once(child, 'exit');
+  child.stdin.on('error', () => {}); // The exit or spawn error diagnoses an early child failure.
   child.stdin.end(JSON.stringify(caseData));
-  assert.deepEqual(await once(child, 'exit'), [0, null], 'targeted Chromium assertions');
+  assert.deepEqual(await completed, [0, null], 'targeted Chromium assertions');
 }
 
-test('stage #217 matching uses the normal draft, delivery and historical teacher reads', async t => {
+async function exerciseMatching(t, useBrowser) {
+  if (useBrowser) assert.ok(existsSync(path.join(webRoot, 'index.html')), 'Build the browser fixture with npm run build --workspace web');
   const dir = mkdtempSync(path.join(tmpdir(), 'ownclass-stage-217-test-'));
   const options = {
     databasePath: path.join(dir, 'kernel.db'), blobDir: path.join(dir, 'blobs'),
     backupDir: path.join(dir, 'backups'), sharedDir: path.join(dir, 'shared'),
-    webRoot: path.resolve('apps/web/dist'),
+    ...(useBrowser ? { webRoot } : {}),
   };
   let app, http, origin;
   async function stop() {
-    if (!http) return;
-    await new Promise((resolve, reject) => http.close(error => error ? reject(error) : resolve()));
-    app.close();
-    http = undefined;
+    if (http) {
+      await new Promise((resolve, reject) => http.close(error => error ? reject(error) : resolve()));
+      http = undefined;
+    }
+    app?.close();
+    app = undefined;
   }
   async function start() {
     app = createOwnClassV3Server(options);
+    if (!useBrowser) return;
     http = createServer(getRequestListener(app.app.fetch));
     http.listen(0, '127.0.0.1');
     await once(http, 'listening');
@@ -79,7 +91,7 @@ test('stage #217 matching uses the normal draft, delivery and historical teacher
 
   const teacherLogin = { loginName: 'stage_217_test_teacher', password: 'Synthetic-Matching-217!' };
   async function request(route, { cookie, data, method = data === undefined ? 'GET' : 'POST', status = 200 } = {}) {
-    const response = await fetch(origin + route, {
+    const response = await app.app.request('http://localhost' + route, {
       method,
       headers: {
         'content-type': 'application/json', cookie: cookie ?? '',
@@ -135,7 +147,20 @@ test('stage #217 matching uses the normal draft, delivery and historical teacher
     assignmentId: assignment.id, nodeId, slotId, submittedPairs,
     studentLogin: { loginToken: learner.linkToken }, teacherLogin,
   };
-  await browser({ ...caseData, origin, phase: 'student' });
+  if (useBrowser) {
+    await browser({ ...caseData, origin, phase: 'student' }, t.signal);
+  } else {
+    const value = JSON.stringify({ kind: 'matching', pairs: submittedPairs });
+    assert.deepEqual((await request(draftRoute, {
+      cookie: student, method: 'PUT', data: { expectedRevision: existingDraft.revision, value },
+    })).body.data, { revision: 2, value });
+    await request(`/api/kernel/runs/${runId}/commands`, { cookie: student, data: {
+      kind: 'submit_delivery', runId, nodeId, operationId: randomUUID(),
+      attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+      entries: [{ slotId, payload: { kind: 'scalar', value } }],
+    } });
+    await request(`/api/student/assignments/${assignment.id}/submit`, { cookie: student, data: { runId } });
+  }
   await stop();
   await start();
 
@@ -150,11 +175,23 @@ test('stage #217 matching uses the normal draft, delivery and historical teacher
     assert.equal(entry.payload.kind, 'scalar');
     assert.deepEqual(studentAnswerFromScalar('matching', entry.payload.value), { kind: 'matching', pairs: submittedPairs });
   }
-  assert.deepEqual((await request(draftRoute, { cookie: student })).body.data, existingDraft);
+  const synced = (await request(draftRoute, { cookie: student })).body.data;
+  assert.ok(synced.revision > existingDraft.revision);
+  assert.deepEqual(studentAnswerFromScalar('matching', synced.value), { kind: 'matching', pairs: submittedPairs });
   assert.deepEqual((await request(annotationRoute, { cookie: teacher })).body.value.historical, before);
   console.log('Reopened SQLite: exact student/teacher delivery, canonical draft revision and historical PNG/stroke unchanged');
   const { body: { data: { attempts } } } = await request('/api/teacher/attempts', { cookie: teacher });
   const teacherAttempt = attempts.find(attempt => attempt.runId === runId);
   assert.ok(teacherAttempt, 'the submitted run appears in ordinary teacher records');
-  await browser({ ...caseData, origin, attemptId: teacherAttempt.attemptId, phase: 'teacher' });
+  if (useBrowser) await browser({ ...caseData, origin, attemptId: teacherAttempt.attemptId, phase: 'teacher' }, t.signal);
+}
+
+test('stage #217 matching persists drafts, delivery and historical teacher reads without a browser', async t => {
+  await exerciseMatching(t, false);
+});
+
+test('stage #217 matching renders and submits the student and teacher workspaces in Chromium', {
+  skip: !chromium && 'Set OWNCLASS_PR229_CHROMIUM to a Chromium executable', timeout: 90_000,
+}, async t => {
+  await exerciseMatching(t, true);
 });

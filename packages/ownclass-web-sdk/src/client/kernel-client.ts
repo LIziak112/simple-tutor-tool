@@ -5,7 +5,9 @@
  * - Runtime `isResultEnvelope()` boundary guard — never blindly casts untrusted JSON `as Result<T>`
  * - Supports `PublicRunSpec` minimal bootstrap DTO, `revision: number | 'latest'`, and scoped annotation params
  */
+import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import type {
+  ActorOpaqueId,
   ArtifactRef,
   ItemId,
   ItemVersion,
@@ -22,6 +24,7 @@ import type {
   SlotId,
   TelemetryEventInput,
 } from '@learning-kernel/core';
+import { kernelAnswerDraftSchema, writeKernelAnswerDraftSchema, type KernelAnswerDraft, type WriteKernelAnswerDraft } from '@tutor/contract';
 
 export interface PublicSlotSpec {
   readonly slotId: SlotId;
@@ -46,12 +49,18 @@ export interface RunBootstrapData {
   readonly runId: RunId;
   readonly namespaceId?: NamespaceId;
   readonly principalId?: PrincipalId;
+  readonly learnerOpaqueId?: ActorOpaqueId;
+  readonly originErasureSeq?: number;
   readonly spec: PublicRunSpec;
   readonly publicItems: readonly Omit<PublicContentItem, 'ownerPrincipalId' | 'restrictedAssetKeys'>[];
   readonly initialView: ProjectedView;
   readonly historicalReview?: unknown;
   readonly orderingReferences?: unknown;
 }
+
+export type AnswerDraftResult =
+  | { readonly status: 'saved' | 'conflict'; readonly draft: KernelAnswerDraft }
+  | { readonly status: 'locked' | 'unavailable' };
 
 export interface RenderedArtifactData {
   readonly mimeType: string;
@@ -70,6 +79,25 @@ export interface KernelClientOptions {
   readonly headers?: Readonly<Record<string, string>>;
   readonly credentials?: RequestCredentials;
   readonly fetchImpl?: typeof fetch;
+  readonly onTombstone?: (signal: KernelTombstoneSignal) => void;
+}
+
+export type KernelTombstoneSignal =
+  | { readonly kind: 'run_erased'; readonly runId: RunId }
+  | { readonly kind: 'subject_erased'; readonly learnerOpaqueId: ActorOpaqueId; readonly erasedThroughSeq: number };
+
+function isTombstone(raw: unknown): raw is KernelTombstoneSignal {
+  if (typeof raw !== 'object' || raw === null) return false;
+  const kind = Reflect.get(raw, 'kind');
+  if (kind === 'run_erased') {
+    const id = Reflect.get(raw, 'runId');
+    return typeof id === 'string' && KERNEL_ID_PATTERN.test(id);
+  }
+  if (kind !== 'subject_erased') return false;
+  const id = Reflect.get(raw, 'learnerOpaqueId');
+  const seq = Reflect.get(raw, 'erasedThroughSeq');
+  return typeof id === 'string' && KERNEL_ID_PATTERN.test(id) &&
+    typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0;
 }
 
 export type KernelClientResult<T, ErrorCode extends string = KernelErrorCode> =
@@ -134,12 +162,14 @@ export class OwnClassKernelClient {
   private readonly headers: Readonly<Record<string, string>>;
   private readonly credentials: RequestCredentials;
   private readonly fetchImpl: typeof fetch;
+  private readonly onTombstone?: (signal: KernelTombstoneSignal) => void;
 
   constructor(options: KernelClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.headers = options.headers ?? {};
     this.credentials = options.credentials ?? 'include';
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    if (options.onTombstone) this.onTombstone = options.onTombstone;
   }
 
   private async request<T, AdditionalErrorCode extends string = never>(
@@ -191,6 +221,10 @@ export class OwnClassKernelClient {
             retryable: res.status >= 500,
           },
         };
+      }
+      if (!parsed.ok && parsed.error.code === 'STATE_NOT_ALLOWED' && res.status === 404) {
+        const tombstone: unknown = Reflect.get(parsed, 'tombstone');
+        if (isTombstone(tombstone)) this.onTombstone?.(tombstone);
       }
       return parsed;
     } catch (err) {
@@ -246,7 +280,14 @@ export class OwnClassKernelClient {
     command: KernelCommand,
     signal?: AbortSignal
   ): Promise<Result<{ readonly fact: unknown; readonly view: ProjectedView }>> {
-    return this.request('POST', `/api/kernel/runs/${encodeURIComponent(runId)}/commands`, command, signal);
+    return this.request<{ readonly fact: unknown; readonly view: ProjectedView }, 'DRAFT_REQUIRED'>(
+      'POST', `/api/kernel/runs/${encodeURIComponent(runId)}/commands`, command, signal,
+      (code): code is 'DRAFT_REQUIRED' => code === 'DRAFT_REQUIRED',
+    ).then(result => {
+      if (result.ok) return result;
+      const code: KernelErrorCode = result.error.code === 'DRAFT_REQUIRED' ? 'STATE_NOT_ALLOWED' : result.error.code;
+      return { ok: false, error: { ...result.error, code } };
+    });
   }
 
   getView(runId: RunId, signal?: AbortSignal): Promise<Result<ProjectedView>> {
@@ -254,7 +295,61 @@ export class OwnClassKernelClient {
   }
 
   getBootstrap(runId: RunId, signal?: AbortSignal): Promise<Result<RunBootstrapData>> {
-    return this.request('GET', `/api/kernel/runs/${encodeURIComponent(runId)}/bootstrap`, undefined, signal);
+    return this.request<RunBootstrapData>('GET', `/api/kernel/runs/${encodeURIComponent(runId)}/bootstrap`, undefined, signal)
+      .then(result => {
+        if (!result.ok) return result;
+        if (typeof result.value !== 'object' || result.value === null) {
+          return { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid run bootstrap.', retryable: false } };
+        }
+        const { learnerOpaqueId, originErasureSeq } = result.value;
+        if ((learnerOpaqueId === undefined && originErasureSeq === undefined) ||
+          (typeof learnerOpaqueId === 'string' && KERNEL_ID_PATTERN.test(learnerOpaqueId) &&
+            typeof originErasureSeq === 'number' && Number.isSafeInteger(originErasureSeq) && originErasureSeq >= 0)) return result;
+        return { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid offline draft scope.', retryable: false } };
+      });
+  }
+
+  getAnswerDraft(runId: RunId, nodeId: NodeId, slotId: string, signal?: AbortSignal): Promise<AnswerDraftResult> {
+    return this.answerDraftRequest(runId, nodeId, slotId, undefined, signal);
+  }
+
+  saveAnswerDraft(runId: RunId, nodeId: NodeId, slotId: string, payload: WriteKernelAnswerDraft, signal?: AbortSignal): Promise<AnswerDraftResult> {
+    return this.answerDraftRequest(runId, nodeId, slotId, writeKernelAnswerDraftSchema.parse(payload), signal);
+  }
+
+  private async answerDraftRequest(
+    runId: RunId, nodeId: NodeId, slotId: string, payload?: WriteKernelAnswerDraft, signal?: AbortSignal,
+  ): Promise<AnswerDraftResult> {
+    const path = [runId, nodeId, slotId].map(encodeURIComponent);
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/api/kernel/runs/${path[0]}/answer-drafts/${path[1]}/${path[2]}`, {
+        method: payload ? 'PUT' : 'GET',
+        credentials: this.credentials,
+        signal: signal ?? null,
+        headers: payload ? { 'content-type': 'application/json', ...this.headers } : this.headers,
+        ...(payload ? { body: JSON.stringify(payload) } : {}),
+      });
+      const raw: unknown = await response.json();
+      if (typeof raw === 'object' && raw !== null) {
+        if (response.status === 409 && Reflect.get(raw, 'error') === 'DRAFT_LOCKED') return { status: 'locked' };
+        const draft = kernelAnswerDraftSchema.safeParse(Reflect.get(raw, 'data'));
+        if (draft.success) {
+          if (response.ok && Reflect.get(raw, 'ok') === true) return { status: 'saved', draft: draft.data };
+          if (payload && response.status === 409 && Reflect.get(raw, 'ok') === false) return { status: 'conflict', draft: draft.data };
+        }
+      }
+    } catch {
+      // The workspace retains the local draft for another attempt.
+    }
+    return { status: 'unavailable' };
+  }
+
+  async readInkSnapshot(runId: RunId, nodeId: string, ref: { readonly artifactId: string; readonly revision: number }, signal: AbortSignal): Promise<Blob> {
+    const query = new URLSearchParams({ runId, nodeId, format: 'png' });
+    const url = `${this.baseUrl}/api/kernel/artifacts/ownclass.ink/${encodeURIComponent(ref.artifactId)}/${ref.revision}?${query}`;
+    const response = await this.fetchImpl(url, { credentials: this.credentials, headers: this.headers, signal });
+    if (!response.ok || response.headers.get('content-type') !== 'image/png') throw new Error('无法读取已保存的手写图像。');
+    return response.blob();
   }
 
   renderArtifact(

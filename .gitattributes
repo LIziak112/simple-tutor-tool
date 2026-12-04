@@ -32,3 +32,10 @@
 /specs/tests/refinement-mapping.test.mjs text eol=lf
 /scripts/check-purity.mjs text eol=lf
 /scripts/check-locked-manifest.mjs text eol=lf
+
+# Exported schema is compared byte-for-byte with the generated JSON.
+/docs/dsl/schema/review-pack.json text eol=lf
+
+# Preserve native line endings for the dashboard launchers.
+/启动架构健康看板.command text eol=lf
+/启动架构健康看板.bat text eol=crlf

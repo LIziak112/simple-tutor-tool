@@ -11,11 +11,16 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test:coverage": "vitest run --root ../.. --coverage packages/grading"
+    "pretest:coverage": "tsc -p ../contract/tsconfig.json",
+    "test:coverage": "vitest run src --coverage --coverage.include=src/**/*.ts --coverage.reporter=text --coverage.reporter=lcovonly"
   },
   "dependencies": {
     "@tutor/contract": "0.0.0"
   },
   "main": "./dist/index.js",
-  "types": "./dist/index.d.ts"
+  "types": "./dist/index.d.ts",
+  "devDependencies": {
+    "@vitest/coverage-v8": "5.1.2",
+    "vitest": "5.1.2"
+  }
 }
