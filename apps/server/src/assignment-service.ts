@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { orderingReviewLocator } from './ordering-review-policy.js';
 import type Database from 'better-sqlite3';
+import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import {
   KERNEL_ID_PATTERN, computeJcsDigest,
@@ -10,6 +11,8 @@ import {
 import { readHistoricalGraceView } from './host-answer-drafts.js';
 import type { RestartableOwnClassKernel, SpecPreset } from '@ownclass/plugins';
 import {
+  assignmentCheckRequestSchema, assignmentCreateRequestSchema, assignmentListQuerySchema,
+  assignmentUpdateRequestSchema, attemptStartOptionsRequestSchema,
   assignmentDetailDataSchema, assignmentCheckDataSchema, teacherAssignmentSchema,
   studentAssignmentListDataSchema, defaultAssignmentTitle, questionPublicSchema,
   ATTEMPT_TIME_UP_GRACE_SEC,
@@ -381,4 +384,49 @@ export class AssignmentService {
 function publicStudentId(id: string): string {
   if (z.uuid().safeParse(id).success) return id;
   const h = hash(id); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+export function mountAssignmentRoutes(deps: {
+  app: Hono;
+  service: AssignmentService;
+  resolveActor: (c: Context, portal: 'teacher' | 'student') => ActorContext | null;
+  readJsonBounded: (req: Request) => Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: 400 | 413 | 415; message: string }>;
+}): void {
+  const { app, service } = deps;
+  const actor = (c: Context, portal: 'teacher' | 'student') => {
+    const resolved = deps.resolveActor(c, portal);
+    if (!resolved) throw new AssignmentError('UNAUTHORIZED', '请先登录。', 403);
+    return resolved;
+  };
+  const body = async <T>(c: Context, schema: z.ZodType<T>) => {
+    const result = await deps.readJsonBounded(c.req.raw);
+    if (!result.ok) throw new AssignmentError('VALIDATION_ERROR', result.message);
+    const parsed = schema.safeParse(result.data);
+    if (!parsed.success) throw new AssignmentError('VALIDATION_ERROR', parsed.error.issues[0]?.message ?? '请求参数无效。');
+    return parsed.data;
+  };
+  app.get('/api/teacher/assignments', async c => {
+    const parsed = assignmentListQuerySchema.safeParse(c.req.query());
+    if (!parsed.success) throw new AssignmentError('VALIDATION_ERROR', '作业筛选参数无效。');
+    return c.json({ ok: true, data: await service.list(actor(c, 'teacher'), parsed.data) });
+  });
+  app.post('/api/teacher/assignments/check', async c => c.json({ ok: true, data: service.check(actor(c, 'teacher'), await body(c, assignmentCheckRequestSchema)) }));
+  app.post('/api/teacher/assignments', async c => c.json({ ok: true, data: await service.create(actor(c, 'teacher'), await body(c, assignmentCreateRequestSchema)) }, 201));
+  app.get('/api/teacher/assignments/:id', async c => c.json({ ok: true, data: await service.detail(actor(c, 'teacher'), c.req.param('id')) }));
+  app.patch('/api/teacher/assignments/:id', async c => c.json({ ok: true, data: await service.update(actor(c, 'teacher'), c.req.param('id'), await body(c, assignmentUpdateRequestSchema)) }));
+  app.delete('/api/teacher/assignments/:id', async c => c.json({ ok: true, data: await service.delete(actor(c, 'teacher'), c.req.param('id')) }));
+  app.get('/api/student/assignments', async c => c.json({ ok: true, data: await service.studentList(actor(c, 'student')) }));
+  app.get('/api/student/assignments/:id/session', async c => {
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ ok: true, data: await service.session(actor(c, 'student'), c.req.param('id')) });
+  });
+  app.post('/api/student/assignments/:id/attempt', async c => {
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ ok: true, data: await service.open(actor(c, 'student'), c.req.param('id'), await body(c, attemptStartOptionsRequestSchema)) });
+  });
+  app.post('/api/student/assignments/:id/submit', async c => {
+    const input = await body(c, z.object({ runId: z.string().min(1).max(128) }).strict());
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ ok: true, data: await service.submit(actor(c, 'student'), c.req.param('id'), input.runId) });
+  });
 }

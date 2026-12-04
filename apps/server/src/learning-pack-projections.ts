@@ -5,7 +5,7 @@ import {
   type ArtifactRef, type AttemptAnchor, type FactSnapshot, type PublicContentItem,
 } from '@learning-kernel/core';
 import { questionPublicSchema, questionSchema } from '@tutor/contract';
-import { runIdToUuid } from './portal-primitives.js';
+import { runIdToUuid } from './host-crypto-primitives.js';
 import { readQuestionLearning } from './host-question-learning.js';
 import { submittedInkRefs } from './host-submitted-evidence.js';
 import {

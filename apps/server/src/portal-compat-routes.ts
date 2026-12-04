@@ -1,4 +1,5 @@
-import { verifyHostPassword } from './password-auth.js';
+import { readCookieValue, toUuidLike } from './host-crypto-primitives.js';
+import { dummyHostPasswordWork, hashHostPassword, verifyHostPassword } from './password-auth.js';
 /**
  * Stage A: Original TeacherLayout & StudentLayout Shell Auth Adapter on Hono v3
  *
@@ -28,16 +29,8 @@ import { ensureOuterSchema } from './host-stagec-kv.js';
 import { isAccountDisabled, personalAccountOwner, type SqliteSessionStore } from './sqlite-session-store.js';
 import { readStudentLoginSettings } from './student-login-settings.js';
 
-const DUMMY_SALT = '00000000000000000000000000000000';
 const SESSION_MAX_AGE_SECONDS = 7 * 24 * 3600;
 
-function hashPassword(password: string, saltHex: string): string {
-  return crypto.scryptSync(password, saltHex, 64).toString('hex');
-}
-
-function verifyPassword(password: string, saltHex: string, expectedHashHex: string): boolean {
-  return verifyHostPassword(password, saltHex, expectedHashHex);
-}
 
 function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
@@ -58,28 +51,6 @@ function clearCookie(name: string, secure: boolean): string {
   return `${name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`;
 }
 
-function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
-  if (!cookieHeader) return null;
-  for (const part of cookieHeader.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    if (part.slice(0, idx).trim() === name) {
-      try {
-        return decodeURIComponent(part.slice(idx + 1).trim());
-      } catch {
-        return null;
-      }
-    }
-  }
-  return null;
-}
-
-function toUuidLike(id: string): string {
-  // Keep valid UUIDs verbatim; deterministically format legacy non-UUID IDs as UUID v4-shaped strings
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return id;
-  const h = sha256Hex(id);
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
-}
 
 type MountPortalCompatDeps = {
   readonly app: Hono;
@@ -168,7 +139,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     const accountId = crypto.randomUUID();
     const namespaceId = `ns_${accountId.replace(/-/g, '').slice(0, 16)}`;
     const salt = crypto.randomBytes(16).toString('hex');
-    const pwHash = hashPassword(parsed.data.password, salt);
+    const pwHash = hashHostPassword(parsed.data.password, salt);
     const nowIso = clock.nowIso();
 
     db.prepare(
@@ -224,7 +195,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     const accountId = crypto.randomUUID();
     const namespaceId = `ns_${accountId.replace(/-/g, '').slice(0, 16)}`;
     const salt = crypto.randomBytes(16).toString('hex');
-    const pwHash = hashPassword(parsed.data.password, salt);
+    const pwHash = hashHostPassword(parsed.data.password, salt);
     const nowIso = clock.nowIso();
 
     db.prepare(
@@ -274,10 +245,10 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       | undefined;
 
     if (!row) {
-      hashPassword(parsed.data.password, DUMMY_SALT);
+      dummyHostPasswordWork(parsed.data.password);
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
-    if (!verifyPassword(parsed.data.password, row.password_salt, row.password_hash)) {
+    if (!verifyHostPassword(parsed.data.password, row.password_salt, row.password_hash)) {
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
     if (isAccountDisabled(db, row.account_id)) return c.json({ ok: false, error: 'ACCOUNT_DISABLED', message: '该教师账号已被禁用。' }, 403);
@@ -373,11 +344,11 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
     const row = matches[0];
     if (!row) {
-      hashPassword(password, DUMMY_SALT);
+      dummyHostPasswordWork(password);
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
     const settings = readStudentLoginSettings(db, row.namespace_id, row.student_id);
-    if (!verifyPassword(password, row.password_salt, row.password_hash) || !settings?.passwordEnabled || settings.archived || personalAccountOwner(db, row.namespace_id)) {
+    if (!verifyHostPassword(password, row.password_salt, row.password_hash) || !settings?.passwordEnabled || settings.archived || personalAccountOwner(db, row.namespace_id)) {
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
     const sess = sessionStore.createSession({
@@ -518,7 +489,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     const studentId = crypto.randomUUID();
     const displayName = parsed.data.displayName?.trim() || parsed.data.loginName;
     const salt = crypto.randomBytes(16).toString('hex');
-    const pwHash = hashPassword(parsed.data.password, salt);
+    const pwHash = hashHostPassword(parsed.data.password, salt);
     const nowIso = clock.nowIso();
     const tokenHash = sha256Hex(`personal:${studentId}:${crypto.randomBytes(16).toString('hex')}`);
     const expiresIso = new Date(Date.parse(nowIso) + 365 * 24 * 3600 * 1000).toISOString();
@@ -575,7 +546,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       | { account_id: string; namespace_id: string; username: string; password_salt: string; password_hash: string; created_at: string }
       | undefined;
     if (!row) {
-      hashPassword(parsed.data.password, '00000000000000000000000000000000');
+      dummyHostPasswordWork(parsed.data.password);
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
     if (!verifyHostPassword(parsed.data.password, row.password_salt, row.password_hash)) {

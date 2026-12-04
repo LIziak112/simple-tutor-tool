@@ -1,6 +1,6 @@
 import { isAllowedHttpsUrl, resolvesToPublicAddresses } from './ai-provider-diagnostics.js';
-import { decryptSecret, encryptSecret } from './instance-secrets.js';
-import { verifyHostPassword } from './password-auth.js';
+import { decryptSecret, encryptSecret } from './host-crypto-primitives.js';
+import { dummyHostPasswordWork, hashHostPassword, verifyHostPassword } from './password-auth.js';
 /**
  * P1-4: Unified Outer Business Routes mounted on OwnClass v3 Hono Server
  *
@@ -79,16 +79,8 @@ const aiConfigSchema = z.object({
   apiKey: z.string().min(4).max(256),
 });
 
-const DUMMY_SALT = '00000000000000000000000000000000';
 const STUDENT_TOKEN_TTL_MS = 30 * 24 * 3600 * 1000;
 
-function hashPassword(password: string, saltHex: string): string {
-  return crypto.scryptSync(password, saltHex, 64).toString('hex');
-}
-
-function verifyPassword(password: string, saltHex: string, expectedHashHex: string): boolean {
-  return verifyHostPassword(password, saltHex, expectedHashHex);
-}
 
 function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
@@ -191,7 +183,7 @@ export function mountOuterBusinessRoutes(deps: MountOuterRoutesDeps): void {
     // C-1 FIX: Always derive namespaceId server-side on self-registration!
     const namespaceId = `ns_${accountId}`;
     const salt = crypto.randomBytes(16).toString('hex');
-    const pwHash = hashPassword(parsed.data.password, salt);
+    const pwHash = hashHostPassword(parsed.data.password, salt);
     const nowIso = clock.nowIso();
 
     db.prepare(
@@ -230,10 +222,10 @@ export function mountOuterBusinessRoutes(deps: MountOuterRoutesDeps): void {
 
     // M-3 FIX: Constant-time dummy scrypt when username does not exist
     if (!row) {
-      hashPassword(parsed.data.password, DUMMY_SALT);
+      dummyHostPasswordWork(parsed.data.password);
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid username or password.', retryable: false } }, 401);
     }
-    if (!verifyPassword(parsed.data.password, row.password_salt, row.password_hash)) {
+    if (!verifyHostPassword(parsed.data.password, row.password_salt, row.password_hash)) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid username or password.', retryable: false } }, 401);
     }
 

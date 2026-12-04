@@ -5,7 +5,7 @@ import {
   MEMO_OUTBOX_ACCOUNT_HEADER, MEMO_VOICE_MAX_BYTES,
 } from '@tutor/contract';
 import type { Context, Hono } from 'hono';
-import { publicStudentId } from './portal-primitives.js';
+import { publicStudentId } from './host-crypto-primitives.js';
 import type { HostMemoService } from './host-memo-service.js';
 import { MemoMediaError, type MemoMediaRead, type MemoMediaService } from './memo-media-service.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';

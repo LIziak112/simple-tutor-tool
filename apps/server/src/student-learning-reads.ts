@@ -8,12 +8,12 @@ import {
   studentRecordsDataSchema, wrongQuestionsDataSchema, studentNotebookDataSchema, notebookKernelEvidenceSchema,
   type StudentRecordsQuery, type WrongQuestionsQuery, type StudentQuestionReviewFact,
 } from '@tutor/contract';
-import { runIdToUuid } from './portal-primitives.js';
+import { runIdToUuid } from './host-crypto-primitives.js';
 import { frozenQuestionRevision, questionOriginsForRun, readLearningQuestionSources } from './learning-question-origin.js';
 import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
 
 import { readLearningFactsForRuns, readQuestionCorrection } from './host-question-learning.js';
-import { readLearningRunOrigins } from './learning-run-origins.js';
+import { readLearningRunOrigins } from './kernel-read-projections.js';
 
 export type AuthorizeLearningRead = (actor: ActorContext, runId: RunId) => Promise<boolean>;
 const outcomeSchema = z.enum(['correct', 'incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable']).optional();

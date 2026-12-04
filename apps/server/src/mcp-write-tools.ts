@@ -19,8 +19,7 @@ import { HostMediaError, MEDIA_MAX_UPLOAD_BYTES, type HostMediaService } from '.
 import { SharedContentError, type ContentImportService } from './shared-content-service.js';
 import { type AssignmentService } from './assignment-service.js';
 import type { McpIdentity } from './mcp-auth.js';
-import { ownerActor } from './mcp-content-tools.js';
-import type { Guard, McpContentDeps } from './mcp-content-types.js';
+import { ownerActor, type Guard, type McpContentDeps } from './mcp-content-tools.js';
 
 export interface McpWriteDeps extends McpContentDeps {
   readonly imports: ContentImportService;

@@ -14,7 +14,7 @@ import {
   type StudentQuickButtonsData,
 } from '@tutor/contract';
 import { z } from 'zod';
-import { getKvPref, setKvPref } from './host-kv-prefs.js';
+import { getKvPref, setKvPref } from './host-stagec-kv.js';
 
 const UNSET_REVISION = '1970-01-01T00:00:00.000Z';
 const PROMPTS_KEY = 'ai_prompts_slots';

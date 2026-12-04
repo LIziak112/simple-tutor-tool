@@ -52,16 +52,14 @@ import { isKernelCommand, isKernelTelemetryBody } from './kernel-command-validat
 import { isRegisteredKernelStart } from './kernel-start-validation.js';
 import { mountStudentPortalRoutes } from './student-portal-routes.js';
 import { ensureAdvancedSchema, mountAdvancedPortalRoutes } from './advanced-portal-routes.js';
-import { getSecretMaterialForBackup } from './instance-secrets.js';
+import { getSecretMaterialForBackup } from './host-crypto-primitives.js';
 import { BackupError, HostBackupService } from './host-backup-service.js';
 import { mountHostBackupRoutes } from './host-backup-routes.js';
-import { ReportService } from './report-service.js';
-import { mountReportRoutes } from './report-routes.js';
+import { ReportService, mountReportRoutes } from './report-service.js';
 import { mountMcpRoutes } from './mcp-routes.js';
 import { FormalAiTaskService } from './formal-ai-task-service.js';
 import { AiTaskWorker } from './ai-task-worker.js';
-import { AttemptReviewService } from './attempt-review-service.js';
-import { mountAttemptReviewRoutes } from './attempt-review-routes.js';
+import { AttemptReviewService, mountAttemptReviewRoutes } from './attempt-review-service.js';
 import { inkArtifactRefSchema, stageNativeSubmissionScratch, submittedInkRefs } from './host-submitted-evidence.js';
 import { HostBlobErasure } from './host-blob-erasure.js';
 import { HostMemoDurabilityStore } from './host-memo-store.js';
@@ -78,11 +76,9 @@ import {
 } from './multikernel-routes.js';
 import { mountProductionWeb } from './production-web.js';
 import { mountSpecDocumentRoutes } from './spec-documents.js';
-import { AssignmentError, AssignmentService } from './assignment-service.js';
+import { AssignmentError, AssignmentService, mountAssignmentRoutes } from './assignment-service.js';
 import { CourseLearningError } from './course-learning-service.js';
-import { mountAssignmentRoutes } from './assignment-routes.js';
-import { WrongPracticeService } from './wrong-practice-service.js';
-import { mountWrongPracticeRoutes } from './wrong-practice-routes.js';
+import { WrongPracticeService, mountWrongPracticeRoutes } from './wrong-practice-service.js';
 
 type CreateV3ServerOptions = {
   readonly databasePath?: string;

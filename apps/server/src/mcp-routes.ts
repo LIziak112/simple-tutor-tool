@@ -1,9 +1,9 @@
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
-import { reportCreateRequestSchema, aiMcpSubmitReplyRequestSchema } from '@tutor/contract';
+import { aiAttemptReviewMcpClaimViewSchema, aiMcpSubmitReplyRequestSchema, MEMO_MCP_MEDIA_MAX_BYTES, memoAgentCreateSchema, memoSchema, reportCreateRequestSchema } from '@tutor/contract';
 import { buildTeacherAttemptCards, buildTeacherAttemptDetail } from './contract-dto-builders.js';
-import { publicStudentId } from './portal-primitives.js';
+import { publicStudentId } from './host-crypto-primitives.js';
 import { readStudentLearning, studentNotebookQuestion, type AuthorizeLearningRead } from './student-learning-reads.js';
 import { resolveMcpIdentity, type McpIdentity, type McpEndpoint } from './mcp-auth.js';
 import { ReportError, type ReportService } from './report-service.js';
@@ -13,11 +13,9 @@ import { registerMcpWriteTools, type McpWriteDeps } from './mcp-write-tools.js';
 import { CourseCatalogError } from './host-course-catalog-service.js';
 import { SharedContentError } from './shared-content-service.js';
 import { AssignmentError } from './assignment-service.js';
-import { AttemptReviewError, type AttemptReviewService } from './attempt-review-service.js';
-import { registerMcpAttemptReviewTools } from './mcp-attempt-review-tools.js';
+import { AttemptReviewError, attemptReviewSubmitSchema, type AttemptReviewService } from './attempt-review-service.js';
 import { mcpWrongPracticeRequestSchema, type WrongPracticeService } from './wrong-practice-service.js';
 import { HostMemoError, type HostMemoService } from './host-memo-service.js';
-import { registerMcpMemoTools } from './mcp-memo-tools.js';
 import { MemoMediaError, type MemoMediaService } from './memo-media-service.js';
 import { HostMediaError } from './host-media-service.js';
 
@@ -47,6 +45,64 @@ async function guarded(operation: () => Record<string, unknown> | Promise<Record
     return { isError: true, content: [{ type: 'text' as const, text: message }] };
   }
 }
+
+function registerMcpAttemptReviewTools(
+  server: McpServer,
+  deps: { readonly attemptReviews: AttemptReviewService },
+  identity: McpIdentity,
+): void {
+  if (identity.endpoint === 'teacher') return;
+  function connectionId() {
+    if (!identity.connectionId) throw new AttemptReviewError('NOT_FOUND', '缺少授权 MCP 连接。', 404);
+    return identity.connectionId;
+  }
+  server.registerTool('claim_attempt_review', {
+    description: '凭网页整卷复盘任务 ID 领取本人已确认的冻结上下文和有限租约；仅已交卷且已公布的完整练习。不会调用外部模型。',
+    inputSchema: z.strictObject({ taskId: z.uuid() }), outputSchema: aiAttemptReviewMcpClaimViewSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  }, ({ taskId }) => guarded(() => deps.attemptReviews.claim(identity.actor, taskId, connectionId())));
+  server.registerTool('submit_attempt_review_result', {
+    description: '使用领取租约、代次与快照版本提交严格结构化报告；证据必须属于快照。重复同内容幂等，不修改成绩或错题本。',
+    inputSchema: attemptReviewSubmitSchema,
+    outputSchema: z.strictObject({ submitted: z.literal(true), taskId: z.uuid(), duplicate: z.boolean() }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, input => guarded(() => deps.attemptReviews.submit(identity.actor, input, connectionId())));
+}
+
+function registerMcpMemoTools(
+  server: McpServer,
+  deps: { readonly memos: HostMemoService; readonly memoMedia: MemoMediaService },
+  identity: McpIdentity,
+): void {
+  if (identity.endpoint === 'teacher') return;
+  server.registerTool('add_memo', {
+    description: '为当前学习者转记文字随笔，标记 source=agent，不自动分享。operationId 可选：省略时每次新增；同一操作重试复用 UUID，内容改变需新编号。parentMemoSeq 只能引用本人现存随笔。学习来源 anchor/context 需要开启实时上下文并验证当前权限；讲义仅支持整篇（sectionId 省略或 null）。纯文字不需要实时上下文。',
+    inputSchema: memoAgentCreateSchema.strict(), outputSchema: memoSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  }, input => guarded(() => deps.memos.createAgent(identity.actor, input, identity.liveContextEnabled)));
+
+  server.registerTool('get_memo_media', {
+    description: '读取本人一条图片、手写或语音随笔的原始媒体字节（Base64 编码，上限 8 MB）。需要开启实时学习上下文。',
+    inputSchema: z.object({ memoId: z.uuid() }).strict(),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, ({ memoId }) => guarded(() => {
+    if (!identity.liveContextEnabled) {
+      throw new MemoMediaError('FORBIDDEN', '实时学习上下文未开启，请在 AI 连接设置中开启。', 403);
+    }
+    const media = deps.memoMedia.readOwned(identity.actor, memoId);
+    if (media.bytes.length > MEMO_MCP_MEDIA_MAX_BYTES) {
+      throw new MemoMediaError('MEMO_MEDIA_TOO_LARGE_FOR_MCP', '随笔媒体超过 MCP 内联大小上限（8 MB），请在网页端查看。', 413);
+    }
+    return {
+      memoId,
+      format: media.format,
+      contentType: media.contentType,
+      bytes: media.bytes.length,
+      contentBase64: media.bytes.toString('base64'),
+    };
+  }));
+}
+
 function createServer(deps: MountMcpRoutesDeps, identity: McpIdentity) {
   const { actor, endpoint } = identity;
   const server = new McpServer({ name: `ownclass-${endpoint}`, version: '3.0.0' });
@@ -128,8 +184,8 @@ function createServer(deps: MountMcpRoutesDeps, identity: McpIdentity) {
       inputSchema: aiMcpSubmitReplyRequestSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     }, input => guarded(async () => ({ ...await deps.formalAiTasks.submitMcpReply(actor, input) })));
   }
-  registerMcpAttemptReviewTools(server, deps, identity, guarded);
-  registerMcpMemoTools(server, deps, identity, guarded);
+  registerMcpAttemptReviewTools(server, deps, identity);
+  registerMcpMemoTools(server, deps, identity);
   registerMcpContentTools(server, deps, identity, guarded);
   registerMcpWriteTools(server, deps, identity, guarded);
   return server;

@@ -2,7 +2,7 @@ import {
   LEARNING_PACK_GOAL_LABELS, learningPackSchema, learningPackV2Schema,
   type LearningPackExportRequest,
 } from '@tutor/contract';
-import { publicStudentId } from './portal-primitives.js';
+import { publicStudentId } from './host-crypto-primitives.js';
 import {
   TEACHER_COMMENT_NOTE,
   type AttemptProjection, type PackFile, type QuestionProjection,

@@ -20,8 +20,7 @@ import type { ActorContext, Clock, NamespaceId, PrincipalId } from '@learning-ke
 import { TEACHER_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import { readStudentLoginSettings } from './student-login-settings.js';
 import { CourseLearningError, type CourseLearningService, courseDirectoryOrderSql } from './course-learning-service.js';
-import { getKvPref, setKvPref } from './host-kv-prefs.js';
-import { ensureStageCSchema } from './host-stagec-kv.js';
+import { ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
 import { buildAiPromptSettings, saveAiPromptSettings, updateInkProfile, writeInkProfileSnapshot } from './host-account-preferences.js';
 import { mountAiPolicyRoutes } from './ai-policy-service.js';
 import {
@@ -55,8 +54,8 @@ import {
   buildTeacherAttemptCards,
   buildTeacherAttemptDetail,
 } from './contract-dto-builders.js';
-import { decryptSecret, encryptSecret } from './instance-secrets.js';
-import { escapeCsvCell, publicStudentId } from './portal-primitives.js';
+import { decryptSecret, encryptSecret, escapeCsvCell, publicStudentId, readCookieValue, toUuidLike } from './host-crypto-primitives.js';
+import { hashHostPassword } from './password-auth.js';
 import { studentUpdateRequestSchema } from '@tutor/contract';
 import { readHostMemoMetadata } from './host-memo-store.js';
 import { readHostMemoPresentation } from './memo-media-service.js';
@@ -66,27 +65,6 @@ function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
 }
 
-function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
-  if (!cookieHeader) return null;
-  for (const part of cookieHeader.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    if (part.slice(0, idx).trim() === name) {
-      try {
-        return decodeURIComponent(part.slice(idx + 1).trim());
-      } catch {
-        return null;
-      }
-    }
-  }
-  return null;
-}
-
-function toUuidLike(id: string): string {
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return id;
-  const h = sha256Hex(id);
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
-}
 
 
 
@@ -721,7 +699,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const initialPassword = parsed.data.password === undefined ? password : null;
     const note = parsed.data.note?.trim() || null;
     const salt = crypto.randomBytes(16).toString('hex');
-    const pwHash = crypto.scryptSync(password, salt, 64).toString('hex');
+    const pwHash = hashHostPassword(password, salt);
     const linkTokenEnc = encryptSecret(loginToken);
     const student = db.transaction(() => {
       const existingLogin = db.prepare('SELECT 1 FROM host_student_passwords WHERE namespace_id = ? AND login_name = ?');
@@ -839,7 +817,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       ? meta['loginName']
       : getKvPref<string>(db, auth.namespaceId, sid, 'login_name', stu.display_name);
     const salt = crypto.randomBytes(16).toString('hex');
-    const pwHash = crypto.scryptSync(password, salt, 64).toString('hex');
+    const pwHash = hashHostPassword(password, salt);
     const nowIso = clock.nowIso();
     try {
       db.prepare(

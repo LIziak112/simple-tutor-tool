@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { analyticsMatrixSchema, type AnalyticsMatrix } from '@tutor/contract';
 import type { ProjectedAttemptRow } from './kernel-read-projections.js';
-import { publicStudentId, runIdToUuid } from './portal-primitives.js';
+import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 
 const preferenceRow = z.object({ scope_id: z.string(), pref_key: z.string(), value_json: z.string() });
 const courseMeta = z.object({ archivedAt: z.string().nullable().optional() });

@@ -1,5 +1,4 @@
-import { decryptSecret, encryptSecret } from './instance-secrets.js';
-import { publicHostId } from './portal-primitives.js';
+import { decryptSecret, encryptSecret, publicHostId, readCookieValue } from './host-crypto-primitives.js';
 /**
  * Stage C Item 4: Advanced Outer Business Routes on Hono v3 + SQLite
  *
@@ -112,21 +111,6 @@ export function ensureAdvancedSchema(db: Database.Database): void {
   ensureHostAttachmentSchema(db);
 }
 
-function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
-  if (!cookieHeader) return null;
-  for (const part of cookieHeader.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    if (part.slice(0, idx).trim() === name) {
-      try {
-        return decodeURIComponent(part.slice(idx + 1).trim());
-      } catch {
-        return null;
-      }
-    }
-  }
-  return null;
-}
 
 const storedAiConnectionMetaSchema = z
   .object({

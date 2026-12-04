@@ -20,8 +20,7 @@ import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import type { ActorContext, Clock, NamespaceId, OperationId, PrincipalId, SpecId, SpecVersion } from '@learning-kernel/core';
 import { STUDENT_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
-import { getKvPref, setKvPref } from './host-kv-prefs.js';
-import { ensureStageCSchema } from './host-stagec-kv.js';
+import { ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
 import {
   inkProfileUpdateSchema,
   learningContextRequestSchema,
@@ -32,7 +31,7 @@ import {
   studentLectureDetailQuerySchema,
   type AssignmentStatus,
 } from '@tutor/contract';
-import { runIdToUuid } from './portal-primitives.js';
+import { readCookieValue, runIdToUuid } from './host-crypto-primitives.js';
 import {
   buildDeviceList,
   mergeStoredDevices,
@@ -58,21 +57,6 @@ import {
 } from '@tutor/contract';
 import { CourseLearningError, CourseLearningService } from './course-learning-service.js';
 
-function readCookieValue(cookieHeader: string | undefined, name: string): string | null {
-  if (!cookieHeader) return null;
-  for (const part of cookieHeader.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    if (part.slice(0, idx).trim() === name) {
-      try {
-        return decodeURIComponent(part.slice(idx + 1).trim());
-      } catch {
-        return null;
-      }
-    }
-  }
-  return null;
-}
 
 const courseAttemptRequestSchema = z.object({}).strict();
 const courseAttemptRunRequestSchema = z.object({

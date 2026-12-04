@@ -42,7 +42,7 @@ import {
   type StudentAnswer,
 } from '@tutor/contract';
 import { projectNamespaceRuns, type ProjectedAttemptRow, type ProjectedQuestion } from './kernel-read-projections.js';
-import { publicHostId, publicStudentId, runIdToUuid } from './portal-primitives.js';
+import { publicHostId, publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 import { buildLearningMatrix, summarizeCourseAttempts } from './learning-analytics-matrix.js';
 
 

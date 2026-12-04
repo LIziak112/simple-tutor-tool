@@ -480,7 +480,7 @@ test('Stage C Items 1+2+3+4 Complete E2E & Security Regressions', async () => {
     assert.equal(revokedStuMe.status, 401);
 
     // M-1: Leading-whitespace CSV formula injection unit verification
-    const { escapeCsvCell } = await import('../../apps/server/dist/portal-primitives.js');
+    const { escapeCsvCell } = await import('../../apps/server/dist/host-crypto-primitives.js');
     assert.equal(escapeCsvCell(' =CMD|calc'), "' =CMD|calc");
     assert.equal(escapeCsvCell('line1\rline2'), '"line1\rline2"');
     assert.ok(adminId.length > 0);

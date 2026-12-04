@@ -46,7 +46,7 @@ import {
   teacherAssignmentListDataSchema,
 } from '../../packages/contract/dist/index.js';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
-import { paginateStudentAiTasks } from '../../apps/server/dist/student-ai-task-reads.js';
+import { paginateStudentAiTasks } from '../../apps/server/dist/student-ai-task-routes.js';
 
 const PAGE_ATTEMPT_ID = '11111111-1111-4111-8111-111111111111';
 const OTHER_ATTEMPT_ID = '22222222-2222-4222-8222-222222222222';

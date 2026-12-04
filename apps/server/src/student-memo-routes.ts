@@ -9,8 +9,9 @@ import { createMiddleware } from 'hono/factory';
 import { z } from 'zod';
 import { HostMemoError } from './host-memo-service.js';
 import { tombstoneDeletedHostMemo } from './host-memo-store.js';
+import { toUuidLike } from './host-crypto-primitives.js';
 import {
-  findOwnedMemo, formatMemoRow, paginateOwnedMemos, readOwnedMemos, toUuidLike,
+  findOwnedMemo, formatMemoRow, paginateOwnedMemos, readOwnedMemos,
 } from './student-memo-reads.js';
 import { ensureStageCSchema } from './host-stagec-kv.js';
 import type { MountStudentPortalDeps } from './student-portal-types.js';

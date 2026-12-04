@@ -1,15 +1,9 @@
-import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { memoListDataSchema, memoSchema, type Memo, type MemoListData, type MemoListQuery } from '@tutor/contract';
 import { z } from 'zod';
 import { readHostMemoMetadata, type HostMemoMetadata } from './host-memo-store.js';
+import { toUuidLike } from './host-crypto-primitives.js';
 import { readHostMemoPresentation } from './memo-media-service.js';
-
-export function toUuidLike(id: string): string {
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return id;
-  const h = crypto.createHash('sha256').update(id, 'utf8').digest('hex');
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
-}
 
 const hostMemoRowSchema = z
   .object({

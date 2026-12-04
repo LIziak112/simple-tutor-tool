@@ -26,7 +26,7 @@ import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { lintDocument } from '@tutor/md-dsl';
 import { ATTEMPT_TIME_UP_GRACE_SEC, courseOrderSchema, questionPublicSchema, selfReviewRecordSchema, teacherPracticeFeedbackSettingsSchema } from '@tutor/contract';
-import { encryptSecret } from '../apps/server/dist/instance-secrets.js';
+import { encryptSecret } from '../apps/server/dist/host-crypto-primitives.js';
 import { HistoricalPaperError, publishHistoricalPaper } from './migrate-v2-history.mjs';
 import { restoreLegacyRunFocus, restoreLegacyQuestionLearning } from '../apps/server/dist/host-question-learning.js';
 import { recoverAnswerDraft } from '../apps/server/dist/host-answer-drafts.js';

@@ -13,10 +13,9 @@ import {
 } from '@tutor/contract';
 import { withQuestionId } from '@tutor/md-dsl';
 import { isAllowedHttpsUrl } from '../apps/server/dist/ai-provider-diagnostics.js';
-import { publicStudentId, runIdToUuid } from '../apps/server/dist/portal-primitives.js';
+import { encryptSecret, publicStudentId, runIdToUuid } from '../apps/server/dist/host-crypto-primitives.js';
 import { frozenQuestionRevision } from '../apps/server/dist/learning-question-origin.js';
 import { detectDocumentFormat } from '../apps/server/dist/host-attachment-content.js';
-import { encryptSecret } from '../apps/server/dist/instance-secrets.js';
 import { ensureLectureEventSchema } from '../apps/server/dist/lecture-event-routes.js';
 import { restoreLegacyAiHistory } from './migrate-v2-ai-history.mjs';
 

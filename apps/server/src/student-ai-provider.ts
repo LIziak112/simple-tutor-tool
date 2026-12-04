@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { ActorContext, NamespaceId, PrincipalId } from '@learning-kernel/core';
 import { completeProviderPrompt } from './ai-provider-diagnostics.js';
-import { decryptSecret } from './instance-secrets.js';
+import { decryptSecret } from './host-crypto-primitives.js';
 import { isAccountDisabled, personalAccountOwner } from './sqlite-session-store.js';
 import { readStudentLoginSettings } from './student-login-settings.js';
 

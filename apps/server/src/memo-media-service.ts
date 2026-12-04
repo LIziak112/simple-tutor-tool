@@ -10,7 +10,7 @@ import {
   memoSchema, normalizeMemoTags, type Memo, type MemoMediaFormat,
 } from '@tutor/contract';
 import { z } from 'zod';
-import { publicStudentId } from './portal-primitives.js';
+import { publicStudentId } from './host-crypto-primitives.js';
 import {
   canonicalMemoIso, hostMemoOwnerKeyHash, nextHostMemoOriginErasureSeq,
   readHostMemoMetadata, recordActiveHostMemoClientKey,

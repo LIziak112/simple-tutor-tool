@@ -6,7 +6,7 @@ import {
   renderLearningPackPrompt, type LearningPackExportRequest, type LearningPackPreviewData,
 } from '@tutor/contract';
 import { z } from 'zod';
-import { publicStudentId } from './portal-primitives.js';
+import { publicStudentId } from './host-crypto-primitives.js';
 import type { LearningPackZipEntry } from './learning-pack-zip.js';
 import {
   collectInkFiles, projectedDelivery, readInkEvidenceAsset, sameArtifactIdentity, type InkEvidenceAsset,

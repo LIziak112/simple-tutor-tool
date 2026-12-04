@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { ActorContext, NamespaceId, PrincipalId } from '@learning-kernel/core';
-import { decryptSecret } from './instance-secrets.js';
+import { decryptSecret } from './host-crypto-primitives.js';
 
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_:@.\-]{1,256}$/.test(value);
 const namespaceIdSchema = z.custom<NamespaceId>((value): value is NamespaceId => validId(value));

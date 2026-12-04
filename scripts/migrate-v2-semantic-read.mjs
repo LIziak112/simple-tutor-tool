@@ -6,7 +6,7 @@ import { InkArtifactDriver, STUDENT_SESSION_COOKIE, TEACHER_SESSION_COOKIE } fro
 import { historicalAnnotationSchema, noteDocSchema, parseFrozenKernelInkDraft } from '@tutor/contract';
 import { createOwnClassV3Server } from '../apps/server/dist/v3-app.js';
 import { buildTeacherAttemptDetail } from '../apps/server/dist/contract-dto-builders.js';
-import { runIdToUuid } from '../apps/server/dist/portal-primitives.js';
+import { runIdToUuid } from '../apps/server/dist/host-crypto-primitives.js';
 import { boundFrozenDraftInk, readAnswerDraft } from '../apps/server/dist/host-answer-drafts.js';
 import { readQuestionLearning } from '../apps/server/dist/host-question-learning.js';
 import { formatSubmittedInk, readSubmittedEvidence, submittedInkRefs } from '../apps/server/dist/host-submitted-evidence.js';
