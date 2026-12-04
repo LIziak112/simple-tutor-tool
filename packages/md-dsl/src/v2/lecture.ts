@@ -1,18 +1,21 @@
-import type {
-  Lecture,
-  LectureHeading,
-  LintIssue,
-  Question,
+import {
+  getDirective,
+  type Lecture,
+  type LectureHeading,
+  type LintIssue,
+  type Question,
 } from "@tutor/contract";
-import type { Heading, RootContent } from "mdast";
-import type { ContainerDirective } from "mdast-util-directive";
+import type { Heading, Root, RootContent } from "mdast";
+import type { ContainerDirective, LeafDirective } from "mdast-util-directive";
 import type { Node } from "unist";
 import { visit } from "unist-util-visit";
 import { isQuestionContainer } from "./question.ts";
 import {
+  canonicalName,
   firstNonEmpty,
   lineRange,
   makeIssue,
+  processor,
   QUESTION_FENCE_RE,
   sliceLines,
   sliceRangeExcluding,
@@ -329,4 +332,52 @@ function firstContentLine(
     return ln;
   }
   return undefined;
+}
+
+const FOLD_DIRECTIVE_NAMES = new Set(["hint", "solution", "fold"]);
+
+/** 解析讲义块级指令序号结构（供前端 remarkDirectiveHost 的 dindex 对账测试使用） */
+export function analyzeLectureStructure(markdown: string): {
+  readonly sections: ReadonlyArray<{ readonly headingIndex: number; readonly level: 2 | 3; readonly text: string }>;
+  readonly folds: ReadonlyArray<{ readonly docIndex: number; readonly name: string; readonly hostHeadingIndex: number }>;
+  readonly steps: ReadonlyArray<{ readonly docIndex: number; readonly hostHeadingIndex: number; readonly totalSteps: number }>;
+} {
+  const tree = processor.parse(markdown) as Root;
+  const sections: Array<{ headingIndex: number; level: 2 | 3; text: string }> = [];
+  const folds: Array<{ docIndex: number; name: string; hostHeadingIndex: number }> = [];
+  const steps: Array<{ docIndex: number; hostHeadingIndex: number; totalSteps: number }> = [];
+  let docIndex = 0;
+  const walk = (node: Node): void => {
+    const children = (node as { readonly children?: readonly Node[] }).children ?? [];
+    for (const child of children) {
+      if (child.type === "heading") {
+        const h = child as Heading;
+        if (h.depth === 2 || h.depth === 3) {
+          const text = headingText(h).trim();
+          if (text.length > 0) sections.push({ headingIndex: sections.length, level: h.depth, text });
+        }
+        continue;
+      }
+      if (child.type === "containerDirective" || child.type === "leafDirective") {
+        docIndex += 1;
+        const dir = child as ContainerDirective | LeafDirective;
+        const name = dir.type === "containerDirective" ? canonicalName(dir) : (getDirective(dir.name)?.name ?? dir.name);
+        const hostHeadingIndex = Math.max(0, sections.length - 1);
+        if (FOLD_DIRECTIVE_NAMES.has(name)) {
+          folds.push({ docIndex, name, hostHeadingIndex });
+        } else if (name === "steps") {
+          const inner = (dir as { readonly children?: readonly Node[] }).children ?? [];
+          const totalSteps = inner.filter(
+            (c) => c.type === "containerDirective" && canonicalName(c as ContainerDirective) === "step",
+          ).length;
+          steps.push({ docIndex, hostHeadingIndex, totalSteps });
+        }
+        walk(child);
+        continue;
+      }
+      walk(child);
+    }
+  };
+  walk(tree);
+  return { sections, folds, steps };
 }

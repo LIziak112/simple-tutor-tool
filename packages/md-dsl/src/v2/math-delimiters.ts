@@ -43,3 +43,8 @@ export function simplifySizedMathDelimiters(value: string): string | null {
   }
   return result;
 }
+
+/** 只用于确定为参考答案的短文本，沿用既有显示侧数学定界启发式。 */
+export function mathifyAiReferenceAnswer(text: string): string {
+  return /\\[a-zA-Z]+/.test(text) && !text.includes("$") ? `$${text}$` : text;
+}

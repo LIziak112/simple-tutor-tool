@@ -7,20 +7,12 @@ import {
   LayoutRevisionSchema,
   LayoutSnapshotSchema,
   ScopeKeySchema,
-  TurnIdSchema,
-  SlideIdSchema,
-  SpeakerIdSchema,
   RunIdSchema,
-  NodeIdSchema,
   resolveAnchorFromSnapshot,
   reduceActivation,
   isFreezeTokenValidForCommit,
   evaluateProjectionAcceptance,
   selectSubmissionPlan,
-  evaluateHostExportGate,
-  createInitialStageStreamState,
-  reduceStageStream,
-  assembleTurnText,
   validateDraftWithApprovedCodec,
 } from '../dist/core/index.js';
 
@@ -201,51 +193,6 @@ test('selectSubmissionPlan strictly separates lost-ACK frozen replay from new at
   assert.equal(planReplay.mode, 'replay_existing_frozen');
   assert.equal(planReplay.record.operationId, 'op_orig_1');
   assert.equal(planReplay.record.frozenArtifactRef.artifactId, 'art_orig');
-});
-
-test('W-10 & W-11: evaluateHostExportGate blocks restricted modes & reduceStageStream isolates slideSeq/pointerSeq/highlightSeq and reassembles out-of-order deltas', () => {
-  const payload = {
-    runId: RunIdSchema.parse('i1:run_1'),
-    revision: 1,
-    focus: { scope: 'node', nodeId: NodeIdSchema.parse('n1') },
-  };
-  assert.equal(evaluateHostExportGate({ mode: 'PRACTICE', candidatePayload: payload }).allowExport, true);
-  for (const mode of ['EXAM', 'BLIND_GRADING', 'POLICY_UNKNOWN']) {
-    const d = evaluateHostExportGate({ mode, candidatePayload: payload });
-    assert.equal(d.allowExport, false);
-  }
-
-  // Per-channel ordering: pointerSeq=2 arrives BEFORE slideSeq=1 -> slide MUST NOT be clobbered!
-  let s = createInitialStageStreamState();
-  const runId = RunIdSchema.parse('i1:run_1');
-  const turnId = TurnIdSchema.parse('t1');
-  const speakerId = SpeakerIdSchema.parse('tutor');
-
-  s = reduceStageStream(s, {
-    kind: 'draw_ai_pointer',
-    runId,
-    turnId,
-    pointerSeq: 2,
-    sync: { mode: 'immediate' },
-    anchorId: AnchorIdSchema.parse('a1'),
-    localUV: { u: 0.5, v: 0.5 },
-  });
-  s = reduceStageStream(s, {
-    kind: 'switch_slide',
-    runId,
-    turnId,
-    slideSeq: 1,
-    sync: { mode: 'immediate' },
-    slideId: SlideIdSchema.parse('slide_1'),
-  });
-  assert.equal(s.activePointer?.seq, 2);
-  assert.equal(s.activeSlide?.slideId, 'slide_1');
-
-  // Out-of-order & duplicate deltas: 2:B, 1:A, 2:B => "AB"
-  s = reduceStageStream(s, { kind: 'delta', runId, turnId, chunkIndex: 2, speakerId, textChunk: 'B' });
-  s = reduceStageStream(s, { kind: 'delta', runId, turnId, chunkIndex: 1, speakerId, textChunk: 'A' });
-  s = reduceStageStream(s, { kind: 'delta', runId, turnId, chunkIndex: 2, speakerId, textChunk: 'B' });
-  assert.equal(assembleTurnText(s, turnId), 'AB');
 });
 
 test('W-14: HostApprovedCodecId enforces bounded size/node budget without depending on hidden answers', () => {

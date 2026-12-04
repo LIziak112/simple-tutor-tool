@@ -27,7 +27,6 @@ export * from "./attempt.ts";
 export * from "./attempt-activity.ts";
 export * from "./attempt-batch-submission.ts";
 export * from "./attempt-session.ts";
-export * from "./attempt-state.ts";
 export {
   type FrozenQuestionRevisionId,
   frozenQuestionRevisionIdSchema,
@@ -74,7 +73,6 @@ export * from "./learning-pack.ts";
  *  grading）、角色投影与时间线形状、过程/AI 常量——渲染/导出/AI 上下文都是
  *  它的投影（P1：记录是事实源） */
 export * from "./learning-record.ts";
-export * from "./learning-record-ai.ts";
 /** 资源库 API 契约（T2A.2 起为权威定义）：资源库页面与单元管理的请求/响应、错误码 */
 export * from "./library-api.ts";
 /** 共享材料与题组契约（TT-05a 域①起为权威定义，决策记录 §5.2 定稿）：材料/题组
@@ -157,7 +155,6 @@ export * from "./student-ai-policy.ts";
 /** 学生端课程契约（T2A.5 起为权威定义）：我的课程、课程可见目录（D5）、D22 错误码 */
 export * from "./student-course-api.ts";
 export * from "./student-mcp-live-focus.ts";
-export * from "./student-mcp-practice.ts";
 /** 学生端题目笔记本契约（T6R.15 起为权威定义，方案 §5.2/D7）：跨 attempt 聚合的
  *  同题历次轮次（仅已交卷；零答案零解析零题干正文，题目侧只有版本号数字） */
 export * from "./student-notebook-api.ts";
@@ -209,18 +206,10 @@ export * from "./attempt-review-v2.ts";
 export * from "./attempt-settlement-progress.ts";
 export * from "./attempt-time-ledger.ts";
 export * from "./learning-context-api.ts";
-export * from "./lesson-question-order.ts";
 export * from "./memo-sharing.ts";
 export * from "./question-process.ts";
 export * from "./result-counts.ts";
-export * from "./review-adapters.ts";
 export * from "./review-facts.ts";
 export * from "./historical-learning-evidence.ts";
-export * from "./review-groups.ts";
 export * from "./review-template.ts";
-export * from "./review-verdict.ts";
 export * from "./rubric.ts";
-export * from "./student-ai-reply-check.ts";
-export * from "./student-mcp-current.ts";
-export * from "./student-mcp-settle.ts";
-export * from "./student-mcp-submit.ts";
