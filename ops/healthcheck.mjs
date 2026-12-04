@@ -103,6 +103,15 @@ export async function resolveBetterSqlite3(projectRoot) {
   }
 }
 
+async function resolveNodeSqliteDatabaseSync() {
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    return typeof DatabaseSync === 'function' ? DatabaseSync : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function readMigratedAdminIds(projectRoot, absDataDir) {
   const mainDbAbs = path.join(absDataDir, 'ownclass.db');
   if (!fs.existsSync(mainDbAbs)) return [];
@@ -126,12 +135,23 @@ export async function readMigratedAdminIds(projectRoot, absDataDir) {
       }
     }
   }
+  let db;
   try {
-    const py =
-      'import json, sqlite3, sys; c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro", uri=True); t={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type=\'table\'")}; print(json.dumps([r[0] for r in c.execute("SELECT account_id FROM host_admin_accounts")] if "host_admin_accounts" in t else []))';
-    return JSON.parse(execFileSync('python3', ['-c', py, mainDbAbs], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }));
+    const { DatabaseSync } = await import('node:sqlite');
+    db = new DatabaseSync(mainDbAbs, { open: true, readOnly: true });
+    const hasAdminTbl = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_admin_accounts'").get(),
+    );
+    if (!hasAdminTbl) return [];
+    return db.prepare('SELECT account_id FROM host_admin_accounts').all().map((r) => String(r.account_id));
   } catch {
     return [];
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
   }
 }
 
@@ -144,6 +164,7 @@ async function inspectDatabasesWithSqlite(projectRoot, dataDir) {
   ];
 
   const BetterSqlite3 = await resolveBetterSqlite3(projectRoot);
+  const NodeDatabaseSync = BetterSqlite3 ? null : await resolveNodeSqliteDatabaseSync();
   const results = [];
   let entityCounts = null;
   let teachers = [];
@@ -157,12 +178,14 @@ async function inspectDatabasesWithSqlite(projectRoot, dataDir) {
     }
     const sizeBytes = fs.statSync(abs).size;
     const walBytes = fs.existsSync(walAbs) ? fs.statSync(walAbs).size : 0;
-    let quickCheck = 'skipped (better-sqlite3 未加载)';
+    let quickCheck = 'skipped (SQLite 驱动未加载)';
 
-    if (BetterSqlite3) {
+    if (BetterSqlite3 || NodeDatabaseSync) {
       let db;
       try {
-        db = new BetterSqlite3(abs, { readonly: true });
+        db = BetterSqlite3
+          ? new BetterSqlite3(abs, { readonly: true })
+          : new NodeDatabaseSync(abs, { open: true, readOnly: true });
         const qc = db.prepare('PRAGMA quick_check').all();
         quickCheck = Array.isArray(qc) && qc[0] ? String(Object.values(qc[0])[0]) : 'ok';
         if (item.key === 'kernel') {
@@ -202,30 +225,6 @@ async function inspectDatabasesWithSqlite(projectRoot, dataDir) {
       }
     }
     results.push({ ...item, exists: true, sizeBytes, walBytes, quickCheck });
-  }
-
-  const mainDbAbs = path.join(dataDir, 'ownclass.db');
-  if (!BetterSqlite3 && fs.existsSync(mainDbAbs)) {
-    try {
-      const pyScript = [
-        'import json, sqlite3, sys',
-        'conn = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)',
-        'qc = conn.execute("PRAGMA quick_check").fetchone()[0]',
-        'tabs = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type=\'table\'")}',
-        'cnt = lambda t, w="": conn.execute(f"SELECT COUNT(*) FROM {t} {w}").fetchone()[0] if t in tabs else 0',
-        'adm = {r[0] for r in conn.execute("SELECT account_id FROM host_admin_accounts")} if "host_admin_accounts" in tabs else set()',
-        'teachers = [{"id": r[0], "loginName": r[1], "displayName": r[2], "isAdmin": r[0] in adm} for r in conn.execute("SELECT account_id, username, display_name FROM host_accounts WHERE role=\'teacher\'")] if "host_accounts" in tabs else []',
-        'print(json.dumps({"qc": qc, "counts": {"teachers": cnt("host_accounts", "WHERE role=\'teacher\'"), "students": cnt("host_students"), "courses": cnt("host_courses"), "lectures": cnt("host_library_lectures", "WHERE deleted_at IS NULL"), "units": cnt("host_library_units", "WHERE deleted_at IS NULL"), "assignments": cnt("host_assignments", "WHERE deleted_at IS NULL"), "runs": cnt("host_learning_attempts"), "memos": cnt("host_memos")}, "teachers": teachers}))',
-      ].join('; ');
-      const pyOut = JSON.parse(
-        execFileSync('python3', ['-c', pyScript, mainDbAbs], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }),
-      );
-      results[0].quickCheck = pyOut.qc;
-      entityCounts = pyOut.counts;
-      teachers = pyOut.teachers;
-    } catch {
-      // ignore if python3 absent
-    }
   }
 
   return { databases: results, entityCounts, teachers };
