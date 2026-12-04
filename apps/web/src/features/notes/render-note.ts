@@ -38,7 +38,7 @@ import {
 import {
   createProgrammaticAtrament,
   replayAtramentStroke,
-} from "@/features/ink/engine/atrament-adapter.ts";
+} from "@/features/ink/engine/atrament-stroke-renderer.ts";
 import {
   paddedStrokeBoxesOf,
   type StrokeBounds,

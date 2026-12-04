@@ -1,6 +1,13 @@
 import { ArrowDown, ArrowUp, ClipboardCheck, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { distributionText } from "@/features/assignments/assignment-compose-text";
+import type { QuestionType } from "@tutor/contract";
+import { QUESTION_TYPE_LABELS } from "@/features/content/question-meta";
+
+export function distributionText(distribution: Record<string, number>): string {
+  return Object.entries(distribution)
+    .map(([type, count]) => `${QUESTION_TYPE_LABELS[type as QuestionType] ?? type}×${count}`)
+    .join(" ");
+}
 import {
   DragHandle,
   SortableItem,
