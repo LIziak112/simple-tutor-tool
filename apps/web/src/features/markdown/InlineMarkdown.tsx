@@ -5,7 +5,7 @@ import { cn } from "cn";
 import { type ComponentProps, memo, type ReactNode } from "react";
 import type { Components } from "react-markdown";
 import ReactMarkdown from "react-markdown";
-import { DirectiveTextHost } from "./directives";
+import { DirectiveTextHost } from "./directives/directive-host";
 import { DirectiveSessionProvider } from "./directives/session-context";
 import {
   richMarkdownRehypePlugins,

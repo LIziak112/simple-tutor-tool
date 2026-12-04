@@ -6,7 +6,7 @@ import {
   toEnabledCapabilities,
 } from "@/features/capability/enabled-capabilities";
 import { useLearningContextPublisher } from "@/features/learning-context/use-learning-context-publisher";
-import type { DirectiveTelemetryInfo } from "@/features/markdown/directives/expand-context";
+import type { DirectiveTelemetryInfo } from "@/features/markdown/directives/session-context";
 import { extractOutline } from "@/features/markdown/outline";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 import {

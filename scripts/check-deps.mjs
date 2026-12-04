@@ -12,7 +12,7 @@
  * 8. `extensions/<ext>` -> ZERO horizontal cross-imports between sibling extension directories.
  * 9. `packages/cognitive-core/src` -> ZERO imports from `@learning-kernel/runtime` internals or `apps/<app>` (must traverse Guard via bridge).
  * 10. `apps/web/src/components/{ui,patterns}` -> L1/L2 UI purity; ZERO static/dynamic/re-export imports into `features`, `pages`, or `kernel`.
- * 11. `apps/web/src` -> barrel file ratchet; ONLY the 3 grandfathered `index.ts(x)` files are permitted.
+ * 11. `apps/web/src` -> barrel file ratchet; ZERO `index.ts(x)` barrel files are permitted.
  * 12. `apps/server/src`, `packages/<pkg>/src`, `packages/kits/<kit>/src` -> ZERO runtime value circular dependencies (Tarjan SCC).
  * 13. `AGENTS.md` -> zero stale repository path or npm script references (doc-drift guard).
  * 14. `apps/web/src` -> ZERO runtime value circular dependencies across `@/` alias & relative imports (Tarjan SCC).
@@ -48,11 +48,7 @@ const JS_SPEC_EXT_MAP = new Map([
 
 const RETIRED_WEB_GLUE_SEGMENTS = ['features/attempt', 'features/answering', 'features/teacher-attempts'];
 
-const ALLOWED_WEB_BARRELS = new Set([
-  'apps/web/src/kernel/index.ts',
-  'apps/web/src/features/ink/engine/index.ts',
-  'apps/web/src/features/markdown/directives/index.tsx',
-]);
+const ALLOWED_WEB_BARRELS = new Set();
 
 function stripComments(code) {
   return code.replace(COMMENT_OR_STR_RE, (_m, str) => (str !== undefined ? str : ' '));
@@ -241,7 +237,7 @@ for (const file of walkFiles(path.join(ROOT, 'apps/web/src'))) {
   const relFile = path.relative(ROOT, file).replace(/\\/g, '/');
   if ((base === 'index.ts' || base === 'index.tsx') && !ALLOWED_WEB_BARRELS.has(relFile)) {
     violations.push(
-      `${relFile}: unauthorized barrel file in apps/web/src (only the 3 grandfathered index.ts(x) files are allowed)`,
+      `${relFile}: unauthorized barrel file in apps/web/src (zero index.ts(x) barrel files are allowed in apps/web/src)`,
     );
   }
 }

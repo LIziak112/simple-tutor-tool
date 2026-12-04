@@ -207,4 +207,4 @@ export function makeResizeObserverStub(): ResizeObserverStub {
   };
 }
 
-export { emptyAtramentDoc } from "@/features/ink/engine/index.ts";
+export { emptyAtramentDoc } from "@/features/ink/engine/ink-engine.ts";

@@ -6,7 +6,7 @@ import {
   DirectiveContainerHost,
   DirectiveLeafHost,
   DirectiveTextHost,
-} from "./directives";
+} from "./directives/directive-host";
 import { RichMarkdown } from "./RichMarkdown";
 const renderMd = (source: string) => render(<RichMarkdown source={source} />);
 

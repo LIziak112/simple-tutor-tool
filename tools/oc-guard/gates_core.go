@@ -369,11 +369,7 @@ func runPurityGate(snap *RepoSnapshot) GateResult {
 
 var (
 	retiredWebGlueSegments = []string{"features/attempt", "features/answering", "features/teacher-attempts"}
-	allowedWebBarrels      = map[string]bool{
-		"apps/web/src/kernel/index.ts":                        true,
-		"apps/web/src/features/ink/engine/index.ts":           true,
-		"apps/web/src/features/markdown/directives/index.tsx": true,
-	}
+	allowedWebBarrels      = map[string]bool{}
 	codeExtensions = []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
 	jsSpecExtMap   = map[string][]string{
 		".js":  {".ts", ".tsx", ".mts", ".cts"},
@@ -926,7 +922,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		base := path.Base(rec.RelPath)
 		if (base == "index.ts" || base == "index.tsx") && !allowedWebBarrels[rec.RelPath] {
 			violations = append(violations, fmt.Sprintf(
-				"%s: unauthorized barrel file in apps/web/src (only the 3 grandfathered index.ts(x) files are allowed)",
+				"%s: unauthorized barrel file in apps/web/src (zero index.ts(x) barrel files are allowed in apps/web/src)",
 				rec.RelPath,
 			))
 		}

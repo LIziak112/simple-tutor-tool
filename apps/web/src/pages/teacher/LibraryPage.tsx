@@ -6,7 +6,7 @@ import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { FolderSidebar } from "@/features/library/FolderSidebar";
-import { LibraryRecycleView } from "@/features/library/LibraryBatchDialogs";
+import { LibraryRecycleView } from "@/features/library/LibraryRecycleView";
 import type { LibraryTab } from "@/features/library/library-view-memory";
 import { useLibraryViewState } from "@/features/library/use-library-view-state";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";

@@ -10,7 +10,7 @@ import {
   createProgrammaticAtrament,
   replayAtramentStroke,
 } from "../engine/atrament-stroke-renderer.ts";
-import type { InkStroke } from "../engine/index.ts";
+import type { InkStroke } from "../engine/ink-engine";
 
 /** devicePixelRatio 上限 2（与 atrament-adapter 同口径，控制内存） */
 const MAX_DPR = 2;

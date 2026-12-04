@@ -9,7 +9,7 @@ import {
   DirectiveLeafHost,
   DirectiveTextHost,
   directiveComponents,
-} from "./directives";
+} from "./directives/directive-host";
 import { RichMarkdown } from "./RichMarkdown";
 import {
   DIRECTIVE_HOST_ATTRS,

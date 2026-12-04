@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { fireEvent, render, screen } from "@/test/render-with-portal";
 import { RichMarkdown } from "../RichMarkdown";
-import type { DirectiveTelemetryInfo } from "./expand-context";
+import type { DirectiveTelemetryInfo } from "./session-context";
 
 /**
  * 指令遥测上下文测试（T4.0b，方案 §4.3.3 / §5.0-C11）：

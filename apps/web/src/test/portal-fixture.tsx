@@ -14,7 +14,6 @@ import * as memo from "@/lib/memo-api";
 import * as note from "@/lib/note-endpoints";
 import * as headBatch from "@/lib/note-head-batch";
 import * as reviewQueue from "@/lib/review-queue-legacy-api";
-import * as review from "@/lib/review-v2-legacy-api";
 import { defaultClientServices } from "@/portals/clients/default-services";
 import { portalCapabilitiesOf } from "@/portals/registry";
 import { createPortalRoutes } from "@/portals/routes";
@@ -28,7 +27,6 @@ export const testClientServices: ApiServices = {
   ...device,
   ...attachments,
   ...note,
-  ...review,
   ...reviewQueue,
   ...learning,
 };

@@ -19,7 +19,7 @@ import { createContext, type ReactNode, useContext } from "react";
  * fill/slots 任一显式传 null 时**同时遮蔽两者**的兼容读取（§8.2：显式
  * null = 本层明确不是作答层，blank 回落展示空框）。fill 与 slots
  * 同时提供属配置冲突：消费端（BlankDirective）按 §8.2 以 slots 为准并
- * 开发诊断。旧导入路径（BlankAnswersProvider、expand-context 的 hook 与
+ * 开发诊断。旧导入路径（BlankAnswersProvider、session-context 的 hook 与
  * 类型）经兼容适配继续可用。本任务不预造 reportEvidence、提示请求或
  * 手写上传接口——后续能力在同一 Context 的子命名空间内扩展。
  */

@@ -9,7 +9,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
-import type { InkEngine } from "@/features/ink/engine";
+import type { InkEngine } from "@/features/ink/engine/ink-engine";
 import { PaperEditor } from "@/features/ink/PaperEditor";
 import { renderInkSnapshot } from "@/features/ink/render-ink-snapshot";
 

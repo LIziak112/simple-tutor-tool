@@ -15,7 +15,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import type { InkPenColor, InkPenSize, InkToolType } from "./engine/index";
+import type { InkPenColor, InkPenSize, InkToolType } from "./engine/ink-engine";
 
 export const toolButtonClass =
   "h-11 min-w-11 px-2.5 gap-1.5 rounded-lg border border-border text-sm font-medium select-none transition-colors";

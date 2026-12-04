@@ -17,7 +17,7 @@ test('Frontend kernel imports shared ink primitives without importing legacy fea
     for (const { fileName } of ts.preProcessFile(content).importedFiles) {
       const sourcePath = fileName.startsWith('.') ? path.relative(path.resolve(kernelDir, '..'), path.resolve(kernelDir, path.dirname(file), fileName)).split(path.sep).join('/')
         : fileName.replace(/^@\//, '');
-      if (/^features\/ink\/(?:engine|replay)(?:\/|$)/.test(sourcePath)) continue;
+      if (/^features\/ink\/(?:engine|replay|components\/ink-evidence-canvas)(?:\/|$)/.test(sourcePath)) continue;
       assert.doesNotMatch(sourcePath, /^features\/(?:ink|annotation|student-ai)(?:\/|$)/, `${file} imports ${fileName}`);
     }
   }
@@ -64,25 +64,34 @@ test('KernelInkPad @ownclass/ink-kit output round-trips cleanly through real Ink
   }
 });
 
-test('App.tsx keeps execution/grading routes on KernelMigratedPages while restoring full non-execution pages (Wave 1)', () => {
-  const appSrc = fs.readFileSync(path.resolve('apps/web/src/App.tsx'), 'utf8');
-  const retiredExecutionImports = [
-    './pages/teacher/AttemptDetailPage',
-    './pages/student/StudentAssignmentAttemptPage',
-    './pages/student/StudentAttemptPage',
-    './pages/student/StudentLessonPage',
+test('App & modular portal routes keep execution/grading routes on Kernel workspaces while mounting full non-execution pages', () => {
+  const portalsDir = path.resolve('apps/web/src/portals');
+  const routeFiles = [
+    path.resolve('apps/web/src/App.tsx'),
+    ...fs.readdirSync(portalsDir, { recursive: true })
+      .filter((f) => /routes.*\.tsx?$/.test(String(f)))
+      .map((f) => path.join(portalsDir, String(f))),
   ];
-  for (const imp of retiredExecutionImports) {
-    assert.equal(appSrc.includes(imp), false, `App.tsx must keep execution/grading route decoupled from "${imp}"`);
-  }
-  const restoredNonExecutionImports = [
-    './pages/InkFeelPage',
-    './pages/student/StudentAiConnectionPage',
-    './pages/student/StudentWrongQuestionsPage',
-    './pages/student/StudentLessonLandingPage',
+  const combinedRoutesSrc = routeFiles.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+
+  const retiredExecutionModules = [
+    'pages/teacher/AttemptDetailPage',
+    'pages/student/StudentAssignmentAttemptPage',
+    'pages/student/StudentAttemptPage',
+    'pages/student/StudentLessonPage',
+    'pages/student/StudentCourseUnitPage',
   ];
-  for (const imp of restoredNonExecutionImports) {
-    assert.equal(appSrc.includes(imp), true, `App.tsx must mount full non-execution page "${imp}"`);
+  for (const mod of retiredExecutionModules) {
+    assert.equal(combinedRoutesSrc.includes(mod), false, `Portal routes must stay decoupled from retired "${mod}"`);
   }
-  assert.ok(appSrc.includes('./kernel/KernelMigratedPages'));
+  const restoredNonExecutionModules = [
+    'pages/InkFeelPage',
+    'pages/student/StudentAiConnectionPage',
+    'pages/student/StudentWrongQuestionsPage',
+    'pages/student/StudentLessonLandingPage',
+  ];
+  for (const mod of restoredNonExecutionModules) {
+    assert.equal(combinedRoutesSrc.includes(mod), true, `Portal routes must mount full non-execution page "${mod}"`);
+  }
+  assert.ok(combinedRoutesSrc.includes('KernelMigratedPages'));
 });

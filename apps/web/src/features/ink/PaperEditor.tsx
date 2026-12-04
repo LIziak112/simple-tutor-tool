@@ -7,7 +7,7 @@ import type {
   InkEngine,
   InkPenColor,
   InkPenSize,
-} from "./engine";
+} from "./engine/ink-engine";
 import { InkPad, SessionPrefToggleButton } from "./InkPad";
 import { useInkProfileSelection } from "./ink-profile-store";
 

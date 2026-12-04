@@ -22,7 +22,7 @@ import { inkRenderingSchema } from "@tutor/contract";
  *   时按比例拉伸各段时间戳（相对节奏与先后顺序不变）；0 时长（无笔画/空元素）
  *   不拉伸——保持「即时完整显示」的原语义。
  */
-import type { InkStroke, InkStrokePoint } from "../engine/index.ts";
+import type { InkStroke, InkStrokePoint } from "../engine/ink-engine";
 
 /** 相邻两笔之间的停顿时长近似（ms）。真实停顿未记录（t 相对本笔起点），取固定值 */
 export const REPLAY_INTER_STROKE_GAP_MS = 160;

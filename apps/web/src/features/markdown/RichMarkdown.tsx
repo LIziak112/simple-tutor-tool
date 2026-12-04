@@ -7,7 +7,7 @@ import {
   DirectiveContainerHost,
   DirectiveLeafHost,
   DirectiveTextHost,
-} from "./directives";
+} from "./directives/directive-host";
 import { QuestionViewProvider } from "./directives/question-view";
 import type { DirectiveTelemetryInfo } from "./directives/session-context";
 import { DirectiveSessionProvider } from "./directives/session-context";

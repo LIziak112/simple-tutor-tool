@@ -7,7 +7,7 @@ import type {
   InkEngine,
   InkInputMode,
   InkToolConfig,
-} from "./engine/index.ts";
+} from "./engine/ink-engine";
 import {
   getSessionInputPreference,
   resetSessionInputPreference,
@@ -34,7 +34,7 @@ let lastCreateOpts:
   | { background?: string; height?: number; inputMode?: string }
   | undefined;
 
-vi.mock("./engine/index.ts", () => ({
+vi.mock("./engine/ink-engine", () => ({
   create: (_container: HTMLElement, opts: unknown) => {
     lastCreateOpts = opts as typeof lastCreateOpts;
     const engine: InkEngine = {

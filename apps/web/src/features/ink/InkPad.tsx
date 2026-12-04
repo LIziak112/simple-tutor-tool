@@ -42,7 +42,7 @@ import {
   type InkPenColor,
   type InkPenSize,
   type InkToolType,
-} from "./engine/index.ts";
+} from "./engine/ink-engine";
 import { fromLogical } from "./engine/normalize.ts";
 import {
   PAPER_GROW_STEP_CSS_PX,

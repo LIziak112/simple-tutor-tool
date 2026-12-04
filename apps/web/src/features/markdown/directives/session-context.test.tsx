@@ -4,7 +4,7 @@ import { RichMarkdown } from "../RichMarkdown";
 const renderMd = (source: string) => render(<RichMarkdown source={source} />);
 // 旧导入路径（兼容层）：探针刻意经 shim 取 useDirectiveTelemetry，
 // 与 canonical 导入比对同一引用——锁定 re-export 不是平行副本
-import { useDirectiveTelemetry as useLegacyTelemetry } from "./expand-context";
+import { useDirectiveTelemetry as useLegacyTelemetry } from "./session-context";
 import {
   blankSlotIdOf,
   DirectiveSessionProvider,

@@ -307,7 +307,7 @@ const aiAttemptReviewStatusSchema = z.enum([
   "paused",
   "cancelled",
 ]);
-type AiAttemptReviewStatus = z.infer<typeof aiAttemptReviewStatusSchema>;
+export type AiAttemptReviewStatus = z.infer<typeof aiAttemptReviewStatusSchema>;
 
 const aiAttemptReviewActionSchema = z.enum([
   "retry",

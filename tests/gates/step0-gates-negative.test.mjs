@@ -149,29 +149,21 @@ test('Rule 10 negative proof: check-deps rejects components/ui and components/pa
   }
 });
 
-test('Rule 11 negative proof: check-deps rejects unauthorized index.ts/index.tsx barrel files (including retired answering/index.tsx) while allowing the 3 grandfathered barrels', () => {
-  const allowedTmp = makeTempRoot({
-    'apps/web/src/kernel/index.ts': `export const ok = 1;`,
-    'apps/web/src/features/ink/engine/index.ts': `export const ok = 2;`,
-    'apps/web/src/features/markdown/directives/index.tsx': `export const ok = 3;`,
-  });
-  try {
-    const okRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', allowedTmp], { encoding: 'utf8' });
-    assert.equal(okRes.status, 0, `grandfathered barrels should pass: ${okRes.stderr}`);
-  } finally {
-    fs.rmSync(allowedTmp, { recursive: true, force: true });
-  }
-
+test('Rule 11 negative proof: check-deps enforces zero index.ts/index.tsx barrel files across all of apps/web/src', () => {
   const blockedTmp = makeTempRoot({
+    'apps/web/src/kernel/index.ts': `export const legacyKernel = 1;`,
+    'apps/web/src/features/ink/engine/index.ts': `export const legacyInk = 2;`,
+    'apps/web/src/features/markdown/directives/index.tsx': `export const legacyDir = 3;`,
     'apps/web/src/features/answering/index.tsx': `export const legacy = 1;`,
-    'apps/web/src/features/ink/components/index.ts': `export * from './ink-evidence-canvas';`,
     'apps/web/src/components/ui/index.tsx': `export * from './button';`,
   });
   try {
     const badRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', blockedTmp], { encoding: 'utf8' });
-    assert.notEqual(badRes.status, 0, 'check-deps must reject retired or new barrel files in apps/web/src');
+    assert.notEqual(badRes.status, 0, 'check-deps must reject any index.ts(x) barrel file in apps/web/src');
+    assert.match(badRes.stderr, /apps\/web\/src\/kernel\/index\.ts: unauthorized barrel file/);
+    assert.match(badRes.stderr, /apps\/web\/src\/features\/ink\/engine\/index\.ts: unauthorized barrel file/);
+    assert.match(badRes.stderr, /apps\/web\/src\/features\/markdown\/directives\/index\.tsx: unauthorized barrel file/);
     assert.match(badRes.stderr, /apps\/web\/src\/features\/answering\/index\.tsx: unauthorized barrel file/);
-    assert.match(badRes.stderr, /apps\/web\/src\/features\/ink\/components\/index\.ts: unauthorized barrel file/);
     assert.match(badRes.stderr, /apps\/web\/src\/components\/ui\/index\.tsx: unauthorized barrel file/);
   } finally {
     fs.rmSync(blockedTmp, { recursive: true, force: true });

@@ -2,7 +2,7 @@ import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types";
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import type { ReactElement } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import { create } from "./index.ts";
+import { create } from "./ink-engine";
 
 const mocks = vi.hoisted(() => ({ render: vi.fn(), unmount: vi.fn() }));
 vi.mock("react-dom/client", () => ({ createRoot: () => mocks }));
