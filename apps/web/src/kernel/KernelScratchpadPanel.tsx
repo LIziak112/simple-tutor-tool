@@ -3,6 +3,7 @@ import { noteDocSchema, scratchEvidenceSchema, writeKernelScratchDraftSchema, ty
 import { useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import { KernelEvidenceCanvas, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
+import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
 
 const submittedQuestionEvidence = z.object({
   nodeId: z.string(),
@@ -255,6 +256,7 @@ export function KernelScratchpadPanel({
 
   async function flush(): Promise<boolean> {
     clearTimeout(timer.current);
+    timer.current = undefined;
     const ac = controller.current;
     if (!ac || ac.signal.aborted) return false;
     await draftRead.current;
@@ -301,6 +303,23 @@ export function KernelScratchpadPanel({
     onSettling?.(flush);
     return () => onSettling?.(undefined);
   }, [onSettling, url, key]);
+
+  usePwaUpdateGuard(
+    async () => {
+      if (!inputEnabled || !key) return;
+      await draftRead.current;
+      if (localReadError.current) throw new Error('演算纸本机草稿读取失败，请保持页面打开并重试');
+      if (conflict.current) throw new Error('演算纸存在云端版本冲突，请先选择保留版本再更新');
+      if (live.current && !persistLocal(live.current)) {
+        throw new Error('演算纸本机保存未完成，请保持页面打开并重试');
+      }
+      if (timer.current || inFlight.current || live.current?.mutationId) {
+        await flush();
+        if (conflict.current) throw new Error('演算纸存在云端版本冲突，请先选择保留版本再更新');
+      }
+    },
+    key ?? `${runId}:${nodeId}`,
+  );
 
   function resolve(useLocal: boolean) {
     const remote = conflict.current;

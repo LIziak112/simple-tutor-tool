@@ -3,8 +3,9 @@ import type { TeacherInfo } from "@tutor/contract";
 import { MemoryRouter, useLocation } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { teacherMeKey } from "@/features/auth/teacher-auth";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
 import { fetchTeacherMe, logoutTeacher } from "@/lib/api";
-import { logoutPersonalApi } from "@/lib/personal-session-legacy-api";
+import { testClientServices } from "@/test/portal-fixture";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import SettingsPage from "./SettingsPage";
 
@@ -26,9 +27,7 @@ vi.mock("@/lib/device-api", () => ({
   })),
 }));
 
-vi.mock("@/lib/personal-session-legacy-api", () => ({
-  logoutPersonalApi: vi.fn(),
-}));
+const logoutPersonalApi = vi.fn<ApiServices["logoutPersonalApi"]>();
 
 // 模拟有未保存本地状态的配置，验证分类切换不会卸载配置控制器。
 vi.mock("@/features/teacher-settings/CapabilityProfileSection", () => ({
@@ -82,6 +81,8 @@ const teacher = {
 } as const;
 
 beforeEach(() => {
+  logoutPersonalApi.mockReset();
+  testClientServices.logoutPersonalApi = logoutPersonalApi;
   vi.mocked(fetchTeacherMe).mockResolvedValue(teacher);
 });
 
@@ -152,7 +153,7 @@ describe("设置分类", () => {
       accountKind: "personal",
       createdAt: "2026-01-01T00:00:00.000Z",
     });
-    vi.mocked(logoutPersonalApi).mockResolvedValue({ paired: true });
+    logoutPersonalApi.mockResolvedValue({ paired: true });
     renderPage("/t/settings?section=account");
     expect(
       await screen.findByText(/退出会同时结束学习视角与管理视角的会话/),

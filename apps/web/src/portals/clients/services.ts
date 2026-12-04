@@ -19,6 +19,7 @@ import type { HttpRuntime } from "./http-runtime";
 import { createInkClient } from "./ink-client";
 import { createInkProfilesClient } from "./ink-profiles-client";
 import { createLearnerRecordsClient } from "./learner-records-client";
+import { createLearnerReportsClient } from "./learner-reports-client";
 import { createLearnerSessionClient } from "./learner-session-client";
 import { createLearningSourceClient } from "./learning-source-client";
 import { createLessonClient } from "./lesson-client";
@@ -35,18 +36,15 @@ import { createPlatformClient } from "./platform-client";
 import { createPracticeClient } from "./practice-client";
 import { createPracticeMaterialsClient } from "./practice-materials-client";
 import { createReportsClient } from "./reports-client";
-import { createLearnerReportsClient } from "./learner-reports-client";
 import { createReviewQueueClient } from "./review-queue-client";
 import { createReviewV2Client } from "./review-v2-client";
-import { createRubricClient } from "./rubric-client";
 import type { ClientServices } from "./service-types";
-import { createSettlementsClient } from "./settlements-client";
 import { createSharedClient } from "./shared-client";
 import { createStudentLinkClient } from "./student-link-client";
 import { createStudentsClient } from "./students-client";
-import { createSubmissionClient } from "./submission-client";
 import { createTeacherRecordsClient } from "./teacher-records-client";
 import { createTelemetryClient } from "./telemetry-client";
+
 export function createClientServices(http: HttpRuntime): ClientServices {
   const deps = (): ClientServices => services;
   const services: ClientServices = {
@@ -56,13 +54,11 @@ export function createClientServices(http: HttpRuntime): ClientServices {
       fetchStudentNoteHeadsApi: (attemptId, questionIds) =>
         deps().fetchStudentNoteHeadsApi(attemptId, questionIds),
     }).fetchStudentNoteHeadCoalesced,
-    ...createSubmissionClient(http),
     ...createEventsClient(http),
     ...createStudentLinkClient(http),
     ...createLessonRestartClient(http),
     ...createMemosClient(http),
     ...createMemoSharingClient(http),
-    ...createRubricClient(http),
     ...createAttachmentsClient(http),
     ...createDevicesClient(http),
     ...createReviewV2Client(http),
@@ -70,7 +66,6 @@ export function createClientServices(http: HttpRuntime): ClientServices {
     ...createLearningSourceClient(http),
     ...createPersonalSessionClient(http),
     ...createInkProfilesClient(http),
-    ...createSettlementsClient(http),
     ...createGeneralClient(http, deps),
     ...createContentClient(http, deps),
     ...createCoursesClient(http, deps),

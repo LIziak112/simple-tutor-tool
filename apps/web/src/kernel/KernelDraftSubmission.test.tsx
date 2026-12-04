@@ -6,7 +6,9 @@ import { OwnClassKernelClient, type PublicRunSpec, type RunBootstrapData } from 
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { preparePwaUpdate } from '@/lib/pwa-update-safety';
 import { KernelAttemptWorkspace } from './KernelAttemptWorkspace.js';
+import { draftStorageKey } from './kernel-draft-journal.js';
 
 const runId = 'restored_run' as RunId;
 const nodeId = 'written_question' as NodeId;
@@ -32,7 +34,11 @@ const delivery = (factId: DeliveryId, slotId: SlotId, runSeq: number): DeliveryF
   nodeId, attemptId, isPostReveal: false, entries: [{ slotId, payload: { kind: 'scalar', value: 'old' } }],
 });
 
-function workspace(node: ProjectedNodeView, send: (body: unknown) => Response) {
+function workspace(
+  node: ProjectedNodeView,
+  send: (body: unknown) => Response,
+  putDraft?: (url: URL, body: unknown) => Promise<Response>,
+) {
   const view: ProjectedView = {
     runId, runCompleted: false, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
     nodes: { [nodeId]: node },
@@ -46,6 +52,9 @@ function workspace(node: ProjectedNodeView, send: (body: unknown) => Response) {
     const url = new URL(String(input), 'http://kernel.test');
     if (url.pathname.endsWith('/commands')) return send(JSON.parse(String(init?.body)));
     if (url.pathname.includes('/answer-drafts/')) {
+      if (init?.method === 'PUT' && putDraft) {
+        return putDraft(url, JSON.parse(String(init.body)));
+      }
       expect(init?.method).toBe('GET');
       const data = url.pathname.endsWith('/response__ink')
         ? { revision: 3, value: JSON.stringify({ kind: 'frozen_ink_draft_v1', ref: frozen }) }
@@ -134,4 +143,43 @@ it('replays the exact projected amendment after losing the server acknowledgemen
   await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
   expect(send.mock.calls[1]).toEqual(send.mock.calls[0]);
   expect(requests.mock.calls.some(([url]) => String(url).endsWith('/artifacts/freeze'))).toBe(false);
+});
+
+it('flushes debounced scalar drafts to kernel-draft-journal local storage and awaits in-flight save during PWA update', async () => {
+  let resolvePut: ((res: Response) => void) | undefined;
+  const putStarted = vi.fn();
+  const send = vi.fn((): Response => Response.json({ ok: true, value: { fact: null, view } }));
+  const { mount, view } = workspace(openNode, send, (_url, body) => {
+    putStarted(body);
+    return new Promise<Response>((resolve) => {
+      resolvePut = resolve;
+    });
+  });
+
+  const viewHandle = mount();
+  await screen.findByText('手写演算原稿（1 笔）');
+
+  const input = screen.getByRole('textbox');
+  fireEvent.change(input, { target: { value: 'x = 12' } });
+  expect(putStarted).not.toHaveBeenCalled();
+
+  const localScope = JSON.stringify(['migration_namespace', 'migration_learner', 1, runId, 1]);
+  const scalarKey = draftStorageKey(localScope, 'scalar', `${nodeId}:${response}`);
+  expect(localStorage.getItem(scalarKey)).toBe(JSON.stringify('x = 12'));
+
+  let settled = false;
+  const preparing = preparePwaUpdate().then((prepared) => {
+    settled = true;
+    return prepared;
+  });
+
+  await waitFor(() => expect(putStarted).toHaveBeenCalledWith({ expectedRevision: 0, value: 'x = 12' }));
+  expect(settled).toBe(false);
+
+  resolvePut?.(Response.json({ ok: true, data: { revision: 1, value: 'x = 12', updatedAt: '2026-12-04T00:00:00.000Z' } }));
+  const prepared = await preparing;
+  expect(settled).toBe(true);
+  prepared.assertReady();
+  prepared.release();
+  viewHandle.unmount();
 });

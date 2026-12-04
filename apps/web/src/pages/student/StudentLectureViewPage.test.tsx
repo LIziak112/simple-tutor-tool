@@ -8,7 +8,7 @@ import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { ApiError, fetchStudentLectureApi } from "@/lib/api";
-import { installEventStore, memoryEventStore } from "@/lib/event-queue";
+import { installEventStore, memoryEventStore } from "@/lib/event-queue-core";
 import {
   act,
   fireEvent,

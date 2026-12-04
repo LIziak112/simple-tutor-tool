@@ -8,12 +8,10 @@ import {
   useLocation,
 } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
 import { useStudentWorkspace } from "@/features/student/student-workspace-layout";
 import { ApiError, fetchStudentMe, logoutStudentApi } from "@/lib/api";
-import {
-  checkPersonalSessionApi,
-  logoutPersonalApi,
-} from "@/lib/personal-session-legacy-api";
+import { testClientServices } from "@/test/portal-fixture";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import StudentLayout from "./StudentLayout";
 
@@ -33,13 +31,10 @@ vi.mock("@/lib/api", async (importOriginal) => {
   };
 });
 
-vi.mock("@/lib/personal-session-legacy-api", () => ({
-  checkPersonalSessionApi: vi.fn(),
-  logoutPersonalApi: vi.fn(),
-}));
-
 const mockedMe = vi.mocked(fetchStudentMe);
 const mockedLogout = vi.mocked(logoutStudentApi);
+const mockedCheckPersonal = vi.fn<ApiServices["checkPersonalSessionApi"]>();
+const mockedLogoutPersonal = vi.fn<ApiServices["logoutPersonalApi"]>();
 
 const STUDENT: StudentMeData = {
   id: "11111111-1111-4111-8111-111111111111",
@@ -95,8 +90,10 @@ function renderLayout(entry = "/s/home") {
 beforeEach(() => {
   mockedMe.mockReset();
   mockedLogout.mockReset();
-  vi.mocked(checkPersonalSessionApi).mockReset();
-  vi.mocked(logoutPersonalApi).mockReset();
+  mockedCheckPersonal.mockReset();
+  mockedLogoutPersonal.mockReset();
+  testClientServices.checkPersonalSessionApi = mockedCheckPersonal;
+  testClientServices.logoutPersonalApi = mockedLogoutPersonal;
 });
 
 describe("StudentLayout · 个人账号（模块 0）", () => {

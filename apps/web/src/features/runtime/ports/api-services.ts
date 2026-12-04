@@ -35,22 +35,18 @@ import type { PracticeMaterialsPorts } from "./practice-materials";
 import type { ReportsPorts } from "./reports";
 import type { ReviewQueuePorts } from "./review-queue";
 import type { ReviewV2Ports } from "./review-v2";
-import type { RubricPorts } from "./rubric";
-import type { SettlementsPorts } from "./settlements";
 import type { SharedPorts } from "./shared";
 import type { StudentLinkPorts } from "./student-link";
 import type { StudentsPorts } from "./students";
-import type { SubmissionPorts } from "./submission";
 import type { TeacherRecordsPorts } from "./teacher-records";
+
 export interface ApiServices
   extends PlatformPorts,
-    SubmissionPorts,
     EventsPorts,
     StudentLinkPorts,
     LessonRestartPorts,
     MemosPorts,
     MemoSharingPorts,
-    RubricPorts,
     AttachmentsPorts,
     DevicesPorts,
     ReviewV2Ports,
@@ -58,7 +54,6 @@ export interface ApiServices
     LearningSourcePorts,
     PersonalSessionPorts,
     InkProfilesPorts,
-    SettlementsPorts,
     GeneralPorts,
     ContentPorts,
     CoursesPorts,

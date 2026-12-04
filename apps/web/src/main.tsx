@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { publicConfigDataSchema } from "@tutor/contract";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router";
@@ -7,7 +8,7 @@ import { PwaDraftSafety } from "./components/PwaDraftSafety";
 import { PwaUpdateNotice } from "./components/PwaUpdateNotice";
 import { Toaster } from "./components/ui/sonner-toast";
 import { ThemeProvider } from "./features/theme/ThemeProvider";
-import { fetchPublicConfig } from "./lib/api";
+import { callApiData } from "./lib/api-response";
 import { setupEruda } from "./lib/debug";
 import { maybeRegisterServiceWorker, registerServiceWorker } from "./lib/pwa";
 import { PortalHost } from "./portals/PortalHost";
@@ -29,7 +30,10 @@ void setupEruda();
 // PWA（T2.12）：先问服务端 /api/public/config，PUBLIC_URL 为 https 才注册 SW；
 // 纯 HTTP（公网 IP 部署、备案前）不注册，一切功能照常。失败静默（SW 是增强能力）
 void maybeRegisterServiceWorker(
-  () => fetchPublicConfig().catch(() => null),
+  () =>
+    callApiData(publicConfigDataSchema, () => fetch("/api/public/config")).catch(
+      () => null,
+    ),
   registerServiceWorker,
 );
 

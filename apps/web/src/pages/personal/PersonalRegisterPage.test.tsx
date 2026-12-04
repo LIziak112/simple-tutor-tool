@@ -2,8 +2,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PersonalSessionData } from "@tutor/contract";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
 import { ApiError, fetchTeacherStatus } from "@/lib/api";
-import { registerPersonalApi } from "@/lib/personal-session-legacy-api";
+import { testClientServices } from "@/test/portal-fixture";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import PersonalRegisterPage from "./PersonalRegisterPage";
 
@@ -19,13 +20,9 @@ vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
   return { ...actual, fetchTeacherStatus: vi.fn() };
 });
-vi.mock("@/lib/personal-session-legacy-api", () => ({
-  registerPersonalApi: vi.fn(),
-  loginPersonalApi: vi.fn(),
-}));
 
 const mockedStatus = vi.mocked(fetchTeacherStatus);
-const mockedRegister = vi.mocked(registerPersonalApi);
+const mockedRegister = vi.fn<ApiServices["registerPersonalApi"]>();
 
 const SESSION: PersonalSessionData = {
   teacher: {
@@ -70,6 +67,7 @@ function renderPage() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  testClientServices.registerPersonalApi = mockedRegister;
   mockedStatus.mockResolvedValue({
     hasTeacher: true,
     registrationOpen: true,

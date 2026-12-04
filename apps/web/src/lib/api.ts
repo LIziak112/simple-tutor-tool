@@ -1,22 +1,14 @@
-/** 旧调用者兼容出口；领域引擎通过runtime接收不可重绑的主体客户端。 */
+/** 旧测试兼容出口；生产代码通过 PortalRuntime 接收不可重绑的主体客户端。 */
 import { defaultClientServices } from "@/portals/clients/default-services";
 
-export type {
-  ReviewPackRole,
-  SharedImportRequest,
-  UnitMetaUpdate,
-} from "@tutor/contract";
 export type * from "@/features/runtime/client-types";
-export { submitAttemptApi } from "./api-attempt-submit";
-export { api } from "./api-client";
 export { ApiError } from "./api-response";
 export { AttemptDetailReadTimeoutError } from "./attempt-detail-read";
-export { restartLessonAttemptApi } from "./lesson-restart-api";
-export {
-  postAttemptEventsApi,
-  postLectureEventsApi,
-} from "./student-events-api";
-export { loginStudentByLinkApi } from "./student-link-login-api";
+
+export const postAttemptEventsApi = defaultClientServices.postAttemptEventsApi;
+export const postLectureEventsApi = defaultClientServices.postLectureEventsApi;
+export const loginStudentByLinkApi =
+  defaultClientServices.loginStudentByLinkApi;
 export const fetchHealth = defaultClientServices.fetchHealth;
 export const saveBlobAs = defaultClientServices.saveBlobAs;
 export const fetchTeacherStatus = defaultClientServices.fetchTeacherStatus;
@@ -31,14 +23,11 @@ export const fetchContentTree = defaultClientServices.fetchContentTree;
 export const previewImport = defaultClientServices.previewImport;
 export const commitImport = defaultClientServices.commitImport;
 export const previewImportBatch = defaultClientServices.previewImportBatch;
-export const fetchImportBatch = defaultClientServices.fetchImportBatch;
 export const fetchQuestionDetail = defaultClientServices.fetchQuestionDetail;
 export const updateQuestion = defaultClientServices.updateQuestion;
-export const deleteQuestionApi = defaultClientServices.deleteQuestionApi;
 export const fetchLectureDetail = defaultClientServices.fetchLectureDetail;
 export const updateLecture = defaultClientServices.updateLecture;
 export const deleteLectureApi = defaultClientServices.deleteLectureApi;
-export const reorderContentApi = defaultClientServices.reorderContentApi;
 export const createCourseApi = defaultClientServices.createCourseApi;
 export const updateCourseApi = defaultClientServices.updateCourseApi;
 export const deleteCourseApi = defaultClientServices.deleteCourseApi;
@@ -46,12 +35,6 @@ export const fetchTeacherCourses = defaultClientServices.fetchTeacherCourses;
 export const fetchCourseDetail = defaultClientServices.fetchCourseDetail;
 export const fetchCourseStudentView =
   defaultClientServices.fetchCourseStudentView;
-export const addCourseItemsApi = defaultClientServices.addCourseItemsApi;
-export const reorderCourseItemsApi =
-  defaultClientServices.reorderCourseItemsApi;
-export const updateCourseItemApi = defaultClientServices.updateCourseItemApi;
-export const deleteCourseItemApi = defaultClientServices.deleteCourseItemApi;
-export const addCourseMembersApi = defaultClientServices.addCourseMembersApi;
 export const removeCourseMembersApi =
   defaultClientServices.removeCourseMembersApi;
 export const fetchStudentsApi = defaultClientServices.fetchStudentsApi;
@@ -81,39 +64,18 @@ export const createAssignmentApi = defaultClientServices.createAssignmentApi;
 export const updateAssignmentApi = defaultClientServices.updateAssignmentApi;
 export const deleteAssignmentApi = defaultClientServices.deleteAssignmentApi;
 export const startAttemptApi = defaultClientServices.startAttemptApi;
-export const fetchOpenedAttemptApi =
-  defaultClientServices.fetchOpenedAttemptApi;
-export const activateAttemptApi = defaultClientServices.activateAttemptApi;
-export const fetchStudentUnitLandingApi =
-  defaultClientServices.fetchStudentUnitLandingApi;
 export const startCourseAttemptApi =
   defaultClientServices.startCourseAttemptApi;
 export const startWrongPracticeApi =
   defaultClientServices.startWrongPracticeApi;
 export const saveAttemptAnswerApi = defaultClientServices.saveAttemptAnswerApi;
-export const setStudentFlagApi = defaultClientServices.setStudentFlagApi;
 export const fetchAttemptApi = defaultClientServices.fetchAttemptApi;
-export const updateAttemptWorkflowApi =
-  defaultClientServices.updateAttemptWorkflowApi;
 export const fetchAttemptMaterialRevisionsApi =
   defaultClientServices.fetchAttemptMaterialRevisionsApi;
-export const fetchAttemptContextApi =
-  defaultClientServices.fetchAttemptContextApi;
-export const openAttemptHintApi = defaultClientServices.openAttemptHintApi;
 export const fetchLessonLandingApi =
   defaultClientServices.fetchLessonLandingApi;
-export const startLessonAttemptApi =
-  defaultClientServices.startLessonAttemptApi;
-export const submitLessonQuestionApi =
-  defaultClientServices.submitLessonQuestionApi;
-export const submitPracticeQuestionApi =
-  defaultClientServices.submitPracticeQuestionApi;
-export const fetchPracticeQuestionFeedbackApi =
-  defaultClientServices.fetchPracticeQuestionFeedbackApi;
-export const saveSelfReviewApi = defaultClientServices.saveSelfReviewApi;
 export const fetchAttemptInkApi = defaultClientServices.fetchAttemptInkApi;
 export const putAttemptInkApi = defaultClientServices.putAttemptInkApi;
-export const studentInkPngUrl = defaultClientServices.studentInkPngUrl;
 export const fetchTeacherInkStrokesApi =
   defaultClientServices.fetchTeacherInkStrokesApi;
 export const fetchStudentNoteHeadsApi =
@@ -126,10 +88,6 @@ export const fetchStudentNoteDocumentApi =
   defaultClientServices.fetchStudentNoteDocumentApi;
 export const fetchTeacherNoteDocumentApi =
   defaultClientServices.fetchTeacherNoteDocumentApi;
-export const studentNoteImagePngUrl =
-  defaultClientServices.studentNoteImagePngUrl;
-export const teacherNoteImagePngUrl =
-  defaultClientServices.teacherNoteImagePngUrl;
 export const postNoteImageApi = defaultClientServices.postNoteImageApi;
 export const putNoteDocumentApi = defaultClientServices.putNoteDocumentApi;
 export const createCorrectionApi = defaultClientServices.createCorrectionApi;
@@ -149,11 +107,7 @@ export const fetchTeacherAnnotationViewApi =
   defaultClientServices.fetchTeacherAnnotationViewApi;
 export const studentAnnotationBasePngUrl =
   defaultClientServices.studentAnnotationBasePngUrl;
-export const teacherAnnotationBasePngUrl =
-  defaultClientServices.teacherAnnotationBasePngUrl;
 export const postTeacherMediaApi = defaultClientServices.postTeacherMediaApi;
-export const fetchCourseProgressApi =
-  defaultClientServices.fetchCourseProgressApi;
 export const fetchLibraryFolders = defaultClientServices.fetchLibraryFolders;
 export const createLibraryFolderApi =
   defaultClientServices.createLibraryFolderApi;
@@ -169,8 +123,6 @@ export const updateUnitMetaApi = defaultClientServices.updateUnitMetaApi;
 export const deleteUnitApi = defaultClientServices.deleteUnitApi;
 export const restoreUnitApi = defaultClientServices.restoreUnitApi;
 export const purgeUnitApi = defaultClientServices.purgeUnitApi;
-export const updateLectureFolderApi =
-  defaultClientServices.updateLectureFolderApi;
 export const restoreLectureApi = defaultClientServices.restoreLectureApi;
 export const purgeLectureApi = defaultClientServices.purgeLectureApi;
 export const fetchUnitUsageApi = defaultClientServices.fetchUnitUsageApi;
@@ -196,8 +148,6 @@ export const fetchAdminOverview = defaultClientServices.fetchAdminOverview;
 export const fetchSharedFiles = defaultClientServices.fetchSharedFiles;
 export const publishUnitToSharedApi =
   defaultClientServices.publishUnitToSharedApi;
-export const publishLectureToSharedApi =
-  defaultClientServices.publishLectureToSharedApi;
 export const previewSharedFile = defaultClientServices.previewSharedFile;
 export const importSharedFile = defaultClientServices.importSharedFile;
 export const deleteSharedFileApi = defaultClientServices.deleteSharedFileApi;
@@ -207,10 +157,6 @@ export const deleteAdminSharedFileApi =
   defaultClientServices.deleteAdminSharedFileApi;
 export const fetchTeacherAttemptsApi =
   defaultClientServices.fetchTeacherAttemptsApi;
-export const fetchTeacherAttemptDetailApi =
-  defaultClientServices.fetchTeacherAttemptDetailApi;
-export const fetchTeacherAttemptReplayApi =
-  defaultClientServices.fetchTeacherAttemptReplayApi;
 export const fetchPendingMarksApi = defaultClientServices.fetchPendingMarksApi;
 export const markResponseApi = defaultClientServices.markResponseApi;
 export const downloadTeacherExportCsv =
@@ -264,12 +210,6 @@ export const fetchAiPolicyOverrideApi =
   defaultClientServices.fetchAiPolicyOverrideApi;
 export const putAiPolicyOverrideApi =
   defaultClientServices.putAiPolicyOverrideApi;
-export const fetchTeacherAttemptAiRecordsApi =
-  defaultClientServices.fetchTeacherAttemptAiRecordsApi;
-export const fetchTeacherAiTaskDetailApi =
-  defaultClientServices.fetchTeacherAiTaskDetailApi;
-export const teacherAiTaskMaterialPngUrl =
-  defaultClientServices.teacherAiTaskMaterialPngUrl;
 export const fetchStudentQuickButtonsApi =
   defaultClientServices.fetchStudentQuickButtonsApi;
 export const saveStudentQuickButtonsApi =
@@ -280,8 +220,6 @@ export const createStudentAiConnectionApi =
   defaultClientServices.createStudentAiConnectionApi;
 export const patchStudentAiConnectionApi =
   defaultClientServices.patchStudentAiConnectionApi;
-export const deleteStudentAiConnectionApi =
-  defaultClientServices.deleteStudentAiConnectionApi;
 export const testStudentAiConnectionApi =
   defaultClientServices.testStudentAiConnectionApi;
 export const fetchStudentAiConnectionModelsApi =
@@ -329,11 +267,5 @@ export const fetchReportDetail = defaultClientServices.fetchReportDetail;
 export const deleteReportApi = defaultClientServices.deleteReportApi;
 export const downloadBackupApi = defaultClientServices.downloadBackupApi;
 export const restoreBackupApi = defaultClientServices.restoreBackupApi;
-export const manageCourseCatalogApi =
-  defaultClientServices.manageCourseCatalogApi;
 export const questionProcessStatusApi =
   defaultClientServices.questionProcessStatusApi;
-export const uploadQuestionProcessApi =
-  defaultClientServices.uploadQuestionProcessApi;
-export const fetchTeacherQuestionProcessApi =
-  defaultClientServices.fetchTeacherQuestionProcessApi;

@@ -10,6 +10,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { z } from 'zod';
 import { KernelEvidenceCanvas, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
+import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
 import { questionInkAnchor } from './question-ink-anchors.js';
 
 export { KernelEvidenceCanvas, type EvidencePoint, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
@@ -256,6 +257,7 @@ export function KernelAnnotationPanel({
   const [saving, setSaving] = useState(false);
   const request = useRef<AbortController | null>(null);
   const locked = useRef(false);
+  const inFlightRef = useRef<Promise<void> | null>(null);
   const pendingRef = useRef<AnnotationChange | null>(null);
   const localCopy = useRef<{ key: string; raw: string | null } | null>(null);
   const discardNext = useRef(false);
@@ -285,60 +287,82 @@ export function KernelAnnotationPanel({
     const ac = request.current;
     if (!ac || ac.signal.aborted) return;
     locked.current = true;
-    setPending(change);
-    const localInk = Boolean(localKey && confirmed && change.draft.kind === 'native' && !change.note);
-    if (localKey && confirmed && change.draft.kind === 'native' && !change.note) {
-      setLocalSaved(remember(confirmed, { draft: change.draft, mutationId: change.mutationId }));
-    }
-    setSaving(true);
-    setStatus('正在保存…');
-    const send = (next: AnnotationChange) => client.saveNodeAnnotation({
-      runId, nodeId, mutationId: next.mutationId,
-      expectedRevision: next.draft.revision, draft: next.payload,
-    }, AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]));
-    try {
-      let result = await send(change);
-      if (ac.signal.aborted) return;
-      if (result.ok && result.value.status === 'revision_conflict' && change.draft.kind === 'native' && !change.note) {
-        const latest = await client.getNodeAnnotation(runId, nodeId, AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]));
+    const work = (async () => {
+      setPending(change);
+      const localInk = Boolean(localKey && confirmed && change.draft.kind === 'native' && !change.note);
+      if (localKey && confirmed && change.draft.kind === 'native' && !change.note) {
+        setLocalSaved(remember(confirmed, { draft: change.draft, mutationId: change.mutationId }));
+      }
+      setSaving(true);
+      setStatus('正在保存…');
+      const send = (next: AnnotationChange) => client.saveNodeAnnotation({
+        runId, nodeId, mutationId: next.mutationId,
+        expectedRevision: next.draft.revision, draft: next.payload,
+      }, AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]));
+      try {
+        let result = await send(change);
         if (ac.signal.aborted) return;
-        const remote = latest.ok ? readDraft(latest.value, nodeId) : undefined;
-        if (remote?.kind === 'native') {
-          change = inkChange({
-            draft: { ...remote, strokes: mergeStrokes(confirmed, change.draft, remote) },
-            mutationId: crypto.randomUUID(),
-          });
-          setState(remote);
-          setPending(change);
-          if (change.draft.kind === 'native') setLocalSaved(remember(remote, { draft: change.draft, mutationId: change.mutationId }));
-          result = await send(change);
+        if (result.ok && result.value.status === 'revision_conflict' && change.draft.kind === 'native' && !change.note) {
+          const latest = await client.getNodeAnnotation(runId, nodeId, AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]));
+          if (ac.signal.aborted) return;
+          const remote = latest.ok ? readDraft(latest.value, nodeId) : undefined;
+          if (remote?.kind === 'native') {
+            change = inkChange({
+              draft: { ...remote, strokes: mergeStrokes(confirmed, change.draft, remote) },
+              mutationId: crypto.randomUUID(),
+            });
+            setState(remote);
+            setPending(change);
+            if (change.draft.kind === 'native') setLocalSaved(remember(remote, { draft: change.draft, mutationId: change.mutationId }));
+            result = await send(change);
+          }
+        }
+        if (ac.signal.aborted) return;
+        if (result.ok && result.value.status === 'saved') {
+          const saved = change.draft.kind === 'native' && confirmed && change.note
+            ? { ...change.draft, strokes: confirmed.strokes, revision: result.value.newRevision }
+            : { ...change.draft, revision: result.value.newRevision };
+          setState(saved);
+          if (saved.kind === 'native') remember(saved);
+          setPending(null);
+          setLocalSaved(undefined);
+          if (change.note) setNoteText('');
+          setStatus(change.note ? '题干批注已保存' : '题干圈画已保存');
+        } else if (result.ok && result.value.status === 'revision_conflict') {
+          setStatus(localInk ? '云端圈画已在其他窗口更新，本机待同步笔迹仍保留。' : '圈画已在其他窗口更新。重新读取后可继续。');
+        } else {
+          setStatus('题干圈画保存失败。');
+        }
+      } catch {
+        if (!ac.signal.aborted) setStatus('题干圈画保存失败。');
+      } finally {
+        if (!ac.signal.aborted) {
+          locked.current = false;
+          setSaving(false);
         }
       }
-      if (ac.signal.aborted) return;
-      if (result.ok && result.value.status === 'saved') {
-        const saved = change.draft.kind === 'native' && confirmed && change.note
-          ? { ...change.draft, strokes: confirmed.strokes, revision: result.value.newRevision }
-          : { ...change.draft, revision: result.value.newRevision };
-        setState(saved);
-        if (saved.kind === 'native') remember(saved);
-        setPending(null);
-        setLocalSaved(undefined);
-        if (change.note) setNoteText('');
-        setStatus(change.note ? '题干批注已保存' : '题干圈画已保存');
-      } else if (result.ok && result.value.status === 'revision_conflict') {
-        setStatus(localInk ? '云端圈画已在其他窗口更新，本机待同步笔迹仍保留。' : '圈画已在其他窗口更新。重新读取后可继续。');
-      } else {
-        setStatus('题干圈画保存失败。');
-      }
-    } catch {
-      if (!ac.signal.aborted) setStatus('题干圈画保存失败。');
-    } finally {
-      if (!ac.signal.aborted) {
-        locked.current = false;
-        setSaving(false);
-      }
-    }
+    })();
+    inFlightRef.current = work;
+    try { await work; } finally { if (inFlightRef.current === work) inFlightRef.current = null; }
   }, [client, localKey, nodeId, readOnly, remember, runId, setPending]);
+
+  usePwaUpdateGuard(
+    async () => {
+      if (readOnly) return;
+      if (inFlightRef.current) await inFlightRef.current;
+      if (noteText.trim()) throw new Error('题干批注尚未保存，请先保存或清空后再更新');
+      const unconfirmed = pendingRef.current;
+      if (!unconfirmed) return;
+      if (localKey && state.kind === 'native' && unconfirmed.draft.kind === 'native' && !unconfirmed.note) {
+        if (!remember(state, { draft: unconfirmed.draft, mutationId: unconfirmed.mutationId })) {
+          throw new Error('题干圈画本机保存未完成，请保持页面打开并重试');
+        }
+        return;
+      }
+      throw new Error('题干圈画尚未保存完成，请先重试保存后再更新');
+    },
+    localKey ?? `annotation:${runId}:${nodeId}`,
+  );
 
   useEffect(() => {
     const ac = new AbortController();

@@ -195,7 +195,7 @@ function registerNodeCloudSlots(activeNodeId: NodeId, nodes: PublicRunSpec['node
   for (const slot of node.slots) {
     for (const kind of slotCloudKinds(slot)) {
       const entry = resolveSlot(activeNodeId, slot, kind);
-      if (entry) void cloudDrafts.process(cloudDrafts.register(entry));
+      if (entry) void cloudDrafts.process(entry ? cloudDrafts.register(entry) : entry);
     }
   }
 }
@@ -211,6 +211,7 @@ export interface KernelDraftJournalController {
   readonly draftReceipt: DraftReceiptState; readonly retryDraftRead: () => void; readonly retryLocalDraftWrites: () => void;
   readonly failedDraftWrites: MutableRefObject<Map<string, string>>; readonly frozenInMemory: MutableRefObject<Map<NodeId, FrozenSubmissionJournal>>;
   readonly cloudDrafts: ReturnType<typeof useAnswerDrafts>;
+  readonly prepareForPwaUpdate: () => Promise<void>;
   readonly changeInkDraft: (key: string, doc: KernelInkDoc) => void; readonly changeScalarDraft: (nodeId: NodeId, slot: SpecNodeSlot, value: string) => void;
 }
 
@@ -233,6 +234,8 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
   const [draftReadAttempt, setDraftReadAttempt] = useState(0);
   const failedDraftWrites = useRef(new Map<string, string>());
   const frozenInMemory = useRef(new Map<NodeId, FrozenSubmissionJournal>());
+  const editedScalars = useRef(new Map<string, string>());
+  const editedInks = useRef(new Map<string, KernelInkDoc>());
   const cloudDrafts = useAnswerDrafts(p.client, p.runId);
   const previousCloudNode = useRef<NodeId>(undefined);
 
@@ -260,11 +263,38 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
     registerNodeCloudSlots(p.activeNodeId, p.spec.nodes, cloudDrafts, cloudSlot);
   }, [p.activeNodeId, p.client, draftReady, p.localScope, p.publicItems, p.readOnly, p.spec.nodes, p.view]);
 
+  const prepareForPwaUpdate = async () => {
+    if (p.readOnly) return;
+    if (!p.localScope || draftReceipt === 'loading' || draftReceipt === 'read_error') {
+      throw new Error('本机草稿尚未就绪，请保持页面打开并重试更新');
+    }
+    for (const [key, val] of editedScalars.current) {
+      const storageKey = draftStorageKey(p.localScope, 'scalar', key);
+      if (window.localStorage.getItem(storageKey) === null) failedDraftWrites.current.set(storageKey, JSON.stringify(val));
+    }
+    for (const [key, doc] of editedInks.current) {
+      const storageKey = draftStorageKey(p.localScope, 'ink', key);
+      if (window.localStorage.getItem(storageKey) === null) failedDraftWrites.current.set(storageKey, JSON.stringify(doc));
+    }
+    for (const [nodeId, journal] of frozenInMemory.current) {
+      persistSubmissionJournal(draftStorageKey(p.localScope, 'submission', nodeId), journal);
+      frozenInMemory.current.delete(nodeId);
+    }
+    if (failedDraftWrites.current.size > 0) retryLocalDraftWrites();
+    if (failedDraftWrites.current.size > 0 || frozenInMemory.current.size > 0) {
+      throw new Error('作答或手写草稿本机保存未完成，请保持页面打开并重试');
+    }
+    const sync = await cloudDrafts.flush();
+    if (sync.conflicted) throw new Error('作答草稿存在版本冲突，请先选择保留版本再更新');
+  };
+
   return {
     scalarDrafts, setScalarDrafts, inkDrafts, frozenInk, draftReceipt,
     retryDraftRead: () => setDraftReadAttempt((a) => a + 1), retryLocalDraftWrites, failedDraftWrites, frozenInMemory, cloudDrafts,
+    prepareForPwaUpdate,
     changeInkDraft: (key, doc) => {
       if (shouldSkipInkUpdate(inkDrafts[key], frozenInk[key], doc)) return;
+      editedInks.current.set(key, doc);
       setFrozenInk((cur) => (cur[key] ? { ...cur, [key]: undefined } : cur));
       setInkDrafts((prev) => ({ ...prev, [key]: doc })); storeDraft('ink', key, doc);
       const found = findSpecSlotByDraftKey(p.spec.nodes, key);
@@ -272,8 +302,10 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
       if (slotEntry) cloudDrafts.queue(slotEntry, encodeKernelInkDraftString(doc) || null);
     },
     changeScalarDraft: (nodeId, slot, val) => {
-      setScalarDrafts((prev) => ({ ...prev, [`${nodeId}:${slot.slotId}`]: val }));
-      storeDraft('scalar', `${nodeId}:${slot.slotId}`, val);
+      const key = `${nodeId}:${slot.slotId}`;
+      editedScalars.current.set(key, val);
+      setScalarDrafts((prev) => ({ ...prev, [key]: val }));
+      storeDraft('scalar', key, val);
       const slotEntry = cloudSlot(nodeId, slot, 'scalar');
       if (slotEntry) cloudDrafts.queue(slotEntry, val);
     },

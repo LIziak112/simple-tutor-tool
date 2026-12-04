@@ -19,6 +19,7 @@ import { z } from 'zod';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import { type QuestionPillItem, QuestionPillStrip } from '@/components/patterns/QuestionPillStrip';
 import { SelectionTutorPopover } from '@/components/patterns/SelectionTutorPopover';
+import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
 import type { KernelInkDoc } from './KernelInkPad.js';
 import { KernelMaterialSegmentSection, useMaterialInkControllers } from './KernelMaterialSplitSection.js';
 import { KernelQuestionNodeCard, type KernelWorkspaceSharedProps, SHARED_TOOL_REGISTRY } from './KernelQuestionNodeCard.js';
@@ -262,6 +263,15 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const projection = useKernelProjectionState({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, authContextEpoch: p.authContextEpoch, initialView: p.initialView });
   const drafts = useKernelDraftJournal({ runId: p.runId, localScope: p.localScope, readOnly, spec: p.spec, publicItems: p.publicItems, client: p.client, initialView: p.initialView, view: projection.view, activeNodeId });
   const submission = useKernelSubmissionActions({ runId: p.runId, localScope: p.localScope, readOnly, client: p.client, publicItems: p.publicItems, initialView: p.initialView, projection, drafts, onCommandComplete: p.onCommandComplete });
+
+  usePwaUpdateGuard(
+    async () => {
+      if (readOnly) return;
+      await submission.waitForInFlight();
+      await drafts.prepareForPwaUpdate();
+    },
+    p.localScope ?? p.runId,
+  );
 
   const reviewData = useMemo(() => releasedKernelReviewSchema.safeParse(submission.reviewUpdate ?? p.releasedReviews), [submission.reviewUpdate, p.releasedReviews]);
   const orderingReferences = useMemo(() => z.record(z.string(), orderingAnswersSchema).safeParse(p.releasedOrderingReferences), [p.releasedOrderingReferences]);

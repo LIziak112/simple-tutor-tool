@@ -1,10 +1,12 @@
 import type { AttemptEvent, LectureEvent } from "@tutor/contract";
 import { describe, expect, it } from "vitest";
 import {
-  createEventQueue,
   installEventStore,
   memoryEventStore,
-} from "@/lib/event-queue";
+} from "@/lib/event-queue-core";
+import { defaultClientServices } from "@/portals/clients/default-services";
+
+const createEventQueue = defaultClientServices.createEventQueue;
 
 /**
  * 事件量基准（T4.0b，方案 §5 验收「事件量基准报告」；确定性测试可回归）：

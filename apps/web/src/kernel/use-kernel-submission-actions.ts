@@ -292,12 +292,17 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const inFlightLocksRef = useRef<Set<string>>(new Set());
+  const inFlightWorkRef = useRef<Set<Promise<void>>>(new Set());
   const pendingOpIds = useRef<Map<string, OperationId>>(new Map());
   const scratchFlushers = useRef(new Map<string, () => Promise<boolean>>());
   const mounted = useRef(false);
   const activeRunIdRef = useRef<RunId>(p.runId);
   const addPending = (k: string) => setPendingKeys((prev) => new Set(prev).add(k));
   const removePending = (k: string) => setPendingKeys((prev) => new Set([...prev].filter((v) => v !== k)));
+  const trackWork = (work: Promise<void>) => {
+    inFlightWorkRef.current.add(work);
+    return work.finally(() => { inFlightWorkRef.current.delete(work); });
+  };
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
@@ -312,9 +317,11 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
     const key = `ordering-self:${nodeId}`;
     if (!canRecordNodeVerdict(p.projection.view, nodeId) || inFlightLocksRef.current.has(key)) return;
     inFlightLocksRef.current.add(key); addPending(key); setErrorMsg(null);
-    try { await executeOrderingReviewFlow(p.runId, target, revision, outcome, [key, target.deliveryId, revision, outcome].join(':'), pendingOpIds, p.client, mounted, p.projection, p.onCommandComplete, setReviewUpdate, setErrorMsg); }
-    catch { if (mounted.current) setErrorMsg('自评回执读取失败，请重试。'); }
-    finally { inFlightLocksRef.current.delete(key); if (mounted.current) removePending(key); }
+    await trackWork((async () => {
+      try { await executeOrderingReviewFlow(p.runId, target, revision, outcome, [key, target.deliveryId, revision, outcome].join(':'), pendingOpIds, p.client, mounted, p.projection, p.onCommandComplete, setReviewUpdate, setErrorMsg); }
+      catch { if (mounted.current) setErrorMsg('自评回执读取失败，请重试。'); }
+      finally { inFlightLocksRef.current.delete(key); if (mounted.current) removePending(key); }
+    })());
   };
 
   const handleSubmitOrAmendNode = async (nodeSpec: SpecNode) => {
@@ -323,12 +330,14 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
     const target = resolveSubmittableNode(p.readOnly, p.projection.view, nodeId, p.drafts.draftReceipt);
     if (!target || inFlightLocksRef.current.has(lockKey)) return;
     inFlightLocksRef.current.add(lockKey); addPending(lockKey); setErrorMsg(null);
-    try {
-      if (!p.localScope) throw new Error('无法确认本机草稿所属的账号。');
-      const ctx: SubmissionExecContext = { runId: p.runId, nodeId, localScope: p.localScope, journalKey: draftStorageKey(p.localScope, 'submission', nodeId), client: p.client, mounted, acceptServerProjection: p.projection.acceptServerProjection, onCommandComplete: p.onCommandComplete, setErrorMsg, drafts: p.drafts, scratchFlushers };
-      await runNodeSubmissionFlow(ctx, nodeSpec, target.nodeView, target.view.deadlinePassed, target.canAmend, p.publicItems);
-    } catch (err) { if (mounted.current) setErrorMsg(err instanceof Error ? err.message : '提交请求异常。'); }
-    finally { inFlightLocksRef.current.delete(lockKey); if (mounted.current) removePending(lockKey); }
+    await trackWork((async () => {
+      try {
+        if (!p.localScope) throw new Error('无法确认本机草稿所属的账号。');
+        const ctx: SubmissionExecContext = { runId: p.runId, nodeId, localScope: p.localScope, journalKey: draftStorageKey(p.localScope, 'submission', nodeId), client: p.client, mounted, acceptServerProjection: p.projection.acceptServerProjection, onCommandComplete: p.onCommandComplete, setErrorMsg, drafts: p.drafts, scratchFlushers };
+        await runNodeSubmissionFlow(ctx, nodeSpec, target.nodeView, target.view.deadlinePassed, target.canAmend, p.publicItems);
+      } catch (err) { if (mounted.current) setErrorMsg(err instanceof Error ? err.message : '提交请求异常。'); }
+      finally { inFlightLocksRef.current.delete(lockKey); if (mounted.current) removePending(lockKey); }
+    })());
   };
 
   const handleRequestHint = async (nodeId: NodeId) => {
@@ -336,10 +345,18 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
     if (p.readOnly || inFlightLocksRef.current.has(lockKey)) return;
     const capturedRunId = p.runId;
     inFlightLocksRef.current.add(lockKey); addPending(lockKey);
-    try { await executeHintRequestFlow(capturedRunId, nodeId, lockKey, pendingOpIds, activeRunIdRef, p.client, p.projection, p.onCommandComplete, setErrorMsg); }
-    catch (err) { if (activeRunIdRef.current === capturedRunId) setErrorMsg(err instanceof Error ? err.message : '获取提示异常。'); }
-    finally { inFlightLocksRef.current.delete(lockKey); if (activeRunIdRef.current === capturedRunId) removePending(lockKey); }
+    await trackWork((async () => {
+      try { await executeHintRequestFlow(capturedRunId, nodeId, lockKey, pendingOpIds, activeRunIdRef, p.client, p.projection, p.onCommandComplete, setErrorMsg); }
+      catch (err) { if (activeRunIdRef.current === capturedRunId) setErrorMsg(err instanceof Error ? err.message : '获取提示异常。'); }
+      finally { inFlightLocksRef.current.delete(lockKey); if (activeRunIdRef.current === capturedRunId) removePending(lockKey); }
+    })());
   };
 
-  return { reviewUpdate, errorMsg, pendingKeys, scratchFlushers, saveOrderingReview, handleSubmitOrAmendNode, handleRequestHint };
+  const waitForInFlight = async () => {
+    while (inFlightWorkRef.current.size > 0) {
+      await Promise.allSettled([...inFlightWorkRef.current]);
+    }
+  };
+
+  return { reviewUpdate, errorMsg, pendingKeys, scratchFlushers, waitForInFlight, saveOrderingReview, handleSubmitOrAmendNode, handleRequestHint };
 }

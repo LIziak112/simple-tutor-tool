@@ -33,19 +33,6 @@ import StudentMemosPage from "./StudentMemosPage";
  * 列表；锚自动带上且可去掉；离线时条目留在「待补传」区；删除；形态筛选改 URL。
  */
 
-vi.mock("@/lib/memo-enhancement-api", () => ({
-  memoSourceTargetApi: vi.fn(async (id: string) =>
-    id === "m-ink"
-      ? { kind: "lecture", lectureId: LECTURE, sectionId: null }
-      : {
-          kind: "attempt",
-          attemptId: ATTEMPT,
-          questionId: "q-7",
-          replaced: false,
-        },
-  ),
-  memoTagSuggestionsApi: vi.fn(async () => ({ tags: [] })),
-}));
 vi.mock("@/lib/memo-api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/memo-api")>();
   return {
@@ -150,6 +137,17 @@ function renderPage(path = "/s/memos") {
 }
 
 beforeEach(async () => {
+  testClientServices.memoSourceTargetApi = vi.fn(async (id: string) =>
+    id === "m-ink"
+      ? { kind: "lecture" as const, lectureId: LECTURE, sectionId: null }
+      : {
+          kind: "attempt" as const,
+          attemptId: ATTEMPT,
+          questionId: "q-7",
+          replaced: false,
+        },
+  );
+  testClientServices.memoTagSuggestionsApi = vi.fn(async () => ({ tags: [] }));
   mockedList.mockReset();
   mockedCreate.mockReset();
   mockedDelete.mockReset();

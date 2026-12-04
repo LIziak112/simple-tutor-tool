@@ -1,13 +1,26 @@
 import type { LearningEvent } from "@tutor/contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { postAttemptEventsApi } from "./api";
+import { defaultClientServices } from "@/portals/clients/default-services";
+import { createHttpRuntime } from "@/portals/clients/http-runtime";
+import { createTelemetryClient } from "@/portals/clients/telemetry-client";
+import { createSubjectScope } from "@/portals/subject-scope";
+import * as api from "./api";
 import {
-  createEventQueue,
   EVENT_BATCH_BYTES_MAX,
   type EventQueueApi,
   type EventStoreBackend,
   installEventStore,
-} from "./event-queue";
+} from "./event-queue-core";
+
+const { createEventQueue } = createTelemetryClient(
+  createHttpRuntime(
+    createSubjectScope({ type: "student", id: "legacy" }, (...args) =>
+      globalThis.fetch(...args),
+    ),
+  ),
+  () => ({ ...defaultClientServices, ...api }),
+);
 
 /**
  * 事件队列单测（T2.10 §5.5 全部机制 + T4.0a 增强）：

@@ -3,7 +3,6 @@ import {
   postAttemptEventsApi,
   putAttemptInkApi,
   saveAttemptAnswerApi,
-  submitAttemptApi,
 } from "./api";
 
 afterEach(() => {
@@ -18,7 +17,6 @@ it.each([
   ],
   ["手写", () => putAttemptInkApi("a", "q", new Blob(), new Blob())],
   ["学情", () => postAttemptEventsApi("a", [{ type: "submit", clientTs: 1 }])],
-  ["交卷", () => submitAttemptApi("a", { revisions: [] })],
 ] as const)("%s请求的响应体一直未完成时有界退出", async (_label, send) => {
   vi.useFakeTimers();
   let signal: AbortSignal | null | undefined;
