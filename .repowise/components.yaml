@@ -53,7 +53,7 @@ kind: Component
 metadata:
   name: host-apps-and-plugins
   annotations:
-    # Legacy feature directories belong to consolidation-candidates.
+    # Plane 3 isolation shells belong to consolidation-candidates.
     repowise.dev/paths: |
       apps/server/**
       apps/web/*.*
@@ -89,6 +89,8 @@ metadata:
       apps/web/src/features/memos/**
       apps/web/src/features/notes/**
       apps/web/src/features/persistence/**
+      apps/web/src/features/practice-prefs/**
+      apps/web/src/features/question-display/**
       apps/web/src/features/question-process/**
       apps/web/src/features/runtime/**
       apps/web/src/features/shared/**
@@ -96,6 +98,7 @@ metadata:
       apps/web/src/features/student/**
       apps/web/src/features/students/**
       apps/web/src/features/teacher-backup/**
+      apps/web/src/features/teacher-grading/**
       apps/web/src/features/teacher-settings/**
       apps/web/src/features/theme/**
       packages/ownclass-plugins/**
@@ -130,9 +133,9 @@ kind: Component
 metadata:
   name: consolidation-candidates
   annotations:
-    repowise.dev/paths: extensions/**, apps/authoring-studio/**, apps/web/src/features/attempt/**, apps/web/src/features/answering/**, apps/web/src/features/teacher-attempts/**
+    repowise.dev/paths: extensions/**, apps/authoring-studio/**
     repowise.dev/criticality: low
-    repowise.dev/tags: legacy-glue, prune-candidate
+    repowise.dev/tags: plane3-isolation, prune-candidate
 spec:
   owner: user:LIziak112
   type: library

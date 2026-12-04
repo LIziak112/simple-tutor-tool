@@ -6,13 +6,13 @@
  * 2. `packages/kernel-runtime/src` -> zero imports from plugins, web-sdk, @tutor/<pkg>, or apps/<app>.
  * 3. `packages/ownclass-web-sdk/src` -> zero imports from kernel-runtime, ownclass-plugins, or apps/<app>.
  * 4. `packages/ownclass-plugins/src/{drivers,evaluators,compilers,presets}` -> sibling isolation (except `registry.ts`).
- * 5. `apps/web/src/kernel` -> zero imports from retired legacy glue or `apps/server`.
+ * 5. `apps/web/src` -> zero imports from retired legacy glue (`features/{attempt,answering,teacher-attempts}`) or `apps/server`.
  * 6. `packages/kits/<kit>` -> pure UI primitives; ZERO imports from `@learning-kernel/<pkg>`, `cognitive-core`, `ownclass-plugins`, or `apps/<app>`.
  * 7. `packages/workspace-shell/src/core` -> Plane 3 Layer 0; ZERO imports from `react`, `react-dom`, `kernel-runtime`, `cognitive-core`, `ownclass-plugins`, or `apps/<app>`.
  * 8. `extensions/<ext>` -> ZERO horizontal cross-imports between sibling extension directories.
  * 9. `packages/cognitive-core/src` -> ZERO imports from `@learning-kernel/runtime` internals or `apps/<app>` (must traverse Guard via bridge).
  * 10. `apps/web/src/components/{ui,patterns}` -> L1/L2 UI purity; ZERO static/dynamic/re-export imports into `features`, `pages`, or `kernel`.
- * 11. `apps/web/src` -> barrel file ratchet; ONLY the 4 grandfathered `index.ts(x)` files are permitted.
+ * 11. `apps/web/src` -> barrel file ratchet; ONLY the 3 grandfathered `index.ts(x)` files are permitted.
  * 12. `apps/server/src`, `packages/<pkg>/src`, `packages/kits/<kit>/src` -> ZERO runtime value circular dependencies (Tarjan SCC).
  */
 import fs from 'node:fs';
@@ -42,10 +42,11 @@ const JS_SPEC_EXT_MAP = new Map([
   ['.jsx', ['.tsx', '.ts']],
 ]);
 
+const RETIRED_WEB_GLUE_SEGMENTS = ['features/attempt', 'features/answering', 'features/teacher-attempts'];
+
 const ALLOWED_WEB_BARRELS = new Set([
   'apps/web/src/kernel/index.ts',
   'apps/web/src/features/ink/engine/index.ts',
-  'apps/web/src/features/answering/index.tsx',
   'apps/web/src/features/markdown/directives/index.tsx',
 ]);
 
@@ -153,13 +154,22 @@ for (const bucket of ['drivers', 'evaluators', 'compilers', 'presets']) {
   checkDir(`packages/ownclass-plugins/src/${bucket}`, (relFile, spec) => checkPluginSibling(bucket, relFile, spec));
 }
 
-// Rule 5: v3 frontend kernel layer must not import retired legacy glue or server code
-checkDir('apps/web/src/kernel', (_file, spec) => {
-  if (['features/attempt', 'features/answering', 'features/teacher-attempts'].some((p) => spec.includes(p))) {
-    return 'apps/web/src/kernel must not depend on retired legacy attempt/answering/teacher-attempts glue';
+// Rule 5: entire frontend apps/web/src must not import retired legacy glue or server runtime code
+function isRetiredWebGlueImport(spec, absFile) {
+  if (RETIRED_WEB_GLUE_SEGMENTS.some((seg) => spec === `@/${seg}` || spec.startsWith(`@/${seg}/`) || spec.includes(`/${seg}/`) || spec.endsWith(`/${seg}`))) {
+    return true;
+  }
+  if (!spec.startsWith('.')) return false;
+  const resolved = path.relative(ROOT, path.resolve(path.dirname(absFile), spec)).replace(/\\/g, '/');
+  return /^apps\/web\/src\/features\/(attempt|answering|teacher-attempts)(\/|$)/.test(resolved);
+}
+
+checkDir('apps/web/src', (_file, spec, absFile) => {
+  if (isRetiredWebGlueImport(spec, absFile)) {
+    return 'apps/web/src must not depend on retired legacy attempt/answering/teacher-attempts glue';
   }
   if (spec.includes('apps/server') || spec.startsWith('@learning-kernel/runtime')) {
-    return 'frontend kernel layer must not import server runtime code';
+    return 'frontend apps/web/src must not import server runtime code';
   }
   return null;
 });
@@ -227,7 +237,7 @@ for (const file of walkFiles(path.join(ROOT, 'apps/web/src'))) {
   const relFile = path.relative(ROOT, file).replace(/\\/g, '/');
   if ((base === 'index.ts' || base === 'index.tsx') && !ALLOWED_WEB_BARRELS.has(relFile)) {
     violations.push(
-      `${relFile}: unauthorized barrel file in apps/web/src (only the 4 grandfathered index.ts(x) files are allowed)`,
+      `${relFile}: unauthorized barrel file in apps/web/src (only the 3 grandfathered index.ts(x) files are allowed)`,
     );
   }
 }
@@ -373,5 +383,5 @@ if (violations.length > 0) {
 }
 
 console.log(
-  'DEPS GATE PASSED (3-kernel unidirectional layering, L1/L2 UI purity, barrel ratchet, and zero runtime cycles verified).',
+  'DEPS GATE PASSED (3-kernel unidirectional layering, legacy glue seal, L1/L2 UI purity, barrel ratchet, and zero runtime cycles verified).',
 );

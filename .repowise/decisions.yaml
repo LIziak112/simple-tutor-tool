@@ -60,15 +60,14 @@ decisions:
   - LOCKED_MANIFEST.sha256
   - scripts/check-locked-manifest.mjs
 - id: e9f72d17ef8f9abfb44dbe7336a9a96d
-  title: 服务端投影唯一真相与旧胶水隔离
-  decision: apps/web/src/kernel 必须以服务端 ProjectedView 为唯一状态源，禁止引用 features/attempt、features/answering、features/teacher-attempts
-    退役胶水层。
-  reason: 统一命令权限、反馈与汇总的来源，防止旧工作区逻辑重新进入内核界面。
+  title: 服务端投影唯一真相与旧胶水永久封禁
+  decision: 前端工作区必须以服务端 ProjectedView 为唯一状态源；全 apps/web/src 范围永久禁止重新引入已退役清退的 features/{attempt,answering,teacher-attempts}
+    旧胶水层。
+  reason: 统一命令权限、反馈与汇总的来源，防止已下线的历史作答胶水回流前端。
   scope:
-  - apps/web/src/features/answering
-  - apps/web/src/features/attempt
-  - apps/web/src/features/teacher-attempts
+  - apps/web/src/features
   - apps/web/src/kernel
+  - scripts/check-deps.mjs
   currency: active
   source: agent
   accepted_at: '2026-12-03T16:17:11.704136'
@@ -116,15 +115,11 @@ decisions:
   - AGENTS.md
   - docs/OwnClass-v9-Merge-Architecture-Plan.md
 - id: c94b8f120d654e3981a274f65b908d33
-  title: 退役归并目录冻结（禁止刷分式翻修）
-  decision: extensions、apps/authoring-studio 及 apps/web/src/features/{attempt,answering,teacher-attempts}
-    属于待归并退役目录，未经明确指令禁止对其做机械重构或新增业务依赖。
-  reason: 避免将研发与重构预算浪费在零入度或即将淘汰的历史遗留模块上。
+  title: Plane 3 隔离扩展工作区冻结（禁止刷分式翻修）
+  decision: extensions 与 apps/authoring-studio 属于 Plane 3 横向隔离验证与待归并工作区，未经明确指令禁止对其做机械重构或新增业务依赖。
+  reason: 避免将研发与重构预算浪费在零入度的隔离验证壳层模块上。
   scope:
   - apps/authoring-studio
-  - apps/web/src/features/answering
-  - apps/web/src/features/attempt
-  - apps/web/src/features/teacher-attempts
   - extensions
   currency: active
   source: human

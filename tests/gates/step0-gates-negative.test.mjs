@@ -86,6 +86,31 @@ test('VG-8 negative proof: check-deps rejects packages/cognitive-core importing 
   }
 });
 
+test('Rule 5 negative proof: check-deps rejects retired attempt/answering/teacher-attempts glue across all of apps/web/src', () => {
+  const badTmp = makeTempRoot({
+    'apps/web/src/pages/student/bad-page.tsx': `
+      import { x } from '@/features/attempt/legacy-session';
+      export const page = x;
+    `,
+    'apps/web/src/features/notes/bad-note.tsx': `
+      import { y } from '../answering/QuestionSurface';
+      export const note = y;
+    `,
+    'apps/web/src/portals/personal/bad-route.tsx': `
+      export const loadOld = () => import('@/features/teacher-attempts/AttemptReplay');
+    `,
+  });
+  try {
+    const res = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', badTmp], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0, 'check-deps must reject retired legacy glue anywhere in apps/web/src');
+    assert.match(res.stderr, /apps\/web\/src\/pages\/student\/bad-page\.tsx -> "@\/features\/attempt\/legacy-session"/);
+    assert.match(res.stderr, /apps\/web\/src\/features\/notes\/bad-note\.tsx -> "\.\.\/answering\/QuestionSurface"/);
+    assert.match(res.stderr, /apps\/web\/src\/portals\/personal\/bad-route\.tsx -> "@\/features\/teacher-attempts\/AttemptReplay"/);
+  } finally {
+    fs.rmSync(badTmp, { recursive: true, force: true });
+  }
+});
+
 test('Rule 10 negative proof: check-deps rejects components/ui and components/patterns importing @/features, @/pages, or @/kernel', () => {
   const cleanTmp = makeTempRoot({
     'apps/web/src/components/ui/button.tsx': `export const Button = () => null;`,
@@ -123,12 +148,11 @@ test('Rule 10 negative proof: check-deps rejects components/ui and components/pa
   }
 });
 
-test('Rule 11 negative proof: check-deps rejects unauthorized index.ts/index.tsx barrel files in apps/web/src while allowing grandfathered barrels', () => {
+test('Rule 11 negative proof: check-deps rejects unauthorized index.ts/index.tsx barrel files (including retired answering/index.tsx) while allowing the 3 grandfathered barrels', () => {
   const allowedTmp = makeTempRoot({
     'apps/web/src/kernel/index.ts': `export const ok = 1;`,
     'apps/web/src/features/ink/engine/index.ts': `export const ok = 2;`,
-    'apps/web/src/features/answering/index.tsx': `export const ok = 3;`,
-    'apps/web/src/features/markdown/directives/index.tsx': `export const ok = 4;`,
+    'apps/web/src/features/markdown/directives/index.tsx': `export const ok = 3;`,
   });
   try {
     const okRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', allowedTmp], { encoding: 'utf8' });
@@ -138,12 +162,14 @@ test('Rule 11 negative proof: check-deps rejects unauthorized index.ts/index.tsx
   }
 
   const blockedTmp = makeTempRoot({
+    'apps/web/src/features/answering/index.tsx': `export const legacy = 1;`,
     'apps/web/src/features/ink/components/index.ts': `export * from './ink-evidence-canvas';`,
     'apps/web/src/components/ui/index.tsx': `export * from './button';`,
   });
   try {
     const badRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', blockedTmp], { encoding: 'utf8' });
-    assert.notEqual(badRes.status, 0, 'check-deps must reject new unauthorized barrel files in apps/web/src');
+    assert.notEqual(badRes.status, 0, 'check-deps must reject retired or new barrel files in apps/web/src');
+    assert.match(badRes.stderr, /apps\/web\/src\/features\/answering\/index\.tsx: unauthorized barrel file/);
     assert.match(badRes.stderr, /apps\/web\/src\/features\/ink\/components\/index\.ts: unauthorized barrel file/);
     assert.match(badRes.stderr, /apps\/web\/src\/components\/ui\/index\.tsx: unauthorized barrel file/);
   } finally {

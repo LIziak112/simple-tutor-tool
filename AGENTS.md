@@ -21,7 +21,7 @@ Plane 2 存储 → packages/authority-store / packages/annotation-store / packag
 - **单向依赖与同级隔离（`npm run gate:deps`）**：依赖严禁逆向回流；`packages/cognitive-core` 严禁绕过守卫直连 `packages/kernel-runtime` 内部实现；同级插件（`drivers`、`evaluators`、`compilers`、`presets`）严禁横向互引，跨插件仅经 Kernel SPI 或 SDK 注册表通信。
 - **纯净度底线（`npm run gate:purity`）**：`packages/kernel-core/src` 与 `packages/workspace-shell/src/core` 保持零 I/O、零 DOM/React 与零业务角色耦合；`packages/kernel-core` 与 `packages/kernel-runtime` 严禁裸调 `Date.now()`、`new Date()` 或 `Math.random()`。
 - **锁定清单保护（`npm run gate:lock`）**：未经人工明确批准 CCR，严禁修改 `LOCKED_MANIFEST.sha256` 中的 32 个受控文件。
-- **退役归并目录冻结（禁刷分式翻修）**：`extensions`、`apps/authoring-studio` 以及旧胶水 `apps/web/src/features/attempt`、`apps/web/src/features/answering`、`apps/web/src/features/teacher-attempts` 均为待归并退役区；`apps/web/src/kernel` 严禁引用它们，未经明确指令不得对其做刷分式重构。
+- **隔离壳层冻结与旧胶水永久封禁**：`extensions` 与 `apps/authoring-studio` 为 Plane 3 横向隔离验证区，未经明确指令不得对其做刷分式翻修；已清退下线的三大历史胶水层（原 `attempt`、`answering`、`teacher-attempts`）由 `npm run gate:deps` 在全 `apps/web/src` 范围永久拦截回流。
 
 ## 三、产品、前端 v11 与手写引擎硬性红线
 
