@@ -37,6 +37,6 @@ Plane 2 存储 → packages/authority-store / packages/annotation-store / packag
 npm run build && npm run gate:all
 ```
 
-- **静态与体量门禁**：`gate:all` 依次校验 `gate:lock`、`gate:purity`、`gate:deps`、`lint:file-size` 与全仓 `typecheck`（内存受限时为 `apps/web` 类型检查加 `NODE_OPTIONS="--max-old-space-size=4096"`）。新增源码单文件超过 400 行应按职责拆分，硬上限 1000 行；`scripts/file-size-baseline.json` 存量上限只降不升。
+- **静态与体量门禁**：`gate:all` 依次校验 `gate:lock`、`gate:purity`、`gate:deps`、`lint:file-size` 与全仓 `typecheck`（内存受限时为 `apps/web` 类型检查加 `NODE_OPTIONS="--max-old-space-size=4096"`）。单文件超过 500 行时，按 `lint:file-size` 输出的 `[Cohesion Self-Check]` 内聚判据自行评估保持单文件或按正交职责剥离（严禁为凑行数碎拆浅模块或透传层）；硬上限 1000 行；`scripts/file-size-baseline.json` 存量上限只降不升。
 - **必跑真实测试（拒绝零测试绿灯）**：修改业务逻辑、契约、判分、迁移或前端交互组件后，**必须实跑并通过受影响的单元测试、Vitest 组件测试或 E2E 用例**（如 `npm run test:unit:nobuild`、`npm test --workspace web` 或定向测试文件）；涉及状态机与跨平面不变量时加跑 `npm run gate:models`。
 - **Repowise 按需协作（禁覆写本文件）**：核心架构禁令同步沉淀于 `.repowise/decisions.yaml`。本地已配置 `repowise` 索引时，改动高风险模块前可用 `get_why` / `get_risk` 排查关联影响，提交后运行 `npm run gate:repowise -- v3 HEAD`（未安装 `repowise` 的云端或纯净环境说明原因后跳过）。本地请执行 `repowise config set editor_files.agents_md false`，禁止工具向本文件追加自动生成区块。

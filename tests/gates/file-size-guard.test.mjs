@@ -18,6 +18,8 @@ function fixture(t) {
   };
   const baseline = entries => write('scripts/file-size-baseline.json', JSON.stringify(entries));
   execFileSync('git', ['init', '--quiet'], { cwd: root });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: root });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: root });
   baseline({});
   return {
     root, write, baseline,
@@ -25,25 +27,57 @@ function fixture(t) {
   };
 }
 
-test('counts physical lines for tracked and new source with exact advisory and blocking thresholds', t => {
+test('counts physical lines for tracked and new source with exact 500 advisory and 1000 blocking thresholds', t => {
   const { root, write, run } = fixture(t);
-  write('src/模块.ts', 'x\r\n'.repeat(400));
+  write('src/模块.ts', 'x\r\n'.repeat(500));
   execFileSync('git', ['add', '--', 'src/模块.ts'], { cwd: root });
   const soft = run();
   assert.equal(soft.status, 0, soft.stderr);
-  assert.match(soft.stdout, /0 above 400/);
-  write('src/模块.ts', 'x\r\n'.repeat(400) + 'x');
+  assert.match(soft.stdout, /0 above 500/);
+  assert.doesNotMatch(soft.stdout, /\[Cohesion Self-Check\]/);
+
+  write('src/模块.ts', 'x\r\n'.repeat(500) + 'x');
   write('src/new.mjs', 'x\n'.repeat(1000));
   const allowed = run();
   assert.equal(allowed.status, 0, allowed.stderr);
-  assert.match(allowed.stdout, /2 above 400/);
+  assert.match(allowed.stdout, /2 above 500/);
+  assert.match(allowed.stdout, /\[Cohesion Self-Check\]/);
+  assert.match(allowed.stdout, /src\/模块\.ts \(501 lines\)/);
+  assert.match(allowed.stdout, /src\/new\.mjs \(1000 lines\)/);
+  assert.match(allowed.stdout, /保持单文件内聚/);
+
   write('src/new.mjs', 'x\n'.repeat(1000) + 'x');
   const blocked = run();
   assert.equal(blocked.status, 1);
   assert.match(blocked.stderr, /src\/new\.mjs has 1001 lines \(limit 1000\)/);
+  assert.match(blocked.stderr, /严禁按行数腰斩/);
+
   rmSync(join(root, 'src/new.mjs'));
   rmSync(join(root, 'src/模块.ts'));
   assert.equal(run().status, 0);
+});
+
+test('emits Cohesion Self-Check only for current-round touched 501-1000 line files and suppresses untouched historical files', t => {
+  const { root, write, run } = fixture(t);
+  write('src/historical-cohesive.ts', 'x\n'.repeat(620));
+  write('src/small.ts', 'export const a = 1;\n');
+  execFileSync('git', ['add', '-A'], { cwd: root });
+  execFileSync('git', ['commit', '-m', 'seed historical'], { cwd: root });
+
+  // Edit only a small file in the working tree -> historical 620-line file must NOT spam self-check
+  write('src/small.ts', 'export const a = 2;\n');
+  const quietRes = run();
+  assert.equal(quietRes.status, 0, quietRes.stderr);
+  assert.match(quietRes.stdout, /1 above 500/);
+  assert.doesNotMatch(quietRes.stdout, /\[Cohesion Self-Check\]/);
+
+  // Touch a new 540-line module -> self-check names only the newly touched file
+  write('src/wizard-step.tsx', 'x\n'.repeat(540));
+  const activeRes = run();
+  assert.equal(activeRes.status, 0, activeRes.stderr);
+  assert.match(activeRes.stdout, /2 above 500/);
+  assert.match(activeRes.stdout, /src\/wizard-step\.tsx \(540 lines\)/);
+  assert.doesNotMatch(activeRes.stdout, /historical-cohesive\.ts/);
 });
 
 test('legacy files can shrink and leave the baseline but cannot grow back', t => {
