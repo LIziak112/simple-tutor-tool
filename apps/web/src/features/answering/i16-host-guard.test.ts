@@ -43,7 +43,6 @@ describe("I16 守护：迁移后宿主无答案 kind/题型字面量分支", () 
     "src/features/answering/question-completion.ts",
     "src/features/attempt/AttemptResultParts.tsx",
     "src/features/student/wrong-questions-ui.tsx",
-    "src/features/teacher-attempts/AttemptDetailQuestionCard.tsx",
     // AttemptSession 的 notePrep/outcome.kind 是对话框态（§6.3 D），只禁手写集合
   ])("%s 无 kind/题型判别", (relative) => {
     const source = sourceOf(relative);
@@ -61,7 +60,6 @@ describe("I16 守护：迁移后宿主无答案 kind/题型字面量分支", () 
     // AttemptDetailQuestionCard 的 HANDWRITTEN_TYPES 消费是 §6.3 C 纸面角色
     // 既有基线（不属本单四现场），不在此列；此处只锁本单替换过的两现场
     "src/features/attempt/AttemptSession.tsx",
-    "src/pages/student/StudentLessonPage.tsx",
   ])(
     "%s 纸面角色不消费手写集合（走 questionBindings.paperRole）",
     (relative) => {

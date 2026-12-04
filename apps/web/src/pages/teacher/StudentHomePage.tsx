@@ -38,12 +38,12 @@ import { ReportsDisclosure } from "@/features/insights/ReportsDisclosure";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 import { SharedMemosSection } from "@/features/memos/SharedMemosSection";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
-import { formatActiveSec } from "@/features/teacher-attempts/AttemptDetailQuestionCard";
+import { formatActiveSec } from "@/features/teacher-grading/format-active-sec";
 import {
   AttemptStatusBadge,
   sourceContextOf,
-} from "@/features/teacher-attempts/attempt-views";
-import { useTeacherAttempts } from "@/features/teacher-attempts/teacher-attempt-queries";
+} from "@/features/teacher-grading/attempt-views";
+import { useTeacherAttempts } from "@/features/teacher-grading/teacher-attempt-queries";
 import { ApiError } from "@/lib/api-response";
 import { formatDueTime, formatRelativeTime } from "@/lib/time";
 

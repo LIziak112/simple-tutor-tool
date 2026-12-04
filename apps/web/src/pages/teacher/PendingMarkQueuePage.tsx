@@ -45,13 +45,13 @@ import { RichMarkdown } from "@/features/markdown/RichMarkdown";
 import { NoteOriginalView } from "@/features/notes/NoteOriginalView";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { useStudents } from "@/features/students/student-queries";
-import { sourceContextOf } from "@/features/teacher-attempts/attempt-views";
-import { InkLightbox } from "@/features/teacher-attempts/InkLightbox";
+import { sourceContextOf } from "@/features/teacher-grading/attempt-views";
+import { InkLightbox } from "@/features/teacher-grading/InkLightbox";
 import {
   type PendingMarkListParams,
   useMarkResponse,
   usePendingMarks,
-} from "@/features/teacher-attempts/mark-queries";
+} from "@/features/teacher-grading/mark-queries";
 import { formatCnTime } from "@/lib/time";
 
 interface UndoSnapshot {

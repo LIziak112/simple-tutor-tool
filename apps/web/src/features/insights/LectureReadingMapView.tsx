@@ -5,7 +5,7 @@ import type {
   AnalyticsLectureStepsRow,
 } from "@tutor/contract";
 import { ChevronDown, Info, TriangleAlert } from "lucide-react";
-import { formatActiveSec } from "@/features/teacher-attempts/AttemptDetailQuestionCard";
+import { formatActiveSec } from "@/features/teacher-grading/format-active-sec";
 import { formatCnTime } from "@/lib/time";
 import {
   FOLD_NAME_LABELS,

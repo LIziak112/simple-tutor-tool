@@ -20,16 +20,16 @@ import {
   hasActiveFilters,
   parseAttemptListUrl,
   VIEW_MODE_LABELS,
-} from "@/features/teacher-attempts/attempt-filters";
+} from "@/features/teacher-grading/attempt-filters";
 import {
   AttemptGroupedList,
   AttemptListPagination,
-} from "@/features/teacher-attempts/attempt-views";
-import { ExportCsvButton } from "@/features/teacher-attempts/ExportCsvButton";
+} from "@/features/teacher-grading/attempt-views";
+import { ExportCsvButton } from "@/features/teacher-grading/ExportCsvButton";
 import {
   ATTEMPT_PAGE_SIZE,
   useTeacherAttempts,
-} from "@/features/teacher-attempts/teacher-attempt-queries";
+} from "@/features/teacher-grading/teacher-attempt-queries";
 import { StatsViewSwitcher } from "./StatsViewSwitcher";
 
 function ViewSwitcher({
