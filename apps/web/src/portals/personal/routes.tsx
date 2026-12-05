@@ -28,6 +28,11 @@ const PersonalStudentLessonPage = lazy(() =>
     default: m.PersonalLessonRunPage,
   })),
 );
+const TeacherKernelRunPage = lazy(() =>
+  import("../../kernel/KernelRunPage").then((m) => ({
+    default: m.TeacherKernelRunPage,
+  })),
+);
 
 /** 个人门户（`/p/*`）路由：复用学习端与管理端共享子路由，仅覆写个人门户专属运行入口 */
 export const personalRoutes = (
@@ -88,6 +93,10 @@ export const personalRoutes = (
       <Route
         path="students/:id"
         element={withPageSuspense(<PersonalStudentPage />)}
+      />
+      <Route
+        path="runs/:runId"
+        element={withPageSuspense(<TeacherKernelRunPage />)}
       />
       <Route
         path="ink-feel"

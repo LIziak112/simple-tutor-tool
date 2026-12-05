@@ -174,3 +174,17 @@ it("个人学习报告入口已注册且旧 /s/reports 深链可安全转译", (
     ),
   ).not.toBeNull();
 });
+
+it("个人门户已注册 runs/:runId 与 memos/:memoId/source 子路由且支持 /s/runs 深链转译", () => {
+  expect(legacyPersonalLocation("/s/runs/run_123?tab=1#q2")).toBe(
+    "/p/learn/runs/run_123?tab=1#q2",
+  );
+  expect(safeReturnTo("/s/runs/run_123", "personal")).toBe(
+    "/p/learn/runs/run_123",
+  );
+  expect(safeReturnTo("/s/runs/run_123", "student")).toBe("/s/runs/run_123");
+  const routes = createRoutesFromChildren(personalRoutes);
+  expect(matchRoutes(routes, "/p/learn/runs/run_123")).not.toBeNull();
+  expect(matchRoutes(routes, "/p/learn/memos/m_1/source")).not.toBeNull();
+  expect(matchRoutes(routes, "/p/manage/runs/run_123")).not.toBeNull();
+});

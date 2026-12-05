@@ -304,6 +304,7 @@ export type WrongQuestionsData = z.infer<typeof wrongQuestionsDataSchema>;
 
 /** A single authorized learner record, including run-scoped question facts. */
 export const studentAttemptContextSchema = studentRecordRowSchema.extend({
+  lectureId: z.uuid().nullable().optional(),
   time: attemptTimeSchema.optional(),
   questionFacts: z.array(z.object({
     nodeId: z.string(),
@@ -317,3 +318,4 @@ export const studentAttemptContextSchema = studentRecordRowSchema.extend({
     scratchEvidence: scratchEvidenceSchema.optional(),
   })).optional(),
 });
+export type StudentAttemptContext = z.infer<typeof studentAttemptContextSchema>;

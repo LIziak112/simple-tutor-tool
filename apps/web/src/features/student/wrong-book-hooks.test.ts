@@ -7,26 +7,41 @@ describe("resolveWrongPracticeHref 双分支路由兼容", () => {
   const studentRoutes = { learning: (path: string) => `/s/${path}` };
   const personalRoutes = { learning: (path: string) => `/p/learn/${path}` };
 
-  it("携带 runId 时优先跳转到 /s/runs/:runId", () => {
+  it("同时携带 runId 与 attemptId/id 时优先跳转到带交卷栏的 attempts/:id（兼容班级与个人门户）", () => {
     expect(
       resolveWrongPracticeHref(studentRoutes, {
         runId: "run_wrong_01",
         attemptId: "11111111-1111-4111-8111-111111111111",
       }),
-    ).toBe("/s/runs/run_wrong_01");
+    ).toBe("/s/attempts/11111111-1111-4111-8111-111111111111");
+    expect(
+      resolveWrongPracticeHref(personalRoutes, {
+        runId: "run_wrong_02",
+        id: "33333333-3333-4333-8333-333333333333",
+      }),
+    ).toBe("/p/learn/attempts/33333333-3333-4333-8333-333333333333");
   });
 
-  it("仅携带 attemptId 或 id 时跳转到 attempts/:id（兼容班级与个人门户）", () => {
+  it("仅携带 runId（无 attemptId/id）时回退跳转到 runs/:runId", () => {
+    expect(
+      resolveWrongPracticeHref(studentRoutes, {
+        runId: "run_wrong_only",
+      }),
+    ).toBe("/s/runs/run_wrong_only");
+    expect(
+      resolveWrongPracticeHref(personalRoutes, {
+        runId: "run_wrong_personal_only",
+        attemptId: "   ",
+      }),
+    ).toBe("/p/learn/runs/run_wrong_personal_only");
+  });
+
+  it("仅携带 attemptId 或 id 时跳转到 attempts/:id", () => {
     expect(
       resolveWrongPracticeHref(studentRoutes, {
         attemptId: "22222222-2222-4222-8222-222222222222",
       }),
     ).toBe("/s/attempts/22222222-2222-4222-8222-222222222222");
-    expect(
-      resolveWrongPracticeHref(personalRoutes, {
-        id: "33333333-3333-4333-8333-333333333333",
-      }),
-    ).toBe("/p/learn/attempts/33333333-3333-4333-8333-333333333333");
   });
 });
 

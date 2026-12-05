@@ -21,11 +21,16 @@ export function resolveWrongPracticeHref(
   routes: Pick<PortalRoutes, "learning">,
   result: WrongPracticeLaunchResult,
 ): string {
+  const attemptTarget = [result.attemptId, result.id].find(
+    (value): value is string => typeof value === "string" && value.trim().length > 0,
+  );
+  if (attemptTarget) {
+    return routes.learning(`attempts/${encodeURIComponent(attemptTarget)}`);
+  }
   if (typeof result.runId === "string" && result.runId.trim().length > 0) {
     return routes.learning(`runs/${encodeURIComponent(result.runId)}`);
   }
-  const targetId = result.attemptId ?? result.id ?? "";
-  return routes.learning(`attempts/${encodeURIComponent(targetId)}`);
+  return routes.learning("attempts/");
 }
 
 type PracticeInput = {

@@ -18,7 +18,7 @@ function safePath(value: string) {
 function mapPath(path: string): string | null {
   if (path === "/s" || path === "/s/") return "/p/learn/home";
   if (
-    /^\/s\/(?:home|assignments|courses|lectures|attempts|wrong|records|settings|memos|notebook|reports)(?:\/|$)/.test(
+    /^\/s\/(?:home|assignments|courses|lectures|attempts|runs|wrong|records|settings|memos|notebook|reports)(?:\/|$)/.test(
       path,
     )
   )
