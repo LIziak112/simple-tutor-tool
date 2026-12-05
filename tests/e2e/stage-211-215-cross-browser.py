@@ -14,7 +14,9 @@ def login(browser, origin, role, case):
     credentials = {"loginToken": case["token"]} if role == "student" else {
         "loginName": "wave3_teacher", "password": case["password"]
     }
-    assert context.request.post(origin + endpoint, data=credentials).ok
+    if not context.request.post(origin + endpoint, data=credentials).ok:
+        context.close()
+        raise AssertionError(f"Synthetic {role} login failed")
     return context
 
 
@@ -67,115 +69,130 @@ def check_teacher_placement(q):
 
 def check_combined_run(browser, case):
     origin = case["origin"]
+    assert urlsplit(origin).hostname == "127.0.0.1"
     student = login(browser, origin, "student", case)
-    page = student.new_page()
-    writes = []
-    commands = []
+    teacher = None
+    try:
+        page = student.new_page()
+        writes = []
+        commands = []
 
-    def record_write(request):
-        if not request.url.startswith(origin + "/") or request.method in {"GET", "HEAD", "OPTIONS"}:
-            return
-        writes.append((request.method, urlsplit(request.url).path))
-        if writes[-1][1].endswith("/commands") and request.method == "POST":
-            commands.append(request.post_data_json)
+        def record_write(request):
+            if not request.url.startswith(origin + "/") or request.method in {"GET", "HEAD", "OPTIONS"}:
+                return
+            writes.append((request.method, urlsplit(request.url).path))
+            if writes[-1][1].endswith("/commands") and request.method == "POST":
+                commands.append(request.post_data_json)
 
-    page.on("request", record_write)
-    page.goto(origin + "/s/assignments/" + case["assignmentId"])
+        page.on("request", record_write)
+        page.goto(origin + "/s/assignments/" + case["assignmentId"])
 
-    material = page.locator("aside").filter(has=page.get_by_text("图书统计", exact=True)).first
-    expect(material.get_by_text("（1）", exact=True)).to_be_visible()
-    expect(material.get_by_text("{{slot-1}}", exact=False)).to_have_count(0)
-    material.get_by_role("button", name="圈画材料", exact=True).click()
-    material_canvas = material.locator("canvas[aria-label='阅读材料自由圈画层']")
-    trace_in(page, material.get_by_text("第二段原文。", exact=True))
-    expect(material_canvas).to_have_attribute("data-stroke-count", "1")
-    expect(material.get_by_text("仅保存在本机 · 已存", exact=True)).to_be_visible()
-    assert not writes, writes
-    material.get_by_role("button", name="完成圈画 (1)", exact=True).click()
+        material = page.locator("aside").filter(has=page.get_by_text("图书统计", exact=True)).first
+        expect(material.get_by_text("（1）", exact=True)).to_be_visible()
+        expect(material.get_by_text("{{slot-1}}", exact=False)).to_have_count(0)
+        material.get_by_role("button", name="圈画材料", exact=True).click()
+        material_canvas = material.locator("canvas[aria-label='阅读材料自由圈画层']")
+        trace_in(page, material.get_by_text("第二段原文。", exact=True))
+        expect(material_canvas).to_have_attribute("data-stroke-count", "1")
+        expect(material.get_by_text("仅保存在本机 · 已存", exact=True)).to_be_visible()
+        assert not writes, writes
+        material.get_by_role("button", name="完成圈画 (1)", exact=True).click()
 
-    q = page.locator("#node-" + case["nodes"][0])
-    a = q.locator("label").filter(has_text="第一个选项").first
-    radio = a.get_by_role("radio")
-    expect(radio).not_to_be_checked()
-    q.get_by_role("button", name="圈画题干", exact=True).click()
-    annotation = q.get_by_role("img", name="题干圈画画布", exact=True)
-    expect(annotation).to_have_css("pointer-events", "auto")
-    trace_in(page, q.get_by_text("作答第 1 题", exact=True).first)
-    expect(annotation).to_have_attribute("data-stroke-count", "1")
-    trace_in(page, a)
-    expect(annotation).to_have_attribute("data-stroke-count", "2")
-    expect(q.get_by_text("题干圈画已保存", exact=True)).to_be_visible()
-    q.get_by_role("button", name="完成圈画", exact=True).click()
-    expect(annotation).to_have_css("pointer-events", "none")
-    expect(radio).not_to_be_checked()
+        q = page.locator("#node-" + case["nodes"][0])
+        a = q.locator("label").filter(has_text="第一个选项").first
+        radio = a.get_by_role("radio")
+        expect(radio).not_to_be_checked()
+        q.get_by_role("button", name="圈画题干", exact=True).click()
+        annotation = q.get_by_role("img", name="题干圈画画布", exact=True)
+        expect(annotation).to_have_css("pointer-events", "auto")
+        trace_in(page, q.get_by_text("作答第 1 题", exact=True).first)
+        expect(annotation).to_have_attribute("data-stroke-count", "1")
+        trace_in(page, a)
+        expect(annotation).to_have_attribute("data-stroke-count", "2")
+        expect(q.get_by_text("题干圈画已保存", exact=True)).to_be_visible()
+        q.get_by_role("button", name="完成圈画", exact=True).click()
+        expect(annotation).to_have_css("pointer-events", "none")
+        expect(radio).not_to_be_checked()
 
-    q.get_by_role("button", name="演算纸", exact=True).click()
-    paper = q.get_by_role("img", name="独立演算纸画布", exact=True)
-    expect(paper).to_be_visible()
-    trace_in(page, paper)
-    expect(paper).to_have_attribute("data-stroke-count", "1")
-    expect(q.get_by_text("本机已存 · 云端已确认 v1", exact=True)).to_be_visible()
-    expect(radio).not_to_be_checked()
-    with page.expect_response(
-        lambda response: "/answer-drafts/" in response.url and response.request.method == "PUT"
-    ) as saved:
-        a.click()
-        radio.blur()
-    assert saved.value.ok, (saved.value.status, saved.value.text())
-    expect(radio).to_be_checked()
-    expect(page.get_by_text("草稿已存到本机", exact=True)).to_be_visible()
-    assert not commands, commands
+        q.get_by_role("button", name="演算纸", exact=True).click()
+        paper = q.get_by_role("img", name="独立演算纸画布", exact=True)
+        expect(paper).to_be_visible()
+        trace_in(page, paper)
+        expect(paper).to_have_attribute("data-stroke-count", "1")
+        expect(q.get_by_text("本机已存 · 云端已确认 v1", exact=True)).to_be_visible()
+        expect(radio).not_to_be_checked()
+        with page.expect_response(
+            lambda response: "/answer-drafts/" in response.url and response.request.method == "PUT"
+        ) as saved:
+            a.click()
+            radio.blur()
+        assert saved.value.ok, (saved.value.status, saved.value.text())
+        expect(radio).to_be_checked()
+        expect(page.get_by_text("草稿已存到本机", exact=True)).to_be_visible()
+        assert not commands, commands
 
-    page.reload()
-    expect(radio).to_be_checked()
-    expect(material_canvas).to_have_attribute("data-stroke-count", "1")
-    q.get_by_role("button", name="圈画题干", exact=True).click()
-    expect(annotation).to_have_attribute("data-stroke-count", "2")
-    q.get_by_role("button", name="演算纸", exact=True).click()
-    expect(annotation).to_have_css("pointer-events", "none")
-    expect(paper).to_have_attribute("data-stroke-count", "1")
-    assert not commands, commands
-    print("Chromium student: shared material （1） and 1 local stroke, 2 annotation strokes, 1 scratch stroke and selected answer survived reload; zero pre-submit commands")
+        page.reload()
+        expect(radio).to_be_checked()
+        expect(material_canvas).to_have_attribute("data-stroke-count", "1")
+        q.get_by_role("button", name="圈画题干", exact=True).click()
+        expect(annotation).to_have_attribute("data-stroke-count", "2")
+        q.get_by_role("button", name="演算纸", exact=True).click()
+        expect(annotation).to_have_css("pointer-events", "none")
+        expect(paper).to_have_attribute("data-stroke-count", "1")
+        assert not commands, commands
+        print("Chromium student: shared material （1） and 1 local stroke, 2 annotation strokes, 1 scratch stroke and selected answer survived reload; zero pre-submit commands")
 
-    for node in case["nodes"]:
-        question = page.locator("#node-" + node)
-        question.locator("label").filter(has_text="第一个选项").first.click()
-        question.get_by_role("button", name="提交本题", exact=True).click()
-        expect(question.get_by_text("回答正确", exact=True).first).to_be_visible()
+        for node in case["nodes"]:
+            question = page.locator("#node-" + node)
+            question.locator("label").filter(has_text="第一个选项").first.click()
+            question.get_by_role("button", name="提交本题", exact=True).click()
+            expect(question.get_by_text("回答正确", exact=True).first).to_be_visible()
 
-    deliveries = [command for command in commands if command["kind"] == "submit_delivery"]
-    assert len(deliveries) == len(case["nodes"]), deliveries
-    assert all(len(command["entries"]) == 1 and command["entries"][0]["payload"]["kind"] == "scalar"
-               for command in deliveries), deliveries
-    assert not any("/artifacts" in path for _, path in writes), writes
-    page.get_by_role("button", name="确认交卷", exact=True).click()
-    expect(page.get_by_text("已交卷 · 只读", exact=True)).to_be_visible()
-    records = student.request.get(origin + "/api/student/records", headers={"x-portal": "student"})
-    assert records.ok
-    attempt_id = next(row["attemptId"] for row in records.json()["data"]["records"] if row["runId"] == case["runId"])
-    print(f"Chromium student: {len(deliveries)} single-scalar deliveries, no artifact writes from any local material stroke")
+        deliveries = [command for command in commands if command["kind"] == "submit_delivery"]
+        assert len(deliveries) == len(case["nodes"]), deliveries
+        assert all(len(command["entries"]) == 1 and command["entries"][0]["payload"]["kind"] == "scalar"
+                   for command in deliveries), deliveries
+        assert not any("/artifacts" in path for _, path in writes), writes
+        page.get_by_role("button", name="确认交卷", exact=True).click()
+        expect(page.get_by_text("已交卷 · 只读", exact=True)).to_be_visible()
+        records = student.request.get(origin + "/api/student/records", headers={"x-portal": "student"})
+        assert records.ok
+        attempt_id = next(row["attemptId"] for row in records.json()["data"]["records"] if row["runId"] == case["runId"])
+        print(f"Chromium student: {len(deliveries)} single-scalar deliveries, no artifact writes from any local material stroke")
 
-    teacher = login(browser, origin, "teacher", case)
-    review = teacher.new_page()
-    review.goto(origin + "/t/data/attempts/" + attempt_id)
-    q = review.locator("#grade-" + case["nodes"][0])
-    q.get_by_role("button", name="查看题干圈画", exact=True).click()
-    check_teacher_placement(q)
-    q.get_by_text("随交演算纸 · 已封存 v1 · 只读回看", exact=True).click()
-    sealed = q.get_by_role("img", name="已封存演算纸原稿", exact=True)
-    expect(sealed).to_have_attribute("data-stroke-count", "1")
-    expect(sealed).to_have_css("pointer-events", "none")
-    assert count_ink(sealed, sealed) > 0
-    expect(review.locator("canvas[aria-label='阅读材料自由圈画层']")).to_have_count(0)
-    print("Chromium teacher: sealed one-stroke scratch remains visible and read-only; no local material ink")
-    teacher.close()
-    student.close()
+        teacher = login(browser, origin, "teacher", case)
+        review = teacher.new_page()
+        review.goto(origin + "/t/data/attempts/" + attempt_id)
+        q = review.locator("#grade-" + case["nodes"][0])
+        q.get_by_role("button", name="查看题干圈画", exact=True).click()
+        check_teacher_placement(q)
+        q.get_by_text("随交演算纸 · 已封存 v1 · 只读回看", exact=True).click()
+        sealed = q.get_by_role("img", name="已封存演算纸原稿", exact=True)
+        expect(sealed).to_have_attribute("data-stroke-count", "1")
+        expect(sealed).to_have_css("pointer-events", "none")
+        assert count_ink(sealed, sealed) > 0
+        expect(review.locator("canvas[aria-label='阅读材料自由圈画层']")).to_have_count(0)
+        print("Chromium teacher: sealed one-stroke scratch remains visible and read-only; no local material ink")
+        return {"ok": True, "attemptId": attempt_id}
+    finally:
+        if teacher is not None:
+            teacher.close()
+        student.close()
+
+
+def run_case(browser, payload):
+    return check_combined_run(browser, payload)
 
 
 if __name__ == "__main__":
     case = json.load(sys.stdin)
     assert urlsplit(case["origin"]).hostname == "127.0.0.1"
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, executable_path=case["chromium"])
-        check_combined_run(browser, case)
-        browser.close()
+        launch_opts = {"headless": True}
+        if case.get("chromium"):
+            launch_opts["executable_path"] = case["chromium"]
+        browser = playwright.chromium.launch(**launch_opts)
+        try:
+            run_case(browser, case)
+        finally:
+            browser.close()

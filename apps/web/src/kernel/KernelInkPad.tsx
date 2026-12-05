@@ -32,7 +32,13 @@ export const INK_COLORS = [
 ] as const;
 
 export function encodeKernelInkDraftString(doc: KernelInkDoc): string {
-  const visibleOrDeleted = doc.strokes.filter((s) => s.points.length > 0);
+  const visibleOrDeleted = doc.strokes
+    .filter((s) => s.points.length > 0)
+    .map(({ deleted, layoutRevision, ...stroke }) => ({
+      ...stroke,
+      ...(deleted === undefined ? {} : { deleted }),
+      ...(layoutRevision === undefined ? {} : { layoutRevision }),
+    }));
   if (visibleOrDeleted.length === 0) {
     return '';
   }

@@ -141,7 +141,9 @@ function createInkCloudSlot(deps: CloudSlotFactoryDeps, key: string): AnswerDraf
     canSave: deps.canSave,
     normalize: (value) => {
       const ref = parseFrozenKernelInkDraft(value);
-      return ref ? JSON.stringify({ kind: 'frozen_ink_draft_v1', ref: formalInkRef.parse(ref) }) : value;
+      if (ref) return JSON.stringify({ kind: 'frozen_ink_draft_v1', ref: formalInkRef.parse(ref) });
+      const doc = parseKernelInkDraftString(value);
+      return doc ? encodeKernelInkDraftString(doc) || null : value;
     },
     readLocal: () => {
       const doc = readLocalDraft(storageKey, localInkDraft);

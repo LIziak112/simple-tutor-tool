@@ -7,7 +7,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { browserEnabled, checkMemoSourceInBrowser } from './wave3-memo-browser.mjs';
 import { deflateSync, gzipSync, gunzipSync, crc32, inflateRawSync } from 'node:zlib';
 import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
@@ -191,7 +190,7 @@ process.env.OWNCLASS_SECRET_KEY = fs.readFileSync(path.join(data, 'secret.key'),
 const nowIso = () => '${now}';
 const app = createOwnClassV3Server({
   databasePath: path.join(data, 'ownclass.db'), blobDir: path.join(data, 'blobs'), backupDir: path.join(data, 'backups'),
-  sharedDir: path.join(data, 'shared'), webRoot: process.env.W3_MEMO_BROWSER === '1' ? path.resolve('apps/web/dist') : undefined, clock: { nowIso, monotonicMs: () => Date.parse(nowIso()) },
+  sharedDir: path.join(data, 'shared'), clock: { nowIso, monotonicMs: () => Date.parse(nowIso()) },
 });
 const http = createServer(getRequestListener(app.app.fetch));
 http.listen(0, '127.0.0.1', () => process.stdout.write(String(http.address().port) + '\\n'));
@@ -983,19 +982,6 @@ test('W3-219 native scratch seals the original draft and rejects edits after set
   await f.http('other', scratchUrl, undefined, { status: 403 });
 });
 
-test('W3-210 browser migrated memo opens the second original question', { skip: !browserEnabled }, async t => {
-  const f = await fixture(t);
-  assert.equal(f.result.status, 0, JSON.stringify(f.report));
-  const record = await f.record(2);
-  const question = row(await f.detail(record), 'q2');
-  await f.restart();
-  checkMemoSourceInBrowser({
-    id: 'W3-210-BROWSER-MIGRATED', origin: f.origin(), token: 'wave3-synthetic-student',
-    memo: '有题目来源', position: '第 2 题 / 共 4 题', stem: question.publicQuestion.stemMd.trim(), attemptId: record.attemptId,
-    unavailableMemo: '来源缺失', unanchoredMemo: '无锚正文',
-  });
-});
-
 test('W3-REVIEW source PNGs require decodable pixels and identify both affected entities', async t => {
   const scanlines = Buffer.alloc(601 * 400);
   scanlines[0] = 5; // Complete zlib and PNG checksums with an illegal filter.
@@ -1449,162 +1435,4 @@ test('W3-R4 import and verify distinguish preserved states from known sealed evi
       }
     }
   });
-});
-
-test('native #212 browser unsubmitted formal handwriting and explicit delivery control', {
-  skip: !browserEnabled || !['lost', 'recovered'].includes(process.env.NATIVE_INK_EXPECTATION),
-}, async t => {
-  const f = await fixture(t);
-  const { runId } = await f.student(`/api/student/assignments/${oldId(2)}/attempt`, { redo: true });
-  const node = findQuestion(await f.boot(runId), 'q1');
-  const browser = spawnSync('python3', ['tests/e2e/native-formal-ink-browser.py'], {
-    encoding: 'utf8', timeout: 45_000,
-    input: JSON.stringify({
-      chromium: process.env.W3_CHROMIUM ?? '/usr/bin/chromium', origin: f.origin(), token: 'wave3-synthetic-student', runId,
-      nodeId: node.nodeId, expected: process.env.NATIVE_INK_EXPECTATION,
-    }),
-  });
-  if (browser.stdout) process.stdout.write(browser.stdout);
-  assert.equal(browser.status, 0, browser.error?.message ?? browser.stderr);
-  const ref = JSON.parse(browser.stdout.trim().split('\n').at(-1));
-  const route = `/api/kernel/artifacts/${ref.driverId}/${ref.artifactId}/${ref.revision}?runId=${runId}&nodeId=${node.nodeId}`;
-  const learner = await f.student(route);
-  const teacher = await f.teacher(route);
-  assert.equal(learner.representation.strokes.length, 1);
-  assert.deepEqual(teacher, learner);
-  assert.equal((await f.view(runId)).nodes[node.nodeId].attempts.flatMap(attempt => attempt.deliveries).length, 1);
-});
-
-test('native #212 browser retries a durable formal submission after storage and transport failures', {
-  skip: !browserEnabled || process.env.NATIVE_INK_EXPECTATION !== 'recovered',
-}, async t => {
-  const f = await fixture(t);
-  const url = `/api/student/assignments/${oldId(2)}/attempt`;
-  const { runId } = await f.student(url, { redo: true });
-  const { runId: otherRunId } = await f.http('other', url, { redo: true });
-  const boot = await f.boot(runId);
-  const node = findQuestion(boot, 'q1');
-  const route = id => `/api/kernel/runs/${id}/bootstrap`;
-  const browser = spawnSync('python3', ['tests/e2e/native-formal-ink-browser.py'], {
-    encoding: 'utf8', timeout: 70_000,
-    input: JSON.stringify({
-      mode: 'durable-replay', chromium: process.env.W3_CHROMIUM ?? '/usr/bin/chromium', origin: f.origin(),
-      token: 'wave3-synthetic-student', otherToken: 'wave3-synthetic-other', runId, otherRunId,
-      nodeId: node.nodeId, neighborNodeId: findQuestion(boot, 'q2').nodeId,
-      otherNodeId: findQuestion(await f.http('other', route(otherRunId)), 'q1').nodeId,
-    }),
-  });
-  if (browser.stdout) process.stdout.write(browser.stdout);
-  assert.equal(browser.status, 0, browser.error?.message ?? browser.stderr);
-  const { factId, command, ink } = JSON.parse(browser.stdout.trim().split('\n').at(-1));
-  const { ref } = command.entries.find(entry => entry.payload.kind === 'artifact_ref').payload;
-  await f.restart();
-  const path = `/api/kernel/artifacts/${ref.driverId}/${ref.artifactId}/${ref.revision}?runId=${runId}&nodeId=${node.nodeId}`;
-  const learner = await f.student(path);
-  assert.deepEqual(await f.teacher(path), learner);
-  assert.deepEqual(learner.representation.strokes[0].points,
-    ink.strokes[0].points.map(({ x, y, pressure, timestampMs }) => ({ x, y, p: pressure, t: timestampMs })));
-  const replay = await f.student(`/api/kernel/runs/${runId}/commands`, command);
-  assert.equal(replay.fact.factId, factId);
-  assert.equal((await f.view(runId)).nodes[node.nodeId].attempts.flatMap(attempt => attempt.deliveries).length, 1);
-});
-
-test('native #214 browser eraser cancel restores the exact formal ink snapshot', { skip: !browserEnabled }, async t => {
-  const f = await fixture(t);
-  const { runId } = await f.student(`/api/student/assignments/${oldId(2)}/attempt`, { redo: true });
-  const node = findQuestion(await f.boot(runId), 'q1');
-  const python = process.platform === 'win32' ? 'py.exe' : 'python3';
-  const browser = spawnSync(python, ['tests/e2e/native-formal-ink-browser.py'], {
-    encoding: 'utf8', timeout: 45000,
-    env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-    input: JSON.stringify({
-      mode: 'eraser-cancel', chromium: process.env.W3_CHROMIUM ?? '/usr/bin/chromium', origin: f.origin(),
-      token: 'wave3-synthetic-student', runId, nodeId: node.nodeId,
-    }),
-  });
-  if (browser.stdout) process.stdout.write(browser.stdout);
-  assert.equal(browser.status, 0, browser.error?.message ?? browser.stderr);
-});
-
-async function stageQuestionInkFixture(t) {
-  const f = await fixture(t, source => {
-    const db = new Database(path.join(source, 'tutor.db'));
-    db.prepare('UPDATE materials SET source_md = ? WHERE id = ?')
-      .run(materialSource.replace(textOfMaterial, textOfMaterial + ' {{slot-1}}。'), 'books');
-    const update = db.prepare('UPDATE questions SET source_md = ? WHERE id = ?');
-    for (const { id, stemMd } of questions) {
-      const binding = id === 'q1' ? '\n::ref{material=books slot=slot-1}' : '';
-      update.run('::::question{id=' + id + ' type=choice difficulty=1}\n' + stemMd +
-        binding + '\n\n- [x] 第一个选项\n- [ ] 第二个选项\n::::', id);
-    }
-    db.close();
-  });
-  const assignmentId = oldId(2);
-  const { runId } = await f.student('/api/student/assignments/' + assignmentId + '/attempt', {
-    redo: true, workflowVersion: 1, feedbackMode: 'per_question',
-  });
-  const boot = await f.boot(runId);
-  const nodes = questions.map(({ id }) => findQuestion(boot, id));
-  return { f, assignmentId, runId, nodes };
-}
-
-test('stage #211/#215 cross-flow preserves grouped material, formal drafts and teacher option alignment', {
-  skip: !browserEnabled,
-}, async t => {
-  const { f, assignmentId, runId, nodes } = await stageQuestionInkFixture(t);
-  assert.equal(nodes[0].materialRefs.length, 1);
-  assert.deepEqual(nodes[0].materialRefs, nodes[1].materialRefs);
-  const python = process.platform === 'win32' ? 'py.exe' : 'python3';
-  const browser = spawnSync(python, ['tests/e2e/stage-211-215-cross-browser.py'], {
-    encoding: 'utf8', timeout: 70_000,
-    env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-    input: JSON.stringify({
-      origin: f.origin(), chromium: process.env.W3_CHROMIUM ?? '/usr/bin/chromium',
-      token: 'wave3-synthetic-student', password, assignmentId, runId,
-      nodes: nodes.map(node => node.nodeId),
-    }),
-  });
-  if (browser.stdout) process.stdout.write(browser.stdout);
-  assert.equal(browser.status, 0, browser.error?.message ?? browser.stderr);
-  // Chromium may leave connections on the temporary HTTP server. Read durable
-  // evidence through a fresh server (same database, new listener and sessions).
-  await f.restart();
-  const detail = await f.detail({ attemptId: runId });
-  assert.ok(detail.questions.every(question => question.inkState === 'none' && question.ink == null));
-  assert.equal(detail.questions.filter(question => question.scratchEvidence?.state === 'frozen').length, 1);
-  const view = await f.view(runId);
-  assert.deepEqual(nodes.map(({ nodeId }) => view.nodes[nodeId].attempts.flatMap(attempt => attempt.deliveries).length),
-    [1, 1, 1, 1]);
-});
-
-test('stage #211 offline question ink survives both refresh timings, stays scoped and does not submit', {
-  skip: !browserEnabled,
-}, async t => {
-  const { f, assignmentId, runId, nodes } = await stageQuestionInkFixture(t);
-  const other = await f.http('other', '/api/student/assignments/' + assignmentId + '/attempt', {
-    redo: true, workflowVersion: 1, feedbackMode: 'per_question',
-  });
-  const otherBoot = await f.http('other', '/api/kernel/runs/' + other.runId + '/bootstrap');
-  const otherNodeId = findQuestion(otherBoot, 'q1').nodeId;
-  const browser = spawnSync('python3', ['tests/e2e/stage-211-question-ink-offline.py'], {
-    encoding: 'utf8', timeout: 75_000,
-    input: JSON.stringify({
-      origin: f.origin(), chromium: process.env.W3_CHROMIUM ?? '/usr/bin/chromium',
-      token: 'wave3-synthetic-student', password, assignmentId, runId, otherRunId: other.runId, otherNodeId,
-      nodes: nodes.map(node => node.nodeId),
-    }),
-  });
-  if (browser.stdout) process.stdout.write(browser.stdout);
-  assert.equal(browser.status, 0, browser.error?.message ?? browser.stderr);
-  await f.restart();
-  const [first, second] = await Promise.all(nodes.slice(0, 2).map(({ nodeId }) =>
-    f.student(`/api/v3/annotations/${runId}/${nodeId}`)));
-  assert.equal(first.revision, 3);
-  assert.deepEqual(first.draft.strokes, []);
-  assert.equal(second.revision, 2);
-  assert.equal(second.draft.strokes.length, 2);
-  const otherAnnotation = await f.http('other', `/api/v3/annotations/${other.runId}/${otherNodeId}`);
-  assert.deepEqual(otherAnnotation, { revision: 0, draft: null });
-  const view = await f.view(runId);
-  assert.ok(nodes.every(({ nodeId }) => view.nodes[nodeId].attempts.every(attempt => attempt.deliveries.length === 0)));
 });

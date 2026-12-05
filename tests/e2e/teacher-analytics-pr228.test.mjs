@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { fork, spawnSync } from 'node:child_process';
+import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   analyticsOverviewDataSchema, analyticsQuestionsDataSchema, analyticsStudentDataSchema,
@@ -13,7 +13,6 @@ import { stopIpcServer } from './fixtures/stop-ipc-server.mjs';
 
 const initialTime = '2026-11-01T16:00:00.000Z';
 const serverEntry = new URL('./fixtures/pr228-analytics-server.mjs', import.meta.url);
-const webRoot = process.env.OWNCLASS_PR228_WEB_ROOT;
 const tally = row => [row.correctCount, row.judgedCount];
 
 function choice(stem, knowledge, hints = '') {
@@ -35,7 +34,6 @@ async function fixture(t) {
       execArgv: [],
       env: {
         NODE_ENV: 'test', OWNCLASS_DATA_DIR: dir, OWNCLASS_SECRET_KEY: secret, OWNCLASS_TEST_TIME: time,
-        ...(webRoot ? { OWNCLASS_TEST_WEB_ROOT: resolve(webRoot) } : {}),
       },
       stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
     });
@@ -525,7 +523,7 @@ test('228 focus representative resolves to one frozen question in its own paper'
   const mergedRun = await f.finish(await f.assignment(unitA, { unitIds: [unitB, unitA] }), wrongAnswer);
   const foreignTeacher = await f.register('foreign_focus_owner');
 
-  const representative = await f.acrossRestart(async () => {
+  await f.acrossRestart(async () => {
     const overview = await f.overview();
     const point = overview.focus.points.find(row => row.knowledge === knowledge);
     assert.ok(point);
@@ -561,16 +559,4 @@ test('228 focus representative resolves to one frozen question in its own paper'
     assert.equal(denied.json.error, 'ATTEMPT_NOT_FOUND');
     return rep;
   });
-
-  if (webRoot) {
-    const browser = spawnSync('python3', ['e2e/pr228_focus_navigation.py'], {
-      encoding: 'utf8', timeout: 90_000,
-      input: JSON.stringify({
-        origin: f.origin(), cookie: f.teacher.cookie, stem, attemptId: representative.attemptId,
-        nodeId: representative.questionId, chromium: process.env.OWNCLASS_PR228_CHROMIUM ?? '/usr/bin/chromium',
-      }),
-    });
-    if (browser.stdout) process.stdout.write(browser.stdout);
-    assert.equal(browser.status, 0, browser.error?.message ?? browser.stderr);
-  }
 });

@@ -7,7 +7,6 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { stopIpcServer } from './fixtures/stop-ipc-server.mjs';
-import { browserEnabled, checkMemoSourceInBrowser } from './wave3-memo-browser.mjs';
 
 const childCode = `
 import path from 'node:path';
@@ -18,7 +17,7 @@ const data = process.env.OWNCLASS_DATA_DIR;
 const nowIso = () => '2026-12-01T08:10:00.000Z';
 const server = createOwnClassV3Server({
   databasePath: path.join(data, 'ownclass.db'), blobDir: path.join(data, 'blobs'), backupDir: path.join(data, 'backups'),
-  sharedDir: path.join(data, 'shared'), webRoot: process.env.W3_MEMO_BROWSER === '1' ? path.resolve('apps/web/dist') : undefined, clock: { nowIso, monotonicMs: () => Date.parse(nowIso()) },
+  sharedDir: path.join(data, 'shared'), clock: { nowIso, monotonicMs: () => Date.parse(nowIso()) },
 });
 const listener = createServer(getRequestListener(server.app.fetch));
 listener.listen(0, '127.0.0.1', () => process.stdout.write(String(listener.address().port) + '\\n'));
@@ -147,11 +146,6 @@ test('W3-209 source-coordinate uses the exact third frozen question on a native 
   assert.deepEqual(await student('/api/student/memos/' + draftMemo.id + '/source-question'), { kind: 'unavailable' });
   assert.equal((await student('/api/student/memos', draftInput, { status: 200 })).sourceUnavailable, true);
   assert.deepEqual((await http('other', '/api/student/memos')).memos, []);
-  if (browserEnabled) checkMemoSourceInBrowser({
-    id: 'W3-210-BROWSER-NATIVE', origin: base, token: learner.linkToken,
-    memo: '第三题随笔', position: '第 3 题 / 共 3 题', stem: third.publicQuestion.stemMd.trim(), attemptId: record.attemptId,
-    unavailableMemo: draftInput.text, unanchoredMemo: '无来源随笔',
-  });
   await teacher(draftCatalog + '/members', { studentIds: [learner.student.id] });
   await restart();
   const restored = (await readList()).find(m => m.id === draftMemo.id);

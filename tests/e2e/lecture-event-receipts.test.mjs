@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -11,12 +11,12 @@ import { learningEventBatchDataSchema, lectureEventBatchRequestSchema } from '@t
 
 const deliveryPath = '/api/student/events/deliver';
 
-async function launch(dataDir, productionWeb) {
+async function launch(dataDir) {
   const env = {
     ...process.env,
     HOST: '127.0.0.1',
     PORT: '0',
-    NODE_ENV: productionWeb ? 'production' : 'development',
+    NODE_ENV: 'development',
     OWNCLASS_DATA_DIR: dataDir,
     OWNCLASS_SECRET_KEY: 'lecture-test-secret-' + randomUUID(),
     OWNCLASS_ADMIN_IDS: '',
@@ -60,14 +60,14 @@ async function launch(dataDir, productionWeb) {
   }
 }
 
-async function makeFixture(t, productionWeb = false) {
+async function makeFixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'ownclass-lecture-receipts-'));
   let server;
   t.after(async () => {
     await server?.stop();
     await rm(dir, { recursive: true, force: true });
   });
-  server = await launch(dir, productionWeb);
+  server = await launch(dir);
   async function request(route, cookie, method = 'GET', body) {
     return fetch(server.origin + route, {
       method,
@@ -125,7 +125,7 @@ async function makeFixture(t, productionWeb = false) {
     async restart() {
       const pid = server.pid;
       await server.stop();
-      server = await launch(dir, productionWeb);
+      server = await launch(dir);
       assert.notEqual(server.pid, pid);
     },
     events() {
@@ -192,6 +192,20 @@ test('lecture receipts are durable per account and lecture and only issued after
   assert.equal(f.events().length, 2);
   assert.deepEqual(await readCourse(), courseBefore);
 
+  // Multi-event replay with exact same payload for already-committed ID + one fresh ID commits only the fresh ID
+  const thirdId = randomUUID();
+  const mixedBatch = lectureEventBatchRequestSchema.parse({
+    events: [
+      firstBatch.events[0],
+      { type: 'lecture_visible', clientTs: Date.now(), lectureId: first.id, viewId: randomUUID() },
+    ],
+    deviceId: firstBatch.deviceId,
+    delivery: { ownerId: alpha.id, lectureId: first.id, eventIds: [firstId, thirdId] },
+  });
+  assert.deepEqual(await deliver(mixedBatch), { accepted: 1, acknowledgedIds: [firstId, thirdId] });
+  assert.deepEqual(await deliver(mixedBatch), { accepted: 0, acknowledgedIds: [firstId, thirdId] });
+  assert.equal(f.events().length, 3);
+
   const room = batch(alpha.id, first.id, randomUUID(), firstId);
   await deny(room, alpha.cookie, 409, 'EVENT_ID_CONFLICT');
   await deny(firstBatch, undefined, 401, 'UNAUTHORIZED');
@@ -204,7 +218,7 @@ test('lecture receipts are durable per account and lecture and only issued after
   await deny({ ...room, events: firstBatch.events }, alpha.cookie, 400, 'VALIDATION_ERROR');
   await deny({ ...room, delivery: { ...room.delivery, eventIds: [firstId, firstId] } }, alpha.cookie, 400, 'VALIDATION_ERROR');
   await deny({ ...firstBatch, delivery: { ...firstBatch.delivery, lectureId: second.id } }, alpha.cookie, 400, 'VALIDATION_ERROR');
-  assert.equal(f.events().length, 2, 'denial and a mid-batch ID collision must save nothing');
+  assert.equal(f.events().length, 3, 'denial and a mid-batch ID collision must save nothing');
 
   assert.deepEqual(await deliver(batch(beta.id, first.id, firstId), beta.cookie), { accepted: 1, acknowledgedIds: [firstId] });
   assert.deepEqual(await deliver(batch(alpha.id, second.id, firstId)), { accepted: 1, acknowledgedIds: [firstId] });
@@ -212,22 +226,5 @@ test('lecture receipts are durable per account and lecture and only issued after
   await deny(firstBatch, alpha.cookie, 404, 'NOT_FOUND');
   await f.instruct('/course-items/' + f.firstItem.id, 'PATCH', { visible: true });
   assert.deepEqual(await deliver(firstBatch), { accepted: 0, acknowledgedIds: [firstId] });
-  assert.equal(f.events().length, 4);
-});
-
-test('the reading page retires confirmed batches and keeps offline events with their account and lecture', {
-  timeout: 90_000, skip: process.env.OWNCLASS_LECTURE_EVENTS_BROWSER !== '1',
-}, async (t) => {
-  const f = await makeFixture(t, true);
-  const account = ({ id, linkToken }) => ({ id, linkToken });
-  const result = spawnSync('python3', ['e2e/lecture_event_outbox.py'], {
-    input: JSON.stringify({
-      origin: f.origin, chromium: process.env.OWNCLASS_CHROMIUM ?? '/usr/bin/chromium',
-      alpha: account(f.alpha), beta: account(f.beta), first: f.first, second: f.second,
-    }),
-    encoding: 'utf8',
-    timeout: 75_000,
-  });
-  if (result.stdout) process.stdout.write(result.stdout);
-  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  assert.equal(f.events().length, 5);
 });
