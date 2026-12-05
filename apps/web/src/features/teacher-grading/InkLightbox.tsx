@@ -9,25 +9,26 @@ import { parseInkReplayData } from "@/features/ink/replay/model";
 import { useTeacherInkReplay } from "./teacher-attempt-queries";
 
 export function InkReplayPane({
-  inkId,
+  documentUrl,
   pngUrl,
   alt,
   layout = "embed",
   hasStrokes = true,
 }: {
-  inkId: string;
-  pngUrl: string;
-  alt: string;
-  layout?: "embed" | "fill";
-  hasStrokes?: boolean;
+  readonly documentUrl?: string | undefined;
+  readonly pngUrl: string;
+  readonly alt: string;
+  readonly layout?: "embed" | "fill";
+  readonly hasStrokes?: boolean;
 }) {
-  const query = useTeacherInkReplay(hasStrokes ? inkId : undefined);
+  const canFetch = hasStrokes && Boolean(documentUrl);
+  const query = useTeacherInkReplay(canFetch ? documentUrl : undefined);
   const model = useMemo(
     () => (query.data === undefined ? null : parseInkReplayData(query.data)),
     [query.data],
   );
 
-  if (hasStrokes && query.isPending) {
+  if (canFetch && query.isPending) {
     return (
       <div
         className={cn(
@@ -41,7 +42,7 @@ export function InkReplayPane({
     );
   }
 
-  if (!hasStrokes || model === null) {
+  if (!canFetch || model === null) {
     const reason = !hasStrokes
       ? "该题未书写笔迹"
       : query.error instanceof Error
@@ -89,27 +90,30 @@ export function InkReplayPane({
 export type InkViewTab = "snapshot" | "replay";
 
 /**
- * 手写笔迹放大层（T3.1，D7；T3.3 扩展双视图）：详情页缩略图点击后全屏查看。
- * 共用模态焦点管理，保留 Esc / 点击背景 / 「关闭」按钮三种退出方式。
+ * 手写笔迹放大层：详情页与待批队列缩略图点击后全屏查看。
+ * 仅当 V3 `documentUrl` 非空且 `hasStrokes` 为真时展示「快照 / 回放」切换控件。
  */
 export function InkLightbox({
   pngUrl,
   alt,
   onClose,
   triggerRef,
-  inkId,
+  documentUrl,
   hasStrokes = true,
   initialTab = "snapshot",
 }: {
-  pngUrl: string;
-  alt: string;
-  onClose: () => void;
-  triggerRef: RefObject<HTMLButtonElement | null>;
-  inkId?: string;
-  hasStrokes?: boolean;
-  initialTab?: InkViewTab;
+  readonly pngUrl: string;
+  readonly alt: string;
+  readonly onClose: () => void;
+  readonly triggerRef: RefObject<HTMLButtonElement | null>;
+  readonly documentUrl?: string | undefined;
+  readonly hasStrokes?: boolean;
+  readonly initialTab?: InkViewTab;
 }) {
-  const [tab, setTab] = useState<InkViewTab>(initialTab);
+  const canReplay = Boolean(documentUrl) && hasStrokes;
+  const [tab, setTab] = useState<InkViewTab>(
+    canReplay ? initialTab : "snapshot",
+  );
   const closeRef = useRef<HTMLButtonElement>(null);
 
   return (
@@ -124,7 +128,6 @@ export function InkLightbox({
           data-slot="ink-lightbox-overlay"
           className="fixed inset-0 z-50 bg-black/80"
         />
-        {/* 仅工具栏和笔迹接收指针，空白处命中遮罩并走 Radix 的外点关闭。 */}
         <DialogPrimitive.Content
           data-slot="ink-lightbox"
           aria-describedby={undefined}
@@ -140,10 +143,10 @@ export function InkLightbox({
         >
           <DialogTitle className="sr-only">手写笔迹放大查看</DialogTitle>
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 [&>*]:pointer-events-auto">
-            {inkId === undefined ? (
-              <span />
-            ) : (
+            {canReplay ? (
               <InkViewTabs value={tab} onChange={setTab} />
+            ) : (
+              <span />
             )}
             <DialogClose asChild>
               <Button
@@ -158,9 +161,9 @@ export function InkLightbox({
             </DialogClose>
           </div>
           <div className="flex min-h-0 w-full flex-1 items-center justify-center [&>*]:pointer-events-auto">
-            {tab === "replay" && inkId !== undefined ? (
+            {tab === "replay" && canReplay ? (
               <InkReplayPane
-                inkId={inkId}
+                documentUrl={documentUrl}
                 pngUrl={pngUrl}
                 alt={alt}
                 layout="fill"
@@ -185,8 +188,8 @@ export function InkViewTabs({
   value,
   onChange,
 }: {
-  value: InkViewTab;
-  onChange: (tab: InkViewTab) => void;
+  readonly value: InkViewTab;
+  readonly onChange: (tab: InkViewTab) => void;
 }) {
   return (
     <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-sunken)] p-0.5">
@@ -211,9 +214,9 @@ function InkViewTabButton({
   onClick,
   children,
 }: {
-  active: boolean;
-  onClick: () => void;
-  children: string;
+  readonly active: boolean;
+  readonly onClick: () => void;
+  readonly children: string;
 }) {
   return (
     <button

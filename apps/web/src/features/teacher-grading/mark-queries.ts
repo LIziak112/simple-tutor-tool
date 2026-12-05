@@ -1,3 +1,11 @@
+import type {
+  DeliveryId,
+  FactId,
+  OperationId,
+  RunId,
+  SlotId,
+} from "@learning-kernel/core";
+import { OwnClassKernelClient } from "@ownclass/web-sdk";
 import type { QueryClient } from "@tanstack/react-query";
 import {
   type UseMutationResult,
@@ -5,22 +13,52 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import type { MarkRequest, MarkResponseData } from "@tutor/contract";
+import { z } from "zod";
 import type { PendingMarkListParams } from "@/features/runtime/client-types";
 import { usePortalClients } from "@/features/runtime/portal-runtime";
 
-/** 队列筛选参数形态（界面层；透传自 lib/api） */
+/** 队列筛选参数形态（界面层） */
 export type { PendingMarkListParams } from "@/features/runtime/client-types";
 
-/**
- * 批注与待批队列的 TanStack Query 封装（T3.2b，D3/D4）：
- * - usePendingMarks：队列按筛选参数分 key（无分页，D4 单教师规模一次取全量）；
- * - useMarkResponse：批注 mutation。成功后统一失效 D2 联动的各处缓存——
- *   数据页列表、作答详情、待批队列、作业名单（assignment detail）、课程组
- *   （含进度矩阵 progress 与课程详情）与学生端查询族（学生课程单元卡片等，
- *   同浏览器场景下的自然刷新；跨设备由学生端刷新页面重新拉取），
- *   让「已批改」状态与 scoreFinal 优先展示在各处自然更新。
- */
+const verdictFactReceiptSchema = z.object({
+  factId: z.string().min(1),
+  casRevision: z.number().int().nonnegative(),
+});
+
+export type VerdictFactReceipt = z.infer<typeof verdictFactReceiptSchema>;
+
+export interface AssertPendingMarkVariables {
+  readonly runId: string;
+  readonly deliveryId: string;
+  readonly slotId: string;
+  readonly targetUnitId: string;
+  readonly mark: "correct" | "wrong";
+  readonly comment: string;
+  readonly operationId?: string;
+}
+
+export interface RevokePendingMarkVariables {
+  readonly runId: string;
+  readonly revokedFactId: string;
+  readonly expectedRevision: number;
+  readonly operationId?: string;
+}
+
+function makeKernelOpId(prefix: string): OperationId {
+  const suffix =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}_${suffix}` as OperationId;
+}
+
+function createTeacherKernelClient(): OwnClassKernelClient {
+  return new OwnClassKernelClient({
+    baseUrl: "",
+    headers: { "x-portal": "teacher" },
+    fetchImpl: (input, init) => globalThis.fetch(input, init),
+  });
+}
 
 /** 待批队列 key（筛选参数对象进入 key） */
 export const pendingMarksKey = (params: PendingMarkListParams) =>
@@ -38,44 +76,96 @@ export function usePendingMarks(params: PendingMarkListParams) {
   });
 }
 
-/** 批注 mutation 的入参（D3：判定与评语两字段一次提交，值可为 null） */
-export interface MarkMutationVariables extends MarkRequest {
-  /** 批注定位的 responses.id */
-  responseId: string;
-}
-
-/** 批注成功后失效 D2 联动的各处缓存（队列页与详情页内联批改共用） */
+/** 批注成功后失效联动的各处缓存（队列页与详情页共用） */
 export function invalidateMarkCaches(queryClient: QueryClient): void {
-  // 待批队列（批注后该项应离队 / 撤销后回队）
   void queryClient.invalidateQueries({
     queryKey: ["teacher", "pending-marks"],
   });
-  // 数据页列表（teacherAttemptsKey 的前缀）
   void queryClient.invalidateQueries({ queryKey: ["teacher", "attempts"] });
-  // 作答详情（判定区与顶部得分汇总即时刷新）
   void queryClient.invalidateQueries({
     queryKey: ["teacher", "attempt-detail"],
   });
-  // 作业名单与统计（assignmentDetailKey / assignmentsKey 的共同前缀）
   void queryClient.invalidateQueries({ queryKey: ["teacher", "assignments"] });
-  // 课程组：进度矩阵（progressKey）+ 课程详情 / 学生可见预览
   void queryClient.invalidateQueries({ queryKey: ["teacher", "courses"] });
-  // 学生端查询族（作业状态徽章 / 课程单元卡片 / 结果视图；同浏览器时自然刷新）
   void queryClient.invalidateQueries({ queryKey: ["student"] });
 }
 
-/** 批注单题（POST /api/teacher/responses/:id/mark；成功后失效 D2 联动缓存） */
-export function useMarkResponse(): UseMutationResult<
-  MarkResponseData,
+/**
+ * 通过 V3 Kernel `record_verdict` (`action: 'assert'`, `lane: 'manual'`) 判定待批题。
+ * 注意 `/t/data/pending` 与个人管理端 `/p/manage/data/pending` 均携带 `x-portal: 'teacher'`
+ * 以通过人工批改轨道授权，并返回确认后的 `{ factId, casRevision }` 供 `U` 键精准撤回。
+ */
+export function useAssertPendingMark(): UseMutationResult<
+  VerdictFactReceipt,
   Error,
-  MarkMutationVariables
+  AssertPendingMarkVariables
 > {
-  const { markResponseApi } = usePortalClients();
-
   const queryClient = useQueryClient();
-  return useMutation<MarkResponseData, Error, MarkMutationVariables>({
-    mutationFn: ({ responseId, mark, comment }) =>
-      markResponseApi(responseId, { mark, comment }),
+  return useMutation<VerdictFactReceipt, Error, AssertPendingMarkVariables>({
+    mutationFn: async ({
+      runId,
+      deliveryId,
+      slotId,
+      targetUnitId,
+      mark,
+      comment,
+      operationId,
+    }) => {
+      const client = createTeacherKernelClient();
+      const trimmed = comment.trim();
+      const res = await client.executeCommand(runId as RunId, {
+        kind: "record_verdict",
+        action: "assert",
+        operationId: (operationId ?? makeKernelOpId("grade")) as OperationId,
+        runId: runId as RunId,
+        target: {
+          scope: "slot",
+          deliveryId: deliveryId as DeliveryId,
+          slotId: slotId as SlotId,
+          unitId: targetUnitId,
+        },
+        lane: "manual",
+        expectedRevision: "append_only",
+        outcome: mark === "correct" ? "correct" : "incorrect",
+        score: mark === "correct" ? 1 : 0,
+        ...(trimmed.length > 0 ? { rationale: trimmed } : {}),
+      });
+      if (!res.ok) {
+        throw new Error(res.error.message);
+      }
+      return verdictFactReceiptSchema.parse(res.value.fact);
+    },
+    onSuccess: () => invalidateMarkCaches(queryClient),
+  });
+}
+
+/** 通过 V3 Kernel `record_verdict` (`action: 'revoke'`) 撤回上一次人工判定 */
+export function useRevokePendingMark(): UseMutationResult<
+  void,
+  Error,
+  RevokePendingMarkVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<void, Error, RevokePendingMarkVariables>({
+    mutationFn: async ({
+      runId,
+      revokedFactId,
+      expectedRevision,
+      operationId,
+    }) => {
+      const client = createTeacherKernelClient();
+      const res = await client.executeCommand(runId as RunId, {
+        kind: "record_verdict",
+        action: "revoke",
+        operationId: (operationId ?? makeKernelOpId("revoke")) as OperationId,
+        runId: runId as RunId,
+        revokedFactId: revokedFactId as FactId,
+        expectedRevision,
+      });
+      if (!res.ok) {
+        throw new Error(res.error.message);
+      }
+    },
     onSuccess: () => invalidateMarkCaches(queryClient),
   });
 }

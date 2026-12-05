@@ -21,21 +21,88 @@ export function useTeacherAttempts(params: TeacherAttemptListParams) {
   });
 }
 
-/** 笔迹矢量数据 key（T3.3 回放；返回 unknown，由 parseInkReplayData 收窄） */
-export const teacherInkReplayKey = (inkId: string) =>
-  ["teacher", "ink-replay", inkId] as const;
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 /**
- * 教师端笔迹矢量数据（T3.3，GET /api/teacher/ink/:inkId.json.gz 解压后 JSON）。
- * 数据不重试：404（文件缺失）/损坏等失败情形按 D12 直接走 PNG 快照降级。
+ * 将 V3 `InkArtifactDriver` 的 `{ ok: true, value: { representation } }` 载荷适配为
+ * `parseInkReplayData` 支持的标准 `{ version: 1, engine, data }` 结构（兼容直出 v1 文档）。
  */
-export function useTeacherInkReplay(inkId: string | undefined) {
-  const { fetchTeacherInkStrokesApi } = usePortalClients();
+export function adaptKernelInkToReplayInput(raw: unknown): unknown {
+  if (!isPlainRecord(raw)) return raw;
+  if (raw.version === 1 && typeof raw.engine === "string") return raw;
+  if (raw.ok !== true || !isPlainRecord(raw.value)) return raw;
+  const rep = raw.value.representation;
+  if (!isPlainRecord(rep)) return raw;
+  if (rep.engine === "atrament") {
+    return {
+      version: 1,
+      engine: "atrament",
+      data: {
+        width: typeof rep.logicalWidth === "number" ? rep.logicalWidth : 1000,
+        strokes: rep.strokes,
+        deleted: Array.isArray(rep.deleted) ? rep.deleted : [],
+      },
+    };
+  }
+  if (rep.engine === "excalidraw") {
+    return {
+      version: 1,
+      engine: "excalidraw",
+      data: {
+        scene: {
+          elements: rep.elements,
+          ...(isPlainRecord(rep.appState) ? { appState: rep.appState } : {}),
+        },
+      },
+    };
+  }
+  return raw;
+}
 
+async function fetchTeacherInkReplayDocument(
+  documentUrl: string,
+): Promise<unknown> {
+  const response = await globalThis.fetch(documentUrl, {
+    credentials: "include",
+    headers: { "x-portal": "teacher" },
+  });
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+  if (!response.ok) {
+    if (isPlainRecord(body)) {
+      const nestedErr = body.error;
+      if (isPlainRecord(nestedErr) && typeof nestedErr.message === "string") {
+        throw new Error(nestedErr.message);
+      }
+      if (typeof body.message === "string") {
+        throw new Error(body.message);
+      }
+    }
+    throw new Error(`HTTP ${response.status}`);
+  }
+  return adaptKernelInkToReplayInput(body);
+}
+
+/** 笔迹矢量数据 key（V3 工件 documentUrl） */
+export const teacherInkReplayKey = (documentUrl: string) =>
+  ["teacher", "ink-replay", documentUrl] as const;
+
+/**
+ * 教师端笔迹矢量数据（消费 V3 `documentUrl` 工件接口，不再请求已退役的 `.json.gz`）。
+ * 数据不重试：404 / 损坏等失败情形直接走 PNG 快照降级。
+ */
+export function useTeacherInkReplay(documentUrl: string | undefined) {
+  const enabled = Boolean(documentUrl);
   return useQuery({
-    queryKey: teacherInkReplayKey(inkId ?? "pending"),
-    queryFn: () => fetchTeacherInkStrokesApi(inkId ?? ""),
-    enabled: inkId !== undefined,
+    queryKey: teacherInkReplayKey(documentUrl ?? "none"),
+    queryFn: () => fetchTeacherInkReplayDocument(documentUrl ?? ""),
+    enabled,
     staleTime: 60_000,
     retry: false,
     refetchOnWindowFocus: false,
