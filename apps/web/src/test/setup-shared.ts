@@ -3,34 +3,17 @@
 // 切勿在此处 import "./setup"，否则 isolate: false 下第 2 个文件起 ESM 缓存会跳过 setup.ts。
 import { cleanup } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
-import {
-  installAnnotationBackend,
-  memoryAnnotationBackend,
-  resetAnnotationStoreForTest,
-} from "@/features/annotation/annotation-store";
-import { resetAnnotationSession } from "@/features/annotation/annotation-sync";
 import { resetAttachmentUploadStoreForTest } from "@/features/attachments/attachment-upload-store";
 import { bindInkProfileAccount } from "@/features/ink/ink-profile-store";
 import { resetSessionInputPreference } from "@/features/ink/input-preference";
-import { bindKeyboardBindingsAccount } from "@/features/keyboard/keyboard-binding-store";
-import { resetKeyboardDeviceForTest } from "@/features/keyboard/keyboard-device";
 import { learningContextStore } from "@/features/learning-context/learning-context-store";
 import { clearMarkdownRenderCache } from "@/features/markdown/render-cache";
 import { installMemoOutboxBackendForTest } from "@/features/memos/memo-outbox";
-import { resetNoteImageQueueForTest } from "@/features/notes/image-sync";
-import {
-  installNoteBackend,
-  memoryNoteBackend,
-  resetNoteStoreForTest,
-} from "@/features/notes/note-store";
-import { resetNoteSession } from "@/features/notes/note-sync";
-import { installAttemptSessionBackend } from "@/features/persistence/attempt-session-catalog";
-import { installDraftBackend, memoryBackend } from "@/features/persistence/draft-store";
 import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
-import { bindAiDisplayAccount } from "@/features/student-ai/ai-display-preference-store";
 import { setGlobalTheme } from "@/features/theme/ThemeProvider";
 import { DEFAULT_THEME_ID } from "@/features/theme/theme-registry";
 import { installEventStore, memoryEventStore } from "@/lib/event-queue-core";
+import { bindLearnerSession } from "@/lib/learner-session-epoch";
 
 afterEach(() => {
   cleanup();
@@ -62,22 +45,11 @@ afterEach(() => {
   document.dispatchEvent(new Event("compositionend", { bubbles: true }));
 
   // 复位前端模块级账号/会话单例 Store
+  bindLearnerSession(null);
   bindPracticePreferenceAccount(null);
-  bindAiDisplayAccount(null);
-  bindKeyboardBindingsAccount(null);
-  resetKeyboardDeviceForTest();
   bindInkProfileAccount(null);
   resetSessionInputPreference();
-  resetNoteSession();
-  installNoteBackend(memoryNoteBackend());
-  resetNoteStoreForTest();
-  resetNoteImageQueueForTest();
-  resetAnnotationSession();
-  installAnnotationBackend(memoryAnnotationBackend());
-  resetAnnotationStoreForTest();
   resetAttachmentUploadStoreForTest();
-  installDraftBackend(memoryBackend());
-  installAttemptSessionBackend(memoryBackend());
   installEventStore(memoryEventStore());
   installMemoOutboxBackendForTest(null);
   learningContextStore.bindPrincipal(null);

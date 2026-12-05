@@ -40,7 +40,6 @@ import {
   questionReviewDataSchema,
   sharedFileListSchema,
   studentNotebookDataSchema,
-  studentQuickButtonsDataSchema,
   studentSummarySchema,
   teacherApiTokenDataSchema,
   teacherAssignmentListDataSchema,
@@ -452,9 +451,7 @@ $1 + 1 = ?$
     memoSchema.parse(memoList.data.memos[0]);
     assert.equal(memoList.data.memos[0].anchor.kind, 'none');
 
-    // Student Settings: prompts, quick-buttons, devices, ink-profiles POST, AI connection channel='link'
-    aiPromptSettingsDataSchema.parse((await (await app.request('http://localhost/api/student/ai/prompts', { headers: { Cookie: sCookie } })).json()).data);
-    studentQuickButtonsDataSchema.parse((await (await app.request('http://localhost/api/student/ai/quick-buttons', { headers: { Cookie: sCookie } })).json()).data);
+    // Student Settings: devices, ink-profiles POST, AI connection channel='link'
     deviceListDataSchema.parse((await (await app.request('http://localhost/api/student/devices', { headers: { Cookie: sCookie } })).json()).data);
 
     const sInkCreate = await app.request('http://localhost/api/student/ink-profiles', {

@@ -14,12 +14,6 @@ import {
   wrongQuestionsQuerySchema,
 } from '@tutor/contract';
 import { CourseLearningError, CourseLearningService } from './course-learning-service.js';
-import {
-  buildAiPromptSettings,
-  buildStudentQuickButtons,
-  saveAiPromptSettings,
-  saveStudentQuickButtons,
-} from './host-account-preferences.js';
 import { readCookieValue, runIdToUuid } from './host-crypto-primitives.js';
 import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
 import { ensureStageCSchema } from './host-stagec-kv.js';
@@ -477,40 +471,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     return c.json({ ok: true, data: { connections: listDecryptedStudentAiConnections(getDb(), auth.namespaceId, auth.principalId) } });
-  });
-
-  app.get('/api/student/ai/prompts', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: buildAiPromptSettings(getDb(), auth.namespaceId, auth.principalId, 'student') });
-  });
-
-  app.put('/api/student/ai/prompts', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const result = saveAiPromptSettings(getDb(), auth.namespaceId, auth.principalId, 'student', body.data, clock.nowIso());
-    if (result === 'invalid') return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '提示词参数无效。' }, 400);
-    if (result === 'stale') return c.json({ ok: false, error: 'AI_SETTINGS_STALE', message: '提示词已在其他页面被修改。' }, 409);
-    return c.json({ ok: true, data: result });
-  });
-
-  app.get('/api/student/ai/quick-buttons', (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    return c.json({ ok: true, data: buildStudentQuickButtons(getDb(), auth.namespaceId, auth.principalId) });
-  });
-
-  app.put('/api/student/ai/quick-buttons', async (c) => {
-    const auth = requireStudent(c);
-    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const result = saveStudentQuickButtons(getDb(), auth.namespaceId, auth.principalId, body.data, clock.nowIso());
-    if (result === 'invalid') return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '快捷按钮参数无效。' }, 400);
-    if (result === 'stale') return c.json({ ok: false, error: 'AI_SETTINGS_STALE', message: '快捷按钮已在其他页面被修改。' }, 409);
-    return c.json({ ok: true, data: result });
   });
 
   app.post('/api/student/learning-context/resolve', async (c) => {

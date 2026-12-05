@@ -46,8 +46,6 @@ import type {
   CapabilityProfile,
   CourseCatalogCommand,
   CourseDetailData,
-  StudentQuickButtonsData,
-  StudentQuickButtonsPutRequest,
   TeacherPracticeFeedbackSettings,
   TeacherPracticeFeedbackSettingsUpdateRequest,
 } from "@tutor/contract";
@@ -100,10 +98,6 @@ export interface AiPolicyPorts {
   saveTeacherAiPromptsApi(
     request: AiPromptSettingsPutRequest,
   ): Promise<AiPromptSettingsData>;
-  fetchStudentAiPromptsApi(): Promise<AiPromptSettingsData>;
-  saveStudentAiPromptsApi(
-    request: AiPromptSettingsPutRequest,
-  ): Promise<AiPromptSettingsData>;
   fetchAiPolicyOverrideApi(
     subject: AiPolicySubjectRef,
   ): Promise<AiPolicyOverrideData>;
@@ -111,10 +105,6 @@ export interface AiPolicyPorts {
     subject: AiPolicySubjectRef,
     mode: AiPolicyInheritableMode,
   ): Promise<AiPolicyOverrideData>;
-  fetchStudentQuickButtonsApi(): Promise<StudentQuickButtonsData>;
-  saveStudentQuickButtonsApi(
-    request: StudentQuickButtonsPutRequest,
-  ): Promise<StudentQuickButtonsData>;
 }
 
 export interface AiTasksPorts {

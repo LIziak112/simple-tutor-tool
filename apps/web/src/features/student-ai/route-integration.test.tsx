@@ -1,23 +1,11 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   aiPolicyOverrideDataSchema,
   aiTeacherSettingsDataSchema,
-  studentQuickButtonsDataSchema,
-  studentQuickButtonsPutRequestSchema,
 } from "@tutor/contract";
-import { MemoryRouter } from "react-router";
 import { z } from "zod";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@/test/render-with-portal";
-import { StudentQuickButtonsSection } from "./StudentQuickButtonsSection";
-import {
   createV3RouteTestEnv,
-  installV3FetchStub,
   type V3RouteTestEnv,
 } from "@/test/v3-route-test-env";
 
@@ -26,42 +14,17 @@ const teacherAiSettingsShellSchema = z.object({
   data: aiTeacherSettingsDataSchema,
 });
 const kvRowSchema = z.object({ value_json: z.string() });
-const quickButtonsShellSchema = z.object({
-  ok: z.literal(true),
-  data: studentQuickButtonsDataSchema,
-});
-
-function renderWithClient(element: React.ReactElement, client: QueryClient) {
-  return render(
-    <QueryClientProvider client={client}>
-      <MemoryRouter>{element}</MemoryRouter>
-    </QueryClientProvider>,
-  );
-}
 
 let env: V3RouteTestEnv;
-let client: QueryClient | undefined;
 
 beforeEach(async () => {
   env = await createV3RouteTestEnv(["student-route"]);
 });
 
 afterEach(() => {
-  client?.clear();
-  client = undefined;
   env.close();
   vi.unstubAllGlobals();
 });
-
-function newClient(): QueryClient {
-  client = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false },
-      mutations: { retry: false },
-    },
-  });
-  return client;
-}
 
 describe("v3 真实路由联调（AI 设置）", { timeout: 30_000 }, () => {
   it("教师 AI 设置按正式契约默认读取，部分更新与 KV 一致", async () => {
@@ -157,68 +120,5 @@ describe("v3 真实路由联调（AI 设置）", { timeout: 30_000 }, () => {
       mode: "post_submit_only", resolution: { usable: false, reason: "student_closed" },
     });
     expect(contract.parse(await (await env.app.request(path, { headers })).json()).data).toEqual(saved);
-  });
-});
-
-describe("v3 真实路由联调（学生快捷按钮）", { timeout: 30_000 }, () => {
-  it("默认四项不物化 → 界面保存真实 KV → 删光空组墓碑不回填", async () => {
-    const studentCookie = env.studentCookie("student-route");
-    installV3FetchStub(env, studentCookie);
-    renderWithClient(<StudentQuickButtonsSection />, newClient());
-
-    expect(await screen.findByLabelText("第 1 项按钮名称")).toHaveValue(
-      "启发下一步",
-    );
-    expect(
-      env.db
-        .prepare(
-          `SELECT value_json FROM host_kv_prefs
-           WHERE namespace_id = ? AND scope_id = ? AND pref_key = 'student_ai_quick_buttons'`,
-        )
-        .get(env.namespaceId, "student-route"),
-    ).toBeUndefined();
-
-    fireEvent.change(screen.getByLabelText("第 1 项按钮名称"), {
-      target: { value: "联调按钮" },
-    });
-    fireEvent.click(screen.getByLabelText("第 2 项启用"));
-    fireEvent.click(screen.getByRole("button", { name: "保存快捷按钮" }));
-    await waitFor(() =>
-      expect(screen.getByRole("status")).toHaveTextContent("更改已保存"),
-    );
-
-    const savedRow = kvRowSchema.parse(
-      env.db
-        .prepare(
-          `SELECT value_json FROM host_kv_prefs
-           WHERE namespace_id = ? AND scope_id = ? AND pref_key = 'student_ai_quick_buttons'`,
-        )
-        .get(env.namespaceId, "student-route"),
-    );
-    const saved = studentQuickButtonsPutRequestSchema.parse({
-      buttons: JSON.parse(savedRow.value_json),
-    });
-    expect(saved.buttons.map((button) => button.name)).toEqual([
-      "联调按钮",
-      "查当前步骤",
-      "讲核心概念",
-      "完整拆解",
-    ]);
-    expect(saved.buttons[1]?.enabled).toBe(false);
-
-    for (let index = 4; index >= 1; index -= 1) {
-      fireEvent.click(screen.getByLabelText(`第 ${index} 项删除`));
-    }
-    fireEvent.click(screen.getByRole("button", { name: "保存快捷按钮" }));
-    expect(
-      await screen.findByText(/没有快捷按钮也可以直接输入问题/u),
-    ).toBeInTheDocument();
-
-    const refetch = await env.app.request("/api/student/ai/quick-buttons", {
-      headers: { cookie: studentCookie },
-    });
-    expect(
-      quickButtonsShellSchema.parse(await refetch.json()).data.buttons,
-    ).toEqual([]);
   });
 });

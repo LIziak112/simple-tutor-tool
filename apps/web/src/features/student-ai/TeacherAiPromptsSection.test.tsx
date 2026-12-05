@@ -10,16 +10,6 @@ import {
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { TeacherAiPromptsSection } from "./TeacherAiPromptsSection";
 
-/**
- * 教师设置「AI 提示词」区组件测试（hall-9533）：
- * - 默认回显（正文=默认正文、无「已自定义」标记）；
- * - 编辑后保存只带变化槽位，保存成功清脏提示「已保存」；
- * - 「恢复默认」+ 保存 → 提交 null（删覆盖行）；
- * - 409 AI_SETTINGS_STALE 显示冲突、显式「放弃本地更改并重新加载」后重取；
- * - 空正文槽位禁用保存并提示。
- * API 层 mock；真实路由链路在服务端 route 测试覆盖。
- */
-
 vi.mock("@/test/api-mock-seam", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
@@ -67,7 +57,6 @@ function settingsData(
   ];
   return {
     slots: list,
-    // 组锚点 = 各行最大 updatedAt（与服务端「MAX(updated_at)」口径一致）
     updatedAt: list.reduce<string>(
       (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
       UNSET,
@@ -88,7 +77,7 @@ async function renderSection(
     </QueryClientProvider>,
   );
   await screen.findByText("AI 出题助手");
-  for (const title of ["AI 出题助手", "学情数据包", "单题复习包"])
+  for (const title of ["AI 出题助手", "学情数据包"])
     fireEvent.click(screen.getByText(title));
   return view;
 }
@@ -99,7 +88,7 @@ beforeEach(() => {
 });
 
 describe("TeacherAiPromptsSection", () => {
-  it("默认回显：正文=默认正文、无已自定义标记、分组标题齐全", async () => {
+  it("默认回显：仅展示 AI 出题助手与学情数据包，隐藏未实现的单题复习包分组", async () => {
     await renderSection();
     const intro = await screen.findByLabelText(
       "标题-content-ai-instruction提示词正文",
@@ -108,7 +97,10 @@ describe("TeacherAiPromptsSection", () => {
     expect(screen.queryByText("已自定义")).not.toBeInTheDocument();
     expect(screen.getByText("AI 出题助手")).toBeInTheDocument();
     expect(screen.getByText("学情数据包")).toBeInTheDocument();
-    expect(screen.getByText("单题复习包")).toBeInTheDocument();
+    expect(screen.queryByText("单题复习包")).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("标题-review-pack-teacher提示词正文"),
+    ).not.toBeInTheDocument();
   });
 
   it("编辑后保存只带变化槽位；成功后清脏并提示已保存", async () => {
@@ -159,7 +151,6 @@ describe("TeacherAiPromptsSection", () => {
       "标题-content-ai-instruction提示词正文",
     );
     expect(intro).toHaveValue("已自定义的开场");
-    // 前 8 个恢复默认按钮中第一个属于出题助手槽位（每槽位各一个）
     fireEvent.click(
       screen.getAllByRole("button", { name: /恢复默认/ })[0] as HTMLElement,
     );

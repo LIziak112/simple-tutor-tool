@@ -1,14 +1,13 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
-  DEFAULT_INK_PROFILE_CONFIG, DEFAULT_QUICK_BUTTONS,
-  type AdminTeacherSummary, type InkProfile, type StudentQuickButtonsData,
+  DEFAULT_INK_PROFILE_CONFIG,
+  type AdminTeacherSummary, type InkProfile,
 } from '@tutor/contract';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AiConnectionManager } from '@/features/student-ai/AiConnectionManager';
-import { StudentQuickButtonsSection } from '@/features/student-ai/StudentQuickButtonsSection';
 import { TeacherAiSettingsSection } from '@/features/student-ai/TeacherAiSettingsSection';
 import InkFeelPage from '@/pages/InkFeelPage';
 import { AdminTeachersPage } from '@/pages/admin/AdminTeachersPage';
@@ -115,47 +114,38 @@ describe('PR229 管理偏好、AI 策略诊断与 PR236 导入规范前端集成
     expect(screen.queryByTestId('one-time-password')).toBeNull();
   });
 
-  it('手写偏好与学生快捷按钮双窗口并发编辑触发 409 时保留本地草稿，重载后可继续保存', async () => {
+  it('学生手写偏好双窗口并发编辑触发 409 时保留本地草稿，重载后可继续保存', async () => {
     const profiles: InkProfile[] = [];
-    let quickButtonsState: StudentQuickButtonsData = { buttons: DEFAULT_QUICK_BUTTONS.map((btn) => ({ ...btn })), updatedAt: '2026-12-04T00:00:00.000Z' };
-    let quickRev = 1;
 
     vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
       const url = new URL(String(input), 'http://localhost');
       const method = init?.method ?? 'GET';
-      if (url.pathname === '/api/teacher/me') return okJson({ id: adminId, loginName: 'ink_teacher', accountKind: 'class', isAdmin: false, createdAt: nowIso });
-      if (url.pathname === '/api/teacher/ink-profiles' && method === 'GET') return okJson({ profiles });
-      if (url.pathname === '/api/teacher/ink-profiles' && method === 'POST') {
+      if (url.pathname === '/api/student/me') return okJson({ id: studentId, displayName: '试写学生', loginName: 'ink_student', linkEnabled: true, passwordEnabled: true, accountKind: 'class' });
+      if (url.pathname === '/api/student/ink-profiles' && method === 'GET') return okJson({ profiles });
+      if (url.pathname === '/api/student/ink-profiles' && method === 'POST') {
         const body = JSON.parse(String(init?.body)) as { name: string; config: InkProfile['config'] };
         const created: InkProfile = { id: '0199eeee-1111-4111-8111-111111111111', name: body.name, revision: 1, config: body.config ?? DEFAULT_INK_PROFILE_CONFIG, updatedAt: nowIso };
         profiles.push(created);
         return okJson(created, 201);
       }
-      if (/^\/api\/teacher\/ink-profiles\/[^/]+$/.test(url.pathname) && method === 'PUT') {
+      if (/^\/api\/student\/ink-profiles\/[^/]+$/.test(url.pathname) && method === 'PUT') {
         const body = JSON.parse(String(init?.body)) as { name: string; revision: number; config: InkProfile['config'] };
         const current = profiles[0];
         if (!current || body.revision !== current.revision) return Response.json({ ok: false, error: 'INK_PROFILE_STALE', message: '配置已在其他页面被修改，请重新载入后再保存' }, { status: 409 });
         profiles[0] = { ...current, name: body.name, config: body.config, revision: current.revision + 1 };
         return okJson(profiles[0]);
       }
-      if (url.pathname === '/api/student/ai/quick-buttons' && method === 'GET') return okJson(quickButtonsState);
-      if (url.pathname === '/api/student/ai/quick-buttons' && method === 'PUT') {
-        const body = JSON.parse(String(init?.body)) as { buttons: StudentQuickButtonsData['buttons']; baseUpdatedAt: string };
-        if (body.baseUpdatedAt !== quickButtonsState.updatedAt) return Response.json({ ok: false, error: 'AI_SETTINGS_STALE', message: '快捷按钮已在其他页面被修改' }, { status: 409 });
-        quickButtonsState = { buttons: body.buttons, updatedAt: `2026-12-04T00:00:0${quickRev++}.000Z` };
-        return okJson(quickButtonsState);
-      }
       throw new Error(`Unexpected fetch: ${method} ${url.pathname}`);
     }));
 
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
-    const winNew = renderPortalNode('teacher', '/t/ink-feel', <InkFeelPage />);
+    const winNew = renderPortalNode('student', '/s/settings/ink-feel', <InkFeelPage />);
     const newName = await within(winNew.container).findByLabelText('配置名称');
     fireEvent.change(newName, { target: { value: '浏览器起点笔' } });
     fireEvent.click(within(winNew.container).getByRole('button', { name: '保存为新配置' }));
     expect(await within(winNew.container).findByRole('button', { name: '保存修改' })).toBeVisible();
 
-    const winOld = renderPortalNode('teacher', '/t/ink-feel', <InkFeelPage />);
+    const winOld = renderPortalNode('student', '/s/settings/ink-feel', <InkFeelPage />);
     const oldName = await within(winOld.container).findByLabelText('配置名称');
     await waitFor(() => expect(oldName).toHaveValue('浏览器起点笔'));
 
@@ -176,27 +166,6 @@ describe('PR229 管理偏好、AI 策略诊断与 PR236 导入规范前端集成
     await waitFor(() => expect(profiles[0]?.revision).toBe(3));
     expect(profiles[0]?.name).toBe('重载后修改笔');
     winNew.unmount(); winOld.unmount();
-
-    const btnNew = renderPortalNode('student', '/s/settings', <StudentQuickButtonsSection />);
-    const btnOld = renderPortalNode('student', '/s/settings', <StudentQuickButtonsSection />);
-    const newInput = await within(btnNew.container).findByLabelText('第 1 项按钮名称');
-    const oldInput = await within(btnOld.container).findByLabelText('第 1 项按钮名称');
-
-    fireEvent.change(oldInput, { target: { value: '旧窗口草稿' } });
-    fireEvent.change(newInput, { target: { value: '新窗口内容' } });
-    fireEvent.click(within(btnNew.container).getByRole('button', { name: '保存快捷按钮' }));
-    await waitFor(() => expect(quickButtonsState.buttons[0]?.name).toBe('新窗口内容'));
-
-    fireEvent.click(within(btnOld.container).getByRole('button', { name: '保存快捷按钮' }));
-    expect(await within(btnOld.container).findByRole('alert')).toHaveTextContent('已在其他页面被修改');
-    expect(oldInput).toHaveValue('旧窗口草稿');
-
-    fireEvent.click(within(btnOld.container).getByRole('button', { name: '放弃本地更改并重新加载' }));
-    await waitFor(() => expect(oldInput).toHaveValue('新窗口内容'));
-    fireEvent.change(oldInput, { target: { value: '重载后修改' } });
-    fireEvent.click(within(btnOld.container).getByRole('button', { name: '保存快捷按钮' }));
-    await waitFor(() => expect(quickButtonsState.buttons[0]?.name).toBe('重载后修改'));
-    btnNew.unmount(); btnOld.unmount();
   });
 
   it('覆盖教师 AI 策略单选/学生级覆盖以及学生 AI 连接模型下拉探测且不触发多余保存请求', async () => {
