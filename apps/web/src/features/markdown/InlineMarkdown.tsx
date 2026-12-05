@@ -152,7 +152,7 @@ const inlineComponents = {
   "directive-container": InlineDirectiveHost,
   "directive-leaf": InlineDirectiveHost,
   "directive-text": DirectiveTextHost,
-} as unknown as Components;
+} satisfies Components;
 
 /** 相同属性不重复解析（React 默认属性比较）。 */
 export const InlineMarkdown = memo(function InlineMarkdown({

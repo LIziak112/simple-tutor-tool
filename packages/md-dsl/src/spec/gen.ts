@@ -40,10 +40,19 @@ interface ZodDefView {
   readonly innerType?: unknown;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
 function defOf(schema: z.ZodType): ZodDefView | undefined {
-  return (
-    schema as unknown as { readonly _zod?: { readonly def?: ZodDefView } }
-  )._zod?.def;
+  if (!isRecord(schema) || !isRecord(schema["_zod"])) return undefined;
+  const rawDef = schema["_zod"]["def"];
+  if (!isRecord(rawDef)) return undefined;
+  return {
+    ...(typeof rawDef["type"] === "string" ? { type: rawDef["type"] } : {}),
+    ...("defaultValue" in rawDef ? { defaultValue: rawDef["defaultValue"] } : {}),
+    ...("innerType" in rawDef ? { innerType: rawDef["innerType"] } : {}),
+  };
 }
 
 function isZodType(value: unknown): value is z.ZodType {
@@ -155,13 +164,13 @@ function escapeCell(text: string): string {
 function businessShape(
   def: RegisteredDirective,
 ): Readonly<Record<string, z.ZodType>> {
-  const shape = (
-    def.attrs as unknown as {
-      readonly shape?: Readonly<Record<string, z.ZodType>>;
-    }
-  ).shape;
-  const entries = Object.entries(shape ?? {}).filter(
-    ([key]) => key !== "id" && key !== "class",
+  const rawShape =
+    isRecord(def.attrs) && isRecord(def.attrs["shape"])
+      ? def.attrs["shape"]
+      : {};
+  const entries = Object.entries(rawShape).filter(
+    (entry): entry is [string, z.ZodType] =>
+      entry[0] !== "id" && entry[0] !== "class" && isZodType(entry[1]),
   );
   return Object.fromEntries(entries);
 }

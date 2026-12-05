@@ -422,8 +422,11 @@ function isMissingValue(value: string | null | undefined): boolean {
  *  md-dsl 不直接依赖 zod 运行时：校验经注册表 definition.attrs.safeParse 完成，
  *  这里只结构收窄读 .shape（z.ZodType 未声明 shape，需经 unknown 桥接再收窄）。 */
 function attrKeys(schema: RegisteredDirective["attrs"]): string[] {
-  const shape = (schema as unknown as { readonly shape?: unknown }).shape;
-  if (shape !== undefined && typeof shape === "object" && shape !== null) {
+  const shape: unknown =
+    typeof schema === "object" && schema !== null && "shape" in schema
+      ? schema.shape
+      : undefined;
+  if (typeof shape === "object" && shape !== null) {
     return Object.keys(shape);
   }
   return [];

@@ -170,7 +170,12 @@ function buildPublicQuestionPayload(
   }
 
   // Enforce OwnClass fail-closed whitelist schema (`questionPublicSchema`)
-  return questionPublicSchema.parse(rawPublic) as unknown as Record<string, unknown>;
+  return toPlainRecord(questionPublicSchema.parse(rawPublic));
+}
+
+function toPlainRecord(value: object): Record<string, unknown> {
+  const entries: Array<[string, unknown]> = Object.entries(value);
+  return Object.fromEntries(entries);
 }
 
 export class OwnClassMdDslCompiler implements ContentCompiler {
@@ -232,7 +237,7 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
         kind: 'ownclass.material',
         visibility: 'public',
         ownerPrincipalId: input.ownerPrincipalId,
-        publicPayload: pubMat as unknown as Record<string, unknown>,
+        publicPayload: toPlainRecord(pubMat),
         restrictedAssetKeys: [],
         restrictedAssets: {},
         createdAt: input.nowIso,
@@ -263,7 +268,7 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
         kind: 'ownclass.group',
         visibility: 'public',
         ownerPrincipalId: input.ownerPrincipalId,
-        publicPayload: pubGrp as unknown as Record<string, unknown>,
+        publicPayload: toPlainRecord(pubGrp),
         restrictedAssetKeys: [],
         restrictedAssets: {},
         createdAt: input.nowIso,
@@ -351,7 +356,7 @@ export class OwnClassMdDslCompiler implements ContentCompiler {
               kind: 'ownclass.material',
               visibility: 'public',
               ownerPrincipalId: input.ownerPrincipalId,
-              publicPayload: pubSliced as unknown as Record<string, unknown>,
+              publicPayload: toPlainRecord(pubSliced),
               restrictedAssetKeys: [],
               restrictedAssets: {},
               createdAt: input.nowIso,

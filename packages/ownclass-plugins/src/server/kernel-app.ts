@@ -376,13 +376,13 @@ export class OwnClassKernelApp {
           const bodyRes = await readBody();
           if (!bodyRes.ok) return sendJson(bodyRes.status, { ok: false, error: { code: 'VALIDATION_FAILED', message: bodyRes.message, retryable: false } });
           const urlRunId = decodeURIComponent(cmdMatch[1]!);
-          const body = bodyRes.data as unknown as KernelCommand;
-          if (body.runId !== urlRunId) {
+          if (!isKernelCommandRecord(bodyRes.data) || bodyRes.data.runId !== urlRunId) {
             return sendJson(400, {
               ok: false,
               error: { code: 'VALIDATION_FAILED', message: 'URL runId does not match command.runId.', retryable: false },
             });
           }
+          const body: KernelCommand = bodyRes.data;
           const out =
             body.kind === 'submit_delivery'
               ? await this.submitAndAutoGrade(actor, body)
@@ -412,4 +412,12 @@ export class OwnClassKernelApp {
   close(): void {
     this.kernel.close();
   }
+}
+
+function isKernelCommandRecord(value: Record<string, unknown>): value is Record<string, unknown> & KernelCommand {
+  return (
+    typeof value['runId'] === 'string' &&
+    typeof value['kind'] === 'string' &&
+    typeof value['operationId'] === 'string'
+  );
 }

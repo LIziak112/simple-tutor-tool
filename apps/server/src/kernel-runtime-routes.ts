@@ -238,12 +238,34 @@ function isRegisteredKernelStart(value: unknown): value is RegisteredKernelStart
   return registeredStartSchema.safeParse(value).success;
 }
 
+const specPresetOptionsSchema = z.strictObject({
+  dueAt: z.string().optional(),
+  gracePeriodSeconds: z.number().finite().nonnegative().optional(),
+  denominatorPolicy: z.enum(['evaluated_only', 'all_required_nodes']).optional(),
+  progressiveHintAssetKeys: stringList.optional(),
+});
+
+type PublishSpecInput = Parameters<RestartableOwnClassKernel['app']['compileAndPublish']>[1];
+
+function toSpecPresetOptions(
+  raw: z.infer<typeof specPresetOptionsSchema>,
+): NonNullable<PublishSpecInput['presetOptions']> {
+  return {
+    ...(raw.dueAt !== undefined ? { dueAt: raw.dueAt } : {}),
+    ...(raw.gracePeriodSeconds !== undefined ? { gracePeriodSeconds: raw.gracePeriodSeconds } : {}),
+    ...(raw.denominatorPolicy !== undefined ? { denominatorPolicy: raw.denominatorPolicy } : {}),
+    ...(raw.progressiveHintAssetKeys !== undefined
+      ? { progressiveHintAssetKeys: raw.progressiveHintAssetKeys }
+      : {}),
+  };
+}
+
 const publishDocumentBodySchema = z.object({
   documentKind: z.string().trim().min(1).max(128),
   specId: z.string().trim().min(1).max(128).regex(KERNEL_ID_PATTERN),
   specVersion: z.string().trim().min(1).max(64),
   presetId: z.string().trim().min(1).max(128),
-  presetOptions: z.record(z.string(), z.unknown()).optional(),
+  presetOptions: specPresetOptionsSchema.optional(),
   source: z.unknown(),
 });
 
@@ -337,10 +359,15 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     if (!parsedPub.success) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: parsedPub.error.issues[0]?.message ?? 'Invalid publish payload.', retryable: false } }, 400);
     }
-    const out = await handle.app.compileAndPublish(
-      auth.actor,
-      parsedPub.data as unknown as Parameters<typeof handle.app.compileAndPublish>[1],
-    );
+    const { documentKind, specId, specVersion, presetId, presetOptions, source } = parsedPub.data;
+    const out = await handle.app.compileAndPublish(auth.actor, {
+      documentKind,
+      specId,
+      specVersion,
+      presetId,
+      source,
+      ...(presetOptions !== undefined ? { presetOptions: toSpecPresetOptions(presetOptions) } : {}),
+    });
     return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
   });
 

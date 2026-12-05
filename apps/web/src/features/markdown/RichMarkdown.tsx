@@ -43,11 +43,11 @@ export function compactInlineSource(md: string): string {
     .replace(DIRECTIVE_FENCE_LINE, "");
 }
 
-const directiveHostComponents = {
+const directiveHostComponents: Components = {
   "directive-container": DirectiveContainerHost,
   "directive-leaf": DirectiveLeafHost,
   "directive-text": DirectiveTextHost,
-} as unknown as Components;
+};
 
 export interface RichMarkdownProps {
   /** Markdown 原文（DSL v2：指令 + 数学 + GFM + frontmatter） */

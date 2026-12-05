@@ -8,6 +8,7 @@
     "dev:ink-feel": "node scripts/ink-feel-server.mjs",
     "build": "vite build",
     "preview": "vite preview",
+    "test": "vitest run --config vitest.config.ts",
     "typecheck": "node --max-old-space-size=4096 ../../node_modules/typescript/bin/tsc --noEmit -p tsconfig.app.json && node --max-old-space-size=4096 ../../node_modules/typescript/bin/tsc --noEmit -p tsconfig.feature-tests.json"
   },
   "dependencies": {

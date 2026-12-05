@@ -12,9 +12,9 @@ import { useReplayableCreate } from "@/lib/use-replayable-create";
 import type { WrongGroupMode } from "./wrong-questions-model";
 
 export interface WrongPracticeLaunchResult {
-  readonly id?: string | undefined;
-  readonly attemptId?: string | undefined;
-  readonly runId?: string | undefined;
+  readonly id?: string | null | undefined;
+  readonly attemptId?: string | null | undefined;
+  readonly runId?: string | null | undefined;
 }
 
 export function resolveWrongPracticeHref(
@@ -83,10 +83,7 @@ export function useWrongPracticeLauncher({
     },
     onSuccess: (attempt) => {
       void navigate(
-        resolveWrongPracticeHref(
-          routes,
-          attempt as unknown as WrongPracticeLaunchResult,
-        ),
+        resolveWrongPracticeHref(routes, attempt),
       );
     },
     onSettled: () => {

@@ -57,11 +57,11 @@ export function runTutorLint(argv: readonly string[], usage: string): never {
     });
   }
 
-  console.log(
-    renderReport(
+  process.stdout.write(
+    `${renderReport(
       results,
       process.stdout.isTTY === true && process.env.NO_COLOR === undefined,
-    ),
+    )}\n`,
   );
   process.exit(exitCodeFor(results));
 }

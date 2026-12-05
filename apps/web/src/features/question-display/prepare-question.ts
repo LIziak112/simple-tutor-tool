@@ -12,7 +12,7 @@ import {
 } from "@tutor/contract";
 import { processor } from "@tutor/md-dsl";
 import { blankSlotIdOf } from "@/features/markdown/directives/session-context";
-import type { MdNode } from "@/features/markdown/remark/mdast-interop";
+import { expectMdNode, type MdNode } from "@/features/markdown/remark/mdast-interop";
 import { remarkBlank } from "@/features/markdown/remark/remark-blank";
 import { remarkDirectiveHost } from "@/features/markdown/remark/remark-directive-host";
 
@@ -107,7 +107,7 @@ export const questionBindings = {
  */
 export function analyzeSlots(stemMd: string): readonly PublicSlot[] {
   // 渲染器使用最小AST结构；remark扩展节点的data类型通过此边界适配。
-  const tree = processor.parse(stemMd) as unknown as MdNode;
+  const tree = expectMdNode(processor.parse(stemMd));
   remarkBlank()(tree);
   remarkDirectiveHost()(tree);
   const slots: PublicSlot[] = [];

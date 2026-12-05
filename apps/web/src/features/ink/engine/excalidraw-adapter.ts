@@ -198,7 +198,7 @@ export function createExcalidrawSurface(
         // JSON 对象数组，此转换零运行时开销
         data: {
           scene: {
-            elements: [...lastElements] as unknown as Record<string, unknown>[],
+            elements: lastElements.map((el): Record<string, unknown> => Object.fromEntries(Object.entries(el))),
           },
         },
         updatedAt,

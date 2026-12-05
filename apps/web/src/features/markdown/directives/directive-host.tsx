@@ -151,22 +151,22 @@ const questionPlaceholderRenderer = withTypedAttrs(
 
 /** hast 元素（本层只读 properties 与 position） */
 interface HastElementLike {
-  tagName?: string;
-  properties?: Record<string, unknown>;
-  position?: HastPosition;
-  children?: unknown[];
+  tagName?: string | undefined;
+  properties?: Record<string, unknown> | undefined;
+  position?: HastPosition | undefined;
+  children?: unknown[] | undefined;
 }
 
 /** 宿主组件收到的 props（node 由 react-markdown 注入） */
 interface DirectiveHostProps {
-  node?: HastElementLike;
-  children?: ReactNode;
+  node?: HastElementLike | undefined;
+  children?: ReactNode | undefined;
 }
 
 /** hast 节点的 position 形态（只读偏移；sanitize 后保留） */
 interface HastPosition {
-  start?: { offset?: number };
-  end?: { offset?: number };
+  start?: { offset?: number | undefined } | undefined;
+  end?: { offset?: number | undefined } | undefined;
 }
 
 /** 从 hast properties 还原指令信息 */
@@ -260,6 +260,16 @@ function createDirectiveHost(inline: boolean) {
     ? "DirectiveTextHost"
     : "DirectiveBlockHost";
   return DirectiveHost;
+}
+
+declare module "react" {
+  namespace JSX {
+    interface IntrinsicElements {
+      "directive-container": { children?: import("react").ReactNode | undefined };
+      "directive-leaf": { children?: import("react").ReactNode | undefined };
+      "directive-text": { children?: import("react").ReactNode | undefined };
+    }
+  }
 }
 
 /** 容器指令（:::name … :::）的宿主组件 */
