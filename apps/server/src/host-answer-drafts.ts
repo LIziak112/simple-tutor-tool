@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { computeJcsDigest, type ActorContext, type CompiledSpec, type KernelCommand, type NodeSpec, type ProjectedView, type PublicContentItem, type RunAnchor, type RunId, type SlotId } from '@learning-kernel/core';
-import { deriveInkArtifactId, type RestartableOwnClassKernel } from '@ownclass/plugins';
+import { computeInkPayloadDigest, deriveInkArtifactId, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import { dispatchIsAnswered, kernelAnswerDraftSchema, parseFrozenKernelInkDraft, parseKernelInkDraftString, questionPublicSchema, serializeKernelInkDoc, studentAnswerFromScalar, type KernelAnswerDraft, type WriteKernelAnswerDraft } from '@tutor/contract';
 import { inkArtifactRefSchema } from './host-submitted-evidence.js';
 
@@ -100,7 +100,8 @@ function draftEligibleForGrace(
     }
     const doc = parseKernelInkDraftString(stored.draft.value);
     const artifact = doc && serializeKernelInkDoc(doc);
-    return artifact ? { kind: 'ink' as const, contentHash: computeJcsDigest(artifact) } : undefined;
+    const contentHash = artifact ? computeInkPayloadDigest(artifact) : undefined;
+    return contentHash ? { kind: 'ink' as const, contentHash } : undefined;
   }
   if (!scalar) return undefined;
   const ref = slot?.itemRef;
