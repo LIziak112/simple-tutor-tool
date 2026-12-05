@@ -6,6 +6,8 @@ import {
   learningContextRequestSchema,
   learningContextSchema,
   lessonRestartRequestSchema,
+  practiceWorkflowStartOptionsFields,
+  rejectFeedbackModeWithoutVersion,
   studentAttemptContextSchema,
   studentLectureDetailQuerySchema,
   studentQuestionReviewFactsSchema,
@@ -41,6 +43,17 @@ const courseAttemptRunRequestSchema = z
     runId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/),
   })
   .strict();
+const courseUnitAttemptRequestSchema = z
+  .object(practiceWorkflowStartOptionsFields)
+  .strict()
+  .superRefine(rejectFeedbackModeWithoutVersion);
+const courseUnitRedoRequestSchema = z
+  .object({
+    runId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/),
+    ...practiceWorkflowStartOptionsFields,
+  })
+  .strict()
+  .superRefine(rejectFeedbackModeWithoutVersion);
 
 export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLearningService {
   const {
@@ -137,14 +150,19 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     ensureStageCSchema(getDb());
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const parsed = courseAttemptRequestSchema.safeParse(body.data);
+    const parsed = courseUnitAttemptRequestSchema.safeParse(body.data);
     if (!parsed.success) {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '课程练习启动参数无效。' }, 400);
     }
     try {
       return c.json({
         ok: true,
-        data: await courseLearning.openUnit(auth.actor, c.req.param('courseId'), c.req.param('unitId')),
+        data: await courseLearning.openUnit(
+          auth.actor,
+          c.req.param('courseId'),
+          c.req.param('unitId'),
+          parsed.data.feedbackMode,
+        ),
       });
     } catch (error) {
       if (error instanceof CourseLearningError) {
@@ -188,7 +206,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     ensureStageCSchema(getDb());
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const parsed = courseAttemptRunRequestSchema.safeParse(body.data);
+    const parsed = courseUnitRedoRequestSchema.safeParse(body.data);
     if (!parsed.success) {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '课程练习重做参数无效。' }, 400);
     }
@@ -200,6 +218,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
           c.req.param('courseId'),
           c.req.param('unitId'),
           parsed.data.runId,
+          parsed.data.feedbackMode,
         ),
       });
     } catch (error) {

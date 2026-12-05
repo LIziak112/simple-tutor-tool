@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { orderingReviewLocator } from './ordering-review-policy.js';
+import {
+  orderingReviewLocator,
+  readPracticeFeedbackSettings,
+  resolvePracticeFeedbackMode,
+} from './ordering-review-policy.js';
 import type Database from 'better-sqlite3';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
@@ -115,7 +119,11 @@ export class WrongPracticeService {
         const origin = source.node.questionOrigin;
         origins.push({ nodeId: mapped, questionKey, unitId: origin.unitId, unitTitle: origin.unitTitle, revision: origin.revision, digest: computeJcsDigest(item.publicPayload) });
       }
-      const mode = input.feedbackMode ?? 'after_attempt';
+      const { feedbackMode: mode } = resolvePracticeFeedbackMode({
+        policy: readPracticeFeedbackSettings(db, actor.namespaceId).practiceFeedbackPolicy,
+        studentFeedbackMode: input.feedbackMode,
+        fallbackMode: 'after_attempt',
+      });
       const preset = assignmentPreset(mode === 'per_question');
       const published = await this.deps.handle.app.kernel.registerSpec(this.author(actor), {
         schemaVersion: 1, namespaceId: actor.namespaceId, specId: spec, version, ephemeral: false, nodes,
@@ -174,12 +182,15 @@ export class WrongPracticeService {
     const awaitingOrderingMark = grades.some(grade => grade.isOrdering && grade.teacherMark === null && grade.autoCorrect === null);
     const stored = z.object({ scope_json: z.string().nullable() }).optional().parse(this.deps.getDb().prepare('SELECT scope_json FROM host_wrong_practice_operations WHERE namespace_id=? AND run_id=?').get(actor.namespaceId, row.run_id));
     const scope = stored?.scope_json ? wrongPracticeScopeSchema.parse(JSON.parse(stored.scope_json)) : undefined;
+    const allowPerQuestionFeedback =
+      row.feedback_mode === 'per_question' ||
+      readPracticeFeedbackSettings(this.deps.getDb(), actor.namespaceId).practiceFeedbackPolicy !== 'after_attempt';
     return { ...attemptStartDataSchema.parse({ id: runIdToUuid(row.run_id), sourceType: 'wrong', assignmentId: null, courseId: null, unitId: null, lectureId: null,
       attemptNo: row.attempt_no, status: !row.submitted_at ? 'draft' : summary && summary.breakdown.pendingEval === 0 && !awaitingOrderingMark ? 'graded' : 'submitted',
       startedAt: row.started_at, submittedAt: row.submitted_at, scoreAuto,
       wrongScopeLabel: scope ? wrongScopeLabelOf(scope) : null }),
       ...kernelAssignmentAttemptSchema.parse({ attemptId: runIdToUuid(row.run_id), runId: row.run_id, attemptNo: row.attempt_no, submittedAt: row.submitted_at,
-        feedbackMode: row.feedback_mode, allowPerQuestionFeedback: true, allowedActions: { submit: !row.submitted_at && view.runCompleted, redo: false } }), view };
+        feedbackMode: row.feedback_mode, allowPerQuestionFeedback, allowedActions: { submit: !row.submitted_at && view.runCompleted, redo: false } }), view };
   }
 
   async detail(actor: ActorContext, reference: string) {

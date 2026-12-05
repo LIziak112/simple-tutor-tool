@@ -1,11 +1,12 @@
 /**
- * Host Lesson Policy, 5-Gate Pre-Submit Hint Projection & Course Attempt Metrics
+ * Host Lesson & Course Unit Presets, 5-Gate Pre-Submit Hint Projection & Course Attempt Metrics
  *
- * Isolates interactive lesson (`kind: lesson`) policy semantics from ordinary blind
- * course exams (`timed_exam` / `after_attempt`), projects unlocked `:::hint` scaffolds
- * safely before first delivery without touching locked kernel files, and computes
- * released `resultCounts` / summary metrics for course & lesson landing surfaces.
+ * Isolates interactive lesson (`kind: lesson`) policy semantics from ordinary course
+ * practice units (`host.course_unit_blind` / `host.course_unit_instant`), projects
+ * unlocked `:::hint` scaffolds safely before first delivery without touching locked kernel
+ * files, and computes released `resultCounts` / summary metrics for course & lesson surfaces.
  */
+import type Database from 'better-sqlite3';
 import {
   isBlindFeedbackPolicy,
   isFeedbackReleased,
@@ -21,12 +22,21 @@ import type { RestartableOwnClassKernel, SpecPreset } from '@ownclass/plugins';
 import {
   questionPublicSchema,
   type AttemptResultCounts,
+  type PracticeFeedbackMode,
   type StudentUnitAttemptSummary,
 } from '@tutor/contract';
+import { lintDocument } from '@tutor/md-dsl';
 import { readReleasedHistoricalReview } from './learning-review-projection.js';
-import { effectiveOrderingQuestion, isOrderingQuestion } from './ordering-review-policy.js';
+import {
+  effectiveOrderingQuestion,
+  isOrderingQuestion,
+  readPracticeFeedbackSettings,
+  resolvePracticeFeedbackMode,
+} from './ordering-review-policy.js';
 
 export const HOST_LESSON_PRESET_ID = 'host.lesson';
+export const HOST_COURSE_UNIT_BLIND_PRESET_ID = 'host.course_unit_blind';
+export const HOST_COURSE_UNIT_INSTANT_PRESET_ID = 'host.course_unit_instant';
 
 const LESSON_HINT_ASSET_KEYS = [
   'hint_1',
@@ -92,6 +102,67 @@ export function buildHostLessonPreset(): SpecPreset {
       timing: { mode: 'none' },
     }),
   };
+}
+
+export function buildHostCourseUnitPreset(perQuestion: boolean): SpecPreset {
+  return {
+    presetId: perQuestion ? HOST_COURSE_UNIT_INSTANT_PRESET_ID : HOST_COURSE_UNIT_BLIND_PRESET_ID,
+    description: 'Host-owned course practice unit with post-release answer/solution and ordering self-review support',
+    lockedPolicyKeys: ['retry', 'reveal', 'feedback', 'rollup'],
+    startRunOverridableKeys: ['timing'],
+    maxDisclosableAssetKeys: ['answer', 'solution'],
+    buildPolicies: () => ({
+      retry: {
+        maxAttempts: 1,
+        lockOn: ['any_submit'],
+        allowAmendOnIncomplete: false,
+        maxAmendmentsPerAttempt: 0,
+        allowPostRevealPractice: false,
+      },
+      reveal: {
+        allowWhen: 'never',
+        allowHintBeforeSubmit: false,
+        allowedScaffolds: [],
+      },
+      feedback: {
+        mode: perQuestion ? 'immediate_full' : 'manual_release',
+        allowPerNodeBreakdown: perQuestion,
+        onWrongOrIncomplete: {
+          verdictFields: ['outcome', 'score'],
+          assetKeys: ['answer', 'solution'],
+        },
+        onCorrectOrRevealed: {
+          verdictFields: ['outcome', 'score'],
+          assetKeys: ['answer', 'solution'],
+        },
+      },
+      rollup: {
+        lanePrecedence: ['manual', 'ta', 'auto', 'self'],
+        objectiveLanes: ['manual', 'ta', 'auto'],
+        excludeSelfAuthoredFromObjective: true,
+        fallbackToSelfAuthoredOnRevoke: false,
+        unitAggregation: 'all_correct',
+        attemptAggregation: 'first_attempt',
+        summaryBasis: 'objective_only',
+        denominatorPolicy: 'all_required_nodes',
+      },
+      timing: { mode: 'none' },
+    }),
+  };
+}
+
+export function resolveCourseUnitAttemptMode(
+  db: Database.Database,
+  namespaceId: string,
+  unitMarkdown: string,
+  requestedFeedbackMode?: PracticeFeedbackMode | undefined,
+): PracticeFeedbackMode {
+  const recommended = lintDocument(unitMarkdown).parsed.frontmatter?.practice?.feedback;
+  return resolvePracticeFeedbackMode({
+    policy: readPracticeFeedbackSettings(db, namespaceId).practiceFeedbackPolicy,
+    studentFeedbackMode: requestedFeedbackMode,
+    fallbackMode: recommended ?? 'after_attempt',
+  }).feedbackMode;
 }
 
 export function isCourseRunSubmittable(view: ProjectedView): boolean {

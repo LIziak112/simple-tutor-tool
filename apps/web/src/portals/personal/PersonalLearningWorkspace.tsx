@@ -15,6 +15,7 @@ import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { workflowStartOptions } from "@/features/practice-prefs/practice-preference-store";
 import { type PortalRoutes, usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { AttemptReviewFacts } from "@/features/student/AttemptReviewFacts";
 import { recordsReturnTarget } from "@/features/student/record-review-navigation";
@@ -48,13 +49,26 @@ const unitEndpoint = (courseId: string, unitId: string) =>
   `/api/student/courses/${encodeURIComponent(courseId)}/units/${encodeURIComponent(unitId)}`;
 
 function courseAction(
-  endpoint: string, action: "attempt" | "submit" | "redo", signal: AbortSignal, runId?: string, querySuffix = "",
+  endpoint: string,
+  action: "attempt" | "submit" | "redo",
+  signal: AbortSignal,
+  runId?: string,
+  querySuffix = "",
+  usePracticeWorkflow = false,
 ) {
+  const workflowBody =
+    usePracticeWorkflow && (action === "attempt" || action === "redo")
+      ? workflowStartOptions()
+      : {};
+  const payload =
+    runId === undefined ? workflowBody : { runId, ...workflowBody };
   return callApiData(kernelAssignmentAttemptSchema, () =>
     fetch(`${endpoint}/${action}${querySuffix}`, {
-      credentials: "include", method: "POST", signal,
+      credentials: "include",
+      method: "POST",
+      signal,
       headers: { ...studentHeaders, "content-type": "application/json" },
-      body: JSON.stringify(runId === undefined ? {} : { runId }),
+      body: JSON.stringify(payload),
     }),
   );
 }
@@ -70,10 +84,27 @@ function wrongPracticeAction(runId: string, submit: boolean, signal: AbortSignal
 }
 
 function PersonalRun({
-  runId, attemptId, title, submitted, backHref, backLabel, endpoint, querySuffix = "", onSubmitted, onRedo,
+  runId,
+  attemptId,
+  title,
+  submitted,
+  backHref,
+  backLabel,
+  endpoint,
+  querySuffix = "",
+  usePracticeWorkflow = false,
+  onSubmitted,
+  onRedo,
 }: {
-  runId: string; attemptId: string; title: string; submitted: boolean;
-  backHref: string; backLabel: string; endpoint?: string | undefined; querySuffix?: string | undefined;
+  runId: string;
+  attemptId: string;
+  title: string;
+  submitted: boolean;
+  backHref: string;
+  backLabel: string;
+  endpoint?: string | undefined;
+  querySuffix?: string | undefined;
+  usePracticeWorkflow?: boolean | undefined;
   onSubmitted: (attempt: KernelAssignmentAttempt) => void;
   onRedo?: ((attempt: KernelAssignmentAttempt) => void) | undefined;
 }) {
@@ -90,11 +121,20 @@ function PersonalRun({
     },
   });
   const submit = useMutation({
-    mutationFn: (courseEndpoint: string) => courseAction(courseEndpoint, "submit", signal, runId, querySuffix),
+    mutationFn: (courseEndpoint: string) =>
+      courseAction(courseEndpoint, "submit", signal, runId, querySuffix, false),
     onSuccess: onSubmitted,
   });
   const redo = useMutation({
-    mutationFn: (courseEndpoint: string) => courseAction(courseEndpoint, "redo", signal, runId, querySuffix),
+    mutationFn: (courseEndpoint: string) =>
+      courseAction(
+        courseEndpoint,
+        "redo",
+        signal,
+        runId,
+        querySuffix,
+        usePracticeWorkflow,
+      ),
     onSuccess: (next) => onRedo?.(next),
   });
   const actionError = submit.error ?? redo.error ?? view.error;
@@ -221,12 +261,15 @@ function CourseEntry({ courseId, unitId, backHref }: { courseId: string; unitId:
     void cache.invalidateQueries({ queryKey: studentCoursesKey });
     void cache.invalidateQueries({ queryKey: ["student", "records"] });
   }
-  const open = useMutation({ mutationFn: () => courseAction(endpoint, "attempt", signal), onSuccess: accept });
+  const open = useMutation({
+    mutationFn: () => courseAction(endpoint, "attempt", signal, undefined, "", true),
+    onSuccess: accept,
+  });
   if (run && item) {
     return (
       <PersonalRun runId={run.runId} attemptId={run.attemptId} title={item.title}
         backHref={backHref} backLabel="返回课程目录" submitted={run.submittedAt !== null}
-        endpoint={endpoint} onSubmitted={accept} onRedo={accept} />
+        endpoint={endpoint} usePracticeWorkflow onSubmitted={accept} onRedo={accept} />
     );
   }
   return (
@@ -257,7 +300,7 @@ function lessonBackHref(routes: PortalRoutes, id: string, courseId: string | nul
   return routes.learning(courseId ? `courses/${encodeURIComponent(courseId)}` : "lectures");
 }
 
-function LessonErrorCard({ message, backHref }: { message: string; backHref: string }) {
+function LessonErrorCard({ message, backHref }: { message: backHref_type; backHref: string }) {
   return (
     <PageShellContainer width="reading" className="my-8 space-y-3 rounded-xl border border-[var(--status-danger-border)] bg-card p-6 text-sm shadow-[var(--card-shadow)]">
       <div className="font-medium text-destructive" role="alert">加载失败：{message}</div>
@@ -265,6 +308,7 @@ function LessonErrorCard({ message, backHref }: { message: string; backHref: str
     </PageShellContainer>
   );
 }
+type backHref_type = string;
 
 function LessonRunFooter({
   attempt, busy, errorMessage, onAct,
@@ -415,7 +459,8 @@ export function PersonalAttemptReviewPage() {
       <AttemptReviewFacts key={`facts:${record.attemptId}`} attemptId={record.attemptId} />
       <PersonalRun key={`course:${record.attemptId}`} runId={runId} attemptId={record.attemptId}
         title={title} submitted={record.submittedAt !== null} backHref={fallbackBackHref} backLabel="返回记录"
-        endpoint={endpoint} querySuffix={querySuffix} onSubmitted={refreshAfterSubmit}
+        endpoint={endpoint} querySuffix={querySuffix} usePracticeWorkflow={Boolean(!record.lectureId)}
+        onSubmitted={refreshAfterSubmit}
         onRedo={endpoint ? (next) => {
           void cache.invalidateQueries({ queryKey: studentCoursesKey });
           void cache.invalidateQueries({ queryKey: ["student", "records"] });

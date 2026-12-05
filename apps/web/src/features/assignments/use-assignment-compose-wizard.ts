@@ -9,6 +9,7 @@ import {
   useLibraryUnits,
 } from "@/features/library/library-queries";
 import { useStudents } from "@/features/students/student-queries";
+import { usePracticeFeedbackSettings } from "@/features/teacher-settings/practice-feedback-queries";
 import { ApiError } from "@/lib/api-response";
 import { localInputToUtcIso } from "@/lib/time";
 import { useCheckAssignment, useCreateAssignment } from "./assignment-queries";
@@ -46,6 +47,7 @@ export function useAssignmentComposeWizard({
   const studentsQuery = useStudents(false);
   const foldersQuery = useLibraryFolders();
   const libraryUnitsQuery = useLibraryUnits({});
+  const practiceFeedbackQuery = usePracticeFeedbackSettings();
   const createMutation = useCreateAssignment();
   const checkMutation = useCheckAssignment();
 
@@ -61,8 +63,16 @@ export function useAssignmentComposeWizard({
   const [unitGrouping, setUnitGrouping] = useState<"separate" | "merged">(
     "separate",
   );
-  const [feedbackChoice, setFeedbackChoice] =
-    useState<WizardFeedbackChoice>("student_choice");
+  const defaultFeedbackChoice: WizardFeedbackChoice =
+    practiceFeedbackQuery.data?.practiceFeedbackPolicy === "after_attempt"
+      ? "after_submit"
+      : "student_choice";
+  const [manualFeedbackChoice, setManualFeedbackChoice] =
+    useState<WizardFeedbackChoice | null>(null);
+  const feedbackChoice = manualFeedbackChoice ?? defaultFeedbackChoice;
+  const setFeedbackChoice = (next: WizardFeedbackChoice) => {
+    setManualFeedbackChoice(next);
+  };
   const [allowRedo, setAllowRedo] = useState(true);
 
   const answerRelease =
@@ -166,7 +176,7 @@ export function useAssignmentComposeWizard({
     selectedUnitIds.length > 0 ||
     title.trim().length > 0 ||
     dueLocal.length > 0 ||
-    feedbackChoice !== "student_choice" ||
+    feedbackChoice !== defaultFeedbackChoice ||
     unitGrouping !== "separate";
 
   function requestClose(): void {

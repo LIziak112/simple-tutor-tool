@@ -2,11 +2,13 @@ import type Database from 'better-sqlite3';
 import type { ActorContext, ArtifactRef, NamespaceId, ProjectedView } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
-  LEARNING_PACK_MAX_BYTES, learningPackAliasOf, learningPackJsonSchema, learningPackV2JsonSchema,
+  LEARNING_PACK_MAX_BYTES, learningPackAliasOf, learningPackGoalPromptSlotKeyOf, learningPackJsonSchema, learningPackV2JsonSchema,
   renderLearningPackPrompt, type LearningPackExportRequest, type LearningPackPreviewData,
 } from '@tutor/contract';
 import { z } from 'zod';
+import { buildAiPromptSettings } from './host-account-preferences.js';
 import { publicStudentId } from './host-crypto-primitives.js';
+import { ensureStageCSchema } from './host-stagec-kv.js';
 import { submittedInkRefs } from './host-submitted-evidence.js';
 import type { LearningPackZipEntry } from './learning-pack-zip.js';
 import {
@@ -105,6 +107,7 @@ function validateScopeTargets(db: Database.Database, namespaceId: NamespaceId, r
 }
 
 function loadExportContext(db: Database.Database, namespaceId: NamespaceId, request: LearningPackExportRequest, generatedAt: string) {
+  ensureStageCSchema(db);
   const scopeCheck = validateScopeTargets(db, namespaceId, request);
   if (!scopeCheck.ok) return scopeCheck;
   const { allStudents, studentById, requestedIds, assignmentById } = scopeCheck.value;
@@ -322,11 +325,15 @@ function assemblePackFiles(input: {
   const { ctx, attempts, questions, lectureItems, evidenceItems, evidenceImages, extraFiles } = input;
   const { request, selectedStudents, generatedAt, asOf, from } = ctx;
   const summary = buildSummary(selectedStudents, attempts);
+  const goalSlotKey = learningPackGoalPromptSlotKeyOf(request.goal);
+  const goalSlot = buildAiPromptSettings(ctx.db, ctx.namespaceId, '__ns__', 'teacher').slots.find((s) => s.key === goalSlotKey);
   const prompt = renderLearningPackPrompt({
     goal: request.goal, lectures: request.modules.lectures.length > 0, questionLevel: request.modules.questions ?? null,
     responses: request.modules.responses, summaries: request.modules.summaries, ink: request.modules.ink,
     traces: request.modules.traces, evidence: request.modules.evidence, evidencePhases: request.modules.evidencePhases,
-    anonymized: request.privacy.anonymize, ...(request.customPrompt === undefined ? {} : { customPrompt: request.customPrompt }),
+    anonymized: request.privacy.anonymize,
+    ...(goalSlot?.isCustom ? { goalInstructionOverrideMd: goalSlot.body } : {}),
+    ...(request.customPrompt === undefined ? {} : { customPrompt: request.customPrompt }),
   });
   const summaryMd = renderSummaryMarkdown({ request, students: selectedStudents, summary, attempts, asOf });
   const schemaJson = request.packVersion === 2 ? learningPackV2JsonSchema() : learningPackJsonSchema();

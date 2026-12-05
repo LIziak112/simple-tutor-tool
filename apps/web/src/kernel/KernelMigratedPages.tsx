@@ -9,6 +9,7 @@ import { AttemptStickyActionBar } from "../components/patterns/AttemptStickyActi
 import { Badge } from "../components/ui/badge.js";
 import { Button } from "../components/ui/button.js";
 import { Skeleton } from "../components/ui/skeleton.js";
+import { workflowStartOptions } from "../features/practice-prefs/practice-preference-store.js";
 import { useStudentWorkspace } from "../features/student/student-workspace-layout.js";
 import { KernelRunPage } from "./KernelRunPage.js";
 
@@ -39,6 +40,7 @@ type CourseAttemptState =
 type KernelCourseRunPageProps = {
   readonly endpoint: string;
   readonly querySuffix?: string | undefined;
+  readonly usePracticeWorkflow?: boolean | undefined;
   readonly validIdentity: boolean;
   readonly missingIdentityMessage: string;
   readonly initializationFailureMessage: string;
@@ -52,6 +54,7 @@ type KernelCourseRunPageProps = {
 function KernelCourseRunPage({
   endpoint,
   querySuffix = "",
+  usePracticeWorkflow = false,
   validIdentity,
   missingIdentityMessage,
   initializationFailureMessage,
@@ -84,7 +87,7 @@ function KernelCourseRunPage({
       method: "POST",
       credentials: "include",
       headers: { "content-type": "application/json", "x-portal": "student" },
-      body: JSON.stringify({}),
+      body: JSON.stringify(usePracticeWorkflow ? workflowStartOptions() : {}),
       signal: ac.signal,
     })
       .then(readCourseAttempt)
@@ -108,6 +111,7 @@ function KernelCourseRunPage({
     initializationFailureMessage,
     missingIdentityMessage,
     querySuffix,
+    usePracticeWorkflow,
     validIdentity,
   ]);
 
@@ -181,7 +185,11 @@ function KernelCourseRunPage({
         method: "POST",
         credentials: "include",
         headers: { "content-type": "application/json", "x-portal": "student" },
-        body: JSON.stringify({ runId: attempt.runId }),
+        body: JSON.stringify(
+          usePracticeWorkflow
+            ? { runId: attempt.runId, ...workflowStartOptions() }
+            : { runId: attempt.runId },
+        ),
         signal: ac.signal,
       });
       const nextAttempt = await readCourseAttempt(response);
@@ -340,6 +348,7 @@ export function KernelStudentCourseUnitRunPage() {
   return (
     <KernelCourseRunPage
       endpoint={`/api/student/courses/${encodeURIComponent(id ?? "")}/units/${encodeURIComponent(unitId ?? "")}`}
+      usePracticeWorkflow
       validIdentity={Boolean(id && unitId)}
       missingIdentityMessage="缺少课程或练习 ID。"
       initializationFailureMessage="课程练习会话初始化失败。"

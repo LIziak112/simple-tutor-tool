@@ -20,15 +20,15 @@ const OPTIONS = [
   {
     value: "after_attempt" as const,
     label: "交卷后公布",
-    description: "学生可以选做题布局，反馈节奏固定为交卷后统一查看。",
+    description:
+      "新建的课程练习与错题重练固定为交卷后统一查看反馈；布置作业时也默认选中交卷后公布。",
   },
 ] as const;
 
 /**
- * 设置页「教学」分类的练习反馈默认策略区（M1b）：
- * 独立于 steps/ink 辅助能力开关；未配置（null）按「由学生选择」缺省展示——
- * 该缺省仅对新普通自由练习生效，不改历史作答。选择暂存、保存生效、
- * 重取不覆盖编辑、离开确认按 settings-navigation 既有方式。
+ * 设置页「教学」分类的练习反馈默认策略区：
+ * 未配置（null）按「由学生选择」缺省展示——仅对新开练习生效，不改历史作答。
+ * 选择暂存、保存生效、重取不覆盖编辑、离开确认按 settings-navigation 既有方式。
  */
 export function PracticeFeedbackSection({
   teacherId = "current",
@@ -38,7 +38,6 @@ export function PracticeFeedbackSection({
   const settingsQuery = usePracticeFeedbackSettings();
   const saveMutation = useSavePracticeFeedbackSettings();
   const loaded = settingsQuery.data?.practiceFeedbackPolicy;
-  // 未配置（null）的有效默认：由学生选择（仅对新普通自由练习生效）
   const { setDraft, checked, dirty } =
     useSettingsSectionDraft<TeacherPracticeFeedbackPolicy>(
       DRAFT_KEY,
@@ -47,7 +46,6 @@ export function PracticeFeedbackSection({
       (a, b) => a === b,
       "practice-feedback",
     );
-  // loaded 就绪后 checked 恒有值；?? 兜底仅为类型完备（加载中该区块不渲染）
   const selfReview = useSettingsSectionDraft<boolean>(
     SELF_REVIEW_DRAFT_KEY,
     teacherId,
@@ -134,7 +132,7 @@ export function PracticeFeedbackSection({
                 id="student-self-review-help"
                 className="mt-1 block max-w-[54ch] text-[0.8125rem] leading-relaxed text-muted-foreground"
               >
-                仅对新开的卷生效。关闭后，原自评题由老师批改，学生仍可查看按原规则公布的答案和解析。
+                仅对新开的练习与作业生效，作用于排序题（ordering）交卷后的对照自评；历史迁移作答保留原有自评记录。关闭后，排序题统一由老师批改，学生仍可查看按规则公布的答案和解析。
               </span>
             </span>
             <input
