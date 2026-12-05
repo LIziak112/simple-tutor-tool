@@ -9,6 +9,7 @@ import {
   type OperationId, type PrincipalId, type RunId, type SpecDocument, type SpecId, type SpecVersion,
 } from '@learning-kernel/core';
 import { readHistoricalGraceView } from './host-answer-drafts.js';
+import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 import type { RestartableOwnClassKernel, SpecPreset } from '@ownclass/plugins';
 import {
   assignmentCheckRequestSchema, assignmentCreateRequestSchema, assignmentListQuerySchema,
@@ -128,7 +129,7 @@ export class AssignmentService {
     const students = z.array(z.object({ student_id: z.string(), display_name: z.string(), added_at: z.string() })).parse(this.getDb().prepare(`SELECT r.student_id, s.display_name, r.added_at FROM host_assignment_students r JOIN host_students s ON s.student_id=r.student_id AND s.namespace_id=r.namespace_id WHERE r.namespace_id=? AND r.assignment_id=? AND r.removed_at IS NULL ORDER BY r.added_at,s.display_name`).all(actor.namespaceId, a.id));
     const roster = await Promise.all(students.map(async s => {
       const attempt = this.latest(actor.namespaceId, a.id, s.student_id);
-      return { studentId: publicStudentId(s.student_id), displayName: s.display_name, addedAt: s.added_at, status: await this.status(actor, attempt), attemptId: attempt ? publicStudentId(attempt.run_id) : null, runId: attempt?.run_id ?? null };
+      return { studentId: publicStudentId(s.student_id), displayName: s.display_name, addedAt: s.added_at, status: await this.status(actor, attempt), attemptId: attempt ? runIdToUuid(attempt.run_id) : null, runId: attempt?.run_id ?? null };
     }));
     const course = a.course_id ? z.object({ title: z.string() }).optional().parse(this.getDb().prepare('SELECT title FROM host_courses WHERE namespace_id=? AND course_id=?').get(actor.namespaceId, a.course_id)) : undefined;
     const summary = teacherAssignmentSchema.parse({
@@ -331,7 +332,7 @@ export class AssignmentService {
     await this.refreshRelease(actor, a, attempt);
     const view = await readHistoricalGraceView(this.handle, this.getDb(), actor, attempt.run_id);
     if (!view.ok) return fail(view.error.code, view.error.message);
-    return { attemptId: publicStudentId(attempt.run_id), runId: attempt.run_id, attemptNo: attempt.attempt_no, submittedAt: attempt.submitted_at,
+    return { attemptId: runIdToUuid(attempt.run_id), runId: attempt.run_id, attemptNo: attempt.attempt_no, submittedAt: attempt.submitted_at,
       feedbackMode: attempt.feedback_mode, allowPerQuestionFeedback: a.allow_per_question_feedback === 1,
       allowedActions: { submit: !attempt.submitted_at && view.value.runCompleted, redo: !!attempt.submitted_at && a.allow_redo === 1 }, view: view.value };
   }
@@ -381,10 +382,6 @@ export class AssignmentService {
   }
 }
 
-function publicStudentId(id: string): string {
-  if (z.uuid().safeParse(id).success) return id;
-  const h = hash(id); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
-}
 
 export function mountAssignmentRoutes(deps: {
   app: Hono;
