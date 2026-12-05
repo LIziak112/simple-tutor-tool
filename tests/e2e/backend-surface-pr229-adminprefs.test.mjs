@@ -54,9 +54,9 @@ test('#238 admin receipts match the roster and persisted teacher credentials', a
 
   const student = await env.student(admin);
   const ordinary = await env.teacher('admin_ordinary');
-  const sdkId = (await ordinary.data('/api/auth/me')).principalId;
+  const me = await ordinary.data('/api/teacher/me');
   const sdkTeacher = (await list()).find((row) => row.loginName === 'admin_ordinary');
-  assert.notEqual(sdkTeacher.id, sdkId);
+  assert.equal(sdkTeacher.id, me.id);
   const sdkRoute = teachers + '/' + sdkTeacher.id;
   assert.deepEqual(await admin.data(sdkRoute + '/enable', 'POST'), sdkTeacher);
   for (const actor of [student, ordinary]) {

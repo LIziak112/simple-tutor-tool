@@ -67,7 +67,7 @@ async function syntheticServer(t) {
   const teacher = session('teacher', setup.cookie);
   async function student(name) {
     const { student: created, linkToken } = await teacher.data('/api/teacher/students', 'POST', { displayName: name });
-    const login = await request('student', '/api/auth/student-link-login', 'POST', { loginToken: linkToken });
+    const login = await request('student', '/api/public/s/' + encodeURIComponent(linkToken), 'GET');
     assert.equal(login.status, 200);
     return { id: created.id, ...session('student', login.cookie) };
   }

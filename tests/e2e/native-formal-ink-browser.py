@@ -2,7 +2,7 @@
 
 import json
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -39,8 +39,8 @@ def check_formal_ink(browser, case):
                 route.continue_()
 
         context.route("**/*", route_handler)
-        login = context.request.post(
-            origin + "/api/auth/student-link-login", data={"loginToken": case["token"]},
+        login = context.request.get(
+            f"{origin}/api/public/s/{quote(case['token'], safe='')}",
         )
         assert login.ok, f"Synthetic login failed at {login.status}"
         page = context.new_page()
@@ -153,7 +153,7 @@ def check_durable_replay(browser, case):
                 response.url.endswith("/artifacts/freeze") and response.ok else None)
 
         def open_run(token, run_id):
-            login = context.request.post(origin + "/api/auth/student-link-login", data={"loginToken": token})
+            login = context.request.get(f"{origin}/api/public/s/{quote(token, safe='')}")
             assert login.ok, f"Synthetic login failed at {login.status}"
             page.goto(origin + "/s/runs/" + run_id)
 
@@ -275,8 +275,8 @@ def check_eraser_cancel(browser, case):
     try:
         context.route("**/*", lambda route: route.continue_()
                       if route.request.url.startswith(origin + "/") else route.abort())
-        assert context.request.post(
-            origin + "/api/auth/student-link-login", data={"loginToken": case["token"]},
+        assert context.request.get(
+            f"{origin}/api/public/s/{quote(case['token'], safe='')}",
         ).ok
         page = context.new_page()
         page.goto(origin + "/s/runs/" + case["runId"])

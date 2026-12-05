@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
+import { hashHostPassword } from '../../apps/server/dist/password-auth.js';
 
 test('Plane 2 Runtime Closed-Loop E2E: Outbox->Cognitive sync, memory user_edit & tombstone survival across restore rebuild, chat/trail/media pins, ITT HTTP loop, and zero-resurrection subject erasure', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-plane2-loop-'));
@@ -235,12 +236,16 @@ test('Plane 2 Runtime Closed-Loop E2E: Outbox->Cognitive sync, memory user_edit 
     assert.equal(pinCountAfter.value.count, 1);
 
     // 5. Full 4-DB Backup -> Subject Erasure of Student 2 -> Restore Old Backup!
-    const bakRes = await srv.app.request('/api/admin/backup', {
-      method: 'POST',
-      headers: teacherHeaders,
-      body: JSON.stringify({ filename: 'plane2_snap.db' }),
+    const adminPw = 'Synthetic-admin-123!';
+    const adminSalt = '0123456789abcdef0123456789abcdef';
+    srv.handle.app.kernel.store.db.prepare(
+      "INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at) VALUES ('teacher_admin', 'default', 'teacher', 'teacher_admin', ?, ?, 'Admin', '2026-11-26T00:00:00.000Z')"
+    ).run(adminSalt, hashHostPassword(adminPw, adminSalt));
+    const bakRes = await srv.app.request('http://localhost/api/teacher/backup/download', {
+      headers: { cookie: teacherHeaders.cookie, 'x-portal': 'teacher' },
     });
     assert.equal(bakRes.status, 200);
+    const bakZip = await bakRes.arrayBuffer();
 
     // Erase Student 2 via Authority Store (after backup was taken!)
     const eraseRes = await srv.app.request('/api/v3/authority/erasure', {
@@ -265,15 +270,16 @@ test('Plane 2 Runtime Closed-Loop E2E: Outbox->Cognitive sync, memory user_edit 
     await assertPurged();
 
     // Restore the OLD backup (which contained Student 2's data AND before Student 1's projection rebuild)
-    const restoreRes = await srv.app.request('/api/admin/restore', {
+    const restoreForm = new FormData();
+    restoreForm.set('password', adminPw);
+    restoreForm.set('zip', new File([bakZip], 'plane2_snap.zip', { type: 'application/zip' }));
+    const restoreRes = await srv.app.request('http://localhost/api/teacher/backup/restore', {
       method: 'POST',
-      headers: teacherHeaders,
-      body: JSON.stringify({ filename: 'plane2_snap.db' }),
+      headers: { cookie: teacherHeaders.cookie, 'x-portal': 'teacher' },
+      body: restoreForm,
     });
     assert.equal(restoreRes.status, 200);
-    const restoreJson = await restoreRes.json();
-    assert.equal(restoreJson.value.restoreIncarnation, 2);
-    assert.ok(restoreJson.value.replayedErasureCount >= 1);
+    assert.equal(srv.authorityStore.getCurrentIncarnation(), 2);
 
     // Verify Student 1's projections were rebuilt deterministically AND user_edit + user_delete_tombstone survived!
     const mem1PostRestore = await (await srv.app.request('/api/v3/cognitive/memories', { method: 'GET', headers: s1Headers })).json();

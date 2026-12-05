@@ -50,13 +50,13 @@ test('legacy settings and history reach v3 readers and reconciliation detects ed
     assert.equal(response.status, status, `${route} ${JSON.stringify(value)}`);
     return value.data ?? value.value;
   }
-  const registered = await raw('', '/api/auth/register-teacher', { username: 'migration_assets', password: 'Synthetic-only-123!', displayName: 'Asset teacher' });
+  const registered = await raw('', '/api/public/teacher/setup', { loginName: 'migration_assets', password: 'Synthetic-only-123!' });
   assert.equal(registered.status, 201);
   const teacherCookie = registered.headers.get('set-cookie').split(';')[0];
   const { subjectId: teacherId, namespaceId } = server.sessionStore.findByToken(teacherCookie.split('=')[1]);
   const created = await request(teacherCookie, '/api/teacher/students', { displayName: 'Asset student' }, 201);
   const studentId = created.student.id;
-  const login = await raw('', '/api/auth/student-link-login', { loginToken: created.linkToken });
+  const login = await raw('', '/api/public/s/' + encodeURIComponent(created.linkToken));
   assert.equal(login.status, 200);
   const studentCookie = login.headers.get('set-cookie').split(';')[0];
   const unit = await request(teacherCookie, '/api/teacher/import/commit', { markdown: `---

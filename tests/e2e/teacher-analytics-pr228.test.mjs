@@ -93,9 +93,11 @@ async function fixture(t) {
     return { role, cookie };
   }
   const teacherCredentials = new Map();
+  let hasTeacher = false;
   async function register(username) {
-    const credentials = { username, password: 'Synthetic-' + randomUUID() };
-    const session = await login('teacher', '/api/auth/register-teacher', { ...credentials, displayName: username }, 201);
+    const credentials = { loginName: username, password: 'Synthetic-' + randomUUID() };
+    const session = await login('teacher', hasTeacher ? '/api/public/teacher/register' : '/api/public/teacher/setup', credentials, 201);
+    hasTeacher = true;
     teacherCredentials.set(session, credentials);
     return session;
   }
@@ -103,7 +105,7 @@ async function fixture(t) {
   const studentTokens = new Map();
   async function learner(name, owner = teacher) {
     const { student, linkToken } = await api(owner, '/api/teacher/students', { displayName: name }, 201);
-    const session = await login('student', '/api/auth/student-link-login', { loginToken: linkToken });
+    const session = await login('student', '/api/public/s/' + encodeURIComponent(linkToken));
     const result = { id: student.id, ...session };
     studentTokens.set(result, linkToken);
     return result;
@@ -112,8 +114,8 @@ async function fixture(t) {
   async function renew(...sessions) {
     for (const session of sessions) {
       const fresh = session.role === 'teacher'
-        ? await login('teacher', '/api/auth/login', teacherCredentials.get(session))
-        : await login('student', '/api/auth/student-link-login', { loginToken: studentTokens.get(session) });
+        ? await login('teacher', '/api/public/teacher/login', teacherCredentials.get(session))
+        : await login('student', '/api/public/s/' + encodeURIComponent(studentTokens.get(session)));
       session.cookie = fresh.cookie;
     }
   }

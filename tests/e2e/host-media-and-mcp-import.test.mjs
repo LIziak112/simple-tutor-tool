@@ -44,13 +44,12 @@ async function createFixture(t) {
     return payload.data ?? payload.value;
   }
 
-  const reg = await server.app.request('http://localhost/api/auth/register-teacher', {
+  const reg = await server.app.request('http://localhost/api/public/teacher/setup', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      username: 'media_mcp_teacher',
+      loginName: 'media_mcp_teacher',
       password: 'Synthetic-only-123!',
-      displayName: 'Media Teacher',
     }),
   });
   assert.equal(reg.status, 201);
@@ -58,11 +57,7 @@ async function createFixture(t) {
   const { token: teacherToken } = await json(teacherCookie, '/api/teacher/api-token', {});
 
   const createdStudent = await json(teacherCookie, '/api/teacher/students', { displayName: 'Media Student' }, 201);
-  const stuLogin = await server.app.request('http://localhost/api/auth/student-link-login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ loginToken: createdStudent.linkToken }),
-  });
+  const stuLogin = await server.app.request('http://localhost/api/public/s/' + encodeURIComponent(createdStudent.linkToken));
   assert.equal(stuLogin.status, 200);
   const studentCookie = stuLogin.headers.get('set-cookie').split(';')[0];
 

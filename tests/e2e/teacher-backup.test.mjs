@@ -308,9 +308,7 @@ test('media uploaded after a backup survives failure after restored-tree activat
   const created = await f.call('/api/teacher/students', f.admin, { displayName: 'Rollback media learner' });
   assert.equal(created.status, 201);
   const student = (await created.json()).data;
-  const login = await f.server.app.request('http://localhost/api/auth/student-link-login', {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ loginToken: student.linkToken }),
-  });
+  const login = await f.server.app.request('http://localhost/api/public/s/' + encodeURIComponent(student.linkToken));
   assert.equal(login.status, 200);
   const cookie = login.headers.get('set-cookie').split(';')[0];
   const archive = await f.call('/api/teacher/backup/download');

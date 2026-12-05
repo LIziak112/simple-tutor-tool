@@ -64,9 +64,9 @@ test('W3-209 source-coordinate uses the exact third frozen question on a native 
   const student = (...args) => http('student', ...args);
   await teacher('/api/public/teacher/setup', { loginName: 'w3_source_teacher', password: 'Wave3-synthetic-' + randomUUID() }, { login: true });
   const learner = await teacher('/api/teacher/students', { displayName: '来源验收学生' });
-  await student('/api/auth/student-link-login', { loginToken: learner.linkToken }, { login: true });
+  await student('/api/public/s/' + encodeURIComponent(learner.linkToken), undefined, { login: true });
   const other = await teacher('/api/teacher/students', { displayName: '来源反例学生' });
-  await http('other', '/api/auth/student-link-login', { loginToken: other.linkToken }, { login: true });
+  await http('other', '/api/public/s/' + encodeURIComponent(other.linkToken), undefined, { login: true });
   const markdown = ['---', 'kind: practice', 'unit: source_control', '---', '',
     ...[1, 2, 3].map(n => `::::question{id=source_${n} type=choice difficulty=1}\n第 ${n} 题\n- [x] 甲\n- [ ] 乙\n::::`)].join('\n');
   const { unitId } = await teacher('/api/teacher/import/commit', { markdown });

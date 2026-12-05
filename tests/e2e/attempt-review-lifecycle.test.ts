@@ -41,7 +41,7 @@ async function fixture({ afterDue = false } = {}) {
   assert.equal(registered.status, 201); const teacherCookie = cookieOf(registered);
   async function createStudent(displayName: string): Promise<StudentFixture> {
     const student = await req(teacherCookie, '/api/teacher/students', { displayName }, 201);
-    const login = await raw('', '/api/auth/student-link-login', { loginToken: student.linkToken });
+    const login = await raw('', '/api/public/s/' + encodeURIComponent(student.linkToken));
     const cookie = cookieOf(login);
     const connection = await req(cookie, '/api/student/ai/connections', { channel: 'mcp' }, 201);
     return { id: student.student.id, cookie, token: connection.credential.token, connectionId: connection.connection.id };

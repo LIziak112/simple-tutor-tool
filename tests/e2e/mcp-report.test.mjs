@@ -22,23 +22,33 @@ async function fixture(t) {
     const res = await raw(cookie, url, data, method); const body = await res.json();
     assert.equal(res.status, status, url + ': ' + JSON.stringify(body)); return body.data ?? body.value;
   }
+  let adminCookiePromise;
+  function ensureAdmin() {
+    if (!adminCookiePromise) {
+      adminCookiePromise = (async () => {
+        const setup = await raw('', '/api/public/teacher/setup', { loginName: 'fixture_admin', password: 'Synthetic-only-123!' });
+        assert.equal(setup.status, 201);
+        return setup.headers.getSetCookie()[0].split(';')[0];
+      })();
+    }
+    return adminCookiePromise;
+  }
   async function teacher(name) {
-    const res = await raw('', '/api/auth/register-teacher', { username: name, password: 'Synthetic-only-123!', displayName: name });
+    await ensureAdmin();
+    const res = await raw('', '/api/public/teacher/register', { loginName: name, password: 'Synthetic-only-123!' });
     assert.equal(res.status, 201); const cookie = res.headers.get('set-cookie').split(';')[0];
     const { token } = await req(cookie, '/api/teacher/api-token', {});
     return { cookie, token };
   }
   async function student(tc, name) {
     const created = await req(tc, '/api/teacher/students', { displayName: name }, 201);
-    const res = await raw('', '/api/auth/student-link-login', { loginToken: created.linkToken });
+    const res = await raw('', '/api/public/s/' + encodeURIComponent(created.linkToken));
     assert.equal(res.status, 200);
     return { id: created.student.id, cookie: res.headers.get('set-cookie').split(';')[0] };
   }
   async function personal(name) {
     const password = 'Synthetic-only-123!';
-    const setup = await raw('', '/api/public/teacher/setup', { loginName: 'fixture_admin', password });
-    assert.equal(setup.status, 201);
-    const adminCookie = setup.headers.getSetCookie()[0].split(';')[0];
+    const adminCookie = await ensureAdmin();
     const inviteCode = randomUUID();
     await req(adminCookie, '/api/admin/settings', { personalInviteCode: inviteCode }, 200, 'PATCH');
     const registration = await raw('', '/api/public/personal/register', { loginName: name, password, inviteCode });
@@ -196,9 +206,11 @@ test('shared course commands preserve legacy HTTP, reject cycles and roll back m
   const read = () => f.call(teacher.token, 'get_course_catalog', { courseId: course.id });
   const folder = await command({ action: 'createFolder', title: 'Parent', parentId: null });
   const child = await command({ action: 'createFolder', title: 'Child', parentId: folder.id });
-  const legacy = await f.req(teacher.cookie, `/api/teacher/courses/${course.id}/items`, { itemType: 'unit', refId: unitId }, 201);
-  assert.equal(legacy.itemType, 'unit'); assert.equal(legacy.refId, unitId); assert.ok(legacy.createdAt);
-  await f.req(teacher.cookie, `/api/teacher/courses/${course.id}/items`, { itemType: 'unit', refId: unitId }, 409);
+  const addedBatch = await f.req(teacher.cookie, `/api/teacher/courses/${course.id}/items`, { items: [{ kind: 'unit', refId: unitId }], visible: true }, 201);
+  const legacy = addedBatch.added[0];
+  assert.equal(legacy.kind, 'unit'); assert.equal(legacy.refId, unitId);
+  const duplicateBatch = await f.req(teacher.cookie, `/api/teacher/courses/${course.id}/items`, { items: [{ kind: 'unit', refId: unitId }], visible: true }, 201);
+  assert.equal(duplicateBatch.added.length, 0); assert.equal(duplicateBatch.skipped.length, 1);
   await command({ action: 'rename', id: child.id, title: 'Renamed child' });
   await command({ action: 'setVisibility', ids: [legacy.id], visible: false });
   let catalog = await read(); assert.equal(catalog.items.find(row => row.id === child.id).title, 'Renamed child');
@@ -441,11 +453,17 @@ test('report subject erasure survives recovery of a pre-erasure backup', async t
   const ss = f.server().sessionStore.findByToken(learner.cookie.split('=')[1]);
   f.server().handle.app.kernel.store.db.prepare('INSERT INTO host_admin_accounts(account_id,granted_at) VALUES (?,?)').run(ts.subjectId, '2026-11-27T12:00:00Z');
   const opaque = f.server().handle.app.kernel.engine.ensurePrincipalOpaqueId(ss.namespaceId, ss.subjectId).actorOpaqueId;
-  await f.req(teacher.cookie, '/api/admin/backup', { filename: 'before-erasure.db' });
+  const backupRes = await f.raw(teacher.cookie, '/api/teacher/backup/download');
+  assert.equal(backupRes.status, 200);
+  const zipBytes = await backupRes.arrayBuffer();
   await f.req(teacher.cookie, '/api/v3/authority/erasure', { eraseOpId: 'mcp-report-erasure', scope: { scope: 'subject', learnerOpaqueId: opaque } });
   await f.req(teacher.cookie, `/api/teacher/reports/${saved.id}`, undefined, 404);
   await f.req(learner.cookie, '/api/student/reports', undefined, 401);
-  await f.req(teacher.cookie, '/api/admin/restore', { filename: 'before-erasure.db' });
+  const restoreForm = new FormData();
+  restoreForm.set('password', 'Synthetic-only-123!');
+  restoreForm.set('zip', new File([zipBytes], 'before-erasure.zip', { type: 'application/zip' }));
+  const restoreRes = await f.app().request('http://localhost/api/teacher/backup/restore', { method: 'POST', headers: { Cookie: teacher.cookie, 'x-portal': 'teacher' }, body: restoreForm });
+  assert.equal(restoreRes.status, 200, await restoreRes.clone().text());
   await f.req(teacher.cookie, `/api/teacher/reports/${saved.id}`, undefined, 404);
   await f.req(learner.cookie, '/api/student/reports', undefined, 401);
   f.restart();

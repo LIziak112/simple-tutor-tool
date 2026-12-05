@@ -76,14 +76,14 @@ test('Original TeacherLayout & StudentLayout shell auth contracts run natively o
     assert.equal(meTBody.ok, true);
     assert.equal(meTBody.data.loginName, 'teacher_one');
 
-    // 4. Create student via v3 /api/students, then login via original GET /api/public/s/:token
-    const stuCreate = await app.request('http://localhost/api/students', {
+    // 4. Create student via formal /api/teacher/students, then login via GET /api/public/s/:token
+    const stuCreate = await app.request('http://localhost/api/teacher/students', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: teacherCookie, 'x-portal': 'teacher' },
       body: JSON.stringify({ displayName: '张同学' }),
     });
     assert.equal(stuCreate.status, 201);
-    const loginToken = (await stuCreate.json()).value.loginToken;
+    const loginToken = (await stuCreate.json()).data.linkToken;
 
     const stuLink = await app.request(`http://localhost/api/public/s/${encodeURIComponent(loginToken)}`);
     assert.equal(stuLink.status, 200);
@@ -162,8 +162,8 @@ test('Personal sign-in uses paired sessions and account disabling revokes the pa
   assert.equal((await request('/api/admin/teachers/' + identity.teacher.id + '/disable', { method: 'POST', cookie: admin })).status, 200);
   assert.equal((await request('/api/teacher/me', { cookie })).status, 401);
   assert.equal((await request('/api/student/me', { cookie })).status, 401);
-  for (const route of ['/api/public/personal/login', '/api/public/teacher/login', '/api/auth/login']) {
-    const response = await request(route, { method: 'POST', data: route === '/api/auth/login' ? { username: data.loginName, password: data.password } : data });
+  for (const route of ['/api/public/personal/login', '/api/public/teacher/login']) {
+    const response = await request(route, { method: 'POST', data });
     assert.equal(response.status, 403);
     assert.equal(response.headers.has('set-cookie'), false);
   }

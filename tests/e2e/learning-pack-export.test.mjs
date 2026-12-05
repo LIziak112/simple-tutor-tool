@@ -298,9 +298,9 @@ test('native student identifiers export through their public UUID aliases', asyn
   const app = server.app;
   const setup = await postJson(app, '/api/public/teacher/setup', null, { loginName: 'native_teacher', password: 'Synthetic-only-123!' });
   assert.equal(setup.status, 201); const teacher = cookiePair(setup);
-  const created = await postJson(app, '/api/students', teacher, { displayName: 'Native private name' }, { 'x-portal': 'teacher' });
-  assert.equal(created.status, 201); const native = (await created.json()).value;
-  assert.match(native.studentId, /^stu_/);
+  const native = { studentId: 'stu_a1b2c3d4e5f60718', loginToken: 'stulnk_native_pack_export_token_01' };
+  const ownerNs = server.sessionStore.findByToken(teacher.split('=')[1]).namespaceId;
+  server.handle.app.kernel.store.db.prepare('INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(native.studentId, ownerNs, 'Native private name', (await import('node:crypto')).createHash('sha256').update(native.loginToken, 'utf8').digest('hex'), '2099-01-01T00:00:00.000Z', '2026-11-27T00:00:00.000Z');
   const listed = await app.request('http://localhost/api/teacher/students', { headers: { Cookie: teacher } });
   const studentId = (await listed.json()).data.students[0].id;
   const imported = await postJson(app, '/api/teacher/import/commit', teacher, { markdown: UNIT_MD });

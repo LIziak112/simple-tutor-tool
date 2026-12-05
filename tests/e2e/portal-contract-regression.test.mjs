@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,11 +19,11 @@ async function fixture(t) {
     assert.equal(res.status, status, `${url}: ${JSON.stringify(body)}`);
     return { body, cookie: res.headers.get('set-cookie')?.split(';')[0] };
   }
-  const tc = (await req('', '/api/auth/register-teacher', { username: 'contract_teacher', password: 'Testing-only-123!', displayName: 'Test' }, 201)).cookie;
+  const tc = (await req('', '/api/public/teacher/setup', { loginName: 'contract_teacher', password: 'Testing-only-123!' }, 201)).cookie;
   const doc = (await req(tc, '/api/teacher/import/commit', { markdown, filename: 'contract.md' })).body.data;
   const course = (await req(tc, '/api/teacher/courses', { name: 'Test course' }, 201)).body.data;
   const student = (await req(tc, '/api/teacher/students', { displayName: 'Test student' }, 201)).body.data;
-  const sc = (await req('', '/api/auth/student-link-login', { loginToken: student.linkToken })).cookie;
+  const sc = (await req('', '/api/public/s/' + encodeURIComponent(student.linkToken))).cookie;
   const other = (await req(tc, '/api/teacher/students', { displayName: 'Initially assigned' }, 201)).body.data;
   const makeAssignment = async (studentIds = [student.student.id]) => (await req(tc, '/api/teacher/assignments', { title: 'Test assignment', courseId: course.id, unitIds: [doc.unitId], studentIds }, 201)).body.data.assignments[0].id;
   const id = await makeAssignment([other.student.id]);
@@ -71,16 +72,14 @@ test('student creation generates a working initial password only when none was s
   assert.equal(list.students.some(s => s.displayName === 'Duplicate login'), false);
 });
 
-for (const method of ['password', 'public-link', 'native-link']) {
+for (const method of ['password', 'public-link']) {
   test(`disabling ${method} login rejects new authentication across restart`, async t => {
     const f = await fixture(t);
     const field = method === 'password' ? 'passwordEnabled' : 'linkEnabled';
     const login = async expected => {
       const result = method === 'password'
         ? await f.req('', '/api/public/student/login', { loginName: f.student.student.loginName, password: f.student.initialPassword }, expected)
-        : method === 'public-link'
-          ? await f.req('', '/api/public/s/' + f.student.linkToken, undefined, expected)
-          : await f.req('', '/api/auth/student-link-login', { loginToken: f.student.linkToken }, expected);
+        : await f.req('', '/api/public/s/' + f.student.linkToken, undefined, expected);
       if (expected !== 200) assert.equal(result.cookie, undefined, 'rejected login must not issue a session cookie');
     };
     await login(200);
@@ -120,7 +119,6 @@ test('unreadable stored login controls never fall back to enabled authentication
   const f = await fixture(t);
   f.server.handle.app.kernel.store.db.prepare("UPDATE host_kv_prefs SET value_json=? WHERE scope_id=? AND pref_key='student_meta'").run('{invalid', f.student.student.studentId);
   await f.req('', '/api/public/s/' + f.student.linkToken, undefined, 401);
-  await f.req('', '/api/auth/student-link-login', { loginToken: f.student.linkToken }, 401);
   await f.req('', '/api/public/student/login', { loginName: f.student.student.loginName, password: f.student.initialPassword }, 401);
 });
 
@@ -148,11 +146,17 @@ test('reopening and concurrent opening resume one assignment run, including afte
   assert.equal(await f.open(), ids[0]);
 });
 
-test('teacher record contracts accept students created through the native portal API', async (t) => {
+test('teacher record contracts accept legacy non-UUID student IDs via public UUID aliases', async (t) => {
   const f = await fixture(t);
-  const student = (await f.req(f.tc, '/api/students', { displayName: 'Native student' }, 201)).body.value;
-  const cookie = (await f.req('', '/api/auth/student-link-login', { loginToken: student.loginToken })).cookie;
-  await f.req(f.tc, '/api/teacher/courses/' + (await f.req(f.tc, '/api/teacher/courses')).body.data.courses[0].id + '/members', { studentIds: [student.studentId] });
+  const ts = f.server.sessionStore.findByToken(f.tc.split('=')[1]);
+  const rawStudentId = 'stu_' + crypto.randomBytes(8).toString('hex');
+  const loginToken = 'stulnk_' + crypto.randomBytes(16).toString('hex');
+  const tokenHash = crypto.createHash('sha256').update(loginToken, 'utf8').digest('hex');
+  f.server.handle.app.kernel.store.db.prepare(
+    'INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(rawStudentId, ts.namespaceId, 'Native student', tokenHash, '2099-01-01T00:00:00.000Z', '2026-11-27T00:00:00.000Z');
+  const cookie = (await f.req('', '/api/public/s/' + encodeURIComponent(loginToken))).cookie;
+  await f.req(f.tc, '/api/teacher/courses/' + (await f.req(f.tc, '/api/teacher/courses')).body.data.courses[0].id + '/members', { studentIds: [rawStudentId] });
   const publicStudent = (await f.req(f.tc, '/api/teacher/students')).body.data.students.find(s => s.displayName === 'Native student');
   await f.req(f.tc, `/api/teacher/assignments/${f.id}`, { addStudentIds: [publicStudent.id] }, 200, 'PATCH');
   await f.req(cookie, `/api/student/assignments/${f.id}/attempt`, {});

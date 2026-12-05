@@ -88,13 +88,13 @@ async function exerciseMatching(t, useLoopbackHttp) {
     return { body, cookie: response.headers.get('set-cookie')?.split(';')[0] };
   }
 
-  const { cookie: teacher } = await request('/api/auth/register-teacher', {
-    data: { username: teacherLogin.loginName, password: teacherLogin.password, displayName: 'Synthetic Teacher' }, status: 201,
+  const { cookie: teacher } = await request('/api/public/teacher/setup', {
+    data: { loginName: teacherLogin.loginName, password: teacherLogin.password }, status: 201,
   });
   const { body: { data: learner } } = await request('/api/teacher/students', {
     cookie: teacher, data: { displayName: 'Synthetic Learner' }, status: 201,
   });
-  const { cookie: student } = await request('/api/auth/student-link-login', { data: { loginToken: learner.linkToken } });
+  const { cookie: student } = await request('/api/public/s/' + encodeURIComponent(learner.linkToken));
   const { body: { data: unit } } = await request('/api/teacher/import/commit', {
     cookie: teacher, data: { markdown: readFileSync('samples/qm/valid-04-七选五.md', 'utf8') },
   });

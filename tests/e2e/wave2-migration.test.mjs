@@ -29,7 +29,7 @@ async function fixture(t, onlyPapers) {
     initialDataDir: ws.target,
     clock: { nowIso: () => currentIso, monotonicMs: () => Date.parse(currentIso) },
     accounts: [
-      { role: 'student', portal: 'student', loginPath: '/api/auth/student-link-login', body: { loginToken } },
+      { role: 'student', portal: 'student', loginPath: '/api/public/s/' + encodeURIComponent(loginToken) },
       { role: 'teacher', portal: 'teacher', loginPath: '/api/public/teacher/login', body: { loginName: 'wave2_teacher', password } },
     ],
   });

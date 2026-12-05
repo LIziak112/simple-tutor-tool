@@ -20,14 +20,15 @@ async function fixture(t) {
     const response = await raw(cookie, url, body, method); const json = await response.json();
     assert.equal(response.status, status, url + ': ' + JSON.stringify(json)); return json.data ?? json.value;
   }
+  let hasTeacher = false;
   async function register(name) {
-    const response = await raw('', '/api/auth/register-teacher', { username: name, password: 'Synthetic-only-123!', displayName: name });
-    assert.equal(response.status, 201); return response.headers.get('set-cookie').split(';')[0];
+    const response = await raw('', hasTeacher ? '/api/public/teacher/register' : '/api/public/teacher/setup', { loginName: name, password: 'Synthetic-only-123!' });
+    assert.equal(response.status, 201); hasTeacher = true; return response.headers.get('set-cookie').split(';')[0];
   }
   const tc = await register('projection_owner');
   async function student(name, teacher = tc) {
     const data = await req(teacher, '/api/teacher/students', { displayName: name }, 201);
-    const response = await raw('', '/api/auth/student-link-login', { loginToken: data.linkToken });
+    const response = await raw('', '/api/public/s/' + encodeURIComponent(data.linkToken));
     assert.equal(response.status, 200); return { id: data.student.id, cookie: response.headers.get('set-cookie').split(';')[0] };
   }
   const learner = await student('Learner');

@@ -55,7 +55,7 @@ export async function loopback(t) {
   assert.equal(setup.status, 201);
   const admin = session('teacher', cookie(setup));
   async function teacher(loginName) {
-    const result = await publicApi.raw('/api/auth/register-teacher', 'POST', { username: loginName, password: randomUUID(), displayName: loginName });
+    const result = await publicApi.raw('/api/public/teacher/register', 'POST', { loginName, password: randomUUID() });
     assert.equal(result.status, 201, await result.clone().text());
     return session('teacher', cookie(result));
   }
@@ -72,7 +72,7 @@ export async function loopback(t) {
   }
   async function student(owner) {
     const created = await owner.data('/api/teacher/students', 'POST', { displayName: '合成学生' });
-    const login = await publicApi.raw('/api/auth/student-link-login', 'POST', { loginToken: created.linkToken });
+    const login = await publicApi.raw('/api/public/s/' + encodeURIComponent(created.linkToken), 'GET');
     assert.equal(login.status, 200);
     return { id: created.student.id, ...session('student', cookie(login)) };
   }

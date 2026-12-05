@@ -22,7 +22,7 @@ async function fixture(t) {
     assert.equal(r.status, status, url + ': ' + text); const body = JSON.parse(text); return body.data ?? body.value;
   }
   const a = await raw('', '/api/public/teacher/setup', { loginName: 'sharing_teacher_a', password: 'Synthetic-only-123!' }); assert.equal(a.status, 201);
-  const b = await raw('', '/api/auth/register-teacher', { username: 'sharing_teacher_b', displayName: 'Sharing B', password: 'Synthetic-only-123!' }); assert.equal(b.status, 201);
+  const b = await raw('', '/api/public/teacher/register', { loginName: 'sharing_teacher_b', password: 'Synthetic-only-123!' }); assert.equal(b.status, 201);
   const ac = a.headers.get('set-cookie').split(';')[0]; const bc = b.headers.get('set-cookie').split(';')[0];
   return { server, dir, sharedDir, req, raw, ac, bc };
 }
@@ -43,8 +43,8 @@ test('published snapshots are independently previewed, imported and compiled in 
   assert.deepEqual(imported.questions, { inserted: 1, updated: 0 }); assert.equal(imported.folderId, null);
   const repeatPreview = sharedPreviewDataSchema.parse(await f.req(f.bc, '/api/teacher/shared/preview', { filename: published.filename }));
   assert.equal(repeatPreview.actions[0].kind, 'updateUnit');
-  const student = await f.req(f.bc, '/api/students', { displayName: 'Receiver learner' }, 201);
-  const login = await f.raw('', '/api/auth/student-link-login', { loginToken: student.loginToken }); const sc = login.headers.get('set-cookie').split(';')[0];
+  const student = await f.req(f.bc, '/api/teacher/students', { displayName: 'Receiver learner' }, 201);
+  const login = await f.raw('', '/api/public/s/' + encodeURIComponent(student.linkToken)); const sc = login.headers.get('set-cookie').split(';')[0];
   const started = await f.req(sc, '/api/kernel/runs', { operationId: randomUUID(), spec: { kind: 'registered', specId: importedRaw.specId, specVersion: importedRaw.specVersion } });
   const boot = await f.req(sc, `/api/kernel/runs/${started.run.runId}/bootstrap`);
   assert.equal(boot.spec.nodes.length, 1); assert.match(boot.publicItems.find(i => i.kind.startsWith('ownclass.question.')).publicPayload.stemMd, /Frozen shared question/);
@@ -73,8 +73,8 @@ test('single-file import uses real contract reports and versioned updates for sh
 test('independent imported units and reimports retain immutable historical runs despite colliding question IDs', async t => {
   const f = await fixture(t);
   const first = await f.req(f.ac, '/api/teacher/import/commit', { markdown, filename: 'first.md' });
-  const student = await f.req(f.ac, '/api/students', { displayName: 'Collision learner' }, 201);
-  const login = await f.raw('', '/api/auth/student-link-login', { loginToken: student.loginToken });
+  const student = await f.req(f.ac, '/api/teacher/students', { displayName: 'Collision learner' }, 201);
+  const login = await f.raw('', '/api/public/s/' + encodeURIComponent(student.linkToken));
   const cookie = login.headers.get('set-cookie').split(';')[0];
   const start = unit => f.req(cookie, '/api/kernel/runs', { operationId: randomUUID(), spec: { kind: 'registered', specId: unit.specId, specVersion: unit.specVersion } });
   const originalRun = await start(first);

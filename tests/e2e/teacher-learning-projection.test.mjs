@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   teacherAttemptListDataSchema, teacherAttemptDetailDataSchema, pendingMarkListDataSchema,
   analyticsOverviewDataSchema, analyticsStudentDataSchema, analyticsQuestionsDataSchema,
@@ -23,15 +23,19 @@ async function fixture(t, questionType = 'choice') {
     assert.equal(response.status, status, url + ': ' + JSON.stringify(json));
     return json.data ?? json.value;
   }
+  let hasTeacher = false;
   async function register(name) {
-    const response = await raw('', '/api/auth/register-teacher', { username: name, password: 'Synthetic-only-123!', displayName: name });
+    const response = await raw('', hasTeacher ? '/api/public/teacher/register' : '/api/public/teacher/setup', { loginName: name, password: 'Synthetic-only-123!' });
     assert.equal(response.status, 201);
+    hasTeacher = true;
     return response.headers.get('set-cookie').split(';')[0];
   }
   const tc = await register('projection_teacher');
-  // Use the native API deliberately: portal responses must alias this non-UUID student ID everywhere.
-  const native = await req(tc, '/api/students', { displayName: 'Projection student' }, 201);
-  const login = await raw('', '/api/auth/student-link-login', { loginToken: native.loginToken });
+  // Seed a non-UUID stu_* row deliberately: portal responses must alias this non-UUID student ID everywhere.
+  const native = { studentId: 'stu_' + randomBytes(8).toString('hex'), loginToken: 'stulnk_' + randomBytes(16).toString('hex') };
+  const ownerNs = server.sessionStore.findByToken(tc.split('=')[1]).namespaceId;
+  server.handle.app.kernel.store.db.prepare('INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(native.studentId, ownerNs, 'Projection student', createHash('sha256').update(native.loginToken, 'utf8').digest('hex'), '2099-01-01T00:00:00.000Z', now);
+  const login = await raw('', '/api/public/s/' + encodeURIComponent(native.loginToken));
   assert.equal(login.status, 200);
   const sc = login.headers.get('set-cookie').split(';')[0];
   const students = await req(tc, '/api/teacher/students');
@@ -141,8 +145,8 @@ test('ungraded submitted deliveries enter pending marks and a manual revoke rest
 
 test('teacher detail resolves same-named specs only through the authorized namespace bootstrap', async t => {
   const f = await fixture(t); const other = await f.register('same_spec_teacher');
-  const student = await f.req(other, '/api/students', { displayName: 'Other student' }, 201);
-  const login = await f.server.app.request('http://localhost/api/auth/student-link-login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ loginToken: student.loginToken }) });
+  const student = await f.req(other, '/api/teacher/students', { displayName: 'Other student' }, 201);
+  const login = await f.server.app.request('http://localhost/api/public/s/' + encodeURIComponent(student.linkToken));
   assert.equal(login.status, 200); const cookie = login.headers.get('set-cookie').split(';')[0];
   for (const [teacher, stem] of [[f.tc, 'Private teacher A content'], [other, 'Teacher B content']]) {
     await f.req(teacher, '/api/kernel/documents/publish', { documentKind: 'ownclass.md-dsl', specId: 'shared_projection_spec', specVersion: '1.0.0', presetId: 'instant_practice', source: `---\nkind: practice\nunit: shared_projection_spec\n---\n\n::::question{id=shared_question type=choice difficulty=1}\n${stem}\n- [x] 2\n- [ ] 3\n::::\n` });

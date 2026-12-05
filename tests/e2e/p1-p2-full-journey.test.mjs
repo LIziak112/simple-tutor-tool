@@ -1,17 +1,18 @@
 /**
  * P1+P2 Complete Product Journey & Security Regression E2E Test
  *
- * Verifies the entire unified Hono v3 server end-to-end:
- * 1. Teacher scrypt registration + login + C-1 cross-tenant namespaceId hijack blocked.
- * 2. Course & student creation (SHA-256 hashed loginToken) + student link-login.
+ * Verifies the unified Hono v3 server end-to-end on formal @tutor/contract routes:
+ * 1. Teacher setup/register + login + C-1 cross-tenant namespaceId hijack blocked.
+ * 2. Course & student creation (SHA-256 hashed linkToken) + student link-login.
  * 3. Publish real Markdown homework (`@tutor/md-dsl`) + start run.
  * 4. Freeze & read-only render BOTH `atrament` vector strokes AND `excalidraw` scene (`appState`).
  * 5. H-2 validation bypass / DoS check on `InkArtifactDriver` (invalid `deleted` rejected cleanly with 400).
- * 6. Personal Memos (owner-isolated), AI Config (AES-256-GCM encrypted, masked, M-4 SSRF blocked), MCP summary.
- * 7. Hot SQLite Backup & Restore round-trip preserving outer tables (`ensureOuterSchema`) & cross-tenant isolation.
+ * 6. Personal Memos (owner-isolated) & Student AI Connections (AES-256-GCM encrypted, masked, M-4 SSRF blocked).
+ * 7. Signed HostBackupService ZIP download & restore round-trip preserving outer tables & cross-tenant isolation.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,97 +34,92 @@ test('P1+P2 Full Product Journey & Security Regressions (C-1, H-1, H-2, H-4, M-3
     databasePath: dbPath,
     blobDir,
     backupDir,
-    adminPrincipalIds: ['admin_sys_1'],
   });
   const app = server.app;
 
   try {
-    // 1. Register Teacher A (server-derived namespaceId; caller-supplied namespaceId is ignored/stripped)
-    const regA = await app.request('http://localhost/api/auth/register-teacher', {
+    // 1. Setup Teacher A (first teacher becomes operator; caller-supplied namespaceId is ignored/stripped)
+    const regA = await app.request('http://localhost/api/public/teacher/setup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        username: 'teacher_alice',
+        loginName: 'teacher_alice',
         password: 'StrongPassword123!',
-        displayName: '张老师',
         namespaceId: 'ns_spoofed_attacker',
       }),
     });
     assert.equal(regA.status, 201);
     const regABody = await regA.json();
     assert.equal(regABody.ok, true);
-    assert.notEqual(regABody.value.namespaceId, 'ns_spoofed_attacker', 'C-1: caller-supplied namespaceId must never be trusted');
-    assert.ok(regABody.value.namespaceId.startsWith('ns_tch_'));
-    const nsA = regABody.value.namespaceId;
     const teacherACookie = extractCookie(regA);
+    const sessA = server.sessionStore.findByToken(teacherACookie.split('=')[1]);
+    assert.ok(sessA);
+    assert.notEqual(sessA.namespaceId, 'ns_spoofed_attacker', 'C-1: caller-supplied namespaceId must never be trusted');
+    const nsA = sessA.namespaceId;
 
     // Register Teacher B attempting to hijack Teacher A's namespaceId
-    const regB = await app.request('http://localhost/api/auth/register-teacher', {
+    const regB = await app.request('http://localhost/api/public/teacher/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        username: 'teacher_bob',
+        loginName: 'teacher_bob',
         password: 'AnotherPassword123!',
-        displayName: '李老师',
         namespaceId: nsA,
       }),
     });
     assert.equal(regB.status, 201);
-    const regBBody = await regB.json();
-    assert.notEqual(regBBody.value.namespaceId, nsA, 'C-1: Teacher B must receive an isolated namespace');
     const teacherBCookie = extractCookie(regB);
+    const sessB = server.sessionStore.findByToken(teacherBCookie.split('=')[1]);
+    assert.ok(sessB);
+    assert.notEqual(sessB.namespaceId, nsA, 'C-1: Teacher B must receive an isolated namespace');
 
     // Verify CSRF Content-Type check blocks text/plain POST
-    const csrfRes = await app.request('http://localhost/api/courses', {
+    const csrfRes = await app.request('http://localhost/api/teacher/courses', {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain', Cookie: teacherACookie, 'x-portal': 'teacher' },
-      body: JSON.stringify({ title: 'CSRF Course' }),
+      body: JSON.stringify({ name: 'CSRF Course' }),
     });
     assert.equal(csrfRes.status, 415);
 
     // Verify unknown user login returns 401 cleanly (M-3 constant-time path)
-    const badLogin = await app.request('http://localhost/api/auth/login', {
+    const badLogin = await app.request('http://localhost/api/public/teacher/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'nonexistent_user', password: 'WrongPassword1!' }),
+      body: JSON.stringify({ loginName: 'nonexistent_user', password: 'WrongPassword1!' }),
     });
     assert.equal(badLogin.status, 401);
 
     // 2. Teacher A creates a Course and a Student
-    const crsRes = await app.request('http://localhost/api/courses', {
+    const crsRes = await app.request('http://localhost/api/teacher/courses', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: teacherACookie, 'x-portal': 'teacher' },
-      body: JSON.stringify({ title: '初二数学春季班', description: '几何与函数专题' }),
+      body: JSON.stringify({ name: '初二数学春季班', description: '几何与函数专题' }),
     });
     assert.equal(crsRes.status, 201);
 
     // Teacher B must NOT see Teacher A's course
-    const bobCourses = await app.request('http://localhost/api/courses', {
+    const bobCourses = await app.request('http://localhost/api/teacher/courses', {
       headers: { Cookie: teacherBCookie, 'x-portal': 'teacher' },
     });
-    assert.equal((await bobCourses.json()).value.length, 0);
+    assert.equal((await bobCourses.json()).data.courses.length, 0);
 
-    const stuCreate = await app.request('http://localhost/api/students', {
+    const stuCreate = await app.request('http://localhost/api/teacher/students', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: teacherACookie, 'x-portal': 'teacher' },
       body: JSON.stringify({ displayName: '王小明' }),
     });
     assert.equal(stuCreate.status, 201);
-    const stuData = (await stuCreate.json()).value;
-    assert.ok(stuData.loginToken.startsWith('stulnk_'));
+    const stuData = (await stuCreate.json()).data;
+    assert.ok(stuData.linkToken.length >= 16);
 
-    // H-4: Verify plaintext loginToken is NOT stored in SQLite
+    // H-4: Verify plaintext linkToken is NOT stored in SQLite
     const rawStudentRow = server.handle.app.kernel.store.db
       .prepare('SELECT login_token_hash FROM host_students WHERE student_id = ?')
-      .get(stuData.studentId);
-    assert.ok(rawStudentRow && rawStudentRow.login_token_hash !== stuData.loginToken);
+      .get(stuData.student.id);
+    assert.ok(rawStudentRow && rawStudentRow.login_token_hash !== stuData.linkToken);
 
-    // Student logs in via one-time link token
-    const stuLogin = await app.request('http://localhost/api/auth/student-link-login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ loginToken: stuData.loginToken }),
-    });
+    // Student logs in via formal public link token GET endpoint
+    const stuLogin = await app.request('http://localhost/api/public/s/' + encodeURIComponent(stuData.linkToken));
     assert.equal(stuLogin.status, 200);
     const studentCookie = extractCookie(stuLogin);
 
@@ -275,87 +271,97 @@ test('P1+P2 Full Product Journey & Security Regressions (C-1, H-1, H-2, H-4, M-3
     assert.equal(rExcBody.value.representation.engine, 'excalidraw');
     assert.equal(rExcBody.value.representation.appState.viewBackgroundColor, '#ffffff');
 
-    // 5. Memos (owner-isolated)
-    const memoRes = await app.request('http://localhost/api/memos', {
+    // 5. Formal Memos (owner-isolated unless explicitly shared)
+    const memoRes = await app.request('http://localhost/api/student/memos', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: studentCookie, 'x-portal': 'student' },
-      body: JSON.stringify({ runId, nodeId: 'q2', content: '记得复习全等三角形', tags: ['几何'] }),
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: studentCookie,
+        'x-portal': 'student',
+        'x-tutor-memo-account': stuData.student.id,
+      },
+      body: JSON.stringify({
+        clientId: crypto.randomUUID(),
+        text: '记得复习全等三角形',
+        tags: ['几何'],
+        recordedAt: '2026-11-27T01:00:00.000Z',
+        anchor: { kind: 'none' },
+        device: 'desktop',
+      }),
     });
     assert.equal(memoRes.status, 201);
-    const teacherMemos = await app.request('http://localhost/api/memos', { headers: { Cookie: teacherACookie, 'x-portal': 'teacher' } });
-    assert.equal((await teacherMemos.json()).value.length, 0);
+    const teacherSharedMemos = await app.request(
+      `http://localhost/api/teacher/students/${stuData.student.id}/memos`,
+      { headers: { Cookie: teacherACookie, 'x-portal': 'teacher' } }
+    );
+    assert.equal(teacherSharedMemos.status, 200);
+    assert.equal((await teacherSharedMemos.json()).data.memos.length, 0);
 
-    // 6. AI Config: M-4 SSRF blocked + H-4 encrypted at rest + M-3 masked read
-    const ssrfRes = await app.request('http://localhost/api/ai/config', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Cookie: teacherACookie, 'x-portal': 'teacher' },
+    // 6. Formal Student AI Connection: M-4 SSRF blocked + H-4 encrypted at rest + M-3 masked read
+    const ssrfRes = await app.request('http://localhost/api/student/ai/connections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: studentCookie, 'x-portal': 'student' },
       body: JSON.stringify({
-        providerBaseUrl: 'http://169.254.169.254/latest/meta-data',
-        modelName: 'gpt-4o',
+        channel: 'inapp',
+        baseUrl: 'http://169.254.169.254/latest/meta-data',
+        model: 'gpt-4o',
         apiKey: 'sk-1234567890abcdef',
       }),
     });
     assert.equal(ssrfRes.status, 400, 'M-4: SSRF metadata URL must be rejected');
 
-    const aiPut = await app.request('http://localhost/api/ai/config', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Cookie: teacherACookie, 'x-portal': 'teacher' },
+    const aiPost = await app.request('http://localhost/api/student/ai/connections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: studentCookie, 'x-portal': 'student' },
       body: JSON.stringify({
-        providerBaseUrl: 'https://api.openai.com/v1',
-        modelName: 'gpt-4o-mini',
+        channel: 'inapp',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
         apiKey: 'sk-secret-key-9876543210',
       }),
     });
-    assert.equal(aiPut.status, 200);
-    const aiGet = await app.request('http://localhost/api/ai/config', { headers: { Cookie: teacherACookie, 'x-portal': 'teacher' } });
+    assert.equal(aiPost.status, 201);
+    const aiGet = await app.request('http://localhost/api/student/ai/connections', {
+      headers: { Cookie: studentCookie, 'x-portal': 'student' },
+    });
+    assert.equal(aiGet.status, 200);
     const aiBody = await aiGet.json();
-    assert.equal(aiBody.value.apiKeyMasked, 'sk-***210');
+    assert.equal(aiBody.data.connections.length, 1);
+    assert.equal(JSON.stringify(aiBody).includes('sk-secret-key'), false);
 
     // H-4: Verify api_key_ciphertext is encrypted at rest in SQLite
     const rawAiRow = server.handle.app.kernel.store.db
-      .prepare('SELECT api_key_ciphertext FROM host_ai_configs WHERE namespace_id = ?')
+      .prepare('SELECT api_key_ciphertext FROM host_student_ai_connections WHERE namespace_id = ?')
       .get(nsA);
     assert.ok(rawAiRow && !rawAiRow.api_key_ciphertext.includes('sk-secret-key'));
 
-    // 7. MCP summary (Teacher A allowed, Teacher B 403, Student 403)
-    const mcpA = await app.request(`http://localhost/api/mcp/runs/${runId}/summary`, {
+    // 7. Signed HostBackupService ZIP download & restore preserves outer business tables
+    const bkp = await app.request('http://localhost/api/teacher/backup/download', {
       headers: { Cookie: teacherACookie, 'x-portal': 'teacher' },
     });
-    assert.equal(mcpA.status, 200);
-    assert.equal((await mcpA.json()).value.nodeCount, 2);
+    assert.equal(bkp.status, 200);
+    const zipBytes = await bkp.arrayBuffer();
 
-    const mcpB = await app.request(`http://localhost/api/mcp/runs/${runId}/summary`, {
+    const nonAdminBkp = await app.request('http://localhost/api/teacher/backup/download', {
       headers: { Cookie: teacherBCookie, 'x-portal': 'teacher' },
     });
-    assert.equal(mcpB.status, 403);
+    assert.equal(nonAdminBkp.status, 403);
 
-    // 8. L-5: Hot Backup & Restore preserves outer business tables
-    const adminSess = server.sessionStore.createSession({
-      subjectType: 'teacher',
-      subjectId: 'admin_sys_1',
-      namespaceId: nsA,
-      ttlMs: 3600_000,
-    });
-    const adminCookie = `tutor_session=${adminSess.token}`;
-    const bkp = await app.request('http://localhost/api/admin/backup', {
+    const form = new FormData();
+    form.set('password', 'StrongPassword123!');
+    form.set('zip', new File([zipBytes], 'p1p2.zip', { type: 'application/zip' }));
+    const rst = await app.request('http://localhost/api/teacher/backup/restore', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: adminCookie, 'x-portal': 'teacher' },
-      body: JSON.stringify({ filename: 'p1p2.db' }),
-    });
-    assert.equal(bkp.status, 200);
-
-    const rst = await app.request('http://localhost/api/admin/restore', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: adminCookie, 'x-portal': 'teacher' },
-      body: JSON.stringify({ filename: 'p1p2.db' }),
+      headers: { Cookie: teacherACookie, 'x-portal': 'teacher' },
+      body: form,
     });
     assert.equal(rst.status, 200);
 
-    const coursesAfterRestore = await app.request('http://localhost/api/courses', {
+    const coursesAfterRestore = await app.request('http://localhost/api/teacher/courses', {
       headers: { Cookie: teacherACookie, 'x-portal': 'teacher' },
     });
     assert.equal(coursesAfterRestore.status, 200);
-    assert.equal((await coursesAfterRestore.json()).value.length, 1);
+    assert.equal((await coursesAfterRestore.json()).data.courses.length, 1);
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

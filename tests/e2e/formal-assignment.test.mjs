@@ -22,12 +22,12 @@ async function fixture(t) {
     assert.equal(res.status, status, url + ': ' + JSON.stringify(body));
     return body.data ?? body.value;
   }
-  const register = await raw('', '/api/auth/register-teacher', { username: 'formal_teacher', password: 'Synthetic-only-123!', displayName: 'Teacher' });
+  const register = await raw('', '/api/public/teacher/setup', { loginName: 'formal_teacher', password: 'Synthetic-only-123!' });
   assert.equal(register.status, 201); const tc = register.headers.get('set-cookie').split(';')[0];
   const students = [];
   for (const displayName of ['Selected', 'Not selected']) {
     const student = await req(tc, '/api/teacher/students', { displayName }, 201);
-    const login = await raw('', '/api/auth/student-link-login', { loginToken: student.linkToken });
+    const login = await raw('', '/api/public/s/' + encodeURIComponent(student.linkToken));
     students.push({ id: student.student.id, cookie: login.headers.get('set-cookie').split(';')[0] });
   }
   const units = [];
