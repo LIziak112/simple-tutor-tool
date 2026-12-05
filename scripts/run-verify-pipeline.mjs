@@ -107,9 +107,13 @@ export async function loadExternalTestInputGlobs(cwd) {
   const modPath = path.join(cwd, 'tests', 'harness', 'external-test-inputs.mjs');
   if (!fs.existsSync(modPath)) return { rootGlobs: FALLBACK_ROOT_EXTERNAL_GLOBS, webGlobs: FALLBACK_WEB_EXTERNAL_GLOBS };
   const mod = await import(pathToFileURL(modPath).href);
+  const rawWeb = Array.isArray(mod.WEB_EXTERNAL_RERUN_GLOBS) ? mod.WEB_EXTERNAL_RERUN_GLOBS : null;
+  const webGlobs = rawWeb
+    ? [...new Set(rawWeb.map((g) => path.posix.normalize(path.posix.join('apps/web', toPosix(g)))))]
+    : FALLBACK_WEB_EXTERNAL_GLOBS;
   return {
     rootGlobs: Array.isArray(mod.ROOT_EXTERNAL_RERUN_GLOBS) ? mod.ROOT_EXTERNAL_RERUN_GLOBS : FALLBACK_ROOT_EXTERNAL_GLOBS,
-    webGlobs: Array.isArray(mod.WEB_EXTERNAL_RERUN_GLOBS) ? mod.WEB_EXTERNAL_RERUN_GLOBS : FALLBACK_WEB_EXTERNAL_GLOBS,
+    webGlobs,
   };
 }
 
@@ -394,9 +398,15 @@ export async function runVerifyPipeline(customOpts = {}) {
     baseRef: changeInfo.baseRef, withBrowser: opts.withBrowser,
     rootExternalGlobs: extGlobs.rootGlobs, webExternalGlobs: extGlobs.webGlobs, browserOwnedE2eFiles: e2eContract.browserOwned,
   });
-  if (!opts.quiet) process.stdout.write(`[verify-pipeline] mode=changed (${changeInfo.source}): ${changeInfo.files.length} file(s)\n`);
+  if (!opts.quiet) {
+    const label = changeInfo.source === 'worktree-clean' ? '0 changed files in worktree' : `${changeInfo.files.length} file(s)`;
+    process.stdout.write(`[verify-pipeline] mode=changed (${changeInfo.source}): ${label}\n`);
+  }
   const { nodes } = await buildChangedDagNodes(plan, opts);
   const res = await executeDag(nodes, opts);
+  if (!opts.quiet && res.ok && changeInfo.source === 'worktree-clean') {
+    process.stdout.write('✔ [verify-pipeline] 0 changed files in worktree (gate:fast + fast-build warm digest verified)\n');
+  }
   if (!opts.quiet && plan.browserHintCommand) {
     process.stdout.write(`\n⚠ [browser-suite] Changes touch ink/canvas/web-serving (${plan.browserMatchedFiles.join(', ')}).\n  Run browser verification via: ${plan.browserHintCommand} (or pass --with-browser)\n`);
   }

@@ -1,10 +1,10 @@
 import path from 'node:path';
 
 /**
- * External non-module test inputs (Markdown corpus, SQL schemas, migration scripts, shared harness)
- * loaded via `fs` or child processes rather than static/dynamic JS module imports.
+ * External non-module test inputs (Markdown corpus, SQL schemas, migration scripts, shared harness,
+ * and static web shell assets) loaded via `fs` or child processes rather than JS module imports.
  *
- * Kept strictly aligned across root Vitest suites (`packages`, `server-e2e`), `apps/web`, and Slice 3.
+ * Kept strictly aligned across root Vitest suites (`packages`, `server-e2e`), `apps/web`, and `run-verify-pipeline.mjs`.
  */
 export const ROOT_EXTERNAL_RERUN_GLOBS = [
   'samples/**',
@@ -18,6 +18,8 @@ export const WEB_EXTERNAL_RERUN_GLOBS = [
   '../../packages/*/src/**/*.sql',
   '../../scripts/migrate-*.mjs',
   '../../tests/harness/**',
+  'index.html',
+  'src/styles/**',
 ];
 
 const DEFAULT_VITEST_RERUN_TRIGGERS = ['**/package.json', '**/{vitest,vite}.config.*'];

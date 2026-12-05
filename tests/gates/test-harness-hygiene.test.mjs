@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { executeDag, planChangedVerification } from '../../scripts/run-verify-pipeline.mjs';
+import { executeDag, loadExternalTestInputGlobs, planChangedVerification } from '../../scripts/run-verify-pipeline.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const JSDOM_HEADER_RE = /@vitest-environment\s+jsdom\b/;
@@ -154,17 +154,22 @@ test('Check 3: apps/web test files partition cleanly into disjoint node and jsdo
   if (fs.existsSync(vitestCfgPath) && fs.readFileSync(vitestCfgPath, 'utf8').includes('web-node')) {
     const loaded = (await import(pathToFileURL(vitestCfgPath).href)).default;
     const projects = loaded?.test?.projects ?? loaded?.projects;
-    if (Array.isArray(projects) && projects.length >= 2) {
-      const sets = projects.map((proj) => {
-        const cfg = proj.test ?? proj;
-        const inc = (cfg.include ?? []).flatMap((pat) => fs.globSync(pat, { cwd: webDir }).map(toPosix));
-        const exc = new Set((cfg.exclude ?? []).flatMap((pat) => fs.globSync(pat, { cwd: webDir }).map(toPosix)));
-        return new Set(inc.filter((f) => !exc.has(f) && allWebTests.includes(f)));
-      });
-      const union = new Set(sets.flatMap((s) => [...s]));
-      assert.equal(sets.reduce((acc, s) => acc + s.size, 0), union.size);
-      assert.deepEqual([...union].sort(), allWebTests);
-    }
+    assert.ok(Array.isArray(projects) && projects.length === 2, 'apps/web/vitest.config.ts must expose web-node and web-jsdom projects');
+    const sets = projects.map((proj) => {
+      const cfg = proj.test ?? proj;
+      const inc = (cfg.include ?? []).flatMap((pat) =>
+        fs.existsSync(path.join(webDir, pat)) ? [toPosix(pat)] : fs.globSync(pat, { cwd: webDir }).map(toPosix),
+      );
+      const exc = new Set(
+        (cfg.exclude ?? []).flatMap((pat) =>
+          fs.existsSync(path.join(webDir, pat)) ? [toPosix(pat)] : fs.globSync(pat, { cwd: webDir }).map(toPosix),
+        ),
+      );
+      return new Set(inc.filter((f) => !exc.has(f) && allWebTests.includes(f)));
+    });
+    const union = new Set(sets.flatMap((s) => [...s]));
+    assert.equal(sets.reduce((acc, s) => acc + s.size, 0), union.size);
+    assert.deepEqual([...union].sort(), allWebTests);
   }
 
   const tmpWeb = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-web-partition-'));
@@ -224,6 +229,15 @@ test('Check 5: scanE2eHarnessViolations passes on repository and catches rogue s
 });
 
 test('Check 6: run-verify-pipeline routes changed impacts conservatively, streams Tier 1 past slow typecheck, and bails immediately on failure', async () => {
+  const extGlobs = await loadExternalTestInputGlobs(REPO_ROOT);
+  const pClean = planChangedVerification([], { rootExternalGlobs: extGlobs.rootGlobs, webExternalGlobs: extGlobs.webGlobs });
+  assert.equal(pClean.runFastGuard && pClean.runFastBuild, true);
+  assert.equal(pClean.runTestGates || pClean.runModels || pClean.runUnit || pClean.runVitest || pClean.runBrowser, false);
+  assert.equal(pClean.e2eMode, 'none');
+
+  const pHtml = planChangedVerification(['apps/web/index.html'], { rootExternalGlobs: extGlobs.rootGlobs, webExternalGlobs: extGlobs.webGlobs });
+  assert.equal(pHtml.externalHit && pHtml.runVitest, true);
+
   const pTargeted = planChangedVerification(['tests/e2e/shared-content.test.mjs']);
   assert.equal(pTargeted.e2eMode, 'targeted');
   assert.deepEqual(pTargeted.e2eFiles, ['tests/e2e/shared-content.test.mjs']);
