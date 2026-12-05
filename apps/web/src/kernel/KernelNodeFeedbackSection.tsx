@@ -96,6 +96,15 @@ function resolveLatestDeliveryId(nodeView: ProjectedNodeView): DeliveryId | unde
   return nodeView.attempts?.flatMap((attempt) => attempt.deliveries).at(-1)?.factId;
 }
 
+function formatOrderingReferenceMarkdown(
+  reference: OrderingReference,
+  items: NonNullable<ReturnType<typeof readOrderingInput>>['orderingItems']
+): string {
+  return formatQuestionAnswers(reference, {
+    labels: { item: (id) => items?.find((c) => c.id === id)?.text ?? id },
+  });
+}
+
 function resolveOrderingReviewModel(
   primaryItem: PublicItem | undefined,
   nodeView: ProjectedNodeView,
@@ -110,16 +119,22 @@ function resolveOrderingReviewModel(
   const revision = selfReview.selfReview ? selfReview.selfReview.revision : 0;
   if (ordering) {
     if (!reference) return null;
-    return { kind: 'ordering' as const, ordering, reference, deliveredFactId, canRecord, revision };
+    return {
+      sectionLabel: '排序自评',
+      referenceSequenceMarkdown: formatOrderingReferenceMarkdown(reference, ordering.orderingItems),
+      deliveredFactId,
+      canRecord,
+      revision,
+    };
   }
   if (!canRecord && selfReview.selfReview === null) return null;
-  return { kind: 'reference_self' as const, deliveredFactId, canRecord, revision };
-}
-
-function formatOrderingReferenceMarkdown(reference: OrderingReference, items: NonNullable<ReturnType<typeof readOrderingInput>>['orderingItems']): string {
-  return formatQuestionAnswers(reference, {
-    labels: { item: (id) => items?.find((c) => c.id === id)?.text ?? id },
-  });
+  return {
+    sectionLabel: '对照自评',
+    referenceSequenceMarkdown: null,
+    deliveredFactId,
+    canRecord,
+    revision,
+  };
 }
 
 export function KernelOrderingSelfReviewSection(props: KernelOrderingSelfReviewProps) {
@@ -130,13 +145,13 @@ export function KernelOrderingSelfReviewSection(props: KernelOrderingSelfReviewP
 
   return (
     <section
-      aria-label={model.kind === 'ordering' ? '排序自评' : '对照自评'}
+      aria-label={model.sectionLabel}
       className="space-y-2 rounded-xl border border-[var(--border-hairline)] p-4"
     >
-      {model.kind === 'ordering' ? (
+      {model.referenceSequenceMarkdown !== null ? (
         <>
           <p className="font-medium">参考顺序</p>
-          <RichMarkdown source={formatOrderingReferenceMarkdown(model.reference, model.ordering.orderingItems)} />
+          <RichMarkdown source={model.referenceSequenceMarkdown} />
         </>
       ) : !verdictStatus && model.canRecord ? (
         <p className="text-xs text-muted-foreground">请对照参考答案完成自评</p>
