@@ -332,4 +332,138 @@ describe('Stage 218 排序题前端工作台集成测试', () => {
     await waitFor(() => expect(commands).toHaveLength(2));
     expect(commands[1]).toMatchObject({ kind: 'record_verdict', lane: 'manual', outcome: 'correct', score: 1 });
   });
+
+  it('学生端已公布答卷回显教师评语，盲测未公布时严禁渲染评语区块', async () => {
+    const respItemId = 'item_resp_comment' as ItemId;
+    const spec: PublicRunSpec = {
+      specId: 'spec_native_comment' as PublicRunSpec['specId'],
+      version: v1,
+      nodes: [{ nodeId: nodeQ1, materialRefs: [], slots: [{ slotId, acceptKinds: ['scalar'], itemRef: { itemId: respItemId, version: v1 } }] }],
+    };
+    const publicItems = new Map<string, RunBootstrapData['publicItems'][number]>([[
+      `${respItemId}@${v1}`,
+      {
+        schemaVersion: 1, namespaceId, visibility: 'public', createdAt: nowIso, itemId: respItemId, version: v1,
+        kind: 'ownclass.question.response',
+        publicPayload: { id: 'q-resp-1', type: 'response', stemMd: '证明区间单调性', knowledge: ['函数'], difficulty: 2, hintCount: 0 },
+      },
+    ]]);
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 404 }));
+
+    const releasedView: ProjectedView = {
+      runId, runCompleted: true, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
+      summary: { numerator: 1, denominator: 1 },
+      nodes: { [nodeQ1]: makeSubmittedNode(nodeQ1, '作差法证明', { hasPendingEval: false, feedback: { verdictFields: { outcome: 'correct', score: 1 } } }) },
+    };
+
+    const releasedMount = render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={runId} namespaceId={namespaceId} principalId={principalId} spec={spec} publicItems={publicItems}
+          client={new OwnClassKernelClient({ baseUrl: '', fetchImpl })} initialView={releasedView} readOnly
+          releasedReviews={{
+            [nodeQ1]: { teacherMark: 'correct', teacherComment: '步骤严谨，注意定义域说明。', selfReview: null, selfReviewAllowed: false },
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    const card = await findById(`node-${nodeQ1}`);
+    expect(within(card).getByText('教师评语')).toBeVisible();
+    expect(within(card).getByText('步骤严谨，注意定义域说明。')).toBeVisible();
+    expect(within(card).queryByRole('region', { name: '对照自评' })).toBeNull();
+    expect(within(card).queryByRole('region', { name: '排序自评' })).toBeNull();
+    releasedMount.unmount();
+
+    const blindView: ProjectedView = {
+      runId, runCompleted: true, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
+      nodes: { [nodeQ1]: makeSubmittedNode(nodeQ1, '作差法证明', { hasPendingEval: true }) },
+    };
+    render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={runId} namespaceId={namespaceId} principalId={principalId} spec={spec} publicItems={publicItems}
+          client={new OwnClassKernelClient({ baseUrl: '', fetchImpl })} initialView={blindView} readOnly
+        />
+      </MemoryRouter>,
+    );
+    const blindCard = await findById(`node-${nodeQ1}`);
+    expect(within(blindCard).queryByText('教师评语')).toBeNull();
+  });
+
+  it('V2 迁移非排序 reference_self 题恢复「对照自评」交互，普通 V3 非排序题不渲染自评区块', async () => {
+    const respItemId = 'item_v2_self' as ItemId;
+    const spec: PublicRunSpec = {
+      specId: 'v2_frozen_paper_11' as PublicRunSpec['specId'],
+      version: v1,
+      nodes: [{ nodeId: nodeQ1, materialRefs: [], slots: [{ slotId, acceptKinds: ['scalar'], itemRef: { itemId: respItemId, version: v1 } }] }],
+    };
+    const publicItems = new Map<string, RunBootstrapData['publicItems'][number]>([[
+      `${respItemId}@${v1}`,
+      {
+        schemaVersion: 1, namespaceId, visibility: 'public', createdAt: nowIso, itemId: respItemId, version: v1,
+        kind: 'ownclass.question.response',
+        publicPayload: { id: 's2', type: 'response', stemMd: '写出充要条件证明过程', knowledge: ['逻辑'], difficulty: 3, hintCount: 0, gradingPolicy: 'reference_self' },
+      },
+    ]]);
+    const initialView: ProjectedView = {
+      runId, runCompleted: true, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
+      summary: { numerator: 0, denominator: 1 },
+      nodes: {
+        [nodeQ1]: makeSubmittedNode(nodeQ1, '充分性与必要性证明', {
+          allowedCommands: ['record_verdict'],
+          feedback: { assets: { answer: '先证充分性再证必要性' } },
+        }),
+      },
+    };
+    const recordedVerdicts: unknown[] = [];
+    let latestReview: RunBootstrapData['historicalReview'] = {
+      [nodeQ1]: { teacherMark: null, teacherComment: null, selfReviewAllowed: true, selfReview: null },
+    };
+
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input), 'http://kernel.test');
+      if (url.pathname.endsWith('/commands')) {
+        const cmd = JSON.parse(String(init?.body)) as { outcome: 'correct' | 'incorrect'; expectedRevision: number };
+        recordedVerdicts.push(cmd);
+        latestReview = {
+          [nodeQ1]: {
+            teacherMark: null, teacherComment: null, selfReviewAllowed: true,
+            selfReview: { verdict: cmd.outcome === 'correct' ? 'correct' : 'wrong', at: nowIso, revision: cmd.expectedRevision + 1 },
+          },
+        };
+        return Response.json({ ok: true, value: { fact: null, view: initialView } });
+      }
+      if (url.pathname.endsWith('/bootstrap')) {
+        return Response.json({
+          ok: true,
+          value: {
+            runId, namespaceId, principalId, learnerOpaqueId: 'opaque_218' as ActorOpaqueId, originErasureSeq: 0,
+            spec, publicItems: [...publicItems.values()], initialView, historicalReview: latestReview,
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url.pathname}`);
+    });
+
+    render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={runId} namespaceId={namespaceId} principalId={principalId} spec={spec} publicItems={publicItems}
+          client={new OwnClassKernelClient({ baseUrl: '', fetchImpl })} initialView={initialView} readOnly
+          releasedReviews={latestReview}
+        />
+      </MemoryRouter>,
+    );
+
+    const selfRegion = await screen.findByRole('region', { name: '对照自评' });
+    expect(screen.queryByRole('region', { name: '排序自评' })).toBeNull();
+    expect(within(selfRegion).getByText('请对照参考答案完成自评')).toBeVisible();
+    fireEvent.click(within(selfRegion).getByRole('button', { name: '自评正确' }));
+    await waitFor(() => expect(within(selfRegion).getByRole('status')).toHaveTextContent('已自评 正确'));
+    expect(recordedVerdicts[0]).toMatchObject({
+      kind: 'record_verdict', lane: 'self', expectedRevision: 0, outcome: 'correct',
+      target: { scope: 'slot', deliveryId, slotId, unitId: `auto_${slotId}` },
+    });
+  });
 });
