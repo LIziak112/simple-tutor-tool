@@ -720,16 +720,7 @@ export class FormalAiTaskService {
       questionId: task.questionId,
       questionRevisionId: task.questionRevisionId,
       context: next.contextSnapshot,
-      materials: task.materials
-        .filter((material) => material.state === 'ready')
-        .map((material) => ({
-          index: material.pageIndex,
-          kind: material.kind,
-          downloadUrl: `/api/student/ai/tasks/${task.id}/materials/${material.pageIndex}.png`,
-          byteSize: material.byteSize,
-          pixelWidth: material.pixelWidth,
-          pixelHeight: material.pixelHeight,
-        })),
+      materials: [],
       lease: { leaseToken, leaseUntil },
       turnsUsed: record.messages.filter((message) => message.role === 'assistant')
         .length,

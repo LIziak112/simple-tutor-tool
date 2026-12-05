@@ -7,11 +7,13 @@ import {
   aiTaskFollowupRequestSchema,
   aiTaskListDataSchema,
   aiTaskListQuerySchema,
+  aiTaskOriginSummarySchema,
   aiTaskPublicSchema,
   aiTaskShareRequestSchema,
   aiTaskUpdatePendingRequestSchema,
   type AiTaskListData,
   type AiTaskListQuery,
+  type AiTaskOriginSummary,
   type AiTaskPublic,
 } from '@tutor/contract';
 import type { Context, MiddlewareHandler } from 'hono';
@@ -19,14 +21,17 @@ import { createMiddleware } from 'hono/factory';
 import { z } from 'zod';
 import { FormalAiTaskError } from './formal-ai-task-service.js';
 import { ensureStudentAiSchema, listDecryptedStudentAiConnections } from './student-ai-connection-service.js';
+import { readStudentLearning } from './student-learning-reads.js';
 import type { MountStudentPortalDeps, StudentAiEnv } from './student-portal-types.js';
 
 type TaskStore = Pick<MountStudentPortalDeps, 'cognitiveStore' | 'resolveActorOpaqueId'>;
-type QueueDeps = Pick<MountStudentPortalDeps, 'app' | 'getDb' | 'cognitiveStore' | 'resolveActorOpaqueId'>;
+type OptionalOriginDeps = Partial<Pick<MountStudentPortalDeps, 'handle' | 'authorizeLearningRead'>>;
+type QueueDeps = Pick<MountStudentPortalDeps, 'app' | 'getDb' | 'cognitiveStore' | 'resolveActorOpaqueId'> & OptionalOriginDeps;
 type TaskDeps = Pick<
   MountStudentPortalDeps,
   'app' | 'formalAiTasks' | 'getDb' | 'readJsonBounded' | 'cognitiveStore' | 'resolveActorOpaqueId'
->;
+> &
+  OptionalOriginDeps;
 
 const queueActionSchema = z.enum(['cancel', 'resume', 'retry', 'archive']);
 
@@ -43,6 +48,14 @@ const companionAiTaskRecordSchema = z.object({
 const companionAiTaskSummaryRecordSchema = z.object({
   status: z.enum(['queued', 'running', 'completed', 'failed']),
   openedAt: z.string().nullable().optional(),
+});
+
+const lessonAttemptSourceRowSchema = z.object({
+  run_id: z.string(),
+  course_id: z.string().nullable(),
+  unit_id: z.string().nullable(),
+  lecture_id: z.string(),
+  lecture_title: z.string().nullable(),
 });
 
 const legacyOpaqueId = z.custom<ActorOpaqueId>((value) => typeof value === 'string');
@@ -152,14 +165,145 @@ function filteredAiTasks(tasks: readonly AiTaskPublic[], query: AiTaskListQuery)
     .sort(compareAiTaskOrder);
 }
 
-export function paginateStudentAiTasks(tasks: readonly AiTaskPublic[], query: AiTaskListQuery): AiTaskListData {
+function sliceAiTaskPage(tasks: readonly AiTaskPublic[], query: AiTaskListQuery) {
   const filtered = filteredAiTasks(tasks, query);
   const cursor = query.cursor === undefined ? null : decodeAiTaskListCursor(query.cursor);
   const remaining = cursor === null ? filtered : filtered.filter((task) => compareAiTaskOrder(task, cursor) > 0);
   const page = remaining.slice(0, query.limit);
   const last = page.at(-1);
   const nextCursor = remaining.length > query.limit && last !== undefined ? encodeAiTaskListCursor(last) : null;
-  return aiTaskListDataSchema.parse({ tasks: page, nextCursor });
+  return { page, nextCursor };
+}
+
+export function paginateStudentAiTasks(
+  tasks: readonly AiTaskPublic[],
+  query: AiTaskListQuery,
+  origins?: Record<string, AiTaskOriginSummary>,
+): AiTaskListData {
+  const { page, nextCursor } = sliceAiTaskPage(tasks, query);
+  return aiTaskListDataSchema.parse({
+    tasks: page,
+    nextCursor,
+    ...(origins !== undefined ? { origins } : {}),
+  });
+}
+
+function readLessonAttemptSources(
+  db: ReturnType<QueueDeps['getDb']>,
+  namespaceId: string,
+  runIds: readonly string[],
+) {
+  if (runIds.length === 0) return new Map<string, z.infer<typeof lessonAttemptSourceRowSchema>>();
+  const hasSources = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_course_attempt_sources'").get(),
+  );
+  if (!hasSources) return new Map<string, z.infer<typeof lessonAttemptSourceRowSchema>>();
+  const hasLectures = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_library_lectures'").get(),
+  );
+  const rows = lessonAttemptSourceRowSchema.array().parse(
+    db
+      .prepare(
+        hasLectures
+          ? `SELECT s.run_id, s.course_id, s.unit_id, s.lecture_id, l.title AS lecture_title
+             FROM host_course_attempt_sources s
+             LEFT JOIN host_library_lectures l
+               ON l.namespace_id = s.namespace_id AND l.id = s.lecture_id
+             WHERE s.namespace_id = ? AND s.run_id IN (SELECT value FROM json_each(?))`
+          : `SELECT s.run_id, s.course_id, s.unit_id, s.lecture_id, NULL AS lecture_title
+             FROM host_course_attempt_sources s
+             WHERE s.namespace_id = ? AND s.run_id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(namespaceId, JSON.stringify(runIds)),
+  );
+  return new Map(rows.map((row) => [row.run_id, row]));
+}
+
+async function resolveStudentAiTaskOrigins(
+  deps: QueueDeps,
+  actor: ActorContext,
+  page: readonly AiTaskPublic[],
+): Promise<Record<string, AiTaskOriginSummary>> {
+  if (page.length === 0 || !deps.handle || !deps.authorizeLearningRead) return {};
+  const db = deps.getDb();
+  const attemptIds = new Set(page.map((task) => task.attemptId));
+  const runs = await readStudentLearning(deps.handle, db, actor, deps.authorizeLearningRead, attemptIds);
+  const runByAttemptId = new Map(runs.map((run) => [run.record.attemptId, run]));
+  const courseRunIds = runs.filter((run) => run.source.sourceType === 'course').map((run) => run.record.runId);
+  const lessonByRunId = readLessonAttemptSources(db, actor.namespaceId, courseRunIds);
+
+  const origins: Record<string, AiTaskOriginSummary> = {};
+  for (const task of page) {
+    const run = runByAttemptId.get(task.attemptId);
+    if (!run) continue;
+    const activeQuestions = run.nodes.filter((node) => node.question !== null && node.projected.active);
+    const questionIndex = activeQuestions.findIndex((node) => node.nodeId === task.questionId);
+    const questionNo = questionIndex >= 0 ? questionIndex + 1 : null;
+
+    if (run.source.sourceType === 'assignment') {
+      origins[task.id] = aiTaskOriginSummarySchema.parse({
+        sourceType: 'assignment',
+        attemptNo: run.source.attemptNo,
+        title: run.source.assignmentTitle,
+        unitTitle: null,
+        assignmentId: run.source.assignmentId,
+        courseId: run.source.courseId,
+        unitId: null,
+        lectureId: null,
+        attemptStatus: run.record.status,
+        questionNo,
+        batch: null,
+      });
+      continue;
+    }
+    if (run.source.sourceType === 'wrong') {
+      origins[task.id] = aiTaskOriginSummarySchema.parse({
+        sourceType: 'wrong',
+        attemptNo: run.source.attemptNo,
+        title: null,
+        unitTitle: null,
+        assignmentId: null,
+        courseId: null,
+        unitId: null,
+        lectureId: null,
+        attemptStatus: run.record.status,
+        questionNo,
+        batch: null,
+      });
+      continue;
+    }
+    const lesson = lessonByRunId.get(run.record.runId);
+    if (lesson) {
+      origins[task.id] = aiTaskOriginSummarySchema.parse({
+        sourceType: 'lesson',
+        attemptNo: run.source.attemptNo,
+        title: lesson.lecture_title ?? run.source.courseName ?? run.source.unitTitle,
+        unitTitle: null,
+        assignmentId: null,
+        courseId: lesson.course_id ?? run.source.courseId,
+        unitId: lesson.unit_id ?? run.source.unitId,
+        lectureId: lesson.lecture_id,
+        attemptStatus: run.record.status,
+        questionNo,
+        batch: null,
+      });
+      continue;
+    }
+    origins[task.id] = aiTaskOriginSummarySchema.parse({
+      sourceType: 'course',
+      attemptNo: run.source.attemptNo,
+      title: run.source.courseName,
+      unitTitle: run.source.unitTitle,
+      assignmentId: null,
+      courseId: run.source.courseId,
+      unitId: run.source.unitId,
+      lectureId: null,
+      attemptStatus: run.record.status,
+      questionNo,
+      batch: null,
+    });
+  }
+  return origins;
 }
 
 function getQueueSummary(c: Context<StudentAiEnv>, deps: QueueDeps) {
@@ -173,7 +317,7 @@ function listCompanionTasks(c: Context<StudentAiEnv>, deps: QueueDeps) {
   return c.json({ ok: true, data: { tasks: companionTasks(readTaskRecords(deps, actor) ?? []) } });
 }
 
-function listFormalTasks(c: Context<StudentAiEnv>, deps: QueueDeps) {
+async function listFormalTasks(c: Context<StudentAiEnv>, deps: QueueDeps) {
   const { getDb } = deps;
   const { actor } = c.var;
   const rawLimit = c.req.query('limit');
@@ -194,10 +338,13 @@ function listFormalTasks(c: Context<StudentAiEnv>, deps: QueueDeps) {
   try {
     const records = readTaskRecords(deps, actor);
     if (records !== null) {
-      return c.json({ ok: true, data: paginateStudentAiTasks(publicTasks(records), query.data) });
+      const tasks = publicTasks(records);
+      const { page, nextCursor } = sliceAiTaskPage(tasks, query.data);
+      const origins = await resolveStudentAiTaskOrigins(deps, actor, page);
+      return c.json({ ok: true, data: aiTaskListDataSchema.parse({ tasks: page, nextCursor, origins }) });
     }
     ensureStudentAiSchema(getDb());
-    return c.json({ ok: true, data: paginateStudentAiTasks([], query.data) });
+    return c.json({ ok: true, data: paginateStudentAiTasks([], query.data, {}) });
   } catch (error) {
     if (error instanceof Error && error.message === '分页游标无效。') {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: error.message }, 400);
@@ -309,6 +456,9 @@ export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Conte
       (input) => formalAiTasks.createTask(c.var.actor, input),
       201,
     ),
+  );
+  app.get('/api/student/ai/tasks/:id/materials/:file', requireStudent, (c) =>
+    c.json({ ok: false, error: 'NOT_FOUND', message: '当前版本不托管单题任务材料快照。' }, 404),
   );
   app.get('/api/student/ai/tasks/:id', requireStudent, requireFormalTasks, (c) => {
     const id = z.uuid().safeParse(c.req.param('id'));

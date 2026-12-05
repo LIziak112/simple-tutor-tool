@@ -953,3 +953,177 @@ test('the background queue completes both in-app and companion tasks through the
   assert.equal(prompts.length, 2);
   assert.ok(prompts.some(prompt => prompt.includes('Practice a short explanation.')));
 });
+
+test('GET /api/student/ai/tasks populates origins across assignment, course, lesson, and wrong sources', async (t) => {
+  const { aiTaskListDataSchema } = await import('@tutor/contract');
+  const f = await fixture(t);
+  const { teacherCookie: teacher, studentCookie: learner } = f;
+  await f.req(learner, '/api/student/ai/connections', { channel: 'mcp', isDefault: true }, 201);
+
+  const assignTask = await f.req(learner, '/api/student/ai/tasks', createRequest(f, randomUUID()), 201);
+  const assignBoot = await f.req(learner, `/api/kernel/runs/${f.runId}/bootstrap`);
+  await f.req(learner, `/api/kernel/runs/${f.runId}/commands`, {
+    kind: 'submit_delivery',
+    runId: f.runId,
+    nodeId: f.nodeId,
+    operationId: randomUUID(),
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: assignBoot.spec.nodes[0].slots[0].slotId, payload: { kind: 'scalar', value: 'B' } }],
+  });
+  await f.req(learner, `/api/student/assignments/${f.assignmentId}/submit`, { runId: f.runId });
+
+  const courseUnit = await f.req(teacher, '/api/teacher/import/commit', {
+    markdown: `---\nkind: practice\nunit: "有理数小练"\n---\n\n::::question{id=course_q1 type=choice difficulty=1 knowledge="num"}\n2 + 2 = ?\n- [x] 4\n- [ ] 5\n::::\n`,
+  });
+  const lessonDoc = await f.req(teacher, '/api/teacher/import/commit', {
+    markdown: `---\nkind: lesson\nunit: lesson_origin_unit\n---\n\n# 绝对值讲练\n\n绝对值表示距离。\n\n::::question{id=lesson_q1 type=choice difficulty=1 knowledge="abs"}\n|-3| = ?\n- [x] 3\n- [ ] -3\n::::\n`,
+  });
+  const course = await f.req(teacher, '/api/teacher/courses', { name: '七年级数学同步课' }, 201);
+  const courseId = course.course?.id ?? course.id;
+  await f.req(teacher, `/api/teacher/courses/${courseId}/members`, { studentIds: [f.actor.principalId] });
+  await f.req(teacher, `/api/teacher/courses/${courseId}/items`, { items: [{ kind: 'unit', refId: courseUnit.unitId }, { kind: 'lecture', refId: lessonDoc.lectures[0].id }] }, 201);
+
+  const courseAttempt = await f.req(learner, `/api/student/courses/${courseId}/units/${courseUnit.unitId}/attempt`, {});
+  const courseBoot = await f.req(learner, `/api/kernel/runs/${courseAttempt.runId}/bootstrap`);
+  const courseNodeId = courseBoot.spec.nodes[0].nodeId;
+  const courseTask = await f.req(learner, '/api/student/ai/tasks', {
+    attemptId: courseAttempt.attemptId,
+    questionId: courseNodeId,
+    question: '课程题求助',
+    channel: 'mcp',
+    materials: { annotation: false, draft: false, formalInk: false },
+    mutationId: randomUUID(),
+  }, 201);
+
+  const lessonAttempt = await f.req(learner, `/api/student/lectures/${lessonDoc.lectures[0].id}/lesson/attempt?courseId=${encodeURIComponent(courseId)}`, {});
+  const lessonBoot = await f.req(learner, `/api/kernel/runs/${lessonAttempt.runId}/bootstrap`);
+  const lessonNodeId = lessonBoot.spec.nodes[0].nodeId;
+  const lessonTask = await f.req(learner, '/api/student/ai/tasks', {
+    attemptId: lessonAttempt.attemptId,
+    questionId: lessonNodeId,
+    question: '讲练题求助',
+    channel: 'mcp',
+    materials: { annotation: false, draft: false, formalInk: false },
+    mutationId: randomUUID(),
+  }, 201);
+
+  const wrongList = await f.req(learner, '/api/student/wrong-questions');
+  assert.ok(wrongList.questions.length >= 1, 'expected at least 1 wrong question');
+  const wrongAttempt = await f.req(learner, '/api/student/wrong-practice', {
+    operationId: randomUUID(),
+    questionIds: [wrongList.questions[0].questionId],
+  }, 201);
+  const wrongBoot = await f.req(learner, `/api/kernel/runs/${wrongAttempt.runId}/bootstrap`);
+  const wrongNodeId = wrongBoot.spec.nodes[0].nodeId;
+  const wrongTask = await f.req(learner, '/api/student/ai/tasks', {
+    attemptId: wrongAttempt.attemptId,
+    questionId: wrongNodeId,
+    question: '错题重练求助',
+    channel: 'mcp',
+    materials: { annotation: false, draft: false, formalInk: false },
+    mutationId: randomUUID(),
+  }, 201);
+
+  const listed = aiTaskListDataSchema.parse(await f.req(learner, '/api/student/ai/tasks?limit=20'));
+  assert.ok(listed.origins, 'GET /api/student/ai/tasks must populate origins dictionary');
+
+  const assignOrigin = listed.origins[assignTask.id];
+  assert.equal(assignOrigin?.sourceType, 'assignment');
+  assert.equal(typeof assignOrigin?.title, 'string');
+  assert.equal(assignOrigin?.unitTitle, null);
+  assert.equal(assignOrigin?.assignmentId, f.assignmentId);
+  assert.equal(assignOrigin?.attemptStatus, 'graded');
+  assert.equal(assignOrigin?.questionNo, 1);
+  assert.equal(assignOrigin?.batch, null);
+
+  const courseOrigin = listed.origins[courseTask.id];
+  assert.deepEqual(courseOrigin, {
+    sourceType: 'course',
+    attemptNo: 1,
+    title: '七年级数学同步课',
+    unitTitle: '有理数小练',
+    assignmentId: null,
+    courseId,
+    unitId: courseUnit.unitId,
+    lectureId: null,
+    attemptStatus: 'draft',
+    questionNo: 1,
+    batch: null,
+  });
+
+  const lessonOrigin = listed.origins[lessonTask.id];
+  assert.deepEqual(lessonOrigin, {
+    sourceType: 'lesson',
+    attemptNo: 1,
+    title: '绝对值讲练',
+    unitTitle: null,
+    assignmentId: null,
+    courseId,
+    unitId: lessonOrigin?.unitId ?? null,
+    lectureId: lessonDoc.lectures[0].id,
+    attemptStatus: 'draft',
+    questionNo: 1,
+    batch: null,
+  });
+  assert.ok(lessonOrigin?.unitId, 'lesson origin must retain linked unitId');
+
+  const wrongOrigin = listed.origins[wrongTask.id];
+  assert.deepEqual(wrongOrigin, {
+    sourceType: 'wrong',
+    attemptNo: 1,
+    title: null,
+    unitTitle: null,
+    assignmentId: null,
+    courseId: null,
+    unitId: null,
+    lectureId: null,
+    attemptStatus: 'draft',
+    questionNo: 1,
+    batch: null,
+  });
+});
+
+test('per-question material snapshot route returns JSON 404 and claimMcpTask omits unbacked material URLs', async (t) => {
+  const f = await fixture(t);
+  const connection = await f.req(f.studentCookie, '/api/student/ai/connections', { channel: 'mcp', isDefault: true }, 201);
+  const task = await f.req(f.studentCookie, '/api/student/ai/tasks', createRequest(f, randomUUID()), 201);
+
+  const stored = f.readTranscript(task.id);
+  assert.ok(stored);
+  const seededContent = {
+    ...stored.content,
+    task: {
+      ...stored.content.task,
+      materials: [
+        {
+          id: '99999999-9999-4999-8999-999999999999',
+          taskId: task.id,
+          kind: 'formal_ink',
+          pageIndex: 0,
+          pixelWidth: 800,
+          pixelHeight: 600,
+          byteSize: 1024,
+          hash: 'a'.repeat(64),
+          state: 'ready',
+          missingReason: null,
+        },
+      ],
+    },
+  };
+  const service = f.formalService();
+  service.deps.cognitiveStore.saveChatTranscript({
+    namespaceId: f.actor.namespaceId,
+    learnerOpaqueId: f.learnerOpaqueId,
+    transcriptId: `ai_task_${task.id}`,
+    originErasureSeq: 1,
+    content: seededContent,
+    createdAt: stored.createdAt,
+  });
+
+  const claim = await service.claimMcpTask(f.actor, task.id, connection.connection.id);
+  assert.deepEqual(claim.materials, []);
+
+  await f.req('', `/api/student/ai/tasks/${task.id}/materials/0.png`, undefined, 401);
+  const notFound = await f.req(f.studentCookie, `/api/student/ai/tasks/${task.id}/materials/0.png`, undefined, 404);
+  assert.equal(notFound, undefined);
+});
