@@ -216,34 +216,8 @@ export class HostBackupService {
       return st.isFile() && !st.isSymbolicLink() ? [{ filename, createdAt: st.mtime.toISOString(), sizeBytes: st.size }] : [];
     }).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.filename.localeCompare(a.filename)) };
   }
-  async restoreDatabaseSnapshot(name: string, databasePath: string) {
-    // A database-only restore replays deletions against the current attachments.
-    // Keep the original tree available to the same rollback participant as ZIP restores.
-    const target = path.resolve(this.deps.blobDir);
-    assertRegularTree(target);
-    const temp = fs.mkdtempSync(path.join(path.dirname(target), '.ownclass-restore-'));
-    const staged = path.join(temp, 'new');
-    try {
-      if (fs.existsSync(target)) {
-        fs.cpSync(target, staged, { recursive: true, filter: file => {
-          const stat = fs.lstatSync(file);
-          if (!stat.isFile() && !stat.isDirectory()) invalid('附件目录包含不支持的文件链接。');
-          return true;
-        } });
-      } else {
-        fs.mkdirSync(staged);
-      }
-      this.pendingTrees.push({ target, staged, previous: path.join(temp, 'previous'), movedOld: false, movedNew: false });
-      return await this.deps.multiKernel.restoreWithAuthority(name, databasePath);
-    } finally {
-      if (!this.deps.multiKernel.recoveryCoordinator.isWritesPaused()) {
-        this.deps.blobErasure.clearRecoverySnapshot();
-        this.pendingTrees = [];
-        fs.rmSync(temp, { recursive: true, force: true });
-      }
-    }
-  }
   async restore(bytes: Buffer): Promise<BackupRestoreResult> {
+    if (this.deps.multiKernel.inMemory) invalid('内存数据库实例不支持文件备份恢复。');
     let files: Map<string, Buffer>;
     try { files = await unpackArchive(bytes); } catch (error) { if (error instanceof BackupError) throw error; return invalid('ZIP 无法读取或结构不合法。'); }
     const manifestBytes = files.get('manifest.json'), signature = files.get('manifest.hmac');

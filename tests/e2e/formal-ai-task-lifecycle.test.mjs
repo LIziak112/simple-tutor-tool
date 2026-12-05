@@ -75,10 +75,9 @@ async function fixture(t, assignmentSettings = {}) {
     return body.data ?? body.value;
   }
 
-  const register = await raw('', '/api/auth/register-teacher', {
-    username: 'formal_ai_teacher',
+  const register = await raw('', '/api/public/teacher/setup', {
+    loginName: 'formal_ai_teacher',
     password: 'Synthetic-only-123!',
-    displayName: 'Formal AI teacher',
   });
   assert.equal(register.status, 201);
   const teacherCookie = register.headers.get('set-cookie').split(';')[0];
@@ -94,14 +93,10 @@ async function fixture(t, assignmentSettings = {}) {
     { displayName: 'Other formal AI student' },
     201,
   );
-  const login = await raw('', '/api/auth/student-link-login', {
-    loginToken: student.linkToken,
-  });
+  const login = await raw('', '/api/public/s/' + encodeURIComponent(student.linkToken));
   assert.equal(login.status, 200);
   const studentCookie = login.headers.get('set-cookie').split(';')[0];
-  const otherLogin = await raw('', '/api/auth/student-link-login', {
-    loginToken: otherStudent.linkToken,
-  });
+  const otherLogin = await raw('', '/api/public/s/' + encodeURIComponent(otherStudent.linkToken));
   assert.equal(otherLogin.status, 200);
   const otherStudentCookie = otherLogin.headers.get('set-cookie').split(';')[0];
   const unit = await req(

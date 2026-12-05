@@ -42,7 +42,7 @@ async function fixture(t, { afterDue = false } = {}) {
     const teacherCookie = cookieOf(registered);
     async function createStudent(displayName) {
         const student = await req(teacherCookie, '/api/teacher/students', { displayName }, 201);
-        const login = await raw('', '/api/auth/student-link-login', { loginToken: student.linkToken });
+        const login = await raw('', '/api/public/s/' + encodeURIComponent(student.linkToken));
         const cookie = cookieOf(login);
         const connection = await req(cookie, '/api/student/ai/connections', { channel: 'mcp' }, 201);
         return { id: student.student.id, cookie, token: connection.credential.token, connectionId: connection.connection.id };
@@ -50,16 +50,20 @@ async function fixture(t, { afterDue = false } = {}) {
     const students = [await createStudent('Review owner'), await createStudent('Other owner')];
     const unit = await req(teacherCookie, '/api/teacher/import/commit', { markdown: '---\nkind: practice\nunit: whole_review\n---\n\n::::question{id=q1 type=choice difficulty=2 knowledge="algebra"}\nWhich value is two?\n- [x] Two\n- [ ] Three\n::::\n\n::::question{id=q2 type=choice difficulty=1}\nWhich value is one?\n- [x] One\n- [ ] Four\n::::\n' });
     const assignment = (await req(teacherCookie, '/api/teacher/assignments', { operationId: randomUUID(), unitIds: [unit.unitId], studentIds: [students[0].id], unitGrouping: 'merged', allowPerQuestionFeedback: false, allowRedo: false, ...(afterDue ? { answerRelease: 'after_due', dueAt: '2026-11-27T13:00:00.000Z' } : {}) }, 201)).assignments[0];
-    const { runId } = await req(students[0].cookie, `/api/student/assignments/${assignment.id}/attempt`, {});
+    const { runId, attemptId: openedAttemptId } = await req(students[0].cookie, `/api/student/assignments/${assignment.id}/attempt`, {});
     const boot = z.object({ spec: z.object({ nodes: z.array(z.object({ nodeId: z.string(), slots: z.array(z.object({ slotId: z.string() })).min(1) })) }) }).parse(await req(students[0].cookie, `/api/kernel/runs/${runId}/bootstrap`));
     const { attemptId } = (await req(students[0].cookie, '/api/student/records')).records[0];
+    assert.equal(openedAttemptId, attemptId, 'assignment open attemptId must align with runIdToUuid');
     const http = (url, data, status = 200) => req(students[0].cookie, '/api/student/ai/attempt-reviews' + url, data, status);
     async function finish() {
         for (const [index, node] of boot.spec.nodes.entries()) {
             const slot = assertDefined(node.slots[0], 'Fixture question must have a submission slot');
             await req(students[0].cookie, `/api/kernel/runs/${runId}/commands`, { kind: 'submit_delivery', operationId: randomUUID(), runId, nodeId: node.nodeId, attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 }, entries: [{ slotId: slot.slotId, payload: { kind: 'scalar', value: index === 0 ? 'B' : 'A' } }] });
         }
-        await req(students[0].cookie, `/api/student/assignments/${assignment.id}/submit`, { runId });
+        const submitted = await req(students[0].cookie, `/api/student/assignments/${assignment.id}/submit`, { runId });
+        assert.equal(submitted.attemptId, attemptId, 'assignment submit attemptId must align with runIdToUuid');
+        const detail = await req(teacherCookie, `/api/teacher/assignments/${assignment.id}`);
+        assert.equal(detail.roster[0]?.attemptId, attemptId, 'teacher assignment roster attemptId must align with runIdToUuid');
     }
     async function rpc(name, args, student = students[0], status = 200) {
         const res = await server.app.request('http://localhost/mcp/student', { method: 'POST', headers: { Authorization: `Bearer ${student.token}`, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }) });

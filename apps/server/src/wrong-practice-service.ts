@@ -104,8 +104,14 @@ export class WrongPracticeService {
         const ref = frozen.slots.find(slot => slot.itemRef)?.itemRef;
         const item = ref && bootstrap.value.publicItems.find(item => item.itemId === ref.itemId && item.version === ref.version);
         if (!item) return fail('SOURCE_UNAVAILABLE', '冻结题目内容不可用。', 409);
+        const publicKindByRef = new Map(
+          bootstrap.value.publicItems.map(pub => [`${pub.itemId}@${pub.version}`, pub.kind] as const),
+        );
+        const materialRefs = frozen.materialRefs.filter(
+          mr => publicKindByRef.get(`${mr.itemId}@${mr.version}`) !== 'ownclass.lecture',
+        );
         const mapped = nodeId.parse(`wn_${hash(`${spec}:${questionKey}`)}`);
-        nodes.push({ ...frozen, nodeId: mapped, dependsOn: [], completionRole: 'required' });
+        nodes.push({ ...frozen, nodeId: mapped, materialRefs, dependsOn: [], completionRole: 'required' });
         const origin = source.node.questionOrigin;
         origins.push({ nodeId: mapped, questionKey, unitId: origin.unitId, unitTitle: origin.unitTitle, revision: origin.revision, digest: computeJcsDigest(item.publicPayload) });
       }

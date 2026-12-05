@@ -22,15 +22,13 @@ async function fixture(t) {
     assert.equal(response.status, status, url + ': ' + text); const json = JSON.parse(text); return json.data ?? json.value ?? json;
   }
   async function teacher(username, setup = false) {
-    const response = await raw('', setup ? '/api/public/teacher/setup' : '/api/auth/register-teacher', setup
-      ? { loginName: username, password: 'Synthetic-only-123!' }
-      : { username, password: 'Synthetic-only-123!', displayName: username });
+    const response = await raw('', setup ? '/api/public/teacher/setup' : '/api/public/teacher/register', { loginName: username, password: 'Synthetic-only-123!' });
     assert.equal(response.status, 201); return response.headers.get('set-cookie').split(';')[0];
   }
   const ac = await teacher('import_owner', true); const bc = await teacher('import_foreign');
   async function student(name) {
     const created = await req(ac, '/api/teacher/students', { displayName: name }, 201);
-    const response = await raw('', '/api/auth/student-link-login', { loginToken: created.linkToken });
+    const response = await raw('', '/api/public/s/' + encodeURIComponent(created.linkToken));
     assert.equal(response.status, 200); return { id: created.student.id, cookie: response.headers.get('set-cookie').split(';')[0] };
   }
   const commit = (data, cookie = ac) => req(cookie, '/api/teacher/import/commit', { filename: 'source.md', ...data });
@@ -203,7 +201,7 @@ test('superseded drafts follow an explicit takeover chain but still enforce ever
   assert.equal((await f.req(learner.cookie, attemptPath, {})).runId, opened.runId);
   await f.req(peer.cookie, bootstrapPath, undefined, 403);
   const foreign = await f.req(f.bc, '/api/teacher/students', { displayName: 'Foreign student' }, 201);
-  const foreignLogin = await f.raw('', '/api/auth/student-link-login', { loginToken: foreign.linkToken });
+  const foreignLogin = await f.raw('', '/api/public/s/' + encodeURIComponent(foreign.linkToken));
   await f.req(foreignLogin.headers.get('set-cookie').split(';')[0], bootstrapPath, undefined, 403);
   const origin = f.db.prepare('SELECT namespace_id,student_id FROM host_learning_attempts WHERE run_id=?').get(opened.runId);
   const membership = f.db.prepare('SELECT * FROM host_course_members WHERE course_id=? AND student_id=?').get(course.id, origin.student_id);

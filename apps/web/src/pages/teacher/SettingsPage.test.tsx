@@ -4,13 +4,13 @@ import { MemoryRouter, useLocation } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { teacherMeKey } from "@/features/auth/teacher-auth";
 import type { ApiServices } from "@/features/runtime/ports/api-services";
-import { fetchTeacherMe, logoutTeacher } from "@/lib/api";
+import { fetchTeacherMe, logoutTeacher } from "@/test/api-mock-seam";
 import { testClientServices } from "@/test/portal-fixture";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import SettingsPage from "./SettingsPage";
 
-vi.mock("@/lib/api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/api")>()),
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   fetchTeacherMe: vi.fn(),
   logoutTeacher: vi.fn(),
   // hall-9533：AI 提示词区在页面测试只要求渲染，不取真实接口
@@ -18,9 +18,6 @@ vi.mock("@/lib/api", async (importOriginal) => ({
     slots: [],
     updatedAt: "1970-01-01T00:00:00.000Z",
   }),
-}));
-
-vi.mock("@/lib/device-api", () => ({
   listDevicesApi: vi.fn(async () => ({
     devices: [],
     unassignedSessionCount: 0,

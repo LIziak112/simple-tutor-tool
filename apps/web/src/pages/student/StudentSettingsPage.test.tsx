@@ -18,18 +18,15 @@ vi.mock("@/features/auth/student-auth", () => ({
   }),
 }));
 
-vi.mock("@/lib/device-api", () => ({
-  listDevicesApi: vi.fn(async () => ({
-    devices: [],
-    unassignedSessionCount: 0,
-  })),
-}));
-
 // 快捷按钮沿用真实控制器，以固定接口响应验证展开、收起与草稿保留。
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
+    listDevicesApi: vi.fn(async () => ({
+      devices: [],
+      unassignedSessionCount: 0,
+    })),
     fetchStudentQuickButtonsApi: async () => ({
       buttons: DEFAULT_QUICK_BUTTONS,
       updatedAt: "1970-01-01T00:00:00.000Z",

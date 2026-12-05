@@ -7,7 +7,7 @@ import {
   downloadBackupApi,
   fetchBackupSnapshots,
   restoreBackupApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 
 /**
@@ -19,8 +19,8 @@ import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
  * api-teacher-backup.test.ts。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchBackupSnapshots: vi.fn(),

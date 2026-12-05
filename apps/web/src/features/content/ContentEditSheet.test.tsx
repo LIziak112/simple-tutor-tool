@@ -11,7 +11,7 @@ import {
   fetchQuestionDetail,
   updateLecture,
   updateQuestion,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { LectureEditSheet, QuestionEditSheet } from "./ContentEditSheet";
 
@@ -25,8 +25,8 @@ import { LectureEditSheet, QuestionEditSheet } from "./ContentEditSheet";
  * CodeMirror mock 为 textarea（与 ImportPage.test 同策略，真实集成走浏览器自验）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchQuestionDetail: vi.fn(),

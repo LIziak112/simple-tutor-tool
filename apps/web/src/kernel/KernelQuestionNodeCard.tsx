@@ -97,24 +97,50 @@ function QuestionCardHeader(p: {
   );
 }
 
+function resolveFallbackDeliveredInk(nodeView: ProjectedNodeView): import('@learning-kernel/core').ArtifactRef | undefined {
+  const deliveries = nodeView.attempts?.at(-1)?.deliveries;
+  if (!deliveries?.length) return undefined;
+  const latestBySlot = new Map<string, (typeof deliveries)[number]['entries'][number]['payload']>();
+  for (const d of deliveries) {
+    for (const e of d.entries) latestBySlot.set(e.slotId, e.payload);
+  }
+  for (const payload of latestBySlot.values()) {
+    const direct = payload.kind === 'reuse_delivery' ? payload.frozenPayload : payload;
+    if (direct?.kind === 'artifact_ref' && direct.ref.driverId === 'ownclass.ink') return direct.ref;
+  }
+  return undefined;
+}
+
 function QuestionInkPreviewList({
-  runId, nodeSpec, client, canWrite, submittedInk, frozenInk,
+  runId, nodeSpec, client, canWrite, submittedInk, frozenInk, inkDrafts,
 }: {
   readonly runId: RunId; readonly nodeSpec: SpecNode; readonly client: OwnClassKernelClient;
   readonly canWrite: boolean; readonly submittedInk: ReturnType<typeof submittedInkLocator>;
   readonly frozenInk: Record<string, import('@learning-kernel/core').ArtifactRef | undefined>;
+  readonly inkDrafts: KernelDraftJournalController['inkDrafts'];
 }) {
   if (submittedInk && !canWrite) {
     return <KernelInkViewer runId={runId} nodeId={nodeSpec.nodeId} artifactRef={submittedInk} client={client} />;
   }
-  return (
-    <>
-      {nodeSpec.slots.map((slot) => {
-        const ref = frozenInk[`${nodeSpec.nodeId}:${slot.slotId}`];
-        return ref ? <KernelInkViewer key={slot.slotId} runId={runId} nodeId={nodeSpec.nodeId} artifactRef={ref} client={client} /> : null;
-      })}
-    </>
+  const localRefs = nodeSpec.slots
+    .map((slot) => ({ slotId: slot.slotId, ref: frozenInk[`${nodeSpec.nodeId}:${slot.slotId}`] }))
+    .filter((x): x is { slotId: typeof x.slotId; ref: NonNullable<typeof x.ref> } => x.ref !== undefined);
+  if (localRefs.length > 0) {
+    return (
+      <>
+        {localRefs.map(({ slotId, ref }) => (
+          <KernelInkViewer key={slotId} runId={runId} nodeId={nodeSpec.nodeId} artifactRef={ref} client={client} />
+        ))}
+      </>
+    );
+  }
+  const hasAnyLocalStrokeHistory = nodeSpec.slots.some(
+    (slot) => (inkDrafts[`${nodeSpec.nodeId}:${slot.slotId}`]?.strokes.length ?? 0) > 0,
   );
+  if (submittedInk && !hasAnyLocalStrokeHistory) {
+    return <KernelInkViewer runId={runId} nodeId={nodeSpec.nodeId} artifactRef={submittedInk} client={client} />;
+  }
+  return null;
 }
 
 function QuestionStemAndSlots(p: {
@@ -132,7 +158,7 @@ function QuestionStemAndSlots(p: {
           {SHARED_BLOCK_REGISTRY.render({ item: p.stemItem, mode: p.readOnly ? 'readonly' : 'interactive' })}
         </BlockHost>
       ) : null}
-      <QuestionInkPreviewList runId={p.runId} nodeSpec={p.nodeSpec} client={p.client} canWrite={p.canWrite} submittedInk={p.submittedInk} frozenInk={p.drafts.frozenInk} />
+      <QuestionInkPreviewList runId={p.runId} nodeSpec={p.nodeSpec} client={p.client} canWrite={p.canWrite} submittedInk={p.submittedInk} frozenInk={p.drafts.frozenInk} inkDrafts={p.drafts.inkDrafts} />
       <div className="space-y-4 pt-1">
         {scalarSlots.map((slot) => {
           const draftKey = `${p.nodeSpec.nodeId}:${slot.slotId}`;
@@ -180,14 +206,15 @@ function QuestionActionBar(p: {
   );
 }
 
-function deriveNodeFlags(nodeView: ProjectedNodeView, readOnly: boolean) {
+function deriveNodeFlags(nodeView: ProjectedNodeView, readOnly: boolean, hintCount: number) {
   const canSubmit = !readOnly && nodeView.allowedCommands.includes('submit_delivery');
   const canAmend = !readOnly && nodeView.allowedCommands.includes('amend_delivery');
   const hasDeliveries = (nodeView.attempts?.at(-1)?.deliveries.length ?? 0) > 0;
+  const unlockedHintCount = Object.keys(nodeView.feedback?.assets ?? {}).filter((k) => /^hint_\d+$/.test(k)).length;
   return {
     canWrite: canSubmit || canAmend,
     canAmendOpen: canAmend && Boolean(nodeView.currentOpenAttemptId),
-    canHint: !readOnly && nodeView.allowedCommands.includes('request_hint'),
+    canHint: !readOnly && nodeView.allowedCommands.includes('request_hint') && hintCount > unlockedHintCount,
     showSealedScratch: readOnly || hasDeliveries,
   };
 }
@@ -248,12 +275,14 @@ export function KernelQuestionNodeCard({
   const meta = parseQuestionSlotMeta(primaryItem);
   const inkSlot = nodeSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? primarySlot;
   const slotDriverIds = nodeSpec.slots.map((s) => s.artifactDriverId).filter((d): d is string => typeof d === 'string');
-  const flags = deriveNodeFlags(nodeView, shared.readOnly);
+  const flags = deriveNodeFlags(nodeView, shared.readOnly, meta.hintCount);
   const outcomeBadge = formatOutcomeBadge(nodeView.feedback?.verdictFields?.outcome);
   const typeLabel = KERNEL_QUESTION_TYPE_LABELS[meta.questionType] || meta.questionType || '题目';
   const annotationTargetId = `question-annotation-target-${nodeSpec.nodeId}`;
   const evidence = shared.submittedEvidence.evidence?.get(nodeSpec.nodeId);
-  const submittedInk = submittedInkLocator(evidence?.ink?.documentUrl, shared.runId, nodeSpec.nodeId);
+  const submittedInk = evidence !== undefined
+    ? submittedInkLocator(evidence.ink?.documentUrl, shared.runId, nodeSpec.nodeId)
+    : resolveFallbackDeliveredInk(nodeView);
   const isSubmitPending = shared.pendingKeys.has(`submit:${nodeSpec.nodeId}`);
   const toolCtx = { scopeKey: nodeSpec.nodeId, nodeId: nodeSpec.nodeId, slotDriverIds, readOnly: !flags.canWrite, role: 'student' as const };
   const toolExtra = buildNodeToolExtra(shared, nodeSpec.nodeId, `${nodeSpec.nodeId}:${inkSlot.slotId}`, annotationTargetId, isSubmitPending);

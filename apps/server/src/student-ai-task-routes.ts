@@ -45,17 +45,6 @@ const companionAiTaskSummaryRecordSchema = z.object({
   openedAt: z.string().nullable().optional(),
 });
 
-const companionAiTaskSqlRowSchema = z
-  .object({
-    id: z.string().min(1),
-    prompt: z.string(),
-    status: z.enum(['queued', 'running', 'completed', 'failed']),
-    resultText: z.string(),
-    openedAt: z.string().nullable(),
-    createdAt: z.string().min(1),
-  })
-  .strict();
-
 const legacyOpaqueId = z.custom<ActorOpaqueId>((value) => typeof value === 'string');
 const taskEnvelope = z.object({ task: aiTaskPublicSchema });
 
@@ -174,54 +163,14 @@ export function paginateStudentAiTasks(tasks: readonly AiTaskPublic[], query: Ai
 }
 
 function getQueueSummary(c: Context<StudentAiEnv>, deps: QueueDeps) {
-  const { getDb } = deps;
   const { actor } = c.var;
-  const cognitive = queueCounts(readTaskRecords(deps, actor) ?? []);
-  const db = getDb();
-  ensureStudentAiSchema(db);
-  const counts = aiQueueSummaryDataSchema.parse(
-    db
-      .prepare(
-        `SELECT
-          COUNT(*) FILTER (WHERE status = 'queued') AS pendingCount,
-          COUNT(*) FILTER (WHERE status = 'running') AS processingCount,
-          COUNT(*) FILTER (WHERE status = 'completed' AND opened_at IS NULL) AS unreadReplyCount
-          FROM host_student_ai_tasks WHERE namespace_id = ? AND student_id = ?`,
-      )
-      .get(actor.namespaceId, actor.principalId),
-  );
-  return c.json({
-    ok: true,
-    data: {
-      pendingCount: counts.pendingCount + cognitive.pendingCount,
-      processingCount: counts.processingCount + cognitive.processingCount,
-      unreadReplyCount: counts.unreadReplyCount + cognitive.unreadReplyCount,
-    },
-  });
+  const counts = aiQueueSummaryDataSchema.parse(queueCounts(readTaskRecords(deps, actor) ?? []));
+  return c.json({ ok: true, data: counts });
 }
 
 function listCompanionTasks(c: Context<StudentAiEnv>, deps: QueueDeps) {
-  const { getDb } = deps;
   const { actor } = c.var;
-  const cognitiveTasks = companionTasks(readTaskRecords(deps, actor) ?? []);
-  const db = getDb();
-  ensureStudentAiSchema(db);
-  const tasks = companionAiTaskSqlRowSchema.array().parse(
-    db
-      .prepare(
-        `SELECT id, prompt, status, result_text AS resultText,
-                opened_at AS openedAt, created_at AS createdAt
-         FROM host_student_ai_tasks
-         WHERE namespace_id = ? AND student_id = ?
-         ORDER BY created_at DESC
-         LIMIT 50`,
-      )
-      .all(actor.namespaceId, actor.principalId),
-  );
-  return c.json({
-    ok: true,
-    data: { tasks: [...tasks, ...cognitiveTasks].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 50) },
-  });
+  return c.json({ ok: true, data: { tasks: companionTasks(readTaskRecords(deps, actor) ?? []) } });
 }
 
 function listFormalTasks(c: Context<StudentAiEnv>, deps: QueueDeps) {

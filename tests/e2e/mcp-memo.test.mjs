@@ -56,7 +56,7 @@ describe('MCP add_memo shared Host persistence', { timeout: 30_000 }, () => {
     };
     const addLearner = async (owner, name) => {
         const created = await payload(await request(owner, '/api/teacher/students', { displayName: name }, 201), studentSchema);
-        const auth = cookie(await request('', '/api/auth/student-link-login', { loginToken: created.linkToken }));
+        const auth = cookie(await request('', '/api/public/s/' + encodeURIComponent(created.linkToken)));
         const connection = await payload(await request(auth, '/api/student/ai/connections', { channel: 'mcp' }, 201), connectionSchema);
         return { id: created.student.id, cookie: auth, connection };
     };
@@ -313,7 +313,7 @@ describe('MCP add_memo shared Host persistence', { timeout: 30_000 }, () => {
     });
     }
     it('isolates namespaces and rejects revoked or anonymous MCP credentials', async () => {
-        const foreignTeacher = cookie(await request('', '/api/auth/register-teacher', { username: 'memo_foreign', displayName: 'Foreign teacher', password: PASSWORD }, 201));
+        const foreignTeacher = cookie(await request('', '/api/public/teacher/register', { loginName: 'memo_foreign', password: PASSWORD }, 201));
         const foreign = await addLearner(foreignTeacher, 'Foreign learner');
         const args = { text: 'Private original', operationId: randomUUID() };
         const memo = await create(args);

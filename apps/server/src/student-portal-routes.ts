@@ -389,7 +389,19 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
         scratchEvidence: evidence.scratchEvidence,
       });
     }
-    return c.json({ ok: true, data: studentAttemptContextSchema.parse({ ...found.record, time: found.time, questionFacts }) });
+    const sourceRow =
+      found.record.sourceType === 'course'
+        ? z
+            .object({ lecture_id: z.string().uuid() })
+            .optional()
+            .parse(
+              db
+                .prepare('SELECT lecture_id FROM host_course_attempt_sources WHERE namespace_id = ? AND run_id = ?')
+                .get(auth.namespaceId, found.record.runId),
+            )
+        : undefined;
+    const lectureId = sourceRow?.lecture_id ?? null;
+    return c.json({ ok: true, data: studentAttemptContextSchema.parse({ ...found.record, lectureId, time: found.time, questionFacts }) });
   });
 
   app.get('/api/student/attempts/:id/review-facts', async (c) => {
@@ -434,7 +446,8 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const runs = await readStudentLearning(handle, getDb(), auth.actor, deps.authorizeLearningRead);
     c.header('Cache-Control', 'private, no-store');
-    return c.json({ ok: true, data: studentNotebookQuestion(runs, c.req.param('questionId')) });
+    const data = await studentNotebookQuestion(handle, getDb(), auth.actor, runs, c.req.param('questionId'));
+    return c.json({ ok: true, data });
   });
 
   mountStudentMemoRoutes(deps, studentActor);

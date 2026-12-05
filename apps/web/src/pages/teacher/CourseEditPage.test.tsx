@@ -11,7 +11,7 @@ import {
   fetchCourseStudentView,
   fetchTeacherCourses,
   fetchTeacherMe,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import {
   fireEvent,
   render,
@@ -30,8 +30,8 @@ import CoursesPage from "./CoursesPage";
  * API 层 mock（真实 D5 过滤行为由服务端 routes/courses.test.ts 覆盖）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchTeacherMe: vi.fn(),
@@ -247,4 +247,17 @@ it("个人学习课程页不显示布置作业", async () => {
   expect(
     screen.queryByRole("button", { name: "布置作业" }),
   ).not.toBeInTheDocument();
+});
+
+it("已有作答或作业记录时，课程详情页头部「删除课程」按钮真实禁用且点击不弹确认框", async () => {
+  mockedDetail.mockResolvedValue({
+    ...DETAIL,
+    hasAttempts: true,
+  });
+  renderPage();
+  await screen.findByText("第1讲 有理数");
+  const deleteBtn = screen.getByRole("button", { name: "删除课程" });
+  expect(deleteBtn).toBeDisabled();
+  fireEvent.click(deleteBtn);
+  expect(screen.queryByText(/删除课程「初一上」/)).not.toBeInTheDocument();
 });

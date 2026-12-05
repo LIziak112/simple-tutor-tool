@@ -117,7 +117,9 @@ test('#236 production DSL delivery from the generator, MCP and public spec HTTP 
     assert.equal(unknown.status, 404);
     assert.equal((await unknown.json()).error, 'NOT_FOUND');
     const { data: student } = await post(app.origin, '/api/teacher/students', { displayName: '验收学生' }, teacherSession);
-    const studentLogin = await post(app.origin, '/api/auth/student-link-login', { loginToken: student.linkToken });
+    const studentLoginRes = await fetch(app.origin + '/api/public/s/' + encodeURIComponent(student.linkToken));
+    assert.equal(studentLoginRes.status, 200);
+    const studentLogin = { cookie: studentLoginRes.headers.get('set-cookie')?.split(';')[0] };
     const { data: studentConnection } = await post(app.origin, '/api/student/ai/connections',
       { channel: 'mcp' }, { cookie: studentLogin.cookie, 'x-portal': 'student' });
     await mcp(app.origin, '/mcp/student', studentConnection.credential.token, async client => {

@@ -17,7 +17,7 @@ async function fixture(t) {
     const response = await server.app.request('http://localhost' + url, { method: body === undefined ? 'GET' : 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json', 'x-portal': cookie.includes('student') ? 'student' : 'teacher' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     const value = await response.json(); assert.equal(response.status, status, url + ': ' + JSON.stringify(value)); return value.data ?? value.value;
   }
-  const registration = await server.app.request('http://localhost/api/auth/register-teacher', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'media_synthetic_owner', password: 'Synthetic-only-123!', displayName: 'Synthetic owner' }) });
+  const registration = await server.app.request('http://localhost/api/public/teacher/setup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ loginName: 'media_synthetic_owner', password: 'Synthetic-only-123!' }) });
   assert.equal(registration.status, 201); const cookie = registration.headers.get('set-cookie').split(';')[0];
   const { token } = await json(cookie, '/api/teacher/api-token', {});
   async function connect(bearer, endpoint) {
@@ -39,7 +39,7 @@ for (const endpoint of ['teacher', 'personal']) test(`official SDK exposes the c
   const f = await fixture(t); let token = f.token; let route = '/mcp';
   if (endpoint === 'personal') {
     const created = await f.json(f.cookie, '/api/teacher/students', { displayName: 'Personal learner' }, 201);
-    const login = await f.server.app.request('http://localhost/api/auth/student-link-login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ loginToken: created.linkToken }) });
+    const login = await f.server.app.request('http://localhost/api/public/s/' + encodeURIComponent(created.linkToken));
     assert.equal(login.status, 200); const learnerCookie = login.headers.get('set-cookie').split(';')[0];
     const connection = await f.json(learnerCookie, '/api/student/ai/connections', { channel: 'mcp' }, 201);
     const session = f.server.sessionStore.findByToken(f.cookie.split('=')[1]);

@@ -11,7 +11,7 @@ import {
   fetchStudentAiConnectionsApi,
   patchStudentAiConnectionApi,
   testStudentAiConnectionApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { copyText } from "@/lib/copy";
 import {
   fireEvent,
@@ -37,8 +37,8 @@ import { AiConnectionManager } from "./AiConnectionManager";
  * ai-connection-route-integration.test.tsx。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchStudentAiConnectionsApi: vi.fn(),

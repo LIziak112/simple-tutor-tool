@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { LibraryLectureList } from "@tutor/contract";
 import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchLibraryFolders, fetchLibraryLectures } from "@/lib/api";
+import { fetchLibraryFolders, fetchLibraryLectures } from "@/test/api-mock-seam";
 import { fireEvent, render, screen } from "@/test/render-with-portal";
 import { AddFromLibrarySheet } from "./AddFromLibrarySheet";
 
@@ -26,8 +26,8 @@ vi.mock("@/features/courses/course-queries", () => ({
   }),
 }));
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchLibraryFolders: vi.fn(),

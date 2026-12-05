@@ -16,8 +16,6 @@ import type {
   AiAttemptReviewListData,
   AiAttemptReviewPreviewData,
   AiAttemptReviewTaskPublic,
-  AiBatchCreateData,
-  AiBatchReviewCreateRequest,
   AiConnectionCreateData,
   AiConnectionCreateRequest,
   AiConnectionDeleteData,
@@ -29,13 +27,11 @@ import type {
   AiConnectionProbeData,
   AiConnectionProbeRequest,
   AiConnectionTestData,
-  AiMaterialUploadReceiptData,
   AiPolicyInheritableMode,
   AiPolicyOverrideData,
   AiPromptSettingsData,
   AiPromptSettingsPutRequest,
   AiQueueSummaryData,
-  AiShareAccessStatusData,
   AiStatusData,
   AiTaskCreateRequest,
   AiTaskDetailData,
@@ -44,28 +40,17 @@ import type {
   AiTaskListData,
   AiTaskListQuery,
   AiTaskPublic,
-  AiTaskShareData,
-  AiTeacherAttemptRecordsData,
   AiTeacherSettingsData,
   AiTeacherSettingsPutRequest,
-  AiTeacherTaskDetailData,
   BackupRestoreResult,
   CapabilityProfile,
   CourseCatalogCommand,
   CourseDetailData,
-  QuestionProcessBatch,
-  QuestionProcessRead,
-  QuestionProcessStatus,
-  ReviewV2Create,
-  ReviewV2Detail,
-  ReviewV2RunPublic,
-  reviewV2PreviewSchema,
   StudentQuickButtonsData,
   StudentQuickButtonsPutRequest,
   TeacherPracticeFeedbackSettings,
   TeacherPracticeFeedbackSettingsUpdateRequest,
 } from "@tutor/contract";
-import type { z } from "zod";
 import type { AiPolicySubjectRef } from "@/features/runtime/client-types";
 
 export interface AiConnectionsPorts {
@@ -86,27 +71,10 @@ export interface AiConnectionsPorts {
 }
 
 export interface AiConversationsPorts {
-  createStudentAiShareTicketApi(
-    taskId: string,
-    request?: { validHours?: number },
-  ): Promise<AiTaskShareData>;
-  revokeStudentAiShareTicketsApi(
-    taskId: string,
-  ): Promise<{ revokedCount: number }>;
   followupStudentAiTaskApi(
     taskId: string,
     request: AiTaskFollowupRequest,
   ): Promise<AiTaskFollowupData>;
-  uploadStudentAiTaskMaterialsApi(
-    taskId: string,
-    pages: readonly {
-      kind: "annotation" | "draft" | "formal_ink";
-      pageIndex: number;
-      pixelWidth: number;
-      pixelHeight: number;
-      png: Blob;
-    }[],
-  ): Promise<AiMaterialUploadReceiptData>;
   fetchStudentAiQueueSummaryApi(): Promise<AiQueueSummaryData>;
   listStudentAiQueueApi(
     query: Pick<AiTaskListQuery, "archived" | "limit" | "cursor">,
@@ -143,11 +111,6 @@ export interface AiPolicyPorts {
     subject: AiPolicySubjectRef,
     mode: AiPolicyInheritableMode,
   ): Promise<AiPolicyOverrideData>;
-  fetchTeacherAttemptAiRecordsApi(
-    attemptId: string,
-  ): Promise<AiTeacherAttemptRecordsData>;
-  fetchTeacherAiTaskDetailApi(taskId: string): Promise<AiTeacherTaskDetailData>;
-  teacherAiTaskMaterialPngUrl(taskId: string, materialId: string): string;
   fetchStudentQuickButtonsApi(): Promise<StudentQuickButtonsData>;
   saveStudentQuickButtonsApi(
     request: StudentQuickButtonsPutRequest,
@@ -158,9 +121,6 @@ export interface AiTasksPorts {
   fetchStudentAiConnectionModelsApi(
     request: AiConnectionModelsRequest,
   ): Promise<AiConnectionModelsData>;
-  fetchStudentAiShareAccessStatusApi(
-    taskId: string,
-  ): Promise<AiShareAccessStatusData>;
   probeStudentAiConnectionApi(
     request: AiConnectionProbeRequest,
   ): Promise<AiConnectionProbeData>;
@@ -182,9 +142,6 @@ export interface AiTasksPorts {
     taskId: string,
     action: AiAttemptReviewAction,
   ): Promise<AiAttemptReviewTaskPublic>;
-  createStudentAiBatchReviewApi(
-    request: AiBatchReviewCreateRequest,
-  ): Promise<AiBatchCreateData>;
   listStudentAiTasksApi(
     query: Pick<AiTaskListQuery, "attemptId" | "questionId">,
   ): Promise<AiTaskListData>;
@@ -201,28 +158,6 @@ export interface ReviewQueuePorts {
     taskId: string,
     signal: AbortSignal,
   ): Promise<AiAttemptReviewDetailData>;
-}
-
-export interface ReviewV2Ports {
-  listReviewRuns(
-    attemptId: string,
-    signal: AbortSignal,
-  ): Promise<ReviewV2RunPublic[]>;
-  previewReviewRun(
-    attemptId: string,
-    input: ReviewV2Create,
-    signal: AbortSignal,
-  ): Promise<z.infer<typeof reviewV2PreviewSchema>>;
-  createReviewRun(
-    attemptId: string,
-    input: ReviewV2Create,
-    signal: AbortSignal,
-  ): Promise<ReviewV2RunPublic>;
-  readReviewRun(runId: string, signal: AbortSignal): Promise<ReviewV2Detail>;
-  cancelReviewRun(
-    runId: string,
-    signal: AbortSignal,
-  ): Promise<{ cancelled: true }>;
 }
 
 export interface AdministrationPorts {
@@ -257,19 +192,4 @@ export interface BackupPorts {
     courseId: string,
     request: CourseCatalogCommand,
   ): Promise<CourseDetailData["items"][number] | { readonly ok: true }>;
-  questionProcessStatusApi(
-    attemptId: string,
-    method?: "GET" | "POST" | "DELETE",
-    signal?: AbortSignal,
-  ): Promise<QuestionProcessStatus | null>;
-  uploadQuestionProcessApi(
-    attemptId: string,
-    batch: QuestionProcessBatch,
-    signal: AbortSignal,
-  ): Promise<{ acceptedThrough: number }>;
-  fetchTeacherQuestionProcessApi(
-    attemptId: string,
-    questionId: string,
-    signal: AbortSignal,
-  ): Promise<QuestionProcessRead>;
 }

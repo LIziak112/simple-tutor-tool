@@ -1,6 +1,6 @@
 import type { StudentLectureListData } from "@tutor/contract";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchStudentLecturesApi } from "@/lib/api";
+import { fetchStudentLecturesApi } from "@/test/api-mock-seam";
 import { screen } from "@/test/render-with-portal";
 import { renderWithStudentRoutes } from "@/test/student-routes";
 import StudentLecturesPage from "./StudentLecturesPage";
@@ -11,8 +11,8 @@ import StudentLecturesPage from "./StudentLecturesPage";
  * API 层 mock（后端行为由 student-lectures.test.ts / student-courses.test.ts 覆盖）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchStudentLecturesApi: vi.fn(),

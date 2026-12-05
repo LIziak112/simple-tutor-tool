@@ -6,7 +6,7 @@ import {
   fetchAiPolicyOverrideApi,
   fetchTeacherAiSettingsApi,
   putAiPolicyOverrideApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { AiPolicyOverrideField } from "./AiPolicyOverrideField";
 
@@ -21,8 +21,8 @@ import { AiPolicyOverrideField } from "./AiPolicyOverrideField";
  * API 层 mock；真实路由往返见 route-integration.test.tsx。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchAiPolicyOverrideApi: vi.fn(),

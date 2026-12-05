@@ -1,7 +1,7 @@
 """Verify the student-tool scopes and teacher reflow on the same synthetic run."""
 import json
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -10,11 +10,12 @@ def login(browser, origin, role, case):
     context = browser.new_context(service_workers="block", viewport={"width": 1400, "height": 950})
     context.set_default_timeout(12_000)
     context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
-    endpoint = "/api/auth/student-link-login" if role == "student" else "/api/public/teacher/login"
-    credentials = {"loginToken": case["token"]} if role == "student" else {
-        "loginName": "wave3_teacher", "password": case["password"]
-    }
-    if not context.request.post(origin + endpoint, data=credentials).ok:
+    response = (
+        context.request.get(f"{origin}/api/public/s/{quote(case['token'], safe='')}")
+        if role == "student"
+        else context.request.post(origin + "/api/public/teacher/login", data={"loginName": "wave3_teacher", "password": case["password"]})
+    )
+    if not response.ok:
         context.close()
         raise AssertionError(f"Synthetic {role} login failed")
     return context

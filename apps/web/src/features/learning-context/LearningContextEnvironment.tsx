@@ -1,8 +1,8 @@
 import { type ReactNode, useEffect, useLayoutEffect } from "react";
-import { useMcpLiveFocus } from "@/features/student-ai/mcp-live-focus";
 import { learningContextStore } from "./learning-context-store";
 import { LearningPrincipalContext } from "./learning-principal";
-/** 学习布局的主体绑定与页面可见性；与旧outbox/认证绑定并列，保留各角色行为。 */
+
+/** 学习布局的主体绑定与页面可见性；保留各角色行为。 */
 export function LearningContextEnvironment({
   principal,
   children,
@@ -28,7 +28,6 @@ export function LearningContextEnvironment({
       window.removeEventListener("pageshow", refresh);
     };
   }, []);
-  useMcpLiveFocus();
   return (
     <LearningPrincipalContext value={principal}>
       {children}

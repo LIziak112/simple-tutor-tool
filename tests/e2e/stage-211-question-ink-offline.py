@@ -131,8 +131,7 @@ def check(browser, case):
         assert get_saved(first)["revision"] == 3 and get_saved(first)["draft"]["strokes"] == []
         print("Chromium: pending empty snapshot hid the old cloud strokes; explicit clear persisted at revision 3")
 
-        assert student.request.post(origin + "/api/auth/student-link-login",
-                                    data={"loginToken": "wave3-synthetic-other"}).ok
+        assert student.request.get(origin + "/api/public/s/wave3-synthetic-other").ok
         page.goto(origin + "/s/runs/" + case["otherRunId"])
         other_question, other_layer = open_ink(case["otherNodeId"])
         expect(other_layer).to_have_attribute("data-stroke-count", "0")

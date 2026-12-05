@@ -35,7 +35,7 @@ async function makeFixture(t) {
     return dto.data ?? dto.value;
   }
   async function login(route, credentials) {
-    const response = await request(route, undefined, 'POST', credentials);
+    const response = await request(route, undefined, credentials === undefined ? 'GET' : 'POST', credentials);
     assert(response.ok, `Synthetic login ${route} returned ${response.status}`);
     const cookie = response.headers.get('set-cookie')?.split(';')[0];
     assert(cookie);
@@ -47,7 +47,7 @@ async function makeFixture(t) {
   const instruct = (route, method, body) => data('/api/teacher' + route, teacher, method, body);
   const student = async (displayName) => {
     const { student, linkToken } = await instruct('/students', 'POST', { displayName });
-    const cookie = await login('/api/auth/student-link-login', { loginToken: linkToken });
+    const cookie = await login('/api/public/s/' + encodeURIComponent(linkToken));
     return { id: student.id, linkToken, cookie };
   };
   const alpha = await student('回执学生甲');

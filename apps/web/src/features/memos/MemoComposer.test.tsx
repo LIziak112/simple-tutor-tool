@@ -1,3 +1,4 @@
+import type { MemoAnchor } from "@tutor/contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { learningContextStore } from "@/features/learning-context/learning-context-store";
 import { LearningPrincipalContext } from "@/features/learning-context/learning-principal";
@@ -8,19 +9,13 @@ import {
   render,
   screen,
 } from "@/test/render-with-portal";
-import {
-  publishLearningFocus,
-  resetLearningFocusForTest,
-} from "./learning-focus-store";
 import { MemoComposer } from "./MemoComposer";
 import { enqueueMemo } from "./memo-outbox";
 
-/**
- * 记录端入队失败的恢复路径（审查修复 #104-02 第二轮）：
- * - 文字：放回输入框 + 红字说明（页面测试已覆盖文字路径，这里只钉媒体路径）；
- * - 语音 / 图片 / 手写没有输入框可放回：整条（含 Blob）留在本页给「重新保存」，
- *   重发复用同一 clientId（服务端幂等，响应丢失重发不成两条），成功后提示消失。
- */
+function publishTestFocus(anchor: MemoAnchor): void {
+  const lease = learningContextStore.registerHost("test", () => ({ anchor }));
+  learningContextStore.explicit(lease, { anchor });
+}
 
 vi.mock("./memo-outbox", () => ({
   enqueueMemo: vi.fn(),
@@ -34,7 +29,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  resetLearningFocusForTest();
+  learningContextStore.bindPrincipal(null);
+  learningContextStore.reset();
 });
 
 async function pickImage(): Promise<void> {
@@ -124,7 +120,6 @@ describe("MemoComposer：媒体随笔入队失败后可重新保存", () => {
     await vi.waitFor(() => expect(onQueued).toHaveBeenCalledTimes(1));
     expect(mockedEnqueue).toHaveBeenCalledTimes(2);
     const second = mockedEnqueue.mock.calls[1]?.[0];
-    // 同一条：clientId / recordedAt / Blob / 文字全部一致，命中服务端幂等键
     expect(second?.clientId).toBe(first?.clientId);
     expect(second?.recordedAt).toBe(first?.recordedAt);
     expect(second?.blob).toBe(first?.blob);
@@ -167,14 +162,14 @@ it("打开记录端后阅读另一题不改变正在记录的来源", async () =
     questionId: "q2",
     label: "第 2 题",
   };
-  publishLearningFocus(q2);
+  publishTestFocus(q2);
   mockedEnqueue.mockResolvedValue("saved");
   render(<MemoComposer />);
   fireEvent.change(screen.getByLabelText("随笔内容"), {
     target: { value: "第二题的想法" },
   });
   act(() =>
-    publishLearningFocus({ ...q2, questionId: "q1", label: "第 1 题" }),
+    publishTestFocus({ ...q2, questionId: "q1", label: "第 1 题" }),
   );
   await click("保存");
   expect(mockedEnqueue.mock.calls[0]?.[0].anchor).toEqual(q2);
@@ -182,7 +177,7 @@ it("打开记录端后阅读另一题不改变正在记录的来源", async () =
 
 it("仍挂载的旧主体composer不能捕获新主体的焦点来源", async () => {
   learningContextStore.bindPrincipal("bob");
-  publishLearningFocus({
+  publishTestFocus({
     kind: "question",
     attemptId: crypto.randomUUID(),
     questionId: "bob-q",

@@ -59,13 +59,25 @@ test('Original TeacherLayout & StudentLayout shell auth contracts run natively o
     const statusAfter = await (await app.request('http://localhost/api/public/teacher/status')).json();
     assert.equal(statusAfter.data.hasTeacher, true);
 
-    // Second setup must be rejected with 409
+    // Second setup must be rejected with 409 TEACHER_EXISTS
     const dupSetup = await app.request('http://localhost/api/public/teacher/setup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ loginName: 'teacher_two', password: 'Password123!' }),
     });
     assert.equal(dupSetup.status, 409);
+    assert.equal((await dupSetup.json()).error, 'TEACHER_EXISTS');
+
+    // Legacy non-UUID teacher account_id must normalize identically across /api/teacher/me and /api/admin/teachers
+    server.handle.app.kernel.store.db.prepare(
+      "INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at) VALUES ('tch_e07c45e28fc5ff84', 'ns_legacy_tch', 'teacher', 'legacy_tch', '00112233445566778899aabbccddeeff', '00', 'Legacy Teacher', '2026-11-27T00:00:00.000Z')"
+    ).run();
+    const legacySess = server.sessionStore.createSession({ subjectType: 'teacher', subjectId: 'tch_e07c45e28fc5ff84', namespaceId: 'ns_legacy_tch', nowIso: '2026-11-27T00:00:00.000Z' });
+    const legacyMe = await (await app.request('http://localhost/api/teacher/me', { headers: { Cookie: 'tutor_session=' + legacySess.token } })).json();
+    const adminList = await (await app.request('http://localhost/api/admin/teachers?status=all', { headers: { Cookie: teacherCookie } })).json();
+    const legacyInAdmin = adminList.data.teachers.find(row => row.loginName === 'legacy_tch');
+    assert.ok(legacyInAdmin);
+    assert.equal(legacyMe.data.id, legacyInAdmin.id);
 
     // 3. GET /api/teacher/me (TeacherLayout guard — works with cookie alone, no x-portal needed)
     const meT = await app.request('http://localhost/api/teacher/me', {
@@ -76,14 +88,14 @@ test('Original TeacherLayout & StudentLayout shell auth contracts run natively o
     assert.equal(meTBody.ok, true);
     assert.equal(meTBody.data.loginName, 'teacher_one');
 
-    // 4. Create student via v3 /api/students, then login via original GET /api/public/s/:token
-    const stuCreate = await app.request('http://localhost/api/students', {
+    // 4. Create student via formal /api/teacher/students, then login via GET /api/public/s/:token
+    const stuCreate = await app.request('http://localhost/api/teacher/students', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: teacherCookie, 'x-portal': 'teacher' },
       body: JSON.stringify({ displayName: '张同学' }),
     });
     assert.equal(stuCreate.status, 201);
-    const loginToken = (await stuCreate.json()).value.loginToken;
+    const loginToken = (await stuCreate.json()).data.linkToken;
 
     const stuLink = await app.request(`http://localhost/api/public/s/${encodeURIComponent(loginToken)}`);
     assert.equal(stuLink.status, 200);
@@ -162,8 +174,8 @@ test('Personal sign-in uses paired sessions and account disabling revokes the pa
   assert.equal((await request('/api/admin/teachers/' + identity.teacher.id + '/disable', { method: 'POST', cookie: admin })).status, 200);
   assert.equal((await request('/api/teacher/me', { cookie })).status, 401);
   assert.equal((await request('/api/student/me', { cookie })).status, 401);
-  for (const route of ['/api/public/personal/login', '/api/public/teacher/login', '/api/auth/login']) {
-    const response = await request(route, { method: 'POST', data: route === '/api/auth/login' ? { username: data.loginName, password: data.password } : data });
+  for (const route of ['/api/public/personal/login', '/api/public/teacher/login']) {
+    const response = await request(route, { method: 'POST', data });
     assert.equal(response.status, 403);
     assert.equal(response.headers.has('set-cookie'), false);
   }

@@ -3,10 +3,12 @@ import { attemptContextGroupSchema, attemptContextMaterialSchema } from "./attem
 import { attemptQuestionPublicSchema } from "./attempt.ts";
 import { attemptSourceSchema } from "./attempt-summary.ts";
 import { questionAnswersSchema } from "./content.ts";
+import { scratchEvidenceSchema } from "./historical-learning-evidence.ts";
 import {
   noteRecordMetaSchema,
   noteSubmissionEvidenceMetaSchema,
 } from "./note.ts";
+import { studentCorrectionNoteSchema } from "./question-review-api.ts";
 
 /**
  * 学生端「题目笔记本」聚合契约（T6R.15 起为权威定义，方案 §5.2「按题笔记本
@@ -152,6 +154,10 @@ export const notebookRoundSchema = z.object({
   evidence: noteSubmissionEvidenceMetaSchema.nullable(),
   /** Kernel-backed rounds expose their actual delivery evidence here; absent for legacy notebook responses. */
   kernelEvidence: notebookKernelEvidenceSchema.nullable().optional(),
+  /** 该轮交卷封存演算纸证据（V3 原生） */
+  scratchEvidence: scratchEvidenceSchema.optional(),
+  /** 该轮 V3 文本订正笔记（空或未填写为 null） */
+  correctionNote: studentCorrectionNoteSchema.nullable().optional(),
   /** 该轮订正记录（phase='correction' 行，含已封存与未封存） */
   corrections: z.array(noteRecordMetaSchema),
   /** 该轮补充稿（phase='supplement' 行，交卷后找回） */

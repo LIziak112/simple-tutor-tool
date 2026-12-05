@@ -1,18 +1,12 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { testPortalRoutes } from "@/test/portal-fixture";
-import {
-  clearLearningFocus,
-  getLearningFocus,
-  publishLearningFocus,
-  resetLearningFocusForTest,
-} from "./learning-focus-store";
 import {
   memoAnchorHref,
   memoAnchorLabel,
   splitMemoTagInput,
 } from "./memo-format";
 
-/** 随笔界面小工具与「我现在在哪」存储的纯逻辑测试 */
+/** 随笔界面小工具纯逻辑测试 */
 
 describe("memo-format", () => {
   it("锚的文字与回链：题 → 作答页带 q；讲义 → 讲义页；无锚 → null", () => {
@@ -45,26 +39,5 @@ describe("memo-format", () => {
       "待办",
     ]);
     expect(splitMemoTagInput("   ")).toEqual([]);
-  });
-});
-
-describe("learning-focus-store", () => {
-  afterEach(() => resetLearningFocusForTest());
-
-  it("发布 / 清除：只清自己发布的那个锚", () => {
-    const a = {
-      kind: "question" as const,
-      attemptId: "a",
-      questionId: "1",
-      label: "第 1 题",
-    };
-    const b = { ...a, questionId: "2", label: "第 2 题" };
-    publishLearningFocus(a);
-    expect(getLearningFocus()).toEqual(a);
-    publishLearningFocus(b);
-    clearLearningFocus(a);
-    expect(getLearningFocus()).toEqual(b);
-    clearLearningFocus(b);
-    expect(getLearningFocus()).toEqual({ kind: "none" });
   });
 });

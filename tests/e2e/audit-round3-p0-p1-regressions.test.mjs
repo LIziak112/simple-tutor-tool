@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
+import { hashHostPassword } from '../../apps/server/dist/password-auth.js';
 
 test('Round 3 Audit Security Regressions: P0-1 composite PK IDOR, P0-2 2nd-erasure zombie resurrection, P0-3 pre-run opaqueId split, P1-1 media pin tenant isolation, P1-2 PurgeAck convergence, P1-4 ai_task_ prefix & >50 queue-summary', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-audit-r3-'));
@@ -36,6 +37,11 @@ test('Round 3 Audit Security Regressions: P0-1 composite PK IDOR, P0-2 2nd-erasu
       return mkHeaders('student', studentId, namespaceId);
     };
 
+    const adminPw = 'Synthetic-admin-123!';
+    const adminSalt = '0123456789abcdef0123456789abcdef';
+    srv.handle.app.kernel.store.db.prepare(
+      "INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at) VALUES ('teacher_admin', 'default', 'teacher', 'teacher_admin', ?, ?, 'Admin', '2026-11-26T00:00:00.000Z')"
+    ).run(adminSalt, hashHostPassword(adminPw, adminSalt));
     const tDefault = mkHeaders('teacher', 'teacher_admin', 'default');
     const tTenantB = mkHeaders('teacher', 'teacher_b', 'tenant_b');
     const s1 = enroll('s1_victim', 'default');
@@ -127,7 +133,9 @@ test('Round 3 Audit Security Regressions: P0-1 composite PK IDOR, P0-2 2nd-erasu
     await submitRun(s2, r2.runId, 'op_p02_sub2', 'old_s2');
 
     // Backup BEFORE erasures
-    assert.equal((await srv.app.request('/api/admin/backup', { method: 'POST', headers: tDefault, body: JSON.stringify({ filename: 'p02_bak.db' }) })).status, 200);
+    const bakRes = await srv.app.request('http://localhost/api/teacher/backup/download', { headers: { cookie: tDefault.cookie, 'x-portal': 'teacher' } });
+    assert.equal(bakRes.status, 200);
+    const bakZip = await bakRes.arrayBuffer();
 
     // Erasure #1: Erase s1 (even with forged erasedThroughSeq=9999 -> clamped to server watermark!)
     const e1 = await srv.app.request('/api/v3/authority/erasure', {
@@ -153,7 +161,10 @@ test('Round 3 Audit Security Regressions: P0-1 composite PK IDOR, P0-2 2nd-erasu
     assert.equal((await srv.app.request('/api/v3/cognitive/memories', { headers: s2 })).status, 401);
 
     // Restore old backup -> s1's old r1 MUST NOT resurrect even though global latestSeq (2) > s1.erasedThroughSeq (1)!
-    assert.equal((await srv.app.request('/api/admin/restore', { method: 'POST', headers: tDefault, body: JSON.stringify({ filename: 'p02_bak.db' }) })).status, 200);
+    const restoreForm = new FormData();
+    restoreForm.set('password', adminPw);
+    restoreForm.set('zip', new File([bakZip], 'p02_bak.zip', { type: 'application/zip' }));
+    assert.equal((await srv.app.request('http://localhost/api/teacher/backup/restore', { method: 'POST', headers: { cookie: tDefault.cookie, 'x-portal': 'teacher' }, body: restoreForm })).status, 200);
     for (const [headers, run] of [[s1, r1], [s2, r2]]) {
       assert.equal((await srv.app.request('/api/v3/cognitive/memories', { headers })).status, 401);
       assert.equal(srv.handle.app.kernel.engine.getRunAnchor(run.runId), undefined);

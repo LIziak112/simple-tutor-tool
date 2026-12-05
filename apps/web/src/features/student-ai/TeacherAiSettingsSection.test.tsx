@@ -9,7 +9,7 @@ import {
   ApiError,
   fetchTeacherAiSettingsApi,
   saveTeacherAiSettingsApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import {
   fireEvent,
   render,
@@ -29,8 +29,8 @@ import { TeacherAiSettingsSection } from "./TeacherAiSettingsSection";
  * API 层 mock；真实路由 get→暂存→save→refetch 见 route-integration.test.tsx。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchTeacherAiSettingsApi: vi.fn(),

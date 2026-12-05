@@ -1,8 +1,6 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import type { Clock, NamespaceId, PrincipalId, ActorOpaqueId } from '@learning-kernel/core';
-import { isAccountDisabled, personalAccountOwner } from './sqlite-session-store.js';
-import { readStudentLoginSettings } from './student-login-settings.js';
+import type { Clock, NamespaceId, ActorOpaqueId } from '@learning-kernel/core';
 import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
 import type { FormalAiTaskService } from './formal-ai-task-service.js';
 import { activeAiLearner, completeStudentAiTask } from './student-ai-provider.js';
@@ -12,8 +10,6 @@ const companionRecord = z.object({
   status: z.enum(['queued', 'running', 'completed', 'failed']), resultText: z.string(), openedAt: z.string().nullable(),
   createdAt: z.string(), updatedAt: z.string(),
 });
-const legacyRecord = z.object({ id: z.uuid(), namespace_id: z.string(), student_id: z.string(),
-  connection_id: z.string().nullable(), prompt: z.string(), status: z.enum(['queued', 'running']), updated_at: z.string() });
 const pending = [
   { kind: 'formal_ai_task', channel: 'inapp', statePath: '$.task.status', states: ['created', 'dispatching'] },
   { kind: 'student_ai_task', statePath: '$.status', states: ['queued', 'running'] },
@@ -71,9 +67,7 @@ export class AiTaskWorker {
 
   private async drain(signal: AbortSignal): Promise<void> {
     while (!signal.aborted && !this.deps.isMaintenanceBusy()) {
-      const cognitive = await this.consumeCognitive(signal);
-      const legacy = await this.consumeLegacy(signal);
-      if (!legacy && !cognitive) return;
+      if (!(await this.consumeCognitive(signal))) return;
     }
   }
 
@@ -121,40 +115,5 @@ export class AiTaskWorker {
       }
       after = page.at(-1) ?? null;
     }
-  }
-
-  private async consumeLegacy(signal: AbortSignal): Promise<boolean> {
-    if (signal.aborted) return false;
-    const db = this.deps.getDb();
-    const task = legacyRecord.optional().parse(db.prepare(`SELECT t.id,t.namespace_id,t.student_id,t.connection_id,t.prompt,t.status,t.updated_at
-      FROM host_student_ai_tasks t JOIN host_students s ON s.namespace_id=t.namespace_id AND s.student_id=t.student_id
-      WHERE t.status IN ('queued','running') ORDER BY t.created_at,t.id LIMIT 1`).get());
-    if (!task) return false;
-    const write = (status: 'running' | 'completed' | 'failed', text: string, previous: 'queued' | 'running') => {
-      if (signal.aborted) return;
-      this.deps.getDb().prepare(`UPDATE host_student_ai_tasks SET status=?, result_text=?, updated_at=?
-        WHERE id=? AND namespace_id=? AND student_id=? AND status=?`)
-        .run(status, text, this.deps.clock.nowIso(), task.id, task.namespace_id, task.student_id, previous);
-    };
-    const owner = personalAccountOwner(db, task.namespace_id);
-    const settings = readStudentLoginSettings(db, task.namespace_id, task.student_id);
-    if (!settings || settings.archived || (owner ? isAccountDisabled(db, owner) : !settings.linkEnabled && !settings.passwordEnabled)) {
-      write('failed', '学生账号无法使用 AI。', task.status);
-      return true;
-    }
-    if (task.status === 'running') {
-      write('failed', '上次发送中断。请确认后重新提出问题。', 'running');
-      return true;
-    }
-    write('running', '', 'queued');
-    try {
-      const reply = await completeStudentAiTask(db, {
-        namespaceId: task.namespace_id as NamespaceId, principalId: task.student_id as PrincipalId,
-      }, task.connection_id, task.prompt, signal);
-      write('completed', reply.slice(0, 32 * 1024), 'running');
-    } catch {
-      write('failed', 'AI 服务未返回可用的回信。请检查连接后重试。', 'running');
-    }
-    return true;
   }
 }

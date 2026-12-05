@@ -17,7 +17,7 @@ async function fixture(t) {
     headers: { Cookie: cookie, 'Content-Type': 'application/json', 'x-portal': cookie.includes('student') ? 'student' : 'teacher' },
     ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
   });
-  const registration = await req('', '/api/auth/register-teacher', { username: 'release_teacher', password: 'Synthetic-only-123!', displayName: 'Release teacher' });
+  const registration = await req('', '/api/public/teacher/setup', { loginName: 'release_teacher', password: 'Synthetic-only-123!' });
   assert.equal(registration.status, 201);
   const teacher = registration.headers.get('set-cookie').split(';')[0];
   const students = [];
@@ -25,7 +25,7 @@ async function fixture(t) {
     const created = await req(teacher, '/api/teacher/students', { displayName });
     assert.equal(created.status, 201);
     const { data } = await created.json();
-    const login = await req('', '/api/auth/student-link-login', { loginToken: data.linkToken });
+    const login = await req('', '/api/public/s/' + encodeURIComponent(data.linkToken));
     assert.equal(login.status, 200);
     students.push({ id: data.student.id, cookie: login.headers.get('set-cookie').split(';')[0] });
   }

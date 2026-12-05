@@ -53,8 +53,8 @@ async function fixture(t, modifySource, { subprocess = false } = {}) {
     subprocess,
     clock: { nowIso: () => now, monotonicMs: () => Date.parse(now) },
     accounts: [
-      { role: 'student', portal: 'student', loginPath: '/api/auth/student-link-login', body: { loginToken: 'wave3-synthetic-student' } },
-      { role: 'other', portal: 'student', loginPath: '/api/auth/student-link-login', body: { loginToken: 'wave3-synthetic-other' } },
+      { role: 'student', portal: 'student', loginPath: '/api/public/s/wave3-synthetic-student' },
+      { role: 'other', portal: 'student', loginPath: '/api/public/s/wave3-synthetic-other' },
       { role: 'teacher', portal: 'teacher', loginPath: '/api/public/teacher/login', body: { loginName: 'wave3_teacher', password } },
     ],
   });

@@ -7,7 +7,7 @@ import {
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { ApiError, fetchStudentLectureApi } from "@/lib/api";
+import { ApiError, fetchStudentLectureApi } from "@/test/api-mock-seam";
 import { installEventStore, memoryEventStore } from "@/lib/event-queue-core";
 import {
   act,
@@ -40,8 +40,8 @@ function LocationProbe() {
  * 与「本课配套练习」区块（D8：T2A.6 起链接进单元落地页）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchStudentLectureApi: vi.fn(),

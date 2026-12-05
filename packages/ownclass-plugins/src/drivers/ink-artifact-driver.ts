@@ -20,9 +20,10 @@ import type {
   ArtifactRef,
   Result,
   SlotSpec,
+  VersionedDigest,
 } from '@learning-kernel/core';
 import { computeJcsDigest } from '@learning-kernel/core';
-import { readableInkPngSize } from '../ink-png.js';
+import { readableInkPngSize, renderAtramentInkPng } from '../ink-png.js';
 
 export const INK_LOGICAL_WIDTH = 1000 as const;
 export const INK_MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
@@ -138,6 +139,114 @@ function isInkDocPayload(raw: unknown): raw is InkDocPayload {
   return false;
 }
 
+function prepareInkCanonicalPayload(rawContent: unknown): Result<{
+  readonly serialized: string;
+  readonly pngBytes: Buffer | null;
+  readonly contentHash: VersionedDigest;
+}> {
+  if (!isInkDocPayload(rawContent)) {
+    return {
+      ok: false,
+      error: {
+        code: 'VALIDATION_FAILED',
+        message: 'Invalid InkDoc payload: requires logicalWidth=1000 and bounded atrament(strokes[]) or excalidraw(elements[]).',
+        retryable: false,
+      },
+    };
+  }
+
+  const payload = rawContent;
+  let pngBytes: Buffer | null = null;
+  let pngSha256: string | undefined;
+  if (payload.snapshotPngBase64 !== undefined && payload.snapshotPngBase64.length > 0) {
+    if (payload.snapshotPngBase64.length > INK_MAX_UPLOAD_BYTES * 2) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION_FAILED', message: 'PNG snapshot exceeds maximum allowed size.', retryable: false },
+      };
+    }
+    const cleanB64 = payload.snapshotPngBase64.replace(/^data:image\/png;base64,/, '');
+    pngBytes = Buffer.from(cleanB64, 'base64');
+    if (pngBytes.byteLength > INK_MAX_UPLOAD_BYTES || !readableInkPngSize(pngBytes)) {
+      return {
+        ok: false,
+        error: {
+          code: 'VALIDATION_FAILED',
+          message: 'Invalid PNG snapshot: image is incomplete, undecodable or exceeds the image budget.',
+          retryable: false,
+        },
+      };
+    }
+    pngSha256 = crypto.createHash('sha256').update(pngBytes).digest('hex');
+  } else if (payload.engine === 'atrament') {
+    pngBytes = renderAtramentInkPng(payload.strokes, payload.logicalWidth, payload.deleted).pngBytes;
+    if (pngBytes.byteLength > INK_MAX_UPLOAD_BYTES) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION_FAILED', message: 'Rasterized PNG snapshot exceeds maximum allowed size.', retryable: false },
+      };
+    }
+    pngSha256 = crypto.createHash('sha256').update(pngBytes).digest('hex');
+  }
+
+  let canonicalPayload: Record<string, unknown>;
+  switch (payload.engine) {
+    case 'atrament': {
+      canonicalPayload = {
+        engine: 'atrament',
+        logicalWidth: INK_LOGICAL_WIDTH,
+        strokes: payload.strokes,
+        deleted: payload.deleted ?? [],
+        ...(pngSha256 ? { pngSha256 } : {}),
+      };
+      break;
+    }
+    case 'excalidraw': {
+      canonicalPayload = {
+        engine: 'excalidraw',
+        logicalWidth: INK_LOGICAL_WIDTH,
+        elements: payload.elements,
+        ...(payload.appState !== undefined ? { appState: payload.appState } : {}),
+        ...(pngSha256 ? { pngSha256 } : {}),
+      };
+      break;
+    }
+    default: {
+      const _exhaustive: never = payload;
+      return {
+        ok: false,
+        error: {
+          code: 'VALIDATION_FAILED',
+          message: `Unsupported ink engine: ${String(_exhaustive)}`,
+          retryable: false,
+        },
+      };
+    }
+  }
+
+  // H-2 FIX: Check UNCOMPRESSED UTF-8 byte length BEFORE JCS hashing and gzip compression!
+  const serialized = JSON.stringify(canonicalPayload);
+  const uncompressedBytes = Buffer.byteLength(serialized, 'utf8');
+  if (uncompressedBytes + (pngBytes?.byteLength ?? 0) > INK_MAX_UPLOAD_BYTES) {
+    return {
+      ok: false,
+      error: {
+        code: 'VALIDATION_FAILED',
+        message: `Ink artifact exceeds uncompressed upload cap (${INK_MAX_UPLOAD_BYTES} bytes).`,
+        retryable: false,
+      },
+    };
+  }
+
+  return { ok: true, value: { serialized, pngBytes, contentHash: computeJcsDigest(canonicalPayload) } };
+}
+
+/** Compute the exact canonical JCS digest (including deterministic pngSha256) produced by freezeAndVerify. */
+export function computeInkPayloadDigest(rawContent: unknown): VersionedDigest | undefined {
+  const prepared = prepareInkCanonicalPayload(rawContent);
+  return prepared.ok ? prepared.value.contentHash : undefined;
+}
+
 export class InkArtifactDriver implements ArtifactDriver {
   public readonly driverId = 'ownclass.ink';
   public readonly version = '1.0.0';
@@ -206,94 +315,9 @@ export class InkArtifactDriver implements ArtifactDriver {
       };
     }
 
-    if (!isInkDocPayload(input.rawContent)) {
-      return {
-        ok: false,
-        error: {
-          code: 'VALIDATION_FAILED',
-          message: 'Invalid InkDoc payload: requires logicalWidth=1000 and bounded atrament(strokes[]) or excalidraw(elements[]).',
-          retryable: false,
-        },
-      };
-    }
-
-    const payload = input.rawContent;
-
-    // Validate PNG bytes up front (and compute sha256 for L-1 content-addressing)
-    let pngBytes: Buffer | null = null;
-    let pngSha256: string | undefined;
-    if (payload.snapshotPngBase64 !== undefined && payload.snapshotPngBase64.length > 0) {
-      if (payload.snapshotPngBase64.length > INK_MAX_UPLOAD_BYTES * 2) {
-        return {
-          ok: false,
-          error: { code: 'VALIDATION_FAILED', message: 'PNG snapshot exceeds maximum allowed size.', retryable: false },
-        };
-      }
-      const cleanB64 = payload.snapshotPngBase64.replace(/^data:image\/png;base64,/, '');
-      pngBytes = Buffer.from(cleanB64, 'base64');
-      if (pngBytes.byteLength > INK_MAX_UPLOAD_BYTES || !readableInkPngSize(pngBytes)) {
-        return {
-          ok: false,
-          error: {
-            code: 'VALIDATION_FAILED',
-            message: 'Invalid PNG snapshot: image is incomplete, undecodable or exceeds the image budget.',
-            retryable: false,
-          },
-        };
-      }
-      pngSha256 = crypto.createHash('sha256').update(pngBytes).digest('hex');
-    }
-
-    let canonicalPayload: Record<string, unknown>;
-    switch (payload.engine) {
-      case 'atrament': {
-        canonicalPayload = {
-          engine: 'atrament',
-          logicalWidth: INK_LOGICAL_WIDTH,
-          strokes: payload.strokes,
-          deleted: payload.deleted ?? [],
-          ...(pngSha256 ? { pngSha256 } : {}),
-        };
-        break;
-      }
-      case 'excalidraw': {
-        canonicalPayload = {
-          engine: 'excalidraw',
-          logicalWidth: INK_LOGICAL_WIDTH,
-          elements: payload.elements,
-          ...(payload.appState !== undefined ? { appState: payload.appState } : {}),
-          ...(pngSha256 ? { pngSha256 } : {}),
-        };
-        break;
-      }
-      default: {
-        const _exhaustive: never = payload;
-        return {
-          ok: false,
-          error: {
-            code: 'VALIDATION_FAILED',
-            message: `Unsupported ink engine: ${String(_exhaustive)}`,
-            retryable: false,
-          },
-        };
-      }
-    }
-
-    // H-2 FIX: Check UNCOMPRESSED UTF-8 byte length BEFORE JCS hashing and gzip compression!
-    const serialized = JSON.stringify(canonicalPayload);
-    const uncompressedBytes = Buffer.byteLength(serialized, 'utf8');
-    if (uncompressedBytes + (pngBytes?.byteLength ?? 0) > INK_MAX_UPLOAD_BYTES) {
-      return {
-        ok: false,
-        error: {
-          code: 'VALIDATION_FAILED',
-          message: `Ink artifact exceeds uncompressed upload cap (${INK_MAX_UPLOAD_BYTES} bytes).`,
-          retryable: false,
-        },
-      };
-    }
-
-    const contentHash = computeJcsDigest(canonicalPayload);
+    const prepared = prepareInkCanonicalPayload(input.rawContent);
+    if (!prepared.ok) return prepared;
+    const { serialized, pngBytes, contentHash } = prepared.value;
     const gzipped = zlib.gzipSync(Buffer.from(serialized, 'utf8'));
 
     // M-1 FIX: Tenant-scoped derived artifactId prevents cross-tenant revision oracle

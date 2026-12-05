@@ -105,7 +105,7 @@ export function safeReturnTo(
   if (/^\/(?:s|t|p)\/(?:login|register|setup)(?:\/|$)/i.test(path))
     return fallback;
   const studentPath =
-    /^\/s\/(?:home|assignments|courses|lectures|attempts|wrong|records|settings|memos|notebook|reports)(?:\/|$)/.test(
+    /^\/s\/(?:home|assignments|courses|lectures|attempts|runs|wrong|records|settings|memos|notebook|reports)(?:\/|$)/.test(
       path,
     );
   const teacherPath = /^\/t(?:\/|$)/.test(path);

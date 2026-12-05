@@ -5,8 +5,26 @@ import os from 'node:os';
 import path from 'node:path';
 import { serve } from '@hono/node-server';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
+import { hashHostPassword } from '../../apps/server/dist/password-auth.js';
 import { OwnClassKernelClient, BlockRendererRegistry, SlotToolRegistry } from '../../packages/ownclass-web-sdk/dist/index.js';
-import { STUDENT_SESSION_COOKIE, TEACHER_SESSION_COOKIE } from '../../packages/ownclass-plugins/dist/index.js';
+import { OutboxWrongBookProjector, STUDENT_SESSION_COOKIE, TEACHER_SESSION_COOKIE } from '../../packages/ownclass-plugins/dist/index.js';
+
+const ADMIN_PW = 'Synthetic-admin-123!';
+const ADMIN_SALT = '0123456789abcdef0123456789abcdef';
+function seedAdminAccount(db, accountId, namespaceId) {
+  db.prepare(
+    "INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at) VALUES (?, ?, 'teacher', ?, ?, ?, ?, '2026-11-24T13:00:00.000Z')"
+  ).run(accountId, namespaceId, accountId, ADMIN_SALT, hashHostPassword(ADMIN_PW, ADMIN_SALT), accountId);
+}
+async function projectWrongBookFromOutbox(baseUrl, cookie) {
+  const ob = await (await fetch(`${baseUrl}/api/v3/outbox/v2`, {
+    headers: { cookie, 'x-portal': 'teacher' },
+  })).json();
+  assert.equal(ob.ok, true);
+  const projector = new OutboxWrongBookProjector();
+  for (const entry of ob.value.entries) projector.applyEnvelopeV2(entry);
+  return projector.listWrongEntries();
+}
 
 const E2E_MD = `---
 kind: practice
@@ -49,6 +67,7 @@ test('Full-Stack v3 E2E: Hono Server + Dual-Cookie SQLite Sessions + Web SDK + I
   });
 
   // Create real persisted teacher & student sessions in SQLite
+  seedAdminAccount(srv.handle.app.kernel.store.db, 'teacher_1', 'ns_e2e');
   const tSess = srv.sessionStore.createSession({ subjectType: 'teacher', subjectId: 'teacher_1', namespaceId: 'ns_e2e', nowIso: '2026-11-24T13:00:00.000Z' });
   const sSess = srv.sessionStore.createSession({ subjectType: 'student', subjectId: 'stu_1', namespaceId: 'ns_e2e', nowIso: '2026-11-24T13:00:00.000Z' });
   const sOtherSess = srv.sessionStore.createSession({ subjectType: 'student', subjectId: 'stu_2', namespaceId: 'ns_e2e', nowIso: '2026-11-24T13:00:00.000Z' });
@@ -102,20 +121,16 @@ test('Full-Stack v3 E2E: Hono Server + Dual-Cookie SQLite Sessions + Web SDK + I
     assert.equal(wrong.ok, true);
     assert.equal(wrong.value.view.nodes['q_choice'].feedback.verdictFields.outcome, 'incorrect');
 
-    const wbRes1 = await (await fetch(`${baseUrl}/api/wrong-book`, {
-      headers: { cookie: `${TEACHER_SESSION_COOKIE}=${tSess.token}`, 'x-portal': 'teacher' },
-    })).json();
-    assert.equal(wbRes1.ok, true);
-    assert.equal(wbRes1.value.length, 1);
-    assert.equal(wbRes1.value[0].nodeId, 'q_choice');
+    const wbEntries1 = await projectWrongBookFromOutbox(baseUrl, `${TEACHER_SESSION_COOKIE}=${tSess.token}`);
+    assert.equal(wbEntries1.length, 1);
+    assert.equal(wbEntries1[0].nodeId, 'q_choice');
 
     // 4. Take consistent hot backup BEFORE stu_1 uploads Ink & redoes q_choice
-    const bakRes = await (await fetch(`${baseUrl}/api/admin/backup`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', cookie: `${TEACHER_SESSION_COOKIE}=${tSess.token}`, 'x-portal': 'teacher' },
-      body: JSON.stringify({ filename: 'snap1.db' }),
-    })).json();
-    assert.equal(bakRes.ok, true);
+    const bakDl = await fetch(`${baseUrl}/api/teacher/backup/download`, {
+      headers: { cookie: `${TEACHER_SESSION_COOKIE}=${tSess.token}`, 'x-portal': 'teacher' },
+    });
+    assert.equal(bakDl.status, 200);
+    const snap1Zip = await bakDl.arrayBuffer();
 
     // 5. stu_1 freezes InkDoc artifact and submits to q_ink, and redoes q_choice correctly
     const inkRef = await studentClient.freezeArtifact({
@@ -149,14 +164,19 @@ test('Full-Stack v3 E2E: Hono Server + Dual-Cookie SQLite Sessions + Web SDK + I
     assert.equal(redo.ok, true);
     assert.equal(redo.value.view.nodes['q_choice'].completed, true);
 
-    // 6. Hot-restore snap1.db in-process -> q_ink delivery & q_choice redo vanish cleanly, sessions stay valid!
-    const restRes = await (await fetch(`${baseUrl}/api/admin/restore`, {
+    // 6. Hot-restore snap1.zip in-process -> q_ink delivery & q_choice redo vanish cleanly, sessions stay valid!
+    const restForm = new FormData();
+    restForm.set('password', ADMIN_PW);
+    restForm.set('zip', new File([snap1Zip], 'snap1.zip', { type: 'application/zip' }));
+    const restHttp = await fetch(`${baseUrl}/api/teacher/backup/restore`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', cookie: `${TEACHER_SESSION_COOKIE}=${tSess.token}`, 'x-portal': 'teacher' },
-      body: JSON.stringify({ filename: 'snap1.db' }),
-    })).json();
+      headers: { cookie: `${TEACHER_SESSION_COOKIE}=${tSess.token}`, 'x-portal': 'teacher' },
+      body: restForm,
+    });
+    assert.equal(restHttp.status, 200);
+    const restRes = await restHttp.json();
     assert.equal(restRes.ok, true);
-    assert.equal(restRes.value.openGeneration, 2);
+    assert.equal(srv.handle.openGeneration, 2);
 
     const viewAfterRestore = await studentClient.getView(runId);
     assert.equal(viewAfterRestore.ok, true);
@@ -192,6 +212,7 @@ test('Final Audit Regressions: C-1 actor overwrite blocked, C-2 multi-tenant wro
     adminPrincipalIds: ['sys_admin'],
   });
 
+  seedAdminAccount(srv.handle.app.kernel.store.db, 'sys_admin', 'ns_a');
   const adminSess = srv.sessionStore.createSession({ subjectType: 'teacher', subjectId: 'sys_admin', namespaceId: 'ns_a', nowIso: '2026-11-24T13:00:00.000Z' });
   const tBSess = srv.sessionStore.createSession({ subjectType: 'teacher', subjectId: 'teacher_b', namespaceId: 'ns_b', nowIso: '2026-11-24T13:00:00.000Z' });
   const sASess = srv.sessionStore.createSession({ subjectType: 'student', subjectId: 'stu_a', namespaceId: 'ns_a', nowIso: '2026-11-24T13:00:00.000Z' });
@@ -243,20 +264,22 @@ test('Final Audit Regressions: C-1 actor overwrite blocked, C-2 multi-tenant wro
       headers: sAHdr,
       body: JSON.stringify({ kind: 'submit_delivery', operationId: 'op-wa', runId: rA, nodeId: 'q_choice', attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 }, entries: [{ slotId: 'response', payload: { kind: 'scalar', value: 'B' } }] }),
     });
-    const wbA = await (await fetch(`${base}/api/wrong-book`, { headers: { cookie: `${TEACHER_SESSION_COOKIE}=${adminSess.token}`, 'x-portal': 'teacher' } })).json();
-    const wbB = await (await fetch(`${base}/api/wrong-book`, { headers: { cookie: `${TEACHER_SESSION_COOKIE}=${tBSess.token}`, 'x-portal': 'teacher' } })).json();
-    assert.equal(wbA.value.length, 1);
-    assert.equal(wbB.value.length, 0, 'Tenant B must NEVER see Tenant A wrong-book entries');
+    const wbA = await projectWrongBookFromOutbox(base, `${TEACHER_SESSION_COOKIE}=${adminSess.token}`);
+    const wbB = await projectWrongBookFromOutbox(base, `${TEACHER_SESSION_COOKIE}=${tBSess.token}`);
+    assert.equal(wbA.length, 1);
+    assert.equal(wbB.length, 0, 'Tenant B must NEVER see Tenant A wrong-book entries');
 
-    // H-2: Non-admin teacher_b blocked from /api/admin/backup with 403
-    const nonAdminBak = await fetch(`${base}/api/admin/backup`, { method: 'POST', headers: tBHdr, body: JSON.stringify({ filename: 'evil.db' }) });
+    // H-2: Non-admin teacher_b blocked from /api/teacher/backup/download with 403
+    const nonAdminBak = await fetch(`${base}/api/teacher/backup/download`, { headers: { cookie: `${TEACHER_SESSION_COOKIE}=${tBSess.token}`, 'x-portal': 'teacher' } });
     assert.equal(nonAdminBak.status, 403);
 
-    // H-1: Failed restore of corrupted file rolls back AND keeps sessionStore alive (next authed request still succeeds!)
-    fs.writeFileSync(path.join(backupDir, 'corrupt.db'), 'NOT_SQLITE');
-    const badRest = await fetch(`${base}/api/admin/restore`, { method: 'POST', headers: tAHdr, body: JSON.stringify({ filename: 'corrupt.db' }) });
+    // H-1: Failed restore of corrupted archive rolls back AND keeps sessionStore alive (next authed request still succeeds!)
+    const badForm = new FormData();
+    badForm.set('password', ADMIN_PW);
+    badForm.set('zip', new File([Buffer.from('NOT_A_ZIP')], 'corrupt.zip', { type: 'application/zip' }));
+    const badRest = await fetch(`${base}/api/teacher/backup/restore`, { method: 'POST', headers: { cookie: `${TEACHER_SESSION_COOKIE}=${adminSess.token}`, 'x-portal': 'teacher' }, body: badForm });
     assert.equal(badRest.status, 400);
-    const afterRollback = await fetch(`${base}/api/wrong-book`, { headers: { cookie: `${TEACHER_SESSION_COOKIE}=${adminSess.token}`, 'x-portal': 'teacher' } });
+    const afterRollback = await fetch(`${base}/api/teacher/me`, { headers: { cookie: `${TEACHER_SESSION_COOKIE}=${adminSess.token}` } });
     assert.equal(afterRollback.status, 200, 'Session auth must remain healthy after failed-restore rollback');
   } finally {
     httpServer.closeAllConnections?.();

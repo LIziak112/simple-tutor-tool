@@ -13,6 +13,7 @@ import {
   courseStudentViewQuerySchema,
   exportCsvQuerySchema,
   learningPackExportRequestSchema,
+  pendingMarkListQuerySchema,
   questionReviewQuerySchema,
   teacherAttemptListQuerySchema,
   teacherPracticeFeedbackSettingsSchema,
@@ -30,7 +31,7 @@ import {
 import { CourseLearningError, type CourseLearningService, courseDirectoryOrderSql } from './course-learning-service.js';
 import { buildAiPromptSettings, saveAiPromptSettings } from './host-account-preferences.js';
 import { CourseCatalogError, HostCourseCatalogService } from './host-course-catalog-service.js';
-import { decryptSecret, encryptSecret, escapeCsvCell, publicStudentId, readCookieValue, toUuidLike } from './host-crypto-primitives.js';
+import { decryptSecret, encryptSecret, escapeCsvCell, publicHostId, publicStudentId, readCookieValue } from './host-crypto-primitives.js';
 import { HostLibraryService } from './host-library-service.js';
 import type { HostMediaService } from './host-media-service.js';
 import { ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
@@ -150,40 +151,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       sort_order: number;
     }>;
     const courses = rows
-      .map((r) => {
-        const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, r.course_id, 'course_meta', {});
-        const archivedAt = typeof meta.archivedAt === 'string' ? meta.archivedAt : null;
-        const memberRows = db
-          .prepare('SELECT student_id FROM host_course_members WHERE course_id = ? AND namespace_id = ?')
-          .all(r.course_id, auth.namespaceId) as Array<{ student_id: string }>;
-        const memberIds = memberRows.map((m) => m.student_id);
-        const itemRows = db
-          .prepare('SELECT visible FROM host_course_items WHERE course_id = ? AND namespace_id = ?')
-          .all(r.course_id, auth.namespaceId) as Array<{ visible: number }>;
-        const asgnCnt =
-          (
-            db
-              .prepare('SELECT COUNT(1) AS cnt FROM host_assignments WHERE course_id = ? AND namespace_id = ? AND deleted_at IS NULL')
-              .get(r.course_id, auth.namespaceId) as { cnt: number }
-          )?.cnt ?? 0;
-        return {
-          id: toUuidLike(r.course_id),
-          courseId: r.course_id,
-          name: r.title,
-          description: r.description || null,
-          archived: archivedAt !== null,
-          archivedAt,
-          order: r.sort_order,
-          examType: null,
-          reviewTemplateId: null,
-          memberCount: memberIds.length,
-          memberIds,
-          itemCount: itemRows.length,
-          visibleItemCount: itemRows.filter((i) => i.visible === 1).length,
-          hasAttempts: asgnCnt > 0,
-          createdAt: r.created_at,
-        };
-      })
+      .map((r) => buildCourseSummary(db, auth.namespaceId, r))
       .filter((cItem) => (wantArchived ? cItem.archived : !cItem.archived));
     return c.json({ ok: true, data: { courses } });
   });
@@ -271,25 +239,17 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       archivedAt = body.data['archived'] ? clock.nowIso() : null;
       setKvPref(db, auth.namespaceId, courseId, 'course_meta', { ...meta, archivedAt }, clock.nowIso());
     }
-    const memberRows = db
-      .prepare('SELECT student_id FROM host_course_members WHERE course_id = ? AND namespace_id = ?')
-      .all(courseId, auth.namespaceId) as Array<{ student_id: string }>;
+    const summary = buildCourseSummary(db, auth.namespaceId, {
+      ...row,
+      title: nextTitle,
+      description: nextDesc,
+      sort_order: order,
+    });
     return c.json({
       ok: true,
       data: {
-        id: courseId,
+        ...summary,
         title: nextTitle,
-        name: nextTitle,
-        description: nextDesc || null,
-        archived: archivedAt !== null,
-        archivedAt,
-        order,
-        memberCount: memberRows.length,
-        memberIds: memberRows.map((m) => m.student_id),
-        itemCount: 0,
-        visibleItemCount: 0,
-        hasAttempts: false,
-        createdAt: row.created_at,
       },
     });
   });
@@ -336,6 +296,36 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
         )
         .get(namespaceId, courseId, namespaceId, courseId),
     );
+  const buildCourseSummary = (
+    db: Database.Database,
+    namespaceId: string,
+    row: { course_id: string; title: string; description: string; created_at: string; sort_order: number },
+  ) => {
+    const meta = getKvPref<{ archivedAt?: string | null }>(db, namespaceId, row.course_id, 'course_meta', {});
+    const archivedAt = typeof meta.archivedAt === 'string' ? meta.archivedAt : null;
+    const memberRows = db
+      .prepare('SELECT student_id FROM host_course_members WHERE course_id = ? AND namespace_id = ?')
+      .all(row.course_id, namespaceId) as Array<{ student_id: string }>;
+    const memberIds = memberRows.map((m) => publicStudentId(m.student_id));
+    const catalog = deps.courseLearning().teacherCatalog(namespaceId, row.course_id);
+    return {
+      id: publicHostId(row.course_id),
+      courseId: row.course_id,
+      name: row.title,
+      description: row.description || null,
+      archived: archivedAt !== null,
+      archivedAt,
+      order: row.sort_order,
+      examType: null,
+      reviewTemplateId: null,
+      memberCount: memberIds.length,
+      memberIds,
+      itemCount: catalog.length,
+      visibleItemCount: catalog.filter((item) => item.visible && item.status !== 'deleted').length,
+      hasAttempts: hasCourseWork(db, namespaceId, row.course_id),
+      createdAt: row.created_at,
+    };
+  };
 
   app.get('/api/teacher/courses/:id', (c) => {
     const auth = requireTeacher(c);
@@ -394,7 +384,26 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const db = getDb();
     ensureStageCSchema(db);
     const courseId = c.req.param('id');
+    if (!db.prepare('SELECT 1 FROM host_courses WHERE namespace_id = ? AND course_id = ?').get(auth.namespaceId, courseId)) {
+      return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
+    }
+    if (hasCourseWork(db, auth.namespaceId, courseId)) {
+      return c.json(
+        { ok: false, error: 'COURSE_HAS_ATTEMPTS', message: '该课程已有作答记录或布置的作业，不能删除；请改用归档。' },
+        409,
+      );
+    }
     db.transaction(() => {
+      db.prepare(
+        `DELETE FROM host_kv_prefs
+         WHERE namespace_id = ?
+           AND pref_key = 'course_item_publish_at'
+           AND scope_id IN (SELECT id FROM host_course_items WHERE namespace_id = ? AND course_id = ?)`,
+      ).run(auth.namespaceId, auth.namespaceId, courseId);
+      db.prepare(
+        `DELETE FROM host_kv_prefs
+         WHERE namespace_id = ? AND scope_id = ? AND pref_key IN ('course_meta', 'course_item_parents')`,
+      ).run(auth.namespaceId, courseId);
       db.prepare('DELETE FROM host_course_members WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
       db.prepare('DELETE FROM host_course_items WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
       db.prepare('DELETE FROM host_courses WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
@@ -450,26 +459,8 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const legacy = !Array.isArray(body.data['items']);
-    const input = legacy
-      ? {
-          items: [
-            {
-              kind: body.data['itemType'],
-              refId: body.data['refId'],
-              ...(body.data['itemType'] === 'section' ? { title: body.data['title'] } : {}),
-            },
-          ],
-          visible: true,
-        }
-      : body.data;
     try {
-      const result = courseCatalog.add(auth.actor, c.req.param('id'), input);
-      if (legacy) {
-        const added = result.added[0];
-        if (!added) return c.json({ ok: false, error: 'COURSE_ITEM_EXISTS', message: '资源已在本课程。' }, 409);
-        return c.json({ ok: true, data: { ...added, itemType: added.kind, createdAt: clock.nowIso() } }, 201);
-      }
+      const result = courseCatalog.add(auth.actor, c.req.param('id'), body.data);
       return c.json({ ok: true, data: result }, 201);
     } catch (error) {
       if (error instanceof CourseCatalogError) return c.json({ ok: false, error: error.code, message: error.message }, error.status);
@@ -611,7 +602,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.get('/api/teacher/pending-marks', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const data = await buildPendingMarkCards(handle, getDb(), auth.actor, { studentId: c.req.query('studentId') });
+    const query = pendingMarkListQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '待批筛选参数无效。' }, 400);
+    const data = await buildPendingMarkCards(handle, getDb(), auth.actor, query.data);
     return c.json({ ok: true, data });
   });
 

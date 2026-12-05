@@ -43,13 +43,19 @@ export default function MemoSourcePage() {
     refetchOnMount: "always",
   });
   const data = source.data;
+  const openAttemptHref =
+    data?.kind === "question"
+      ? routes.learning(
+          `attempts/${encodeURIComponent(data.attemptId ?? data.attemptPath.split("/").at(-1) ?? "")}`,
+        )
+      : null;
 
   return (
     <PageShellContainer width="reading" className="flex flex-col gap-4">
       <nav aria-label="随笔来源" className="flex flex-wrap gap-2">
         <Button asChild variant="outline"><Link to={routes.learning("memos")}>返回随笔</Link></Button>
-        {!source.isFetching && !source.isError && data?.kind === "question" && (
-          <Button asChild variant="outline"><Link to={data.attemptPath}>打开整卷</Link></Button>
+        {!source.isFetching && !source.isError && openAttemptHref && (
+          <Button asChild variant="outline"><Link to={openAttemptHref}>打开整卷</Link></Button>
         )}
       </nav>
       {source.isFetching ? (

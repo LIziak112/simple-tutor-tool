@@ -24,14 +24,15 @@ async function fixture(t) {
     const response = await raw(cookie, url, body, method); const json = await response.json();
     assert.equal(response.status, status, url + ': ' + JSON.stringify(json)); return json.data ?? json.value;
   }
+  let hasTeacher = false;
   async function teacher(username) {
-    const response = await raw('', '/api/auth/register-teacher', { username, password: 'Synthetic-only-123!', displayName: username });
-    assert.equal(response.status, 201); const cookie = response.headers.get('set-cookie').split(';')[0];
+    const response = await raw('', hasTeacher ? '/api/public/teacher/register' : '/api/public/teacher/setup', { loginName: username, password: 'Synthetic-only-123!' });
+    assert.equal(response.status, 201); hasTeacher = true; const cookie = response.headers.get('set-cookie').split(';')[0];
     const { token } = await req(cookie, '/api/teacher/api-token', {}); return { cookie, token };
   }
   async function student(owner, name) {
     const created = await req(owner.cookie, '/api/teacher/students', { displayName: name }, 201);
-    const login = await raw('', '/api/auth/student-link-login', { loginToken: created.linkToken });
+    const login = await raw('', '/api/public/s/' + encodeURIComponent(created.linkToken));
     assert.equal(login.status, 200); return { id: created.student.id, cookie: login.headers.get('set-cookie').split(';')[0] };
   }
   async function connect(token, endpoint = '/mcp') {

@@ -1,4 +1,4 @@
-import { crc32, inflateSync } from 'node:zlib';
+import { crc32, deflateSync, inflateSync } from 'node:zlib';
 
 const SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
@@ -6,6 +6,27 @@ const MAX_SCANLINE_BYTES = 64 * 1024 * 1024;
 const MAX_PIXELS = 32 * 1024 * 1024;
 const MAX_DIMENSION = 32768;
 const MAX_CHUNKS = 16384;
+const PAPER_RGB = [241, 239, 233] as const;
+const DEFAULT_INK_RGBA = [28, 27, 26, 1] as const;
+const MIN_CANVAS_HEIGHT = 400;
+const MAX_CANVAS_HEIGHT = 3000;
+const BOTTOM_PADDING_PX = 24;
+
+export interface InkRasterPoint {
+  readonly x: number;
+  readonly y: number;
+  readonly p?: number;
+  readonly t?: number;
+}
+
+export interface InkRasterStroke {
+  readonly id?: string;
+  readonly tool: 'pen' | 'highlighter';
+  readonly color: string;
+  readonly weight: number;
+  readonly points: readonly InkRasterPoint[];
+  readonly deleted?: boolean;
+}
 
 const COLOR_TYPES = new Map([
   [0, { channels: 1, depths: [1, 2, 4, 8, 16] }],
@@ -156,4 +177,203 @@ export function readableInkPngSize(bytes: Buffer): { width: number; height: numb
     }
   }
   return null;
+}
+
+function parseCssColor(raw: string): readonly [number, number, number, number] {
+  const s = raw.trim();
+  const hex = /^#([0-9a-fA-F]{3,8})$/.exec(s)?.[1];
+  if (hex) {
+    if (hex.length === 3 || hex.length === 4) {
+      const r = parseInt(hex[0]!, 16) * 17;
+      const g = parseInt(hex[1]!, 16) * 17;
+      const b = parseInt(hex[2]!, 16) * 17;
+      const a = hex.length === 4 ? (parseInt(hex[3]!, 16) * 17) / 255 : 1;
+      return [r, g, b, a];
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+      return [r, g, b, a];
+    }
+  }
+  const rgbMatch = /^rgba?\(\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)(?:\s*,\s*([+-]?\d+(?:\.\d+)?))?\s*\)$/i.exec(s);
+  if (rgbMatch) {
+    const clampByte = (v: string) => Math.max(0, Math.min(255, Math.round(Number(v))));
+    const a = rgbMatch[4] === undefined ? 1 : Math.max(0, Math.min(1, Number(rgbMatch[4])));
+    return [clampByte(rgbMatch[1]!), clampByte(rgbMatch[2]!), clampByte(rgbMatch[3]!), a];
+  }
+  return DEFAULT_INK_RGBA;
+}
+
+function makePngChunk(type: string, payload: Buffer): Buffer {
+  const buf = Buffer.allocUnsafe(12 + payload.length);
+  buf.writeUInt32BE(payload.length, 0);
+  buf.write(type, 4, 4, 'latin1');
+  payload.copy(buf, 8);
+  buf.writeUInt32BE(crc32(buf.subarray(4, 8 + payload.length)), 8 + payload.length);
+  return buf;
+}
+
+function encodeRgbPng(rgb: Buffer, width: number, height: number): Buffer {
+  const rowBytes = width * 3;
+  const stride = rowBytes + 1;
+  const raw = Buffer.allocUnsafe(height * stride);
+  raw[0] = 0;
+  rgb.copy(raw, 1, 0, rowBytes);
+  for (let y = 1; y < height; y++) {
+    const dstRow = y * stride;
+    const srcRow = y * rowBytes;
+    const prevRow = srcRow - rowBytes;
+    raw[dstRow] = 2;
+    for (let i = 0; i < rowBytes; i++) {
+      raw[dstRow + 1 + i] = (rgb[srcRow + i]! - rgb[prevRow + i]!) & 255;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const idat = deflateSync(raw, { level: 6 });
+  return Buffer.concat([SIGNATURE, makePngChunk('IHDR', ihdr), makePngChunk('IDAT', idat), makePngChunk('IEND', Buffer.alloc(0))]);
+}
+
+function simplifyJitterPoints(points: readonly InkRasterPoint[]): readonly InkRasterPoint[] {
+  if (points.length <= 2) return points;
+  const out: InkRasterPoint[] = [points[0]!];
+  let prev = points[0]!;
+  for (let i = 1; i < points.length - 1; i++) {
+    const pt = points[i]!;
+    const dx = pt.x - prev.x;
+    const dy = pt.y - prev.y;
+    if (dx * dx + dy * dy >= 0.25) {
+      out.push(pt);
+      prev = pt;
+    }
+  }
+  out.push(points[points.length - 1]!);
+  return out;
+}
+
+/** Deterministically rasterize active atrament ink strokes onto a warm-paper 8-bit RGB PNG. */
+export function renderAtramentInkPng(
+  strokes: readonly InkRasterStroke[],
+  logicalWidth = 1000,
+  deleted?: readonly { readonly id?: string }[],
+): { pngBytes: Buffer; width: number; height: number } {
+  const deletedIds = new Set(
+    (deleted ?? []).map((d) => d.id).filter((id): id is string => typeof id === 'string' && id.length > 0),
+  );
+  const active = strokes.filter(
+    (s) => s.points.length > 0 && (s as { readonly deleted?: unknown }).deleted !== true && !(s.id && deletedIds.has(s.id)),
+  );
+  const width = Math.max(1, Math.min(MAX_DIMENSION, Math.floor(logicalWidth)));
+  let maxExtentY = 0;
+  for (const s of active) {
+    const radius = Math.max(0.5, s.weight * 0.5);
+    for (const pt of s.points) {
+      if (Number.isFinite(pt.y)) {
+        const bottom = pt.y + radius + BOTTOM_PADDING_PX;
+        if (bottom > maxExtentY) maxExtentY = bottom;
+      }
+    }
+  }
+  const height = Math.min(MAX_CANVAS_HEIGHT, Math.max(MIN_CANVAS_HEIGHT, Math.ceil(maxExtentY)));
+  const rgb = Buffer.allocUnsafe(width * height * 3);
+  for (let i = 0; i < rgb.length; i += 3) {
+    rgb[i] = PAPER_RGB[0];
+    rgb[i + 1] = PAPER_RGB[1];
+    rgb[i + 2] = PAPER_RGB[2];
+  }
+  if (active.length === 0) {
+    return { pngBytes: encodeRgbPng(rgb, width, height), width, height };
+  }
+
+  const cov = new Uint8Array(width * height);
+  for (const stroke of active) {
+    const pts = simplifyJitterPoints(stroke.points);
+    const radius = Math.max(0.5, Math.min(100, stroke.weight * 0.5));
+    const reach = radius + 0.75;
+    const [cr, cg, cb, ca] = parseCssColor(stroke.color);
+    const strokeAlpha = Math.max(0, Math.min(1, (stroke.tool === 'highlighter' ? 0.35 : 1) * ca));
+    if (strokeAlpha <= 0) continue;
+
+    let dirtyMinX = width;
+    let dirtyMaxX = -1;
+    let dirtyMinY = height;
+    let dirtyMaxY = -1;
+    const segCount = Math.max(1, pts.length - 1);
+
+    for (let si = 0; si < segCount; si++) {
+      const a = pts[si]!;
+      const b = pts[pts.length === 1 ? 0 : si + 1]!;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const lenSq = dx * dx + dy * dy;
+      const y0 = Math.max(0, Math.floor(Math.min(a.y, b.y) - reach));
+      const y1 = Math.min(height - 1, Math.ceil(Math.max(a.y, b.y) + reach));
+      if (y0 > y1) continue;
+
+      for (let y = y0; y <= y1; y++) {
+        const py = y + 0.5;
+        let x0: number;
+        let x1: number;
+        if (Math.abs(dy) < 1e-6) {
+          x0 = Math.max(0, Math.floor(Math.min(a.x, b.x) - reach));
+          x1 = Math.min(width - 1, Math.ceil(Math.max(a.x, b.x) + reach));
+        } else {
+          const t1 = (py - reach - a.y) / dy;
+          const t2 = (py + reach - a.y) / dy;
+          const tLow = Math.max(0, Math.min(t1, t2));
+          const tHigh = Math.min(1, Math.max(t1, t2));
+          if (tLow > tHigh) continue;
+          const xa = a.x + tLow * dx;
+          const xb = a.x + tHigh * dx;
+          x0 = Math.max(0, Math.floor(Math.min(xa, xb) - reach));
+          x1 = Math.min(width - 1, Math.ceil(Math.max(xa, xb) + reach));
+        }
+        if (x0 > x1) continue;
+        const rowOffset = y * width;
+        for (let x = x0; x <= x1; x++) {
+          const px = x + 0.5;
+          const proj = lenSq > 0 ? Math.max(0, Math.min(1, ((px - a.x) * dx + (py - a.y) * dy) / lenSq)) : 0;
+          const qx = a.x + proj * dx - px;
+          const qy = a.y + proj * dy - py;
+          const dist = Math.sqrt(qx * qx + qy * qy);
+          if (dist >= reach) continue;
+          const covByte = Math.round(Math.max(0, Math.min(1, radius + 0.5 - dist)) * 255);
+          if (covByte > 0) {
+            const idx = rowOffset + x;
+            if (covByte > cov[idx]!) cov[idx] = covByte;
+            if (x < dirtyMinX) dirtyMinX = x;
+            if (x > dirtyMaxX) dirtyMaxX = x;
+            if (y < dirtyMinY) dirtyMinY = y;
+            if (y > dirtyMaxY) dirtyMaxY = y;
+          }
+        }
+      }
+    }
+
+    if (dirtyMinX <= dirtyMaxX && dirtyMinY <= dirtyMaxY) {
+      for (let y = dirtyMinY; y <= dirtyMaxY; y++) {
+        const rowOffset = y * width;
+        for (let x = dirtyMinX; x <= dirtyMaxX; x++) {
+          const idx = rowOffset + x;
+          const c = cov[idx]!;
+          if (c === 0) continue;
+          cov[idx] = 0;
+          const aMix = (c / 255) * strokeAlpha;
+          const inv = 1 - aMix;
+          const pIdx = idx * 3;
+          rgb[pIdx] = Math.round(rgb[pIdx]! * inv + cr * aMix);
+          rgb[pIdx + 1] = Math.round(rgb[pIdx + 1]! * inv + cg * aMix);
+          rgb[pIdx + 2] = Math.round(rgb[pIdx + 2]! * inv + cb * aMix);
+        }
+      }
+    }
+  }
+
+  return { pngBytes: encodeRgbPng(rgb, width, height), width, height };
 }

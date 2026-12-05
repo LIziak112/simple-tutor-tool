@@ -1,9 +1,6 @@
 import { expect, it } from "vitest";
-import { QuestionSurface } from "@/features/question-display/QuestionSurface";
-import {
-  QuestionDslContext,
-  QuestionRenderContext,
-} from "@/features/question-display/question-render-context";
+import { RichMarkdown } from "@/features/markdown/RichMarkdown";
+import { QuestionDslContext } from "@/features/question-display/question-render-context";
 import { fireEvent, render, screen } from "@/test/render-with-portal";
 import { FoldDirective, StepDirective, StepsDirective } from "./Steps";
 
@@ -37,19 +34,12 @@ it("题内 v4 固定展示公开折叠与步骤，题外交互不变", () => {
 });
 
 it("真实题面旧版保留默认闭合并阻止改变，v4 的公开内容固定展开", () => {
-  const question = {
-    id: "dsl",
-    type: "solve" as const,
-    difficulty: 1,
-    knowledge: [],
-    hintCount: 0,
-    stemMd:
-      ':::fold{title="公开折叠"}\n正文内容\n:::\n\n::::steps\n:::step\n第一步内容\n:::\n:::step\n第二步内容\n:::\n::::',
-  };
+  const stemMd =
+    ':::fold{title="公开折叠"}\n正文内容\n:::\n\n::::steps\n:::step\n第一步内容\n:::\n:::step\n第二步内容\n:::\n::::';
   const { unmount } = render(
-    <QuestionRenderContext value={{ renderVersion: 2 }}>
-      <QuestionSurface question={question} />
-    </QuestionRenderContext>,
+    <QuestionDslContext value={2}>
+      <RichMarkdown source={stemMd} />
+    </QuestionDslContext>,
   );
   expect(screen.queryByText("正文内容")).toBeNull();
   expect(screen.queryByText("第二步内容")).toBeNull();
@@ -59,9 +49,9 @@ it("真实题面旧版保留默认闭合并阻止改变，v4 的公开内容固�
   expect(screen.queryByText("第二步内容")).toBeNull();
   unmount();
   render(
-    <QuestionRenderContext value={{ renderVersion: 4 }}>
-      <QuestionSurface question={question} />
-    </QuestionRenderContext>,
+    <QuestionDslContext value={4}>
+      <RichMarkdown source={stemMd} />
+    </QuestionDslContext>,
   );
   expect(screen.getByText("正文内容")).not.toBeNull();
   expect(screen.getByText("第二步内容")).not.toBeNull();

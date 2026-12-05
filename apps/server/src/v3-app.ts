@@ -1,12 +1,10 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { KERNEL_ID_PATTERN, type ActorContext, type Clock, type NamespaceId } from '@learning-kernel/core';
+import { KERNEL_ID_PATTERN, type ActorContext, type Clock } from '@learning-kernel/core';
 import { sqliteFilePath, WriteQueueBusyError } from '@learning-kernel/runtime';
 import {
-  OutboxWrongBookProjector,
   resolveActorFromCookies,
   RestartableOwnClassKernel,
   type OwnClassRole,
@@ -26,7 +24,7 @@ import { HostMediaService, mountHostMediaRoutes } from './host-media-service.js'
 import { HostMemoService } from './host-memo-service.js';
 import { HostMemoDurabilityStore } from './host-memo-store.js';
 import { ensureOuterSchema, ensureStageCSchema } from './host-stagec-kv.js';
-import { mountKernelRuntimeRoutes, statusForKernelError } from './kernel-runtime-routes.js';
+import { mountKernelRuntimeRoutes } from './kernel-runtime-routes.js';
 import { mountMcpRoutes } from './mcp-routes.js';
 import { mountMemoMediaRoutes } from './memo-media-routes.js';
 import { MemoMediaService, pruneHostMemoMedia } from './memo-media-service.js';
@@ -35,7 +33,6 @@ import {
   createMultiKernelCoordinator,
   type MultiKernelHostBundle,
 } from './multikernel-coordinator.js';
-import { mountOuterBusinessRoutes } from './outer-routes.js';
 import { mountOriginalPortalShellRoutes } from './portal-compat-routes.js';
 import { mountProductionWeb } from './production-web.js';
 import { ReportService, mountReportRoutes } from './report-service.js';
@@ -58,7 +55,6 @@ type CreateV3ServerOptions = {
 };
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
-const SAFE_BACKUP_NAME_RE = /^[a-zA-Z0-9._-]{1,64}\.db$/;
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -91,10 +87,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       throw new Error('Live databases must remain outside managed backup and attachment roots.');
     }
   }
-  const backupRoot = path.resolve(options.backupDir);
-  fs.mkdirSync(backupRoot, { recursive: true });
-  const realBackupRoot = fs.realpathSync(backupRoot);
-
   const adminSet = new Set(options.adminPrincipalIds ?? []);
 
   let handle!: RestartableOwnClassKernel;
@@ -106,7 +98,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   handle = new RestartableOwnClassKernel({ databasePath: databaseConnection, blobDir: options.blobDir, clock, sessionStore: sessionStoreProxy });
   sessionStore = new SqliteSessionStore(() => handle.app.kernel.store.db);
 
-  const wrongBookByNamespace = new Map<NamespaceId, OutboxWrongBookProjector>();
   let maintenanceBusy = false;
   let aiWorker: AiTaskWorker | undefined;
   const isMaintenanceBusy = () => maintenanceBusy || multiKernel.recoveryCoordinator.isWritesPaused();
@@ -143,7 +134,15 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
 
   app.onError((error, c) => {
     if (error instanceof AssignmentError || error instanceof CourseLearningError) {
-      return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      return c.json(
+        {
+          ok: false,
+          error: error.code,
+          message: error.message,
+          ...(error instanceof AssignmentError ? error.extra : undefined),
+        },
+        error.status,
+      );
     }
     if (error instanceof WriteQueueBusyError) {
       return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: error.message, retryable: true } }, 503);
@@ -203,22 +202,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     }
   };
 
-  const resolveSafeBackupTarget = (filename: string, mustExist: boolean): string | null => {
-    if (!SAFE_BACKUP_NAME_RE.test(filename)) return null;
-    fs.mkdirSync(backupRoot, { recursive: true });
-    const candidate = path.resolve(realBackupRoot, filename);
-    if (!candidate.startsWith(realBackupRoot + path.sep)) return null;
-    if (fs.existsSync(candidate)) {
-      const st = fs.lstatSync(candidate);
-      if (st.isSymbolicLink()) return null;
-      const real = fs.realpathSync(candidate);
-      if (!real.startsWith(realBackupRoot + path.sep)) return null;
-    } else if (mustExist) {
-      return null;
-    }
-    return candidate;
-  };
-
   const isAdminPrincipal = (principalId: string): boolean => {
     if (adminSet.has(principalId)) return true;
     const db = handle.app.kernel.store.db;
@@ -237,8 +220,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     if (
       (!pathname.startsWith('/api/') && !pathname.startsWith('/mcp')) ||
       pathname === '/api/health' ||
-      pathname === '/api/admin/backup' ||
-      pathname === '/api/admin/restore' ||
       pathname.startsWith('/api/teacher/backup/')
     ) {
       return next();
@@ -255,64 +236,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     } finally {
       activeRequests -= 1;
       if (activeRequests === 0) for (const finish of drained) finish();
-    }
-  });
-
-  app.post('/api/admin/backup', async (c) => {
-    if (isMaintenanceBusy()) {
-      return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: 'Maintenance already in progress.', retryable: true } }, 409);
-    }
-    const auth = resolvePortalAndActor(c);
-    if (!auth.ok || !isSystemAdmin(auth.actor)) {
-      return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'System administrator privileges required.', retryable: false } }, 403);
-    }
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } }, body.status);
-    const name = String(body.data['filename'] ?? 'backup.db');
-    const target = resolveSafeBackupTarget(name, false);
-    if (!target) {
-      return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid backup filename or path.', retryable: false } }, 400);
-    }
-    try {
-      await withMaintenance(() => {
-        handle.backupToFile(target);
-        multiKernel.backupCompanionStores(name);
-      });
-      return c.json({ ok: true, value: { filename: name } });
-    } catch {
-      return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Backup failed.', retryable: true } }, 500);
-    }
-  });
-
-  app.post('/api/admin/restore', async (c) => {
-    if (isMaintenanceBusy()) {
-      return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: 'Another restore is already in progress.', retryable: true } }, 409);
-    }
-    const auth = resolvePortalAndActor(c);
-    if (!auth.ok || !isSystemAdmin(auth.actor)) {
-      return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'System administrator privileges required.', retryable: false } }, 403);
-    }
-    const body = await readJsonBounded(c.req.raw);
-    if (!body.ok) return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } }, body.status);
-    const name = String(body.data['filename'] ?? '');
-    const target = resolveSafeBackupTarget(name, true);
-    if (!target) {
-      return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid or missing backup file.', retryable: false } }, 400);
-    }
-    try {
-      const authRes = await withMaintenance(() => backupService.restoreDatabaseSnapshot(name, target));
-      return c.json({
-        ok: true,
-        value: {
-          openGeneration: handle.openGeneration, restoreIncarnation: authRes.newIncarnation,
-          replayedErasureCount: authRes.replayedErasureCount,
-        },
-      });
-    } catch {
-      if (multiKernel.recoveryCoordinator.isWritesPaused()) {
-        return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Restore rollback failed; instance remains paused.', retryable: false } }, 503);
-      }
-      return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Restore failed and rolled back cleanly.', retryable: false } }, 400);
     }
   });
 
@@ -337,7 +260,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     ensureAdvancedSchema(handle.app.kernel.store.db);
     courseLearning.ensureSchema();
     imports.ensureSchema();
-    wrongBookByNamespace.clear();
   }
 
   const blobErasure = new HostBlobErasure(handle, options.blobDir, memoDurability, () => multiKernel.authorityStore);
@@ -353,7 +275,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         isSystemAdmin,
         resolvePortalAndActor,
         readJsonBounded,
-        onAuthorityErasure: () => wrongBookByNamespace.clear(),
         onBeforeAuthorityErasure: (record) => {
           blobErasure.eraseLive(record);
         },
@@ -404,23 +325,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     readJsonBounded,
     resolveActor: (c, portal) =>
       resolveActorFromCookies({ cookieHeader: c.req.header('cookie'), portal, sessions: sessionStoreProxy, nowIso: clock.nowIso() }),
-  });
-
-  mountOuterBusinessRoutes({
-    app,
-    getDb: () => handle.app.kernel.store.db,
-    handle,
-    sessionStore,
-    clock,
-    memoDurability,
-    latestErasureSeq: () => multiKernel.authorityStore.getLatestErasureSeq(),
-    ensureActorBinding: (actor) => {
-      multiKernel.resolveActorOpaqueId(actor);
-    },
-    isMaintenanceBusy,
-    statusForKernelError,
-    resolvePortalAndActor,
-    readJsonBounded,
   });
 
   mountOriginalPortalShellRoutes({
@@ -538,7 +442,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       resolveActorFromCookies({ cookieHeader: c.req.header('cookie'), portal: 'student', sessions: sessionStoreProxy, nowIso: clock.nowIso() }),
   });
   mountKernelRuntimeRoutes({
-    app, handle, multiKernel, clock, assignments, courseLearning, wrongPractice, wrongBookByNamespace,
+    app, handle, multiKernel, clock, assignments, courseLearning, wrongPractice,
     isMaintenanceBusy, authorizeLearningRun, resolvePortalAndActor, readJsonBounded,
   });
   aiWorker = new AiTaskWorker({

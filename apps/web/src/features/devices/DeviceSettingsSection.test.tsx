@@ -11,7 +11,7 @@ import {
   renameDeviceApi,
   revokeDeviceSessionsApi,
   revokeUnassignedSessionsApi,
-} from "@/lib/device-api";
+} from "@/test/api-mock-seam";
 import {
   fireEvent,
   render,
@@ -29,7 +29,8 @@ vi.mock("@/features/auth/student-auth", () => ({
 vi.mock("@/features/auth/teacher-auth", () => ({
   useClearTeacherSession: () => cleanup.teacher,
 }));
-vi.mock("@/lib/device-api", () => ({
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   listDevicesApi: vi.fn(),
   mergeDevicesApi: vi.fn(),
   renameDeviceApi: vi.fn(),

@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchAdminOverview, updateAdminSettingsApi } from "@/lib/api";
+import { fetchAdminOverview, updateAdminSettingsApi } from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { AdminOverviewPage } from "./AdminOverviewPage";
 
@@ -18,8 +18,8 @@ const apiMocks = vi.hoisted(() => ({
   fetchAdminSettings: vi.fn(),
 }));
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchAdminOverview: apiMocks.fetchAdminOverview,

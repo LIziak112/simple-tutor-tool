@@ -22,6 +22,7 @@ import {
   type AnalyticsQuery,
   type AnalyticsRedoRow,
   type AnalyticsWrongQuestionRow,
+  type PendingMarkListQuery,
   type QuestionReviewQuery,
   type StudentAnswer,
   type TeacherAttemptListQuery,
@@ -571,33 +572,37 @@ export async function buildTeacherAttemptDetail(handle: RestartableOwnClassKerne
       ...(submitted ? releasedAssets(q) : {}),
     };
   }));
-  const data = { ...a.source, attemptId: runIdToUuid(a.runId), studentId: publicStudentId(a.studentId), studentName: a.studentName,
+  const data = { ...a.source, runId: a.runId, attemptId: runIdToUuid(a.runId), studentId: publicStudentId(a.studentId), studentName: a.studentName,
     status: a.status, scoreAuto: a.scoreAuto, scoreFinal: a.status === 'graded' ? a.score : null, correctCount: a.correctCount,
     wrongCount: a.wrongCount, notDoneCount: a.unansweredCount, pendingCount: a.pendingCount, selfReviewPendingCount: a.selfReviewPendingCount,
     startedAt: a.createdAt, submittedAt: a.submittedAt, activeSec: a.activeSec, time: a.time, resultCounts: resultCounts(a), questions };
-  teacherAttemptDetailDataSchema.parse(data);
-  return data;
+  return teacherAttemptDetailDataSchema.parse(data);
 }
 
 export async function buildPendingMarkCards(
-  handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, filters: { studentId?: string | undefined },
+  handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, filters: Partial<PendingMarkListQuery>,
 ) {
   const proj = await projectNamespaceRuns(handle, db, actor);
-  const marks = await Promise.all(proj.pendingMarks.filter(m => studentMatches(m.attempt, filters.studentId)).map(async m => {
+  const filtered = proj.pendingMarks.filter(
+    m =>
+      studentMatches(m.attempt, filters.studentId) &&
+      (!filters.courseId || m.attempt.hostOrigin?.courseId === filters.courseId || m.attempt.source.courseId === filters.courseId) &&
+      (!filters.assignmentId || m.attempt.source.assignmentId === filters.assignmentId),
+  );
+  const marks = await Promise.all(filtered.map(async m => {
     const scope = { namespaceId: actor.namespaceId, runId: m.runId, nodeId: m.nodeId };
     const delivery = m.question.delivery?.factId === m.deliveryId ? m.question.delivery : undefined;
     const evidence = await readSubmittedEvidence(handle, db, scope, delivery);
     return {
       ...m.attempt.source, id: m.id, responseId: runIdToUuid(m.deliveryId), attemptId: runIdToUuid(m.runId), runId: m.runId,
-      questionId: m.nodeId, nodeId: m.nodeId, deliveryId: m.deliveryId, slotId: m.slotId, studentId: publicStudentId(m.studentId), studentName: m.studentName,
+      questionId: m.nodeId, nodeId: m.nodeId, deliveryId: m.deliveryId, slotId: m.slotId, targetUnitId: m.targetUnitId,
+      studentId: publicStudentId(m.studentId), studentName: m.studentName,
       ...questionMeta(m.question), answers: releasedAssets(m.question).answers, answerText: answerText(m.question),
       ink: formatSubmittedInk(evidence, scope, runIdToUuid), activeSec: m.question.activeSec, time: m.question.learning.time,
-      submittedAt: m.submittedAt, hasScratch: false, materialIds: [], memoSequences: [],
+      submittedAt: m.submittedAt, hasScratch: evidence.scratchEvidence.state === 'frozen', scratchEvidence: evidence.scratchEvidence,
       hintsUsed: m.question.learning.legacyHintsUsed ?? (m.question.view.observations?.filter(o => o.observationType === 'hint').length ?? 0),
       changeCount: m.question.learning.changeCount,
     };
   }));
-  const data = { marks };
-  pendingMarkListDataSchema.parse(data);
-  return data;
+  return pendingMarkListDataSchema.parse({ marks });
 }

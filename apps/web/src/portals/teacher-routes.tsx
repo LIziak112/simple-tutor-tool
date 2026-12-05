@@ -35,11 +35,6 @@ const TeacherKernelRunPage = lazy(() =>
     default: m.TeacherKernelRunPage,
   })),
 );
-const TeacherAuthoringPage = lazy(() =>
-  import("../kernel/KernelStandalonePages").then((m) => ({
-    default: m.TeacherAuthoringPage,
-  })),
-);
 
 /** 旧学生画像链接 -> 学生主页（保留查询串兼容外部书签与历史链接） */
 export function StudentHomeRedirect() {
@@ -129,14 +124,6 @@ export const teacherRoutes = (
       <Route
         path="runs/:runId"
         element={withPageSuspense(<TeacherKernelRunPage />)}
-      />
-      <Route
-        path="v3/runs/:runId"
-        element={withPageSuspense(<TeacherKernelRunPage />)}
-      />
-      <Route
-        path="authoring"
-        element={withPageSuspense(<TeacherAuthoringPage />)}
       />
       <Route path="insights/students/:id" element={<StudentHomeRedirect />} />
     </Route>

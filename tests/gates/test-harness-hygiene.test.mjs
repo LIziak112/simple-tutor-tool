@@ -117,7 +117,7 @@ test('Check 2: .gitignore excludes node_modules/, dist/, .vitest/, and __pycache
   }
 });
 
-test('Check 3: Vitest zero-whitelist 3-pool web partition (295 files) and 2-pool packages partition (107 files) cover 100% disjointly', async (t) => {
+test('Check 3: Vitest zero-whitelist 3-pool web partition (243 files) and 2-pool packages partition (107 files) cover 100% disjointly', async (t) => {
   const webDir = path.join(REPO_ROOT, 'apps', 'web');
   const allWebTests = fs
     .globSync('src/**/*.{test,spec}.{ts,tsx}', {
@@ -126,7 +126,7 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (295 files) and 2-pool
     })
     .map(toPosix)
     .sort();
-  assert.equal(allWebTests.length, 295, `Expected 295 apps/web test files, got ${allWebTests.length}`);
+  assert.equal(allWebTests.length, 243, `Expected 243 apps/web test files, got ${allWebTests.length}`);
 
   const vitestMod = await import(pathToFileURL(path.join(webDir, 'vitest.config.ts')).href);
   const { classifyWebTestFiles, default: loaded } = vitestMod;
@@ -144,7 +144,7 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (295 files) and 2-pool
   assert.deepEqual([...projectSets[2]].sort(), [...classified.jsdomIsolatedFiles].sort());
   const webUnion = new Set(projectSets.flatMap((s) => [...s]));
   assert.equal(projectSets[0].size + projectSets[1].size + projectSets[2].size, webUnion.size, 'apps/web pools must be pairwise disjoint');
-  assert.deepEqual([...webUnion].sort(), allWebTests, 'apps/web pools must cover 100% of 295 files');
+  assert.deepEqual([...webUnion].sort(), allWebTests, 'apps/web pools must cover 100% of 243 files');
 
   const allPkgTests = fs
     .globSync('packages/{contract,md-dsl,grading}/src/**/*.{test,spec}.ts', {
@@ -174,7 +174,7 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (295 files) and 2-pool
   assert.deepEqual(sample.jsdomIsolatedFiles, ['src/mocked.test.tsx']);
 });
 
-test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (2) + non-browser (59) sets cover all 61 tests/e2e/*.test.mjs', () => {
+test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (2) + non-browser (60) sets cover all 62 tests/e2e/*.test.mjs', () => {
   const rogueTsE2e = fs.globSync('tests/e2e/*.test.ts', { cwd: REPO_ROOT }).map(toPosix).sort();
   assert.equal(
     rogueTsE2e.length,
@@ -183,17 +183,17 @@ test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (2) + non-brows
   );
 
   const allE2e = fs.globSync('tests/e2e/*.test.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
-  assert.equal(allE2e.length, 61, `Expected 61 tests/e2e/*.test.mjs files, got ${allE2e.length}`);
+  assert.equal(allE2e.length, 62, `Expected 62 tests/e2e/*.test.mjs files, got ${allE2e.length}`);
   const browserSet = new Set(BROWSER_OWNED_E2E_FILES.map(toPosix));
   const nonBrowserSet = new Set(discoverNonBrowserE2eFiles(REPO_ROOT).map(toPosix));
   assert.equal(browserSet.size, 2);
-  assert.equal(nonBrowserSet.size, 59);
+  assert.equal(nonBrowserSet.size, 60);
   assert.deepEqual([...browserSet].filter((f) => nonBrowserSet.has(f)), []);
   assert.equal(browserSet.size + nonBrowserSet.size, allE2e.length);
   assert.deepEqual([...browserSet, ...nonBrowserSet].sort(), allE2e);
 });
 
-test('Check 5: scanE2eHarnessViolations passes on all 61 .test.mjs files and catches rogue scryptSync / migrate-v2-to-v3 subprocesses', (t) => {
+test('Check 5: scanE2eHarnessViolations passes on all 62 .test.mjs files and catches rogue scryptSync / migrate-v2-to-v3 subprocesses', (t) => {
   assert.deepEqual(scanE2eHarnessViolations(REPO_ROOT), []);
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-harness-hygiene-'));

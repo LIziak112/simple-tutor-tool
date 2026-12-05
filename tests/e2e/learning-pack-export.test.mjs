@@ -298,9 +298,9 @@ test('native student identifiers export through their public UUID aliases', asyn
   const app = server.app;
   const setup = await postJson(app, '/api/public/teacher/setup', null, { loginName: 'native_teacher', password: 'Synthetic-only-123!' });
   assert.equal(setup.status, 201); const teacher = cookiePair(setup);
-  const created = await postJson(app, '/api/students', teacher, { displayName: 'Native private name' }, { 'x-portal': 'teacher' });
-  assert.equal(created.status, 201); const native = (await created.json()).value;
-  assert.match(native.studentId, /^stu_/);
+  const native = { studentId: 'stu_a1b2c3d4e5f60718', loginToken: 'stulnk_native_pack_export_token_01' };
+  const ownerNs = server.sessionStore.findByToken(teacher.split('=')[1]).namespaceId;
+  server.handle.app.kernel.store.db.prepare('INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(native.studentId, ownerNs, 'Native private name', (await import('node:crypto')).createHash('sha256').update(native.loginToken, 'utf8').digest('hex'), '2099-01-01T00:00:00.000Z', '2026-11-27T00:00:00.000Z');
   const listed = await app.request('http://localhost/api/teacher/students', { headers: { Cookie: teacher } });
   const studentId = (await listed.json()).data.students[0].id;
   const imported = await postJson(app, '/api/teacher/import/commit', teacher, { markdown: UNIT_MD });
@@ -999,4 +999,355 @@ test('historical joint-evaluator export rejects missing pending state instead of
   const error = await response.json();
   assert.equal(error.error, 'VALIDATION_ERROR');
   assert.match(error.message, /历史.*联合评测.*无法可靠重建/);
+});
+
+test('Track 4: native pure ink and scalar + companionInk export 200 ZIP, enforce bidirectional idempotency, isolate multi-round redos, and physically erase blobs', async t => {
+  const { readableInkPngSize } = await import('../../packages/ownclass-plugins/dist/index.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'learning-pack-track4-'));
+  const blobDir = path.join(dir, 'blobs');
+  const server = createOwnClassV3Server({
+    databasePath: path.join(dir, 'db'),
+    blobDir,
+    backupDir: path.join(dir, 'backups'),
+  });
+  t.after(() => {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const app = server.app;
+
+  const setup = await postJson(app, '/api/public/teacher/setup', null, {
+    loginName: 'teacher_track4',
+    password: 'Synthetic-only-123!',
+  });
+  assert.equal(setup.status, 201);
+  const teacherCookie = cookiePair(setup);
+  const student1 = await createStudent(app, teacherCookie, '学生甲', 'stu_t4_1');
+  const student2 = await createStudent(app, teacherCookie, '学生乙', 'stu_t4_2');
+
+  const mixedMd = `---
+kind: practice
+unit: track4_mixed_ink_unit
+title: Track 4 原生手写与伴随手写单元
+---
+
+::::question{id=q_ink_only type=response difficulty=2}
+请仅用手写板写出完整证明步骤。
+::::
+
+::::question{id=q_solve_both type=solve difficulty=2}
+求 $6 \\times 7$ 的值，并在手写板写出竖式。
+:::answer
+42
+:::
+::::
+`;
+  const imported = await postJson(app, '/api/teacher/import/commit', teacherCookie, {
+    markdown: mixedMd,
+    filename: 'track4-mixed.md',
+  });
+  assert.equal(imported.status, 200);
+  const unit = (await imported.json()).data;
+
+  const createdAssignment = await postJson(app, '/api/teacher/assignments', teacherCookie, {
+    unitIds: [unit.unitId],
+    studentIds: [student1.student.id, student2.student.id],
+  });
+  assert.equal(createdAssignment.status, 201);
+  const assignmentId = (await createdAssignment.json()).data.assignments[0].id;
+
+  const login1 = await app.request(`http://localhost/api/public/s/${encodeURIComponent(student1.linkToken)}`);
+  assert.equal(login1.status, 200);
+  const student1Cookie = cookiePair(login1);
+
+  const started1Res = await postJson(app, `/api/student/assignments/${assignmentId}/attempt`, student1Cookie, {}, { 'x-portal': 'student' });
+  assert.equal(started1Res.status, 200);
+  const started1 = (await started1Res.json()).data;
+  const runId1 = started1.runId;
+
+  const boot1Res = await app.request(`http://localhost/api/kernel/runs/${runId1}/bootstrap`, {
+    headers: { Cookie: student1Cookie, 'x-portal': 'student' },
+  });
+  assert.equal(boot1Res.status, 200);
+  const boot1 = (await boot1Res.json()).value;
+  const nodeByQuestionId = new Map();
+  for (const node of boot1.spec.nodes) {
+    const itemRef = node.slots[0]?.itemRef;
+    const item = boot1.publicItems.find(ci => ci.itemId === itemRef?.itemId && ci.version === itemRef?.version);
+    if (item?.publicPayload?.id) nodeByQuestionId.set(item.publicPayload.id, node.nodeId);
+  }
+  const nodeInkOnly = nodeByQuestionId.get('q_ink_only');
+  const nodeSolveBoth = nodeByQuestionId.get('q_solve_both');
+  assert.ok(nodeInkOnly && nodeSolveBoth);
+
+  // 1) Pure V3 native ink WITHOUT snapshotPngBase64
+  const freezePureRes = await postJson(app, '/api/kernel/artifacts/freeze', student1Cookie, {
+    driverKey: 'ownclass.ink@1.0.0',
+    rawContent: {
+      engine: 'atrament',
+      logicalWidth: 1000,
+      strokes: [{
+        id: 'stk_pure_01',
+        tool: 'pen',
+        color: '#1c1b1a',
+        weight: 4,
+        points: [{ x: 80, y: 120, p: 0.6, t: 0 }, { x: 220, y: 180, p: 0.7, t: 24 }],
+      }],
+      deleted: [],
+    },
+  }, { 'x-portal': 'student' });
+  assert.equal(freezePureRes.status, 200);
+  const pureInkRef = (await freezePureRes.json()).value;
+
+  const subPureRes = await postJson(app, `/api/kernel/runs/${runId1}/commands`, student1Cookie, {
+    kind: 'submit_delivery',
+    operationId: 'op_t4_pure_ink',
+    runId: runId1,
+    nodeId: nodeInkOnly,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'artifact_ref', ref: pureInkRef } }],
+  }, { 'x-portal': 'student' });
+  assert.equal(subPureRes.status, 200);
+
+  // Bidirectional idempotency direction A: originally submitted WITHOUT companionInk, replayed WITH companionInk -> 409
+  const replayUnexpectedCompanion = await postJson(app, `/api/kernel/runs/${runId1}/commands`, student1Cookie, {
+    kind: 'submit_delivery',
+    operationId: 'op_t4_pure_ink',
+    runId: runId1,
+    nodeId: nodeInkOnly,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'artifact_ref', ref: pureInkRef } }],
+    companionInk: pureInkRef,
+  }, { 'x-portal': 'student' });
+  assert.equal(replayUnexpectedCompanion.status, 409);
+  assert.equal((await replayUnexpectedCompanion.json()).error?.code, 'IDEMPOTENCY_CONFLICT');
+
+  // 2) Mixed solve question: save scratch draft + freeze ink + submit scalar '42' with companionInk
+  const putScratch = await app.request(`http://localhost/api/v3/scratch-drafts/${runId1}/${nodeSolveBoth}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Cookie: student1Cookie, 'x-portal': 'student' },
+    body: JSON.stringify({
+      expectedRevision: 0,
+      mutationId: 'mut_scratch_t4',
+      document: {
+        version: 1,
+        ink: {
+          width: 1000,
+          strokes: [{ id: 'stk_scr_001', tool: 'pen', color: '#222222', weight: 2, points: [{ x: 30, y: 40, p: 0.5, t: 0 }, { x: 60, y: 70, p: 0.5, t: 10 }] }],
+        },
+      },
+    }),
+  });
+  assert.equal(putScratch.status, 200, putScratch.status === 200 ? '' : await putScratch.text());
+
+  const freezeCompRes = await postJson(app, '/api/kernel/artifacts/freeze', student1Cookie, {
+    driverKey: 'ownclass.ink@1.0.0',
+    rawContent: {
+      engine: 'atrament',
+      logicalWidth: 1000,
+      strokes: [{
+        id: 'stk_comp_01',
+        tool: 'pen',
+        color: '#0f4c81',
+        weight: 3,
+        points: [{ x: 100, y: 90, p: 0.5, t: 0 }, { x: 260, y: 210, p: 0.6, t: 30 }],
+      }],
+      deleted: [],
+    },
+  }, { 'x-portal': 'student' });
+  assert.equal(freezeCompRes.status, 200);
+  const compInkRef = (await freezeCompRes.json()).value;
+
+  const subBothPayload = {
+    kind: 'submit_delivery',
+    operationId: 'op_t4_both_1',
+    runId: runId1,
+    nodeId: nodeSolveBoth,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '42' } }],
+    companionInk: compInkRef,
+  };
+  const subBothRes = await postJson(app, `/api/kernel/runs/${runId1}/commands`, student1Cookie, subBothPayload, { 'x-portal': 'student' });
+  assert.equal(subBothRes.status, 200, subBothRes.status === 200 ? '' : await subBothRes.text());
+
+  // Exact idempotent replay with matching companionInk -> 200
+  const replayExact = await postJson(app, `/api/kernel/runs/${runId1}/commands`, student1Cookie, subBothPayload, { 'x-portal': 'student' });
+  assert.equal(replayExact.status, 200);
+
+  // Bidirectional idempotency direction B: originally submitted WITH companionInk, replayed WITHOUT companionInk -> 409
+  const { companionInk: _omitted, ...subBothWithoutCompanion } = subBothPayload;
+  const replayMissingCompanion = await postJson(app, `/api/kernel/runs/${runId1}/commands`, student1Cookie, subBothWithoutCompanion, { 'x-portal': 'student' });
+  assert.equal(replayMissingCompanion.status, 409);
+  assert.equal((await replayMissingCompanion.json()).error?.code, 'IDEMPOTENCY_CONFLICT');
+
+  const finish1 = await postJson(app, `/api/student/assignments/${assignmentId}/submit`, student1Cookie, { runId: runId1 }, { 'x-portal': 'student' });
+  assert.equal(finish1.status, 200);
+
+  // Verify student context preserves BOTH frozen handwriting AND sealed scratch alongside auto-graded scalar '42'
+  const ctx1Res = await app.request(`http://localhost/api/student/attempts/${runId1}/context`, {
+    headers: { Cookie: student1Cookie, 'x-portal': 'student' },
+  });
+  assert.equal(ctx1Res.status, 200);
+  const ctx1 = (await ctx1Res.json()).data;
+  const attemptId1 = ctx1.attemptId;
+  const q1Fact = ctx1.questionFacts.find(f => f.questionId === 'q_ink_only');
+  const q2Fact = ctx1.questionFacts.find(f => f.questionId === 'q_solve_both');
+  assert.equal(q1Fact?.inkState, 'frozen');
+  assert.ok(q1Fact?.ink?.pngUrl);
+  assert.equal(q2Fact?.inkState, 'frozen');
+  assert.ok(q2Fact?.ink?.pngUrl);
+  assert.equal(q2Fact?.scratchEvidence?.state, 'frozen', 'sealScratchSnapshot must preserve native scratch alongside companionInk');
+
+  // Verify teacher detail & pending-marks queue
+  const tDetail1Res = await app.request(`http://localhost/api/teacher/attempts/${attemptId1}`, {
+    headers: { Cookie: teacherCookie, 'x-portal': 'teacher' },
+  });
+  assert.equal(tDetail1Res.status, 200);
+  const tDetail1 = (await tDetail1Res.json()).data;
+  const tQ2 = tDetail1.questions.find(q => q.questionId === nodeSolveBoth);
+  assert.deepEqual(tQ2?.answer, { kind: 'final', finalAnswer: '42' });
+  assert.equal(tQ2?.autoCorrect, true);
+  assert.equal(tQ2?.inkState, 'frozen');
+
+  const pendingRes = await app.request('http://localhost/api/teacher/pending-marks', {
+    headers: { Cookie: teacherCookie, 'x-portal': 'teacher' },
+  });
+  assert.equal(pendingRes.status, 200);
+  const pendingMarks = (await pendingRes.json()).data.marks;
+  const q1Card = pendingMarks.find(c => c.attemptId === attemptId1 && c.questionId === nodeInkOnly);
+  assert.ok(q1Card?.ink?.pngUrl, 'Pending mark card for native pure ink must include pngUrl');
+
+  // Verify learning pack export with BOTH ink:true AND evidence:true returns 200 ZIP
+  const packReq = {
+    packVersion: 2,
+    scope: { studentIds: [student1.student.id], assignmentId, days: 'all' },
+    modules: {
+      lectures: [],
+      responses: true,
+      summaries: true,
+      ink: true,
+      traces: false,
+      evidence: true,
+      evidencePhases: ['scratch'],
+    },
+    goal: 'per-question-review',
+  };
+  const exportRes = await postJson(app, '/api/teacher/export/learning-pack', teacherCookie, packReq);
+  assert.equal(exportRes.status, 200, exportRes.status === 200 ? '' : await exportRes.text());
+  const zip = unzipEntries(await exportRes.arrayBuffer());
+  const pack = learningPackV2Schema.parse(JSON.parse(zip.get('pack.json').toString('utf8')));
+  const respSolve = pack.attempts.responses.find(r => r.questionId === 'q_solve_both');
+  assert.equal(respSolve?.answerText, '42');
+  assert.equal(pack.evidence.length, 2);
+  for (const ev of pack.evidence) {
+    assert.equal(ev.state, 'frozen');
+    const evImgBytes = zip.get(ev.images[0].file);
+    assert.ok(evImgBytes && readableInkPngSize(evImgBytes));
+  }
+
+  // 4) Multi-round redo isolation (same-run instant_practice) + INV-3 physical erasure on student2
+  const login2 = await app.request(`http://localhost/api/public/s/${encodeURIComponent(student2.linkToken)}`);
+  assert.equal(login2.status, 200);
+  const student2Cookie = cookiePair(login2);
+  const started2Res = await postJson(app, '/api/kernel/runs', student2Cookie, {
+    operationId: 'op_t4_s2_prac_start',
+    spec: { kind: 'registered', specId: unit.specId, specVersion: unit.specVersion },
+  }, { 'x-portal': 'student' });
+  assert.equal(started2Res.status, 200, started2Res.status === 200 ? '' : await started2Res.text());
+  const run2Data = (await started2Res.json()).value.run;
+  const runId2 = run2Data.runId;
+  const boot2 = (await (await app.request(`http://localhost/api/kernel/runs/${runId2}/bootstrap`, {
+    headers: { Cookie: student2Cookie, 'x-portal': 'student' },
+  })).json()).value;
+  const pracNodeByQId = new Map();
+  for (const node of boot2.spec.nodes) {
+    const itemRef = node.slots[0]?.itemRef;
+    const item = boot2.publicItems.find(ci => ci.itemId === itemRef?.itemId && ci.version === itemRef?.version);
+    if (item?.publicPayload?.id) pracNodeByQId.set(item.publicPayload.id, node.nodeId);
+  }
+  const pNodeInkOnly = pracNodeByQId.get('q_ink_only');
+  const pNodeSolveBoth = pracNodeByQId.get('q_solve_both');
+  assert.ok(pNodeInkOnly && pNodeSolveBoth);
+
+  const freezeR1Res = await postJson(app, '/api/kernel/artifacts/freeze', student2Cookie, {
+    driverKey: 'ownclass.ink@1.0.0',
+    rawContent: {
+      engine: 'atrament',
+      logicalWidth: 1000,
+      strokes: [{ id: 'stk_r1_0001', tool: 'pen', color: '#333', weight: 3, points: [{ x: 15, y: 25, p: 0.5, t: 0 }, { x: 45, y: 55, p: 0.5, t: 12 }] }],
+      deleted: [],
+    },
+  }, { 'x-portal': 'student' });
+  assert.equal(freezeR1Res.status, 200);
+  const refR1 = (await freezeR1Res.json()).value;
+
+  const r1Sub = await postJson(app, `/api/kernel/runs/${runId2}/commands`, student2Cookie, {
+    kind: 'submit_delivery',
+    operationId: 'op_t4_s2_r1',
+    runId: runId2,
+    nodeId: pNodeSolveBoth,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '10' } }],
+    companionInk: refR1,
+  }, { 'x-portal': 'student' });
+  assert.equal(r1Sub.status, 200);
+
+  // Round 2 on SAME runId2: student2 retries q_solve_both with scalar-only '42' (no companionInk)
+  const r2Sub = await postJson(app, `/api/kernel/runs/${runId2}/commands`, student2Cookie, {
+    kind: 'submit_delivery',
+    operationId: 'op_t4_s2_r2',
+    runId: runId2,
+    nodeId: pNodeSolveBoth,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 1 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '42' } }],
+  }, { 'x-portal': 'student' });
+  assert.equal(r2Sub.status, 200);
+
+  const r2Other = await postJson(app, `/api/kernel/runs/${runId2}/commands`, student2Cookie, {
+    kind: 'submit_delivery',
+    operationId: 'op_t4_s2_other',
+    runId: runId2,
+    nodeId: pNodeInkOnly,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '已证' } }],
+  }, { 'x-portal': 'student' });
+  assert.equal(r2Other.status, 200);
+
+  server.handle.app.kernel.store.db.prepare(
+    `INSERT INTO host_learning_attempts
+       (namespace_id, run_id, student_id, source_type, assignment_id, course_id,
+        unit_id, started_at, submitted_at, attempt_no, feedback_mode)
+     VALUES (?, ?, ?, 'assignment', ?, NULL, ?, ?, ?, 1, 'per_question')`,
+  ).run(
+    run2Data.namespaceId,
+    runId2,
+    student2.student.id,
+    assignmentId,
+    unit.unitId,
+    '2026-12-05T00:00:00.000Z',
+    '2026-12-05T00:05:00.000Z',
+  );
+
+  const ctx2 = (await (await app.request(`http://localhost/api/student/attempts/${runId2}/context`, {
+    headers: { Cookie: student2Cookie, 'x-portal': 'student' },
+  })).json()).data;
+  const s2SolveFact = ctx2.questionFacts.find(f => f.questionId === 'q_solve_both');
+  assert.equal(s2SolveFact?.inkState, 'none', 'Round 2 scalar-only redo must NOT leak Round 1 companionInk');
+  assert.equal(s2SolveFact?.ink, null);
+
+  // Single-run erasure on runId2 physically deletes refR1 .json.gz and .png while preserving student1's blobs
+  const refR1Gz = path.join(blobDir, `${refR1.artifactId}.r${refR1.revision}.json.gz`);
+  const refR1Png = path.join(blobDir, `${refR1.artifactId}.r${refR1.revision}.png`);
+  const compPng = path.join(blobDir, `${compInkRef.artifactId}.r${compInkRef.revision}.png`);
+  assert.equal(fs.existsSync(refR1Gz), true);
+  assert.equal(fs.existsSync(refR1Png), true);
+
+  const eraseRes = await postJson(app, '/api/v3/authority/erasure', teacherCookie, {
+    eraseOpId: 'erase_op_t4_s2',
+    scope: { scope: 'run', runId: runId2 },
+  }, { 'x-portal': 'teacher' });
+  assert.equal(eraseRes.status, 200, eraseRes.status === 200 ? '' : await eraseRes.text());
+  assert.equal(fs.existsSync(refR1Gz), false, 'Single-run erasure must physically remove companion .json.gz');
+  assert.equal(fs.existsSync(refR1Png), false, 'Single-run erasure must physically remove companion .png');
+  assert.equal(fs.existsSync(compPng), true, 'Other student companion PNG must remain untouched');
 });

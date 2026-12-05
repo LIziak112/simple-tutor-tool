@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiTokenSection } from "@/features/teacher-settings/ApiTokenSection";
-import { fetchApiToken, resetApiToken } from "@/lib/api";
+import { fetchApiToken, resetApiToken } from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 
 /**
@@ -15,8 +15,8 @@ import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
  * API 层 mock（服务端流转由路由测试覆盖）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchApiToken: vi.fn(),

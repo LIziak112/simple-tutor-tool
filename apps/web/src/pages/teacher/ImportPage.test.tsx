@@ -18,7 +18,7 @@ import {
   postTeacherMediaApi,
   previewImport,
   previewImportBatch,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import {
   act,
   fireEvent,
@@ -49,8 +49,8 @@ import ImportPage from "./ImportPage";
  * lint 标注的纯映射逻辑在 lint-diagnostics.test.ts 单独覆盖。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     previewImport: vi.fn(),

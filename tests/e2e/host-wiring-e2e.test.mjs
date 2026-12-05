@@ -5,6 +5,32 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
+import { hashHostPassword } from '../../apps/server/dist/password-auth.js';
+
+const ADMIN_PW = 'Synthetic-admin-123!';
+const ADMIN_SALT = '0123456789abcdef0123456789abcdef';
+function seedAdminAccount(db, accountId = 'teacher_admin', namespaceId = 'default') {
+  db.prepare(
+    "INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at) VALUES (?, ?, 'teacher', ?, ?, ?, ?, '2026-11-26T00:00:00.000Z')"
+  ).run(accountId, namespaceId, accountId, ADMIN_SALT, hashHostPassword(ADMIN_PW, ADMIN_SALT), accountId);
+}
+async function downloadBackupZip(srv, cookie) {
+  const res = await srv.app.request('http://localhost/api/teacher/backup/download', {
+    headers: { cookie, 'x-portal': 'teacher' },
+  });
+  assert.equal(res.status, 200);
+  return res.arrayBuffer();
+}
+function restoreBackupZip(srv, cookie, zipBytes) {
+  const form = new FormData();
+  form.set('password', ADMIN_PW);
+  form.set('zip', new File([zipBytes], 'snapshot.zip', { type: 'application/zip' }));
+  return srv.app.request('http://localhost/api/teacher/backup/restore', {
+    method: 'POST',
+    headers: { cookie, 'x-portal': 'teacher' },
+    body: form,
+  });
+}
 import { isValidOutboxEnvelopeV2 } from '@learning-kernel/runtime';
 import { computeJcsDigest } from '@learning-kernel/core';
 import {
@@ -21,12 +47,12 @@ test('kernel preparation failure does not reuse a rollback image left by earlier
     adminPrincipalIds: ['teacher_admin'], clock: { nowIso: () => '2026-11-27T00:00:00.000Z' },
   });
   t.after(() => { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  seedAdminAccount(srv.handle.app.kernel.store.db);
   const session = srv.sessionStore.createSession({ subjectType: 'teacher', subjectId: 'teacher_admin', namespaceId: 'default', nowIso: '2026-11-27T00:00:00.000Z' });
-  const headers = { cookie: `tutor_session=${session.token}`, 'content-type': 'application/json', 'x-portal': 'teacher' };
-  const call = endpoint => srv.app.request(`/api/admin/${endpoint}`, { method: 'POST', headers, body: JSON.stringify({ filename: 'snapshot.db' }) });
+  const adminCookie = `tutor_session=${session.token}`;
   const setLabel = label => srv.handle.app.kernel.store.db.prepare('UPDATE rollback_fixture SET label=?').run(label);
   srv.handle.app.kernel.store.db.exec("CREATE TABLE rollback_fixture(label TEXT); INSERT INTO rollback_fixture VALUES ('snapshot')");
-  assert.equal((await call('backup')).status, 200);
+  const zipBytes = await downloadBackupZip(srv, adminCookie);
   setLabel('before-first-restore');
   const rollback = `${databasePath}.coord-pre-restore.bak`;
   const originalRm = fs.rmSync;
@@ -34,7 +60,7 @@ test('kernel preparation failure does not reuse a rollback image left by earlier
     if (target === rollback) throw new Error('rollback snapshot cleanup unavailable');
     return originalRm(target, options);
   });
-  assert.equal((await call('restore')).status, 400);
+  assert.equal((await restoreBackupZip(srv, adminCookie, zipBytes)).status, 500);
   cleanupFailure.mock.restore();
   setLabel('current');
   const originalBackup = srv.handle.backupToFile.bind(srv.handle);
@@ -43,7 +69,7 @@ test('kernel preparation failure does not reuse a rollback image left by earlier
     return originalBackup(target);
   });
 
-  assert.equal((await call('restore')).status, 400);
+  assert.equal((await restoreBackupZip(srv, adminCookie, zipBytes)).status, 500);
   assert.equal(srv.handle.app.kernel.store.db.prepare('SELECT label FROM rollback_fixture').get().label, 'current');
   assert.equal(srv.recoveryCoordinator.isWritesPaused(), false);
   preparationFailure.mock.restore();
@@ -52,7 +78,7 @@ test('kernel preparation failure does not reuse a rollback image left by earlier
     restoreFromBackup() { fs.unlinkSync(rollback); throw new Error('late restore failure'); },
     rollbackRestore() {}, forceApplyErasure() {},
   });
-  assert.equal((await call('restore')).status, 503);
+  assert.equal((await restoreBackupZip(srv, adminCookie, zipBytes)).status, 500);
   assert.equal(srv.recoveryCoordinator.isWritesPaused(), true);
 });
 
@@ -236,13 +262,9 @@ test('Full-stack Host Wiring E2E: server mounts 4 DBs, emits ProjectedView.proje
     assert.equal(isValidOutboxEnvelopeV2(obJson.value.entries[0]), true);
 
     // 4. Backup (including companion stores), erase student_1 via authority, then restore old backup -> NO resurrection & incarnation advances!
+    seedAdminAccount(db);
     db.prepare('INSERT INTO host_kv_prefs VALUES (?, ?, ?, ?, ?)').run('default', 'student_1', 'personal_note', '"old note"', '2026-11-26T00:00:00.000Z');
-    const bkRes = await srv.app.request('/api/admin/backup', {
-      method: 'POST',
-      headers: teacherHeaders,
-      body: JSON.stringify({ filename: 'snap1.db' }),
-    });
-    assert.equal(bkRes.status, 200);
+    const snap1Zip = await downloadBackupZip(srv, teacherHeaders.cookie);
 
     // Prepare & execute At-Most-Once tool before restore
     const prepTool = await srv.app.request('/api/v3/cognitive/tools/prepare', {
@@ -269,16 +291,10 @@ test('Full-stack Host Wiring E2E: server mounts 4 DBs, emits ProjectedView.proje
     });
     assert.equal(eraseRes.status, 200);
 
-    // Restore snap1.db (which contained student_1's annotation!)
-    const restRes = await srv.app.request('/api/admin/restore', {
-      method: 'POST',
-      headers: teacherHeaders,
-      body: JSON.stringify({ filename: 'snap1.db' }),
-    });
+    // Restore snap1.zip (which contained student_1's annotation!)
+    const restRes = await restoreBackupZip(srv, teacherHeaders.cookie, snap1Zip);
     assert.equal(restRes.status, 200);
-    const restJson = await restRes.json();
-    assert.equal(restJson.value.restoreIncarnation, 2);
-    assert.equal(restJson.value.replayedErasureCount, 1);
+    assert.equal(srv.authorityStore.getCurrentIncarnation(), 2);
 
     // Both the erased Run in kernel.db AND the annotation in annotation.db MUST NOT resurrect after restore!
     const annAfter = await srv.app.request(`/api/v3/annotations/${runId}/n1`, { method: 'GET', headers: studentHeaders });
@@ -411,10 +427,8 @@ test('Full-stack Host Wiring E2E: server mounts 4 DBs, emits ProjectedView.proje
     const liveBlob = path.join(dir, 'blobs', 'retained-after-failed-restore.bin');
     fs.mkdirSync(path.dirname(liveBlob), { recursive: true });
     fs.writeFileSync(liveBlob, 'attachment created after the snapshot');
-    const failedRestore = await srv.app.request('/api/admin/restore', {
-      method: 'POST', headers: teacherHeaders, body: JSON.stringify({ filename: 'snap1.db' }),
-    });
-    assert.equal(failedRestore.status, 400);
+    const failedRestore = await restoreBackupZip(srv, teacherHeaders.cookie, snap1Zip);
+    assert.equal(failedRestore.status, 500);
     assert.equal(fs.readFileSync(liveBlob, 'utf8'), 'attachment created after the snapshot');
     assert.equal(srv.recoveryCoordinator.isWritesPaused(), false);
     const rollbackIncarnation = srv.authorityStore.getCurrentIncarnation();

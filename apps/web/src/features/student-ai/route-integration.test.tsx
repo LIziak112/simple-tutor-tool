@@ -19,7 +19,7 @@ import {
   createV3RouteTestEnv,
   installV3FetchStub,
   type V3RouteTestEnv,
-} from "./v3-route-test-env";
+} from "@/test/v3-route-test-env";
 
 const teacherAiSettingsShellSchema = z.object({
   ok: z.literal(true),

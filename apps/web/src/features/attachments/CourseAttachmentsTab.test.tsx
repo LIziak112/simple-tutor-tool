@@ -1,13 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Attachment } from "@tutor/contract";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "@/lib/api";
+import { ApiError } from "@/test/api-mock-seam";
 import {
   deleteAttachmentApi,
   listAttachmentsApi,
   updateAttachmentApi,
   uploadAttachmentApi,
-} from "@/lib/attachment-api";
+} from "@/test/api-mock-seam";
 import {
   fireEvent,
   render,
@@ -18,7 +18,8 @@ import {
 import { resetAttachmentUploadStoreForTest } from "./attachment-upload-store";
 import { CourseAttachmentsTab } from "./CourseAttachmentsTab";
 
-vi.mock("@/lib/attachment-api", () => ({
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   listAttachmentsApi: vi.fn(),
   updateAttachmentApi: vi.fn(),
   deleteAttachmentApi: vi.fn(),

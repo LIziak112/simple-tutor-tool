@@ -1,14 +1,14 @@
 // @vitest-environment jsdom
 import { MEMO_STALE_UPLOAD, type LearningContext, type Memo } from "@tutor/contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "@/lib/api";
 import { type KVStoreBackend, memoryKVBackend } from "@/lib/kv-backend";
-import { resolveLearningContext } from "@/lib/learning-source-legacy-api";
 import {
+  ApiError,
   createTextMemoApi,
   MemoNetworkError,
+  resolveLearningContext,
   uploadMemoMediaApi,
-} from "@/lib/memo-api";
+} from "@/test/api-mock-seam";
 import { testClientServices } from "@/test/portal-fixture";
 import { act, cleanup, renderHook } from "@/test/render-with-portal";
 import {
@@ -66,18 +66,15 @@ function queueProbe() {
   return renderHook(() => useMemoOutbox()).result;
 }
 
-vi.mock("@/lib/memo-api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/memo-api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     createTextMemoApi: vi.fn(),
     uploadMemoMediaApi: vi.fn(),
+    resolveLearningContext: vi.fn(),
   };
 });
-
-vi.mock("@/lib/learning-source-legacy-api", () => ({
-  resolveLearningContext: vi.fn(),
-}));
 const mockedResolve = vi.mocked(resolveLearningContext);
 
 const mockedText = vi.mocked(createTextMemoApi);

@@ -3,7 +3,10 @@ import type { StudentMeData } from "@tutor/contract";
 import { StrictMode } from "react";
 import { createMemoryRouter, Outlet, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { currentDraftSession } from "@/features/persistence/draft-store";
+import {
+  bindLearnerSession,
+  currentLearnerSession,
+} from "@/lib/learner-session-epoch";
 import { PortalHost } from "@/portals/PortalHost";
 import {
   act,
@@ -109,6 +112,7 @@ beforeEach(() => {
   );
 });
 afterEach(() => {
+  bindLearnerSession(null);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -133,7 +137,7 @@ describe("专属链接真实页面入口生命周期（StrictMode，真实RPC/fe
       expect(
         paths.filter((item) => item === `/api/student/${path}`),
       ).toHaveLength(1);
-    expect(currentDraftSession()?.studentId).toBe(A.id);
+    expect(currentLearnerSession()?.studentId).toBe(A.id);
   });
   it("首次网络失败后人工retry确实发新请求，不复用失败结果", async () => {
     mount();
@@ -169,7 +173,7 @@ describe("专属链接真实页面入口生命周期（StrictMode，真实RPC/fe
     expect(client.getQueryData(["student", "private-b"])).toEqual({
       preserved: true,
     });
-    expect(currentDraftSession()?.studentId).toBe(B.id);
+    expect(currentLearnerSession()?.studentId).toBe(B.id);
     for (const path of ["assignments", "courses", "lectures"])
       expect(
         paths.filter((item) => item === `/api/student/${path}`),
@@ -196,7 +200,7 @@ describe("专属链接真实页面入口生命周期（StrictMode，真实RPC/fe
       preserved: true,
     });
     expect(client.getQueryData(["student", "me"])).toEqual(B);
-    expect(currentDraftSession()?.studentId).toBe(B.id);
+    expect(currentLearnerSession()?.studentId).toBe(B.id);
   });
   it("真正卸载使在途请求失效，迟到结果不能向已离开入口写登录态", async () => {
     const view = mount();

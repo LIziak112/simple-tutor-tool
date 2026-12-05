@@ -1,6 +1,6 @@
 import type { StudentMeData } from "@tutor/contract";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, fetchStudentMe, loginStudentApi } from "@/lib/api";
+import { ApiError, fetchStudentMe, loginStudentApi } from "@/test/api-mock-seam";
 import { act, fireEvent, screen, waitFor } from "@/test/render-with-portal";
 import { renderWithStudentRoutes } from "@/test/student-routes";
 import StudentLoginPage from "./StudentLoginPage";
@@ -11,8 +11,8 @@ import StudentLoginPage from "./StudentLoginPage";
  * 业务错误用真实 ApiError 实例抛出（组件按 instanceof ApiError 分支展示）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     loginStudentApi: vi.fn(),

@@ -9,17 +9,12 @@ import {
   type AiAttemptReviewPreviewData,
   aiAttemptReviewTaskPublicSchema,
   type AiAttemptReviewTaskPublic,
-  aiBatchCreateDataSchema,
-  type AiBatchCreateData,
-  type AiBatchReviewCreateRequest,
   aiConnectionModelsDataSchema,
   type AiConnectionModelsData,
   type AiConnectionModelsRequest,
   aiConnectionProbeDataSchema,
   type AiConnectionProbeData,
   type AiConnectionProbeRequest,
-  aiShareAccessStatusDataSchema,
-  type AiShareAccessStatusData,
   aiStatusDataSchema,
   type AiStatusData,
   type AiTaskCreateRequest,
@@ -46,14 +41,6 @@ export function createAiTasksClient(
       aiConnectionModelsDataSchema,
       "/api/student/ai/connections/models",
       { method: "POST", json: request },
-    );
-  }
-  function fetchStudentAiShareAccessStatusApi(
-    taskId: string,
-  ): Promise<AiShareAccessStatusData> {
-    return api.request(
-      aiShareAccessStatusDataSchema,
-      `/api/student/ai/tasks/${encodeURIComponent(taskId)}/share/status`,
     );
   }
   function probeStudentAiConnectionApi(
@@ -118,15 +105,6 @@ export function createAiTasksClient(
       { method: "POST", json: { action } },
     );
   }
-  function createStudentAiBatchReviewApi(
-    request: AiBatchReviewCreateRequest,
-  ): Promise<AiBatchCreateData> {
-    return api.request(
-      aiBatchCreateDataSchema,
-      "/api/student/ai/batch-review",
-      { method: "POST", json: request },
-    );
-  }
   function listStudentAiTasksApi(
     query: Pick<AiTaskListQuery, "attemptId" | "questionId">,
   ): Promise<AiTaskListData> {
@@ -152,7 +130,6 @@ export function createAiTasksClient(
   }
   return {
     fetchStudentAiConnectionModelsApi,
-    fetchStudentAiShareAccessStatusApi,
     probeStudentAiConnectionApi,
     fetchStudentAiStatusApi,
     createStudentAiTaskApi,
@@ -160,7 +137,6 @@ export function createAiTasksClient(
     listStudentAiAttemptReviewsApi,
     createStudentAiAttemptReviewApi,
     postStudentAiAttemptReviewActionApi,
-    createStudentAiBatchReviewApi,
     listStudentAiTasksApi,
     fetchStudentAiTaskApi,
     openStudentAiReplyApi,

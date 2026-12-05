@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { SharedFileSummary } from "@tutor/contract";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { previewSharedFile } from "@/lib/api";
+import { previewSharedFile } from "@/test/api-mock-seam";
 import { render, screen } from "@/test/render-with-portal";
 import { SharedPreviewSheet } from "./SharedPreviewSheet";
 
@@ -11,8 +11,8 @@ import { SharedPreviewSheet } from "./SharedPreviewSheet";
  * （预览的是文件内容本身，练习类文件教师需要看到题面）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     previewSharedFile: vi.fn(),

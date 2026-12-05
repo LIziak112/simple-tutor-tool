@@ -41,7 +41,7 @@ type MountAdvancedPortalDeps = {
     | { readonly ok: true; readonly data: Record<string, unknown> }
     | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }
   >;
-  readonly cognitiveStore?: SqliteCognitiveStore;
+  readonly cognitiveStore: SqliteCognitiveStore;
   readonly authorityStore?: SqliteAuthorityStore;
   readonly resolveActorOpaqueId?: (actor: ActorContext) => ActorOpaqueId;
   readonly wakeAiWorker?: () => void;
@@ -118,33 +118,26 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     }
     const id = crypto.randomUUID();
     const nowIso = clock.nowIso();
-    if (cognitiveStore) {
-      const learnerOpaqueId = studentActorOpaqueId(auth.namespaceId, auth.principalId);
-      const originErasureSeq = (authorityStore?.getLatestErasureSeq() ?? 0) + 1;
-      cognitiveStore.saveChatTranscript({
-        transcriptId: `ai_task_${id}`,
-        namespaceId: auth.namespaceId,
-        learnerOpaqueId,
-        originErasureSeq,
-        content: {
-          kind: 'student_ai_task',
-          id,
-          connectionId: parsed.data.connectionId ?? null,
-          prompt: parsed.data.prompt,
-          status: 'queued',
-          resultText: '',
-          openedAt: null,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        },
+    const learnerOpaqueId = studentActorOpaqueId(auth.namespaceId, auth.principalId);
+    const originErasureSeq = (authorityStore?.getLatestErasureSeq() ?? 0) + 1;
+    cognitiveStore.saveChatTranscript({
+      transcriptId: `ai_task_${id}`,
+      namespaceId: auth.namespaceId,
+      learnerOpaqueId,
+      originErasureSeq,
+      content: {
+        kind: 'student_ai_task',
+        id,
+        connectionId: parsed.data.connectionId ?? null,
+        prompt: parsed.data.prompt,
+        status: 'queued',
+        resultText: '',
+        openedAt: null,
         createdAt: nowIso,
-      });
-    } else {
-      db.prepare(
-        `INSERT INTO host_student_ai_tasks (id, namespace_id, student_id, connection_id, prompt, status, result_text, opened_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'queued', '', NULL, ?, ?)`,
-      ).run(id, auth.namespaceId, auth.principalId, parsed.data.connectionId ?? null, parsed.data.prompt, nowIso, nowIso);
-    }
+        updatedAt: nowIso,
+      },
+      createdAt: nowIso,
+    });
     deps.wakeAiWorker?.();
     return c.json({ ok: true, data: { id, status: 'queued', prompt: parsed.data.prompt, createdAt: nowIso } }, 201);
   });
@@ -153,73 +146,43 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     const auth = requireStudent(c);
     if (!auth) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const taskId = c.req.param('id');
-    if (cognitiveStore) {
-      const learnerOpaqueId = studentActorOpaqueId(auth.namespaceId, auth.principalId);
-      const item = cognitiveStore.getChatTranscript(auth.namespaceId, learnerOpaqueId, `ai_task_${taskId}`);
-      const d = z
-        .object({
-          kind: z.literal('student_ai_task'),
-          id: z.uuid(),
-          prompt: z.string(),
-          status: z.enum(['queued', 'running', 'completed', 'failed']),
-          resultText: z.string(),
-          openedAt: z.string().nullable(),
-          createdAt: z.string(),
-        })
-        .safeParse(item?.content);
-      if (d.success) {
-        const { kind: _kind, ...data } = d.data;
-        return c.json({ ok: true, data });
-      }
-    }
-    const db = getDb();
-    ensureStudentAiSchema(db);
-    const row = db
-      .prepare(
-        'SELECT id, prompt, status, result_text, opened_at, created_at FROM host_student_ai_tasks WHERE id = ? AND namespace_id = ? AND student_id = ?',
-      )
-      .get(taskId, auth.namespaceId, auth.principalId) as
-      | { id: string; prompt: string; status: string; result_text: string; opened_at: string | null; created_at: string }
-      | undefined;
-    if (!row) return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 任务不存在。' }, 404);
-    return c.json({
-      ok: true,
-      data: {
-        id: row.id,
-        prompt: row.prompt,
-        status: row.status,
-        resultText: row.result_text,
-        openedAt: row.opened_at,
-        createdAt: row.created_at,
-      },
-    });
+    const learnerOpaqueId = studentActorOpaqueId(auth.namespaceId, auth.principalId);
+    const item = cognitiveStore.getChatTranscript(auth.namespaceId, learnerOpaqueId, `ai_task_${taskId}`);
+    const d = z
+      .object({
+        kind: z.literal('student_ai_task'),
+        id: z.uuid(),
+        prompt: z.string(),
+        status: z.enum(['queued', 'running', 'completed', 'failed']),
+        resultText: z.string(),
+        openedAt: z.string().nullable(),
+        createdAt: z.string(),
+      })
+      .safeParse(item?.content);
+    if (!d.success) return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 任务不存在。' }, 404);
+    const { kind: _kind, ...data } = d.data;
+    return c.json({ ok: true, data });
   });
 
   app.post('/api/student/ai/companion-tasks/:id/opened', (c) => {
     const auth = requireStudent(c);
     if (!auth) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const taskId = c.req.param('id');
-    if (cognitiveStore) {
-      const learnerOpaqueId = studentActorOpaqueId(auth.namespaceId, auth.principalId);
-      const item = cognitiveStore.getChatTranscript(auth.namespaceId, learnerOpaqueId, `ai_task_${taskId}`);
-      if (item && item.content && typeof item.content === 'object') {
-        const nowIso = clock.nowIso();
-        const d = item.content as Record<string, unknown>;
-        if (d['kind'] !== 'student_ai_task') {
-          return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 任务不存在。' }, 404);
-        }
-        cognitiveStore.updateChatTranscript({
-          transcriptId: `ai_task_${taskId}`,
-          namespaceId: auth.namespaceId,
-          learnerOpaqueId,
-          content: { ...d, openedAt: nowIso, updatedAt: nowIso },
-        });
-        return c.json({ ok: true, data: null });
+    const learnerOpaqueId = studentActorOpaqueId(auth.namespaceId, auth.principalId);
+    const item = cognitiveStore.getChatTranscript(auth.namespaceId, learnerOpaqueId, `ai_task_${taskId}`);
+    if (item && item.content && typeof item.content === 'object') {
+      const nowIso = clock.nowIso();
+      const d = item.content as Record<string, unknown>;
+      if (d['kind'] !== 'student_ai_task') {
+        return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 任务不存在。' }, 404);
       }
+      cognitiveStore.updateChatTranscript({
+        transcriptId: `ai_task_${taskId}`,
+        namespaceId: auth.namespaceId,
+        learnerOpaqueId,
+        content: { ...d, openedAt: nowIso, updatedAt: nowIso },
+      });
     }
-    getDb()
-      .prepare('UPDATE host_student_ai_tasks SET opened_at = ? WHERE id = ? AND namespace_id = ? AND student_id = ?')
-      .run(clock.nowIso(), taskId, auth.namespaceId, auth.principalId);
     return c.json({ ok: true, data: null });
   });
 }

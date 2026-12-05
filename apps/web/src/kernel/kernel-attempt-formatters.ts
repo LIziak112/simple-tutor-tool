@@ -16,6 +16,15 @@ export interface NodeSegment {
   readonly materialRefs: PublicRunSpec['nodes'][number]['materialRefs'];
   readonly items: IndexedNode[];
 }
+export type MaterialRefItemLookup = ReadonlyMap<
+  string,
+  { readonly kind: string; readonly publicPayload?: unknown }
+>;
+export interface PartitionedNodeMaterialRefs {
+  readonly beforeLectures: PublicRunSpec['nodes'][number]['materialRefs'];
+  readonly passageMaterials: PublicRunSpec['nodes'][number]['materialRefs'];
+  readonly afterLectures: PublicRunSpec['nodes'][number]['materialRefs'];
+}
 export type WorkspaceSaveIndicator =
   | { readonly tone: 'readonly'; readonly label: '已交卷 · 只读' }
   | { readonly tone: 'saving'; readonly label: '正在保存…' }
@@ -37,6 +46,18 @@ export const FEEDBACK_ASSET_LABELS: Readonly<Record<string, string>> = {
   answer: '参考答案', answers: '参考答案', correctAnswer: '参考答案', referenceAnswer: '参考答案',
   solution: '参考解析', explanation: '思路解析', hint: '思路提示', teacherComment: '老师评语',
 };
+
+const HINT_ASSET_KEY_RE = /^hint_(\d+)$/;
+
+export function formatFeedbackAssetLabel(key: string, totalHintCount = 1): string {
+  const direct = FEEDBACK_ASSET_LABELS[key];
+  if (direct) return direct;
+  const hintMatch = HINT_ASSET_KEY_RE.exec(key);
+  if (hintMatch) {
+    return totalHintCount > 1 ? `思路提示 ${hintMatch[1]}` : '思路提示';
+  }
+  return '反馈详情';
+}
 
 const KNOWN_OUTCOME_BADGES: Readonly<Record<string, OutcomeBadge>> = {
   correct: {
@@ -184,13 +205,43 @@ export function extractScalarDraftsFromView(view: ProjectedView): Record<string,
   return seeded;
 }
 
-export function groupNodeSegments(nodes: PublicRunSpec['nodes']): NodeSegment[] {
+export function partitionNodeMaterialRefs(
+  materialRefs: PublicRunSpec['nodes'][number]['materialRefs'],
+  publicItems?: MaterialRefItemLookup,
+): PartitionedNodeMaterialRefs {
+  if (!publicItems) {
+    return { beforeLectures: [], passageMaterials: materialRefs, afterLectures: [] };
+  }
+  const beforeLectures: PublicRunSpec['nodes'][number]['materialRefs'][number][] = [];
+  const passageMaterials: PublicRunSpec['nodes'][number]['materialRefs'][number][] = [];
+  const afterLectures: PublicRunSpec['nodes'][number]['materialRefs'][number][] = [];
+  for (const ref of materialRefs) {
+    const item = publicItems.get(`${ref.itemId}@${ref.version}`);
+    if (item?.kind === 'ownclass.lecture') {
+      const pos =
+        typeof item.publicPayload === 'object' && item.publicPayload !== null && !Array.isArray(item.publicPayload)
+          ? (item.publicPayload as Record<string, unknown>)['position']
+          : undefined;
+      if (pos === 'after') afterLectures.push(ref);
+      else beforeLectures.push(ref);
+    } else {
+      passageMaterials.push(ref);
+    }
+  }
+  return { beforeLectures, passageMaterials, afterLectures };
+}
+
+export function groupNodeSegments(
+  nodes: PublicRunSpec['nodes'],
+  publicItems?: MaterialRefItemLookup,
+): NodeSegment[] {
   const segments: NodeSegment[] = [];
   nodes.forEach((nodeSpec, idx) => {
-    const materialKey = nodeSpec.materialRefs.map((r) => `${r.itemId}@${r.version}`).join('|');
+    const { passageMaterials } = partitionNodeMaterialRefs(nodeSpec.materialRefs, publicItems);
+    const materialKey = passageMaterials.map((r) => `${r.itemId}@${r.version}`).join('|');
     const prev = segments.at(-1);
     if (materialKey.length > 0 && prev && prev.materialKey === materialKey) prev.items.push({ nodeSpec, idx });
-    else segments.push({ materialKey, materialRefs: nodeSpec.materialRefs, items: [{ nodeSpec, idx }] });
+    else segments.push({ materialKey, materialRefs: passageMaterials, items: [{ nodeSpec, idx }] });
   });
   return segments;
 }

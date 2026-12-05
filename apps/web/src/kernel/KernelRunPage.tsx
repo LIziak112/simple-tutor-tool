@@ -3,7 +3,7 @@
  *
  * - Passes `initialView={state.data.initialView}` directly to workspace (single roundtrip!)
  * - Memoizes `publicItemMap` via `useMemo`
- * - Enters `useStudentWorkspace()` on standalone student `/s/runs/:runId` route
+ * - Enters `useStudentWorkspace()` on standalone student `/s/runs/:runId` and `/p/learn/runs/:runId` routes
  */
 import { KERNEL_ID_PATTERN, type RunId } from '@learning-kernel/core';
 import { OwnClassKernelClient, type RunBootstrapData, type ToolPlacementConfig } from '@ownclass/web-sdk';
@@ -13,6 +13,7 @@ import { Link, useParams } from 'react-router';
 import { PageShellContainer } from '@/components/patterns/PageShellContainer';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
+import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
 import { KernelAttemptReviewPanel } from './KernelAttemptReviewPanel.js';
 import { KernelAttemptWorkspace } from './KernelAttemptWorkspace.js';
@@ -62,8 +63,18 @@ export function KernelRunPage({
   hasFixedBottomBar,
 }: KernelRunPageProps) {
   const { runId: routeRunId } = useParams<{ runId: string }>();
+  const runtime = useOptionalPortalRuntime();
   const rawRunId = runIdOverride ?? routeRunId;
   const [state, setState] = useState<BootstrapState>({ kind: 'loading' });
+
+  const resolvedBackHref =
+    backHref ??
+    (portal === 'teacher'
+      ? (runtime?.routes.management('data') ?? '/t/data')
+      : (runtime?.routes.learning('home') ?? '/s/home'));
+  const resolvedPendingQueueHref =
+    pendingQueueHref ??
+    (portal === 'teacher' ? runtime?.routes.management('data/pending') : undefined);
 
   const client = useMemo(
     () =>
@@ -127,7 +138,7 @@ export function KernelRunPage({
               加载失败：{state.message}
             </p>
             <Button asChild variant="outline" size="sm">
-              <Link to={backHref ?? '/t/data'}>{backLabel ?? '返回数据页'}</Link>
+              <Link to={resolvedBackHref}>{backLabel ?? '返回数据页'}</Link>
             </Button>
           </div>
         </PageShellContainer>
@@ -137,7 +148,7 @@ export function KernelRunPage({
             加载失败：{state.message}
           </p>
           <Button asChild variant="outline" size="sm">
-            <Link to={backHref ?? '/s/home'}>{backLabel ?? '返回首页'}</Link>
+            <Link to={resolvedBackHref}>{backLabel ?? '返回首页'}</Link>
           </Button>
         </div>
       );
@@ -151,9 +162,9 @@ export function KernelRunPage({
             client={client}
             initialView={state.data.initialView}
             attemptMeta={attemptMeta}
-            backHref={backHref}
+            backHref={resolvedBackHref}
             backLabel={backLabel}
-            pendingQueueHref={pendingQueueHref}
+            pendingQueueHref={resolvedPendingQueueHref}
           />
         );
       }
@@ -176,7 +187,7 @@ export function KernelRunPage({
             readOnly={readOnly}
             headerTitle={headerTitle}
             headerSubtitle={headerSubtitle}
-            backHref={backHref}
+            backHref={resolvedBackHref}
             backLabel={backLabel}
           />
           {readOnly && reviewAttemptId ? (

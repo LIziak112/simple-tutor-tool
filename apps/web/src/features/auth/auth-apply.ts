@@ -1,19 +1,11 @@
 import { useQueryClient } from "@tanstack/react-query";
 import type { StudentMeData, TeacherInfo } from "@tutor/contract";
 import { useCallback, useEffect, useRef } from "react";
-import {
-  currentAnnotationSession,
-  resetAnnotationSession,
-} from "@/features/annotation/annotation-sync";
-import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
 import { bindKeyboardBindingsAccount } from "@/features/keyboard/keyboard-binding-store";
-import {
-  currentNoteSession,
-  resetNoteSession,
-} from "@/features/notes/note-sync";
-import { bindDraftSession } from "@/features/persistence/draft-store";
+import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
 import { usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { bindAiDisplayAccount } from "@/features/student-ai/ai-display-preference-store";
+import { bindLearnerSession } from "@/lib/learner-session-epoch";
 import { clearAccountQueries } from "./account-query-cache";
 import {
   AuthCancelledError,
@@ -21,6 +13,7 @@ import {
   type AuthRole,
   createAuthOperation,
 } from "./auth-operation";
+
 export const teacherStatusKey = ["teacher", "status"] as const;
 export interface AuthValues {
   student?: StudentMeData;
@@ -71,14 +64,6 @@ export function useApplyIdentity() {
         check();
         const student = values.student;
         if (student) {
-          if (currentNoteSession()?.studentId !== student.id) {
-            check();
-            resetNoteSession();
-          }
-          if (currentAnnotationSession()?.studentId !== student.id) {
-            check();
-            resetAnnotationSession();
-          }
           for (const bind of [
             bindAiDisplayAccount,
             bindPracticePreferenceAccount,
@@ -88,7 +73,7 @@ export function useApplyIdentity() {
             bind(student.id);
           }
           check();
-          bindDraftSession({
+          bindLearnerSession({
             origin: window.location.origin,
             studentId: student.id,
           });

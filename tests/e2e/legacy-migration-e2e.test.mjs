@@ -229,7 +229,7 @@ test('Legacy Migration E2E: bootstrap context, KernelAnnotationPanel -> annotati
     const deliveriesBefore = viewBeforeSubmit.value.nodes?.['n1']?.attempts?.flatMap((a) => a.deliveries) ?? [];
     assert.equal(deliveriesBefore.length, 0);
 
-    // 3. Submit an incorrect answer and verify /api/wrong-book (OutboxEnvelopeV2 upgraded consumer)
+    // 3. Submit an incorrect answer and verify OutboxEnvelopeV2 wrong-book projection via /api/v3/outbox/v2
     const submitWrong = await studentClient.executeCommand(runId, {
       kind: 'submit_delivery',
       operationId: 'op_sub_wrong_1',
@@ -240,13 +240,17 @@ test('Legacy Migration E2E: bootstrap context, KernelAnnotationPanel -> annotati
     });
     assert.equal(submitWrong.ok, true);
 
-    const wbRes = await srv.app.request('/api/wrong-book', { method: 'GET', headers: teacherHeaders });
-    assert.equal(wbRes.status, 200);
-    const wbJson = await wbRes.json();
-    assert.equal(wbJson.ok, true);
-    assert.equal(wbJson.value.length, 1);
-    assert.equal(wbJson.value[0].runId, runId);
-    assert.equal(wbJson.value[0].nodeId, 'n1');
+    const obRes = await srv.app.request('/api/v3/outbox/v2', { method: 'GET', headers: teacherHeaders });
+    assert.equal(obRes.status, 200);
+    const obJson = await obRes.json();
+    assert.equal(obJson.ok, true);
+    const liveProj = new OutboxWrongBookProjector();
+    for (const entry of obJson.value.entries) liveProj.applyEnvelopeV2(entry);
+    const wbEntries = liveProj.listWrongEntries();
+    assert.equal(wbEntries.length, 1);
+    assert.equal(wbEntries[0].runId, runId);
+    assert.equal(wbEntries[0].nodeId, 'n1');
+    assert.equal((await srv.app.request('/api/wrong-book', { method: 'GET', headers: teacherHeaders })).status, 404);
 
     // 4. Direct OutboxEnvelopeV2 unit verification on OutboxWrongBookProjector (all 4 branches + erasure watermark)
     const proj = new OutboxWrongBookProjector();

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchStudentsApi } from "@/lib/api";
+import { fetchStudentsApi } from "@/test/api-mock-seam";
 import { testClientServices, testPortalRoutes } from "@/test/portal-fixture";
 import { resolveTeacherLanding, teacherLandingPath } from "./teacher-landing";
 
@@ -10,7 +10,8 @@ import { resolveTeacherLanding, teacherLandingPath } from "./teacher-landing";
  * （不阻塞登录）。
  */
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   fetchStudentsApi: vi.fn(),
 }));
 

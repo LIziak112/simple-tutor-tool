@@ -1,4 +1,5 @@
 import type { StudentAnswer } from "@tutor/contract";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
   EnabledCapabilitiesProvider,
@@ -6,21 +7,7 @@ import {
   useEnabledCapabilities,
 } from "@/features/capability/enabled-capabilities";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
-import { prepareQuestion } from "@/features/question-display/prepare-question";
-import { finalView } from "@/features/question-display/views/final";
 import { fireEvent, render, screen } from "@/test/render-with-portal";
-
-vi.mock("mathlive", () => {
-  class FakeMathfield extends HTMLElement {
-    static fontsDirectory: string | null = null;
-    static soundsDirectory: string | null = null;
-    getValue(): string {
-      return this.getAttribute("value") ?? "";
-    }
-  }
-  return { MathfieldElement: FakeMathfield };
-});
-vi.mock("mathlive/fonts.css", () => ({}));
 
 const renderMd = (source: string) => render(<RichMarkdown source={source} />);
 
@@ -43,18 +30,7 @@ function InkCapabilityConsumer({
   onAnswer: (answer: StudentAnswer, defer?: boolean) => void;
 }) {
   const { ink } = useEnabledCapabilities();
-  const model = prepareQuestion(
-    {
-      id: "q-solve",
-      type: "solve",
-      stemMd: "计算题",
-      knowledge: [],
-      difficulty: 1,
-      hintCount: 0,
-    },
-    "q-solve-scope",
-  );
-  if (model.kind !== "final") throw new Error("Expected final model");
+  const [value, setValue] = useState("");
   return (
     <div>
       {ink && (
@@ -63,11 +39,14 @@ function InkCapabilityConsumer({
           <button type="button">全屏作答</button>
         </>
       )}
-      <finalView.Input
-        model={model}
-        answer={undefined}
-        update={onAnswer}
-        disabled={false}
+      <input
+        aria-label="最终答案"
+        value={value}
+        onChange={(event) => {
+          const next = event.target.value;
+          setValue(next);
+          onAnswer({ kind: "final", finalAnswer: next }, true);
+        }}
       />
     </div>
   );

@@ -2,9 +2,6 @@ import {
   type LearningPackExportRequest,
   learningPackPreviewDataSchema,
   type LearningPackPreviewData,
-  reviewPackPreviewDataSchema,
-  type ReviewPackPreviewData,
-  type ReviewPackRole,
 } from "@tutor/contract";
 import { throwShellError } from "@/lib/api-response";
 import type { HttpRuntime } from "./http-runtime";
@@ -35,42 +32,10 @@ export function createExportClient(
         body: JSON.stringify(request),
       });
     } catch {
-      throw new Error(
-        "连不上服务器，请确认后端已启动（pnpm --filter server dev）后重试",
-      );
+      throw new Error("连不上服务器，请检查网络或稍后重试");
     }
     if (!res.ok) await throwShellError(res);
     const filename = deps().filenameFromDisposition(res, "learning-pack.zip");
-    deps().saveBlobAs(await res.blob(), filename);
-    return filename;
-  }
-  function fetchReviewPackPreviewApi(
-    role: ReviewPackRole,
-    attemptId: string,
-    questionId: string,
-  ): Promise<ReviewPackPreviewData> {
-    return api.request(
-      reviewPackPreviewDataSchema,
-      `/api/${role}/attempts/${encodeURIComponent(attemptId)}/questions/${encodeURIComponent(questionId)}/review-pack/preview`,
-      { method: "POST" },
-    );
-  }
-  async function downloadReviewPackApi(
-    role: ReviewPackRole,
-    attemptId: string,
-    questionId: string,
-  ): Promise<string> {
-    let res: Response;
-    try {
-      res = await fetch(
-        `/api/${role}/attempts/${encodeURIComponent(attemptId)}/questions/${encodeURIComponent(questionId)}/review-pack`,
-        { method: "POST" },
-      );
-    } catch {
-      throw new Error("连不上服务器，请检查网络后重试");
-    }
-    if (!res.ok) await throwShellError(res);
-    const filename = deps().filenameFromDisposition(res, "review-pack.zip");
     deps().saveBlobAs(await res.blob(), filename);
     return filename;
   }
@@ -95,8 +60,6 @@ export function createExportClient(
   return {
     previewLearningPackApi,
     downloadLearningPackApi,
-    fetchReviewPackPreviewApi,
-    downloadReviewPackApi,
     downloadAttachmentApi,
   };
 }

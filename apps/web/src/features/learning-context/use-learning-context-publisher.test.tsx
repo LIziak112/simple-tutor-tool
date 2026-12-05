@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { LearningContext } from "@tutor/contract";
 import { type ReactNode, StrictMode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { resolveLearningContext } from "@/lib/learning-source-legacy-api";
+import { resolveLearningContext } from "@/test/api-mock-seam";
 import {
   act,
   cleanup,
@@ -15,7 +15,8 @@ import { learningContextStore } from "./learning-context-store";
 import { LearningPrincipalContext } from "./learning-principal";
 import { useLearningContextPublisher } from "./use-learning-context-publisher";
 
-vi.mock("@/lib/learning-source-legacy-api", () => ({
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   resolveLearningContext: vi.fn(() => new Promise(() => {})),
 }));
 beforeEach(() => {

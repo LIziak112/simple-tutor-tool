@@ -17,7 +17,7 @@ import {
   fetchUnitUsageApi,
   renameLibraryFolderApi,
   reorderLibraryFoldersApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { chooseSelectOption } from "@/test/select-test-utils";
 import LibraryPage from "./LibraryPage";
@@ -67,8 +67,8 @@ vi.mock("@/features/content/ContentEditSheet", () => {
  * API 层 mock（真实接口行为由后端集成测试 library.test.ts 覆盖）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchLibraryFolders: vi.fn(),
@@ -365,7 +365,7 @@ describe("资源库页面", () => {
         },
       ],
     } as never);
-    const { restoreUnitApi } = await import("@/lib/api");
+    const { restoreUnitApi } = await import("@/test/api-mock-seam");
     const mockedRestore = vi.mocked(restoreUnitApi);
     mockedRestore.mockResolvedValue(null);
     renderPage();

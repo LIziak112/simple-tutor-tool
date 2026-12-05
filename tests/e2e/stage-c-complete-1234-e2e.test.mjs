@@ -122,7 +122,7 @@ test('Stage C Items 1+2+3+4 Complete E2E & Security Regressions', async () => {
     const addItem = await app.request(`http://localhost/api/teacher/courses/${courseId}/items`, {
       method: 'POST',
       headers: tHdr,
-      body: JSON.stringify({ itemType: 'unit', refId: unitId, title: '全量能力实测' }),
+      body: JSON.stringify({ items: [{ kind: 'unit', refId: unitId }], visible: true }),
     });
     assert.equal(addItem.status, 201);
     const courseDetail = await (await app.request(`http://localhost/api/teacher/courses/${courseId}`, { headers: { Cookie: tCookie } })).json();
@@ -460,7 +460,7 @@ test('Stage C Items 1+2+3+4 Complete E2E & Security Regressions', async () => {
     const idorAddToForeignCourse = await app.request(`http://localhost/api/teacher/courses/${courseId}/items`, {
       method: 'POST',
       headers: t2NewHdr,
-      body: JSON.stringify({ itemType: 'unit', refId: 'u1', title: 'Hijack' }),
+      body: JSON.stringify({ items: [{ kind: 'unit', refId: 'u1' }] }),
     });
     assert.equal(idorAddToForeignCourse.status, 404);
 

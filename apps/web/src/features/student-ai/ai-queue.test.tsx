@@ -22,7 +22,7 @@ import {
   listStudentAiQueueApi,
   openStudentAiReplyApi,
   studentAiTaskActionApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { testPortalRoutes } from "@/test/portal-fixture";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 
@@ -37,8 +37,8 @@ import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
  * mock 的列表响应即列表可见的全部内容，不出现 messages/正文）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchStudentAiQueueSummaryApi: vi.fn(),
@@ -46,16 +46,13 @@ vi.mock("@/lib/api", async (importOriginal) => {
     listStudentAiQueueApi: vi.fn(),
     openStudentAiReplyApi: vi.fn(),
     studentAiTaskActionApi: vi.fn(),
+    // 整卷复盘段不是本文件的关注点：恒返回空列表（分组呈现见 ai-queue-groups.test）
+    listStudentAiAttemptReviewQueueApi: vi.fn(async () => ({
+      tasks: [],
+      nextCursor: null,
+    })),
   };
 });
-
-// 整卷复盘段不是本文件的关注点：恒返回空列表（分组呈现见 ai-queue-groups.test）
-vi.mock("@/lib/review-queue-legacy-api", () => ({
-  listStudentAiAttemptReviewQueueApi: vi.fn(async () => ({
-    tasks: [],
-    nextCursor: null,
-  })),
-}));
 
 const mockedSummary = vi.mocked(fetchStudentAiQueueSummaryApi);
 const mockedList = vi.mocked(listStudentAiQueueApi);

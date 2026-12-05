@@ -57,11 +57,7 @@ export function mountTeacherLibraryRoutes(deps: {
   };
   const folderName = libraryFolderCreateSchema.extend({ name: z.string().trim().min(1).max(80) });
   const filters = (c: Context) => {
-    const input = c.req.query();
-    // Older clients used a boolean spelling before the shared query contract.
-    if (input['deleted'] === 'true') input['deleted'] = '1';
-    if (input['deleted'] === 'false') input['deleted'] = '0';
-    const query = libraryListQuerySchema.safeParse(input);
+    const query = libraryListQuerySchema.safeParse(c.req.query());
     if (!query.success) throw new LibraryError('VALIDATION_ERROR', '资源筛选参数无效。', 400);
     return query.data;
   };

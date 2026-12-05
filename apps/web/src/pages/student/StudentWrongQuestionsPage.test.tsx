@@ -22,7 +22,7 @@ import {
   fetchStudentCoursesApi,
   fetchStudentWrongQuestionsApi,
   startWrongPracticeApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import {
   cleanup,
   fireEvent,
@@ -43,8 +43,8 @@ import StudentWrongQuestionsPage from "./StudentWrongQuestionsPage";
  * 课程下拉选项走我的课程接口）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchStudentCoursesApi: vi.fn(),

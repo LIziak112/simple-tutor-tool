@@ -6,7 +6,6 @@ import type {
   AiTasksPorts,
   BackupPorts,
   ReviewQueuePorts,
-  ReviewV2Ports,
 } from "./ai-admin-ports";
 import type {
   AssignmentsPorts,
@@ -18,23 +17,18 @@ import type {
   SharedPorts,
 } from "./content-course-ports";
 import type {
-  AnnotationPorts,
-  InkPorts,
   InkProfilesPorts,
   MemoSharingPorts,
   MemosPorts,
-  NoteReadPorts,
   NoteWritePorts,
 } from "./ink-note-ports";
 import type { PlatformPorts } from "./platform";
 import type {
   AnalyticsPorts,
-  EventsPorts,
   ExportPorts,
   LearnerRecordsPorts,
   LearningSourcePorts,
   LessonPorts,
-  LessonRestartPorts,
   PracticeMaterialsPorts,
   PracticePorts,
   ReportsPorts,
@@ -52,14 +46,11 @@ import type {
 
 export interface ApiServices
   extends PlatformPorts,
-    EventsPorts,
     StudentLinkPorts,
-    LessonRestartPorts,
     MemosPorts,
     MemoSharingPorts,
     AttachmentsPorts,
     DevicesPorts,
-    ReviewV2Ports,
     ReviewQueuePorts,
     LearningSourcePorts,
     PersonalSessionPorts,
@@ -73,10 +64,7 @@ export interface ApiServices
     PracticePorts,
     PracticeMaterialsPorts,
     LessonPorts,
-    InkPorts,
-    NoteReadPorts,
     NoteWritePorts,
-    AnnotationPorts,
     MediaPorts,
     LibraryPorts,
     AdministrationPorts,

@@ -6,7 +6,7 @@ import {
   fetchSharedFiles,
   importSharedFile,
   previewSharedFile,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import {
   act,
   fireEvent,
@@ -31,8 +31,8 @@ const apiMocks = vi.hoisted(() => ({
   fetchLibraryFolders: vi.fn(),
 }));
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchSharedFiles: apiMocks.fetchSharedFiles,

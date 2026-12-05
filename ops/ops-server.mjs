@@ -13,7 +13,6 @@ import {
   deleteBackup,
   exportBackupAsZip,
   listBackups,
-  restoreBackupSnapshot,
   runHotBackup,
 } from './hot-backup.mjs';
 import {
@@ -375,12 +374,6 @@ export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAu
           'content-length': String(zipBuf.length),
         });
         res.end(zipBuf);
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/ops-api/backups/restore') {
-        await readJsonBody(req);
-        await restoreBackupSnapshot();
         return;
       }
 

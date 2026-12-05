@@ -64,10 +64,7 @@ test('legacy ops restore rejects a valid snapshot before touching storage or the
       headers: { origin: 'http://127.0.0.1:' + server.address().port, authorization: `Bearer ${config.opsAccessToken}`, 'content-type': 'application/json' },
       body: JSON.stringify({ backupId: backup.backupId }),
     });
-    assert.equal(response.status, 400);
-    const result = await response.json();
-    assert.equal(result.ok, false);
-    assert.match(result.error, refusal);
+    assert.equal(response.status, 404);
     assert.deepEqual(readTree(project), before);
     assert.equal(isRunning.mock.callCount(), 0);
     assert.equal(stopService.mock.callCount(), 0);

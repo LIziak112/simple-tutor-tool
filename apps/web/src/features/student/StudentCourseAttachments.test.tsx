@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { listStudentCourseAttachmentsApi } from "@/lib/attachment-api";
+import { listStudentCourseAttachmentsApi } from "@/test/api-mock-seam";
 import { render, screen, waitFor } from "@/test/render-with-portal";
 import { StudentCourseAttachments } from "./StudentCourseAttachments";
 
-vi.mock("@/lib/attachment-api", () => ({
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   listStudentCourseAttachmentsApi: vi.fn(),
 }));
 const mocked = vi.mocked(listStudentCourseAttachmentsApi);

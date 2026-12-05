@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   fetchPracticeFeedbackSettings,
   savePracticeFeedbackSettings,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import {
   act,
   fireEvent,
@@ -21,7 +21,8 @@ import { PracticeFeedbackSection } from "./PracticeFeedbackSection";
  * - 草稿：暂存选择独立于服务端查询，教师之间隔离。
  */
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   fetchPracticeFeedbackSettings: vi.fn(),
   savePracticeFeedbackSettings: vi.fn(),
 }));

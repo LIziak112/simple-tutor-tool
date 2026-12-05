@@ -39,6 +39,10 @@ import {
   saveNodeAnnotationOp,
 } from './plane2-client-ops.js';
 
+export type KernelCommandEnvelope =
+  | KernelCommand
+  | (Extract<KernelCommand, { readonly kind: 'submit_delivery' }> & { readonly companionInk?: ArtifactRef });
+
 export interface PublicSlotSpec {
   readonly slotId: SlotId;
   readonly itemRef?: { readonly itemId: ItemId; readonly version: ItemVersion };
@@ -227,7 +231,7 @@ export class OwnClassKernelClient {
 
   executeCommand(
     runId: RunId,
-    command: KernelCommand,
+    command: KernelCommandEnvelope,
     signal?: AbortSignal,
   ): Promise<Result<{ readonly fact: unknown; readonly view: ProjectedView }>> {
     return this.request<{ readonly fact: unknown; readonly view: ProjectedView }, 'DRAFT_REQUIRED'>(

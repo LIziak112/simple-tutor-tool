@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchCapabilityProfile, saveCapabilityProfile } from "@/lib/api";
+import { fetchCapabilityProfile, saveCapabilityProfile } from "@/test/api-mock-seam";
 import {
   act,
   fireEvent,
@@ -17,7 +17,8 @@ import { CapabilityProfileSection } from "./CapabilityProfileSection";
  * - 勾选不直接保存（显式「保存」按钮一次提交）。
  */
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   fetchCapabilityProfile: vi.fn(),
   saveCapabilityProfile: vi.fn(),
 }));

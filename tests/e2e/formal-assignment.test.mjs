@@ -22,12 +22,12 @@ async function fixture(t) {
     assert.equal(res.status, status, url + ': ' + JSON.stringify(body));
     return body.data ?? body.value;
   }
-  const register = await raw('', '/api/auth/register-teacher', { username: 'formal_teacher', password: 'Synthetic-only-123!', displayName: 'Teacher' });
+  const register = await raw('', '/api/public/teacher/setup', { loginName: 'formal_teacher', password: 'Synthetic-only-123!' });
   assert.equal(register.status, 201); const tc = register.headers.get('set-cookie').split(';')[0];
   const students = [];
   for (const displayName of ['Selected', 'Not selected']) {
     const student = await req(tc, '/api/teacher/students', { displayName }, 201);
-    const login = await raw('', '/api/auth/student-link-login', { loginToken: student.linkToken });
+    const login = await raw('', '/api/public/s/' + encodeURIComponent(student.linkToken));
     students.push({ id: student.student.id, cookie: login.headers.get('set-cookie').split(';')[0] });
   }
   const units = [];
@@ -70,7 +70,11 @@ test('assignment permissions apply to direct kernel starts and removed learners'
   for (const student of f.students) {
     await f.req(student.cookie, '/api/kernel/runs', { operationId: randomUUID(), spec: { kind: 'registered', specId: b.spec.specId, specVersion: b.spec.version } }, 403);
   }
-  await f.req(f.tc, `/api/teacher/assignments/${a.id}`, { removeStudentIds: [f.students[0].id] }, 409, 'PATCH');
+  const confirmRes = await f.raw(f.tc, `/api/teacher/assignments/${a.id}`, { removeStudentIds: [f.students[0].id] }, 'PATCH');
+  assert.equal(confirmRes.status, 409);
+  const confirmBody = await confirmRes.json();
+  assert.equal(confirmBody.error, 'CONFIRM_REQUIRED');
+  assert.deepEqual(confirmBody._students, [{ studentId: f.students[0].id, displayName: 'Selected' }]);
   await f.req(f.tc, `/api/teacher/assignments/${a.id}`, { removeStudentIds: [f.students[0].id], confirmStarted: true }, 200, 'PATCH');
   await f.req(f.students[0].cookie, `/api/kernel/runs/${runId}/bootstrap`, undefined, 403);
   await f.req(f.students[0].cookie, `/api/kernel/runs/${runId}/view`, undefined, 403);

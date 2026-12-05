@@ -69,7 +69,7 @@ describe('wrong practice uses frozen authorized Kernel sources', () => {
         teacher = session(await call('', '/api/public/teacher/setup', { loginName: 'retry_teacher', password: 'Synthetic-only-123!' }, 201));
         const addStudent = async (displayName) => {
             const created = await payload(await call(teacher, '/api/teacher/students', { displayName }, 201), createdStudent);
-            const auth = session(await call('', '/api/auth/student-link-login', { loginToken: created.linkToken }));
+            const auth = session(await call('', '/api/public/s/' + encodeURIComponent(created.linkToken)));
             return { id: created.student.id, auth };
         };
         const learner = await addStudent('Retry learner');

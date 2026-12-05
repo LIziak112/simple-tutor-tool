@@ -13,6 +13,7 @@ import {
   type ArtifactRef,
   type Clock,
   type CohortId,
+  type DeliveryFact,
   type HostAnchor,
   type KernelCommand,
   type KernelErrorCode,
@@ -28,16 +29,18 @@ import {
 import {
   AnnotationArtifactDriver,
   InkArtifactDriver,
-  OutboxWrongBookProjector,
   type RestartableOwnClassKernel,
 } from '@ownclass/plugins';
 import { AssignmentError, type AssignmentService } from './assignment-service.js';
 import type { CourseLearningService } from './course-learning-service.js';
+import { projectPreSubmitHints } from './course-lesson-policy.js';
 import {
   allowsHistoricalGraceDelivery, bindFrozenDraftInk, boundFrozenDraftInk, isHistoricalTimedRun,
   projectHistoricalGraceView, readAnswerDraft, readHistoricalGraceView, saveAnswerDraft,
 } from './host-answer-drafts.js';
-import { inkArtifactRefSchema, stageNativeSubmissionScratch, submittedInkRefs } from './host-submitted-evidence.js';
+import {
+  inkArtifactRefSchema, prepareNativeSubmissionEvidence, submittedInkRefs, unwrapCommandCompanionInk,
+} from './host-submitted-evidence.js';
 import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
 import type { MultiKernelHostBundle } from './multikernel-coordinator.js';
 import { effectiveOrderingQuestion, frozenOrderingReview } from './ordering-review-policy.js';
@@ -310,7 +313,6 @@ type KernelRuntimeRouteDeps = {
   readonly assignments: AssignmentService;
   readonly courseLearning: CourseLearningService;
   readonly wrongPractice: WrongPracticeService;
-  readonly wrongBookByNamespace: Map<NamespaceId, OutboxWrongBookProjector>;
   readonly isMaintenanceBusy: () => boolean;
   readonly authorizeLearningRun: (actor: ActorContext, runId: string, commandKind?: string, manualGrade?: boolean) => Promise<void>;
   readonly resolvePortalAndActor: (c: PortalHeaderReader) =>
@@ -324,7 +326,7 @@ type KernelRuntimeRouteDeps = {
 
 export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
   const {
-    app, handle, multiKernel, clock, assignments, courseLearning, wrongPractice, wrongBookByNamespace,
+    app, handle, multiKernel, clock, assignments, courseLearning, wrongPractice,
     isMaintenanceBusy, authorizeLearningRun, resolvePortalAndActor, readJsonBounded,
   } = deps;
 
@@ -474,10 +476,9 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     if (!isValidRunId(urlRunId)) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid runId format.', retryable: false } }, 400);
     }
-    const cmd = body.data;
-    if (!isKernelCommand(cmd)) {
-      return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid command payload.', retryable: false } }, 400);
-    }
+    const unwrapped = unwrapCommandCompanionInk(body.data, isKernelCommand);
+    if (!unwrapped.ok) return c.json(unwrapped.body, unwrapped.status);
+    const { cmd, companionInk } = unwrapped;
     if (cmd.runId !== urlRunId) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'URL runId does not match command.runId.', retryable: false } }, 400);
     }
@@ -498,7 +499,10 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
         cmd.lane === 'self' &&
         (anchor?.specId.startsWith('v2_frozen_') || frozenOrderingReview(anchor) !== undefined) &&
         auth.actor.hostMeta?.['role'] === 'student';
-      const manualGrade = cmd.kind === 'record_verdict' && cmd.action === 'assert' && cmd.lane === 'manual';
+      const manualGrade =
+        cmd.kind === 'record_verdict' &&
+        ((cmd.action === 'assert' && cmd.lane === 'manual') ||
+          (cmd.action === 'revoke' && auth.actor.hostMeta?.['role'] === 'teacher'));
       await authorizeLearningRun(auth.actor, urlRunId, frozenSelfReview ? undefined : cmd.kind, manualGrade);
       if (frozenSelfReview) {
         const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
@@ -537,24 +541,23 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
         return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
       }
       const db = handle.app.kernel.store.db;
-      let writeScratch: (() => void) | undefined;
-      if (cmd.kind === 'submit_delivery' && anchor?.namespaceId === auth.actor.namespaceId && anchor.learnerId === auth.actor.principalId) {
-        const view = await handle.app.kernel.engine.getView(auth.actor, urlRunId);
-        if (!view.ok) return c.json(view, statusForKernelError(view.error.code));
-        const node = view.value.nodes?.[cmd.nodeId];
-        const prior = node?.attempts?.some((attempt) => attempt.deliveries.some((delivery) => delivery.operationId === cmd.operationId));
-        if (node && !prior) {
-          const scope = { namespaceId: auth.actor.namespaceId, runId: urlRunId, nodeId: cmd.nodeId };
-          const scratchKey = [scope.namespaceId, anchor.learnerOpaqueId, scope.runId, scope.nodeId, 'scratch'].join('|');
-          const draft = multiKernel.annotationStore.getAnnotation(scratchKey);
-          writeScratch = () => stageNativeSubmissionScratch(db, scope, cmd, draft);
-        }
+      let writeCompanion: ((delivery: DeliveryFact) => void) | undefined;
+      if (cmd.kind === 'submit_delivery') {
+        const staged = await prepareNativeSubmissionEvidence({
+          handle, db, actor: auth.actor, anchor, runId: urlRunId, command: cmd, companionInk,
+          readScratchDraft: (learnerOpaqueId, nodeId) =>
+            multiKernel.annotationStore.getAnnotation([auth.actor.namespaceId, learnerOpaqueId, urlRunId, nodeId, 'scratch'].join('|')),
+          hasBoundFrozenDraft: (scope, ref) =>
+            boundFrozenDraftInk(db, scope, ref.artifactId, ref.revision)?.contentHash === ref.contentHash,
+        });
+        if (!staged.ok) return c.json(staged.body, staged.status);
+        writeCompanion = staged.writeCompanion;
       }
       if (cmd.kind === 'submit_delivery' && anchor && isHistoricalTimedRun(db, anchor)) {
         const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
         if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
         const alreadyRecorded = handle.app.kernel.engine._hasRecordedOperation(urlRunId, cmd.operationId);
-        if (!alreadyRecorded && !allowsHistoricalGraceDelivery(db, auth.actor.namespaceId, boot.value, cmd)) {
+        if (!alreadyRecorded && !allowsHistoricalGraceDelivery(db, auth.actor.namespaceId, boot.value, cmd, companionInk)) {
           return c.json({ ok: false, error: { code: 'DRAFT_REQUIRED', message: '只能补传截止前保存的答案。', retryable: false } }, 409);
         }
         if (!alreadyRecorded && boot.value.view.deadlinePassed) {
@@ -566,19 +569,22 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
             }
           }
         }
-        const result = await handle.app.submitAndAutoGrade(auth.actor, cmd, writeScratch);
+        const result = await handle.app.submitAndAutoGrade(auth.actor, cmd, writeCompanion);
         if (!result.ok) return c.json(result, statusForKernelError(result.error.code));
-        const view =
+        const baseView =
           anchor.learnerId === auth.actor.principalId
             ? projectHistoricalGraceView(db, auth.actor.namespaceId, { ...boot.value, view: result.value.view })
             : result.value.view;
+        const view = await projectPreSubmitHints(handle, auth.actor, urlRunId, baseView);
         return c.json({ ok: true, value: { ...result.value, view } });
       }
       const out =
         cmd.kind === 'submit_delivery'
-          ? await handle.app.submitAndAutoGrade(auth.actor, cmd, writeScratch)
+          ? await handle.app.submitAndAutoGrade(auth.actor, cmd, writeCompanion)
           : await handle.app.kernel.executeCommand(auth.actor, cmd);
-      return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
+      if (!out.ok) return c.json(out, statusForKernelError(out.error.code));
+      const view = await projectPreSubmitHints(handle, auth.actor, urlRunId, out.value.view);
+      return c.json({ ok: true, value: { ...out.value, view } });
     });
   });
 
@@ -718,7 +724,9 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     if (tombstone) return c.json({ ok: false, error: { code: 'STATE_NOT_ALLOWED', message: 'This run was erased.', retryable: false }, tombstone }, 404);
     await authorizeLearningRun(auth.actor, rawRunId);
     const out = await readHistoricalGraceView(handle, handle.app.kernel.store.db, auth.actor, rawRunId);
-    return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
+    if (!out.ok) return c.json(out, statusForKernelError(out.error.code));
+    const value = await projectPreSubmitHints(handle, auth.actor, rawRunId, out.value);
+    return c.json({ ok: true, value });
   });
 
   app.get('/api/kernel/runs/:runId/bootstrap', async (c) => {
@@ -738,10 +746,11 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     const { spec, publicItems: rawPublicItems } = bootRes.value;
     const anchor = handle.app.kernel.engine.getRunAnchor(rawRunId);
     const db = handle.app.kernel.store.db;
-    const view =
+    const baseView =
       anchor && anchor.learnerId === auth.actor.principalId && isHistoricalTimedRun(db, anchor)
         ? projectHistoricalGraceView(db, auth.actor.namespaceId, bootRes.value)
         : bootRes.value.view;
+    const view = await projectPreSubmitHints(handle, auth.actor, rawRunId, baseView);
     const review = await releasedHistoricalReview(auth.actor, rawRunId, bootRes.value);
     const originErasureSeq = multiKernel.authorityStore.getRunOriginErasureSeq(rawRunId) ?? 0;
     if (
@@ -929,22 +938,5 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     }
     const out = await handle.app.kernel.recordTelemetry(auth.actor, input.events);
     return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
-  });
-
-  app.get('/api/wrong-book', async (c) => {
-    if (isMaintenanceBusy()) return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Maintenance in progress.', retryable: true } }, 503);
-    const auth = resolvePortalAndActor(c);
-    if (!auth.ok || auth.actor.hostMeta?.['role'] !== 'teacher') {
-      return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Teacher session required.', retryable: false } }, 401);
-    }
-    let projector = wrongBookByNamespace.get(auth.actor.namespaceId);
-    if (!projector) {
-      projector = new OutboxWrongBookProjector();
-      wrongBookByNamespace.set(auth.actor.namespaceId, projector);
-    }
-    await projector.sync(handle.app, auth.actor, {
-      lookupAuthorityErasureSeq: (_ns, _opq, runId) => (runId ? (multiKernel.authorityStore.getRunOriginErasureSeq(runId) ?? 0) : 0),
-    });
-    return c.json({ ok: true, value: projector.listWrongEntries() });
   });
 }

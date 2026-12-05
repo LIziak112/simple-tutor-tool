@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,28 +31,9 @@ const staleMemoShellSchema = z.object({
     error: z.literal("MEMO_STALE_UPLOAD"),
     message: z.string().min(1),
 });
-const legacyStudentCreateShellSchema = z.object({
-    ok: z.literal(true),
-    value: z.object({
-        studentId: z.string().min(1),
-        loginToken: z.string().min(1),
-    }),
-});
 const publicStudentLoginShellSchema = z.object({
     ok: z.literal(true),
     data: z.object({ id: z.uuid() }).passthrough(),
-});
-const outerMemoCreateShellSchema = z.object({
-    ok: z.literal(true),
-    value: z.object({ memoId: z.string().min(1) }).passthrough(),
-});
-const outerMemoListShellSchema = z.object({
-    ok: z.literal(true),
-    value: z.array(z.object({
-        memoId: z.string().min(1),
-        content: z.string(),
-        tags: z.array(z.string()),
-    }).passthrough()),
 });
 const principalBindingRowSchema = z
     .object({
@@ -70,12 +51,6 @@ const durableMemoKeyRowSchema = z
     memo_seq: z.number().int().positive(),
     origin_erasure_seq: z.number().int().nonnegative(),
     state: z.enum(["active", "deleted", "erased"]),
-})
-    .strict();
-const nativeMemoGenerationRowSchema = z
-    .object({
-    memo_seq: z.number().int().positive(),
-    origin_erasure_seq: z.number().int().nonnegative(),
 })
     .strict();
 const memoListShellSchema = z.object({
@@ -230,25 +205,56 @@ async function createMemo(fixture, student, input) {
     return { status: response.status, memo: body.data };
 }
 async function createLegacyStudent(fixture) {
-    const createdResponse = await fixture.server.app.request("http://localhost/api/students", {
-        method: "POST",
-        headers: {
-            cookie: fixture.teacher.cookie,
-            "content-type": "application/json",
-            "x-portal": "teacher",
-        },
-        body: JSON.stringify({ displayName: "Legacy memo student" }),
-    });
-    expect(createdResponse.status).toBe(201);
-    const created = legacyStudentCreateShellSchema.parse(await json(createdResponse)).value;
-    const login = await fixture.server.app.request(`http://localhost/api/public/s/${encodeURIComponent(created.loginToken)}`);
+    const rawId = `stu_${randomBytes(8).toString("hex")}`;
+    const loginToken = `stulnk_${randomBytes(16).toString("hex")}`;
+    const tokenHash = createHash("sha256").update(loginToken, "utf8").digest("hex");
+    const namespaceId = studentNamespaceId(fixture, fixture.firstStudent.id);
+    fixture.server.handle.app.kernel.store.db
+        .prepare(
+        `INSERT INTO host_students
+          (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+    )
+        .run(
+        rawId,
+        namespaceId,
+        "Legacy memo student",
+        tokenHash,
+        "2027-11-27T00:00:00.000Z",
+        "2026-11-27T00:00:00.000Z",
+    );
+    const login = await fixture.server.app.request(`http://localhost/api/public/s/${encodeURIComponent(loginToken)}`);
     expect(login.status).toBe(200);
     const publicId = publicStudentLoginShellSchema.parse(await json(login)).data.id;
     return {
         id: publicId,
-        rawId: created.studentId,
+        rawId,
         cookie: cookiePair(login),
     };
+}
+async function takeBackupZip(fixture) {
+    const response = await fixture.server.app.request("http://localhost/api/teacher/backup/download", {
+        headers: {
+            cookie: fixture.teacher.cookie,
+            "x-portal": "teacher",
+        },
+    });
+    expect(response.status).toBe(200);
+    return response.arrayBuffer();
+}
+async function restoreBackupZip(fixture, bytes) {
+    const form = new FormData();
+    form.set("password", "MemoRoutePass123!");
+    form.set("zip", new File([bytes], "memo-backup.zip", { type: "application/zip" }));
+    const response = await fixture.server.app.request("http://localhost/api/teacher/backup/restore", {
+        method: "POST",
+        headers: {
+            cookie: fixture.teacher.cookie,
+            "x-portal": "teacher",
+        },
+        body: form,
+    });
+    expect(response.status).toBe(200);
 }
 function adminHeaders(fixture) {
     return {
@@ -621,12 +627,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
             "content-type": "application/json",
             "x-portal": "teacher",
         };
-        const backup = await fixture.server.app.request("http://localhost/api/admin/backup", {
-            method: "POST",
-            headers: adminHeaders,
-            body: JSON.stringify({ filename: "memo-before-erasure.db" }),
-        });
-        expect(backup.status).toBe(200);
+        const backupZip = await takeBackupZip(fixture);
         const binding = principalBindingRowSchema.parse(fixture.server.handle.app.kernel.store.db
             .prepare(`SELECT namespace_id, actor_opaque_id
            FROM principal_bindings
@@ -662,82 +663,13 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         };
         await assertErased();
         await assertStale(reenrollStudent(fixture, binding.namespace_id));
-        const restored = await fixture.server.app.request("http://localhost/api/admin/restore", {
-            method: "POST",
-            headers: adminHeaders,
-            body: JSON.stringify({ filename: "memo-before-erasure.db" }),
-        });
-        expect(restored.status).toBe(200);
+        await restoreBackupZip(fixture, backupZip);
         await assertErased();
         await assertStale(reenrollStudent(fixture, binding.namespace_id));
     });
-    it("gives the native memo writer the same generation, sequence, and actor-binding guarantees", async () => {
-        let student = fixture.firstStudent;
-        const createOuterMemo = async (content) => {
-            const response = await fixture.server.app.request("http://localhost/api/memos", {
-                method: "POST",
-                headers: {
-                    cookie: student.cookie,
-                    "content-type": "application/json",
-                    "x-portal": "student",
-                },
-                body: JSON.stringify({ content, tags: ["易错"] }),
-            });
-            expect(response.status).toBe(201);
-            return outerMemoCreateShellSchema.parse(await json(response)).value.memoId;
-        };
-        const listOuterMemos = async () => {
-            const response = await fixture.server.app.request("http://localhost/api/memos", {
-                headers: {
-                    cookie: student.cookie,
-                    "x-portal": "student",
-                },
-            });
-            expect(response.status).toBe(200);
-            return outerMemoListShellSchema
-                .parse(await json(response))
-                .value.map((memo) => memo.memoId);
-        };
-        const oldMemoId = await createOuterMemo("Native before erasure");
-        const namespaceId = studentNamespaceId(fixture, student.id);
-        const opaqueId = learnerOpaqueId(fixture, student.id);
-        const eraseOpId = `erase-native-memo-${randomUUID()}`;
-        expect((await eraseSubject(fixture, fixture.firstStudent.id, eraseOpId)).status).toBe(200);
-        expect((await fixture.server.app.request("http://localhost/api/memos", {
-            headers: { cookie: student.cookie, "x-portal": "student" },
-        })).status).toBe(401);
-        student = reenrollStudent(fixture, namespaceId);
-        expect(await listOuterMemos()).not.toContain(oldMemoId);
-        const freshMemoId = await createOuterMemo("Native after erasure");
-        expect(nativeMemoGenerationRowSchema.parse(fixture.server.handle.app.kernel.store.db
-            .prepare(`SELECT memo_seq, origin_erasure_seq
-             FROM host_memos
-             WHERE memo_id = ?`)
-            .get(freshMemoId))).toEqual({ memo_seq: 2, origin_erasure_seq: 2 });
-        expect((await eraseSubject(fixture, student.id, eraseOpId, opaqueId)).status).toBe(200);
-        expect(await listOuterMemos()).toEqual([freshMemoId]);
-        const backup = await fixture.server.app.request("http://localhost/api/admin/backup", {
-            method: "POST",
-            headers: adminHeaders(fixture),
-            body: JSON.stringify({ filename: "native-memo-after-erasure.db" }),
-        });
-        expect(backup.status).toBe(200);
-        const restored = await fixture.server.app.request("http://localhost/api/admin/restore", {
-            method: "POST",
-            headers: adminHeaders(fixture),
-            body: JSON.stringify({ filename: "native-memo-after-erasure.db" }),
-        });
-        expect(restored.status).toBe(200);
-        expect(await listOuterMemos()).toEqual([freshMemoId]);
-    });
     it("keeps erased client tombstones and sequence high-water across an older restore and restart", async () => {
         const namespaceId = studentNamespaceId(fixture, fixture.firstStudent.id);
-        const backup = await fixture.server.app.request("http://localhost/api/admin/backup", {
-            method: "POST",
-            headers: adminHeaders(fixture),
-            body: JSON.stringify({ filename: "memo-before-created.db" }),
-        });
-        expect(backup.status).toBe(200);
+        const backupZip = await takeBackupZip(fixture);
         const erasedClientId = randomUUID();
         const erasedMemo = await createMemo(fixture, fixture.firstStudent, {
             clientId: erasedClientId,
@@ -777,12 +709,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         finally {
             authorityProbe.close();
         }
-        const restored = await fixture.server.app.request("http://localhost/api/admin/restore", {
-            method: "POST",
-            headers: adminHeaders(fixture),
-            body: JSON.stringify({ filename: "memo-before-created.db" }),
-        });
-        expect(restored.status).toBe(200);
+        await restoreBackupZip(fixture, backupZip);
         expect((await fixture.server.app.request("http://localhost/api/student/memos", {
             headers: { cookie: fixture.firstStudent.cookie },
         })).status).toBe(401);
@@ -818,28 +745,19 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         });
         expect(afterRestart.memo.seq).toBe(3);
     });
-    for (const kind of ["native", "legacy"]) {
+    for (const kind of ["formal", "legacy"]) {
         it(`does not resurrect a deleted ${kind} memo from an older backup`, async () => {
-        const created = await fixture.server.app.request("http://localhost/api/memos", {
-            method: "POST",
-            headers: {
-                cookie: fixture.firstStudent.cookie,
-                "content-type": "application/json",
-                "x-portal": "student",
-            },
-            body: JSON.stringify({ content: "Native memo deleted after backup", tags: ["易错"] }),
+        const created = await createMemo(fixture, fixture.firstStudent, {
+            clientId: randomUUID(),
+            text: "Memo deleted after backup",
+            tags: ["易错"],
+            recordedAt: "2026-11-27T07:00:00.000Z",
         });
-        expect(created.status).toBe(201);
-        const memoId = outerMemoCreateShellSchema.parse(await json(created)).value.memoId;
+        const memoId = created.memo.id;
         if (kind === "legacy") {
             fixture.server.handle.app.kernel.store.db.prepare("UPDATE host_memos SET memo_seq = NULL, recorded_at_utc = NULL WHERE memo_id = ?").run(memoId);
         }
-        const backup = await fixture.server.app.request("http://localhost/api/admin/backup", {
-            method: "POST",
-            headers: adminHeaders(fixture),
-            body: JSON.stringify({ filename: "native-before-delete.db" }),
-        });
-        expect(backup.status).toBe(200);
+        const backupZip = await takeBackupZip(fixture);
         const listMemos = async () => memoListShellSchema.parse(await json(await fixture.server.app.request("http://localhost/api/student/memos", {
             headers: { cookie: fixture.firstStudent.cookie },
         }))).data.memos;
@@ -848,12 +766,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         const deleted = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(listed[0].id)}`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie } });
         expect(deleted.status).toBe(200);
         expect(await listMemos()).toEqual([]);
-        const restored = await fixture.server.app.request("http://localhost/api/admin/restore", {
-            method: "POST",
-            headers: adminHeaders(fixture),
-            body: JSON.stringify({ filename: "native-before-delete.db" }),
-        });
-        expect(restored.status).toBe(200);
+        await restoreBackupZip(fixture, backupZip);
         expect(await listMemos()).toEqual([]);
         fixture.restart();
         expect(await listMemos()).toEqual([]);
@@ -867,20 +780,10 @@ describe("student memo routes", { timeout: 30_000 }, () => {
             recordedAt: "2026-11-27T07:00:00.000Z",
         });
         expect(created.memo.seq).toBe(1);
-        const backup = await fixture.server.app.request("http://localhost/api/admin/backup", {
-            method: "POST",
-            headers: adminHeaders(fixture),
-            body: JSON.stringify({ filename: "memo-before-delete.db" }),
-        });
-        expect(backup.status).toBe(200);
+        const backupZip = await takeBackupZip(fixture);
         const deleted = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(created.memo.id)}`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie } });
         expect(deleted.status).toBe(200);
-        const restored = await fixture.server.app.request("http://localhost/api/admin/restore", {
-            method: "POST",
-            headers: adminHeaders(fixture),
-            body: JSON.stringify({ filename: "memo-before-delete.db" }),
-        });
-        expect(restored.status).toBe(200);
+        await restoreBackupZip(fixture, backupZip);
         const expectDeletedState = async () => {
             const listed = memoListShellSchema.parse(await json(await fixture.server.app.request("http://localhost/api/student/memos", { headers: { cookie: fixture.firstStudent.cookie } }))).data;
             expect(listed.memos).toEqual([]);
@@ -952,18 +855,8 @@ describe("student memo routes", { timeout: 30_000 }, () => {
             text: "Fresh generation",
             recordedAt: "2026-11-27T08:00:00.000Z",
         });
-        const backup = await fixture.server.app.request("http://localhost/api/admin/backup", {
-            method: "POST",
-            headers: adminHeaders(fixture),
-            body: JSON.stringify({ filename: "memo-after-erasure.db" }),
-        });
-        expect(backup.status).toBe(200);
-        const restored = await fixture.server.app.request("http://localhost/api/admin/restore", {
-            method: "POST",
-            headers: adminHeaders(fixture),
-            body: JSON.stringify({ filename: "memo-after-erasure.db" }),
-        });
-        expect(restored.status).toBe(200);
+        const backupZip = await takeBackupZip(fixture);
+        await restoreBackupZip(fixture, backupZip);
         const list = memoListShellSchema.parse(await json(await fixture.server.app.request("http://localhost/api/student/memos", { headers: { cookie: student.cookie } }))).data;
         expect(list.memos.map((memo) => memo.id)).toEqual([fresh.memo.id]);
     });
@@ -1074,24 +967,5 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         const teacherList = await fixture.server.app.request(`http://localhost/api/teacher/students/${encodeURIComponent(legacy.id)}/memos`, { headers: { cookie: fixture.teacher.cookie } });
         expect(teacherList.status).toBe(200);
         expect(sharedListShellSchema.parse(await json(teacherList)).data.memos.map((memo) => memo.id)).toEqual([created.id]);
-    });
-    it("keeps formal memo envelope tags visible through the outer memo reader", async () => {
-        const created = await createMemo(fixture, fixture.firstStudent, {
-            clientId: randomUUID(),
-            text: "Envelope tags",
-            tags: ["易错"],
-            recordedAt: "2026-11-27T13:00:00.000Z",
-        });
-        const outerList = await fixture.server.app.request("http://localhost/api/memos", {
-            headers: {
-                cookie: fixture.firstStudent.cookie,
-                "x-portal": "student",
-            },
-        });
-        expect(outerList.status).toBe(200);
-        const rows = outerMemoListShellSchema.parse(await json(outerList)).value;
-        expect(rows.find((row) => row.memoId === created.memo.id)?.tags).toEqual([
-            "易错",
-        ]);
     });
 });

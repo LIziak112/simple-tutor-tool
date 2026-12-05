@@ -1,11 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Memo, MemoListData } from "@tutor/contract";
+import type { Memo, MemoAnchor, MemoListData } from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useNavigate, useParams } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  publishLearningFocus,
-  resetLearningFocusForTest,
-} from "@/features/memos/learning-focus-store";
+import { learningContextStore } from "@/features/learning-context/learning-context-store";
 import {
   bindMemoOutboxAccount,
   installMemoOutboxBackendForTest,
@@ -16,7 +13,7 @@ import {
   deleteMemoApi,
   listMemosApi,
   MemoNetworkError,
-} from "@/lib/memo-api";
+} from "@/test/api-mock-seam";
 import { testClientServices } from "@/test/portal-fixture";
 import {
   cleanup,
@@ -33,8 +30,13 @@ import StudentMemosPage from "./StudentMemosPage";
  * 列表；锚自动带上且可去掉；离线时条目留在「待补传」区；删除；形态筛选改 URL。
  */
 
-vi.mock("@/lib/memo-api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/memo-api")>();
+function publishLearningFocus(anchor: MemoAnchor): void {
+  const lease = learningContextStore.registerHost("test", () => ({ anchor }));
+  learningContextStore.explicit(lease, { anchor });
+}
+
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     listMemosApi: vi.fn(),
@@ -154,11 +156,12 @@ beforeEach(async () => {
   mockedList.mockResolvedValue(LIST);
   installMemoOutboxBackendForTest(memoryKVBackend());
   await bindMemoOutboxAccount("stu-test", testClientServices);
-  resetLearningFocusForTest();
+  learningContextStore.reset();
 });
 
 afterEach(() => {
   cleanup();
+  learningContextStore.reset();
   installMemoOutboxBackendForTest(null);
 });
 

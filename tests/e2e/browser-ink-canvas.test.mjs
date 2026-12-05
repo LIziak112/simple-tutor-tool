@@ -32,8 +32,8 @@ async function createMigratedFixture(t, modifySource) {
     webRoot: path.resolve('apps/web/dist'),
     clock: { nowIso: () => now, monotonicMs: () => Date.parse(now) },
     accounts: [
-      { role: 'student', portal: 'student', loginPath: '/api/auth/student-link-login', body: { loginToken: 'wave3-synthetic-student' } },
-      { role: 'other', portal: 'student', loginPath: '/api/auth/student-link-login', body: { loginToken: 'wave3-synthetic-other' } },
+      { role: 'student', portal: 'student', loginPath: '/api/public/s/wave3-synthetic-student' },
+      { role: 'other', portal: 'student', loginPath: '/api/public/s/wave3-synthetic-other' },
       { role: 'teacher', portal: 'teacher', loginPath: '/api/public/teacher/login', body: { loginName: 'wave3_teacher', password } },
     ],
   });
@@ -183,7 +183,9 @@ test('native #212 browser retries a durable formal submission after storage and 
     nodeId: node.nodeId, neighborNodeId: findQuestion(boot, 'q2').nodeId,
     otherNodeId: findQuestion(await f.http('other', `/api/kernel/runs/${otherRunId}/bootstrap`), 'q1').nodeId,
   });
-  const { ref } = command.entries.find((entry) => entry.payload.kind === 'artifact_ref').payload;
+  assert.deepEqual(command.entries, [{ slotId: 'response', payload: { kind: 'scalar', value: '5' } }]);
+  const ref = command.companionInk;
+  assert.ok(ref, 'expected companionInk on hybrid scalar + ink submission');
   await f.restart();
   const artifactPath = `/api/kernel/artifacts/${ref.driverId}/${ref.artifactId}/${ref.revision}?runId=${runId}&nodeId=${node.nodeId}`;
   const learner = await f.student(artifactPath);
