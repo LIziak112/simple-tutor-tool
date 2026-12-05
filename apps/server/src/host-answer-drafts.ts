@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import { computeJcsDigest, type ActorContext, type CompiledSpec, type KernelCommand, type NodeSpec, type ProjectedView, type PublicContentItem, type RunAnchor, type RunId, type SlotId } from '@learning-kernel/core';
+import { computeJcsDigest, type ActorContext, type ArtifactRef, type CompiledSpec, type KernelCommand, type NodeSpec, type ProjectedView, type PublicContentItem, type RunAnchor, type RunId, type SlotId } from '@learning-kernel/core';
 import { computeInkPayloadDigest, deriveInkArtifactId, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import { dispatchIsAnswered, kernelAnswerDraftSchema, parseFrozenKernelInkDraft, parseKernelInkDraftString, questionPublicSchema, serializeKernelInkDoc, studentAnswerFromScalar, type KernelAnswerDraft, type WriteKernelAnswerDraft } from '@tutor/contract';
 import { inkArtifactRefSchema } from './host-submitted-evidence.js';
@@ -112,24 +112,37 @@ function draftEligibleForGrace(
   return answer && dispatchIsAnswered(answer) ? { kind: 'scalar' as const, answer, questionType: question.data.type } : undefined;
 }
 
+function matchesSavedGraceInk(ns: string, saved: ReturnType<typeof draftEligibleForGrace>, ref: ArtifactRef): boolean {
+  if (saved?.kind === 'frozen') return computeJcsDigest(saved.ref) === computeJcsDigest(ref);
+  if (saved?.kind === 'ink') {
+    return ref.driverId === 'ownclass.ink' && ref.driverVersion === '1.0.0' &&
+      ref.contentHash === saved.contentHash && ref.artifactId === deriveInkArtifactId(ns, saved.contentHash);
+  }
+  return false;
+}
+
 export function allowsHistoricalGraceDelivery(
   db: Database.Database, ns: string, boot: HistoricalBootstrap, command: Extract<KernelCommand, { kind: 'submit_delivery' }>,
+  companionInk?: ArtifactRef,
 ): boolean {
   const deadline = boot.view.effectiveDeadline;
   if (!boot.view.deadlinePassed || !deadline) return true;
   const node = boot.spec.nodes.find(n => n.nodeId === command.nodeId);
-  return node !== undefined && command.entries.every(({ slotId, payload }) => {
+  if (!node) return false;
+  const entriesOk = command.entries.every(({ slotId, payload }) => {
     if (payload.kind !== 'scalar' && payload.kind !== 'artifact_ref') return false;
     const saved = draftEligibleForGrace(db, ns, boot, node, slotId, deadline, payload.kind);
-    if (saved?.kind === 'frozen') return payload.kind === 'artifact_ref' && computeJcsDigest(saved.ref) === computeJcsDigest(payload.ref);
-    if (saved?.kind === 'ink') {
-      return payload.kind === 'artifact_ref' && payload.ref.driverId === 'ownclass.ink' &&
-        payload.ref.driverVersion === '1.0.0' && payload.ref.contentHash === saved.contentHash &&
-        payload.ref.artifactId === deriveInkArtifactId(ns, saved.contentHash);
-    }
-    return saved?.kind === 'scalar' && payload.kind === 'scalar' &&
+    if (payload.kind === 'artifact_ref') return matchesSavedGraceInk(ns, saved, payload.ref);
+    return saved?.kind === 'scalar' &&
       computeJcsDigest(saved.answer) === computeJcsDigest(studentAnswerFromScalar(saved.questionType, payload.value));
   });
+  if (!entriesOk) return false;
+  if (!companionInk) return true;
+  const hybridSlot = node.slots.find(
+    s => s.acceptKinds.includes('scalar') && s.acceptKinds.includes('artifact_ref') && s.artifactDriverId === 'ownclass.ink',
+  );
+  return hybridSlot !== undefined &&
+    matchesSavedGraceInk(ns, draftEligibleForGrace(db, ns, boot, node, hybridSlot.slotId, deadline, 'artifact_ref'), companionInk);
 }
 
 export function projectHistoricalGraceView(db: Database.Database, ns: string, boot: HistoricalBootstrap): ProjectedView {
