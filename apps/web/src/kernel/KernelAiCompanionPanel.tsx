@@ -1,9 +1,9 @@
 /**
- * Plane 2 Cognitive AI Companion & Memory Panel (Backed by `cognitive.db` via `/api/v3/cognitive/*`)
+ * Student AI Companion & Learning Memory Panel
  *
- * - Reads deterministic OutboxEnvelopeV2-derived memories (`GET /api/v3/cognitive/memories`).
- * - Supports authoritative `user_edit` and `user_delete_tombstone` overrides (`PUT /api/v3/cognitive/memories/:id/override`) with tombstone undo.
- * - Persists authoritative student AI chat transcripts (`POST /api/v3/cognitive/chats/:transcriptId`) with message queueing while in-flight.
+ * - Supports per-question formal AI help tasks when `runId` + `questionId` are provided.
+ * - Falls back to standalone cognitive companion transcripts (`/api/v3/cognitive/*`) otherwise.
+ * - Reads & manages derived learning memories (`GET / PUT /api/v3/cognitive/memories*`).
  */
 import type {
   OwnClassKernelClient,
@@ -27,10 +27,14 @@ import {
   TutorMessageBubble,
   TutorStatusBanner,
 } from "@/components/patterns/AiTutorPrimitives";
+import { KernelFormalQuestionAiSection } from "./KernelFormalQuestionAiSection";
 
 export interface KernelAiCompanionPanelProps {
   readonly client: OwnClassKernelClient;
   readonly transcriptId: string;
+  readonly runId?: string | undefined;
+  readonly questionId?: string | undefined;
+  readonly isActive?: boolean | undefined;
   readonly readOnly?: boolean | undefined;
   readonly externalDraft?:
     | { readonly text: string; readonly seq: number }
@@ -62,35 +66,30 @@ function formatMemoryContent(raw: string): string {
 export function KernelAiCompanionPanel({
   client,
   transcriptId,
+  runId,
+  questionId,
+  isActive = true,
   readOnly = false,
   externalDraft,
   onClose,
 }: KernelAiCompanionPanelProps) {
-  const [memories, setMemories] = useState<readonly ResolvedCognitiveMemory[]>(
-    [],
-  );
+  const isFormalQuestionMode = Boolean(runId && questionId);
+  const [memories, setMemories] = useState<readonly ResolvedCognitiveMemory[]>([]);
   const [turns, setTurns] = useState<readonly ChatTurn[]>([]);
   const [sectionFilter, setSectionFilter] = useState<PanelSectionFilter>("all");
-  const [promptInput, setPromptInput] = useState(
-    () => externalDraft?.text ?? "",
-  );
+  const [promptInput, setPromptInput] = useState(() => externalDraft?.text ?? "");
   const appliedDraftSeqRef = useRef<number | null>(externalDraft?.seq ?? null);
   useEffect(() => {
-    if (
-      externalDraft !== undefined &&
-      externalDraft.seq !== appliedDraftSeqRef.current
-    ) {
+    if (externalDraft !== undefined && externalDraft.seq !== appliedDraftSeqRef.current) {
       appliedDraftSeqRef.current = externalDraft.seq;
       setSectionFilter("all");
-      setPromptInput(externalDraft.text);
+      if (!isFormalQuestionMode) setPromptInput(externalDraft.text);
     }
-  }, [externalDraft]);
+  }, [externalDraft, isFormalQuestionMode]);
   const [queuedPrompt, setQueuedPrompt] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
-  const [lastDeleted, setLastDeleted] = useState<DeletedMemorySnapshot | null>(
-    null,
-  );
+  const [lastDeleted, setLastDeleted] = useState<DeletedMemorySnapshot | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [warmBusy, setWarmBusy] = useState(false);
@@ -116,6 +115,7 @@ export function KernelAiCompanionPanel({
     const ac = new AbortController();
     void (async () => {
       await reloadMemories(ac.signal);
+      if (isFormalQuestionMode || ac.signal.aborted) return;
       const chatRes = await client.getCognitiveChat(transcriptId, ac.signal);
       if (ac.signal.aborted) return;
       if (
@@ -124,15 +124,13 @@ export function KernelAiCompanionPanel({
         typeof chatRes.value.content === "object"
       ) {
         const rawTurns = (chatRes.value.content as { turns?: unknown }).turns;
-        if (Array.isArray(rawTurns)) {
-          setTurns(rawTurns as ChatTurn[]);
-        }
+        if (Array.isArray(rawTurns)) setTurns(rawTurns as ChatTurn[]);
       } else if (!chatRes.ok && chatRes.error.code !== "NOT_FOUND") {
         setStatusMsg(chatRes.error.message);
       }
     })();
     return () => ac.abort();
-  }, [client, transcriptId]);
+  }, [client, isFormalQuestionMode, transcriptId]);
 
   useEffect(() => {
     if (!busy) {
@@ -143,9 +141,7 @@ export function KernelAiCompanionPanel({
       }
       return;
     }
-    warmTimerRef.current = window.setTimeout(() => {
-      setWarmBusy(true);
-    }, 10_000);
+    warmTimerRef.current = window.setTimeout(() => setWarmBusy(true), 10_000);
     return () => {
       if (warmTimerRef.current !== null) {
         window.clearTimeout(warmTimerRef.current);
@@ -188,10 +184,7 @@ export function KernelAiCompanionPanel({
         kind: "user_delete_tombstone",
       });
       if (res.ok) {
-        setLastDeleted({
-          memoryId: memory.memoryId,
-          content: memory.content,
-        });
+        setLastDeleted({ memoryId: memory.memoryId, content: memory.content });
         await reloadMemories();
         setStatusMsg("已删除该条学习记忆");
       } else {
@@ -231,15 +224,9 @@ export function KernelAiCompanionPanel({
   ): Promise<readonly ChatTurn[] | null> => {
     const nextTurns: readonly ChatTurn[] = [
       ...baseTurns,
-      {
-        role: "student",
-        text: textToSend,
-        createdAt: new Date().toISOString(),
-      },
+      { role: "student", text: textToSend, createdAt: new Date().toISOString() },
     ];
-    const res = await client.saveCognitiveChat(transcriptId, {
-      turns: nextTurns,
-    });
+    const res = await client.saveCognitiveChat(transcriptId, { turns: nextTurns });
     if (res.ok) {
       setTurns(nextTurns);
       setStatusMsg("提问已保存至伴学记录");
@@ -252,14 +239,12 @@ export function KernelAiCompanionPanel({
   const handleSubmitPrompt = async () => {
     const trimmed = promptInput.trim();
     if (!trimmed || readOnly) return;
-
     if (busy) {
       setQueuedPrompt(trimmed);
       setPromptInput("");
       setStatusMsg("已加入发送队列，当前请求完成后自动发出");
       return;
     }
-
     setBusy(true);
     setStatusMsg(null);
     setPromptInput("");
@@ -271,15 +256,13 @@ export function KernelAiCompanionPanel({
   };
 
   useEffect(() => {
-    if (!busy && queuedPrompt && !readOnly) {
+    if (!isFormalQuestionMode && !busy && queuedPrompt && !readOnly) {
       const nextText = queuedPrompt;
       setQueuedPrompt(null);
       setBusy(true);
-      void persistTurnText(turns, nextText).finally(() => {
-        setBusy(false);
-      });
+      void persistTurnText(turns, nextText).finally(() => setBusy(false));
     }
-  }, [busy, queuedPrompt, readOnly, turns]);
+  }, [busy, isFormalQuestionMode, queuedPrompt, readOnly, turns]);
 
   const showMemories = sectionFilter === "all" || sectionFilter === "memory";
   const showChat = sectionFilter === "all" || sectionFilter === "chat";
@@ -459,7 +442,15 @@ export function KernelAiCompanionPanel({
         </div>
       ) : null}
 
-      {showChat ? (
+      {showChat && runId && questionId ? (
+        <KernelFormalQuestionAiSection
+          runId={runId}
+          questionId={questionId}
+          isActive={isActive}
+          externalDraft={externalDraft}
+          className={showMemories ? "border-t border-[var(--border-hairline)] pt-3" : undefined}
+        />
+      ) : showChat ? (
         <div
           className={`space-y-2.5 ${showMemories ? "border-t border-[var(--border-hairline)] pt-3" : ""}`}
         >

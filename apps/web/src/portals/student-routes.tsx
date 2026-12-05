@@ -136,6 +136,10 @@ export const sharedLearningChildRoutes = (
       path="runs/:runId"
       element={withPageSuspense(<StudentKernelRunPage />)}
     />
+    <Route
+      path="cognitive"
+      element={withPageSuspense(<StudentCognitivePage />)}
+    />
   </>
 );
 
@@ -191,10 +195,6 @@ export const studentRoutes = (
       <Route
         path="records/wrong"
         element={<Navigate to="/s/wrong" replace />}
-      />
-      <Route
-        path="cognitive"
-        element={withPageSuspense(<StudentCognitivePage />)}
       />
     </Route>
   </>

@@ -10,9 +10,10 @@ import {
   type RunBootstrapData, type ToolActivationController, type ToolPlacementConfig,
 } from '@ownclass/web-sdk';
 import type { orderingAnswersSchema, releasedKernelReviewSchema } from '@tutor/contract';
-import type { MutableRefObject } from 'react';
+import { type MutableRefObject, useEffect, useRef } from 'react';
 import type { z } from 'zod';
 import { BlockHost } from './BlockHost.js';
+import { useSafeLocationSearch } from './KernelFormalQuestionAiSection.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
 import {
   KernelCloudDraftBanners, KernelNodeFeedbackSection, KernelOrderingSelfReviewSection,
@@ -267,8 +268,22 @@ export function KernelQuestionNodeCard({
   readonly entry: IndexedNode; readonly inMaterialSplit: boolean; readonly shared: KernelWorkspaceSharedProps;
 }) {
   const { nodeSpec, idx } = entry;
+  const locationSearch = useSafeLocationSearch();
+  const handledAiQuestionRef = useRef<string | null>(null);
   const nodeView = shared.view.nodes?.[nodeSpec.nodeId];
   const primarySlot = nodeSpec.slots[0];
+  useEffect(() => {
+    if (!nodeView || !primarySlot) return;
+    const targetQuestion = new URLSearchParams(locationSearch).get('aiQuestion');
+    const key = `${locationSearch}::${nodeSpec.nodeId}`;
+    if (!targetQuestion || targetQuestion !== nodeSpec.nodeId || handledAiQuestionRef.current === key) return;
+    handledAiQuestionRef.current = key;
+    shared.onSelectNode(nodeSpec.nodeId);
+    shared.toolController.activate(nodeSpec.nodeId, 'ownclass.ai_companion');
+    if (typeof document !== 'undefined') {
+      document.getElementById(`node-${nodeSpec.nodeId}`)?.scrollIntoView?.({ block: 'center' });
+    }
+  }, [locationSearch, nodeSpec.nodeId, nodeView, primarySlot, shared]);
   if (!nodeView || !primarySlot) return null;
 
   const primaryItem = primarySlot.itemRef ? shared.publicItems.get(`${primarySlot.itemRef.itemId}@${primarySlot.itemRef.version}`) : undefined;

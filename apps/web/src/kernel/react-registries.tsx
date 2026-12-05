@@ -364,6 +364,9 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
         <KernelAiCompanionPanel
           client={ctx.extra.client}
           transcriptId={`run_${ctx.extra.runId}_${ctx.nodeId ?? 'global'}`}
+          runId={ctx.extra.runId}
+          questionId={ctx.nodeId ?? ctx.extra.nodeId}
+          isActive={ctx.isActive}
           readOnly={Boolean(ctx.extra.workspaceReadOnly)}
           externalDraft={ctx.extra.companionDraft}
           onClose={ctx.deactivate}
