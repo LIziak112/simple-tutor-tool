@@ -26,6 +26,13 @@ import {
   TEACHER_SESSION_COOKIE,
 } from '@ownclass/plugins';
 import { ensureOuterSchema } from './host-stagec-kv.js';
+import {
+  buildLoginRateLimitScopeKey,
+  checkLoginRateLimit,
+  clearLoginRateLimit,
+  extractLoginClientIp,
+  recordLoginCredentialFailure,
+} from './login-rate-limit.js';
 import { isAccountDisabled, personalAccountOwner, type SqliteSessionStore } from './sqlite-session-store.js';
 import { readStudentLoginSettings } from './student-login-settings.js';
 
@@ -238,6 +245,16 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
 
     const db = getDb();
     ensureOuterSchema(db);
+    const rateScope = buildLoginRateLimitScopeKey({
+      portal: 'teacher',
+      loginName: parsed.data.loginName,
+      clientIp: extractLoginClientIp(c),
+    });
+    const precheck = checkLoginRateLimit(db, rateScope, clock.nowIso());
+    if (!precheck.allowed) {
+      c.header('Retry-After', String(precheck.retryAfterSeconds));
+      return c.json({ ok: false, error: 'LOCKED', message: precheck.message }, 429);
+    }
     const row = db
       .prepare("SELECT account_id, namespace_id, username, password_salt, password_hash, created_at FROM host_accounts WHERE username = ? AND role = 'teacher'")
       .get(parsed.data.loginName) as
@@ -246,11 +263,22 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
 
     if (!row) {
       dummyHostPasswordWork(parsed.data.password);
+      const failure = recordLoginCredentialFailure(db, rateScope, clock.nowIso());
+      if (failure.locked) {
+        c.header('Retry-After', String(failure.retryAfterSeconds));
+        return c.json({ ok: false, error: 'LOCKED', message: failure.message }, 429);
+      }
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
     if (!verifyHostPassword(parsed.data.password, row.password_salt, row.password_hash)) {
+      const failure = recordLoginCredentialFailure(db, rateScope, clock.nowIso());
+      if (failure.locked) {
+        c.header('Retry-After', String(failure.retryAfterSeconds));
+        return c.json({ ok: false, error: 'LOCKED', message: failure.message }, 429);
+      }
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
+    clearLoginRateLimit(db, rateScope);
     if (isAccountDisabled(db, row.account_id)) return c.json({ ok: false, error: 'ACCOUNT_DISABLED', message: '该教师账号已被禁用。' }, 403);
     if (personalAccountOwner(db, row.namespace_id) === row.account_id) {
       const paired = sessionStore.createPersonalSessions({ accountId: row.account_id, namespaceId: row.namespace_id,
@@ -342,15 +370,37 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     if (matches.length > 1) {
       return c.json({ ok: false, error: 'TEACHER_LOGIN_REQUIRED', message: '此登录名用于多个班级，请填写任课老师的登录名。' }, 409);
     }
+    const rateScope = buildLoginRateLimitScopeKey({
+      portal: 'student',
+      loginName,
+      teacherLoginName,
+      clientIp: extractLoginClientIp(c),
+    });
+    const precheck = checkLoginRateLimit(db, rateScope, clock.nowIso());
+    if (!precheck.allowed) {
+      c.header('Retry-After', String(precheck.retryAfterSeconds));
+      return c.json({ ok: false, error: 'LOCKED', message: precheck.message }, 429);
+    }
     const row = matches[0];
     if (!row) {
       dummyHostPasswordWork(password);
+      const failure = recordLoginCredentialFailure(db, rateScope, clock.nowIso());
+      if (failure.locked) {
+        c.header('Retry-After', String(failure.retryAfterSeconds));
+        return c.json({ ok: false, error: 'LOCKED', message: failure.message }, 429);
+      }
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
     const settings = readStudentLoginSettings(db, row.namespace_id, row.student_id);
     if (!verifyHostPassword(password, row.password_salt, row.password_hash) || !settings?.passwordEnabled || settings.archived || personalAccountOwner(db, row.namespace_id)) {
+      const failure = recordLoginCredentialFailure(db, rateScope, clock.nowIso());
+      if (failure.locked) {
+        c.header('Retry-After', String(failure.retryAfterSeconds));
+        return c.json({ ok: false, error: 'LOCKED', message: failure.message }, 429);
+      }
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
+    clearLoginRateLimit(db, rateScope);
     const sess = sessionStore.createSession({
       deviceId: c.req.header(DEVICE_ID_HEADER),
       subjectType: 'student',
@@ -540,6 +590,16 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
     const db = getDb();
     ensureOuterSchema(db);
+    const rateScope = buildLoginRateLimitScopeKey({
+      portal: 'personal',
+      loginName: parsed.data.loginName,
+      clientIp: extractLoginClientIp(c),
+    });
+    const precheck = checkLoginRateLimit(db, rateScope, clock.nowIso());
+    if (!precheck.allowed) {
+      c.header('Retry-After', String(precheck.retryAfterSeconds));
+      return c.json({ ok: false, error: 'LOCKED', message: precheck.message }, 429);
+    }
     const row = db
       .prepare("SELECT account_id, namespace_id, username, password_salt, password_hash, created_at FROM host_accounts WHERE username = ? AND role = 'teacher'")
       .get(parsed.data.loginName) as
@@ -547,11 +607,22 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       | undefined;
     if (!row) {
       dummyHostPasswordWork(parsed.data.password);
+      const failure = recordLoginCredentialFailure(db, rateScope, clock.nowIso());
+      if (failure.locked) {
+        c.header('Retry-After', String(failure.retryAfterSeconds));
+        return c.json({ ok: false, error: 'LOCKED', message: failure.message }, 429);
+      }
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
     if (!verifyHostPassword(parsed.data.password, row.password_salt, row.password_hash)) {
+      const failure = recordLoginCredentialFailure(db, rateScope, clock.nowIso());
+      if (failure.locked) {
+        c.header('Retry-After', String(failure.retryAfterSeconds));
+        return c.json({ ok: false, error: 'LOCKED', message: failure.message }, 429);
+      }
       return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '登录名或密码错误。' }, 401);
     }
+    clearLoginRateLimit(db, rateScope);
     if (isAccountDisabled(db, row.account_id)) return c.json({ ok: false, error: 'ACCOUNT_DISABLED', message: '该教师账号已被禁用。' }, 403);
     if (personalAccountOwner(db, row.namespace_id) !== row.account_id) {
       return c.json({ ok: false, error: 'ACCOUNT_KIND_MISMATCH', message: '该账号为班级教师账号，请从教师入口登录。' }, 403);
