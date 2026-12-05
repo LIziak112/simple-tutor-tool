@@ -42,6 +42,7 @@ export const submissionJournal = z.discriminatedUnion('state', [
   z.object({
     state: z.literal('prepared'), operationId, attemptIntent, amendments,
     companionInk: preparedCompanionInk,
+    clientElapsedMs: z.number().finite().nonnegative().optional(),
     entries: z.array(z.discriminatedUnion('kind', [
       z.object({ kind: z.literal('scalar'), slotId, value: z.string() }),
       z.object({ kind: z.literal('ink'), slotId, value: localInkDoc }),
@@ -51,6 +52,7 @@ export const submissionJournal = z.discriminatedUnion('state', [
   z.object({
     state: z.literal('frozen'), operationId, attemptIntent, amendments,
     companionInk: formalInkRef.optional(),
+    clientElapsedMs: z.number().finite().nonnegative().optional(),
     entries: z.array(z.object({
       slotId, payload: z.discriminatedUnion('kind', [
         z.object({ kind: z.literal('scalar'), value: z.string() }),

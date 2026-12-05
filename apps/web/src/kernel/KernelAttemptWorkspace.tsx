@@ -32,6 +32,7 @@ import { hasActiveInkStrokes, type KernelDraftJournalController, useKernelDraftJ
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
 import type { KernelToolExtra } from './react-registries.js';
 import { ToolMountHost } from './ToolMountHost.js';
+import { useKernelAttemptTelemetry } from './use-kernel-attempt-telemetry.js';
 import { useKernelProjectionState, useKernelSubmissionActions } from './use-kernel-submission-actions.js';
 
 export interface KernelAttemptWorkspaceProps {
@@ -262,7 +263,8 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
 
   const projection = useKernelProjectionState({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, authContextEpoch: p.authContextEpoch, initialView: p.initialView });
   const drafts = useKernelDraftJournal({ runId: p.runId, localScope: p.localScope, readOnly, spec: p.spec, publicItems: p.publicItems, client: p.client, initialView: p.initialView, view: projection.view, activeNodeId });
-  const submission = useKernelSubmissionActions({ runId: p.runId, localScope: p.localScope, readOnly, client: p.client, publicItems: p.publicItems, initialView: p.initialView, projection, drafts, onCommandComplete: p.onCommandComplete });
+  const telemetry = useKernelAttemptTelemetry({ runId: p.runId, readOnly, activeNodeId, spec: p.spec, client: p.client });
+  const submission = useKernelSubmissionActions({ runId: p.runId, localScope: p.localScope, readOnly, client: p.client, publicItems: p.publicItems, initialView: p.initialView, projection, drafts, telemetry, onCommandComplete: p.onCommandComplete });
 
   usePwaUpdateGuard(
     async () => {
