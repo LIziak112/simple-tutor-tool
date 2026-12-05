@@ -322,8 +322,8 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
           />
         ))}
         <SelectionTutorPopover
-          containerRef={mainColumnRef} disabled={readOnly}
-          allowAskTutor={!readOnly && toolMode !== 'hidden' && effectivePlacement['ownclass.ai_companion']?.enabled !== false}
+          containerRef={mainColumnRef} disabled={false}
+          allowAskTutor={toolMode !== 'hidden' && effectivePlacement['ownclass.ai_companion']?.enabled !== false}
           onAskTutor={({ selectedText, questionId }) => {
             const targetNode = resolveTutorTargetNode(questionId, activeNodeId, p.spec.nodes[0]?.nodeId);
             if (!targetNode) return;
