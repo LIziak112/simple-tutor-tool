@@ -73,6 +73,7 @@ export interface RunBootstrapData {
   readonly initialView: ProjectedView;
   readonly historicalReview?: unknown;
   readonly orderingReferences?: unknown;
+  readonly teacherReview?: unknown;
 }
 
 export type AnswerDraftResult =

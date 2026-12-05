@@ -430,6 +430,9 @@ export function resolvePortalBreadcrumb(opts: {
   } = opts;
   const clean = pathname.replace(/\/+$/, "") || "/";
 
+  if (/^\/(?:t|p\/manage)\/data\/pending(?:\/|$)/.test(clean)) {
+    return { group: breadcrumbPrefix ?? "分析", label: "待批队列" };
+  }
   if (/^\/(?:s|p\/learn)\/reports(?:\/|$)/.test(clean)) {
     return { group: breadcrumbPrefix ?? "复盘", label: "AI 报告" };
   }

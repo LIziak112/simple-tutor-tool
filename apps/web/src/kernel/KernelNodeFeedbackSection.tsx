@@ -1,5 +1,5 @@
 /**
- * Cloud draft conflict banners, ordering self-review section, and kernel-projected
+ * Cloud draft conflict banners, ordering/migrated self-review section, and kernel-projected
  * feedback/reference comparison cards for a single question node.
  */
 import type {
@@ -102,16 +102,18 @@ function resolveOrderingReviewModel(
   reference: OrderingReference | undefined,
   selfReview: NodeReviewEntry | undefined
 ) {
-  if (!reference || !selfReview) return null;
+  if (!selfReview) return null;
+  const deliveredFactId = resolveLatestDeliveryId(nodeView);
+  if (!deliveredFactId) return null;
   const ordering = readOrderingInput(primaryItem);
-  const deliveredFactId = ordering ? resolveLatestDeliveryId(nodeView) : undefined;
-  if (!ordering || !deliveredFactId) return null;
-  return {
-    ordering,
-    deliveredFactId,
-    canRecord: Boolean(selfReview.selfReviewAllowed && nodeView.allowedCommands.includes('record_verdict')),
-    revision: selfReview.selfReview ? selfReview.selfReview.revision : 0,
-  };
+  const canRecord = Boolean(selfReview.selfReviewAllowed && nodeView.allowedCommands.includes('record_verdict'));
+  const revision = selfReview.selfReview ? selfReview.selfReview.revision : 0;
+  if (ordering) {
+    if (!reference) return null;
+    return { kind: 'ordering' as const, ordering, reference, deliveredFactId, canRecord, revision };
+  }
+  if (!canRecord && selfReview.selfReview === null) return null;
+  return { kind: 'reference_self' as const, deliveredFactId, canRecord, revision };
 }
 
 function formatOrderingReferenceMarkdown(reference: OrderingReference, items: NonNullable<ReturnType<typeof readOrderingInput>>['orderingItems']): string {
@@ -122,14 +124,23 @@ function formatOrderingReferenceMarkdown(reference: OrderingReference, items: No
 
 export function KernelOrderingSelfReviewSection(props: KernelOrderingSelfReviewProps) {
   const model = resolveOrderingReviewModel(props.primaryItem, props.nodeView, props.reference, props.selfReview);
-  if (!model || !props.reference || !props.selfReview) return null;
+  if (!model || !props.selfReview) return null;
   const isPending = props.pendingKeys.has(`ordering-self:${props.nodeId}`);
   const verdictStatus = props.selfReview.selfReview;
 
   return (
-    <section aria-label="排序自评" className="space-y-2 rounded-xl border border-[var(--border-hairline)] p-4">
-      <p className="font-medium">参考顺序</p>
-      <RichMarkdown source={formatOrderingReferenceMarkdown(props.reference, model.ordering.orderingItems)} />
+    <section
+      aria-label={model.kind === 'ordering' ? '排序自评' : '对照自评'}
+      className="space-y-2 rounded-xl border border-[var(--border-hairline)] p-4"
+    >
+      {model.kind === 'ordering' ? (
+        <>
+          <p className="font-medium">参考顺序</p>
+          <RichMarkdown source={formatOrderingReferenceMarkdown(model.reference, model.ordering.orderingItems)} />
+        </>
+      ) : !verdictStatus && model.canRecord ? (
+        <p className="text-xs text-muted-foreground">请对照参考答案完成自评</p>
+      ) : null}
       {verdictStatus ? <p role="status">已自评 {verdictStatus.verdict === 'correct' ? '正确' : '错误'}</p> : null}
       {model.canRecord ? (
         <div className="flex flex-wrap gap-2">
@@ -185,13 +196,15 @@ function formatStudentDisplay(payload: ReturnType<typeof resolvePrimaryDelivered
 export interface KernelNodeFeedbackSectionProps {
   readonly nodeSpec: SpecNode; readonly nodeView: ProjectedNodeView; readonly primarySlot: SpecNodeSlot;
   readonly primaryItem: PublicItem | undefined; readonly publicItems: PublicItemMap; readonly outcomeBadge: OutcomeBadge | null;
+  readonly reviewEntry?: NodeReviewEntry | undefined;
 }
 
 export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
-  if (!p.nodeView.feedback) return null;
-  const entries = Object.entries(p.nodeView.feedback.assets ?? {});
+  const teacherComment = p.reviewEntry?.teacherComment?.trim() || null;
+  if (!p.nodeView.feedback && !teacherComment) return null;
+  const entries = Object.entries(p.nodeView.feedback?.assets ?? {});
   const refEntry = entries.find(([key]) => REFERENCE_ASSET_KEYS.has(key));
-  const otherEntries = entries.filter(([key]) => key !== refEntry?.[0]);
+  const otherEntries = entries.filter(([key]) => key !== refEntry?.[0] && !(teacherComment && key === 'teacherComment'));
   const hintEntryCount = otherEntries.filter(([key]) => /^hint_\d+$/.test(key)).length;
   const labels = buildFeedbackAnswerLabels(p.primaryItem, p.nodeSpec.materialRefs, p.publicItems);
   const studentDisplay = formatStudentDisplay(resolvePrimaryDeliveredPayload(p.nodeView, p.primarySlot.slotId), labels);
@@ -202,6 +215,12 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
         <div className="flex items-center gap-2 font-semibold text-foreground">
           <span>判分结果：</span>
           <span className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${p.outcomeBadge.tone}`}>{p.outcomeBadge.label}</span>
+        </div>
+      ) : null}
+      {teacherComment ? (
+        <div className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground">
+          <div className="text-[11px] font-semibold text-muted-foreground">教师评语</div>
+          <div className="text-sm leading-relaxed"><RichMarkdown source={teacherComment} /></div>
         </div>
       ) : null}
       {refEntry ? (

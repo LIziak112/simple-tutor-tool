@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { TeacherInfo } from "@tutor/contract";
+import type { PendingMarkCard, TeacherInfo } from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchTeacherMe } from "@/test/api-mock-seam";
+import { fetchPendingMarksApi, fetchTeacherMe } from "@/test/api-mock-seam";
 import { fireEvent, render, screen, within } from "@/test/render-with-portal";
 import TeacherLayout from "./TeacherLayout";
 
@@ -22,10 +22,49 @@ vi.mock("@/test/api-mock-seam", async (importOriginal) => {
   return {
     ...actual,
     fetchTeacherMe: vi.fn(),
+    fetchPendingMarksApi: vi.fn(async () => ({ marks: [] })),
   };
 });
 
 const mockedMe = vi.mocked(fetchTeacherMe);
+const mockedPendingMarks = vi.mocked(fetchPendingMarksApi);
+
+function makePendingStub(index: number): PendingMarkCard {
+  return {
+    sourceType: "course",
+    courseId: "33333333-3333-4333-8333-333333333333",
+    courseName: "初一数学",
+    assignmentId: null,
+    assignmentTitle: null,
+    unitId: "u_1",
+    unitTitle: "有理数",
+    attemptNo: 1,
+    id: `deliv_${index}:response`,
+    responseId: `88888888-8888-4888-8888-88888888888${index}`,
+    attemptId: "99999999-9999-4999-8999-999999999991",
+    runId: `run_${index}`,
+    questionId: `q_${index}`,
+    nodeId: `node_${index}`,
+    deliveryId: `deliv_${index}`,
+    slotId: "response",
+    targetUnitId: "auto_response",
+    studentId: "11111111-1111-4111-8111-111111111111",
+    studentName: "张三",
+    type: "response",
+    difficulty: 1,
+    knowledge: [],
+    stemMd: "简答题",
+    answerText: "作答",
+    answers: null,
+    ink: null,
+    hasScratch: false,
+    scratchEvidence: { state: "none" },
+    activeSec: 10,
+    hintsUsed: 0,
+    changeCount: 0,
+    submittedAt: "2026-12-05T10:00:00.000Z",
+  };
+}
 
 const TEACHER: TeacherInfo = {
   id: "11111111-1111-4111-8111-111111111111",
@@ -66,6 +105,8 @@ function renderLayout(initialEntry: string): void {
 
 beforeEach(() => {
   mockedMe.mockReset();
+  mockedPendingMarks.mockReset();
+  mockedPendingMarks.mockResolvedValue({ marks: [] });
 });
 
 describe("TeacherLayout · 个人账号（模块 0）", () => {
@@ -222,6 +263,33 @@ describe("TeacherLayout 导航（侧边栏去重简化）", () => {
       "aria-current",
       "page",
     );
+  });
+
+  it("有待批主观题时透传侧边栏「作答记录」数字角标并在顶栏提供一键直达入口；0 题时不渲染角标", async () => {
+    mockedMe.mockResolvedValue(TEACHER);
+    mockedPendingMarks.mockResolvedValue({ marks: [makePendingStub(1), makePendingStub(2), makePendingStub(3)] });
+    renderLayout("/t/data/pending");
+
+    const dataLink = await screen.findByRole("link", { name: "作答记录" });
+    expect(dataLink).toHaveAttribute("aria-current", "page");
+    expect(await within(dataLink).findByText("3")).toBeVisible();
+
+    const quickLink = await screen.findByRole("link", {
+      name: "待批主观题 3 题",
+    });
+    expect(quickLink).toHaveAttribute("href", "/t/data/pending");
+    expect(quickLink).toHaveTextContent("待批 3");
+    expect(screen.getByText("待批队列")).toBeVisible();
+  });
+
+  it("待批数为 0 时不渲染待批角标与顶栏直达按钮", async () => {
+    mockedMe.mockResolvedValue(TEACHER);
+    mockedPendingMarks.mockResolvedValue({ marks: [] });
+    renderLayout("/t/courses");
+
+    const dataLink = await screen.findByRole("link", { name: "作答记录" });
+    expect(within(dataLink).queryByText("0")).toBeNull();
+    expect(screen.queryByRole("link", { name: /待批主观题/ })).toBeNull();
   });
 });
 

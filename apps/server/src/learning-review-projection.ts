@@ -1,7 +1,42 @@
-import type { ActorContext, CompiledSpec, DeliveryFact, ObservationFact, ProjectedView, PublicContentItem, RunId, VerdictFact } from '@learning-kernel/core';
+import type Database from 'better-sqlite3';
+import type { ActorContext, CompiledSpec, DeliveryFact, FactId, ObjectiveId, ObservationFact, ProjectedView, PublicContentItem, RunId, SlotId, VerdictFact, VerdictOutcome } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { orderingAnswersSchema, questionPublicSchema, releasedKernelReviewSchema, selfReviewRecordSchema, type QuestionAnswers, type TeacherMark } from '@tutor/contract';
 import { effectiveOrderingQuestion, frozenOrderingReview, isOrderingQuestion } from './ordering-review-policy.js';
+
+export interface TeacherManualTargetGroup {
+  readonly unitId: string;
+  readonly objectiveId?: ObjectiveId;
+  readonly latestCasRevision: number;
+  readonly activeManualFactIds: readonly FactId[];
+}
+
+export interface TeacherSlotManualState {
+  readonly defaultUnitId: string;
+  readonly defaultUnitLatestCasRevision: number;
+  readonly manualTargets: readonly TeacherManualTargetGroup[];
+  readonly outcome: VerdictOutcome | null;
+  readonly rationale: string | null;
+  readonly hasAutoVerdict: boolean;
+}
+
+export function isRunSettled(
+  db: Database.Database,
+  namespaceId: string,
+  runId: RunId,
+  view: ProjectedView,
+): boolean {
+  const hostRow = db
+    .prepare('SELECT submitted_at FROM host_learning_attempts WHERE namespace_id = ? AND run_id = ?')
+    .get(namespaceId, runId) as { readonly submitted_at: string | null } | undefined;
+  if (hostRow !== undefined) return hostRow.submitted_at !== null;
+  return (
+    view.runCompleted === true &&
+    view.progress !== undefined &&
+    view.progress.totalRequiredNodes > 0 &&
+    view.progress.submittedNodes === view.progress.totalRequiredNodes
+  );
+}
 
 export async function readAuthorizedReviewEvidence(handle: RestartableOwnClassKernel, actor: ActorContext, runIds: readonly RunId[]) {
   const verdictsByRun = new Map<RunId, VerdictFact[]>();
@@ -109,12 +144,12 @@ export async function readReleasedHistoricalReview(
     const delivery = view?.attempts?.flatMap(a => a.deliveries).at(-1);
     const entry = delivery?.entries.find(e => e.payload.kind !== 'explicit_blank');
     if (!delivery || !entry) return [];
+    const review = reviewOfDelivery(verdicts, delivery);
     const ref = node.slots.find(s => s.slotId === entry.slotId)?.itemRef;
     const item = ref && boot.publicItems.find(i => i.itemId === ref.itemId && i.version === ref.version);
     const question = questionPublicSchema.safeParse(item?.publicPayload);
-    if (!question.success || (!historical && !isOrderingQuestion(question.data))) return [];
-    const review = reviewOfDelivery(verdicts, delivery);
-    const policy = effectiveOrderingQuestion(question.data, anchor).gradingPolicy;
+    if (!historical && !(question.success && isOrderingQuestion(question.data)) && review.teacherMark === null) return [];
+    const policy = question.success ? effectiveOrderingQuestion(question.data, anchor).gradingPolicy : undefined;
     const selfReviewAllowed = policy === 'reference_self'
       && review.teacherMark === null && review.autoCorrect === null;
     const target = { scope: 'slot' as const, deliveryId: delivery.factId, slotId: entry.slotId, unitId: `auto_${entry.slotId}` };
@@ -145,4 +180,110 @@ export async function readReleasedHistoricalReview(
     for (const row of outcomes) if (!(row.nodeId in orderingReferences)) row.public.selfReviewAllowed = false;
   }
   return { outcomes, orderingReferences, publicFeedback: releasedKernelReviewSchema.parse(Object.fromEntries(outcomes.map(r => [r.nodeId, r.public]))) };
+}
+
+export async function readTeacherManualVerdictState(
+  handle: RestartableOwnClassKernel,
+  db: Database.Database,
+  actor: ActorContext,
+  runId: RunId,
+  boot: { spec: CompiledSpec; view: ProjectedView; publicItems: readonly PublicContentItem[] },
+): Promise<Readonly<Record<string, TeacherSlotManualState>> | undefined> {
+  if (actor.hostMeta?.['role'] !== 'teacher') return undefined;
+  const anchor = handle.app.kernel.engine.getRunAnchor(runId);
+  if (!anchor || anchor.namespaceId !== actor.namespaceId) return undefined;
+  if (
+    actor.hostMeta?.['accountKind'] === 'personal' &&
+    (boot.view.summary === undefined || !isRunSettled(db, actor.namespaceId, runId, boot.view))
+  ) {
+    return undefined;
+  }
+  const reviewer = actor.hostMeta?.['accountKind'] === 'personal' ? releasedRunReviewer(actor) : actor;
+  const { verdictsByRun } = await readAuthorizedReviewEvidence(handle, reviewer, [runId]);
+  const verdicts = verdictsByRun.get(runId) ?? [];
+  const out: Record<string, TeacherSlotManualState> = {};
+
+  for (const node of boot.spec.nodes) {
+    const projectedNode = boot.view.nodes?.[node.nodeId];
+    const deliveries = projectedNode?.attempts?.at(-1)?.deliveries ?? [];
+    const latestBySlot = new Map<SlotId, DeliveryFact['factId']>();
+    for (let i = deliveries.length - 1; i >= 0; i -= 1) {
+      const d = deliveries[i];
+      if (!d) continue;
+      for (const entry of d.entries) {
+        if (entry.payload.kind !== 'explicit_blank' && !latestBySlot.has(entry.slotId)) {
+          latestBySlot.set(entry.slotId, d.factId);
+        }
+      }
+    }
+
+    for (const [slotId, deliveryId] of latestBySlot) {
+      const slotFacts = verdicts.filter(
+        (v): v is VerdictFact & { readonly target: Extract<VerdictFact['target'], { readonly scope: 'slot' }> } =>
+          v.target.scope === 'slot' && v.target.deliveryId === deliveryId && v.target.slotId === slotId,
+      );
+      const groups = new Map<string, {
+        readonly unitId: string;
+        readonly objectiveId?: ObjectiveId;
+        readonly facts: VerdictFact[];
+      }>();
+      for (const f of slotFacts) {
+        const gk = JSON.stringify([f.target.unitId, f.target.objectiveId ?? null]);
+        const g = groups.get(gk);
+        if (g) g.facts.push(f);
+        else groups.set(gk, { unitId: f.target.unitId, ...(f.target.objectiveId ? { objectiveId: f.target.objectiveId } : {}), facts: [f] });
+      }
+
+      let hasAutoVerdict = false;
+      let autoOrSelfUnitId: string | undefined;
+      let anyManualUnitId: string | undefined;
+      const manualTargetEntries: { readonly maxRunSeq: number; readonly latestManual: VerdictFact; readonly group: TeacherManualTargetGroup }[] = [];
+      const casByGroupKey = new Map<string, number>();
+
+      for (const [gk, g] of groups) {
+        const latestCasRevision = g.facts.reduce((m, f) => Math.max(m, f.casRevision), 0);
+        casByGroupKey.set(gk, latestCasRevision);
+        const revokedIds = new Set(g.facts.flatMap((f) => (f.action === 'revoke' && f.revokedFactId ? [f.revokedFactId] : [])));
+        const activeAsserts = [...g.facts]
+          .filter((f) => f.action === 'assert' && !revokedIds.has(f.factId))
+          .sort((a, b) => a.casRevision - b.casRevision || a.runSeq - b.runSeq);
+        if (g.facts.some((f) => f.lane === 'auto' || f.isSelfAuthored)) autoOrSelfUnitId ??= g.unitId;
+        if (g.facts.some((f) => f.lane === 'manual' && !f.isSelfAuthored)) anyManualUnitId ??= g.unitId;
+        if (activeAsserts.some((f) => f.lane === 'auto' && !f.isSelfAuthored)) hasAutoVerdict = true;
+        const activeManual = activeAsserts.filter((f) => f.lane === 'manual' && !f.isSelfAuthored);
+        if (activeManual.length > 0) {
+          const latestManual = activeManual.at(-1)!;
+          manualTargetEntries.push({
+            maxRunSeq: latestManual.runSeq,
+            latestManual,
+            group: {
+              unitId: g.unitId,
+              ...(g.objectiveId ? { objectiveId: g.objectiveId } : {}),
+              latestCasRevision,
+              activeManualFactIds: activeManual.map((f) => f.factId),
+            },
+          });
+        }
+      }
+
+      manualTargetEntries.sort((a, b) => a.maxRunSeq - b.maxRunSeq);
+      const projectedUnitId = projectedNode?.feedback?.unitVerdicts?.find(
+        (u) => u.target.scope === 'slot' && u.target.deliveryId === deliveryId && u.target.slotId === slotId,
+      )?.target.unitId;
+      const defaultUnitId = autoOrSelfUnitId ?? projectedUnitId ?? anyManualUnitId ?? `auto_${slotId}`;
+      const defaultUnitLatestCasRevision = casByGroupKey.get(JSON.stringify([defaultUnitId, null])) ?? 0;
+      const winningManual = manualTargetEntries.at(-1)?.latestManual;
+
+      out[`${deliveryId}:${slotId}`] = {
+        defaultUnitId,
+        defaultUnitLatestCasRevision,
+        manualTargets: manualTargetEntries.map((e) => e.group),
+        outcome: winningManual?.outcome ?? null,
+        rationale: winningManual?.rationale ?? null,
+        hasAutoVerdict,
+      };
+    }
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
 }

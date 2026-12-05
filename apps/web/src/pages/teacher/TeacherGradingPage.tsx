@@ -1,9 +1,10 @@
+import { QueryClientContext } from "@tanstack/react-query";
 import {
   type TeacherAttemptDetailData,
   teacherAttemptDetailDataSchema,
 } from "@tutor/contract";
 import { ArrowLeft } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useParams } from "react-router";
 import { z } from "zod";
 import { ErrorState } from "@/components/patterns/ErrorState";
@@ -11,6 +12,7 @@ import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useOptionalPortalRuntime } from "@/features/runtime/portal-runtime";
+import { invalidateMarkCaches } from "@/features/teacher-grading/mark-queries";
 import { KernelRunPage } from "@/kernel/KernelRunPage";
 
 type TeacherAttemptRouteState =
@@ -31,6 +33,7 @@ function TeacherAttemptDetailContent({
 }: {
   readonly attemptOrRunId: string | undefined;
 }) {
+  const queryClient = useContext(QueryClientContext);
   const runtime = useOptionalPortalRuntime();
   const dataHref = runtime ? runtime.routes.management("data") : "/t/data";
   const pendingQueueHref = runtime
@@ -135,6 +138,9 @@ function TeacherAttemptDetailContent({
       portal="teacher"
       runIdOverride={state.resolvedRunId}
       attemptMeta={state.meta}
+      onCommandComplete={
+        queryClient ? () => invalidateMarkCaches(queryClient) : undefined
+      }
       backHref={dataHref}
       backLabel="返回数据页"
       pendingQueueHref={pendingQueueHref}

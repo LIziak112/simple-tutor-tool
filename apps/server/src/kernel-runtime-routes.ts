@@ -41,7 +41,9 @@ import {
 import {
   inkArtifactRefSchema, prepareNativeSubmissionEvidence, submittedInkRefs, unwrapCommandCompanionInk,
 } from './host-submitted-evidence.js';
-import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
+import {
+  historicalSelfRevision, isRunSettled, readReleasedHistoricalReview, readTeacherManualVerdictState,
+} from './learning-review-projection.js';
 import type { MultiKernelHostBundle } from './multikernel-coordinator.js';
 import { effectiveOrderingQuestion, frozenOrderingReview } from './ordering-review-policy.js';
 import type { WrongPracticeService } from './wrong-practice-service.js';
@@ -336,14 +338,10 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     boot: Parameters<typeof readReleasedHistoricalReview>[3],
   ) {
     if (actor.hostMeta?.['role'] !== 'student' || boot.view.summary === undefined) return;
-    const nativeOrdering =
-      frozenOrderingReview(handle.app.kernel.engine.getRunAnchor(runId)) === true &&
-      boot.publicItems.some((item) => item.kind === 'ownclass.question.ordering');
-    if (!boot.spec.specId.startsWith('v2_frozen_') && !nativeOrdering) return;
-    const submitted = handle.app.kernel.store.db
-      .prepare('SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND student_id=? AND submitted_at IS NOT NULL')
-      .get(actor.namespaceId, runId, actor.principalId);
-    if (submitted) return readReleasedHistoricalReview(handle, actor, runId, boot);
+    const anchor = handle.app.kernel.engine.getRunAnchor(runId);
+    if (!anchor || anchor.namespaceId !== actor.namespaceId || anchor.learnerId !== actor.principalId) return;
+    if (!isRunSettled(handle.app.kernel.store.db, actor.namespaceId, runId, boot.view)) return;
+    return readReleasedHistoricalReview(handle, actor, runId, boot);
   }
 
   function getRunTombstone(actor: ActorContext, runId: RunId) {
@@ -752,6 +750,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
         : bootRes.value.view;
     const view = await projectPreSubmitHints(handle, auth.actor, rawRunId, baseView);
     const review = await releasedHistoricalReview(auth.actor, rawRunId, bootRes.value);
+    const teacherReview = await readTeacherManualVerdictState(handle, db, auth.actor, rawRunId, bootRes.value);
     const originErasureSeq = multiKernel.authorityStore.getRunOriginErasureSeq(rawRunId) ?? 0;
     if (
       !anchor ||
@@ -812,12 +811,13 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
               },
             }
           : {}),
-        ...(review
+        ...(review && (spec.specId.startsWith('v2_frozen_') || Object.keys(review.publicFeedback).length > 0)
           ? {
               historicalReview: review.publicFeedback,
               ...(Object.keys(review.orderingReferences).length ? { orderingReferences: review.orderingReferences } : {}),
             }
           : {}),
+        ...(teacherReview ? { teacherReview } : {}),
       },
     });
   });

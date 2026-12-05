@@ -161,6 +161,8 @@ export function KernelRunPage({
             publicItems={publicItemMap}
             client={client}
             initialView={state.data.initialView}
+            teacherReview={state.data.teacherReview}
+            onCommandComplete={onCommandComplete}
             attemptMeta={attemptMeta}
             backHref={resolvedBackHref}
             backLabel={backLabel}

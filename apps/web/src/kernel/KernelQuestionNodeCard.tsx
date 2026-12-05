@@ -315,7 +315,7 @@ export function KernelQuestionNodeCard({
         <QuestionEvidenceStatus idx={idx} evidence={evidence} showSealedScratch={flags.showSealedScratch} evidenceError={Boolean(shared.submittedEvidence.error)} />
         <KernelCloudDraftBanners nodeId={nodeSpec.nodeId} readOnly={shared.readOnly} cloudDrafts={shared.drafts.cloudDrafts} />
         <KernelOrderingSelfReviewSection nodeId={nodeSpec.nodeId} primarySlotId={primarySlot.slotId} primaryItem={primaryItem} nodeView={nodeView} reference={shared.orderingMap?.[nodeSpec.nodeId]} selfReview={shared.reviewMap?.[nodeSpec.nodeId]} pendingKeys={shared.pendingKeys} onSaveOrderingReview={shared.onSaveOrderingReview} />
-        <KernelNodeFeedbackSection nodeSpec={nodeSpec} nodeView={nodeView} primarySlot={primarySlot} primaryItem={primaryItem} publicItems={shared.publicItems} outcomeBadge={outcomeBadge} />
+        <KernelNodeFeedbackSection nodeSpec={nodeSpec} nodeView={nodeView} primarySlot={primarySlot} primaryItem={primaryItem} publicItems={shared.publicItems} outcomeBadge={outcomeBadge} reviewEntry={shared.reviewMap?.[nodeSpec.nodeId]} />
         <QuestionActionBar readOnly={shared.readOnly} canWrite={flags.canWrite} canAmendWithOpenAttempt={flags.canAmendOpen} canHint={flags.canHint} isHintPending={shared.pendingKeys.has(`hint:${nodeSpec.nodeId}`)} isSubmitPending={isSubmitPending} onRequestHint={() => void shared.onRequestHint(nodeSpec.nodeId)} onSubmit={() => void shared.onSubmitOrAmendNode(nodeSpec)} />
       </div>
       <ToolSurfaceHost<KernelToolExtra> mount="floating-panel" registry={SHARED_TOOL_REGISTRY} controller={shared.toolController} placement={shared.effectivePlacement} context={toolCtx} extra={toolExtra} className={cls.floating} />

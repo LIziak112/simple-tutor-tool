@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { AnalyticsFocusCard } from "@tutor/contract";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
@@ -62,21 +63,25 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function renderRoute(path: string) {
+function renderRoute(path: string, queryClient?: QueryClient, portal: "teacher" | "personal" = "teacher") {
   const runtime = createTestRuntime({
-    portal: "teacher", view: "management", subject: { type: "teacher", id: "focus_owner" },
-    routes: createPortalRoutes("teacher"),
+    portal,
+    view: "management",
+    subject: { type: "teacher", id: "focus_owner" },
+    routes: createPortalRoutes(portal),
   });
-  return render(
+  const tree = (
     <TestPortalProvider runtime={runtime}>
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route path="/t/insights" element={<FocusCard focus={focus} />} />
           <Route path="/t/data/attempts/:id" element={<TeacherGradingPage />} />
+          <Route path="/p/manage/data/attempts/:id" element={<TeacherGradingPage />} />
         </Routes>
       </MemoryRouter>
-    </TestPortalProvider>,
+    </TestPortalProvider>
   );
+  return render(queryClient ? <QueryClientProvider client={queryClient}>{tree}</QueryClientProvider> : tree);
 }
 
 async function expectSecondQuestionFocused() {
@@ -186,5 +191,440 @@ describe("teacher grading route focus target", () => {
       `/api/teacher/attempts/${attemptId}`,
       `/api/kernel/runs/${detailRunId}/bootstrap`,
     ]);
+  });
+});
+
+describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained revoke", () => {
+  it("writes rationale on subjective assert, updates via 保存评语, and chains revoke with dynamically incremented expectedRevision", async () => {
+    const subjRunId = "run_subj_comment";
+    const nodeId = "an_subj_1";
+    const deliveryId = "del_subj_1";
+    const commands: Record<string, unknown>[] = [];
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    const baseNode = {
+      allowedCommands: ["record_verdict"],
+      hasPendingEval: false,
+      attempts: [{
+        attemptNo: 1,
+        deliveries: [{
+          factId: deliveryId,
+          entries: [{ slotId: "response", payload: { kind: "scalar", value: "任取 x1 < x2 作差" } }],
+        }],
+      }],
+    };
+
+    let revokeStep = 0;
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      const { pathname } = new URL(input, "http://localhost");
+      if (pathname === `/api/teacher/attempts/${subjRunId}`) return Response.json({}, { status: 404 });
+      if (pathname === `/api/kernel/runs/${subjRunId}/bootstrap`) {
+        return Response.json({
+          ok: true,
+          value: {
+            runId: subjRunId,
+            spec: {
+              nodes: [{ nodeId, materialRefs: [], slots: [{ slotId: "response", itemRef: { itemId: nodeId, version: "1.0.0" } }] }],
+            },
+            publicItems: [{
+              itemId: nodeId,
+              version: "1.0.0",
+              kind: "ownclass.question.response",
+              publicPayload: { type: "response", id: "q_subj", stemMd: "证明函数单调性", knowledge: ["函数"], difficulty: 2, hintCount: 0 },
+            }],
+            initialView: {
+              runId: subjRunId,
+              nodes: { [nodeId]: { ...baseNode, feedback: { unitVerdicts: [] } } },
+            },
+            teacherReview: {
+              [`${deliveryId}:response`]: {
+                defaultUnitId: "auto_response",
+                defaultUnitLatestCasRevision: 0,
+                manualTargets: [],
+                outcome: null,
+                rationale: null,
+                hasAutoVerdict: false,
+              },
+            },
+          },
+        });
+      }
+      if (pathname === `/api/kernel/runs/${subjRunId}/commands`) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        commands.push(body);
+        if (body.action === "assert") {
+          const isFirst = commands.filter((c) => c.action === "assert").length === 1;
+          const cas = isFirst ? 1 : 2;
+          const fid = isFirst ? "vrd_1" : "vrd_2";
+          return Response.json({
+            ok: true,
+            value: {
+              fact: { factId: fid, casRevision: cas },
+              view: {
+                runId: subjRunId,
+                nodes: {
+                  [nodeId]: {
+                    ...baseNode,
+                    feedback: {
+                      verdictFields: { outcome: "correct", score: 1 },
+                      unitVerdicts: [{
+                        target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+                        outcome: "correct",
+                        score: 1,
+                        winningLane: "manual",
+                        winningFactId: fid,
+                        latestCasRevision: cas,
+                        rationale: body.rationale,
+                      }],
+                    },
+                  },
+                },
+              },
+            },
+          });
+        }
+        revokeStep += 1;
+        const nextCas = revokeStep === 1 ? 3 : 4;
+        const stillManual = revokeStep === 1;
+        return Response.json({
+          ok: true,
+          value: {
+            fact: { factId: `vrd_rev_${revokeStep}`, casRevision: nextCas },
+            view: {
+              runId: subjRunId,
+              nodes: {
+                [nodeId]: {
+                  ...baseNode,
+                  feedback: stillManual
+                    ? {
+                        verdictFields: { outcome: "correct", score: 1 },
+                        unitVerdicts: [{
+                          target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+                          outcome: "correct",
+                          score: 1,
+                          winningLane: "manual",
+                          winningFactId: "vrd_1",
+                          latestCasRevision: nextCas,
+                          rationale: "初评：推理严谨",
+                        }],
+                      }
+                    : { unitVerdicts: [] },
+                },
+              },
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected request: ${pathname}`);
+    });
+
+    renderRoute(`/t/data/attempts/${subjRunId}`, queryClient);
+    const section = await screen.findByText("证明函数单调性").then((el) => el.closest("section")!);
+
+    const commentBox = within(section).getByLabelText("教师评语（选填）");
+    fireEvent.change(commentBox, { target: { value: "  初评：推理严谨  " } });
+    fireEvent.click(within(section).getByRole("button", { name: "判对（人工 · 1 分）" }));
+
+    await waitFor(() => expect(commands).toHaveLength(1));
+    expect(commands[0]).toMatchObject({
+      kind: "record_verdict",
+      action: "assert",
+      lane: "manual",
+      expectedRevision: "append_only",
+      outcome: "correct",
+      score: 1,
+      rationale: "初评：推理严谨",
+      target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+    });
+    expect(await within(section).findByRole("button", { name: "撤回人工批改" })).toBeVisible();
+    expect(within(within(section).getByRole("region", { name: "已存评语" })).getByText("初评：推理严谨")).toBeVisible();
+    expect(within(section).queryByRole("button", { name: "保存评语" })).toBeNull();
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["teacher", "pending-marks"] });
+
+    fireEvent.change(commentBox, { target: { value: "复评：补充边界说明" } });
+    const saveCommentBtn = await within(section).findByRole("button", { name: "保存评语" });
+    fireEvent.click(saveCommentBtn);
+
+    await waitFor(() => expect(commands).toHaveLength(2));
+    expect(commands[1]).toMatchObject({
+      kind: "record_verdict",
+      action: "assert",
+      lane: "manual",
+      expectedRevision: "append_only",
+      outcome: "correct",
+      score: 1,
+      rationale: "复评：补充边界说明",
+    });
+    await waitFor(() => expect(within(within(section).getByRole("region", { name: "已存评语" })).getByText("复评：补充边界说明")).toBeVisible());
+
+    fireEvent.click(within(section).getByRole("button", { name: "撤回人工批改" }));
+    await waitFor(() => expect(commands).toHaveLength(4));
+    expect(commands[2]).toMatchObject({
+      kind: "record_verdict",
+      action: "revoke",
+      revokedFactId: "vrd_2",
+      expectedRevision: 2,
+    });
+    expect(commands[3]).toMatchObject({
+      kind: "record_verdict",
+      action: "revoke",
+      revokedFactId: "vrd_1",
+      expectedRevision: 3,
+    });
+    await waitFor(() => expect(within(section).getByText("待人工批改")).toBeVisible());
+    expect(within(section).queryByRole("button", { name: "撤回人工批改" })).toBeNull();
+  });
+
+  it("overrides an objective auto verdict with comment and restores auto outcome on revoke", async () => {
+    const objRunId = "run_obj_override";
+    const nodeId = "an_obj_1";
+    const deliveryId = "del_obj_1";
+    const commands: Record<string, unknown>[] = [];
+
+    const baseNode = {
+      allowedCommands: ["record_verdict"],
+      hasPendingEval: false,
+      attempts: [{
+        attemptNo: 1,
+        deliveries: [{
+          factId: deliveryId,
+          entries: [{ slotId: "response", payload: { kind: "scalar", value: "B" } }],
+        }],
+      }],
+    };
+
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      const { pathname } = new URL(input, "http://localhost");
+      if (pathname === `/api/teacher/attempts/${objRunId}`) return Response.json({}, { status: 404 });
+      if (pathname === `/api/kernel/runs/${objRunId}/bootstrap`) {
+        return Response.json({
+          ok: true,
+          value: {
+            runId: objRunId,
+            spec: {
+              nodes: [{ nodeId, materialRefs: [], slots: [{ slotId: "response", itemRef: { itemId: nodeId, version: "1.0.0" } }] }],
+            },
+            publicItems: [{
+              itemId: nodeId,
+              version: "1.0.0",
+              kind: "ownclass.question.choice",
+              publicPayload: { ...question, id: "q_obj", stemMd: "客观题人工覆写", options: ["A", "B"], hintCount: 0 },
+            }],
+            initialView: {
+              runId: objRunId,
+              nodes: {
+                [nodeId]: {
+                  ...baseNode,
+                  feedback: {
+                    verdictFields: { outcome: "incorrect", score: 0 },
+                    unitVerdicts: [{
+                      target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+                      outcome: "incorrect",
+                      score: 0,
+                      winningLane: "auto",
+                      winningFactId: "vrd_auto_1",
+                      latestCasRevision: 1,
+                    }],
+                  },
+                },
+              },
+            },
+          },
+        });
+      }
+      if (pathname === `/api/kernel/runs/${objRunId}/commands`) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        commands.push(body);
+        if (body.action === "assert") {
+          return Response.json({
+            ok: true,
+            value: {
+              fact: { factId: "vrd_man_1", casRevision: 2 },
+              view: {
+                runId: objRunId,
+                nodes: {
+                  [nodeId]: {
+                    ...baseNode,
+                    feedback: {
+                      verdictFields: { outcome: "correct", score: 1 },
+                      unitVerdicts: [{
+                        target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+                        outcome: "correct",
+                        score: 1,
+                        winningLane: "manual",
+                        winningFactId: "vrd_man_1",
+                        latestCasRevision: 2,
+                        rationale: body.rationale,
+                      }],
+                    },
+                  },
+                },
+              },
+            },
+          });
+        }
+        return Response.json({
+          ok: true,
+          value: {
+            fact: { factId: "vrd_rev_obj", casRevision: 3 },
+            view: {
+              runId: objRunId,
+              nodes: {
+                [nodeId]: {
+                  ...baseNode,
+                  feedback: {
+                    verdictFields: { outcome: "incorrect", score: 0 },
+                    unitVerdicts: [{
+                      target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+                      outcome: "incorrect",
+                      score: 0,
+                      winningLane: "auto",
+                      winningFactId: "vrd_auto_1",
+                      latestCasRevision: 3,
+                    }],
+                  },
+                },
+              },
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected request: ${pathname}`);
+    });
+
+    renderRoute(`/t/data/attempts/${objRunId}`);
+    const section = await screen.findByText("客观题人工覆写").then((el) => el.closest("section")!);
+    expect(within(section).queryByRole("button", { name: "撤回人工批改" })).toBeNull();
+
+    fireEvent.change(within(section).getByLabelText("教师评语（选填）"), { target: { value: "勘误给分" } });
+    fireEvent.click(within(section).getByRole("button", { name: "判对（人工 · 1 分）" }));
+    await waitFor(() => expect(commands).toHaveLength(1));
+    expect(await within(section).findByRole("button", { name: "撤回人工批改" })).toBeVisible();
+
+    fireEvent.click(within(section).getByRole("button", { name: "撤回人工批改" }));
+    await waitFor(() => expect(commands).toHaveLength(2));
+    expect(commands[1]).toMatchObject({
+      kind: "record_verdict",
+      action: "revoke",
+      revokedFactId: "vrd_man_1",
+      expectedRevision: 2,
+    });
+    await waitFor(() => expect(within(section).getByText(/已判错/)).toBeVisible());
+    expect(within(section).queryByRole("button", { name: "撤回人工批改" })).toBeNull();
+  });
+
+  it("supports personal management portal grading and revoke when unitVerdicts is undefined", async () => {
+    const pRunId = "run_personal_manage";
+    const nodeId = "an_p_1";
+    const deliveryId = "del_p_1";
+    const commands: Record<string, unknown>[] = [];
+
+    const baseNode = {
+      allowedCommands: ["record_verdict"],
+      hasPendingEval: false,
+      attempts: [{
+        attemptNo: 1,
+        deliveries: [{
+          factId: deliveryId,
+          entries: [{ slotId: "response", payload: { kind: "scalar", value: "自学答案" } }],
+        }],
+      }],
+    };
+
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      const { pathname } = new URL(input, "http://localhost");
+      if (pathname === `/api/teacher/attempts/${pRunId}`) return Response.json({}, { status: 404 });
+      if (pathname === `/api/kernel/runs/${pRunId}/bootstrap`) {
+        return Response.json({
+          ok: true,
+          value: {
+            runId: pRunId,
+            spec: {
+              nodes: [{ nodeId, materialRefs: [], slots: [{ slotId: "response", itemRef: { itemId: nodeId, version: "1.0.0" } }] }],
+            },
+            publicItems: [{
+              itemId: nodeId,
+              version: "1.0.0",
+              kind: "ownclass.question.response",
+              publicPayload: { type: "response", id: "q_p", stemMd: "个人管理端主观题", knowledge: [], difficulty: 1, hintCount: 0 },
+            }],
+            initialView: {
+              runId: pRunId,
+              nodes: {
+                [nodeId]: {
+                  ...baseNode,
+                  feedback: { verdictFields: { outcome: "correct", score: 1 } },
+                },
+              },
+            },
+            teacherReview: {
+              [`${deliveryId}:response`]: {
+                defaultUnitId: "auto_response",
+                defaultUnitLatestCasRevision: 1,
+                manualTargets: [{
+                  unitId: "auto_response",
+                  latestCasRevision: 1,
+                  activeManualFactIds: ["vrd_p_1"],
+                }],
+                outcome: "correct",
+                rationale: "个人复盘备注",
+                hasAutoVerdict: false,
+              },
+            },
+          },
+        });
+      }
+      if (pathname === `/api/kernel/runs/${pRunId}/commands`) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        commands.push(body);
+        if (body.action === "revoke") {
+          return Response.json({
+            ok: true,
+            value: {
+              fact: { factId: "vrd_p_rev", casRevision: 2 },
+              view: {
+                runId: pRunId,
+                nodes: { [nodeId]: { ...baseNode, feedback: {} } },
+              },
+            },
+          });
+        }
+        return Response.json({
+          ok: true,
+          value: {
+            fact: { factId: "vrd_p_2", casRevision: 3 },
+            view: {
+              runId: pRunId,
+              nodes: { [nodeId]: { ...baseNode, feedback: { verdictFields: { outcome: "incorrect", score: 0 } } } },
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected request: ${pathname}`);
+    });
+
+    renderRoute(`/p/manage/data/attempts/${pRunId}`, undefined, "personal");
+    const section = await screen.findByText("个人管理端主观题").then((el) => el.closest("section")!);
+    expect(within(section).getByLabelText("教师评语（选填）")).toHaveValue("个人复盘备注");
+    fireEvent.click(within(section).getByRole("button", { name: "撤回人工批改" }));
+
+    await waitFor(() => expect(commands).toHaveLength(1));
+    expect(commands[0]).toMatchObject({
+      kind: "record_verdict",
+      action: "revoke",
+      revokedFactId: "vrd_p_1",
+      expectedRevision: 1,
+    });
+    await waitFor(() => expect(within(section).getByText("待人工批改")).toBeVisible());
+
+    fireEvent.click(within(section).getByRole("button", { name: "判错（人工 · 0 分）" }));
+    await waitFor(() => expect(commands).toHaveLength(2));
+    expect(commands[1]).toMatchObject({
+      kind: "record_verdict",
+      action: "assert",
+      outcome: "incorrect",
+      target: { scope: "slot", deliveryId, slotId: "response", unitId: "auto_response" },
+    });
   });
 });

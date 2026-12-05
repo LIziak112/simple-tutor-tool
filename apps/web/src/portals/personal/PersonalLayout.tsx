@@ -2,6 +2,7 @@ import type { StudentMeData, TeacherInfo } from "@tutor/contract";
 import {
   ArrowLeftRight,
   BookOpenCheck,
+  ClipboardCheck,
   LayoutDashboard,
   Loader2,
   LogOut,
@@ -39,6 +40,7 @@ import { StudentWorkspaceContext } from "@/features/student/student-workspace-la
 import { useLearnerBindings } from "@/features/student/use-learner-bindings";
 import { useStudentTheme } from "@/features/student/use-student-theme";
 import { AiQueueButton } from "@/features/student-ai/AiQueueButton";
+import { usePendingMarks } from "@/features/teacher-grading/mark-queries";
 import {
   SettingsNavigationProvider,
   useSettingsNavigation,
@@ -84,13 +86,18 @@ function PersonalLearningBindings({
 
 function PersonalManagementBindings({
   id,
-  children,
+  renderShell,
 }: {
   readonly id: string;
-  readonly children: ReactNode;
+  readonly renderShell: (
+    onOpenMemo?: (() => void) | undefined,
+    pendingCount?: number,
+  ) => ReactNode;
 }) {
   useBindInkProfiles("teacher", id);
-  return <>{children}</>;
+  const pendingMarks = usePendingMarks({});
+  const pendingCount = pendingMarks.data?.marks.length ?? 0;
+  return <>{renderShell(undefined, pendingCount)}</>;
 }
 
 function LearningMemoTopbarTrigger() {
@@ -185,7 +192,10 @@ function PersonalLayoutContent() {
   const isLearningWorkspace = view === "learning" && workspace;
   const content = <Outlet key={key} />;
 
-  const renderShell = (onOpenMemo?: (() => void) | undefined) => (
+  const renderShell = (
+    onOpenMemo?: (() => void) | undefined,
+    pendingCount = 0,
+  ) => (
     <UnifiedAppShell
       portal="personal"
       view={view}
@@ -197,6 +207,11 @@ function PersonalLayoutContent() {
       rootClassName={view === "management" ? "teacher-theme" : undefined}
       brandHref={routes.learning("home")}
       fallbackPageTitle="个人学习空间"
+      badges={
+        view === "management" && pendingCount > 0
+          ? { "manage-data": pendingCount }
+          : undefined
+      }
       onGuardedNavigate={leave}
       onOpenMemo={onOpenMemo}
       mainClassName={
@@ -240,6 +255,15 @@ function PersonalLayoutContent() {
               <LearningMemoTopbarTrigger />
               <AiQueueButton />
             </>
+          ) : pendingCount > 0 ? (
+            <Link
+              to={routes.management("data/pending")}
+              aria-label={`待批主观题 ${pendingCount} 题`}
+              className="flex min-h-10 items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2.5 text-xs font-semibold text-amber-800 tabular-nums transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+            >
+              <ClipboardCheck aria-hidden className="size-3.5 shrink-0" />
+              <span>待批 {pendingCount}</span>
+            </Link>
           ) : null}
           <PersonalViewButton
             from={role}
@@ -306,8 +330,9 @@ function PersonalLayoutContent() {
   }
 
   return (
-    <PersonalManagementBindings id={teacher.data?.id ?? ""}>
-      {renderShell(undefined)}
-    </PersonalManagementBindings>
+    <PersonalManagementBindings
+      id={teacher.data?.id ?? ""}
+      renderShell={renderShell}
+    />
   );
 }
