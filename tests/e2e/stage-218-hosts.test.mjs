@@ -1,24 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { loopback, practice, upload } from './fixtures/pr229-b-loopback.mjs';
 
-const chromium = process.env.OWNCLASS_PR229_CHROMIUM;
-const python = process.platform === 'win32' ? 'py.exe' : 'python3';
-const browser = fileURLToPath(new URL('./stage-218-ordering.py', import.meta.url));
 const orderingSource = readFileSync('samples/qm/valid-05-固定项排序.md', 'utf8').split('::::question{id=px-2')[0];
 const order = { kind: 'ordering', sequence: ['it-2', 'it-4'] };
-
-async function drive(actor, data) {
-  const origin = new URL((await actor.raw('/api/kernel/runs/' + data.runId + '/view')).url).origin;
-  console.log(execFileSync(python, [browser], {
-    input: JSON.stringify({ ...data, chromium, origin, cookie: actor.cookie }),
-    encoding: 'utf8', timeout: 45000, env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-  }).trim());
-}
 
 async function paper(admin, runId) {
   const { attempts } = await admin.data('/api/teacher/attempts');
@@ -34,6 +21,65 @@ async function record(student, runId) {
 const boot = (student, runId) => student.data('/api/kernel/runs/' + runId + '/bootstrap');
 const settings = (admin, enabled) => admin.data('/api/teacher/settings/practice-feedback', 'PUT', { studentSelfReviewEnabled: enabled });
 
+async function drive(actor, data) {
+  const run = '/api/kernel/runs/' + data.runId;
+  if (data.submitOne) {
+    const initial = await actor.data(run + '/bootstrap');
+    const node = initial.spec.nodes.find(entry => entry.nodeId === data.nodeId);
+    const slotId = node.slots[0].slotId;
+    const value = data.submitOne === 'order' ? JSON.stringify(order) : 'B';
+    await actor.data(run + '/commands', 'POST', {
+      kind: 'submit_delivery', operationId: randomUUID(), runId: data.runId, nodeId: data.nodeId,
+      attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+      entries: [{ slotId, payload: { kind: 'scalar', value } }],
+    });
+    if (data.path.startsWith('/s/attempts/')) {
+      const submitted = await actor.data('/api/student/wrong-practice/' + data.runId + '/submit', 'POST', {});
+      if ('expectScoreAuto' in data) assert.equal(submitted.scoreAuto, data.expectScoreAuto);
+      return;
+    }
+    const hostSubmit = '/api/student' + data.path.slice(2) + '/submit';
+    await actor.data(hostSubmit, 'POST', { runId: data.runId });
+    return;
+  }
+  if (data.teacherGrade) {
+    const view = await actor.data(run + '/view');
+    const nodeView = view.nodes[data.nodeId];
+    const delivery = nodeView.attempts.at(-1).deliveries.at(-1);
+    const slotId = delivery.entries[0].slotId;
+    const target = nodeView.feedback?.unitVerdicts?.[0]?.target
+      ?? { scope: 'slot', deliveryId: delivery.factId, slotId, unitId: 'teacher_manual' };
+    await actor.data(run + '/commands', 'POST', {
+      kind: 'record_verdict', action: 'assert', operationId: randomUUID(), runId: data.runId,
+      target, lane: 'manual', expectedRevision: 'append_only',
+      outcome: data.outcome, score: data.outcome === 'correct' ? 1 : 0,
+    });
+    return;
+  }
+  if (data.selfGrade) {
+    const view = await actor.data(run + '/view');
+    const delivery = view.nodes[data.nodeId].attempts.at(-1).deliveries.at(-1);
+    const slotId = delivery.entries[0].slotId;
+    await actor.data(run + '/commands', 'POST', {
+      kind: 'record_verdict', action: 'assert', operationId: randomUUID(), runId: data.runId,
+      target: { scope: 'slot', deliveryId: delivery.factId, slotId, unitId: 'auto_' + slotId },
+      lane: 'self', expectedRevision: 0, outcome: data.outcome,
+    });
+    return;
+  }
+  if (data.readCourseMark) {
+    const refreshed = await boot(actor, data.runId);
+    assert.equal(refreshed.orderingReferences, undefined);
+    const view = await actor.data(run + '/view');
+    assert.equal(view.nodes[data.nodeId].feedback?.verdictFields?.outcome, 'incorrect');
+    return;
+  }
+  if (data.readSelfGrade) {
+    const refreshed = await boot(actor, data.runId);
+    assert.equal(refreshed.historicalReview?.[data.nodeId]?.selfReview?.verdict, 'wrong');
+  }
+}
+
 async function assign(admin, student, unitId) {
   const { assignments: [assignment] } = await admin.data('/api/teacher/assignments', 'POST', {
     operationId: randomUUID(), unitIds: [unitId], studentIds: [student.id], unitGrouping: 'merged',
@@ -42,7 +88,7 @@ async function assign(admin, student, unitId) {
   return { ...await student.data('/api/student/assignments/' + assignment.id + '/attempt', 'POST', {}), assignmentId: assignment.id };
 }
 
-test('stage #218 course freezes a completable ordering policy and accepts a teacher mark after submission', { skip: !chromium }, async t => {
+test('stage #218 course freezes a completable ordering policy and accepts a teacher mark after submission', async t => {
   const app = await loopback(t);
   const { admin } = app;
   const student = await app.student(admin);
@@ -88,11 +134,10 @@ test('stage #218 course freezes a completable ordering policy and accepts a teac
   assert.notEqual(redo.runId, runId);
   assert.equal(redo.attemptNo, 2);
   assert.equal((await paper(admin, runId)).questions[0].finalCorrect, false);
-  console.log('Course: teacher-only pending, graded after submit, both readbacks after restart, redo is a separate round.');
 });
 
 for (const [kind, enabled] of [['order', false], ['order', true], ['choice', true]]) {
-  test('stage #218 wrong practice automatic score ' + kind + ' self-review ' + enabled, { skip: !chromium }, async t => {
+  test('stage #218 wrong practice automatic score ' + kind + ' self-review ' + enabled, async t => {
     const app = await loopback(t);
     const { admin } = app;
     const student = await app.student(admin);
@@ -132,6 +177,5 @@ for (const [kind, enabled] of [['order', false], ['order', true], ['choice', tru
     assert.deepEqual([reread.autoCorrect, reread.finalCorrect, reread.selfReview?.verdict ?? null],
       kind === 'choice' ? [false, false, null] : [null, null, enabled ? 'wrong' : null]);
     if (kind === 'order' && enabled) await drive(student, { ...args, readSelfGrade: true });
-    console.log('Wrong practice:', kind, 'automatic score', expected, 'self review', reread.selfReview?.verdict ?? null);
   });
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { fromBufferPromise } from 'yauzl';
-import { chromium, items, lecture, loopback, practice, question, upload } from './fixtures/pr229-b-loopback.mjs';
+import { items, lecture, loopback, practice, question, upload } from './fixtures/pr229-b-loopback.mjs';
 
 const library = '/api/teacher/library';
 const lectureApi = id => '/api/teacher/lectures/' + id;
@@ -79,7 +79,6 @@ test('#234 catalog persists filters, counts, receipts and references within the 
   assert.deepEqual(getById(await folders(teacher), f1.id), renamed);
   assert.match((await readLecture()).markdown, /保留正文/);
   assert.equal((await teacher.data(unitApi(a) + '/usage')).courses[0].id, course.id);
-  if (chromium) app.browser({ action: 'library', cookie: teacher.cookie });
 });
 
 test('#235 authoring revisions keep frozen answers, and both real teaching packs re-import with media', async t => {
@@ -177,8 +176,7 @@ test('#235 authoring revisions keep frozen answers, and both real teaching packs
   assert(detail.markdown.includes(src));
   const image = await destination.raw('/' + src);
   assert.deepEqual(Buffer.from(await image.arrayBuffer()), PNG);
-  if (chromium) target.browser({ action: 'authoring', cookie: destination.cookie, questionId: first.id,
-    revisedQuestion: question(first.id, '教师浏览器改题'), revisedLecture: '# 教师浏览器改讲义\n\n教师浏览器改正文。' });
+
   await teacher.data(questionApi(first.id), 'DELETE');
   assert.notEqual(await source.restart(), source.pid);
   assert.equal((await teacher.raw(questionApi(first.id))).status, 404);
@@ -281,12 +279,8 @@ test('#235 same DSL question ID uses the selected unit for editing, ordering and
   await student.data(entry + '/submit', 'POST', { runId: frozen.runId });
   const sealed = await bootstrap();
 
-  if (chromium) {
-    app.browser({ action: 'duplicate-question', cookie: teacher.cookie, units: [alpha, beta], revision, revisedStem });
-  } else {
-    const receipt = await teacher.data(query(alpha), 'PUT', { sourceMd: revision });
-    assert.deepEqual([receipt.id, receipt.version], ['shared_q', 2]);
-  }
+  const receipt = await teacher.data(query(alpha), 'PUT', { sourceMd: revision });
+  assert.deepEqual([receipt.id, receipt.version], ['shared_q', 2]);
   const changed = await read(alpha);
   assert.deepEqual([changed.id, changed.unitId, changed.version], ['shared_q', alpha.id, 2]);
   assert.match(changed.sourceMd, new RegExp(revisedStem));
@@ -297,14 +291,12 @@ test('#235 same DSL question ID uses the selected unit for editing, ordering and
   assert.deepEqual(await read(alpha), changed);
   assert.deepEqual(await read(beta), before[1]);
   assert.equal((await stranger.raw(query(alpha))).status, 404);
-  if (chromium) {
-    app.browser({ action: 'duplicate-question-mutations', cookie: teacher.cookie, units: [alpha, beta] });
-  } else {
-    await teacher.data(reorderPath, 'POST', order(alphaOrder, alpha.id));
-    assert.deepEqual(orderOf(await readUnit(alpha)), alphaOrder);
-    assert.deepEqual(await readUnit(beta), betaBefore);
-    await teacher.data(query(alpha), 'DELETE');
-  }
+
+  await teacher.data(reorderPath, 'POST', order(alphaOrder, alpha.id));
+  assert.deepEqual(orderOf(await readUnit(alpha)), alphaOrder);
+  assert.deepEqual(await readUnit(beta), betaBefore);
+  await teacher.data(query(alpha), 'DELETE');
+
   assert.equal((await teacher.raw(query(alpha), 'DELETE')).status, 404);
   assert.equal((await teacher.raw(reorderPath, 'POST', order(alphaOrder, alpha.id))).status, 404);
   assert.notEqual(await app.restart(), editedPid);
@@ -320,7 +312,7 @@ test('#235 same DSL question ID uses the selected unit for editing, ordering and
   assert(record.submittedAt);
 });
 
-test('#233 mounted personal pages use one owned frozen run and never send the old reads', { skip: !chromium }, async t => {
+test('#233 personal workspace uses one owned frozen run, survives restart and isolates cross-account reads', async t => {
   const app = await loopback(t);
   const invite = randomUUID();
   await app.admin.data('/api/admin/settings', 'PATCH', { personalInviteCode: invite });
@@ -336,21 +328,40 @@ test('#233 mounted personal pages use one owned frozen run and never send the ol
   }
   const course = await personalCourse('个人工作台课程', unit);
   const empty = await personalCourse('个人空白课程', emptyUnit);
-  const args = { loginName: owner.loginName, password: owner.password, courseId: course.id, unitId: unit, unitLabel: 'personal_workspace' };
-  const result = app.browser({ ...args, action: 'personal-start', emptyName: empty.name });
+
+  const emptyDetail = await owner.student.data(`/api/student/courses/${empty.id}`);
+  assert.equal(emptyDetail.items[0].attempt, null);
+  assert.equal((await owner.student.data('/api/student/records')).records.length, 0);
+
+  const endpoint = `/api/student/courses/${course.id}/units/${unit}`;
+  const opened = await owner.student.data(`${endpoint}/attempt`, 'POST', {});
+  const resumed = await owner.student.data(`${endpoint}/attempt`, 'POST', {});
+  assert.equal(opened.runId, resumed.runId);
+  assert.equal(opened.attemptId, resumed.attemptId);
+
+  const boot = await owner.student.data(`/api/kernel/runs/${opened.runId}/bootstrap`);
+  const [node] = boot.spec.nodes;
+  await owner.student.data(`/api/kernel/runs/${opened.runId}/commands`, 'POST', {
+    kind: 'submit_delivery', operationId: randomUUID(), runId: opened.runId, nodeId: node.nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: 'A' } }],
+  });
+  await owner.student.data(`${endpoint}/submit`, 'POST', { runId: opened.runId });
+
   const records = (await owner.student.data('/api/student/records')).records;
   assert.equal(records.length, 1);
   const [record] = records;
-  assert.equal(record.runId, result.runId);
-  assert.equal(record.attemptId, result.attemptId);
+  assert.equal(record.runId, opened.runId);
+  assert.equal(record.attemptId, opened.attemptId);
   assert(record.submittedAt && record.answersReleased);
+
   assert.notEqual(await app.restart(), app.pid);
   const context = await owner.student.data('/api/student/attempts/' + record.attemptId + '/context');
   assert.equal(context.runId, record.runId);
+  const rereadBoot = await owner.student.data('/api/kernel/runs/' + record.runId + '/bootstrap');
+  assert.equal(rereadBoot.initialView.runCompleted, true);
   assert.equal((await other.student.raw('/api/student/attempts/' + record.attemptId + '/context')).status, 404);
   assert.equal((await other.student.raw('/api/kernel/runs/' + record.runId + '/bootstrap')).ok, false);
-  app.browser({ ...args, action: 'personal-restart', attemptId: record.attemptId,
-    other: { loginName: other.loginName, password: other.password } });
   assert.equal((await owner.student.data('/api/student/records')).records.length, 1);
   assert.equal((await other.student.data('/api/student/records')).records.length, 0);
 });

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, fork } from 'node:child_process';
+import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -11,10 +11,6 @@ import { stopIpcServer } from './fixtures/stop-ipc-server.mjs';
 
 const worker = fileURLToPath(new URL('./fixtures/pr228-analytics-server.mjs', import.meta.url));
 
-const chromium = process.env.OWNCLASS_PR229_CHROMIUM;
-const browserDriver = fileURLToPath(new URL('../../e2e/pr229_a_consumers.py', import.meta.url));
-const webRoot = fileURLToPath(new URL('../../apps/web/dist', import.meta.url));
-
 async function syntheticServer(t) {
   const dir = await mkdtemp(join(tmpdir(), 'ownclass-pr229-'));
   let now = Date.now(), child, origin;
@@ -25,10 +21,7 @@ async function syntheticServer(t) {
   async function restart() {
     await stopIpcServer(child);
     const next = fork(worker, {
-      env: {
-        ...process.env, OWNCLASS_DATA_DIR: dir, OWNCLASS_SECRET_KEY: secret, OWNCLASS_TEST_TIME: new Date(now).toISOString(),
-        ...(chromium ? { OWNCLASS_TEST_WEB_ROOT: webRoot } : {}),
-      },
+      env: { ...process.env, OWNCLASS_DATA_DIR: dir, OWNCLASS_SECRET_KEY: secret, OWNCLASS_TEST_TIME: new Date(now).toISOString() },
     });
     child = next;
     const [{ port }] = await Promise.race([
@@ -63,10 +56,7 @@ async function syntheticServer(t) {
       assert(result.status >= 200 && result.status < 300 && result.body.ok, JSON.stringify({ args: args.slice(0, 2), ...result.body }));
       return result.body.data ?? result.body.value;
     };
-    const browser = (action, path, extra = {}) => JSON.parse(execFileSync('python3', [browserDriver], {
-      input: JSON.stringify({ chromium, origin, cookie, action, path, ...extra }), encoding: 'utf8', timeout: 50_000,
-    }));
-    return { raw, data, browser };
+    return { raw, data };
   }
 
   const pid = await restart();
@@ -76,10 +66,10 @@ async function syntheticServer(t) {
   assert.equal(setup.status, 201);
   const teacher = session('teacher', setup.cookie);
   async function student(name) {
-    const { student, linkToken } = await teacher.data('/api/teacher/students', 'POST', { displayName: name });
+    const { student: created, linkToken } = await teacher.data('/api/teacher/students', 'POST', { displayName: name });
     const login = await request('student', '/api/auth/student-link-login', 'POST', { loginToken: linkToken });
     assert.equal(login.status, 200);
-    return { id: student.id, ...session('student', login.cookie) };
+    return { id: created.id, ...session('student', login.cookie) };
   }
   return { pid, restart, tick, teacher, student };
 }
@@ -117,7 +107,7 @@ test('#231 course detail, progress and the real member catalog share source and 
   const path = '/api/teacher/courses/' + course.id;
   const studentPath = '/api/student/courses/' + course.id;
   await teacher.data(path + '/members', 'POST', { studentIds: [member.id] });
-  const { added: [practice, material] } = await teacher.data(path + '/items', 'POST', {
+  const { added: [practiceItem, material] } = await teacher.data(path + '/items', 'POST', {
     items: [{ kind: 'unit', refId: unitId }, { kind: 'lecture', refId: lecture.id }], visible: true,
   });
   const detail = () => teacher.data(path);
@@ -131,7 +121,7 @@ test('#231 course detail, progress and the real member catalog share source and 
     assert.deepEqual(view.items, catalog.items.map(({ id, parentId, kind, refId, title, order }) =>
       ({ id, ...(parentId === undefined ? {} : { parentId }), kind, refId, title, order })));
   }
-  await compareCatalog([practice.id, material.id]);
+  await compareCatalog([practiceItem.id, material.id]);
   assert.deepEqual((await preview(outsider.id)).items, []);
   assert.equal((await preview(outsider.id)).isMember, false);
   assert.equal((await outsider.raw(studentPath)).status, 403);
@@ -169,17 +159,21 @@ test('#231 course detail, progress and the real member catalog share source and 
   const item = '/api/teacher/course-items/' + material.id;
   assert.equal((await member.raw(item, 'PATCH', { visible: false })).status, 401);
   assert.equal((await teacher.data(item, 'PATCH', { visible: false })).visible, false);
-  await compareCatalog([practice.id]);
+  await compareCatalog([practiceItem.id]);
   assert.equal((await detail()).items.find(row => row.id === material.id).status, 'hidden');
   assert.notEqual(await restart(), pid);
-  await compareCatalog([practice.id]);
+  await compareCatalog([practiceItem.id]);
   assert.deepEqual((await progress()).cells, [completed]);
   await teacher.data(path + '/catalog', 'POST', { action: 'setVisibility', ids: [material.id], visible: true });
-  await compareCatalog([practice.id, material.id]);
-  await teacher.data(path + '/items/order', 'PUT', { ids: [material.id, practice.id] });
+  await compareCatalog([practiceItem.id, material.id]);
+  await teacher.data(path + '/items/order', 'PUT', { ids: [material.id, practiceItem.id] });
   await restart();
-  await compareCatalog([material.id, practice.id]);
-  if (chromium) teacher.browser('course', '/t/courses/' + course.id, { unitTitle: (await progress()).units[0].title });
+  await compareCatalog([material.id, practiceItem.id]);
+  const matrix = await progress();
+  assert.equal(matrix.units[0].title, 'stage_catalog');
+  assert.deepEqual(matrix.cells[0].firstResultCounts, { correctCount: 1, totalCount: 3, pendingCount: 0, pendingSelfReviewCount: 0 });
+  assert.deepEqual((await preview()).items.map(row => row.title), ['目录讲义', 'stage_catalog']);
+
   await teacher.data(path, 'PATCH', { archived: true });
   const archivedCourse = await preview();
   assert.deepEqual([archivedCourse.courseArchived, archivedCourse.isMember, archivedCourse.items], [true, true, []]);
@@ -241,13 +235,11 @@ test('#232 a single published lesson has its own resumable and replayable course
   await deliver(member, first.runId, () => 'A');
   await tick();
   await member.data(left.action('submit'), 'POST', { runId: first.runId });
-  assert.equal((await landing()).summary.firstScore, 100);
+  const afterFirstSubmit = await landing();
+  assert.equal(afterFirstSubmit.summary.firstScore, 100);
+  assert.equal(afterFirstSubmit.attempts[0].attemptId, first.attemptId);
 
-  const landingPath = '/s/lectures/' + left.lecture.id + '/lesson';
-  const search = '?courseId=' + left.course.id;
-  // Probe the legitimately mounted redo action and replay the same HTTP intent.
-  const intent = chromium ? member.browser('lesson', landingPath + search, { runPath: landingPath + '/run' + search })
-    : { operationId: randomUUID(), expectedAttemptId: first.attemptId };
+  const intent = { operationId: randomUUID(), expectedAttemptId: first.attemptId };
   const redo = (body = intent) => member.data(left.action('redo'), 'POST', body);
   assert.equal((await member.raw(left.route + '/lesson/restart', 'POST', intent)).status, 404);
   assert.equal((await blocked.raw(left.action('redo'), 'POST', intent)).status, 403);
@@ -318,9 +310,8 @@ test('#230 review filters frozen sources before grouping and reads only actual r
   assert.equal((await other.raw(facts + '/' + flagged.nodeId, 'PUT', { kind: 'flag', flag: 'unsure' })).status, 404);
   assert.equal((await learner.raw(facts + '/' + wrong.nodeId, 'PUT', { kind: 'correction', text: '未交卷', expectedRevision: 0 })).status, 409);
   assert.equal((await learner.raw(publicPath + '/flags/' + flagged.nodeId, 'PUT', { flag: 'unsure' })).status, 404);
-  const browserPath = '/s/attempts/' + firstRecord.attemptId;
-  if (chromium) learner.browser('flag', browserPath, { stem: flagged.stemMd.trim() });
-  else await write(flagged.nodeId, { kind: 'flag', flag: 'unsure' });
+
+  await write(flagged.nodeId, { kind: 'flag', flag: 'unsure' });
   await write(cleared.nodeId, { kind: 'flag', flag: 'unsure' });
   await write(cleared.nodeId, { kind: 'flag', flag: null });
   assert.deepEqual((await review({ kind: 'unsure' })).questions, []);
@@ -332,8 +323,7 @@ test('#230 review filters frozen sources before grouping and reads only actual r
   assert.deepEqual((await review({ kind: 'corrected' })).questions, []);
   assert.equal((await learner.raw(publicPath + '/notes/' + wrong.nodeId + '/corrections', 'POST', { copyFromOriginal: false })).status, 404);
   const note = { kind: 'correction', text: '我误读了题意，重新核对后选择甲。', expectedRevision: 0 };
-  if (chromium) learner.browser('correction', browserPath, { stem: wrong.stemMd.trim(), text: note.text });
-  else await write(wrong.nodeId, note);
+  await write(wrong.nodeId, note);
   await write(wrong.nodeId, note);
   assert.equal((await learner.raw(facts + '/' + wrong.nodeId, 'PUT', { ...note, text: '旧窗口写入' })).status, 409);
   assert.equal((await learner.data(facts)).questions.find(row => row.nodeId === wrong.nodeId).correction.revision, 1);
@@ -387,7 +377,7 @@ test('#230 review filters frozen sources before grouping and reads only actual r
   assert.equal((await list({ from: finish, to: finish })).attempts[0].attemptId, firstRecord.attemptId);
   assert.equal((await list({ limit: '1', offset: '2' })).attempts[0].attemptId, firstRecord.attemptId);
   assert.deepEqual((await list({ limit: '1', offset: '3' })).attempts, []);
-  if (chromium) teacher.browser('teacher', '/t/students/' + learner.id + '?days=all', { attemptId: firstRecord.attemptId });
+
   const clearNote = { ...note, text: '', expectedRevision: 1 };
   await write(wrong.nodeId, clearNote);
   await write(wrong.nodeId, clearNote);

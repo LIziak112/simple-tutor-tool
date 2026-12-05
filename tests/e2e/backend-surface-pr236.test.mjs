@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -13,9 +13,7 @@ import { listDirectives } from '@tutor/contract';
 import { LINT_RULES, renderPromptTemplateMarkdown, renderSpecMarkdown } from '@tutor/md-dsl';
 
 const specRoot = '/api/public/spec/';
-const chromium = process.env.OWNCLASS_PR229_CHROMIUM;
 const serverEntry = fileURLToPath(new URL('../../apps/server/dist/start.js', import.meta.url));
-const browserTest = fileURLToPath(new URL('../../e2e/pr236_import_spec.py', import.meta.url));
 const official = filename => readFile(new URL(`../../docs/dsl/${filename}`, import.meta.url), 'utf8');
 
 async function startProduct(dataDir, secret) {
@@ -66,7 +64,7 @@ async function mcp(origin, endpoint, token, read) {
   try { await read(client); } finally { await client.close(); }
 }
 
-test('#236 production DSL delivery from the generator, MCP and the import page', { timeout: 100_000 }, async t => {
+test('#236 production DSL delivery from the generator, MCP and public spec HTTP boundary', { timeout: 100_000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'ownclass-pr236-'));
   const secret = randomUUID() + randomUUID();
   let app;
@@ -129,9 +127,18 @@ test('#236 production DSL delivery from the generator, MCP and the import page',
     });
   });
 
-  await t.test('production import panel copies full materials offline and reports invalid deliveries', { skip: !chromium }, () => {
-    execFileSync('python3', [browserTest], {
-      input: JSON.stringify({ chromium, origin: app.origin, teacher, documents }), timeout: 75_000,
-    });
+  await t.test('public spec endpoints serve credential-free markdown and never fall back to HTML on browser accept headers', async () => {
+    for (const [file, expected] of Object.entries(documents)) {
+      const res = await fetch(app.origin + specRoot + file, { headers: { accept: 'text/html,text/markdown,*/*' } });
+      assert.equal(res.status, 200);
+      assert.doesNotMatch(res.headers.get('content-type') ?? '', /text\/html/i);
+      assert.equal(await res.text(), expected);
+    }
+    for (const bad of ['index.html', 'missing.md']) {
+      const res = await fetch(app.origin + specRoot + bad, { headers: { accept: 'text/html' } });
+      assert.equal(res.status, 404);
+      assert.doesNotMatch(res.headers.get('content-type') ?? '', /text\/html/i);
+      assert.equal((await res.json()).error, 'NOT_FOUND');
+    }
   });
 });

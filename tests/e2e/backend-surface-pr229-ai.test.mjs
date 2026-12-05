@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import {
@@ -17,23 +15,12 @@ import {
   aiTaskDetailDataSchema,
   aiTeacherSettingsDataSchema,
 } from '@tutor/contract';
-import { chromium, loopback, practice, upload } from './fixtures/pr229-b-loopback.mjs';
+import { loopback, practice, upload } from './fixtures/pr229-b-loopback.mjs';
 
 const settingsPath = '/api/teacher/ai/settings';
 const connectionPath = '/api/student/ai/connections';
 const policyPath = id => `/api/teacher/students/${id}/ai-policy`;
-const browserScript = fileURLToPath(new URL('../../e2e/pr229_ai_consumers.py', import.meta.url));
 const transport = new URL('../../test-support/ai-diagnostics-test-transport.mjs', import.meta.url);
-
-async function runBrowser(action, session, extra = {}) {
-  const response = await session.raw(action === 'policy' ? settingsPath : connectionPath);
-  const origin = new URL(response.url).origin;
-  const child = spawn('python3', [browserScript], { stdio: ['pipe', 'pipe', 'inherit'], timeout: 55_000 });
-  child.stdin.end(JSON.stringify({ action, chromium, origin, cookie: session.cookie, ...extra }));
-  const [out, [code]] = await Promise.all([Array.fromAsync(child.stdout), once(child, 'close')]);
-  assert.equal(code, 0);
-  return JSON.parse(Buffer.concat(out).toString());
-}
 
 async function errorCode(response, status, code) {
   assert.equal(response.status, status);
@@ -160,13 +147,14 @@ test('#240 complete settings, versioned partial updates, scoped overrides, and l
   assert.deepEqual((await status()).resolution, { usable: true, mode: 'open_study', reason: 'completed' });
   assert.equal(aiTaskDetailDataSchema.parse(await learner.data(detail(task.id))).messages.at(-1).contentMd, reply);
   assert.deepEqual(await getOverride(peer), inherited);
-  if (chromium) {
-    await set({ defaultMode: 'open_study' });
-    await setOverride('inherit');
-    const paths = await runBrowser('policy', teacher, { studentId: learner.id });
-    assert.equal(paths.settingsWrites, 2);
-    assert.equal(paths.overrideWrites, 2);
-  }
+
+  const reopened = await set({ defaultMode: 'open_study' });
+  const partialMode = await set({ defaultMode: 'guided_only', baseUpdatedAt: reopened.updatedAt });
+  assert.equal(partialMode.promptsGuided, marker);
+  const partialPrompt = await set({ promptsGuided: '二次合成提示', baseUpdatedAt: partialMode.updatedAt });
+  assert.equal(partialPrompt.defaultMode, 'guided_only');
+  assert.deepEqual(await setOverride('post_submit_only'), closed);
+  assert.deepEqual(await setOverride('inherit'), inherited);
 });
 
 test('#241 real loopback diagnostics isolate keys, normalize output and never save a draft', async t => {
@@ -283,9 +271,5 @@ test('#241 real loopback diagnostics isolate keys, normalize output and never sa
   providerMode = 'online';
   const shortKeyModels = await diagnostic(connectionPath + '/models', aiConnectionModelsDataSchema, { baseUrl, apiKey: 'abc' });
   assert.deepEqual(shortKeyModels.models, ['audit-model']);
-  if (chromium) {
-    const paths = await runBrowser('diagnostics', owner, { connectionId: connection.id });
-    assert.deepEqual(paths, { savedTests: 1, modelLists: 1, draftTests: 1, saves: 0 });
-    assert.equal((await list(owner))[0].model, 'original-model');
-  }
+  assert.equal((await list(owner))[0].model, 'original-model');
 });

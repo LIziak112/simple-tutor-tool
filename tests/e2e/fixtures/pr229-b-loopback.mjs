@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, fork } from 'node:child_process';
+import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -10,9 +10,6 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { stopIpcServer } from './stop-ipc-server.mjs';
 
 const worker = fileURLToPath(new URL('./pr228-analytics-server.mjs', import.meta.url));
-const browserScript = fileURLToPath(new URL('../../../e2e/pr229_b_consumers.py', import.meta.url));
-const webRoot = fileURLToPath(new URL('../../../apps/web/dist', import.meta.url));
-export const chromium = process.env.OWNCLASS_PR229_CHROMIUM;
 
 export async function loopback(t) {
   const dir = await mkdtemp(join(tmpdir(), 'ownclass-pr229-b-'));
@@ -24,8 +21,7 @@ export async function loopback(t) {
   async function restart() {
     await stopIpcServer(child);
     child = fork(worker, {
-      env: { ...process.env, OWNCLASS_DATA_DIR: dir, OWNCLASS_SECRET_KEY: secret, OWNCLASS_TEST_TIME: new Date(time).toISOString(),
-        ...(chromium ? { OWNCLASS_TEST_WEB_ROOT: webRoot } : {}) },
+      env: { ...process.env, OWNCLASS_DATA_DIR: dir, OWNCLASS_SECRET_KEY: secret, OWNCLASS_TEST_TIME: new Date(time).toISOString() },
     });
     const [{ port }] = await Promise.race([
       once(child, 'message'), once(child, 'exit').then(([code]) => { throw new Error('Fixture server exited: ' + code); }),
@@ -88,12 +84,7 @@ export async function loopback(t) {
     }));
     return client;
   }
-  function browser(args) {
-    return JSON.parse(execFileSync('python3', [browserScript], {
-      input: JSON.stringify({ ...args, chromium, origin }), encoding: 'utf8', timeout: 75_000,
-    }));
-  }
-  return { admin, pid, restart, tick, teacher, personal, student, mcp, browser };
+  return { admin, pid, restart, tick, teacher, personal, student, mcp, session };
 }
 
 export function practice(unit, ...stems) {
