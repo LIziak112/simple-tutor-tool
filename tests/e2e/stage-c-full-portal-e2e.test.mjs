@@ -187,8 +187,6 @@ test('Stage C Full Portal E2E: Zero 404s across all TeacherLayout & StudentLayou
       '/api/student/ai/queue-summary',
       '/api/student/ai/tasks',
       '/api/student/ai/connections',
-      '/api/student/ai/prompts',
-      '/api/student/ai/quick-buttons',
     ];
     for (const ep of studentGets) {
       const r = await app.request(`http://localhost${ep}`, { headers: { Cookie: sCookie } });

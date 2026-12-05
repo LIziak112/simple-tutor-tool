@@ -14,24 +14,19 @@ import {
   type SpecVersion,
 } from '@learning-kernel/core';
 import {
-  buildCourseAttemptSummary,
-  buildHostLessonPreset,
-  HOST_LESSON_PRESET_ID,
-  isCourseRunSubmittable,
-  projectSubmittedCourseAttemptMetrics,
+  buildCourseAttemptSummary, buildHostCourseUnitPreset, buildHostLessonPreset,
+  HOST_COURSE_UNIT_BLIND_PRESET_ID, HOST_COURSE_UNIT_INSTANT_PRESET_ID, HOST_LESSON_PRESET_ID,
+  isCourseRunSubmittable, projectSubmittedCourseAttemptMetrics, resolveCourseUnitAttemptMode,
   type SubmittedCourseAttemptMetrics,
 } from './course-lesson-policy.js';
 import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 import { projectNamespaceRuns } from './kernel-read-projections.js';
 import { orderLearningAttempts, summarizeCourseAttempts } from './learning-analytics-matrix.js';
-import { orderingReviewLocator } from './ordering-review-policy.js';
+import { orderingReviewLocator, readPracticeFeedbackSettings } from './ordering-review-policy.js';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
-  courseItemDataSchema,
-  courseProgressDataSchema,
-  courseStudentViewDataSchema,
-  type CourseItemUpdateRequest,
-  type LessonRestartRequest,
+  courseItemDataSchema, courseProgressDataSchema, courseStudentViewDataSchema,
+  type CourseItemUpdateRequest, type LessonRestartRequest, type PracticeFeedbackMode,
   studentCourseDetailDataSchema,
   studentCourseListDataSchema,
   studentLectureDetailSchema,
@@ -707,24 +702,21 @@ export class CourseLearningService {
     };
   }
 
-  private courseSpecId(namespaceId: string, courseId: string, unit: UnitRow, isLesson = false): SpecId {
-    const prefix = isLesson ? 'course_lesson_' : 'course_';
+  private courseSpecId(namespaceId: string, courseId: string, unit: UnitRow, isLesson = false, perQuestion = false): SpecId {
+    const prefix = isLesson ? 'course_lesson_' : perQuestion ? 'course_instant_' : 'course_';
     return specIdSchema.parse(`${prefix}${digest(`${namespaceId}:${courseId}:${unit.id}:${unit.spec_version}`)}`);
   }
 
-  private async ensureCourseSpec(actor: ActorContext, courseId: string, unit: UnitRow, isLesson = false): Promise<SpecId> {
-    if (isLesson) this.handle.app.presets.register(buildHostLessonPreset());
-    const specId = this.courseSpecId(actor.namespaceId, courseId, unit, isLesson);
+  private async ensureCourseSpec(actor: ActorContext, courseId: string, unit: UnitRow, isLesson = false, perQuestion = false): Promise<SpecId> {
+    this.handle.app.presets.register(isLesson ? buildHostLessonPreset() : buildHostCourseUnitPreset(perQuestion));
+    const specId = this.courseSpecId(actor.namespaceId, courseId, unit, isLesson, perQuestion);
     const existing = this.handle.app.kernel.engine.exportPersistenceSnapshot().compiledSpecs.some(
       (spec) => spec.namespaceId === actor.namespaceId && spec.specId === specId && spec.version === unit.spec_version,
     );
     if (existing) return specId;
+    const presetId = isLesson ? HOST_LESSON_PRESET_ID : perQuestion ? HOST_COURSE_UNIT_INSTANT_PRESET_ID : HOST_COURSE_UNIT_BLIND_PRESET_ID;
     const published = await this.handle.app.compileAndPublish(this.authorActor(actor.namespaceId), {
-      documentKind: 'ownclass.md-dsl',
-      specId,
-      specVersion: unit.spec_version,
-      presetId: isLesson ? HOST_LESSON_PRESET_ID : 'timed_exam',
-      source: unit.markdown,
+      documentKind: 'ownclass.md-dsl', specId, specVersion: unit.spec_version, presetId, source: unit.markdown,
     });
     if (!published.ok) throw new Error(published.error.message);
     return specId;
@@ -757,7 +749,7 @@ export class CourseLearningService {
       attemptNo: attempt.attempt_no,
       submittedAt: attempt.submitted_at,
       feedbackMode: attempt.feedback_mode,
-      allowPerQuestionFeedback: attempt.feedback_mode === 'per_question',
+      allowPerQuestionFeedback: attempt.feedback_mode === 'per_question' || readPracticeFeedbackSettings(this.getDb(), actor.namespaceId).practiceFeedbackPolicy !== 'after_attempt',
       allowedActions: {
         submit: attempt.submitted_at === null && isCourseRunSubmittable(projected.value),
         redo: this.canRedo(actor, attempt),
@@ -770,8 +762,12 @@ export class CourseLearningService {
     context: CourseUnitContext,
     lecture?: LectureRow | undefined,
     redo?: { operationId: string; previousRunId: RunId },
+    requestedFeedbackMode?: PracticeFeedbackMode | undefined,
   ) {
     const isLesson = lecture !== undefined;
+    const feedbackMode: PracticeFeedbackMode = isLesson
+      ? 'per_question'
+      : resolveCourseUnitAttemptMode(this.getDb(), actor.namespaceId, context.unit.markdown, requestedFeedbackMode);
     const attemptNoRow = z.object({ next_attempt: z.number().int().min(1) }).parse(
       this.getDb()
         .prepare(
@@ -782,7 +778,7 @@ export class CourseLearningService {
         )
         .get(actor.namespaceId, actor.principalId, context.course.course_id, context.unit.id),
     );
-    const specId = await this.ensureCourseSpec(actor, context.course.course_id, context.unit, isLesson);
+    const specId = await this.ensureCourseSpec(actor, context.course.course_id, context.unit, isLesson, !isLesson && feedbackMode === 'per_question');
     const operationId = operationIdSchema.parse(
       `course_${digest(`${actor.namespaceId}:${actor.principalId}:${context.course.course_id}:${context.unit.id}:${attemptNoRow.next_attempt}`)}`,
     );
@@ -793,15 +789,12 @@ export class CourseLearningService {
       hostAnchor: {
         containerType: 'course',
         containerId: context.course.course_id,
-        locator: isLesson
-          ? orderingReviewLocator(this.getDb(), actor.namespaceId)
-          : { orderingSelfReviewEnabled: false },
+        locator: orderingReviewLocator(this.getDb(), actor.namespaceId),
       },
     });
     if (!started.ok) throw new Error(started.error.message);
     this.recordOrigin?.(started.value.run);
     const nowIso = this.clock.nowIso();
-    const feedbackMode = isLesson ? 'per_question' : 'after_attempt';
     this.getDb().transaction(() => {
       this.getDb()
         .prepare(
@@ -995,7 +988,7 @@ export class CourseLearningService {
     });
   }
 
-  async openUnit(actor: ActorContext, courseId: string, unitId: string) {
+  async openUnit(actor: ActorContext, courseId: string, unitId: string, requestedFeedbackMode?: PracticeFeedbackMode | undefined) {
     const key = this.openKey(actor, courseId);
     return this.exclusive(key, async () => {
       const previous = this.latestUnitAttempt(actor.namespaceId, actor.principalId, courseId, unitId);
@@ -1003,11 +996,11 @@ export class CourseLearningService {
       const context = this.unitContext(actor, courseId, unitId);
       const latest = this.latestUnitAttempt(actor.namespaceId, actor.principalId, courseId, unitId);
       if (latest) return this.courseAttemptData(actor, latest);
-      return this.startCourseAttempt(actor, context);
+      return this.startCourseAttempt(actor, context, undefined, undefined, requestedFeedbackMode);
     });
   }
 
-  async redoUnit(actor: ActorContext, courseId: string, unitId: string, rawRunId: string) {
+  async redoUnit(actor: ActorContext, courseId: string, unitId: string, rawRunId: string, requestedFeedbackMode?: PracticeFeedbackMode | undefined) {
     const runId = runIdSchema.parse(rawRunId);
     const key = this.openKey(actor, courseId);
     return this.exclusive(key, async () => {
@@ -1035,7 +1028,7 @@ export class CourseLearningService {
       if (latest?.run_id !== runId) {
         return fail('ALREADY_SUBMITTED', '该作答已不是最新一次，无法再次重开。', 409);
       }
-      return this.startCourseAttempt(actor, context);
+      return this.startCourseAttempt(actor, context, undefined, undefined, requestedFeedbackMode);
     });
   }
 

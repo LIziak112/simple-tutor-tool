@@ -52,20 +52,8 @@ vi.mock("@/features/auth/student-auth", async (importOriginal) => {
 vi.mock("@/features/devices/DeviceSettingsSection", () => ({
   DeviceSettingsSection: () => <div data-testid="mock-devices" />,
 }));
-vi.mock("@/features/keyboard/KeyboardBindingsSection", () => ({
-  KeyboardBindingsSection: () => <div data-testid="mock-kbd" />,
-}));
 vi.mock("@/features/practice-prefs/StudentPracticePreferenceSection", () => ({
   StudentPracticePreferenceSection: () => <div data-testid="mock-prefs" />,
-}));
-vi.mock("@/features/student-ai/StudentAiDisplaySection", () => ({
-  StudentAiDisplaySection: () => <div data-testid="mock-ai-display" />,
-}));
-vi.mock("@/features/student-ai/StudentAiPromptsSection", () => ({
-  StudentAiPromptsSection: () => <div data-testid="mock-ai-prompts" />,
-}));
-vi.mock("@/features/student-ai/StudentQuickButtonsSection", () => ({
-  StudentQuickButtonsSection: () => <div data-testid="mock-quick-btns" />,
 }));
 vi.mock("@/features/theme/ThemeProvider", () => ({
   useTheme: () => ({

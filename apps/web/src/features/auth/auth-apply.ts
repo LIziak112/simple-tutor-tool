@@ -1,10 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import type { StudentMeData, TeacherInfo } from "@tutor/contract";
 import { useCallback, useEffect, useRef } from "react";
-import { bindKeyboardBindingsAccount } from "@/features/keyboard/keyboard-binding-store";
 import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
 import { usePortalRuntime } from "@/features/runtime/portal-runtime";
-import { bindAiDisplayAccount } from "@/features/student-ai/ai-display-preference-store";
 import { bindLearnerSession } from "@/lib/learner-session-epoch";
 import { clearAccountQueries } from "./account-query-cache";
 import {
@@ -64,14 +62,8 @@ export function useApplyIdentity() {
         check();
         const student = values.student;
         if (student) {
-          for (const bind of [
-            bindAiDisplayAccount,
-            bindPracticePreferenceAccount,
-            bindKeyboardBindingsAccount,
-          ]) {
-            check();
-            bind(student.id);
-          }
+          check();
+          bindPracticePreferenceAccount(student.id);
           check();
           bindLearnerSession({
             origin: window.location.origin,

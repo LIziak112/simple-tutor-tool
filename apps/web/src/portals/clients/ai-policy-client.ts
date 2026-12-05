@@ -10,9 +10,6 @@ import {
   type AiTeacherSettingsPutRequest,
   capabilityProfileSchema,
   type CapabilityProfile,
-  studentQuickButtonsDataSchema,
-  type StudentQuickButtonsData,
-  type StudentQuickButtonsPutRequest,
   teacherPracticeFeedbackSettingsSchema,
   type TeacherPracticeFeedbackSettings,
   type TeacherPracticeFeedbackSettingsUpdateRequest,
@@ -78,17 +75,6 @@ export function createAiPolicyClient(
       json: request,
     });
   }
-  function fetchStudentAiPromptsApi(): Promise<AiPromptSettingsData> {
-    return api.request(aiPromptSettingsDataSchema, "/api/student/ai/prompts");
-  }
-  function saveStudentAiPromptsApi(
-    request: AiPromptSettingsPutRequest,
-  ): Promise<AiPromptSettingsData> {
-    return api.request(aiPromptSettingsDataSchema, "/api/student/ai/prompts", {
-      method: "PUT",
-      json: request,
-    });
-  }
   function policyPath(subject: AiPolicySubjectRef): string {
     const collection = subject.type === "student" ? "students" : "assignments";
     return `/api/teacher/${collection}/${encodeURIComponent(subject.id)}/ai-policy`;
@@ -107,21 +93,6 @@ export function createAiPolicyClient(
       json: { mode },
     });
   }
-  function fetchStudentQuickButtonsApi(): Promise<StudentQuickButtonsData> {
-    return api.request(
-      studentQuickButtonsDataSchema,
-      "/api/student/ai/quick-buttons",
-    );
-  }
-  function saveStudentQuickButtonsApi(
-    request: StudentQuickButtonsPutRequest,
-  ): Promise<StudentQuickButtonsData> {
-    return api.request(
-      studentQuickButtonsDataSchema,
-      "/api/student/ai/quick-buttons",
-      { method: "PUT", json: request },
-    );
-  }
   return {
     fetchCapabilityProfile,
     saveCapabilityProfile,
@@ -131,11 +102,7 @@ export function createAiPolicyClient(
     saveTeacherAiSettingsApi,
     fetchTeacherAiPromptsApi,
     saveTeacherAiPromptsApi,
-    fetchStudentAiPromptsApi,
-    saveStudentAiPromptsApi,
     fetchAiPolicyOverrideApi,
     putAiPolicyOverrideApi,
-    fetchStudentQuickButtonsApi,
-    saveStudentQuickButtonsApi,
   };
 }

@@ -15,6 +15,7 @@ import {
   fetchCourseDetail,
   fetchLibraryFolders,
   fetchLibraryUnits,
+  fetchPracticeFeedbackSettings,
   fetchStudentsApi,
   fetchTeacherCourses,
 } from "@/test/api-mock-seam";
@@ -39,6 +40,7 @@ vi.mock("@/test/api-mock-seam", async (importOriginal) => {
     fetchStudentsApi: vi.fn(),
     fetchLibraryFolders: vi.fn(),
     fetchLibraryUnits: vi.fn(),
+    fetchPracticeFeedbackSettings: vi.fn(),
     deleteAssignmentApi: vi.fn(),
   };
 });
@@ -49,6 +51,7 @@ const mockedFetchDetail = vi.mocked(fetchCourseDetail);
 const mockedFetchStudents = vi.mocked(fetchStudentsApi);
 const mockedFetchFolders = vi.mocked(fetchLibraryFolders);
 const mockedFetchLibraryUnits = vi.mocked(fetchLibraryUnits);
+const mockedFetchPracticeFeedback = vi.mocked(fetchPracticeFeedbackSettings);
 const mockedDelete = vi.mocked(deleteAssignmentApi);
 
 const STUDENT_A_ID = "11111111-1111-4111-8111-111111111111";
@@ -206,6 +209,11 @@ beforeEach(() => {
   mockedFetchStudents.mockResolvedValue(STUDENTS);
   mockedFetchFolders.mockResolvedValue({ folders: [] });
   mockedFetchLibraryUnits.mockResolvedValue({ units: [] } as LibraryUnitList);
+  mockedFetchPracticeFeedback.mockResolvedValue({
+    practiceFeedbackPolicy: null,
+    studentSelfReviewEnabled: false,
+    updatedAt: "1970-01-01T00:00:00.000Z",
+  });
 });
 
 describe("AssignmentsPage 三态", () => {

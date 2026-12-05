@@ -36,6 +36,7 @@ import { HostLibraryService } from './host-library-service.js';
 import type { HostMediaService } from './host-media-service.js';
 import { ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
 import { prepareLearningPack } from './learning-pack-export.js';
+import { readPracticeFeedbackSettings } from './ordering-review-policy.js';
 import { createLearningPackZip } from './learning-pack-zip.js';
 import { mountPortalDeviceInkRoutes } from './portal-device-ink-routes.js';
 import { mountTeacherSharedRoutes } from './shared-content-routes.js';
@@ -748,25 +749,12 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     requireAuth: requireTeacher,
   });
 
-  const readPracticeSettings = (db: Database.Database, namespaceId: string) => {
-    const fallback = { practiceFeedbackPolicy: null, studentSelfReviewEnabled: false };
-    const raw = getKvPref<unknown>(db, namespaceId, '__ns__', 'practice_feedback', fallback);
-    const settings = teacherPracticeFeedbackSettingsSchema.safeParse(raw).data ?? fallback;
-    const row = z
-      .object({ updated_at: z.iso.datetime() })
-      .optional()
-      .parse(
-        db
-          .prepare(`SELECT updated_at FROM host_kv_prefs WHERE namespace_id=? AND scope_id='__ns__' AND pref_key='practice_feedback'`)
-          .get(namespaceId),
-      );
-    return { ...settings, updatedAt: row?.updated_at ?? '1970-01-01T00:00:00.000Z' };
-  };
-
   app.get('/api/teacher/settings/practice-feedback', (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    return c.json({ ok: true, data: readPracticeSettings(getDb(), auth.namespaceId) });
+    const db = getDb();
+    ensureStageCSchema(db);
+    return c.json({ ok: true, data: readPracticeFeedbackSettings(db, auth.namespaceId) });
   });
 
   app.put('/api/teacher/settings/practice-feedback', async (c) => {
@@ -782,9 +770,10 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '练习反馈策略参数无效。' }, 400);
     const { baseUpdatedAt, ...changes } = parsed.data;
     const db = getDb();
+    ensureStageCSchema(db);
     const data = db
       .transaction(() => {
-        const { updatedAt, ...settings } = readPracticeSettings(db, auth.namespaceId);
+        const { updatedAt, ...settings } = readPracticeFeedbackSettings(db, auth.namespaceId);
         if (baseUpdatedAt !== undefined && baseUpdatedAt !== updatedAt) return null;
         const next = { ...settings, ...changes };
         const nextUpdatedAt = new Date(Math.max(Date.parse(clock.nowIso()), Date.parse(updatedAt) + 1)).toISOString();

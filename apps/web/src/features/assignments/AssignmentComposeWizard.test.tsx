@@ -17,6 +17,7 @@ import {
   fetchCourseDetail,
   fetchLibraryFolders,
   fetchLibraryUnits,
+  fetchPracticeFeedbackSettings,
   fetchStudentsApi,
   fetchTeacherCourses,
 } from "@/test/api-mock-seam";
@@ -53,6 +54,7 @@ vi.mock("@/test/api-mock-seam", async (importOriginal) => {
     fetchStudentsApi: vi.fn(),
     fetchLibraryFolders: vi.fn(),
     fetchLibraryUnits: vi.fn(),
+    fetchPracticeFeedbackSettings: vi.fn(),
     checkAssignmentApi: vi.fn(),
     createAssignmentApi: vi.fn(),
   };
@@ -63,6 +65,7 @@ const mockedDetail = vi.mocked(fetchCourseDetail);
 const mockedStudents = vi.mocked(fetchStudentsApi);
 const mockedFolders = vi.mocked(fetchLibraryFolders);
 const mockedLibraryUnits = vi.mocked(fetchLibraryUnits);
+const mockedPracticeFeedback = vi.mocked(fetchPracticeFeedbackSettings);
 const mockedCheck = vi.mocked(checkAssignmentApi);
 const mockedCreate = vi.mocked(createAssignmentApi);
 
@@ -403,6 +406,11 @@ beforeEach(() => {
   mockedStudents.mockResolvedValue(STUDENTS);
   mockedFolders.mockResolvedValue(FOLDERS);
   mockedLibraryUnits.mockResolvedValue(LIBRARY_UNITS);
+  mockedPracticeFeedback.mockResolvedValue({
+    practiceFeedbackPolicy: null,
+    studentSelfReviewEnabled: false,
+    updatedAt: "1970-01-01T00:00:00.000Z",
+  });
   mockedCheck.mockResolvedValue(CHECK_EMPTY);
   // 创建响应为列表形态（2026-10）：mock 与契约 AssignmentCreateData 对齐
   mockedCreate.mockResolvedValue({ assignments: [makeAssignment()] });
@@ -941,5 +949,45 @@ describe("AssignmentComposeWizard 关闭守卫（§4-5）", () => {
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     fireEvent.click(await screen.findByRole("button", { name: "放弃并关闭" }));
     expect(utils.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("教师默认策略为 after_attempt 时向导默认落「交卷后公布」，且未改动直接取消不弹脏确认", async () => {
+    mockedPracticeFeedback.mockResolvedValue({
+      practiceFeedbackPolicy: "after_attempt",
+      studentSelfReviewEnabled: false,
+      updatedAt: "2026-10-01T00:00:00.000Z",
+    });
+
+    const empty = renderWizard();
+    await screen.findByLabelText(/李四/);
+    await waitFor(() =>
+      expect(mockedPracticeFeedback).toHaveBeenCalledTimes(1),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(empty.onClose).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("放弃未保存的内容？")).not.toBeInTheDocument();
+    cleanup();
+
+    renderWizard();
+    const li = await screen.findByLabelText(/李四/);
+    fireEvent.click(li);
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    clickLibraryUnit(UNIT_TITLES.A);
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    await screen.findByText("③ 确认");
+
+    const afterSubmitRadio = screen.getByRole("radio", { name: /交卷后公布/ });
+    expect((afterSubmitRadio as HTMLInputElement).checked).toBe(true);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "布置作业（1 份 · 共 2 题）" }),
+    );
+    await waitFor(() => expect(mockedCreate).toHaveBeenCalledTimes(1));
+    expect(mockedCreate.mock.calls[0]?.[0]).toMatchObject({
+      unitIds: [UNIT_A_ID],
+      studentIds: [STUDENT_B_ID],
+      allowPerQuestionFeedback: false,
+      answerRelease: "on_submit",
+    });
   });
 });

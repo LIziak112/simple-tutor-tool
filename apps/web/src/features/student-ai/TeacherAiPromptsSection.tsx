@@ -19,8 +19,7 @@ import {
 import { useAiSettingsSave } from "./ai-settings-save";
 
 /**
- * 教师设置「AI 提示词」区（hall-9533）：出题助手开场指令、学情数据包五个
- * 任务目标、单题复习包（教师域）指令的编辑与恢复默认。
+ * 教师设置「AI 提示词」区：出题助手开场指令与学情数据包五个任务目标的编辑与恢复默认。
  * - 只改本地草稿（queryClient 缓存，切分类不丢），保存才 PUT 变化槽位；
  * - 保存时正文与默认一致 → 提交 null（删覆盖行 = 恢复默认，不存冗余默认行）；
  * - 409 AI_SETTINGS_STALE 不自动覆盖输入：显示冲突并提供显式「放弃本地
@@ -28,17 +27,16 @@ import { useAiSettingsSave } from "./ai-settings-save";
  * - 复用设置页离开确认（settings-navigation，id=ai-prompts）。
  */
 
-/** 分组展示顺序与标题（契约 group 枚举的中文文案，单源展示） */
-const GROUP_LABELS: Record<AiPromptSlotState["group"], string> = {
+type VisiblePromptGroup = "content-ai" | "learning-pack";
+
+const GROUP_LABELS: Record<VisiblePromptGroup, string> = {
   "content-ai": "AI 出题助手",
   "learning-pack": "学情数据包",
-  "review-pack": "单题复习包",
 };
 
-const GROUP_ORDER: ReadonlyArray<AiPromptSlotState["group"]> = [
+const GROUP_ORDER: ReadonlyArray<VisiblePromptGroup> = [
   "content-ai",
   "learning-pack",
-  "review-pack",
 ];
 
 type PromptBodies = Record<string, string>;
@@ -55,6 +53,7 @@ function toBaseline(data: AiPromptSettingsData): {
   const bodies: PromptBodies = {};
   const slotsByKey: Record<string, AiPromptSlotState> = {};
   for (const slot of data.slots) {
+    if (slot.group !== "content-ai" && slot.group !== "learning-pack") continue;
     bodies[slot.key] = slot.body;
     slotsByKey[slot.key] = slot;
   }
@@ -71,7 +70,7 @@ export function TeacherAiPromptsSection() {
       queryClient.getQueryData<PromptsDraft>(teacherAiPromptsDraftKey) ?? null,
   );
   const [openGroups, setOpenGroups] = useState<
-    Partial<Record<AiPromptSlotState["group"], boolean>>
+    Partial<Record<VisiblePromptGroup, boolean>>
   >({});
   const [conflict, setConflict] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -86,7 +85,6 @@ export function TeacherAiPromptsSection() {
     Object.keys(baseline.bodies).some(
       (key) => checked[key] !== baseline.bodies[key],
     );
-  // 变化中的槽位存在空正文 → 不能保存（清空请用「恢复默认」提交 null）
   const blankChanged =
     baseline !== null &&
     checked !== null &&
@@ -141,7 +139,6 @@ export function TeacherAiPromptsSection() {
         const text = checked[key] ?? "";
         return {
           key: key as AiPromptSlotState["key"],
-          // 与默认正文一致 = 恢复默认（提交 null 删覆盖行）
           body:
             text.trim() === (baseline.slotsByKey[key]?.defaultBody ?? "").trim()
               ? null
@@ -213,10 +210,10 @@ export function TeacherAiPromptsSection() {
     >
       <div className="px-4 py-3 sm:px-5">
         <h2 id="teacher-ai-prompts-title" className="font-semibold">
-          备课与复习提示词
+          备课与学情提示词
         </h2>
         <p className="mt-1 text-sm leading-5 text-muted-foreground">
-          出题助手、学情数据包与单题复习包交给 AI
+          出题助手与学情数据包（5 个任务目标）交给 AI
           使用的提示词，可按场景自定义；保存后下一次复制或导出立即生效。
         </p>
       </div>

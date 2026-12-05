@@ -157,6 +157,8 @@ describe("CourseEditPage（T2A.4）", () => {
     expect(await screen.findByText("定时（9月30日 08:00 发布）")).toBeVisible();
     // 目录标签同时给出讲义类型说明
     expect(await screen.findByText("第1讲 有理数")).toBeVisible();
+    expect(screen.queryByLabelText("复盘偏好")).not.toBeInTheDocument();
+    expect(screen.queryByText("默认复盘模板")).not.toBeInTheDocument();
   });
 
   it("隐藏条目在学生可见预览中消失（预览只含 student-view 返回条目）", async () => {

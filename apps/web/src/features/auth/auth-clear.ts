@@ -1,8 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
-import { bindKeyboardBindingsAccount } from "@/features/keyboard/keyboard-binding-store";
 import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
-import { bindAiDisplayAccount } from "@/features/student-ai/ai-display-preference-store";
 import { bindLearnerSession } from "@/lib/learner-session-epoch";
 import { clearAccountQueries } from "./account-query-cache";
 import { useAuthOperationOwner } from "./auth-apply";
@@ -51,9 +49,7 @@ export function useClearIdentitySessions() {
         if (roles.includes("student")) {
           for (const clear of [
             () => bindLearnerSession(null),
-            () => bindAiDisplayAccount(null),
             () => bindPracticePreferenceAccount(null),
-            () => bindKeyboardBindingsAccount(null),
           ]) {
             check();
             clear();

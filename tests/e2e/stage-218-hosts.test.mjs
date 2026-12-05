@@ -99,9 +99,9 @@ test('stage #218 course freezes a completable ordering policy and accepts a teac
   await admin.data(route + '/items', 'POST', { items: [{ kind: 'unit', refId: unitId }], visible: true });
   const suffix = '/courses/' + course.id + '/units/' + unitId;
   const courseApi = '/api/student' + suffix;
-  await settings(admin, true);
-  const { runId } = await student.data(courseApi + '/attempt', 'POST', {});
   await settings(admin, false);
+  const { runId } = await student.data(courseApi + '/attempt', 'POST', {});
+  await settings(admin, true);
   await app.restart();
   const initial = await boot(student, runId);
   const { nodeId, slots: [{ itemRef }] } = initial.spec.nodes[0];
@@ -127,13 +127,33 @@ test('stage #218 course freezes a completable ordering policy and accepts a teac
   assert.deepEqual([graded.status, graded.score, graded.submittedAt], ['graded', 0, pending.submittedAt]);
   const marked = await student.data('/api/kernel/runs/' + runId + '/view');
   assert.equal(marked.nodes[nodeId].feedback?.verdictFields?.outcome, 'incorrect');
-  assert.equal(marked.nodes[nodeId].feedback?.assets?.answer, undefined);
+  assert.deepEqual(marked.nodes[nodeId].feedback?.assets?.answer, {
+    kind: 'ordering',
+    sequence: ['it-2', 'it-4', 'it-5', 'it-1', 'it-3'],
+  });
   await drive(student, { ...args, readCourseMark: true });
   await settings(admin, true);
   const redo = await student.data(courseApi + '/redo', 'POST', { runId });
+  await settings(admin, false);
   assert.notEqual(redo.runId, runId);
   assert.equal(redo.attemptNo, 2);
   assert.equal((await paper(admin, runId)).questions[0].finalCorrect, false);
+  const redoBoot = await boot(student, redo.runId);
+  assert.equal(redoBoot.publicItems.find(i => i.itemId === itemRef.itemId).publicPayload.gradingPolicy, 'reference_self');
+  const redoArgs = { runId: redo.runId, nodeId, path: '/s' + suffix };
+  await drive(student, { ...redoArgs, submitOne: 'order' });
+  const redoReleased = await boot(student, redo.runId);
+  assert.deepEqual(redoReleased.orderingReferences?.[nodeId], {
+    kind: 'ordering',
+    sequence: ['it-2', 'it-4', 'it-5', 'it-1', 'it-3'],
+  });
+  assert.equal(redoReleased.historicalReview?.[nodeId]?.selfReviewAllowed, true);
+  const redoPending = await record(student, redo.runId);
+  assert.deepEqual([redoPending.resultCounts.pendingCount, redoPending.resultCounts.pendingSelfReviewCount, redoPending.score], [0, 1, null]);
+  await drive(student, { ...redoArgs, selfGrade: true, outcome: 'incorrect' });
+  await app.restart();
+  assert.equal((await paper(admin, redo.runId)).questions[0].selfReview?.verdict, 'wrong');
+  await drive(student, { ...redoArgs, readSelfGrade: true });
 });
 
 for (const [kind, enabled] of [['order', false], ['order', true], ['choice', true]]) {

@@ -117,8 +117,6 @@ export const fetchStudentAiConnectionModelsApi =
   defaultClientServices.fetchStudentAiConnectionModelsApi;
 export const fetchStudentAiConnectionsApi =
   defaultClientServices.fetchStudentAiConnectionsApi;
-export const fetchStudentAiPromptsApi =
-  defaultClientServices.fetchStudentAiPromptsApi;
 export const fetchStudentAiQueueSummaryApi =
   defaultClientServices.fetchStudentAiQueueSummaryApi;
 export const fetchStudentAiStatusApi =
@@ -138,8 +136,6 @@ export const fetchStudentLecturesApi =
 export const fetchStudentMe = defaultClientServices.fetchStudentMe;
 export const fetchStudentNotebookApi =
   defaultClientServices.fetchStudentNotebookApi;
-export const fetchStudentQuickButtonsApi =
-  defaultClientServices.fetchStudentQuickButtonsApi;
 export const fetchStudentRecordsApi =
   defaultClientServices.fetchStudentRecordsApi;
 export const fetchStudentReports = defaultClientServices.fetchStudentReports;
@@ -251,10 +247,6 @@ export const saveCapabilityProfile =
 export const saveInkProfileApi = defaultClientServices.saveInkProfileApi;
 export const savePracticeFeedbackSettings =
   defaultClientServices.savePracticeFeedbackSettings;
-export const saveStudentAiPromptsApi =
-  defaultClientServices.saveStudentAiPromptsApi;
-export const saveStudentQuickButtonsApi =
-  defaultClientServices.saveStudentQuickButtonsApi;
 export const saveTeacherAiPromptsApi =
   defaultClientServices.saveTeacherAiPromptsApi;
 export const saveTeacherAiSettingsApi =

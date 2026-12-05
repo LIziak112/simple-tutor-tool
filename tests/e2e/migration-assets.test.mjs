@@ -193,7 +193,7 @@ What is 1 + 1?
   assert.equal((await request(teacherCookie, '/api/teacher/ai/settings')).defaultMode, 'guided_only');
   assert.equal((await request(teacherCookie, `/api/teacher/students/${studentId}/ai-policy`)).mode, 'open_study');
   assert.equal((await request(teacherCookie, '/api/teacher/ai/prompts')).slots.find(slot => slot.key === 'content-ai-instruction').body, 'Custom teacher prompt');
-  assert.equal((await request(studentCookie, '/api/student/ai/quick-buttons')).buttons[0].id, 'legacy-next');
+  assert.equal(JSON.parse(db.prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id=? AND scope_id=? AND pref_key='student_ai_quick_buttons'").get(namespaceId, studentId).value_json)[0].id, 'legacy-next');
   assert.equal((await request(studentCookie, '/api/student/ink-profiles')).profiles[0].revision, 4);
   assert.equal((await request(studentCookie, '/api/student/devices')).devices[0].displayName, 'Study device');
   assert.equal((await request(teacherCookie, `/api/teacher/import/batches/${batchId}`)).files[0].sourcePath, 'lesson/legacy.md');

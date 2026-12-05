@@ -9,7 +9,6 @@ import {
   aiPromptSettingsDataSchema,
   inkProfileListSchema,
   inkProfileSchema,
-  studentQuickButtonsDataSchema,
 } from '@tutor/contract';
 import { loopback } from './fixtures/pr229-b-loopback.mjs';
 
@@ -176,44 +175,25 @@ test('#239 same-tick wins and retries retain per-resource revisions after proces
     assert.equal(retried.revision, won.revision + 1);
     finalReadChecks.push(async () => assert.deepEqual(await readInk(), [retried, independent]));
 
-    const prompts = '/api/' + role + '/ai/prompts';
-    const readPrompts = async (from = actor) => aiPromptSettingsDataSchema.parse(await from.data(prompts));
-    const base = await readPrompts();
-    const otherBase = await readPrompts(other);
-    const prompt = (body, baseUpdatedAt = base.updatedAt) => ({ updates: [{ key, body }], baseUpdatedAt });
-    const buttons = '/api/student/ai/quick-buttons';
-    const baseButtons = role === 'student' ? studentQuickButtonsDataSchema.parse(await actor.data(buttons)) : null;
-    await env.tick();
-    assert.equal((await readPrompts()).updatedAt, base.updatedAt);
-    const win = aiPromptSettingsDataSchema.parse(await race(actor, prompts, prompt('窗口甲'), prompt('窗口乙'), 'AI_SETTINGS_STALE'));
-    assert.notEqual(win.updatedAt, base.updatedAt);
-    assert.deepEqual(await readPrompts(), win);
-    assert.deepEqual(await readPrompts(other), otherBase);
-    const independentPrompt = aiPromptSettingsDataSchema.parse(await other.data(prompts, 'PUT', prompt('其他账号')));
-    assert.equal(independentPrompt.slots.find((slot) => slot.key === key).body, '其他账号');
-    const next = aiPromptSettingsDataSchema.parse(await actor.data(prompts, 'PUT', prompt(null, win.updatedAt)));
-    assert(Date.parse(next.updatedAt) > Date.parse(win.updatedAt));
-    assert.equal(next.slots.find((slot) => slot.key === key).isCustom, false);
-    await expectError(await actor.raw(prompts, 'PUT', prompt('重置前草稿', win.updatedAt)), 409, 'AI_SETTINGS_STALE');
-    finalReadChecks.push(async () => assert.deepEqual(await readPrompts(), next));
-
-    if (baseButtons) {
-      const buttonWrite = (name, baseUpdatedAt = baseButtons.updatedAt) => ({
-        buttons: [{ ...baseButtons.buttons[0], name }],
-        baseUpdatedAt,
-      });
-      const buttonsWon = studentQuickButtonsDataSchema.parse(await race(
-        actor, buttons, buttonWrite('按钮甲'), buttonWrite('按钮乙'), 'AI_SETTINGS_STALE',
-      ));
-      assert.deepEqual(await actor.data(buttons), buttonsWon);
-      await other.data(buttons, 'PUT', buttonWrite('同班他人按钮'));
-      const emptied = studentQuickButtonsDataSchema.parse(await actor.data(buttons, 'PUT', {
-        buttons: [], baseUpdatedAt: buttonsWon.updatedAt,
-      }));
-      assert.deepEqual(emptied.buttons, []);
-      assert(Date.parse(emptied.updatedAt) > Date.parse(buttonsWon.updatedAt));
-      await expectError(await actor.raw(buttons, 'PUT', buttonWrite('清空前草稿', buttonsWon.updatedAt)), 409, 'AI_SETTINGS_STALE');
-      finalReadChecks.push(async () => assert.deepEqual(await actor.data(buttons), emptied));
+    if (role === 'teacher') {
+      const prompts = '/api/teacher/ai/prompts';
+      const readPrompts = async (from = actor) => aiPromptSettingsDataSchema.parse(await from.data(prompts));
+      const base = await readPrompts();
+      const otherBase = await readPrompts(other);
+      const prompt = (body, baseUpdatedAt = base.updatedAt) => ({ updates: [{ key, body }], baseUpdatedAt });
+      await env.tick();
+      assert.equal((await readPrompts()).updatedAt, base.updatedAt);
+      const win = aiPromptSettingsDataSchema.parse(await race(actor, prompts, prompt('窗口甲'), prompt('窗口乙'), 'AI_SETTINGS_STALE'));
+      assert.notEqual(win.updatedAt, base.updatedAt);
+      assert.deepEqual(await readPrompts(), win);
+      assert.deepEqual(await readPrompts(other), otherBase);
+      const independentPrompt = aiPromptSettingsDataSchema.parse(await other.data(prompts, 'PUT', prompt('其他账号')));
+      assert.equal(independentPrompt.slots.find((slot) => slot.key === key).body, '其他账号');
+      const next = aiPromptSettingsDataSchema.parse(await actor.data(prompts, 'PUT', prompt(null, win.updatedAt)));
+      assert(Date.parse(next.updatedAt) > Date.parse(win.updatedAt));
+      assert.equal(next.slots.find((slot) => slot.key === key).isCustom, false);
+      await expectError(await actor.raw(prompts, 'PUT', prompt('重置前草稿', win.updatedAt)), 409, 'AI_SETTINGS_STALE');
+      finalReadChecks.push(async () => assert.deepEqual(await readPrompts(), next));
     }
   }
 
@@ -257,21 +237,13 @@ for (const flow of ['admin', 'teacher', 'student']) {
       return;
     }
     const actor = await env.student(admin);
-    const route = '/api/student/ai/quick-buttons';
-    const initial = studentQuickButtonsDataSchema.parse(await actor.data(route));
-    await env.tick();
-    const won = studentQuickButtonsDataSchema.parse(await actor.data(route, 'PUT', {
-      buttons: [{ ...initial.buttons[0], name: '新窗口内容' }], baseUpdatedAt: initial.updatedAt,
-    }));
-    await expectError(await actor.raw(route, 'PUT', {
-      buttons: [{ ...initial.buttons[0], name: '旧窗口草稿' }], baseUpdatedAt: initial.updatedAt,
-    }), 409, 'AI_SETTINGS_STALE');
-    const reloaded = studentQuickButtonsDataSchema.parse(await actor.data(route));
-    assert.equal(reloaded.updatedAt, won.updatedAt);
-    await env.tick();
-    const saved = studentQuickButtonsDataSchema.parse(await actor.data(route, 'PUT', {
-      buttons: [{ ...reloaded.buttons[0], name: '重载后修改' }], baseUpdatedAt: reloaded.updatedAt,
-    }));
-    assert.equal(saved.buttons[0].name, '重载后修改');
+    const created = inkProfileSchema.parse(await actor.data('/api/student/ink-profiles', 'POST', { name: '学生起点笔', config: {} }));
+    const route = `/api/student/ink-profiles/${created.id}`;
+    const won = inkProfileSchema.parse(await actor.data(route, 'PUT', { name: '新窗口笔', revision: created.revision, config: created.config }));
+    await expectError(await actor.raw(route, 'PUT', { name: '旧窗口草稿', revision: created.revision, config: created.config }), 409, 'INK_PROFILE_STALE');
+    const reloaded = inkProfileListSchema.parse(await actor.data('/api/student/ink-profiles')).profiles[0];
+    assert.equal(reloaded.revision, won.revision);
+    const saved = inkProfileSchema.parse(await actor.data(route, 'PUT', { name: '重载后修改笔', revision: reloaded.revision, config: reloaded.config }));
+    assert.equal(saved.revision, 3);
   });
 }

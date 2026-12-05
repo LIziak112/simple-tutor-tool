@@ -47,7 +47,6 @@ const THEME_ICONS: Record<ThemeId, LucideIcon> = {
 
 /**
  * 独立四端感知全局命令面板（`⌘K` / `Ctrl+K`，对齐 v11 规格）：
- * - 与单题作答快捷键注册表 `features/keyboard/command-registry.ts` 完全隔离；
  * - 按当前 `portal` + `view` 动态装载导航与动作，彻底隔离教师/学生/管理端跳转范围；
  * - 所有页面跳转统一经过外部传入的 `onNavigate`（由宿主包裹 `settingsNavigation?.leave`）。
  */

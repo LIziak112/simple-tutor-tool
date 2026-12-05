@@ -2,23 +2,18 @@ import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 import {
   AI_PROMPT_SLOTS,
-  DEFAULT_QUICK_BUTTONS,
   aiPromptSettingsPutRequestSchema,
   defaultAiPromptBodyOf,
   inkProfileSchema,
-  studentQuickButtonsDataSchema,
-  studentQuickButtonsPutRequestSchema,
   type AiPromptSettingsData,
   type InkProfile,
   type InkProfileUpdate,
-  type StudentQuickButtonsData,
 } from '@tutor/contract';
 import { z } from 'zod';
 import { getKvPref, setKvPref } from './host-stagec-kv.js';
 
 const UNSET_REVISION = '1970-01-01T00:00:00.000Z';
 const PROMPTS_KEY = 'ai_prompts_slots';
-const BUTTONS_KEY = 'student_ai_quick_buttons';
 const preferenceRow = z.object({ value_json: z.string(), updated_at: z.string() });
 const promptOverride = z.object({ body: z.string(), updatedAt: z.string().optional() });
 const storedOverrides = z.record(z.string(), z.unknown());
@@ -80,29 +75,6 @@ export function saveAiPromptSettings(
     }
     setKvPref(db, ns, scope, PROMPTS_KEY, overrides, updatedAt);
     return projectPrompts(audience, overrides, updatedAt);
-  }).immediate();
-}
-
-export function buildStudentQuickButtons(db: Database.Database, ns: string, studentId: string): StudentQuickButtonsData {
-  const { value, updatedAt } = readPreference(db, ns, studentId, BUTTONS_KEY);
-  const buttons = Array.isArray(value) ? value : z.object({ buttons: z.unknown() }).safeParse(value).data?.buttons;
-  const stored = studentQuickButtonsDataSchema.safeParse({ buttons, updatedAt });
-  return stored.data ?? { buttons: [...DEFAULT_QUICK_BUTTONS], updatedAt };
-}
-
-export function saveStudentQuickButtons(
-  db: Database.Database, ns: string, studentId: string, body: unknown, now: string,
-): StudentQuickButtonsData | 'invalid' | 'stale' {
-  const input = studentQuickButtonsPutRequestSchema.safeParse(body);
-  if (!input.success) return 'invalid';
-  const { buttons, baseUpdatedAt } = input.data;
-  return db.transaction(() => {
-    const current = readPreference(db, ns, studentId, BUTTONS_KEY);
-    if (baseUpdatedAt !== undefined && baseUpdatedAt !== current.updatedAt) return 'stale' as const;
-    const updatedAt = advanceRevision(current.updatedAt, now);
-    const sorted = [...buttons].sort((a, b) => a.orderIndex - b.orderIndex);
-    setKvPref(db, ns, studentId, BUTTONS_KEY, sorted, updatedAt);
-    return { buttons: sorted, updatedAt };
   }).immediate();
 }
 

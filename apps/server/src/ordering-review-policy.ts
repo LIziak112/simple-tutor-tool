@@ -1,16 +1,61 @@
 import type Database from 'better-sqlite3';
 import type { RunAnchor } from '@learning-kernel/core';
-import { teacherPracticeFeedbackSettingsSchema, type QuestionPublic } from '@tutor/contract';
+import {
+  teacherPracticeFeedbackSettingsSchema,
+  type PracticeFeedbackMode,
+  type QuestionPublic,
+  type TeacherPracticeFeedbackPolicy,
+} from '@tutor/contract';
 import { z } from 'zod';
 import { getKvPref } from './host-stagec-kv.js';
 
+const UNSET_PRACTICE_UPDATED_AT = '1970-01-01T00:00:00.000Z';
+const practiceFallback = {
+  practiceFeedbackPolicy: null,
+  studentSelfReviewEnabled: false,
+} as const;
 const hostPolicy = z.object({ orderingSelfReviewEnabled: z.boolean() });
 
+export function readPracticeFeedbackSettings(db: Database.Database, namespaceId: string) {
+  try {
+    const raw = getKvPref<unknown>(db, namespaceId, '__ns__', 'practice_feedback', practiceFallback);
+    const settings = teacherPracticeFeedbackSettingsSchema.safeParse(raw).data ?? practiceFallback;
+    const row = z
+      .object({ updated_at: z.iso.datetime() })
+      .optional()
+      .parse(
+        db
+          .prepare(`SELECT updated_at FROM host_kv_prefs WHERE namespace_id=? AND scope_id='__ns__' AND pref_key='practice_feedback'`)
+          .get(namespaceId),
+      );
+    return {
+      practiceFeedbackPolicy: settings.practiceFeedbackPolicy,
+      studentSelfReviewEnabled: settings.studentSelfReviewEnabled,
+      updatedAt: row?.updated_at ?? UNSET_PRACTICE_UPDATED_AT,
+    };
+  } catch {
+    return { ...practiceFallback, updatedAt: UNSET_PRACTICE_UPDATED_AT };
+  }
+}
+
+export function resolvePracticeFeedbackMode(input: {
+  readonly policy: TeacherPracticeFeedbackPolicy | null;
+  readonly studentFeedbackMode?: PracticeFeedbackMode | undefined;
+  readonly fallbackMode: PracticeFeedbackMode;
+}): { readonly feedbackMode: PracticeFeedbackMode; readonly allowPerQuestionFeedback: boolean } {
+  if (input.policy === 'after_attempt') {
+    return { feedbackMode: 'after_attempt', allowPerQuestionFeedback: false };
+  }
+  return {
+    feedbackMode: input.studentFeedbackMode ?? input.fallbackMode,
+    allowPerQuestionFeedback: true,
+  };
+}
+
 export function orderingReviewLocator(db: Database.Database, namespaceId: string) {
-  const settings = teacherPracticeFeedbackSettingsSchema.safeParse(
-    getKvPref<unknown>(db, namespaceId, '__ns__', 'practice_feedback', null),
-  );
-  return { orderingSelfReviewEnabled: settings.success && settings.data.studentSelfReviewEnabled };
+  return {
+    orderingSelfReviewEnabled: readPracticeFeedbackSettings(db, namespaceId).studentSelfReviewEnabled,
+  };
 }
 
 export function frozenOrderingReview(anchor: RunAnchor | undefined): boolean | undefined {

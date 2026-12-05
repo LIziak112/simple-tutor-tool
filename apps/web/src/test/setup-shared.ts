@@ -6,13 +6,10 @@ import { afterEach, vi } from "vitest";
 import { resetAttachmentUploadStoreForTest } from "@/features/attachments/attachment-upload-store";
 import { bindInkProfileAccount } from "@/features/ink/ink-profile-store";
 import { resetSessionInputPreference } from "@/features/ink/input-preference";
-import { bindKeyboardBindingsAccount } from "@/features/keyboard/keyboard-binding-store";
-import { resetKeyboardDeviceForTest } from "@/features/keyboard/keyboard-device";
 import { learningContextStore } from "@/features/learning-context/learning-context-store";
 import { clearMarkdownRenderCache } from "@/features/markdown/render-cache";
 import { installMemoOutboxBackendForTest } from "@/features/memos/memo-outbox";
 import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
-import { bindAiDisplayAccount } from "@/features/student-ai/ai-display-preference-store";
 import { setGlobalTheme } from "@/features/theme/ThemeProvider";
 import { DEFAULT_THEME_ID } from "@/features/theme/theme-registry";
 import { installEventStore, memoryEventStore } from "@/lib/event-queue-core";
@@ -50,9 +47,6 @@ afterEach(() => {
   // 复位前端模块级账号/会话单例 Store
   bindLearnerSession(null);
   bindPracticePreferenceAccount(null);
-  bindAiDisplayAccount(null);
-  bindKeyboardBindingsAccount(null);
-  resetKeyboardDeviceForTest();
   bindInkProfileAccount(null);
   resetSessionInputPreference();
   resetAttachmentUploadStoreForTest();

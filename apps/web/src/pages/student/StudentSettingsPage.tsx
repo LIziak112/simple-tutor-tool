@@ -1,9 +1,7 @@
 import {
   BookOpen,
   Bot,
-  ChevronDown,
   ChevronRight,
-  FileText,
   Moon,
   Palette,
   PenLine,
@@ -11,8 +9,7 @@ import {
   Sun,
   UserRound,
 } from "lucide-react";
-import { useEffect, useState } from "react";
-import { Link, useLocation, useSearchParams } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { SplitWorkbench } from "@/components/shell/SplitWorkbench";
@@ -20,12 +17,8 @@ import { StudentPracticePreferenceSection } from "@/features/practice-prefs/Stud
 import { useStudentMe } from "@/features/auth/student-auth";
 import { DeviceSettingsSection } from "@/features/devices/DeviceSettingsSection";
 import { useInkProfileSelection } from "@/features/ink/ink-profile-store";
-import { KeyboardBindingsSection } from "@/features/keyboard/KeyboardBindingsSection";
 import { usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { aiDisplayReturnTo } from "@/features/student-ai/ai-display-return";
-import { StudentAiDisplaySection } from "@/features/student-ai/StudentAiDisplaySection";
-import { StudentAiPromptsSection } from "@/features/student-ai/StudentAiPromptsSection";
-import { StudentQuickButtonsSection } from "@/features/student-ai/StudentQuickButtonsSection";
 import { useTheme } from "@/features/theme/ThemeProvider";
 import type { ThemeId } from "@/features/theme/theme-registry";
 
@@ -41,18 +34,7 @@ export default function StudentSettingsPage() {
   const { data: student } = useStudentMe();
   const [params] = useSearchParams();
   const from = aiDisplayReturnTo(routes, params.get("from"));
-  const { hash } = useLocation();
-
-  useEffect(() => {
-    if (hash === "#ai-display")
-      document
-        .getElementById("ai-display")
-        ?.scrollIntoView({ block: "start", behavior: "instant" });
-  }, [hash]);
-
   const profile = useInkProfileSelection();
-  const [quickButtonsDirty, setQuickButtonsDirty] = useState(false);
-  const [promptsDirty, setPromptsDirty] = useState(false);
 
   return (
     <PageShellContainer width="standard" className="pb-8">
@@ -196,8 +178,6 @@ export default function StudentSettingsPage() {
                 <StudentPracticePreferenceSection key={student?.id} />
               </div>
 
-              <KeyboardBindingsSection key={student?.id} />
-
               <Link
                 to={routes.learning("settings/ai")}
                 className="flex min-h-12 items-center gap-3.5 p-4 outline-none transition-colors hover:bg-[var(--surface-hover)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-5"
@@ -232,80 +212,6 @@ export default function StudentSettingsPage() {
               connectionSettingsHref={routes.learning("settings/ai")}
             />
           )}
-
-          <section aria-labelledby="student-ai-title" className="space-y-2.5">
-            <h2
-              id="student-ai-title"
-              className="text-xs font-semibold tracking-wide text-muted-foreground"
-            >
-              AI 求助偏好
-            </h2>
-            <StudentAiDisplaySection key={student?.id} />
-
-            <details className="group overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-card shadow-[var(--card-shadow)]">
-              <summary className="flex min-h-14 cursor-pointer list-none items-center gap-3.5 p-4 transition-colors hover:bg-[var(--surface-hover)] focus-visible:outline-2 focus-visible:outline-ring sm:px-5 [&::-webkit-details-marker]:hidden">
-                <span
-                  aria-hidden
-                  className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-muted-foreground"
-                >
-                  <SlidersHorizontal className="size-4" />
-                </span>
-                <span className="min-w-0 flex-1 space-y-0.5">
-                  <span className="block text-sm font-semibold text-foreground">
-                    自定义求助快捷按钮
-                  </span>
-                  {quickButtonsDirty && (
-                    <span className="block text-xs font-medium text-[var(--status-warning-fg)]">
-                      有未保存更改
-                    </span>
-                  )}
-                  <span className="block text-xs text-muted-foreground">
-                    调整常用提问和附带材料，修改后保存生效。
-                  </span>
-                </span>
-                <ChevronDown
-                  aria-hidden
-                  className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180"
-                />
-              </summary>
-              <div className="border-t border-[var(--border-hairline)] p-4 sm:p-5">
-                <StudentQuickButtonsSection
-                  onDirtyChange={setQuickButtonsDirty}
-                />
-              </div>
-            </details>
-
-            <details className="group overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-card shadow-[var(--card-shadow)]">
-              <summary className="flex min-h-14 cursor-pointer list-none items-center gap-3.5 p-4 transition-colors hover:bg-[var(--surface-hover)] focus-visible:outline-2 focus-visible:outline-ring sm:px-5 [&::-webkit-details-marker]:hidden">
-                <span
-                  aria-hidden
-                  className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-muted-foreground"
-                >
-                  <FileText className="size-4" />
-                </span>
-                <span className="min-w-0 flex-1 space-y-0.5">
-                  <span className="block text-sm font-semibold text-foreground">
-                    复习包 AI 提示词
-                  </span>
-                  {promptsDirty && (
-                    <span className="block text-xs font-medium text-[var(--status-warning-fg)]">
-                      有未保存更改
-                    </span>
-                  )}
-                  <span className="block text-xs text-muted-foreground">
-                    导出「单题复习包」给 AI 自助复习时使用的指令，可自定义并随时恢复默认。
-                  </span>
-                </span>
-                <ChevronDown
-                  aria-hidden
-                  className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180"
-                />
-              </summary>
-              <div className="border-t border-[var(--border-hairline)] p-4 sm:p-5">
-                <StudentAiPromptsSection onDirtyChange={setPromptsDirty} />
-              </div>
-            </details>
-          </section>
         </div>
       </SplitWorkbench>
     </PageShellContainer>

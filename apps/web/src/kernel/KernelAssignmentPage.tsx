@@ -11,6 +11,7 @@ import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
+import { usePracticePreference } from '@/features/practice-prefs/practice-preference-store';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
 import { KernelRunPage } from './KernelRunPage.js';
 
@@ -37,8 +38,9 @@ type SessionState =
 export function KernelStudentAssignmentAttemptPage() {
   useStudentWorkspace();
   const { id } = useParams<{ id: string }>();
+  const practicePref = usePracticePreference();
   const [state, setState] = useState<SessionState>({ kind: 'loading' });
-  const [mode, setMode] = useState<'per_question' | 'after_attempt'>('after_attempt');
+  const [userMode, setMode] = useState<'per_question' | 'after_attempt' | null>(null);
   const [choosingRedo, setChoosingRedo] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -47,10 +49,18 @@ export function KernelStudentAssignmentAttemptPage() {
   const controller = useRef<AbortController | null>(null);
   const endpoint = `/api/student/assignments/${encodeURIComponent(id ?? '')}`;
 
+  const allowedModes: readonly ('per_question' | 'after_attempt')[] =
+    state.kind === 'ready' ? state.session.allowedFeedbackModes : ['after_attempt'];
+  const candidateMode = userMode ?? practicePref.feedback ?? 'after_attempt';
+  const mode: 'per_question' | 'after_attempt' = allowedModes.includes(candidateMode)
+    ? candidateMode
+    : (allowedModes[0] ?? 'after_attempt');
+
   useEffect(() => {
     const ac = new AbortController();
     controller.current = ac;
     setState({ kind: 'loading' });
+    setMode(null);
     setChoosingRedo(false);
     setError(null);
     if (!id) {
@@ -308,7 +318,7 @@ export function KernelStudentAssignmentAttemptPage() {
                     variant="outline"
                     disabled={busy}
                     onClick={() => {
-                      setMode('after_attempt');
+                      setMode(null);
                       setChoosingRedo(true);
                     }}
                   >

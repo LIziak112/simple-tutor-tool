@@ -34,7 +34,7 @@ const devOnlyRoutes = import.meta.env.DEV
     })()
   : null;
 
-/** 用户手感调校页独立加载，生产构建保留公开与教师试写地址。 */
+/** 用户手感调校页独立加载，生产构建保留实验与学习门户试写地址。 */
 const InkFeelPage = lazy(() => import("./pages/InkFeelPage"));
 
 /** 顶层路由编排：公开页与四大门户（`/t`、`/s`、`/p`、`/a`）模块化路由表汇总 */
@@ -55,14 +55,6 @@ export function App() {
       <Route
         path="/s/ink-feel"
         element={<Navigate to="/s/settings/ink-feel" replace />}
-      />
-      <Route
-        path="/t/ink-feel"
-        element={
-          <Suspense fallback={<p>正在加载手感设置…</p>}>
-            <InkFeelPage />
-          </Suspense>
-        }
       />
 
       {teacherRoutes}
