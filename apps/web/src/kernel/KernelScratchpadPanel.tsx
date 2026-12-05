@@ -1,13 +1,25 @@
 import type { RunId } from '@learning-kernel/core';
-import { noteDocSchema, scratchEvidenceSchema, writeKernelScratchDraftSchema, type NoteDoc, type ScratchEvidence } from '@tutor/contract';
+import {
+  noteDocSchema,
+  scratchEvidenceSchema,
+  submittedInkStateSchema,
+  writeKernelScratchDraftSchema,
+  type NoteDoc,
+  type ScratchEvidence,
+} from '@tutor/contract';
 import { useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import { KernelEvidenceCanvas, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
 import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
+import { useKernelInkPreferences } from './use-kernel-ink-preferences.js';
+
+const SCRATCH_ACTION_BTN =
+  'min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50';
 
 const submittedQuestionEvidence = z.object({
   nodeId: z.string(),
   scratchEvidence: scratchEvidenceSchema.optional(),
+  inkState: submittedInkStateSchema.optional(),
   ink: z.object({ documentUrl: z.string() }).nullish(),
 });
 
@@ -155,6 +167,7 @@ export function KernelScratchpadPanel({
   readonly inputEnabled: boolean;
   readonly onSettling: ((flush: (() => Promise<boolean>) | undefined) => void) | undefined;
 }) {
+  const inkPrefs = useKernelInkPreferences();
   const url = scratchDraftUrl(runId, nodeId);
   const key = scope ? scratchDraftKey(scope, nodeId) : undefined;
   const [current, setCurrent] = useState<LocalVersion>();
@@ -370,20 +383,31 @@ export function KernelScratchpadPanel({
       {current.mutationId ? <p className="text-xs text-muted-foreground">提交时仅封存云端已确认的版本。</p> : null}
       {limitError ? <p role="alert" className="text-xs">本题演算纸已达笔迹上限。</p> : null}
       <div className="flex flex-wrap gap-3 text-xs">
-        <button type="button" disabled={!writable || doc.ink.strokes.length === 0} onClick={() => change(strokes => strokes.slice(0, -1))}>
+        <button
+          type="button"
+          disabled={!writable || doc.ink.strokes.length === 0}
+          onClick={() => change(strokes => strokes.slice(0, -1))}
+          className={SCRATCH_ACTION_BTN}
+        >
           撤销演算纸末笔
         </button>
         {syncStatus === 'conflict' ? <>
-          <button type="button" disabled={!writable} onClick={() => resolve(false)}>采用云端演算纸</button>
-          <button type="button" disabled={!writable} onClick={() => resolve(true)}>用本机演算纸覆盖云端</button>
+          <button type="button" disabled={!writable} onClick={() => resolve(false)} className={SCRATCH_ACTION_BTN}>采用云端演算纸</button>
+          <button type="button" disabled={!writable} onClick={() => resolve(true)} className={SCRATCH_ACTION_BTN}>用本机演算纸覆盖云端</button>
         </> : current.mutationId ? (
-          <button type="button" disabled={!writable || syncStatus === 'syncing'} onClick={() => void flush()}>重试同步演算纸</button>
+          <button type="button" disabled={!writable || syncStatus === 'syncing'} onClick={() => void flush()} className={SCRATCH_ACTION_BTN}>重试同步演算纸</button>
         ) : null}
       </div>
       <div className="w-full overflow-hidden rounded-md border" style={paperStyle(doc)}>
         <KernelEvidenceCanvas
-          width={doc.ink.width} height={doc.paperHeightLogical}
-          strokes={doc.ink.strokes} label="独立演算纸画布" className="block h-full w-full"
+          width={doc.ink.width}
+          height={doc.paperHeightLogical}
+          strokes={doc.ink.strokes}
+          label="独立演算纸画布"
+          color={inkPrefs.evidenceCanvas.color}
+          weight={inkPrefs.evidenceCanvas.weight}
+          allowTouchDraw={inkPrefs.allowTouchDraw}
+          className="block h-full w-full"
           onStroke={writable ? (stroke: EvidenceStroke) => change(strokes => [
             ...strokes, { ...stroke, points: [...stroke.points], id: crypto.randomUUID() },
           ]) : undefined}

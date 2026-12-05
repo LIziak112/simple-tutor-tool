@@ -45,7 +45,7 @@ export interface KernelToolExtra {
 }
 
 const TOOL_TRIGGER_BASE =
-  'inline-flex min-h-8 max-md:min-h-11 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors';
+  'inline-flex min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 pointer-coarse:px-3 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors';
 const TOOL_TRIGGER_IDLE =
   'border-[var(--border-control)] bg-card text-foreground hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]';
 const TOOL_TRIGGER_ACTIVE =
@@ -333,6 +333,21 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
         onSettling={ctx.extra.onScratchSettling}
       />
     ) : null,
+  });
+
+  reg.register({
+    toolId: 'ownclass.material_ink',
+    displayName: '圈画材料',
+    iconKey: 'highlighter',
+    allowedMounts: ['block-header'],
+    defaultMount: 'block-header',
+    surfaceMount: 'block-overlay',
+    activationMode: 'toggle',
+    exclusiveGroup: 'pointer-capture',
+    keepAlive: true,
+    defaultOrder: 15,
+    isAvailable: (ctx) => ctx.scopeKey.startsWith('material:') && !ctx.readOnly,
+    renderSurface: () => null,
   });
 
   // 3. Plane 2 Cognitive AI Companion & Memory Panel (backed by cognitive.db)

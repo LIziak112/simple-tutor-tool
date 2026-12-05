@@ -106,7 +106,7 @@ export class InkCanvasEngine {
   private strokeSeq: number;
   private toolbar: InkToolbarState;
   private readonly palmConfig: PalmRejectionConfig;
-  private readonly allowTouchDraw: boolean;
+  private allowTouchDraw: boolean;
   private readonly deferEraseUntilPointerUp: boolean;
   private readonly maxHistory: number;
 
@@ -133,6 +133,14 @@ export class InkCanvasEngine {
 
   setToolbar(patch: Partial<InkToolbarState>): void {
     this.toolbar = { ...this.toolbar, ...patch };
+  }
+
+  getAllowTouchDraw(): boolean {
+    return this.allowTouchDraw;
+  }
+
+  setAllowTouchDraw(allow: boolean): void {
+    this.allowTouchDraw = allow;
   }
 
   getStrokes(): readonly InkKitStroke[] {

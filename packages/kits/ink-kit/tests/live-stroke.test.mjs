@@ -142,3 +142,63 @@ test('deferred eraser commits all hits on owner release in one undo step', () =>
   assert.equal(engine.redo(), true);
   assert.equal(engine.getVisibleStrokes().length, 0);
 });
+
+test('P1-Track 5: setAllowTouchDraw dynamically toggles finger drawing while seenPen still guards against palm contacts', () => {
+  const engine = new InkCanvasEngine({ allowTouchDraw: false });
+  assert.equal(engine.getAllowTouchDraw(), false);
+
+  const fingerSample = (pointerId, x) => ({
+    pointerId,
+    pointerType: 'touch',
+    x,
+    y: 80,
+    pressure: 0.5,
+    contactWidth: 12,
+    contactHeight: 12,
+    timestampMs: 1000 + x,
+  });
+
+  // Rejected when allowTouchDraw is false
+  assert.equal(engine.onPointerDown(fingerSample(1, 40)).accepted, false);
+
+  // Dynamically enabled via session preference update
+  engine.setAllowTouchDraw(true);
+  assert.equal(engine.getAllowTouchDraw(), true);
+  assert.equal(engine.onPointerDown(fingerSample(2, 60)).accepted, true);
+  assert.ok(engine.onPointerUp(2));
+  assert.equal(engine.getVisibleStrokes().length, 1);
+
+  // Oversized palm contact (> maxTouchContactPx = 32) is still rejected in finger mode
+  assert.equal(
+    engine.onPointerDown({
+      pointerId: 3,
+      pointerType: 'touch',
+      x: 100,
+      y: 100,
+      pressure: 0.5,
+      contactWidth: 42,
+      contactHeight: 40,
+      timestampMs: 2000,
+    }).accepted,
+    false
+  );
+
+  // Once a stylus ('pen') touches the canvas, subsequent touch palm contacts are rejected
+  assert.equal(
+    engine.onPointerDown({
+      pointerId: 4,
+      pointerType: 'pen',
+      x: 150,
+      y: 90,
+      pressure: 0.65,
+      timestampMs: 2100,
+    }).accepted,
+    true
+  );
+  assert.ok(engine.onPointerUp(4));
+  assert.equal(engine.onPointerDown(fingerSample(5, 180)).accepted, false);
+
+  // Toggling back to false keeps getAllowTouchDraw accurate
+  engine.setAllowTouchDraw(false);
+  assert.equal(engine.getAllowTouchDraw(), false);
+});

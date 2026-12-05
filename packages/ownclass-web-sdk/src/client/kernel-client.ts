@@ -338,8 +338,13 @@ export class OwnClassKernelClient {
     return this.request('POST', '/api/kernel/telemetry', { events }, signal);
   }
 
-  getNodeAnnotation(runId: RunId, nodeId: string, signal?: AbortSignal): Promise<Result<{ readonly revision: number; readonly draft: unknown }>> {
-    return getNodeAnnotationOp(this.plane2Ctx, runId, nodeId, signal);
+  getNodeAnnotation(
+    runId: RunId,
+    nodeId: string,
+    signal?: AbortSignal,
+    options?: { readonly phase?: 'scratch' | 'correction' },
+  ): Promise<Result<{ readonly revision: number; readonly draft: unknown }>> {
+    return getNodeAnnotationOp(this.plane2Ctx, runId, nodeId, signal, options);
   }
 
   saveNodeAnnotation(

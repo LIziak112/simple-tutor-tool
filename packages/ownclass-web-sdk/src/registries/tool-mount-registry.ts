@@ -187,19 +187,27 @@ export class ToolActivationController<TOutput = unknown, TExtra = unknown> {
   activate(scopeKey: string, toolId: string): void {
     const plugin = this.registry.get(toolId);
     if (!plugin) return;
+    const preemptedScopes: string[] = [];
+    if (plugin.exclusiveGroup) {
+      for (const [otherScope, activeSet] of this.activeByScope.entries()) {
+        let changed = false;
+        for (const otherId of Array.from(activeSet)) {
+          if (otherScope === scopeKey && otherId === toolId) continue;
+          const other = this.registry.get(otherId);
+          if (other?.exclusiveGroup === plugin.exclusiveGroup) {
+            activeSet.delete(otherId);
+            changed = true;
+          }
+        }
+        if (changed && otherScope !== scopeKey) {
+          preemptedScopes.push(otherScope);
+        }
+      }
+    }
     let active = this.activeByScope.get(scopeKey);
     if (!active) {
       active = new Set();
       this.activeByScope.set(scopeKey, active);
-    }
-    if (plugin.exclusiveGroup) {
-      for (const otherId of Array.from(active)) {
-        if (otherId === toolId) continue;
-        const other = this.registry.get(otherId);
-        if (other?.exclusiveGroup === plugin.exclusiveGroup) {
-          active.delete(otherId);
-        }
-      }
     }
     active.add(toolId);
     let mounted = this.mountedByScope.get(scopeKey);
@@ -209,6 +217,9 @@ export class ToolActivationController<TOutput = unknown, TExtra = unknown> {
     }
     mounted.add(toolId);
     this.emitScope(scopeKey);
+    for (const s of preemptedScopes) {
+      this.emitScope(s);
+    }
   }
 
   deactivate(scopeKey: string, toolId: string): void {
