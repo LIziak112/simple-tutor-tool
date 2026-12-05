@@ -21,7 +21,7 @@ import { useStudentMe } from "@/features/auth/student-auth";
 import { DeviceSettingsSection } from "@/features/devices/DeviceSettingsSection";
 import { useInkProfileSelection } from "@/features/ink/ink-profile-store";
 import { KeyboardBindingsSection } from "@/features/keyboard/KeyboardBindingsSection";
-import { usePortalRoutes } from "@/features/runtime/portal-runtime";
+import { usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { aiDisplayReturnTo } from "@/features/student-ai/ai-display-return";
 import { StudentAiDisplaySection } from "@/features/student-ai/StudentAiDisplaySection";
 import { StudentAiPromptsSection } from "@/features/student-ai/StudentAiPromptsSection";
@@ -36,7 +36,7 @@ const THEME_ICON_MAP: Record<ThemeId, typeof Sun> = {
 };
 
 export default function StudentSettingsPage() {
-  const routes = usePortalRoutes();
+  const { routes, capabilities } = usePortalRuntime();
   const { themeId, themes, setTheme } = useTheme();
   const { data: student } = useStudentMe();
   const [params] = useSearchParams();
@@ -108,10 +108,12 @@ export default function StudentSettingsPage() {
                 <p className="break-words text-sm font-semibold text-foreground">
                   {student?.displayName}
                 </p>
-                <p className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-                  <UserRound aria-hidden className="size-3.5 shrink-0" />
-                  <span className="break-all">{student?.loginName}</span>
-                </p>
+                {capabilities.showLoginName && Boolean(student?.loginName) && (
+                  <p className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                    <UserRound aria-hidden className="size-3.5 shrink-0" />
+                    <span className="break-all">{student?.loginName}</span>
+                  </p>
+                )}
               </div>
             </div>
           </section>

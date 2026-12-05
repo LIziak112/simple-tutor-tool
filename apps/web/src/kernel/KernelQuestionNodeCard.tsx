@@ -206,14 +206,15 @@ function QuestionActionBar(p: {
   );
 }
 
-function deriveNodeFlags(nodeView: ProjectedNodeView, readOnly: boolean) {
+function deriveNodeFlags(nodeView: ProjectedNodeView, readOnly: boolean, hintCount: number) {
   const canSubmit = !readOnly && nodeView.allowedCommands.includes('submit_delivery');
   const canAmend = !readOnly && nodeView.allowedCommands.includes('amend_delivery');
   const hasDeliveries = (nodeView.attempts?.at(-1)?.deliveries.length ?? 0) > 0;
+  const unlockedHintCount = Object.keys(nodeView.feedback?.assets ?? {}).filter((k) => /^hint_\d+$/.test(k)).length;
   return {
     canWrite: canSubmit || canAmend,
     canAmendOpen: canAmend && Boolean(nodeView.currentOpenAttemptId),
-    canHint: !readOnly && nodeView.allowedCommands.includes('request_hint'),
+    canHint: !readOnly && nodeView.allowedCommands.includes('request_hint') && hintCount > unlockedHintCount,
     showSealedScratch: readOnly || hasDeliveries,
   };
 }
@@ -274,7 +275,7 @@ export function KernelQuestionNodeCard({
   const meta = parseQuestionSlotMeta(primaryItem);
   const inkSlot = nodeSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? primarySlot;
   const slotDriverIds = nodeSpec.slots.map((s) => s.artifactDriverId).filter((d): d is string => typeof d === 'string');
-  const flags = deriveNodeFlags(nodeView, shared.readOnly);
+  const flags = deriveNodeFlags(nodeView, shared.readOnly, meta.hintCount);
   const outcomeBadge = formatOutcomeBadge(nodeView.feedback?.verdictFields?.outcome);
   const typeLabel = KERNEL_QUESTION_TYPE_LABELS[meta.questionType] || meta.questionType || '题目';
   const annotationTargetId = `question-annotation-target-${nodeSpec.nodeId}`;

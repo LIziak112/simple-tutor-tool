@@ -128,6 +128,14 @@ export const sharedLearningChildRoutes = (
       path="notebook/:questionId"
       element={withPageSuspense(<StudentQuestionNotebookPage />)}
     />
+    <Route
+      path="memos/:memoId/source"
+      element={withPageSuspense(<MemoSourcePage />)}
+    />
+    <Route
+      path="runs/:runId"
+      element={withPageSuspense(<StudentKernelRunPage />)}
+    />
   </>
 );
 
@@ -183,14 +191,6 @@ export const studentRoutes = (
       <Route
         path="records/wrong"
         element={<Navigate to="/s/wrong" replace />}
-      />
-      <Route
-        path="memos/:memoId/source"
-        element={withPageSuspense(<MemoSourcePage />)}
-      />
-      <Route
-        path="runs/:runId"
-        element={withPageSuspense(<StudentKernelRunPage />)}
       />
       <Route
         path="v3/runs/:runId"

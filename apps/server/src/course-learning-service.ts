@@ -13,9 +13,18 @@ import {
   type SpecId,
   type SpecVersion,
 } from '@learning-kernel/core';
+import {
+  buildCourseAttemptSummary,
+  buildHostLessonPreset,
+  HOST_LESSON_PRESET_ID,
+  isCourseRunSubmittable,
+  projectSubmittedCourseAttemptMetrics,
+  type SubmittedCourseAttemptMetrics,
+} from './course-lesson-policy.js';
 import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 import { projectNamespaceRuns } from './kernel-read-projections.js';
 import { orderLearningAttempts, summarizeCourseAttempts } from './learning-analytics-matrix.js';
+import { orderingReviewLocator } from './ordering-review-policy.js';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   courseItemDataSchema,
@@ -131,13 +140,8 @@ type CourseRow = z.infer<typeof courseRowSchema>;
 type LectureRow = z.infer<typeof lectureRowSchema>;
 type UnitRow = z.infer<typeof unitRowSchema>;
 type AttemptRow = z.infer<typeof attemptRowSchema>;
-type CourseUnitContext = {
-  readonly course: CourseRow;
-  readonly unit: UnitRow;
-};
-type LessonContext = CourseUnitContext & {
-  readonly lecture: LectureRow;
-};
+type CourseUnitContext = { readonly course: CourseRow; readonly unit: UnitRow };
+type LessonContext = CourseUnitContext & { readonly lecture: LectureRow };
 
 interface VisibleItem {
   readonly raw: z.infer<typeof courseItemRowSchema>;
@@ -165,6 +169,7 @@ export class CourseLearningService {
     }) => void) | undefined,
   ) {
     this.ensureSchema();
+    this.handle?.app?.presets?.register(buildHostLessonPreset());
   }
 
   ensureSchema(): void {
@@ -393,29 +398,13 @@ export class CourseLearningService {
     const rows = this.attempts(actor.namespaceId, actor.principalId, courseId, unitId);
     if (rows.length === 0) return null;
 
-    const submitted: Array<{ readonly row: AttemptRow; readonly score: number | null; readonly pending: number }> = [];
+    const chronological: SubmittedCourseAttemptMetrics[] = [];
     for (const row of rows) {
       if (row.submitted_at === null) continue;
-      const projected = await this.handle.app.kernel.engine.getView(actor, row.run_id);
-      if (!projected.ok) throw new Error(projected.error.message);
-      const summary = projected.value.summary;
-      const score = summary && summary.denominator > 0
-        ? Math.round((summary.numerator / summary.denominator) * 100)
-        : null;
-      const pending = summary?.breakdown.pendingEval
-        ?? Object.values(projected.value.nodes ?? {}).filter((node) => node.hasPendingEval).length;
-      submitted.push({ row, score, pending });
+      await this.releaseCourseFeedback(actor, row);
+      chronological.push(await projectSubmittedCourseAttemptMetrics(this.handle, actor, row.run_id));
     }
-    const scores = submitted.flatMap((entry) => entry.score === null ? [] : [entry.score]);
-    return {
-      count: rows.length,
-      submittedCount: submitted.length,
-      hasDraft: rows.some((row) => row.submitted_at === null),
-      firstScore: submitted[0]?.score ?? null,
-      latestScore: submitted.at(-1)?.score ?? null,
-      bestScore: scores.length > 0 ? Math.max(...scores) : null,
-      pendingCount: submitted.reduce((sum, entry) => sum + entry.pending, 0),
-    };
+    return buildCourseAttemptSummary(rows.length, rows.some((row) => row.submitted_at === null), chronological);
   }
 
   private async projectCourseItem(actor: ActorContext, courseId: string, item: VisibleItem): Promise<StudentCourseItem> {
@@ -623,7 +612,6 @@ export class CourseLearningService {
       const unit = this.unit(namespaceId, linked.unit_id);
       return unit?.deleted_at === null && unit.question_count > 0 ? unit : undefined;
     }
-    // A pre-link import must retain exactly the same source in both resources.
     const candidates = z.array(unitRowSchema).parse(db.prepare(
       `SELECT id,spec_id,spec_version,title,topic,question_count,markdown,deleted_at,updated_at
        FROM host_library_units WHERE namespace_id=? AND markdown=? AND deleted_at IS NULL AND question_count>0 LIMIT 2`,
@@ -719,12 +707,14 @@ export class CourseLearningService {
     };
   }
 
-  private courseSpecId(namespaceId: string, courseId: string, unit: UnitRow): SpecId {
-    return specIdSchema.parse(`course_${digest(`${namespaceId}:${courseId}:${unit.id}:${unit.spec_version}`)}`);
+  private courseSpecId(namespaceId: string, courseId: string, unit: UnitRow, isLesson = false): SpecId {
+    const prefix = isLesson ? 'course_lesson_' : 'course_';
+    return specIdSchema.parse(`${prefix}${digest(`${namespaceId}:${courseId}:${unit.id}:${unit.spec_version}`)}`);
   }
 
-  private async ensureCourseSpec(actor: ActorContext, courseId: string, unit: UnitRow): Promise<SpecId> {
-    const specId = this.courseSpecId(actor.namespaceId, courseId, unit);
+  private async ensureCourseSpec(actor: ActorContext, courseId: string, unit: UnitRow, isLesson = false): Promise<SpecId> {
+    if (isLesson) this.handle.app.presets.register(buildHostLessonPreset());
+    const specId = this.courseSpecId(actor.namespaceId, courseId, unit, isLesson);
     const existing = this.handle.app.kernel.engine.exportPersistenceSnapshot().compiledSpecs.some(
       (spec) => spec.namespaceId === actor.namespaceId && spec.specId === specId && spec.version === unit.spec_version,
     );
@@ -733,7 +723,7 @@ export class CourseLearningService {
       documentKind: 'ownclass.md-dsl',
       specId,
       specVersion: unit.spec_version,
-      presetId: 'timed_exam',
+      presetId: isLesson ? HOST_LESSON_PRESET_ID : 'timed_exam',
       source: unit.markdown,
     });
     if (!published.ok) throw new Error(published.error.message);
@@ -767,9 +757,9 @@ export class CourseLearningService {
       attemptNo: attempt.attempt_no,
       submittedAt: attempt.submitted_at,
       feedbackMode: attempt.feedback_mode,
-      allowPerQuestionFeedback: false,
+      allowPerQuestionFeedback: attempt.feedback_mode === 'per_question',
       allowedActions: {
-        submit: attempt.submitted_at === null && projected.value.runCompleted,
+        submit: attempt.submitted_at === null && isCourseRunSubmittable(projected.value),
         redo: this.canRedo(actor, attempt),
       },
     });
@@ -781,6 +771,7 @@ export class CourseLearningService {
     lecture?: LectureRow | undefined,
     redo?: { operationId: string; previousRunId: RunId },
   ) {
+    const isLesson = lecture !== undefined;
     const attemptNoRow = z.object({ next_attempt: z.number().int().min(1) }).parse(
       this.getDb()
         .prepare(
@@ -791,7 +782,7 @@ export class CourseLearningService {
         )
         .get(actor.namespaceId, actor.principalId, context.course.course_id, context.unit.id),
     );
-    const specId = await this.ensureCourseSpec(actor, context.course.course_id, context.unit);
+    const specId = await this.ensureCourseSpec(actor, context.course.course_id, context.unit, isLesson);
     const operationId = operationIdSchema.parse(
       `course_${digest(`${actor.namespaceId}:${actor.principalId}:${context.course.course_id}:${context.unit.id}:${attemptNoRow.next_attempt}`)}`,
     );
@@ -799,19 +790,25 @@ export class CourseLearningService {
       actor,
       operationId,
       spec: { kind: 'registered', specId, specVersion: context.unit.spec_version },
-      // The course's timed_exam preset does not publish references for unjudged answers.
-      hostAnchor: { containerType: 'course', containerId: context.course.course_id, locator: { orderingSelfReviewEnabled: false } },
+      hostAnchor: {
+        containerType: 'course',
+        containerId: context.course.course_id,
+        locator: isLesson
+          ? orderingReviewLocator(this.getDb(), actor.namespaceId)
+          : { orderingSelfReviewEnabled: false },
+      },
     });
     if (!started.ok) throw new Error(started.error.message);
     this.recordOrigin?.(started.value.run);
     const nowIso = this.clock.nowIso();
+    const feedbackMode = isLesson ? 'per_question' : 'after_attempt';
     this.getDb().transaction(() => {
       this.getDb()
         .prepare(
           `INSERT INTO host_learning_attempts
             (namespace_id, run_id, student_id, source_type, assignment_id, course_id,
              unit_id, started_at, submitted_at, attempt_no, feedback_mode)
-           VALUES (?, ?, ?, 'course', NULL, ?, ?, ?, NULL, ?, 'after_attempt')`,
+           VALUES (?, ?, ?, 'course', NULL, ?, ?, ?, NULL, ?, ?)`,
         )
         .run(
           actor.namespaceId,
@@ -821,6 +818,7 @@ export class CourseLearningService {
           context.unit.id,
           nowIso,
           attemptNoRow.next_attempt,
+          feedbackMode,
         );
       if (lecture) {
         this.getDb()
@@ -878,7 +876,7 @@ export class CourseLearningService {
     );
 
     const attempts = [];
-    const submittedScores: Array<{ attemptNo: number; score: number | null; pending: number }> = [];
+    const submittedEntries: Array<{ attemptNo: number; metrics: SubmittedCourseAttemptMetrics }> = [];
     for (const row of attemptRows) {
       if (row.submitted_at === null) {
         attempts.push({
@@ -891,40 +889,30 @@ export class CourseLearningService {
         });
         continue;
       }
-      const projected = await this.handle.app.kernel.engine.getView(actor, row.run_id);
-      if (!projected.ok) throw new Error(projected.error.message);
-      const viewSummary = projected.value.summary;
-      const score = viewSummary && viewSummary.denominator > 0
-        ? Math.round((viewSummary.numerator / viewSummary.denominator) * 100)
-        : null;
-      const pending = viewSummary?.breakdown.pendingEval
-        ?? Object.values(projected.value.nodes ?? {}).filter((node) => node.hasPendingEval).length;
+      await this.releaseCourseFeedback(actor, row);
+      const metrics = await projectSubmittedCourseAttemptMetrics(this.handle, actor, row.run_id);
       attempts.push({
         attemptId: runIdToUuid(row.run_id),
         attemptNo: row.attempt_no,
-        status: pending > 0 ? ('submitted' as const) : ('graded' as const),
-        score,
+        status: metrics.status,
+        score: metrics.score,
+        ...(metrics.resultCounts ? { resultCounts: metrics.resultCounts } : {}),
         startedAt: row.started_at,
         submittedAt: row.submitted_at,
       });
-      submittedScores.push({ attemptNo: row.attempt_no, score, pending });
+      submittedEntries.push({ attemptNo: row.attempt_no, metrics });
     }
 
-    const chronologicalSubmitted = [...submittedScores].sort((a, b) => a.attemptNo - b.attemptNo);
-    const numericScores = chronologicalSubmitted.flatMap((entry) =>
-      entry.score === null ? [] : [entry.score],
-    );
+    const chronologicalSubmitted = [...submittedEntries]
+      .sort((a, b) => a.attemptNo - b.attemptNo)
+      .map((entry) => entry.metrics);
     const summary = attemptRows.length === 0
       ? null
-      : {
-          count: attemptRows.length,
-          submittedCount: chronologicalSubmitted.length,
-          hasDraft: attemptRows.some((row) => row.submitted_at === null),
-          firstScore: chronologicalSubmitted[0]?.score ?? null,
-          latestScore: chronologicalSubmitted.at(-1)?.score ?? null,
-          bestScore: numericScores.length > 0 ? Math.max(...numericScores) : null,
-          pendingCount: chronologicalSubmitted.reduce((sum, entry) => sum + entry.pending, 0),
-        };
+      : buildCourseAttemptSummary(
+          attemptRows.length,
+          attemptRows.some((row) => row.submitted_at === null),
+          chronologicalSubmitted,
+        );
 
     const fmTopic = typeof lectureTopic === 'string' ? lectureTopic.trim() || null : null;
 
@@ -948,7 +936,6 @@ export class CourseLearningService {
   async openLesson(actor: ActorContext, lectureId: string, courseId: string | undefined) {
     const sourceCourseId = courseId ?? this.visibleLesson(actor, lectureId, undefined).course.course_id;
     return this.exclusive(this.openKey(actor, sourceCourseId), async () => {
-      // Keep the owner's settled history readable when current catalog access has changed.
       const previous = this.latestLessonAttempt(actor.namespaceId, actor.principalId, sourceCourseId, lectureId);
       if (previous) {
         if (previous.submitted_at === null) this.lessonDraftContext(actor, previous, lectureId);
@@ -1078,7 +1065,7 @@ export class CourseLearningService {
     }
     const projected = await this.handle.app.kernel.engine.getView(actor, attempt.run_id);
     if (!projected.ok) throw new Error(projected.error.message);
-    if (!projected.value.runCompleted) {
+    if (!isCourseRunSubmittable(projected.value)) {
       return fail('COURSE_INCOMPLETE', '请先提交全部题目，再确认交卷。', 409);
     }
     await this.releaseCourseFeedback(actor, attempt);
@@ -1164,10 +1151,6 @@ export class CourseLearningService {
     if (!historicalUnit || !this.getDb().prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_content_lesson_supersessions'").get()) {
       return fail('UNAUTHORIZED', '课程作答来源已失效。', 403);
     }
-    // Only importer-recorded transitions of this exact lecture may retain an old
-    // draft. Membership, archival, current visibility and identity remain required.
-    // The context carries the old unit ID only; Kernel still supplies the frozen
-    // run's spec/content and never recompiles from the current library Markdown.
     const transitions = z.array(z.object({ old_unit_id: z.string(), new_unit_id: z.string().nullable() })).parse(this.getDb().prepare(
       'SELECT old_unit_id,new_unit_id FROM host_content_lesson_supersessions WHERE namespace_id=? AND lecture_id=?',
     ).all(actor.namespaceId, lectureId));

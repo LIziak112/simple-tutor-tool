@@ -14,7 +14,7 @@ import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import { ToolActivationController, type ToolPlacementConfig } from '@ownclass/web-sdk';
 import { orderingAnswersSchema, releasedKernelReviewSchema } from '@tutor/contract';
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useMemo, useRef, useState } from 'react';
 import { z } from 'zod';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import { type QuestionPillItem, QuestionPillStrip } from '@/components/patterns/QuestionPillStrip';
@@ -277,7 +277,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const orderingReferences = useMemo(() => z.record(z.string(), orderingAnswersSchema).safeParse(p.releasedOrderingReferences), [p.releasedOrderingReferences]);
   const deliveryIds = collectRunDeliveryIds(p.spec.nodes, projection.view);
   const submittedEvidence = useStudentSubmittedEvidence(p.runId, readOnly || deliveryIds.length > 0 ? JSON.stringify(deliveryIds) : null);
-  const materialInkControllers = useMaterialInkControllers({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, learnerOpaqueId: p.learnerOpaqueId, originErasureSeq: p.originErasureSeq, readOnly, nodes: p.spec.nodes, onResetActiveCapture: () => setActiveMaterialCaptureKey(null) });
+  const materialInkControllers = useMaterialInkControllers({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, learnerOpaqueId: p.learnerOpaqueId, originErasureSeq: p.originErasureSeq, readOnly, nodes: p.spec.nodes, publicItems: p.publicItems, onResetActiveCapture: () => setActiveMaterialCaptureKey(null) });
 
   const toolController = useMemo(() => new ToolActivationController(SHARED_TOOL_REGISTRY), []);
   const registeredToolIds = useMemo(() => SHARED_TOOL_REGISTRY.listAll().map((t) => t.toolId), []);
@@ -310,7 +310,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
       />
       <main ref={mainColumnRef} className="space-y-6">
         <FocusWorkspaceBanners quotedExcerpt={quotedExcerpt} onDismissQuote={() => setQuotedExcerpt(null)} errorMsg={submission.errorMsg} />
-        {groupNodeSegments(p.spec.nodes).map((seg, segIdx) => (
+        {groupNodeSegments(p.spec.nodes, p.publicItems).map((seg, segIdx) => (
           <KernelMaterialSegmentSection
             key={seg.materialRefs.length === 0 ? (seg.items[0]?.nodeSpec.nodeId ?? `solo-${segIdx}`) : `mat-seg-${seg.items[0]?.nodeSpec.nodeId ?? segIdx}`}
             seg={seg} publicItems={p.publicItems} readOnly={readOnly} toolMode={toolMode}

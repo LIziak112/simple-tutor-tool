@@ -49,7 +49,11 @@ export const memoSourceQuestionSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("question"),
     paperTitle: z.string().min(1),
-    attemptPath: z.templateLiteral(["/s/attempts/", z.uuid()]),
+    attemptPath: z.union([
+      z.templateLiteral(["/s/attempts/", z.uuid()]),
+      z.templateLiteral(["/p/learn/attempts/", z.uuid()]),
+    ]),
+    attemptId: z.uuid().optional(),
     question: attemptQuestionPublicSchema,
     questionNo: z.number().int().positive(),
     questionCount: z.number().int().positive(),

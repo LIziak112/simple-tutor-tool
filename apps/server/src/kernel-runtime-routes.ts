@@ -33,6 +33,7 @@ import {
 } from '@ownclass/plugins';
 import { AssignmentError, type AssignmentService } from './assignment-service.js';
 import type { CourseLearningService } from './course-learning-service.js';
+import { projectPreSubmitHints } from './course-lesson-policy.js';
 import {
   allowsHistoricalGraceDelivery, bindFrozenDraftInk, boundFrozenDraftInk, isHistoricalTimedRun,
   projectHistoricalGraceView, readAnswerDraft, readHistoricalGraceView, saveAnswerDraft,
@@ -570,17 +571,20 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
         }
         const result = await handle.app.submitAndAutoGrade(auth.actor, cmd, writeCompanion);
         if (!result.ok) return c.json(result, statusForKernelError(result.error.code));
-        const view =
+        const baseView =
           anchor.learnerId === auth.actor.principalId
             ? projectHistoricalGraceView(db, auth.actor.namespaceId, { ...boot.value, view: result.value.view })
             : result.value.view;
+        const view = await projectPreSubmitHints(handle, auth.actor, urlRunId, baseView);
         return c.json({ ok: true, value: { ...result.value, view } });
       }
       const out =
         cmd.kind === 'submit_delivery'
           ? await handle.app.submitAndAutoGrade(auth.actor, cmd, writeCompanion)
           : await handle.app.kernel.executeCommand(auth.actor, cmd);
-      return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
+      if (!out.ok) return c.json(out, statusForKernelError(out.error.code));
+      const view = await projectPreSubmitHints(handle, auth.actor, urlRunId, out.value.view);
+      return c.json({ ok: true, value: { ...out.value, view } });
     });
   });
 
@@ -720,7 +724,9 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     if (tombstone) return c.json({ ok: false, error: { code: 'STATE_NOT_ALLOWED', message: 'This run was erased.', retryable: false }, tombstone }, 404);
     await authorizeLearningRun(auth.actor, rawRunId);
     const out = await readHistoricalGraceView(handle, handle.app.kernel.store.db, auth.actor, rawRunId);
-    return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
+    if (!out.ok) return c.json(out, statusForKernelError(out.error.code));
+    const value = await projectPreSubmitHints(handle, auth.actor, rawRunId, out.value);
+    return c.json({ ok: true, value });
   });
 
   app.get('/api/kernel/runs/:runId/bootstrap', async (c) => {
@@ -740,10 +746,11 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     const { spec, publicItems: rawPublicItems } = bootRes.value;
     const anchor = handle.app.kernel.engine.getRunAnchor(rawRunId);
     const db = handle.app.kernel.store.db;
-    const view =
+    const baseView =
       anchor && anchor.learnerId === auth.actor.principalId && isHistoricalTimedRun(db, anchor)
         ? projectHistoricalGraceView(db, auth.actor.namespaceId, bootRes.value)
         : bootRes.value.view;
+    const view = await projectPreSubmitHints(handle, auth.actor, rawRunId, baseView);
     const review = await releasedHistoricalReview(auth.actor, rawRunId, bootRes.value);
     const originErasureSeq = multiKernel.authorityStore.getRunOriginErasureSeq(rawRunId) ?? 0;
     if (

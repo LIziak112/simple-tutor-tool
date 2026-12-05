@@ -103,10 +103,11 @@ export function MemoDeviceName({ memo }: { memo: Memo }) {
 export function MemoSource({ memo }: { memo: Memo }) {
   const { routes, portal, clients } = usePortalRuntime();
   const navigate = useNavigate();
+  const usesDedicatedAttemptSource = portal === "student" || portal === "personal";
   const source = useMutation({
     mutationFn: () => clients.memoSourceTargetApi(memo.id),
     onSuccess: (target) => {
-      if (portal === "student" && target.kind === "attempt") {
+      if (usesDedicatedAttemptSource && target.kind === "attempt") {
         void navigate(routes.learning(`memos/${encodeURIComponent(memo.id)}/source`));
       }
     },
@@ -114,7 +115,7 @@ export function MemoSource({ memo }: { memo: Memo }) {
   const label = memoSourceLabel(memo);
   if (memo.sourceUnavailable) return <p className="text-xs">来源当前不可用</p>;
   if (label === null) return null;
-  const href = source.data && !(portal === "student" && source.data.kind === "attempt")
+  const href = source.data && !(usesDedicatedAttemptSource && source.data.kind === "attempt")
     ? memoSourceHref(routes, source.data)
     : null;
   return (

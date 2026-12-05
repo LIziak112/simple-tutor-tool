@@ -19,6 +19,7 @@ import { readHostMemoPresentation } from './memo-media-service.js';
 import { publicStudentId } from './host-crypto-primitives.js';
 import { ensureStageCSchema } from './host-stagec-kv.js';
 import { CourseLearningError, type CourseLearningService } from './course-learning-service.js';
+import { personalAccountOwner } from './sqlite-session-store.js';
 import { learningQuestionMatches as matches, readStudentLearning, selectLearningQuestion, type AuthorizeLearningRead } from './student-learning-reads.js';
 
 const rowSchema = z.object({ memo_id: z.string().min(1), content: z.string(), tags_json: z.string(),
@@ -137,9 +138,13 @@ export class HostMemoService {
       return item ? [materialPublicSchema.parse(item.publicPayload)] : [];
     });
     const payload = node.latest?.entries.find(entry => entry.payload.kind === 'scalar')?.payload;
+    const isPersonal = Boolean(personalAccountOwner(this.deps.getDb(), actor.namespaceId));
+    const attemptPath = isPersonal
+      ? (`/p/learn/attempts/${run.record.attemptId}` as const)
+      : (`/s/attempts/${run.record.attemptId}` as const);
     return memoSourceQuestionSchema.parse({
       kind: 'question', paperTitle: run.source.assignmentTitle ?? node.questionOrigin?.unitTitle ?? run.source.unitTitle ?? '作答记录',
-      attemptPath: `/s/attempts/${run.record.attemptId}`, question: { ...question, questionRevisionId: revision },
+      attemptPath, attemptId: run.record.attemptId, question: { ...question, questionRevisionId: revision },
       questionNo, questionCount, materials,
       answer: payload?.kind === 'scalar' ? studentAnswerFromScalar(question.type, payload.value) : null,
     });
