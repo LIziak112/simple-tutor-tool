@@ -19,6 +19,7 @@ import {
   type PreparedSubmissionJournal, readLocalDraft, type SubmissionJournal, submissionJournal,
 } from './kernel-draft-journal.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
+import type { KernelAttemptTelemetryController } from './use-kernel-attempt-telemetry.js';
 
 type SubmitCommand = Extract<KernelCommand, { readonly kind: 'submit_delivery' }> & { readonly companionInk?: ArtifactRef };
 type SpecNode = PublicRunSpec['nodes'][number];
@@ -104,17 +105,19 @@ function collectPreparedNodeEntries(nodeSpec: SpecNode, openAttempt: NonNullable
   return { entries, ...(companionInk ? { companionInk } : {}) };
 }
 
-function buildPreparedJournal(nodeSpec: SpecNode, nodeView: ProjectedNodeView, canAmend: boolean, publicItems: PublicItemMap, drafts: KernelDraftJournalController): PreparedSubmissionJournal {
+function buildPreparedJournal(nodeSpec: SpecNode, nodeView: ProjectedNodeView, canAmend: boolean, publicItems: PublicItemMap, drafts: KernelDraftJournalController, telemetry: KernelAttemptTelemetryController | undefined): PreparedSubmissionJournal {
   if (drafts.failedDraftWrites.current.size) throw new Error('请先重试保存本机草稿。');
   const openAttemptId = nodeView.currentOpenAttemptId;
   const openAttempt = nodeView.attempts?.find((a) => a.attemptId === openAttemptId);
   const amendedSlots = canAmend && openAttemptId ? nodeView.activeAmendTargetsBySlot : undefined;
   const { entries, companionInk } = collectPreparedNodeEntries(nodeSpec, openAttempt, amendedSlots, publicItems, drafts);
   if (!entries.length) throw new Error('请先填写答案或完成手写作答后再提交。');
+  const clientElapsedMs = telemetry ? Math.max(0, Math.round(telemetry.snapshotNodeElapsedMs(nodeSpec.nodeId))) : undefined;
   return {
     state: 'prepared', operationId: makeStableOpId(amendedSlots ? 'amd' : 'sub'), amendments: amendedSlots,
     attemptIntent: openAttemptId ? { mode: 'continue', attemptId: openAttemptId } : { mode: 'start_new', expectedAttemptCount: nodeView.attemptCount },
     entries, ...(companionInk ? { companionInk } : {}),
+    ...(clientElapsedMs !== undefined ? { clientElapsedMs } : {}),
   };
 }
 
@@ -124,6 +127,7 @@ interface SubmissionExecContext {
   readonly acceptServerProjection: (nextView: ProjectedView) => boolean;
   readonly onCommandComplete: (() => void) | undefined; readonly setErrorMsg: (msg: string | null) => void;
   readonly drafts: KernelDraftJournalController; readonly scratchFlushers: MutableRefObject<Map<string, () => Promise<boolean>>>;
+  readonly telemetry?: KernelAttemptTelemetryController | undefined;
 }
 
 async function freezeLocalInkDoc(ctx: SubmissionExecContext, journalOpId: OperationId, doc: KernelInkDoc): Promise<ArtifactRef | null> {
@@ -164,6 +168,7 @@ async function freezeJournalEntries(ctx: SubmissionExecContext, journal: Prepare
   return {
     state: 'frozen', operationId: journal.operationId, attemptIntent: journal.attemptIntent, amendments: journal.amendments,
     entries, ...(companionInk ? { companionInk } : {}),
+    ...(journal.clientElapsedMs !== undefined ? { clientElapsedMs: journal.clientElapsedMs } : {}),
   };
 }
 
@@ -176,6 +181,7 @@ function buildSubmitCommand(runId: RunId, nodeId: NodeId, journal: FrozenSubmiss
       return prior ? { ...entry, amendsDeliveryId: prior } : entry;
     }),
     ...(journal.companionInk ? { companionInk: journal.companionInk } : {}),
+    ...(journal.clientElapsedMs !== undefined ? { clientElapsedMs: journal.clientElapsedMs } : {}),
   };
 }
 
@@ -231,7 +237,7 @@ async function prepareAndFreezeJournal(ctx: SubmissionExecContext, existing: Sub
   let journal = existing;
   if (!journal) {
     if (!ctx.mounted.current) return null;
-    journal = buildPreparedJournal(nodeSpec, nodeView, canAmend, publicItems, ctx.drafts);
+    journal = buildPreparedJournal(nodeSpec, nodeView, canAmend, publicItems, ctx.drafts, ctx.telemetry);
     persistSubmissionJournal(ctx.journalKey, journal);
   }
   if (journal.state === 'prepared') {
@@ -253,6 +259,7 @@ async function runNodeSubmissionFlow(ctx: SubmissionExecContext, nodeSpec: SpecN
     clearSubmissionJournal(ctx.journalKey, existing.operationId); ctx.drafts.frozenInMemory.current.delete(ctx.nodeId); ctx.onCommandComplete?.(); return;
   }
   if (!(await verifyDraftAndScratchSync(ctx, Boolean(existing), deadlinePassed))) return;
+  if (!existing) await ctx.telemetry?.flushBeforeNodeSubmit(ctx.nodeId);
   const frozen = await prepareAndFreezeJournal(ctx, existing, nodeSpec, nodeView, canAmend, publicItems);
   if (!frozen) return;
   const command = buildSubmitCommand(ctx.runId, ctx.nodeId, frozen);
@@ -306,7 +313,7 @@ async function fetchInitialViewEffect(runId: RunId, signal: AbortSignal, activeR
 export interface UseKernelSubmissionActionsParams {
   readonly runId: RunId; readonly localScope: string | undefined; readonly readOnly: boolean;
   readonly client: OwnClassKernelClient; readonly publicItems: PublicItemMap; readonly initialView: ProjectedView | undefined;
-  readonly projection: KernelProjectionController; readonly drafts: KernelDraftJournalController; readonly onCommandComplete: (() => void) | undefined;
+  readonly projection: KernelProjectionController; readonly drafts: KernelDraftJournalController; readonly telemetry?: KernelAttemptTelemetryController | undefined; readonly onCommandComplete: (() => void) | undefined;
 }
 
 function canRecordNodeVerdict(view: ProjectedView | null, nodeId: NodeId): boolean {
@@ -359,7 +366,7 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
     await trackWork((async () => {
       try {
         if (!p.localScope) throw new Error('无法确认本机草稿所属的账号。');
-        const ctx: SubmissionExecContext = { runId: p.runId, nodeId, localScope: p.localScope, journalKey: draftStorageKey(p.localScope, 'submission', nodeId), client: p.client, mounted, acceptServerProjection: p.projection.acceptServerProjection, onCommandComplete: p.onCommandComplete, setErrorMsg, drafts: p.drafts, scratchFlushers };
+        const ctx: SubmissionExecContext = { runId: p.runId, nodeId, localScope: p.localScope, journalKey: draftStorageKey(p.localScope, 'submission', nodeId), client: p.client, mounted, acceptServerProjection: p.projection.acceptServerProjection, onCommandComplete: p.onCommandComplete, setErrorMsg, drafts: p.drafts, scratchFlushers, telemetry: p.telemetry };
         await runNodeSubmissionFlow(ctx, nodeSpec, target.nodeView, target.view.deadlinePassed, target.canAmend, p.publicItems);
       } catch (err) { if (mounted.current) setErrorMsg(err instanceof Error ? err.message : '提交请求异常。'); }
       finally { inFlightLocksRef.current.delete(lockKey); if (mounted.current) removePending(lockKey); }

@@ -3,8 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { analyticsOverviewDataSchema, studentNotebookDataSchema, wrongQuestionsDataSchema, notebookKernelEvidenceSchema } from '@tutor/contract';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  analyticsOverviewDataSchema,
+  analyticsStudentDataSchema,
+  notebookKernelEvidenceSchema,
+  pendingMarkListDataSchema,
+  questionReviewDataSchema,
+  studentListDataSchema,
+  studentNotebookDataSchema,
+  wrongQuestionsDataSchema,
+} from '@tutor/contract';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
 
 const markdown = (unit = 'source_one', stem = 'Frozen source question') => `---\nkind: practice\nunit: ${unit}\ntitle: ${unit}\n---\n\n::::question{id=same_question type=choice difficulty=1}\n${stem}\n- [x] 2\n- [ ] 3\n::::\n`;
@@ -255,4 +264,367 @@ test('notebook resolves unambiguous short question.id, blocks cross-unit ambigui
   await f.complete(await f.assignment({ unitIds: [secondUnit.unitId] }));
   const ambiguous = studentNotebookDataSchema.parse(await f.notebook('same_question'));
   assert.deepEqual(ambiguous.rounds, []);
+});
+
+test('teacher roster reports live lastActivityAt/pendingCount/inProgressLessonCount sorted by recent activity, and question-review lights up hasAiHelp', async t => {
+  const f = await fixture(t);
+  const db = f.server.handle.app.kernel.store.db;
+  const ns = f.server.sessionStore.findByToken(f.tc.split('=')[1]).namespaceId;
+
+  // Seed a legacy stu_* row and a non-v4 8-4-4-4-12 UUID-like row to verify publicStudentId z.uuid() safety
+  const legacyToken = 'stulnk_legacy_lesson_student_0001';
+  db.prepare(
+    'INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('stu_legacy_lesson_01', ns, 'Legacy Lesson Learner', createHash('sha256').update(legacyToken).digest('hex'), '2099-01-01T00:00:00.000Z', '2026-11-27T09:50:00.000Z');
+  db.prepare(
+    'INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('00000000-0000-0000-0000-000000000001', ns, 'Zero UUID Learner', createHash('sha256').update('stulnk_zero_uuid_0001').digest('hex'), '2099-01-01T00:00:00.000Z', '2026-11-27T09:40:00.000Z');
+  const legacyLogin = await f.raw('', '/api/public/s/' + encodeURIComponent(legacyToken));
+  assert.equal(legacyLogin.status, 200);
+  const legacyCookie = legacyLogin.headers.get('set-cookie').split(';')[0];
+
+  f.tick('2026-11-27T10:01:00.000Z');
+  const createdIdle = await f.req(f.tc, '/api/teacher/students', { displayName: 'Idle Newest' }, 201);
+  assert.equal(Object.hasOwn(createdIdle.student, 'lastActivityAt'), false, 'POST must omit list-only stats');
+  const patchedIdle = await f.req(f.tc, `/api/teacher/students/${createdIdle.student.id}`, { note: '备注' }, 200, 'PATCH');
+  assert.equal(Object.hasOwn(patchedIdle, 'pendingCount'), false, 'PATCH must omit list-only stats');
+
+  // Import a lesson + an ordinary unit and enroll Legacy Lesson Learner
+  const lessonMd = `---\nkind: lesson\nunit: roster_lesson_unit\ntitle: Roster Lesson\n---\n\n# 第1讲 随堂讲练\n\n讲义引言段落。\n\n::::question{id=les_q1 type=choice difficulty=1}\n1 + 1 = ?\n- [x] 2\n- [ ] 3\n::::\n`;
+  const lessonImport = await f.req(f.tc, '/api/teacher/import/commit', { markdown: lessonMd });
+  const lessonLectureId = randomUUID();
+  db.prepare(
+    `INSERT INTO host_library_lectures (id, namespace_id, folder_id, kind, title, markdown, deleted_at, updated_at)
+     VALUES (?, ?, NULL, 'lesson', '第1讲 随堂讲练', ?, NULL, ?)`,
+  ).run(lessonLectureId, ns, lessonMd, '2026-11-27T10:01:00.000Z');
+
+  const initialRoster = studentListDataSchema.parse(await f.req(f.tc, '/api/teacher/students'));
+  const legacySummary = initialRoster.students.find(s => s.displayName === 'Legacy Lesson Learner');
+  assert.ok(legacySummary);
+
+  const course = await f.req(f.tc, '/api/teacher/courses', { name: 'Roster Course' }, 201);
+  await f.req(f.tc, `/api/teacher/courses/${course.id}/members`, { studentIds: ['stu_legacy_lesson_01'] });
+  await f.req(f.tc, `/api/teacher/courses/${course.id}/items`, { items: [{ kind: 'unit', refId: f.unit.unitId }, { kind: 'lecture', refId: lessonLectureId }], visible: true }, 201);
+  await f.req(f.tc, `/api/teacher/courses/${course.id}/items`, { items: [{ kind: 'unit', refId: lessonImport.unitId }], visible: false }, 201);
+
+  // Ordinary unit draft at 10:02 must update lastActivityAt but NOT increment inProgressLessonCount
+  f.tick('2026-11-27T10:02:00.000Z');
+  await f.req(legacyCookie, `/api/student/courses/${course.id}/units/${f.unit.unitId}/attempt`, {});
+  let roster = studentListDataSchema.parse(await f.req(f.tc, '/api/teacher/students')).students;
+  const afterUnitDraft = roster.find(s => s.id === legacySummary.id);
+  assert.equal(afterUnitDraft.lastActivityAt, '2026-11-27T10:02:00.000Z');
+  assert.equal(afterUnitDraft.inProgressLessonCount, 0, 'ordinary unit draft is not a lesson');
+
+  // Lesson draft at 10:03 increments inProgressLessonCount to 1
+  f.tick('2026-11-27T10:03:00.000Z');
+  const lessonAttempt = await f.req(legacyCookie, `/api/student/lectures/${lessonLectureId}/lesson/attempt?courseId=${course.id}`, {});
+
+  // Learner submits a 3-question assignment (1 manual solve + 2 wrong choices) at 10:05
+  const mixedMd = `---\nkind: practice\nunit: roster_mixed_unit\ntitle: Roster Mixed\n---\n\n::::question{id=q_solve type=solve difficulty=2}\n证明该等式成立。\n::::\n\n::::question{id=q_ai_wrong type=choice difficulty=2}\n2 + 2 = ?\n- [x] 4\n- [ ] 5\n::::\n\n::::question{id=q_plain_wrong type=choice difficulty=1}\n3 + 3 = ?\n- [x] 6\n- [ ] 7\n::::\n`;
+  const mixedUnit = await f.req(f.tc, '/api/teacher/import/commit', { markdown: mixedMd });
+  const mixedAsg = await f.assignment({ unitIds: [mixedUnit.unitId] });
+  f.tick('2026-11-27T10:04:00.000Z');
+  const openedMixed = await f.start(mixedAsg);
+  const bootMixed = await f.req(f.learner.cookie, `/api/kernel/runs/${openedMixed.runId}/bootstrap`);
+  for (const [idx, node] of bootMixed.spec.nodes.entries()) {
+    const val = idx === 0 ? '我的手写推导结论' : 'B';
+    await f.req(f.learner.cookie, `/api/kernel/runs/${openedMixed.runId}/commands`, {
+      kind: 'submit_delivery', operationId: randomUUID(), runId: openedMixed.runId, nodeId: node.nodeId,
+      attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+      entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: val } }],
+    });
+  }
+  f.tick('2026-11-27T10:05:00.000Z');
+  await f.submit(mixedAsg, openedMixed);
+
+  const pendingQueue = pendingMarkListDataSchema.parse(await f.req(f.tc, `/api/teacher/pending-marks?studentId=${f.learner.id}`)).marks;
+  assert.equal(pendingQueue.length, 1);
+
+  roster = studentListDataSchema.parse(await f.req(f.tc, '/api/teacher/students')).students;
+  assert.deepEqual(
+    roster.map(s => [s.displayName, s.lastActivityAt, s.pendingCount, s.inProgressLessonCount]),
+    [
+      ['Learner', '2026-11-27T10:05:00.000Z', 1, 0],
+      ['Legacy Lesson Learner', '2026-11-27T10:03:00.000Z', 0, 1],
+      ['Idle Newest', null, 0, 0],
+      ['Zero UUID Learner', null, 0, 0],
+    ],
+  );
+
+  // Manual grade drops pendingCount to 0; targeted revoke restores pendingCount to 1
+  const mark = pendingQueue[0];
+  const graded = await f.req(f.tc, `/api/kernel/runs/${mark.runId}/commands`, {
+    kind: 'record_verdict', action: 'assert', operationId: randomUUID(), runId: mark.runId,
+    target: { scope: 'slot', deliveryId: mark.deliveryId, slotId: mark.slotId, unitId: mark.targetUnitId },
+    lane: 'manual', expectedRevision: 'append_only', outcome: 'correct', score: 1,
+  });
+  roster = studentListDataSchema.parse(await f.req(f.tc, '/api/teacher/students')).students;
+  assert.equal(roster.find(s => s.id === f.learner.id).pendingCount, 0);
+
+  await f.req(f.tc, `/api/kernel/runs/${mark.runId}/commands`, {
+    kind: 'record_verdict', action: 'revoke', operationId: randomUUID(), runId: mark.runId,
+    revokedFactId: graded.fact.factId, expectedRevision: graded.fact.casRevision,
+  });
+  roster = studentListDataSchema.parse(await f.req(f.tc, '/api/teacher/students')).students;
+  assert.equal(roster.find(s => s.id === f.learner.id).pendingCount, 1);
+
+  // Submitting the lesson clears inProgressLessonCount and moves Legacy Lesson Learner to top of roster
+  const lessonBoot = await f.req(legacyCookie, `/api/kernel/runs/${lessonAttempt.runId}/bootstrap`);
+  await f.req(legacyCookie, `/api/kernel/runs/${lessonAttempt.runId}/commands`, {
+    kind: 'submit_delivery', operationId: randomUUID(), runId: lessonAttempt.runId, nodeId: lessonBoot.spec.nodes[0].nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: 'A' } }],
+  });
+  f.tick('2026-11-27T10:08:00.000Z');
+  await f.req(legacyCookie, `/api/student/lectures/${lessonLectureId}/lesson/submit?courseId=${course.id}`, { runId: lessonAttempt.runId });
+  roster = studentListDataSchema.parse(await f.req(f.tc, '/api/teacher/students')).students;
+  assert.equal(roster[0].displayName, 'Legacy Lesson Learner');
+  assert.equal(roster[0].lastActivityAt, '2026-11-27T10:08:00.000Z');
+  assert.equal(roster[0].inProgressLessonCount, 0);
+
+  // Formal AI help task lights up hasAiHelp ONLY on the asked question in question-review
+  const records = (await f.req(f.learner.cookie, '/api/student/records')).records;
+  const mixedRecord = records.find(r => r.runId === openedMixed.runId);
+  const aiNodeId = bootMixed.spec.nodes[1].nodeId;
+  const plainNodeId = bootMixed.spec.nodes[2].nodeId;
+  await f.req(f.learner.cookie, '/api/student/ai/connections', { channel: 'mcp', isDefault: true }, 201);
+  await f.req(f.learner.cookie, '/api/student/ai/tasks', {
+    attemptId: mixedRecord.attemptId,
+    questionId: aiNodeId,
+    question: '为什么 2 + 2 不等于 5？',
+    channel: 'mcp',
+    materials: { annotation: false, draft: false, formalInk: false },
+    mutationId: 'mut_ai_help_review_1',
+  }, 201);
+
+  const review = questionReviewDataSchema.parse(
+    await f.req(f.tc, `/api/teacher/students/${f.learner.id}/question-review?kind=wrong`),
+  );
+  const aiRow = review.questions.find(q => q.questionId === aiNodeId);
+  const plainRow = review.questions.find(q => q.questionId === plainNodeId);
+  assert.ok(aiRow && plainRow);
+  assert.equal(aiRow.hasAiHelp, true);
+  assert.equal(plainRow.hasAiHelp, false);
+});
+
+test('student analytics aggregates lecture reading maps from host_lecture_events WITHOUT ROWID with idle deduction, folds, steps, degraded versions, and course/day filters', async t => {
+  const f = await fixture(t);
+  const db = f.server.handle.app.kernel.store.db;
+  const ns = f.server.sessionStore.findByToken(f.tc.split('=')[1]).namespaceId;
+
+  const lecture1Id = randomUUID();
+  const lecture2Id = randomUUID();
+  const v1UpdatedAt = '2026-11-26T08:00:00.000Z';
+  const v2UpdatedAt = '2026-11-27T09:00:00.000Z';
+
+  const lecture1Md = [
+    '---',
+    'kind: lecture',
+    'title: 第1讲 函数单调性',
+    '---',
+    '',
+    '# 第1讲 函数单调性',
+    '',
+    '## 一、定义与几何直观',
+    '',
+    '设函数 $f(x)$ 在区间 $I$ 上有定义，若任意 $x_1 < x_2$ 都有 $f(x_1) < f(x_2)$，则称单调递增。',
+    '',
+    '```md',
+    '## 代码块内伪标题不进目录',
+    ':::fold{title="伪折叠"}',
+    '代码块内不编号',
+    ':::',
+    '```',
+    '',
+    ':::hint',
+    '先取定区间内任意两点，再作差变形定号。',
+    ':::',
+    '',
+    '::::steps',
+    ':::step{title="取值"}',
+    '任取 $x_1 < x_2$。',
+    ':::',
+    ':::step{title="作差"}',
+    '计算 $f(x_1) - f(x_2)$。',
+    ':::',
+    ':::step{title="定号"}',
+    '判断符号得出结论。',
+    ':::',
+    '::::',
+    '',
+    '## 二、典型例题剖析',
+    '',
+    '::::example{title="例 1"}',
+    '证明 $f(x) = x^3$ 在 $\\mathbb{R}$ 上递增。',
+    ':::solution',
+    '利用立方差公式 $x_1^3 - x_2^3 = (x_1 - x_2)(x_1^2 + x_1 x_2 + x_2^2)$ 即可定号。',
+    ':::',
+    '::::',
+    '',
+    '### 2.1 易错警示',
+    '',
+    ':::fold{title="反例说明"}',
+    '反比例函数在定义域上不能直接说单调递减。',
+    ':::',
+    '',
+    '::::steps',
+    ':::step{title="单步首项"}',
+    '初始可见步骤。',
+    ':::',
+    ':::step{title="无锚点揭晓"}',
+    '验证无前置锚点单步揭晓不误判为连点跳过。',
+    ':::',
+    '::::',
+  ].join('\n');
+
+  const lecture2Md = [
+    '---',
+    'kind: lecture',
+    'title: 第2讲 奇偶性初步',
+    '---',
+    '',
+    '# 第2讲 奇偶性初步',
+    '',
+    '## 一、奇函数与偶函数',
+    '',
+    '定义域关于原点对称是讨论奇偶性的前提条件。',
+    '',
+    '::::steps',
+    ':::step{title="看定义域"}',
+    '先验对称性。',
+    ':::',
+    ':::step{title="算 f(-x)"}',
+    '比较与 f(x) 的关系。',
+    ':::',
+    '::::',
+  ].join('\n');
+
+  db.prepare(
+    `INSERT INTO host_library_lectures (id, namespace_id, folder_id, kind, title, markdown, deleted_at, updated_at)
+     VALUES (?, ?, NULL, 'lecture', ?, ?, NULL, ?)`,
+  ).run(lecture1Id, ns, '第1讲 函数单调性', lecture1Md, v2UpdatedAt);
+  db.prepare(
+    `INSERT INTO host_library_lectures (id, namespace_id, folder_id, kind, title, markdown, deleted_at, updated_at)
+     VALUES (?, ?, NULL, 'lecture', ?, ?, NULL, ?)`,
+  ).run(lecture2Id, ns, '第2讲 奇偶性初步', lecture2Md, v2UpdatedAt);
+
+  const courseA = await f.req(f.tc, '/api/teacher/courses', { name: 'Course A' }, 201);
+  const courseB = await f.req(f.tc, '/api/teacher/courses', { name: 'Course B' }, 201);
+  await f.req(f.tc, `/api/teacher/courses/${courseA.id}/members`, { studentIds: [f.learner.id] });
+  await f.req(f.tc, `/api/teacher/courses/${courseB.id}/members`, { studentIds: [f.learner.id] });
+  await f.req(f.tc, `/api/teacher/courses/${courseA.id}/items`, { items: [{ kind: 'lecture', refId: lecture1Id }], visible: true }, 201);
+  await f.req(f.tc, `/api/teacher/courses/${courseB.id}/items`, { items: [{ kind: 'lecture', refId: lecture2Id }], visible: true }, 201);
+
+  const deliver = async (lectureId, events) => {
+    const eventIds = events.map(() => randomUUID());
+    return f.req(f.learner.cookie, '/api/student/events/deliver', {
+      events,
+      delivery: { ownerId: f.learner.id, lectureId, eventIds },
+    });
+  };
+
+  // Lecture 1 AST docIndex layout:
+  // 1: hint (host=0), 2: steps(3 steps: 3,4,5; host=0), 6: example (host=1), 7: solution (host=1), 8: fold (host=2), 9: steps(2 steps: 10,11; host=2)
+  const baseMs = Date.parse('2026-11-27T10:00:00.000Z');
+  await deliver(lecture1Id, [
+    // Unanchored first event: reveal step 2 on docIndex=9 -> must NOT be falsely classified as rush-skipped via null < 3!
+    { type: 'directive_interact', clientTs: baseMs - 20_000, host: 'lecture', lectureId: lecture1Id, name: 'steps', index: 9, action: 'reveal', step: 2, lectureUpdatedAt: v2UpdatedAt },
+    { type: 'lecture_hidden', clientTs: baseMs - 19_000, lectureId: lecture1Id, viewId: 'v0' },
+
+    // Main session v1
+    { type: 'lecture_visible', clientTs: baseMs, lectureId: lecture1Id, viewId: 'v1' },
+    { type: 'lecture_section_focus', clientTs: baseMs, lectureId: lecture1Id, headingIndex: 0, lectureUpdatedAt: v2UpdatedAt },
+    // Legacy lecture_expand on hint (docIndex=1) at +5s, read for 10s
+    { type: 'lecture_expand', clientTs: baseMs + 5_000, lectureId: lecture1Id, directive: 'hint', index: 1 },
+    { type: 'directive_interact', clientTs: baseMs + 15_000, host: 'lecture', lectureId: lecture1Id, name: 'hint', index: 1, action: 'close', lectureUpdatedAt: v2UpdatedAt },
+    // Rush-skip steps container docIndex=2 (step 2 at +16s, step 3 at +17s => pace [16, 1] sorted [1, 16]? wait: 2 items median=(1+16)/2=8.5 unless both <3: let's tap at +1s and +2s after section re-focus or +2s/+3s!)
+    // Idle gap [20s, 50s] (30s idle inside section 0!)
+    { type: 'idle_start', clientTs: baseMs + 20_000 },
+    { type: 'idle_end', clientTs: baseMs + 50_000 },
+    // Stale lectureUpdatedAt event (must increment degradedEventCount and NOT jump to section 2!)
+    { type: 'lecture_toc_jump', clientTs: baseMs + 55_000, lectureId: lecture1Id, headingIndex: 2, lectureUpdatedAt: v1UpdatedAt },
+    // Move to section 1 at +60s (so section 0 raw=60s, active dwell=30s!)
+    { type: 'lecture_section_focus', clientTs: baseMs + 60_000, lectureId: lecture1Id, headingIndex: 1, lectureUpdatedAt: v2UpdatedAt },
+    // Open nested solution (docIndex=7) at +64s (offset=4s), close at +65s (1s -> opened-unread)
+    { type: 'directive_interact', clientTs: baseMs + 64_000, host: 'lecture', lectureId: lecture1Id, name: 'solution', index: 7, action: 'open', lectureUpdatedAt: v2UpdatedAt },
+    { type: 'directive_interact', clientTs: baseMs + 65_000, host: 'lecture', lectureId: lecture1Id, name: 'solution', index: 7, action: 'close', lectureUpdatedAt: v2UpdatedAt },
+    // Re-focus section 0 at +70s and rush-click steps docIndex=2 at +71s and +72s (paces [1, 1] -> med=1 < 3 -> rush-skipped!)
+    { type: 'lecture_section_focus', clientTs: baseMs + 70_000, lectureId: lecture1Id, headingIndex: 0, lectureUpdatedAt: v2UpdatedAt },
+    { type: 'directive_interact', clientTs: baseMs + 71_000, host: 'lecture', lectureId: lecture1Id, name: 'steps', index: 2, action: 'reveal', step: 2, lectureUpdatedAt: v2UpdatedAt },
+    { type: 'directive_interact', clientTs: baseMs + 72_000, host: 'lecture', lectureId: lecture1Id, name: 'steps', index: 2, action: 'reveal', step: 3, lectureUpdatedAt: v2UpdatedAt },
+    // Unclosed tail session: open hint again at +72s and focus stays until +75s without lecture_hidden!
+    { type: 'directive_interact', clientTs: baseMs + 72_000, host: 'lecture', lectureId: lecture1Id, name: 'hint', index: 1, action: 'open', lectureUpdatedAt: v2UpdatedAt },
+    { type: 'net_offline', clientTs: baseMs + 75_000 },
+  ]);
+
+  // Lecture 2 in Course B: step-by-step reading at later timestamp
+  f.tick('2026-11-27T10:05:00.000Z');
+  const l2Base = Date.parse('2026-11-27T10:04:00.000Z');
+  await deliver(lecture2Id, [
+    { type: 'lecture_visible', clientTs: l2Base, lectureId: lecture2Id, viewId: 'v2' },
+    { type: 'lecture_section_focus', clientTs: l2Base, lectureId: lecture2Id, headingIndex: 0, lectureUpdatedAt: v2UpdatedAt },
+    { type: 'directive_interact', clientTs: l2Base + 12_000, host: 'lecture', lectureId: lecture2Id, name: 'steps', index: 1, action: 'reveal', step: 2, lectureUpdatedAt: v2UpdatedAt },
+    { type: 'lecture_hidden', clientTs: l2Base + 25_000, lectureId: lecture2Id, viewId: 'v2' },
+  ]);
+
+  const allStats = analyticsStudentDataSchema.parse(
+    await f.req(f.tc, `/api/teacher/analytics/student/${f.learner.id}?days=all`),
+  );
+  assert.equal(allStats.lectures.length, 2);
+  assert.equal(allStats.lectures[0].lectureId, lecture2Id, 'ordered by most recent lecture event DESC');
+  assert.equal(allStats.lectures[1].lectureId, lecture1Id);
+
+  const l2Map = allStats.lectures[0].map;
+  assert.equal(l2Map.sections[0].dwellSec, 25);
+  assert.deepEqual(l2Map.steps[0].paceSec, [12]);
+  assert.equal(l2Map.steps[0].status, 'step-by-step');
+
+  const l1Map = allStats.lectures[1].map;
+  assert.equal(l1Map.sections.length, 3, 'fenced code fake heading excluded');
+  // Section 0: [0,60s] raw=60s (minus 30s idle = 30s) + [70s,75s] unclosed tail 5s => rawDwellSec=65, dwellSec=35
+  assert.equal(l1Map.sections[0].rawDwellSec, 65);
+  assert.equal(l1Map.sections[0].dwellSec, 35);
+  assert.ok(l1Map.sections[0].dwellSec <= l1Map.sections[0].rawDwellSec);
+  // Section 1: [60s,70s] => 10s; Section 2: never reached (stale toc_jump ignored!)
+  assert.equal(l1Map.sections[1].dwellSec, 10);
+  assert.equal(l1Map.sections[2].reached, false);
+  assert.equal(l1Map.sections[2].status, 'not-reached');
+
+  // Folds: docIndex 1 (hint, opened twice: 10s + 3s tail = 13s -> read), docIndex 7 (solution inside example, 1s -> opened-unread), docIndex 8 (fold, not-opened)
+  assert.deepEqual(
+    l1Map.folds.map(fl => [fl.docIndex, fl.name, fl.hostHeadingIndex, fl.openCount, fl.firstOpenOffsetSec, fl.dwellSec, fl.status]),
+    [
+      [1, 'hint', 0, 2, 5, 13, 'read'],
+      [7, 'solution', 1, 1, 4, 1, 'opened-unread'],
+      [8, 'fold', 2, 0, null, 0, 'not-opened'],
+    ],
+  );
+  // Steps: docIndex 2 -> paceSec [1, 1] -> rush-skipped; docIndex 9 -> unanchored single reveal -> paceSec [] -> step-by-step (NOT rush-skipped!)
+  assert.deepEqual(
+    l1Map.steps.map(st => [st.docIndex, st.revealedCount, st.total, st.paceSec, st.status]),
+    [
+      [2, 3, 3, [1, 1], 'rush-skipped'],
+      [9, 2, 2, [], 'step-by-step'],
+    ],
+  );
+  assert.equal(l1Map.summary.degradedEventCount, 1);
+  assert.equal(l1Map.summary.hintOpenCount, 2);
+  assert.equal(l1Map.summary.solutionOpenCount, 1);
+  assert.equal(l1Map.summary.stepsRushContainerCount, 1);
+  assert.equal(l1Map.summary.stepsTotalContainers, 2);
+  assert.equal(l1Map.summary.readSec, 45);
+  assert.ok(l1Map.summary.totalVisibleSec >= l1Map.summary.readSec);
+
+  // Course filter scopes lectures to Course A only
+  const courseAStats = analyticsStudentDataSchema.parse(
+    await f.req(f.tc, `/api/teacher/analytics/student/${f.learner.id}?days=all&courseId=${courseA.id}`),
+  );
+  assert.deepEqual(courseAStats.lectures.map(l => l.lectureId), [lecture1Id]);
+
+  // Days window filter excludes older reading events once clock advances 3 days and ?days=1 is queried
+  f.tick('2026-11-30T10:05:00.000Z');
+  const recentOnly = analyticsStudentDataSchema.parse(
+    await f.req(f.tc, `/api/teacher/analytics/student/${f.learner.id}?days=1`),
+  );
+  assert.deepEqual(recentOnly.lectures, []);
 });

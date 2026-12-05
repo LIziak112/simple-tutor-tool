@@ -441,4 +441,37 @@ describe("StudentsPage 活动三列（T-PR4 Web-4）", () => {
     expect(screen.getByText("待批 0")).toBeInTheDocument();
     expect(screen.getByText("进行中讲练 0")).toBeInTheDocument();
   });
+
+  it("按接口返回的最近作答倒序渲染多学生行与动态统计徽章", async () => {
+    vi.clearAllMocks();
+    mockedCourses.mockImplementation((archived: boolean) =>
+      Promise.resolve(emptyCourseList(archived)),
+    );
+    mockedFetch.mockResolvedValue({
+      students: [
+        {
+          ...STUDENT_B,
+          archived: false,
+          lastActivityAt: "2026-09-28T08:00:00.000Z",
+          pendingCount: 2,
+          inProgressLessonCount: 1,
+        },
+        {
+          ...STUDENT_A,
+          lastActivityAt: null,
+          pendingCount: 0,
+          inProgressLessonCount: 0,
+        },
+      ],
+    });
+    renderPage();
+    expect(await screen.findByText(/共 2 名学生 · 按最近作答倒序/)).toBeInTheDocument();
+    const links = screen.getAllByRole("link", { name: /李四|张三/ });
+    expect(links.map((el) => el.getAttribute("href"))).toEqual([
+      `/t/students/${STUDENT_B.id}`,
+      `/t/students/${STUDENT_A.id}`,
+    ]);
+    expect(screen.getByText("待批 2")).toBeInTheDocument();
+    expect(screen.getByText("进行中讲练 1")).toBeInTheDocument();
+  });
 });

@@ -802,6 +802,47 @@ describe("StudentHomePage 讲义阅读地图（T4.0 §4.4.4）", () => {
       await screen.findByText("时间范围内该生还没有讲义阅读记录。"),
     ).toBeInTheDocument();
   });
+
+  it("展示版本错位降级事件提示与未归属小节折叠块兜底分组", async () => {
+    const base = makeStudent();
+    const firstLecture = base.lectures[0];
+    if (!firstLecture) throw Error("缺讲义夹具");
+    mockedStudent.mockResolvedValue(
+      makeStudent({
+        lectures: [
+          {
+            ...firstLecture,
+            map: {
+              ...firstLecture.map,
+              folds: [
+                ...firstLecture.map.folds,
+                {
+                  docIndex: 99,
+                  name: "fold",
+                  hostHeadingIndex: 99,
+                  opened: true,
+                  openCount: 1,
+                  firstOpenOffsetSec: null,
+                  rawDwellSec: 8,
+                  dwellSec: 8,
+                  expectedSec: 6,
+                  status: "read",
+                },
+              ],
+              summary: {
+                ...firstLecture.map.summary,
+                degradedEventCount: 2,
+              },
+            },
+          },
+        ],
+      }),
+    );
+    renderPage();
+    expect(await screen.findByText("2 条旧版本事件未定位")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("第1讲 有理数"));
+    expect(screen.getByText("文档其他位置（未对应到现存小节）")).toBeInTheDocument();
+  });
 });
 
 describe("StudentHomePage AI 报告区（T4.7 实数据；T-PR4 起默认折叠）", () => {

@@ -346,6 +346,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     sessionStore,
     clock,
     readJsonBounded,
+    cognitiveStore: multiKernel.cognitiveStore,
   });
 
   async function authorizeLearningRun(actor: ActorContext, runId: string, commandKind?: string, manualGrade = false) {
