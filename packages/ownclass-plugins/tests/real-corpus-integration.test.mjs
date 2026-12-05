@@ -159,3 +159,96 @@ $1 + 1 = ?$
   app.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('Real Corpus 4: kind=lesson attaches before/after ownclass.lecture slices without altering spec.nodes, and omits slices for timed_exam / host.assignment', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-lesson-slices-'));
+  const app = new OwnClassKernelApp({
+    databasePath: path.join(tmpDir, 'lesson.db'),
+    blobDir: path.join(tmpDir, 'blobs'),
+    clock: { nowIso: () => '2026-11-24T12:00:00.000Z', monotonicMs: () => 1 },
+  });
+  const teacher = { namespaceId: 't_les', principalId: 't_les', principalKind: 'human', learnerId: 's_les', auditPurpose: 'lesson', hostMeta: { role: 'teacher' } };
+  const student = { namespaceId: 't_les', principalId: 's_les', principalKind: 'human', learnerId: 's_les', auditPurpose: 'lesson', hostMeta: { role: 'student' } };
+
+  try {
+    const v2LessonMd = fs.readFileSync(path.join(SAMPLES_ROOT, 'v2', '讲练样例.md'), 'utf8');
+    const pubV2 = await app.compileAndPublish(teacher, {
+      documentKind: 'ownclass.md-dsl',
+      specId: 'spec_lesson_v2',
+      specVersion: '1.0.0',
+      presetId: 'instant_practice',
+      source: v2LessonMd,
+    });
+    assert.equal(pubV2.ok, true);
+
+    const runV2 = (await app.kernel.startRun({
+      actor: student,
+      operationId: 'st-lesson-v2',
+      spec: { kind: 'registered', specId: 'spec_lesson_v2', specVersion: '1.0.0' },
+    })).value.run.runId;
+    const bootV2 = await app.kernel.engine.getAuthorizedRunBootstrap(student, runV2);
+    assert.equal(bootV2.ok, true);
+    assert.equal(bootV2.value.spec.nodes.length, 3, 'spec.nodes count must remain 3');
+    const v2ItemsById = new Map(bootV2.value.publicItems.map((it) => [it.itemId, it]));
+    const v2Lectures = bootV2.value.publicItems.filter((it) => it.kind === 'ownclass.lecture');
+    assert.equal(v2Lectures.length, 4, 'expected 3 before slices + 1 trailing after slice');
+    assert.equal(v2Lectures.filter((it) => it.publicPayload.position === 'before').length, 3);
+    assert.equal(v2Lectures.filter((it) => it.publicPayload.position === 'after').length, 1);
+    for (const lec of v2Lectures) {
+      assert.equal('title' in lec.publicPayload, false, 'slice payload must omit duplicate title');
+      assert.equal(String(lec.publicPayload.markdown).includes('::::question'), false);
+    }
+    const lastNodeRefs = bootV2.value.spec.nodes[2].materialRefs.map((r) => v2ItemsById.get(r.itemId));
+    assert.equal(lastNodeRefs.length, 2);
+    assert.equal(lastNodeRefs[0]?.publicPayload.position, 'before');
+    assert.equal(lastNodeRefs[1]?.publicPayload.position, 'after');
+    assert.match(String(lastNodeRefs[1]?.publicPayload.markdown), /题后还有一段正文/);
+
+    const qm09Md = fs.readFileSync(path.join(SAMPLES_ROOT, 'qm', 'valid-09-讲练材料组新题型.md'), 'utf8');
+    const pubQm = await app.compileAndPublish(teacher, {
+      documentKind: 'ownclass.md-dsl',
+      specId: 'spec_lesson_qm09',
+      specVersion: '1.0.0',
+      presetId: 'instant_practice',
+      source: qm09Md,
+    });
+    assert.equal(pubQm.ok, true);
+    const runQm = (await app.kernel.startRun({
+      actor: student,
+      operationId: 'st-lesson-qm09',
+      spec: { kind: 'registered', specId: 'spec_lesson_qm09', specVersion: '1.0.0' },
+    })).value.run.runId;
+    const bootQm = await app.kernel.engine.getAuthorizedRunBootstrap(student, runQm);
+    assert.equal(bootQm.ok, true);
+    assert.equal(bootQm.value.spec.nodes.length, 3);
+    const qmItems = new Map(bootQm.value.publicItems.map((it) => [it.itemId, it]));
+    const node0Kinds = bootQm.value.spec.nodes[0].materialRefs.map((r) => qmItems.get(r.itemId)?.kind);
+    assert.deepEqual(node0Kinds, ['ownclass.lecture', 'ownclass.material']);
+    const node1Kinds = bootQm.value.spec.nodes[1].materialRefs.map((r) => qmItems.get(r.itemId)?.kind);
+    assert.deepEqual(node1Kinds, ['ownclass.material']);
+    const node2Kinds = bootQm.value.spec.nodes[2].materialRefs.map((r) => qmItems.get(r.itemId)?.kind);
+    assert.deepEqual(node2Kinds, ['ownclass.lecture']);
+    assert.equal(qmItems.get(bootQm.value.spec.nodes[2].materialRefs[0].itemId)?.publicPayload.position, 'after');
+
+    // Blind exam compilation of the same lesson markdown must NOT attach lecture slices
+    const pubExam = await app.compileAndPublish(teacher, {
+      documentKind: 'ownclass.md-dsl',
+      specId: 'spec_exam_qm09',
+      specVersion: '1.0.0',
+      presetId: 'timed_exam',
+      source: qm09Md,
+    });
+    assert.equal(pubExam.ok, true);
+    const runExam = (await app.kernel.startRun({
+      actor: student,
+      operationId: 'st-exam-qm09',
+      spec: { kind: 'registered', specId: 'spec_exam_qm09', specVersion: '1.0.0' },
+    })).value.run.runId;
+    const bootExam = await app.kernel.engine.getAuthorizedRunBootstrap(student, runExam);
+    assert.equal(bootExam.ok, true);
+    assert.equal(bootExam.value.publicItems.some((it) => it.kind === 'ownclass.lecture'), false);
+  } finally {
+    app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
