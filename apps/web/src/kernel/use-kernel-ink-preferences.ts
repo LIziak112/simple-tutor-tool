@@ -55,7 +55,7 @@ const EVIDENCE_CANVAS_WEIGHTS: Readonly<Record<InkProfileConfig['size'], number>
   thick: 8.5,
 };
 
-export function resolveKernelInkPreferences(
+function resolveKernelInkPreferences(
   selection: ReturnType<typeof getInkProfileSelection>,
   inputMode: InkSessionInputPreference,
 ): KernelInkPreferences {

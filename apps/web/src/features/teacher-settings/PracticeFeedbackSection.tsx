@@ -132,7 +132,7 @@ export function PracticeFeedbackSection({
                 id="student-self-review-help"
                 className="mt-1 block max-w-[54ch] text-[0.8125rem] leading-relaxed text-muted-foreground"
               >
-                仅对新开的练习与作业生效，作用于排序题（ordering）交卷后的对照自评；历史迁移作答保留原有自评记录。关闭后，排序题统一由老师批改，学生仍可查看按规则公布的答案和解析。
+                仅对新开的练习与作业生效，作用于排序题交卷后的对照自评；历史迁移作答保留原有自评记录。关闭后，排序题统一由老师批改，学生仍可查看按规则公布的答案和解析。
               </span>
             </span>
             <input

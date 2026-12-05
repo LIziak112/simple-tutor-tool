@@ -443,7 +443,7 @@ export function KernelFormalQuestionAiSection({
           {activeTask.errorText ? <p className="text-[11px] text-destructive">{activeTask.errorText}</p> : null}
           {shareInfo ? (
             <div className="space-y-1 pt-1">
-              <label className="block text-[11px] text-muted-foreground">只读分享票据链接</label>
+              <label className="block text-[11px] text-muted-foreground">只读分享链接</label>
               <input type="text" readOnly aria-label="分享链接" value={shareInfo.ticketUrl}
                 className="w-full rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-[11px] text-foreground" />
             </div>
@@ -461,7 +461,7 @@ export function KernelFormalQuestionAiSection({
         </div>
       ) : (
         <div className="rounded-lg bg-[var(--surface-subtle)]/45 px-3 py-2.5 leading-relaxed text-muted-foreground">
-          写下当前卡住的步骤或划选题干句子提问，系统会自动附上本题受控上下文。
+          写下当前卡住的步骤或划选题干句子提问，系统会自动附上本题题目与当前作答内容。
         </div>
       )}
 

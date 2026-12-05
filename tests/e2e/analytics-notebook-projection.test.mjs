@@ -537,7 +537,6 @@ test('student analytics aggregates lecture reading maps from host_lecture_events
     // Legacy lecture_expand on hint (docIndex=1) at +5s, read for 10s
     { type: 'lecture_expand', clientTs: baseMs + 5_000, lectureId: lecture1Id, directive: 'hint', index: 1 },
     { type: 'directive_interact', clientTs: baseMs + 15_000, host: 'lecture', lectureId: lecture1Id, name: 'hint', index: 1, action: 'close', lectureUpdatedAt: v2UpdatedAt },
-    // Rush-skip steps container docIndex=2 (step 2 at +16s, step 3 at +17s => pace [16, 1] sorted [1, 16]? wait: 2 items median=(1+16)/2=8.5 unless both <3: let's tap at +1s and +2s after section re-focus or +2s/+3s!)
     // Idle gap [20s, 50s] (30s idle inside section 0!)
     { type: 'idle_start', clientTs: baseMs + 20_000 },
     { type: 'idle_end', clientTs: baseMs + 50_000 },

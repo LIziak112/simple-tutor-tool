@@ -103,7 +103,7 @@ $1 + 2 = ?$
 ::::
 `;
 
-test('P1-Track 3 A1 + Part B: all 5 learning-pack goal prompt overrides take effect in preview & ZIP and retired student AI routes return 404', async (t) => {
+test('all 5 learning-pack goal prompt overrides take effect in preview & ZIP and retired student AI routes return 404', async (t) => {
   const app = await loopback(t);
   const { admin } = app;
   const otherTeacher = await app.teacher('other_ns_teacher');
@@ -215,7 +215,7 @@ test('P1-Track 3 A1 + Part B: all 5 learning-pack goal prompt overrides take eff
   assert.equal(resetPrompt.includes('MARKER_DIAGNOSE-WEAKNESS'), false);
 });
 
-test('P1-Track 3 A2: course unit & wrong-practice honor student_choice, unit recommendation, and after_attempt clamping while keeping lesson per_question invariant', async (t) => {
+test('course unit & wrong-practice honor student_choice, unit recommendation, and after_attempt clamping while keeping lesson per_question invariant', async (t) => {
   const app = await loopback(t);
   const { admin } = app;
   const student = await app.student(admin);
@@ -334,7 +334,7 @@ test('P1-Track 3 A2: course unit & wrong-practice honor student_choice, unit rec
   assert.equal(lessonAttempt.allowPerQuestionFeedback, true);
 });
 
-test('P1-Track 3 A3: teacher, personal, and student login enforce 5-strike 10-minute SQLite lockout with Clock-driven unlock and orthogonal scope isolation', async (t) => {
+test('teacher, personal, and student login enforce 5-strike 10-minute SQLite lockout with Clock-driven unlock and orthogonal scope isolation', async (t) => {
   const app = await loopback(t);
   const { admin } = app;
   const publicApi = app.session('public');

@@ -8,10 +8,10 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 
-export const LOGIN_FAILURE_WINDOW_MS = 10 * 60 * 1000;
-export const LOGIN_LOCKOUT_DURATION_MS = 10 * 60 * 1000;
-export const LOGIN_MAX_CONSECUTIVE_FAILURES = 5;
-export const LOGIN_LOCKED_MESSAGE = '连续输错次数过多，账号已临时锁定，请 10 分钟后再试。';
+const LOGIN_FAILURE_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_LOCKOUT_DURATION_MS = 10 * 60 * 1000;
+const LOGIN_MAX_CONSECUTIVE_FAILURES = 5;
+const LOGIN_LOCKED_MESSAGE = '连续输错次数过多，账号已临时锁定，请 10 分钟后再试。';
 
 const rateLimitRowSchema = z.object({
   failed_count: z.number().int().nonnegative(),

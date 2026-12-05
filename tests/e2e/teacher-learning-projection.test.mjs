@@ -364,7 +364,7 @@ test('personal account pending queue grades and echoes released rationale withou
   assert.equal(blindDetail.questions[1].autoCorrect, null, 'unreleased after_due run must not disclose raw verdicts to personal account');
 });
 
-test('P1-Track 2: teacherReview multi-target dynamic-CAS revoke, personal draft/blind gate, and released V3 native teacherComment without blind leak', async (t) => {
+test('teacherReview multi-target dynamic-CAS revoke, personal draft/blind gate, and released V3 native teacherComment without blind leak', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p1-t2-projection-'));
   let now = '2026-12-05T12:00:00.000Z';
   const server = createOwnClassV3Server({

@@ -348,7 +348,7 @@ describe('PR #208 BlockRendererRegistry Shared Material & Nested renderBlock Exp
     expect(screen.getByText('第三题独立无材料题')).toBeInTheDocument();
   });
 
-  it('P1-Track 5: coordinates global pointer-capture preemption across shared material and sibling questions while keeping AI companion active', async () => {
+  it('coordinates global pointer-capture preemption across shared material and sibling questions while keeping AI companion active', async () => {
     vi.stubGlobal('indexedDB', createMemoryIndexedDb());
 
     const runId = 'run_grp_preempt_1' as RunId;

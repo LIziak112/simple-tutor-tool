@@ -90,7 +90,7 @@ function expectedSecFromMetrics(minSec: number, chars: number, bonus: number): n
   return Math.max(minSec, Math.ceil(chars / TRACE_THRESHOLDS.charsPerSec) + bonus * TRACE_THRESHOLDS.mathOrMediaBonusSec);
 }
 
-export function parseLectureMapSkeleton(markdown: string) {
+function parseLectureMapSkeleton(markdown: string) {
   const structure = analyzeLectureStructure(markdown);
   const parsedRoot: unknown = processor.parse(markdown);
   const root: AstNodeLike = isAstNodeLike(parsedRoot) ? parsedRoot : { type: 'root', children: [] };

@@ -72,7 +72,7 @@ test('ToolMountRegistry: dynamic icon relocation, opt-out, keepAlive canvas pres
   assert.equal(ctrl.shouldMountSurface('q1', 'ownclass.ink'), false);
 });
 
-test('P1-Track 5: cross-scope exclusiveGroup preemption across questions & materials with selective 2-scope notification and AI companion coexistence', () => {
+test('cross-scope exclusiveGroup preemption across questions & materials with selective 2-scope notification and AI companion coexistence', () => {
   const reg = new ToolMountRegistry();
   for (const [toolId, keepAlive] of [
     ['ownclass.ink', true],
@@ -150,7 +150,7 @@ test('P1-Track 5: cross-scope exclusiveGroup preemption across questions & mater
   assert.equal(notifyCounts.get('q3'), 1);
 });
 
-test('P1-Track 5: OwnClassKernelClient.getNodeAnnotation appends ?phase=correction only for correction phase', async () => {
+test('OwnClassKernelClient.getNodeAnnotation appends ?phase=correction only for correction phase', async () => {
   const urls = [];
   const client = new OwnClassKernelClient({
     baseUrl: '',

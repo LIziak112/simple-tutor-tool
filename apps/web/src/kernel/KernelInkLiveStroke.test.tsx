@@ -94,7 +94,7 @@ describe('PR #214 — Live Stroke Rendering Before pointerup & Touch Scroll Guar
   });
 });
 
-describe('P1-Track 5 — Four-Canvas Ink Profile Sync, Evidence Canvas Hardening, 44px Coarse Targets & Correction Phase', () => {
+describe('Four-Canvas Ink Profile Sync, Evidence Canvas Hardening, 44px Coarse Targets & Correction Phase', () => {
   afterEach(() => {
     cleanup();
     bindInkProfileAccount(null);

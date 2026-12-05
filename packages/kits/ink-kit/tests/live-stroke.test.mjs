@@ -143,7 +143,7 @@ test('deferred eraser commits all hits on owner release in one undo step', () =>
   assert.equal(engine.getVisibleStrokes().length, 0);
 });
 
-test('P1-Track 5: setAllowTouchDraw dynamically toggles finger drawing while seenPen still guards against palm contacts', () => {
+test('setAllowTouchDraw dynamically toggles finger drawing while seenPen still guards against palm contacts', () => {
   const engine = new InkCanvasEngine({ allowTouchDraw: false });
   assert.equal(engine.getAllowTouchDraw(), false);
 
