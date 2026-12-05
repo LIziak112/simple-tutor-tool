@@ -169,7 +169,7 @@ export class CourseLearningService {
     }) => void) | undefined,
   ) {
     this.ensureSchema();
-    this.handle.app.presets.register(buildHostLessonPreset());
+    this.handle?.app?.presets?.register(buildHostLessonPreset());
   }
 
   ensureSchema(): void {
