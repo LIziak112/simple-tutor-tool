@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { LibraryQuestionRef } from "@tutor/contract";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { contentTreeKey } from "@/features/content/content-queries";
 import type { BatchTarget } from "@/features/library/LibraryBatchDialogs";
 import type { ResourceDeleteTarget } from "@/features/library/ResourceDeleteDialog";
@@ -44,6 +44,17 @@ export function useLibraryMutations() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionHint, setActionHint] = useState<string | null>(null);
   const [undoable, setUndoable] = useState<UndoableAction | null>(null);
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (undoTimerRef.current !== null) {
+        clearTimeout(undoTimerRef.current);
+        undoTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   const invalidateAll = async (): Promise<void> => {
     await Promise.all([
@@ -56,8 +67,12 @@ export function useLibraryMutations() {
     const undoAction = async (): Promise<void> => {
       await undo();
     };
+    if (undoTimerRef.current !== null) {
+      clearTimeout(undoTimerRef.current);
+    }
     setUndoable({ message, undo: undoAction });
-    setTimeout(() => {
+    undoTimerRef.current = setTimeout(() => {
+      undoTimerRef.current = null;
       setUndoable((current) =>
         current?.undo === undoAction ? null : current,
       );
@@ -66,6 +81,10 @@ export function useLibraryMutations() {
 
   function handleUndo(): void {
     if (undoable === null) return;
+    if (undoTimerRef.current !== null) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
     const action = undoable;
     setUndoable(null);
     void action

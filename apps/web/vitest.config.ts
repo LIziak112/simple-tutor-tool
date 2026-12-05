@@ -1,4 +1,4 @@
-import { closeSync, globSync, openSync, readSync } from "node:fs";
+import { closeSync, globSync, openSync, readFileSync, readSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,41 +9,72 @@ import { WEB_EXTERNAL_RERUN_GLOBS, resolveForceRerunTriggers } from "../../tests
 
 const webRoot = fileURLToPath(new URL(".", import.meta.url));
 const JSDOM_ENV_PRAGMA_RE = /@vitest-environment\s+jsdom\b/;
+const NODE_ENV_PRAGMA_RE = /@vitest-environment\s+node\b/;
+const ISOLATE_PRAGMA_RE = /@vitest-isolate\b/;
+const MODULE_MOCK_RE = /\bvi\.(?:mock|doMock|hoisted|resetModules)\s*\(/;
+const COMMENT_OR_STR_RE =
+  /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g;
 const headerBuffer = Buffer.allocUnsafe(512);
 
-function hasJsdomPragmaInHeader(relFile: string): boolean {
-  const fd = openSync(resolve(webRoot, relFile), "r");
+function readHeader512(absPath: string): string {
+  const fd = openSync(absPath, "r");
   try {
     const bytesRead = readSync(fd, headerBuffer, 0, 512, 0);
-    return JSDOM_ENV_PRAGMA_RE.test(headerBuffer.toString("utf8", 0, bytesRead));
+    return headerBuffer.toString("utf8", 0, bytesRead);
   } finally {
     closeSync(fd);
   }
 }
 
-function partitionWebTestFiles(): { nodeTestFiles: string[]; jsdomTestFiles: string[] } {
+function stripComments(source: string): string {
+  return source.replace(COMMENT_OR_STR_RE, (match, str: string | undefined) =>
+    str !== undefined ? str : " ",
+  );
+}
+
+export interface WebTestClassification {
+  nodeTestFiles: string[];
+  jsdomSharedFiles: string[];
+  jsdomIsolatedFiles: string[];
+}
+
+export function classifyWebTestFiles(rootDir: string = webRoot): WebTestClassification {
   const allFiles = globSync("src/**/*.{test,spec}.{ts,tsx}", {
-    cwd: webRoot,
-    exclude: (name) => name === "node_modules" || name === "dist",
+    cwd: rootDir,
+    exclude: (name) => name === "node_modules" || name === "dist" || name === ".vitest",
   })
     .map((entry) => entry.replaceAll("\\", "/"))
     .sort();
 
   const nodeTestFiles: string[] = [];
-  const jsdomTestFiles: string[] = [];
+  const jsdomSharedFiles: string[] = [];
+  const jsdomIsolatedFiles: string[] = [];
 
   for (const relFile of allFiles) {
-    if (relFile.endsWith(".tsx") || hasJsdomPragmaInHeader(relFile)) {
-      jsdomTestFiles.push(relFile);
-    } else {
+    const absPath = resolve(rootDir, relFile);
+    const head = readHeader512(absPath);
+    if (!relFile.endsWith(".tsx")) {
+      if (!JSDOM_ENV_PRAGMA_RE.test(head)) {
+        nodeTestFiles.push(relFile);
+        continue;
+      }
+    } else if (NODE_ENV_PRAGMA_RE.test(head)) {
       nodeTestFiles.push(relFile);
+      continue;
+    }
+
+    const raw = readFileSync(absPath, "utf8");
+    if (ISOLATE_PRAGMA_RE.test(head) || MODULE_MOCK_RE.test(stripComments(raw))) {
+      jsdomIsolatedFiles.push(relFile);
+    } else {
+      jsdomSharedFiles.push(relFile);
     }
   }
 
-  return { nodeTestFiles, jsdomTestFiles };
+  return { nodeTestFiles, jsdomSharedFiles, jsdomIsolatedFiles };
 }
 
-const { nodeTestFiles, jsdomTestFiles } = partitionWebTestFiles();
+const { nodeTestFiles, jsdomSharedFiles, jsdomIsolatedFiles } = classifyWebTestFiles();
 const externalGlobs: readonly string[] = WEB_EXTERNAL_RERUN_GLOBS;
 const rerunTriggers: string[] = resolveForceRerunTriggers(
   webRoot,
@@ -87,16 +118,34 @@ export default defineConfig({
             },
           ]
         : []),
-      ...(jsdomTestFiles.length > 0
+      ...(jsdomSharedFiles.length > 0
         ? [
             {
               extends: true as const,
               test: {
-                name: "web-jsdom",
+                name: "web-jsdom-shared",
                 environment: "jsdom" as const,
                 pool: "threads" as const,
+                isolate: false,
+                unstubGlobals: true,
+                unstubEnvs: true,
+                setupFiles: ["./src/test/setup.ts", "./src/test/setup-shared.ts"],
+                include: jsdomSharedFiles,
+              },
+            },
+          ]
+        : []),
+      ...(jsdomIsolatedFiles.length > 0
+        ? [
+            {
+              extends: true as const,
+              test: {
+                name: "web-jsdom-isolated",
+                environment: "jsdom" as const,
+                pool: "threads" as const,
+                isolate: true,
                 setupFiles: ["./src/test/setup.ts"],
-                include: jsdomTestFiles,
+                include: jsdomIsolatedFiles,
               },
             },
           ]
