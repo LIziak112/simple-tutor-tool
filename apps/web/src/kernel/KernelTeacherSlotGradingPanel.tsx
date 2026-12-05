@@ -1,5 +1,5 @@
 import type {
-  DeliveryId, FactId, ObjectiveId, OperationId, ProjectedNodeView, ProjectedView, RunId, SlotId, VerdictOutcome, VerdictTarget,
+  DeliveryId, FactId, NodeId, ObjectiveId, OperationId, ProjectedNodeView, ProjectedView, RunId, SlotId, VerdictOutcome, VerdictTarget,
 } from '@learning-kernel/core';
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
 import type { TeacherAttemptDetailData } from '@tutor/contract';
@@ -20,7 +20,7 @@ const teacherSlotReviewSchema = z.object({
   defaultUnitId: z.string().min(1),
   defaultUnitLatestCasRevision: z.number().int().nonnegative(),
   manualTargets: z.array(manualTargetGroupSchema),
-  outcome: z.enum(['correct', 'incorrect', 'partial', 'complete', 'incomplete', 'NeedsReview']).nullable(),
+  outcome: z.enum(['correct', 'incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable']).nullable(),
   rationale: z.string().nullable(),
   hasAutoVerdict: z.boolean(),
 });
@@ -93,7 +93,7 @@ export function resolveInitialSlotLedger(
   let manualRationale: string | null = null;
   for (const u of slotUnits) {
     if (u.winningLane === 'manual') {
-      manualOutcome = u.outcome;
+      manualOutcome = u.outcome ?? null;
       manualRationale = u.rationale ?? null;
       if (typeof u.winningFactId === 'string' && typeof u.latestCasRevision === 'number') {
         manualGroups.push({
@@ -150,7 +150,7 @@ export function applyManualAssertReceipt(
 export async function revokeSlotManualLedger(opts: {
   readonly client: OwnClassKernelClient;
   readonly runId: RunId;
-  readonly nodeId: string;
+  readonly nodeId: NodeId;
   readonly slotId: SlotId;
   readonly deliveryId: DeliveryId;
   readonly currentLedger: SlotManualLedgerState;

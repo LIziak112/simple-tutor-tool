@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { PersonalSessionData } from "@tutor/contract";
+import type { PendingMarkCard, PersonalSessionData } from "@tutor/contract";
 import { useEffect, useState } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { expect, it, vi } from "vitest";
@@ -28,6 +28,42 @@ vi.mock("@/features/student/use-learner-bindings", () => ({
 vi.mock("@/features/ink/use-ink-profiles", () => ({
   useBindInkProfiles: vi.fn(),
 }));
+function makePendingStub(index: number): PendingMarkCard {
+  return {
+    sourceType: "course",
+    courseId: "33333333-3333-4333-8333-333333333333",
+    courseName: "初一数学",
+    assignmentId: null,
+    assignmentTitle: null,
+    unitId: "u_1",
+    unitTitle: "有理数",
+    attemptNo: 1,
+    id: `deliv_${index}:response`,
+    responseId: `88888888-8888-4888-8888-88888888888${index}`,
+    attemptId: "99999999-9999-4999-8999-999999999991",
+    runId: `run_${index}`,
+    questionId: `q_${index}`,
+    nodeId: `node_${index}`,
+    deliveryId: `deliv_${index}`,
+    slotId: "response",
+    targetUnitId: "auto_response",
+    studentId: "11111111-1111-4111-8111-111111111111",
+    studentName: "张三",
+    type: "response",
+    difficulty: 1,
+    knowledge: [],
+    stemMd: "简答题",
+    answerText: "作答",
+    answers: null,
+    ink: null,
+    hasScratch: false,
+    scratchEvidence: { state: "none" },
+    activeSec: 10,
+    hintsUsed: 0,
+    changeCount: 0,
+    submittedAt: "2026-12-05T10:00:00.000Z",
+  };
+}
 const pair: PersonalSessionData = {
   student: {
     id: "s",
@@ -76,7 +112,7 @@ function setup(entry = "/p/learn/home", unauthorized = false, pendingTotal = 0) 
   const check = vi.fn(async () => (unauthorized ? null : pair));
   const logout = vi.fn(async () => ({ paired: true }));
   const teacherToken = vi.fn();
-  const pendingMarks = vi.fn(async () => ({ marks: [], total: pendingTotal }));
+  const pendingMarks = vi.fn(async () => ({ marks: Array.from({ length: pendingTotal }, (_, i) => makePendingStub(i + 1)) }));
   const clients = {
     ...testClientServices,
     fetchStudentMe: vi.fn(async () => pair.student),

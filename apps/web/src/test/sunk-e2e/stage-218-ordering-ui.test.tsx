@@ -352,7 +352,6 @@ describe('Stage 218 排序题前端工作台集成测试', () => {
 
     const releasedView: ProjectedView = {
       runId, runCompleted: true, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
-      summary: { numerator: 1, denominator: 1 },
       nodes: { [nodeQ1]: makeSubmittedNode(nodeQ1, '作差法证明', { hasPendingEval: false, feedback: { verdictFields: { outcome: 'correct', score: 1 } } }) },
     };
 
@@ -408,7 +407,6 @@ describe('Stage 218 排序题前端工作台集成测试', () => {
     ]]);
     const initialView: ProjectedView = {
       runId, runCompleted: true, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
-      summary: { numerator: 0, denominator: 1 },
       nodes: {
         [nodeQ1]: makeSubmittedNode(nodeQ1, '充分性与必要性证明', {
           allowedCommands: ['record_verdict'],

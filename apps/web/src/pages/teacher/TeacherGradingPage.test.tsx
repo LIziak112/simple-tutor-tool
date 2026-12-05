@@ -67,7 +67,7 @@ function renderRoute(path: string, queryClient?: QueryClient, portal: "teacher" 
   const runtime = createTestRuntime({
     portal,
     view: "management",
-    subject: { type: portal === "personal" ? "personal" : "teacher", id: "focus_owner" },
+    subject: { type: "teacher", id: "focus_owner" },
     routes: createPortalRoutes(portal),
   });
   const tree = (

@@ -23,7 +23,7 @@ function TeacherShellInner({
 }) {
   const settingsNavigation = useSettingsNavigation();
   const pendingMarks = usePendingMarks({});
-  const pendingCount = pendingMarks.data?.total ?? 0;
+  const pendingCount = pendingMarks.data?.marks.length ?? 0;
   const leave = (action: () => void) =>
     settingsNavigation ? settingsNavigation.leave(action) : action();
 

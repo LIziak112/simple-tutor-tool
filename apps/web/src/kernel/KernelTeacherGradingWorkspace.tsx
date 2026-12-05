@@ -9,6 +9,7 @@
  */
 import type {
   DeliveryId,
+  NodeId,
   OperationId,
   ProjectedView,
   RunId,
@@ -268,7 +269,7 @@ export function KernelTeacherGradingWorkspace({
   };
 
   const handleRevokeManualGrade = async (
-    nodeId: string,
+    nodeId: NodeId,
     slotId: SlotId,
     deliveryId: DeliveryId,
     currentLedger: SlotManualLedgerState,

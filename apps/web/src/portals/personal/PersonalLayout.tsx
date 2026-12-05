@@ -96,7 +96,7 @@ function PersonalManagementBindings({
 }) {
   useBindInkProfiles("teacher", id);
   const pendingMarks = usePendingMarks({});
-  const pendingCount = pendingMarks.data?.total ?? 0;
+  const pendingCount = pendingMarks.data?.marks.length ?? 0;
   return <>{renderShell(undefined, pendingCount)}</>;
 }
 
