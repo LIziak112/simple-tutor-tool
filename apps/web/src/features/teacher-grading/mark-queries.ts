@@ -65,12 +65,16 @@ export const pendingMarksKey = (params: PendingMarkListParams) =>
   ["teacher", "pending-marks", params] as const;
 
 /** 待批队列（D4；submittedAt 升序；三态由页面接 isPending/isError） */
-export function usePendingMarks(params: PendingMarkListParams) {
+export function usePendingMarks(
+  params: PendingMarkListParams,
+  options?: { readonly enabled?: boolean | undefined },
+) {
   const { fetchPendingMarksApi } = usePortalClients();
 
   return useQuery({
     queryKey: pendingMarksKey(params),
     queryFn: () => fetchPendingMarksApi(params),
+    enabled: options?.enabled ?? true,
     staleTime: 15_000,
     refetchOnWindowFocus: false,
   });

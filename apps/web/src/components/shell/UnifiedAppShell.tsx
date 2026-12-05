@@ -365,20 +365,32 @@ export function UnifiedAppShell({
           >
             {bottomTabs.map((tab) => {
               const active = isPortalNavItemActive(tab, pathname);
+              const badgeCount = tab.badgeCount ?? 0;
               const Icon = tab.icon;
               return (
                 <Link
                   key={tab.id}
                   to={tab.to}
+                  aria-label={tab.shortLabel}
                   aria-current={active ? "page" : undefined}
                   className={cn(
-                    "flex min-h-11 flex-col items-center justify-center gap-0.5 text-[11px] font-medium whitespace-nowrap transition-colors",
+                    "relative flex min-h-11 flex-col items-center justify-center gap-0.5 text-[11px] font-medium whitespace-nowrap transition-colors",
                     active
                       ? "font-semibold text-foreground"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  <Icon aria-hidden className="size-5 shrink-0" />
+                  <span className="relative inline-flex">
+                    <Icon aria-hidden className="size-5 shrink-0" />
+                    {badgeCount > 0 ? (
+                      <span
+                        aria-hidden
+                        className="absolute -top-1.5 -right-2.5 inline-flex min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] leading-4 font-semibold text-primary-foreground tabular-nums"
+                      >
+                        {badgeCount}
+                      </span>
+                    ) : null}
+                  </span>
                   <span>{tab.shortLabel}</span>
                 </Link>
               );

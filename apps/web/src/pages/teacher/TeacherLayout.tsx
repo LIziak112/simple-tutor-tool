@@ -1,4 +1,4 @@
-import { BookOpenCheck, UserRound } from "lucide-react";
+import { BookOpenCheck, ClipboardCheck, UserRound } from "lucide-react";
 import { useEffect } from "react";
 import { Link, Navigate, Outlet, useLocation } from "react-router";
 import { UnifiedAppShell } from "@/components/shell/UnifiedAppShell";
@@ -7,6 +7,7 @@ import { PortalGuard } from "@/features/auth/PortalGuard";
 import { useAccountLoginPath } from "@/features/auth/personal-auth";
 import { useTeacherMe } from "@/features/auth/teacher-auth";
 import { useBindInkProfiles } from "@/features/ink/use-ink-profiles";
+import { usePendingMarks } from "@/features/teacher-grading/mark-queries";
 import {
   SettingsNavigationProvider,
   useSettingsNavigation,
@@ -21,6 +22,8 @@ function TeacherShellInner({
   readonly personal: boolean;
 }) {
   const settingsNavigation = useSettingsNavigation();
+  const pendingMarks = usePendingMarks({});
+  const pendingCount = pendingMarks.data?.total ?? 0;
   const leave = (action: () => void) =>
     settingsNavigation ? settingsNavigation.leave(action) : action();
 
@@ -35,6 +38,7 @@ function TeacherShellInner({
       rootClassName="teacher-theme"
       brandHref="/t/library"
       fallbackPageTitle={personal ? "管理视角" : "教师工作台"}
+      badges={pendingCount > 0 ? { "manage-data": pendingCount } : undefined}
       onGuardedNavigate={leave}
       sidebarIdentitySlot={({ collapsed }) => (
         <Link
@@ -61,6 +65,16 @@ function TeacherShellInner({
       )}
       topbarActionsSlot={
         <>
+          {pendingCount > 0 ? (
+            <Link
+              to="/t/data/pending"
+              aria-label={`待批主观题 ${pendingCount} 题`}
+              className="flex min-h-9 pointer-coarse:min-h-10 items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2.5 text-xs font-semibold text-amber-800 tabular-nums transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+            >
+              <ClipboardCheck aria-hidden className="size-3.5 shrink-0" />
+              <span>待批 {pendingCount}</span>
+            </Link>
+          ) : null}
           {personal && (
             <PersonalViewButton
               from="teacher"

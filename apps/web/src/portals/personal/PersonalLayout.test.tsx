@@ -72,10 +72,11 @@ function LoginDestination() {
     </>
   );
 }
-function setup(entry = "/p/learn/home", unauthorized = false) {
+function setup(entry = "/p/learn/home", unauthorized = false, pendingTotal = 0) {
   const check = vi.fn(async () => (unauthorized ? null : pair));
   const logout = vi.fn(async () => ({ paired: true }));
   const teacherToken = vi.fn();
+  const pendingMarks = vi.fn(async () => ({ marks: [], total: pendingTotal }));
   const clients = {
     ...testClientServices,
     fetchStudentMe: vi.fn(async () => pair.student),
@@ -86,6 +87,7 @@ function setup(entry = "/p/learn/home", unauthorized = false) {
     checkPersonalSessionApi: check,
     logoutPersonalApi: logout,
     fetchApiToken: teacherToken,
+    fetchPendingMarksApi: pendingMarks,
     fetchStudentAiQueueSummaryApi: vi.fn(async () => ({
       pendingCount: 2,
       processingCount: 1,
@@ -140,7 +142,7 @@ function setup(entry = "/p/learn/home", unauthorized = false) {
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  return { check, logout, teacherToken };
+  return { check, logout, teacherToken, pendingMarks };
 }
 it("独立个人壳裁剪班级入口，切换前核验双会话，不显示教师导航", async () => {
   const { check } = setup();
@@ -264,12 +266,32 @@ for (const action of ["资源库", "切换到学习视角", "退出登录"]) {
       );
   });
 }
-it("普通个人学习页保留助教队列入口", async () => {
-  setup();
+it("普通个人学习页保留助教队列入口，且学习视角零待批接口请求", async () => {
+  const { pendingMarks } = setup("/p/learn/home", false, 3);
   await screen.findByText("个人学习内容");
   expect(
     await screen.findByRole("button", { name: "助教队列：待处理 3，新回复 4" }),
   ).toBeVisible();
+  expect(pendingMarks).not.toHaveBeenCalled();
+  expect(screen.queryByRole("link", { name: /待批主观题/ })).toBeNull();
+});
+
+it("个人管理视角有待批题时展示侧边栏角标与顶栏直达入口，0 题时不渲染角标", async () => {
+  const { pendingMarks } = setup("/p/manage/data/pending", false, 3);
+  const manage = await screen.findByRole("navigation", {
+    name: "个人管理导航",
+  });
+  const dataLink = within(manage).getByRole("link", { name: "作答记录" });
+  expect(dataLink).toHaveAttribute("aria-current", "page");
+  expect(await within(dataLink).findByText("3")).toBeVisible();
+  expect(pendingMarks).toHaveBeenCalledTimes(1);
+
+  const quickLink = await screen.findByRole("link", {
+    name: "待批主观题 3 题",
+  });
+  expect(quickLink).toHaveAttribute("href", "/p/manage/data/pending");
+  expect(quickLink).toHaveTextContent("待批 3");
+  expect(screen.getByText("待批队列")).toBeVisible();
 });
 
 it("个人管理连接AI只给配对学习指路，不读取教师token", async () => {
