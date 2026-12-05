@@ -8,12 +8,13 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
 
 var (
-	docFilesToCheck = []string{"AGENTS.md", "README.md", "dsl-kit/README.md"}
+	docFilesToCheck = []string{"AGENTS.md", "README.md", "dsl-kit/README.md", "运维控制台使用说明.md"}
 	dslMirrorPairs  = [][2]string{
 		{"docs/dsl/规范.md", "dsl-kit/规范.md"},
 		{"docs/dsl/完整样例.md", "dsl-kit/完整样例.md"},
@@ -29,19 +30,39 @@ var (
 	regexPrecedingKeywords = map[string]bool{
 		"return": true, "typeof": true, "instanceof": true, "in": true, "of": true,
 		"void": true, "delete": true, "throw": true, "new": true, "case": true,
-		"yield": true, "await": true,
+		"yield": true, "await": true, "else": true, "do": true,
+	}
+	condParenKeywords = map[string]bool{
+		"if": true, "while": true, "for": true, "with": true,
 	}
 	regexPrecedingPunct = map[string]bool{
-		"(": true, ",": true, "=": true, ":": true, "[": true, "!": true,
+		"(": true, ",": true, "=": true, ":": true, "[": true,
 		"&": true, "|": true, "?": true, "{": true, "}": true, ";": true,
-		"+": true, "-": true, "*": true, "%": true, "<": true, ">": true,
-		"^": true, "~": true,
+		"*": true, "%": true, "/": true, "^": true, "~": true, "=>": true,
 	}
-	htmlCdnRe = regexp.MustCompile(`(?i)\b(?:src|href)\s*=\s*["']((?:https?:)?//[^"']+)["']|@import\s+(?:url\()?["']?((?:https?:)?//[^"')\s;]+)|url\(\s*["']?((?:https?:)?//[^"')\s]+)`)
-	cssCdnRe  = regexp.MustCompile(`(?i)@import\s+(?:url\(\s*)?["']?((?:https?:)?//[^"')\s;]+)|url\(\s*["']?((?:https?:)?//[^"')\s]+)`)
-	tsCdnRe   = regexp.MustCompile(`(?i)https?://(?:fonts\.googleapis\.com|fonts\.gstatic\.com|cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com|esm\.sh|skypack\.dev|cdn\.[^\s"'` + "`" + `<>)]+)[^\s"'` + "`" + `<>)]*`)
-	npmRunWsRe = regexp.MustCompile(`\bnpm (?:run ([A-Za-z0-9:_-]+)|(test))(?:[^\n` + "`" + `]*?(?:--workspace|-w)[=\s]+([@A-Za-z0-9._/-]+))?`)
-	uiJargonRes = []*regexp.Regexp{
+	bangPrecedingPunct = map[string]bool{
+		"(": true, ",": true, "=": true, ":": true, "[": true,
+		"&": true, "|": true, "?": true, "{": true, "}": true, ";": true,
+		"+": true, "-": true, "*": true, "%": true, "/": true,
+		"<": true, ">": true, "^": true, "~": true, "=>": true,
+	}
+	globalConsoleReceivers = map[string]bool{
+		"globalThis": true, "window": true, "self": true, "global": true,
+	}
+	htmlCdnRes = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\b(?:src|href)\s*=\s*(?:"((?:https?:)?//[^"]+)"|'((?:https?:)?//[^']+)'|((?:https?:)?//[^\s"'<>` + "`" + `]+))`),
+		regexp.MustCompile(`(?i)@import\s+(?:url\(\s*)?["']?((?:https?:)?//[^"')\s;]+)`),
+		regexp.MustCompile(`(?i)\burl\(\s*["']?((?:https?:)?//[^"')\s]+)`),
+		regexp.MustCompile(`(?i)\b(?:import|export)\b[^;<>]*?\bfrom\s*["']((?:https?:)?//[^"']+)["']|\bimport\s*["']((?:https?:)?//[^"']+)["']|\bimport\s*\(\s*["'` + "`" + `]((?:https?:)?//[^"'` + "`" + `]+)["'` + "`" + `]`),
+	}
+	cssCdnRe     = regexp.MustCompile(`(?i)@import\s+(?:url\(\s*)?["']?((?:https?:)?//[^"')\s;]+)|\burl\(\s*["']?((?:https?:)?//[^"')\s]+)`)
+	tsCdnTagRe   = regexp.MustCompile(`(?i)<(?:script|link|img|iframe)\b(?:[^=>]|=>|=[^>])*?\b(?:src|href)\s*=\s*(?:\{\s*)?(?:"((?:https?:)?//[^"\s}>]+)"|'((?:https?:)?//[^'\s}>]+)'|` + "`" + `((?:https?:)?//[^` + "`" + `\s}>]+)` + "`" + `|((?:https?:)?//[^\s"'` + "`" + `<>}]+))`)
+	tsCdnCssRe   = regexp.MustCompile(`(?i)@import\s+(?:url\(\s*)?["'` + "`" + `]?((?:https?:)?//[^"'` + "`" + `)\s;]+)|\burl\(\s*["'` + "`" + `]?((?:https?:)?//[^"'` + "`" + `)\s]+)`)
+	tsCdnFontRe  = regexp.MustCompile(`(?i)\bnew\s+FontFace\s*\([^)]*?((?:https?:)?//[^"'` + "`" + `)\s,]+)`)
+	tsCdnHostRe  = regexp.MustCompile(`(?i)(?:(?:https?:)?//)?(?:[a-z0-9-]+\.)*(?:jsdelivr\.net|fonts\.googleapis\.com|fonts\.gstatic\.com|unpkg\.com|cdnjs\.cloudflare\.com|esm\.sh|skypack\.dev)(?:/[^\s"'` + "`" + `<>)]*)?|(?:https?:)?//cdn\.[a-z0-9.-]+(?:/[^\s"'` + "`" + `<>)]*)?`)
+	mdLinkRe     = regexp.MustCompile(`!?\[[^\]]*\]\(([^)\n]+)\)`)
+	npmRunWsRe   = regexp.MustCompile(`\bnpm (?:run ([A-Za-z0-9:_-]+)|(test))(?:[^;&|\n` + "`" + `()<>]*?(?:--workspace|-w)[=\s]+([@A-Za-z0-9._/-]+))?`)
+	uiJargonRes  = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)Plane\s+[123]|Plane[123]\b`),
 		regexp.MustCompile(`平面\s*[123]`),
 		regexp.MustCompile(`(?i)cognitive\.db`),
@@ -58,9 +79,11 @@ var (
 )
 
 type tsToken struct {
-	kind   string
-	val    string
-	offset int
+	kind      string
+	val       string
+	offset    int
+	afterCond bool
+	unary     bool
 }
 
 func buildLineStartsGo(s string) []int {
@@ -120,10 +143,19 @@ func readSnapText(snap *RepoSnapshot, rel string) (string, bool) {
 	return string(b), true
 }
 
+func isIndexBarrelFilenameGo(base string) bool {
+	switch base {
+	case "index.ts", "index.tsx", "index.mts", "index.cts",
+		"index.js", "index.jsx", "index.mjs", "index.cjs":
+		return true
+	}
+	return false
+}
+
 func isAuthorizedPackageEntryIndex(relFile string) bool {
 	parts := strings.Split(relFile, "/")
 	base := parts[len(parts)-1]
-	if base != "index.ts" && base != "index.tsx" {
+	if !isIndexBarrelFilenameGo(base) {
 		return true
 	}
 	if parts[0] == "packages" && len(parts) == 4 && parts[1] != "kits" && parts[2] == "src" {
@@ -139,6 +171,9 @@ func isAuthorizedPackageEntryIndex(relFile string) bool {
 		return true
 	}
 	if relFile == "packages/workspace-shell/src/core/index.ts" {
+		return true
+	}
+	if relFile == "packages/better-sqlite3/lib/index.js" {
 		return true
 	}
 	return false
@@ -176,13 +211,54 @@ func isProductionTsPath(rel string) bool {
 	return !isTestOrFixturePath(rel)
 }
 
+func isAsciiAlnumOnlyGo(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
 func isAuthorizedPointerCaptureFileGo(rel string) bool {
 	if strings.HasPrefix(rel, "apps/web/src/features/ink/") {
 		return true
 	}
+	if strings.HasPrefix(rel, "packages/kits/ink-kit/") {
+		return true
+	}
 	if strings.HasPrefix(rel, "apps/web/src/kernel/Kernel") && strings.HasSuffix(rel, ".tsx") && strings.Contains(rel, "Ink") {
 		rest := rel[len("apps/web/src/kernel/") : len(rel)-len(".tsx")]
-		return !strings.Contains(rest, "/")
+		return isAsciiAlnumOnlyGo(rest)
+	}
+	return false
+}
+
+func isDotOrOptChainGo(tok tsToken) bool {
+	return tok.kind == "punct" && (tok.val == "." || tok.val == "?.")
+}
+
+func canPrefixBangGo(tokens []tsToken) bool {
+	if len(tokens) == 0 {
+		return true
+	}
+	prev := tokens[len(tokens)-1]
+	var prev2 tsToken
+	if len(tokens) >= 2 {
+		prev2 = tokens[len(tokens)-2]
+	}
+	if prev.kind == "ident" {
+		return !isDotOrOptChainGo(prev2) && regexPrecedingKeywords[prev.val]
+	}
+	if prev.kind == "punct" {
+		if prev.val == ")" {
+			return prev.afterCond
+		}
+		if prev.val == "!" {
+			return prev.unary
+		}
+		return bangPrecedingPunct[prev.val]
 	}
 	return false
 }
@@ -192,16 +268,33 @@ func canStartRegexGo(tokens []tsToken) bool {
 		return true
 	}
 	prev := tokens[len(tokens)-1]
+	var prev2 tsToken
+	if len(tokens) >= 2 {
+		prev2 = tokens[len(tokens)-2]
+	}
 	if prev.kind == "punct" {
+		if prev.val == ")" {
+			return prev.afterCond
+		}
+		if prev.val == "!" {
+			return prev.unary
+		}
+		if prev.val == "+" || prev.val == "-" {
+			return !(prev2.kind == "punct" && (prev2.val == "++" || prev2.val == "--"))
+		}
 		return regexPrecedingPunct[prev.val]
 	}
-	return prev.kind == "ident" && regexPrecedingKeywords[prev.val]
+	if prev.kind == "ident" {
+		return !isDotOrOptChainGo(prev2) && regexPrecedingKeywords[prev.val]
+	}
+	return false
 }
 
 func tokenizeTsGo(src string) ([]tsToken, []int) {
 	lineStarts := buildLineStartsGo(src)
 	var tokens []tsToken
 	var tplStack []int
+	var parenStack []bool
 	n := len(src)
 	i := 0
 
@@ -220,7 +313,7 @@ func tokenizeTsGo(src string) ([]tsToken, []int) {
 		}
 	}
 
-	skipTplSpan := func() {
+	skipTplSpan := func() bool {
 		for i < n {
 			c := src[i]
 			if c == '\\' && i+1 < n {
@@ -229,15 +322,16 @@ func tokenizeTsGo(src string) ([]tsToken, []int) {
 			}
 			if c == '`' {
 				i++
-				return
+				return false
 			}
 			if c == '$' && i+1 < n && src[i+1] == '{' {
 				tplStack = append(tplStack, 0)
 				i += 2
-				return
+				return true
 			}
 			i++
 		}
+		return false
 	}
 
 	for i < n {
@@ -265,15 +359,20 @@ func tokenizeTsGo(src string) ([]tsToken, []int) {
 			continue
 		}
 		if ch == '\'' || ch == '"' {
+			start := i
 			skipQuoted(ch)
-			tokens = append(tokens, tsToken{kind: "str", val: `""`, offset: i - 1})
+			tokens = append(tokens, tsToken{kind: "str", val: src[start:i], offset: start})
 			continue
 		}
 		if ch == '`' {
 			start := i
 			i++
-			skipTplSpan()
-			tokens = append(tokens, tsToken{kind: "str", val: "``", offset: start})
+			hasExpr := skipTplSpan()
+			val := src[start:i]
+			if hasExpr {
+				val = "``"
+			}
+			tokens = append(tokens, tsToken{kind: "str", val: val, offset: start})
 			continue
 		}
 		if ch == '{' && len(tplStack) > 0 {
@@ -337,6 +436,70 @@ func tokenizeTsGo(src string) ([]tsToken, []int) {
 			tokens = append(tokens, tsToken{kind: "ident", val: src[start:i], offset: start})
 			continue
 		}
+		if ch >= '0' && ch <= '9' {
+			start := i
+			i++
+			for i < n && (isIdentByte(src[i]) || src[i] == '.') {
+				i++
+			}
+			tokens = append(tokens, tsToken{kind: "num", val: src[start:i], offset: start})
+			continue
+		}
+		if ch == '+' && i+1 < n && src[i+1] == '+' {
+			tokens = append(tokens, tsToken{kind: "punct", val: "++", offset: i})
+			i += 2
+			continue
+		}
+		if ch == '-' && i+1 < n && src[i+1] == '-' {
+			tokens = append(tokens, tsToken{kind: "punct", val: "--", offset: i})
+			i += 2
+			continue
+		}
+		if ch == '?' && i+1 < n && src[i+1] == '.' && !(i+2 < n && src[i+2] >= '0' && src[i+2] <= '9') {
+			tokens = append(tokens, tsToken{kind: "punct", val: "?.", offset: i})
+			i += 2
+			continue
+		}
+		if ch == '=' && i+1 < n && src[i+1] == '>' {
+			tokens = append(tokens, tsToken{kind: "punct", val: "=>", offset: i})
+			i += 2
+			continue
+		}
+		if ch == '(' {
+			var prev, prev2, prev3 tsToken
+			if len(tokens) >= 1 {
+				prev = tokens[len(tokens)-1]
+			}
+			if len(tokens) >= 2 {
+				prev2 = tokens[len(tokens)-2]
+			}
+			if len(tokens) >= 3 {
+				prev3 = tokens[len(tokens)-3]
+			}
+			directCond := prev.kind == "ident" && !isDotOrOptChainGo(prev2) && condParenKeywords[prev.val]
+			forAwait := prev.kind == "ident" && prev.val == "await" &&
+				prev2.kind == "ident" && prev2.val == "for" && !isDotOrOptChainGo(prev3)
+			parenStack = append(parenStack, directCond || forAwait)
+			tokens = append(tokens, tsToken{kind: "punct", val: "(", offset: i})
+			i++
+			continue
+		}
+		if ch == ')' {
+			afterCond := false
+			if len(parenStack) > 0 {
+				afterCond = parenStack[len(parenStack)-1]
+				parenStack = parenStack[:len(parenStack)-1]
+			}
+			tokens = append(tokens, tsToken{kind: "punct", val: ")", offset: i, afterCond: afterCond})
+			i++
+			continue
+		}
+		if ch == '!' {
+			unary := canPrefixBangGo(tokens)
+			tokens = append(tokens, tsToken{kind: "punct", val: "!", offset: i, unary: unary})
+			i++
+			continue
+		}
 		tokens = append(tokens, tsToken{kind: "punct", val: src[i : i+1], offset: i})
 		i++
 	}
@@ -363,13 +526,24 @@ func containsStandaloneIdentGo(s, word string) bool {
 	return false
 }
 
+func isCallFollowingGo(tokens []tsToken, afterPropIdx int) bool {
+	if afterPropIdx >= len(tokens) {
+		return false
+	}
+	t0 := tokens[afterPropIdx]
+	if t0.kind == "punct" && t0.val == "(" {
+		return true
+	}
+	return t0.kind == "punct" && t0.val == "?." &&
+		afterPropIdx+1 < len(tokens) &&
+		tokens[afterPropIdx+1].kind == "punct" && tokens[afterPropIdx+1].val == "("
+}
+
 func scanProdTsHygieneGo(relFile, rawText string, violations *[]string) {
-	checkPointer := strings.HasPrefix(relFile, "apps/web/src/") &&
-		strings.Contains(rawText, "setPointerCapture") &&
-		!isAuthorizedPointerCaptureFileGo(relFile)
+	checkPointer := strings.Contains(rawText, "setPointerCapture") && !isAuthorizedPointerCaptureFileGo(relFile)
 	checkAny := containsStandaloneIdentGo(rawText, "any")
-	checkDoubleCast := containsStandaloneIdentGo(rawText, "unknown") && containsStandaloneIdentGo(rawText, "as") &&
-		(strings.Contains(rawText, "as unknown") || strings.Contains(rawText, "as\n") || strings.Contains(rawText, "as\t") || strings.Contains(rawText, "as  "))
+	checkDoubleCast := containsStandaloneIdentGo(rawText, "as") &&
+		(containsStandaloneIdentGo(rawText, "unknown") || containsStandaloneIdentGo(rawText, "never"))
 	checkConsole := containsStandaloneIdentGo(rawText, "console") && containsStandaloneIdentGo(rawText, "log")
 	if !checkAny && !checkDoubleCast && !checkConsole && !checkPointer {
 		return
@@ -390,14 +564,14 @@ func scanProdTsHygieneGo(relFile, rawText string, violations *[]string) {
 			if idx+1 < len(tokens) {
 				next = tokens[idx+1]
 			}
-			isDotProp := prev.kind == "punct" && prev.val == "."
-			isZodAny := isDotProp && prev2.kind == "ident" && prev2.val == "z" && next.kind == "punct" && next.val == "("
+			isDotProp := isDotOrOptChainGo(prev)
+			isZodAny := isDotProp && prev2.kind == "ident" && (prev2.val == "z" || prev2.val == "zod") && isCallFollowingGo(tokens, idx+1)
 			isObjKey := next.kind == "punct" && next.val == ":" && prev.kind == "punct" && (prev.val == "{" || prev.val == ",")
 			if (!isDotProp && !isObjKey) || isZodAny {
 				line, col := offsetToLineColGo(rawText, lineStarts, tok.offset)
 				label := "any"
 				if isZodAny {
-					label = "z.any()"
+					label = prev2.val + ".any()"
 				}
 				*violations = append(*violations, fmt.Sprintf(
 					"%s:%d:%d [NO_EXPLICIT_ANY] Explicit 'any' (%s) is forbidden in production code. Fix: Use 'unknown' with Zod schema validation at external boundaries, or derive concrete types from '@tutor/contract'.",
@@ -407,38 +581,69 @@ func scanProdTsHygieneGo(relFile, rawText string, violations *[]string) {
 		}
 
 		if checkDoubleCast && tok.kind == "ident" && tok.val == "as" &&
-			idx+2 < len(tokens) &&
-			tokens[idx+1].kind == "ident" && tokens[idx+1].val == "unknown" &&
-			tokens[idx+2].kind == "ident" && tokens[idx+2].val == "as" {
-			line, col := offsetToLineColGo(rawText, lineStarts, tok.offset)
-			*violations = append(*violations, fmt.Sprintf(
-				"%s:%d:%d [NO_DOUBLE_CAST] Blind double-cast 'as unknown as' bypasses compiler guarantees. Fix: Parse external data with a Zod schema, narrow via a verifying 'isX(v): v is X' type guard, or align the upstream type contract.",
-				relFile, line, col,
-			))
+			idx+1 < len(tokens) &&
+			tokens[idx+1].kind == "ident" &&
+			(tokens[idx+1].val == "unknown" || tokens[idx+1].val == "never") {
+			k := idx + 2
+			for k < len(tokens) && tokens[k].kind == "punct" && tokens[k].val == ")" {
+				k++
+			}
+			if k < len(tokens) && tokens[k].kind == "ident" && tokens[k].val == "as" {
+				midType := tokens[idx+1].val
+				line, col := offsetToLineColGo(rawText, lineStarts, tok.offset)
+				*violations = append(*violations, fmt.Sprintf(
+					"%s:%d:%d [NO_DOUBLE_CAST] Blind double-cast 'as %s as' bypasses compiler guarantees. Fix: Parse external data with a Zod schema, narrow via a verifying 'isX(v): v is X' type guard, or align the upstream type contract.",
+					relFile, line, col, midType,
+				))
+			}
 		}
 
-		if checkConsole && tok.kind == "ident" && tok.val == "console" &&
-			!(idx > 0 && tokens[idx-1].kind == "punct" && tokens[idx-1].val == ".") &&
-			idx+3 < len(tokens) &&
-			tokens[idx+1].kind == "punct" && tokens[idx+1].val == "." &&
-			tokens[idx+2].kind == "ident" && tokens[idx+2].val == "log" &&
-			tokens[idx+3].kind == "punct" && tokens[idx+3].val == "(" {
-			line, col := offsetToLineColGo(rawText, lineStarts, tok.offset)
-			*violations = append(*violations, fmt.Sprintf(
-				"%s:%d:%d [NO_PROD_CONSOLE_LOG] Production 'console.log(...)' is forbidden. Fix: Remove debug logging, use structured telemetry, or write CLI output via 'process.stdout.write(...)'.",
-				relFile, line, col,
-			))
+		if checkConsole && tok.kind == "ident" && tok.val == "console" {
+			var prev, prev2 tsToken
+			if idx > 0 {
+				prev = tokens[idx-1]
+			}
+			if idx > 1 {
+				prev2 = tokens[idx-2]
+			}
+			hasDotBefore := isDotOrOptChainGo(prev)
+			isGlobalObj := hasDotBefore && prev2.kind == "ident" && globalConsoleReceivers[prev2.val]
+			if (!hasDotBefore || isGlobalObj) &&
+				idx+2 < len(tokens) &&
+				isDotOrOptChainGo(tokens[idx+1]) &&
+				tokens[idx+2].kind == "ident" && tokens[idx+2].val == "log" &&
+				isCallFollowingGo(tokens, idx+3) {
+				line, col := offsetToLineColGo(rawText, lineStarts, tok.offset)
+				*violations = append(*violations, fmt.Sprintf(
+					"%s:%d:%d [NO_PROD_CONSOLE_LOG] Production 'console.log(...)' is forbidden. Fix: Remove debug logging, use structured telemetry, or write CLI output via 'process.stdout.write(...)'.",
+					relFile, line, col,
+				))
+			}
 		}
 
-		if checkPointer && tok.kind == "punct" && tok.val == "." &&
-			idx+2 < len(tokens) &&
-			tokens[idx+1].kind == "ident" && tokens[idx+1].val == "setPointerCapture" &&
-			tokens[idx+2].kind == "punct" && tokens[idx+2].val == "(" {
-			line, col := offsetToLineColGo(rawText, lineStarts, tokens[idx+1].offset)
-			*violations = append(*violations, fmt.Sprintf(
-				"%s:%d:%d [POINTER_CAPTURE_BYPASS] Direct '.setPointerCapture(' outside ink session modules is forbidden. Fix: Coordinate competing pointer tools via 'ToolActivationController' (exclusiveGroup: 'pointer-capture') or delegate to 'apps/web/src/features/ink/engine/canvas-pointer-session.ts'.",
-				relFile, line, col,
-			))
+		if checkPointer {
+			if isDotOrOptChainGo(tok) &&
+				idx+1 < len(tokens) &&
+				tokens[idx+1].kind == "ident" && tokens[idx+1].val == "setPointerCapture" &&
+				isCallFollowingGo(tokens, idx+2) {
+				line, col := offsetToLineColGo(rawText, lineStarts, tokens[idx+1].offset)
+				*violations = append(*violations, fmt.Sprintf(
+					"%s:%d:%d [POINTER_CAPTURE_BYPASS] Direct '.setPointerCapture(' outside ink session modules is forbidden. Fix: Coordinate competing pointer tools via 'ToolActivationController' (exclusiveGroup: 'pointer-capture') or delegate to 'apps/web/src/features/ink/engine/canvas-pointer-session.ts'.",
+					relFile, line, col,
+				))
+			} else if tok.kind == "punct" && tok.val == "[" &&
+				idx+2 < len(tokens) &&
+				tokens[idx+1].kind == "str" &&
+				(tokens[idx+1].val == "'setPointerCapture'" ||
+					tokens[idx+1].val == `"setPointerCapture"` ||
+					tokens[idx+1].val == "`setPointerCapture`") &&
+				tokens[idx+2].kind == "punct" && tokens[idx+2].val == "]" {
+				line, col := offsetToLineColGo(rawText, lineStarts, tokens[idx+1].offset)
+				*violations = append(*violations, fmt.Sprintf(
+					"%s:%d:%d [POINTER_CAPTURE_BYPASS] Bracket access ['setPointerCapture'] outside ink session modules is forbidden. Fix: Coordinate competing pointer tools via 'ToolActivationController' (exclusiveGroup: 'pointer-capture') or delegate to 'apps/web/src/features/ink/engine/canvas-pointer-session.ts'.",
+					relFile, line, col,
+				))
+			}
 		}
 	}
 }
@@ -522,52 +727,191 @@ func maskHtmlCommentsGo(src string) string {
 	return string(b)
 }
 
-func maskDetailsBlocksGo(src string) string {
+func maskDetailsBlocksOutsideStringsGo(src string) string {
 	lower := strings.ToLower(src)
 	if !strings.Contains(lower, "<details") {
 		return src
 	}
 	b := []byte(src)
 	lb := []byte(lower)
-	var stack []int
+	n := len(b)
+	var tplStack []int
+	var detailsStack []int
 	i := 0
-	for i < len(lb) {
-		if i+8 <= len(lb) && string(lb[i:i+8]) == "<details" && (i+8 == len(lb) || !isIdentByte(lb[i+8])) {
-			stack = append(stack, i)
-			i += 8
-			continue
+
+	skipTplText := func() {
+		for i < n {
+			c := b[i]
+			if c == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if c == '`' {
+				i++
+				return
+			}
+			if c == '$' && i+1 < n && b[i+1] == '{' {
+				tplStack = append(tplStack, 0)
+				i += 2
+				return
+			}
+			i++
 		}
-		if i+10 <= len(lb) && string(lb[i:i+10]) == "</details>" && len(stack) > 0 {
-			start := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			stop := i + 10
-			if len(stack) == 0 {
-				for k := start; k < stop; k++ {
-					if b[k] != '\n' {
-						b[k] = ' '
+	}
+
+	findOpenTagEnd := func(startIdx int) (end int, selfClosing bool, ok bool) {
+		k := startIdx + 8
+		braceDepth := 0
+		for k < n {
+			c := b[k]
+			if c == '"' || c == '\'' {
+				q := c
+				k++
+				for k < n {
+					if b[k] == '\\' && k+1 < n {
+						k += 2
+						continue
 					}
+					if b[k] == q {
+						k++
+						break
+					}
+					k++
+				}
+				continue
+			}
+			if c == '{' {
+				braceDepth++
+			} else if c == '}' && braceDepth > 0 {
+				braceDepth--
+			} else if c == '>' && braceDepth == 0 {
+				p := k - 1
+				for p > startIdx && (b[p] == ' ' || b[p] == '\t' || b[p] == '\n' || b[p] == '\r') {
+					p--
+				}
+				return k + 1, b[p] == '/', true
+			}
+			k++
+		}
+		return 0, false, false
+	}
+
+	for i < n {
+		ch := b[i]
+		if ch == '"' || ch == '\'' {
+			q := ch
+			i++
+			for i < n {
+				c := b[i]
+				if c == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				i++
+				if c == q || c == '\n' {
+					break
 				}
 			}
-			i = stop
 			continue
+		}
+		if ch == '`' {
+			i++
+			skipTplText()
+			continue
+		}
+		if ch == '{' && len(tplStack) > 0 {
+			tplStack[len(tplStack)-1]++
+			i++
+			continue
+		}
+		if ch == '}' && len(tplStack) > 0 {
+			top := len(tplStack) - 1
+			if tplStack[top] == 0 {
+				tplStack = tplStack[:top]
+				i++
+				skipTplText()
+				continue
+			}
+			tplStack[top]--
+			i++
+			continue
+		}
+		if i+8 <= n && string(lb[i:i+8]) == "<details" && (i+8 == n || !isIdentByte(lb[i+8])) {
+			if endIdx, selfClosing, ok := findOpenTagEnd(i); ok {
+				if !selfClosing {
+					detailsStack = append(detailsStack, i)
+				}
+				i = endIdx
+				continue
+			}
+		}
+		if i+9 <= n && string(lb[i:i+9]) == "</details" {
+			k := i + 9
+			for k < n && (b[k] == ' ' || b[k] == '\t' || b[k] == '\n' || b[k] == '\r') {
+				k++
+			}
+			if k < n && b[k] == '>' {
+				stop := k + 1
+				if len(detailsStack) > 0 {
+					start := detailsStack[len(detailsStack)-1]
+					detailsStack = detailsStack[:len(detailsStack)-1]
+					if len(detailsStack) == 0 {
+						for pos := start; pos < stop; pos++ {
+							if b[pos] != '\n' {
+								b[pos] = ' '
+							}
+						}
+					}
+				}
+				i = stop
+				continue
+			}
 		}
 		i++
 	}
 	return string(b)
 }
 
-func scanFrontendExternalCdnGo(relFile, rawText string, violations *[]string) {
-	if !strings.HasPrefix(relFile, "apps/web/") || isTestOrFixturePath(relFile) {
-		return
-	}
-	if !strings.Contains(rawText, "//") {
-		return
-	}
-	lineStarts := buildLineStartsGo(rawText)
+type cdnHitGo struct {
+	start int
+	end   int
+	url   string
+}
 
-	if strings.HasSuffix(relFile, ".html") {
-		clean := maskHtmlCommentsGo(rawText)
-		for _, m := range htmlCdnRe.FindAllStringSubmatchIndex(clean, -1) {
+func isAllowedLocalOrXmlUrlGo(url string) bool {
+	lower := strings.ToLower(strings.TrimSpace(url))
+	for _, prefix := range []string{
+		"http://localhost",
+		"https://localhost",
+		"//localhost",
+		"http://127.0.0.1",
+		"https://127.0.0.1",
+		"//127.0.0.1",
+	} {
+		if lower == prefix ||
+			strings.HasPrefix(lower, prefix+":") ||
+			strings.HasPrefix(lower, prefix+"/") ||
+			strings.HasPrefix(lower, prefix+"?") ||
+			strings.HasPrefix(lower, prefix+"#") {
+			return true
+		}
+	}
+	return strings.HasPrefix(lower, "http://www.w3.org/") ||
+		strings.HasPrefix(lower, "https://www.w3.org/") ||
+		strings.HasPrefix(lower, "//www.w3.org/")
+}
+
+func collectRegexHitsGo(clean string, regexes []*regexp.Regexp, checkLeftBoundary bool) []cdnHitGo {
+	var hits []cdnHitGo
+	for _, rx := range regexes {
+		for _, m := range rx.FindAllStringSubmatchIndex(clean, -1) {
+			start, end := m[0], m[1]
+			if checkLeftBoundary && start > 0 {
+				prev := clean[start-1]
+				if isIdentByte(prev) || prev == '-' || prev == '.' {
+					continue
+				}
+			}
 			url := ""
 			for g := 2; g+1 < len(m); g += 2 {
 				if m[g] >= 0 {
@@ -575,47 +919,106 @@ func scanFrontendExternalCdnGo(relFile, rawText string, violations *[]string) {
 					break
 				}
 			}
-			lurl := strings.ToLower(url)
-			if strings.HasPrefix(lurl, "http://localhost") || strings.HasPrefix(lurl, "https://localhost") ||
-				strings.HasPrefix(lurl, "http://127.0.0.1") || strings.HasPrefix(lurl, "https://127.0.0.1") {
+			if url == "" {
+				url = clean[start:end]
+			}
+			if isAllowedLocalOrXmlUrlGo(url) {
 				continue
 			}
-			line, col := offsetToLineColGo(rawText, lineStarts, m[0])
+			hits = append(hits, cdnHitGo{start: start, end: end, url: url})
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].start != hits[j].start {
+			return hits[i].start < hits[j].start
+		}
+		return hits[i].end > hits[j].end
+	})
+	var deduped []cdnHitGo
+	lastEnd := -1
+	for _, h := range hits {
+		if h.start < lastEnd {
+			continue
+		}
+		deduped = append(deduped, h)
+		lastEnd = h.end
+	}
+	return deduped
+}
+
+func scanFrontendExternalCdnGo(relFile, rawText string, violations *[]string) {
+	if !strings.HasPrefix(relFile, "apps/web/") || isTestOrFixturePath(relFile) {
+		return
+	}
+	if strings.HasSuffix(relFile, ".d.ts") || strings.HasSuffix(relFile, ".d.mts") || strings.HasSuffix(relFile, ".d.cts") {
+		return
+	}
+	lineStarts := buildLineStartsGo(rawText)
+
+	if strings.HasSuffix(relFile, ".html") {
+		if !strings.Contains(rawText, "//") {
+			return
+		}
+		clean := maskHtmlCommentsGo(rawText)
+		for _, hit := range collectRegexHitsGo(clean, htmlCdnRes, false) {
+			line, col := offsetToLineColGo(rawText, lineStarts, hit.start)
 			*violations = append(*violations, fmt.Sprintf(
 				"%s:%d:%d [NO_EXTERNAL_CDN] External CDN/remote asset URL %q is forbidden in apps/web. Fix: Bundle static assets, stylesheets, and fonts locally under 'apps/web/public/' or workspace npm packages.",
-				relFile, line, col, url,
+				relFile, line, col, hit.url,
 			))
 		}
 		return
 	}
 
 	if strings.HasSuffix(relFile, ".css") {
+		if !strings.Contains(rawText, "//") {
+			return
+		}
 		clean := stripCommentsPreserveColsGo(rawText)
-		for _, m := range cssCdnRe.FindAllStringSubmatchIndex(clean, -1) {
-			url := ""
-			for g := 2; g+1 < len(m); g += 2 {
-				if m[g] >= 0 {
-					url = clean[m[g]:m[g+1]]
-					break
-				}
-			}
-			line, col := offsetToLineColGo(rawText, lineStarts, m[0])
+		for _, hit := range collectRegexHitsGo(clean, []*regexp.Regexp{cssCdnRe}, false) {
+			line, col := offsetToLineColGo(rawText, lineStarts, hit.start)
 			*violations = append(*violations, fmt.Sprintf(
 				"%s:%d:%d [NO_EXTERNAL_CDN] External remote stylesheet/font URL %q is forbidden in CSS. Fix: Self-host fonts and assets locally inside 'apps/web/public/' or 'node_modules' imports.",
-				relFile, line, col, url,
+				relFile, line, col, hit.url,
 			))
 		}
 		return
 	}
 
-	if isProductionTsPath(relFile) && (strings.Contains(rawText, "http://") || strings.Contains(rawText, "https://")) {
+	if isProductionTsPath(relFile) {
+		lower := strings.ToLower(rawText)
+		maybeCdn := strings.Contains(rawText, "//") ||
+			strings.Contains(lower, "jsdelivr.net") ||
+			strings.Contains(lower, "googleapis.com") ||
+			strings.Contains(lower, "gstatic.com") ||
+			strings.Contains(lower, "unpkg.com") ||
+			strings.Contains(lower, "cloudflare.com") ||
+			strings.Contains(lower, "esm.sh") ||
+			strings.Contains(lower, "skypack.dev")
+		if !maybeCdn {
+			return
+		}
+
 		clean := stripCommentsPreserveColsGo(rawText)
-		for _, loc := range tsCdnRe.FindAllStringIndex(clean, -1) {
-			url := clean[loc[0]:loc[1]]
-			line, col := offsetToLineColGo(rawText, lineStarts, loc[0])
+		structHits := collectRegexHitsGo(clean, []*regexp.Regexp{tsCdnTagRe, tsCdnCssRe, tsCdnFontRe}, false)
+		hostHits := collectRegexHitsGo(clean, []*regexp.Regexp{tsCdnHostRe}, true)
+		combined := append(structHits, hostHits...)
+		sort.Slice(combined, func(i, j int) bool {
+			if combined[i].start != combined[j].start {
+				return combined[i].start < combined[j].start
+			}
+			return combined[i].end > combined[j].end
+		})
+		lastEnd := -1
+		for _, hit := range combined {
+			if hit.start < lastEnd {
+				continue
+			}
+			lastEnd = hit.end
+			line, col := offsetToLineColGo(rawText, lineStarts, hit.start)
 			*violations = append(*violations, fmt.Sprintf(
 				"%s:%d:%d [NO_EXTERNAL_CDN] External CDN URL %q is forbidden in apps/web source. Fix: Bundle fonts, icons, and scripts locally via npm workspace dependencies or 'apps/web/public/'.",
-				relFile, line, col, url,
+				relFile, line, col, hit.url,
 			))
 		}
 	}
@@ -643,7 +1046,7 @@ func scanUiEngineeringJargonGo(relFile, rawText string, violations *[]string) {
 		return
 	}
 
-	clean := maskDetailsBlocksGo(stripCommentsPreserveColsGo(rawText))
+	clean := maskDetailsBlocksOutsideStringsGo(stripCommentsPreserveColsGo(rawText))
 	lineStarts := buildLineStartsGo(rawText)
 	for _, rx := range uiJargonRes {
 		for _, loc := range rx.FindAllStringIndex(clean, -1) {
@@ -712,6 +1115,90 @@ func extractMarkdownCodeSegsWithOffset(md string) []mdCodeSeg {
 		i++
 	}
 	return segs
+}
+
+func maskMarkdownCodeSpansGo(md string) string {
+	b := []byte(md)
+	n := len(b)
+	i := 0
+	for i < n {
+		if i+3 <= n && md[i:i+3] == "```" {
+			nl := strings.IndexByte(md[i+3:], '\n')
+			if nl >= 0 {
+				bodyStart := i + 3 + nl + 1
+				closeIdx := strings.Index(md[bodyStart:], "```")
+				if closeIdx >= 0 {
+					stop := bodyStart + closeIdx + 3
+					for k := i; k < stop; k++ {
+						if b[k] != '\n' {
+							b[k] = ' '
+						}
+					}
+					i = stop
+					continue
+				}
+			}
+		}
+		if md[i] == '`' {
+			j := i + 1
+			for j < n && md[j] != '`' && md[j] != '\n' {
+				j++
+			}
+			if j < n && md[j] == '`' {
+				for k := i; k <= j; k++ {
+					b[k] = ' '
+				}
+				i = j + 1
+				continue
+			}
+		}
+		i++
+	}
+	return string(b)
+}
+
+func hasUrlSchemePrefixGo(s string) bool {
+	colon := strings.IndexByte(s, ':')
+	if colon <= 0 {
+		return false
+	}
+	for i := 0; i < colon; i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveDocMarkdownLinkGo(docRel, rawTarget string) (cleanTarget, resolvedRel string, ok bool) {
+	trimmed := strings.TrimSpace(rawTarget)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
+		return "", "", false
+	}
+	if hasUrlSchemePrefixGo(trimmed) {
+		return "", "", false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return "", "", false
+	}
+	withoutTitle := fields[0]
+	if qIdx := strings.IndexAny(withoutTitle, "?#"); qIdx >= 0 {
+		withoutTitle = withoutTitle[:qIdx]
+	}
+	cleanTarget = strings.TrimRight(withoutTitle, "/")
+	if cleanTarget == "" {
+		return "", "", false
+	}
+	docDir := path.Dir(docRel)
+	joined := cleanTarget
+	if docDir != "." {
+		joined = path.Join(docDir, cleanTarget)
+	}
+	return cleanTarget, path.Clean(joined), true
 }
 
 func collectAllWorkspaceScriptsGo(snap *RepoSnapshot) (bool, map[string]bool, map[string]map[string]bool) {
@@ -800,6 +1287,35 @@ func checkDocsDriftGo(snap *RepoSnapshot, violations *[]string) {
 			}
 		}
 
+		maskedMd := maskMarkdownCodeSpansGo(md)
+		for _, lm := range mdLinkRe.FindAllStringSubmatchIndex(maskedMd, -1) {
+			if lm[2] < 0 {
+				continue
+			}
+			rawTarget := maskedMd[lm[2]:lm[3]]
+			cleanTarget, resolvedRel, valid := resolveDocMarkdownLinkGo(docRel, rawTarget)
+			if !valid || seenPaths[resolvedRel] || seenPaths[cleanTarget] {
+				continue
+			}
+			seenPaths[resolvedRel] = true
+			escapesRoot := resolvedRel == ".." || strings.HasPrefix(resolvedRel, "../")
+			exists := false
+			if !escapesRoot {
+				if _, inSnap := snap.ByRel[resolvedRel]; inSnap {
+					exists = true
+				} else if _, err := os.Stat(filepath.Join(snap.Root, filepath.FromSlash(resolvedRel))); err == nil {
+					exists = true
+				}
+			}
+			if !exists {
+				line, col := offsetToLineColGo(md, lineStarts, lm[2])
+				*violations = append(*violations, fmt.Sprintf(
+					"%s:%d:%d [DOC_DRIFT] %s -> %q: referenced path does not exist in repository (doc drift). Fix: Update or remove stale path %q in %s to match the current workspace tree.",
+					docRel, line, col, docRel, cleanTarget, cleanTarget, docRel,
+				))
+			}
+		}
+
 		if !hasRootPkg {
 			continue
 		}
@@ -862,10 +1378,8 @@ func firstDifferingLineGo(aText, bText string) int {
 
 func checkHandoffAndDslMirrorsGo(snap *RepoSnapshot, violations *[]string) {
 	for _, rel := range snap.AllRels {
-		base := path.Base(rel)
-		lowerBase := strings.ToLower(base)
-		isRootOrDocs := strings.HasPrefix(rel, "docs/") || !strings.Contains(rel, "/")
-		if (isRootOrDocs && strings.HasPrefix(lowerBase, "handoff") && strings.HasSuffix(lowerBase, ".md")) ||
+		lowerBase := strings.ToLower(path.Base(rel))
+		if (strings.HasSuffix(lowerBase, ".md") && strings.Contains(lowerBase, "handoff")) ||
 			rel == "docs/OwnClass-v9-Merge-Architecture-Plan.md" {
 			*violations = append(*violations, fmt.Sprintf(
 				"%s:1:1 [NO_HANDOFF_LOG] Session handoff/changelog prose file %q is forbidden in repository. Fix: Delete the handoff file; rely on Git commit history and archive cross-session retrospectives in the lab notebook repository.",

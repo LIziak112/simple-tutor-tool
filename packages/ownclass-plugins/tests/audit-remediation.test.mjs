@@ -70,6 +70,126 @@ test('Audit C-1 & M-2: HTTP fails closed without sessionStore, rejects forged x-
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+test('Audit F-05: createHttpServer rejects null/array bodies and malformed KernelCommand payloads with exact 400 VALIDATION_FAILED (zero 500)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-aud-f05-'));
+  const sessions = new Map([
+    ['t_tok', { token: 't_tok', subjectType: 'teacher', subjectId: 't1', namespaceId: 'ns1', expiresAt: '2099-01-01T00:00:00Z' }],
+    ['s_tok', { token: 's_tok', subjectType: 'student', subjectId: 's1', namespaceId: 'ns1', expiresAt: '2099-01-01T00:00:00Z' }],
+  ]);
+  const app = new OwnClassKernelApp({
+    databasePath: path.join(tmpDir, 'f05.db'),
+    blobDir: path.join(tmpDir, 'blobs'),
+    sessionStore: { findByToken: (t) => sessions.get(t) ?? null },
+  });
+  const teacherActor = {
+    namespaceId: 'ns1',
+    principalId: 't1',
+    principalKind: 'human',
+    learnerId: 's1',
+    auditPurpose: 'f05-seed',
+    hostMeta: { role: 'teacher' },
+  };
+  await app.compileAndPublish(teacherActor, {
+    documentKind: 'ownclass.md-dsl',
+    specId: 'sp_f05',
+    specVersion: '1.0.0',
+    presetId: 'instant_practice',
+    source: '---\nkind: practice\nunit: u_f05\ntitle: F05\n---\n\n::::question{id=q1 type=choice difficulty=1}\nQ?\n- [x] A\n- [ ] B\n::::\n',
+  });
+  const started = await app.kernel.startRun({
+    actor: teacherActor,
+    operationId: 'op_start_f05',
+    spec: { kind: 'registered', specId: 'sp_f05', specVersion: '1.0.0' },
+  });
+  assert.equal(started.ok, true);
+  const runId = started.value.run.runId;
+
+  const srv = app.createHttpServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const headers = {
+      'content-type': 'application/json',
+      cookie: `${STUDENT_SESSION_COOKIE}=s_tok`,
+      'x-portal': 'student',
+    };
+
+    const cases = [
+      {
+        name: '1. null JSON body',
+        urlRunId: runId,
+        rawBody: 'null',
+        expectedMessage: 'JSON request body must be a plain object.',
+      },
+      {
+        name: '2. missing operationId',
+        urlRunId: runId,
+        rawBody: JSON.stringify({
+          kind: 'submit_delivery',
+          runId,
+          nodeId: 'q1',
+          attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+          entries: [{ slotId: 'response', payload: { kind: 'scalar', value: 'A' } }],
+        }),
+        expectedMessage: 'Invalid command payload.',
+      },
+      {
+        name: '3. missing entries',
+        urlRunId: runId,
+        rawBody: JSON.stringify({
+          kind: 'submit_delivery',
+          runId,
+          operationId: 'op_missing_entries',
+          nodeId: 'q1',
+          attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+        }),
+        expectedMessage: 'Invalid command payload.',
+      },
+      {
+        name: '4. unknown kind',
+        urlRunId: runId,
+        rawBody: JSON.stringify({
+          kind: 'finish_run_nonexistent',
+          runId,
+          operationId: 'op_unknown_kind',
+        }),
+        expectedMessage: 'Invalid command payload.',
+      },
+      {
+        name: '5. valid command shape with runId mismatch',
+        urlRunId: 'run_mismatch_url',
+        rawBody: JSON.stringify({
+          kind: 'submit_delivery',
+          runId,
+          operationId: 'op_mismatch_run',
+          nodeId: 'q1',
+          attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+          entries: [{ slotId: 'response', payload: { kind: 'scalar', value: 'A' } }],
+        }),
+        expectedMessage: 'URL runId does not match command.runId.',
+      },
+    ];
+
+    for (const tc of cases) {
+      const res = await fetch(`${base}/api/kernel/runs/${encodeURIComponent(tc.urlRunId)}/commands`, {
+        method: 'POST',
+        headers,
+        body: tc.rawBody,
+      });
+      assert.equal(res.status, 400, `${tc.name}: expected HTTP 400, got ${res.status}`);
+      const json = await res.json();
+      assert.equal(json.ok, false, `${tc.name}: expected ok=false`);
+      assert.equal(json.error?.code, 'VALIDATION_FAILED', `${tc.name}: expected VALIDATION_FAILED`);
+      assert.equal(json.error?.message, tc.expectedMessage, `${tc.name}: unexpected error message`);
+    }
+  } finally {
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(r));
+    app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('Audit C-2 & L-2: InkArtifactDriver blocks path traversal & invalid PNG, and increments revisions across restarts', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-aud-c2-'));
   const actor = { namespaceId: 'ns1', principalId: 's1', principalKind: 'human', auditPurpose: 'aud' };

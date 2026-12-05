@@ -5,23 +5,24 @@
  * - Always uses `createSessionHostAuthResolver()` (learner ownership isolation + fail-closed)
  * - HTTP server enforces cookie-based `resolveActorFromCookies()` when `sessionStore` is configured,
  *   never trusting forged `x-role` headers in production mode (dev header auth requires explicit opt-in)
- * - 4MB HTTP body cap (413), strict URL vs body `runId` check (400), opaque 500 errors
+ * - 4MB HTTP body cap (413), strict KernelCommand payload validation & URL vs body `runId` check (400), opaque 500 errors
  * - Dynamic EvaluatorDriver version lookup (no hardcoded `@1.0.0`)
  */
 import http from 'node:http';
-import type {
-  ActorContext,
-  ArtifactDriver,
-  Clock,
-  DeliveryFact,
-  EvaluatorDriver,
-  KernelCommand,
-  NamespaceId,
-  PrincipalId,
-  Result,
-  RunId,
-  SlotId,
-  TelemetryEventInput,
+import {
+  KERNEL_ID_PATTERN,
+  type ActorContext,
+  type ArtifactDriver,
+  type Clock,
+  type DeliveryFact,
+  type EvaluatorDriver,
+  type KernelCommand,
+  type NamespaceId,
+  type PrincipalId,
+  type Result,
+  type RunId,
+  type SlotId,
+  type TelemetryEventInput,
 } from '@learning-kernel/core';
 import { DefaultGuard, PersistentSqliteKernel } from '@learning-kernel/runtime';
 import { createSessionHostAuthResolver, resolveActorFromCookies, type SessionStore } from '../auth/session-auth-bridge.js';
@@ -35,6 +36,14 @@ import { SpecPresetRegistry, type SpecPresetOptions } from '../presets/spec-pres
 export type OwnClassRole = 'teacher' | 'student' | 'personal';
 
 const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
+const VALID_VERDICT_OUTCOMES = new Set([
+  'correct',
+  'incorrect',
+  'partial',
+  'incomplete',
+  'uncertain',
+  'unscorable',
+]);
 
 export interface OwnClassKernelAppOptions {
   readonly databasePath: string;
@@ -332,11 +341,16 @@ export class OwnClassKernelApp {
             chunks.push(buf);
           }
           if (chunks.length === 0) return { ok: true, data: {} };
+          let parsed: unknown;
           try {
-            return { ok: true, data: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown> };
+            parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           } catch {
             return { ok: false, status: 400, message: 'Invalid JSON request body.' };
           }
+          if (!isPlainObject(parsed)) {
+            return { ok: false, status: 400, message: 'JSON request body must be a plain object.' };
+          }
+          return { ok: true, data: parsed };
         };
 
         if (req.method === 'POST' && url.pathname === '/api/kernel/documents/publish') {
@@ -376,7 +390,13 @@ export class OwnClassKernelApp {
           const bodyRes = await readBody();
           if (!bodyRes.ok) return sendJson(bodyRes.status, { ok: false, error: { code: 'VALIDATION_FAILED', message: bodyRes.message, retryable: false } });
           const urlRunId = decodeURIComponent(cmdMatch[1]!);
-          if (!isKernelCommandRecord(bodyRes.data) || bodyRes.data.runId !== urlRunId) {
+          if (!isValidKernelCommand(bodyRes.data)) {
+            return sendJson(400, {
+              ok: false,
+              error: { code: 'VALIDATION_FAILED', message: 'Invalid command payload.', retryable: false },
+            });
+          }
+          if (bodyRes.data.runId !== urlRunId) {
             return sendJson(400, {
               ok: false,
               error: { code: 'VALIDATION_FAILED', message: 'URL runId does not match command.runId.', retryable: false },
@@ -414,10 +434,165 @@ export class OwnClassKernelApp {
   }
 }
 
-function isKernelCommandRecord(value: Record<string, unknown>): value is Record<string, unknown> & KernelCommand {
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === 'string' && v.length > 0;
+}
+
+function isKernelId(v: unknown): v is string {
+  return typeof v === 'string' && v.length >= 1 && v.length <= 128 && KERNEL_ID_PATTERN.test(v);
+}
+
+function isNonNegInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
+}
+
+function isPosInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v > 0;
+}
+
+function isValidDirectPayload(p: unknown): p is Record<string, unknown> {
+  if (!isPlainObject(p)) return false;
+  if (p['kind'] === 'explicit_blank') return true;
+  if (p['kind'] === 'scalar') {
+    const val = p['value'];
+    return (
+      typeof val === 'string' ||
+      (typeof val === 'number' && Number.isFinite(val)) ||
+      typeof val === 'boolean' ||
+      (Array.isArray(val) && val.every((item) => typeof item === 'string'))
+    );
+  }
+  if (p['kind'] === 'artifact_ref') {
+    const ref = p['ref'];
+    return (
+      isPlainObject(ref) &&
+      isPosInt(ref['schemaVersion']) &&
+      isKernelId(ref['artifactId']) &&
+      isPosInt(ref['revision']) &&
+      isNonEmptyString(ref['driverId']) &&
+      isNonEmptyString(ref['driverVersion']) &&
+      isNonEmptyString(ref['contentHash']) &&
+      isNonEmptyString(ref['mimeType'])
+    );
+  }
+  return false;
+}
+
+function isValidDeliveryPayload(p: unknown): boolean {
+  if (isValidDirectPayload(p)) return true;
+  if (!isPlainObject(p) || p['kind'] !== 'reuse_delivery') return false;
   return (
-    typeof value['runId'] === 'string' &&
-    typeof value['kind'] === 'string' &&
-    typeof value['operationId'] === 'string'
+    (p['sourceRunId'] === undefined || isKernelId(p['sourceRunId'])) &&
+    isKernelId(p['sourceDeliveryId']) &&
+    isKernelId(p['sourceSlotId']) &&
+    (p['frozenPayload'] === undefined || isValidDirectPayload(p['frozenPayload']))
   );
+}
+
+function isValidVerdictTarget(t: unknown): boolean {
+  if (!isPlainObject(t)) return false;
+  if (t['scope'] === 'slot') {
+    return (
+      isKernelId(t['deliveryId']) &&
+      isKernelId(t['slotId']) &&
+      isNonEmptyString(t['unitId']) &&
+      (t['objectiveId'] === undefined || isKernelId(t['objectiveId']))
+    );
+  }
+  if (t['scope'] === 'attempt_joint') {
+    return (
+      isKernelId(t['attemptId']) &&
+      isKernelId(t['triggerDeliveryId']) &&
+      isNonNegInt(t['deliveryWatermarkRunSeq']) &&
+      isNonEmptyString(t['unitId']) &&
+      (t['objectiveId'] === undefined || isKernelId(t['objectiveId']))
+    );
+  }
+  return false;
+}
+
+function isValidKernelCommand(value: Record<string, unknown>): value is Record<string, unknown> & KernelCommand {
+  if (!isKernelId(value['runId']) || !isKernelId(value['operationId']) || typeof value['kind'] !== 'string') {
+    return false;
+  }
+  switch (value['kind']) {
+    case 'submit_delivery': {
+      const intent = value['attemptIntent'];
+      const validIntent =
+        isPlainObject(intent) &&
+        ((intent['mode'] === 'continue' && isKernelId(intent['attemptId'])) ||
+          (intent['mode'] === 'start_new' && isNonNegInt(intent['expectedAttemptCount'])));
+      const entries = value['entries'];
+      const validEntries =
+        Array.isArray(entries) &&
+        entries.length >= 1 &&
+        entries.every(
+          (e) =>
+            isPlainObject(e) &&
+            isKernelId(e['slotId']) &&
+            (e['amendsDeliveryId'] === undefined || isKernelId(e['amendsDeliveryId'])) &&
+            isValidDeliveryPayload(e['payload']),
+        );
+      const elapsed = value['clientElapsedMs'];
+      const validElapsed = elapsed === undefined || (typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0);
+      return isKernelId(value['nodeId']) && validIntent && validEntries && validElapsed;
+    }
+    case 'record_observation': {
+      const obs = value['observationType'];
+      const validObs =
+        obs === 'reveal' ||
+        obs === 'hint' ||
+        obs === 'scaffold_used' ||
+        obs === 'timer_span' ||
+        (typeof obs === 'string' && obs.startsWith('custom:') && obs.length > 7);
+      return (
+        (value['nodeId'] === undefined || isKernelId(value['nodeId'])) &&
+        (value['attemptId'] === undefined || isKernelId(value['attemptId'])) &&
+        validObs &&
+        isPlainObject(value['meta'])
+      );
+    }
+    case 'record_verdict': {
+      if (value['action'] === 'assert') {
+        const exp = value['expectedRevision'];
+        const score = value['score'];
+        const tags = value['diagnosticTags'];
+        return (
+          isValidVerdictTarget(value['target']) &&
+          isNonEmptyString(value['lane']) &&
+          (exp === 'append_only' || isNonNegInt(exp)) &&
+          typeof value['outcome'] === 'string' &&
+          VALID_VERDICT_OUTCOMES.has(value['outcome']) &&
+          (score === undefined || (typeof score === 'number' && Number.isFinite(score))) &&
+          (value['grade'] === undefined || typeof value['grade'] === 'string') &&
+          (tags === undefined || (Array.isArray(tags) && tags.every((x) => typeof x === 'string'))) &&
+          (value['rationale'] === undefined || typeof value['rationale'] === 'string')
+        );
+      }
+      if (value['action'] === 'revoke') {
+        return (
+          isKernelId(value['revokedFactId']) &&
+          isNonNegInt(value['expectedRevision']) &&
+          (value['rationale'] === undefined || typeof value['rationale'] === 'string')
+        );
+      }
+      return false;
+    }
+    case 'update_runtime_override': {
+      const patch = value['patch'];
+      return (
+        isNonNegInt(value['expectedPolicyRevision']) &&
+        (value['expectedDeadlineRevision'] === undefined || isNonNegInt(value['expectedDeadlineRevision'])) &&
+        isPlainObject(patch) &&
+        (patch['reviewReleased'] === undefined || typeof patch['reviewReleased'] === 'boolean') &&
+        (patch['deadlineExtendedTo'] === undefined || isNonEmptyString(patch['deadlineExtendedTo']))
+      );
+    }
+    default:
+      return false;
+  }
 }

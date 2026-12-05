@@ -499,11 +499,11 @@ func shouldPreloadFile(rel string) bool {
 		return false
 	}
 	if rel == "LOCKED_MANIFEST.sha256" || rel == "AGENTS.md" || rel == "README.md" ||
-		rel == "dsl-kit/README.md" || rel == "package.json" || rel == "scripts/file-size-baseline.json" ||
-		rel == "apps/web/index.html" {
+		rel == "dsl-kit/README.md" || rel == "运维控制台使用说明.md" ||
+		rel == "package.json" || rel == "scripts/file-size-baseline.json" {
 		return true
 	}
-	if strings.HasPrefix(rel, "apps/web/") && strings.HasSuffix(rel, ".css") {
+	if strings.HasPrefix(rel, "apps/web/") && (strings.HasSuffix(rel, ".css") || strings.HasSuffix(rel, ".html")) {
 		return true
 	}
 	if strings.HasPrefix(rel, "docs/dsl/") || strings.HasPrefix(rel, "dsl-kit/") {

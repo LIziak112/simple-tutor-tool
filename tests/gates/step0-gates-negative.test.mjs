@@ -423,6 +423,7 @@ function assertBothStacksReject(tmpDir, expectedPatterns) {
   for (const rx of expectedPatterns) {
     assert.match(goRes.stderr, rx, `Go oc-guard stderr missing ${rx}:\n${goRes.stderr}`);
   }
+  return { nodeRes, goRes };
 }
 
 function assertBothStacksPass(tmpDir) {
@@ -585,5 +586,187 @@ test('Rule 19 positive & negative proof: NO_HANDOFF_LOG, NO_DUPLICATE_SAMPLES, D
     ]);
   } finally {
     fs.rmSync(badDocsTmp, { recursive: true, force: true });
+  }
+});
+
+// === Rule 20 adversarial parity suite (interrogate bypass & dual-stack isomorphism regressions) ===
+
+test('Rule 20a adversarial lexer & TS hygiene parity: postfix x! / 2, ++ / 2, if (cond) /any/ regex, CRLF & comment double-casts, (x as unknown) as T, as never as, zod.any(), window.console.log, and optional/bracket pointer-capture across extensions', () => {
+  const cleanAdvTmp = makeTempRoot({
+    'apps/server/src/cond-regex-ok.ts': [
+      'export function matchAfterControlParen(cond: boolean, s: string) {',
+      '  if (cond) /any/.exec(s);',
+      '  while (cond && (s.length > 100)) /console\\.log\\(1\\)/.test(s);',
+      '  for (const item of [s]) /as unknown as/.exec(item);',
+      '  return !/any/.test(s);',
+      '}',
+    ].join('\n'),
+    'packages/kits/ink-kit/src/kit-pointer-ok.ts': [
+      'export function kitCapture(el: HTMLElement, id: number) {',
+      '  el.setPointerCapture(id);',
+      '}',
+    ].join('\n'),
+    'packages/sample-pkg/src/__snapshots__/index.ts': 'export const snapFixtureOk = 1;\n',
+  });
+  try {
+    assertBothStacksPass(cleanAdvTmp);
+  } finally {
+    fs.rmSync(cleanAdvTmp, { recursive: true, force: true });
+  }
+
+  const badAdvTmp = makeTempRoot({
+    'apps/server/src/lexer-bypass.ts': [
+      'import * as zod from "zod";',
+      'export function calc(map: Map<string, number>, n: number) {',
+      '  const half = map.get("k")! / 2; const leaked: any = half / 2;',
+      '  let c = n; const inc = c++ / 2; const zSchema = zod.any();',
+      '  const crlfCast = inc as\r\nunknown\r\nas string;',
+      '  const commentCast = crlfCast as /* bypass */ unknown as number;',
+      '  const parenCast = (commentCast as unknown) as boolean;',
+      '  const neverCast = (parenCast as never) as string;',
+      '  window.console.log(neverCast);',
+      '  globalThis.console?.log(zSchema);',
+      '}',
+    ].join('\n'),
+    'apps/web/src/features/student/opt-pointer.tsx': [
+      'export function hijackVariants(el?: HTMLElement) {',
+      '  el?.setPointerCapture(1);',
+      '  el!.setPointerCapture?.(2);',
+      '  el!["setPointerCapture"](3);',
+      '}',
+    ].join('\n'),
+    'extensions/scratchpad/src/ext-pointer.ts': [
+      'export function extHijack(el: HTMLElement) {',
+      "  el['setPointerCapture'](1);",
+      '}',
+    ].join('\n'),
+    'apps/server/src/routes/index.mjs': 'export const mjsBarrel = 1;\n',
+  });
+  try {
+    assertBothStacksReject(badAdvTmp, [
+      /apps\/server\/src\/lexer-bypass\.ts:3:49 \[NO_EXPLICIT_ANY\].*Fix:/,
+      /apps\/server\/src\/lexer-bypass\.ts:4:55 \[NO_EXPLICIT_ANY\] Explicit 'any' \(zod\.any\(\)\)/,
+      /apps\/server\/src\/lexer-bypass\.ts:5:24 \[NO_DOUBLE_CAST\] Blind double-cast 'as unknown as'/,
+      /apps\/server\/src\/lexer-bypass\.ts:8:32 \[NO_DOUBLE_CAST\] Blind double-cast 'as unknown as'/,
+      /apps\/server\/src\/lexer-bypass\.ts:9:34 \[NO_DOUBLE_CAST\] Blind double-cast 'as unknown as'/,
+      /apps\/server\/src\/lexer-bypass\.ts:10:32 \[NO_DOUBLE_CAST\] Blind double-cast 'as never as'/,
+      /apps\/server\/src\/lexer-bypass\.ts:11:10 \[NO_PROD_CONSOLE_LOG\]/,
+      /apps\/server\/src\/lexer-bypass\.ts:12:14 \[NO_PROD_CONSOLE_LOG\]/,
+      /apps\/web\/src\/features\/student\/opt-pointer\.tsx:2:7 \[POINTER_CAPTURE_BYPASS\]/,
+      /apps\/web\/src\/features\/student\/opt-pointer\.tsx:3:7 \[POINTER_CAPTURE_BYPASS\]/,
+      /apps\/web\/src\/features\/student\/opt-pointer\.tsx:4:7 \[POINTER_CAPTURE_BYPASS\]/,
+      /extensions\/scratchpad\/src\/ext-pointer\.ts:2:6 \[POINTER_CAPTURE_BYPASS\]/,
+      /apps\/server\/src\/routes\/index\.mjs:1:1 \[NO_BARREL_FILE\]/,
+    ]);
+  } finally {
+    fs.rmSync(badAdvTmp, { recursive: true, force: true });
+  }
+});
+
+test('Rule 20b adversarial CDN, cross-plane DEPS_BOUNDARY, Chinese block-comment exact line:col parity, string <details> mask, *handoff*.md, and chained npm run DOC_DRIFT', () => {
+  const cleanCdnTmp = makeTempRoot({
+    'apps/web/src/components/CleanIcon.tsx': [
+      'export function CleanIcon() {',
+      '  const localOrigin = "http://localhost:8787";',
+      '  return <svg xmlns="http://www.w3.org/2000/svg" data-origin={localOrigin} />;',
+      '}',
+    ].join('\n'),
+    'README.md': 'Check [Charter](./AGENTS.md) and run `npm run gate:fast && npm run test:gates`.\n',
+    'AGENTS.md': '# Clean Charter\n',
+    '运维控制台使用说明.md': 'Run `npm run ops`.\n',
+    'package.json': JSON.stringify({
+      name: 'adv-clean-fixture',
+      private: true,
+      scripts: { 'gate:fast': 'node x.js', 'test:gates': 'node y.js', ops: 'node z.js' },
+    }),
+  });
+  try {
+    assertBothStacksPass(cleanCdnTmp);
+  } finally {
+    fs.rmSync(cleanCdnTmp, { recursive: true, force: true });
+  }
+
+  const badParityTmp = makeTempRoot({
+    'apps/web/index.html': [
+      '<!doctype html>',
+      '<script src=https://evil-cdn.example/tracker.js></script>',
+      '<link rel=stylesheet href=//evil-cdn.example/theme.css>',
+      '<script type="module">import "https://evil-cdn.example/esm.js";</script>',
+    ].join('\n'),
+    'apps/web/src/pages/EvilCdn.tsx': [
+      'export function EvilCdn() {',
+      '  const fakeDetails = "<details>";',
+      '  const mirror = "fastly.jsdelivr.net";',
+      '  void new FontFace("RemoteFont", "url(https://fonts-evil.example/a.woff2)");',
+      '  const endFake = "</details>";',
+      '  return (',
+      '    <div data-a={fakeDetails} data-b={mirror} data-c={endFake}>',
+      '      <script src="https://any-domain.example/sdk.js" />',
+      '      <link rel="stylesheet" href="//any-domain.example/remote.css" />',
+      '      <p>底层状态已写入 Plane 2 cognitive.db</p>',
+      '    </div>',
+      '  );',
+      '}',
+    ].join('\n'),
+    'apps/web/src/features/cross-plane.ts': [
+      '/* 第一行多字节中文注释校验行列对齐',
+      ' * 第二行多字节中文注释，确保 Go 与 Node 行列完全一致',
+      ' */',
+      "import { OwnClassKernelApp } from '@ownclass/plugins';",
+      "import { AuthorityStore } from '../../../../packages/authority-store/src/index.js';",
+      'export const leak = [OwnClassKernelApp, AuthorityStore];',
+    ].join('\n'),
+    'packages/contract/src/reverse-dep.ts': [
+      "import type { RunId } from '@learning-kernel/core';",
+      "import { v3 } from '../../../apps/server/src/v3-app.js';",
+      'export type BadContract = [RunId, typeof v3];',
+    ].join('\n'),
+    'docs/v12-HANDOFF.md': '# Suffix handoff must be caught\n',
+    '运维控制台使用说明.md': 'Broken chain `npm run ghost:first && npm run ops` and [Missing](./docs/no-such-doc.md).\n',
+    'README.md': 'Chained `npm run gate:fast && npm run ghost:second --workspace web`.\n',
+    'package.json': JSON.stringify({
+      name: 'adv-bad-fixture',
+      private: true,
+      scripts: { 'gate:fast': 'node x.js', ops: 'node z.js' },
+    }),
+    'apps/web/package.json': JSON.stringify({
+      name: 'web',
+      private: true,
+      scripts: { test: 'vitest run' },
+    }),
+  });
+  try {
+    const { nodeRes, goRes } = assertBothStacksReject(badParityTmp, [
+      /apps\/web\/index\.html:2:9 \[NO_EXTERNAL_CDN\].*evil-cdn\.example\/tracker\.js/,
+      /apps\/web\/index\.html:3:22 \[NO_EXTERNAL_CDN\].*\/\/evil-cdn\.example\/theme\.css/,
+      /apps\/web\/index\.html:4:23 \[NO_EXTERNAL_CDN\].*evil-cdn\.example\/esm\.js/,
+      /apps\/web\/src\/pages\/EvilCdn\.tsx:3:19 \[NO_EXTERNAL_CDN\].*fastly\.jsdelivr\.net/,
+      /apps\/web\/src\/pages\/EvilCdn\.tsx:4:8 \[NO_EXTERNAL_CDN\].*fonts-evil\.example\/a\.woff2/,
+      /apps\/web\/src\/pages\/EvilCdn\.tsx:8:7 \[NO_EXTERNAL_CDN\].*any-domain\.example\/sdk\.js/,
+      /apps\/web\/src\/pages\/EvilCdn\.tsx:9:7 \[NO_EXTERNAL_CDN\].*\/\/any-domain\.example\/remote\.css/,
+      /apps\/web\/src\/pages\/EvilCdn\.tsx:10:18 \[UI_RAW_JARGON\].*Plane 2/,
+      /apps\/web\/src\/features\/cross-plane\.ts:4:36 \[DEPS_BOUNDARY\].*@ownclass\/plugins/,
+      /apps\/web\/src\/features\/cross-plane\.ts:5:33 \[DEPS_BOUNDARY\].*authority-store/,
+      /packages\/contract\/src\/reverse-dep\.ts:1:29 \[DEPS_BOUNDARY\].*shared domain contract layer/,
+      /packages\/contract\/src\/reverse-dep\.ts:2:21 \[DEPS_BOUNDARY\].*shared domain contract layer/,
+      /docs\/v12-HANDOFF\.md:1:1 \[NO_HANDOFF_LOG\]/,
+      /运维控制台使用说明\.md:1:15 \[DOC_DRIFT\].*npm run ghost:first/,
+      /运维控制台使用说明\.md:1:65 \[DOC_DRIFT\].*\.\/docs\/no-such-doc\.md/,
+      /README\.md:1:31 \[DOC_DRIFT\].*npm run ghost:second.*workspace "web"/,
+    ]);
+
+    // Exact line:col parity check between Node and Go after multi-line Chinese block comment
+    const extractCrossPlaneLocs = (stderr) =>
+      stderr
+        .split('\n')
+        .filter((l) => l.includes('apps/web/src/features/cross-plane.ts:'))
+        .map((l) => l.trim());
+    assert.deepEqual(
+      extractCrossPlaneLocs(goRes.stderr),
+      extractCrossPlaneLocs(nodeRes.stderr),
+      'Go oc-guard and Node check-deps must report identical line:col and diagnostic text after multi-line Chinese comments',
+    );
+  } finally {
+    fs.rmSync(badParityTmp, { recursive: true, force: true });
   }
 });

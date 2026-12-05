@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  BARREL_INDEX_RE,
   checkHygieneGates,
   isAuthorizedPackageEntryIndex,
   offsetToLineCol,
@@ -31,7 +32,7 @@ const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*(?:,\s*\{[\s\S]*?\
 const SOURCE_FILE_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const RUNTIME_GRAPH_EXCLUDED_RE = /(\.d\.[cm]?ts$|\.(test|spec)\.[cm]?[jt]sx?$)/;
 const BARREL_EXCLUDED_RE =
-  /(\.d\.[cm]?ts$|\.(test|spec)\.[cm]?[jt]sx?$|\/(?:test|tests|__tests__|fixtures|__fixtures__|__mocks__)\/)/;
+  /(\.d\.[cm]?ts$|\.(test|spec)\.[cm]?[jt]sx?$|\/(?:test|tests|__tests__|fixtures|__fixtures__|__mocks__|__snapshots__)\/)/;
 const CODE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
 const JS_SPEC_EXT_MAP = new Map([
   ['.js', ['.ts', '.tsx', '.mts', '.cts']],
@@ -41,6 +42,22 @@ const JS_SPEC_EXT_MAP = new Map([
 ]);
 
 const RETIRED_WEB_GLUE_SEGMENTS = ['features/attempt', 'features/answering', 'features/teacher-attempts'];
+const FORBIDDEN_WEB_SERVER_PACKAGES = [
+  '@learning-kernel/runtime',
+  '@ownclass/plugins',
+  '@ownclass/authority-store',
+  '@ownclass/annotation-store',
+  '@ownclass/cognitive-core',
+];
+const FORBIDDEN_WEB_RESOLVED_PREFIXES = [
+  'apps/server',
+  'packages/kernel-runtime',
+  'packages/ownclass-plugins',
+  'packages/authority-store',
+  'packages/annotation-store',
+  'packages/cognitive-core',
+];
+const SHARED_CONTRACT_PKGS = new Set(['contract', 'grading', 'md-dsl']);
 
 function stripCommentsPreserveLines(code) {
   return code.replace(COMMENT_OR_STR_RE, (m, str) => (str !== undefined ? str : m.replace(/[^\n]/g, ' ')));
@@ -63,6 +80,10 @@ function walkFiles(dir, out = []) {
     else if (SOURCE_FILE_RE.test(entry.name)) out.push(full);
   }
   return out;
+}
+
+function hasPrefixSegment(target, prefix) {
+  return target === prefix || target.startsWith(`${prefix}/`);
 }
 
 function isAllBracedItemsTyped(clause) {
@@ -160,6 +181,37 @@ checkDir(
   'Depend only on @learning-kernel/core or @tutor/contract shared types in ownclass-web-sdk.',
 );
 
+// Rule 3b: shared domain contract layer (packages/{contract,grading,md-dsl}/src) purity
+function isForbiddenSharedContractImport(spec, absFile) {
+  if (
+    spec.startsWith('@learning-kernel/') ||
+    spec.startsWith('@ownclass/') ||
+    spec.startsWith('apps/') ||
+    spec.includes('/apps/')
+  ) {
+    return true;
+  }
+  if (!spec.startsWith('.')) return false;
+  const resolved = path.relative(ROOT, path.resolve(path.dirname(absFile), spec)).replace(/\\/g, '/');
+  if (hasPrefixSegment(resolved, 'apps') || hasPrefixSegment(resolved, 'extensions')) return true;
+  if (resolved.startsWith('packages/')) {
+    const targetPkg = resolved.split('/')[1] ?? '';
+    return Boolean(targetPkg && !SHARED_CONTRACT_PKGS.has(targetPkg));
+  }
+  return false;
+}
+
+for (const sharedPkg of ['contract', 'grading', 'md-dsl']) {
+  checkDir(
+    `packages/${sharedPkg}/src`,
+    (_relFile, spec, absFile) =>
+      isForbiddenSharedContractImport(spec, absFile)
+        ? 'shared domain contract layer (contract/grading/md-dsl) must not depend on @learning-kernel/*, @ownclass/*, or apps/*'
+        : null,
+    'Keep shared schemas, grading, and DSL pure in @tutor/{contract,grading,md-dsl} and consume them upward.',
+  );
+}
+
 // Rule 4: plugin sibling isolation inside ownclass-plugins
 function checkPluginSibling(bucket, relFile, spec) {
   const base = path.basename(relFile);
@@ -182,7 +234,7 @@ for (const bucket of ['drivers', 'evaluators', 'compilers', 'presets']) {
   );
 }
 
-// Rule 5: entire frontend apps/web/src must not import retired legacy glue or server runtime code
+// Rule 5: entire frontend apps/web/src must not import retired legacy glue, server runtime, plugins, or Plane 2 packages
 function isRetiredWebGlueImport(spec, absFile) {
   if (
     RETIRED_WEB_GLUE_SEGMENTS.some(
@@ -196,18 +248,30 @@ function isRetiredWebGlueImport(spec, absFile) {
   return /^apps\/web\/src\/features\/(attempt|answering|teacher-attempts)(\/|$)/.test(resolved);
 }
 
+function isForbiddenWebCrossPlaneImport(spec, absFile) {
+  if (FORBIDDEN_WEB_SERVER_PACKAGES.some((pkg) => hasPrefixSegment(spec, pkg))) {
+    return true;
+  }
+  if (FORBIDDEN_WEB_RESOLVED_PREFIXES.some((prefix) => spec.includes(prefix))) {
+    return true;
+  }
+  if (!spec.startsWith('.')) return false;
+  const resolved = path.relative(ROOT, path.resolve(path.dirname(absFile), spec)).replace(/\\/g, '/');
+  return FORBIDDEN_WEB_RESOLVED_PREFIXES.some((prefix) => hasPrefixSegment(resolved, prefix));
+}
+
 checkDir(
   'apps/web/src',
   (_file, spec, absFile) => {
     if (isRetiredWebGlueImport(spec, absFile)) {
       return 'apps/web/src must not depend on retired legacy attempt/answering/teacher-attempts glue';
     }
-    if (spec.includes('apps/server') || spec.startsWith('@learning-kernel/runtime')) {
-      return 'frontend apps/web/src must not import server runtime code';
+    if (isForbiddenWebCrossPlaneImport(spec, absFile)) {
+      return 'frontend apps/web/src must not import server runtime, plugins, or Plane 2 packages';
     }
     return null;
   },
-  'Use @/kernel/* ProjectedView workspaces, @/features/question-display, and @tutor/contract DTOs instead.',
+  'Use @/kernel/* ProjectedView workspaces, @ownclass/web-sdk, @ownclass/workspace-shell, and @tutor/contract DTOs instead.',
 );
 
 // Rule 6: packages/kits/* pure UI primitive isolation
@@ -288,15 +352,15 @@ for (const uiLayer of ['apps/web/src/components/ui', 'apps/web/src/components/pa
 for (const topDir of ['apps', 'packages', 'extensions']) {
   for (const file of walkFiles(path.join(ROOT, topDir))) {
     const base = path.basename(file);
-    if (base !== 'index.ts' && base !== 'index.tsx') continue;
+    if (!BARREL_INDEX_RE.test(base)) continue;
     const relFile = path.relative(ROOT, file).replace(/\\/g, '/');
     if (BARREL_EXCLUDED_RE.test(relFile)) continue;
     if (!isAuthorizedPackageEntryIndex(relFile)) {
       const scopeMsg = relFile.startsWith('apps/web/src/')
-        ? 'unauthorized barrel file in apps/web/src (zero index.ts(x) barrel files are allowed in apps/web/src)'
+        ? 'unauthorized barrel file in apps/web/src (zero index.* barrel files are allowed in apps/web/src)'
         : 'unauthorized barrel file outside declared package.json entrypoints';
       violations.push(
-        `${relFile}:1:1 [NO_BARREL_FILE] ${relFile}: ${scopeMsg}. Fix: Import concrete leaf modules directly instead of creating directory index.ts(x) re-export barrels.`,
+        `${relFile}:1:1 [NO_BARREL_FILE] ${relFile}: ${scopeMsg}. Fix: Import concrete leaf modules directly instead of creating directory index.* re-export barrels.`,
       );
     }
   }

@@ -2,7 +2,14 @@
 
 本文件仅保留静态门禁无法替代的研发判断、业务语义红线与验收底线；分层依赖、内核纯净度、锁定清单、零桶文件、类型/日志卫生、外链封禁与手写祖先链坐标锁已全部固化进 `npm run gate:fast` / `npm run gate:all`，违例时按门禁返回的 `文件:行:列` 与 `Fix:` 指引直接修复。
 
-## 一、协作节奏与改动准则
+## 一、协作节奏与三平面流向
+
+```text
+apps/server → packages/ownclass-plugins → packages/kernel-runtime → packages/kernel-core
+apps/web    → packages/ownclass-web-sdk / packages/workspace-shell / packages/kits/ink-kit → packages/kernel-core
+Plane 2 存储 → packages/authority-store / packages/annotation-store / packages/cognitive-core（经桥接守卫交互）
+共享领域契约 → packages/contract / packages/grading / packages/md-dsl
+```
 
 - **价值排序**：`准确性 > 完整性 > 速度 > 成本`。无实证推断必须注明“推测”，宁可少做，不可编造或软化门禁换绿灯。
 - **先对齐再动刀**：多步任务，或涉及交互行为、数据结构、跨包边界的改动，先列出精简方案（拟改文件、步骤、测试点）确认后再连续执行；单点明确缺陷直接定位根因修复。
@@ -11,7 +18,7 @@
 
 ## 二、业务语义与教学交互红线
 
-- **契约优先与服务端唯一真相**：数据结构改动先改 `packages/contract` 的 Zod schema，外部 HTTP 与存储边界必做校验，多态分支做穷尽检查。前端以服务端 `ProjectedView`（`summary`、`allowedCommands`、`feedback`）为唯一状态源，严禁本地算分或私自解锁动作。
+- **契约优先与服务端唯一真相**：数据结构改动先改 `packages/contract` 的 Zod schema，外部 HTTP 与存储边界必做校验，多态分支做穷尽检查；TypeScript 严禁盲目单层 `as` 强转；竞争指针输入的工具统一经 `ToolActivationController`（`exclusiveGroup: 'pointer-capture'`）互斥协调，严禁跨工具读写内部 React 状态。前端以服务端 `ProjectedView`（`summary`、`allowedCommands`、`feedback`）为唯一状态源，严禁本地算分或私自解锁动作。
 - **防答案泄露与 DSL 兼容**：普通学生端接口严禁泄露未公布答案与盲评结果（新增或修改学生端接口必补防泄露测试）；已发布 Content DSL v2 指令只增不改（新属性可选且带默认值）；嵌套块渲染统一经 `BlockRendererRegistry` 的 `ctx.renderBlock` 递归。
 - **双端触控笔平权与中文人话体验**：**iPad Apple Pencil 与安卓触控笔同等作为一等公民支持**，粗指针设备触控热区不少于 `44×44px`，数据视图须齐备加载、空态与错误态。代码注释与师生界面文案一律用平实中文（核心微文案收口至 `apps/web/src/lib/copy.ts`）。
 

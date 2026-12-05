@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path"
@@ -364,22 +363,38 @@ func runPurityGate(snap *RepoSnapshot) GateResult {
 }
 
 // ============================================================================
-// Gate 3: [DEPS] (Rules 1-12 + Rule 13 Doc-Drift + Rule 14 Web Runtime Cycles)
+// Gate 3: [DEPS] (Rules 1-14 + Hygiene Gates 16-22)
 // ============================================================================
 
 var (
-	retiredWebGlueSegments = []string{"features/attempt", "features/answering", "features/teacher-attempts"}
-	allowedWebBarrels      = map[string]bool{}
-	codeExtensions = []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
-	jsSpecExtMap   = map[string][]string{
+	retiredWebGlueSegments     = []string{"features/attempt", "features/answering", "features/teacher-attempts"}
+	forbiddenWebServerPackages = []string{
+		"@learning-kernel/runtime",
+		"@ownclass/plugins",
+		"@ownclass/authority-store",
+		"@ownclass/annotation-store",
+		"@ownclass/cognitive-core",
+	}
+	forbiddenWebResolvedPrefixes = []string{
+		"apps/server",
+		"packages/kernel-runtime",
+		"packages/ownclass-plugins",
+		"packages/authority-store",
+		"packages/annotation-store",
+		"packages/cognitive-core",
+	}
+	sharedContractPkgs = map[string]bool{
+		"contract": true,
+		"grading":  true,
+		"md-dsl":   true,
+	}
+	allowedWebBarrels = map[string]bool{}
+	codeExtensions    = []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
+	jsSpecExtMap      = map[string][]string{
 		".js":  {".ts", ".tsx", ".mts", ".cts"},
 		".mjs": {".mts", ".ts"},
 		".cjs": {".cts", ".ts"},
 		".jsx": {".tsx", ".ts"},
-	}
-	docAllowedTopDirs = map[string]bool{
-		"apps": true, "packages": true, "extensions": true, "scripts": true,
-		"specs": true, "tests": true, "docs": true, "ops": true, "tools": true,
 	}
 )
 
@@ -420,6 +435,52 @@ func isRetiredWebGlueImport(fromRel, spec string) bool {
 	return hasPrefixSegment(resolved, "apps/web/src/features/attempt") ||
 		hasPrefixSegment(resolved, "apps/web/src/features/answering") ||
 		hasPrefixSegment(resolved, "apps/web/src/features/teacher-attempts")
+}
+
+func isForbiddenWebCrossPlaneImportGo(fromRel, spec string) bool {
+	for _, pkg := range forbiddenWebServerPackages {
+		if hasPrefixSegment(spec, pkg) {
+			return true
+		}
+	}
+	for _, prefix := range forbiddenWebResolvedPrefixes {
+		if strings.Contains(spec, prefix) {
+			return true
+		}
+	}
+	if !strings.HasPrefix(spec, ".") {
+		return false
+	}
+	resolved := resolveRelativeRelPath(fromRel, spec)
+	for _, prefix := range forbiddenWebResolvedPrefixes {
+		if hasPrefixSegment(resolved, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isForbiddenSharedContractImportGo(fromRel, spec string) bool {
+	if strings.HasPrefix(spec, "@learning-kernel/") ||
+		strings.HasPrefix(spec, "@ownclass/") ||
+		strings.HasPrefix(spec, "apps/") ||
+		strings.Contains(spec, "/apps/") {
+		return true
+	}
+	if !strings.HasPrefix(spec, ".") {
+		return false
+	}
+	resolved := resolveRelativeRelPath(fromRel, spec)
+	if hasPrefixSegment(resolved, "apps") || hasPrefixSegment(resolved, "extensions") {
+		return true
+	}
+	if strings.HasPrefix(resolved, "packages/") {
+		parts := strings.Split(resolved, "/")
+		if len(parts) >= 2 && parts[1] != "" && !sharedContractPkgs[parts[1]] {
+			return true
+		}
+	}
+	return false
 }
 
 func isUiUpperLayerImport(spec string) bool {
@@ -597,25 +658,6 @@ func findCyclicSccs(files []string, adj map[string][]string) [][]string {
 	return sccs
 }
 
-func isDocRelPathToken(tok string) bool {
-	slash := strings.IndexByte(tok, '/')
-	if slash <= 0 || slash == len(tok)-1 {
-		return false
-	}
-	if !docAllowedTopDirs[tok[:slash]] {
-		return false
-	}
-	for i := slash + 1; i < len(tok); i++ {
-		c := tok[i]
-		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-			c == '.' || c == '_' || c == '/' || c == '-'
-		if !ok {
-			return false
-		}
-	}
-	return true
-}
-
 func isDocTokenDelimByte(b byte) bool {
 	if b <= 0x20 || b >= 0x80 {
 		return true
@@ -627,148 +669,24 @@ func isDocTokenDelimByte(b byte) bool {
 	return false
 }
 
-func extractMarkdownCodeSegments(md string) []string {
-	var segs []string
-	n := len(md)
-	i := 0
-	for i < n {
-		if i+3 <= n && md[i:i+3] == "```" {
-			nl := strings.IndexByte(md[i+3:], '\n')
-			if nl >= 0 {
-				bodyStart := i + 3 + nl + 1
-				closeIdx := strings.Index(md[bodyStart:], "```")
-				if closeIdx >= 0 {
-					segs = append(segs, md[bodyStart:bodyStart+closeIdx])
-					i = bodyStart + closeIdx + 3
-					continue
-				}
-			}
-		}
-		if md[i] == '`' {
-			j := i + 1
-			for j < n && md[j] != '`' && md[j] != '\n' {
-				j++
-			}
-			if j < n && md[j] == '`' && j > i+1 {
-				segs = append(segs, md[i+1:j])
-				i = j + 1
-				continue
-			}
-		}
-		i++
-	}
-	return segs
-}
-
-func isNpmScriptNameChar(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
-		b == ':' || b == '_' || b == '-'
-}
-
-func checkAgentsDocDrift(snap *RepoSnapshot) []string {
-	agentsRec, ok := snap.ByRel["AGENTS.md"]
-	if !ok {
-		return nil
-	}
-	md := agentsRec.Text
-	var violations []string
-
-	var orderedPaths []string
-	seenPaths := make(map[string]bool)
-	for _, seg := range extractMarkdownCodeSegments(md) {
-		start := 0
-		for i := 0; i <= len(seg); i++ {
-			if i == len(seg) || isDocTokenDelimByte(seg[i]) {
-				if i > start {
-					tok := strings.TrimRight(seg[start:i], "/")
-					if (tok == "LOCKED_MANIFEST.sha256" || isDocRelPathToken(tok)) && !seenPaths[tok] {
-						seenPaths[tok] = true
-						orderedPaths = append(orderedPaths, tok)
-					}
-				}
-				start = i + 1
-			}
-		}
-	}
-
-	for _, relPath := range orderedPaths {
-		if _, inSnap := snap.ByRel[relPath]; inSnap {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(snap.Root, filepath.FromSlash(relPath))); err != nil {
-			violations = append(violations, fmt.Sprintf(
-				"AGENTS.md -> %q: referenced path does not exist in repository (doc drift)",
-				relPath,
-			))
-		}
-	}
-
-	pkgRec, hasPkg := snap.ByRel["package.json"]
-	if !hasPkg {
-		return violations
-	}
-	var pkg struct {
-		Scripts map[string]string `json:"scripts"`
-	}
-	if err := json.Unmarshal(pkgRec.Raw, &pkg); err != nil {
-		return violations
-	}
-
-	const prefix = "npm run "
-	var orderedScripts []string
-	seenScripts := make(map[string]bool)
-	pos := 0
-	for pos+len(prefix) <= len(md) {
-		idx := strings.Index(md[pos:], prefix)
-		if idx < 0 {
-			break
-		}
-		at := pos + idx
-		leftOk := at == 0 || !isAsciiWordChar(md[at-1])
-		nameStart := at + len(prefix)
-		nameEnd := nameStart
-		for nameEnd < len(md) && isNpmScriptNameChar(md[nameEnd]) {
-			nameEnd++
-		}
-		if leftOk && nameEnd > nameStart {
-			name := md[nameStart:nameEnd]
-			if !seenScripts[name] {
-				seenScripts[name] = true
-				orderedScripts = append(orderedScripts, name)
-			}
-			pos = nameEnd
-			continue
-		}
-		pos = at + 1
-	}
-
-	for _, scriptName := range orderedScripts {
-		if _, exists := pkg.Scripts[scriptName]; !exists {
-			violations = append(violations, fmt.Sprintf(
-				"AGENTS.md -> \"npm run %s\": referenced npm script does not exist in package.json (doc drift)",
-				scriptName,
-			))
-		}
-	}
-
-	return violations
-}
-
 func findSpecLineColGo(rec *FileRecord, spec string) (int, int) {
-	src := rec.Clean
-	if src == "" {
-		src = rec.Text
-	}
-	idx := strings.Index(src, `"`+spec+`"`)
-	if idx >= 0 {
-		idx++
-	} else {
-		idx = strings.Index(src, `'`+spec+`'`)
-		if idx >= 0 {
-			idx++
+	src := stripCommentsPreserveColsGo(rec.Text)
+	dqIdx := strings.Index(src, `"`+spec+`"`)
+	sqIdx := strings.Index(src, `'`+spec+`'`)
+	idx := -1
+	if dqIdx >= 0 && sqIdx >= 0 {
+		if dqIdx < sqIdx {
+			idx = dqIdx + 1
 		} else {
-			return 1, 1
+			idx = sqIdx + 1
 		}
+	} else if dqIdx >= 0 {
+		idx = dqIdx + 1
+	} else if sqIdx >= 0 {
+		idx = sqIdx + 1
+	}
+	if idx < 0 {
+		return 1, 1
 	}
 	return offsetToLineColGo(rec.Text, buildLineStartsGo(rec.Text), idx)
 }
@@ -828,6 +746,15 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		return ""
 	})
 
+	for _, sharedPkg := range []string{"contract", "grading", "md-dsl"} {
+		checkDir("packages/"+sharedPkg+"/src", "Keep shared schemas, grading, and DSL pure in @tutor/{contract,grading,md-dsl} and consume them upward.", func(relFile, spec string) string {
+			if isForbiddenSharedContractImportGo(relFile, spec) {
+				return "shared domain contract layer (contract/grading/md-dsl) must not depend on @learning-kernel/*, @ownclass/*, or apps/*"
+			}
+			return ""
+		})
+	}
+
 	for _, bucket := range []string{"drivers", "evaluators", "compilers", "presets"} {
 		b := bucket
 		checkDir("packages/ownclass-plugins/src/"+b, "Communicate across plugins via @learning-kernel/core contracts or wire them in registry.ts.", func(relFile, spec string) string {
@@ -849,12 +776,12 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		})
 	}
 
-	checkDir("apps/web/src", "Use @/kernel/* ProjectedView workspaces, @/features/question-display, and @tutor/contract DTOs instead.", func(relFile, spec string) string {
+	checkDir("apps/web/src", "Use @/kernel/* ProjectedView workspaces, @ownclass/web-sdk, @ownclass/workspace-shell, and @tutor/contract DTOs instead.", func(relFile, spec string) string {
 		if isRetiredWebGlueImport(relFile, spec) {
 			return "apps/web/src must not depend on retired legacy attempt/answering/teacher-attempts glue"
 		}
-		if strings.Contains(spec, "apps/server") || strings.HasPrefix(spec, "@learning-kernel/runtime") {
-			return "frontend apps/web/src must not import server runtime code"
+		if isForbiddenWebCrossPlaneImportGo(relFile, spec) {
+			return "frontend apps/web/src must not import server runtime, plugins, or Plane 2 packages"
 		}
 		return ""
 	})
@@ -945,7 +872,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 			continue
 		}
 		base := path.Base(rec.RelPath)
-		if base != "index.ts" && base != "index.tsx" {
+		if !isIndexBarrelFilenameGo(base) {
 			continue
 		}
 		if isRuntimeGraphExcluded(rec.RelPath) || isTestOrFixturePath(rec.RelPath) {
@@ -954,10 +881,10 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		if !isAuthorizedPackageEntryIndex(rec.RelPath) && !allowedWebBarrels[rec.RelPath] {
 			scopeMsg := "unauthorized barrel file outside declared package.json entrypoints"
 			if strings.HasPrefix(rec.RelPath, "apps/web/src/") {
-				scopeMsg = "unauthorized barrel file in apps/web/src (zero index.ts(x) barrel files are allowed in apps/web/src)"
+				scopeMsg = "unauthorized barrel file in apps/web/src (zero index.* barrel files are allowed in apps/web/src)"
 			}
 			violations = append(violations, fmt.Sprintf(
-				"%s:1:1 [NO_BARREL_FILE] %s: %s. Fix: Import concrete leaf modules directly instead of creating directory index.ts(x) re-export barrels.",
+				"%s:1:1 [NO_BARREL_FILE] %s: %s. Fix: Import concrete leaf modules directly instead of creating directory index.* re-export barrels.",
 				rec.RelPath, rec.RelPath, scopeMsg,
 			))
 		}

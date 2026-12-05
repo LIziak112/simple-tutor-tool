@@ -34,3 +34,4 @@ npm run bundle-standalone --workspace @tutor/md-dsl
 - `规范.md`、`提示词模板.md`、`capabilities.json`、`schema/content.json`、`tutor-lint.mjs` 均为生成产物，**请勿手改**；修改 `packages/contract/src` 或 `packages/md-dsl/src` 后运行 `npm run gen-spec --workspace @tutor/md-dsl` 重新生成。
 - `完整样例.md` 的权威源在 `docs/dsl/完整样例.md`，本目录为同步副本，**请勿手改副本**。
 - `README.md`、`SKILL.md` 为手写说明，生成脚本不会覆盖。
+- `schema/content.json` 描述解析后的内容结构，不是 Markdown 语法校验器；Markdown 仍须运行 `tutor-lint.mjs`。JSON Schema 不能替代 Zod 的跨字段验证。

@@ -302,10 +302,28 @@ describe("dsl-kit 一站式分发包（规范 + 校验 + 材料整理技能，�
     expect(readme).toContain("material-to-dsl");
     expect(readme).toContain("pnpm tutor-lint");
     expect(readme).toContain("请勿手改");
+    expect(readme).toContain(
+      "`schema/content.json` 描述解析后的内容结构，不是 Markdown 语法校验器；Markdown 仍须运行 `tutor-lint.mjs`。",
+    );
     expect(skill).toContain("name: material-to-dsl");
     // 技能必须强制校验循环与规范权威（防退化成「凭感觉整理」）
     expect(skill).toContain("lint_markdown");
     expect(skill).toContain("0 error");
     expect(skill).toContain("规范.md");
+  });
+
+  it("F-01 语义红线防误删：SKILL.md 保留静态语法校验器无法替代的教学与转录安全判据", () => {
+    const skill = readFileSync(join(repoRoot, "dsl-kit", "SKILL.md"), "utf8");
+    for (const kind of ["`practice`", "`lecture`", "`mixed`", "`lesson`"]) {
+      expect(skill).toContain(kind);
+    }
+    expect(skill).toContain("单位、选项顺序、题号与已有稳定 `id`");
+    expect(skill).toContain("不能把新编文本称作历史原文或修复后的真实夹具");
+    expect(skill).toContain("::ref");
+    expect(skill).toContain("不通过嵌套题块拼装");
+    expect(skill).toContain(
+      "不要把教师答案、提示或解析写进公开材料、槽位文字或讲练页的普通正文",
+    );
+    expect(skill).toContain("blobs/");
   });
 });
