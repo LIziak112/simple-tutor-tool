@@ -1,56 +1,62 @@
 #!/usr/bin/env node
 /**
- * OwnClass v3 Zero-Dependency Concurrent Typecheck Runner (`scripts/fast-typecheck.mjs`)
+ * OwnClass v3 Incremental Closure-Digest Concurrent Typecheck Runner (`scripts/fast-typecheck.mjs`)
  *
- * - Skips all 16 `npm run` wrapper processes and invokes `tsc` (or `tsgo`) directly.
- * - Uses Longest-Processing-Time-First (LPT) scheduling so `apps/web` starts immediately at T=0.
- * - Preserves `--max-old-space-size=4096` for `apps/web` targets under `tsc`.
- * - Auto-discovers `@typescript/native-preview-*` native binary, `node_modules/.bin/tsgo`, or `TSGO_BIN`.
- * - Reports exact `[target-id] (tsconfig)` diagnostics and exits non-zero on any error.
+ * - Invokes `tsc` (or `tsgo`) directly across all 20 workspace tsconfigs in LPT order.
+ * - Persists `.tsbuildinfo` + SHA-256 closure digests under `dist/.tsbuildinfo/typecheck/`.
+ * - Hashes root config, target tsconfig(s), scoped target inputs, and transitive upstream `.d.ts` outputs.
+ * - Deletes stale `.digest.json` before invoking `tsc` and removes `.tsbuildinfo` on failure so errors never false-green.
+ * - Caps concurrent `maxOldSpaceMb` heavy targets (`heavyCap`) on low-core / memory-constrained hosts.
  */
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const SERVER_DEPS = [
+  'kernel-core', 'kernel-runtime', 'contract', 'grading', 'md-dsl',
+  'ownclass-plugins', 'authority-store', 'annotation-store', 'cognitive-core',
+];
+const WEB_APP_DEPS = [
+  'kernel-core', 'ink-kit', 'ownclass-web-sdk', 'workspace-shell',
+  'contract', 'grading', 'md-dsl', 'server',
+];
+const WEB_KERNEL_DEPS = ['kernel-core', 'ink-kit', 'ownclass-web-sdk', 'workspace-shell', 'contract'];
+
 export const TYPECHECK_TARGETS = [
   // LPT order: heaviest targets first to eliminate tail stragglers on multi-core workers
-  { id: 'web:app', tsconfig: 'apps/web/tsconfig.app.json', maxOldSpaceMb: 4096 },
-  { id: 'web:feature-tests', tsconfig: 'apps/web/tsconfig.feature-tests.json', maxOldSpaceMb: 4096 },
-  { id: 'server', tsconfig: 'apps/server/tsconfig.json' },
-  { id: 'contract', tsconfig: 'packages/contract/tsconfig.json' },
-  { id: 'web:kernel', tsconfig: 'apps/web/tsconfig.kernel.json' },
-  { id: 'md-dsl', tsconfig: 'packages/md-dsl/tsconfig.json' },
-  { id: 'ownclass-plugins', tsconfig: 'packages/ownclass-plugins/tsconfig.json' },
-  { id: 'workspace-shell', tsconfig: 'packages/workspace-shell/tsconfig.json' },
-  { id: 'ownclass-web-sdk', tsconfig: 'packages/ownclass-web-sdk/tsconfig.json' },
-  { id: 'grading', tsconfig: 'packages/grading/tsconfig.json' },
-  { id: 'cognitive-core', tsconfig: 'packages/cognitive-core/tsconfig.json' },
-  { id: 'annotation-store', tsconfig: 'packages/annotation-store/tsconfig.json' },
-  { id: 'kernel-runtime', tsconfig: 'packages/kernel-runtime/tsconfig.json' },
-  { id: 'authority-store', tsconfig: 'packages/authority-store/tsconfig.json' },
-  { id: 'ext:scratchpad', tsconfig: 'extensions/scratchpad/tsconfig.json' },
-  { id: 'ext:handwriting', tsconfig: 'extensions/handwriting/tsconfig.json' },
-  { id: 'ext:annotation', tsconfig: 'extensions/annotation/tsconfig.json' },
-  { id: 'kernel-core', tsconfig: 'packages/kernel-core/tsconfig.typecheck.json' },
-  { id: 'ink-kit', tsconfig: 'packages/kits/ink-kit/tsconfig.json' },
-  { id: 'authoring-studio', tsconfig: 'apps/authoring-studio/tsconfig.json' },
+  { id: 'web:app', tsconfig: 'apps/web/tsconfig.app.json', outDir: null, maxOldSpaceMb: 4096, scope: 'web-app', deps: WEB_APP_DEPS },
+  { id: 'web:feature-tests', tsconfig: 'apps/web/tsconfig.feature-tests.json', outDir: null, maxOldSpaceMb: 4096, scope: 'web-feature-tests', deps: WEB_APP_DEPS },
+  { id: 'server', tsconfig: 'apps/server/tsconfig.json', outDir: 'apps/server/dist', deps: SERVER_DEPS },
+  { id: 'contract', tsconfig: 'packages/contract/tsconfig.json', outDir: 'packages/contract/dist', excludeTests: true, deps: [] },
+  { id: 'web:kernel', tsconfig: 'apps/web/tsconfig.kernel.json', outDir: null, scope: 'web-kernel', deps: WEB_KERNEL_DEPS },
+  { id: 'md-dsl', tsconfig: 'packages/md-dsl/tsconfig.json', outDir: 'packages/md-dsl/dist', excludeTests: true, deps: ['contract'] },
+  { id: 'ownclass-plugins', tsconfig: 'packages/ownclass-plugins/tsconfig.json', outDir: 'packages/ownclass-plugins/dist', deps: ['kernel-core', 'kernel-runtime', 'contract', 'grading', 'md-dsl'] },
+  { id: 'workspace-shell', tsconfig: 'packages/workspace-shell/tsconfig.json', outDir: 'packages/workspace-shell/dist', deps: ['kernel-core'] },
+  { id: 'ownclass-web-sdk', tsconfig: 'packages/ownclass-web-sdk/tsconfig.json', outDir: 'packages/ownclass-web-sdk/dist', deps: ['kernel-core', 'contract'] },
+  { id: 'grading', tsconfig: 'packages/grading/tsconfig.json', outDir: 'packages/grading/dist', excludeTests: true, deps: ['contract'] },
+  { id: 'cognitive-core', tsconfig: 'packages/cognitive-core/tsconfig.json', outDir: 'packages/cognitive-core/dist', deps: ['kernel-core', 'authority-store', 'workspace-shell'] },
+  { id: 'annotation-store', tsconfig: 'packages/annotation-store/tsconfig.json', outDir: 'packages/annotation-store/dist', deps: ['kernel-core', 'authority-store'] },
+  { id: 'kernel-runtime', tsconfig: 'packages/kernel-runtime/tsconfig.json', outDir: 'packages/kernel-runtime/dist', deps: ['kernel-core'] },
+  { id: 'authority-store', tsconfig: 'packages/authority-store/tsconfig.json', outDir: 'packages/authority-store/dist', deps: ['kernel-core'] },
+  { id: 'ext:scratchpad', tsconfig: 'extensions/scratchpad/tsconfig.json', outDir: 'extensions/scratchpad/dist', deps: ['ink-kit', 'workspace-shell'] },
+  { id: 'ext:handwriting', tsconfig: 'extensions/handwriting/tsconfig.json', outDir: 'extensions/handwriting/dist', deps: ['ink-kit', 'workspace-shell'] },
+  { id: 'ext:annotation', tsconfig: 'extensions/annotation/tsconfig.json', outDir: 'extensions/annotation/dist', deps: ['ink-kit', 'workspace-shell'] },
+  { id: 'kernel-core', tsconfig: 'packages/kernel-core/tsconfig.typecheck.json', outDir: 'packages/kernel-core/dist', scope: 'kernel-core', deps: [] },
+  { id: 'ink-kit', tsconfig: 'packages/kits/ink-kit/tsconfig.json', outDir: 'packages/kits/ink-kit/dist', deps: [] },
+  { id: 'authoring-studio', tsconfig: 'apps/authoring-studio/tsconfig.json', outDir: 'apps/authoring-studio/dist', deps: ['kernel-core', 'ink-kit'] },
 ];
+
+const DEFAULT_BY_ID = new Map(TYPECHECK_TARGETS.map((t) => [t.id, t]));
 
 export function resolveTsgoBinary(cwd, explicitBin = '') {
   if (explicitBin) return explicitBin;
   if (process.env.TSGO_BIN) return process.env.TSGO_BIN;
 
   const exeName = process.platform === 'win32' ? 'tsgo.exe' : 'tsgo';
-  const exactPkgBin = path.join(
-    cwd,
-    'node_modules',
-    '@typescript',
-    `native-preview-${process.platform}-${process.arch}`,
-    'lib',
-    exeName,
-  );
+  const exactPkgBin = path.join(cwd, 'node_modules', '@typescript', `native-preview-${process.platform}-${process.arch}`, 'lib', exeName);
   if (fs.existsSync(exactPkgBin)) return exactPkgBin;
 
   const tsScopeDir = path.join(cwd, 'node_modules', '@typescript');
@@ -64,36 +70,205 @@ export function resolveTsgoBinary(cwd, explicitBin = '') {
 
   const dotBin = path.join(cwd, 'node_modules', '.bin', process.platform === 'win32' ? 'tsgo.cmd' : 'tsgo');
   if (fs.existsSync(dotBin)) return dotBin;
-
   return 'tsgo';
 }
 
 export function parseArgs(argv) {
   const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+  const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
   const opts = {
     cwd: process.cwd(),
+    cacheDir: '',
     compiler: 'tsc',
     tsgoBin: process.env.TSGO_BIN || '',
     concurrency: cpus,
+    heavyCap: cpus <= 2 || totalMemMb < 12_000 ? 1 : Math.max(1, Math.floor(cpus / 2)),
+    clean: false,
     incremental: true,
     timeoutMs: 240_000,
     quiet: false,
   };
   for (const arg of argv) {
     if (arg.startsWith('--cwd=')) opts.cwd = path.resolve(arg.slice(6));
+    else if (arg.startsWith('--cache-dir=')) opts.cacheDir = path.resolve(arg.slice(12));
     else if (arg.startsWith('--compiler=')) opts.compiler = arg.slice(11);
     else if (arg.startsWith('--tsgo-bin=')) opts.tsgoBin = arg.slice(11);
     else if (arg.startsWith('--concurrency=')) opts.concurrency = Math.max(1, Number(arg.slice(14)) || 1);
+    else if (arg.startsWith('--heavy-cap=')) opts.heavyCap = Math.max(1, Number(arg.slice(12)) || 1);
     else if (arg.startsWith('--timeout-ms=')) opts.timeoutMs = Math.max(5000, Number(arg.slice(13)) || 240_000);
+    else if (arg === '--clean') opts.clean = true;
     else if (arg === '--no-incremental') opts.incremental = false;
     else if (arg === '--quiet') opts.quiet = true;
   }
+  if (!opts.cacheDir) opts.cacheDir = path.join(opts.cwd, 'dist', '.tsbuildinfo', 'typecheck');
   return opts;
 }
 
-function runSingleTarget(target, opts, compilerCmd) {
+function listFilesSorted(dir, relFilter = null) {
+  if (!fs.existsSync(dir)) return [];
+  const results = [];
+  const stack = [''];
+  while (stack.length > 0) {
+    const relDir = stack.pop();
+    const absDir = relDir ? path.join(dir, relDir) : dir;
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name.startsWith('.')) continue;
+      const childRel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) stack.push(childRel);
+      else if (!relFilter || relFilter(childRel, entry.name)) results.push(childRel);
+    }
+  }
+  return results.sort();
+}
+
+function hashFileIfPresent(hash, label, absPath) {
+  if (fs.existsSync(absPath)) {
+    hash.update(`file:${label}\0`);
+    hash.update(fs.readFileSync(absPath));
+    hash.update('\0');
+  } else {
+    hash.update(`missing:${label}\0`);
+  }
+}
+
+function collectAncestors(target, lookupTarget) {
+  const seen = new Set();
+  const stack = [...(target.deps ?? [])];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    const node = lookupTarget(cur);
+    for (const parent of node?.deps ?? []) {
+      if (!seen.has(parent)) stack.push(parent);
+    }
+  }
+  return [...seen].sort();
+}
+
+function computeDirectoryDigest(absDir, relFilter = null) {
+  const files = listFilesSorted(absDir, relFilter);
+  const h = crypto.createHash('sha256');
+  for (const rel of files) {
+    h.update(`${rel}\0`);
+    h.update(fs.readFileSync(path.join(absDir, rel)));
+    h.update('\0');
+  }
+  return h.digest('hex');
+}
+
+function computeRootEnvDigest(cwd, compiler) {
+  const h = crypto.createHash('sha256');
+  h.update(`compiler:${compiler}\0`);
+  hashFileIfPresent(h, 'tsconfig.base.json', path.join(cwd, 'tsconfig.base.json'));
+  hashFileIfPresent(h, 'package.json', path.join(cwd, 'package.json'));
+  hashFileIfPresent(h, 'typescript/package.json', path.join(cwd, 'node_modules/typescript/package.json'));
+  return h.digest('hex');
+}
+
+function hashTargetSources(cwd, target, h, ctx) {
+  const pkgDir = path.dirname(target.tsconfig);
+  const absPkgDir = path.join(cwd, pkgDir);
+  if (target.scope === 'web-app' || target.scope === 'web-feature-tests') {
+    hashFileIfPresent(h, 'apps/web/tsconfig.json', path.join(absPkgDir, 'tsconfig.json'));
+    if (target.scope === 'web-app') {
+      hashFileIfPresent(h, 'apps/web/vite.config.ts', path.join(absPkgDir, 'vite.config.ts'));
+      hashFileIfPresent(h, 'apps/web/vitest.config.ts', path.join(absPkgDir, 'vitest.config.ts'));
+    }
+    if (!ctx.samplesDigest) ctx.samplesDigest = computeDirectoryDigest(path.join(cwd, 'samples'));
+    h.update(`samples:${ctx.samplesDigest}\0`);
+    const srcDir = path.join(absPkgDir, 'src');
+    const filter = target.scope === 'web-app'
+      ? (rel) => !(rel.startsWith('features/') && /\.test\.[^/]+$/.test(rel))
+      : (rel) => (rel.startsWith('features/') && /\.test\.[^/]+$/.test(rel)) || !/\.(?:test|spec)\.[^/]+$/.test(rel);
+    for (const rel of listFilesSorted(srcDir, filter)) {
+      h.update(`src:${rel}\0`);
+      h.update(fs.readFileSync(path.join(srcDir, rel)));
+      h.update('\0');
+    }
+    return;
+  }
+  if (target.scope === 'web-kernel') {
+    const kernelDir = path.join(absPkgDir, 'src', 'kernel');
+    for (const rel of listFilesSorted(kernelDir, (_r, name) => !/\.(?:test|spec)\.[^/]+$/.test(name))) {
+      h.update(`kernel:${rel}\0`);
+      h.update(fs.readFileSync(path.join(kernelDir, rel)));
+      h.update('\0');
+    }
+    return;
+  }
+  if (target.scope === 'kernel-core') {
+    hashFileIfPresent(h, 'packages/kernel-core/tsconfig.json', path.join(absPkgDir, 'tsconfig.json'));
+    for (const sub of ['src', 'tests']) {
+      const subDir = path.join(absPkgDir, sub);
+      for (const rel of listFilesSorted(subDir, (_r, name) => /\.[cm]?tsx?$/.test(name))) {
+        h.update(`${sub}:${rel}\0`);
+        h.update(fs.readFileSync(path.join(subDir, rel)));
+        h.update('\0');
+      }
+    }
+    return;
+  }
+  const srcDir = path.join(absPkgDir, 'src');
+  const filter = target.excludeTests ? (_r, name) => !/\.(?:test|spec)\.ts$/.test(name) : null;
+  for (const rel of listFilesSorted(srcDir, filter)) {
+    h.update(`src:${rel}\0`);
+    h.update(fs.readFileSync(path.join(srcDir, rel)));
+    h.update('\0');
+  }
+}
+
+function computeTargetInputDigest(cwd, target, ctx) {
+  const pkgDir = path.dirname(target.tsconfig);
+  const h = crypto.createHash('sha256');
+  h.update(`root:${ctx.rootDigest}\0target:${target.id}\0tsconfig:${target.tsconfig}\0`);
+  hashFileIfPresent(h, target.tsconfig, path.join(cwd, target.tsconfig));
+  hashFileIfPresent(h, `${pkgDir}/package.json`, path.join(cwd, pkgDir, 'package.json'));
+  hashTargetSources(cwd, target, h, ctx);
+
+  for (const ancId of collectAncestors(target, ctx.lookupTarget)) {
+    const anc = ctx.lookupTarget(ancId);
+    if (!anc) continue;
+    const ancPkgDir = path.dirname(anc.tsconfig);
+    hashFileIfPresent(h, `dep:${ancId}:pkg`, path.join(cwd, ancPkgDir, 'package.json'));
+    if (anc.outDir) {
+      let dtsDigest = ctx.dtsDigestCache.get(ancId);
+      if (dtsDigest === undefined) {
+        dtsDigest = computeDirectoryDigest(path.join(cwd, anc.outDir), (_r, name) => name.endsWith('.d.ts'));
+        ctx.dtsDigestCache.set(ancId, dtsDigest);
+      }
+      h.update(`dep:${ancId}:dts:${dtsDigest}\0`);
+    }
+  }
+  return h.digest('hex');
+}
+
+function runSingleTarget(target, opts, compilerCmd, ctx) {
   return new Promise((resolve) => {
     const t0 = performance.now();
+    const safeId = target.id.replace(/[^A-Za-z0-9._-]/g, '-');
+    const tsBuildInfoFile = path.join(opts.cacheDir, `${safeId}.tsbuildinfo`);
+    const digestFile = path.join(opts.cacheDir, `${safeId}.digest.json`);
+    const useTscIncremental = opts.incremental && opts.compiler === 'tsc';
+
+    let inputHash = null;
+    if (useTscIncremental) {
+      inputHash = computeTargetInputDigest(opts.cwd, target, ctx);
+      if (!opts.clean && fs.existsSync(tsBuildInfoFile) && fs.existsSync(digestFile)) {
+        try {
+          const saved = JSON.parse(fs.readFileSync(digestFile, 'utf8'));
+          if (saved.inputHash === inputHash && fs.statSync(tsBuildInfoFile).size > 0) {
+            resolve({ ...target, ok: true, skipped: true, code: 0, signal: null, ms: Math.round(performance.now() - t0), output: '' });
+            return;
+          }
+        } catch {
+          // Re-run tsc when digest or buildinfo cannot be read
+        }
+      }
+      // Delete stale digest before invoking tsc so an error can never turn into a subsequent false-green
+      fs.rmSync(digestFile, { force: true });
+    }
+
     let cmd;
     let args;
     if (opts.compiler === 'tsgo') {
@@ -103,11 +278,14 @@ function runSingleTarget(target, opts, compilerCmd) {
     } else {
       cmd = process.execPath;
       args = [];
-      if (target.maxOldSpaceMb) {
-        args.push(`--max-old-space-size=${target.maxOldSpaceMb}`);
+      if (target.maxOldSpaceMb) args.push(`--max-old-space-size=${target.maxOldSpaceMb}`);
+      args.push(compilerCmd, '--noEmit', '--pretty', 'false');
+      if (useTscIncremental) {
+        args.push('--incremental', '--tsBuildInfoFile', tsBuildInfoFile);
+      } else {
+        args.push('--incremental', 'false');
       }
-      args.push(compilerCmd, '--noEmit', '--pretty', 'false', '-p', target.tsconfig);
-      if (!opts.incremental) args.push('--incremental', 'false');
+      args.push('-p', target.tsconfig);
     }
 
     const child = spawn(cmd, args, {
@@ -125,28 +303,32 @@ function runSingleTarget(target, opts, compilerCmd) {
       child.kill('SIGKILL');
     }, opts.timeoutMs);
 
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString();
-    });
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
-    });
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
     child.on('error', (err) => {
       clearTimeout(timer);
-      resolve({
-        ...target,
-        ok: false,
-        code: -1,
-        ms: Math.round(performance.now() - t0),
-        output: err.message,
-      });
+      if (useTscIncremental) {
+        fs.rmSync(digestFile, { force: true });
+        fs.rmSync(tsBuildInfoFile, { force: true });
+      }
+      resolve({ ...target, ok: false, skipped: false, code: -1, ms: Math.round(performance.now() - t0), output: err.message });
     });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
+      const ok = !timedOut && code === 0;
+      if (useTscIncremental) {
+        if (ok && inputHash && fs.existsSync(tsBuildInfoFile)) {
+          fs.writeFileSync(digestFile, JSON.stringify({ inputHash }));
+        } else {
+          fs.rmSync(digestFile, { force: true });
+          fs.rmSync(tsBuildInfoFile, { force: true });
+        }
+      }
       const text = `${stdout}${stderr}`.trim();
       resolve({
         ...target,
-        ok: !timedOut && code === 0,
+        ok,
+        skipped: false,
         code: timedOut ? 124 : (code ?? 1),
         signal: signal || null,
         ms: Math.round(performance.now() - t0),
@@ -158,6 +340,10 @@ function runSingleTarget(target, opts, compilerCmd) {
 
 export async function runFastTypecheck(customOpts = {}) {
   const opts = { ...parseArgs([]), ...customOpts };
+  if (!customOpts.cacheDir && customOpts.cwd) {
+    opts.cacheDir = path.join(opts.cwd, 'dist', '.tsbuildinfo', 'typecheck');
+  }
+
   let compilerCmd;
   if (opts.compiler === 'tsgo') {
     compilerCmd = resolveTsgoBinary(opts.cwd, opts.tsgoBin);
@@ -168,23 +354,64 @@ export async function runFastTypecheck(customOpts = {}) {
     }
   }
 
+  const targets = opts.targets ?? TYPECHECK_TARGETS;
+  const customById = new Map(targets.map((t) => [t.id, t]));
   const wallStart = performance.now();
-  const queue = [...TYPECHECK_TARGETS];
-  const results = [];
 
-  async function worker() {
-    while (queue.length > 0) {
-      const next = queue.shift();
-      if (!next) break;
-      results.push(await runSingleTarget(next, opts, compilerCmd));
-    }
+  if (opts.clean && opts.cacheDir) {
+    fs.rmSync(opts.cacheDir, { recursive: true, force: true });
+  }
+  if (opts.incremental && opts.compiler === 'tsc') {
+    fs.mkdirSync(opts.cacheDir, { recursive: true });
   }
 
-  const workerCount = Math.min(opts.concurrency, TYPECHECK_TARGETS.length);
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  const ctx = {
+    rootDigest: opts.incremental && opts.compiler === 'tsc' ? computeRootEnvDigest(opts.cwd, opts.compiler) : '',
+    dtsDigestCache: new Map(),
+    samplesDigest: '',
+    lookupTarget: (id) => customById.get(id) ?? DEFAULT_BY_ID.get(id),
+  };
+
+  const pending = [...targets];
+  const results = [];
+  const workerCount = Math.min(opts.concurrency, Math.max(1, targets.length));
+  const heavyCap = Math.max(1, Math.min(opts.heavyCap, workerCount));
+  let inFlight = 0;
+  let heavyInFlight = 0;
+
+  await new Promise((resolveAll) => {
+    if (targets.length === 0) {
+      resolveAll();
+      return;
+    }
+    function pump() {
+      if (results.length === targets.length) {
+        resolveAll();
+        return;
+      }
+      while (inFlight < workerCount && pending.length > 0) {
+        const idx = pending.findIndex((t) => !t.maxOldSpaceMb || heavyInFlight < heavyCap);
+        if (idx === -1) break;
+        const [next] = pending.splice(idx, 1);
+        const isHeavy = Boolean(next.maxOldSpaceMb);
+        inFlight += 1;
+        if (isHeavy) heavyInFlight += 1;
+        runSingleTarget(next, opts, compilerCmd, ctx).then((res) => {
+          inFlight -= 1;
+          if (isHeavy) heavyInFlight -= 1;
+          results.push(res);
+          pump();
+        });
+      }
+      if (inFlight === 0 && pending.length === 0) resolveAll();
+    }
+    pump();
+  });
 
   const wallMs = Math.round(performance.now() - wallStart);
   const failures = results.filter((r) => !r.ok);
+  const skippedCount = results.filter((r) => r.skipped).length;
+  const checkedCount = results.filter((r) => r.ok && !r.skipped).length;
 
   if (!opts.quiet) {
     for (const f of failures) {
@@ -192,16 +419,14 @@ export async function runFastTypecheck(customOpts = {}) {
     }
     if (failures.length === 0) {
       console.log(
-        `✔ Typechecked ${results.length} tsconfigs via ${opts.compiler} (concurrency=${workerCount}) in ${wallMs}ms`,
+        `✔ Typechecked ${results.length} tsconfigs via ${opts.compiler} (${checkedCount} checked, ${skippedCount} cached, concurrency=${workerCount}) in ${wallMs}ms`,
       );
     } else {
-      console.error(
-        `\n✖ Typecheck failed: ${failures.length}/${results.length} target(s) had errors (${wallMs}ms)`,
-      );
+      console.error(`\n✖ Typecheck failed: ${failures.length}/${results.length} target(s) had errors (${wallMs}ms)`);
     }
   }
 
-  return { ok: failures.length === 0, wallMs, workerCount, results, failures };
+  return { ok: failures.length === 0, wallMs, workerCount, checkedCount, skippedCount, results, failures };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

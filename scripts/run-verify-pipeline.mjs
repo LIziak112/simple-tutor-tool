@@ -21,6 +21,14 @@ const BROWSER_IMPACT_GLOBS = [
   'tests/e2e/browser-ink-canvas.test.mjs', 'tests/e2e/production-web-serving.test.mjs',
   'scripts/ink-browser-daemon.py', 'scripts/run-browser-suite.mjs',
 ];
+const UNIT_IMPACT_GLOBS = [
+  'packages/**/tests/*.test.mjs',
+  'specs/tests/*.test.mjs',
+  'tests/{auth,dst,recovery,redteam,shadow,tck,release}/**',
+  'tests/benchmark-baseline.test.mjs',
+  'examples/**/*.test.mjs',
+  'scripts/run-unit-nobuild.mjs',
+];
 
 const toPosix = (p) => p.replace(/\\/g, '/').replace(/^\.\//, '');
 const makeNode = (id, tier, priority, slots, deps, cmd, args) => ({ id, tier, priority, slots, deps, cmd, args });
@@ -133,8 +141,19 @@ export function planChangedVerification(changedFiles, opts = {}) {
   const files = changedFiles.map(toPosix);
   const browserSet = new Set((opts.browserOwnedE2eFiles ?? DEFAULT_BROWSER_OWNED_E2E_FILES).map(toPosix));
   const externalGlobs = [...(opts.rootExternalGlobs ?? FALLBACK_ROOT_EXTERNAL_GLOBS), ...(opts.webExternalGlobs ?? FALLBACK_WEB_EXTERNAL_GLOBS)];
+  const isE2eTestPath = (f) => /^tests\/e2e\/[^/]+\.test\.(?:mjs|ts)$/i.test(f);
+  const isMjsTestPath = (f) => /\.(?:test|tck)\.mjs$/i.test(f);
+
   const externalHit = files.some((f) => matchesAnyGlob(f, externalGlobs));
-  const codeOrSampleHit = externalHit || files.some((f) => !PURE_DOC_FILES.has(f) && !/\.test\.mjs$/i.test(f) && /\.(?:[cm]?[jt]sx?|sql|md|json)$/i.test(f));
+  const runTypecheck = files.some(
+    (f) =>
+      !PURE_DOC_FILES.has(f) &&
+      !isE2eTestPath(f) &&
+      (/\.[cm]?tsx?$/i.test(f) || /(?:^|\/)tsconfig[^/]*\.json$/i.test(f) || /(?:^|\/)package\.json$/i.test(f) || f === 'scripts/fast-typecheck.mjs'),
+  );
+  const codeOrSampleHit =
+    externalHit ||
+    files.some((f) => !PURE_DOC_FILES.has(f) && !isE2eTestPath(f) && !isMjsTestPath(f) && /\.(?:[cm]?[jt]sx?|sql|md|json)$/i.test(f));
   const broadE2eHit = files.some((f) =>
     f.startsWith('packages/') || f.startsWith('apps/server/') || f.startsWith('samples/') ||
     f.startsWith('tests/harness/') || /^scripts\/migrate-[^/]+\.mjs$/.test(f) || f === 'scripts/run-e2e-nobuild.mjs',
@@ -142,12 +161,12 @@ export function planChangedVerification(changedFiles, opts = {}) {
   const targetedE2eFiles = files.filter((f) => /^tests\/e2e\/[^/]+\.test\.mjs$/.test(f) && !browserSet.has(f));
   const e2eMode = broadE2eHit ? 'all' : targetedE2eFiles.length > 0 ? 'targeted' : 'none';
   const kernelOrSpecsHit = files.some((f) => f.startsWith('packages/kernel-core/') || f.startsWith('packages/kernel-runtime/') || f.startsWith('specs/'));
-  const unitTestHit = kernelOrSpecsHit || files.some((f) => matchesAnyGlob(f, ['packages/**/tests/*.test.mjs', 'tests/{auth,dst,recovery,redteam,shadow,tck}/**', 'examples/**/*.test.mjs', 'scripts/run-unit-nobuild.mjs']));
+  const unitTestHit = kernelOrSpecsHit || files.some((f) => matchesAnyGlob(f, UNIT_IMPACT_GLOBS));
   const gatesHit = files.some((f) => matchesAnyGlob(f, ['tests/gates/**', 'scripts/check-*.mjs', 'scripts/file-size-*.mjs', 'scripts/run-fast-guard.mjs', 'tools/oc-guard/**', '.gitignore', 'LOCKED_MANIFEST.sha256']));
   const browserMatchedFiles = files.filter((f) => matchesAnyGlob(f, BROWSER_IMPACT_GLOBS));
   const browserAffected = browserMatchedFiles.length > 0;
   return {
-    files, runFastGuard: true, runFastBuild: true, runTestGates: gatesHit, runModels: kernelOrSpecsHit,
+    files, runFastGuard: true, runFastBuild: true, runTypecheck, runTestGates: gatesHit, runModels: kernelOrSpecsHit,
     runUnit: unitTestHit, runVitest: codeOrSampleHit, externalHit,
     vitestChangedArg: opts.baseRef ? `--changed=${opts.baseRef}` : '--changed',
     e2eMode, e2eFiles: e2eMode === 'targeted' ? targetedE2eFiles : [],
@@ -158,9 +177,8 @@ export function planChangedVerification(changedFiles, opts = {}) {
 
 function inferFallbackVitestScope(files) {
   const hitsPkg = files.some((f) => /^packages\/(?:contract|md-dsl|grading)\//.test(f));
-  const hitsSrv = files.some((f) => f.startsWith('apps/server/') || /^tests\/e2e\/.*\.test\.ts$/.test(f));
   const hitsWeb = files.some((f) => f.startsWith('apps/web/') || f.startsWith('packages/ownclass-web-sdk/') || f.startsWith('packages/workspace-shell/') || f.startsWith('packages/kits/'));
-  const scopes = [hitsPkg && 'packages', hitsSrv && 'server-e2e', hitsWeb && 'web'].filter(Boolean);
+  const scopes = [hitsPkg && 'packages', hitsWeb && 'web'].filter(Boolean);
   return scopes.length === 1 ? scopes[0] : 'all';
 }
 
@@ -174,7 +192,7 @@ function buildVitestNode(cwd, budget, opts, changedArg = '', files = []) {
     else args.push(`--scope=${inferFallbackVitestScope(files)}`);
   }
   if (supportsBail && opts.bail) args.push('--bail=1');
-  return makeNode('test:vitest', 1, 11, budget.halfSlots, ['fast-build'], process.execPath, args);
+  return makeNode('test:vitest', 1, 10, budget.halfSlots, ['fast-build'], process.execPath, args);
 }
 
 function buildE2eNode(cwd, budget, opts, e2eContract, targetedFiles = null) {
@@ -182,9 +200,9 @@ function buildE2eNode(cwd, budget, opts, e2eContract, targetedFiles = null) {
   if (targetedFiles && files.length === 0) return null;
   if (e2eContract.hasRunner) {
     const args = [e2eContract.runnerPath, `--cwd=${cwd}`, `--concurrency=${budget.heavyChildWorkers}`, ...(opts.bail ? ['--bail'] : []), ...(targetedFiles ? [`--files=${files.join(',')}`] : [])];
-    return makeNode('test:e2e:nobuild', 2, 12, budget.halfSlots, ['fast-build'], process.execPath, args);
+    return makeNode('test:e2e:nobuild', 2, 11, budget.halfSlots, ['fast-build'], process.execPath, args);
   }
-  return makeNode('test:e2e:nobuild', 2, 12, budget.halfSlots, ['fast-build'], process.execPath, ['--test', `--test-concurrency=${budget.heavyChildWorkers}`, ...files]);
+  return makeNode('test:e2e:nobuild', 2, 11, budget.halfSlots, ['fast-build'], process.execPath, ['--test', `--test-concurrency=${budget.heavyChildWorkers}`, ...files]);
 }
 
 async function assembleDagNodes(spec, opts) {
@@ -200,13 +218,13 @@ async function assembleDagNodes(spec, opts) {
     if (gateFiles.length > 0) nodes.push(makeNode('test:gates', 0, 2, 1, [], process.execPath, ['--test', ...gateFiles]));
   }
   if (spec.runModels) nodes.push(makeNode('gate:models', 0, 3, 1, [], process.execPath, [path.join(opts.cwd, 'specs', 'verify-models.mjs')]));
-  if (spec.runTypecheck) nodes.push(makeNode('fast-typecheck', 0, 4, budget.halfSlots, [], process.execPath, [path.join(opts.cwd, 'scripts', 'fast-typecheck.mjs'), `--cwd=${opts.cwd}`, `--concurrency=${budget.heavyChildWorkers}`]));
-  if (spec.runUnit) nodes.push(makeNode('test:unit:nobuild', 1, 10, budget.halfSlots, ['fast-build'], process.execPath, [path.join(opts.cwd, 'scripts', 'run-unit-nobuild.mjs'), `--cwd=${opts.cwd}`]));
+  if (spec.runTypecheck) nodes.push(makeNode('fast-typecheck', 1, 4, budget.halfSlots, ['fast-build'], process.execPath, [path.join(opts.cwd, 'scripts', 'fast-typecheck.mjs'), `--cwd=${opts.cwd}`, `--concurrency=${budget.buildChildWorkers}`]));
   if (spec.runVitest) nodes.push(buildVitestNode(opts.cwd, budget, opts, spec.vitestChangedArg || '', spec.files ?? []));
   if (spec.e2eMode !== 'none') {
     const e2eNode = buildE2eNode(opts.cwd, budget, opts, e2eContract, spec.e2eMode === 'targeted' ? spec.e2eFiles : null);
     if (e2eNode) nodes.push(e2eNode);
   }
+  if (spec.runUnit) nodes.push(makeNode('test:unit:nobuild', 1, 12, budget.halfSlots, ['fast-build'], process.execPath, [path.join(opts.cwd, 'scripts', 'run-unit-nobuild.mjs'), `--cwd=${opts.cwd}`]));
   if (spec.runBrowser) {
     const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
     nodes.push(
@@ -417,6 +435,9 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   try {
     const res = await runVerifyPipeline(parsePipelineArgs(process.argv.slice(2)));
+    if (process.env.OWNCLASS_PIPELINE_JSON) {
+      fs.writeFileSync(process.env.OWNCLASS_PIPELINE_JSON, JSON.stringify({ ok: res.ok, wallMs: res.wallMs, results: res.results }, null, 2));
+    }
     process.exit(res.ok ? 0 : 1);
   } catch (err) {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
