@@ -2,13 +2,9 @@ import { createAdministrationClient } from "./administration-client";
 import { createAiConnectionsClient } from "./ai-connections-client";
 import { createAiConversationsClient } from "./ai-conversations-client";
 import { createAiPolicyClient } from "./ai-policy-client";
-import {
-  createReviewQueueClient,
-  createReviewV2Client,
-} from "./ai-review-clients";
+import { createReviewQueueClient } from "./ai-review-clients";
 import { createAiTasksClient } from "./ai-tasks-client";
 import { createAnalyticsClient } from "./analytics-client";
-import { createAnnotationClient } from "./annotation-client";
 import { createAttachmentsClient } from "./attachments-client";
 import { createBackupClient } from "./backup-client";
 import { createContentClient } from "./content-client";
@@ -28,18 +24,14 @@ import { createLessonClient } from "./lesson-client";
 import { createLibraryClient } from "./library-client";
 import { createMemoSharingClient } from "./memo-sharing-client";
 import { createMemosClient } from "./memos-client";
-import { createNoteHeadBatchClient } from "./note-head-batch-client";
-import { createNoteReadClient } from "./note-read-client";
 import { createNoteWriteClient } from "./note-write-client";
 import { createPersonalSessionClient } from "./personal-session-client";
 import { createPlatformClient } from "./platform-client";
 import { createPracticeClient } from "./practice-client";
 import { createPracticeMaterialsClient } from "./practice-materials-client";
 import {
-  createEventsClient,
   createLearnerReportsClient,
   createLearningSourceClient,
-  createLessonRestartClient,
   createReportsClient,
 } from "./practice-record-clients";
 import type { ClientServices } from "./service-types";
@@ -56,20 +48,13 @@ import { createTelemetryClient } from "./telemetry-client";
 export function createClientServices(http: HttpRuntime): ClientServices {
   const deps = (): ClientServices => services;
   const services: ClientServices = {
-    ...createPlatformClient(http, deps),
-    ...createTelemetryClient(http, deps),
-    fetchStudentNoteHeadCoalesced: createNoteHeadBatchClient({
-      fetchStudentNoteHeadsApi: (attemptId, questionIds) =>
-        deps().fetchStudentNoteHeadsApi(attemptId, questionIds),
-    }).fetchStudentNoteHeadCoalesced,
-    ...createEventsClient(http),
+    ...createPlatformClient(http),
+    ...createTelemetryClient(http),
     ...createStudentLinkClient(http),
-    ...createLessonRestartClient(http),
     ...createMemosClient(http),
     ...createMemoSharingClient(http),
     ...createAttachmentsClient(http),
     ...createDevicesClient(http),
-    ...createReviewV2Client(http),
     ...createReviewQueueClient(http),
     ...createLearningSourceClient(http),
     ...createPersonalSessionClient(http),
@@ -84,9 +69,7 @@ export function createClientServices(http: HttpRuntime): ClientServices {
     ...createPracticeMaterialsClient(http, deps),
     ...createLessonClient(http, deps),
     ...createInkClient(http, deps),
-    ...createNoteReadClient(http, deps),
     ...createNoteWriteClient(http, deps),
-    ...createAnnotationClient(http, deps),
     ...createMediaClient(http, deps),
     ...createLibraryClient(http, deps),
     ...createAdministrationClient(http, deps),

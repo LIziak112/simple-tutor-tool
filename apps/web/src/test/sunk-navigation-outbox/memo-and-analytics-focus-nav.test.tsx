@@ -11,24 +11,24 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { createMemoryRouter, RouterProvider, useParams } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import MemoSourcePage from "@/features/memos/MemoSourcePage";
-import { resetLearningFocusForTest } from "@/features/memos/learning-focus-store";
+import { learningContextStore } from "@/features/learning-context/learning-context-store";
 import { bindMemoOutboxAccount, installMemoOutboxBackendForTest } from "@/features/memos/memo-outbox";
 import { PortalRuntimeProvider } from "@/features/runtime/portal-runtime";
-import { fetchAnalyticsOverviewApi, fetchTeacherCourses } from "@/lib/api";
 import { memoryKVBackend } from "@/lib/kv-backend";
-import { listMemosApi } from "@/lib/memo-api";
+import {
+  fetchAnalyticsOverviewApi,
+  fetchTeacherCourses,
+  listMemosApi,
+} from "@/test/api-mock-seam";
 import StudentMemosPage from "@/pages/student/StudentMemosPage";
 import InsightsOverviewPage from "@/pages/teacher/InsightsOverviewPage";
 import TeacherGradingPage from "@/pages/teacher/TeacherGradingPage";
 import { createPortalRoutes } from "@/portals/routes";
 import { createTestRuntime, testClientServices } from "@/test/portal-fixture";
 
-vi.mock("@/lib/memo-api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/memo-api")>()),
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   listMemosApi: vi.fn(),
-}));
-vi.mock("@/lib/api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/api")>()),
   fetchAnalyticsOverviewApi: vi.fn(),
   fetchTeacherCourses: vi.fn(),
 }));
@@ -106,7 +106,7 @@ describe("sunk memo_source_navigation integration (/s/memos -> /s/memos/:memoId/
 
   beforeEach(async () => {
     sourceDeleted = false;
-    resetLearningFocusForTest();
+    learningContextStore.reset();
     installMemoOutboxBackendForTest(memoryKVBackend());
 
     const buildMemos = (): MemoListData => ({

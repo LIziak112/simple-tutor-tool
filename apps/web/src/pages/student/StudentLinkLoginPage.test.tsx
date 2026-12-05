@@ -1,6 +1,6 @@
 import type { StudentMeData } from "@tutor/contract";
 import { describe, expect, it, vi } from "vitest";
-import { ApiError, loginStudentByLinkApi } from "@/lib/api";
+import { ApiError, loginStudentByLinkApi } from "@/test/api-mock-seam";
 import { fireEvent, screen, waitFor } from "@/test/render-with-portal";
 import { renderWithStudentRoutes } from "@/test/student-routes";
 import StudentLinkLoginPage from "./StudentLinkLoginPage";
@@ -10,8 +10,8 @@ import StudentLinkLoginPage from "./StudentLinkLoginPage";
  * 成功跳 /s/home；失效（401 LINK_INVALID）显示中文指引 + 「去密码登录」入口。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     loginStudentByLinkApi: vi.fn(),

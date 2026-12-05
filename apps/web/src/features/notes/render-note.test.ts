@@ -37,7 +37,7 @@ import {
   docOf,
   stroke,
   TALL_PAPER_HEIGHT,
-} from "@/features/notes/note-fixtures.ts";
+} from "@/test/note-fixtures";
 import {
   ANALYSIS_PIXEL_WIDTH,
   ANALYSIS_SLICE_HEIGHT_LOGICAL,

@@ -1,80 +1,15 @@
 import {
-  type AttemptEvent,
   type LearningContext,
   type LearningContextRequest,
   learningContextSchema,
-  learningEventBatchDataSchema,
-  type LearningEventBatchData,
-  type LectureEvent,
-  type LessonRestartRequest,
-  type LessonStartData,
-  lessonStartDataSchema,
   reportDetailSchema,
   type ReportDetail,
   reportListDataSchema,
   type ReportListData,
 } from "@tutor/contract";
 import { parseUploadResponse } from "@/lib/api-response";
-import { withRequestDeadline } from "@/lib/request-deadline";
-import { SNAPSHOT_PROOF_CLIENT } from "./attempt-write-activation";
 import type { HttpRuntime } from "./http-runtime";
 import type { ClientServices } from "./service-types";
-
-export function createEventsClient(http: HttpRuntime) {
-  const { api } = http;
-  function postAttemptEventsApi(
-    attemptId: string,
-    events: readonly AttemptEvent[],
-    viewId?: string,
-  ): Promise<LearningEventBatchData> {
-    return withRequestDeadline(
-      (signal) =>
-        api.request(
-          learningEventBatchDataSchema,
-          `/api/student/attempts/${encodeURIComponent(attemptId)}/events`,
-          {
-            method: "POST",
-            json: { events: [...events], ...(viewId ? { viewId } : {}) },
-            signal,
-          },
-        ),
-      "上报作答过程",
-    );
-  }
-  function postLectureEventsApi(
-    events: readonly LectureEvent[],
-  ): Promise<LearningEventBatchData> {
-    return withRequestDeadline(
-      (signal) =>
-        api.request(learningEventBatchDataSchema, "/api/student/events", {
-          method: "POST",
-          json: { events: [...events] },
-          signal,
-        }),
-      "上报阅读过程",
-    );
-  }
-  return { postAttemptEventsApi, postLectureEventsApi };
-}
-
-export function createLessonRestartClient(http: HttpRuntime) {
-  const { api } = http;
-  function restartLessonAttemptApi(
-    lectureId: string,
-    request?: LessonRestartRequest,
-  ): Promise<LessonStartData> {
-    return api.request(
-      lessonStartDataSchema,
-      `/api/student/lectures/${encodeURIComponent(lectureId)}/lesson/restart`,
-      {
-        method: "POST",
-        ...(request !== undefined ? { json: request } : {}),
-        headers: SNAPSHOT_PROOF_CLIENT.headers,
-      },
-    );
-  }
-  return { restartLessonAttemptApi };
-}
 
 export function createLearningSourceClient(http: HttpRuntime) {
   const deviceFetch = http.fetch;

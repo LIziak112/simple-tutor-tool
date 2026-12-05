@@ -40,7 +40,8 @@ const apiMocks = vi.hoisted(() => {
   };
 });
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   ApiError: apiMocks.ApiError,
   api: {},
   fetchTeacherStatus: apiMocks.fetchTeacherStatus,

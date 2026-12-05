@@ -10,7 +10,7 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiServices } from "@/features/runtime/ports/api-services";
 import { useStudentWorkspace } from "@/features/student/student-workspace-layout";
-import { ApiError, fetchStudentMe, logoutStudentApi } from "@/lib/api";
+import { ApiError, fetchStudentMe, logoutStudentApi } from "@/test/api-mock-seam";
 import { testClientServices } from "@/test/portal-fixture";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import StudentLayout from "./StudentLayout";
@@ -22,8 +22,8 @@ import StudentLayout from "./StudentLayout";
  * 模块 0 个人账号：导航无「我的作业」、顶栏有「管理视角」切换、退出同时结束两枚会话。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchStudentMe: vi.fn(),

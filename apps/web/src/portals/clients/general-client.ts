@@ -69,15 +69,17 @@ export function createGeneralClient(
     try {
       res = await fetch(`/api/public/spec/${encodeURIComponent(file)}`);
     } catch {
-      throw new Error(
-        "连不上服务器，请确认后端已启动（pnpm --filter server dev）后重试",
-      );
+      throw new Error("连不上服务器，请检查网络或稍后重试");
     }
     if (res.status === 404) {
       throw new Error("规范文档不存在（spec 文件缺失，请检查服务端部署）");
     }
     if (!res.ok) throw invalidApiResponse(res.status);
-    const contentType = res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    const contentType = res.headers
+      .get("content-type")
+      ?.split(";")[0]
+      ?.trim()
+      .toLowerCase();
     if (contentType !== specFileContentTypes[file].split(";")[0]) {
       throw new Error("规范文档响应格式无效");
     }
@@ -91,7 +93,9 @@ export function createGeneralClient(
       json: request,
     });
   }
-  function loginTeacher(request: TeacherLoginRequest): Promise<TeacherLoginData> {
+  function loginTeacher(
+    request: TeacherLoginRequest,
+  ): Promise<TeacherLoginData> {
     return api.request(teacherLoginDataSchema, "/api/public/teacher/login", {
       method: "POST",
       json: request,

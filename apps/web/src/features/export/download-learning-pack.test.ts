@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { LearningPackExportRequest } from "@tutor/contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, downloadLearningPackApi } from "@/lib/api";
+import { ApiError, downloadLearningPackApi } from "@/test/api-mock-seam";
 
 /**
  * downloadLearningPackApi 单元测试（T4.4）：zip 走原生 fetch POST（文件直出

@@ -9,7 +9,7 @@ import {
   ApiError,
   fetchStudentQuickButtonsApi,
   saveStudentQuickButtonsApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import {
   fireEvent,
   render,
@@ -34,8 +34,8 @@ import { StudentQuickButtonsSection } from "./StudentQuickButtonsSection";
  * API 层 mock；真实路由往返见 route-integration.test.tsx 学生端例。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchStudentQuickButtonsApi: vi.fn(),

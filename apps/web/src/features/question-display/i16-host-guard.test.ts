@@ -21,8 +21,6 @@ const QUESTION_TYPE_BRANCH =
 
 describe("I16 守护：迁移后宿主无答案 kind/题型字面量分支", () => {
   it.each([
-    "src/features/question-display/QuestionSurface.tsx",
-    "src/features/question-display/question-completion.ts",
     "src/features/student/wrong-questions-ui.tsx",
     "src/features/student/WrongQuestionCard.tsx",
   ])("%s 无 kind/题型判别", (relative) => {

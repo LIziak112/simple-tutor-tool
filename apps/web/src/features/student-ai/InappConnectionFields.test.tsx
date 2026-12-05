@@ -5,7 +5,7 @@ import {
   ApiError,
   fetchStudentAiConnectionModelsApi,
   probeStudentAiConnectionApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import {
   act,
   fireEvent,
@@ -19,8 +19,8 @@ import {
   type InappConnectionValues,
 } from "./InappConnectionFields";
 
-vi.mock("@/lib/api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/api")>()),
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   fetchStudentAiConnectionModelsApi: vi.fn(),
   probeStudentAiConnectionApi: vi.fn(),
 }));

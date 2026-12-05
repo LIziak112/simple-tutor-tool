@@ -1,13 +1,13 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { createTestRuntime, TestPortalProvider } from "@/test/portal-fixture";
 import { act, fireEvent, render, screen } from "@/test/render-with-portal";
 import { useRecordsReadingPosition } from "./use-records-reading-position";
 
-vi.mock("@/features/notes/use-note-head", () => ({
-  useNoteSessionRef: () => ({ origin: "http://test", studentId: "student" }),
-}));
 const search = new URLSearchParams("status=graded");
-const key =
-  'records-reading:["http://test","student","/s/records?status=graded"]';
+const keyFor = (studentId: string) =>
+  `records-reading:${JSON.stringify([window.location.origin, studentId, "/s/records?status=graded"])}`;
+const key = keyFor("test");
+
 function Fixture() {
   const remember = useRecordsReadingPosition(search, true);
   return (
@@ -25,9 +25,22 @@ afterEach(() => {
   sessionStorage.clear();
 });
 it("保存的列表位置按学生与筛选隔离，不存答案", () => {
-  render(<Fixture />);
+  const { unmount } = render(<Fixture />);
   fireEvent.click(screen.getByRole("button", { name: "记录" }));
   expect(sessionStorage.getItem(key)).toBe("attempt");
+  expect(sessionStorage.getItem(keyFor("other-student"))).toBeNull();
+  unmount();
+  render(
+    <TestPortalProvider
+      runtime={createTestRuntime({
+        subject: { type: "student", id: "other-student" },
+      })}
+    >
+      <Fixture />
+    </TestPortalProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "记录" }));
+  expect(sessionStorage.getItem(keyFor("other-student"))).toBe("attempt");
 });
 it("学生开始滚动后不抢列表阅读位置", () => {
   sessionStorage.setItem(key, "attempt");

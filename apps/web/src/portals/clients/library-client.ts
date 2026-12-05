@@ -206,9 +206,7 @@ export function createLibraryClient(
     try {
       res = await fetch(path);
     } catch {
-      throw new Error(
-        "连不上服务器，请确认后端已启动（pnpm --filter server dev）后重试",
-      );
+      throw new Error("连不上服务器，请检查网络或稍后重试");
     }
     if (!res.ok) await throwShellError(res);
     deps().saveBlobAs(
@@ -228,9 +226,7 @@ export function createLibraryClient(
     try {
       res = await fetch(path);
     } catch {
-      throw new Error(
-        "连不上服务器，请确认后端已启动（pnpm --filter server dev）后重试",
-      );
+      throw new Error("连不上服务器，请检查网络或稍后重试");
     }
     if (!res.ok) await throwShellError(res);
     deps().saveBlobAs(

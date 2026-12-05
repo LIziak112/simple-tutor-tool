@@ -5,7 +5,7 @@ import {
   ApiError,
   fetchStudentAiPromptsApi,
   saveStudentAiPromptsApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { StudentAiPromptsSection } from "./StudentAiPromptsSection";
 
@@ -17,8 +17,8 @@ import { StudentAiPromptsSection } from "./StudentAiPromptsSection";
  * API 层 mock。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchStudentAiPromptsApi: vi.fn(),

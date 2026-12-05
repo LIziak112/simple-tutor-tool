@@ -3,7 +3,7 @@ import { inkRenderingSchema } from "@tutor/contract";
  * 笔迹回放的纯数据层（T3.3，D12）。
  *
  * 职责划分（canvas 真实渲染 jsdom 不可测，故逻辑全部纯函数化）：
- * - parseInkReplayData：把 fetchTeacherInkStrokesApi 返回的 unknown 收窄成回放模型
+ * - parseInkReplayData：把 Kernel 笔迹证据文档 返回的 unknown 收窄成回放模型
  *   （宽松结构校验——接口层刻意不做 Zod：矢量接口可能落盘早期/异常数据，
  *   坏数据返回 null，由组件降级显示 PNG）；
  * - frameAt(data, tMs)：时刻 → 应显示的笔画状态（组件只负责画上 canvas 与调度）；

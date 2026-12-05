@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { SharedFileList } from "@tutor/contract";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { deleteAdminSharedFileApi, fetchAdminSharedFiles } from "@/lib/api";
+import { deleteAdminSharedFileApi, fetchAdminSharedFiles } from "@/test/api-mock-seam";
 import {
   act,
   fireEvent,
@@ -22,8 +22,8 @@ const apiMocks = vi.hoisted(() => ({
   deleteAdminSharedFileApi: vi.fn(),
 }));
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchAdminSharedFiles: apiMocks.fetchAdminSharedFiles,

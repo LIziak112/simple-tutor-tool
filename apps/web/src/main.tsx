@@ -4,7 +4,6 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router";
 import { App } from "./App";
-import { PwaDraftSafety } from "./components/PwaDraftSafety";
 import { PwaUpdateNotice } from "./components/PwaUpdateNotice";
 import { Toaster } from "./components/ui/sonner-toast";
 import { ThemeProvider } from "./features/theme/ThemeProvider";
@@ -51,7 +50,6 @@ createRoot(rootEl).render(
           <PortalHost>
             <App />
           </PortalHost>
-          <PwaDraftSafety />
           <PwaUpdateNotice />
           <Toaster />
         </BrowserRouter>

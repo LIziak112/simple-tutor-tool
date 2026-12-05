@@ -2,13 +2,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Memo, MemoListData } from "@tutor/contract";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "@/lib/api";
+import { ApiError } from "@/test/api-mock-seam";
 import { memoryKVBackend } from "@/lib/kv-backend";
 import {
   createTextMemoApi,
   listMemosApi,
   MemoNetworkError,
-} from "@/lib/memo-api";
+} from "@/test/api-mock-seam";
 import { testClientServices } from "@/test/portal-fixture";
 import {
   act,
@@ -32,8 +32,8 @@ import {
  * - #104-07 本机待传条目不依赖云端查询状态：云端加载中 / 失败时也能看到。
  */
 
-vi.mock("@/lib/memo-api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/memo-api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     listMemosApi: vi.fn(),

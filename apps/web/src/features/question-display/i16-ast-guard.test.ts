@@ -295,72 +295,6 @@ interface BaselineEntry {
 }
 
 /**
- * A. 呈现登记表唯一调度边界：answering/index.tsx 四个完整派发 switch
- * （dispatchInput / dispatchReadOnly / dispatchComparison /
- * dispatchCompletion）+ 冻结原稿填空能力分支，是 §4.4 允许的中央扩展点；
- * 窄化三元是 switch case 臂内把联合 answer 收窄到该 kind 视图的传参。
- */
-const DISPATCH_INDEX_CASES: readonly BaselineEntry[] = (
-  [
-    "judge",
-    "choice",
-    "multi",
-    "fill",
-    "final",
-    "response",
-    "matching",
-    "ordering",
-  ] as const
-).map((literal) => ({
-  file: "apps/web/src/features/question-display/question-dispatch.tsx",
-  snippet: `case "${literal}":`,
-  count: 4,
-}));
-const DISPATCH_INDEX_NARROW: readonly BaselineEntry[] = [
-  ...(
-    ["judge", "choice", "multi", "fill", "matching", "ordering"] as const
-  ).map((literal) => ({
-    file: "apps/web/src/features/question-display/question-dispatch.tsx",
-    snippet: `answer?.kind === "${literal}"`,
-    count: 4, // 四调度臂；图片控件恢复已移除
-  })),
-  {
-    file: "apps/web/src/features/question-display/question-dispatch.tsx",
-    snippet: 'answer?.kind === "final"',
-    count: 3, // final 的 Input 臂只渲染题干（§10 final 不重复），无收窄
-  },
-  {
-    file: "apps/web/src/features/question-display/question-dispatch.tsx",
-    snippet: 'answer?.kind === "response"',
-    count: 3, // response 的 Input 臂只渲染题面与字数要求（题面无动态文本框），无收窄
-  },
-];
-
-/**
- * B. 准备层唯一分发边界：prepare-question 按 questionBindings 的
- * answerKind 中央 switch 逐形态白名单构造 PreparedQuestion（§8.1-2）。
- * TT-05a 域②扩容 response/matching/ordering 三 case：编译期穷尽补齐的显式
- * throw 守卫（呈现模型留 TT-08，方案 §7.1 缺模式明确报错）——决策记录
- * §12 TT-05a 登记理由。
- */
-const PREPARE_CASES: readonly BaselineEntry[] = (
-  [
-    "judge",
-    "choice",
-    "multi",
-    "fill",
-    "final",
-    "response",
-    "matching",
-    "ordering",
-  ] as const
-).map((literal) => ({
-  file: "apps/web/src/features/question-display/prepare-question.ts",
-  snippet: `case "${literal}":`,
-  count: 1,
-}));
-
-/**
  * C. choice/multi 视图内选项集合提取单源：optionPickedOf /
  * optionCorrectOf 是三宿主（ResultOptions / DetailOptions /
  * WrongOptions）共用实现（§9.2 调整 10），对联合答案/参考做收窄是
@@ -423,9 +357,6 @@ const I16_BASELINE: readonly BaselineEntry[] = [
     snippet: "question?.type === 'ordering'",
     count: 1,
   },
-  ...DISPATCH_INDEX_CASES,
-  ...DISPATCH_INDEX_NARROW,
-  ...PREPARE_CASES,
   ...CHOICE_VIEW_NARROW,
   ...HOST_STANDALONE_INPUT_NARROW,
   ...DIALOG_STATE_NARROW,

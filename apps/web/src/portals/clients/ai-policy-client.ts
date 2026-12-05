@@ -5,13 +5,9 @@ import {
   aiPromptSettingsDataSchema,
   type AiPromptSettingsData,
   type AiPromptSettingsPutRequest,
-  aiTeacherAttemptRecordsDataSchema,
-  type AiTeacherAttemptRecordsData,
   aiTeacherSettingsDataSchema,
   type AiTeacherSettingsData,
   type AiTeacherSettingsPutRequest,
-  aiTeacherTaskDetailDataSchema,
-  type AiTeacherTaskDetailData,
   capabilityProfileSchema,
   type CapabilityProfile,
   studentQuickButtonsDataSchema,
@@ -111,28 +107,6 @@ export function createAiPolicyClient(
       json: { mode },
     });
   }
-  function fetchTeacherAttemptAiRecordsApi(
-    attemptId: string,
-  ): Promise<AiTeacherAttemptRecordsData> {
-    return api.request(
-      aiTeacherAttemptRecordsDataSchema,
-      `/api/teacher/attempts/${encodeURIComponent(attemptId)}/ai-records`,
-    );
-  }
-  function fetchTeacherAiTaskDetailApi(
-    taskId: string,
-  ): Promise<AiTeacherTaskDetailData> {
-    return api.request(
-      aiTeacherTaskDetailDataSchema,
-      `/api/teacher/ai/tasks/${encodeURIComponent(taskId)}`,
-    );
-  }
-  function teacherAiTaskMaterialPngUrl(
-    taskId: string,
-    materialId: string,
-  ): string {
-    return `/api/teacher/ai/tasks/${encodeURIComponent(taskId)}/materials/${encodeURIComponent(materialId)}/image.png`;
-  }
   function fetchStudentQuickButtonsApi(): Promise<StudentQuickButtonsData> {
     return api.request(
       studentQuickButtonsDataSchema,
@@ -161,9 +135,6 @@ export function createAiPolicyClient(
     saveStudentAiPromptsApi,
     fetchAiPolicyOverrideApi,
     putAiPolicyOverrideApi,
-    fetchTeacherAttemptAiRecordsApi,
-    fetchTeacherAiTaskDetailApi,
-    teacherAiTaskMaterialPngUrl,
     fetchStudentQuickButtonsApi,
     saveStudentQuickButtonsApi,
   };

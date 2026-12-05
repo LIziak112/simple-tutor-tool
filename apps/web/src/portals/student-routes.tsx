@@ -193,10 +193,6 @@ export const studentRoutes = (
         element={<Navigate to="/s/wrong" replace />}
       />
       <Route
-        path="v3/runs/:runId"
-        element={withPageSuspense(<StudentKernelRunPage />)}
-      />
-      <Route
         path="cognitive"
         element={withPageSuspense(<StudentCognitivePage />)}
       />

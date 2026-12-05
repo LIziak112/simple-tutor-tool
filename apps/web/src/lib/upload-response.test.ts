@@ -5,9 +5,9 @@ import {
   MEMO_OUTBOX_ACCOUNT_HEADER,
 } from "@tutor/contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "./api";
-import { uploadAttachmentApi } from "./attachment-api";
-import { MemoNetworkError, uploadMemoMediaApi } from "./memo-api";
+import { ApiError } from "@/test/api-mock-seam";
+import { uploadAttachmentApi } from "@/test/api-mock-seam";
+import { MemoNetworkError, uploadMemoMediaApi } from "@/test/api-mock-seam";
 
 const ID = "0b6f18ae-6b9a-4d0e-8b7c-9b1b1b1b1b1b";
 const ACCOUNT_ID = "80d77358-3032-4dcc-a420-3f775e5ca435";

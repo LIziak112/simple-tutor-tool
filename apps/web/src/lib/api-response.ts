@@ -113,13 +113,8 @@ async function fetchApiResponse(fn: () => Promise<Response>): Promise<Response> 
   try {
     return await fn();
   } catch (err) {
-    // 中止身份保留（T6R.8 复审⑬）：AbortError 原样上抛——调用方（note-sync）
-    // 据此区分「会话切换主动中止（丢弃）」与网络错误（退避）；其余失败
-    // 归并中文网络文案
     if (isAbortReason(err)) throw err;
-    throw new Error(
-      "连不上服务器，请确认后端已启动（pnpm --filter server dev）后重试",
-    );
+    throw new Error("连不上服务器，请检查网络或稍后重试");
   }
 }
 
@@ -138,7 +133,7 @@ function pickExtraFields(body: unknown): Record<string, unknown> | undefined {
 /**
  * 非 2xx 响应 → 抛错（口径同 callApiData 的错误路径，供文件直出接口复用）：
  * { ok:false } 统一壳 → ApiError（code + 服务端中文 message + 壳外附加字段），
- * 调用方按 code 分支（如 404 INK_NOT_FOUND 降级）；壳解析失败/非壳 → 通用中文 Error。
+ * 壳解析失败/非壳 → 通用中文 Error。
  */
 export async function throwShellError(res: Response): Promise<never> {
   await readShell(res);

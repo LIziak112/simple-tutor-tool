@@ -10,7 +10,7 @@ import {
   fetchStudentCoursesApi,
   fetchStudentMe,
   fetchStudentWrongQuestionsApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { screen } from "@/test/render-with-portal";
 import { renderWithStudentRoutes } from "@/test/student-routes";
 import StudentHomePage from "./StudentHomePage";
@@ -22,8 +22,8 @@ import StudentHomePage from "./StudentHomePage";
  * 首页不再有「我的记录」入口（顶栏导航独占）。API 层 mock。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchStudentMe: vi.fn(),

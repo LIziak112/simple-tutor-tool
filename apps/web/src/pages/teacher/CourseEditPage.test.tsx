@@ -11,7 +11,7 @@ import {
   fetchCourseStudentView,
   fetchTeacherCourses,
   fetchTeacherMe,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import {
   fireEvent,
   render,
@@ -30,8 +30,8 @@ import CoursesPage from "./CoursesPage";
  * API 层 mock（真实 D5 过滤行为由服务端 routes/courses.test.ts 覆盖）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchTeacherMe: vi.fn(),

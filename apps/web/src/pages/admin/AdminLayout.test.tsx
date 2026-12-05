@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { TeacherInfo } from "@tutor/contract";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchTeacherMe } from "@/lib/api";
+import { fetchTeacherMe } from "@/test/api-mock-seam";
 import { fireEvent, render, screen, within } from "@/test/render-with-portal";
 import AdminLayout from "./AdminLayout";
 
@@ -12,8 +12,8 @@ import AdminLayout from "./AdminLayout";
  * （概览/教师管理导航 + 返回教师端 + 侧栏登录名）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchTeacherMe: vi.fn(),
@@ -118,7 +118,7 @@ describe("AdminLayout 路由守卫（D19：管理入口只对 isAdmin）", () =>
   });
 
   it("未登录（401 UNAUTHORIZED）→ 跳 /t/login", async () => {
-    const { ApiError } = await import("@/lib/api");
+    const { ApiError } = await import("@/test/api-mock-seam");
     mockedMe.mockRejectedValue(
       new ApiError("UNAUTHORIZED", "未登录或会话已过期，请重新登录", 401),
     );

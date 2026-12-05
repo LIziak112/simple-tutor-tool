@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { downloadTeacherExportCsv } from "@/lib/api";
+import { downloadTeacherExportCsv } from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { ExportCsvButton } from "./ExportCsvButton";
 
@@ -9,8 +9,8 @@ import { ExportCsvButton } from "./ExportCsvButton";
  * 服务端集成测试与 E2E 覆盖，此处 mock api 层。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     downloadTeacherExportCsv: vi.fn(),

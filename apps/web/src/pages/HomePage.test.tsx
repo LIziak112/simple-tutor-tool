@@ -7,7 +7,7 @@ import {
   fetchHealth,
   fetchStudentMe,
   fetchTeacherMe,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { HomePage } from "./HomePage";
 
@@ -18,8 +18,8 @@ import { HomePage } from "./HomePage";
  * API 层 mock（真实接口行为由后端测试覆盖）；未登录用真实 ApiError 401。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchHealth: vi.fn(),

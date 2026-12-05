@@ -21,7 +21,7 @@ import {
   fetchStudentsApi,
   fetchTeacherCourses,
   previewLearningPackApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import ExportPage from "@/pages/teacher/ExportPage";
 import {
   fireEvent,
@@ -42,8 +42,8 @@ import { ExportWizard } from "./ExportWizard";
  * downloadLearningPackApi 自身的文件名解析另见 download-learning-pack.test.ts。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchStudentsApi: vi.fn(),

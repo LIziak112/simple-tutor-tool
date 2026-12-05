@@ -1,11 +1,9 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
-import { resetAnnotationSession } from "@/features/annotation/annotation-sync";
-import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
 import { bindKeyboardBindingsAccount } from "@/features/keyboard/keyboard-binding-store";
-import { resetNoteSession } from "@/features/notes/note-sync";
-import { bindDraftSession } from "@/features/persistence/draft-store";
+import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
 import { bindAiDisplayAccount } from "@/features/student-ai/ai-display-preference-store";
+import { bindLearnerSession } from "@/lib/learner-session-epoch";
 import { clearAccountQueries } from "./account-query-cache";
 import { useAuthOperationOwner } from "./auth-apply";
 import {
@@ -14,6 +12,7 @@ import {
   type AuthRole,
   createAuthOperation,
 } from "./auth-operation";
+
 export function useClearIdentitySessions() {
   const cache = useQueryClient();
   const own = useAuthOperationOwner();
@@ -51,12 +50,10 @@ export function useClearIdentitySessions() {
         check();
         if (roles.includes("student")) {
           for (const clear of [
-            () => bindDraftSession(null),
+            () => bindLearnerSession(null),
             () => bindAiDisplayAccount(null),
             () => bindPracticePreferenceAccount(null),
             () => bindKeyboardBindingsAccount(null),
-            resetNoteSession,
-            resetAnnotationSession,
           ]) {
             check();
             clear();

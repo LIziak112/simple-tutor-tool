@@ -9,15 +9,6 @@ import type {
 } from "@tutor/contract";
 import { usePortalClients } from "@/features/runtime/portal-runtime";
 
-/**
- * SAI-18 学生 AI 连接查询封装(/s/settings/ai 页数据源,SAI-16 五端点)。
- * 查看:useQuery(refetchOnWindowFocus 关闭——后台重取不得覆盖正在编辑的
- * 表单草稿,组件按 draft ?? baseline 合并)。写操作 useMutation 成功后统一
- * 失效重取(创建/更新返回的公开视图直接写回缓存,列表与详情同键同步)。
- * 查询键挂在 ["student", …] 下:学生登出 removeQueries(["student"]) 时
- * 换账号缓存立即隔离(与快捷按钮同款纪律)。
- */
-
 /** 连接列表查询键(所有写操作成功后失效重取) */
 const studentAiConnectionsKey = ["student", "ai-connections"] as const;
 
@@ -45,7 +36,6 @@ function useInvalidateConnections() {
     queryClient.setQueryData<AiConnectionListData>(
       studentAiConnectionsKey,
       (prev) => {
-        // 列表缓存未命中(如首进页面直接保存)时不强行拼装,留给失效重取
         if (prev === undefined) return undefined;
         const others = prev.connections
           .filter((item) => item.id !== data.connection.id)
@@ -57,9 +47,6 @@ function useInvalidateConnections() {
     );
     void queryClient.invalidateQueries({ queryKey: studentAiConnectionsKey });
     void queryClient.invalidateQueries({ queryKey: ["student", "ai-status"] });
-    void queryClient.invalidateQueries({
-      queryKey: ["student", "mcp-live-focus"],
-    });
   };
 }
 
@@ -106,10 +93,7 @@ export function useDeleteStudentAiConnection() {
   });
 }
 
-/**
- * 测试连接(inapp 真实探针;结果由组件就地展示,列表经失效重取刷新
- * verifyStatus 徽章——不在 mutation 里改写缓存,避免探针失败时本地覆盖)。
- */
+/** 测试连接(inapp 真实探针;结果由组件就地展示,列表经失效重取刷新 verifyStatus 徽章) */
 export function useTestStudentAiConnection() {
   const { testStudentAiConnectionApi } = usePortalClients();
 

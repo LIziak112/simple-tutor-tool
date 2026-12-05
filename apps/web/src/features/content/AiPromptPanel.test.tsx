@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchSpecFile } from "@/lib/api";
+import { fetchSpecFile } from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { AiPromptPanel } from "./AiPromptPanel";
 
@@ -14,8 +14,8 @@ import { AiPromptPanel } from "./AiPromptPanel";
  * fetchSpecFile 打桩（真实接口链路在 spec.test.ts / 自验脚本覆盖）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchSpecFile: vi.fn(),

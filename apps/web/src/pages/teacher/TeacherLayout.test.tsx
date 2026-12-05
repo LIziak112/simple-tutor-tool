@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { TeacherInfo } from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchTeacherMe } from "@/lib/api";
+import { fetchTeacherMe } from "@/test/api-mock-seam";
 import { fireEvent, render, screen, within } from "@/test/render-with-portal";
 import TeacherLayout from "./TeacherLayout";
 
@@ -17,8 +17,8 @@ import TeacherLayout from "./TeacherLayout";
  * 「学习视角」切换（/s/home）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchTeacherMe: vi.fn(),

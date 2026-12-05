@@ -14,14 +14,12 @@ import {
 } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  fetchStudentAiAttemptReviewDetailApi,
   fetchStudentAiQueueSummaryApi,
+  listStudentAiAttemptReviewQueueApi,
   listStudentAiQueueApi,
   postStudentAiAttemptReviewActionApi,
-} from "@/lib/api";
-import {
-  fetchStudentAiAttemptReviewDetailApi,
-  listStudentAiAttemptReviewQueueApi,
-} from "@/lib/review-queue-legacy-api";
+} from "@/test/api-mock-seam";
 import {
   fireEvent,
   render,
@@ -39,19 +37,17 @@ import { aiQueueEntriesOf, batchProgressTextOf } from "./ai-queue-groups";
  * 列表并能打开报告。浏览与展开只读——不取报告正文、不记已读。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchStudentAiQueueSummaryApi: vi.fn(),
     listStudentAiQueueApi: vi.fn(),
     postStudentAiAttemptReviewActionApi: vi.fn(),
+    fetchStudentAiAttemptReviewDetailApi: vi.fn(),
+    listStudentAiAttemptReviewQueueApi: vi.fn(),
   };
 });
-vi.mock("@/lib/review-queue-legacy-api", () => ({
-  fetchStudentAiAttemptReviewDetailApi: vi.fn(),
-  listStudentAiAttemptReviewQueueApi: vi.fn(),
-}));
 
 const mockedSummary = vi.mocked(fetchStudentAiQueueSummaryApi);
 const mockedList = vi.mocked(listStudentAiQueueApi);

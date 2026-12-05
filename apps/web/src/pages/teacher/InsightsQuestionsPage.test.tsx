@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { AnalyticsQuestionsData } from "@tutor/contract";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchAnalyticsQuestionsApi, fetchTeacherCourses } from "@/lib/api";
+import { fetchAnalyticsQuestionsApi, fetchTeacherCourses } from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { chooseSelectOption } from "@/test/select-test-utils";
 import InsightsQuestionsPage from "./InsightsQuestionsPage";
@@ -13,8 +13,8 @@ import InsightsQuestionsPage from "./InsightsQuestionsPage";
  * 筛选联动（与总览同参数）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchAnalyticsQuestionsApi: vi.fn(),

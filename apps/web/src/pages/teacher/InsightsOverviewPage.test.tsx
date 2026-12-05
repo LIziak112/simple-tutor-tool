@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { AnalyticsOverviewData, CourseListData } from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchAnalyticsOverviewApi, fetchTeacherCourses } from "@/lib/api";
+import { fetchAnalyticsOverviewApi, fetchTeacherCourses } from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { chooseSelectOption } from "@/test/select-test-utils";
 import InsightsOverviewPage from "./InsightsOverviewPage";
@@ -14,8 +14,8 @@ import InsightsOverviewPage from "./InsightsOverviewPage";
  * seed-demo 构成（3 学生 / 作业+单元列 / 五状态全覆盖）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchAnalyticsOverviewApi: vi.fn(),

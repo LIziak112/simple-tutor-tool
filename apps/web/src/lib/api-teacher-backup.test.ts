@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, downloadBackupApi, restoreBackupApi } from "@/lib/api";
+import { ApiError, downloadBackupApi, restoreBackupApi } from "@/test/api-mock-seam";
 
 /**
  * 备份 API helper 测试（T4.5）：downloadBackupApi（GET 同源 fetch、

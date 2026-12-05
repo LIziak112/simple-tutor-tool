@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react";
-import { CompactInkToolbar } from "@/features/ink/CompactInkToolbar";
+import { CompactInkToolbar } from "./CompactInkToolbar";
 
 type PenTool = "pen" | "eraser";
 type NoteToolbarProps = Omit<

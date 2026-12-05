@@ -17,7 +17,7 @@ import {
   fetchLibraryUnits,
   fetchStudentsApi,
   fetchTeacherCourses,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { chooseSelectOption } from "@/test/select-test-utils";
 import AssignmentsPage from "./AssignmentsPage";
@@ -28,8 +28,8 @@ import AssignmentsPage from "./AssignmentsPage";
  * AssignmentEditDialog.test.tsx；API 层 mock（真实接口行为由后端集成覆盖）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchAssignmentsApi: vi.fn(),

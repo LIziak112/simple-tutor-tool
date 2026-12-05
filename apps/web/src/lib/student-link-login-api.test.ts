@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { loginStudentByLinkApi } from "./api";
+import { defaultClientServices } from "@/portals/clients/default-services";
+
+const { loginStudentByLinkApi } = defaultClientServices;
 
 afterEach(() => vi.unstubAllGlobals());
 it("专属链接RPC保留可选AbortSignal与设备头，旧一参调用仍有效", async () => {

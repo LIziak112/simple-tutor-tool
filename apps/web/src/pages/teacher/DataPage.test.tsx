@@ -10,7 +10,7 @@ import {
   downloadTeacherExportCsv,
   fetchStudentsApi,
   fetchTeacherAttemptsApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { localInputToUtcIso } from "@/lib/time";
 import {
   fireEvent,
@@ -29,8 +29,8 @@ import DataPage from "./DataPage";
  * T3.4 增补：「导出 CSV」按钮携带当前筛选（映射口径见 exportCsvParamsOf）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchTeacherAttemptsApi: vi.fn(),

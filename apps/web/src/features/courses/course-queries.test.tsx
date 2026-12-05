@@ -15,7 +15,8 @@ import {
   useUpdateCourse,
 } from "./course-queries";
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   createCourseApi: vi.fn(async () => ({})),
   updateCourseApi: vi.fn(async () => ({})),
   deleteCourseApi: vi.fn(async () => ({})),

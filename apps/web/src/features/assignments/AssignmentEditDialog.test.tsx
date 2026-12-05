@@ -15,7 +15,7 @@ import {
   fetchTeacherAiSettingsApi,
   putAiPolicyOverrideApi,
   updateAssignmentApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { localInputToUtcIso } from "@/lib/time";
 import {
   fireEvent,
@@ -36,8 +36,8 @@ import { AssignmentEditDialog } from "./AssignmentEditDialog";
  * API 层 mock（真实接口行为由后端 assignments.test.ts 集成覆盖）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchAssignmentDetailApi: vi.fn(),

@@ -1,15 +1,10 @@
 import {
-  type MarkRequest,
-  markResponseDataSchema,
-  type MarkResponseData,
   pendingMarkListDataSchema,
   type PendingMarkListData,
   teacherAttemptDetailDataSchema,
   type TeacherAttemptDetailData,
   teacherAttemptListDataSchema,
   type TeacherAttemptListData,
-  teacherAttemptReplayDataSchema,
-  type TeacherAttemptReplayData,
 } from "@tutor/contract";
 import type {
   PendingMarkListParams,
@@ -55,14 +50,6 @@ export function createTeacherRecordsClient(
       `/api/teacher/attempts/${encodeURIComponent(attemptId)}`,
     );
   }
-  function fetchTeacherAttemptReplayApi(
-    attemptId: string,
-  ): Promise<TeacherAttemptReplayData> {
-    return api.request(
-      teacherAttemptReplayDataSchema,
-      `/api/teacher/attempts/${encodeURIComponent(attemptId)}/replay`,
-    );
-  }
   function fetchPendingMarksApi(
     params: PendingMarkListParams,
   ): Promise<PendingMarkListData> {
@@ -76,16 +63,6 @@ export function createTeacherRecordsClient(
           studentId: params.studentId,
         },
       },
-    );
-  }
-  function markResponseApi(
-    responseId: string,
-    request: MarkRequest,
-  ): Promise<MarkResponseData> {
-    return api.request(
-      markResponseDataSchema,
-      `/api/teacher/responses/${encodeURIComponent(responseId)}/mark`,
-      { method: "POST", json: request },
     );
   }
   async function downloadTeacherExportCsv(
@@ -108,9 +85,7 @@ export function createTeacherRecordsClient(
     try {
       res = await fetch(`/api/teacher/export/csv${qs ? `?${qs}` : ""}`);
     } catch {
-      throw new Error(
-        "连不上服务器，请确认后端已启动（pnpm --filter server dev）后重试",
-      );
+      throw new Error("连不上服务器，请检查网络或稍后重试");
     }
     if (!res.ok) await throwShellError(res);
     const filename = deps().filenameFromDisposition(res, "tutor-export.csv");
@@ -119,9 +94,7 @@ export function createTeacherRecordsClient(
   return {
     fetchTeacherAttemptsApi,
     fetchTeacherAttemptDetailApi,
-    fetchTeacherAttemptReplayApi,
     fetchPendingMarksApi,
-    markResponseApi,
     downloadTeacherExportCsv,
   };
 }

@@ -30,7 +30,8 @@ const apiMocks = vi.hoisted(() => ({
   fetchTeacherMe: vi.fn(),
 }));
 
-vi.mock("@/lib/api", () => {
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   class ApiError extends Error {
     code: string;
     status: number;
@@ -41,6 +42,7 @@ vi.mock("@/lib/api", () => {
     }
   }
   return {
+    ...actual,
     ApiError,
     api: {},
     fetchTeacherStatus: apiMocks.fetchTeacherStatus,

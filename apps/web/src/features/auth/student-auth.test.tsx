@@ -2,11 +2,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { StudentMeData } from "@tutor/contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  bindNoteSession,
-  currentNoteSession,
-  resetNoteSession,
-} from "@/features/notes/note-sync";
-import { testClientServices } from "@/test/portal-fixture";
+  bindLearnerSession,
+  currentLearnerSession,
+  getLearnerSessionEpoch,
+} from "@/lib/learner-session-epoch";
 import { act, renderHook, waitFor } from "@/test/render-with-portal";
 import {
   useApplyStudentAuthed,
@@ -15,14 +14,13 @@ import {
 } from "./student-auth";
 
 /**
- * 学生登录/登出的草稿会话接线（T6R.9 增补）：
- * - 登录身份与当前草稿绑定不同 → 立即停旧会话（复审①：堵「换账号后旧待传
- *   用新 Cookie 上传被误打 denied(access) 终态」——旧会话 epoch 失效）；
- * - 同账号重登不重置（队列照常）；登出统一 resetNoteSession。
- * note-sync 用真实模块（会话单例可观察）；API 出网 mock。
+ * 学生登录/登出的学习者会话代际接线：
+ * - 登录身份与当前学习者会话不同 → 立即切换绑定并推进 epoch 代际；
+ * - 同账号重登不推进代际；登出统一解绑会话并推进代际。
  */
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   loginStudentByLinkApi: vi.fn(),
   logoutStudentApi: vi.fn(async () => ({ ok: true })),
   fetchStudentAssignmentsApi: vi.fn(async () => ({ assignments: [] })),
@@ -35,7 +33,7 @@ import {
   fetchStudentCoursesApi,
   fetchStudentLecturesApi,
   loginStudentByLinkApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 
 const linkMock = vi.mocked(loginStudentByLinkApi);
 
@@ -67,57 +65,66 @@ function renderAuthHooks() {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  resetNoteSession();
+  bindLearnerSession(null);
   linkMock.mockReset();
 });
 
 afterEach(() => {
-  resetNoteSession();
+  bindLearnerSession(null);
 });
 
-describe("登录成功路径的草稿会话接线（T6R.9 复审①）", () => {
-  it("登录另一学生：旧绑定立即失效（currentNoteSession → null）", async () => {
-    bindNoteSession(
-      { origin: "https://tutor.example", studentId: ME_A.id },
-      testClientServices,
-    );
+describe("登录成功路径的学习者会话代际接线", () => {
+  it("登录另一学生：推进 epoch 代际并立即切换到新学生", async () => {
+    bindLearnerSession({
+      origin: window.location.origin,
+      studentId: ME_A.id,
+    });
+    const epochBefore = getLearnerSessionEpoch();
     linkMock.mockResolvedValue(ME_B);
     const hooks = renderAuthHooks();
     await act(async () => {
       await hooks.linkLogin.current.mutateAsync("t");
     });
     await waitFor(() => expect(hooks.linkLogin.current.isSuccess).toBe(true));
-    expect(currentNoteSession()).toBeNull(); // 旧会话 epoch 已失效
+    expect(getLearnerSessionEpoch()).toBe(epochBefore + 1);
+    expect(currentLearnerSession()).toEqual({
+      origin: window.location.origin,
+      studentId: ME_B.id,
+    });
   });
 
-  it("同账号重登（专属链接重进）：不重置，队列照常", async () => {
-    bindNoteSession(
-      { origin: "https://tutor.example", studentId: ME_A.id },
-      testClientServices,
-    );
+  it("同账号重登（专属链接重进）：不推进代际，会话维持不变", async () => {
+    bindLearnerSession({
+      origin: window.location.origin,
+      studentId: ME_A.id,
+    });
+    const epochBefore = getLearnerSessionEpoch();
     linkMock.mockResolvedValue(ME_A);
     const hooks = renderAuthHooks();
     await act(async () => {
       await hooks.linkLogin.current.mutateAsync("t");
     });
     await waitFor(() => expect(hooks.linkLogin.current.isSuccess).toBe(true));
-    expect(currentNoteSession()).toEqual({
-      origin: "https://tutor.example",
+    expect(getLearnerSessionEpoch()).toBe(epochBefore);
+    expect(currentLearnerSession()).toEqual({
+      origin: window.location.origin,
       studentId: ME_A.id,
     });
   });
 
-  it("登出成功 → resetNoteSession（会话解绑）", async () => {
-    bindNoteSession(
-      { origin: "https://tutor.example", studentId: ME_A.id },
-      testClientServices,
-    );
+  it("登出成功 → bindLearnerSession(null)（会话解绑并推进代际）", async () => {
+    bindLearnerSession({
+      origin: window.location.origin,
+      studentId: ME_A.id,
+    });
+    const epochBefore = getLearnerSessionEpoch();
     const hooks = renderAuthHooks();
     await act(async () => {
       await hooks.logout.current.mutateAsync();
     });
     await waitFor(() => expect(hooks.logout.current.isSuccess).toBe(true));
-    expect(currentNoteSession()).toBeNull();
+    expect(currentLearnerSession()).toBeNull();
+    expect(getLearnerSessionEpoch()).toBe(epochBefore + 1);
   });
 });
 

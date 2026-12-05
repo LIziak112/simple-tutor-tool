@@ -1,6 +1,6 @@
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { describe, expect, it, vi } from "vitest";
-import { ApiError } from "@/lib/api";
+import { ApiError } from "@/test/api-mock-seam";
 import { fireEvent, render, screen } from "@/test/render-with-portal";
 import { PortalGuard } from "./PortalGuard";
 

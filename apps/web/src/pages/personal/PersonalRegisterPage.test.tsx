@@ -3,7 +3,7 @@ import type { PersonalSessionData } from "@tutor/contract";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiServices } from "@/features/runtime/ports/api-services";
-import { ApiError, fetchTeacherStatus } from "@/lib/api";
+import { ApiError, fetchTeacherStatus } from "@/test/api-mock-seam";
 import { testClientServices } from "@/test/portal-fixture";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import PersonalRegisterPage from "./PersonalRegisterPage";
@@ -16,8 +16,8 @@ import PersonalRegisterPage from "./PersonalRegisterPage";
  * - 服务端 403 INVITE_CODE_INVALID → 原文提示。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return { ...actual, fetchTeacherStatus: vi.fn() };
 });
 

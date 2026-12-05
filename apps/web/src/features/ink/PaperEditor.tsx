@@ -1,6 +1,5 @@
 import type { NoteBackground, QuestionProcessFinish } from "@tutor/contract";
 import { type ReactNode, useEffect, useState } from "react";
-import { NoteToolbar } from "@/features/notes/NoteToolbar";
 import type {
   InkChangeReason,
   InkDoc,
@@ -10,6 +9,7 @@ import type {
 } from "./engine/ink-engine";
 import { InkPad, SessionPrefToggleButton } from "./InkPad";
 import { useInkProfileSelection } from "./ink-profile-store";
+import { NoteToolbar } from "./NoteToolbar";
 
 /** 草稿与正式作答共用纸面和工具栏，正文由调用方各自保存。 */
 export function PaperEditor({

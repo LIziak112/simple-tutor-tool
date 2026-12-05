@@ -1,13 +1,13 @@
 import type { StudentAssignment } from "@tutor/contract";
 import { beforeEach, expect, it, vi } from "vitest";
-import { ApiError, fetchStudentAssignmentsApi } from "@/lib/api";
+import { ApiError, fetchStudentAssignmentsApi } from "@/test/api-mock-seam";
 import { fireEvent, screen, waitFor, within } from "@/test/render-with-portal";
 import { chooseSelectOption } from "@/test/select-test-utils";
 import { renderWithStudentRoutes } from "@/test/student-routes";
 import StudentAssignmentsPage from "./StudentAssignmentsPage";
 
-vi.mock("@/lib/api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/api")>()),
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   fetchStudentAssignmentsApi: vi.fn(),
 }));
 const mock = vi.mocked(fetchStudentAssignmentsApi);

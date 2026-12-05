@@ -6,7 +6,7 @@ import {
   createAdminTeacherApi,
   disableAdminTeacherApi,
   fetchAdminTeachers,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { AdminTeachersPage } from "./AdminTeachersPage";
 
@@ -26,8 +26,8 @@ const apiMocks = vi.hoisted(() => ({
   fetchTeacherMe: vi.fn(),
 }));
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchAdminTeachers: apiMocks.fetchAdminTeachers,
@@ -273,7 +273,7 @@ describe("AdminTeachersPage 创建教师（§4.4 初始密码一次性展示）"
   });
 
   it("重名（409 TEACHER_LOGIN_EXISTS）在弹层内提示", async () => {
-    const { ApiError } = await import("@/lib/api");
+    const { ApiError } = await import("@/test/api-mock-seam");
     apiMocks.fetchAdminTeachers.mockResolvedValue({ teachers: [] });
     apiMocks.createAdminTeacherApi.mockRejectedValue(
       new ApiError("TEACHER_LOGIN_EXISTS", "登录名已被使用，请换一个", 409),

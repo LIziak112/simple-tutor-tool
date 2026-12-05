@@ -3,7 +3,7 @@ import type { ImportPreviewData } from "@tutor/contract";
 import { Suspense } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
-import { commitImport, previewImport } from "@/lib/api";
+import { commitImport, previewImport } from "@/test/api-mock-seam";
 import {
   act,
   fireEvent,
@@ -42,8 +42,8 @@ vi.mock("@/features/markdown/RichMarkdown", async () => {
     }),
   };
 });
-vi.mock("@/lib/api", async (original) => ({
-  ...(await original<typeof import("@/lib/api")>()),
+vi.mock("@/test/api-mock-seam", async (original) => ({
+  ...(await original<typeof import("@/test/api-mock-seam")>()),
   previewImport: vi.fn(),
   commitImport: vi.fn(),
 }));

@@ -1,6 +1,6 @@
 import type { LessonLandingData } from "@tutor/contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchLessonLandingApi } from "@/lib/api";
+import { fetchLessonLandingApi } from "@/test/api-mock-seam";
 import { act, fireEvent, screen, waitFor } from "@/test/render-with-portal";
 import { renderWithStudentRoutes } from "@/test/student-routes";
 import StudentLessonLandingPage from "./StudentLessonLandingPage";
@@ -12,8 +12,8 @@ import StudentLessonLandingPage from "./StudentLessonLandingPage";
  * 越权 403/404 友好引导。API 层 mock（后端行为由 student-lesson.test.ts 覆盖）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchLessonLandingApi: vi.fn(),
@@ -272,7 +272,7 @@ describe("StudentLessonLandingPage", () => {
   });
 
   it("越权 403 友好引导（与 start 同口径）", async () => {
-    const { ApiError } = await import("@/lib/api");
+    const { ApiError } = await import("@/test/api-mock-seam");
     mockedLanding.mockRejectedValue(
       new ApiError("COURSE_ACCESS_DENIED", "你已不在该课程成员中", 403),
     );
@@ -282,7 +282,7 @@ describe("StudentLessonLandingPage", () => {
   });
 
   it("不可见 404：讲练还没有开放 + 返回讲义列表引导", async () => {
-    const { ApiError } = await import("@/lib/api");
+    const { ApiError } = await import("@/test/api-mock-seam");
     mockedLanding.mockRejectedValue(
       new ApiError("NOT_FOUND", "没有找到该内容", 404),
     );

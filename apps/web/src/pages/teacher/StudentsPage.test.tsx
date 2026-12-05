@@ -16,7 +16,7 @@ import {
   resetStudentLinkApi,
   resetStudentPasswordApi,
   updateStudentApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { copyText } from "@/lib/copy";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import StudentsPage from "./StudentsPage";
@@ -28,8 +28,8 @@ import StudentsPage from "./StudentsPage";
  * T2A.4：mock 课程列表（所在课程列 / 新增可选课程 / 管理课程的数据源）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchStudentsApi: vi.fn(),
@@ -336,7 +336,7 @@ describe("StudentsPage 新增学生", () => {
   });
 
   it("登录名重复（409 LOGIN_NAME_TAKEN）显示可指导的中文提示", async () => {
-    const { ApiError } = await import("@/lib/api");
+    const { ApiError } = await import("@/test/api-mock-seam");
     mockedCreate.mockRejectedValue(
       new ApiError("LOGIN_NAME_TAKEN", "登录名已被使用，请换一个", 409),
     );

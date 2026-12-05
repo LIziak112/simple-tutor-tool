@@ -11,12 +11,12 @@ import {
   fetchTeacherAiSettingsApi,
   saveTeacherAiPromptsApi,
   saveTeacherAiSettingsApi,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { TeacherAiSettingsPanel } from "./TeacherAiSettingsPanel";
 
-vi.mock("@/lib/api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/api")>()),
+vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
   fetchTeacherAiPromptsApi: vi.fn(),
   fetchTeacherAiSettingsApi: vi.fn(),
   saveTeacherAiPromptsApi: vi.fn(),

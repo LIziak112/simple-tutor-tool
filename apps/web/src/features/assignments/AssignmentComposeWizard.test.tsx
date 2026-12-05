@@ -19,7 +19,7 @@ import {
   fetchLibraryUnits,
   fetchStudentsApi,
   fetchTeacherCourses,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import { localInputToUtcIso } from "@/lib/time";
 import {
   act,
@@ -44,8 +44,8 @@ import { AssignmentComposeWizard } from "./AssignmentComposeWizard";
  * 与选择器行标签会同时命中模糊匹配——凡涉及单元行一律 within(列表) 精确取。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchTeacherCourses: vi.fn(),

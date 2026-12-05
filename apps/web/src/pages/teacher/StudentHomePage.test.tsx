@@ -13,7 +13,7 @@ import {
   fetchStudentReports,
   fetchTeacherAttemptsApi,
   fetchTeacherCourses,
-} from "@/lib/api";
+} from "@/test/api-mock-seam";
 import {
   act,
   fireEvent,
@@ -32,8 +32,8 @@ import StudentHomePage from "./StudentHomePage";
  * 测试随之删除；不再需要 echarts 桩）。
  */
 
-vi.mock("@/lib/api", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api")>();
+vi.mock("@/test/api-mock-seam", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
   return {
     ...actual,
     fetchAnalyticsStudentApi: vi.fn(),
