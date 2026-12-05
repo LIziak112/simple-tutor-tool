@@ -69,6 +69,16 @@ function fetchInit(signal?: AbortSignal): RequestInit {
   return signal ? { credentials: 'include', signal } : { credentials: 'include' };
 }
 
+function upsertTaskList(list: readonly AiTaskPublic[], updated: AiTaskPublic): readonly AiTaskPublic[] {
+  return list.some((item) => item.id === updated.id)
+    ? list.map((item) => (item.id === updated.id ? updated : item))
+    : [updated, ...list];
+}
+
+function needsInappPolling(task: AiTaskPublic): boolean {
+  return task.channel === 'inapp' && (task.status === 'created' || task.status === 'dispatching');
+}
+
 export function KernelFormalQuestionAiSection({
   runId, questionId, isActive = true, externalDraft, className,
 }: KernelFormalQuestionAiSectionProps) {
@@ -92,17 +102,22 @@ export function KernelFormalQuestionAiSection({
 
   const appliedDraftSeqRef = useRef<number | null>(externalDraft?.seq ?? null);
   const openedIdsRef = useRef<Set<string>>(new Set());
+  const preloadedDetailRef = useRef<{ readonly taskId: string; readonly detail: AiTaskDetailData } | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+
+  const clearPollTimer = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (pollTimerRef.current !== null) {
-        window.clearTimeout(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
+      clearPollTimer();
     };
   }, []);
 
@@ -181,18 +196,12 @@ export function KernelFormalQuestionAiSection({
     );
   }
 
-  function mergeTaskIntoList(updated: AiTaskPublic) {
-    setTasks((prev) =>
-      prev.some((item) => item.id === updated.id)
-        ? prev.map((item) => (item.id === updated.id ? updated : item))
-        : [updated, ...prev],
-    );
-  }
-
+  const mergeTaskIntoList = (updated: AiTaskPublic) => setTasks((prev) => upsertTaskList(prev, updated));
   const urlAiTask = new URLSearchParams(locationSearch).get('aiTask');
 
   useEffect(() => {
     const ac = new AbortController();
+    preloadedDetailRef.current = null;
     setLoading(true);
     setErrorMsg(null);
     setShareInfo(null);
@@ -201,11 +210,29 @@ export function KernelFormalQuestionAiSection({
       try {
         const [st, list] = await Promise.all([fetchStatusApi(ac.signal), listTasksApi(ac.signal)]);
         if (ac.signal.aborted || !mountedRef.current) return;
+        const validUrlTask = urlAiTask && z.uuid().safeParse(urlAiTask).success ? urlAiTask : null;
+        const nextTaskId = validUrlTask ?? list.tasks[0]?.id ?? null;
+        let initialDetail: AiTaskDetailData | null = null;
+        let detailLoadErr: unknown = null;
+        if (nextTaskId) {
+          try {
+            initialDetail = await fetchDetailApi(nextTaskId, ac.signal);
+          } catch (err) {
+            if (isAbortReason(err) || ac.signal.aborted || !mountedRef.current) return;
+            detailLoadErr = err;
+          }
+        }
+        if (ac.signal.aborted || !mountedRef.current) return;
         setStatusData(st);
         if (st.channelDefault) setChannel(st.channelDefault);
-        setTasks(list.tasks);
-        const validUrlTask = urlAiTask && z.uuid().safeParse(urlAiTask).success ? urlAiTask : null;
-        setSelectedTaskId(validUrlTask ?? list.tasks[0]?.id ?? null);
+        setTasks(initialDetail ? upsertTaskList(list.tasks, initialDetail.task) : list.tasks);
+        if (initialDetail && nextTaskId) {
+          preloadedDetailRef.current = { taskId: nextTaskId, detail: initialDetail };
+          setMessages(initialDetail.messages);
+        } else if (detailLoadErr !== null) {
+          setErrorMsg(requestErrorMessage(detailLoadErr, '读取助教回复失败'));
+        }
+        setSelectedTaskId(nextTaskId);
       } catch (err) {
         if (isAbortReason(err) || ac.signal.aborted || !mountedRef.current) return;
         setErrorMsg(requestErrorMessage(err, '加载本题助教状态失败'));
@@ -217,10 +244,7 @@ export function KernelFormalQuestionAiSection({
   }, [attemptId, questionId, urlAiTask]);
 
   useEffect(() => {
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
+    clearPollTimer();
     if (!selectedTaskId) {
       setMessages([]);
       return;
@@ -233,10 +257,7 @@ export function KernelFormalQuestionAiSection({
         if (cancelled || ac.signal.aborted || !mountedRef.current) return;
         mergeTaskIntoList(detail.task);
         setMessages(detail.messages);
-        if (
-          detail.task.channel === 'inapp' &&
-          (detail.task.status === 'created' || detail.task.status === 'dispatching')
-        ) {
+        if (needsInappPolling(detail.task)) {
           pollTimerRef.current = window.setTimeout(() => void loadDetail(), 200);
         }
       } catch (err) {
@@ -244,14 +265,19 @@ export function KernelFormalQuestionAiSection({
         setErrorMsg(requestErrorMessage(err, '读取助教回复失败'));
       }
     };
-    void loadDetail();
+    const preloaded = preloadedDetailRef.current;
+    if (preloaded && preloaded.taskId === selectedTaskId) {
+      preloadedDetailRef.current = null;
+      if (needsInappPolling(preloaded.detail.task)) {
+        pollTimerRef.current = window.setTimeout(() => void loadDetail(), 200);
+      }
+    } else {
+      void loadDetail();
+    }
     return () => {
       cancelled = true;
       ac.abort();
-      if (pollTimerRef.current !== null) {
-        window.clearTimeout(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
+      clearPollTimer();
     };
   }, [selectedTaskId]);
 
@@ -301,6 +327,7 @@ export function KernelFormalQuestionAiSection({
         setQuestionInput('');
         setComposeNew(false);
         setShareInfo(null);
+        setMessages([]);
         mergeTaskIntoList(created);
         setSelectedTaskId(created.id);
         invalidateAiCaches();
@@ -375,7 +402,7 @@ export function KernelFormalQuestionAiSection({
       {tasks.length > 1 ? (
         <div className="flex flex-wrap gap-1.5">
           {tasks.map((t, index) => (
-            <button key={t.id} type="button" onClick={() => { setComposeNew(false); setShareInfo(null); setSelectedTaskId(t.id); }}
+            <button key={t.id} type="button" onClick={() => { setComposeNew(false); setShareInfo(null); setMessages([]); setSelectedTaskId(t.id); }}
               className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
                 selectedTaskId === t.id && !composeNew
                   ? 'border-primary bg-[var(--surface-selected)] text-primary'
@@ -422,17 +449,14 @@ export function KernelFormalQuestionAiSection({
             </div>
           ) : null}
           <div className="max-h-56 space-y-2 overflow-y-auto pt-1 pr-0.5">
-            {messages.length > 0 ? (
-              messages.map((msg) => (
-                <TutorMessageBubble key={msg.id} speaker={msg.role === 'student' ? 'student' : 'assistant'} label={msg.role === 'student' ? '我：' : '助教：'}>
-                  <span className="whitespace-pre-wrap break-words">{msg.contentMd}</span>
-                </TutorMessageBubble>
-              ))
-            ) : (
-              <TutorMessageBubble speaker="student" label="我：">
-                <span className="whitespace-pre-wrap break-words">{activeTask.question}</span>
+            {(messages.length > 0
+              ? messages
+              : [{ id: `fallback:${activeTask.id}`, role: 'student' as const, contentMd: activeTask.question }]
+            ).map((msg) => (
+              <TutorMessageBubble key={msg.id} speaker={msg.role === 'student' ? 'student' : 'assistant'} label={msg.role === 'student' ? '我：' : '助教：'}>
+                <span className="whitespace-pre-wrap break-words">{msg.contentMd}</span>
               </TutorMessageBubble>
-            )}
+            ))}
           </div>
         </div>
       ) : (
