@@ -217,6 +217,7 @@ export class HostBackupService {
     }).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.filename.localeCompare(a.filename)) };
   }
   async restore(bytes: Buffer): Promise<BackupRestoreResult> {
+    if (this.deps.multiKernel.inMemory) invalid('内存数据库实例不支持文件备份恢复。');
     let files: Map<string, Buffer>;
     try { files = await unpackArchive(bytes); } catch (error) { if (error instanceof BackupError) throw error; return invalid('ZIP 无法读取或结构不合法。'); }
     const manifestBytes = files.get('manifest.json'), signature = files.get('manifest.hmac');

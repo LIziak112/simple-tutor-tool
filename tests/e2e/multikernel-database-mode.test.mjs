@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { hashHostPassword } from '../../apps/server/dist/password-auth.js';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
 
 const namespaceId = 'fixture';
@@ -160,21 +161,34 @@ test('file restore is declined before changing an in-memory server', async t => 
     clock: { nowIso: () => nowIso, monotonicMs: () => Date.parse(nowIso) },
   });
   try {
+    const adminPassword = 'StorageFixtureAdmin123!';
+    const saltHex = '11'.repeat(16);
+    const hashHex = hashHostPassword(adminPassword, saltHex);
+    server.handle.app.kernel.store.db.prepare(
+      "INSERT INTO host_accounts (account_id, namespace_id, role, username, display_name, password_salt, password_hash, created_at) VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)"
+    ).run('fixture-admin', namespaceId, 'fixture_admin', 'Fixture Admin', saltHex, hashHex, nowIso);
     const session = server.sessionStore.createSession({
       subjectType: 'teacher', subjectId: 'fixture-admin', namespaceId, nowIso,
     });
-    const call = endpoint => server.app.request(`/api/admin/${endpoint}`, {
-      method: 'POST',
-      headers: { cookie: `tutor_session=${session.token}`, 'x-portal': 'teacher', 'content-type': 'application/json' },
-      body: JSON.stringify({ filename: 'fixture.db' }),
-    });
-    const backup = await call('backup');
-    assert.equal(backup.status, 200, await backup.text());
+    const authHeaders = { cookie: `tutor_session=${session.token}`, 'x-portal': 'teacher' };
+    assert.equal((await server.app.request('http://localhost/api/admin/backup', { method: 'POST', headers: authHeaders })).status, 404);
+    assert.equal((await server.app.request('http://localhost/api/admin/restore', { method: 'POST', headers: authHeaders })).status, 404);
+
+    const backup = await server.app.request('http://localhost/api/teacher/backup/download', { headers: authHeaders });
+    assert.equal(backup.status, 200);
+    const zipBytes = new Uint8Array(await backup.arrayBuffer());
     const liveFiles = fs.readdirSync(dir).sort();
     const incarnation = server.authorityStore.getCurrentIncarnation();
     const generation = server.handle.openGeneration;
 
-    const restore = await call('restore');
+    const form = new FormData();
+    form.set('zip', new File([zipBytes], 'fixture.zip', { type: 'application/zip' }));
+    form.set('password', adminPassword);
+    const restore = await server.app.request('http://localhost/api/teacher/backup/restore', {
+      method: 'POST',
+      headers: authHeaders,
+      body: form,
+    });
     assert.equal(restore.status, 400, await restore.text());
     assert.equal(server.authorityStore.getCurrentIncarnation(), incarnation);
     assert.equal(server.handle.openGeneration, generation);

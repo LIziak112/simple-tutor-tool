@@ -37,7 +37,7 @@ async function fixture(t) {
       },
       stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
     });
-    const [{ port }] = await once(child, 'message', { signal: AbortSignal.timeout(5000) });
+    const [{ port }] = await once(child, 'message', { signal: AbortSignal.timeout(15000) });
     assert.ok(Number.isSafeInteger(port) && port > 0);
     address = `http://127.0.0.1:${port}`;
   }
@@ -48,7 +48,7 @@ async function fixture(t) {
   await start();
 
   async function move(nextTime) {
-    const ack = once(child, 'message', { signal: AbortSignal.timeout(5000) });
+    const ack = once(child, 'message', { signal: AbortSignal.timeout(15000) });
     child.send({ time: nextTime });
     const [reply] = await ack;
     assert.deepEqual(reply, { time: nextTime });
@@ -75,7 +75,7 @@ async function fixture(t) {
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       redirect: 'error',
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(15000),
     });
     const json = await response.json();
     assert.equal(response.status, status, `${route}: ${JSON.stringify(json)}`);

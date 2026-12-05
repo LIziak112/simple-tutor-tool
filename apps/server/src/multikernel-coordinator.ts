@@ -59,6 +59,7 @@ type MultiKernelCoordinatorDeps = {
 };
 
 export interface MultiKernelHostBundle {
+  readonly inMemory: boolean;
   readonly authorityStore: SqliteAuthorityStore;
   readonly annotationStore: SqliteAnnotationStore;
   readonly cognitiveStore: SqliteCognitiveStore;
@@ -494,6 +495,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
   });
 
   return {
+    inMemory,
     authorityStore,
     annotationStore,
     cognitiveStore,
