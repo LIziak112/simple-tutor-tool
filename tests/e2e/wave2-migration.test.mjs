@@ -1,253 +1,55 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
-import { randomUUID, scryptSync } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import Database from 'better-sqlite3';
-import { toKernelSafeId } from '@ownclass/plugins';
 import { serializeKernelInkDoc } from '@tutor/contract';
-
-const teacherId = '20000000-0000-4000-8000-000000000001';
-const learnerId = '20000000-0000-4000-8000-000000000002';
-const password = 'Synthetic-only-123!';
-const loginToken = 'wave2-synthetic-student-token';
-const at = time => `2026-11-28T${time}:00.000Z`;
-const startedAt = at('10:00');
-const submittedAt = at('10:08');
-const courseId = n => `22400000-0000-4000-8000-00000000000${n}`;
-const paperId = n => `20200000-0000-4000-8000-000000000${String(n).padStart(3, '0')}`;
-const choice = (id, stem, correct = 'A', options = ['甲', '乙']) => ({
-  id, stemMd: stem, type: 'choice', difficulty: 1, hintCount: 0, knowledge: [], options: options.map(text => ({ text })),
-  sourceMd: `::::question{id="${id}" type=choice difficulty=1}\n${stem}\n- [${correct === 'A' ? 'x' : ' '}] ${options[0]}\n- [${correct === 'B' ? 'x' : ' '}] ${options[1]}\n::::`,
-});
-const openQuestion = id => ({
-  id, stemMd: `作答 ${id}`, type: 'solve', difficulty: 1, hintCount: 0, knowledge: [],
-  sourceMd: `::::question{id="${id}" type=solve difficulty=1}\n作答 ${id}\n\n:::answer\n4\n:::\n::::`,
-});
-const correct = { auto_correct: 1, final_correct: 1 };
-const response = (question, answer = 'A', fields = {}) => ({ question, answer, ...fields });
-
-function sourceFixture(source, onlyPapers) {
-  fs.mkdirSync(source);
-  const db = new Database(path.join(source, 'tutor.db'));
-  db.exec(`
-    CREATE TABLE teachers (id, login_name, password_hash, created_at);
-    CREATE TABLE students (id, teacher_id, display_name, link_token, link_enabled, password_enabled, created_at);
-    CREATE TABLE library_folders (id, teacher_id, name, "order", created_at);
-    CREATE TABLE courses (id, teacher_id, title, description, "order", created_at, archived_at);
-    CREATE TABLE course_students (course_id, student_id, joined_at);
-    CREATE TABLE lectures (id, teacher_id, title, "order", markdown);
-    CREATE TABLE units (id, teacher_id, title, "order", updated_at, deleted_at, lecture_id);
-    CREATE TABLE questions (id, teacher_id, unit_id, "order", source_md, deleted_at);
-    CREATE TABLE course_items (id, course_id, item_type, ref_id, title, "order", visible, created_at, parent_id);
-    CREATE TABLE assignments (id, teacher_id, course_id, unit_id, title, created_at, answer_release, due_at, allow_per_question_feedback, allow_redo);
-    CREATE TABLE assignment_units (assignment_id, unit_id, "order");
-    CREATE TABLE assignment_students (assignment_id, student_id, added_at, removed_at);
-    CREATE TABLE attempts (id, student_id, source_type, assignment_id, course_id, unit_id, started_at, submitted_at, last_activity_at,
-      status, feedback_mode, attempt_no, deadline_at, time_limit_sec, grace_period_sec);
-    CREATE TABLE responses (id, attempt_id, question_id, unit_id, question_snapshot_json, answer_json, answered, submitted_at,
-      grading_policy, auto_correct, final_correct, teacher_mark, teacher_comment, self_review_verdict, self_review_revision, self_review_at, answer_revision, question_version);
-    CREATE TABLE memos (id, deleted_at, student_id, seq);
-  `);
-  const insert = (table, fields) => {
-    const columns = Object.keys(fields).map(key => `"${key}"`).join(', ');
-    db.prepare(`INSERT INTO ${table} (${columns}) VALUES (${Object.keys(fields).map(() => '?').join(', ')})`).run(...Object.values(fields));
-  };
-  const salt = '00112233445566778899aabbccddeeff';
-  const key = scryptSync(password, Buffer.from(salt, 'hex'), 64).toString('hex');
-  insert('teachers', { id: teacherId, login_name: 'wave2_teacher', password_hash: `scrypt$16384$8$1$${salt}$${key}`, created_at: startedAt });
-  insert('students', { id: learnerId, teacher_id: teacherId, display_name: 'Wave 2 learner', link_token: loginToken, link_enabled: 1, password_enabled: 0, created_at: startedAt });
-  for (const [n, title, order, archived] of [[2, '第二门', 2, false], [1, '第一门', 1, false], [3, '归档课', 0, true], [4, 'Zeta', 3, false], [5, 'Alpha', 3, false], [6, '非成员课程', 0, false]]) {
-    insert('courses', { id: courseId(n), teacher_id: teacherId, title, description: '', order, archived_at: archived ? startedAt : null,
-      created_at: at(`09:0${n === 2 ? 0 : n + 1}`) });
-    if (n !== 6) insert('course_students', { course_id: courseId(n), student_id: learnerId, joined_at: startedAt });
-  }
-  function attempt(id, unitId, responses, fields = {}) {
-    if (onlyPapers && !onlyPapers.includes(id)) return;
-    const data = { id, student_id: learnerId, source_type: 'assignment', assignment_id: id, course_id: null, unit_id: unitId,
-      started_at: startedAt, submitted_at: submittedAt, last_activity_at: submittedAt, status: 'submitted', feedback_mode: 'after_attempt', attempt_no: 1, ...fields };
-    insert('attempts', data);
-    responses.forEach(({ question, answer, ...facts }, row) => {
-      const typedAnswer = answer === null ? null : question.type === 'choice'
-        ? { kind: 'choice', index: answer.charCodeAt(0) - 65 } : { kind: 'final', finalAnswer: answer };
-      insert('responses', { id: `${id}-${row}`, attempt_id: id, question_id: question.id, unit_id: unitId,
-        question_snapshot_json: JSON.stringify(question), answer_json: typedAnswer === null ? null : JSON.stringify(typedAnswer), answered: Number(answer !== null),
-        submitted_at: null, grading_policy: 'auto', auto_correct: null, final_correct: null, teacher_mark: null,
-        teacher_comment: null, self_review_verdict: null, self_review_revision: 0, self_review_at: null, answer_revision: 1, question_version: 3, ...facts });
-    });
-  }
-  function assignment(n, name, current, historical, { attemptFields, retired = [], release = 'on_submit' } = {}) {
-    const id = paperId(n);
-    const unitId = `wave2_u${n}`;
-    insert('units', { id: unitId, teacher_id: teacherId, title: `Wave2 unit ${n}`, order: n, updated_at: at('10:15'), deleted_at: null });
-    [...current, ...retired].forEach((q, order) => insert('questions', { id: q.id, teacher_id: teacherId, unit_id: unitId, order,
-      source_md: q.sourceMd, deleted_at: order < current.length ? null : at('10:15') }));
-    insert('assignments', { id, teacher_id: teacherId, unit_id: unitId, title: name, created_at: startedAt,
-      answer_release: release, due_at: release === 'after_due' ? at('11:00') : null, allow_per_question_feedback: 1, allow_redo: 1 });
-    insert('assignment_units', { assignment_id: id, unit_id: unitId, order: 0 });
-    insert('assignment_students', { assignment_id: id, student_id: learnerId, added_at: startedAt });
-    attempt(id, unitId, historical, attemptFields);
-  }
-  const old = choice('same_id', '一加一', 'A', ['二', '三']);
-  old.sourceMd = old.sourceMd.replace('id="same_id" ', '');
-  const newer = choice('same_id', '一加二', 'B', ['二', '三']);
-  const stable = choice('stable', '没改题', 'A');
-  const retired = choice('retired_only', '退役原题', 'A');
-  const replacement = choice('new_only', '未作答的新题', 'B');
-  assignment(1, '同号改题', [newer], [response(old, 'A', correct)]);
-  assignment(2, '未改对照', [stable], [response(stable, 'A', correct)]);
-  assignment(3, '同位换题', [replacement], [response(retired, 'A', correct)], { retired: [retired] });
-  assignment(4, '首插调序', [choice('inserted', '首插题', 'B'), replacement, stable], [
-    response(retired, 'A', correct), response(stable, 'A', correct),
-  ], { retired: [retired] });
-  assignment(5, '缺快照', [newer], [response(old, 'A', { ...correct, question_snapshot_json: null })]);
-  assignment(6, '坏快照', [newer], [response(old, 'A', { ...correct, question_snapshot_json: '{}' })]);
-  const collisionA = choice('故意冲突', '冲突的原始号');
-  const collisionB = choice(toKernelSafeId(collisionA.id, 'q'), '冲突的规范化号');
-  assignment(7, 'ID 规范化碰撞', [collisionB], [response(collisionA, 'A', correct), response(collisionB, 'A', correct)]);
-  const inFlight = { status: 'draft', submitted_at: null, last_activity_at: at('10:03') };
-  assignment(8, '限时旧卷', [stable], [response(stable, 'A')], {
-    attemptFields: { ...inFlight, deadline_at: at('10:05'), time_limit_sec: 300 },
-  });
-  assignment(9, '不限时对照', [stable], [response(stable, null)], { attemptFields: inFlight });
-  assignment(10, '须教师批改', [openQuestion('m1'), openQuestion('m2')], [
-    response(openQuestion('m1'), '4', { grading_policy: 'manual_only' }),
-    response(openQuestion('m2'), '5', { grading_policy: 'manual_only' }),
-  ]);
-  const self = { grading_policy: 'reference_self' };
-  const selfCorrect = { ...self, self_review_verdict: 'correct', self_review_at: at('10:09'), self_review_revision: 2 };
-  const teacherCorrect = { grading_policy: 'manual_only', teacher_mark: 'correct', teacher_comment: '论据充分', final_correct: 1 };
-  assignment(11, '自评', ['s1', 's2', 's3'].map(openQuestion), [
-    response(openQuestion('s1'), '已自评', selfCorrect), response(openQuestion('s2'), '待自评', self),
-    response(openQuestion('s3'), '已批', teacherCorrect),
-  ]);
-  assignment(12, '晚公布自评', ['s4', 's5'].map(openQuestion), [
-    response(openQuestion('s4'), '覆盖', { ...selfCorrect, teacher_mark: 'wrong', teacher_comment: '暂不公布', final_correct: 0 }),
-    response(openQuestion('s5'), '从未自评', self),
-  ], { release: 'after_due' });
-  assignment(13, '待公布教师意见', [stable, openQuestion('m3')], [
-    response(stable, 'B', { auto_correct: 0, ...teacherCorrect, grading_policy: 'auto', teacher_comment: '暂不公布的论据' }),
-    response(openQuestion('m3'), '未批', { grading_policy: 'manual_only' }),
-  ], { release: 'after_due' });
-  const conflicted = choice('conflict', '冲突题干甲');
-  const conflictingDsl = choice('conflict', '冲突题干乙');
-  assignment(14, '同号题干快照冲突', [conflictingDsl], [
-    response({ ...conflicted, sourceMd: conflictingDsl.sourceMd }, 'A', correct),
-  ]);
-  assignment(15, '整个卷都缺少冻结行', [newer], []);
-  const shortGrace = { ...inFlight, time_limit_sec: 300, grace_period_sec: 20 };
-  assignment(16, '截止前未保存的题', [stable], [response(stable, null, { answer_revision: 0 })], { attemptFields: shortGrace });
-  const legacyStem = `${stable.stemMd}\r\n- [x] 甲\r\n- [ ] 乙`;
-  assignment(17, '冻结判定和参考项不同', [stable], [response({ ...stable, stemMd: legacyStem }, 'B', correct)]);
-  const otherCollision = choice('第二组碰撞', '另一组原始号');
-  const otherNormalized = choice(toKernelSafeId(otherCollision.id, 'q'), '另一组规范化号');
-  const collisions = [collisionA, collisionB, otherCollision, otherNormalized];
-  assignment(20, '两个独立冲突组', [stable], collisions.map(q => response(q, 'A', correct)));
-  assignment(21, '二十秒宽限', [stable], [response(stable)], { attemptFields: shortGrace });
-  assignment(22, '零秒宽限', [stable], [response(stable)], { attemptFields: { ...shortGrace, grace_period_sec: 0 } });
-  assignment(23, '无旧响应且未保存', [stable], [], { attemptFields: shortGrace });
-  assignment(24, '无旧响应但截止前保存', [stable], [], { attemptFields: shortGrace });
-  assignment(25, '截止前保存手写', [openQuestion('timed_ink')], [], { attemptFields: shortGrace });
-  attempt('old-wrong-practice', null, [
-    response(choice('draft_only', '仅草稿'), 'A', { answer_revision: 4 }),
-    response(choice('submitted_only', '已交题'), 'A', { ...correct, submitted_at: at('10:02') }),
-    response(choice('blank_only', '空白题'), null, { answer_revision: 0 }),
-  ], { ...inFlight, source_type: 'wrong', assignment_id: null, feedback_mode: 'per_question' });
-  for (const [index, ref] of [2, 1].entries()) insert('course_items', {
-    id: `22400000-0000-4000-8000-00000000001${index}`, course_id: courseId(1), item_type: 'unit',
-    ref_id: `wave2_u${ref}`, title: `Unit ${ref}`, order: index, visible: 1, created_at: startedAt,
-  });
-  db.close();
-}
-
-const server = `
-import fs from 'node:fs';
-import path from 'node:path';
-import { createServer } from 'node:http';
-import { getRequestListener } from '@hono/node-server';
-import { createOwnClassV3Server } from './apps/server/dist/v3-app.js';
-const data = process.env.OWNCLASS_DATA_DIR;
-process.env.OWNCLASS_SECRET_KEY = fs.readFileSync(path.join(data, 'secret.key'), 'utf8').trim();
-const nowIso = () => fs.readFileSync(process.env.WAVE2_TEST_CLOCK, 'utf8');
-const app = createOwnClassV3Server({
-  databasePath: path.join(data, 'ownclass.db'), blobDir: path.join(data, 'blobs'), backupDir: path.join(data, 'backups'),
-  sharedDir: path.join(data, 'shared'), clock: { nowIso, monotonicMs: () => Date.parse(nowIso()) },
-});
-const http = createServer(getRequestListener(app.app.fetch));
-http.listen(0, '127.0.0.1', () => process.stdout.write(String(http.address().port) + '\\n'));
-process.once('message', () => http.close(() => { app.close(); process.exit(0); }));
-`;
+import { createV3TestServer } from '../harness/in-process-v3-server.mjs';
+import {
+  WAVE2_LEARNER_ID as learnerId,
+  WAVE2_LOGIN_TOKEN as loginToken,
+  WAVE2_PASSWORD as password,
+  prepareMigratedWorkspace,
+  seedWave2LegacySource,
+  wave2At as at,
+  wave2CourseId as courseId,
+  wave2PaperId as paperId,
+} from '../harness/legacy-migration-fixture.mjs';
 
 async function fixture(t, onlyPapers) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-wave2-'));
-  const source = path.join(dir, 'source');
-  const target = path.join(dir, 'target');
-  const time = path.join(dir, 'clock');
-  const env = { ...process.env, OWNCLASS_DATA_DIR: target, WAVE2_TEST_CLOCK: time };
-  delete env.OWNCLASS_SECRET_KEY;
-  const tick = date => fs.writeFileSync(time, date);
-  tick(at('10:20'));
-  let proc;
-  let base;
-  let sc;
-  let tc;
-  async function stop() {
-    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
-    const exit = once(proc, 'exit');
-    proc.send('close');
-    assert.deepEqual(await exit, [0, null]);
-  }
-  t.after(async () => { try { await stop(); } finally { fs.rmSync(dir, { recursive: true, force: true }); } });
-  sourceFixture(source, onlyPapers?.map(paperId));
-  const migrate = (destination = target) => spawnSync(process.execPath,
-    ['scripts/migrate-v2-to-v3.mjs', '--source', source, '--target', destination],
-    { encoding: 'utf8', env: { ...env, OWNCLASS_DATA_DIR: destination } });
-  const migrated = migrate();
-  assert.equal(migrated.signal, null);
-  assert.ok(fs.existsSync(path.join(target, 'migration-reconciliation.json')), migrated.stderr || migrated.stdout);
-  const report = JSON.parse(fs.readFileSync(path.join(target, 'migration-reconciliation.json'), 'utf8'));
-  fs.renameSync(source, path.join(dir, 'offline'));
-  async function http(role, url, data, { status = 200, method = data === undefined ? 'GET' : 'POST' } = {}) {
-    const cookie = role === 'teacher' ? tc : role === 'student' ? sc : undefined;
-    const r = await fetch(base + url, { method, headers: { ...(cookie ? { cookie, 'x-portal': role } : {}), 'content-type': 'application/json' },
-      ...(data === undefined ? {} : { body: JSON.stringify(data) }) });
-    const body = await r.json();
-    assert.equal(r.status, status, url + ' ' + JSON.stringify(body));
-    if (!role) return r.headers.get('set-cookie')?.split(';')[0];
-    return body.data ?? body.value ?? body;
-  }
-  async function restart(data = target) {
-    await stop();
-    tc = undefined;
-    sc = undefined;
-    proc = spawn(process.execPath, ['--input-type=module', '-e', server], {
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: { ...env, OWNCLASS_DATA_DIR: data },
-    });
-    let stderr = '';
-    proc.stderr.setEncoding('utf8').on('data', data => { stderr += data; });
-    const port = await Promise.race([
-      once(proc.stdout, 'data').then(([data]) => String(data).trim()),
-      once(proc, 'exit').then(() => { throw new Error(stderr || 'test server exited'); }),
-    ]);
-    assert.match(port, /^\d+$/);
-    base = `http://127.0.0.1:${port}`;
-    sc = await http(null, '/api/auth/student-link-login', { loginToken });
-    tc = await http(null, '/api/public/teacher/login', { loginName: 'wave2_teacher', password });
-    assert.ok(tc && sc);
-  }
-  await restart();
-  const student = (...args) => http('student', ...args);
-  const teacher = (...args) => http('teacher', ...args);
+  let currentIso = at('10:20');
+  const tick = (date) => {
+    currentIso = date;
+  };
+  const ws = prepareMigratedWorkspace({
+    prefix: 'ownclass-wave2-',
+    templateKey: 'wave2-default',
+    useGolden: onlyPapers == null,
+    seedSource: (src) => seedWave2LegacySource(src, onlyPapers?.map(paperId)),
+  });
+  const srv = createV3TestServer({
+    initialDataDir: ws.target,
+    clock: { nowIso: () => currentIso, monotonicMs: () => Date.parse(currentIso) },
+    accounts: [
+      { role: 'student', portal: 'student', loginPath: '/api/auth/student-link-login', body: { loginToken } },
+      { role: 'teacher', portal: 'teacher', loginPath: '/api/public/teacher/login', body: { loginName: 'wave2_teacher', password } },
+    ],
+  });
+  t.after(async () => {
+    try {
+      await srv.stop();
+    } finally {
+      ws.cleanup();
+    }
+  });
+  await srv.restart();
+
+  const { http, student, teacher, restart } = srv;
   const records = async () => (await student('/api/student/records')).records;
-  const record = async n => (await records()).find(r => r.assignmentId === paperId(n));
-  const detail = row => teacher(`/api/teacher/attempts/${row.attemptId}`);
-  const boot = async runId => student(`/api/kernel/runs/${runId}/bootstrap`);
-  const view = runId => student(`/api/kernel/runs/${runId}/view`);
+  const record = async (n) => (await records()).find((r) => r.assignmentId === paperId(n));
+  const detail = (row) => teacher(`/api/teacher/attempts/${row.attemptId}`);
+  const boot = async (runId) => student(`/api/kernel/runs/${runId}/bootstrap`);
+  const view = (runId) => student(`/api/kernel/runs/${runId}/view`);
   const verdict = async (role, runId, projected, value, options = {}) => {
-    const delivery = projected.attempts.flatMap(a => a.deliveries).at(-1);
+    const delivery = projected.attempts.flatMap((a) => a.deliveries).at(-1);
     const { slotId } = delivery.entries[0];
     return http(role, `/api/kernel/runs/${runId}/commands`, {
       kind: 'record_verdict', action: 'assert', lane: 'manual', expectedRevision: 'append_only',
@@ -255,31 +57,29 @@ async function fixture(t, onlyPapers) {
       outcome: value, ...options.details,
     }, { status: options.status ?? 200 });
   };
-  const assignment = n => student(`/api/student/assignments/${paperId(n)}/session`);
+  const assignment = (n) => student(`/api/student/assignments/${paperId(n)}/session`);
   const open = (n, options) => student(`/api/student/assignments/${paperId(n)}/attempt`, options);
   const submit = (n, runId) => student(`/api/student/assignments/${paperId(n)}/submit`, { runId });
   const delivery = (runId, node, data = 'A', options) => student(`/api/kernel/runs/${runId}/commands`, {
     kind: 'submit_delivery', operationId: randomUUID(), runId, nodeId: node.nodeId, attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
     entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: data } }],
   }, options);
-  const repeat = () => {
-    const second = path.join(dir, 'target-repeat');
-    fs.renameSync(path.join(dir, 'offline'), source);
-    try { const result = migrate(second); assert.ok(fs.existsSync(path.join(second, 'migration-reconciliation.json')), result.stderr); return second; }
-    finally { fs.renameSync(source, path.join(dir, 'offline')); }
+
+  return {
+    tick, restart, repeat: ws.repeat, report: ws.report, migrationExit: ws.result.status,
+    student, teacher, records, record, detail, view, boot, assignment, open, submit, delivery, verdict,
   };
-  return { tick, restart, repeat, report, migrationExit: migrated.status, student, teacher, records, record, detail, view, boot, assignment, open, submit, delivery, verdict };
 }
 
 function nodesByQuestion(boot) {
-  return Object.fromEntries(boot.spec.nodes.flatMap(node => {
-    const ref = node.slots.find(slot => slot.itemRef)?.itemRef;
-    const item = boot.publicItems.find(item => ref && item.itemId === ref.itemId && item.version === ref.version);
+  return Object.fromEntries(boot.spec.nodes.flatMap((node) => {
+    const ref = node.slots.find((slot) => slot.itemRef)?.itemRef;
+    const item = boot.publicItems.find((candidate) => ref && candidate.itemId === ref.itemId && candidate.version === ref.version);
     return item?.publicPayload?.id ? [[item.publicPayload.id, { node, item }]] : [];
   }));
 }
 
-test('#204 restored deadline, unlimited and native timed control', async t => {
+test('#204 restored deadline, unlimited and native timed control', async (t) => {
   const f = await fixture(t);
   const old = (await f.assignment(8)).attempt;
   const unlimited = (await f.assignment(9)).attempt;
@@ -321,19 +121,19 @@ test('#204 restored deadline, unlimited and native timed control', async t => {
   assert.equal((await f.view(untouched.runId)).nodes[untouchedNode.nodeId].attempts?.length ?? 0, 0);
 });
 
-test('#224 migrated native course order, ties, archives and membership', async t => {
+test('#224 migrated native course order, ties, archives and membership', async (t) => {
   const f = await fixture(t);
-  const visible = async () => (await f.student('/api/student/courses')).courses.map(c => c.name);
+  const visible = async () => (await f.student('/api/student/courses')).courses.map((c) => c.name);
   const expected = ['第一门', '第二门', 'Alpha', 'Zeta'];
   assert.deepEqual(await visible(), expected);
   const first = await f.teacher(`/api/teacher/courses/${courseId(1)}`);
-  assert.deepEqual(first.items.map(item => [item.title, item.order]), [['Unit 2', 0], ['Unit 1', 1]]);
+  assert.deepEqual(first.items.map((item) => [item.title, item.order]), [['Unit 2', 0], ['Unit 1', 1]]);
   const visibleItems = (await f.student(`/api/student/courses/${courseId(1)}`)).items;
-  assert.deepEqual(visibleItems.map(item => item.order), [0, 1]);
+  assert.deepEqual(visibleItems.map((item) => item.order), [0, 1]);
   const checkTeacher = async () => {
     const { courses } = await f.teacher('/api/teacher/courses');
-    assert.deepEqual(courses.filter(c => c.memberIds.includes(learnerId)).map(c => c.name), await visible());
-    assert.equal(courses.find(c => c.name === '第一门').order, 1);
+    assert.deepEqual(courses.filter((c) => c.memberIds.includes(learnerId)).map((c) => c.name), await visible());
+    assert.equal(courses.find((c) => c.name === '第一门').order, 1);
   };
   await checkTeacher();
   const second = await f.teacher('/api/teacher/courses', { title: 'Native Second', order: 9 }, { status: 201 });
@@ -349,26 +149,26 @@ test('#224 migrated native course order, ties, archives and membership', async t
   await checkTeacher();
 });
 
-test('#200 saved/turned in/blank and a whole submitted paper', async t => {
+test('#200 saved/turned in/blank and a whole submitted paper', async (t) => {
   const f = await fixture(t);
-  const wrong = (await f.records()).find(r => r.sourceType === 'wrong');
+  const wrong = (await f.records()).find((r) => r.sourceType === 'wrong');
   assert.ok(wrong);
-  const getDraftUrl = async runId => {
+  const getDraftUrl = async (runId) => {
     const { node } = nodesByQuestion(await f.boot(runId)).draft_only;
     return `/api/kernel/runs/${runId}/answer-drafts/${node.nodeId}/${node.slots[0].slotId}`;
   };
   async function compare(runId, expectedDraft) {
     const nodes = nodesByQuestion(await f.boot(runId));
     const view = await f.view(runId);
-    const states = ['draft_only', 'submitted_only', 'blank_only'].map(id => view.nodes[nodes[id].node.nodeId]);
-    assert.deepEqual(states.map(n => [n.attempts?.flatMap(a => a.deliveries).length ?? 0, n.completed]), [[0, false], [1, true], [0, false]]);
+    const states = ['draft_only', 'submitted_only', 'blank_only'].map((id) => view.nodes[nodes[id].node.nodeId]);
+    assert.deepEqual(states.map((n) => [n.attempts?.flatMap((a) => a.deliveries).length ?? 0, n.completed]), [[0, false], [1, true], [0, false]]);
     assert.equal(states[0].feedback?.verdictFields?.outcome, undefined);
     assert.equal(states[1].feedback?.verdictFields?.outcome, 'correct');
     assert.deepEqual(await f.student(await getDraftUrl(runId)), expectedDraft);
     const whole = await f.record(2);
     const wholeNode = nodesByQuestion(await f.boot(whole.runId)).stable.node;
     assert.equal(whole.score, 100);
-    assert.equal((await f.view(whole.runId)).nodes[wholeNode.nodeId].attempts.flatMap(a => a.deliveries).length, 1);
+    assert.equal((await f.view(whole.runId)).nodes[wholeNode.nodeId].attempts.flatMap((a) => a.deliveries).length, 1);
   }
   await compare(wrong.runId, { revision: 4, value: JSON.stringify({ kind: 'choice', index: 0 }) });
   const draftUrl = await getDraftUrl(wrong.runId);
@@ -378,13 +178,13 @@ test('#200 saved/turned in/blank and a whole submitted paper', async t => {
   await f.restart();
   await compare(wrong.runId, { revision: 5, value: 'B' });
   await f.restart(f.repeat());
-  const replayed = (await f.records()).find(r => r.sourceType === 'wrong');
+  const replayed = (await f.records()).find((r) => r.sourceType === 'wrong');
   await compare(replayed.runId, { revision: 4, value: JSON.stringify({ kind: 'choice', index: 0 }) });
   await f.restart();
   await compare(wrong.runId, { revision: 5, value: 'B' });
 });
 
-test('#202 same ID retains original frozen version and score; current version stays current', async t => {
+test('#202 same ID retains original frozen version and score; current version stays current', async (t) => {
   const f = await fixture(t);
   const changed = await f.record(1);
   const control = await f.record(2);
@@ -404,12 +204,12 @@ test('#202 same ID retains original frozen version and score; current version st
   await f.delivery(next.runId, current.node, 'B');
   assert.equal((await f.submit(1, next.runId)).view.summary.numerator, 1);
   for (const n of [5, 6]) {
-    assert.ok(f.report.needsReview.some(e => e.attemptId === paperId(n) && e.responseId), `missing/invalid snapshot must be reconciled for ${paperId(n)}`);
+    assert.ok(f.report.needsReview.some((e) => e.attemptId === paperId(n) && e.responseId), `missing/invalid snapshot must be reconciled for ${paperId(n)}`);
     assert.equal((await f.record(n))?.score ?? null, null);
   }
 });
 
-test('#203 retired identities, inserted/reordered replacements, collision and repeat', async t => {
+test('#203 retired identities, inserted/reordered replacements, collision and repeat', async (t) => {
   const f = await fixture(t);
   for (const [n, ids] of [[3, ['retired_only']], [4, ['retired_only', 'stable']]]) {
     const row = await f.record(n);
@@ -425,20 +225,20 @@ test('#203 retired identities, inserted/reordered replacements, collision and re
     assert.equal((await f.view(next.runId)).nodes[nodes.new_only.node.nodeId].attempts?.length ?? 0, 0);
   }
   assert.equal(f.report.status, 'NEEDS_REVIEW');
-  assert.ok(f.report.needsReview.some(e => e.attemptId === paperId(7) && /colliding normalized/.test(e.reason)), 'collision has an explicit reconciliation entry');
+  assert.ok(f.report.needsReview.some((e) => e.attemptId === paperId(7) && /colliding normalized/.test(e.reason)), 'collision has an explicit reconciliation entry');
   assert.equal((await f.record(7))?.score ?? null, null);
   await f.restart(f.repeat());
   assert.equal((await f.record(3)).score, 100);
   const r = await f.record(3);
-  assert.equal(Object.values((await f.view(r.runId)).nodes)[0].attempts.flatMap(a => a.deliveries).length, 1);
+  assert.equal(Object.values((await f.view(r.runId)).nodes)[0].attempts.flatMap((a) => a.deliveries).length, 1);
 });
 
-test('#225 and #205 manual-only written replies remain pending with no historical automatic grade', async t => {
+test('#225 and #205 manual-only written replies remain pending with no historical automatic grade', async (t) => {
   const f = await fixture(t);
   const row = await f.record(10);
   const detail = await f.detail(row);
   assert.deepEqual([row.status, row.score, detail.status, detail.pendingCount], ['submitted', null, 'submitted', 2]);
-  assert.deepEqual(detail.questions.map(q => [q.answer.finalAnswer, q.autoCorrect, q.finalCorrect, q.teacherMark]), [
+  assert.deepEqual(detail.questions.map((q) => [q.answer.finalAnswer, q.autoCorrect, q.finalCorrect, q.teacherMark]), [
     ['4', null, null, null], ['5', null, null, null],
   ]);
   assert.deepEqual(row.resultCounts, { correctCount: 0, totalCount: 2, pendingCount: 2, pendingSelfReviewCount: 0 });
@@ -449,7 +249,7 @@ test('#225 and #205 manual-only written replies remain pending with no historica
   await f.verdict('teacher', row.runId, first, 'correct');
   const partial = await f.detail(row);
   assert.deepEqual([partial.correctCount, partial.pendingCount, partial.scoreFinal], [1, 1, null]);
-  assert.deepEqual(partial.questions.map(q => [q.autoCorrect, q.finalCorrect, q.teacherMark]), [
+  assert.deepEqual(partial.questions.map((q) => [q.autoCorrect, q.finalCorrect, q.teacherMark]), [
     [null, true, 'correct'], [null, null, null],
   ]);
   assert.equal((await f.record(10)).score, null);
@@ -461,12 +261,12 @@ test('#225 and #205 manual-only written replies remain pending with no historica
   assert.equal((await f.submit(10, next.runId)).view.summary.numerator, 1);
 });
 
-test('#205 preserves self, teacher and pending self-review independently', async t => {
+test('#205 preserves self, teacher and pending self-review independently', async (t) => {
   const f = await fixture(t);
   const row = await f.record(11);
   const detail = await f.detail(row);
   assert.deepEqual([detail.correctCount, detail.pendingCount, detail.selfReviewPendingCount], [2, 0, 1]);
-  assert.deepEqual(detail.questions.map(q => [q.gradingPolicy, q.selfReview, q.finalCorrect, q.teacherMark]), [
+  assert.deepEqual(detail.questions.map((q) => [q.gradingPolicy, q.selfReview, q.finalCorrect, q.teacherMark]), [
     ['reference_self', { verdict: 'correct', at: at('10:09'), revision: 2 }, null, null],
     ['reference_self', null, null, null],
     ['manual_only', null, true, 'correct'],
@@ -478,7 +278,7 @@ test('#205 preserves self, teacher and pending self-review independently', async
   assert.equal(blind.score, null);
   assert.equal(blind.resultCounts, null);
   const blindTeacher = await f.detail(blind);
-  assert.deepEqual(blindTeacher.questions.map(q => [q.selfReview?.revision ?? null, q.finalCorrect, q.teacherMark]), [[2, false, 'wrong'], [null, null, null]]);
+  assert.deepEqual(blindTeacher.questions.map((q) => [q.selfReview?.revision ?? null, q.finalCorrect, q.teacherMark]), [[2, false, 'wrong'], [null, null, null]]);
   assert.equal(blindTeacher.selfReviewPendingCount, 1);
   const blindBoot = await f.boot(blind.runId);
   assert.doesNotMatch(JSON.stringify(blindBoot), /legacy-self|暂不公布/);
@@ -512,17 +312,17 @@ test('#205 preserves self, teacher and pending self-review independently', async
   assert.equal((await f.record(11)).resultCounts.correctCount, 1);
 });
 
-test('#206 and #205 restore teacher marks and rationale without leaking them before publication', async t => {
+test('#206 and #205 restore teacher marks and rationale without leaking them before publication', async (t) => {
   const f = await fixture(t);
   const row = await f.record(13);
   const detail = await f.detail(row);
-  assert.deepEqual(detail.questions.map(q => [q.autoCorrect, q.finalCorrect, q.teacherMark, q.teacherComment]), [
+  assert.deepEqual(detail.questions.map((q) => [q.autoCorrect, q.finalCorrect, q.teacherMark, q.teacherComment]), [
     [false, true, 'correct', '暂不公布的论据'], [null, null, null, null],
   ]);
   assert.equal(row.answersReleased, false);
   assert.doesNotMatch(JSON.stringify(await f.boot(row.runId)), /暂不公布的论据/);
   const releasedReview = await f.detail(await f.record(11));
-  assert.equal(releasedReview.questions.find(q => q.teacherMark).teacherComment, '论据充分');
+  assert.equal(releasedReview.questions.find((q) => q.teacherMark).teacherComment, '论据充分');
   const native = await f.open(13, { redo: true });
   const initial = nodesByQuestion(await f.boot(native.runId));
   await f.delivery(native.runId, initial.stable.node, 'B');
@@ -532,8 +332,8 @@ test('#206 and #205 restore teacher marks and rationale without leaking them bef
   await f.verdict('teacher', native.runId, nativeBefore.nodes[initial.stable.node.nodeId], 'correct', {
     details: { rationale: 'v3 原生评语' },
   });
-  const nativeRow = (await f.records()).find(r => r.runId === native.runId);
-  assert.deepEqual((await f.detail(nativeRow)).questions.map(q => [q.autoCorrect, q.finalCorrect, q.teacherMark, q.teacherComment]), [
+  const nativeRow = (await f.records()).find((r) => r.runId === native.runId);
+  assert.deepEqual((await f.detail(nativeRow)).questions.map((q) => [q.autoCorrect, q.finalCorrect, q.teacherMark, q.teacherComment]), [
     [false, true, 'correct', 'v3 原生评语'], [true, true, null, null],
   ]);
   assert.doesNotMatch(JSON.stringify(await f.boot(native.runId)), /v3 原生评语/);
@@ -545,8 +345,7 @@ test('#206 and #205 restore teacher marks and rationale without leaking them bef
   assert.equal((await f.view(native.runId)).summary.numerator, 2);
 });
 
-
-test('#202 contradictory public stems and submitted papers without frozen rows are quarantined', async t => {
+test('#202 contradictory public stems and submitted papers without frozen rows are quarantined', async (t) => {
   const f = await fixture(t, [14, 15, 17]);
   await f.restart();
   assert.equal(f.migrationExit, 1);
@@ -571,14 +370,14 @@ test('#202 contradictory public stems and submitted papers without frozen rows a
   assert.equal(nodesByQuestion(await f.boot(reopened.runId)).same_id.item.publicPayload.stemMd, '一加二');
 });
 
-test('#203 review lists every response in both normalized-ID collision groups', async t => {
+test('#203 review lists every response in both normalized-ID collision groups', async (t) => {
   const f = await fixture(t, [20]);
   await f.restart();
   assert.equal(f.migrationExit, 1);
   assert.equal(f.report.status, 'NEEDS_REVIEW');
-  const issues = f.report.needsReview.filter(issue => issue.attemptId === paperId(20));
-  assert.deepEqual(issues.map(issue => issue.responseId), [0, 1, 2, 3].map(i => `${paperId(20)}-${i}`));
-  assert.ok(issues.every(issue => /colliding normalized question identity/.test(issue.reason)));
+  const issues = f.report.needsReview.filter((issue) => issue.attemptId === paperId(20));
+  assert.deepEqual(issues.map((issue) => issue.responseId), [0, 1, 2, 3].map((i) => `${paperId(20)}-${i}`));
+  assert.ok(issues.every((issue) => /colliding normalized question identity/.test(issue.reason)));
   assert.equal(issues[0].reason, issues[1].reason);
   assert.equal(issues[2].reason, issues[3].reason);
   assert.notEqual(issues[0].reason, issues[2].reason);
@@ -596,11 +395,14 @@ async function inspectTimedAssignment(f, number, expected, deadline = at('10:05'
     assert.equal(projected.allowedCommands.includes('submit_delivery'), expected);
     assert.equal(projected.canStartNewAttempt, expected);
   }
-  return { runId: attempt.runId, node,
-    draftUrl: `/api/kernel/runs/${attempt.runId}/answer-drafts/${node.nodeId}/${node.slots[0].slotId}` };
+  return {
+    runId: attempt.runId,
+    node,
+    draftUrl: `/api/kernel/runs/${attempt.runId}/answer-drafts/${node.nodeId}/${node.slots[0].slotId}`,
+  };
 }
 
-test('#204 projected delivery and command agree on usable drafts at the deadline and grace boundaries', async t => {
+test('#204 projected delivery and command agree on usable drafts at the deadline and grace boundaries', async (t) => {
   const f = await fixture(t, [16, 21, 22]);
   f.tick('2026-11-28T10:04:59.000Z');
   const onTime = await inspectTimedAssignment(f, 16, true);
@@ -626,8 +428,7 @@ test('#204 projected delivery and command agree on usable drafts at the deadline
   assert.equal((await f.view(expired.runId)).nodes[expired.node.nodeId].attemptCount, 0);
 });
 
-
-test('#204 in-flight imports with zero source response rows use the same grace policy', async t => {
+test('#204 in-flight imports with zero source response rows use the same grace policy', async (t) => {
   const f = await fixture(t, [23, 24]);
   assert.equal(f.migrationExit, 0);
   assert.deepEqual(f.report.needsReview, []);
@@ -674,11 +475,11 @@ test('#204 in-flight imports with zero source response rows use the same grace p
   assert.equal((await f.view(expired.runId)).nodes[expired.node.nodeId].attemptCount, 0);
 });
 
-test('#204 a pre-cutoff ink draft can be submitted from its frozen artifact during grace', async t => {
+test('#204 a pre-cutoff ink draft can be submitted from its frozen artifact during grace', async (t) => {
   const f = await fixture(t, [25]);
   f.tick('2026-11-28T10:04:59.000Z');
   const { runId, node, draftUrl } = await inspectTimedAssignment(f, 25, true, at('10:05'), 'timed_ink');
-  const slot = node.slots.find(candidate => candidate.artifactDriverId === 'ownclass.ink');
+  const slot = node.slots.find((candidate) => candidate.artifactDriverId === 'ownclass.ink');
   assert.ok(slot);
   const ink = {
     engine: 'ink-kit', logicalWidth: 1000, strokes: [{
@@ -701,11 +502,11 @@ test('#204 a pre-cutoff ink draft can be submitted from its frozen artifact duri
   assert.equal(delivery.fact.entries[0].payload.ref.contentHash, ref.contentHash);
 });
 
-test('Grace submission uses the exact saved ink revision and locks scratch at the deadline', async t => {
+test('Grace submission uses the exact saved ink revision and locks scratch at the deadline', async (t) => {
   const f = await fixture(t, [25]);
   f.tick('2026-11-28T10:04:59.000Z');
   const { runId, node, draftUrl } = await inspectTimedAssignment(f, 25, true, at('10:05'), 'timed_ink');
-  const slot = node.slots.find(candidate => candidate.artifactDriverId === 'ownclass.ink');
+  const slot = node.slots.find((candidate) => candidate.artifactDriverId === 'ownclass.ink');
   const scope = { runId, nodeId: node.nodeId };
   const ink = { engine: 'atrament', logicalWidth: 1000, strokes: [{ tool: 'pen', color: '#111111', weight: 2,
     points: [{ x: 4, y: 6, p: 0.5, t: 1 }] }] };
