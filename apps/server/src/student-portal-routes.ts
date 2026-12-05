@@ -434,7 +434,8 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const runs = await readStudentLearning(handle, getDb(), auth.actor, deps.authorizeLearningRead);
     c.header('Cache-Control', 'private, no-store');
-    return c.json({ ok: true, data: studentNotebookQuestion(runs, c.req.param('questionId')) });
+    const data = await studentNotebookQuestion(handle, getDb(), auth.actor, runs, c.req.param('questionId'));
+    return c.json({ ok: true, data });
   });
 
   mountStudentMemoRoutes(deps, studentActor);

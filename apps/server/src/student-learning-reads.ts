@@ -8,11 +8,11 @@ import {
   studentRecordsDataSchema, wrongQuestionsDataSchema, studentNotebookDataSchema, notebookKernelEvidenceSchema,
   type StudentRecordsQuery, type WrongQuestionsQuery, type StudentQuestionReviewFact,
 } from '@tutor/contract';
-import { runIdToUuid } from './host-crypto-primitives.js';
+import { runIdToUuid, toUuidLike } from './host-crypto-primitives.js';
 import { frozenQuestionRevision, questionOriginsForRun, readLearningQuestionSources } from './learning-question-origin.js';
 import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
-
 import { readLearningFactsForRuns, readQuestionCorrection } from './host-question-learning.js';
+import { readSubmittedEvidence } from './host-submitted-evidence.js';
 import { readLearningRunOrigins } from './kernel-read-projections.js';
 
 export type AuthorizeLearningRead = (actor: ActorContext, runId: RunId) => Promise<boolean>;
@@ -205,25 +205,69 @@ function publicEvidence(payload: DeliveryPayload) {
     ...(payload.frozenPayload ? { frozenPayload: publicDirectEvidence(payload.frozenPayload) } : {}) };
 }
 
-export function studentNotebookQuestion(runs: StudentLearning, questionId: string) {
+export async function studentNotebookQuestion(
+  handle: RestartableOwnClassKernel,
+  db: Database.Database,
+  actor: ActorContext,
+  runs: StudentLearning,
+  questionId: string,
+) {
   const submitted = runs.filter(r => r.record.submittedAt !== null);
-  const keys = new Set(submitted.flatMap(run => run.nodes.filter(n => n.questionKey === questionId || n.nodeId === questionId).map(n => n.questionKey)));
+  const keys = new Set(submitted.flatMap(run => run.nodes.filter(n => n.questionKey === questionId || n.nodeId === questionId || learningQuestionMatches(n, questionId)).map(n => n.questionKey)));
   // A legacy node-only URL can be ambiguous across source units; never merge or reveal a guessed source.
   const key = keys.size === 1 ? [...keys][0] : undefined;
   const matches = submitted.flatMap(run => run.nodes.filter(n => key !== undefined && n.questionKey === key).map(node => ({ run, node })))
     .sort((a, b) => (a.run.record.submittedAt ?? '').localeCompare(b.run.record.submittedAt ?? '') || a.run.record.attemptId.localeCompare(b.run.record.attemptId));
-  return studentNotebookDataSchema.parse({ questionId, rounds: matches.map(({ run, node }, i) => ({
-    attemptId: run.record.attemptId, sourceType: run.source.sourceType,
-    sourceLabel: run.source.assignmentTitle ?? `${run.source.unitTitle} · 第 ${run.source.attemptNo} 次`, submittedAt: run.record.submittedAt,
-    roundOrdinal: i + 1, questionVersion: null,
-    question: node.question && node.revision ? attemptQuestionPublicSchema.parse({ ...node.question, questionRevisionId: node.revision }) : null,
-    release: run.released ? releasedAssets(node.projected) : null,
-    evidence: null,
-    kernelEvidence: notebookKernelEvidenceSchema.parse({ runId: run.record.runId, nodeId: node.nodeId,
-      deliveries: node.projected.attempts?.flatMap(attempt => attempt.deliveries.map(delivery => ({
-        deliveryId: delivery.factId, recordedAt: delivery.recordedAt,
-        entries: delivery.entries.map(entry => ({ slotId: entry.slotId, payload: publicEvidence(entry.payload) })),
-      }))) ?? [] }),
-    corrections: [], supplements: [], context: null,
-  })) });
+  const rounds = await Promise.all(matches.map(async ({ run, node }, i) => {
+    const scope = { namespaceId: actor.namespaceId, runId: run.record.runId, nodeId: node.nodeId };
+    const submittedEvidence = await readSubmittedEvidence(handle, db, scope, node.latest);
+    const rawNote = readQuestionCorrection(db, scope);
+    const correctionNote = rawNote && rawNote.text.trim().length > 0 ? rawNote : null;
+    const reflections = node.learning.legacyMetadata?.reflections ?? [];
+    const fallbackQuestionId = node.question?.id ?? node.nodeId;
+    const fallbackRevisionId = node.revision ?? `${run.record.runId}:${node.nodeId}`;
+    const corrections = reflections.filter(r => r.phase === 'correction').map(r => ({
+      noteId: toUuidLike(r.noteId),
+      attemptId: run.record.attemptId,
+      questionId: fallbackQuestionId,
+      questionRevisionId: fallbackRevisionId,
+      phase: 'correction' as const,
+      revision: r.revision,
+      currentVersionId: r.revision > 0 ? toUuidLike(`${r.noteId}:v${r.revision}`) : null,
+      serverSavedAt: r.revision > 0 ? (r.sealedAt ?? run.record.submittedAt ?? run.record.startedAt) : null,
+      sealedAt: r.sealedAt,
+      stuckAt: r.stuckAt,
+      errorCause: r.errorCause,
+    }));
+    const supplements = reflections.filter(r => r.phase === 'supplement').map(r => ({
+      noteId: toUuidLike(r.noteId),
+      attemptId: run.record.attemptId,
+      questionId: fallbackQuestionId,
+      questionRevisionId: fallbackRevisionId,
+      phase: 'supplement' as const,
+      revision: r.revision,
+      currentVersionId: r.revision > 0 ? toUuidLike(`${r.noteId}:v${r.revision}`) : null,
+      serverSavedAt: r.revision > 0 ? (r.sealedAt ?? run.record.submittedAt ?? run.record.startedAt) : null,
+      sealedAt: null,
+      stuckAt: null,
+      errorCause: null,
+    }));
+    return {
+      attemptId: run.record.attemptId, sourceType: run.source.sourceType,
+      sourceLabel: run.source.assignmentTitle ?? `${run.source.unitTitle} · 第 ${run.source.attemptNo} 次`, submittedAt: run.record.submittedAt,
+      roundOrdinal: i + 1, questionVersion: null,
+      question: node.question && node.revision ? attemptQuestionPublicSchema.parse({ ...node.question, questionRevisionId: node.revision }) : null,
+      release: run.released ? releasedAssets(node.projected) : null,
+      evidence: null,
+      kernelEvidence: notebookKernelEvidenceSchema.parse({ runId: run.record.runId, nodeId: node.nodeId,
+        deliveries: node.projected.attempts?.flatMap(attempt => attempt.deliveries.map(delivery => ({
+          deliveryId: delivery.factId, recordedAt: delivery.recordedAt,
+          entries: delivery.entries.map(entry => ({ slotId: entry.slotId, payload: publicEvidence(entry.payload) })),
+        }))) ?? [] }),
+      scratchEvidence: submittedEvidence.scratchEvidence,
+      correctionNote,
+      corrections, supplements, context: null,
+    };
+  }));
+  return studentNotebookDataSchema.parse({ questionId, rounds });
 }

@@ -6,10 +6,14 @@ import { effectiveOrderingQuestion, frozenOrderingReview, isOrderingQuestion } f
 export async function readAuthorizedReviewEvidence(handle: RestartableOwnClassKernel, actor: ActorContext, runIds: readonly RunId[]) {
   const verdictsByRun = new Map<RunId, VerdictFact[]>();
   const hintsByRun = new Map<RunId, ObservationFact[]>();
+  const unauthorizedRuns = new Set<RunId>();
   for (const runId of runIds) {
     const evidence = await handle.app.kernel.engine.readRunReviewEvidence(actor, runId);
     if (!evidence.ok) {
-      if (evidence.error.code === 'UNAUTHORIZED') continue;
+      if (evidence.error.code === 'UNAUTHORIZED') {
+        unauthorizedRuns.add(runId);
+        continue;
+      }
       throw new Error(evidence.error.message);
     }
     for (const fact of evidence.value) {
@@ -24,7 +28,7 @@ export async function readAuthorizedReviewEvidence(handle: RestartableOwnClassKe
       }
     }
   }
-  return { verdictsByRun, hintsByRun };
+  return { verdictsByRun, hintsByRun, unauthorizedRuns };
 }
 
 function correctness(fact: VerdictFact | undefined): boolean | null {
@@ -57,7 +61,7 @@ export function historicalSelfRevision(grade: unknown): number | undefined {
   return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-function releasedRunReviewer(learner: ActorContext): ActorContext {
+export function releasedRunReviewer(learner: ActorContext): ActorContext {
   return {
     namespaceId: learner.namespaceId,
     principalId: 'host.legacy-review' as ActorContext['principalId'],

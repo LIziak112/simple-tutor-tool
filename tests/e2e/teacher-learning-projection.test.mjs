@@ -168,3 +168,194 @@ test('teacher projections reject foreign namespace IDs and isolate public aliase
   f.tick('2026-11-29T10:00:00.000Z');
   assert.deepEqual(await f.questions('?days=1'), []);
 });
+
+test('pending marks filter by courseId/assignmentId, preserve Kernel coordinates and scratchpad, and allow course revoke', async t => {
+  const f = await fixture(t, 'solve');
+  const unitResp = await f.req(f.tc, '/api/teacher/import/commit', {
+    markdown: '---\nkind: practice\nunit: course_unit_resp\ntitle: 课程主观题单元\n---\n\n::::question{id=q_resp type=response difficulty=2}\n简述相反数的性质。\n::::\n',
+  });
+  const course = await f.req(f.tc, '/api/teacher/courses', { name: '初一数学班' }, 201);
+  const rawSid = f.native?.studentId ?? f.sid;
+  await f.req(f.tc, `/api/teacher/courses/${course.id}/members`, { studentIds: [rawSid] });
+  await f.req(f.tc, `/api/teacher/courses/${course.id}/items`, { items: [{ kind: 'unit', refId: unitResp.unitId }], visible: true }, 201);
+
+  const courseAsgCreated = await f.req(f.tc, '/api/teacher/assignments', {
+    operationId: randomUUID(), title: '挂靠课程作业', courseId: course.id, unitIds: [unitResp.unitId], studentIds: [f.sid],
+  }, 201);
+  const courseAsg = courseAsgCreated.assignments[0];
+
+  // 1) Independent assignment (f.assignment) with sealed scratchpad
+  const openInd = await f.open();
+  const bootInd = await f.boot(openInd.runId, f.sc);
+  const indNode = bootInd.spec.nodes[0];
+  const scratchRes = await f.server.app.request(`http://localhost/api/v3/scratch-drafts/${encodeURIComponent(openInd.runId)}/${encodeURIComponent(indNode.nodeId)}`, {
+    method: 'PUT',
+    headers: { Cookie: f.sc, 'Content-Type': 'application/json', 'x-portal': 'student' },
+    body: JSON.stringify({
+      expectedRevision: 0,
+      mutationId: 'mut_pending_scratch_1',
+      document: {
+        version: 1, paperHeightLogical: 400, background: 'grid',
+        ink: { width: 1000, strokes: [{ id: 'stroke_pending_01', tool: 'pen', color: '#111111', weight: 2, points: [{ x: 10, y: 20, p: 0.5, t: 0 }, { x: 40, y: 60, p: 0.6, t: 25 }] }] },
+      },
+    }),
+  });
+  assert.equal(scratchRes.status, 200);
+  await f.answer(openInd.runId, '独立作业推理');
+  f.tick('2026-11-27T10:10:00.000Z');
+  await f.submit(openInd.runId);
+
+  // 2) Course-attached assignment
+  const openAsgCourse = await f.req(f.sc, `/api/student/assignments/${courseAsg.id}/attempt`, {});
+  const bootAsgCourse = await f.boot(openAsgCourse.runId, f.sc);
+  await f.req(f.sc, `/api/kernel/runs/${openAsgCourse.runId}/commands`, {
+    kind: 'submit_delivery', operationId: randomUUID(), runId: openAsgCourse.runId, nodeId: bootAsgCourse.spec.nodes[0].nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: bootAsgCourse.spec.nodes[0].slots[0].slotId, payload: { kind: 'scalar', value: '互为相反数之和为0' } }],
+  });
+  f.tick('2026-11-27T10:12:00.000Z');
+  await f.req(f.sc, `/api/student/assignments/${courseAsg.id}/submit`, { runId: openAsgCourse.runId });
+
+  // 3) Course practice attempt
+  const openCourse = await f.req(f.sc, `/api/student/courses/${course.id}/units/${unitResp.unitId}/attempt`, {});
+  const bootCourse = await f.boot(openCourse.runId, f.sc);
+  await f.req(f.sc, `/api/kernel/runs/${openCourse.runId}/commands`, {
+    kind: 'submit_delivery', operationId: randomUUID(), runId: openCourse.runId, nodeId: bootCourse.spec.nodes[0].nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: bootCourse.spec.nodes[0].slots[0].slotId, payload: { kind: 'scalar', value: '课程练习作答' } }],
+  });
+  f.tick('2026-11-27T10:15:00.000Z');
+  await f.req(f.sc, `/api/student/courses/${course.id}/units/${unitResp.unitId}/submit`, { runId: openCourse.runId });
+
+  await f.req(f.tc, '/api/teacher/pending-marks?courseId=not-a-uuid', undefined, 400);
+  const allMarks = await f.pending();
+  assert.equal(allMarks.length, 3);
+  const courseMarks = await f.pending(`?courseId=${course.id}`);
+  assert.equal(courseMarks.length, 2);
+  const indMarks = await f.pending(`?assignmentId=${f.assignment.id}`);
+  assert.equal(indMarks.length, 1);
+
+  const indCard = indMarks[0];
+  assert.equal(indCard.runId, openInd.runId);
+  assert.equal(indCard.unitId, null);
+  assert.equal(indCard.targetUnitId, `auto_${indCard.slotId}`);
+  assert.equal(indCard.hasScratch, true);
+  assert.equal(indCard.scratchEvidence?.state, 'frozen');
+
+  const courseCard = courseMarks.find(m => m.sourceType === 'course');
+  assert.ok(courseCard);
+  assert.equal(courseCard.unitId, unitResp.unitId);
+  assert.equal(courseCard.runId, openCourse.runId);
+  assert.equal(courseCard.targetUnitId, `auto_${courseCard.slotId}`);
+
+  const indDetail = await f.detail(indCard.attemptId);
+  assert.equal(indDetail.runId, openInd.runId);
+
+  // Course practice manual grade + revoke must return 200 (not 409 ALREADY_SUBMITTED)
+  const asserted = await f.command(courseCard.runId, {
+    kind: 'record_verdict', action: 'assert',
+    target: { scope: 'slot', deliveryId: courseCard.deliveryId, slotId: courseCard.slotId, unitId: courseCard.targetUnitId },
+    lane: 'manual', expectedRevision: 'append_only', outcome: 'correct', score: 1, rationale: '课程主观题通过',
+  });
+  assert.equal((await f.pending(`?courseId=${course.id}`)).length, 1);
+  await f.command(courseCard.runId, {
+    kind: 'record_verdict', action: 'revoke',
+    revokedFactId: asserted.fact.factId, expectedRevision: asserted.fact.casRevision,
+  });
+  assert.equal((await f.pending(`?courseId=${course.id}`)).length, 2);
+});
+
+test('personal account pending queue grades and echoes released rationale without leaking after_due blind runs', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'personal-pending-'));
+  let now = '2026-12-05T10:00:00.000Z';
+  const srv = createOwnClassV3Server({
+    databasePath: path.join(dir, 'db'), blobDir: path.join(dir, 'blobs'), backupDir: path.join(dir, 'backups'),
+    clock: { nowIso: () => now, monotonicMs: () => Date.parse(now) },
+  });
+  t.after(() => { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+
+  const call = async (cookie, portal, method, url, body, expected = 200) => {
+    const res = await srv.app.request('http://localhost' + url, {
+      method,
+      headers: { ...(cookie ? { Cookie: cookie } : {}), ...(portal ? { 'x-portal': portal } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    const json = await res.json();
+    assert.equal(res.status, expected, `${method} ${url}: ${JSON.stringify(json)}`);
+    return { res, data: json.data ?? json.value };
+  };
+
+  const setup = await call('', 'teacher', 'POST', '/api/public/teacher/setup', { loginName: 'root_admin', password: 'Synthetic-Password-123!' }, 201);
+  const adminCookie = setup.res.headers.get('set-cookie').split(';')[0];
+  await call(adminCookie, 'teacher', 'PATCH', '/api/admin/settings', { allowRegistration: true, personalInviteCode: 'PERSONAL-2026' });
+
+  const reg = await call('', 'teacher', 'POST', '/api/public/personal/register', {
+    loginName: 'self_user', password: 'Synthetic-Password-123!', displayName: '自学小陈', inviteCode: 'PERSONAL-2026',
+  }, 201);
+  const pc = reg.res.headers.getSetCookie().map(c => c.split(';')[0]).join('; ');
+  const { students } = (await call(pc, 'teacher', 'GET', '/api/teacher/students')).data;
+  const sid = students[0].id;
+
+  const unit = (await call(pc, 'teacher', 'POST', '/api/teacher/import/commit', {
+    markdown: '---\nkind: practice\nunit: p_unit\ntitle: 自学主观与客观\n---\n\n::::question{id=pq_resp type=response difficulty=1}\n自学简答\n::::\n\n::::question{id=pq_choice type=choice difficulty=1}\n1+1=?\n- [x] 2\n- [ ] 3\n::::\n',
+  })).data;
+
+  // Released on_submit assignment
+  const asgReleased = (await call(pc, 'teacher', 'POST', '/api/teacher/assignments', {
+    operationId: randomUUID(), title: '即时公布自学作业', unitIds: [unit.unitId], studentIds: [sid], answerRelease: 'on_submit',
+  }, 201)).data.assignments[0];
+  const openRel = (await call(pc, 'student', 'POST', `/api/student/assignments/${asgReleased.id}/attempt`, {})).data;
+  const bootRel = (await call(pc, 'student', 'GET', `/api/kernel/runs/${openRel.runId}/bootstrap`)).data;
+  await call(pc, 'student', 'POST', `/api/kernel/runs/${openRel.runId}/commands`, {
+    kind: 'submit_delivery', operationId: randomUUID(), runId: openRel.runId, nodeId: bootRel.spec.nodes[0].nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '我的简答' } }],
+  });
+  await call(pc, 'student', 'POST', `/api/kernel/runs/${openRel.runId}/commands`, {
+    kind: 'submit_delivery', operationId: randomUUID(), runId: openRel.runId, nodeId: bootRel.spec.nodes[1].nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: 'A' } }],
+  });
+  await call(pc, 'student', 'POST', `/api/student/assignments/${asgReleased.id}/submit`, { runId: openRel.runId });
+
+  const marksBefore = pendingMarkListDataSchema.parse((await call(pc, 'teacher', 'GET', '/api/teacher/pending-marks')).data).marks;
+  assert.equal(marksBefore.length, 1);
+  const pCard = marksBefore[0];
+  const graded = (await call(pc, 'teacher', 'POST', `/api/kernel/runs/${pCard.runId}/commands`, {
+    kind: 'record_verdict', action: 'assert', operationId: randomUUID(), runId: pCard.runId,
+    target: { scope: 'slot', deliveryId: pCard.deliveryId, slotId: pCard.slotId, unitId: pCard.targetUnitId },
+    lane: 'manual', expectedRevision: 'append_only', outcome: 'correct', score: 1, rationale: '自批备注清晰',
+  })).data;
+  assert.equal((await call(pc, 'teacher', 'GET', '/api/teacher/pending-marks')).data.marks.length, 0);
+  const relDetail = teacherAttemptDetailDataSchema.parse((await call(pc, 'teacher', 'GET', `/api/teacher/attempts/${pCard.attemptId}`)).data);
+  assert.equal(relDetail.questions[0].teacherMark, 'correct');
+  assert.equal(relDetail.questions[0].teacherComment, '自批备注清晰');
+  assert.equal(relDetail.questions[1].autoCorrect, true);
+
+  await call(pc, 'teacher', 'POST', `/api/kernel/runs/${pCard.runId}/commands`, {
+    kind: 'record_verdict', action: 'revoke', operationId: randomUUID(), runId: pCard.runId,
+    revokedFactId: graded.fact.factId, expectedRevision: graded.fact.casRevision,
+  });
+  assert.equal((await call(pc, 'teacher', 'GET', '/api/teacher/pending-marks')).data.marks.length, 1);
+
+  // Unreleased after_due assignment must stay blind before dueAt
+  const asgBlind = (await call(pc, 'teacher', 'POST', '/api/teacher/assignments', {
+    operationId: randomUUID(), title: '未到期盲测作业', unitIds: [unit.unitId], studentIds: [sid],
+    answerRelease: 'after_due', dueAt: '2026-12-06T10:00:00.000Z',
+  }, 201)).data.assignments[0];
+  const openBlind = (await call(pc, 'student', 'POST', `/api/student/assignments/${asgBlind.id}/attempt`, {})).data;
+  const bootBlind = (await call(pc, 'student', 'GET', `/api/kernel/runs/${openBlind.runId}/bootstrap`)).data;
+  await call(pc, 'student', 'POST', `/api/kernel/runs/${openBlind.runId}/commands`, {
+    kind: 'submit_delivery', operationId: randomUUID(), runId: openBlind.runId, nodeId: bootBlind.spec.nodes[0].nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '盲测简答' } }],
+  });
+  await call(pc, 'student', 'POST', `/api/kernel/runs/${openBlind.runId}/commands`, {
+    kind: 'submit_delivery', operationId: randomUUID(), runId: openBlind.runId, nodeId: bootBlind.spec.nodes[1].nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: 'A' } }],
+  });
+  await call(pc, 'student', 'POST', `/api/student/assignments/${asgBlind.id}/submit`, { runId: openBlind.runId });
+  const blindDetail = teacherAttemptDetailDataSchema.parse((await call(pc, 'teacher', 'GET', `/api/teacher/attempts/${openBlind.runId}`)).data);
+  assert.equal(blindDetail.questions[1].autoCorrect, null, 'unreleased after_due run must not disclose raw verdicts to personal account');
+});
