@@ -40,7 +40,7 @@ jobs:
         run: npm run gate:models
       - name: Unit & TCK Verification Suite (No-Build)
         run: npm run test:unit:nobuild
-      - name: Full Monorepo Vitest Suite (Packages + Server E2E + Web)
+      - name: Full Monorepo Vitest Suite (Packages + Web)
         run: npm run test:vitest
       - name: Full Non-Browser E2E Suite (No-Build)
         run: npm run test:e2e:nobuild

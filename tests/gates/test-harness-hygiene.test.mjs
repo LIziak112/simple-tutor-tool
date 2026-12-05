@@ -5,16 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { executeDag, loadExternalTestInputGlobs, planChangedVerification } from '../../scripts/run-verify-pipeline.mjs';
+import { BROWSER_OWNED_E2E_FILES, discoverNonBrowserE2eFiles } from '../../scripts/run-e2e-nobuild.mjs';
+import {
+  buildFullDagNodes,
+  executeDag,
+  loadExternalTestInputGlobs,
+  planChangedVerification,
+} from '../../scripts/run-verify-pipeline.mjs';
+import { classifyPackageTestFiles } from '../../scripts/run-vitest-all.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
-const JSDOM_HEADER_RE = /@vitest-environment\s+jsdom\b/;
-const NODE_HEADER_RE = /@vitest-environment\s+node\b/;
 
-const DEFAULT_BROWSER_OWNED_E2E_FILES = [
-  'tests/e2e/production-web-serving.test.mjs',
-  'tests/e2e/browser-ink-canvas.test.mjs',
-];
 const SCRYPT_ALLOWLIST = new Set([
   'tests/e2e/v2-password-compat.test.mjs',
   'tests/e2e/teacher-backup.test.mjs',
@@ -57,58 +58,24 @@ function offsetToLineCol(text, lineStarts, offset) {
   return { line: lineIdx + 1, col: Array.from(text.slice(lineStarts[lineIdx], offset)).length + 1 };
 }
 
-function readFirst512Utf8(absPath) {
-  const fd = fs.openSync(absPath, 'r');
-  try {
-    const buf = Buffer.alloc(512);
-    const bytesRead = fs.readSync(fd, buf, 0, 512, 0);
-    return buf.subarray(0, bytesRead).toString('utf8');
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-export function partitionWebTestFiles(webDir) {
-  const allWebTests = fs
-    .globSync('src/**/*.{test,spec}.{ts,tsx}', {
-      cwd: webDir,
-      exclude: (name) => name === 'node_modules' || name === 'dist' || name === '.vitest',
-    })
-    .map(toPosix)
-    .sort();
-  const nodeSet = new Set();
-  const jsdomSet = new Set();
-  for (const rel of allWebTests) {
-    const head = readFirst512Utf8(path.join(webDir, rel));
-    if (rel.endsWith('.tsx')) {
-      if (NODE_HEADER_RE.test(head)) nodeSet.add(rel);
-      else jsdomSet.add(rel);
-    } else if (JSDOM_HEADER_RE.test(head)) jsdomSet.add(rel);
-    else nodeSet.add(rel);
-  }
-  return { allWebTests, nodeSet, jsdomSet };
-}
-
 export function scanE2eHarnessViolations(rootDir) {
   const e2eDir = path.join(rootDir, 'tests', 'e2e');
   if (!fs.existsSync(e2eDir)) return [];
-  const hasSharedHarness = fs.existsSync(path.join(rootDir, 'tests', 'harness', 'legacy-migration-fixture.mjs'));
   const files = fs.globSync('tests/e2e/*.test.mjs', { cwd: rootDir }).map(toPosix).sort();
   const violations = [];
 
   for (const relPath of files) {
-    const preSlice1Transitional = !hasSharedHarness && relPath === 'tests/e2e/browser-ink-canvas.test.mjs';
     const raw = fs.readFileSync(path.join(rootDir, relPath), 'utf8');
     const clean = stripCommentsPreserveOffsets(raw);
     const lineStarts = buildLineStarts(raw);
 
-    if (!SCRYPT_ALLOWLIST.has(relPath) && !preSlice1Transitional) {
+    if (!SCRYPT_ALLOWLIST.has(relPath)) {
       for (const m of clean.matchAll(/\bscryptSync\s*\(/g)) {
         const { line, col } = offsetToLineCol(raw, lineStarts, m.index ?? 0);
         violations.push(`${relPath}:${line}:${col} [HARNESS_REUSE] Direct scryptSync() in ${relPath} duplicates heavy KDF work in business E2E. Fix: Reuse tests/harness/legacy-migration-fixture.mjs`);
       }
     }
-    if (!MIGRATE_CLI_ALLOWLIST.has(relPath) && !preSlice1Transitional) {
+    if (!MIGRATE_CLI_ALLOWLIST.has(relPath)) {
       for (const m of clean.matchAll(/(?:['"`])(?:[^'"`\n]*\/)?scripts\/migrate-v2-to-v3\.mjs(?:['"`])/g)) {
         const { line, col } = offsetToLineCol(raw, lineStarts, (m.index ?? 0) + 1);
         violations.push(`${relPath}:${line}:${col} [HARNESS_REUSE] Bare scripts/migrate-v2-to-v3.mjs subprocess in ${relPath} outside migration CLI allowlist. Fix: Reuse tests/harness/legacy-migration-fixture.mjs`);
@@ -143,69 +110,83 @@ test('Check 2: .gitignore excludes node_modules/, dist/, .vitest/, and __pycache
   }
 });
 
-test('Check 3: apps/web test files partition cleanly into disjoint node and jsdom sets with 100% coverage', async (t) => {
+test('Check 3: Vitest zero-whitelist 3-pool web partition (295 files) and 2-pool packages partition (107 files) cover 100% disjointly', async (t) => {
   const webDir = path.join(REPO_ROOT, 'apps', 'web');
-  const { allWebTests, nodeSet, jsdomSet } = partitionWebTestFiles(webDir);
-  assert.ok(allWebTests.length > 0);
-  assert.deepEqual([...nodeSet].filter((f) => jsdomSet.has(f)), []);
-  assert.equal(nodeSet.size + jsdomSet.size, allWebTests.length);
+  const allWebTests = fs
+    .globSync('src/**/*.{test,spec}.{ts,tsx}', {
+      cwd: webDir,
+      exclude: (name) => name === 'node_modules' || name === 'dist' || name === '.vitest',
+    })
+    .map(toPosix)
+    .sort();
+  assert.equal(allWebTests.length, 295, `Expected 295 apps/web test files, got ${allWebTests.length}`);
 
-  const vitestCfgPath = path.join(webDir, 'vitest.config.ts');
-  if (fs.existsSync(vitestCfgPath) && fs.readFileSync(vitestCfgPath, 'utf8').includes('web-node')) {
-    const loaded = (await import(pathToFileURL(vitestCfgPath).href)).default;
-    const projects = loaded?.test?.projects ?? loaded?.projects;
-    assert.ok(Array.isArray(projects) && projects.length === 2, 'apps/web/vitest.config.ts must expose web-node and web-jsdom projects');
-    const sets = projects.map((proj) => {
-      const cfg = proj.test ?? proj;
-      const inc = (cfg.include ?? []).flatMap((pat) =>
-        fs.existsSync(path.join(webDir, pat)) ? [toPosix(pat)] : fs.globSync(pat, { cwd: webDir }).map(toPosix),
-      );
-      const exc = new Set(
-        (cfg.exclude ?? []).flatMap((pat) =>
-          fs.existsSync(path.join(webDir, pat)) ? [toPosix(pat)] : fs.globSync(pat, { cwd: webDir }).map(toPosix),
-        ),
-      );
-      return new Set(inc.filter((f) => !exc.has(f) && allWebTests.includes(f)));
-    });
-    const union = new Set(sets.flatMap((s) => [...s]));
-    assert.equal(sets.reduce((acc, s) => acc + s.size, 0), union.size);
-    assert.deepEqual([...union].sort(), allWebTests);
-  }
+  const vitestMod = await import(pathToFileURL(path.join(webDir, 'vitest.config.ts')).href);
+  const { classifyWebTestFiles, default: loaded } = vitestMod;
+  const classified = classifyWebTestFiles(webDir);
+  const projects = loaded?.test?.projects ?? loaded?.projects;
+  assert.ok(Array.isArray(projects) && projects.length === 3, 'apps/web/vitest.config.ts must expose 3 projects');
+  assert.deepEqual(
+    projects.map((p) => (p.test ?? p).name),
+    ['web-node', 'web-jsdom-shared', 'web-jsdom-isolated'],
+  );
 
-  const tmpWeb = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-web-partition-'));
+  const projectSets = projects.map((proj) => new Set(((proj.test ?? proj).include ?? []).map(toPosix)));
+  assert.deepEqual([...projectSets[0]].sort(), [...classified.nodeTestFiles].sort());
+  assert.deepEqual([...projectSets[1]].sort(), [...classified.jsdomSharedFiles].sort());
+  assert.deepEqual([...projectSets[2]].sort(), [...classified.jsdomIsolatedFiles].sort());
+  const webUnion = new Set(projectSets.flatMap((s) => [...s]));
+  assert.equal(projectSets[0].size + projectSets[1].size + projectSets[2].size, webUnion.size, 'apps/web pools must be pairwise disjoint');
+  assert.deepEqual([...webUnion].sort(), allWebTests, 'apps/web pools must cover 100% of 295 files');
+
+  const allPkgTests = fs
+    .globSync('packages/{contract,md-dsl,grading}/src/**/*.{test,spec}.ts', {
+      cwd: REPO_ROOT,
+      exclude: (name) => name === 'node_modules' || name === 'dist',
+    })
+    .map(toPosix)
+    .sort();
+  assert.equal(allPkgTests.length, 107, `Expected 107 package test files, got ${allPkgTests.length}`);
+  const pkgClassified = classifyPackageTestFiles(REPO_ROOT);
+  const pkgShared = new Set(pkgClassified.sharedFiles.map(toPosix));
+  const pkgIsolated = new Set(pkgClassified.isolatedFiles.map(toPosix));
+  const pkgUnion = new Set([...pkgShared, ...pkgIsolated]);
+  assert.equal(pkgShared.size + pkgIsolated.size, pkgUnion.size, 'packages pools must be disjoint');
+  assert.deepEqual([...pkgUnion].sort(), allPkgTests, 'packages pools must cover 100% of 107 files');
+
+  const tmpWeb = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-web-3pool-'));
   t.after(() => fs.rmSync(tmpWeb, { recursive: true, force: true }));
   fs.mkdirSync(path.join(tmpWeb, 'src'), { recursive: true });
   fs.writeFileSync(path.join(tmpWeb, 'src/pure.test.ts'), 'export const a = 1;\n');
   fs.writeFileSync(path.join(tmpWeb, 'src/dom.test.ts'), '// @vitest-environment jsdom\nexport const b = 2;\n');
   fs.writeFileSync(path.join(tmpWeb, 'src/view.test.tsx'), 'export const c = 3;\n');
-  const sample = partitionWebTestFiles(tmpWeb);
-  assert.deepEqual([...sample.nodeSet], ['src/pure.test.ts']);
-  assert.deepEqual([...sample.jsdomSet].sort(), ['src/dom.test.ts', 'src/view.test.tsx']);
+  fs.writeFileSync(path.join(tmpWeb, 'src/mocked.test.tsx'), "import { vi } from 'vitest';\nvi.mock('./x');\n");
+  const sample = classifyWebTestFiles(tmpWeb);
+  assert.deepEqual(sample.nodeTestFiles, ['src/pure.test.ts']);
+  assert.deepEqual(sample.jsdomSharedFiles, ['src/dom.test.ts', 'src/view.test.tsx']);
+  assert.deepEqual(sample.jsdomIsolatedFiles, ['src/mocked.test.tsx']);
 });
 
-test('Check 4: browser-owned E2E and non-browser E2E sets are disjoint and cover 100% of tests/e2e/*.test.mjs', async () => {
+test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (2) + non-browser (59) sets cover all 61 tests/e2e/*.test.mjs', () => {
+  const rogueTsE2e = fs.globSync('tests/e2e/*.test.ts', { cwd: REPO_ROOT }).map(toPosix).sort();
+  assert.equal(
+    rogueTsE2e.length,
+    0,
+    `Found ${rogueTsE2e.length} forbidden .test.ts file(s) in tests/e2e (${rogueTsE2e.join(', ')}). Fix: Use .test.mjs with node:test and tests/harness/in-process-v3-server.mjs`,
+  );
+
   const allE2e = fs.globSync('tests/e2e/*.test.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
-  assert.ok(allE2e.length >= 50);
-  let browserOwned = DEFAULT_BROWSER_OWNED_E2E_FILES;
-  let nonBrowser;
-  const e2eRunnerPath = path.join(REPO_ROOT, 'scripts', 'run-e2e-nobuild.mjs');
-  if (fs.existsSync(e2eRunnerPath)) {
-    const mod = await import(pathToFileURL(e2eRunnerPath).href);
-    browserOwned = mod.BROWSER_OWNED_E2E_FILES.map(toPosix);
-    nonBrowser = mod.discoverNonBrowserE2eFiles(REPO_ROOT).map(toPosix);
-  } else {
-    const browserSuiteSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'run-browser-suite.mjs'), 'utf8');
-    for (const bf of browserOwned) assert.ok(browserSuiteSrc.includes(bf));
-    nonBrowser = allE2e.filter((f) => !browserOwned.includes(f));
-  }
-  const browserSet = new Set(browserOwned);
-  const nonBrowserSet = new Set(nonBrowser);
+  assert.equal(allE2e.length, 61, `Expected 61 tests/e2e/*.test.mjs files, got ${allE2e.length}`);
+  const browserSet = new Set(BROWSER_OWNED_E2E_FILES.map(toPosix));
+  const nonBrowserSet = new Set(discoverNonBrowserE2eFiles(REPO_ROOT).map(toPosix));
+  assert.equal(browserSet.size, 2);
+  assert.equal(nonBrowserSet.size, 59);
   assert.deepEqual([...browserSet].filter((f) => nonBrowserSet.has(f)), []);
   assert.equal(browserSet.size + nonBrowserSet.size, allE2e.length);
   assert.deepEqual([...browserSet, ...nonBrowserSet].sort(), allE2e);
 });
 
-test('Check 5: scanE2eHarnessViolations passes on repository and catches rogue scryptSync / migrate-v2-to-v3 subprocesses with Fix guidance', (t) => {
+test('Check 5: scanE2eHarnessViolations passes on all 61 .test.mjs files and catches rogue scryptSync / migrate-v2-to-v3 subprocesses', (t) => {
   assert.deepEqual(scanE2eHarnessViolations(REPO_ROOT), []);
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-harness-hygiene-'));
@@ -213,7 +194,7 @@ test('Check 5: scanE2eHarnessViolations passes on repository and catches rogue s
   fs.mkdirSync(path.join(tmpRoot, 'tests/harness'), { recursive: true });
   fs.mkdirSync(path.join(tmpRoot, 'tests/e2e'), { recursive: true });
   fs.writeFileSync(path.join(tmpRoot, 'tests/harness/legacy-migration-fixture.mjs'), 'export const ok = true;\n');
-  fs.writeFileSync(path.join(tmpRoot, 'tests/e2e/wave1-migration.test.mjs'), "scryptSync('pw', 'salt', 64); spawnSync(process.execPath, ['scripts/migrate-v2-to-v3.mjs']);\n");
+  fs.writeFileSync(path.join(tmpRoot, 'tests/e2e/wave3-migration.test.mjs'), "scryptSync('pw', 'salt', 64); spawnSync(process.execPath, ['scripts/migrate-v2-to-v3.mjs']);\n");
   fs.writeFileSync(
     path.join(tmpRoot, 'tests/e2e/rogue-business-flow.test.mjs'),
     [
@@ -228,29 +209,41 @@ test('Check 5: scanE2eHarnessViolations passes on repository and catches rogue s
   assert.match(violations[1], /^tests\/e2e\/rogue-business-flow\.test\.mjs:3:43 \[HARNESS_REUSE\].*Fix: Reuse tests\/harness\/legacy-migration-fixture\.mjs$/);
 });
 
-test('Check 6: run-verify-pipeline routes changed impacts conservatively, streams Tier 1 past slow typecheck, and bails immediately on failure', async () => {
+test('Check 6: run-verify-pipeline aligns runTypecheck routing, streams DAG nodes, and bails cleanly via PGID', async () => {
   const extGlobs = await loadExternalTestInputGlobs(REPO_ROOT);
   const pClean = planChangedVerification([], { rootExternalGlobs: extGlobs.rootGlobs, webExternalGlobs: extGlobs.webGlobs });
   assert.equal(pClean.runFastGuard && pClean.runFastBuild, true);
-  assert.equal(pClean.runTestGates || pClean.runModels || pClean.runUnit || pClean.runVitest || pClean.runBrowser, false);
+  assert.equal(pClean.runTypecheck || pClean.runTestGates || pClean.runModels || pClean.runUnit || pClean.runVitest || pClean.runBrowser, false);
   assert.equal(pClean.e2eMode, 'none');
 
   const pHtml = planChangedVerification(['apps/web/index.html'], { rootExternalGlobs: extGlobs.rootGlobs, webExternalGlobs: extGlobs.webGlobs });
-  assert.equal(pHtml.externalHit && pHtml.runVitest, true);
+  assert.equal(pHtml.externalHit && pHtml.runVitest && !pHtml.runTypecheck, true);
+
+  const pWebTsx = planChangedVerification(['apps/web/src/pages/teacher/AdminTeacherDialogs.tsx']);
+  assert.equal(pWebTsx.runTypecheck && pWebTsx.runVitest && pWebTsx.e2eMode === 'none', true);
 
   const pTargeted = planChangedVerification(['tests/e2e/shared-content.test.mjs']);
   assert.equal(pTargeted.e2eMode, 'targeted');
+  assert.equal(pTargeted.runTypecheck || pTargeted.runVitest, false);
   assert.deepEqual(pTargeted.e2eFiles, ['tests/e2e/shared-content.test.mjs']);
+
+  const pOrphan = planChangedVerification(['tests/release/portal-readiness.test.mjs']);
+  assert.equal(pOrphan.runUnit && !pOrphan.runTypecheck && !pOrphan.runVitest, true);
+
   const pKernel = planChangedVerification(['packages/kernel-core/src/jcs.ts'], { baseRef: 'HEAD~1' });
   assert.equal(pKernel.e2eMode, 'all');
-  assert.equal(pKernel.runModels && pKernel.runUnit && pKernel.runVitest, true);
+  assert.equal(pKernel.runTypecheck && pKernel.runModels && pKernel.runUnit && pKernel.runVitest, true);
   assert.equal(pKernel.vitestChangedArg, '--changed=HEAD~1');
+
   const pInk = planChangedVerification(['apps/web/src/features/ink/Canvas.tsx'], { withBrowser: false });
   assert.equal(pInk.browserHintCommand, 'npm run test:browser');
 
+  const { nodes: fullNodes } = await buildFullDagNodes({ cwd: REPO_ROOT, withBrowser: false, bail: true, cleanBuild: false, concurrency: 2 });
+  assert.deepEqual(fullNodes.find((n) => n.id === 'fast-typecheck')?.deps, ['fast-build']);
+
   const streamRes = await executeDag([
     { id: 'fast-build', tier: 0, priority: 0, slots: 1, deps: [], cmd: process.execPath, args: ['-e', 'setTimeout(()=>process.exit(0), 40)'] },
-    { id: 'fast-typecheck', tier: 0, priority: 1, slots: 1, deps: [], cmd: process.execPath, args: ['-e', 'setTimeout(()=>process.exit(0), 350)'] },
+    { id: 'fast-typecheck', tier: 1, priority: 1, slots: 1, deps: ['fast-build'], cmd: process.execPath, args: ['-e', 'setTimeout(()=>process.exit(0), 350)'] },
     { id: 'test:unit:nobuild', tier: 1, priority: 2, slots: 1, deps: ['fast-build'], cmd: process.execPath, args: ['-e', 'setTimeout(()=>process.exit(0), 30)'] },
   ], { concurrency: 2, bail: true, quiet: true });
   assert.equal(streamRes.ok, true);
