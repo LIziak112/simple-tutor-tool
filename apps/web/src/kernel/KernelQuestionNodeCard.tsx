@@ -193,12 +193,12 @@ function QuestionActionBar(p: {
       <div className="flex items-center gap-2">
         {p.canHint ? (
           <button type="button" disabled={p.isHintPending} onClick={p.onRequestHint}
-            className="min-h-9 max-md:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50">
+            className="min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50">
             查看思路提示
           </button>
         ) : null}
         <button type="button" disabled={!p.canWrite || p.isSubmitPending} onClick={p.onSubmit}
-          className="min-h-9 max-md:min-h-11 rounded-lg bg-primary px-4 text-xs font-semibold text-primary-foreground shadow-2xs transition-colors hover:bg-primary/90 disabled:opacity-50">
+          className="min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg bg-primary px-4 text-xs font-semibold text-primary-foreground shadow-2xs transition-colors hover:bg-primary/90 disabled:opacity-50">
           {submitLabel}
         </button>
       </div>
@@ -246,6 +246,9 @@ function QuestionEvidenceStatus({
   return (
     <>
       {evidence?.scratchEvidence && showSealedScratch ? <KernelSealedScratchpad evidence={evidence.scratchEvidence} /> : null}
+      {evidence?.inkState === 'legacy_unverified' && !evidence.ink ? (
+        <p role="status" className="text-xs text-muted-foreground">正式手写作答 · 历史原稿待核验</p>
+      ) : null}
       {idx === 0 && evidenceError ? <p role="status" className="text-xs text-muted-foreground">随交记录暂时无法读取。</p> : null}
     </>
   );

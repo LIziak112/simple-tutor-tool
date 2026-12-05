@@ -6,8 +6,8 @@
  * and preserves zero transform / filter / backdrop-filter / contain on handwriting canvas ancestors.
  */
 import type { ActorOpaqueId, NamespaceId, PrincipalId, RunId } from '@learning-kernel/core';
-import type { PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
-import { Fragment, type ReactNode, useEffect, useMemo } from 'react';
+import type { PublicRunSpec, RunBootstrapData, ToolActivationController } from '@ownclass/web-sdk';
+import { Fragment, type ReactNode, useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
 import { BlockHost } from './BlockHost.js';
 import { getBrowserOfflineStore } from './indexeddb-offline-adapter.js';
 import {
@@ -23,6 +23,7 @@ import {
   partitionNodeMaterialRefs,
   type ToolPresetMode,
 } from './kernel-attempt-formatters.js';
+import { useKernelInkPreferences } from './use-kernel-ink-preferences.js';
 
 type PublicItem = RunBootstrapData['publicItems'][number];
 
@@ -35,7 +36,7 @@ export interface MaterialInkControllersParams {
   readonly readOnly: boolean;
   readonly nodes: PublicRunSpec['nodes'];
   readonly publicItems?: ReadonlyMap<string, PublicItem> | undefined;
-  readonly onResetActiveCapture: () => void;
+  readonly toolController: ToolActivationController;
 }
 
 function resolveMaterialControllerScope(p: MaterialInkControllersParams) {
@@ -78,18 +79,28 @@ function createMaterialControllerMap(p: MaterialInkControllersParams): Map<strin
 }
 
 export function useMaterialInkControllers(p: MaterialInkControllersParams): ReadonlyMap<string, MaterialInkController> {
+  const inkPrefs = useKernelInkPreferences();
   const controllers = useMemo(
     () => createMaterialControllerMap(p),
     [p.namespaceId, p.principalId, p.learnerOpaqueId, p.originErasureSeq, p.readOnly, p.runId, p.nodes, p.publicItems]
   );
 
+  useLayoutEffect(() => {
+    for (const controller of controllers.values()) controller.applyInkPreferences(inkPrefs);
+  }, [controllers, inkPrefs]);
+
   useEffect(() => {
-    p.onResetActiveCapture();
+    for (const key of controllers.keys()) {
+      p.toolController.deactivate(`material:${key}`, 'ownclass.material_ink');
+    }
     for (const controller of controllers.values()) void controller.hydrate();
     return () => {
-      for (const controller of controllers.values()) controller.dispose();
+      for (const [key, controller] of controllers) {
+        controller.dispose();
+        p.toolController.deactivate(`material:${key}`, 'ownclass.material_ink');
+      }
     };
-  }, [controllers]);
+  }, [controllers, p.toolController]);
 
   return controllers;
 }
@@ -131,20 +142,26 @@ function LessonLectureSliceList({
 }
 
 function KernelMaterialItemBlock({
-  matKey, item, matCtrl, readOnly, toolMode, activeCaptureKey, onToggleCapture,
+  matKey, item, matCtrl, readOnly, toolMode, toolController,
 }: {
   readonly matKey: string; readonly item: PublicItem | undefined; readonly matCtrl: MaterialInkController | undefined;
-  readonly readOnly: boolean; readonly toolMode: ToolPresetMode; readonly activeCaptureKey: string | null;
-  readonly onToggleCapture: (key: string) => void;
+  readonly readOnly: boolean; readonly toolMode: ToolPresetMode; readonly toolController: ToolActivationController;
 }) {
+  const scopeKey = `material:${matKey}`;
+  useSyncExternalStore(
+    (cb) => toolController.subscribeScope(scopeKey, cb),
+    () => toolController.getScopeVersion(scopeKey),
+    () => 0,
+  );
   if (!item) return null;
   const material = SHARED_BLOCK_REGISTRY.render({ item, mode: readOnly ? 'readonly' : 'interactive' });
   if (!matCtrl) return <BlockHost itemId={item.itemId} itemVersion={item.version}>{material}</BlockHost>;
-  const captureActive = !readOnly && toolMode !== 'hidden' && activeCaptureKey === matKey;
+  const captureActive = !readOnly && toolMode !== 'hidden' && toolController.isActive(scopeKey, 'ownclass.material_ink');
   return (
     <div className="space-y-2.5">
       <KernelMaterialInkToolbar
-        controller={matCtrl} captureActive={captureActive} onToggleCapture={() => onToggleCapture(matKey)}
+        controller={matCtrl} captureActive={captureActive}
+        onToggleCapture={() => toolController.toggle(scopeKey, 'ownclass.material_ink')}
         readOnly={readOnly} hidden={!readOnly && toolMode === 'hidden'}
       />
       <KernelMaterialInkFrame controller={matCtrl}>
@@ -166,15 +183,14 @@ function formatMaterialRangeLabel(seg: NodeSegment): string {
 }
 
 export function KernelMaterialSegmentSection({
-  seg, publicItems, readOnly, toolMode, materialInkControllers, activeMaterialCaptureKey, onToggleMaterialCapture, renderQuestionCard,
+  seg, publicItems, readOnly, toolMode, materialInkControllers, toolController, renderQuestionCard,
 }: {
   readonly seg: NodeSegment;
   readonly publicItems: ReadonlyMap<string, PublicItem>;
   readonly readOnly: boolean;
   readonly toolMode: ToolPresetMode;
   readonly materialInkControllers: ReadonlyMap<string, MaterialInkController>;
-  readonly activeMaterialCaptureKey: string | null;
-  readonly onToggleMaterialCapture: (matKey: string) => void;
+  readonly toolController: ToolActivationController;
   readonly renderQuestionCard: (entry: IndexedNode, inMaterialSplit: boolean) => ReactNode;
 }) {
   if (seg.materialRefs.length === 0) {
@@ -215,7 +231,7 @@ export function KernelMaterialSegmentSection({
             return (
               <KernelMaterialItemBlock
                 key={matKey} matKey={matKey} item={publicItems.get(matKey)} matCtrl={materialInkControllers.get(matKey)}
-                readOnly={readOnly} toolMode={toolMode} activeCaptureKey={activeMaterialCaptureKey} onToggleCapture={onToggleMaterialCapture}
+                readOnly={readOnly} toolMode={toolMode} toolController={toolController}
               />
             );
           })}

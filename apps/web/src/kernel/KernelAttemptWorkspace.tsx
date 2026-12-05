@@ -258,7 +258,6 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const companionSeqRef = useRef(0);
   const mainColumnRef = useRef<HTMLElement>(null);
   const [toolMode, setToolMode] = useState<ToolPresetMode>(() => inferInitialToolMode(p.toolPlacement));
-  const [activeMaterialCaptureKey, setActiveMaterialCaptureKey] = useState<string | null>(null);
 
   const projection = useKernelProjectionState({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, authContextEpoch: p.authContextEpoch, initialView: p.initialView });
   const drafts = useKernelDraftJournal({ runId: p.runId, localScope: p.localScope, readOnly, spec: p.spec, publicItems: p.publicItems, client: p.client, initialView: p.initialView, view: projection.view, activeNodeId });
@@ -277,9 +276,9 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const orderingReferences = useMemo(() => z.record(z.string(), orderingAnswersSchema).safeParse(p.releasedOrderingReferences), [p.releasedOrderingReferences]);
   const deliveryIds = collectRunDeliveryIds(p.spec.nodes, projection.view);
   const submittedEvidence = useStudentSubmittedEvidence(p.runId, readOnly || deliveryIds.length > 0 ? JSON.stringify(deliveryIds) : null);
-  const materialInkControllers = useMaterialInkControllers({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, learnerOpaqueId: p.learnerOpaqueId, originErasureSeq: p.originErasureSeq, readOnly, nodes: p.spec.nodes, publicItems: p.publicItems, onResetActiveCapture: () => setActiveMaterialCaptureKey(null) });
-
   const toolController = useMemo(() => new ToolActivationController(SHARED_TOOL_REGISTRY), []);
+  const materialInkControllers = useMaterialInkControllers({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, learnerOpaqueId: p.learnerOpaqueId, originErasureSeq: p.originErasureSeq, readOnly, nodes: p.spec.nodes, publicItems: p.publicItems, toolController });
+
   const registeredToolIds = useMemo(() => SHARED_TOOL_REGISTRY.listAll().map((t) => t.toolId), []);
   const effectivePlacement = useMemo(() => buildToolPlacement(p.toolPlacement, toolMode, registeredToolIds), [registeredToolIds, toolMode, p.toolPlacement]);
 
@@ -305,7 +304,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
         headerTitle={p.headerTitle} headerSubtitle={p.headerSubtitle} submittedCount={countSubmittedNodes(p.spec.nodes, view)} totalCount={p.spec.nodes.length} summary={view.summary}
         backHref={p.backHref ?? '/s/home'} backLabel={p.backLabel ?? '返回首页'} saveIndicator={resolveWorkspaceSaveIndicator(readOnly, submission.pendingKeys.size > 0, drafts.draftReceipt)}
         pillItems={buildPillItems(p.spec, view, p.publicItems, drafts, focusedSpec?.nodeId)} onSelectNode={setActiveNodeId} toolMode={toolMode}
-        onToolModeChange={(m) => { setToolMode(m); if (m === 'hidden') { toolController.resetAll(); setActiveMaterialCaptureKey(null); } }}
+        onToolModeChange={(m) => { setToolMode(m); if (m === 'hidden') { toolController.resetAll(); } }}
         toolController={toolController} effectivePlacement={effectivePlacement} pageHeaderContext={pageHeaderContext} pageHeaderExtra={pageHeaderExtra}
       />
       <main ref={mainColumnRef} className="space-y-6">
@@ -314,8 +313,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
           <KernelMaterialSegmentSection
             key={seg.materialRefs.length === 0 ? (seg.items[0]?.nodeSpec.nodeId ?? `solo-${segIdx}`) : `mat-seg-${seg.items[0]?.nodeSpec.nodeId ?? segIdx}`}
             seg={seg} publicItems={p.publicItems} readOnly={readOnly} toolMode={toolMode}
-            materialInkControllers={materialInkControllers} activeMaterialCaptureKey={activeMaterialCaptureKey}
-            onToggleMaterialCapture={(matKey) => setActiveMaterialCaptureKey((prev) => (prev === matKey ? null : matKey))}
+            materialInkControllers={materialInkControllers} toolController={toolController}
             renderQuestionCard={(entry, inMaterialSplit) => (
               <KernelQuestionNodeCard key={entry.nodeSpec.nodeId} entry={entry} inMaterialSplit={inMaterialSplit} shared={shared} />
             )}

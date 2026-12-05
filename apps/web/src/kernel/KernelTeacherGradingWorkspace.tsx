@@ -685,6 +685,9 @@ export function KernelTeacherGradingWorkspace({
                                 </span>
                               ) : null}
                             </div>
+                            {slotIndex === 0 && questionMetaRow?.inkState === 'legacy_unverified' && !questionMetaRow.ink ? (
+                              <p role="status" className="text-xs text-muted-foreground">正式手写作答 · 历史原稿待核验</p>
+                            ) : null}
 
                             {!sub ? (
                               <div className="rounded-lg border border-dashed border-[var(--border-hairline)] bg-card px-3 py-3 text-xs text-muted-foreground">

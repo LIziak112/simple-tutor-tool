@@ -1,16 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { NamespaceId, PrincipalId, RunId } from '@learning-kernel/core';
-import { OwnClassKernelClient } from '@ownclass/web-sdk';
+import type { ActorOpaqueId, AttemptId, DeliveryId, NamespaceId, NodeId, OperationId, PrincipalId, ProjectedView, RunId, SlotId, VersionedDigest } from '@learning-kernel/core';
+import { OwnClassKernelClient, type PublicRunSpec, type RunBootstrapData } from '@ownclass/web-sdk';
+import type { TeacherAttemptDetailData } from '@tutor/contract';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { KernelEvidenceCanvas, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
 import { bindInkProfileAccount, clearInkProfileSelection, selectInkProfile } from '@/features/ink/ink-profile-store';
 import { setSessionInputPreference } from '@/features/ink/input-preference';
 import { KernelAnnotationPanel } from './KernelAnnotationPanel';
+import { KernelAttemptWorkspace } from './KernelAttemptWorkspace';
 import { KernelInkPad, type KernelInkDoc } from './KernelInkPad';
 import { KernelMaterialInkOverlay, KernelMaterialInkToolbar, MaterialInkController } from './KernelMaterialInkPanel';
 import { KernelScratchpadPanel } from './KernelScratchpadPanel';
+import { KernelTeacherGradingWorkspace } from './KernelTeacherGradingWorkspace';
 
 describe('PR #214 — Live Stroke Rendering Before pointerup & Touch Scroll Guard', () => {
   afterEach(() => {
@@ -502,5 +506,190 @@ describe('P1-Track 5 — Four-Canvas Ink Profile Sync, Evidence Canvas Hardening
     await screen.findByAltText('旧稿题干原底图');
     fireEvent.click(screen.getByRole('button', { name: '作答期圈画' }));
     await screen.findByText('[重点批注] 审题批注');
+  });
+
+  it('renders 正式手写作答 · 历史原稿待核验 in both student review and teacher grading views when inkState is legacy_unverified without ink', async () => {
+    const runId = 'run_legacy_ink' as RunId;
+    const ns = 'ns_leg' as NamespaceId;
+    const qId = 'q-leg-1' as NodeId;
+    const slotId = 'response' as SlotId;
+
+    const spec: PublicRunSpec = {
+      specId: 'spec_leg',
+      version: '1.0.0',
+      nodes: [
+        {
+          nodeId: qId,
+          materialRefs: [],
+          slots: [{ slotId, itemRef: { itemId: qId as never, version: '1.0.0' as never }, acceptKinds: ['scalar'] }],
+        },
+      ],
+    };
+
+    const publicItems = new Map<string, RunBootstrapData['publicItems'][number]>([
+      [
+        `${qId}@1.0.0`,
+        {
+          schemaVersion: 1,
+          namespaceId: ns,
+          itemId: qId as never,
+          version: '1.0.0' as never,
+          kind: 'ownclass.question.response',
+          visibility: 'public',
+          publicPayload: { id: 'q-leg-1', type: 'solve', difficulty: 2, knowledge: ['代数'], stemMd: '求 x 的值。', hintCount: 0 },
+          createdAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+    ]);
+
+    const initialView: ProjectedView = {
+      runId,
+      policyRevision: 1,
+      deadlineRevision: 1,
+      runCompleted: true,
+      deadlinePassed: false,
+      nodes: {
+        [qId]: {
+          nodeId: qId,
+          active: false,
+          unlocked: true,
+          completed: true,
+          hasPendingEval: false,
+          attemptCount: 1,
+          canStartNewAttempt: false,
+          allowedCommands: [],
+          attempts: [
+            {
+              attemptId: 'att_1' as AttemptId,
+              sequence: 1,
+              deliveries: [
+                {
+                  envelopeVersion: 1,
+                  payloadVersion: 1,
+                  factId: 'deliv_1' as DeliveryId,
+                  runSeq: 1,
+                  runId,
+                  operationId: 'op_deliv_1' as OperationId,
+                  payloadHash: 'sha256:v1:0000' as VersionedDigest,
+                  actorOpaqueId: 'actor_1' as ActorOpaqueId,
+                  actorKind: 'human',
+                  recordedAt: '2026-12-01T00:05:00.000Z',
+                  kind: 'delivery',
+                  nodeId: qId,
+                  attemptId: 'att_1' as AttemptId,
+                  entries: [{ slotId, payload: { kind: 'scalar', value: 'x = 5' } }],
+                  isPostReveal: false,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/student/attempts/') && url.endsWith('/context')) {
+        return Response.json({
+          ok: true,
+          data: {
+            runId,
+            questionFacts: [{ nodeId: qId, inkState: 'legacy_unverified', ink: null }],
+          },
+        });
+      }
+      return Response.json({ ok: true, value: { revision: 0, draft: null } });
+    }));
+
+    const client = new OwnClassKernelClient({
+      baseUrl: '',
+      fetchImpl: async () => Response.json({ ok: true, value: { revision: 0, draft: null } }),
+    });
+
+    render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={runId}
+          namespaceId={ns}
+          principalId={'stu_leg' as PrincipalId}
+          readOnly={true}
+          spec={spec}
+          publicItems={publicItems}
+          client={client}
+          initialView={initialView}
+        />
+      </MemoryRouter>,
+    );
+    await screen.findByText('正式手写作答 · 历史原稿待核验');
+    cleanup();
+
+    const attemptMeta: TeacherAttemptDetailData = {
+      sourceType: 'course',
+      courseId: crypto.randomUUID(),
+      courseName: '初二数学',
+      assignmentId: null,
+      assignmentTitle: null,
+      unitId: 'u-1',
+      unitTitle: '一次函数',
+      attemptNo: 1,
+      runId,
+      attemptId: crypto.randomUUID(),
+      studentId: crypto.randomUUID(),
+      studentName: '王同学',
+      status: 'submitted',
+      scoreAuto: null,
+      scoreFinal: null,
+      correctCount: 0,
+      wrongCount: 0,
+      notDoneCount: 0,
+      pendingCount: 1,
+      startedAt: '2026-12-01T00:00:00.000Z',
+      submittedAt: '2026-12-01T00:05:00.000Z',
+      activeSec: 120,
+      questions: [
+        {
+          questionId: qId,
+          responseId: crypto.randomUUID(),
+          no: 1,
+          unitId: 'u-1',
+          unitTitle: '一次函数',
+          type: 'solve',
+          difficulty: 2,
+          knowledge: ['代数'],
+          stemMd: '求 x 的值。',
+          answer: { kind: 'final', finalAnswer: 'x = 5' },
+          autoCorrect: null,
+          finalCorrect: null,
+          answered: true,
+          studentFlag: null,
+          teacherMark: null,
+          teacherComment: null,
+          activeSec: 120,
+          hintsUsed: 0,
+          changeCount: 0,
+          ink: null,
+          inkState: 'legacy_unverified',
+          hasScratch: false,
+          materialIds: [],
+          memoSequences: [],
+          answers: null,
+          solutionMd: null,
+        },
+      ],
+    };
+
+    render(
+      <MemoryRouter>
+        <KernelTeacherGradingWorkspace
+          runId={runId}
+          spec={spec}
+          publicItems={publicItems}
+          client={client}
+          initialView={initialView}
+          attemptMeta={attemptMeta}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.getByText('正式手写作答 · 历史原稿待核验')).toBeInTheDocument();
   });
 });
