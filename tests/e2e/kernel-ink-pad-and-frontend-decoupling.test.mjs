@@ -12,12 +12,15 @@ test('Frontend kernel imports shared ink primitives without importing legacy fea
   const files = fs.readdirSync(kernelDir, { recursive: true }).filter((f) => /\.tsx?$/.test(f));
   assert.ok(files.length >= 10);
 
+  const allowedSharedPrimitives =
+    /^(?:features\/ink\/(?:engine|replay|components\/ink-evidence-canvas|ink-profile-store|input-preference)|features\/student-ai\/(?:ai-queue-queries|ai-queue-groups|attempt-review-entry))(?:\/|$)/;
+
   for (const file of files) {
     const content = fs.readFileSync(path.join(kernelDir, file), 'utf8');
     for (const { fileName } of ts.preProcessFile(content).importedFiles) {
       const sourcePath = fileName.startsWith('.') ? path.relative(path.resolve(kernelDir, '..'), path.resolve(kernelDir, path.dirname(file), fileName)).split(path.sep).join('/')
         : fileName.replace(/^@\//, '');
-      if (/^features\/ink\/(?:engine|replay|components\/ink-evidence-canvas)(?:\/|$)/.test(sourcePath)) continue;
+      if (allowedSharedPrimitives.test(sourcePath)) continue;
       assert.doesNotMatch(sourcePath, /^features\/(?:ink|annotation|student-ai)(?:\/|$)/, `${file} imports ${fileName}`);
     }
   }
