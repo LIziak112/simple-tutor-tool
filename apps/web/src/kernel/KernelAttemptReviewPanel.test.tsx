@@ -1,7 +1,11 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { z } from 'zod';
 import { aiAttemptReviewCreateRequestSchema, type AiAttemptReviewTaskPublic } from '@tutor/contract';
+import { MemoryRouter } from 'react-router';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { studentAiQueueSummaryKey } from '@/features/student-ai/ai-queue-queries';
+import { attemptReviewQueueKey } from '@/features/student-ai/attempt-review-entry';
 import { KernelAttemptReviewPanel } from './KernelAttemptReviewPanel';
 
 const attemptId = '11111111-1111-4111-8111-111111111111';
@@ -14,6 +18,7 @@ let failCreateOnce = false;
 let savedMutation: string | null = null;
 const result = { schemaVersion: 1, overview: '<script>bad()</script> Useful review.', knowledgeFindings: [{ statement: 'Recheck the first answer.', evidenceQuestionNos: [1], basis: 'ai_hypothesis', confidence: 'low' }], errorPatterns: [], performanceNotes: [], trainingPlan: [], limitations: ['No timing evidence.'] };
 const ok = (data: unknown) => new Response(JSON.stringify({ ok: true, data }), { status: 200, headers: { 'content-type': 'application/json' } });
+
 beforeEach(() => {
   tasks = []; failCreateOnce = false; savedMutation = null;
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -34,7 +39,13 @@ beforeEach(() => {
       return ok(tasks[0]);
     }
     if (url.endsWith(`/${taskId}`)) return ok({ task: tasks[0], result, questionIds: ['q1', 'q2'] });
-    if (url.includes('/attempt-reviews?')) return ok({ tasks: tasks.filter(task => !task.archivedAt), nextCursor: null });
+    if (url.includes('/attempt-reviews?')) {
+      const onlyArchived = url.includes('archived=only');
+      return ok({
+        tasks: tasks.filter(task => onlyArchived ? Boolean(task.archivedAt) : !task.archivedAt),
+        nextCursor: null,
+      });
+    }
     throw new Error(`Unexpected request ${url}`);
   }));
 });
@@ -100,3 +111,74 @@ it('does not overwrite a newly created task with an older in-flight list respons
   expect(screen.getByText('等待领取')).toBeInTheDocument();
 });
 
+it('auto-opens a replied report from ?aiReview=<taskId>, marks it read, and invalidates queue caches', async () => {
+  tasks = [{ ...freshTask(), status: 'replied', hasResult: true, allowedActions: ['open', 'archive'] }];
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[`/s/attempts/${attemptId}?aiReview=${taskId}`]}>
+        <KernelAttemptReviewPanel attemptId={attemptId} ownerKey="student-a" released />
+      </MemoryRouter>
+    </QueryClientProvider>
+  );
+
+  expect(await screen.findByText(result.overview)).toBeInTheDocument();
+  await waitFor(() => expect(tasks[0]?.openedAt).not.toBeNull());
+  expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: studentAiQueueSummaryKey });
+  expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: attemptReviewQueueKey });
+});
+
+it('preserves an archived report opened via ?aiReview=<taskId> even when initial unarchived list resolves later', async () => {
+  tasks = [{
+    ...freshTask(),
+    status: 'replied',
+    hasResult: true,
+    openedAt: '2026-11-27T12:01:00Z',
+    archivedAt: '2026-11-27T12:02:00Z',
+    allowedActions: ['open'],
+  }];
+  const fetcher = globalThis.fetch;
+  let releaseUnarchivedList: ((response: Response) => void) | undefined;
+  const delayedUnarchivedList = new Promise<Response>(resolve => { releaseUnarchivedList = resolve; });
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('/attempt-reviews?') && url.includes('archived=exclude')) {
+      return delayedUnarchivedList;
+    }
+    return fetcher(input, init);
+  });
+
+  render(
+    <MemoryRouter initialEntries={[`/s/attempts/${attemptId}?aiReview=${taskId}`]}>
+      <KernelAttemptReviewPanel attemptId={attemptId} ownerKey="student-a" released />
+    </MemoryRouter>
+  );
+
+  expect(await screen.findByText(result.overview)).toBeInTheDocument();
+  await act(async () => {
+    releaseUnarchivedList?.(ok({ tasks: [], nextCursor: null }));
+    await delayedUnarchivedList;
+  });
+  expect(screen.getByText(result.overview)).toBeInTheDocument();
+  expect((screen.getByRole('checkbox', { name: '已归档' }) as HTMLInputElement).checked).toBe(true);
+});
+
+it('focuses the review panel without fetching invalid detail when ?aiReview=panel', async () => {
+  tasks = [freshTask()];
+  const scrollSpy = vi.fn();
+  const originalScroll = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = scrollSpy;
+  try {
+    render(
+      <MemoryRouter initialEntries={[`/s/attempts/${attemptId}?aiReview=panel`]}>
+        <KernelAttemptReviewPanel attemptId={attemptId} ownerKey="student-a" released />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText('等待领取')).toBeInTheDocument();
+    expect(scrollSpy).toHaveBeenCalled();
+  } finally {
+    HTMLElement.prototype.scrollIntoView = originalScroll;
+  }
+});

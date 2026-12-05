@@ -1,3 +1,4 @@
+import { QueryClientContext } from '@tanstack/react-query';
 import {
   type AiAttemptReviewAction,
   type AiAttemptReviewCreateRequest,
@@ -11,11 +12,18 @@ import {
   aiAttemptReviewTaskPublicSchema,
 } from '@tutor/contract';
 import { Sparkles } from 'lucide-react';
-import { useEffect, useId, useRef, useState } from 'react';
-import type { ZodType } from 'zod';
+import { useContext, useEffect, useId, useRef, useState } from 'react';
+import { useInRouterContext, useLocation } from 'react-router';
+import { type ZodType, z } from 'zod';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
+import { studentAiQueueSummaryKey } from '@/features/student-ai/ai-queue-queries';
+import {
+  ATTEMPT_REVIEW_PANEL_TARGET,
+  ATTEMPT_REVIEW_PARAM,
+  attemptReviewQueueKey,
+} from '@/features/student-ai/attempt-review-entry';
 import { ApiError, callApiData, requestErrorMessage } from '@/lib/api-response';
 
 export interface KernelAttemptReviewPanelProps {
@@ -55,17 +63,34 @@ const ACTION: Record<AiAttemptReviewAction, string> = {
   retry: '重试任务',
 };
 
+function RouterAwareReviewSession(props: KernelAttemptReviewPanelProps) {
+  const location = useLocation();
+  return <ReviewSession {...props} locationSearch={location.search} />;
+}
+
 /** Host UI consumes only the formal contract; no retired attempt/answering plugins or local grading. */
 export function KernelAttemptReviewPanel(props: KernelAttemptReviewPanelProps) {
+  const inRouter = useInRouterContext();
+  const sessionKey = `${props.ownerKey}:${props.attemptId}:${props.baseUrl ?? ''}:${props.released}`;
+  if (inRouter) {
+    return <RouterAwareReviewSession key={sessionKey} {...props} />;
+  }
   return (
     <ReviewSession
-      key={`${props.ownerKey}:${props.attemptId}:${props.baseUrl ?? ''}:${props.released}`}
+      key={sessionKey}
       {...props}
+      locationSearch={typeof window !== 'undefined' ? window.location.search : ''}
     />
   );
 }
 
-function ReviewSession({ attemptId, released, baseUrl = '' }: KernelAttemptReviewPanelProps) {
+function ReviewSession({
+  attemptId,
+  released,
+  baseUrl = '',
+  locationSearch,
+}: KernelAttemptReviewPanelProps & { readonly locationSearch: string }) {
+  const queryClient = useContext(QueryClientContext);
   const [tasks, setTasks] = useState<AiAttemptReviewTaskPublic[]>([]);
   const [preview, setPreview] = useState<AiAttemptReviewPreviewData | null>(null);
   const [detail, setDetail] = useState<AiAttemptReviewDetailData | null>(null);
@@ -78,8 +103,17 @@ function ReviewSession({ attemptId, released, baseUrl = '' }: KernelAttemptRevie
   const inFlight = useRef(false);
   const listVersion = useRef(0);
   const controller = useRef<AbortController | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const handledTargetRef = useRef<string | null>(null);
+  const autoOpenedIdRef = useRef<string | null>(null);
   const purposeId = useId();
   const base = `${baseUrl}/api/student/ai/attempt-reviews`;
+
+  function invalidateReviewQueueCaches() {
+    if (!queryClient) return;
+    void queryClient.invalidateQueries({ queryKey: studentAiQueueSummaryKey });
+    void queryClient.invalidateQueries({ queryKey: attemptReviewQueueKey });
+  }
 
   function request<T>(
     schema: ZodType<T>,
@@ -113,7 +147,11 @@ function ReviewSession({ attemptId, released, baseUrl = '' }: KernelAttemptRevie
         setTasks(data.tasks);
         setHasMore(data.nextCursor !== null);
         setDetail((previous) =>
-          previous && data.tasks.some((task) => task.id === previous.task.id) ? previous : null
+          previous &&
+          (data.tasks.some((task) => task.id === previous.task.id) ||
+            autoOpenedIdRef.current === previous.task.id)
+            ? previous
+            : null
         );
       }
     } catch (err) {
@@ -134,6 +172,66 @@ function ReviewSession({ attemptId, released, baseUrl = '' }: KernelAttemptRevie
     return () => ac.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [base, attemptId, released, archived]);
+
+  const aiReviewTarget = new URLSearchParams(locationSearch).get(ATTEMPT_REVIEW_PARAM);
+
+  useEffect(() => {
+    if (!aiReviewTarget) return;
+    const targetKey = `${attemptId}:${released}:${aiReviewTarget}`;
+    if (handledTargetRef.current === targetKey) return;
+
+    if (aiReviewTarget === ATTEMPT_REVIEW_PANEL_TARGET) {
+      handledTargetRef.current = targetKey;
+      sectionRef.current?.scrollIntoView?.({ block: 'start' });
+      return;
+    }
+    if (!released || !z.uuid().safeParse(aiReviewTarget).success) return;
+
+    handledTargetRef.current = targetKey;
+    autoOpenedIdRef.current = aiReviewTarget;
+    listVersion.current += 1;
+    const ac = new AbortController();
+
+    void (async () => {
+      try {
+        const value = await request(
+          aiAttemptReviewDetailDataSchema,
+          `/${encodeURIComponent(aiReviewTarget)}`,
+          ac.signal
+        );
+        if (ac.signal.aborted || value.task.attemptId !== attemptId) return;
+        let finalTask = value.task;
+        if (finalTask.openedAt === null && finalTask.allowedActions.includes('open')) {
+          finalTask = await request(
+            aiAttemptReviewTaskPublicSchema,
+            `/${encodeURIComponent(aiReviewTarget)}/actions`,
+            ac.signal,
+            { action: 'open' }
+          );
+          invalidateReviewQueueCaches();
+        }
+        if (ac.signal.aborted) return;
+        setDetail({ ...value, task: finalTask });
+        if (finalTask.archivedAt !== null) {
+          setArchived(true);
+        }
+        setTasks((rows) =>
+          rows.some((row) => row.id === finalTask.id)
+            ? rows.map((row) => (row.id === finalTask.id ? finalTask : row))
+            : rows
+        );
+        sectionRef.current?.scrollIntoView?.({ block: 'start' });
+      } catch (err) {
+        if (!ac.signal.aborted) {
+          autoOpenedIdRef.current = null;
+          setError(requestErrorMessage(err, '打开复盘报告失败。'));
+        }
+      }
+    })();
+
+    return () => ac.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aiReviewTarget, attemptId, base, released]);
 
   async function perform(operation: (signal: AbortSignal) => Promise<void>) {
     const ac = controller.current;
@@ -191,6 +289,7 @@ function ReviewSession({ attemptId, released, baseUrl = '' }: KernelAttemptRevie
         data.task,
         ...previous.filter((task) => task.id !== data.task.id),
       ]);
+      invalidateReviewQueueCaches();
     }
   }
 
@@ -206,8 +305,10 @@ function ReviewSession({ attemptId, released, baseUrl = '' }: KernelAttemptRevie
         action: name,
       });
       if (!signal.aborted) {
+        autoOpenedIdRef.current = opened.id;
         setDetail({ ...value, task: opened });
         setTasks((rows) => rows.map((row) => (row.id === opened.id ? opened : row)));
+        invalidateReviewQueueCaches();
       }
       return;
     }
@@ -221,13 +322,16 @@ function ReviewSession({ attemptId, released, baseUrl = '' }: KernelAttemptRevie
           : rows.map((row) => (row.id === task.id ? updated : row))
       );
       if (name === 'archive') {
+        if (autoOpenedIdRef.current === task.id) autoOpenedIdRef.current = null;
         setDetail((previous) => (previous?.task.id === task.id ? null : previous));
       }
+      invalidateReviewQueueCaches();
     }
   }
 
   return (
     <section
+      ref={sectionRef}
       className="space-y-4 rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-card-foreground shadow-[var(--card-shadow)] sm:p-6"
       aria-label="整卷 AI 复盘"
     >
@@ -272,6 +376,7 @@ function ReviewSession({ attemptId, released, baseUrl = '' }: KernelAttemptRevie
                 checked={archived}
                 disabled={busy}
                 onChange={(event) => {
+                  autoOpenedIdRef.current = null;
                   setDetail(null);
                   setArchived(event.target.checked);
                 }}
@@ -416,7 +521,14 @@ function ReviewSession({ attemptId, released, baseUrl = '' }: KernelAttemptRevie
                 以下为 AI 建议，不是新的评分。报告内容按纯文本安全呈现。
               </p>
             </div>
-            <Button variant="ghost" size="sm" onClick={() => setDetail(null)}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                autoOpenedIdRef.current = null;
+                setDetail(null);
+              }}
+            >
               关闭报告
             </Button>
           </div>
