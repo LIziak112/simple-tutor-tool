@@ -28,7 +28,7 @@ import {
   type StudentAnswer,
   type TeacherAttemptListQuery,
 } from '@tutor/contract';
-import { loadStudentAiHelpKeys } from './analytics-lecture-telemetry.js';
+import { loadStudentAiHelpKeys, loadStudentLectureReadingMaps } from './analytics-lecture-telemetry.js';
 import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 import { hasQuestionCorrection } from './host-question-learning.js';
 import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
@@ -436,7 +436,8 @@ export async function buildAnalyticsStudent(
   const data = { studentId: publicStudentId(studentId), studentName, archived, range, trend: analyticsTrend(attempts), knowledge,
     totals: { correctCount, judgedCount, pendingCount, selfJudgedCount, correctRate },
     anomalies: analyticsAnomalyDetails(analyticsAnomalies(rows, projection.domainAttempts, nowIso)),
-    redo: analyticsRedo(studentAttempts), wrongQuestions: analyticsWrongHistory(rows), offline: analyticsOffline(attempts), lectures: [] };
+    redo: analyticsRedo(studentAttempts), wrongQuestions: analyticsWrongHistory(rows), offline: analyticsOffline(attempts),
+    lectures: loadStudentLectureReadingMaps(db, actor.namespaceId, studentId, range, projection.courseId) };
   analyticsStudentDataSchema.parse(data);
   return data;
 }

@@ -406,3 +406,225 @@ test('teacher roster reports live lastActivityAt/pendingCount/inProgressLessonCo
   assert.equal(aiRow.hasAiHelp, true);
   assert.equal(plainRow.hasAiHelp, false);
 });
+
+test('student analytics aggregates lecture reading maps from host_lecture_events WITHOUT ROWID with idle deduction, folds, steps, degraded versions, and course/day filters', async t => {
+  const f = await fixture(t);
+  const db = f.server.handle.app.kernel.store.db;
+  const ns = f.server.sessionStore.findByToken(f.tc.split('=')[1]).namespaceId;
+
+  const lecture1Id = randomUUID();
+  const lecture2Id = randomUUID();
+  const v1UpdatedAt = '2026-11-26T08:00:00.000Z';
+  const v2UpdatedAt = '2026-11-27T09:00:00.000Z';
+
+  const lecture1Md = [
+    '---',
+    'kind: lecture',
+    'title: 第1讲 函数单调性',
+    '---',
+    '',
+    '# 第1讲 函数单调性',
+    '',
+    '## 一、定义与几何直观',
+    '',
+    '设函数 $f(x)$ 在区间 $I$ 上有定义，若任意 $x_1 < x_2$ 都有 $f(x_1) < f(x_2)$，则称单调递增。',
+    '',
+    '```md',
+    '## 代码块内伪标题不进目录',
+    ':::fold{title="伪折叠"}',
+    '代码块内不编号',
+    ':::',
+    '```',
+    '',
+    ':::hint',
+    '先取定区间内任意两点，再作差变形定号。',
+    ':::',
+    '',
+    '::::steps',
+    ':::step{title="取值"}',
+    '任取 $x_1 < x_2$。',
+    ':::',
+    ':::step{title="作差"}',
+    '计算 $f(x_1) - f(x_2)$。',
+    ':::',
+    ':::step{title="定号"}',
+    '判断符号得出结论。',
+    ':::',
+    '::::',
+    '',
+    '## 二、典型例题剖析',
+    '',
+    '::::example{title="例 1"}',
+    '证明 $f(x) = x^3$ 在 $\\mathbb{R}$ 上递增。',
+    ':::solution',
+    '利用立方差公式 $x_1^3 - x_2^3 = (x_1 - x_2)(x_1^2 + x_1 x_2 + x_2^2)$ 即可定号。',
+    ':::',
+    '::::',
+    '',
+    '### 2.1 易错警示',
+    '',
+    ':::fold{title="反例说明"}',
+    '反比例函数在定义域上不能直接说单调递减。',
+    ':::',
+    '',
+    '::::steps',
+    ':::step{title="单步首项"}',
+    '初始可见步骤。',
+    ':::',
+    ':::step{title="无锚点揭晓"}',
+    '验证无前置锚点单步揭晓不误判为连点跳过。',
+    ':::',
+    '::::',
+  ].join('\n');
+
+  const lecture2Md = [
+    '---',
+    'kind: lecture',
+    'title: 第2讲 奇偶性初步',
+    '---',
+    '',
+    '# 第2讲 奇偶性初步',
+    '',
+    '## 一、奇函数与偶函数',
+    '',
+    '定义域关于原点对称是讨论奇偶性的前提条件。',
+    '',
+    '::::steps',
+    ':::step{title="看定义域"}',
+    '先验对称性。',
+    ':::',
+    ':::step{title="算 f(-x)"}',
+    '比较与 f(x) 的关系。',
+    ':::',
+    '::::',
+  ].join('\n');
+
+  db.prepare(
+    `INSERT INTO host_library_lectures (id, namespace_id, folder_id, kind, title, markdown, deleted_at, updated_at)
+     VALUES (?, ?, NULL, 'lecture', ?, ?, NULL, ?)`,
+  ).run(lecture1Id, ns, '第1讲 函数单调性', lecture1Md, v2UpdatedAt);
+  db.prepare(
+    `INSERT INTO host_library_lectures (id, namespace_id, folder_id, kind, title, markdown, deleted_at, updated_at)
+     VALUES (?, ?, NULL, 'lecture', ?, ?, NULL, ?)`,
+  ).run(lecture2Id, ns, '第2讲 奇偶性初步', lecture2Md, v2UpdatedAt);
+
+  const courseA = await f.req(f.tc, '/api/teacher/courses', { name: 'Course A' }, 201);
+  const courseB = await f.req(f.tc, '/api/teacher/courses', { name: 'Course B' }, 201);
+  await f.req(f.tc, `/api/teacher/courses/${courseA.id}/members`, { studentIds: [f.learner.id] });
+  await f.req(f.tc, `/api/teacher/courses/${courseB.id}/members`, { studentIds: [f.learner.id] });
+  await f.req(f.tc, `/api/teacher/courses/${courseA.id}/items`, { items: [{ kind: 'lecture', refId: lecture1Id }], visible: true }, 201);
+  await f.req(f.tc, `/api/teacher/courses/${courseB.id}/items`, { items: [{ kind: 'lecture', refId: lecture2Id }], visible: true }, 201);
+
+  const deliver = async (lectureId, events) => {
+    const eventIds = events.map(() => randomUUID());
+    return f.req(f.learner.cookie, '/api/student/events/deliver', {
+      events,
+      delivery: { ownerId: f.learner.id, lectureId, eventIds },
+    });
+  };
+
+  // Lecture 1 AST docIndex layout:
+  // 1: hint (host=0), 2: steps(3 steps: 3,4,5; host=0), 6: example (host=1), 7: solution (host=1), 8: fold (host=2), 9: steps(2 steps: 10,11; host=2)
+  const baseMs = Date.parse('2026-11-27T10:00:00.000Z');
+  await deliver(lecture1Id, [
+    // Unanchored first event: reveal step 2 on docIndex=9 -> must NOT be falsely classified as rush-skipped via null < 3!
+    { type: 'directive_interact', clientTs: baseMs - 20_000, host: 'lecture', lectureId: lecture1Id, name: 'steps', index: 9, action: 'reveal', step: 2, lectureUpdatedAt: v2UpdatedAt },
+    { type: 'lecture_hidden', clientTs: baseMs - 19_000, lectureId: lecture1Id, viewId: 'v0' },
+
+    // Main session v1
+    { type: 'lecture_visible', clientTs: baseMs, lectureId: lecture1Id, viewId: 'v1' },
+    { type: 'lecture_section_focus', clientTs: baseMs, lectureId: lecture1Id, headingIndex: 0, lectureUpdatedAt: v2UpdatedAt },
+    // Legacy lecture_expand on hint (docIndex=1) at +5s, read for 10s
+    { type: 'lecture_expand', clientTs: baseMs + 5_000, lectureId: lecture1Id, directive: 'hint', index: 1 },
+    { type: 'directive_interact', clientTs: baseMs + 15_000, host: 'lecture', lectureId: lecture1Id, name: 'hint', index: 1, action: 'close', lectureUpdatedAt: v2UpdatedAt },
+    // Rush-skip steps container docIndex=2 (step 2 at +16s, step 3 at +17s => pace [16, 1] sorted [1, 16]? wait: 2 items median=(1+16)/2=8.5 unless both <3: let's tap at +1s and +2s after section re-focus or +2s/+3s!)
+    // Idle gap [20s, 50s] (30s idle inside section 0!)
+    { type: 'idle_start', clientTs: baseMs + 20_000 },
+    { type: 'idle_end', clientTs: baseMs + 50_000 },
+    // Stale lectureUpdatedAt event (must increment degradedEventCount and NOT jump to section 2!)
+    { type: 'lecture_toc_jump', clientTs: baseMs + 55_000, lectureId: lecture1Id, headingIndex: 2, lectureUpdatedAt: v1UpdatedAt },
+    // Move to section 1 at +60s (so section 0 raw=60s, active dwell=30s!)
+    { type: 'lecture_section_focus', clientTs: baseMs + 60_000, lectureId: lecture1Id, headingIndex: 1, lectureUpdatedAt: v2UpdatedAt },
+    // Open nested solution (docIndex=7) at +64s (offset=4s), close at +65s (1s -> opened-unread)
+    { type: 'directive_interact', clientTs: baseMs + 64_000, host: 'lecture', lectureId: lecture1Id, name: 'solution', index: 7, action: 'open', lectureUpdatedAt: v2UpdatedAt },
+    { type: 'directive_interact', clientTs: baseMs + 65_000, host: 'lecture', lectureId: lecture1Id, name: 'solution', index: 7, action: 'close', lectureUpdatedAt: v2UpdatedAt },
+    // Re-focus section 0 at +70s and rush-click steps docIndex=2 at +71s and +72s (paces [1, 1] -> med=1 < 3 -> rush-skipped!)
+    { type: 'lecture_section_focus', clientTs: baseMs + 70_000, lectureId: lecture1Id, headingIndex: 0, lectureUpdatedAt: v2UpdatedAt },
+    { type: 'directive_interact', clientTs: baseMs + 71_000, host: 'lecture', lectureId: lecture1Id, name: 'steps', index: 2, action: 'reveal', step: 2, lectureUpdatedAt: v2UpdatedAt },
+    { type: 'directive_interact', clientTs: baseMs + 72_000, host: 'lecture', lectureId: lecture1Id, name: 'steps', index: 2, action: 'reveal', step: 3, lectureUpdatedAt: v2UpdatedAt },
+    // Unclosed tail session: open hint again at +72s and focus stays until +75s without lecture_hidden!
+    { type: 'directive_interact', clientTs: baseMs + 72_000, host: 'lecture', lectureId: lecture1Id, name: 'hint', index: 1, action: 'open', lectureUpdatedAt: v2UpdatedAt },
+    { type: 'net_offline', clientTs: baseMs + 75_000 },
+  ]);
+
+  // Lecture 2 in Course B: step-by-step reading at later timestamp
+  f.tick('2026-11-27T10:05:00.000Z');
+  const l2Base = Date.parse('2026-11-27T10:04:00.000Z');
+  await deliver(lecture2Id, [
+    { type: 'lecture_visible', clientTs: l2Base, lectureId: lecture2Id, viewId: 'v2' },
+    { type: 'lecture_section_focus', clientTs: l2Base, lectureId: lecture2Id, headingIndex: 0, lectureUpdatedAt: v2UpdatedAt },
+    { type: 'directive_interact', clientTs: l2Base + 12_000, host: 'lecture', lectureId: lecture2Id, name: 'steps', index: 1, action: 'reveal', step: 2, lectureUpdatedAt: v2UpdatedAt },
+    { type: 'lecture_hidden', clientTs: l2Base + 25_000, lectureId: lecture2Id, viewId: 'v2' },
+  ]);
+
+  const allStats = analyticsStudentDataSchema.parse(
+    await f.req(f.tc, `/api/teacher/analytics/student/${f.learner.id}?days=all`),
+  );
+  assert.equal(allStats.lectures.length, 2);
+  assert.equal(allStats.lectures[0].lectureId, lecture2Id, 'ordered by most recent lecture event DESC');
+  assert.equal(allStats.lectures[1].lectureId, lecture1Id);
+
+  const l2Map = allStats.lectures[0].map;
+  assert.equal(l2Map.sections[0].dwellSec, 25);
+  assert.deepEqual(l2Map.steps[0].paceSec, [12]);
+  assert.equal(l2Map.steps[0].status, 'step-by-step');
+
+  const l1Map = allStats.lectures[1].map;
+  assert.equal(l1Map.sections.length, 3, 'fenced code fake heading excluded');
+  // Section 0: [0,60s] raw=60s (minus 30s idle = 30s) + [70s,75s] unclosed tail 5s => rawDwellSec=65, dwellSec=35
+  assert.equal(l1Map.sections[0].rawDwellSec, 65);
+  assert.equal(l1Map.sections[0].dwellSec, 35);
+  assert.ok(l1Map.sections[0].dwellSec <= l1Map.sections[0].rawDwellSec);
+  // Section 1: [60s,70s] => 10s; Section 2: never reached (stale toc_jump ignored!)
+  assert.equal(l1Map.sections[1].dwellSec, 10);
+  assert.equal(l1Map.sections[2].reached, false);
+  assert.equal(l1Map.sections[2].status, 'not-reached');
+
+  // Folds: docIndex 1 (hint, opened twice: 10s + 3s tail = 13s -> read), docIndex 7 (solution inside example, 1s -> opened-unread), docIndex 8 (fold, not-opened)
+  assert.deepEqual(
+    l1Map.folds.map(fl => [fl.docIndex, fl.name, fl.hostHeadingIndex, fl.openCount, fl.firstOpenOffsetSec, fl.dwellSec, fl.status]),
+    [
+      [1, 'hint', 0, 2, 5, 13, 'read'],
+      [7, 'solution', 1, 1, 4, 1, 'opened-unread'],
+      [8, 'fold', 2, 0, null, 0, 'not-opened'],
+    ],
+  );
+  // Steps: docIndex 2 -> paceSec [1, 1] -> rush-skipped; docIndex 9 -> unanchored single reveal -> paceSec [] -> step-by-step (NOT rush-skipped!)
+  assert.deepEqual(
+    l1Map.steps.map(st => [st.docIndex, st.revealedCount, st.total, st.paceSec, st.status]),
+    [
+      [2, 3, 3, [1, 1], 'rush-skipped'],
+      [9, 2, 2, [], 'step-by-step'],
+    ],
+  );
+  assert.equal(l1Map.summary.degradedEventCount, 1);
+  assert.equal(l1Map.summary.hintOpenCount, 2);
+  assert.equal(l1Map.summary.solutionOpenCount, 1);
+  assert.equal(l1Map.summary.stepsRushContainerCount, 1);
+  assert.equal(l1Map.summary.stepsTotalContainers, 2);
+  assert.equal(l1Map.summary.readSec, 45);
+  assert.ok(l1Map.summary.totalVisibleSec >= l1Map.summary.readSec);
+
+  // Course filter scopes lectures to Course A only
+  const courseAStats = analyticsStudentDataSchema.parse(
+    await f.req(f.tc, `/api/teacher/analytics/student/${f.learner.id}?days=all&courseId=${courseA.id}`),
+  );
+  assert.deepEqual(courseAStats.lectures.map(l => l.lectureId), [lecture1Id]);
+
+  // Days window filter excludes older reading events once clock advances 3 days and ?days=1 is queried
+  f.tick('2026-11-30T10:05:00.000Z');
+  const recentOnly = analyticsStudentDataSchema.parse(
+    await f.req(f.tc, `/api/teacher/analytics/student/${f.learner.id}?days=1`),
+  );
+  assert.deepEqual(recentOnly.lectures, []);
+});
