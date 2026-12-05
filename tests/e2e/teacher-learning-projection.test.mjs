@@ -363,3 +363,333 @@ test('personal account pending queue grades and echoes released rationale withou
   const blindDetail = teacherAttemptDetailDataSchema.parse((await call(pc, 'teacher', 'GET', `/api/teacher/attempts/${openBlind.runId}`)).data);
   assert.equal(blindDetail.questions[1].autoCorrect, null, 'unreleased after_due run must not disclose raw verdicts to personal account');
 });
+
+test('P1-Track 2: teacherReview multi-target dynamic-CAS revoke, personal draft/blind gate, and released V3 native teacherComment without blind leak', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p1-t2-projection-'));
+  let now = '2026-12-05T12:00:00.000Z';
+  const server = createOwnClassV3Server({
+    databasePath: path.join(dir, 'db'),
+    blobDir: path.join(dir, 'blobs'),
+    backupDir: path.join(dir, 'backups'),
+    clock: { nowIso: () => now, monotonicMs: () => Date.parse(now) },
+  });
+  t.after(() => {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const call = async (cookie, portal, method, url, body, expected = 200) => {
+    const res = await server.app.request('http://localhost' + url, {
+      method,
+      headers: {
+        ...(cookie ? { Cookie: cookie } : {}),
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+        'x-portal': portal,
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    const json = await res.json();
+    assert.equal(res.status, expected, `${method} ${url}: ${JSON.stringify(json)}`);
+    return { res, rawJson: json, data: json.data ?? json.value };
+  };
+
+  // 1. Class teacher + student setup
+  const setup = await call('', 'teacher', 'POST', '/api/public/teacher/setup', {
+    loginName: 't2_admin',
+    password: 'Synthetic-Password-123!',
+  }, 201);
+  const tc = setup.res.headers.get('set-cookie').split(';')[0];
+  await call(tc, 'teacher', 'PATCH', '/api/admin/settings', {
+    allowRegistration: true,
+    personalInviteCode: 'P1T2-INVITE',
+  });
+
+  const createdStudent = (await call(tc, 'teacher', 'POST', '/api/teacher/students', {
+    displayName: '测试学生甲',
+    loginName: 'stu_t2',
+    password: 'Synthetic-Password-123!',
+  }, 201)).data;
+  const stuLogin = await call('', 'student', 'POST', '/api/public/student/login', {
+    loginName: 'stu_t2',
+    password: 'Synthetic-Password-123!',
+  });
+  const sc = stuLogin.res.headers.get('set-cookie').split(';')[0];
+
+  const unit = (await call(tc, 'teacher', 'POST', '/api/teacher/import/commit', {
+    markdown: [
+      '---',
+      'kind: practice',
+      'unit: t2_unit',
+      'title: 主客观混合批改单元',
+      '---',
+      '',
+      '::::question{id=q_subj type=response difficulty=2}',
+      '简述函数单调性证明步骤。',
+      '::::',
+      '',
+      '::::question{id=q_obj type=choice difficulty=1}',
+      '2+2=?',
+      '- [x] 4',
+      '- [ ] 5',
+      '::::',
+      '',
+    ].join('\n'),
+  })).data;
+
+  // Create after_due assignment due at 2026-12-06T10:00:00.000Z
+  const asg = (await call(tc, 'teacher', 'POST', '/api/teacher/assignments', {
+    operationId: randomUUID(),
+    title: '盲测延后公布作业',
+    unitIds: [unit.unitId],
+    studentIds: [createdStudent.student.id],
+    answerRelease: 'after_due',
+    dueAt: '2026-12-06T10:00:00.000Z',
+  }, 201)).data.assignments[0];
+
+  const opened = (await call(sc, 'student', 'POST', `/api/student/assignments/${asg.id}/attempt`, {})).data;
+  const stuBoot0 = (await call(sc, 'student', 'GET', `/api/kernel/runs/${opened.runId}/bootstrap`)).data;
+  const subjNodeId = stuBoot0.spec.nodes[0].nodeId;
+  const objNodeId = stuBoot0.spec.nodes[1].nodeId;
+
+  const delSubj = (await call(sc, 'student', 'POST', `/api/kernel/runs/${opened.runId}/commands`, {
+    kind: 'submit_delivery',
+    operationId: randomUUID(),
+    runId: opened.runId,
+    nodeId: subjNodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '任取 x1 < x2 作差变形' } }],
+  })).data.fact;
+
+  const delObj = (await call(sc, 'student', 'POST', `/api/kernel/runs/${opened.runId}/commands`, {
+    kind: 'submit_delivery',
+    operationId: randomUUID(),
+    runId: opened.runId,
+    nodeId: objNodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: 'B' } }],
+  })).data.fact;
+
+  // Submit whole assignment while still before dueAt
+  now = '2026-12-05T12:05:00.000Z';
+  await call(sc, 'student', 'POST', `/api/student/assignments/${asg.id}/submit`, { runId: opened.runId });
+
+  // Teacher asserts twice on q_subj (comment update) + overrides q_obj across BOTH legacy 'teacher_manual' AND standard 'auto_response'
+  const m1 = (await call(tc, 'teacher', 'POST', `/api/kernel/runs/${opened.runId}/commands`, {
+    kind: 'record_verdict',
+    action: 'assert',
+    operationId: randomUUID(),
+    runId: opened.runId,
+    target: { scope: 'slot', deliveryId: delSubj.factId, slotId: 'response', unitId: 'auto_response' },
+    lane: 'manual',
+    expectedRevision: 'append_only',
+    outcome: 'correct',
+    score: 1,
+    rationale: '初评步骤扎实',
+  })).data.fact;
+
+  const m2 = (await call(tc, 'teacher', 'POST', `/api/kernel/runs/${opened.runId}/commands`, {
+    kind: 'record_verdict',
+    action: 'assert',
+    operationId: randomUUID(),
+    runId: opened.runId,
+    target: { scope: 'slot', deliveryId: delSubj.factId, slotId: 'response', unitId: 'auto_response' },
+    lane: 'manual',
+    expectedRevision: 'append_only',
+    outcome: 'correct',
+    score: 1,
+    rationale: '复核评语：定义域完整',
+  })).data.fact;
+
+  const mObjLegacy = (await call(tc, 'teacher', 'POST', `/api/kernel/runs/${opened.runId}/commands`, {
+    kind: 'record_verdict',
+    action: 'assert',
+    operationId: randomUUID(),
+    runId: opened.runId,
+    target: { scope: 'slot', deliveryId: delObj.factId, slotId: 'response', unitId: 'teacher_manual' },
+    lane: 'manual',
+    expectedRevision: 'append_only',
+    outcome: 'correct',
+    score: 1,
+    rationale: '历史遗留单元覆写',
+  })).data.fact;
+
+  const mObjAuto = (await call(tc, 'teacher', 'POST', `/api/kernel/runs/${opened.runId}/commands`, {
+    kind: 'record_verdict',
+    action: 'assert',
+    operationId: randomUUID(),
+    runId: opened.runId,
+    target: { scope: 'slot', deliveryId: delObj.factId, slotId: 'response', unitId: 'auto_response' },
+    lane: 'manual',
+    expectedRevision: 'append_only',
+    outcome: 'correct',
+    score: 1,
+    rationale: '选项印刷容错给分',
+  })).data.fact;
+
+  // Verify teacher bootstrap teacherReview groups & stack
+  const teacherBoot = (await call(tc, 'teacher', 'GET', `/api/kernel/runs/${opened.runId}/bootstrap`)).data;
+  assert.ok(teacherBoot.teacherReview, 'teacher bootstrap must include teacherReview');
+  const subjState = teacherBoot.teacherReview[`${delSubj.factId}:response`];
+  assert.equal(subjState.defaultUnitId, 'auto_response');
+  assert.equal(subjState.outcome, 'correct');
+  assert.equal(subjState.rationale, '复核评语：定义域完整');
+  assert.equal(subjState.hasAutoVerdict, false);
+  assert.deepEqual(subjState.manualTargets, [
+    {
+      unitId: 'auto_response',
+      latestCasRevision: 2,
+      activeManualFactIds: [m1.factId, m2.factId],
+    },
+  ]);
+
+  const objState = teacherBoot.teacherReview[`${delObj.factId}:response`];
+  assert.equal(objState.defaultUnitId, 'auto_response');
+  assert.equal(objState.hasAutoVerdict, true);
+  assert.equal(objState.outcome, 'correct');
+  assert.equal(objState.rationale, '选项印刷容错给分');
+  assert.deepEqual(objState.manualTargets, [
+    {
+      unitId: 'teacher_manual',
+      latestCasRevision: 1,
+      activeManualFactIds: [mObjLegacy.factId],
+    },
+    {
+      unitId: 'auto_response',
+      latestCasRevision: 2,
+      activeManualFactIds: [mObjAuto.factId],
+    },
+  ]);
+
+  // BLIND ANTI-LEAK CHECK before dueAt
+  const blindStudentBoot = (await call(sc, 'student', 'GET', `/api/kernel/runs/${opened.runId}/bootstrap`)).data;
+  assert.equal(blindStudentBoot.initialView.summary, undefined);
+  assert.equal(blindStudentBoot.historicalReview, undefined);
+  assert.equal(blindStudentBoot.teacherReview, undefined);
+  const serializedBlind = JSON.stringify(blindStudentBoot);
+  assert.doesNotMatch(serializedBlind, /初评步骤扎实|复核评语|历史遗留单元覆写|选项印刷容错/);
+  assert.equal(serializedBlind.includes(m1.factId), false);
+  assert.equal(serializedBlind.includes(m2.factId), false);
+
+  // Advance clock past dueAt -> student bootstrap echoes teacherMark + teacherComment
+  now = '2026-12-06T10:01:00.000Z';
+  const releasedStudentBoot = (await call(sc, 'student', 'GET', `/api/kernel/runs/${opened.runId}/bootstrap`)).data;
+  assert.equal(releasedStudentBoot.initialView.summary.numerator, 2);
+  assert.deepEqual(releasedStudentBoot.historicalReview[subjNodeId], {
+    teacherMark: 'correct',
+    teacherComment: '复核评语：定义域完整',
+    selfReview: null,
+    selfReviewAllowed: false,
+  });
+  assert.deepEqual(releasedStudentBoot.historicalReview[objNodeId], {
+    teacherMark: 'correct',
+    teacherComment: '选项印刷容错给分',
+    selfReview: null,
+    selfReviewAllowed: false,
+  });
+
+  // Chained dynamic-CAS revoke across multi-assert stack + multi-target groups
+  let cursorCas = subjState.manualTargets[0].latestCasRevision;
+  const revokedExpectedRevs = [];
+  for (const fid of [...subjState.manualTargets[0].activeManualFactIds].reverse()) {
+    revokedExpectedRevs.push(cursorCas);
+    const revOut = (await call(tc, 'teacher', 'POST', `/api/kernel/runs/${opened.runId}/commands`, {
+      kind: 'record_verdict',
+      action: 'revoke',
+      operationId: randomUUID(),
+      runId: opened.runId,
+      revokedFactId: fid,
+      expectedRevision: cursorCas,
+    })).data;
+    cursorCas = revOut.fact.casRevision;
+  }
+  assert.deepEqual(revokedExpectedRevs, [2, 3], 'expectedRevision must increment dynamically per revoke');
+
+  for (const group of [...objState.manualTargets].reverse()) {
+    let groupCursor = group.latestCasRevision;
+    for (const fid of [...group.activeManualFactIds].reverse()) {
+      const revOut = (await call(tc, 'teacher', 'POST', `/api/kernel/runs/${opened.runId}/commands`, {
+        kind: 'record_verdict',
+        action: 'revoke',
+        operationId: randomUUID(),
+        runId: opened.runId,
+        revokedFactId: fid,
+        expectedRevision: groupCursor,
+      })).data;
+      groupCursor = revOut.fact.casRevision;
+    }
+  }
+
+  const pendingAfterRevoke = pendingMarkListDataSchema.parse((await call(tc, 'teacher', 'GET', '/api/teacher/pending-marks')).data).marks;
+  assert.equal(pendingAfterRevoke.length, 1);
+  assert.equal(pendingAfterRevoke[0].questionId, subjNodeId);
+
+  const studentAfterRevoke = (await call(sc, 'student', 'GET', `/api/kernel/runs/${opened.runId}/bootstrap`)).data;
+  assert.equal(studentAfterRevoke.initialView.nodes[objNodeId].feedback.verdictFields.outcome, 'incorrect');
+  assert.equal(studentAfterRevoke.historicalReview, undefined, 'ordinary V3 run with zero active manual verdicts omits historicalReview');
+
+  // 2. Personal account: unsubmitted per_question draft & blind after_due must NOT leak teacherReview
+  const pReg = await call('', 'teacher', 'POST', '/api/public/personal/register', {
+    loginName: 'p_t2_user',
+    password: 'Synthetic-Password-123!',
+    displayName: '个人学习者乙',
+    inviteCode: 'P1T2-INVITE',
+  }, 201);
+  const pc = pReg.res.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+  const pSid = (await call(pc, 'teacher', 'GET', '/api/teacher/students')).data.students[0].id;
+  const pUnit = (await call(pc, 'teacher', 'POST', '/api/teacher/import/commit', {
+    markdown: '---\nkind: practice\nunit: p_t2\ntitle: 个人自批闭环\n---\n\n::::question{id=pq1 type=response difficulty=1}\n个人简答题\n::::\n',
+  })).data;
+
+  // Per-question draft where node is delivered (so summary !== undefined), but host attempt is NOT submitted yet
+  const pAsgDraft = (await call(pc, 'teacher', 'POST', '/api/teacher/assignments', {
+    operationId: randomUUID(),
+    title: '逐题反馈未交卷草稿',
+    unitIds: [pUnit.unitId],
+    studentIds: [pSid],
+    answerRelease: 'on_submit',
+    allowPerQuestionFeedback: true,
+  }, 201)).data.assignments[0];
+  const pOpenDraft = (await call(pc, 'student', 'POST', `/api/student/assignments/${pAsgDraft.id}/attempt`, {
+    workflowVersion: 1,
+    feedbackMode: 'per_question',
+  })).data;
+  const pDraftStuBoot = (await call(pc, 'student', 'GET', `/api/kernel/runs/${pOpenDraft.runId}/bootstrap`)).data;
+  await call(pc, 'student', 'POST', `/api/kernel/runs/${pOpenDraft.runId}/commands`, {
+    kind: 'submit_delivery',
+    operationId: randomUUID(),
+    runId: pOpenDraft.runId,
+    nodeId: pDraftStuBoot.spec.nodes[0].nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '草稿答案' } }],
+  });
+  const pDraftManageBoot = (await call(pc, 'teacher', 'GET', `/api/kernel/runs/${pOpenDraft.runId}/bootstrap`)).data;
+  assert.equal(pDraftManageBoot.teacherReview, undefined, 'unsubmitted host draft must never expose teacherReview');
+
+  // Submit the personal attempt -> now settled AND released -> teacherReview is exposed!
+  await call(pc, 'student', 'POST', `/api/student/assignments/${pAsgDraft.id}/submit`, { runId: pOpenDraft.runId });
+  const pSettledManageBoot = (await call(pc, 'teacher', 'GET', `/api/kernel/runs/${pOpenDraft.runId}/bootstrap`)).data;
+  assert.ok(pSettledManageBoot.teacherReview, 'settled & released personal run exposes teacherReview');
+
+  // Unreleased after_due personal run -> teacherReview must stay undefined
+  const pAsgBlind = (await call(pc, 'teacher', 'POST', '/api/teacher/assignments', {
+    operationId: randomUUID(),
+    title: '个人未到期盲测',
+    unitIds: [pUnit.unitId],
+    studentIds: [pSid],
+    answerRelease: 'after_due',
+    dueAt: '2026-12-10T00:00:00.000Z',
+  }, 201)).data.assignments[0];
+  const pOpenBlind = (await call(pc, 'student', 'POST', `/api/student/assignments/${pAsgBlind.id}/attempt`, {})).data;
+  const pBlindStuBoot = (await call(pc, 'student', 'GET', `/api/kernel/runs/${pOpenBlind.runId}/bootstrap`)).data;
+  await call(pc, 'student', 'POST', `/api/kernel/runs/${pOpenBlind.runId}/commands`, {
+    kind: 'submit_delivery',
+    operationId: randomUUID(),
+    runId: pOpenBlind.runId,
+    nodeId: pBlindStuBoot.spec.nodes[0].nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '盲测答案' } }],
+  });
+  await call(pc, 'student', 'POST', `/api/student/assignments/${pAsgBlind.id}/submit`, { runId: pOpenBlind.runId });
+  const pBlindManageBoot = (await call(pc, 'teacher', 'GET', `/api/kernel/runs/${pOpenBlind.runId}/bootstrap`)).data;
+  assert.equal(pBlindManageBoot.teacherReview, undefined, 'unreleased personal blind run must never expose teacherReview');
+});
