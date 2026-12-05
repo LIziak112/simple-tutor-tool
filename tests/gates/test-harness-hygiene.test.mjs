@@ -134,11 +134,11 @@ test('Check 1: LOCKED_MANIFEST.sha256 retains all 32 protected entries with exac
   }
 });
 
-test('Check 2: .gitignore excludes node_modules/, dist/, and .vitest/ caches from Git status', () => {
+test('Check 2: .gitignore excludes node_modules/, dist/, .vitest/, and __pycache__/ caches from Git status', () => {
   const entries = new Set(
     fs.readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#')),
   );
-  for (const req of ['node_modules/', 'dist/', '.vitest/']) {
+  for (const req of ['node_modules/', 'dist/', '.vitest/', '__pycache__/']) {
     assert.ok(entries.has(req), `.gitignore must include "${req}"`);
   }
 });

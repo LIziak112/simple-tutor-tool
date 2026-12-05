@@ -6,6 +6,8 @@ apps/*/dist/
 extensions/*/dist/
 coverage/
 .vitest/
+__pycache__/
+*.py[cod]
 
 # 本地运行态数据库、备份快照与运维密钥
 data/
