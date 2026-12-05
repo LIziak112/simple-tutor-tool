@@ -68,7 +68,7 @@ test('#238 admin receipts match the roster and persisted teacher credentials', a
     await expectError(await actor.raw(target + '/enable', 'POST'), 403, 'ADMIN_ONLY');
   }
   const health = await admin.raw('/api/health');
-  await expectError(await fetch(new URL(teachers, health.url)), 401, 'UNAUTHORIZED');
+  await expectError(await env.fetch(new URL(teachers, health.url)), 401, 'UNAUTHORIZED');
   await expectError(await admin.raw(teachers + '/' + student.id + '/enable', 'POST'), 404, 'TEACHER_NOT_FOUND');
   await expectError(await admin.raw(teachers + '/' + original.id + '/disable', 'POST'), 400, 'VALIDATION_FAILED');
   await expectError(await admin.raw(teachers + '/' + original.id, 'PATCH', { isAdmin: false }), 409, 'LAST_ADMIN');

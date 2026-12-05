@@ -1,18 +1,12 @@
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 import {
   analyticsOverviewDataSchema, analyticsQuestionsDataSchema, analyticsStudentDataSchema,
 } from '@tutor/contract';
-import { stopIpcServer } from './fixtures/stop-ipc-server.mjs';
+import { createV3TestServer } from '../harness/in-process-v3-server.mjs';
 
 const initialTime = '2026-11-01T16:00:00.000Z';
-const serverEntry = new URL('./fixtures/pr228-analytics-server.mjs', import.meta.url);
 const tally = row => [row.correctCount, row.judgedCount];
 
 function choice(stem, knowledge, hints = '') {
@@ -23,59 +17,32 @@ function choice(stem, knowledge, hints = '') {
 }
 
 async function fixture(t) {
-  const dir = await mkdtemp(join(tmpdir(), 'ownclass-pr228-'));
-  const secret = randomUUID() + randomUUID();
   let time = initialTime;
-  let child;
-  let address;
-
-  async function start() {
-    child = fork(serverEntry, [], {
-      execArgv: [],
-      env: {
-        NODE_ENV: 'test', OWNCLASS_DATA_DIR: dir, OWNCLASS_SECRET_KEY: secret, OWNCLASS_TEST_TIME: time,
-      },
-      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
-    });
-    const [{ port }] = await once(child, 'message', { signal: AbortSignal.timeout(5000) });
-    assert.ok(Number.isSafeInteger(port) && port > 0);
-    address = `http://127.0.0.1:${port}`;
-  }
-
-  t.after(async () => {
-    try { await stopIpcServer(child); } finally { await rm(dir, { recursive: true, force: true }); }
+  const srv = createV3TestServer({
+    prefix: 'ownclass-pr228-',
+    secretKey: randomUUID() + randomUUID(),
+    initialTime: time,
   });
-  await start();
+  t.after(async () => {
+    await srv.dispose();
+  });
+  await srv.restart();
 
   async function move(nextTime) {
-    const ack = once(child, 'message', { signal: AbortSignal.timeout(5000) });
-    child.send({ time: nextTime });
-    const [reply] = await ack;
-    assert.deepEqual(reply, { time: nextTime });
-    time = nextTime;
+    time = srv.move(nextTime);
   }
 
   async function acrossRestart(read) {
-    const originalProcess = child;
-    const before = await read();
-    await stopIpcServer(child);
-    assert.equal(originalProcess.exitCode, 0);
-    await start();
-    assert.notEqual(child.pid, originalProcess.pid);
-    const after = await read();
-    assert.deepEqual(after, before, 'new process, same database and sessions');
-    return after;
+    return srv.acrossRestart(read);
   }
 
   async function request(session, route, body, status = 200) {
-    const response = await fetch(address + route, {
+    const response = await srv.fetch(srv.origin() + route, {
       method: body === undefined ? 'GET' : 'POST',
       headers: {
         'content-type': 'application/json', cookie: session.cookie ?? '', 'x-portal': session.role,
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      redirect: 'error',
-      signal: AbortSignal.timeout(5000),
     });
     const json = await response.json();
     assert.equal(response.status, status, `${route}: ${JSON.stringify(json)}`);
@@ -191,7 +158,7 @@ async function fixture(t) {
   const questions = async (query = 'days=all', session = teacher) => analyticsQuestionsDataSchema.parse(
     await api(session, `/api/teacher/analytics/questions?${query}`)).questions;
   return { api, request, teacher, student, register, learner, importUnit, course, assignment, answer, submit, finish,
-    detail, overview, profile, questions, move, renew, acrossRestart, boot, command, now: () => time, origin: () => address };
+    detail, overview, profile, questions, move, renew, acrossRestart, boot, command, now: () => time, origin: () => srv.origin() };
 }
 
 test('228 scope, weeks and redo survive independent process restarts', async t => {

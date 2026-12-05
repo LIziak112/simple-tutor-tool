@@ -1,14 +1,112 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getRequestListener } from '@hono/node-server';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const SIDECAR_KINDS = ['authority', 'annotation', 'cognitive'];
+
+let blankTemplateDir = null;
+
+export function checkpointAndCloseV3Server(server, dir) {
+  for (const db of [
+    server?.handle?.app?.kernel?.store?.db,
+    server?.authorityStore?.db,
+    server?.annotationStore?.db,
+    server?.cognitiveStore?.db,
+  ]) {
+    if (db?.open && !db.readonly) db.pragma('wal_checkpoint(TRUNCATE)');
+  }
+  server.close();
+  if (dir && fs.existsSync(dir)) {
+    for (const entry of fs.readdirSync(dir)) {
+      if (entry.endsWith('-wal') || entry.endsWith('-shm')) {
+        fs.rmSync(path.join(dir, entry), { force: true });
+      }
+    }
+  }
+}
+
+export function applyFastTestPragmas(server) {
+  for (const db of [
+    server?.handle?.app?.kernel?.store?.db,
+    server?.authorityStore?.db,
+    server?.annotationStore?.db,
+    server?.cognitiveStore?.db,
+  ]) {
+    if (db?.open && !db.readonly) {
+      db.pragma('synchronous = OFF');
+    }
+  }
+  return server;
+}
+
+export function openFastV3Server(options) {
+  return applyFastTestPragmas(createOwnClassV3Server(options));
+}
+
+export function ensureBlankV3Template() {
+  if (blankTemplateDir && fs.existsSync(blankTemplateDir)) return blankTemplateDir;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ownclass-v3-blank-tpl-${process.pid}-`));
+  process.once('exit', () => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  for (const sub of ['blobs', 'backups', 'shared']) {
+    fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  }
+  const hadPrev = Object.prototype.hasOwnProperty.call(process.env, 'OWNCLASS_SECRET_KEY');
+  const prevSecret = process.env.OWNCLASS_SECRET_KEY;
+  process.env.OWNCLASS_SECRET_KEY = `blank-template-secret-${randomUUID()}`;
+  try {
+    const srv = createOwnClassV3Server({
+      databasePath: path.join(dir, 'ownclass.db'),
+      blobDir: path.join(dir, 'blobs'),
+      backupDir: path.join(dir, 'backups'),
+      sharedDir: path.join(dir, 'shared'),
+    });
+    // Strip recovery_identity so each cloned instance mints its own unique incarnation identity on open
+    srv.authorityStore.db.exec('DELETE FROM recovery_identity');
+    checkpointAndCloseV3Server(srv, dir);
+  } finally {
+    if (hadPrev) process.env.OWNCLASS_SECRET_KEY = prevSecret;
+    else delete process.env.OWNCLASS_SECRET_KEY;
+  }
+  blankTemplateDir = dir;
+  return dir;
+}
+
+export function cloneBlankV3DataDir(targetDir, { dbFileName = 'ownclass.db', secretKey, writeSecretFile = true } = {}) {
+  const tplDir = ensureBlankV3Template();
+  fs.mkdirSync(targetDir, { recursive: true });
+  for (const sub of ['blobs', 'backups', 'shared']) {
+    fs.mkdirSync(path.join(targetDir, sub), { recursive: true });
+  }
+  const dstMainDb = path.join(targetDir, dbFileName);
+  if (!fs.existsSync(dstMainDb)) {
+    fs.copyFileSync(path.join(tplDir, 'ownclass.db'), dstMainDb);
+    const stem = path.basename(dbFileName, path.extname(dbFileName));
+    for (const kind of SIDECAR_KINDS) {
+      const dstSidecar = path.join(targetDir, `${stem}.${kind}.db`);
+      if (!fs.existsSync(dstSidecar)) {
+        fs.copyFileSync(path.join(tplDir, `ownclass.${kind}.db`), dstSidecar);
+      }
+    }
+  }
+  const secretPath = path.join(targetDir, 'secret.key');
+  const resolvedSecret =
+    secretKey ?? (fs.existsSync(secretPath) ? fs.readFileSync(secretPath, 'utf8').trim() : `${randomUUID()}${randomUUID()}`);
+  if (writeSecretFile && (!fs.existsSync(secretPath) || secretKey !== undefined)) {
+    fs.writeFileSync(secretPath, resolvedSecret, { mode: 0o600 });
+  }
+  return { targetDir, secretKey: resolvedSecret };
+}
 
 const SUBPROCESS_SERVER_ENTRY = `
 import fs from 'node:fs';
@@ -21,7 +119,7 @@ const data = process.env.OWNCLASS_DATA_DIR;
 process.env.OWNCLASS_SECRET_KEY = fs.readFileSync(path.join(data, 'secret.key'), 'utf8').trim();
 const fixedIso = process.env.OWNCLASS_HARNESS_NOW;
 const clockFile = process.env.OWNCLASS_HARNESS_CLOCK_FILE;
-const nowIso = clockFile ? () => fs.readFileSync(clockFile, 'utf8') : () => fixedIso;
+const nowIso = clockFile ? () => fs.readFileSync(clockFile, 'utf8') : fixedIso ? () => fixedIso : () => new Date().toISOString();
 const webRoot = process.env.OWNCLASS_HARNESS_WEB_ROOT;
 const app = createOwnClassV3Server({
   databasePath: path.join(data, 'ownclass.db'),
@@ -39,27 +137,38 @@ process.once('message', () => {
 });
 `;
 
-/**
- * Unified v3 test server harness supporting:
- * 1. Default in-process loopback (`listen: false, subprocess: false`): zero-socket `app.app.fetch(new Request(...))`
- *    with real `app.close()` + disk reopen + fresh auth login on `restart(newDataDir)`.
- * 2. Lightweight in-process local port listener (`listen: true`): binds `127.0.0.1:0` with `closeIdleConnections()`
- *    for external headless Chromium tests without spawning `node -e` child processes.
- * 3. Real child-process lifecycle (`subprocess: true`): spawns isolated Node HTTP server over IPC to preserve
- *    subprocess startup, random TCP port binding, and graceful shutdown coverage.
- */
 export function createV3TestServer({
   initialDataDir,
-  clock,
+  prefix = 'ownclass-v3-srv-',
+  secretKey,
+  clock: externalClock,
+  initialTime,
   accounts = [],
   webRoot,
   listen = false,
   subprocess = false,
+  useBlankTemplate = true,
+  synchronousOff = true,
   clockFilePath,
   cwd = REPO_ROOT,
-}) {
+} = {}) {
+  const ownsRootDataDir = !initialDataDir;
+  const rootDataDir = initialDataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const hadPrevSecret = Object.prototype.hasOwnProperty.call(process.env, 'OWNCLASS_SECRET_KEY');
   const prevSecret = process.env.OWNCLASS_SECRET_KEY;
+
+  let mutableIso = initialTime ?? null;
+  const activeClock =
+    externalClock ??
+    (mutableIso !== null
+      ? {
+          nowIso: () => mutableIso,
+          monotonicMs: () => Date.parse(mutableIso),
+        }
+      : {
+          nowIso: () => (mutableIso !== null ? mutableIso : new Date().toISOString()),
+          monotonicMs: () => (mutableIso !== null ? Date.parse(mutableIso) : Date.now()),
+        });
 
   const portals = new Map(
     accounts.map((acc) => [acc.role, acc.portal ?? (acc.role === 'teacher' ? 'teacher' : 'student')]),
@@ -70,25 +179,45 @@ export function createV3TestServer({
   let httpServer = null;
   let proc = null;
   let baseOrigin = 'http://127.0.0.1';
-  let activeSecretKey = '';
+  let activeSecretKey = secretKey ?? '';
+  let generationCounter = 0;
 
   function restoreEnvSecret() {
     if (hadPrevSecret) process.env.OWNCLASS_SECRET_KEY = prevSecret;
     else delete process.env.OWNCLASS_SECRET_KEY;
   }
 
-  async function dispatchRequest(url, init) {
-    if (subprocess) {
-      if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+  function toLoopbackRequest(input, init) {
+    if (input instanceof Request) {
+      return init ? new Request(input, init) : input;
+    }
+    const rawUrl = input instanceof URL ? input.href : String(input);
+    const fullUrl = rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+      ? rawUrl
+      : `${baseOrigin}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
+    return new Request(fullUrl, init);
+  }
+
+  async function srvFetch(input, init) {
+    if (subprocess || listen) {
+      if (subprocess && (!proc || proc.exitCode !== null || proc.signalCode !== null)) {
         throw new Error('Subprocess test server is stopped; call restart() before issuing requests.');
       }
-      return fetch(baseOrigin + url, init);
+      const url = input instanceof Request || input instanceof URL || String(input).startsWith('http')
+        ? input
+        : `${baseOrigin}${String(input).startsWith('/') ? '' : '/'}${input}`;
+      return fetch(url, init);
     }
     if (!appInstance) {
       throw new Error('In-process test server is stopped; call restart() before issuing requests.');
     }
     process.env.OWNCLASS_SECRET_KEY = activeSecretKey;
-    return appInstance.app.fetch(new Request(baseOrigin + url, init));
+    const req = toLoopbackRequest(input, init);
+    const res = await appInstance.app.fetch(req);
+    if (!res.url) {
+      try { Object.defineProperty(res, 'url', { value: req.url, configurable: true }); } catch { /* immutable response */ }
+    }
+    return res;
   }
 
   async function http(role, url, data, { status = 200, method = data === undefined ? 'GET' : 'POST', raw = false } = {}) {
@@ -102,7 +231,7 @@ export function createV3TestServer({
       },
       ...(data === undefined ? {} : { body: JSON.stringify(data) }),
     };
-    const r = await dispatchRequest(url, init);
+    const r = await srvFetch(url, init);
     if (raw) {
       assert.equal(r.status, status, url);
       return Buffer.from(await r.arrayBuffer());
@@ -145,16 +274,37 @@ export function createV3TestServer({
     restoreEnvSecret();
   }
 
-  async function restart(dataDir = initialDataDir) {
+  async function restart(dataDir = rootDataDir) {
+    dataDir = await dataDir;
     await stop();
+    fs.mkdirSync(dataDir, { recursive: true });
     const secretPath = path.join(dataDir, 'secret.key');
-    activeSecretKey = fs.readFileSync(secretPath, 'utf8').trim();
+
+    if (useBlankTemplate && !subprocess) {
+      const cloned = cloneBlankV3DataDir(dataDir, {
+        dbFileName: 'ownclass.db',
+        ...(fs.existsSync(secretPath) ? {} : secretKey ? { secretKey } : {}),
+      });
+      activeSecretKey = cloned.secretKey;
+    } else {
+      for (const sub of ['blobs', 'backups', 'shared']) {
+        fs.mkdirSync(path.join(dataDir, sub), { recursive: true });
+      }
+      if (fs.existsSync(secretPath)) {
+        activeSecretKey = fs.readFileSync(secretPath, 'utf8').trim();
+      } else {
+        activeSecretKey = secretKey || `${randomUUID()}${randomUUID()}`;
+        fs.writeFileSync(secretPath, activeSecretKey, { mode: 0o600 });
+      }
+    }
+
+    generationCounter += 1;
 
     if (subprocess) {
       const env = {
         ...process.env,
         OWNCLASS_DATA_DIR: dataDir,
-        OWNCLASS_HARNESS_NOW: clock.nowIso(),
+        OWNCLASS_HARNESS_NOW: activeClock.nowIso(),
         ...(clockFilePath ? { OWNCLASS_HARNESS_CLOCK_FILE: clockFilePath } : {}),
         ...(webRoot ? { OWNCLASS_HARNESS_WEB_ROOT: webRoot } : {}),
       };
@@ -180,8 +330,9 @@ export function createV3TestServer({
         backupDir: path.join(dataDir, 'backups'),
         sharedDir: path.join(dataDir, 'shared'),
         ...(webRoot ? { webRoot } : {}),
-        clock,
+        clock: activeClock,
       });
+      if (synchronousOff) applyFastTestPragmas(appInstance);
       if (listen) {
         httpServer = createServer(
           getRequestListener((req) => {
@@ -202,14 +353,55 @@ export function createV3TestServer({
       assert.ok(cookie, `Missing login cookie for ${acc.role}`);
       cookies.set(acc.role, cookie);
     }
+
+    return subprocess ? proc.pid : generationCounter;
+  }
+
+  function move(nextTime) {
+    mutableIso = nextTime;
+    return mutableIso;
+  }
+
+  function tick(seconds = 1) {
+    const baseMs = mutableIso !== null ? Date.parse(mutableIso) : Date.now();
+    mutableIso = new Date(baseMs + seconds * 1000).toISOString();
+    return mutableIso;
+  }
+
+  async function acrossRestart(read) {
+    const prevId = subprocess ? proc?.pid : generationCounter;
+    const before = await read();
+    const nextId = await restart();
+    assert.notEqual(nextId, prevId);
+    const after = await read();
+    assert.deepEqual(after, before, 'new process, same database and sessions');
+    return after;
+  }
+
+  async function dispose() {
+    try {
+      await stop();
+    } finally {
+      if (ownsRootDataDir && fs.existsSync(rootDataDir)) {
+        fs.rmSync(rootDataDir, { recursive: true, force: true });
+      }
+    }
   }
 
   return {
+    fetch: srvFetch,
     http,
     student: (...args) => http('student', ...args),
     teacher: (...args) => http('teacher', ...args),
     restart,
     stop,
+    dispose,
+    move,
+    tick,
+    acrossRestart,
     origin: () => baseOrigin,
+    instance: () => appInstance,
+    instanceId: () => (subprocess ? proc?.pid ?? 0 : generationCounter),
+    generation: () => generationCounter,
   };
 }

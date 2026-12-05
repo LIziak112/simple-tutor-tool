@@ -19,10 +19,11 @@ async function fixture(t, onlyPapers) {
   const tick = (date) => {
     currentIso = date;
   };
-  const ws = prepareMigratedWorkspace({
+  const ws = await prepareMigratedWorkspace({
     prefix: 'ownclass-wave2-',
     templateKey: 'wave2-default',
     useGolden: onlyPapers == null,
+    inProcess: true,
     seedSource: (src) => seedWave2LegacySource(src, onlyPapers?.map(paperId)),
   });
   const srv = createV3TestServer({
@@ -110,7 +111,7 @@ test('#204 restored deadline, unlimited and native timed control', async (t) => 
   await f.delivery(old.runId, timedNode, 'B', { status: 409 });
   await f.restart();
   assert.equal((await f.assignment(8)).attempt.view.effectiveDeadline, at('10:05'));
-  await f.restart(f.repeat());
+  await f.restart(await f.repeat());
   const untouched = (await f.assignment(8)).attempt;
   assert.equal(untouched.view.effectiveDeadline, at('10:05'));
   const untouchedNode = nodesByQuestion(await f.boot(untouched.runId)).stable.node;
@@ -177,7 +178,7 @@ test('#200 saved/turned in/blank and a whole submitted paper', async (t) => {
   assert.deepEqual(await f.student(draftUrl, { expectedRevision: 4, value: 'A' }, { method: 'PUT', status: 409 }), { revision: 5, value: 'B' });
   await f.restart();
   await compare(wrong.runId, { revision: 5, value: 'B' });
-  await f.restart(f.repeat());
+  await f.restart(await f.repeat());
   const replayed = (await f.records()).find((r) => r.sourceType === 'wrong');
   await compare(replayed.runId, { revision: 4, value: JSON.stringify({ kind: 'choice', index: 0 }) });
   await f.restart();
@@ -227,7 +228,7 @@ test('#203 retired identities, inserted/reordered replacements, collision and re
   assert.equal(f.report.status, 'NEEDS_REVIEW');
   assert.ok(f.report.needsReview.some((e) => e.attemptId === paperId(7) && /colliding normalized/.test(e.reason)), 'collision has an explicit reconciliation entry');
   assert.equal((await f.record(7))?.score ?? null, null);
-  await f.restart(f.repeat());
+  await f.restart(await f.repeat());
   assert.equal((await f.record(3)).score, 100);
   const r = await f.record(3);
   assert.equal(Object.values((await f.view(r.runId)).nodes)[0].attempts.flatMap((a) => a.deliveries).length, 1);
@@ -409,7 +410,7 @@ test('#204 projected delivery and command agree on usable drafts at the deadline
   assert.deepEqual(await f.student(onTime.draftUrl), { revision: 0, value: null });
   await f.delivery(onTime.runId, onTime.node);
 
-  await f.restart(f.repeat());
+  await f.restart(await f.repeat());
   f.tick(at('10:05'));
   const noDraft = await inspectTimedAssignment(f, 16, false);
   assert.deepEqual(await f.student(noDraft.draftUrl), { revision: 0, value: null });
@@ -462,7 +463,7 @@ test('#204 in-flight imports with zero source response rows use the same grace p
   assert.deepEqual(await f.student(fresh.draftUrl), { revision: 0, value: null });
   await f.delivery(fresh.runId, fresh.node);
 
-  await f.restart(f.repeat());
+  await f.restart(await f.repeat());
   f.tick(before);
   const onTimeEmpty = await inspectTimedAssignment(f, 23, true);
   assert.deepEqual(await f.student(onTimeEmpty.draftUrl), { revision: 0, value: null });

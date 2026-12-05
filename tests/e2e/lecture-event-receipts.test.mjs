@@ -1,75 +1,27 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
 import { learningEventBatchDataSchema, lectureEventBatchRequestSchema } from '@tutor/contract';
+import { createV3TestServer } from '../harness/in-process-v3-server.mjs';
 
 const deliveryPath = '/api/student/events/deliver';
 
-async function launch(dataDir) {
-  const env = {
-    ...process.env,
-    HOST: '127.0.0.1',
-    PORT: '0',
-    NODE_ENV: 'development',
-    OWNCLASS_DATA_DIR: dataDir,
-    OWNCLASS_SECRET_KEY: 'lecture-test-secret-' + randomUUID(),
-    OWNCLASS_ADMIN_IDS: '',
-  };
-  delete env.PUBLIC_URL;
-  const server = spawn(process.execPath, ['apps/server/dist/start.js'], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  const closed = once(server, 'close');
-  let stderr = '';
-  server.stderr.on('data', (chunk) => { stderr += chunk; });
-  async function stop() {
-    if (server.exitCode === null && server.signalCode === null) server.kill('SIGTERM');
-    await closed;
-  }
-  try {
-    const origin = await new Promise((resolve, reject) => {
-      let stdout = '';
-      const timer = setTimeout(() => reject(new Error('Lecture fixture startup timed out: ' + stderr)), 15_000);
-      server.stdout.on('data', (chunk) => {
-        stdout += chunk;
-        const match = stdout.match(/http:\/\/127\.0\.0\.1:\d+/);
-        if (!match) return;
-        clearTimeout(timer);
-        resolve(match[0]);
-      });
-      server.once('close', (code) => {
-        clearTimeout(timer);
-        reject(new Error('Lecture fixture stopped: ' + code + '\n' + stderr));
-      });
-      server.once('error', (error) => {
-        clearTimeout(timer);
-        reject(error);
-      });
-    });
-    return { origin, stop, pid: server.pid };
-  } catch (error) {
-    await stop();
-    throw error;
-  }
-}
-
 async function makeFixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'ownclass-lecture-receipts-'));
-  let server;
-  t.after(async () => {
-    await server?.stop();
-    await rm(dir, { recursive: true, force: true });
+  const srv = createV3TestServer({
+    initialDataDir: dir,
+    secretKey: 'lecture-test-secret-' + randomUUID() + randomUUID(),
   });
-  server = await launch(dir);
+  t.after(async () => {
+    try { await srv.stop(); } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+  await srv.restart();
   async function request(route, cookie, method = 'GET', body) {
-    return fetch(server.origin + route, {
+    return srv.fetch(srv.origin() + route, {
       method,
       headers: { cookie: cookie ?? '', 'content-type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -121,12 +73,11 @@ async function makeFixture(t) {
 
   return {
     teacher, alpha, beta, outsider, first, second, hidden, firstItem, coursePath, request, data, instruct,
-    get origin() { return server.origin; },
+    get origin() { return srv.origin(); },
     async restart() {
-      const pid = server.pid;
-      await server.stop();
-      server = await launch(dir);
-      assert.notEqual(server.pid, pid);
+      const prev = srv.instanceId();
+      const next = await srv.restart();
+      assert.notEqual(next, prev);
     },
     events() {
       const db = new Database(join(dir, 'ownclass.db'), { readonly: true });

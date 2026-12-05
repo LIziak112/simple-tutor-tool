@@ -41,9 +41,10 @@ import {
 } from '../harness/legacy-migration-fixture.mjs';
 
 async function fixture(t, modifySource, { subprocess = false } = {}) {
-  const ws = prepareMigratedWorkspace({
+  const ws = await prepareMigratedWorkspace({
     prefix: 'ownclass-wave3-',
     templateKey: 'wave3-default',
+    inProcess: true,
     seedSource: (src) => sourceFixture(src),
     mutateSource: modifySource ?? null,
   });
@@ -66,7 +67,7 @@ async function fixture(t, modifySource, { subprocess = false } = {}) {
   });
   await srv.restart();
 
-  const { student, teacher, http, restart, stop, origin } = srv;
+  const { student, teacher, http, fetch: srvFetch, restart, stop, origin } = srv;
   const record = async (n, user = 'student') => {
     const { records } = await http(user, '/api/student/records');
     const found = records.find((r) => r.assignmentId === oldId(n));
@@ -94,6 +95,7 @@ async function fixture(t, modifySource, { subprocess = false } = {}) {
     offline: ws.offline,
     verifyTarget: ws.verifyTarget,
     origin,
+    fetch: srvFetch,
   };
 }
 
@@ -136,14 +138,14 @@ test('W3-201 source annotation is attached to the authorized frozen node', async
   assert.deepEqual(changed.draft.strokes, [later]);
   assert.deepEqual(changed.historical.document.strokes, [stroke]);
   await f.http('other', url, undefined, { status: 403 });
-  await f.restart(f.repeat());
+  await f.restart(await f.repeat());
   const repeated = await f.record(1);
   const repeatedNode = findQuestion(await f.boot(repeated.runId), 'q1');
   assert.deepEqual((await f.student(`/api/v3/annotations/${repeated.runId}/${repeatedNode.nodeId}`)).draft.strokes, [stroke]);
 });
 
 test('W3-219 sealed scratch uses the submitted version and exposes distinct evidence states', async t => {
-  const f = await fixture(t, null, { subprocess: true });
+  const f = await fixture(t);
   const record = await f.record(2);
   const detail = await f.detail(record);
   assert.deepEqual(detail.questions.map(q => q.hasScratch), [true, false, false, false]);
@@ -259,7 +261,7 @@ test('W3-209 migration maps both memo identities or keeps the text without a tar
     }
   };
   await verify();
-  await f.restart(f.repeat());
+  await f.restart(await f.repeat());
   await verify();
 });
 
@@ -429,12 +431,17 @@ test('Migration path preflight guards the CLI and permits a separate forced migr
   fs.mkdirSync(separate);
   const stale = path.join(separate, 'stale.marker');
   fs.writeFileSync(stale, 'overwrite this target file');
+  const badUsage = spawnSync(process.execPath, ['scripts/migrate-v2-to-v3.mjs', '--source', source, '--target', separate, '--force', '--verify-target'], { encoding: 'utf8' });
+  assert.equal(badUsage.status, 2);
   const migrated = migrate(separate);
   assert.ifError(migrated.error);
   assert.equal(migrated.status, 0, migrated.stderr || migrated.stdout);
   assert.equal(JSON.parse(migrated.stdout).status, 'VERIFIED_PASS');
   assert.equal(fs.existsSync(stale), false);
   assertSourcePreserved();
+  const cliVerify = spawnSync(process.execPath, ['scripts/migrate-v2-to-v3.mjs', '--source', source, '--target', separate, '--verify-target'], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(cliVerify.status, 0, cliVerify.stderr || cliVerify.stdout);
+  assert.equal(JSON.parse(cliVerify.stdout).status, 'VERIFIED_PASS');
 
   const publishedDb = path.join(separate, 'ownclass.db');
   const publishedHash = digest(fs.readFileSync(publishedDb));
@@ -508,10 +515,10 @@ test('Migration preserves teacher-scoped student logins, preferences, scheduled 
       db.prepare(`INSERT INTO course_items(id,course_id,item_type,ref_id,title,"order",visible,created_at,publish_at)
         VALUES (?,?,'unit',?,'Scheduled',0,1,?,?)`).run(itemId, courseId, unitId, started, '2099-01-01T00:00:00.000Z');
     } finally { db.close(); }
-  }, { subprocess: true });
+  });
   assert.equal(f.result.status, 0, f.result.stderr || f.result.stdout);
   const login = async teacherLoginName => {
-    const result = await fetch(f.origin() + '/api/public/student/login', { method: 'POST', headers: { 'content-type': 'application/json' },
+    const result = await f.fetch(f.origin() + '/api/public/student/login', { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ loginName: sharedLogin, password, teacherLoginName }) });
     return [result.status, await result.json()];
   };
@@ -598,7 +605,7 @@ test('FMEA-07 preserves ink-only submission, text, blank, and draft as distinct 
   assert.equal(f.result.status, 0, JSON.stringify(f.report));
   assert.equal(f.report.status, 'VERIFIED_PASS');
   await f.stop();
-  assert.equal(f.verifyTarget().report.status, 'VERIFIED_PASS');
+  assert.equal((await f.verifyTarget()).report.status, 'VERIFIED_PASS');
 });
 
 test('FMEA-07 preserves existing assignment UUIDs and resolves destination collisions deterministically', () => {
@@ -656,7 +663,7 @@ test('FMEA-07 normalizes assignment slugs across teacher and student reads', asy
   assert.deepEqual(f.report.checks.find(check => check.entity === 'legacy_assignment_ids'),
     { entity: 'legacy_assignment_ids', source: 1, target: 1, match: true });
   await f.stop();
-  const verified = f.verifyTarget();
+  const verified = await f.verifyTarget();
   assert.equal(verified.code, 0, JSON.stringify(verified.report));
   assert.deepEqual(verified.report.legacyAssignmentIds, f.report.legacyAssignmentIds);
 });
@@ -670,7 +677,7 @@ test('W3-199 formal gate fails for a saved draft that acquired a false delivery'
     runId, nodeId: node.nodeId, attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
     entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: '4' } }] });
   await f.stop();
-  const { code, report } = f.verifyTarget();
+  const { code, report } = await f.verifyTarget();
   assert.equal(code, 1, JSON.stringify(report));
   assert.equal(report.transport.complete, true, JSON.stringify(report.assetMigration?.verification));
   const failures = report.semantic.differences.filter(d => d.status === 'failed');
@@ -682,7 +689,7 @@ test('W3-199 formal gate fails for a saved draft that acquired a false delivery'
     assert.equal(db.prepare('UPDATE principal_bindings SET created_at = ? WHERE principal_id = ?')
       .run('1999-01-01T00:00:00.000Z', studentId).changes, 1);
   } finally { db.close(); }
-  const changed = f.verifyTarget();
+  const changed = await f.verifyTarget();
   assert.equal(changed.code, 1);
   assert.equal(changed.report.transport.complete, false);
   assert.ok(changed.report.assetMigration.verification.mismatches.includes('principals'));
@@ -698,7 +705,7 @@ test('W3-199 formal gate fails for copied circles missing from the learner annot
   const removed = db.prepare('DELETE FROM historical_node_annotations WHERE scope_key LIKE ?').run(`%|${runId}|${node.nodeId}`);
   db.close();
   assert.equal(removed.changes, 1);
-  const { code, report } = f.verifyTarget();
+  const { code, report } = await f.verifyTarget();
   assert.equal(code, 1, JSON.stringify(report));
   assert.equal(report.blobStats.mismatches.length, 0);
   assert.equal(report.transport.complete, true);
@@ -718,7 +725,7 @@ test('W3-199 formal gate fails when frozen response coordinates point at a neigh
   const b = responseId(2, 4);
   [nodes[a], nodes[b]] = [nodes[b], nodes[a]];
   fs.writeFileSync(file, JSON.stringify(originalReport));
-  const { code, report } = f.verifyTarget();
+  const { code, report } = await f.verifyTarget();
   assert.equal(code, 1, JSON.stringify(report));
   assert.equal(report.transport.complete, true);
   assert.deepEqual(report.semantic.differences.filter(d => d.category === 'frozen_question' && d.status === 'failed').map(d => d.responseId), [a, b]);
@@ -823,7 +830,7 @@ test('W3-REVIEW source PNGs require decodable pixels and identify both affected 
     [{ kind: 'final', finalAnswer: '4' }, 'legacy_unverified', null]);
 
   await f.stop();
-  const verify = f.verifyTarget();
+  const verify = await f.verifyTarget();
   assert.equal(verify.code, 1, JSON.stringify(verify.report));
   for (const report of [f.report, verify.report]) {
     const unreadable = report.semantic.differences.filter(d => d.blocking && /PNG cannot be decoded/.test(d.reason));
@@ -833,7 +840,7 @@ test('W3-REVIEW source PNGs require decodable pixels and identify both affected 
     ]);
   }
   fs.writeFileSync(path.join(f.target, 'blobs/annotations/truncated.png'), Buffer.from('transport corruption'));
-  const corrupted = f.verifyTarget();
+  const corrupted = await f.verifyTarget();
   assert.equal(corrupted.code, 1);
   assert.equal(corrupted.report.status, 'MISMATCH_FOUND');
   assert.equal(corrupted.report.transport.complete, false);
@@ -883,7 +890,7 @@ test('W3-REVIEW previously stored corrupt PNG is not served from either authoriz
   await f.student(ink.pngUrl, undefined, { status: 404 });
 
   await f.stop();
-  const { code, report } = f.verifyTarget();
+  const { code, report } = await f.verifyTarget();
   assert.equal(code, 1);
   assert.equal(report.transport.complete, true);
   assert.deepEqual(report.semantic.differences.filter(d => d.status === 'failed').map(d => [d.category, d.responseId, d.entityId]), [
@@ -931,7 +938,7 @@ test('W3-REVIEW source and target annotation layouts stay bound to their origina
         assert.match(value.historicalIssue, /different frozen response revision/);
       }
       await f.stop();
-      const { code, report } = f.verifyTarget();
+      const { code, report } = await f.verifyTarget();
       assert.equal(code, 1, JSON.stringify(report));
       assert.equal(report.transport.complete, true);
       const [failure] = report.semantic.differences.filter(d => d.status === 'failed');
@@ -955,7 +962,7 @@ test('W3-R3 explicit old sealed binding is blocking when it names the neighborin
   assert.equal(teacher.scratchEvidence.state, 'legacy_unverified');
   assert.deepEqual(student.questionFacts.find(q => q.nodeId === teacher.questionId).scratchEvidence, teacher.scratchEvidence);
   await f.stop();
-  const verify = f.verifyTarget();
+  const verify = await f.verifyTarget();
   assert.equal(f.result.status, 1);
   assert.equal(verify.code, 1);
   for (const report of [f.report, verify.report]) {
@@ -1032,10 +1039,10 @@ test('v2 draft answers, handwritten artifacts, scratch heads and response metada
     fields: { hints_used: 2, hints_opened_json: '[0,1]', rubric_agent_json: '{"summary":"original"}' },
     reflections: [{ noteId, phase: 'scratch', revision: 2, sealedAt: null, stuckAt: '移项', errorCause: '符号写反' }],
   });
-  assert.equal(f.verifyTarget().code, 0);
+  assert.equal((await f.verifyTarget()).code, 0);
   assert.equal(db.prepare('DELETE FROM host_learning_answer_drafts WHERE run_id=? AND node_id=? AND slot_id=?').run(record.runId, node.nodeId, slotId).changes, 1);
   db.close();
-  const verify = f.verifyTarget();
+  const verify = await f.verifyTarget();
   assert.equal(verify.code, 1);
   assert.equal(verify.report.status, 'MISMATCH_FOUND');
   assert.ok(verify.report.semantic.differences.some(d => d.category === 'answer_draft' && d.status === 'failed' && d.responseId === response));
@@ -1053,11 +1060,11 @@ test('v2 revoked assignment access still verifies the preserved draft and frozen
   await f.student(`/api/kernel/runs/${paper.runId}/bootstrap`, undefined, { status: 403 });
   assert.equal((await f.detail({ attemptId: paper.runId })).questions.length, questions.length);
   await f.stop();
-  assert.equal(f.verifyTarget().code, 0);
+  assert.equal((await f.verifyTarget()).code, 0);
   const db = new Database(path.join(f.target, 'ownclass.db'));
   assert.equal(db.prepare('UPDATE host_question_learning SET change_count=99 WHERE run_id=? AND node_id=?').run(paper.runId, paper.nodes[responseId(1, 3)]).changes, 1);
   db.close();
-  const verify = f.verifyTarget();
+  const verify = await f.verifyTarget();
   assert.equal(verify.report.status, 'MISMATCH_FOUND');
   assert.ok(verify.report.semantic.differences.some(d => d.category === 'learning_facts' && d.status === 'failed' && d.responseId === responseId(1, 3)));
 });
@@ -1076,7 +1083,7 @@ test('W3-R3 evidence matrix rejects extra, missing and mismatched observations i
   assert.equal(withInk.inkState, 'frozen');
   assert.deepEqual(own.questionFacts.find(q => q.nodeId === first).ink, withInk.ink);
   await f.stop();
-  const clean = f.verifyTarget();
+  const clean = await f.verifyTarget();
   assert.equal(clean.code, 0);
   assert.equal(clean.report.status, 'VERIFIED_PASS');
   assert.ok(clean.report.semantic.differences.some(d => d.category === 'scratch'
@@ -1102,7 +1109,7 @@ test('W3-R3 evidence matrix rejects extra, missing and mismatched observations i
       table: 'host_question_learning', column: 'change_count', node: second, altered: () => 1,
     },
   ];
-  for (const entry of cases) await t.test(entry.name, () => {
+  for (const entry of cases) await t.test(entry.name, async () => {
     const { table, column, node } = entry;
     const database = () => new Database(path.join(f.target, 'ownclass.db'));
     const db = database();
@@ -1112,7 +1119,7 @@ test('W3-R3 evidence matrix rejects extra, missing and mismatched observations i
     assert.equal(update(db).run(entry.altered(db), paper.runId, node).changes, 1);
     db.close();
     try {
-      const { code, report } = f.verifyTarget();
+      const { code, report } = await f.verifyTarget();
       assert.equal(code, 1, JSON.stringify(report));
       assert.equal(report.status, 'MISMATCH_FOUND');
       assert.equal(report.transport.complete, true);
@@ -1126,7 +1133,7 @@ test('W3-R3 evidence matrix rejects extra, missing and mismatched observations i
     }
   });
 
-  await t.test('an annotation appears under a role absent in the source', () => {
+  await t.test('an annotation appears under a role absent in the source', async () => {
     const file = path.join(f.target, 'ownclass.annotation.db');
     const db = new Database(file);
     const id = '%|' + paper.runId + '|' + first;
@@ -1138,7 +1145,7 @@ test('W3-R3 evidence matrix rejects extra, missing and mismatched observations i
       .run(JSON.stringify(altered), id, 'scratch').changes, 1);
     db.close();
     try {
-      const { code, report } = f.verifyTarget();
+      const { code, report } = await f.verifyTarget();
       assert.equal(code, 1, JSON.stringify(report));
       const [failure, ...other] = report.semantic.differences.filter(d => d.blocking);
       assert.equal(other.length, 0);
@@ -1231,7 +1238,7 @@ test('W3-R4 import and verify distinguish preserved states from known sealed evi
       assert.equal(question.hasScratch, false);
     }
     await f.stop();
-    const verify = f.verifyTarget();
+    const verify = await f.verifyTarget();
     const expectedExit = entry.reason ? 1 : 0;
     assert.deepEqual([f.result.status, verify.code], [expectedExit, expectedExit]);
     for (const report of [f.report, verify.report]) {

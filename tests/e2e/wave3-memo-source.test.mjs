@@ -1,53 +1,24 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
-import { stopIpcServer } from './fixtures/stop-ipc-server.mjs';
-
-const childCode = `
-import path from 'node:path';
-import { createServer } from 'node:http';
-import { getRequestListener } from '@hono/node-server';
-import { createOwnClassV3Server } from './apps/server/dist/v3-app.js';
-const data = process.env.OWNCLASS_DATA_DIR;
-const nowIso = () => '2026-12-01T08:10:00.000Z';
-const server = createOwnClassV3Server({
-  databasePath: path.join(data, 'ownclass.db'), blobDir: path.join(data, 'blobs'), backupDir: path.join(data, 'backups'),
-  sharedDir: path.join(data, 'shared'), clock: { nowIso, monotonicMs: () => Date.parse(nowIso()) },
-});
-const listener = createServer(getRequestListener(server.app.fetch));
-listener.listen(0, '127.0.0.1', () => process.stdout.write(String(listener.address().port) + '\\n'));
-process.on('message', message => {
-  if (message?.type !== 'ownclass.shutdown') return;
-  listener.close(error => { server.close(); process.exit(error ? 1 : 0); });
-  listener.closeIdleConnections();
-});
-`;
+import { createV3TestServer } from '../harness/in-process-v3-server.mjs';
 
 test('W3-209 source-coordinate uses the exact third frozen question on a native course attempt', async t => {
-  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-w3-native-source-'));
-  const env = { ...process.env, OWNCLASS_DATA_DIR: data, OWNCLASS_SECRET_KEY: randomUUID() + randomUUID() };
-  let proc;
-  let base;
+  const srv = createV3TestServer({
+    prefix: 'ownclass-w3-native-source-',
+    secretKey: randomUUID() + randomUUID(),
+    initialTime: '2026-12-01T08:10:00.000Z',
+  });
   const cookies = new Map();
   t.after(async () => {
-    try { await stopIpcServer(proc); }
-    finally { fs.rmSync(data, { recursive: true, force: true }); }
+    await srv.dispose();
   });
   async function restart() {
-    await stopIpcServer(proc);
-    proc = spawn(process.execPath, ['--input-type=module', '-e', childCode], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
-    const [port] = await Promise.race([once(proc.stdout, 'data'), once(proc, 'exit')]);
-    assert.match(String(port).trim(), /^\d+$/);
-    base = 'http://127.0.0.1:' + String(port).trim();
+    await srv.restart();
   }
   await restart();
   async function http(role, url, data, { method = data === undefined ? 'GET' : 'POST', status, login = false } = {}) {
-    const response = await fetch(base + url, { method, headers: { 'content-type': 'application/json',
+    const response = await srv.fetch(srv.origin() + url, { method, headers: { 'content-type': 'application/json',
       'x-portal': role === 'teacher' ? 'teacher' : 'student', cookie: cookies.get(role) ?? '' },
       ...(data === undefined ? {} : { body: JSON.stringify(data) }) });
     const body = await response.json();

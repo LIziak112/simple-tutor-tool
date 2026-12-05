@@ -32,7 +32,7 @@ import { restoreLegacyRunFocus, restoreLegacyQuestionLearning } from '../apps/se
 import { recoverAnswerDraft } from '../apps/server/dist/host-answer-drafts.js';
 import { createOwnClassV3Server } from '../apps/server/dist/v3-app.js';
 import { assignmentPreset } from '../apps/server/dist/assignment-service.js';
-import { collectLegacyExpectations, runSemanticAudit } from './migrate-v2-semantic.mjs';
+import { collectLegacyExpectations, runSemanticAuditInProcess } from './migrate-v2-semantic.mjs';
 import { makeLegacyInkEvidenceReaders, readLegacyAnnotation } from './migrate-v2-ink-evidence.mjs';
 import { restoreSubmittedEvidence } from '../apps/server/dist/host-submitted-evidence.js';
 import {
@@ -324,13 +324,12 @@ function inspectTransport(v2, v3db, lessonSupportCourseItemsAdded, blobStats, sh
     transport: { complete: allMatched && integrity.every(row => row.integrity_check === 'ok') } };
 }
 
-async function emitReconciliation(report, sourceDb, source, target, coordinates, printReport = true) {
+async function emitReconciliation(report, sourceDb, source, target, coordinates, printReport = true, io = null) {
   let semantic;
   try {
     const expected = collectLegacyExpectations(sourceDb, source, coordinates, hasTable);
-    // Both old and new DB handles owned by the migration process must be closed before readback.
-    sourceDb.close();
-    semantic = await runSemanticAudit(target, expected, report.migratedAt);
+    sourceDb.close(); // Close source & migration DB handles before readback.
+    semantic = await runSemanticAuditInProcess(target, expected, report.migratedAt);
   } catch (error) {
     semantic = { consistent: false, categories: {}, differences: [
       { category: 'audit', status: 'failed', reason: error instanceof Error ? error.message : String(error), blocking: true },
@@ -342,35 +341,57 @@ async function emitReconciliation(report, sourceDb, source, target, coordinates,
   const serialized = JSON.stringify(output, null, 2) + '\n';
   const reportPath = path.join(target, 'migration-reconciliation.json');
   const temporary = `${reportPath}.${crypto.randomUUID()}.tmp`;
-  try {
-    fs.writeFileSync(temporary, serialized, { flag: 'wx', mode: 0o600 });
-    fs.renameSync(temporary, reportPath);
-  } finally {
-    fs.rmSync(temporary, { force: true });
-  }
-  if (printReport) process.stdout.write(serialized);
-  if (status !== 'VERIFIED_PASS') process.exitCode = 1;
+  try { fs.writeFileSync(temporary, serialized, { flag: 'wx', mode: 0o600 }); fs.renameSync(temporary, reportPath); }
+  finally { fs.rmSync(temporary, { force: true }); }
+  if (io) io.report = output;
+  if (printReport) (io ? io.stdout.push(serialized) : process.stdout.write(serialized));
+  if (!io && status !== 'VERIFIED_PASS') process.exitCode = 1;
   return status;
 }
 
-async function main() {
-  const { source, target: destination, force, verifyTarget } = parseArgs(process.argv.slice(2));
+async function runLockedMigration(source, destination, force, verifyTarget, io = null) {
   const rawSourceDbPath = path.join(source, 'tutor.db');
-  if (!fs.existsSync(rawSourceDbPath)) {
-    throw new Error(`Source v2 database not found: ${rawSourceDbPath}`);
-  }
+  if (!fs.existsSync(rawSourceDbPath)) throw new Error(`Source v2 database not found: ${rawSourceDbPath}`);
   assertSeparateMigrationDirectories(source, destination);
   const canonicalTarget = path.join(directoryLocations(path.dirname(destination)).resolved, path.basename(destination));
   const targetKey = sha256Hex(process.platform === 'win32' ? canonicalTarget.toLowerCase() : canonicalTarget);
   const swap = path.join(path.dirname(destination), `.migrate-staging-${targetKey}`);
   assertSeparateMigrationDirectories(source, swap);
-  // SQLite releases this OS lock on process death. Independent destinations use independent locks.
   const lock = new Database(path.join(os.tmpdir(), `ownclass-migration-${targetKey}.lock.sqlite`));
   try {
     lock.exec('BEGIN IMMEDIATE');
     recoverPublication(destination, swap, targetKey);
-    await runMigration(source, destination, force, verifyTarget, swap, targetKey);
-  } finally { lock.close(); }
+    return await runMigration(source, destination, force, verifyTarget, swap, targetKey, io);
+  } finally { if (lock.open) lock.close(); }
+}
+
+export async function migrateV2ToV3InProcess({ source, target, force = false, verifyTarget = false } = {}) {
+  if (!source || !target || (force && verifyTarget)) {
+    return { status: 2, ok: false, signal: null, stdout: '', stderr: 'Usage: node scripts/migrate-v2-to-v3.mjs --source <v2_data_dir> --target <v3_data_dir> [--force | --verify-target]\n', report: null };
+  }
+  const [hadData, prevData] = [Object.hasOwn(process.env, 'OWNCLASS_DATA_DIR'), process.env.OWNCLASS_DATA_DIR];
+  const [hadSec, prevSec] = [Object.hasOwn(process.env, 'OWNCLASS_SECRET_KEY'), process.env.OWNCLASS_SECRET_KEY];
+  const io = { inProcess: true, stdout: [], stderr: [], report: null };
+  try {
+    const migStatus = await runLockedMigration(path.resolve(source), path.resolve(target), Boolean(force), Boolean(verifyTarget), io);
+    const stdout = io.stdout.join('');
+    const code = migStatus === 'VERIFIED_PASS' ? 0 : 1;
+    return {
+      status: code, ok: code === 0, migrationStatus: migStatus, signal: null,
+      stdout, stderr: io.stderr.join(''), report: io.report ?? (stdout ? JSON.parse(stdout) : null),
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? (error.stack || error.message) : String(error);
+    return { status: 1, ok: false, migrationStatus: 'ERROR', signal: null, stdout: io.stdout.join(''), stderr: io.stderr.join('') + msg + '\n', report: null, error };
+  } finally {
+    if (hadData) process.env.OWNCLASS_DATA_DIR = prevData; else delete process.env.OWNCLASS_DATA_DIR;
+    if (hadSec) process.env.OWNCLASS_SECRET_KEY = prevSec; else delete process.env.OWNCLASS_SECRET_KEY;
+  }
+}
+
+async function main() {
+  const { source, target, force, verifyTarget } = parseArgs(process.argv.slice(2));
+  await runLockedMigration(source, target, force, verifyTarget, null);
 }
 
 function recoverPublication(destination, swap, targetKey) {
@@ -394,15 +415,13 @@ function recoverPublication(destination, swap, targetKey) {
   fs.rmdirSync(swap);
 }
 
-async function runMigration(source, destination, force, verifyTarget, swap, targetKey) {
+async function runMigration(source, destination, force, verifyTarget, swap, targetKey, io = null) {
   const checkDestination = () => {
     if (!force && fs.existsSync(destination) && fs.readdirSync(destination).length > 0) {
       throw new Error(`Target directory is not empty: ${destination} (pass --force to overwrite)`);
     }
   };
   if (!verifyTarget) checkDestination();
-
-  // Stage SQLite DB (+ WAL/SHM if present) into temp dir so --source is NEVER touched or checkpointed in place
   const snapDir = verifyTarget ? fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-v2-snap-')) : path.join(swap, 'source-snapshot');
   try {
     if (!verifyTarget) {
@@ -411,13 +430,10 @@ async function runMigration(source, destination, force, verifyTarget, swap, targ
       fs.writeFileSync(path.join(swap, 'target'), targetKey, { flag: 'wx', mode: 0o600, flush: true });
       fs.mkdirSync(snapDir);
     }
-    const snapDbPath = path.join(snapDir, 'tutor.db');
-    const rawSourceDbPath = path.join(source, 'tutor.db');
+    const [snapDbPath, rawSourceDbPath] = [path.join(snapDir, 'tutor.db'), path.join(source, 'tutor.db')];
     fs.copyFileSync(rawSourceDbPath, snapDbPath);
-    for (const suffix of ['-wal', '-shm']) {
-      if (fs.existsSync(rawSourceDbPath + suffix)) fs.copyFileSync(rawSourceDbPath + suffix, snapDbPath + suffix);
-    }
-    if (verifyTarget) return await migrateSnapshot(source, destination, destination, snapDbPath, true);
+    for (const suffix of ['-wal', '-shm']) if (fs.existsSync(rawSourceDbPath + suffix)) fs.copyFileSync(rawSourceDbPath + suffix, snapDbPath + suffix);
+    if (verifyTarget) return await migrateSnapshot(source, destination, destination, snapDbPath, true, undefined, io);
 
     const preflightDb = new Database(snapDbPath);
     let assetPreflight;
@@ -430,59 +446,45 @@ async function runMigration(source, destination, force, verifyTarget, swap, targ
         if (collisions.length) throw new Error(`Ambiguous student logins within teacher namespaces: ${JSON.stringify(collisions)}`);
       }
       assetPreflight = preflightLegacyAssets(preflightDb);
-    }
-    finally { preflightDb.close(); }
-    if (assetPreflight.length) process.stderr.write(`Legacy asset preflight: ${JSON.stringify(assetPreflight)}\n`);
+    } finally { preflightDb.close(); }
+    if (assetPreflight.length) { const line = `Legacy asset preflight: ${JSON.stringify(assetPreflight)}\n`; io ? io.stderr.push(line) : process.stderr.write(line); }
 
     const stage = path.join(swap, 'next');
     fs.mkdirSync(stage);
     process.env.OWNCLASS_DATA_DIR = stage;
-    const status = await migrateSnapshot(source, stage, destination, snapDbPath, false, assetPreflight);
+    const status = await migrateSnapshot(source, stage, destination, snapDbPath, false, assetPreflight, io);
     const report = fs.readFileSync(path.join(stage, 'migration-reconciliation.json'), 'utf8');
-    if (status === 'MISMATCH_FOUND') {
-      process.stdout.write(report);
-      return;
-    }
-
-    // A rename can publish a complete tree, but cannot replace a nonempty directory on Windows.
+    if (status === 'MISMATCH_FOUND') { io ? io.stdout.push(report) : process.stdout.write(report); return status; }
     checkDestination();
     if (fs.existsSync(destination)) fs.renameSync(destination, path.join(swap, 'previous'));
     fs.renameSync(stage, destination);
-    process.stdout.write(report);
+    io ? io.stdout.push(report) : process.stdout.write(report);
+    return status;
   } finally {
     if (verifyTarget) fs.rmSync(snapDir, { recursive: true, force: true });
     else recoverPublication(destination, swap, targetKey);
   }
 }
 
-async function migrateSnapshot(source, target, destination, snapDbPath, verifyTarget, assetPreflight) {
-
+async function migrateSnapshot(source, target, destination, snapDbPath, verifyTarget, assetPreflight, io = null) {
   if (verifyTarget) {
-    const reportPath = path.join(target, 'migration-reconciliation.json');
-    const previous = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    const previous = JSON.parse(fs.readFileSync(path.join(target, 'migration-reconciliation.json'), 'utf8'));
     if (previous.sourceDir !== source || previous.targetDir !== target || !previous.coordinates
       || !fs.existsSync(path.join(target, 'ownclass.db'))) throw new Error('Verification requires the same source and a previously migrated destination.');
-    if (!process.env['OWNCLASS_SECRET_KEY']) {
-      process.env['OWNCLASS_SECRET_KEY'] = fs.readFileSync(path.join(target, 'secret.key'), 'utf8').trim();
-    }
+    if (!process.env['OWNCLASS_SECRET_KEY']) process.env['OWNCLASS_SECRET_KEY'] = fs.readFileSync(path.join(target, 'secret.key'), 'utf8').trim();
     const database = new Database(snapDbPath);
     try {
       const blobStats = copyTreeVerified(path.join(source, 'blobs'), path.join(target, 'blobs'), true);
       const sharedStats = copyTreeVerified(path.join(source, 'shared'), path.join(target, 'shared'), true);
       const destinationDb = new Database(path.join(target, 'ownclass.db'), { readonly: true, fileMustExist: true });
-      let inspection;
-      let assetMigration;
+      let inspection, assetMigration;
       try {
         inspection = inspectTransport(database, destinationDb, previous.lessonSupportCourseItemsAdded, blobStats, sharedStats, previous.coordinates, previous.quarantinedAttempts);
         assetMigration = verifyLegacyAssets(database, destinationDb, target, previous.assetMigration);
         inspection.transport.complete &&= assetMigration.verification.complete;
-      }
-      finally { destinationDb.close(); }
-      await emitReconciliation({ ...previous, ...inspection, assetMigration, blobStats, sharedStats }, database, source, target, previous.coordinates);
-    } finally {
-      if (database.open) database.close();
-    }
-    return;
+      } finally { destinationDb.close(); }
+      return await emitReconciliation({ ...previous, ...inspection, assetMigration, blobStats, sharedStats }, database, source, target, previous.coordinates, true, io);
+    } finally { if (database.open) database.close(); }
   }
 
   // Preserve or generate secret key for the target v3 instance
@@ -510,12 +512,10 @@ async function migrateSnapshot(source, target, destination, snapDbPath, verifyTa
     monotonicMs: () => ++monoCounter,
   };
   const server = createOwnClassV3Server({
-    databasePath: path.join(target, 'ownclass.db'),
-    blobDir: path.join(target, 'blobs'),
-    backupDir: path.join(target, 'backups'),
-    sharedDir: path.join(target, 'shared'),
-    clock: migrationClock,
+    databasePath: path.join(target, 'ownclass.db'), blobDir: path.join(target, 'blobs'),
+    backupDir: path.join(target, 'backups'), sharedDir: path.join(target, 'shared'), clock: migrationClock,
   });
+  if (io?.inProcess) for (const d of [server.handle.app.kernel.store.db, server.authorityStore.db, server.annotationStore.db, server.cognitiveStore.db]) if (d?.open && !d.readonly) d.pragma('synchronous = OFF');
 
   const v3db = server.handle.app.kernel.store.db;
   const authorityDb = server.authorityStore.db;
@@ -1609,7 +1609,7 @@ async function migrateSnapshot(source, target, destination, snapDbPath, verifyTa
 
     server.close();
     serverClosed = true;
-    return await emitReconciliation(report, v2, source, target, coordinates, false);
+    return await emitReconciliation(report, v2, source, target, coordinates, false, io);
   } finally {
     if (!serverClosed) server.close();
     if (v2.open) v2.close();

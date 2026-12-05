@@ -10,11 +10,17 @@ import { serve } from '@hono/node-server';
 import { once } from 'node:events';
 import { runHotBackup, exportBackupAsZip } from '../../ops/hot-backup.mjs';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
+import { cloneBlankV3DataDir, openFastV3Server } from '../harness/in-process-v3-server.mjs';
+import { captureEnvKey } from './fixtures/expect-compat.mjs';
 import { createLearningPackZip } from '../../apps/server/dist/learning-pack-zip.js';
 import { CourseLearningService } from '../../apps/server/dist/course-learning-service.js';
 import { HostBlobErasure } from '../../apps/server/dist/host-blob-erasure.js';
 
-process.env.OWNCLASS_SECRET_KEY = 'synthetic-backup-key-not-used-outside-tests';
+function useBackupTestSecret(t) {
+  const restore = captureEnvKey('OWNCLASS_SECRET_KEY');
+  process.env.OWNCLASS_SECRET_KEY = 'synthetic-backup-key-not-used-outside-tests';
+  t.after(restore);
+}
 
 const INK_UNIT_MD = `---
 kind: practice
@@ -49,9 +55,11 @@ function unpack(bytes) {
 }
 
 async function fixture(t, configure = () => {}) {
+  useBackupTestSecret(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-teacher-backup-'));
+  cloneBlankV3DataDir(dir, { dbFileName: 'ownclass.db', writeSecretFile: false });
   const options = { databasePath: path.join(dir, 'ownclass.db'), blobDir: path.join(dir, 'blobs'), backupDir: path.join(dir, 'backups') };
-  let server = createOwnClassV3Server(options);
+  let server = openFastV3Server(options);
   configure(server);
   t.after(() => { server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   async function register(endpoint, loginName) {
@@ -65,8 +73,8 @@ async function fixture(t, configure = () => {}) {
   const teacher = await register('register', 'backup-other');
   return {
     dir, admin, teacher, get server() { return server; },
-    restart() { server.close(); server = createOwnClassV3Server(options); },
-    async whileStopped(fn) { server.close(); try { return await fn(); } finally { server = createOwnClassV3Server(options); } },
+    restart() { server.close(); server = openFastV3Server(options); },
+    async whileStopped(fn) { server.close(); try { return await fn(); } finally { server = openFastV3Server(options); } },
     async call(url, headers = admin, body) {
       return server.app.request('http://localhost' + url, {
         headers: { ...headers, ...(body ? { 'content-type': 'application/json' } : {}) },
@@ -372,6 +380,7 @@ test('snapshot refuses case-colliding names from a case-sensitive filesystem', a
 });
 
 test('managed backup and attachment roots cannot contain the live databases', t => {
+  useBackupTestSecret(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-overlap-'));
   const opened = [];
   t.after(() => { for (const server of opened) server.close(); fs.rmSync(dir, { recursive: true, force: true }); });

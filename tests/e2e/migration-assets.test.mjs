@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
-import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
+import { cloneBlankV3DataDir, openFastV3Server } from '../harness/in-process-v3-server.mjs';
+import { captureEnvKey } from './fixtures/expect-compat.mjs';
 import { decryptSecret, runIdToUuid } from '../../apps/server/dist/host-crypto-primitives.js';
 import { resolveMcpIdentity } from '../../apps/server/dist/mcp-auth.js';
 import { preflightLegacyAssets, restoreLegacyAssets, verifyLegacyAssets } from '../../scripts/migrate-v2-assets.mjs';
@@ -33,11 +34,13 @@ test('legacy settings and history reach v3 readers and reconciliation detects ed
   fs.mkdirSync(target);
   const legacySecret = randomBytes(32).toString('hex');
   fs.writeFileSync(path.join(source, 'secret.key'), legacySecret);
+  const restoreSecret = captureEnvKey('OWNCLASS_SECRET_KEY');
   process.env['OWNCLASS_SECRET_KEY'] = 'synthetic-migration-test-instance-key';
+  cloneBlankV3DataDir(target, { dbFileName: 'ownclass.db', writeSecretFile: false });
   const sourceDb = new Database(path.join(source, 'tutor.db'));
-  const server = createOwnClassV3Server({ databasePath: path.join(target, 'ownclass.db'), blobDir: path.join(target, 'blobs'),
+  const server = openFastV3Server({ databasePath: path.join(target, 'ownclass.db'), blobDir: path.join(target, 'blobs'),
     backupDir: path.join(target, 'backups'), clock: { nowIso: () => at, monotonicMs: () => Date.parse(at) } });
-  t.after(() => { server.close(); sourceDb.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { server.close(); sourceDb.close(); fs.rmSync(root, { recursive: true, force: true }); restoreSecret(); });
   const db = server.handle.app.kernel.store.db;
   function raw(cookie, route, data) {
     return server.app.request('http://localhost' + route, { method: data ? 'POST' : 'GET',

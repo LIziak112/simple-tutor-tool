@@ -1,46 +1,25 @@
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { stopIpcServer } from './fixtures/stop-ipc-server.mjs';
-
-const worker = fileURLToPath(new URL('./fixtures/pr228-analytics-server.mjs', import.meta.url));
+import { createV3TestServer } from '../harness/in-process-v3-server.mjs';
 
 async function syntheticServer(t) {
-  const dir = await mkdtemp(join(tmpdir(), 'ownclass-pr229-'));
-  let now = Date.now(), child, origin;
-  const secret = randomUUID() + randomUUID();
+  const srv = createV3TestServer({
+    prefix: 'ownclass-pr229-',
+    secretKey: randomUUID() + randomUUID(),
+    initialTime: new Date().toISOString(),
+  });
   t.after(async () => {
-    try { await stopIpcServer(child); } finally { await rm(dir, { recursive: true, force: true }); }
+    await srv.dispose();
   });
   async function restart() {
-    await stopIpcServer(child);
-    const next = fork(worker, {
-      env: { ...process.env, OWNCLASS_DATA_DIR: dir, OWNCLASS_SECRET_KEY: secret, OWNCLASS_TEST_TIME: new Date(now).toISOString() },
-    });
-    child = next;
-    const [{ port }] = await Promise.race([
-      once(next, 'message'),
-      once(next, 'exit').then(([code]) => { throw new Error('Fixture server exited: ' + code); }),
-    ]);
-    origin = 'http://127.0.0.1:' + port;
-    return next.pid;
+    return srv.restart();
   }
   async function tick(seconds = 1) {
-    now += seconds * 1000;
-    const time = new Date(now).toISOString();
-    const received = once(child, 'message');
-    child.send({ time });
-    assert.deepEqual((await received)[0], { time });
-    return time;
+    return srv.tick(seconds);
   }
   async function request(role, path, method = 'GET', json, cookie = '') {
-    const response = await fetch(origin + path, {
+    const response = await srv.fetch(srv.origin() + path, {
       method, headers: { cookie, 'x-portal': role, 'content-type': 'application/json' },
       ...(json === undefined ? {} : { body: JSON.stringify(json) }),
     });

@@ -10,6 +10,7 @@ import Database from 'better-sqlite3';
 import { computeJcsDigest } from '@learning-kernel/core';
 import { toKernelSafeId } from '@ownclass/plugins';
 import { questionSchema } from '@tutor/contract';
+import { migrateV2ToV3InProcess } from '../../scripts/migrate-v2-to-v3.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const MIGRATE_SCRIPT = 'scripts/migrate-v2-to-v3.mjs';
@@ -331,7 +332,7 @@ export function seedWave3LegacySource(dir, { includeMemos = true } = {}) {
   db.close();
 }
 
-// Golden Template DB Cache & Real CLI Execution
+// Golden Template DB Cache + In-Process & Real CLI Execution
 let goldenRootDir = null;
 const goldenTemplates = new Map();
 
@@ -354,6 +355,18 @@ export function runMigrateV2ToV3Cli({ source, target, force = false, verifyTarge
   return spawnSync(process.execPath, args, { cwd, encoding: 'utf8', env, timeout });
 }
 
+export async function runMigrateV2ToV3InProcess({ source, target, force = false, verifyTarget = false }) {
+  const hadSec = Object.hasOwn(process.env, 'OWNCLASS_SECRET_KEY');
+  const prevSec = process.env.OWNCLASS_SECRET_KEY;
+  delete process.env.OWNCLASS_SECRET_KEY;
+  try {
+    return await migrateV2ToV3InProcess({ source, target, force, verifyTarget });
+  } finally {
+    if (hadSec) process.env.OWNCLASS_SECRET_KEY = prevSec;
+    else delete process.env.OWNCLASS_SECRET_KEY;
+  }
+}
+
 function getOrCreateGoldenTemplate(templateKey, seedSource, cwd) {
   let cached = goldenTemplates.get(templateKey);
   if (cached) return cached;
@@ -371,15 +384,109 @@ function getOrCreateGoldenTemplate(templateKey, seedSource, cwd) {
   return cached;
 }
 
-export function prepareMigratedWorkspace({
+async function getOrCreateGoldenTemplateInProcess(templateKey, seedSource) {
+  let cached = goldenTemplates.get(templateKey);
+  if (cached) return cached;
+  const base = path.join(ensureGoldenRoot(), templateKey);
+  const source = path.join(base, 'source');
+  const target = path.join(base, 'target');
+  const offline = path.join(base, 'offline');
+  seedSource(source);
+  const result = await runMigrateV2ToV3InProcess({ source, target });
+  assert.equal(result.signal, null);
+  assert.ok(fs.existsSync(path.join(target, 'migration-reconciliation.json')), (result.stdout ?? '') + (result.stderr ?? ''));
+  fs.renameSync(source, offline);
+  cached = { offline, target, result: { status: result.status, signal: null, stdout: result.stdout, stderr: result.stderr } };
+  goldenTemplates.set(templateKey, cached);
+  return cached;
+}
+
+export async function prepareMigratedWorkspaceInProcess({
   prefix = 'ownclass-mig-',
   templateKey,
   useGolden = true,
   seedSource,
   mutateSource = null,
   requireZeroExit = false,
-  cwd = REPO_ROOT,
 }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const source = path.join(dir, 'source');
+  const target = path.join(dir, 'target');
+  const offline = path.join(dir, 'offline');
+  let result;
+  let report;
+
+  if (useGolden && mutateSource === null && templateKey) {
+    const golden = await getOrCreateGoldenTemplateInProcess(templateKey, seedSource);
+    fs.cpSync(golden.offline, offline, { recursive: true });
+    fs.cpSync(golden.target, target, { recursive: true });
+    const reportPath = path.join(target, 'migration-reconciliation.json');
+    report = {
+      ...JSON.parse(fs.readFileSync(reportPath, 'utf8')),
+      sourceDir: path.resolve(source),
+      targetDir: path.resolve(target),
+    };
+    fs.writeFileSync(reportPath, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
+    result = { ...golden.result };
+  } else {
+    seedSource(source);
+    mutateSource?.(source);
+    result = await runMigrateV2ToV3InProcess({ source, target });
+    assert.equal(result.signal, null);
+    const reportPath = path.join(target, 'migration-reconciliation.json');
+    assert.ok(fs.existsSync(reportPath), (result.stdout ?? '') + (result.stderr ?? ''));
+    report = result.report ?? JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    fs.renameSync(source, offline);
+  }
+
+  if (requireZeroExit) {
+    assert.equal(result.status, 0, (result.stdout ?? '') + (result.stderr ?? ''));
+  }
+
+  let repeatSeq = 0;
+  const repeat = async () => {
+    repeatSeq += 1;
+    const repeatDir = path.join(dir, repeatSeq === 1 ? 'repeat' : `repeat-${repeatSeq}`);
+    fs.renameSync(offline, source);
+    try {
+      const res = await runMigrateV2ToV3InProcess({ source, target: repeatDir });
+      assert.equal(res.signal, null);
+      assert.ok(fs.existsSync(path.join(repeatDir, 'migration-reconciliation.json')), (res.stdout ?? '') + (res.stderr ?? ''));
+      return repeatDir;
+    } finally {
+      fs.renameSync(source, offline);
+    }
+  };
+
+  const verifyTarget = async () => {
+    fs.renameSync(offline, source);
+    try {
+      const proc = await runMigrateV2ToV3InProcess({ source, target, verifyTarget: true });
+      assert.equal(proc.signal, null);
+      assert.ok(proc.stdout, proc.stderr);
+      return { code: proc.status, report: proc.report ?? JSON.parse(proc.stdout) };
+    } finally {
+      fs.renameSync(source, offline);
+    }
+  };
+
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
+  return { dir, source, target, offline, result, report, repeat, verifyTarget, cleanup };
+}
+
+export function prepareMigratedWorkspace(options = {}) {
+  if (options.inProcess) {
+    return prepareMigratedWorkspaceInProcess(options);
+  }
+  const {
+    prefix = 'ownclass-mig-',
+    templateKey,
+    useGolden = true,
+    seedSource,
+    mutateSource = null,
+    requireZeroExit = false,
+    cwd = REPO_ROOT,
+  } = options;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const source = path.join(dir, 'source');
   const target = path.join(dir, 'target');

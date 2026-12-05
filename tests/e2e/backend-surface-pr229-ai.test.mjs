@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import dns from 'node:dns';
 import { createServer } from 'node:http';
+import https from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import {
@@ -95,6 +98,7 @@ test('#240 complete settings, versioned partial updates, scoped overrides, and l
   const origin = new URL((await learner.raw(connectionPath)).url).origin;
   const client = new Client({ name: 'synthetic-ai-policy', version: '1' });
   await client.connect(new StreamableHTTPClientTransport(new URL('/mcp/student', origin), {
+    fetch: app.fetch,
     requestInit: { headers: { Authorization: `Bearer ${credential.token}` } },
   }));
   t.after(() => client.close());
@@ -180,12 +184,13 @@ test('#241 real loopback diagnostics isolate keys, normalize output and never sa
   }).listen(0, '127.0.0.1');
   await once(mock, 'listening');
   t.after(() => new Promise(resolve => mock.close(resolve)));
-  const previous = { node: process.env.NODE_OPTIONS, mock: process.env.OWNCLASS_TEST_AI_MOCK };
-  process.env.NODE_OPTIONS = `${previous.node ?? ''} --import=${transport}`.trim();
+  const previous = { mock: process.env.OWNCLASS_TEST_AI_MOCK, httpsRequest: https.request, dnsLookup: dns.lookup };
   process.env.OWNCLASS_TEST_AI_MOCK = `http://127.0.0.1:${mock.address().port}`;
+  await import(`${transport.href}?t=${Date.now()}`);
   t.after(() => {
-    if (previous.node === undefined) delete process.env.NODE_OPTIONS;
-    else process.env.NODE_OPTIONS = previous.node;
+    https.request = previous.httpsRequest;
+    dns.lookup = previous.dnsLookup;
+    syncBuiltinESMExports();
     if (previous.mock === undefined) delete process.env.OWNCLASS_TEST_AI_MOCK;
     else process.env.OWNCLASS_TEST_AI_MOCK = previous.mock;
   });

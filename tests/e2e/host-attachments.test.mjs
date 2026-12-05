@@ -5,11 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ATTACHMENT_MAX_UPLOAD_BYTES, attachmentSchema, attachmentListDataSchema, studentAttachmentListDataSchema, attachmentFileUrl } from '@tutor/contract';
-import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
+import { cloneBlankV3DataDir, openFastV3Server } from '../harness/in-process-v3-server.mjs';
+import { captureEnvKey } from './fixtures/expect-compat.mjs';
 import { createLearningPackZip } from '../../apps/server/dist/learning-pack-zip.js';
 
 const stamp = '2026-11-27T10:00:00.000Z';
-process.env.OWNCLASS_SECRET_KEY = 'synthetic-host-attachments-secret-key';
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
 function pdf(label = '') {
   const objects = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>', '<< /Length 0 >>\nstream\n\nendstream'];
@@ -24,10 +24,13 @@ const docxEntries = () => [
   { path: 'word/document.xml', bytes: Buffer.from('<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Synthetic</w:t></w:r></w:p></w:body></w:document>') },
 ];
 async function fixture(t) {
+  const restoreSecret = captureEnvKey('OWNCLASS_SECRET_KEY');
+  process.env.OWNCLASS_SECRET_KEY = 'synthetic-host-attachments-secret-key';
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'host-attachments-'));
+  cloneBlankV3DataDir(dir, { dbFileName: 'db', writeSecretFile: false });
   const options = { databasePath: path.join(dir, 'db'), blobDir: path.join(dir, 'blobs'), backupDir: path.join(dir, 'backups') };
-  let server = createOwnClassV3Server(options);
-  t.after(() => { server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  let server = openFastV3Server(options);
+  t.after(() => { server.close(); fs.rmSync(dir, { recursive: true, force: true }); restoreSecret(); });
   const request = (cookie, url, body, method = body === undefined ? 'GET' : 'POST') => server.app.request('http://localhost' + url, { method, headers: { Cookie: cookie, 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   async function json(cookie, url, body, status = 200, method) { const r = await request(cookie, url, body, method); const value = await r.json(); assert.equal(r.status, status, url + ': ' + JSON.stringify(value)); return value.data ?? value.value; }
   async function teacher(name) { const r = await request('', '/api/auth/register-teacher', { username: name, password: 'Synthetic-only-123!', displayName: name }); assert.equal(r.status, 201); const cookie = r.headers.get('set-cookie').split(';')[0]; return { cookie, ...server.sessionStore.findByToken(cookie.split('=')[1]) }; }
@@ -43,7 +46,7 @@ async function fixture(t) {
   async function file(who, id, side = 'teacher', status = 200) { const r = await request(who.cookie, attachmentFileUrl(side, id)); assert.equal(r.status, status, status === 200 ? await r.clone().text() : attachmentFileUrl(side, id)); return r; }
   function pref(owner, scope, key, value) { server.handle.app.kernel.store.db.prepare('INSERT OR REPLACE INTO host_kv_prefs(namespace_id,scope_id,pref_key,value_json,updated_at) VALUES (?,?,?,?,?)').run(owner.namespaceId, scope, key, JSON.stringify(value), stamp); }
   const owner = await teacher('attachment_owner');
-  return { get server() { return server; }, dir, options, owner, request, json, teacher, student, upload, file, pref, restart() { server.close(); server = createOwnClassV3Server(options); } };
+  return { get server() { return server; }, dir, options, owner, request, json, teacher, student, upload, file, pref, restart() { server.close(); server = openFastV3Server(options); } };
 }
 
 test('multipart PDF and DOCX use the formal response, content detection, list, update and authorized download contract', async t => {

@@ -1,45 +1,32 @@
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { stopIpcServer } from './stop-ipc-server.mjs';
+import { createV3TestServer } from '../../harness/in-process-v3-server.mjs';
 
-const worker = fileURLToPath(new URL('./pr228-analytics-server.mjs', import.meta.url));
-
-export async function loopback(t) {
-  const dir = await mkdtemp(join(tmpdir(), 'ownclass-pr229-b-'));
-  const secret = randomUUID() + randomUUID();
-  let child, origin, time = Date.now();
-  t.after(async () => {
-    try { await stopIpcServer(child); } finally { await rm(dir, { recursive: true, force: true }); }
+export async function loopback(t, { listen = false } = {}) {
+  const srv = createV3TestServer({
+    prefix: 'ownclass-pr229-b-',
+    secretKey: randomUUID() + randomUUID(),
+    initialTime: new Date().toISOString(),
+    listen,
   });
-  async function restart() {
-    await stopIpcServer(child);
-    child = fork(worker, {
-      env: { ...process.env, OWNCLASS_DATA_DIR: dir, OWNCLASS_SECRET_KEY: secret, OWNCLASS_TEST_TIME: new Date(time).toISOString() },
-    });
-    const [{ port }] = await Promise.race([
-      once(child, 'message'), once(child, 'exit').then(([code]) => { throw new Error('Fixture server exited: ' + code); }),
-    ]);
-    origin = 'http://127.0.0.1:' + port;
-    return child.pid;
-  }
-  async function tick(seconds = 1) {
-    time += seconds * 1000;
-    const received = once(child, 'message');
-    child.send({ time: new Date(time).toISOString() });
-    await received;
-  }
+  const mcpClients = [];
+  t.after(async () => {
+    for (const c of mcpClients) {
+      try { await c.close(); } catch { /* ignore */ }
+    }
+    await srv.dispose();
+  });
+
   function session(role, cookie = '') {
-    const raw = async (route, method = 'GET', body) => fetch(origin + route, {
-      headers: { 'x-portal': role, 'content-type': 'application/json', connection: 'close', cookie }, method,
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    }).catch(cause => { throw new Error(`Fixture HTTP ${method} ${route.split('?')[0]}`, { cause }); });
+    const raw = async (route, method = 'GET', body) =>
+      srv.fetch(srv.origin() + route, {
+        headers: { 'x-portal': role, 'content-type': 'application/json', connection: 'close', cookie },
+        method,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }).catch((cause) => {
+        throw new Error(`Fixture HTTP ${method} ${route.split('?')[0]}`, { cause });
+      });
     async function data(...args) {
       const response = await raw(...args);
       const json = await response.json();
@@ -48,17 +35,24 @@ export async function loopback(t) {
     }
     return { raw, data, cookie };
   }
-  const cookie = response => response.headers.getSetCookie().map(part => part.split(';')[0]).join('; ');
-  const pid = await restart();
+
+  const cookie = (response) => response.headers.getSetCookie().map((part) => part.split(';')[0]).join('; ');
+  const pid = await srv.restart();
   const publicApi = session('public');
   const setup = await publicApi.raw('/api/public/teacher/setup', 'POST', { loginName: 'b_setup_teacher', password: randomUUID() });
   assert.equal(setup.status, 201);
   const admin = session('teacher', cookie(setup));
+
   async function teacher(loginName) {
-    const result = await publicApi.raw('/api/auth/register-teacher', 'POST', { username: loginName, password: randomUUID(), displayName: loginName });
+    const result = await publicApi.raw('/api/auth/register-teacher', 'POST', {
+      username: loginName,
+      password: randomUUID(),
+      displayName: loginName,
+    });
     assert.equal(result.status, 201, await result.clone().text());
     return session('teacher', cookie(result));
   }
+
   async function personal(loginName, inviteCode) {
     const password = randomUUID();
     const registered = await publicApi.raw('/api/public/personal/register', 'POST', { loginName, password, inviteCode });
@@ -70,21 +64,40 @@ export async function loopback(t) {
     const cookies = cookie(signedIn);
     return { pair, loginName, password, teacher: session('teacher', cookies), student: session('student', cookies) };
   }
+
   async function student(owner) {
     const created = await owner.data('/api/teacher/students', 'POST', { displayName: '合成学生' });
     const login = await publicApi.raw('/api/auth/student-link-login', 'POST', { loginToken: created.linkToken });
     assert.equal(login.status, 200);
     return { id: created.student.id, ...session('student', cookie(login)) };
   }
+
   async function mcp(owner) {
     const { token } = await owner.data('/api/teacher/api-token', 'POST', {});
     const client = new Client({ name: 'library-acceptance', version: '1' });
-    await client.connect(new StreamableHTTPClientTransport(new URL('/mcp', origin), {
-      requestInit: { headers: { Authorization: `Bearer ${token}` } },
-    }));
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL('/mcp', srv.origin()), {
+        fetch: srv.fetch,
+        requestInit: { headers: { Authorization: `Bearer ${token}` } },
+      }),
+    );
+    mcpClients.push(client);
     return client;
   }
-  return { admin, pid, restart, tick, teacher, personal, student, mcp, session };
+
+  return {
+    admin,
+    pid,
+    restart: () => srv.restart(),
+    tick: (seconds = 1) => srv.tick(seconds),
+    teacher,
+    personal,
+    student,
+    mcp,
+    session,
+    fetch: srv.fetch,
+    origin: () => srv.origin(),
+  };
 }
 
 export function practice(unit, ...stems) {

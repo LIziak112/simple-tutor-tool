@@ -298,3 +298,11 @@ export async function runSemanticAudit(directory, expected, now) {
     child.send({ directory, expected, now });
   });
 }
+
+let cachedSemanticAuditInProcess = null;
+export async function runSemanticAuditInProcess(directory, expected, now) {
+  if (!cachedSemanticAuditInProcess) {
+    ({ runSemanticAuditInProcess: cachedSemanticAuditInProcess } = await import('./migrate-v2-semantic-read.mjs'));
+  }
+  return await cachedSemanticAuditInProcess(directory, expected, now);
+}
