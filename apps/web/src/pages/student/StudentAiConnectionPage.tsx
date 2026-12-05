@@ -1,5 +1,6 @@
+import { QueryClientContext } from "@tanstack/react-query";
 import { Bot, ChevronDown, Sparkles } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
@@ -9,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { AiConnectionManager } from "@/features/student-ai/AiConnectionManager";
+import { studentAiQueueSummaryKey } from "@/features/student-ai/ai-queue-queries";
 import { formatCnTime } from "@/lib/time";
 
 const companionTaskListSchema = z.object({
@@ -19,6 +21,8 @@ const companionTaskListSchema = z.object({
         id: z.string().min(1),
         prompt: z.string(),
         status: z.enum(["queued", "running", "completed", "failed"]),
+        resultText: z.string().nullable().optional(),
+        openedAt: z.string().nullable().optional(),
         createdAt: z.string(),
       }),
     ),
@@ -47,6 +51,7 @@ const TASK_STATUS_VARIANT: Record<
 };
 
 function CompanionMemorySummarySection() {
+  const queryClient = useContext(QueryClientContext);
   const [open, setOpen] = useState(false);
   const [loadedOnce, setLoadedOnce] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -54,6 +59,7 @@ function CompanionMemorySummarySection() {
   const [error, setError] = useState<string | null>(null);
   const [tasks, setTasks] = useState<CompanionTaskItem[]>([]);
   const [prompt, setPrompt] = useState("");
+  const markedOpenedIdsRef = useRef<Set<string>>(new Set());
 
   const loadTasks = useCallback(async () => {
     setLoading(true);
@@ -75,6 +81,63 @@ function CompanionMemorySummarySection() {
       setLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!open || tasks.length === 0) return;
+    const unreadCompleted = tasks
+      .slice(0, 10)
+      .filter(
+        (task) =>
+          task.status === "completed" &&
+          task.openedAt === null &&
+          !markedOpenedIdsRef.current.has(task.id),
+      );
+    if (unreadCompleted.length === 0) return;
+
+    let cancelled = false;
+    for (const task of unreadCompleted) {
+      markedOpenedIdsRef.current.add(task.id);
+    }
+    void (async () => {
+      let anyMarked = false;
+      for (const task of unreadCompleted) {
+        try {
+          const res = await fetch(
+            `/api/student/ai/companion-tasks/${encodeURIComponent(task.id)}/opened`,
+            {
+              method: "POST",
+              credentials: "include",
+              headers: { "x-portal": "student" },
+            },
+          );
+          if (res.ok) {
+            anyMarked = true;
+            const nowIso = new Date().toISOString();
+            if (!cancelled) {
+              setTasks((prev) =>
+                prev.map((item) =>
+                  item.id === task.id ? { ...item, openedAt: nowIso } : item,
+                ),
+              );
+            }
+          } else {
+            markedOpenedIdsRef.current.delete(task.id);
+          }
+        } catch {
+          markedOpenedIdsRef.current.delete(task.id);
+        }
+      }
+      if (anyMarked && queryClient) {
+        void queryClient.invalidateQueries({
+          queryKey: studentAiQueueSummaryKey,
+        });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, queryClient, tasks]);
 
   const handleToggle = (nextOpen: boolean) => {
     setOpen(nextOpen);
@@ -103,6 +166,11 @@ function CompanionMemorySummarySection() {
       }
       setPrompt("");
       await loadTasks();
+      if (queryClient) {
+        void queryClient.invalidateQueries({
+          queryKey: studentAiQueueSummaryKey,
+        });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "提交提问失败。");
     } finally {
@@ -181,24 +249,38 @@ function CompanionMemorySummarySection() {
             </p>
           ) : (
             <ul className="divide-y divide-[var(--border-hairline)] rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/40">
-              {tasks.slice(0, 10).map((task) => (
-                <li
-                  key={task.id}
-                  className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
-                >
-                  <span className="min-w-0 flex-1 break-words font-medium text-foreground">
-                    {task.prompt}
-                  </span>
-                  <span className="flex shrink-0 items-center gap-2 text-muted-foreground">
-                    <Badge variant={TASK_STATUS_VARIANT[task.status]}>
-                      {TASK_STATUS_LABEL[task.status]}
-                    </Badge>
-                    <span className="tabular-nums">
-                      {formatCnTime(task.createdAt)}
-                    </span>
-                  </span>
-                </li>
-              ))}
+              {tasks.slice(0, 10).map((task) => {
+                const unread =
+                  task.status === "completed" && task.openedAt === null;
+                const replyText = task.resultText?.trim() ?? "";
+                return (
+                  <li
+                    key={task.id}
+                    className="space-y-2 px-3.5 py-2.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="min-w-0 flex-1 break-words font-medium text-foreground">
+                        {task.prompt}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-2 text-muted-foreground">
+                        <Badge variant={TASK_STATUS_VARIANT[task.status]}>
+                          {unread
+                            ? `${TASK_STATUS_LABEL[task.status]} · 未读`
+                            : TASK_STATUS_LABEL[task.status]}
+                        </Badge>
+                        <span className="tabular-nums">
+                          {formatCnTime(task.createdAt)}
+                        </span>
+                      </span>
+                    </div>
+                    {replyText.length > 0 ? (
+                      <p className="rounded-md border border-[var(--border-hairline)] bg-card px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                        {replyText}
+                      </p>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>
@@ -217,7 +299,9 @@ export default function StudentAiConnectionPage() {
         description="选择顺手的连接方式，在题目与讲义旁随时提问、获取思路启发与错因复盘。"
       />
       <AiConnectionManager />
-      {portal === "student" ? <CompanionMemorySummarySection /> : null}
+      {portal === "student" || portal === "personal" ? (
+        <CompanionMemorySummarySection />
+      ) : null}
     </PageShellContainer>
   );
 }

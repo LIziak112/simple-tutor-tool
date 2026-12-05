@@ -642,3 +642,96 @@ describe("SAI-23 缓存与作答保护", () => {
     expect(screen.getByRole("dialog")).toBeInTheDocument();
   });
 });
+
+describe("SAI-23 全来源 origins 摘要行与回题深链", () => {
+  it("覆盖 course / lesson / assignment / wrong 四类来源：单元名不重复拼接且点击查看回复携带 aiQuestion 与 aiTask", async () => {
+    const courseTask = queueTask({
+      id: "9f0f6d5e-1111-4111-8111-9f0f6d5e0011",
+      attemptId: ATTEMPT_ID,
+      questionId: "q-course-2",
+    });
+    const lessonTask = queueTask({
+      id: "9f0f6d5e-1111-4111-8111-9f0f6d5e0012",
+      attemptId: OLD_ATTEMPT_ID,
+      questionId: "q-lesson-1",
+    });
+    const assignTask = queueTask({
+      id: "9f0f6d5e-1111-4111-8111-9f0f6d5e0013",
+      attemptId: ATTEMPT_ID,
+      questionId: "q-assign-1",
+    });
+    const wrongTask = queueTask({
+      id: "9f0f6d5e-1111-4111-8111-9f0f6d5e0014",
+      attemptId: ATTEMPT_ID,
+      questionId: "q-wrong-1",
+    });
+    mockedList.mockResolvedValue({
+      tasks: [courseTask, lessonTask, assignTask, wrongTask],
+      nextCursor: null,
+      origins: {
+        [courseTask.id]: originOf({
+          sourceType: "course",
+          title: "七年级数学同步课",
+          unitTitle: "有理数小练",
+          courseId: "12121212-1212-4121-8121-121212121212",
+          unitId: "34343434-3434-4343-8343-343434343434",
+          lectureId: null,
+          questionNo: 2,
+        }),
+        [lessonTask.id]: originOf({
+          sourceType: "lesson",
+          title: "绝对值讲练",
+          unitTitle: null,
+          courseId: "12121212-1212-4121-8121-121212121212",
+          unitId: "56565656-5656-4565-8565-565656565656",
+          lectureId: "78787878-7878-4787-8787-787878787878",
+          questionNo: 1,
+        }),
+        [assignTask.id]: originOf({
+          sourceType: "assignment",
+          title: "周末巩固作业",
+          unitTitle: null,
+          assignmentId: "90909090-9090-4909-8909-909090909090",
+          courseId: null,
+          unitId: null,
+          lectureId: null,
+          questionNo: 1,
+        }),
+        [wrongTask.id]: originOf({
+          sourceType: "wrong",
+          title: null,
+          unitTitle: null,
+          assignmentId: null,
+          courseId: null,
+          unitId: null,
+          lectureId: null,
+          questionNo: 1,
+        }),
+      },
+    });
+
+    renderPanel(makeClient(), "/s/records");
+    expect(
+      await screen.findByText(/有理数小练 · 七年级数学同步课 · 课程练习 · 第 1 次/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/有理数小练 · 有理数小练/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/绝对值讲练 · 讲练 · 第 1 次/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/周末巩固作业 · 作业 · 第 1 次/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/错题重练 · 第 1 次/)).toBeInTheDocument();
+
+    const replyButtons = screen.getAllByRole("button", { name: "查看回复" });
+    fireEvent.click(replyButtons[1]!);
+    const probe = await screen.findByTestId("location");
+    expect(probe.textContent).toBe(
+      `/s/attempts/${OLD_ATTEMPT_ID}?aiFrom=${encodeURIComponent(
+        "/s/records",
+      )}&aiQuestion=q-lesson-1&aiTask=9f0f6d5e-1111-4111-8111-9f0f6d5e0012`,
+    );
+  });
+});
