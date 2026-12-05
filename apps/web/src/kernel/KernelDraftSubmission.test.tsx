@@ -38,7 +38,9 @@ function workspace(
   node: ProjectedNodeView,
   send: (body: unknown) => Response,
   putDraft?: (url: URL, body: unknown) => Promise<Response>,
+  options?: { readonly cloudFrozenInk?: boolean; readonly onFreeze?: (body: unknown) => Response },
 ) {
+  const cloudFrozenInk = options?.cloudFrozenInk ?? true;
   const view: ProjectedView = {
     runId, runCompleted: false, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
     nodes: { [nodeId]: node },
@@ -51,12 +53,19 @@ function workspace(
   const requests = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input), 'http://kernel.test');
     if (url.pathname.endsWith('/commands')) return send(JSON.parse(String(init?.body)));
+    if (url.pathname === '/api/kernel/artifacts/freeze' && options?.onFreeze) {
+      return options.onFreeze(JSON.parse(String(init?.body)));
+    }
     if (url.pathname.includes('/answer-drafts/')) {
       if (init?.method === 'PUT' && putDraft) {
         return putDraft(url, JSON.parse(String(init.body)));
       }
+      if (init?.method === 'PUT') {
+        const parsed = JSON.parse(String(init.body)) as { expectedRevision: number; value: unknown };
+        return Response.json({ ok: true, data: { revision: parsed.expectedRevision + 1, value: parsed.value } });
+      }
       expect(init?.method).toBe('GET');
-      const data = url.pathname.endsWith('/response__ink')
+      const data = cloudFrozenInk && url.pathname.endsWith('/response__ink')
         ? { revision: 3, value: JSON.stringify({ kind: 'frozen_ink_draft_v1', ref: frozen }) }
         : { revision: 0, value: null };
       return Response.json({ ok: true, data });
@@ -133,7 +142,8 @@ it('replays the exact projected amendment after losing the server acknowledgemen
   expect(send).toHaveBeenCalledExactlyOnceWith({
     kind: 'submit_delivery', runId, nodeId, operationId: expect.any(String),
     attemptIntent: { mode: 'continue', attemptId },
-    entries: [{ slotId: response, amendsDeliveryId: target, payload: { kind: 'artifact_ref', ref: frozen } }],
+    entries: [{ slotId: response, amendsDeliveryId: target, payload: { kind: 'scalar', value: 'old' } }],
+    companionInk: frozen,
   });
   first.unmount();
 
@@ -182,4 +192,88 @@ it('flushes debounced scalar drafts to kernel-draft-journal local storage and aw
   prepared.assertReady();
   prepared.release();
   viewHandle.unmount();
+});
+
+it('submits scalar answer and freezes companionInk together when both textbox and handwriting have content', async () => {
+  const localScope = JSON.stringify(['migration_namespace', 'migration_learner', 1, runId, 1]);
+  localStorage.setItem(
+    draftStorageKey(localScope, 'ink', `${nodeId}:${response}`),
+    JSON.stringify({
+      engine: 'ink-kit',
+      logicalWidth: 1000,
+      strokes: [{
+        strokeId: 'stk_active_42',
+        tool: 'pen',
+        color: '#1c1b1a',
+        width: 3,
+        points: [{ x: 20, y: 30, pressure: 0.5, timestampMs: 0 }, { x: 80, y: 90, pressure: 0.6, timestampMs: 16 }],
+      }],
+    }),
+  );
+  const onFreeze = vi.fn(() => Response.json({ ok: true, value: frozen }));
+  const send = vi.fn((): Response => Response.json({ ok: true, value: { fact: null, view } }));
+  const { mount, view } = workspace(openNode, send, undefined, { cloudFrozenInk: false, onFreeze });
+
+  mount();
+  const input = await screen.findByRole('textbox');
+  fireEvent.change(input, { target: { value: '42' } });
+  fireEvent.click(screen.getByRole('button', { name: '提交本题' }));
+
+  await waitFor(() => expect(onFreeze).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(send).toHaveBeenCalledExactlyOnceWith({
+    kind: 'submit_delivery', runId, nodeId, operationId: expect.any(String),
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: response, payload: { kind: 'scalar', value: '42' } }],
+    companionInk: frozen,
+  }));
+});
+
+it('submits scalar only without freezing or flashing old ink when all local strokes are erased', async () => {
+  const localScope = JSON.stringify(['migration_namespace', 'migration_learner', 1, runId, 1]);
+  localStorage.setItem(
+    draftStorageKey(localScope, 'ink', `${nodeId}:${response}`),
+    JSON.stringify({
+      engine: 'ink-kit',
+      logicalWidth: 1000,
+      strokes: [{
+        strokeId: 'stk_erased_only',
+        tool: 'pen',
+        color: '#1c1b1a',
+        width: 3,
+        deleted: true,
+        points: [{ x: 20, y: 30, pressure: 0.5, timestampMs: 0 }, { x: 80, y: 90, pressure: 0.6, timestampMs: 16 }],
+      }],
+    }),
+  );
+  const onFreeze = vi.fn(() => Response.json({ ok: true, value: frozen }));
+  const send = vi.fn((): Response => Response.json({ ok: true, value: { fact: null, view } }));
+  const priorInkNode: ProjectedNodeView = {
+    ...openNode,
+    attemptCount: 1,
+    attempts: [{
+      attemptId,
+      sequence: 1,
+      deliveries: [{
+        envelopeVersion: 1, payloadVersion: 1, kind: 'delivery', factId: 'dlv_prev_ink' as DeliveryId, runSeq: 1, runId,
+        operationId: 'op_prev_ink' as OperationId, payloadHash: digest,
+        actorOpaqueId: 'learner' as ActorOpaqueId, actorKind: 'human', recordedAt: '2026-12-01T00:00:00.000Z',
+        nodeId, attemptId, isPostReveal: false,
+        entries: [{ slotId: response, payload: { kind: 'artifact_ref', ref: frozen } }],
+      }],
+    }],
+  };
+  const { mount, view } = workspace(priorInkNode, send, undefined, { cloudFrozenInk: false, onFreeze });
+
+  mount();
+  const input = await screen.findByRole('textbox');
+  expect(screen.queryByText('手写演算原稿（1 笔）')).toBeNull();
+  fireEvent.change(input, { target: { value: '42' } });
+  fireEvent.click(screen.getByRole('button', { name: '提交本题' }));
+
+  await waitFor(() => expect(send).toHaveBeenCalledExactlyOnceWith({
+    kind: 'submit_delivery', runId, nodeId, operationId: expect.any(String),
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 1 },
+    entries: [{ slotId: response, payload: { kind: 'scalar', value: '42' } }],
+  }));
+  expect(onFreeze).not.toHaveBeenCalled();
 });

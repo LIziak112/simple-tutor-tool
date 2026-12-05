@@ -33,10 +33,15 @@ export const formalInkRef: z.ZodType<ArtifactRef> = z.object({
 });
 const localInkDraft = z.union([localInkDoc, formalInkRef]);
 const amendments = z.record(z.string(), kernelIdSchema<DeliveryId>()).optional();
+const preparedCompanionInk = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('ink'), value: localInkDoc }),
+  z.object({ kind: z.literal('artifact_ref'), ref: formalInkRef }),
+]).optional();
 
 export const submissionJournal = z.discriminatedUnion('state', [
   z.object({
     state: z.literal('prepared'), operationId, attemptIntent, amendments,
+    companionInk: preparedCompanionInk,
     entries: z.array(z.discriminatedUnion('kind', [
       z.object({ kind: z.literal('scalar'), slotId, value: z.string() }),
       z.object({ kind: z.literal('ink'), slotId, value: localInkDoc }),
@@ -45,6 +50,7 @@ export const submissionJournal = z.discriminatedUnion('state', [
   }),
   z.object({
     state: z.literal('frozen'), operationId, attemptIntent, amendments,
+    companionInk: formalInkRef.optional(),
     entries: z.array(z.object({
       slotId, payload: z.discriminatedUnion('kind', [
         z.object({ kind: z.literal('scalar'), value: z.string() }),
