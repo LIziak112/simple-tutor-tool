@@ -7,7 +7,7 @@
  * - Renders accepted & predicted active-stroke points frame-by-frame during drag BEFORE pointerup (PR #214).
  * - Emits confirmed `onDocChange` only after a confirmed gesture, undo, or redo,
  *   keeping transient predicted points out of persisted drafts and frozen artifacts (PR #214 & PR #213).
- * - Rejects touch-scroll gestures (`allowTouchDraw: false`, `touch-pan-y`) while capturing pen & mouse.
+ * - Syncs session `allowTouchDraw` (`touch-none` vs `touch-pan-y`) and custom profile color/size defaults.
  * - Preserves warm `#F1EFE9` `--paper-surface` across light, paper, and dark themes with zero transform/filter.
  */
 import {
@@ -17,10 +17,11 @@ import {
   type PointerSample,
 } from '@ownclass/ink-kit';
 import { Eraser, Highlighter, PenLine, Redo2, Undo2 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import type { KernelInkDoc } from '@tutor/contract';
 import { drawInkStrokesOnCanvas } from '@/features/ink/engine/canvas-stroke';
+import { useKernelInkPreferences } from './use-kernel-ink-preferences.js';
 
 export { drawInkStrokesOnCanvas } from '@/features/ink/engine/canvas-stroke';
 export { serializeKernelInkDoc, type KernelInkDoc } from '@tutor/contract';
@@ -57,6 +58,9 @@ export interface KernelInkPadProps {
   readonly headingText?: string | undefined;
   readonly statusBadge?: React.ReactNode | undefined;
   readonly logicalHeight?: number | undefined;
+  readonly defaultColorHex?: string | undefined;
+  readonly defaultPenWidth?: number | undefined;
+  readonly allowTouchDraw?: boolean | undefined;
   readonly onDocChange?: ((doc: KernelInkDoc) => void) | undefined;
 }
 
@@ -67,35 +71,69 @@ export function KernelInkPad({
   headingText = '手写演算与解答纸',
   statusBadge,
   logicalHeight = 400,
+  defaultColorHex,
+  defaultPenWidth,
+  allowTouchDraw,
   onDocChange,
 }: KernelInkPadProps) {
+  const inkPrefs = useKernelInkPreferences();
+  const effectiveAllowTouch = allowTouchDraw ?? inkPrefs.allowTouchDraw;
+  const effectiveColor = defaultColorHex ?? inkPrefs.inkPad.color;
+  const effectivePenWidth = defaultPenWidth ?? inkPrefs.inkPad.width;
+  const effectiveProfileKey = `${inkPrefs.profileKey}|${defaultColorHex ?? ''}|${defaultPenWidth ?? ''}`;
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const engineRef = useRef<InkCanvasEngine>(
-    new InkCanvasEngine({
+  const userCustomizedToolbarRef = useRef(false);
+  const appliedProfileKeyRef = useRef<string | null>(null);
+  const engineRef = useRef<InkCanvasEngine | null>(null);
+  if (engineRef.current === null) {
+    engineRef.current = new InkCanvasEngine({
       ...(initial?.strokes ? { initialStrokes: initial.strokes } : {}),
-      allowTouchDraw: false,
+      toolbar: { ...DEFAULT_INK_TOOLBAR, color: effectiveColor, width: effectivePenWidth },
+      allowTouchDraw: effectiveAllowTouch,
       deferEraseUntilPointerUp: true,
-    })
-  );
+    });
+  }
+  const engine = engineRef.current;
+
   const lastSyncedSignatureRef = useRef<string>(
     initial ? encodeKernelInkDraftString(initial) : ''
   );
-  const [toolbar, setToolbar] = useState<InkToolbarState>(DEFAULT_INK_TOOLBAR);
+  const [toolbar, setToolbar] = useState<InkToolbarState>(() => engine.getToolbar());
   const [visibleStrokeCount, setVisibleStrokeCount] = useState<number>(
-    () => engineRef.current.getVisibleStrokes().length
+    () => engine.getVisibleStrokes().length
   );
   const [hasActiveStroke, setHasActiveStroke] = useState(false);
 
+  useLayoutEffect(() => {
+    engine.setAllowTouchDraw(effectiveAllowTouch);
+  }, [effectiveAllowTouch, engine]);
+
+  useLayoutEffect(() => {
+    if (appliedProfileKeyRef.current === null) {
+      appliedProfileKeyRef.current = effectiveProfileKey;
+      return;
+    }
+    if (appliedProfileKeyRef.current === effectiveProfileKey) return;
+    appliedProfileKeyRef.current = effectiveProfileKey;
+    if (userCustomizedToolbarRef.current) return;
+    const cur = engine.getToolbar();
+    engine.setToolbar({
+      color: effectiveColor,
+      ...(cur.activeTool === 'highlighter' ? {} : { width: effectivePenWidth }),
+    });
+    setToolbar(engine.getToolbar());
+  }, [effectiveColor, effectivePenWidth, effectiveProfileKey, engine]);
+
   const paintNow = useCallback(() => {
     const canvas = canvasRef.current;
-    const engine = engineRef.current;
     const active = engine.getActiveStroke();
     const visible = engine.getVisibleStrokes();
     setVisibleStrokeCount(visible.length);
     setHasActiveStroke(active !== null);
     if (!canvas) return;
     drawInkStrokesOnCanvas(canvas, visible, active, logicalHeight);
-  }, [logicalHeight]);
+  }, [engine, logicalHeight]);
 
   useEffect(() => {
     paintNow();
@@ -105,14 +143,14 @@ export function KernelInkPad({
   const incomingSig = initial ? encodeKernelInkDraftString(initial) : '';
   useEffect(() => {
     if (incomingSig === lastSyncedSignatureRef.current) return;
-    if (engineRef.current.isDrawing()) return;
+    if (engine.isDrawing()) return;
     lastSyncedSignatureRef.current = incomingSig;
-    engineRef.current.replaceStrokes(initial?.strokes ?? []);
+    engine.replaceStrokes(initial?.strokes ?? []);
     paintNow();
-  }, [incomingSig, initial, paintNow]);
+  }, [engine, incomingSig, initial, paintNow]);
 
   const emitConfirmedChange = () => {
-    const strokes = engineRef.current.getStrokes();
+    const strokes = engine.getStrokes();
     const doc: KernelInkDoc = {
       engine: 'ink-kit',
       logicalWidth: 1000,
@@ -124,7 +162,7 @@ export function KernelInkPad({
   };
 
   const cancelPointerGesture = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    engineRef.current.onPointerCancel(e.pointerId);
+    engine.onPointerCancel(e.pointerId);
     paintNow();
   };
 
@@ -156,13 +194,15 @@ export function KernelInkPad({
   };
 
   const selectTool = (activeTool: InkToolbarState['activeTool']) => {
-    engineRef.current.setToolbar({ activeTool });
-    setToolbar(engineRef.current.getToolbar());
+    userCustomizedToolbarRef.current = true;
+    engine.setToolbar({ activeTool });
+    setToolbar(engine.getToolbar());
   };
 
   const selectColor = (color: string) => {
-    engineRef.current.setToolbar({ color, activeTool: toolbar.activeTool === 'eraser' ? 'pen' : toolbar.activeTool });
-    setToolbar(engineRef.current.getToolbar());
+    userCustomizedToolbarRef.current = true;
+    engine.setToolbar({ color, activeTool: toolbar.activeTool === 'eraser' ? 'pen' : toolbar.activeTool });
+    setToolbar(engine.getToolbar());
   };
 
   return (
@@ -185,7 +225,7 @@ export function KernelInkPad({
                   aria-label={swatch.label}
                   aria-pressed={active}
                   onClick={() => selectColor(swatch.hex)}
-                  className={`flex size-7 items-center justify-center rounded-md border transition-colors ${
+                  className={`flex size-7 max-md:size-11 pointer-coarse:size-11 items-center justify-center rounded-md border transition-colors ${
                     active ? 'border-foreground bg-card shadow-2xs' : 'border-transparent hover:bg-card/70'
                   } disabled:opacity-50`}
                 >
@@ -209,7 +249,7 @@ export function KernelInkPad({
                 disabled={!inputEnabled}
                 aria-pressed={toolbar.activeTool === tool}
                 onClick={() => selectTool(tool)}
-                className={`inline-flex min-h-8 max-md:min-h-10 items-center gap-1.5 rounded-lg border px-2.5 py-1 font-medium transition-colors ${
+                className={`inline-flex min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg border px-2.5 py-1 font-medium transition-colors ${
                   toolbar.activeTool === tool
                     ? 'border-primary bg-primary text-primary-foreground shadow-2xs'
                     : 'border-[var(--border-control)] bg-card text-foreground hover:bg-[var(--surface-hover)]'
@@ -232,13 +272,13 @@ export function KernelInkPad({
               type="button"
               disabled={!inputEnabled}
               onClick={() => {
-                if (engineRef.current.undo()) {
+                if (engine.undo()) {
                   emitConfirmedChange();
                 } else {
                   paintNow();
                 }
               }}
-              className="inline-flex min-h-8 max-md:min-h-10 items-center gap-1 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
+              className="inline-flex min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
             >
               <Undo2 aria-hidden className="size-3.5 shrink-0" />
               <span>撤销</span>
@@ -247,11 +287,11 @@ export function KernelInkPad({
               type="button"
               disabled={!inputEnabled}
               onClick={() => {
-                if (engineRef.current.redo()) {
+                if (engine.redo()) {
                   emitConfirmedChange();
                 }
               }}
-              className="inline-flex min-h-8 max-md:min-h-10 items-center gap-1 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
+              className="inline-flex min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
             >
               <Redo2 aria-hidden className="size-3.5 shrink-0" />
               <span>重做</span>
@@ -270,7 +310,7 @@ export function KernelInkPad({
           if (!inputEnabled) return;
           const rect = e.currentTarget.getBoundingClientRect();
           const sample = toPointSample(rect, e);
-          const down = engineRef.current.onPointerDown(sample);
+          const down = engine.onPointerDown(sample);
           if (!down.accepted) return;
           try {
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -290,7 +330,7 @@ export function KernelInkPad({
           const rawPredicted =
             typeof nativeEvt.getPredictedEvents === 'function' ? nativeEvt.getPredictedEvents() : [];
           const predicted = rawPredicted.map((pe) => toPointSample(rect, pe));
-          const moved = engineRef.current.onPointerMove(sample, predicted);
+          const moved = engine.onPointerMove(sample, predicted);
           if (!moved.accepted) return;
           paintNow();
         }}
@@ -299,7 +339,7 @@ export function KernelInkPad({
             cancelPointerGesture(e);
             return;
           }
-          if (engineRef.current.finishPointerGesture(e.pointerId)) {
+          if (engine.finishPointerGesture(e.pointerId)) {
             emitConfirmedChange();
           } else {
             paintNow();
@@ -311,7 +351,9 @@ export function KernelInkPad({
           backgroundImage: 'radial-gradient(rgba(28, 27, 26, 0.085) 1px, transparent 1px)',
           backgroundSize: '18px 18px',
         }}
-        className="h-60 w-full touch-pan-y rounded-lg border border-[var(--border-control)] bg-[var(--paper-surface,#F1EFE9)]"
+        className={`h-60 w-full ${
+          inputEnabled && effectiveAllowTouch ? 'touch-none' : 'touch-pan-y'
+        } rounded-lg border border-[var(--border-control)] bg-[var(--paper-surface,#F1EFE9)]`}
       />
     </div>
   );

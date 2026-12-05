@@ -14,6 +14,7 @@ import { kernelInkStrokeSchema } from '@tutor/contract';
 import { z } from 'zod';
 import { type ReactNode, useCallback, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { appliesOfflineTombstone, type BrowserIndexedDbOfflineStore } from './indexeddb-offline-adapter.js';
+import type { KernelInkPreferences } from './use-kernel-ink-preferences.js';
 import { drawInkStrokesOnCanvas } from '@/features/ink/engine/canvas-stroke';
 import './material-ink.css';
 
@@ -59,6 +60,7 @@ export interface MaterialInkSnapshot {
   readonly visibleStrokeCount: number;
   readonly activeStroke: ActiveInkStrokeSnapshot | null;
   readonly toolbar: InkToolbarState;
+  readonly allowTouchDraw: boolean;
   readonly hydrated: boolean;
   readonly erased: boolean;
   readonly cssWidth: number | null;
@@ -133,6 +135,9 @@ export class MaterialInkController {
   private saveQueue = Promise.resolve();
   private localSaveError: string | null = null;
   private disposed = false;
+  private userCustomizedToolbar = false;
+  private penWidth = 2.5;
+  private appliedProfileKey = 'default';
   private readonly listeners = new Set<() => void>();
   private snapshotCache: MaterialInkSnapshot;
 
@@ -174,6 +179,7 @@ export class MaterialInkController {
       visibleStrokeCount: visibleStrokes.length,
       activeStroke: this.engine.getActiveStroke(),
       toolbar: this.engine.getToolbar(),
+      allowTouchDraw: this.engine.getAllowTouchDraw(),
       hydrated: this.hydrated,
       erased: this.erased,
       cssWidth: this.cssWidth,
@@ -183,6 +189,32 @@ export class MaterialInkController {
       showLegacy: this.showLegacy,
       localSaveError: this.localSaveError,
     };
+  }
+
+  getPenWidth(): number {
+    return this.penWidth;
+  }
+
+  applyInkPreferences(prefs: Pick<KernelInkPreferences, 'profileKey' | 'allowTouchDraw' | 'materialInk'>): void {
+    if (this.disposed) return;
+    let changed = false;
+    if (this.engine.getAllowTouchDraw() !== prefs.allowTouchDraw) {
+      this.engine.setAllowTouchDraw(prefs.allowTouchDraw);
+      changed = true;
+    }
+    if (this.appliedProfileKey !== prefs.profileKey) {
+      this.appliedProfileKey = prefs.profileKey;
+      if (!this.userCustomizedToolbar) {
+        this.penWidth = prefs.materialInk.width;
+        const cur = this.engine.getToolbar();
+        this.engine.setToolbar({
+          color: prefs.materialInk.color,
+          ...(cur.activeTool === 'highlighter' ? {} : { width: prefs.materialInk.width }),
+        });
+        changed = true;
+      }
+    }
+    if (changed) this.emit();
   }
 
   notifyLivePointerFrame(): void {
@@ -268,6 +300,10 @@ export class MaterialInkController {
 
   setToolbar(patch: Partial<InkToolbarState>): void {
     if (this.readOnly) return;
+    this.userCustomizedToolbar = true;
+    if (patch.activeTool === 'pen' && patch.width !== undefined) {
+      this.penWidth = patch.width;
+    }
     this.engine.setToolbar(patch);
     this.emit();
   }
@@ -398,7 +434,7 @@ export function KernelMaterialInkToolbar({
           if (captureActive) onToggleCapture();
           controller.setLegacyPreview(!snap.showLegacy);
         }}
-        className="min-h-7 rounded-lg border px-2.5 py-1 text-xs text-foreground"
+        className="min-h-7 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border px-2.5 py-1 text-xs text-foreground"
       >
         {snap.showLegacy ? '关闭旧稿预览' : '预览旧稿'}
       </button>
@@ -443,7 +479,7 @@ export function KernelMaterialInkToolbar({
               controller.setLegacyPreview(false);
               onToggleCapture();
             }}
-            className={`min-h-7 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+            className={`min-h-7 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
               captureActive
                 ? 'border-primary bg-primary text-primary-foreground shadow-2xs'
                 : 'border-[var(--border-control)] bg-card text-foreground hover:bg-[var(--surface-hover)]'
@@ -491,10 +527,10 @@ export function KernelMaterialInkToolbar({
                     controller.setToolbar({
                       activeTool: sw.tool,
                       color: sw.color,
-                      width: sw.tool === 'highlighter' ? 12 : 2.5,
+                      width: sw.tool === 'highlighter' ? 12 : controller.getPenWidth(),
                     })
                   }
-                  className={`inline-flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] font-medium transition-colors ${
+                  className={`inline-flex min-h-6 max-md:min-h-11 max-md:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5 items-center gap-1 rounded-md border px-1.5 text-[11px] font-medium transition-colors ${
                     selected
                       ? 'border-foreground bg-card text-foreground shadow-2xs'
                       : 'border-transparent text-muted-foreground hover:bg-card/80 hover:text-foreground'
@@ -513,7 +549,7 @@ export function KernelMaterialInkToolbar({
               type="button"
               aria-pressed={snap.toolbar.activeTool === 'eraser'}
               onClick={() => controller.setToolbar({ activeTool: 'eraser', eraserRadiusPx: 18 })}
-              className={`h-6 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+              className={`min-h-6 max-md:min-h-11 max-md:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5 rounded-md border px-2 text-[11px] font-medium transition-colors ${
                 snap.toolbar.activeTool === 'eraser'
                   ? 'border-foreground bg-card text-foreground shadow-2xs'
                   : 'border-transparent text-muted-foreground hover:bg-card/80 hover:text-foreground'
@@ -526,14 +562,14 @@ export function KernelMaterialInkToolbar({
             <button
               type="button"
               onClick={() => controller.undo()}
-              className="h-6 rounded-md px-1.5 text-[11px] text-muted-foreground hover:bg-card hover:text-foreground"
+              className="min-h-6 max-md:min-h-11 max-md:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5 rounded-md px-1.5 text-[11px] text-muted-foreground hover:bg-card hover:text-foreground"
             >
               撤销
             </button>
             <button
               type="button"
               onClick={() => controller.redo()}
-              className="h-6 rounded-md px-1.5 text-[11px] text-muted-foreground hover:bg-card hover:text-foreground"
+              className="min-h-6 max-md:min-h-11 max-md:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5 rounded-md px-1.5 text-[11px] text-muted-foreground hover:bg-card hover:text-foreground"
             >
               重做
             </button>
@@ -541,7 +577,7 @@ export function KernelMaterialInkToolbar({
               type="button"
               disabled={snap.visibleStrokeCount === 0}
               onClick={() => controller.clearAll()}
-              className="h-6 rounded-md px-1.5 text-[11px] text-muted-foreground hover:bg-card hover:text-destructive disabled:opacity-40"
+              className="min-h-6 max-md:min-h-11 max-md:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5 rounded-md px-1.5 text-[11px] text-muted-foreground hover:bg-card hover:text-destructive disabled:opacity-40"
             >
               清空
             </button>
@@ -687,11 +723,11 @@ export function KernelMaterialInkOverlay({
       data-legacy-preview={snap.showLegacy ? 'true' : undefined}
       className={`absolute inset-0 h-full w-full rounded-lg ${
         interactive
-          ? 'pointer-events-auto cursor-crosshair touch-manipulation z-20 ring-1 ring-primary/35'
+          ? `pointer-events-auto cursor-crosshair ${snap.allowTouchDraw ? 'touch-none' : 'touch-pan-y'} z-20 ring-1 ring-primary/35`
           : 'pointer-events-none z-10'
       }`}
       onPointerDown={(e) => {
-        if (!interactive || e.pointerType === 'touch') return;
+        if (!interactive) return;
         const rect = e.currentTarget.getBoundingClientRect();
         if (logicalHeightFor(rect) <= 0) return;
         freezeCanvasLayout(controller, e.currentTarget, rect);

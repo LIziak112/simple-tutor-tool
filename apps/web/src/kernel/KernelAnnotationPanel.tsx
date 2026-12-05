@@ -12,9 +12,13 @@ import { z } from 'zod';
 import { KernelEvidenceCanvas, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
 import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
 import { questionInkAnchor } from './question-ink-anchors.js';
+import { useKernelInkPreferences } from './use-kernel-ink-preferences.js';
 
 export { KernelEvidenceCanvas, type EvidencePoint, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
 export { optionInkAnchor, questionInkAnchor } from './question-ink-anchors.js';
+
+const ANNOTATION_ACTION_BTN =
+  'min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50';
 
 const markSchema = z.strictObject({
   id: z.string(),
@@ -244,7 +248,11 @@ export function KernelAnnotationPanel({
   readonly targetId?: string | undefined;
   readonly draftScope?: string | undefined;
 }) {
+  const inkPrefs = useKernelInkPreferences();
   const [state, setState] = useState<AnnotationState>({ kind: 'loading', message: '正在读取题干圈画…' });
+  const [phase, setPhase] = useState<'scratch' | 'correction'>('scratch');
+  const [correctionState, setCorrectionState] = useState<AnnotationState | null>(null);
+  const probedCorrectionKeyRef = useRef<string | null>(null);
   const [noteText, setNoteText] = useState('');
   const [status, setStatus] = useState('');
   const [baseStatus, setBaseStatus] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -439,13 +447,53 @@ export function KernelAnnotationPanel({
     return () => ac.abort();
   }, [client, localKey, nodeId, remember, retry, runId, save, setPending]);
 
-  const shown = pending?.draft ?? state;
+  useEffect(() => {
+    probedCorrectionKeyRef.current = null;
+    setPhase('scratch');
+    setCorrectionState(null);
+  }, [client, nodeId, readOnly, runId]);
+
+  useEffect(() => {
+    if (!readOnly || !active) return;
+    const probeKey = `${runId}:${nodeId}`;
+    if (probedCorrectionKeyRef.current === probeKey) return;
+    probedCorrectionKeyRef.current = probeKey;
+    const ac = new AbortController();
+    let settled = false;
+    void client.getNodeAnnotation(runId, nodeId, ac.signal, { phase: 'correction' }).then((result) => {
+      if (ac.signal.aborted) return;
+      settled = true;
+      if (!result.ok) {
+        probedCorrectionKeyRef.current = null;
+        return;
+      }
+      const parsed = responseSchema.safeParse(result.value);
+      if (!parsed.success) return;
+      if (parsed.data.historical !== undefined || parsed.data.historicalIssue !== undefined) {
+        setCorrectionState(readDraft(result.value, nodeId));
+      }
+    }).catch(() => {
+      if (!ac.signal.aborted) probedCorrectionKeyRef.current = null;
+    });
+    return () => {
+      if (!settled) probedCorrectionKeyRef.current = null;
+      ac.abort();
+    };
+  }, [active, client, nodeId, readOnly, runId]);
+
+  const shown = readOnly && phase === 'correction' && correctionState ? correctionState : (pending?.draft ?? state);
   const editable = active && !readOnly && !pending;
   const target = targetId ? document.getElementById(targetId) : null;
   const placements = useQuestionInkPlacements(shown.kind === 'native' ? target : null);
   const marks = shown.kind === 'native' ? shown.marks : [];
   const historicalEditable = shown.kind === 'historical' && shown.source.access === 'editable'
     && !shown.source.sealedAt && shown.source.layout !== null && !readOnly;
+
+  function selectPhase(next: 'scratch' | 'correction') {
+    if (next === phase) return;
+    setPhase(next);
+    setBaseStatus('loading');
+  }
 
   function addNativeStroke(stroke: EvidenceStroke) {
     if (state.kind !== 'native') return;
@@ -488,9 +536,16 @@ export function KernelAnnotationPanel({
   }
   const nativeCanvas = shown.kind === 'native' && target && (editable || attached.length > 0) ? (
     <KernelEvidenceCanvas
-      width={QUESTION_INK_SIZE} height={placements.height} label="题干圈画画布" adaptToTheme
+      width={QUESTION_INK_SIZE}
+      height={placements.height}
+      label="题干圈画画布"
+      adaptToTheme
+      color={inkPrefs.evidenceCanvas.color}
+      weight={inkPrefs.evidenceCanvas.weight}
+      allowTouchDraw={inkPrefs.allowTouchDraw}
       className="absolute inset-0 z-10 h-full w-full"
-      strokes={attached} onStroke={editable ? addNativeStroke : undefined}
+      strokes={attached}
+      onStroke={editable ? addNativeStroke : undefined}
     />
   ) : null;
 
@@ -501,8 +556,36 @@ export function KernelAnnotationPanel({
         <section aria-label="题干圈画记录" className="mt-2 space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-card p-3.5 text-xs">
           <div className="flex items-center justify-between gap-2">
             <span className="font-semibold">题干批注记录{marks.length > 0 ? '（' + marks.length + '）' : ''}</span>
-            <button type="button" onClick={onClose} className="min-h-8 rounded-md px-2 text-muted-foreground">收起</button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-8 max-md:min-h-11 max-md:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11 rounded-md px-2 text-muted-foreground"
+            >
+              收起
+            </button>
           </div>
+          {readOnly && correctionState !== null ? (
+            <div role="group" aria-label="历史圈画阶段" className="flex flex-wrap gap-2">
+              {([
+                ['scratch', '作答期圈画'],
+                ['correction', '订正期圈画'],
+              ] as const).map(([value, text]) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={phase === value}
+                  onClick={() => selectPhase(value)}
+                  className={
+                    phase === value
+                      ? 'min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border border-primary bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground shadow-2xs transition-colors'
+                      : ANNOTATION_ACTION_BTN
+                  }
+                >
+                  {text}
+                </button>
+              ))}
+            </div>
+          ) : null}
           {shown.kind === 'loading' || shown.kind === 'unavailable' ? <p role="status">{shown.message}</p> : null}
           {unplaced.length > 0 ? (
             <div className="space-y-2">
@@ -529,8 +612,13 @@ export function KernelAnnotationPanel({
                 />
                 {baseStatus === 'ready' ? (
                   <KernelEvidenceCanvas
-                    width={shown.document.baseWidth} height={shown.document.baseHeight}
-                    strokes={shown.document.strokes} label="旧稿圈画笔迹"
+                    width={shown.document.baseWidth}
+                    height={shown.document.baseHeight}
+                    strokes={shown.document.strokes}
+                    label="旧稿圈画笔迹"
+                    color={inkPrefs.evidenceCanvas.color}
+                    weight={inkPrefs.evidenceCanvas.weight}
+                    allowTouchDraw={inkPrefs.allowTouchDraw}
                     className="absolute inset-0 h-full w-full"
                     onStroke={editable && historicalEditable ? addHistoricalStroke : undefined}
                   />
@@ -558,15 +646,19 @@ export function KernelAnnotationPanel({
                 value={noteText}
                 onChange={(e) => setNoteText(e.target.value)}
                 placeholder="记下题干关键条件或审题提醒…"
-                className="min-h-9 min-w-0 flex-1 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5"
+                className="min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5"
               />
-              <button type="submit" disabled={!editable || !noteText.trim()} className="min-h-9 rounded-lg bg-primary px-3 text-primary-foreground disabled:opacity-50">
+              <button
+                type="submit"
+                disabled={!editable || !noteText.trim()}
+                className="min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg bg-primary px-3 text-primary-foreground disabled:opacity-50"
+              >
                 保存批注
               </button>
             </form>
           ) : null}
           {localKey && shown.kind === 'native' && shown.strokes.some(stroke => !stroke.deleted) ? (
-            <button type="button" disabled={!editable} onClick={() => saveInk([])}>
+            <button type="button" disabled={!editable} onClick={() => saveInk([])} className={ANNOTATION_ACTION_BTN}>
               清除题干笔迹
             </button>
           ) : null}
@@ -575,12 +667,24 @@ export function KernelAnnotationPanel({
             <p role="status">{localSaved ? '本机已存 · 待云端确认' : '本机未能保存 · 待云端确认'}</p>
           ) : null}
           {pending && !saving && !readOnly ? (
-            <div className="flex gap-3">
-              <button type="button" onClick={() => void save(pending, state.kind === 'native' ? state : undefined)}>重试保存圈画</button>
-              <button type="button" onClick={() => {
-                discardNext.current = true;
-                setRetry(value => value + 1);
-              }}>放弃本机改动并重新读取云端圈画</button>
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="button"
+                onClick={() => void save(pending, state.kind === 'native' ? state : undefined)}
+                className={ANNOTATION_ACTION_BTN}
+              >
+                重试保存圈画
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  discardNext.current = true;
+                  setRetry(value => value + 1);
+                }}
+                className={ANNOTATION_ACTION_BTN}
+              >
+                放弃本机改动并重新读取云端圈画
+              </button>
             </div>
           ) : null}
         </section>
