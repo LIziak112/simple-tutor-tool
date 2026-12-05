@@ -13,6 +13,7 @@ import {
   type ArtifactRef,
   type Clock,
   type CohortId,
+  type DeliveryFact,
   type HostAnchor,
   type KernelCommand,
   type KernelErrorCode,
@@ -36,7 +37,9 @@ import {
   allowsHistoricalGraceDelivery, bindFrozenDraftInk, boundFrozenDraftInk, isHistoricalTimedRun,
   projectHistoricalGraceView, readAnswerDraft, readHistoricalGraceView, saveAnswerDraft,
 } from './host-answer-drafts.js';
-import { inkArtifactRefSchema, stageNativeSubmissionScratch, submittedInkRefs } from './host-submitted-evidence.js';
+import {
+  inkArtifactRefSchema, prepareNativeSubmissionEvidence, submittedInkRefs, unwrapCommandCompanionInk,
+} from './host-submitted-evidence.js';
 import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
 import type { MultiKernelHostBundle } from './multikernel-coordinator.js';
 import { effectiveOrderingQuestion, frozenOrderingReview } from './ordering-review-policy.js';
@@ -472,10 +475,9 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     if (!isValidRunId(urlRunId)) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid runId format.', retryable: false } }, 400);
     }
-    const cmd = body.data;
-    if (!isKernelCommand(cmd)) {
-      return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid command payload.', retryable: false } }, 400);
-    }
+    const unwrapped = unwrapCommandCompanionInk(body.data, isKernelCommand);
+    if (!unwrapped.ok) return c.json(unwrapped.body, unwrapped.status);
+    const { cmd, companionInk } = unwrapped;
     if (cmd.runId !== urlRunId) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'URL runId does not match command.runId.', retryable: false } }, 400);
     }
@@ -538,24 +540,23 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
         return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
       }
       const db = handle.app.kernel.store.db;
-      let writeScratch: (() => void) | undefined;
-      if (cmd.kind === 'submit_delivery' && anchor?.namespaceId === auth.actor.namespaceId && anchor.learnerId === auth.actor.principalId) {
-        const view = await handle.app.kernel.engine.getView(auth.actor, urlRunId);
-        if (!view.ok) return c.json(view, statusForKernelError(view.error.code));
-        const node = view.value.nodes?.[cmd.nodeId];
-        const prior = node?.attempts?.some((attempt) => attempt.deliveries.some((delivery) => delivery.operationId === cmd.operationId));
-        if (node && !prior) {
-          const scope = { namespaceId: auth.actor.namespaceId, runId: urlRunId, nodeId: cmd.nodeId };
-          const scratchKey = [scope.namespaceId, anchor.learnerOpaqueId, scope.runId, scope.nodeId, 'scratch'].join('|');
-          const draft = multiKernel.annotationStore.getAnnotation(scratchKey);
-          writeScratch = () => stageNativeSubmissionScratch(db, scope, cmd, draft);
-        }
+      let writeCompanion: ((delivery: DeliveryFact) => void) | undefined;
+      if (cmd.kind === 'submit_delivery') {
+        const staged = await prepareNativeSubmissionEvidence({
+          handle, db, actor: auth.actor, anchor, runId: urlRunId, command: cmd, companionInk,
+          readScratchDraft: (learnerOpaqueId, nodeId) =>
+            multiKernel.annotationStore.getAnnotation([auth.actor.namespaceId, learnerOpaqueId, urlRunId, nodeId, 'scratch'].join('|')),
+          hasBoundFrozenDraft: (scope, ref) =>
+            boundFrozenDraftInk(db, scope, ref.artifactId, ref.revision)?.contentHash === ref.contentHash,
+        });
+        if (!staged.ok) return c.json(staged.body, staged.status);
+        writeCompanion = staged.writeCompanion;
       }
       if (cmd.kind === 'submit_delivery' && anchor && isHistoricalTimedRun(db, anchor)) {
         const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
         if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
         const alreadyRecorded = handle.app.kernel.engine._hasRecordedOperation(urlRunId, cmd.operationId);
-        if (!alreadyRecorded && !allowsHistoricalGraceDelivery(db, auth.actor.namespaceId, boot.value, cmd)) {
+        if (!alreadyRecorded && !allowsHistoricalGraceDelivery(db, auth.actor.namespaceId, boot.value, cmd, companionInk)) {
           return c.json({ ok: false, error: { code: 'DRAFT_REQUIRED', message: '只能补传截止前保存的答案。', retryable: false } }, 409);
         }
         if (!alreadyRecorded && boot.value.view.deadlinePassed) {
@@ -567,7 +568,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
             }
           }
         }
-        const result = await handle.app.submitAndAutoGrade(auth.actor, cmd, writeScratch);
+        const result = await handle.app.submitAndAutoGrade(auth.actor, cmd, writeCompanion);
         if (!result.ok) return c.json(result, statusForKernelError(result.error.code));
         const view =
           anchor.learnerId === auth.actor.principalId
@@ -577,7 +578,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
       }
       const out =
         cmd.kind === 'submit_delivery'
-          ? await handle.app.submitAndAutoGrade(auth.actor, cmd, writeScratch)
+          ? await handle.app.submitAndAutoGrade(auth.actor, cmd, writeCompanion)
           : await handle.app.kernel.executeCommand(auth.actor, cmd);
       return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
     });

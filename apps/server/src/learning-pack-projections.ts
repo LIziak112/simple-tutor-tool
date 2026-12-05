@@ -238,7 +238,7 @@ function questionForNode(
   };
 }
 
-function resolveSubmittedArtifactRef(delivery: DeliveryFact, inkRefs: readonly ArtifactRef[]): ArtifactRef | null {
+export function resolveSubmittedArtifactRef(delivery: DeliveryFact, inkRefs: readonly ArtifactRef[]): ArtifactRef | null {
   const direct = artifactRefOf(delivery);
   if (direct && direct.driverId !== 'ownclass.ink') return direct;
   return inkRefs.length === 1 ? (inkRefs[0] ?? null) : null;

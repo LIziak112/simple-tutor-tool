@@ -8,6 +8,7 @@ import {
   InkArtifactDriver,
   OwnClassKernelApp,
   OwnClassObjectiveGradingDriver,
+  readableInkPngSize,
 } from '../dist/index.js';
 import { runArtifactDriverTck, runEvaluatorDriverTck } from '../../../tests/tck/driver-plugin-tck.test.mjs';
 
@@ -385,8 +386,125 @@ test('3. Real HTTP API + Real SQLite Persistence + InkDoc Gzip Blob + Cold Resta
     const renderedInk = await app2.artifactDrivers.get('ownclass.ink@1.0.0').renderReadOnly(frozenInkRef);
     assert.equal(renderedInk.ok, true);
     assert.equal(renderedInk.value.representation.strokeCount, 1);
+    assert.equal(renderedInk.value.representation.hasPng, true);
+    assert.deepEqual(renderedInk.value.representation.pngSize, { width: 1000, height: 400 });
     app2.close();
   }
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('4. InkArtifactDriver deterministically rasterizes atrament strokes to PNG, filters deleted strokes, and clamps bounds', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-raster-'));
+  try {
+    const actor = { namespaceId: 'ns_raster', principalId: 's1', principalKind: 'human', auditPurpose: 't4-u1' };
+    const driver = new InkArtifactDriver(tmpDir);
+
+    const keptStroke = {
+      id: 'stk_keep',
+      tool: 'pen',
+      color: '#1c1b1a',
+      weight: 4,
+      points: [{ x: 200, y: 180, p: 0.6, t: 0 }, { x: 280, y: 220, p: 0.6, t: 16 }],
+    };
+    const erasedStroke = {
+      id: 'stk_erased',
+      tool: 'pen',
+      color: '#1c1b1a',
+      weight: 6,
+      points: [{ x: 40, y: 40, p: 0.8, t: 0 }, { x: 100, y: 80, p: 0.8, t: 16 }],
+    };
+
+    const cleanRes = await driver.freezeAndVerify({
+      actor,
+      rawContent: {
+        engine: 'atrament',
+        logicalWidth: 1000,
+        strokes: [keptStroke],
+        deleted: [{ ...erasedStroke, deletedAt: 1700000000000, deletedBy: 'eraser' }],
+      },
+    });
+    assert.equal(cleanRes.ok, true);
+    const cleanRepeat = await driver.freezeAndVerify({
+      actor,
+      rawContent: {
+        engine: 'atrament',
+        logicalWidth: 1000,
+        strokes: [keptStroke],
+        deleted: [{ ...erasedStroke, deletedAt: 1700000000000, deletedBy: 'eraser' }],
+      },
+    });
+    assert.equal(cleanRepeat.ok, true);
+    assert.equal(cleanRepeat.value.contentHash, cleanRes.value.contentHash, 'Rasterization must be deterministic');
+
+    const cleanRead = await driver.renderReadOnly(cleanRes.value);
+    assert.equal(cleanRead.ok, true);
+    assert.equal(cleanRead.value.representation.hasPng, true);
+    assert.deepEqual(cleanRead.value.representation.pngSize, { width: 1000, height: 400 });
+    const snapshotBytes = driver.readSnapshot(cleanRes.value, cleanRead.value.representation.pngSha256);
+    assert.ok(snapshotBytes);
+    assert.deepEqual(readableInkPngSize(snapshotBytes), { width: 1000, height: 400 });
+
+    // Deleted stroke filtering: tombstone ID duplicate in strokes AND inline deleted:true must NOT draw ghost ink
+    const dupTombstoneRes = await driver.freezeAndVerify({
+      actor,
+      rawContent: {
+        engine: 'atrament',
+        logicalWidth: 1000,
+        strokes: [keptStroke, erasedStroke],
+        deleted: [{ ...erasedStroke, deletedAt: 1700000000000, deletedBy: 'eraser' }],
+      },
+    });
+    assert.equal(dupTombstoneRes.ok, true);
+    const dupRead = await driver.renderReadOnly(dupTombstoneRes.value);
+    assert.equal(dupRead.ok, true);
+    assert.equal(dupRead.value.representation.pngSha256, cleanRead.value.representation.pngSha256, 'Tombstone stroke in strokes[] must be filtered before rasterizing');
+
+    const inlineDeletedRes = await driver.freezeAndVerify({
+      actor,
+      rawContent: {
+        engine: 'atrament',
+        logicalWidth: 1000,
+        strokes: [keptStroke, { ...erasedStroke, deleted: true }],
+        deleted: [],
+      },
+    });
+    assert.equal(inlineDeletedRes.ok, true);
+    const inlineDeletedRead = await driver.renderReadOnly(inlineDeletedRes.value);
+    assert.equal(inlineDeletedRead.ok, true);
+    assert.equal(inlineDeletedRead.value.representation.pngSha256, cleanRead.value.representation.pngSha256, 'Inline deleted:true stroke must be filtered before rasterizing');
+
+    // Empty canvas & out-of-bounds clamping
+    const emptyRes = await driver.freezeAndVerify({
+      actor,
+      rawContent: { engine: 'atrament', logicalWidth: 1000, strokes: [], deleted: [] },
+    });
+    assert.equal(emptyRes.ok, true);
+    const emptyRead = await driver.renderReadOnly(emptyRes.value);
+    assert.equal(emptyRead.ok, true);
+    assert.equal(emptyRead.value.representation.hasPng, true);
+    assert.deepEqual(emptyRead.value.representation.pngSize, { width: 1000, height: 400 });
+
+    const oobRes = await driver.freezeAndVerify({
+      actor,
+      rawContent: {
+        engine: 'atrament',
+        logicalWidth: 1000,
+        strokes: [{
+          id: 'stk_oob',
+          tool: 'highlighter',
+          color: 'rgba(255, 220, 80, 0.9)',
+          weight: 18,
+          points: [{ x: -200, y: -100, p: 0.5, t: 0 }, { x: 1500, y: 4800, p: 0.5, t: 32 }],
+        }],
+      },
+    });
+    assert.equal(oobRes.ok, true);
+    const oobRead = await driver.renderReadOnly(oobRes.value);
+    assert.equal(oobRead.ok, true);
+    assert.equal(oobRead.value.representation.hasPng, true);
+    assert.deepEqual(oobRead.value.representation.pngSize, { width: 1000, height: 3000 });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

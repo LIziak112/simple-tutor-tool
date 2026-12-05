@@ -696,6 +696,7 @@ export function KernelTeacherGradingWorkspace({
                                 return payload.ref.driverId === 'ownclass.ink' ? (
                                   <KernelInkViewer
                                     runId={runId}
+                                    nodeId={nodeSpec.nodeId}
                                     artifactRef={payload.ref}
                                     client={client}
                                   />

@@ -3,14 +3,14 @@
  * in-flight re-entrancy locks, and HostProjectionGate projection updates.
  */
 import type {
-  KernelCommand, NamespaceId, NodeId, OperationId,
+  ArtifactRef, KernelCommand, NamespaceId, NodeId, OperationId,
   PrincipalId, ProjectedNodeView, ProjectedView, RunId, SlotId, VerdictTarget,
 } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import { parseFrozenKernelInkDraft, parseKernelInkDraftString } from '@tutor/contract';
 import { type MutableRefObject, useEffect, useRef, useState } from 'react';
 import { HostProjectionGate, makeHostProjectionContext } from './host-projection-gate.js';
-import { serializeKernelInkDoc } from './KernelInkPad.js';
+import { type KernelInkDoc, serializeKernelInkDoc } from './KernelInkPad.js';
 import { flushStoredScratchpad } from './KernelScratchpadPanel.js';
 import { extractScalarDraftsFromView, makeStableOpId, unwrapLegacyAnswerValue } from './kernel-attempt-formatters.js';
 import {
@@ -20,7 +20,7 @@ import {
 } from './kernel-draft-journal.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
 
-type SubmitCommand = Extract<KernelCommand, { readonly kind: 'submit_delivery' }>;
+type SubmitCommand = Extract<KernelCommand, { readonly kind: 'submit_delivery' }> & { readonly companionInk?: ArtifactRef };
 type SpecNode = PublicRunSpec['nodes'][number];
 type SpecNodeSlot = SpecNode['slots'][number];
 type PublicItemMap = ReadonlyMap<string, RunBootstrapData['publicItems'][number]>;
@@ -69,14 +69,14 @@ function resolveSlotCloudOrLocalInk(key: string, drafts: KernelDraftJournalContr
   const saved = parseFrozenKernelInkDraft(cloudInk);
   return { ref: saved ? formalInkRef.parse(saved) : undefined, doc: parseKernelInkDraftString(cloudInk) };
 }
-function resolveSlotInkEntry(slot: SpecNodeSlot, key: string, drafts: KernelDraftJournalController): PreparedSubmissionJournal['entries'][number] | null {
+function resolveSlotInkEntry(slot: SpecNodeSlot, key: string, drafts: KernelDraftJournalController): Extract<PreparedSubmissionJournal['entries'][number], { kind: 'ink' | 'artifact_ref' }> | null {
   if (!slot.acceptKinds.includes('artifact_ref')) return null;
   const { ref, doc } = resolveSlotCloudOrLocalInk(key, drafts);
   if (ref && slot.artifactDriverId === ref.driverId) return { kind: 'artifact_ref', slotId: slot.slotId, ref };
   if (slot.artifactDriverId === 'ownclass.ink' && doc && hasActiveInkStrokes(doc)) return { kind: 'ink', slotId: slot.slotId, value: doc };
   return null;
 }
-function resolveSlotScalarEntry(slot: SpecNodeSlot, key: string, publicItems: PublicItemMap, drafts: KernelDraftJournalController): PreparedSubmissionJournal['entries'][number] | null {
+function resolveSlotScalarEntry(slot: SpecNodeSlot, key: string, publicItems: PublicItemMap, drafts: KernelDraftJournalController): Extract<PreparedSubmissionJournal['entries'][number], { kind: 'scalar' }> | null {
   if (!slot.acceptKinds.includes('scalar')) return null;
   const item = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
   const fixed = fixedOrderingScalar(item);
@@ -85,15 +85,23 @@ function resolveSlotScalarEntry(slot: SpecNodeSlot, key: string, publicItems: Pu
   return { kind: 'scalar', slotId: slot.slotId, value: cloudScalar === undefined ? (drafts.scalarDrafts[key] ?? '') : unwrapLegacyAnswerValue(cloudScalar) };
 }
 
-function collectPreparedNodeEntries(nodeSpec: SpecNode, openAttempt: NonNullable<ProjectedNodeView['attempts']>[number] | undefined, amendedSlots: ProjectedNodeView['activeAmendTargetsBySlot'] | undefined, publicItems: PublicItemMap, drafts: KernelDraftJournalController): PreparedSubmissionJournal['entries'] {
+function collectPreparedNodeEntries(nodeSpec: SpecNode, openAttempt: NonNullable<ProjectedNodeView['attempts']>[number] | undefined, amendedSlots: ProjectedNodeView['activeAmendTargetsBySlot'] | undefined, publicItems: PublicItemMap, drafts: KernelDraftJournalController): { readonly entries: PreparedSubmissionJournal['entries']; readonly companionInk?: PreparedSubmissionJournal['companionInk'] } {
   const entries: PreparedSubmissionJournal['entries'] = [];
+  let companionInk: PreparedSubmissionJournal['companionInk'];
   for (const slot of nodeSpec.slots) {
     if (isSlotAlreadyDelivered(openAttempt, amendedSlots, slot.slotId)) continue;
     const key = `${nodeSpec.nodeId}:${slot.slotId}`;
-    const entry = resolveSlotInkEntry(slot, key, drafts) ?? resolveSlotScalarEntry(slot, key, publicItems, drafts);
+    const inkEntry = resolveSlotInkEntry(slot, key, drafts);
+    const scalarEntry = resolveSlotScalarEntry(slot, key, publicItems, drafts);
+    if (inkEntry && scalarEntry && scalarEntry.value.trim().length > 0 && companionInk === undefined) {
+      entries.push(scalarEntry);
+      companionInk = inkEntry.kind === 'artifact_ref' ? { kind: 'artifact_ref', ref: inkEntry.ref } : { kind: 'ink', value: inkEntry.value };
+      continue;
+    }
+    const entry = inkEntry ?? scalarEntry;
     if (entry) entries.push(entry);
   }
-  return entries;
+  return { entries, ...(companionInk ? { companionInk } : {}) };
 }
 
 function buildPreparedJournal(nodeSpec: SpecNode, nodeView: ProjectedNodeView, canAmend: boolean, publicItems: PublicItemMap, drafts: KernelDraftJournalController): PreparedSubmissionJournal {
@@ -101,12 +109,12 @@ function buildPreparedJournal(nodeSpec: SpecNode, nodeView: ProjectedNodeView, c
   const openAttemptId = nodeView.currentOpenAttemptId;
   const openAttempt = nodeView.attempts?.find((a) => a.attemptId === openAttemptId);
   const amendedSlots = canAmend && openAttemptId ? nodeView.activeAmendTargetsBySlot : undefined;
-  const entries = collectPreparedNodeEntries(nodeSpec, openAttempt, amendedSlots, publicItems, drafts);
+  const { entries, companionInk } = collectPreparedNodeEntries(nodeSpec, openAttempt, amendedSlots, publicItems, drafts);
   if (!entries.length) throw new Error('请先填写答案或完成手写作答后再提交。');
   return {
     state: 'prepared', operationId: makeStableOpId(amendedSlots ? 'amd' : 'sub'), amendments: amendedSlots,
     attemptIntent: openAttemptId ? { mode: 'continue', attemptId: openAttemptId } : { mode: 'start_new', expectedAttemptCount: nodeView.attemptCount },
-    entries,
+    entries, ...(companionInk ? { companionInk } : {}),
   };
 }
 
@@ -118,10 +126,8 @@ interface SubmissionExecContext {
   readonly drafts: KernelDraftJournalController; readonly scratchFlushers: MutableRefObject<Map<string, () => Promise<boolean>>>;
 }
 
-async function freezePreparedEntry(ctx: SubmissionExecContext, journalOpId: OperationId, entry: PreparedSubmissionJournal['entries'][number]): Promise<FrozenSubmissionJournal['entries'][number] | null> {
-  if (entry.kind === 'scalar') return { slotId: entry.slotId, payload: { kind: 'scalar', value: entry.value } };
-  if (entry.kind === 'artifact_ref') return { slotId: entry.slotId, payload: { kind: 'artifact_ref', ref: entry.ref } };
-  const rawContent = serializeKernelInkDoc(entry.value);
+async function freezeLocalInkDoc(ctx: SubmissionExecContext, journalOpId: OperationId, doc: KernelInkDoc): Promise<ArtifactRef | null> {
+  const rawContent = serializeKernelInkDoc(doc);
   if (!rawContent) throw new Error('待提交的手写稿为空。');
   const frozen = await ctx.client.freezeArtifact({ driverKey: 'ownclass.ink@1.0.0', rawContent, runId: ctx.runId, nodeId: ctx.nodeId });
   if (!ctx.mounted.current) return null;
@@ -129,7 +135,14 @@ async function freezePreparedEntry(ctx: SubmissionExecContext, journalOpId: Oper
     if (!frozen.error.retryable) clearSubmissionJournal(ctx.journalKey, journalOpId);
     throw new Error(frozen.error.message);
   }
-  return { slotId: entry.slotId, payload: { kind: 'artifact_ref', ref: frozen.value } };
+  return frozen.value;
+}
+
+async function freezePreparedEntry(ctx: SubmissionExecContext, journalOpId: OperationId, entry: PreparedSubmissionJournal['entries'][number]): Promise<FrozenSubmissionJournal['entries'][number] | null> {
+  if (entry.kind === 'scalar') return { slotId: entry.slotId, payload: { kind: 'scalar', value: entry.value } };
+  if (entry.kind === 'artifact_ref') return { slotId: entry.slotId, payload: { kind: 'artifact_ref', ref: entry.ref } };
+  const ref = await freezeLocalInkDoc(ctx, journalOpId, entry.value);
+  return ref ? { slotId: entry.slotId, payload: { kind: 'artifact_ref', ref } } : null;
 }
 
 async function freezeJournalEntries(ctx: SubmissionExecContext, journal: PreparedSubmissionJournal): Promise<FrozenSubmissionJournal | null> {
@@ -139,7 +152,19 @@ async function freezeJournalEntries(ctx: SubmissionExecContext, journal: Prepare
     if (!frozenEntry) return null;
     entries.push(frozenEntry);
   }
-  return { state: 'frozen', operationId: journal.operationId, attemptIntent: journal.attemptIntent, amendments: journal.amendments, entries };
+  let companionInk: ArtifactRef | undefined;
+  if (journal.companionInk) {
+    if (journal.companionInk.kind === 'artifact_ref') companionInk = journal.companionInk.ref;
+    else {
+      const frozenCompanion = await freezeLocalInkDoc(ctx, journal.operationId, journal.companionInk.value);
+      if (!frozenCompanion) return null;
+      companionInk = frozenCompanion;
+    }
+  }
+  return {
+    state: 'frozen', operationId: journal.operationId, attemptIntent: journal.attemptIntent, amendments: journal.amendments,
+    entries, ...(companionInk ? { companionInk } : {}),
+  };
 }
 
 function buildSubmitCommand(runId: RunId, nodeId: NodeId, journal: FrozenSubmissionJournal): SubmitCommand {
@@ -150,6 +175,7 @@ function buildSubmitCommand(runId: RunId, nodeId: NodeId, journal: FrozenSubmiss
       const prior = amended?.[entry.slotId];
       return prior ? { ...entry, amendsDeliveryId: prior } : entry;
     }),
+    ...(journal.companionInk ? { companionInk: journal.companionInk } : {}),
   };
 }
 

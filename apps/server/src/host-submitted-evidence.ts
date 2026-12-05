@@ -1,7 +1,17 @@
 import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { KERNEL_ID_PATTERN, computeJcsDigest, type ArtifactRef, type DeliveryFact, type KernelCommand } from '@learning-kernel/core';
-import { InkArtifactDriver, type RestartableOwnClassKernel } from '@ownclass/plugins';
+import {
+  KERNEL_ID_PATTERN,
+  computeJcsDigest,
+  type ActorContext,
+  type ArtifactRef,
+  type DeliveryFact,
+  type KernelCommand,
+  type KernelError,
+  type RunAnchor,
+  type RunId,
+} from '@learning-kernel/core';
+import { InkArtifactDriver, deriveInkArtifactId, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import { noteDocSchema, scratchEvidenceSchema, type ScratchEvidence } from '@tutor/contract';
 import { z } from 'zod';
 
@@ -14,6 +24,7 @@ export const inkArtifactRefSchema = z.object({
   contentHash: z.custom<ArtifactRef['contentHash']>(value => typeof value === 'string' && /^sha256:jcs-v1:[0-9a-f]{64}$/.test(value)),
   mimeType: z.string(),
 });
+const strictInkArtifactRefSchema = inkArtifactRefSchema.strict();
 const artifactRow = z.object({ namespace_id: z.string(), run_id: z.string(), delivery_id: z.string(), ink_ref_json: z.string() });
 const evidenceRow = z.object({ scratch_json: z.string(), ink_ref_json: z.string().nullable(), ink_unverified: z.union([z.literal(0), z.literal(1)]) });
 const renderedInk = z.object({ hasPng: z.literal(true), strokeCount: z.number().int().nonnegative(),
@@ -48,22 +59,147 @@ export function restoreSubmittedEvidence(db: Database.Database, scope: Scope, de
     .run(...key(scope), deliveryId, JSON.stringify(scratch), ink ? JSON.stringify(ink) : null, Number(input.inkUnverified));
 }
 
+export function sealScratchSnapshot(
+  scope: Scope,
+  draft: { readonly revision: number; readonly draft: unknown } | undefined,
+): ScratchEvidence {
+  const document = draft ? noteDocSchema.parse(draft.draft) : null;
+  const bodySha256 = document && createHash('sha256').update(JSON.stringify(document)).digest('hex');
+  return scratchEvidenceSchema.parse(draft && bodySha256 && document?.ink.strokes.length ? {
+    state: 'frozen',
+    versionId: createHash('sha256').update(JSON.stringify([...key(scope), draft.revision, bodySha256])).digest('hex'),
+    revision: draft.revision, bodySha256, document,
+  } : { state: 'none' });
+}
+
 /** Seal the scratch snapshot inside the SQLite transaction that persists its delivery. */
 export function stageNativeSubmissionScratch(
   db: Database.Database, scope: Scope,
   command: Extract<KernelCommand, { kind: 'submit_delivery' }>,
   draft: { readonly revision: number; readonly draft: unknown } | undefined,
 ) {
-  const document = draft ? noteDocSchema.parse(draft.draft) : null;
-  const bodySha256 = document && createHash('sha256').update(JSON.stringify(document)).digest('hex');
-  const scratch = scratchEvidenceSchema.parse(draft && bodySha256 && document?.ink.strokes.length ? {
-    state: 'frozen',
-    versionId: createHash('sha256').update(JSON.stringify([...key(scope), draft.revision, bodySha256])).digest('hex'),
-    revision: draft.revision, bodySha256, document,
-  } : { state: 'none' });
+  const scratch = sealScratchSnapshot(scope, draft);
   db.prepare(`INSERT INTO host_native_submission_scratch VALUES (?,?,?,?,?,?)
     ON CONFLICT(namespace_id,run_id,node_id,operation_id,command_hash) DO UPDATE SET scratch_json=excluded.scratch_json`)
     .run(...key(scope), command.operationId, computeJcsDigest(command), JSON.stringify(scratch));
+}
+
+function commandErr(status: 400 | 403 | 409 | 503, code: KernelError['code'], message: string) {
+  return { ok: false as const, status, body: { ok: false as const, error: { code, message, retryable: status === 503 } } };
+}
+
+export function unwrapCommandCompanionInk(
+  rawBody: unknown,
+  validateCommand: (value: unknown) => value is KernelCommand,
+):
+  | { readonly ok: true; readonly cmd: KernelCommand; readonly companionInk: ArtifactRef | undefined }
+  | ReturnType<typeof commandErr> {
+  if (typeof rawBody === 'object' && rawBody !== null && !Array.isArray(rawBody) && 'companionInk' in rawBody) {
+    const { companionInk: rawCompanion, ...pure } = rawBody as Record<string, unknown>;
+    if (!validateCommand(pure) || pure.kind !== 'submit_delivery') {
+      return commandErr(400, 'VALIDATION_FAILED', 'Invalid command payload.');
+    }
+    if (rawCompanion === undefined) return { ok: true, cmd: pure, companionInk: undefined };
+    const parsed = strictInkArtifactRefSchema.safeParse(rawCompanion);
+    if (!parsed.success) return commandErr(400, 'VALIDATION_FAILED', 'Invalid companionInk payload.');
+    return { ok: true, cmd: pure, companionInk: parsed.data };
+  }
+  if (!validateCommand(rawBody)) return commandErr(400, 'VALIDATION_FAILED', 'Invalid command payload.');
+  return { ok: true, cmd: rawBody, companionInk: undefined };
+}
+
+export async function prepareNativeSubmissionEvidence(input: {
+  readonly handle: RestartableOwnClassKernel;
+  readonly db: Database.Database;
+  readonly actor: ActorContext;
+  readonly anchor: RunAnchor | undefined;
+  readonly runId: RunId;
+  readonly command: Extract<KernelCommand, { readonly kind: 'submit_delivery' }>;
+  readonly companionInk: ArtifactRef | undefined;
+  readonly readScratchDraft: (learnerOpaqueId: string, nodeId: string) => { readonly revision: number; readonly draft: unknown } | undefined;
+  readonly hasBoundFrozenDraft: (scope: Scope, ref: ArtifactRef) => boolean;
+}): Promise<
+  | { readonly ok: true; readonly writeCompanion: ((delivery: DeliveryFact) => void) | undefined }
+  | ReturnType<typeof commandErr>
+> {
+  const { handle, db, actor, anchor, runId, command, companionInk, readScratchDraft, hasBoundFrozenDraft } = input;
+  if (!anchor || anchor.namespaceId !== actor.namespaceId || anchor.learnerId !== actor.principalId) {
+    if (companionInk !== undefined) {
+      return commandErr(403, 'UNAUTHORIZED', 'Companion handwriting requires the run learner.');
+    }
+    return { ok: true, writeCompanion: undefined };
+  }
+
+  const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, runId);
+  if (!boot.ok) {
+    const status = boot.error.code === 'UNAUTHORIZED' ? 403 : boot.error.code === 'CAPABILITY_UNAVAILABLE' ? 503
+      : boot.error.code === 'CONCURRENCY_CONFLICT' || boot.error.code === 'IDEMPOTENCY_CONFLICT' ? 409 : 400;
+    return { ok: false, status, body: boot };
+  }
+
+  const scope: Scope = { namespaceId: actor.namespaceId, runId, nodeId: command.nodeId };
+  const projectedNode = boot.value.view.nodes?.[command.nodeId];
+  const priorDelivery = projectedNode?.attempts?.flatMap(a => a.deliveries).find(d => d.operationId === command.operationId);
+  if (priorDelivery) {
+    const priorRow = importedEvidence(db, scope, priorDelivery.factId);
+    const priorInk = priorRow?.ink_ref_json ? inkArtifactRefSchema.parse(JSON.parse(priorRow.ink_ref_json)) : undefined;
+    const sameCompanion =
+      (priorInk === undefined && companionInk === undefined) ||
+      (priorInk !== undefined && companionInk !== undefined && computeJcsDigest(priorInk) === computeJcsDigest(companionInk));
+    if (!sameCompanion) {
+      return commandErr(409, 'IDEMPOTENCY_CONFLICT', '伴随手写引用与原提交操作不一致。');
+    }
+    return { ok: true, writeCompanion: undefined };
+  }
+
+  if (companionInk !== undefined) {
+    if (handle.app.kernel.engine._hasRecordedOperation(runId, command.operationId)) {
+      return commandErr(409, 'IDEMPOTENCY_CONFLICT', '操作 ID 已被其他命令占用。');
+    }
+    const specNode = boot.value.spec.nodes.find(n => n.nodeId === command.nodeId);
+    const hasPrimaryInk = command.entries.some(({ payload }) => {
+      const direct = payload.kind === 'reuse_delivery' ? payload.frozenPayload : payload;
+      return direct?.kind === 'artifact_ref' && direct.ref.driverId === 'ownclass.ink';
+    });
+    const hybridSlot = specNode?.slots.find(
+      s => s.acceptKinds.includes('scalar') && s.acceptKinds.includes('artifact_ref') && s.artifactDriverId === 'ownclass.ink',
+    );
+    const hasScalarOnHybrid = hybridSlot !== undefined && command.entries.some(e => {
+      const direct = e.payload.kind === 'reuse_delivery' ? e.payload.frozenPayload : e.payload;
+      return e.slotId === hybridSlot.slotId && direct?.kind === 'scalar';
+    });
+    if (!projectedNode || !specNode || hasPrimaryInk || !hasScalarOnHybrid) {
+      return commandErr(400, 'VALIDATION_FAILED', '当前提交不支持携带伴随手写工件。');
+    }
+    const validOwner =
+      companionInk.driverVersion === '1.0.0' &&
+      (hasBoundFrozenDraft(scope, companionInk) || companionInk.artifactId === deriveInkArtifactId(actor.namespaceId, companionInk.contentHash));
+    if (!validOwner) {
+      return commandErr(400, 'VALIDATION_FAILED', '伴随手写工件不属于当前租户或题目会话。');
+    }
+    const driver = handle.app.artifactDrivers.get(`${companionInk.driverId}@${companionInk.driverVersion}`);
+    const rendered = driver instanceof InkArtifactDriver ? await driver.renderReadOnly(companionInk) : undefined;
+    if (!rendered?.ok || !renderedInk.safeParse(rendered.value.representation).success) {
+      return commandErr(400, 'VALIDATION_FAILED', '无法核验伴随手写作答的只读快照。');
+    }
+  }
+
+  if (!projectedNode) return { ok: true, writeCompanion: undefined };
+  const draft = readScratchDraft(anchor.learnerOpaqueId, command.nodeId);
+  return {
+    ok: true,
+    writeCompanion: (delivery: DeliveryFact) => {
+      if (companionInk) {
+        restoreSubmittedEvidence(db, scope, delivery.factId, {
+          scratch: sealScratchSnapshot(scope, draft),
+          ink: companionInk,
+          inkUnverified: false,
+        });
+      } else {
+        stageNativeSubmissionScratch(db, scope, command, draft);
+      }
+    },
+  };
 }
 
 function readNativeSubmissionScratch(db: Database.Database, scope: Scope, delivery: DeliveryFact) {

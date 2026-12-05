@@ -7,14 +7,17 @@ import {
 } from '@tutor/contract';
 import { z } from 'zod';
 import { publicStudentId } from './host-crypto-primitives.js';
+import { submittedInkRefs } from './host-submitted-evidence.js';
 import type { LearningPackZipEntry } from './learning-pack-zip.js';
 import {
   collectInkFiles, projectedDelivery, readInkEvidenceAsset, sameArtifactIdentity, type InkEvidenceAsset,
 } from './learning-pack-ink-assets.js';
-import { hasUnreconstructableJointEvaluation, parseLecture, projectAttempt } from './learning-pack-projections.js';
+import {
+  hasUnreconstructableJointEvaluation, parseLecture, projectAttempt, resolveSubmittedArtifactRef,
+} from './learning-pack-projections.js';
 import { buildSummary, renderSummaryMarkdown, serializeLearningPack } from './learning-pack-renderers.js';
 import {
-  artifactRefOf, assignmentRowSchema, courseRowSchema, failure, hostLearningAttemptRowSchema, jsonFile,
+  assignmentRowSchema, courseRowSchema, failure, hostLearningAttemptRowSchema, jsonFile,
   kvPrefRowSchema, lectureRowSchema, parseJson, studentIdRowSchema, studentMetaSchema, studentRowSchema,
   uniqueInOrder, unitRowSchema, utf8,
   type AssignmentProjection, type AttemptProjection, type HostLearningAttempt, type LearningPackFailure,
@@ -237,11 +240,21 @@ function buildFrozenEvidence(evidenceRef: string, r: ResponseProjection, ref: Ar
   };
 }
 
-function collectResponseEvidence(view: ProjectedView, runId: string, r: ResponseProjection, ctx: { readonly evidenceRef: string; readonly blobDir: string }) {
+function collectResponseEvidence(
+  db: Database.Database,
+  namespaceId: NamespaceId,
+  view: ProjectedView,
+  runId: string,
+  r: ResponseProjection,
+  ctx: { readonly evidenceRef: string; readonly blobDir: string },
+) {
   r.evidenceRefs = [ctx.evidenceRef];
   const delivery = projectedDelivery(view, r.question.nodeId, r.deliveryId);
   if (!delivery) return failure(400, 'VALIDATION_ERROR', `作答 ${runId} 的历史 delivery ${r.deliveryId} 不在授权 ProjectedView 中，已拒绝导出 evidence。`);
-  const projectedRef = artifactRefOf(delivery);
+  const projectedRef = resolveSubmittedArtifactRef(
+    delivery,
+    submittedInkRefs(db, { namespaceId, runId, nodeId: r.question.nodeId }, delivery),
+  );
   if (projectedRef === null) {
     if (r.artifactRef !== null) return failure(400, 'VALIDATION_ERROR', `作答 ${runId} 的历史 ArtifactRef 无法从授权投影重建，已拒绝导出 evidence。`);
     const item = { ref: ctx.evidenceRef, attemptId: r.attemptId, studentId: publicStudentId(r.studentId), questionId: r.questionId, questionRef: r.question.ref, no: r.no, phase: 'scratch', state: 'not_collected', images: [] };
@@ -255,18 +268,27 @@ function collectResponseEvidence(view: ProjectedView, runId: string, r: Response
   return { ok: true as const, value: buildFrozenEvidence(ctx.evidenceRef, r, projectedRef, asset.value) };
 }
 
-async function collectEvidenceArtifacts(handle: RestartableOwnClassKernel, actor: ActorContext, blobDir: string, attempts: readonly AttemptProjection[]) {
+async function collectEvidenceArtifacts(
+  handle: RestartableOwnClassKernel,
+  db: Database.Database,
+  actor: ActorContext,
+  blobDir: string,
+  attempts: readonly AttemptProjection[],
+) {
   const items: Array<Record<string, unknown>> = [];
   const images: LearningPackPreviewData['evidenceImages'] = [];
   const files: PackFile[] = [];
   let index = 0;
   for (const attempt of attempts) {
-    const runId = attempt.run.anchor.runId;
+    const { namespaceId, runId } = attempt.run.anchor;
     const bootstrap = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, runId);
     if (!bootstrap.ok) return failure(400, 'VALIDATION_ERROR', `作答 ${runId} 不在当前教师的授权投影中，无法导出 evidence。`);
     for (const r of attempt.responses) {
       index += 1;
-      const res = collectResponseEvidence(bootstrap.value.view, runId, r, { evidenceRef: `e${String(index).padStart(3, '0')}`, blobDir });
+      const res = collectResponseEvidence(db, namespaceId, bootstrap.value.view, runId, r, {
+        evidenceRef: `e${String(index).padStart(3, '0')}`,
+        blobDir,
+      });
       if (!res.ok) return res;
       items.push(res.value.item);
       if (res.value.kind === 'frozen') {
@@ -358,7 +380,7 @@ export async function prepareLearningPack(input: {
   let evidenceItems: readonly Record<string, unknown>[] = [];
   let evidenceImages: LearningPackPreviewData['evidenceImages'] = [];
   if (ctx.request.modules.evidence) {
-    const evResult = await collectEvidenceArtifacts(input.handle, input.actor, input.blobDir, projected.value.attempts);
+    const evResult = await collectEvidenceArtifacts(input.handle, input.db, input.actor, input.blobDir, projected.value.attempts);
     if (!evResult.ok) return evResult;
     evidenceItems = evResult.value.items;
     evidenceImages = evResult.value.images;
