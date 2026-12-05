@@ -13,6 +13,7 @@ export interface ResolvedCognitiveMemory {
 }
 
 export type CognitiveChatErrorCode = KernelErrorCode | 'NOT_FOUND';
+export type AnnotationPhase = 'scratch' | 'correction';
 
 export interface Plane2ClientContext {
   readonly baseUrl: string;
@@ -37,10 +38,12 @@ export function getNodeAnnotationOp(
   runId: RunId,
   nodeId: string,
   signal?: AbortSignal,
+  options?: { readonly phase?: AnnotationPhase },
 ): Promise<Result<{ readonly revision: number; readonly draft: unknown }>> {
+  const qs = options?.phase === 'correction' ? '?phase=correction' : '';
   return ctx.request(
     'GET',
-    `/api/v3/annotations/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}`,
+    `/api/v3/annotations/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}${qs}`,
     undefined,
     signal,
   );
