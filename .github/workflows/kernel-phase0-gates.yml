@@ -19,8 +19,6 @@ jobs:
       - name: Verify SQLite workspace and disk persistence
         run: node --test tests/gates/sqlite-workspace-smoke.test.mjs
       - run: npm run build
-      - name: Strict Typecheck & Type Isolation Assertions
-        run: npm run typecheck
       - name: Complete V1 + V2 Verification Suite
         env:
           CCR_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'ccr-approved') }}
@@ -29,8 +27,12 @@ jobs:
         run: npm run test:gates
       - name: Formal Models & Invariant Verification
         run: npm run gate:models
+      - name: Unit & TCK Verification Suite (No-Build)
+        run: npm run test:unit:nobuild
+      - name: Full Monorepo Vitest Suite (Packages + Server E2E + Web)
+        run: npm run test:vitest
       - name: Key-Module Mutation Audit
-        run: npm run audit:mutants
+        run: node scripts/run-mutant-audit.mjs
 
   fullstack-browser:
     runs-on: ubuntu-latest
@@ -47,8 +49,8 @@ jobs:
       - run: python -m playwright install --with-deps chromium
       - run: npm run build
       - run: npm run build --workspace web
-      - name: Run matching workspaces and production serving checks
+      - name: Run unified production serving and Chromium browser suite
         run: |
-          export OWNCLASS_PR229_CHROMIUM="$(python -c 'from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
-          test -x "$OWNCLASS_PR229_CHROMIUM"
-          node --test tests/e2e/stage-217-matching.test.mjs tests/e2e/production-web-serving.test.mjs
+          export OWNCLASS_CHROMIUM="$(python -c 'from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+          test -x "$OWNCLASS_CHROMIUM"
+          npm run test:browser

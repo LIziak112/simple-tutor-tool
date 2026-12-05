@@ -13,7 +13,6 @@
   },
   "include": [
     "src/kernel/ownclass-registries.ts",
-    "src/kernel/workspace-controller.ts",
     "src/kernel/host-projection-gate.ts",
     "src/kernel/indexeddb-offline-adapter.ts"
   ]

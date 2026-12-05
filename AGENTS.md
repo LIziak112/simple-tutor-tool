@@ -22,4 +22,4 @@ npm run build && npm run gate:all
 ```
 
 - 日常提交前可运行 `npm run hooks:install` 挂载本地秒级钩子，或手动执行 `npm run gate:fast`。
-- 修改业务逻辑、契约、判分、迁移或前端交互后，**必须实跑并通过受影响的单元测试、Vitest 组件测试或 E2E 用例**（如 `npm run test:unit:nobuild`、`npm run test:gates`、`npm test --workspace web` 或定向测试文件；状态机改动加跑 `npm run gate:models`），空跑 0 个用例或未接通真实业务路径一律视作未完成。
+- 修改业务逻辑、契约、判分、迁移或前端交互后，**必须实跑并通过受影响的单元测试、Vitest 组件测试或 E2E 用例**（如 `npm run test:unit:nobuild`、`npm run test:vitest`、`npm run test:browser`、`npm run test:gates`、`npm test --workspace web` 或定向测试文件；状态机改动加跑 `npm run gate:models`），空跑 0 个用例或未接通真实业务路径一律视作未完成。

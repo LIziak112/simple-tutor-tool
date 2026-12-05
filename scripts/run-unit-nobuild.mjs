@@ -34,6 +34,8 @@ const patterns = [
   'tests/redteam/*.test.mjs',
   'tests/shadow/*.test.mjs',
   'tests/tck/*.test.mjs',
+  'tests/tck/block-host-surface.tck.mjs',
+  'tests/gates/workspace-direct-dependencies.test.mjs',
   'examples/**/*.test.mjs',
 ];
 
@@ -56,6 +58,8 @@ if (files.length === 0) {
   console.error(`[test:unit:nobuild] Matched 0 test files in ${cwd}`);
   process.exit(1);
 }
+
+process.stdout.write(`[test:unit:nobuild] Running ${files.length} test files...\n`);
 
 const res = spawnSync(process.execPath, ['--test', ...files], {
   cwd,

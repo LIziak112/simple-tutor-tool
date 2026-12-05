@@ -11,8 +11,7 @@ import { TEACHER_SESSION_COOKIE } from '@ownclass/plugins';
 import { HostAttachmentService } from '../../apps/server/src/host-attachment-service.js';
 import { mountHostAttachmentRoutes } from '../../apps/server/src/host-attachment-routes.js';
 import { mountOriginalPortalShellRoutes } from '../../apps/server/src/portal-compat-routes.js';
-import { ensureOuterSchema } from '../../apps/server/src/outer-routes.js';
-import { ensureStageCSchema } from '../../apps/server/src/teacher-portal-routes.js';
+import { ensureOuterSchema, ensureStageCSchema } from '../../apps/server/src/host-stagec-kv.js';
 import { SqliteSessionStore } from '../../apps/server/src/sqlite-session-store.js';
 import { createLearningPackZip } from '../../apps/server/src/learning-pack-zip.js';
 
