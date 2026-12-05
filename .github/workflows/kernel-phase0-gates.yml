@@ -8,6 +8,8 @@ on:
 jobs:
   kernel-full-gates:
     runs-on: ubuntu-latest
+    env:
+      NODE_COMPILE_CACHE: node_modules/.cache/ownclass-test/v8-compile-cache
     steps:
       - uses: actions/checkout@v4
         with:
@@ -16,6 +18,15 @@ jobs:
         with:
           node-version-file: .nvmrc
       - run: npm ci
+      - name: Restore incremental TypeScript and V8 compile cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            dist/.tsbuildinfo
+            node_modules/.cache/ownclass-test
+          key: ownclass-test-cache-${{ runner.os }}-${{ hashFiles('.nvmrc', 'package-lock.json', 'tsconfig.base.json') }}-${{ github.sha }}
+          restore-keys: |
+            ownclass-test-cache-${{ runner.os }}-${{ hashFiles('.nvmrc', 'package-lock.json', 'tsconfig.base.json') }}-
       - name: Verify SQLite workspace and disk persistence
         run: node --test tests/gates/sqlite-workspace-smoke.test.mjs
       - run: npm run build
@@ -31,6 +42,8 @@ jobs:
         run: npm run test:unit:nobuild
       - name: Full Monorepo Vitest Suite (Packages + Server E2E + Web)
         run: npm run test:vitest
+      - name: Full Non-Browser E2E Suite (No-Build)
+        run: npm run test:e2e:nobuild
       - name: Key-Module Mutation Audit
         run: node scripts/run-mutant-audit.mjs
 

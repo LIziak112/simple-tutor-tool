@@ -28,5 +28,6 @@ Plane 2 存储 → packages/authority-store / packages/annotation-store / packag
 npm run build && npm run gate:all
 ```
 
-- 日常提交前可运行 `npm run hooks:install` 挂载本地秒级钩子，或手动执行 `npm run gate:fast`。
+- 日常提交前可运行 `npm run hooks:install` 挂载本地秒级钩子，或手动执行 `npm run gate:fast`；日常增量快验用 `npm run test:changed`，全量流式验证用 `npm run verify`。
 - 修改业务逻辑、契约、判分、迁移或前端交互后，**必须实跑并通过受影响的单元测试、Vitest 组件测试或 E2E 用例**（如 `npm run test:unit:nobuild`、`npm run test:vitest`、`npm run test:browser`、`npm run test:gates`、`npm test --workspace web` 或定向测试文件；状态机改动加跑 `npm run gate:models`），空跑 0 个用例或未接通真实业务路径一律视作未完成。
+- 共享迁移快照与同进程服务底座统一位于 `tests/harness/`；需浏览器环境的 `.test.ts` 首行标 `// @vitest-environment jsdom`（由 `npm run test:gates` 自动防退化校验）。
