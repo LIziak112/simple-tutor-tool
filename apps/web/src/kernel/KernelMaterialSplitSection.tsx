@@ -1,13 +1,13 @@
 /**
- * Shared reading material 42% / 58% split section and MaterialInkController lifecycle
- * for KernelAttemptWorkspace.
+ * Shared reading material 42% / 58% split section, inline lesson lecture slice flow,
+ * and MaterialInkController lifecycle for KernelAttemptWorkspace.
  *
  * Uses explicit renderQuestionCard composition instead of tunneling workspace-wide prop bags,
  * and preserves zero transform / filter / backdrop-filter / contain on handwriting canvas ancestors.
  */
 import type { ActorOpaqueId, NamespaceId, PrincipalId, RunId } from '@learning-kernel/core';
 import type { PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
-import { type ReactNode, useEffect, useMemo } from 'react';
+import { Fragment, type ReactNode, useEffect, useMemo } from 'react';
 import { BlockHost } from './BlockHost.js';
 import { getBrowserOfflineStore } from './indexeddb-offline-adapter.js';
 import {
@@ -17,7 +17,12 @@ import {
   MaterialInkController,
 } from './KernelMaterialInkPanel.js';
 import { SHARED_BLOCK_REGISTRY } from './KernelQuestionNodeCard.js';
-import type { IndexedNode, NodeSegment, ToolPresetMode } from './kernel-attempt-formatters.js';
+import {
+  type IndexedNode,
+  type NodeSegment,
+  partitionNodeMaterialRefs,
+  type ToolPresetMode,
+} from './kernel-attempt-formatters.js';
 
 type PublicItem = RunBootstrapData['publicItems'][number];
 
@@ -29,6 +34,7 @@ export interface MaterialInkControllersParams {
   readonly originErasureSeq: number | undefined;
   readonly readOnly: boolean;
   readonly nodes: PublicRunSpec['nodes'];
+  readonly publicItems?: ReadonlyMap<string, PublicItem> | undefined;
   readonly onResetActiveCapture: () => void;
 }
 
@@ -41,14 +47,25 @@ function resolveMaterialControllerScope(p: MaterialInkControllersParams) {
   };
 }
 
+function isPassageMaterialRef(
+  ref: PublicRunSpec['nodes'][number]['materialRefs'][number],
+  publicItems: ReadonlyMap<string, PublicItem> | undefined,
+): boolean {
+  return publicItems?.get(`${ref.itemId}@${ref.version}`)?.kind !== 'ownclass.lecture';
+}
+
 function createMaterialControllerMap(p: MaterialInkControllersParams): Map<string, MaterialInkController> {
   const map = new Map<string, MaterialInkController>();
   const scope = resolveMaterialControllerScope(p);
-  const offlineStore = scope && p.nodes.some((n) => n.materialRefs.length > 0) ? getBrowserOfflineStore() : null;
+  const hasPassageMaterial = p.nodes.some((n) =>
+    n.materialRefs.some((ref) => isPassageMaterialRef(ref, p.publicItems)),
+  );
+  const offlineStore = scope && hasPassageMaterial ? getBrowserOfflineStore() : null;
   if (!scope || !offlineStore) return map;
 
   for (const node of p.nodes) {
     for (const ref of node.materialRefs) {
+      if (!isPassageMaterialRef(ref, p.publicItems)) continue;
       const key = `${ref.itemId}@${ref.version}`;
       if (!map.has(key)) {
         map.set(key, new MaterialInkController({
@@ -63,7 +80,7 @@ function createMaterialControllerMap(p: MaterialInkControllersParams): Map<strin
 export function useMaterialInkControllers(p: MaterialInkControllersParams): ReadonlyMap<string, MaterialInkController> {
   const controllers = useMemo(
     () => createMaterialControllerMap(p),
-    [p.namespaceId, p.principalId, p.learnerOpaqueId, p.originErasureSeq, p.readOnly, p.runId, p.nodes]
+    [p.namespaceId, p.principalId, p.learnerOpaqueId, p.originErasureSeq, p.readOnly, p.runId, p.nodes, p.publicItems]
   );
 
   useEffect(() => {
@@ -75,6 +92,42 @@ export function useMaterialInkControllers(p: MaterialInkControllersParams): Read
   }, [controllers]);
 
   return controllers;
+}
+
+function LessonLectureSliceList({
+  refs,
+  publicItems,
+  readOnly,
+  position,
+  inSplitColumn = false,
+}: {
+  readonly refs: PublicRunSpec['nodes'][number]['materialRefs'];
+  readonly publicItems: ReadonlyMap<string, PublicItem>;
+  readonly readOnly: boolean;
+  readonly position: 'before' | 'after';
+  readonly inSplitColumn?: boolean;
+}) {
+  if (refs.length === 0) return null;
+  return (
+    <>
+      {refs.map((ref) => {
+        const key = `${ref.itemId}@${ref.version}`;
+        const item = publicItems.get(key);
+        if (!item) return null;
+        return (
+          <article
+            key={key}
+            data-lesson-md={position}
+            className={`${inSplitColumn ? 'w-full' : 'mx-auto w-full max-w-[880px]'} rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-[15px] leading-[1.8] text-card-foreground shadow-[var(--card-shadow)] sm:p-6`}
+          >
+            <BlockHost itemId={item.itemId} itemVersion={item.version}>
+              {SHARED_BLOCK_REGISTRY.render({ item, mode: readOnly ? 'readonly' : 'interactive' })}
+            </BlockHost>
+          </article>
+        );
+      })}
+    </>
+  );
 }
 
 function KernelMaterialItemBlock({
@@ -126,32 +179,65 @@ export function KernelMaterialSegmentSection({
 }) {
   if (seg.materialRefs.length === 0) {
     const solo = seg.items[0];
-    return solo ? <>{renderQuestionCard(solo, false)}</> : null;
+    if (!solo) return null;
+    const { beforeLectures, afterLectures } = partitionNodeMaterialRefs(solo.nodeSpec.materialRefs, publicItems);
+    return (
+      <>
+        <LessonLectureSliceList refs={beforeLectures} publicItems={publicItems} readOnly={readOnly} position="before" />
+        {renderQuestionCard(solo, false)}
+        <LessonLectureSliceList refs={afterLectures} publicItems={publicItems} readOnly={readOnly} position="after" />
+      </>
+    );
   }
   const rangeLabel = formatMaterialRangeLabel(seg);
+  const firstPartition = seg.items[0]
+    ? partitionNodeMaterialRefs(seg.items[0].nodeSpec.materialRefs, publicItems)
+    : { beforeLectures: [], passageMaterials: [], afterLectures: [] };
+  const lastIdx = seg.items.length - 1;
+  const lastPartition = seg.items[lastIdx]
+    ? partitionNodeMaterialRefs(seg.items[lastIdx]!.nodeSpec.materialRefs, publicItems)
+    : { beforeLectures: [], passageMaterials: [], afterLectures: [] };
+
   return (
-    <section className="space-y-4 lg:grid lg:grid-cols-[42fr_58fr] lg:items-start lg:gap-6 lg:space-y-0">
-      <aside
-        aria-label={rangeLabel}
-        className="min-w-0 space-y-3 rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-sm leading-[1.75] shadow-[var(--card-shadow)] lg:sticky lg:top-18 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto"
-      >
-        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
-          <span className="rounded-md bg-[var(--surface-subtle)] px-2 py-0.5 text-xs font-semibold text-foreground">阅读材料</span>
-          {seg.items.length > 1 ? <span className="text-xs text-muted-foreground tabular-nums">{rangeLabel}</span> : null}
+    <>
+      <LessonLectureSliceList refs={firstPartition.beforeLectures} publicItems={publicItems} readOnly={readOnly} position="before" />
+      <section className="space-y-4 lg:grid lg:grid-cols-[42fr_58fr] lg:items-start lg:gap-6 lg:space-y-0">
+        <aside
+          aria-label={rangeLabel}
+          className="min-w-0 space-y-3 rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-sm leading-[1.75] shadow-[var(--card-shadow)] lg:sticky lg:top-18 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
+            <span className="rounded-md bg-[var(--surface-subtle)] px-2 py-0.5 text-xs font-semibold text-foreground">阅读材料</span>
+            {seg.items.length > 1 ? <span className="text-xs text-muted-foreground tabular-nums">{rangeLabel}</span> : null}
+          </div>
+          {seg.materialRefs.map((mref) => {
+            const matKey = `${mref.itemId}@${mref.version}`;
+            return (
+              <KernelMaterialItemBlock
+                key={matKey} matKey={matKey} item={publicItems.get(matKey)} matCtrl={materialInkControllers.get(matKey)}
+                readOnly={readOnly} toolMode={toolMode} activeCaptureKey={activeMaterialCaptureKey} onToggleCapture={onToggleMaterialCapture}
+              />
+            );
+          })}
+        </aside>
+        <div className="min-w-0 space-y-5">
+          {seg.items.map((entry, itemIdx) => {
+            const part = partitionNodeMaterialRefs(entry.nodeSpec.materialRefs, publicItems);
+            return (
+              <Fragment key={entry.nodeSpec.nodeId}>
+                {itemIdx > 0 ? (
+                  <LessonLectureSliceList refs={part.beforeLectures} publicItems={publicItems} readOnly={readOnly} position="before" inSplitColumn />
+                ) : null}
+                {renderQuestionCard(entry, true)}
+                {itemIdx < lastIdx ? (
+                  <LessonLectureSliceList refs={part.afterLectures} publicItems={publicItems} readOnly={readOnly} position="after" inSplitColumn />
+                ) : null}
+              </Fragment>
+            );
+          })}
         </div>
-        {seg.materialRefs.map((mref) => {
-          const matKey = `${mref.itemId}@${mref.version}`;
-          return (
-            <KernelMaterialItemBlock
-              key={matKey} matKey={matKey} item={publicItems.get(matKey)} matCtrl={materialInkControllers.get(matKey)}
-              readOnly={readOnly} toolMode={toolMode} activeCaptureKey={activeMaterialCaptureKey} onToggleCapture={onToggleMaterialCapture}
-            />
-          );
-        })}
-      </aside>
-      <div className="min-w-0 space-y-5">
-        {seg.items.map((entry) => renderQuestionCard(entry, true))}
-      </div>
-    </section>
+      </section>
+      <LessonLectureSliceList refs={lastPartition.afterLectures} publicItems={publicItems} readOnly={readOnly} position="after" />
+    </>
   );
 }

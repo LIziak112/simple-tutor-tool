@@ -73,6 +73,7 @@ const SUBMITTED_ONCE: LessonLandingData = {
       attemptNo: 1,
       status: "graded",
       score: 75,
+      resultCounts: { correctCount: 2, totalCount: 3, pendingCount: 1, pendingSelfReviewCount: 0 },
       startedAt: "2026-10-13T02:00:00.000Z",
       submittedAt: "2026-10-13T02:30:00.000Z",
     },
@@ -211,6 +212,7 @@ describe("StudentLessonLandingPage", () => {
   it("已完成：「再做一次」确认保留记录，确认后请求课程讲练重做", async () => {
     const utils = renderPage(SUBMITTED_ONCE);
     expect(await screen.findByText(/已做 1 次/)).toBeInTheDocument();
+    expect(screen.getByText("做对 2 / 3 题", { exact: false })).toBeInTheDocument();
     expect(screen.getByText(/有 1 题待批/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "再做一次" }));

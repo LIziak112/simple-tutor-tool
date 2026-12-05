@@ -618,7 +618,10 @@ export function KernelTeacherGradingWorkspace({
                     {nodeSpec.materialRefs.map((mref) => {
                       const item = publicItems.get(`${mref.itemId}@${mref.version}`);
                       return item ? (
-                        <div key={`${mref.itemId}@${mref.version}`}>
+                        <div key={`${mref.itemId}@${mref.version}`} className="space-y-1">
+                          <p className="text-[11px] font-semibold text-muted-foreground">
+                            {item.kind === 'ownclass.lecture' ? '讲义正文' : '关联阅读材料'}
+                          </p>
                           {SHARED_BLOCK_REGISTRY.render({ item, mode: 'readonly' })}
                         </div>
                       ) : null;

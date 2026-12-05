@@ -12,7 +12,7 @@ import {
 import type { z } from 'zod';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import {
-  FEEDBACK_ASSET_LABELS, type FeedbackAnswerLabels, formatFeedbackAssetMarkdown, type OutcomeBadge,
+  type FeedbackAnswerLabels, formatFeedbackAssetLabel, formatFeedbackAssetMarkdown, type OutcomeBadge,
 } from './kernel-attempt-formatters.js';
 import { readOrderingInput } from './OrderingSlotInput.js';
 import { readMatchingInput } from './slot-input-renderers.js';
@@ -192,6 +192,7 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
   const entries = Object.entries(p.nodeView.feedback.assets ?? {});
   const refEntry = entries.find(([key]) => REFERENCE_ASSET_KEYS.has(key));
   const otherEntries = entries.filter(([key]) => key !== refEntry?.[0]);
+  const hintEntryCount = otherEntries.filter(([key]) => /^hint_\d+$/.test(key)).length;
   const labels = buildFeedbackAnswerLabels(p.primaryItem, p.nodeSpec.materialRefs, p.publicItems);
   const studentDisplay = formatStudentDisplay(resolvePrimaryDeliveredPayload(p.nodeView, p.primarySlot.slotId), labels);
 
@@ -210,14 +211,14 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
             <div className="text-sm font-medium leading-relaxed"><RichMarkdown source={studentDisplay} /></div>
           </div>
           <div className="space-y-1 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)]/55 px-3 py-2.5 text-foreground">
-            <div className="text-[11px] font-semibold text-[var(--status-success-fg)]">{FEEDBACK_ASSET_LABELS[refEntry[0]] ?? '参考答案'}</div>
+            <div className="text-[11px] font-semibold text-[var(--status-success-fg)]">{formatFeedbackAssetLabel(refEntry[0])}</div>
             <div className="text-sm font-medium leading-relaxed"><RichMarkdown source={formatFeedbackAssetMarkdown(refEntry[1], labels)} /></div>
           </div>
         </div>
       ) : null}
       {otherEntries.map(([key, val]) => (
         <div key={key} className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground">
-          <div className="text-[11px] font-semibold text-muted-foreground">{FEEDBACK_ASSET_LABELS[key] ?? key}</div>
+          <div className="text-[11px] font-semibold text-muted-foreground">{formatFeedbackAssetLabel(key, hintEntryCount)}</div>
           <div className="text-sm leading-relaxed"><RichMarkdown source={formatFeedbackAssetMarkdown(val)} /></div>
         </div>
       ))}
