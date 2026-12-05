@@ -27,6 +27,17 @@ def check_formal_ink(browser, case):
                 }
                 return original.call(this, key, value);
               };
+              const originalFetch = window.fetch.bind(window);
+              window.fetch = function (input, init) {
+                const url = typeof input === 'string' ? input : (input instanceof URL ? input.href : input.url);
+                const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+                if (sessionStorage.getItem('formal-ink-drop-draft') === '1' &&
+                    url.includes('/answer-drafts/') &&
+                    (method === 'PUT' || method === 'POST')) {
+                  return Promise.reject(new TypeError('Failed to fetch'));
+                }
+                return originalFetch(input, init);
+              };
             })()""")
 
         def route_handler(route):
