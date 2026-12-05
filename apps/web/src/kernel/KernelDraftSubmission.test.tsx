@@ -420,9 +420,9 @@ it('tracks focus/visibility/offline telemetry without advancing clientAt past Da
 
 it('stays completely silent in readOnly mode and degrades safely when client lacks recordTelemetry', async () => {
   const telemetrySpy = vi.fn();
-  const send = vi.fn((): Response => Response.json({ ok: true, value: { fact: null, view: { runId, runCompleted: true, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1, nodes: { [nodeId]: openNode } } } }));
-  const spec: PublicRunSpec = { specId: 'ro_spec', version: '1.0.0', nodes: [{ nodeId, slots: [{ slotId: response, acceptKinds: ['scalar'] }], materialRefs: [] }] };
   const roView: ProjectedView = { runId, runCompleted: true, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1, nodes: { [nodeId]: openNode } };
+  const send = vi.fn<(_body: unknown) => Response>(() => Response.json({ ok: true, value: { fact: null, view: roView } }));
+  const spec: PublicRunSpec = { specId: 'ro_spec', version: '1.0.0', nodes: [{ nodeId, slots: [{ slotId: response, acceptKinds: ['scalar'] }], materialRefs: [] }] };
 
   const roClient = new OwnClassKernelClient({
     baseUrl: '',
@@ -446,16 +446,20 @@ it('stays completely silent in readOnly mode and degrades safely when client lac
   roHandle.unmount();
   expect(telemetrySpy).not.toHaveBeenCalled();
 
-  // Partial mock client lacking recordTelemetry method
-  const partialClient = {
-    getAnswerDraft: async () => ({ status: 'saved' as const, draft: { revision: 0, value: null } }),
-    putAnswerDraft: async () => ({ status: 'saved' as const, draft: { revision: 1, value: 'ok' } }),
-    executeCommand: async (_runId: RunId, cmd: unknown) => {
-      send(cmd);
-      return { ok: true as const, value: { fact: null, view: roView } };
+  // Client instance whose recordTelemetry method is missing at runtime (like partial vi.mock classes)
+  const partialClient = new OwnClassKernelClient({
+    baseUrl: '',
+    fetchImpl: async (input, init) => {
+      const url = new URL(String(input), 'http://kernel.test');
+      if (url.pathname.endsWith('/commands')) return send(JSON.parse(String(init?.body)));
+      if (url.pathname.includes('/answer-drafts/')) {
+        if (init?.method === 'PUT') return Response.json({ ok: true, data: { revision: 1, value: 'safe-submit' } });
+        return Response.json({ ok: true, data: { revision: 0, value: null } });
+      }
+      throw new Error('Unexpected request ' + url.pathname);
     },
-    getView: async () => ({ ok: true as const, value: roView }),
-  } as unknown as OwnClassKernelClient;
+  });
+  Reflect.set(partialClient, 'recordTelemetry', undefined);
 
   const partialHandle = render(
     <MemoryRouter>

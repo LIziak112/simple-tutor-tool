@@ -37,7 +37,15 @@ interface AstNodeLike {
   readonly depth?: number;
   readonly name?: string;
   readonly value?: unknown;
-  readonly children?: readonly AstNodeLike[];
+  readonly children?: readonly unknown[];
+}
+
+function isAstNodeLike(v: unknown): v is AstNodeLike {
+  return typeof v === 'object' && v !== null && typeof Reflect.get(v, 'type') === 'string';
+}
+
+function childAstNodes(node: AstNodeLike): AstNodeLike[] {
+  return Array.isArray(node.children) ? node.children.filter(isAstNodeLike) : [];
 }
 
 function directiveNameOf(node: AstNodeLike): string {
@@ -51,7 +59,7 @@ function headingPlainText(node: AstNodeLike): string {
     if ((cur.type === 'text' || cur.type === 'inlineMath' || cur.type === 'inlineCode') && typeof cur.value === 'string') {
       out += cur.value;
     }
-    for (const child of cur.children ?? []) visitNode(child);
+    for (const child of childAstNodes(cur)) visitNode(child);
   };
   visitNode(node);
   return out;
@@ -72,7 +80,7 @@ function measureSubtree(node: AstNodeLike): { chars: number; bonus: number } {
     if ((cur.type === 'text' || cur.type === 'code' || cur.type === 'inlineCode') && typeof cur.value === 'string') {
       chars += cur.value.replace(/\s+/g, '').length;
     }
-    for (const child of cur.children ?? []) walk(child);
+    for (const child of childAstNodes(cur)) walk(child);
   };
   walk(node);
   return { chars, bonus };
@@ -84,7 +92,8 @@ function expectedSecFromMetrics(minSec: number, chars: number, bonus: number): n
 
 export function parseLectureMapSkeleton(markdown: string) {
   const structure = analyzeLectureStructure(markdown);
-  const root = processor.parse(markdown) as unknown as AstNodeLike;
+  const parsedRoot: unknown = processor.parse(markdown);
+  const root: AstNodeLike = isAstNodeLike(parsedRoot) ? parsedRoot : { type: 'root', children: [] };
   const sectionChars = new Array<number>(structure.sections.length).fill(0);
   const sectionBonus = new Array<number>(structure.sections.length).fill(0);
   const foldExpectedByDocIndex = new Map<number, number>();
@@ -93,7 +102,7 @@ export function parseLectureMapSkeleton(markdown: string) {
   let docIndex = 0;
 
   const walk = (node: AstNodeLike, insideFold: boolean): void => {
-    for (const child of node.children ?? []) {
+    for (const child of childAstNodes(node)) {
       if (child.type === 'yaml') continue;
       if (child.type === 'heading' && (child.depth === 2 || child.depth === 3)) {
         if (headingPlainText(child).trim().length > 0) currentSection += 1;
