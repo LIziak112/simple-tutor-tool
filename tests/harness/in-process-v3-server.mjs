@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
@@ -10,10 +10,78 @@ import { fileURLToPath } from 'node:url';
 import { getRequestListener } from '@hono/node-server';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const THIS_FILE = fileURLToPath(import.meta.url);
+const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '../..');
 const SIDECAR_KINDS = ['authority', 'annotation', 'cognitive'];
+const HARNESS_CACHE_ROOT = path.join(os.tmpdir(), 'ownclass-harness-cache-v1');
+const BLANK_CACHE_DEP_DIRS = [
+  'apps/server/dist',
+  'packages/kernel-core/dist',
+  'packages/kernel-runtime/dist',
+  'packages/ownclass-plugins/dist',
+  'packages/authority-store/dist',
+  'packages/annotation-store/dist',
+  'packages/cognitive-core/dist',
+  'packages/contract/dist',
+  'packages/grading/dist',
+  'packages/md-dsl/dist',
+  'packages/better-sqlite3/lib',
+];
 
 let blankTemplateDir = null;
+let cachedBlankKey = null;
+
+function hashDirJsFiles(hash, rootDir, relDir) {
+  const absDir = path.join(rootDir, relDir);
+  if (!fs.existsSync(absDir)) {
+    hash.update(`missing:${relDir}\0`);
+    return;
+  }
+  const files = fs.globSync('**/*.js', { cwd: absDir }).map((f) => f.replace(/\\/g, '/')).sort();
+  for (const rel of files) {
+    hash.update(`${relDir}/${rel}\0`);
+    hash.update(fs.readFileSync(path.join(absDir, rel)));
+    hash.update('\0');
+  }
+}
+
+export function resolveBlankV3TemplateCacheKey(rootDir = REPO_ROOT) {
+  if (rootDir === REPO_ROOT && cachedBlankKey) return cachedBlankKey;
+  const h = createHash('sha256');
+  h.update('blank-v3-template:v1\0');
+  for (const relFile of ['tests/harness/in-process-v3-server.mjs', 'packages/kernel-runtime/src/schema.sql']) {
+    const abs = path.join(rootDir, relFile);
+    if (fs.existsSync(abs)) {
+      h.update(`file:${relFile}\0`);
+      h.update(fs.readFileSync(abs));
+      h.update('\0');
+    }
+  }
+  for (const relDir of BLANK_CACHE_DEP_DIRS) {
+    hashDirJsFiles(h, rootDir, relDir);
+  }
+  const key = `blank-v3-${h.digest('hex').slice(0, 20)}`;
+  if (rootDir === REPO_ROOT) cachedBlankKey = key;
+  return key;
+}
+
+function pruneOldCacheEntries(prefix, keepCount = 12) {
+  try {
+    const entries = fs
+      .readdirSync(HARNESS_CACHE_ROOT, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && e.name.startsWith(prefix) && !e.name.includes('.tmp-'))
+      .map((e) => {
+        const full = path.join(HARNESS_CACHE_ROOT, e.name);
+        return { full, mtimeMs: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const stale of entries.slice(keepCount)) {
+      fs.rmSync(stale.full, { recursive: true, force: true });
+    }
+  } catch {
+    // best-effort cache eviction
+  }
+}
 
 export function checkpointAndCloseV3Server(server, dir) {
   for (const db of [
@@ -52,34 +120,59 @@ export function openFastV3Server(options) {
   return applyFastTestPragmas(createOwnClassV3Server(options));
 }
 
+function isCompleteBlankTemplate(dir) {
+  if (!dir || !fs.existsSync(path.join(dir, '.ready')) || !fs.existsSync(path.join(dir, 'ownclass.db'))) {
+    return false;
+  }
+  return SIDECAR_KINDS.every((kind) => fs.existsSync(path.join(dir, `ownclass.${kind}.db`)));
+}
+
 export function ensureBlankV3Template() {
-  if (blankTemplateDir && fs.existsSync(blankTemplateDir)) return blankTemplateDir;
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ownclass-v3-blank-tpl-${process.pid}-`));
-  process.once('exit', () => {
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+  if (isCompleteBlankTemplate(blankTemplateDir)) return blankTemplateDir;
+  fs.mkdirSync(HARNESS_CACHE_ROOT, { recursive: true });
+  const key = resolveBlankV3TemplateCacheKey(REPO_ROOT);
+  const cacheDir = path.join(HARNESS_CACHE_ROOT, key);
+  if (isCompleteBlankTemplate(cacheDir)) {
+    blankTemplateDir = cacheDir;
+    return cacheDir;
+  }
+
+  const stagingDir = path.join(HARNESS_CACHE_ROOT, `${key}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`);
+  fs.mkdirSync(stagingDir, { recursive: true });
   for (const sub of ['blobs', 'backups', 'shared']) {
-    fs.mkdirSync(path.join(dir, sub), { recursive: true });
+    fs.mkdirSync(path.join(stagingDir, sub), { recursive: true });
   }
   const hadPrev = Object.prototype.hasOwnProperty.call(process.env, 'OWNCLASS_SECRET_KEY');
   const prevSecret = process.env.OWNCLASS_SECRET_KEY;
   process.env.OWNCLASS_SECRET_KEY = `blank-template-secret-${randomUUID()}`;
   try {
     const srv = createOwnClassV3Server({
-      databasePath: path.join(dir, 'ownclass.db'),
-      blobDir: path.join(dir, 'blobs'),
-      backupDir: path.join(dir, 'backups'),
-      sharedDir: path.join(dir, 'shared'),
+      databasePath: path.join(stagingDir, 'ownclass.db'),
+      blobDir: path.join(stagingDir, 'blobs'),
+      backupDir: path.join(stagingDir, 'backups'),
+      sharedDir: path.join(stagingDir, 'shared'),
     });
     // Strip recovery_identity so each cloned instance mints its own unique incarnation identity on open
     srv.authorityStore.db.exec('DELETE FROM recovery_identity');
-    checkpointAndCloseV3Server(srv, dir);
+    checkpointAndCloseV3Server(srv, stagingDir);
+    fs.writeFileSync(path.join(stagingDir, '.ready'), `${key}\n`, { mode: 0o600 });
+  } catch (err) {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+    throw err;
   } finally {
     if (hadPrev) process.env.OWNCLASS_SECRET_KEY = prevSecret;
     else delete process.env.OWNCLASS_SECRET_KEY;
   }
-  blankTemplateDir = dir;
-  return dir;
+
+  try {
+    fs.renameSync(stagingDir, cacheDir);
+  } catch (err) {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+    if (!isCompleteBlankTemplate(cacheDir)) throw err;
+  }
+  pruneOldCacheEntries('blank-v3-');
+  blankTemplateDir = cacheDir;
+  return cacheDir;
 }
 
 export function cloneBlankV3DataDir(targetDir, { dbFileName = 'ownclass.db', secretKey, writeSecretFile = true } = {}) {

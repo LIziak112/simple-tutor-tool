@@ -23,6 +23,7 @@
     "ops:check": "node ops/cli.mjs check",
     "ops:backup": "node ops/cli.mjs backup",
     "build": "node scripts/fast-build.mjs",
+    "worktree:prepare": "node scripts/prepare-worktree.mjs",
     "gate:purity": "node scripts/check-purity.mjs",
     "gate:lock": "node scripts/check-locked-manifest.mjs",
     "gate:lock:update": "node scripts/check-locked-manifest.mjs --update",

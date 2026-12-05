@@ -5,14 +5,21 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { BUILD_TARGETS, runFastBuild } from '../../scripts/fast-build.mjs';
+import { cleanupWorktree, prepareWarmWorktree } from '../../scripts/prepare-worktree.mjs';
 import { BROWSER_OWNED_E2E_FILES, discoverNonBrowserE2eFiles } from '../../scripts/run-e2e-nobuild.mjs';
 import {
+  SERVER_RUNTIME_PREFIXES,
+  buildChangedDagNodes,
   buildFullDagNodes,
+  deriveServerRuntimePrefixes,
   executeDag,
   loadExternalTestInputGlobs,
   planChangedVerification,
 } from '../../scripts/run-verify-pipeline.mjs';
 import { classifyPackageTestFiles } from '../../scripts/run-vitest-all.mjs';
+import { ensureBlankV3Template, resolveBlankV3TemplateCacheKey } from '../harness/in-process-v3-server.mjs';
+import { resolveGoldenMigrationCacheDir, seedWave2LegacySource } from '../harness/legacy-migration-fixture.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -209,7 +216,12 @@ test('Check 5: scanE2eHarnessViolations passes on all 61 .test.mjs files and cat
   assert.match(violations[1], /^tests\/e2e\/rogue-business-flow\.test\.mjs:3:43 \[HARNESS_REUSE\].*Fix: Reuse tests\/harness\/legacy-migration-fixture\.mjs$/);
 });
 
-test('Check 6: run-verify-pipeline aligns runTypecheck routing, streams DAG nodes, and bails cleanly via PGID', async () => {
+test('Check 6: run-verify-pipeline scopes E2E & Vitest strictly by dependency topology, streams DAG nodes, and bails cleanly via PGID', async () => {
+  assert.deepEqual(SERVER_RUNTIME_PREFIXES, deriveServerRuntimePrefixes(BUILD_TARGETS));
+  for (const excluded of ['packages/ownclass-web-sdk', 'packages/kits/ink-kit', 'extensions/handwriting', 'apps/authoring-studio', 'apps/web']) {
+    assert.ok(!SERVER_RUNTIME_PREFIXES.includes(excluded), `${excluded} must not escalate server E2E`);
+  }
+
   const extGlobs = await loadExternalTestInputGlobs(REPO_ROOT);
   const pClean = planChangedVerification([], { rootExternalGlobs: extGlobs.rootGlobs, webExternalGlobs: extGlobs.webGlobs });
   assert.equal(pClean.runFastGuard && pClean.runFastBuild, true);
@@ -217,10 +229,32 @@ test('Check 6: run-verify-pipeline aligns runTypecheck routing, streams DAG node
   assert.equal(pClean.e2eMode, 'none');
 
   const pHtml = planChangedVerification(['apps/web/index.html'], { rootExternalGlobs: extGlobs.rootGlobs, webExternalGlobs: extGlobs.webGlobs });
-  assert.equal(pHtml.externalHit && pHtml.runVitest && !pHtml.runTypecheck, true);
+  assert.equal(pHtml.externalHit && pHtml.runVitest && pHtml.vitestScope === 'web' && !pHtml.runTypecheck, true);
 
   const pWebTsx = planChangedVerification(['apps/web/src/pages/teacher/AdminTeacherDialogs.tsx']);
-  assert.equal(pWebTsx.runTypecheck && pWebTsx.runVitest && pWebTsx.e2eMode === 'none', true);
+  assert.equal(pWebTsx.runTypecheck && pWebTsx.runVitest && pWebTsx.vitestScope === 'web' && pWebTsx.e2eMode === 'none', true);
+  const { nodes: webNodes } = await buildChangedDagNodes(pWebTsx, { cwd: REPO_ROOT, bail: true, concurrency: 2 });
+  assert.ok(webNodes.find((n) => n.id === 'test:vitest')?.args.includes('--scope=web'));
+
+  const pWebSdk = planChangedVerification(['packages/ownclass-web-sdk/src/index.ts']);
+  assert.equal(pWebSdk.e2eMode, 'none');
+  assert.equal(pWebSdk.runTypecheck && pWebSdk.runUnit && pWebSdk.runVitest && pWebSdk.vitestScope === 'web', true);
+
+  const pInkKit = planChangedVerification(['packages/kits/ink-kit/src/index.ts']);
+  assert.equal(pInkKit.e2eMode, 'none');
+  assert.equal(pInkKit.vitestScope, 'web');
+  assert.equal(pInkKit.browserHintCommand, 'npm run test:browser');
+
+  const pPkgTestOnly = planChangedVerification(['packages/contract/src/paper.test.ts']);
+  assert.equal(pPkgTestOnly.e2eMode, 'none');
+  assert.equal(pPkgTestOnly.runVitest && pPkgTestOnly.vitestScope === 'packages', true);
+  const { nodes: pkgNodes } = await buildChangedDagNodes(pPkgTestOnly, { cwd: REPO_ROOT, bail: true, concurrency: 2 });
+  assert.ok(pkgNodes.find((n) => n.id === 'test:vitest')?.args.includes('--scope=packages'));
+
+  const pServerOnly = planChangedVerification(['apps/server/src/v3-app.ts']);
+  assert.equal(pServerOnly.e2eMode, 'all');
+  assert.equal(pServerOnly.runVitest, false);
+  assert.equal(pServerOnly.vitestScope, 'none');
 
   const pTargeted = planChangedVerification(['tests/e2e/shared-content.test.mjs']);
   assert.equal(pTargeted.e2eMode, 'targeted');
@@ -232,7 +266,7 @@ test('Check 6: run-verify-pipeline aligns runTypecheck routing, streams DAG node
 
   const pKernel = planChangedVerification(['packages/kernel-core/src/jcs.ts'], { baseRef: 'HEAD~1' });
   assert.equal(pKernel.e2eMode, 'all');
-  assert.equal(pKernel.runTypecheck && pKernel.runModels && pKernel.runUnit && pKernel.runVitest, true);
+  assert.equal(pKernel.runTypecheck && pKernel.runModels && pKernel.runUnit && pKernel.runVitest && pKernel.vitestScope === 'web', true);
   assert.equal(pKernel.vitestChangedArg, '--changed=HEAD~1');
 
   const pInk = planChangedVerification(['apps/web/src/features/ink/Canvas.tsx'], { withBrowser: false });
@@ -258,4 +292,41 @@ test('Check 6: run-verify-pipeline aligns runTypecheck routing, streams DAG node
   assert.equal(bailRes.ok, false);
   assert.equal(bailRes.bailed, true);
   assert.deepEqual(bailRes.results.map((r) => r.status), ['cancelled', 'failed', 'cancelled']);
+});
+
+test('Check 7: prepare-worktree isolates workspace symlinks & seeds warm caches, and harness cache keys persist deterministically', async (t) => {
+  const blankDir = ensureBlankV3Template();
+  assert.ok(blankDir.includes('ownclass-harness-cache-v1'));
+  assert.ok(fs.existsSync(path.join(blankDir, '.ready')));
+  assert.match(resolveBlankV3TemplateCacheKey(REPO_ROOT), /^blank-v3-[a-f0-9]{20}$/);
+  assert.ok(resolveGoldenMigrationCacheDir('inproc', 'wave2-default', seedWave2LegacySource, REPO_ROOT).includes('ownclass-harness-cache-v1'));
+
+  const wtParent = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-wt-gate-'));
+  const wtDir = path.join(wtParent, 'wt');
+  t.after(() => {
+    cleanupWorktree({ sourceRoot: REPO_ROOT, targetPath: wtDir, quiet: true });
+    fs.rmSync(wtParent, { recursive: true, force: true });
+  });
+
+  const prep = prepareWarmWorktree({ sourceRoot: REPO_ROOT, targetPath: wtDir, baseRef: 'HEAD', quiet: true });
+  // Align root config files when running pre-commit against uncommitted working-tree edits in REPO_ROOT
+  for (const rootCfg of ['package.json', 'tsconfig.base.json']) {
+    fs.copyFileSync(path.join(REPO_ROOT, rootCfg), path.join(wtDir, rootCfg));
+  }
+  assert.equal(prep.ok, true);
+  assert.ok(prep.rewrittenWorkspaceLinks >= 10, `Expected >=10 rewritten workspace symlinks, got ${prep.rewrittenWorkspaceLinks}`);
+  assert.equal(
+    fs.realpathSync(path.join(wtDir, 'node_modules/@tutor/contract')),
+    fs.realpathSync(path.join(wtDir, 'packages/contract')),
+    'Worktree @tutor/contract must resolve inside worktree, never leaking back to primary repo',
+  );
+  assert.equal(
+    fs.realpathSync(path.join(wtDir, 'node_modules/better-sqlite3')),
+    fs.realpathSync(path.join(wtDir, 'packages/better-sqlite3')),
+    'Worktree better-sqlite3 must resolve inside worktree',
+  );
+
+  const warmBuild = await runFastBuild({ cwd: wtDir, quiet: true });
+  assert.equal(warmBuild.ok, true);
+  assert.equal(warmBuild.skippedCount, BUILD_TARGETS.length, `Expected all ${BUILD_TARGETS.length} targets cached in warm worktree`);
 });
