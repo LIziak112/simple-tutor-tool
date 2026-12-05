@@ -3,8 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { analyticsOverviewDataSchema, studentNotebookDataSchema, wrongQuestionsDataSchema, notebookKernelEvidenceSchema } from '@tutor/contract';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  analyticsOverviewDataSchema,
+  analyticsStudentDataSchema,
+  notebookKernelEvidenceSchema,
+  pendingMarkListDataSchema,
+  questionReviewDataSchema,
+  studentListDataSchema,
+  studentNotebookDataSchema,
+  wrongQuestionsDataSchema,
+} from '@tutor/contract';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
 
 const markdown = (unit = 'source_one', stem = 'Frozen source question') => `---\nkind: practice\nunit: ${unit}\ntitle: ${unit}\n---\n\n::::question{id=same_question type=choice difficulty=1}\n${stem}\n- [x] 2\n- [ ] 3\n::::\n`;
@@ -255,4 +264,145 @@ test('notebook resolves unambiguous short question.id, blocks cross-unit ambigui
   await f.complete(await f.assignment({ unitIds: [secondUnit.unitId] }));
   const ambiguous = studentNotebookDataSchema.parse(await f.notebook('same_question'));
   assert.deepEqual(ambiguous.rounds, []);
+});
+
+test('teacher roster reports live lastActivityAt/pendingCount/inProgressLessonCount sorted by recent activity, and question-review lights up hasAiHelp', async t => {
+  const f = await fixture(t);
+  const db = f.server.handle.app.kernel.store.db;
+  const ns = f.server.sessionStore.findByToken(f.tc.split('=')[1]).namespaceId;
+
+  // Seed a legacy stu_* row and a non-v4 8-4-4-4-12 UUID-like row to verify publicStudentId z.uuid() safety
+  const legacyToken = 'stulnk_legacy_lesson_student_0001';
+  db.prepare(
+    'INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('stu_legacy_lesson_01', ns, 'Legacy Lesson Learner', createHash('sha256').update(legacyToken).digest('hex'), '2099-01-01T00:00:00.000Z', '2026-11-27T09:50:00.000Z');
+  db.prepare(
+    'INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('00000000-0000-0000-0000-000000000001', ns, 'Zero UUID Learner', createHash('sha256').update('stulnk_zero_uuid_0001').digest('hex'), '2099-01-01T00:00:00.000Z', '2026-11-27T09:40:00.000Z');
+  const legacyLogin = await f.raw('', '/api/public/s/' + encodeURIComponent(legacyToken));
+  assert.equal(legacyLogin.status, 200);
+  const legacyCookie = legacyLogin.headers.get('set-cookie').split(';')[0];
+
+  f.tick('2026-11-27T10:01:00.000Z');
+  const createdIdle = await f.req(f.tc, '/api/teacher/students', { displayName: 'Idle Newest' }, 201);
+  assert.equal(Object.hasOwn(createdIdle.student, 'lastActivityAt'), false, 'POST must omit list-only stats');
+  const patchedIdle = await f.req(f.tc, `/api/teacher/students/${createdIdle.student.id}`, { note: '备注' }, 200, 'PATCH');
+  assert.equal(Object.hasOwn(patchedIdle, 'pendingCount'), false, 'PATCH must omit list-only stats');
+
+  // Import a lesson + an ordinary unit and enroll Legacy Lesson Learner
+  const lessonMd = `---\nkind: lesson\nunit: roster_lesson_unit\ntitle: Roster Lesson\n---\n\n# 第1讲 随堂讲练\n\n讲义引言段落。\n\n::::question{id=les_q1 type=choice difficulty=1}\n1 + 1 = ?\n- [x] 2\n- [ ] 3\n::::\n`;
+  const lessonImport = await f.req(f.tc, '/api/teacher/import/commit', { markdown: lessonMd });
+  const lessonLectureId = randomUUID();
+  db.prepare(
+    `INSERT INTO host_library_lectures (id, namespace_id, folder_id, kind, title, markdown, deleted_at, updated_at)
+     VALUES (?, ?, NULL, 'lesson', '第1讲 随堂讲练', ?, NULL, ?)`,
+  ).run(lessonLectureId, ns, lessonMd, '2026-11-27T10:01:00.000Z');
+
+  const initialRoster = studentListDataSchema.parse(await f.req(f.tc, '/api/teacher/students'));
+  const legacySummary = initialRoster.students.find(s => s.displayName === 'Legacy Lesson Learner');
+  assert.ok(legacySummary);
+
+  const course = await f.req(f.tc, '/api/teacher/courses', { name: 'Roster Course' }, 201);
+  await f.req(f.tc, `/api/teacher/courses/${course.id}/members`, { studentIds: ['stu_legacy_lesson_01'] });
+  await f.req(f.tc, `/api/teacher/courses/${course.id}/items`, { items: [{ kind: 'unit', refId: f.unit.unitId }, { kind: 'lecture', refId: lessonLectureId }], visible: true }, 201);
+  await f.req(f.tc, `/api/teacher/courses/${course.id}/items`, { items: [{ kind: 'unit', refId: lessonImport.unitId }], visible: false }, 201);
+
+  // Ordinary unit draft at 10:02 must update lastActivityAt but NOT increment inProgressLessonCount
+  f.tick('2026-11-27T10:02:00.000Z');
+  await f.req(legacyCookie, `/api/student/courses/${course.id}/units/${f.unit.unitId}/attempt`, {});
+  let roster = studentListDataSchema.parse(await f.req(f.tc, '/api/teacher/students')).students;
+  const afterUnitDraft = roster.find(s => s.id === legacySummary.id);
+  assert.equal(afterUnitDraft.lastActivityAt, '2026-11-27T10:02:00.000Z');
+  assert.equal(afterUnitDraft.inProgressLessonCount, 0, 'ordinary unit draft is not a lesson');
+
+  // Lesson draft at 10:03 increments inProgressLessonCount to 1
+  f.tick('2026-11-27T10:03:00.000Z');
+  const lessonAttempt = await f.req(legacyCookie, `/api/student/lectures/${lessonLectureId}/lesson/attempt?courseId=${course.id}`, {});
+
+  // Learner submits a 3-question assignment (1 manual solve + 2 wrong choices) at 10:05
+  const mixedMd = `---\nkind: practice\nunit: roster_mixed_unit\ntitle: Roster Mixed\n---\n\n::::question{id=q_solve type=solve difficulty=2}\n证明该等式成立。\n::::\n\n::::question{id=q_ai_wrong type=choice difficulty=2}\n2 + 2 = ?\n- [x] 4\n- [ ] 5\n::::\n\n::::question{id=q_plain_wrong type=choice difficulty=1}\n3 + 3 = ?\n- [x] 6\n- [ ] 7\n::::\n`;
+  const mixedUnit = await f.req(f.tc, '/api/teacher/import/commit', { markdown: mixedMd });
+  const mixedAsg = await f.assignment({ unitIds: [mixedUnit.unitId] });
+  f.tick('2026-11-27T10:04:00.000Z');
+  const openedMixed = await f.start(mixedAsg);
+  const bootMixed = await f.req(f.learner.cookie, `/api/kernel/runs/${openedMixed.runId}/bootstrap`);
+  for (const [idx, node] of bootMixed.spec.nodes.entries()) {
+    const val = idx === 0 ? '我的手写推导结论' : 'B';
+    await f.req(f.learner.cookie, `/api/kernel/runs/${openedMixed.runId}/commands`, {
+      kind: 'submit_delivery', operationId: randomUUID(), runId: openedMixed.runId, nodeId: node.nodeId,
+      attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+      entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: val } }],
+    });
+  }
+  f.tick('2026-11-27T10:05:00.000Z');
+  await f.submit(mixedAsg, openedMixed);
+
+  const pendingQueue = pendingMarkListDataSchema.parse(await f.req(f.tc, `/api/teacher/pending-marks?studentId=${f.learner.id}`)).marks;
+  assert.equal(pendingQueue.length, 1);
+
+  roster = studentListDataSchema.parse(await f.req(f.tc, '/api/teacher/students')).students;
+  assert.deepEqual(
+    roster.map(s => [s.displayName, s.lastActivityAt, s.pendingCount, s.inProgressLessonCount]),
+    [
+      ['Learner', '2026-11-27T10:05:00.000Z', 1, 0],
+      ['Legacy Lesson Learner', '2026-11-27T10:03:00.000Z', 0, 1],
+      ['Idle Newest', null, 0, 0],
+      ['Zero UUID Learner', null, 0, 0],
+    ],
+  );
+
+  // Manual grade drops pendingCount to 0; targeted revoke restores pendingCount to 1
+  const mark = pendingQueue[0];
+  const graded = await f.req(f.tc, `/api/kernel/runs/${mark.runId}/commands`, {
+    kind: 'record_verdict', action: 'assert', operationId: randomUUID(), runId: mark.runId,
+    target: { scope: 'slot', deliveryId: mark.deliveryId, slotId: mark.slotId, unitId: mark.targetUnitId },
+    lane: 'manual', expectedRevision: 'append_only', outcome: 'correct', score: 1,
+  });
+  roster = studentListDataSchema.parse(await f.req(f.tc, '/api/teacher/students')).students;
+  assert.equal(roster.find(s => s.id === f.learner.id).pendingCount, 0);
+
+  await f.req(f.tc, `/api/kernel/runs/${mark.runId}/commands`, {
+    kind: 'record_verdict', action: 'revoke', operationId: randomUUID(), runId: mark.runId,
+    revokedFactId: graded.fact.factId, expectedRevision: graded.fact.casRevision,
+  });
+  roster = studentListDataSchema.parse(await f.req(f.tc, '/api/teacher/students')).students;
+  assert.equal(roster.find(s => s.id === f.learner.id).pendingCount, 1);
+
+  // Submitting the lesson clears inProgressLessonCount and moves Legacy Lesson Learner to top of roster
+  const lessonBoot = await f.req(legacyCookie, `/api/kernel/runs/${lessonAttempt.runId}/bootstrap`);
+  await f.req(legacyCookie, `/api/kernel/runs/${lessonAttempt.runId}/commands`, {
+    kind: 'submit_delivery', operationId: randomUUID(), runId: lessonAttempt.runId, nodeId: lessonBoot.spec.nodes[0].nodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: 'A' } }],
+  });
+  f.tick('2026-11-27T10:08:00.000Z');
+  await f.req(legacyCookie, `/api/student/lectures/${lessonLectureId}/lesson/submit?courseId=${course.id}`, { runId: lessonAttempt.runId });
+  roster = studentListDataSchema.parse(await f.req(f.tc, '/api/teacher/students')).students;
+  assert.equal(roster[0].displayName, 'Legacy Lesson Learner');
+  assert.equal(roster[0].lastActivityAt, '2026-11-27T10:08:00.000Z');
+  assert.equal(roster[0].inProgressLessonCount, 0);
+
+  // Formal AI help task lights up hasAiHelp ONLY on the asked question in question-review
+  const records = (await f.req(f.learner.cookie, '/api/student/records')).records;
+  const mixedRecord = records.find(r => r.runId === openedMixed.runId);
+  const aiNodeId = bootMixed.spec.nodes[1].nodeId;
+  const plainNodeId = bootMixed.spec.nodes[2].nodeId;
+  await f.req(f.learner.cookie, '/api/student/ai/connections', { channel: 'mcp', isDefault: true }, 201);
+  await f.req(f.learner.cookie, '/api/student/ai/tasks', {
+    attemptId: mixedRecord.attemptId,
+    questionId: aiNodeId,
+    question: '为什么 2 + 2 不等于 5？',
+    channel: 'mcp',
+    materials: { annotation: false, draft: false, formalInk: false },
+    mutationId: 'mut_ai_help_review_1',
+  }, 201);
+
+  const review = questionReviewDataSchema.parse(
+    await f.req(f.tc, `/api/teacher/students/${f.learner.id}/question-review?kind=wrong`),
+  );
+  const aiRow = review.questions.find(q => q.questionId === aiNodeId);
+  const plainRow = review.questions.find(q => q.questionId === plainNodeId);
+  assert.ok(aiRow && plainRow);
+  assert.equal(aiRow.hasAiHelp, true);
+  assert.equal(plainRow.hasAiHelp, false);
 });

@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import type { ActorContext, Clock, NamespaceId, PrincipalId } from '@learning-kernel/core';
+import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
 import { TEACHER_SESSION_COOKIE, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   analyticsQuerySchema,
@@ -68,6 +69,7 @@ type MountTeacherPortalDeps = {
   readonly imports: ContentImportService;
   readonly media: HostMediaService;
   readonly courseLearning: () => CourseLearningService;
+  readonly cognitiveStore?: SqliteCognitiveStore;
   readonly readJsonBounded: (
     req: Request,
   ) => Promise<
@@ -534,7 +536,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     return c.json({ ok: true, data: null });
   });
 
-  mountTeacherRosterRoutes({ app, getDb, sessionStore, clock, readJsonBounded, requireTeacher });
+  mountTeacherRosterRoutes({ app, getDb, handle, sessionStore, clock, readJsonBounded, requireTeacher });
 
   app.get('/api/teacher/analytics/student/:id', async (c) => {
     const auth = requireTeacher(c);
@@ -577,7 +579,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!stu) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
     const query = questionReviewQuerySchema.safeParse(c.req.query());
     if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '逐题筛选参数无效。' }, 400);
-    const data = await buildQuestionReview(handle, db, auth.actor, stu.student_id, query.data);
+    const data = await buildQuestionReview(handle, db, auth.actor, stu.student_id, query.data, deps.cognitiveStore);
     if (data === null) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '请从第一页重新查询。' }, 400);
     return c.json({ ok: true, data });
   });

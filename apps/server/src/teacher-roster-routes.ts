@@ -2,11 +2,13 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
-import type { Clock, NamespaceId, PrincipalId } from '@learning-kernel/core';
-import { sharedMemoSchema, studentUpdateRequestSchema } from '@tutor/contract';
+import type { ActorContext, Clock, NamespaceId, PrincipalId } from '@learning-kernel/core';
+import type { RestartableOwnClassKernel } from '@ownclass/plugins';
+import { sharedMemoSchema, studentListDataSchema, studentUpdateRequestSchema } from '@tutor/contract';
 import { decryptSecret, encryptSecret, publicStudentId, toUuidLike } from './host-crypto-primitives.js';
 import { readHostMemoMetadata } from './host-memo-store.js';
 import { ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
+import { projectNamespaceRuns } from './kernel-read-projections.js';
 import { readHostMemoPresentation } from './memo-media-service.js';
 import { hashHostPassword } from './password-auth.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
@@ -99,7 +101,7 @@ function formatTeacherStudent(
   }
   const linkToken = meta.linkTokenEnc ? (decryptSecret(meta.linkTokenEnc) ?? '') : '';
   return {
-    id: toUuidLike(r.student_id),
+    id: publicStudentId(r.student_id),
     studentId: r.student_id,
     displayName: r.display_name,
     loginName: meta.loginName ?? legacyLoginName ?? r.display_name,
@@ -116,6 +118,7 @@ function formatTeacherStudent(
 type TeacherRosterAuth =
   | {
       readonly ok: true;
+      readonly actor: ActorContext;
       readonly namespaceId: NamespaceId;
       readonly principalId: PrincipalId;
       readonly isPersonalAccount: boolean;
@@ -125,6 +128,7 @@ type TeacherRosterAuth =
 type MountTeacherRosterDeps = {
   readonly app: Hono;
   readonly getDb: () => Database.Database;
+  readonly handle: RestartableOwnClassKernel;
   readonly sessionStore: SqliteSessionStore;
   readonly clock: Clock;
   readonly readJsonBounded: (
@@ -137,9 +141,9 @@ type MountTeacherRosterDeps = {
 };
 
 export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
-  const { app, getDb, sessionStore, clock, readJsonBounded, requireTeacher } = deps;
+  const { app, getDb, handle, sessionStore, clock, readJsonBounded, requireTeacher } = deps;
 
-  app.get('/api/teacher/students', (c) => {
+  app.get('/api/teacher/students', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
@@ -148,9 +152,54 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
     const rows = db
       .prepare('SELECT student_id, display_name, created_at FROM host_students WHERE namespace_id = ? ORDER BY created_at DESC')
       .all(auth.namespaceId) as Array<{ student_id: string; display_name: string; created_at: string }>;
+    const projection = await projectNamespaceRuns(handle, db, auth.actor);
+    const hasLessonSources = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_course_attempt_sources'").get(),
+    );
+    const lessonRunIds = new Set(
+      hasLessonSources
+        ? z
+            .array(z.object({ run_id: z.string() }))
+            .parse(db.prepare('SELECT run_id FROM host_course_attempt_sources WHERE namespace_id = ?').all(auth.namespaceId))
+            .map((row) => row.run_id)
+        : [],
+    );
+    const pendingByStudent = new Map<string, number>();
+    for (const mark of projection.pendingMarks) {
+      pendingByStudent.set(mark.studentId, (pendingByStudent.get(mark.studentId) ?? 0) + 1);
+    }
+    const lastActivityByStudent = new Map<string, string>();
+    const inProgressLessonByStudent = new Map<string, number>();
+    for (const attempt of projection.attempts) {
+      const activityAt = attempt.submittedAt ?? attempt.createdAt;
+      const prev = lastActivityByStudent.get(attempt.studentId);
+      if (prev === undefined || Date.parse(activityAt) > Date.parse(prev) || (Date.parse(activityAt) === Date.parse(prev) && activityAt > prev)) {
+        lastActivityByStudent.set(attempt.studentId, activityAt);
+      }
+      if (attempt.status === 'draft' && lessonRunIds.has(attempt.runId)) {
+        inProgressLessonByStudent.set(attempt.studentId, (inProgressLessonByStudent.get(attempt.studentId) ?? 0) + 1);
+      }
+    }
     const students = rows
-      .map((r) => formatTeacherStudent(db, auth.namespaceId, r))
-      .filter((s) => includeArchived || !s.archived);
+      .map((r) => ({
+        ...formatTeacherStudent(db, auth.namespaceId, r),
+        lastActivityAt: lastActivityByStudent.get(r.student_id) ?? null,
+        pendingCount: pendingByStudent.get(r.student_id) ?? 0,
+        inProgressLessonCount: inProgressLessonByStudent.get(r.student_id) ?? 0,
+      }))
+      .filter((s) => includeArchived || !s.archived)
+      .sort((a, b) => {
+        if (a.lastActivityAt !== null && b.lastActivityAt === null) return -1;
+        if (a.lastActivityAt === null && b.lastActivityAt !== null) return 1;
+        if (a.lastActivityAt !== null && b.lastActivityAt !== null) {
+          const actDiff = Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt);
+          if (actDiff !== 0) return actDiff;
+        }
+        const createdDiff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+        if (createdDiff !== 0) return createdDiff;
+        return a.id.localeCompare(b.id);
+      });
+    studentListDataSchema.parse({ students });
     return c.json({ ok: true, data: { students } });
   });
 

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { ActorContext } from '@learning-kernel/core';
+import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   ANALYTICS_WRONG_ANSWER_TOP_N,
@@ -27,6 +28,7 @@ import {
   type StudentAnswer,
   type TeacherAttemptListQuery,
 } from '@tutor/contract';
+import { loadStudentAiHelpKeys } from './analytics-lecture-telemetry.js';
 import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 import { hasQuestionCorrection } from './host-question-learning.js';
 import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
@@ -472,6 +474,7 @@ const reviewCursorSchema = z.tuple([z.string(), z.string(), z.string()]);
 
 export async function buildQuestionReview(
   handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, studentId: string, query: QuestionReviewQuery,
+  cognitiveStore?: SqliteCognitiveStore,
 ) {
   const { kind, courseId, from, to, limit, cursor } = query;
   const scope = crypto.createHash('sha256').update(JSON.stringify([actor.namespaceId, studentId, kind, courseId, from, to])).digest('hex');
@@ -484,6 +487,7 @@ export async function buildQuestionReview(
       after = { lastAt, key };
     } catch { return null; }
   }
+  const aiHelpKeys = loadStudentAiHelpKeys(handle, cognitiveStore, actor.namespaceId, studentId);
   const { attempts } = await projectNamespaceRuns(handle, db, actor, studentId);
   const bySource = new Map<string, { key: string; row: z.infer<typeof questionReviewDataSchema>['questions'][number] }>();
   for (const attempt of attempts) {
@@ -506,10 +510,11 @@ export async function buildQuestionReview(
         continue;
       }
       const { type, difficulty, knowledge, stemMd } = q.question;
+      const attemptId = runIdToUuid(attempt.runId);
       bySource.set(q.questionKey, { key: q.questionKey, row: {
-        questionId: q.nodeId, attemptId: runIdToUuid(attempt.runId), type, difficulty, knowledge,
+        questionId: q.nodeId, attemptId, type, difficulty, knowledge,
         stemMd: [...stemMd].slice(0, 120).join(''), finalCorrect, effectiveVerdict,
-        studentFlag, hasCorrection, hasAiHelp: false, redoCount: 0, lastAt,
+        studentFlag, hasCorrection, hasAiHelp: aiHelpKeys.has(`${attemptId}:${q.nodeId}`), redoCount: 0, lastAt,
       } });
     }
   }
