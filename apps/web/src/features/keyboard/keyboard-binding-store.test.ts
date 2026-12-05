@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, expect, it, vi } from "vitest";
 import { act, renderHook } from "@/test/render-with-portal";
 import {

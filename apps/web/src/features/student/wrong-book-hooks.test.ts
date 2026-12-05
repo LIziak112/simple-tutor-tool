@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import { selectStudentTodayFocus } from "./select-student-today-focus";
 import { resolveWrongPracticeHref } from "./use-wrong-practice-launcher";

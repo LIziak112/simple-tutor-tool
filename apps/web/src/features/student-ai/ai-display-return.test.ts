@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { expect, it } from "vitest";
 import { testPortalRoutes } from "@/test/portal-fixture";
 import { aiDisplayReturnTo } from "./ai-display-return";

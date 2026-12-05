@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { createStore, set } from "idb-keyval";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { idbKVBackend } from "./kv-backend";

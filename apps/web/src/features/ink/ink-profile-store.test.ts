@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { DEFAULT_INK_PROFILE_CONFIG } from "@tutor/contract";
 import { expect, it } from "vitest";
 import {

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@/test/render-with-portal";
 import { useVoiceRecorder, type VoiceRecording } from "./use-voice-recorder";

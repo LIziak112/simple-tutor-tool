@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { Attachment, Memo } from "@tutor/contract";
 import {
   MEMO_OUTBOX_ACCOUNT_CHANGED,

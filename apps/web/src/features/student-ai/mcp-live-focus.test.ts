@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { MCP_LIVE_FOCUS_HEARTBEAT_MS } from "@tutor/contract";
 import { expect, it, vi } from "vitest";
 import { createMcpLiveFocusReporter } from "./mcp-live-focus";

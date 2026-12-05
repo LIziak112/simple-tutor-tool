@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { MEMO_STALE_UPLOAD, type LearningContext, type Memo } from "@tutor/contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api";

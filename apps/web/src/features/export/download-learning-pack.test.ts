@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { LearningPackExportRequest } from "@tutor/contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, downloadLearningPackApi } from "@/lib/api";

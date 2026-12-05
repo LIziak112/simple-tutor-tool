@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { AnnotationDoc } from "@tutor/contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {

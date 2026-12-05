@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { gunzipSync } from "node:zlib";
 import type { NoteVersionReceipt } from "@tutor/contract";
 import { noteDocSchema } from "@tutor/contract";

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import * as contract from "@tutor/contract";
 import { listDirectives, tipDirective } from "@tutor/contract";
 import { createElement } from "react";

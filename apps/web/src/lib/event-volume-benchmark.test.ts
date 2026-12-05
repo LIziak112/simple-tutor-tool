@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { AttemptEvent, LectureEvent } from "@tutor/contract";
 import { describe, expect, it } from "vitest";
 import {

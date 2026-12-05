@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { NoteBackground } from "@tutor/contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { WrongQuestionCard } from "@tutor/contract";
 import { describe, expect, it } from "vitest";
 import {

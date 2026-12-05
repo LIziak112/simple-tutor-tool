@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { NoteDoc, NoteImageMeta } from "@tutor/contract";
 import { noteDocSchema } from "@tutor/contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";

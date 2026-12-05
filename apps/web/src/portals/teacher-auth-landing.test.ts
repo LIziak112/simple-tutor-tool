@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { QueryClient } from "@tanstack/react-query";
 import type { TeacherInfo } from "@tutor/contract";
 import { afterEach, expect, it, vi } from "vitest";

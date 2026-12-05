@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchStudentsApi } from "@/lib/api";
 import { testClientServices, testPortalRoutes } from "@/test/portal-fixture";

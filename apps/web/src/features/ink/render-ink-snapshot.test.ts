@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { InkDoc } from "@tutor/contract";
 import { expect, it, vi } from "vitest";
 import { renderNotePage } from "@/features/notes/render-note";

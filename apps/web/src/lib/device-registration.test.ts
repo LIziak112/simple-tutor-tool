@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { DEVICE_ID_HEADER, DEVICE_INFO_HEADER } from "@tutor/contract";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createDeviceFetch, currentDevice } from "./device-registration";

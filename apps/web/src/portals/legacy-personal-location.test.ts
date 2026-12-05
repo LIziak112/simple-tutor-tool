@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { createRoutesFromChildren, matchRoutes } from "react-router";
 import { expect, it } from "vitest";
 import {

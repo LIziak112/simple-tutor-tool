@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types";
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import type { ReactElement } from "react";
