@@ -119,4 +119,72 @@ describe("teacher grading route focus target", () => {
     expect(document.getElementById(`grade-${secondId}`)).not.toHaveFocus();
     expect(scroll).not.toHaveBeenCalled();
   });
+
+  it("resolves UUID attemptId directly via detail.runId without fetching /api/teacher/attempts list", async () => {
+    const attemptId = "0199aaaa-2222-4333-8444-555566667777";
+    const detailRunId = "run_beyond_page_50";
+    const requestedPaths: string[] = [];
+
+    vi.stubGlobal("fetch", async (input: string) => {
+      const { pathname } = new URL(input, "http://localhost");
+      requestedPaths.push(pathname);
+      if (pathname === `/api/teacher/attempts/${attemptId}`) {
+        return Response.json({
+          ok: true,
+          data: {
+            sourceType: "course",
+            courseId: "0199aaaa-9999-4888-8777-666655554444",
+            courseName: "初一数学",
+            assignmentId: null,
+            assignmentTitle: null,
+            unitId: "u_1",
+            unitTitle: "有理数",
+            attemptNo: 1,
+            runId: detailRunId,
+            attemptId,
+            studentId: "0199aaaa-1111-4222-8333-444455556666",
+            studentName: "李华",
+            status: "submitted",
+            scoreAuto: null,
+            scoreFinal: null,
+            correctCount: 0,
+            wrongCount: 0,
+            notDoneCount: 0,
+            pendingCount: 1,
+            startedAt: submittedAt,
+            submittedAt,
+            activeSec: 30,
+            questions: [],
+          },
+        });
+      }
+      if (pathname === `/api/kernel/runs/${detailRunId}/bootstrap`) {
+        return Response.json({
+          ok: true,
+          value: {
+            runId: detailRunId,
+            spec: {
+              nodes: [{ nodeId: firstId, materialRefs: [], slots: [{ slotId: "response", itemRef: { itemId: firstId, version: "1.0.0" } }] }],
+            },
+            publicItems: [{
+              itemId: firstId, version: "1.0.0", kind: "ownclass.question.choice",
+              publicPayload: { ...question, id: "q1", options: ["A", "B"], hintCount: 0 },
+            }],
+            initialView: {
+              runId: detailRunId,
+              nodes: { [firstId]: { allowedCommands: [], feedback: { verdictFields: { outcome: "incorrect" } } } },
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected request: ${pathname}`);
+    });
+
+    renderRoute(`/t/data/attempts/${attemptId}`);
+    await screen.findByRole("navigation", { name: "批改目录" });
+    expect(requestedPaths).toEqual([
+      `/api/teacher/attempts/${attemptId}`,
+      `/api/kernel/runs/${detailRunId}/bootstrap`,
+    ]);
+  });
 });

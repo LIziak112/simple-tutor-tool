@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { markRequestSchema, pendingMarkCardSchema, pendingMarkListQuerySchema, TEACHER_COMMENT_MAX, teacherAttemptCardSchema, teacherAttemptDetailDataSchema, teacherAttemptDetailQuestionSchema, teacherAttemptErrorCodeSchema, teacherAttemptListQuerySchema } from "./teacher-attempt-api.ts";
+import {
+  markRequestSchema,
+  pendingMarkCardSchema,
+  pendingMarkListQuerySchema,
+  TEACHER_COMMENT_MAX,
+  teacherAttemptCardSchema,
+  teacherAttemptDetailDataSchema,
+  teacherAttemptDetailQuestionSchema,
+  teacherAttemptErrorCodeSchema,
+  teacherAttemptListQuerySchema,
+} from "./teacher-attempt-api.ts";
 import { teacherMarkErrorCodeSchema } from "./teacher-mark-errors.ts";
 
 /**
@@ -230,7 +240,7 @@ describe("teacherAttemptDetailQuestionSchema（D7：draft 不带答案详解）"
 });
 
 describe("teacherAttemptDetailDataSchema（详情头）", () => {
-  it("接受完整详情（含逐题数组与计数）", () => {
+  it("接受完整详情并保留 V3 runId（支持超 50 份作答时直接定位 Kernel run）", () => {
     const parsed = teacherAttemptDetailDataSchema.safeParse({
       sourceType: "assignment",
       courseId: UUID,
@@ -240,6 +250,7 @@ describe("teacherAttemptDetailDataSchema（详情头）", () => {
       unitId: null,
       unitTitle: null,
       attemptNo: 1,
+      runId: "run_detail_51",
       attemptId: UUID,
       studentId: UUID,
       studentName: "小明",
@@ -256,6 +267,7 @@ describe("teacherAttemptDetailDataSchema（详情头）", () => {
       questions: [],
     });
     expect(parsed.success).toBe(true);
+    expect(parsed.success && parsed.data.runId).toBe("run_detail_51");
   });
 });
 
@@ -339,7 +351,7 @@ describe("pendingMarkListQuerySchema（D4 筛选，全可选）", () => {
 });
 
 describe("pendingMarkCardSchema（待批卡片）", () => {
-  /** 合法的 course 来源待批卡片样例（手写题只写笔迹：answerText null + ink） */
+  /** 合法的 course 来源待批卡片样例（手写题只写笔迹 + Kernel 批改坐标） */
   const cardFixture = {
     sourceType: "course",
     courseId: UUID,
@@ -349,6 +361,12 @@ describe("pendingMarkCardSchema（待批卡片）", () => {
     unitId: "有理数课程练习",
     unitTitle: "有理数课程练习",
     attemptNo: 1,
+    id: "del_1:response",
+    runId: "run_course_1",
+    nodeId: "q2",
+    deliveryId: "del_1",
+    slotId: "response",
+    targetUnitId: "auto_response",
     responseId: UUID,
     attemptId: UUID,
     questionId: "有理数课程练习-2",
@@ -362,41 +380,70 @@ describe("pendingMarkCardSchema（待批卡片）", () => {
     answerText: null,
     ink: {
       inkId: UUID,
-      pngUrl: `/api/teacher/ink/${UUID}.png`,
+      pngUrl: `/api/kernel/artifacts/ownclass.ink/ink_1/1?runId=run_course_1&nodeId=q2&format=png`,
+      documentUrl: `/api/kernel/artifacts/ownclass.ink/ink_1/1?runId=run_course_1&nodeId=q2`,
       hasStrokes: true,
     },
+    hasScratch: false,
+    scratchEvidence: { state: "none" as const },
     activeSec: null,
     hintsUsed: 0,
     changeCount: 0,
     submittedAt: "2026-09-28T10:20:00.000Z",
   };
 
-  it("接受 course 来源手写题卡片；多余字段被剥离", () => {
-    const parsed = pendingMarkCardSchema.safeParse(cardFixture);
+  it("接受 course 来源手写题卡片并完整保留 Kernel 坐标与演算纸状态；多余字段被剥离", () => {
+    const parsed = pendingMarkCardSchema.safeParse({
+      ...cardFixture,
+      teacherId: "secret",
+    });
     expect(parsed.success).toBe(true);
-    expect(parsed.success && "teacherId" in parsed.data).toBe(false);
+    if (!parsed.success) return;
+    expect("teacherId" in parsed.data).toBe(false);
+    expect(parsed.data.unitId).toBe("有理数课程练习");
+    expect(parsed.data.runId).toBe("run_course_1");
+    expect(parsed.data.deliveryId).toBe("del_1");
+    expect(parsed.data.slotId).toBe("response");
+    expect(parsed.data.targetUnitId).toBe("auto_response");
+    expect(parsed.data.scratchEvidence).toEqual({ state: "none" });
   });
 
-  it("接受 assignment 来源卡片（带参考答案/选项/答案文本/无笔迹）", () => {
-    expect(
-      pendingMarkCardSchema.safeParse({
-        ...cardFixture,
-        sourceType: "assignment",
-        assignmentId: UUID,
-        assignmentTitle: "第一周作业",
-        unitId: null,
-        unitTitle: null,
-        attemptNo: 1,
-        type: "multi",
-        options: ["$1$", "$-2$", "$3$"],
-        answers: { kind: "multi", indexes: [0, 2] },
-        answerText: "A、C",
-        ink: null,
-        activeSec: 120,
-        hintsUsed: 1,
-        changeCount: 2,
-      }).success,
-    ).toBe(true);
+  it("接受 assignment 来源卡片（unitId 保持为 null，不与 targetUnitId 冲突；支持 frozen 演算纸）", () => {
+    const parsed = pendingMarkCardSchema.safeParse({
+      ...cardFixture,
+      sourceType: "assignment",
+      assignmentId: UUID,
+      assignmentTitle: "第一周作业",
+      unitId: null,
+      unitTitle: null,
+      attemptNo: 1,
+      type: "multi",
+      options: ["$1$", "$-2$", "$3$"],
+      answers: { kind: "multi", indexes: [0, 2] },
+      answerText: "A、C",
+      ink: null,
+      hasScratch: true,
+      scratchEvidence: {
+        state: "frozen",
+        versionId: "ver_1",
+        revision: 1,
+        bodySha256: "a".repeat(64),
+        document: {
+          version: 1,
+          paperHeightLogical: 400,
+          background: "grid",
+          ink: { width: 1000, strokes: [] },
+        },
+      },
+      activeSec: 120,
+      hintsUsed: 1,
+      changeCount: 2,
+    });
+    expect(parsed.success).toBe(true);
+    expect(parsed.success && parsed.data.unitId).toBeNull();
+    expect(parsed.success && parsed.data.targetUnitId).toBe("auto_response");
+    expect(parsed.success && parsed.data.hasScratch).toBe(true);
+    expect(parsed.success && parsed.data.scratchEvidence?.state).toBe("frozen");
   });
 });
 

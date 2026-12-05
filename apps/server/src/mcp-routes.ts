@@ -159,7 +159,7 @@ function createServer(deps: MountMcpRoutesDeps, identity: McpIdentity) {
   if (!teacher) server.registerTool('get_question_learning_record', {
     description: '读取本人一道题的授权历次学习记录；未公布答案不会返回。需要开启实时上下文。',
     inputSchema: z.object({ questionId: z.string().min(1).max(512) }).strict(), annotations: readAnnotations,
-  }, ({ questionId }) => guarded(async () => studentNotebookQuestion(await learning(), questionId)));
+  }, ({ questionId }) => guarded(async () => studentNotebookQuestion(deps.handle, deps.getDb(), actor, await learning(), questionId)));
   if (!teacher) {
     server.registerTool('create_wrong_practice', {
       description: '从本人已公布的错题冻结快照创建新的练习。questionIds 使用 source_ 标识；operationId 为重试固定 UUID；label 为组卷说明。需要开启实时上下文，不修改已有成绩。',

@@ -1,17 +1,13 @@
 import { useQueryClient } from "@tanstack/react-query";
 import type { PendingMarkCard } from "@tutor/contract";
-import { TEACHER_COMMENT_MAX } from "@tutor/contract";
-import { displayStemMd } from "@tutor/md-dsl";
 import { cn } from "cn";
 import {
   Check,
   Clock3,
-  Lightbulb,
   PenLine,
   RotateCcw,
   TriangleAlert,
   Undo2,
-  X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
@@ -21,7 +17,6 @@ import { LoadingSkeleton } from "@/components/patterns/LoadingSkeleton";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { SplitWorkbench } from "@/components/shell/SplitWorkbench";
-import { SourceBadge } from "@/components/source-badge";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -30,39 +25,29 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import {
-  attemptRoundLabel,
-  formatReferenceAnswers,
-  HANDWRITTEN_TYPES,
-  letterOf,
-  QUESTION_TYPE_BADGE_CLASS,
-  QUESTION_TYPE_LABELS,
-} from "@/features/question-display/answer-format";
 import { useTeacherAssignments } from "@/features/assignments/assignment-queries";
-import { responseTimeLabel } from "@/features/question-display/attempt-time-label";
 import { useTeacherCourses } from "@/features/courses/course-queries";
-import { RichMarkdown } from "@/features/markdown/RichMarkdown";
-import { NoteOriginalView } from "@/features/notes/NoteOriginalView";
+import { QUESTION_TYPE_LABELS } from "@/features/question-display/answer-format";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import { useStudents } from "@/features/students/student-queries";
-import { sourceContextOf } from "@/features/teacher-grading/attempt-views";
-import { InkLightbox } from "@/features/teacher-grading/InkLightbox";
 import {
   type PendingMarkListParams,
-  useMarkResponse,
+  useAssertPendingMark,
   usePendingMarks,
+  useRevokePendingMark,
 } from "@/features/teacher-grading/mark-queries";
-import { formatCnTime } from "@/lib/time";
+import { PendingMarkCardPanel } from "@/features/teacher-grading/PendingMarkCardPanel";
 
 interface UndoSnapshot {
-  card: PendingMarkCard;
-  index: number;
-  comment: string | null;
+  readonly card: PendingMarkCard;
+  readonly index: number;
+  readonly draftComment: string;
+  readonly factId: string;
+  readonly casRevision: number;
 }
 
-function normalizeComment(raw: string): string | null {
-  const trimmed = raw.trim();
-  return trimmed === "" ? null : trimmed;
+function cardKeyOf(card: PendingMarkCard): string {
+  return card.id ?? `${card.deliveryId}:${card.slotId}`;
 }
 
 function ShortcutHints() {
@@ -71,7 +56,6 @@ function ShortcutHints() {
     { keys: ["K"], label: "上一题" },
     { keys: ["1"], label: "标对" },
     { keys: ["2"], label: "标错" },
-    { keys: ["0"], label: "清除判定" },
     { keys: ["U"], label: "撤销上一题" },
   ] as const;
   return (
@@ -107,19 +91,19 @@ function QueueFilters({
   onPatch,
   onReset,
 }: {
-  courseId: string | null;
-  assignmentId: string | null;
-  studentId: string | null;
-  courses: { id: string; title: string }[];
-  assignments: { id: string; title: string }[];
-  students: { id: string; displayName: string }[];
-  listsPending: boolean;
-  onPatch: (patch: {
+  readonly courseId: string | null;
+  readonly assignmentId: string | null;
+  readonly studentId: string | null;
+  readonly courses: { id: string; title: string }[];
+  readonly assignments: { id: string; title: string }[];
+  readonly students: { id: string; displayName: string }[];
+  readonly listsPending: boolean;
+  readonly onPatch: (patch: {
     courseId?: string | null;
     assignmentId?: string | null;
     studentId?: string | null;
   }) => void;
-  onReset: () => void;
+  readonly onReset: () => void;
 }) {
   const hasFilter =
     courseId !== null || assignmentId !== null || studentId !== null;
@@ -232,303 +216,8 @@ function QueueFilters({
   );
 }
 
-function QueueInkThumbnail({
-  card,
-  onZoomChange,
-}: {
-  card: PendingMarkCard;
-  onZoomChange: (zoomed: boolean) => void;
-}) {
-  const ink = card.ink;
-  const zoomTriggerRef = useRef<HTMLButtonElement>(null);
-  const [zoomed, setZoomed] = useState(false);
-  const [unavailableUrl, setUnavailableUrl] = useState<string>();
-  const [loaded, setLoaded] = useState<{ source: string; url: string }>();
-  const protectedUrl = ink?.pngUrl.startsWith('/api/kernel/artifacts/ownclass.ink/') ? ink.pngUrl : undefined;
-  useEffect(() => {
-    if (!protectedUrl) return;
-    const controller = new AbortController();
-    let objectUrl: string | undefined;
-    void fetch(protectedUrl, { credentials: 'include', headers: { 'x-portal': 'teacher' }, signal: controller.signal })
-      .then(response => {
-        if (!response.ok || response.headers.get('content-type') !== 'image/png') throw new Error('Handwriting image unavailable');
-        return response.blob();
-      })
-      .then(blob => {
-        if (controller.signal.aborted) return;
-        objectUrl = URL.createObjectURL(blob);
-        setLoaded({ source: protectedUrl, url: objectUrl });
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setUnavailableUrl(protectedUrl);
-      });
-    return () => {
-      controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [protectedUrl]);
-  const pngUrl = protectedUrl === undefined ? ink?.pngUrl : loaded?.source === protectedUrl ? loaded.url : undefined;
-  if (!ink || unavailableUrl === ink.pngUrl || !pngUrl) return null;
-  return (
-    <div className="flex flex-col gap-1.5">
-      <p className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-muted-foreground">
-        <PenLine aria-hidden className="size-3.5" />
-        手写笔迹
-        {!ink.hasStrokes && (
-          <span className="rounded bg-muted px-1.5 py-0.5 text-xs">
-            有笔迹记录但无笔画
-          </span>
-        )}
-      </p>
-      <button
-        ref={zoomTriggerRef}
-        type="button"
-        className="min-h-11 w-full rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        aria-label={`放大查看 ${card.studentName} 这道题的手写笔迹`}
-        onClick={() => {
-          setZoomed(true);
-          onZoomChange(true);
-        }}
-      >
-        <img
-          src={pngUrl}
-          alt={`${card.studentName} 这道题的手写笔迹`}
-          loading="lazy"
-          className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--paper-surface,#F1EFE9)]"
-          onError={() => setUnavailableUrl(ink.pngUrl)}
-        />
-      </button>
-      {zoomed && (
-        <InkLightbox
-          pngUrl={pngUrl}
-          alt={`${card.studentName} 这道题的手写笔迹`}
-          triggerRef={zoomTriggerRef}
-          onClose={() => {
-            setZoomed(false);
-            onZoomChange(false);
-          }}
-        />
-      )}
-    </div>
-  );
-}
-
-/** 单张待批卡片（v11 去眩光双栏对照批改布局） */
-function PendingCard({
-  card,
-  position,
-  commentValue,
-  markPending,
-  onCommentChange,
-  onMark,
-  onClear,
-  onSaveComment,
-  onZoomChange,
-}: {
-  card: PendingMarkCard;
-  position: { index: number; total: number };
-  commentValue: string;
-  markPending: boolean;
-  onCommentChange: (value: string) => void;
-  onMark: (mark: "correct" | "wrong") => void;
-  onClear: () => void;
-  onSaveComment: () => void;
-  onZoomChange: (zoomed: boolean) => void;
-}) {
-  return (
-    <article
-      className="flex flex-col gap-4 rounded-xl border border-[var(--border-hairline)] bg-card p-4 text-card-foreground shadow-[var(--card-shadow)] sm:p-5"
-      aria-label={`待批卡片：${card.studentName}`}
-    >
-      <header className="flex flex-col gap-1.5 border-b border-[var(--border-hairline)] pb-3">
-        <p className="flex flex-wrap items-center gap-2">
-          <span className="text-base font-semibold">{card.studentName}</span>
-          <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
-            第 {position.index} / {position.total} 张
-          </span>
-          <span className="ml-auto text-xs text-muted-foreground tabular-nums">
-            交卷：{formatCnTime(card.submittedAt)}
-          </span>
-        </p>
-        <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <SourceBadge sourceType={card.sourceType} />
-          <span className="min-w-0">{sourceContextOf(card)}</span>
-        </p>
-      </header>
-
-      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
-        <span
-          className={`rounded-md px-2 py-0.5 text-xs font-medium ${QUESTION_TYPE_BADGE_CLASS[card.type]}`}
-        >
-          {QUESTION_TYPE_LABELS[card.type]}
-        </span>
-        <span
-          role="img"
-          className="text-xs text-amber-500"
-          aria-label={`难度 ${card.difficulty} 星`}
-        >
-          {"★".repeat(card.difficulty)}
-          <span className="text-muted-foreground/50">
-            {"★".repeat(5 - card.difficulty)}
-          </span>
-        </span>
-        {card.knowledge.map((name) => (
-          <span
-            key={name}
-            className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground"
-          >
-            {name}
-          </span>
-        ))}
-      </div>
-
-      <RichMarkdown source={displayStemMd(card)} className="text-base" />
-      {card.options !== undefined && (
-        <ol className="flex flex-col gap-1.5" aria-label="选项">
-          {card.options.map((option, index) => (
-            <li
-              key={option}
-              className="flex min-h-10 items-start gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/35 px-3 py-2 text-sm"
-            >
-              <span className="mt-0.5 w-5 shrink-0 font-semibold">
-                {letterOf(index)}
-              </span>
-              <RichMarkdown
-                source={option}
-                className="min-w-0 flex-1 text-sm"
-              />
-            </li>
-          ))}
-        </ol>
-      )}
-
-      {/* v11 双栏对照：左栏学生笔迹与最终答案 vs 右栏标准答案与高速键盘批改 */}
-      <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
-        <div className="flex min-w-0 flex-col gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-3.5">
-          <p className="text-xs font-semibold text-foreground">
-            学生手写笔迹与作答
-          </p>
-
-          <QueueInkThumbnail card={card} onZoomChange={onZoomChange} />
-
-          {!HANDWRITTEN_TYPES.has(card.type) && (
-            <NoteOriginalView
-              viewer="teacher"
-              attemptId={card.attemptId}
-              questionId={card.questionId}
-              roundLabel={attemptRoundLabel(card.sourceType, card.attemptNo)}
-            />
-          )}
-
-          <div className="flex flex-wrap gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-sm">
-            <span className="shrink-0 text-muted-foreground">
-              学生最终答案：
-            </span>
-            <span
-              className={cn(
-                "font-medium",
-                card.answerText === null && "text-muted-foreground",
-              )}
-            >
-              {card.answerText === null ? "未作答（仅笔迹）" : card.answerText}
-            </span>
-          </div>
-
-          <p className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground tabular-nums">
-            <span>{responseTimeLabel(card.time)}</span>
-            <span className="flex items-center gap-1">
-              <Lightbulb aria-hidden className="size-3.5" />
-              提示 {card.hintsUsed} 次
-            </span>
-            <span>改答 {card.changeCount} 次</span>
-          </p>
-        </div>
-
-        <div className="flex min-w-0 flex-col gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-3.5">
-          <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-            标准参考答案与高速批改
-          </p>
-
-          <div className="flex min-w-0 flex-wrap gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-sm">
-            <span className="shrink-0 text-muted-foreground">参考答案：</span>
-            {card.answers === null ? (
-              <span className="font-medium">无标准答案（由你裁定）</span>
-            ) : (
-              <RichMarkdown
-                source={formatReferenceAnswers(card.answers)}
-                className="min-w-0 font-medium [&_p]:my-0"
-              />
-            )}
-          </div>
-
-          <div className="flex flex-col gap-3 rounded-lg border border-[var(--border-hairline)] bg-card p-3.5">
-            <div className="flex flex-wrap gap-2">
-              <Button
-                className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11 bg-emerald-700 px-5 text-white hover:bg-emerald-800"
-                disabled={markPending}
-                onClick={() => onMark("correct")}
-              >
-                <Check aria-hidden />
-                标对（1）
-              </Button>
-              <Button
-                variant="destructive"
-                className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11 px-5"
-                disabled={markPending}
-                onClick={() => onMark("wrong")}
-              >
-                <X aria-hidden />
-                标错（2）
-              </Button>
-              <Button
-                variant="outline"
-                className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11"
-                disabled={markPending}
-                onClick={onClear}
-              >
-                清除判定（0）
-              </Button>
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <label
-                htmlFor="pending-comment-input"
-                className="text-xs text-muted-foreground"
-              >
-                评语（标对 / 标错 / 清除判定时会带上当前内容一并提交）
-              </label>
-              <textarea
-                id="pending-comment-input"
-                className="min-h-20 rounded-lg border border-[var(--border-control)] bg-background px-3 py-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
-                maxLength={TEACHER_COMMENT_MAX}
-                rows={3}
-                value={commentValue}
-                placeholder="写给学生的批改评语（可不填）"
-                onChange={(e) => onCommentChange(e.target.value)}
-              />
-            </div>
-            <div className="flex flex-wrap items-center gap-3">
-              <Button
-                variant="secondary"
-                className="h-9 max-md:min-h-11 pointer-coarse:min-h-11"
-                disabled={markPending}
-                onClick={onSaveComment}
-              >
-                保存评语
-              </Button>
-              {markPending && (
-                <span className="text-xs text-muted-foreground">提交中…</span>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
-    </article>
-  );
-}
-
 export function PendingMarkQueuePage() {
   const routes = usePortalRoutes();
-
   const [searchParams, setSearchParams] = useSearchParams();
   const courseId = searchParams.get("courseId");
   const assignmentId = searchParams.get("assignmentId");
@@ -547,7 +236,9 @@ export function PendingMarkQueuePage() {
   const coursesQuery = useTeacherCourses(false);
   const assignmentsQuery = useTeacherAssignments(undefined, false);
   const studentsQuery = useStudents(true);
-  const markMutation = useMarkResponse();
+  const assertMutation = useAssertPendingMark();
+  const revokeMutation = useRevokePendingMark();
+  const queryClient = useQueryClient();
 
   const [queue, setQueue] = useState<PendingMarkCard[]>([]);
   const [total, setTotal] = useState(0);
@@ -556,13 +247,8 @@ export function PendingMarkQueuePage() {
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>(
     {},
   );
-  const [savedComments, setSavedComments] = useState<
-    Record<string, string | null>
-  >({});
   const [actionError, setActionError] = useState<string | null>(null);
   const [inkZoomed, setInkZoomed] = useState(false);
-
-  const queryClient = useQueryClient();
 
   const data = marksQuery.data;
   const [syncedParams, setSyncedParams] =
@@ -577,34 +263,42 @@ export function PendingMarkQueuePage() {
 
   const current = queue[cursor] ?? null;
   const done = total - queue.length;
-  const commentOf = (responseId: string): string =>
-    commentDrafts[responseId] ?? "";
+  const commentOf = (key: string): string => commentDrafts[key] ?? "";
+  const canUndo =
+    undoState !== null && !assertMutation.isPending && !revokeMutation.isPending;
 
-  function runMark(
-    card: PendingMarkCard,
-    request: { mark: "correct" | "wrong" | null; comment: string },
-    options: { removal: boolean; removeIndex: number; undo?: UndoSnapshot },
-  ): void {
-    if (options.removal) {
-      setQueue((prev) =>
-        prev.filter((item) => item.responseId !== card.responseId),
-      );
-      setCursor((prev) => Math.min(prev, Math.max(0, queue.length - 2)));
-      if (options.undo !== undefined) setUndoState(options.undo);
+  function gradeCurrent(mark: "correct" | "wrong"): void {
+    const card = current;
+    if (card === null || assertMutation.isPending || revokeMutation.isPending) {
+      return;
     }
-    markMutation.mutate(
+    const key = cardKeyOf(card);
+    const removeIndex = cursor;
+    const submittedDraft = commentOf(key);
+
+    setUndoState(null);
+    setQueue((prev) => prev.filter((item) => cardKeyOf(item) !== key));
+    setCursor((prev) => Math.min(prev, Math.max(0, queue.length - 2)));
+
+    assertMutation.mutate(
       {
-        responseId: card.responseId,
-        mark: request.mark,
-        comment: request.comment,
+        runId: card.runId,
+        deliveryId: card.deliveryId,
+        slotId: card.slotId,
+        targetUnitId: card.targetUnitId,
+        mark,
+        comment: submittedDraft,
       },
       {
-        onSuccess: () => {
+        onSuccess: (receipt) => {
           setActionError(null);
-          setSavedComments((prev) => ({
-            ...prev,
-            [card.responseId]: normalizeComment(request.comment),
-          }));
+          setUndoState({
+            card,
+            index: removeIndex,
+            draftComment: submittedDraft,
+            factId: receipt.factId,
+            casRevision: receipt.casRevision,
+          });
         },
         onError: (err: Error) => {
           setActionError(
@@ -612,82 +306,55 @@ export function PendingMarkQueuePage() {
               err instanceof Error ? err.message : "网络异常，请重试"
             }`,
           );
-          if (options.removal) {
-            setQueue((prev) => {
-              const index = Math.min(options.removeIndex, prev.length);
-              const next = [...prev];
-              next.splice(index, 0, card);
-              return next;
-            });
-            setCursor(
-              Math.min(options.removeIndex, Math.max(0, queue.length - 1)),
-            );
-            if (options.undo !== undefined) setUndoState(null);
-          }
+          setQueue((prev) => {
+            const index = Math.min(removeIndex, prev.length);
+            const next = [...prev];
+            next.splice(index, 0, card);
+            return next;
+          });
+          setCursor(Math.min(removeIndex, Math.max(0, queue.length - 1)));
+          setUndoState(null);
         },
       },
     );
   }
 
-  function gradeCurrent(mark: "correct" | "wrong"): void {
-    const card = current;
-    if (card === null) return;
-    const snapshot: UndoSnapshot = {
-      card,
-      index: cursor,
-      comment: savedComments[card.responseId] ?? null,
-    };
-    runMark(
-      card,
-      { mark, comment: commentOf(card.responseId) },
-      { removal: true, removeIndex: cursor, undo: snapshot },
-    );
-  }
-
-  function clearCurrent(): void {
-    const card = current;
-    if (card === null) return;
-    runMark(
-      card,
-      { mark: null, comment: commentOf(card.responseId) },
-      { removal: false, removeIndex: cursor },
-    );
-  }
-
-  function saveComment(): void {
-    clearCurrent();
-  }
-
   function undoLast(): void {
-    if (undoState === null) return;
-    const { card, index, comment } = undoState;
+    if (
+      undoState === null ||
+      assertMutation.isPending ||
+      revokeMutation.isPending
+    ) {
+      return;
+    }
+    const snapshot = undoState;
+    const key = cardKeyOf(snapshot.card);
     setUndoState(null);
     setQueue((prev) => {
-      const at = Math.min(index, prev.length);
+      const at = Math.min(snapshot.index, prev.length);
       const next = [...prev];
-      next.splice(at, 0, card);
+      next.splice(at, 0, snapshot.card);
       return next;
     });
-    setCursor(Math.min(index, queue.length));
-    markMutation.mutate(
-      { responseId: card.responseId, mark: null, comment },
+    setCursor(Math.min(snapshot.index, queue.length));
+    setCommentDrafts((prev) => ({ ...prev, [key]: snapshot.draftComment }));
+
+    revokeMutation.mutate(
+      {
+        runId: snapshot.card.runId,
+        revokedFactId: snapshot.factId,
+        expectedRevision: snapshot.casRevision,
+      },
       {
         onSuccess: () => {
           setActionError(null);
-          setSavedComments((prev) => ({ ...prev, [card.responseId]: comment }));
-          setCommentDrafts((prev) => ({
-            ...prev,
-            [card.responseId]: comment ?? "",
-          }));
         },
         onError: (err: Error) => {
           setActionError(
             `撤销未成功：${err instanceof Error ? err.message : "网络异常，请重试"}`,
           );
-          setQueue((prev) =>
-            prev.filter((item) => item.responseId !== card.responseId),
-          );
-          setUndoState({ card, index, comment });
+          setQueue((prev) => prev.filter((item) => cardKeyOf(item) !== key));
+          setUndoState(snapshot);
         },
       },
     );
@@ -730,9 +397,6 @@ export function PendingMarkQueuePage() {
       case "2":
         gradeCurrent("wrong");
         break;
-      case "0":
-        clearCurrent();
-        break;
       case "u":
         undoLast();
         break;
@@ -764,10 +428,6 @@ export function PendingMarkQueuePage() {
     });
   }
 
-  function resetFilters(): void {
-    applyPatch({ courseId: null, assignmentId: null, studentId: null });
-  }
-
   return (
     <PageShellContainer as="section" width="wide" className="gap-5">
       <PageHeader
@@ -787,7 +447,7 @@ export function PendingMarkQueuePage() {
           <Button
             variant="outline"
             className="h-9 max-md:min-h-11 pointer-coarse:min-h-11"
-            disabled={undoState === null}
+            disabled={!canUndo}
             onClick={undoLast}
           >
             <Undo2 aria-hidden />
@@ -802,7 +462,10 @@ export function PendingMarkQueuePage() {
           <div className="space-y-3">
             <div className="rounded-xl border border-[var(--border-hairline)] bg-card p-4 shadow-[var(--card-shadow)]">
               <div className="flex items-baseline justify-between gap-2">
-                <p aria-live="polite" className="text-xs font-semibold text-foreground">
+                <p
+                  aria-live="polite"
+                  className="text-xs font-semibold text-foreground"
+                >
                   批改进度{" "}
                   <span
                     data-testid="mark-progress"
@@ -827,7 +490,7 @@ export function PendingMarkQueuePage() {
                   <div className="flex max-h-48 flex-col gap-1 overflow-y-auto">
                     {queue.map((item, idx) => (
                       <button
-                        key={item.responseId}
+                        key={cardKeyOf(item)}
                         type="button"
                         onClick={() => setCursor(idx)}
                         className={cn(
@@ -879,7 +542,9 @@ export function PendingMarkQueuePage() {
               studentsQuery.isPending
             }
             onPatch={applyPatch}
-            onReset={resetFilters}
+            onReset={() =>
+              applyPatch({ courseId: null, assignmentId: null, studentId: null })
+            }
           />
 
           {actionError !== null ? (
@@ -921,7 +586,7 @@ export function PendingMarkQueuePage() {
                   icon={Check}
                   title="本组待批题已全部批完"
                   description={`共 ${total} 题，批改进度 ${done}/${total}${
-                    undoState !== null ? "；如需改回，可按 U 撤销上一题。" : ""
+                    canUndo ? "；如需改回，可按 U 撤销上一题。" : ""
                   }`}
                   action={
                     <Button variant="outline" className="min-h-11" asChild>
@@ -931,24 +596,23 @@ export function PendingMarkQueuePage() {
                 />
               )
             ) : (
-              <PendingCard
-                key={current.responseId}
+              <PendingMarkCardPanel
+                key={cardKeyOf(current)}
                 card={current}
                 position={{ index: cursor + 1, total: queue.length }}
-                commentValue={commentOf(current.responseId)}
+                commentValue={commentOf(cardKeyOf(current))}
                 markPending={
-                  markMutation.isPending &&
-                  markMutation.variables?.responseId === current.responseId
+                  assertMutation.isPending &&
+                  assertMutation.variables?.deliveryId === current.deliveryId &&
+                  assertMutation.variables?.slotId === current.slotId
                 }
                 onCommentChange={(value) =>
                   setCommentDrafts((prev) => ({
                     ...prev,
-                    [current.responseId]: value,
+                    [cardKeyOf(current)]: value,
                   }))
                 }
                 onMark={gradeCurrent}
-                onClear={clearCurrent}
-                onSaveComment={saveComment}
                 onZoomChange={setInkZoomed}
               />
             )

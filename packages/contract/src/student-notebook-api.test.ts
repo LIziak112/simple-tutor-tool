@@ -129,11 +129,30 @@ describe("studentNotebookData：轮次聚合形状", () => {
     expect(parsed.rounds).toEqual([]);
   });
 
-  it("多轮完整形态通过：第二轮含 supplement 与 evidence=null（missing 交卷）", () => {
+  it("多轮完整形态通过：支持 V3 scratchEvidence 与 correctionNote（缺省/null 亦合法）", () => {
     const parsed = studentNotebookDataSchema.parse({
       questionId: "p4-q7",
       rounds: [
-        ROUND_BASE,
+        {
+          ...ROUND_BASE,
+          scratchEvidence: {
+            state: "frozen",
+            versionId: "ver_1",
+            revision: 1,
+            bodySha256: "b".repeat(64),
+            document: {
+              version: 1,
+              paperHeightLogical: 400,
+              background: "grid",
+              ink: { width: 1000, strokes: [] },
+            },
+          },
+          correctionNote: {
+            text: "移项要变号。",
+            revision: 2,
+            updatedAt: "2026-10-07T04:00:00.000Z",
+          },
+        },
         {
           attemptId: "55555555-5555-4555-8555-555555555555",
           sourceType: "wrong",
@@ -150,6 +169,7 @@ describe("studentNotebookData：轮次聚合形状", () => {
             versionId: null,
             recordedAt: "2026-10-07T05:00:00.000Z",
           },
+          correctionNote: null,
           corrections: [],
           supplements: [SUPPLEMENT],
           context: null,
@@ -157,6 +177,9 @@ describe("studentNotebookData：轮次聚合形状", () => {
       ],
     });
     expect(parsed.rounds).toHaveLength(2);
+    expect(parsed.rounds[0]?.scratchEvidence?.state).toBe("frozen");
+    expect(parsed.rounds[0]?.correctionNote?.text).toBe("移项要变号。");
+    expect(parsed.rounds[1]?.correctionNote).toBeNull();
     expect(parsed.rounds[1]?.supplements[0]?.phase).toBe("supplement");
     expect(parsed.rounds[1]?.questionVersion).toBeNull();
   });
@@ -256,7 +279,7 @@ describe("notebookRound：字段约束", () => {
 });
 
 describe("notebook 零答案负向断言（AGENTS.md 第 3 条）", () => {
-  /** 深收集 schema 全部键名：对象进 shape、数组取 element、可空/可选剥壳 */
+  /** 深收集 schema 全部键名：对象进 shape、数组取 element、联合与判别联合遍历分支、可空/可选剥壳 */
   function collectKeys(
     schema: z.core.$ZodType,
     acc: Set<string> = new Set(),
@@ -268,7 +291,10 @@ describe("notebook 零答案负向断言（AGENTS.md 第 3 条）", () => {
       }
     } else if (schema instanceof z.ZodArray) {
       collectKeys(schema.element, acc);
-    } else if (schema instanceof z.ZodUnion) {
+    } else if (
+      schema instanceof z.ZodUnion ||
+      schema instanceof z.ZodDiscriminatedUnion
+    ) {
       for (const option of schema.options) collectKeys(option, acc);
     } else if (
       schema instanceof z.ZodNullable ||
@@ -317,6 +343,8 @@ describe("notebook 零答案负向断言（AGENTS.md 第 3 条）", () => {
       "release",
       "evidence",
       "kernelEvidence",
+      "scratchEvidence",
+      "correctionNote",
       "corrections",
       "supplements",
       "context",
@@ -330,8 +358,6 @@ describe("notebook 零答案负向断言（AGENTS.md 第 3 条）", () => {
       "answers",
       "solutionMd",
     ]);
-    // 顶层严禁平铺答案/详解/提示/题干——由上方 Object.keys 精确锁全数涵盖
-    // （精确表不含任何答案/详解/提示/题干键，嵌套白名单合法化不放宽顶层）
     // question 复用 attemptQuestionPublicSchema 同一实例（白名单投影单一出处）
     expect(notebookRoundSchema.shape.question.unwrap()).toBe(
       attemptQuestionPublicSchema,
@@ -369,8 +395,6 @@ describe("notebook 零答案负向断言（AGENTS.md 第 3 条）", () => {
         release: null,
       }).success,
     ).toBe(true);
-    // question 经 attemptQuestionPublicSchema.parse：教师侧多余键剥除
-    // （fail closed——输入显式携带三个教师侧键，断言 parse 后确实不存在）
     const stripped = notebookRoundSchema.parse({
       ...ROUND_BASE,
       question: {
@@ -383,14 +407,12 @@ describe("notebook 零答案负向断言（AGENTS.md 第 3 条）", () => {
     expect(stripped).not.toHaveProperty("teacherComment");
     expect(stripped).not.toHaveProperty("answers");
     expect(stripped).not.toHaveProperty("sourceMd");
-    // release.answers 走 questionAnswersSchema：kind 非法整体拒（不静默降级）
     expect(
       notebookRoundSchema.safeParse({
         ...ROUND_BASE,
         release: { answers: { kind: "bogus" }, solutionMd: null },
       }).success,
     ).toBe(false);
-    // 无标准答案题（主观题）：answers null 合法
     expect(
       notebookRoundSchema.safeParse({
         ...ROUND_BASE,
@@ -413,7 +435,6 @@ describe("notebookRoundContext：该轮来源材料/组投影（QM-15 细项 1/4
     const shape = notebookRoundContextSchema.shape;
     expect(shape.materials.element).toBe(attemptContextMaterialSchema);
     expect(shape.groups.element).toBe(attemptContextGroupSchema);
-    // 同材料不同历史版本并存合法（细项 4：按 (id, sourceVersion) 分别保留）
     const parsed = notebookRoundContextSchema.parse({
       materials: [
         { ...ROUND_CONTEXT.materials[0], sourceVersion: 1 },
@@ -445,7 +466,6 @@ describe("notebookRoundContext：该轮来源材料/组投影（QM-15 细项 1/4
     expect(stripped.materials[0]).not.toHaveProperty("answers");
     expect(stripped.groups[0]).not.toHaveProperty("sourceMd");
     expect(stripped.groups[0]).not.toHaveProperty("answers");
-    // sourceVersion ≥1（快照身份进键）
     expect(
       notebookRoundContextSchema.safeParse({
         materials: [{ ...ROUND_CONTEXT.materials[0], sourceVersion: 0 }],

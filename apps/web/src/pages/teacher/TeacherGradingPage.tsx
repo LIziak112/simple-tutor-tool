@@ -1,7 +1,6 @@
 import {
   type TeacherAttemptDetailData,
   teacherAttemptDetailDataSchema,
-  teacherAttemptListDataSchema,
 } from "@tutor/contract";
 import { ArrowLeft } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -25,7 +24,7 @@ type TeacherAttemptRouteState =
 
 /**
  * 解析教师端单卷批改路由标识（同时支持 `run_...` 与 `attemptId` UUID），
- * 注入学生/课程归属元数据与参考答案并挂载 `KernelRunPage`。
+ * 直接通过单卷详情下发的 `runId` 挂载 `KernelRunPage`，避免列表 50 条分页截断。
  */
 function TeacherAttemptDetailContent({
   attemptOrRunId,
@@ -51,7 +50,7 @@ function TeacherAttemptDetailContent({
 
     void (async () => {
       try {
-        const detailPromise = fetch(
+        const detailRes = await fetch(
           `/api/teacher/attempts/${encodeURIComponent(attemptOrRunId)}`,
           {
             credentials: "include",
@@ -59,18 +58,6 @@ function TeacherAttemptDetailContent({
             signal: ac.signal,
           },
         );
-        const listPromise = attemptOrRunId.startsWith("run_")
-          ? Promise.resolve(null)
-          : fetch("/api/teacher/attempts", {
-              credentials: "include",
-              headers: { "x-portal": "teacher" },
-              signal: ac.signal,
-            });
-
-        const [detailRes, listRes] = await Promise.all([
-          detailPromise,
-          listPromise,
-        ]);
         if (ac.signal.aborted) return;
 
         let meta: TeacherAttemptDetailData | null = null;
@@ -79,7 +66,10 @@ function TeacherAttemptDetailContent({
             .object({ ok: z.literal(true), data: teacherAttemptDetailDataSchema })
             .safeParse(await detailRes.json());
           if (parsed.success) meta = parsed.data.data;
-        } else if (detailRes.status === 404 && !attemptOrRunId.startsWith("run_")) {
+        } else if (
+          detailRes.status === 404 &&
+          !attemptOrRunId.startsWith("run_")
+        ) {
           setState({
             kind: "not_found",
             message: "这份作答记录不存在，或不属于当前教师名下的学生。",
@@ -87,20 +77,7 @@ function TeacherAttemptDetailContent({
           return;
         }
 
-        let resolvedRunId = attemptOrRunId;
-        if (listRes && listRes.ok) {
-          const listParsed = z
-            .object({ ok: z.literal(true), data: teacherAttemptListDataSchema })
-            .safeParse(await listRes.json());
-          if (listParsed.success) {
-            const matched = listParsed.data.data.attempts.find(
-              (row) =>
-                row.attemptId === attemptOrRunId || row.runId === attemptOrRunId,
-            );
-            if (matched?.runId) resolvedRunId = matched.runId;
-          }
-        }
-
+        const resolvedRunId = meta?.runId ?? attemptOrRunId;
         if (!ac.signal.aborted) {
           setState({ kind: "ready", resolvedRunId, meta });
         }

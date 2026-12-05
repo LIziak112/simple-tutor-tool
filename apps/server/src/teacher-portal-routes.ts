@@ -13,6 +13,7 @@ import {
   courseStudentViewQuerySchema,
   exportCsvQuerySchema,
   learningPackExportRequestSchema,
+  pendingMarkListQuerySchema,
   questionReviewQuerySchema,
   teacherAttemptListQuerySchema,
   teacherPracticeFeedbackSettingsSchema,
@@ -601,7 +602,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.get('/api/teacher/pending-marks', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const data = await buildPendingMarkCards(handle, getDb(), auth.actor, { studentId: c.req.query('studentId') });
+    const query = pendingMarkListQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '待批筛选参数无效。' }, 400);
+    const data = await buildPendingMarkCards(handle, getDb(), auth.actor, query.data);
     return c.json({ ok: true, data });
   });
 

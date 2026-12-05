@@ -50,6 +50,12 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
 /** 分页 limit：默认 50，最小 1，最大 200（D6） */
 const TEACHER_ATTEMPT_PAGE_MAX = 200;
 
+const kernelIdField = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9_.:-]+$/);
+
 const teacherResponseEditSchema = z.strictObject({
   attemptId: z.uuid().describe("进行中的练习 ID"),
   questionId: z.string().min(1).describe("DSL 题号"),
@@ -161,7 +167,7 @@ export const teacherAttemptSourceSchema = z.object({
  */
 export const teacherAttemptCardSchema = teacherAttemptSourceSchema.extend({
   /** Native workspace navigation; attemptId remains the legacy public record key. */
-  runId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/).optional(),
+  runId: kernelIdField.optional(),
   resultCounts: attemptResultCountsSchema.nullable().optional(),
   /** attempts.id（crypto.randomUUID） */
   attemptId: z.uuid(),
@@ -260,7 +266,7 @@ export const teacherAttemptDetailQuestionSchema = reviewEvidenceMetadataSchema
     knowledge: z.array(z.string().min(1)),
     /** 题干 Markdown（口径见本 schema 头注释） */
     stemMd: z.string(),
-    /** 选项纯文本（仅 choice/multi 携带） */
+    /** 选项纯文本（仅 choice/multi 快照携带） */
     options: z.array(z.string()).optional(),
     /** 学生答案（未作为 null） */
     answer: studentAnswerSchema.nullable(),
@@ -311,6 +317,8 @@ export const teacherAttemptDetailQuestionSchema = reviewEvidenceMetadataSchema
  */
 export const teacherAttemptDetailDataSchema = teacherAttemptSourceSchema.extend(
   {
+    /** Native workspace run identifier; present on Kernel-backed attempts. */
+    runId: kernelIdField.optional(),
     resultCounts: attemptResultCountsSchema.nullable().optional(),
     /** attempts.id */
     attemptId: z.uuid(),
@@ -428,12 +436,24 @@ export const pendingMarkListQuerySchema = z.object({
  * 手写题为最终答案原文；未作为 null——与 D13 CSV 序列化同一口径）。
  */
 export const pendingMarkCardSchema = teacherAttemptSourceSchema.extend({
-  /** responses.id（POST /responses/:id/mark 的定位 id） */
+  /** Stable slot-pending identifier (`${deliveryId}:${slotId}`) */
+  id: z.string().min(1).optional(),
+  /** responses.id（兼容展示主键） */
   responseId: z.uuid(),
   /** 所属 attempt */
   attemptId: z.uuid(),
+  /** Kernel run identifier used by `record_verdict` */
+  runId: kernelIdField,
   /** 题目 id（来自 DSL） */
   questionId: z.string().min(1),
+  /** Kernel node identifier */
+  nodeId: kernelIdField,
+  /** Kernel delivery identifier */
+  deliveryId: kernelIdField,
+  /** Kernel slot identifier */
+  slotId: kernelIdField,
+  /** Kernel slot verdict target unitId (`auto_${slotId}`) without overwriting source.unitId */
+  targetUnitId: z.string().min(1),
   /** 作答学生 id */
   studentId: z.uuid(),
   /** 学生姓名（students.displayName 当前值） */
@@ -454,6 +474,10 @@ export const pendingMarkCardSchema = teacherAttemptSourceSchema.extend({
   answerText: z.string().nullable(),
   /** 手写信息（ink 表 (attemptId, questionId) 关联，D7 同口径）；无笔迹为 null */
   ink: teacherAttemptInkSchema.nullable(),
+  /** 是否存在交卷封存演算纸 */
+  hasScratch: z.boolean().optional(),
+  /** 交卷封存演算纸证据 */
+  scratchEvidence: scratchEvidenceSchema.optional(),
   time: responseTimeSchema.optional(),
   /** 每题有效用时（秒；未计算为 null） */
   activeSec: z.number().int().min(0).nullable(),
@@ -605,8 +629,7 @@ export type TeacherAttemptDetailData = z.infer<
 >;
 export type MarkRequest = z.output<typeof markRequestSchema>;
 export type MarkResponseData = z.infer<typeof markResponseDataSchema>;
-type PendingMarkListQuery = z.infer<typeof pendingMarkListQuerySchema>;
+export type PendingMarkListQuery = z.infer<typeof pendingMarkListQuerySchema>;
 export type PendingMarkCard = z.infer<typeof pendingMarkCardSchema>;
 export type PendingMarkListData = z.infer<typeof pendingMarkListDataSchema>;
 type ExportCsvQuery = z.infer<typeof exportCsvQuerySchema>;
-

@@ -496,7 +496,10 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
         cmd.lane === 'self' &&
         (anchor?.specId.startsWith('v2_frozen_') || frozenOrderingReview(anchor) !== undefined) &&
         auth.actor.hostMeta?.['role'] === 'student';
-      const manualGrade = cmd.kind === 'record_verdict' && cmd.action === 'assert' && cmd.lane === 'manual';
+      const manualGrade =
+        cmd.kind === 'record_verdict' &&
+        ((cmd.action === 'assert' && cmd.lane === 'manual') ||
+          (cmd.action === 'revoke' && auth.actor.hostMeta?.['role'] === 'teacher'));
       await authorizeLearningRun(auth.actor, urlRunId, frozenSelfReview ? undefined : cmd.kind, manualGrade);
       if (frozenSelfReview) {
         const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);

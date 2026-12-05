@@ -217,3 +217,42 @@ test('notebook artifact evidence references a real frozen revision and the stric
   const other = await f.student('Not artifact owner');
   await f.req(other.cookie, `/api/kernel/artifacts/${ref.driverId}/${ref.artifactId}/${ref.revision}?runId=${opened.runId}&nodeId=${nodeId}`, undefined, 403);
 });
+
+test('notebook resolves unambiguous short question.id, blocks cross-unit ambiguity, and returns V3 corrections and scratchpad', async t => {
+  const f = await fixture(t);
+  const a1 = await f.assignment();
+  const opened1 = await f.start(a1);
+  const nodeId1 = Object.keys(opened1.view.nodes)[0];
+  const scratchRes = await f.raw(f.learner.cookie, `/api/v3/scratch-drafts/${encodeURIComponent(opened1.runId)}/${encodeURIComponent(nodeId1)}`, {
+    expectedRevision: 0,
+    mutationId: 'mut_nb_scratch_1',
+    document: {
+      version: 1, paperHeightLogical: 400, background: 'grid',
+      ink: { width: 1000, strokes: [{ id: 'stroke_nb_0001', tool: 'pen', color: '#222222', weight: 2, points: [{ x: 15, y: 25, p: 0.5, t: 0 }, { x: 45, y: 65, p: 0.5, t: 20 }] }] },
+    },
+  }, 'PUT');
+  assert.equal(scratchRes.status, 200);
+  await f.answer(opened1);
+  await f.submit(a1, opened1);
+
+  // Unambiguous short DSL question id ('same_question') resolves the assignment round even though nodeId is hashed an_...
+  const byShort = studentNotebookDataSchema.parse(await f.notebook('same_question'));
+  assert.equal(byShort.rounds.length, 1);
+  assert.equal(byShort.rounds[0].evidence, null);
+  assert.equal(byShort.rounds[0].scratchEvidence?.state, 'frozen');
+  assert.equal(byShort.rounds[0].correctionNote, null);
+
+  // Save V3 text correction and verify notebook echoes correctionNote
+  await f.req(f.learner.cookie, `/api/student/attempts/${byShort.rounds[0].attemptId}/review-facts/${encodeURIComponent(nodeId1)}`, {
+    kind: 'correction', text: '订正笔记：移项变号后得 2。', expectedRevision: 0,
+  }, 200, 'PUT');
+  const withCorr = studentNotebookDataSchema.parse(await f.notebook('same_question'));
+  assert.equal(withCorr.rounds[0].correctionNote?.text, '订正笔记：移项变号后得 2。');
+  assert.equal(withCorr.rounds[0].correctionNote?.revision, 1);
+
+  // Once a second distinct source unit also submits a question with id='same_question', short id becomes ambiguous -> rounds: []
+  const secondUnit = await f.req(f.tc, '/api/teacher/import/commit', { markdown: markdown('source_two_ambig', 'Another unit sharing same_question') });
+  await f.complete(await f.assignment({ unitIds: [secondUnit.unitId] }));
+  const ambiguous = studentNotebookDataSchema.parse(await f.notebook('same_question'));
+  assert.deepEqual(ambiguous.rounds, []);
+});

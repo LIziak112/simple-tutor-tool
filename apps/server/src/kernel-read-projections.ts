@@ -88,7 +88,7 @@ function projectRunTiming(questions: readonly TimedQuestion[], telemetry: readon
   return { questionSeconds, knownActiveSec, offlineSecTotal,
     activeSec: required.length > 0 && required.every(q => questionSeconds.get(q.nodeId) !== null) ? knownActiveSec : null };
 }
-import { readAuthorizedReviewEvidence, reviewOfDelivery } from './learning-review-projection.js';
+import { readAuthorizedReviewEvidence, releasedRunReviewer, reviewOfDelivery } from './learning-review-projection.js';
 
 const studentSchema = z.object({ student_id: z.string(), display_name: z.string() });
 const outcomeSchema = z.enum(['correct', 'incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable']).optional();
@@ -144,6 +144,7 @@ type ProjectedPendingMark = {
   readonly nodeId: string;
   readonly deliveryId: string;
   readonly slotId: string;
+  readonly targetUnitId: string;
   readonly studentId: string;
   readonly studentName: string;
   readonly submittedAt: string;
@@ -186,7 +187,26 @@ export async function projectNamespaceRuns(
   const questionSources = readLearningQuestionSources(db, actor.namespaceId,
     authorized.map(({ anchor, bootstrap }) => ({ runId: anchor.runId, spec: bootstrap.spec })), origins);
   const { runFocus, questionLearning } = readLearningFactsForRuns(db, actor.namespaceId, runIds);
-  const { verdictsByRun, hintsByRun } = await readAuthorizedReviewEvidence(handle, actor, runIds);
+  const { verdictsByRun, hintsByRun, unauthorizedRuns } = await readAuthorizedReviewEvidence(handle, actor, runIds);
+  const releasedFallbackRunIds = authorized
+    .filter(({ anchor, bootstrap }) => {
+      if (!unauthorizedRuns.has(anchor.runId)) return false;
+      const origin = origins.get(anchor.runId);
+      const standaloneSubmitted =
+        bootstrap.view.progress !== undefined &&
+        bootstrap.view.progress.totalRequiredNodes > 0 &&
+        bootstrap.view.progress.submittedNodes === bootstrap.view.progress.totalRequiredNodes;
+      const settled = origin ? origin.submitted_at !== null : standaloneSubmitted;
+      return settled && bootstrap.view.summary !== undefined;
+    })
+    .map(({ anchor }) => anchor.runId);
+  if (releasedFallbackRunIds.length > 0) {
+    const fallback = await readAuthorizedReviewEvidence(handle, releasedRunReviewer(actor), releasedFallbackRunIds);
+    for (const [runId, facts] of fallback.verdictsByRun) verdictsByRun.set(runId, facts);
+    for (const [runId, facts] of fallback.hintsByRun) {
+      if (!hintsByRun.has(runId)) hintsByRun.set(runId, facts);
+    }
+  }
   const telemetry = engine.readRunTelemetry(actor.namespaceId, new Set(runIds));
   const students = studentSchema.array().parse(db.prepare(`SELECT student_id, display_name FROM host_students
     WHERE namespace_id=? AND student_id IN (SELECT value FROM json_each(?))`)
@@ -294,8 +314,12 @@ export async function projectNamespaceRuns(
       for (const entry of delivery.entries) {
         const units = q.view.feedback?.unitVerdicts?.filter(v => v.target.scope === 'slot' && v.target.deliveryId === delivery.factId && v.target.slotId === entry.slotId);
         if (units?.length && units.every(v => v.status === 'resolved')) continue;
+        const verdictTargetUnitId = verdicts.find(
+          v => v.target.scope === 'slot' && v.target.deliveryId === delivery.factId && v.target.slotId === entry.slotId,
+        )?.target.unitId;
+        const targetUnitId = units?.[0]?.target.unitId ?? verdictTargetUnitId ?? `auto_${entry.slotId}`;
         pendingMarks.push({ id: `${delivery.factId}:${entry.slotId}`, runId: anchor.runId, nodeId: q.nodeId, deliveryId: delivery.factId,
-          slotId: entry.slotId, studentId: anchor.learnerId, studentName: attempt.studentName, submittedAt, attempt, question: q });
+          slotId: entry.slotId, targetUnitId, studentId: anchor.learnerId, studentName: attempt.studentName, submittedAt, attempt, question: q });
       }
     }
   }
