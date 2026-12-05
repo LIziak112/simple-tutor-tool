@@ -59,13 +59,25 @@ test('Original TeacherLayout & StudentLayout shell auth contracts run natively o
     const statusAfter = await (await app.request('http://localhost/api/public/teacher/status')).json();
     assert.equal(statusAfter.data.hasTeacher, true);
 
-    // Second setup must be rejected with 409
+    // Second setup must be rejected with 409 TEACHER_EXISTS
     const dupSetup = await app.request('http://localhost/api/public/teacher/setup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ loginName: 'teacher_two', password: 'Password123!' }),
     });
     assert.equal(dupSetup.status, 409);
+    assert.equal((await dupSetup.json()).error, 'TEACHER_EXISTS');
+
+    // Legacy non-UUID teacher account_id must normalize identically across /api/teacher/me and /api/admin/teachers
+    server.handle.app.kernel.store.db.prepare(
+      "INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at) VALUES ('tch_e07c45e28fc5ff84', 'ns_legacy_tch', 'teacher', 'legacy_tch', '00112233445566778899aabbccddeeff', '00', 'Legacy Teacher', '2026-11-27T00:00:00.000Z')"
+    ).run();
+    const legacySess = server.sessionStore.createSession({ subjectType: 'teacher', subjectId: 'tch_e07c45e28fc5ff84', namespaceId: 'ns_legacy_tch', nowIso: '2026-11-27T00:00:00.000Z' });
+    const legacyMe = await (await app.request('http://localhost/api/teacher/me', { headers: { Cookie: 'tutor_session=' + legacySess.token } })).json();
+    const adminList = await (await app.request('http://localhost/api/admin/teachers?status=all', { headers: { Cookie: teacherCookie } })).json();
+    const legacyInAdmin = adminList.data.teachers.find(row => row.loginName === 'legacy_tch');
+    assert.ok(legacyInAdmin);
+    assert.equal(legacyMe.data.id, legacyInAdmin.id);
 
     // 3. GET /api/teacher/me (TeacherLayout guard — works with cookie alone, no x-portal needed)
     const meT = await app.request('http://localhost/api/teacher/me', {

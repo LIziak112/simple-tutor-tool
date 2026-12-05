@@ -69,7 +69,6 @@ export interface MultiKernelHostBundle {
   isCurrentRun(namespaceId: NamespaceId, runId: RunId): boolean;
   syncCognitiveOutboxForNamespace(namespaceId: NamespaceId): { readonly syncedCount: number; readonly cursor: string };
   replayAcceptedErasures(): void;
-  backupCompanionStores(backupName: string): void;
   restoreWithAuthority(
     backupName: string,
     kernelBackupPath: string,
@@ -522,11 +521,6 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
           applyLiveErasure(record);
         }
       }
-    },
-    backupCompanionStores(backupName: string) {
-      fs.mkdirSync(path.resolve(deps.backupDir), { recursive: true });
-      annotationStore.backupToFile(companionBackupPath(backupName, 'annotation.db'));
-      cognitiveStore.backupToFile(companionBackupPath(backupName, 'cognitive.db'));
     },
     async restoreWithAuthority(backupName: string, kernelBackupPath: string) {
       if (inMemory) throw new Error('Cannot restore a file backup into an in-memory server.');

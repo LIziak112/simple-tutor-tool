@@ -250,6 +250,7 @@ test('Legacy Migration E2E: bootstrap context, KernelAnnotationPanel -> annotati
     assert.equal(wbEntries.length, 1);
     assert.equal(wbEntries[0].runId, runId);
     assert.equal(wbEntries[0].nodeId, 'n1');
+    assert.equal((await srv.app.request('/api/wrong-book', { method: 'GET', headers: teacherHeaders })).status, 404);
 
     // 4. Direct OutboxEnvelopeV2 unit verification on OutboxWrongBookProjector (all 4 branches + erasure watermark)
     const proj = new OutboxWrongBookProjector();

@@ -39,20 +39,6 @@ CREATE TABLE IF NOT EXISTS host_student_ai_connections (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_hsac_owner ON host_student_ai_connections(namespace_id, student_id);
-
-CREATE TABLE IF NOT EXISTS host_student_ai_tasks (
-  id TEXT PRIMARY KEY,
-  namespace_id TEXT NOT NULL,
-  student_id TEXT NOT NULL,
-  connection_id TEXT,
-  prompt TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed')),
-  result_text TEXT NOT NULL DEFAULT '',
-  opened_at TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_hsat_owner ON host_student_ai_tasks(namespace_id, student_id);
 `;
 
 export function ensureStudentAiSchema(db: Database.Database): void {

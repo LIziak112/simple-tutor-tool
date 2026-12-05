@@ -450,26 +450,8 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const legacy = !Array.isArray(body.data['items']);
-    const input = legacy
-      ? {
-          items: [
-            {
-              kind: body.data['itemType'],
-              refId: body.data['refId'],
-              ...(body.data['itemType'] === 'section' ? { title: body.data['title'] } : {}),
-            },
-          ],
-          visible: true,
-        }
-      : body.data;
     try {
-      const result = courseCatalog.add(auth.actor, c.req.param('id'), input);
-      if (legacy) {
-        const added = result.added[0];
-        if (!added) return c.json({ ok: false, error: 'COURSE_ITEM_EXISTS', message: '资源已在本课程。' }, 409);
-        return c.json({ ok: true, data: { ...added, itemType: added.kind, createdAt: clock.nowIso() } }, 201);
-      }
+      const result = courseCatalog.add(auth.actor, c.req.param('id'), body.data);
       return c.json({ ok: true, data: result }, 201);
     } catch (error) {
       if (error instanceof CourseCatalogError) return c.json({ ok: false, error: error.code, message: error.message }, error.status);

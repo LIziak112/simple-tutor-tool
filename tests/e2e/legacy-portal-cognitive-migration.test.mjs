@@ -53,11 +53,11 @@ test('Legacy Portal -> Plane 2 Migration E2E: /api/student/ai/companion-tasks pe
     assert.equal(created.status, 'queued');
     assert.equal(created.prompt, '请解释二次函数顶点式');
 
-    // Verify ZERO rows written to legacy kernel.db host_student_ai_tasks table!
-    const legacyRowCount = srv.handle.app.kernel.store.db
-      .prepare('SELECT COUNT(*) AS c FROM host_student_ai_tasks')
-      .get().c;
-    assert.equal(legacyRowCount, 0);
+    // Verify legacy kernel.db host_student_ai_tasks table has been retired completely!
+    const legacyTable = srv.handle.app.kernel.store.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'host_student_ai_tasks'")
+      .get();
+    assert.equal(legacyTable, undefined);
 
     // Verify list, get-by-id, queue-summary, and opened all work from cognitive.db
     const listJson = await (await srv.app.request('/api/student/ai/companion-tasks', { method: 'GET', headers: studentHeaders })).json();

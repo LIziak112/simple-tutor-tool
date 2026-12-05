@@ -46,14 +46,6 @@ CREATE TABLE IF NOT EXISTS host_memos (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_host_memos_owner ON host_memos(namespace_id, owner_principal_id);
-
-CREATE TABLE IF NOT EXISTS host_ai_configs (
-  namespace_id TEXT PRIMARY KEY,
-  provider_base_url TEXT NOT NULL,
-  model_name TEXT NOT NULL,
-  api_key_ciphertext TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
 `;
 
 export function ensureOuterSchema(db: Database.Database): void {

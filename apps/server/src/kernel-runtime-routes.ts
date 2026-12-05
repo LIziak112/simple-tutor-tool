@@ -28,7 +28,6 @@ import {
 import {
   AnnotationArtifactDriver,
   InkArtifactDriver,
-  OutboxWrongBookProjector,
   type RestartableOwnClassKernel,
 } from '@ownclass/plugins';
 import { AssignmentError, type AssignmentService } from './assignment-service.js';
@@ -310,7 +309,6 @@ type KernelRuntimeRouteDeps = {
   readonly assignments: AssignmentService;
   readonly courseLearning: CourseLearningService;
   readonly wrongPractice: WrongPracticeService;
-  readonly wrongBookByNamespace: Map<NamespaceId, OutboxWrongBookProjector>;
   readonly isMaintenanceBusy: () => boolean;
   readonly authorizeLearningRun: (actor: ActorContext, runId: string, commandKind?: string, manualGrade?: boolean) => Promise<void>;
   readonly resolvePortalAndActor: (c: PortalHeaderReader) =>
@@ -324,7 +322,7 @@ type KernelRuntimeRouteDeps = {
 
 export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
   const {
-    app, handle, multiKernel, clock, assignments, courseLearning, wrongPractice, wrongBookByNamespace,
+    app, handle, multiKernel, clock, assignments, courseLearning, wrongPractice,
     isMaintenanceBusy, authorizeLearningRun, resolvePortalAndActor, readJsonBounded,
   } = deps;
 
@@ -929,22 +927,5 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     }
     const out = await handle.app.kernel.recordTelemetry(auth.actor, input.events);
     return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
-  });
-
-  app.get('/api/wrong-book', async (c) => {
-    if (isMaintenanceBusy()) return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Maintenance in progress.', retryable: true } }, 503);
-    const auth = resolvePortalAndActor(c);
-    if (!auth.ok || auth.actor.hostMeta?.['role'] !== 'teacher') {
-      return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Teacher session required.', retryable: false } }, 401);
-    }
-    let projector = wrongBookByNamespace.get(auth.actor.namespaceId);
-    if (!projector) {
-      projector = new OutboxWrongBookProjector();
-      wrongBookByNamespace.set(auth.actor.namespaceId, projector);
-    }
-    await projector.sync(handle.app, auth.actor, {
-      lookupAuthorityErasureSeq: (_ns, _opq, runId) => (runId ? (multiKernel.authorityStore.getRunOriginErasureSeq(runId) ?? 0) : 0),
-    });
-    return c.json({ ok: true, value: projector.listWrongEntries() });
   });
 }

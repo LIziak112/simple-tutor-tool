@@ -1,4 +1,4 @@
-import { readCookieValue, toUuidLike } from './host-crypto-primitives.js';
+import { publicHostId, publicStudentId, readCookieValue } from './host-crypto-primitives.js';
 import { dummyHostPasswordWork, hashHostPassword, verifyHostPassword } from './password-auth.js';
 /**
  * Stage A: Original TeacherLayout & StudentLayout Shell Auth Adapter on Hono v3
@@ -133,7 +133,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     ensureOuterSchema(db);
     const existingCount = db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get() as { cnt: number };
     if ((existingCount?.cnt ?? 0) > 0) {
-      return c.json({ ok: false, error: 'TEACHER_ALREADY_EXISTS', message: '已存在教师账号，请直接登录或注册新账号。' }, 409);
+      return c.json({ ok: false, error: 'TEACHER_EXISTS', message: '已存在教师账号，请直接登录或注册新账号。' }, 409);
     }
 
     const accountId = crypto.randomUUID();
@@ -162,7 +162,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       {
         ok: true,
         data: {
-          id: accountId,
+          id: publicHostId(accountId),
           loginName: parsed.data.loginName,
           isAdmin: true,
           canManageInstanceBackup: true,
@@ -216,7 +216,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       {
         ok: true,
         data: {
-          id: accountId,
+          id: publicHostId(accountId),
           loginName: parsed.data.loginName,
           isAdmin: false,
           canManageInstanceBackup: deps.isAdminPrincipal(accountId),
@@ -258,9 +258,9 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       if (!paired) return c.json({ ok: false, error: 'INVALID_CREDENTIALS', message: '个人学习档案异常。' }, 401);
       c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, paired.teacherSession.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
       c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, paired.studentSession.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)), { append: true });
-      return c.json({ ok: true, data: { id: row.account_id, loginName: row.username, isAdmin: false, canManageInstanceBackup: false,
+      return c.json({ ok: true, data: { id: publicHostId(row.account_id), loginName: row.username, isAdmin: false, canManageInstanceBackup: false,
         accountKind: 'personal' as const, createdAt: row.created_at,
-        student: { id: paired.student.student_id, displayName: paired.student.display_name, loginName: row.username,
+        student: { id: publicStudentId(paired.student.student_id), displayName: paired.student.display_name, loginName: row.username,
           linkEnabled: false, passwordEnabled: true, accountKind: 'personal' as const } } });
     }
 
@@ -276,7 +276,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     return c.json({
       ok: true,
       data: {
-        id: row.account_id,
+        id: publicHostId(row.account_id),
         loginName: row.username,
         isAdmin: deps.isAdminPrincipal(row.account_id),
         canManageInstanceBackup: deps.isAdminPrincipal(row.account_id),
@@ -304,7 +304,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     return c.json({
       ok: true,
       data: {
-        id: sess.subjectId,
+        id: publicHostId(sess.subjectId),
         loginName: row?.username ?? sess.subjectId,
         isAdmin: !sess.isPersonalAccount && deps.isAdminPrincipal(sess.subjectId),
         canManageInstanceBackup: !sess.isPersonalAccount && deps.isAdminPrincipal(sess.subjectId),
@@ -363,7 +363,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     return c.json({
       ok: true,
       data: {
-        id: toUuidLike(row.student_id),
+        id: publicStudentId(row.student_id),
         displayName: row.display_name,
         loginName,
         linkEnabled: settings.linkEnabled,
@@ -409,7 +409,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     return c.json({
       ok: true,
       data: {
-        id: toUuidLike(student.student_id),
+        id: publicStudentId(student.student_id),
         displayName: student.display_name,
         loginName: settings.loginName ?? student.display_name,
         linkEnabled: settings.linkEnabled,
@@ -439,7 +439,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     return c.json({
       ok: true,
       data: {
-        id: toUuidLike(sess.subjectId),
+        id: publicStudentId(sess.subjectId),
         displayName,
         loginName: settings.loginName ?? displayName,
         linkEnabled: sess.isPersonalAccount ? false : settings.linkEnabled,
@@ -523,8 +523,8 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       {
         ok: true,
         data: {
-          teacher: { id: accountId, loginName: parsed.data.loginName, isAdmin: false, accountKind: 'personal' as const, createdAt: nowIso },
-          student: { id: studentId, displayName, loginName: parsed.data.loginName, linkEnabled: false, passwordEnabled: true, accountKind: 'personal' as const },
+          teacher: { id: publicHostId(accountId), loginName: parsed.data.loginName, isAdmin: false, accountKind: 'personal' as const, createdAt: nowIso },
+          student: { id: publicStudentId(studentId), displayName, loginName: parsed.data.loginName, linkEnabled: false, passwordEnabled: true, accountKind: 'personal' as const },
         },
       },
       201
@@ -567,8 +567,8 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     return c.json({
       ok: true,
       data: {
-        teacher: { id: row.account_id, loginName: row.username, isAdmin: false, accountKind: 'personal' as const, createdAt: row.created_at },
-        student: { id: stu.student_id, displayName: stu.display_name, loginName: row.username, linkEnabled: false, passwordEnabled: true, accountKind: 'personal' as const },
+        teacher: { id: publicHostId(row.account_id), loginName: row.username, isAdmin: false, accountKind: 'personal' as const, createdAt: row.created_at },
+        student: { id: publicStudentId(stu.student_id), displayName: stu.display_name, loginName: row.username, linkEnabled: false, passwordEnabled: true, accountKind: 'personal' as const },
       },
     });
   });
@@ -592,8 +592,8 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     return c.json({
       ok: true,
       data: {
-        teacher: { id: tRow.account_id, loginName: tRow.username, isAdmin: false, accountKind: 'personal' as const, createdAt: tRow.created_at },
-        student: { id: sRow.student_id, displayName: sRow.display_name, loginName: tRow.username, linkEnabled: false, passwordEnabled: true, accountKind: 'personal' as const },
+        teacher: { id: publicHostId(tRow.account_id), loginName: tRow.username, isAdmin: false, accountKind: 'personal' as const, createdAt: tRow.created_at },
+        student: { id: publicStudentId(sRow.student_id), displayName: sRow.display_name, loginName: tRow.username, linkEnabled: false, passwordEnabled: true, accountKind: 'personal' as const },
       },
     });
   });
@@ -607,6 +607,5 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, '', 0, isSecureContext(c)), { append: true });
     return c.json({ ok: true, data: { paired: Boolean(tTok && sTok) } });
   };
-  app.post('/api/public/personal/logout', handlePersonalLogout);
   app.post('/api/public/personal/session/logout', handlePersonalLogout);
 }

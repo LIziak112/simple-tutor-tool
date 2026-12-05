@@ -329,11 +329,23 @@ test('P1+P2 Full Product Journey & Security Regressions (C-1, H-1, H-2, H-4, M-3
     assert.equal(aiBody.data.connections.length, 1);
     assert.equal(JSON.stringify(aiBody).includes('sk-secret-key'), false);
 
-    // H-4: Verify api_key_ciphertext is encrypted at rest in SQLite
+    // H-4: Verify api_key_ciphertext is encrypted at rest in SQLite and retired prototype routes/tables are absent
     const rawAiRow = server.handle.app.kernel.store.db
       .prepare('SELECT api_key_ciphertext FROM host_student_ai_connections WHERE namespace_id = ?')
       .get(nsA);
     assert.ok(rawAiRow && !rawAiRow.api_key_ciphertext.includes('sk-secret-key'));
+    assert.equal(
+      server.handle.app.kernel.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_ai_configs'").get(),
+      undefined
+    );
+    for (const deadRoute of ['/api/auth/register-teacher', '/api/courses', '/api/students', '/api/memos', '/api/ai/config', '/api/admin/backup', '/api/admin/restore']) {
+      const deadRes = await app.request('http://localhost' + deadRoute, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: teacherACookie, 'x-portal': 'teacher' },
+        body: '{}',
+      });
+      assert.equal(deadRes.status, 404, deadRoute);
+    }
 
     // 7. Signed HostBackupService ZIP download & restore preserves outer business tables
     const bkp = await app.request('http://localhost/api/teacher/backup/download', {
