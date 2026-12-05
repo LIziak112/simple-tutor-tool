@@ -185,9 +185,12 @@ function DeleteCourseButton({
       <Button
         variant="outline"
         className={`${className ?? ""} border-destructive/25 text-destructive hover:bg-destructive/10 hover:text-destructive`}
-        disabled={busy}
+        disabled={busy || hasAttempts}
         aria-disabled={hasAttempts || undefined}
-        onClick={() => setConfirmOpen(true)}
+        onClick={() => {
+          if (hasAttempts) return;
+          setConfirmOpen(true);
+        }}
       >
         <Trash2 aria-hidden className="size-3.5" />
         删除课程

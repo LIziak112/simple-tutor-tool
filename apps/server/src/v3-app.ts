@@ -134,7 +134,15 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
 
   app.onError((error, c) => {
     if (error instanceof AssignmentError || error instanceof CourseLearningError) {
-      return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      return c.json(
+        {
+          ok: false,
+          error: error.code,
+          message: error.message,
+          ...(error instanceof AssignmentError ? error.extra : undefined),
+        },
+        error.status,
+      );
     }
     if (error instanceof WriteQueueBusyError) {
       return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: error.message, retryable: true } }, 503);

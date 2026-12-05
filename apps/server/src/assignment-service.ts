@@ -22,9 +22,16 @@ import {
 } from '@tutor/contract';
 
 export class AssignmentError extends Error {
-  constructor(readonly code: string, message: string, readonly status: 400 | 403 | 404 | 409 = 400) { super(message); }
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status: 400 | 403 | 404 | 409 = 400,
+    readonly extra?: Record<string, unknown>,
+  ) { super(message); }
 }
-const fail = (code: string, message: string, status: 400 | 403 | 404 | 409 = 400): never => { throw new AssignmentError(code, message, status); };
+const fail = (code: string, message: string, status: 400 | 403 | 404 | 409 = 400, extra?: Record<string, unknown>): never => {
+  throw new AssignmentError(code, message, status, extra);
+};
 const hash = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
 const idSchema = z.string().min(1).max(128).regex(KERNEL_ID_PATTERN);
 const runIdSchema = idSchema.transform(value => value as RunId);
@@ -251,7 +258,14 @@ export class AssignmentService {
       if (add.some(s => remove.some(r => r.student_id === s.student_id))) return fail('VALIDATION_ERROR', '不能同时添加和移除同一学生。');
       for (const s of remove) {
         if (!db.prepare('SELECT 1 FROM host_assignment_students WHERE namespace_id=? AND assignment_id=? AND student_id=? AND removed_at IS NULL').get(actor.namespaceId, id, s.student_id)) return fail('STUDENT_NOT_FOUND', '学生不在作业名单中。', 404);
-        if (!input.confirmStarted && this.latest(actor.namespaceId, id, s.student_id)) return fail('CONFIRM_REQUIRED', '有学生已开始作答，需要确认后移除。', 409);
+      }
+      if (!input.confirmStarted) {
+        const started = remove.filter(s => this.latest(actor.namespaceId, id, s.student_id));
+        if (started.length > 0) {
+          return fail('CONFIRM_REQUIRED', '有学生已开始作答，需要确认后移除。', 409, {
+            _students: started.map(s => ({ studentId: publicStudentId(s.student_id), displayName: s.display_name })),
+          });
+        }
       }
       let spec = a.spec_id; let revision = a.spec_version; let units: UnitRow[] | undefined;
       if (input.unitIds) {

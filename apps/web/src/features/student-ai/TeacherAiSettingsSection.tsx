@@ -291,7 +291,7 @@ export function TeacherAiSettingsSection() {
             ))}
           </fieldset>
           <p className="text-[0.8125rem] leading-5 text-muted-foreground">
-            保存后对后续操作生效；学生与作业可以单独覆盖这一默认。
+            保存后对后续操作生效；可按学生单独覆盖这一默认。
             本题完成后一律按开放伴学复盘。
           </p>
 

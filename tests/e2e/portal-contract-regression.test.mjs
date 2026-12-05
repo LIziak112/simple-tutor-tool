@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { studentCreateDataSchema, courseDataSchema, studentAssignmentListDataSchema, studentRecordsDataSchema, teacherAttemptListDataSchema } from '@tutor/contract';
+import { studentCreateDataSchema, courseDataSchema, courseSummarySchema, courseListDataSchema, courseDetailDataSchema, studentAssignmentListDataSchema, studentRecordsDataSchema, teacherAttemptListDataSchema } from '@tutor/contract';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
 
 const markdown = `---\nkind: practice\nunit: u_contract\ntitle: Contract exercise\n---\n\n::::question{id=q1 type=choice difficulty=1}\nPick one\n- [x] 1\n- [ ] 2\n::::\n`;
@@ -175,4 +175,70 @@ test('teacher and student record counts satisfy the shared contracts for a new r
   assert.deepEqual(sr.records[0].answerProgress, { answeredCount: 0, totalCount: 1 });
   assert.equal(sr.records[0].resultCounts, null, 'unfinished record must not expose result counts');
   assert.deepEqual(tr.attempts[0].resultCounts, { correctCount: 0, totalCount: 1, pendingCount: 0, pendingSelfReviewCount: 0 });
+});
+
+test("course delete guard blocks courses with work, cascades empty course kv prefs, and unifies summary counts", async (t) => {
+  const f = await fixture(t);
+  const delMissing = await f.server.app.request("http://localhost/api/teacher/courses/" + crypto.randomUUID(), {
+    method: "DELETE",
+    headers: { Cookie: f.tc, "x-portal": "teacher" },
+  });
+  assert.equal(delMissing.status, 404);
+  assert.equal((await delMissing.json()).error, "COURSE_NOT_FOUND");
+
+  const activeCourseId = (await f.req(f.tc, "/api/teacher/courses")).body.data.courses[0].id;
+  const delWithAssignment = await f.server.app.request("http://localhost/api/teacher/courses/" + activeCourseId, {
+    method: "DELETE",
+    headers: { Cookie: f.tc, "x-portal": "teacher" },
+  });
+  assert.equal(delWithAssignment.status, 409);
+  assert.equal((await delWithAssignment.json()).error, "COURSE_HAS_ATTEMPTS");
+
+  const imported = (await f.req(f.tc, "/api/teacher/import/commit", { markdown, filename: "summary-sync.md" })).body.data;
+  const c2 = (await f.req(f.tc, "/api/teacher/courses", { name: "Practice-only course" }, 201)).body.data;
+  await f.req(f.tc, `/api/teacher/courses/${c2.id}/members`, { studentIds: [f.student.student.id] });
+  const added = (await f.req(f.tc, `/api/teacher/courses/${c2.id}/items`, { items: [{ kind: "unit", refId: imported.unitId }], visible: true }, 201)).body.data.added[0];
+  await f.req(f.sc, `/api/student/courses/${c2.id}/units/${imported.unitId}/attempt`, {});
+
+  const listed = courseListDataSchema.parse((await f.req(f.tc, "/api/teacher/courses")).body.data).courses.find(c => c.id === c2.id);
+  const detail = courseDetailDataSchema.parse((await f.req(f.tc, "/api/teacher/courses/" + c2.id)).body.data);
+  const rawPatched = (await f.req(f.tc, "/api/teacher/courses/" + c2.id, { name: "Practice-only renamed" }, 200, "PATCH")).body.data;
+  assert.equal(courseDataSchema.parse(rawPatched).title, "Practice-only renamed");
+  const patched = courseSummarySchema.parse(rawPatched);
+  assert.equal(listed.hasAttempts, true);
+  assert.equal(detail.hasAttempts, true);
+  assert.equal(patched.hasAttempts, true);
+  assert.equal(listed.itemCount, 1);
+  assert.equal(patched.itemCount, 1);
+  assert.equal(listed.visibleItemCount, 1);
+  assert.equal(patched.visibleItemCount, 1);
+  assert.deepEqual(listed.memberIds, [f.student.student.id]);
+  assert.deepEqual(patched.memberIds, [f.student.student.id]);
+  const delWithCourseAttempt = await f.server.app.request("http://localhost/api/teacher/courses/" + c2.id, {
+    method: "DELETE",
+    headers: { Cookie: f.tc, "x-portal": "teacher" },
+  });
+  assert.equal(delWithCourseAttempt.status, 409);
+  assert.equal((await delWithCourseAttempt.json()).error, "COURSE_HAS_ATTEMPTS");
+  assert.ok(added.id);
+
+  // Empty course with archived meta, section parent prefs, and item publishAt cleans up 100% of host_kv_prefs
+  const emptyCourse = (await f.req(f.tc, "/api/teacher/courses", { name: "Disposable empty course" }, 201)).body.data;
+  const section = (await f.req(f.tc, `/api/teacher/courses/${emptyCourse.id}/catalog`, { action: "createFolder", title: "Week 1", parentId: null }, 201)).body.data;
+  const item = (await f.req(f.tc, `/api/teacher/courses/${emptyCourse.id}/items`, { items: [{ kind: "unit", refId: imported.unitId }], visible: true }, 201)).body.data.added[0];
+  await f.req(f.tc, `/api/teacher/courses/${emptyCourse.id}/catalog`, { action: "move", ids: [item.id], parentId: section.id }, 200);
+  await f.req(f.tc, `/api/teacher/course-items/${item.id}`, { publishAt: "2099-01-01T00:00:00.000Z" }, 200, "PATCH");
+  await f.req(f.tc, "/api/teacher/courses/" + emptyCourse.id, { archived: true }, 200, "PATCH");
+
+  const db = f.server.handle.app.kernel.store.db;
+  const prefsBefore = db.prepare("SELECT COUNT(*) AS n FROM host_kv_prefs WHERE scope_id IN (?, ?)").get(emptyCourse.id, item.id).n;
+  assert.equal(prefsBefore, 3);
+  const delEmpty = await f.server.app.request("http://localhost/api/teacher/courses/" + emptyCourse.id, {
+    method: "DELETE",
+    headers: { Cookie: f.tc, "x-portal": "teacher" },
+  });
+  assert.equal(delEmpty.status, 200);
+  const prefsAfter = db.prepare("SELECT COUNT(*) AS n FROM host_kv_prefs WHERE scope_id IN (?, ?)").get(emptyCourse.id, item.id).n;
+  assert.equal(prefsAfter, 0);
+  assert.ok(db.prepare("SELECT 1 FROM host_kv_prefs WHERE scope_id = ?").get(f.student.student.studentId));
 });

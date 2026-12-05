@@ -472,55 +472,13 @@ describe("AssignmentEditDialog 学生重做（hall-15313）", () => {
   });
 });
 
-describe("AssignmentEditDialog AI 伴学策略（SAI-07）", () => {
-  it("AI 策略区与答案公布时机同表单可见，含复盘早于公布的关联说明", async () => {
+describe("AssignmentEditDialog 不挂载未实现的作业级 AI 策略（P0 #6）", () => {
+  it("打开编辑弹层不渲染 AI 伴学策略区块，且不发起任何作业级 ai-policy 请求", async () => {
     renderDialog();
     expect(await screen.findByText("答案公布时机")).toBeInTheDocument();
-    // AI 策略区挂在公布时机之后（可看见的关联位置），查询按作业发起
-    expect(screen.getByText("AI 伴学策略")).toBeInTheDocument();
-    expect(
-      await screen.findByText(/可能早于普通答案公布/u),
-    ).toBeInTheDocument();
-    await waitFor(() =>
-      expect(mockedFetchAiPolicy).toHaveBeenCalledWith({
-        type: "assignment",
-        id: ASSIGNMENT_ID,
-      }),
-    );
-    expect(
-      screen.getByRole("radio", { name: "继承（当前：开放伴学）" }),
-    ).toBeChecked();
-  });
-
-  it("AI 策略独立保存（不动作业 PATCH）；未保存时关闭弹层须确认", async () => {
-    const { onClose } = renderDialog();
-    await screen.findByText("AI 伴学策略");
-    // 改为仅启发：只入 AI 草稿，不触发作业 PATCH
-    fireEvent.click(await screen.findByRole("radio", { name: "仅启发" }));
-    expect(mockedUpdate).not.toHaveBeenCalled();
-    // 未保存的 AI 编辑并入关闭守卫（§4-5 + SAI-07）
-    fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    expect(await screen.findByText("放弃未保存的内容？")).toBeVisible();
-    expect(onClose).not.toHaveBeenCalled();
-    // 回到弹层，独立保存 AI 策略
-    fireEvent.click(screen.getByRole("button", { name: "继续编辑" }));
-    const saved = {
-      mode: "guided_only" as const,
-      resolution: {
-        usable: true,
-        mode: "guided_only" as const,
-        reason: "assignment_override" as const,
-      },
-    };
-    mockedPutAiPolicy.mockResolvedValue(saved);
-    mockedFetchAiPolicy.mockResolvedValue(saved);
-    fireEvent.click(screen.getByRole("button", { name: "保存 AI 策略" }));
-    await waitFor(() =>
-      expect(mockedPutAiPolicy).toHaveBeenCalledWith(
-        { type: "assignment", id: ASSIGNMENT_ID },
-        "guided_only",
-      ),
-    );
-    expect(mockedUpdate).not.toHaveBeenCalled();
+    expect(screen.queryByText("AI 伴学策略")).not.toBeInTheDocument();
+    expect(mockedFetchAiPolicy).not.toHaveBeenCalled();
+    expect(mockedFetchAiSettings).not.toHaveBeenCalled();
+    expect(mockedPutAiPolicy).not.toHaveBeenCalled();
   });
 });

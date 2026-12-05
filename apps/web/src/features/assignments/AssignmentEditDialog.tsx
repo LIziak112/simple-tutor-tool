@@ -32,7 +32,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
-import { AiPolicyOverrideField } from "@/features/student-ai/AiPolicyOverrideField";
 import { useStudents } from "@/features/students/student-queries";
 import { ApiError } from "@/lib/api-response";
 import { localInputToUtcIso, utcIsoToLocalInput } from "@/lib/time";
@@ -91,7 +90,6 @@ export function AssignmentEditDialog({
   >(null);
   const [addMode, setAddMode] = useState<"course" | "any" | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
-  const [aiPolicyDirty, setAiPolicyDirty] = useState(false);
 
   const detail = detailQuery.data;
 
@@ -107,7 +105,7 @@ export function AssignmentEditDialog({
 
   function requestClose(): void {
     if (updateMutation.isPending) return;
-    if (metaDirty || aiPolicyDirty) {
+    if (metaDirty) {
       setConfirmDiscard(true);
       return;
     }
@@ -379,10 +377,6 @@ export function AssignmentEditDialog({
                 </div>
               </div>
 
-              <AiPolicyOverrideField
-                subject={{ type: "assignment", id: assignment.id }}
-                onDirtyChange={setAiPolicyDirty}
-              />
               <Button
                 type="submit"
                 variant="outline"
@@ -579,7 +573,7 @@ export function AssignmentEditDialog({
 
         {confirmDiscard && (
           <DiscardConfirmDialog
-            description="关闭后已修改但未保存的标题/截止时间/公布时机或 AI 伴学策略会丢失（名单操作即时生效，不受影响）。"
+            description="关闭后已修改但未保存的标题/截止时间或公布时机会丢失（名单操作即时生效，不受影响）。"
             onCancel={() => setConfirmDiscard(false)}
             onDiscard={onClose}
           />
