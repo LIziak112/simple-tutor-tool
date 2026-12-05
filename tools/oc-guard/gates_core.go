@@ -123,7 +123,7 @@ func runLockGate(snap *RepoSnapshot) GateResult {
 			b.WriteString(m)
 			b.WriteByte('\n')
 		}
-		b.WriteString("Submit docs/CCR_TEMPLATE.md for human approval instead of editing locked contracts/core/specs/tests.")
+		b.WriteString("Record a human-approved CCR under docs/ccr/ (with CCR_APPROVED=true) instead of editing locked contracts/core/specs/tests.")
 		return GateResult{
 			Stderr: []string{b.String()},
 			Failed: true,
@@ -754,6 +754,25 @@ func checkAgentsDocDrift(snap *RepoSnapshot) []string {
 	return violations
 }
 
+func findSpecLineColGo(rec *FileRecord, spec string) (int, int) {
+	src := rec.Clean
+	if src == "" {
+		src = rec.Text
+	}
+	idx := strings.Index(src, `"`+spec+`"`)
+	if idx >= 0 {
+		idx++
+	} else {
+		idx = strings.Index(src, `'`+spec+`'`)
+		if idx >= 0 {
+			idx++
+		} else {
+			return 1, 1
+		}
+	}
+	return offsetToLineColGo(rec.Text, buildLineStartsGo(rec.Text), idx)
+}
+
 func runDepsGate(snap *RepoSnapshot) GateResult {
 	var depsFiles []*FileRecord
 	for _, rec := range snap.CodeFiles {
@@ -763,7 +782,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 	}
 
 	var violations []string
-	checkDir := func(relDir string, fn func(relFile, spec string) string) {
+	checkDir := func(relDir, fixHint string, fn func(relFile, spec string) string) {
 		prefix := relDir + "/"
 		for _, rec := range depsFiles {
 			if !strings.HasPrefix(rec.RelPath, prefix) {
@@ -771,13 +790,17 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 			}
 			for _, spec := range rec.AllSpecs {
 				if msg := fn(rec.RelPath, spec); msg != "" {
-					violations = append(violations, fmt.Sprintf("%s -> %q: %s", rec.RelPath, spec, msg))
+					line, col := findSpecLineColGo(rec, spec)
+					violations = append(violations, fmt.Sprintf(
+						"%s:%d:%d [DEPS_BOUNDARY] %s -> %q: %s. Fix: %s",
+						rec.RelPath, line, col, rec.RelPath, spec, msg, fixHint,
+					))
 				}
 			}
 		}
 	}
 
-	checkDir("packages/kernel-core/src", func(_ string, spec string) string {
+	checkDir("packages/kernel-core/src", "Keep pure contracts/policies in @learning-kernel/core and inject host behavior through SPI interfaces.", func(_ string, spec string) string {
 		if strings.HasPrefix(spec, "@learning-kernel/runtime") ||
 			strings.HasPrefix(spec, "@ownclass/") ||
 			strings.HasPrefix(spec, "@tutor/") ||
@@ -787,7 +810,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		return ""
 	})
 
-	checkDir("packages/kernel-runtime/src", func(_ string, spec string) string {
+	checkDir("packages/kernel-runtime/src", "Move OwnClass domain logic into packages/ownclass-plugins and register via Kernel SPI.", func(_ string, spec string) string {
 		if strings.HasPrefix(spec, "@ownclass/") ||
 			strings.HasPrefix(spec, "@tutor/") ||
 			strings.Contains(spec, "apps/") {
@@ -796,7 +819,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		return ""
 	})
 
-	checkDir("packages/ownclass-web-sdk/src", func(_ string, spec string) string {
+	checkDir("packages/ownclass-web-sdk/src", "Depend only on @learning-kernel/core or @tutor/contract shared types in ownclass-web-sdk.", func(_ string, spec string) string {
 		if strings.HasPrefix(spec, "@learning-kernel/runtime") ||
 			strings.HasPrefix(spec, "@ownclass/plugins") ||
 			strings.Contains(spec, "apps/") {
@@ -807,7 +830,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 
 	for _, bucket := range []string{"drivers", "evaluators", "compilers", "presets"} {
 		b := bucket
-		checkDir("packages/ownclass-plugins/src/"+b, func(relFile, spec string) string {
+		checkDir("packages/ownclass-plugins/src/"+b, "Communicate across plugins via @learning-kernel/core contracts or wire them in registry.ts.", func(relFile, spec string) string {
 			base := path.Base(relFile)
 			crossBucket := strings.Contains(spec, "../drivers/") ||
 				strings.Contains(spec, "../evaluators/") ||
@@ -826,7 +849,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		})
 	}
 
-	checkDir("apps/web/src", func(relFile, spec string) string {
+	checkDir("apps/web/src", "Use @/kernel/* ProjectedView workspaces, @/features/question-display, and @tutor/contract DTOs instead.", func(relFile, spec string) string {
 		if isRetiredWebGlueImport(relFile, spec) {
 			return "apps/web/src must not depend on retired legacy attempt/answering/teacher-attempts glue"
 		}
@@ -836,7 +859,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		return ""
 	})
 
-	checkDir("packages/kits", func(_ string, spec string) string {
+	checkDir("packages/kits", "Pass domain data into kits via plain props/callbacks from workspace-shell or apps/web.", func(_ string, spec string) string {
 		if strings.HasPrefix(spec, "@learning-kernel/") ||
 			strings.HasPrefix(spec, "@ownclass/cognitive-core") ||
 			strings.HasPrefix(spec, "@ownclass/plugins") ||
@@ -849,7 +872,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		return ""
 	})
 
-	checkDir("packages/workspace-shell/src/core", func(_ string, spec string) string {
+	checkDir("packages/workspace-shell/src/core", "Place React/DOM bindings under packages/workspace-shell/src/shell or apps/web/src/kernel.", func(_ string, spec string) string {
 		isReact := spec == "react" || strings.HasPrefix(spec, "react/") || strings.HasPrefix(spec, "react-dom")
 		if isReact ||
 			strings.HasPrefix(spec, "@learning-kernel/runtime") ||
@@ -861,7 +884,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		return ""
 	})
 
-	checkDir("extensions", func(relFile, spec string) string {
+	checkDir("extensions", "Coordinate sibling extensions through @ownclass/workspace-shell host surfaces instead of direct peer imports.", func(relFile, spec string) string {
 		parts := strings.Split(relFile, "/")
 		if len(parts) < 2 {
 			return ""
@@ -889,7 +912,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		return ""
 	})
 
-	checkDir("packages/cognitive-core/src", func(_ string, spec string) string {
+	checkDir("packages/cognitive-core/src", "Route Plane 2 <-> Plane 1 calls strictly through Guard / AgentKernelBridge contracts.", func(_ string, spec string) string {
 		if strings.HasPrefix(spec, "@learning-kernel/runtime") ||
 			strings.Contains(spec, "kernel-runtime") ||
 			strings.Contains(spec, "apps/") {
@@ -900,7 +923,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 
 	for _, uiLayer := range []string{"apps/web/src/components/ui", "apps/web/src/components/patterns"} {
 		layer := uiLayer
-		checkDir(layer, func(relFile, spec string) string {
+		checkDir(layer, "Accept upper-layer content via ReactNode slots/props or move feature-specific views under apps/web/src/features/.", func(relFile, spec string) string {
 			if isUiUpperLayerImport(spec) {
 				return fmt.Sprintf("%s (L1/L2 UI) must not reverse-import upper layers (@/features, @/pages, @/kernel)", layer)
 			}
@@ -916,17 +939,37 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 	}
 
 	for _, rec := range depsFiles {
-		if !strings.HasPrefix(rec.RelPath, "apps/web/src/") {
+		if !strings.HasPrefix(rec.RelPath, "apps/") &&
+			!strings.HasPrefix(rec.RelPath, "packages/") &&
+			!strings.HasPrefix(rec.RelPath, "extensions/") {
 			continue
 		}
 		base := path.Base(rec.RelPath)
-		if (base == "index.ts" || base == "index.tsx") && !allowedWebBarrels[rec.RelPath] {
+		if base != "index.ts" && base != "index.tsx" {
+			continue
+		}
+		if isRuntimeGraphExcluded(rec.RelPath) || isTestOrFixturePath(rec.RelPath) {
+			continue
+		}
+		if !isAuthorizedPackageEntryIndex(rec.RelPath) && !allowedWebBarrels[rec.RelPath] {
+			scopeMsg := "unauthorized barrel file outside declared package.json entrypoints"
+			if strings.HasPrefix(rec.RelPath, "apps/web/src/") {
+				scopeMsg = "unauthorized barrel file in apps/web/src (zero index.ts(x) barrel files are allowed in apps/web/src)"
+			}
 			violations = append(violations, fmt.Sprintf(
-				"%s: unauthorized barrel file in apps/web/src (zero index.ts(x) barrel files are allowed in apps/web/src)",
-				rec.RelPath,
+				"%s:1:1 [NO_BARREL_FILE] %s: %s. Fix: Import concrete leaf modules directly instead of creating directory index.ts(x) re-export barrels.",
+				rec.RelPath, rec.RelPath, scopeMsg,
 			))
 		}
 	}
+
+	var hygieneViolations []string
+	var hygieneWg sync.WaitGroup
+	hygieneWg.Add(1)
+	go func() {
+		defer hygieneWg.Done()
+		hygieneViolations = runHygieneGates(snap)
+	}()
 
 	cycleRootSet := make(map[string]bool)
 	for _, rec := range depsFiles {
@@ -982,14 +1025,18 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 			adj[f] = targets
 		}
 		for _, scc := range findCyclicSccs(files, adj) {
+			sortedScc := make([]string, len(scc))
+			copy(sortedScc, scc)
+			sort.Strings(sortedScc)
 			violations = append(violations, fmt.Sprintf(
-				"runtime value circular dependency in %s (%d module(s)): %s",
-				srcRoot, len(scc), formatSccCycle(scc, adj),
+				"%s:1:1 [NO_RUNTIME_CYCLE] runtime value circular dependency in %s (%d module(s)): %s. Fix: Extract shared pure helpers/types into a lower leaf module or switch type-only imports to 'import type'.",
+				sortedScc[0], srcRoot, len(scc), formatSccCycle(scc, adj),
 			))
 		}
 	}
 
-	violations = append(violations, checkAgentsDocDrift(snap)...)
+	hygieneWg.Wait()
+	violations = append(violations, hygieneViolations...)
 
 	if len(violations) > 0 {
 		lines := make([]string, 0, len(violations)+1)
@@ -1001,6 +1048,6 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 	}
 
 	return GateResult{
-		Stdout: []string{"DEPS GATE PASSED (3-kernel unidirectional layering, legacy glue seal, L1/L2 UI purity, barrel ratchet, zero server/pkg/web runtime cycles, and AGENTS.md doc-drift guard verified)."},
+		Stdout: []string{"DEPS GATE PASSED (3-kernel layering, full-repo barrel ratchet, zero runtime cycles, TS/UI/CDN hygiene, DSL mirror parity, doc-drift, and ink redlines verified)."},
 	}
 }

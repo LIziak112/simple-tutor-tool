@@ -482,16 +482,14 @@ func needsLexAndSpecs(rel string, hasDot bool) bool {
 		return false
 	}
 	return strings.HasPrefix(rel, "packages/") ||
-		strings.HasPrefix(rel, "apps/web/src/") ||
-		strings.HasPrefix(rel, "apps/server/src/") ||
+		strings.HasPrefix(rel, "apps/") ||
 		strings.HasPrefix(rel, "extensions/")
 }
 
 func shouldPreloadFile(rel string) bool {
 	if isCodePath(rel) {
 		if !hasDotPathSegment(rel) && (strings.HasPrefix(rel, "packages/") ||
-			strings.HasPrefix(rel, "apps/web/src/") ||
-			strings.HasPrefix(rel, "apps/server/src/") ||
+			strings.HasPrefix(rel, "apps/") ||
 			strings.HasPrefix(rel, "extensions/")) {
 			return true
 		}
@@ -500,10 +498,18 @@ func shouldPreloadFile(rel string) bool {
 		}
 		return false
 	}
-	if rel == "LOCKED_MANIFEST.sha256" || rel == "AGENTS.md" || rel == "package.json" || rel == "scripts/file-size-baseline.json" {
+	if rel == "LOCKED_MANIFEST.sha256" || rel == "AGENTS.md" || rel == "README.md" ||
+		rel == "dsl-kit/README.md" || rel == "package.json" || rel == "scripts/file-size-baseline.json" ||
+		rel == "apps/web/index.html" {
 		return true
 	}
-	if strings.HasPrefix(rel, "apps/web/src/styles/") && strings.HasSuffix(rel, ".css") {
+	if strings.HasPrefix(rel, "apps/web/") && strings.HasSuffix(rel, ".css") {
+		return true
+	}
+	if strings.HasPrefix(rel, "docs/dsl/") || strings.HasPrefix(rel, "dsl-kit/") {
+		return rel != "dsl-kit/tutor-lint.mjs"
+	}
+	if strings.HasSuffix(rel, "/package.json") && strings.Count(rel, "/") <= 3 {
 		return true
 	}
 	return false

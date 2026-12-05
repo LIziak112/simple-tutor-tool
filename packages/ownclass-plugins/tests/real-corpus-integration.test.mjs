@@ -8,7 +8,7 @@ import { stemMdLeaksAnswers } from '@tutor/md-dsl';
 import { OwnClassKernelApp, OwnClassMdDslCompiler, SpecPresetRegistry } from '../dist/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SAMPLES_ROOT = path.join(__dirname, 'fixtures', 'ownclass-samples');
+const SAMPLES_ROOT = path.resolve(__dirname, '..', '..', '..', 'samples');
 
 test('Real Corpus 1: ALL 7 invalid samples/qm/*.md are rejected with their exact expected lint error codes', () => {
   const qmDir = path.join(SAMPLES_ROOT, 'qm');

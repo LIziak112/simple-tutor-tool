@@ -1,25 +1,17 @@
 #!/usr/bin/env node
 /**
- * Architecture Dependency Boundary & Ink Redlines Gate (`npm run gate:deps`)
+ * Architecture Dependency Boundary, Hygiene & Ink Redlines Gate (`npm run gate:deps`)
  *
- * 1. `packages/kernel-core/src` -> zero imports from runtime, plugins, web-sdk, @tutor/<pkg>, or apps/<app>.
- * 2. `packages/kernel-runtime/src` -> zero imports from plugins, web-sdk, @tutor/<pkg>, or apps/<app>.
- * 3. `packages/ownclass-web-sdk/src` -> zero imports from kernel-runtime, ownclass-plugins, or apps/<app>.
- * 4. `packages/ownclass-plugins/src/{drivers,evaluators,compilers,presets}` -> sibling isolation (except `registry.ts`).
- * 5. `apps/web/src` -> zero imports from retired legacy glue (`features/{attempt,answering,teacher-attempts}`) or `apps/server`.
- * 6. `packages/kits/<kit>` -> pure UI primitives; ZERO imports from `@learning-kernel/<pkg>`, `cognitive-core`, `ownclass-plugins`, or `apps/<app>`.
- * 7. `packages/workspace-shell/src/core` -> Plane 3 Layer 0; ZERO imports from `react`, `react-dom`, `kernel-runtime`, `cognitive-core`, `ownclass-plugins`, or `apps/<app>`.
- * 8. `extensions/<ext>` -> ZERO horizontal cross-imports between sibling extension directories.
- * 9. `packages/cognitive-core/src` -> ZERO imports from `@learning-kernel/runtime` internals or `apps/<app>` (must traverse Guard via bridge).
- * 10. `apps/web/src/components/{ui,patterns}` -> L1/L2 UI purity; ZERO static/dynamic/re-export imports into `features`, `pages`, or `kernel`.
- * 11. `apps/web/src` -> barrel file ratchet; ZERO `index.ts(x)` barrel files are permitted.
- * 12. `apps/server/src`, `packages/<pkg>/src`, `packages/kits/<kit>/src` -> ZERO runtime value circular dependencies (Tarjan SCC).
- * 13. `AGENTS.md` -> zero stale repository path or npm script references (doc-drift guard).
- * 14. `apps/web/src` -> ZERO runtime value circular dependencies across `@/` alias & relative imports (Tarjan SCC).
- * 15. `[INK-REDLINES]` -> `PaperPresentation` ancestor chain coordinate-trap guard & dark `--paper-surface: #F1EFE9` lock.
+ * Every violation reports `relPath:line:col [RULE_CODE] <problem> Fix: <concrete replacement>`
+ * so contributors and coding agents can locate and repair issues without prose bloat in AGENTS.md.
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  checkHygieneGates,
+  isAuthorizedPackageEntryIndex,
+  offsetToLineCol,
+} from './check-hygiene-gates.mjs';
 import { checkInkRedlines } from './check-ink-redlines.mjs';
 
 function resolveRoot() {
@@ -38,6 +30,8 @@ const REEXPORT_FROM_RE =
 const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*(?:,\s*\{[\s\S]*?\}\s*)?\)/g;
 const SOURCE_FILE_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const RUNTIME_GRAPH_EXCLUDED_RE = /(\.d\.[cm]?ts$|\.(test|spec)\.[cm]?[jt]sx?$)/;
+const BARREL_EXCLUDED_RE =
+  /(\.d\.[cm]?ts$|\.(test|spec)\.[cm]?[jt]sx?$|\/(?:test|tests|__tests__|fixtures|__fixtures__|__mocks__)\/)/;
 const CODE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
 const JS_SPEC_EXT_MAP = new Map([
   ['.js', ['.ts', '.tsx', '.mts', '.cts']],
@@ -48,10 +42,16 @@ const JS_SPEC_EXT_MAP = new Map([
 
 const RETIRED_WEB_GLUE_SEGMENTS = ['features/attempt', 'features/answering', 'features/teacher-attempts'];
 
-const ALLOWED_WEB_BARRELS = new Set();
+function stripCommentsPreserveLines(code) {
+  return code.replace(COMMENT_OR_STR_RE, (m, str) => (str !== undefined ? str : m.replace(/[^\n]/g, ' ')));
+}
 
-function stripComments(code) {
-  return code.replace(COMMENT_OR_STR_RE, (_m, str) => (str !== undefined ? str : ' '));
+function buildLineStarts(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) starts.push(i + 1);
+  }
+  return starts;
 }
 
 function walkFiles(dir, out = []) {
@@ -85,55 +85,79 @@ function isTypeOnlyDynamicMatch(clean, match) {
   return Boolean(propMatch && !['then', 'catch', 'finally'].includes(propMatch[1]));
 }
 
-function collectClauseSpecs(clean, regex, runtimeOnly, out) {
-  for (const m of clean.matchAll(regex)) {
-    if (!runtimeOnly || !isPureTypeClause(m[1])) out.push(m[2]);
-  }
-}
+function extractSpecifiersWithLoc(code, { runtimeOnly = false } = {}) {
+  const clean = stripCommentsPreserveLines(code);
+  const lineStarts = buildLineStarts(code);
+  const items = [];
 
-function extractSpecifiers(code, { runtimeOnly = false } = {}) {
-  const clean = stripComments(code);
-  const specs = Array.from(clean.matchAll(SIDE_EFFECT_IMPORT_RE), (m) => m[1]);
-  collectClauseSpecs(clean, STATIC_IMPORT_RE, runtimeOnly, specs);
-  collectClauseSpecs(clean, REEXPORT_FROM_RE, runtimeOnly, specs);
-  for (const m of clean.matchAll(DYNAMIC_IMPORT_RE)) {
-    if (!runtimeOnly || !isTypeOnlyDynamicMatch(clean, m)) specs.push(m[1]);
+  for (const m of clean.matchAll(SIDE_EFFECT_IMPORT_RE)) {
+    const specOffset = (m.index ?? 0) + m[0].lastIndexOf(m[1]);
+    items.push({ spec: m[1], ...offsetToLineCol(code, lineStarts, specOffset) });
   }
-  return specs;
+  for (const m of clean.matchAll(STATIC_IMPORT_RE)) {
+    if (!runtimeOnly || !isPureTypeClause(m[1])) {
+      const specOffset = (m.index ?? 0) + m[0].lastIndexOf(m[2]);
+      items.push({ spec: m[2], ...offsetToLineCol(code, lineStarts, specOffset) });
+    }
+  }
+  for (const m of clean.matchAll(REEXPORT_FROM_RE)) {
+    if (!runtimeOnly || !isPureTypeClause(m[1])) {
+      const specOffset = (m.index ?? 0) + m[0].lastIndexOf(m[2]);
+      items.push({ spec: m[2], ...offsetToLineCol(code, lineStarts, specOffset) });
+    }
+  }
+  for (const m of clean.matchAll(DYNAMIC_IMPORT_RE)) {
+    if (!runtimeOnly || !isTypeOnlyDynamicMatch(clean, m)) {
+      const specOffset = (m.index ?? 0) + m[0].lastIndexOf(m[1]);
+      items.push({ spec: m[1], ...offsetToLineCol(code, lineStarts, specOffset) });
+    }
+  }
+  return items;
 }
 
 const violations = [];
 
-function checkDir(relDir, ruleFn) {
+function checkDir(relDir, ruleFn, fixHint) {
   for (const file of walkFiles(path.join(ROOT, relDir))) {
     const relFile = path.relative(ROOT, file).replace(/\\/g, '/');
     const code = fs.readFileSync(file, 'utf8');
-    for (const spec of extractSpecifiers(code)) {
+    for (const { spec, line, col } of extractSpecifiersWithLoc(code)) {
       const err = ruleFn(relFile, spec, file);
-      if (err) violations.push(`${relFile} -> "${spec}": ${err}`);
+      if (err) {
+        violations.push(`${relFile}:${line}:${col} [DEPS_BOUNDARY] ${relFile} -> "${spec}": ${err}. Fix: ${fixHint}`);
+      }
     }
   }
 }
 
 // Rule 1: kernel-core purity
-checkDir('packages/kernel-core/src', (_file, spec) =>
-  /^(@learning-kernel\/runtime|@ownclass\/|@tutor\/)/.test(spec) || spec.includes('apps/')
-    ? 'kernel-core must not depend on runtime, plugins, web-sdk, @tutor/*, or apps/*'
-    : null,
+checkDir(
+  'packages/kernel-core/src',
+  (_file, spec) =>
+    /^(@learning-kernel\/runtime|@ownclass\/|@tutor\/)/.test(spec) || spec.includes('apps/')
+      ? 'kernel-core must not depend on runtime, plugins, web-sdk, @tutor/*, or apps/*'
+      : null,
+  'Keep pure contracts/policies in @learning-kernel/core and inject host behavior through SPI interfaces.',
 );
 
 // Rule 2: kernel-runtime neutrality
-checkDir('packages/kernel-runtime/src', (_file, spec) =>
-  /^(@ownclass\/|@tutor\/)/.test(spec) || spec.includes('apps/')
-    ? 'kernel-runtime must stay domain-neutral (no @ownclass/*, @tutor/*, or apps/*)'
-    : null,
+checkDir(
+  'packages/kernel-runtime/src',
+  (_file, spec) =>
+    /^(@ownclass\/|@tutor\/)/.test(spec) || spec.includes('apps/')
+      ? 'kernel-runtime must stay domain-neutral (no @ownclass/*, @tutor/*, or apps/*)'
+      : null,
+  'Move OwnClass domain logic into packages/ownclass-plugins and register via Kernel SPI.',
 );
 
 // Rule 3: web-sdk isolation
-checkDir('packages/ownclass-web-sdk/src', (_file, spec) =>
-  /^(@learning-kernel\/runtime|@ownclass\/plugins)/.test(spec) || spec.includes('apps/')
-    ? 'ownclass-web-sdk must not import server runtime, server plugins, or apps/*'
-    : null,
+checkDir(
+  'packages/ownclass-web-sdk/src',
+  (_file, spec) =>
+    /^(@learning-kernel\/runtime|@ownclass\/plugins)/.test(spec) || spec.includes('apps/')
+      ? 'ownclass-web-sdk must not import server runtime, server plugins, or apps/*'
+      : null,
+  'Depend only on @learning-kernel/core or @tutor/contract shared types in ownclass-web-sdk.',
 );
 
 // Rule 4: plugin sibling isolation inside ownclass-plugins
@@ -151,12 +175,20 @@ function checkPluginSibling(bucket, relFile, spec) {
 }
 
 for (const bucket of ['drivers', 'evaluators', 'compilers', 'presets']) {
-  checkDir(`packages/ownclass-plugins/src/${bucket}`, (relFile, spec) => checkPluginSibling(bucket, relFile, spec));
+  checkDir(
+    `packages/ownclass-plugins/src/${bucket}`,
+    (relFile, spec) => checkPluginSibling(bucket, relFile, spec),
+    'Communicate across plugins via @learning-kernel/core contracts or wire them in registry.ts.',
+  );
 }
 
 // Rule 5: entire frontend apps/web/src must not import retired legacy glue or server runtime code
 function isRetiredWebGlueImport(spec, absFile) {
-  if (RETIRED_WEB_GLUE_SEGMENTS.some((seg) => spec === `@/${seg}` || spec.startsWith(`@/${seg}/`) || spec.includes(`/${seg}/`) || spec.endsWith(`/${seg}`))) {
+  if (
+    RETIRED_WEB_GLUE_SEGMENTS.some(
+      (seg) => spec === `@/${seg}` || spec.startsWith(`@/${seg}/`) || spec.includes(`/${seg}/`) || spec.endsWith(`/${seg}`),
+    )
+  ) {
     return true;
   }
   if (!spec.startsWith('.')) return false;
@@ -164,34 +196,44 @@ function isRetiredWebGlueImport(spec, absFile) {
   return /^apps\/web\/src\/features\/(attempt|answering|teacher-attempts)(\/|$)/.test(resolved);
 }
 
-checkDir('apps/web/src', (_file, spec, absFile) => {
-  if (isRetiredWebGlueImport(spec, absFile)) {
-    return 'apps/web/src must not depend on retired legacy attempt/answering/teacher-attempts glue';
-  }
-  if (spec.includes('apps/server') || spec.startsWith('@learning-kernel/runtime')) {
-    return 'frontend apps/web/src must not import server runtime code';
-  }
-  return null;
-});
-
-// Rule 6: packages/kits/* pure UI primitive isolation (W-15 / VG-8)
-checkDir('packages/kits', (_file, spec) =>
-  /^(@learning-kernel\/|@ownclass\/cognitive-core|@ownclass\/plugins)/.test(spec) ||
-  ['kernel-core', 'kernel-runtime', 'cognitive-core', 'apps/'].some((p) => spec.includes(p))
-    ? 'packages/kits/* must stay pure UI primitives (forbidden dependency on kernel/cognitive/plugins/apps)'
-    : null,
+checkDir(
+  'apps/web/src',
+  (_file, spec, absFile) => {
+    if (isRetiredWebGlueImport(spec, absFile)) {
+      return 'apps/web/src must not depend on retired legacy attempt/answering/teacher-attempts glue';
+    }
+    if (spec.includes('apps/server') || spec.startsWith('@learning-kernel/runtime')) {
+      return 'frontend apps/web/src must not import server runtime code';
+    }
+    return null;
+  },
+  'Use @/kernel/* ProjectedView workspaces, @/features/question-display, and @tutor/contract DTOs instead.',
 );
 
-// Rule 7: packages/workspace-shell/src/core Layer 0 isolation (W-1 / W-VG-6)
-checkDir('packages/workspace-shell/src/core', (_file, spec) =>
-  /^react($|\/|\-dom)/.test(spec) ||
-  /^(@learning-kernel\/runtime|@ownclass\/plugins|@ownclass\/cognitive-core)/.test(spec) ||
-  spec.includes('apps/')
-    ? 'packages/workspace-shell/src/core must not depend on React, kernel-runtime, cognitive-core, plugins, or apps/*'
-    : null,
+// Rule 6: packages/kits/* pure UI primitive isolation
+checkDir(
+  'packages/kits',
+  (_file, spec) =>
+    /^(@learning-kernel\/|@ownclass\/cognitive-core|@ownclass\/plugins)/.test(spec) ||
+    ['kernel-core', 'kernel-runtime', 'cognitive-core', 'apps/'].some((p) => spec.includes(p))
+      ? 'packages/kits/* must stay pure UI primitives (forbidden dependency on kernel/cognitive/plugins/apps)'
+      : null,
+  'Pass domain data into kits via plain props/callbacks from workspace-shell or apps/web.',
 );
 
-// Rule 8: extensions/* zero horizontal cross-imports (W-15 / V-18 / VG-8)
+// Rule 7: packages/workspace-shell/src/core Layer 0 isolation
+checkDir(
+  'packages/workspace-shell/src/core',
+  (_file, spec) =>
+    /^react($|\/|-dom)/.test(spec) ||
+    /^(@learning-kernel\/runtime|@ownclass\/plugins|@ownclass\/cognitive-core)/.test(spec) ||
+    spec.includes('apps/')
+      ? 'packages/workspace-shell/src/core must not depend on React, kernel-runtime, cognitive-core, plugins, or apps/*'
+      : null,
+  'Place React/DOM bindings under packages/workspace-shell/src/shell or apps/web/src/kernel.',
+);
+
+// Rule 8: extensions/* zero horizontal cross-imports
 function resolveSiblingExtension(ownExt, spec, absFile) {
   if (spec.startsWith('.')) {
     const resolved = path.relative(ROOT, path.resolve(path.dirname(absFile), spec)).replace(/\\/g, '/');
@@ -202,17 +244,24 @@ function resolveSiblingExtension(ownExt, spec, absFile) {
   return match && match[1] !== ownExt ? match[1] : null;
 }
 
-checkDir('extensions', (relFile, spec, absFile) => {
-  const ownExt = relFile.split('/')[1];
-  const peer = ownExt ? resolveSiblingExtension(ownExt, spec, absFile) : null;
-  return peer ? `extension "${ownExt}" must not cross-import sibling extension "${peer}"` : null;
-});
+checkDir(
+  'extensions',
+  (relFile, spec, absFile) => {
+    const ownExt = relFile.split('/')[1];
+    const peer = ownExt ? resolveSiblingExtension(ownExt, spec, absFile) : null;
+    return peer ? `extension "${ownExt}" must not cross-import sibling extension "${peer}"` : null;
+  },
+  'Coordinate sibling extensions through @ownclass/workspace-shell host surfaces instead of direct peer imports.',
+);
 
-// Rule 9: packages/cognitive-core/src cannot bypass Guard via kernel-runtime internals (VG-8)
-checkDir('packages/cognitive-core/src', (_file, spec) =>
-  spec.startsWith('@learning-kernel/runtime') || spec.includes('kernel-runtime') || spec.includes('apps/')
-    ? 'packages/cognitive-core must interact with Plane 1 through Guard/AgentKernelBridge, never kernel-runtime internals'
-    : null,
+// Rule 9: packages/cognitive-core/src cannot bypass Guard via kernel-runtime internals
+checkDir(
+  'packages/cognitive-core/src',
+  (_file, spec) =>
+    spec.startsWith('@learning-kernel/runtime') || spec.includes('kernel-runtime') || spec.includes('apps/')
+      ? 'packages/cognitive-core must interact with Plane 1 through Guard/AgentKernelBridge, never kernel-runtime internals'
+      : null,
+  'Route Plane 2 <-> Plane 1 calls strictly through Guard / AgentKernelBridge contracts.',
 );
 
 // Rule 10: Frontend L1/L2 UI purity (apps/web/src/components/{ui,patterns})
@@ -228,17 +277,28 @@ function checkUiLayerPurity(uiLayer, spec, absFile) {
 }
 
 for (const uiLayer of ['apps/web/src/components/ui', 'apps/web/src/components/patterns']) {
-  checkDir(uiLayer, (_relFile, spec, absFile) => checkUiLayerPurity(uiLayer, spec, absFile));
+  checkDir(
+    uiLayer,
+    (_relFile, spec, absFile) => checkUiLayerPurity(uiLayer, spec, absFile),
+    'Accept upper-layer content via ReactNode slots/props or move feature-specific views under apps/web/src/features/.',
+  );
 }
 
-// Rule 11: Frontend apps/web/src barrel file ratchet
-for (const file of walkFiles(path.join(ROOT, 'apps/web/src'))) {
-  const base = path.basename(file);
-  const relFile = path.relative(ROOT, file).replace(/\\/g, '/');
-  if ((base === 'index.ts' || base === 'index.tsx') && !ALLOWED_WEB_BARRELS.has(relFile)) {
-    violations.push(
-      `${relFile}: unauthorized barrel file in apps/web/src (zero index.ts(x) barrel files are allowed in apps/web/src)`,
-    );
+// Rule 11: Full-monorepo zero unauthorized barrel file ratchet
+for (const topDir of ['apps', 'packages', 'extensions']) {
+  for (const file of walkFiles(path.join(ROOT, topDir))) {
+    const base = path.basename(file);
+    if (base !== 'index.ts' && base !== 'index.tsx') continue;
+    const relFile = path.relative(ROOT, file).replace(/\\/g, '/');
+    if (BARREL_EXCLUDED_RE.test(relFile)) continue;
+    if (!isAuthorizedPackageEntryIndex(relFile)) {
+      const scopeMsg = relFile.startsWith('apps/web/src/')
+        ? 'unauthorized barrel file in apps/web/src (zero index.ts(x) barrel files are allowed in apps/web/src)'
+        : 'unauthorized barrel file outside declared package.json entrypoints';
+      violations.push(
+        `${relFile}:1:1 [NO_BARREL_FILE] ${relFile}: ${scopeMsg}. Fix: Import concrete leaf modules directly instead of creating directory index.ts(x) re-export barrels.`,
+      );
+    }
   }
 }
 
@@ -256,13 +316,12 @@ function discoverRuntimeCycleRoots() {
   const serverSrc = path.join(ROOT, 'apps/server/src');
   const webSrc = path.join(ROOT, 'apps/web/src');
   const pkgsDir = path.join(ROOT, 'packages');
-  const roots = [
+  return [
     ...(fs.existsSync(serverSrc) ? [serverSrc] : []),
     ...(fs.existsSync(webSrc) ? [webSrc] : []),
     ...listChildSrcDirs(pkgsDir, 'kits'),
     ...listChildSrcDirs(path.join(pkgsDir, 'kits')),
-  ];
-  return roots.sort();
+  ].sort();
 }
 
 function buildTargetCandidates(raw) {
@@ -296,11 +355,11 @@ function resolveLocalRuntimeTarget(fromFile, spec, srcRoot, fileSet, allowWebAli
 function buildRuntimeGraph(srcRoot, allowWebAlias) {
   const files = walkFiles(srcRoot).filter((f) => !RUNTIME_GRAPH_EXCLUDED_RE.test(f)).sort();
   const fileSet = new Set(files);
-  const sources = new Map(files.map((f) => [f, fs.readFileSync(f, 'utf8')]));
   const adj = new Map();
-  for (const [file, code] of sources) {
-    const targets = extractSpecifiers(code, { runtimeOnly: true })
-      .map((spec) => resolveLocalRuntimeTarget(file, spec, srcRoot, fileSet, allowWebAlias))
+  for (const file of files) {
+    const code = fs.readFileSync(file, 'utf8');
+    const targets = extractSpecifiersWithLoc(code, { runtimeOnly: true })
+      .map(({ spec }) => resolveLocalRuntimeTarget(file, spec, srcRoot, fileSet, allowWebAlias))
       .filter(Boolean);
     adj.set(file, [...new Set(targets)].sort());
   }
@@ -379,49 +438,15 @@ for (const srcRoot of discoverRuntimeCycleRoots()) {
   const relSrcRoot = path.relative(ROOT, srcRoot).replace(/\\/g, '/');
   const { files, adj } = buildRuntimeGraph(srcRoot, relSrcRoot === 'apps/web/src');
   for (const scc of findCyclicSccs(files, adj)) {
+    const firstRel = path.relative(ROOT, [...scc].sort()[0]).replace(/\\/g, '/');
     violations.push(
-      `runtime value circular dependency in ${relSrcRoot} (${scc.length} module(s)): ${formatSccCycle(scc, adj)}`,
+      `${firstRel}:1:1 [NO_RUNTIME_CYCLE] runtime value circular dependency in ${relSrcRoot} (${scc.length} module(s)): ${formatSccCycle(scc, adj)}. Fix: Extract shared pure helpers/types into a lower leaf module or switch type-only imports to 'import type'.`,
     );
   }
 }
 
-// Rule 13: AGENTS.md path & npm script doc-drift guard
-const DOC_CODE_SEGMENT_RE = /```[^\n]*\n([\s\S]*?)```|`([^`\n]+)`/g;
-const DOC_TOKEN_SPLIT_RE = /[\s→;()"'<>|&+=\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+/;
-const DOC_REL_PATH_RE = /^(?:apps|packages|extensions|scripts|specs|tests|docs|ops|tools)\/[A-Za-z0-9._/-]+$/;
-const DOC_NPM_RUN_RE = /\bnpm run ([A-Za-z0-9:_-]+)/g;
-
-function checkAgentsDocDrift() {
-  const agentsPath = path.join(ROOT, 'AGENTS.md');
-  if (!fs.existsSync(agentsPath)) return;
-  const markdown = fs.readFileSync(agentsPath, 'utf8');
-  const referencedPaths = new Set();
-  for (const match of markdown.matchAll(DOC_CODE_SEGMENT_RE)) {
-    const segment = match[1] ?? match[2] ?? '';
-    for (const rawToken of segment.split(DOC_TOKEN_SPLIT_RE)) {
-      const token = rawToken.replace(/\/+$/, '');
-      if (token === 'LOCKED_MANIFEST.sha256' || DOC_REL_PATH_RE.test(token)) referencedPaths.add(token);
-    }
-  }
-  for (const relPath of referencedPaths) {
-    if (!fs.existsSync(path.join(ROOT, relPath))) {
-      violations.push(`AGENTS.md -> "${relPath}": referenced path does not exist in repository (doc drift)`);
-    }
-  }
-  const pkgJsonPath = path.join(ROOT, 'package.json');
-  if (!fs.existsSync(pkgJsonPath)) return;
-  const pkgScripts = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'))?.scripts ?? {};
-  const referencedScripts = new Set(Array.from(markdown.matchAll(DOC_NPM_RUN_RE), (m) => m[1]));
-  for (const scriptName of referencedScripts) {
-    if (!Object.hasOwn(pkgScripts, scriptName)) {
-      violations.push(
-        `AGENTS.md -> "npm run ${scriptName}": referenced npm script does not exist in package.json (doc drift)`,
-      );
-    }
-  }
-}
-
-checkAgentsDocDrift();
+// Rules 13 & 16-21: Doc drift, handoff ban, TS hygiene, CDN ban, UI jargon, pointer exclusivity, DSL mirrors
+violations.push(...checkHygieneGates(ROOT));
 
 // Rule 15: [INK-REDLINES] PaperPresentation ancestor chain & dark --paper-surface guard
 violations.push(...checkInkRedlines(ROOT));
@@ -433,5 +458,5 @@ if (violations.length > 0) {
 }
 
 console.log(
-  'DEPS GATE PASSED (3-kernel unidirectional layering, legacy glue seal, L1/L2 UI purity, barrel ratchet, zero server/pkg/web runtime cycles, AGENTS.md doc-drift, and ink redlines verified).',
+  'DEPS GATE PASSED (3-kernel layering, full-repo barrel ratchet, zero runtime cycles, TS/UI/CDN hygiene, DSL mirror parity, doc-drift, and ink redlines verified).',
 );

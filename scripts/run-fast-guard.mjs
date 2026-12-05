@@ -147,11 +147,16 @@ function ensureCompiledGoBinary() {
       }
     }
     return binPath;
-  } catch {
+  } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
     } catch {
       // ignore
+    }
+    const stderr = err && typeof err === 'object' && 'stderr' in err && err.stderr ? String(err.stderr).trim() : '';
+    if (stderr.includes('tools/oc-guard') || stderr.includes('ownclass.local/oc-guard') || stderr.includes('syntax error')) {
+      console.error(`[oc-guard] Go build failed for tools/oc-guard:\n${stderr}`);
+      process.exit(1);
     }
     return null;
   }

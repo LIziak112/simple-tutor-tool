@@ -403,3 +403,187 @@ test('run-fast-guard.mjs parity: succeeds on repo and rejects violations in both
     fs.rmSync(badTmp, { recursive: true, force: true });
   }
 });
+
+// === Phase no-prose diagnostic hygiene gates (Node + Go oc-guard parity) ===
+
+function assertBothStacksReject(tmpDir, expectedPatterns) {
+  const nodeRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', tmpDir], { encoding: 'utf8' });
+  assert.notEqual(nodeRes.status, 0, `Node check-deps must exit non-zero, got stdout: ${nodeRes.stdout}`);
+  for (const rx of expectedPatterns) {
+    assert.match(nodeRes.stderr, rx, `Node check-deps stderr missing ${rx}:\n${nodeRes.stderr}`);
+  }
+
+  const goEnv = { ...process.env };
+  delete goEnv.OC_GUARD_NO_GO;
+  const goRes = spawnSync(process.execPath, [FAST_GUARD_SCRIPT, '--root', tmpDir, '--fast-hook'], {
+    encoding: 'utf8',
+    env: goEnv,
+  });
+  assert.notEqual(goRes.status, 0, `Go oc-guard must exit non-zero, got stdout: ${goRes.stdout}`);
+  for (const rx of expectedPatterns) {
+    assert.match(goRes.stderr, rx, `Go oc-guard stderr missing ${rx}:\n${goRes.stderr}`);
+  }
+}
+
+function assertBothStacksPass(tmpDir) {
+  const nodeRes = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', tmpDir], { encoding: 'utf8' });
+  assert.equal(nodeRes.status, 0, `Node check-deps must pass clean fixture:\n${nodeRes.stderr}`);
+
+  const goEnv = { ...process.env };
+  delete goEnv.OC_GUARD_NO_GO;
+  const goRes = spawnSync(process.execPath, [FAST_GUARD_SCRIPT, '--root', tmpDir, '--fast-hook'], {
+    encoding: 'utf8',
+    env: goEnv,
+  });
+  assert.equal(goRes.status, 0, `Go oc-guard must pass clean fixture:\n${goRes.stderr}`);
+}
+
+test('Rule 16 positive & negative proof: TS hygiene catches explicit any, z.any(), as unknown as, console.log, and pointer-capture bypass with exact file:line:col and Fix guidance while allowing AbortSignal.any and comments', () => {
+  const cleanTmp = makeTempRoot({
+    'apps/server/src/clean.ts': [
+      '// Mentioning any, as unknown as, and console.log(1) inside comments must be ignored',
+      'export const literalMsg = "as unknown as and console.log(2) inside string";',
+      'export const combinedSignal = (s: AbortSignal) => AbortSignal.any([s, AbortSignal.timeout(1000)]);',
+      'export const regexOk = /\bany\b/;',
+    ].join('\n'),
+    'apps/web/src/features/ink/engine/pointer-ok.ts': [
+      'export function capturePen(el: HTMLElement, id: number) {',
+      '  el.setPointerCapture(id);',
+      '}',
+    ].join('\n'),
+    'packages/workspace-shell/src/core/index.ts': 'export const okCoreSubpath = 1;\n',
+    'packages/sample-pkg/src/index.ts': 'export const okPkgRoot = 2;\n',
+  });
+  try {
+    assertBothStacksPass(cleanTmp);
+  } finally {
+    fs.rmSync(cleanTmp, { recursive: true, force: true });
+  }
+
+  const badTmp = makeTempRoot({
+    'apps/server/src/bad-hygiene.ts': [
+      'import { z } from "zod";',
+      'export function parseInput(x: any) {',
+      '  console.log("debug", x);',
+      '  const schema = z.any();',
+      '  return schema.parse(x) as unknown as { id: string };',
+      '}',
+    ].join('\n'),
+    'apps/web/src/features/student/bad-pointer.tsx': [
+      'export function hijack(el: HTMLElement) {',
+      '  el.setPointerCapture(1);',
+      '}',
+    ].join('\n'),
+    'apps/server/src/routes/index.ts': 'export const serverBarrel = 1;\n',
+    'packages/ownclass-plugins/src/drivers/nested/index.ts': 'export const nestedBarrel = 2;\n',
+  });
+  try {
+    assertBothStacksReject(badTmp, [
+      /apps\/server\/src\/bad-hygiene\.ts:2:31 \[NO_EXPLICIT_ANY\].*Fix:/,
+      /apps\/server\/src\/bad-hygiene\.ts:3:3 \[NO_PROD_CONSOLE_LOG\].*Fix:.*process\.stdout\.write/,
+      /apps\/server\/src\/bad-hygiene\.ts:4:20 \[NO_EXPLICIT_ANY\] Explicit 'any' \(z\.any\(\)\).*Fix:/,
+      /apps\/server\/src\/bad-hygiene\.ts:5:26 \[NO_DOUBLE_CAST\].*Fix:/,
+      /apps\/web\/src\/features\/student\/bad-pointer\.tsx:2:6 \[POINTER_CAPTURE_BYPASS\].*Fix:.*ToolActivationController/,
+      /apps\/server\/src\/routes\/index\.ts:1:1 \[NO_BARREL_FILE\].*Fix:/,
+      /packages\/ownclass-plugins\/src\/drivers\/nested\/index\.ts:1:1 \[NO_BARREL_FILE\].*Fix:/,
+    ]);
+  } finally {
+    fs.rmSync(badTmp, { recursive: true, force: true });
+  }
+});
+
+test('Rule 17 & 18 positive & negative proof: NO_EXTERNAL_CDN and UI_RAW_JARGON report exact file:line:col and allow <details> troubleshooting blocks', () => {
+  const cleanUiTmp = makeTempRoot({
+    'apps/web/index.html': '<!doctype html><html><head><link rel="stylesheet" href="/assets/app.css"></head></html>\n',
+    'apps/web/src/pages/CleanPage.tsx': [
+      'export function CleanPage() {',
+      '  // Plane 2 comment is ignored',
+      '  return (',
+      '    <div>',
+      '      <p>AI 伴学与学习记忆已自动同步保存</p>',
+      '      <details><summary>高级排障</summary><code>Plane 2 cognitive.db CAS</code></details>',
+      '    </div>',
+      '  );',
+      '}',
+    ].join('\n'),
+  });
+  try {
+    assertBothStacksPass(cleanUiTmp);
+  } finally {
+    fs.rmSync(cleanUiTmp, { recursive: true, force: true });
+  }
+
+  const badUiTmp = makeTempRoot({
+    'apps/web/index.html': [
+      '<!doctype html>',
+      '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter" />',
+    ].join('\n'),
+    'apps/web/src/styles/extra.css': '@import url("https://cdn.jsdelivr.net/npm/katex/dist/katex.min.css");\n',
+    'apps/web/src/pages/JargonPage.tsx': [
+      'export function JargonPage() {',
+      '  return <p>任务已写入 Plane 2 cognitive.db 并生成橡皮擦墓碑</p>;',
+      '}',
+    ].join('\n'),
+  });
+  try {
+    assertBothStacksReject(badUiTmp, [
+      /apps\/web\/index\.html:2:.*\[NO_EXTERNAL_CDN\].*fonts\.googleapis\.com.*Fix:/,
+      /apps\/web\/src\/styles\/extra\.css:1:1 \[NO_EXTERNAL_CDN\].*cdn\.jsdelivr\.net.*Fix:/,
+      /apps\/web\/src\/pages\/JargonPage\.tsx:2:.*\[UI_RAW_JARGON\].*Plane 2.*Fix:.*apps\/web\/src\/lib\/copy\.ts/,
+      /apps\/web\/src\/pages\/JargonPage\.tsx:2:.*\[UI_RAW_JARGON\].*cognitive\.db.*Fix:/,
+      /apps\/web\/src\/pages\/JargonPage\.tsx:2:.*\[UI_RAW_JARGON\].*橡皮擦墓碑.*Fix:/,
+    ]);
+  } finally {
+    fs.rmSync(badUiTmp, { recursive: true, force: true });
+  }
+});
+
+test('Rule 19 positive & negative proof: NO_HANDOFF_LOG, NO_DUPLICATE_SAMPLES, DSL_MIRROR_DRIFT, and workspace-aware README DOC_DRIFT', () => {
+  const cleanDocsTmp = makeTempRoot({
+    'README.md': 'Run `npm run gate:fast` or `npm run gen-spec --workspace @tutor/md-dsl`.\n',
+    'package.json': JSON.stringify({
+      name: 'root-fixture',
+      private: true,
+      scripts: { 'gate:fast': 'node scripts/run-fast-guard.mjs' },
+    }),
+    'packages/md-dsl/package.json': JSON.stringify({
+      name: '@tutor/md-dsl',
+      private: true,
+      scripts: { 'gen-spec': 'node scripts/gen-spec.ts' },
+    }),
+    'docs/dsl/完整样例.md': 'line1\nline2\n',
+    'dsl-kit/完整样例.md': 'line1\nline2\n',
+  });
+  try {
+    assertBothStacksPass(cleanDocsTmp);
+  } finally {
+    fs.rmSync(cleanDocsTmp, { recursive: true, force: true });
+  }
+
+  const badDocsTmp = makeTempRoot({
+    'docs/HANDOFF-wave5.md': '# Handoff log\n',
+    'packages/ownclass-plugins/tests/fixtures/ownclass-samples/v2/dup.md': '# Dup\n',
+    'docs/dsl/完整样例.md': 'line1\ncanonical-line2\n',
+    'dsl-kit/完整样例.md': 'line1\nhand-edited-line2\n',
+    'README.md': [
+      '# Bad README',
+      'Missing path `docs/CCR_TEMPLATE.md` and dead `npm run gate:phase0`.',
+    ].join('\n'),
+    'package.json': JSON.stringify({
+      name: 'root-fixture',
+      private: true,
+      scripts: { 'gate:fast': 'node scripts/run-fast-guard.mjs' },
+    }),
+  });
+  try {
+    assertBothStacksReject(badDocsTmp, [
+      /docs\/HANDOFF-wave5\.md:1:1 \[NO_HANDOFF_LOG\].*Fix:/,
+      /packages\/ownclass-plugins\/tests\/fixtures\/ownclass-samples\/v2\/dup\.md:1:1 \[NO_DUPLICATE_SAMPLES\].*Fix:/,
+      /dsl-kit\/完整样例\.md:2:1 \[DSL_MIRROR_DRIFT\].*at line 2.*Fix:.*gen-spec/,
+      /README\.md:2:.*\[DOC_DRIFT\] README\.md -> "docs\/CCR_TEMPLATE\.md".*Fix:/,
+      /README\.md:2:.*\[DOC_DRIFT\] README\.md -> "npm run gate:phase0".*Fix:/,
+    ]);
+  } finally {
+    fs.rmSync(badDocsTmp, { recursive: true, force: true });
+  }
+});
