@@ -19,7 +19,7 @@ function choice(stem, knowledge, hints = '') {
 async function fixture(t) {
   let time = initialTime;
   const srv = createV3TestServer({
-    prefix: 'ownclass-pr228-',
+    prefix: 'ownclass-analytics-',
     secretKey: randomUUID() + randomUUID(),
     initialTime: time,
   });
@@ -43,7 +43,6 @@ async function fixture(t) {
         'content-type': 'application/json', cookie: session.cookie ?? '', 'x-portal': session.role,
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-
     });
     const json = await response.json();
     assert.equal(response.status, status, `${route}: ${JSON.stringify(json)}`);
@@ -87,17 +86,6 @@ async function fixture(t) {
       session.cookie = fresh.cookie;
     }
   }
-  const importUnit = async (slug, ...blocks) => {
-    const markdown = [`---\nkind: practice\nunit: ${slug}\ntitle: ${slug}\n---\n`, ...blocks].join('\n\n');
-    return (await api(teacher, '/api/teacher/import/commit', { markdown })).unitId;
-  };
-  const course = async (name, owner = teacher) => (await api(owner, '/api/teacher/courses', { name }, 201)).id;
-  const assignment = async (unitId, options = {}) => {
-    const { assignments } = await api(teacher, '/api/teacher/assignments', {
-      title: 'Synthetic assignment', unitIds: [unitId], studentIds: [student.id], ...options,
-    }, 201);
-    return `/api/student/assignments/${assignments[0].id}`;
-  };
   const command = (session, runId, input) => api(session, `/api/kernel/runs/${runId}/commands`, {
     operationId: randomUUID(), runId, ...input,
   });
@@ -140,31 +128,53 @@ async function fixture(t) {
     }
   }
 
-  const submit = (route, runId) => api(student, route + '/submit', { runId });
-  async function finish(route, entries) {
-    const { runId } = await api(student, route + '/attempt', {});
-    await answer(runId, entries);
-    await submit(route, runId);
-    return runId;
-  }
-  async function detail(runId) {
-    const { records } = await api(student, '/api/student/records');
-    const record = records.find(row => row.runId === runId);
-    assert.ok(record);
-    return api(teacher, '/api/teacher/attempts/' + record.attemptId);
+  function scopeFor(owner = teacher, targetStudent = student) {
+    const importUnit = async (slug, ...blocks) => {
+      const markdown = [`---\nkind: practice\nunit: ${slug}\ntitle: ${slug}\n---\n`, ...blocks].join('\n\n');
+      return (await api(owner, '/api/teacher/import/commit', { markdown })).unitId;
+    };
+    const course = async (name, courseOwner = owner) => (await api(courseOwner, '/api/teacher/courses', { name }, 201)).id;
+    const assignment = async (unitId, options = {}) => {
+      const { assignments } = await api(owner, '/api/teacher/assignments', {
+        title: 'Synthetic assignment', unitIds: [unitId], studentIds: [targetStudent.id], ...options,
+      }, 201);
+      return `/api/student/assignments/${assignments[0].id}`;
+    };
+    const submit = (route, runId) => api(targetStudent, route + '/submit', { runId });
+    async function finish(route, entries) {
+      const { runId } = await api(targetStudent, route + '/attempt', {});
+      await answer(runId, entries, targetStudent);
+      await submit(route, runId);
+      return runId;
+    }
+    async function detail(runId) {
+      const { records } = await api(targetStudent, '/api/student/records');
+      const record = records.find(row => row.runId === runId);
+      assert.ok(record);
+      return api(owner, '/api/teacher/attempts/' + record.attemptId);
+    }
+    const overview = async (query = 'days=all', session = owner) => analyticsOverviewDataSchema.parse(
+      await api(session, `/api/teacher/analytics/overview?${query}`));
+    const profile = async (query = 'days=all', session = owner) => analyticsStudentDataSchema.parse(
+      await api(session, `/api/teacher/analytics/student/${targetStudent.id}?${query}`));
+    const questions = async (query = 'days=all', session = owner) => analyticsQuestionsDataSchema.parse(
+      await api(session, `/api/teacher/analytics/questions?${query}`)).questions;
+    return { teacher: owner, student: targetStudent, importUnit, course, assignment, submit, finish, detail, overview, profile, questions };
   }
 
-  const overview = async (query = 'days=all', session = teacher) => analyticsOverviewDataSchema.parse(
-    await api(session, `/api/teacher/analytics/overview?${query}`));
-  const profile = async (query = 'days=all', session = teacher) => analyticsStudentDataSchema.parse(
-    await api(session, `/api/teacher/analytics/student/${student.id}?${query}`));
-  const questions = async (query = 'days=all', session = teacher) => analyticsQuestionsDataSchema.parse(
-    await api(session, `/api/teacher/analytics/questions?${query}`)).questions;
-  return { api, request, teacher, student, register, learner, importUnit, course, assignment, answer, submit, finish,
-    detail, overview, profile, questions, move, renew, acrossRestart, boot, command, now: () => time, origin: () => srv.origin() };
+  async function tenant(slug) {
+    const owner = await register(slug + '_owner');
+    const targetStudent = await learner(slug + '_learner', owner);
+    return scopeFor(owner, targetStudent);
+  }
+
+  return {
+    api, request, ...scopeFor(teacher, student), register, learner, scopeFor, tenant, answer,
+    move, renew, acrossRestart, boot, command, now: () => time, origin: () => srv.origin(),
+  };
 }
 
-test('228 scope, weeks and redo survive independent process restarts', async t => {
+test('analytics scope, weeks and redo survive independent process restarts', async t => {
   const f = await fixture(t);
   const stem = 'Course and assignment question';
   const unit = await f.importUnit('analytics_scope', choice(stem, 'scope'));
@@ -272,7 +282,7 @@ test('228 scope, weeks and redo survive independent process restarts', async t =
   }
 });
 
-test('228 frozen identity, effective judgments and wrong answer ranking survive restart', async t => {
+test('analytics frozen identity, effective judgments and wrong answer ranking survive restart', async t => {
   const f = await fixture(t);
   const stem = 'Two source units share this exact stem';
   const unitA = await f.importUnit('analytics_source_a', choice(stem, 'Topic|Alpha'));
@@ -370,59 +380,61 @@ test('228 frozen identity, effective judgments and wrong answer ranking survive 
   }
 });
 
-
-test('228 wrong-answer distributions cap at five and preserve supported answer types', async t => {
+test('analytics wrong-answer distribution cap and 200-question profile ranking isolate across tenants', async t => {
   const f = await fixture(t);
-  const stem = 'Pick one with seven options';
-  const unit = await f.importUnit('analytics_answer_cap',
-    '::::question{id=choice type=choice difficulty=1}\n' + stem + '\n- [x] First\n' +
-      ['Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh'].map(option => '- [ ] ' + option).join('\n') + '\n::::',
-    '::::question{id=fill type=fill difficulty=1}\nFind the missing number [[4]].\n::::',
-    '::::question{id=multi type=multi difficulty=1}\nSelect two entries\n- [x] First\n- [ ] Second\n- [x] Third\n::::');
-  for (const [index, value] of [...'BCDEFGG'].entries()) {
-    const runId = await f.finish(await f.assignment(unit), {
-      [stem]: { value },
-      fill: { value: [index % 2 === 0 ? '5' : '4'] },
-      multi: { value: index % 2 === 0 ? ['C', 'B'] : ['B', 'C'] },
-    });
-    if (index % 2 === 0) {
-      const { marks } = await f.api(f.teacher, '/api/teacher/pending-marks');
-      const mark = marks.find(row => row.runId === runId && row.type === 'fill');
-      assert.ok(mark);
-      await f.command(f.teacher, runId, {
-        kind: 'record_verdict', action: 'assert', lane: 'manual', expectedRevision: 'append_only', outcome: 'incorrect',
-        target: { scope: 'slot', deliveryId: mark.deliveryId, slotId: mark.slotId, unitId: 'manual_response' },
+
+  {
+    const cap = await f.tenant('answer_cap');
+    const stem = 'Pick one with seven options';
+    const unit = await cap.importUnit('analytics_answer_cap',
+      '::::question{id=choice type=choice difficulty=1}\n' + stem + '\n- [x] First\n' +
+        ['Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh'].map(option => '- [ ] ' + option).join('\n') + '\n::::',
+      '::::question{id=fill type=fill difficulty=1}\nFind the missing number [[4]].\n::::',
+      '::::question{id=multi type=multi difficulty=1}\nSelect two entries\n- [x] First\n- [ ] Second\n- [x] Third\n::::');
+    for (const [index, value] of [...'BCDEFGG'].entries()) {
+      const runId = await cap.finish(await cap.assignment(unit), {
+        [stem]: { value },
+        fill: { value: [index % 2 === 0 ? '5' : '4'] },
+        multi: { value: index % 2 === 0 ? ['C', 'B'] : ['B', 'C'] },
       });
+      if (index % 2 === 0) {
+        const { marks } = await f.api(cap.teacher, '/api/teacher/pending-marks');
+        const mark = marks.find(row => row.runId === runId && row.type === 'fill');
+        assert.ok(mark);
+        await f.command(cap.teacher, runId, {
+          kind: 'record_verdict', action: 'assert', lane: 'manual', expectedRevision: 'append_only', outcome: 'incorrect',
+          target: { scope: 'slot', deliveryId: mark.deliveryId, slotId: mark.slotId, unitId: 'manual_response' },
+        });
+      }
     }
+    const questions = await cap.questions();
+    const choices = type => questions.find(row => row.type === type).wrongAnswers.map(row => [row.answerText, row.count]);
+    assert.deepEqual(choices('choice'), [['G', 2], ['B', 1], ['C', 1], ['D', 1], ['E', 1]]);
+    assert.deepEqual(choices('fill'), [['5', 4]]);
+    assert.equal(questions.find(row => row.type === 'fill').pendingCount, 3);
+    assert.deepEqual(choices('multi'), [['B、C', 7]]);
   }
-  const questions = await f.questions();
-  const choices = type => questions.find(row => row.type === type).wrongAnswers.map(row => [row.answerText, row.count]);
-  assert.deepEqual(choices('choice'), [['G', 2], ['B', 1], ['C', 1], ['D', 1], ['E', 1]]);
-  assert.deepEqual(choices('fill'), [['5', 4]]);
-  assert.equal(questions.find(row => row.type === 'fill').pendingCount, 3);
-  assert.deepEqual(choices('multi'), [['B、C', 7]]);
+
+  {
+    const older = await f.importUnit('analytics_older', choice('Old excluded representative', 'Limit'));
+    const oldestRun = await f.finish(await f.assignment(older), { 'Old excluded representative': { value: 'B' } });
+    await f.move('2026-11-01T16:01:00.000Z');
+    const stems = Array.from({ length: 200 }, (_, i) => 'Recent question ' + i);
+    const recent = await f.importUnit('analytics_recent', ...stems.map((stem, i) => choice(stem, 'Limit').replace('id=q1 ', `id=q${i} `)));
+    const newestRun = await f.finish(await f.assignment(recent), Object.fromEntries(stems.map(stem => [stem, { value: 'B' }])));
+    const profile = await f.profile();
+    const olderId = (await f.detail(oldestRun)).attemptId;
+    const newerId = (await f.detail(newestRun)).attemptId;
+    assert.equal(profile.wrongQuestions.length, 200);
+    assert.ok(profile.wrongQuestions.every(row => row.attemptId === newerId && row.attemptId !== olderId));
+    assert.deepEqual(new Set(profile.wrongQuestions.map(row => row.stemMd)), new Set(stems));
+    const nodeIds = profile.wrongQuestions.map(row => row.questionId);
+    assert.deepEqual(nodeIds, [...nodeIds].sort((a, b) => b.localeCompare(a)));
+    assert.equal((await f.questions()).length, 201);
+  }
 });
 
-test('228 profile keeps the newest 200 distinct source questions', async t => {
-  const f = await fixture(t);
-  const older = await f.importUnit('analytics_older', choice('Old excluded representative', 'Limit'));
-  const oldestRun = await f.finish(await f.assignment(older), { 'Old excluded representative': { value: 'B' } });
-  await f.move('2026-11-01T16:01:00.000Z');
-  const stems = Array.from({ length: 200 }, (_, i) => 'Recent question ' + i);
-  const recent = await f.importUnit('analytics_recent', ...stems.map((stem, i) => choice(stem, 'Limit').replace('id=q1 ', `id=q${i} `)));
-  const newestRun = await f.finish(await f.assignment(recent), Object.fromEntries(stems.map(stem => [stem, { value: 'B' }])));
-  const profile = await f.profile();
-  const olderId = (await f.detail(oldestRun)).attemptId;
-  const newerId = (await f.detail(newestRun)).attemptId;
-  assert.equal(profile.wrongQuestions.length, 200);
-  assert.ok(profile.wrongQuestions.every(row => row.attemptId === newerId && row.attemptId !== olderId));
-  assert.deepEqual(new Set(profile.wrongQuestions.map(row => row.stemMd)), new Set(stems));
-  const nodeIds = profile.wrongQuestions.map(row => row.questionId);
-  assert.deepEqual(nodeIds, [...nodeIds].sort((a, b) => b.localeCompare(a)));
-  assert.equal((await f.questions()).length, 201);
-});
-
-test('228 D6 counts accepted hints independently of slow or unknown time', async t => {
+test('analytics D6 counts accepted hints independently of slow or unknown time', async t => {
   const f = await fixture(t);
   const stem = 'Two real hints are authored here';
   const hints = '\n:::hint\nTry comparing the terms.\n:::\n\n:::hint\nSimplify the first term.\n:::\n';
@@ -452,7 +464,7 @@ test('228 D6 counts accepted hints independently of slow or unknown time', async
   assert.deepEqual(result.questions.map(q => [q.submittedCount, q.medianSec, q.anomalyCount]), [[4, 10, 1]]);
 });
 
-test('228 D6 reference includes out-of-window and redo samples across courses', async t => {
+test('analytics D6 reference includes out-of-window and redo samples across courses', async t => {
   const f = await fixture(t);
   const stem = 'Keep the teacher-domain D6 reference';
   const unit = await f.importUnit('analytics_timing_scope', choice(stem, 'Timing'));
@@ -481,7 +493,7 @@ test('228 D6 reference includes out-of-window and redo samples across courses', 
   assert.equal(result.profile.redo[0].redoCount, 1);
 });
 
-test('228 focus representative resolves to one frozen question in its own paper', async t => {
+test('analytics focus representative resolves to one frozen question in its own paper', async t => {
   const f = await fixture(t);
   const stem = 'Identical question text';
   const knowledge = 'Identical topic';

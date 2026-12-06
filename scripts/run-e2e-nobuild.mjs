@@ -26,10 +26,10 @@ const ISOLATED_HEAVY_FILES = new Set([
 function schedulePriorityTier(relFile) {
   if (relFile.endsWith('/wave3-migration.test.mjs')) return 0;
   if (relFile.endsWith('/wave2-migration.test.mjs')) return 1;
-  if (/(?:backend-surface-pr229-ai|backend-surface-pr229-b|teacher-analytics-pr228|student-memo-routes)\.test\.mjs$/.test(relFile)) {
+  if (/(?:backend-surface-pr229-ai|backend-surface-pr229-b|teacher-analytics-contract|student-memo-routes)\.test\.mjs$/.test(relFile)) {
     return 2;
   }
-  if (/(?:backend-surface-pr229|stage-218|mcp-report|mcp-memo|memo-media|teacher-backup|formal-assignment|formal-ai-task-lifecycle|content-import-contract|portal-contract-regression)/.test(relFile)) {
+  if (/(?:backend-surface-pr229|ordering-grading-and-self-review|mcp-report|mcp-memo|memo-media|teacher-backup|formal-assignment|formal-ai-task-lifecycle|content-import-contract|portal-contract-regression)/.test(relFile)) {
     return 3;
   }
   return 4;
