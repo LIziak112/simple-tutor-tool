@@ -22,7 +22,7 @@ export interface EventStoreBackend {
 }
 
 /** 批量发送周期（毫秒，§5.5：每 5 秒）；同一周期也承担 idle 检查 */
-export const EVENT_FLUSH_INTERVAL_MS = 5000;
+const EVENT_FLUSH_INTERVAL_MS = 5000;
 
 /** 单次上报上限 */
 const BATCH_MAX = 200;
@@ -31,7 +31,7 @@ const BATCH_MAX = 200;
 export const EVENT_BATCH_BYTES_MAX = 32 * 1024;
 
 /** lecture 域空闲阈值（分钟级阅读空闲判定） */
-export const IDLE_THRESHOLD_LECTURE_MS = 300_000;
+const IDLE_THRESHOLD_LECTURE_MS = 300_000;
 
 const POINTER_MOVE_THRESHOLD_PX = 10;
 const POINTER_MOVE_THRESHOLD_SQ = POINTER_MOVE_THRESHOLD_PX ** 2;
@@ -505,9 +505,9 @@ export function createEventQueueCore(
 
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibility);
-    document.addEventListener("pagehide", onPageHide);
   }
   if (typeof window !== "undefined") {
+    window.addEventListener("pagehide", onPageHide);
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
     window.addEventListener("pointerdown", onActivity);
@@ -542,9 +542,9 @@ export function createEventQueueCore(
       if (timer !== null) clearInterval(timer);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibility);
-        document.removeEventListener("pagehide", onPageHide);
       }
       if (typeof window !== "undefined") {
+        window.removeEventListener("pagehide", onPageHide);
         window.removeEventListener("online", onOnline);
         window.removeEventListener("offline", onOffline);
         window.removeEventListener("pointerdown", onActivity);

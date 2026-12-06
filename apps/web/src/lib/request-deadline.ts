@@ -1,4 +1,4 @@
-export class RequestDeadlineError extends Error {
+class RequestDeadlineError extends Error {
   constructor(operation: string) {
     super(`${operation}超时，请检查网络后重试`);
     this.name = "RequestDeadlineError";

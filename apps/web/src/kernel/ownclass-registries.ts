@@ -6,8 +6,6 @@ import {
   BlockRendererRegistry,
   type BlockRenderContext,
   type BlockRenderItem,
-  SlotToolRegistry,
-  type SlotToolContext,
 } from '@ownclass/web-sdk';
 
 export type BuiltinBlockComponent =
@@ -33,17 +31,6 @@ export interface RenderedBlockNode {
   readonly supportsAnnotations: boolean;
   readonly props: Readonly<Record<string, unknown>>;
   readonly children?: readonly RenderedBlockNode[];
-}
-
-export interface RenderedToolNode {
-  readonly component: 'ScalarInputTool' | 'InkCanvasTool' | 'AnnotationOverlayTool' | 'UnknownTool' | (string & {});
-  readonly toolId: string;
-  readonly driverId: string;
-  readonly nodeId: string;
-  readonly slotId: string;
-  readonly readOnly: boolean;
-  readonly existingArtifactRef?: SlotToolContext['existingArtifactRef'];
-  readonly existingScalarValue?: unknown;
 }
 
 const FORBIDDEN_PUBLIC_KEYS = new Set(['restrictedAssets', 'answers', 'solutionMd', 'sourceMd']);
@@ -134,75 +121,6 @@ export function createOwnClassBlockRegistry(): BlockRendererRegistry<RenderedBlo
     supportsAnnotations: false,
     props: toSafePublicProps(ctx.item.publicPayload),
   }));
-
-  return reg;
-}
-
-export function createOwnClassToolRegistry(): SlotToolRegistry<RenderedToolNode> {
-  const reg = new SlotToolRegistry<RenderedToolNode>();
-
-  reg.register({
-    toolId: 'ownclass.scalar-input',
-    displayName: '标量输入（选择/判断/填空/最终答案）',
-    handlesDriverId: 'scalar',
-    supportsReadOnly: true,
-    renderTool: (ctx) => ({
-      component: 'ScalarInputTool',
-      toolId: 'ownclass.scalar-input',
-      driverId: 'scalar',
-      nodeId: ctx.nodeId,
-      slotId: ctx.slot.slotId,
-      readOnly: ctx.readOnly,
-      ...(ctx.existingScalarValue !== undefined ? { existingScalarValue: ctx.existingScalarValue } : {}),
-    }),
-  });
-
-  reg.register({
-    toolId: 'ownclass.ink-canvas',
-    displayName: '手写笔迹画布（InkSurface / Atrament / Excalidraw）',
-    handlesDriverId: 'ownclass.ink',
-    supportsReadOnly: true,
-    renderTool: (ctx) => ({
-      component: 'InkCanvasTool',
-      toolId: 'ownclass.ink-canvas',
-      driverId: 'ownclass.ink',
-      nodeId: ctx.nodeId,
-      slotId: ctx.slot.slotId,
-      readOnly: ctx.readOnly,
-      ...(ctx.existingArtifactRef !== undefined ? { existingArtifactRef: ctx.existingArtifactRef } : {}),
-    }),
-  });
-
-  reg.register({
-    toolId: 'ownclass.annotation-overlay',
-    displayName: '页内批注层',
-    handlesDriverId: 'ownclass.annotation',
-    supportsReadOnly: true,
-    renderTool: (ctx) => ({
-      component: 'AnnotationOverlayTool',
-      toolId: 'ownclass.annotation-overlay',
-      driverId: 'ownclass.annotation',
-      nodeId: ctx.nodeId,
-      slotId: ctx.slot.slotId,
-      readOnly: ctx.readOnly,
-      ...(ctx.existingArtifactRef !== undefined ? { existingArtifactRef: ctx.existingArtifactRef } : {}),
-    }),
-  });
-
-  reg.setFallback({
-    toolId: 'ownclass.unknown-tool',
-    displayName: '未注册工具占位',
-    handlesDriverId: '__fallback__',
-    supportsReadOnly: true,
-    renderTool: (ctx) => ({
-      component: 'UnknownTool',
-      toolId: 'ownclass.unknown-tool',
-      driverId: ctx.slot.artifactDriverId ?? 'scalar',
-      nodeId: ctx.nodeId,
-      slotId: ctx.slot.slotId,
-      readOnly: true,
-    }),
-  });
 
   return reg;
 }

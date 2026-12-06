@@ -7,6 +7,7 @@ import { useMemo } from "react";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { UI_COPY } from "@/lib/copy";
+import { purgeBrowserOfflineTombstone } from "./indexeddb-offline-adapter.js";
 import { KernelAiCompanionPanel } from "./KernelAiCompanionPanel.js";
 
 export function StudentCognitivePage() {
@@ -15,6 +16,7 @@ export function StudentCognitivePage() {
       new OwnClassKernelClient({
         baseUrl: "",
         headers: { "x-portal": "student" },
+        onTombstone: purgeBrowserOfflineTombstone,
       }),
     [],
   );

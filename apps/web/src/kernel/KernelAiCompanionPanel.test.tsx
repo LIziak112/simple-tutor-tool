@@ -122,6 +122,52 @@ describe('KernelAiCompanionPanel chat history loading', () => {
     });
     expect(screen.getByText('伴学对话记录（0）')).toBeInTheDocument();
   });
+
+  it('discards late cognitive chat save from previous transcriptId and unlocks input immediately on switch', async () => {
+    const saveFirst = Promise.withResolvers<Response>();
+    const client = new OwnClassKernelClient({
+      baseUrl: 'http://kernel.test',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/api/v3/cognitive/memories')) {
+          return jsonResponse({ ok: true, value: { learnerOpaqueId: 'learner-test', memories: [] } });
+        }
+        if (url.endsWith('/api/v3/cognitive/chats/chat_q1') && init?.method === 'POST') {
+          return saveFirst.promise;
+        }
+        if (url.includes('/api/v3/cognitive/chats/')) {
+          return jsonResponse(
+            { ok: false, error: { code: 'NOT_FOUND', message: 'not found', retryable: false } },
+            404,
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const view = render(<KernelAiCompanionPanel client={client} transcriptId="chat_q1" />);
+    await screen.findByText('伴学对话记录（0）');
+
+    const input = screen.getByPlaceholderText('输入伴学提问…');
+    fireEvent.change(input, { target: { value: '第一题的慢请求提问' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    expect(screen.getByRole('button', { name: '排队' })).toBeInTheDocument();
+
+    // Switch transcriptId while saveCognitiveChat POST is still in flight
+    view.rerender(<KernelAiCompanionPanel client={client} transcriptId="chat_q2" />);
+    expect(await screen.findByRole('button', { name: '发送' })).toBeInTheDocument();
+
+    saveFirst.resolve(
+      jsonResponse({
+        ok: true,
+        value: { transcriptId: 'chat_q1', learnerOpaqueId: 'learner-test' },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(screen.queryByText('第一题的慢请求提问')).not.toBeInTheDocument();
+    expect(screen.getByText('伴学对话记录（0）')).toBeInTheDocument();
+  });
 });
 
 describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
@@ -456,5 +502,80 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '取消任务' }));
     expect(await screen.findByText('已取消')).toBeInTheDocument();
+  });
+
+  it('resets busy state and discards late task creation when switching questionId mid-flight', async () => {
+    const openStatus: AiStatusData = {
+      resolution: { usable: true, mode: 'open_study', reason: 'completed' },
+      completed: true,
+      channelDefault: 'mcp',
+      connectionReady: true,
+      firstUseRequired: false,
+      taskSummary: { total: 0, active: 0, unreadReplies: 0 },
+    };
+    const createDeferred = Promise.withResolvers<Response>();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/student/ai/status?')) {
+          return jsonResponse({ ok: true, data: openStatus });
+        }
+        if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) {
+          return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
+        }
+        if (url === '/api/student/ai/tasks' && init?.method === 'POST') {
+          return createDeferred.promise;
+        }
+        if (url === `/api/student/ai/tasks/${TASK_1_ID}` && (!init?.method || init.method === 'GET')) {
+          const staleTask = makeTask({ channel: 'mcp', question: '旧题迟到创建的求助任务' });
+          return jsonResponse({ ok: true, data: { task: staleTask, messages: [], facts: [] } });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }),
+    );
+
+    const memoryClient = makeMemoryClient();
+    const view = render(
+      <KernelAiCompanionPanel
+        client={memoryClient}
+        transcriptId={`run_${RUN_ID}_node_q1`}
+        runId={RUN_ID}
+        questionId="node_q1"
+        isActive
+      />,
+    );
+
+    const input = await screen.findByLabelText('本题求助问题');
+    fireEvent.change(input, { target: { value: '旧题迟到创建的求助任务' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送求助' }));
+    expect(screen.getByLabelText('本题求助问题')).toBeDisabled();
+
+    // Immediately switch to node_q2 while POST for node_q1 is still in flight
+    view.rerender(
+      <KernelAiCompanionPanel
+        client={memoryClient}
+        transcriptId={`run_${RUN_ID}_node_q2`}
+        runId={RUN_ID}
+        questionId="node_q2"
+        isActive
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('本题求助问题')).not.toBeDisabled();
+    });
+
+    createDeferred.resolve(
+      jsonResponse(
+        { ok: true, data: makeTask({ channel: 'mcp', question: '旧题迟到创建的求助任务' }) },
+        201,
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(screen.queryByText('旧题迟到创建的求助任务')).not.toBeInTheDocument();
+    expect(screen.getByText('本题求助记录（0）')).toBeInTheDocument();
   });
 });

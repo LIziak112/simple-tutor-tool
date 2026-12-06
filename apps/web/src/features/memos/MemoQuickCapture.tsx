@@ -169,7 +169,7 @@ function PendingBadge({ pending }: { pending: number }) {
   );
 }
 
-export function captureMemoLabel(pending: number): string {
+function captureMemoLabel(pending: number): string {
   return pending > 0 ? `随手记（${pending} 条待补传）` : "随手记";
 }
 

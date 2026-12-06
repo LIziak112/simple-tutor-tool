@@ -10,7 +10,6 @@ import type {
 } from "@tutor/contract";
 import type Atrament from "atrament";
 import {
-  beginAtramentStroke,
   clearCanvas2d,
   createProgrammaticAtrament,
   exportWhiteCanvasPng,
@@ -45,11 +44,7 @@ import {
   resolveToolSpec,
 } from "./types";
 
-export {
-  beginAtramentStroke,
-  createProgrammaticAtrament,
-  replayAtramentStroke,
-};
+export { createProgrammaticAtrament, replayAtramentStroke };
 
 const MAX_DPR = 2;
 
@@ -62,8 +57,7 @@ export interface AtramentSurfaceOptions {
   background?: NoteBackground;
 }
 
-export const INK_CANVAS_DATA_SLOT = "ink-canvas";
-export const INK_CANVAS_SELECTOR = `canvas[data-slot="${INK_CANVAS_DATA_SLOT}"]`;
+const INK_CANVAS_DATA_SLOT = "ink-canvas";
 
 export interface AtramentSurface extends ToolAwareSurface {
   setSmoothing(value: number): void;

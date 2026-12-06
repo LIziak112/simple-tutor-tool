@@ -77,6 +77,14 @@ const initialSnapshot: PwaUpdateSnapshot = {
   error: null,
 };
 
+function checkRegistrationUpdateQuietly(
+  registration: Pick<UpdateRegistration, "update">,
+): void {
+  void registration.update().catch(() => {
+    // 离线或脚本探测失败属预期瞬态，留待下次在线或窗口聚焦时重试。
+  });
+}
+
 /** 保稿凭据只在当前页面仍被冻结且会话未变时有效。 */
 export function createPwaUpdater(
   registration: UpdateRegistration,
@@ -160,7 +168,7 @@ export function createPwaUpdater(
     }
     if (Date.now() - lastUpdateCheck < 60_000) return;
     lastUpdateCheck = Date.now();
-    void registration.update().catch(() => {});
+    checkRegistrationUpdateQuietly(registration);
   };
   window.addEventListener("focus", checkForUpdate);
   window.addEventListener("online", checkForUpdate);
@@ -315,5 +323,5 @@ export async function registerServiceWorker(): Promise<void> {
     for (const listener of updateListeners) listener();
   });
   for (const listener of updateListeners) listener();
-  void registration.update().catch(() => {});
+  checkRegistrationUpdateQuietly(registration);
 }

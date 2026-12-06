@@ -29,7 +29,7 @@ export const REPLAY_INTER_STROKE_GAP_MS = 160;
 
 /** 真实停顿显示上限（ms，设计稿 §7.1）：笔间真实间隙超此值时时间轴压缩到
  * 上限，实际时长记进 model.pauses（UI 在该处画「停顿 N 秒」标记） */
-export const REPLAY_PAUSE_CAP_MS = 5000;
+const REPLAY_PAUSE_CAP_MS = 5000;
 
 /** 缺时间戳数据退化为匀速时，每个点的固定时长（ms） */
 export const REPLAY_UNIFORM_POINT_MS = 12;
@@ -233,7 +233,7 @@ function parseAtramentStrokes(raw: unknown): RawStroke[] | null {
  * - 部分缺失 → 以首个有效时间戳为原点，缺失点沿用前一刻（同时出现），
  *   并夹逼为非递减（脏数据的倒退时间不回退画面）。
  */
-export function normalizePointTimes(rawTimes: Array<number | null>): number[] {
+function normalizePointTimes(rawTimes: Array<number | null>): number[] {
   const firstValid = rawTimes.findIndex((t) => t !== null);
   if (firstValid === -1) {
     return rawTimes.map((_, i) => i * REPLAY_UNIFORM_POINT_MS);

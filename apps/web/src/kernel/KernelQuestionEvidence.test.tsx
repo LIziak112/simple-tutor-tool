@@ -145,3 +145,79 @@ it('leaves a conflicting scratchpad pending until the learner chooses a revision
     localStorage.removeItem(key);
   }
 });
+
+it('retains unconfirmed question ink in memory across online reconnects when localStorage is unavailable', async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+    throw new Error('SecurityError');
+  });
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new Error('SecurityError');
+  });
+
+  const target = document.createElement('div');
+  target.id = 'stem-target-restricted';
+  vi.spyOn(target, 'getBoundingClientRect').mockReturnValue({
+    x: 0, y: 0, left: 0, top: 0, right: 1000, bottom: 400, width: 1000, height: 400, toJSON: () => ({}),
+  });
+  document.body.appendChild(target);
+
+  const networkFailure = () =>
+    Response.json(
+      { ok: false, error: { code: 'NETWORK_ERROR', message: 'offline', retryable: true } },
+      { status: 503 },
+    );
+
+  const fetchImpl = vi
+    .fn<typeof fetch>()
+    // 1. Initial GET succeeds
+    .mockResolvedValueOnce(Response.json({ ok: true, value: { revision: 0, draft: null } }))
+    // 2. First PUT while offline fails
+    .mockResolvedValueOnce(networkFailure())
+    // 3. First online reconnect GET also fails (flaky network)
+    .mockResolvedValueOnce(networkFailure())
+    // 4. Second online reconnect GET succeeds, then PUT replays in-memory stroke
+    .mockResolvedValueOnce(Response.json({ ok: true, value: { revision: 0, draft: null } }))
+    .mockResolvedValueOnce(Response.json({ ok: true, value: { status: 'saved', newRevision: 1, replayed: false } }));
+
+  const client = new OwnClassKernelClient({ baseUrl: '', fetchImpl });
+  try {
+    render(
+      <KernelAnnotationPanel
+        runId={runId}
+        nodeId={nodeId}
+        client={client}
+        readOnly={false}
+        draftScope="restricted-learner"
+        targetId="stem-target-restricted"
+        onClose={() => {}}
+      />,
+    );
+
+    const canvas = await screen.findByRole('img', { name: '题干圈画画布' });
+    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+      x: 0, y: 0, left: 0, top: 0, right: 1000, bottom: 400, width: 1000, height: 400, toJSON: () => ({}),
+    });
+
+    fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: 'pen', isPrimary: true, button: 0, clientX: 120, clientY: 120, pressure: 0.6 });
+    fireEvent.pointerMove(canvas, { pointerId: 1, pointerType: 'pen', isPrimary: true, button: 0, clientX: 200, clientY: 180, pressure: 0.6 });
+    fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: 'pen', isPrimary: true, button: 0, clientX: 220, clientY: 200, pressure: 0.6 });
+
+    await screen.findByRole('button', { name: '重试保存圈画' });
+
+    // First reconnect: GET fails again — must NOT wipe in-memory pending stroke or show unavailable
+    window.dispatchEvent(new Event('online'));
+    await waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(3));
+    expect(screen.queryByText('题干圈画暂时无法读取。')).toBeNull();
+    expect(screen.getByRole('button', { name: '重试保存圈画' })).toBeTruthy();
+
+    // Second reconnect: GET succeeds and replays the preserved stroke via PUT
+    window.dispatchEvent(new Event('online'));
+    await screen.findByText('题干圈画已保存');
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+    const savedBody = JSON.parse(String(fetchImpl.mock.calls[4]?.[1]?.body));
+    expect(savedBody.draft.strokes).toHaveLength(1);
+  } finally {
+    target.remove();
+  }
+});

@@ -267,13 +267,16 @@ export function KernelAnnotationPanel({
   const locked = useRef(false);
   const inFlightRef = useRef<Promise<void> | null>(null);
   const pendingRef = useRef<AnnotationChange | null>(null);
+  const pendingScopeRef = useRef<string | null>(null);
+  const lastNativeRef = useRef<{ key: string; draft: NativeDraft } | null>(null);
   const localCopy = useRef<{ key: string; raw: string | null } | null>(null);
   const discardNext = useRef(false);
 
   const setPending = useCallback((change: AnnotationChange | null) => {
     pendingRef.current = change;
+    pendingScopeRef.current = change ? (localKey ?? null) : null;
     setPendingState(change);
-  }, []);
+  }, [localKey]);
 
   const remember = useCallback((confirmed: NativeDraft, unconfirmed?: PendingInk) => {
     const copy = localCopy.current;
@@ -319,6 +322,7 @@ export function KernelAnnotationPanel({
               draft: { ...remote, strokes: mergeStrokes(confirmed, change.draft, remote) },
               mutationId: crypto.randomUUID(),
             });
+            if (localKey) lastNativeRef.current = { key: localKey, draft: remote };
             setState(remote);
             setPending(change);
             if (change.draft.kind === 'native') setLocalSaved(remember(remote, { draft: change.draft, mutationId: change.mutationId }));
@@ -330,6 +334,7 @@ export function KernelAnnotationPanel({
           const saved = change.draft.kind === 'native' && confirmed && change.note
             ? { ...change.draft, strokes: confirmed.strokes, revision: result.value.newRevision }
             : { ...change.draft, revision: result.value.newRevision };
+          if (localKey && saved.kind === 'native') lastNativeRef.current = { key: localKey, draft: saved };
           setState(saved);
           if (saved.kind === 'native') remember(saved);
           setPending(null);
@@ -378,7 +383,13 @@ export function KernelAnnotationPanel({
     const unavailable = { kind: 'unavailable', message: '题干圈画暂时无法读取。' } as const;
     const discard = discardNext.current;
     discardNext.current = false;
-    const oldPending = !discard && localKey && localCopy.current?.key === localKey ? pendingRef.current : null;
+    if (discard && localKey && lastNativeRef.current?.key === localKey) {
+      lastNativeRef.current = null;
+    }
+    const oldPending =
+      !discard && Boolean(localKey) && pendingScopeRef.current === localKey
+        ? pendingRef.current
+        : null;
     localCopy.current = null;
     let cached: z.infer<typeof storedInkSchema> | undefined;
     if (localKey) {
@@ -408,8 +419,20 @@ export function KernelAnnotationPanel({
     function showLocal() {
       if (ac.signal.aborted) return;
       if (!cached) {
+        if (localKey && lastNativeRef.current?.key === localKey) {
+          setState(lastNativeRef.current.draft);
+          setPending(restored);
+          if (restored) {
+            setLocalSaved(false);
+            setStatus('题干圈画保存失败。');
+          }
+          return;
+        }
         setState(unavailable);
         return;
+      }
+      if (localKey) {
+        lastNativeRef.current = { key: localKey, draft: cached.confirmed };
       }
       setState(cached.confirmed);
       setPending(restored);
@@ -427,6 +450,9 @@ export function KernelAnnotationPanel({
         return;
       }
       const remote = readDraft(result.value, nodeId);
+      if (localKey && remote.kind === 'native') {
+        lastNativeRef.current = { key: localKey, draft: remote };
+      }
       setState(remote);
       if (remote.kind !== 'native') return;
       if (restored) {

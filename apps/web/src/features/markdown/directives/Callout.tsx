@@ -39,7 +39,7 @@ interface CalloutProps {
   children?: ReactNode;
 }
 
-export function Callout({ variant, title, children }: CalloutProps) {
+function Callout({ variant, title, children }: CalloutProps) {
   const Icon = variant === "warning" ? TriangleAlert : Info;
   return (
     <aside

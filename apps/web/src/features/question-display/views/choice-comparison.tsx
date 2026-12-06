@@ -1,8 +1,4 @@
-import type {
-  PublicOption,
-  QuestionAnswers,
-  StudentAnswer,
-} from "@tutor/contract";
+import type { PublicOption, QuestionAnswers } from "@tutor/contract";
 import { cn } from "cn";
 import { letterOf } from "@/features/question-display/answer-format";
 import { RichMarkdown } from "@/features/markdown/RichMarkdown";
@@ -93,7 +89,7 @@ export function OptionComparisonList({
 }
 
 /** 选项行配色（三变体各自的现网配色逐字保持；student 未公布=本人选中中性） */
-export function optionRowClass(
+function optionRowClass(
   variant: OptionComparisonVariant,
   state: { isCorrect: boolean; isPicked: boolean; released: boolean },
 ): string {
@@ -113,18 +109,6 @@ export function optionRowClass(
   return state.isCorrect
     ? "border-emerald-300 bg-emerald-50 dark:border-emerald-500/40 dark:bg-emerald-500/10"
     : "border-transparent";
-}
-
-/** 本人答案 → 选中项集合（choice 取单选、multi 取多选；其余 kind 空集） */
-export function optionPickedOf(
-  answer: StudentAnswer | null | undefined,
-): readonly number[] {
-  if (answer === null || answer === undefined) return [];
-  return answer.kind === "choice"
-    ? [answer.index]
-    : answer.kind === "multi"
-      ? answer.indexes
-      : [];
 }
 
 /** 参考答案 → 正确项集合（choice/multi；其余 kind 空集；缺省/无参考为空集） */

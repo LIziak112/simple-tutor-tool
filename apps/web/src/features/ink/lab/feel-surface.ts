@@ -57,28 +57,6 @@ export const DEFAULT_FEEL_PARAMS: FeelParams = {
   prediction: false,
   simulatePressure: false,
 };
-export const FEEL_PRESETS = [
-  { label: "硬笔跟手", params: DEFAULT_FEEL_PARAMS },
-  {
-    label: "自然压感",
-    params: {
-      ...DEFAULT_FEEL_PARAMS,
-      thinning: 0.6,
-      smoothing: 0.55,
-      streamline: 0.38,
-    },
-  },
-  {
-    label: "等宽标画",
-    params: {
-      ...DEFAULT_FEEL_PARAMS,
-      thinning: 0,
-      smoothing: 0.3,
-      streamline: 0.1,
-      prediction: false,
-    },
-  },
-] as const;
 export interface FeelStats {
   sampleRate: number;
   renderRate: number;

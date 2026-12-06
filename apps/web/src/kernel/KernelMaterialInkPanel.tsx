@@ -126,11 +126,12 @@ export class MaterialInkController {
   private erased = false;
   private unwatchTombstone: (() => void) | undefined;
   private cssWidth: number | null = null;
-  private savedStrokes: readonly InkKitStroke[] | null = null;
   private localSavePending = false;
   private legacy: LegacyMaterialInk | null = null;
   private showLegacy = false;
   private saveRevision = 0;
+  private savedRevision = 0;
+  private hasPersistedStrokes = false;
   private loadRevision = 0;
   private saveQueue = Promise.resolve();
   private localSaveError: string | null = null;
@@ -170,6 +171,15 @@ export class MaterialInkController {
     );
   }
 
+  private hasUnpersistedChange(): boolean {
+    return (
+      !this.disposed &&
+      !this.erased &&
+      this.savedRevision !== this.saveRevision &&
+      (this.hasPersistedStrokes || this.engine.getVisibleStrokes().length > 0)
+    );
+  }
+
   private computeSnapshot(): MaterialInkSnapshot {
     const strokes = this.engine.getStrokes();
     const visibleStrokes = this.engine.getVisibleStrokes();
@@ -183,12 +193,27 @@ export class MaterialInkController {
       hydrated: this.hydrated,
       erased: this.erased,
       cssWidth: this.cssWidth,
-      localSaved: this.savedStrokes === strokes,
+      localSaved:
+        this.savedRevision === this.saveRevision &&
+        this.localSaveError === null &&
+        (this.hasPersistedStrokes || visibleStrokes.length === 0),
       localSavePending: this.localSavePending,
       legacy: this.legacy,
       showLegacy: this.showLegacy,
       localSaveError: this.localSaveError,
     };
+  }
+
+  hasUnsavedMemoryStrokes(): boolean {
+    return this.localSaveError !== null && this.hasUnpersistedChange();
+  }
+
+  async prepareForPwaUpdate(): Promise<void> {
+    if (this.readOnly || this.disposed || this.erased) return;
+    await this.saveQueue;
+    if (this.hasUnpersistedChange()) {
+      throw new Error(this.localSaveError ?? '阅读材料圈画本机保存未完成，请保持页面打开并重试');
+    }
   }
 
   getPenWidth(): number {
@@ -275,7 +300,8 @@ export class MaterialInkController {
       ) {
         const strokes = z.array(kernelInkStrokeSchema).parse(draft['strokes']);
         this.engine.replaceStrokes(strokes);
-        this.savedStrokes = this.engine.getStrokes();
+        this.hasPersistedStrokes = strokes.some((s) => !s.deleted);
+        this.savedRevision = this.saveRevision;
         if (strokes.length > 0) this.cssWidth = draft['cssWidth'];
       }
     } catch {
@@ -374,7 +400,8 @@ export class MaterialInkController {
     if (this.disposed || revision !== this.saveRevision) return;
     this.localSavePending = false;
     if (result.status === 'saved') {
-      this.savedStrokes = draft.strokes;
+      this.savedRevision = revision;
+      this.hasPersistedStrokes = draft.strokes.some((s) => !s.deleted);
     } else {
       this.clearErasedDraft();
       return;
@@ -387,7 +414,8 @@ export class MaterialInkController {
     this.loadRevision += 1;
     this.saveRevision += 1;
     this.engine.replaceStrokes([]);
-    this.savedStrokes = null;
+    this.hasPersistedStrokes = false;
+    this.savedRevision = this.saveRevision;
     this.legacy = null;
     this.showLegacy = false;
     this.localSavePending = false;
@@ -403,7 +431,7 @@ export class MaterialInkController {
   }
 }
 
-export function useMaterialInkSnapshot(controller: MaterialInkController): MaterialInkSnapshot {
+function useMaterialInkSnapshot(controller: MaterialInkController): MaterialInkSnapshot {
   return useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
 }
 

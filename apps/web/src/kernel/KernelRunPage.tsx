@@ -18,7 +18,7 @@ import { useStudentWorkspace } from '@/features/student/student-workspace-layout
 import { KernelAttemptReviewPanel } from './KernelAttemptReviewPanel.js';
 import { KernelAttemptWorkspace } from './KernelAttemptWorkspace.js';
 import { KernelTeacherGradingWorkspace } from './KernelTeacherGradingWorkspace.js';
-import { getBrowserOfflineStore } from './indexeddb-offline-adapter.js';
+import { purgeBrowserOfflineTombstone } from './indexeddb-offline-adapter.js';
 
 type BootstrapState =
   | { readonly kind: 'loading' }
@@ -81,7 +81,7 @@ export function KernelRunPage({
       new OwnClassKernelClient({
         baseUrl,
         headers: { 'x-portal': portal },
-        onTombstone: (signal) => { void getBrowserOfflineStore()?.applyTombstonePurge(signal).catch(() => {}); },
+        onTombstone: purgeBrowserOfflineTombstone,
       }),
     [baseUrl, portal]
   );
@@ -94,12 +94,20 @@ export function KernelRunPage({
     const ac = new AbortController();
     setState({ kind: 'loading' });
     void (async () => {
-      const res = await client.getBootstrap(rawRunId, ac.signal);
-      if (ac.signal.aborted) return;
-      if (res.ok) {
-        setState({ kind: 'ready', data: res.value });
-      } else {
-        setState({ kind: 'error', message: res.error.message });
+      try {
+        const res = await client.getBootstrap(rawRunId, ac.signal);
+        if (ac.signal.aborted) return;
+        if (res.ok) {
+          setState({ kind: 'ready', data: res.value });
+        } else {
+          setState({ kind: 'error', message: res.error.message });
+        }
+      } catch (err) {
+        if (ac.signal.aborted) return;
+        setState({
+          kind: 'error',
+          message: err instanceof Error ? err.message : '加载练习内容失败。',
+        });
       }
     })();
     return () => ac.abort();

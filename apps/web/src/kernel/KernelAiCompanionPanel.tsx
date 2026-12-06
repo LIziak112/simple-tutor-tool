@@ -94,10 +94,20 @@ export function KernelAiCompanionPanel({
   const [busy, setBusy] = useState(false);
   const [warmBusy, setWarmBusy] = useState(false);
   const warmTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const sessionEpochRef = useRef(0);
 
-  const reloadMemories = async (signal?: AbortSignal) => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sessionEpochRef.current += 1;
+    };
+  }, []);
+
+  const reloadMemories = async (expectedEpoch: number, signal?: AbortSignal) => {
     const res = await client.getCognitiveMemories(signal);
-    if (signal?.aborted) return;
+    if (signal?.aborted || !mountedRef.current || sessionEpochRef.current !== expectedEpoch) return;
     if (res.ok) {
       setMemories(res.value.memories);
     } else {
@@ -106,6 +116,9 @@ export function KernelAiCompanionPanel({
   };
 
   useEffect(() => {
+    sessionEpochRef.current += 1;
+    const epoch = sessionEpochRef.current;
+    setBusy(false);
     setTurns([]);
     setEditingId(null);
     setEditDraft("");
@@ -114,10 +127,17 @@ export function KernelAiCompanionPanel({
     setStatusMsg(null);
     const ac = new AbortController();
     void (async () => {
-      await reloadMemories(ac.signal);
-      if (isFormalQuestionMode || ac.signal.aborted) return;
+      await reloadMemories(epoch, ac.signal);
+      if (
+        isFormalQuestionMode ||
+        ac.signal.aborted ||
+        !mountedRef.current ||
+        sessionEpochRef.current !== epoch
+      ) {
+        return;
+      }
       const chatRes = await client.getCognitiveChat(transcriptId, ac.signal);
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted || !mountedRef.current || sessionEpochRef.current !== epoch) return;
       if (
         chatRes.ok &&
         chatRes.value.content &&
@@ -153,6 +173,7 @@ export function KernelAiCompanionPanel({
   const handleSaveEdit = async (memoryId: string) => {
     const trimmed = editDraft.trim();
     if (!trimmed || readOnly || busy) return;
+    const capturedEpoch = sessionEpochRef.current;
     setBusy(true);
     setStatusMsg(null);
     try {
@@ -161,21 +182,26 @@ export function KernelAiCompanionPanel({
         kind: "user_edit",
         editedContent: trimmed,
       });
+      if (!mountedRef.current || sessionEpochRef.current !== capturedEpoch) return;
       if (res.ok) {
         setEditingId(null);
         setEditDraft("");
-        await reloadMemories();
+        await reloadMemories(capturedEpoch);
+        if (!mountedRef.current || sessionEpochRef.current !== capturedEpoch) return;
         setStatusMsg("已保存学习记忆修订");
       } else {
         setStatusMsg(res.error.message);
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current && sessionEpochRef.current === capturedEpoch) {
+        setBusy(false);
+      }
     }
   };
 
   const handleDeleteMemory = async (memory: ResolvedCognitiveMemory) => {
     if (readOnly || busy) return;
+    const capturedEpoch = sessionEpochRef.current;
     setBusy(true);
     setStatusMsg(null);
     try {
@@ -183,21 +209,26 @@ export function KernelAiCompanionPanel({
         memoryId: memory.memoryId,
         kind: "user_delete_tombstone",
       });
+      if (!mountedRef.current || sessionEpochRef.current !== capturedEpoch) return;
       if (res.ok) {
         setLastDeleted({ memoryId: memory.memoryId, content: memory.content });
-        await reloadMemories();
+        await reloadMemories(capturedEpoch);
+        if (!mountedRef.current || sessionEpochRef.current !== capturedEpoch) return;
         setStatusMsg("已删除该条学习记忆");
       } else {
         setStatusMsg(res.error.message);
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current && sessionEpochRef.current === capturedEpoch) {
+        setBusy(false);
+      }
     }
   };
 
   const handleUndoDelete = async () => {
     if (!lastDeleted || readOnly || busy) return;
     const snapshot = lastDeleted;
+    const capturedEpoch = sessionEpochRef.current;
     setBusy(true);
     setStatusMsg(null);
     try {
@@ -206,27 +237,34 @@ export function KernelAiCompanionPanel({
         kind: "user_edit",
         editedContent: snapshot.content,
       });
+      if (!mountedRef.current || sessionEpochRef.current !== capturedEpoch) return;
       if (res.ok) {
         setLastDeleted(null);
-        await reloadMemories();
+        await reloadMemories(capturedEpoch);
+        if (!mountedRef.current || sessionEpochRef.current !== capturedEpoch) return;
         setStatusMsg("已撤销删除并恢复学习记忆");
       } else {
         setStatusMsg(res.error.message);
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current && sessionEpochRef.current === capturedEpoch) {
+        setBusy(false);
+      }
     }
   };
 
   const persistTurnText = async (
     baseTurns: readonly ChatTurn[],
     textToSend: string,
+    capturedEpoch: number,
+    capturedTranscriptId: string,
   ): Promise<readonly ChatTurn[] | null> => {
     const nextTurns: readonly ChatTurn[] = [
       ...baseTurns,
       { role: "student", text: textToSend, createdAt: new Date().toISOString() },
     ];
-    const res = await client.saveCognitiveChat(transcriptId, { turns: nextTurns });
+    const res = await client.saveCognitiveChat(capturedTranscriptId, { turns: nextTurns });
+    if (!mountedRef.current || sessionEpochRef.current !== capturedEpoch) return null;
     if (res.ok) {
       setTurns(nextTurns);
       setStatusMsg("提问已保存至伴学记录");
@@ -245,24 +283,34 @@ export function KernelAiCompanionPanel({
       setStatusMsg("已加入发送队列，当前请求完成后自动发出");
       return;
     }
+    const capturedEpoch = sessionEpochRef.current;
+    const capturedTranscriptId = transcriptId;
     setBusy(true);
     setStatusMsg(null);
     setPromptInput("");
     try {
-      await persistTurnText(turns, trimmed);
+      await persistTurnText(turns, trimmed, capturedEpoch, capturedTranscriptId);
     } finally {
-      setBusy(false);
+      if (mountedRef.current && sessionEpochRef.current === capturedEpoch) {
+        setBusy(false);
+      }
     }
   };
 
   useEffect(() => {
     if (!isFormalQuestionMode && !busy && queuedPrompt && !readOnly) {
       const nextText = queuedPrompt;
+      const capturedEpoch = sessionEpochRef.current;
+      const capturedTranscriptId = transcriptId;
       setQueuedPrompt(null);
       setBusy(true);
-      void persistTurnText(turns, nextText).finally(() => setBusy(false));
+      void persistTurnText(turns, nextText, capturedEpoch, capturedTranscriptId).finally(() => {
+        if (mountedRef.current && sessionEpochRef.current === capturedEpoch) {
+          setBusy(false);
+        }
+      });
     }
-  }, [busy, isFormalQuestionMode, queuedPrompt, readOnly, turns]);
+  }, [busy, isFormalQuestionMode, queuedPrompt, readOnly, transcriptId, turns]);
 
   const showMemories = sectionFilter === "all" || sectionFilter === "memory";
   const showChat = sectionFilter === "all" || sectionFilter === "chat";

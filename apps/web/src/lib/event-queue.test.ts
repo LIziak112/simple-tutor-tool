@@ -455,6 +455,7 @@ describe("dispose", () => {
     window.dispatchEvent(new MouseEvent("pointerdown"));
     window.dispatchEvent(new KeyboardEvent("keydown"));
     window.dispatchEvent(new Event("online"));
+    window.dispatchEvent(new Event("pagehide", { bubbles: false }));
     setVisibility("hidden");
     document.dispatchEvent(new Event("visibilitychange"));
     await vi.runOnlyPendingTimersAsync();
@@ -920,7 +921,7 @@ describe("T4.0a lecture_visible / lecture_hidden 注入（viewId 配对）", () 
     makeLectureQueue({ beacon });
     setVisibility("hidden");
     document.dispatchEvent(new Event("visibilitychange"));
-    document.dispatchEvent(new Event("pagehide"));
+    window.dispatchEvent(new Event("pagehide", { bubbles: false }));
     await vi.runOnlyPendingTimersAsync();
     const hiddenCount = beacon.mock.calls
       .flatMap((call) => call[0] as LearningEvent[])
