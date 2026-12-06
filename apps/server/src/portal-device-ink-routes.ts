@@ -15,25 +15,19 @@ import {
   type Device,
 } from '@tutor/contract';
 import { updateInkProfile, writeInkProfileSnapshot } from './host-account-preferences.js';
-import { ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
+import { ensureOuterSchema, ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 
-function ensureKvTable(db: Database.Database): void {
-  db.exec(`CREATE TABLE IF NOT EXISTS host_kv_prefs (
-    namespace_id TEXT NOT NULL,
-    scope_id TEXT NOT NULL,
-    pref_key TEXT NOT NULL,
-    value_json TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (namespace_id, scope_id, pref_key)
-  );`);
-}
+const kvValueRowSchema = z.object({ value_json: z.string() }).optional();
 
 function readStoredDevices(db: Database.Database, namespaceId: string, scopeId: string): Device[] {
+  ensureOuterSchema(db);
   try {
-    const row = db
-      .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
-      .get(namespaceId, scopeId, 'registered_devices') as { value_json: string } | undefined;
+    const row = kvValueRowSchema.parse(
+      db
+        .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
+        .get(namespaceId, scopeId, 'registered_devices'),
+    );
     if (row) {
       const parsed: unknown = JSON.parse(row.value_json);
       if (Array.isArray(parsed)) {
@@ -56,7 +50,7 @@ function writeStoredDevices(
   devices: readonly Device[],
   nowIso: string,
 ): void {
-  ensureKvTable(db);
+  ensureOuterSchema(db);
   db.prepare(
     `INSERT INTO host_kv_prefs (namespace_id, scope_id, pref_key, value_json, updated_at)
      VALUES (?, ?, 'registered_devices', ?, ?)
@@ -73,56 +67,66 @@ function buildDeviceList(
   subjectType: 'teacher' | 'student',
   bindDevice: (deviceId: string | undefined) => string | null,
 ): { devices: Device[]; unassignedSessionCount: number; currentDeviceId: string | null } {
+  ensureOuterSchema(db);
   const ts = nowIso;
-  let devices = readStoredDevices(db, namespaceId, scopeId);
   const rawId = headerGetter?.(DEVICE_ID_HEADER)?.trim();
   const rawInfo = headerGetter?.(DEVICE_INFO_HEADER);
   const currentDeviceId = bindDevice(rawId);
 
+  let devices: Device[] | null = null;
   if (rawInfo) {
     try {
       const parsedInfo = deviceRegisterSchema.safeParse(JSON.parse(rawInfo));
       if (parsedInfo.success && parsedInfo.data.deviceId === currentDeviceId) {
         const info = parsedInfo.data;
         const autoName = [info.os, info.browser].filter(Boolean).join(' · ') || '当前浏览器';
-        const idx = devices.findIndex((d) => d.deviceId === info.deviceId);
-        if (idx >= 0) {
-          const prev = devices[idx]!;
-          devices[idx] = {
-            ...prev,
-            type: info.type,
-            os: info.os ?? prev.os,
-            browser: info.browser ?? prev.browser,
-            standalone: info.standalone ?? prev.standalone,
-            automaticName: autoName,
-            displayName: prev.name ?? autoName,
-            lastSeenAt: ts,
-            activeSessionCount: Math.max(1, prev.activeSessionCount),
-          };
-        } else {
-          devices = [
-            {
-              deviceId: info.deviceId,
-              type: info.type,
-              os: info.os ?? null,
-              browser: info.browser ?? null,
-              standalone: Boolean(info.standalone),
-              automaticName: autoName,
-              name: null,
-              displayName: autoName,
-              firstSeenAt: ts,
-              lastSeenAt: ts,
-              activeSessionCount: 1,
-            },
-            ...devices,
-          ];
-        }
-        writeStoredDevices(db, namespaceId, scopeId, devices, ts);
+        devices = db
+          .transaction(() => {
+            const current = readStoredDevices(db, namespaceId, scopeId);
+            const idx = current.findIndex((d) => d.deviceId === info.deviceId);
+            let next: Device[];
+            if (idx >= 0) {
+              const prev = current[idx]!;
+              next = [...current];
+              next[idx] = {
+                ...prev,
+                type: info.type,
+                os: info.os ?? prev.os,
+                browser: info.browser ?? prev.browser,
+                standalone: info.standalone ?? prev.standalone,
+                automaticName: autoName,
+                displayName: prev.name ?? autoName,
+                lastSeenAt: ts,
+                activeSessionCount: Math.max(1, prev.activeSessionCount),
+              };
+            } else {
+              next = [
+                {
+                  deviceId: info.deviceId,
+                  type: info.type,
+                  os: info.os ?? null,
+                  browser: info.browser ?? null,
+                  standalone: Boolean(info.standalone),
+                  automaticName: autoName,
+                  name: null,
+                  displayName: autoName,
+                  firstSeenAt: ts,
+                  lastSeenAt: ts,
+                  activeSessionCount: 1,
+                },
+                ...current,
+              ];
+            }
+            writeStoredDevices(db, namespaceId, scopeId, next, ts);
+            return next;
+          })
+          .immediate();
       }
     } catch {
       /* Ignore malformed device info header. */
     }
   }
+  const resolvedDevices = devices ?? readStoredDevices(db, namespaceId, scopeId);
 
   const counts = z
     .array(z.object({ device_id: z.string().nullable(), count: z.number() }))
@@ -137,7 +141,7 @@ function buildDeviceList(
   const byDevice = new Map(counts.map((row) => [row.device_id, row.count]));
 
   return {
-    devices: devices.map((device) => ({ ...device, activeSessionCount: byDevice.get(device.deviceId) ?? 0 })),
+    devices: resolvedDevices.map((device) => ({ ...device, activeSessionCount: byDevice.get(device.deviceId) ?? 0 })),
     unassignedSessionCount: byDevice.get(null) ?? 0,
     currentDeviceId,
   };
@@ -153,19 +157,26 @@ function renameStoredDevice(
 ): { ok: true; data: Device } | { ok: false; status: 400 | 404; error: string; message: string } {
   const parsed = deviceRenameSchema.safeParse(rawBody);
   if (!parsed.success) return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '设备名称格式无效。' };
-  const devices = readStoredDevices(db, namespaceId, scopeId);
-  const idx = devices.findIndex((d) => d.deviceId === deviceId);
-  if (idx < 0) return { ok: false, status: 404, error: 'NOT_FOUND', message: '设备记录不存在。' };
-  const cur = devices[idx]!;
-  const updated: Device = {
-    ...cur,
-    name: parsed.data.name,
-    displayName: parsed.data.name ?? cur.automaticName,
-    lastSeenAt: nowIso,
-  };
-  devices[idx] = updated;
-  writeStoredDevices(db, namespaceId, scopeId, devices, nowIso);
-  return { ok: true, data: updated };
+  ensureOuterSchema(db);
+  return db
+    .transaction(
+      (): { ok: true; data: Device } | { ok: false; status: 404; error: string; message: string } => {
+        const devices = readStoredDevices(db, namespaceId, scopeId);
+        const idx = devices.findIndex((d) => d.deviceId === deviceId);
+        if (idx < 0) return { ok: false, status: 404, error: 'NOT_FOUND', message: '设备记录不存在。' };
+        const cur = devices[idx]!;
+        const updated: Device = {
+          ...cur,
+          name: parsed.data.name,
+          displayName: parsed.data.name ?? cur.automaticName,
+          lastSeenAt: nowIso,
+        };
+        devices[idx] = updated;
+        writeStoredDevices(db, namespaceId, scopeId, devices, nowIso);
+        return { ok: true, data: updated };
+      },
+    )
+    .immediate();
 }
 
 function mergeStoredDevices(
@@ -181,38 +192,41 @@ function mergeStoredDevices(
   if (!parsed.success) return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '设备合并参数无效。' };
   const targetId = parsed.data.targetDeviceId;
   if (sourceId === targetId) return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '不能将设备合并到自身。' };
-  const devices = readStoredDevices(db, namespaceId, scopeId);
-  const src = devices.find((d) => d.deviceId === sourceId);
-  const dstIdx = devices.findIndex((d) => d.deviceId === targetId);
-  if (!src || dstIdx < 0) return { ok: false, status: 404, error: 'NOT_FOUND', message: '待合并的设备记录不存在。' };
-  const dst = devices[dstIdx]!;
-  const merged: Device = {
-    ...dst,
-    firstSeenAt: src.firstSeenAt < dst.firstSeenAt ? src.firstSeenAt : dst.firstSeenAt,
-    lastSeenAt: src.lastSeenAt > dst.lastSeenAt ? src.lastSeenAt : dst.lastSeenAt,
-    activeSessionCount: dst.activeSessionCount + src.activeSessionCount,
-  };
-  const next = devices.filter((d) => d.deviceId !== sourceId).map((d) => (d.deviceId === targetId ? merged : d));
-  const activeSessionCount = db
-    .transaction(() => {
-      db.prepare(
-        'UPDATE host_sessions SET device_id = ? WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND device_id = ?',
-      ).run(targetId, namespaceId, scopeId, subjectType, sourceId);
-      const { count } = z
-        .object({ count: z.number() })
-        .parse(
-          db
-            .prepare(
-              `SELECT count(*) AS count FROM host_sessions
-               WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND device_id = ? AND expires_at > ?`,
-            )
-            .get(namespaceId, scopeId, subjectType, targetId, nowIso),
-        );
-      writeStoredDevices(db, namespaceId, scopeId, next, nowIso);
-      return count;
-    })
+  ensureOuterSchema(db);
+  return db
+    .transaction(
+      (): { ok: true; data: Device } | { ok: false; status: 404; error: string; message: string } => {
+        const devices = readStoredDevices(db, namespaceId, scopeId);
+        const src = devices.find((d) => d.deviceId === sourceId);
+        const dstIdx = devices.findIndex((d) => d.deviceId === targetId);
+        if (!src || dstIdx < 0) return { ok: false, status: 404, error: 'NOT_FOUND', message: '待合并的设备记录不存在。' };
+        const dst = devices[dstIdx]!;
+        const merged: Device = {
+          ...dst,
+          firstSeenAt: src.firstSeenAt < dst.firstSeenAt ? src.firstSeenAt : dst.firstSeenAt,
+          lastSeenAt: src.lastSeenAt > dst.lastSeenAt ? src.lastSeenAt : dst.lastSeenAt,
+          activeSessionCount: dst.activeSessionCount + src.activeSessionCount,
+        };
+        db.prepare(
+          'UPDATE host_sessions SET device_id = ? WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND device_id = ?',
+        ).run(targetId, namespaceId, scopeId, subjectType, sourceId);
+        const { count } = z
+          .object({ count: z.number() })
+          .parse(
+            db
+              .prepare(
+                `SELECT count(*) AS count FROM host_sessions
+                 WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND device_id = ? AND expires_at > ?`,
+              )
+              .get(namespaceId, scopeId, subjectType, targetId, nowIso),
+          );
+        const resultDevice: Device = { ...merged, activeSessionCount: count };
+        const next = devices.filter((d) => d.deviceId !== sourceId).map((d) => (d.deviceId === targetId ? resultDevice : d));
+        writeStoredDevices(db, namespaceId, scopeId, next, nowIso);
+        return { ok: true, data: resultDevice };
+      },
+    )
     .immediate();
-  return { ok: true, data: { ...merged, activeSessionCount } };
 }
 
 function revokeStoredDeviceSessions(
@@ -223,9 +237,10 @@ function revokeStoredDeviceSessions(
   nowIso: string,
   subjectType: 'teacher' | 'student',
 ): { ok: true; data: { revoked: number } } | { ok: false; status: 404; error: string; message: string } {
-  const devices = readStoredDevices(db, namespaceId, scopeId);
+  ensureOuterSchema(db);
   return db
     .transaction(() => {
+      const devices = readStoredDevices(db, namespaceId, scopeId);
       const { changes } = db
         .prepare(
           `DELETE FROM host_sessions
