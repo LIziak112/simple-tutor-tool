@@ -19,14 +19,22 @@ import {
 import type { Context, MiddlewareHandler } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import { z } from 'zod';
-import { FormalAiTaskError } from './formal-ai-task-service.js';
+import {
+  FormalAiTaskError,
+  formalAiTaskRecordSchema,
+  projectExpiredMcpLease,
+} from './formal-ai-task-context.js';
 import { ensureStudentAiSchema, listDecryptedStudentAiConnections } from './student-ai-connection-service.js';
 import { readStudentLearning } from './student-learning-reads.js';
 import type { MountStudentPortalDeps, StudentAiEnv } from './student-portal-types.js';
 
-type TaskStore = Pick<MountStudentPortalDeps, 'cognitiveStore' | 'resolveActorOpaqueId'>;
-type OptionalOriginDeps = Partial<Pick<MountStudentPortalDeps, 'handle' | 'authorizeLearningRead'>>;
-type QueueDeps = Pick<MountStudentPortalDeps, 'app' | 'getDb' | 'cognitiveStore' | 'resolveActorOpaqueId'> & OptionalOriginDeps;
+type OptionalOriginDeps = Partial<
+  Pick<MountStudentPortalDeps, 'handle' | 'authorizeLearningRead' | 'formalAiTasks' | 'clock'>
+>;
+type TaskStore = Pick<MountStudentPortalDeps, 'cognitiveStore' | 'resolveActorOpaqueId'> &
+  Partial<Pick<MountStudentPortalDeps, 'formalAiTasks' | 'clock'>>;
+type QueueDeps = Pick<MountStudentPortalDeps, 'app' | 'getDb' | 'cognitiveStore' | 'resolveActorOpaqueId'> &
+  OptionalOriginDeps;
 type TaskDeps = Pick<
   MountStudentPortalDeps,
   'app' | 'formalAiTasks' | 'getDb' | 'readJsonBounded' | 'cognitiveStore' | 'resolveActorOpaqueId'
@@ -61,23 +69,33 @@ const lessonAttemptSourceRowSchema = z.object({
 const legacyOpaqueId = z.custom<ActorOpaqueId>((value) => typeof value === 'string');
 const taskEnvelope = z.object({ task: aiTaskPublicSchema });
 
-function readTaskRecords({ cognitiveStore, resolveActorOpaqueId }: TaskStore, actor: ActorContext) {
+function currentNowIso(deps: Partial<Pick<MountStudentPortalDeps, 'clock'>>): string {
+  return deps.clock?.nowIso?.() ?? new Date().toISOString();
+}
+
+function readTaskRecords(deps: TaskStore, actor: ActorContext) {
+  const { cognitiveStore, resolveActorOpaqueId, formalAiTasks } = deps;
   if (!cognitiveStore) return null;
+  formalAiTasks?.reconcileExpiredLeases?.(actor);
   const owner = resolveActorOpaqueId ? resolveActorOpaqueId(actor) : legacyOpaqueId.parse(actor.principalId);
   return cognitiveStore.listChatTranscriptRecords(actor.namespaceId, owner, 'ai_task_');
 }
 
 type TaskRecords = NonNullable<ReturnType<typeof readTaskRecords>>;
 
-function formalTask(content: unknown) {
+function formalTask(content: unknown, nowIso: string): AiTaskPublic | null {
+  const fullRecord = formalAiTaskRecordSchema.safeParse(content);
+  if (fullRecord.success) {
+    return projectExpiredMcpLease(fullRecord.data, nowIso).record.task;
+  }
   const direct = aiTaskPublicSchema.safeParse(content);
   if (direct.success) return direct.data;
   const envelope = taskEnvelope.safeParse(content);
   return envelope.success ? envelope.data.task : null;
 }
 
-function publicTasks(records: TaskRecords) {
-  return records.flatMap((record) => formalTask(record.content) ?? []);
+function publicTasks(records: TaskRecords, nowIso: string) {
+  return records.flatMap((record) => formalTask(record.content, nowIso) ?? []);
 }
 
 function companionTasks(records: TaskRecords) {
@@ -99,12 +117,12 @@ function companionTasks(records: TaskRecords) {
   return tasks.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 50);
 }
 
-function queueCounts(records: TaskRecords) {
+function queueCounts(records: TaskRecords, nowIso: string) {
   let pendingCount = 0;
   let processingCount = 0;
   let unreadReplyCount = 0;
   for (const record of records) {
-    const formal = formalTask(record.content);
+    const formal = formalTask(record.content, nowIso);
     if (formal !== null) {
       pendingCount += Number(AI_TASK_QUEUE_BUCKETS.pending.includes(formal.status));
       processingCount += Number(AI_TASK_QUEUE_BUCKETS.processing.includes(formal.status));
@@ -308,7 +326,8 @@ async function resolveStudentAiTaskOrigins(
 
 function getQueueSummary(c: Context<StudentAiEnv>, deps: QueueDeps) {
   const { actor } = c.var;
-  const counts = aiQueueSummaryDataSchema.parse(queueCounts(readTaskRecords(deps, actor) ?? []));
+  const nowIso = currentNowIso(deps);
+  const counts = aiQueueSummaryDataSchema.parse(queueCounts(readTaskRecords(deps, actor) ?? [], nowIso));
   return c.json({ ok: true, data: counts });
 }
 
@@ -336,9 +355,10 @@ async function listFormalTasks(c: Context<StudentAiEnv>, deps: QueueDeps) {
     );
   }
   try {
+    const nowIso = currentNowIso(deps);
     const records = readTaskRecords(deps, actor);
     if (records !== null) {
-      const tasks = publicTasks(records);
+      const tasks = publicTasks(records, nowIso);
       const { page, nextCursor } = sliceAiTaskPage(tasks, query.data);
       const origins = await resolveStudentAiTaskOrigins(deps, actor, page);
       return c.json({ ok: true, data: aiTaskListDataSchema.parse({ tasks: page, nextCursor, origins }) });

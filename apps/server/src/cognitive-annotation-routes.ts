@@ -256,23 +256,32 @@ export function mountCognitiveAnnotationRoutes(deps: CognitiveAnnotationRouteDep
   deps.app.post('/api/v3/annotations/:runId/:nodeId', async (c) => {
     const auth = deps.resolvePortalAndActor(c);
     if (!auth.ok) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: auth.message, retryable: false } }, auth.status);
+    const runIdParam = c.req.param('runId');
+    const nodeIdParam = c.req.param('nodeId');
+    if (!isValidKernelId(runIdParam) || !isValidKernelId(nodeIdParam)) {
+      return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid runId or nodeId format.', retryable: false } }, 400);
+    }
     const body = await deps.readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } }, body.status);
-    const expectedRevision = Number(body.data['expectedRevision']);
-    const mutationId = String(body.data['mutationId'] ?? '');
-    const payloadSchemaVersion = Number(body.data['payloadSchemaVersion'] ?? 1);
+    const rawExpectedRevision = body.data['expectedRevision'];
+    const mutationId = typeof body.data['mutationId'] === 'string' ? body.data['mutationId'] : '';
+    const rawPayloadSchemaVersion = body.data['payloadSchemaVersion'] ?? 1;
     if (
-      !Number.isInteger(expectedRevision) ||
-      expectedRevision < 0 ||
+      typeof rawExpectedRevision !== 'number' ||
+      !Number.isInteger(rawExpectedRevision) ||
+      rawExpectedRevision < 0 ||
       !isValidKernelId(mutationId) ||
-      !Number.isSafeInteger(payloadSchemaVersion) ||
-      payloadSchemaVersion < 1 ||
+      typeof rawPayloadSchemaVersion !== 'number' ||
+      !Number.isSafeInteger(rawPayloadSchemaVersion) ||
+      rawPayloadSchemaVersion < 1 ||
       body.data['draft'] === undefined
     ) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid annotation draft or revision.', retryable: false } }, 400);
     }
-    return deps.handle.app.kernel.engine._withWriteLock(c.req.param('runId'), async () => {
-      const check = await authorizeRunNodeAndResolveOpaqueId(auth.actor, c.req.param('runId'), c.req.param('nodeId'));
+    const expectedRevision = rawExpectedRevision;
+    const payloadSchemaVersion = rawPayloadSchemaVersion;
+    return deps.handle.app.kernel.engine._withWriteLock(runIdParam, async () => {
+      const check = await authorizeRunNodeAndResolveOpaqueId(auth.actor, runIdParam, nodeIdParam);
       if (!check.ok) {
         return c.json(
           { ok: false, error: { code: check.status === 403 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED', message: check.message, retryable: false } },
@@ -348,7 +357,7 @@ export function mountCognitiveAnnotationRoutes(deps: CognitiveAnnotationRouteDep
     const exactToolId = body.data['exactToolId'];
     const exactVersion = body.data['exactVersion'] ?? '1.0.0';
     const turnId = body.data['turnId'] ?? 'turn_1';
-    const ttlMs = Number(body.data['ttlMs'] ?? 60_000);
+    const rawTtlMs = body.data['ttlMs'] ?? 60_000;
     if (
       !isValidKernelId(invocationId) ||
       !isValidKernelId(exactToolId) ||
@@ -356,12 +365,14 @@ export function mountCognitiveAnnotationRoutes(deps: CognitiveAnnotationRouteDep
       exactVersion.length === 0 ||
       typeof turnId !== 'string' ||
       turnId.length === 0 ||
-      !Number.isFinite(ttlMs) ||
-      ttlMs < MIN_TOOL_TTL_MS ||
-      ttlMs > MAX_TOOL_TTL_MS
+      typeof rawTtlMs !== 'number' ||
+      !Number.isFinite(rawTtlMs) ||
+      rawTtlMs < MIN_TOOL_TTL_MS ||
+      rawTtlMs > MAX_TOOL_TTL_MS
     ) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid tool prepare parameters.', retryable: false } }, 400);
     }
+    const ttlMs = rawTtlMs;
     const argsDigest = computeJcsDigest(body.data['args'] ?? {});
     try {
       const rec = authorityStore.prepareToolInvocation({
@@ -563,19 +574,21 @@ export function mountCognitiveAnnotationRoutes(deps: CognitiveAnnotationRouteDep
     const body = await deps.readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } }, body.status);
     const artifactId = body.data['artifactId'];
-    const revision = Number(body.data['revision']);
+    const rawRevision = body.data['revision'];
     const runIdRaw = body.data['runId'];
     const contentHash = body.data['contentHash'];
     if (
       !isValidKernelId(artifactId) ||
-      !Number.isInteger(revision) ||
-      revision < 1 ||
+      typeof rawRevision !== 'number' ||
+      !Number.isInteger(rawRevision) ||
+      rawRevision < 1 ||
       !isValidKernelId(runIdRaw) ||
       typeof contentHash !== 'string' ||
       !/^sha256:[a-zA-Z0-9._:-]{4,128}$/.test(contentHash)
     ) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid media pin payload.', retryable: false } }, 400);
     }
+    const revision = rawRevision;
     const viewRes = await deps.handle.app.kernel.engine.getView(auth.actor, runIdRaw as RunId);
     if (!viewRes.ok) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: viewRes.error.message, retryable: false } }, 403);
@@ -609,7 +622,8 @@ export function mountCognitiveAnnotationRoutes(deps: CognitiveAnnotationRouteDep
     const auth = deps.resolvePortalAndActor(c);
     if (!auth.ok) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: auth.message, retryable: false } }, auth.status);
     const artifactId = c.req.param('artifactId');
-    const revision = Number(c.req.param('revision'));
+    const rawRevision = c.req.param('revision');
+    const revision = /^\d+$/.test(rawRevision) ? Number(rawRevision) : Number.NaN;
     if (!isValidKernelId(artifactId) || !Number.isInteger(revision) || revision < 1) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid artifactId or revision.', retryable: false } }, 400);
     }
@@ -671,17 +685,19 @@ export function mountCognitiveAnnotationRoutes(deps: CognitiveAnnotationRouteDep
     const traceId = body.data['traceId'];
     const assignmentUnitId = body.data['assignmentUnitId'];
     const learnerOpaqueId = body.data['learnerOpaqueId'];
-    const outcomeScore = Number(body.data['outcomeScore']);
+    const rawOutcomeScore = body.data['outcomeScore'];
     const experimentId = c.req.param('experimentId');
     if (
       !isValidKernelId(experimentId) ||
       !isValidKernelId(traceId) ||
       !isValidKernelId(assignmentUnitId) ||
       !isValidKernelId(learnerOpaqueId) ||
-      !Number.isFinite(outcomeScore)
+      typeof rawOutcomeScore !== 'number' ||
+      !Number.isFinite(rawOutcomeScore)
     ) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid skill trace payload.', retryable: false } }, 400);
     }
+    const outcomeScore = rawOutcomeScore;
     cognitiveStore.recordSkillTrace({
       traceId, experimentId, assignmentUnitId, namespaceId: auth.actor.namespaceId,
       learnerOpaqueId: learnerOpaqueId as ActorOpaqueId,

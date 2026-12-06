@@ -274,7 +274,7 @@ const publishDocumentBodySchema = z.object({
   source: z.unknown(),
 });
 
-export function statusForKernelError(code: KernelErrorCode): ContentfulStatusCode {
+function statusForKernelError(code: KernelErrorCode): ContentfulStatusCode {
   switch (code) {
     case 'UNAUTHORIZED':
       return 403;

@@ -7,7 +7,8 @@ import { publicStudentId } from './host-crypto-primitives.js';
 import { readStudentLearning, studentNotebookQuestion, type AuthorizeLearningRead } from './student-learning-reads.js';
 import { resolveMcpIdentity, type McpIdentity, type McpEndpoint } from './mcp-auth.js';
 import { ReportError, type ReportService } from './report-service.js';
-import { FormalAiTaskError, type FormalAiTaskService } from './formal-ai-task-service.js';
+import { FormalAiTaskError } from './formal-ai-task-context.js';
+import type { FormalAiTaskService } from './formal-ai-task-service.js';
 import { McpContentError, registerMcpContentTools } from './mcp-content-tools.js';
 import { registerMcpWriteTools, type McpWriteDeps } from './mcp-write-tools.js';
 import { CourseCatalogError } from './host-course-catalog-service.js';
@@ -182,7 +183,10 @@ function createServer(deps: MountMcpRoutesDeps, identity: McpIdentity) {
     server.registerTool('submit_ai_reply', {
       description: '使用领取时租约写回本人任务的 Markdown 回复；过期、重复和错误租约不会交付正文。不会调用外部模型。',
       inputSchema: aiMcpSubmitReplyRequestSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    }, input => guarded(async () => ({ ...await deps.formalAiTasks.submitMcpReply(actor, input) })));
+    }, input => guarded(async () => {
+      if (!identity.connectionId) throw new McpReadError('缺少授权连接。');
+      return { ...await deps.formalAiTasks.submitMcpReply(actor, input, identity.connectionId) };
+    }));
   }
   registerMcpAttemptReviewTools(server, deps, identity);
   registerMcpMemoTools(server, deps, identity);

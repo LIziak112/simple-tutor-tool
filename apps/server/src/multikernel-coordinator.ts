@@ -355,7 +355,14 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: auth.message, retryable: false } }, auth.status);
     }
     const cursor = c.req.query('cursor');
-    const limit = Math.min(200, Math.max(1, Number(c.req.query('limit') ?? 50)));
+    const rawLimit = c.req.query('limit');
+    if (rawLimit !== undefined && (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1)) {
+      return c.json(
+        { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid limit parameter.', retryable: false } },
+        400,
+      );
+    }
+    const limit = Math.min(200, rawLimit === undefined ? 50 : Number(rawLimit));
     const polled = await deps.handle.app.kernel.engine.pollOutboxSince(auth.actor, {
       ...(cursor ? { cursor } : {}),
       limit,
@@ -396,13 +403,14 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
     }
     const learnerOpaqueId = body.data['learnerOpaqueId'];
     const participantId = body.data['participantId'];
-    const generationSeq = Number(body.data['generationSeq'] ?? 1);
+    const rawGenerationSeq = body.data['generationSeq'] ?? 1;
     const runIdRaw = body.data['runId'];
     if (
       !isValidKernelId(learnerOpaqueId) ||
       !isValidKernelId(participantId) ||
-      !Number.isInteger(generationSeq) ||
-      generationSeq < 0 ||
+      typeof rawGenerationSeq !== 'number' ||
+      !Number.isInteger(rawGenerationSeq) ||
+      rawGenerationSeq < 0 ||
       (runIdRaw !== undefined && !isValidKernelId(runIdRaw))
     ) {
       return c.json(
@@ -410,6 +418,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
         400,
       );
     }
+    const generationSeq = rawGenerationSeq;
     const grant = authorityStore.grantReplicaAccess({
       namespaceId: auth.actor.namespaceId,
       ...(typeof runIdRaw === 'string' ? { runId: runIdRaw as RunId } : {}),

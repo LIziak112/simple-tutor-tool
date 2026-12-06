@@ -15,7 +15,8 @@ import {
   studentRecordsQuerySchema,
   wrongQuestionsQuerySchema,
 } from '@tutor/contract';
-import { CourseLearningError, CourseLearningService } from './course-learning-service.js';
+import { CourseLearningError } from './course-catalog-projection.js';
+import { CourseLearningService } from './course-learning-service.js';
 import { readCookieValue, runIdToUuid } from './host-crypto-primitives.js';
 import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
 import { ensureStageCSchema } from './host-stagec-kv.js';
@@ -54,6 +55,8 @@ const courseUnitRedoRequestSchema = z
   })
   .strict()
   .superRefine(rejectFeedbackModeWithoutVersion);
+const lectureContextRowSchema = z.object({ id: z.string(), title: z.string() });
+const courseContextRowSchema = z.object({ course_id: z.string(), title: z.string() });
 
 export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLearningService {
   const {
@@ -507,29 +510,35 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const db = getDb();
     const req = parsed.data;
     if (req.kind === 'lecture') {
-      const lec = db
-        .prepare('SELECT id, title FROM host_library_lectures WHERE id = ? AND namespace_id = ? AND deleted_at IS NULL LIMIT 1')
-        .get(req.lectureId, auth.namespaceId) as { id: string; title: string } | undefined;
+      const lec = lectureContextRowSchema
+        .optional()
+        .parse(
+          db
+            .prepare('SELECT id, title FROM host_library_lectures WHERE id = ? AND namespace_id = ? AND deleted_at IS NULL LIMIT 1')
+            .get(req.lectureId, auth.namespaceId),
+        );
       if (!lec) {
         return c.json({ ok: false, error: 'NOT_FOUND', message: '讲义不存在或无权访问。' }, 404);
       }
-      const courseRow = req.courseId
-        ? (db
-            .prepare(
-              `SELECT c.course_id, c.title FROM host_courses c
-               JOIN host_course_members m ON m.course_id = c.course_id AND m.namespace_id = c.namespace_id
-               WHERE c.course_id = ? AND c.namespace_id = ? AND m.student_id = ? LIMIT 1`,
-            )
-            .get(req.courseId, auth.namespaceId, auth.principalId) as { course_id: string; title: string } | undefined)
-        : (db
-            .prepare(
-              `SELECT c.course_id, c.title FROM host_course_items ci
-               JOIN host_courses c ON c.course_id = ci.course_id AND c.namespace_id = ci.namespace_id
-               JOIN host_course_members m ON m.course_id = c.course_id AND m.namespace_id = c.namespace_id
-               WHERE ci.ref_id = ? AND ci.item_type = 'lecture' AND ci.visible = 1 AND ci.namespace_id = ? AND m.student_id = ?
-               ORDER BY ci.sort_order ASC LIMIT 1`,
-            )
-            .get(req.lectureId, auth.namespaceId, auth.principalId) as { course_id: string; title: string } | undefined);
+      const courseRow = courseContextRowSchema.optional().parse(
+        req.courseId
+          ? db
+              .prepare(
+                `SELECT c.course_id, c.title FROM host_courses c
+                 JOIN host_course_members m ON m.course_id = c.course_id AND m.namespace_id = c.namespace_id
+                 WHERE c.course_id = ? AND c.namespace_id = ? AND m.student_id = ? LIMIT 1`,
+              )
+              .get(req.courseId, auth.namespaceId, auth.principalId)
+          : db
+              .prepare(
+                `SELECT c.course_id, c.title FROM host_course_items ci
+                 JOIN host_courses c ON c.course_id = ci.course_id AND c.namespace_id = ci.namespace_id
+                 JOIN host_course_members m ON m.course_id = c.course_id AND m.namespace_id = c.namespace_id
+                 WHERE ci.ref_id = ? AND ci.item_type = 'lecture' AND ci.visible = 1 AND ci.namespace_id = ? AND m.student_id = ?
+                 ORDER BY ci.sort_order ASC LIMIT 1`,
+              )
+              .get(req.lectureId, auth.namespaceId, auth.principalId),
+      );
       const resolved = learningContextSchema.parse({
         schemaVersion: 1,
         content: {
