@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ROOT_EXTERNAL_RERUN_GLOBS, resolveForceRerunTriggers } from '../tests/harness/external-test-inputs.mjs';
 
 const VALID_SCOPES = new Set(['packages', 'server-e2e', 'web', 'all']);
@@ -14,8 +14,11 @@ const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const COMMENT_OR_STR_RE = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g;
 const ISOLATE_PRAGMA_RE = /@vitest-isolate\b/;
 const PKG_ISOLATE_CALL_RE = /\b(?:defineDirective|vi\.(?:mock|doMock|hoisted|resetModules))\s*\(/;
+const WEB_ONLY_REL_RE = /^(?:apps\/web|packages\/(?:ownclass-web-sdk|workspace-shell|kits)|extensions)\//;
+const PKG_ONLY_TEST_REL_RE = /^packages\/(?:contract|grading|md-dsl)\/.*\.(?:test|spec)\.ts$/i;
 
 const stripComments = (src) => src.replace(COMMENT_OR_STR_RE, (m, str) => (str !== undefined ? str : ' '));
+const isVitestTestFileRel = (rel) => /\.(?:test|spec)\.[cm]?tsx?$/i.test(rel) && !/\.test-d\.[cm]?ts$/i.test(rel);
 
 function parseBailValue(raw, flagLabel) {
   const num = Number(raw);
@@ -25,8 +28,12 @@ function parseBailValue(raw, flagLabel) {
   return num;
 }
 
+function parseFilesCsv(raw) {
+  return String(raw).split(',').map((s) => s.trim()).filter(Boolean);
+}
+
 export function parseArgs(argv) {
-  const opts = { cwd: process.cwd(), scope: 'all', maxWorkers: 0, changed: false, bail: 0 };
+  const opts = { cwd: process.cwd(), scope: 'all', maxWorkers: 0, changed: false, bail: 0, files: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg.startsWith('--cwd=')) opts.cwd = path.resolve(arg.slice(6));
@@ -37,9 +44,11 @@ export function parseArgs(argv) {
     else if (arg.startsWith('--changed=')) opts.changed = arg.slice(10).trim() || true;
     else if (arg === '--bail') opts.bail = argv[i + 1] && /^\d+$/.test(argv[i + 1]) ? parseBailValue(argv[++i], '--bail') : 1;
     else if (arg.startsWith('--bail=')) opts.bail = parseBailValue(arg.slice(7), '--bail');
+    else if (arg.startsWith('--files=')) opts.files = parseFilesCsv(arg.slice(8));
+    else if (arg === '--files' && argv[i + 1] !== undefined) opts.files = parseFilesCsv(argv[++i]);
     else {
       throw new Error(
-        `[test:vitest] Unknown argument "${arg}". Supported: --scope=packages|server-e2e|web|all, --changed[=<ref>], --bail[=<n>], --max-workers=<n>`,
+        `[test:vitest] Unknown argument "${arg}". Supported: --scope=packages|server-e2e|web|all, --changed[=<ref>], --files=<csv>, --bail[=<n>], --max-workers=<n>`,
       );
     }
   }
@@ -47,6 +56,29 @@ export function parseArgs(argv) {
     throw new Error(`[test:vitest] Invalid --scope="${opts.scope}". Expected one of: packages, server-e2e, web, all`);
   }
   return opts;
+}
+
+export function resolveExplicitFiles(cwd, rawFiles) {
+  if (!Array.isArray(rawFiles)) return null;
+  const seen = new Set();
+  const existing = [];
+  for (const raw of rawFiles) {
+    const trimmed = String(raw).trim();
+    if (!trimmed) continue;
+    const abs = path.resolve(cwd, trimmed);
+    const rel = path.relative(cwd, abs).replaceAll('\\', '/');
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+      existing.push({ rel, abs });
+    }
+  }
+  return {
+    allDeleted: existing.length === 0,
+    existing,
+    absFiles: existing.map((item) => item.abs),
+    hasExistingVitestTestFile: existing.some((item) => isVitestTestFileRel(item.rel)),
+  };
 }
 
 function parseVitestCounts(rawOutput) {
@@ -67,7 +99,7 @@ function parseVitestCounts(rawOutput) {
 function writeFileIfChanged(filePath, content) {
   try {
     if (fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf8') === content) return;
-  } catch { /* rewrite */ }
+  } catch { /* 写入失败时重写真文件 */ }
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, content, 'utf8');
 }
@@ -95,6 +127,13 @@ function ensureRootSuiteConfig(cwd, suiteName, extraTestProps = {}) {
   const cacheBaseDir = path.join(cwd, 'node_modules', '.cache', 'ownclass-test');
   const suiteCacheDir = path.join(cacheBaseDir, `vitest-${suiteName}`);
   const configPath = path.join(cacheBaseDir, `vitest-${suiteName}.config.mjs`);
+  const localAliasMod = path.join(cwd, 'tests', 'harness', 'workspace-vitest-aliases.mjs');
+  const aliasModUrl = pathToFileURL(
+    fs.existsSync(localAliasMod)
+      ? localAliasMod
+      : fileURLToPath(new URL('../tests/harness/workspace-vitest-aliases.mjs', import.meta.url)),
+  ).href;
+
   const configObj = {
     root: cwd,
     cacheDir: suiteCacheDir,
@@ -106,7 +145,16 @@ function ensureRootSuiteConfig(cwd, suiteName, extraTestProps = {}) {
       forceRerunTriggers: resolveForceRerunTriggers(cwd, ROOT_EXTERNAL_RERUN_GLOBS),
     },
   };
-  writeFileIfChanged(configPath, `export default ${JSON.stringify(configObj, null, 2)};\n`);
+  const configSource = [
+    `import { resolveWorkspaceVitestAliases } from ${JSON.stringify(aliasModUrl)};`,
+    `const baseConfig = ${JSON.stringify(configObj, null, 2)};`,
+    'export default {',
+    '  ...baseConfig,',
+    `  resolve: { alias: resolveWorkspaceVitestAliases(${JSON.stringify(cwd)}, { includeWebPackages: false }) },`,
+    '};',
+    '',
+  ].join('\n');
+  writeFileIfChanged(configPath, configSource);
   return configPath;
 }
 
@@ -117,18 +165,26 @@ function buildExecutionEnv(cwd) {
   return { ...process.env, NODE_COMPILE_CACHE: compileCacheDir };
 }
 
-export function buildSuites(opts) {
+export function buildSuites(opts, explicitInfo = resolveExplicitFiles(opts.cwd, opts.files)) {
   const { cwd, scope, maxWorkers: explicitMaxWorkers, changed, bail } = opts;
+  if (explicitInfo?.allDeleted) return [];
+
   const vitestBin = path.join(cwd, 'node_modules', 'vitest', 'vitest.mjs');
   if (!fs.existsSync(vitestBin)) throw new Error(`[test:vitest] Cannot find Vitest entry at ${vitestBin}`);
 
   const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
   const workerArgs = explicitMaxWorkers > 0 ? [`--maxWorkers=${explicitMaxWorkers}`] : !process.env.CI ? [`--maxWorkers=${Math.max(1, cpus)}`] : [];
-  const incrementalArgs = changed ? [typeof changed === 'string' ? `--changed=${changed}` : '--changed', '--passWithNoTests'] : [];
-  const sharedRunFlags = [...workerArgs, ...incrementalArgs, ...(bail > 0 ? [`--bail=${bail}`] : [])];
+  const bailArgs = bail > 0 ? [`--bail=${bail}`] : [];
+  const isRelatedMode = Boolean(explicitInfo);
+  const incrementalArgs = !isRelatedMode && changed ? [typeof changed === 'string' ? `--changed=${changed}` : '--changed', '--passWithNoTests'] : [];
+  const sharedRunFlags = [...workerArgs, ...incrementalArgs, ...bailArgs];
+  const relatedTailFlags = isRelatedMode ? ['--run', '--passWithNoTests', ...workerArgs, ...bailArgs, ...explicitInfo.absFiles] : [];
+
+  const skipPackagesInAll = isRelatedMode && scope === 'all' && explicitInfo.existing.every((it) => WEB_ONLY_REL_RE.test(it.rel));
+  const skipWebInAll = isRelatedMode && scope === 'all' && explicitInfo.existing.every((it) => PKG_ONLY_TEST_REL_RE.test(it.rel));
 
   const allSuites = [];
-  if (scope === 'all' || scope === 'packages') {
+  if ((scope === 'all' && !skipPackagesInAll) || scope === 'packages') {
     const { pkgFiles, sharedFiles, isolatedFiles } = classifyPackageTestFiles(cwd);
     if (pkgFiles.length === 0) throw new Error(`[test:vitest] Matched 0 package test files in ${cwd}`);
     const projects = [
@@ -136,7 +192,10 @@ export function buildSuites(opts) {
       ...(isolatedFiles.length > 0 ? [{ extends: true, test: { name: 'packages-isolated', environment: 'node', pool: 'threads', isolate: true, include: isolatedFiles } }] : []),
     ];
     const pkgConfig = ensureRootSuiteConfig(cwd, 'packages', { projects });
-    allSuites.push({ name: 'packages', cwd, args: [vitestBin, 'run', `--config=${pkgConfig}`, '--experimental.recordDependencies', ...sharedRunFlags] });
+    const args = isRelatedMode
+      ? [vitestBin, 'related', `--config=${pkgConfig}`, '--experimental.recordDependencies', ...relatedTailFlags]
+      : [vitestBin, 'run', `--config=${pkgConfig}`, '--experimental.recordDependencies', ...sharedRunFlags];
+    allSuites.push({ name: 'packages', cwd, args });
   }
 
   if (scope === 'all' || scope === 'server-e2e') {
@@ -144,22 +203,28 @@ export function buildSuites(opts) {
     if (e2eFiles.length === 0) {
       if (scope === 'server-e2e') throw new Error(`[test:vitest] Matched 0 tests/e2e/*.test.ts files in ${cwd}`);
     } else {
-      const e2eConfig = ensureRootSuiteConfig(cwd, 'server-e2e');
-      allSuites.push({ name: 'server-e2e', cwd, args: [vitestBin, 'run', `--config=${e2eConfig}`, '--experimental.recordDependencies', ...sharedRunFlags, ...e2eFiles] });
+      const e2eConfig = ensureRootSuiteConfig(cwd, 'server-e2e', { include: e2eFiles });
+      const args = isRelatedMode
+        ? [vitestBin, 'related', `--config=${e2eConfig}`, '--experimental.recordDependencies', ...relatedTailFlags]
+        : [vitestBin, 'run', `--config=${e2eConfig}`, '--experimental.recordDependencies', ...sharedRunFlags, ...e2eFiles];
+      allSuites.push({ name: 'server-e2e', cwd, args });
     }
   }
 
-  if (scope === 'all' || scope === 'web') {
+  if ((scope === 'all' && !skipWebInAll) || scope === 'web') {
     const webDir = path.join(cwd, 'apps', 'web');
     const webFiles = fs.globSync('src/**/*.{test,spec}.{ts,tsx}', { cwd: webDir, exclude: (n) => n === 'node_modules' || n === 'dist' });
     if (webFiles.length === 0) throw new Error(`[test:vitest] Matched 0 apps/web test files in ${webDir}`);
-    allSuites.push({ name: 'web', cwd: webDir, args: ['--max-old-space-size=4096', vitestBin, 'run', ...sharedRunFlags] });
+    const args = isRelatedMode
+      ? ['--max-old-space-size=4096', vitestBin, 'related', ...relatedTailFlags]
+      : ['--max-old-space-size=4096', vitestBin, 'run', ...sharedRunFlags];
+    allSuites.push({ name: 'web', cwd: webDir, args });
   }
 
   return allSuites;
 }
 
-function runSuite(suite, childEnv, isChangedMode) {
+function runSuite(suite, childEnv, allowZeroInSuite) {
   return new Promise((resolve) => {
     process.stdout.write(`\n▶ [vitest:${suite.name}] Starting in ${suite.cwd} ...\n`);
     const t0 = performance.now();
@@ -178,8 +243,8 @@ function runSuite(suite, childEnv, isChangedMode) {
       const ms = Math.round(performance.now() - t0);
       const counts = parseVitestCounts(combined);
       const exitZero = code === 0 && counts.failedFiles === 0 && counts.failedTests === 0;
-      const skipped = Boolean(isChangedMode) && exitZero && counts.passedFiles === 0;
-      const ok = Boolean(isChangedMode) ? exitZero : exitZero && counts.passedFiles > 0;
+      const skipped = Boolean(allowZeroInSuite) && exitZero && counts.passedFiles === 0;
+      const ok = Boolean(allowZeroInSuite) ? exitZero : exitZero && counts.passedFiles > 0;
       resolve({ name: suite.name, ok, skipped, code: code ?? 1, ms, ...counts });
     });
   });
@@ -190,14 +255,21 @@ export async function runVitestAll(customOpts = {}) {
     throw new Error(`[test:vitest] Requires Node.js >= 22 (repo engine: 24.x), running ${process.version} at ${process.execPath}`);
   }
   const opts = { ...parseArgs([]), ...customOpts };
+  const explicitInfo = resolveExplicitFiles(opts.cwd, opts.files);
+  if (explicitInfo?.allDeleted) {
+    process.stdout.write(`\n✔ Total (scope=${opts.scope}, mode=files:deleted): 0 test files, 0 tests in 0ms\n`);
+    return { ok: true, skipped: true, wallMs: 0, totalFiles: 0, totalTests: 0, summaries: [] };
+  }
+
   const childEnv = buildExecutionEnv(opts.cwd);
-  const suites = buildSuites(opts);
+  const suites = buildSuites(opts, explicitInfo);
   const isChangedMode = Boolean(opts.changed);
+  const allowZeroInSuite = isChangedMode || Boolean(explicitInfo);
   const wallStart = performance.now();
   const summaries = [];
 
   for (const suite of suites) {
-    const res = await runSuite(suite, childEnv, isChangedMode);
+    const res = await runSuite(suite, childEnv, allowZeroInSuite);
     summaries.push(res);
     if (!res.ok) break;
   }
@@ -205,16 +277,26 @@ export async function runVitestAll(customOpts = {}) {
   const wallMs = Math.round(performance.now() - wallStart);
   const totalFiles = summaries.reduce((acc, s) => acc + s.passedFiles, 0);
   const totalTests = summaries.reduce((acc, s) => acc + s.passedTests, 0);
-  const allOk = summaries.length === suites.length && summaries.every((s) => s.ok);
+  let allOk = summaries.length === suites.length && summaries.every((s) => s.ok);
+  if (allOk && explicitInfo?.hasExistingVitestTestFile && totalFiles === 0) {
+    allOk = false;
+    process.stderr.write(
+      `✖ [test:vitest] Explicit Vitest test file(s) matched 0 executed files (false green forbidden): ${explicitInfo.existing.map((e) => e.rel).join(', ')}\n`,
+    );
+  }
 
   process.stdout.write('\n=== Vitest Summary ===\n');
   for (const s of summaries) {
     const detail = s.skipped ? 'skipped (0 affected)' : `files=${s.passedFiles} tests=${s.passedTests}`;
     process.stdout.write(`  ${s.ok ? '✔' : '✖'} [${s.name}] ${detail} (${s.ms}ms)\n`);
   }
-  const modeSuffix = isChangedMode ? `, mode=${typeof opts.changed === 'string' ? `changed:${opts.changed}` : 'changed'}` : '';
+  const modeSuffix = explicitInfo
+    ? `, mode=files:${explicitInfo.existing.length}`
+    : isChangedMode
+      ? `, mode=${typeof opts.changed === 'string' ? `changed:${opts.changed}` : 'changed'}`
+      : '';
   process.stdout.write(`${allOk ? '✔' : '✖'} Total (scope=${opts.scope}${modeSuffix}): ${totalFiles} test files, ${totalTests} tests in ${wallMs}ms\n`);
-  return { ok: allOk, wallMs, totalFiles, totalTests, summaries };
+  return { ok: allOk, skipped: false, wallMs, totalFiles, totalTests, summaries };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

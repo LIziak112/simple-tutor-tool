@@ -1,0 +1,372 @@
+/**
+ * 增量验证拓扑分流与四象限 Git 变更集发现 (`scripts/verify-routing-plan.mjs`)
+ */
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { BUILD_TARGETS } from './fast-build.mjs';
+
+export const DEFAULT_BROWSER_OWNED_E2E_FILES = [
+  'tests/e2e/production-web-serving.test.mjs',
+  'tests/e2e/browser-ink-canvas.test.mjs',
+];
+
+const FALLBACK_ROOT_EXTERNAL_GLOBS = [
+  'samples/**',
+  'packages/*/src/**/*.sql',
+  'scripts/migrate-*.mjs',
+  'tests/harness/**',
+  'apps/server/src/db/**',
+];
+const FALLBACK_WEB_EXTERNAL_GLOBS = ['samples/**', 'apps/web/index.html', 'apps/web/src/styles/**'];
+const PURE_DOC_FILES = new Set(['AGENTS.md', 'README.md', '运维控制台使用说明.md']);
+const ROOT_INFRA_FILES = new Set(['package.json', 'package-lock.json', 'tsconfig.base.json']);
+
+export const BROWSER_IMPACT_GLOBS = [
+  'apps/web/src/features/ink/**',
+  'packages/kits/ink-kit/**',
+  'extensions/**',
+  'apps/server/src/{start,production-web}.ts',
+  'tests/e2e/browser-ink-canvas.test.mjs',
+  'tests/e2e/production-web-serving.test.mjs',
+  'scripts/ink-browser-daemon.py',
+  'scripts/run-browser-suite.mjs',
+];
+
+const UNIT_IMPACT_GLOBS = [
+  'packages/**/tests/*.test.mjs',
+  'specs/tests/*.test.mjs',
+  'tests/{auth,dst,recovery,redteam,shadow,tck,release}/**',
+  'tests/benchmark-baseline.test.mjs',
+  'examples/**/*.test.mjs',
+  'scripts/run-unit-nobuild.mjs',
+  'skills/verify-ownclass-statecharts/**',
+];
+
+export const STATECHART_IMPACT_GLOBS = [
+  'apps/server/src/formal-ai-task-*.ts',
+  'apps/server/src/ai-policy-service.ts',
+  'apps/server/src/student-ai-*.ts',
+  'packages/contract/src/student-ai.ts',
+  'packages/authority-store/**',
+  'apps/web/src/lib/event-queue-core.ts',
+  'apps/web/src/portals/subject-scope.ts',
+  'apps/web/src/portals/clients/scoped-event-outbox-client.ts',
+  'specs/statechart/**',
+  'skills/verify-ownclass-statecharts/**',
+];
+
+const GATE_IMPACT_GLOBS = [
+  'tests/gates/**',
+  'tests/harness/**',
+  '.github/workflows/**',
+  'scripts/check-*.mjs',
+  'scripts/file-size-*.mjs',
+  'scripts/run-fast-guard.mjs',
+  'scripts/run-verify-pipeline.mjs',
+  'scripts/verify-routing-plan.mjs',
+  'scripts/prepare-worktree.mjs',
+  'tools/oc-guard/**',
+  '.gitignore',
+  'LOCKED_MANIFEST.sha256',
+];
+
+export const WEB_ALLOWED_PACKAGE_PREFIXES = [
+  'packages/kernel-core',
+  'packages/contract',
+  'packages/grading',
+  'packages/md-dsl',
+  'packages/ownclass-web-sdk',
+  'packages/workspace-shell',
+  'packages/kits',
+  'extensions',
+];
+
+export const toPosix = (p) => p.replace(/\\/g, '/').replace(/^\.\//, '');
+
+export function normalizeRepoRelPath(cwd, rawPath) {
+  const trimmed = String(rawPath ?? '').trim();
+  if (!trimmed) return '';
+  const absCwd = path.resolve(cwd);
+  const absTarget = path.resolve(absCwd, trimmed);
+  const rel = toPosix(path.relative(absCwd, absTarget));
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) {
+    throw new Error(`[verify-routing] 显式文件路径 "${rawPath}" 超出仓库根目录 "${absCwd}"`);
+  }
+  return rel;
+}
+
+export function deriveServerRuntimePrefixes(targets = BUILD_TARGETS) {
+  const byId = new Map(targets.map((t) => [t.id, t]));
+  const seen = new Set();
+  const stack = ['server'];
+  while (stack.length > 0) {
+    const id = stack.pop();
+    const node = byId.get(id);
+    if (!node || seen.has(id)) continue;
+    seen.add(id);
+    for (const dep of node.deps ?? []) {
+      if (!seen.has(dep)) stack.push(dep);
+    }
+  }
+  return [
+    ...new Set([
+      'packages/better-sqlite3',
+      ...[...seen].map((id) => path.posix.dirname(toPosix(byId.get(id).tsconfig))),
+    ]),
+  ].sort();
+}
+
+export const SERVER_RUNTIME_PREFIXES = deriveServerRuntimePrefixes();
+
+function expandBraces(pattern) {
+  const m = pattern.match(/\{([^{}]+)\}/);
+  if (!m) return [pattern];
+  const [pre, suf] = [pattern.slice(0, m.index), pattern.slice((m.index ?? 0) + m[0].length)];
+  return m[1].split(',').flatMap((alt) => expandBraces(`${pre}${alt}${suf}`));
+}
+
+export function matchesAnyGlob(relPath, globs) {
+  const norm = toPosix(relPath);
+  return globs.some((g) => expandBraces(toPosix(g)).some((exp) => path.posix.matchesGlob(norm, exp)));
+}
+
+function tryGitText(cwd, args) {
+  try {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch {
+    return null;
+  }
+}
+
+function tryGitNullLines(cwd, args) {
+  const raw = tryGitText(cwd, args);
+  return raw === null ? null : raw.split('\0').map((s) => toPosix(s.trim())).filter(Boolean);
+}
+
+function tryRevParseCommit(cwd, rev) {
+  return tryGitText(cwd, ['rev-parse', '--verify', `${rev}^{commit}`])?.trim() || null;
+}
+
+function trySymbolicBranch(cwd) {
+  return tryGitText(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'])?.trim() || '';
+}
+
+function tryMergeBase(cwd, a, b) {
+  return tryGitText(cwd, ['merge-base', a, b])?.trim() || null;
+}
+
+function findMissingFiles(cwd, relFiles) {
+  return relFiles.filter((f) => !fs.existsSync(path.join(cwd, f)));
+}
+
+/**
+ * 四象限 Git 变更集发现：
+ * 1. 分叉特性分支或多步提交工作树 (`mergeBase !== headSha`)：合并 `diff(mergeBase..HEAD)` 与脏工作区，`baseRef = mergeBase`。
+ * 2. 主分支或零提交工作树存在未提交改动 (`worktreeSet.size > 0`)：仅取脏工作区，`baseRef = headSha`。
+ * 3. 工作区干净且显式 `--base` 异于当前分支且 `mergeBase === headSha`：返回空变更集。
+ * 4. 工作区干净且处于主分支或无参 `test:changed`：回退校验最近一次提交 `HEAD~1..HEAD`。
+ */
+export function collectChangedFiles(cwd, opts = {}) {
+  if (Array.isArray(opts.files)) {
+    const files = [...new Set(opts.files.map((f) => normalizeRepoRelPath(cwd, f)).filter(Boolean))].sort();
+    return { files, deletedFiles: findMissingFiles(cwd, files), source: 'explicit', baseRef: opts.base || null };
+  }
+
+  const headSha = tryRevParseCommit(cwd, 'HEAD');
+  const tracked = headSha
+    ? (tryGitNullLines(cwd, ['diff', '--name-only', '-z', 'HEAD', '--']) ?? [])
+    : [
+        ...(tryGitNullLines(cwd, ['diff', '--name-only', '-z']) ?? []),
+        ...(tryGitNullLines(cwd, ['diff', '--cached', '--name-only', '-z']) ?? []),
+      ];
+  const untracked = tryGitNullLines(cwd, ['ls-files', '-z', '--others', '--exclude-standard']) ?? [];
+  const worktreeSet = new Set([...tracked, ...untracked]);
+
+  const explicitBase = (opts.base || '').trim();
+  if (opts.onlyWorktree && !explicitBase) {
+    if (worktreeSet.size === 0) return { files: [], deletedFiles: [], source: 'worktree-clean', baseRef: null };
+    const files = [...worktreeSet].sort();
+    return { files, deletedFiles: findMissingFiles(cwd, files), source: 'worktree', baseRef: headSha };
+  }
+
+  const targetBase = explicitBase || 'v3';
+  const currentBranch = trySymbolicBranch(cwd);
+  const baseCommit = headSha ? tryRevParseCommit(cwd, targetBase) : null;
+  const mergeBase = headSha && baseCommit ? tryMergeBase(cwd, headSha, targetBase) : null;
+
+  if (mergeBase && headSha && mergeBase !== headSha) {
+    const committed = tryGitNullLines(cwd, ['diff', '--name-only', '-z', `${mergeBase}..HEAD`, '--']) ?? [];
+    const files = [...new Set([...committed, ...worktreeSet])].sort();
+    const source = worktreeSet.size > 0 ? `merge-base:${targetBase}+worktree` : `merge-base:${targetBase}`;
+    return { files, deletedFiles: findMissingFiles(cwd, files), source, baseRef: mergeBase };
+  }
+
+  if (worktreeSet.size > 0) {
+    const files = [...worktreeSet].sort();
+    return { files, deletedFiles: findMissingFiles(cwd, files), source: 'worktree', baseRef: headSha };
+  }
+
+  if (explicitBase && explicitBase !== currentBranch && mergeBase && mergeBase === headSha) {
+    return { files: [], deletedFiles: [], source: 'worktree-clean', baseRef: mergeBase };
+  }
+
+  const parentSha = headSha ? tryRevParseCommit(cwd, 'HEAD~1') : null;
+  if (headSha && parentSha) {
+    const committed = tryGitNullLines(cwd, ['diff', '--name-only', '-z', `${parentSha}..HEAD`, '--']) ?? [];
+    const files = [...new Set(committed)].sort();
+    return { files, deletedFiles: findMissingFiles(cwd, files), source: 'HEAD~1..HEAD', baseRef: parentSha };
+  }
+
+  return { files: [], deletedFiles: [], source: 'clean', baseRef: null };
+}
+
+export async function loadExternalTestInputGlobs(cwd) {
+  const modPath = path.join(cwd, 'tests', 'harness', 'external-test-inputs.mjs');
+  if (!fs.existsSync(modPath)) return { rootGlobs: FALLBACK_ROOT_EXTERNAL_GLOBS, webGlobs: FALLBACK_WEB_EXTERNAL_GLOBS };
+  const mod = await import(pathToFileURL(modPath).href);
+  const rawWeb = Array.isArray(mod.WEB_EXTERNAL_RERUN_GLOBS) ? mod.WEB_EXTERNAL_RERUN_GLOBS : null;
+  const webGlobs = rawWeb
+    ? [...new Set(rawWeb.map((g) => path.posix.normalize(path.posix.join('apps/web', toPosix(g)))))]
+    : FALLBACK_WEB_EXTERNAL_GLOBS;
+  return {
+    rootGlobs: Array.isArray(mod.ROOT_EXTERNAL_RERUN_GLOBS) ? mod.ROOT_EXTERNAL_RERUN_GLOBS : FALLBACK_ROOT_EXTERNAL_GLOBS,
+    webGlobs,
+  };
+}
+
+export async function resolveE2eContract(cwd) {
+  const runnerPath = path.join(cwd, 'scripts', 'run-e2e-nobuild.mjs');
+  const fallbackList = (browserOwned) =>
+    fs.globSync('tests/e2e/*.test.mjs', { cwd }).map(toPosix).filter((f) => !browserOwned.includes(f)).sort();
+  if (fs.existsSync(runnerPath)) {
+    const mod = await import(pathToFileURL(runnerPath).href);
+    const browserOwned = Array.isArray(mod.BROWSER_OWNED_E2E_FILES)
+      ? mod.BROWSER_OWNED_E2E_FILES.map(toPosix)
+      : DEFAULT_BROWSER_OWNED_E2E_FILES;
+    const nonBrowser =
+      typeof mod.discoverNonBrowserE2eFiles === 'function'
+        ? mod.discoverNonBrowserE2eFiles(cwd).map(toPosix)
+        : fallbackList(browserOwned);
+    return { hasRunner: true, runnerPath, browserOwned, nonBrowser };
+  }
+  return {
+    hasRunner: false,
+    runnerPath,
+    browserOwned: [...DEFAULT_BROWSER_OWNED_E2E_FILES],
+    nonBrowser: fallbackList(DEFAULT_BROWSER_OWNED_E2E_FILES),
+  };
+}
+
+export function planChangedVerification(changedFiles, opts = {}) {
+  const files = changedFiles.map((f) => (opts.cwd ? normalizeRepoRelPath(opts.cwd, f) : toPosix(f))).filter(Boolean);
+  const browserSet = new Set((opts.browserOwnedE2eFiles ?? DEFAULT_BROWSER_OWNED_E2E_FILES).map(toPosix));
+  const rootExtGlobs = opts.rootExternalGlobs ?? FALLBACK_ROOT_EXTERNAL_GLOBS;
+  const webExtGlobs = opts.webExternalGlobs ?? FALLBACK_WEB_EXTERNAL_GLOBS;
+  const isE2eTestPath = (f) => /^tests\/e2e\/[^/]+\.test\.(?:mjs|ts)$/i.test(f);
+  const isMjsTestPath = (f) => /\.(?:test|tck)\.mjs$/i.test(f);
+  const isAnyTestFile = (f) => /\.(?:test|spec|tck)\.[cm]?[jt]sx?$/i.test(f);
+  const isManagedTsVitestFile = (f) =>
+    /^apps\/web\/src\/.*\.(?:test|spec)\.(?:ts|tsx)$/.test(f) ||
+    /^packages\/(?:contract|grading|md-dsl)\/src\/.*\.(?:test|spec)\.ts$/.test(f);
+  const isPkgOrSpecTestFile = (f) => isAnyTestFile(f) || /^packages\/(?:kits\/[^/]+|[^/]+)\/tests\//.test(f);
+  const isVitestCandidate = (f) =>
+    !PURE_DOC_FILES.has(f) && !isE2eTestPath(f) && !isMjsTestPath(f) && /\.(?:[cm]?[jt]sx?|sql|md|json|css|html)$/i.test(f);
+
+  const rootExternalHit = files.some((f) => matchesAnyGlob(f, rootExtGlobs));
+  const webExternalHit = files.some((f) => matchesAnyGlob(f, webExtGlobs));
+  const externalHit = rootExternalHit || webExternalHit;
+  const runTypecheck = files.some(
+    (f) =>
+      !PURE_DOC_FILES.has(f) &&
+      !isE2eTestPath(f) &&
+      (/\.[cm]?tsx?$/i.test(f) ||
+        /(?:^|\/)tsconfig[^/]*\.json$/i.test(f) ||
+        /(?:^|\/)package\.json$/i.test(f) ||
+        f === 'scripts/fast-typecheck.mjs'),
+  );
+  const sharedVitestInfraHit = files.some(
+    (f) => ROOT_INFRA_FILES.has(f) || f === 'scripts/run-vitest-all.mjs' || f.startsWith('tests/harness/workspace-vitest-aliases.'),
+  );
+  const dslDocOrKitHit = files.some((f) => f.startsWith('dsl-kit/') || f.startsWith('docs/dsl/'));
+  const pkgVitestHit =
+    rootExternalHit ||
+    sharedVitestInfraHit ||
+    dslDocOrKitHit ||
+    files.some((f) => isVitestCandidate(f) && /^packages\/(?:contract|grading|md-dsl)\//.test(f));
+  const webVitestHit =
+    webExternalHit ||
+    sharedVitestInfraHit ||
+    files.some(
+      (f) =>
+        isVitestCandidate(f) &&
+        (f.startsWith('apps/web/') ||
+          (!isPkgOrSpecTestFile(f) && WEB_ALLOWED_PACKAGE_PREFIXES.some((p) => f === p || f.startsWith(`${p}/`)))),
+    );
+  const vitestScope = pkgVitestHit && webVitestHit ? 'all' : pkgVitestHit ? 'packages' : webVitestHit ? 'web' : 'none';
+  const runVitest = vitestScope !== 'none';
+
+  const broadE2eHit = files.some(
+    (f) =>
+      (!isPkgOrSpecTestFile(f) && SERVER_RUNTIME_PREFIXES.some((p) => f.startsWith(`${p}/`))) ||
+      f.startsWith('samples/') ||
+      f.startsWith('tests/harness/') ||
+      /^scripts\/migrate-[^/]+\.mjs$/.test(f) ||
+      f === 'scripts/run-e2e-nobuild.mjs' ||
+      ROOT_INFRA_FILES.has(f),
+  );
+  const rawTargetedE2e = files.filter((f) => /^tests\/e2e\/[^/]+\.test\.mjs$/.test(f) && !browserSet.has(f));
+  if (files.some((f) => f.startsWith('ops/'))) {
+    rawTargetedE2e.push('tests/e2e/teacher-backup.test.mjs', 'tests/e2e/ops-hot-backup.test.mjs');
+  }
+  const targetedE2eFiles = [...new Set(rawTargetedE2e)];
+  const e2eMode = broadE2eHit ? 'all' : targetedE2eFiles.length > 0 ? 'targeted' : 'none';
+
+  const kernelOrSpecsHit = files.some(
+    (f) => (!isPkgOrSpecTestFile(f) && (f.startsWith('packages/kernel-core/') || f.startsWith('packages/kernel-runtime/'))) || f.startsWith('specs/'),
+  );
+  const statechartHit = files.some((f) => matchesAnyGlob(f, STATECHART_IMPACT_GLOBS));
+  const unitPkgSourceHit = files.some(
+    (f) =>
+      !isPkgOrSpecTestFile(f) &&
+      (/^packages\/(?:better-sqlite3|kernel-core|kernel-runtime|ownclass-plugins|ownclass-web-sdk|workspace-shell|authority-store|annotation-store|cognitive-core|kits\/[^/]+)\//.test(
+        f,
+      ) ||
+        f.startsWith('examples/')),
+  );
+  const unitTestHit = kernelOrSpecsHit || unitPkgSourceHit || files.some((f) => matchesAnyGlob(f, UNIT_IMPACT_GLOBS));
+
+  const deletedSet = new Set((opts.deletedFiles ?? []).map((f) => (opts.cwd ? normalizeRepoRelPath(opts.cwd, f) : toPosix(f))));
+  const testDeleted = files.some(
+    (f) => isAnyTestFile(f) && (deletedSet.has(f) || (opts.cwd ? !fs.existsSync(path.join(opts.cwd, f)) : false)),
+  );
+  const unmanagedTsTestHit = files.some((f) => /\.(?:test|spec)\.[cm]?tsx?$/i.test(f) && !isManagedTsVitestFile(f));
+  const gatesHit = testDeleted || unmanagedTsTestHit || files.some((f) => matchesAnyGlob(f, GATE_IMPACT_GLOBS));
+
+  const browserMatchedFiles = files.filter((f) => matchesAnyGlob(f, BROWSER_IMPACT_GLOBS));
+  const browserAffected = browserMatchedFiles.length > 0;
+  const isExplicit = opts.source === 'explicit';
+
+  return {
+    files,
+    runFastGuard: true,
+    runFastBuild: true,
+    runTypecheck,
+    runTestGates: gatesHit,
+    runModels: kernelOrSpecsHit,
+    runStatechart: statechartHit,
+    runUnit: unitTestHit,
+    runVitest,
+    vitestScope,
+    externalHit,
+    vitestFilesArg: isExplicit && files.length > 0 ? `--files=${files.join(',')}` : '',
+    vitestChangedArg: isExplicit ? '' : opts.baseRef ? `--changed=${opts.baseRef}` : '--changed',
+    e2eMode,
+    e2eFiles: e2eMode === 'targeted' ? targetedE2eFiles : [],
+    browserAffected,
+    browserMatchedFiles,
+    runBrowser: Boolean(opts.withBrowser && browserAffected),
+    browserHintCommand: browserAffected && !opts.withBrowser ? 'npm run test:browser' : null,
+  };
+}

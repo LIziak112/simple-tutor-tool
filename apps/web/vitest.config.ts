@@ -6,8 +6,10 @@ import react from "@vitejs/plugin-react";
 import { configDefaults, defineConfig } from "vitest/config";
 // @ts-expect-error -- shared Node ESM harness (.mjs) consumed directly by root CLI scripts and Vite config
 import { WEB_EXTERNAL_RERUN_GLOBS, resolveForceRerunTriggers } from "../../tests/harness/external-test-inputs.mjs";
+import { resolveWorkspaceVitestAliases } from "../../tests/harness/workspace-vitest-aliases.mjs";
 
 const webRoot = fileURLToPath(new URL(".", import.meta.url));
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const JSDOM_ENV_PRAGMA_RE = /@vitest-environment\s+jsdom\b/;
 const NODE_ENV_PRAGMA_RE = /@vitest-environment\s+node\b/;
 const ISOLATE_PRAGMA_RE = /@vitest-isolate\b/;
@@ -86,10 +88,11 @@ export default defineConfig({
   cacheDir: "../../node_modules/.cache/ownclass-test/vitest-web",
   plugins: [react()],
   resolve: {
-    alias: {
-      "@": fileURLToPath(new URL("./src", import.meta.url)),
-      "@samples": fileURLToPath(new URL("../../samples", import.meta.url)),
-    },
+    alias: [
+      { find: "@", replacement: fileURLToPath(new URL("./src", import.meta.url)) },
+      { find: "@samples", replacement: fileURLToPath(new URL("../../samples", import.meta.url)) },
+      ...resolveWorkspaceVitestAliases(repoRoot, { includeWebPackages: true }),
+    ],
   },
   test: {
     testTimeout: 10_000,

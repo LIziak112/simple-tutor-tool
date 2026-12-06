@@ -1,12 +1,6 @@
 #!/usr/bin/env node
 /**
- * Unified Non-Browser E2E Scheduler (`scripts/run-e2e-nobuild.mjs`)
- *
- * - Discovers all 59 non-browser `tests/e2e/*.test.mjs` suites while excluding `BROWSER_OWNED_E2E_FILES`.
- * - Enables `NODE_COMPILE_CACHE` and strips ambient `OWNCLASS_SECRET_KEY`.
- * - Uses hybrid LPT + persistent `--test-isolation=none` batch pools (>8 files) to amortize V8/module/template boot
- *   while isolating heavy migration / global-hook suites in dedicated LPT workers.
- * - Supports `--cwd=<dir>`, `--concurrency=<n>`, `--bail`, and `--files=<f1,f2>`.
+ * 非浏览器服务端 E2E 统一批次调度器 (`scripts/run-e2e-nobuild.mjs`)
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -22,18 +16,17 @@ export const BROWSER_OWNED_E2E_FILES = [
 const BROWSER_OWNED_SET = new Set(BROWSER_OWNED_E2E_FILES);
 const META_PREFIX = '__OC_BATCH_META__';
 
-// Suites with process-global hooks or largest standalone CPU footprints run in dedicated LPT workers
+// 含进程级全局钩子或长耗时迁移套件使用独立进程运行
 const ISOLATED_HEAVY_FILES = new Set([
   'tests/e2e/wave3-migration.test.mjs',
   'tests/e2e/wave2-migration.test.mjs',
-  'tests/e2e/wave1-migration.test.mjs',
   'tests/e2e/backend-surface-pr229-ai.test.mjs',
 ]);
 
 function schedulePriorityTier(relFile) {
   if (relFile.endsWith('/wave3-migration.test.mjs')) return 0;
   if (relFile.endsWith('/wave2-migration.test.mjs')) return 1;
-  if (/(?:wave1-migration|backend-surface-pr229-ai|backend-surface-pr229-b|teacher-analytics-pr228|student-memo-routes)\.test\.mjs$/.test(relFile)) {
+  if (/(?:backend-surface-pr229-ai|backend-surface-pr229-b|teacher-analytics-pr228|student-memo-routes)\.test\.mjs$/.test(relFile)) {
     return 2;
   }
   if (/(?:backend-surface-pr229|stage-218|mcp-report|mcp-memo|memo-media|teacher-backup|formal-assignment|formal-ai-task-lifecycle|content-import-contract|portal-contract-regression)/.test(relFile)) {
@@ -148,7 +141,7 @@ function buildExecutionEnv(cwd) {
   delete env.OWNCLASS_SECRET_KEY;
   if (!env.NODE_DISABLE_COMPILE_CACHE && !env.NODE_COMPILE_CACHE) {
     const cacheDir = path.join(cwd, 'node_modules', '.cache', 'ownclass-test', 'v8-compile-cache');
-    try { fs.mkdirSync(cacheDir, { recursive: true }); env.NODE_COMPILE_CACHE = cacheDir; } catch { /* ignore */ }
+    try { fs.mkdirSync(cacheDir, { recursive: true }); env.NODE_COMPILE_CACHE = cacheDir; } catch { /* 忽略 */ }
   }
   return env;
 }
@@ -208,7 +201,7 @@ function runUnit(unit, opts, childEnv, activeChildren) {
       for (const line of `${stdout}\n${stderr}`.split('\n')) {
         const idx = line.indexOf(META_PREFIX);
         if (idx >= 0) {
-          try { meta = JSON.parse(line.slice(idx + META_PREFIX.length)); } catch { /* ignore */ }
+          try { meta = JSON.parse(line.slice(idx + META_PREFIX.length)); } catch { /* 忽略 */ }
           if (idx > 0) cleanLines.push(line.slice(0, idx));
         } else {
           cleanLines.push(line);
@@ -284,7 +277,7 @@ export async function runE2eNobuild(customOpts = {}) {
   await new Promise((resolveAll) => {
     function abortActive() {
       for (const child of activeChildren) {
-        try { child.kill('SIGKILL'); } catch { /* exited */ }
+        try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
       }
     }
     function pump() {

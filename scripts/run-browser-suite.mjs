@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 /**
- * Unified Browser & Production Web Serving Runner (`scripts/run-browser-suite.mjs`)
- *
- * 1. Auto-detects Chromium (`OWNCLASS_CHROMIUM` -> Python Playwright `executable_path` -> system Chromium/Chrome).
- * 2. Ensures `apps/server/dist/v3-app.js` and `apps/web/dist/index.html` are built if missing.
- * 3. Runs `production-web-serving.test.mjs` + `browser-ink-canvas.test.mjs` with a single Chromium launch.
+ * 统一生产静态服务与浏览器手写套件运行器 (`scripts/run-browser-suite.mjs`)
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+if (Number(process.versions.node.split('.')[0]) < 22 || typeof fs.globSync !== 'function') {
+  throw new Error(`[browser-suite] Requires Node.js >= 22 (repo engine: 24.x), running ${process.version} at ${process.execPath}`);
+}
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');

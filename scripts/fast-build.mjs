@@ -16,6 +16,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+if (Number(process.versions.node.split('.')[0]) < 22 || typeof fs.globSync !== 'function') {
+  throw new Error(`[fast-build] Requires Node.js >= 22 (repo engine: 24.x), running ${process.version} at ${process.execPath}`);
+}
+
 const SERVER_DEPS = [
   'kernel-core', 'kernel-runtime', 'contract', 'grading', 'md-dsl',
   'ownclass-plugins', 'authority-store', 'annotation-store', 'cognitive-core',

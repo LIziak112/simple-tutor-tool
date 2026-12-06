@@ -8,25 +8,36 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getRequestListener } from '@hono/node-server';
+import Database from 'better-sqlite3';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
+import { BUILD_TARGETS } from '../../scripts/fast-build.mjs';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '../..');
 const SIDECAR_KINDS = ['authority', 'annotation', 'cognitive'];
-const HARNESS_CACHE_ROOT = path.join(os.tmpdir(), 'ownclass-harness-cache-v1');
-const BLANK_CACHE_DEP_DIRS = [
-  'apps/server/dist',
-  'packages/kernel-core/dist',
-  'packages/kernel-runtime/dist',
-  'packages/ownclass-plugins/dist',
-  'packages/authority-store/dist',
-  'packages/annotation-store/dist',
-  'packages/cognitive-core/dist',
-  'packages/contract/dist',
-  'packages/grading/dist',
-  'packages/md-dsl/dist',
-  'packages/better-sqlite3/lib',
-];
+export const HARNESS_CACHE_ROOT = path.join(os.tmpdir(), 'ownclass-harness-cache-v1');
+export const HARNESS_CACHE_IDLE_TTL_MS = 30 * 60 * 1000;
+
+export function deriveServerRuntimeDepDirs(targets = BUILD_TARGETS) {
+  const byId = new Map(targets.map((t) => [t.id, t]));
+  const seen = new Set();
+  const stack = ['server'];
+  while (stack.length > 0) {
+    const id = stack.pop();
+    const node = byId.get(id);
+    if (!node || seen.has(id)) continue;
+    seen.add(id);
+    for (const dep of node.deps ?? []) {
+      if (!seen.has(dep)) stack.push(dep);
+    }
+  }
+  const outDirs = [...seen]
+    .map((id) => byId.get(id)?.outDir?.replace(/\\/g, '/'))
+    .filter(Boolean);
+  return [...new Set([...outDirs, 'packages/better-sqlite3/lib'])].sort();
+}
+
+export const SERVER_RUNTIME_DEP_DIRS = deriveServerRuntimeDepDirs();
 
 let blankTemplateDir = null;
 let cachedBlankKey = null;
@@ -45,11 +56,17 @@ function hashDirJsFiles(hash, rootDir, relDir) {
   }
 }
 
+export function discoverPackageSqlFiles(rootDir) {
+  const globbed = fs.globSync('packages/*/src/**/*.sql', { cwd: rootDir }).map((f) => f.replace(/\\/g, '/'));
+  return [...new Set(['packages/kernel-runtime/src/schema.sql', ...globbed])].sort();
+}
+
 export function resolveBlankV3TemplateCacheKey(rootDir = REPO_ROOT) {
   if (rootDir === REPO_ROOT && cachedBlankKey) return cachedBlankKey;
   const h = createHash('sha256');
-  h.update('blank-v3-template:v1\0');
-  for (const relFile of ['tests/harness/in-process-v3-server.mjs', 'packages/kernel-runtime/src/schema.sql']) {
+  h.update(`blank-v3-template:v2\0node:${process.version}\0`);
+  const trackedFiles = ['tests/harness/in-process-v3-server.mjs', ...discoverPackageSqlFiles(rootDir)];
+  for (const relFile of trackedFiles) {
     const abs = path.join(rootDir, relFile);
     if (fs.existsSync(abs)) {
       h.update(`file:${relFile}\0`);
@@ -57,7 +74,7 @@ export function resolveBlankV3TemplateCacheKey(rootDir = REPO_ROOT) {
       h.update('\0');
     }
   }
-  for (const relDir of BLANK_CACHE_DEP_DIRS) {
+  for (const relDir of SERVER_RUNTIME_DEP_DIRS) {
     hashDirJsFiles(h, rootDir, relDir);
   }
   const key = `blank-v3-${h.digest('hex').slice(0, 20)}`;
@@ -65,21 +82,79 @@ export function resolveBlankV3TemplateCacheKey(rootDir = REPO_ROOT) {
   return key;
 }
 
-function pruneOldCacheEntries(prefix, keepCount = 12) {
+export function touchHarnessCacheDir(dir) {
+  try {
+    const now = new Date();
+    fs.utimesSync(dir, now, now);
+  } catch {
+    // 时间戳刷新尽力而为即可
+  }
+}
+
+export function evictCorruptHarnessCacheDir(cacheDir) {
+  if (!cacheDir || !fs.existsSync(cacheDir)) return;
+  const trashDir = `${cacheDir}.corrupt-${process.pid}-${randomUUID().slice(0, 8)}`;
+  try {
+    fs.renameSync(cacheDir, trashDir);
+    fs.rmSync(trashDir, { recursive: true, force: true });
+  } catch {
+    // 并发进程已完成替换或清理
+  }
+}
+
+export function pruneHarnessCacheEntries(
+  prefix,
+  keepCount = 12,
+  minIdleMs = HARNESS_CACHE_IDLE_TTL_MS,
+  nowMs = Date.now(),
+) {
   try {
     const entries = fs
       .readdirSync(HARNESS_CACHE_ROOT, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && e.name.startsWith(prefix) && !e.name.includes('.tmp-'))
+      .filter((e) => e.isDirectory() && e.name.startsWith(prefix) && !e.name.includes('.tmp-') && !e.name.includes('.corrupt-'))
       .map((e) => {
         const full = path.join(HARNESS_CACHE_ROOT, e.name);
         return { full, mtimeMs: fs.statSync(full).mtimeMs };
       })
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
     for (const stale of entries.slice(keepCount)) {
-      fs.rmSync(stale.full, { recursive: true, force: true });
+      if (nowMs - stale.mtimeMs > minIdleMs) {
+        fs.rmSync(stale.full, { recursive: true, force: true });
+      }
     }
   } catch {
-    // best-effort cache eviction
+    // 缓存清理尽力而为即可
+  }
+}
+
+export function checkpointAndCleanSqliteDir(rootDir) {
+  if (!rootDir || !fs.existsSync(rootDir)) return;
+  const dbFiles = [];
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (entry.isFile() && /\.(?:db|sqlite)$/i.test(entry.name)) dbFiles.push(full);
+    }
+  }
+  for (const dbFile of dbFiles) {
+    const db = new Database(dbFile);
+    try {
+      db.pragma('wal_checkpoint(TRUNCATE)');
+    } finally {
+      db.close();
+    }
+  }
+  const sweepStack = [rootDir];
+  while (sweepStack.length > 0) {
+    const cur = sweepStack.pop();
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) sweepStack.push(full);
+      else if (entry.name.endsWith('-wal') || entry.name.endsWith('-shm')) fs.rmSync(full, { force: true });
+    }
   }
 }
 
@@ -94,11 +169,7 @@ export function checkpointAndCloseV3Server(server, dir) {
   }
   server.close();
   if (dir && fs.existsSync(dir)) {
-    for (const entry of fs.readdirSync(dir)) {
-      if (entry.endsWith('-wal') || entry.endsWith('-shm')) {
-        fs.rmSync(path.join(dir, entry), { force: true });
-      }
-    }
+    checkpointAndCleanSqliteDir(dir);
   }
 }
 
@@ -128,11 +199,16 @@ function isCompleteBlankTemplate(dir) {
 }
 
 export function ensureBlankV3Template() {
-  if (isCompleteBlankTemplate(blankTemplateDir)) return blankTemplateDir;
+  if (isCompleteBlankTemplate(blankTemplateDir)) {
+    touchHarnessCacheDir(blankTemplateDir);
+    return blankTemplateDir;
+  }
+  blankTemplateDir = null;
   fs.mkdirSync(HARNESS_CACHE_ROOT, { recursive: true });
   const key = resolveBlankV3TemplateCacheKey(REPO_ROOT);
   const cacheDir = path.join(HARNESS_CACHE_ROOT, key);
   if (isCompleteBlankTemplate(cacheDir)) {
+    touchHarnessCacheDir(cacheDir);
     blankTemplateDir = cacheDir;
     return cacheDir;
   }
@@ -152,7 +228,7 @@ export function ensureBlankV3Template() {
       backupDir: path.join(stagingDir, 'backups'),
       sharedDir: path.join(stagingDir, 'shared'),
     });
-    // Strip recovery_identity so each cloned instance mints its own unique incarnation identity on open
+    // 清空 recovery_identity，让每个克隆出的测试实例首次打开时生成独立身份标识
     srv.authorityStore.db.exec('DELETE FROM recovery_identity');
     checkpointAndCloseV3Server(srv, stagingDir);
     fs.writeFileSync(path.join(stagingDir, '.ready'), `${key}\n`, { mode: 0o600 });
@@ -165,12 +241,16 @@ export function ensureBlankV3Template() {
   }
 
   try {
+    if (!isCompleteBlankTemplate(cacheDir)) {
+      evictCorruptHarnessCacheDir(cacheDir);
+    }
     fs.renameSync(stagingDir, cacheDir);
   } catch (err) {
     fs.rmSync(stagingDir, { recursive: true, force: true });
     if (!isCompleteBlankTemplate(cacheDir)) throw err;
   }
-  pruneOldCacheEntries('blank-v3-');
+  touchHarnessCacheDir(cacheDir);
+  pruneHarnessCacheEntries('blank-v3-');
   blankTemplateDir = cacheDir;
   return cacheDir;
 }
@@ -308,7 +388,7 @@ export function createV3TestServer({
     const req = toLoopbackRequest(input, init);
     const res = await appInstance.app.fetch(req);
     if (!res.url) {
-      try { Object.defineProperty(res, 'url', { value: req.url, configurable: true }); } catch { /* immutable response */ }
+      try { Object.defineProperty(res, 'url', { value: req.url, configurable: true }); } catch { /* 只读响应忽略 */ }
     }
     return res;
   }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,33 +7,49 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BUILD_TARGETS, runFastBuild } from '../../scripts/fast-build.mjs';
-import { cleanupWorktree, prepareWarmWorktree } from '../../scripts/prepare-worktree.mjs';
+import {
+  cleanupWorktree,
+  prepareWarmWorktree,
+  resolveWorktreeLockPath,
+  withWorktreeOpLock,
+} from '../../scripts/prepare-worktree.mjs';
 import { BROWSER_OWNED_E2E_FILES, discoverNonBrowserE2eFiles } from '../../scripts/run-e2e-nobuild.mjs';
 import {
   SERVER_RUNTIME_PREFIXES,
   STATECHART_IMPACT_GLOBS,
   buildChangedDagNodes,
   buildFullDagNodes,
+  collectChangedFiles,
   deriveServerRuntimePrefixes,
   executeDag,
   loadExternalTestInputGlobs,
   planChangedVerification,
 } from '../../scripts/run-verify-pipeline.mjs';
-import { classifyPackageTestFiles } from '../../scripts/run-vitest-all.mjs';
-import { ensureBlankV3Template, resolveBlankV3TemplateCacheKey } from '../harness/in-process-v3-server.mjs';
-import { MIGRATION_CACHE_DEP_DIRS, resolveGoldenMigrationCacheDir, seedWave2LegacySource } from '../harness/legacy-migration-fixture.mjs';
+import { classifyPackageTestFiles, resolveExplicitFiles } from '../../scripts/run-vitest-all.mjs';
+import {
+  HARNESS_CACHE_ROOT,
+  SERVER_RUNTIME_DEP_DIRS,
+  ensureBlankV3Template,
+  pruneHarnessCacheEntries,
+  resolveBlankV3TemplateCacheKey,
+} from '../harness/in-process-v3-server.mjs';
+import {
+  MIGRATION_CACHE_DEP_DIRS,
+  prepareMigratedWorkspaceInProcess,
+  resolveGoldenMigrationCacheDir,
+  seedWave2LegacySource,
+} from '../harness/legacy-migration-fixture.mjs';
+import { resolveWorkspaceVitestAliases } from '../harness/workspace-vitest-aliases.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 const SCRYPT_ALLOWLIST = new Set([
   'tests/e2e/v2-password-compat.test.mjs',
   'tests/e2e/teacher-backup.test.mjs',
-  'tests/e2e/wave1-migration.test.mjs',
   'tests/e2e/wave2-migration.test.mjs',
   'tests/e2e/wave3-migration.test.mjs',
 ]);
 const MIGRATE_CLI_ALLOWLIST = new Set([
-  'tests/e2e/wave1-migration.test.mjs',
   'tests/e2e/wave2-migration.test.mjs',
   'tests/e2e/wave3-migration.test.mjs',
 ]);
@@ -118,7 +135,7 @@ test('Check 2: .gitignore excludes node_modules/, dist/, .vitest/, and __pycache
   }
 });
 
-test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool packages partition (103 files) cover 100% disjointly', async (t) => {
+test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool packages partition (103 files) cover 100% disjointly with zero unmanaged orphan TS/TSX tests', async (t) => {
   const webDir = path.join(REPO_ROOT, 'apps', 'web');
   const allWebTests = fs
     .globSync('src/**/*.{test,spec}.{ts,tsx}', {
@@ -161,6 +178,34 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
   const pkgUnion = new Set([...pkgShared, ...pkgIsolated]);
   assert.equal(pkgShared.size + pkgIsolated.size, pkgUnion.size, 'packages pools must be disjoint');
   assert.deepEqual([...pkgUnion].sort(), allPkgTests, 'packages pools must cover 100% of 103 files');
+
+  // 拦截全仓非纳管路径下的孤儿 *.{test,spec}.{ts,tsx} 文件
+  const managedRepoRels = new Set([
+    ...allWebTests.map((rel) => `apps/web/${rel}`),
+    ...allPkgTests,
+  ]);
+  const allRepoTsTests = fs
+    .globSync('**/*.{test,spec}.{ts,tsx}', {
+      cwd: REPO_ROOT,
+      exclude: (name) => name === '.git' || name === 'node_modules' || name === 'dist' || name === '.vitest',
+    })
+    .map(toPosix)
+    .sort();
+  const orphanTsTests = allRepoTsTests.filter((rel) => !managedRepoRels.has(rel));
+  assert.deepEqual(
+    orphanTsTests,
+    [],
+    `Found unmanaged orphan *.{test,spec}.{ts,tsx} file(s): ${orphanTsTests.join(', ')}. Fix: Place Vitest suites in apps/web/src or packages/{contract,md-dsl,grading}/src, or use .test.mjs with node:test.`,
+  );
+
+  // 核验 package.json 的 test:gates 脚本完整覆盖 tests/gates/*.test.mjs 全部 5 个门禁文件
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  const gateScript = String(rootPkg?.scripts?.['test:gates'] ?? '');
+  const diskGateFiles = fs.globSync('tests/gates/*.test.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
+  assert.equal(diskGateFiles.length, 5, `Expected 5 tests/gates/*.test.mjs files, got ${diskGateFiles.length}`);
+  for (const gf of diskGateFiles) {
+    assert.ok(gateScript.includes(gf), `package.json scripts["test:gates"] must include ${gf}`);
+  }
 
   const tmpWeb = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-web-3pool-'));
   t.after(() => fs.rmSync(tmpWeb, { recursive: true, force: true }));
@@ -217,7 +262,122 @@ test('Check 5: scanE2eHarnessViolations passes on all 63 .test.mjs files and cat
   assert.match(violations[1], /^tests\/e2e\/rogue-business-flow\.test\.mjs:3:43 \[HARNESS_REUSE\].*Fix: Reuse tests\/harness\/legacy-migration-fixture\.mjs$/);
 });
 
-test('Check 6: run-verify-pipeline scopes E2E & Vitest strictly by dependency topology, streams DAG nodes, and bails cleanly via PGID', async () => {
+test('Check 6: workspace RegExp aliases run real cross-package vitest related (1 of 2 probe files), and 4-quadrant + statechart topology routing covers all edges', async (t) => {
+  const webAliases = resolveWorkspaceVitestAliases(REPO_ROOT, { includeWebPackages: true });
+  assert.ok(webAliases.every((a) => a.find instanceof RegExp && a.find.source.startsWith('^') && a.find.source.endsWith('$')));
+  const coreMatch = webAliases.find((a) => a.find.test('@ownclass/workspace-shell/core'));
+  const shellMatch = webAliases.find((a) => a.find.test('@ownclass/workspace-shell'));
+  assert.ok(coreMatch?.replacement.endsWith('packages/workspace-shell/src/core/index.ts'));
+  assert.ok(shellMatch?.replacement.endsWith('packages/workspace-shell/src/index.ts'));
+  for (const forbidden of ['better-sqlite3', '@learning-kernel/runtime', '@ownclass/plugins', '@ownclass/authority-store', '@ownclass/annotation-store', '@ownclass/cognitive-core']) {
+    assert.equal(webAliases.some((a) => a.find.test(forbidden)), false, `${forbidden} must never be aliased into Vitest`);
+  }
+
+  // 在独立临时缓存目录中实跑无副作用 `vitest related`：验证跨包源码别名命中关联用例并过滤无关用例
+  const probeTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-vitest-related-'));
+  t.after(() => fs.rmSync(probeTmp, { recursive: true, force: true }));
+  const probeCfgPath = path.join(probeTmp, 'vitest.probe.config.mjs');
+  const aliasModHref = pathToFileURL(path.join(REPO_ROOT, 'tests/harness/workspace-vitest-aliases.mjs')).href;
+  const reactPluginHref = pathToFileURL(path.join(REPO_ROOT, 'node_modules/@vitejs/plugin-react/dist/index.js')).href;
+  const webRootPosix = path.join(REPO_ROOT, 'apps/web').replaceAll('\\', '/');
+  const repoRootPosix = REPO_ROOT.replaceAll('\\', '/');
+  const probeCachePosix = path.join(probeTmp, 'cache').replaceAll('\\', '/');
+  fs.writeFileSync(
+    probeCfgPath,
+    [
+      `import react from ${JSON.stringify(reactPluginHref)};`,
+      `import { resolveWorkspaceVitestAliases } from ${JSON.stringify(aliasModHref)};`,
+      'export default {',
+      `  root: ${JSON.stringify(webRootPosix)},`,
+      `  cacheDir: ${JSON.stringify(probeCachePosix)},`,
+      '  plugins: [react()],',
+      '  resolve: {',
+      '    alias: [',
+      `      { find: '@', replacement: ${JSON.stringify(`${webRootPosix}/src`)} },`,
+      `      { find: '@samples', replacement: ${JSON.stringify(`${repoRootPosix}/samples`)} },`,
+      `      ...resolveWorkspaceVitestAliases(${JSON.stringify(repoRootPosix)}, { includeWebPackages: true }),`,
+      '    ],',
+      '  },',
+      '  test: {',
+      "    environment: 'jsdom',",
+      "    pool: 'threads',",
+      '    isolate: false,',
+      "    setupFiles: ['./src/test/setup.ts'],",
+      "    include: ['src/kernel/KernelGroupMaterial.test.tsx', 'src/lib/time.test.ts'],",
+      '  },',
+      '};',
+    ].join('\n') + '\n',
+  );
+  const vitestCli = path.join(REPO_ROOT, 'node_modules/vitest/vitest.mjs');
+  const crossPkgAbs = path.join(REPO_ROOT, 'packages/workspace-shell/src/core/activation-controller.ts');
+  const probeOut = execFileSync(
+    process.execPath,
+    [vitestCli, 'related', '--run', '--maxWorkers=1', `--config=${probeCfgPath}`, crossPkgAbs],
+    {
+      cwd: path.join(REPO_ROOT, 'apps/web'),
+      encoding: 'utf8',
+      env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  assert.match(probeOut, /Test Files\s+1 passed\s*\(1\)/, `Expected exactly 1 related test file to run, got:\n${probeOut}`);
+  const testCountMatch = probeOut.match(/Tests\s+(\d+)\s+passed/);
+  assert.ok(testCountMatch && Number(testCountMatch[1]) > 0, `Expected >0 related tests to pass, got:\n${probeOut}`);
+
+  // 显式绝对路径归一化（防误判为 deletedFiles 而漏跑 test:vitest）与已删除文件跳过核验
+  const delInfo = resolveExplicitFiles(REPO_ROOT, ['apps/web/src/nonexistent-deleted.test.ts']);
+  assert.equal(delInfo?.allDeleted, true);
+  const absWebTest = path.join(REPO_ROOT, 'apps/web/src/lib/time.test.ts');
+  const absExplicit = collectChangedFiles(REPO_ROOT, { files: [absWebTest] });
+  assert.deepEqual(absExplicit.files, ['apps/web/src/lib/time.test.ts']);
+  assert.deepEqual(absExplicit.deletedFiles, []);
+  const pAbsExplicit = planChangedVerification(absExplicit.files, {
+    cwd: REPO_ROOT,
+    source: absExplicit.source,
+    deletedFiles: absExplicit.deletedFiles,
+  });
+  assert.equal(pAbsExplicit.runVitest && pAbsExplicit.vitestScope === 'web', true);
+  assert.equal(pAbsExplicit.vitestFilesArg, '--files=apps/web/src/lib/time.test.ts');
+
+  // 四象限 collectChangedFiles 验证（临时独立 Git 仓）
+  const gitTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-4quad-'));
+  t.after(() => fs.rmSync(gitTmp, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: gitTmp, encoding: 'utf8' }).trim();
+  git('init', '-b', 'v3');
+  git('config', 'user.name', 'Test');
+  git('config', 'user.email', 'test@ownclass.local');
+  fs.writeFileSync(path.join(gitTmp, 'a.ts'), 'export const a = 1;\n');
+  git('add', 'a.ts');
+  git('commit', '-m', 'c1');
+  const c1 = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(gitTmp, 'b.ts'), 'export const b = 2;\n');
+  git('add', 'b.ts');
+  git('commit', '-m', 'c2');
+  const c2 = git('rev-parse', 'HEAD');
+
+  const q4 = collectChangedFiles(gitTmp, {});
+  assert.deepEqual(q4.files, ['b.ts']);
+  assert.equal(q4.baseRef, c1);
+
+  fs.writeFileSync(path.join(gitTmp, 'dirty.ts'), 'export const d = 3;\n');
+  const q2 = collectChangedFiles(gitTmp, {});
+  assert.deepEqual(q2.files, ['dirty.ts']);
+  assert.equal(q2.baseRef, c2);
+  fs.rmSync(path.join(gitTmp, 'dirty.ts'));
+
+  git('checkout', '-b', 'feat/branch');
+  const q3 = collectChangedFiles(gitTmp, { base: 'v3' });
+  assert.deepEqual(q3.files, []);
+  assert.equal(q3.baseRef, c2);
+
+  fs.writeFileSync(path.join(gitTmp, 'step1.ts'), 'export const s1 = 1;\n');
+  git('add', 'step1.ts');
+  git('commit', '-m', 'step1');
+  fs.writeFileSync(path.join(gitTmp, 'step2-dirty.ts'), 'export const s2 = 2;\n');
+  const q1 = collectChangedFiles(gitTmp, {});
+  assert.deepEqual(q1.files, ['step1.ts', 'step2-dirty.ts']);
+  assert.equal(q1.baseRef, c2);
+
   assert.deepEqual(SERVER_RUNTIME_PREFIXES, deriveServerRuntimePrefixes(BUILD_TARGETS));
   for (const excluded of ['packages/ownclass-web-sdk', 'packages/kits/ink-kit', 'extensions/handwriting', 'apps/authoring-studio', 'apps/web']) {
     assert.ok(!SERVER_RUNTIME_PREFIXES.includes(excluded), `${excluded} must not escalate server E2E`);
@@ -232,45 +392,42 @@ test('Check 6: run-verify-pipeline scopes E2E & Vitest strictly by dependency to
   );
   assert.equal(pClean.e2eMode, 'none');
 
-  const pHtml = planChangedVerification(['apps/web/index.html'], { rootExternalGlobs: extGlobs.rootGlobs, webExternalGlobs: extGlobs.webGlobs });
-  assert.equal(pHtml.externalHit && pHtml.runVitest && pHtml.vitestScope === 'web' && !pHtml.runTypecheck, true);
+  const pOps = planChangedVerification(['ops/hot-backup.mjs', 'tests/e2e/teacher-backup.test.mjs']);
+  assert.equal(pOps.e2eMode, 'targeted');
+  assert.deepEqual(pOps.e2eFiles, ['tests/e2e/teacher-backup.test.mjs', 'tests/e2e/ops-hot-backup.test.mjs']);
 
-  const pWebTsx = planChangedVerification(['apps/web/src/pages/teacher/AdminTeacherDialogs.tsx']);
-  assert.equal(pWebTsx.runTypecheck && pWebTsx.runVitest && pWebTsx.vitestScope === 'web' && pWebTsx.e2eMode === 'none' && !pWebTsx.runStatechart, true);
-  const { nodes: webNodes } = await buildChangedDagNodes(pWebTsx, { cwd: REPO_ROOT, bail: true, concurrency: 2 });
-  assert.ok(webNodes.find((n) => n.id === 'test:vitest')?.args.includes('--scope=web'));
+  const pDsl = planChangedVerification(['dsl-kit/规范.md']);
+  assert.equal(pDsl.runVitest && pDsl.vitestScope === 'packages', true);
+  const pDocsDsl = planChangedVerification(['docs/dsl/规范.md']);
+  assert.equal(pDocsDsl.runVitest && pDocsDsl.vitestScope === 'packages', true);
 
-  const pWebSdk = planChangedVerification(['packages/ownclass-web-sdk/src/index.ts']);
-  assert.equal(pWebSdk.e2eMode, 'none');
-  assert.equal(pWebSdk.runTypecheck && pWebSdk.runUnit && pWebSdk.runVitest && pWebSdk.vitestScope === 'web', true);
+  const pProdWeb = planChangedVerification(['apps/server/src/production-web.ts']);
+  assert.equal(pProdWeb.browserAffected, true);
 
-  const pInkKit = planChangedVerification(['packages/kits/ink-kit/src/index.ts']);
-  assert.equal(pInkKit.e2eMode, 'none');
-  assert.equal(pInkKit.vitestScope, 'web');
-  assert.equal(pInkKit.browserHintCommand, 'npm run test:browser');
+  const pWorkflow = planChangedVerification(['.github/workflows/kernel-phase0-gates.yml']);
+  assert.equal(pWorkflow.runTestGates, true);
+  const pHarness = planChangedVerification(['tests/harness/in-process-v3-server.mjs']);
+  assert.equal(pHarness.runTestGates, true);
+  const pDeletedTest = planChangedVerification(['apps/web/src/deleted-suite.test.ts'], { cwd: REPO_ROOT });
+  assert.equal(pDeletedTest.runTestGates, true);
+  assert.equal(planChangedVerification(['tests/e2e/rogue-ts-suite.test.ts']).runTestGates, true);
+  assert.equal(planChangedVerification(['packages/ownclass-web-sdk/src/rogue-orphan.test.ts']).runTestGates, true);
 
-  const pPkgTestOnly = planChangedVerification(['packages/contract/src/paper.test.ts']);
-  assert.equal(pPkgTestOnly.e2eMode, 'none');
-  assert.equal(pPkgTestOnly.runVitest && pPkgTestOnly.vitestScope === 'packages', true);
-  const { nodes: pkgNodes } = await buildChangedDagNodes(pPkgTestOnly, { cwd: REPO_ROOT, bail: true, concurrency: 2 });
-  assert.ok(pkgNodes.find((n) => n.id === 'test:vitest')?.args.includes('--scope=packages'));
-
-  const pServerOnly = planChangedVerification(['apps/server/src/v3-app.ts']);
-  assert.equal(pServerOnly.e2eMode, 'all');
-  assert.equal(pServerOnly.runVitest || pServerOnly.runStatechart, false);
-  assert.equal(pServerOnly.vitestScope, 'none');
-
-  const pTargeted = planChangedVerification(['tests/e2e/shared-content.test.mjs']);
-  assert.equal(pTargeted.e2eMode, 'targeted');
-  assert.equal(pTargeted.runTypecheck || pTargeted.runVitest || pTargeted.runStatechart, false);
-  assert.deepEqual(pTargeted.e2eFiles, ['tests/e2e/shared-content.test.mjs']);
-
-  const pOrphan = planChangedVerification(['tests/release/portal-readiness.test.mjs']);
-  assert.equal(pOrphan.runUnit && !pOrphan.runTypecheck && !pOrphan.runVitest && !pOrphan.runStatechart, true);
+  const pExplicit = planChangedVerification(['apps/web/src/pages/teacher/AdminTeacherDialogs.tsx'], { source: 'explicit' });
+  assert.equal(pExplicit.vitestFilesArg, '--files=apps/web/src/pages/teacher/AdminTeacherDialogs.tsx');
+  assert.equal(pExplicit.vitestChangedArg, '');
+  assert.equal(pExplicit.runStatechart, false);
+  const { nodes: explicitNodes } = await buildChangedDagNodes(pExplicit, { cwd: REPO_ROOT, bail: true, concurrency: 2 });
+  const explicitVtArgs = explicitNodes.find((n) => n.id === 'test:vitest')?.args ?? [];
+  assert.ok(explicitVtArgs.includes('--scope=web') && explicitVtArgs.includes('--files=apps/web/src/pages/teacher/AdminTeacherDialogs.tsx'));
+  assert.equal(explicitVtArgs.some((a) => a.startsWith('--changed')), false);
 
   const pKernel = planChangedVerification(['packages/kernel-core/src/jcs.ts'], { baseRef: 'HEAD~1' });
   assert.equal(pKernel.e2eMode, 'all');
-  assert.equal(pKernel.runTypecheck && pKernel.runModels && pKernel.runUnit && pKernel.runVitest && pKernel.vitestScope === 'web' && !pKernel.runStatechart, true);
+  assert.equal(
+    pKernel.runTypecheck && pKernel.runModels && pKernel.runUnit && pKernel.runVitest && pKernel.vitestScope === 'web' && !pKernel.runStatechart,
+    true,
+  );
   assert.equal(pKernel.vitestChangedArg, '--changed=HEAD~1');
 
   assert.ok(STATECHART_IMPACT_GLOBS.length >= 10);
@@ -295,11 +452,9 @@ test('Check 6: run-verify-pipeline scopes E2E & Vitest strictly by dependency to
   assert.equal(scChangedNode.slots, 1);
   assert.deepEqual(scChangedNode.deps, []);
 
-  const pInk = planChangedVerification(['apps/web/src/features/ink/Canvas.tsx'], { withBrowser: false });
-  assert.equal(pInk.browserHintCommand, 'npm run test:browser');
-
   const { nodes: fullNodes } = await buildFullDagNodes({ cwd: REPO_ROOT, withBrowser: false, bail: true, cleanBuild: false, concurrency: 2 });
   assert.deepEqual(fullNodes.find((n) => n.id === 'fast-typecheck')?.deps, ['fast-build']);
+  assert.deepEqual(fullNodes.find((n) => n.id === 'test:gates')?.deps, ['fast-build']);
   const scFullNode = fullNodes.find((n) => n.id === 'gate:statechart');
   assert.ok(scFullNode, 'buildFullDagNodes must mount gate:statechart');
   assert.equal(scFullNode.tier, 0);
@@ -325,44 +480,180 @@ test('Check 6: run-verify-pipeline scopes E2E & Vitest strictly by dependency to
   assert.deepEqual(bailRes.results.map((r) => r.status), ['cancelled', 'failed', 'cancelled']);
 });
 
-test('Check 7: prepare-worktree isolates workspace symlinks & seeds warm caches, and harness cache keys persist deterministically', async (t) => {
+test('Check 7: MINI_TARGETS temp Git fixture validates prepare-worktree symlinks, .bin isolation, atomic stale lock recovery & corrupt cache self-healing without touching REPO_ROOT/.git', async (t) => {
   const blankDir = ensureBlankV3Template();
   assert.ok(blankDir.includes('ownclass-harness-cache-v1'));
   assert.ok(fs.existsSync(path.join(blankDir, '.ready')));
+  assert.equal(fs.readdirSync(blankDir).some((f) => f.endsWith('-wal') || f.endsWith('-shm')), false, 'Blank template must have zero -wal/-shm files');
   assert.match(resolveBlankV3TemplateCacheKey(REPO_ROOT), /^blank-v3-[a-f0-9]{20}$/);
-  assert.ok(resolveGoldenMigrationCacheDir('inproc', 'wave2-default', seedWave2LegacySource, REPO_ROOT).includes('ownclass-harness-cache-v1'));
 
-  const wtParent = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-wt-gate-'));
-  const wtDir = path.join(wtParent, 'wt');
-  t.after(() => {
-    cleanupWorktree({ sourceRoot: REPO_ROOT, targetPath: wtDir, quiet: true });
-    fs.rmSync(wtParent, { recursive: true, force: true });
+  const corruptMigCacheDir = resolveGoldenMigrationCacheDir('inproc', 'corrupt-self-heal-probe', seedWave2LegacySource, REPO_ROOT);
+  fs.mkdirSync(path.join(corruptMigCacheDir, 'target'), { recursive: true });
+  fs.writeFileSync(path.join(corruptMigCacheDir, 'target', 'stale-partial.txt'), 'corrupt\n');
+  fs.rmSync(path.join(corruptMigCacheDir, '.ready.json'), { force: true });
+  t.after(() => fs.rmSync(corruptMigCacheDir, { recursive: true, force: true }));
+  const healedWs = await prepareMigratedWorkspaceInProcess({
+    templateKey: 'corrupt-self-heal-probe',
+    seedSource: seedWave2LegacySource,
   });
-
-  const prep = prepareWarmWorktree({ sourceRoot: REPO_ROOT, targetPath: wtDir, baseRef: 'HEAD', quiet: true });
-  // Align root config files when running pre-commit against uncommitted working-tree edits in REPO_ROOT
-  for (const rootCfg of ['package.json', 'tsconfig.base.json']) {
-    fs.copyFileSync(path.join(REPO_ROOT, rootCfg), path.join(wtDir, rootCfg));
+  try {
+    assert.ok(fs.existsSync(path.join(corruptMigCacheDir, '.ready.json')), 'Corrupt cache dir must self-heal with fresh .ready.json');
+    assert.equal(fs.existsSync(path.join(corruptMigCacheDir, 'target', 'stale-partial.txt')), false);
+  } finally {
+    healedWs.cleanup();
   }
+
+  const warmProbeDir = path.join(HARNESS_CACHE_ROOT, 'mig-testprobe-warm');
+  const coldProbeDir = path.join(HARNESS_CACHE_ROOT, 'mig-testprobe-cold');
+  fs.mkdirSync(warmProbeDir, { recursive: true });
+  fs.mkdirSync(coldProbeDir, { recursive: true });
+  t.after(() => {
+    fs.rmSync(warmProbeDir, { recursive: true, force: true });
+    fs.rmSync(coldProbeDir, { recursive: true, force: true });
+  });
+  const oldDate = new Date(Date.now() - 45 * 60 * 1000);
+  fs.utimesSync(coldProbeDir, oldDate, oldDate);
+  pruneHarnessCacheEntries('mig-testprobe-', 0);
+  assert.equal(fs.existsSync(warmProbeDir), true, 'Warm entry (<30m idle) must not be evicted even past keepCount');
+  assert.equal(fs.existsSync(coldProbeDir), false, 'Cold entry (>30m idle) beyond keepCount must be evicted');
+
+  const MINI_TARGETS = [
+    { id: 'contract', tsconfig: 'packages/contract/tsconfig.json', outDir: 'packages/contract/dist', deps: [] },
+    { id: 'consumer', tsconfig: 'packages/consumer/tsconfig.json', outDir: 'packages/consumer/dist', deps: ['contract'] },
+  ];
+  const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-wt-mini-'));
+  const srcRepo = path.join(fixtureRoot, 'src-repo');
+  const wtDir = path.join(fixtureRoot, 'wt-1');
+  const wtDir2 = path.join(fixtureRoot, 'wt-2');
+  t.after(() => fs.rmSync(fixtureRoot, { recursive: true, force: true }));
+
+  const writeJson = (rel, obj) => {
+    const abs = path.join(srcRepo, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, JSON.stringify(obj, null, 2) + '\n');
+  };
+  writeJson('package.json', { name: 'mini-fixture', private: true, type: 'module', workspaces: ['packages/*'] });
+  writeJson('tsconfig.base.json', {
+    compilerOptions: {
+      target: 'ES2022',
+      module: 'NodeNext',
+      moduleResolution: 'NodeNext',
+      declaration: true,
+      strict: true,
+      skipLibCheck: true,
+    },
+  });
+  writeJson('packages/contract/package.json', {
+    name: '@tutor/contract',
+    version: '1.0.0',
+    type: 'module',
+    main: './dist/index.js',
+    types: './dist/index.d.ts',
+  });
+  writeJson('packages/contract/tsconfig.json', {
+    extends: '../../tsconfig.base.json',
+    compilerOptions: { rootDir: 'src', outDir: 'dist' },
+    include: ['src'],
+  });
+  fs.mkdirSync(path.join(srcRepo, 'packages/contract/src'), { recursive: true });
+  fs.writeFileSync(path.join(srcRepo, 'packages/contract/src/index.ts'), 'export const CONTRACT_VER = 1;\n');
+
+  writeJson('packages/consumer/package.json', {
+    name: '@ownclass/consumer',
+    version: '1.0.0',
+    type: 'module',
+    main: './dist/index.js',
+    types: './dist/index.d.ts',
+    dependencies: { '@tutor/contract': '1.0.0' },
+  });
+  writeJson('packages/consumer/tsconfig.json', {
+    extends: '../../tsconfig.base.json',
+    compilerOptions: { rootDir: 'src', outDir: 'dist' },
+    include: ['src'],
+  });
+  fs.mkdirSync(path.join(srcRepo, 'packages/consumer/src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(srcRepo, 'packages/consumer/src/index.ts'),
+    "import { CONTRACT_VER } from '@tutor/contract';\nexport const CONSUMER_VER = CONTRACT_VER + 1;\n",
+  );
+  fs.writeFileSync(path.join(srcRepo, '.gitignore'), 'node_modules/\ndist/\npackages/*/dist/\n');
+
+  fs.mkdirSync(path.join(srcRepo, 'node_modules/@tutor'), { recursive: true });
+  fs.mkdirSync(path.join(srcRepo, 'node_modules/@ownclass'), { recursive: true });
+  fs.mkdirSync(path.join(srcRepo, 'node_modules/.bin'), { recursive: true });
+  fs.symlinkSync(path.join(srcRepo, 'packages/contract'), path.join(srcRepo, 'node_modules/@tutor/contract'));
+  fs.symlinkSync(path.join(srcRepo, 'packages/consumer'), path.join(srcRepo, 'node_modules/@ownclass/consumer'));
+  fs.symlinkSync(fs.realpathSync(path.join(REPO_ROOT, 'node_modules/typescript')), path.join(srcRepo, 'node_modules/typescript'));
+  fs.symlinkSync(fs.realpathSync(path.join(REPO_ROOT, 'node_modules/typescript/bin/tsc')), path.join(srcRepo, 'node_modules/.bin/tsc'));
+  fs.symlinkSync(path.join(srcRepo, 'packages/contract/src/index.ts'), path.join(srcRepo, 'node_modules/.bin/contract-cli'));
+
+  execFileSync('git', ['init', '-b', 'v3'], { cwd: srcRepo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Fixture'], { cwd: srcRepo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'fixture@ownclass.local'], { cwd: srcRepo, stdio: 'ignore' });
+  execFileSync('git', ['add', '.'], { cwd: srcRepo, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: srcRepo, stdio: 'ignore' });
+
+  const lockPath = resolveWorktreeLockPath(srcRepo);
+  assert.ok(lockPath && lockPath.endsWith('oc-worktree-op.lock'));
+  fs.mkdirSync(lockPath);
+  fs.writeFileSync(path.join(lockPath, 'owner.json'), JSON.stringify({ pid: 999_999_999, createdAtMs: 1 }));
+  const lockRecovered = withWorktreeOpLock(srcRepo, () => 'reclaimed');
+  assert.equal(lockRecovered, 'reclaimed');
+  assert.equal(fs.existsSync(lockPath), false);
+
+  const seedBuild = await runFastBuild({ cwd: srcRepo, targets: MINI_TARGETS, quiet: true });
+  assert.equal(seedBuild.ok, true);
+  assert.equal(seedBuild.compiledCount, 2);
+
+  const prep = prepareWarmWorktree({
+    sourceRoot: srcRepo,
+    targetPath: wtDir,
+    branch: 'feat/mini-1',
+    baseRef: 'HEAD',
+    targets: MINI_TARGETS,
+    quiet: true,
+  });
   assert.equal(prep.ok, true);
-  assert.ok(prep.rewrittenWorkspaceLinks >= 10, `Expected >=10 rewritten workspace symlinks, got ${prep.rewrittenWorkspaceLinks}`);
   assert.equal(
     fs.realpathSync(path.join(wtDir, 'node_modules/@tutor/contract')),
     fs.realpathSync(path.join(wtDir, 'packages/contract')),
-    'Worktree @tutor/contract must resolve inside worktree, never leaking back to primary repo',
   );
   assert.equal(
-    fs.realpathSync(path.join(wtDir, 'node_modules/better-sqlite3')),
-    fs.realpathSync(path.join(wtDir, 'packages/better-sqlite3')),
-    'Worktree better-sqlite3 must resolve inside worktree',
+    fs.lstatSync(path.join(wtDir, 'node_modules/.bin')).isSymbolicLink(),
+    false,
+    'node_modules/.bin must be a real directory, not a wholesale symlink',
+  );
+  assert.equal(
+    fs.realpathSync(path.join(wtDir, 'node_modules/.bin/contract-cli')),
+    fs.realpathSync(path.join(wtDir, 'packages/contract/src/index.ts')),
+    'Workspace bin shims inside .bin must resolve inside worktree',
   );
 
-  const warmBuild = await runFastBuild({ cwd: wtDir, quiet: true });
+  const warmBuild = await runFastBuild({ cwd: wtDir, targets: MINI_TARGETS, quiet: true });
   assert.equal(warmBuild.ok, true);
-  assert.equal(warmBuild.skippedCount, BUILD_TARGETS.length, `Expected all ${BUILD_TARGETS.length} targets cached in warm worktree`);
+  assert.equal(warmBuild.skippedCount, 2, 'Expected both MINI_TARGETS cached in warm worktree');
+
+  fs.appendFileSync(path.join(srcRepo, 'packages/contract/src/index.ts'), 'export const DIRTY_EDIT = true;\n');
+  const warmAfterSrcDirty = await runFastBuild({ cwd: wtDir, targets: MINI_TARGETS, quiet: true });
+  assert.equal(warmAfterSrcDirty.ok, true);
+  assert.equal(warmAfterSrcDirty.skippedCount, 2);
+
+  prepareWarmWorktree({
+    sourceRoot: wtDir,
+    targetPath: wtDir2,
+    branch: 'feat/mini-2',
+    baseRef: 'HEAD',
+    targets: MINI_TARGETS,
+    quiet: true,
+  });
+  const clean1 = cleanupWorktree({ sourceRoot: srcRepo, targetPath: wtDir, quiet: true });
+  assert.equal(clean1.prunedFallback, false, 'Successful git worktree remove must not invoke fallback prune');
+  assert.equal(fs.existsSync(path.join(wtDir2, 'node_modules/typescript/bin/tsc')), true, '2-hop external symlink must survive intermediate worktree cleanup');
+  cleanupWorktree({ sourceRoot: srcRepo, targetPath: wtDir2, quiet: true });
 });
 
 test('Check 8: migration golden cache digest covers every relative import of scripts/migrate-*.mjs and invalidates on sub-module or server dist edits', (t) => {
+  assert.deepEqual(MIGRATION_CACHE_DEP_DIRS, SERVER_RUNTIME_DEP_DIRS);
   assert.ok(MIGRATION_CACHE_DEP_DIRS.includes('apps/server/dist'), 'MIGRATION_CACHE_DEP_DIRS must cover apps/server/dist');
   const migrateScripts = fs.globSync('scripts/migrate-*.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
   const migrateSet = new Set(migrateScripts);

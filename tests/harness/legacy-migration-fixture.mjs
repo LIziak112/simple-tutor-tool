@@ -11,25 +11,29 @@ import { computeJcsDigest } from '@learning-kernel/core';
 import { toKernelSafeId } from '@ownclass/plugins';
 import { questionSchema } from '@tutor/contract';
 import { migrateV2ToV3InProcess } from '../../scripts/migrate-v2-to-v3.mjs';
+import {
+  HARNESS_CACHE_ROOT,
+  SERVER_RUNTIME_DEP_DIRS,
+  checkpointAndCleanSqliteDir,
+  discoverPackageSqlFiles,
+  evictCorruptHarnessCacheDir,
+  pruneHarnessCacheEntries,
+  touchHarnessCacheDir,
+} from './in-process-v3-server.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const MIGRATE_SCRIPT = 'scripts/migrate-v2-to-v3.mjs';
-const HARNESS_CACHE_ROOT = path.join(os.tmpdir(), 'ownclass-harness-cache-v1');
-export const MIGRATION_CACHE_DEP_DIRS = [
-  'apps/server/dist',
-  'packages/kernel-core/dist',
-  'packages/kernel-runtime/dist',
-  'packages/ownclass-plugins/dist',
-  'packages/authority-store/dist',
-  'packages/annotation-store/dist',
-  'packages/cognitive-core/dist',
-  'packages/contract/dist',
-  'packages/grading/dist',
-  'packages/md-dsl/dist',
-  'packages/better-sqlite3/lib',
+const CORE_MIGRATION_SCRIPTS = [
+  'scripts/migrate-v2-to-v3.mjs',
+  'scripts/migrate-v2-staging.mjs',
+  'scripts/migrate-v2-catalog.mjs',
+  'scripts/migrate-v2-attempts.mjs',
+  'scripts/migrate-v2-assets.mjs',
+  'scripts/migrate-v2-semantic.mjs',
 ];
+export const MIGRATION_CACHE_DEP_DIRS = SERVER_RUNTIME_DEP_DIRS;
 
-// Precomputed deterministic scrypt$16384$8$1 hashes (salt = 00112233445566778899aabbccddeeff)
+// 预计算的确定性测试口令哈希 (scrypt$16384$8$1, salt = 00112233445566778899aabbccddeeff)
 export const WAVE2_PASSWORD = 'Synthetic-only-123!';
 export const WAVE2_TEACHER_PASSWORD_HASH =
   'scrypt$16384$8$1$00112233445566778899aabbccddeeff$' +
@@ -40,7 +44,7 @@ export const WAVE3_TEACHER_PASSWORD_HASH =
   'scrypt$16384$8$1$00112233445566778899aabbccddeeff$' +
   'bb9012f3f83c70962be66071c27dc858ada4b8c48f4883b05b0b6513d9aef1885aea5ff6f1f23aa6426e7b3fd8fc490be70bfe8ece5132e022f6db27782ca252';
 
-// Wave 2 shared constants & builders
+// Wave 2 迁移测试常量与构造器
 export const WAVE2_TEACHER_ID = '20000000-0000-4000-8000-000000000001';
 export const WAVE2_LEARNER_ID = '20000000-0000-4000-8000-000000000002';
 export const WAVE2_LOGIN_TOKEN = 'wave2-synthetic-student-token';
@@ -184,7 +188,7 @@ export function seedWave2LegacySource(source, onlyPapers) {
   db.close();
 }
 
-// Wave 3 & Browser Ink Canvas shared constants & builders
+// Wave 3 与浏览器手写画布测试常量与构造器
 export const WAVE3_TEACHER_ID = '30100000-0000-4000-8000-000000000001';
 export const WAVE3_STUDENT_ID = '30100000-0000-4000-8000-000000000002';
 export const WAVE3_OTHER_ID = '30100000-0000-4000-8000-000000000003';
@@ -346,18 +350,23 @@ export function seedWave3LegacySource(dir, { includeMemos = true } = {}) {
   db.close();
 }
 
-// Content-addressed cross-process Golden Template DB Cache + In-Process & Real CLI Execution
-const goldenTemplates = new Map();
+// 跨进程内容寻址迁移母版缓存 + 进程内与 CLI 执行入口
 let cachedMigrationCodeDigest = null;
 
 function computeMigrationCodeDigest(rootDir = REPO_ROOT) {
   if (rootDir === REPO_ROOT && cachedMigrationCodeDigest) return cachedMigrationCodeDigest;
   const h = createHash('sha256');
-  h.update('migration-golden:v1\0');
+  h.update(`migration-golden:v2\0node:${process.version}\0`);
+  const migrateScripts = [
+    ...new Set([
+      ...CORE_MIGRATION_SCRIPTS,
+      ...fs.globSync('scripts/migrate-*.mjs', { cwd: rootDir }).map((f) => f.replace(/\\/g, '/')),
+    ]),
+  ].sort();
   const scriptFiles = [
     'tests/harness/legacy-migration-fixture.mjs',
-    'packages/kernel-runtime/src/schema.sql',
-    ...fs.globSync('scripts/migrate-*.mjs', { cwd: rootDir }).map((f) => f.replace(/\\/g, '/')).sort(),
+    ...discoverPackageSqlFiles(rootDir),
+    ...migrateScripts,
   ];
   for (const rel of scriptFiles) {
     const abs = path.join(rootDir, rel);
@@ -392,11 +401,17 @@ function readReadyGoldenCache(cacheDir) {
   const readyFile = path.join(cacheDir, '.ready.json');
   const offline = path.join(cacheDir, 'offline');
   const target = path.join(cacheDir, 'target');
-  if (!fs.existsSync(readyFile) || !fs.existsSync(offline) || !fs.existsSync(path.join(target, 'migration-reconciliation.json'))) {
+  if (
+    !fs.existsSync(readyFile) ||
+    !fs.existsSync(offline) ||
+    !fs.existsSync(path.join(target, 'ownclass.db')) ||
+    !fs.existsSync(path.join(target, 'migration-reconciliation.json'))
+  ) {
     return null;
   }
   try {
     const result = JSON.parse(fs.readFileSync(readyFile, 'utf8'));
+    touchHarnessCacheDir(cacheDir);
     return { offline, target, result };
   } catch {
     return null;
@@ -426,11 +441,9 @@ export async function runMigrateV2ToV3InProcess({ source, target, force = false,
 
 function getOrCreateGoldenTemplate(templateKey, seedSource, cwd) {
   const cacheDir = resolveGoldenMigrationCacheDir('cli', templateKey, seedSource, cwd);
-  let cached = goldenTemplates.get(cacheDir) ?? readReadyGoldenCache(cacheDir);
-  if (cached) {
-    goldenTemplates.set(cacheDir, cached);
-    return cached;
-  }
+  const readyOnDisk = readReadyGoldenCache(cacheDir);
+  if (readyOnDisk) return readyOnDisk;
+
   fs.mkdirSync(HARNESS_CACHE_ROOT, { recursive: true });
   const staging = `${cacheDir}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
   const source = path.join(staging, 'source');
@@ -443,28 +456,29 @@ function getOrCreateGoldenTemplate(templateKey, seedSource, cwd) {
     assert.equal(result.signal, null);
     assert.ok(fs.existsSync(path.join(target, 'migration-reconciliation.json')), (result.stdout ?? '') + (result.stderr ?? ''));
     fs.renameSync(source, offline);
+    checkpointAndCleanSqliteDir(staging);
     resultRecord = { status: result.status, signal: null, stdout: result.stdout, stderr: result.stderr };
     fs.writeFileSync(path.join(staging, '.ready.json'), JSON.stringify(resultRecord), { mode: 0o600 });
+    if (!readReadyGoldenCache(cacheDir)) {
+      evictCorruptHarnessCacheDir(cacheDir);
+    }
     fs.renameSync(staging, cacheDir);
   } catch (err) {
     fs.rmSync(staging, { recursive: true, force: true });
     const raced = readReadyGoldenCache(cacheDir);
     if (!raced) throw err;
-    goldenTemplates.set(cacheDir, raced);
     return raced;
   }
-  cached = { offline: path.join(cacheDir, 'offline'), target: path.join(cacheDir, 'target'), result: resultRecord };
-  goldenTemplates.set(cacheDir, cached);
-  return cached;
+  touchHarnessCacheDir(cacheDir);
+  pruneHarnessCacheEntries('mig-');
+  return { offline: path.join(cacheDir, 'offline'), target: path.join(cacheDir, 'target'), result: resultRecord };
 }
 
 async function getOrCreateGoldenTemplateInProcess(templateKey, seedSource) {
   const cacheDir = resolveGoldenMigrationCacheDir('inproc', templateKey, seedSource, REPO_ROOT);
-  let cached = goldenTemplates.get(cacheDir) ?? readReadyGoldenCache(cacheDir);
-  if (cached) {
-    goldenTemplates.set(cacheDir, cached);
-    return cached;
-  }
+  const readyOnDisk = readReadyGoldenCache(cacheDir);
+  if (readyOnDisk) return readyOnDisk;
+
   fs.mkdirSync(HARNESS_CACHE_ROOT, { recursive: true });
   const staging = `${cacheDir}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
   const source = path.join(staging, 'source');
@@ -477,19 +491,22 @@ async function getOrCreateGoldenTemplateInProcess(templateKey, seedSource) {
     assert.equal(result.signal, null);
     assert.ok(fs.existsSync(path.join(target, 'migration-reconciliation.json')), (result.stdout ?? '') + (result.stderr ?? ''));
     fs.renameSync(source, offline);
+    checkpointAndCleanSqliteDir(staging);
     resultRecord = { status: result.status, signal: null, stdout: result.stdout, stderr: result.stderr };
     fs.writeFileSync(path.join(staging, '.ready.json'), JSON.stringify(resultRecord), { mode: 0o600 });
+    if (!readReadyGoldenCache(cacheDir)) {
+      evictCorruptHarnessCacheDir(cacheDir);
+    }
     fs.renameSync(staging, cacheDir);
   } catch (err) {
     fs.rmSync(staging, { recursive: true, force: true });
     const raced = readReadyGoldenCache(cacheDir);
     if (!raced) throw err;
-    goldenTemplates.set(cacheDir, raced);
     return raced;
   }
-  cached = { offline: path.join(cacheDir, 'offline'), target: path.join(cacheDir, 'target'), result: resultRecord };
-  goldenTemplates.set(cacheDir, cached);
-  return cached;
+  touchHarnessCacheDir(cacheDir);
+  pruneHarnessCacheEntries('mig-');
+  return { offline: path.join(cacheDir, 'offline'), target: path.join(cacheDir, 'target'), result: resultRecord };
 }
 
 export async function prepareMigratedWorkspaceInProcess({

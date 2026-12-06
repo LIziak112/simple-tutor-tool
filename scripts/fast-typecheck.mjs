@@ -1,12 +1,6 @@
 #!/usr/bin/env node
 /**
- * OwnClass v3 Incremental Closure-Digest Concurrent Typecheck Runner (`scripts/fast-typecheck.mjs`)
- *
- * - Invokes `tsc` (or `tsgo`) directly across all 20 workspace tsconfigs in LPT order.
- * - Persists `.tsbuildinfo` + SHA-256 closure digests under `dist/.tsbuildinfo/typecheck/`.
- * - Hashes root config, target tsconfig(s), scoped target inputs, and transitive upstream `.d.ts` outputs.
- * - Deletes stale `.digest.json` before invoking `tsc` and removes `.tsbuildinfo` on failure so errors never false-green.
- * - Caps concurrent `maxOldSpaceMb` heavy targets (`heavyCap`) on low-core / memory-constrained hosts.
+ * OwnClass v3 增量闭包摘要并发类型检查调度器 (`scripts/fast-typecheck.mjs`)
  */
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -14,6 +8,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+if (Number(process.versions.node.split('.')[0]) < 22 || typeof fs.globSync !== 'function') {
+  throw new Error(`[fast-typecheck] Requires Node.js >= 22 (repo engine: 24.x), running ${process.version} at ${process.execPath}`);
+}
 
 const SERVER_DEPS = [
   'kernel-core', 'kernel-runtime', 'contract', 'grading', 'md-dsl',
@@ -26,7 +24,7 @@ const WEB_APP_DEPS = [
 const WEB_KERNEL_DEPS = ['kernel-core', 'ink-kit', 'ownclass-web-sdk', 'workspace-shell', 'contract'];
 
 export const TYPECHECK_TARGETS = [
-  // LPT order: heaviest targets first to eliminate tail stragglers on multi-core workers
+  // 按重目标优先排序，减少多核末尾长尾等待
   { id: 'web:app', tsconfig: 'apps/web/tsconfig.app.json', outDir: null, maxOldSpaceMb: 4096, scope: 'web-app', deps: WEB_APP_DEPS },
   { id: 'web:feature-tests', tsconfig: 'apps/web/tsconfig.feature-tests.json', outDir: null, maxOldSpaceMb: 4096, scope: 'web-feature-tests', deps: WEB_APP_DEPS },
   { id: 'server', tsconfig: 'apps/server/tsconfig.json', outDir: 'apps/server/dist', deps: SERVER_DEPS },
@@ -174,6 +172,7 @@ function hashTargetSources(cwd, target, h, ctx) {
     if (target.scope === 'web-app') {
       hashFileIfPresent(h, 'apps/web/vite.config.ts', path.join(absPkgDir, 'vite.config.ts'));
       hashFileIfPresent(h, 'apps/web/vitest.config.ts', path.join(absPkgDir, 'vitest.config.ts'));
+      hashFileIfPresent(h, 'tests/harness/workspace-vitest-aliases.d.mts', path.join(cwd, 'tests/harness/workspace-vitest-aliases.d.mts'));
     }
     if (!ctx.samplesDigest) ctx.samplesDigest = computeDirectoryDigest(path.join(cwd, 'samples'));
     h.update(`samples:${ctx.samplesDigest}\0`);
@@ -262,10 +261,9 @@ function runSingleTarget(target, opts, compilerCmd, ctx) {
             return;
           }
         } catch {
-          // Re-run tsc when digest or buildinfo cannot be read
+          // 摘要不可读时自动重跑 tsc
         }
       }
-      // Delete stale digest before invoking tsc so an error can never turn into a subsequent false-green
       fs.rmSync(digestFile, { force: true });
     }
 

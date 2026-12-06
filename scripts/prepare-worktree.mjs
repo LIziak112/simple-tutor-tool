@@ -1,14 +1,10 @@
 #!/usr/bin/env node
 /**
- * Warm-Seeded Isolated Git Worktree Lever (`scripts/prepare-worktree.mjs`)
+ * 隔离热工作树准备与安全卸载工具 (`scripts/prepare-worktree.mjs`)
  *
- * Eliminates the 1-3 minute cold-start tax on parallel subagent worktrees while preserving
- * 100% workspace package isolation:
- * 1. Creates (or seeds) a Git worktree without copying gigabytes of 3rd-party `node_modules`.
- * 2. Rewrites workspace symlinks (`@learning-kernel/*`, `@ownclass/*`, `@tutor/*`, `better-sqlite3`, `web`)
- *    inside `<worktree>/<ws>/node_modules` to point to `<worktree>/packages/...` (never leaking back to main repo).
- * 3. Gives `<worktree>/node_modules/.cache` an isolated directory so concurrent worktrees never race.
- * 4. Seeds `<worktree>` with warm `BUILD_TARGETS` `dist/` outputs and `dist/.tsbuildinfo/` digests.
+ * 1. 基于 `<gitCommonDir>/oc-worktree-op.lock` 串行化 `git worktree` 增删，死 PID 或超时锁通过同目录原子重命名回收。
+ * 2. 重写工作区包与 `node_modules/.bin` 内部软链至目标工作树，第三方依赖取 `fs.realpathSync` 防止二跳断链。
+ * 3. 预拷热编译 `dist/` 与 `dist/.tsbuildinfo/`，当 `--base` 与源仓 `HEAD` 分叉时清理源码有差异包的残留 `dist/`。
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -16,8 +12,114 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BUILD_TARGETS } from './fast-build.mjs';
 
+if (Number(process.versions.node.split('.')[0]) < 22 || typeof fs.globSync !== 'function') {
+  throw new Error(`[worktree:prepare] Requires Node.js >= 22 (repo engine: 24.x), running ${process.version} at ${process.execPath}`);
+}
+
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_SOURCE_ROOT = path.resolve(SCRIPT_DIR, '..');
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+const DEFAULT_LOCK_TIMEOUT_MS = 30_000;
+const DEFAULT_LOCK_STALE_MS = 60_000;
+
+function sleepMs(ms) {
+  if (ms > 0) Atomics.wait(SLEEP_BUF, 0, 0, ms);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && typeof err === 'object' && 'code' in err && err.code === 'EPERM');
+  }
+}
+
+export function resolveWorktreeLockPath(sourceRoot) {
+  try {
+    const rawCommonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
+      cwd: sourceRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (!rawCommonDir) return null;
+    const commonGitDir = fs.realpathSync(path.resolve(sourceRoot, rawCommonDir));
+    return path.join(commonGitDir, 'oc-worktree-op.lock');
+  } catch {
+    return null;
+  }
+}
+
+function isLockStale(lockDir, staleMs) {
+  let stat;
+  try {
+    stat = fs.statSync(lockDir);
+  } catch {
+    return false;
+  }
+  const ageMs = Date.now() - stat.mtimeMs;
+  if (ageMs > staleMs) return true;
+  const ownerFile = path.join(lockDir, 'owner.json');
+  try {
+    const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+    if (Number.isInteger(owner?.pid) && !isPidAlive(owner.pid)) return true;
+  } catch {
+    // 锁目录刚创建瞬间 owner.json 可能尚未写完，留出短暂窗口
+    if (ageMs > 2_000) return true;
+  }
+  return false;
+}
+
+export function withWorktreeOpLock(sourceRoot, fn, { timeoutMs = DEFAULT_LOCK_TIMEOUT_MS, staleMs = DEFAULT_LOCK_STALE_MS } = {}) {
+  const lockDir = resolveWorktreeLockPath(sourceRoot);
+  if (!lockDir) return fn();
+
+  const deadline = Date.now() + timeoutMs;
+  let attempt = 0;
+  let acquired = false;
+
+  while (Date.now() <= deadline) {
+    try {
+      fs.mkdirSync(lockDir);
+      acquired = true;
+      const tmpOwner = path.join(lockDir, `owner.tmp.${process.pid}`);
+      fs.writeFileSync(tmpOwner, JSON.stringify({ pid: process.pid, createdAtMs: Date.now() }), 'utf8');
+      fs.renameSync(tmpOwner, path.join(lockDir, 'owner.json'));
+      break;
+    } catch (err) {
+      if (!err || typeof err !== 'object' || !('code' in err) || err.code !== 'EEXIST') throw err;
+      if (isLockStale(lockDir, staleMs)) {
+        const trashDir = `${lockDir}.stale-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        try {
+          fs.renameSync(lockDir, trashDir);
+          fs.rmSync(trashDir, { recursive: true, force: true });
+          continue;
+        } catch {
+          // 其他并发进程已完成回收或释放
+        }
+      }
+      attempt += 1;
+      sleepMs(Math.min(50, 5 + attempt * 5));
+    }
+  }
+
+  if (!acquired) {
+    throw new Error(`[worktree:prepare] Timed out after ${timeoutMs}ms waiting for ${lockDir}`);
+  }
+
+  try {
+    return fn();
+  } finally {
+    const releaseDir = `${lockDir}.rel-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      fs.renameSync(lockDir, releaseDir);
+      fs.rmSync(releaseDir, { recursive: true, force: true });
+    } catch {
+      // 超时被外部接管时忽略
+    }
+  }
+}
 
 export function parseWorktreeArgs(argv) {
   const opts = {
@@ -76,16 +178,24 @@ function resolveWorkspaceRelativeTarget(absEntryPath, sourceReal) {
   return rel;
 }
 
-function forceSymlink(targetAbs, linkAbs) {
+function resolveExternalRealTarget(absEntryPath) {
+  try {
+    return fs.realpathSync(absEntryPath);
+  } catch {
+    return absEntryPath;
+  }
+}
+
+function forceSymlink(targetAbs, linkAbs, isDirHint = false) {
   try {
     const stat = fs.lstatSync(linkAbs);
     if (stat.isSymbolicLink() || stat.isFile() || stat.isDirectory()) {
       fs.rmSync(linkAbs, { recursive: true, force: true });
     }
   } catch {
-    // linkAbs does not exist yet
+    // 目标软链尚不存在
   }
-  const type = process.platform === 'win32' ? 'junction' : undefined;
+  const type = process.platform === 'win32' && isDirHint ? 'junction' : undefined;
   fs.symlinkSync(targetAbs, linkAbs, type);
 }
 
@@ -96,7 +206,7 @@ function ensureRealDirectory(dirAbs) {
       fs.rmSync(dirAbs, { recursive: true, force: true });
     }
   } catch {
-    // does not exist
+    // 目录尚不存在
   }
   fs.mkdirSync(dirAbs, { recursive: true });
 }
@@ -117,6 +227,23 @@ export function linkIsolatedNodeModules(sourceRoot, targetRoot) {
       const srcEntry = path.join(srcNm, entry.name);
       const dstEntry = path.join(dstNm, entry.name);
 
+      if (entry.name === '.bin') {
+        ensureRealDirectory(dstEntry);
+        for (const binName of fs.readdirSync(srcEntry)) {
+          const srcBin = path.join(srcEntry, binName);
+          const dstBin = path.join(dstEntry, binName);
+          const wsRel = resolveWorkspaceRelativeTarget(srcBin, sourceReal);
+          if (wsRel !== null) {
+            forceSymlink(path.join(targetRoot, wsRel), dstBin, false);
+            rewrittenWorkspaceLinks += 1;
+          } else {
+            forceSymlink(resolveExternalRealTarget(srcBin), dstBin, false);
+            externalSymlinks += 1;
+          }
+        }
+        continue;
+      }
+
       if (entry.name.startsWith('@') && entry.isDirectory()) {
         const scopeChildren = fs.readdirSync(srcEntry);
         const mappedChildren = scopeChildren.map((child) => ({
@@ -129,10 +256,10 @@ export function linkIsolatedNodeModules(sourceRoot, targetRoot) {
           for (const item of mappedChildren) {
             const dstChild = path.join(dstEntry, item.child);
             if (item.wsRel !== null) {
-              forceSymlink(path.join(targetRoot, item.wsRel), dstChild);
+              forceSymlink(path.join(targetRoot, item.wsRel), dstChild, true);
               rewrittenWorkspaceLinks += 1;
             } else {
-              forceSymlink(item.srcChild, dstChild);
+              forceSymlink(resolveExternalRealTarget(item.srcChild), dstChild, true);
               externalSymlinks += 1;
             }
           }
@@ -142,10 +269,10 @@ export function linkIsolatedNodeModules(sourceRoot, targetRoot) {
 
       const wsRel = resolveWorkspaceRelativeTarget(srcEntry, sourceReal);
       if (wsRel !== null) {
-        forceSymlink(path.join(targetRoot, wsRel), dstEntry);
+        forceSymlink(path.join(targetRoot, wsRel), dstEntry, true);
         rewrittenWorkspaceLinks += 1;
       } else {
-        forceSymlink(srcEntry, dstEntry);
+        forceSymlink(resolveExternalRealTarget(srcEntry), dstEntry, entry.isDirectory());
         externalSymlinks += 1;
       }
     }
@@ -155,9 +282,62 @@ export function linkIsolatedNodeModules(sourceRoot, targetRoot) {
   return { workspaceNodeModulesDirs: wsDirs.length, rewrittenWorkspaceLinks, externalSymlinks };
 }
 
-export function seedWarmBuildArtifacts(sourceRoot, targetRoot, { includeWebDist = false } = {}) {
+function tryRevParseCommit(cwd, rev) {
+  try {
+    return execFileSync('git', ['rev-parse', '--verify', `${rev}^{commit}`], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function purgeDivergedTargetCaches(sourceRoot, targetRoot, targets) {
+  const sourceHead = tryRevParseCommit(sourceRoot, 'HEAD');
+  const targetHead = tryRevParseCommit(targetRoot, 'HEAD');
+  if (!sourceHead || !targetHead || sourceHead === targetHead) return 0;
+
+  let diffFiles = [];
+  try {
+    diffFiles = execFileSync('git', ['diff', '--name-only', '-z', sourceHead, targetHead, '--'], {
+      cwd: sourceRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+      .split('\0')
+      .map((s) => s.replace(/\\/g, '/').trim())
+      .filter(Boolean);
+  } catch {
+    return 0;
+  }
+  if (diffFiles.length === 0) return 0;
+
+  const rootConfigChanged = diffFiles.some((f) => f === 'package.json' || f === 'tsconfig.base.json');
+  let purgedCount = 0;
+  for (const target of targets) {
+    const pkgDir = path.dirname(target.tsconfig).replace(/\\/g, '/');
+    const touched = rootConfigChanged || diffFiles.some((f) => f === target.tsconfig || f.startsWith(`${pkgDir}/`));
+    if (!touched) continue;
+    fs.rmSync(path.join(targetRoot, target.outDir), { recursive: true, force: true });
+    const safeId = target.id.replace(/[^A-Za-z0-9._-]/g, '-');
+    for (const sub of [
+      path.join(targetRoot, 'dist', '.tsbuildinfo', `${safeId}.tsbuildinfo`),
+      path.join(targetRoot, 'dist', '.tsbuildinfo', `${safeId}.digest.json`),
+      path.join(targetRoot, 'dist', '.tsbuildinfo', 'typecheck', `${safeId}.tsbuildinfo`),
+      path.join(targetRoot, 'dist', '.tsbuildinfo', 'typecheck', `${safeId}.digest.json`),
+    ]) {
+      fs.rmSync(sub, { force: true });
+    }
+    purgedCount += 1;
+  }
+  return purgedCount;
+}
+
+export function seedWarmBuildArtifacts(sourceRoot, targetRoot, { includeWebDist = false, targets = BUILD_TARGETS } = {}) {
   let seededTargets = 0;
-  for (const target of BUILD_TARGETS) {
+  for (const target of targets) {
     const srcOut = path.join(sourceRoot, target.outDir);
     if (!fs.existsSync(srcOut)) continue;
     const dstOut = path.join(targetRoot, target.outDir);
@@ -186,7 +366,8 @@ export function seedWarmBuildArtifacts(sourceRoot, targetRoot, { includeWebDist 
     }
   }
 
-  return { seededTargets, seededTsBuildInfo, seededWebDist };
+  const purgedDivergedTargets = purgeDivergedTargetCaches(sourceRoot, targetRoot, targets);
+  return { seededTargets, seededTsBuildInfo, seededWebDist, purgedDivergedTargets };
 }
 
 export function cleanupWorktree({ sourceRoot = DEFAULT_SOURCE_ROOT, targetPath, quiet = false } = {}) {
@@ -195,32 +376,43 @@ export function cleanupWorktree({ sourceRoot = DEFAULT_SOURCE_ROOT, targetPath, 
   if (absTarget === absSource) {
     throw new Error(`[worktree:prepare] Refusing to remove primary repository root: ${absSource}`);
   }
-  try {
-    execFileSync('git', ['worktree', 'remove', '--force', absTarget], {
-      cwd: absSource,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-  } catch {
-    // Fallback when targetPath was a standalone clone or partially removed worktree
-  }
-  if (fs.existsSync(absTarget)) {
-    fs.rmSync(absTarget, { recursive: true, force: true });
-  }
-  try {
-    execFileSync('git', ['worktree', 'prune'], { cwd: absSource, stdio: ['ignore', 'pipe', 'pipe'] });
-  } catch {
-    // ignore prune errors outside git repos
-  }
+
+  let prunedFallback = false;
+  withWorktreeOpLock(absSource, () => {
+    let removedCleanly = false;
+    try {
+      execFileSync('git', ['worktree', 'remove', '--force', absTarget], {
+        cwd: absSource,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      removedCleanly = true;
+    } catch {
+      // 目标目录已被外部删除或非注册工作树时降级清理
+    }
+    if (fs.existsSync(absTarget)) {
+      fs.rmSync(absTarget, { recursive: true, force: true });
+    }
+    if (!removedCleanly) {
+      prunedFallback = true;
+      try {
+        execFileSync('git', ['worktree', 'prune'], { cwd: absSource, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch {
+        // 非 Git 仓库场景忽略
+      }
+    }
+  });
+
   if (!quiet) {
     process.stdout.write(`✔ [worktree:prepare] Cleaned up worktree at ${absTarget}\n`);
   }
-  return { cleaned: true, targetPath: absTarget };
+  return { cleaned: true, prunedFallback, targetPath: absTarget };
 }
 
 export function prepareWarmWorktree(customOpts = {}) {
   const opts = { ...parseWorktreeArgs(['--path', customOpts.targetPath || '.']), ...customOpts };
   const sourceRoot = path.resolve(opts.sourceRoot);
   const targetRoot = path.resolve(opts.targetPath);
+  const targets = opts.targets ?? BUILD_TARGETS;
   if (sourceRoot === targetRoot) {
     throw new Error('[worktree:prepare] --path must differ from --source repository root');
   }
@@ -231,17 +423,28 @@ export function prepareWarmWorktree(customOpts = {}) {
   }
 
   if (!opts.seedOnly && !fs.existsSync(path.join(targetRoot, '.git'))) {
-    fs.mkdirSync(path.dirname(targetRoot), { recursive: true });
-    const gitArgs = opts.branch
-      ? ['worktree', 'add', '-B', opts.branch, targetRoot, opts.baseRef]
-      : ['worktree', 'add', '--detach', targetRoot, opts.baseRef];
-    execFileSync('git', gitArgs, { cwd: sourceRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    withWorktreeOpLock(sourceRoot, () => {
+      fs.mkdirSync(path.dirname(targetRoot), { recursive: true });
+      const gitArgs = opts.branch
+        ? ['worktree', 'add', '-B', opts.branch, targetRoot, opts.baseRef]
+        : ['worktree', 'add', '--detach', targetRoot, opts.baseRef];
+      try {
+        execFileSync('git', gitArgs, { cwd: sourceRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch {
+        // 仅当先前 `/tmp` 临时工作树目录已蒸发导致登记残留时执行一次 prune 后重试
+        execFileSync('git', ['worktree', 'prune'], { cwd: sourceRoot, stdio: ['ignore', 'pipe', 'pipe'] });
+        execFileSync('git', gitArgs, { cwd: sourceRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      }
+    });
   } else if (!fs.existsSync(path.join(targetRoot, 'package.json'))) {
     throw new Error(`[worktree:prepare] Target directory "${targetRoot}" does not contain a repository checkout`);
   }
 
   const linkStats = linkIsolatedNodeModules(sourceRoot, targetRoot);
-  const seedStats = seedWarmBuildArtifacts(sourceRoot, targetRoot, { includeWebDist: opts.includeWebDist });
+  const seedStats = seedWarmBuildArtifacts(sourceRoot, targetRoot, {
+    includeWebDist: opts.includeWebDist,
+    targets,
+  });
   const wallMs = Math.round(performance.now() - t0);
 
   if (!opts.quiet) {
