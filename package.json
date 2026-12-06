@@ -30,6 +30,8 @@
     "gate:fast": "node scripts/run-fast-guard.mjs",
     "hooks:install": "node scripts/install-hooks.mjs",
     "gate:models": "node specs/verify-models.mjs",
+    "gate:statechart": "node --disable-warning=ExperimentalWarning --experimental-transform-types specs/statechart/cli.mjs --regression",
+    "verify:statechart": "node --disable-warning=ExperimentalWarning --experimental-transform-types specs/statechart/cli.mjs",
     "test:unit:nobuild": "node scripts/run-unit-nobuild.mjs",
     "test:vitest": "node scripts/run-vitest-all.mjs",
     "test:browser": "node scripts/run-browser-suite.mjs",

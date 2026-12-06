@@ -10,6 +10,7 @@ import { cleanupWorktree, prepareWarmWorktree } from '../../scripts/prepare-work
 import { BROWSER_OWNED_E2E_FILES, discoverNonBrowserE2eFiles } from '../../scripts/run-e2e-nobuild.mjs';
 import {
   SERVER_RUNTIME_PREFIXES,
+  STATECHART_IMPACT_GLOBS,
   buildChangedDagNodes,
   buildFullDagNodes,
   deriveServerRuntimePrefixes,
@@ -225,14 +226,17 @@ test('Check 6: run-verify-pipeline scopes E2E & Vitest strictly by dependency to
   const extGlobs = await loadExternalTestInputGlobs(REPO_ROOT);
   const pClean = planChangedVerification([], { rootExternalGlobs: extGlobs.rootGlobs, webExternalGlobs: extGlobs.webGlobs });
   assert.equal(pClean.runFastGuard && pClean.runFastBuild, true);
-  assert.equal(pClean.runTypecheck || pClean.runTestGates || pClean.runModels || pClean.runUnit || pClean.runVitest || pClean.runBrowser, false);
+  assert.equal(
+    pClean.runTypecheck || pClean.runTestGates || pClean.runModels || pClean.runStatechart || pClean.runUnit || pClean.runVitest || pClean.runBrowser,
+    false,
+  );
   assert.equal(pClean.e2eMode, 'none');
 
   const pHtml = planChangedVerification(['apps/web/index.html'], { rootExternalGlobs: extGlobs.rootGlobs, webExternalGlobs: extGlobs.webGlobs });
   assert.equal(pHtml.externalHit && pHtml.runVitest && pHtml.vitestScope === 'web' && !pHtml.runTypecheck, true);
 
   const pWebTsx = planChangedVerification(['apps/web/src/pages/teacher/AdminTeacherDialogs.tsx']);
-  assert.equal(pWebTsx.runTypecheck && pWebTsx.runVitest && pWebTsx.vitestScope === 'web' && pWebTsx.e2eMode === 'none', true);
+  assert.equal(pWebTsx.runTypecheck && pWebTsx.runVitest && pWebTsx.vitestScope === 'web' && pWebTsx.e2eMode === 'none' && !pWebTsx.runStatechart, true);
   const { nodes: webNodes } = await buildChangedDagNodes(pWebTsx, { cwd: REPO_ROOT, bail: true, concurrency: 2 });
   assert.ok(webNodes.find((n) => n.id === 'test:vitest')?.args.includes('--scope=web'));
 
@@ -253,27 +257,54 @@ test('Check 6: run-verify-pipeline scopes E2E & Vitest strictly by dependency to
 
   const pServerOnly = planChangedVerification(['apps/server/src/v3-app.ts']);
   assert.equal(pServerOnly.e2eMode, 'all');
-  assert.equal(pServerOnly.runVitest, false);
+  assert.equal(pServerOnly.runVitest || pServerOnly.runStatechart, false);
   assert.equal(pServerOnly.vitestScope, 'none');
 
   const pTargeted = planChangedVerification(['tests/e2e/shared-content.test.mjs']);
   assert.equal(pTargeted.e2eMode, 'targeted');
-  assert.equal(pTargeted.runTypecheck || pTargeted.runVitest, false);
+  assert.equal(pTargeted.runTypecheck || pTargeted.runVitest || pTargeted.runStatechart, false);
   assert.deepEqual(pTargeted.e2eFiles, ['tests/e2e/shared-content.test.mjs']);
 
   const pOrphan = planChangedVerification(['tests/release/portal-readiness.test.mjs']);
-  assert.equal(pOrphan.runUnit && !pOrphan.runTypecheck && !pOrphan.runVitest, true);
+  assert.equal(pOrphan.runUnit && !pOrphan.runTypecheck && !pOrphan.runVitest && !pOrphan.runStatechart, true);
 
   const pKernel = planChangedVerification(['packages/kernel-core/src/jcs.ts'], { baseRef: 'HEAD~1' });
   assert.equal(pKernel.e2eMode, 'all');
-  assert.equal(pKernel.runTypecheck && pKernel.runModels && pKernel.runUnit && pKernel.runVitest && pKernel.vitestScope === 'web', true);
+  assert.equal(pKernel.runTypecheck && pKernel.runModels && pKernel.runUnit && pKernel.runVitest && pKernel.vitestScope === 'web' && !pKernel.runStatechart, true);
   assert.equal(pKernel.vitestChangedArg, '--changed=HEAD~1');
+
+  assert.ok(STATECHART_IMPACT_GLOBS.length >= 10);
+  for (const guardedPath of [
+    'apps/server/src/formal-ai-task-service.ts',
+    'apps/server/src/ai-policy-service.ts',
+    'packages/contract/src/student-ai.ts',
+    'packages/authority-store/src/recovery-coordinator.ts',
+    'apps/web/src/lib/event-queue-core.ts',
+    'apps/web/src/portals/subject-scope.ts',
+    'apps/web/src/portals/clients/scoped-event-outbox-client.ts',
+    'specs/statechart/cli.mjs',
+  ]) {
+    assert.equal(planChangedVerification([guardedPath]).runStatechart, true, `Expected runStatechart=true for ${guardedPath}`);
+  }
+  const pSkillOnly = planChangedVerification(['skills/verify-ownclass-statecharts/SKILL.md']);
+  assert.equal(pSkillOnly.runStatechart && pSkillOnly.runUnit && !pSkillOnly.runTypecheck && !pSkillOnly.runVitest && pSkillOnly.e2eMode === 'none', true);
+  const { nodes: skillNodes } = await buildChangedDagNodes(pSkillOnly, { cwd: REPO_ROOT, bail: true, concurrency: 2 });
+  const scChangedNode = skillNodes.find((n) => n.id === 'gate:statechart');
+  assert.ok(scChangedNode && skillNodes.some((n) => n.id === 'test:unit:nobuild'));
+  assert.equal(scChangedNode.tier, 0);
+  assert.equal(scChangedNode.slots, 1);
+  assert.deepEqual(scChangedNode.deps, []);
 
   const pInk = planChangedVerification(['apps/web/src/features/ink/Canvas.tsx'], { withBrowser: false });
   assert.equal(pInk.browserHintCommand, 'npm run test:browser');
 
   const { nodes: fullNodes } = await buildFullDagNodes({ cwd: REPO_ROOT, withBrowser: false, bail: true, cleanBuild: false, concurrency: 2 });
   assert.deepEqual(fullNodes.find((n) => n.id === 'fast-typecheck')?.deps, ['fast-build']);
+  const scFullNode = fullNodes.find((n) => n.id === 'gate:statechart');
+  assert.ok(scFullNode, 'buildFullDagNodes must mount gate:statechart');
+  assert.equal(scFullNode.tier, 0);
+  assert.equal(scFullNode.slots, 1);
+  assert.deepEqual(scFullNode.deps, []);
 
   const streamRes = await executeDag([
     { id: 'fast-build', tier: 0, priority: 0, slots: 1, deps: [], cmd: process.execPath, args: ['-e', 'setTimeout(()=>process.exit(0), 40)'] },

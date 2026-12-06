@@ -26,6 +26,13 @@ const BROWSER_IMPACT_GLOBS = [
 const UNIT_IMPACT_GLOBS = [
   'packages/**/tests/*.test.mjs', 'specs/tests/*.test.mjs', 'tests/{auth,dst,recovery,redteam,shadow,tck,release}/**',
   'tests/benchmark-baseline.test.mjs', 'examples/**/*.test.mjs', 'scripts/run-unit-nobuild.mjs',
+  'skills/verify-ownclass-statecharts/**',
+];
+export const STATECHART_IMPACT_GLOBS = [
+  'apps/server/src/formal-ai-task-*.ts', 'apps/server/src/ai-policy-service.ts', 'apps/server/src/student-ai-*.ts',
+  'packages/contract/src/student-ai.ts', 'packages/authority-store/**', 'apps/web/src/lib/event-queue-core.ts',
+  'apps/web/src/portals/subject-scope.ts', 'apps/web/src/portals/clients/scoped-event-outbox-client.ts',
+  'specs/statechart/**', 'skills/verify-ownclass-statecharts/**',
 ];
 export const WEB_ALLOWED_PACKAGE_PREFIXES = [
   'packages/kernel-core', 'packages/contract', 'packages/grading', 'packages/md-dsl',
@@ -188,6 +195,7 @@ export function planChangedVerification(changedFiles, opts = {}) {
   const targetedE2eFiles = files.filter((f) => /^tests\/e2e\/[^/]+\.test\.mjs$/.test(f) && !browserSet.has(f));
   const e2eMode = broadE2eHit ? 'all' : targetedE2eFiles.length > 0 ? 'targeted' : 'none';
   const kernelOrSpecsHit = files.some((f) => (!isPkgOrSpecTestFile(f) && (f.startsWith('packages/kernel-core/') || f.startsWith('packages/kernel-runtime/'))) || f.startsWith('specs/'));
+  const statechartHit = files.some((f) => matchesAnyGlob(f, STATECHART_IMPACT_GLOBS));
   const unitPkgSourceHit = files.some((f) =>
     !isPkgOrSpecTestFile(f) &&
     (/^packages\/(?:better-sqlite3|kernel-core|kernel-runtime|ownclass-plugins|ownclass-web-sdk|workspace-shell|authority-store|annotation-store|cognitive-core|kits\/[^/]+)\//.test(f) || f.startsWith('examples/')),
@@ -201,7 +209,7 @@ export function planChangedVerification(changedFiles, opts = {}) {
   const browserAffected = browserMatchedFiles.length > 0;
   return {
     files, runFastGuard: true, runFastBuild: true, runTypecheck, runTestGates: gatesHit, runModels: kernelOrSpecsHit,
-    runUnit: unitTestHit, runVitest, vitestScope, externalHit,
+    runStatechart: statechartHit, runUnit: unitTestHit, runVitest, vitestScope, externalHit,
     vitestChangedArg: opts.baseRef ? `--changed=${opts.baseRef}` : '--changed',
     e2eMode, e2eFiles: e2eMode === 'targeted' ? targetedE2eFiles : [],
     browserAffected, browserMatchedFiles, runBrowser: Boolean(opts.withBrowser && browserAffected),
@@ -254,7 +262,12 @@ async function assembleDagNodes(spec, opts) {
     if (gateFiles.length > 0) nodes.push(makeNode('test:gates', 0, 2, 1, [], process.execPath, ['--test', ...gateFiles]));
   }
   if (spec.runModels) nodes.push(makeNode('gate:models', 0, 3, 1, [], process.execPath, [path.join(opts.cwd, 'specs', 'verify-models.mjs')]));
-  if (spec.runTypecheck) nodes.push(makeNode('fast-typecheck', 1, 4, budget.halfSlots, ['fast-build'], process.execPath, [path.join(opts.cwd, 'scripts', 'fast-typecheck.mjs'), `--cwd=${opts.cwd}`, `--concurrency=${budget.buildChildWorkers}`]));
+  if (spec.runStatechart) {
+    nodes.push(makeNode('gate:statechart', 0, 4, 1, [], process.execPath, [
+      '--disable-warning=ExperimentalWarning', '--experimental-transform-types', path.join(opts.cwd, 'specs', 'statechart', 'cli.mjs'), '--regression',
+    ]));
+  }
+  if (spec.runTypecheck) nodes.push(makeNode('fast-typecheck', 1, 5, budget.halfSlots, ['fast-build'], process.execPath, [path.join(opts.cwd, 'scripts', 'fast-typecheck.mjs'), `--cwd=${opts.cwd}`, `--concurrency=${budget.buildChildWorkers}`]));
   if (spec.runVitest) nodes.push(buildVitestNode(opts.cwd, budget, opts, spec.vitestChangedArg || '', spec.files ?? [], spec.vitestScope || 'all'));
   if (spec.e2eMode !== 'none') {
     const e2eNode = buildE2eNode(opts.cwd, budget, opts, e2eContract, spec.e2eMode === 'targeted' ? spec.e2eFiles : null);
@@ -271,7 +284,7 @@ async function assembleDagNodes(spec, opts) {
   return { nodes, budget };
 }
 
-export const buildFullDagNodes = (opts) => assembleDagNodes({ runTestGates: true, runModels: true, runTypecheck: true, runUnit: true, runVitest: true, vitestScope: 'all', vitestChangedArg: '', e2eMode: 'all', runBrowser: Boolean(opts.withBrowser) }, opts);
+export const buildFullDagNodes = (opts) => assembleDagNodes({ runTestGates: true, runModels: true, runStatechart: true, runTypecheck: true, runUnit: true, runVitest: true, vitestScope: 'all', vitestChangedArg: '', e2eMode: 'all', runBrowser: Boolean(opts.withBrowser) }, opts);
 export const buildChangedDagNodes = (plan, opts) => assembleDagNodes(plan, opts);
 
 export function validateDag(nodes) {
