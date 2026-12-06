@@ -7,7 +7,7 @@ import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { sharedMemoSchema, studentListDataSchema, studentUpdateRequestSchema } from '@tutor/contract';
 import { decryptSecret, encryptSecret, publicStudentId, toUuidLike } from './host-crypto-primitives.js';
 import { readHostMemoMetadata } from './host-memo-store.js';
-import { ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
+import { ensureOuterSchema, ensureStageCSchema, getKvPref, resolveNamespaceStudentId, setKvPref } from './host-stagec-kv.js';
 import { projectNamespaceRuns } from './kernel-read-projections.js';
 import { readHostMemoPresentation } from './memo-media-service.js';
 import { hashHostPassword } from './password-auth.js';
@@ -25,6 +25,17 @@ const studentCreateSchema = z.object({
   note: z.string().max(500).nullable().optional(),
 });
 
+const studentRowSchema = z.object({
+  student_id: z.string(),
+  display_name: z.string(),
+  created_at: z.string(),
+});
+
+const studentNameRowSchema = z.object({
+  student_id: z.string(),
+  display_name: z.string(),
+});
+
 const sharedMemoListQuerySchema = z.object({ cursor: z.string().min(1).max(512).optional() }).strict();
 
 const sharedMemoListCursorSchema = z
@@ -34,8 +45,6 @@ const sharedMemoListCursorSchema = z
   })
   .strict();
 type SharedMemoListCursor = z.infer<typeof sharedMemoListCursorSchema>;
-
-const sharedMemoStudentRowSchema = z.object({ student_id: z.string().min(1) }).strict();
 
 const sharedTextMemoRowSchema = z
   .object({
@@ -82,6 +91,7 @@ function formatTeacherStudent(
   namespaceId: string,
   r: { student_id: string; display_name: string; created_at: string },
 ) {
+  ensureOuterSchema(db);
   const meta = getKvPref<{
     loginName?: string;
     note?: string | null;
@@ -91,14 +101,9 @@ function formatTeacherStudent(
     linkTokenEnc?: string;
   }>(db, namespaceId, r.student_id, 'student_meta', {});
   const legacyLoginName = getKvPref<string | null>(db, namespaceId, r.student_id, 'login_name', null);
-  let hasPw = false;
-  try {
-    hasPw = Boolean(
-      db.prepare('SELECT 1 FROM host_student_passwords WHERE student_id = ? AND namespace_id = ?').get(r.student_id, namespaceId),
-    );
-  } catch {
-    /* Table may not exist before first password write. */
-  }
+  const hasPw = Boolean(
+    db.prepare('SELECT 1 FROM host_student_passwords WHERE student_id = ? AND namespace_id = ?').get(r.student_id, namespaceId),
+  );
   const linkToken = meta.linkTokenEnc ? (decryptSecret(meta.linkTokenEnc) ?? '') : '';
   return {
     id: publicStudentId(r.student_id),
@@ -149,9 +154,13 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
     const db = getDb();
     ensureStageCSchema(db);
     const includeArchived = c.req.query('includeArchived') === 'true';
-    const rows = db
-      .prepare('SELECT student_id, display_name, created_at FROM host_students WHERE namespace_id = ? ORDER BY created_at DESC')
-      .all(auth.namespaceId) as Array<{ student_id: string; display_name: string; created_at: string }>;
+    const rows = z
+      .array(studentRowSchema)
+      .parse(
+        db
+          .prepare('SELECT student_id, display_name, created_at FROM host_students WHERE namespace_id = ? ORDER BY created_at DESC')
+          .all(auth.namespaceId),
+      );
     const projection = await projectNamespaceRuns(handle, db, auth.actor);
     const hasLessonSources = Boolean(
       db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_course_attempt_sources'").get(),
@@ -214,14 +223,8 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
     }
     const db = getDb();
     ensureStageCSchema(db);
-    const requestedStudentId = c.req.param('studentId');
-    const students = z.array(sharedMemoStudentRowSchema).parse(
-      db.prepare('SELECT student_id FROM host_students WHERE namespace_id = ?').all(auth.namespaceId),
-    );
-    const student = students.find(
-      (candidate) => candidate.student_id === requestedStudentId || publicStudentId(candidate.student_id) === requestedStudentId,
-    );
-    if (student === undefined) {
+    const sid = resolveNamespaceStudentId(db, auth.namespaceId, c.req.param('studentId'));
+    if (!sid) {
       return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
     }
 
@@ -263,7 +266,7 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
         )
         .all(
           auth.namespaceId,
-          student.student_id,
+          sid,
           auth.principalId,
           cursor?.sharedAt ?? null,
           cursor?.sharedAt ?? null,
@@ -361,56 +364,64 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
     const changes = parsed.data;
     const db = getDb();
     ensureStageCSchema(db);
-    const sid = c.req.param('id');
-    const row = z
-      .object({ student_id: z.string(), display_name: z.string(), created_at: z.string() })
-      .optional()
-      .parse(
-        db
-          .prepare('SELECT student_id, display_name, created_at FROM host_students WHERE student_id = ? AND namespace_id = ?')
-          .get(sid, auth.namespaceId),
-      );
-    if (!row) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
     const nowIso = clock.nowIso();
-    const nextDisplayName = changes.displayName ?? row.display_name;
-    const applied = db
-      .transaction(() => {
-        if (changes.loginName !== undefined) {
-          const collision = db
-            .prepare('SELECT 1 FROM host_student_passwords WHERE namespace_id = ? AND login_name = ? AND student_id <> ?')
-            .get(auth.namespaceId, changes.loginName, sid);
-          if (collision) return false;
-        }
-        db.prepare('UPDATE host_students SET display_name = ? WHERE student_id = ? AND namespace_id = ?').run(
-          nextDisplayName,
-          sid,
-          auth.namespaceId,
-        );
-        const meta = getKvPref<Record<string, unknown>>(db, auth.namespaceId, sid, 'student_meta', {});
-        if (changes.loginName !== undefined) {
-          db.prepare('UPDATE host_student_passwords SET login_name = ?, updated_at = ? WHERE student_id = ? AND namespace_id = ?').run(
-            changes.loginName,
-            nowIso,
+    const requestedId = c.req.param('id');
+    const outcome = db
+      .transaction(
+        ():
+          | { readonly kind: 'missing' }
+          | { readonly kind: 'login_taken' }
+          | { readonly kind: 'updated'; readonly data: ReturnType<typeof formatTeacherStudent> } => {
+          const sid = resolveNamespaceStudentId(db, auth.namespaceId, requestedId);
+          const row = sid
+            ? studentRowSchema
+                .optional()
+                .parse(
+                  db
+                    .prepare('SELECT student_id, display_name, created_at FROM host_students WHERE student_id = ? AND namespace_id = ?')
+                    .get(sid, auth.namespaceId),
+                )
+            : undefined;
+          if (!sid || !row) return { kind: 'missing' };
+          if (changes.loginName !== undefined) {
+            const collision = db
+              .prepare('SELECT 1 FROM host_student_passwords WHERE namespace_id = ? AND login_name = ? AND student_id <> ?')
+              .get(auth.namespaceId, changes.loginName, sid);
+            if (collision) return { kind: 'login_taken' };
+          }
+          const nextDisplayName = changes.displayName ?? row.display_name;
+          db.prepare('UPDATE host_students SET display_name = ? WHERE student_id = ? AND namespace_id = ?').run(
+            nextDisplayName,
             sid,
             auth.namespaceId,
           );
-          meta['loginName'] = changes.loginName;
-          setKvPref(db, auth.namespaceId, sid, 'login_name', changes.loginName, nowIso);
-        }
-        if (changes.linkEnabled !== undefined) meta['linkEnabled'] = changes.linkEnabled;
-        if (changes.passwordEnabled !== undefined) meta['passwordEnabled'] = changes.passwordEnabled;
-        if (changes.archived !== undefined) meta['archived'] = changes.archived;
-        if (changes.note !== undefined) meta['note'] = changes.note || null;
-        setKvPref(db, auth.namespaceId, sid, 'student_meta', meta, nowIso);
-        const settings = readStudentLoginSettings(db, auth.namespaceId, sid);
-        if (!settings || settings.archived || (!settings.linkEnabled && !settings.passwordEnabled)) {
-          sessionStore.revokeBySubject('student', sid);
-        }
-        return true;
-      })
+          const meta = getKvPref<Record<string, unknown>>(db, auth.namespaceId, sid, 'student_meta', {});
+          if (changes.loginName !== undefined) {
+            db.prepare('UPDATE host_student_passwords SET login_name = ?, updated_at = ? WHERE student_id = ? AND namespace_id = ?').run(
+              changes.loginName,
+              nowIso,
+              sid,
+              auth.namespaceId,
+            );
+            meta['loginName'] = changes.loginName;
+            setKvPref(db, auth.namespaceId, sid, 'login_name', changes.loginName, nowIso);
+          }
+          if (changes.linkEnabled !== undefined) meta['linkEnabled'] = changes.linkEnabled;
+          if (changes.passwordEnabled !== undefined) meta['passwordEnabled'] = changes.passwordEnabled;
+          if (changes.archived !== undefined) meta['archived'] = changes.archived;
+          if (changes.note !== undefined) meta['note'] = changes.note || null;
+          setKvPref(db, auth.namespaceId, sid, 'student_meta', meta, nowIso);
+          const settings = readStudentLoginSettings(db, auth.namespaceId, sid);
+          if (!settings || settings.archived || (!settings.linkEnabled && !settings.passwordEnabled)) {
+            sessionStore.revokeBySubject('student', sid);
+          }
+          return { kind: 'updated', data: formatTeacherStudent(db, auth.namespaceId, { ...row, display_name: nextDisplayName }) };
+        },
+      )
       .immediate();
-    if (!applied) return c.json({ ok: false, error: 'LOGIN_NAME_TAKEN', message: '登录名已存在。' }, 409);
-    return c.json({ ok: true, data: formatTeacherStudent(db, auth.namespaceId, { ...row, display_name: nextDisplayName }) });
+    if (outcome.kind === 'missing') return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
+    if (outcome.kind === 'login_taken') return c.json({ ok: false, error: 'LOGIN_NAME_TAKEN', message: '登录名已存在。' }, 409);
+    return c.json({ ok: true, data: outcome.data });
   });
 
   app.post('/api/teacher/students/:id/reset-link', (c) => {
@@ -418,18 +429,28 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
     ensureStageCSchema(db);
-    const sid = c.req.param('id');
+    const requestedId = c.req.param('id');
     const loginToken = `stulnk_${crypto.randomBytes(18).toString('hex')}`;
+    const linkTokenEnc = encryptSecret(loginToken);
+    const tokenHash = sha256Hex(loginToken);
     const nowIso = clock.nowIso();
     const expiresAt = new Date(Date.parse(nowIso) + 30 * 24 * 3600 * 1000).toISOString();
-    const res = db
-      .prepare('UPDATE host_students SET login_token_hash = ?, login_token_expires_at = ? WHERE student_id = ? AND namespace_id = ?')
-      .run(sha256Hex(loginToken), expiresAt, sid, auth.namespaceId);
-    if (res.changes === 0) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
-    const meta = getKvPref<Record<string, unknown>>(db, auth.namespaceId, sid, 'student_meta', {});
-    meta['linkTokenEnc'] = encryptSecret(loginToken);
-    setKvPref(db, auth.namespaceId, sid, 'student_meta', meta, nowIso);
-    sessionStore.revokeBySubject('student', sid);
+    const updated = db
+      .transaction(() => {
+        const sid = resolveNamespaceStudentId(db, auth.namespaceId, requestedId);
+        if (!sid) return false;
+        const res = db
+          .prepare('UPDATE host_students SET login_token_hash = ?, login_token_expires_at = ? WHERE student_id = ? AND namespace_id = ?')
+          .run(tokenHash, expiresAt, sid, auth.namespaceId);
+        if (res.changes === 0) return false;
+        const meta = getKvPref<Record<string, unknown>>(db, auth.namespaceId, sid, 'student_meta', {});
+        meta['linkTokenEnc'] = linkTokenEnc;
+        setKvPref(db, auth.namespaceId, sid, 'student_meta', meta, nowIso);
+        sessionStore.revokeBySubject('student', sid);
+        return true;
+      })
+      .immediate();
+    if (!updated) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
     return c.json({ ok: true, data: { linkToken: loginToken } });
   });
 
@@ -437,44 +458,76 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     let customPassword: string | undefined;
-    const ct = (c.req.header('content-type') ?? '').toLowerCase();
-    if (ct.includes('application/json')) {
+    const ct = (c.req.header('content-type') ?? '').trim().toLowerCase();
+    if (ct.length === 0) {
+      const raw = await c.req.raw.arrayBuffer();
+      if (raw.byteLength > 0) {
+        return c.json({ ok: false, error: 'VALIDATION_FAILED', message: 'Content-Type must be application/json.' }, 415);
+      }
+    } else {
       const body = await readJsonBounded(c.req.raw);
-      if (body.ok && typeof body.data['password'] === 'string' && body.data['password'].length >= 6) {
-        customPassword = body.data['password'];
+      if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
+      const rawPw = body.data['password'];
+      if (rawPw !== undefined) {
+        if (typeof rawPw !== 'string' || rawPw.length < 6 || rawPw.length > 128) {
+          return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '密码长度须为 6～128 个字符。' }, 400);
+        }
+        customPassword = rawPw;
       }
     }
-    const password = customPassword ?? crypto.randomBytes(6).toString('hex');
     const db = getDb();
     ensureStageCSchema(db);
-    const sid = c.req.param('id');
-    const stu = db
-      .prepare('SELECT student_id, display_name FROM host_students WHERE student_id = ? AND namespace_id = ?')
-      .get(sid, auth.namespaceId) as { student_id: string; display_name: string } | undefined;
-    if (!stu) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
-    const meta = getKvPref<Record<string, unknown>>(db, auth.namespaceId, sid, 'student_meta', {});
-    const loginName =
-      typeof meta['loginName'] === 'string' && meta['loginName']
-        ? meta['loginName']
-        : getKvPref<string>(db, auth.namespaceId, sid, 'login_name', stu.display_name);
+    const requestedId = c.req.param('id');
+    if (!resolveNamespaceStudentId(db, auth.namespaceId, requestedId)) {
+      return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
+    }
+    const password = customPassword ?? crypto.randomBytes(6).toString('hex');
     const salt = crypto.randomBytes(16).toString('hex');
     const pwHash = hashHostPassword(password, salt);
     const nowIso = clock.nowIso();
     try {
-      db.prepare(
-        `INSERT INTO host_student_passwords (student_id, namespace_id, login_name, password_salt, password_hash, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(student_id) DO UPDATE SET login_name = excluded.login_name, password_salt = excluded.password_salt, password_hash = excluded.password_hash, updated_at = excluded.updated_at`,
-      ).run(sid, auth.namespaceId, loginName, salt, pwHash, nowIso);
+      const outcome = db
+        .transaction(
+          ():
+            | { readonly kind: 'missing' }
+            | { readonly kind: 'ok'; readonly loginName: string } => {
+            const sid = resolveNamespaceStudentId(db, auth.namespaceId, requestedId);
+            const stu = sid
+              ? studentNameRowSchema
+                  .optional()
+                  .parse(
+                    db
+                      .prepare('SELECT student_id, display_name FROM host_students WHERE student_id = ? AND namespace_id = ?')
+                      .get(sid, auth.namespaceId),
+                  )
+              : undefined;
+            if (!sid || !stu) return { kind: 'missing' };
+            const meta = getKvPref<Record<string, unknown>>(db, auth.namespaceId, sid, 'student_meta', {});
+            const loginName =
+              typeof meta['loginName'] === 'string' && meta['loginName']
+                ? meta['loginName']
+                : getKvPref<string>(db, auth.namespaceId, sid, 'login_name', stu.display_name);
+            db.prepare(
+              `INSERT INTO host_student_passwords (student_id, namespace_id, login_name, password_salt, password_hash, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(student_id) DO UPDATE SET login_name = excluded.login_name, password_salt = excluded.password_salt, password_hash = excluded.password_hash, updated_at = excluded.updated_at`,
+            ).run(sid, auth.namespaceId, loginName, salt, pwHash, nowIso);
+            meta['passwordEnabled'] = true;
+            setKvPref(db, auth.namespaceId, sid, 'student_meta', meta, nowIso);
+            sessionStore.revokeBySubject('student', sid);
+            return { kind: 'ok', loginName };
+          },
+        )
+        .immediate();
+      if (outcome.kind === 'missing') {
+        return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
+      }
+      return c.json({ ok: true, data: { loginName: outcome.loginName, password } });
     } catch (err) {
       if (err instanceof Error && err.message.includes('UNIQUE')) {
         return c.json({ ok: false, error: 'LOGIN_NAME_TAKEN', message: '该学生登录名已被占用，请先修改登录名后再重置密码。' }, 409);
       }
       throw err;
     }
-    meta['passwordEnabled'] = true;
-    setKvPref(db, auth.namespaceId, sid, 'student_meta', meta, nowIso);
-    sessionStore.revokeBySubject('student', sid);
-    return c.json({ ok: true, data: { loginName, password } });
   });
 }
