@@ -11,7 +11,7 @@ import {
 } from '@tutor/contract';
 import { analyzeLectureStructure, processor } from '@tutor/md-dsl';
 import { z } from 'zod';
-import { formalAiTaskRecordSchema } from './formal-ai-task-service.js';
+import { formalAiTaskRecordSchema } from './formal-ai-task-context.js';
 import { publicStudentId } from './host-crypto-primitives.js';
 import { ensureLectureEventSchema } from './lecture-event-routes.js';
 
@@ -20,7 +20,7 @@ type AnalyticsLectureReadingMap = z.infer<typeof analyticsLectureReadingMapSchem
 const FOLD_DIRECTIVE_NAMES = new Set(['hint', 'solution', 'fold']);
 
 /** 讲义阅读地图行为推断阈值（全部为时间代理的行为推断，非注意力测量） */
-export const TRACE_THRESHOLDS = {
+const TRACE_THRESHOLDS = {
   charsPerSec: 5,
   mathOrMediaBonusSec: 3,
   minSectionExpectedSec: 5,
@@ -126,7 +126,7 @@ function parseLectureMapSkeleton(markdown: string) {
           sectionBonus[currentSection] = (sectionBonus[currentSection] ?? 0) + 1;
           continue;
         }
-        if ((child.type === 'text' || child.type === 'code' || child.type === 'inlineCode') && typeof child.value === 'string') {
+        if ((child.type === 'text' || curHasTextValue(child)) && typeof child.value === 'string') {
           sectionChars[currentSection] = (sectionChars[currentSection] ?? 0) + child.value.replace(/\s+/g, '').length;
         }
       }
@@ -146,6 +146,10 @@ function parseLectureMapSkeleton(markdown: string) {
     })),
     steps: structure.steps,
   };
+}
+
+function curHasTextValue(node: AstNodeLike): boolean {
+  return node.type === 'code' || node.type === 'inlineCode';
 }
 
 function medianOfSortedOrUnsorted(values: readonly number[]): number | null {
@@ -181,7 +185,7 @@ function normalizeLectureEvents(events: readonly LectureEvent[]): NormalizedEven
     .map((item) => item.ev);
 }
 
-export function computeLectureReadingMap(
+function computeLectureReadingMap(
   markdown: string,
   currentUpdatedAt: string,
   rawEvents: readonly LectureEvent[],

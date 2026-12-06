@@ -1,17 +1,18 @@
 import type Database from 'better-sqlite3';
+import { z } from 'zod';
 import type { ActorContext, CompiledSpec, DeliveryFact, FactId, ObjectiveId, ObservationFact, ProjectedView, PublicContentItem, RunId, SlotId, VerdictFact, VerdictOutcome } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { orderingAnswersSchema, questionPublicSchema, releasedKernelReviewSchema, selfReviewRecordSchema, type QuestionAnswers, type TeacherMark } from '@tutor/contract';
 import { effectiveOrderingQuestion, frozenOrderingReview, isOrderingQuestion } from './ordering-review-policy.js';
 
-export interface TeacherManualTargetGroup {
+interface TeacherManualTargetGroup {
   readonly unitId: string;
   readonly objectiveId?: ObjectiveId;
   readonly latestCasRevision: number;
   readonly activeManualFactIds: readonly FactId[];
 }
 
-export interface TeacherSlotManualState {
+interface TeacherSlotManualState {
   readonly defaultUnitId: string;
   readonly defaultUnitLatestCasRevision: number;
   readonly manualTargets: readonly TeacherManualTargetGroup[];
@@ -20,15 +21,23 @@ export interface TeacherSlotManualState {
   readonly hasAutoVerdict: boolean;
 }
 
+const hostAttemptSettlementRowSchema = z.object({
+  submitted_at: z.string().nullable(),
+});
+
 export function isRunSettled(
   db: Database.Database,
   namespaceId: string,
   runId: RunId,
   view: ProjectedView,
 ): boolean {
-  const hostRow = db
-    .prepare('SELECT submitted_at FROM host_learning_attempts WHERE namespace_id = ? AND run_id = ?')
-    .get(namespaceId, runId) as { readonly submitted_at: string | null } | undefined;
+  const hostRow = hostAttemptSettlementRowSchema
+    .optional()
+    .parse(
+      db
+        .prepare('SELECT submitted_at FROM host_learning_attempts WHERE namespace_id = ? AND run_id = ?')
+        .get(namespaceId, runId),
+    );
   if (hostRow !== undefined) return hostRow.submitted_at !== null;
   return (
     view.runCompleted === true &&

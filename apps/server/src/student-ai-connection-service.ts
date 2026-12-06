@@ -342,24 +342,27 @@ export function mountStudentAiConnectionRoutes(deps: MountStudentAiConnectionDep
       }
     }
 
-    if (isDefault) {
-      clearDefaultStudentAiConnections(db, auth.namespaceId, auth.principalId, id, nowIso);
-    }
-    db.prepare(
-      `INSERT INTO host_student_ai_connections
-       (id, namespace_id, student_id, label, base_url, model_name, api_key_ciphertext, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      storedRow.id,
-      auth.namespaceId,
-      auth.principalId,
-      storedRow.label,
-      storedRow.base_url,
-      storedRow.model_name,
-      storedRow.api_key_ciphertext,
-      storedRow.created_at,
-      storedRow.updated_at,
-    );
+    db.transaction(() => {
+      if (isDefault) {
+        clearDefaultStudentAiConnections(db, auth.namespaceId, auth.principalId, id, nowIso);
+      }
+      db.prepare(
+        `INSERT INTO host_student_ai_connections
+         (id, namespace_id, student_id, label, base_url, model_name, api_key_ciphertext, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        storedRow.id,
+        auth.namespaceId,
+        auth.principalId,
+        storedRow.label,
+        storedRow.base_url,
+        storedRow.model_name,
+        storedRow.api_key_ciphertext,
+        storedRow.created_at,
+        storedRow.updated_at,
+      );
+    }).immediate();
+
     const data: AiConnectionCreateData = {
       connection: projectStoredAiConnection(storedRow),
       credential,
@@ -490,130 +493,153 @@ export function mountStudentAiConnectionRoutes(deps: MountStudentAiConnectionDep
 
     const db = getDb();
     ensureStudentAiSchema(db);
-    const row = readOwnedAiConnection(db, auth.namespaceId, auth.principalId, c.req.param('id'));
-    if (!row) {
-      return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 连接不存在。' }, 404);
-    }
-    const storedChannel = storedAiConnectionChannel(row);
-    if (parsed.data.channel !== storedChannel) {
-      return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '连接类型不可修改。' }, 400);
-    }
+    const targetId = c.req.param('id');
+    type PatchOutcome =
+      | { readonly ok: true; readonly data: AiConnectionPatchData }
+      | { readonly ok: false; readonly status: 400 | 404; readonly error: string; readonly message: string };
 
-    const currentMeta = parseStoredAiConnectionMeta(row);
-    const nowIso = clock.nowIso();
-    let nextRow: StoredAiConnectionRow;
-    let credential: AiConnectionPatchData['credential'] = null;
-
-    switch (parsed.data.channel) {
-      case 'inapp': {
-        const baseUrl = parsed.data.baseUrl ?? row.base_url;
-        if (!isAllowedHttpsUrl(baseUrl)) {
-          return c.json(
-            { ok: false, error: 'VALIDATION_ERROR', message: 'baseUrl must be a public https:// URL.' },
-            400,
-          );
+    const outcome = db
+      .transaction((): PatchOutcome => {
+        const row = readOwnedAiConnection(db, auth.namespaceId, auth.principalId, targetId);
+        if (!row) {
+          return { ok: false, status: 404, error: 'NOT_FOUND', message: 'AI 连接不存在。' };
         }
-        if (
-          parsed.data.baseUrl !== undefined &&
-          !sameDiagnosticBaseUrl(baseUrl, row.base_url) &&
-          parsed.data.apiKey === undefined
-        ) {
-          return c.json({ ok: false, error: 'AI_CONNECTION_INVALID', message: '接口地址已更改，请重新填写 API Key。' }, 400);
+        const storedChannel = storedAiConnectionChannel(row);
+        if (parsed.data.channel !== storedChannel) {
+          return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '连接类型不可修改。' };
         }
-        const model = parsed.data.model ?? row.model_name;
-        const imageCapability = parsed.data.imageCapability ?? currentMeta.imageCapability ?? 'unknown';
-        const isDefault = parsed.data.isDefault ?? currentMeta.isDefault ?? false;
-        const connectionChanged =
-          baseUrl !== row.base_url ||
-          model !== row.model_name ||
-          parsed.data.apiKey !== undefined ||
-          imageCapability !== (currentMeta.imageCapability ?? 'unknown');
-        const keyFingerprint =
-          parsed.data.apiKey === undefined
-            ? currentMeta.keyFingerprint ?? '********'
-            : crypto.createHash('sha256').update(parsed.data.apiKey).digest('hex').slice(0, 8);
-        nextRow = {
-          ...row,
-          label: JSON.stringify({
-            channel: 'inapp',
-            keyFingerprint,
-            imageCapability,
-            isDefault,
-            verifyStatus: connectionChanged ? 'unverified' : currentMeta.verifyStatus ?? 'unverified',
-            verifiedAt: connectionChanged ? null : currentMeta.verifiedAt ?? null,
-          }),
-          base_url: baseUrl,
-          model_name: model,
-          api_key_ciphertext:
-            parsed.data.apiKey === undefined ? row.api_key_ciphertext : encryptSecret(parsed.data.apiKey),
-          updated_at: nowIso,
-        };
-        break;
-      }
-      case 'mcp': {
-        const resetToken = parsed.data.resetToken === true;
-        const token = resetToken
-          ? `stai_${crypto.randomBytes(AI_MCP_TOKEN_BYTES).toString('base64url')}`
-          : null;
-        nextRow = {
-          ...row,
-          model_name: JSON.stringify({
-            channel: 'mcp',
-            tokenFingerprint:
-              token === null
-                ? currentMeta.tokenFingerprint ?? '********'
-                : crypto.createHash('sha256').update(token).digest('hex').slice(0, 8),
-            liveContextEnabled: parsed.data.liveContextEnabled ?? currentMeta.liveContextEnabled ?? false,
-            isDefault: parsed.data.isDefault ?? currentMeta.isDefault ?? false,
-            verifyStatus: resetToken ? 'unverified' : currentMeta.verifyStatus ?? 'unverified',
-            verifiedAt: resetToken ? null : currentMeta.verifiedAt ?? null,
-          }),
-          api_key_ciphertext: token === null ? row.api_key_ciphertext : encryptSecret(token),
-          updated_at: nowIso,
-        };
-        if (token !== null) credential = { token };
-        break;
-      }
-      case 'link': {
-        nextRow = {
-          ...row,
-          model_name: JSON.stringify({
-            channel: 'link',
-            defaultValidHours: parsed.data.defaultValidHours ?? defaultValidHoursFromMeta(currentMeta),
-            isDefault: parsed.data.isDefault ?? currentMeta.isDefault ?? false,
-          }),
-          updated_at: nowIso,
-        };
-        break;
-      }
-      default: {
-        const _exhaustive: never = parsed.data;
-        throw new Error(`Unsupported AI connection patch: ${String(_exhaustive)}`);
-      }
-    }
 
-    if (parseStoredAiConnectionMeta(nextRow).isDefault === true) {
-      clearDefaultStudentAiConnections(db, auth.namespaceId, auth.principalId, nextRow.id, nowIso);
+        const currentMeta = parseStoredAiConnectionMeta(row);
+        const nowIso = clock.nowIso();
+        let nextRow: StoredAiConnectionRow;
+        let credential: AiConnectionPatchData['credential'] = null;
+
+        switch (parsed.data.channel) {
+          case 'inapp': {
+            const baseUrl = parsed.data.baseUrl ?? row.base_url;
+            if (!isAllowedHttpsUrl(baseUrl)) {
+              return {
+                ok: false,
+                status: 400,
+                error: 'VALIDATION_ERROR',
+                message: 'baseUrl must be a public https:// URL.',
+              };
+            }
+            if (
+              parsed.data.baseUrl !== undefined &&
+              !sameDiagnosticBaseUrl(baseUrl, row.base_url) &&
+              parsed.data.apiKey === undefined
+            ) {
+              return {
+                ok: false,
+                status: 400,
+                error: 'AI_CONNECTION_INVALID',
+                message: '接口地址已更改，请重新填写 API Key。',
+              };
+            }
+            const model = parsed.data.model ?? row.model_name;
+            const imageCapability = parsed.data.imageCapability ?? currentMeta.imageCapability ?? 'unknown';
+            const isDefault = parsed.data.isDefault ?? currentMeta.isDefault ?? false;
+            const connectionChanged =
+              baseUrl !== row.base_url ||
+              model !== row.model_name ||
+              parsed.data.apiKey !== undefined ||
+              imageCapability !== (currentMeta.imageCapability ?? 'unknown');
+            const keyFingerprint =
+              parsed.data.apiKey === undefined
+                ? currentMeta.keyFingerprint ?? '********'
+                : crypto.createHash('sha256').update(parsed.data.apiKey).digest('hex').slice(0, 8);
+            nextRow = {
+              ...row,
+              label: JSON.stringify({
+                channel: 'inapp',
+                keyFingerprint,
+                imageCapability,
+                isDefault,
+                verifyStatus: connectionChanged ? 'unverified' : currentMeta.verifyStatus ?? 'unverified',
+                verifiedAt: connectionChanged ? null : currentMeta.verifiedAt ?? null,
+              }),
+              base_url: baseUrl,
+              model_name: model,
+              api_key_ciphertext:
+                parsed.data.apiKey === undefined ? row.api_key_ciphertext : encryptSecret(parsed.data.apiKey),
+              updated_at: nowIso,
+            };
+            break;
+          }
+          case 'mcp': {
+            const resetToken = parsed.data.resetToken === true;
+            const token = resetToken
+              ? `stai_${crypto.randomBytes(AI_MCP_TOKEN_BYTES).toString('base64url')}`
+              : null;
+            nextRow = {
+              ...row,
+              model_name: JSON.stringify({
+                channel: 'mcp',
+                tokenFingerprint:
+                  token === null
+                    ? currentMeta.tokenFingerprint ?? '********'
+                    : crypto.createHash('sha256').update(token).digest('hex').slice(0, 8),
+                liveContextEnabled: parsed.data.liveContextEnabled ?? currentMeta.liveContextEnabled ?? false,
+                isDefault: parsed.data.isDefault ?? currentMeta.isDefault ?? false,
+                verifyStatus: resetToken ? 'unverified' : currentMeta.verifyStatus ?? 'unverified',
+                verifiedAt: resetToken ? null : currentMeta.verifiedAt ?? null,
+              }),
+              api_key_ciphertext: token === null ? row.api_key_ciphertext : encryptSecret(token),
+              updated_at: nowIso,
+            };
+            if (token !== null) credential = { token };
+            break;
+          }
+          case 'link': {
+            nextRow = {
+              ...row,
+              model_name: JSON.stringify({
+                channel: 'link',
+                defaultValidHours: parsed.data.defaultValidHours ?? defaultValidHoursFromMeta(currentMeta),
+                isDefault: parsed.data.isDefault ?? currentMeta.isDefault ?? false,
+              }),
+              updated_at: nowIso,
+            };
+            break;
+          }
+          default: {
+            const _exhaustive: never = parsed.data;
+            throw new Error(`Unsupported AI connection patch: ${String(_exhaustive)}`);
+          }
+        }
+
+        if (parseStoredAiConnectionMeta(nextRow).isDefault === true) {
+          clearDefaultStudentAiConnections(db, auth.namespaceId, auth.principalId, nextRow.id, nowIso);
+        }
+        db.prepare(
+          `UPDATE host_student_ai_connections
+           SET label = ?, base_url = ?, model_name = ?, api_key_ciphertext = ?, updated_at = ?
+           WHERE id = ? AND namespace_id = ? AND student_id = ?`,
+        ).run(
+          nextRow.label,
+          nextRow.base_url,
+          nextRow.model_name,
+          nextRow.api_key_ciphertext,
+          nextRow.updated_at,
+          nextRow.id,
+          auth.namespaceId,
+          auth.principalId,
+        );
+        return {
+          ok: true,
+          data: {
+            connection: projectStoredAiConnection(nextRow),
+            credential,
+          },
+        };
+      })
+      .immediate();
+
+    if (!outcome.ok) {
+      return c.json({ ok: false, error: outcome.error, message: outcome.message }, outcome.status);
     }
-    db.prepare(
-      `UPDATE host_student_ai_connections
-       SET label = ?, base_url = ?, model_name = ?, api_key_ciphertext = ?, updated_at = ?
-       WHERE id = ? AND namespace_id = ? AND student_id = ?`,
-    ).run(
-      nextRow.label,
-      nextRow.base_url,
-      nextRow.model_name,
-      nextRow.api_key_ciphertext,
-      nextRow.updated_at,
-      nextRow.id,
-      auth.namespaceId,
-      auth.principalId,
-    );
-    const data: AiConnectionPatchData = {
-      connection: projectStoredAiConnection(nextRow),
-      credential,
-    };
-    return c.json({ ok: true, data });
+    return c.json({ ok: true, data: outcome.data });
   });
 
   app.delete(`${connectionsPath}/:id`, (c) => {

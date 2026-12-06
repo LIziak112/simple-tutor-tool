@@ -73,7 +73,7 @@ export function sealScratchSnapshot(
 }
 
 /** Seal the scratch snapshot inside the SQLite transaction that persists its delivery. */
-export function stageNativeSubmissionScratch(
+function stageNativeSubmissionScratch(
   db: Database.Database, scope: Scope,
   command: Extract<KernelCommand, { kind: 'submit_delivery' }>,
   draft: { readonly revision: number; readonly draft: unknown } | undefined,

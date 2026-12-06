@@ -1127,3 +1127,290 @@ test('per-question material snapshot route returns JSON 404 and claimMcpTask omi
   const notFound = await f.req(f.studentCookie, `/api/student/ai/tasks/${task.id}/materials/0.png`, undefined, 404);
   assert.equal(notFound, undefined);
 });
+
+test('concurrent public share views, reply-open receipts, and idempotent follow-ups serialize without conflict', async (t) => {
+  const f = await fixture(t);
+  await f.req(f.studentCookie, '/api/student/ai/connections', { channel: 'link', defaultValidHours: 24 }, 201);
+  const mcpConn = await f.req(f.studentCookie, '/api/student/ai/connections', { channel: 'mcp', isDefault: true }, 201);
+
+  const linkTask = await f.req(
+    f.studentCookie,
+    '/api/student/ai/tasks',
+    { ...createRequest(f, randomUUID()), channel: 'link' },
+    201,
+  );
+  const sharePath = `/api/student/ai/tasks/${linkTask.id}/share`;
+  const receipt = await f.req(f.studentCookie, sharePath, { validHours: 24 });
+  const publicSharePath = new URL(receipt.ticketUrl).pathname;
+
+  const [shareViewA, shareViewB] = await Promise.all([
+    f.req('', publicSharePath),
+    f.req('', publicSharePath),
+  ]);
+  assert.equal(shareViewA.taskId, linkTask.id);
+  assert.equal(shareViewB.taskId, linkTask.id);
+  const shareStatus = await f.req(f.studentCookie, `${sharePath}/status`);
+  assert.equal(shareStatus.viewCount, 2);
+
+  const mcpTask = await f.req(f.studentCookie, '/api/student/ai/tasks', createRequest(f, randomUUID()), 201);
+  const service = f.formalService();
+  const claim = await service.claimMcpTask(f.actor, mcpTask.id, mcpConn.connection.id);
+  await service.submitMcpReply(
+    f.actor,
+    {
+      taskId: mcpTask.id,
+      leaseToken: claim.lease.leaseToken,
+      replyMarkdown: 'Step-by-step guidance.',
+    },
+    mcpConn.connection.id,
+  );
+
+  const [openA, openB] = await Promise.all([
+    f.req(f.studentCookie, `/api/student/ai/tasks/${mcpTask.id}/opened`, undefined, 200, 'POST'),
+    f.req(f.studentCookie, `/api/student/ai/tasks/${mcpTask.id}/opened`, undefined, 200, 'POST'),
+  ]);
+  assert.equal(openA.replyDeliveredAt, NOW);
+  assert.equal(openB.replyDeliveredAt, NOW);
+  const afterOpen = aiTaskDetailDataSchema.parse(await f.req(f.studentCookie, `/api/student/ai/tasks/${mcpTask.id}`));
+  assert.equal(afterOpen.facts.filter((fact) => fact.type === 'reply_delivered').length, 1);
+
+  const followupPayload = {
+    question: 'Could you clarify the second step?',
+    mutationId: 'concurrent-followup-same-id',
+  };
+  const [followupA, followupB] = await Promise.all([
+    f.req(f.studentCookie, `/api/student/ai/tasks/${mcpTask.id}/followup`, followupPayload),
+    f.req(f.studentCookie, `/api/student/ai/tasks/${mcpTask.id}/followup`, followupPayload),
+  ]);
+  assert.equal(followupA.task.status, 'created');
+  assert.deepEqual(followupB, followupA);
+  assert.equal(followupA.messages.filter((msg) => msg.role === 'student').length, 2);
+});
+
+test('expired MCP task leases immediately revert to created across queue summary, task list, and detail without steady-state writes', async (t) => {
+  const f = await fixture(t);
+  const mcpConn = await f.req(f.studentCookie, '/api/student/ai/connections', { channel: 'mcp', isDefault: true }, 201);
+  const taskA = await f.req(f.studentCookie, '/api/student/ai/tasks', createRequest(f, randomUUID()), 201);
+  const service = f.formalService();
+  await service.claimMcpTask(f.actor, taskA.id, mcpConn.connection.id);
+
+  const updateSpy = t.mock.method(service.deps.cognitiveStore, 'updateChatTranscript');
+  t.after(() => updateSpy.mock.restore());
+  assert.deepEqual(await f.req(f.studentCookie, '/api/student/ai/queue-summary'), {
+    pendingCount: 0,
+    processingCount: 1,
+    unreadReplyCount: 0,
+  });
+  assert.equal(updateSpy.mock.callCount(), 0);
+
+  f.advanceClock(15 * 60 * 1000);
+
+  assert.deepEqual(await f.req(f.studentCookie, '/api/student/ai/queue-summary'), {
+    pendingCount: 1,
+    processingCount: 0,
+    unreadReplyCount: 0,
+  });
+  const listed = await f.req(f.studentCookie, '/api/student/ai/tasks');
+  const listedTaskA = listed.tasks.find((item) => item.id === taskA.id);
+  assert.equal(listedTaskA?.status, 'created');
+  assert.deepEqual(listedTaskA?.allowedActions, ['dispatch', 'share', 'cancel']);
+
+  const taskB = await f.req(f.studentCookie, '/api/student/ai/tasks', createRequest(f, randomUUID()), 201);
+  await service.claimMcpTask(f.actor, taskB.id, mcpConn.connection.id);
+  f.advanceClock(15 * 60 * 1000);
+
+  const detailB = aiTaskDetailDataSchema.parse(await f.req(f.studentCookie, `/api/student/ai/tasks/${taskB.id}`));
+  assert.equal(detailB.task.status, 'created');
+  assert.deepEqual(detailB.task.allowedActions, ['dispatch', 'share', 'cancel']);
+
+  const taskC = await f.req(f.studentCookie, '/api/student/ai/tasks', createRequest(f, randomUUID()), 201);
+  await service.claimMcpTask(f.actor, taskC.id, mcpConn.connection.id);
+  f.advanceClock(15 * 60 * 1000);
+
+  const rebuilt = aiTaskPublicSchema.parse(
+    await f.req(f.studentCookie, `/api/student/ai/tasks/${taskC.id}/update-pending`, {
+      question: 'Updated after MCP lease expiration.',
+    }),
+  );
+  assert.equal(rebuilt.status, 'created');
+  assert.equal(rebuilt.question, 'Updated after MCP lease expiration.');
+});
+
+test('MCP reply submission enforces lease connection ownership and rejects revoked connections while recording late_reply', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'formal-ai-mcp-lease-owner-'));
+  const server = createOwnClassV3Server({
+    databasePath: path.join(dir, 'ownclass.db'),
+    blobDir: path.join(dir, 'blobs'),
+    backupDir: path.join(dir, 'backups'),
+  });
+  t.after(() => {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const setupRes = await server.app.request('http://localhost/api/public/teacher/setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ loginName: 'mcp_lease_teacher', password: 'Synthetic-only-123!' }),
+  });
+  const teacherCookie = setupRes.headers.get('set-cookie').split(';')[0];
+  const jsonCall = async (cookie, url, body, expectedStatus = 200, method) => {
+    const res = await server.app.request('http://localhost' + url, {
+      method: method ?? (body === undefined ? 'GET' : 'POST'),
+      headers: {
+        Cookie: cookie,
+        'Content-Type': 'application/json',
+        'x-portal': cookie.includes('student') ? 'student' : 'teacher',
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    assert.equal(res.status, expectedStatus);
+    const parsed = await res.json();
+    return parsed.data ?? parsed.value;
+  };
+  const mcpToolCall = async (token, name, args) => {
+    const res = await server.app.request('http://localhost/mcp/student', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    assert.equal(res.status, 200);
+    return res.text();
+  };
+
+  await jsonCall(teacherCookie, '/api/teacher/ai/settings', { defaultMode: 'open_study' }, 200, 'PUT');
+  const student = await jsonCall(teacherCookie, '/api/teacher/students', { displayName: 'MCP Student' }, 201);
+  const stuLogin = await server.app.request('http://localhost/api/public/s/' + encodeURIComponent(student.linkToken));
+  const studentCookie = stuLogin.headers.get('set-cookie').split(';')[0];
+  const unit = await jsonCall(teacherCookie, '/api/teacher/import/commit', { markdown });
+  const assignment = (
+    await jsonCall(
+      teacherCookie,
+      '/api/teacher/assignments',
+      {
+        operationId: randomUUID(),
+        unitIds: [unit.unitId],
+        studentIds: [student.student.id],
+        unitGrouping: 'merged',
+        allowPerQuestionFeedback: false,
+        allowRedo: false,
+      },
+      201,
+    )
+  ).assignments[0];
+  const attempt = await jsonCall(studentCookie, `/api/student/assignments/${assignment.id}/attempt`, {});
+  const boot = await jsonCall(studentCookie, `/api/kernel/runs/${attempt.runId}/bootstrap`);
+  const record = (await jsonCall(studentCookie, '/api/student/records')).records[0];
+  const nodeId = boot.spec.nodes[0].nodeId;
+
+  const connA = await jsonCall(studentCookie, '/api/student/ai/connections', { channel: 'mcp', isDefault: true }, 201);
+  const connB = await jsonCall(studentCookie, '/api/student/ai/connections', { channel: 'mcp' }, 201);
+
+  const task1 = await jsonCall(
+    studentCookie,
+    '/api/student/ai/tasks',
+    {
+      attemptId: record.attemptId,
+      questionId: nodeId,
+      question: 'Check connection binding',
+      channel: 'mcp',
+      materials: { annotation: false, draft: false, formalInk: false },
+      mutationId: randomUUID(),
+    },
+    201,
+  );
+  const claim1Text = await mcpToolCall(connA.credential.token, 'claim_ai_task', { taskId: task1.id });
+  const lease1 = claim1Text.match(/stai_lease_[A-Za-z0-9_-]+/)?.[0];
+  assert.ok(lease1);
+
+  const crossReplyText = await mcpToolCall(connB.credential.token, 'submit_ai_reply', {
+    taskId: task1.id,
+    leaseToken: lease1,
+    replyMarkdown: 'Cross-connection reply should be rejected.',
+  });
+  assert.match(crossReplyText, /"isError":true/);
+  assert.match(crossReplyText, /AI_TASK_CONFLICT/);
+
+  const detail1 = aiTaskDetailDataSchema.parse(await jsonCall(studentCookie, `/api/student/ai/tasks/${task1.id}`));
+  assert.equal(detail1.messages.some((m) => m.role === 'assistant'), false);
+  assert.ok(detail1.facts.some((fact) => fact.type === 'late_reply'));
+
+  await jsonCall(studentCookie, `/api/student/ai/connections/${connA.connection.id}`, undefined, 200, 'DELETE');
+  const postRevokeReplyText = await mcpToolCall(connB.credential.token, 'submit_ai_reply', {
+    taskId: task1.id,
+    leaseToken: lease1,
+    replyMarkdown: 'Revoked connection lease reply should be rejected.',
+  });
+  assert.match(postRevokeReplyText, /"isError":true/);
+  assert.match(postRevokeReplyText, /AI_TASK_CONFLICT/);
+});
+
+test('annotation, skill trace, and outbox v2 endpoints reject coerced non-numeric inputs and invalid kernel identifiers', async (t) => {
+  const f = await fixture(t);
+
+  await f.req(
+    f.studentCookie,
+    `/api/v3/annotations/${f.runId}/${f.nodeId}`,
+    { expectedRevision: null, mutationId: 'mut_null_rev', draft: { text: 'bad' } },
+    400,
+  );
+  await f.req(
+    f.studentCookie,
+    `/api/v3/annotations/${f.runId}/${f.nodeId}`,
+    { expectedRevision: false, mutationId: 'mut_false_rev', draft: { text: 'bad' } },
+    400,
+  );
+  await f.req(
+    f.studentCookie,
+    `/api/v3/annotations/invalid%20run!/${f.nodeId}`,
+    { expectedRevision: 0, mutationId: 'mut_bad_run', draft: { text: 'bad' } },
+    400,
+  );
+
+  await f.req(
+    f.teacherCookie,
+    '/api/v3/cognitive/experiments/exp_validation_1/traces',
+    {
+      traceId: 'trace_null_score',
+      assignmentUnitId: 'unit_1',
+      learnerOpaqueId: f.learnerOpaqueId,
+      outcomeScore: null,
+    },
+    400,
+  );
+  await f.req(
+    f.teacherCookie,
+    '/api/v3/cognitive/experiments/exp_validation_1/traces',
+    {
+      traceId: 'trace_empty_score',
+      assignmentUnitId: 'unit_1',
+      learnerOpaqueId: f.learnerOpaqueId,
+      outcomeScore: '',
+    },
+    400,
+  );
+
+  await f.req(f.teacherCookie, '/api/v3/outbox/v2?limit=abc', undefined, 400);
+  await f.req(f.teacherCookie, '/api/v3/outbox/v2?limit=0', undefined, 400);
+});
+
+test('creating and patching default student AI connections preserves a single default connection', async (t) => {
+  const f = await fixture(t);
+  const first = await f.req(f.studentCookie, '/api/student/ai/connections', { channel: 'mcp', isDefault: true }, 201);
+  const second = await f.req(f.studentCookie, '/api/student/ai/connections', { channel: 'link', defaultValidHours: 12, isDefault: true }, 201);
+  const third = await f.req(f.studentCookie, '/api/student/ai/connections', { channel: 'mcp', isDefault: false }, 201);
+
+  await Promise.all([
+    f.req(f.studentCookie, `/api/student/ai/connections/${first.connection.id}`, { channel: 'mcp', isDefault: true }, 200, 'PATCH'),
+    f.req(f.studentCookie, `/api/student/ai/connections/${second.connection.id}`, { channel: 'link', isDefault: true }, 200, 'PATCH'),
+    f.req(f.studentCookie, `/api/student/ai/connections/${third.connection.id}`, { channel: 'mcp', isDefault: true }, 200, 'PATCH'),
+  ]);
+
+  const listed = await f.req(f.studentCookie, '/api/student/ai/connections');
+  const defaults = listed.connections.filter((conn) => conn.isDefault);
+  assert.equal(defaults.length, 1);
+});
