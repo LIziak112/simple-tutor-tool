@@ -9,12 +9,6 @@ export interface HealthData {
   /** UTC ISO 字符串（§0.3 时间约定：传输与存储一律 UTC，界面再转 Asia/Shanghai） */
   time: string;
 }
-export interface GzipJsonMessages {
-  network: string;
-  unsupported: string;
-  decompress: string;
-  corrupt: string;
-}
 export interface LibraryListParams {
   folderId?: string | null | undefined;
   q?: string | undefined;
