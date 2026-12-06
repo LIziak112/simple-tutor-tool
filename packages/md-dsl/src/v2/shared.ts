@@ -91,7 +91,7 @@ export function lineRange(node: Node): [number, number] {
 }
 
 /** 去掉首尾的空白行（仅整行空白，不动内容行内部的空行） */
-export function trimBlankEdges(rows: readonly string[]): string[] {
+function trimBlankEdges(rows: readonly string[]): string[] {
   let start = 0;
   let end = rows.length;
   while (start < end && isBlankRow(rows[start] ?? "")) start += 1;

@@ -29,7 +29,7 @@ export function levenshtein(a: string, b: string): number {
 }
 
 /** 近似名建议允许的最大编辑距离：≤4 字符容忍 2，更长容忍 3 */
-export function maxSuggestionDistance(name: string): number {
+function maxSuggestionDistance(name: string): number {
   return name.length <= 4 ? 2 : 3;
 }
 

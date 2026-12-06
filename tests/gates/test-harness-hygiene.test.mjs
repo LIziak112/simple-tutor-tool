@@ -117,7 +117,7 @@ test('Check 2: .gitignore excludes node_modules/, dist/, .vitest/, and __pycache
   }
 });
 
-test('Check 3: Vitest zero-whitelist 3-pool web partition (233 files) and 2-pool packages partition (107 files) cover 100% disjointly', async (t) => {
+test('Check 3: Vitest zero-whitelist 3-pool web partition (233 files) and 2-pool packages partition (103 files) cover 100% disjointly', async (t) => {
   const webDir = path.join(REPO_ROOT, 'apps', 'web');
   const allWebTests = fs
     .globSync('src/**/*.{test,spec}.{ts,tsx}', {
@@ -153,13 +153,13 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (233 files) and 2-pool
     })
     .map(toPosix)
     .sort();
-  assert.equal(allPkgTests.length, 107, `Expected 107 package test files, got ${allPkgTests.length}`);
+  assert.equal(allPkgTests.length, 103, `Expected 103 package test files, got ${allPkgTests.length}`);
   const pkgClassified = classifyPackageTestFiles(REPO_ROOT);
   const pkgShared = new Set(pkgClassified.sharedFiles.map(toPosix));
   const pkgIsolated = new Set(pkgClassified.isolatedFiles.map(toPosix));
   const pkgUnion = new Set([...pkgShared, ...pkgIsolated]);
   assert.equal(pkgShared.size + pkgIsolated.size, pkgUnion.size, 'packages pools must be disjoint');
-  assert.deepEqual([...pkgUnion].sort(), allPkgTests, 'packages pools must cover 100% of 107 files');
+  assert.deepEqual([...pkgUnion].sort(), allPkgTests, 'packages pools must cover 100% of 103 files');
 
   const tmpWeb = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-web-3pool-'));
   t.after(() => fs.rmSync(tmpWeb, { recursive: true, force: true }));
