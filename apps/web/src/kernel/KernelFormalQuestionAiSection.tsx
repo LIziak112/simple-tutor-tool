@@ -46,6 +46,8 @@ const QUEUE_ACTION_LABELS: Readonly<Record<AiQueueAction, string>> = {
   archive: '归档任务',
 };
 
+const INAPP_POLL_BACKOFF_MS = [200, 400, 800, 1500] as const;
+
 function policyNoticeText(resolution: AiPolicyResolution, completed: boolean): string {
   if (!resolution.usable) {
     if (resolution.reason === 'assignment_closed') {
@@ -105,6 +107,7 @@ export function KernelFormalQuestionAiSection({
   const preloadedDetailRef = useRef<{ readonly taskId: string; readonly detail: AiTaskDetailData } | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const activeScopeRef = useRef(`${attemptId}:${questionId}`);
 
   const clearPollTimer = () => {
     if (pollTimerRef.current !== null) {
@@ -200,8 +203,15 @@ export function KernelFormalQuestionAiSection({
   const urlAiTask = new URLSearchParams(locationSearch).get('aiTask');
 
   useEffect(() => {
+    const scope = `${attemptId}:${questionId}`;
+    activeScopeRef.current = scope;
     const ac = new AbortController();
     preloadedDetailRef.current = null;
+    setBusy(false);
+    setStatusData(null);
+    setTasks([]);
+    setSelectedTaskId(null);
+    setComposeNew(false);
     setLoading(true);
     setErrorMsg(null);
     setShareInfo(null);
@@ -209,7 +219,7 @@ export function KernelFormalQuestionAiSection({
     void (async () => {
       try {
         const [st, list] = await Promise.all([fetchStatusApi(ac.signal), listTasksApi(ac.signal)]);
-        if (ac.signal.aborted || !mountedRef.current) return;
+        if (ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== scope) return;
         const validUrlTask = urlAiTask && z.uuid().safeParse(urlAiTask).success ? urlAiTask : null;
         const nextTaskId = validUrlTask ?? list.tasks[0]?.id ?? null;
         let initialDetail: AiTaskDetailData | null = null;
@@ -218,11 +228,11 @@ export function KernelFormalQuestionAiSection({
           try {
             initialDetail = await fetchDetailApi(nextTaskId, ac.signal);
           } catch (err) {
-            if (isAbortReason(err) || ac.signal.aborted || !mountedRef.current) return;
+            if (isAbortReason(err) || ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== scope) return;
             detailLoadErr = err;
           }
         }
-        if (ac.signal.aborted || !mountedRef.current) return;
+        if (ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== scope) return;
         setStatusData(st);
         if (st.channelDefault) setChannel(st.channelDefault);
         setTasks(initialDetail ? upsertTaskList(list.tasks, initialDetail.task) : list.tasks);
@@ -234,10 +244,10 @@ export function KernelFormalQuestionAiSection({
         }
         setSelectedTaskId(nextTaskId);
       } catch (err) {
-        if (isAbortReason(err) || ac.signal.aborted || !mountedRef.current) return;
+        if (isAbortReason(err) || ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== scope) return;
         setErrorMsg(requestErrorMessage(err, '加载本题助教状态失败'));
       } finally {
-        if (!ac.signal.aborted && mountedRef.current) setLoading(false);
+        if (!ac.signal.aborted && mountedRef.current && activeScopeRef.current === scope) setLoading(false);
       }
     })();
     return () => ac.abort();
@@ -249,19 +259,27 @@ export function KernelFormalQuestionAiSection({
       setMessages([]);
       return;
     }
+    const capturedScope = activeScopeRef.current;
     const ac = new AbortController();
     let cancelled = false;
+    let pollAttempt = 0;
+    const scheduleNextPoll = () => {
+      const delayMs =
+        INAPP_POLL_BACKOFF_MS[Math.min(pollAttempt, INAPP_POLL_BACKOFF_MS.length - 1)] ?? 1500;
+      pollAttempt += 1;
+      pollTimerRef.current = window.setTimeout(() => void loadDetail(), delayMs);
+    };
     const loadDetail = async () => {
       try {
         const detail = await fetchDetailApi(selectedTaskId, ac.signal);
-        if (cancelled || ac.signal.aborted || !mountedRef.current) return;
+        if (cancelled || ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== capturedScope) return;
         mergeTaskIntoList(detail.task);
         setMessages(detail.messages);
         if (needsInappPolling(detail.task)) {
-          pollTimerRef.current = window.setTimeout(() => void loadDetail(), 200);
+          scheduleNextPoll();
         }
       } catch (err) {
-        if (isAbortReason(err) || cancelled || ac.signal.aborted || !mountedRef.current) return;
+        if (isAbortReason(err) || cancelled || ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== capturedScope) return;
         setErrorMsg(requestErrorMessage(err, '读取助教回复失败'));
       }
     };
@@ -269,7 +287,7 @@ export function KernelFormalQuestionAiSection({
     if (preloaded && preloaded.taskId === selectedTaskId) {
       preloadedDetailRef.current = null;
       if (needsInappPolling(preloaded.detail.task)) {
-        pollTimerRef.current = window.setTimeout(() => void loadDetail(), 200);
+        scheduleNextPoll();
       }
     } else {
       void loadDetail();
@@ -290,10 +308,11 @@ export function KernelFormalQuestionAiSection({
     ) {
       return;
     }
+    const capturedScope = activeScopeRef.current;
     openedIdsRef.current.add(activeTask.id);
     void openReplyApi(activeTask.id)
       .then((updated) => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
         mergeTaskIntoList(updated);
         invalidateAiCaches();
       })
@@ -308,64 +327,83 @@ export function KernelFormalQuestionAiSection({
   const handleSend = async () => {
     const trimmed = questionInput.trim();
     if (!trimmed || !usable || busy) return;
+    const capturedScope = activeScopeRef.current;
+    const capturedAttemptId = attemptId;
+    const capturedQuestionId = questionId;
     setBusy(true);
     setErrorMsg(null);
     try {
       if (canFollowup && activeTask) {
         const res = await followupApi(activeTask.id, { question: trimmed, mutationId: randomUuid() });
-        if (!mountedRef.current) return;
+        invalidateAiCaches();
+        if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
         setQuestionInput('');
         mergeTaskIntoList(res.task);
         setMessages(res.messages);
-        invalidateAiCaches();
       } else {
         const created = await createTaskApi({
-          attemptId, questionId, question: trimmed, channel,
+          attemptId: capturedAttemptId, questionId: capturedQuestionId, question: trimmed, channel,
           materials: { annotation: false, draft: false, formalInk: false }, mutationId: randomUuid(),
         });
-        if (!mountedRef.current) return;
+        invalidateAiCaches();
+        if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
         setQuestionInput('');
         setComposeNew(false);
         setShareInfo(null);
         setMessages([]);
         mergeTaskIntoList(created);
         setSelectedTaskId(created.id);
-        invalidateAiCaches();
       }
     } catch (err) {
-      if (mountedRef.current) setErrorMsg(requestErrorMessage(err, '发送求助失败'));
+      if (mountedRef.current && activeScopeRef.current === capturedScope) {
+        setErrorMsg(requestErrorMessage(err, '发送求助失败'));
+      }
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current && activeScopeRef.current === capturedScope) {
+        setBusy(false);
+      }
     }
   };
 
   const handleTaskAction = async (action: AiQueueAction) => {
     if (!activeTask || busy) return;
+    const capturedScope = activeScopeRef.current;
     setBusy(true);
     setErrorMsg(null);
     try {
       const updated = await taskActionApi(activeTask.id, action);
-      if (!mountedRef.current) return;
-      mergeTaskIntoList(updated);
       invalidateAiCaches();
+      if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
+      mergeTaskIntoList(updated);
     } catch (err) {
-      if (mountedRef.current) setErrorMsg(requestErrorMessage(err, '操作执行失败'));
+      if (mountedRef.current && activeScopeRef.current === capturedScope) {
+        setErrorMsg(requestErrorMessage(err, '操作执行失败'));
+      }
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current && activeScopeRef.current === capturedScope) {
+        setBusy(false);
+      }
     }
   };
 
   const handleShare = async () => {
     if (!activeTask || busy) return;
+    const capturedScope = activeScopeRef.current;
     setBusy(true);
     setErrorMsg(null);
     try {
       const shared = await shareTaskApi(activeTask.id);
-      if (mountedRef.current) setShareInfo(shared);
+      if (mountedRef.current && activeScopeRef.current === capturedScope) {
+        setShareInfo(shared);
+      }
     } catch (err) {
-      if (mountedRef.current) setErrorMsg(requestErrorMessage(err, '生成分享链接失败'));
+      if (mountedRef.current && activeScopeRef.current === capturedScope) {
+        setErrorMsg(requestErrorMessage(err, '生成分享链接失败'));
+      }
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current && activeScopeRef.current === capturedScope) {
+        setBusy(false);
+      }
     }
   };
 

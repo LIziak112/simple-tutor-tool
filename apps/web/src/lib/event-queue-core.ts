@@ -505,9 +505,9 @@ export function createEventQueueCore(
 
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibility);
-    document.addEventListener("pagehide", onPageHide);
   }
   if (typeof window !== "undefined") {
+    window.addEventListener("pagehide", onPageHide);
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
     window.addEventListener("pointerdown", onActivity);
@@ -542,9 +542,9 @@ export function createEventQueueCore(
       if (timer !== null) clearInterval(timer);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibility);
-        document.removeEventListener("pagehide", onPageHide);
       }
       if (typeof window !== "undefined") {
+        window.removeEventListener("pagehide", onPageHide);
         window.removeEventListener("online", onOnline);
         window.removeEventListener("offline", onOffline);
         window.removeEventListener("pointerdown", onActivity);

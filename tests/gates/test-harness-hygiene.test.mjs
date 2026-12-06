@@ -117,7 +117,7 @@ test('Check 2: .gitignore excludes node_modules/, dist/, .vitest/, and __pycache
   }
 });
 
-test('Check 3: Vitest zero-whitelist 3-pool web partition (233 files) and 2-pool packages partition (107 files) cover 100% disjointly', async (t) => {
+test('Check 3: Vitest zero-whitelist 3-pool web partition (231 files) and 2-pool packages partition (107 files) cover 100% disjointly', async (t) => {
   const webDir = path.join(REPO_ROOT, 'apps', 'web');
   const allWebTests = fs
     .globSync('src/**/*.{test,spec}.{ts,tsx}', {
@@ -126,7 +126,7 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (233 files) and 2-pool
     })
     .map(toPosix)
     .sort();
-  assert.equal(allWebTests.length, 233, `Expected 233 apps/web test files, got ${allWebTests.length}`);
+  assert.equal(allWebTests.length, 231, `Expected 231 apps/web test files, got ${allWebTests.length}`);
 
   const vitestMod = await import(pathToFileURL(path.join(webDir, 'vitest.config.ts')).href);
   const { classifyWebTestFiles, default: loaded } = vitestMod;
@@ -144,7 +144,7 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (233 files) and 2-pool
   assert.deepEqual([...projectSets[2]].sort(), [...classified.jsdomIsolatedFiles].sort());
   const webUnion = new Set(projectSets.flatMap((s) => [...s]));
   assert.equal(projectSets[0].size + projectSets[1].size + projectSets[2].size, webUnion.size, 'apps/web pools must be pairwise disjoint');
-  assert.deepEqual([...webUnion].sort(), allWebTests, 'apps/web pools must cover 100% of 233 files');
+  assert.deepEqual([...webUnion].sort(), allWebTests, 'apps/web pools must cover 100% of 231 files');
 
   const allPkgTests = fs
     .globSync('packages/{contract,md-dsl,grading}/src/**/*.{test,spec}.ts', {

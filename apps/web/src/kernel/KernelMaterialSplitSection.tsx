@@ -8,6 +8,7 @@
 import type { ActorOpaqueId, NamespaceId, PrincipalId, RunId } from '@learning-kernel/core';
 import type { PublicRunSpec, RunBootstrapData, ToolActivationController } from '@ownclass/web-sdk';
 import { Fragment, type ReactNode, useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
+import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
 import { BlockHost } from './BlockHost.js';
 import { getBrowserOfflineStore } from './indexeddb-offline-adapter.js';
 import {
@@ -85,9 +86,34 @@ export function useMaterialInkControllers(p: MaterialInkControllersParams): Read
     [p.namespaceId, p.principalId, p.learnerOpaqueId, p.originErasureSeq, p.readOnly, p.runId, p.nodes, p.publicItems]
   );
 
+  const guardScopeKey = `material-ink:${p.namespaceId ?? ''}:${p.principalId ?? ''}:${p.learnerOpaqueId ?? ''}:${p.originErasureSeq ?? ''}:${p.runId}:${p.readOnly ? 'ro' : 'rw'}`;
+  usePwaUpdateGuard(
+    async () => {
+      if (p.readOnly) return;
+      for (const controller of controllers.values()) {
+        await controller.prepareForPwaUpdate();
+      }
+    },
+    guardScopeKey,
+  );
+
   useLayoutEffect(() => {
     for (const controller of controllers.values()) controller.applyInkPreferences(inkPrefs);
   }, [controllers, inkPrefs]);
+
+  useEffect(() => {
+    if (p.readOnly || controllers.size === 0 || typeof window === 'undefined') return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      for (const controller of controllers.values()) {
+        if (controller.hasUnsavedMemoryStrokes()) {
+          event.preventDefault();
+          return;
+        }
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [controllers, p.readOnly]);
 
   useEffect(() => {
     for (const key of controllers.keys()) {

@@ -28,14 +28,16 @@ export function MemoTagPicker({
     tags: string[];
   }>({ account: null, tags: [] });
   useEffect(() => {
+    if (disabled || account === null) return;
     let active = true;
     const refresh = () => {
-      if (account !== null)
-        void memoTagSuggestionsApi()
-          .then((data) => {
-            if (active) setCommon({ account, tags: data.tags });
-          })
-          .catch(() => {});
+      void memoTagSuggestionsApi()
+        .then((data) => {
+          if (active) setCommon({ account, tags: data.tags });
+        })
+        .catch(() => {
+          // 标签建议属增强辅助，网络异常时保留内置预设与已输入标签。
+        });
     };
     refresh();
     window.addEventListener("focus", refresh);
@@ -43,7 +45,7 @@ export function MemoTagPicker({
       active = false;
       window.removeEventListener("focus", refresh);
     };
-  }, [account, memoTagSuggestionsApi]);
+  }, [account, disabled, memoTagSuggestionsApi]);
   const selected = normalizeMemoTags(splitMemoTagInput(value));
   const options = [
     ...new Set([

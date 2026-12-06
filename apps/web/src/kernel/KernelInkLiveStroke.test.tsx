@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ActorOpaqueId, AttemptId, DeliveryId, NamespaceId, NodeId, OperationId, PrincipalId, ProjectedView, RunId, SlotId, VersionedDigest } from '@learning-kernel/core';
-import { OwnClassKernelClient, type PublicRunSpec, type RunBootstrapData } from '@ownclass/web-sdk';
+import { OwnClassKernelClient, ToolActivationController, type PublicRunSpec, type RunBootstrapData } from '@ownclass/web-sdk';
 import type { TeacherAttemptDetailData } from '@tutor/contract';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
@@ -9,10 +9,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { KernelEvidenceCanvas, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
 import { bindInkProfileAccount, clearInkProfileSelection, selectInkProfile } from '@/features/ink/ink-profile-store';
 import { setSessionInputPreference } from '@/features/ink/input-preference';
+import { preparePwaUpdate } from '@/lib/pwa-update-safety';
+import { BrowserIndexedDbOfflineStore, getBrowserOfflineStore } from './indexeddb-offline-adapter';
 import { KernelAnnotationPanel } from './KernelAnnotationPanel';
 import { KernelAttemptWorkspace } from './KernelAttemptWorkspace';
 import { KernelInkPad, type KernelInkDoc } from './KernelInkPad';
 import { KernelMaterialInkOverlay, KernelMaterialInkToolbar, MaterialInkController } from './KernelMaterialInkPanel';
+import { useMaterialInkControllers } from './KernelMaterialSplitSection';
+import { SHARED_TOOL_REGISTRY } from './KernelQuestionNodeCard';
 import { KernelScratchpadPanel } from './KernelScratchpadPanel';
 import { KernelTeacherGradingWorkspace } from './KernelTeacherGradingWorkspace';
 
@@ -691,5 +695,194 @@ describe('Four-Canvas Ink Profile Sync, Evidence Canvas Hardening, 44px Coarse T
       </MemoryRouter>,
     );
     expect(screen.getByText('正式手写作答 · 历史原稿待核验')).toBeInTheDocument();
+  });
+});
+
+describe('Material ink PWA update guard, clear-save failure protection, and offline store lifecycle', () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('awaits in-flight material ink saves during preparePwaUpdate, blocks when clearing persisted ink fails, and releases beforeunload once private-mode memory ink is cleared', async () => {
+    const deferredSave = Promise.withResolvers<{ status: 'saved' }>();
+    let saveMode: 'deferred' | 'quota' = 'deferred';
+    const fakeStore = {
+      loadDraft: vi.fn(async () => undefined),
+      saveDraft: vi.fn(async () => {
+        if (saveMode === 'quota') {
+          const err = new Error('Quota full');
+          err.name = 'QuotaExceededError';
+          throw err;
+        }
+        return deferredSave.promise;
+      }),
+      onTombstone: () => () => {},
+      close: () => {},
+    };
+    vi.spyOn(BrowserIndexedDbOfflineStore.prototype, 'loadDraft').mockImplementation(fakeStore.loadDraft as never);
+    vi.spyOn(BrowserIndexedDbOfflineStore.prototype, 'saveDraft').mockImplementation(fakeStore.saveDraft as never);
+    vi.spyOn(BrowserIndexedDbOfflineStore.prototype, 'onTombstone').mockImplementation(fakeStore.onTombstone);
+    vi.stubGlobal('indexedDB', {
+      open: () => {
+        const req = {} as IDBOpenDBRequest;
+        queueMicrotask(() => {
+          Object.defineProperty(req, 'result', { value: { close: () => {} } });
+          req.onsuccess?.(new Event('success') as never);
+        });
+        return req;
+      },
+    });
+
+    const nodes: PublicRunSpec['nodes'] = [
+      {
+        nodeId: 'q_mat_1' as NodeId,
+        materialRefs: [{ itemId: 'mat_pwa' as never, version: '1.0.0' as never }],
+        slots: [],
+      },
+    ];
+    const publicItems = new Map<string, RunBootstrapData['publicItems'][number]>([
+      [
+        'mat_pwa@1.0.0',
+        {
+          schemaVersion: 1,
+          namespaceId: 'ns_pwa' as NamespaceId,
+          itemId: 'mat_pwa' as never,
+          version: '1.0.0' as never,
+          kind: 'ownclass.material',
+          visibility: 'public',
+          publicPayload: { contentMd: '阅读段落' },
+          createdAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+    ]);
+
+    let capturedCtrl: MaterialInkController | undefined;
+    const toolController = new ToolActivationController(SHARED_TOOL_REGISTRY);
+    function Harness() {
+      const map = useMaterialInkControllers({
+        runId: 'run_pwa' as RunId,
+        namespaceId: 'ns_pwa' as NamespaceId,
+        principalId: 'stu_pwa' as PrincipalId,
+        learnerOpaqueId: 'op_pwa' as ActorOpaqueId,
+        originErasureSeq: 0,
+        readOnly: false,
+        nodes,
+        publicItems,
+        toolController,
+      });
+      capturedCtrl = map.get('mat_pwa@1.0.0');
+      return null;
+    }
+
+    render(<Harness />);
+    expect(capturedCtrl).toBeDefined();
+    await waitFor(() => expect(capturedCtrl?.getSnapshot().hydrated).toBe(true));
+
+    capturedCtrl!.freezeLayout(480);
+    capturedCtrl!.engine.replaceStrokes([
+      {
+        strokeId: 'stk_1',
+        tool: 'pen',
+        color: '#C83E37',
+        width: 2.5,
+        points: [{ x: 20, y: 20, pressure: 0.5, timestampMs: 1 }],
+      },
+    ]);
+    capturedCtrl!.commitStrokesMutation();
+    expect(capturedCtrl!.getSnapshot().localSavePending).toBe(true);
+
+    // 1. In-flight normal save must NOT block synthetic beforeunload, and preparePwaUpdate must wait for saveQueue!
+    let preparedSettled = false;
+    const prepPromise = preparePwaUpdate().then((res) => {
+      preparedSettled = true;
+      return res;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(preparedSettled).toBe(false);
+
+    deferredSave.resolve({ status: 'saved' });
+    const prepared = await prepPromise;
+    expect(preparedSettled).toBe(true);
+    expect(capturedCtrl!.getSnapshot().localSaved).toBe(true);
+    prepared.release();
+
+    // 2. Clearing already-persisted ink when storage quota fails MUST block both beforeunload and preparePwaUpdate!
+    saveMode = 'quota';
+    capturedCtrl!.clearAll();
+    await waitFor(() => expect(capturedCtrl!.getSnapshot().localSaveError).toContain('存储空间已满'));
+    const blockedLeave = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(blockedLeave);
+    expect(blockedLeave.defaultPrevented).toBe(true);
+    await expect(preparePwaUpdate()).rejects.toThrow();
+
+    // 3. Private-mode recovery: when NO strokes were ever persisted, clearing memory ink back to 0 releases beforeunload & PWA guard!
+    const privateCtrl = new MaterialInkController({
+      namespaceId: 'ns_priv' as NamespaceId,
+      principalId: 'stu_priv' as PrincipalId,
+      origin: { runId: 'run_priv' as RunId, learnerOpaqueId: 'op_priv' as ActorOpaqueId, originErasureSeq: 0 },
+      frozenMaterialKey: 'mat_priv@1.0.0',
+      offlineStore: {
+        loadDraft: async () => { throw new Error('SecurityError'); },
+        saveDraft: async () => { throw new Error('SecurityError'); },
+        onTombstone: () => () => {},
+      },
+    });
+    await privateCtrl.hydrate();
+    privateCtrl.freezeLayout(480);
+    privateCtrl.engine.replaceStrokes([
+      {
+        strokeId: 'stk_priv',
+        tool: 'pen',
+        color: '#C83E37',
+        width: 2.5,
+        points: [{ x: 10, y: 10, pressure: 0.5, timestampMs: 1 }],
+      },
+    ]);
+    privateCtrl.commitStrokesMutation();
+    await waitFor(() => expect(privateCtrl.getSnapshot().localSaveError).toContain('写入失败'));
+
+    privateCtrl.clearAll();
+    await waitFor(() => expect(privateCtrl.getSnapshot().visibleStrokeCount).toBe(0));
+    expect(privateCtrl.hasUnsavedMemoryStrokes()).toBe(false);
+    await expect(privateCtrl.prepareForPwaUpdate()).resolves.toBeUndefined();
+
+    getBrowserOfflineStore()?.close();
+  });
+
+  it('absorbs constructor IndexedDB open rejection without unhandledrejection and recreates singleton after close', async () => {
+    getBrowserOfflineStore()?.close();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      vi.stubGlobal('indexedDB', {
+        open: () => {
+          const req = { error: new Error('IDB blocked in private mode') } as unknown as IDBOpenDBRequest;
+          setTimeout(() => req.onerror?.(new Event('error') as never), 0);
+          return req;
+        },
+      });
+      const first = getBrowserOfflineStore();
+      expect(first).toBeDefined();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(unhandled).toEqual([]);
+
+      await expect(
+        first!.loadDraft('draft:test' as never),
+      ).rejects.toThrow('IDB blocked in private mode');
+
+      first!.close();
+      const second = getBrowserOfflineStore();
+      expect(second).toBeDefined();
+      expect(second).not.toBe(first);
+      second!.close();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

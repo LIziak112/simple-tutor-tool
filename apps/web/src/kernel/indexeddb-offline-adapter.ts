@@ -11,9 +11,19 @@ const STORE_BASE_IMAGES = 'base_images';
 const TOMBSTONE_CHANNEL = 'ownclass_plane3_tombstone_sync';
 let offlineStore: BrowserIndexedDbOfflineStore | undefined;
 
+function ignoreRestrictedStorageError(): void {
+  // 受限隐私模式或已关闭数据库上的后台清理与关闭操作无需中断前台流程
+}
+
 export function getBrowserOfflineStore(): BrowserIndexedDbOfflineStore | undefined {
   if (typeof indexedDB === 'undefined') return undefined;
   return (offlineStore ??= new BrowserIndexedDbOfflineStore());
+}
+
+export function purgeBrowserOfflineTombstone(signal: ClientTombstoneSignal): void {
+  const store = getBrowserOfflineStore();
+  if (!store) return;
+  void store.applyTombstonePurge(signal).catch(ignoreRestrictedStorageError);
 }
 
 const originSchema: z.ZodType<StoredDraftRecord['meta']> = z.object({
@@ -94,11 +104,12 @@ export class BrowserIndexedDbOfflineStore {
       openReq.onsuccess = () => resolve(openReq.result);
       openReq.onerror = () => reject(openReq.error ?? new Error('Failed to open IndexedDB'));
     });
+    void this.dbPromise.catch(ignoreRestrictedStorageError);
 
     this.channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(TOMBSTONE_CHANNEL) : null;
     if (this.channel) this.channel.onmessage = (event: MessageEvent<unknown>) => {
       const parsed = tombstoneMessage.safeParse(event.data);
-      if (parsed.success) void this.applyTombstonePurge(parsed.data.signal, false).catch(() => {});
+      if (parsed.success) void this.applyTombstonePurge(parsed.data.signal, false).catch(ignoreRestrictedStorageError);
     };
   }
 
@@ -246,8 +257,11 @@ export class BrowserIndexedDbOfflineStore {
   }
 
   close(): void {
+    if (offlineStore === this) {
+      offlineStore = undefined;
+    }
     this.channel?.close();
     this.listeners.clear();
-    void this.dbPromise.then((db) => db.close()).catch(() => {});
+    void this.dbPromise.then((db) => db.close()).catch(ignoreRestrictedStorageError);
   }
 }
