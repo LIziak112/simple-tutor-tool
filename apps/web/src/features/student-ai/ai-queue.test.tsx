@@ -7,7 +7,15 @@ import type {
   AiTaskPublic,
 } from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
 import { aiQueueReturnTarget } from "@/features/student/record-review-navigation";
 import { AiQueueButton } from "@/features/student-ai/AiQueueButton";
 import { aiQueueTargetOf } from "@/features/student-ai/AiQueueItem";
@@ -16,14 +24,7 @@ import {
   studentAiQueueKey,
   studentAiQueueSummaryKey,
 } from "@/features/student-ai/ai-queue-queries";
-import {
-  fetchStudentAiQueueSummaryApi,
-  fetchStudentAiTaskApi,
-  listStudentAiQueueApi,
-  openStudentAiReplyApi,
-  studentAiTaskActionApi,
-} from "@/test/api-mock-seam";
-import { testPortalRoutes } from "@/test/portal-fixture";
+import { testClientServices, testPortalRoutes } from "@/test/portal-fixture";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 
 /**
@@ -37,28 +38,11 @@ import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
  * mock 的列表响应即列表可见的全部内容，不出现 messages/正文）。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchStudentAiQueueSummaryApi: vi.fn(),
-    fetchStudentAiTaskApi: vi.fn(),
-    listStudentAiQueueApi: vi.fn(),
-    openStudentAiReplyApi: vi.fn(),
-    studentAiTaskActionApi: vi.fn(),
-    // 整卷复盘段不是本文件的关注点：恒返回空列表（分组呈现见 ai-queue-groups.test）
-    listStudentAiAttemptReviewQueueApi: vi.fn(async () => ({
-      tasks: [],
-      nextCursor: null,
-    })),
-  };
-});
-
-const mockedSummary = vi.mocked(fetchStudentAiQueueSummaryApi);
-const mockedList = vi.mocked(listStudentAiQueueApi);
-const mockedDetail = vi.mocked(fetchStudentAiTaskApi);
-const mockedOpened = vi.mocked(openStudentAiReplyApi);
-const mockedAction = vi.mocked(studentAiTaskActionApi);
+let mockedSummary: MockInstance<ApiServices["fetchStudentAiQueueSummaryApi"]>;
+let mockedList: MockInstance<ApiServices["listStudentAiQueueApi"]>;
+let mockedDetail: MockInstance<ApiServices["fetchStudentAiTaskApi"]>;
+let mockedOpened: MockInstance<ApiServices["openStudentAiReplyApi"]>;
+let mockedAction: MockInstance<ApiServices["studentAiTaskActionApi"]>;
 
 const ATTEMPT_ID = "55555555-5555-4555-8555-555555555555";
 const OLD_ATTEMPT_ID = "44444444-4444-4444-8444-444444444444";
@@ -156,25 +140,43 @@ function renderPanel(
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  mockedSummary.mockResolvedValue(summaryOf());
-  mockedList.mockResolvedValue({ tasks: [], nextCursor: null });
-  mockedDetail.mockResolvedValue({
-    task: queueTask(),
-    messages: [
-      {
-        id: "message-1",
-        taskId: queueTask().id,
-        role: "assistant",
-        contentMd: "这是回信正文",
-        createdAt: "2026-10-16T02:01:00.000Z",
-      },
-    ],
-    facts: [],
-  } satisfies AiTaskDetailData);
-  mockedOpened.mockResolvedValue(
-    queueTask({ replyDeliveredAt: "2026-10-16T02:02:00.000Z" }),
-  );
+  mockedSummary = vi
+    .spyOn(testClientServices, "fetchStudentAiQueueSummaryApi")
+    .mockResolvedValue(summaryOf());
+  mockedList = vi
+    .spyOn(testClientServices, "listStudentAiQueueApi")
+    .mockResolvedValue({ tasks: [], nextCursor: null });
+  mockedDetail = vi
+    .spyOn(testClientServices, "fetchStudentAiTaskApi")
+    .mockResolvedValue({
+      task: queueTask(),
+      messages: [
+        {
+          id: "message-1",
+          taskId: queueTask().id,
+          role: "assistant",
+          contentMd: "这是回信正文",
+          createdAt: "2026-10-16T02:01:00.000Z",
+        },
+      ],
+      facts: [],
+    } satisfies AiTaskDetailData);
+  mockedOpened = vi
+    .spyOn(testClientServices, "openStudentAiReplyApi")
+    .mockResolvedValue(
+      queueTask({ replyDeliveredAt: "2026-10-16T02:02:00.000Z" }),
+    );
+  mockedAction = vi
+    .spyOn(testClientServices, "studentAiTaskActionApi")
+    .mockImplementation(() => new Promise(() => undefined));
+  // 整卷复盘段不是本文件的关注点：恒返回空列表（分组呈现见 ai-queue-groups.test）
+  vi.spyOn(
+    testClientServices,
+    "listStudentAiAttemptReviewQueueApi",
+  ).mockResolvedValue({
+    tasks: [],
+    nextCursor: null,
+  });
 });
 
 it("本卷队列原地打开任务，保存失败留在列表且不提前记已读", async () => {

@@ -3,13 +3,6 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import type { ReactNode } from 'react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-const fetchDelegate = vi.hoisted(() => {
-  let handler: typeof fetch = async () => new Response(null, { status: 404 });
-  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => handler(input, init)) as typeof fetch;
-  return { set: (fn: typeof fetch) => { handler = fn; }, reset: () => { handler = async () => new Response(null, { status: 404 }); } };
-});
-
 import { PersonalLoginPage } from '@/pages/personal/PersonalLoginPage';
 import StudentAttemptReviewPage from '@/pages/student/StudentAttemptReviewPage';
 import StudentLessonLandingPage from '@/pages/student/StudentLessonLandingPage';
@@ -19,6 +12,16 @@ import StudentHomePage from '@/pages/teacher/StudentHomePage';
 import { PersonalAttemptReviewPage, PersonalCourseUnitPage } from '@/portals/personal/PersonalLearningWorkspace';
 import { createPortalRoutes } from '@/portals/routes';
 import { createTestRuntime, TestPortalProvider } from '@/test/portal-fixture';
+
+let handler: typeof fetch = async () => new Response(null, { status: 404 });
+const fetchDelegate = {
+  set: (fn: typeof fetch) => {
+    handler = fn;
+  },
+  reset: () => {
+    handler = async () => new Response(null, { status: 404 });
+  },
+};
 
 /** 下沉自 pr229_a_consumers.py 与 pr229_b_consumers.py 的真实门户与资源库页面集成测试。 */
 const courseId = '01991111-1111-4111-8111-111111111111';
@@ -65,8 +68,23 @@ function makeChoiceBootstrap(id: string, stemMd: string, outcome?: 'correct' | '
   };
 }
 
-beforeEach(() => { localStorage.clear(); sessionStorage.clear(); fetchDelegate.reset(); vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null); });
-afterEach(() => { localStorage.clear(); sessionStorage.clear(); fetchDelegate.reset(); vi.restoreAllMocks(); });
+beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  fetchDelegate.reset();
+  vi.stubGlobal(
+    'fetch',
+    ((input: RequestInfo | URL, init?: RequestInit) => handler(input, init)) as typeof fetch,
+  );
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+});
+afterEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  fetchDelegate.reset();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 describe('PR229 门户与资源库前端接线集成测试', () => {
   it('学生讲练落地页执行「再做一次 → 开始新一次」并导航到课程讲练运行页', async () => {

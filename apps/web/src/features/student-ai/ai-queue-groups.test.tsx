@@ -12,14 +12,16 @@ import {
   Routes,
   useLocation,
 } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  fetchStudentAiAttemptReviewDetailApi,
-  fetchStudentAiQueueSummaryApi,
-  listStudentAiAttemptReviewQueueApi,
-  listStudentAiQueueApi,
-  postStudentAiAttemptReviewActionApi,
-} from "@/test/api-mock-seam";
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
+import { testClientServices } from "@/test/portal-fixture";
 import {
   fireEvent,
   render,
@@ -37,23 +39,17 @@ import { aiQueueEntriesOf, batchProgressTextOf } from "./ai-queue-groups";
  * 列表并能打开报告。浏览与展开只读——不取报告正文、不记已读。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchStudentAiQueueSummaryApi: vi.fn(),
-    listStudentAiQueueApi: vi.fn(),
-    postStudentAiAttemptReviewActionApi: vi.fn(),
-    fetchStudentAiAttemptReviewDetailApi: vi.fn(),
-    listStudentAiAttemptReviewQueueApi: vi.fn(),
-  };
-});
-
-const mockedSummary = vi.mocked(fetchStudentAiQueueSummaryApi);
-const mockedList = vi.mocked(listStudentAiQueueApi);
-const mockedReviewQueue = vi.mocked(listStudentAiAttemptReviewQueueApi);
-const mockedReviewDetail = vi.mocked(fetchStudentAiAttemptReviewDetailApi);
-const mockedReviewAction = vi.mocked(postStudentAiAttemptReviewActionApi);
+let mockedSummary: MockInstance<ApiServices["fetchStudentAiQueueSummaryApi"]>;
+let mockedList: MockInstance<ApiServices["listStudentAiQueueApi"]>;
+let mockedReviewQueue: MockInstance<
+  ApiServices["listStudentAiAttemptReviewQueueApi"]
+>;
+let mockedReviewDetail: MockInstance<
+  ApiServices["fetchStudentAiAttemptReviewDetailApi"]
+>;
+let mockedReviewAction: MockInstance<
+  ApiServices["postStudentAiAttemptReviewActionApi"]
+>;
 
 const ATTEMPT_ID = "55555555-5555-4555-8555-555555555555";
 const OTHER_ATTEMPT_ID = "44444444-4444-4444-8444-444444444444";
@@ -194,14 +190,25 @@ function renderPanel(
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  mockedSummary.mockResolvedValue({
-    pendingCount: 6,
-    processingCount: 0,
-    unreadReplyCount: 1,
-  });
-  mockedList.mockResolvedValue({ tasks: [], nextCursor: null });
-  mockedReviewQueue.mockResolvedValue({ tasks: [], nextCursor: null });
+  mockedSummary = vi
+    .spyOn(testClientServices, "fetchStudentAiQueueSummaryApi")
+    .mockResolvedValue({
+      pendingCount: 6,
+      processingCount: 0,
+      unreadReplyCount: 1,
+    });
+  mockedList = vi
+    .spyOn(testClientServices, "listStudentAiQueueApi")
+    .mockResolvedValue({ tasks: [], nextCursor: null });
+  mockedReviewQueue = vi
+    .spyOn(testClientServices, "listStudentAiAttemptReviewQueueApi")
+    .mockResolvedValue({ tasks: [], nextCursor: null });
+  mockedReviewDetail = vi
+    .spyOn(testClientServices, "fetchStudentAiAttemptReviewDetailApi")
+    .mockImplementation(() => new Promise(() => undefined));
+  mockedReviewAction = vi
+    .spyOn(testClientServices, "postStudentAiAttemptReviewActionApi")
+    .mockImplementation(() => new Promise(() => undefined));
 });
 
 describe("求助记录分组模型", () => {

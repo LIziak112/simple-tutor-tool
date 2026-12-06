@@ -1,12 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { SharedFileList } from "@tutor/contract";
-import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  deleteSharedFileApi,
-  fetchSharedFiles,
-  importSharedFile,
-  previewSharedFile,
-} from "@/test/api-mock-seam";
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
+import { testClientServices } from "@/test/portal-fixture";
 import {
   act,
   fireEvent,
@@ -23,30 +26,10 @@ import { SharedPage } from "./SharedPage";
  * 删除按钮按权限显示（canDelete）+ 删除确认弹层。
  */
 
-const apiMocks = vi.hoisted(() => ({
-  fetchSharedFiles: vi.fn(),
-  previewSharedFile: vi.fn(),
-  importSharedFile: vi.fn(),
-  deleteSharedFileApi: vi.fn(),
-  fetchLibraryFolders: vi.fn(),
-}));
-
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchSharedFiles: apiMocks.fetchSharedFiles,
-    previewSharedFile: apiMocks.previewSharedFile,
-    importSharedFile: apiMocks.importSharedFile,
-    deleteSharedFileApi: apiMocks.deleteSharedFileApi,
-    fetchLibraryFolders: apiMocks.fetchLibraryFolders,
-  };
-});
-
-vi.mocked(fetchSharedFiles);
-vi.mocked(previewSharedFile);
-vi.mocked(importSharedFile);
-vi.mocked(deleteSharedFileApi);
+let mockedFetchSharedFiles: MockInstance<ApiServices["fetchSharedFiles"]>;
+let mockedPreviewSharedFile: MockInstance<ApiServices["previewSharedFile"]>;
+let mockedImportSharedFile: MockInstance<ApiServices["importSharedFile"]>;
+let mockedDeleteSharedFile: MockInstance<ApiServices["deleteSharedFileApi"]>;
 
 function fileList(overrides: Partial<SharedFileList> = {}): SharedFileList {
   return {
@@ -90,8 +73,21 @@ function renderPage() {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  apiMocks.fetchLibraryFolders.mockResolvedValue({ folders: [] });
+  mockedFetchSharedFiles = vi
+    .spyOn(testClientServices, "fetchSharedFiles")
+    .mockImplementation(() => new Promise(() => undefined));
+  mockedPreviewSharedFile = vi
+    .spyOn(testClientServices, "previewSharedFile")
+    .mockImplementation(() => new Promise(() => undefined));
+  mockedImportSharedFile = vi
+    .spyOn(testClientServices, "importSharedFile")
+    .mockImplementation(() => new Promise(() => undefined));
+  mockedDeleteSharedFile = vi
+    .spyOn(testClientServices, "deleteSharedFileApi")
+    .mockImplementation(() => new Promise(() => undefined));
+  vi.spyOn(testClientServices, "fetchLibraryFolders").mockResolvedValue({
+    folders: [],
+  });
 });
 
 describe("SharedPage 文件卡片与来源标签", () => {
@@ -99,13 +95,13 @@ describe("SharedPage 文件卡片与来源标签", () => {
     let fail: (error: Error) => void = () => {
       throw new Error("请求未开始");
     };
-    vi.mocked(apiMocks.deleteSharedFileApi).mockImplementationOnce(
+    mockedDeleteSharedFile.mockImplementationOnce(
       () =>
         new Promise((_resolve, reject) => {
           fail = reject;
         }),
     );
-    apiMocks.fetchSharedFiles.mockResolvedValue(fileList());
+    mockedFetchSharedFiles.mockResolvedValue(fileList());
     renderPage();
     fireEvent.click(
       (
@@ -135,7 +131,7 @@ describe("SharedPage 文件卡片与来源标签", () => {
   });
 
   it("模态初始聚焦、约束背景焦点，Esc 取消后归还触发者", async () => {
-    apiMocks.fetchSharedFiles.mockResolvedValue(fileList());
+    mockedFetchSharedFiles.mockResolvedValue(fileList());
     renderPage();
     const trigger = (
       await screen.findAllByRole("button", { name: /^删除共享文件/ })
@@ -157,11 +153,11 @@ describe("SharedPage 文件卡片与来源标签", () => {
       expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument(),
     );
     await waitFor(() => expect(trigger).toHaveFocus());
-    expect(apiMocks.deleteSharedFileApi).not.toHaveBeenCalled();
+    expect(mockedDeleteSharedFile).not.toHaveBeenCalled();
   });
 
   it("渲染卡片：标题、发布者、题数、来源标签（在线发布 / 本地文件）", async () => {
-    apiMocks.fetchSharedFiles.mockResolvedValue(fileList());
+    mockedFetchSharedFiles.mockResolvedValue(fileList());
     renderPage();
 
     expect(await screen.findByText("练习四")).toBeInTheDocument();
@@ -180,7 +176,7 @@ describe("SharedPage 文件卡片与来源标签", () => {
   });
 
   it("搜索：按标题/发布者即时过滤，无匹配显示空态提示", async () => {
-    apiMocks.fetchSharedFiles.mockResolvedValue(fileList());
+    mockedFetchSharedFiles.mockResolvedValue(fileList());
     renderPage();
     await screen.findByText("练习四");
 
@@ -197,13 +193,13 @@ describe("SharedPage 文件卡片与来源标签", () => {
   });
 
   it("空目录显示空态引导（发布入口与本地放入说明）", async () => {
-    apiMocks.fetchSharedFiles.mockResolvedValue(fileList({ files: [] }));
+    mockedFetchSharedFiles.mockResolvedValue(fileList({ files: [] }));
     renderPage();
     expect(await screen.findByText("共享目录还是空的")).toBeInTheDocument();
   });
 
   it("规模防线提示：truncated 与 oversizeHidden", async () => {
-    apiMocks.fetchSharedFiles.mockResolvedValue(
+    mockedFetchSharedFiles.mockResolvedValue(
       fileList({ truncated: true, oversizeHidden: 2 }),
     );
     renderPage();
@@ -214,8 +210,8 @@ describe("SharedPage 文件卡片与来源标签", () => {
 
 describe("SharedPage 预览抽屉与导入", () => {
   it("点「导入到我的资源库」→ 抽屉展示统计与动作清单 → 确认导入成功", async () => {
-    apiMocks.fetchSharedFiles.mockResolvedValue(fileList());
-    apiMocks.previewSharedFile.mockResolvedValue({
+    mockedFetchSharedFiles.mockResolvedValue(fileList());
+    mockedPreviewSharedFile.mockResolvedValue({
       summary: {
         unitCount: 1,
         lectureCount: 0,
@@ -233,8 +229,10 @@ describe("SharedPage 预览抽屉与导入", () => {
         },
       ],
       warnings: [],
+      markdown: "# 练习四\n",
     });
-    apiMocks.importSharedFile.mockResolvedValue({
+    mockedImportSharedFile.mockResolvedValue({
+      importId: "11111111-1111-4111-8111-111111111111",
       units: [
         { id: "练习四", title: "练习四", inserted: true, updated: false },
       ],
@@ -258,23 +256,32 @@ describe("SharedPage 预览抽屉与导入", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "确认导入" }));
     expect(await screen.findByText(/导入完成/)).toBeInTheDocument();
-    expect(apiMocks.importSharedFile).toHaveBeenCalledWith({
+    expect(mockedImportSharedFile).toHaveBeenCalledWith({
       filename: "练习四-teacher-20260930-120000.md",
     });
   });
 
   it("有 error 级 lint 时禁用「导入到我的资源库」并显示错误说明", async () => {
-    apiMocks.fetchSharedFiles.mockResolvedValue(fileList());
-    apiMocks.previewSharedFile.mockResolvedValue({
+    mockedFetchSharedFiles.mockResolvedValue(fileList());
+    mockedPreviewSharedFile.mockResolvedValue({
       summary: {
         unitCount: 1,
         lectureCount: 0,
         questionCount: 0,
         typeDistribution: {},
       },
-      issues: [{ level: "error", line: 3, message: "题目缺少答案", rule: "X" }],
+      issues: [
+        {
+          level: "error",
+          line: 3,
+          column: 1,
+          code: "MISSING_ANSWER",
+          message: "题目缺少答案",
+        },
+      ],
       actions: [],
       warnings: [],
+      markdown: "# 练习四\n",
     });
     renderPage();
     await screen.findByText("练习四");
@@ -291,8 +298,8 @@ describe("SharedPage 预览抽屉与导入", () => {
 
 describe("SharedPage 查看预览抽屉", () => {
   it("点「预览」→ 抽屉渲染原文内容 → 「导入到我的资源库」切换到导入抽屉", async () => {
-    apiMocks.fetchSharedFiles.mockResolvedValue(fileList());
-    apiMocks.previewSharedFile.mockResolvedValue({
+    mockedFetchSharedFiles.mockResolvedValue(fileList());
+    mockedPreviewSharedFile.mockResolvedValue({
       summary: {
         unitCount: 1,
         lectureCount: 0,
@@ -329,15 +336,23 @@ describe("SharedPage 查看预览抽屉", () => {
   });
 
   it("预览：有 error 级 lint 时提示导入会被拒绝，内容仍可查看", async () => {
-    apiMocks.fetchSharedFiles.mockResolvedValue(fileList());
-    apiMocks.previewSharedFile.mockResolvedValue({
+    mockedFetchSharedFiles.mockResolvedValue(fileList());
+    mockedPreviewSharedFile.mockResolvedValue({
       summary: {
         unitCount: 1,
         lectureCount: 0,
         questionCount: 0,
         typeDistribution: {},
       },
-      issues: [{ level: "error", line: 3, message: "题目缺少答案", rule: "X" }],
+      issues: [
+        {
+          level: "error",
+          line: 3,
+          column: 1,
+          code: "MISSING_ANSWER",
+          message: "题目缺少答案",
+        },
+      ],
       actions: [],
       warnings: [],
       markdown: "# 练习四\n\n题目内容。\n",
@@ -355,8 +370,8 @@ describe("SharedPage 查看预览抽屉", () => {
   });
 
   it("预览加载失败：展示错误与重试按钮", async () => {
-    apiMocks.fetchSharedFiles.mockResolvedValue(fileList());
-    apiMocks.previewSharedFile.mockRejectedValue(new Error("共享文件不存在"));
+    mockedFetchSharedFiles.mockResolvedValue(fileList());
+    mockedPreviewSharedFile.mockRejectedValue(new Error("共享文件不存在"));
     renderPage();
     await screen.findByText("练习四");
 
@@ -372,8 +387,8 @@ describe("SharedPage 查看预览抽屉", () => {
 
 describe("SharedPage 删除权限（canDelete）", () => {
   it("canDelete=false（本地文件）不显示删除按钮；canDelete=true 显示并走确认弹层", async () => {
-    apiMocks.fetchSharedFiles.mockResolvedValue(fileList());
-    apiMocks.deleteSharedFileApi.mockResolvedValue(null);
+    mockedFetchSharedFiles.mockResolvedValue(fileList());
+    mockedDeleteSharedFile.mockResolvedValue(null);
     renderPage();
     await screen.findByText("练习四");
 
@@ -391,7 +406,7 @@ describe("SharedPage 删除权限（canDelete）", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     await waitFor(() =>
-      expect(apiMocks.deleteSharedFileApi).toHaveBeenCalledWith(
+      expect(mockedDeleteSharedFile).toHaveBeenCalledWith(
         "练习四-teacher-20260930-120000.md",
       ),
     );

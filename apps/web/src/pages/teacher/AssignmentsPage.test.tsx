@@ -8,17 +8,16 @@ import type {
   TeacherAssignmentListData,
 } from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  deleteAssignmentApi,
-  fetchAssignmentsApi,
-  fetchCourseDetail,
-  fetchLibraryFolders,
-  fetchLibraryUnits,
-  fetchPracticeFeedbackSettings,
-  fetchStudentsApi,
-  fetchTeacherCourses,
-} from "@/test/api-mock-seam";
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
+import { testClientServices } from "@/test/portal-fixture";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { chooseSelectOption } from "@/test/select-test-utils";
 import AssignmentsPage from "./AssignmentsPage";
@@ -29,30 +28,16 @@ import AssignmentsPage from "./AssignmentsPage";
  * AssignmentEditDialog.test.tsx；API 层 mock（真实接口行为由后端集成覆盖）。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchAssignmentsApi: vi.fn(),
-    fetchAssignmentDetailApi: vi.fn(),
-    fetchTeacherCourses: vi.fn(),
-    fetchCourseDetail: vi.fn(),
-    fetchStudentsApi: vi.fn(),
-    fetchLibraryFolders: vi.fn(),
-    fetchLibraryUnits: vi.fn(),
-    fetchPracticeFeedbackSettings: vi.fn(),
-    deleteAssignmentApi: vi.fn(),
-  };
-});
-
-const mockedFetchAssignments = vi.mocked(fetchAssignmentsApi);
-const mockedFetchCourses = vi.mocked(fetchTeacherCourses);
-const mockedFetchDetail = vi.mocked(fetchCourseDetail);
-const mockedFetchStudents = vi.mocked(fetchStudentsApi);
-const mockedFetchFolders = vi.mocked(fetchLibraryFolders);
-const mockedFetchLibraryUnits = vi.mocked(fetchLibraryUnits);
-const mockedFetchPracticeFeedback = vi.mocked(fetchPracticeFeedbackSettings);
-const mockedDelete = vi.mocked(deleteAssignmentApi);
+let mockedFetchAssignments: MockInstance<ApiServices["fetchAssignmentsApi"]>;
+let mockedFetchCourses: MockInstance<ApiServices["fetchTeacherCourses"]>;
+let mockedFetchDetail: MockInstance<ApiServices["fetchCourseDetail"]>;
+let mockedFetchStudents: MockInstance<ApiServices["fetchStudentsApi"]>;
+let mockedFetchFolders: MockInstance<ApiServices["fetchLibraryFolders"]>;
+let mockedFetchLibraryUnits: MockInstance<ApiServices["fetchLibraryUnits"]>;
+let mockedFetchPracticeFeedback: MockInstance<
+  ApiServices["fetchPracticeFeedbackSettings"]
+>;
+let mockedDelete: MockInstance<ApiServices["deleteAssignmentApi"]>;
 
 const STUDENT_A_ID = "11111111-1111-4111-8111-111111111111";
 const COURSE_ID = "33333333-3333-4333-8333-333333333333";
@@ -203,17 +188,37 @@ function renderPage(initialEntry = "/t/assignments") {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  mockedFetchCourses.mockResolvedValue(COURSES);
-  mockedFetchDetail.mockResolvedValue(COURSE_DETAIL);
-  mockedFetchStudents.mockResolvedValue(STUDENTS);
-  mockedFetchFolders.mockResolvedValue({ folders: [] });
-  mockedFetchLibraryUnits.mockResolvedValue({ units: [] } as LibraryUnitList);
-  mockedFetchPracticeFeedback.mockResolvedValue({
-    practiceFeedbackPolicy: null,
-    studentSelfReviewEnabled: false,
-    updatedAt: "1970-01-01T00:00:00.000Z",
-  });
+  mockedFetchAssignments = vi
+    .spyOn(testClientServices, "fetchAssignmentsApi")
+    .mockImplementation(() => new Promise(() => undefined));
+  vi.spyOn(testClientServices, "fetchAssignmentDetailApi").mockImplementation(
+    () => new Promise(() => undefined),
+  );
+  mockedFetchCourses = vi
+    .spyOn(testClientServices, "fetchTeacherCourses")
+    .mockResolvedValue(COURSES);
+  mockedFetchDetail = vi
+    .spyOn(testClientServices, "fetchCourseDetail")
+    .mockResolvedValue(COURSE_DETAIL);
+  mockedFetchStudents = vi
+    .spyOn(testClientServices, "fetchStudentsApi")
+    .mockResolvedValue(STUDENTS);
+  mockedFetchFolders = vi
+    .spyOn(testClientServices, "fetchLibraryFolders")
+    .mockResolvedValue({ folders: [] });
+  mockedFetchLibraryUnits = vi
+    .spyOn(testClientServices, "fetchLibraryUnits")
+    .mockResolvedValue({ units: [] } as LibraryUnitList);
+  mockedFetchPracticeFeedback = vi
+    .spyOn(testClientServices, "fetchPracticeFeedbackSettings")
+    .mockResolvedValue({
+      practiceFeedbackPolicy: null,
+      studentSelfReviewEnabled: false,
+      updatedAt: "1970-01-01T00:00:00.000Z",
+    });
+  mockedDelete = vi
+    .spyOn(testClientServices, "deleteAssignmentApi")
+    .mockImplementation(() => new Promise(() => undefined));
 });
 
 describe("AssignmentsPage 三态", () => {
@@ -227,7 +232,6 @@ describe("AssignmentsPage 三态", () => {
   });
 
   it("加载失败显示错误原因与重试按钮，重试后恢复", async () => {
-    mockedFetchAssignments.mockReset();
     mockedFetchAssignments.mockRejectedValueOnce(new Error("连不上服务器"));
     renderPage();
     expect(await screen.findByText("作业加载失败")).toBeInTheDocument();
@@ -239,7 +243,6 @@ describe("AssignmentsPage 三态", () => {
   });
 
   it("空态解释原因并给出下一步动作（资源库 + 多单元语境）", async () => {
-    mockedFetchAssignments.mockReset();
     mockedFetchAssignments.mockResolvedValue({ assignments: [] });
     renderPage();
     expect(await screen.findByText("还没有作业")).toBeInTheDocument();

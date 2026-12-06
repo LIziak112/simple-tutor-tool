@@ -5,15 +5,17 @@ import type {
   TeacherAttemptCard,
 } from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  ApiError,
-  fetchAnalyticsStudentApi,
-  fetchQuestionReviewApi,
-  fetchStudentReports,
-  fetchTeacherAttemptsApi,
-  fetchTeacherCourses,
-} from "@/test/api-mock-seam";
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
+import { ApiError } from "@/lib/api-response";
+import { testClientServices } from "@/test/portal-fixture";
 import {
   act,
   fireEvent,
@@ -32,25 +34,11 @@ import StudentHomePage from "./StudentHomePage";
  * 测试随之删除；不再需要 echarts 桩）。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchAnalyticsStudentApi: vi.fn(),
-    fetchTeacherCourses: vi.fn(),
-    // T4.7 报告区（列表默认空；报告区自身行为在 StudentReportsSection.test 覆盖）
-    fetchStudentReports: vi.fn(),
-    // T-PR4 Web-2：作答记录区与「错题与存疑」聚合（区域行为在本文件覆盖）
-    fetchTeacherAttemptsApi: vi.fn(),
-    fetchQuestionReviewApi: vi.fn(),
-  };
-});
-
-const mockedStudent = vi.mocked(fetchAnalyticsStudentApi);
-const mockedCourses = vi.mocked(fetchTeacherCourses);
-const mockedReports = vi.mocked(fetchStudentReports);
-const mockedAttempts = vi.mocked(fetchTeacherAttemptsApi);
-const mockedReview = vi.mocked(fetchQuestionReviewApi);
+let mockedStudent: MockInstance<ApiServices["fetchAnalyticsStudentApi"]>;
+let mockedCourses: MockInstance<ApiServices["fetchTeacherCourses"]>;
+let mockedReports: MockInstance<ApiServices["fetchStudentReports"]>;
+let mockedAttempts: MockInstance<ApiServices["fetchTeacherAttemptsApi"]>;
+let mockedReview: MockInstance<ApiServices["fetchQuestionReviewApi"]>;
 
 const S2 = "22222222-2222-4222-8222-222222222222";
 const COURSE_A = "44444444-4444-4444-8444-444444444444";
@@ -365,12 +353,22 @@ function renderPage(initialEntry = `/t/students/${S2}`) {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  mockedCourses.mockResolvedValue({ courses: [] });
-  mockedReports.mockResolvedValue({ reports: [] });
+  mockedStudent = vi
+    .spyOn(testClientServices, "fetchAnalyticsStudentApi")
+    .mockImplementation(() => new Promise(() => undefined));
+  mockedCourses = vi
+    .spyOn(testClientServices, "fetchTeacherCourses")
+    .mockResolvedValue({ courses: [] });
+  mockedReports = vi
+    .spyOn(testClientServices, "fetchStudentReports")
+    .mockResolvedValue({ reports: [] });
   // T-PR4 Web-2 新区默认空（区域行为在各自用例里覆盖）
-  mockedAttempts.mockResolvedValue({ attempts: [], total: 0 });
-  mockedReview.mockResolvedValue({ total: 0, nextCursor: null, questions: [] });
+  mockedAttempts = vi
+    .spyOn(testClientServices, "fetchTeacherAttemptsApi")
+    .mockResolvedValue({ attempts: [], total: 0 });
+  mockedReview = vi
+    .spyOn(testClientServices, "fetchQuestionReviewApi")
+    .mockResolvedValue({ total: 0, nextCursor: null, questions: [] });
 });
 
 describe("StudentHomePage 三态", () => {

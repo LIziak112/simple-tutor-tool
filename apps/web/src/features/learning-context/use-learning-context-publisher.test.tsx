@@ -1,8 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { LearningContext } from "@tutor/contract";
 import { type ReactNode, StrictMode } from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { resolveLearningContext } from "@/test/api-mock-seam";
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
+import { testClientServices } from "@/test/portal-fixture";
 import {
   act,
   cleanup,
@@ -15,13 +23,13 @@ import { learningContextStore } from "./learning-context-store";
 import { LearningPrincipalContext } from "./learning-principal";
 import { useLearningContextPublisher } from "./use-learning-context-publisher";
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
-  resolveLearningContext: vi.fn(() => new Promise(() => {})),
-}));
+let mockedResolveLearningContext: MockInstance<
+  ApiServices["resolveLearningContext"]
+>;
+
 beforeEach(() => {
-  vi.mocked(resolveLearningContext)
-    .mockReset()
+  mockedResolveLearningContext = vi
+    .spyOn(testClientServices, "resolveLearningContext")
     .mockImplementation(() => new Promise(() => {}));
   learningContextStore.setVisible(true);
   learningContextStore.reset();
@@ -157,7 +165,7 @@ it("跨路由迟到canonical不覆盖新host同名题，旧DOM交互也无发布
     defaultOptions: { queries: { retry: false } },
   });
   let finish!: (c: LearningContext) => void;
-  vi.mocked(resolveLearningContext).mockReturnValueOnce(
+  mockedResolveLearningContext.mockReturnValueOnce(
     new Promise((done) => {
       finish = done;
     }),
@@ -180,7 +188,9 @@ it("跨路由迟到canonical不覆盖新host同名题，旧DOM交互也无发布
       }),
     { wrapper, initialProps: { route: oldRoute, revision: oldRevision } },
   );
-  await waitFor(() => expect(resolveLearningContext).toHaveBeenCalledTimes(1));
+  await waitFor(() =>
+    expect(mockedResolveLearningContext).toHaveBeenCalledTimes(1),
+  );
   const oldView = learningContextStore.getSnapshot().host?.viewId;
   hook.rerender({ route: nextRoute, revision: nextRevision });
   await act(async () =>

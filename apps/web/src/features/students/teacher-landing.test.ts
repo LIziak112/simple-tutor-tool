@@ -1,6 +1,5 @@
-// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchStudentsApi } from "@/test/api-mock-seam";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
 import { testClientServices, testPortalRoutes } from "@/test/portal-fixture";
 import { resolveTeacherLanding, teacherLandingPath } from "./teacher-landing";
 
@@ -10,15 +9,12 @@ import { resolveTeacherLanding, teacherLandingPath } from "./teacher-landing";
  * （不阻塞登录）。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
-  fetchStudentsApi: vi.fn(),
-}));
-
-const mockedStudents = vi.mocked(fetchStudentsApi);
+let mockedStudents: ReturnType<typeof vi.fn<ApiServices["fetchStudentsApi"]>>;
+let clients: ApiServices;
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  mockedStudents = vi.fn<ApiServices["fetchStudentsApi"]>();
+  clients = { ...testClientServices, fetchStudentsApi: mockedStudents };
 });
 
 describe("teacherLandingPath（纯函数）", () => {
@@ -74,14 +70,14 @@ describe("resolveTeacherLanding（登录时的落点解析）", () => {
       ],
     });
     await expect(
-      resolveTeacherLanding(testPortalRoutes, testClientServices),
+      resolveTeacherLanding(testPortalRoutes, clients),
     ).resolves.toBe("/t/students/active-1");
   });
 
   it("学生列表取失败 → 回落学生列表，不阻塞登录", async () => {
     mockedStudents.mockRejectedValue(new Error("network down"));
     await expect(
-      resolveTeacherLanding(testPortalRoutes, testClientServices),
+      resolveTeacherLanding(testPortalRoutes, clients),
     ).resolves.toBe("/t/students");
   });
 });

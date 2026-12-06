@@ -4,14 +4,24 @@ import type {
   TeacherAttemptCard,
   TeacherAttemptListData,
 } from "@tutor/contract";
+import { render as baseRender } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  downloadTeacherExportCsv,
-  fetchStudentsApi,
-  fetchTeacherAttemptsApi,
-} from "@/test/api-mock-seam";
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
 import { localInputToUtcIso } from "@/lib/time";
+import { createPortalRoutes } from "@/portals/routes";
+import {
+  createTestRuntime,
+  TestPortalProvider,
+  testClientServices,
+} from "@/test/portal-fixture";
 import {
   fireEvent,
   render,
@@ -19,9 +29,6 @@ import {
   waitFor,
   within,
 } from "@/test/render-with-portal";
-import { render as baseRender } from "@testing-library/react";
-import { createPortalRoutes } from "@/portals/routes";
-import { createTestRuntime, TestPortalProvider } from "@/test/portal-fixture";
 import { chooseSelectOption } from "@/test/select-test-utils";
 import DataPage from "./DataPage";
 
@@ -32,19 +39,9 @@ import DataPage from "./DataPage";
  * T3.4 增补：「导出 CSV」按钮携带当前筛选（映射口径见 exportCsvParamsOf）。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchTeacherAttemptsApi: vi.fn(),
-    fetchStudentsApi: vi.fn(),
-    downloadTeacherExportCsv: vi.fn(),
-  };
-});
-
-const mockedAttempts = vi.mocked(fetchTeacherAttemptsApi);
-const mockedStudents = vi.mocked(fetchStudentsApi);
-const mockedDownload = vi.mocked(downloadTeacherExportCsv);
+let mockedAttempts: MockInstance<ApiServices["fetchTeacherAttemptsApi"]>;
+let mockedStudents: MockInstance<ApiServices["fetchStudentsApi"]>;
+let mockedDownload: MockInstance<ApiServices["downloadTeacherExportCsv"]>;
 
 const STUDENT_ID = "11111111-1111-4111-8111-111111111111";
 const STUDENT_B_ID = "22222222-2222-4222-8222-222222222222";
@@ -120,8 +117,15 @@ function renderPage(initialEntry = "/t/data") {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  mockedStudents.mockResolvedValue(STUDENTS);
+  mockedAttempts = vi
+    .spyOn(testClientServices, "fetchTeacherAttemptsApi")
+    .mockImplementation(() => new Promise(() => undefined));
+  mockedStudents = vi
+    .spyOn(testClientServices, "fetchStudentsApi")
+    .mockResolvedValue(STUDENTS);
+  mockedDownload = vi
+    .spyOn(testClientServices, "downloadTeacherExportCsv")
+    .mockImplementation(() => new Promise(() => undefined));
 });
 
 describe("DataPage 三态", () => {

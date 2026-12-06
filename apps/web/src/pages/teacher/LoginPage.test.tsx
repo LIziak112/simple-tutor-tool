@@ -1,6 +1,17 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { StudentListData, StudentSummary } from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
+import { ApiError } from "@/lib/api-response";
+import { testClientServices } from "@/test/portal-fixture";
 import {
   act,
   fireEvent,
@@ -16,40 +27,28 @@ import { LoginPage } from "./LoginPage";
  * 服务端错误文案展示、成功登录后 localStorage 记住登录名供下次预填。
  */
 
-/** api 模块的 mock 实现（hoisted：vi.mock 工厂在模块作用域执行） */
-const apiMocks = vi.hoisted(() => {
-  /** 与真实 ApiError 同构的测试替身（code/status 可供断言分支） */
-  class ApiError extends Error {
-    code: string;
-    status: number;
-    constructor(code: string, message: string, status: number) {
-      super(message);
-      this.code = code;
-      this.status = status;
-    }
-  }
-  return {
-    ApiError,
-    fetchTeacherStatus: vi.fn(),
-    setupTeacher: vi.fn(),
-    loginTeacher: vi.fn(),
-    logoutTeacher: vi.fn(),
-    fetchTeacherMe: vi.fn(),
-    fetchStudentsApi: vi.fn(),
-  };
-});
+let mockedFetchTeacherStatus: MockInstance<ApiServices["fetchTeacherStatus"]>;
+let mockedLoginTeacher: MockInstance<ApiServices["loginTeacher"]>;
+let mockedFetchStudents: MockInstance<ApiServices["fetchStudentsApi"]>;
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/test/api-mock-seam")>()),
-  ApiError: apiMocks.ApiError,
-  api: {},
-  fetchTeacherStatus: apiMocks.fetchTeacherStatus,
-  setupTeacher: apiMocks.setupTeacher,
-  loginTeacher: apiMocks.loginTeacher,
-  logoutTeacher: apiMocks.logoutTeacher,
-  fetchTeacherMe: apiMocks.fetchTeacherMe,
-  fetchStudentsApi: apiMocks.fetchStudentsApi,
-}));
+function makeStudentSummary(
+  id: string,
+  overrides: Partial<StudentSummary> = {},
+): StudentSummary {
+  return {
+    id,
+    displayName: id,
+    loginName: id,
+    linkEnabled: true,
+    passwordEnabled: true,
+    hasPassword: false,
+    linkToken: "tok",
+    note: null,
+    archived: false,
+    createdAt: "2026-09-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
 
 function CurrentPath() {
   return <output aria-label="当前路径">{useLocation().pathname}</output>;
@@ -81,15 +80,29 @@ function renderLoginPage(
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
   window.localStorage.clear();
   // 默认场景：教师已设置（登录页正常展示）
-  apiMocks.fetchTeacherStatus.mockResolvedValue({
-    hasTeacher: true,
-    registrationOpen: false,
-  });
+  mockedFetchTeacherStatus = vi
+    .spyOn(testClientServices, "fetchTeacherStatus")
+    .mockResolvedValue({
+      hasTeacher: true,
+      registrationOpen: false,
+      personalRegistrationOpen: false,
+    });
+  vi.spyOn(testClientServices, "setupTeacher").mockImplementation(
+    () => new Promise(() => undefined),
+  );
+  mockedLoginTeacher = vi
+    .spyOn(testClientServices, "loginTeacher")
+    .mockImplementation(() => new Promise(() => undefined));
+  vi.spyOn(testClientServices, "logoutTeacher").mockResolvedValue(null);
+  vi.spyOn(testClientServices, "fetchTeacherMe").mockImplementation(
+    () => new Promise(() => undefined),
+  );
   // Web-4 落点解析的默认场景：空学生名单 → 学生列表
-  apiMocks.fetchStudentsApi.mockResolvedValue({ students: [] });
+  mockedFetchStudents = vi
+    .spyOn(testClientServices, "fetchStudentsApi")
+    .mockResolvedValue({ students: [] });
 });
 
 describe("LoginPage 表单校验", () => {
@@ -107,7 +120,7 @@ describe("LoginPage 表单校验", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "登录名至少需要 2 个字符",
     );
-    expect(apiMocks.loginTeacher).not.toHaveBeenCalled();
+    expect(mockedLoginTeacher).not.toHaveBeenCalled();
   });
 
   it("登录名含非法字符（空格/斜杠）时提示字符集规则，且不发起请求", async () => {
@@ -125,7 +138,7 @@ describe("LoginPage 表单校验", () => {
         "登录名只能包含中文、字母、数字、下划线或连字符",
       );
     }
-    expect(apiMocks.loginTeacher).not.toHaveBeenCalled();
+    expect(mockedLoginTeacher).not.toHaveBeenCalled();
   });
 
   it("密码为空提交时提示「请输入密码」，且不发起请求", async () => {
@@ -140,14 +153,13 @@ describe("LoginPage 表单校验", () => {
     fireEvent.click(screen.getByRole("button", { name: "登录" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("请输入密码");
-    expect(apiMocks.loginTeacher).not.toHaveBeenCalled();
+    expect(mockedLoginTeacher).not.toHaveBeenCalled();
   });
 });
 
 describe("LoginPage 服务端错误文案", () => {
   it("账号停用（403 ACCOUNT_DISABLED）时展示服务端文案", async () => {
-    const { ApiError } = apiMocks;
-    apiMocks.loginTeacher.mockRejectedValue(
+    mockedLoginTeacher.mockRejectedValue(
       new ApiError("ACCOUNT_DISABLED", "账号已被停用，请联系管理员", 403),
     );
     renderLoginPage();
@@ -169,8 +181,7 @@ describe("LoginPage 服务端错误文案", () => {
   });
 
   it("凭证错误（401 INVALID_CREDENTIALS）时展示统一口径文案", async () => {
-    const { ApiError } = apiMocks;
-    apiMocks.loginTeacher.mockRejectedValue(
+    mockedLoginTeacher.mockRejectedValue(
       new ApiError("INVALID_CREDENTIALS", "登录名或密码不正确", 401),
     );
     renderLoginPage();
@@ -194,9 +205,10 @@ describe("LoginPage 服务端错误文案", () => {
 
 describe("LoginPage 记住登录名（localStorage 预填）", () => {
   it("成功登录后写入 localStorage 并进入教师端", async () => {
-    apiMocks.loginTeacher.mockResolvedValue({
+    mockedLoginTeacher.mockResolvedValue({
       id: "t1",
       loginName: "王老师",
+      accountKind: "class",
       isAdmin: false,
       createdAt: "2026-01-01T00:00:00.000Z",
     });
@@ -218,7 +230,7 @@ describe("LoginPage 记住登录名（localStorage 预填）", () => {
       expect(screen.getByTestId("students-list")).toBeInTheDocument();
     });
     // TanStack Query v5 的 mutationFn 会附带第二个 context 参数，只断言首个参数
-    expect(apiMocks.loginTeacher.mock.calls[0]?.[0]).toEqual({
+    expect(mockedLoginTeacher.mock.calls[0]?.[0]).toEqual({
       loginName: "王老师",
       password: "1234abcd",
     });
@@ -228,8 +240,7 @@ describe("LoginPage 记住登录名（localStorage 预填）", () => {
   });
 
   it("登录失败不写入 localStorage（避免记住敲错的登录名）", async () => {
-    const { ApiError } = apiMocks;
-    apiMocks.loginTeacher.mockRejectedValue(
+    mockedLoginTeacher.mockRejectedValue(
       new ApiError("INVALID_CREDENTIALS", "登录名或密码不正确", 401),
     );
     renderLoginPage();
@@ -274,9 +285,10 @@ describe("LoginPage 登录后落点（T-PR4 Web-4）", () => {
   }
 
   function mockSuccessfulLogin(): void {
-    apiMocks.loginTeacher.mockResolvedValue({
+    mockedLoginTeacher.mockResolvedValue({
       id: "t1",
       loginName: "王老师",
+      accountKind: "class",
       isAdmin: false,
       createdAt: "2026-01-01T00:00:00.000Z",
     });
@@ -284,20 +296,12 @@ describe("LoginPage 登录后落点（T-PR4 Web-4）", () => {
 
   it("名下恰 1 名未归档学生 → 登录后直接落到该生学生主页", async () => {
     mockSuccessfulLogin();
-    apiMocks.fetchStudentsApi.mockResolvedValue({
+    mockedFetchStudents.mockResolvedValue({
       students: [
-        {
-          id: "stu-solo",
+        makeStudentSummary("stu-solo", {
           displayName: "独苗",
           loginName: "solo",
-          linkEnabled: true,
-          passwordEnabled: true,
-          hasPassword: false,
-          linkToken: "tok",
-          note: null,
-          archived: false,
-          createdAt: "2026-09-01T00:00:00.000Z",
-        },
+        }),
       ],
     });
     renderLoginPage();
@@ -307,7 +311,7 @@ describe("LoginPage 登录后落点（T-PR4 Web-4）", () => {
 
   it("学生列表取失败 → 回落学生列表（不阻塞登录，localStorage 照常记住）", async () => {
     mockSuccessfulLogin();
-    apiMocks.fetchStudentsApi.mockRejectedValue(new Error("network"));
+    mockedFetchStudents.mockRejectedValue(new Error("network"));
     renderLoginPage();
     await submitLogin();
     expect(await screen.findByTestId("students-list")).toBeInTheDocument();
@@ -319,9 +323,10 @@ describe("LoginPage 登录后落点（T-PR4 Web-4）", () => {
 
 describe("LoginPage 注册入口（T2B.6：按 status.registrationOpen 显示）", () => {
   it("开关开：显示「没有账号？注册」链接指向 /t/register", async () => {
-    apiMocks.fetchTeacherStatus.mockResolvedValue({
+    mockedFetchTeacherStatus.mockResolvedValue({
       hasTeacher: true,
       registrationOpen: true,
+      personalRegistrationOpen: false,
     });
     renderLoginPage();
     const link = await screen.findByRole("link", { name: "注册" });
@@ -329,9 +334,10 @@ describe("LoginPage 注册入口（T2B.6：按 status.registrationOpen 显示）
   });
 
   it("开关关：不显示注册入口", async () => {
-    apiMocks.fetchTeacherStatus.mockResolvedValue({
+    mockedFetchTeacherStatus.mockResolvedValue({
       hasTeacher: true,
       registrationOpen: false,
+      personalRegistrationOpen: false,
     });
     renderLoginPage();
     await waitFor(() => {
@@ -347,15 +353,15 @@ it("异步落点等待时外部B替换，不消费旧A成功结果导航", async
   const cache = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  apiMocks.loginTeacher.mockResolvedValue({
+  mockedLoginTeacher.mockResolvedValue({
     id: "teacher-a",
     loginName: "teacher-a",
     isAdmin: false,
     accountKind: "class",
     createdAt: "2026-01-01",
   });
-  let release: (data: { students: { id: string }[] }) => void = () => {};
-  apiMocks.fetchStudentsApi.mockImplementationOnce(
+  let release: (data: StudentListData) => void = () => {};
+  mockedFetchStudents.mockImplementationOnce(
     () =>
       new Promise((resolve) => {
         release = resolve;
@@ -369,11 +375,11 @@ it("异步落点等待时外部B替换，不消费旧A成功结果导航", async
     target: { value: "1234abcd" },
   });
   fireEvent.click(screen.getByRole("button", { name: "登录" }));
-  await waitFor(() => expect(apiMocks.fetchStudentsApi).toHaveBeenCalled());
+  await waitFor(() => expect(mockedFetchStudents).toHaveBeenCalled());
   await act(async () => {
     cache.setQueryData(["teacher", "me"], { id: "teacher-b" });
     cache.setQueryData(["teacher", "private-b"], "B");
-    release({ students: [{ id: "student-of-a" }] });
+    release({ students: [makeStudentSummary("student-of-a")] });
   });
   expect(await screen.findByRole("alert")).toHaveTextContent("账号状态已变化");
   expect(screen.queryByTestId("student-home")).not.toBeInTheDocument();
@@ -386,7 +392,7 @@ it("同页第二次登录B后旧A异步落点不能借B凭据导航", async () =
   const cache = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  apiMocks.loginTeacher
+  mockedLoginTeacher
     .mockResolvedValueOnce({
       id: "teacher-a",
       loginName: "teacher-a",
@@ -401,9 +407,9 @@ it("同页第二次登录B后旧A异步落点不能借B凭据导航", async () =
       isAdmin: false,
       createdAt: "2026-01-01",
     });
-  let releaseA: (value: { students: { id: string }[] }) => void = () => {},
-    releaseB: (value: { students: { id: string }[] }) => void = () => {};
-  apiMocks.fetchStudentsApi
+  let releaseA: (value: StudentListData) => void = () => {},
+    releaseB: (value: StudentListData) => void = () => {};
+  mockedFetchStudents
     .mockImplementationOnce(
       () =>
         new Promise((resolve) => {
@@ -425,21 +431,21 @@ it("同页第二次登录B后旧A异步落点不能借B凭据导航", async () =
   });
   fireEvent.click(screen.getByRole("button", { name: "登录" }));
   await waitFor(() =>
-    expect(apiMocks.fetchStudentsApi).toHaveBeenCalledTimes(1),
+    expect(mockedFetchStudents).toHaveBeenCalledTimes(1),
   );
   fireEvent.change(await screen.findByLabelText("登录名"), {
     target: { value: "teacher-b" },
   });
   fireEvent.click(screen.getByRole("button", { name: "登录" }));
   await waitFor(() =>
-    expect(apiMocks.fetchStudentsApi).toHaveBeenCalledTimes(2),
+    expect(mockedFetchStudents).toHaveBeenCalledTimes(2),
   );
-  await act(async () => releaseA({ students: [{ id: "a-student" }] }));
+  await act(async () => releaseA({ students: [makeStudentSummary("a-student")] }));
   expect(screen.getByLabelText("当前路径")).toHaveTextContent("/t/login");
   expect(cache.getQueryData<{ id: string }>(["teacher", "me"])?.id).toBe(
     "teacher-b",
   );
-  await act(async () => releaseB({ students: [{ id: "b-student" }] }));
+  await act(async () => releaseB({ students: [makeStudentSummary("b-student")] }));
   await waitFor(() =>
     expect(screen.getByLabelText("当前路径")).toHaveTextContent(
       "/t/students/b-student",

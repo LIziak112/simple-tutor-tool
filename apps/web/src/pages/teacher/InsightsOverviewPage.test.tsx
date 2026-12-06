@@ -1,8 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { AnalyticsOverviewData, CourseListData } from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchAnalyticsOverviewApi, fetchTeacherCourses } from "@/test/api-mock-seam";
+import {
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
+import type { ApiServices } from "@/features/runtime/ports/api-services";
+import { testClientServices } from "@/test/portal-fixture";
 import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { chooseSelectOption } from "@/test/select-test-utils";
 import InsightsOverviewPage from "./InsightsOverviewPage";
@@ -14,17 +22,8 @@ import InsightsOverviewPage from "./InsightsOverviewPage";
  * seed-demo 构成（3 学生 / 作业+单元列 / 五状态全覆盖）。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchAnalyticsOverviewApi: vi.fn(),
-    fetchTeacherCourses: vi.fn(),
-  };
-});
-
-const mockedOverview = vi.mocked(fetchAnalyticsOverviewApi);
-const mockedCourses = vi.mocked(fetchTeacherCourses);
+let mockedOverview: MockInstance<ApiServices["fetchAnalyticsOverviewApi"]>;
+let mockedCourses: MockInstance<ApiServices["fetchTeacherCourses"]>;
 
 const S1 = "11111111-1111-4111-8111-111111111111";
 const S2 = "22222222-2222-4222-8222-222222222222";
@@ -275,8 +274,12 @@ function renderPage(initialEntry = "/t/insights") {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  mockedCourses.mockResolvedValue(COURSES);
+  mockedOverview = vi
+    .spyOn(testClientServices, "fetchAnalyticsOverviewApi")
+    .mockImplementation(() => new Promise(() => undefined));
+  mockedCourses = vi
+    .spyOn(testClientServices, "fetchTeacherCourses")
+    .mockResolvedValue(COURSES);
 });
 
 describe("InsightsOverviewPage 三态", () => {
