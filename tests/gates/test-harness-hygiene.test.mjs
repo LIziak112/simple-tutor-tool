@@ -26,7 +26,7 @@ import {
   planChangedVerification,
 } from '../../scripts/run-verify-pipeline.mjs';
 import { isWipTestPath } from '../../scripts/verify-routing-plan.mjs';
-import { classifyPackageTestFiles, resolveExplicitFiles } from '../../scripts/run-vitest-all.mjs';
+import { buildSuites, classifyPackageTestFiles, resolveExplicitFiles, runVitestAll } from '../../scripts/run-vitest-all.mjs';
 import {
   HARNESS_CACHE_ROOT,
   SERVER_RUNTIME_DEP_DIRS,
@@ -367,6 +367,84 @@ test('Check 6: workspace RegExp aliases run real cross-package vitest related (1
   });
   assert.equal(pAbsExplicit.runVitest && pAbsExplicit.vitestScope === 'web', true);
   assert.equal(pAbsExplicit.vitestFilesArg, '--files=apps/web/src/lib/time.test.ts');
+
+  // buildSuites 正反例：纯测试文件显式直跑走 vitest run 且跳过无关池；含业务源码保持 vitest related；孤儿测试文件触发防假绿拦截
+  const directWebSuites = buildSuites({
+    cwd: REPO_ROOT,
+    scope: 'all',
+    maxWorkers: 1,
+    changed: false,
+    bail: 0,
+    files: ['apps/web/src/lib/time.test.ts'],
+  });
+  assert.deepEqual(directWebSuites.map((s) => s.name), ['web']);
+  assert.equal(directWebSuites[0].cwd, path.join(REPO_ROOT, 'apps', 'web'));
+  assert.ok(directWebSuites[0].args.includes('run') && !directWebSuites[0].args.includes('related'));
+  assert.equal(directWebSuites[0].args.includes('--passWithNoTests'), false);
+  assert.equal(directWebSuites[0].args.at(-1), 'src/lib/time.test.ts');
+
+  const directPkgSuites = buildSuites({
+    cwd: REPO_ROOT,
+    scope: 'all',
+    maxWorkers: 1,
+    changed: false,
+    bail: 0,
+    files: ['packages/grading/src/normalize.test.ts'],
+  });
+  assert.deepEqual(directPkgSuites.map((s) => s.name), ['packages']);
+  assert.equal(directPkgSuites[0].cwd, REPO_ROOT);
+  assert.ok(directPkgSuites[0].args.includes('run') && !directPkgSuites[0].args.includes('related'));
+  assert.equal(directPkgSuites[0].args.at(-1), 'packages/grading/src/normalize.test.ts');
+
+  const relatedSrcSuites = buildSuites({
+    cwd: REPO_ROOT,
+    scope: 'all',
+    maxWorkers: 1,
+    changed: false,
+    bail: 0,
+    files: ['apps/web/src/kernel/KernelRunPage.tsx'],
+  });
+  assert.deepEqual(relatedSrcSuites.map((s) => s.name), ['web']);
+  assert.ok(relatedSrcSuites[0].args.includes('related') && !relatedSrcSuites[0].args.includes('run'));
+  assert.ok(relatedSrcSuites[0].args.includes('--passWithNoTests'));
+  assert.equal(relatedSrcSuites[0].args.at(-1), path.join(REPO_ROOT, 'apps/web/src/kernel/KernelRunPage.tsx'));
+
+  const mixedSuites = buildSuites({
+    cwd: REPO_ROOT,
+    scope: 'all',
+    maxWorkers: 1,
+    changed: false,
+    bail: 0,
+    files: ['apps/web/src/lib/time.test.ts', 'apps/web/src/kernel/KernelRunPage.tsx'],
+  });
+  assert.deepEqual(mixedSuites.map((s) => s.name), ['web']);
+  assert.ok(mixedSuites[0].args.includes('related') && !mixedSuites[0].args.includes('run'));
+
+  const orphanAbs = path.join(REPO_ROOT, 'packages/ownclass-web-sdk/src/rogue-unmanaged.test.ts');
+  const orphanExplicit = {
+    allDeleted: false,
+    existing: [{ rel: 'packages/ownclass-web-sdk/src/rogue-unmanaged.test.ts', abs: orphanAbs }],
+    absFiles: [orphanAbs],
+    hasExistingVitestTestFile: true,
+  };
+  assert.deepEqual(
+    buildSuites({ cwd: REPO_ROOT, scope: 'all', maxWorkers: 1, changed: false, bail: 0, files: [orphanAbs] }, orphanExplicit),
+    [],
+  );
+  const orphanFixture = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-orphan-vitest-'));
+  t.after(() => fs.rmSync(orphanFixture, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(orphanFixture, 'node_modules/vitest'), { recursive: true });
+  fs.writeFileSync(path.join(orphanFixture, 'node_modules/vitest/vitest.mjs'), '// stub\n');
+  fs.mkdirSync(path.join(orphanFixture, 'packages/ownclass-web-sdk/src'), { recursive: true });
+  fs.writeFileSync(path.join(orphanFixture, 'packages/ownclass-web-sdk/src/rogue.test.ts'), 'export const r = 1;\n');
+  const orphanRes = await runVitestAll({
+    cwd: orphanFixture,
+    scope: 'all',
+    maxWorkers: 1,
+    files: ['packages/ownclass-web-sdk/src/rogue.test.ts'],
+  });
+  assert.equal(orphanRes.ok, false, 'Unmanaged orphan .test.ts with 0 matched suites must fail false-green check');
+  assert.equal(orphanRes.totalFiles, 0);
 
   // 四象限 collectChangedFiles 验证（临时独立 Git 仓）
   const gitTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-4quad-'));

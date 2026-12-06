@@ -16,6 +16,8 @@ const ISOLATE_PRAGMA_RE = /@vitest-isolate\b/;
 const PKG_ISOLATE_CALL_RE = /\b(?:defineDirective|vi\.(?:mock|doMock|hoisted|resetModules))\s*\(/;
 const WEB_ONLY_REL_RE = /^(?:apps\/web|packages\/(?:ownclass-web-sdk|workspace-shell|kits)|extensions)\//;
 const PKG_ONLY_TEST_REL_RE = /^packages\/(?:contract|grading|md-dsl)\/.*\.(?:test|spec)\.ts$/i;
+const SERVER_E2E_TEST_REL_RE = /^tests\/e2e\/.*\.(?:test|spec)\.ts$/i;
+const WEB_TEST_REL_RE = /^apps\/web\/src\/.*\.(?:test|spec)\.(?:ts|tsx)$/i;
 
 const stripComments = (src) => src.replace(COMMENT_OR_STR_RE, (m, str) => (str !== undefined ? str : ' '));
 const isVitestTestFileRel = (rel) => /\.(?:test|spec)\.[cm]?tsx?$/i.test(rel) && !/\.test-d\.[cm]?ts$/i.test(rel);
@@ -175,16 +177,29 @@ export function buildSuites(opts, explicitInfo = resolveExplicitFiles(opts.cwd, 
   const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
   const workerArgs = explicitMaxWorkers > 0 ? [`--maxWorkers=${explicitMaxWorkers}`] : !process.env.CI ? [`--maxWorkers=${Math.max(1, cpus)}`] : [];
   const bailArgs = bail > 0 ? [`--bail=${bail}`] : [];
-  const isRelatedMode = Boolean(explicitInfo);
-  const incrementalArgs = !isRelatedMode && changed ? [typeof changed === 'string' ? `--changed=${changed}` : '--changed', '--passWithNoTests'] : [];
+  const isDirectTestRun = Boolean(
+    explicitInfo && explicitInfo.existing.length > 0 && explicitInfo.existing.every((it) => isVitestTestFileRel(it.rel)),
+  );
+  const isRelatedMode = Boolean(explicitInfo) && !isDirectTestRun;
+  const incrementalArgs = !explicitInfo && changed ? [typeof changed === 'string' ? `--changed=${changed}` : '--changed', '--passWithNoTests'] : [];
   const sharedRunFlags = [...workerArgs, ...incrementalArgs, ...bailArgs];
   const relatedTailFlags = isRelatedMode ? ['--run', '--passWithNoTests', ...workerArgs, ...bailArgs, ...explicitInfo.absFiles] : [];
+
+  const pkgDirectFiles = isDirectTestRun
+    ? explicitInfo.existing.map((it) => it.rel).filter((rel) => PKG_ONLY_TEST_REL_RE.test(rel))
+    : [];
+  const e2eDirectFiles = isDirectTestRun
+    ? explicitInfo.existing.map((it) => it.rel).filter((rel) => SERVER_E2E_TEST_REL_RE.test(rel))
+    : [];
+  const webDirectFiles = isDirectTestRun
+    ? explicitInfo.existing.filter((it) => WEB_TEST_REL_RE.test(it.rel)).map((it) => it.rel.slice('apps/web/'.length))
+    : [];
 
   const skipPackagesInAll = isRelatedMode && scope === 'all' && explicitInfo.existing.every((it) => WEB_ONLY_REL_RE.test(it.rel));
   const skipWebInAll = isRelatedMode && scope === 'all' && explicitInfo.existing.every((it) => PKG_ONLY_TEST_REL_RE.test(it.rel));
 
   const allSuites = [];
-  if ((scope === 'all' && !skipPackagesInAll) || scope === 'packages') {
+  if (((scope === 'all' && !skipPackagesInAll) || scope === 'packages') && (!isDirectTestRun || pkgDirectFiles.length > 0)) {
     const { pkgFiles, sharedFiles, isolatedFiles } = classifyPackageTestFiles(cwd);
     if (pkgFiles.length === 0) throw new Error(`[test:vitest] Matched 0 package test files in ${cwd}`);
     const projects = [
@@ -192,32 +207,39 @@ export function buildSuites(opts, explicitInfo = resolveExplicitFiles(opts.cwd, 
       ...(isolatedFiles.length > 0 ? [{ extends: true, test: { name: 'packages-isolated', environment: 'node', pool: 'threads', isolate: true, include: isolatedFiles } }] : []),
     ];
     const pkgConfig = ensureRootSuiteConfig(cwd, 'packages', { projects });
-    const args = isRelatedMode
-      ? [vitestBin, 'related', `--config=${pkgConfig}`, '--experimental.recordDependencies', ...relatedTailFlags]
-      : [vitestBin, 'run', `--config=${pkgConfig}`, '--experimental.recordDependencies', ...sharedRunFlags];
+    const args = isDirectTestRun
+      ? [vitestBin, 'run', `--config=${pkgConfig}`, '--experimental.recordDependencies', ...sharedRunFlags, ...pkgDirectFiles]
+      : isRelatedMode
+        ? [vitestBin, 'related', `--config=${pkgConfig}`, '--experimental.recordDependencies', ...relatedTailFlags]
+        : [vitestBin, 'run', `--config=${pkgConfig}`, '--experimental.recordDependencies', ...sharedRunFlags];
     allSuites.push({ name: 'packages', cwd, args });
   }
 
-  if (scope === 'all' || scope === 'server-e2e') {
-    const e2eFiles = fs.globSync('tests/e2e/*.test.ts', { cwd, exclude: (n) => n === 'node_modules' || n === 'dist' }).map((f) => f.replaceAll('\\', '/')).sort();
+  if ((scope === 'all' || scope === 'server-e2e') && (!isDirectTestRun || e2eDirectFiles.length > 0)) {
+    const discoveredE2e = fs.globSync('tests/e2e/*.test.ts', { cwd, exclude: (n) => n === 'node_modules' || n === 'dist' }).map((f) => f.replaceAll('\\', '/')).sort();
+    const e2eFiles = isDirectTestRun ? [...new Set([...discoveredE2e, ...e2eDirectFiles])].sort() : discoveredE2e;
     if (e2eFiles.length === 0) {
       if (scope === 'server-e2e') throw new Error(`[test:vitest] Matched 0 tests/e2e/*.test.ts files in ${cwd}`);
     } else {
       const e2eConfig = ensureRootSuiteConfig(cwd, 'server-e2e', { include: e2eFiles });
-      const args = isRelatedMode
-        ? [vitestBin, 'related', `--config=${e2eConfig}`, '--experimental.recordDependencies', ...relatedTailFlags]
-        : [vitestBin, 'run', `--config=${e2eConfig}`, '--experimental.recordDependencies', ...sharedRunFlags, ...e2eFiles];
+      const args = isDirectTestRun
+        ? [vitestBin, 'run', `--config=${e2eConfig}`, '--experimental.recordDependencies', ...sharedRunFlags, ...e2eDirectFiles]
+        : isRelatedMode
+          ? [vitestBin, 'related', `--config=${e2eConfig}`, '--experimental.recordDependencies', ...relatedTailFlags]
+          : [vitestBin, 'run', `--config=${e2eConfig}`, '--experimental.recordDependencies', ...sharedRunFlags, ...e2eFiles];
       allSuites.push({ name: 'server-e2e', cwd, args });
     }
   }
 
-  if ((scope === 'all' && !skipWebInAll) || scope === 'web') {
+  if (((scope === 'all' && !skipWebInAll) || scope === 'web') && (!isDirectTestRun || webDirectFiles.length > 0)) {
     const webDir = path.join(cwd, 'apps', 'web');
     const webFiles = fs.globSync('src/**/*.{test,spec}.{ts,tsx}', { cwd: webDir, exclude: (n) => n === 'node_modules' || n === 'dist' });
     if (webFiles.length === 0) throw new Error(`[test:vitest] Matched 0 apps/web test files in ${webDir}`);
-    const args = isRelatedMode
-      ? ['--max-old-space-size=4096', vitestBin, 'related', ...relatedTailFlags]
-      : ['--max-old-space-size=4096', vitestBin, 'run', ...sharedRunFlags];
+    const args = isDirectTestRun
+      ? ['--max-old-space-size=4096', vitestBin, 'run', ...sharedRunFlags, ...webDirectFiles]
+      : isRelatedMode
+        ? ['--max-old-space-size=4096', vitestBin, 'related', ...relatedTailFlags]
+        : ['--max-old-space-size=4096', vitestBin, 'run', ...sharedRunFlags];
     allSuites.push({ name: 'web', cwd: webDir, args });
   }
 
