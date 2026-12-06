@@ -202,7 +202,7 @@ export class AssignmentService {
         VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
       for (const origin of origins) insert.run(actor.namespaceId, specId, revision, origin.nodeId, origin.unit.unit_id, origin.unit.title,
         origin.questionId, origin.unit.source_spec_id ?? null, origin.unit.source_spec_version ?? null, hash(origin.unit.markdown), origin.publicDigest);
-    })();
+    }).immediate();
     return specId;
   }
   private saveUnits(ns: string, id: string, units: UnitRow[]) {
@@ -240,7 +240,7 @@ export class AssignmentService {
           for (const student of students) db.prepare('INSERT INTO host_assignment_students VALUES (?,?,?,?,NULL)').run(actor.namespaceId, a.id, student.student_id, now);
         }
         if (input.operationId) db.prepare('INSERT INTO host_assignment_batches VALUES (?,?,?,?)').run(actor.namespaceId, input.operationId, requestHash, JSON.stringify(prepared.map(a => a.id)));
-      })();
+      }).immediate();
       return { assignments: await Promise.all(prepared.map(async a => (await this.card(actor, this.assignment(actor.namespaceId, a.id))).summary)) };
     });
   }
@@ -279,7 +279,7 @@ export class AssignmentService {
         if (units) this.saveUnits(actor.namespaceId, id, units);
         for (const s of add) db.prepare('INSERT INTO host_assignment_students VALUES (?,?,?,?,NULL) ON CONFLICT(namespace_id,assignment_id,student_id) DO UPDATE SET added_at=excluded.added_at,removed_at=NULL').run(actor.namespaceId, id, s.student_id, this.clock.nowIso());
         for (const s of remove) db.prepare('UPDATE host_assignment_students SET removed_at=? WHERE namespace_id=? AND assignment_id=? AND student_id=?').run(this.clock.nowIso(), actor.namespaceId, id, s.student_id);
-      })();
+      }).immediate();
       return (await this.card(actor, this.assignment(actor.namespaceId, id))).summary;
     });
   }

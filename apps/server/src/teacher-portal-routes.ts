@@ -35,7 +35,7 @@ import { CourseCatalogError, HostCourseCatalogService } from './host-course-cata
 import { decryptSecret, encryptSecret, escapeCsvCell, publicHostId, publicStudentId, readCookieValue } from './host-crypto-primitives.js';
 import { HostLibraryService } from './host-library-service.js';
 import type { HostMediaService } from './host-media-service.js';
-import { ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
+import { ensureStageCSchema, getKvPref, resolveNamespaceStudentId, setKvPref } from './host-stagec-kv.js';
 import { prepareLearningPack } from './learning-pack-export.js';
 import { readPracticeFeedbackSettings } from './ordering-review-policy.js';
 import { createLearningPackZip } from './learning-pack-zip.js';
@@ -49,6 +49,14 @@ import { mountTeacherRosterRoutes } from './teacher-roster-routes.js';
 function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
 }
+
+const courseRowSchema = z.object({
+  course_id: z.string(),
+  title: z.string(),
+  description: z.string(),
+  created_at: z.string(),
+  sort_order: z.number(),
+});
 
 const courseCreateSchema = z
   .object({
@@ -142,17 +150,15 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const db = getDb();
     ensureStageCSchema(db);
     const wantArchived = c.req.query('archived') === 'true';
-    const rows = db
-      .prepare(
-        `SELECT course_id, title, description, created_at, sort_order FROM host_courses c WHERE namespace_id = ? ORDER BY ${courseDirectoryOrderSql}`,
-      )
-      .all(auth.namespaceId) as Array<{
-      course_id: string;
-      title: string;
-      description: string;
-      created_at: string;
-      sort_order: number;
-    }>;
+    const rows = z
+      .array(courseRowSchema)
+      .parse(
+        db
+          .prepare(
+            `SELECT course_id, title, description, created_at, sort_order FROM host_courses c WHERE namespace_id = ? ORDER BY ${courseDirectoryOrderSql}`,
+          )
+          .all(auth.namespaceId),
+      );
     const courses = rows
       .map((r) => buildCourseSummary(db, auth.namespaceId, r))
       .filter((cItem) => (wantArchived ? cItem.archived : !cItem.archived));
@@ -210,51 +216,53 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const orderInput = courseOrderSchema.optional().safeParse(body.data['order']);
     if (!orderInput.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '课程顺序必须为非负整数。' }, 400);
     const courseId = c.req.param('id');
-    const row = db
-      .prepare('SELECT course_id, title, description, created_at, sort_order FROM host_courses WHERE course_id = ? AND namespace_id = ?')
-      .get(courseId, auth.namespaceId) as
-      | { course_id: string; title: string; description: string; created_at: string; sort_order: number }
-      | undefined;
-    if (!row) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
-    const nextTitle =
-      typeof body.data['title'] === 'string' && body.data['title'].trim()
-        ? body.data['title'].trim()
-        : typeof body.data['name'] === 'string' && body.data['name'].trim()
-          ? body.data['name'].trim()
-          : row.title;
-    const nextDesc =
-      body.data['description'] !== undefined
-        ? typeof body.data['description'] === 'string'
-          ? body.data['description']
-          : ''
-        : row.description;
-    const order = orderInput.data ?? row.sort_order;
-    db.prepare('UPDATE host_courses SET title = ?, description = ?, sort_order = ? WHERE course_id = ? AND namespace_id = ?').run(
-      nextTitle,
-      nextDesc,
-      order,
-      courseId,
-      auth.namespaceId,
-    );
-    const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, courseId, 'course_meta', {});
-    let archivedAt = typeof meta.archivedAt === 'string' ? meta.archivedAt : null;
-    if (typeof body.data['archived'] === 'boolean') {
-      archivedAt = body.data['archived'] ? clock.nowIso() : null;
-      setKvPref(db, auth.namespaceId, courseId, 'course_meta', { ...meta, archivedAt }, clock.nowIso());
-    }
-    const summary = buildCourseSummary(db, auth.namespaceId, {
-      ...row,
-      title: nextTitle,
-      description: nextDesc,
-      sort_order: order,
-    });
-    return c.json({
-      ok: true,
-      data: {
-        ...summary,
-        title: nextTitle,
-      },
-    });
+    const updated = db
+      .transaction(() => {
+        const row = courseRowSchema
+          .optional()
+          .parse(
+            db
+              .prepare('SELECT course_id, title, description, created_at, sort_order FROM host_courses WHERE course_id = ? AND namespace_id = ?')
+              .get(courseId, auth.namespaceId),
+          );
+        if (!row) return null;
+        const nextTitle =
+          typeof body.data['title'] === 'string' && body.data['title'].trim()
+            ? body.data['title'].trim()
+            : typeof body.data['name'] === 'string' && body.data['name'].trim()
+              ? body.data['name'].trim()
+              : row.title;
+        const nextDesc =
+          body.data['description'] !== undefined
+            ? typeof body.data['description'] === 'string'
+              ? body.data['description']
+              : ''
+            : row.description;
+        const order = orderInput.data ?? row.sort_order;
+        db.prepare('UPDATE host_courses SET title = ?, description = ?, sort_order = ? WHERE course_id = ? AND namespace_id = ?').run(
+          nextTitle,
+          nextDesc,
+          order,
+          courseId,
+          auth.namespaceId,
+        );
+        const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, courseId, 'course_meta', {});
+        if (typeof body.data['archived'] === 'boolean') {
+          const nowIso = clock.nowIso();
+          const archivedAt = body.data['archived'] ? nowIso : null;
+          setKvPref(db, auth.namespaceId, courseId, 'course_meta', { ...meta, archivedAt }, nowIso);
+        }
+        const summary = buildCourseSummary(db, auth.namespaceId, {
+          ...row,
+          title: nextTitle,
+          description: nextDesc,
+          sort_order: order,
+        });
+        return { ...summary, title: nextTitle };
+      })
+      .immediate();
+    if (!updated) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
+    return c.json({ ok: true, data: updated });
   });
 
   const courseById = (db: Database.Database, namespaceId: string, courseId: string) =>
@@ -306,9 +314,9 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   ) => {
     const meta = getKvPref<{ archivedAt?: string | null }>(db, namespaceId, row.course_id, 'course_meta', {});
     const archivedAt = typeof meta.archivedAt === 'string' ? meta.archivedAt : null;
-    const memberRows = db
-      .prepare('SELECT student_id FROM host_course_members WHERE course_id = ? AND namespace_id = ?')
-      .all(row.course_id, namespaceId) as Array<{ student_id: string }>;
+    const memberRows = z
+      .array(z.object({ student_id: z.string() }))
+      .parse(db.prepare('SELECT student_id FROM host_course_members WHERE course_id = ? AND namespace_id = ?').all(row.course_id, namespaceId));
     const memberIds = memberRows.map((m) => publicStudentId(m.student_id));
     const catalog = deps.courseLearning().teacherCatalog(namespaceId, row.course_id);
     return {
@@ -387,30 +395,37 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const db = getDb();
     ensureStageCSchema(db);
     const courseId = c.req.param('id');
-    if (!db.prepare('SELECT 1 FROM host_courses WHERE namespace_id = ? AND course_id = ?').get(auth.namespaceId, courseId)) {
-      return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
-    }
-    if (hasCourseWork(db, auth.namespaceId, courseId)) {
+    const outcome = db
+      .transaction((): 'missing' | 'has_work' | 'deleted' => {
+        if (!db.prepare('SELECT 1 FROM host_courses WHERE namespace_id = ? AND course_id = ?').get(auth.namespaceId, courseId)) {
+          return 'missing';
+        }
+        if (hasCourseWork(db, auth.namespaceId, courseId)) {
+          return 'has_work';
+        }
+        db.prepare(
+          `DELETE FROM host_kv_prefs
+           WHERE namespace_id = ?
+             AND pref_key = 'course_item_publish_at'
+             AND scope_id IN (SELECT id FROM host_course_items WHERE namespace_id = ? AND course_id = ?)`,
+        ).run(auth.namespaceId, auth.namespaceId, courseId);
+        db.prepare(
+          `DELETE FROM host_kv_prefs
+           WHERE namespace_id = ? AND scope_id = ? AND pref_key IN ('course_meta', 'course_item_parents')`,
+        ).run(auth.namespaceId, courseId);
+        db.prepare('DELETE FROM host_course_members WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
+        db.prepare('DELETE FROM host_course_items WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
+        db.prepare('DELETE FROM host_courses WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
+        return 'deleted';
+      })
+      .immediate();
+    if (outcome === 'missing') return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
+    if (outcome === 'has_work') {
       return c.json(
         { ok: false, error: 'COURSE_HAS_ATTEMPTS', message: '该课程已有作答记录或布置的作业，不能删除；请改用归档。' },
         409,
       );
     }
-    db.transaction(() => {
-      db.prepare(
-        `DELETE FROM host_kv_prefs
-         WHERE namespace_id = ?
-           AND pref_key = 'course_item_publish_at'
-           AND scope_id IN (SELECT id FROM host_course_items WHERE namespace_id = ? AND course_id = ?)`,
-      ).run(auth.namespaceId, auth.namespaceId, courseId);
-      db.prepare(
-        `DELETE FROM host_kv_prefs
-         WHERE namespace_id = ? AND scope_id = ? AND pref_key IN ('course_meta', 'course_item_parents')`,
-      ).run(auth.namespaceId, courseId);
-      db.prepare('DELETE FROM host_course_members WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
-      db.prepare('DELETE FROM host_course_items WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
-      db.prepare('DELETE FROM host_courses WHERE course_id = ? AND namespace_id = ?').run(courseId, auth.namespaceId);
-    }).immediate();
     return c.json({ ok: true, data: null });
   });
 
@@ -429,15 +444,15 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       .transaction(() => {
         const ownsCourse = db.prepare('SELECT 1 FROM host_courses WHERE course_id = ? AND namespace_id = ?').get(courseId, auth.namespaceId);
         if (!ownsCourse) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
+        const resolvedIds: string[] = [];
         for (const sid of ids) {
-          const ownsStudent = db
-            .prepare('SELECT 1 FROM host_students WHERE student_id = ? AND namespace_id = ?')
-            .get(sid, auth.namespaceId);
-          if (!ownsStudent) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '包含不存在或非本租户的学生。' }, 404);
+          const resolved = resolveNamespaceStudentId(db, auth.namespaceId, sid);
+          if (!resolved) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '包含不存在或非本租户的学生。' }, 404);
+          resolvedIds.push(resolved);
         }
         const nowIso = clock.nowIso();
         const stmt = db.prepare('INSERT OR IGNORE INTO host_course_members (course_id, student_id, namespace_id, added_at) VALUES (?, ?, ?, ?)');
-        for (const sid of ids) stmt.run(courseId, sid, auth.namespaceId, nowIso);
+        for (const sid of resolvedIds) stmt.run(courseId, sid, auth.namespaceId, nowIso);
         return c.json({ ok: true, data: null });
       })
       .immediate();
@@ -452,8 +467,15 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       ? body.data['studentIds'].filter((x): x is string => typeof x === 'string')
       : [];
     const db = getDb();
-    const stmt = db.prepare('DELETE FROM host_course_members WHERE course_id = ? AND student_id = ? AND namespace_id = ?');
-    for (const sid of ids) stmt.run(c.req.param('id'), sid, auth.namespaceId);
+    ensureStageCSchema(db);
+    const courseId = c.req.param('id');
+    db.transaction(() => {
+      const stmt = db.prepare('DELETE FROM host_course_members WHERE course_id = ? AND student_id = ? AND namespace_id = ?');
+      for (const sid of ids) {
+        const resolved = resolveNamespaceStudentId(db, auth.namespaceId, sid) ?? sid;
+        stmt.run(courseId, resolved, auth.namespaceId);
+      }
+    }).immediate();
     return c.json({ ok: true, data: null });
   });
 
@@ -533,7 +555,47 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.delete('/api/teacher/course-items/:id', (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    getDb().prepare('DELETE FROM host_course_items WHERE id = ? AND namespace_id = ?').run(c.req.param('id'), auth.namespaceId);
+    const db = getDb();
+    ensureStageCSchema(db);
+    const itemId = c.req.param('id');
+    db.transaction(() => {
+      const target = z
+        .object({ id: z.string(), course_id: z.string() })
+        .optional()
+        .parse(db.prepare('SELECT id, course_id FROM host_course_items WHERE id = ? AND namespace_id = ?').get(itemId, auth.namespaceId));
+      if (!target) return;
+      db.prepare('DELETE FROM host_course_items WHERE id = ? AND course_id = ? AND namespace_id = ?').run(
+        target.id,
+        target.course_id,
+        auth.namespaceId,
+      );
+      db.prepare("DELETE FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = 'course_item_publish_at'").run(
+        auth.namespaceId,
+        target.id,
+      );
+      const rawParents = getKvPref<Record<string, unknown> | null>(db, auth.namespaceId, target.course_id, 'course_item_parents', null);
+      if (!rawParents || typeof rawParents !== 'object' || Array.isArray(rawParents)) return;
+      const remaining = z
+        .array(z.object({ id: z.string(), item_type: z.string() }))
+        .parse(db.prepare('SELECT id, item_type FROM host_course_items WHERE namespace_id = ? AND course_id = ?').all(auth.namespaceId, target.course_id));
+      const survivingSections = new Set(remaining.filter((r) => r.item_type === 'section').map((r) => r.id));
+      const nextParents: Record<string, string | null> = {};
+      for (const row of remaining) {
+        let cur: unknown = rawParents[row.id];
+        const seen = new Set<string>([row.id]);
+        let ancestor: string | null = null;
+        while (typeof cur === 'string' && cur.length > 0 && !seen.has(cur)) {
+          seen.add(cur);
+          if (cur !== target.id && survivingSections.has(cur)) {
+            ancestor = cur;
+            break;
+          }
+          cur = rawParents[cur];
+        }
+        nextParents[row.id] = ancestor;
+      }
+      setKvPref(db, auth.namespaceId, target.course_id, 'course_item_parents', nextParents, clock.nowIso());
+    }).immediate();
     return c.json({ ok: true, data: null });
   });
 
@@ -546,19 +608,20 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message }, 400);
     const db = getDb();
     ensureStageCSchema(db);
-    const requestedStudentId = c.req.param('id');
-    const stu = z
-      .array(z.object({ student_id: z.string(), display_name: z.string() }))
-      .parse(db.prepare('SELECT student_id, display_name FROM host_students WHERE namespace_id = ?').all(auth.namespaceId))
-      .find((s) => s.student_id === requestedStudentId || publicStudentId(s.student_id) === requestedStudentId);
+    const sid = resolveNamespaceStudentId(db, auth.namespaceId, c.req.param('id'));
+    const stu = sid
+      ? z
+          .object({ student_id: z.string(), display_name: z.string() })
+          .optional()
+          .parse(db.prepare('SELECT student_id, display_name FROM host_students WHERE student_id = ? AND namespace_id = ?').get(sid, auth.namespaceId))
+      : undefined;
     if (!stu) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
-    const sid = stu.student_id;
-    const meta = getKvPref<{ archived?: boolean }>(db, auth.namespaceId, sid, 'student_meta', {});
+    const meta = getKvPref<{ archived?: boolean }>(db, auth.namespaceId, stu.student_id, 'student_meta', {});
     const data = await buildAnalyticsStudent(
       handle,
       db,
       auth.actor,
-      sid,
+      stu.student_id,
       stu.display_name,
       meta.archived === true,
       clock.nowIso(),
@@ -572,15 +635,11 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
     ensureStageCSchema(db);
-    const requestedStudentId = c.req.param('id');
-    const stu = z
-      .array(z.object({ student_id: z.string() }))
-      .parse(db.prepare('SELECT student_id FROM host_students WHERE namespace_id = ?').all(auth.namespaceId))
-      .find((s) => s.student_id === requestedStudentId || publicStudentId(s.student_id) === requestedStudentId);
-    if (!stu) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
+    const sid = resolveNamespaceStudentId(db, auth.namespaceId, c.req.param('id'));
+    if (!sid) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
     const query = questionReviewQuerySchema.safeParse(c.req.query());
     if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '逐题筛选参数无效。' }, 400);
-    const data = await buildQuestionReview(handle, db, auth.actor, stu.student_id, query.data, deps.cognitiveStore);
+    const data = await buildQuestionReview(handle, db, auth.actor, sid, query.data, deps.cognitiveStore);
     if (data === null) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '请从第一页重新查询。' }, 400);
     return c.json({ ok: true, data });
   });

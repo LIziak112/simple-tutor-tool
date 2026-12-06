@@ -44,7 +44,7 @@ export function buildLoginRateLimitScopeKey(
   return `${input.portal}:${normalizedLogin}:${input.clientIp}`;
 }
 
-export type LoginRateLimitPrecheckResult =
+type LoginRateLimitPrecheckResult =
   | { readonly allowed: true }
   | { readonly allowed: false; readonly retryAfterSeconds: number; readonly message: string };
 
@@ -83,7 +83,7 @@ export function checkLoginRateLimit(
   return { allowed: true };
 }
 
-export type LoginCredentialFailureResult =
+type LoginCredentialFailureResult =
   | { readonly locked: false; readonly failedCount: number }
   | { readonly locked: true; readonly retryAfterSeconds: number; readonly message: string };
 

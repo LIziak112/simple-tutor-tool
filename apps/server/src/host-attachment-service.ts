@@ -47,7 +47,7 @@ export function ensureHostAttachmentSchema(db: Database.Database): void {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_hatt_upload ON host_attachments(namespace_id,upload_id) WHERE upload_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_hatt_blob ON host_attachments(storage_rel_path) WHERE deleted_at IS NULL;
       CREATE INDEX IF NOT EXISTS idx_hatt_ns ON host_attachments(namespace_id);`);
-  })();
+  }).immediate();
 }
 
 function notFound(): never { throw new HostAttachmentError('ATTACHMENT_NOT_FOUND', '资料不存在或无权访问。', 404); }
@@ -299,12 +299,17 @@ export class HostAttachmentService {
     this.teacher(actor);
     if (!z.uuid().safeParse(id).success) return;
     const db = this.getDb();
-    const raw = db.prepare('SELECT * FROM host_attachments WHERE id=? AND namespace_id=? AND deleted_at IS NULL').get(id, actor.namespaceId);
-    if (!raw) return;
-    const row = rowSchema.parse(raw);
-    db.prepare('UPDATE host_attachments SET deleted_at=?,updated_at=? WHERE id=? AND namespace_id=?').run(this.clock.nowIso(), this.clock.nowIso(), id, actor.namespaceId);
-    if (db.prepare('SELECT 1 FROM host_attachments WHERE storage_rel_path=? AND deleted_at IS NULL').get(row.storage_rel_path)) return;
-    try { fs.rmSync(this.checkedPath(row.storage_rel_path), { force: true }); }
+    const unlinkRelPath = db.transaction((): string | null => {
+      const raw = db.prepare('SELECT * FROM host_attachments WHERE id=? AND namespace_id=? AND deleted_at IS NULL').get(id, actor.namespaceId);
+      if (!raw) return null;
+      const row = rowSchema.parse(raw);
+      const now = this.clock.nowIso();
+      db.prepare('UPDATE host_attachments SET deleted_at=?,updated_at=? WHERE id=? AND namespace_id=?').run(now, now, id, actor.namespaceId);
+      if (db.prepare('SELECT 1 FROM host_attachments WHERE storage_rel_path=? AND deleted_at IS NULL').get(row.storage_rel_path)) return null;
+      return row.storage_rel_path;
+    }).immediate();
+    if (!unlinkRelPath) return;
+    try { fs.rmSync(this.checkedPath(unlinkRelPath), { force: true }); }
     catch (error) { if (!(error instanceof HostAttachmentError) && errno(error) !== 'ENOENT') throw error; }
   }
 }

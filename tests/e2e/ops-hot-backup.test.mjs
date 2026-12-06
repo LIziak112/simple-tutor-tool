@@ -6,9 +6,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
-import { createZipBuffer, previewUpdatePackage } from '../../ops/zip-and-patch.mjs';
+import { applyUpdatePackage, createZipBuffer, previewUpdatePackage } from '../../ops/zip-and-patch.mjs';
 import { createOpsHttpServer } from '../../ops/ops-server.mjs';
-import { runHotBackup, verifyBackupIntegrity } from '../../ops/hot-backup.mjs';
+import { deleteBackup, listBackups, runHotBackup, verifyBackupIntegrity } from '../../ops/hot-backup.mjs';
 
 function readTree(root) {
   return fs.readdirSync(root, { recursive: true }).sort().map(relative => {
@@ -139,4 +139,104 @@ test('ops update preview permits ordinary edits and protects all locked inputs a
   for (const file of ['ops/ops-server.mjs', 'LOCKED_MANIFEST.sha256', ...lockedFiles]) {
     assert.throws(() => preview(file), /受保护/, file);
   }
+});
+
+test('ops console tolerates malformed sibling cookies, rejects concurrent background tasks with 409, and updates browse roots dynamically', async t => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-ops-resilience-'));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(project, 'ops', 'ui'), { recursive: true });
+  fs.copyFileSync(new URL('../../ops/ui/index.html', import.meta.url), path.join(project, 'ops', 'ui', 'index.html'));
+  fs.mkdirSync(path.join(project, 'data-v3'), { recursive: true });
+  const customDataDir = path.join(project, 'data-v3-custom');
+  fs.mkdirSync(path.join(customDataDir, 'nested'), { recursive: true });
+
+  const { server, supervisor } = createOpsHttpServer({ projectRoot: project });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+
+  // Malformed sibling cookie must not crash "/" or "/ops-api/status"
+  const page = await fetch(origin + '/', { headers: { cookie: 'bad_neighbor=100%' } });
+  assert.equal(page.status, 200);
+  const sessCookie = page.headers.get('set-cookie').split(';')[0];
+  const headers = { origin, cookie: `bad_neighbor=100%; ${sessCookie}`, 'content-type': 'application/json' };
+  assert.equal((await fetch(origin + '/ops-api/status', { headers })).status, 200);
+
+  // Active background task must return 409 on /ops-api/tasks/install and /ops-api/tasks/build
+  supervisor.activeTask = 'build-full';
+  try {
+    const conflictInstall = await fetch(origin + '/ops-api/tasks/install', { method: 'POST', headers, body: '{}' });
+    assert.equal(conflictInstall.status, 409);
+    const conflictBuild = await fetch(origin + '/ops-api/tasks/build', { method: 'POST', headers, body: '{"fastBackendOnly":true}' });
+    assert.equal(conflictBuild.status, 409);
+  } finally {
+    supervisor.activeTask = null;
+  }
+
+  // Updating dataDir via /ops-api/config must immediately allow browsing the new dataDir
+  const updateCfg = await fetch(origin + '/ops-api/config', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ dataDir: './data-v3-custom' }),
+  });
+  assert.equal(updateCfg.status, 200);
+  const browseCustom = await fetch(origin + '/ops-api/fs/browse?dir=' + encodeURIComponent(customDataDir), { headers });
+  assert.equal(browseCustom.status, 200);
+  const browseJson = await browseCustom.json();
+  assert.equal(browseJson.ok, true);
+});
+
+test('ops patcher rolls back partial writes on read-only file failure, rejects oversized zip entries, and refuses symlink backup deletion', t => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-patch-rollback-'));
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-outside-target-'));
+  const readonlyFile = path.join(project, 'apps', 'readonly.txt');
+  t.after(() => {
+    try { fs.chmodSync(readonlyFile, 0o644); } catch {}
+    fs.rmSync(project, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  const manifest = fs.readFileSync(new URL('../../LOCKED_MANIFEST.sha256', import.meta.url), 'utf8');
+  fs.writeFileSync(path.join(project, 'LOCKED_MANIFEST.sha256'), manifest);
+  fs.mkdirSync(path.join(project, 'apps'), { recursive: true });
+
+  const firstFile = path.join(project, 'apps', 'first.txt');
+  fs.writeFileSync(firstFile, 'original-first', 'utf8');
+  fs.writeFileSync(readonlyFile, 'original-readonly', 'utf8');
+  fs.chmodSync(readonlyFile, 0o444);
+
+  const partialZip = createZipBuffer([
+    { relPath: 'apps/first.txt', data: Buffer.from('mutated-first', 'utf8') },
+    { relPath: 'apps/readonly.txt', data: Buffer.from('mutated-readonly', 'utf8') },
+  ]);
+  assert.throws(() => applyUpdatePackage(project, 'partial.zip', partialZip));
+  assert.equal(fs.readFileSync(firstFile, 'utf8'), 'original-first');
+  assert.equal(fs.readFileSync(readonlyFile, 'utf8'), 'original-readonly');
+  assert.equal(fs.statSync(readonlyFile).mode & 0o777, 0o444);
+  const rollbackRoot = path.join(project, 'ops-data', 'rollback');
+  assert.deepEqual(fs.existsSync(rollbackRoot) ? fs.readdirSync(rollbackRoot) : [], []);
+
+  // Oversized single entry (> 64 MiB uncompressed) must be rejected during ZIP parsing
+  const oversizedZip = createZipBuffer([
+    { relPath: 'apps/oversized.bin', data: Buffer.alloc(64 * 1024 * 1024 + 1024) },
+  ]);
+  assert.throws(() => previewUpdatePackage(project, 'oversized.zip', oversizedZip), /上限|大小|长度/);
+
+  // Symlink inside ops-data/backups must neither be listed nor deleted
+  const backupsRoot = path.join(project, 'ops-data', 'backups');
+  fs.mkdirSync(backupsRoot, { recursive: true });
+  fs.writeFileSync(path.join(outsideDir, 'backup-manifest.json'), JSON.stringify({
+    backupId: 'backup-symlink_trap',
+    createdAt: '2026-12-05T00:00:00.000Z',
+    trigger: 'manual',
+    fileCount: 1,
+    totalBytes: 10,
+  }));
+  const symlinkPath = path.join(backupsRoot, 'backup-symlink_trap');
+  fs.symlinkSync(outsideDir, symlinkPath, 'dir');
+
+  assert.deepEqual(listBackups(project), []);
+  assert.throws(() => deleteBackup(project, 'backup-symlink_trap'));
+  assert.equal(fs.existsSync(path.join(outsideDir, 'backup-manifest.json')), true);
 });

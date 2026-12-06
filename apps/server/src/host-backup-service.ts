@@ -64,13 +64,17 @@ async function unpackArchive(bytes: Buffer): Promise<Map<string, Buffer>> {
       const stream = await zip.openReadStreamPromise(entry);
       const parts: Buffer[] = [];
       let actual = 0;
-      for await (const value of stream) {
-        if (!Buffer.isBuffer(value)) invalid();
-        actual += value.length;
-        if (actual > entry.uncompressedSize || actual > BACKUP_MAX_UPLOAD_BYTES) { stream.destroy(); tooLarge(); }
-        parts.push(value);
+      try {
+        for await (const value of stream) {
+          if (!Buffer.isBuffer(value)) invalid();
+          actual += value.length;
+          if (actual > entry.uncompressedSize || actual > BACKUP_MAX_UPLOAD_BYTES) tooLarge();
+          parts.push(value);
+        }
+        if (actual !== entry.uncompressedSize) invalid();
+      } finally {
+        stream.destroy();
       }
-      if (actual !== entry.uncompressedSize) invalid();
       result.set(name, Buffer.concat(parts));
     }
     return result;

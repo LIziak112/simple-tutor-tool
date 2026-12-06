@@ -37,7 +37,14 @@ function parseCookies(cookieHeader = '') {
   for (const part of cookieHeader.split(';')) {
     const idx = part.indexOf('=');
     if (idx <= 0) continue;
-    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    const name = part.slice(0, idx).trim();
+    if (!name) continue;
+    const rawVal = part.slice(idx + 1).trim();
+    try {
+      out[name] = decodeURIComponent(rawVal);
+    } catch {
+      out[name] = rawVal;
+    }
   }
   return out;
 }
@@ -126,8 +133,10 @@ export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAu
   const failures = new Map();
   const ttl = 7 * 24 * 60 * 60 * 1000;
   const publicOrigin = process.env.OPS_PUBLIC_ORIGIN ? new URL(process.env.OPS_PUBLIC_ORIGIN).origin : null;
-  const dataRoots = [supervisor.config.dataDir, 'data', 'data-v3'].map(dir => path.resolve(projectRoot, dir));
-  const browseRoots = [...dataRoots, path.join(projectRoot, 'ops-data', 'backups')];
+  const getBrowseRoots = () => {
+    const dataRoots = [supervisor.config.dataDir || './data-v3', 'data', 'data-v3'].map(dir => path.resolve(projectRoot, dir));
+    return [...new Set([...dataRoots, path.join(projectRoot, 'ops-data', 'backups')])];
+  };
   const matchesToken = token => typeof token === 'string' && token.length > 0 && token.length <= 1024 &&
     crypto.timingSafeEqual(crypto.hash('sha256', token, 'buffer'), crypto.hash('sha256', supervisor.config.opsAccessToken, 'buffer'));
   const expire = (map, now) => { for (const [id, item] of map) if (item.expires <= now) map.delete(id); };
@@ -271,17 +280,26 @@ export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAu
         return;
       }
       if (method === 'POST' && pathname === '/ops-api/tasks/install') {
-        supervisor.runNpmInstall().catch(() => {});
+        if (supervisor.activeTask) {
+          sendJson(res, 409, { ok: false, error: `当前已有后台任务正在运行 (${supervisor.activeTask})，请等待完成后再试。` });
+          return;
+        }
+        supervisor.runNpmInstall().catch((err) => {
+          supervisor.appendLog('TASK', `npm install 执行失败: ${err?.message || String(err)}`);
+        });
         sendJson(res, 202, { ok: true, message: '已在后台启动 npm install（已采用零 C++ 编译引擎），请在实时日志查看进度。' });
         return;
       }
       if (method === 'POST' && pathname === '/ops-api/tasks/build') {
         const body = await readJsonBody(req);
-        if (body.fastBackendOnly) {
-          supervisor.runFastBackendBuild().catch(() => {});
-        } else {
-          supervisor.runFullBuild().catch(() => {});
+        if (supervisor.activeTask) {
+          sendJson(res, 409, { ok: false, error: `当前已有后台任务正在运行 (${supervisor.activeTask})，请等待完成后再试。` });
+          return;
         }
+        const taskPromise = body.fastBackendOnly ? supervisor.runFastBackendBuild() : supervisor.runFullBuild();
+        taskPromise.catch((err) => {
+          supervisor.appendLog('TASK', `编译任务执行失败: ${err?.message || String(err)}`);
+        });
         sendJson(res, 202, { ok: true, message: '已在后台启动项目编译任务，请在实时日志查看进度。' });
         return;
       }
@@ -386,7 +404,7 @@ export function createOpsHttpServer({ projectRoot = PROJECT_ROOT, forceRequireAu
 
       if (method === 'GET' && pathname === '/ops-api/fs/browse') {
         const dirParam = url.searchParams.get('dir') || '';
-        const listing = browseDirectories(projectRoot, dirParam, browseRoots);
+        const listing = browseDirectories(projectRoot, dirParam, getBrowseRoots());
         sendJson(res, 200, { ok: true, listing });
         return;
       }

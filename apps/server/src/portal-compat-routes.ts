@@ -38,9 +38,49 @@ import { readStudentLoginSettings } from './student-login-settings.js';
 
 const SESSION_MAX_AGE_SECONDS = 7 * 24 * 3600;
 
+const countRowSchema = z.object({ cnt: z.number().int().nonnegative() });
+const kvValueRowSchema = z.object({ value_json: z.string() }).optional();
+const systemSettingsJsonSchema = z.object({
+  allowRegistration: z.boolean().optional(),
+  personalInviteCode: z.string().nullable().optional(),
+});
+const teacherAuthRowSchema = z
+  .object({
+    account_id: z.string(),
+    namespace_id: z.string(),
+    username: z.string(),
+    password_salt: z.string(),
+    password_hash: z.string(),
+    created_at: z.string(),
+  })
+  .optional();
+const teacherMeRowSchema = z
+  .object({
+    account_id: z.string(),
+    username: z.string(),
+    created_at: z.string(),
+  })
+  .optional();
+const studentLinkRowSchema = z
+  .object({
+    student_id: z.string(),
+    namespace_id: z.string(),
+    display_name: z.string(),
+  })
+  .optional();
+const studentMeRowSchema = z
+  .object({
+    student_id: z.string(),
+    display_name: z.string(),
+  })
+  .optional();
 
 function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  return err instanceof Error && err.message.includes('UNIQUE');
 }
 
 function isSecureContext(c: { req: { url?: string; header: (name: string) => string | undefined } }): boolean {
@@ -58,7 +98,6 @@ function clearCookie(name: string, secure: boolean): string {
   return `${name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`;
 }
 
-
 type MountPortalCompatDeps = {
   readonly app: Hono;
   readonly getDb: () => Database.Database;
@@ -69,10 +108,10 @@ type MountPortalCompatDeps = {
   readonly readJsonBounded: (
     req: Request
   ) => Promise<{ readonly ok: true; readonly data: Record<string, unknown> } | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }>;
-}
+};
 
 export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): void {
-  const { app, getDb, sessionStore, clock, adminPrincipalIds, readJsonBounded } = deps;
+  const { app, getDb, sessionStore, clock, readJsonBounded } = deps;
 
   // 0. Public Health (HomePage & general-client.ts)
   app.get('/api/public/health', (c) =>
@@ -93,29 +132,33 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
   });
 
   const readSystemSettings = (db: Database.Database): { allowRegistration: boolean; personalInviteCode: string | null } => {
-    try {
-      const row = db
+    const row = kvValueRowSchema.parse(
+      db
         .prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id = '__system__' AND scope_id = '__admin__' AND pref_key = 'settings'")
-        .get() as { value_json: string } | undefined;
-      if (row) {
-        const parsed = JSON.parse(row.value_json) as Record<string, unknown>;
-        return {
-          allowRegistration: typeof parsed['allowRegistration'] === 'boolean' ? parsed['allowRegistration'] : true,
-          personalInviteCode: typeof parsed['personalInviteCode'] === 'string' && parsed['personalInviteCode'].trim().length > 0
-            ? parsed['personalInviteCode'].trim()
-            : null,
-        };
-      }
-    } catch { /* table may not exist yet */ }
-    return { allowRegistration: true, personalInviteCode: null };
+        .get(),
+    );
+    if (!row) return { allowRegistration: true, personalInviteCode: null };
+    try {
+      const parsed = systemSettingsJsonSchema.safeParse(JSON.parse(row.value_json));
+      if (!parsed.success) return { allowRegistration: true, personalInviteCode: null };
+      const code = parsed.data.personalInviteCode?.trim() ?? '';
+      return {
+        allowRegistration: parsed.data.allowRegistration ?? true,
+        personalInviteCode: code.length > 0 ? code : null,
+      };
+    } catch {
+      return { allowRegistration: true, personalInviteCode: null };
+    }
   };
   const isRegistrationOpen = (db: Database.Database): boolean => readSystemSettings(db).allowRegistration;
 
   app.get('/api/public/teacher/status', (c) => {
     const db = getDb();
     ensureOuterSchema(db);
-    const row = db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get() as { cnt: number };
-    const hasTeacher = (row?.cnt ?? 0) > 0;
+    const row = countRowSchema.parse(
+      db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get(),
+    );
+    const hasTeacher = row.cnt > 0;
     const sys = readSystemSettings(db);
     return c.json({
       ok: true,
@@ -138,9 +181,14 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
 
     const db = getDb();
     ensureOuterSchema(db);
-    const existingCount = db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get() as { cnt: number };
-    if ((existingCount?.cnt ?? 0) > 0) {
+    const preCount = countRowSchema.parse(
+      db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get(),
+    ).cnt;
+    if (preCount > 0) {
       return c.json({ ok: false, error: 'TEACHER_EXISTS', message: '已存在教师账号，请直接登录或注册新账号。' }, 409);
+    }
+    if (db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(parsed.data.loginName)) {
+      return c.json({ ok: false, error: 'CONFLICT', message: '该登录名已被使用。' }, 409);
     }
 
     const accountId = crypto.randomUUID();
@@ -149,22 +197,53 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     const pwHash = hashHostPassword(parsed.data.password, salt);
     const nowIso = clock.nowIso();
 
-    db.prepare(
-      `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
-       VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)`
-    ).run(accountId, namespaceId, parsed.data.loginName, salt, pwHash, parsed.data.loginName, nowIso);
-    db.exec('CREATE TABLE IF NOT EXISTS host_admin_accounts (account_id TEXT PRIMARY KEY, granted_at TEXT NOT NULL)');
-    db.prepare('INSERT OR IGNORE INTO host_admin_accounts (account_id, granted_at) VALUES (?, ?)').run(accountId, nowIso);
+    let sessionToken: string;
+    try {
+      const outcome = db
+        .transaction(
+          ():
+            | { readonly kind: 'teacher_exists' }
+            | { readonly kind: 'conflict' }
+            | { readonly kind: 'ok'; readonly token: string } => {
+            const existingCount = countRowSchema.parse(
+              db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get(),
+            ).cnt;
+            if (existingCount > 0) return { kind: 'teacher_exists' };
+            if (db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(parsed.data.loginName)) {
+              return { kind: 'conflict' };
+            }
+            db.prepare(
+              `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
+               VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)`,
+            ).run(accountId, namespaceId, parsed.data.loginName, salt, pwHash, parsed.data.loginName, nowIso);
+            db.prepare('INSERT OR IGNORE INTO host_admin_accounts (account_id, granted_at) VALUES (?, ?)').run(accountId, nowIso);
+            const sess = sessionStore.createSession({
+              deviceId: c.req.header(DEVICE_ID_HEADER),
+              subjectType: 'teacher',
+              subjectId: accountId,
+              namespaceId,
+              nowIso,
+              ttlMs: SESSION_MAX_AGE_SECONDS * 1000,
+            });
+            return { kind: 'ok', token: sess.token };
+          },
+        )
+        .immediate();
+      if (outcome.kind === 'teacher_exists') {
+        return c.json({ ok: false, error: 'TEACHER_EXISTS', message: '已存在教师账号，请直接登录或注册新账号。' }, 409);
+      }
+      if (outcome.kind === 'conflict') {
+        return c.json({ ok: false, error: 'CONFLICT', message: '该登录名已被使用。' }, 409);
+      }
+      sessionToken = outcome.token;
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        return c.json({ ok: false, error: 'CONFLICT', message: '该登录名已被使用。' }, 409);
+      }
+      throw err;
+    }
 
-    const sess = sessionStore.createSession({
-      deviceId: c.req.header(DEVICE_ID_HEADER),
-      subjectType: 'teacher',
-      subjectId: accountId,
-      namespaceId,
-      nowIso,
-      ttlMs: SESSION_MAX_AGE_SECONDS * 1000,
-    });
-    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sessionToken, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
     return c.json(
       {
         ok: true,
@@ -194,8 +273,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     if (!isRegistrationOpen(db)) {
       return c.json({ ok: false, error: 'FORBIDDEN', message: '当前系统已关闭教师自助注册。' }, 403);
     }
-    const dup = db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(parsed.data.loginName);
-    if (dup) {
+    if (db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(parsed.data.loginName)) {
       return c.json({ ok: false, error: 'CONFLICT', message: '该登录名已被使用。' }, 409);
     }
 
@@ -205,20 +283,49 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     const pwHash = hashHostPassword(parsed.data.password, salt);
     const nowIso = clock.nowIso();
 
-    db.prepare(
-      `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
-       VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)`
-    ).run(accountId, namespaceId, parsed.data.loginName, salt, pwHash, parsed.data.loginName, nowIso);
+    let sessionToken: string;
+    try {
+      const outcome = db
+        .transaction(
+          ():
+            | { readonly kind: 'closed' }
+            | { readonly kind: 'conflict' }
+            | { readonly kind: 'ok'; readonly token: string } => {
+            if (!isRegistrationOpen(db)) return { kind: 'closed' };
+            if (db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(parsed.data.loginName)) {
+              return { kind: 'conflict' };
+            }
+            db.prepare(
+              `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
+               VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)`,
+            ).run(accountId, namespaceId, parsed.data.loginName, salt, pwHash, parsed.data.loginName, nowIso);
+            const sess = sessionStore.createSession({
+              deviceId: c.req.header(DEVICE_ID_HEADER),
+              subjectType: 'teacher',
+              subjectId: accountId,
+              namespaceId,
+              nowIso,
+              ttlMs: SESSION_MAX_AGE_SECONDS * 1000,
+            });
+            return { kind: 'ok', token: sess.token };
+          },
+        )
+        .immediate();
+      if (outcome.kind === 'closed') {
+        return c.json({ ok: false, error: 'FORBIDDEN', message: '当前系统已关闭教师自助注册。' }, 403);
+      }
+      if (outcome.kind === 'conflict') {
+        return c.json({ ok: false, error: 'CONFLICT', message: '该登录名已被使用。' }, 409);
+      }
+      sessionToken = outcome.token;
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        return c.json({ ok: false, error: 'CONFLICT', message: '该登录名已被使用。' }, 409);
+      }
+      throw err;
+    }
 
-    const sess = sessionStore.createSession({
-      deviceId: c.req.header(DEVICE_ID_HEADER),
-      subjectType: 'teacher',
-      subjectId: accountId,
-      namespaceId,
-      nowIso,
-      ttlMs: SESSION_MAX_AGE_SECONDS * 1000,
-    });
-    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sessionToken, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
     return c.json(
       {
         ok: true,
@@ -255,11 +362,11 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       c.header('Retry-After', String(precheck.retryAfterSeconds));
       return c.json({ ok: false, error: 'LOCKED', message: precheck.message }, 429);
     }
-    const row = db
-      .prepare("SELECT account_id, namespace_id, username, password_salt, password_hash, created_at FROM host_accounts WHERE username = ? AND role = 'teacher'")
-      .get(parsed.data.loginName) as
-      | { account_id: string; namespace_id: string; username: string; password_salt: string; password_hash: string; created_at: string }
-      | undefined;
+    const row = teacherAuthRowSchema.parse(
+      db
+        .prepare("SELECT account_id, namespace_id, username, password_salt, password_hash, created_at FROM host_accounts WHERE username = ? AND role = 'teacher'")
+        .get(parsed.data.loginName),
+    );
 
     if (!row) {
       dummyHostPasswordWork(parsed.data.password);
@@ -325,19 +432,24 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
     const db = getDb();
     ensureOuterSchema(db);
-    const row = db
-      .prepare('SELECT account_id, username, created_at FROM host_accounts WHERE account_id = ?')
-      .get(sess.subjectId) as { account_id: string; username: string; created_at: string } | undefined;
+    const row = teacherMeRowSchema.parse(
+      db
+        .prepare("SELECT account_id, username, created_at FROM host_accounts WHERE account_id = ? AND namespace_id = ? AND role = 'teacher'")
+        .get(sess.subjectId, sess.namespaceId),
+    );
+    if (!row) {
+      return c.json({ ok: false, error: 'UNAUTHORIZED', message: '教师会话已失效。' }, 401);
+    }
 
     return c.json({
       ok: true,
       data: {
-        id: publicHostId(sess.subjectId),
-        loginName: row?.username ?? sess.subjectId,
-        isAdmin: !sess.isPersonalAccount && deps.isAdminPrincipal(sess.subjectId),
-        canManageInstanceBackup: !sess.isPersonalAccount && deps.isAdminPrincipal(sess.subjectId),
+        id: publicHostId(row.account_id),
+        loginName: row.username,
+        isAdmin: !sess.isPersonalAccount && deps.isAdminPrincipal(row.account_id),
+        canManageInstanceBackup: !sess.isPersonalAccount && deps.isAdminPrincipal(row.account_id),
         accountKind: sess.isPersonalAccount ? ('personal' as const) : ('class' as const),
-        createdAt: row?.created_at ?? clock.nowIso(),
+        createdAt: row.created_at,
       },
     });
   });
@@ -432,15 +544,15 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     const db = getDb();
     ensureOuterSchema(db);
     const nowIso = clock.nowIso();
-    const student = db
-      .prepare(
-        `SELECT student_id, namespace_id, display_name
-         FROM host_students
-         WHERE login_token_hash = ? AND login_token_expires_at > ?`
-      )
-      .get(sha256Hex(rawToken), nowIso) as
-      | { student_id: string; namespace_id: string; display_name: string }
-      | undefined;
+    const student = studentLinkRowSchema.parse(
+      db
+        .prepare(
+          `SELECT student_id, namespace_id, display_name
+           FROM host_students
+           WHERE login_token_hash = ? AND login_token_expires_at > ?`,
+        )
+        .get(sha256Hex(rawToken), nowIso),
+    );
 
     const settings = student ? readStudentLoginSettings(db, student.namespace_id, student.student_id) : null;
     if (!student || !settings?.linkEnabled || settings.archived || personalAccountOwner(db, student.namespace_id)) {
@@ -480,10 +592,12 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
     const db = getDb();
     ensureOuterSchema(db);
-    const student = db
-      .prepare('SELECT student_id, display_name FROM host_students WHERE student_id = ?')
-      .get(sess.subjectId) as { student_id: string; display_name: string } | undefined;
-    const settings = readStudentLoginSettings(db, sess.namespaceId, sess.subjectId);
+    const student = studentMeRowSchema.parse(
+      db
+        .prepare('SELECT student_id, display_name FROM host_students WHERE student_id = ? AND namespace_id = ?')
+        .get(sess.subjectId, sess.namespaceId),
+    );
+    const settings = student ? readStudentLoginSettings(db, sess.namespaceId, sess.subjectId) : null;
     if (!student || !settings) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '学生档案或登录设置不可用。' }, 401);
     const displayName = student.display_name;
     return c.json({
@@ -516,23 +630,30 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
     const db = getDb();
     ensureOuterSchema(db);
-    const teacherCnt = (db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get() as { cnt: number })?.cnt ?? 0;
-    if (teacherCnt === 0) {
-      return c.json({ ok: false, error: 'TEACHER_NOT_EXISTS', message: '系统尚未完成首次初始化。' }, 409);
-    }
-    const sys = readSystemSettings(db);
-    if (!sys.personalInviteCode) {
-      return c.json({ ok: false, error: 'PERSONAL_REGISTRATION_DISABLED', message: '当前系统未开放个人学习注册。' }, 403);
-    }
-    const aBuf = Buffer.from(parsed.data.inviteCode.trim(), 'utf8');
-    const bBuf = Buffer.from(sys.personalInviteCode.trim(), 'utf8');
-    if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
-      return c.json({ ok: false, error: 'INVITE_CODE_INVALID', message: '邀请码不正确，请向管理员确认后重试。' }, 403);
-    }
-    const dup = db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(parsed.data.loginName);
-    if (dup) {
-      return c.json({ ok: false, error: 'TEACHER_LOGIN_EXISTS', message: '该登录名已被使用。' }, 409);
-    }
+    const checkInvite = (): { ok: true } | { ok: false; status: 403 | 409; error: string; message: string } => {
+      const teacherCnt = countRowSchema.parse(
+        db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get(),
+      ).cnt;
+      if (teacherCnt === 0) {
+        return { ok: false, status: 409, error: 'TEACHER_NOT_EXISTS', message: '系统尚未完成首次初始化。' };
+      }
+      const sys = readSystemSettings(db);
+      if (!sys.personalInviteCode) {
+        return { ok: false, status: 403, error: 'PERSONAL_REGISTRATION_DISABLED', message: '当前系统未开放个人学习注册。' };
+      }
+      const aBuf = Buffer.from(parsed.data.inviteCode.trim(), 'utf8');
+      const bBuf = Buffer.from(sys.personalInviteCode.trim(), 'utf8');
+      if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
+        return { ok: false, status: 403, error: 'INVITE_CODE_INVALID', message: '邀请码不正确，请向管理员确认后重试。' };
+      }
+      if (db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(parsed.data.loginName)) {
+        return { ok: false, status: 409, error: 'TEACHER_LOGIN_EXISTS', message: '该登录名已被使用。' };
+      }
+      return { ok: true };
+    };
+
+    const pre = checkInvite();
+    if (!pre.ok) return c.json({ ok: false, error: pre.error, message: pre.message }, pre.status);
 
     const accountId = crypto.randomUUID();
     const namespaceId = `ns_${accountId.replace(/-/g, '').slice(0, 16)}`;
@@ -544,31 +665,44 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     const tokenHash = sha256Hex(`personal:${studentId}:${crypto.randomBytes(16).toString('hex')}`);
     const expiresIso = new Date(Date.parse(nowIso) + 365 * 24 * 3600 * 1000).toISOString();
 
-    db.exec(`CREATE TABLE IF NOT EXISTS host_kv_prefs (
-      namespace_id TEXT NOT NULL,
-      scope_id TEXT NOT NULL,
-      pref_key TEXT NOT NULL,
-      value_json TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY (namespace_id, scope_id, pref_key)
-    );`);
-    db.prepare(
-      `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
-       VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)`
-    ).run(accountId, namespaceId, parsed.data.loginName, salt, pwHash, displayName, nowIso);
-    db.prepare(
-      `INSERT INTO host_kv_prefs (namespace_id, scope_id, pref_key, value_json, updated_at)
-       VALUES (?, ?, 'account_kind', '"personal"', ?)`
-    ).run(namespaceId, accountId, nowIso);
-    db.prepare(
-      `INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(studentId, namespaceId, displayName, tokenHash, expiresIso, nowIso);
+    let pairedTokens: { readonly tToken: string; readonly sToken: string };
+    try {
+      const outcome = db
+        .transaction(
+          ():
+            | { readonly ok: false; readonly status: 403 | 409; readonly error: string; readonly message: string }
+            | { readonly ok: true; readonly tToken: string; readonly sToken: string } => {
+            const verified = checkInvite();
+            if (!verified.ok) return verified;
+            db.prepare(
+              `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
+               VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)`,
+            ).run(accountId, namespaceId, parsed.data.loginName, salt, pwHash, displayName, nowIso);
+            db.prepare(
+              `INSERT INTO host_kv_prefs (namespace_id, scope_id, pref_key, value_json, updated_at)
+               VALUES (?, ?, 'account_kind', '"personal"', ?)`,
+            ).run(namespaceId, accountId, nowIso);
+            db.prepare(
+              `INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)`,
+            ).run(studentId, namespaceId, displayName, tokenHash, expiresIso, nowIso);
+            const tSess = sessionStore.createSession({ deviceId: c.req.header(DEVICE_ID_HEADER), subjectType: 'teacher', subjectId: accountId, namespaceId, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
+            const sSess = sessionStore.createSession({ deviceId: c.req.header(DEVICE_ID_HEADER), subjectType: 'student', subjectId: studentId, namespaceId, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
+            return { ok: true, tToken: tSess.token, sToken: sSess.token };
+          },
+        )
+        .immediate();
+      if (!outcome.ok) return c.json({ ok: false, error: outcome.error, message: outcome.message }, outcome.status);
+      pairedTokens = { tToken: outcome.tToken, sToken: outcome.sToken };
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        return c.json({ ok: false, error: 'TEACHER_LOGIN_EXISTS', message: '该登录名已被使用。' }, 409);
+      }
+      throw err;
+    }
 
-    const tSess = sessionStore.createSession({ deviceId: c.req.header(DEVICE_ID_HEADER), subjectType: 'teacher', subjectId: accountId, namespaceId, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
-    const sSess = sessionStore.createSession({ deviceId: c.req.header(DEVICE_ID_HEADER), subjectType: 'student', subjectId: studentId, namespaceId, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
-    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, tSess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
-    c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, sSess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)), { append: true });
+    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, pairedTokens.tToken, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, pairedTokens.sToken, SESSION_MAX_AGE_SECONDS, isSecureContext(c)), { append: true });
     return c.json(
       {
         ok: true,
@@ -600,11 +734,11 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       c.header('Retry-After', String(precheck.retryAfterSeconds));
       return c.json({ ok: false, error: 'LOCKED', message: precheck.message }, 429);
     }
-    const row = db
-      .prepare("SELECT account_id, namespace_id, username, password_salt, password_hash, created_at FROM host_accounts WHERE username = ? AND role = 'teacher'")
-      .get(parsed.data.loginName) as
-      | { account_id: string; namespace_id: string; username: string; password_salt: string; password_hash: string; created_at: string }
-      | undefined;
+    const row = teacherAuthRowSchema.parse(
+      db
+        .prepare("SELECT account_id, namespace_id, username, password_salt, password_hash, created_at FROM host_accounts WHERE username = ? AND role = 'teacher'")
+        .get(parsed.data.loginName),
+    );
     if (!row) {
       dummyHostPasswordWork(parsed.data.password);
       const failure = recordLoginCredentialFailure(db, rateScope, clock.nowIso());
@@ -653,12 +787,17 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     const sess = sessionStore.findByToken(token, clock.nowIso());
     if (!sess || !sess.isPersonalAccount) return c.json({ ok: true, data: null });
     const db = getDb();
-    const tRow = db
-      .prepare("SELECT account_id, username, created_at FROM host_accounts WHERE namespace_id = ? AND role = 'teacher' LIMIT 1")
-      .get(sess.namespaceId) as { account_id: string; username: string; created_at: string } | undefined;
-    const sRow = db
-      .prepare('SELECT student_id, display_name FROM host_students WHERE namespace_id = ? ORDER BY created_at ASC LIMIT 1')
-      .get(sess.namespaceId) as { student_id: string; display_name: string } | undefined;
+    ensureOuterSchema(db);
+    const tRow = teacherMeRowSchema.parse(
+      db
+        .prepare("SELECT account_id, username, created_at FROM host_accounts WHERE namespace_id = ? AND role = 'teacher' LIMIT 1")
+        .get(sess.namespaceId),
+    );
+    const sRow = studentMeRowSchema.parse(
+      db
+        .prepare('SELECT student_id, display_name FROM host_students WHERE namespace_id = ? ORDER BY created_at ASC LIMIT 1')
+        .get(sess.namespaceId),
+    );
     if (!tRow || !sRow) return c.json({ ok: true, data: null });
     return c.json({
       ok: true,

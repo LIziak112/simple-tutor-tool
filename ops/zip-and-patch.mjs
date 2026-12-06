@@ -92,7 +92,13 @@ function readZipEntries(zipBuf) {
     throw new Error('未找到 ZIP 目录索引（EOCD），请确认上传的是标准 .zip 压缩包而非分卷 .z01/.rar/.7z。');
   }
 
+  const MAX_ZIP_ENTRIES = 5000;
+  const MAX_SINGLE_ENTRY_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
+  const MAX_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
   const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  if (totalEntries > MAX_ZIP_ENTRIES) {
+    throw new Error(`ZIP 条目数量超过安全上限 (${MAX_ZIP_ENTRIES})。`);
+  }
   const cdSize = zipBuf.readUInt32LE(eocdOffset + 12);
   const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
   if (cdOffset + cdSize > zipBuf.length) {
@@ -100,6 +106,7 @@ function readZipEntries(zipBuf) {
   }
 
   const rawEntries = [];
+  let totalUncompressedBytes = 0;
   let ptr = cdOffset;
   for (let idx = 0; idx < totalEntries; idx++) {
     if (ptr + 46 > zipBuf.length || zipBuf.readUInt32LE(ptr) !== 0x02014b50) {
@@ -135,18 +142,31 @@ function readZipEntries(zipBuf) {
     const lNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
     const lExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
     const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+    if (dataStart + compSize > zipBuf.length) {
+      throw new Error(`ZIP 条目数据偏移超出文件大小 (${rawName})。`);
+    }
+    if (uncompSize > MAX_SINGLE_ENTRY_UNCOMPRESSED_BYTES) {
+      throw new Error(`ZIP 单文件解压大小超过 64 MB 上限 (${rawName})。`);
+    }
+    if (totalUncompressedBytes + uncompSize > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+      throw new Error('ZIP 累计解压大小超过 256 MB 上限。');
+    }
     const compSlice = zipBuf.subarray(dataStart, dataStart + compSize);
 
     let data;
     if (method === 0) {
       data = Buffer.from(compSlice);
     } else if (method === 8) {
-      data = zlib.inflateRawSync(compSlice);
+      data = zlib.inflateRawSync(compSlice, { maxOutputLength: MAX_SINGLE_ENTRY_UNCOMPRESSED_BYTES });
     } else {
       throw new Error(`不支持的 ZIP 压缩算法 method=${method} (${rawName})。`);
     }
     if (data.length !== uncompSize) {
       throw new Error(`ZIP 解压长度校验不匹配 (${rawName})。`);
+    }
+    totalUncompressedBytes += data.length;
+    if (totalUncompressedBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+      throw new Error('ZIP 累计解压大小超过 256 MB 上限。');
     }
     if (crc32Buf(data) !== expectedCrc) {
       throw new Error(`ZIP CRC32 校验失败 (${rawName})。`);
@@ -694,66 +714,94 @@ export function applyUpdatePackage(projectRoot, filename, fileBuf) {
     }
   };
 
-  if (preview.kind === 'zip') {
-    const entries = readZipEntries(fileBuf);
-    for (const e of entries) {
-      const abs = path.join(projectRoot, e.relPath);
-      if (fs.existsSync(abs) && fs.readFileSync(abs).equals(e.data)) continue;
-      snapshotBefore(e.relPath);
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, e.data);
-      if (e.executable && process.platform !== 'win32') {
-        fs.chmodSync(abs, 0o755);
+  let manifest;
+  try {
+    if (preview.kind === 'zip') {
+      const entries = readZipEntries(fileBuf);
+      for (const e of entries) {
+        const abs = path.join(projectRoot, e.relPath);
+        if (fs.existsSync(abs) && fs.readFileSync(abs).equals(e.data)) continue;
+        snapshotBefore(e.relPath);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, e.data);
+        if (e.executable && process.platform !== 'win32') {
+          fs.chmodSync(abs, 0o755);
+        }
       }
-    }
-  } else {
-    const parsed = parseUnifiedDiff(fileBuf.toString('utf8'));
-    const allPaths = new Set();
-    for (const fp of parsed.filePatches) {
-      if (fp.oldPath) allPaths.add(fp.oldPath);
-      if (fp.newPath) allPaths.add(fp.newPath);
-    }
-    for (const p of allPaths) snapshotBefore(p);
-
-    if (preview.usedGit3WayFallback) {
-      const tmpPatch = path.join(snapDir, 'incoming.patch');
-      fs.writeFileSync(tmpPatch, fileBuf);
-      execFileSync('git', ['apply', '--3way', ...[...allPaths].map(p => '--include=' + p), tmpPatch], { cwd: projectRoot, stdio: 'pipe' });
     } else {
+      const parsed = parseUnifiedDiff(fileBuf.toString('utf8'));
+      const allPaths = new Set();
       for (const fp of parsed.filePatches) {
-        const sim = simulateFilePatch(projectRoot, fp);
-        if (sim.status === 'already_applied') continue;
-        if (sim.status !== 'ready') throw new Error(sim.message || '补丁应用失败');
-        const oldAbs = fp.oldPath ? path.join(projectRoot, fp.oldPath) : null;
-        const newAbs = fp.newPath ? path.join(projectRoot, fp.newPath) : null;
-        if (fp.isDeleted && oldAbs) {
-          fs.rmSync(oldAbs, { force: true });
-        } else if (newAbs) {
-          if (oldAbs && oldAbs !== newAbs && fs.existsSync(oldAbs)) {
+        if (fp.oldPath) allPaths.add(fp.oldPath);
+        if (fp.newPath) allPaths.add(fp.newPath);
+      }
+      for (const p of allPaths) snapshotBefore(p);
+
+      if (preview.usedGit3WayFallback) {
+        const tmpPatch = path.join(snapDir, 'incoming.patch');
+        fs.writeFileSync(tmpPatch, fileBuf);
+        execFileSync('git', ['apply', '--3way', ...[...allPaths].map(p => '--include=' + p), tmpPatch], { cwd: projectRoot, stdio: 'pipe' });
+      } else {
+        for (const fp of parsed.filePatches) {
+          const sim = simulateFilePatch(projectRoot, fp);
+          if (sim.status === 'already_applied') continue;
+          if (sim.status !== 'ready') throw new Error(sim.message || '补丁应用失败');
+          const oldAbs = fp.oldPath ? path.join(projectRoot, fp.oldPath) : null;
+          const newAbs = fp.newPath ? path.join(projectRoot, fp.newPath) : null;
+          if (fp.isDeleted && oldAbs) {
             fs.rmSync(oldAbs, { force: true });
-          }
-          fs.mkdirSync(path.dirname(newAbs), { recursive: true });
-          fs.writeFileSync(newAbs, sim.resultContent, 'utf8');
-          if (fp.executable && process.platform !== 'win32') {
-            fs.chmodSync(newAbs, 0o755);
+          } else if (newAbs) {
+            if (oldAbs && oldAbs !== newAbs && fs.existsSync(oldAbs)) {
+              fs.rmSync(oldAbs, { force: true });
+            }
+            fs.mkdirSync(path.dirname(newAbs), { recursive: true });
+            fs.writeFileSync(newAbs, sim.resultContent, 'utf8');
+            if (fp.executable && process.platform !== 'win32') {
+              fs.chmodSync(newAbs, 0o755);
+            }
           }
         }
       }
     }
-  }
 
-  const manifest = {
-    updateId,
-    appliedAt: new Date().toISOString(),
-    filename,
-    kind: preview.kind,
-    subject: preview.subject,
-    rolledBackAt: null,
-    needsBackendBuild: preview.needsBackendBuild,
-    needsWebBuild: preview.needsWebBuild,
-    touchedFiles: touchedRecords,
-  };
-  fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+    manifest = {
+      updateId,
+      appliedAt: new Date().toISOString(),
+      filename,
+      kind: preview.kind,
+      subject: preview.subject,
+      rolledBackAt: null,
+      needsBackendBuild: preview.needsBackendBuild,
+      needsWebBuild: preview.needsWebBuild,
+      touchedFiles: touchedRecords,
+    };
+    fs.writeFileSync(path.join(snapDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+  } catch (applyErr) {
+    try {
+      for (let i = touchedRecords.length - 1; i >= 0; i -= 1) {
+        const rec = touchedRecords[i];
+        const targetAbs = path.join(projectRoot, rec.path);
+        if (rec.existedBefore) {
+          const backupSrc = path.join(filesBackupDir, rec.path);
+          if (fs.existsSync(backupSrc)) {
+            fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
+            if (process.platform !== 'win32' && fs.existsSync(targetAbs)) {
+              try { fs.chmodSync(targetAbs, 0o600); } catch {}
+            }
+            fs.copyFileSync(backupSrc, targetAbs);
+            if (rec.mode !== undefined && process.platform !== 'win32') {
+              try { fs.chmodSync(targetAbs, rec.mode & 0o777); } catch {}
+            }
+          }
+        } else {
+          fs.rmSync(targetAbs, { force: true });
+        }
+      }
+    } finally {
+      fs.rmSync(snapDir, { recursive: true, force: true });
+    }
+    throw applyErr;
+  }
 
   return {
     applied: true,

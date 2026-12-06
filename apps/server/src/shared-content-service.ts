@@ -375,7 +375,7 @@ export class ContentImportService {
           .run(actor.namespaceId, lesson.id, row.id);
       }
       if (changed) this.writeQuestionRevision(actor, row.id, changed.id, changed.deletedSource);
-    })();
+    }).immediate();
     return { questions, lessonSynced: lessons.length > 0 };
   }
 
@@ -492,7 +492,7 @@ export class ContentImportService {
       }
       this.appendCourse(actor, target, [...prepared.map(u => ({ id: u.id, title: u.unit.title, kind: 'unit' as const })), ...lectures.map(l => ({ id: l.id, title: l.title, kind: 'lecture' as const }))], now);
       db.prepare('INSERT INTO host_content_imports(id,namespace_id,filename,markdown,report_json,created_at,batch_id,source_path) VALUES (?,?,?,?,?,?,?,?)').run(report.importId, actor.namespaceId, input.filename, input.markdown, JSON.stringify(report), now, input.batchId ?? null, input.sourcePath ?? null);
-    })();
+    }).immediate();
     const first = prepared[0];
     return { ...report, ...(first ? { unitId: first.id, specId: first.specId, specVersion: first.specVersion, title: first.unit.title, questionCount: first.questionCount } : {}) };
   }

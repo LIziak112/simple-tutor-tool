@@ -171,7 +171,9 @@ export class OpsServiceSupervisor {
     this.logs = [];
     this.logSeq = 0;
     this.schedulerTimer = null;
-    this._autoSeedAdminIdsIfEmpty();
+    this._autoSeedAdminIdsIfEmpty().catch((err) => {
+      this.appendLog('SYS', `自动读取管理员账号列表失败: ${err?.message || String(err)}`);
+    });
     this._setupScheduler();
   }
 
@@ -239,14 +241,18 @@ export class OpsServiceSupervisor {
           ? `${this.config.opsAccessToken.slice(0, 4)}••••${this.config.opsAccessToken.slice(-4)}`
           : '',
       },
-      urls: {
-        base: `http://127.0.0.1:${entryPort}`,
-        student: `http://127.0.0.1:${entryPort}/s`,
-        personal: `http://127.0.0.1:${entryPort}/p`,
-        teacher: `http://127.0.0.1:${entryPort}/t`,
-        admin: `http://127.0.0.1:${entryPort}/a`,
-        apiHealth: `http://127.0.0.1:${port}/api/health`,
-      },
+      urls: (() => {
+        const h = String(this.config.host || '127.0.0.1').trim();
+        const connectHost = !h || h === '0.0.0.0' ? '127.0.0.1' : h === '::' || h === '::1' ? '[::1]' : h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+        return {
+          base: `http://${connectHost}:${entryPort}`,
+          student: `http://${connectHost}:${entryPort}/s`,
+          personal: `http://${connectHost}:${entryPort}/p`,
+          teacher: `http://${connectHost}:${entryPort}/t`,
+          admin: `http://${connectHost}:${entryPort}/a`,
+          apiHealth: `http://${connectHost}:${port}/api/health`,
+        };
+      })(),
       lastMigrationReport: this.lastMigrationReport,
     };
   }
@@ -510,7 +516,7 @@ export class OpsServiceSupervisor {
         cwd: this.projectRoot,
         env: {
           ...env,
-          DEV_API_PROXY_TARGET: `http://127.0.0.1:${port}`,
+          DEV_API_PROXY_TARGET: `http://${this.config.host === '::1' || this.config.host === '::' ? '[::1]' : '127.0.0.1'}:${port}`,
         },
         shell: isWin,
         detached: !isWin,
@@ -531,9 +537,11 @@ export class OpsServiceSupervisor {
         throw new Error('OwnClass 服务启动后立即退出，请查看实时日志定位原因（常见原因：端口被占用）。');
       }
       try {
-        const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+        const rawH = String(this.config.host || '127.0.0.1').trim();
+        const probeHost = !rawH || rawH === '0.0.0.0' ? '127.0.0.1' : rawH === '::' || rawH === '::1' ? '[::1]' : rawH.includes(':') && !rawH.startsWith('[') ? `[${rawH}]` : rawH;
+        const res = await fetch(`http://${probeHost}:${port}/api/health`);
         if (res.ok) {
-          this.appendLog('SYS', `✔ OwnClass 服务已就绪：http://127.0.0.1:${port}`);
+          this.appendLog('SYS', `✔ OwnClass 服务已就绪：http://${probeHost}:${port}`);
           break;
         }
       } catch {}

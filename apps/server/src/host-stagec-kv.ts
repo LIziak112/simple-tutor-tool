@@ -1,7 +1,36 @@
 import type Database from 'better-sqlite3';
+import { z } from 'zod';
 import { ensureAssignmentSchema } from './assignment-schema.js';
+import { publicStudentId } from './host-crypto-primitives.js';
 import { ensureHostMemoSchema } from './host-memo-store.js';
 
+const countRowSchema = z.object({ cnt: z.number().int().nonnegative() });
+const kvPrefRowSchema = z.object({ value_json: z.string() }).optional();
+const studentIdRowSchema = z.object({ student_id: z.string() });
+
+const studentPasswordTable = `CREATE TABLE IF NOT EXISTS host_student_passwords (
+  student_id TEXT PRIMARY KEY,
+  namespace_id TEXT NOT NULL,
+  login_name TEXT NOT NULL,
+  password_salt TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(namespace_id, login_name)
+)`;
+
+const OUTER_TABLES = [
+  'host_accounts',
+  'host_courses',
+  'host_students',
+  'host_memos',
+  'host_login_rate_limits',
+  'host_kv_prefs',
+  'host_student_passwords',
+  'host_admin_accounts',
+  'host_disabled_accounts',
+] as const;
+
+const OUTER_TABLES_IN_SQL = OUTER_TABLES.map((t) => `'${t}'`).join(', ');
 
 const OUTER_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS host_accounts (
@@ -53,13 +82,64 @@ CREATE TABLE IF NOT EXISTS host_login_rate_limits (
   first_failed_at_ms INTEGER NOT NULL,
   locked_until_ms INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS host_kv_prefs (
+  namespace_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  pref_key TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (namespace_id, scope_id, pref_key)
+);
+
+${studentPasswordTable};
+
+CREATE TABLE IF NOT EXISTS host_admin_accounts (
+  account_id TEXT PRIMARY KEY,
+  granted_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_disabled_accounts (
+  account_id TEXT PRIMARY KEY,
+  disabled_at TEXT NOT NULL
+);
 `;
 
+const outerInitializedDbs = new WeakSet<Database.Database>();
+const stageCInitializedDbs = new WeakSet<Database.Database>();
+
+function hasAllSentinelTables(db: Database.Database, inListSql: string, expectedCount: number): boolean {
+  const row = countRowSchema.safeParse(
+    db.prepare(`SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name IN (${inListSql})`).get(),
+  );
+  return row.success && row.data.cnt === expectedCount;
+}
+
 export function ensureOuterSchema(db: Database.Database): void {
+  if (outerInitializedDbs.has(db) && hasAllSentinelTables(db, OUTER_TABLES_IN_SQL, OUTER_TABLES.length)) {
+    return;
+  }
   db.exec(OUTER_SCHEMA_SQL);
   if (!db.prepare("SELECT 1 FROM pragma_table_info('host_courses') WHERE name = 'sort_order'").get()) {
     db.exec('ALTER TABLE host_courses ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0)');
   }
+  const oldConstraint = db
+    .prepare(
+      `SELECT 1 FROM pragma_index_list('host_student_passwords') i
+       WHERE i.[unique]=1 AND (SELECT group_concat(name) FROM pragma_index_info(i.name))='login_name'`,
+    )
+    .get();
+  if (oldConstraint) {
+    db.transaction(() =>
+      db.exec(`ALTER TABLE host_student_passwords RENAME TO host_student_passwords_old;
+        ${studentPasswordTable};
+        INSERT INTO host_student_passwords(student_id,namespace_id,login_name,password_salt,password_hash,updated_at)
+          SELECT student_id,namespace_id,login_name,password_salt,password_hash,updated_at FROM host_student_passwords_old;
+        DROP TABLE host_student_passwords_old;`),
+    ).immediate();
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_host_student_password_login ON host_student_passwords(login_name)');
+  outerInitializedDbs.add(db);
 }
 
 function ensureLibrarySchema(db: Database.Database): void {
@@ -74,15 +154,32 @@ function ensureLibrarySchema(db: Database.Database): void {
   );`);
 }
 
-const studentPasswordTable = `CREATE TABLE IF NOT EXISTS host_student_passwords (
-  student_id TEXT PRIMARY KEY,
-  namespace_id TEXT NOT NULL,
-  login_name TEXT NOT NULL,
-  password_salt TEXT NOT NULL,
-  password_hash TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  UNIQUE(namespace_id, login_name)
-)`;
+const STAGE_C_SENTINEL_TABLES = [
+  'host_library_folders',
+  'host_library_units',
+  'host_library_lectures',
+  'host_course_members',
+  'host_course_items',
+  'host_assignments',
+  'host_memo_shares',
+  'host_library_question_edits',
+  'host_library_unit_companions',
+  'host_memo_client_keys',
+  'host_memo_owner_sequences',
+  'host_assignment_policies',
+  'host_assignment_units',
+  'host_assignment_students',
+  'host_assignment_batches',
+  'host_learning_attempts',
+  'host_learning_answer_drafts',
+  'host_frozen_draft_ink',
+  'host_wrong_practice_operations',
+  'host_wrong_practice_sources',
+  'host_assignment_question_origins',
+  'host_assignment_specs',
+] as const;
+
+const STAGE_C_TABLES_IN_SQL = STAGE_C_SENTINEL_TABLES.map((t) => `'${t}'`).join(', ');
 
 const STAGE_C_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS host_library_folders (
@@ -155,17 +252,6 @@ CREATE TABLE IF NOT EXISTS host_assignments (
 );
 CREATE INDEX IF NOT EXISTS idx_ha_ns ON host_assignments(namespace_id);
 
-${studentPasswordTable};
-
-CREATE TABLE IF NOT EXISTS host_kv_prefs (
-  namespace_id TEXT NOT NULL,
-  scope_id TEXT NOT NULL,
-  pref_key TEXT NOT NULL,
-  value_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY (namespace_id, scope_id, pref_key)
-);
-
 CREATE TABLE IF NOT EXISTS host_memo_shares (
   namespace_id TEXT NOT NULL,
   owner_principal_id TEXT NOT NULL,
@@ -180,26 +266,45 @@ CREATE INDEX IF NOT EXISTS idx_host_memo_shares_teacher
 
 export function ensureStageCSchema(db: Database.Database): void {
   ensureOuterSchema(db);
-  db.exec(STAGE_C_SCHEMA_SQL);
-  const oldConstraint = db.prepare(`SELECT 1 FROM pragma_index_list('host_student_passwords') i
-    WHERE i.[unique]=1 AND (SELECT group_concat(name) FROM pragma_index_info(i.name))='login_name'`).get();
-  if (oldConstraint) {
-    db.transaction(() => db.exec(`ALTER TABLE host_student_passwords RENAME TO host_student_passwords_old;
-      ${studentPasswordTable};
-      INSERT INTO host_student_passwords(student_id,namespace_id,login_name,password_salt,password_hash,updated_at)
-        SELECT student_id,namespace_id,login_name,password_salt,password_hash,updated_at FROM host_student_passwords_old;
-      DROP TABLE host_student_passwords_old;`)).immediate();
+  if (
+    stageCInitializedDbs.has(db) &&
+    hasAllSentinelTables(db, STAGE_C_TABLES_IN_SQL, STAGE_C_SENTINEL_TABLES.length)
+  ) {
+    return;
   }
-  db.exec('CREATE INDEX IF NOT EXISTS idx_host_student_password_login ON host_student_passwords(login_name)');
+  db.exec(STAGE_C_SCHEMA_SQL);
   ensureHostMemoSchema(db);
   ensureAssignmentSchema(db);
   ensureLibrarySchema(db);
+  stageCInitializedDbs.add(db);
+}
+
+export function resolveNamespaceStudentId(
+  db: Database.Database,
+  namespaceId: string,
+  candidateId: string,
+): string | null {
+  const direct = studentIdRowSchema
+    .optional()
+    .parse(
+      db
+        .prepare('SELECT student_id FROM host_students WHERE student_id = ? AND namespace_id = ?')
+        .get(candidateId, namespaceId),
+    );
+  if (direct) return direct.student_id;
+  const rows = z
+    .array(studentIdRowSchema)
+    .parse(db.prepare('SELECT student_id FROM host_students WHERE namespace_id = ?').all(namespaceId));
+  const matched = rows.find((r) => publicStudentId(r.student_id) === candidateId);
+  return matched ? matched.student_id : null;
 }
 
 export function getKvPref<T>(db: Database.Database, ns: string, scope: string, key: string, fallback: T): T {
-  const row = db
-    .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
-    .get(ns, scope, key) as { value_json: string } | undefined;
+  const row = kvPrefRowSchema.parse(
+    db
+      .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
+      .get(ns, scope, key),
+  );
   if (!row) return fallback;
   try {
     return JSON.parse(row.value_json) as T;
@@ -212,6 +317,6 @@ export function setKvPref(db: Database.Database, ns: string, scope: string, key:
   db.prepare(
     `INSERT INTO host_kv_prefs (namespace_id, scope_id, pref_key, value_json, updated_at)
      VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(namespace_id, scope_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+     ON CONFLICT(namespace_id, scope_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
   ).run(ns, scope, key, JSON.stringify(value), nowIso);
 }
