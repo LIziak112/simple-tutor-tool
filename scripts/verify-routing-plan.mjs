@@ -84,6 +84,7 @@ export const WEB_ALLOWED_PACKAGE_PREFIXES = [
 ];
 
 export const toPosix = (p) => p.replace(/\\/g, '/').replace(/^\.\//, '');
+export const isWipTestPath = (f) => /(?:^|\/)(?:[^/]+\.)?wip\.(?:test|spec|tck)\.[cm]?[jt]sx?$/i.test(toPosix(f));
 
 export function normalizeRepoRelPath(cwd, rawPath) {
   const trimmed = String(rawPath ?? '').trim();
@@ -341,8 +342,12 @@ export function planChangedVerification(changedFiles, opts = {}) {
   const testDeleted = files.some(
     (f) => isAnyTestFile(f) && (deletedSet.has(f) || (opts.cwd ? !fs.existsSync(path.join(opts.cwd, f)) : false)),
   );
+  const wipTestPresent = files.some(
+    (f) => isWipTestPath(f) && !deletedSet.has(f) && (opts.cwd ? fs.existsSync(path.join(opts.cwd, f)) : true),
+  );
   const unmanagedTsTestHit = files.some((f) => /\.(?:test|spec)\.[cm]?tsx?$/i.test(f) && !isManagedTsVitestFile(f));
-  const gatesHit = testDeleted || unmanagedTsTestHit || files.some((f) => matchesAnyGlob(f, GATE_IMPACT_GLOBS));
+  const gatesHit =
+    testDeleted || wipTestPresent || unmanagedTsTestHit || files.some((f) => matchesAnyGlob(f, GATE_IMPACT_GLOBS));
 
   const browserMatchedFiles = files.filter((f) => matchesAnyGlob(f, BROWSER_IMPACT_GLOBS));
   const browserAffected = browserMatchedFiles.length > 0;

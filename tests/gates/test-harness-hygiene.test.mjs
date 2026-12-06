@@ -25,6 +25,7 @@ import {
   loadExternalTestInputGlobs,
   planChangedVerification,
 } from '../../scripts/run-verify-pipeline.mjs';
+import { isWipTestPath } from '../../scripts/verify-routing-plan.mjs';
 import { classifyPackageTestFiles, resolveExplicitFiles } from '../../scripts/run-vitest-all.mjs';
 import {
   HARNESS_CACHE_ROOT,
@@ -81,6 +82,20 @@ function offsetToLineCol(text, lineStarts, offset) {
   }
   const lineIdx = Math.max(0, hi);
   return { line: lineIdx + 1, col: Array.from(text.slice(lineStarts[lineIdx], offset)).length + 1 };
+}
+
+export function scanResidualWipTestFiles(rootDir) {
+  const found = fs
+    .globSync('**/*.wip.{test,spec,tck}.{ts,tsx,js,jsx,mjs,cjs,mts,cts}', {
+      cwd: rootDir,
+      exclude: (name) => name === '.git' || name === 'node_modules' || name === 'dist' || name === '.vitest',
+    })
+    .map(toPosix)
+    .sort();
+  return found.map(
+    (relPath) =>
+      `${relPath}:1:1 [RESIDUAL_WIP_TEST] 检测到残留探路测试脚手架 ${relPath}。 Fix: 将有效外部契约并入正式测试套件后删除 *.wip.test.* 文件。`,
+  );
 }
 
 export function scanE2eHarnessViolations(rootDir) {
@@ -198,6 +213,9 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
     `Found unmanaged orphan *.{test,spec}.{ts,tsx} file(s): ${orphanTsTests.join(', ')}. Fix: Place Vitest suites in apps/web/src or packages/{contract,md-dsl,grading}/src, or use .test.mjs with node:test.`,
   );
 
+  // 显式阻断全仓任何残留 *.wip.{test,spec,tck}.*（含定额守恒等量替换与 .wip.test.mjs）
+  assert.deepEqual(scanResidualWipTestFiles(REPO_ROOT), []);
+
   // 核验 package.json 的 test:gates 脚本完整覆盖 tests/gates/*.test.mjs 全部 5 个门禁文件
   const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const gateScript = String(rootPkg?.scripts?.['test:gates'] ?? '');
@@ -218,6 +236,17 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
   assert.deepEqual(sample.nodeTestFiles, ['src/pure.test.ts']);
   assert.deepEqual(sample.jsdomSharedFiles, ['src/dom.test.ts', 'src/view.test.tsx']);
   assert.deepEqual(sample.jsdomIsolatedFiles, ['src/mocked.test.tsx']);
+
+  const tmpWipRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-wip-gate-'));
+  t.after(() => fs.rmSync(tmpWipRepo, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(tmpWipRepo, 'apps/web/src'), { recursive: true });
+  fs.mkdirSync(path.join(tmpWipRepo, 'tests/unit'), { recursive: true });
+  fs.writeFileSync(path.join(tmpWipRepo, 'apps/web/src/swap.wip.test.ts'), 'export const s = 1;\n');
+  fs.writeFileSync(path.join(tmpWipRepo, 'tests/unit/probe.wip.test.mjs'), 'export const p = 2;\n');
+  const wipViolations = scanResidualWipTestFiles(tmpWipRepo);
+  assert.equal(wipViolations.length, 2);
+  assert.match(wipViolations[0], /^apps\/web\/src\/swap\.wip\.test\.ts:1:1 \[RESIDUAL_WIP_TEST\]/);
+  assert.match(wipViolations[1], /^tests\/unit\/probe\.wip\.test\.mjs:1:1 \[RESIDUAL_WIP_TEST\]/);
 });
 
 test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (2) + non-browser (61) sets cover all 63 tests/e2e/*.test.mjs', () => {
@@ -412,6 +441,11 @@ test('Check 6: workspace RegExp aliases run real cross-package vitest related (1
   assert.equal(pDeletedTest.runTestGates, true);
   assert.equal(planChangedVerification(['tests/e2e/rogue-ts-suite.test.ts']).runTestGates, true);
   assert.equal(planChangedVerification(['packages/ownclass-web-sdk/src/rogue-orphan.test.ts']).runTestGates, true);
+  assert.equal(isWipTestPath('apps/web/src/lib/probe.wip.test.ts'), true);
+  assert.equal(isWipTestPath('tests/unit/probe.wip.test.mjs'), true);
+  assert.equal(isWipTestPath('apps/web/src/lib/time.test.ts'), false);
+  assert.equal(planChangedVerification(['apps/web/src/lib/probe.wip.test.ts']).runTestGates, true);
+  assert.equal(planChangedVerification(['tests/unit/probe.wip.test.mjs']).runTestGates, true);
 
   const pExplicit = planChangedVerification(['apps/web/src/pages/teacher/AdminTeacherDialogs.tsx'], { source: 'explicit' });
   assert.equal(pExplicit.vitestFilesArg, '--files=apps/web/src/pages/teacher/AdminTeacherDialogs.tsx');
