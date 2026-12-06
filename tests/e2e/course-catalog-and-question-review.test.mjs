@@ -1,57 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { createV3TestServer } from '../harness/in-process-v3-server.mjs';
-
-async function syntheticServer(t) {
-  const srv = createV3TestServer({
-    prefix: 'ownclass-pr229-',
-    secretKey: randomUUID() + randomUUID(),
-    initialTime: new Date().toISOString(),
-  });
-  t.after(async () => {
-    await srv.dispose();
-  });
-  async function restart() {
-    return srv.restart();
-  }
-  async function tick(seconds = 1) {
-    return srv.tick(seconds);
-  }
-  async function request(role, path, method = 'GET', json, cookie = '') {
-    const response = await srv.fetch(srv.origin() + path, {
-      method, headers: { cookie, 'x-portal': role, 'content-type': 'application/json' },
-      ...(json === undefined ? {} : { body: JSON.stringify(json) }),
-    });
-    const body = response.headers.get('content-type')?.includes('application/json')
-      ? await response.json() : { ok: false, message: await response.text() };
-    return { status: response.status, body, cookie: response.headers.get('set-cookie')?.split(';')[0] };
-  }
-  function session(role, cookie) {
-    assert(cookie);
-    const raw = (path, method, json) => request(role, path, method, json, cookie);
-    const data = async (...args) => {
-      const result = await raw(...args);
-      assert(result.status >= 200 && result.status < 300 && result.body.ok, JSON.stringify({ args: args.slice(0, 2), ...result.body }));
-      return result.body.data ?? result.body.value;
-    };
-    return { raw, data };
-  }
-
-  const pid = await restart();
-  const setup = await request('teacher', '/api/public/teacher/setup', 'POST', {
-    loginName: 'pr229_teacher', password: 'Test-' + randomUUID(),
-  });
-  assert.equal(setup.status, 201);
-  const teacher = session('teacher', setup.cookie);
-  async function student(name) {
-    const { student: created, linkToken } = await teacher.data('/api/teacher/students', 'POST', { displayName: name });
-    const login = await request('student', '/api/public/s/' + encodeURIComponent(linkToken), 'GET');
-    assert.equal(login.status, 200);
-    return { id: created.id, ...session('student', login.cookie) };
-  }
-  return { pid, restart, tick, teacher, student };
-}
+import { loopback } from './fixtures/loopback-portal.mjs';
 
 function markdown(kind, unit, title, stems) {
   const questions = stems.map((stem, index) =>
@@ -72,8 +22,10 @@ async function deliver(student, runId, answer, step) {
   }
 }
 
-test('#231 course detail, progress and the real member catalog share source and visibility', async t => {
-  const { pid, restart, tick, teacher, student } = await syntheticServer(t);
+test('course detail, progress and the real member catalog share source and visibility', async t => {
+  const app = await loopback(t);
+  const { pid, restart, tick, admin: teacher } = app;
+  const student = (name) => app.student(teacher, name);
   const member = await student('目录成员');
   const outsider = await student('未加入成员');
   const { unitId } = await teacher.data('/api/teacher/import/commit', 'POST', {
@@ -166,8 +118,10 @@ test('#231 course detail, progress and the real member catalog share source and 
   assert.deepEqual(await preview(), archivedMember);
 });
 
-test('#232 a single published lesson has its own resumable and replayable course rounds', async t => {
-  const { pid, restart, tick, teacher, student } = await syntheticServer(t);
+test('a single published lesson has its own resumable and replayable course rounds', async t => {
+  const app = await loopback(t);
+  const { pid, restart, tick, admin: teacher } = app;
+  const student = (name) => app.student(teacher, name);
   const member = await student('讲练成员');
   const blocked = await student('讲练外人');
   const publish = async (name, unit, stems, visible) => {
@@ -252,8 +206,10 @@ test('#232 a single published lesson has its own resumable and replayable course
   assert.equal((await member.raw(right.action('redo'), 'POST', { ...intent, operationId: randomUUID() })).status, 404);
 });
 
-test('#230 review filters frozen sources before grouping and reads only actual round facts', async t => {
-  const { pid, restart, tick, teacher, student } = await syntheticServer(t);
+test('review filters frozen sources before grouping and reads only actual round facts', async t => {
+  const app = await loopback(t);
+  const { pid, restart, tick, admin: teacher } = app;
+  const student = (name) => app.student(teacher, name);
   const learner = await student('逐题学生');
   const other = await student('另一学生');
   const importUnit = (unit, title, stems) => teacher.data('/api/teacher/import/commit', 'POST', {

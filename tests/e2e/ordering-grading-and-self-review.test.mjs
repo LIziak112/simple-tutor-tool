@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { loopback, practice, upload } from './fixtures/pr229-b-loopback.mjs';
+import { loopback, practice, upload } from './fixtures/loopback-portal.mjs';
 
 const fullOrderingMarkdown = readFileSync('samples/qm/valid-05-固定项排序.md', 'utf8');
 const singleOrderingSource = fullOrderingMarkdown.split('::::question{id=px-2')[0];

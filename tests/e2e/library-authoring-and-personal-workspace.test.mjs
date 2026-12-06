@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { fromBufferPromise } from 'yauzl';
-import { items, lecture, loopback, practice, question, upload } from './fixtures/pr229-b-loopback.mjs';
+import { items, lecture, loopback, practice, question, upload } from './fixtures/loopback-portal.mjs';
 
 const library = '/api/teacher/library';
 const lectureApi = id => '/api/teacher/lectures/' + id;
@@ -14,7 +14,7 @@ const folders = async teacher => (await teacher.data(library + '/folders')).fold
 const getById = (rows, id) => rows.find(row => row.id === id);
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
 
-test('#234 catalog persists filters, counts, receipts and references within the owner namespace', async t => {
+test('catalog persists filters, counts, receipts and references within the owner namespace', async t => {
   const app = await loopback(t);
   const teacher = await app.teacher('b_catalog_owner');
   const stranger = await app.teacher('b_catalog_other');
@@ -81,7 +81,7 @@ test('#234 catalog persists filters, counts, receipts and references within the 
   assert.equal((await teacher.data(unitApi(a) + '/usage')).courses[0].id, course.id);
 });
 
-test('#235 authoring revisions keep frozen answers, and both real teaching packs re-import with media', async t => {
+test('authoring revisions keep frozen answers, and both real teaching packs re-import with media', async t => {
   const source = await loopback(t);
   const target = await loopback(t);
   const teacher = await source.teacher('b_author_owner');
@@ -188,7 +188,7 @@ test('#235 authoring revisions keep frozen answers, and both real teaching packs
   assert.match((await teacher.data(lectureApi(la))).markdown, /保存后的内容/);
 });
 
-test('#235 same DSL question ID uses the selected unit for editing, ordering and deletion', async t => {
+test('same DSL question ID uses the selected unit for editing, ordering and deletion', async t => {
   const app = await loopback(t);
   const teacher = await app.teacher('b_duplicate_owner');
   const stranger = await app.teacher('b_duplicate_other');
@@ -312,7 +312,7 @@ test('#235 same DSL question ID uses the selected unit for editing, ordering and
   assert(record.submittedAt);
 });
 
-test('#233 personal workspace uses one owned frozen run, survives restart and isolates cross-account reads', async t => {
+test('personal workspace uses one owned frozen run, survives restart and isolates cross-account reads', async t => {
   const app = await loopback(t);
   const invite = randomUUID();
   await app.admin.data('/api/admin/settings', 'PATCH', { personalInviteCode: invite });

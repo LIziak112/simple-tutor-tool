@@ -10,7 +10,7 @@ import {
 const LEARNING_PACK_GOALS = AI_PROMPT_SLOTS.filter((s) => s.group === 'learning-pack').map((s) =>
   s.key.replace(/^learning-pack\./, ''),
 );
-import { loopback, upload } from './fixtures/pr229-b-loopback.mjs';
+import { loopback, upload } from './fixtures/loopback-portal.mjs';
 
 function unzipEntries(bytes) {
   const buffer = Buffer.from(bytes);

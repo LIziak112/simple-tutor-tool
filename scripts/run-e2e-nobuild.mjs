@@ -16,20 +16,20 @@ export const BROWSER_OWNED_E2E_FILES = [
 const BROWSER_OWNED_SET = new Set(BROWSER_OWNED_E2E_FILES);
 const META_PREFIX = '__OC_BATCH_META__';
 
-// 含进程级全局钩子或长耗时迁移套件使用独立进程运行
+// 长耗时迁移套件及因篡改全局 https.request/dns.lookup 而需独立进程隔离的套件
 const ISOLATED_HEAVY_FILES = new Set([
   'tests/e2e/wave3-migration.test.mjs',
   'tests/e2e/wave2-migration.test.mjs',
-  'tests/e2e/backend-surface-pr229-ai.test.mjs',
+  'tests/e2e/ai-policy-and-connection-diagnostics.test.mjs',
 ]);
 
 function schedulePriorityTier(relFile) {
   if (relFile.endsWith('/wave3-migration.test.mjs')) return 0;
   if (relFile.endsWith('/wave2-migration.test.mjs')) return 1;
-  if (/(?:backend-surface-pr229-ai|backend-surface-pr229-b|teacher-analytics-contract|student-memo-routes)\.test\.mjs$/.test(relFile)) {
+  if (/(?:ai-policy-and-connection-diagnostics|library-authoring-and-personal-workspace|learning-pack-export|teacher-analytics-contract|student-memo-routes)\.test\.mjs$/.test(relFile)) {
     return 2;
   }
-  if (/(?:backend-surface-pr229|ordering-grading-and-self-review|mcp-report|mcp-memo|memo-media|teacher-backup|formal-assignment|formal-ai-task-lifecycle|content-import-contract|portal-contract-regression)/.test(relFile)) {
+  if (/(?:course-catalog-and-question-review|admin-roster-and-preference-revisions|ordering-grading-and-self-review|mcp-report|mcp-memo|memo-media|teacher-backup|formal-assignment|formal-ai-task-lifecycle|content-import-contract|portal-contract-regression)/.test(relFile)) {
     return 3;
   }
   return 4;

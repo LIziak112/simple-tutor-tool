@@ -18,7 +18,7 @@ import {
   aiTaskDetailDataSchema,
   aiTeacherSettingsDataSchema,
 } from '@tutor/contract';
-import { loopback, practice, upload } from './fixtures/pr229-b-loopback.mjs';
+import { loopback, practice, upload } from './fixtures/loopback-portal.mjs';
 
 const settingsPath = '/api/teacher/ai/settings';
 const connectionPath = '/api/student/ai/connections';
@@ -32,7 +32,7 @@ async function errorCode(response, status, code) {
   assert.equal(result.error, code);
 }
 
-test('#240 complete settings, versioned partial updates, scoped overrides, and live approval through delivery', async t => {
+test('complete settings, versioned partial updates, scoped overrides, and live approval through delivery', async t => {
   const app = await loopback(t);
   const teacher = app.admin;
   const outsider = await app.teacher('ai_policy_other');
@@ -161,7 +161,7 @@ test('#240 complete settings, versioned partial updates, scoped overrides, and l
   assert.deepEqual(await setOverride('inherit'), inherited);
 });
 
-test('#241 real loopback diagnostics isolate keys, normalize output and never save a draft', async t => {
+test('real loopback diagnostics isolate keys, normalize output and never save a draft', async t => {
   let providerMode = 'online';
   const seen = [];
   const sensitiveKey = `synthetic-${randomUUID()}`;

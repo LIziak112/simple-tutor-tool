@@ -10,7 +10,7 @@ import {
   inkProfileListSchema,
   inkProfileSchema,
 } from '@tutor/contract';
-import { loopback } from './fixtures/pr229-b-loopback.mjs';
+import { loopback } from './fixtures/loopback-portal.mjs';
 
 const teachers = '/api/admin/teachers';
 const teacherLogin = '/api/public/teacher/login';
@@ -20,7 +20,7 @@ async function expectError(response, status, code) {
   assert.equal((await response.json()).error, code);
 }
 
-test('#238 admin receipts match the roster and persisted teacher credentials', async (t) => {
+test('admin receipts match the roster and persisted teacher credentials', async (t) => {
   const env = await loopback(t);
   const { admin } = env;
   const list = async (status = 'all') =>
@@ -125,6 +125,9 @@ test('#238 admin receipts match the roster and persisted teacher credentials', a
   const signedIn = await signIn('admin_renamed', newPassword);
   assert.equal(signedIn.status, 200);
   assert.equal((await signedIn.json()).data.id, supplied.teacher.id);
+  const createdSession = env.session('teacher', signedIn.headers.getSetCookie()[0].split(';')[0]);
+  const seededInk = inkProfileSchema.parse(await createdSession.data('/api/teacher/ink-profiles', 'POST', { name: '新建教师笔', config: {} }));
+  assert.deepEqual(inkProfileListSchema.parse(await createdSession.data('/api/teacher/ink-profiles')).profiles, [seededInk]);
   assert.equal((await signIn('admin_generated', generatedNewPassword)).status, 200);
 });
 
@@ -140,7 +143,7 @@ async function race(actor, route, first, second, errorCode) {
   return winner.payload.data;
 }
 
-test('#239 same-tick wins and retries retain per-resource revisions after process restart', async (t) => {
+test('same-tick wins and retries retain per-resource revisions after process restart', async (t) => {
   const env = await loopback(t);
   const teacher = await env.teacher('revision_teacher');
   const otherTeacher = await env.teacher('revision_other');
@@ -200,50 +203,3 @@ test('#239 same-tick wins and retries retain per-resource revisions after proces
   assert.notEqual(await env.restart(), env.pid);
   for (const check of finalReadChecks) await check();
 });
-
-for (const flow of ['admin', 'teacher', 'student']) {
-  test('HTTP ' + flow + ' flow accepts receipts, rejects stale conflict and saves after reload', async (t) => {
-    const env = await loopback(t);
-    const { admin } = env;
-    if (flow === 'admin') {
-      const gen = adminTeacherCreateDataSchema.parse(await admin.data(teachers, 'POST', { loginName: 'flow_generated' }));
-      assert.equal(gen.initialPassword?.length, 12);
-      const sup = adminTeacherCreateDataSchema.parse(await admin.data(teachers, 'POST', {
-        loginName: 'flow_supplied', password: randomUUID(),
-      }));
-      assert.equal(sup.initialPassword, null);
-      const target = `${teachers}/${sup.teacher.id}`;
-      assert.ok((await admin.data(`${target}/disable`, 'POST')).disabledAt);
-      assert.equal((await admin.data(`${target}/enable`, 'POST')).disabledAt, null);
-      assert.equal((await admin.data(target, 'PATCH', { loginName: 'flow_renamed' })).loginName, 'flow_renamed');
-      const reset = adminTeacherResetPasswordDataSchema.parse(await admin.data(`${target}/reset-password`, 'POST', {}));
-      assert.equal((await admin.raw(teacherLogin, 'POST', { loginName: 'flow_renamed', password: reset.password })).status, 200);
-      return;
-    }
-    if (flow === 'teacher') {
-      const password = randomUUID();
-      await admin.data(teachers, 'POST', { loginName: 'flow_teacher', password });
-      const signedIn = await admin.raw(teacherLogin, 'POST', { loginName: 'flow_teacher', password });
-      assert.equal(signedIn.status, 200);
-      const actor = env.session('teacher', signedIn.headers.getSetCookie()[0].split(';')[0]);
-      const created = inkProfileSchema.parse(await actor.data('/api/teacher/ink-profiles', 'POST', { name: '起点笔', config: {} }));
-      const route = `/api/teacher/ink-profiles/${created.id}`;
-      const won = inkProfileSchema.parse(await actor.data(route, 'PUT', { name: '新窗口笔', revision: created.revision, config: created.config }));
-      await expectError(await actor.raw(route, 'PUT', { name: '旧窗口笔', revision: created.revision, config: created.config }), 409, 'INK_PROFILE_STALE');
-      const reloaded = inkProfileListSchema.parse(await actor.data('/api/teacher/ink-profiles')).profiles[0];
-      assert.equal(reloaded.revision, won.revision);
-      const saved = inkProfileSchema.parse(await actor.data(route, 'PUT', { name: '重载后修改笔', revision: reloaded.revision, config: reloaded.config }));
-      assert.equal(saved.revision, 3);
-      return;
-    }
-    const actor = await env.student(admin);
-    const created = inkProfileSchema.parse(await actor.data('/api/student/ink-profiles', 'POST', { name: '学生起点笔', config: {} }));
-    const route = `/api/student/ink-profiles/${created.id}`;
-    const won = inkProfileSchema.parse(await actor.data(route, 'PUT', { name: '新窗口笔', revision: created.revision, config: created.config }));
-    await expectError(await actor.raw(route, 'PUT', { name: '旧窗口草稿', revision: created.revision, config: created.config }), 409, 'INK_PROFILE_STALE');
-    const reloaded = inkProfileListSchema.parse(await actor.data('/api/student/ink-profiles')).profiles[0];
-    assert.equal(reloaded.revision, won.revision);
-    const saved = inkProfileSchema.parse(await actor.data(route, 'PUT', { name: '重载后修改笔', revision: reloaded.revision, config: reloaded.config }));
-    assert.equal(saved.revision, 3);
-  });
-}

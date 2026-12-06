@@ -215,8 +215,8 @@ jobs:
             if (relFile.endsWith('/wave3-migration.test.mjs')) return 0;
             if (relFile.endsWith('/wave2-migration.test.mjs')) return 1;
             if (relFile.endsWith('/teacher-analytics-contract.test.mjs')) return 2;
-            if (relFile.endsWith('/backend-surface-pr229-ai.test.mjs')) return 3;
-            if (/(?:backend-surface-pr229|ordering-grading-and-self-review|mcp-report|mcp-memo|memo-media|teacher-backup|formal-assignment|formal-ai-task-lifecycle|content-import-contract|portal-contract-regression)/.test(relFile)) {
+            if (relFile.endsWith('/learning-pack-export.test.mjs')) return 3;
+            if (/(?:course-catalog-and-question-review|library-authoring-and-personal-workspace|admin-roster-and-preference-revisions|ai-policy-and-connection-diagnostics|ordering-grading-and-self-review|mcp-report|mcp-memo|memo-media|teacher-backup|formal-assignment|formal-ai-task-lifecycle|content-import-contract|portal-contract-regression)/.test(relFile)) {
               return 4;
             }
             return 5;

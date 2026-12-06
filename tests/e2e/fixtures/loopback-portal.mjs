@@ -5,7 +5,7 @@ import { createV3TestServer } from '../../harness/in-process-v3-server.mjs';
 
 export async function loopback(t, { listen = false } = {}) {
   const srv = createV3TestServer({
-    prefix: 'ownclass-pr229-b-',
+    prefix: 'ownclass-loopback-',
     secretKey: randomUUID() + randomUUID(),
     initialTime: new Date().toISOString(),
     listen,
@@ -61,8 +61,8 @@ export async function loopback(t, { listen = false } = {}) {
     return { pair, loginName, password, teacher: session('teacher', cookies), student: session('student', cookies) };
   }
 
-  async function student(owner) {
-    const created = await owner.data('/api/teacher/students', 'POST', { displayName: '合成学生' });
+  async function student(owner, displayName = '合成学生') {
+    const created = await owner.data('/api/teacher/students', 'POST', { displayName });
     const login = await publicApi.raw('/api/public/s/' + encodeURIComponent(created.linkToken), 'GET');
     assert.equal(login.status, 200);
     return { id: created.student.id, ...session('student', cookie(login)) };
