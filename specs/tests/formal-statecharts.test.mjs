@@ -126,9 +126,16 @@ test('Engine pure unit: flat/hierarchy/regions projections, breaks vs mayBreak, 
   assert.match(bad4.errorMessage ?? '', /unreachable chart state/);
 });
 
-test('Subprocess CLI & SKILL.md sync lock: regression gate, strict audit charts, exit=2, real mutations, and 10-file SHA lock', (t) => {
+test('Subprocess CLI & SKILL.md sync lock: regression gate, zero-violation strict audit charts, exit=2, 18 real mutations, and 10-file SHA lock', (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-s4-test-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  assert.equal(BUILTIN_SCRATCH_MUTATIONS.length, 18, 'Expected exact 18 built-in real-code mutations');
+  assert.equal(
+    new Set(BUILTIN_SCRATCH_MUTATIONS.map((m) => m.expectedBrokenInvariantId)).size,
+    16,
+    'All 16 invariants across 3 planes must be covered by built-in mutations',
+  );
 
   // 1) --regression gate + <= 20 arrows + coveredFiles extraction in isolated child process
   const regRun = execCli(['--regression', '--json']);
@@ -137,24 +144,24 @@ test('Subprocess CLI & SKILL.md sync lock: regression gate, strict audit charts,
   assert.equal(regPayload.targets.length, 3);
   for (const tgt of regPayload.targets) {
     assert.equal(tgt.targetOk, true);
+    assert.deepEqual(tgt.brokenInvariantIds, []);
     assert.ok(tgt.visibleArrowCount <= 20, `${tgt.name} visibleArrowCount=${tgt.visibleArrowCount} exceeds 20`);
   }
 
-  // 2) Strict audit mode with --out writes clean flowchart TD & reports
+  // 2) Strict audit mode with --out exits 0 with 0 violations across all 3 planes and writes clean flowchart TD & reports
   const outAll = path.join(tmpDir, 'charts');
   const strictRun = execCli(['all', '--out', outAll, '--json']);
-  assert.equal(strictRun.status, 1);
+  assert.equal(strictRun.status, 0, `Expected strict mode exit 0 after findings fix, stderr=${strictRun.stderr}`);
   const strictByTarget = Object.fromEntries(JSON.parse(strictRun.stdout).targets.map((x) => [x.name, x]));
-  assert.equal(strictByTarget['recovery-coordinator'].exitCode, 0);
-  assert.deepEqual(strictByTarget['formal-ai-task'].brokenInvariantIds, ['INV-AI-5A', 'INV-AI-5B', 'INV-AI-6', 'INV-AI-7']);
-  assert.deepEqual(strictByTarget['scoped-event-outbox'].brokenInvariantIds, ['INV-OUTBOX-4', 'INV-OUTBOX-5']);
-
   for (const name of ['formal-ai-task', 'recovery-coordinator', 'scoped-event-outbox']) {
+    assert.equal(strictByTarget[name].exitCode, 0, `${name} strict exitCode must be 0`);
+    assert.deepEqual(strictByTarget[name].brokenInvariantIds, [], `${name} must have 0 broken invariants`);
+    assert.ok(strictByTarget[name].visibleArrowCount <= 20, `${name} visibleArrowCount must stay <= 20`);
     const mmd = fs.readFileSync(path.join(outAll, name, 'chart.mmd'), 'utf8');
     const rep = fs.readFileSync(path.join(outAll, name, 'report.md'), 'utf8');
     assert.ok(mmd.startsWith('flowchart TD\n'), `${name} chart.mmd must start with flowchart TD`);
     assert.ok(!mmd.startsWith('---') && !mmd.includes('\\n'), `${name} chart.mmd must not contain YAML frontmatter or literal \\n`);
-    assert.ok(!/class S\d+ mayBreak;/.test(mmd), `${name} baseline findings must be pure breaks, never degraded to mayBreak`);
+    assert.ok(!/class S\d+ (breaks|mayBreak);/.test(mmd), `${name} clean chart must have zero breaks/mayBreak nodes`);
     assert.ok(rep.includes('形式化状态图验证报告'), `${name} report.md must contain Chinese report header`);
   }
 
@@ -171,8 +178,8 @@ test('Subprocess CLI & SKILL.md sync lock: regression gate, strict audit charts,
   fs.writeFileSync(badViewPath, 'export const badView = { title: "坏视图", state: (v) => v.phase, step: () => null };\n');
   assert.equal(execCli(['recovery-coordinator', '--view', badViewPath]).status, 2);
 
-  // 4) Representative real-code mutations across all 3 planes fail with exit 1
-  for (const mutId of ['MUT-AI-1', 'MUT-REC-1', 'MUT-OUTBOX-1']) {
+  // 4) Representative real-code mutations across all 3 planes (including newly fixed invariants) fail with exit 1
+  for (const mutId of ['MUT-AI-1', 'MUT-AI-5A', 'MUT-REC-1', 'MUT-OUTBOX-4']) {
     const mut = BUILTIN_SCRATCH_MUTATIONS.find((m) => m.id === mutId);
     assert.ok(mut, `Missing built-in mutation ${mutId}`);
     const raw = fs.readFileSync(path.join(REPO_ROOT, mut.relFile), 'utf8');

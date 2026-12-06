@@ -209,9 +209,11 @@ export async function runFormalAiModelCheck(opts = {}) {
         if (v.status === 'created' && !v.archived && !v.editedPending && (v.channel === 'inapp' || (v.channel === 'mcp' && v.studentTurns === 2))) {
           const rec = restoreWorld(v);
           const editedText = v.studentTurns > 1 ? '追问修正：若区间改为 [0, 2] 呢？' : '首问修正：配方后如何判断区间端点？';
-          await service.updatePendingTask(STUDENT_ACTOR, rec.task.id, { question: editedText });
-          const corrupt = detectPendingEditCorruption(rec.messages, readStoredRecord(rec.task.id).messages, editedText);
-          out.push({ action: 'edit_pending_task', next: snapshotWorld({ historyCorruptedByPendingEdit: corrupt !== null, historyCorruptedDetail: corrupt }, v.policyMode, v.nowOffsetSec + 1, { editedPending: true, shareTicket: v.shareTicket }) });
+          try {
+            await service.updatePendingTask(STUDENT_ACTOR, rec.task.id, { question: editedText });
+            const corrupt = detectPendingEditCorruption(rec.messages, readStoredRecord(rec.task.id).messages, editedText);
+            out.push({ action: 'edit_pending_task', next: snapshotWorld({ historyCorruptedByPendingEdit: corrupt !== null, historyCorruptedDetail: corrupt }, v.policyMode, v.nowOffsetSec + 1, { editedPending: true, shareTicket: v.shareTicket }) });
+          } catch { /* policy blocked */ }
         }
 
         if (v.channel === 'inapp' && !v.archived) {

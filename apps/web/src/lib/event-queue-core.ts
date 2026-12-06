@@ -21,6 +21,11 @@ export interface EventStoreBackend {
   keys(prefix: string): Promise<string[]>;
 }
 
+/** 访问权终态判定（契约 D7：403/404 视为课程撤权或讲义不存在，停止重发） */
+export function isDeniedError(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 403 || err.status === 404);
+}
+
 /** 批量发送周期（毫秒，§5.5：每 5 秒）；同一周期也承担 idle 检查 */
 const EVENT_FLUSH_INTERVAL_MS = 5000;
 
@@ -193,7 +198,8 @@ export function createEventQueueCore(
   const legacyKey = legacyKeyOf(scope);
 
   let queue: LearningEvent[] = [];
-  let flushing = false;
+  let flushingPromise: Promise<void> | null = null;
+  let pendingRerun = false;
   let denied = false;
 
   function inject(event: LearningEvent): void {
@@ -265,12 +271,6 @@ export function createEventQueueCore(
 
   function onActivity(): void {
     noteActivity();
-  }
-
-  function isDeniedError(err: unknown): boolean {
-    return (
-      err instanceof ApiError && (err.status === 403 || err.status === 404)
-    );
   }
 
   interface PersistedEntry {
@@ -362,6 +362,7 @@ export function createEventQueueCore(
 
   async function stopDenied(): Promise<void> {
     denied = true;
+    pendingRerun = false;
     queue = [];
     let scanned: string[] = [];
     try {
@@ -398,6 +399,49 @@ export function createEventQueueCore(
     return { failed, denied: false };
   }
 
+  async function flushUnscopedOnce(): Promise<void> {
+    if (denied || epoch !== getLearnerSessionEpoch()) return;
+    const entries = await loadPersistedEntries();
+    const own = queue;
+    queue = [];
+    const groups = groupBySession(entries, own);
+    if (groups.length === 0) return;
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      const mine = groups.find((group) => group.viewId === viewId);
+      if (mine !== undefined && !(await persist(key, mine.events, viewId))) {
+        queue = [...own, ...queue];
+      }
+      return;
+    }
+    const useBeacon =
+      typeof document !== "undefined" &&
+      document.visibilityState === "hidden";
+    for (const group of groups) {
+      const result = await sendGroup(group, useBeacon);
+      if (result.denied) {
+        await stopDenied();
+        return;
+      }
+      if (result.failed.length === 0) {
+        await deleteKeys(group.keys);
+        continue;
+      }
+      const isOwn = group.viewId === viewId;
+      const firstKey = group.keys[0];
+      const targetKey = isOwn ? key : (firstKey ?? key);
+      const persistedOk = await persist(
+        targetKey,
+        result.failed,
+        group.viewId,
+      );
+      if (!persistedOk) {
+        if (isOwn) queue = [...result.failed, ...queue];
+        continue;
+      }
+      await deleteKeys(group.keys.filter((k) => k !== targetKey));
+    }
+  }
+
   async function flushNow(): Promise<void> {
     if (scoped) {
       const own = queue;
@@ -406,52 +450,22 @@ export function createEventQueueCore(
       denied = scoped.isDenied();
       return;
     }
-    if (epoch !== getLearnerSessionEpoch()) return;
-    if (denied || flushing) return;
-    flushing = true;
-    try {
-      const entries = await loadPersistedEntries();
-      const own = queue;
-      queue = [];
-      const groups = groupBySession(entries, own);
-      if (groups.length === 0) return;
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        const mine = groups.find((group) => group.viewId === viewId);
-        if (mine !== undefined && !(await persist(key, mine.events, viewId))) {
-          queue = [...own, ...queue];
-        }
-        return;
-      }
-      const useBeacon =
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden";
-      for (const group of groups) {
-        const result = await sendGroup(group, useBeacon);
-        if (result.denied) {
-          await stopDenied();
-          return;
-        }
-        if (result.failed.length === 0) {
-          await deleteKeys(group.keys);
-          continue;
-        }
-        const isOwn = group.viewId === viewId;
-        const firstKey = group.keys[0];
-        const targetKey = isOwn ? key : (firstKey ?? key);
-        const persistedOk = await persist(
-          targetKey,
-          result.failed,
-          group.viewId,
-        );
-        if (!persistedOk) {
-          if (isOwn) queue = [...result.failed, ...queue];
-          continue;
-        }
-        await deleteKeys(group.keys.filter((k) => k !== targetKey));
-      }
-    } finally {
-      flushing = false;
+    if (denied || epoch !== getLearnerSessionEpoch()) return;
+    if (flushingPromise !== null) {
+      pendingRerun = true;
+      return flushingPromise;
     }
+    flushingPromise = (async () => {
+      try {
+        do {
+          pendingRerun = false;
+          await flushUnscopedOnce();
+        } while (pendingRerun && !denied && epoch === getLearnerSessionEpoch());
+      } finally {
+        flushingPromise = null;
+      }
+    })();
+    return flushingPromise;
   }
 
   const timer =

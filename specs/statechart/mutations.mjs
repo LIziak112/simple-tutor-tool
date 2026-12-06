@@ -1,7 +1,7 @@
 /**
  * Built-in real-code single-point scratch mutations (`BUILTIN_SCRATCH_MUTATIONS`).
  *
- * Proves that every passing invariant across all 3 planes (`formal-ai-task`,
+ * Proves that every one of all 16 invariants across all 3 planes (`formal-ai-task`,
  * `recovery-coordinator`, `scoped-event-outbox`) is genuinely coupled to
  * unlocked production TypeScript code and fails when its guard is broken.
  */
@@ -89,7 +89,7 @@ export const BUILTIN_SCRATCH_MUTATIONS = Object.freeze([
     target: 'formal-ai-task',
     relFile: 'apps/server/src/formal-ai-task-service.ts',
     expectedBrokenInvariantId: 'INV-AI-4',
-    descriptionCn: '破坏归档终态守卫：放开非终态归档且归档后未清空可执行动作列表',
+    descriptionCn: '破坏归档终态守卫：归档后未清空 allowedActions 可执行动作列表',
     applyMutation: (src) =>
       applyPatchesOrThrow('MUT-AI-4', 'apps/server/src/formal-ai-task-service.ts', src, [
         [
@@ -97,6 +97,50 @@ export const BUILTIN_SCRATCH_MUTATIONS = Object.freeze([
           "if (false && record.task.status !== 'replied' && record.task.status !== 'cancelled') {",
         ],
         ['archivedAt: nowIso,\n            allowedActions: [],', 'archivedAt: nowIso,\n            allowedActions: [...record.task.allowedActions],'],
+      ]),
+  },
+  {
+    id: 'MUT-AI-5A',
+    target: 'formal-ai-task',
+    relFile: 'apps/server/src/formal-ai-task-service.ts',
+    expectedBrokenInvariantId: 'INV-AI-5A',
+    descriptionCn: '破坏队列动作门禁：跳过 applyQueueAction 的 allowedActions 统一校验放行越权继续',
+    applyMutation: (src) =>
+      applyPatchesOrThrow('MUT-AI-5A', 'apps/server/src/formal-ai-task-service.ts', src, [
+        ['if (!record.task.allowedActions.includes(action)) {', 'if (false && !record.task.allowedActions.includes(action)) {'],
+      ]),
+  },
+  {
+    id: 'MUT-AI-5B',
+    target: 'formal-ai-task',
+    relFile: 'apps/server/src/formal-ai-task-context.ts',
+    expectedBrokenInvariantId: 'INV-AI-5B',
+    descriptionCn: '破坏通道动作裁剪：向非 link 通道下发必报 404 的 share 按钮动作',
+    applyMutation: (src) =>
+      applyPatchesOrThrow('MUT-AI-5B', 'apps/server/src/formal-ai-task-context.ts', src, [
+        ["return channel === 'link' ? [...actions] : actions.filter((action) => action !== 'share');", 'return [...actions];'],
+      ]),
+  },
+  {
+    id: 'MUT-AI-6',
+    target: 'formal-ai-task',
+    relFile: 'apps/server/src/formal-ai-task-service.ts',
+    expectedBrokenInvariantId: 'INV-AI-6',
+    descriptionCn: '破坏多轮策略收紧恢复门禁：applyQueueAction(resume/retry) 漏传历史 modeAtSend 触发秒弹暂停死循环',
+    applyMutation: (src) =>
+      applyPatchesOrThrow('MUT-AI-6', 'apps/server/src/formal-ai-task-service.ts', src, [
+        ['requireUsableMode(resolution, hasAssistantHistory ? record.task.modeAtSend : undefined);', 'requireUsableMode(resolution);'],
+      ]),
+  },
+  {
+    id: 'MUT-AI-7',
+    target: 'formal-ai-task',
+    relFile: 'apps/server/src/formal-ai-task-service.ts',
+    expectedBrokenInvariantId: 'INV-AI-7',
+    descriptionCn: '破坏多轮待发追问编辑守卫：跳过多轮尾部编辑分支回退覆写首条历史消息',
+    applyMutation: (src) =>
+      applyPatchesOrThrow('MUT-AI-7', 'apps/server/src/formal-ai-task-service.ts', src, [
+        ['if (record.messages.length > 1) {', 'if (false && record.messages.length > 1) {'],
       ]),
   },
   {
@@ -174,6 +218,17 @@ export const BUILTIN_SCRATCH_MUTATIONS = Object.freeze([
       ]),
   },
   {
+    id: 'MUT-OUTBOX-4',
+    target: 'scoped-event-outbox',
+    relFile: 'apps/web/src/portals/clients/scoped-event-outbox-client.ts',
+    expectedBrokenInvariantId: 'INV-OUTBOX-4',
+    descriptionCn: '破坏 403/404 撤权终态守卫：吞掉拒绝错误不清理离线仓且不置 isDenied()=true 导致死批次无限重试',
+    applyMutation: (src) =>
+      applyPatchesOrThrow('MUT-OUTBOX-4', 'apps/web/src/portals/clients/scoped-event-outbox-client.ts', src, [
+        ['if (isDeniedError(err)) {', 'if (false && isDeniedError(err)) {'],
+      ]),
+  },
+  {
     id: 'MUT-OUTBOX-5',
     target: 'scoped-event-outbox',
     relFile: 'apps/web/src/portals/clients/scoped-event-outbox-client.ts',
@@ -186,6 +241,17 @@ export const BUILTIN_SCRATCH_MUTATIONS = Object.freeze([
           'function flush(batches: LearningEvent[][], viewId: string): Promise<void> {',
           'function flush(batches: LearningEvent[][], viewId: string): Promise<void> {\n      if (draining !== null) return draining;',
         ],
+      ]),
+  },
+  {
+    id: 'MUT-OUTBOX-5B',
+    target: 'scoped-event-outbox',
+    relFile: 'apps/web/src/lib/event-queue-core.ts',
+    expectedBrokenInvariantId: 'INV-OUTBOX-5',
+    descriptionCn: '破坏无登录态队列在途并发重排：flushingPromise 在途期间调用 dispose() 漏置 pendingRerun 导致尾包丢失',
+    applyMutation: (src) =>
+      applyPatchesOrThrow('MUT-OUTBOX-5B', 'apps/web/src/lib/event-queue-core.ts', src, [
+        ['pendingRerun = true;', 'pendingRerun = false;'],
       ]),
   },
 ]);

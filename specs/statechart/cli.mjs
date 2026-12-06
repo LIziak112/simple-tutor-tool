@@ -111,8 +111,10 @@ async function runSelfAuditMutations(targetFilter, jsonMode) {
       brokenIds = tgt?.brokenInvariantIds ?? [];
       firstActions = tgt?.counterexampleFirstActions ?? {};
     } catch { /* ignore */ }
-    const scopedProofOk = m.id !== 'MUT-OUTBOX-5' || firstActions['INV-OUTBOX-5'] === 'scoped_inflight_dispose';
-    const caught = child.status === 1 && brokenIds.includes(m.expectedBrokenInvariantId) && scopedProofOk;
+    const outboxProofOk =
+      (m.id !== 'MUT-OUTBOX-5' || firstActions['INV-OUTBOX-5'] === 'scoped_inflight_dispose') &&
+      (m.id !== 'MUT-OUTBOX-5B' || firstActions['INV-OUTBOX-5'] === 'unscoped_inflight_dispose');
+    const caught = child.status === 1 && brokenIds.includes(m.expectedBrokenInvariantId) && outboxProofOk;
     const wallMs = Math.round(performance.now() - t0);
     outcomes.push({ id: m.id, target: m.target, relFile: m.relFile, expectedBrokenInvariantId: m.expectedBrokenInvariantId, caught, brokenInvariantIds: brokenIds, exitStatus: child.status, wallMs });
     if (!jsonMode) (caught ? process.stdout : process.stderr).write(`${caught ? '✔' : '✖'} [MUT:${m.id}] ${m.target} -> 期望违例 ${m.expectedBrokenInvariantId}，实测 [${brokenIds.join(', ')}] (${wallMs}ms)\n`);

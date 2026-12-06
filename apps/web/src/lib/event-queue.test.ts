@@ -1063,3 +1063,84 @@ it("旁路订阅同时收到显式事件与原有空闲注入，不增加活动�
       .map((event) => event.type),
   ).toEqual(["lecture_section_focus", "idle_start", "idle_end"]);
 });
+
+it("登录态 ScopedEventOutbox 收到 403/404 时立即清空当前讲义离线仓并置 isDenied 停止重试", async () => {
+  const persisted = memoryStore();
+  installEventStore(persisted);
+  const owner = { origin: "https://tutor.example", studentId: "student-denied" };
+  let deliverCalls = 0;
+  const scope = createSubjectScope(
+    { type: "student", id: owner.studentId },
+    async (url) => {
+      if (String(url).endsWith("/devices/register")) {
+        return Response.json({ ok: true, data: {} });
+      }
+      deliverCalls += 1;
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: "FORBIDDEN",
+          message: "课程访问权限已撤回",
+        }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      );
+    },
+  );
+  const scopedCreateQueue = createTelemetryClient(
+    createHttpRuntime(scope),
+  ).createEventQueue;
+  const q = scopedCreateQueue({
+    scope: { kind: "lecture", lectureId: "lec-revoked" },
+    owner,
+    beacon: () => true,
+  });
+  created.push(q);
+
+  q.track(ev("lecture_section_focus", { lectureId: "lec-revoked", headingIndex: 0 }));
+  await q.flush();
+
+  expect(deliverCalls).toBe(1);
+  expect(q.isDenied()).toBe(true);
+  expect(persisted.keyCount()).toBe(0);
+
+  q.track(ev("lecture_toc_jump", { lectureId: "lec-revoked", headingIndex: 1 }));
+  await vi.advanceTimersByTimeAsync(10_000);
+  await q.flush();
+  expect(deliverCalls).toBe(1);
+  expect(persisted.keyCount()).toBe(0);
+});
+
+it("无 owner 降级队列在 flush 在途等待响应期间调用 dispose() 仍会重排补发尾部事件与 lecture_hidden", async () => {
+  const persisted = memoryStore();
+  installEventStore(persisted);
+  const gate: { release: (() => void) | null } = { release: null };
+  const sentBatches: string[][] = [];
+  const q = makeQueue({
+    beacon: null,
+    send: async (events) => {
+      sentBatches.push(events.map((e) => e.type));
+      if (sentBatches.length === 1) {
+        await new Promise<void>((resolve) => {
+          gate.release = resolve;
+        });
+      }
+    },
+  });
+
+  const inflight = q.flush();
+  for (let i = 0; i < 6 && gate.release === null; i += 1) {
+    await Promise.resolve();
+  }
+  expect(gate.release).not.toBeNull();
+
+  q.track(ev("lecture_toc_jump", { lectureId: "lec-1", headingIndex: 2 }));
+  q.dispose();
+  gate.release?.();
+  await inflight;
+
+  const allSentTypes = sentBatches.flat();
+  expect(allSentTypes).toContain("lecture_visible");
+  expect(allSentTypes).toContain("lecture_toc_jump");
+  expect(allSentTypes).toContain("lecture_hidden");
+  expect(persisted.keyCount()).toBe(0);
+});

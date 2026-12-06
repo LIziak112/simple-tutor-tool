@@ -7,7 +7,11 @@ import {
 import { z } from "zod";
 import { currentDevice } from "@/lib/device-identity";
 import type { EventOwner } from "@/lib/event-outbox-types";
-import type { EventScope, EventStoreBackend } from "@/lib/event-queue-core";
+import {
+  isDeniedError,
+  type EventScope,
+  type EventStoreBackend,
+} from "@/lib/event-queue-core";
 import { randomUuid } from "@/lib/uuid";
 import type { HttpRuntime } from "./http-runtime";
 
@@ -58,6 +62,7 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
     let staging = Promise.resolve();
     let draining: Promise<void> | null = null;
     let rerun = false;
+    let denied = false;
 
     const envelope = (entry: OutboxEntry) => ({
       events: entry.events as LectureEvent[],
@@ -68,6 +73,21 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
         eventIds: entry.eventIds,
       },
     });
+
+    async function clearDeniedPrefix(backend: EventStoreBackend): Promise<void> {
+      denied = true;
+      rerun = false;
+      inMemory.clear();
+      let keysToDelete: string[] = [];
+      try {
+        keysToDelete = await backend.keys(prefix);
+      } catch {
+        keysToDelete = [];
+      }
+      for (const delKey of keysToDelete) {
+        await backend.del(delKey).catch(() => onFailure?.("acknowledge"));
+      }
+    }
 
     async function acknowledge(entry: OutboxEntry): Promise<boolean> {
       if (send) {
@@ -94,7 +114,7 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
           do {
             rerun = false;
             await drainOnce();
-          } while (rerun);
+          } while (rerun && !denied);
         } finally {
           draining = null;
         }
@@ -103,7 +123,7 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
     }
 
     async function drainOnce(): Promise<void> {
-      if (!isCurrent() || !navigator.onLine) return;
+      if (denied || !isCurrent() || !navigator.onLine) return;
       const backend = store();
       const entries = new Map(inMemory);
       try {
@@ -115,7 +135,7 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
         onFailure?.("read");
       }
       for (const [key, entry] of entries) {
-        if (!isCurrent()) break;
+        if (denied || !isCurrent()) break;
         try {
           if (document.visibilityState === "hidden" && !inMemory.has(key)) {
             if (beacon) beacon(entry.events, entry.viewId);
@@ -129,7 +149,11 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
             continue;
           }
           if (!(await acknowledge(entry))) continue;
-        } catch {
+        } catch (err) {
+          if (isDeniedError(err)) {
+            await clearDeniedPrefix(backend);
+            return;
+          }
           onFailure?.("send");
           continue;
         }
@@ -139,7 +163,9 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
     }
 
     function flush(batches: LearningEvent[][], viewId: string): Promise<void> {
+      if (denied) return Promise.resolve();
       staging = staging.then(async () => {
+        if (denied) return;
         for (const events of batches) {
           const key = `${prefix}${randomUuid()}`;
           inMemory.set(key, {
@@ -157,8 +183,8 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
           }
         }
       });
-      return staging.then(drain);
+      return staging.then(() => (denied ? undefined : drain()));
     }
-    return { flush, isDenied: () => false };
+    return { flush, isDenied: () => denied };
   };
 }

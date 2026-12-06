@@ -36,6 +36,7 @@ import {
   submitFormalAiMcpReplyUnlocked,
 } from './formal-ai-task-channels.js';
 import {
+  allowedActionsForChannel,
   assembleFormalAiContextSnapshot,
   configuredChannelBaseUrl,
   contextVersionOf,
@@ -381,6 +382,44 @@ export class FormalAiTaskService {
       if (record.task.status !== 'created' || record.task.archivedAt !== null) {
         throw new FormalAiTaskError('AI_TASK_CONFLICT', '只有待处理任务可以更新。', 409);
       }
+      const question = parsed.data.question ?? record.task.question;
+      if (record.messages.length > 1) {
+        const lastIdx = record.messages.length - 1;
+        const lastMessage = record.messages[lastIdx];
+        const hasAssistantHistory = record.messages.some((message) => message.role === 'assistant');
+        if (!lastMessage || lastMessage.role !== 'student' || !hasAssistantHistory) {
+          throw new FormalAiTaskError('CAPABILITY_UNAVAILABLE', 'AI 任务对话记录损坏。', 503);
+        }
+        const { resolution } = await readFormalAiCurrentTaskPolicy(this.deps, actor, record.task);
+        this.requireUnchanged(actor, record);
+        requireUsableMode(resolution, record.task.modeAtSend);
+        const nowIso = this.deps.clock.nowIso();
+        const createdAt =
+          Date.parse(nowIso) >= Date.parse(lastMessage.createdAt) ? nowIso : lastMessage.createdAt;
+        const messages = [
+          ...record.messages.slice(0, lastIdx),
+          aiMessageSchema.parse({
+            ...lastMessage,
+            contentMd: question,
+            createdAt,
+          }),
+        ];
+        const task = aiTaskPublicSchema.parse({
+          ...record.task,
+          question,
+          updatedAt: nowIso,
+        });
+        this.persistRecord(
+          actor,
+          formalAiTaskRecordSchema.parse({
+            ...record,
+            task,
+            messages,
+          }),
+        );
+        return task;
+      }
+
       const { contextSnapshot, snapshotAt } = await assembleFormalAiContextSnapshot(
         this.deps,
         actor,
@@ -394,7 +433,6 @@ export class FormalAiTaskService {
         },
       );
       this.requireUnchanged(actor, record);
-      const question = parsed.data.question ?? record.task.question;
       const firstMessage = record.messages[0];
       if (!firstMessage || firstMessage.role !== 'student') {
         throw new FormalAiTaskError('CAPABILITY_UNAVAILABLE', 'AI 任务对话记录损坏。', 503);
@@ -444,26 +482,29 @@ export class FormalAiTaskService {
       if (action === 'archive' && record.task.archivedAt !== null) {
         return record.task;
       }
+      if (!record.task.allowedActions.includes(action)) {
+        throw new FormalAiTaskError('AI_TASK_CONFLICT', '该任务当前不允许执行此队列操作。', 409);
+      }
       const { beforeSubmit, resolution } = await readFormalAiCurrentTaskPolicy(
         this.deps,
         actor,
         record.task,
       );
       this.requireUnchanged(actor, record);
-      if (action === 'resume' || action === 'retry') requireUsableMode(resolution);
+      if (action === 'resume' || action === 'retry') {
+        const hasAssistantHistory = record.messages.some((message) => message.role === 'assistant');
+        requireUsableMode(resolution, hasAssistantHistory ? record.task.modeAtSend : undefined);
+      }
       const nowIso = this.deps.clock.nowIso();
       let task: AiTaskPublic;
       let factType: 'archived' | 'cancelled' | 'resumed' | null = null;
       let clearLease = false;
       switch (action) {
         case 'cancel': {
-          if (!record.task.allowedActions.includes('cancel')) {
-            throw new FormalAiTaskError('AI_TASK_CONFLICT', '该任务当前不可取消。', 409);
-          }
           task = aiTaskPublicSchema.parse({
             ...record.task,
             status: 'cancelled',
-            allowedActions: [...AI_TASK_ALLOWED_ACTIONS.cancelled],
+            allowedActions: allowedActionsForChannel(record.task.channel, AI_TASK_ALLOWED_ACTIONS.cancelled),
             updatedAt: nowIso,
           });
           factType = 'cancelled';
@@ -478,7 +519,7 @@ export class FormalAiTaskService {
             ...record.task,
             status: 'created',
             errorText: null,
-            allowedActions: [...AI_TASK_ALLOWED_ACTIONS.created],
+            allowedActions: allowedActionsForChannel(record.task.channel, AI_TASK_ALLOWED_ACTIONS.created),
             updatedAt: nowIso,
           });
           factType = 'resumed';
@@ -494,7 +535,7 @@ export class FormalAiTaskService {
             status: 'created',
             errorText: null,
             retryCount: record.task.retryCount + 1,
-            allowedActions: [...AI_TASK_ALLOWED_ACTIONS.created],
+            allowedActions: allowedActionsForChannel(record.task.channel, AI_TASK_ALLOWED_ACTIONS.created),
             updatedAt: nowIso,
           });
           clearLease = true;
@@ -595,7 +636,7 @@ export class FormalAiTaskService {
         ...record.task,
         status: 'created',
         errorText: null,
-        allowedActions: [...AI_TASK_ALLOWED_ACTIONS.created],
+        allowedActions: allowedActionsForChannel(record.task.channel, AI_TASK_ALLOWED_ACTIONS.created),
         updatedAt: nowIso,
       });
       const next = formalAiTaskRecordSchema.parse({
@@ -729,7 +770,7 @@ export class FormalAiTaskService {
         errorText: null,
         retryCount: 0,
         archivedAt: null,
-        allowedActions: [...AI_TASK_ALLOWED_ACTIONS.created],
+        allowedActions: allowedActionsForChannel(request.channel, AI_TASK_ALLOWED_ACTIONS.created),
         materials: [],
         createdAt: snapshotAt,
         updatedAt: snapshotAt,

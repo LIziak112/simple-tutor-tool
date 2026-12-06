@@ -35,7 +35,7 @@ export const formalAiView = {
     }
     if (v.revokedOrClosedShareOpened) return '已失效分享链接仍可读';
     if (v.invalidArchiveState) return '非终态归档或归档未清空动作';
-    if (v.disallowedActionExecuted !== null) return '越过按钮门禁退回待发队列';
+    if (v.disallowedActionExecuted !== null) return '越过按钮门禁执行非法队列动作';
     if (v.downgradeResumePingPong) return '策略收紧后继续即刻弹回暂停';
     if (v.historyCorruptedByPendingEdit) return '历史首问被误覆写';
     if (v.archived) return '已归档封存';
@@ -93,12 +93,13 @@ export const formalAiView = {
       case 'policy_to_guided':
         return '教师收紧为仅启发模式';
       case 'queue_resume':
-        return from.channel === 'link' ? '调用继续接口 [未在允许动作内]' : '点击继续任务';
+        return !from.allowedActions.includes('resume') ? '越权调用继续接口' : '点击继续任务';
       case 'queue_retry':
-        return '点击显式重试';
+        return !from.allowedActions.includes('retry') ? '越权调用重试接口' : '点击显式重试';
       case 'queue_archive':
-        return '归档求助记录';
+        return !from.allowedActions.includes('archive') ? '越权调用归档接口' : '归档求助记录';
       case 'queue_cancel':
+        if (!from.allowedActions.includes('cancel')) return '越权调用取消接口';
         return from.status === 'paused' ? '取消求助任务' : null;
       default:
         return null;

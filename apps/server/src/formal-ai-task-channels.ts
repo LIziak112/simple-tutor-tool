@@ -16,6 +16,7 @@ import {
   type AiTeachingMode,
 } from '@tutor/contract';
 import {
+  allowedActionsForChannel,
   boundReply,
   contextForDispatch,
   contextVersionOf,
@@ -58,7 +59,7 @@ function persistDispatchFailure(
     task: {
       ...record.task,
       status,
-      allowedActions: [...AI_TASK_ALLOWED_ACTIONS[status]],
+      allowedActions: allowedActionsForChannel(record.task.channel, AI_TASK_ALLOWED_ACTIONS[status]),
       errorText: policyBlocked
         ? '当前教学策略不允许该 AI 任务。'
         : 'AI 服务未返回可用的回信。请检查连接后重试。',
@@ -100,7 +101,7 @@ export async function consumeFormalAiInappTask(
         task: {
           ...initial.task,
           status: 'uncertain',
-          allowedActions: [...AI_TASK_ALLOWED_ACTIONS.uncertain],
+          allowedActions: allowedActionsForChannel(initial.task.channel, AI_TASK_ALLOWED_ACTIONS.uncertain),
           errorText: '上次发送中断。请确认后显式重试。',
           updatedAt: repo.deps.clock.nowIso(),
         },
@@ -134,7 +135,7 @@ export async function consumeFormalAiInappTask(
         modeAtSend,
         status: 'dispatching' as const,
         updatedAt: now,
-        allowedActions: [...AI_TASK_ALLOWED_ACTIONS.dispatching],
+        allowedActions: allowedActionsForChannel(initial.task.channel, AI_TASK_ALLOWED_ACTIONS.dispatching),
         contextVersion: contextVersionOf(contextSnapshot),
       };
       const dispatchedRecord: FormalAiTaskRecord = {
@@ -212,7 +213,7 @@ export async function consumeFormalAiInappTask(
           status: 'replied',
           hasReply: true,
           replyDeliveredAt: null,
-          allowedActions: [...AI_TASK_ALLOWED_ACTIONS.replied],
+          allowedActions: allowedActionsForChannel(dispatchedRecord.task.channel, AI_TASK_ALLOWED_ACTIONS.replied),
           errorText: null,
           updatedAt: finishedAt,
         },
@@ -274,7 +275,7 @@ export async function createFormalAiShareTicketUnlocked(
       ...record.task,
       status: 'paused',
       modeAtSend: mode,
-      allowedActions: ['share', 'cancel'],
+      allowedActions: allowedActionsForChannel(record.task.channel, ['share', 'cancel']),
       updatedAt: now,
     },
     facts: [
@@ -459,7 +460,7 @@ export async function claimFormalAiMcpTaskUnlocked(
     status: 'claimed',
     modeAtSend,
     contextVersion: contextVersionOf(contextSnapshot),
-    allowedActions: [...AI_TASK_ALLOWED_ACTIONS.claimed],
+    allowedActions: allowedActionsForChannel(record.task.channel, AI_TASK_ALLOWED_ACTIONS.claimed),
     updatedAt: nowIso,
   });
   const facts = [
@@ -560,7 +561,7 @@ export async function submitFormalAiMcpReplyUnlocked(
       ? aiTaskPublicSchema.parse({
           ...record.task,
           status: 'created',
-          allowedActions: [...AI_TASK_ALLOWED_ACTIONS.created],
+          allowedActions: allowedActionsForChannel(record.task.channel, AI_TASK_ALLOWED_ACTIONS.created),
           updatedAt: nowIso,
         })
       : record.task;
@@ -595,7 +596,7 @@ export async function submitFormalAiMcpReplyUnlocked(
     hasReply: true,
     replyDeliveredAt: null,
     errorText: null,
-    allowedActions: [...AI_TASK_ALLOWED_ACTIONS.replied],
+    allowedActions: allowedActionsForChannel(record.task.channel, AI_TASK_ALLOWED_ACTIONS.replied),
     updatedAt: nowIso,
   });
   const facts = [

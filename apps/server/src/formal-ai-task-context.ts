@@ -149,6 +149,13 @@ export function requireUsableMode(
   return resolution.mode;
 }
 
+export function allowedActionsForChannel(
+  channel: AiTaskPublic['channel'],
+  actions: readonly AiTaskPublic['allowedActions'][number][],
+): AiTaskPublic['allowedActions'] {
+  return channel === 'link' ? [...actions] : actions.filter((action) => action !== 'share');
+}
+
 export function transcriptId(taskId: string): string {
   return `ai_task_${taskId}`;
 }
@@ -171,7 +178,7 @@ export function projectExpiredMcpLease(
       task: {
         ...record.task,
         status: 'created',
-        allowedActions: [...AI_TASK_ALLOWED_ACTIONS.created],
+        allowedActions: allowedActionsForChannel(record.task.channel, AI_TASK_ALLOWED_ACTIONS.created),
         updatedAt: nowIso,
       },
       lease: null,

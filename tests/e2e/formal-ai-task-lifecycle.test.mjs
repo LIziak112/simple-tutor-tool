@@ -295,7 +295,7 @@ test('formal task creation uses the authorized frozen question projection', asyn
   assert.equal(task.status, 'created');
   assert.equal(task.hasReply, false);
   assert.equal(task.replyDeliveredAt, null);
-  assert.deepEqual(task.allowedActions, ['dispatch', 'share', 'cancel']);
+  assert.deepEqual(task.allowedActions, ['dispatch', 'cancel']);
   assert.equal(task.snapshotAt, NOW);
 });
 
@@ -546,7 +546,7 @@ test('an expired MCP lease returns to the discoverable pending queue', async (t)
     await f.req(f.studentCookie, `/api/student/ai/tasks/${task.id}`),
   );
   assert.equal(detail.task.status, 'created');
-  assert.deepEqual(detail.task.allowedActions, ['dispatch', 'share', 'cancel']);
+  assert.deepEqual(detail.task.allowedActions, ['dispatch', 'cancel']);
 });
 
 test('MCP reply submission persists one unread assistant message', async (t) => {
@@ -1213,7 +1213,7 @@ test('expired MCP task leases immediately revert to created across queue summary
   const listed = await f.req(f.studentCookie, '/api/student/ai/tasks');
   const listedTaskA = listed.tasks.find((item) => item.id === taskA.id);
   assert.equal(listedTaskA?.status, 'created');
-  assert.deepEqual(listedTaskA?.allowedActions, ['dispatch', 'share', 'cancel']);
+  assert.deepEqual(listedTaskA?.allowedActions, ['dispatch', 'cancel']);
 
   const taskB = await f.req(f.studentCookie, '/api/student/ai/tasks', createRequest(f, randomUUID()), 201);
   await service.claimMcpTask(f.actor, taskB.id, mcpConn.connection.id);
@@ -1221,7 +1221,7 @@ test('expired MCP task leases immediately revert to created across queue summary
 
   const detailB = aiTaskDetailDataSchema.parse(await f.req(f.studentCookie, `/api/student/ai/tasks/${taskB.id}`));
   assert.equal(detailB.task.status, 'created');
-  assert.deepEqual(detailB.task.allowedActions, ['dispatch', 'share', 'cancel']);
+  assert.deepEqual(detailB.task.allowedActions, ['dispatch', 'cancel']);
 
   const taskC = await f.req(f.studentCookie, '/api/student/ai/tasks', createRequest(f, randomUUID()), 201);
   await service.claimMcpTask(f.actor, taskC.id, mcpConn.connection.id);
@@ -1413,4 +1413,120 @@ test('creating and patching default student AI connections preserves a single de
   const listed = await f.req(f.studentCookie, '/api/student/ai/connections');
   const defaults = listed.connections.filter((conn) => conn.isDefault);
   assert.equal(defaults.length, 1);
+});
+
+test('multi-turn pending edit, channel-scoped allowedActions, disallowed queue actions, and policy-tightened resume guards hold', async (t) => {
+  const f = await fixture(t);
+  const mcpConn = await f.req(f.studentCookie, '/api/student/ai/connections', { channel: 'mcp', isDefault: true }, 201);
+  await f.req(f.studentCookie, '/api/student/ai/connections', { channel: 'link', defaultValidHours: 12 }, 201);
+  await f.req(
+    f.studentCookie,
+    '/api/student/ai/connections',
+    { channel: 'inapp', baseUrl: 'https://1.1.1.1/v1', model: 'fixture', apiKey: 'fixture-secret' },
+    201,
+  );
+
+  // F-AI-3 & F-AI-2: channel-scoped allowedActions and strict allowedActions enforcement on link tasks
+  const linkCreated = aiTaskPublicSchema.parse(
+    await f.req(f.studentCookie, '/api/student/ai/tasks', { ...createRequest(f, randomUUID()), channel: 'link' }, 201),
+  );
+  assert.deepEqual(linkCreated.allowedActions, ['dispatch', 'share', 'cancel']);
+  await f.req(f.studentCookie, `/api/student/ai/tasks/${linkCreated.id}/share`, { validHours: 12 });
+  const linkPaused = aiTaskDetailDataSchema.parse(
+    await f.req(f.studentCookie, `/api/student/ai/tasks/${linkCreated.id}`),
+  );
+  assert.equal(linkPaused.task.status, 'paused');
+  assert.deepEqual(linkPaused.task.allowedActions, ['share', 'cancel']);
+  await f.req(f.studentCookie, `/api/student/ai/tasks/${linkCreated.id}/resume`, undefined, 409, 'POST');
+  await f.req(f.studentCookie, `/api/student/ai/tasks/${linkCreated.id}/retry`, undefined, 409, 'POST');
+  await f.req(f.studentCookie, `/api/student/ai/tasks/${linkCreated.id}/archive`, undefined, 409, 'POST');
+
+  // F-AI-1: multi-turn followup -> update-pending edits only trailing pending student message and preserves monotonic timestamps
+  const multiTask = aiTaskPublicSchema.parse(
+    await f.req(f.studentCookie, '/api/student/ai/tasks', createRequest(f, randomUUID()), 201),
+  );
+  assert.deepEqual(multiTask.allowedActions, ['dispatch', 'cancel']);
+  const service = f.formalService();
+  f.advanceClock(10_000);
+  const claim1 = await service.claimMcpTask(f.actor, multiTask.id, mcpConn.connection.id);
+  f.advanceClock(10_000);
+  await service.submitMcpReply(
+    f.actor,
+    { taskId: multiTask.id, leaseToken: claim1.lease.leaseToken, replyMarkdown: 'First turn guidance.' },
+    mcpConn.connection.id,
+  );
+  f.advanceClock(10_000);
+  const followed = aiTaskFollowupDataSchema.parse(
+    await f.req(f.studentCookie, `/api/student/ai/tasks/${multiTask.id}/followup`, {
+      question: 'Initial follow-up draft',
+      mutationId: 'followup-edit-guard',
+    }),
+  );
+  const lockedTurn0 = structuredClone(followed.messages[0]);
+  const lockedTurn1 = structuredClone(followed.messages[1]);
+
+  f.advanceClock(10_000);
+  const edited = aiTaskPublicSchema.parse(
+    await f.req(f.studentCookie, `/api/student/ai/tasks/${multiTask.id}/update-pending`, {
+      question: 'Refined second-turn follow-up question',
+    }),
+  );
+  assert.equal(edited.question, 'Refined second-turn follow-up question');
+  const afterEdit = aiTaskDetailDataSchema.parse(
+    await f.req(f.studentCookie, `/api/student/ai/tasks/${multiTask.id}`),
+  );
+  assert.equal(afterEdit.messages.length, 3);
+  assert.deepEqual(afterEdit.messages[0], lockedTurn0);
+  assert.deepEqual(afterEdit.messages[1], lockedTurn1);
+  assert.equal(afterEdit.messages[2].role, 'student');
+  assert.equal(afterEdit.messages[2].contentMd, 'Refined second-turn follow-up question');
+  assert.ok(Date.parse(afterEdit.messages[0].createdAt) <= Date.parse(afterEdit.messages[1].createdAt));
+  assert.ok(Date.parse(afterEdit.messages[1].createdAt) <= Date.parse(afterEdit.messages[2].createdAt));
+
+  // F-AI-4: tightening open_study -> guided_only blocks multi-turn pending edit and blocks resume after Worker pause
+  await f.req(f.teacherCookie, '/api/teacher/ai/settings', { defaultMode: 'guided_only' }, 200, 'PUT');
+  await f.req(
+    f.studentCookie,
+    `/api/student/ai/tasks/${multiTask.id}/update-pending`,
+    { question: 'Should be blocked under guided_only' },
+    403,
+  );
+
+  // Switch back to open_study to create an inapp multi-turn conversation, then tighten to guided_only and verify Worker pause + resume 403
+  const { default: https } = await import('node:https');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { PassThrough } = await import('node:stream');
+  const { EventEmitter } = await import('node:events');
+  const httpsStub = t.mock.method(https, 'request', (_url, _options, read) =>
+    Object.assign(new EventEmitter(), {
+      end() {
+        const response = Object.assign(new PassThrough(), { statusCode: 200 });
+        read(response);
+        response.end(JSON.stringify({ choices: [{ message: { content: 'Open study turn-1 reply.' } }] }));
+      },
+    }),
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    httpsStub.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  await f.req(f.teacherCookie, '/api/teacher/ai/settings', { defaultMode: 'open_study' }, 200, 'PUT');
+  const inappTask = aiTaskPublicSchema.parse(
+    await service.createTask(f.actor, { ...createRequest(f, randomUUID()), channel: 'inapp' }),
+  );
+  assert.deepEqual(inappTask.allowedActions, ['dispatch', 'cancel']);
+  await service.consumeInappTask(f.actor, inappTask.id, new AbortController().signal);
+  await service.followupTask(f.actor, inappTask.id, {
+    question: 'Second turn before policy tightens',
+    mutationId: 'inapp-fu-policy',
+  });
+  await f.req(f.teacherCookie, '/api/teacher/ai/settings', { defaultMode: 'guided_only' }, 200, 'PUT');
+  await service.consumeInappTask(f.actor, inappTask.id, new AbortController().signal);
+
+  const listedAfterTighten = await f.req(f.studentCookie, '/api/student/ai/tasks');
+  assert.equal(listedAfterTighten.tasks.find((item) => item.id === inappTask.id)?.status, 'paused');
+  await f.req(f.studentCookie, `/api/student/ai/tasks/${inappTask.id}`, undefined, 403);
+  await f.req(f.studentCookie, `/api/student/ai/tasks/${inappTask.id}/resume`, undefined, 403, 'POST');
 });

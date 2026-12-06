@@ -1,46 +1,8 @@
 {
   "syncCommit": "8bd783184a2f97fee7797562bac412c310245cf0",
   "targets": {
-    "formal-ai-task": [
-      {
-        "findingId": "F-AI-2",
-        "invariantId": "INV-AI-5A",
-        "location": "apps/server/src/formal-ai-task-service.ts:473",
-        "summaryCn": "applyQueueAction 仅对 cancel 校验 allowedActions，漏检 resume/retry/archive，导致已生成分享链接的 paused 态 link 任务被 resume 越权改回 created 且原分享票据仍有效。"
-      },
-      {
-        "findingId": "F-AI-3",
-        "invariantId": "INV-AI-5B",
-        "location": "apps/server/src/formal-ai-task-service.ts:732",
-        "summaryCn": "服务端向 inapp 与 mcp 通道任务下发包含 share 的 allowedActions，导致前端 KernelFormalQuestionAiSection.tsx:465 渲染必报 404 的生成分享链接按钮。"
-      },
-      {
-        "findingId": "F-AI-4",
-        "invariantId": "INV-AI-6",
-        "location": "apps/server/src/formal-ai-task-service.ts:453",
-        "summaryCn": "open_study 已获回复的多轮任务在策略收紧为 guided_only 后置为 paused，applyQueueAction(resume/retry) 漏传 modeAtSend 放行回 created 并唤醒 Worker 秒弹回 paused 形成死循环。"
-      },
-      {
-        "findingId": "F-AI-1",
-        "invariantId": "INV-AI-7",
-        "location": "apps/server/src/formal-ai-task-service.ts:398",
-        "summaryCn": "多轮 followupTask 后任务重回 created 态期间调用 updatePendingTask 会硬编码覆写首条已回复历史消息 messages[0] 并造成消息时间戳倒挂，而待发追问未被修改。"
-      }
-    ],
+    "formal-ai-task": [],
     "recovery-coordinator": [],
-    "scoped-event-outbox": [
-      {
-        "findingId": "F-OUTBOX-1",
-        "invariantId": "INV-OUTBOX-4",
-        "location": "apps/web/src/portals/clients/scoped-event-outbox-client.ts:132",
-        "summaryCn": "登录态学生使用的 ScopedEventOutboxClient 硬编码 isDenied: () => false 且吞掉 ApiError(403/404)，导致课程撤权或讲义删除后死批次永久滞留并每 5 秒无限重试。"
-      },
-      {
-        "findingId": "F-OUTBOX-2",
-        "invariantId": "INV-OUTBOX-5",
-        "location": "apps/web/src/lib/event-queue-core.ts:410",
-        "summaryCn": "无 owner 降级分支在 flushNow 在途等待网络响应时调用 dispose() 会命中 flushing 守卫提前退出且定时器已销毁，导致在途期间事件与 lecture_hidden 既未补发也未持久化落盘。"
-      }
-    ]
+    "scoped-event-outbox": []
   }
 }
