@@ -7,7 +7,7 @@ import {
   DEFAULT_AI_PROMPT_TEMPLATES,
 } from "@tutor/contract";
 import { ChevronDown, Info, RotateCcw, TriangleAlert } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -108,6 +108,8 @@ function toBaseline(data: {
 export function TeacherAiSettingsSection() {
   const settingsQuery = useTeacherAiSettings();
   const saveMutation = useSaveTeacherAiSettings();
+  const resetMutationRef = useRef(saveMutation.reset);
+  resetMutationRef.current = saveMutation.reset;
   const queryClient = useQueryClient();
   const navigation = useSettingsNavigation();
   const [draft, setDraft] = useState<AiSettingsDraft | null>(
@@ -137,6 +139,17 @@ export function TeacherAiSettingsSection() {
     checked !== null &&
     TEMPLATE_KEYS.some((key) => checked.prompts[key].trim().length === 0);
 
+  const staleConflict =
+    saveMutation.isError &&
+    saveMutation.error instanceof ApiError &&
+    saveMutation.error.code === "AI_SETTINGS_STALE";
+
+  function clearNonConflictError(): void {
+    if (saveMutation.isError && !staleConflict) {
+      saveMutation.reset();
+    }
+  }
+
   const setNavigationDraft = navigation?.setDraft;
   useEffect(() => {
     queryClient.setQueryDefaults(teacherAiSettingsDraftKey, {
@@ -149,6 +162,7 @@ export function TeacherAiSettingsSection() {
       dirty,
       discard: () => {
         setDraft(null);
+        resetMutationRef.current();
         queryClient.removeQueries({ queryKey: teacherAiSettingsDraftKey });
       },
     });
@@ -202,6 +216,14 @@ export function TeacherAiSettingsSection() {
     });
   }
 
+  async function handleStandaloneSave(): Promise<void> {
+    try {
+      await handleSave();
+    } catch {
+      // 错误横幅已由 saveMutation.isError 托管渲染 role="alert"
+    }
+  }
+
   const sharedSave = useAiSettingsSave("ai-settings", {
     dirty,
     blocked: baseline === null || settingsQuery.isError || emptyTemplate,
@@ -211,14 +233,10 @@ export function TeacherAiSettingsSection() {
   /** 版本冲突（其他页面已保存）：显式放弃本地编辑，重新拉服务器值 */
   function discardAndReload(): void {
     setDraft(null);
+    saveMutation.reset();
     queryClient.removeQueries({ queryKey: teacherAiSettingsDraftKey });
     void queryClient.invalidateQueries({ queryKey: teacherAiSettingsKey });
   }
-
-  const staleConflict =
-    saveMutation.isError &&
-    saveMutation.error instanceof ApiError &&
-    saveMutation.error.code === "AI_SETTINGS_STALE";
 
   const activeTab =
     TEMPLATE_TABS.find(({ key }) => key === activeTemplate) ?? TEMPLATE_TABS[0];
@@ -274,9 +292,10 @@ export function TeacherAiSettingsSection() {
                     aria-label={AI_INHERITABLE_MODE_LABELS[value]}
                     className="size-5 accent-primary"
                     checked={checked.defaultMode === value}
-                    onChange={() =>
-                      setDraft({ ...checked, defaultMode: value })
-                    }
+                    onChange={() => {
+                      clearNonConflictError();
+                      setDraft({ ...checked, defaultMode: value });
+                    }}
                   />
                 </span>
                 <span className="min-w-0">
@@ -358,15 +377,16 @@ export function TeacherAiSettingsSection() {
                   className="min-h-44 w-full resize-y rounded-lg border border-input bg-transparent px-3 py-2 text-sm leading-relaxed outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
                   maxLength={AI_PROMPT_TEMPLATE_MAX_CHARS}
                   value={checked.prompts[activeTemplate]}
-                  onChange={(event) =>
+                  onChange={(event) => {
+                    clearNonConflictError();
                     setDraft({
                       ...checked,
                       prompts: {
                         ...checked.prompts,
                         [activeTemplate]: event.target.value,
                       },
-                    })
-                  }
+                    });
+                  }}
                 />
                 <span className="text-xs text-muted-foreground">
                   {checked.prompts[activeTemplate].length}/
@@ -441,7 +461,7 @@ export function TeacherAiSettingsSection() {
                 busy={saveMutation.isPending}
                 className="min-h-11 px-5"
                 disabled={saveMutation.isPending || !dirty || emptyTemplate}
-                onClick={() => void handleSave().catch(() => {})}
+                onClick={() => void handleStandaloneSave()}
               >
                 保存 AI 设置
               </Button>
@@ -484,6 +504,7 @@ export function TeacherAiSettingsSection() {
             <Button
               className="min-h-11"
               onClick={() => {
+                clearNonConflictError();
                 if (checked !== null) {
                   setDraft({
                     ...checked,

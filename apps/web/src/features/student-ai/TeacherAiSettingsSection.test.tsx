@@ -200,12 +200,27 @@ describe("TeacherAiSettingsSection（SAI-07 AI 伴学设置区）", () => {
     expect(alert).toHaveTextContent(/其他页面被修改/u);
     // 本地输入不被覆盖（仍是仅启发，不自动改回服务器开放）
     expect(screen.getByRole("radio", { name: "仅启发" })).toBeChecked();
-    // 显式放弃本地更改 → 回到服务器值
+    // 显式放弃本地更改 → 回到服务器值并立即清除冲突告警
     fireEvent.click(
       screen.getByRole("button", { name: "放弃本地更改并重新加载" }),
     );
     await waitFor(() =>
       expect(screen.getByRole("radio", { name: "开放伴学" })).toBeChecked(),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("保存失败后再次修改设置会立即清除旧错误提示", async () => {
+    mockedSave.mockRejectedValueOnce(new Error("网络波动导致失败"));
+    await renderSection();
+    fireEvent.click(await screen.findByRole("radio", { name: "仅启发" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存 AI 设置" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "网络波动导致失败",
+    );
+    fireEvent.click(screen.getByRole("radio", { name: "完成后可用" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
     );
   });
 

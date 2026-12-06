@@ -20,12 +20,16 @@ export const studentsKey = (includeArchived: boolean) =>
   ["teacher", "students", { includeArchived }] as const;
 
 /** 学生列表（三态齐全由页面接 isPending/isError） */
-export function useStudents(includeArchived: boolean) {
+export function useStudents(
+  includeArchived: boolean,
+  options?: { readonly enabled?: boolean | undefined },
+) {
   const { fetchStudentsApi } = usePortalClients();
 
   return useQuery({
     queryKey: studentsKey(includeArchived),
     queryFn: () => fetchStudentsApi(includeArchived),
+    enabled: options?.enabled ?? true,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });

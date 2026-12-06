@@ -163,7 +163,9 @@ export function useLearningContextPublisher(input: PublisherInput) {
           }
           learningContextStore.resolve(host, reference, context);
         })
-        .catch(() => {});
+        .catch((_err: unknown) => {
+          // 离线或切号中断时忽略后台富化失败，保留已同步发布的精简锚点
+        });
     },
     [query, resolveLearningContext],
   );

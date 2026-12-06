@@ -44,12 +44,20 @@ export interface RevokePendingMarkVariables {
   readonly operationId?: string;
 }
 
+function toKernelId<T extends string>(raw: string, field: string): T {
+  const value = raw.trim();
+  if (!value || /\s/.test(value)) {
+    throw new Error(`无效批改标识：${field}`);
+  }
+  return value as T;
+}
+
 function makeKernelOpId(prefix: string): OperationId {
   const suffix =
     typeof crypto !== "undefined" && "randomUUID" in crypto
       ? crypto.randomUUID()
       : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  return `${prefix}_${suffix}` as OperationId;
+  return toKernelId<OperationId>(`${prefix}_${suffix}`, "operationId");
 }
 
 function createTeacherKernelClient(): OwnClassKernelClient {
@@ -61,7 +69,7 @@ function createTeacherKernelClient(): OwnClassKernelClient {
 }
 
 /** 待批队列 key（筛选参数对象进入 key） */
-export const pendingMarksKey = (params: PendingMarkListParams) =>
+const pendingMarksKey = (params: PendingMarkListParams) =>
   ["teacher", "pending-marks", params] as const;
 
 /** 待批队列（D4；submittedAt 升序；三态由页面接 isPending/isError） */
@@ -91,6 +99,10 @@ export function invalidateMarkCaches(queryClient: QueryClient): void {
   });
   void queryClient.invalidateQueries({ queryKey: ["teacher", "assignments"] });
   void queryClient.invalidateQueries({ queryKey: ["teacher", "courses"] });
+  void queryClient.invalidateQueries({ queryKey: ["teacher", "analytics"] });
+  void queryClient.invalidateQueries({
+    queryKey: ["teacher", "question-review"],
+  });
   void queryClient.invalidateQueries({ queryKey: ["student"] });
 }
 
@@ -116,16 +128,20 @@ export function useAssertPendingMark(): UseMutationResult<
       operationId,
     }) => {
       const client = createTeacherKernelClient();
+      const checkedRunId = toKernelId<RunId>(runId, "runId");
       const trimmed = comment.trim();
-      const res = await client.executeCommand(runId as RunId, {
+      const res = await client.executeCommand(checkedRunId, {
         kind: "record_verdict",
         action: "assert",
-        operationId: (operationId ?? makeKernelOpId("grade")) as OperationId,
-        runId: runId as RunId,
+        operationId:
+          operationId !== undefined
+            ? toKernelId<OperationId>(operationId, "operationId")
+            : makeKernelOpId("grade"),
+        runId: checkedRunId,
         target: {
           scope: "slot",
-          deliveryId: deliveryId as DeliveryId,
-          slotId: slotId as SlotId,
+          deliveryId: toKernelId<DeliveryId>(deliveryId, "deliveryId"),
+          slotId: toKernelId<SlotId>(slotId, "slotId"),
           unitId: targetUnitId,
         },
         lane: "manual",
@@ -158,12 +174,16 @@ export function useRevokePendingMark(): UseMutationResult<
       operationId,
     }) => {
       const client = createTeacherKernelClient();
-      const res = await client.executeCommand(runId as RunId, {
+      const checkedRunId = toKernelId<RunId>(runId, "runId");
+      const res = await client.executeCommand(checkedRunId, {
         kind: "record_verdict",
         action: "revoke",
-        operationId: (operationId ?? makeKernelOpId("revoke")) as OperationId,
-        runId: runId as RunId,
-        revokedFactId: revokedFactId as FactId,
+        operationId:
+          operationId !== undefined
+            ? toKernelId<OperationId>(operationId, "operationId")
+            : makeKernelOpId("revoke"),
+        runId: checkedRunId,
+        revokedFactId: toKernelId<FactId>(revokedFactId, "revokedFactId"),
         expectedRevision,
       });
       if (!res.ok) {

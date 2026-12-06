@@ -5,7 +5,7 @@ import {
   type AiPromptSlotState,
 } from "@tutor/contract";
 import { ChevronDown, Loader2, RotateCcw, TriangleAlert } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useSettingsNavigation } from "@/features/teacher-settings/settings-navigation";
 import { ApiError } from "@/lib/api-response";
@@ -63,6 +63,8 @@ function toBaseline(data: AiPromptSettingsData): {
 export function TeacherAiPromptsSection() {
   const promptsQuery = useTeacherAiPrompts();
   const saveMutation = useSaveTeacherAiPrompts();
+  const resetMutationRef = useRef(saveMutation.reset);
+  resetMutationRef.current = saveMutation.reset;
   const queryClient = useQueryClient();
   const navigation = useSettingsNavigation();
   const [draft, setDraft] = useState<PromptsDraft | null>(
@@ -106,6 +108,8 @@ export function TeacherAiPromptsSection() {
       dirty,
       discard: () => {
         setDraft(null);
+        setConflict(false);
+        resetMutationRef.current();
         queryClient.removeQueries({ queryKey: teacherAiPromptsDraftKey });
       },
     });
@@ -124,6 +128,9 @@ export function TeacherAiPromptsSection() {
     }));
     setSaved(false);
     setConflict(false);
+    if (saveMutation.isError) {
+      saveMutation.reset();
+    }
   }
 
   function resetSlot(key: string): void {
@@ -161,6 +168,14 @@ export function TeacherAiPromptsSection() {
         },
       },
     );
+  }
+
+  async function handleStandaloneSave(): Promise<void> {
+    try {
+      await handleSave();
+    } catch {
+      // 失败与冲突提示已由 saveMutation.isError / conflict 渲染 role="alert"
+    }
   }
 
   const sharedSave = useAiSettingsSave("ai-prompts", {
@@ -371,7 +386,7 @@ export function TeacherAiPromptsSection() {
             type="button"
             className="min-h-11 px-5"
             disabled={!dirty || blankChanged || saveMutation.isPending}
-            onClick={() => void handleSave().catch(() => {})}
+            onClick={() => void handleStandaloneSave()}
           >
             保存全部改动
           </Button>

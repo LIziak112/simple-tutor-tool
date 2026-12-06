@@ -1,17 +1,32 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { PendingMarkCard, PendingMarkListData } from "@tutor/contract";
-import { MemoryRouter, Route, Routes } from "react-router";
+import type {
+  CourseListData,
+  PendingMarkCard,
+  PendingMarkListData,
+} from "@tutor/contract";
+import { render as baseRender } from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
+import { createPortalRoutes } from "@/portals/routes";
+import { createTestRuntime, TestPortalProvider } from "@/test/portal-fixture";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@/test/render-with-portal";
+import { chooseSelectOption } from "@/test/select-test-utils";
 import PendingMarkQueuePage from "./PendingMarkQueuePage";
 
 const STUDENT_A = "11111111-1111-4111-8111-111111111111";
 const STUDENT_B = "22222222-2222-4222-8222-222222222222";
+const COURSE_A = "33333333-3333-4333-8333-333333333333";
 
 function makeCard(overrides: Partial<PendingMarkCard> = {}): PendingMarkCard {
   return {
     sourceType: "course",
-    courseId: "33333333-3333-4333-8333-333333333333",
+    courseId: COURSE_A,
     courseName: "初一上",
     assignmentId: null,
     assignmentTitle: null,
@@ -58,11 +73,13 @@ interface RecordedKernelCommand {
   readonly body: Record<string, unknown>;
 }
 
-let pendingMarksResponder: () => Promise<Response>;
+let pendingMarksResponder: (url: URL) => Promise<Response>;
+let coursesResponder: () => Promise<Response>;
 let kernelCommandResponder: (
   cmd: RecordedKernelCommand,
 ) => Promise<Response>;
 let recordedCommands: RecordedKernelCommand[];
+let requestedUrls: string[];
 let forbiddenLegacyUrls: string[];
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -97,9 +114,12 @@ function renderPage(initialEntry = "/t/data/pending") {
 
 beforeEach(() => {
   recordedCommands = [];
+  requestedUrls = [];
   forbiddenLegacyUrls = [];
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   setPendingMarks([]);
+  coursesResponder = async () =>
+    jsonResponse({ ok: true, data: { courses: [] } });
   let seq = 0;
   kernelCommandResponder = async ({ runId, portalHeader }) => {
     if (portalHeader !== "teacher") {
@@ -133,6 +153,7 @@ beforeEach(() => {
           ? input.toString()
           : input.url;
     const url = new URL(rawUrl, "http://localhost");
+    requestedUrls.push(`${url.pathname}${url.search}`);
     const headers = new Headers(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
@@ -150,10 +171,10 @@ beforeEach(() => {
     }
 
     if (url.pathname === "/api/teacher/pending-marks") {
-      return pendingMarksResponder();
+      return pendingMarksResponder(url);
     }
     if (url.pathname === "/api/teacher/courses") {
-      return jsonResponse({ ok: true, data: { courses: [] } });
+      return coursesResponder();
     }
     if (url.pathname === "/api/teacher/assignments") {
       return jsonResponse({ ok: true, data: { assignments: [] } });
@@ -410,6 +431,152 @@ describe("PendingMarkQueuePage 撤销（U）", () => {
     fireEvent.keyDown(window, { key: "u" });
     expect(recordedCommands).toHaveLength(2);
     expect(forbiddenLegacyUrls).toEqual([]);
+  });
+});
+
+describe("PendingMarkQueuePage 筛选切换与个人端能力对齐", () => {
+  it("批改卡片后经历史后退或清除筛选回到原筛选时，已批改卡片不会复活", async () => {
+    const coursesPayload: { ok: true; data: CourseListData } = {
+      ok: true,
+      data: {
+        courses: [
+          {
+            id: COURSE_A,
+            name: "初一上",
+            description: null,
+            archived: false,
+            archivedAt: null,
+            order: 0,
+            memberCount: 2,
+            itemCount: 1,
+            visibleItemCount: 1,
+            memberIds: [STUDENT_A, STUDENT_B],
+            hasAttempts: true,
+            createdAt: "2026-09-01T00:00:00.000Z",
+          },
+        ],
+      },
+    };
+    coursesResponder = async () => jsonResponse(coursesPayload);
+
+    const cardZhang = makeCard({ studentName: "张三" });
+    const cardLi = makeCard({
+      id: "deliv_card_2:response",
+      responseId: "88888888-8888-4888-8888-888888888882",
+      runId: "run_card_2",
+      deliveryId: "deliv_card_2",
+      studentId: STUDENT_B,
+      studentName: "李四",
+    });
+    let gradedZhang = false;
+
+    pendingMarksResponder = async (url) => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const cid = url.searchParams.get("courseId");
+      if (cid === COURSE_A) {
+        return jsonResponse({
+          ok: true,
+          data: { marks: gradedZhang ? [cardLi] : [cardZhang, cardLi] },
+        });
+      }
+      return jsonResponse({
+        ok: true,
+        data: { marks: gradedZhang ? [cardLi] : [cardZhang, cardLi] },
+      });
+    };
+
+    function BackButton() {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => void navigate(-1)}>
+          模拟浏览器后退
+        </button>
+      );
+    }
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/t/data/pending"]}>
+          <BackButton />
+          <Routes>
+            <Route path="/t/data/pending" element={<PendingMarkQueuePage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("article", { name: "待批卡片：张三" }),
+    ).toBeInTheDocument();
+
+    // 切到课程筛选，使无筛选缓存在非激活态保留 [张三, 李四]
+    await chooseSelectOption(/^课程/, "初一上");
+    expect(
+      await screen.findByRole("article", { name: "待批卡片：张三" }),
+    ).toBeInTheDocument();
+
+    // 在课程筛选下批改张三 → invalidateMarkCaches 将非激活的无筛选缓存标为失效
+    gradedZhang = true;
+    fireEvent.keyDown(window, { key: "1" });
+    await waitFor(() => expect(recordedCommands).toHaveLength(1));
+    expect(
+      await screen.findByRole("article", { name: "待批卡片：李四" }),
+    ).toBeInTheDocument();
+
+    // 模拟浏览器后退回到无筛选 URL（未经过 applyPatch，命中已标脏的旧缓存重验证窗口）
+    fireEvent.click(screen.getByRole("button", { name: "模拟浏览器后退" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("article", { name: "待批卡片：李四" }),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByRole("article", { name: "待批卡片：张三" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("mark-progress")).toHaveTextContent("0/1");
+  });
+
+  it("个人管理端待批队列不请求班级作业与学生接口，隐藏对应筛选项且不残留加载提示", async () => {
+    setPendingMarks([]);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const personalRuntime = createTestRuntime({
+      portal: "personal",
+      view: "management",
+      subject: { type: "teacher", id: "personal_owner" },
+      accountKind: "personal",
+      routes: createPortalRoutes("personal"),
+    });
+    baseRender(
+      <TestPortalProvider runtime={personalRuntime}>
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/p/manage/data/pending"]}>
+            <Routes>
+              <Route
+                path="/p/manage/data/pending"
+                element={<PendingMarkQueuePage />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>
+      </TestPortalProvider>,
+    );
+
+    expect(await screen.findByText("没有待批题")).toBeInTheDocument();
+    expect(screen.getByLabelText("课程")).toBeInTheDocument();
+    expect(screen.queryByLabelText("作业")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("学生")).not.toBeInTheDocument();
+    expect(screen.queryByText("筛选选项加载中…")).not.toBeInTheDocument();
+    expect(
+      requestedUrls.some((u) => u.startsWith("/api/teacher/assignments")),
+    ).toBe(false);
+    expect(
+      requestedUrls.some((u) => u.startsWith("/api/teacher/students")),
+    ).toBe(false);
   });
 });
 

@@ -57,7 +57,9 @@ function guardedBody(
   };
   const abort = () => {
     if (ended) return;
-    void reader.cancel(signal.reason).catch(() => {});
+    void reader.cancel(signal.reason).catch((_err: unknown) => {
+      // 上游流可能已提前关闭或报错，下游错误与租约结算由下方 sink.error/settle 保证
+    });
     sink?.error(signal.reason);
     settle();
   };

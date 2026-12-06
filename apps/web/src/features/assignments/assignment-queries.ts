@@ -18,7 +18,7 @@ import { useReplayableCreate } from "@/lib/use-replayable-create";
  */
 
 /** 作业列表查询 key（courseId/includeDeleted 进入 key，视图独立缓存） */
-export const assignmentsKey = (
+const assignmentsKey = (
   courseId: string | undefined,
   includeDeleted: boolean,
 ) => ["teacher", "assignments", { courseId, includeDeleted }] as const;
@@ -27,19 +27,21 @@ export const assignmentsKey = (
 export function useTeacherAssignments(
   courseId: string | undefined,
   includeDeleted: boolean,
+  options?: { readonly enabled?: boolean | undefined },
 ) {
   const { fetchAssignmentsApi } = usePortalClients();
 
   return useQuery({
     queryKey: assignmentsKey(courseId, includeDeleted),
     queryFn: () => fetchAssignmentsApi(courseId, includeDeleted),
+    enabled: options?.enabled ?? true,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
 }
 
 /** 单份作业详情 key（编辑弹层：名单状态/锁定原因/课程新成员） */
-export const assignmentDetailKey = (id: string) =>
+const assignmentDetailKey = (id: string) =>
   ["teacher", "assignments", "detail", id] as const;
 
 /** 作业详情（T2A.7） */

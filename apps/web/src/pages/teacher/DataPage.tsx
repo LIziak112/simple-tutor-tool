@@ -8,7 +8,7 @@ import { LoadingSkeleton } from "@/components/patterns/LoadingSkeleton";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
-import { usePortalRoutes } from "@/features/runtime/portal-runtime";
+import { usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { useStudents } from "@/features/students/student-queries";
 import {
   AttemptListFilters,
@@ -33,16 +33,18 @@ import {
 import { StatsViewSwitcher } from "./StatsViewSwitcher";
 
 function ViewSwitcher({
+  modes,
   view,
   onViewChange,
 }: {
+  modes: readonly AttemptViewMode[];
   view: AttemptViewMode;
   onViewChange: (view: AttemptViewMode) => void;
 }) {
   return (
     <fieldset className="inline-flex w-fit flex-wrap items-center gap-0.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-sunken)] p-0.5">
       <legend className="sr-only">分组视图</legend>
-      {(Object.keys(VIEW_MODE_LABELS) as AttemptViewMode[]).map((mode) => {
+      {modes.map((mode) => {
         const active = mode === view;
         return (
           <Button
@@ -66,14 +68,28 @@ function ViewSwitcher({
 }
 
 export function DataPage() {
-  const routes = usePortalRoutes();
+  const { portal, accountKind, capabilitiesFor, routes } = usePortalRuntime();
+  const effectiveKind =
+    accountKind ?? (portal === "personal" ? "personal" : "class");
+  const caps = capabilitiesFor("teacher", effectiveKind);
   const [searchParams, setSearchParams] = useSearchParams();
   const state = useMemo(
     () => parseAttemptListUrl(searchParams),
     [searchParams],
   );
+  const allowedModes = useMemo<readonly AttemptViewMode[]>(
+    () => [
+      "course",
+      ...(caps.assignments ? (["assignment"] as const) : []),
+      ...(caps.members ? (["student"] as const) : []),
+    ],
+    [caps.assignments, caps.members],
+  );
+  const effectiveView: AttemptViewMode = allowedModes.includes(state.view)
+    ? state.view
+    : "course";
 
-  const studentsQuery = useStudents(true);
+  const studentsQuery = useStudents(true, { enabled: caps.members });
   const attemptsQuery = useTeacherAttempts(
     attemptListApiParams(state, ATTEMPT_PAGE_SIZE),
   );
@@ -131,15 +147,22 @@ export function DataPage() {
       <AttemptListFilters
         state={state}
         students={studentsQuery.data?.students ?? []}
+        showAssignments={caps.assignments}
+        showStudents={caps.members}
         onPatch={applyPatch}
         onReset={resetFilters}
       />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <ViewSwitcher
-          view={state.view}
-          onViewChange={(view) => applyPatch({ view })}
-        />
+        {allowedModes.length > 1 ? (
+          <ViewSwitcher
+            modes={allowedModes}
+            view={effectiveView}
+            onViewChange={(view) => applyPatch({ view })}
+          />
+        ) : (
+          <span />
+        )}
         {attemptsQuery.data !== undefined && attemptsQuery.data.total > 0 && (
           <p className="text-xs text-muted-foreground tabular-nums">
             当前匹配 {attemptsQuery.data.total} 条作答记录
@@ -177,7 +200,7 @@ export function DataPage() {
         ) : (
           <AttemptGroupedList
             attempts={attemptsQuery.data.attempts}
-            view={state.view}
+            view={effectiveView}
           />
         )
       ) : null}
