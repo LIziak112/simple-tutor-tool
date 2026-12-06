@@ -168,9 +168,17 @@ async function assembleDagNodes(spec, opts) {
     );
   }
   if (spec.runVitest) nodes.push(buildVitestNode(opts.cwd, budget, opts, spec));
+  let e2eNode = null;
   if (spec.e2eMode !== 'none') {
-    const e2eNode = buildE2eNode(opts.cwd, budget, opts, e2eContract, spec.e2eMode === 'targeted' ? spec.e2eFiles : null);
+    e2eNode = buildE2eNode(opts.cwd, budget, opts, e2eContract, spec.e2eMode === 'targeted' ? spec.e2eFiles : null);
     if (e2eNode) nodes.push(e2eNode);
+  }
+  const e2eNeedsWebDist =
+    Boolean(e2eNode) &&
+    !fs.existsSync(path.join(opts.cwd, 'apps', 'web', 'dist', 'index.html')) &&
+    (spec.e2eMode === 'all' || (spec.e2eFiles ?? []).includes('tests/e2e/backend-surface-pr236.test.mjs'));
+  if (e2eNeedsWebDist) {
+    e2eNode.deps = [...new Set([...e2eNode.deps, 'web-build'])];
   }
   if (spec.runUnit) {
     nodes.push(
@@ -180,14 +188,16 @@ async function assembleDagNodes(spec, opts) {
       ]),
     );
   }
-  if (spec.runBrowser) {
+  if (spec.runBrowser || e2eNeedsWebDist) {
     const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    nodes.push(
-      makeNode('web-build', 3, 20, budget.halfSlots, ['fast-build'], npmCmd, ['run', 'build', '--workspace', 'web']),
-      makeNode('test:browser', 3, 21, budget.halfSlots, ['fast-build', 'web-build'], process.execPath, [
-        path.join(opts.cwd, 'scripts', 'run-browser-suite.mjs'),
-      ]),
-    );
+    nodes.push(makeNode('web-build', 3, 20, budget.halfSlots, ['fast-build'], npmCmd, ['run', 'build', '--workspace', 'web']));
+    if (spec.runBrowser) {
+      nodes.push(
+        makeNode('test:browser', 3, 21, budget.halfSlots, ['fast-build', 'web-build'], process.execPath, [
+          path.join(opts.cwd, 'scripts', 'run-browser-suite.mjs'),
+        ]),
+      );
+    }
   }
   return { nodes, budget };
 }

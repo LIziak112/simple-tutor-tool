@@ -9,8 +9,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BUILD_TARGETS, runFastBuild } from '../../scripts/fast-build.mjs';
 import {
   cleanupWorktree,
+  parseWorktreeArgs,
   prepareWarmWorktree,
   resolveWorktreeLockPath,
+  seedWarmBuildArtifacts,
   withWorktreeOpLock,
 } from '../../scripts/prepare-worktree.mjs';
 import { BROWSER_OWNED_E2E_FILES, discoverNonBrowserE2eFiles } from '../../scripts/run-e2e-nobuild.mjs';
@@ -567,11 +569,27 @@ test('Check 6: workspace RegExp aliases run real cross-package vitest related (1
   const { nodes: fullNodes } = await buildFullDagNodes({ cwd: REPO_ROOT, withBrowser: false, bail: true, cleanBuild: false, concurrency: 2 });
   assert.deepEqual(fullNodes.find((n) => n.id === 'fast-typecheck')?.deps, ['fast-build']);
   assert.deepEqual(fullNodes.find((n) => n.id === 'test:gates')?.deps, ['fast-build']);
+  assert.equal(fullNodes.some((n) => n.id === 'web-build'), false);
+  assert.deepEqual(fullNodes.find((n) => n.id === 'test:e2e:nobuild')?.deps, ['fast-build']);
   const scFullNode = fullNodes.find((n) => n.id === 'gate:statechart');
   assert.ok(scFullNode, 'buildFullDagNodes must mount gate:statechart');
   assert.equal(scFullNode.tier, 0);
   assert.equal(scFullNode.slots, 1);
   assert.deepEqual(scFullNode.deps, []);
+
+  const coldDagRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-cold-dag-'));
+  t.after(() => fs.rmSync(coldDagRoot, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(coldDagRoot, 'tests', 'e2e'), { recursive: true });
+  fs.mkdirSync(path.join(coldDagRoot, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(coldDagRoot, 'tests', 'e2e', 'backend-surface-pr236.test.mjs'), '// stub\n');
+  fs.writeFileSync(path.join(coldDagRoot, 'scripts', 'run-e2e-nobuild.mjs'), 'export const stub = true;\n');
+  const { nodes: coldNodes } = await buildChangedDagNodes(
+    planChangedVerification(['tests/e2e/backend-surface-pr236.test.mjs']),
+    { cwd: coldDagRoot, bail: true, concurrency: 2 },
+  );
+  assert.equal(coldNodes.some((n) => n.id === 'web-build'), true);
+  assert.equal(coldNodes.some((n) => n.id === 'test:browser'), false);
+  assert.deepEqual(coldNodes.find((n) => n.id === 'test:e2e:nobuild')?.deps, ['fast-build', 'web-build']);
 
   const streamRes = await executeDag([
     { id: 'fast-build', tier: 0, priority: 0, slots: 1, deps: [], cmd: process.execPath, args: ['-e', 'setTimeout(()=>process.exit(0), 40)'] },
@@ -713,9 +731,18 @@ test('Check 7: MINI_TARGETS temp Git fixture validates prepare-worktree symlinks
   assert.equal(lockRecovered, 'reclaimed');
   assert.equal(fs.existsSync(lockPath), false);
 
+  assert.equal(parseWorktreeArgs(['--path', '/tmp/wt']).includeWebDist, true);
+  assert.equal(parseWorktreeArgs(['--path', '/tmp/wt', '--include-web-dist']).includeWebDist, true);
+  assert.equal(parseWorktreeArgs(['--path', '/tmp/wt', '--no-web-dist']).includeWebDist, false);
+
   const seedBuild = await runFastBuild({ cwd: srcRepo, targets: MINI_TARGETS, quiet: true });
   assert.equal(seedBuild.ok, true);
   assert.equal(seedBuild.compiledCount, 2);
+
+  fs.mkdirSync(path.join(srcRepo, 'apps/web/dist'), { recursive: true });
+  const emptySeed = seedWarmBuildArtifacts(srcRepo, path.join(fixtureRoot, 'wt-empty-probe'), { targets: [] });
+  assert.equal(emptySeed.seededWebDist, false);
+  fs.writeFileSync(path.join(srcRepo, 'apps/web/dist/index.html'), '<!doctype html><title>fixture</title>\n');
 
   const prep = prepareWarmWorktree({
     sourceRoot: srcRepo,
@@ -726,6 +753,8 @@ test('Check 7: MINI_TARGETS temp Git fixture validates prepare-worktree symlinks
     quiet: true,
   });
   assert.equal(prep.ok, true);
+  assert.equal(prep.seededWebDist, true);
+  assert.equal(fs.existsSync(path.join(wtDir, 'apps/web/dist/index.html')), true);
   assert.equal(
     fs.realpathSync(path.join(wtDir, 'node_modules/@tutor/contract')),
     fs.realpathSync(path.join(wtDir, 'packages/contract')),
@@ -756,8 +785,10 @@ test('Check 7: MINI_TARGETS temp Git fixture validates prepare-worktree symlinks
     branch: 'feat/mini-2',
     baseRef: 'HEAD',
     targets: MINI_TARGETS,
+    includeWebDist: false,
     quiet: true,
   });
+  assert.equal(fs.existsSync(path.join(wtDir2, 'apps/web/dist/index.html')), false);
   const clean1 = cleanupWorktree({ sourceRoot: srcRepo, targetPath: wtDir, quiet: true });
   assert.equal(clean1.prunedFallback, false, 'Successful git worktree remove must not invoke fallback prune');
   assert.equal(fs.existsSync(path.join(wtDir2, 'node_modules/typescript/bin/tsc')), true, '2-hop external symlink must survive intermediate worktree cleanup');

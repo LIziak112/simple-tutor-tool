@@ -4,7 +4,7 @@
  *
  * 1. 基于 `<gitCommonDir>/oc-worktree-op.lock` 串行化 `git worktree` 增删，死 PID 或超时锁通过同目录原子重命名回收。
  * 2. 重写工作区包与 `node_modules/.bin` 内部软链至目标工作树，第三方依赖取 `fs.realpathSync` 防止二跳断链。
- * 3. 预拷热编译 `dist/` 与 `dist/.tsbuildinfo/`，当 `--base` 与源仓 `HEAD` 分叉时清理源码有差异包的残留 `dist/`。
+ * 3. 预拷热编译 `dist/`、`dist/.tsbuildinfo/` 与前端 `apps/web/dist/`，当 `--base` 与源仓 `HEAD` 分叉时清理源码有差异包的残留 `dist/`。
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -129,7 +129,7 @@ export function parseWorktreeArgs(argv) {
     baseRef: 'HEAD',
     seedOnly: false,
     cleanup: false,
-    includeWebDist: false,
+    includeWebDist: true,
     quiet: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -145,6 +145,7 @@ export function parseWorktreeArgs(argv) {
     else if (arg === '--seed-only') opts.seedOnly = true;
     else if (arg === '--cleanup') opts.cleanup = true;
     else if (arg === '--include-web-dist') opts.includeWebDist = true;
+    else if (arg === '--no-web-dist') opts.includeWebDist = false;
     else if (arg === '--quiet') opts.quiet = true;
     else throw new Error(`[worktree:prepare] Unknown argument "${arg}"`);
   }
@@ -335,7 +336,7 @@ function purgeDivergedTargetCaches(sourceRoot, targetRoot, targets) {
   return purgedCount;
 }
 
-export function seedWarmBuildArtifacts(sourceRoot, targetRoot, { includeWebDist = false, targets = BUILD_TARGETS } = {}) {
+export function seedWarmBuildArtifacts(sourceRoot, targetRoot, { includeWebDist = true, targets = BUILD_TARGETS } = {}) {
   let seededTargets = 0;
   for (const target of targets) {
     const srcOut = path.join(sourceRoot, target.outDir);
@@ -358,7 +359,7 @@ export function seedWarmBuildArtifacts(sourceRoot, targetRoot, { includeWebDist 
   let seededWebDist = false;
   if (includeWebDist) {
     const srcWebDist = path.join(sourceRoot, 'apps', 'web', 'dist');
-    if (fs.existsSync(srcWebDist)) {
+    if (fs.existsSync(path.join(srcWebDist, 'index.html'))) {
       const dstWebDist = path.join(targetRoot, 'apps', 'web', 'dist');
       fs.mkdirSync(path.dirname(dstWebDist), { recursive: true });
       fs.cpSync(srcWebDist, dstWebDist, { recursive: true, force: true });

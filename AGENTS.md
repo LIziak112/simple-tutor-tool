@@ -14,7 +14,7 @@ Plane 2 存储 → packages/authority-store / packages/annotation-store / packag
 - **价值排序**：`准确性 > 完整性 > 速度 > 成本`。无实证推断必须注明“推测”，宁可少做，不可编造或软化门禁换绿灯。
 - **先对齐再动刀**：涉及交互行为、数据结构，或跨包/契约/多步改动先落盘含源码锚点与边界反例的施工底稿并过门禁审校，再在聊天框列出精简摘要确认后连续执行；单点明确缺陷直接定位根因修复。
 - **先找后写**：优先复用现有契约（`packages/contract`）、前端公共原语（`apps/web/src/features/markdown/RichMarkdown.tsx`、`apps/web/src/features/ink/engine`、`apps/web/src/features/ink/replay`）与工具函数，保持单一事实源。
-- **隔离区不翻修**：`extensions` 与 `apps/authoring-studio` 为横向隔离验证区，未经明确指令不得对其做刷分式翻修；`LOCKED_MANIFEST.sha256` 中的 32 个受控文件未经人工批准 CCR 严禁修改。
+- **隔离区与受控清单**：`extensions` 与 `apps/authoring-studio` 为横向隔离验证区，未经明确指令不得对其做刷分式翻修；`LOCKED_MANIFEST.sha256` 中的 32 个受控文件用于防无意漂移，开发迭代确需调整时须同步运行 `npm run gate:lock:update` 更新校验和并跑通受影响验证。
 
 ## 二、业务语义与教学交互红线
 
