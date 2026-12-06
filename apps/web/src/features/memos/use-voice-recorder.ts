@@ -28,7 +28,7 @@ const PREFERRED_TYPES = [
   "audio/ogg;codecs=opus",
 ];
 
-export function isVoiceRecordingSupported(): boolean {
+function isVoiceRecordingSupported(): boolean {
   return (
     typeof MediaRecorder !== "undefined" &&
     typeof navigator !== "undefined" &&

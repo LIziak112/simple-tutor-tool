@@ -28,7 +28,7 @@ export interface MdNode {
 }
 
 /** remark-directive 三种指令节点在 mdast 中的 type 值 */
-export const DIRECTIVE_TYPES = [
+const DIRECTIVE_TYPES = [
   "containerDirective",
   "leafDirective",
   "textDirective",
@@ -43,23 +43,6 @@ export type DirectiveNode = MdNode & {
   type: DirectiveNodeType;
   name: string;
 };
-
-/** 结构化校验未知解析产物是否满足最小 MdNode 契约（含递归 children） */
-export function isMdNode(value: unknown): value is MdNode {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "type" in value &&
-    typeof value.type === "string"
-  );
-}
-
-export function expectMdNode(value: unknown): MdNode {
-  if (!isMdNode(value)) {
-    throw new Error("Expected mdast root node with string type");
-  }
-  return value;
-}
 
 /** 该 mdast 节点是否为 remark-directive 产出的指令节点（且带合法指令名） */
 export function isDirectiveNode(node: MdNode): node is DirectiveNode {

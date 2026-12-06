@@ -403,7 +403,7 @@ export class MaterialInkController {
   }
 }
 
-export function useMaterialInkSnapshot(controller: MaterialInkController): MaterialInkSnapshot {
+function useMaterialInkSnapshot(controller: MaterialInkController): MaterialInkSnapshot {
   return useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
 }
 

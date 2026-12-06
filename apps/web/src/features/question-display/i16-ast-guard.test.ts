@@ -295,22 +295,11 @@ interface BaselineEntry {
 }
 
 /**
- * C. choice/multi 视图内选项集合提取单源：optionPickedOf /
- * optionCorrectOf 是三宿主（ResultOptions / DetailOptions /
- * WrongOptions）共用实现（§9.2 调整 10），对联合答案/参考做收窄是
- * 其职责本体，属登记表项内部、不是散落在业务宿主的分支。
+ * C. choice/multi 视图内选项集合提取单源：optionCorrectOf 是宿主共用实现
+ * （§9.2 调整 10），对联合参考答案做收窄是其职责本体，属登记表项内部、
+ * 不是散落在业务宿主的分支。
  */
 const CHOICE_VIEW_NARROW: readonly BaselineEntry[] = [
-  {
-    file: "apps/web/src/features/question-display/views/choice-comparison.tsx",
-    snippet: 'answer.kind === "choice"',
-    count: 1,
-  },
-  {
-    file: "apps/web/src/features/question-display/views/choice-comparison.tsx",
-    snippet: 'answer.kind === "multi"',
-    count: 1,
-  },
   {
     file: "apps/web/src/features/question-display/views/choice-comparison.tsx",
     snippet: 'answers.kind === "choice"',
@@ -337,15 +326,6 @@ const HOST_STANDALONE_INPUT_NARROW: readonly BaselineEntry[] = [];
  * kind="choice" 表示「让学生选择如何继续」的对话框语义——守护按字面量
  * 保守捕获，白名单理由即其非答案 kind 的澄清；「choice」误伤实例正是
  * §11.2 要求 AST 判别而不能裸文本匹配的原因之一。
- * 出处如实说明（§6.3 D 只点名 PracticeQuestionSubmit 与
- * LessonQuestionCard 两文件，非四文件）：PracticeQuestionSubmit ×2、
- * LessonQuestionCard ×2 直接对应 §6.3 D 在册分支；AttemptSessionDialogs
- * notePrep 是 §9.3.7 轻量守护校准记载的对话框态，随 session-front 纯重构
- * 从 AttemptSession 搬至弹层组件，原片段与次数不变；
- * use-submit-evidence-confirm ×3 是该状态机经 8ec59d5b「证据确认状态机
- * 单源」从 PracticeQuestionSubmit 抽出的单源落点（决策记录此前无此
- * 文件名），执行时逐条亲核为 idle/preparing/choice/error 对话框态联合
- * 后如实收录——非 §6.3 表内既有行。
  */
 const DIALOG_STATE_NARROW: readonly BaselineEntry[] = [];
 

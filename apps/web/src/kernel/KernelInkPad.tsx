@@ -26,7 +26,7 @@ import { useKernelInkPreferences } from './use-kernel-ink-preferences.js';
 export { drawInkStrokesOnCanvas } from '@/features/ink/engine/canvas-stroke';
 export { serializeKernelInkDoc, type KernelInkDoc } from '@tutor/contract';
 
-export const INK_COLORS = [
+const INK_COLORS = [
   { hex: '#1C1B1A', label: '墨黑' },
   { hex: '#1D4ED8', label: '靛蓝' },
   { hex: '#B91C1C', label: '朱红' },

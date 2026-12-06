@@ -38,7 +38,7 @@ import {
 } from "./memo-outbox";
 
 /** 随笔列表的 react-query key（页面与随手记浮层共用，补传成功后统一失效） */
-export const MEMO_LIST_KEY = ["student", "memos"] as const;
+const MEMO_LIST_KEY = ["student", "memos"] as const;
 
 /**
  * 随笔列表（模块 5 第一步）：本机待传条目置顶（灰底、带「待补传 / 上传失败」，失败的

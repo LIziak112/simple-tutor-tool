@@ -42,7 +42,7 @@ export const OPTION_CARD_TYPES = new Set([
   'choice', 'single-choice', 'multi', 'multi-choice', 'multiple-choice',
 ]);
 
-export const FEEDBACK_ASSET_LABELS: Readonly<Record<string, string>> = {
+const FEEDBACK_ASSET_LABELS: Readonly<Record<string, string>> = {
   answer: '参考答案', answers: '参考答案', correctAnswer: '参考答案', referenceAnswer: '参考答案',
   solution: '参考解析', explanation: '思路解析', hint: '思路提示', teacherComment: '老师评语',
 };
