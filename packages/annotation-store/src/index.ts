@@ -40,7 +40,6 @@ CREATE INDEX IF NOT EXISTS idx_hann_run ON historical_node_annotations(namespace
 CREATE INDEX IF NOT EXISTS idx_hann_learner ON historical_node_annotations(namespace_id, learner_opaque_id, origin_erasure_seq);
 
 -- Bounded idempotency window: retains ONLY the most recent successful mutation per scope_key.
--- A/A => saved_replayed; same key + different payload => idempotency_conflict; A/B/A => revision_conflict.
 CREATE TABLE IF NOT EXISTS annotation_idempotency (
   scope_key TEXT PRIMARY KEY,
   last_mutation_id TEXT NOT NULL,
@@ -111,7 +110,6 @@ export class SqliteAnnotationStore {
     });
 
     return this.runImmediate((db) => {
-      // 1. Check bounded idempotency window (last successful mutation only)
       const idem = db
         .prepare('SELECT last_mutation_id, last_payload_hash, last_revision FROM annotation_idempotency WHERE scope_key = ?')
         .get(input.scopeKey) as
@@ -125,7 +123,6 @@ export class SqliteAnnotationStore {
         return { status: 'idempotency_conflict' as const };
       }
 
-      // 2. CAS check on expectedRevision
       const existing = db
         .prepare('SELECT revision, payload_schema_version, draft_json FROM node_annotations WHERE scope_key = ?')
         .get(input.scopeKey) as { revision: number; payload_schema_version: number; draft_json: string } | undefined;
@@ -136,7 +133,6 @@ export class SqliteAnnotationStore {
       }
 
       const nextRev = currentRev + 1;
-      // Mutation identity belongs to the original request. Merge only after CAS succeeds.
       const merged = existing && input.mergeDraft?.({
         payloadSchemaVersion: existing.payload_schema_version,
         draft: JSON.parse(existing.draft_json),
@@ -165,7 +161,6 @@ export class SqliteAnnotationStore {
         input.nowMs
       );
 
-      // Slide bounded idempotency window to this mutation (evicting prior mutationId)
       db.prepare(
         `INSERT INTO annotation_idempotency (scope_key, last_mutation_id, last_payload_hash, last_revision)
          VALUES (?, ?, ?, ?)
@@ -231,12 +226,11 @@ export class SqliteAnnotationStore {
     this.db.exec(`VACUUM INTO '${targetPath.replace(/'/g, "''")}'`);
   }
 
-  /** Continuous integration into ProductRecoveryCoordinator (Step 3 mandatory rule). */
+  /** Continuous integration into ProductRecoveryCoordinator. */
   asRecoveryParticipant(backupResolver: (backupId: string) => string, resolveRunIds?: (record: ErasureLedgerRecord) => readonly RunId[]): AuthoritativeStoreParticipant {
     return {
       storeId: 'annotation.db',
       restoreFromBackup: (backupId: string) => {
-        // Preparation can fail before mutation; never roll back using an earlier attempt's image.
         this.preRestoreBackupPath = null;
         const src = backupResolver(backupId);
         if (this.dbPath === ':memory:') throw new Error('Cannot file-restore in-memory annotation.db');
@@ -253,11 +247,16 @@ export class SqliteAnnotationStore {
       },
       rollbackRestore: () => {
         if (!this.preRestoreBackupPath) return;
-        if (!fs.existsSync(this.preRestoreBackupPath)) throw new Error('Annotation rollback snapshot is missing.');
+        const rollbackPath = this.preRestoreBackupPath;
+        if (!fs.existsSync(rollbackPath)) throw new Error('Annotation rollback snapshot is missing.');
         this.db.close();
-        fs.copyFileSync(this.preRestoreBackupPath, this.dbPath);
+        for (const sfx of ['-wal', '-shm']) {
+          if (fs.existsSync(`${this.dbPath}${sfx}`)) fs.rmSync(`${this.dbPath}${sfx}`, { force: true });
+        }
+        fs.copyFileSync(rollbackPath, this.dbPath);
         this.db = new Database(this.dbPath);
         this.db.exec(SCHEMA_SQL);
+        fs.rmSync(rollbackPath, { force: true });
         this.preRestoreBackupPath = null;
       },
       forceApplyErasure: (record: ErasureLedgerRecord) => {
@@ -268,5 +267,9 @@ export class SqliteAnnotationStore {
 
   close(): void {
     if (this.db.open) this.db.close();
+    if (this.preRestoreBackupPath && fs.existsSync(this.preRestoreBackupPath)) {
+      fs.rmSync(this.preRestoreBackupPath, { force: true });
+    }
+    this.preRestoreBackupPath = null;
   }
 }

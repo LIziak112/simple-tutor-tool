@@ -14,14 +14,23 @@ import {
   type ActorContext,
   type ArtifactDriver,
   type Clock,
+  type CohortId,
   type DeliveryFact,
   type EvaluatorDriver,
+  type HostAnchor,
   type KernelCommand,
   type NamespaceId,
+  type NodeId,
+  type OperationId,
+  type PolicyBundle,
   type PrincipalId,
   type Result,
   type RunId,
   type SlotId,
+  type SpecDocument,
+  type SpecId,
+  type SpecVersion,
+  type StartRunSpecInput,
   type TelemetryEventInput,
 } from '@learning-kernel/core';
 import { DefaultGuard, PersistentSqliteKernel } from '@learning-kernel/runtime';
@@ -293,7 +302,6 @@ export class OwnClassKernelApp {
       });
     }
     if (!this.allowInsecureDevHeaderAuth) {
-      // Fail-closed: no sessionStore and dev header auth not explicitly opted in
       return null;
     }
     const role = req.headers['x-role'];
@@ -374,22 +382,30 @@ export class OwnClassKernelApp {
         if (req.method === 'POST' && url.pathname === '/api/kernel/runs') {
           const bodyRes = await readBody();
           if (!bodyRes.ok) return sendJson(bodyRes.status, { ok: false, error: { code: 'VALIDATION_FAILED', message: bodyRes.message, retryable: false } });
-          const b = bodyRes.data;
+          const parsedStart = parseStartRunBody(bodyRes.data);
+          if (!parsedStart) {
+            return sendJson(400, {
+              ok: false,
+              error: { code: 'VALIDATION_FAILED', message: 'Invalid startRun payload.', retryable: false },
+            });
+          }
           const out = await this.kernel.startRun({
             actor,
-            operationId: b['operationId'] as Parameters<PersistentSqliteKernel['startRun']>[0]['operationId'],
-            spec: b['spec'] as Parameters<PersistentSqliteKernel['startRun']>[0]['spec'],
-            ...(b['policyOverrides'] !== undefined ? { policyOverrides: b['policyOverrides'] as NonNullable<Parameters<PersistentSqliteKernel['startRun']>[0]['policyOverrides']> } : {}),
-            ...(b['cohortId'] !== undefined ? { cohortId: b['cohortId'] as NonNullable<Parameters<PersistentSqliteKernel['startRun']>[0]['cohortId']> } : {}),
-            ...(b['hostAnchor'] !== undefined ? { hostAnchor: b['hostAnchor'] as NonNullable<Parameters<PersistentSqliteKernel['startRun']>[0]['hostAnchor']> } : {}),
+            ...parsedStart,
           });
           return sendJson(out.ok ? 200 : 400, out);
         }
         const cmdMatch = /^\/api\/kernel\/runs\/([^/]+)\/commands$/.exec(url.pathname);
         if (req.method === 'POST' && cmdMatch) {
+          const urlRunId = safeDecodeUriSegment(cmdMatch[1]!);
+          if (urlRunId === null) {
+            return sendJson(400, {
+              ok: false,
+              error: { code: 'VALIDATION_FAILED', message: 'Malformed runId URL parameter.', retryable: false },
+            });
+          }
           const bodyRes = await readBody();
           if (!bodyRes.ok) return sendJson(bodyRes.status, { ok: false, error: { code: 'VALIDATION_FAILED', message: bodyRes.message, retryable: false } });
-          const urlRunId = decodeURIComponent(cmdMatch[1]!);
           if (!isValidKernelCommand(bodyRes.data)) {
             return sendJson(400, {
               ok: false,
@@ -411,19 +427,32 @@ export class OwnClassKernelApp {
         }
         const viewMatch = /^\/api\/kernel\/runs\/([^/]+)\/view$/.exec(url.pathname);
         if (req.method === 'GET' && viewMatch) {
-          const out = await this.kernel.engine.getView(actor, decodeURIComponent(viewMatch[1]!) as RunId);
+          const urlRunId = safeDecodeUriSegment(viewMatch[1]!);
+          if (urlRunId === null) {
+            return sendJson(400, {
+              ok: false,
+              error: { code: 'VALIDATION_FAILED', message: 'Malformed runId URL parameter.', retryable: false },
+            });
+          }
+          const out = await this.kernel.engine.getView(actor, urlRunId as RunId);
           return sendJson(out.ok ? 200 : 403, out);
         }
         if (req.method === 'POST' && url.pathname === '/api/kernel/telemetry') {
           const bodyRes = await readBody();
           if (!bodyRes.ok) return sendJson(bodyRes.status, { ok: false, error: { code: 'VALIDATION_FAILED', message: bodyRes.message, retryable: false } });
-          const out = await this.kernel.recordTelemetry(actor, (bodyRes.data['events'] ?? []) as readonly TelemetryEventInput[]);
+          const events = parseTelemetryEvents(bodyRes.data['events']);
+          if (!events) {
+            return sendJson(400, {
+              ok: false,
+              error: { code: 'VALIDATION_FAILED', message: 'Invalid telemetry events payload.', retryable: false },
+            });
+          }
+          const out = await this.kernel.recordTelemetry(actor, events);
           return sendJson(out.ok ? 200 : 400, out);
         }
 
         return sendJson(404, { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Route not found', retryable: false } });
       } catch {
-        // Opaque 500 error: never leak internal stack traces or filesystem paths
         return sendJson(500, { ok: false, error: { code: 'INTERNAL_ERROR', message: 'Internal server error.', retryable: true } });
       }
     });
@@ -431,6 +460,14 @@ export class OwnClassKernelApp {
 
   close(): void {
     this.kernel.close();
+  }
+}
+
+function safeDecodeUriSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
   }
 }
 
@@ -452,6 +489,102 @@ function isNonNegInt(v: unknown): v is number {
 
 function isPosInt(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && v > 0;
+}
+
+function isHostAnchor(v: unknown): v is HostAnchor {
+  return (
+    isPlainObject(v) &&
+    isNonEmptyString(v['containerType']) &&
+    isNonEmptyString(v['containerId']) &&
+    (v['meta'] === undefined || isPlainObject(v['meta']))
+  );
+}
+
+function isSpecDocumentShape(v: unknown): v is SpecDocument {
+  return (
+    isPlainObject(v) &&
+    isPosInt(v['schemaVersion']) &&
+    isKernelId(v['namespaceId']) &&
+    isNonEmptyString(v['specId']) &&
+    isNonEmptyString(v['version']) &&
+    Array.isArray(v['nodes']) &&
+    isPlainObject(v['defaultPolicies'])
+  );
+}
+
+function parseStartRunBody(value: Record<string, unknown>): {
+  readonly operationId: OperationId;
+  readonly spec: StartRunSpecInput;
+  readonly policyOverrides?: Partial<PolicyBundle>;
+  readonly cohortId?: CohortId;
+  readonly hostAnchor?: HostAnchor;
+} | null {
+  if (!isKernelId(value['operationId']) || !isPlainObject(value['spec'])) {
+    return null;
+  }
+  const rawSpec = value['spec'];
+  let spec: StartRunSpecInput;
+  if (rawSpec['kind'] === 'registered') {
+    if (!isNonEmptyString(rawSpec['specId']) || !isNonEmptyString(rawSpec['specVersion'])) {
+      return null;
+    }
+    spec = {
+      kind: 'registered',
+      specId: rawSpec['specId'] as SpecId,
+      specVersion: rawSpec['specVersion'] as SpecVersion,
+    };
+  } else if (rawSpec['kind'] === 'ad_hoc') {
+    if (!isSpecDocumentShape(rawSpec['document'])) {
+      return null;
+    }
+    spec = {
+      kind: 'ad_hoc',
+      document: rawSpec['document'],
+    };
+  } else {
+    return null;
+  }
+
+  const cohortId = value['cohortId'];
+  if (cohortId !== undefined && !isKernelId(cohortId)) return null;
+  const policyOverrides = value['policyOverrides'];
+  if (policyOverrides !== undefined && !isPlainObject(policyOverrides)) return null;
+  const hostAnchor = value['hostAnchor'];
+  if (hostAnchor !== undefined && !isHostAnchor(hostAnchor)) return null;
+
+  return {
+    operationId: value['operationId'] as OperationId,
+    spec,
+    ...(policyOverrides !== undefined ? { policyOverrides: policyOverrides as Partial<PolicyBundle> } : {}),
+    ...(cohortId !== undefined ? { cohortId: cohortId as CohortId } : {}),
+    ...(hostAnchor !== undefined ? { hostAnchor } : {}),
+  };
+}
+
+function parseTelemetryEvents(raw: unknown): readonly TelemetryEventInput[] | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const out: TelemetryEventInput[] = [];
+  for (const item of raw) {
+    if (
+      !isPlainObject(item) ||
+      !isKernelId(item['runId']) ||
+      !isNonEmptyString(item['eventType']) ||
+      !isNonEmptyString(item['clientAt']) ||
+      (item['nodeId'] !== undefined && !isKernelId(item['nodeId'])) ||
+      !isPlainObject(item['payload'])
+    ) {
+      return null;
+    }
+    out.push({
+      runId: item['runId'] as RunId,
+      ...(item['nodeId'] !== undefined ? { nodeId: item['nodeId'] as NodeId } : {}),
+      eventType: item['eventType'],
+      clientAt: item['clientAt'],
+      payload: item['payload'],
+    });
+  }
+  return out;
 }
 
 function isValidDirectPayload(p: unknown): p is Record<string, unknown> {
@@ -594,5 +727,5 @@ function isValidKernelCommand(value: Record<string, unknown>): value is Record<s
     }
     default:
       return false;
-  }
+    }
 }

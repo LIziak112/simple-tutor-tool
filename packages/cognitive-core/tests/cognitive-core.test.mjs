@@ -419,3 +419,54 @@ test('V-12 & V-17: ITT denominator stays 100 across restore (100 assigned / 60 s
   assert.equal(badTrail.success, false);
   cog.close();
 });
+
+test('listChatTranscriptRecords treats underscore and percent characters in prefix as literals and cleans up rollback snapshot', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-cog-like-'));
+  const dbPath = path.join(dir, 'cognitive.db');
+  const backupPath = path.join(dir, 'cognitive-snap.db');
+  const store = new SqliteCognitiveStore(dbPath);
+  t.after(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  store.saveChatTranscript({
+    transcriptId: 'task_1',
+    namespaceId: 'default',
+    learnerOpaqueId: 'opq_1',
+    originErasureSeq: 1,
+    content: { n: 1 },
+    createdAt: '2026-11-28T00:00:01Z',
+  });
+  store.saveChatTranscript({
+    transcriptId: 'taskX1',
+    namespaceId: 'default',
+    learnerOpaqueId: 'opq_1',
+    originErasureSeq: 1,
+    content: { n: 2 },
+    createdAt: '2026-11-28T00:00:02Z',
+  });
+  store.saveChatTranscript({
+    transcriptId: '%literal_1',
+    namespaceId: 'default',
+    learnerOpaqueId: 'opq_1',
+    originErasureSeq: 1,
+    content: { n: 3 },
+    createdAt: '2026-11-28T00:00:03Z',
+  });
+
+  assert.deepEqual(
+    store.listChatTranscriptRecords('default', 'opq_1', 'task_').map((r) => r.transcriptId),
+    ['task_1'],
+  );
+  assert.deepEqual(
+    store.listChatTranscriptRecords('default', 'opq_1', '%').map((r) => r.transcriptId),
+    ['%literal_1'],
+  );
+
+  store.backupToFile(backupPath);
+  const participant = store.asAuthoritativeRecoveryParticipant(() => backupPath);
+  participant.restoreFromBackup('bk_snap', 2);
+  participant.rollbackRestore();
+  assert.equal(fs.existsSync(`${dbPath}.pre-restore.bak`), false);
+});

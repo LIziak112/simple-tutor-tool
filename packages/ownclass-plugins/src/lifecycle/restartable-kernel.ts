@@ -1,7 +1,6 @@
 /**
- * Stage 2B: Restartable Kernel Handle (OwnClass T4.5 Backup & Restore Compatibility)
+ * Restartable Kernel Handle (Backup & Restore Compatibility)
  *
- * Hardened (H-2):
  * - `backupToFile` VACUUMs into a sibling temp file, then atomically renames over targetBackupPath.
  * - `restoreFromFile` validates backup integrity read-only BEFORE closing active DB, saves a
  *   `.pre-restore.bak` rollback snapshot, atomically swaps via rename, and auto-rolls back on error.
@@ -58,7 +57,6 @@ export class RestartableOwnClassKernel {
       throw new Error(`Backup file not found: ${backupFilePath}`);
     }
 
-    // 1. Preflight read-only integrity check BEFORE touching live DB
     let probe: Database.Database | undefined;
     try {
       probe = new Database(backupFilePath, { readonly: true, fileMustExist: true });
@@ -70,7 +68,6 @@ export class RestartableOwnClassKernel {
       probe?.close();
     }
 
-    // 2. Save rollback snapshot of live DB before closing
     const source = sqliteFilePath(this.options.databasePath);
     const rollbackPath = `${source}.pre-restore.bak`;
     const stagingPath = `${source}.restore-stage`;
@@ -89,9 +86,12 @@ export class RestartableOwnClassKernel {
       this.generation += 1;
       if (fs.existsSync(rollbackPath)) fs.rmSync(rollbackPath, { force: true });
     } catch (err) {
-      // Automatic rollback to pre-restore snapshot
       if (fs.existsSync(stagingPath)) fs.rmSync(stagingPath, { force: true });
       if (fs.existsSync(rollbackPath)) {
+        for (const suffix of ['-wal', '-shm']) {
+          const sidecar = `${source}${suffix}`;
+          if (fs.existsSync(sidecar)) fs.rmSync(sidecar, { force: true });
+        }
         fs.copyFileSync(rollbackPath, source);
         this.current = new OwnClassKernelApp(this.options);
         fs.rmSync(rollbackPath, { force: true });

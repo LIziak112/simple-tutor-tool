@@ -120,12 +120,17 @@ CREATE INDEX IF NOT EXISTS idx_tool_incarnation
   ON tool_invocation_consumptions(restore_incarnation, status);
 
 CREATE TABLE IF NOT EXISTS run_erasure_origins (
-  run_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
   namespace_id TEXT NOT NULL,
   learner_opaque_id TEXT NOT NULL,
   origin_erasure_seq INTEGER NOT NULL,
-  created_at_ms INTEGER NOT NULL
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (namespace_id, run_id)
 );
+CREATE INDEX IF NOT EXISTS idx_run_origins_ns_learner
+  ON run_erasure_origins(namespace_id, learner_opaque_id);
+CREATE INDEX IF NOT EXISTS idx_run_origins_run_id
+  ON run_erasure_origins(run_id);
 
 CREATE TABLE IF NOT EXISTS erased_subject_owners (
   namespace_id TEXT NOT NULL,
@@ -137,23 +142,60 @@ CREATE TABLE IF NOT EXISTS erased_subject_owners (
 
 export class SqliteAuthorityStore {
   public readonly dbPath: string;
+  private readonly nowMs: () => number;
   private db: Database.Database | null;
 
   constructor(dbPath: string, nowMs = () => Date.now()) {
     this.dbPath = dbPath;
+    this.nowMs = nowMs;
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
     }
     this.db = new Database(dbPath);
     this.db.exec(SCHEMA_SQL);
+    this.ensureCompositeRunOriginsPk();
     const existing = this.db.prepare('SELECT MAX(incarnation) AS m FROM restore_incarnations').get() as {
       m: number | null;
     };
     if (!existing.m) {
       this.db
         .prepare('INSERT INTO restore_incarnations (backup_id, created_at_ms) VALUES (?, ?)')
-        .run('initial', nowMs());
+        .run('initial', this.nowMs());
     }
+  }
+
+  private ensureCompositeRunOriginsPk(): void {
+    const db = this.requireDb();
+    const cols = db.pragma('table_info(run_erasure_origins)') as { name: string; pk: number }[];
+    const pkCols = cols
+      .filter((col) => col.pk > 0)
+      .sort((a, b) => a.pk - b.pk)
+      .map((col) => col.name);
+    if (pkCols.length === 2 && pkCols[0] === 'namespace_id' && pkCols[1] === 'run_id') {
+      return;
+    }
+    this.runImmediate((tx) => {
+      tx.exec(`
+        CREATE TABLE run_erasure_origins_migrated (
+          run_id TEXT NOT NULL,
+          namespace_id TEXT NOT NULL,
+          learner_opaque_id TEXT NOT NULL,
+          origin_erasure_seq INTEGER NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          PRIMARY KEY (namespace_id, run_id)
+        );
+        INSERT OR IGNORE INTO run_erasure_origins_migrated
+          (run_id, namespace_id, learner_opaque_id, origin_erasure_seq, created_at_ms)
+        SELECT run_id, namespace_id, learner_opaque_id, origin_erasure_seq, created_at_ms
+        FROM run_erasure_origins;
+        DROP TABLE run_erasure_origins;
+        ALTER TABLE run_erasure_origins_migrated RENAME TO run_erasure_origins;
+        CREATE INDEX IF NOT EXISTS idx_run_origins_ns_learner
+          ON run_erasure_origins(namespace_id, learner_opaque_id);
+        CREATE INDEX IF NOT EXISTS idx_run_origins_run_id
+          ON run_erasure_origins(run_id);
+      `);
+    });
   }
 
   private requireDb(): Database.Database {
@@ -235,7 +277,7 @@ export class SqliteAuthorityStore {
     return Math.max(row.s1, row.s2);
   }
 
-  /** P0-2: Permanently stamp a Run's immutable originErasureSeq at creation time (never computed dynamically at read time). */
+  /** Permanently stamp a Run's immutable originErasureSeq at creation time within its namespace. */
   recordRunOriginErasureSeq(input: {
     readonly runId: RunId;
     readonly namespaceId: NamespaceId;
@@ -244,8 +286,8 @@ export class SqliteAuthorityStore {
   }): number {
     return this.runImmediate((db) => {
       const existing = db
-        .prepare('SELECT origin_erasure_seq FROM run_erasure_origins WHERE run_id = ?')
-        .get(input.runId) as { origin_erasure_seq: number } | undefined;
+        .prepare('SELECT origin_erasure_seq FROM run_erasure_origins WHERE namespace_id = ? AND run_id = ?')
+        .get(input.namespaceId, input.runId) as { origin_erasure_seq: number } | undefined;
       if (existing) return existing.origin_erasure_seq;
       const maxRow = db
         .prepare('SELECT COALESCE(MAX(erasure_seq), 0) AS s1, COALESCE(MAX(erased_through_seq), 0) AS s2 FROM erasure_ledger')
@@ -254,16 +296,23 @@ export class SqliteAuthorityStore {
       db.prepare(
         `INSERT INTO run_erasure_origins (run_id, namespace_id, learner_opaque_id, origin_erasure_seq, created_at_ms)
          VALUES (?, ?, ?, ?, ?)`
-      ).run(input.runId, input.namespaceId, input.learnerOpaqueId, originSeq, input.nowMs ?? Date.now());
+      ).run(input.runId, input.namespaceId, input.learnerOpaqueId, originSeq, input.nowMs ?? this.nowMs());
       return originSeq;
     });
   }
 
-  getRunOriginErasureSeq(runId: RunId): number | undefined {
-    const row = this.requireDb()
-      .prepare('SELECT origin_erasure_seq FROM run_erasure_origins WHERE run_id = ?')
-      .get(runId) as { origin_erasure_seq: number } | undefined;
-    return row?.origin_erasure_seq;
+  getRunOriginErasureSeq(runId: RunId, namespaceId?: NamespaceId): number | undefined {
+    const db = this.requireDb();
+    const row = (
+      namespaceId !== undefined
+        ? db
+            .prepare('SELECT origin_erasure_seq FROM run_erasure_origins WHERE namespace_id = ? AND run_id = ?')
+            .get(namespaceId, runId)
+        : db
+            .prepare('SELECT MIN(origin_erasure_seq) AS origin_erasure_seq FROM run_erasure_origins WHERE run_id = ?')
+            .get(runId)
+    ) as { origin_erasure_seq: number | null } | undefined;
+    return typeof row?.origin_erasure_seq === 'number' ? row.origin_erasure_seq : undefined;
   }
 
   rememberErasedSubjectOwner(namespaceId: NamespaceId, learnerOpaqueId: ActorOpaqueId, ownerKeyHash: string): void {
@@ -328,7 +377,7 @@ export class SqliteAuthorityStore {
   }
 
   /**
-   * P-A2: Atomically checks erasure ledger and registers 4-tuple (ns, runId, learnerOpaqueId, generationSeq).
+   * Atomically checks erasure ledger and registers 4-tuple (ns, runId, learnerOpaqueId, generationSeq).
    * Fail-closed when authority.db is unavailable.
    */
   grantReplicaAccess(input: {
@@ -343,7 +392,6 @@ export class SqliteAuthorityStore {
     | { readonly granted: false; readonly reason: 'SCOPE_ALREADY_ERASED' | 'AUTHORITY_UNAVAILABLE' } {
     try {
       return this.runImmediate((db) => {
-        // Check subject-level erasure covering this generationSeq
         const subjectErased = db
           .prepare(
             `SELECT 1 FROM erasure_ledger
@@ -356,7 +404,6 @@ export class SqliteAuthorityStore {
           return { granted: false as const, reason: 'SCOPE_ALREADY_ERASED' as const };
         }
 
-        // Check run-level erasure if requesting a run replica
         if (input.runId) {
           const runErased = db
             .prepare(
@@ -392,7 +439,7 @@ export class SqliteAuthorityStore {
   }
 
   /**
-   * P-A2: Sole monotonic issuer of erasureSeq.
+   * Sole monotonic issuer of erasureSeq.
    * For scope='subject', RequiredParticipants unions direct learner replicas AND all child Run replicas <= erasedThroughSeq.
    * For scope='run', RequiredParticipants filters ONLY run_id = scope.runId (never touching sibling runs).
    */
@@ -421,7 +468,6 @@ export class SqliteAuthorityStore {
 
       const participantSet = new Set<string>(input.baselineParticipants ?? []);
       if (input.scope.scope === 'subject') {
-        // Includes BOTH direct learner replicas (run_id IS NULL) AND all child Run replicas (run_id IS NOT NULL)
         const rows = db
           .prepare(
             `SELECT DISTINCT participant_id FROM replica_registry
@@ -539,7 +585,7 @@ export class SqliteAuthorityStore {
   }
 
   /**
-   * P-A5: Prepare a single-use confirmed tool invocation bound to current restoreIncarnation.
+   * Prepare a single-use confirmed tool invocation bound to current restoreIncarnation.
    */
   prepareToolInvocation(input: {
     readonly invocationId: string;
@@ -577,9 +623,6 @@ export class SqliteAuthorityStore {
 
   /**
    * Atomically claims single-use consumption BEFORE external side-effect execution (At-Most-Once).
-   * - Rejects previous incarnation approvals (`invalidated_by_restore`)
-   * - Rejects replays (`already_consumed` or `uncertain_requires_reconcile`)
-   * - Rejects principal/args/tool mismatch or expiry (`denied_or_expired`)
    */
   claimToolInvocation(input: {
     readonly invocationId: string;
@@ -625,7 +668,6 @@ export class SqliteAuthorityStore {
         return { status: 'denied_or_expired' as const };
       }
 
-      // Mark uncertain_requires_reconcile before external call so a crash between DB commit and external response never retries blindly
       db.prepare(
         `UPDATE tool_invocation_consumptions SET status = 'uncertain_requires_reconcile', consumed_at_ms = ? WHERE invocation_id = ?`
       ).run(input.nowMs, input.invocationId);
