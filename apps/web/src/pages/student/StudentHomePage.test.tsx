@@ -4,13 +4,8 @@ import type {
   WrongQuestionCard,
   WrongQuestionsData,
 } from "@tutor/contract";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  fetchStudentAssignmentsApi,
-  fetchStudentCoursesApi,
-  fetchStudentMe,
-  fetchStudentWrongQuestionsApi,
-} from "@/test/api-mock-seam";
+import { beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
+import { testClientServices } from "@/test/portal-fixture";
 import { screen } from "@/test/render-with-portal";
 import { renderWithStudentRoutes } from "@/test/student-routes";
 import StudentHomePage from "./StudentHomePage";
@@ -19,23 +14,19 @@ import StudentHomePage from "./StudentHomePage";
  * 学生首页组件测试（T2A.5 改版 + 2026-10 IA 调整）：待完成作业卡片 +
  * 我的课程卡片（进度条占位）+「按讲义浏览」二级入口 + 错题本概览卡
  * （待复习/已攻克计数 + 去复习入口）；作业/课程/错题本空态、错误态；
- * 首页不再有「我的记录」入口（顶栏导航独占）。API 层 mock。
+ * 首页不再有「我的记录」入口（顶栏导航独占）。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchStudentMe: vi.fn(),
-    fetchStudentAssignmentsApi: vi.fn(),
-    fetchStudentCoursesApi: vi.fn(),
-    fetchStudentWrongQuestionsApi: vi.fn(),
-  };
-});
-
-const mockedAssignments = vi.mocked(fetchStudentAssignmentsApi);
-const mockedCourses = vi.mocked(fetchStudentCoursesApi);
-const mockedWrong = vi.mocked(fetchStudentWrongQuestionsApi);
+let mockedMe: MockInstance<typeof testClientServices.fetchStudentMe>;
+let mockedAssignments: MockInstance<
+  typeof testClientServices.fetchStudentAssignmentsApi
+>;
+let mockedCourses: MockInstance<
+  typeof testClientServices.fetchStudentCoursesApi
+>;
+let mockedWrong: MockInstance<
+  typeof testClientServices.fetchStudentWrongQuestionsApi
+>;
 
 const ASSIGNMENTS: StudentAssignmentListData = {
   assignments: [
@@ -203,7 +194,8 @@ function renderPage() {
 }
 
 beforeEach(() => {
-  vi.mocked(fetchStudentMe).mockResolvedValue({
+  localStorage.clear();
+  mockedMe = vi.spyOn(testClientServices, "fetchStudentMe").mockResolvedValue({
     id: "11111111-1111-4111-8111-111111111111",
     displayName: "班级同学",
     loginName: "class",
@@ -211,13 +203,11 @@ beforeEach(() => {
     passwordEnabled: true,
     linkEnabled: true,
   });
-  mockedAssignments.mockReset();
-  mockedCourses.mockReset();
-  mockedWrong.mockReset();
-  // 攻克标准回默认「严格」（概览卡与 /s/wrong 共用本设备 localStorage）
-  localStorage.clear();
-  // 默认无错题（多数用例不关心错题本；需要时各自覆盖）
-  mockedWrong.mockResolvedValue({ questions: [] });
+  mockedAssignments = vi.spyOn(testClientServices, "fetchStudentAssignmentsApi");
+  mockedCourses = vi.spyOn(testClientServices, "fetchStudentCoursesApi");
+  mockedWrong = vi
+    .spyOn(testClientServices, "fetchStudentWrongQuestionsApi")
+    .mockResolvedValue({ questions: [] });
 });
 
 describe("StudentHomePage", () => {
@@ -225,20 +215,27 @@ describe("StudentHomePage", () => {
     mockedAssignments.mockResolvedValue({ assignments: [] });
     mockedCourses.mockResolvedValue({ courses: [] });
     renderPage();
-    expect(await screen.findByRole("link", { name: /AI 报告/ })).toHaveAttribute("href", "/s/reports");
+    expect(
+      await screen.findByRole("link", { name: /AI 报告/ }),
+    ).toHaveAttribute("href", "/s/reports");
   });
 
   it("个人账号不出现教师报告入口", async () => {
-    vi.mocked(fetchStudentMe).mockResolvedValue({
+    mockedMe.mockResolvedValue({
       id: "11111111-1111-4111-8111-111111111111",
-      displayName: "个人同学", loginName: "personal", accountKind: "personal",
-      passwordEnabled: false, linkEnabled: false,
+      displayName: "个人同学",
+      loginName: "personal",
+      accountKind: "personal",
+      passwordEnabled: false,
+      linkEnabled: false,
     });
     mockedAssignments.mockResolvedValue({ assignments: [] });
     mockedCourses.mockResolvedValue({ courses: [] });
     renderPage();
     expect(await screen.findByText(/个人同学/)).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: /AI 报告/ })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: /AI 报告/ }),
+    ).not.toBeInTheDocument();
   });
 
   it("大量作业时只显示最新两份待办，已交卷从首页移出", async () => {
@@ -268,23 +265,20 @@ describe("StudentHomePage", () => {
     );
     expect(screen.getByText(/15 份作业待完成/)).toBeInTheDocument();
   });
+
   it("渲染作业卡片：标题、单元、题数、截止北京时间、不限截止、状态徽章", async () => {
     mockedAssignments.mockResolvedValue(ASSIGNMENTS);
     mockedCourses.mockResolvedValue(COURSES);
     renderPage();
 
-    // 第一份作业：有截止（UTC 12:00 = 北京时间 20:00）
     expect(await screen.findByText("周末加练")).toBeInTheDocument();
-    // T2A.7：多单元卡片显示「n 个单元（标题列表）」；单单元显示「单元：标题」
     expect(
       screen.getByText("2 个单元（一元一次方程、绝对值）"),
     ).toBeInTheDocument();
     expect(screen.getByText("单元：有理数")).toBeInTheDocument();
     expect(screen.getByText("共 5 题")).toBeInTheDocument();
     expect(screen.getByText("10月1日 20:00 截止")).toBeInTheDocument();
-    // 两份作业当前都未开始（状态徽章；四态配色见 student-ui）
     expect(screen.getAllByText("未开始").length).toBe(2);
-    // 第二份作业：不限截止
     expect(screen.getByText("课前预习")).toBeInTheDocument();
     expect(screen.getByText("不限截止")).toBeInTheDocument();
   });
@@ -354,9 +348,7 @@ describe("StudentHomePage", () => {
     );
     expect(screen.getByText("有理数与数轴")).toBeInTheDocument();
     expect(screen.getByText("3 篇讲义 · 5 个练习")).toBeInTheDocument();
-    // 进度条占位：已完成 0 / 可见 5（T2A.6 接入作答后填充）
     expect(screen.getByText("0/5")).toBeInTheDocument();
-    // 无可见练习的课程显示「练习即将开放」而非 0/0
     expect(screen.getByText("练习即将开放")).toBeInTheDocument();
     expect(screen.queryByText("0/0")).not.toBeInTheDocument();
   });
@@ -406,8 +398,6 @@ describe("StudentHomePage", () => {
     expect(await screen.findByText("周末加练")).toBeInTheDocument();
   });
 
-  // —— 2026-10 IA 调整：错题本概览卡 + 移除「我的记录」重复入口 ——
-
   it("首页不再有「我的记录」入口（顶栏导航独占，去重复）", async () => {
     mockedAssignments.mockResolvedValue(ASSIGNMENTS);
     mockedCourses.mockResolvedValue(COURSES);
@@ -435,7 +425,6 @@ describe("StudentHomePage", () => {
   it("概览卡计数随攻克标准：错→对 的题严格算待复习、宽松算已攻克（与 /s/wrong 同口径）", async () => {
     mockedAssignments.mockResolvedValue(ASSIGNMENTS);
     mockedCourses.mockResolvedValue(COURSES);
-    // 错→对（只做对一次）：严格=待复习；宽松=已攻克
     const base = WRONG_DATA.questions[0];
     if (base === undefined) throw new Error("夹具缺少错题数据");
     const onceRight: WrongQuestionCard = {
@@ -494,7 +483,7 @@ describe("StudentHomePage", () => {
 });
 
 it("个人学习首页不展示或请求作业，空课程给本人建课指引", async () => {
-  vi.mocked(fetchStudentMe).mockResolvedValue({
+  mockedMe.mockResolvedValue({
     id: "11111111-1111-4111-8111-111111111111",
     displayName: "个人同学",
     loginName: "personal",

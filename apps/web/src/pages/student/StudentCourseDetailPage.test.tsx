@@ -1,6 +1,7 @@
 import type { StudentCourseDetailData } from "@tutor/contract";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, fetchStudentCourseApi } from "@/test/api-mock-seam";
+import { beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
+import { ApiError } from "@/lib/api-response";
+import { testClientServices } from "@/test/portal-fixture";
 import { fireEvent, screen } from "@/test/render-with-portal";
 import { renderWithStudentRoutes } from "@/test/student-routes";
 import StudentCourseDetailPage from "./StudentCourseDetailPage";
@@ -9,18 +10,11 @@ import StudentCourseDetailPage from "./StudentCourseDetailPage";
  * 课程目录页组件测试（T2A.5；T2A.6 单元项接入作答状态）：分节标题、讲义项
  * （链接带 courseId）、单元项（链接进单元落地页 + 状态徽章：未做/进行中/
  * 已完成/有待批）、越权 403 友好引导、空态、错误态。
- * API 层 mock（后端 D22 行为由 student-courses.test.ts 覆盖）。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchStudentCourseApi: vi.fn(),
-  };
-});
-
-const mockedCourse = vi.mocked(fetchStudentCourseApi);
+let mockedCourse: MockInstance<
+  typeof testClientServices.fetchStudentCourseApi
+>;
 
 const COURSE_ID = "12121212-1212-4121-8121-121212121212";
 const LECTURE_ID = "33333333-3333-4333-8333-333333333333";
@@ -84,7 +78,11 @@ function renderPage(id = COURSE_ID) {
 }
 
 beforeEach(() => {
-  mockedCourse.mockReset();
+  mockedCourse = vi.spyOn(testClientServices, "fetchStudentCourseApi");
+  vi.spyOn(
+    testClientServices,
+    "listStudentCourseAttachmentsApi",
+  ).mockResolvedValue({ attachments: [] });
 });
 
 describe("StudentCourseDetailPage", () => {
@@ -94,23 +92,19 @@ describe("StudentCourseDetailPage", () => {
 
     expect(await screen.findByText("初一上")).toBeInTheDocument();
     expect(screen.getByText("有理数与数轴")).toBeInTheDocument();
-    // 分节标题（纯文字）
     expect(screen.getByText("第一章 有理数")).toBeInTheDocument();
-    // 讲义项：进入阅读页并携带课程上下文
     expect(
       screen.getByRole("link", { name: "阅读讲义 第1讲 有理数" }),
     ).toHaveAttribute(
       "href",
       `/s/lectures/${LECTURE_ID}?courseId=${COURSE_ID}`,
     );
-    // 单元项：题数 + 未做状态徽章，链接进单元落地页（T2A.6 接入作答）
     expect(screen.getByText("有理数小练")).toBeInTheDocument();
     expect(screen.getByText("4 题")).toBeInTheDocument();
     expect(screen.getAllByText("未做").length).toBe(1);
     expect(
       screen.getByRole("link", { name: "打开练习 有理数小练（4 题）" }),
     ).toHaveAttribute("href", `/s/courses/${COURSE_ID}/units/有理数小练`);
-    // 讲练页条目（docKind=lesson，2026-10 讲练一体）：「讲练」徽标 + 直达讲练页
     expect(screen.getAllByText("讲练")).toHaveLength(1);
     expect(
       screen.getByRole("link", { name: "打开讲练 讲练 数轴热身" }),
@@ -118,7 +112,6 @@ describe("StudentCourseDetailPage", () => {
       "href",
       `/s/lectures/${LESSON_LECTURE_ID}/lesson?courseId=${COURSE_ID}`,
     );
-    // 返回我的课程
     expect(screen.getByRole("link", { name: "返回我的课程" })).toHaveAttribute(
       "href",
       "/s/courses",
@@ -168,7 +161,6 @@ describe("StudentCourseDetailPage", () => {
         item.kind === "unit" ? { ...item, attempt } : item,
       ),
     });
-    // 已完成（无待批、无草稿）
     mockedCourse.mockResolvedValueOnce(
       withAttempt({
         count: 3,
@@ -245,7 +237,6 @@ describe("StudentCourseDetailPage", () => {
 
     expect(await screen.findByText("暂时看不到这门课")).toBeInTheDocument();
     expect(screen.getByText(/你可能已被移出这门课/)).toBeInTheDocument();
-    // 返回入口存在（页头返回键 + 引导面板内各一个，均指向我的课程）
     const backLinks = screen.getAllByRole("link", { name: "返回我的课程" });
     expect(backLinks.length).toBeGreaterThanOrEqual(1);
     for (const link of backLinks) {
@@ -299,6 +290,7 @@ describe("目录查找与折叠", () => {
       screen.queryByRole("link", { name: "阅读讲义 第1讲 有理数" }),
     ).not.toBeInTheDocument();
   });
+
   it("练习状态互斥：有草稿且交过卷只计入进行中，讲练不混入练习", async () => {
     mockedCourse.mockResolvedValue({
       ...DETAIL,

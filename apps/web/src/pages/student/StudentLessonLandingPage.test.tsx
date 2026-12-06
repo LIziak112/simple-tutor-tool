@@ -1,6 +1,15 @@
 import type { LessonLandingData } from "@tutor/contract";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchLessonLandingApi } from "@/test/api-mock-seam";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
+import { ApiError } from "@/lib/api-response";
+import { testClientServices } from "@/test/portal-fixture";
 import { act, fireEvent, screen, waitFor } from "@/test/render-with-portal";
 import { renderWithStudentRoutes } from "@/test/student-routes";
 import StudentLessonLandingPage from "./StudentLessonLandingPage";
@@ -9,18 +18,10 @@ import StudentLessonLandingPage from "./StudentLessonLandingPage";
  * 讲练落地页组件测试（2026-10 教师演示口径）：题数/题型分布/历次记录渲染、
  * 三态入口（开始练习 / 继续作答 / 再做一次确认）、
  * 历次行跳转（draft → 作答页 /lesson/run、已交 → /s/attempts/:id）、
- * 越权 403/404 友好引导。API 层 mock（后端行为由 student-lesson.test.ts 覆盖）。
+ * 越权 403/404 友好引导。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchLessonLandingApi: vi.fn(),
-  };
-});
-
-const mockedLanding = vi.mocked(fetchLessonLandingApi);
+let mockedLanding: MockInstance<typeof testClientServices.fetchLessonLandingApi>;
 const redoRequest = vi.fn<typeof fetch>();
 
 const LECTURE_ID = "44444444-4444-4444-8444-444444444444";
@@ -73,7 +74,12 @@ const SUBMITTED_ONCE: LessonLandingData = {
       attemptNo: 1,
       status: "graded",
       score: 75,
-      resultCounts: { correctCount: 2, totalCount: 3, pendingCount: 1, pendingSelfReviewCount: 0 },
+      resultCounts: {
+        correctCount: 2,
+        totalCount: 3,
+        pendingCount: 1,
+        pendingSelfReviewCount: 0,
+      },
       startedAt: "2026-10-13T02:00:00.000Z",
       submittedAt: "2026-10-13T02:30:00.000Z",
     },
@@ -99,19 +105,21 @@ function renderPage(landing?: LessonLandingData) {
 }
 
 beforeEach(() => {
-  mockedLanding.mockReset();
-  redoRequest.mockReset().mockImplementation(async () => Response.json({
-    ok: true,
-    data: {
-      attemptId: "66666666-6666-4666-8666-666666666666",
-      runId: "run_redo",
-      attemptNo: 2,
-      submittedAt: null,
-      feedbackMode: "per_question",
-      allowPerQuestionFeedback: true,
-      allowedActions: { submit: true, redo: false },
-    },
-  }));
+  mockedLanding = vi.spyOn(testClientServices, "fetchLessonLandingApi");
+  redoRequest.mockReset().mockImplementation(async () =>
+    Response.json({
+      ok: true,
+      data: {
+        attemptId: "66666666-6666-4666-8666-666666666666",
+        runId: "run_redo",
+        attemptNo: 2,
+        submittedAt: null,
+        feedbackMode: "per_question",
+        allowPerQuestionFeedback: true,
+        allowedActions: { submit: true, redo: false },
+      },
+    }),
+  );
   vi.stubGlobal("fetch", redoRequest);
 });
 
@@ -123,7 +131,10 @@ describe("StudentLessonLandingPage", () => {
       throw new Error("请求未开始");
     };
     redoRequest.mockImplementationOnce(
-      () => new Promise(resolve => { fail = resolve; }),
+      () =>
+        new Promise((resolve) => {
+          fail = resolve;
+        }),
     );
     const utils = renderPage(SUBMITTED_ONCE);
     fireEvent.click(await screen.findByRole("button", { name: "再做一次" }));
@@ -142,9 +153,18 @@ describe("StudentLessonLandingPage", () => {
     expect(
       screen.queryByRole("button", { name: "关闭弹层" }),
     ).not.toBeInTheDocument();
-    await act(async () => fail(Response.json({
-      ok: false, error: "INTERNAL_ERROR", message: "审查模拟失败",
-    }, { status: 500 })));
+    await act(async () =>
+      fail(
+        Response.json(
+          {
+            ok: false,
+            error: "INTERNAL_ERROR",
+            message: "审查模拟失败",
+          },
+          { status: 500 },
+        ),
+      ),
+    );
     await waitFor(() =>
       expect(screen.getByRole("dialog")).toHaveTextContent("审查模拟失败"),
     );
@@ -152,7 +172,9 @@ describe("StudentLessonLandingPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "开始新一次" }));
     expect(await screen.findByTestId(utils.stubTestId)).toBeInTheDocument();
     expect(redoRequest).toHaveBeenCalledTimes(2);
-    expect(redoRequest.mock.calls[1]?.[1]?.body).toBe(redoRequest.mock.calls[0]?.[1]?.body);
+    expect(redoRequest.mock.calls[1]?.[1]?.body).toBe(
+      redoRequest.mock.calls[0]?.[1]?.body,
+    );
   });
 
   it("模态初始聚焦、约束背景焦点，Esc 取消后归还触发者", async () => {
@@ -191,7 +213,6 @@ describe("StudentLessonLandingPage", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "开始练习 第1讲 有理数讲练" }),
     );
-    // 跳作答页 /s/lectures/:id/lesson/run?courseId=…（路由桩「未匹配」承接）
     expect(await screen.findByTestId(utils.stubTestId)).toBeInTheDocument();
   });
 
@@ -212,7 +233,9 @@ describe("StudentLessonLandingPage", () => {
   it("已完成：「再做一次」确认保留记录，确认后请求课程讲练重做", async () => {
     const utils = renderPage(SUBMITTED_ONCE);
     expect(await screen.findByText(/已做 1 次/)).toBeInTheDocument();
-    expect(screen.getByText("做对 2 / 3 题", { exact: false })).toBeInTheDocument();
+    expect(
+      screen.getByText("做对 2 / 3 题", { exact: false }),
+    ).toBeInTheDocument();
     expect(screen.getByText(/有 1 题待批/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "再做一次" }));
@@ -232,7 +255,6 @@ describe("StudentLessonLandingPage", () => {
   });
 
   it("历次记录：draft 行进作答页、已交行进结果页 /s/attempts/:id", async () => {
-    // 第二次进行中 + 第一次已交
     const both: LessonLandingData = {
       ...NEVER_DONE,
       attempts: [
@@ -266,13 +288,11 @@ describe("StudentLessonLandingPage", () => {
     const utils = renderPage(both);
     expect(await screen.findByText(/历次记录（2）/)).toBeInTheDocument();
 
-    // 已交行 → /s/attempts/:attemptId（路由桩承接）
     fireEvent.click(screen.getByRole("button", { name: "查看第 1 次" }));
     expect(await screen.findByTestId(utils.stubTestId)).toBeInTheDocument();
   });
 
   it("越权 403 友好引导（与 start 同口径）", async () => {
-    const { ApiError } = await import("@/test/api-mock-seam");
     mockedLanding.mockRejectedValue(
       new ApiError("COURSE_ACCESS_DENIED", "你已不在该课程成员中", 403),
     );
@@ -282,7 +302,6 @@ describe("StudentLessonLandingPage", () => {
   });
 
   it("不可见 404：讲练还没有开放 + 返回讲义列表引导", async () => {
-    const { ApiError } = await import("@/test/api-mock-seam");
     mockedLanding.mockRejectedValue(
       new ApiError("NOT_FOUND", "没有找到该内容", 404),
     );

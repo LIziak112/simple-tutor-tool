@@ -1,19 +1,22 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Memo, MemoAnchor, MemoListData } from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useNavigate, useParams } from "react-router";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
 import { learningContextStore } from "@/features/learning-context/learning-context-store";
 import {
   bindMemoOutboxAccount,
   installMemoOutboxBackendForTest,
 } from "@/features/memos/memo-outbox";
+import { MemoNetworkError } from "@/features/runtime/ports/memos-types";
 import { memoryKVBackend } from "@/lib/kv-backend";
-import {
-  createTextMemoApi,
-  deleteMemoApi,
-  listMemosApi,
-  MemoNetworkError,
-} from "@/test/api-mock-seam";
 import { testClientServices } from "@/test/portal-fixture";
 import {
   cleanup,
@@ -35,20 +38,9 @@ function publishLearningFocus(anchor: MemoAnchor): void {
   learningContextStore.explicit(lease, { anchor });
 }
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    listMemosApi: vi.fn(),
-    createTextMemoApi: vi.fn(),
-    deleteMemoApi: vi.fn(),
-    uploadMemoMediaApi: vi.fn(),
-  };
-});
-
-const mockedList = vi.mocked(listMemosApi);
-const mockedCreate = vi.mocked(createTextMemoApi);
-const mockedDelete = vi.mocked(deleteMemoApi);
+let mockedList: MockInstance<typeof testClientServices.listMemosApi>;
+let mockedCreate: MockInstance<typeof testClientServices.createTextMemoApi>;
+let mockedDelete: MockInstance<typeof testClientServices.deleteMemoApi>;
 
 const ATTEMPT = "11111111-1111-4111-8111-111111111111";
 const LECTURE = "22222222-2222-4222-8222-222222222222";
@@ -115,11 +107,15 @@ const LIST: MemoListData = {
 function MemoSourceStub() {
   const navigate = useNavigate();
   const { memoId } = useParams();
-  return <>
-    <p>原题来源页</p>
-    <p>{memoId}</p>
-    <button onClick={() => navigate(-1)}>返回关联条目</button>
-  </>;
+  return (
+    <>
+      <p>原题来源页</p>
+      <p>{memoId}</p>
+      <button type="button" onClick={() => navigate(-1)}>
+        返回关联条目
+      </button>
+    </>
+  );
 }
 
 function renderPage(path = "/s/memos") {
@@ -139,21 +135,28 @@ function renderPage(path = "/s/memos") {
 }
 
 beforeEach(async () => {
-  testClientServices.memoSourceTargetApi = vi.fn(async (id: string) =>
-    id === "m-ink"
-      ? { kind: "lecture" as const, lectureId: LECTURE, sectionId: null }
-      : {
-          kind: "attempt" as const,
-          attemptId: ATTEMPT,
-          questionId: "q-7",
-          replaced: false,
-        },
+  vi.spyOn(testClientServices, "memoSourceTargetApi").mockImplementation(
+    async (id: string) =>
+      id === "m-ink"
+        ? { kind: "lecture" as const, lectureId: LECTURE, sectionId: null }
+        : {
+            kind: "attempt" as const,
+            attemptId: ATTEMPT,
+            questionId: "q-7",
+            replaced: false,
+          },
   );
-  testClientServices.memoTagSuggestionsApi = vi.fn(async () => ({ tags: [] }));
-  mockedList.mockReset();
-  mockedCreate.mockReset();
-  mockedDelete.mockReset();
-  mockedList.mockResolvedValue(LIST);
+  vi.spyOn(testClientServices, "memoTagSuggestionsApi").mockResolvedValue({
+    tags: [],
+  });
+  vi.spyOn(testClientServices, "uploadMemoMediaApi").mockImplementation(
+    vi.fn(),
+  );
+  mockedList = vi
+    .spyOn(testClientServices, "listMemosApi")
+    .mockResolvedValue(LIST);
+  mockedCreate = vi.spyOn(testClientServices, "createTextMemoApi");
+  mockedDelete = vi.spyOn(testClientServices, "deleteMemoApi");
   installMemoOutboxBackendForTest(memoryKVBackend());
   await bindMemoOutboxAccount("stu-test", testClientServices);
   learningContextStore.reset();

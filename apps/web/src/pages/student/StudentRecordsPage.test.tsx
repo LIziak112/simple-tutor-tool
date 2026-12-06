@@ -6,12 +6,8 @@ import type {
   StudentRecordsData,
 } from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  fetchStudentAssignmentsApi,
-  fetchStudentCoursesApi,
-  fetchStudentRecordsApi,
-} from "@/test/api-mock-seam";
+import { beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
+import { testClientServices } from "@/test/portal-fixture";
 import {
   fireEvent,
   render,
@@ -25,22 +21,11 @@ import StudentRecordsPage from "./StudentRecordsPage";
 /**
  * /s/records 我的记录页组件测试（T3.5，D10）：三态、卡片字段口径
  * （来源/状态/待批徽章、得分与「待公布」、点击路由）、筛选与分页的 URL 同步。
- * API 层 mock（真实接口行为由后端集成与 E2E 覆盖）。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchStudentRecordsApi: vi.fn(),
-    fetchStudentCoursesApi: vi.fn(),
-    fetchStudentAssignmentsApi: vi.fn(),
-  };
-});
-
-const mockedRecords = vi.mocked(fetchStudentRecordsApi);
-const mockedCourses = vi.mocked(fetchStudentCoursesApi);
-const mockedAssignments = vi.mocked(fetchStudentAssignmentsApi);
+let mockedRecords: MockInstance<
+  typeof testClientServices.fetchStudentRecordsApi
+>;
 
 const COURSE_ID = "12121212-1212-4121-8121-121212121212";
 const ASSIGNMENT_ID = "44444444-4444-4444-8444-444444444444";
@@ -133,7 +118,6 @@ function renderPage(initialEntry = "/s/records") {
               </>
             }
           />
-          {/* 点击落点桩：/s/attempts/:attemptId */}
           <Route
             path="/s/attempts/:attemptId"
             element={<p data-testid="route-stub">答题/结果页</p>}
@@ -145,9 +129,13 @@ function renderPage(initialEntry = "/s/records") {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  mockedCourses.mockResolvedValue(COURSES);
-  mockedAssignments.mockResolvedValue(ASSIGNMENTS);
+  mockedRecords = vi.spyOn(testClientServices, "fetchStudentRecordsApi");
+  vi.spyOn(testClientServices, "fetchStudentCoursesApi").mockResolvedValue(
+    COURSES,
+  );
+  vi.spyOn(testClientServices, "fetchStudentAssignmentsApi").mockResolvedValue(
+    ASSIGNMENTS,
+  );
 });
 
 describe("StudentRecordsPage 三态", () => {
@@ -186,6 +174,7 @@ describe("StudentRecordsPage 三态", () => {
     expect(restricted).not.toHaveTextContent("90");
     expect(restricted).not.toHaveTextContent("待批 2");
   });
+
   it("更多筛选收起时仍能看见并清除所选课程", async () => {
     mockedRecords.mockResolvedValue({ records: [], total: 0 });
     renderPage(`/s/records?courseId=${COURSES.courses[0]?.id}&offset=50`);
@@ -200,6 +189,7 @@ describe("StudentRecordsPage 三态", () => {
       ),
     );
   });
+
   it("加载中显示骨架提示，不白屏", () => {
     mockedRecords.mockReturnValue(new Promise(() => undefined));
     renderPage();
@@ -231,9 +221,7 @@ describe("StudentRecordsPage 卡片字段口径（D10）", () => {
   it("来源/状态徽章混排；得分、待批徽章、待公布、点击进 /s/attempts/:id", async () => {
     mockedRecords.mockResolvedValue({
       records: [
-        // graded 作业：已批改徽章 + 得分
         makeRow(),
-        // submitted 课程练习：已交卷 + 待批 2 + 「单元标题 · 第 n 次」与课程名
         makeRow({
           sourceType: "course",
           assignmentId: null,
@@ -247,7 +235,6 @@ describe("StudentRecordsPage 卡片字段口径（D10）", () => {
           pendingCount: 2,
           attemptId: ATTEMPT_IDS[1] as string,
         }),
-        // draft 作业：进行中徽章 + 「继续作答」、不显示得分
         makeRow({
           status: "draft",
           score: null,
@@ -255,7 +242,6 @@ describe("StudentRecordsPage 卡片字段口径（D10）", () => {
           submittedAt: null,
           attemptId: ATTEMPT_IDS[2] as string,
         }),
-        // after_due 未公布：得分/待批已置 null → 「待公布」
         makeRow({
           status: "submitted",
           score: null,
@@ -269,7 +255,6 @@ describe("StudentRecordsPage 卡片字段口径（D10）", () => {
     renderPage();
     await screen.findAllByRole("link", { name: /查看结果|继续作答/ });
 
-    // graded 作业卡：来源徽章 + 已批改 + 得分 90，点击进 /s/attempts/:id
     const gradedCard = screen.getByRole("link", {
       name: "查看结果：周末加练（已批改）",
     });
@@ -280,7 +265,6 @@ describe("StudentRecordsPage 卡片字段口径（D10）", () => {
     expect(within(gradedCard).getByText("作业")).toBeInTheDocument();
     expect(gradedCard).toHaveTextContent("做对 9 / 10 题");
 
-    // submitted 课程练习卡：课程练习徽章 + 已交卷 + 待批 2 + 课程名
     const submittedCard = screen.getByRole("link", {
       name: "查看结果：有理数 · 第 3 次（已交卷）",
     });
@@ -288,7 +272,6 @@ describe("StudentRecordsPage 卡片字段口径（D10）", () => {
     expect(within(submittedCard).getByText("待批 2")).toBeInTheDocument();
     expect(within(submittedCard).getByText("课程：初一上")).toBeInTheDocument();
 
-    // draft 卡：进行中 + 继续作答、无得分数字
     const draftCard = screen.getByRole("link", {
       name: "继续作答：周末加练（进行中）",
     });
@@ -298,7 +281,6 @@ describe("StudentRecordsPage 卡片字段口径（D10）", () => {
     );
     expect(within(draftCard).queryByText("得分")).not.toBeInTheDocument();
 
-    // 未公布卡：待公布徽章、无得分数字与待批徽章
     const unreleasedCard = screen.getByRole("link", {
       name: "查看结果：周末加练（已交卷）",
     });
@@ -306,9 +288,6 @@ describe("StudentRecordsPage 卡片字段口径（D10）", () => {
     expect(within(unreleasedCard).queryByText("得分")).not.toBeInTheDocument();
     expect(within(unreleasedCard).queryByText(/待批/)).not.toBeInTheDocument();
 
-    // 最近活动时间为绝对时间（2026-10 与错题本同口径 formatCnTime）：
-    // submittedAt 2026-09-28T10:05Z → 18:05:00（Asia/Shanghai）；draft 卡无
-    // submittedAt 回落 startedAt 10:00Z → 18:00:00；不再出现相对时间文案
     expect(
       within(gradedCard).getByText("最近作答 2026年9月28日 18:05:00"),
     ).toBeInTheDocument();
@@ -339,11 +318,9 @@ describe("StudentRecordsPage 卡片字段口径（D10）", () => {
 describe("StudentRecordsPage 筛选与分页的 URL 同步", () => {
   it("课程/作业下拉选项来自学生接口；改状态筛选写 URL 并重置 offset", async () => {
     mockedRecords.mockResolvedValue({ records: [], total: 0 });
-    // 只有 offset=50 不算筛选生效 → 空态是「还没有作答记录」（非筛选空态）
     renderPage("/s/records?offset=50");
     await screen.findByText("还没有作答记录");
 
-    // 下拉选项：课程名与作业标题（来自 mock 接口）
     fireEvent.click(screen.getByRole("button", { name: "更多筛选" }));
     const courseTrigger = screen.getByRole("combobox", { name: /课程/ });
     fireEvent.pointerDown(courseTrigger, { button: 0, ctrlKey: false });
@@ -371,7 +348,6 @@ describe("StudentRecordsPage 筛选与分页的 URL 同步", () => {
         "status=draft",
       ),
     );
-    // 筛选变化重置 offset（URL 不再带 offset）
     expect(screen.getByTestId("location-probe")).not.toHaveTextContent(
       "offset",
     );

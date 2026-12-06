@@ -5,10 +5,19 @@ import {
   lectureEventSchema,
 } from "@tutor/contract";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
 import { z } from "zod";
-import { ApiError, fetchStudentLectureApi } from "@/test/api-mock-seam";
+import { ApiError } from "@/lib/api-response";
 import { installEventStore, memoryEventStore } from "@/lib/event-queue-core";
+import { testClientServices } from "@/test/portal-fixture";
 import {
   act,
   fireEvent,
@@ -34,21 +43,16 @@ function LocationProbe() {
 /**
  * 讲义阅读页组件测试（T2.3）：RichMarkdown 全文渲染、自动目录（H2/H3）
  * 条目与正文标题一一配对、目录点击滚动到对应标题、目录可折叠、
- * :::solution 讲解块以折叠件呈现、错误态。API 层 mock。
+ * :::solution 讲解块以折叠件呈现、错误态。API 层 spy。
  * 折叠/逐步揭晓与目录交互进入讲义队列（unmount 时 flush 出网）。
  * T2A.5 追加：课程上下文（?courseId= → 请求带参、返回课程目录、标题下课程名）
  * 与「本课配套练习」区块（D8：T2A.6 起链接进单元落地页）。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchStudentLectureApi: vi.fn(),
-  };
-});
-
-const mockedLecture = vi.mocked(fetchStudentLectureApi);
+let mockedLecture: MockInstance<
+  typeof testClientServices.fetchStudentLectureApi
+>;
+let scrollIntoViewMock: MockInstance<typeof Element.prototype.scrollIntoView>;
 const mockedPostEvents = vi.fn<(events: LectureEvent[]) => void>();
 const lectureDeliverySchema = z.object({
   events: z.array(lectureEventSchema),
@@ -90,14 +94,14 @@ const LECTURE: StudentLectureDetail = {
   ].join("\n"),
 };
 
-/** jsdom 没有 scrollIntoView：mock 记录调用目标 */
-const scrollIntoViewMock = vi.fn();
 let desktop = true;
 let reducedMotion = false;
 
 beforeEach(() => {
-  scrollIntoViewMock.mockReset();
-  Element.prototype.scrollIntoView = scrollIntoViewMock;
+  mockedLecture = vi.spyOn(testClientServices, "fetchStudentLectureApi");
+  scrollIntoViewMock = vi
+    .spyOn(Element.prototype, "scrollIntoView")
+    .mockImplementation(() => {});
   installEventStore(memoryEventStore());
   mockedPostEvents.mockClear();
   vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
@@ -122,8 +126,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  // 还原原型，避免影响其他测试文件
-  Reflect.deleteProperty(Element.prototype, "scrollIntoView");
   vi.unstubAllGlobals();
 });
 
