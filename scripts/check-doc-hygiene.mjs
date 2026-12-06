@@ -90,7 +90,7 @@ function checkDocsDrift(root, violations) {
   const codeSegRe = /```[^\n]*\n([\s\S]*?)```|`([^`\n]+)`/g;
   const mdLinkRe = /!?\[[^\]]*\]\(([^)\n]+)\)/g;
   const npmRunRe =
-    /\bnpm (?:run ([A-Za-z0-9:_-]+)|(test))(?:[^;&|\n`()<>]*?(?:--workspace|-w)[=\s]+([@A-Za-z0-9._/-]+))?/g;
+    /\bnpm (?:(?:--workspace|-w)[=\s]+([@A-Za-z0-9._/-]+)\s+(?:run\s+([A-Za-z0-9:_-]+)|(test))\b|(?:run\s+([A-Za-z0-9:_-]+)|(test))(?:[^;&|\n`()<>]*?(?:--workspace|-w)[=\s]+([@A-Za-z0-9._/-]+))?)/g;
 
   for (const docRel of DOC_FILES_TO_CHECK) {
     const absDoc = path.join(root, docRel);
@@ -147,9 +147,9 @@ function checkDocsDrift(root, violations) {
     if (!hasRootPkg) continue;
     const seenScripts = new Set();
     for (const m of md.matchAll(npmRunRe)) {
-      const scriptName = m[1] ?? m[2];
-      const wsName = m[3] ?? '';
-      if (m[2] === 'test' && !wsName) continue;
+      const wsName = m[1] ?? m[6] ?? '';
+      const scriptName = m[2] ?? m[3] ?? m[4] ?? m[5];
+      if ((m[3] === 'test' || m[5] === 'test') && !wsName) continue;
       const key = `${wsName}::${scriptName}`;
       if (seenScripts.has(key)) continue;
       seenScripts.add(key);

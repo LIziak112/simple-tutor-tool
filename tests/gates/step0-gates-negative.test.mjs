@@ -541,7 +541,8 @@ test('Rule 17 & 18 positive & negative proof: NO_EXTERNAL_CDN and UI_RAW_JARGON 
 
 test('Rule 19 positive & negative proof: NO_HANDOFF_LOG, NO_DUPLICATE_SAMPLES, DSL_MIRROR_DRIFT, and workspace-aware README DOC_DRIFT', () => {
   const cleanDocsTmp = makeTempRoot({
-    'README.md': 'Run `npm run gate:fast` or `npm run gen-spec --workspace @tutor/md-dsl`.\n',
+    'README.md':
+      'Run `npm run gate:fast`, `npm run gen-spec --workspace @tutor/md-dsl`, `npm --workspace @tutor/md-dsl run gen-spec`, `npm --workspace=@tutor/md-dsl run gen-spec`, or `npm -w @tutor/md-dsl test`.\n',
     'package.json': JSON.stringify({
       name: 'root-fixture',
       private: true,
@@ -550,7 +551,7 @@ test('Rule 19 positive & negative proof: NO_HANDOFF_LOG, NO_DUPLICATE_SAMPLES, D
     'packages/md-dsl/package.json': JSON.stringify({
       name: '@tutor/md-dsl',
       private: true,
-      scripts: { 'gen-spec': 'node scripts/gen-spec.ts' },
+      scripts: { 'gen-spec': 'node scripts/gen-spec.ts', test: 'vitest run' },
     }),
     'docs/dsl/完整样例.md': 'line1\nline2\n',
     'dsl-kit/完整样例.md': 'line1\nline2\n',
@@ -663,7 +664,7 @@ test('Rule 20a adversarial lexer & TS hygiene parity: postfix x! / 2, ++ / 2, if
   }
 });
 
-test('Rule 20b adversarial CDN, cross-plane DEPS_BOUNDARY, Chinese block-comment exact line:col parity, string <details> mask, *handoff*.md, and chained npm run DOC_DRIFT', () => {
+test('Rule 20b adversarial CDN, cross-plane DEPS_BOUNDARY, Chinese block-comment exact line:col parity, string <details> mask, *handoff*.md, and chained prefix/suffix workspace npm run DOC_DRIFT', () => {
   const cleanCdnTmp = makeTempRoot({
     'apps/web/src/components/CleanIcon.tsx': [
       'export function CleanIcon() {',
@@ -723,7 +724,8 @@ test('Rule 20b adversarial CDN, cross-plane DEPS_BOUNDARY, Chinese block-comment
     ].join('\n'),
     'docs/v12-HANDOFF.md': '# Suffix handoff must be caught\n',
     '运维控制台使用说明.md': 'Broken chain `npm run ghost:first && npm run ops` and [Missing](./docs/no-such-doc.md).\n',
-    'README.md': 'Chained `npm run gate:fast && npm run ghost:second --workspace web`.\n',
+    'README.md':
+      'Chained `npm run gate:fast && npm --workspace @tutor/md-dsl run ghost:prefix && npm run ghost:second --workspace web && npm -w web run ghost:short`.\n',
     'package.json': JSON.stringify({
       name: 'adv-bad-fixture',
       private: true,
@@ -733,6 +735,11 @@ test('Rule 20b adversarial CDN, cross-plane DEPS_BOUNDARY, Chinese block-comment
       name: 'web',
       private: true,
       scripts: { test: 'vitest run' },
+    }),
+    'packages/md-dsl/package.json': JSON.stringify({
+      name: '@tutor/md-dsl',
+      private: true,
+      scripts: { 'gen-spec': 'node scripts/gen-spec.ts' },
     }),
   });
   try {
@@ -752,19 +759,21 @@ test('Rule 20b adversarial CDN, cross-plane DEPS_BOUNDARY, Chinese block-comment
       /docs\/v12-HANDOFF\.md:1:1 \[NO_HANDOFF_LOG\]/,
       /运维控制台使用说明\.md:1:15 \[DOC_DRIFT\].*npm run ghost:first/,
       /运维控制台使用说明\.md:1:65 \[DOC_DRIFT\].*\.\/docs\/no-such-doc\.md/,
-      /README\.md:1:31 \[DOC_DRIFT\].*npm run ghost:second.*workspace "web"/,
+      /README\.md:1:31 \[DOC_DRIFT\].*npm run ghost:prefix.*workspace "@tutor\/md-dsl"/,
+      /README\.md:1:81 \[DOC_DRIFT\].*npm run ghost:second.*workspace "web"/,
+      /README\.md:1:121 \[DOC_DRIFT\].*npm run ghost:short.*workspace "web"/,
     ]);
 
-    // Exact line:col parity check between Node and Go after multi-line Chinese block comment
-    const extractCrossPlaneLocs = (stderr) =>
+    // Exact line:col & order parity check between Node and Go
+    const extractParityLocs = (stderr) =>
       stderr
         .split('\n')
-        .filter((l) => l.includes('apps/web/src/features/cross-plane.ts:'))
+        .filter((l) => l.includes('apps/web/src/features/cross-plane.ts:') || l.includes('README.md:'))
         .map((l) => l.trim());
     assert.deepEqual(
-      extractCrossPlaneLocs(goRes.stderr),
-      extractCrossPlaneLocs(nodeRes.stderr),
-      'Go oc-guard and Node check-deps must report identical line:col and diagnostic text after multi-line Chinese comments',
+      extractParityLocs(goRes.stderr),
+      extractParityLocs(nodeRes.stderr),
+      'Go oc-guard and Node check-deps must report identical line:col, order, and diagnostic text',
     );
   } finally {
     fs.rmSync(badParityTmp, { recursive: true, force: true });

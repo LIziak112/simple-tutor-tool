@@ -61,7 +61,7 @@ var (
 	tsCdnFontRe  = regexp.MustCompile(`(?i)\bnew\s+FontFace\s*\([^)]*?((?:https?:)?//[^"'` + "`" + `)\s,]+)`)
 	tsCdnHostRe  = regexp.MustCompile(`(?i)(?:(?:https?:)?//)?(?:[a-z0-9-]+\.)*(?:jsdelivr\.net|fonts\.googleapis\.com|fonts\.gstatic\.com|unpkg\.com|cdnjs\.cloudflare\.com|esm\.sh|skypack\.dev)(?:/[^\s"'` + "`" + `<>)]*)?|(?:https?:)?//cdn\.[a-z0-9.-]+(?:/[^\s"'` + "`" + `<>)]*)?`)
 	mdLinkRe     = regexp.MustCompile(`!?\[[^\]]*\]\(([^)\n]+)\)`)
-	npmRunWsRe   = regexp.MustCompile(`\bnpm (?:run ([A-Za-z0-9:_-]+)|(test))(?:[^;&|\n` + "`" + `()<>]*?(?:--workspace|-w)[=\s]+([@A-Za-z0-9._/-]+))?`)
+	npmRunWsRe   = regexp.MustCompile(`\bnpm (?:(?:--workspace|-w)[=\s]+([@A-Za-z0-9._/-]+)\s+(?:run\s+([A-Za-z0-9:_-]+)|(test))\b|(?:run\s+([A-Za-z0-9:_-]+)|(test))(?:[^;&|\n` + "`" + `()<>]*?(?:--workspace|-w)[=\s]+([@A-Za-z0-9._/-]+))?)`)
 	uiJargonRes  = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)Plane\s+[123]|Plane[123]\b`),
 		regexp.MustCompile(`平面\s*[123]`),
@@ -1321,17 +1321,26 @@ func checkDocsDriftGo(snap *RepoSnapshot, violations *[]string) {
 		}
 		seenScripts := make(map[string]bool)
 		for _, m := range npmRunWsRe.FindAllStringSubmatchIndex(md, -1) {
-			scriptName := ""
-			if m[2] >= 0 {
-				scriptName = md[m[2]:m[3]]
-			} else if m[4] >= 0 {
-				scriptName = md[m[4]:m[5]]
-			}
 			wsName := ""
-			if m[6] >= 0 {
-				wsName = md[m[6]:m[7]]
+			if m[2] >= 0 {
+				wsName = md[m[2]:m[3]]
+			} else if m[12] >= 0 {
+				wsName = md[m[12]:m[13]]
 			}
-			if m[4] >= 0 && wsName == "" {
+			scriptName := ""
+			isBareTest := false
+			if m[4] >= 0 {
+				scriptName = md[m[4]:m[5]]
+			} else if m[6] >= 0 {
+				scriptName = md[m[6]:m[7]]
+				isBareTest = true
+			} else if m[8] >= 0 {
+				scriptName = md[m[8]:m[9]]
+			} else if m[10] >= 0 {
+				scriptName = md[m[10]:m[11]]
+				isBareTest = true
+			}
+			if isBareTest && wsName == "" {
 				continue
 			}
 			key := wsName + "::" + scriptName
