@@ -9,7 +9,7 @@ Runs bounded exhaustive BFS directly against live unlocked TypeScript modules in
 
 ## Sync Anchor
 
-- **sync_commit**: `8bd783184a2f97fee7797562bac412c310245cf0`
+- **sync_commit**: `e30a82d46903639dcb3f051863f2873ded11c56a`
 
 ## When to Use
 
@@ -21,9 +21,9 @@ Runs bounded exhaustive BFS directly against live unlocked TypeScript modules in
 
 | Target | Production Files | Guarded Entry Symbols | Invariants |
 | :--- | :--- | :--- | :--- |
-| `formal-ai-task` | `apps/server/src/formal-ai-task-service.ts`, `apps/server/src/formal-ai-task-channels.ts`, `apps/server/src/formal-ai-task-context.ts`, `apps/server/src/ai-policy-service.ts`, `packages/contract/src/student-ai.ts` | `FormalAiTaskService`, `consumeFormalAiInappTask`, `claimFormalAiMcpTaskUnlocked`, `submitFormalAiMcpReplyUnlocked`, `createFormalAiShareTicketUnlocked`, `openFormalAiShareTicket`, `revokeFormalAiShareTicketsUnlocked`, `assembleFormalAiContextSnapshot`, `contextForDispatch`, `requireUsableMode`, `readStudentAiPolicy` | `INV-AI-1..4`, `INV-AI-5A`, `INV-AI-5B`, `INV-AI-6`, `INV-AI-7` |
+| `formal-ai-task` | `apps/server/src/formal-ai-task-service.ts`, `apps/server/src/formal-ai-task-channels.ts`, `apps/server/src/formal-ai-task-context.ts`, `apps/server/src/ai-policy-service.ts`, `packages/contract/src/student-ai.ts` | `FormalAiTaskService`, `consumeFormalAiInappTask`, `claimFormalAiMcpTaskUnlocked`, `submitFormalAiMcpReplyUnlocked`, `createFormalAiShareTicketUnlocked`, `openFormalAiShareTicket`, `revokeFormalAiShareTicketsUnlocked`, `assembleFormalAiContextSnapshot`, `contextForDispatch`, `requireUsableMode`, `allowedActionsForChannel`, `readStudentAiPolicy` | `INV-AI-1..4`, `INV-AI-5A`, `INV-AI-5B`, `INV-AI-6`, `INV-AI-7` |
 | `recovery-coordinator` | `packages/authority-store/src/recovery-coordinator.ts`, `packages/authority-store/src/authority-store.ts` | `ProductRecoveryCoordinator`, `SqliteAuthorityStore` | `INV-REC-1..3` |
-| `scoped-event-outbox` | `apps/web/src/lib/event-queue-core.ts`, `apps/web/src/portals/clients/scoped-event-outbox-client.ts`, `apps/web/src/portals/subject-scope.ts` | `createEventQueueCore`, `createScopedEventOutboxClient`, `createSubjectScope` | `INV-OUTBOX-1..5` |
+| `scoped-event-outbox` | `apps/web/src/lib/event-queue-core.ts`, `apps/web/src/portals/clients/scoped-event-outbox-client.ts`, `apps/web/src/portals/subject-scope.ts` | `createEventQueueCore`, `isDeniedError`, `createScopedEventOutboxClient`, `createSubjectScope` | `INV-OUTBOX-1..5` |
 
 ## Scope and Out-of-Bounds
 
@@ -50,7 +50,7 @@ Run a single target with an explicit `--view` module:
 node --disable-warning=ExperimentalWarning --experimental-transform-types specs/statechart/cli.mjs recovery-coordinator --view specs/statechart/recovery-coordinator.view.mjs --out /tmp/ownclass-recovery-chart
 ```
 
-Run all 12 built-in real-code scratch mutations (`specs/statechart/mutations.mjs`) to prove every passing invariant fails when its real `.ts` guard breaks:
+Run all 18 built-in real-code scratch mutations (`specs/statechart/mutations.mjs`) to prove every one of all 16 invariants fails when its real `.ts` guard breaks:
 
 ```bash
 node --disable-warning=ExperimentalWarning --experimental-transform-types specs/statechart/cli.mjs --self-audit-mutations
@@ -64,14 +64,7 @@ node --disable-warning=ExperimentalWarning --experimental-transform-types specs/
 
 ## Open Findings at Sync Commit
 
-Six verified violations exist on untouched `v3@8bd783184a2f97fee7797562bac412c310245cf0` and are recorded in `specs/statechart/known-findings.json`:
-
-- `F-AI-1` (`INV-AI-7`, `formal-ai-task-service.ts:398`): `updatePendingTask` after `followupTask` overwrites `messages[0]` and inverts message timestamps instead of editing the trailing pending followup.
-- `F-AI-2` (`INV-AI-5A`, `formal-ai-task-service.ts:473`): `applyQueueAction` skips `allowedActions.includes(action)` on `resume`, `retry`, and `archive`, allowing `resume` on paused `link` share tasks.
-- `F-AI-3` (`INV-AI-5B`, `formal-ai-task-service.ts:732`): Non-`link` tasks emit `'share'` in `allowedActions`, rendering a UI button that always fails with HTTP 404.
-- `F-AI-4` (`INV-AI-6`, `formal-ai-task-service.ts:453`): `applyQueueAction` omits `modeAtSend` on `resume`/`retry` after `open_study` tightens to `guided_only`, causing an immediate Worker `paused` bounce loop.
-- `F-OUTBOX-1` (`INV-OUTBOX-4`, `scoped-event-outbox-client.ts:132`): `ScopedEventOutboxClient` hardcodes `isDenied: () => false` and swallows `ApiError(403/404)`, retrying revoked batches every 5 seconds.
-- `F-OUTBOX-2` (`INV-OUTBOX-5`, `event-queue-core.ts:410`): Unscoped `EventQueueCore` returns early when `dispose()` runs during an in-flight `flushNow()`, dropping trailing events and `lecture_hidden`.
+Zero (`0`) open findings exist at `e30a82d46903639dcb3f051863f2873ded11c56a`. All 16 invariants across `formal-ai-task` (`8/8`), `recovery-coordinator` (`3/3`), and `scoped-event-outbox` (`5/5`) hold with `0` violations in both strict (`npm run verify:statechart`) and regression (`npm run gate:statechart`) modes, and all 6 previously caught findings (`F-AI-1..4`, `F-OUTBOX-1..2`) are resolved and locked by `18/18` real-code scratch mutations.
 
 ## Steps for Verifying Changes and Upkeep
 
