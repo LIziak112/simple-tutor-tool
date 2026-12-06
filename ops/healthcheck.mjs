@@ -403,9 +403,11 @@ export async function runHealthcheck(projectRoot, config) {
   );
 
   const apiPort = Number(config.port || 8787);
-  const healthProbe = await probeEndpoint(`http://127.0.0.1:${apiPort}/api/health`);
+  const rawHost = String(config.host || '127.0.0.1').trim();
+  const probeHost = !rawHost || rawHost === '0.0.0.0' ? '127.0.0.1' : rawHost === '::' || rawHost === '::1' ? '[::1]' : rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+  const healthProbe = await probeEndpoint(`http://${probeHost}:${apiPort}/api/health`);
   const teacherProbe = healthProbe.reachable
-    ? await probeEndpoint(`http://127.0.0.1:${apiPort}/api/public/teacher/status`)
+    ? await probeEndpoint(`http://${probeHost}:${apiPort}/api/public/teacher/status`)
     : null;
 
   if (healthProbe.reachable && healthProbe.ok) {
@@ -413,7 +415,7 @@ export async function runHealthcheck(projectRoot, config) {
     addCheck(
       'http',
       'api_probe',
-      `OwnClass 服务探针 (127.0.0.1:${apiPort})`,
+      `OwnClass 服务探针 (${probeHost}:${apiPort})`,
       'pass',
       `在线正常 · 响应耗时 ${healthProbe.latencyMs}ms${tData ? ` · 已有教师账号=${tData.hasTeacher ? '是' : '否'} · 开放注册=${tData.registrationOpen ? '开' : '关'}` : ''}`,
     );
@@ -421,7 +423,7 @@ export async function runHealthcheck(projectRoot, config) {
     addCheck(
       'http',
       'api_probe',
-      `OwnClass 服务探针 (127.0.0.1:${apiPort})`,
+      `OwnClass 服务探针 (${probeHost}:${apiPort})`,
       'warn',
       '当前未运行（点击顶部“启动 OwnClass 服务”即可拉起）',
       'start',

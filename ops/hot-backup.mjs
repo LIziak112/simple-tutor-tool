@@ -96,9 +96,10 @@ export function listBackups(projectRoot) {
   const root = getBackupsRoot(projectRoot);
   const list = [];
   for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
-    if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+    if (ent.isSymbolicLink() || !ent.isDirectory() || ent.name.startsWith('.')) continue;
     const mfPath = path.join(root, ent.name, 'backup-manifest.json');
-    if (!fs.existsSync(mfPath)) continue;
+    const mfStat = fs.lstatSync(mfPath, { throwIfNoEntry: false });
+    if (!mfStat || mfStat.isSymbolicLink() || !mfStat.isFile()) continue;
     try {
       const mf = JSON.parse(fs.readFileSync(mfPath, 'utf8'));
       list.push({
@@ -138,7 +139,11 @@ export function deleteBackup(projectRoot, backupId) {
     throw new Error('非法的备份 ID。');
   }
   const dir = path.join(getBackupsRoot(projectRoot), backupId);
-  if (!fs.existsSync(dir)) throw new Error(`备份不存在: ${backupId}`);
+  const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!st) throw new Error(`备份不存在: ${backupId}`);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`拒绝删除非标准备份目录或符号链接: ${backupId}`);
+  }
   fs.rmSync(dir, { recursive: true, force: true });
   return { deleted: backupId };
 }

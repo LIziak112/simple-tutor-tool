@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
+import { ensureOuterSchema } from '../../apps/server/dist/host-stagec-kv.js';
 import { isAllowedHttpsUrl, resolvesToPublicAddresses } from '../../apps/server/dist/ai-provider-diagnostics.js';
 
 function cookiePair(res) {
@@ -230,4 +231,267 @@ test('AI provider URL validation admits public HTTPS and rejects reserved addres
   for (const address of ['[2001:2::1]', '[2001:20::1]', '[2001:4860::200:5efe:c0a8:2]', '198.51.100.1', '203.0.113.1']) {
     assert.equal(isAllowedHttpsUrl(`https://${address}/v1`), false);
   }
+});
+
+test('Cross-namespace and phantom sessions return 401 on /me, setup username collisions return 409, and outer schema self-heals after table drop', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-tenant-me-'));
+  const server = createOwnClassV3Server({
+    databasePath: path.join(tmpDir, 'ownclass.db'),
+    blobDir: path.join(tmpDir, 'blobs'),
+    backupDir: path.join(tmpDir, 'backups'),
+  });
+  t.after(() => {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  const db = server.handle.app.kernel.store.db;
+  const app = server.app;
+
+  // Cross-role username collision on initial teacher setup must return 409 rather than 500
+  db.prepare(
+    "INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at) VALUES ('stu_acc_collision', 'ns_seed', 'student', 'taken_login', '00112233445566778899aabbccddeeff', '00', 'Seed Student', '2026-11-27T00:00:00.000Z')",
+  ).run();
+  const collisionSetup = await app.request('http://localhost/api/public/teacher/setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ loginName: 'taken_login', password: 'Password123!' }),
+  });
+  assert.equal(collisionSetup.status, 409);
+
+  const setupRes = await app.request('http://localhost/api/public/teacher/setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ loginName: 'tenant_a_teacher', password: 'Password123!' }),
+  });
+  assert.equal(setupRes.status, 201);
+  const teacherCookie = cookiePair(setupRes);
+
+  const stuRes = await app.request('http://localhost/api/teacher/students', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: teacherCookie, 'x-portal': 'teacher' },
+    body: JSON.stringify({ displayName: '租户A学生' }),
+  });
+  assert.equal(stuRes.status, 201);
+  const createdStudent = (await stuRes.json()).data.student;
+
+  // Cross-namespace student session must not read Tenant A student's displayName
+  const foreignStuSess = server.sessionStore.createSession({
+    subjectType: 'student',
+    subjectId: createdStudent.id,
+    namespaceId: 'ns_foreign_other',
+    nowIso: '2026-11-27T00:00:00.000Z',
+  });
+  const foreignStuMe = await app.request('http://localhost/api/student/me', {
+    headers: { Cookie: 'tutor_student_session=' + foreignStuSess.token },
+  });
+  assert.equal(foreignStuMe.status, 401);
+
+  // Cross-namespace or deleted teacher session must return 401 on /api/teacher/me
+  const teacherRow = db.prepare("SELECT account_id FROM host_accounts WHERE username = 'tenant_a_teacher'").get();
+  const foreignTeacherSess = server.sessionStore.createSession({
+    subjectType: 'teacher',
+    subjectId: teacherRow.account_id,
+    namespaceId: 'ns_foreign_other',
+    nowIso: '2026-11-27T00:00:00.000Z',
+  });
+  assert.equal(
+    (await app.request('http://localhost/api/teacher/me', { headers: { Cookie: 'tutor_session=' + foreignTeacherSess.token } })).status,
+    401,
+  );
+  const ghostTeacherSess = server.sessionStore.createSession({
+    subjectType: 'teacher',
+    subjectId: 'tch_deleted_account',
+    namespaceId: 'ns_foreign_other',
+    nowIso: '2026-11-27T00:00:00.000Z',
+  });
+  assert.equal(
+    (await app.request('http://localhost/api/teacher/me', { headers: { Cookie: 'tutor_session=' + ghostTeacherSess.token } })).status,
+    401,
+  );
+
+  // Dropping an outer table on the same connection must be detected and rebuilt by ensureOuterSchema
+  ensureOuterSchema(db);
+  db.exec('DROP TABLE IF EXISTS host_disabled_accounts');
+  ensureOuterSchema(db);
+  const rebuilt = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_disabled_accounts'").get();
+  assert.ok(rebuilt, 'ensureOuterSchema must recreate dropped outer table on the same Database instance');
+});
+
+test('Legacy non-UUID student IDs work across roster and course member writes, reset-password rejects short passwords, and deleting course sections self-heals catalog parents', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-roster-catalog-'));
+  const server = createOwnClassV3Server({
+    databasePath: path.join(tmpDir, 'ownclass.db'),
+    blobDir: path.join(tmpDir, 'blobs'),
+    backupDir: path.join(tmpDir, 'backups'),
+  });
+  t.after(() => {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  const db = server.handle.app.kernel.store.db;
+  const app = server.app;
+
+  const setupRes = await app.request('http://localhost/api/public/teacher/setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ loginName: 'catalog_teacher', password: 'Password123!' }),
+  });
+  assert.equal(setupRes.status, 201);
+  const teacherCookie = cookiePair(setupRes);
+  const tHeaders = { 'Content-Type': 'application/json', Cookie: teacherCookie, 'x-portal': 'teacher' };
+  const nsId = db.prepare("SELECT namespace_id FROM host_accounts WHERE username = 'catalog_teacher'").get().namespace_id;
+
+  // Seed migrated non-UUID student
+  db.prepare(
+    "INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at) VALUES ('stu_v2_legacy_01', ?, '迁移老学生', 'legacy_hash_01', '2099-01-01T00:00:00.000Z', '2026-11-27T00:00:00.000Z')",
+  ).run(nsId);
+
+  const listRes = await (await app.request('http://localhost/api/teacher/students', { headers: { Cookie: teacherCookie } })).json();
+  const legacySummary = listRes.data.students.find((s) => s.displayName === '迁移老学生');
+  assert.ok(legacySummary);
+  const pubStuId = legacySummary.id;
+  assert.notEqual(pubStuId, 'stu_v2_legacy_01');
+
+  // 1. PATCH, reset-link, reset-password via publicStudentId
+  const patchStu = await app.request(`http://localhost/api/teacher/students/${pubStuId}`, {
+    method: 'PATCH',
+    headers: tHeaders,
+    body: JSON.stringify({ note: '重点跟进', loginName: 'legacy_stu_login' }),
+  });
+  assert.equal(patchStu.status, 200);
+  assert.equal((await patchStu.json()).data.note, '重点跟进');
+
+  const resetLink = await app.request(`http://localhost/api/teacher/students/${pubStuId}/reset-link`, {
+    method: 'POST',
+    headers: { Cookie: teacherCookie },
+  });
+  assert.equal(resetLink.status, 200);
+  assert.match((await resetLink.json()).data.linkToken, /^stulnk_/);
+
+  const setValidPw = await app.request(`http://localhost/api/teacher/students/${pubStuId}/reset-password`, {
+    method: 'POST',
+    headers: tHeaders,
+    body: JSON.stringify({ password: 'ValidStudentPassword1!' }),
+  });
+  assert.equal(setValidPw.status, 200);
+
+  const stuLogin = await app.request('http://localhost/api/public/student/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ loginName: 'legacy_stu_login', password: 'ValidStudentPassword1!' }),
+  });
+  assert.equal(stuLogin.status, 200);
+  const stuCookie = cookiePair(stuLogin);
+
+  // 2. Short password in JSON body must return 400 without revoking existing session or overwriting password
+  const badPw = await app.request(`http://localhost/api/teacher/students/${pubStuId}/reset-password`, {
+    method: 'POST',
+    headers: tHeaders,
+    body: JSON.stringify({ password: '123' }),
+  });
+  assert.equal(badPw.status, 400);
+  assert.equal((await badPw.json()).error, 'VALIDATION_FAILED');
+  assert.equal(
+    (await app.request('http://localhost/api/student/me', { headers: { Cookie: stuCookie } })).status,
+    200,
+  );
+
+  // Bodyless POST still auto-generates random password
+  const autoPw = await app.request(`http://localhost/api/teacher/students/${pubStuId}/reset-password`, {
+    method: 'POST',
+    headers: { Cookie: teacherCookie },
+  });
+  assert.equal(autoPw.status, 200);
+
+  // 3. Course member enroll & remove via publicStudentId
+  const courseRes = await app.request('http://localhost/api/teacher/courses', {
+    method: 'POST',
+    headers: tHeaders,
+    body: JSON.stringify({ name: '迁移兼容课程' }),
+  });
+  assert.equal(courseRes.status, 201);
+  const courseId = (await courseRes.json()).data.id;
+
+  const addMem = await app.request(`http://localhost/api/teacher/courses/${courseId}/members`, {
+    method: 'POST',
+    headers: tHeaders,
+    body: JSON.stringify({ studentIds: [pubStuId] }),
+  });
+  assert.equal(addMem.status, 200);
+  const detailAfterAdd = await (await app.request(`http://localhost/api/teacher/courses/${courseId}`, { headers: { Cookie: teacherCookie } })).json();
+  assert.equal(detailAfterAdd.data.members.length, 1);
+
+  const delMem = await app.request(`http://localhost/api/teacher/courses/${courseId}/members`, {
+    method: 'DELETE',
+    headers: tHeaders,
+    body: JSON.stringify({ studentIds: [pubStuId] }),
+  });
+  assert.equal(delMem.status, 200);
+  const detailAfterDel = await (await app.request(`http://localhost/api/teacher/courses/${courseId}`, { headers: { Cookie: teacherCookie } })).json();
+  assert.equal(detailAfterDel.data.members.length, 0);
+
+  // 4. Deleting a non-empty section cleans publish_at and self-heals catalog parents (even with legacy non-UUID item & stale parent entry)
+  const createSecOuter = await app.request(`http://localhost/api/teacher/courses/${courseId}/catalog`, {
+    method: 'POST',
+    headers: tHeaders,
+    body: JSON.stringify({ action: 'createFolder', title: '第一章', parentId: null }),
+  });
+  assert.equal(createSecOuter.status, 201);
+  const outerSecId = (await createSecOuter.json()).data.id;
+
+  const createSecInner = await app.request(`http://localhost/api/teacher/courses/${courseId}/catalog`, {
+    method: 'POST',
+    headers: tHeaders,
+    body: JSON.stringify({ action: 'createFolder', title: '1.1 小节', parentId: outerSecId }),
+  });
+  assert.equal(createSecInner.status, 201);
+  const innerSecId = (await createSecInner.json()).data.id;
+
+  await app.request(`http://localhost/api/teacher/course-items/${outerSecId}`, {
+    method: 'PATCH',
+    headers: tHeaders,
+    body: JSON.stringify({ publishAt: '2099-01-01T00:00:00.000Z' }),
+  });
+
+  // Inject a v2-migrated non-UUID item and a historical dangling parent key
+  db.prepare(
+    "INSERT INTO host_course_items (id, course_id, namespace_id, item_type, ref_id, title, sort_order, visible, created_at) VALUES ('ci_v2_non_uuid', ?, ?, 'lecture', 'lec_missing', '旧讲义条目', 99, 1, '2026-11-27T00:00:00.000Z')",
+  ).run(courseId, nsId);
+  const rawParentsRow = db
+    .prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = 'course_item_parents'")
+    .get(nsId, courseId);
+  const pollutedParents = {
+    ...JSON.parse(rawParentsRow.value_json),
+    ci_v2_non_uuid: outerSecId,
+    ghost_deleted_item: 'ghost_deleted_section',
+  };
+  db.prepare(
+    "UPDATE host_kv_prefs SET value_json = ? WHERE namespace_id = ? AND scope_id = ? AND pref_key = 'course_item_parents'",
+  ).run(JSON.stringify(pollutedParents), nsId, courseId);
+
+  const delOuter = await app.request(`http://localhost/api/teacher/course-items/${outerSecId}`, {
+    method: 'DELETE',
+    headers: { Cookie: teacherCookie },
+  });
+  assert.equal(delOuter.status, 200);
+
+  // Publish-at metadata for deleted item must be cleaned up
+  const leftoverPublish = db
+    .prepare("SELECT 1 FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = 'course_item_publish_at'")
+    .get(nsId, outerSecId);
+  assert.equal(leftoverPublish, undefined);
+
+  // Remove the non-UUID item via DELETE endpoint as well, then confirm catalog commands work without 404 COURSE_FOLDER_NOT_FOUND
+  const delLegacyItem = await app.request('http://localhost/api/teacher/course-items/ci_v2_non_uuid', {
+    method: 'DELETE',
+    headers: { Cookie: teacherCookie },
+  });
+  assert.equal(delLegacyItem.status, 200);
+
+  const catalogAfterDelete = await app.request(`http://localhost/api/teacher/courses/${courseId}/catalog`, {
+    method: 'POST',
+    headers: tHeaders,
+    body: JSON.stringify({ action: 'createFolder', title: '第二章', parentId: innerSecId }),
+  });
+  assert.equal(catalogAfterDelete.status, 201);
 });
