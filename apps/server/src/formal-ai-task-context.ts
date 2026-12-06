@@ -304,7 +304,7 @@ export function isConnectionReady(connection: AiConnectionPublic): boolean {
   }
 }
 
-export async function readAiQuestion(
+async function readAiQuestion(
   deps: FormalAiTaskServiceDeps,
   actor: ActorContext,
   attemptId: string,

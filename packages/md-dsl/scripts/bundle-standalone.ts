@@ -13,6 +13,7 @@ await build({
     ),
   },
   bundle: true,
+  preserveSymlinks: true,
   platform: "node",
   format: "esm",
   // YAML's bundled CommonJS implementation requires Node's process builtin.
