@@ -33,7 +33,7 @@ function makeAuditProbe(server) {
     const anchor = engine.getRunAnchor(runId);
     if (!anchor || anchor.namespaceId !== namespaceId || anchor.learnerId !== studentId
       || authorityStore.isRunErased({ namespaceId, runId, learnerOpaqueId: anchor.learnerOpaqueId,
-        originErasureSeq: authorityStore.getRunOriginErasureSeq(runId) ?? 0 })) return { error: 'Missing or erased mapped run' };
+        originErasureSeq: authorityStore.getRunOriginErasureSeq(runId, namespaceId) ?? 0 })) return { error: 'Missing or erased mapped run' };
     const actor = { namespaceId, principalId: role === 'student' ? studentId : teacherId, principalKind: 'human',
       ...(role === 'student' ? { learnerId: studentId } : {}), auditPurpose: 'v2-migration-audit', hostMeta: { role } };
     const resource = new URL(route, 'http://127.0.0.1');

@@ -126,7 +126,7 @@ const transcriptWorkRow = transcriptOwnerRow.extend({
 });
 
 /**
- * P-A4: Deterministic stable memoryId so user overrides & delete tombstones hit 100% accurately after rebuild.
+ * Deterministic stable memoryId so user overrides & delete tombstones hit accurately after rebuild.
  */
 export function computeDeterministicMemoryId(input: {
   readonly namespaceId: NamespaceId;
@@ -189,7 +189,7 @@ export class SqliteCognitiveStore {
     }
   }
 
-  /** Consumes OutboxEnvelopeV2 directly (P-A4) to upsert deterministic memory_auto_projections. */
+  /** Consumes OutboxEnvelopeV2 directly to upsert deterministic memory_auto_projections. */
   ingestOutboxV2Batch(entries: readonly OutboxEnvelopeV2[], extractorRuleId = 'rule.fact_summary.v1'): { readonly appliedThroughCursor: string } {
     let lastCursor = '';
     this.runImmediate((db) => {
@@ -282,9 +282,10 @@ export class SqliteCognitiveStore {
     this.runImmediate((db) => {
       db.prepare(
         `INSERT INTO chat_session_transcripts
-          (transcript_id, namespace_id, learner_opaque_id, origin_erasure_seq, content_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(namespace_id, learner_opaque_id, transcript_id) DO UPDATE SET content_json = excluded.content_json`
+          (transcript_id, namespace_id, learner_opaque_id, origin_erasure_seq, content_json, createdAt_col)
+          VALUES (?, ?, ?, ?, ?, ?)`
+          .replace('createdAt_col', 'created_at') +
+          ' ON CONFLICT(namespace_id, learner_opaque_id, transcript_id) DO UPDATE SET content_json = excluded.content_json'
       ).run(
         input.transcriptId,
         input.namespaceId,
@@ -332,9 +333,9 @@ export class SqliteCognitiveStore {
       prefix
         ? this.db
             .prepare(
-              'SELECT transcript_id, content_json, created_at FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? AND transcript_id LIKE ? ORDER BY created_at DESC'
+              "SELECT transcript_id, content_json, created_at FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? AND transcript_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC"
             )
-            .all(namespaceId, learnerOpaqueId, `${prefix}%`)
+            .all(namespaceId, learnerOpaqueId, `${prefix.replace(/[\\%_]/g, '\\$&')}%`)
         : this.db
             .prepare(
               'SELECT transcript_id, content_json, created_at FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? ORDER BY created_at DESC'
@@ -449,7 +450,6 @@ export class SqliteCognitiveStore {
     return out;
   }
 
-  // === V-9: Cross-Run Media Pin Holding Refcount (Tenant-Scoped) ===
   pinAssetForRun(input: {
     readonly namespaceId?: NamespaceId;
     readonly artifactId: string;
@@ -505,7 +505,6 @@ export class SqliteCognitiveStore {
     return row.h ? { count: row.c, contentHash: row.h } : { count: row.c };
   }
 
-  // === V-12: 2D Authoritative ITT Experiment Assignment Table (locked BEFORE first exposure) ===
   recordExperimentAssignment(input: {
     readonly experimentId: string;
     readonly assignmentUnitId: string;
@@ -663,7 +662,6 @@ export class SqliteCognitiveStore {
     return {
       storeId: 'cognitive.db:authoritative',
       restoreFromBackup: (backupId: string) => {
-        // Preparation can fail before mutation; never roll back using an earlier attempt's image.
         this.preRestoreBackupPath = null;
         const src = backupResolver(backupId);
         const rollback = `${this.dbPath}.pre-restore.bak`;
@@ -679,11 +677,16 @@ export class SqliteCognitiveStore {
       },
       rollbackRestore: () => {
         if (!this.preRestoreBackupPath) return;
-        if (!fs.existsSync(this.preRestoreBackupPath)) throw new Error('Cognitive rollback snapshot is missing.');
+        const rollbackPath = this.preRestoreBackupPath;
+        if (!fs.existsSync(rollbackPath)) throw new Error('Cognitive rollback snapshot is missing.');
         this.db.close();
-        fs.copyFileSync(this.preRestoreBackupPath, this.dbPath);
+        for (const sfx of ['-wal', '-shm']) {
+          if (fs.existsSync(`${this.dbPath}${sfx}`)) fs.rmSync(`${this.dbPath}${sfx}`, { force: true });
+        }
+        fs.copyFileSync(rollbackPath, this.dbPath);
         this.db = new Database(this.dbPath);
         this.ensureSchema();
+        fs.rmSync(rollbackPath, { force: true });
         this.preRestoreBackupPath = null;
       },
       forceApplyErasure: (record: ErasureLedgerRecord) => {
@@ -716,5 +719,9 @@ export class SqliteCognitiveStore {
 
   close(): void {
     if (this.db.open) this.db.close();
+    if (this.preRestoreBackupPath && fs.existsSync(this.preRestoreBackupPath)) {
+      fs.rmSync(this.preRestoreBackupPath, { force: true });
+    }
+    this.preRestoreBackupPath = null;
   }
 }

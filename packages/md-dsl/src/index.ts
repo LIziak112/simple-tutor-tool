@@ -1,4 +1,3 @@
-export { QUESTION_NODES_VERSION } from "@tutor/contract";
 export type { LintOptions, LintResult } from "./lint/lint.ts";
 export { lintDocument } from "./lint/lint.ts";
 export { LINT_RULES } from "./lint/rules.ts";

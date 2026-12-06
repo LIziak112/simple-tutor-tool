@@ -137,7 +137,7 @@ function lintEmptyPractice(parsed: ParsedDocument, tree: Root): LintIssue[] {
 }
 
 /** 合并排序：行 → 列 → code → message，保证同输入输出稳定（「复制错误给 AI」列表顺序可复现） */
-export function sortIssues(issues: readonly LintIssue[]): LintIssue[] {
+function sortIssues(issues: readonly LintIssue[]): LintIssue[] {
   return [...issues].sort(
     (a, b) =>
       a.line - b.line ||

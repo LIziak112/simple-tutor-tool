@@ -95,7 +95,7 @@ export function kernelOk<T>(value: T): Result<T> {
   return { ok: true, value };
 }
 
-export function stripRestrictedAssets(item: ContentItem): PublicContentItem {
+function stripRestrictedAssets(item: ContentItem): PublicContentItem {
   const { restrictedAssets: _removed, ...pub } = item;
   return pub;
 }

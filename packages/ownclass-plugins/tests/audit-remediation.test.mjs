@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  AnnotationArtifactDriver,
   InkArtifactDriver,
   OutboxWrongBookProjector,
   OwnClassKernelApp,
@@ -278,4 +279,136 @@ test('Audit H-1, H-2, H-3 & M-1: WrongBook real nodeId + revoke + redo clear; co
 
   handle.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('AnnotationArtifactDriver enforces symlink containment, payload schema, namespace-scoped IDs, JCS hash verification, and derived sentinel compatibility', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-ann-drv-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const blobDir = path.join(tmpDir, 'blobs');
+  const drv = new AnnotationArtifactDriver(blobDir);
+  const actorA = { namespaceId: 'ns_alpha', principalId: 's1', principalKind: 'human', auditPurpose: 'ann-test' };
+  const actorB = { namespaceId: 'ns_beta', principalId: 's2', principalKind: 'human', auditPurpose: 'ann-test' };
+  const validPayload = {
+    anchorTargetId: 'mat_1',
+    marks: [{ id: 'm1', kind: 'highlight', range: [0, 5], note: 'important' }],
+  };
+
+  // 1. Reject invalid marks array items
+  const badMarks = await drv.freezeAndVerify({
+    actor: actorA,
+    rawContent: { anchorTargetId: 'mat_1', marks: [null, 42] },
+  });
+  assert.equal(badMarks.ok, false);
+
+  // 2. Default artifactId is scoped by tenant namespace so identical annotations in two namespaces do not collide
+  const refA = await drv.freezeAndVerify({ actor: actorA, rawContent: validPayload });
+  const refB = await drv.freezeAndVerify({ actor: actorB, rawContent: validPayload });
+  assert.equal(refA.ok, true);
+  assert.equal(refB.ok, true);
+  assert.notEqual(refA.value.artifactId, refB.value.artifactId);
+
+  // 3. Cold-start read with derived sentinel ('sha256:jcs-v1:derived') succeeds on untampered payload
+  const coldDrv = new AnnotationArtifactDriver(blobDir);
+  const derivedOk = await coldDrv.renderReadOnly({
+    ...refA.value,
+    contentHash: 'sha256:jcs-v1:derived',
+  });
+  assert.equal(derivedOk.ok, true);
+  assert.deepEqual(derivedOk.value.representation, validPayload);
+
+  // 4. Symlink inside blobDir pointing outside is blocked
+  const outsidePath = path.join(tmpDir, 'outside.json');
+  fs.writeFileSync(outsidePath, JSON.stringify(validPayload), 'utf8');
+  fs.symlinkSync(outsidePath, path.join(blobDir, 'ann_sym.r1.ann.json'));
+  const symRes = await coldDrv.renderReadOnly({
+    ...refA.value,
+    artifactId: 'ann_sym',
+    revision: 1,
+    contentHash: 'sha256:jcs-v1:derived',
+  });
+  assert.equal(symRes.ok, false);
+
+  // 5. Tampering valid-schema field on disk is caught by real contentHash AND by warm-instance derived sentinel
+  const diskFileA = path.join(blobDir, `${refA.value.artifactId}.r${refA.value.revision}.ann.json`);
+  fs.writeFileSync(
+    diskFileA,
+    JSON.stringify({
+      anchorTargetId: 'mat_1',
+      marks: [{ id: 'm1', kind: 'highlight', range: [0, 5], note: 'tampered note' }],
+    }),
+    'utf8',
+  );
+  const tamperedRealRef = await coldDrv.renderReadOnly(refA.value);
+  assert.equal(tamperedRealRef.ok, false);
+  const tamperedWarmDerived = await drv.renderReadOnly({
+    ...refA.value,
+    contentHash: 'sha256:jcs-v1:derived',
+  });
+  assert.equal(tamperedWarmDerived.ok, false);
+
+  // 6. Corrupt JSON on disk returns Result error instead of throwing SyntaxError
+  fs.writeFileSync(diskFileA, '{broken-json', 'utf8');
+  const corruptRes = await coldDrv.renderReadOnly({
+    ...refA.value,
+    contentHash: 'sha256:jcs-v1:derived',
+  });
+  assert.equal(corruptRes.ok, false);
+});
+
+test('OwnClassKernelApp rejects malformed percent-encoded URLs, empty startRun bodies, and invalid telemetry arrays with HTTP 400', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-kapp-400-'));
+  const app = new OwnClassKernelApp({
+    databasePath: path.join(tmpDir, 'kernel.db'),
+    blobDir: path.join(tmpDir, 'blobs'),
+    allowInsecureDevHeaderAuth: true,
+  });
+  const srv = app.createHttpServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(r));
+    app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const headers = {
+    'x-namespace-id': 'ns_1',
+    'x-principal-id': 'tch_1',
+    'x-role': 'teacher',
+    'x-learner-id': 'stu_1',
+    'content-type': 'application/json',
+  };
+
+  const badView = await fetch(`${base}/api/kernel/runs/%E0%A4%A/view`, { headers });
+  assert.equal(badView.status, 400);
+
+  const badCmd = await fetch(`${base}/api/kernel/runs/%E0%A4%A/commands`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  assert.equal(badCmd.status, 400);
+
+  const badStartRun = await fetch(`${base}/api/kernel/runs`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  assert.equal(badStartRun.status, 400);
+
+  const badTelStr = await fetch(`${base}/api/kernel/telemetry`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ events: 'not-an-array' }),
+  });
+  assert.equal(badTelStr.status, 400);
+
+  const badTelNull = await fetch(`${base}/api/kernel/telemetry`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ events: [null] }),
+  });
+  assert.equal(badTelNull.status, 400);
 });

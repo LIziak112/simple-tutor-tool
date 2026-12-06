@@ -15,7 +15,8 @@ import { migrateV2ToV3InProcess } from '../../scripts/migrate-v2-to-v3.mjs';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const MIGRATE_SCRIPT = 'scripts/migrate-v2-to-v3.mjs';
 const HARNESS_CACHE_ROOT = path.join(os.tmpdir(), 'ownclass-harness-cache-v1');
-const MIGRATION_CACHE_DEP_DIRS = [
+export const MIGRATION_CACHE_DEP_DIRS = [
+  'apps/server/dist',
   'packages/kernel-core/dist',
   'packages/kernel-runtime/dist',
   'packages/ownclass-plugins/dist',

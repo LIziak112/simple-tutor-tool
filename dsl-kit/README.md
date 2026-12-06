@@ -26,8 +26,16 @@ node /path/to/dsl-kit/tutor-lint.mjs /path/to/材料目录
 生成规范中的 `pnpm tutor-lint` / `pnpm gen:spec` 是原工具链命令名；本仓库使用 npm 工作区，实际维护命令为：
 
 ```sh
+# 在仓库根目录直接运行独立包校验
+node dsl-kit/tutor-lint.mjs samples/v2
+
+# 通过工作区源码入口校验（相对路径以 packages/md-dsl/ 为基准）
 npm run tutor-lint --workspace @tutor/md-dsl -- ../../samples/v2
+
+# 同步刷新 docs/dsl、dsl-kit 规范镜像并重新打包 dsl-kit/tutor-lint.mjs
 npm run gen-spec --workspace @tutor/md-dsl
+
+# 仅重新打包独立校验器 dsl-kit/tutor-lint.mjs
 npm run bundle-standalone --workspace @tutor/md-dsl
 ```
 

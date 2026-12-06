@@ -1669,9 +1669,16 @@
                 "maximum": 9007199254740991
               },
               "changeCount": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "timeToFirstHintSec": {
                 "anyOf": [
