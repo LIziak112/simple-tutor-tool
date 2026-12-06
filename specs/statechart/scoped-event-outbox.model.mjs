@@ -12,6 +12,7 @@ const OWNER_A = Object.freeze({ origin: 'https://www.ownclass.top', studentId: '
 const OWNER_B = Object.freeze({ origin: 'https://www.ownclass.top', studentId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' });
 const GUARDED_GLOBALS = ['navigator', 'document', 'window', 'localStorage', 'setInterval', 'clearInterval'];
 const SAMPLE_FOCUS = Object.freeze({ type: 'lecture_section_focus', clientTs: 1_700_000_000_000, lectureId: 'lec-1', headingIndex: 0 });
+const SAMPLE_JUMP = Object.freeze({ type: 'lecture_toc_jump', clientTs: 1_700_000_000_000, lectureId: 'lec-1', headingIndex: 1 });
 
 function snapshotGlobalDescriptors() {
   return GUARDED_GLOBALS.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
@@ -126,7 +127,7 @@ export async function runScopedOutboxModelCheck(opts = {}) {
         if (v.storedBatches === 0 && v.online) {
           let calledNet = false;
           const hOff = mountScoped(false, 'visible', async () => { calledNet = true; return Response.json({ ok: true, data: {} }); });
-          hOff.queue.track({ type: 'lecture_toc_jump', clientTs: 1_700_000_000_000, lectureId: 'lec-1', headingIndex: 1 });
+          hOff.queue.track(SAMPLE_JUMP);
           await hOff.queue.flush();
           out.push({ action: 'go_offline_and_track', next: { ...v, online: false, storedBatches: hOff.st.totalCount(), droppedWithoutFullAck: hOff.st.totalCount() === 0 || calledNet, storeEntriesJson: hOff.st.serialize() } });
 
@@ -135,6 +136,7 @@ export async function runScopedOutboxModelCheck(opts = {}) {
             throw new Error('Unexpected HTTP deliver on hidden beacon path');
           }, OWNER_A, 'lec-1', true);
           hBea.queue.track(SAMPLE_FOCUS);
+          hBea.queue.track(SAMPLE_JUMP);
           await hBea.queue.flush();
           out.push({ action: 'track_and_hide_beacon', next: { ...v, visibility: 'hidden', storedBatches: hBea.st.totalCount(), beaconSentUnacked: true, droppedWithoutFullAck: hBea.st.totalCount() === 0, storeEntriesJson: hBea.st.serialize() } });
 
@@ -143,6 +145,7 @@ export async function runScopedOutboxModelCheck(opts = {}) {
             return new Response(JSON.stringify({ ok: false, error: 'INTERNAL', message: '502' }), { status: 502, headers: { 'content-type': 'application/json' } });
           }, OWNER_A, 'lec-1', true);
           h5xx.queue.track(SAMPLE_FOCUS);
+          h5xx.queue.track(SAMPLE_JUMP);
           await h5xx.queue.flush();
           out.push({ action: 'track_and_5xx', next: { ...v, storedBatches: h5xx.st.totalCount(), droppedWithoutFullAck: h5xx.st.totalCount() === 0, storeEntriesJson: h5xx.st.serialize() } });
 
@@ -181,7 +184,12 @@ export async function runScopedOutboxModelCheck(opts = {}) {
 
         if (v.storedBatches > 0 && v.online) {
           if (!v.partialAckedOnce) {
-            const hPart = mountScoped(true, 'visible', async (url) => String(url).endsWith('/devices/register') ? Response.json({ ok: true, data: {} }) : Response.json({ ok: true, data: { accepted: 1, acknowledgedIds: [] } }), OWNER_A, 'lec-1', true);
+            const hPart = mountScoped(true, 'visible', async (url, init) => {
+              if (String(url).endsWith('/devices/register')) return Response.json({ ok: true, data: {} });
+              const body = JSON.parse(String(init?.body ?? '{}'));
+              const partialIds = (body.delivery?.eventIds ?? []).slice(0, 1);
+              return Response.json({ ok: true, data: { accepted: partialIds.length, acknowledgedIds: partialIds } });
+            }, OWNER_A, 'lec-1', true);
             await hPart.queue.flush();
             out.push({ action: 'flush_partial_ack', next: { ...v, visibility: 'visible', beaconSentUnacked: false, partialAckedOnce: true, storedBatches: hPart.st.totalCount(), droppedWithoutFullAck: hPart.st.totalCount() === 0, storeEntriesJson: hPart.st.serialize() } });
           }
@@ -189,7 +197,7 @@ export async function runScopedOutboxModelCheck(opts = {}) {
           const hFull = mountScoped(true, 'visible', async (url, init) => {
             if (String(url).endsWith('/devices/register')) return Response.json({ ok: true, data: {} });
             const body = JSON.parse(String(init?.body ?? '{}'));
-            return Response.json({ ok: true, data: { accepted: 1, acknowledgedIds: body.delivery?.eventIds ?? [] } });
+            return Response.json({ ok: true, data: { accepted: (body.delivery?.eventIds ?? []).length, acknowledgedIds: body.delivery?.eventIds ?? [] } });
           }, OWNER_A, 'lec-1', true);
           await hFull.queue.flush();
           out.push({ action: 'flush_full_ack', next: { ...v, visibility: 'visible', beaconSentUnacked: false, partialAckedOnce: false, storedBatches: hFull.st.totalCount(), storeEntriesJson: hFull.st.serialize() } });

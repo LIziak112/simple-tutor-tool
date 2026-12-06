@@ -75,8 +75,9 @@ export const formalAiView = {
       case 'mcp_lease_timeout':
         return '领取满10分钟超时';
       case 'mcp_reconcile_expire':
-      case 'mcp_reply_stale':
         return '超时回队并拒收迟到写回';
+      case 'mcp_reply_stale':
+        return to.staleReplyOverwroteMessages ? '迟到回信越权写入' : '超时回队并拒收迟到写回';
       case 'mcp_reply_ok':
         return '凭有效租约写回回信';
       case 'link_share_create':

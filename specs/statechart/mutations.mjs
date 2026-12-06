@@ -142,10 +142,10 @@ export const BUILTIN_SCRATCH_MUTATIONS = Object.freeze([
     target: 'scoped-event-outbox',
     relFile: 'apps/web/src/portals/clients/scoped-event-outbox-client.ts',
     expectedBrokenInvariantId: 'INV-OUTBOX-1',
-    descriptionCn: '破坏全量回执校验：忽略 acknowledgedIds 子集核对直接提前删空本机待发批次',
+    descriptionCn: '弱化全量回执校验量词：将 entry.eventIds.every 退化为 entry.eventIds.some 导致部分回执即提前删空批次',
     applyMutation: (src) =>
       applyPatchesOrThrow('MUT-OUTBOX-1', 'apps/web/src/portals/clients/scoped-event-outbox-client.ts', src, [
-        ['return entry.eventIds.every((id) => acknowledged.has(id));', 'return Boolean(acknowledged) || true;'],
+        ['entry.eventIds.every(', 'entry.eventIds.some('],
       ]),
   },
   {
