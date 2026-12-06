@@ -19,7 +19,7 @@ import {
 } from '../../scripts/run-verify-pipeline.mjs';
 import { classifyPackageTestFiles } from '../../scripts/run-vitest-all.mjs';
 import { ensureBlankV3Template, resolveBlankV3TemplateCacheKey } from '../harness/in-process-v3-server.mjs';
-import { resolveGoldenMigrationCacheDir, seedWave2LegacySource } from '../harness/legacy-migration-fixture.mjs';
+import { MIGRATION_CACHE_DEP_DIRS, resolveGoldenMigrationCacheDir, seedWave2LegacySource } from '../harness/legacy-migration-fixture.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -329,4 +329,50 @@ test('Check 7: prepare-worktree isolates workspace symlinks & seeds warm caches,
   const warmBuild = await runFastBuild({ cwd: wtDir, quiet: true });
   assert.equal(warmBuild.ok, true);
   assert.equal(warmBuild.skippedCount, BUILD_TARGETS.length, `Expected all ${BUILD_TARGETS.length} targets cached in warm worktree`);
+});
+
+test('Check 8: migration golden cache digest covers every relative import of scripts/migrate-*.mjs and invalidates on sub-module or server dist edits', (t) => {
+  assert.ok(MIGRATION_CACHE_DEP_DIRS.includes('apps/server/dist'), 'MIGRATION_CACHE_DEP_DIRS must cover apps/server/dist');
+  const migrateScripts = fs.globSync('scripts/migrate-*.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
+  const migrateSet = new Set(migrateScripts);
+  for (const expected of ['scripts/migrate-v2-staging.mjs', 'scripts/migrate-v2-catalog.mjs', 'scripts/migrate-v2-attempts.mjs']) {
+    assert.ok(migrateSet.has(expected), `Expected decomposed module ${expected} in scripts/migrate-*.mjs`);
+  }
+
+  const relImportRe = /(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"](\.[^'"]+)['"]|\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+  for (const scriptRel of migrateScripts) {
+    const clean = stripCommentsPreserveOffsets(fs.readFileSync(path.join(REPO_ROOT, scriptRel), 'utf8'));
+    const scriptDir = path.posix.dirname(scriptRel);
+    for (const m of clean.matchAll(relImportRe)) {
+      const spec = m[1] ?? m[2];
+      const targetRel = path.posix.normalize(path.posix.join(scriptDir, spec));
+      assert.ok(fs.existsSync(path.join(REPO_ROOT, targetRel)), `${scriptRel} imports missing relative path ${targetRel}`);
+      const covered =
+        migrateSet.has(targetRel) ||
+        MIGRATION_CACHE_DEP_DIRS.some((dir) => targetRel.startsWith(`${dir}/`) && targetRel.endsWith('.js'));
+      assert.ok(covered, `${scriptRel} relative import ${targetRel} is not covered by computeMigrationCodeDigest`);
+    }
+  }
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-mig-digest-'));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  for (const rel of [
+    'tests/harness/legacy-migration-fixture.mjs',
+    'packages/kernel-runtime/src/schema.sql',
+    'scripts/migrate-v2-to-v3.mjs',
+    'scripts/migrate-v2-catalog.mjs',
+    'apps/server/dist/v3-app.js',
+  ]) {
+    const abs = path.join(tmpRoot, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, `// seed ${rel}\n`);
+  }
+  const baseDir = resolveGoldenMigrationCacheDir('inproc', 'digest-probe', seedWave2LegacySource, tmpRoot);
+  fs.appendFileSync(path.join(tmpRoot, 'scripts/migrate-v2-catalog.mjs'), '// catalog edit\n');
+  const afterSubmoduleDir = resolveGoldenMigrationCacheDir('inproc', 'digest-probe', seedWave2LegacySource, tmpRoot);
+  assert.notEqual(afterSubmoduleDir, baseDir, 'Editing decomposed scripts/migrate-v2-catalog.mjs must invalidate golden cache');
+
+  fs.appendFileSync(path.join(tmpRoot, 'apps/server/dist/v3-app.js'), '// server dist edit\n');
+  const afterServerDistDir = resolveGoldenMigrationCacheDir('inproc', 'digest-probe', seedWave2LegacySource, tmpRoot);
+  assert.notEqual(afterServerDistDir, afterSubmoduleDir, 'Editing apps/server/dist/*.js must invalidate golden cache');
 });
