@@ -534,23 +534,6 @@ function nextUnusedSequence(
 }
 
 function backfillHostMemoRows(db: Database.Database): void {
-  const incomplete = z
-    .object({ count: z.number().int().nonnegative() })
-    .strict()
-    .parse(
-      db
-        .prepare(
-          `SELECT COUNT(*) AS count
-           FROM host_memos AS memo
-           WHERE memo_seq IS NULL OR recorded_at_utc IS NULL
-              OR NOT EXISTS (
-                SELECT 1 FROM host_memo_client_keys AS client_key
-                WHERE client_key.memo_id = memo.memo_id
-              )`,
-        )
-        .get(),
-    ).count;
-  if (incomplete === 0) return;
 
   const rows = z.array(hostMemoMigrationRowSchema).parse(
     db
@@ -636,10 +619,36 @@ function backfillHostMemoRows(db: Database.Database): void {
   }
 }
 
+function hasIncompleteHostMemoRows(db: Database.Database): boolean {
+  return (
+    db
+      .prepare(
+        `SELECT 1
+         FROM host_memos AS memo
+         WHERE memo_seq IS NULL OR recorded_at_utc IS NULL
+            OR NOT EXISTS (
+              SELECT 1 FROM host_memo_client_keys AS client_key
+              WHERE client_key.memo_id = memo.memo_id
+            )
+         LIMIT 1`,
+      )
+      .get() !== undefined
+  );
+}
+
+export function backfillPendingHostMemoRows(db: Database.Database): void {
+  if (!hasIncompleteHostMemoRows(db)) return;
+  if (db.inTransaction) {
+    backfillHostMemoRows(db);
+  } else {
+    db.transaction(() => backfillHostMemoRows(db)).immediate();
+  }
+}
+
 export function ensureHostMemoSchema(db: Database.Database): void {
   addHostMemoColumns(db);
   db.exec(HOST_MEMO_STATE_SCHEMA_SQL);
-  db.transaction(() => backfillHostMemoRows(db)).immediate();
+  backfillPendingHostMemoRows(db);
 }
 
 function readHostMemoClientKey(

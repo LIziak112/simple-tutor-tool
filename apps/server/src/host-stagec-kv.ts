@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { ensureAssignmentSchema } from './assignment-schema.js';
 import { publicStudentId } from './host-crypto-primitives.js';
-import { ensureHostMemoSchema } from './host-memo-store.js';
+import { backfillPendingHostMemoRows, ensureHostMemoSchema } from './host-memo-store.js';
 
 const countRowSchema = z.object({ cnt: z.number().int().nonnegative() });
 const kvPrefRowSchema = z.object({ value_json: z.string() }).optional();
@@ -270,6 +270,7 @@ export function ensureStageCSchema(db: Database.Database): void {
     stageCInitializedDbs.has(db) &&
     hasAllSentinelTables(db, STAGE_C_TABLES_IN_SQL, STAGE_C_SENTINEL_TABLES.length)
   ) {
+    backfillPendingHostMemoRows(db);
     return;
   }
   db.exec(STAGE_C_SCHEMA_SQL);
