@@ -1,4 +1,3 @@
-import { chooseSelectOption } from "@/test/select-test-utils";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
   AssignmentDetailData,
@@ -6,17 +5,17 @@ import type {
   TeacherAssignment,
 } from "@tutor/contract";
 import { MemoryRouter } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  ApiError,
-  fetchAiPolicyOverrideApi,
-  fetchAssignmentDetailApi,
-  fetchStudentsApi,
-  fetchTeacherAiSettingsApi,
-  putAiPolicyOverrideApi,
-  updateAssignmentApi,
-} from "@/test/api-mock-seam";
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
+import { ApiError } from "@/lib/api-response";
 import { localInputToUtcIso } from "@/lib/time";
+import { testClientServices } from "@/test/portal-fixture";
 import {
   fireEvent,
   render,
@@ -24,37 +23,26 @@ import {
   waitFor,
   within,
 } from "@/test/render-with-portal";
+import { chooseSelectOption } from "@/test/select-test-utils";
 import { AssignmentEditDialog } from "./AssignmentEditDialog";
 
 /**
- * 作业编辑弹层组件测试（T2A.7 完整版）：
- * - 名单状态徽章（D13）与锁定原因展示（D14）；
- * - 移出未开始学生直接 PATCH；移出已开始学生 409 CONFIRM_REQUIRED →
- *   二次确认列姓名与影响 → 带 confirmStarted 重发（D13/§4-1）；
- * - 补充课程新成员 / 添加学生（addStudentIds）；
- * - 标题/截止增量保存；未保存改动关闭需确认（§4-5）。
- * API 层 mock（真实接口行为由后端 assignments.test.ts 集成覆盖）。
+ * 作业编辑弹层组件测试：覆盖名单状态徽章、移出已开始学生二次确认、增补成员、标题与截止保存及关闭守卫。
  */
 
-vi.mock("@/test/api-mock-seam", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
-  return {
-    ...actual,
-    fetchAssignmentDetailApi: vi.fn(),
-    fetchStudentsApi: vi.fn(),
-    updateAssignmentApi: vi.fn(),
-    fetchAiPolicyOverrideApi: vi.fn(),
-    fetchTeacherAiSettingsApi: vi.fn(),
-    putAiPolicyOverrideApi: vi.fn(),
-  };
-});
-
-const mockedDetail = vi.mocked(fetchAssignmentDetailApi);
-const mockedStudents = vi.mocked(fetchStudentsApi);
-const mockedUpdate = vi.mocked(updateAssignmentApi);
-const mockedFetchAiPolicy = vi.mocked(fetchAiPolicyOverrideApi);
-const mockedFetchAiSettings = vi.mocked(fetchTeacherAiSettingsApi);
-const mockedPutAiPolicy = vi.mocked(putAiPolicyOverrideApi);
+let mockedDetail: MockInstance<
+  typeof testClientServices.fetchAssignmentDetailApi
+>;
+let mockedUpdate: MockInstance<typeof testClientServices.updateAssignmentApi>;
+let mockedFetchAiPolicy: MockInstance<
+  typeof testClientServices.fetchAiPolicyOverrideApi
+>;
+let mockedFetchAiSettings: MockInstance<
+  typeof testClientServices.fetchTeacherAiSettingsApi
+>;
+let mockedPutAiPolicy: MockInstance<
+  typeof testClientServices.putAiPolicyOverrideApi
+>;
 
 const ASSIGNMENT_ID = "44444444-4444-4444-8444-444444444444";
 const COURSE_ID = "33333333-3333-4333-8333-333333333333";
@@ -63,8 +51,8 @@ const STUDENT_B_ID = "22222222-2222-4222-8222-222222222222"; // 李四 未开始
 const STUDENT_C_ID = "66666666-6666-4666-8666-666666666666"; // 王五 进行中
 const STUDENT_D_ID = "77777777-7777-4777-8777-777777777777"; // 赵六 课程新成员
 const STUDENT_E_ID = "88888888-8888-4888-8888-888888888888"; // 孙七 不在名单
-const ATTEMPT_A_ID = "99999999-9999-4999-8999-999999999991"; // 张三的 attempt（已交卷）
-const ATTEMPT_C_ID = "99999999-9999-4999-8999-999999999993"; // 王五的 attempt（进行中）
+const ATTEMPT_A_ID = "99999999-9999-4999-8999-999999999991";
+const ATTEMPT_C_ID = "99999999-9999-4999-8999-999999999993";
 
 function makeAssignment(
   overrides: Partial<TeacherAssignment> = {},
@@ -102,7 +90,6 @@ function makeAssignment(
   };
 }
 
-/** 详情（带课程）：roster 三人三种状态 + startedCount=2 + 课程新成员赵六 */
 function makeDetail(
   overrides: Partial<AssignmentDetailData> = {},
 ): AssignmentDetailData {
@@ -166,7 +153,6 @@ function renderDialog(assignment: TeacherAssignment = makeAssignment()) {
   });
   const onClose = vi.fn();
   const utils = render(
-    // T3.1（D8）：名单状态徽章是 <Link>（跳 attempt 详情），需要 Router 上下文
     <QueryClientProvider client={client}>
       <MemoryRouter>
         <AssignmentEditDialog assignment={assignment} onClose={onClose} />
@@ -177,38 +163,45 @@ function renderDialog(assignment: TeacherAssignment = makeAssignment()) {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  mockedDetail.mockResolvedValue(makeDetail());
-  mockedStudents.mockResolvedValue(STUDENTS);
-  mockedUpdate.mockResolvedValue(makeAssignment());
-  // SAI-07：AI 策略区默认继承 + 教师默认开放
-  mockedFetchAiPolicy.mockResolvedValue({
-    mode: "inherit",
-    resolution: {
-      usable: true,
-      mode: "open_study",
-      reason: "teacher_default",
-    },
-  });
-  mockedFetchAiSettings.mockResolvedValue({
-    defaultMode: "open_study",
-    promptsOpen: null,
-    promptsGuided: null,
-    promptsReview: null,
-    updatedAt: "1970-01-01T00:00:00.000Z",
-  });
+  mockedDetail = vi
+    .spyOn(testClientServices, "fetchAssignmentDetailApi")
+    .mockResolvedValue(makeDetail());
+  vi.spyOn(testClientServices, "fetchStudentsApi").mockResolvedValue(STUDENTS);
+  mockedUpdate = vi
+    .spyOn(testClientServices, "updateAssignmentApi")
+    .mockResolvedValue(makeAssignment());
+  mockedFetchAiPolicy = vi
+    .spyOn(testClientServices, "fetchAiPolicyOverrideApi")
+    .mockResolvedValue({
+      mode: "inherit",
+      resolution: {
+        usable: true,
+        mode: "open_study",
+        reason: "teacher_default",
+      },
+    });
+  mockedFetchAiSettings = vi
+    .spyOn(testClientServices, "fetchTeacherAiSettingsApi")
+    .mockResolvedValue({
+      defaultMode: "open_study",
+      promptsOpen: null,
+      promptsGuided: null,
+      promptsReview: null,
+      updatedAt: "1970-01-01T00:00:00.000Z",
+    });
+  mockedPutAiPolicy = vi
+    .spyOn(testClientServices, "putAiPolicyOverrideApi")
+    .mockImplementation(vi.fn());
 });
 
 describe("AssignmentEditDialog 展示", () => {
   it("名单每人显示状态徽章；锁定时展示锁定原因（已开始人数）且单元只读列出", async () => {
     renderDialog();
-    // 三人三种状态徽章
     await screen.findByText("张三");
     expect(screen.getByText("已交卷")).toBeInTheDocument();
     expect(screen.getAllByText("未开始").length).toBeGreaterThan(0);
     expect(screen.getByText("进行中")).toBeInTheDocument();
 
-    // T3.1（D8）：已开始学生的状态徽章是链接（跳该生 attempt 详情），未开始是纯文本
     expect(
       screen.getByRole("link", { name: "查看 张三 的作答详情" }),
     ).toHaveAttribute("href", `/t/data/attempts/${ATTEMPT_A_ID}`);
@@ -219,7 +212,6 @@ describe("AssignmentEditDialog 展示", () => {
       screen.queryByRole("link", { name: /李四/ }),
     ).not.toBeInTheDocument();
 
-    // D14 锁定原因 + 只读单元列表（含已删标记）
     expect(
       screen.getByText(/已有 2 名学生开始作答，内容已锁定/),
     ).toBeInTheDocument();
@@ -267,7 +259,6 @@ describe("AssignmentEditDialog 名单移出", () => {
     renderDialog();
     await screen.findByText("王五");
 
-    // 首次移出被后端拒绝（extra._students 附名单）
     mockedUpdate.mockRejectedValueOnce(
       new ApiError("CONFIRM_REQUIRED", "以下学生已开始作答，请确认", 409, {
         _students: [{ studentId: STUDENT_C_ID, displayName: "王五" }],
@@ -276,7 +267,6 @@ describe("AssignmentEditDialog 名单移出", () => {
     fireEvent.click(screen.getByRole("button", { name: "移出 王五" }));
 
     await waitFor(() => expect(mockedUpdate).toHaveBeenCalledTimes(1));
-    // 确认弹层列出姓名与影响（§4-1）
     expect(
       await screen.findByText(/确认移出已开始作答的学生/),
     ).toBeInTheDocument();
@@ -313,7 +303,6 @@ describe("AssignmentEditDialog 名单新增", () => {
       screen.getByRole("button", { name: /补充课程新成员（1 人）/ }),
     );
 
-    // 嵌套弹层列出课程新成员（赵六）
     const zhao = await screen.findByLabelText(/赵六/);
     fireEvent.click(zhao);
     fireEvent.click(screen.getByRole("button", { name: /加入名单（1 人）/ }));
@@ -329,7 +318,6 @@ describe("AssignmentEditDialog 名单新增", () => {
     await screen.findByText("张三");
     fireEvent.click(screen.getByRole("button", { name: "添加学生" }));
 
-    // 嵌套弹层内：名单内的张三不出现；孙七（不在名单）出现
     const addDialog = await screen.findByRole("dialog", { name: "添加学生" });
     const sun = await within(addDialog).findByLabelText(/孙七/);
     expect(within(addDialog).queryByLabelText(/张三/)).not.toBeInTheDocument();
@@ -387,7 +375,6 @@ describe("AssignmentEditDialog 标题/截止与关闭守卫", () => {
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(await screen.findByText("放弃未保存的内容？")).toBeInTheDocument();
 
-    // 继续编辑留在弹层；放弃并关闭真正关闭
     fireEvent.click(screen.getByRole("button", { name: "继续编辑" }));
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     fireEvent.click(await screen.findByRole("button", { name: "放弃并关闭" }));
@@ -401,7 +388,6 @@ describe("AssignmentEditDialog 答案公布时机（T2A.8）", () => {
     const select = await screen.findByRole("combobox", {
       name: /答案公布时机/,
     });
-    // 旧作业（allow 缺省 false）按「交卷后公布」兼容呈现，不自动放宽
     expect(select).toHaveTextContent(/交卷后公布/);
 
     await chooseSelectOption(select, /截止后公布/);
@@ -429,7 +415,6 @@ describe("AssignmentEditDialog 答案公布时机（T2A.8）", () => {
       screen.getByRole("button", { name: /保存标题与截止/ }),
     ).toBeDisabled();
 
-    // 填上截止 → 提示消失、保存恢复，请求同时带 dueAt 与 answerRelease
     fireEvent.change(screen.getByLabelText(/截止时间/), {
       target: { value: "2026-10-02T20:00" },
     });
