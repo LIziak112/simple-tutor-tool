@@ -28,7 +28,7 @@ import {
 import { useTeacherAssignments } from "@/features/assignments/assignment-queries";
 import { useTeacherCourses } from "@/features/courses/course-queries";
 import { QUESTION_TYPE_LABELS } from "@/features/question-display/answer-format";
-import { usePortalRoutes } from "@/features/runtime/portal-runtime";
+import { usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { useStudents } from "@/features/students/student-queries";
 import {
   type PendingMarkListParams,
@@ -87,6 +87,8 @@ function QueueFilters({
   courses,
   assignments,
   students,
+  showAssignments,
+  showStudents,
   listsPending,
   onPatch,
   onReset,
@@ -97,6 +99,8 @@ function QueueFilters({
   readonly courses: { id: string; title: string }[];
   readonly assignments: { id: string; title: string }[];
   readonly students: { id: string; displayName: string }[];
+  readonly showAssignments: boolean;
+  readonly showStudents: boolean;
   readonly listsPending: boolean;
   readonly onPatch: (patch: {
     courseId?: string | null;
@@ -141,6 +145,7 @@ function QueueFilters({
         </Select>
       </div>
 
+      {showAssignments ? (
       <div className="flex min-w-0 flex-col gap-1.5">
         <label
           htmlFor="pending-assignment-filter"
@@ -171,7 +176,9 @@ function QueueFilters({
           </SelectContent>
         </Select>
       </div>
+      ) : null}
 
+      {showStudents ? (
       <div className="flex min-w-0 flex-col gap-1.5">
         <label
           htmlFor="pending-student-filter"
@@ -202,6 +209,7 @@ function QueueFilters({
           </SelectContent>
         </Select>
       </div>
+      ) : null}
 
       {listsPending && (
         <p className="text-xs text-muted-foreground">筛选选项加载中…</p>
@@ -217,7 +225,10 @@ function QueueFilters({
 }
 
 export function PendingMarkQueuePage() {
-  const routes = usePortalRoutes();
+  const { portal, accountKind, capabilitiesFor, routes } = usePortalRuntime();
+  const effectiveKind =
+    accountKind ?? (portal === "personal" ? "personal" : "class");
+  const caps = capabilitiesFor("teacher", effectiveKind);
   const [searchParams, setSearchParams] = useSearchParams();
   const courseId = searchParams.get("courseId");
   const assignmentId = searchParams.get("assignmentId");
@@ -234,8 +245,10 @@ export function PendingMarkQueuePage() {
 
   const marksQuery = usePendingMarks(params);
   const coursesQuery = useTeacherCourses(false);
-  const assignmentsQuery = useTeacherAssignments(undefined, false);
-  const studentsQuery = useStudents(true);
+  const assignmentsQuery = useTeacherAssignments(undefined, false, {
+    enabled: caps.assignments,
+  });
+  const studentsQuery = useStudents(true, { enabled: caps.members });
   const assertMutation = useAssertPendingMark();
   const revokeMutation = useRevokePendingMark();
   const queryClient = useQueryClient();
@@ -253,7 +266,8 @@ export function PendingMarkQueuePage() {
   const data = marksQuery.data;
   const [syncedParams, setSyncedParams] =
     useState<PendingMarkListParams | null>(null);
-  if (data !== undefined && params !== syncedParams) {
+  const isSwitchingFilter = params !== syncedParams && marksQuery.isFetching;
+  if (data !== undefined && !marksQuery.isFetching && params !== syncedParams) {
     setSyncedParams(params);
     setQueue(data.marks);
     setTotal(data.marks.length);
@@ -422,10 +436,9 @@ export function PendingMarkQueuePage() {
       if (value === null || value === undefined) next.delete(key);
       else next.set(key, value);
     }
+    if (next.toString() === searchParams.toString()) return;
+    queryClient.removeQueries({ queryKey: ["teacher", "pending-marks"] });
     void setSearchParams(next);
-    void queryClient.invalidateQueries({
-      queryKey: ["teacher", "pending-marks"],
-    });
   }
 
   return (
@@ -536,10 +549,12 @@ export function PendingMarkQueuePage() {
             }
             assignments={assignmentsQuery.data?.assignments ?? []}
             students={studentsQuery.data?.students ?? []}
+            showAssignments={caps.assignments}
+            showStudents={caps.members}
             listsPending={
               coursesQuery.isPending ||
-              assignmentsQuery.isPending ||
-              studentsQuery.isPending
+              (caps.assignments && assignmentsQuery.isPending) ||
+              (caps.members && studentsQuery.isPending)
             }
             onPatch={applyPatch}
             onReset={() =>
@@ -557,7 +572,7 @@ export function PendingMarkQueuePage() {
             </div>
           ) : null}
 
-          {marksQuery.isPending ? (
+          {marksQuery.isPending || isSwitchingFilter ? (
             <LoadingSkeleton label="正在加载待批队列" count={2} />
           ) : null}
 
@@ -573,7 +588,7 @@ export function PendingMarkQueuePage() {
             />
           ) : null}
 
-          {data !== undefined ? (
+          {!isSwitchingFilter && !marksQuery.isError && data !== undefined ? (
             current === null ? (
               total === 0 ? (
                 <EmptyState

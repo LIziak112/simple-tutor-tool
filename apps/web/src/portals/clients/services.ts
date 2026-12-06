@@ -17,7 +17,6 @@ import { createDevicesClient } from "./devices-client";
 import { createExportClient } from "./export-client";
 import { createGeneralClient } from "./general-client";
 import type { HttpRuntime } from "./http-runtime";
-import { createInkClient } from "./ink-client";
 import { createInkProfilesClient } from "./ink-profiles-client";
 import { createLearnerRecordsClient } from "./learner-records-client";
 import { createLessonClient } from "./lesson-client";
@@ -68,7 +67,6 @@ export function createClientServices(http: HttpRuntime): ClientServices {
     ...createPracticeClient(http, deps),
     ...createPracticeMaterialsClient(http, deps),
     ...createLessonClient(http, deps),
-    ...createInkClient(http, deps),
     ...createNoteWriteClient(http, deps),
     ...createMediaClient(http, deps),
     ...createLibraryClient(http, deps),

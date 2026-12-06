@@ -133,7 +133,7 @@ export function removeAttachmentUpload(key: string) {
   setItems(items.filter((item) => item.key !== key));
 }
 /** 同一已确认主体重新进入时显式接回待传文件，旧作业仍持有旧租约并丢弃迟到结果。 */
-export function resumeAttachmentUploads(runtime: AttachmentRuntime) {
+function resumeAttachmentUploads(runtime: AttachmentRuntime) {
   const owner = ownerOf(runtime);
   if (owner === null || runtime.signal.aborted) return;
   let next = items;

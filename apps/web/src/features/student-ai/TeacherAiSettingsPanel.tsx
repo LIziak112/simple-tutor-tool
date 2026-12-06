@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   AiSettingsSaveContext,
@@ -12,7 +12,9 @@ export function TeacherAiSettingsPanel() {
     Record<string, AiSettingsSaveControl>
   >({});
   const [saving, setSaving] = useState(false);
-  const [result, setResult] = useState<"saved" | "prompts-saved" | "failed" | null>(null);
+  const [result, setResult] = useState<
+    "saved" | "prompts-saved" | "failed" | null
+  >(null);
   const register = useCallback(
     (id: string, control: AiSettingsSaveControl | null) => {
       setControls((previous) => {
@@ -30,13 +32,25 @@ export function TeacherAiSettingsPanel() {
   const blocked = entries.length < 2 || entries.some((entry) => entry.blocked);
   const prompts = controls["ai-prompts"];
   const canSavePrompts =
-    blocked && prompts?.dirty === true && !prompts.blocked && dirtyEntries.length === 1;
+    blocked &&
+    prompts?.dirty === true &&
+    !prompts.blocked &&
+    dirtyEntries.length === 1;
+
+  useEffect(() => {
+    if (!dirty && result === "failed") {
+      setResult(null);
+    }
+  }, [dirty, result]);
+
   async function save() {
     if (saving || !dirty || (blocked && !canSavePrompts)) return;
     setSaving(true);
     setResult(null);
     // 两个端点独立确认：成功区清草稿，失败区留在原处等待重试。
-    const results = await Promise.allSettled(dirtyEntries.map((entry) => entry.save()));
+    const results = await Promise.allSettled(
+      dirtyEntries.map((entry) => entry.save()),
+    );
     setResult(
       results.some((entry) => entry.status === "rejected")
         ? "failed"
@@ -60,17 +74,17 @@ export function TeacherAiSettingsPanel() {
         <p role="status" className="text-sm text-muted-foreground">
           {saving
             ? "正在保存…"
-            : result === "failed"
+            : result === "failed" && dirty
               ? "部分设置未保存，已保留编辑，请重试。"
               : result === "prompts-saved" && !dirty
                 ? "提示词已保存"
                 : blocked
-                ? "请先处理未完成加载或正文为空的设置。"
-                : dirty
-                  ? "有未保存的 AI 设置"
-                  : result === "saved"
-                    ? "AI 设置已保存"
-                    : "当前 AI 设置已保存"}
+                  ? "请先处理未完成加载或正文为空的设置。"
+                  : dirty
+                    ? "有未保存的 AI 设置"
+                    : result === "saved"
+                      ? "AI 设置已保存"
+                      : "当前 AI 设置已保存"}
         </p>
         <Button
           busy={saving}

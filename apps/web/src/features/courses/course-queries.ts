@@ -5,7 +5,6 @@ import type {
   CourseDetailData,
   CourseItemsAddData,
   CourseItemsAddRequest,
-  CourseItemsReorderRequest,
   CourseItemUpdateRequest,
   CourseUpdateRequest,
 } from "@tutor/contract";
@@ -24,7 +23,7 @@ import {
  */
 
 /** 课程列表 query key（archived 进入 key） */
-export const coursesKey = (archived: boolean) =>
+const coursesKey = (archived: boolean) =>
   ["teacher", "courses", { archived }] as const;
 
 /** 课程详情 query key */
@@ -141,29 +140,6 @@ export function useUpdateCourseItem(courseId: string) {
     { id: string; request: CourseItemUpdateRequest }
   >({
     mutationFn: ({ id, request }) => updateCourseItemApi(id, request),
-    onSuccess: invalidate,
-  });
-}
-
-/** 移除目录条目 */
-export function useDeleteCourseItem(courseId: string) {
-  const { deleteCourseItemApi } = usePortalClients();
-
-  const invalidate = useInvalidateCourses(courseId);
-  return useMutation({
-    mutationFn: (id: string) => deleteCourseItemApi(id),
-    onSuccess: invalidate,
-  });
-}
-
-/** 目录排序（拖拽与上移/下移按钮共用） */
-export function useReorderCourseItems(courseId: string) {
-  const { reorderCourseItemsApi } = usePortalClients();
-
-  const invalidate = useInvalidateCourses(courseId);
-  return useMutation({
-    mutationFn: (request: CourseItemsReorderRequest) =>
-      reorderCourseItemsApi(courseId, request),
     onSuccess: invalidate,
   });
 }

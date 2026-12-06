@@ -19,6 +19,9 @@ import {
   waitFor,
   within,
 } from "@/test/render-with-portal";
+import { render as baseRender } from "@testing-library/react";
+import { createPortalRoutes } from "@/portals/routes";
+import { createTestRuntime, TestPortalProvider } from "@/test/portal-fixture";
 import { chooseSelectOption } from "@/test/select-test-utils";
 import DataPage from "./DataPage";
 
@@ -386,5 +389,41 @@ describe("DataPage 分页与筛选的 URL 同步", () => {
     expect(screen.getByTestId("location-probe")).not.toHaveTextContent(
       "offset",
     );
+  });
+});
+
+describe("DataPage 个人管理端能力对齐", () => {
+  it("个人管理端作答数据页不请求学生列表，隐藏学生筛选与分组切换条", async () => {
+    mockedAttempts.mockResolvedValue({
+      attempts: [makeCard({ studentName: "自学者" })],
+      total: 1,
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const personalRuntime = createTestRuntime({
+      portal: "personal",
+      view: "management",
+      subject: { type: "teacher", id: "personal_owner" },
+      accountKind: "personal",
+      routes: createPortalRoutes("personal"),
+    });
+    baseRender(
+      <TestPortalProvider runtime={personalRuntime}>
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/p/manage/data?view=student"]}>
+            <Routes>
+              <Route path="/p/manage/data" element={<DataPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>
+      </TestPortalProvider>,
+    );
+
+    expect(await screen.findByText("初一上")).toBeInTheDocument();
+    expect(mockedStudents).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText("学生")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "按作业" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "按学生" })).not.toBeInTheDocument();
   });
 });

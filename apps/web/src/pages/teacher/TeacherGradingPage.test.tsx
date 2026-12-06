@@ -192,6 +192,88 @@ describe("teacher grading route focus target", () => {
       `/api/kernel/runs/${detailRunId}/bootstrap`,
     ]);
   });
+
+  it("单卷详情接口返回服务端错误时展示可重试错误态且不请求运行态启动，重试成功后恢复", async () => {
+    const attemptId = "0199aaaa-3333-4444-8555-666677778888";
+    const detailRunId = "run_retry_recovered";
+    const requestedPaths: string[] = [];
+    let detailCalls = 0;
+
+    vi.stubGlobal("fetch", async (input: string) => {
+      const { pathname } = new URL(input, "http://localhost");
+      requestedPaths.push(pathname);
+      if (pathname === `/api/teacher/attempts/${attemptId}`) {
+        detailCalls += 1;
+        if (detailCalls === 1) {
+          return Response.json(
+            { ok: false, error: "INTERNAL_ERROR", message: "单卷服务暂时繁忙" },
+            { status: 500 },
+          );
+        }
+        return Response.json({
+          ok: true,
+          data: {
+            sourceType: "course",
+            courseId: "0199aaaa-9999-4888-8777-666655554444",
+            courseName: "初一数学",
+            assignmentId: null,
+            assignmentTitle: null,
+            unitId: "u_1",
+            unitTitle: "有理数",
+            attemptNo: 1,
+            runId: detailRunId,
+            attemptId,
+            studentId: "0199aaaa-1111-4222-8333-444455556666",
+            studentName: "李华",
+            status: "submitted",
+            scoreAuto: null,
+            scoreFinal: null,
+            correctCount: 0,
+            wrongCount: 0,
+            notDoneCount: 0,
+            pendingCount: 1,
+            startedAt: submittedAt,
+            submittedAt,
+            activeSec: 30,
+            questions: [],
+          },
+        });
+      }
+      if (pathname === `/api/kernel/runs/${detailRunId}/bootstrap`) {
+        return Response.json({
+          ok: true,
+          value: {
+            runId: detailRunId,
+            spec: {
+              nodes: [{ nodeId: firstId, materialRefs: [], slots: [{ slotId: "response", itemRef: { itemId: firstId, version: "1.0.0" } }] }],
+            },
+            publicItems: [{
+              itemId: firstId, version: "1.0.0", kind: "ownclass.question.choice",
+              publicPayload: { ...question, id: "q1", options: ["A", "B"], hintCount: 0 },
+            }],
+            initialView: {
+              runId: detailRunId,
+              nodes: { [firstId]: { allowedCommands: [], feedback: { verdictFields: { outcome: "incorrect" } } } },
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected request: ${pathname}`);
+    });
+
+    renderRoute(`/t/data/attempts/${attemptId}`);
+    expect(await screen.findByText("单卷详情加载失败")).toBeVisible();
+    expect(screen.getByText("单卷服务暂时繁忙")).toBeVisible();
+    expect(requestedPaths).toEqual([`/api/teacher/attempts/${attemptId}`]);
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await screen.findByRole("navigation", { name: "批改目录" });
+    expect(requestedPaths).toEqual([
+      `/api/teacher/attempts/${attemptId}`,
+      `/api/teacher/attempts/${attemptId}`,
+      `/api/kernel/runs/${detailRunId}/bootstrap`,
+    ]);
+  });
 });
 
 describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained revoke", () => {
@@ -341,6 +423,8 @@ describe("single-attempt teacher comment, save-comment, and dynamic-CAS chained 
     expect(within(within(section).getByRole("region", { name: "已存评语" })).getByText("初评：推理严谨")).toBeVisible();
     expect(within(section).queryByRole("button", { name: "保存评语" })).toBeNull();
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["teacher", "pending-marks"] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["teacher", "analytics"] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["teacher", "question-review"] });
 
     fireEvent.change(commentBox, { target: { value: "复评：补充边界说明" } });
     const saveCommentBtn = await within(section).findByRole("button", { name: "保存评语" });

@@ -33,7 +33,7 @@ const STATUS_META: Record<
   graded: { label: "已批改", className: learningStatusClass.graded },
 };
 
-export function AssignmentStatusBadge({
+function AssignmentStatusBadge({
   status,
 }: {
   status: AssignmentStatus;
@@ -56,7 +56,7 @@ function dueUrgencyOf(dueAt: string, now: Date): "overdue" | "soon" | "normal" {
   return "normal";
 }
 
-export function AssignmentDueLabel({
+function AssignmentDueLabel({
   dueAt,
   highlight = false,
   now = new Date(),
@@ -290,26 +290,6 @@ export function StudentErrorPanel({
       retryLabel="重试"
       className={className}
     />
-  );
-}
-
-export function StudentRefreshWarning({
-  title,
-  onRetry,
-}: {
-  title: string;
-  onRetry: () => void;
-}) {
-  return (
-    <div
-      role="status"
-      className="fixed top-16 right-4 left-4 z-50 mx-auto flex max-w-lg flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--status-warning-bg)] px-4 py-3 text-sm text-[var(--status-warning-fg)] shadow-[var(--popover-shadow)]"
-    >
-      <p className="font-medium">{title}</p>
-      <Button variant="outline" className="min-h-10" onClick={onRetry}>
-        重试读取
-      </Button>
-    </div>
   );
 }
 

@@ -16,7 +16,7 @@ export const StudentRouteFallback = PortalRouteFallback;
 export const TeacherRouteFallback = PortalRouteFallback;
 
 /** 门户主布局内子页面懒加载兜底 */
-export function PortalPageFallback() {
+function PortalPageFallback() {
   return (
     <p aria-live="polite" className="p-8 text-sm text-muted-foreground">
       页面加载中…

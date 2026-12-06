@@ -132,11 +132,15 @@ export const VIEW_MODE_LABELS: Record<AttemptViewMode, string> = {
 export function AttemptListFilters({
   state,
   students,
+  showAssignments = true,
+  showStudents = true,
   onPatch,
   onReset,
 }: {
   state: AttemptListUrlState;
   students: { id: string; displayName: string }[];
+  showAssignments?: boolean | undefined;
+  showStudents?: boolean | undefined;
   onPatch: (patch: Partial<AttemptListUrlState>) => void;
   onReset: () => void;
 }) {
@@ -165,7 +169,9 @@ export function AttemptListFilters({
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all">全部来源</SelectItem>
-            <SelectItem value="assignment">作业</SelectItem>
+            {showAssignments ? (
+              <SelectItem value="assignment">作业</SelectItem>
+            ) : null}
             <SelectItem value="course">课程练习</SelectItem>
             <SelectItem value="wrong">错题重练</SelectItem>
           </SelectContent>
@@ -199,36 +205,38 @@ export function AttemptListFilters({
         </Select>
       </div>
 
-      <div className="flex min-w-0 flex-col gap-1.5">
-        <label
-          htmlFor="attempt-student-filter"
-          className="text-xs font-medium text-muted-foreground"
-        >
-          学生
-        </label>
-        <Select
-          value={state.studentId ?? ""}
-          onValueChange={(val) =>
-            onPatch({ studentId: val === "" ? null : val })
-          }
-        >
-          <SelectTrigger
-            id="attempt-student-filter"
-            aria-label="学生"
-            className={`${controlHeight} min-w-36`}
+      {showStudents ? (
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <label
+            htmlFor="attempt-student-filter"
+            className="text-xs font-medium text-muted-foreground"
           >
-            <SelectValue placeholder="全部学生" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="">全部学生</SelectItem>
-            {students.map((student) => (
-              <SelectItem key={student.id} value={student.id}>
-                {student.displayName}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
+            学生
+          </label>
+          <Select
+            value={state.studentId ?? ""}
+            onValueChange={(val) =>
+              onPatch({ studentId: val === "" ? null : val })
+            }
+          >
+            <SelectTrigger
+              id="attempt-student-filter"
+              aria-label="学生"
+              className={`${controlHeight} min-w-36`}
+            >
+              <SelectValue placeholder="全部学生" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="">全部学生</SelectItem>
+              {students.map((student) => (
+                <SelectItem key={student.id} value={student.id}>
+                  {student.displayName}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      ) : null}
 
       <div className="flex min-w-0 flex-col gap-1.5">
         <label

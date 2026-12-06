@@ -147,6 +147,24 @@ it("只编辑导出提示词时不提交伴学设置，版本冲突仍保留草�
   });
 });
 
+it("子区域发生版本冲突后放弃本地更改，底部失败状态栏立即恢复", async () => {
+  vi.mocked(saveTeacherAiSettingsApi).mockRejectedValueOnce(
+    new ApiError("AI_SETTINGS_STALE", "设置已在其他标签页更新", 409),
+  );
+  renderPanel();
+  fireEvent.click(await screen.findByRole("radio", { name: "仅启发" }));
+  fireEvent.click(screen.getByRole("button", { name: "保存 AI 设置" }));
+  expect(await screen.findByText(/部分设置未保存/)).toBeVisible();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "放弃本地更改并重新加载" }),
+  );
+  await waitFor(() =>
+    expect(screen.queryByText(/部分设置未保存/)).not.toBeInTheDocument(),
+  );
+  expect(screen.getByText("当前 AI 设置已保存")).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
 it("保存期间禁用编辑与重复提交，成功前不显示已保存", async () => {
   let finish: ((data: AiTeacherSettingsData) => void) | undefined;
   vi.mocked(saveTeacherAiSettingsApi).mockImplementation(

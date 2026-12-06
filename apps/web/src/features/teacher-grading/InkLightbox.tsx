@@ -86,8 +86,8 @@ export function InkReplayPane({
   return <InkReplay data={model} layout={layout} showEraserToggle />;
 }
 
-/** 快照 / 回放 双视图的取值（题卡与放大层共用） */
-export type InkViewTab = "snapshot" | "replay";
+/** 快照 / 回放 双视图的取值（放大层内部自用） */
+type InkViewTab = "snapshot" | "replay";
 
 /**
  * 手写笔迹放大层：详情页与待批队列缩略图点击后全屏查看。
@@ -108,7 +108,7 @@ export function InkLightbox({
   readonly triggerRef: RefObject<HTMLButtonElement | null>;
   readonly documentUrl?: string | undefined;
   readonly hasStrokes?: boolean;
-  readonly initialTab?: InkViewTab;
+  readonly initialTab?: "snapshot" | "replay";
 }) {
   const canReplay = Boolean(documentUrl) && hasStrokes;
   const [tab, setTab] = useState<InkViewTab>(
@@ -184,7 +184,7 @@ export function InkLightbox({
 }
 
 /** 快照 / 回放 切换控件（v11 分段胶囊样式，触屏保持 ≥44px） */
-export function InkViewTabs({
+function InkViewTabs({
   value,
   onChange,
 }: {

@@ -62,7 +62,7 @@ export function AiQueueButton(props: AiQueueNavigationProps) {
   );
 }
 
-export function AiQueueTrigger({ onClick }: { onClick: () => void }) {
+function AiQueueTrigger({ onClick }: { onClick: () => void }) {
   const summaryQuery = useStudentAiQueueSummary();
   const summary = summaryQuery.data;
   const badge = summary !== undefined ? aiQueueBadgeOf(summary) : null;
@@ -103,7 +103,7 @@ export function AiQueueTrigger({ onClick }: { onClick: () => void }) {
   );
 }
 
-export function AiQueueSheet({
+function AiQueueSheet({
   open,
   onOpenChange,
   ...props

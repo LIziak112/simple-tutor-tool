@@ -5,7 +5,10 @@ import {
   savePracticePreference,
   usePracticePreference,
 } from "./practice-preference-store";
-import { practiceRhythmLabel } from "./practice-protocol";
+
+function practiceRhythmLabel(mode: PracticeFeedbackMode): string {
+  return mode === "per_question" ? "每题提交后查看" : "交卷后查看";
+}
 
 /**
  * 学生设置「学习偏好 → 默认反馈节奏」配置行：
