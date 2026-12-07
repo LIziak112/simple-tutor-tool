@@ -5,20 +5,36 @@
  * - Memoizes `publicItemMap` via `useMemo`
  * - Enters `useStudentWorkspace()` on standalone student `/s/runs/:runId` and `/p/learn/runs/:runId` routes
  */
-import { KERNEL_ID_PATTERN, type RunId } from '@learning-kernel/core';
+import { KERNEL_ID_PATTERN, type ProjectedView, type RunId } from '@learning-kernel/core';
 import { OwnClassKernelClient, type RunBootstrapData, type ToolPlacementConfig } from '@ownclass/web-sdk';
 import type { TeacherAttemptDetailData } from '@tutor/contract';
-import { type ReactNode, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
+import { z } from 'zod';
 import { PageShellContainer } from '@/components/patterns/PageShellContainer';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
 import { KernelAttemptReviewPanel } from './KernelAttemptReviewPanel.js';
-import { KernelAttemptWorkspace } from './KernelAttemptWorkspace.js';
+import { KernelAttemptWorkspace, type KernelWorkspaceDraftBridge } from './KernelAttemptWorkspace.js';
 import { KernelTeacherGradingWorkspace } from './KernelTeacherGradingWorkspace.js';
 import { purgeBrowserOfflineTombstone } from './indexeddb-offline-adapter.js';
+
+export function isProjectedViewPayload(raw: unknown): raw is ProjectedView {
+  if (typeof raw !== 'object' || raw === null) return false;
+  const runId = Reflect.get(raw, 'runId');
+  return (
+    typeof runId === 'string' &&
+    KERNEL_ID_PATTERN.test(runId) &&
+    typeof Reflect.get(raw, 'runCompleted') === 'boolean' &&
+    typeof Reflect.get(raw, 'deadlinePassed') === 'boolean' &&
+    typeof Reflect.get(raw, 'policyRevision') === 'number' &&
+    typeof Reflect.get(raw, 'deadlineRevision') === 'number'
+  );
+}
+
+export const projectedViewPayloadSchema = z.custom<ProjectedView>(isProjectedViewPayload);
 
 type BootstrapState =
   | { readonly kind: 'loading' }
@@ -38,6 +54,8 @@ export interface KernelRunPageProps {
   readonly onCommandComplete?: (() => void) | undefined;
   readonly readOnly?: boolean | undefined;
   readonly reviewAttemptId?: string | undefined;
+  readonly latestServerView?: ProjectedView | undefined;
+  readonly onDraftBridgeChange?: ((bridge: KernelWorkspaceDraftBridge | null) => void) | undefined;
   readonly headerTitle?: string | undefined;
   readonly headerSubtitle?: ReactNode | undefined;
   readonly backHref?: string | undefined;
@@ -55,6 +73,8 @@ export function KernelRunPage({
   onCommandComplete,
   readOnly,
   reviewAttemptId,
+  latestServerView,
+  onDraftBridgeChange,
   headerTitle,
   headerSubtitle,
   backHref,
@@ -66,6 +86,10 @@ export function KernelRunPage({
   const runtime = useOptionalPortalRuntime();
   const rawRunId = runIdOverride ?? routeRunId;
   const [state, setState] = useState<BootstrapState>({ kind: 'loading' });
+  const [activeView, setActiveView] = useState<ProjectedView | null>(null);
+  const prevReadOnlyRef = useRef(Boolean(readOnly));
+  const onDraftBridgeChangeRef = useRef(onDraftBridgeChange);
+  onDraftBridgeChangeRef.current = onDraftBridgeChange;
 
   const resolvedBackHref =
     backHref ??
@@ -83,10 +107,12 @@ export function KernelRunPage({
         headers: { 'x-portal': portal },
         onTombstone: purgeBrowserOfflineTombstone,
       }),
-    [baseUrl, portal]
+    [baseUrl, portal],
   );
 
   useEffect(() => {
+    setActiveView(null);
+    prevReadOnlyRef.current = Boolean(readOnly);
     if (!isValidRunId(rawRunId)) {
       setState({ kind: 'error', message: '无效的练习标识格式。' });
       return;
@@ -113,12 +139,54 @@ export function KernelRunPage({
     return () => ac.abort();
   }, [client, rawRunId]);
 
+  useEffect(() => {
+    if (portal !== 'student' || state.kind !== 'ready') {
+      onDraftBridgeChangeRef.current?.(null);
+    }
+  }, [portal, state.kind]);
+
+  useEffect(() => () => {
+    onDraftBridgeChangeRef.current?.(null);
+  }, []);
+
+  useEffect(() => {
+    const nextReadOnly = Boolean(readOnly);
+    const transitionedToReadOnly = !prevReadOnlyRef.current && nextReadOnly;
+    prevReadOnlyRef.current = nextReadOnly;
+    if (!transitionedToReadOnly || portal !== 'student' || state.kind !== 'ready' || !isValidRunId(rawRunId)) {
+      return;
+    }
+    const ac = new AbortController();
+    void (async () => {
+      try {
+        const res = await client.getBootstrap(rawRunId, ac.signal);
+        if (ac.signal.aborted || !res.ok) return;
+        setState((cur) =>
+          cur.kind === 'ready' && cur.data.runId === res.value.runId
+            ? {
+                kind: 'ready',
+                data: {
+                  ...cur.data,
+                  initialView: res.value.initialView,
+                  historicalReview: res.value.historicalReview,
+                  orderingReferences: res.value.orderingReferences,
+                },
+              }
+            : cur,
+        );
+      } catch {
+        // 交卷后后台静默补拉复盘与排序参考数据失败时保持原位只读视图，不覆盖为加载错误页。
+      }
+    })();
+    return () => ac.abort();
+  }, [client, portal, rawRunId, readOnly, state.kind]);
+
   const publicItemMap = useMemo(
     () =>
       state.kind === 'ready'
         ? new Map(state.data.publicItems.map((item) => [`${item.itemId}@${item.version}`, item]))
         : new Map<string, RunBootstrapData['publicItems'][number]>(),
-    [state]
+    [state],
   );
 
   switch (state.kind) {
@@ -178,6 +246,7 @@ export function KernelRunPage({
           />
         );
       }
+      const effectiveView = activeView ?? latestServerView ?? state.data.initialView;
       return (
         <div className={hasFixedBottomBar ? 'pb-24' : 'pb-10'}>
           <KernelAttemptWorkspace
@@ -190,6 +259,9 @@ export function KernelRunPage({
             publicItems={publicItemMap}
             client={client}
             initialView={state.data.initialView}
+            latestServerView={latestServerView}
+            onActiveViewChange={setActiveView}
+            onDraftBridgeChange={onDraftBridgeChange}
             toolPlacement={toolPlacement}
             releasedOrderingReferences={state.data.orderingReferences}
             releasedReviews={state.data.historicalReview}
@@ -205,7 +277,7 @@ export function KernelRunPage({
               <KernelAttemptReviewPanel
                 attemptId={reviewAttemptId}
                 ownerKey={`${state.data.namespaceId}:${state.data.principalId}`}
-                released={state.data.initialView.summary !== undefined}
+                released={effectiveView.summary !== undefined}
                 baseUrl={baseUrl}
               />
             </div>

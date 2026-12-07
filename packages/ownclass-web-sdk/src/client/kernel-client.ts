@@ -39,6 +39,8 @@ import {
   saveNodeAnnotationOp,
 } from './plane2-client-ops.js';
 
+export const DEFAULT_KERNEL_COMMAND_TIMEOUT_MS = 15_000;
+
 export type KernelCommandEnvelope =
   | KernelCommand
   | (Extract<KernelCommand, { readonly kind: 'submit_delivery' }> & { readonly companionInk?: ArtifactRef });
@@ -92,6 +94,7 @@ export interface KernelClientOptions {
   readonly credentials?: RequestCredentials;
   readonly fetchImpl?: typeof fetch;
   readonly onTombstone?: (signal: KernelTombstoneSignal) => void;
+  readonly commandTimeoutMs?: number;
 }
 
 export type KernelTombstoneSignal =
@@ -151,12 +154,34 @@ function isResultEnvelope<T, ErrorCode extends string>(
   return false;
 }
 
+function toAbortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  return new Error(typeof reason === 'string' && reason.length > 0 ? reason : '请求超时或已取消，请重试。');
+}
+
+async function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) throw toAbortError(signal);
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_, reject) => {
+    onAbort = () => reject(toAbortError(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export class OwnClassKernelClient {
   private readonly baseUrl: string;
   private readonly headers: Readonly<Record<string, string>>;
   private readonly credentials: RequestCredentials;
   private readonly fetchImpl: typeof fetch;
   private readonly onTombstone?: (signal: KernelTombstoneSignal) => void;
+  private readonly commandTimeoutMs: number;
   private readonly plane2Ctx: Plane2ClientContext;
 
   constructor(options: KernelClientOptions) {
@@ -165,6 +190,10 @@ export class OwnClassKernelClient {
     this.credentials = options.credentials ?? 'include';
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     if (options.onTombstone) this.onTombstone = options.onTombstone;
+    this.commandTimeoutMs =
+      typeof options.commandTimeoutMs === 'number' && Number.isFinite(options.commandTimeoutMs) && options.commandTimeoutMs > 0
+        ? options.commandTimeoutMs
+        : DEFAULT_KERNEL_COMMAND_TIMEOUT_MS;
     this.plane2Ctx = {
       baseUrl: this.baseUrl,
       headers: this.headers,
@@ -172,6 +201,11 @@ export class OwnClassKernelClient {
       fetchImpl: this.fetchImpl,
       request: this.request.bind(this),
     };
+  }
+
+  private withCommandTimeout(signal?: AbortSignal): AbortSignal {
+    const timeoutSignal = AbortSignal.timeout(this.commandTimeoutMs);
+    return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   }
 
   private async request<T, AdditionalErrorCode extends string = never>(
@@ -184,18 +218,21 @@ export class OwnClassKernelClient {
     const isAllowedErrorCode = (code: string): code is KernelErrorCode | AdditionalErrorCode =>
       isKernelErrorCode(code) || (isAdditionalErrorCode?.(code) ?? false);
     try {
-      const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
-        method,
-        credentials: this.credentials,
-        ...(signal ? { signal } : {}),
-        headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...this.headers },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      });
+      const res = await awaitWithAbort(
+        this.fetchImpl(`${this.baseUrl}${path}`, {
+          method,
+          credentials: this.credentials,
+          ...(signal ? { signal } : {}),
+          headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...this.headers },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        }),
+        signal,
+      );
       const fallbackCode = res.status === 401 || res.status === 403 ? 'UNAUTHORIZED' : 'CAPABILITY_UNAVAILABLE';
       if (!(res.headers.get('content-type') ?? '').includes('application/json')) {
         return { ok: false, error: { code: fallbackCode, message: `Unexpected HTTP ${res.status} non-JSON response.`, retryable: res.status >= 500 } };
       }
-      const parsed: unknown = await res.json();
+      const parsed: unknown = await awaitWithAbort(res.json(), signal);
       if (!isResultEnvelope<T, KernelErrorCode | AdditionalErrorCode>(parsed, isAllowedErrorCode)) {
         return { ok: false, error: { code: fallbackCode, message: `Malformed JSON envelope (HTTP ${res.status}).`, retryable: res.status >= 500 } };
       }
@@ -220,7 +257,7 @@ export class OwnClassKernelClient {
     input: { readonly driverKey: string; readonly rawContent: unknown; readonly runId?: RunId; readonly nodeId?: string },
     signal?: AbortSignal,
   ): Promise<Result<ArtifactRef>> {
-    return this.request('POST', '/api/kernel/artifacts/freeze', input, signal);
+    return this.request('POST', '/api/kernel/artifacts/freeze', input, this.withCommandTimeout(signal));
   }
 
   startRun(
@@ -239,7 +276,7 @@ export class OwnClassKernelClient {
       'POST',
       `/api/kernel/runs/${encodeURIComponent(runId)}/commands`,
       command,
-      signal,
+      this.withCommandTimeout(signal),
       (code): code is 'DRAFT_REQUIRED' => code === 'DRAFT_REQUIRED',
     ).then((result) => {
       if (result.ok) return result;

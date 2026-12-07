@@ -33,13 +33,25 @@ export interface KernelProjectionParams {
 }
 export interface KernelProjectionController {
   readonly view: ProjectedView | null;
+  readonly latestViewRef: MutableRefObject<ProjectedView | null>;
   readonly setView: React.Dispatch<React.SetStateAction<ProjectedView | null>>;
   readonly acceptServerProjection: (nextView: ProjectedView) => boolean;
 }
 
 export function useKernelProjectionState(p: KernelProjectionParams): KernelProjectionController {
-  const [view, setView] = useState<ProjectedView | null>(() => (p.initialView?.runId === p.runId ? p.initialView : null));
+  const initial = p.initialView?.runId === p.runId ? p.initialView : null;
+  const [view, setViewState] = useState<ProjectedView | null>(() => initial);
+  const latestViewRef = useRef<ProjectedView | null>(initial);
   const projectionGateRef = useRef<HostProjectionGate>(new HostProjectionGate());
+
+  const setView: React.Dispatch<React.SetStateAction<ProjectedView | null>> = (action) => {
+    setViewState((prev) => {
+      const next = typeof action === 'function' ? action(prev) : action;
+      latestViewRef.current = next;
+      return next;
+    });
+  };
+
   const acceptServerProjection = (nextView: ProjectedView): boolean => {
     const decision = projectionGateRef.current.acceptServerProjection({
       contextKey: makeHostProjectionContext({
@@ -51,10 +63,11 @@ export function useKernelProjectionState(p: KernelProjectionParams): KernelProje
       ...(p.authContextEpoch !== undefined ? { fallbackAuthEpoch: p.authContextEpoch } : {}),
     });
     if (!decision.accepted) return false;
-    setView(nextView);
+    latestViewRef.current = nextView;
+    setViewState(nextView);
     return true;
   };
-  return { view, setView, acceptServerProjection };
+  return { view, latestViewRef, setView, acceptServerProjection };
 }
 
 function isOperationDelivered(nodeView: ProjectedNodeView, opId: OperationId): boolean {
@@ -190,35 +203,45 @@ function isAttemptIntentStale(latestNode: ProjectedNodeView, intent: SubmitComma
   return Boolean(latestNode.attempts && !latestNode.attempts.some((a) => a.attemptId === intent.attemptId));
 }
 
-async function handleSubmitConflict(ctx: SubmissionExecContext, command: SubmitCommand): Promise<boolean> {
+async function handleSubmitConflict(ctx: SubmissionExecContext, command: SubmitCommand): Promise<{ readonly handled: boolean; readonly succeeded: boolean }> {
   const latest = await ctx.client.getView(ctx.runId);
-  if (!ctx.mounted.current || !latest.ok) return !ctx.mounted.current;
+  if (!ctx.mounted.current || !latest.ok) return { handled: !ctx.mounted.current, succeeded: false };
   ctx.acceptServerProjection(latest.value);
   const latestNode = latest.value.nodes?.[ctx.nodeId];
-  if (!latestNode) return false;
+  if (!latestNode) return { handled: false, succeeded: false };
   if (isOperationDelivered(latestNode, command.operationId)) {
-    clearSubmissionJournal(ctx.journalKey, command.operationId); ctx.onCommandComplete?.(); return true;
+    clearSubmissionJournal(ctx.journalKey, command.operationId);
+    ctx.drafts.clearNodeDirtyInk(ctx.nodeId);
+    ctx.onCommandComplete?.();
+    return { handled: true, succeeded: true };
   }
-  if (!isAttemptIntentStale(latestNode, command.attemptIntent)) return false;
+  if (!isAttemptIntentStale(latestNode, command.attemptIntent)) return { handled: false, succeeded: false };
   clearSubmissionJournal(ctx.journalKey, command.operationId);
   ctx.setErrorMsg('检测到其他窗口已更新作答，请确认当前答案后重新提交。');
-  return true;
+  return { handled: true, succeeded: false };
 }
 
-async function reconcileSubmitJournal(ctx: SubmissionExecContext, command: SubmitCommand, res: Awaited<ReturnType<OwnClassKernelClient['executeCommand']>>): Promise<boolean> {
+async function reconcileSubmitJournal(ctx: SubmissionExecContext, command: SubmitCommand, res: Awaited<ReturnType<OwnClassKernelClient['executeCommand']>>): Promise<{ readonly handled: boolean; readonly succeeded: boolean }> {
   if (!res.ok && res.error.code === 'CONCURRENCY_CONFLICT') return handleSubmitConflict(ctx, command);
   if (res.ok || !res.error.retryable) clearSubmissionJournal(ctx.journalKey, command.operationId);
-  return false;
+  return { handled: false, succeeded: false };
 }
 
-async function finalizeSubmitCommand(ctx: SubmissionExecContext, command: SubmitCommand, res: Awaited<ReturnType<OwnClassKernelClient['executeCommand']>>): Promise<void> {
-  if (await reconcileSubmitJournal(ctx, command, res)) return;
-  if (!ctx.mounted.current) return;
-  if (res.ok) { ctx.acceptServerProjection(res.value.view); ctx.onCommandComplete?.(); return; }
+async function finalizeSubmitCommand(ctx: SubmissionExecContext, command: SubmitCommand, res: Awaited<ReturnType<OwnClassKernelClient['executeCommand']>>): Promise<boolean> {
+  const conflict = await reconcileSubmitJournal(ctx, command, res);
+  if (conflict.handled) return conflict.succeeded;
+  if (!ctx.mounted.current) return false;
+  if (res.ok) {
+    ctx.drafts.clearNodeDirtyInk(ctx.nodeId);
+    ctx.acceptServerProjection(res.value.view);
+    ctx.onCommandComplete?.();
+    return true;
+  }
   ctx.setErrorMsg(res.error.message);
-  if (res.error.code !== 'STATE_NOT_ALLOWED') return;
+  if (res.error.code !== 'STATE_NOT_ALLOWED') return false;
   const latest = await ctx.client.getView(ctx.runId);
   if (ctx.mounted.current && latest.ok) ctx.acceptServerProjection(latest.value);
+  return false;
 }
 
 async function verifyDraftAndScratchSync(ctx: SubmissionExecContext, hasJournal: boolean, deadlinePassed: boolean): Promise<boolean> {
@@ -253,17 +276,21 @@ async function prepareAndFreezeJournal(ctx: SubmissionExecContext, existing: Sub
   return journal;
 }
 
-async function runNodeSubmissionFlow(ctx: SubmissionExecContext, nodeSpec: SpecNode, nodeView: ProjectedNodeView, deadlinePassed: boolean, canAmend: boolean, publicItems: PublicItemMap): Promise<void> {
+async function runNodeSubmissionFlow(ctx: SubmissionExecContext, nodeSpec: SpecNode, nodeView: ProjectedNodeView, deadlinePassed: boolean, canAmend: boolean, publicItems: PublicItemMap): Promise<boolean> {
   const existing = ctx.drafts.frozenInMemory.current.get(ctx.nodeId) ?? readLocalDraft(ctx.journalKey, submissionJournal);
   if (existing && isOperationDelivered(nodeView, existing.operationId)) {
-    clearSubmissionJournal(ctx.journalKey, existing.operationId); ctx.drafts.frozenInMemory.current.delete(ctx.nodeId); ctx.onCommandComplete?.(); return;
+    clearSubmissionJournal(ctx.journalKey, existing.operationId);
+    ctx.drafts.frozenInMemory.current.delete(ctx.nodeId);
+    ctx.drafts.clearNodeDirtyInk(ctx.nodeId);
+    ctx.onCommandComplete?.();
+    return true;
   }
-  if (!(await verifyDraftAndScratchSync(ctx, Boolean(existing), deadlinePassed))) return;
+  if (!(await verifyDraftAndScratchSync(ctx, Boolean(existing), deadlinePassed))) return false;
   if (!existing) await ctx.telemetry?.flushBeforeNodeSubmit(ctx.nodeId);
   const frozen = await prepareAndFreezeJournal(ctx, existing, nodeSpec, nodeView, canAmend, publicItems);
-  if (!frozen) return;
+  if (!frozen) return false;
   const command = buildSubmitCommand(ctx.runId, ctx.nodeId, frozen);
-  await finalizeSubmitCommand(ctx, command, await ctx.client.executeCommand(ctx.runId, command));
+  return finalizeSubmitCommand(ctx, command, await ctx.client.executeCommand(ctx.runId, command));
 }
 
 function resolveSubmittableNode(readOnly: boolean, view: ProjectedView | null, nodeId: NodeId, receipt: string) {
@@ -325,14 +352,17 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const inFlightLocksRef = useRef<Set<string>>(new Set());
-  const inFlightWorkRef = useRef<Set<Promise<void>>>(new Set());
+  const inFlightWorkRef = useRef<Set<Promise<unknown>>>(new Set());
   const pendingOpIds = useRef<Map<string, OperationId>>(new Map());
   const scratchFlushers = useRef(new Map<string, () => Promise<boolean>>());
   const mounted = useRef(false);
   const activeRunIdRef = useRef<RunId>(p.runId);
+  const latestParamsRef = useRef(p);
+  latestParamsRef.current = p;
+
   const addPending = (k: string) => setPendingKeys((prev) => new Set(prev).add(k));
   const removePending = (k: string) => setPendingKeys((prev) => new Set([...prev].filter((v) => v !== k)));
-  const trackWork = (work: Promise<void>) => {
+  const trackWork = <T,>(work: Promise<T>): Promise<T> => {
     inFlightWorkRef.current.add(work);
     return work.finally(() => { inFlightWorkRef.current.delete(work); });
   };
@@ -346,9 +376,15 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
     return () => ac.abort();
   }, [p.client, p.initialView, p.runId]);
 
+  const waitForInFlight = async () => {
+    while (inFlightWorkRef.current.size > 0) {
+      await Promise.allSettled([...inFlightWorkRef.current]);
+    }
+  };
+
   const saveOrderingReview = async (nodeId: NodeId, target: Extract<VerdictTarget, { scope: 'slot' }>, revision: number, outcome: 'correct' | 'incorrect') => {
     const key = `ordering-self:${nodeId}`;
-    if (!canRecordNodeVerdict(p.projection.view, nodeId) || inFlightLocksRef.current.has(key)) return;
+    if (!canRecordNodeVerdict(p.projection.latestViewRef.current ?? p.projection.view, nodeId) || inFlightLocksRef.current.has(key)) return;
     inFlightLocksRef.current.add(key); addPending(key); setErrorMsg(null);
     await trackWork((async () => {
       try { await executeOrderingReviewFlow(p.runId, target, revision, outcome, [key, target.deliveryId, revision, outcome].join(':'), pendingOpIds, p.client, mounted, p.projection, p.onCommandComplete, setReviewUpdate, setErrorMsg); }
@@ -357,20 +393,36 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
     })());
   };
 
-  const handleSubmitOrAmendNode = async (nodeSpec: SpecNode) => {
+  const submitOrAmendNodeStrict = async (nodeSpec: SpecNode): Promise<boolean> => {
+    const cur = latestParamsRef.current;
     const nodeId = nodeSpec.nodeId;
     const lockKey = `submit:${nodeId}`;
-    const target = resolveSubmittableNode(p.readOnly, p.projection.view, nodeId, p.drafts.draftReceipt);
-    if (!target || inFlightLocksRef.current.has(lockKey)) return;
+    const latestView = cur.projection.latestViewRef.current ?? cur.projection.view;
+    const target = resolveSubmittableNode(cur.readOnly, latestView, nodeId, cur.drafts.draftReceipt);
+    if (!target || inFlightLocksRef.current.has(lockKey)) return false;
     inFlightLocksRef.current.add(lockKey); addPending(lockKey); setErrorMsg(null);
-    await trackWork((async () => {
+    return trackWork((async () => {
       try {
-        if (!p.localScope) throw new Error('无法确认本机草稿所属的账号。');
-        const ctx: SubmissionExecContext = { runId: p.runId, nodeId, localScope: p.localScope, journalKey: draftStorageKey(p.localScope, 'submission', nodeId), client: p.client, mounted, acceptServerProjection: p.projection.acceptServerProjection, onCommandComplete: p.onCommandComplete, setErrorMsg, drafts: p.drafts, scratchFlushers, telemetry: p.telemetry };
-        await runNodeSubmissionFlow(ctx, nodeSpec, target.nodeView, target.view.deadlinePassed, target.canAmend, p.publicItems);
-      } catch (err) { if (mounted.current) setErrorMsg(err instanceof Error ? err.message : '提交请求异常。'); }
-      finally { inFlightLocksRef.current.delete(lockKey); if (mounted.current) removePending(lockKey); }
+        if (!cur.localScope) throw new Error('无法确认本机草稿所属的账号。');
+        const ctx: SubmissionExecContext = {
+          runId: cur.runId, nodeId, localScope: cur.localScope,
+          journalKey: draftStorageKey(cur.localScope, 'submission', nodeId),
+          client: cur.client, mounted, acceptServerProjection: cur.projection.acceptServerProjection,
+          onCommandComplete: cur.onCommandComplete, setErrorMsg, drafts: cur.drafts, scratchFlushers, telemetry: cur.telemetry,
+        };
+        return await runNodeSubmissionFlow(ctx, nodeSpec, target.nodeView, target.view.deadlinePassed, target.canAmend, cur.publicItems);
+      } catch (err) {
+        if (mounted.current) setErrorMsg(err instanceof Error ? err.message : '提交请求异常。');
+        return false;
+      } finally {
+        inFlightLocksRef.current.delete(lockKey);
+        if (mounted.current) removePending(lockKey);
+      }
     })());
+  };
+
+  const handleSubmitOrAmendNode = async (nodeSpec: SpecNode) => {
+    await submitOrAmendNodeStrict(nodeSpec);
   };
 
   const handleRequestHint = async (nodeId: NodeId) => {
@@ -385,11 +437,8 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
     })());
   };
 
-  const waitForInFlight = async () => {
-    while (inFlightWorkRef.current.size > 0) {
-      await Promise.allSettled([...inFlightWorkRef.current]);
-    }
+  return {
+    reviewUpdate, errorMsg, setErrorMsg, pendingKeys, scratchFlushers,
+    waitForInFlight, saveOrderingReview, submitOrAmendNodeStrict, handleSubmitOrAmendNode, handleRequestHint,
   };
-
-  return { reviewUpdate, errorMsg, pendingKeys, scratchFlushers, waitForInFlight, saveOrderingReview, handleSubmitOrAmendNode, handleRequestHint };
 }

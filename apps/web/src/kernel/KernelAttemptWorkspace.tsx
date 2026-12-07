@@ -8,13 +8,13 @@
  * - Zero transform / filter / backdrop-filter / contain on any ancestor of handwriting canvases
  */
 import type {
-  ActorOpaqueId, NamespaceId, NodeId, PrincipalId, ProjectedNodeView, ProjectedView, RunId,
+  ActorOpaqueId, NamespaceId, NodeId, PrincipalId, ProjectedNodeView, ProjectedView, RunId, SlotId,
 } from '@learning-kernel/core';
 import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import { ToolActivationController, type ToolPlacementConfig } from '@ownclass/web-sdk';
 import { orderingAnswersSchema, releasedKernelReviewSchema } from '@tutor/contract';
-import { type ReactNode, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { z } from 'zod';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import { type QuestionPillItem, QuestionPillStrip } from '@/components/patterns/QuestionPillStrip';
@@ -25,7 +25,7 @@ import { KernelMaterialSegmentSection, useMaterialInkControllers } from './Kerne
 import { KernelQuestionNodeCard, type KernelWorkspaceSharedProps, SHARED_TOOL_REGISTRY } from './KernelQuestionNodeCard.js';
 import { useStudentSubmittedEvidence } from './KernelScratchpadPanel.js';
 import {
-  buildToolPlacement, groupNodeSegments, inferInitialToolMode,
+  buildToolPlacement, extractScalarDraftsFromView, groupNodeSegments, inferInitialToolMode,
   resolveQuestionPillStatus, resolveWorkspaceSaveIndicator, type ToolPresetMode,
 } from './kernel-attempt-formatters.js';
 import { hasActiveInkStrokes, type KernelDraftJournalController, useKernelDraftJournal } from './kernel-draft-journal.js';
@@ -34,6 +34,12 @@ import type { KernelToolExtra } from './react-registries.js';
 import { ToolMountHost } from './ToolMountHost.js';
 import { useKernelAttemptTelemetry } from './use-kernel-attempt-telemetry.js';
 import { useKernelProjectionState, useKernelSubmissionActions } from './use-kernel-submission-actions.js';
+
+export interface KernelWorkspaceDraftBridge {
+  readonly hasUnsubmittedDraftChanges: boolean;
+  readonly canSatisfyAllRequiredOnFlush: boolean;
+  readonly flushUnsubmittedDrafts: () => Promise<boolean>;
+}
 
 export interface KernelAttemptWorkspaceProps {
   readonly runId: RunId;
@@ -48,6 +54,9 @@ export interface KernelAttemptWorkspaceProps {
   readonly toolPlacement?: ToolPlacementConfig | undefined;
   readonly readOnly?: boolean | undefined;
   readonly initialView?: ProjectedView | undefined;
+  readonly latestServerView?: ProjectedView | undefined;
+  readonly onActiveViewChange?: ((view: ProjectedView) => void) | undefined;
+  readonly onDraftBridgeChange?: ((bridge: KernelWorkspaceDraftBridge | null) => void) | undefined;
   readonly releasedOrderingReferences?: unknown;
   readonly releasedReviews?: unknown;
   readonly onCommandComplete?: (() => void) | undefined;
@@ -57,11 +66,9 @@ export interface KernelAttemptWorkspaceProps {
   readonly backLabel?: string | undefined;
 }
 
-const TOOL_MODE_OPTIONS = [
-  ['block-header', '题头工具'],
-  ['page-header', '顶栏工具'],
-  ['hidden', '简洁'],
-] as const;
+const TOOL_MODE_OPTIONS = [['block-header', '题头工具'], ['page-header', '顶栏工具'], ['hidden', '简洁']] as const;
+
+type DraftSnapshotFields = Pick<KernelDraftJournalController, 'scalarDrafts' | 'inkDrafts' | 'frozenInk' | 'dirtyInkKeys'>;
 
 function countNodeDeliveries(nodeView: ProjectedNodeView | undefined): number {
   return nodeView?.attempts?.at(-1)?.deliveries?.length ?? 0;
@@ -74,26 +81,102 @@ function countSubmittedNodes(nodes: PublicRunSpec['nodes'], view: ProjectedView)
 function hasNodeLocalDraft(
   nodeSpec: PublicRunSpec['nodes'][number],
   publicItems: KernelAttemptWorkspaceProps['publicItems'],
-  drafts: KernelDraftJournalController
+  drafts: Pick<DraftSnapshotFields, 'scalarDrafts' | 'inkDrafts' | 'frozenInk'>,
 ): boolean {
   return nodeSpec.slots.some((slot) => {
     const key = `${nodeSpec.nodeId}:${slot.slotId}`;
+    const hasInk =
+      slot.acceptKinds.includes('artifact_ref') &&
+      slot.artifactDriverId === 'ownclass.ink' &&
+      Boolean(drafts.frozenInk[key] || hasActiveInkStrokes(drafts.inkDrafts[key]));
+    if (hasInk) return true;
+    if (!slot.acceptKinds.includes('scalar')) return false;
     const item = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
     const scalar = fixedOrderingScalar(item) ?? drafts.scalarDrafts[key]?.trim();
-    return Boolean(drafts.frozenInk[key] || scalar || hasActiveInkStrokes(drafts.inkDrafts[key]));
+    return Boolean(scalar);
   });
+}
+
+function nodeHasDeliveredArtifact(nodeView: ProjectedNodeView | undefined, targetSlotId: SlotId): boolean {
+  const deliveries = nodeView?.attempts?.at(-1)?.deliveries ?? [];
+  for (let i = deliveries.length - 1; i >= 0; i--) {
+    const delivery = deliveries[i];
+    if (!delivery) continue;
+    for (const entry of delivery.entries) {
+      if (entry.slotId !== targetSlotId) continue;
+      const payload = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
+      return payload?.kind === 'artifact_ref';
+    }
+  }
+  return false;
+}
+
+function hasNonEmptyEffectiveAnswer(
+  nodeSpec: PublicRunSpec['nodes'][number],
+  nodeView: ProjectedNodeView | undefined,
+  deliveredScalars: Readonly<Record<string, string>>,
+  publicItems: KernelAttemptWorkspaceProps['publicItems'],
+  drafts: DraftSnapshotFields,
+): boolean {
+  return nodeSpec.slots.some((slot) => {
+    const key = `${nodeSpec.nodeId}:${slot.slotId}`;
+    if (slot.acceptKinds.includes('scalar')) {
+      const item = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
+      const effectiveScalar = fixedOrderingScalar(item) ?? drafts.scalarDrafts[key] ?? deliveredScalars[key] ?? '';
+      if (effectiveScalar.trim().length > 0) return true;
+    }
+    if (slot.acceptKinds.includes('artifact_ref') && slot.artifactDriverId === 'ownclass.ink') {
+      const localInkPresent = Boolean(drafts.frozenInk[key] || hasActiveInkStrokes(drafts.inkDrafts[key]));
+      if (drafts.dirtyInkKeys.has(key)) return localInkPresent;
+      if (localInkPresent || nodeHasDeliveredArtifact(nodeView, slot.slotId)) return true;
+    }
+    return false;
+  });
+}
+
+export function collectNodesNeedingSubmissionFlush(
+  spec: PublicRunSpec,
+  view: ProjectedView | null,
+  publicItems: KernelAttemptWorkspaceProps['publicItems'],
+  drafts: DraftSnapshotFields,
+): PublicRunSpec['nodes'][number][] {
+  if (!view) return [];
+  const deliveredScalars = extractScalarDraftsFromView(view);
+  const dirtyNodes: PublicRunSpec['nodes'][number][] = [];
+  for (const nodeSpec of spec.nodes) {
+    const nodeView = view.nodes?.[nodeSpec.nodeId];
+    if (!nodeView) continue;
+    const writable = nodeView.allowedCommands.includes('submit_delivery') || nodeView.allowedCommands.includes('amend_delivery');
+    if (!writable) continue;
+    if (countNodeDeliveries(nodeView) === 0) {
+      if (hasNodeLocalDraft(nodeSpec, publicItems, drafts)) dirtyNodes.push(nodeSpec);
+      continue;
+    }
+    const hasAmendedSlot = nodeSpec.slots.some((slot) => {
+      const key = `${nodeSpec.nodeId}:${slot.slotId}`;
+      if (slot.acceptKinds.includes('artifact_ref') && slot.artifactDriverId === 'ownclass.ink' && drafts.dirtyInkKeys.has(key)) {
+        return true;
+      }
+      if (!slot.acceptKinds.includes('scalar')) return false;
+      const item = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
+      if (fixedOrderingScalar(item) !== undefined) return false;
+      return (drafts.scalarDrafts[key] ?? '') !== (deliveredScalars[key] ?? '');
+    });
+    if (hasAmendedSlot) dirtyNodes.push(nodeSpec);
+  }
+  return dirtyNodes;
 }
 
 function buildPillItems(
   spec: PublicRunSpec, view: ProjectedView, publicItems: KernelAttemptWorkspaceProps['publicItems'],
-  drafts: KernelDraftJournalController, focusedNodeId: NodeId | undefined
+  drafts: KernelDraftJournalController, focusedNodeId: NodeId | undefined,
 ): QuestionPillItem[] {
   return spec.nodes.map((nodeSpec, idx) => {
     const nv = view.nodes?.[nodeSpec.nodeId];
     const { status, statusText } = resolveQuestionPillStatus(
       nv?.feedback?.verdictFields?.outcome,
       countNodeDeliveries(nv) > 0,
-      hasNodeLocalDraft(nodeSpec, publicItems, drafts)
+      hasNodeLocalDraft(nodeSpec, publicItems, drafts),
     );
     return {
       id: nodeSpec.nodeId, index: idx, href: `#node-${nodeSpec.nodeId}`,
@@ -123,7 +206,7 @@ function buildPageHeaderContext(
   focusedSpec: PublicRunSpec['nodes'][number] | undefined,
   readOnly: boolean,
   canWrite: boolean,
-  companionDrafts: Readonly<Record<string, { readonly text: string; readonly seq: number }>>
+  companionDrafts: Readonly<Record<string, { readonly text: string; readonly seq: number }>>,
 ) {
   const slotDriverIds = focusedSpec ? focusedSpec.slots.map((s) => s.artifactDriverId).filter((d): d is string => typeof d === 'string') : [];
   return {
@@ -137,7 +220,7 @@ function buildPageHeaderContext(
 
 function buildPageHeaderExtra(
   runId: RunId, client: OwnClassKernelClient, readOnly: boolean,
-  focusedSpec: PublicRunSpec['nodes'][number] | undefined, inkKey: string | undefined, drafts: KernelDraftJournalController
+  focusedSpec: PublicRunSpec['nodes'][number] | undefined, inkKey: string | undefined, drafts: KernelDraftJournalController,
 ): KernelToolExtra {
   const initialInk = inkKey ? drafts.inkDrafts[inkKey] : undefined;
   return {
@@ -163,7 +246,7 @@ function FocusWorkspaceBanners({
             <p className="font-semibold text-[var(--status-info-fg)]">已摘录题面片段（可对照下方提示或手写演算）</p>
             <blockquote className="border-l-2 border-[var(--status-info-border)] pl-2.5 text-muted-foreground">{quotedExcerpt.text}</blockquote>
           </div>
-          <button type="button" onClick={onDismissQuote} className="min-h-8 rounded-lg border border-[var(--border-control)] bg-card px-2.5 text-xs text-muted-foreground hover:text-foreground">
+          <button type="button" onClick={onDismissQuote} className="min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-2.5 text-xs text-muted-foreground hover:text-foreground">
             收起摘录
           </button>
         </div>
@@ -204,7 +287,7 @@ function FocusTopHeader(p: {
           <div role="group" aria-label="工具栏位置" className="hidden items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5 text-[11px] sm:inline-flex">
             {TOOL_MODE_OPTIONS.map(([mode, label]) => (
               <button key={mode} type="button" aria-pressed={p.toolMode === mode} onClick={() => p.onToolModeChange(mode)}
-                className={`rounded-md px-2 py-1 font-medium transition-colors ${p.toolMode === mode ? 'bg-card text-foreground shadow-2xs' : 'text-muted-foreground hover:text-foreground'}`}>
+                className={`max-md:min-h-11 pointer-coarse:min-h-11 rounded-md px-2 py-1 font-medium transition-colors ${p.toolMode === mode ? 'bg-card text-foreground shadow-2xs' : 'text-muted-foreground hover:text-foreground'}`}>
                 {label}
               </button>
             ))}
@@ -232,7 +315,7 @@ function collectRunDeliveryIds(nodes: PublicRunSpec['nodes'], view: ProjectedVie
 }
 
 function renderEarlyWorkspaceGate(
-  readOnly: boolean, receipt: string, retryDraftRead: () => void, view: ProjectedView | null, errorMsg: string | null
+  readOnly: boolean, receipt: string, retryDraftRead: () => void, view: ProjectedView | null, errorMsg: string | null,
 ): ReactNode | null {
   if (!readOnly && (receipt === 'loading' || receipt === 'read_error')) {
     return (
@@ -265,14 +348,86 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const telemetry = useKernelAttemptTelemetry({ runId: p.runId, readOnly, activeNodeId, spec: p.spec, client: p.client });
   const submission = useKernelSubmissionActions({ runId: p.runId, localScope: p.localScope, readOnly, client: p.client, publicItems: p.publicItems, initialView: p.initialView, projection, drafts, telemetry, onCommandComplete: p.onCommandComplete });
 
-  usePwaUpdateGuard(
-    async () => {
-      if (readOnly) return;
-      await submission.waitForInFlight();
-      await drafts.prepareForPwaUpdate();
-    },
-    p.localScope ?? p.runId,
-  );
+  const onActiveViewChangeRef = useRef(p.onActiveViewChange);
+  onActiveViewChangeRef.current = p.onActiveViewChange;
+  const onDraftBridgeChangeRef = useRef(p.onDraftBridgeChange);
+  onDraftBridgeChangeRef.current = p.onDraftBridgeChange;
+
+  useEffect(() => {
+    if (p.latestServerView && p.latestServerView.runId === p.runId) {
+      projection.acceptServerProjection(p.latestServerView);
+    }
+  }, [p.latestServerView, p.runId]);
+
+  useEffect(() => {
+    if (projection.view) onActiveViewChangeRef.current?.(projection.view);
+  }, [projection.view]);
+
+  const draftReady = readOnly || (drafts.draftReceipt !== 'loading' && drafts.draftReceipt !== 'read_error');
+  const snapshotRef = useRef({ readOnly, draftReady, spec: p.spec, publicItems: p.publicItems, projection, drafts, submission });
+  snapshotRef.current = { readOnly, draftReady, spec: p.spec, publicItems: p.publicItems, projection, drafts, submission };
+
+  const flushUnsubmittedDraftsRef = useRef(async (): Promise<boolean> => {
+    await snapshotRef.current.submission.waitForInFlight();
+    const snap = snapshotRef.current;
+    if (snap.readOnly || !snap.draftReady) return true;
+    const latestView = snap.projection.latestViewRef.current ?? snap.projection.view;
+    if (!latestView) return false;
+    const latestDrafts: DraftSnapshotFields = {
+      scalarDrafts: snap.drafts.scalarDrafts,
+      inkDrafts: snap.drafts.inkDrafts,
+      frozenInk: snap.drafts.frozenInk,
+      dirtyInkKeys: snap.drafts.dirtyInkKeysRef.current,
+    };
+    const nodesToFlush = collectNodesNeedingSubmissionFlush(snap.spec, latestView, snap.publicItems, latestDrafts);
+    if (nodesToFlush.length === 0) return true;
+    const deliveredScalars = extractScalarDraftsFromView(latestView);
+    for (const nodeSpec of nodesToFlush) {
+      if (!hasNonEmptyEffectiveAnswer(nodeSpec, latestView.nodes?.[nodeSpec.nodeId], deliveredScalars, snap.publicItems, latestDrafts)) {
+        snap.submission.setErrorMsg('请先填写答案或完成手写作答后再提交。');
+        return false;
+      }
+    }
+    for (const nodeSpec of nodesToFlush) {
+      if (!(await snap.submission.submitOrAmendNodeStrict(nodeSpec))) return false;
+    }
+    return true;
+  });
+
+  const { hasUnsubmittedDraftChanges, canSatisfyAllRequiredOnFlush } = useMemo(() => {
+    if (readOnly || !draftReady || !projection.view) {
+      return { hasUnsubmittedDraftChanges: false, canSatisfyAllRequiredOnFlush: false };
+    }
+    const dirtyNodes = collectNodesNeedingSubmissionFlush(p.spec, projection.view, p.publicItems, drafts);
+    const dirtyNodeIds = new Set(dirtyNodes.map((n) => n.nodeId));
+    const deliveredScalars = extractScalarDraftsFromView(projection.view);
+    const canSatisfy =
+      p.spec.nodes.length > 0 &&
+      p.spec.nodes.every((n) => {
+        const nv = projection.view?.nodes?.[n.nodeId];
+        if (dirtyNodeIds.has(n.nodeId)) {
+          return hasNonEmptyEffectiveAnswer(n, nv, deliveredScalars, p.publicItems, drafts);
+        }
+        return countNodeDeliveries(nv) > 0 && hasNonEmptyEffectiveAnswer(n, nv, deliveredScalars, p.publicItems, drafts);
+      });
+    return {
+      hasUnsubmittedDraftChanges: dirtyNodes.length > 0,
+      canSatisfyAllRequiredOnFlush: canSatisfy,
+    };
+  }, [draftReady, drafts.dirtyInkKeys, drafts.frozenInk, drafts.inkDrafts, drafts.scalarDrafts, p.publicItems, p.spec, projection.view, readOnly]);
+
+  useEffect(() => {
+    if (readOnly) { onDraftBridgeChangeRef.current?.(null); return; }
+    onDraftBridgeChangeRef.current?.({ hasUnsubmittedDraftChanges, canSatisfyAllRequiredOnFlush, flushUnsubmittedDrafts: () => flushUnsubmittedDraftsRef.current() });
+  }, [canSatisfyAllRequiredOnFlush, hasUnsubmittedDraftChanges, readOnly]);
+
+  useEffect(() => () => {
+    onDraftBridgeChangeRef.current?.(null);
+  }, []);
+
+  usePwaUpdateGuard(async () => {
+    if (!readOnly) { await submission.waitForInFlight(); await drafts.prepareForPwaUpdate(); }
+  }, p.localScope ?? p.runId);
 
   const reviewData = useMemo(() => releasedKernelReviewSchema.safeParse(submission.reviewUpdate ?? p.releasedReviews), [submission.reviewUpdate, p.releasedReviews]);
   const orderingReferences = useMemo(() => z.record(z.string(), orderingAnswersSchema).safeParse(p.releasedOrderingReferences), [p.releasedOrderingReferences]);
@@ -301,7 +456,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
 
   return (
     <div className="space-y-6">
-      {drafts.draftReceipt === 'write_error' ? <button type="button" onClick={drafts.retryLocalDraftWrites} className="text-sm underline">重试保存草稿</button> : null}
+      {drafts.draftReceipt === 'write_error' ? <button type="button" onClick={drafts.retryLocalDraftWrites} className="max-md:min-h-11 pointer-coarse:min-h-11 text-sm underline">重试保存草稿</button> : null}
       <FocusTopHeader
         headerTitle={p.headerTitle} headerSubtitle={p.headerSubtitle} submittedCount={countSubmittedNodes(p.spec.nodes, view)} totalCount={p.spec.nodes.length} summary={view.summary}
         backHref={p.backHref ?? '/s/home'} backLabel={p.backLabel ?? '返回首页'} saveIndicator={resolveWorkspaceSaveIndicator(readOnly, submission.pendingKeys.size > 0, drafts.draftReceipt)}

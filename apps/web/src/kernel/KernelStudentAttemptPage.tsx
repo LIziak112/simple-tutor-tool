@@ -1,3 +1,4 @@
+import type { ProjectedView } from '@learning-kernel/core';
 import {
   type KernelAssignmentAttempt,
   kernelAssignmentAttemptSchema,
@@ -12,32 +13,40 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
-import { KernelRunPage } from './KernelRunPage.js';
+import type { KernelWorkspaceDraftBridge } from './KernelAttemptWorkspace.js';
+import { KernelRunPage, projectedViewPayloadSchema } from './KernelRunPage.js';
+
+type AttemptSyncPhase = 'idle' | 'refreshing' | 'submitting';
+
+const attemptResponseSchema = kernelAssignmentAttemptSchema.extend({
+  view: projectedViewPayloadSchema.optional(),
+});
 
 async function data<T>(response: Response, schema: z.ZodType<T>): Promise<T> {
   const body: unknown = await response.json();
   if (!response.ok) {
     const error = z.object({ message: z.string().optional() }).safeParse(body);
     throw new Error(
-      error.success ? (error.data.message ?? '作答请求失败。') : '作答请求失败。'
+      error.success ? (error.data.message ?? '作答请求失败。') : '作答请求失败。',
     );
   }
   return z.object({ ok: z.literal(true), data: schema }).parse(body).data;
 }
 
 type State =
-  | { kind: 'loading' }
-  | { kind: 'error'; message: string }
+  | { readonly kind: 'loading' }
+  | { readonly kind: 'error'; readonly message: string }
   | {
-      kind: 'ready';
-      record: StudentRecordRow;
-      runId: string;
-      attempt: KernelAssignmentAttempt | null;
+      readonly kind: 'ready';
+      readonly record: StudentRecordRow;
+      readonly runId: string;
+      readonly attempt: KernelAssignmentAttempt | null;
+      readonly latestView?: ProjectedView | undefined;
     };
 
 function resolveAttemptTitle(
   record: StudentRecordRow,
-  attempt: KernelAssignmentAttempt | null
+  attempt: KernelAssignmentAttempt | null,
 ): string {
   if (attempt) return `错题重练 · 第 ${attempt.attemptNo} 次`;
   if (record.sourceType === 'assignment') {
@@ -54,14 +63,23 @@ export function KernelStudentAttemptPage() {
   const { attemptId } = useParams<{ attemptId: string }>();
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [generation, setGeneration] = useState(0);
-  const controller = useRef<AbortController | null>(null);
-  const inFlight = useRef(false);
+  const [syncPhase, setSyncPhase] = useState<AttemptSyncPhase>('idle');
+  const [draftBridge, setDraftBridge] = useState<KernelWorkspaceDraftBridge | null>(null);
+  const syncPhaseRef = useRef<AttemptSyncPhase>('idle');
+  const readSyncPhase = (): AttemptSyncPhase => syncPhaseRef.current;
+  const pageAbortRef = useRef<AbortController | null>(null);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const stateRef = useRef<State>(state);
+  stateRef.current = state;
 
   useEffect(() => {
     const ac = new AbortController();
-    controller.current = ac;
+    pageAbortRef.current = ac;
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
+    syncPhaseRef.current = 'idle';
+    setSyncPhase('idle');
+    setDraftBridge(null);
     setState({ kind: 'loading' });
     setError(null);
     void (async () => {
@@ -74,12 +92,12 @@ export function KernelStudentAttemptPage() {
               credentials: 'include',
               headers: { 'x-portal': 'student' },
               signal: ac.signal,
-            }
+            },
           ),
-          studentRecordRowSchema
+          studentRecordRowSchema,
         );
         if (!record.runId) throw new Error('当前练习记录缺少运行标识，请刷新后重试。');
-        const attempt =
+        const attemptResponse =
           record.sourceType === 'wrong'
             ? await data(
                 await fetch(
@@ -88,13 +106,24 @@ export function KernelStudentAttemptPage() {
                     credentials: 'include',
                     headers: { 'x-portal': 'student' },
                     signal: ac.signal,
-                  }
+                  },
                 ),
-                kernelAssignmentAttemptSchema
+                attemptResponseSchema,
               )
             : null;
         if (!ac.signal.aborted) {
-          setState({ kind: 'ready', record, runId: record.runId, attempt });
+          if (attemptResponse) {
+            const { view, ...attempt } = attemptResponse;
+            setState({
+              kind: 'ready',
+              record,
+              runId: record.runId,
+              attempt,
+              ...(view ? { latestView: view } : {}),
+            });
+          } else {
+            setState({ kind: 'ready', record, runId: record.runId, attempt: null });
+          }
         }
       } catch (err) {
         if (!ac.signal.aborted) {
@@ -105,48 +134,122 @@ export function KernelStudentAttemptPage() {
         }
       }
     })();
-    return () => ac.abort();
+    return () => {
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+      ac.abort();
+    };
   }, [attemptId]);
 
-  async function update(submit: boolean) {
-    if (state.kind !== 'ready' || !state.attempt || inFlight.current) return;
-    const ac = controller.current;
-    if (!ac || ac.signal.aborted) return;
-    inFlight.current = true;
-    setBusy(true);
-    setError(null);
+  async function refreshWrongPractice(): Promise<void> {
+    const current = stateRef.current;
+    if (current.kind !== 'ready' || !current.attempt || syncPhaseRef.current === 'submitting') {
+      return;
+    }
+    const pageAc = pageAbortRef.current;
+    if (!pageAc || pageAc.signal.aborted) return;
+
+    refreshAbortRef.current?.abort();
+    const refreshAc = new AbortController();
+    refreshAbortRef.current = refreshAc;
+    syncPhaseRef.current = 'refreshing';
+    setSyncPhase('refreshing');
+
     try {
-      const attempt = await data(
+      const response = await data(
         await fetch(
-          `/api/student/wrong-practice/${encodeURIComponent(state.runId)}${
-            submit ? '/submit' : ''
-          }`,
+          `/api/student/wrong-practice/${encodeURIComponent(current.runId)}`,
           {
             credentials: 'include',
-            headers: {
-              'x-portal': 'student',
-              ...(submit ? { 'content-type': 'application/json' } : {}),
-            },
-            signal: ac.signal,
-            ...(submit ? { method: 'POST', body: '{}' } : {}),
-          }
+            headers: { 'x-portal': 'student' },
+            signal: refreshAc.signal,
+          },
         ),
-        kernelAssignmentAttemptSchema
+        attemptResponseSchema,
       );
-      if (ac.signal.aborted) return;
-      setState({
-        ...state,
-        attempt,
-        record: { ...state.record, submittedAt: attempt.submittedAt },
-      });
-      if (submit) setGeneration((value) => value + 1);
+      if (refreshAc.signal.aborted || pageAc.signal.aborted || readSyncPhase() === 'submitting') {
+        return;
+      }
+      const { view, ...attempt } = response;
+      setState((prev) =>
+        prev.kind === 'ready' && prev.runId === attempt.runId
+          ? {
+              ...prev,
+              attempt,
+              record: { ...prev.record, submittedAt: attempt.submittedAt },
+              ...(view ? { latestView: view } : {}),
+            }
+          : prev,
+      );
     } catch (err) {
-      if (!ac.signal.aborted) {
+      if (!refreshAc.signal.aborted && !pageAc.signal.aborted && readSyncPhase() !== 'submitting') {
         setError(err instanceof Error ? err.message : '状态更新失败。');
       }
     } finally {
-      inFlight.current = false;
-      if (!ac.signal.aborted) setBusy(false);
+      if (refreshAbortRef.current === refreshAc) {
+        refreshAbortRef.current = null;
+      }
+      if (readSyncPhase() === 'refreshing' && !pageAc.signal.aborted) {
+        syncPhaseRef.current = 'idle';
+        setSyncPhase('idle');
+      }
+    }
+  }
+
+  async function submitWrongPractice(): Promise<void> {
+    const current = stateRef.current;
+    if (current.kind !== 'ready' || !current.attempt || syncPhaseRef.current === 'submitting') {
+      return;
+    }
+    const pageAc = pageAbortRef.current;
+    if (!pageAc || pageAc.signal.aborted) return;
+
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
+    syncPhaseRef.current = 'submitting';
+    setSyncPhase('submitting');
+    setError(null);
+
+    try {
+      if (draftBridge && !(await draftBridge.flushUnsubmittedDrafts())) {
+        return;
+      }
+      if (pageAc.signal.aborted) return;
+      const response = await data(
+        await fetch(
+          `/api/student/wrong-practice/${encodeURIComponent(current.runId)}/submit`,
+          {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'x-portal': 'student',
+              'content-type': 'application/json',
+            },
+            signal: pageAc.signal,
+            body: '{}',
+          },
+        ),
+        attemptResponseSchema,
+      );
+      if (pageAc.signal.aborted) return;
+      const { view, ...attempt } = response;
+      setState((prev) =>
+        prev.kind === 'ready' && prev.runId === attempt.runId
+          ? {
+              ...prev,
+              attempt,
+              record: { ...prev.record, submittedAt: attempt.submittedAt },
+              ...(view ? { latestView: view } : {}),
+            }
+          : prev,
+      );
+    } catch (err) {
+      if (!pageAc.signal.aborted) {
+        setError(err instanceof Error ? err.message : '状态更新失败。');
+      }
+    } finally {
+      syncPhaseRef.current = 'idle';
+      if (!pageAc.signal.aborted) setSyncPhase('idle');
     }
   }
 
@@ -179,6 +282,10 @@ export function KernelStudentAttemptPage() {
         state.record.submittedAt === null &&
         state.record.sourceType === 'assignment' &&
         Boolean(state.record.assignmentId);
+      const isSubmitting = syncPhase === 'submitting';
+      const canSubmit =
+        Boolean(state.attempt?.allowedActions.submit) ||
+        Boolean(draftBridge?.canSatisfyAllRequiredOnFlush);
 
       return (
         <div>
@@ -195,17 +302,19 @@ export function KernelStudentAttemptPage() {
           ) : null}
 
           <KernelRunPage
-            key={`${state.runId}:${generation}`}
+            key={state.runId}
             portal="student"
             runIdOverride={state.runId}
             readOnly={state.record.submittedAt !== null}
             reviewAttemptId={state.record.attemptId}
+            latestServerView={state.latestView}
+            onDraftBridgeChange={setDraftBridge}
             headerTitle={title}
             backHref={backHref}
             backLabel={backLabel}
             hasFixedBottomBar={Boolean(state.attempt)}
             onCommandComplete={() => {
-              void update(false);
+              void refreshWrongPractice();
             }}
           />
 
@@ -244,12 +353,12 @@ export function KernelStudentAttemptPage() {
                     {!state.attempt.submittedAt ? (
                       <Button
                         type="button"
-                        disabled={busy || !state.attempt.allowedActions.submit}
+                        disabled={isSubmitting || !canSubmit}
                         onClick={() => {
-                          void update(true);
+                          void submitWrongPractice();
                         }}
                       >
-                        {busy ? '正在交卷…' : '确认交卷'}
+                        {isSubmitting ? '正在交卷…' : '确认交卷'}
                       </Button>
                     ) : null}
                   </>

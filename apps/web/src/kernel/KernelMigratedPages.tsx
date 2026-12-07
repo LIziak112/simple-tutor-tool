@@ -1,3 +1,4 @@
+import type { ProjectedView } from "@learning-kernel/core";
 import {
   type KernelAssignmentAttempt,
   kernelAssignmentAttemptSchema,
@@ -11,13 +12,19 @@ import { Button } from "../components/ui/button.js";
 import { Skeleton } from "../components/ui/skeleton.js";
 import { workflowStartOptions } from "../features/practice-prefs/practice-preference-store.js";
 import { useStudentWorkspace } from "../features/student/student-workspace-layout.js";
-import { KernelRunPage } from "./KernelRunPage.js";
+import type { KernelWorkspaceDraftBridge } from "./KernelAttemptWorkspace.js";
+import { KernelRunPage, projectedViewPayloadSchema } from "./KernelRunPage.js";
 
 const courseAttemptErrorSchema = z.object({ message: z.string().optional() });
+const courseAttemptResponseSchema = kernelAssignmentAttemptSchema.extend({
+  view: projectedViewPayloadSchema.optional(),
+});
+
+type ParsedCourseAttempt = z.infer<typeof courseAttemptResponseSchema>;
 
 async function readCourseAttempt(
   response: Response,
-): Promise<KernelAssignmentAttempt> {
+): Promise<ParsedCourseAttempt> {
   const body: unknown = await response.json();
   if (!response.ok) {
     const error = courseAttemptErrorSchema.safeParse(body);
@@ -28,14 +35,18 @@ async function readCourseAttempt(
     );
   }
   return z
-    .object({ ok: z.literal(true), data: kernelAssignmentAttemptSchema })
+    .object({ ok: z.literal(true), data: courseAttemptResponseSchema })
     .parse(body).data;
 }
 
 type CourseAttemptState =
   | { readonly kind: "loading" }
   | { readonly kind: "error"; readonly message: string }
-  | { readonly kind: "ready"; readonly attempt: KernelAssignmentAttempt };
+  | {
+      readonly kind: "ready";
+      readonly attempt: KernelAssignmentAttempt;
+      readonly latestView?: ProjectedView | undefined;
+    };
 
 type KernelCourseRunPageProps = {
   readonly endpoint: string;
@@ -68,15 +79,22 @@ function KernelCourseRunPage({
   const [state, setState] = useState<CourseAttemptState>({ kind: "loading" });
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [generation, setGeneration] = useState(0);
-  const controller = useRef<AbortController | null>(null);
-  const inFlight = useRef(false);
+  const [draftBridge, setDraftBridge] =
+    useState<KernelWorkspaceDraftBridge | null>(null);
+  const pageAbortRef = useRef<AbortController | null>(null);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const actionBusyRef = useRef(false);
   const actionUrl = (action: "attempt" | "submit" | "redo") =>
     `${endpoint}/${action}${querySuffix}`;
 
   useEffect(() => {
     const ac = new AbortController();
-    controller.current = ac;
+    pageAbortRef.current = ac;
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
+    actionBusyRef.current = false;
+    setBusy(false);
+    setDraftBridge(null);
     setState({ kind: "loading" });
     setActionError(null);
     if (!validIdentity) {
@@ -91,8 +109,15 @@ function KernelCourseRunPage({
       signal: ac.signal,
     })
       .then(readCourseAttempt)
-      .then((attempt) => {
-        if (!ac.signal.aborted) setState({ kind: "ready", attempt });
+      .then((parsed) => {
+        if (!ac.signal.aborted) {
+          const { view, ...attempt } = parsed;
+          setState({
+            kind: "ready",
+            attempt,
+            ...(view ? { latestView: view } : {}),
+          });
+        }
       })
       .catch((error: unknown) => {
         if (!ac.signal.aborted) {
@@ -105,7 +130,11 @@ function KernelCourseRunPage({
           });
         }
       });
-    return () => ac.abort();
+    return () => {
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+      ac.abort();
+    };
   }, [
     endpoint,
     initializationFailureMessage,
@@ -116,25 +145,49 @@ function KernelCourseRunPage({
   ]);
 
   async function refreshAttempt(): Promise<void> {
-    const ac = controller.current;
-    if (!ac || ac.signal.aborted) return;
+    if (actionBusyRef.current) return;
+    const pageAc = pageAbortRef.current;
+    if (!pageAc || pageAc.signal.aborted) return;
+
+    refreshAbortRef.current?.abort();
+    const refreshAc = new AbortController();
+    refreshAbortRef.current = refreshAc;
     try {
       const response = await fetch(actionUrl("attempt"), {
         method: "POST",
         credentials: "include",
         headers: { "content-type": "application/json", "x-portal": "student" },
         body: JSON.stringify({}),
-        signal: ac.signal,
+        signal: refreshAc.signal,
       });
-      const attempt = await readCourseAttempt(response);
-      if (!ac.signal.aborted) setState({ kind: "ready", attempt });
+      const parsed = await readCourseAttempt(response);
+      if (refreshAc.signal.aborted || pageAc.signal.aborted || actionBusyRef.current) {
+        return;
+      }
+      const { view, ...attempt } = parsed;
+      setState((prev) => {
+        const nextView =
+          view ??
+          (prev.kind === "ready" && prev.attempt.runId === attempt.runId
+            ? prev.latestView
+            : undefined);
+        return {
+          kind: "ready",
+          attempt,
+          ...(nextView ? { latestView: nextView } : {}),
+        };
+      });
     } catch (error) {
-      if (!ac.signal.aborted) {
+      if (!refreshAc.signal.aborted && !pageAc.signal.aborted && !actionBusyRef.current) {
         setActionError(
           error instanceof Error
             ? error.message
             : "状态更新失败，请刷新后重试。",
         );
+      }
+    } finally {
+      if (refreshAbortRef.current === refreshAc) {
+        refreshAbortRef.current = null;
       }
     }
   }
@@ -142,42 +195,60 @@ function KernelCourseRunPage({
   async function submitAttempt(
     attempt: KernelAssignmentAttempt,
   ): Promise<void> {
-    if (inFlight.current) return;
-    const ac = controller.current;
-    if (!ac || ac.signal.aborted) return;
-    inFlight.current = true;
+    if (actionBusyRef.current) return;
+    const pageAc = pageAbortRef.current;
+    if (!pageAc || pageAc.signal.aborted) return;
+
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
+    actionBusyRef.current = true;
     setBusy(true);
     setActionError(null);
     try {
+      if (draftBridge && !(await draftBridge.flushUnsubmittedDrafts())) {
+        return;
+      }
+      if (pageAc.signal.aborted) return;
       const response = await fetch(actionUrl("submit"), {
         method: "POST",
         credentials: "include",
         headers: { "content-type": "application/json", "x-portal": "student" },
         body: JSON.stringify({ runId: attempt.runId }),
-        signal: ac.signal,
+        signal: pageAc.signal,
       });
-      const submitted = await readCourseAttempt(response);
-      if (!ac.signal.aborted) {
-        setState({ kind: "ready", attempt: submitted });
-        setGeneration((value) => value + 1);
+      const parsed = await readCourseAttempt(response);
+      if (!pageAc.signal.aborted) {
+        const { view, ...submitted } = parsed;
+        setState((prev) => {
+          const nextView =
+            view ?? (prev.kind === "ready" ? prev.latestView : undefined);
+          return {
+            kind: "ready",
+            attempt: submitted,
+            ...(nextView ? { latestView: nextView } : {}),
+          };
+        });
       }
     } catch (error) {
-      if (!ac.signal.aborted) {
+      if (!pageAc.signal.aborted) {
         setActionError(
           error instanceof Error ? error.message : "交卷失败，请重试。",
         );
       }
     } finally {
-      inFlight.current = false;
-      if (!ac.signal.aborted) setBusy(false);
+      actionBusyRef.current = false;
+      if (!pageAc.signal.aborted) setBusy(false);
     }
   }
 
   async function redoAttempt(attempt: KernelAssignmentAttempt): Promise<void> {
-    if (inFlight.current) return;
-    const ac = controller.current;
-    if (!ac || ac.signal.aborted) return;
-    inFlight.current = true;
+    if (actionBusyRef.current) return;
+    const pageAc = pageAbortRef.current;
+    if (!pageAc || pageAc.signal.aborted) return;
+
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
+    actionBusyRef.current = true;
     setBusy(true);
     setActionError(null);
     try {
@@ -190,22 +261,27 @@ function KernelCourseRunPage({
             ? { runId: attempt.runId, ...workflowStartOptions() }
             : { runId: attempt.runId },
         ),
-        signal: ac.signal,
+        signal: pageAc.signal,
       });
-      const nextAttempt = await readCourseAttempt(response);
-      if (!ac.signal.aborted) {
-        setState({ kind: "ready", attempt: nextAttempt });
-        setGeneration((value) => value + 1);
+      const parsed = await readCourseAttempt(response);
+      if (!pageAc.signal.aborted) {
+        const { view, ...nextAttempt } = parsed;
+        setDraftBridge(null);
+        setState({
+          kind: "ready",
+          attempt: nextAttempt,
+          ...(view ? { latestView: view } : {}),
+        });
       }
     } catch (error) {
-      if (!ac.signal.aborted) {
+      if (!pageAc.signal.aborted) {
         setActionError(
           error instanceof Error ? error.message : "开始新一次失败，请重试。",
         );
       }
     } finally {
-      inFlight.current = false;
-      if (!ac.signal.aborted) setBusy(false);
+      actionBusyRef.current = false;
+      if (!pageAc.signal.aborted) setBusy(false);
     }
   }
 
@@ -231,14 +307,20 @@ function KernelCourseRunPage({
       );
     case "ready": {
       const { attempt } = state;
+      const canSubmit =
+        attempt.allowedActions.submit ||
+        Boolean(draftBridge?.canSatisfyAllRequiredOnFlush);
+
       return (
         <div aria-label={sectionLabel}>
           <KernelRunPage
-            key={`${attempt.runId}:${generation}`}
+            key={attempt.runId}
             portal="student"
             runIdOverride={attempt.runId}
             reviewAttemptId={attempt.attemptId}
             readOnly={attempt.submittedAt !== null}
+            latestServerView={state.latestView}
+            onDraftBridgeChange={setDraftBridge}
             headerTitle={heading}
             headerSubtitle={`第 ${attempt.attemptNo} 次作答`}
             backHref={returnUrl}
@@ -279,7 +361,7 @@ function KernelCourseRunPage({
                 {!attempt.submittedAt ? (
                   <Button
                     type="button"
-                    disabled={busy || !attempt.allowedActions.submit}
+                    disabled={busy || !canSubmit}
                     onClick={() => {
                       void submitAttempt(attempt);
                     }}

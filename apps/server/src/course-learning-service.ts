@@ -246,20 +246,23 @@ export class CourseLearningService {
   private async courseAttemptData(actor: ActorContext, attempt: AttemptRow) {
     const projected = await this.handle.app.kernel.engine.getView(actor, attempt.run_id);
     if (!projected.ok) throw new Error(projected.error.message);
-    return kernelAssignmentAttemptSchema.parse({
-      attemptId: runIdToUuid(attempt.run_id),
-      runId: attempt.run_id,
-      attemptNo: attempt.attempt_no,
-      submittedAt: attempt.submitted_at,
-      feedbackMode: attempt.feedback_mode,
-      allowPerQuestionFeedback:
-        attempt.feedback_mode === 'per_question' ||
-        readPracticeFeedbackSettings(this.getDb(), actor.namespaceId).practiceFeedbackPolicy !== 'after_attempt',
-      allowedActions: {
-        submit: attempt.submitted_at === null && isCourseRunSubmittable(projected.value),
-        redo: this.canRedo(actor, attempt),
-      },
-    });
+    return {
+      ...kernelAssignmentAttemptSchema.parse({
+        attemptId: runIdToUuid(attempt.run_id),
+        runId: attempt.run_id,
+        attemptNo: attempt.attempt_no,
+        submittedAt: attempt.submitted_at,
+        feedbackMode: attempt.feedback_mode,
+        allowPerQuestionFeedback:
+          attempt.feedback_mode === 'per_question' ||
+          readPracticeFeedbackSettings(this.getDb(), actor.namespaceId).practiceFeedbackPolicy !== 'after_attempt',
+        allowedActions: {
+          submit: attempt.submitted_at === null && isCourseRunSubmittable(projected.value),
+          redo: this.canRedo(actor, attempt),
+        },
+      }),
+      view: projected.value,
+    };
   }
 
   private async startCourseAttempt(
