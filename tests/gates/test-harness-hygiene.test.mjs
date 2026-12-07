@@ -566,11 +566,12 @@ test('Check 6: workspace RegExp aliases run real cross-package vitest related (1
   assert.equal(scChangedNode.slots, 1);
   assert.deepEqual(scChangedNode.deps, []);
 
+  const repoHasWebDist = fs.existsSync(path.join(REPO_ROOT, 'apps', 'web', 'dist', 'index.html'));
   const { nodes: fullNodes } = await buildFullDagNodes({ cwd: REPO_ROOT, withBrowser: false, bail: true, cleanBuild: false, concurrency: 2 });
   assert.deepEqual(fullNodes.find((n) => n.id === 'fast-typecheck')?.deps, ['fast-build']);
   assert.deepEqual(fullNodes.find((n) => n.id === 'test:gates')?.deps, ['fast-build']);
-  assert.equal(fullNodes.some((n) => n.id === 'web-build'), false);
-  assert.deepEqual(fullNodes.find((n) => n.id === 'test:e2e:nobuild')?.deps, ['fast-build']);
+  assert.equal(fullNodes.some((n) => n.id === 'web-build'), !repoHasWebDist);
+  assert.deepEqual(fullNodes.find((n) => n.id === 'test:e2e:nobuild')?.deps, repoHasWebDist ? ['fast-build'] : ['fast-build', 'web-build']);
   const scFullNode = fullNodes.find((n) => n.id === 'gate:statechart');
   assert.ok(scFullNode, 'buildFullDagNodes must mount gate:statechart');
   assert.equal(scFullNode.tier, 0);
@@ -579,17 +580,46 @@ test('Check 6: workspace RegExp aliases run real cross-package vitest related (1
 
   const coldDagRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-cold-dag-'));
   t.after(() => fs.rmSync(coldDagRoot, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(coldDagRoot, 'tests', 'gates'), { recursive: true });
   fs.mkdirSync(path.join(coldDagRoot, 'tests', 'e2e'), { recursive: true });
   fs.mkdirSync(path.join(coldDagRoot, 'scripts'), { recursive: true });
-  fs.writeFileSync(path.join(coldDagRoot, 'tests', 'e2e', 'backend-surface-pr236.test.mjs'), '// stub\n');
+  fs.writeFileSync(path.join(coldDagRoot, 'tests', 'gates', 'stub.test.mjs'), 'export const stub = true;\n');
+  fs.writeFileSync(path.join(coldDagRoot, 'tests', 'e2e', 'backend-surface-pr236.test.mjs'), 'export const stub = true;\n');
   fs.writeFileSync(path.join(coldDagRoot, 'scripts', 'run-e2e-nobuild.mjs'), 'export const stub = true;\n');
-  const { nodes: coldNodes } = await buildChangedDagNodes(
-    planChangedVerification(['tests/e2e/backend-surface-pr236.test.mjs']),
-    { cwd: coldDagRoot, bail: true, concurrency: 2 },
-  );
+  const pr236Plan = planChangedVerification(['tests/e2e/backend-surface-pr236.test.mjs']);
+  const fullDagOpts = { cwd: coldDagRoot, withBrowser: false, bail: true, cleanBuild: false, concurrency: 2 };
+  const changedDagOpts = { cwd: coldDagRoot, bail: true, concurrency: 2 };
+
+  const { nodes: coldFullNodes } = await buildFullDagNodes(fullDagOpts);
+  assert.equal(coldFullNodes.some((n) => n.id === 'web-build'), true);
+  assert.equal(coldFullNodes.some((n) => n.id === 'test:browser'), false);
+  assert.deepEqual(coldFullNodes.find((n) => n.id === 'test:e2e:nobuild')?.deps, ['fast-build', 'web-build']);
+  const { nodes: coldNodes } = await buildChangedDagNodes(pr236Plan, changedDagOpts);
   assert.equal(coldNodes.some((n) => n.id === 'web-build'), true);
   assert.equal(coldNodes.some((n) => n.id === 'test:browser'), false);
   assert.deepEqual(coldNodes.find((n) => n.id === 'test:e2e:nobuild')?.deps, ['fast-build', 'web-build']);
+
+  fs.mkdirSync(path.join(coldDagRoot, 'apps', 'web', 'dist'), { recursive: true });
+  const { nodes: emptyDistFullNodes } = await buildFullDagNodes(fullDagOpts);
+  assert.equal(emptyDistFullNodes.some((n) => n.id === 'web-build'), true);
+  assert.equal(emptyDistFullNodes.some((n) => n.id === 'test:browser'), false);
+  assert.deepEqual(emptyDistFullNodes.find((n) => n.id === 'test:e2e:nobuild')?.deps, ['fast-build', 'web-build']);
+
+  fs.writeFileSync(path.join(coldDagRoot, 'apps', 'web', 'dist', 'index.html'), '<!doctype html>\n');
+  const { nodes: warmFullNodes } = await buildFullDagNodes(fullDagOpts);
+  assert.deepEqual(warmFullNodes.find((n) => n.id === 'test:gates')?.deps, ['fast-build']);
+  assert.equal(warmFullNodes.some((n) => n.id === 'web-build'), false);
+  assert.equal(warmFullNodes.some((n) => n.id === 'test:browser'), false);
+  assert.deepEqual(warmFullNodes.find((n) => n.id === 'test:e2e:nobuild')?.deps, ['fast-build']);
+  const { nodes: warmChangedNodes } = await buildChangedDagNodes(pr236Plan, changedDagOpts);
+  assert.equal(warmChangedNodes.some((n) => n.id === 'web-build'), false);
+  assert.equal(warmChangedNodes.some((n) => n.id === 'test:browser'), false);
+  assert.deepEqual(warmChangedNodes.find((n) => n.id === 'test:e2e:nobuild')?.deps, ['fast-build']);
+
+  const { nodes: browserFullNodes } = await buildFullDagNodes({ ...fullDagOpts, withBrowser: true });
+  assert.equal(browserFullNodes.some((n) => n.id === 'web-build'), true);
+  assert.equal(browserFullNodes.some((n) => n.id === 'test:browser'), true);
+  assert.deepEqual(browserFullNodes.find((n) => n.id === 'test:browser')?.deps, ['fast-build', 'web-build']);
 
   const streamRes = await executeDag([
     { id: 'fast-build', tier: 0, priority: 0, slots: 1, deps: [], cmd: process.execPath, args: ['-e', 'setTimeout(()=>process.exit(0), 40)'] },
