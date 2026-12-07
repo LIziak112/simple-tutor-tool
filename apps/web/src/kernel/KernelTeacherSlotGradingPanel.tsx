@@ -41,10 +41,11 @@ export interface SlotManualLedgerState {
   readonly rationale: string | null;
 }
 
-/** 本地仅记录命令回执元数据（历史 append_only factId 与无 unitVerdicts 门户的评语兜底），绝不缓存覆盖 view 的独立 outcome */
+/** 本地仅记录命令回执元数据（历史 append_only factId、单槽最新 runSeq 与无 unitVerdicts 门户的评语兜底），绝不缓存覆盖 view 的独立 outcome */
 export interface SlotReceiptMeta {
   readonly manualTargets: readonly TeacherManualTargetGroupState[];
   readonly rationale: string | null;
+  readonly latestRunSeq?: number;
 }
 
 function isPlainObj(v: unknown): v is Record<string, unknown> {
@@ -63,10 +64,17 @@ export function makeTeacherOpId(prefix: string): OperationId {
   return `${prefix}_${rand}` as OperationId;
 }
 
-export function extractVerdictReceipt(rawFact: unknown): { readonly factId: string; readonly casRevision: number } | null {
-  return isPlainObj(rawFact) && typeof rawFact['factId'] === 'string' && typeof rawFact['casRevision'] === 'number'
-    ? { factId: rawFact['factId'], casRevision: rawFact['casRevision'] }
-    : null;
+export function extractVerdictReceipt(
+  rawFact: unknown,
+): { readonly factId: string; readonly casRevision: number; readonly runSeq?: number } | null {
+  if (!isPlainObj(rawFact) || typeof rawFact['factId'] !== 'string' || typeof rawFact['casRevision'] !== 'number') {
+    return null;
+  }
+  return {
+    factId: rawFact['factId'],
+    casRevision: rawFact['casRevision'],
+    ...(typeof rawFact['runSeq'] === 'number' ? { runSeq: rawFact['runSeq'] } : {}),
+  };
 }
 
 export function parseTeacherReviewMap(raw: unknown): Readonly<Record<string, SlotManualLedgerState>> {
@@ -158,15 +166,31 @@ export function resolveInitialSlotLedger(
 
 export function applyManualAssertReceipt(
   prev: SlotReceiptMeta | undefined,
-  baseManualTargets: readonly TeacherManualTargetGroupState[],
+  currentLedger: Pick<SlotManualLedgerState, 'manualTargets' | 'rationale'>,
   target: Extract<VerdictTarget, { scope: 'slot' }>,
   trimmedComment: string,
-  receipt: { readonly factId: string; readonly casRevision: number } | null,
-  updateRationale = true,
+  receipt: { readonly factId: string; readonly casRevision: number; readonly runSeq?: number } | null,
 ): SlotReceiptMeta {
-  const nextGroups = [...(prev?.manualTargets ?? baseManualTargets)];
+  const baseGroups = prev?.manualTargets ?? currentLedger.manualTargets;
+  const priorRationale = prev !== undefined ? prev.rationale : currentLedger.rationale;
+  const staleByRunSeq =
+    receipt?.runSeq !== undefined &&
+    prev?.latestRunSeq !== undefined &&
+    receipt.runSeq < prev.latestRunSeq;
+  const existingGroup = baseGroups.find(
+    (g) => g.unitId === target.unitId && (g.objectiveId ?? undefined) === target.objectiveId,
+  );
+  const staleByCas =
+    receipt !== null &&
+    existingGroup !== undefined &&
+    receipt.casRevision < existingGroup.latestCasRevision;
+  const isStaleForSlot = staleByRunSeq || staleByCas;
+
+  const nextGroups = [...baseGroups];
   if (receipt) {
-    const idx = nextGroups.findIndex((g) => g.unitId === target.unitId && (g.objectiveId ?? undefined) === target.objectiveId);
+    const idx = nextGroups.findIndex(
+      (g) => g.unitId === target.unitId && (g.objectiveId ?? undefined) === target.objectiveId,
+    );
     if (idx >= 0) {
       const existing = nextGroups[idx]!;
       nextGroups.splice(idx, 1);
@@ -187,10 +211,21 @@ export function applyManualAssertReceipt(
       });
     }
   }
-  const nextRationale = updateRationale
-    ? (trimmedComment.length > 0 ? trimmedComment : null)
-    : (prev?.rationale ?? null);
-  return { manualTargets: nextGroups, rationale: nextRationale };
+
+  const nextRationale = isStaleForSlot
+    ? priorRationale
+    : (trimmedComment.length > 0 ? trimmedComment : null);
+  const nextLatestRunSeq = isStaleForSlot
+    ? prev?.latestRunSeq
+    : receipt?.runSeq !== undefined
+      ? Math.max(prev?.latestRunSeq ?? 0, receipt.runSeq)
+      : prev?.latestRunSeq;
+
+  return {
+    manualTargets: nextGroups,
+    rationale: nextRationale,
+    ...(nextLatestRunSeq !== undefined ? { latestRunSeq: nextLatestRunSeq } : {}),
+  };
 }
 
 export async function revokeSlotManualLedger(opts: {

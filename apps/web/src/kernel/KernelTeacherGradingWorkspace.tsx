@@ -280,10 +280,10 @@ export function KernelTeacherGradingWorkspace({
       if (res.ok) {
         pendingOpIds.current.delete(opMapKey);
         const receipt = extractVerdictReceipt(res.value.fact);
-        const accepted = acceptServerProjection(res.value.view);
+        acceptServerProjection(res.value.view);
         setReceiptMetaBySlot((prev) => ({
           ...prev,
-          [slotKey]: applyManualAssertReceipt(prev[slotKey], currentLedger.manualTargets, target, trimmed, receipt, accepted),
+          [slotKey]: applyManualAssertReceipt(prev[slotKey], currentLedger, target, trimmed, receipt),
         }));
         setErrorMsg(null);
         onCommandComplete?.();
