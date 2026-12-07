@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { INK_ANCESTOR_FILES } from '../../scripts/check-ink-redlines.mjs';
 
 const REPO_ROOT = process.cwd();
 const PURITY_SCRIPT = path.join(REPO_ROOT, 'scripts', 'check-purity.mjs');
@@ -777,5 +778,60 @@ test('Rule 20b adversarial CDN, cross-plane DEPS_BOUNDARY, Chinese block-comment
     );
   } finally {
     fs.rmSync(badParityTmp, { recursive: true, force: true });
+  }
+});
+
+test('F-07 dual-stack V3 handwriting ancestor parity: both Go oc-guard and Node check-deps guard all 18 containers including KernelAttemptWorkspace and QuestionPillStrip', () => {
+  assert.equal(INK_ANCESTOR_FILES.length, 18, 'INK_ANCESTOR_FILES must cover all 18 handwriting ancestor containers');
+
+  const cleanV3Tmp = makeTempRoot({
+    'apps/web/src/kernel/KernelAttemptWorkspace.tsx': [
+      'export function KernelAttemptWorkspace() {',
+      '  return <div className="flex min-w-0 flex-1 bg-card" />;',
+      '}',
+    ].join('\n'),
+    'apps/web/src/components/patterns/QuestionPillStrip.tsx': [
+      'export function QuestionPillStrip() {',
+      '  return <button type="button" className="min-h-11 border bg-card hover:opacity-90">1</button>;',
+      '}',
+    ].join('\n'),
+  });
+  try {
+    assertBothStacksPass(cleanV3Tmp);
+  } finally {
+    fs.rmSync(cleanV3Tmp, { recursive: true, force: true });
+  }
+
+  const badV3Tmp = makeTempRoot({
+    'apps/web/src/kernel/KernelAttemptWorkspace.tsx': [
+      'export function KernelAttemptWorkspace() {',
+      '  return <div className="relative backdrop-blur-sm transform" />;',
+      '}',
+    ].join('\n'),
+    'apps/web/src/components/patterns/QuestionPillStrip.tsx': [
+      'export function QuestionPillStrip() {',
+      '  return <button type="button" className="border bg-card hover:brightness-95">1</button>;',
+      '}',
+    ].join('\n'),
+  });
+  try {
+    const { nodeRes, goRes } = assertBothStacksReject(badV3Tmp, [
+      /apps\/web\/src\/components\/patterns\/QuestionPillStrip\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*hover:brightness-95/,
+      /apps\/web\/src\/kernel\/KernelAttemptWorkspace\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*backdrop-blur-sm/,
+      /apps\/web\/src\/kernel\/KernelAttemptWorkspace\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*transform/,
+    ]);
+
+    const extractInkTraps = (stderr) =>
+      stderr
+        .split('\n')
+        .filter((l) => l.includes('[INK_ANCESTOR_COORDINATE_TRAP]'))
+        .map((l) => l.trim());
+    assert.deepEqual(
+      extractInkTraps(goRes.stderr),
+      extractInkTraps(nodeRes.stderr),
+      'Go oc-guard and Node check-deps must report identical V3 INK_ANCESTOR_COORDINATE_TRAP lines in identical order',
+    );
+  } finally {
+    fs.rmSync(badV3Tmp, { recursive: true, force: true });
   }
 });

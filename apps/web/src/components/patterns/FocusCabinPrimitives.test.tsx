@@ -116,4 +116,67 @@ describe("Wave 2 Focus Cabin pure presentational primitives", () => {
     );
     expect(screen.getByRole("button", { name: "查看解析" })).toBeInTheDocument();
   });
+
+  it("enforces zero filter classes and 44×44px coarse-pointer targets across QuestionPillStrip and FocusCabinHeader back controls", () => {
+    const { rerender } = render(
+      <QuestionPillStrip
+        size="sm"
+        items={[
+          { id: "c1", index: 0, ariaLabel: "正确题", status: "correct" },
+          { id: "c2", index: 1, ariaLabel: "错误题", status: "incorrect" },
+          { id: "c3", index: 2, ariaLabel: "待批题", status: "pending" },
+        ]}
+      />,
+    );
+
+    for (const label of ["正确题", "错误题", "待批题"]) {
+      const pill = screen.getByRole("button", { name: label });
+      const tokens = pill.className.split(/\s+/);
+      expect(pill.className).not.toMatch(/brightness-|backdrop-blur|filter|transform/);
+      expect(tokens).toContain("max-md:min-h-11");
+      expect(tokens).toContain("max-md:min-w-11");
+      expect(tokens).toContain("pointer-coarse:min-h-11");
+      expect(tokens).toContain("pointer-coarse:min-w-11");
+    }
+    expect(screen.getByRole("button", { name: "正确题" }).className).toContain("hover:opacity-90");
+    expect(screen.getByRole("button", { name: "错误题" }).className).toContain("hover:opacity-90");
+
+    rerender(
+      <QuestionPillStrip
+        size="md"
+        items={[{ id: "m1", index: 0, ariaLabel: "中号题号", status: "empty" }]}
+      />,
+    );
+    const mdTokens = screen.getByRole("button", { name: "中号题号" }).className.split(/\s+/);
+    expect(mdTokens).toContain("max-md:size-11");
+    expect(mdTokens).toContain("pointer-coarse:size-11");
+
+    const onBack = vi.fn();
+    rerender(
+      <MemoryRouter>
+        <div>
+          <FocusCabinHeader
+            title="文字返回态"
+            backHref="/s/wrong"
+            backLabel="返回错题本"
+          />
+          <FocusCabinHeader
+            title="紧凑图标返回态"
+            compactBackIconOnly
+            backAriaLabel="紧凑返回按钮"
+            onBack={onBack}
+          />
+        </div>
+      </MemoryRouter>,
+    );
+
+    const textBackTokens = screen.getByRole("link", { name: "返回错题本" }).className.split(/\s+/);
+    expect(textBackTokens).toContain("max-md:min-h-11");
+    expect(textBackTokens).toContain("pointer-coarse:min-h-11");
+    expect(textBackTokens).not.toContain("max-md:min-h-10");
+
+    const iconBackTokens = screen.getByRole("button", { name: "紧凑返回按钮" }).className.split(/\s+/);
+    expect(iconBackTokens).toContain("max-md:size-11");
+    expect(iconBackTokens).toContain("pointer-coarse:size-11");
+  });
 });

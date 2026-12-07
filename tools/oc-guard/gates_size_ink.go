@@ -344,7 +344,7 @@ func runFileSizeGate(snap *RepoSnapshot) GateResult {
 }
 
 // ============================================================================
-// Gate 5: [INK-REDLINES] (5 Hand-Writing Ancestor Containers + --paper-surface)
+// Gate 5: [INK-REDLINES]（18 个手写祖先容器 + --paper-surface 坐标与纸色锁）
 // ============================================================================
 
 var inkAncestorFiles = []string{
@@ -353,6 +353,19 @@ var inkAncestorFiles = []string{
 	"apps/web/src/components/patterns/PageShellContainer.tsx",
 	"apps/web/src/components/shell/SplitWorkbench.tsx",
 	"apps/web/src/components/patterns/SectionCard.tsx",
+	"apps/web/src/components/patterns/FocusCabinHeader.tsx",
+	"apps/web/src/components/patterns/AttemptStickyActionBar.tsx",
+	"apps/web/src/components/patterns/QuestionPillStrip.tsx",
+	"apps/web/src/kernel/KernelRunPage.tsx",
+	"apps/web/src/kernel/KernelAssignmentPage.tsx",
+	"apps/web/src/kernel/KernelMigratedPages.tsx",
+	"apps/web/src/kernel/KernelStudentAttemptPage.tsx",
+	"apps/web/src/kernel/KernelAttemptWorkspace.tsx",
+	"apps/web/src/kernel/KernelMaterialSplitSection.tsx",
+	"apps/web/src/kernel/KernelQuestionNodeCard.tsx",
+	"apps/web/src/kernel/BlockHost.tsx",
+	"apps/web/src/kernel/ToolMountHost.tsx",
+	"apps/web/src/kernel/KernelTeacherGradingWorkspace.tsx",
 }
 
 var (

@@ -38,9 +38,9 @@ function resolvePillTone(status: QuestionPillStatus, current: boolean): string {
   }
   switch (status) {
     case "correct":
-      return "border-[var(--status-success-border)] bg-[var(--status-success-bg)] font-semibold text-[var(--status-success-fg)] hover:brightness-95";
+      return "border-[var(--status-success-border)] bg-[var(--status-success-bg)] font-semibold text-[var(--status-success-fg)] hover:opacity-90";
     case "incorrect":
-      return "border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] font-semibold text-[var(--status-danger-fg)] hover:brightness-95";
+      return "border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] font-semibold text-[var(--status-danger-fg)] hover:opacity-90";
     case "pending":
       return "border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] font-medium text-[var(--status-warning-fg)]";
     case "submitted":
@@ -70,8 +70,8 @@ export function QuestionPillStrip({
 
   const sizeClass =
     size === "md"
-      ? "size-10 rounded-lg text-xs"
-      : "h-8 min-w-8 max-md:h-9 max-md:min-w-9 px-1.5 rounded-lg text-xs";
+      ? "size-10 max-md:size-11 pointer-coarse:size-11 rounded-lg text-xs"
+      : "h-8 min-w-8 max-md:min-h-11 max-md:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11 px-1.5 rounded-lg text-xs";
 
   return (
     <nav
@@ -102,7 +102,7 @@ export function QuestionPillStrip({
               <span
                 aria-hidden="true"
                 className={cn(
-                  " absolute bottom-1 h-[2px] rounded-full",
+                  "absolute bottom-1 h-[2px] rounded-full",
                   item.status === "partial"
                     ? "w-2 bg-muted-foreground/70"
                     : "w-3 bg-foreground/75",
