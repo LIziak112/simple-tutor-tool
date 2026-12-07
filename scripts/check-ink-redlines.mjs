@@ -10,6 +10,19 @@ export const INK_ANCESTOR_FILES = [
   'apps/web/src/components/patterns/PageShellContainer.tsx',
   'apps/web/src/components/shell/SplitWorkbench.tsx',
   'apps/web/src/components/patterns/SectionCard.tsx',
+  'apps/web/src/components/patterns/FocusCabinHeader.tsx',
+  'apps/web/src/components/patterns/AttemptStickyActionBar.tsx',
+  'apps/web/src/components/patterns/QuestionPillStrip.tsx',
+  'apps/web/src/kernel/KernelRunPage.tsx',
+  'apps/web/src/kernel/KernelAssignmentPage.tsx',
+  'apps/web/src/kernel/KernelMigratedPages.tsx',
+  'apps/web/src/kernel/KernelStudentAttemptPage.tsx',
+  'apps/web/src/kernel/KernelAttemptWorkspace.tsx',
+  'apps/web/src/kernel/KernelMaterialSplitSection.tsx',
+  'apps/web/src/kernel/KernelQuestionNodeCard.tsx',
+  'apps/web/src/kernel/BlockHost.tsx',
+  'apps/web/src/kernel/ToolMountHost.tsx',
+  'apps/web/src/kernel/KernelTeacherGradingWorkspace.tsx',
 ];
 
 function stripCommentsPreserveLines(src) {

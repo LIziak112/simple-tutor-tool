@@ -51,3 +51,40 @@ it("asChild 保留实际链接、ref 与两层事件，忙碌不替换链接", (
   expect(click).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole("button")).not.toBeInTheDocument();
 });
+
+it("小尺寸与图标按钮在移动端与 iPad 横屏粗指针下均保持至少 44×44px 热区且零 filter 类名", () => {
+  render(
+    <div>
+      <Button size="xs">返回错题本</Button>
+      <Button size="sm">查看题干圈画</Button>
+      <Button size="icon-xs" aria-label="紧凑图标">
+        ×
+      </Button>
+      <Button size="icon-sm" aria-label="小号图标">
+        ←
+      </Button>
+    </div>,
+  );
+
+  for (const label of ["返回错题本", "查看题干圈画"]) {
+    const btn = screen.getByRole("button", { name: label });
+    const tokens = btn.className.split(/\s+/);
+    expect(tokens).toContain("max-md:min-h-11");
+    expect(tokens).toContain("pointer-coarse:min-h-11");
+    expect(tokens).not.toContain("pointer-coarse:min-h-9");
+    expect(tokens).not.toContain("pointer-coarse:min-h-10");
+    expect(tokens).not.toContain("max-md:min-h-10");
+    expect(btn.className).not.toMatch(/brightness-|backdrop-blur|filter/);
+  }
+
+  for (const label of ["紧凑图标", "小号图标"]) {
+    const iconBtn = screen.getByRole("button", { name: label });
+    const tokens = iconBtn.className.split(/\s+/);
+    expect(tokens).toContain("max-md:size-11");
+    expect(tokens).toContain("pointer-coarse:size-11");
+    expect(tokens).not.toContain("pointer-coarse:size-9");
+    expect(tokens).not.toContain("pointer-coarse:size-10");
+    expect(tokens).not.toContain("max-md:size-10");
+    expect(iconBtn.className).not.toMatch(/brightness-|backdrop-blur|filter/);
+  }
+});

@@ -1,6 +1,5 @@
 /**
- * Cloud draft conflict banners, ordering/migrated self-review section, and kernel-projected
- * feedback/reference comparison cards for a single question node.
+ * 单题云端草稿冲突与异常横幅、排序/对照自评区与内核投影反馈对照卡。
  */
 import type {
   DeliveryId, NodeId, ProjectedNodeView, SlotId, VerdictTarget,
@@ -29,6 +28,8 @@ type ReleasedReviewMap = z.infer<typeof releasedKernelReviewSchema>;
 type NodeReviewEntry = ReleasedReviewMap[string];
 
 const REFERENCE_ASSET_KEYS = new Set(['answer', 'answers', 'correctAnswer', 'referenceAnswer']);
+const CLOUD_DRAFT_ACTION_BUTTON_CLASS =
+  'min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-3 font-medium transition-colors hover:bg-[var(--surface-hover)]';
 
 function isActionableCloudRow(row: CloudDraftRow, nodeId: NodeId): boolean {
   if (row.slot.nodeId !== nodeId) return false;
@@ -44,22 +45,22 @@ function formatCloudRowStatusMessage(row: CloudDraftRow): string {
 function CloudDraftRowCard({ row, cloudDrafts }: { readonly row: CloudDraftRow; readonly cloudDrafts: CloudDraftController }) {
   const canOverwriteCloud = row.slot.canSave && row.status !== 'locked';
   return (
-    <div className="space-y-1 rounded-md border p-2 text-xs">
+    <div className="space-y-2 rounded-lg border border-[var(--border-hairline)] p-3 text-xs">
       <p role="status">{formatCloudRowStatusMessage(row)}</p>
-      <div className="flex flex-wrap gap-3">
+      <div className="flex flex-wrap gap-2">
         {row.conflict ? (
           <>
-            <button type="button" className="underline" onClick={() => cloudDrafts.resolve(row, 'cloud')}>
+            <button type="button" className={CLOUD_DRAFT_ACTION_BUTTON_CLASS} onClick={() => cloudDrafts.resolve(row, 'cloud')}>
               采用云端稿
             </button>
             {canOverwriteCloud ? (
-              <button type="button" className="underline" onClick={() => cloudDrafts.resolve(row, 'local')}>
+              <button type="button" className={CLOUD_DRAFT_ACTION_BUTTON_CLASS} onClick={() => cloudDrafts.resolve(row, 'local')}>
                 用本机稿覆盖云端
               </button>
             ) : null}
           </>
         ) : (
-          <button type="button" className="underline" onClick={() => void cloudDrafts.process(row)}>
+          <button type="button" className={CLOUD_DRAFT_ACTION_BUTTON_CLASS} onClick={() => void cloudDrafts.process(row)}>
             重试同步草稿
           </button>
         )}

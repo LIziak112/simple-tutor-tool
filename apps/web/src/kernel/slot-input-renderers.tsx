@@ -1,12 +1,10 @@
 /**
- * OwnClass v3 Tactile Slot Input Renderers (`createReactSlotInputRegistry`)
+ * OwnClass v3 触感槽位输入渲染器注册表（`createReactSlotInputRegistry`）
  *
- * Hardened (Subagent #7 Remediation):
- * - Matches canonical `@tutor/contract` types: `multi`, `choice`, `judge`, `response`, `solve`, `apply`, `find-error`.
- * - Uses native `<input type="radio" className="sr-only" />` inside styled `<label>` cards for
- *   full WAI-ARIA arrow-key navigation & roving focus, plus `focus-within` / `focus-visible` rings.
- * - Proper `<label htmlFor={inputId}>` + `id={inputId}` + `aria-describedby` associations.
- * - Accurate placeholder distinction: final-answer cue for `solve`/`apply`/`find-error` vs prose cue for `response`.
+ * - 对齐 `@tutor/contract` 权威题型：`multi`、`choice`、`judge`、`response`、`solve`、`apply`、`find-error`。
+ * - 单选/判断使用包裹在样式化 `<label>` 卡片内的原生 `<input type="radio" className="sr-only" />`，支持键盘方向键导航与焦点环。
+ * - 完整绑定 `<label htmlFor={inputId}>`、`id={inputId}` 与 `aria-describedby`。
+ * - 粗指针设备（含 iPad 横屏）交互控件统一满足 `>= 44×44px` 热区红线。
  */
 import {
   optionIndexToLetter,
@@ -72,7 +70,7 @@ export function readMatchingInput(
   const { matchingOptions: pool, matchingSlots, materialRefs: questionRefs = [] } = parsed.data;
   if (matchingSlots) return { pool, slots: matchingSlots };
 
-  // Earlier frozen questions carry the declaration and authorized material snapshots separately.
+  // 早期冻结题目将配对声明与已授权共享材料快照分开携带，按材料槽位顺序展开还原。
   const materials = new Map<string, readonly string[]>();
   for (const { itemId, version } of materialRefs) {
     const material = publicItems.get(`${itemId}@${version}`);
@@ -185,7 +183,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                   <button
                     type="button"
                     onClick={handleClearAll}
-                    className="rounded-md border border-[var(--border-control)] bg-card px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                    className="min-h-7 max-md:min-h-11 pointer-coarse:min-h-11 rounded-md border border-[var(--border-control)] bg-card px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                   >
                     清空全部
                   </button>
@@ -269,7 +267,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                         disabled={ctx.disabled}
                         value={chosenMeta ? chosenId : ''}
                         onChange={(e) => handleSelectSlot(mSlot.id, e.target.value)}
-                        className="min-h-10 max-md:min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5 text-sm text-foreground shadow-2xs transition-colors focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/30 disabled:opacity-60"
+                        className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5 text-sm text-foreground shadow-2xs transition-colors focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/30 disabled:opacity-60"
                       >
                         <option value="">— 请选择候选项 —</option>
                         {matchingOptions.map((opt, idx) => {
@@ -294,7 +292,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                           type="button"
                           aria-label={`清空第 ${mSlot.ordinal} 空`}
                           onClick={() => handleSelectSlot(mSlot.id, '')}
-                          className="min-h-9 max-md:min-h-11 shrink-0 rounded-lg border border-[var(--border-control)] bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                          className="min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 shrink-0 rounded-lg border border-[var(--border-control)] bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                         >
                           清空
                         </button>
@@ -319,7 +317,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     },
   });
 
-  // 1. Single-Choice Tactile Option Cards (native radio inputs for full WAI-ARIA keyboard support)
+  // 1. 单选题触感选项卡片
   registry.register({
     id: 'ownclass.input.choice',
     priority: 100,
@@ -380,7 +378,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     },
   });
 
-  // 2. Multi-Choice Tactile Option Cards (matches canonical `'multi'` + aliases)
+  // 2. 多选题触感选项卡片
   registry.register({
     id: 'ownclass.input.multi-choice',
     priority: 100,
@@ -449,7 +447,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     },
   });
 
-  // 3. True / False Judge Cards (native radio inputs)
+  // 3. 判断题触感选项卡片
   registry.register({
     id: 'ownclass.input.judge',
     priority: 100,
@@ -503,7 +501,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     },
   });
 
-  // 4. Long-Text / Response / Solve / Apply / Find-Error Editor
+  // 4. 解答/简答/应用/纠错长文本作答区
   registry.register({
     id: 'ownclass.input.long-text',
     priority: 80,
@@ -554,7 +552,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     },
   });
 
-  // 5. Refined Fill / Numeric Scalar Fallback
+  // 5. 填空与数值标量兜底输入区
   registry.register({
     id: 'ownclass.input.scalar-fallback',
     priority: 0,
@@ -580,7 +578,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
             value={ctx.value}
             onChange={(e) => ctx.onChange(e.target.value)}
             placeholder="输入数值、表达式或简短答案（如 0.5、1/2）"
-            className="min-h-[42px] max-md:min-h-11 w-full rounded-xl border border-[var(--border-control)] bg-card px-3.5 py-2 text-sm text-foreground shadow-2xs transition-colors placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:opacity-60"
+            className="min-h-[42px] max-md:min-h-11 pointer-coarse:min-h-11 w-full rounded-xl border border-[var(--border-control)] bg-card px-3.5 py-2 text-sm text-foreground shadow-2xs transition-colors placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:opacity-60"
           />
         </div>
       );

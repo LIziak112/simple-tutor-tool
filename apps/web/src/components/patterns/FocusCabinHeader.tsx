@@ -77,16 +77,19 @@ export function FocusCabinHeader({
   children,
 }: FocusCabinHeaderProps) {
   const resolvedBackAria = backAriaLabel ?? backLabel;
+  const backButtonClass = cn(
+    "shrink-0 bg-card text-xs font-medium text-muted-foreground hover:text-foreground",
+    compactBackIconOnly
+      ? "size-9 max-md:size-11 pointer-coarse:size-11"
+      : "h-8 max-md:min-h-11 pointer-coarse:min-h-11 px-2.5 gap-1",
+  );
 
   const backControl = backHref ? (
     <Button
       asChild
       variant="outline"
       size={compactBackIconOnly ? "icon" : "sm"}
-      className={cn(
-        "shrink-0 bg-card text-xs font-medium text-muted-foreground hover:text-foreground",
-        compactBackIconOnly ? "size-9 max-md:size-11" : "h-8 max-md:min-h-10 px-2.5 gap-1",
-      )}
+      className={backButtonClass}
     >
       <Link to={backHref} aria-label={resolvedBackAria} title={resolvedBackAria}>
         <ArrowLeft aria-hidden className="size-3.5" />
@@ -101,10 +104,7 @@ export function FocusCabinHeader({
       aria-label={resolvedBackAria}
       title={resolvedBackAria}
       onClick={onBack}
-      className={cn(
-        "shrink-0 bg-card text-xs font-medium text-muted-foreground hover:text-foreground",
-        compactBackIconOnly ? "size-9 max-md:size-11" : "h-8 max-md:min-h-10 px-2.5 gap-1",
-      )}
+      className={backButtonClass}
     >
       <ArrowLeft aria-hidden className="size-3.5" />
       {!compactBackIconOnly ? <span>{backLabel}</span> : null}
