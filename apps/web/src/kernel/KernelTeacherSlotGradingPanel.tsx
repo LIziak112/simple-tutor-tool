@@ -4,10 +4,12 @@ import type {
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
 import type { TeacherAttemptDetailData } from '@tutor/contract';
 import { Check, ChevronDown, RotateCcw, X } from 'lucide-react';
-import { useEffect, useId, useState } from 'react';
+import { useId, useState } from 'react';
 import { z } from 'zod';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+
+const verdictOutcomeSchema = z.enum(['correct', 'incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable']);
 
 const manualTargetGroupSchema = z.object({
   unitId: z.string().min(1),
@@ -20,16 +22,18 @@ const teacherSlotReviewSchema = z.object({
   defaultUnitId: z.string().min(1),
   defaultUnitLatestCasRevision: z.number().int().nonnegative(),
   manualTargets: z.array(manualTargetGroupSchema),
-  outcome: z.enum(['correct', 'incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable']).nullable(),
+  outcome: verdictOutcomeSchema.nullable(),
   rationale: z.string().nullable(),
   hasAutoVerdict: z.boolean(),
 });
+
 export interface TeacherManualTargetGroupState {
   readonly unitId: string;
   readonly objectiveId?: ObjectiveId;
   readonly latestCasRevision: number;
   readonly activeManualFactIds: readonly string[];
 }
+
 export interface SlotManualLedgerState {
   readonly defaultUnitId: string;
   readonly manualTargets: readonly TeacherManualTargetGroupState[];
@@ -37,15 +41,28 @@ export interface SlotManualLedgerState {
   readonly rationale: string | null;
 }
 
+/** 本地仅记录命令回执元数据（历史 append_only factId 与无 unitVerdicts 门户的评语兜底），绝不缓存覆盖 view 的独立 outcome */
+export interface SlotReceiptMeta {
+  readonly manualTargets: readonly TeacherManualTargetGroupState[];
+  readonly rationale: string | null;
+}
+
 function isPlainObj(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
+
+function parseVerdictOutcome(raw: unknown): VerdictOutcome | null {
+  const parsed = verdictOutcomeSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
 export function makeTeacherOpId(prefix: string): OperationId {
   const rand = typeof crypto !== 'undefined' && 'randomUUID' in crypto
     ? crypto.randomUUID()
     : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   return `${prefix}_${rand}` as OperationId;
 }
+
 export function extractVerdictReceipt(rawFact: unknown): { readonly factId: string; readonly casRevision: number } | null {
   return isPlainObj(rawFact) && typeof rawFact['factId'] === 'string' && typeof rawFact['casRevision'] === 'number'
     ? { factId: rawFact['factId'], casRevision: rawFact['casRevision'] }
@@ -73,55 +90,81 @@ export function parseTeacherReviewMap(raw: unknown): Readonly<Record<string, Slo
   return out;
 }
 
+/**
+ * 从受门卫保护的实时 `nodeView` 派生槽位人工批改台账：
+ * - 标准教师端（`nodeView.feedback?.unitVerdicts !== undefined`）：判分结果、评语与栈顶 CAS 始终从 `unitVerdicts` 实时派生，
+ *   解除静态 `parsedTeacherReview` 的无条件遮蔽；`receiptMeta` / `fromBootstrap` 仅用于补全多层 `append_only` 历史 `factId` 与 `defaultUnitId`。
+ * - 个人管理端（`nodeView.feedback?.unitVerdicts === undefined`）：`outcome` 始终从 `nodeView.feedback?.verdictFields?.outcome ?? null` 读取，
+ *   仅在 `outcome` 非空时从 `receiptMeta ?? fromBootstrap` 恢复撤回凭据与评语。
+ */
 export function resolveInitialSlotLedger(
   slotId: SlotId,
   deliveryId: DeliveryId | undefined,
   parsedTeacherReview: Readonly<Record<string, SlotManualLedgerState>>,
   nodeView: ProjectedNodeView,
   questionMetaRow?: TeacherAttemptDetailData['questions'][number] | undefined,
+  receiptMeta?: SlotReceiptMeta | undefined,
 ): SlotManualLedgerState {
-  if (deliveryId) {
-    const fromBootstrap = parsedTeacherReview[`${deliveryId}:${slotId}`];
-    if (fromBootstrap) return fromBootstrap;
-  }
-  const slotUnits = (nodeView.feedback?.unitVerdicts ?? []).filter(
-    (u) => u.target.scope === 'slot' && u.target.deliveryId === deliveryId && u.target.slotId === slotId,
-  );
-  const defaultUnitId = slotUnits[0]?.target.unitId ?? `auto_${slotId}`;
-  const manualGroups: TeacherManualTargetGroupState[] = [];
-  let manualOutcome: VerdictOutcome | null = null;
-  let manualRationale: string | null = null;
-  for (const u of slotUnits) {
-    if (u.winningLane === 'manual') {
-      manualOutcome = u.outcome ?? null;
-      manualRationale = u.rationale ?? null;
-      if (typeof u.winningFactId === 'string' && typeof u.latestCasRevision === 'number') {
-        manualGroups.push({
-          unitId: u.target.unitId,
-          ...(u.target.objectiveId !== undefined ? { objectiveId: u.target.objectiveId } : {}),
-          latestCasRevision: u.latestCasRevision,
-          activeManualFactIds: [u.winningFactId],
-        });
+  const slotKey = deliveryId ? `${deliveryId}:${slotId}` : '';
+  const fromBootstrap = slotKey ? parsedTeacherReview[slotKey] : undefined;
+
+  if (nodeView.feedback?.unitVerdicts !== undefined) {
+    const slotUnits = nodeView.feedback.unitVerdicts.filter(
+      (u) => u.target.scope === 'slot' && u.target.deliveryId === deliveryId && u.target.slotId === slotId,
+    );
+    const defaultUnitId = slotUnits[0]?.target.unitId ?? fromBootstrap?.defaultUnitId ?? `auto_${slotId}`;
+    const manualGroups: TeacherManualTargetGroupState[] = [];
+    let manualOutcome: VerdictOutcome | null = null;
+    let manualRationale: string | null = null;
+
+    for (const u of slotUnits) {
+      if (u.winningLane === 'manual') {
+        manualOutcome = u.outcome ?? null;
+        manualRationale = u.rationale ?? null;
+        if (typeof u.winningFactId === 'string' && typeof u.latestCasRevision === 'number') {
+          const matchGroup = (groups: readonly TeacherManualTargetGroupState[] | undefined) =>
+            groups?.find((g) => g.unitId === u.target.unitId && (g.objectiveId ?? undefined) === u.target.objectiveId);
+          const priorIds =
+            matchGroup(receiptMeta?.manualTargets)?.activeManualFactIds ??
+            matchGroup(fromBootstrap?.manualTargets)?.activeManualFactIds ??
+            [];
+          const winIdx = priorIds.indexOf(u.winningFactId);
+          const activeManualFactIds = winIdx >= 0 ? priorIds.slice(0, winIdx + 1) : [...priorIds, u.winningFactId];
+          manualGroups.push({
+            unitId: u.target.unitId,
+            ...(u.target.objectiveId !== undefined ? { objectiveId: u.target.objectiveId } : {}),
+            latestCasRevision: u.latestCasRevision,
+            activeManualFactIds,
+          });
+        }
       }
     }
+    return { defaultUnitId, manualTargets: manualGroups, outcome: manualOutcome, rationale: manualRationale };
   }
-  if (manualOutcome === null && questionMetaRow?.teacherMark) {
-    manualOutcome = questionMetaRow.teacherMark === 'correct' ? 'correct' : 'incorrect';
+
+  const defaultUnitId = fromBootstrap?.defaultUnitId ?? `auto_${slotId}`;
+  const projectedOutcome = parseVerdictOutcome(nodeView.feedback?.verdictFields?.outcome);
+  if (projectedOutcome === null) {
+    return { defaultUnitId, manualTargets: [], outcome: null, rationale: null };
   }
-  if (manualRationale === null && questionMetaRow?.teacherComment) {
-    manualRationale = questionMetaRow.teacherComment;
-  }
-  return { defaultUnitId, manualTargets: manualGroups, outcome: manualOutcome, rationale: manualRationale };
+  const fallbackSource = receiptMeta ?? fromBootstrap;
+  return {
+    defaultUnitId,
+    manualTargets: fallbackSource?.manualTargets ?? [],
+    outcome: projectedOutcome,
+    rationale: fallbackSource ? fallbackSource.rationale : (questionMetaRow?.teacherComment ?? null),
+  };
 }
 
 export function applyManualAssertReceipt(
-  prev: SlotManualLedgerState,
+  prev: SlotReceiptMeta | undefined,
+  baseManualTargets: readonly TeacherManualTargetGroupState[],
   target: Extract<VerdictTarget, { scope: 'slot' }>,
-  outcome: 'correct' | 'incorrect',
   trimmedComment: string,
   receipt: { readonly factId: string; readonly casRevision: number } | null,
-): SlotManualLedgerState {
-  const nextGroups = [...prev.manualTargets];
+  updateRationale = true,
+): SlotReceiptMeta {
+  const nextGroups = [...(prev?.manualTargets ?? baseManualTargets)];
   if (receipt) {
     const idx = nextGroups.findIndex((g) => g.unitId === target.unitId && (g.objectiveId ?? undefined) === target.objectiveId);
     if (idx >= 0) {
@@ -144,7 +187,10 @@ export function applyManualAssertReceipt(
       });
     }
   }
-  return { defaultUnitId: prev.defaultUnitId, manualTargets: nextGroups, outcome, rationale: trimmedComment.length > 0 ? trimmedComment : null };
+  const nextRationale = updateRationale
+    ? (trimmedComment.length > 0 ? trimmedComment : null)
+    : (prev?.rationale ?? null);
+  return { manualTargets: nextGroups, rationale: nextRationale };
 }
 
 export async function revokeSlotManualLedger(opts: {
@@ -157,29 +203,45 @@ export async function revokeSlotManualLedger(opts: {
   readonly initialView: ProjectedView | null;
   readonly isCurrentRun: () => boolean;
   readonly onStepView: (view: ProjectedView) => void;
+  readonly pendingOpIds?: Map<string, OperationId> | undefined;
 }): Promise<
-  | { readonly ok: true; readonly clearedLedger: SlotManualLedgerState }
-  | { readonly ok: false; readonly message: string; readonly partialLedger: SlotManualLedgerState }
+  | { readonly ok: true; readonly clearedMeta: SlotReceiptMeta }
+  | { readonly ok: false; readonly message: string; readonly partialMeta: SlotReceiptMeta }
   | { readonly aborted: true }
 > {
-  const { client, runId, nodeId, slotId, deliveryId, currentLedger, isCurrentRun, onStepView } = opts;
+  const { client, runId, nodeId, slotId, deliveryId, currentLedger, isCurrentRun, onStepView, pendingOpIds } = opts;
   let latestView = opts.initialView;
   const seenRevoked = new Set<string>();
   const remaining = currentLedger.manualTargets.map((g) => ({ ...g, activeManualFactIds: [...g.activeManualFactIds] }));
+
+  const resolveRevokeOpId = (factId: string): OperationId => {
+    const opKey = `revoke:${factId}`;
+    const existing = pendingOpIds?.get(opKey);
+    if (existing) return existing;
+    const created = makeTeacherOpId('revoke');
+    pendingOpIds?.set(opKey, created);
+    return created;
+  };
 
   for (let gi = remaining.length - 1; gi >= 0; gi -= 1) {
     const group = remaining[gi]!;
     let cursorCas = group.latestCasRevision;
     for (let fi = group.activeManualFactIds.length - 1; fi >= 0; fi -= 1) {
       const factId = group.activeManualFactIds[fi]!;
+      const opKey = `revoke:${factId}`;
       const res = await client.executeCommand(runId, {
-        kind: 'record_verdict', action: 'revoke', operationId: makeTeacherOpId('revoke'),
+        kind: 'record_verdict', action: 'revoke', operationId: resolveRevokeOpId(factId),
         runId, revokedFactId: factId as FactId, expectedRevision: cursorCas,
       });
       if (!isCurrentRun()) return { aborted: true };
       if (!res.ok) {
-        return { ok: false, message: res.error.message, partialLedger: { ...currentLedger, manualTargets: remaining.filter((g) => g.activeManualFactIds.length > 0) } };
+        return {
+          ok: false,
+          message: res.error.message,
+          partialMeta: { manualTargets: remaining.filter((g) => g.activeManualFactIds.length > 0), rationale: currentLedger.rationale },
+        };
       }
+      pendingOpIds?.delete(opKey);
       seenRevoked.add(factId);
       group.activeManualFactIds.splice(fi, 1);
       const receipt = extractVerdictReceipt(res.value.fact);
@@ -198,18 +260,22 @@ export async function revokeSlotManualLedger(opts: {
         typeof u.latestCasRevision === 'number' && !seenRevoked.has(u.winningFactId),
     );
     if (!residual?.winningFactId || typeof residual.latestCasRevision !== 'number') break;
+    const opKey = `revoke:${residual.winningFactId}`;
     const res = await client.executeCommand(runId, {
-      kind: 'record_verdict', action: 'revoke', operationId: makeTeacherOpId('revoke'),
+      kind: 'record_verdict', action: 'revoke', operationId: resolveRevokeOpId(residual.winningFactId),
       runId, revokedFactId: residual.winningFactId as FactId, expectedRevision: residual.latestCasRevision,
     });
     if (!isCurrentRun()) return { aborted: true };
-    if (!res.ok) return { ok: false, message: res.error.message, partialLedger: { ...currentLedger, manualTargets: [] } };
+    if (!res.ok) {
+      return { ok: false, message: res.error.message, partialMeta: { manualTargets: [], rationale: currentLedger.rationale } };
+    }
+    pendingOpIds?.delete(opKey);
     seenRevoked.add(residual.winningFactId);
     latestView = res.value.view;
     onStepView(latestView);
   }
 
-  return { ok: true, clearedLedger: { defaultUnitId: currentLedger.defaultUnitId, manualTargets: [], outcome: null, rationale: null } };
+  return { ok: true, clearedMeta: { manualTargets: [], rationale: null } };
 }
 
 function KernelSolutionFold({ solutionMd }: { readonly solutionMd: string }) {
@@ -243,11 +309,13 @@ export function KernelTeacherSlotGradingPanel({
 }: KernelTeacherSlotGradingPanelProps) {
   const commentInputId = useId();
   const savedComment = ledger.rationale ?? '';
+  const syncKey = `${deliveryId ?? ''}\u0000${slotId}\u0000${savedComment}`;
+  const [lastSyncKey, setLastSyncKey] = useState(syncKey);
   const [draftComment, setDraftComment] = useState(savedComment);
-
-  useEffect(() => {
+  if (lastSyncKey !== syncKey) {
+    setLastSyncKey(syncKey);
     setDraftComment(savedComment);
-  }, [savedComment, deliveryId, slotId]);
+  }
 
   const targets = (nodeView.feedback?.unitVerdicts ?? [])
     .map((unit) => unit.target)
@@ -256,8 +324,9 @@ export function KernelTeacherSlotGradingPanel({
     targets.push({ scope: 'slot', deliveryId, slotId, unitId: ledger.defaultUnitId });
   }
 
-  const canRevoke = Boolean(deliveryId) && canRecordVerdict && ledger.manualTargets.some((g) => g.activeManualFactIds.length > 0);
-  const activeManualBinary = ledger.outcome === 'correct' || ledger.outcome === 'incorrect' ? ledger.outcome : null;
+  const hasActiveManual = ledger.manualTargets.some((g) => g.activeManualFactIds.length > 0);
+  const canRevoke = Boolean(deliveryId) && canRecordVerdict && hasActiveManual;
+  const activeManualBinary = hasActiveManual && (ledger.outcome === 'correct' || ledger.outcome === 'incorrect') ? ledger.outcome : null;
   const commentDirty = draftComment.trim() !== savedComment.trim();
   const winningGroup = ledger.manualTargets.at(-1);
   const primarySaveTarget =

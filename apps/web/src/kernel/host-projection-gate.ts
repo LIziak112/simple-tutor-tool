@@ -12,8 +12,9 @@ import {
 } from '@ownclass/workspace-shell/core';
 
 /**
- * Single mandatory frontend gateway for accepting ProjectedView updates (W-A1 / W-4).
- * Replaces scattered raw `setView(...)` calls across KernelAttemptWorkspace.tsx.
+ * 前端接收服务端 ProjectedView 更新的统一单调投影门卫（覆盖学生做题台与教师批改台）。
+ * 真实响应使用单调递增的 `view.projectionVersion`；精简测试视图回退分支仅对缺失修订号做零值归一，
+ * 且严格只统计不可撤回的交付序号 `del.runSeq`（绝不混入可撤回清空的 `unitVerdicts`）。
  */
 export class HostProjectionGate {
   private readonly acceptedByContext = new Map<string, ServerProjectionVersion>();
@@ -25,7 +26,9 @@ export class HostProjectionGate {
       for (const node of Object.values(view.nodes)) {
         for (const att of node.attempts ?? []) {
           for (const del of att.deliveries) {
-            if (del.runSeq > maxRunSeq) maxRunSeq = del.runSeq;
+            if (typeof del.runSeq === 'number' && del.runSeq > maxRunSeq) {
+              maxRunSeq = del.runSeq;
+            }
           }
         }
       }
@@ -33,8 +36,8 @@ export class HostProjectionGate {
     return {
       restoreIncarnation: 1,
       runSeq: maxRunSeq,
-      policyRevision: view.policyRevision,
-      deadlineRevision: view.deadlineRevision,
+      policyRevision: view.policyRevision ?? 0,
+      deadlineRevision: view.deadlineRevision ?? 0,
       authContextEpoch: fallbackAuthEpoch,
     };
   }
