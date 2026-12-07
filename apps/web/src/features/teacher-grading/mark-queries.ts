@@ -34,14 +34,14 @@ export interface AssertPendingMarkVariables {
   readonly targetUnitId: string;
   readonly mark: "correct" | "wrong";
   readonly comment: string;
-  readonly operationId?: string;
+  readonly operationId?: string | undefined;
 }
 
 export interface RevokePendingMarkVariables {
   readonly runId: string;
   readonly revokedFactId: string;
   readonly expectedRevision: number;
-  readonly operationId?: string;
+  readonly operationId?: string | undefined;
 }
 
 function toKernelId<T extends string>(raw: string, field: string): T {
@@ -58,6 +58,45 @@ function makeKernelOpId(prefix: string): OperationId {
       ? crypto.randomUUID()
       : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   return toKernelId<OperationId>(`${prefix}_${suffix}`, "operationId");
+}
+
+/** 按判分六元组生成跨重试稳定的幂等键（comment 取 trim 后正文） */
+export function buildAssertPendingMarkOpKey(input: {
+  readonly runId: string;
+  readonly deliveryId: string;
+  readonly slotId: string;
+  readonly targetUnitId: string;
+  readonly mark: "correct" | "wrong";
+  readonly comment: string;
+}): string {
+  return JSON.stringify([
+    input.runId,
+    input.deliveryId,
+    input.slotId,
+    input.targetUnitId,
+    input.mark,
+    input.comment.trim(),
+  ]);
+}
+
+/** 按被撤销事实 factId 生成跨重试稳定的幂等键 */
+export function buildRevokePendingMarkOpKey(factId: string): string {
+  return `revoke:${factId}`;
+}
+
+/** 从驻留池读取或签发稳定 operationId（直至收到成功回执前持续复用，避免超时重试双写孤儿事实） */
+export function resolveStablePendingMarkOpId(
+  store: Map<string, string>,
+  opKey: string,
+  prefix: "grade" | "revoke",
+): OperationId {
+  const existing = store.get(opKey);
+  if (existing !== undefined) {
+    return toKernelId<OperationId>(existing, "operationId");
+  }
+  const created = makeKernelOpId(prefix);
+  store.set(opKey, created);
+  return created;
 }
 
 function createTeacherKernelClient(): OwnClassKernelClient {
@@ -129,20 +168,21 @@ export function useAssertPendingMark(): UseMutationResult<
     }) => {
       const client = createTeacherKernelClient();
       const checkedRunId = toKernelId<RunId>(runId, "runId");
+      const checkedOperationId =
+        operationId !== undefined
+          ? toKernelId<OperationId>(operationId, "operationId")
+          : makeKernelOpId("grade");
       const trimmed = comment.trim();
       const res = await client.executeCommand(checkedRunId, {
         kind: "record_verdict",
         action: "assert",
-        operationId:
-          operationId !== undefined
-            ? toKernelId<OperationId>(operationId, "operationId")
-            : makeKernelOpId("grade"),
+        operationId: checkedOperationId,
         runId: checkedRunId,
         target: {
           scope: "slot",
           deliveryId: toKernelId<DeliveryId>(deliveryId, "deliveryId"),
           slotId: toKernelId<SlotId>(slotId, "slotId"),
-          unitId: targetUnitId,
+          unitId: toKernelId<string>(targetUnitId, "targetUnitId"),
         },
         lane: "manual",
         expectedRevision: "append_only",
@@ -175,13 +215,14 @@ export function useRevokePendingMark(): UseMutationResult<
     }) => {
       const client = createTeacherKernelClient();
       const checkedRunId = toKernelId<RunId>(runId, "runId");
+      const checkedOperationId =
+        operationId !== undefined
+          ? toKernelId<OperationId>(operationId, "operationId")
+          : makeKernelOpId("revoke");
       const res = await client.executeCommand(checkedRunId, {
         kind: "record_verdict",
         action: "revoke",
-        operationId:
-          operationId !== undefined
-            ? toKernelId<OperationId>(operationId, "operationId")
-            : makeKernelOpId("revoke"),
+        operationId: checkedOperationId,
         runId: checkedRunId,
         revokedFactId: toKernelId<FactId>(revokedFactId, "revokedFactId"),
         expectedRevision,

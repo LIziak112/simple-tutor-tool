@@ -31,7 +31,10 @@ import { QUESTION_TYPE_LABELS } from "@/features/question-display/answer-format"
 import { usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { useStudents } from "@/features/students/student-queries";
 import {
+  buildAssertPendingMarkOpKey,
+  buildRevokePendingMarkOpKey,
   type PendingMarkListParams,
+  resolveStablePendingMarkOpId,
   useAssertPendingMark,
   usePendingMarks,
   useRevokePendingMark,
@@ -46,8 +49,33 @@ interface UndoSnapshot {
   readonly casRevision: number;
 }
 
+interface RestoredCardEntry {
+  readonly card: PendingMarkCard;
+  readonly index: number;
+}
+
 function cardKeyOf(card: PendingMarkCard): string {
   return card.id ?? `${card.deliveryId}:${card.slotId}`;
+}
+
+function deriveVisibleQueue(
+  serverMarks: readonly PendingMarkCard[] | undefined,
+  hiddenKeys: ReadonlySet<string>,
+  restoredCards: readonly RestoredCardEntry[],
+): PendingMarkCard[] {
+  if (!serverMarks) return [];
+  const base = serverMarks.filter((card) => !hiddenKeys.has(cardKeyOf(card)));
+  if (restoredCards.length === 0) return base;
+  const presentKeys = new Set(base.map(cardKeyOf));
+  const next = [...base];
+  for (const entry of restoredCards) {
+    const key = cardKeyOf(entry.card);
+    if (hiddenKeys.has(key) || presentKeys.has(key)) continue;
+    const insertAt = Math.min(Math.max(0, entry.index), next.length);
+    next.splice(insertAt, 0, entry.card);
+    presentKeys.add(key);
+  }
+  return next;
 }
 
 function ShortcutHints() {
@@ -146,69 +174,69 @@ function QueueFilters({
       </div>
 
       {showAssignments ? (
-      <div className="flex min-w-0 flex-col gap-1.5">
-        <label
-          htmlFor="pending-assignment-filter"
-          className="text-xs font-medium text-muted-foreground"
-        >
-          作业
-        </label>
-        <Select
-          value={assignmentId ?? ""}
-          onValueChange={(val) =>
-            onPatch({ assignmentId: val === "" ? null : val })
-          }
-        >
-          <SelectTrigger
-            id="pending-assignment-filter"
-            aria-label="作业"
-            className={`${controlHeight} min-w-40`}
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <label
+            htmlFor="pending-assignment-filter"
+            className="text-xs font-medium text-muted-foreground"
           >
-            <SelectValue placeholder="全部作业" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="">全部作业</SelectItem>
-            {assignments.map((assignment) => (
-              <SelectItem key={assignment.id} value={assignment.id}>
-                {assignment.title}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
+            作业
+          </label>
+          <Select
+            value={assignmentId ?? ""}
+            onValueChange={(val) =>
+              onPatch({ assignmentId: val === "" ? null : val })
+            }
+          >
+            <SelectTrigger
+              id="pending-assignment-filter"
+              aria-label="作业"
+              className={`${controlHeight} min-w-40`}
+            >
+              <SelectValue placeholder="全部作业" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="">全部作业</SelectItem>
+              {assignments.map((assignment) => (
+                <SelectItem key={assignment.id} value={assignment.id}>
+                  {assignment.title}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
       ) : null}
 
       {showStudents ? (
-      <div className="flex min-w-0 flex-col gap-1.5">
-        <label
-          htmlFor="pending-student-filter"
-          className="text-xs font-medium text-muted-foreground"
-        >
-          学生
-        </label>
-        <Select
-          value={studentId ?? ""}
-          onValueChange={(val) =>
-            onPatch({ studentId: val === "" ? null : val })
-          }
-        >
-          <SelectTrigger
-            id="pending-student-filter"
-            aria-label="学生"
-            className={`${controlHeight} min-w-36`}
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <label
+            htmlFor="pending-student-filter"
+            className="text-xs font-medium text-muted-foreground"
           >
-            <SelectValue placeholder="全部学生" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="">全部学生</SelectItem>
-            {students.map((student) => (
-              <SelectItem key={student.id} value={student.id}>
-                {student.displayName}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
+            学生
+          </label>
+          <Select
+            value={studentId ?? ""}
+            onValueChange={(val) =>
+              onPatch({ studentId: val === "" ? null : val })
+            }
+          >
+            <SelectTrigger
+              id="pending-student-filter"
+              aria-label="学生"
+              className={`${controlHeight} min-w-36`}
+            >
+              <SelectValue placeholder="全部学生" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="">全部学生</SelectItem>
+              {students.map((student) => (
+                <SelectItem key={student.id} value={student.id}>
+                  {student.displayName}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
       ) : null}
 
       {listsPending && (
@@ -242,6 +270,7 @@ export function PendingMarkQueuePage() {
     }),
     [courseId, assignmentId, studentId],
   );
+  const paramsKey = `${courseId ?? ""}\u0000${assignmentId ?? ""}\u0000${studentId ?? ""}`;
 
   const marksQuery = usePendingMarks(params);
   const coursesQuery = useTeacherCourses(false);
@@ -253,33 +282,107 @@ export function PendingMarkQueuePage() {
   const revokeMutation = useRevokePendingMark();
   const queryClient = useQueryClient();
 
-  const [queue, setQueue] = useState<PendingMarkCard[]>([]);
-  const [total, setTotal] = useState(0);
-  const [cursor, setCursor] = useState(0);
+  const [optimisticHiddenKeys, setOptimisticHiddenKeys] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const [optimisticRestoredCards, setOptimisticRestoredCards] = useState<
+    readonly RestoredCardEntry[]
+  >([]);
+  const [sessionGradedKeys, setSessionGradedKeys] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const [activeCardKey, setActiveCardKey] = useState<string | null>(null);
   const [undoState, setUndoState] = useState<UndoSnapshot | null>(null);
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>(
     {},
   );
   const [actionError, setActionError] = useState<string | null>(null);
   const [inkZoomed, setInkZoomed] = useState(false);
+  const pendingOpIdsRef = useRef<Map<string, string>>(new Map());
 
-  const data = marksQuery.data;
-  const [syncedParams, setSyncedParams] =
-    useState<PendingMarkListParams | null>(null);
-  const isSwitchingFilter = params !== syncedParams && marksQuery.isFetching;
-  if (data !== undefined && !marksQuery.isFetching && params !== syncedParams) {
-    setSyncedParams(params);
-    setQueue(data.marks);
-    setTotal(data.marks.length);
-    setCursor(0);
+  const [activeParamsKey, setActiveParamsKey] = useState(paramsKey);
+  if (activeParamsKey !== paramsKey) {
+    setActiveParamsKey(paramsKey);
+    setSessionGradedKeys(new Set());
+    setOptimisticRestoredCards([]);
+    setActiveCardKey(null);
     setUndoState(null);
+    setActionError(null);
   }
 
-  const current = queue[cursor] ?? null;
-  const done = total - queue.length;
+  const data = marksQuery.data;
+  const [settledParamsKey, setSettledParamsKey] = useState<string | null>(null);
+  const isSwitchingFilter =
+    settledParamsKey !== paramsKey && marksQuery.isFetching;
+  if (
+    data !== undefined &&
+    !marksQuery.isFetching &&
+    settledParamsKey !== paramsKey
+  ) {
+    setSettledParamsKey(paramsKey);
+  }
+
+  useEffect(() => {
+    if (!data || marksQuery.isFetching) return;
+    const serverKeys = new Set(data.marks.map(cardKeyOf));
+    if (!assertMutation.isPending) {
+      setOptimisticHiddenKeys((prev) => {
+        if (prev.size === 0) return prev;
+        let changed = false;
+        const next = new Set<string>();
+        for (const k of prev) {
+          if (serverKeys.has(k)) next.add(k);
+          else changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }
+    if (!revokeMutation.isPending) {
+      setOptimisticRestoredCards((prev) => {
+        if (prev.length === 0) return prev;
+        const next = prev.filter(
+          (entry) => !serverKeys.has(cardKeyOf(entry.card)),
+        );
+        return next.length === prev.length ? prev : next;
+      });
+    }
+  }, [
+    data,
+    marksQuery.isFetching,
+    assertMutation.isPending,
+    revokeMutation.isPending,
+  ]);
+
+  const visibleQueue = useMemo(
+    () =>
+      deriveVisibleQueue(
+        data?.marks,
+        optimisticHiddenKeys,
+        optimisticRestoredCards,
+      ),
+    [data?.marks, optimisticHiddenKeys, optimisticRestoredCards],
+  );
+
+  const activeIndex = useMemo(() => {
+    if (visibleQueue.length === 0) return -1;
+    if (activeCardKey !== null) {
+      const found = visibleQueue.findIndex(
+        (item) => cardKeyOf(item) === activeCardKey,
+      );
+      if (found >= 0) return found;
+    }
+    return 0;
+  }, [visibleQueue, activeCardKey]);
+
+  const current =
+    activeIndex >= 0 ? (visibleQueue[activeIndex] ?? null) : null;
+  const done = sessionGradedKeys.size;
+  const total = visibleQueue.length + done;
   const commentOf = (key: string): string => commentDrafts[key] ?? "";
   const canUndo =
-    undoState !== null && !assertMutation.isPending && !revokeMutation.isPending;
+    undoState !== null &&
+    !assertMutation.isPending &&
+    !revokeMutation.isPending;
 
   function gradeCurrent(mark: "correct" | "wrong"): void {
     const card = current;
@@ -287,12 +390,36 @@ export function PendingMarkQueuePage() {
       return;
     }
     const key = cardKeyOf(card);
-    const removeIndex = cursor;
+    const removeIndex = Math.max(0, activeIndex);
     const submittedDraft = commentOf(key);
+    const nextNeighbor =
+      visibleQueue[removeIndex + 1] ?? visibleQueue[removeIndex - 1] ?? null;
+    const fallbackKey = nextNeighbor ? cardKeyOf(nextNeighbor) : null;
+    const previousRestoredEntry = optimisticRestoredCards.find(
+      (entry) => cardKeyOf(entry.card) === key,
+    );
+
+    const opKey = buildAssertPendingMarkOpKey({
+      runId: card.runId,
+      deliveryId: card.deliveryId,
+      slotId: card.slotId,
+      targetUnitId: card.targetUnitId,
+      mark,
+      comment: submittedDraft,
+    });
+    const operationId = resolveStablePendingMarkOpId(
+      pendingOpIdsRef.current,
+      opKey,
+      "grade",
+    );
 
     setUndoState(null);
-    setQueue((prev) => prev.filter((item) => cardKeyOf(item) !== key));
-    setCursor((prev) => Math.min(prev, Math.max(0, queue.length - 2)));
+    setOptimisticHiddenKeys((prev) => new Set(prev).add(key));
+    setOptimisticRestoredCards((prev) =>
+      prev.filter((entry) => cardKeyOf(entry.card) !== key),
+    );
+    setSessionGradedKeys((prev) => new Set(prev).add(key));
+    setActiveCardKey(fallbackKey);
 
     assertMutation.mutate(
       {
@@ -302,9 +429,11 @@ export function PendingMarkQueuePage() {
         targetUnitId: card.targetUnitId,
         mark,
         comment: submittedDraft,
+        operationId,
       },
       {
         onSuccess: (receipt) => {
+          pendingOpIdsRef.current.delete(opKey);
           setActionError(null);
           setUndoState({
             card,
@@ -320,13 +449,23 @@ export function PendingMarkQueuePage() {
               err instanceof Error ? err.message : "网络异常，请重试"
             }`,
           );
-          setQueue((prev) => {
-            const index = Math.min(removeIndex, prev.length);
-            const next = [...prev];
-            next.splice(index, 0, card);
+          setOptimisticHiddenKeys((prev) => {
+            const next = new Set(prev);
+            next.delete(key);
             return next;
           });
-          setCursor(Math.min(removeIndex, Math.max(0, queue.length - 1)));
+          setSessionGradedKeys((prev) => {
+            const next = new Set(prev);
+            next.delete(key);
+            return next;
+          });
+          if (previousRestoredEntry) {
+            setOptimisticRestoredCards((prev) => [
+              ...prev.filter((entry) => cardKeyOf(entry.card) !== key),
+              previousRestoredEntry,
+            ]);
+          }
+          setActiveCardKey(key);
           setUndoState(null);
         },
       },
@@ -343,14 +482,29 @@ export function PendingMarkQueuePage() {
     }
     const snapshot = undoState;
     const key = cardKeyOf(snapshot.card);
+    const opKey = buildRevokePendingMarkOpKey(snapshot.factId);
+    const operationId = resolveStablePendingMarkOpId(
+      pendingOpIdsRef.current,
+      opKey,
+      "revoke",
+    );
+
     setUndoState(null);
-    setQueue((prev) => {
-      const at = Math.min(snapshot.index, prev.length);
-      const next = [...prev];
-      next.splice(at, 0, snapshot.card);
+    setOptimisticHiddenKeys((prev) => {
+      const next = new Set(prev);
+      next.delete(key);
       return next;
     });
-    setCursor(Math.min(snapshot.index, queue.length));
+    setSessionGradedKeys((prev) => {
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+    setOptimisticRestoredCards((prev) => [
+      ...prev.filter((entry) => cardKeyOf(entry.card) !== key),
+      { card: snapshot.card, index: snapshot.index },
+    ]);
+    setActiveCardKey(key);
     setCommentDrafts((prev) => ({ ...prev, [key]: snapshot.draftComment }));
 
     revokeMutation.mutate(
@@ -358,16 +512,22 @@ export function PendingMarkQueuePage() {
         runId: snapshot.card.runId,
         revokedFactId: snapshot.factId,
         expectedRevision: snapshot.casRevision,
+        operationId,
       },
       {
         onSuccess: () => {
+          pendingOpIdsRef.current.delete(opKey);
           setActionError(null);
         },
         onError: (err: Error) => {
           setActionError(
             `撤销未成功：${err instanceof Error ? err.message : "网络异常，请重试"}`,
           );
-          setQueue((prev) => prev.filter((item) => cardKeyOf(item) !== key));
+          setOptimisticRestoredCards((prev) =>
+            prev.filter((entry) => cardKeyOf(entry.card) !== key),
+          );
+          setOptimisticHiddenKeys((prev) => new Set(prev).add(key));
+          setSessionGradedKeys((prev) => new Set(prev).add(key));
           setUndoState(snapshot);
         },
       },
@@ -399,12 +559,22 @@ export function PendingMarkQueuePage() {
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (inkZoomed) return;
     switch (event.key.toLowerCase()) {
-      case "j":
-        setCursor((prev) => Math.min(prev + 1, Math.max(0, queue.length - 1)));
+      case "j": {
+        if (visibleQueue.length > 0) {
+          const nextIdx = Math.min(activeIndex + 1, visibleQueue.length - 1);
+          const nextCard = visibleQueue[nextIdx];
+          if (nextCard) setActiveCardKey(cardKeyOf(nextCard));
+        }
         break;
-      case "k":
-        setCursor((prev) => Math.max(prev - 1, 0));
+      }
+      case "k": {
+        if (visibleQueue.length > 0) {
+          const prevIdx = Math.max(activeIndex - 1, 0);
+          const prevCard = visibleQueue[prevIdx];
+          if (prevCard) setActiveCardKey(cardKeyOf(prevCard));
+        }
         break;
+      }
       case "1":
         gradeCurrent("correct");
         break;
@@ -488,39 +658,42 @@ export function PendingMarkQueuePage() {
                   </span>
                 </p>
                 <span className="text-xs text-muted-foreground tabular-nums">
-                  剩余 {queue.length} 题
+                  剩余 {visibleQueue.length} 题
                 </span>
               </div>
               <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Clock3 aria-hidden className="size-3.5 shrink-0" />
                 按交卷时间升序排列，先交先批
               </p>
-              {queue.length > 1 && (
+              {visibleQueue.length > 1 && (
                 <div className="mt-3 flex flex-col gap-1 border-t border-[var(--border-hairline)] pt-2.5">
                   <p className="text-[11px] font-medium text-muted-foreground">
                     待批快速跳题
                   </p>
                   <div className="flex max-h-48 flex-col gap-1 overflow-y-auto">
-                    {queue.map((item, idx) => (
-                      <button
-                        key={cardKeyOf(item)}
-                        type="button"
-                        onClick={() => setCursor(idx)}
-                        className={cn(
-                          "flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
-                          idx === cursor
-                            ? "bg-accent font-medium text-accent-foreground"
-                            : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
-                        )}
-                      >
-                        <span className="truncate">
-                          {idx + 1}. {item.studentName}
-                        </span>
-                        <span className="shrink-0 text-[11px]">
-                          {QUESTION_TYPE_LABELS[item.type]}
-                        </span>
-                      </button>
-                    ))}
+                    {visibleQueue.map((item, idx) => {
+                      const itemKey = cardKeyOf(item);
+                      return (
+                        <button
+                          key={itemKey}
+                          type="button"
+                          onClick={() => setActiveCardKey(itemKey)}
+                          className={cn(
+                            "flex min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+                            idx === activeIndex
+                              ? "bg-accent font-medium text-accent-foreground"
+                              : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                          )}
+                        >
+                          <span className="truncate">
+                            {idx + 1}. {item.studentName}
+                          </span>
+                          <span className="shrink-0 text-[11px]">
+                            {QUESTION_TYPE_LABELS[item.type]}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -614,7 +787,7 @@ export function PendingMarkQueuePage() {
               <PendingMarkCardPanel
                 key={cardKeyOf(current)}
                 card={current}
-                position={{ index: cursor + 1, total: queue.length }}
+                position={{ index: activeIndex + 1, total: visibleQueue.length }}
                 commentValue={commentOf(cardKeyOf(current))}
                 markPending={
                   assertMutation.isPending &&

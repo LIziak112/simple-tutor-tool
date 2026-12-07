@@ -668,3 +668,165 @@ describe("待批卡 V3 随交演算纸展示（零旧 /evidence/ 请求）", () 
     expect(forbiddenLegacyUrls).toEqual([]);
   });
 });
+
+describe("PendingMarkQueuePage F-04 实时派生回插与 F-05 幂等 operationId", () => {
+  const makeSecondCard = () =>
+    makeCard({
+      id: "deliv_card_2:response",
+      responseId: "88888888-8888-4888-8888-888888888882",
+      runId: "run_card_2",
+      deliveryId: "deliv_card_2",
+      studentId: STUDENT_B,
+      studentName: "李四",
+    });
+
+  it("同筛选条件下后台重拉新交卷卡片实时入队，保持当前 activeCardKey 焦点不跳题且快速跳题具备 44px 粗指针热区", async () => {
+    const [cardZhang, cardLi] = [makeCard({ studentName: "张三" }), makeSecondCard()];
+    const cardWang = makeCard({
+      id: "deliv_card_3:response",
+      responseId: "88888888-8888-4888-8888-888888888883",
+      runId: "run_card_3",
+      deliveryId: "deliv_card_3",
+      studentName: "王五",
+    });
+
+    setPendingMarks([cardZhang, cardLi]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/t/data/pending"]}>
+          <Routes><Route path="/t/data/pending" element={<PendingMarkQueuePage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole("article", { name: "待批卡片：张三" });
+    fireEvent.keyDown(window, { key: "j" });
+    expect(screen.getByRole("article", { name: "待批卡片：李四" })).toBeInTheDocument();
+    expect(screen.getByText("第 2 / 2 张")).toBeInTheDocument();
+
+    setPendingMarks([cardZhang, cardLi, cardWang]);
+    await client.invalidateQueries({ queryKey: ["teacher", "pending-marks"] });
+
+    await waitFor(() => expect(screen.getByTestId("mark-progress")).toHaveTextContent("0/3"));
+    expect(screen.getByRole("article", { name: "待批卡片：李四" })).toBeInTheDocument();
+    expect(screen.getByText("第 2 / 3 张")).toBeInTheDocument();
+
+    const jumpWang = screen.getByText("3. 王五").closest("button")!;
+    expect(jumpWang.className).toContain("min-h-8");
+    expect(jumpWang.className).toContain("max-md:min-h-11");
+    expect(jumpWang.className).toContain("pointer-coarse:min-h-11");
+  });
+
+  it("首次判分超时报错后重按复用同一 operationId，服务端已落库刷新后按 U 键仍经乐观回插池一次撤回干净", async () => {
+    const [cardZhang, cardLi] = [makeCard({ studentName: "张三" }), makeSecondCard()];
+    let serverGradedZhang = false;
+    pendingMarksResponder = async () =>
+      jsonResponse({ ok: true, data: { marks: serverGradedZhang ? [cardLi] : [cardZhang, cardLi] } });
+
+    let assertCalls = 0;
+    kernelCommandResponder = async ({ runId, body }) => {
+      if (body["action"] === "assert") {
+        assertCalls += 1;
+        if (assertCalls === 1) {
+          return jsonResponse({ ok: false, error: { code: "STATE_NOT_ALLOWED", message: "网关响应超时", retryable: true } }, 504);
+        }
+        serverGradedZhang = true;
+        return jsonResponse({ ok: true, value: { fact: { factId: "vf_idempotent_1", casRevision: 1 }, view: { runId, nodes: {} } } });
+      }
+      serverGradedZhang = false;
+      return jsonResponse({ ok: true, value: { fact: { factId: "vf_rev_1", casRevision: 2 }, view: { runId, nodes: {} } } });
+    };
+
+    renderPage();
+    await screen.findByRole("article", { name: "待批卡片：张三" });
+    fireEvent.change(screen.getByLabelText(/评语/), { target: { value: "分类讨论到位" } });
+    fireEvent.keyDown(window, { key: "1" });
+
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("网关响应超时"));
+    expect(screen.getByRole("article", { name: "待批卡片：张三" })).toBeInTheDocument();
+    expect(screen.getByLabelText(/评语/)).toHaveValue("分类讨论到位");
+
+    fireEvent.keyDown(window, { key: "1" });
+    await waitFor(() => expect(recordedCommands).toHaveLength(2));
+    const firstOpId = recordedCommands[0]?.body["operationId"];
+    expect(typeof firstOpId).toBe("string");
+    expect(recordedCommands[1]?.body["operationId"]).toBe(firstOpId);
+
+    await waitFor(() => expect(screen.getByRole("article", { name: "待批卡片：李四" })).toBeInTheDocument());
+    expect(screen.getByTestId("mark-progress")).toHaveTextContent("1/2");
+
+    fireEvent.keyDown(window, { key: "u" });
+    expect(screen.getByRole("article", { name: "待批卡片：张三" })).toBeInTheDocument();
+    expect(screen.getByText("第 1 / 2 张")).toBeInTheDocument();
+    expect(screen.getByLabelText(/评语/)).toHaveValue("分类讨论到位");
+
+    await waitFor(() => expect(recordedCommands).toHaveLength(3));
+    expect(recordedCommands[2]?.body).toMatchObject({
+      kind: "record_verdict", action: "revoke", revokedFactId: "vf_idempotent_1", expectedRevision: 1,
+    });
+    expect(screen.getByTestId("mark-progress")).toHaveTextContent("0/2");
+  });
+
+  it("剩最后 1～2 张卡时判分报错精准回滚焦点，且末尾卡或批完空态按 U 键撤销时焦点精准归位", async () => {
+    const [cardZhang, cardLi] = [makeCard({ studentName: "张三" }), makeSecondCard()];
+    const serverRemaining = new Set([cardZhang.id, cardLi.id]);
+    pendingMarksResponder = async () =>
+      jsonResponse({ ok: true, data: { marks: [cardZhang, cardLi].filter((c) => serverRemaining.has(c.id)) } });
+
+    let failNextAssert = true;
+    let seq = 0;
+    kernelCommandResponder = async ({ runId, body }) => {
+      if (body["action"] === "assert") {
+        if (failNextAssert) {
+          failNextAssert = false;
+          return jsonResponse({ ok: false, error: { code: "STATE_NOT_ALLOWED", message: "保存暂时失败", retryable: true } }, 500);
+        }
+        seq += 1;
+        const target = body["target"] as { deliveryId?: string };
+        serverRemaining.delete(target?.deliveryId === "deliv_card_2" ? cardLi.id : cardZhang.id);
+        return jsonResponse({ ok: true, value: { fact: { factId: `vf_tail_${seq}`, casRevision: seq }, view: { runId, nodes: {} } } });
+      }
+      serverRemaining.add(body["revokedFactId"] === "vf_tail_1" ? cardLi.id : cardZhang.id);
+      return jsonResponse({ ok: true, value: { fact: { factId: `vf_tail_rev_${seq}`, casRevision: seq + 10 }, view: { runId, nodes: {} } } });
+    };
+
+    renderPage();
+    await screen.findByRole("article", { name: "待批卡片：张三" });
+
+    fireEvent.keyDown(window, { key: "j" });
+    expect(screen.getByRole("article", { name: "待批卡片：李四" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/评语/), { target: { value: "李四尾卡评语" } });
+    fireEvent.keyDown(window, { key: "2" });
+
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("保存暂时失败"));
+    expect(screen.getByRole("article", { name: "待批卡片：李四" })).toBeInTheDocument();
+    expect(screen.getByText("第 2 / 2 张")).toBeInTheDocument();
+    expect(screen.getByTestId("mark-progress")).toHaveTextContent("0/2");
+
+    fireEvent.keyDown(window, { key: "2" });
+    await waitFor(() => expect(screen.getByRole("article", { name: "待批卡片：张三" })).toBeInTheDocument());
+    expect(screen.getByText("第 1 / 1 张")).toBeInTheDocument();
+    expect(screen.getByTestId("mark-progress")).toHaveTextContent("1/2");
+    await waitFor(() => expect(screen.getByRole("button", { name: /撤销上一题（U）/ })).not.toBeDisabled());
+
+    fireEvent.keyDown(window, { key: "u" });
+    await waitFor(() => expect(screen.getByRole("article", { name: "待批卡片：李四" })).toBeInTheDocument());
+    expect(screen.getByText("第 2 / 2 张")).toBeInTheDocument();
+    expect(screen.getByLabelText(/评语/)).toHaveValue("李四尾卡评语");
+    expect(screen.getByTestId("mark-progress")).toHaveTextContent("0/2");
+
+    fireEvent.keyDown(window, { key: "1" });
+    await waitFor(() => expect(screen.getByRole("article", { name: "待批卡片：张三" })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: /撤销上一题（U）/ })).not.toBeDisabled());
+    fireEvent.keyDown(window, { key: "1" });
+    await waitFor(() => expect(screen.getByText("本组待批题已全部批完")).toBeInTheDocument());
+    expect(screen.getByTestId("mark-progress")).toHaveTextContent("2/2");
+    await waitFor(() => expect(screen.getByRole("button", { name: /撤销上一题（U）/ })).not.toBeDisabled());
+
+    fireEvent.keyDown(window, { key: "u" });
+    await waitFor(() => expect(screen.getByRole("article", { name: "待批卡片：张三" })).toBeInTheDocument());
+    expect(screen.getByText("第 1 / 1 张")).toBeInTheDocument();
+    expect(screen.getByTestId("mark-progress")).toHaveTextContent("1/2");
+  });
+});

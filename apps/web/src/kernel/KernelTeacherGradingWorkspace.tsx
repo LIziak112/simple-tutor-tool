@@ -3,6 +3,7 @@
  *
  * - Aligned with `PageShellContainer width="wide"` (16/24/32px horizontal axis)
  * - Enriched with student/course/assignment metadata, reference answers & collapsible solutions when available
+ * - Monotonic `HostProjectionGate` rejects out-of-order stale `ProjectedView` responses and eliminates dual-source outcome tear
  * - Synchronous `inFlightLocksRef` mutex prevents rapid conflicting verdict submissions
  * - Full WAI-ARIA landmarks (`<nav aria-label="批改目录">`, descriptive `aria-label` per tile, `role="alert"`)
  * - Zero dependency on `features/{attempt,answering,teacher-attempts,ink,annotation,student-ai}` (check-deps Rule 5)
@@ -32,9 +33,10 @@ import { PageShellContainer } from '@/components/patterns/PageShellContainer';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { formatCnTime } from '@/lib/time';
+import { HostProjectionGate, makeHostProjectionContext } from './host-projection-gate.js';
 import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
-import { KernelSealedScratchpad } from './KernelScratchpadPanel.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
+import { KernelSealedScratchpad } from './KernelScratchpadPanel.js';
 import {
   applyManualAssertReceipt,
   extractVerdictReceipt,
@@ -44,10 +46,11 @@ import {
   resolveInitialSlotLedger,
   revokeSlotManualLedger,
   type SlotManualLedgerState,
+  type SlotReceiptMeta,
 } from './KernelTeacherSlotGradingPanel.js';
+import { readOrderingInput } from './OrderingSlotInput.js';
 import { createReactBlockRegistry } from './react-registries.js';
 import { readMatchingInput } from './slot-input-renderers.js';
-import { readOrderingInput } from './OrderingSlotInput.js';
 
 export interface KernelTeacherGradingWorkspaceProps {
   readonly runId: RunId;
@@ -167,33 +170,60 @@ export function KernelTeacherGradingWorkspace({
   runId, spec, publicItems, client, initialView, teacherReview, onCommandComplete, attemptMeta, backHref, backLabel, pendingQueueHref,
 }: KernelTeacherGradingWorkspaceProps) {
   const parsedTeacherReview = useMemo(() => parseTeacherReviewMap(teacherReview), [teacherReview]);
-  const [view, setView] = useState<ProjectedView | null>(() => (initialView?.runId === runId ? initialView : null));
-  const [slotLedgers, setSlotLedgers] = useState<Readonly<Record<string, SlotManualLedgerState>>>({});
+  const projectionGateRef = useRef<HostProjectionGate>(new HostProjectionGate());
+  const [view, setView] = useState<ProjectedView | null>(() => {
+    if (initialView?.runId !== runId) return null;
+    projectionGateRef.current.acceptServerProjection({
+      contextKey: makeHostProjectionContext({ runId }),
+      view: initialView,
+    });
+    return initialView;
+  });
+  const [receiptMetaBySlot, setReceiptMetaBySlot] = useState<Readonly<Record<string, SlotReceiptMeta>>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const inFlightLocksRef = useRef<Set<string>>(new Set());
   const pendingOpIds = useRef<Map<string, OperationId>>(new Map());
   const activeRunIdRef = useRef<RunId>(runId);
+  const gateBoundRunIdRef = useRef<RunId>(runId);
+
+  const acceptServerProjection = (nextView: ProjectedView): boolean => {
+    if (nextView.runId !== activeRunIdRef.current) return false;
+    const decision = projectionGateRef.current.acceptServerProjection({
+      contextKey: makeHostProjectionContext({ runId: nextView.runId }),
+      view: nextView,
+    });
+    if (!decision.accepted) return false;
+    setView(nextView);
+    return true;
+  };
 
   useEffect(() => {
     activeRunIdRef.current = runId;
     const ac = new AbortController();
-    setErrorMsg(null);
-    setSlotLedgers({});
-    setPendingKeys(new Set());
-    inFlightLocksRef.current.clear();
-    pendingOpIds.current.clear();
+    const switchedRun = gateBoundRunIdRef.current !== runId;
+    if (switchedRun) {
+      gateBoundRunIdRef.current = runId;
+      projectionGateRef.current.resetAll();
+      setErrorMsg(null);
+      setReceiptMetaBySlot({});
+      setPendingKeys(new Set());
+      inFlightLocksRef.current.clear();
+      pendingOpIds.current.clear();
+    }
 
     if (initialView?.runId === runId) {
-      setView(initialView);
+      acceptServerProjection(initialView);
       return () => ac.abort();
     }
-    setView(null);
+    if (switchedRun) {
+      setView(null);
+    }
     void (async () => {
       try {
         const res = await client.getView(runId, ac.signal);
         if (ac.signal.aborted || activeRunIdRef.current !== runId) return;
-        if (res.ok) setView(res.value);
+        if (res.ok) acceptServerProjection(res.value);
         else setErrorMsg(res.error.message);
       } catch (err) {
         if (ac.signal.aborted || activeRunIdRef.current !== runId) return;
@@ -250,10 +280,10 @@ export function KernelTeacherGradingWorkspace({
       if (res.ok) {
         pendingOpIds.current.delete(opMapKey);
         const receipt = extractVerdictReceipt(res.value.fact);
-        setView(res.value.view);
-        setSlotLedgers((prev) => ({
+        acceptServerProjection(res.value.view);
+        setReceiptMetaBySlot((prev) => ({
           ...prev,
-          [slotKey]: applyManualAssertReceipt(prev[slotKey] ?? currentLedger, target, outcome, trimmed, receipt),
+          [slotKey]: applyManualAssertReceipt(prev[slotKey], currentLedger, target, trimmed, receipt),
         }));
         setErrorMsg(null);
         onCommandComplete?.();
@@ -284,15 +314,16 @@ export function KernelTeacherGradingWorkspace({
       const out = await revokeSlotManualLedger({
         client, runId: capturedRunId, nodeId, slotId, deliveryId, currentLedger, initialView: view,
         isCurrentRun: () => activeRunIdRef.current === capturedRunId,
-        onStepView: (nextView) => setView(nextView),
+        onStepView: (nextView) => { acceptServerProjection(nextView); },
+        pendingOpIds: pendingOpIds.current,
       });
       if ('aborted' in out) return;
       if (out.ok) {
-        setSlotLedgers((prev) => ({ ...prev, [slotKey]: out.clearedLedger }));
+        setReceiptMetaBySlot((prev) => ({ ...prev, [slotKey]: out.clearedMeta }));
         setErrorMsg(null);
         onCommandComplete?.();
       } else {
-        setSlotLedgers((prev) => ({ ...prev, [slotKey]: out.partialLedger }));
+        setReceiptMetaBySlot((prev) => ({ ...prev, [slotKey]: out.partialMeta }));
         setErrorMsg(out.message);
       }
     } catch (err) {
@@ -377,7 +408,7 @@ export function KernelTeacherGradingWorkspace({
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground tabular-nums">
             <span>答对 <b className="text-emerald-600">{correctCount}</b> 题</span>
             <span>答错 <b className="text-rose-600">{wrongCount}</b> 题</span>
-            {partialCount > 0 && <span>部分得分 {partialCount} 题</span>}
+            {partialCount > 0 && <span>部分得分 <b className="text-sky-600">{partialCount}</b> 题</span>}
             <span>待批 <b className="text-amber-600">{pendingCount}</b> 题</span>
             <span>未做 <b className="text-foreground">{unansweredCount}</b> 题</span>
             {view.summary ? <span className="font-semibold text-foreground">· 达标题数 {view.summary.numerator} / {view.summary.denominator}</span> : null}
@@ -402,15 +433,17 @@ export function KernelTeacherGradingWorkspace({
                   ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                   : outcome === 'incorrect'
                     ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                    : hasSub
-                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                      : 'border-[var(--border-hairline)] bg-background text-muted-foreground hover:text-foreground';
+                    : outcome === 'partial'
+                      ? 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                      : hasSub
+                        ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        : 'border-[var(--border-hairline)] bg-background text-muted-foreground hover:text-foreground';
                 return (
                   <a
                     key={nodeSpec.nodeId}
                     href={`#grade-${nodeSpec.nodeId}`}
                     aria-label={`第 ${idx + 1} 题（${statusText}）`}
-                    className={`flex h-9 items-center justify-center rounded-lg border text-xs font-semibold tabular-nums transition-colors ${tone}`}
+                    className={`flex h-9 max-md:min-h-11 pointer-coarse:min-h-11 items-center justify-center rounded-lg border text-xs font-semibold tabular-nums transition-colors ${tone}`}
                   >
                     {String(idx + 1).padStart(2, '0')}
                   </a>
@@ -420,6 +453,7 @@ export function KernelTeacherGradingWorkspace({
             <div className="mt-3.5 flex flex-wrap gap-x-3 gap-y-1.5 border-t border-[var(--border-hairline)] pt-3 text-[11px] text-muted-foreground">
               <span className="inline-flex items-center gap-1"><i aria-hidden="true" className="size-2 rounded-full bg-emerald-500" />已判对</span>
               <span className="inline-flex items-center gap-1"><i aria-hidden="true" className="size-2 rounded-full bg-rose-500" />已判错</span>
+              <span className="inline-flex items-center gap-1"><i aria-hidden="true" className="size-2 rounded-full bg-sky-500" />部分得分</span>
               <span className="inline-flex items-center gap-1"><i aria-hidden="true" className="size-2 rounded-full bg-amber-500" />待批改</span>
               <span className="inline-flex items-center gap-1"><i aria-hidden="true" className="size-2 rounded-full bg-border" />未交</span>
             </div>
@@ -507,7 +541,9 @@ export function KernelTeacherGradingWorkspace({
                       className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
                         currentOutcome === 'correct'
                           ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                          : currentOutcome === 'partial'
+                            ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                            : 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
                       }`}
                     >
                       {OUTCOME_LABELS[String(currentOutcome)] ?? String(currentOutcome)}
@@ -547,9 +583,14 @@ export function KernelTeacherGradingWorkspace({
                     const sub = latestBySlot.get(slot.slotId);
                     const slotKey = sub ? `${sub.deliveryId}:${slot.slotId}` : '';
                     const lockKey = sub ? `mark:${slotKey}` : '';
-                    const effectiveLedger =
-                      (slotKey ? slotLedgers[slotKey] : undefined) ??
-                      resolveInitialSlotLedger(slot.slotId, sub?.deliveryId, parsedTeacherReview, nodeView, questionMetaRow);
+                    const effectiveLedger = resolveInitialSlotLedger(
+                      slot.slotId,
+                      sub?.deliveryId,
+                      parsedTeacherReview,
+                      nodeView,
+                      questionMetaRow,
+                      slotKey ? receiptMetaBySlot[slotKey] : undefined,
+                    );
 
                     return (
                       <div key={slot.slotId} className="space-y-3.5">
