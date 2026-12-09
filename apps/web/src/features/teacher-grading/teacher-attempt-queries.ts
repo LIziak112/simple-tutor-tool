@@ -5,6 +5,8 @@ import { usePortalClients } from "@/features/runtime/portal-runtime";
 /** 数据页每页条数（与后端默认一致；D6 上限 200） */
 export const ATTEMPT_PAGE_SIZE = 50;
 
+export type InkReplayPortal = "teacher" | "student" | "personal";
+
 /** 作答卡片列表 key（参数对象进入 key，结构共享保证引用稳定时命中缓存） */
 export const teacherAttemptsKey = (params: TeacherAttemptListParams) =>
   ["teacher", "attempts", params] as const;
@@ -61,12 +63,19 @@ export function adaptKernelInkToReplayInput(raw: unknown): unknown {
   return raw;
 }
 
-async function fetchTeacherInkReplayDocument(
+export function resolveInkReplayPortalHeader(
+  portal: InkReplayPortal = "teacher",
+): "teacher" | "student" {
+  return portal === "personal" ? "student" : portal;
+}
+
+export async function fetchTeacherInkReplayDocument(
   documentUrl: string,
+  portal: InkReplayPortal = "teacher",
 ): Promise<unknown> {
   const response = await globalThis.fetch(documentUrl, {
     credentials: "include",
-    headers: { "x-portal": "teacher" },
+    headers: { "x-portal": resolveInkReplayPortalHeader(portal) },
   });
   let body: unknown = null;
   try {
@@ -89,19 +98,27 @@ async function fetchTeacherInkReplayDocument(
   return adaptKernelInkToReplayInput(body);
 }
 
-/** 笔迹矢量数据 key（V3 工件 documentUrl） */
-export const teacherInkReplayKey = (documentUrl: string) =>
-  ["teacher", "ink-replay", documentUrl] as const;
+/** 笔迹矢量数据 key（纳入 portal 防多门户缓存互串） */
+export const teacherInkReplayKey = (
+  documentUrl: string,
+  portal: InkReplayPortal = "teacher",
+) =>
+  portal === "teacher"
+    ? (["teacher", "ink-replay", documentUrl] as const)
+    : ([portal, "ink-replay", documentUrl] as const);
 
 /**
- * 教师端笔迹矢量数据（消费 V3 `documentUrl` 工件接口，不再请求已退役的 `.json.gz`）。
+ * 双门户笔迹矢量回放数据查询（支持 teacher / student / personal）。
  * 数据不重试：404 / 损坏等失败情形直接走 PNG 快照降级。
  */
-export function useTeacherInkReplay(documentUrl: string | undefined) {
+export function useTeacherInkReplay(
+  documentUrl: string | undefined,
+  portal: InkReplayPortal = "teacher",
+) {
   const enabled = Boolean(documentUrl);
   return useQuery({
-    queryKey: teacherInkReplayKey(documentUrl ?? "none"),
-    queryFn: () => fetchTeacherInkReplayDocument(documentUrl ?? ""),
+    queryKey: teacherInkReplayKey(documentUrl ?? "none", portal),
+    queryFn: () => fetchTeacherInkReplayDocument(documentUrl ?? "", portal),
     enabled,
     staleTime: 60_000,
     retry: false,

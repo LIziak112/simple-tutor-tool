@@ -6,7 +6,10 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog";
 import { InkReplay } from "@/features/ink/replay/InkReplay";
 import { parseInkReplayData } from "@/features/ink/replay/model";
-import { useTeacherInkReplay } from "./teacher-attempt-queries";
+import {
+  type InkReplayPortal,
+  useTeacherInkReplay,
+} from "./teacher-attempt-queries";
 
 export function InkReplayPane({
   documentUrl,
@@ -14,15 +17,17 @@ export function InkReplayPane({
   alt,
   layout = "embed",
   hasStrokes = true,
+  portal = "teacher",
 }: {
   readonly documentUrl?: string | undefined;
   readonly pngUrl: string;
   readonly alt: string;
   readonly layout?: "embed" | "fill";
   readonly hasStrokes?: boolean;
+  readonly portal?: InkReplayPortal | undefined;
 }) {
   const canFetch = hasStrokes && Boolean(documentUrl);
-  const query = useTeacherInkReplay(canFetch ? documentUrl : undefined);
+  const query = useTeacherInkReplay(canFetch ? documentUrl : undefined, portal);
   const model = useMemo(
     () => (query.data === undefined ? null : parseInkReplayData(query.data)),
     [query.data],
@@ -83,14 +88,20 @@ export function InkReplayPane({
     );
   }
 
-  return <InkReplay data={model} layout={layout} showEraserToggle />;
+  return (
+    <InkReplay
+      data={model}
+      layout={layout}
+      showEraserToggle={portal === "teacher"}
+    />
+  );
 }
 
 /** 快照 / 回放 双视图的取值（放大层内部自用） */
 type InkViewTab = "snapshot" | "replay";
 
 /**
- * 手写笔迹放大层：详情页与待批队列缩略图点击后全屏查看。
+ * 手写笔迹放大层：详情页、复盘页与待批队列缩略图点击后全屏查看。
  * 仅当 V3 `documentUrl` 非空且 `hasStrokes` 为真时展示「快照 / 回放」切换控件。
  */
 export function InkLightbox({
@@ -101,6 +112,7 @@ export function InkLightbox({
   documentUrl,
   hasStrokes = true,
   initialTab = "snapshot",
+  portal = "teacher",
 }: {
   readonly pngUrl: string;
   readonly alt: string;
@@ -109,6 +121,7 @@ export function InkLightbox({
   readonly documentUrl?: string | undefined;
   readonly hasStrokes?: boolean;
   readonly initialTab?: "snapshot" | "replay";
+  readonly portal?: InkReplayPortal | undefined;
 }) {
   const canReplay = Boolean(documentUrl) && hasStrokes;
   const [tab, setTab] = useState<InkViewTab>(
@@ -168,6 +181,7 @@ export function InkLightbox({
                 alt={alt}
                 layout="fill"
                 hasStrokes={hasStrokes}
+                portal={portal}
               />
             ) : (
               <img

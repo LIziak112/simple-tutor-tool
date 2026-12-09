@@ -25,6 +25,7 @@ export function OptionComparisonList({
   variant: OptionComparisonVariant;
   released?: boolean;
 }) {
+  const hasCorrectRef = released && correct.length > 0;
   return (
     <ol className="flex flex-col gap-1.5" aria-label="选项">
       {options.map((option) => {
@@ -39,7 +40,12 @@ export function OptionComparisonList({
             className={cn(
               "flex min-h-11 items-start gap-2 rounded-lg border px-3 py-2 text-sm",
               variant === "student" && "flex-wrap",
-              optionRowClass(variant, { isCorrect, isPicked, released }),
+              optionRowClass(variant, {
+                isCorrect,
+                isPicked,
+                released,
+                hasCorrectRef,
+              }),
             )}
           >
             <span className="mt-0.5 w-5 shrink-0 font-semibold">
@@ -61,7 +67,7 @@ export function OptionComparisonList({
             )}
             {isCorrect && variant === "teacher" && (
               <span className="shrink-0 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                正确项
+                {isPicked ? "正确项 · 学生选择" : "正确项"}
               </span>
             )}
             {variant === "student" && isPicked && !isCorrect && (
@@ -76,9 +82,16 @@ export function OptionComparisonList({
                 你的选择
               </span>
             )}
-            {variant === "teacher" && isPicked && (
-              <span className="shrink-0 text-xs font-medium text-sky-700 dark:text-sky-300">
-                学生选择
+            {variant === "teacher" && isPicked && !isCorrect && (
+              <span
+                className={cn(
+                  "shrink-0 text-xs font-medium",
+                  hasCorrectRef
+                    ? "text-red-700 dark:text-red-300"
+                    : "text-sky-700 dark:text-sky-300",
+                )}
+              >
+                {hasCorrectRef ? "学生错选" : "学生选择"}
               </span>
             )}
           </li>
@@ -88,10 +101,15 @@ export function OptionComparisonList({
   );
 }
 
-/** 选项行配色（三变体各自的现网配色逐字保持；student 未公布=本人选中中性） */
+/** 选项行配色（student 未公布=本人选中中性；teacher 正确项绿底、已交错选红底、未下发答案蓝底） */
 function optionRowClass(
   variant: OptionComparisonVariant,
-  state: { isCorrect: boolean; isPicked: boolean; released: boolean },
+  state: {
+    isCorrect: boolean;
+    isPicked: boolean;
+    released: boolean;
+    hasCorrectRef: boolean;
+  },
 ): string {
   if (variant === "student") {
     if (state.isCorrect)
@@ -102,6 +120,10 @@ function optionRowClass(
     return "border-transparent";
   }
   if (variant === "teacher") {
+    if (state.isCorrect)
+      return "border-emerald-300 bg-emerald-50 dark:border-emerald-500/40 dark:bg-emerald-500/10";
+    if (state.isPicked && state.hasCorrectRef)
+      return "border-red-300 bg-red-50 dark:border-red-500/40 dark:bg-red-500/10";
     return state.isPicked
       ? "border-sky-300 bg-sky-50 dark:border-sky-500/40 dark:bg-sky-500/10"
       : "border-border";

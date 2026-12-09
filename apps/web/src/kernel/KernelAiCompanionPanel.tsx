@@ -14,6 +14,7 @@ import {
   Check,
   Clock3,
   MessageSquareText,
+  PanelRight,
   Pencil,
   RotateCcw,
   Send,
@@ -27,6 +28,11 @@ import {
   TutorMessageBubble,
   TutorStatusBanner,
 } from "@/components/patterns/AiTutorPrimitives";
+import { RichMarkdown } from "@/features/markdown/RichMarkdown";
+import {
+  type AiCompanionDisplayMode,
+  useAiCompanionDisplayMode,
+} from "./KernelAiCompanionDock";
 import { KernelFormalQuestionAiSection } from "./KernelFormalQuestionAiSection";
 
 export interface KernelAiCompanionPanelProps {
@@ -38,6 +44,10 @@ export interface KernelAiCompanionPanelProps {
   readonly readOnly?: boolean | undefined;
   readonly externalDraft?:
     | { readonly text: string; readonly seq: number }
+    | undefined;
+  readonly displayMode?: AiCompanionDisplayMode | undefined;
+  readonly onDisplayModeChange?:
+    | ((mode: AiCompanionDisplayMode) => void)
     | undefined;
   readonly onClose?: (() => void) | undefined;
 }
@@ -71,9 +81,20 @@ export function KernelAiCompanionPanel({
   isActive = true,
   readOnly = false,
   externalDraft,
+  displayMode: controlledDisplayMode,
+  onDisplayModeChange,
   onClose,
 }: KernelAiCompanionPanelProps) {
   const isFormalQuestionMode = Boolean(runId && questionId);
+  const [storedDisplayMode, setStoredDisplayMode] = useAiCompanionDisplayMode();
+  const effectiveDisplayMode = controlledDisplayMode ?? storedDisplayMode;
+  const handleToggleDisplayMode = () => {
+    const next: AiCompanionDisplayMode =
+      effectiveDisplayMode === "docked" ? "floating" : "docked";
+    if (onDisplayModeChange) onDisplayModeChange(next);
+    else setStoredDisplayMode(next);
+  };
+
   const [memories, setMemories] = useState<readonly ResolvedCognitiveMemory[]>([]);
   const [turns, setTurns] = useState<readonly ChatTurn[]>([]);
   const [sectionFilter, setSectionFilter] = useState<PanelSectionFilter>("all");
@@ -319,14 +340,35 @@ export function KernelAiCompanionPanel({
     <TutorDrawerSurface
       as="aside"
       aria-label="AI 伴学与学习记忆"
+      data-companion-display-mode={effectiveDisplayMode}
       className="space-y-3.5 p-4 text-xs"
     >
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
         <span className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
           <Sparkles aria-hidden className="size-4 shrink-0 text-primary" />
           <span>AI 伴学与学习记忆</span>
         </span>
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            aria-pressed={effectiveDisplayMode === "docked"}
+            onClick={handleToggleDisplayMode}
+            title={
+              effectiveDisplayMode === "docked"
+                ? "切换为浮层面板"
+                : "切换为右侧并排对照"
+            }
+            className={`hidden min-h-7 items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition-colors xl:inline-flex ${
+              effectiveDisplayMode === "docked"
+                ? "border-primary bg-[var(--surface-selected)] text-primary"
+                : "border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <PanelRight aria-hidden className="size-3.5 shrink-0" />
+            <span>
+              {effectiveDisplayMode === "docked" ? "右侧并排对照" : "浮层面板"}
+            </span>
+          </button>
           <div
             role="tablist"
             aria-label="伴学面板分区"
@@ -518,7 +560,10 @@ export function KernelAiCompanionPanel({
                   speaker={t.role}
                   label={t.role === "student" ? "我：" : "AI："}
                 >
-                  <span>{t.text}</span>
+                  <RichMarkdown
+                    source={t.text}
+                    className="inline min-w-0 break-words [&_p]:my-0 [&_p+p]:mt-1.5"
+                  />
                 </TutorMessageBubble>
               ))}
             </div>

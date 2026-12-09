@@ -1,23 +1,29 @@
 import { QueryClientContext } from '@tanstack/react-query';
 import {
-  type AiMessage, type AiPolicyResolution, type AiStatusData, type AiTaskCreateRequest,
-  type AiTaskDetailData, type AiTaskFollowupData, type AiTaskFollowupRequest,
-  type AiTaskListData, type AiTaskPublic, type AiTaskShareData,
+  type AiMaterialKind, type AiMessage, type AiPolicyResolution, type AiStatusData,
+  type AiTaskCreateRequest, type AiTaskDetailData, type AiTaskFollowupData,
+  type AiTaskFollowupRequest, type AiTaskListData, type AiTaskPublic, type AiTaskShareData,
   aiStatusDataSchema, aiTaskDetailDataSchema, aiTaskFollowupDataSchema,
   aiTaskListDataSchema, aiTaskPublicSchema, aiTaskShareDataSchema,
 } from '@tutor/contract';
-import { Link2, MessageSquareText, Plus, Send } from 'lucide-react';
+import { Image as ImageIcon, Link2, MessageSquareText, Plus, Send } from 'lucide-react';
 import { useContext, useEffect, useId, useRef, useState } from 'react';
 import { UNSAFE_LocationContext } from 'react-router';
 import { z } from 'zod';
 import { TutorMessageBubble, TutorStatusBanner } from '@/components/patterns/AiTutorPrimitives';
+import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { aiTaskStatusLabelOf } from '@/features/student-ai/ai-queue-groups';
 import {
   type AiQueueAction, studentAiQueueKey, studentAiQueueSummaryKey,
 } from '@/features/student-ai/ai-queue-queries';
+import { InkLightbox } from '@/features/teacher-grading/InkLightbox';
 import { callApiData, isAbortReason, requestErrorMessage } from '@/lib/api-response';
 import { randomUuid, runIdToUuid } from '@/lib/uuid';
+import {
+  type AiMaterialSelection,
+  captureAndUploadAiQuestionMaterials,
+} from './capture-ai-question-materials';
 
 export function useSafeLocationSearch(): string {
   const ctx = useContext(UNSAFE_LocationContext);
@@ -45,6 +51,33 @@ const QUEUE_ACTION_LABELS: Readonly<Record<AiQueueAction, string>> = {
   retry: '重试任务',
   archive: '归档任务',
 };
+
+const MATERIAL_KIND_LABELS: Readonly<Record<AiMaterialKind, string>> = {
+  annotation: '题面圈画',
+  draft: '演算草稿',
+  formal_ink: '正式手写',
+};
+
+const PRE_SUBMIT_PROMPT_CHIPS: readonly string[] = [
+  '帮我看卡在哪一步',
+  '提示一下切入点，先别给答案',
+  '检查我上面的手写推导',
+];
+
+const POST_SUBMIT_PROMPT_CHIPS: readonly string[] = [
+  '为什么我的解法不对',
+  '总结这道题的易错点',
+  '拆解标准解法的关键步骤',
+];
+
+const MATERIAL_CHECKBOX_ITEMS: readonly {
+  readonly key: keyof AiMaterialSelection;
+  readonly label: string;
+}[] = [
+  { key: 'annotation', label: '附带题面圈画' },
+  { key: 'draft', label: '附带演算草稿' },
+  { key: 'formalInk', label: '附带正式手写' },
+];
 
 const INAPP_POLL_BACKOFF_MS = [200, 400, 800, 1500] as const;
 
@@ -81,6 +114,10 @@ function needsInappPolling(task: AiTaskPublic): boolean {
   return task.channel === 'inapp' && (task.status === 'created' || task.status === 'dispatching');
 }
 
+function materialPngUrl(taskId: string, materialId: string): string {
+  return `/api/student/ai/tasks/${encodeURIComponent(taskId)}/materials/${encodeURIComponent(materialId)}.png`;
+}
+
 export function KernelFormalQuestionAiSection({
   runId, questionId, isActive = true, externalDraft, className,
 }: KernelFormalQuestionAiSectionProps) {
@@ -96,12 +133,23 @@ export function KernelFormalQuestionAiSection({
   const [messages, setMessages] = useState<readonly AiMessage[]>([]);
   const [channel, setChannel] = useState<AiTaskPublic['channel']>('inapp');
   const [questionInput, setQuestionInput] = useState(() => externalDraft?.text ?? '');
+  const [materialSelection, setMaterialSelection] = useState<AiMaterialSelection>({
+    annotation: false,
+    draft: false,
+    formalInk: false,
+  });
   const [composeNew, setComposeNew] = useState(false);
   const [shareInfo, setShareInfo] = useState<AiTaskShareData | null>(null);
+  const [lightboxItem, setLightboxItem] = useState<{
+    readonly pngUrl: string;
+    readonly alt: string;
+  } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const lightboxTriggerRef = useRef<HTMLButtonElement | null>(null);
   const appliedDraftSeqRef = useRef<number | null>(externalDraft?.seq ?? null);
   const openedIdsRef = useRef<Set<string>>(new Set());
   const preloadedDetailRef = useRef<{ readonly taskId: string; readonly detail: AiTaskDetailData } | null>(null);
@@ -215,6 +263,7 @@ export function KernelFormalQuestionAiSection({
     setLoading(true);
     setErrorMsg(null);
     setShareInfo(null);
+    setLightboxItem(null);
     setMessages([]);
     void (async () => {
       try {
@@ -323,6 +372,8 @@ export function KernelFormalQuestionAiSection({
 
   const usable = statusData?.resolution.usable === true;
   const canFollowup = usable && !composeNew && activeTask !== null && activeTask.allowedActions.includes('followup');
+  const promptChips = statusData?.completed ? POST_SUBMIT_PROMPT_CHIPS : PRE_SUBMIT_PROMPT_CHIPS;
+  const readyMaterials = activeTask?.materials.filter((m) => m.state === 'ready') ?? [];
 
   const handleSend = async () => {
     const trimmed = questionInput.trim();
@@ -330,6 +381,7 @@ export function KernelFormalQuestionAiSection({
     const capturedScope = activeScopeRef.current;
     const capturedAttemptId = attemptId;
     const capturedQuestionId = questionId;
+    const capturedSelection = materialSelection;
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -342,17 +394,39 @@ export function KernelFormalQuestionAiSection({
         setMessages(res.messages);
       } else {
         const created = await createTaskApi({
-          attemptId: capturedAttemptId, questionId: capturedQuestionId, question: trimmed, channel,
-          materials: { annotation: false, draft: false, formalInk: false }, mutationId: randomUuid(),
+          attemptId: capturedAttemptId,
+          questionId: capturedQuestionId,
+          question: trimmed,
+          channel,
+          materials: capturedSelection,
+          mutationId: randomUuid(),
         });
+        let taskWithMaterials = created;
+        const anyMaterialChecked =
+          capturedSelection.annotation || capturedSelection.draft || capturedSelection.formalInk;
+        if (created.channel === 'inapp' && anyMaterialChecked) {
+          try {
+            const receipt = await captureAndUploadAiQuestionMaterials({
+              runId,
+              questionId: capturedQuestionId,
+              taskId: created.id,
+              selection: capturedSelection,
+            });
+            taskWithMaterials = { ...created, materials: [...receipt.materials] };
+          } catch (uploadErr) {
+            if (mountedRef.current && activeScopeRef.current === capturedScope) {
+              setErrorMsg(requestErrorMessage(uploadErr, '笔迹截图上传失败，已按纯文字问题发送'));
+            }
+          }
+        }
         invalidateAiCaches();
         if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
         setQuestionInput('');
         setComposeNew(false);
         setShareInfo(null);
         setMessages([]);
-        mergeTaskIntoList(created);
-        setSelectedTaskId(created.id);
+        mergeTaskIntoList(taskWithMaterials);
+        setSelectedTaskId(taskWithMaterials.id);
       }
     } catch (err) {
       if (mountedRef.current && activeScopeRef.current === capturedScope) {
@@ -486,13 +560,45 @@ export function KernelFormalQuestionAiSection({
                 className="w-full rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-[11px] text-foreground" />
             </div>
           ) : null}
-          <div className="max-h-56 space-y-2 overflow-y-auto pt-1 pr-0.5">
+          {readyMaterials.length > 0 ? (
+            <div className="space-y-1.5 pt-1" aria-label="已附带笔迹快照">
+              <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                <ImageIcon aria-hidden className="size-3 shrink-0" />
+                <span>已附带手写快照（{readyMaterials.length}）</span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {readyMaterials.map((mat) => {
+                  const url = materialPngUrl(activeTask.id, mat.id);
+                  const label = `${MATERIAL_KIND_LABELS[mat.kind]}快照`;
+                  return (
+                    <button
+                      key={mat.id}
+                      type="button"
+                      onClick={(e) => {
+                        lightboxTriggerRef.current = e.currentTarget;
+                        setLightboxItem({ pngUrl: url, alt: label });
+                      }}
+                      className="group flex min-h-11 items-center gap-2 rounded-lg border border-[var(--border-control)] bg-card p-1.5 text-left text-[11px] transition-colors hover:bg-[var(--surface-hover)]"
+                    >
+                      <img
+                        src={url}
+                        alt={label}
+                        className="h-10 w-14 rounded border border-[var(--border-hairline)] bg-white object-contain"
+                      />
+                      <span className="pr-1 font-medium text-foreground">{MATERIAL_KIND_LABELS[mat.kind]}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+          <div className="max-h-60 space-y-2 overflow-y-auto pt-1 pr-0.5">
             {(messages.length > 0
               ? messages
               : [{ id: `fallback:${activeTask.id}`, role: 'student' as const, contentMd: activeTask.question }]
             ).map((msg) => (
               <TutorMessageBubble key={msg.id} speaker={msg.role === 'student' ? 'student' : 'assistant'} label={msg.role === 'student' ? '我：' : '助教：'}>
-                <span className="whitespace-pre-wrap break-words">{msg.contentMd}</span>
+                <RichMarkdown source={msg.contentMd} className="inline min-w-0 break-words [&_p]:my-0 [&_p+p]:mt-1.5" />
               </TutorMessageBubble>
             ))}
           </div>
@@ -504,25 +610,67 @@ export function KernelFormalQuestionAiSection({
       )}
 
       <div className="space-y-2 pt-0.5">
+        {usable ? (
+          <div className="flex flex-wrap gap-1.5" aria-label="快捷提问词">
+            {promptChips.map((chip) => (
+              <button
+                key={chip}
+                type="button"
+                disabled={!usable || busy}
+                onClick={() => {
+                  setQuestionInput(chip);
+                  inputRef.current?.focus();
+                }}
+                className="min-h-7 max-md:min-h-11 pointer-coarse:min-h-11 rounded-full border border-[var(--border-control)] bg-card px-2.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
+              >
+                {chip}
+              </button>
+            ))}
+          </div>
+        ) : null}
+
         {!canFollowup ? (
-          <div className="flex items-center gap-2">
-            <label className="text-[11px] text-muted-foreground">发送方式</label>
-            <div className="flex flex-wrap gap-1">
-              {CHANNEL_OPTIONS.map((opt) => (
-                <button key={opt.value} type="button" disabled={!usable || busy} aria-pressed={channel === opt.value} onClick={() => setChannel(opt.value)}
-                  className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                    channel === opt.value ? 'border-primary bg-[var(--surface-selected)] text-primary' : 'border-[var(--border-hairline)] bg-card text-muted-foreground hover:text-foreground'
-                  }`}>
-                  {opt.label}
-                </button>
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] text-muted-foreground">发送方式</span>
+              <div className="flex flex-wrap gap-1">
+                {CHANNEL_OPTIONS.map((opt) => (
+                  <button key={opt.value} type="button" disabled={!usable || busy} aria-pressed={channel === opt.value} onClick={() => setChannel(opt.value)}
+                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                      channel === opt.value ? 'border-primary bg-[var(--surface-selected)] text-primary' : 'border-[var(--border-hairline)] bg-card text-muted-foreground hover:text-foreground'
+                    }`}>
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-3" role="group" aria-label="附带笔迹快照选项">
+              {MATERIAL_CHECKBOX_ITEMS.map((item) => (
+                <label
+                  key={item.key}
+                  className="inline-flex min-h-7 max-md:min-h-11 pointer-coarse:min-h-11 cursor-pointer items-center gap-1.5 text-[11px] text-foreground select-none"
+                >
+                  <input
+                    type="checkbox"
+                    disabled={!usable || busy}
+                    checked={materialSelection[item.key]}
+                    onChange={(e) => {
+                      const checked = e.currentTarget.checked;
+                      setMaterialSelection((prev) => ({ ...prev, [item.key]: checked }));
+                    }}
+                    className="size-3.5 accent-primary"
+                  />
+                  <span>{item.label}</span>
+                </label>
               ))}
             </div>
           </div>
         ) : null}
+
         <div className="space-y-1.5">
           <label htmlFor={inputId} className="font-medium text-muted-foreground">本题求助问题</label>
           <div className="flex gap-2">
-            <input id={inputId} type="text" disabled={!usable || busy} value={questionInput}
+            <input ref={inputRef} id={inputId} type="text" disabled={!usable || busy} value={questionInput}
               onChange={(e) => setQuestionInput(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void handleSend(); } }}
               placeholder={canFollowup ? '围绕本题回复继续追问…' : '输入本题卡住的步骤或疑问…'}
@@ -535,6 +683,17 @@ export function KernelFormalQuestionAiSection({
           </div>
         </div>
       </div>
+
+      {lightboxItem ? (
+        <InkLightbox
+          pngUrl={lightboxItem.pngUrl}
+          alt={lightboxItem.alt}
+          hasStrokes={false}
+          portal="student"
+          triggerRef={lightboxTriggerRef}
+          onClose={() => setLightboxItem(null)}
+        />
+      ) : null}
     </div>
   );
 }
