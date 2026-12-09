@@ -51,7 +51,10 @@ function QuestionRow({
         <td className="px-3.5 py-2 text-xs text-muted-foreground">
           {row.unitTitle ?? "（已移出单元）"}
         </td>
-        <th scope="row" className="px-3.5 py-1.5 text-left font-normal">
+        <th
+          scope="row"
+          className="min-w-[200px] px-3.5 py-1.5 text-left font-normal"
+        >
           <button
             type="button"
             onClick={onToggle}
@@ -72,11 +75,13 @@ function QuestionRow({
         <td className="px-3.5 py-2 text-xs text-muted-foreground whitespace-nowrap">
           {QUESTION_TYPE_LABELS[row.type]} · 难度 {row.difficulty}
         </td>
-        <td className="px-3.5 py-2 tabular-nums">{row.submittedCount}</td>
-        <td className="px-3.5 py-2 font-semibold tabular-nums">
+        <td className="px-3.5 py-2 tabular-nums whitespace-nowrap">
+          {row.submittedCount}
+        </td>
+        <td className="px-3.5 py-2 font-semibold tabular-nums whitespace-nowrap">
           {formatPercent(row.correctRate)}
         </td>
-        <td className="px-3.5 py-2 tabular-nums">
+        <td className="px-3.5 py-2 tabular-nums whitespace-nowrap">
           {row.pendingCount > 0 ? (
             <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-700 whitespace-nowrap dark:text-amber-300">
               未判断 {row.pendingCount}
@@ -85,10 +90,10 @@ function QuestionRow({
             <span className="text-muted-foreground">—</span>
           )}
         </td>
-        <td className="px-3.5 py-2 text-xs tabular-nums">
+        <td className="px-3.5 py-2 text-xs tabular-nums whitespace-nowrap">
           {row.timeCohorts
             ? row.timeCohorts.map((t) => (
-                <div key={t.metric}>
+                <div key={t.metric} className="whitespace-nowrap">
                   {t.metric === "legacy_focus" ? "历史焦点" : "活动"}{" "}
                   {formatActiveSec(t.avgSec)}（{t.knownCount}/
                   {t.knownCount + t.unknownCount}）
@@ -96,20 +101,20 @@ function QuestionRow({
               ))
             : formatActiveSec(row.avgSec)}
         </td>
-        <td className="px-3.5 py-2 text-xs tabular-nums">
+        <td className="px-3.5 py-2 text-xs tabular-nums whitespace-nowrap">
           {row.timeCohorts
             ? row.timeCohorts.map((t) => (
-                <div key={t.metric}>
+                <div key={t.metric} className="whitespace-nowrap">
                   {t.metric === "legacy_focus" ? "历史焦点" : "活动"}{" "}
                   {formatActiveSec(t.medianSec)}
                 </div>
               ))
             : formatActiveSec(row.medianSec)}
         </td>
-        <td className="px-3.5 py-2 tabular-nums">
+        <td className="px-3.5 py-2 tabular-nums whitespace-nowrap">
           {row.anomalyCount > 0 ? (
-            <span className="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-xs font-medium text-red-700 dark:text-red-300">
-              <TriangleAlert aria-hidden className="size-3" />
+            <span className="inline-flex items-center gap-1 rounded-full bg-red-500/10 px-2 py-0.5 text-xs font-medium text-red-700 whitespace-nowrap dark:text-red-300">
+              <TriangleAlert aria-hidden className="size-3 shrink-0" />
               {row.anomalyCount}
             </span>
           ) : (
@@ -270,31 +275,58 @@ export function InsightsQuestionsPage() {
               </caption>
               <thead>
                 <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-sunken)]/60 text-left text-xs font-semibold text-muted-foreground">
-                  <th scope="col" className="min-w-28 px-3.5 py-2.5 font-medium">
+                  <th
+                    scope="col"
+                    className="min-w-28 px-3.5 py-2.5 font-medium whitespace-nowrap"
+                  >
                     单元
                   </th>
-                  <th scope="col" className="min-w-56 px-3.5 py-2.5 font-medium">
+                  <th
+                    scope="col"
+                    className="min-w-[200px] px-3.5 py-2.5 font-medium whitespace-nowrap"
+                  >
                     题干
                   </th>
-                  <th scope="col" className="px-3.5 py-2.5 font-medium">
+                  <th
+                    scope="col"
+                    className="px-3.5 py-2.5 font-medium whitespace-nowrap"
+                  >
                     题型
                   </th>
-                  <th scope="col" className="px-3.5 py-2.5 font-medium">
+                  <th
+                    scope="col"
+                    className="px-3.5 py-2.5 font-medium whitespace-nowrap"
+                  >
                     提交
                   </th>
-                  <th scope="col" className="px-3.5 py-2.5 font-medium">
+                  <th
+                    scope="col"
+                    className="px-3.5 py-2.5 font-medium whitespace-nowrap"
+                  >
                     对率
                   </th>
-                  <th scope="col" className="px-3.5 py-2.5 font-medium">
+                  <th
+                    scope="col"
+                    className="px-3.5 py-2.5 font-medium whitespace-nowrap"
+                  >
                     未判断
                   </th>
-                  <th scope="col" className="px-3.5 py-2.5 font-medium">
+                  <th
+                    scope="col"
+                    className="px-3.5 py-2.5 font-medium whitespace-nowrap"
+                  >
                     均时
                   </th>
-                  <th scope="col" className="px-3.5 py-2.5 font-medium">
+                  <th
+                    scope="col"
+                    className="px-3.5 py-2.5 font-medium whitespace-nowrap"
+                  >
                     中位
                   </th>
-                  <th scope="col" className="px-3.5 py-2.5 font-medium">
+                  <th
+                    scope="col"
+                    className="px-3.5 py-2.5 font-medium whitespace-nowrap"
+                  >
                     异常
                   </th>
                 </tr>

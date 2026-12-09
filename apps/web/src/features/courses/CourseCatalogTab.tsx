@@ -45,11 +45,12 @@ export function CourseCatalogTab({
     undefined,
   );
   const [publishItem, setPublishItem] = useState<CourseDetailItem | null>(null);
-  const [previewOn, setPreviewOn] = useState(false);
+  const [showPreview, setShowPreview] = useState(false);
   const [previewStudentId, setPreviewStudentId] = useState<string | null>(
     detail.members[0]?.studentId ?? null,
   );
   const existingKeys = useMemo(() => refIdKeysOf(detail), [detail]);
+  const showSplitPreview = showPreview && addTarget === undefined;
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -60,16 +61,18 @@ export function CourseCatalogTab({
         <Button
           variant="outline"
           className="ml-auto min-h-11"
-          aria-pressed={previewOn}
-          onClick={() => setPreviewOn((v) => !v)}
+          aria-pressed={showPreview}
+          onClick={() => setShowPreview((v) => !v)}
         >
           <Eye aria-hidden />
-          学生可见预览{previewOn ? "：开" : ""}
+          学生可见预览{showPreview ? "：开" : ""}
         </Button>
       </div>
       <div
         className={
-          previewOn ? "grid items-start gap-3 xl:grid-cols-2" : "min-w-0"
+          showSplitPreview
+            ? "grid items-start gap-3 xl:grid-cols-2"
+            : "min-w-0"
         }
       >
         <CourseTreeItems
@@ -79,7 +82,7 @@ export function CourseCatalogTab({
           onAdd={setAddTarget}
           onPublish={setPublishItem}
         />
-        {previewOn && (
+        {showSplitPreview && (
           <StudentViewPanel
             courseId={courseId}
             members={detail.members}
@@ -224,7 +227,7 @@ function PublishDialog({
   );
 }
 
-/** 分节改名按钮 + 弹层 */
+/** 学生可见只读预览侧栏 */
 function StudentViewPanel({
   courseId,
   members,

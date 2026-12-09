@@ -197,7 +197,7 @@ export function InkLightbox({
   );
 }
 
-/** 快照 / 回放 切换控件（v11 分段胶囊样式，触屏保持 ≥44px） */
+/** 快照 / 回放 切换控件：恒定深底亮字胶囊，与页面明暗主题解耦，触屏保持 ≥44px */
 function InkViewTabs({
   value,
   onChange,
@@ -206,7 +206,7 @@ function InkViewTabs({
   readonly onChange: (tab: InkViewTab) => void;
 }) {
   return (
-    <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-sunken)] p-0.5">
+    <div className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/15 bg-white/10 p-0.5">
       <InkViewTabButton
         active={value === "snapshot"}
         onClick={() => onChange("snapshot")}
@@ -225,10 +225,12 @@ function InkViewTabs({
 
 function InkViewTabButton({
   active,
+  disabled = false,
   onClick,
   children,
 }: {
   readonly active: boolean;
+  readonly disabled?: boolean | undefined;
   readonly onClick: () => void;
   readonly children: string;
 }) {
@@ -236,11 +238,12 @@ function InkViewTabButton({
     <button
       type="button"
       aria-pressed={active}
+      disabled={disabled}
       className={cn(
-        "h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-md px-3 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+        "h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-md px-3 text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-white/70 disabled:pointer-events-none disabled:opacity-40",
         active
-          ? "bg-card text-foreground shadow-2xs"
-          : "text-muted-foreground hover:text-foreground",
+          ? "bg-white text-zinc-950 font-medium shadow-2xs"
+          : "font-medium text-white/85 hover:bg-white/10 hover:text-white",
       )}
       onClick={onClick}
     >
