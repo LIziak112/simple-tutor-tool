@@ -237,7 +237,7 @@ describe('Stage 217 七选五配对题前端工作台集成测试', () => {
       entries: [{ slotId, payload: { kind: 'scalar', value: JSON.stringify({ kind: 'matching', pairs: SUBMITTED_PAIRS }) } }],
     });
 
-    const confirmBtn = await screen.findByRole('button', { name: '确认交卷' });
+    const confirmBtn = await screen.findByRole('button', { name: '交卷' });
     await waitFor(() => expect(confirmBtn).toBeEnabled());
     fireEvent.click(confirmBtn);
     expect(await screen.findByText('已交卷 · 只读')).toBeVisible();
