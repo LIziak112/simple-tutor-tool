@@ -1,4 +1,4 @@
-import { lettersOf, type QuestionType } from "./content.ts";
+import { lettersOf, type QuestionAnswers, type QuestionType } from "./content.ts";
 import { questionEvidenceBindings } from "./capability.ts";
 import {
   type MatchingStudentAnswer,
@@ -290,6 +290,9 @@ export const emptyPublicStructure: PublicStructureByKind = {
   ordering: { items: [] },
 };
 
+export function studentAnswerFromScalar(type: "choice", raw: unknown): { kind: "choice"; index: number } | null;
+export function studentAnswerFromScalar(type: "multi", raw: unknown): { kind: "multi"; indexes: number[] } | null;
+export function studentAnswerFromScalar(type: "fill", raw: unknown): { kind: "fill"; values: string[] } | null;
 export function studentAnswerFromScalar(type: "matching", raw: unknown): MatchingStudentAnswer | null;
 export function studentAnswerFromScalar(type: "ordering", raw: unknown): OrderingStudentAnswer | null;
 export function studentAnswerFromScalar(type: QuestionType, raw: unknown): StudentAnswer | null;
@@ -357,6 +360,156 @@ export function studentAnswerFromScalar(type: QuestionType, raw: unknown): Stude
     default:
       return assertNever(kind);
   }
+}
+
+/** 学生已选选项下标提取单源（优先结构化 StudentAnswer，兼容内核标量投递回退） */
+export function studentPickedOptionIndexes(
+  answer: StudentAnswer | null | undefined,
+  questionType?: string,
+  scalarFallback?: unknown,
+): readonly number[] {
+  if (answer?.kind === "choice") return [answer.index];
+  if (answer?.kind === "multi") return answer.indexes;
+  if (scalarFallback === undefined) return [];
+  const rawStr =
+    typeof scalarFallback === "string"
+      ? scalarFallback
+      : JSON.stringify(scalarFallback);
+  if (questionType === "choice" || questionType === "single-choice") {
+    const single = studentAnswerFromScalar("choice", rawStr);
+    if (single) return [single.index];
+  } else if (questionType?.includes("multi")) {
+    const multi = studentAnswerFromScalar("multi", rawStr);
+    if (multi) return multi.indexes;
+  }
+  if (typeof scalarFallback === "string") {
+    const indexes = scalarFallback
+      .split(/[,，、\s]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter((s) => /^[A-Z]$/.test(s))
+      .map((s) => s.charCodeAt(0) - 65);
+    return [...new Set(indexes)];
+  }
+  return [];
+}
+
+export type CorrectionRedoWidget =
+  | "single_option"
+  | "multi_option"
+  | "boolean_judge"
+  | "blank_inputs"
+  | "none";
+
+export interface CorrectionRedoSpec {
+  readonly widget: CorrectionRedoWidget;
+  readonly blankCount: number;
+}
+
+/** 原题防剧透订正台交互形态与填空空数解析单源（I16 中央绑定） */
+export function resolveCorrectionRedoSpec(
+  questionType: string,
+  optionCount: number,
+  releasedAnswers: QuestionAnswers | null | undefined,
+): CorrectionRedoSpec {
+  const blankCount =
+    releasedAnswers?.kind === "fill"
+      ? Math.max(1, releasedAnswers.blanks.length)
+      : 1;
+  if (
+    (questionType === "choice" || questionType === "single-choice") &&
+    optionCount > 0
+  ) {
+    return { widget: "single_option", blankCount };
+  }
+  if (
+    (questionType === "multi" ||
+      questionType === "multi-choice" ||
+      questionType === "multiple-choice") &&
+    optionCount > 0
+  ) {
+    return { widget: "multi_option", blankCount };
+  }
+  if (questionType === "judge" || questionType === "true-false") {
+    return { widget: "boolean_judge", blankCount };
+  }
+  if (questionType === "fill") {
+    return { widget: "blank_inputs", blankCount };
+  }
+  return { widget: "none", blankCount };
+}
+
+export interface CorrectionRedoDraftInput {
+  readonly choicePicked: number | null;
+  readonly multiPicked: ReadonlySet<number>;
+  readonly judgePicked: boolean | null;
+  readonly fillInputs: readonly string[];
+}
+
+/** 原题防剧透订正台本地客观题核对单源（不污染原卷提交记录） */
+export function evaluateCorrectionRedo(
+  widget: CorrectionRedoWidget,
+  releasedAnswers: QuestionAnswers | null | undefined,
+  fallbackAnswerText: string | null | undefined,
+  draft: CorrectionRedoDraftInput,
+): boolean | null {
+  if (widget === "single_option") {
+    if (draft.choicePicked === null) return null;
+    if (releasedAnswers?.kind === "choice") {
+      return draft.choicePicked === releasedAnswers.index;
+    }
+    return fallbackAnswerText
+      ? lettersOf(draft.choicePicked) === fallbackAnswerText.trim().toUpperCase()
+      : null;
+  }
+  if (widget === "multi_option") {
+    if (draft.multiPicked.size === 0) return null;
+    const pickedSorted = [...draft.multiPicked].sort((a, b) => a - b);
+    if (releasedAnswers?.kind === "multi") {
+      const target = [...releasedAnswers.indexes].sort((a, b) => a - b);
+      return (
+        pickedSorted.length === target.length &&
+        pickedSorted.every((v, i) => v === target[i])
+      );
+    }
+    if (!fallbackAnswerText) return null;
+    const letters = pickedSorted.map((idx) => lettersOf(idx)).join("");
+    const normRef = fallbackAnswerText
+      .replace(/[^A-Za-z]/g, "")
+      .toUpperCase()
+      .split("")
+      .sort()
+      .join("");
+    return normRef.length > 0 ? letters === normRef : null;
+  }
+  if (widget === "boolean_judge") {
+    if (draft.judgePicked === null) return null;
+    if (releasedAnswers?.kind === "judge") {
+      return draft.judgePicked === releasedAnswers.value;
+    }
+    if (!fallbackAnswerText) return null;
+    const norm = fallbackAnswerText.trim().toLowerCase();
+    if (norm === "对" || norm === "正确" || norm === "true") {
+      return draft.judgePicked === true;
+    }
+    if (norm === "错" || norm === "错误" || norm === "false") {
+      return draft.judgePicked === false;
+    }
+    return null;
+  }
+  if (widget === "blank_inputs") {
+    if (draft.fillInputs.every((v) => v.trim() === "")) return null;
+    if (releasedAnswers?.kind === "fill") {
+      return releasedAnswers.blanks.every((acceptedList, idx) =>
+        acceptedList.some(
+          (acc) => acc.trim() === (draft.fillInputs[idx] ?? "").trim(),
+        ),
+      );
+    }
+    return fallbackAnswerText
+      ? (draft.fillInputs[0] ?? "").trim() === fallbackAnswerText.trim()
+      : null;
+  }
+  return null;
 }
 
 const structuredScalarDecoders = new Map([

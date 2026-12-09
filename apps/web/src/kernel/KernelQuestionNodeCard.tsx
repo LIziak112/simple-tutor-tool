@@ -111,7 +111,7 @@ export function parseFillDraftValues(rawScalar: string, blankCount: number): str
   if (!trimmed) return Array.from({ length: blankCount }, () => '');
   if (trimmed.startsWith('{')) {
     const parsed = studentAnswerFromScalar('fill', trimmed);
-    if (parsed && parsed.kind === 'fill') {
+    if (parsed) {
       return Array.from(
         { length: Math.max(blankCount, parsed.values.length) },
         (_, idx) => parsed.values[idx] ?? '',

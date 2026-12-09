@@ -38,6 +38,8 @@ export const KERNEL_QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = {
   'find-error': '找错题', findError: '找错题', response: '简答', matching: '连线配对', ordering: '排序',
 };
 
+export const SINGLE_CHOICE_TYPES = new Set(['choice', 'single-choice']);
+
 export const OPTION_CARD_TYPES = new Set([
   'choice', 'single-choice', 'multi', 'multi-choice', 'multiple-choice',
 ]);

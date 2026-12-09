@@ -9,7 +9,7 @@ import {
   type OwnClassKernelClient, type PublicRunSpec, parseQuestionSlotMeta, type RunBootstrapData,
 } from '@ownclass/web-sdk';
 import {
-  formatQuestionAnswers, type PublicOption, studentAnswerFromScalar,
+  formatQuestionAnswers, type PublicOption, studentPickedOptionIndexes,
   structuredStudentAnswerFromScalar, type TeacherAttemptDetailData,
 } from '@tutor/contract';
 import { mathifyAiReferenceAnswer } from '@tutor/md-dsl';
@@ -118,30 +118,6 @@ function resolveChoiceOptions(
       }
     });
     return out;
-  }
-  return [];
-}
-
-function resolvePickedChoiceIndexes(
-  questionMetaRow: QuestionMetaRow | undefined,
-  questionType: string,
-  scalarValue?: unknown,
-): readonly number[] {
-  if (questionMetaRow?.answer?.kind === 'choice') return [questionMetaRow.answer.index];
-  if (questionMetaRow?.answer?.kind === 'multi') return questionMetaRow.answer.indexes;
-  if (scalarValue === undefined) return [];
-  const rawStr = typeof scalarValue === 'string' ? scalarValue : JSON.stringify(scalarValue);
-  if (questionType === 'choice' || questionType === 'single-choice') {
-    const single = studentAnswerFromScalar('choice', rawStr);
-    if (single?.kind === 'choice') return [single.index];
-  } else if (questionType.includes('multi')) {
-    const multi = studentAnswerFromScalar('multi', rawStr);
-    if (multi?.kind === 'multi') return multi.indexes;
-  }
-  if (typeof scalarValue === 'string') {
-    const indexes = scalarValue.split(/[,，、\s]+/).map((s) => s.trim().toUpperCase())
-      .filter((s) => /^[A-Z]$/.test(s)).map((s) => s.charCodeAt(0) - 65);
-    return [...new Set(indexes)];
   }
   return [];
 }
@@ -338,7 +314,11 @@ export function KernelTeacherQuestionCard({
             ? (sub.entry.payload.kind === 'reuse_delivery' ? sub.entry.payload.frozenPayload : sub.entry.payload)
             : undefined;
           const pickedChoiceIndexes = hasChoiceComparison
-            ? resolvePickedChoiceIndexes(questionMetaRow, effectiveType, rawPayload?.kind === 'scalar' ? rawPayload.value : undefined)
+            ? studentPickedOptionIndexes(
+                questionMetaRow?.answer,
+                effectiveType,
+                rawPayload?.kind === 'scalar' ? rawPayload.value : undefined,
+              )
             : [];
           const correctChoiceIndexes = hasChoiceComparison ? optionCorrectOf(questionMetaRow?.answers) : [];
 

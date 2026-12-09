@@ -67,6 +67,7 @@ const courseUnitRedoRequestSchema = z
   })
   .strict()
   .superRefine(rejectFeedbackModeWithoutVersion);
+const rubricReviewStageSchema = z.enum(['self', 'final']);
 const lectureContextRowSchema = z.object({ id: z.string(), title: z.string() });
 const courseContextRowSchema = z.object({ course_id: z.string(), title: z.string() });
 
@@ -515,8 +516,9 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
-    const { kind, ...payload } = body.data;
-    if (kind !== 'self' && kind !== 'final') {
+    const { kind: rawStage, ...payload } = body.data;
+    const parsedStage = rubricReviewStageSchema.safeParse(rawStage);
+    if (!parsedStage.success) {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '量表评定类型无效。' }, 400);
     }
     const db = getDb();
@@ -535,7 +537,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     }
     const scope = { namespaceId: auth.namespaceId, runId: run.record.runId, nodeId };
     const saved =
-      kind === 'self'
+      parsedStage.data === 'self'
         ? saveSelfRubricReview(db, scope, rubric, payload, clock.nowIso())
         : saveFinalRubricReview(db, scope, rubric, payload, clock.nowIso());
     if (!saved.ok) {

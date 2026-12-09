@@ -39,7 +39,7 @@ import { KernelQuestionNodeCard, type KernelWorkspaceSharedProps, SHARED_TOOL_RE
 import { useStudentSubmittedEvidence } from './KernelScratchpadPanel.js';
 import {
   buildToolPlacement, extractScalarDraftsFromView, groupNodeSegments, inferInitialToolMode,
-  makeStableOpId, resolveWorkspaceSaveIndicator, type ToolPresetMode,
+  makeStableOpId, resolveWorkspaceSaveIndicator, SINGLE_CHOICE_TYPES, type ToolPresetMode,
 } from './kernel-attempt-formatters.js';
 import { hasActiveInkStrokes, type KernelDraftJournalController, useKernelDraftJournal } from './kernel-draft-journal.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
@@ -241,8 +241,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
       const nodeSpec = p.spec.nodes.find((n) => n.nodeId === nodeId);
       const primaryRef = slot.itemRef ?? nodeSpec?.slots[0]?.itemRef;
       const slotItem = primaryRef ? p.publicItems.get(`${primaryRef.itemId}@${primaryRef.version}`) : undefined;
-      const qType = parseQuestionSlotMeta(slotItem).questionType;
-      if (qType === 'choice' || qType === 'single-choice') {
+      if (SINGLE_CHOICE_TYPES.has(parseQuestionSlotMeta(slotItem).questionType)) {
         const idx = p.spec.nodes.findIndex((n) => n.nodeId === nodeId);
         const nextNode = idx >= 0 ? p.spec.nodes[idx + 1] : undefined;
         if (nextNode) selectAndFocusNode(nextNode.nodeId);

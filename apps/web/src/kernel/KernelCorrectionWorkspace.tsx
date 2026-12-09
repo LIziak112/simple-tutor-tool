@@ -9,10 +9,10 @@ import type { RunId } from '@learning-kernel/core';
 import { optionIndexToLetter, type ParsedQuestionMeta } from '@ownclass/web-sdk';
 import { QueryClientContext } from '@tanstack/react-query';
 import {
-  INK_LOGICAL_WIDTH, NOTE_MAX_DELETED_POINTS, NOTE_PAPER_HEIGHT_MAX,
+  evaluateCorrectionRedo, INK_LOGICAL_WIDTH, NOTE_MAX_DELETED_POINTS, NOTE_PAPER_HEIGHT_MAX,
   type InkDoc, type NoteBackground, type NoteDoc, noteDocSchema,
-  type QuestionAnswers, type RubricReview, type StudentNotebookData,
-  type StudentQuestionReviewFact, studentNotebookDataSchema,
+  type QuestionAnswers, resolveCorrectionRedoSpec, type RubricReview,
+  type StudentNotebookData, type StudentQuestionReviewFact, studentNotebookDataSchema,
 } from '@tutor/contract';
 import { Eye, EyeOff, History } from 'lucide-react';
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
@@ -93,59 +93,21 @@ export interface KernelCorrectionWorkspaceProps {
   readonly onCorrectionSaved?: KernelReviewWorkspaceContextValue['onCorrectionSaved'] | undefined;
 }
 
-function checkObjectiveRedo(
-  qType: string, releasedAnswers: QuestionAnswers | null, fallbackAnswerText: string | null,
-  choicePicked: number | null, multiPicked: ReadonlySet<number>, judgePicked: boolean | null, fillInputs: readonly string[],
-): boolean | null {
-  if (qType === 'choice' || qType === 'single-choice') {
-    if (choicePicked === null) return null;
-    if (releasedAnswers?.kind === 'choice') return choicePicked === releasedAnswers.index;
-    return fallbackAnswerText ? optionIndexToLetter(choicePicked) === fallbackAnswerText.trim().toUpperCase() : null;
-  }
-  if (qType === 'multi' || qType === 'multi-choice' || qType === 'multiple-choice') {
-    if (multiPicked.size === 0) return null;
-    const pickedSorted = [...multiPicked].sort((a, b) => a - b);
-    if (releasedAnswers?.kind === 'multi') {
-      const target = [...releasedAnswers.indexes].sort((a, b) => a - b);
-      return pickedSorted.length === target.length && pickedSorted.every((v, i) => v === target[i]);
-    }
-    if (!fallbackAnswerText) return null;
-    const letters = pickedSorted.map((idx) => optionIndexToLetter(idx)).join('');
-    const normRef = fallbackAnswerText.replace(/[^A-Za-z]/g, '').toUpperCase().split('').sort().join('');
-    return normRef.length > 0 ? letters === normRef : null;
-  }
-  if (qType === 'judge' || qType === 'true-false') {
-    if (judgePicked === null) return null;
-    if (releasedAnswers?.kind === 'judge') return judgePicked === releasedAnswers.value;
-    if (!fallbackAnswerText) return null;
-    const norm = fallbackAnswerText.trim().toLowerCase();
-    if (norm === '对' || norm === '正确' || norm === 'true') return judgePicked === true;
-    if (norm === '错' || norm === '错误' || norm === 'false') return judgePicked === false;
-    return null;
-  }
-  if (qType === 'fill') {
-    if (fillInputs.every((v) => v.trim() === '')) return null;
-    if (releasedAnswers?.kind === 'fill') {
-      return releasedAnswers.blanks.every((acceptedList, idx) => acceptedList.some((acc) => acc.trim() === (fillInputs[idx] ?? '').trim()));
-    }
-    return fallbackAnswerText ? (fillInputs[0] ?? '').trim() === fallbackAnswerText.trim() : null;
-  }
-  return null;
-}
-
 export function KernelCorrectionWorkspace({
   runId, nodeId, attemptId, questionId, questionNo, stemMd, meta,
   releasedAnswers, fallbackAnswerText, studentOriginalDisplay, solutionMarkdowns,
   initialFact, spoilerVisible, onSpoilerVisibleChange, baseUrl = '', onCorrectionSaved,
 }: KernelCorrectionWorkspaceProps) {
   const queryClient = useContext(QueryClientContext);
-  const qType = meta.questionType;
-  const fillBlankCount = releasedAnswers?.kind === 'fill' ? Math.max(1, releasedAnswers.blanks.length) : 1;
+  const redoSpec = useMemo(
+    () => resolveCorrectionRedoSpec(meta.questionType, meta.options.length, releasedAnswers),
+    [meta.options.length, meta.questionType, releasedAnswers],
+  );
 
   const [choicePicked, setChoicePicked] = useState<number | null>(null);
   const [multiPicked, setMultiPicked] = useState<Set<number>>(() => new Set());
   const [judgePicked, setJudgePicked] = useState<boolean | null>(null);
-  const [fillInputs, setFillInputs] = useState<string[]>(() => Array.from({ length: fillBlankCount }, () => ''));
+  const [fillInputs, setFillInputs] = useState<string[]>(() => Array.from({ length: redoSpec.blankCount }, () => ''));
   const [redoResult, setRedoResult] = useState<'correct' | 'incorrect' | null>(null);
 
   const engineRef = useRef<InkEngine | null>(null);
@@ -282,11 +244,6 @@ export function KernelCorrectionWorkspace({
     return () => ac.abort();
   }, [baseUrl, historyData, historyOpen, questionId]);
 
-  const isChoice = qType === 'choice' || qType === 'single-choice';
-  const isMulti = qType === 'multi' || qType === 'multi-choice' || qType === 'multiple-choice';
-  const isJudge = qType === 'judge' || qType === 'true-false';
-  const isFill = qType === 'fill';
-  const isObjectiveRedoSupported = (isChoice && meta.options.length > 0) || (isMulti && meta.options.length > 0) || isJudge || isFill;
   const initialAtrament = useMemo(() => noteDocToAtrament(padDoc), []);
 
   return (
@@ -310,11 +267,11 @@ export function KernelCorrectionWorkspace({
         </div>
       ) : null}
 
-      {isObjectiveRedoSupported ? (
+      {redoSpec.widget !== 'none' ? (
         <div className="space-y-2.5 rounded-lg border border-[var(--border-hairline)] p-3">
           <div className="font-semibold text-foreground">干净重做自测（不覆盖原卷提交记录）</div>
 
-          {isChoice ? (
+          {redoSpec.widget === 'single_option' ? (
             <div role="radiogroup" aria-label="订正重选单选项" className="space-y-1.5">
               {meta.options.map((optText, idx) => {
                 const active = choicePicked === idx;
@@ -328,7 +285,7 @@ export function KernelCorrectionWorkspace({
             </div>
           ) : null}
 
-          {isMulti ? (
+          {redoSpec.widget === 'multi_option' ? (
             <div role="group" aria-label="订正重选多选项" className="space-y-1.5">
               {meta.options.map((optText, idx) => {
                 const active = multiPicked.has(idx);
@@ -343,7 +300,7 @@ export function KernelCorrectionWorkspace({
             </div>
           ) : null}
 
-          {isJudge ? (
+          {redoSpec.widget === 'boolean_judge' ? (
             <div role="group" aria-label="订正重选判断项" className="flex gap-2">
               {([[true, '正确'], [false, '错误']] as const).map(([val, label]) => (
                 <button key={String(val)} type="button" aria-pressed={judgePicked === val} onClick={() => { setJudgePicked(val); setRedoResult(null); }}
@@ -354,7 +311,7 @@ export function KernelCorrectionWorkspace({
             </div>
           ) : null}
 
-          {isFill ? (
+          {redoSpec.widget === 'blank_inputs' ? (
             <div className="space-y-2">
               {fillInputs.map((val, idx) => (
                 <input key={idx} type="text" value={val} aria-label={`订正填空第 ${idx + 1} 空`} placeholder={`输入第 ${idx + 1} 空重做答案…`}
@@ -366,7 +323,12 @@ export function KernelCorrectionWorkspace({
 
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
             <Button type="button" size="sm" className="min-h-11 px-3.5 text-xs font-semibold"
-              onClick={() => { const res = checkObjectiveRedo(qType, releasedAnswers, fallbackAnswerText, choicePicked, multiPicked, judgePicked, fillInputs); if (res !== null) setRedoResult(res ? 'correct' : 'incorrect'); }}>
+              onClick={() => {
+                const res = evaluateCorrectionRedo(redoSpec.widget, releasedAnswers, fallbackAnswerText, {
+                  choicePicked, multiPicked, judgePicked, fillInputs,
+                });
+                if (res !== null) setRedoResult(res ? 'correct' : 'incorrect');
+              }}>
               核对重做答案
             </Button>
             {redoResult === 'correct' ? <span role="status" className="font-semibold text-[var(--status-success-fg)]">订正重做正确！</span> : null}
