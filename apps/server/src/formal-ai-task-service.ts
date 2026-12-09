@@ -3,81 +3,43 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import type { ActorContext, ActorOpaqueId } from '@learning-kernel/core';
 import {
-  AI_TASK_ALLOWED_ACTIONS,
-  AI_TASK_QUEUE_BUCKETS,
-  AI_TURNS_MAX,
-  aiFactSchema,
-  aiMessageSchema,
-  aiStatusDataSchema,
-  aiTaskCreateRequestSchema,
-  aiTaskDetailDataSchema,
-  aiTaskFollowupDataSchema,
-  aiTaskFollowupRequestSchema,
-  aiTaskPublicSchema,
-  aiTaskUpdatePendingRequestSchema,
-  type AiConnectionPublic,
-  type AiFact,
-  type AiMessage,
-  type AiStatusData,
-  type AiTaskCreateRequest,
-  type AiTaskDetailData,
-  type AiTaskFollowupData,
-  type AiTaskFollowupRequest,
-  type AiTaskPublic,
+  AI_TASK_ALLOWED_ACTIONS, AI_TASK_QUEUE_BUCKETS, AI_TURNS_MAX, aiFactSchema,
+  aiMaterialBatchUploadRequestSchema, aiMaterialUploadReceiptDataSchema, aiMessageSchema,
+  aiStatusDataSchema, aiTaskCreateRequestSchema, aiTaskDetailDataSchema, aiTaskFollowupDataSchema,
+  aiTaskFollowupRequestSchema, aiTaskPublicSchema, aiTaskUpdatePendingRequestSchema,
+  type AiConnectionPublic, type AiFact, type AiMaterialBatchUploadRequest, type AiMaterialUploadReceiptData,
+  type AiMessage, type AiStatusData, type AiTaskCreateRequest, type AiTaskDetailData,
+  type AiTaskFollowupData, type AiTaskFollowupRequest, type AiTaskPublic,
 } from '@tutor/contract';
 import {
-  claimFormalAiMcpTaskUnlocked,
-  consumeFormalAiInappTask,
-  createFormalAiShareTicketUnlocked,
-  getFormalAiShareStatusUnlocked,
-  listFormalAiMcpTasksUnlocked,
-  openFormalAiShareTicket,
-  revokeFormalAiShareTicketsUnlocked,
-  submitFormalAiMcpReplyUnlocked,
+  claimFormalAiMcpTaskUnlocked, consumeFormalAiInappTask, createFormalAiShareTicketUnlocked,
+  getFormalAiShareStatusUnlocked, listFormalAiMcpTasksUnlocked, openFormalAiShareTicket,
+  revokeFormalAiShareTicketsUnlocked, submitFormalAiMcpReplyUnlocked,
 } from './formal-ai-task-channels.js';
 import {
-  allowedActionsForChannel,
-  assembleFormalAiContextSnapshot,
-  configuredChannelBaseUrl,
-  contextVersionOf,
-  FormalAiTaskError,
-  formalAiTaskRecordSchema,
-  isConnectionReady,
-  projectExpiredMcpLease,
-  readFormalAiCurrentTaskPolicy,
-  requireUsableMode,
-  transcriptId,
-  type FormalAiMcpClaimView,
-  type FormalAiMcpListData,
-  type FormalAiMcpReplyResult,
-  type FormalAiMcpSubmitReplyInput,
-  type FormalAiQueueAction,
-  type FormalAiTaskErrorCode,
-  type FormalAiTaskLockingRepo,
-  type FormalAiTaskRecord,
-  type FormalAiTaskServiceDeps,
-  type FormalAiTaskUnlockedRepo,
-  type FormalAiTaskUpdatePendingInput,
+  allowedActionsForChannel, assembleFormalAiContextSnapshot, configuredChannelBaseUrl,
+  contextVersionOf, FormalAiTaskError, formalAiTaskRecordSchema, isConnectionReady,
+  projectExpiredMcpLease, readFormalAiCurrentTaskPolicy, requireUsableMode,
+  resolveFormalAiBlobDir, transcriptId, type FormalAiMcpClaimView, type FormalAiMcpListData,
+  type FormalAiMcpReplyResult, type FormalAiMcpSubmitReplyInput, type FormalAiQueueAction,
+  type FormalAiTaskErrorCode, type FormalAiTaskLockingRepo, type FormalAiTaskRecord,
+  type FormalAiTaskServiceDeps, type FormalAiTaskUnlockedRepo, type FormalAiTaskUpdatePendingInput,
 } from './formal-ai-task-context.js';
+import { readFormalAiTaskMaterialBytes, storeFormalAiTaskMaterials } from './formal-ai-task-materials.js';
 
 export {
-  FormalAiTaskError,
-  formalAiTaskRecordSchema,
-  type FormalAiMcpClaimView,
-  type FormalAiMcpListData,
-  type FormalAiMcpReplyResult,
-  type FormalAiMcpSubmitReplyInput,
-  type FormalAiQueueAction,
-  type FormalAiTaskErrorCode,
-  type FormalAiTaskRecord,
-  type FormalAiTaskServiceDeps,
+  FormalAiTaskError, formalAiTaskRecordSchema, type FormalAiMcpClaimView, type FormalAiMcpListData,
+  type FormalAiMcpReplyResult, type FormalAiMcpSubmitReplyInput, type FormalAiQueueAction,
+  type FormalAiTaskErrorCode, type FormalAiTaskRecord, type FormalAiTaskServiceDeps,
   type FormalAiTaskUpdatePendingInput,
 } from './formal-ai-task-context.js';
 
+const MATERIAL_WAIT_TIMEOUT_MS = 15_000;
 const heldLockKeys = new AsyncLocalStorage<ReadonlySet<string>>();
 
 export class FormalAiTaskService {
   private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly materialWaitTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly unlockedRepo: FormalAiTaskUnlockedRepo;
   private readonly lockingRepo: FormalAiTaskLockingRepo;
 
@@ -110,6 +72,60 @@ export class FormalAiTaskService {
 
   private isLocked(actor: ActorContext): boolean {
     return this.locks.has(this.lockKey(actor));
+  }
+
+  private isAwaitingMaterials(record: FormalAiTaskRecord, nowIso = this.deps.clock.nowIso()): boolean {
+    return Boolean(
+      record.awaitingMaterialsUntil !== null &&
+        record.awaitingMaterialsUntil !== undefined &&
+        Date.parse(record.awaitingMaterialsUntil) > Date.parse(nowIso),
+    );
+  }
+
+  private clearMaterialWaitTimer(taskId: string): void {
+    const existing = this.materialWaitTimers.get(taskId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.materialWaitTimers.delete(taskId);
+    }
+  }
+
+  private notifyWakeWorker(): void {
+    heldLockKeys.exit(() => {
+      this.deps.wakeWorker?.();
+    });
+  }
+
+  private scheduleMaterialWaitTimer(taskId: string, delayMs = MATERIAL_WAIT_TIMEOUT_MS): void {
+    this.clearMaterialWaitTimer(taskId);
+    heldLockKeys.exit(() => {
+      const timer = setTimeout(() => {
+        this.materialWaitTimers.delete(taskId);
+        this.notifyWakeWorker();
+      }, delayMs);
+      timer.unref?.();
+      this.materialWaitTimers.set(taskId, timer);
+    });
+  }
+
+  private wakeIfMaterialWaitExpired(records: readonly FormalAiTaskRecord[], nowIso: string): void {
+    let shouldWake = false;
+    const nowMs = Date.parse(nowIso);
+    for (const record of records) {
+      if (
+        record.task.channel === 'inapp' &&
+        record.task.status === 'created' &&
+        record.awaitingMaterialsUntil !== null &&
+        record.awaitingMaterialsUntil !== undefined &&
+        Date.parse(record.awaitingMaterialsUntil) <= nowMs
+      ) {
+        this.clearMaterialWaitTimer(record.task.id);
+        shouldWake = true;
+      }
+    }
+    if (shouldWake) {
+      this.notifyWakeWorker();
+    }
   }
 
   private async exclusive<T>(
@@ -180,8 +196,10 @@ export class FormalAiTaskService {
 
   reconcileExpiredLeases(actor: ActorContext): void {
     const nowIso = this.deps.clock.nowIso();
+    const rawRecords = this.readRawRecords(actor);
+    this.wakeIfMaterialWaitExpired(rawRecords, nowIso);
     const expiredRecords: FormalAiTaskRecord[] = [];
-    for (const raw of this.readRawRecords(actor)) {
+    for (const raw of rawRecords) {
       const projected = projectExpiredMcpLease(raw, nowIso);
       if (projected.changed) expiredRecords.push(projected.record);
     }
@@ -220,6 +238,7 @@ export class FormalAiTaskService {
       return projected.record;
     });
     if (sawExpired && locked) this.scheduleDeferredLeaseSweep(actor);
+    this.wakeIfMaterialWaitExpired(result, nowIso);
     return result;
   }
 
@@ -263,8 +282,15 @@ export class FormalAiTaskService {
     } else if (!this.deps.cognitiveStore.updateChatTranscript(row)) {
       throw new FormalAiTaskError('AI_TASK_CONFLICT', '任务已更新，请刷新后重试。', 409);
     }
-    if (record.task.channel === 'inapp' && record.task.status === 'created') {
-      this.deps.wakeWorker?.();
+    if (record.task.status !== 'created' || record.awaitingMaterialsUntil === null) {
+      this.clearMaterialWaitTimer(record.task.id);
+    }
+    if (
+      record.task.channel === 'inapp' &&
+      record.task.status === 'created' &&
+      !this.isAwaitingMaterials(record)
+    ) {
+      this.notifyWakeWorker();
     }
   }
 
@@ -700,6 +726,7 @@ export class FormalAiTaskService {
     if (!record) {
       throw new FormalAiTaskError('NOT_FOUND', 'AI 任务不存在。', 404);
     }
+    this.wakeIfMaterialWaitExpired([record], this.deps.clock.nowIso());
     if (record.messages.some((message) => message.role === 'assistant')) {
       const { resolution } = await readFormalAiCurrentTaskPolicy(this.deps, actor, record.task);
       requireUsableMode(resolution, record.task.modeAtSend);
@@ -708,6 +735,86 @@ export class FormalAiTaskService {
       task: record.task,
       messages: record.messages,
       facts: record.facts,
+    });
+  }
+
+  async uploadMaterials(
+    actor: ActorContext,
+    taskId: string,
+    input: AiMaterialBatchUploadRequest,
+    blobDir?: string,
+  ): Promise<AiMaterialUploadReceiptData> {
+    const parsedTaskId = z.uuid().safeParse(taskId);
+    const parsed = aiMaterialBatchUploadRequestSchema.safeParse(input);
+    if (!parsedTaskId.success || !parsed.success) {
+      throw new FormalAiTaskError(
+        'VALIDATION_ERROR',
+        parsed.success ? '任务 ID 无效。' : parsed.error.issues[0]?.message ?? '材料上传参数无效。',
+        400,
+      );
+    }
+    return this.exclusive(actor, async () => {
+      const raw = this.readRawRecord(actor, parsedTaskId.data);
+      if (!raw) throw new FormalAiTaskError('NOT_FOUND', 'AI 任务不存在。', 404);
+      const record = this.reconcileRecordInLock(actor, raw);
+      if (record.task.archivedAt !== null || record.task.status !== 'created') {
+        throw new FormalAiTaskError('AI_TASK_CONFLICT', '当前任务状态不允许上传材料。', 409);
+      }
+      if (record.task.materials.length > 0) {
+        throw new FormalAiTaskError('AI_TASK_CONFLICT', '该任务材料已定稿，不可重复覆盖。', 409);
+      }
+      const stored =
+        parsed.data.items.length === 0
+          ? { publicMaterials: [], internalMaterials: [], totalBytes: 0 }
+          : storeFormalAiTaskMaterials({
+              blobDir: resolveFormalAiBlobDir(this.deps, blobDir),
+              namespaceId: actor.namespaceId,
+              taskId: record.task.id,
+              items: parsed.data.items,
+            });
+      this.clearMaterialWaitTimer(record.task.id);
+      const nowIso = this.deps.clock.nowIso();
+      const task = aiTaskPublicSchema.parse({
+        ...record.task,
+        materials: [...stored.publicMaterials],
+        updatedAt: nowIso,
+      });
+      const next = formalAiTaskRecordSchema.parse({
+        ...record,
+        task,
+        awaitingMaterialsUntil: null,
+        internalMaterials: [...stored.internalMaterials],
+      });
+      this.persistRecord(actor, next);
+      return aiMaterialUploadReceiptDataSchema.parse({
+        materials: task.materials,
+        totalBytes: stored.totalBytes,
+      });
+    });
+  }
+
+  readTaskMaterialPng(
+    actor: ActorContext,
+    taskId: string,
+    materialIdOrFile: string,
+    blobDir?: string,
+  ): Buffer | null {
+    const parsedTaskId = z.uuid().safeParse(taskId);
+    if (!parsedTaskId.success) return null;
+    const record = this.readRawRecord(actor, parsedTaskId.data);
+    if (!record) return null;
+    let targetBlobDir: string;
+    try {
+      targetBlobDir = resolveFormalAiBlobDir(this.deps, blobDir);
+    } catch {
+      return null;
+    }
+    return readFormalAiTaskMaterialBytes({
+      blobDir: targetBlobDir,
+      namespaceId: actor.namespaceId,
+      taskId: record.task.id,
+      materialIdOrFile,
+      allowedMaterials: record.task.materials,
     });
   }
 
@@ -793,6 +900,12 @@ export class FormalAiTaskService {
           serverTs: snapshotAt,
         }),
       ];
+      const wantsMaterials =
+        request.materials.annotation || request.materials.draft || request.materials.formalInk;
+      const awaitingMaterialsUntil =
+        request.channel === 'inapp' && wantsMaterials
+          ? new Date(Date.parse(snapshotAt) + MATERIAL_WAIT_TIMEOUT_MS).toISOString()
+          : null;
       const record = formalAiTaskRecordSchema.parse({
         kind: 'formal_ai_task',
         schemaVersion: 1,
@@ -801,8 +914,12 @@ export class FormalAiTaskService {
         contextSnapshot,
         messages,
         facts,
+        ...(awaitingMaterialsUntil !== null ? { awaitingMaterialsUntil } : {}),
       });
       this.persistRecord(actor, record, originErasureSeq);
+      if (awaitingMaterialsUntil !== null) {
+        this.scheduleMaterialWaitTimer(id, MATERIAL_WAIT_TIMEOUT_MS);
+      }
       return task;
     });
   }

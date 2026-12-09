@@ -1,6 +1,8 @@
 import type { ActorContext, ActorOpaqueId } from '@learning-kernel/core';
 import {
   AI_TASK_QUEUE_BUCKETS,
+  aiMaterialBatchUploadRequestSchema,
+  aiMaterialUploadReceiptDataSchema,
   aiQueueSummaryDataSchema,
   aiStatusQuerySchema,
   aiTaskCreateRequestSchema,
@@ -27,6 +29,8 @@ import {
 import { ensureStudentAiSchema, listDecryptedStudentAiConnections } from './student-ai-connection-service.js';
 import { readStudentLearning } from './student-learning-reads.js';
 import type { MountStudentPortalDeps, StudentAiEnv } from './student-portal-types.js';
+
+const AI_MATERIAL_JSON_MAX_BYTES = 12 * 1024 * 1024;
 
 type OptionalOriginDeps = Partial<
   Pick<MountStudentPortalDeps, 'handle' | 'authorizeLearningRead' | 'formalAiTasks' | 'clock'>
@@ -68,6 +72,67 @@ const lessonAttemptSourceRowSchema = z.object({
 
 const legacyOpaqueId = z.custom<ActorOpaqueId>((value) => typeof value === 'string');
 const taskEnvelope = z.object({ task: aiTaskPublicSchema });
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 单题 AI 材料批量上传路由专用 12MiB 有界流式 JSON 读取器：
+ * 直接读取 c.req.raw，容纳 <= 8MiB 原始 PNG 转 Base64 后的合法载荷，同时流式熔断超 12MiB 请求。
+ */
+async function readAiMaterialJsonBounded(
+  req: Request,
+): Promise<
+  | { readonly ok: true; readonly data: Record<string, unknown> }
+  | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }
+> {
+  const ct = req.headers.get('content-type') ?? '';
+  if (!ct.toLowerCase().includes('application/json')) {
+    return { ok: false, status: 415, message: 'Content-Type must be application/json.' };
+  }
+  const declaredLen = req.headers.get('content-length');
+  if (declaredLen !== null && declaredLen.trim() !== '') {
+    const parsedLen = Number(declaredLen);
+    if (Number.isFinite(parsedLen) && parsedLen > AI_MATERIAL_JSON_MAX_BYTES) {
+      return { ok: false, status: 413, message: '材料请求体超过 12MiB 上限。' };
+    }
+  }
+  if (!req.body) {
+    return { ok: true, data: {} };
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > AI_MATERIAL_JSON_MAX_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, status: 413, message: '材料请求体超过 12MiB 上限。' };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (totalBytes === 0) {
+    return { ok: true, data: {} };
+  }
+  try {
+    const rawText = Buffer.concat(chunks, totalBytes).toString('utf8');
+    const parsed: unknown = JSON.parse(rawText);
+    if (!isPlainRecord(parsed)) {
+      return { ok: false, status: 400, message: 'Request body must be a JSON object.' };
+    }
+    return { ok: true, data: parsed };
+  } catch {
+    return { ok: false, status: 400, message: 'Invalid JSON body.' };
+  }
+}
 
 function currentNowIso(deps: Partial<Pick<MountStudentPortalDeps, 'clock'>>): string {
   return deps.clock?.nowIso?.() ?? new Date().toISOString();
@@ -411,6 +476,55 @@ async function taskWithBody<T>(
   return taskResponse(c, () => apply(input.data), status);
 }
 
+async function uploadTaskMaterials(
+  c: Context<StudentAiEnv, '/api/student/ai/tasks/:id/materials'>,
+  formalAiTasks: TaskDeps['formalAiTasks'],
+) {
+  const id = z.uuid().safeParse(c.req.param('id'));
+  if (!id.success) {
+    return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '任务 ID 无效。' }, 400);
+  }
+  const body = await readAiMaterialJsonBounded(c.req.raw);
+  if (!body.ok) {
+    return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+  }
+  const input = aiMaterialBatchUploadRequestSchema.safeParse(body.data);
+  if (!input.success) {
+    return c.json(
+      { ok: false, error: 'VALIDATION_ERROR', message: input.error.issues[0]?.message ?? '材料上传参数无效。' },
+      400,
+    );
+  }
+  return taskResponse(c, async () =>
+    aiMaterialUploadReceiptDataSchema.parse(
+      await formalAiTasks.uploadMaterials(c.var.actor, id.data, input.data),
+    ),
+  );
+}
+
+function getTaskMaterialFile(
+  c: Context<StudentAiEnv, '/api/student/ai/tasks/:id/materials/:file'>,
+  formalAiTasks: TaskDeps['formalAiTasks'] | undefined,
+) {
+  const id = z.uuid().safeParse(c.req.param('id'));
+  if (!formalAiTasks || !id.success) {
+    return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
+  }
+  const pngBytes = formalAiTasks.readTaskMaterialPng(c.var.actor, id.data, c.req.param('file'));
+  if (!pngBytes) {
+    return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
+  }
+  return new Response(new Uint8Array(pngBytes), {
+    status: 200,
+    headers: {
+      'Content-Type': 'image/png',
+      'Content-Length': String(pngBytes.byteLength),
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
 async function createShare(c: Context<StudentAiEnv, '/api/student/ai/tasks/:id/share'>, deps: TaskDeps) {
   const { actor } = c.var;
   const { readJsonBounded, getDb, formalAiTasks } = deps;
@@ -477,8 +591,11 @@ export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Conte
       201,
     ),
   );
+  app.post('/api/student/ai/tasks/:id/materials', requireStudent, requireFormalTasks, (c) =>
+    uploadTaskMaterials(c, formalAiTasks),
+  );
   app.get('/api/student/ai/tasks/:id/materials/:file', requireStudent, (c) =>
-    c.json({ ok: false, error: 'NOT_FOUND', message: '当前版本不托管单题任务材料快照。' }, 404),
+    getTaskMaterialFile(c, formalAiTasks),
   );
   app.get('/api/student/ai/tasks/:id', requireStudent, requireFormalTasks, (c) => {
     const id = z.uuid().safeParse(c.req.param('id'));

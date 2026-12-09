@@ -2,10 +2,12 @@ import { z } from "zod";
 import { questionRevisionIdSchema } from "./attempt-submission.ts";
 import {
   AI_BATCH_MAX_QUESTIONS,
+  AI_MATERIAL_MAX_COUNT,
   AI_QUESTION_MAX_CHARS,
   AI_SHARE_MAX_VALID_HOURS,
   aiChannelSchema,
   aiFactSchema,
+  aiMaterialKindSchema,
   aiMessageSchema,
   aiTaskMaterialSchema,
   aiTaskPublicSchema,
@@ -175,6 +177,31 @@ export const aiQueueSummaryDataSchema = z
   })
   .strict();
 export type AiQueueSummaryData = z.infer<typeof aiQueueSummaryDataSchema>;
+
+export const aiMaterialBatchUploadItemSchema = z
+  .object({
+    kind: aiMaterialKindSchema,
+    pageIndex: z.number().int().min(0).max(11),
+    pixelWidth: z.number().int().positive(),
+    pixelHeight: z.number().int().positive(),
+    pngBase64: z.string().min(1),
+  })
+  .strict();
+export type AiMaterialBatchUploadItem = z.infer<
+  typeof aiMaterialBatchUploadItemSchema
+>;
+
+export const aiMaterialBatchUploadRequestSchema = z
+  .object({
+    items: z
+      .array(aiMaterialBatchUploadItemSchema)
+      .max(AI_MATERIAL_MAX_COUNT),
+    finalize: z.literal(true),
+  })
+  .strict();
+export type AiMaterialBatchUploadRequest = z.infer<
+  typeof aiMaterialBatchUploadRequestSchema
+>;
 
 export const aiMaterialUploadReceiptDataSchema = z
   .object({

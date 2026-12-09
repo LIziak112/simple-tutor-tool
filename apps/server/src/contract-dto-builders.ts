@@ -551,10 +551,18 @@ export async function buildTeacherAttemptCards(handle: RestartableOwnClassKernel
   return data;
 }
 
-export async function buildTeacherAttemptDetail(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, runId: string) {
+export async function buildTeacherAttemptDetail(
+  handle: RestartableOwnClassKernel,
+  db: Database.Database,
+  actor: ActorContext,
+  runId: string,
+  cognitiveStore?: SqliteCognitiveStore,
+) {
   const proj = await projectNamespaceRuns(handle, db, actor);
   const a = proj.attempts.find(r => r.runId === runId || runIdToUuid(r.runId) === runId);
   if (!a) return null;
+  const attemptId = runIdToUuid(a.runId);
+  const aiHelpKeys = loadStudentAiHelpKeys(handle, cognitiveStore, actor.namespaceId, a.studentId);
   const questions = await Promise.all(a.questions.map(async (q, index) => {
     const scope = { namespaceId: actor.namespaceId, runId: a.runId, nodeId: q.nodeId };
     const evidence = await readSubmittedEvidence(handle, db, scope, q.delivery);
@@ -563,6 +571,7 @@ export async function buildTeacherAttemptDetail(handle: RestartableOwnClassKerne
     const finalCorrect = !submitted ? null : teacherMark !== null ? teacherMark === 'correct'
       : q.question?.gradingPolicy === 'reference_self' ? autoCorrect : q.outcome === undefined ? null : q.outcome === 'correct';
     return { questionId: q.nodeId,
+      hasAiHelp: aiHelpKeys.has(`${attemptId}:${q.nodeId}`),
       ...(a.specId.startsWith('v2_frozen_') && q.questionOrigin ? { frozenSourceRevision: q.questionOrigin.revision } : {}),
       responseId: submitted && q.delivery ? runIdToUuid(q.delivery.factId) : null,
       ...(q.question && q.questionRevisionId ? { publicQuestion: { ...q.question, questionRevisionId: q.questionRevisionId } } : {}),
@@ -578,7 +587,7 @@ export async function buildTeacherAttemptDetail(handle: RestartableOwnClassKerne
       ...(submitted ? releasedAssets(q) : {}),
     };
   }));
-  const data = { ...a.source, runId: a.runId, attemptId: runIdToUuid(a.runId), studentId: publicStudentId(a.studentId), studentName: a.studentName,
+  const data = { ...a.source, runId: a.runId, attemptId, studentId: publicStudentId(a.studentId), studentName: a.studentName,
     status: a.status, scoreAuto: a.scoreAuto, scoreFinal: a.status === 'graded' ? a.score : null, correctCount: a.correctCount,
     wrongCount: a.wrongCount, notDoneCount: a.unansweredCount, pendingCount: a.pendingCount, selfReviewPendingCount: a.selfReviewPendingCount,
     startedAt: a.createdAt, submittedAt: a.submittedAt, activeSec: a.activeSec, time: a.time, resultCounts: resultCounts(a), questions };
