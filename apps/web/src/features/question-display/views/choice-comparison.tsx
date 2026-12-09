@@ -18,12 +18,14 @@ export function OptionComparisonList({
   correct,
   variant,
   released = true,
+  optionAnchorOf,
 }: {
   options: readonly PublicOption[];
   picked: readonly number[];
   correct: readonly number[];
   variant: OptionComparisonVariant;
   released?: boolean;
+  optionAnchorOf?: ((index: number) => string | undefined) | undefined;
 }) {
   const hasCorrectRef = released && correct.length > 0;
   return (
@@ -37,6 +39,7 @@ export function OptionComparisonList({
         return (
           <li
             key={option.key}
+            data-question-ink-anchor={optionAnchorOf?.(option.index)}
             className={cn(
               "flex min-h-11 items-start gap-2 rounded-lg border px-3 py-2 text-sm",
               variant === "student" && "flex-wrap",

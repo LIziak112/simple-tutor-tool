@@ -3,6 +3,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -398,11 +399,12 @@ export function PaperEditor({
     paperHeightLogical ?? internalLogicalHeight,
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = hostRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
+    if (!el) return;
     const measure = () => setHostWidth(el.clientWidth);
     measure();
+    if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();

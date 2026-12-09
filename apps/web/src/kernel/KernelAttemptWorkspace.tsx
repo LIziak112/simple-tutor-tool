@@ -219,7 +219,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const snapshotRef = useRef({ readOnly, draftReady, spec: p.spec, publicItems: p.publicItems, projection, drafts, submission, flagged: flags.flagged });
   snapshotRef.current = { readOnly, draftReady, spec: p.spec, publicItems: p.publicItems, projection, drafts, submission, flagged: flags.flagged };
 
-  const selectAndFocusNode = useCallback((nextNodeId: NodeId) => {
+  const activateNodeInPlace = useCallback((nextNodeId: NodeId) => {
     setActiveNodeId((prev) => {
       if (prev && prev !== nextNodeId && !snapshotRef.current.readOnly) {
         void snapshotRef.current.drafts.cloudDrafts.flush(prev);
@@ -227,10 +227,14 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
       }
       return nextNodeId;
     });
+  }, []);
+
+  const selectAndFocusNode = useCallback((nextNodeId: NodeId) => {
+    activateNodeInPlace(nextNodeId);
     if (layoutMode === 'list' && typeof document !== 'undefined') {
       requestAnimationFrame(() => { document.getElementById(`node-${nextNodeId}`)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }); });
     }
-  }, [layoutMode]);
+  }, [activateNodeInPlace, layoutMode]);
 
   const workspaceDrafts = useMemo<KernelDraftJournalController>(() => ({
     ...drafts,
@@ -416,7 +420,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   };
   const shared: KernelWorkspaceSharedProps = {
     runId: p.runId, localScope: p.localScope, readOnly, view, publicItems: p.publicItems, client: p.client, focusedNodeId: focusedSpec?.nodeId,
-    onSelectNode: selectAndFocusNode, toolMode, toolController, effectivePlacement, companionDrafts,
+    onSelectNode: activateNodeInPlace, toolMode, toolController, effectivePlacement, companionDrafts,
     drafts: workspaceDrafts, pendingKeys: submission.pendingKeys, scratchFlushers: submission.scratchFlushers, submittedEvidence,
     orderingMap: orderingReferences.success ? orderingReferences.data : undefined, reviewMap: reviewData.success ? reviewData.data : undefined,
     onSaveOrderingReview: submission.saveOrderingReview, onSubmitOrAmendNode: submission.handleSubmitOrAmendNode, onRequestHint: submission.handleRequestHint,
@@ -535,7 +539,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
             onAskTutor={({ selectedText, questionId }) => {
               const targetNode = questionId && KERNEL_ID_PATTERN.test(questionId) ? (questionId as NodeId) : (activeNodeId ?? p.spec.nodes[0]?.nodeId);
               if (!targetNode) return;
-              selectAndFocusNode(targetNode); setQuotedExcerpt({ nodeId: targetNode, text: selectedText });
+              activateNodeInPlace(targetNode); setQuotedExcerpt({ nodeId: targetNode, text: selectedText });
               companionSeqRef.current += 1;
               setCompanionDrafts((prev) => ({ ...prev, [targetNode]: { text: `> ${selectedText.slice(0, 280)}\n\n针对这段题面内容，我想请教：`, seq: companionSeqRef.current } }));
               toolController.activate(targetNode, 'ownclass.ai_companion');

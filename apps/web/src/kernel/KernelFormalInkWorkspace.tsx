@@ -1,6 +1,5 @@
 import {
   INK_LOGICAL_WIDTH,
-  INK_MAX_DELETED_POINTS,
   type InkDeletedStroke,
   type InkDoc,
   type InkStroke,
@@ -8,12 +7,22 @@ import {
   type NoteBackground,
 } from '@tutor/contract';
 import { ChevronDown, ChevronUp } from 'lucide-react';
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
-import type { InkEngine } from '@/features/ink/engine/ink-engine';
-import { MAX_PAPER_HEIGHT_LOGICAL, PaperEditor } from '@/features/ink/PaperEditor';
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { InkPenColor, InkPenSize } from '@/features/ink/engine/ink-engine';
+import {
+  INK_HIGHLIGHTER,
+  INK_PEN_COLORS,
+  INK_PEN_SIZES,
+} from '@/features/ink/engine/types';
+import { useInkProfileSelection } from '@/features/ink/ink-profile-store';
+import { MAX_PAPER_HEIGHT_LOGICAL } from '@/features/ink/PaperEditor';
 import { PaperPresentation } from '@/features/ink/PaperPresentation';
+import { type PaperActiveTool, PaperToolbar } from '@/features/ink/PaperToolbar';
+import { KernelInkPad, type KernelInkPadController } from './KernelInkPad.js';
 
 const DEFAULT_FORMAL_PAPER_HEIGHT_LOGICAL = 640;
+const FORMAL_GROW_TRIGGER_LOGICAL = 120;
+const FORMAL_GROW_STEP_LOGICAL = 400;
 const FORMAL_HEIGHT_KEY_PREFIX = 'ownclass:formal-ink-height:v1:';
 const FORMAL_BG_KEY = 'ownclass:formal-ink-bg:v1';
 
@@ -122,9 +131,30 @@ function inferLogicalHeightFromStrokes(doc: KernelInkDoc | undefined): number {
       if (pt.y > maxY) maxY = pt.y;
     }
   }
-  return maxY > 0
-    ? Math.min(MAX_PAPER_HEIGHT_LOGICAL, Math.max(DEFAULT_FORMAL_PAPER_HEIGHT_LOGICAL, Math.ceil(maxY + 160)))
-    : DEFAULT_FORMAL_PAPER_HEIGHT_LOGICAL;
+  if (maxY <= DEFAULT_FORMAL_PAPER_HEIGHT_LOGICAL - FORMAL_GROW_TRIGGER_LOGICAL) {
+    return DEFAULT_FORMAL_PAPER_HEIGHT_LOGICAL;
+  }
+  return Math.min(
+    MAX_PAPER_HEIGHT_LOGICAL,
+    Math.max(DEFAULT_FORMAL_PAPER_HEIGHT_LOGICAL + FORMAL_GROW_STEP_LOGICAL, Math.ceil(maxY + FORMAL_GROW_STEP_LOGICAL)),
+  );
+}
+
+function computeKernelInkAutoGrowHeight(doc: KernelInkDoc, currentHeight: number): number {
+  if (currentHeight >= MAX_PAPER_HEIGHT_LOGICAL) return MAX_PAPER_HEIGHT_LOGICAL;
+  const lastActive = [...doc.strokes].reverse().find((s) => !s.deleted && s.points.length > 0);
+  if (!lastActive) return currentHeight;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const pt of lastActive.points) {
+    if (pt.y > maxY) maxY = pt.y;
+  }
+  if (!Number.isFinite(maxY) || maxY < currentHeight - FORMAL_GROW_TRIGGER_LOGICAL) {
+    return currentHeight;
+  }
+  return Math.min(
+    MAX_PAPER_HEIGHT_LOGICAL,
+    Math.max(currentHeight + FORMAL_GROW_STEP_LOGICAL, Math.ceil(maxY + FORMAL_GROW_STEP_LOGICAL)),
+  );
 }
 
 function readStoredPaperHeight(draftKey: string, doc: KernelInkDoc | undefined): number {
@@ -153,13 +183,6 @@ function readStoredBackground(): NoteBackground {
   return 'grid';
 }
 
-function docSignature(doc: KernelInkDoc | undefined): string {
-  if (!doc || doc.strokes.length === 0) return '';
-  return JSON.stringify(
-    doc.strokes.map((s) => [s.strokeId, Boolean(s.deleted), s.points.length]),
-  );
-}
-
 export interface KernelFormalInkWorkspaceProps {
   readonly draftKey: string;
   readonly inputEnabled: boolean;
@@ -175,8 +198,8 @@ export interface KernelFormalInkWorkspaceProps {
 /**
  * 正式手写答题区工作台：
  * - 对含 `ownclass.ink` 槽位的可写解答题默认展开，开启题干圈画或演算纸时绝不自动隐藏；
- * - 支持带顶部可折叠题干对照的全屏沉浸书写弹层（复用零 transform 的 PaperPresentation）；
- * - 笔迹与纸高变更实时同步至 `slotId__ink` 草稿通道（根治刷新丢未交手写稿隐患 K3）。
+ * - 底层由 `@ownclass/ink-kit` (`KernelInkPad` + `deferEraseUntilPointerUp: true`) 驱动，确保刷新前后与橡皮擦取消（PR #214）像素严格一致；
+ * - 顶栏挂载完整 `PaperToolbar`（粗细/多色/荧光笔/橡皮/清空二次确认/手指书写/纸纹切换/+加一页/全屏书写）。
  */
 export function KernelFormalInkWorkspace({
   draftKey,
@@ -189,39 +212,63 @@ export function KernelFormalInkWorkspace({
   onExpandedChange,
   label = '正式手写答题纸',
 }: KernelFormalInkWorkspaceProps) {
-  const engineRef = useRef<InkEngine | null>(null);
+  const profile = useInkProfileSelection();
+  const controllerRef = useRef<KernelInkPadController | null>(null);
   const [uncontrolledExpanded, setUncontrolledExpanded] = useState(defaultExpanded);
   const isExpanded = controlledExpanded ?? uncontrolledExpanded;
   const [fullscreen, setFullscreen] = useState(false);
   const [background, setBackground] = useState<NoteBackground>(readStoredBackground);
+  const [tool, setTool] = useState<PaperActiveTool>('pen');
+  const [color, setColor] = useState<InkPenColor>(profile.config.color);
+  const [size, setSize] = useState<InkPenSize>(profile.config.size);
+  const [history, setHistory] = useState({ canUndo: false, canRedo: false });
   const [paperHeightLogical, setPaperHeightLogical] = useState<number>(() =>
     readStoredPaperHeight(draftKey, initial),
   );
-
-  const initialAtrament = useMemo(() => kernelInkDocToAtramentDoc(initial), [initial]);
-  const lastEmittedSigRef = useRef<string>(docSignature(initial));
   const latestKernelDocRef = useRef<KernelInkDoc>(
     initial ?? { engine: 'ink-kit', logicalWidth: 1000, strokes: [] },
   );
+
+  useEffect(() => {
+    setColor(profile.config.color);
+    setSize(profile.config.size);
+  }, [profile.config]);
 
   useEffect(() => {
     setPaperHeightLogical(readStoredPaperHeight(draftKey, initial));
   }, [draftKey]);
 
   useEffect(() => {
-    const incomingSig = docSignature(initial);
-    if (incomingSig === lastEmittedSigRef.current) return;
-    lastEmittedSigRef.current = incomingSig;
-    const nextKernel = initial ?? { engine: 'ink-kit', logicalWidth: 1000, strokes: [] };
-    latestKernelDocRef.current = nextKernel;
-    engineRef.current?.load(kernelInkDocToAtramentDoc(initial));
+    if (!initial) return;
+    latestKernelDocRef.current = initial;
     const inferred = inferLogicalHeightFromStrokes(initial);
     setPaperHeightLogical((cur) => Math.max(cur, inferred));
   }, [initial]);
 
+  useLayoutEffect(() => {
+    const ctrl = controllerRef.current;
+    if (!ctrl) return;
+    if (tool === 'highlighter') {
+      ctrl.setToolbar({
+        activeTool: 'highlighter',
+        color: INK_HIGHLIGHTER.color,
+        width: INK_HIGHLIGHTER.weight,
+      });
+    } else if (tool === 'eraser') {
+      ctrl.setToolbar({ activeTool: 'eraser', eraserRadiusPx: 14 });
+    } else {
+      ctrl.setToolbar({
+        activeTool: 'pen',
+        color: INK_PEN_COLORS[color],
+        width: INK_PEN_SIZES[size],
+      });
+    }
+  }, [color, size, tool]);
+
   const activeStrokeCount = (initial ?? latestKernelDocRef.current).strokes.filter(
     (s) => !s.deleted && s.points.length > 0,
   ).length;
+  const effectiveEnabled = inputEnabled && isExpanded;
 
   const toggleExpanded = () => {
     const next = !isExpanded;
@@ -229,7 +276,7 @@ export function KernelFormalInkWorkspace({
     onExpandedChange?.(next);
   };
 
-  const persistHeight = (nextHeight: number) => {
+  const persistHeight = (nextHeight: number, emitChange = true) => {
     const clamped = Math.min(MAX_PAPER_HEIGHT_LOGICAL, Math.max(200, Math.round(nextHeight)));
     setPaperHeightLogical(clamped);
     try {
@@ -237,7 +284,7 @@ export function KernelFormalInkWorkspace({
     } catch {
       // Ignore storage quota errors
     }
-    if (latestKernelDocRef.current.strokes.some((s) => !s.deleted && s.points.length > 0)) {
+    if (emitChange && latestKernelDocRef.current.strokes.some((s) => !s.deleted && s.points.length > 0)) {
       onInkChange?.({ ...latestKernelDocRef.current });
     }
   };
@@ -296,30 +343,57 @@ export function KernelFormalInkWorkspace({
           context={stemPreview}
           onClose={() => setFullscreen(false)}
         >
-          <PaperEditor
-            label={label}
-            initial={initialAtrament}
-            engineRef={engineRef}
-            inputEnabled={inputEnabled && isExpanded}
-            allowFingerWriting
-            background={background}
-            onBackgroundChange={changeBackground}
-            paperHeightLogical={paperHeightLogical}
-            maxPaperHeightLogical={MAX_PAPER_HEIGHT_LOGICAL}
-            onPaperHeightLogicalChange={persistHeight}
-            maxDeletedPoints={INK_MAX_DELETED_POINTS}
-            clearLabel="清空"
-            onClearRequest={() => engineRef.current?.clear()}
-            fullscreen={fullscreen}
-            onToggleFullscreen={() => setFullscreen((cur) => !cur)}
-            onDocChange={(doc, reason) => {
-              if (reason === 'load') return;
-              const converted = atramentDocToKernelInkDoc(doc);
-              latestKernelDocRef.current = converted;
-              lastEmittedSigRef.current = docSignature(converted);
-              onInkChange?.(converted);
-            }}
-          />
+          <div
+            data-slot="paper-editor"
+            data-paper-height-logical={paperHeightLogical}
+            className="flex min-w-0 flex-col gap-2"
+          >
+            <div inert={!effectiveEnabled}>
+              <PaperToolbar
+                label={label}
+                tool={tool}
+                onToolChange={setTool}
+                color={color}
+                onColorChange={setColor}
+                size={size}
+                onSizeChange={setSize}
+                canUndo={history.canUndo}
+                canRedo={history.canRedo}
+                onUndo={() => controllerRef.current?.undo()}
+                onRedo={() => controllerRef.current?.redo()}
+                onClearRequest={() => controllerRef.current?.clear()}
+                clearLabel="清空"
+                disabled={!effectiveEnabled}
+                allowFingerWriting
+                onAddPage={() => persistHeight(paperHeightLogical + FORMAL_GROW_STEP_LOGICAL)}
+                canAddPage={paperHeightLogical < MAX_PAPER_HEIGHT_LOGICAL}
+                background={background}
+                onBackgroundChange={changeBackground}
+                fullscreen={fullscreen}
+                onToggleFullscreen={() => setFullscreen((cur) => !cur)}
+              />
+            </div>
+
+            <KernelInkPad
+              showToolbar={false}
+              canvasAriaLabel={label}
+              inputEnabled={effectiveEnabled}
+              initial={initial}
+              logicalHeight={paperHeightLogical}
+              paperBackground={background}
+              autoAspectHeight
+              controllerRef={controllerRef}
+              onHistoryChange={setHistory}
+              onDocChange={(doc) => {
+                latestKernelDocRef.current = doc;
+                const grown = computeKernelInkAutoGrowHeight(doc, paperHeightLogical);
+                if (grown > paperHeightLogical) {
+                  persistHeight(grown, false);
+                }
+                onInkChange?.(doc);
+              }}
+            />
+          </div>
         </PaperPresentation>
       </div>
     </section>

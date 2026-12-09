@@ -116,7 +116,12 @@ export function createAtramentSurface(
     (doc: InkDoc, reason: InkChangeReason, finish?: QuestionProcessFinish) => void
   >();
 
+  function syncStrokeCountAttr(): void {
+    container?.setAttribute("data-stroke-count", String(store.peekStrokes().length));
+  }
+
   const unsubscribeStore = store.subscribe(() => {
+    syncStrokeCountAttr();
     const reason = reasonOverride ?? "stroke";
     reasonOverride = null;
     try {
@@ -236,6 +241,7 @@ export function createAtramentSurface(
           },
         ]),
       );
+      redraw();
     }
     resetLiveStrokeState();
   }
@@ -384,6 +390,7 @@ export function createAtramentSurface(
           ),
         );
       }
+      syncStrokeCountAttr();
       redraw();
       pointerSession.bindInput(true);
 
@@ -411,6 +418,7 @@ export function createAtramentSurface(
       withReason("load", () =>
         store.replace(parsedDoc.strokes, data.updatedAt, parsedDoc.deleted),
       );
+      syncStrokeCountAttr();
       redraw();
     },
 

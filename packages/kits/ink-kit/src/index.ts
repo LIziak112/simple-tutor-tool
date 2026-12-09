@@ -175,6 +175,23 @@ export class InkCanvasEngine {
     return this.activeStroke !== null;
   }
 
+  canUndo(): boolean {
+    return !this.erasingGesture?.pendingIds && this.undoStack.length > 0;
+  }
+
+  canRedo(): boolean {
+    return !this.erasingGesture?.pendingIds && this.redoStack.length > 0;
+  }
+
+  clear(): boolean {
+    this.activeStroke = null;
+    this.erasingGesture = null;
+    if (!this.strokes.some((s) => !s.deleted)) return false;
+    this.pushUndoSnapshot();
+    this.strokes = this.strokes.map((s) => (s.deleted ? s : { ...s, deleted: true }));
+    return true;
+  }
+
   isPalmRejected(sample: PointerSample): boolean {
     if (sample.pointerType === 'pen') {
       this.seenPen = true;

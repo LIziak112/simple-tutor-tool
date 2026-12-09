@@ -325,10 +325,6 @@ export function KernelAnnotationPanel({
     setPortalTarget(document.getElementById(targetId));
   }, [targetId]);
 
-  useEffect(() => {
-    if (!active) setConfirmingClear(false);
-  }, [active]);
-
   const localKey = draftScope && !readOnly
     ? 'ownclass:question-ink:v1:' + JSON.stringify([draftScope, runId, nodeId])
     : undefined;
@@ -343,6 +339,22 @@ export function KernelAnnotationPanel({
   const lastNativeRef = useRef<{ key: string; draft: NativeDraft } | null>(null);
   const localCopy = useRef<{ key: string; raw: string | null } | null>(null);
   const discardNext = useRef(false);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const prevActiveRef = useRef(active);
+
+  useEffect(() => {
+    const becameActive = active && !prevActiveRef.current;
+    prevActiveRef.current = active;
+    if (!active) {
+      setConfirmingClear(false);
+      return;
+    }
+    const change = pendingRef.current;
+    if (becameActive && localKey && !locked.current && change?.draft.kind === 'native' && !change.note) {
+      setRetry((value) => value + 1);
+    }
+  }, [active, localKey]);
 
   const setPending = useCallback((change: AnnotationChange | null) => {
     pendingRef.current = change;
@@ -451,6 +463,7 @@ export function KernelAnnotationPanel({
   useEffect(() => {
     const ac = new AbortController();
     request.current = ac;
+    const startedWhileInactive = !activeRef.current;
     const unavailable = { kind: 'unavailable', message: '题干圈画暂时无法读取。' } as const;
     const discard = discardNext.current;
     discardNext.current = false;
@@ -489,6 +502,19 @@ export function KernelAnnotationPanel({
     setRedoStack([]);
     locked.current = false;
 
+    function maybeRetryAfterActivation() {
+      if (
+        startedWhileInactive &&
+        activeRef.current &&
+        localKey &&
+        !locked.current &&
+        restored?.draft.kind === 'native' &&
+        !restored.note
+      ) {
+        setRetry((value) => value + 1);
+      }
+    }
+
     function showLocal() {
       if (ac.signal.aborted) return;
       if (!cached) {
@@ -498,6 +524,7 @@ export function KernelAnnotationPanel({
           if (restored) {
             setLocalSaved(false);
             setStatus('题干圈画保存失败。');
+            maybeRetryAfterActivation();
           }
           return;
         }
@@ -512,6 +539,7 @@ export function KernelAnnotationPanel({
       if (restored) {
         setLocalSaved(restored.mutationId === cached.pending?.mutationId);
         setStatus('题干圈画保存失败。');
+        maybeRetryAfterActivation();
       }
     }
 

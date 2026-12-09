@@ -18,7 +18,7 @@ import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { OptionComparisonList, optionCorrectOf } from '@/features/question-display/views/choice-comparison';
-import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
+import { KernelAnnotationPanel, optionInkAnchor } from './KernelAnnotationPanel.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
 import { KernelSealedScratchpad } from './KernelScratchpadPanel.js';
 import {
@@ -297,10 +297,12 @@ export function KernelTeacherQuestionCard({
         {scratchEvidence ? <KernelSealedScratchpad evidence={scratchEvidence} /> : null}
         {nodeSpec.slots.map((slot, slotIndex) => {
           const slotItem = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
+          const anchorSourceItem = slotItem ?? primaryItem;
           const slotMeta = slotItem ? parseQuestionSlotMeta(slotItem) : meta;
           const choiceOptions = isChoiceQuestion && slotIndex === 0
-            ? resolveChoiceOptions(questionMetaRow, slotItem ?? primaryItem, slotMeta.options) : [];
+            ? resolveChoiceOptions(questionMetaRow, anchorSourceItem, slotMeta.options) : [];
           const hasChoiceComparison = choiceOptions.length > 0;
+          const anchorOptionTexts = slotMeta.options.length > 0 ? slotMeta.options : choiceOptions.map((o) => o.text);
           const stemRenderItem = stripOptionsFromStemItem(slotItem, hasChoiceComparison);
 
           const sub = latestBySlot.get(slot.slotId);
@@ -321,16 +323,33 @@ export function KernelTeacherQuestionCard({
               )
             : [];
           const correctChoiceIndexes = hasChoiceComparison ? optionCorrectOf(questionMetaRow?.answers) : [];
+          const companionChoiceInk = hasChoiceComparison && slotIndex === 0
+            ? submittedInkLocator(questionMetaRow?.ink?.documentUrl, runId, nodeSpec.nodeId)
+            : undefined;
 
           return (
             <div key={slot.slotId} className="space-y-3.5">
-              {stemRenderItem ? (
-                <div id={slotIndex === 0 ? annotationTargetId : undefined} className="relative text-sm leading-relaxed">
-                  {SHARED_BLOCK_REGISTRY.render({ item: stemRenderItem, mode: 'readonly' })}
-                </div>
-              ) : slotIndex === 0 && questionMetaRow?.stemMd ? (
-                <div id={annotationTargetId} className="relative text-sm leading-relaxed">
-                  <RichMarkdown source={questionMetaRow.stemMd} />
+              {stemRenderItem || (slotIndex === 0 && questionMetaRow?.stemMd) || hasChoiceComparison ? (
+                <div id={slotIndex === 0 ? annotationTargetId : undefined} className="relative space-y-2.5 text-sm leading-relaxed">
+                  {stemRenderItem
+                    ? SHARED_BLOCK_REGISTRY.render({ item: stemRenderItem, mode: 'readonly' })
+                    : slotIndex === 0 && questionMetaRow?.stemMd
+                      ? <RichMarkdown source={questionMetaRow.stemMd} />
+                      : null}
+                  {hasChoiceComparison ? (
+                    <OptionComparisonList
+                      options={choiceOptions}
+                      picked={pickedChoiceIndexes}
+                      correct={correctChoiceIndexes}
+                      variant="teacher"
+                      released={questionMetaRow?.answers !== undefined && questionMetaRow.answers !== null}
+                      optionAnchorOf={
+                        anchorSourceItem
+                          ? (optIdx) => optionInkAnchor(anchorSourceItem, anchorOptionTexts, optIdx)
+                          : undefined
+                      }
+                    />
+                  ) : null}
                 </div>
               ) : null}
               {slotIndex === 0 ? (
@@ -340,7 +359,7 @@ export function KernelTeacherQuestionCard({
               <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
                 <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-4">
                   <div className="flex items-center justify-between gap-2 text-xs font-semibold text-foreground">
-                    <span>{hasChoiceComparison ? '选项对照与学生选择' : '学生正式手写快照与答案'}</span>
+                    <span>{hasChoiceComparison ? '选项选择摘要与附带笔迹' : '学生正式手写快照与答案'}</span>
                     {nodeSpec.slots.length > 1 ? (
                       <span className="font-mono text-[11px] font-normal text-muted-foreground">{slot.slotId}</span>
                     ) : null}
@@ -351,18 +370,14 @@ export function KernelTeacherQuestionCard({
 
                   {hasChoiceComparison ? (
                     <>
-                      {!sub && pickedChoiceIndexes.length === 0 ? (
-                        <div className="rounded-lg border border-dashed border-[var(--border-hairline)] bg-card px-3 py-2 text-xs text-muted-foreground">
-                          学生尚未选择本题选项
-                        </div>
+                      <div className="rounded-lg border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground">
+                        {pickedChoiceIndexes.length > 0
+                          ? `学生已选：${pickedChoiceIndexes.map((i) => String.fromCharCode(65 + i)).join('、')}`
+                          : '学生尚未选择本题选项'}
+                      </div>
+                      {companionChoiceInk ? (
+                        <KernelInkViewer runId={runId} nodeId={nodeSpec.nodeId} client={client} artifactRef={companionChoiceInk} portal="teacher" />
                       ) : null}
-                      <OptionComparisonList
-                        options={choiceOptions}
-                        picked={pickedChoiceIndexes}
-                        correct={correctChoiceIndexes}
-                        variant="teacher"
-                        released={questionMetaRow?.answers !== undefined && questionMetaRow.answers !== null}
-                      />
                     </>
                   ) : !sub ? (
                     <div className="rounded-lg border border-dashed border-[var(--border-hairline)] bg-card px-3 py-3 text-xs text-muted-foreground">
