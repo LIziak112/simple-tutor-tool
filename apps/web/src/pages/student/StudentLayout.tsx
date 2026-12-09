@@ -54,13 +54,17 @@ function StudentShellInner({
     <NavLink
       to="/s/settings"
       aria-label={`${displayName}，学生设置`}
-      title="学生设置"
+      title={`${displayName} · 学生设置`}
       className={({ isActive }) =>
-        `flex min-h-9 ${
-          compactMobile ? "min-w-10 shrink-0" : "min-w-0 max-w-full"
+        `flex min-h-8.5 ${
+          compactMobile ? "min-h-9 min-w-10 shrink-0 gap-1.5 px-1.5" : "min-w-0 max-w-full"
         } items-center ${
-          railCollapsed ? "justify-center px-1" : "gap-1.5 px-1.5"
-        } rounded-xl outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50 ${
+          railCollapsed
+            ? "justify-center px-1"
+            : compactMobile
+              ? ""
+              : "gap-1.5 px-1"
+        } rounded-lg outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50 ${
           isActive
             ? "bg-primary/10 text-primary"
             : "hover:bg-sidebar-accent hover:text-foreground"
@@ -69,7 +73,9 @@ function StudentShellInner({
     >
       <span
         aria-hidden
-        className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground"
+        className={`flex shrink-0 items-center justify-center rounded-full bg-primary font-semibold text-primary-foreground ${
+          compactMobile || railCollapsed ? "size-7 text-xs" : "size-6 text-[11px]"
+        }`}
       >
         {displayName.slice(0, 1)}
       </span>
@@ -79,15 +85,17 @@ function StudentShellInner({
             className={
               compactMobile
                 ? "hidden max-w-20 truncate text-sm font-semibold sm:block"
-                : "min-w-0 flex-1 truncate text-[13px] font-semibold"
+                : "min-w-0 flex-1 truncate text-[13px] font-medium text-foreground"
             }
           >
             {displayName}
           </span>
-          <Settings2
-            aria-hidden
-            className="size-3.5 shrink-0 text-muted-foreground"
-          />
+          {compactMobile ? (
+            <Settings2
+              aria-hidden
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
+          ) : null}
         </>
       ) : null}
     </NavLink>

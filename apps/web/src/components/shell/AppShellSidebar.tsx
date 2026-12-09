@@ -162,7 +162,7 @@ function InlineThemeAndShortcutsControls({
 }) {
   const { themeId, themes, setTheme } = useTheme();
   return (
-    <div className="flex shrink-0 items-center gap-1">
+    <div className="flex shrink-0 items-center gap-0.5">
       <div
         role="group"
         aria-label="界面外观"
@@ -180,13 +180,13 @@ function InlineThemeAndShortcutsControls({
               title={`切换到${spec.shortLabel}主题`}
               onClick={() => setTheme(spec.id)}
               className={cn(
-                "flex size-6 shrink-0 items-center justify-center rounded-md outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+                "flex size-[22px] shrink-0 items-center justify-center rounded-[5px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
                 active
                   ? "bg-[var(--nav-active-bg)] text-foreground shadow-[var(--nav-active-shadow)]"
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
-              <Icon aria-hidden className="size-3.5 shrink-0" />
+              <Icon aria-hidden className="size-3 shrink-0" />
             </button>
           );
         })}
@@ -196,7 +196,7 @@ function InlineThemeAndShortcutsControls({
         aria-label="外观主题与快捷键"
         title="键盘快捷键速查 (?)"
         onClick={onOpenShortcuts}
-        className="flex size-6 shrink-0 items-center justify-center rounded-md font-mono text-xs font-semibold text-muted-foreground outline-none transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        className="flex size-[22px] shrink-0 items-center justify-center rounded-[5px] font-mono text-[11px] font-semibold text-muted-foreground outline-none transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
       >
         ?
       </button>
@@ -228,7 +228,7 @@ function ThemeAndShortcutsPopover({
       </PopoverTrigger>
       <PopoverContent
         side={collapsed ? "right" : "top"}
-        sideOffset={collapsed ? 10 : 6}
+        sideOffset={collapsed ? 22 : 6}
         align="end"
         className="w-60 p-2.5"
       >
@@ -424,7 +424,7 @@ export function AppShellSidebar({
           "flex items-center border-t border-sidebar-border py-2.5",
           collapsed
             ? "flex-col justify-center gap-1.5 px-1.5"
-            : "justify-between gap-1.5 px-3",
+            : "justify-between gap-1 px-2.5",
         )}
       >
         {collapsed ? (

@@ -48,7 +48,9 @@ function QueueBadge({
     <span
       className={cn(
         "flex items-center justify-center rounded-full leading-none font-semibold tabular-nums",
-        compact ? "h-4 min-w-4 px-1 text-[10px]" : "h-5 min-w-5 px-1 text-[11px]",
+        compact
+          ? "h-3.5 min-w-3.5 px-1 text-[9.5px] ring-1 ring-sidebar"
+          : "h-5 min-w-5 px-1 text-[11px]",
         tone === "unread"
           ? "bg-primary text-primary-foreground"
           : "bg-muted text-foreground/80",
@@ -130,7 +132,7 @@ function AiQueueTrigger({
         {collapsed ? (
           hasBadges ? (
             <span
-              className="absolute -top-0.5 right-0 flex items-center gap-0.5"
+              className="pointer-events-none absolute -top-1.5 -right-1.5 flex items-center gap-px"
               aria-hidden
             >
               <QueueBadge

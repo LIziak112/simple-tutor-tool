@@ -68,11 +68,18 @@ export function AdminLayout() {
                 aria-label="查看管理员账号"
                 title={`${me.loginName} · 管理员账号`}
                 className={`flex min-h-9 min-w-0 max-w-full items-center rounded-lg py-1 text-sm text-muted-foreground transition-colors hover:bg-sidebar-accent ${
-                  collapsed ? "justify-center px-1.5" : "gap-2 px-1.5"
+                  collapsed ? "justify-center px-1.5" : "gap-1.5 px-1"
                 }`}
               >
-                <span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-primary/20 bg-primary/10 text-primary">
-                  <ShieldCheck aria-hidden className="size-3.5" />
+                <span
+                  className={`flex shrink-0 items-center justify-center rounded-md border border-primary/20 bg-primary/10 text-primary ${
+                    collapsed ? "size-7" : "size-5"
+                  }`}
+                >
+                  <ShieldCheck
+                    aria-hidden
+                    className={collapsed ? "size-3.5" : "size-3"}
+                  />
                 </span>
                 <span className={collapsed ? "sr-only" : "min-w-0 truncate"}>
                   <span
