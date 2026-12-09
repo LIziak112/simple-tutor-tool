@@ -248,7 +248,7 @@ export function AttemptListFilters({
         <input
           id="attempt-from-filter"
           type="datetime-local"
-          className={`${controlHeight} rounded-lg border border-[var(--border-control)] bg-background px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40`}
+          className={`${controlHeight} min-w-[205px] rounded-lg border border-[var(--border-control)] bg-background px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 sm:w-[212px]`}
           value={state.from}
           onChange={(e) => onPatch({ from: e.target.value })}
         />
@@ -264,7 +264,7 @@ export function AttemptListFilters({
         <input
           id="attempt-to-filter"
           type="datetime-local"
-          className={`${controlHeight} rounded-lg border border-[var(--border-control)] bg-background px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40`}
+          className={`${controlHeight} min-w-[205px] rounded-lg border border-[var(--border-control)] bg-background px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 sm:w-[212px]`}
           value={state.to}
           onChange={(e) => onPatch({ to: e.target.value })}
         />

@@ -235,7 +235,7 @@ export function CourseTreeItems({
                       )}
                     </div>
                     {item.status !== "visible" && (
-                      <span className="max-w-32 break-words text-xs text-muted-foreground">
+                      <span className="shrink-0 whitespace-nowrap rounded-full border border-border/70 bg-muted/60 px-2 py-0.5 text-[11px] text-muted-foreground">
                         {item.status === "scheduled"
                           ? `定时（${formatDueTime(item.publishAt ?? "")} 发布）`
                           : item.status === "hidden"
