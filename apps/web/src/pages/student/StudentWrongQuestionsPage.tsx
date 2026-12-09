@@ -1,3 +1,4 @@
+import { cn } from "cn";
 import {
   BookX,
   Filter,
@@ -198,7 +199,10 @@ export default function StudentWrongQuestionsPage() {
       as="section"
       width="standard"
       aria-labelledby="wrong-title"
-      className="flex flex-col gap-5 pb-6"
+      className={cn(
+        "flex flex-col gap-5",
+        filter.selecting ? "pb-28 md:pb-28" : "pb-6 md:pb-6",
+      )}
     >
       <StudentPageHeader
         icon={<BookX />}

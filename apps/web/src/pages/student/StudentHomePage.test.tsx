@@ -11,10 +11,10 @@ import { renderWithStudentRoutes } from "@/test/student-routes";
 import StudentHomePage from "./StudentHomePage";
 
 /**
- * 学生首页组件测试（T2A.5 改版 + 2026-10 IA 调整）：待完成作业卡片 +
- * 我的课程卡片（进度条占位）+「按讲义浏览」二级入口 + 错题本概览卡
+ * 学生首页组件测试（单轴叙事流改版）：首项焦点卡（focal）+ 次项极细分割线行（row）+
+ * 我的课程 15px SVG 环形进度圈 +「按讲义浏览」二级入口 + 错题本单行复盘条
  * （待复习/已攻克计数 + 去复习入口）；作业/课程/错题本空态、错误态；
- * 首页不再有「我的记录」入口（顶栏导航独占）。
+ * 首页不再有「我的记录」入口（导航独占）。
  */
 
 let mockedMe: MockInstance<typeof testClientServices.fetchStudentMe>;
@@ -283,6 +283,23 @@ describe("StudentHomePage", () => {
     expect(screen.getByText("不限截止")).toBeInTheDocument();
   });
 
+  it("单轴叙事流：首项待办为唯一 focal 柔和焦点卡，后续待办为去盒子化 row 分割线行", async () => {
+    mockedAssignments.mockResolvedValue(ASSIGNMENTS);
+    mockedCourses.mockResolvedValue(COURSES);
+    const { container } = renderPage();
+
+    await screen.findByText("周末加练");
+    const cards = container.querySelectorAll(
+      '[data-slot="student-assignment-card"]',
+    );
+    expect(cards).toHaveLength(2);
+    expect(cards[0]).toHaveAttribute("data-variant", "focal");
+    expect(cards[0]).toHaveTextContent("周末加练");
+    expect(cards[1]).toHaveAttribute("data-variant", "row");
+    expect(cards[1]).toHaveTextContent("课前预习");
+    expect(container.querySelector("aside")).toBeNull();
+  });
+
   it("全部交卷时显示待办空态，结果可通过查看全部访问", async () => {
     mockedAssignments.mockResolvedValue({
       assignments: ASSIGNMENTS.assignments.map((item) => ({
@@ -351,6 +368,36 @@ describe("StudentHomePage", () => {
     expect(screen.getByText("0/5")).toBeInTheDocument();
     expect(screen.getByText("练习即将开放")).toBeInTheDocument();
     expect(screen.queryByText("0/0")).not.toBeInTheDocument();
+  });
+
+  it("课程卡片渲染 15px SVG 环形进度圈（含进度弧计算）且无练习课程不渲染环形进度", async () => {
+    const firstCourse = COURSES.courses[0];
+    const secondCourse = COURSES.courses[1];
+    if (!firstCourse || !secondCourse) throw new Error("缺少课程夹具");
+
+    mockedAssignments.mockResolvedValue({ assignments: [] });
+    mockedCourses.mockResolvedValue({
+      courses: [
+        { ...firstCourse, completedUnitCount: 2, visibleUnitCount: 5 },
+        secondCourse,
+      ],
+    });
+    renderPage();
+
+    const ring = await screen.findByRole("progressbar", {
+      name: "初一上 的练习进度",
+    });
+    expect(ring.tagName.toLowerCase()).toBe("svg");
+    expect(ring).toHaveAttribute("width", "15");
+    expect(ring).toHaveAttribute("height", "15");
+    expect(ring).toHaveAttribute("aria-valuenow", "40");
+    expect(ring).toHaveAttribute("aria-valuemin", "0");
+    expect(ring).toHaveAttribute("aria-valuemax", "100");
+    expect(ring.querySelectorAll("circle")).toHaveLength(2);
+    expect(screen.getByText("2/5")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("progressbar", { name: "计算专项 的练习进度" }),
+    ).toBeNull();
   });
 
   it("「按讲义浏览」二级入口指向讲义列表（顶栏导航已无讲义项）", async () => {

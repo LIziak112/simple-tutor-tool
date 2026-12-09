@@ -56,7 +56,7 @@ export function ShortcutsCheatSheetDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-xl border-[var(--border-subtle)] shadow-[var(--overlay-shadow)]">
+      <DialogContent className="max-w-xl sm:max-w-[660px] border-[var(--border-subtle)] shadow-[var(--overlay-shadow)]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base font-semibold">
             <Keyboard aria-hidden className="size-4 text-primary" />
@@ -77,10 +77,12 @@ export function ShortcutsCheatSheetDialog({
               {globalEntries.map((entry) => (
                 <li
                   key={entry.keys}
-                  className="flex items-center justify-between gap-2"
+                  className="flex items-center justify-between gap-3"
                 >
-                  <span className="text-muted-foreground">{entry.label}</span>
-                  <kbd className="shrink-0 rounded border border-[var(--border-control)] bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums">
+                  <span className="min-w-0 text-muted-foreground">
+                    {entry.label}
+                  </span>
+                  <kbd className="shrink-0 whitespace-nowrap rounded border border-[var(--border-control)] bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums">
                     {entry.keys}
                   </kbd>
                 </li>
@@ -97,13 +99,13 @@ export function ShortcutsCheatSheetDialog({
                 return (
                   <li
                     key={chord.key}
-                    className="flex items-center justify-between gap-2"
+                    className="flex items-center justify-between gap-3"
                   >
                     <span className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
                       <Icon aria-hidden className="size-3.5 shrink-0" />
                       <span className="truncate">{chord.label}</span>
                     </span>
-                    <kbd className="shrink-0 rounded border border-[var(--border-control)] bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums">
+                    <kbd className="shrink-0 whitespace-nowrap rounded border border-[var(--border-control)] bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground tabular-nums">
                       G {chord.key.toUpperCase()}
                     </kbd>
                   </li>
