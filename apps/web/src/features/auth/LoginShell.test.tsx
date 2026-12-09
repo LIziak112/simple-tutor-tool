@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -355,10 +355,10 @@ describe("统一登录壳", () => {
       view.container.querySelector("form")?.className.split(/\s+/),
     ).toContain("gap-[clamp(0.75rem,1.6dvh,1rem)]");
 
-    const indexCss = readFileSync(
-      fileURLToPath(new URL("../../index.css", import.meta.url)),
-      "utf8",
-    );
+    const indexCssPath = existsSync(resolve(process.cwd(), "src/index.css"))
+      ? resolve(process.cwd(), "src/index.css")
+      : resolve(process.cwd(), "apps/web/src/index.css");
+    const indexCss = readFileSync(indexCssPath, "utf8");
     const htmlBlock = indexCss.match(/\bhtml\s*\{[^}]*\}/)?.[0];
     expect(htmlBlock).toBeDefined();
     expect(htmlBlock).not.toMatch(/scrollbar-gutter\s*:\s*stable/);
