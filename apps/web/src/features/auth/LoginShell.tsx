@@ -83,85 +83,94 @@ function LoginShellFrame({
   }, [activePortal]);
 
   return (
-    <main className="relative flex min-h-dvh flex-col items-center justify-start gap-6 bg-background px-4 pt-8 pb-10 text-foreground sm:px-6 sm:pt-[max(3rem,10dvh)] sm:pb-12">
-      <div className="flex w-full max-w-[420px] items-center justify-between gap-3">
-        <header className="min-w-0">
-          <Link
-            to="/"
-            aria-label="返回首页"
-            className="inline-flex min-h-11 items-center gap-2.5 rounded-xl px-1.5 text-lg font-semibold tracking-tight outline-offset-2 transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-primary"
-          >
-            <span
-              aria-hidden
-              className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-2xs"
-            >
-              <GraduationCap className="size-4" />
-            </span>
-            <span>{BRAND_NAME}</span>
-          </Link>
-          <p lang="en" className="pl-1.5 text-[11px] text-muted-foreground">
-            {BRAND_TAGLINE}
-          </p>
-        </header>
+    <main className="relative grid min-h-dvh w-full grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0.75rem,1fr)_auto_minmax(0.75rem,1.15fr)] justify-items-center bg-background px-4 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-foreground sm:px-6">
+      <div aria-hidden="true" />
 
-        <div
-          role="group"
-          aria-label="界面皮肤"
-          className="inline-flex shrink-0 items-center gap-0.5 rounded-xl border border-[var(--border-hairline)] bg-card p-1 shadow-2xs"
+      <div className="flex w-full max-w-[420px] flex-col items-center gap-[clamp(0.75rem,2dvh,1.375rem)]">
+        <div className="flex w-full items-center justify-between gap-2.5">
+          <header className="min-w-0">
+            <Link
+              to="/"
+              aria-label="返回首页"
+              className="inline-flex min-h-11 items-center gap-2.5 rounded-xl px-1.5 text-lg font-semibold tracking-tight outline-offset-2 transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-primary"
+            >
+              <span
+                aria-hidden
+                className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-2xs"
+              >
+                <GraduationCap className="size-4" />
+              </span>
+              <span>{BRAND_NAME}</span>
+            </Link>
+            <p
+              lang="en"
+              className="hidden pl-1.5 text-[11px] text-muted-foreground sm:block"
+            >
+              {BRAND_TAGLINE}
+            </p>
+          </header>
+
+          <div
+            role="group"
+            aria-label="界面皮肤"
+            className="inline-flex shrink-0 items-center gap-0.5 rounded-xl border border-[var(--border-hairline)] bg-card p-1 shadow-2xs"
+          >
+            {themes.map((spec) => {
+              const Icon = THEME_ICONS[spec.id];
+              const active = themeId === spec.id;
+              return (
+                <button
+                  key={spec.id}
+                  type="button"
+                  aria-label={`切换到${spec.shortLabel}主题`}
+                  aria-pressed={active}
+                  onClick={() => setTheme(spec.id)}
+                  className={`inline-flex h-7 min-w-11 max-md:min-h-11 pointer-coarse:min-h-11 items-center justify-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors ${
+                    active
+                      ? "bg-accent text-accent-foreground shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  <Icon aria-hidden className="size-3" />
+                  <span>{spec.shortLabel}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <LoginShellMountedContext value={true}>
+          <div className="flex w-full flex-col items-center">{children}</div>
+        </LoginShellMountedContext>
+
+        <nav
+          aria-label="切换登录端口"
+          className="flex w-full items-center gap-0.5 rounded-xl border border-[var(--border-hairline)] bg-card p-1 text-xs text-muted-foreground shadow-2xs"
         >
-          {themes.map((spec) => {
-            const Icon = THEME_ICONS[spec.id];
-            const active = themeId === spec.id;
+          {LOGIN_PORTAL_ORDER.map((id) => {
+            const active = id === activePortal;
             return (
-              <button
-                key={spec.id}
-                type="button"
-                aria-label={`切换到${spec.shortLabel}主题`}
-                aria-pressed={active}
-                onClick={() => setTheme(spec.id)}
-                className={`inline-flex h-7 min-w-11 max-md:min-h-11 pointer-coarse:min-h-11 items-center justify-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors ${
+              <Link
+                key={id}
+                to={loginPathWithReturnTo(
+                  PORTALS[id].loginPath,
+                  resolvePortalSwitchReturnTo(id, currentReturnTo),
+                )}
+                aria-current={active ? "page" : undefined}
+                className={`inline-flex h-8 min-w-11 flex-1 max-md:min-h-11 pointer-coarse:min-h-11 items-center justify-center rounded-lg px-1.5 font-medium whitespace-nowrap transition-colors sm:px-2.5 ${
                   active
                     ? "bg-accent text-accent-foreground shadow-2xs"
-                    : "text-muted-foreground hover:text-foreground"
+                    : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
                 }`}
               >
-                <Icon aria-hidden className="size-3" />
-                <span>{spec.shortLabel}</span>
-              </button>
+                {PORTALS[id].label}
+              </Link>
             );
           })}
-        </div>
+        </nav>
       </div>
 
-      <LoginShellMountedContext value={true}>
-        <div className="flex w-full flex-col items-center gap-6">{children}</div>
-      </LoginShellMountedContext>
-
-      <nav
-        aria-label="切换登录端口"
-        className="inline-flex max-w-[420px] flex-wrap items-center justify-center gap-0.5 rounded-xl border border-[var(--border-hairline)] bg-card p-1 text-xs text-muted-foreground shadow-2xs"
-      >
-        {LOGIN_PORTAL_ORDER.map((id) => {
-          const active = id === activePortal;
-          return (
-            <Link
-              key={id}
-              to={loginPathWithReturnTo(
-                PORTALS[id].loginPath,
-                resolvePortalSwitchReturnTo(id, currentReturnTo),
-              )}
-              aria-current={active ? "page" : undefined}
-              className={`inline-flex h-8 min-w-11 max-md:min-h-11 pointer-coarse:min-h-11 items-center justify-center rounded-lg px-3 font-medium transition-colors ${
-                active
-                  ? "bg-accent text-accent-foreground shadow-2xs"
-                  : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
-              }`}
-            >
-              {PORTALS[id].label}
-            </Link>
-          );
-        })}
-      </nav>
+      <div aria-hidden="true" />
     </main>
   );
 }

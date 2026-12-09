@@ -71,7 +71,10 @@ export default function StudentLoginPage() {
         subtitle="输入老师给你的登录名和密码进入班级学习空间"
         footer="还没有账号？请联系任课老师开通，或直接使用老师发送的专属链接登录。"
       >
-        <form className="flex flex-col gap-4" onSubmit={handleSubmit}>
+        <form
+          className="flex flex-col gap-[clamp(0.75rem,1.6dvh,1rem)]"
+          onSubmit={handleSubmit}
+        >
           <div className="flex flex-col gap-1.5">
             <label htmlFor="student-login-name" className="text-sm font-medium">
               登录名

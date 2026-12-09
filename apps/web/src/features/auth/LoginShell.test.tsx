@@ -1,8 +1,11 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "@/App";
 import { ApiError } from "@/lib/api-response";
+import { BRAND_TAGLINE } from "@/lib/brand";
 import { testClientServices } from "@/test/portal-fixture";
 import { fireEvent, render, screen, within } from "@/test/render-with-portal";
 import { AuthScreenError, AuthScreenLoading } from "./AuthScreen";
@@ -275,5 +278,89 @@ describe("统一登录壳", () => {
     expect(
       screen.getByRole("navigation", { name: "切换登录端口" }),
     ).toBe(initialBottomNav);
+  });
+
+  it("守护跨端三轨比例弹性网格、420px 轴线对齐、软键盘滚动安全阀与全局无常驻滚动槽契约", async () => {
+    const view = renderAppAt("/s/login");
+
+    expect(
+      await screen.findByRole("heading", { name: "学生登录" }),
+    ).toBeInTheDocument();
+
+    const main = screen.getByRole("main");
+    const mainTokens = main.className.split(/\s+/);
+    expect(mainTokens).toEqual(
+      expect.arrayContaining([
+        "grid",
+        "min-h-dvh",
+        "grid-cols-[minmax(0,1fr)]",
+        "grid-rows-[minmax(0.75rem,1fr)_auto_minmax(0.75rem,1.15fr)]",
+      ]),
+    );
+    expect(mainTokens).not.toContain("overflow-hidden");
+    expect(mainTokens).not.toContain("h-dvh");
+
+    expect(main.children).toHaveLength(3);
+    expect(main.children[0]).toHaveAttribute("aria-hidden", "true");
+    expect(main.children[2]).toHaveAttribute("aria-hidden", "true");
+    const stageTokens = main.children[1]?.className.split(/\s+/) ?? [];
+    expect(stageTokens).toEqual(
+      expect.arrayContaining([
+        "w-full",
+        "max-w-[420px]",
+        "gap-[clamp(0.75rem,2dvh,1.375rem)]",
+      ]),
+    );
+
+    const taglineTokens = screen.getByText(BRAND_TAGLINE).className.split(/\s+/);
+    expect(taglineTokens).toEqual(expect.arrayContaining(["hidden", "sm:block"]));
+
+    const bottomNav = screen.getByRole("navigation", { name: "切换登录端口" });
+    expect(bottomNav.className.split(/\s+/)).toContain("w-full");
+    const portalLinks = within(bottomNav).getAllByRole("link");
+    expect(portalLinks).toHaveLength(4);
+    for (const link of portalLinks) {
+      expect(link.className.split(/\s+/)).toEqual(
+        expect.arrayContaining([
+          "flex-1",
+          "whitespace-nowrap",
+          "pointer-coarse:min-h-11",
+        ]),
+      );
+    }
+
+    const studentFooterSlot = screen.getByText(/还没有账号/);
+    expect(studentFooterSlot.className.split(/\s+/)).toEqual(
+      expect.arrayContaining(["min-h-[42px]", "gap-0.5"]),
+    );
+    expect(
+      view.container.querySelector("form")?.className.split(/\s+/),
+    ).toContain("gap-[clamp(0.75rem,1.6dvh,1rem)]");
+
+    fireEvent.click(within(bottomNav).getByRole("link", { name: "教师端" }));
+    expect(
+      screen.getByRole("heading", { name: "教师登录" }),
+    ).toBeInTheDocument();
+    expect(
+      view.container.querySelector("form")?.className.split(/\s+/),
+    ).toContain("gap-[clamp(0.75rem,1.6dvh,1rem)]");
+
+    fireEvent.click(
+      within(bottomNav).getByRole("link", { name: "个人学习端" }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "个人学习登录" }),
+    ).toBeInTheDocument();
+    expect(
+      view.container.querySelector("form")?.className.split(/\s+/),
+    ).toContain("gap-[clamp(0.75rem,1.6dvh,1rem)]");
+
+    const indexCss = readFileSync(
+      fileURLToPath(new URL("../../index.css", import.meta.url)),
+      "utf8",
+    );
+    const htmlBlock = indexCss.match(/\bhtml\s*\{[^}]*\}/)?.[0];
+    expect(htmlBlock).toBeDefined();
+    expect(htmlBlock).not.toMatch(/scrollbar-gutter\s*:\s*stable/);
   });
 });

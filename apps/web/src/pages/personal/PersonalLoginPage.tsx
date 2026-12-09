@@ -118,7 +118,7 @@ export function PersonalLoginPage() {
         <form
           noValidate
           onSubmit={handleSubmit}
-          className="flex flex-col gap-4"
+          className="flex flex-col gap-[clamp(0.75rem,1.6dvh,1rem)]"
         >
           <div className="flex flex-col gap-1.5">
             <label

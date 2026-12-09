@@ -24,7 +24,7 @@ export function AuthCardShell({
   return (
     <div
       className={cn(
-        "w-full max-w-[420px] rounded-[14px] border border-[var(--border-hairline)] bg-card p-6 text-card-foreground shadow-[var(--frame-shadow)] sm:p-8",
+        "w-full max-w-[420px] rounded-[14px] border border-[var(--border-hairline)] bg-card px-5 py-[clamp(1.25rem,2.8dvh,1.875rem)] text-card-foreground shadow-[var(--frame-shadow)] sm:px-7",
         className,
       )}
     >
@@ -32,7 +32,7 @@ export function AuthCardShell({
         <span
           aria-hidden
           className={cn(
-            "mb-3.5 flex size-11 items-center justify-center rounded-xl shadow-2xs",
+            "mb-[clamp(0.625rem,1.4dvh,0.875rem)] flex size-11 items-center justify-center rounded-xl shadow-2xs",
             iconTone === "danger"
               ? "border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]"
               : iconTone === "warning"
@@ -52,11 +52,13 @@ export function AuthCardShell({
         ) : null}
       </div>
 
-      {children !== undefined ? <div className="mt-6">{children}</div> : null}
+      {children !== undefined ? (
+        <div className="mt-[clamp(1rem,2.2dvh,1.5rem)]">{children}</div>
+      ) : null}
 
       {footer !== undefined ? (
-        <div className="mt-6 border-t border-[var(--border-hairline)] pt-4 text-center text-xs leading-relaxed text-muted-foreground">
-          <div className="flex min-h-11 flex-col items-center justify-center gap-1">
+        <div className="mt-[clamp(1rem,2.2dvh,1.5rem)] border-t border-[var(--border-hairline)] pt-[clamp(0.75rem,1.5dvh,1rem)] text-center text-xs leading-relaxed text-muted-foreground">
+          <div className="flex min-h-[42px] flex-col items-center justify-center gap-0.5">
             {footer}
           </div>
         </div>
