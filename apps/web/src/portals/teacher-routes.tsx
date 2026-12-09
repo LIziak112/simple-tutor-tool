@@ -2,9 +2,6 @@ import { lazy, Suspense } from "react";
 import { Navigate, Route, useLocation, useParams } from "react-router";
 import { TeacherRouteFallback, withPageSuspense } from "./route-fallbacks";
 
-const SetupPage = lazy(() => import("../pages/teacher/SetupPage"));
-const LoginPage = lazy(() => import("../pages/teacher/LoginPage"));
-const RegisterPage = lazy(() => import("../pages/teacher/RegisterPage"));
 const TeacherLayout = lazy(() => import("../pages/teacher/TeacherLayout"));
 const SettingsPage = lazy(() => import("../pages/teacher/SettingsPage"));
 const LibraryPage = lazy(() => import("../pages/teacher/LibraryPage"));
@@ -74,58 +71,32 @@ export const sharedManagementChildRoutes = (
   </>
 );
 
-/** 教师端路由（`/t/*`） */
+/** 教师端业务路由（`/t/*`，认证页统一收口至顶层 `LoginShellLayout`） */
 export const teacherRoutes = (
-  <>
+  <Route
+    path="/t"
+    element={
+      <Suspense fallback={<TeacherRouteFallback />}>
+        <TeacherLayout />
+      </Suspense>
+    }
+  >
+    <Route index element={<Navigate to="/t/library" replace />} />
+    <Route path="content" element={<Navigate to="/t/library" replace />} />
+    {sharedManagementChildRoutes}
+    <Route path="students" element={withPageSuspense(<StudentsPage />)} />
     <Route
-      path="/t/setup"
-      element={
-        <Suspense fallback={<TeacherRouteFallback />}>
-          <SetupPage />
-        </Suspense>
-      }
+      path="students/:id"
+      element={withPageSuspense(<StudentHomePage />)}
     />
     <Route
-      path="/t/login"
-      element={
-        <Suspense fallback={<TeacherRouteFallback />}>
-          <LoginPage />
-        </Suspense>
-      }
+      path="assignments"
+      element={withPageSuspense(<AssignmentsPage />)}
     />
     <Route
-      path="/t/register"
-      element={
-        <Suspense fallback={<TeacherRouteFallback />}>
-          <RegisterPage />
-        </Suspense>
-      }
+      path="runs/:runId"
+      element={withPageSuspense(<TeacherKernelRunPage />)}
     />
-    <Route
-      path="/t"
-      element={
-        <Suspense fallback={<TeacherRouteFallback />}>
-          <TeacherLayout />
-        </Suspense>
-      }
-    >
-      <Route index element={<Navigate to="/t/library" replace />} />
-      <Route path="content" element={<Navigate to="/t/library" replace />} />
-      {sharedManagementChildRoutes}
-      <Route path="students" element={withPageSuspense(<StudentsPage />)} />
-      <Route
-        path="students/:id"
-        element={withPageSuspense(<StudentHomePage />)}
-      />
-      <Route
-        path="assignments"
-        element={withPageSuspense(<AssignmentsPage />)}
-      />
-      <Route
-        path="runs/:runId"
-        element={withPageSuspense(<TeacherKernelRunPage />)}
-      />
-      <Route path="insights/students/:id" element={<StudentHomeRedirect />} />
-    </Route>
-  </>
+    <Route path="insights/students/:id" element={<StudentHomeRedirect />} />
+  </Route>
 );

@@ -1,5 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { StudentListData, StudentSummary } from "@tutor/contract";
+import type {
+  StudentListData,
+  StudentSummary,
+  TeacherStatusData,
+} from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import {
   beforeEach,
@@ -18,6 +22,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@/test/render-with-portal";
 import { LoginPage } from "./LoginPage";
 
@@ -57,14 +62,20 @@ function renderLoginPage(
   queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   }),
+  initialEntry = "/t/login",
 ) {
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={["/t/login"]}>
+      <MemoryRouter initialEntries={[initialEntry]}>
         <CurrentPath />
         <Routes>
           <Route path="/t/login" element={<LoginPage />} />
+          <Route
+            path="/t/setup"
+            element={<p data-testid="teacher-setup">初始化</p>}
+          />
           <Route path="/t" element={<p data-testid="teacher-home">教师端</p>} />
+          <Route path="/a" element={<p data-testid="admin-home">管理端</p>} />
           <Route
             path="/t/students"
             element={<p data-testid="students-list">学生列表</p>}
@@ -346,6 +357,76 @@ describe("LoginPage 注册入口（T2B.6：按 status.registrationOpen 显示）
     expect(
       screen.queryByRole("link", { name: "注册" }),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("LoginPage 管理端身份与首帧非阻塞水合", () => {
+  it("访问 /t/login?returnTo=%2Fa 时展示管理端登录标题、底栏高亮管理端，管理员登录成功后落点 /a", async () => {
+    mockedLoginTeacher.mockResolvedValue({
+      id: "admin-1",
+      loginName: "admin",
+      accountKind: "class",
+      isAdmin: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    renderLoginPage(
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+      "/t/login?returnTo=%2Fa",
+    );
+
+    expect(
+      screen.getByRole("heading", { name: "管理端登录" }),
+    ).toBeInTheDocument();
+    const nav = within(
+      screen.getByRole("navigation", { name: "切换登录端口" }),
+    );
+    expect(nav.getByRole("link", { name: "管理端" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+
+    fireEvent.change(screen.getByLabelText("登录名"), {
+      target: { value: "admin" },
+    });
+    fireEvent.change(screen.getByLabelText("密码"), {
+      target: { value: "1234abcd" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+
+    expect(await screen.findByTestId("admin-home")).toBeInTheDocument();
+    expect(screen.getByLabelText("当前路径")).toHaveTextContent("/a");
+  });
+
+  it("fetchTeacherStatus 挂起期间首帧直出登录表单不坍缩为加载矮卡，解析 hasTeacher=false 后重定向 /t/setup", async () => {
+    let resolveStatus: (data: TeacherStatusData) => void = () => {};
+    mockedFetchTeacherStatus.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStatus = resolve;
+        }),
+    );
+
+    renderLoginPage();
+
+    expect(
+      screen.getByRole("heading", { name: "教师登录" }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("登录名")).toBeInTheDocument();
+    expect(screen.getByLabelText("密码")).toBeInTheDocument();
+    expect(
+      screen.queryByText("正在检查初始状态…"),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveStatus({
+        hasTeacher: false,
+        registrationOpen: false,
+        personalRegistrationOpen: false,
+      });
+    });
+
+    expect(await screen.findByTestId("teacher-setup")).toBeInTheDocument();
+    expect(screen.getByLabelText("当前路径")).toHaveTextContent("/t/setup");
   });
 });
 

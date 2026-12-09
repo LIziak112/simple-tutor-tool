@@ -1,6 +1,6 @@
 import { BookOpen, GraduationCap, Moon, Sun } from "lucide-react";
-import type { ReactNode } from "react";
-import { Link, useSearchParams } from "react-router";
+import { createContext, type ReactNode, useContext, useEffect } from "react";
+import { Link, Outlet, useLocation, useSearchParams } from "react-router";
 import {
   type PortalId,
   usePortalRoutes,
@@ -8,6 +8,7 @@ import {
 import { useTheme } from "@/features/theme/ThemeProvider";
 import type { ThemeId } from "@/features/theme/theme-registry";
 import { BRAND_NAME, BRAND_TAGLINE } from "@/lib/brand";
+import { safeReturnTo } from "@/portals/registry";
 import { loginPathWithReturnTo } from "./return-navigation";
 
 const THEME_ICONS: Record<ThemeId, typeof Sun> = {
@@ -16,23 +17,73 @@ const THEME_ICONS: Record<ThemeId, typeof Sun> = {
   dark: Moon,
 };
 
-/** 七个认证页面共用导航壳，等待、失败和关闭注册时也保留出口。 */
-export function LoginShell({
-  portal,
+/** 底部切换栏固定四槽顺序，与 PORTALS 注册表一一对应，不剔除当前端。 */
+export const LOGIN_PORTAL_ORDER: readonly PortalId[] = [
+  "student",
+  "teacher",
+  "personal",
+  "admin",
+] as const;
+
+const LoginShellMountedContext = createContext(false);
+
+/** 依据当前路由路径、合法 returnTo 查询参数与显式兜底推导唯一激活门户。 */
+export function resolveLoginShellPortal(
+  pathname: string,
+  returnTo: string | null,
+  fallbackPortal: PortalId = "student",
+): PortalId {
+  if (pathname === "/p" || pathname.startsWith("/p/")) return "personal";
+  if (pathname === "/a" || pathname.startsWith("/a/")) return "admin";
+  if (pathname === "/t/login" && safeReturnTo(returnTo, "admin", "") !== "") {
+    return "admin";
+  }
+  if (pathname === "/t" || pathname.startsWith("/t/")) return "teacher";
+  if (pathname === "/s" || pathname.startsWith("/s/")) return "student";
+  return fallbackPortal;
+}
+
+/** 计算底部四槽分段链接的目标 returnTo：切离管理端时自动剥离 /a/* 防黏着锁死。 */
+export function resolvePortalSwitchReturnTo(
+  targetPortal: PortalId,
+  currentReturnTo: string | null,
+): string | null {
+  const adminReturnTo = safeReturnTo(currentReturnTo, "admin", "");
+  if (targetPortal === "admin") {
+    return adminReturnTo !== "" ? adminReturnTo : "/a";
+  }
+  return adminReturnTo !== "" ? null : currentReturnTo;
+}
+
+function LoginShellFrame({
+  fallbackPortal,
   children,
 }: {
-  portal: PortalId;
+  fallbackPortal: PortalId;
   children: ReactNode;
 }) {
   const PORTALS = usePortalRoutes().all;
+  const location = useLocation();
   const [params] = useSearchParams();
   const { themeId, themes, setTheme } = useTheme();
-  const otherPortals = (Object.keys(PORTALS) as PortalId[]).filter(
-    (id) => id !== portal,
+  const currentReturnTo = params.get("returnTo");
+  const activePortal = resolveLoginShellPortal(
+    location.pathname,
+    currentReturnTo,
+    fallbackPortal,
   );
 
+  useEffect(() => {
+    if (activePortal !== "student") return;
+    const root = document.documentElement;
+    root.classList.add("student-theme");
+    return () => {
+      root.classList.remove("student-theme");
+    };
+  }, [activePortal]);
+
   return (
-    <main className="relative flex min-h-dvh flex-col items-center justify-center gap-6 bg-background px-4 py-10 text-foreground sm:px-6">
+    <main className="relative flex min-h-dvh flex-col items-center justify-start gap-6 bg-background px-4 pt-8 pb-10 text-foreground sm:px-6 sm:pt-[max(3rem,10dvh)] sm:pb-12">
       <div className="flex w-full max-w-[420px] items-center justify-between gap-3">
         <header className="min-w-0">
           <Link
@@ -68,7 +119,7 @@ export function LoginShell({
                 aria-label={`切换到${spec.shortLabel}主题`}
                 aria-pressed={active}
                 onClick={() => setTheme(spec.id)}
-                className={`inline-flex h-7 max-md:min-h-9 pointer-coarse:min-h-9 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors ${
+                className={`inline-flex h-7 min-w-11 max-md:min-h-11 pointer-coarse:min-h-11 items-center justify-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors ${
                   active
                     ? "bg-accent text-accent-foreground shadow-2xs"
                     : "text-muted-foreground hover:text-foreground"
@@ -82,26 +133,59 @@ export function LoginShell({
         </div>
       </div>
 
-      <div className="flex w-full flex-col items-center gap-6">{children}</div>
+      <LoginShellMountedContext value={true}>
+        <div className="flex w-full flex-col items-center gap-6">{children}</div>
+      </LoginShellMountedContext>
 
       <nav
         aria-label="切换登录端口"
-        className="flex max-w-[420px] flex-wrap items-center justify-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-card/75 px-3 py-1.5 text-xs text-muted-foreground shadow-2xs"
+        className="inline-flex max-w-[420px] flex-wrap items-center justify-center gap-0.5 rounded-xl border border-[var(--border-hairline)] bg-card p-1 text-xs text-muted-foreground shadow-2xs"
       >
-        <span className="px-1">切换登录端口</span>
-        {otherPortals.map((id) => (
-          <Link
-            key={id}
-            to={loginPathWithReturnTo(
-              PORTALS[id].loginPath,
-              id === "admin" ? PORTALS.admin.homePath : params.get("returnTo"),
-            )}
-            className="inline-flex h-8 max-md:min-h-10 pointer-coarse:min-h-10 items-center rounded-lg px-2.5 font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
-          >
-            {PORTALS[id].label}
-          </Link>
-        ))}
+        {LOGIN_PORTAL_ORDER.map((id) => {
+          const active = id === activePortal;
+          return (
+            <Link
+              key={id}
+              to={loginPathWithReturnTo(
+                PORTALS[id].loginPath,
+                resolvePortalSwitchReturnTo(id, currentReturnTo),
+              )}
+              aria-current={active ? "page" : undefined}
+              className={`inline-flex h-8 min-w-11 max-md:min-h-11 pointer-coarse:min-h-11 items-center justify-center rounded-lg px-3 font-medium transition-colors ${
+                active
+                  ? "bg-accent text-accent-foreground shadow-2xs"
+                  : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+              }`}
+            >
+              {PORTALS[id].label}
+            </Link>
+          );
+        })}
       </nav>
     </main>
+  );
+}
+
+/** 七个认证页面共用导航壳；外层已挂载 LoginShellLayout 时自动幂等透传子节点。 */
+export function LoginShell({
+  portal = "student",
+  children,
+}: {
+  portal?: PortalId;
+  children: ReactNode;
+}) {
+  const outerMounted = useContext(LoginShellMountedContext);
+  if (outerMounted) {
+    return <>{children}</>;
+  }
+  return <LoginShellFrame fallbackPortal={portal}>{children}</LoginShellFrame>;
+}
+
+/** 顶层认证路由共享持久布局：切端时顶栏与底栏 DOM 常驻不卸载。 */
+export function LoginShellLayout() {
+  return (
+    <LoginShellFrame fallbackPortal="student">
+      <Outlet />
+    </LoginShellFrame>
   );
 }

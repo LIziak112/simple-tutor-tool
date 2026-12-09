@@ -3,12 +3,6 @@ import { Navigate, Route } from "react-router";
 import { StudentRouteFallback, withPageSuspense } from "./route-fallbacks";
 
 const InkFeelPage = lazy(() => import("../pages/InkFeelPage"));
-const StudentLinkLoginPage = lazy(
-  () => import("../pages/student/StudentLinkLoginPage"),
-);
-const StudentLoginPage = lazy(
-  () => import("../pages/student/StudentLoginPage"),
-);
 const StudentLayout = lazy(() => import("../pages/student/StudentLayout"));
 const StudentHomePage = lazy(() => import("../pages/student/StudentHomePage"));
 const StudentSettingsPage = lazy(
@@ -143,59 +137,41 @@ export const sharedLearningChildRoutes = (
   </>
 );
 
-/** 学生端路由（`/s/*`） */
+/** 学生端业务路由（`/s/*`，认证页统一收口至顶层 `LoginShellLayout`） */
 export const studentRoutes = (
-  <>
+  <Route
+    path="/s"
+    element={
+      <Suspense fallback={<StudentRouteFallback />}>
+        <StudentLayout />
+      </Suspense>
+    }
+  >
+    <Route index element={<Navigate to="/s/home" replace />} />
+    {sharedLearningChildRoutes}
     <Route
-      path="/s/:token"
-      element={
-        <Suspense fallback={<StudentRouteFallback />}>
-          <StudentLinkLoginPage />
-        </Suspense>
-      }
+      path="assignments"
+      element={withPageSuspense(<StudentAssignmentsPage />)}
     />
     <Route
-      path="/s/login"
-      element={
-        <Suspense fallback={<StudentRouteFallback />}>
-          <StudentLoginPage />
-        </Suspense>
-      }
+      path="assignments/:id"
+      element={withPageSuspense(<StudentAssignmentAttemptPage />)}
     />
     <Route
-      path="/s"
-      element={
-        <Suspense fallback={<StudentRouteFallback />}>
-          <StudentLayout />
-        </Suspense>
-      }
-    >
-      <Route index element={<Navigate to="/s/home" replace />} />
-      {sharedLearningChildRoutes}
-      <Route
-        path="assignments"
-        element={withPageSuspense(<StudentAssignmentsPage />)}
-      />
-      <Route
-        path="assignments/:id"
-        element={withPageSuspense(<StudentAssignmentAttemptPage />)}
-      />
-      <Route
-        path="attempts/:attemptId"
-        element={withPageSuspense(<StudentAttemptPage />)}
-      />
-      <Route
-        path="courses/:id/units/:unitId"
-        element={withPageSuspense(<StudentCourseUnitPage />)}
-      />
-      <Route
-        path="lectures/:id/lesson/run"
-        element={withPageSuspense(<StudentLessonRunPage />)}
-      />
-      <Route
-        path="records/wrong"
-        element={<Navigate to="/s/wrong" replace />}
-      />
-    </Route>
-  </>
+      path="attempts/:attemptId"
+      element={withPageSuspense(<StudentAttemptPage />)}
+    />
+    <Route
+      path="courses/:id/units/:unitId"
+      element={withPageSuspense(<StudentCourseUnitPage />)}
+    />
+    <Route
+      path="lectures/:id/lesson/run"
+      element={withPageSuspense(<StudentLessonRunPage />)}
+    />
+    <Route
+      path="records/wrong"
+      element={<Navigate to="/s/wrong" replace />}
+    />
+  </Route>
 );

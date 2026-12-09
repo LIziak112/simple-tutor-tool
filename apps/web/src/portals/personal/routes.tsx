@@ -5,12 +5,6 @@ import { sharedLearningChildRoutes } from "../student-routes";
 import { sharedManagementChildRoutes } from "../teacher-routes";
 
 const InkFeelPage = lazy(() => import("../../pages/InkFeelPage"));
-const PersonalLoginPage = lazy(
-  () => import("../../pages/personal/PersonalLoginPage"),
-);
-const PersonalRegisterPage = lazy(
-  () => import("../../pages/personal/PersonalRegisterPage"),
-);
 const PersonalLayout = lazy(() => import("./PersonalLayout"));
 const PersonalStudentPage = lazy(() => import("./PersonalStudentPage"));
 const PersonalStudentAttemptPage = lazy(() =>
@@ -34,25 +28,9 @@ const TeacherKernelRunPage = lazy(() =>
   })),
 );
 
-/** 个人门户（`/p/*`）路由：复用学习端与管理端共享子路由，仅覆写个人门户专属运行入口 */
+/** 个人门户（`/p/*`）业务路由：复用学习端与管理端共享子路由，认证页统一收口至顶层 `LoginShellLayout` */
 export const personalRoutes = (
   <>
-    <Route
-      path="/p/login"
-      element={
-        <Suspense fallback={<StudentRouteFallback />}>
-          <PersonalLoginPage />
-        </Suspense>
-      }
-    />
-    <Route
-      path="/p/register"
-      element={
-        <Suspense fallback={<StudentRouteFallback />}>
-          <PersonalRegisterPage />
-        </Suspense>
-      }
-    />
     <Route
       path="/p/learn"
       element={

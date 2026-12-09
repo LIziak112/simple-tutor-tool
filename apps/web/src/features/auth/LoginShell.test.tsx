@@ -1,12 +1,49 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it } from "vitest";
-import { render, screen, within } from "@/test/render-with-portal";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "@/App";
+import { ApiError } from "@/lib/api-response";
+import { testClientServices } from "@/test/portal-fixture";
+import { fireEvent, render, screen, within } from "@/test/render-with-portal";
 import { AuthScreenError, AuthScreenLoading } from "./AuthScreen";
 import { LoginShell } from "./LoginShell";
 
+beforeEach(() => {
+  document.documentElement.classList.remove("student-theme");
+  vi.spyOn(testClientServices, "fetchStudentMe").mockRejectedValue(
+    new ApiError("UNAUTHORIZED", "未登录或会话已过期，请重新登录", 401),
+  );
+  vi.spyOn(testClientServices, "fetchTeacherStatus").mockResolvedValue({
+    hasTeacher: true,
+    registrationOpen: false,
+    personalRegistrationOpen: false,
+  });
+  vi.spyOn(testClientServices, "loginStudentByLinkApi").mockRejectedValue(
+    new ApiError("LINK_INVALID", "专属链接不存在或已失效", 401),
+  );
+});
+
+afterEach(() => {
+  document.documentElement.classList.remove("student-theme");
+  vi.restoreAllMocks();
+});
+
+function renderAppAt(initialEntry: string) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[initialEntry]}>
+        <App />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
 describe("统一登录壳", () => {
   it.each(["loading", "error", "closed"])(
-    "%s 状态仍有首页和其他门户出口",
+    "%s 状态保持首页出口与固定四槽分段导航",
     (state) => {
       render(
         <MemoryRouter initialEntries={["/p/login?returnTo=%2Ft%2Fcourses"]}>
@@ -21,6 +58,7 @@ describe("统一登录壳", () => {
           </LoginShell>
         </MemoryRouter>,
       );
+
       expect(screen.getByRole("link", { name: "返回首页" })).toHaveAttribute(
         "href",
         "/",
@@ -28,17 +66,214 @@ describe("统一登录壳", () => {
       const nav = within(
         screen.getByRole("navigation", { name: "切换登录端口" }),
       );
+      const links = nav.getAllByRole("link");
+      expect(links.map((link) => link.textContent)).toEqual([
+        "学生端",
+        "教师端",
+        "个人学习端",
+        "管理端",
+      ]);
+      expect(nav.getByRole("link", { name: "个人学习端" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      expect(nav.getByRole("link", { name: "学生端" })).not.toHaveAttribute(
+        "aria-current",
+      );
       expect(nav.getByRole("link", { name: "教师端" })).toHaveAttribute(
         "href",
         "/t/login?returnTo=%2Ft%2Fcourses",
       );
-      expect(
-        nav.queryByRole("link", { name: "个人学习端" }),
-      ).not.toBeInTheDocument();
       expect(nav.getByRole("link", { name: "管理端" })).toHaveAttribute(
         "href",
         "/t/login?returnTo=%2Fa",
       );
     },
   );
+
+  it("管理端回跳参数下高亮管理端槽位，切往其他三端自动剥离 /a/* 防锁死并保留管理端深链", () => {
+    const view = render(
+      <MemoryRouter initialEntries={["/t/login?returnTo=%2Fa"]}>
+        <LoginShell portal="teacher">
+          <p>表单内容</p>
+        </LoginShell>
+      </MemoryRouter>,
+    );
+
+    let nav = within(screen.getByRole("navigation", { name: "切换登录端口" }));
+    expect(nav.getByRole("link", { name: "管理端" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(nav.getByRole("link", { name: "教师端" })).not.toHaveAttribute(
+      "aria-current",
+    );
+    expect(nav.getByRole("link", { name: "教师端" })).toHaveAttribute(
+      "href",
+      "/t/login",
+    );
+    expect(nav.getByRole("link", { name: "学生端" })).toHaveAttribute(
+      "href",
+      "/s/login",
+    );
+    expect(nav.getByRole("link", { name: "个人学习端" })).toHaveAttribute(
+      "href",
+      "/p/login",
+    );
+
+    view.unmount();
+
+    const deepView = render(
+      <MemoryRouter initialEntries={["/t/login?returnTo=%2Fa%2Fteachers"]}>
+        <LoginShell portal="teacher">
+          <p>深链表单</p>
+        </LoginShell>
+      </MemoryRouter>,
+    );
+
+    nav = within(screen.getByRole("navigation", { name: "切换登录端口" }));
+    expect(nav.getByRole("link", { name: "管理端" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(nav.getByRole("link", { name: "管理端" })).toHaveAttribute(
+      "href",
+      "/t/login?returnTo=%2Fa%2Fteachers",
+    );
+    expect(nav.getByRole("link", { name: "教师端" })).toHaveAttribute(
+      "href",
+      "/t/login",
+    );
+
+    deepView.unmount();
+
+    render(
+      <MemoryRouter initialEntries={["/t/login?returnTo=%2F%2Fa"]}>
+        <LoginShell portal="teacher">
+          <p>非法回跳</p>
+        </LoginShell>
+      </MemoryRouter>,
+    );
+
+    nav = within(screen.getByRole("navigation", { name: "切换登录端口" }));
+    expect(nav.getByRole("link", { name: "教师端" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(nav.getByRole("link", { name: "管理端" })).not.toHaveAttribute(
+      "aria-current",
+    );
+  });
+
+  it("真实 App 四端连续切换时顶栏与底栏 DOM 节点零卸载重挂，且精确同步 student-theme", async () => {
+    renderAppAt("/s/login");
+
+    expect(
+      await screen.findByRole("heading", { name: "学生登录" }),
+    ).toBeInTheDocument();
+    const initialHeaderLink = screen.getByRole("link", { name: "返回首页" });
+    const initialBottomNav = screen.getByRole("navigation", {
+      name: "切换登录端口",
+    });
+    expect(document.documentElement.classList.contains("student-theme")).toBe(
+      true,
+    );
+
+    fireEvent.click(
+      within(initialBottomNav).getByRole("link", { name: "教师端" }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "教师登录" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "返回首页" })).toBe(
+      initialHeaderLink,
+    );
+    expect(
+      screen.getByRole("navigation", { name: "切换登录端口" }),
+    ).toBe(initialBottomNav);
+    expect(document.documentElement.classList.contains("student-theme")).toBe(
+      false,
+    );
+
+    fireEvent.click(
+      within(initialBottomNav).getByRole("link", { name: "个人学习端" }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "个人学习登录" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "返回首页" })).toBe(
+      initialHeaderLink,
+    );
+    expect(
+      screen.getByRole("navigation", { name: "切换登录端口" }),
+    ).toBe(initialBottomNav);
+    expect(document.documentElement.classList.contains("student-theme")).toBe(
+      false,
+    );
+
+    fireEvent.click(
+      within(initialBottomNav).getByRole("link", { name: "管理端" }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "管理端登录" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "返回首页" })).toBe(
+      initialHeaderLink,
+    );
+    expect(
+      screen.getByRole("navigation", { name: "切换登录端口" }),
+    ).toBe(initialBottomNav);
+    expect(
+      within(initialBottomNav).getByRole("link", { name: "管理端" }),
+    ).toHaveAttribute("aria-current", "page");
+
+    fireEvent.click(
+      within(initialBottomNav).getByRole("link", { name: "学生端" }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "学生登录" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "返回首页" })).toBe(
+      initialHeaderLink,
+    );
+    expect(
+      screen.getByRole("navigation", { name: "切换登录端口" }),
+    ).toBe(initialBottomNav);
+    expect(document.documentElement.classList.contains("student-theme")).toBe(
+      true,
+    );
+  });
+
+  it("从失效专属链接 /s/bad-token 点去密码登录跳 /s/login 后保持 student-theme 不丢失且外壳常驻", async () => {
+    renderAppAt("/s/bad-token");
+
+    const initialHeaderLink = screen.getByRole("link", { name: "返回首页" });
+    const initialBottomNav = screen.getByRole("navigation", {
+      name: "切换登录端口",
+    });
+    expect(document.documentElement.classList.contains("student-theme")).toBe(
+      true,
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "链接已失效" }),
+    ).toBeInTheDocument();
+    expect(document.documentElement.classList.contains("student-theme")).toBe(
+      true,
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "去密码登录" }));
+    expect(
+      await screen.findByRole("heading", { name: "学生登录" }),
+    ).toBeInTheDocument();
+    expect(document.documentElement.classList.contains("student-theme")).toBe(
+      true,
+    );
+    expect(screen.getByRole("link", { name: "返回首页" })).toBe(
+      initialHeaderLink,
+    );
+    expect(
+      screen.getByRole("navigation", { name: "切换登录端口" }),
+    ).toBe(initialBottomNav);
+  });
 });

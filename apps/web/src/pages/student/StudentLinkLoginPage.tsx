@@ -5,11 +5,9 @@ import { Button } from "@/components/ui/button";
 import { AuthScreenError, AuthScreenLoading } from "@/features/auth/AuthScreen";
 import { LoginShell } from "@/features/auth/LoginShell";
 import { useStudentLinkEntry } from "@/features/auth/use-student-link-entry";
-import { useStudentTheme } from "@/features/student/use-student-theme";
 import { ApiError } from "@/lib/api-response";
 
 export default function StudentLinkLoginPage() {
-  useStudentTheme();
   const { token = "" } = useParams<{ token: string }>();
   const linkLogin = useStudentLinkEntry(token);
 

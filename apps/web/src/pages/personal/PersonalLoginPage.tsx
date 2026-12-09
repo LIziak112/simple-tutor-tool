@@ -5,7 +5,7 @@ import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import { AuthCardShell } from "@/components/patterns/AuthCardShell";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { AuthScreenError, AuthScreenLoading } from "@/features/auth/AuthScreen";
+import { AuthScreenError } from "@/features/auth/AuthScreen";
 import { LoginShell } from "@/features/auth/LoginShell";
 import { useLoginPersonal } from "@/features/auth/personal-auth";
 import { useTeacherStatus } from "@/features/auth/teacher-auth";
@@ -33,13 +33,6 @@ export function PersonalLoginPage() {
   const [password, setPassword] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
 
-  if (statusQuery.isPending) {
-    return (
-      <LoginShell portal="personal">
-        <AuthScreenLoading text="正在检查初始状态…" />
-      </LoginShell>
-    );
-  }
   if (statusQuery.isError) {
     return (
       <LoginShell portal="personal">
@@ -54,7 +47,7 @@ export function PersonalLoginPage() {
       </LoginShell>
     );
   }
-  if (!statusQuery.data.hasTeacher) {
+  if (statusQuery.data && !statusQuery.data.hasTeacher) {
     return (
       <Navigate to={loginPathWithReturnTo("/t/setup", returnTo)} replace />
     );
@@ -106,10 +99,10 @@ export function PersonalLoginPage() {
         title="个人学习登录"
         subtitle="一个账号同时拥有学习做题与题库管理两个视角"
         footer={
-          <div className="space-y-1.5">
+          <>
             <p>连续输错 5 次将临时锁定 10 分钟。</p>
-            {statusQuery.data.personalRegistrationOpen ? (
-              <p className="text-xs">
+            {statusQuery.data?.personalRegistrationOpen ? (
+              <p>
                 没有账号？
                 <Link
                   to={loginPathWithReturnTo("/p/register", returnTo)}
@@ -119,7 +112,7 @@ export function PersonalLoginPage() {
                 </Link>
               </p>
             ) : null}
-          </div>
+          </>
         }
       >
         <form

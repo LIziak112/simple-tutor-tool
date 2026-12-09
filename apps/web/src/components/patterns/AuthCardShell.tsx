@@ -56,7 +56,9 @@ export function AuthCardShell({
 
       {footer !== undefined ? (
         <div className="mt-6 border-t border-[var(--border-hairline)] pt-4 text-center text-xs leading-relaxed text-muted-foreground">
-          {footer}
+          <div className="flex min-h-11 flex-col items-center justify-center gap-1">
+            {footer}
+          </div>
         </div>
       ) : null}
     </div>

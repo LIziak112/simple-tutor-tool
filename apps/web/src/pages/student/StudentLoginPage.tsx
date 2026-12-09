@@ -6,14 +6,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { LoginShell } from "@/features/auth/LoginShell";
 import { useLoginStudent, useStudentMe } from "@/features/auth/student-auth";
-import { useStudentTheme } from "@/features/student/use-student-theme";
 import { ApiError } from "@/lib/api-response";
 import { safeReturnTo } from "@/portals/registry";
 
 export default function StudentLoginPage() {
   const [searchParams] = useSearchParams();
   const returnTo = searchParams.get("returnTo");
-  useStudentTheme();
   const meQuery = useStudentMe();
   const loginMutation = useLoginStudent();
   const navigate = useNavigate();

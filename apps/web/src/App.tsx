@@ -1,7 +1,12 @@
 import { lazy, Suspense } from "react";
 import { Navigate, Route, Routes } from "react-router";
+import { AuthScreenLoading } from "./features/auth/AuthScreen";
+import { LoginShellLayout } from "./features/auth/LoginShell";
 import { HomePage } from "./pages/HomePage";
 import { NotFoundPage } from "./pages/NotFoundPage";
+import PersonalLoginPage from "./pages/personal/PersonalLoginPage";
+import StudentLoginPage from "./pages/student/StudentLoginPage";
+import { LoginPage } from "./pages/teacher/LoginPage";
 import { adminRoutes } from "./portals/admin-routes";
 import { personalRoutes } from "./portals/personal/routes";
 import { studentRoutes } from "./portals/student-routes";
@@ -36,8 +41,16 @@ const devOnlyRoutes = import.meta.env.DEV
 
 /** 用户手感调校页独立加载，生产构建保留实验与学习门户试写地址。 */
 const InkFeelPage = lazy(() => import("./pages/InkFeelPage"));
+const StudentLinkLoginPage = lazy(
+  () => import("./pages/student/StudentLinkLoginPage"),
+);
+const SetupPage = lazy(() => import("./pages/teacher/SetupPage"));
+const RegisterPage = lazy(() => import("./pages/teacher/RegisterPage"));
+const PersonalRegisterPage = lazy(
+  () => import("./pages/personal/PersonalRegisterPage"),
+);
 
-/** 顶层路由编排：公开页与四大门户（`/t`、`/s`、`/p`、`/a`）模块化路由表汇总 */
+/** 顶层路由编排：公开页、持久认证外壳与四大门户（`/t`、`/s`、`/p`、`/a`）模块化路由表汇总 */
 export function App() {
   return (
     <Routes>
@@ -56,6 +69,44 @@ export function App() {
         path="/s/ink-feel"
         element={<Navigate to="/s/settings/ink-feel" replace />}
       />
+
+      <Route element={<LoginShellLayout />}>
+        <Route path="/s/login" element={<StudentLoginPage />} />
+        <Route
+          path="/s/:token"
+          element={
+            <Suspense fallback={<AuthScreenLoading text="页面加载中…" />}>
+              <StudentLinkLoginPage />
+            </Suspense>
+          }
+        />
+        <Route path="/t/login" element={<LoginPage />} />
+        <Route
+          path="/t/setup"
+          element={
+            <Suspense fallback={<AuthScreenLoading text="页面加载中…" />}>
+              <SetupPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="/t/register"
+          element={
+            <Suspense fallback={<AuthScreenLoading text="页面加载中…" />}>
+              <RegisterPage />
+            </Suspense>
+          }
+        />
+        <Route path="/p/login" element={<PersonalLoginPage />} />
+        <Route
+          path="/p/register"
+          element={
+            <Suspense fallback={<AuthScreenLoading text="页面加载中…" />}>
+              <PersonalRegisterPage />
+            </Suspense>
+          }
+        />
+      </Route>
 
       {teacherRoutes}
       {studentRoutes}

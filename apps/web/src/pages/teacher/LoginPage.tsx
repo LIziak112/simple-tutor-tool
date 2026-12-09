@@ -1,12 +1,18 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { teacherLoginNameSchema } from "@tutor/contract";
-import { Loader2, LogIn, Presentation, TriangleAlert } from "lucide-react";
+import {
+  Loader2,
+  LogIn,
+  Presentation,
+  ShieldCheck,
+  TriangleAlert,
+} from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import { AuthCardShell } from "@/components/patterns/AuthCardShell";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { AuthScreenError, AuthScreenLoading } from "@/features/auth/AuthScreen";
+import { AuthScreenError } from "@/features/auth/AuthScreen";
 import { LoginShell } from "@/features/auth/LoginShell";
 import {
   useLoginTeacher,
@@ -32,6 +38,8 @@ export function LoginPage() {
 
   const [searchParams] = useSearchParams();
   const returnTo = searchParams.get("returnTo");
+  const isAdminPortal = safeReturnTo(returnTo, "admin", "") !== "";
+  const portal = isAdminPortal ? "admin" : "teacher";
   const statusQuery = useTeacherStatus();
   const loginMutation = useLoginTeacher();
   const navigate = useNavigate();
@@ -40,16 +48,9 @@ export function LoginPage() {
   const [password, setPassword] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
 
-  if (statusQuery.isPending) {
-    return (
-      <LoginShell portal="teacher">
-        <AuthScreenLoading text="正在检查初始状态…" />
-      </LoginShell>
-    );
-  }
   if (statusQuery.isError) {
     return (
-      <LoginShell portal="teacher">
+      <LoginShell portal={portal}>
         <AuthScreenError
           message={
             statusQuery.error instanceof Error
@@ -61,7 +62,7 @@ export function LoginPage() {
       </LoginShell>
     );
   }
-  if (!statusQuery.data.hasTeacher) {
+  if (statusQuery.data && !statusQuery.data.hasTeacher) {
     return (
       <Navigate to={loginPathWithReturnTo("/t/setup", returnTo)} replace />
     );
@@ -124,35 +125,37 @@ export function LoginPage() {
   const shownError = formError ?? serverErrorMessage(loginMutation.error);
 
   return (
-    <LoginShell portal="teacher">
+    <LoginShell portal={portal}>
       <AuthCardShell
-        icon={Presentation}
-        title="教师登录"
-        subtitle="输入登录名与密码进入辅导与教研工作台"
+        icon={isAdminPortal ? ShieldCheck : Presentation}
+        title={isAdminPortal ? "管理端登录" : "教师登录"}
+        subtitle={
+          isAdminPortal
+            ? "使用具备系统管理权限的教师账号登录"
+            : "输入登录名与密码进入辅导与教研工作台"
+        }
         footer={
-          <div className="space-y-1.5">
-            <p>连续输错 5 次将临时锁定 10 分钟。</p>
-            {statusQuery.data.registrationOpen ? (
-              <p className="text-xs">
-                没有账号？
-                <Link
-                  to={loginPathWithReturnTo("/t/register", returnTo)}
-                  className="mx-1 font-medium text-primary underline-offset-4 hover:underline"
-                >
-                  注册
-                </Link>
-              </p>
-            ) : null}
-            <p>
-              个人学习账号？
-              <Link
-                to={loginPathWithReturnTo("/p/login", returnTo)}
-                className="mx-1 font-medium text-primary underline-offset-4 hover:underline"
-              >
-                去个人学习登录
-              </Link>
-            </p>
-          </div>
+          isAdminPortal ? (
+            <>
+              <p>连续输错 5 次将临时锁定 10 分钟。</p>
+              <p>仅限系统管理员访问账号与全局配置。</p>
+            </>
+          ) : (
+            <>
+              <p>连续输错 5 次将临时锁定 10 分钟。</p>
+              {statusQuery.data?.registrationOpen ? (
+                <p>
+                  没有账号？
+                  <Link
+                    to={loginPathWithReturnTo("/t/register", returnTo)}
+                    className="mx-1 font-medium text-primary underline-offset-4 hover:underline"
+                  >
+                    注册
+                  </Link>
+                </p>
+              ) : null}
+            </>
+          )
         }
       >
         <form
