@@ -118,7 +118,7 @@ export function studentQuestionReviewFacts(db: Database.Database, namespaceId: s
     if (!node.question || !node.projected.active) return [];
     const scope = { namespaceId, runId: run.record.runId, nodeId: node.nodeId };
     return [{
-      nodeId: node.nodeId, questionNo: index + 1, stemMd: node.question.stemMd,
+      nodeId: node.nodeId, questionKey: node.questionKey, questionNo: index + 1, stemMd: node.question.stemMd,
       studentFlag: node.learning.studentFlag, canFlag: run.record.status === 'draft' && !run.deadlinePassed,
       canCorrect: run.released && node.latest !== undefined, correction: readQuestionCorrection(db, scope),
     }];
@@ -149,7 +149,7 @@ export function studentRecordRows(runs: StudentLearning, filters: StudentRecords
     && (!filters.courseId || r.courseId === filters.courseId) && (!filters.assignmentId || r.assignmentId === filters.assignmentId)
     && (!filters.from || r.lastActivityAt >= filters.from) && (!filters.to || r.lastActivityAt <= filters.to));
   records.sort((a, b) => filters.sort === 'started_asc' ? a.startedAt.localeCompare(b.startedAt) || a.attemptId.localeCompare(b.attemptId)
-    : (filters.sort === 'started_desc' ? b.startedAt.localeCompare(a.startedAt) : b.lastActivityAt.localeCompare(a.lastActivityAt)) || b.attemptId.localeCompare(a.attemptId));
+    : (filters.sort === 'started_desc' ? b.startedAt.localeCompare(a.startedAt) : b.lastActivityAt.localeCompare(a.lastActivityAt)) || b.attemptId.localeCompare(b.attemptId));
   return studentRecordsDataSchema.parse({ records: records.slice(filters.offset, filters.offset + filters.limit), total: records.length });
 }
 

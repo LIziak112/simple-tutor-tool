@@ -134,6 +134,7 @@ export const studentCorrectionNoteSchema = z.object({
 
 const studentQuestionReviewFactSchema = z.object({
   nodeId: z.string().min(1),
+  questionKey: z.string().min(1).optional(),
   questionNo: z.number().int().positive(),
   stemMd: z.string(),
   studentFlag: studentFlagSchema.nullable(),

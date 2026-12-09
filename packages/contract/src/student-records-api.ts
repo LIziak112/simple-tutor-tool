@@ -309,6 +309,7 @@ export const studentAttemptContextSchema = studentRecordRowSchema.extend({
   questionFacts: z.array(z.object({
     nodeId: z.string(),
     questionId: z.string(),
+    questionKey: z.string().min(1).optional(),
     questionRevisionId: z.string(),
     studentFlag: studentFlagSchema.nullable(),
     changeCount: z.number().int().nonnegative().nullable(),

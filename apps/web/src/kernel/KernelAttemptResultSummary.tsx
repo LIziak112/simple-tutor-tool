@@ -10,7 +10,7 @@ import {
   rubricReviewSchema, rubricSchema, studentAttemptContextSchema, studentQuestionReviewFactsSchema,
 } from '@tutor/contract';
 import { BookX, RotateCcw } from 'lucide-react';
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useInRouterContext, useLocation, useNavigate } from 'react-router';
 import { z } from 'zod';
 import { Badge } from '@/components/ui/badge';
@@ -36,9 +36,11 @@ function isPlainRecord(val: unknown): val is Record<string, unknown> {
 export interface AttemptReviewSupplementalState {
   readonly contextMeta: StudentAttemptContext | null;
   readonly reviewFactByNodeId: ReadonlyMap<string, StudentQuestionReviewFact>;
+  readonly questionKeyByNodeId: ReadonlyMap<string, string>;
   readonly rubricByNodeId: ReadonlyMap<string, RubricReview>;
   readonly correctedNodeIds: ReadonlySet<string>;
   readonly unsureFromFacts: ReadonlySet<string>;
+  readonly resolveQuestionKeys: () => Promise<ReadonlyMap<string, string>>;
   readonly updateCorrectionNote: (
     nodeId: string,
     correction: { readonly text: string; readonly revision: number; readonly updatedAt: string } | null,
@@ -57,6 +59,11 @@ export function useAttemptReviewSupplementalData({
   const [contextMeta, setContextMeta] = useState<StudentAttemptContext | null>(null);
   const [reviewFactByNodeId, setReviewFactByNodeId] = useState<ReadonlyMap<string, StudentQuestionReviewFact>>(() => new Map());
   const [rubricByNodeId, setRubricByNodeId] = useState<ReadonlyMap<string, RubricReview>>(() => new Map());
+  const questionKeysStateRef = useRef<{
+    scope: string | null;
+    settledMap: ReadonlyMap<string, string>;
+    inFlight: Promise<ReadonlyMap<string, string>> | null;
+  }>({ scope: null, settledMap: new Map(), inFlight: null });
 
   const hasAnyRubricItem = useMemo(() => {
     for (const item of publicItems.values()) {
@@ -70,30 +77,81 @@ export function useAttemptReviewSupplementalData({
     setContextMeta(null);
     setReviewFactByNodeId(new Map());
     setRubricByNodeId(new Map());
-    if (!enabled || !attemptId) return;
-
+    if (!enabled || !attemptId) {
+      questionKeysStateRef.current = { scope: null, settledMap: new Map(), inFlight: null };
+      return;
+    }
+    const scope = `${baseUrl}::${attemptId}`;
     const ac = new AbortController();
     const encodedId = encodeURIComponent(attemptId);
 
-    void (async () => {
+    const contextKeysPromise = (async (): Promise<ReadonlyMap<string, string>> => {
+      const keys = new Map<string, string>();
       try {
         const res = await fetch(`${baseUrl}/api/student/attempts/${encodedId}/context`, { credentials: 'include', headers: STUDENT_HEADERS, signal: ac.signal });
         if (!ac.signal.aborted && res.ok) {
           const parsed = z.object({ ok: z.literal(true), data: studentAttemptContextSchema }).safeParse(await res.json());
-          if (!ac.signal.aborted && parsed.success) setContextMeta(parsed.data.data);
+          if (!ac.signal.aborted && parsed.success) {
+            const ctx = parsed.data.data;
+            for (const qf of ctx.questionFacts ?? []) { if (qf.questionKey) keys.set(qf.nodeId, qf.questionKey); }
+            setContextMeta(ctx);
+            if (keys.size > 0) {
+              setReviewFactByNodeId((prev) => {
+                let changed = false;
+                const next = new Map(prev);
+                (ctx.questionFacts ?? []).forEach((qf, idx) => {
+                  if (!qf.questionKey) return;
+                  const existing = next.get(qf.nodeId);
+                  if (!existing) {
+                    changed = true;
+                    next.set(qf.nodeId, { nodeId: qf.nodeId, questionKey: qf.questionKey, questionNo: idx + 1, stemMd: '', studentFlag: qf.studentFlag, canFlag: false, canCorrect: ctx.answersReleased, correction: null });
+                  } else if (!existing.questionKey) {
+                    changed = true;
+                    next.set(qf.nodeId, { ...existing, questionKey: qf.questionKey });
+                  }
+                });
+                return changed ? next : prev;
+              });
+            }
+          }
         }
       } catch { /* 静默降级 */ }
+      return keys;
     })();
 
-    void (async () => {
+    const reviewFactsKeysPromise = (async (): Promise<ReadonlyMap<string, string>> => {
+      const keys = new Map<string, string>();
       try {
         const res = await fetch(`${baseUrl}/api/student/attempts/${encodedId}/review-facts`, { credentials: 'include', headers: STUDENT_HEADERS, signal: ac.signal });
         if (!ac.signal.aborted && res.ok) {
           const parsed = z.object({ ok: z.literal(true), data: studentQuestionReviewFactsSchema }).safeParse(await res.json());
-          if (!ac.signal.aborted && parsed.success) setReviewFactByNodeId(new Map(parsed.data.data.questions.map((q) => [q.nodeId, q])));
+          if (!ac.signal.aborted && parsed.success) {
+            for (const q of parsed.data.data.questions) { if (q.questionKey) keys.set(q.nodeId, q.questionKey); }
+            setReviewFactByNodeId((prev) => {
+              const next = new Map<string, StudentQuestionReviewFact>();
+              for (const q of parsed.data.data.questions) {
+                const resolvedKey = q.questionKey ?? prev.get(q.nodeId)?.questionKey;
+                next.set(q.nodeId, resolvedKey ? { ...q, questionKey: resolvedKey } : q);
+              }
+              return next;
+            });
+          }
         }
       } catch { /* 静默降级 */ }
+      return keys;
     })();
+
+    const combinedPromise = Promise.all([reviewFactsKeysPromise, contextKeysPromise]).then(
+      ([factKeys, ctxKeys]): ReadonlyMap<string, string> => {
+        const merged = new Map<string, string>(ctxKeys);
+        for (const [nid, qk] of factKeys) merged.set(nid, qk);
+        if (!ac.signal.aborted && questionKeysStateRef.current.scope === scope) {
+          questionKeysStateRef.current = { scope, settledMap: merged, inFlight: null };
+        }
+        return merged;
+      },
+    );
+    questionKeysStateRef.current = { scope, settledMap: new Map(), inFlight: combinedPromise };
 
     if (hasAnyRubricItem) {
       void (async () => {
@@ -106,9 +164,17 @@ export function useAttemptReviewSupplementalData({
         } catch { /* 静默降级 */ }
       })();
     }
-
     return () => ac.abort();
   }, [attemptId, baseUrl, enabled, hasAnyRubricItem]);
+
+  const resolveQuestionKeys = useCallback(async (): Promise<ReadonlyMap<string, string>> => {
+    const expectedScope = enabled && attemptId ? `${baseUrl}::${attemptId}` : null;
+    if (!expectedScope) return new Map();
+    if (questionKeysStateRef.current.scope !== expectedScope) await Promise.resolve();
+    const cur = questionKeysStateRef.current;
+    if (cur.scope !== expectedScope) return new Map();
+    return cur.inFlight ?? cur.settledMap;
+  }, [attemptId, baseUrl, enabled]);
 
   const updateCorrectionNote = useCallback(
     (nodeId: string, correction: { readonly text: string; readonly revision: number; readonly updatedAt: string } | null) => {
@@ -123,30 +189,32 @@ export function useAttemptReviewSupplementalData({
   );
 
   const updateRubricReview = useCallback((nodeId: string, review: RubricReview) => {
-    setRubricByNodeId((prev) => {
-      const next = new Map(prev);
-      next.set(nodeId, review);
-      return next;
-    });
+    setRubricByNodeId((prev) => { const next = new Map(prev); next.set(nodeId, review); return next; });
   }, []);
+
+  const questionKeyByNodeId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const qf of contextMeta?.questionFacts ?? []) { if (qf.questionKey) map.set(qf.nodeId, qf.questionKey); }
+    for (const [nid, fact] of reviewFactByNodeId) { if (fact.questionKey) map.set(nid, fact.questionKey); }
+    return map;
+  }, [contextMeta, reviewFactByNodeId]);
 
   const correctedNodeIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const [nid, fact] of reviewFactByNodeId) {
-      if (fact.correction?.text && fact.correction.text.trim().length > 0) ids.add(nid);
-    }
+    for (const [nid, fact] of reviewFactByNodeId) { if (fact.correction?.text && fact.correction.text.trim().length > 0) ids.add(nid); }
     return ids;
   }, [reviewFactByNodeId]);
 
   const unsureFromFacts = useMemo(() => {
     const ids = new Set<string>();
-    for (const [nid, fact] of reviewFactByNodeId) {
-      if (fact.studentFlag === 'unsure') ids.add(nid);
-    }
+    for (const [nid, fact] of reviewFactByNodeId) { if (fact.studentFlag === 'unsure') ids.add(nid); }
     return ids;
   }, [reviewFactByNodeId]);
 
-  return { contextMeta, reviewFactByNodeId, rubricByNodeId, correctedNodeIds, unsureFromFacts, updateCorrectionNote, updateRubricReview };
+  return {
+    contextMeta, reviewFactByNodeId, questionKeyByNodeId, rubricByNodeId,
+    correctedNodeIds, unsureFromFacts, resolveQuestionKeys, updateCorrectionNote, updateRubricReview,
+  };
 }
 
 export interface KernelAttemptResultSummaryProps {
@@ -165,10 +233,7 @@ export interface KernelAttemptResultSummaryProps {
 
 function resolveFallbackPortalHref(pathname: string, result: WrongPracticeLaunchResult): string {
   const prefix = pathname.startsWith('/p/') ? '/p/learn' : '/s';
-  return resolveWrongPracticeHref(
-    { learning: (sub: string) => (sub === '' ? prefix : `${prefix}/${sub.replace(/^\//, '')}`) },
-    result,
-  );
+  return resolveWrongPracticeHref({ learning: (sub: string) => (sub === '' ? prefix : `${prefix}/${sub.replace(/^\//, '')}`) }, result);
 }
 
 function RouterNavigationBridge({ children }: { readonly children: (nav: { readonly pathname: string; readonly go: (to: string) => void }) => ReactNode }) {
@@ -179,9 +244,7 @@ function RouterNavigationBridge({ children }: { readonly children: (nav: { reado
 
 export function KernelAttemptResultSummary(props: KernelAttemptResultSummaryProps) {
   const inRouter = useInRouterContext();
-  if (inRouter) {
-    return <RouterNavigationBridge>{(nav) => <ResultSummaryBody {...props} pathname={nav.pathname} onNavigate={nav.go} />}</RouterNavigationBridge>;
-  }
+  if (inRouter) return <RouterNavigationBridge>{(nav) => <ResultSummaryBody {...props} pathname={nav.pathname} onNavigate={nav.go} />}</RouterNavigationBridge>;
   return (
     <ResultSummaryBody
       {...props}
@@ -198,6 +261,14 @@ function ResultSummaryBody({
   const runtime = useOptionalPortalRuntime();
   const [practiceBusy, setPracticeBusy] = useState(false);
   const [practiceError, setPracticeError] = useState<string | null>(null);
+  const latestSupplementalRef = useRef(supplemental);
+  latestSupplementalRef.current = supplemental;
+
+  const contextQuestionKeyByNodeId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const qf of supplemental.contextMeta?.questionFacts ?? []) { if (qf.questionKey) map.set(qf.nodeId, qf.questionKey); }
+    return map;
+  }, [supplemental.contextMeta]);
 
   const stats = useMemo(() => {
     const totalCount = spec.nodes.length;
@@ -207,6 +278,7 @@ function ResultSummaryBody({
     let pendingRubricCount = 0;
     let hasAnyFeedback = view.summary !== undefined;
     const wrongQuestionIds: string[] = [];
+    const wrongNodes: { readonly nodeId: string; readonly fallbackId: string }[] = [];
     const seenWrongIds = new Set<string>();
     const byType = new Map<string, { total: number; correct: number; wrong: number; pending: number }>();
 
@@ -217,7 +289,8 @@ function ResultSummaryBody({
       const item = primaryRef ? publicItems.get(`${primaryRef.itemId}@${primaryRef.version}`) : undefined;
       const meta = parseQuestionSlotMeta(item);
       const payload = isPlainRecord(item?.publicPayload) ? item.publicPayload : null;
-      const qid = typeof payload?.['id'] === 'string' && payload['id'].trim() ? payload['id'] : nodeSpec.nodeId;
+      const fallbackId = typeof payload?.['id'] === 'string' && payload['id'].trim() ? payload['id'] : nodeSpec.nodeId;
+      const qid = supplemental.reviewFactByNodeId.get(nodeSpec.nodeId)?.questionKey ?? contextQuestionKeyByNodeId.get(nodeSpec.nodeId) ?? fallbackId;
       const typeLabel = KERNEL_QUESTION_TYPE_LABELS[meta.questionType] || meta.questionType || '题目';
 
       if (!byType.has(typeLabel)) byType.set(typeLabel, { total: 0, correct: 0, wrong: 0, pending: 0 });
@@ -231,6 +304,7 @@ function ResultSummaryBody({
       } else if (rawOutcome === 'incorrect') {
         wrongCount += 1;
         bucket.wrong += 1;
+        wrongNodes.push({ nodeId: nodeSpec.nodeId, fallbackId });
         if (!seenWrongIds.has(qid)) { seenWrongIds.add(qid); wrongQuestionIds.push(qid); }
       } else if (rawOutcome === 'pending' || rawOutcome === 'pending_review' || Boolean(nv?.hasPendingEval)) {
         pendingCount += 1;
@@ -253,9 +327,9 @@ function ResultSummaryBody({
     return {
       released, totalCount, correctCount, wrongCount,
       pendingCount: supplemental.contextMeta?.pendingCount ?? pendingCount,
-      pendingSelfReviewCount, accuracyPct, wrongQuestionIds, breakdownRows,
+      pendingSelfReviewCount, accuracyPct, wrongQuestionIds, wrongNodes, breakdownRows,
     };
-  }, [publicItems, spec.nodes, supplemental.contextMeta, supplemental.rubricByNodeId, view]);
+  }, [contextQuestionKeyByNodeId, publicItems, spec.nodes, supplemental.contextMeta, supplemental.reviewFactByNodeId, supplemental.rubricByNodeId, view]);
 
   const timeDisplay = useMemo(() => {
     if (supplemental.contextMeta?.time) return attemptTimeLabel(supplemental.contextMeta.time);
@@ -269,15 +343,24 @@ function ResultSummaryBody({
   }, [startedAt, supplemental.contextMeta]);
 
   async function launchWrongQuestionsPractice() {
-    if (stats.wrongQuestionIds.length === 0 || practiceBusy) return;
+    if (stats.wrongNodes.length === 0 || practiceBusy) return;
     setPracticeBusy(true);
     setPracticeError(null);
     try {
-      const sourceTitle = (supplemental.contextMeta?.unitTitle ?? supplemental.contextMeta?.assignmentTitle ?? headerTitle ?? '本卷错题专项').slice(0, 200);
+      const resolvedKeyMap = await supplemental.resolveQuestionKeys();
+      const latestSupp = latestSupplementalRef.current;
+      const questionIds: string[] = [];
+      const seen = new Set<string>();
+      for (const entry of stats.wrongNodes) {
+        const resolved = resolvedKeyMap.get(entry.nodeId) ?? latestSupp.questionKeyByNodeId.get(entry.nodeId) ?? latestSupp.reviewFactByNodeId.get(entry.nodeId)?.questionKey ?? entry.fallbackId;
+        if (!seen.has(resolved)) { seen.add(resolved); questionIds.push(resolved); }
+      }
+      const meta = latestSupp.contextMeta ?? supplemental.contextMeta;
+      const sourceTitle = (meta?.unitTitle ?? meta?.assignmentTitle ?? headerTitle ?? '本卷错题专项').slice(0, 200);
       const res = await fetch(`${baseUrl}/api/student/wrong-practice`, {
         method: 'POST', credentials: 'include',
         headers: { ...STUDENT_HEADERS, 'content-type': 'application/json' },
-        body: JSON.stringify({ questionIds: stats.wrongQuestionIds, scope: { kind: 'result', sourceTitle }, ...workflowStartOptions() }),
+        body: JSON.stringify({ questionIds, scope: { kind: 'result', sourceTitle }, ...workflowStartOptions() }),
       });
       const body: unknown = await res.json();
       if (!res.ok) {
@@ -321,7 +404,6 @@ function ResultSummaryBody({
               {stats.accuracyPct !== null ? `${stats.accuracyPct}%` : '待公布'}
             </span>
           </div>
-
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-semibold text-foreground">
@@ -335,7 +417,6 @@ function ResultSummaryBody({
             </p>
           </div>
         </div>
-
         <div className="flex flex-wrap items-center gap-2">
           {stats.released && stats.wrongQuestionIds.length > 0 ? (
             <Button type="button" disabled={practiceBusy} onClick={() => void launchWrongQuestionsPractice()} className="min-h-11 gap-1.5 px-4 text-sm font-semibold">
@@ -350,9 +431,7 @@ function ResultSummaryBody({
           ) : null}
         </div>
       </div>
-
       {practiceError ? <p role="alert" className="text-xs text-destructive">{practiceError}</p> : null}
-
       {stats.released && stats.breakdownRows.length > 0 ? (
         <div className="overflow-x-auto rounded-lg border border-[var(--border-hairline)]">
           <table className="w-full text-left text-xs tabular-nums" aria-label="各题型模块得分明细">
@@ -379,7 +458,6 @@ function ResultSummaryBody({
           </table>
         </div>
       ) : null}
-
       {stats.released ? (
         <div role="group" aria-label="交卷结果筛选" className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-hairline)] pt-3">
           {filterTabs.map((tab) => {
@@ -387,8 +465,7 @@ function ResultSummaryBody({
             return (
               <button key={tab.key} type="button" aria-pressed={selected} onClick={() => onFilterChange(tab.key)}
                 className={`inline-flex min-h-11 items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-medium tabular-nums transition-colors ${selected ? 'border-primary bg-[var(--surface-selected)] font-semibold text-foreground' : 'border-[var(--border-hairline)] bg-[var(--surface-subtle)]/55 text-muted-foreground hover:bg-card hover:text-foreground'}`}>
-                <span>{tab.label}</span>
-                <span className="text-[11px] opacity-80">({tab.count})</span>
+                <span>{tab.label}</span><span className="text-[11px] opacity-80">({tab.count})</span>
               </button>
             );
           })}

@@ -124,7 +124,17 @@ export function KernelCorrectionWorkspace({
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyData, setHistoryData] = useState<StudentNotebookData | null>(null);
+  const [historyKey, setHistoryKey] = useState<string | undefined>(() => questionId);
   const [historyLoading, setHistoryLoading] = useState(false);
+
+  if (historyKey !== questionId) {
+    setHistoryKey(questionId);
+    if (historyData !== null) {
+      setHistoryData(null);
+    }
+  }
+
+  const activeHistoryData = historyKey === questionId ? historyData : null;
 
   const correctionScratchUrl = `${baseUrl}/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}?phase=correction`;
   const storageKey = useMemo(() => correctionPadStorageKey(runId, nodeId), [nodeId, runId]);
@@ -229,7 +239,7 @@ export function KernelCorrectionWorkspace({
   }
 
   useEffect(() => {
-    if (!historyOpen || !questionId || historyData !== null) return;
+    if (!historyOpen || !questionId || activeHistoryData !== null) return;
     const ac = new AbortController();
     setHistoryLoading(true);
     void (async () => {
@@ -242,7 +252,7 @@ export function KernelCorrectionWorkspace({
       finally { if (!ac.signal.aborted) setHistoryLoading(false); }
     })();
     return () => ac.abort();
-  }, [baseUrl, historyData, historyOpen, questionId]);
+  }, [activeHistoryData, baseUrl, historyOpen, questionId]);
 
   const initialAtrament = useMemo(() => noteDocToAtrament(padDoc), []);
 
@@ -404,10 +414,10 @@ export function KernelCorrectionWorkspace({
           </Button>
           {historyOpen ? (
             historyLoading ? <p role="status" className="text-muted-foreground">正在加载本题历次记录…</p>
-            : !historyData || historyData.rounds.length === 0 ? <p className="text-muted-foreground">暂无其他已交卷轮次的同题记录。</p>
+            : !activeHistoryData || activeHistoryData.rounds.length === 0 ? <p className="text-muted-foreground">暂无其他已交卷轮次的同题记录。</p>
             : (
               <ol className="space-y-1.5">
-                {historyData.rounds.map((round) => (
+                {activeHistoryData.rounds.map((round) => (
                   <li key={`${round.attemptId}-${round.roundOrdinal}`} className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/40 px-3 py-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 font-medium text-foreground">
                       <span>第 {round.roundOrdinal} 轮 · {round.sourceLabel}</span>

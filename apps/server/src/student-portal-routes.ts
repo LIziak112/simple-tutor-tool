@@ -436,6 +436,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       questionFacts.push({
         nodeId: node.nodeId,
         questionId: node.question.id,
+        questionKey: node.questionKey,
         questionRevisionId: node.revision,
         ...node.learning,
         ink: formatSubmittedInk(evidence, scope, runIdToUuid),

@@ -1383,3 +1383,370 @@ test('⑥ 量表 AI 参谋全链路 L2 路由契约（F1）：建任务写 pendi
   assert.equal(latestRubricReview.agent?.note, '页内参谋自动落库完成');
   assert.equal(latestRubricReview.agent?.ratings[1]?.level, 4);
 });
+
+test('⑦ 双单元同题号 id=q1 端到端契约（R2 F1/F2）：review-facts 与 context 下发 source_<sha256> questionKey，驱动 wrong-practice 201 组卷、跨卷历史精确隔离同课单元 B 的 q1，且 wn_* 节点量表参谋 201 闭环', async (t) => {
+  const {
+    studentAttemptContextSchema,
+    studentNotebookDataSchema,
+    studentQuestionReviewFactsSchema,
+  } = await import('@tutor/contract');
+  const f = await createTrack1AFixture(t);
+
+  const unitAMd = `---
+kind: practice
+unit: track1a_same_q1_unit_a
+title: 代数第一单元（含 q1）
+topic: 配方法
+---
+
+::::question{id=q1 type=choice difficulty=2}
+单元 A 的第 1 题：$x^2 - 4x + 4 = 0$ 的根是？
+
+- [x] x = 2
+- [ ] x = -2
+
+:::solution
+绝密单元A解析_SECRET_UNIT_A_Q1_901
+:::
+::::
+
+::::question{id=q2 type=response difficulty=3}
+单元 A 的开放论述题：简述判别式与根的个数关系。
+
+:::rubric
+- 公式准确：正确写出 $\\Delta = b^2 - 4ac$
+- 分类完整：准确区分大于、等于、小于零三类情形
+:::
+
+:::answer
+绝密单元A参考答案_SECRET_UNIT_A_Q2_902
+:::
+::::
+`;
+
+  const unitBMd = `---
+kind: practice
+unit: track1a_same_q1_unit_b
+title: 几何第二单元（同题号 q1）
+topic: 勾股定理
+---
+
+::::question{id=q1 type=choice difficulty=2}
+单元 B 的第 1 题：直角边为 3 和 4 的斜边长是？
+
+- [x] 5
+- [ ] 6
+
+:::solution
+绝密单元B解析_SECRET_UNIT_B_Q1_903
+:::
+::::
+`;
+
+  const impA = await fetchJson(f.server.app, '/api/teacher/import/commit', {
+    method: 'POST',
+    cookie: f.teacherCookie,
+    body: { markdown: unitAMd, filename: 'same-id-unit-a.md' },
+  });
+  assert.equal(impA.status, 200, impA.text);
+  const unitAId = impA.json.data.unitId;
+
+  const impB = await fetchJson(f.server.app, '/api/teacher/import/commit', {
+    method: 'POST',
+    cookie: f.teacherCookie,
+    body: { markdown: unitBMd, filename: 'same-id-unit-b.md' },
+  });
+  assert.equal(impB.status, 200, impB.text);
+  const unitBId = impB.json.data.unitId;
+
+  const mountBoth = await fetchJson(f.server.app, `/api/teacher/courses/${f.courseId}/items`, {
+    method: 'POST',
+    cookie: f.teacherCookie,
+    body: {
+      items: [
+        { kind: 'unit', refId: unitAId },
+        { kind: 'unit', refId: unitBId },
+      ],
+      visible: true,
+    },
+  });
+  assert.equal(mountBoth.status, 201, mountBoth.text);
+
+  async function completeUnitAttempt(unitId, action, prevRunId, choiceScalar) {
+    const openBody = action === 'redo' ? { runId: prevRunId } : {};
+    const opened = await fetchJson(
+      f.server.app,
+      `/api/student/courses/${f.courseId}/units/${unitId}/${action}`,
+      { method: 'POST', cookie: f.student1.cookie, body: openBody },
+    );
+    assert.equal(opened.status, 200, opened.text);
+    const { runId, attemptId } = opened.json.data;
+
+    // 交卷前盲测草稿态：校验 /review-facts 与 /context 均下发 source_<sha256> 且零未公布答案泄露
+    const preFacts = await fetchJson(
+      f.server.app,
+      `/api/student/attempts/${attemptId}/review-facts`,
+      { cookie: f.student1.cookie },
+    );
+    assert.equal(preFacts.status, 200, preFacts.text);
+    assert.equal(preFacts.text.includes('SECRET_UNIT_'), false);
+    const parsedPreFacts = studentQuestionReviewFactsSchema.parse(preFacts.json.data);
+    for (const q of parsedPreFacts.questions) {
+      assert.match(q.questionKey ?? '', /^source_[0-9a-f]{64}$/);
+    }
+
+    const boot = await fetchJson(f.server.app, `/api/kernel/runs/${runId}/bootstrap`, {
+      cookie: f.student1.cookie,
+      portal: 'student',
+    });
+    assert.equal(boot.status, 200, boot.text);
+    assert.equal(boot.text.includes('SECRET_UNIT_'), false);
+
+    for (const node of boot.json.value.spec.nodes) {
+      const item = boot.json.value.publicItems.find((it) => it.itemId === node.slots[0]?.itemRef?.itemId);
+      const scalar = item?.kind === 'ownclass.question.choice' ? choiceScalar : '判别式大于零有两个不等实根。';
+      const del = await fetchJson(f.server.app, `/api/kernel/runs/${runId}/commands`, {
+        method: 'POST',
+        cookie: f.student1.cookie,
+        portal: 'student',
+        body: {
+          kind: 'submit_delivery',
+          operationId: randomUUID(),
+          runId,
+          nodeId: node.nodeId,
+          attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+          entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'scalar', value: scalar } }],
+        },
+      });
+      assert.equal(del.status, 200, del.text);
+    }
+
+    const sub = await fetchJson(
+      f.server.app,
+      `/api/student/courses/${f.courseId}/units/${unitId}/submit`,
+      { method: 'POST', cookie: f.student1.cookie, body: { runId } },
+    );
+    assert.equal(sub.status, 200, sub.text);
+    return { runId, attemptId, spec: boot.json.value.spec, publicItems: boot.json.value.publicItems };
+  }
+
+  // 单元 A 第 1 轮（q1 选错 'B'）并写入错因订正笔记
+  f.setNow('2026-12-09T14:00:00.000Z');
+  const roundA1 = await completeUnitAttempt(unitAId, 'attempt', undefined, 'B');
+  const unitAChoiceItem = roundA1.publicItems.find((it) => it.kind === 'ownclass.question.choice');
+  const unitAEssayItem = roundA1.publicItems.find((it) => it.kind === 'ownclass.question.response');
+  const unitAQ1Node = roundA1.spec.nodes.find((n) => n.slots[0]?.itemRef?.itemId === unitAChoiceItem.itemId);
+  const unitAQ2Node = roundA1.spec.nodes.find((n) => n.slots[0]?.itemRef?.itemId === unitAEssayItem.itemId);
+
+  const saveNoteA1 = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${roundA1.attemptId}/review-facts/${unitAQ1Node.nodeId}`,
+    {
+      method: 'PUT',
+      cookie: f.student1.cookie,
+      body: { kind: 'correction', text: '单元 A 首轮错把平方根正负号看反', expectedRevision: 0 },
+    },
+  );
+  assert.equal(saveNoteA1.status, 200, saveNoteA1.text);
+
+  // 单元 A 第 2 轮重做（q1 依然选错 'B'）
+  f.setNow('2026-12-09T14:10:00.000Z');
+  const roundA2 = await completeUnitAttempt(unitAId, 'redo', roundA1.runId, 'B');
+
+  // 同课程单元 B 第 1 轮（同样含 id=q1，制造裸题号 'q1' 跨单元歧义）
+  f.setNow('2026-12-09T14:20:00.000Z');
+  const roundB1 = await completeUnitAttempt(unitBId, 'attempt', undefined, 'B');
+
+  // 从单元 A 第 2 轮的 /review-facts 与 /context 提取公开 questionKey 并对账一致性
+  const factsA2Res = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${roundA2.attemptId}/review-facts`,
+    { cookie: f.student1.cookie },
+  );
+  assert.equal(factsA2Res.status, 200, factsA2Res.text);
+  const factsA2 = studentQuestionReviewFactsSchema.parse(factsA2Res.json.data);
+  const factQ1A = factsA2.questions.find((q) => q.nodeId === unitAQ1Node.nodeId);
+  const factQ2A = factsA2.questions.find((q) => q.nodeId === unitAQ2Node.nodeId);
+  assert.ok(factQ1A?.questionKey);
+  assert.ok(factQ2A?.questionKey);
+
+  const ctxA2Res = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${roundA2.attemptId}/context`,
+    { cookie: f.student1.cookie },
+  );
+  assert.equal(ctxA2Res.status, 200, ctxA2Res.text);
+  const ctxA2 = studentAttemptContextSchema.parse(ctxA2Res.json.data);
+  const ctxFactQ1A = ctxA2.questionFacts?.find((q) => q.nodeId === unitAQ1Node.nodeId);
+  assert.equal(ctxFactQ1A?.questionId, 'q1');
+  assert.equal(ctxFactQ1A?.questionKey, factQ1A.questionKey);
+
+  const factsB1Res = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${roundB1.attemptId}/review-facts`,
+    { cookie: f.student1.cookie },
+  );
+  const factsB1 = studentQuestionReviewFactsSchema.parse(factsB1Res.json.data);
+  assert.notEqual(factsB1.questions[0]?.questionKey, factQ1A.questionKey);
+
+  // 反例验证 F1：传裸短 ID ['q1'] 必返 400 WRONG_PRACTICE_EMPTY；传提取的 source_<sha256> 必返 201
+  const bareWrongLaunch = await fetchJson(f.server.app, '/api/student/wrong-practice', {
+    method: 'POST',
+    cookie: f.student1.cookie,
+    body: { questionIds: ['q1'], scope: { kind: 'result', sourceTitle: '代数第一单元（含 q1）' }, workflowVersion: 1 },
+  });
+  assert.equal(bareWrongLaunch.status, 400);
+  assert.equal(bareWrongLaunch.json.error, 'WRONG_PRACTICE_EMPTY');
+
+  // 教师将单元 A 第 1 轮的开放量表题 q2 批改为 incorrect，使其与客观错题 q1 一并进入可练错题集
+  const teacherBootA1 = await fetchJson(
+    f.server.app,
+    `/api/kernel/runs/${roundA1.runId}/bootstrap`,
+    { cookie: f.teacherCookie, portal: 'teacher' },
+  );
+  assert.equal(teacherBootA1.status, 200, teacherBootA1.text);
+  const q2LatestDelId =
+    teacherBootA1.json.value.initialView.nodes[unitAQ2Node.nodeId].attempts.at(-1).deliveries.at(-1).factId;
+  const q2SlotId = unitAQ2Node.slots[0].slotId;
+  const q2Target =
+    teacherBootA1.json.value.initialView.nodes[unitAQ2Node.nodeId].feedback?.unitVerdicts?.[0]?.target ?? {
+      scope: 'slot',
+      deliveryId: q2LatestDelId,
+      slotId: q2SlotId,
+      unitId: `auto_${q2SlotId}`,
+    };
+  const gradeQ2Res = await fetchJson(
+    f.server.app,
+    `/api/kernel/runs/${roundA1.runId}/commands`,
+    {
+      method: 'POST',
+      cookie: f.teacherCookie,
+      portal: 'teacher',
+      body: {
+        kind: 'record_verdict',
+        action: 'assert',
+        operationId: randomUUID(),
+        runId: roundA1.runId,
+        target: q2Target,
+        lane: 'manual',
+        expectedRevision: 'append_only',
+        outcome: 'incorrect',
+        score: 0,
+      },
+    },
+  );
+  assert.equal(gradeQ2Res.status, 200, gradeQ2Res.text);
+
+  f.setNow('2026-12-09T14:30:00.000Z');
+  const canonicalWrongLaunch = await fetchJson(f.server.app, '/api/student/wrong-practice', {
+    method: 'POST',
+    cookie: f.student1.cookie,
+    body: {
+      questionIds: [factQ1A.questionKey, factQ2A.questionKey],
+      scope: { kind: 'result', sourceTitle: '代数第一单元（含 q1）' },
+      workflowVersion: 1,
+    },
+  });
+  assert.equal(canonicalWrongLaunch.status, 201, canonicalWrongLaunch.text);
+  const wrongRunId = canonicalWrongLaunch.json.data.runId;
+  const wrongAttemptId = canonicalWrongLaunch.json.data.attemptId;
+
+  // 反例验证 F2：同课双单元含 id=q1 时，裸 /notebook/questions/q1 静默返 0 轮；传 source_<sha256> 精确返回单元 A 的 3 轮历史与订正笔记
+  const ambiguousNotebook = await fetchJson(
+    f.server.app,
+    '/api/student/notebook/questions/q1',
+    { cookie: f.student1.cookie },
+  );
+  assert.equal(ambiguousNotebook.status, 200, ambiguousNotebook.text);
+  assert.equal(ambiguousNotebook.json.data.rounds.length, 0);
+
+  const canonicalNotebook = await fetchJson(
+    f.server.app,
+    `/api/student/notebook/questions/${encodeURIComponent(factQ1A.questionKey)}`,
+    { cookie: f.student1.cookie },
+  );
+  assert.equal(canonicalNotebook.status, 200, canonicalNotebook.text);
+  const parsedNotebook = studentNotebookDataSchema.parse(canonicalNotebook.json.data);
+  assert.equal(parsedNotebook.rounds.length, 2);
+  assert.equal(parsedNotebook.rounds[0]?.correctionNote?.text, '单元 A 首轮错把平方根正负号看反');
+  assert.deepEqual(
+    parsedNotebook.rounds.map((r) => r.attemptId),
+    [roundA1.attemptId, roundA2.attemptId],
+  );
+  assert.equal(parsedNotebook.rounds.some((r) => r.attemptId === roundB1.attemptId), false);
+
+  // 交卷错题重练卷后验证 wn_* 节点：review-facts 仍保持原单元 questionKey，且用 wn_* nodeId 发起量表 AI 参谋返回 201（不 404）
+  const wrongBoot = await fetchJson(f.server.app, `/api/kernel/runs/${wrongRunId}/bootstrap`, {
+    cookie: f.student1.cookie,
+    portal: 'student',
+  });
+  assert.equal(wrongBoot.status, 200, wrongBoot.text);
+  for (const wnNode of wrongBoot.json.value.spec.nodes) {
+    assert.match(wnNode.nodeId, /^wn_[0-9a-f]{64}$/);
+    await fetchJson(f.server.app, `/api/kernel/runs/${wrongRunId}/commands`, {
+      method: 'POST',
+      cookie: f.student1.cookie,
+      portal: 'student',
+      body: {
+        kind: 'submit_delivery',
+        operationId: randomUUID(),
+        runId: wrongRunId,
+        nodeId: wnNode.nodeId,
+        attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+        entries: [{ slotId: wnNode.slots[0].slotId, payload: { kind: 'scalar', value: 'A' } }],
+      },
+    });
+  }
+  const wrongSub = await fetchJson(
+    f.server.app,
+    `/api/student/wrong-practice/${wrongRunId}/submit`,
+    { method: 'POST', cookie: f.student1.cookie, body: {} },
+  );
+  assert.equal(wrongSub.status, 200, wrongSub.text);
+
+  const wrongFactsRes = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${wrongAttemptId}/review-facts`,
+    { cookie: f.student1.cookie },
+  );
+  assert.equal(wrongFactsRes.status, 200, wrongFactsRes.text);
+  const wrongFacts = studentQuestionReviewFactsSchema.parse(wrongFactsRes.json.data);
+  const wnEssayFact = wrongFacts.questions.find((q) => q.questionKey === factQ2A.questionKey);
+  assert.ok(wnEssayFact);
+  assert.match(wnEssayFact.nodeId, /^wn_[0-9a-f]{64}$/);
+
+  const mcpConn = await fetchJson(f.server.app, '/api/student/ai/connections', {
+    method: 'POST',
+    cookie: f.student1.cookie,
+    portal: 'student',
+    body: { channel: 'mcp', isDefault: true },
+  });
+  assert.equal(mcpConn.status, 201, mcpConn.text);
+
+  const wnRubricTaskRes = await fetchJson(f.server.app, '/api/student/ai/tasks', {
+    method: 'POST',
+    cookie: f.student1.cookie,
+    portal: 'student',
+    body: {
+      attemptId: wrongAttemptId,
+      questionId: wnEssayFact.nodeId,
+      question: '请按公开量表评定错题重练卷中的论述作答',
+      channel: 'mcp',
+      materials: { annotation: false, draft: false, formalInk: false },
+      mutationId: randomUUID(),
+      purpose: 'rubric_opinion',
+    },
+  });
+  assert.equal(wnRubricTaskRes.status, 201, wnRubricTaskRes.text);
+
+  const notebookAfterWrongSub = await fetchJson(
+    f.server.app,
+    `/api/student/notebook/questions/${encodeURIComponent(factQ1A.questionKey)}`,
+    { cookie: f.student1.cookie },
+  );
+  assert.equal(notebookAfterWrongSub.status, 200, notebookAfterWrongSub.text);
+  assert.deepEqual(
+    studentNotebookDataSchema.parse(notebookAfterWrongSub.json.data).rounds.map((r) => r.attemptId),
+    [roundA1.attemptId, roundA2.attemptId, wrongAttemptId],
+  );
+});

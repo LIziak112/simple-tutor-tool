@@ -348,6 +348,7 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
   const questionNo = reviewCtx?.questionNoByNodeId.get(p.nodeSpec.nodeId) ?? 1;
   const typeLabel = KERNEL_QUESTION_TYPE_LABELS[meta.questionType] || meta.questionType || '题目';
   const reviewFact = reviewCtx?.reviewFactByNodeId.get(p.nodeSpec.nodeId);
+  const notebookQuestionKey = reviewFact?.questionKey ?? questionId;
   const hideOuterSpoilers = correctionOpen && !spoilerVisible;
 
   const solutionMarkdowns = otherEntries.map(([key, val]) => ({
@@ -460,7 +461,7 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
         <KernelRubricReviewSection
           attemptId={reviewCtx.reviewAttemptId}
           nodeId={p.nodeSpec.nodeId}
-          questionId={questionId}
+          questionId={p.nodeSpec.nodeId}
           rubric={parsedRubric.data}
           initialReview={reviewCtx.rubricByNodeId.get(p.nodeSpec.nodeId)}
           baseUrl={reviewCtx.baseUrl}
@@ -473,7 +474,7 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
           runId={reviewCtx.runId}
           nodeId={p.nodeSpec.nodeId}
           attemptId={reviewCtx.reviewAttemptId}
-          questionId={questionId}
+          questionId={notebookQuestionKey}
           questionNo={questionNo}
           stemMd={stemMd}
           meta={meta}

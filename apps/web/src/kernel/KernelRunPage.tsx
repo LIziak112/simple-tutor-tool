@@ -240,19 +240,27 @@ export function KernelRunPage({
     [state],
   );
 
+  const effectiveReviewAttemptId =
+    reviewAttemptId ??
+    (portal === 'student' && Boolean(readOnly) && isValidRunId(rawRunId) ? rawRunId : undefined);
+
+  const shouldLoadReviewSupplemental =
+    portal === 'student' && Boolean(readOnly) && Boolean(effectiveReviewAttemptId);
+
   const shouldInjectResultSummary =
-    portal === 'student' &&
-    Boolean(readOnly) &&
-    Boolean(reviewAttemptId) &&
+    shouldLoadReviewSupplemental &&
     !isLesson &&
     resultSummarySlot === undefined;
 
   const reviewSupplemental = useAttemptReviewSupplementalData({
-    attemptId: reviewAttemptId,
+    attemptId: effectiveReviewAttemptId,
     publicItems: publicItemMap,
     baseUrl,
-    enabled: shouldInjectResultSummary && state.kind === 'ready',
+    enabled: shouldLoadReviewSupplemental && state.kind === 'ready',
   });
+
+  const workspaceReviewAttemptId =
+    reviewAttemptId ?? reviewSupplemental.contextMeta?.attemptId ?? effectiveReviewAttemptId;
 
   switch (state.kind) {
     case 'loading':
@@ -369,7 +377,7 @@ export function KernelRunPage({
             headerSubtitle={headerSubtitle}
             backHref={resolvedBackHref}
             backLabel={backLabel}
-            reviewAttemptId={reviewAttemptId}
+            reviewAttemptId={workspaceReviewAttemptId}
             baseUrl={baseUrl}
             historicalDeadline={extractHistoricalDeadline(state.data)}
             startedAt={startedAt}

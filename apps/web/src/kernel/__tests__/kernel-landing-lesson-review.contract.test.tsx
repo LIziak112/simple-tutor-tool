@@ -35,6 +35,8 @@ const STU_ID = 'stu_t4' as PrincipalId;
 const SLOT_ID = 'response' as SlotId;
 const V1 = '1.0.0' as ItemVersion;
 const DIGEST = `sha256:jcs-v1:${'a'.repeat(64)}` as DeliveryFact['payloadHash'];
+const Q1_SOURCE_KEY = `source_${'9b439754'.repeat(8)}`;
+const Q2_SOURCE_KEY = `source_${'c18e204a'.repeat(8)}`;
 const asItemId = (id: string) => id as ItemId;
 
 function LocationProbe() {
@@ -93,11 +95,39 @@ function makeValidPublicAiTask(req: ReturnType<typeof aiTaskCreateRequestSchema.
   });
 }
 
-function buildReviewBootstrap(options?: { readonly releaseQ1?: boolean; readonly releaseQ2?: boolean }) {
+function strictWrongPracticeStub(init: RequestInit | undefined, sink?: unknown[]): Response {
+  const parsed: unknown = JSON.parse(String(init?.body ?? '{}'));
+  sink?.push(parsed);
+  const qIds =
+    typeof parsed === 'object' && parsed !== null && 'questionIds' in parsed && Array.isArray(parsed.questionIds)
+      ? parsed.questionIds
+      : [];
+  if (qIds.length === 0 || qIds.some((id) => typeof id !== 'string' || !id.startsWith('source_'))) {
+    return Response.json(
+      { ok: false, error: 'WRONG_PRACTICE_EMPTY', message: '所选题目不属于当前学生可用的错题记录。' },
+      { status: 400 },
+    );
+  }
+  return Response.json(
+    { ok: true, data: { attemptId: WRONG_NEW_ATTEMPT_ID, runId: 'run_wrong_new' } },
+    { status: 201 },
+  );
+}
+
+function buildReviewBootstrap(options?: {
+  readonly releaseQ1?: boolean;
+  readonly releaseQ2?: boolean;
+  readonly q1NodeId?: NodeId;
+  readonly q2NodeId?: NodeId;
+  readonly q1ShortId?: string;
+  readonly q2ShortId?: string;
+}) {
   const releaseQ1 = options?.releaseQ1 ?? true;
   const releaseQ2 = options?.releaseQ2 ?? true;
-  const q1 = 'q_wrong_node' as NodeId;
-  const q2 = 'q_rubric_node' as NodeId;
+  const q1 = options?.q1NodeId ?? ('q_wrong_node' as NodeId);
+  const q2 = options?.q2NodeId ?? ('q_rubric_node' as NodeId);
+  const q1ShortId = options?.q1ShortId ?? 'q-wrong-1';
+  const q2ShortId = options?.q2ShortId ?? 'q-open-rubric';
 
   const spec: PublicRunSpec = {
     specId: 'spec_track4', version: '1.0.0',
@@ -112,7 +142,7 @@ function buildReviewBootstrap(options?: { readonly releaseQ1?: boolean; readonly
       schemaVersion: 1, namespaceId: NS_ID, itemId: asItemId(q1), version: V1,
       kind: 'ownclass.question.choice', visibility: 'public', createdAt: '2026-12-09T00:00:00.000Z',
       publicPayload: {
-        id: 'q-wrong-1', type: 'choice', difficulty: 2, knowledge: ['二次函数'],
+        id: q1ShortId, type: 'choice', difficulty: 2, knowledge: ['二次函数'],
         stemMd: '抛物线 $y = x^2 - 2x + 3$ 的顶点横坐标是？', options: ['x = -1', 'x = 1', 'x = 2'], hintCount: 0,
       },
     },
@@ -120,7 +150,7 @@ function buildReviewBootstrap(options?: { readonly releaseQ1?: boolean; readonly
       schemaVersion: 1, namespaceId: NS_ID, itemId: asItemId(q2), version: V1,
       kind: 'ownclass.question.response', visibility: 'public', createdAt: '2026-12-09T00:00:00.000Z',
       publicPayload: {
-        id: 'q-open-rubric', type: 'response', difficulty: 3, knowledge: ['论证表达'],
+        id: q2ShortId, type: 'response', difficulty: 3, knowledge: ['论证表达'],
         stemMd: '请结合函数图像说明单调区间的推导步骤。', hintCount: 0,
         rubric: {
           levels: 4,
@@ -297,8 +327,9 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
     expect(scrollToSpy).toBeDefined();
   });
 
-  it('③④⑤ KernelRunPage 只读复盘态自动呈现结果汇总、筛选与一键练错题，订正台防剧透隔离 ?phase=correction，开放题按严格契约请求量表参谋与最终裁定', async () => {
+  it('③④⑤ KernelRunPage 只读复盘态自动呈现结果汇总、以 source_<sha256> 发起一键练错题与跨卷同题历史，订正台防剧透隔离 ?phase=correction，开放题按严格契约请求量表参谋与最终裁定', async () => {
     const wrongPracticePosts: unknown[] = [];
+    const notebookGetPaths: string[] = [];
     const scratchPutUrls: string[] = [];
     const reviewFactPuts: unknown[] = [];
     const rubricPuts: Array<{ url: string; body: unknown }> = [];
@@ -333,7 +364,17 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
             attemptId: ATTEMPT_ID, runId: RUN_ID, sourceType: 'course', courseId: COURSE_ID, courseName: '代数进阶',
             assignmentId: null, assignmentTitle: null, unitId: 'unit_alg', unitTitle: '二次函数综合测', lectureId: null,
             attemptNo: 1, status: 'graded', score: 50, pendingCount: 0, answersReleased: true,
-            startedAt: '2026-12-09T01:00:00.000Z', submittedAt: '2026-12-09T01:08:00.000Z', questionFacts: [],
+            startedAt: '2026-12-09T01:00:00.000Z', submittedAt: '2026-12-09T01:08:00.000Z',
+            questionFacts: [
+              {
+                nodeId: 'q_wrong_node', questionId: 'q-wrong-1', questionKey: Q1_SOURCE_KEY,
+                questionRevisionId: `${RUN_ID}:q_wrong_node:q_wrong_node@1.0.0`, studentFlag: 'unsure', changeCount: 0,
+              },
+              {
+                nodeId: 'q_rubric_node', questionId: 'q-open-rubric', questionKey: Q2_SOURCE_KEY,
+                questionRevisionId: `${RUN_ID}:q_rubric_node:q_rubric_node@1.0.0`, studentFlag: null, changeCount: 0,
+              },
+            ],
           },
         });
       }
@@ -343,8 +384,8 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
           ok: true,
           data: {
             questions: [
-              { nodeId: 'q_wrong_node', questionNo: 1, stemMd: 'Q1', studentFlag: 'unsure', canFlag: false, canCorrect: true, correction: null },
-              { nodeId: 'q_rubric_node', questionNo: 2, stemMd: 'Q2', studentFlag: null, canFlag: false, canCorrect: true, correction: null },
+              { nodeId: 'q_wrong_node', questionKey: Q1_SOURCE_KEY, questionNo: 1, stemMd: 'Q1', studentFlag: 'unsure', canFlag: false, canCorrect: true, correction: null },
+              { nodeId: 'q_rubric_node', questionKey: Q2_SOURCE_KEY, questionNo: 2, stemMd: 'Q2', studentFlag: null, canFlag: false, canCorrect: true, correction: null },
             ],
           },
         });
@@ -378,23 +419,27 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
         if (method === 'PUT') { scratchPutUrls.push(`${url.pathname}${url.search}`); return Response.json({ ok: true, value: { status: 'saved', newRevision: 2 } }); }
         return Response.json({ ok: true, value: { revision: 1, document: null } });
       }
-      if (url.pathname === '/api/student/notebook/questions/q-wrong-1') {
-        return Response.json({
-          ok: true,
-          data: {
-            questionId: 'q-wrong-1',
-            rounds: [{
-              attemptId: ATTEMPT_ID, sourceType: 'course', sourceLabel: '二次函数综合测 · 第 1 次',
-              submittedAt: '2026-12-09T01:08:00.000Z', roundOrdinal: 1, questionVersion: 1, question: null,
-              release: null, evidence: null, correctionNote: { text: '首次忽略了负号', revision: 1, updatedAt: '2026-12-09T01:09:00.000Z' },
-              corrections: [], supplements: [], context: null,
-            }],
-          },
-        });
+      if (url.pathname.startsWith('/api/student/notebook/questions/')) {
+        notebookGetPaths.push(url.pathname);
+        if (url.pathname === `/api/student/notebook/questions/${Q1_SOURCE_KEY}`) {
+          return Response.json({
+            ok: true,
+            data: {
+              questionId: Q1_SOURCE_KEY,
+              rounds: [{
+                attemptId: ATTEMPT_ID, sourceType: 'course', sourceLabel: '二次函数综合测 · 第 1 次',
+                submittedAt: '2026-12-09T01:08:00.000Z', roundOrdinal: 1, questionVersion: 1, question: null,
+                release: null, evidence: null, correctionNote: { text: '首次忽略了负号', revision: 1, updatedAt: '2026-12-09T01:09:00.000Z' },
+                corrections: [], supplements: [], context: null,
+              }],
+            },
+          });
+        }
+        // 严格模拟多单元同题号短 ID 歧义时服务端静默返回 0 轮
+        return Response.json({ ok: true, data: { questionId: url.pathname.split('/').at(-1) ?? '', rounds: [] } });
       }
       if (url.pathname === '/api/student/wrong-practice' && method === 'POST') {
-        wrongPracticePosts.push(JSON.parse(String(init?.body ?? '{}')));
-        return Response.json({ ok: true, data: { attemptId: WRONG_NEW_ATTEMPT_ID, runId: 'run_wrong_new' } }, { status: 201 });
+        return strictWrongPracticeStub(init, wrongPracticePosts);
       }
       return Response.json({ ok: true, data: { tasks: [], nextCursor: null }, value: { items: {} } });
     }));
@@ -444,6 +489,7 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
 
     fireEvent.click(within(correctionSection).getByRole('button', { name: '跨卷同题历史' }));
     expect(await within(correctionSection).findByText(/历史订正：首次忽略了负号/)).toBeInTheDocument();
+    expect(notebookGetPaths).toEqual([`/api/student/notebook/questions/${Q1_SOURCE_KEY}`]);
 
     const rubricSection = screen.getByLabelText('开放题量表评定');
     fireEvent.click(within(rubricSection).getByRole('button', { name: '推导完整性 2 档' }));
@@ -470,7 +516,7 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
 
     fireEvent.click(within(summary).getByRole('button', { name: '练习本卷错题（1 题）' }));
     await waitFor(() => expect(wrongPracticePosts).toHaveLength(1));
-    expect(wrongPracticePosts[0]).toMatchObject({ questionIds: ['q-wrong-1'], scope: { kind: 'result', sourceTitle: '二次函数综合测' }, workflowVersion: 1 });
+    expect(wrongPracticePosts[0]).toMatchObject({ questionIds: [Q1_SOURCE_KEY], scope: { kind: 'result', sourceTitle: '二次函数综合测' }, workflowVersion: 1 });
     await waitFor(() => expect(screen.getByTestId('loc-probe')).toHaveTextContent(`/p/learn/attempts/${WRONG_NEW_ATTEMPT_ID}`));
 
     expect(stripMarkdownForReviewCard('求 $x^2+1$ 在 [[3]] 处的值')).toBe('求 x^2+1 在 ____ 处的值');
@@ -571,11 +617,43 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
     expect(screen.getByRole('button', { name: '请求 AI 量表参谋' })).not.toBeDisabled();
   });
 
-  it('Student 门户只读 KernelRunPage 一键练错题跳转到 /s/attempts/:id', async () => {
+  it('⑦ 破坏性反例 1（首屏快点竞态）：Student 门户只读 KernelRunPage 在 /review-facts 尚未返回时立即点击「练习本卷错题」，等待在途 Promise 结算后发出 source_<sha256> 并跳转 /s/attempts/:id', async () => {
+    const wrongPracticePosts: unknown[] = [];
+    let releaseReviewFacts: (() => void) | null = null;
+    const reviewFactsGate = new Promise<void>((resolve) => {
+      releaseReviewFacts = resolve;
+    });
+
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), 'http://localhost');
+      const method = init?.method ?? 'GET';
       if (url.pathname === `/api/kernel/runs/${RUN_ID}/bootstrap`) return Response.json(buildReviewBootstrap());
-      if (url.pathname === '/api/student/wrong-practice' && init?.method === 'POST') return Response.json({ ok: true, data: { attemptId: WRONG_NEW_ATTEMPT_ID } }, { status: 201 });
+      if (url.pathname === `/api/student/attempts/${ATTEMPT_ID}/context` && method === 'GET') {
+        return Response.json({
+          ok: true,
+          data: {
+            attemptId: ATTEMPT_ID, runId: RUN_ID, sourceType: 'course', courseId: COURSE_ID, courseName: '代数进阶',
+            assignmentId: null, assignmentTitle: null, unitId: 'unit_alg', unitTitle: '首屏快点竞态测验', lectureId: null,
+            attemptNo: 1, status: 'graded', score: 50, pendingCount: 0, answersReleased: true,
+            startedAt: '2026-12-09T01:00:00.000Z', submittedAt: '2026-12-09T01:08:00.000Z', questionFacts: [],
+          },
+        });
+      }
+      if (url.pathname === `/api/student/attempts/${ATTEMPT_ID}/review-facts` && method === 'GET') {
+        await reviewFactsGate;
+        return Response.json({
+          ok: true,
+          data: {
+            questions: [
+              { nodeId: 'q_wrong_node', questionKey: Q1_SOURCE_KEY, questionNo: 1, stemMd: 'Q1', studentFlag: null, canFlag: false, canCorrect: true, correction: null },
+              { nodeId: 'q_rubric_node', questionKey: Q2_SOURCE_KEY, questionNo: 2, stemMd: 'Q2', studentFlag: null, canFlag: false, canCorrect: true, correction: null },
+            ],
+          },
+        });
+      }
+      if (url.pathname === '/api/student/wrong-practice' && method === 'POST') {
+        return strictWrongPracticeStub(init, wrongPracticePosts);
+      }
       return Response.json({ ok: false, error: 'NOT_FOUND', message: 'not stubbed' }, { status: 404 });
     }));
 
@@ -586,7 +664,127 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
       </Routes>
     ));
 
-    fireEvent.click(await screen.findByRole('button', { name: '练习本卷错题（1 题）' }));
+    // 首屏 /bootstrap 已返回，但 /review-facts 仍挂起在途：此时立即点击练错题
+    const launchBtn = await screen.findByRole('button', { name: '练习本卷错题（1 题）' });
+    fireEvent.click(launchBtn);
+
+    // 确认处于「正在组卷…」等待在途补充数据结算，绝未提前抢发裸短 ID 'q-wrong-1'
+    expect(await screen.findByRole('button', { name: '正在组卷…' })).toBeDisabled();
+    expect(wrongPracticePosts).toHaveLength(0);
+
+    await act(async () => {
+      releaseReviewFacts?.();
+    });
+
+    await waitFor(() => expect(wrongPracticePosts).toHaveLength(1));
+    expect(wrongPracticePosts[0]).toMatchObject({
+      questionIds: [Q1_SOURCE_KEY],
+      scope: { kind: 'result', sourceTitle: '首屏快点竞态测验' },
+    });
     await waitFor(() => expect(screen.getByTestId('loc-probe')).toHaveTextContent(`/s/attempts/${WRONG_NEW_ATTEMPT_ID}`));
+  });
+
+  it('⑧ 破坏性反例 2（多单元同题号 q1 异步升级重拉历史 + 直达 /s/runs/:runId 只读错题重练卷 wn_* 节点量表参谋）：订正台从裸 q1 升级为 source_<sha256> 后自动重拉历史，且 wn_* 节点 AI 参谋仍传 nodeSpec.nodeId', async () => {
+    const wnChoiceNode = `wn_${'1a'.repeat(32)}` as NodeId;
+    const wnRubricNode = `wn_${'2b'.repeat(32)}` as NodeId;
+    const notebookPaths: string[] = [];
+    const aiTaskPosts: Array<ReturnType<typeof aiTaskCreateRequestSchema.parse>> = [];
+
+    let releaseReviewFacts: (() => void) | null = null;
+    const reviewFactsGate = new Promise<void>((resolve) => {
+      releaseReviewFacts = resolve;
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://localhost');
+      const method = init?.method ?? 'GET';
+      if (url.pathname === `/api/kernel/runs/${RUN_ID}/bootstrap`) {
+        return Response.json(
+          buildReviewBootstrap({
+            q1NodeId: wnChoiceNode,
+            q2NodeId: wnRubricNode,
+            q1ShortId: 'q1',
+            q2ShortId: 'q1',
+          }),
+        );
+      }
+      if (url.pathname === `/api/student/attempts/${RUN_ID}/context` && method === 'GET') {
+        return Response.json({
+          ok: true,
+          data: {
+            attemptId: ATTEMPT_ID, runId: RUN_ID, sourceType: 'wrong', courseId: null, courseName: null,
+            assignmentId: null, assignmentTitle: null, unitId: null, unitTitle: null, lectureId: null,
+            attemptNo: 1, status: 'graded', score: 50, pendingCount: 0, answersReleased: true,
+            startedAt: '2026-12-09T01:00:00.000Z', submittedAt: '2026-12-09T01:08:00.000Z', questionFacts: [],
+          },
+        });
+      }
+      if (url.pathname === `/api/student/attempts/${RUN_ID}/review-facts` && method === 'GET') {
+        await reviewFactsGate;
+        return Response.json({
+          ok: true,
+          data: {
+            questions: [
+              { nodeId: wnChoiceNode, questionKey: Q1_SOURCE_KEY, questionNo: 1, stemMd: 'Q1', studentFlag: null, canFlag: false, canCorrect: true, correction: null },
+              { nodeId: wnRubricNode, questionKey: Q2_SOURCE_KEY, questionNo: 2, stemMd: 'Q2', studentFlag: null, canFlag: false, canCorrect: true, correction: null },
+            ],
+          },
+        });
+      }
+      if (url.pathname.startsWith('/api/student/notebook/questions/')) {
+        notebookPaths.push(url.pathname);
+        if (url.pathname === `/api/student/notebook/questions/${Q1_SOURCE_KEY}`) {
+          return Response.json({
+            ok: true,
+            data: {
+              questionId: Q1_SOURCE_KEY,
+              rounds: [{
+                attemptId: ATTEMPT_ID, sourceType: 'course', sourceLabel: '单元 A · 第 1 次',
+                submittedAt: '2026-12-09T01:08:00.000Z', roundOrdinal: 1, questionVersion: 1, question: null,
+                release: null, evidence: null, correctionNote: { text: '单元 A 第一轮符号看反', revision: 1, updatedAt: '2026-12-09T01:09:00.000Z' },
+                corrections: [], supplements: [], context: null,
+              }],
+            },
+          });
+        }
+        return Response.json({ ok: true, data: { questionId: 'q1', rounds: [] } });
+      }
+      if (url.pathname === '/api/student/ai/tasks' && method === 'POST') {
+        const parsedReq = aiTaskCreateRequestSchema.parse(JSON.parse(String(init?.body ?? '{}')));
+        aiTaskPosts.push(parsedReq);
+        return Response.json({ ok: true, data: makeValidPublicAiTask(parsedReq) }, { status: 201 });
+      }
+      return Response.json({ ok: true, data: {}, value: { revision: 0, document: null } });
+    }));
+
+    // 直达 /s/runs/:runId（未显式传 reviewAttemptId），检验 effectiveReviewAttemptId 自动兜底与升级
+    renderWithPortalEnv('student', `/s/runs/${RUN_ID}`, (
+      <Routes>
+        <Route path="/s/runs/:runId" element={<KernelRunPage portal="student" readOnly />} />
+      </Routes>
+    ));
+
+    const openCorrectionBtns = await screen.findAllByRole('button', { name: '原题重做订正' });
+    fireEvent.click(openCorrectionBtns[0]!);
+    const correctionSection = await screen.findByLabelText('第 1 题原题重做订正台');
+
+    // /review-facts 尚未返回时先点开跨卷历史：短 ID 'q1' 因多单元重名返回 0 轮
+    fireEvent.click(within(correctionSection).getByRole('button', { name: '跨卷同题历史' }));
+    expect(await within(correctionSection).findByText('暂无其他已交卷轮次的同题记录。')).toBeInTheDocument();
+    expect(notebookPaths).toContain('/api/student/notebook/questions/q1');
+
+    // 放行 /review-facts 返回 questionKey: source_<sha256> -> 订正台自动清空旧空历史并重拉准确轮次
+    await act(async () => {
+      releaseReviewFacts?.();
+    });
+    expect(await within(correctionSection).findByText(/历史订正：单元 A 第一轮符号看反/)).toBeInTheDocument();
+    expect(notebookPaths).toContain(`/api/student/notebook/questions/${Q1_SOURCE_KEY}`);
+
+    // 在错题重练卷 wn_* 节点上发起量表 AI 参谋：questionId 仍精确传 wn_* nodeId（对齐服务端 formal-ai-task-context.ts）
+    const rubricSection = screen.getByLabelText('开放题量表评定');
+    fireEvent.click(within(rubricSection).getByRole('button', { name: '请求 AI 量表参谋' }));
+    await waitFor(() => expect(aiTaskPosts).toHaveLength(1));
+    expect(aiTaskPosts[0]?.attemptId).toBe(ATTEMPT_ID);
+    expect(aiTaskPosts[0]?.questionId).toBe(wnRubricNode);
   });
 });
