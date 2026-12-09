@@ -105,7 +105,7 @@ export default function StudentAssignmentsPage() {
   return (
     <PageShellContainer
       width="standard"
-      className="flex min-w-0 flex-col gap-5 pb-6"
+      className="mx-auto flex min-w-0 max-w-[840px] flex-col gap-5 pb-8"
     >
       <StudentPageHeader
         compact
@@ -190,7 +190,7 @@ export default function StudentAssignmentsPage() {
       {state.time === "custom" && (
         <fieldset
           aria-label="自定义布置日期"
-          className="grid min-w-0 grid-cols-1 gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-3.5 shadow-[var(--card-shadow)] sm:grid-cols-2"
+          className="grid min-w-0 grid-cols-1 gap-3 rounded-xl border border-border/70 bg-card p-3.5 sm:grid-cols-2"
         >
           <label
             htmlFor="assignment-from"
@@ -279,12 +279,16 @@ export default function StudentAssignmentsPage() {
             />
           ) : (
             <>
-              <ul aria-label="作业列表" className="flex min-w-0 flex-col gap-3">
+              <ul
+                aria-label="作业列表"
+                className="min-w-0 divide-y divide-border/60 overflow-hidden rounded-xl border border-border/70 bg-card"
+              >
                 {page.items.map((assignment) => (
                   <StudentAssignmentCard
                     key={assignment.id}
                     assignment={assignment}
                     returnTo={returnTo}
+                    variant="row"
                     showCreatedAt
                   />
                 ))}

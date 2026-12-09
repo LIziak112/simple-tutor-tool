@@ -21,14 +21,15 @@ export default function StudentCoursesPage() {
       as="section"
       width="standard"
       aria-label="我的课程"
-      className="flex flex-col gap-5 pb-6"
+      className="mx-auto flex max-w-[840px] flex-col gap-6 pb-8"
     >
       <StudentPageHeader
+        compact
         icon={<School />}
         title="我的课程"
         description="点进课程查看章节讲义与配套练习。"
         actions={
-          <Button asChild variant="outline" size="sm" className="min-h-10">
+          <Button asChild variant="outline" size="sm" className="min-h-9">
             <Link to={routes.learning("lectures")}>
               <BookOpen aria-hidden className="size-3.5 shrink-0" />
               按讲义浏览
