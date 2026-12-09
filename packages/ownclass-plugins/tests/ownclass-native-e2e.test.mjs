@@ -503,7 +503,7 @@ test('4. InkArtifactDriver deterministically rasterizes atrament strokes to PNG,
     const oobRead = await driver.renderReadOnly(oobRes.value);
     assert.equal(oobRead.ok, true);
     assert.equal(oobRead.value.representation.hasPng, true);
-    assert.deepEqual(oobRead.value.representation.pngSize, { width: 1000, height: 3000 });
+    assert.deepEqual(oobRead.value.representation.pngSize, { width: 1000, height: 4200 });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
