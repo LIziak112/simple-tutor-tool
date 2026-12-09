@@ -1,0 +1,489 @@
+// @vitest-environment jsdom
+import type {
+  ActorOpaqueId, AttemptId, DeliveryFact, DeliveryId, ItemId, ItemVersion,
+  NamespaceId, NodeId, OperationId, PrincipalId, ProjectedNodeView, ProjectedView, RunId, SlotId,
+} from '@learning-kernel/core';
+import { OwnClassKernelClient, type PublicRunSpec, type RunBootstrapData } from '@ownclass/web-sdk';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  bindPracticePreferenceAccount, getExtendedPracticePreference, getPracticePreference, savePracticePreference,
+} from '@/features/practice-prefs/practice-preference-store';
+import { runIdToUuid } from '@/lib/uuid';
+import { createTestRuntime, TestPortalProvider } from '@/test/portal-fixture';
+import { KernelStudentAssignmentAttemptPage } from '../KernelAssignmentPage.js';
+import { KernelAttemptTimerPill } from '../KernelAttemptTimerPill.js';
+import { KernelAttemptWorkspace } from '../KernelAttemptWorkspace.js';
+import { KernelRunPage } from '../KernelRunPage.js';
+import { KernelStudentAttemptPage } from '../KernelStudentAttemptPage.js';
+
+const RUN_ID = 'run_track2_shell' as RunId;
+const NS_ID = 'ns_track2' as NamespaceId;
+const STU_ID = 'stu_track2' as PrincipalId;
+const SLOT_ID = 'response' as SlotId;
+const V1 = '1.0.0' as ItemVersion;
+const DIGEST = `sha256:jcs-v1:${'e'.repeat(64)}` as DeliveryFact['payloadHash'];
+const Q1 = 'q_1' as NodeId;
+const Q2 = 'q_2' as NodeId;
+const Q3 = 'q_3' as NodeId;
+const asItemId = (id: string) => id as ItemId;
+
+function buildThreeQuestionFixture(options?: { readonly q1SubmittedIncorrect?: boolean; readonly q3Submitted?: boolean }) {
+  const spec: PublicRunSpec = {
+    specId: 'spec_track2_shell', version: '1.0.0',
+    nodes: [Q1, Q2, Q3].map((id) => ({
+      nodeId: id, materialRefs: [],
+      slots: [{ slotId: SLOT_ID, itemRef: { itemId: asItemId(id), version: V1 }, acceptKinds: ['scalar'] }],
+    })),
+  };
+
+  const mkItem = (id: string, kind: string, payload: Record<string, unknown>): RunBootstrapData['publicItems'][number] => ({
+    schemaVersion: 1, namespaceId: NS_ID, itemId: asItemId(id), version: V1, kind,
+    visibility: 'public', publicPayload: payload, createdAt: '2026-12-09T00:00:00.000Z',
+  });
+
+  const publicItemsList: RunBootstrapData['publicItems'] = [
+    mkItem(Q1, 'ownclass.question.choice', {
+      id: 'q-1', type: 'choice', difficulty: 2, knowledge: ['一次函数'],
+      stemMd: '第一题题干：选择斜率为正的直线。', options: ['y = -x', 'y = 2x + 1'], hintCount: 0,
+    }),
+    mkItem(Q2, 'ownclass.question.fill', {
+      id: 'q-2', type: 'fill', difficulty: 2, knowledge: ['截距'],
+      stemMd: '第二题题干：直线与 y 轴交点纵坐标。', hintCount: 0,
+    }),
+    mkItem(Q3, 'ownclass.question.choice', {
+      id: 'q-3', type: 'choice', difficulty: 3, knowledge: ['单调性'],
+      stemMd: '第三题题干：判断函数增减性。', options: ['递增', '递减'], hintCount: 0,
+    }),
+  ];
+  const publicItems = new Map(publicItemsList.map((item) => [`${item.itemId}@${item.version}`, item]));
+
+  const mkDeliveredNode = (
+    nodeId: NodeId, payload: DeliveryFact['entries'][number]['payload'], runSeq: number, outcome?: 'correct' | 'incorrect',
+  ): ProjectedNodeView => {
+    const attId = `att_${nodeId}` as AttemptId;
+    const fact: DeliveryFact = {
+      envelopeVersion: 1, payloadVersion: 1, kind: 'delivery', factId: `del_${nodeId}_${runSeq}` as DeliveryId,
+      runSeq, runId: RUN_ID, operationId: `op_${nodeId}_${runSeq}` as OperationId, payloadHash: DIGEST,
+      actorOpaqueId: 'opq_stu' as ActorOpaqueId, actorKind: 'human', recordedAt: '2026-12-09T01:00:00.000Z',
+      nodeId, attemptId: attId, isPostReveal: false, entries: [{ slotId: SLOT_ID, payload }],
+    };
+    return {
+      nodeId, active: true, unlocked: true, completed: true, hasPendingEval: false,
+      attemptCount: 1, canStartNewAttempt: true, allowedCommands: ['submit_delivery'],
+      attempts: [{ attemptId: attId, sequence: 1, deliveries: [fact] }],
+      ...(outcome ? { feedback: { verdictFields: { outcome }, assets: {} } } : {}),
+    };
+  };
+
+  const mkOpenNode = (nodeId: NodeId): ProjectedNodeView => ({
+    nodeId, active: true, unlocked: true, completed: false, hasPendingEval: false,
+    attemptCount: 0, canStartNewAttempt: true, allowedCommands: ['submit_delivery'], attempts: [],
+  });
+
+  let runSeq = 1;
+  const nodesState: Record<string, ProjectedNodeView> = {
+    [Q1]: options?.q1SubmittedIncorrect ? mkDeliveredNode(Q1, { kind: 'scalar', value: 'A' }, ++runSeq, 'incorrect') : mkOpenNode(Q1),
+    [Q2]: mkOpenNode(Q2),
+    [Q3]: options?.q3Submitted ? mkDeliveredNode(Q3, { kind: 'scalar', value: 'A' }, ++runSeq) : mkOpenNode(Q3),
+  };
+
+  const buildView = (): ProjectedView => ({
+    runId: RUN_ID, policyRevision: 1, deadlineRevision: 1,
+    runCompleted: Object.values(nodesState).every((n) => n.completed), deadlinePassed: false,
+    projectionVersion: { restoreIncarnation: 1, runSeq, policyRevision: 1, deadlineRevision: 1, authContextEpoch: 1 },
+    nodes: { ...nodesState },
+  });
+
+  return { spec, publicItemsList, publicItems, nodesState, mkDeliveredNode, buildView, nextSeq: () => ++runSeq };
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  bindPracticePreferenceAccount(null);
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+});
+
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  bindPracticePreferenceAccount(null);
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe('子轨道 2 做题工作台外壳契约测试', () => {
+  it('恢复主存储键 strict v1 四字段与独立伴生键 autoNextOnChoice，支持跨标签同步与单选自动切下一题', async () => {
+    bindPracticePreferenceAccount('stu-pref');
+    savePracticePreference({ layout: 'single', feedback: 'per_question', keyboardShortcuts: false, autoNextOnChoice: true });
+
+    const prefKey = `ownclass:practice-pref:${JSON.stringify([location.origin, 'student', 'stu-pref'])}`;
+    const autoNextKey = `ownclass:practice-auto-next:${JSON.stringify([location.origin, 'student', 'stu-pref'])}`;
+
+    expect(JSON.parse(localStorage.getItem(prefKey) ?? '{}')).toEqual({
+      version: 1, layout: 'single', feedback: 'per_question', keyboardShortcuts: false,
+    });
+    expect(JSON.parse(localStorage.getItem(autoNextKey) ?? 'false')).toBe(true);
+    expect(getPracticePreference()).toEqual({ accountId: 'stu-pref', feedback: 'per_question' });
+    expect(getExtendedPracticePreference()).toEqual({
+      accountId: 'stu-pref', layout: 'single', feedback: 'per_question', keyboardShortcuts: false, autoNextOnChoice: true,
+    });
+
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: autoNextKey, newValue: 'false', storageArea: localStorage }));
+    });
+    expect(getExtendedPracticePreference().autoNextOnChoice).toBe(false);
+
+    savePracticePreference({ autoNextOnChoice: true });
+    const fixture = buildThreeQuestionFixture();
+    const client = new OwnClassKernelClient({
+      baseUrl: '',
+      fetchImpl: async () => Response.json({ ok: true, data: { revision: 1, value: null }, value: { acceptedCount: 0 } }),
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: true, data: { questions: [] } })));
+
+    render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID}
+          spec={fixture.spec} publicItems={fixture.publicItems} client={client} initialView={fixture.buildView()} />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/第一题题干/)).toBeInTheDocument();
+    expect(screen.queryByText(/第二题题干/)).toBeNull();
+    fireEvent.click(screen.getByRole('radio', { name: /y = 2x \+ 1/ }));
+    expect(await screen.findByText(/第二题题干/)).toBeInTheDocument();
+    expect(screen.queryByText(/第一题题干/)).toBeNull();
+  });
+
+  it('① 支持 single/list 双布局切换、左右方向键切题（输入框聚焦防误切）与答题卡 6 维状态筛选（含待检查/不会）', async () => {
+    bindPracticePreferenceAccount('stu-1');
+    const fixture = buildThreeQuestionFixture({ q1SubmittedIncorrect: true });
+    const attemptId = runIdToUuid(RUN_ID);
+    const reviewFactWrites: Array<{ url: string; body: unknown }> = [];
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(`/api/student/attempts/${attemptId}/review-facts`) && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          ok: true,
+          data: {
+            questions: [Q1, Q2, Q3].map((nid, idx) => ({
+              nodeId: nid, questionNo: idx + 1, stemMd: `Q${idx + 1}`, studentFlag: null, canFlag: true, canCorrect: false, correction: null,
+            })),
+          },
+        });
+      }
+      if (url.includes(`/api/student/attempts/${attemptId}/review-facts/`) && init?.method === 'PUT') {
+        reviewFactWrites.push({ url, body: JSON.parse(String(init.body ?? '{}')) });
+        return Response.json({ ok: true, data: null });
+      }
+      return Response.json({ ok: true, data: { tasks: [], nextCursor: null }, value: { items: {} } });
+    }));
+
+    const client = new OwnClassKernelClient({
+      baseUrl: '',
+      fetchImpl: async () => Response.json({ ok: true, data: { revision: 0, value: null }, value: { acceptedCount: 0 } }),
+    });
+
+    render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID}
+          spec={fixture.spec} publicItems={fixture.publicItems} client={client} initialView={fixture.buildView()} />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/第一题题干/)).toBeInTheDocument();
+    expect(screen.getByText(/第二题题干/)).toBeInTheDocument();
+    expect(screen.getByText(/第三题题干/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '单题' }));
+    expect(screen.getByText(/第一题题干/)).toBeInTheDocument();
+    expect(screen.queryByText(/第二题题干/)).toBeNull();
+
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(await screen.findByText(/第二题题干/)).toBeInTheDocument();
+
+    const fillInput = screen.getByRole('textbox');
+    fillInput.focus();
+    fireEvent.keyDown(fillInput, { key: 'ArrowLeft', bubbles: true });
+    fireEvent.keyDown(fillInput, { key: 'ArrowRight', bubbles: true });
+    expect(screen.getByText(/第二题题干/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '待检查' }));
+    expect(screen.getByRole('button', { name: '待检查' })).toHaveAttribute('aria-pressed', 'true');
+
+    fillInput.blur();
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(await screen.findByText(/第三题题干/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '不会' }));
+    await waitFor(() => expect(reviewFactWrites).toHaveLength(1));
+    expect(reviewFactWrites[0]).toEqual({
+      url: `/api/student/attempts/${attemptId}/review-facts/${Q3}`,
+      body: { kind: 'flag', flag: 'unsure' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^答题卡/ }));
+    const dialog = screen.getByRole('dialog', { name: '答题卡' });
+    const filterGroup = within(dialog).getByRole('group', { name: '答题卡状态筛选' });
+    for (const tab of [/全部/, /未答/, /已答/, /待检查/, /不会/, /错题或待批/]) {
+      expect(within(filterGroup).getByRole('button', { name: tab })).toBeInTheDocument();
+    }
+
+    const gridButtons = () => within(within(dialog).getByRole('group', { name: '答题卡题号网格' })).getAllByRole('button');
+    expect(gridButtons()).toHaveLength(3);
+    expect(gridButtons()[0]?.className).toContain('min-h-11');
+    expect(gridButtons()[0]?.className).toContain('min-w-11');
+
+    fireEvent.click(within(filterGroup).getByRole('button', { name: /^未答/ }));
+    expect(gridButtons().map((b) => b.textContent?.replace('?', '').trim())).toEqual(['2', '3']);
+    fireEvent.click(within(filterGroup).getByRole('button', { name: /^已答/ }));
+    expect(gridButtons().map((b) => b.textContent?.trim())).toEqual(['1']);
+    fireEvent.click(within(filterGroup).getByRole('button', { name: /^待检查/ }));
+    expect(gridButtons().map((b) => b.textContent?.trim())).toEqual(['2']);
+    fireEvent.click(within(filterGroup).getByRole('button', { name: /^不会/ }));
+    expect(gridButtons().map((b) => b.textContent?.replace('?', '').trim())).toEqual(['3']);
+    fireEvent.click(within(filterGroup).getByRole('button', { name: /^错题或待批/ }));
+    expect(gridButtons().map((b) => b.textContent?.trim())).toEqual(['1']);
+
+    fireEvent.click(gridButtons()[0]!);
+    expect(screen.queryByRole('dialog', { name: '答题卡' })).toBeNull();
+    expect(await screen.findByText(/第一题题干/)).toBeInTheDocument();
+  });
+
+  it('② visualViewport 软键盘收缩且输入聚焦时写入 data-keyboard-open="true"，并支持 >20 题长卷视口懒挂载与脏草稿保活', async () => {
+    const listeners = new Set<() => void>();
+    const mockViewport = {
+      width: 1024, height: 800,
+      addEventListener: (_type: string, cb: () => void) => listeners.add(cb),
+      removeEventListener: (_type: string, cb: () => void) => listeners.delete(cb),
+    };
+    Object.defineProperty(window, 'innerHeight', { value: 800, configurable: true, writable: true });
+    Object.defineProperty(window, 'visualViewport', { value: mockViewport, configurable: true });
+
+    const observedOptions: IntersectionObserverInit[] = [];
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin: string;
+      readonly thresholds = [0];
+      constructor(_cb: IntersectionObserverCallback, init?: IntersectionObserverInit) {
+        this.rootMargin = init?.rootMargin ?? '';
+        if (init) observedOptions.push(init);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords(): IntersectionObserverEntry[] { return []; }
+    }
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: true, data: { questions: [] } })));
+
+    const longNodes = Array.from({ length: 24 }, (_, idx) => {
+      const nid = `long_q_${idx + 1}` as NodeId;
+      return {
+        nodeId: nid, materialRefs: [],
+        slots: [{ slotId: SLOT_ID, itemRef: { itemId: asItemId(nid), version: V1 }, acceptKinds: ['scalar'] as const }],
+      };
+    });
+    const longSpec: PublicRunSpec = { specId: 'long_spec', version: '1.0.0', nodes: longNodes };
+    const longItems = new Map<string, RunBootstrapData['publicItems'][number]>(
+      longNodes.map((n, idx) => [
+        `${n.nodeId}@1.0.0`,
+        {
+          schemaVersion: 1, namespaceId: NS_ID, itemId: asItemId(n.nodeId), version: V1,
+          kind: 'ownclass.question.fill', visibility: 'public',
+          publicPayload: { id: n.nodeId, type: 'fill', stemMd: `长卷第${idx + 1}题`, hintCount: 0 },
+          createdAt: '2026-12-09T00:00:00.000Z',
+        },
+      ]),
+    );
+    const longView: ProjectedView = {
+      runId: RUN_ID, policyRevision: 1, deadlineRevision: 1, runCompleted: false, deadlinePassed: false,
+      nodes: Object.fromEntries(longNodes.map((n) => [n.nodeId, {
+        nodeId: n.nodeId, active: true, unlocked: true, completed: false, hasPendingEval: false,
+        attemptCount: 0, canStartNewAttempt: true, allowedCommands: ['submit_delivery'], attempts: [],
+      }])),
+    };
+    const client = new OwnClassKernelClient({
+      baseUrl: '',
+      fetchImpl: async () => Response.json({ ok: true, data: { revision: 0, value: null }, value: { acceptedCount: 0 } }),
+    });
+
+    const { container } = render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID}
+          spec={longSpec} publicItems={longItems} client={client} initialView={longView} />
+      </MemoryRouter>,
+    );
+
+    await screen.findByText('长卷第1题');
+    expect(observedOptions[0]?.rootMargin).toBe('600px 0px');
+    expect(container.querySelectorAll('[data-lazy-placeholder]').length).toBeGreaterThan(10);
+
+    const workspaceRoot = container.querySelector('[data-slot="kernel-attempt-workspace"]') as HTMLElement;
+    expect(workspaceRoot).not.toHaveAttribute('data-keyboard-open');
+
+    act(() => { mockViewport.height = 460; for (const cb of listeners) cb(); });
+    expect(workspaceRoot).not.toHaveAttribute('data-keyboard-open');
+
+    const firstInput = screen.getAllByRole('textbox')[0]!;
+    act(() => { firstInput.focus(); fireEvent.focusIn(firstInput); for (const cb of listeners) cb(); });
+    expect(workspaceRoot).toHaveAttribute('data-keyboard-open', 'true');
+
+    act(() => { mockViewport.height = 800; for (const cb of listeners) cb(); });
+    expect(workspaceRoot).not.toHaveAttribute('data-keyboard-open');
+  });
+
+  it('③ 含「1 题已填未交草稿 + 1 题留空 + 1 题待检查」点交卷：先刷盘脏草稿 → 弹窗列题号确认 → 留空发 explicit_blank → 调 onSubmitAttempt', async () => {
+    const fixture = buildThreeQuestionFixture({ q3Submitted: true });
+    const commandLog: Array<{ nodeId: string; entries: readonly { slotId: string; payload: { kind: string; value?: string } }[] }> = [];
+
+    const client = new OwnClassKernelClient({
+      baseUrl: '',
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input), 'http://kernel.test');
+        if (url.pathname.endsWith('/commands') && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as {
+            nodeId: NodeId; entries: readonly { slotId: SlotId; payload: DeliveryFact['entries'][number]['payload'] }[];
+          };
+          commandLog.push({ nodeId: body.nodeId, entries: body.entries as readonly { slotId: string; payload: { kind: string; value?: string } }[] });
+          fixture.nodesState[body.nodeId] = fixture.mkDeliveredNode(body.nodeId, body.entries[0]!.payload, fixture.nextSeq());
+          return Response.json({ ok: true, value: { fact: null, view: fixture.buildView() } });
+        }
+        return Response.json({ ok: true, data: { revision: 1, value: null }, value: { acceptedCount: 0 } });
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: true, data: { questions: [] } })));
+
+    const onSubmitAttempt = vi.fn(async () => undefined);
+    render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID}
+          spec={fixture.spec} publicItems={fixture.publicItems} client={client}
+          initialView={fixture.buildView()} onSubmitAttempt={onSubmitAttempt} />
+      </MemoryRouter>,
+    );
+
+    await screen.findByText(/第一题题干/);
+    fireEvent.click(screen.getByRole('radio', { name: /y = 2x \+ 1/ }));
+    fireEvent.click(screen.getByRole('button', { name: '第 3 题待检查' }));
+
+    const submitBtn = screen.getByRole('button', { name: '交卷' });
+    expect(submitBtn).toBeEnabled();
+    fireEvent.click(submitBtn);
+
+    const confirmDialog = await screen.findByRole('dialog');
+    expect(confirmDialog).toHaveTextContent('第 2 题尚未作答，第 3 题标为待检查，确认现在交卷吗？');
+    expect(commandLog).toEqual([{ nodeId: Q1, entries: [{ slotId: SLOT_ID, payload: { kind: 'scalar', value: 'B' } }] }]);
+    expect(onSubmitAttempt).not.toHaveBeenCalled();
+
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认交卷' }));
+    await waitFor(() => expect(onSubmitAttempt).toHaveBeenCalledTimes(1));
+    expect(commandLog).toHaveLength(2);
+    expect(commandLog[1]).toEqual({ nodeId: Q2, entries: [{ slotId: SLOT_ID, payload: { kind: 'explicit_blank' } }] });
+  });
+
+  it('④ 纯内核运行页未传 onSubmitAttempt 时隐藏交卷钮，作业页与错题页零双底栏叠压，且限时器到期自动触发一次交卷', async () => {
+    const fixture = buildThreeQuestionFixture();
+    const assignmentId = '22222222-2222-4222-8222-222222222222';
+    const attemptId = '11111111-1111-4111-8111-111111111111';
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === `/api/kernel/runs/${RUN_ID}/bootstrap`) {
+        return Response.json({
+          ok: true,
+          value: {
+            runId: RUN_ID, namespaceId: NS_ID, principalId: STU_ID, learnerOpaqueId: 'opq_1', originErasureSeq: 0,
+            spec: fixture.spec, publicItems: fixture.publicItemsList, initialView: fixture.buildView(),
+          },
+        });
+      }
+      if (url.pathname === `/api/student/assignments/${assignmentId}/session`) {
+        return Response.json({
+          ok: true,
+          data: {
+            assignmentId, title: '一次函数作业', allowedFeedbackModes: ['after_attempt'],
+            attempt: {
+              attemptId, runId: RUN_ID, attemptNo: 1, submittedAt: null,
+              feedbackMode: 'after_attempt', allowPerQuestionFeedback: false, allowedActions: { submit: false, redo: false },
+            },
+          },
+        });
+      }
+      if (url.pathname === `/api/student/attempts/${attemptId}/context`) {
+        return Response.json({
+          ok: true,
+          data: {
+            attemptId, runId: RUN_ID, sourceType: 'wrong', courseId: null, courseName: null,
+            assignmentId: null, assignmentTitle: null, unitId: null, unitTitle: null,
+            attemptNo: 1, status: 'draft', score: null, pendingCount: 0, answersReleased: false,
+            startedAt: '2026-12-09T00:00:00Z', submittedAt: null,
+          },
+        });
+      }
+      if (url.pathname === `/api/student/wrong-practice/${RUN_ID}`) {
+        return Response.json({
+          ok: true,
+          data: {
+            attemptId, runId: RUN_ID, attemptNo: 1, submittedAt: null,
+            feedbackMode: 'per_question', allowPerQuestionFeedback: true, allowedActions: { submit: false, redo: false },
+          },
+        });
+      }
+      if (url.pathname.includes('/answer-drafts/')) return Response.json({ ok: true, data: { revision: 0, value: null } });
+      return Response.json({ ok: true, data: { questions: [], tasks: [], nextCursor: null }, value: { acceptedCount: 0, items: {} } });
+    }));
+
+    const standalone = render(
+      <TestPortalProvider runtime={createTestRuntime()}>
+        <MemoryRouter initialEntries={[`/s/runs/${RUN_ID}`]}>
+          <Routes><Route path="/s/runs/:runId" element={<KernelRunPage portal="student" />} /></Routes>
+        </MemoryRouter>
+      </TestPortalProvider>,
+    );
+    await screen.findByText(/第一题题干/);
+    expect(standalone.container.querySelectorAll('[data-slot="attempt-bottom-bar"]')).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: '交卷' })).toBeNull();
+    standalone.unmount();
+
+    const asgn = render(
+      <TestPortalProvider runtime={createTestRuntime()}>
+        <MemoryRouter initialEntries={[`/s/assignments/${assignmentId}`]}>
+          <Routes><Route path="/s/assignments/:id" element={<KernelStudentAssignmentAttemptPage />} /></Routes>
+        </MemoryRouter>
+      </TestPortalProvider>,
+    );
+    await screen.findByText(/第一题题干/);
+    expect(asgn.container.querySelectorAll('[data-slot="attempt-bottom-bar"]')).toHaveLength(1);
+    expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled();
+    asgn.unmount();
+
+    const wrong = render(
+      <TestPortalProvider runtime={createTestRuntime()}>
+        <MemoryRouter initialEntries={[`/s/attempts/${attemptId}`]}>
+          <Routes><Route path="/s/attempts/:attemptId" element={<KernelStudentAttemptPage />} /></Routes>
+        </MemoryRouter>
+      </TestPortalProvider>,
+    );
+    await screen.findByText(/第一题题干/);
+    const bottomBars = wrong.container.querySelectorAll('[data-slot="attempt-bottom-bar"]');
+    expect(bottomBars).toHaveLength(1);
+    expect(within(bottomBars[0] as HTMLElement).getByRole('link', { name: '返回错题本' })).toBeInTheDocument();
+    expect(within(bottomBars[0] as HTMLElement).getByRole('button', { name: '交卷' })).toBeEnabled();
+    expect(within(bottomBars[0] as HTMLElement).getByText(/已提交 0 \/ 3/)).toBeInTheDocument();
+    wrong.unmount();
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-09T10:00:00.000Z'));
+    const onExpire = vi.fn();
+    render(<KernelAttemptTimerPill effectiveDeadline="2026-12-09T10:00:03.000Z" onExpireAutoSubmit={onExpire} />);
+    const timer = screen.getByRole('timer');
+    expect(timer).toHaveTextContent('剩余 00:03');
+    expect(timer.className).toContain('status-warning');
+    act(() => { vi.advanceTimersByTime(4000); });
+    expect(onExpire).toHaveBeenCalledTimes(1);
+  });
+});

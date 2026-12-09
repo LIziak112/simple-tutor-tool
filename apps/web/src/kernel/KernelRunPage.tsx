@@ -17,6 +17,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
 import { KernelAttemptReviewPanel } from './KernelAttemptReviewPanel.js';
+import type { HistoricalDeadlineInfo } from './KernelAttemptTimerPill.js';
 import { KernelAttemptWorkspace, type KernelWorkspaceDraftBridge } from './KernelAttemptWorkspace.js';
 import { KernelTeacherGradingWorkspace } from './KernelTeacherGradingWorkspace.js';
 import { purgeBrowserOfflineTombstone } from './indexeddb-offline-adapter.js';
@@ -35,6 +36,17 @@ export function isProjectedViewPayload(raw: unknown): raw is ProjectedView {
 }
 
 export const projectedViewPayloadSchema = z.custom<ProjectedView>(isProjectedViewPayload);
+
+const historicalDeadlineSchema = z.object({
+  at: z.string(),
+  graceSeconds: z.number().optional(),
+});
+
+function extractHistoricalDeadline(data: RunBootstrapData): HistoricalDeadlineInfo | undefined {
+  const raw: unknown = Reflect.get(data, 'historicalDeadline');
+  const parsed = historicalDeadlineSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
+}
 
 type BootstrapState =
   | { readonly kind: 'loading' }
@@ -62,6 +74,14 @@ export interface KernelRunPageProps {
   readonly backLabel?: string | undefined;
   readonly pendingQueueHref?: string | undefined;
   readonly hasFixedBottomBar?: boolean | undefined;
+  readonly onSubmitAttempt?: (() => Promise<void>) | undefined;
+  readonly onRedoAttempt?: (() => void) | undefined;
+  readonly isLesson?: boolean | undefined;
+  readonly resultSummarySlot?: ReactNode | undefined;
+  readonly extraBottomActions?: ReactNode | undefined;
+  readonly bottomNoticesSlot?: ReactNode | undefined;
+  readonly feedbackMode?: 'per_question' | 'after_attempt' | undefined;
+  readonly startedAt?: string | undefined;
 }
 
 export function KernelRunPage({
@@ -81,6 +101,14 @@ export function KernelRunPage({
   backLabel,
   pendingQueueHref,
   hasFixedBottomBar,
+  onSubmitAttempt,
+  onRedoAttempt,
+  isLesson,
+  resultSummarySlot,
+  extraBottomActions,
+  bottomNoticesSlot,
+  feedbackMode,
+  startedAt,
 }: KernelRunPageProps) {
   const { runId: routeRunId } = useParams<{ runId: string }>();
   const runtime = useOptionalPortalRuntime();
@@ -247,8 +275,9 @@ export function KernelRunPage({
         );
       }
       const effectiveView = activeView ?? latestServerView ?? state.data.initialView;
+      const showBottomClearance = hasFixedBottomBar ?? !isLesson;
       return (
-        <div className={hasFixedBottomBar ? 'pb-24' : 'pb-10'}>
+        <div className={showBottomClearance ? 'pb-24' : 'pb-10'}>
           <KernelAttemptWorkspace
             runId={state.data.runId}
             namespaceId={state.data.namespaceId}
@@ -271,6 +300,17 @@ export function KernelRunPage({
             headerSubtitle={headerSubtitle}
             backHref={resolvedBackHref}
             backLabel={backLabel}
+            reviewAttemptId={reviewAttemptId}
+            baseUrl={baseUrl}
+            historicalDeadline={extractHistoricalDeadline(state.data)}
+            startedAt={startedAt}
+            feedbackMode={feedbackMode}
+            isLesson={isLesson}
+            resultSummarySlot={resultSummarySlot}
+            onSubmitAttempt={onSubmitAttempt}
+            onRedoAttempt={onRedoAttempt}
+            extraBottomActions={extraBottomActions}
+            bottomNoticesSlot={bottomNoticesSlot}
           />
           {readOnly && reviewAttemptId ? (
             <div className="mx-auto mt-6 max-w-[880px]">

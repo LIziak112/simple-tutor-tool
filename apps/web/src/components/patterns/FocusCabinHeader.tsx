@@ -1,5 +1,5 @@
 import { cn } from "cn";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, LayoutGrid } from "lucide-react";
 import type { ReactNode, Ref } from "react";
 import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
@@ -27,6 +27,12 @@ export interface FocusCabinHeaderProps {
   readonly onBack?: (() => void) | undefined;
   readonly centerSlot?: ReactNode | undefined;
   readonly saveStatus?: FocusCabinSaveIndicator | undefined;
+  readonly timerSlot?: ReactNode | undefined;
+  readonly layoutMode?: "single" | "list" | undefined;
+  readonly onLayoutModeChange?: ((mode: "single" | "list") => void) | undefined;
+  readonly onOpenAnswerCard?: (() => void) | undefined;
+  readonly answerCardOpen?: boolean | undefined;
+  readonly answerCardBadgeCount?: number | undefined;
   readonly actionsSlot?: ReactNode | undefined;
   readonly subbarSlot?: ReactNode | undefined;
   readonly headerRef?: Ref<HTMLElement> | undefined;
@@ -53,8 +59,13 @@ const SAVE_TEXT_CLASS: Record<FocusCabinSaveTone, string> = {
   readonly: "text-muted-foreground",
 };
 
+const LAYOUT_SEGMENTS = [
+  ["single", "单题"],
+  ["list", "列表"],
+] as const;
+
 /**
- * 专注作答与讲练舱顶部导航壳层（v11 零干扰 52px 紧凑顶栏，纯不透明卡片底色，零 backdrop-filter / transform）。
+ * 专注作答与讲练舱顶部导航壳层（v11 零干扰 52px 紧凑顶栏，纯不透明卡片底色，零 backdrop-filter / transform / contain）。
  */
 export function FocusCabinHeader({
   title,
@@ -67,6 +78,12 @@ export function FocusCabinHeader({
   onBack,
   centerSlot,
   saveStatus,
+  timerSlot,
+  layoutMode,
+  onLayoutModeChange,
+  onOpenAnswerCard,
+  answerCardOpen,
+  answerCardBadgeCount,
   actionsSlot,
   subbarSlot,
   headerRef,
@@ -111,6 +128,14 @@ export function FocusCabinHeader({
     </Button>
   ) : null;
 
+  const hasRightControls = Boolean(
+    timerSlot ||
+      saveStatus ||
+      (layoutMode && onLayoutModeChange) ||
+      onOpenAnswerCard ||
+      actionsSlot,
+  );
+
   return (
     <header
       ref={headerRef}
@@ -154,8 +179,9 @@ export function FocusCabinHeader({
           </div>
         ) : null}
 
-        {saveStatus || actionsSlot ? (
-          <div className="order-2 flex shrink-0 items-center gap-2 lg:order-3">
+        {hasRightControls ? (
+          <div className="order-2 flex shrink-0 flex-wrap items-center gap-2 lg:order-3">
+            {timerSlot}
             {saveStatus ? (
               <span
                 role="status"
@@ -171,6 +197,49 @@ export function FocusCabinHeader({
                 />
                 <span>{saveStatus.label}</span>
               </span>
+            ) : null}
+            {layoutMode && onLayoutModeChange ? (
+              <div
+                role="group"
+                aria-label="做题布局"
+                className="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5 text-xs"
+              >
+                {LAYOUT_SEGMENTS.map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={layoutMode === mode}
+                    onClick={() => onLayoutModeChange(mode)}
+                    className={cn(
+                      "h-7 max-md:min-h-11 pointer-coarse:min-h-11 rounded-md px-2.5 font-medium transition-colors",
+                      layoutMode === mode
+                        ? "bg-card text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {onOpenAnswerCard ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-label="打开答题卡"
+                aria-expanded={answerCardOpen}
+                onClick={onOpenAnswerCard}
+                className="h-8 max-md:min-h-11 pointer-coarse:min-h-11 gap-1.5 bg-card px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+              >
+                <LayoutGrid aria-hidden className="size-3.5" />
+                <span className="hidden sm:inline">答题卡</span>
+                {answerCardBadgeCount !== undefined && answerCardBadgeCount > 0 ? (
+                  <span className="rounded bg-[var(--surface-subtle)] px-1 py-0.5 text-[10px] font-semibold text-foreground tabular-nums">
+                    {answerCardBadgeCount}
+                  </span>
+                ) : null}
+              </Button>
             ) : null}
             {actionsSlot}
           </div>

@@ -8,9 +8,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { z } from 'zod';
-import { AttemptStickyActionBar } from '@/components/patterns/AttemptStickyActionBar';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { usePracticePreference } from '@/features/practice-prefs/practice-preference-store';
@@ -388,9 +386,7 @@ export function KernelStudentAssignmentAttemptPage() {
     }
     case 'active_run': {
       const { session, attempt } = state;
-      const canSubmit =
-        attempt.allowedActions.submit ||
-        Boolean(draftBridge?.canSatisfyAllRequiredOnFlush);
+      const isSubmitted = attempt.submittedAt !== null;
 
       return (
         <div aria-label="作业交卷状态">
@@ -399,78 +395,40 @@ export function KernelStudentAssignmentAttemptPage() {
             portal="student"
             runIdOverride={attempt.runId}
             reviewAttemptId={attempt.attemptId}
-            readOnly={attempt.submittedAt !== null}
+            readOnly={isSubmitted}
             latestServerView={state.latestView}
             onDraftBridgeChange={setDraftBridge}
             headerTitle={session.title}
             headerSubtitle={`第 ${attempt.attemptNo} 次作答`}
             backHref="/s/assignments"
             backLabel="返回作业"
+            feedbackMode={attempt.feedbackMode}
             hasFixedBottomBar
-            onCommandComplete={() => {
-              void refresh();
-            }}
-          />
-
-          <AttemptStickyActionBar
-            variant="fixed-bottom"
-            progressText={
-              <span className="flex flex-wrap items-center gap-2">
-                <span className="font-medium text-foreground">
-                  第 {attempt.attemptNo} 次作答
-                </span>
-                {attempt.submittedAt ? (
-                  <Badge variant="success" role="status">
-                    已交卷
-                  </Badge>
-                ) : (
-                  <span className="text-xs text-muted-foreground">
-                    各题保存提交后，点击右侧按钮完成整卷交卷
-                  </span>
-                )}
-              </span>
+            onSubmitAttempt={!isSubmitted ? submitAttempt : undefined}
+            onRedoAttempt={
+              attempt.allowedActions.redo
+                ? () => {
+                    setMode(null);
+                    setError(null);
+                    setDraftBridge(null);
+                    setState({
+                      kind: 'choosing_redo',
+                      session,
+                      previousAttempt: attempt,
+                    });
+                  }
+                : undefined
             }
-            noticesSlot={
+            bottomNoticesSlot={
               error ? (
                 <p role="alert" className="text-destructive">
                   {error}
                 </p>
               ) : undefined
             }
-            actionsSlot={
-              <>
-                {!attempt.submittedAt ? (
-                  <Button
-                    type="button"
-                    disabled={busy || !canSubmit}
-                    onClick={() => {
-                      void submitAttempt();
-                    }}
-                  >
-                    {busy ? '正在交卷…' : '确认交卷'}
-                  </Button>
-                ) : null}
-                {attempt.allowedActions.redo ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={busy}
-                    onClick={() => {
-                      setMode(null);
-                      setError(null);
-                      setDraftBridge(null);
-                      setState({
-                        kind: 'choosing_redo',
-                        session,
-                        previousAttempt: attempt,
-                      });
-                    }}
-                  >
-                    再做一次
-                  </Button>
-                ) : null}
-              </>
-            }
+            onCommandComplete={() => {
+              void refresh();
+            }}
           />
         </div>
       );

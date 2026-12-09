@@ -1,0 +1,453 @@
+import type { NodeId, ProjectedNodeView, ProjectedView } from '@learning-kernel/core';
+import type { PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
+import { Flag, HelpCircle, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import type { QuestionPillItem, QuestionPillStatus } from '@/components/patterns/QuestionPillStrip';
+import { Button } from '@/components/ui/button';
+import { extractScalarDraftsFromView, resolveQuestionPillStatus } from './kernel-attempt-formatters.js';
+import { hasActiveInkStrokes, type KernelDraftJournalController } from './kernel-draft-journal.js';
+import { fixedOrderingScalar } from './OrderingSlotInput.js';
+
+export type AnswerCardFilterKey =
+  | 'all'
+  | 'unanswered'
+  | 'answered'
+  | 'flagged'
+  | 'unsure'
+  | 'wrong_or_pending';
+
+export interface AnswerCardQuestionItem {
+  readonly nodeId: string;
+  readonly index: number;
+  readonly status: QuestionPillStatus;
+  readonly statusLabel: string;
+  readonly answered: boolean;
+  readonly submitted: boolean;
+  readonly outcome?: 'correct' | 'incorrect' | 'pending' | undefined;
+  readonly flagged: boolean;
+  readonly unsure: boolean;
+  readonly current: boolean;
+}
+
+export type AnswerCardDraftSnapshot = Pick<
+  KernelDraftJournalController,
+  'scalarDrafts' | 'inkDrafts' | 'frozenInk' | 'dirtyInkKeys'
+>;
+
+export function hasNonBlankNodeDelivery(nodeView: ProjectedNodeView | undefined): boolean {
+  const deliveries = nodeView?.attempts?.at(-1)?.deliveries ?? [];
+  return deliveries.some((d) =>
+    d.entries.some((e) => {
+      const payload = e.payload.kind === 'reuse_delivery' ? e.payload.frozenPayload : e.payload;
+      if (!payload || payload.kind === 'explicit_blank') return false;
+      return payload.kind === 'artifact_ref' || String(payload.value ?? '').trim().length > 0;
+    }),
+  );
+}
+
+export function nodeHasEffectiveAnswer(
+  nodeSpec: PublicRunSpec['nodes'][number],
+  nodeView: ProjectedNodeView | undefined,
+  deliveredScalars: Readonly<Record<string, string>>,
+  publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>,
+  drafts: AnswerCardDraftSnapshot,
+): boolean {
+  return nodeSpec.slots.some((slot) => {
+    const key = `${nodeSpec.nodeId}:${slot.slotId}`;
+    if (slot.acceptKinds.includes('scalar')) {
+      const item = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
+      const effectiveScalar = fixedOrderingScalar(item) ?? drafts.scalarDrafts[key] ?? deliveredScalars[key] ?? '';
+      if (effectiveScalar.trim().length > 0) return true;
+    }
+    if (slot.acceptKinds.includes('artifact_ref') && slot.artifactDriverId === 'ownclass.ink') {
+      const localInkPresent = Boolean(drafts.frozenInk[key] || hasActiveInkStrokes(drafts.inkDrafts[key]));
+      if (drafts.dirtyInkKeys.has(key)) return localInkPresent;
+      if (localInkPresent) return true;
+      const deliveries = nodeView?.attempts?.at(-1)?.deliveries ?? [];
+      for (let i = deliveries.length - 1; i >= 0; i--) {
+        const delivery = deliveries[i];
+        if (!delivery) continue;
+        for (const entry of delivery.entries) {
+          if (entry.slotId !== slot.slotId) continue;
+          const payload = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
+          if (payload?.kind === 'artifact_ref') return true;
+        }
+      }
+    }
+    return false;
+  });
+}
+
+export function buildQuestionStatusItems(
+  spec: PublicRunSpec,
+  view: ProjectedView,
+  publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>,
+  drafts: AnswerCardDraftSnapshot,
+  focusedNodeId: NodeId | undefined,
+  readOnly: boolean,
+  flagged: ReadonlySet<string>,
+  unsure: ReadonlySet<string>,
+  layoutMode: 'single' | 'list',
+): { readonly pills: QuestionPillItem[]; readonly cards: AnswerCardQuestionItem[] } {
+  const deliveredScalars = extractScalarDraftsFromView(view);
+  const pills: QuestionPillItem[] = [];
+  const cards: AnswerCardQuestionItem[] = [];
+  spec.nodes.forEach((nodeSpec, idx) => {
+    const nv = view.nodes?.[nodeSpec.nodeId];
+    const submitted = hasNonBlankNodeDelivery(nv);
+    const answered = submitted || nodeHasEffectiveAnswer(nodeSpec, nv, deliveredScalars, publicItems, drafts);
+    const rawOutcome = nv?.feedback?.verdictFields?.outcome;
+    const isReleasedOrReadOnly = readOnly || nv?.feedback !== undefined || view.summary !== undefined;
+    const outcome: AnswerCardQuestionItem['outcome'] =
+      rawOutcome === 'correct'
+        ? 'correct'
+        : rawOutcome === 'incorrect'
+          ? 'incorrect'
+          : rawOutcome === 'pending' || rawOutcome === 'pending_review' || (submitted && nv?.hasPendingEval && isReleasedOrReadOnly)
+            ? 'pending'
+            : undefined;
+    const resolved =
+      outcome === 'pending'
+        ? { status: 'pending' as const, statusText: '待老师批改' }
+        : resolveQuestionPillStatus(rawOutcome, submitted, answered);
+    const isFlagged = flagged.has(nodeSpec.nodeId);
+    const isUnsure = unsure.has(nodeSpec.nodeId);
+    const current = focusedNodeId === nodeSpec.nodeId;
+    pills.push({
+      id: nodeSpec.nodeId,
+      index: idx,
+      ...(layoutMode === 'list' ? { href: `#node-${nodeSpec.nodeId}` } : {}),
+      ariaLabel: `第 ${idx + 1} 题（${resolved.statusText}）`,
+      current,
+      status: resolved.status,
+      flagged: isFlagged,
+      unsure: isUnsure,
+    });
+    cards.push({
+      nodeId: nodeSpec.nodeId,
+      index: idx,
+      status: resolved.status,
+      statusLabel: resolved.statusText,
+      answered,
+      submitted,
+      outcome,
+      flagged: isFlagged,
+      unsure: isUnsure,
+      current,
+    });
+  });
+  return { pills, cards };
+}
+
+export function QuestionQuickFlagBar(p: {
+  readonly idx: number;
+  readonly total: number;
+  readonly singleMode: boolean;
+  readonly inMaterialSplit: boolean;
+  readonly readOnly: boolean;
+  readonly flagged: boolean;
+  readonly unsure: boolean;
+  readonly onToggleFlagged: () => void;
+  readonly onToggleUnsure: () => void;
+}) {
+  const flagAria = p.singleMode ? '待检查' : `第 ${p.idx + 1} 题待检查`;
+  const unsureAria = p.singleMode ? '不会' : `第 ${p.idx + 1} 题不会`;
+  return (
+    <div className={`flex flex-wrap items-center justify-between gap-2 text-xs ${p.inMaterialSplit ? 'w-full' : 'mx-auto w-full max-w-[880px]'}`}>
+      <span className="text-muted-foreground tabular-nums">
+        {p.singleMode ? `当前第 ${p.idx + 1} / ${p.total} 题` : `题号 ${p.idx + 1}`}
+      </span>
+      <div className="flex items-center gap-1.5">
+        {!p.readOnly ? (
+          <button
+            type="button"
+            aria-label={flagAria}
+            aria-pressed={p.flagged}
+            onClick={p.onToggleFlagged}
+            className={`inline-flex min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1 rounded-lg border px-2.5 py-1 font-medium transition-colors ${
+              p.flagged
+                ? 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'
+                : 'border-[var(--border-hairline)] bg-card text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            <Flag aria-hidden className="size-3.5" />
+            <span>待检查</span>
+          </button>
+        ) : null}
+        <button
+          type="button"
+          aria-label={unsureAria}
+          aria-pressed={p.unsure}
+          onClick={p.onToggleUnsure}
+          className={`inline-flex min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1 rounded-lg border px-2.5 py-1 font-medium transition-colors ${
+            p.unsure
+              ? 'border-[var(--status-info-border)] bg-[var(--status-info-bg)] text-[var(--status-info-fg)]'
+              : 'border-[var(--border-hairline)] bg-card text-muted-foreground hover:text-foreground'
+          }`}
+        >
+          <HelpCircle aria-hidden className="size-3.5" />
+          <span>不会</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export interface KernelAttemptAnswerCardProps {
+  readonly open: boolean;
+  readonly onClose: () => void;
+  readonly items: readonly AnswerCardQuestionItem[];
+  readonly readOnly: boolean;
+  readonly onSelectQuestion: (nodeId: string) => void;
+  readonly onJumpNextUnanswered: () => void;
+  readonly onRequestSubmit?: (() => void) | undefined;
+  readonly autoNextOnChoice?: boolean | undefined;
+  readonly onToggleAutoNextOnChoice?: ((next: boolean) => void) | undefined;
+  readonly keyboardShortcuts?: boolean | undefined;
+  readonly onToggleKeyboardShortcuts?: ((next: boolean) => void) | undefined;
+}
+
+const FILTER_TABS: readonly { readonly key: AnswerCardFilterKey; readonly label: string }[] = [
+  { key: 'all', label: '全部' },
+  { key: 'unanswered', label: '未答' },
+  { key: 'answered', label: '已答' },
+  { key: 'flagged', label: '待检查' },
+  { key: 'unsure', label: '不会' },
+  { key: 'wrong_or_pending', label: '错题或待批' },
+];
+
+function matchesFilter(item: AnswerCardQuestionItem, filter: AnswerCardFilterKey): boolean {
+  switch (filter) {
+    case 'all':
+      return true;
+    case 'unanswered':
+      return !item.answered;
+    case 'answered':
+      return item.answered;
+    case 'flagged':
+      return item.flagged;
+    case 'unsure':
+      return item.unsure;
+    case 'wrong_or_pending':
+      return item.outcome === 'incorrect' || item.outcome === 'pending';
+  }
+}
+
+function resolveGridCellTone(item: AnswerCardQuestionItem): string {
+  if (item.current) return 'border-primary bg-primary font-semibold text-primary-foreground ring-2 ring-primary/30';
+  switch (item.status) {
+    case 'correct':
+      return 'border-[var(--status-success-border)] bg-[var(--status-success-bg)] font-semibold text-[var(--status-success-fg)] hover:opacity-90';
+    case 'incorrect':
+      return 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] font-semibold text-[var(--status-danger-fg)] hover:opacity-90';
+    case 'pending':
+      return 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] font-semibold text-[var(--status-warning-fg)]';
+    case 'submitted':
+    case 'answered':
+      return 'border-[var(--border-strong)] bg-card font-semibold text-foreground hover:bg-[var(--surface-hover)]';
+    case 'partial':
+      return 'border-dashed border-primary/70 bg-[var(--surface-selected)] font-medium text-foreground hover:bg-[var(--surface-hover)]';
+    case 'empty':
+    default:
+      return 'border-[var(--border-hairline)] bg-[var(--surface-subtle)]/75 font-medium text-muted-foreground hover:border-[var(--border-control)] hover:bg-card hover:text-foreground';
+  }
+}
+
+function buildItemAriaLabel(item: AnswerCardQuestionItem): string {
+  const tags = [item.statusLabel];
+  if (item.flagged) tags.push('待检查');
+  if (item.unsure) tags.push('不会');
+  return `第 ${item.index + 1} 题（${tags.join('，')}）`;
+}
+
+export function KernelAttemptAnswerCard({
+  open,
+  onClose,
+  items,
+  readOnly,
+  onSelectQuestion,
+  onJumpNextUnanswered,
+  onRequestSubmit,
+  autoNextOnChoice,
+  onToggleAutoNextOnChoice,
+  keyboardShortcuts,
+  onToggleKeyboardShortcuts,
+}: KernelAttemptAnswerCardProps) {
+  const [activeFilter, setActiveFilter] = useState<AnswerCardFilterKey>('all');
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, open]);
+
+  const counts = useMemo(() => {
+    const map: Record<AnswerCardFilterKey, number> = {
+      all: items.length, unanswered: 0, answered: 0, flagged: 0, unsure: 0, wrong_or_pending: 0,
+    };
+    for (const item of items) {
+      if (item.answered) map.answered += 1;
+      else map.unanswered += 1;
+      if (item.flagged) map.flagged += 1;
+      if (item.unsure) map.unsure += 1;
+      if (item.outcome === 'incorrect' || item.outcome === 'pending') map.wrong_or_pending += 1;
+    }
+    return map;
+  }, [items]);
+
+  const filteredItems = useMemo(() => items.filter((item) => matchesFilter(item, activeFilter)), [activeFilter, items]);
+
+  if (!open) return null;
+
+  return (
+    <div
+      data-slot="kernel-answer-card-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-40 flex items-end justify-center bg-black/40 sm:items-stretch sm:justify-end"
+    >
+      <section
+        role="dialog"
+        aria-modal="true"
+        aria-label="答题卡"
+        className="flex max-h-[86vh] w-full flex-col rounded-t-2xl border-t border-[var(--border-subtle)] bg-card text-card-foreground shadow-[var(--overlay-shadow)] sm:h-full sm:max-h-none sm:w-[400px] sm:rounded-none sm:border-t-0 sm:border-l"
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-4 py-3">
+          <div>
+            <h2 className="text-base font-semibold text-foreground">答题卡</h2>
+            <p className="text-xs text-muted-foreground tabular-nums">
+              共 {items.length} 题 · 已答 {counts.answered} · 未答 {counts.unanswered}
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭答题卡"
+            onClick={onClose}
+            className="inline-flex size-11 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+          >
+            <X aria-hidden className="size-4" />
+          </button>
+        </div>
+
+        <div className="space-y-3 border-b border-[var(--border-hairline)] px-4 py-3">
+          <div role="group" aria-label="答题卡状态筛选" className="flex flex-wrap items-center gap-1.5">
+            {FILTER_TABS.map(({ key, label }) => {
+              const selected = activeFilter === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setActiveFilter(key)}
+                  className={`inline-flex min-h-11 items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium tabular-nums transition-colors ${
+                    selected
+                      ? 'border-primary bg-[var(--surface-selected)] font-semibold text-foreground'
+                      : 'border-[var(--border-hairline)] bg-[var(--surface-subtle)]/65 text-muted-foreground hover:bg-card hover:text-foreground'
+                  }`}
+                >
+                  <span>{label}</span>
+                  <span className="text-[11px] opacity-80">({counts[key]})</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div aria-label="答题卡图例" className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-muted-foreground">
+            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2.5 rounded-xs bg-primary" />当前题</span>
+            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2.5 rounded-xs border border-dashed border-primary bg-[var(--surface-selected)]" />已填草稿</span>
+            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2.5 rounded-xs border border-[var(--border-strong)] bg-card" />已提交</span>
+            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2.5 rounded-xs border border-[var(--status-success-border)] bg-[var(--status-success-bg)]" />判对</span>
+            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2.5 rounded-xs border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)]" />判错</span>
+            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2.5 rounded-xs border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)]" />待批</span>
+            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2 rounded-full bg-[var(--status-warning-fg)]" />待检查</span>
+            <span className="inline-flex items-center gap-1">
+              <span aria-hidden className="inline-flex size-3.5 items-center justify-center rounded-full bg-[var(--status-info-bg)] text-[9px] font-bold text-[var(--status-info-fg)]">?</span>
+              不会
+            </span>
+          </div>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+          {filteredItems.length === 0 ? (
+            <p className="py-8 text-center text-sm text-muted-foreground">当前筛选条件下没有对应题目</p>
+          ) : (
+            <div role="group" aria-label="答题卡题号网格" className="grid grid-cols-5 gap-2.5">
+              {filteredItems.map((item) => (
+                <button
+                  key={item.nodeId}
+                  type="button"
+                  aria-label={buildItemAriaLabel(item)}
+                  aria-current={item.current ? 'location' : undefined}
+                  onClick={() => {
+                    onSelectQuestion(item.nodeId);
+                    onClose();
+                  }}
+                  className={`relative inline-flex min-h-11 min-w-11 items-center justify-center rounded-xl border text-sm tabular-nums transition-colors focus-visible:ring-2 focus-visible:ring-ring/45 focus-visible:outline-none ${resolveGridCellTone(item)}`}
+                >
+                  <span>{item.index + 1}</span>
+                  {item.flagged ? (
+                    <span aria-hidden="true" title="待检查" className="absolute -top-1 -right-1 size-2.5 rounded-full border border-card bg-[var(--status-warning-fg)]" />
+                  ) : null}
+                  {item.unsure ? (
+                    <span aria-hidden="true" title="不会" className="absolute -bottom-1 -right-1 inline-flex size-4 items-center justify-center rounded-full border border-card bg-[var(--status-info-bg)] text-[10px] font-bold text-[var(--status-info-fg)]">?</span>
+                  ) : null}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {!readOnly && (onToggleAutoNextOnChoice || onToggleKeyboardShortcuts) ? (
+          <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border-hairline)] bg-[var(--surface-subtle)]/40 px-4 py-2 text-xs">
+            {onToggleAutoNextOnChoice ? (
+              <label className="inline-flex min-h-11 cursor-pointer items-center gap-2 text-foreground">
+                <input type="checkbox" checked={Boolean(autoNextOnChoice)} onChange={(e) => onToggleAutoNextOnChoice(e.target.checked)} className="size-4 accent-primary" />
+                <span>单选点选后自动切下一题</span>
+              </label>
+            ) : null}
+            {onToggleKeyboardShortcuts ? (
+              <label className="inline-flex min-h-11 cursor-pointer items-center gap-2 text-foreground">
+                <input type="checkbox" checked={keyboardShortcuts !== false} onChange={(e) => onToggleKeyboardShortcuts(e.target.checked)} className="size-4 accent-primary" />
+                <span>左右方向键切题</span>
+              </label>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="flex items-center justify-between gap-2.5 border-t border-[var(--border-hairline)] px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={counts.unanswered === 0}
+            onClick={() => {
+              onJumpNextUnanswered();
+              onClose();
+            }}
+            className="min-h-11 flex-1"
+          >
+            跳至下一未答
+          </Button>
+          {!readOnly && onRequestSubmit ? (
+            <Button
+              type="button"
+              onClick={() => {
+                onClose();
+                onRequestSubmit();
+              }}
+              className="min-h-11 flex-1"
+            >
+              交卷
+            </Button>
+          ) : null}
+        </div>
+      </section>
+    </div>
+  );
+}
