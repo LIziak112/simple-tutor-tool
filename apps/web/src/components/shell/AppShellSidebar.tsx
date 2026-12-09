@@ -33,6 +33,11 @@ const THEME_ICONS: Record<ThemeId, typeof Sun> = {
   dark: Moon,
 };
 
+export interface AppShellUtilitySlotContext {
+  readonly collapsed: boolean;
+  readonly onNavigate?: (() => void) | undefined;
+}
+
 export interface SidebarNavListProps {
   readonly navAriaLabel: string;
   readonly groups: readonly ResolvedNavGroup[];
@@ -150,6 +155,55 @@ export function SidebarNavList({
   );
 }
 
+function InlineThemeAndShortcutsControls({
+  onOpenShortcuts,
+}: {
+  readonly onOpenShortcuts: () => void;
+}) {
+  const { themeId, themes, setTheme } = useTheme();
+  return (
+    <div className="flex shrink-0 items-center gap-1">
+      <div
+        role="group"
+        aria-label="界面外观"
+        className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-sunken)] p-0.5"
+      >
+        {themes.map((spec) => {
+          const Icon = THEME_ICONS[spec.id];
+          const active = themeId === spec.id;
+          return (
+            <button
+              key={spec.id}
+              type="button"
+              aria-label={`切换到${spec.shortLabel}主题`}
+              aria-pressed={active}
+              title={`切换到${spec.shortLabel}主题`}
+              onClick={() => setTheme(spec.id)}
+              className={cn(
+                "flex size-6 shrink-0 items-center justify-center rounded-md outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+                active
+                  ? "bg-[var(--nav-active-bg)] text-foreground shadow-[var(--nav-active-shadow)]"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <Icon aria-hidden className="size-3.5 shrink-0" />
+            </button>
+          );
+        })}
+      </div>
+      <button
+        type="button"
+        aria-label="外观主题与快捷键"
+        title="键盘快捷键速查 (?)"
+        onClick={onOpenShortcuts}
+        className="flex size-6 shrink-0 items-center justify-center rounded-md font-mono text-xs font-semibold text-muted-foreground outline-none transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        ?
+      </button>
+    </div>
+  );
+}
+
 function ThemeAndShortcutsPopover({
   collapsed,
   onOpenShortcuts,
@@ -174,13 +228,14 @@ function ThemeAndShortcutsPopover({
       </PopoverTrigger>
       <PopoverContent
         side={collapsed ? "right" : "top"}
+        sideOffset={collapsed ? 10 : 6}
         align="end"
         className="w-60 p-2.5"
       >
         <p className="px-1.5 pb-1.5 text-[11px] font-medium text-muted-foreground">
           界面外观
         </p>
-        <div className="grid grid-cols-3 gap-1 rounded-lg bg-muted p-1">
+        <div className="grid grid-cols-3 gap-1 rounded-lg bg-[var(--surface-sunken)] p-1">
           {themes.map((spec) => {
             const Icon = THEME_ICONS[spec.id];
             const active = themeId === spec.id;
@@ -188,6 +243,7 @@ function ThemeAndShortcutsPopover({
               <button
                 key={spec.id}
                 type="button"
+                aria-label={`切换到${spec.shortLabel}主题`}
                 aria-pressed={active}
                 onClick={() => setTheme(spec.id)}
                 className={cn(
@@ -235,6 +291,9 @@ export interface AppShellSidebarProps {
   readonly navFooterRenderer?:
     | ((opts: { collapsed: boolean; onNavigate?: (() => void) | undefined }) => ReactNode)
     | undefined;
+  readonly sidebarUtilitySlot?:
+    | ((opts: AppShellUtilitySlotContext) => ReactNode)
+    | undefined;
   readonly sidebarIdentitySlot?:
     | ReactNode
     | ((opts: { readonly collapsed: boolean }) => ReactNode)
@@ -252,11 +311,20 @@ export function AppShellSidebar({
   groups,
   pathname,
   navFooterRenderer,
+  sidebarUtilitySlot,
   sidebarIdentitySlot,
   onToggleSidebar,
   onOpenCommandPalette,
   onOpenShortcuts,
 }: AppShellSidebarProps) {
+  const utilityContent = sidebarUtilitySlot
+    ? sidebarUtilitySlot({ collapsed })
+    : null;
+  const identityContent =
+    typeof sidebarIdentitySlot === "function"
+      ? sidebarIdentitySlot({ collapsed })
+      : sidebarIdentitySlot;
+
   return (
     <aside
       data-collapsed={collapsed ? "true" : "false"}
@@ -339,6 +407,18 @@ export function AppShellSidebar({
         navFooterRenderer={navFooterRenderer}
       />
 
+      {utilityContent ? (
+        <div
+          data-slot="sidebar-utility-stack"
+          className={cn(
+            "flex shrink-0 flex-col gap-0.5 pb-2 empty:hidden",
+            collapsed ? "items-center px-2" : "px-3",
+          )}
+        >
+          {utilityContent}
+        </div>
+      ) : null}
+
       <div
         className={cn(
           "flex items-center border-t border-sidebar-border py-2.5",
@@ -347,22 +427,26 @@ export function AppShellSidebar({
             : "justify-between gap-1.5 px-3",
         )}
       >
-        <div
-          className={cn(
-            "min-w-0",
-            collapsed
-              ? "flex w-full justify-center overflow-hidden"
-              : "flex-1",
-          )}
-        >
-          {typeof sidebarIdentitySlot === "function"
-            ? sidebarIdentitySlot({ collapsed })
-            : sidebarIdentitySlot}
-        </div>
-        <ThemeAndShortcutsPopover
-          collapsed={collapsed}
-          onOpenShortcuts={onOpenShortcuts}
-        />
+        {collapsed ? (
+          <>
+            <ThemeAndShortcutsPopover
+              collapsed={collapsed}
+              onOpenShortcuts={onOpenShortcuts}
+            />
+            <div className="flex w-full min-w-0 justify-center overflow-hidden">
+              {identityContent}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="min-w-0 flex-1 overflow-hidden">
+              {identityContent}
+            </div>
+            <InlineThemeAndShortcutsControls
+              onOpenShortcuts={onOpenShortcuts}
+            />
+          </>
+        )}
       </div>
     </aside>
   );

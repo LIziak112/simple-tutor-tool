@@ -52,12 +52,7 @@ function LearningShellWithMemoScope({
   readonly renderShell: (onOpenMemo?: (() => void) | undefined) => ReactNode;
 }) {
   const memoScope = useMemoQuickCaptureScope();
-  return (
-    <>
-      {renderShell(memoScope?.openCapture)}
-      <MemoQuickCapture />
-    </>
-  );
+  return <>{renderShell(memoScope?.openCapture)}</>;
 }
 
 function PersonalLearningBindings({
@@ -98,11 +93,6 @@ function PersonalManagementBindings({
   const pendingMarks = usePendingMarks({});
   const pendingCount = pendingMarks.data?.marks.length ?? 0;
   return <>{renderShell(undefined, pendingCount)}</>;
-}
-
-function LearningMemoTopbarTrigger() {
-  const scope = useMemoQuickCaptureScope();
-  return <MemoQuickCapture variant="topbar" key={scope ? "scoped" : "local"} />;
 }
 
 /** 独立个人门户：双会话核验只写既有角色缓存，统一接入 UnifiedAppShell。 */
@@ -221,6 +211,38 @@ function PersonalLayoutContent() {
             ? undefined
             : "w-full pb-[env(safe-area-inset-bottom)]"
       }
+      sidebarUtilitySlot={({ collapsed, onNavigate }) =>
+        view === "learning" ? (
+          <>
+            <AiQueueButton variant="sidebar" collapsed={collapsed} />
+            <MemoQuickCapture
+              variant="sidebar"
+              collapsed={collapsed}
+              onTrigger={onNavigate}
+            />
+          </>
+        ) : pendingCount > 0 ? (
+          <Link
+            to={routes.management("data/pending")}
+            {...(onNavigate ? { onClick: onNavigate } : {})}
+            aria-label={`待批主观题 ${pendingCount} 题`}
+            title={`待批主观题 ${pendingCount} 题`}
+            className={`flex min-h-9 pointer-coarse:min-h-10 w-full items-center rounded-[9px] border border-amber-500/30 bg-amber-500/10 text-[13px] font-semibold text-amber-800 tabular-nums transition-colors hover:bg-amber-500/18 dark:text-amber-300 ${
+              collapsed ? "justify-center px-0 py-1.5" : "gap-2 px-2.5 py-1.5"
+            }`}
+          >
+            <ClipboardCheck aria-hidden className="size-4 shrink-0" />
+            {collapsed ? (
+              <span>
+                <span className="sr-only">待批 </span>
+                {pendingCount}
+              </span>
+            ) : (
+              <span className="min-w-0 flex-1 truncate">待批 {pendingCount}</span>
+            )}
+          </Link>
+        ) : null
+      }
       sidebarIdentitySlot={({ collapsed }) => (
         <NavLink
           to={
@@ -233,16 +255,16 @@ function PersonalLayoutContent() {
               ? `${me.displayName}，学生设置`
               : "个人管理设置"
           }
-          className={`flex min-h-10 items-center ${
-            collapsed ? "justify-center px-1.5" : "gap-2 px-2"
-          } rounded-lg py-1.5 text-sm font-medium text-foreground transition-colors hover:bg-sidebar-accent`}
+          className={`flex min-h-9 min-w-0 max-w-full items-center ${
+            collapsed ? "justify-center px-1.5" : "gap-1.5 px-1.5"
+          } rounded-lg py-1 text-[13px] font-medium text-foreground transition-colors hover:bg-sidebar-accent`}
         >
           <UserRound
             aria-hidden
             className="size-4 shrink-0 text-muted-foreground"
           />
           {!collapsed ? (
-            <span className="truncate">
+            <span className="min-w-0 truncate">
               {"displayName" in me ? me.displayName : me.loginName}
             </span>
           ) : null}
@@ -250,21 +272,6 @@ function PersonalLayoutContent() {
       )}
       topbarActionsSlot={
         <>
-          {view === "learning" ? (
-            <>
-              <LearningMemoTopbarTrigger />
-              <AiQueueButton />
-            </>
-          ) : pendingCount > 0 ? (
-            <Link
-              to={routes.management("data/pending")}
-              aria-label={`待批主观题 ${pendingCount} 题`}
-              className="flex min-h-10 items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2.5 text-xs font-semibold text-amber-800 tabular-nums transition-colors hover:bg-amber-500/20 dark:text-amber-300"
-            >
-              <ClipboardCheck aria-hidden className="size-3.5 shrink-0" />
-              <span>待批 {pendingCount}</span>
-            </Link>
-          ) : null}
           <PersonalViewButton
             from={role}
             beforeAction={leave}
@@ -276,32 +283,32 @@ function PersonalLayoutContent() {
                 ? routes.management("library")
                 : routes.learning("home")
             }
-            className="flex min-h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-foreground hover:bg-accent"
+            className="flex min-h-9 pointer-coarse:min-h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             {view === "learning" ? (
-              <LayoutDashboard aria-hidden className="size-4 shrink-0" />
+              <LayoutDashboard aria-hidden className="size-3.5 shrink-0" />
             ) : (
-              <BookOpenCheck aria-hidden className="size-4 shrink-0" />
+              <BookOpenCheck aria-hidden className="size-3.5 shrink-0" />
             )}
             <span>{view === "learning" ? "管理视角" : "学习视角"}</span>
           </PersonalViewButton>
           <Link
             to="/"
-            className="flex min-h-10 items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="flex min-h-9 pointer-coarse:min-h-10 items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             <ArrowLeftRight aria-hidden className="size-3.5 shrink-0" />
             <span>切换身份</span>
           </Link>
           <button
             type="button"
-            className="flex min-h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-60"
+            className="flex min-h-9 pointer-coarse:min-h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-60"
             onClick={() => leave(() => logout.mutate())}
             disabled={logout.isPending}
           >
             {logout.isPending ? (
-              <Loader2 aria-hidden className="size-4 animate-spin" />
+              <Loader2 aria-hidden className="size-3.5 animate-spin" />
             ) : (
-              <LogOut aria-hidden className="size-4 shrink-0" />
+              <LogOut aria-hidden className="size-3.5 shrink-0" />
             )}
             <span>退出登录</span>
           </button>

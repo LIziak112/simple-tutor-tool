@@ -56,8 +56,10 @@ function StudentShellInner({
       aria-label={`${displayName}，学生设置`}
       title="学生设置"
       className={({ isActive }) =>
-        `flex min-h-10 min-w-10 shrink-0 items-center ${
-          railCollapsed ? "justify-center px-1" : "gap-2 px-2"
+        `flex min-h-9 ${
+          compactMobile ? "min-w-10 shrink-0" : "min-w-0 max-w-full"
+        } items-center ${
+          railCollapsed ? "justify-center px-1" : "gap-1.5 px-1.5"
         } rounded-xl outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50 ${
           isActive
             ? "bg-primary/10 text-primary"
@@ -67,7 +69,7 @@ function StudentShellInner({
     >
       <span
         aria-hidden
-        className="flex size-8 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground"
+        className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground"
       >
         {displayName.slice(0, 1)}
       </span>
@@ -77,7 +79,7 @@ function StudentShellInner({
             className={
               compactMobile
                 ? "hidden max-w-20 truncate text-sm font-semibold sm:block"
-                : "max-w-28 truncate text-sm font-semibold"
+                : "min-w-0 flex-1 truncate text-[13px] font-semibold"
             }
           >
             {displayName}
@@ -97,12 +99,12 @@ function StudentShellInner({
       onClick={onLogout}
       disabled={isLogoutPending}
       aria-label="退出"
-      className="flex min-h-10 min-w-10 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60"
+      className="flex min-h-9 pointer-coarse:min-h-10 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60"
     >
       {isLogoutPending ? (
-        <Loader2 aria-hidden className="size-4 animate-spin" />
+        <Loader2 aria-hidden className="size-3.5 animate-spin" />
       ) : (
-        <LogOut aria-hidden className="size-4 shrink-0" />
+        <LogOut aria-hidden className="size-3.5 shrink-0" />
       )}
       <span className="hidden sm:inline">退出</span>
     </button>
@@ -115,9 +117,9 @@ function StudentShellInner({
         to="/t"
         aria-label="切换到管理视角"
         title="管理视角：导入资料、整理课程、看学情"
-        className="flex min-h-10 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+        className="flex min-h-9 pointer-coarse:min-h-10 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
       >
-        <LayoutDashboard aria-hidden className="size-4 shrink-0" />
+        <LayoutDashboard aria-hidden className="size-3.5 shrink-0" />
         <span className="hidden sm:inline">管理视角</span>
       </PersonalViewButton>
     ) : null;
@@ -139,6 +141,16 @@ function StudentShellInner({
           ? "mx-auto w-full max-w-[1360px] px-3 pb-[env(safe-area-inset-bottom)] sm:px-6"
           : "w-full pb-[env(safe-area-inset-bottom)]"
       }
+      sidebarUtilitySlot={({ collapsed, onNavigate }) => (
+        <>
+          <AiQueueButton variant="sidebar" collapsed={collapsed} />
+          <MemoQuickCapture
+            variant="sidebar"
+            collapsed={collapsed}
+            onTrigger={onNavigate}
+          />
+        </>
+      )}
       sidebarIdentitySlot={({ collapsed }) => renderIdentityLink(false, collapsed)}
       mobileIdentitySlot={renderIdentityLink(true)}
       mobileTopbarActionsSlot={
@@ -156,12 +168,10 @@ function StudentShellInner({
       }
       topbarActionsSlot={
         <>
-          <MemoQuickCapture variant="topbar" />
-          <AiQueueButton />
           {renderManageViewButton()}
           <Link
             to="/"
-            className="flex min-h-10 items-center rounded-lg px-2.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="flex min-h-9 pointer-coarse:min-h-10 items-center rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             切换身份
           </Link>

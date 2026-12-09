@@ -38,7 +38,13 @@ import {
   resolvePortalBreadcrumb,
 } from "@/portals/nav-config";
 import type { PortalId } from "@/portals/registry";
-import { AppShellSidebar, SidebarNavList } from "./AppShellSidebar";
+import {
+  AppShellSidebar,
+  type AppShellUtilitySlotContext,
+  SidebarNavList,
+} from "./AppShellSidebar";
+
+export type { AppShellUtilitySlotContext } from "./AppShellSidebar";
 
 const SIDEBAR_STORAGE_KEY = "ownclass.sidebar.collapsed.v1";
 
@@ -63,6 +69,9 @@ export interface UnifiedAppShellProps {
     | undefined;
   readonly drawerFooterRenderer?:
     | ((onClose: () => void) => ReactNode)
+    | undefined;
+  readonly sidebarUtilitySlot?:
+    | ((opts: AppShellUtilitySlotContext) => ReactNode)
     | undefined;
   readonly sidebarIdentitySlot?:
     | ReactNode
@@ -102,6 +111,7 @@ export function UnifiedAppShell({
   badges,
   navFooterRenderer,
   drawerFooterRenderer,
+  sidebarUtilitySlot,
   sidebarIdentitySlot,
   mobileIdentitySlot,
   topbarActionsSlot,
@@ -224,6 +234,7 @@ export function UnifiedAppShell({
           groups={groups}
           pathname={pathname}
           navFooterRenderer={navFooterRenderer}
+          sidebarUtilitySlot={sidebarUtilitySlot}
           sidebarIdentitySlot={sidebarIdentitySlot}
           onToggleSidebar={toggleSidebar}
           onOpenCommandPalette={() => setCmdkOpen(true)}
@@ -283,6 +294,14 @@ export function UnifiedAppShell({
                         navFooterRenderer={navFooterRenderer}
                         onItemSelect={() => setDrawerOpen(false)}
                       />
+                      {sidebarUtilitySlot ? (
+                        <div className="flex shrink-0 flex-col gap-0.5 border-t border-[var(--border-hairline)] px-3 pt-2 empty:hidden">
+                          {sidebarUtilitySlot({
+                            collapsed: false,
+                            onNavigate: () => setDrawerOpen(false),
+                          })}
+                        </div>
+                      ) : null}
                       {drawerFooterRenderer
                         ? drawerFooterRenderer(() => setDrawerOpen(false))
                         : null}

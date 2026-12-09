@@ -113,7 +113,7 @@ function LoginShellFrame({
           <div
             role="group"
             aria-label="界面皮肤"
-            className="inline-flex shrink-0 items-center gap-0.5 rounded-xl border border-[var(--border-hairline)] bg-card p-1 shadow-2xs"
+            className="inline-flex shrink-0 flex-nowrap items-center gap-0.5 whitespace-nowrap rounded-xl border border-[var(--border-hairline)] bg-card p-0.5 shadow-2xs"
           >
             {themes.map((spec) => {
               const Icon = THEME_ICONS[spec.id];
@@ -125,13 +125,13 @@ function LoginShellFrame({
                   aria-label={`切换到${spec.shortLabel}主题`}
                   aria-pressed={active}
                   onClick={() => setTheme(spec.id)}
-                  className={`inline-flex h-7 min-w-11 max-md:min-h-11 pointer-coarse:min-h-11 items-center justify-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors ${
+                  className={`inline-flex h-7 shrink-0 flex-nowrap max-md:min-h-10 pointer-coarse:min-h-10 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-[11px] font-medium transition-colors ${
                     active
                       ? "bg-accent text-accent-foreground shadow-2xs"
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
-                  <Icon aria-hidden className="size-3" />
+                  <Icon aria-hidden className="size-3 shrink-0" />
                   <span>{spec.shortLabel}</span>
                 </button>
               );

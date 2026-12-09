@@ -67,8 +67,8 @@ export function AdminLayout() {
                 to="/t/settings?section=account"
                 aria-label="查看管理员账号"
                 title={`${me.loginName} · 管理员账号`}
-                className={`flex min-h-10 items-center rounded-lg py-1.5 text-sm text-muted-foreground transition-colors hover:bg-sidebar-accent ${
-                  collapsed ? "justify-center px-1.5" : "gap-2.5 px-2"
+                className={`flex min-h-9 min-w-0 max-w-full items-center rounded-lg py-1 text-sm text-muted-foreground transition-colors hover:bg-sidebar-accent ${
+                  collapsed ? "justify-center px-1.5" : "gap-2 px-1.5"
                 }`}
               >
                 <span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-primary/20 bg-primary/10 text-primary">
@@ -90,7 +90,7 @@ export function AdminLayout() {
             topbarActionsSlot={
               <Link
                 to="/"
-                className="inline-flex h-8 max-md:min-h-10 pointer-coarse:min-h-10 items-center rounded-lg border border-[var(--border-hairline)] bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                className="flex min-h-9 max-md:min-h-10 pointer-coarse:min-h-10 items-center rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               >
                 切换身份
               </Link>

@@ -40,20 +40,43 @@ function TeacherShellInner({
       fallbackPageTitle={personal ? "管理视角" : "教师工作台"}
       badges={pendingCount > 0 ? { "manage-data": pendingCount } : undefined}
       onGuardedNavigate={leave}
+      sidebarUtilitySlot={({ collapsed, onNavigate }) =>
+        pendingCount > 0 ? (
+          <Link
+            to="/t/data/pending"
+            {...(onNavigate ? { onClick: onNavigate } : {})}
+            aria-label={`待批主观题 ${pendingCount} 题`}
+            title={`待批主观题 ${pendingCount} 题`}
+            className={`flex min-h-9 pointer-coarse:min-h-10 w-full items-center rounded-[9px] border border-amber-500/30 bg-amber-500/10 text-[13px] font-semibold text-amber-800 tabular-nums transition-colors hover:bg-amber-500/18 dark:text-amber-300 ${
+              collapsed ? "justify-center px-0 py-1.5" : "gap-2 px-2.5 py-1.5"
+            }`}
+          >
+            <ClipboardCheck aria-hidden className="size-4 shrink-0" />
+            {collapsed ? (
+              <span>
+                <span className="sr-only">待批 </span>
+                {pendingCount}
+              </span>
+            ) : (
+              <span className="min-w-0 flex-1 truncate">待批 {pendingCount}</span>
+            )}
+          </Link>
+        ) : null
+      }
       sidebarIdentitySlot={({ collapsed }) => (
         <Link
           to="/t/settings?section=account"
           aria-label={personal ? "查看个人账号" : "查看教师账号"}
           title={personal ? `${loginName} · 个人账号` : `${loginName} · 教师账号`}
-          className={`flex min-h-10 items-center rounded-lg py-1.5 text-sm text-muted-foreground transition-colors hover:bg-sidebar-accent ${
-            collapsed ? "justify-center px-1.5" : "gap-2.5 px-2"
+          className={`flex min-h-9 min-w-0 max-w-full items-center rounded-lg py-1 text-sm text-muted-foreground transition-colors hover:bg-sidebar-accent ${
+            collapsed ? "justify-center px-1.5" : "gap-2 px-1.5"
           }`}
         >
           <UserRound aria-hidden className="size-4 shrink-0" />
           <span className={collapsed ? "sr-only" : "min-w-0 truncate"}>
             <span
               data-testid="teacher-login-name"
-              className="block truncate font-medium text-foreground"
+              className="block truncate text-[13px] font-medium text-foreground"
             >
               {loginName}
             </span>
@@ -65,25 +88,15 @@ function TeacherShellInner({
       )}
       topbarActionsSlot={
         <>
-          {pendingCount > 0 ? (
-            <Link
-              to="/t/data/pending"
-              aria-label={`待批主观题 ${pendingCount} 题`}
-              className="flex min-h-9 pointer-coarse:min-h-10 items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2.5 text-xs font-semibold text-amber-800 tabular-nums transition-colors hover:bg-amber-500/20 dark:text-amber-300"
-            >
-              <ClipboardCheck aria-hidden className="size-3.5 shrink-0" />
-              <span>待批 {pendingCount}</span>
-            </Link>
-          ) : null}
           {personal && (
             <PersonalViewButton
               from="teacher"
               beforeAction={leave}
               to="/s/home"
               aria-label="切换到学习视角"
-              className="flex min-h-9 pointer-coarse:min-h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-foreground outline-offset-2 hover:bg-accent focus-visible:outline-2 focus-visible:outline-primary"
+              className="flex min-h-9 pointer-coarse:min-h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-muted-foreground outline-offset-2 transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-primary"
             >
-              <BookOpenCheck aria-hidden className="size-4 shrink-0" />
+              <BookOpenCheck aria-hidden className="size-3.5 shrink-0" />
               <span>学习视角</span>
             </PersonalViewButton>
           )}

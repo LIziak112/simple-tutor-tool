@@ -1,9 +1,8 @@
 /*
- * OwnClass v11 Semantic Paper-Ink Theme Tokens (Light / Warm Paper / Dark)
+ * OwnClass Semantic Paper-Ink Theme Tokens (Light / Warm Paper / Dark)
  * - 全量通过 WCAG 2.1 AA 正文对比度（>= 4.5:1）与 WCAG 1.4.11 交互控件描边对比度（>= 3.0:1）sRGB 实测；
- * - 日光模式以微暖画布 `#F9F9F8` 托起纯白卡片 `#FFFFFF`（消除白贴白 1.00:1 塌陷）；
- * - 深夜模式采用四级明度抬升（`#0E0F11 -> #141518 -> #1C1E22 -> #22252B`）与 1px 顶部内高光，根治暗色色阶内陷；
- * - `--paper-surface` 在三套主题下恒为高可读浅色纸底（深夜 `#F1EFE9`），彻底杜绝深色主题手写墨水隐身。
+ * - 日光/暖纸/深夜统一采用外壳（`--shell-surface`）托起纯净主画布（`--canvas-surface`），配合 `--surface-sunken` 与唯一焦点面 `--focal-surface`；
+ * - `--paper-surface` 在三套主题下恒为高可读浅色纸底（深夜严格锁定 `#f1efe9`），杜绝深色主题手写墨水隐身。
  */
 
 :root,
@@ -12,9 +11,15 @@
   --ease-out-quart: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-  --shell-surface: #f2f1ee;
-  --canvas-surface: #f9f9f8;
+  --shell-surface: #f4f4f3;
+  --canvas-surface: #ffffff;
   --subtle-surface: #f3f2ef;
+  --surface-sunken: #ecece9;
+  --focal-surface: #f6f8ff;
+  --focal-border: rgba(59, 91, 219, 0.2);
+  --brand: #3b5bdb;
+  --brand-soft: rgba(59, 91, 219, 0.1);
+  --brand-text: #2f49b5;
   --surface-hover: rgba(22, 22, 21, 0.048);
   --paper-surface: #ffffff;
 
@@ -39,7 +44,7 @@
   --card-shadow: 0 1px 2px rgba(22, 22, 21, 0.03);
   --card-hover-shadow: 0 6px 16px -8px rgba(22, 22, 21, 0.1);
 
-  --background: #f9f9f8;
+  --background: #ffffff;
   --foreground: #161615;
   --secondary-text: #4a4945;
   --card: #ffffff;
@@ -60,7 +65,7 @@
   --ring: #191918;
   --radius: 0.625rem;
 
-  --sidebar: #f2f1ee;
+  --sidebar: #f4f4f3;
   --sidebar-foreground: #4a4945;
   --sidebar-primary: #191918;
   --sidebar-primary-foreground: #ffffff;
@@ -89,9 +94,15 @@
 
 [data-theme="paper"] {
   --oc-color-scheme: light;
-  --shell-surface: #eae4da;
-  --canvas-surface: #f6f2ea;
+  --shell-surface: #eae4d7;
+  --canvas-surface: #faf6ee;
   --subtle-surface: #efeae0;
+  --surface-sunken: #dfd8c8;
+  --focal-surface: #f2ece1;
+  --focal-border: rgba(54, 79, 199, 0.22);
+  --brand: #364fc7;
+  --brand-soft: rgba(54, 79, 199, 0.11);
+  --brand-text: #2b40a1;
   --surface-hover: rgba(42, 34, 27, 0.055);
   --paper-surface: #fcf9f3;
 
@@ -116,7 +127,7 @@
   --card-shadow: 0 1px 2px rgba(56, 45, 34, 0.035);
   --card-hover-shadow: 0 6px 16px -8px rgba(56, 45, 34, 0.11);
 
-  --background: #f6f2ea;
+  --background: #faf6ee;
   --foreground: #221d17;
   --secondary-text: #4e4439;
   --card: #fcf9f3;
@@ -136,7 +147,7 @@
   --input: var(--border-control);
   --ring: #2a221b;
 
-  --sidebar: #eae4da;
+  --sidebar: #eae4d7;
   --sidebar-foreground: #4e4439;
   --sidebar-primary: #2a221b;
   --sidebar-primary-foreground: #fcf9f3;
@@ -165,9 +176,15 @@
 .dark,
 [data-theme="dark"] {
   --oc-color-scheme: dark;
-  --shell-surface: #0e0f11;
-  --canvas-surface: #141518;
+  --shell-surface: #0d0e11;
+  --canvas-surface: #121317;
   --subtle-surface: #18191d;
+  --surface-sunken: #181a20;
+  --focal-surface: #171b26;
+  --focal-border: rgba(92, 124, 250, 0.28);
+  --brand: #5c7cfa;
+  --brand-soft: rgba(92, 124, 250, 0.16);
+  --brand-text: #91a7ff;
   --surface-hover: rgba(255, 255, 255, 0.055);
   --paper-surface: #f1efe9;
 
@@ -196,7 +213,7 @@
     inset 0 1px 0 rgba(255, 255, 255, 0.08),
     0 8px 20px -8px rgba(0, 0, 0, 0.5);
 
-  --background: #141518;
+  --background: #121317;
   --foreground: #eceeef;
   --secondary-text: #b4b9c2;
   --card: #1c1e22;
@@ -216,7 +233,7 @@
   --input: var(--border-control);
   --ring: #e6e8eb;
 
-  --sidebar: #0e0f11;
+  --sidebar: #0d0e11;
   --sidebar-foreground: #b4b9c2;
   --sidebar-primary: #e6e8eb;
   --sidebar-primary-foreground: #111215;
