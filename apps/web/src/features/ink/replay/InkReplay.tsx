@@ -7,12 +7,12 @@
  * - atrament 绘制 = draw.ts 复用引擎层 replayAtramentStroke；
  * - excalidraw 绘制 = ExcalidrawReplay 复用库的 restore + updateScene。
  *
- * 控制条：播放/暂停、进度条拖动（跳转=重绘到该时刻的累积状态）、1×/2×/4×
- * 倍速、当前时刻/总时长；触控目标均 ≥44px（ui-conventions）。
+ * 控制条：播放/暂停、上一笔/下一笔单步跳转、进度条拖动、1×/2×/4× 倍速、
+ * 当前时刻/总时长；触控目标均 ≥44px。
  */
 
 import { cn } from "cn";
-import { Pause, Play } from "lucide-react";
+import { ChevronLeft, ChevronRight, Pause, Play } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -30,6 +30,8 @@ import {
 } from "./model.ts";
 import { createOrderedReplay } from "./ordered-replay.ts";
 
+const STEP_EPSILON_MS = 0.5;
+
 /**
  * @param data parseInkReplayData 的产物（null 时调用方走「无回放数据」降级，不进本组件）
  * @param layout embed=卡片内嵌（atrament 按内容纵横比、excalidraw 固定高度）；
@@ -44,25 +46,23 @@ export function InkReplay({
   data: InkReplayModel;
   className?: string;
   layout?: "embed" | "fill";
-  /** LR-PR4：显示「看擦改」开关（教师端回放传 true；学生侧不传） */
+  /** 显示「看擦改」开关（教师端回放传 true；学生侧不传） */
   showEraserToggle?: boolean;
 }) {
   const [timeMs, setTimeMs] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<ReplaySpeed>(1);
-  /** 看擦改开关（仅 real 口径且存在墓碑时可用；关 = 与旧回放画面一致） */
   const [showDeleted, setShowDeleted] = useState(false);
   /** 时间轴刻度的镜像（rAF 循环闭包里读最新值，避免过期闭包） */
   const timeRef = useRef(0);
-  /** atrament 画布句柄（excalidraw 分支为 null） */
+  /** atrament 画布句柄（excalidraw 分支或无 2D 上下文环境为 null） */
   const canvasRef = useRef<AtramentReplayCanvas | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
 
   const durationMs = data.durationMs;
   const empty = durationMs <= 0;
 
-  // 换数据重置回起点（渲染期状态调整模式：数据引用变化即重置，含暂停——
-  // 不用 useEffect 是为避免「新一帧先按旧时刻画一次」的中间态）
+  // 换数据重置回起点（渲染期状态调整模式：数据引用变化即重置，含暂停）
   const [dataKey, setDataKey] = useState(data);
   if (dataKey !== data) {
     setDataKey(data);
@@ -70,6 +70,25 @@ export function InkReplay({
     setTimeMs(0);
     setPlaying(false);
   }
+
+  // 每条笔画（或图形元素）刚好完整呈现的结束时刻表，供「上一笔 / 下一笔」精准步进
+  const strokeEndTimes = useMemo(() => {
+    const rawEnds =
+      data.engine === "atrament"
+        ? data.slots.map(
+            (slot) =>
+              slot.startMs +
+              (slot.pointTimesMs[slot.pointTimesMs.length - 1] ?? 0),
+          )
+        : data.slots.map((slot, idx) =>
+            idx + 1 < data.slots.length
+              ? Math.max(slot.startMs, slot.endMs - 1)
+              : slot.endMs,
+          );
+    return [
+      ...new Set(rawEnds.map((t) => Math.min(Math.max(t, 0), durationMs))),
+    ].sort((a, b) => a - b);
+  }, [data, durationMs]);
 
   // 播放循环：rAF 驱动，倍速只作用于「真实流逝时长 × speed」这一步
   useEffect(() => {
@@ -108,15 +127,20 @@ export function InkReplay({
     [data, timeMs, drawOrdered],
   );
 
-  // 换一份矢量时重建画布，画布内部负责尺寸变化后的回绘。
+  // 换一份矢量时重建画布；在无 Canvas 2D 上下文环境（如 jsdom）安全跳过底层绘制句柄以免阻断时间轴交互。
   useEffect(() => {
     if (data.engine !== "atrament") return;
     const host = hostRef.current;
     if (!host) return;
-    const handle = createAtramentReplayCanvas(host);
-    canvasRef.current = handle;
+    let handle: AtramentReplayCanvas | null = null;
+    try {
+      handle = createAtramentReplayCanvas(host);
+      canvasRef.current = handle;
+    } catch {
+      canvasRef.current = null;
+    }
     return () => {
-      handle.destroy();
+      handle?.destroy();
       canvasRef.current = null;
     };
   }, [data]);
@@ -131,7 +155,6 @@ export function InkReplay({
     }
     if (frame?.engine !== "atrament") return;
     handle.drawFrame(data.strokes, frame.visiblePoints);
-    // LR-PR4：看擦改开启时在当前帧之上叠加墓碑（淡色虚线，deletedAt 消失）
     if (showDeleted && handle.drawDeleted) {
       handle.drawDeleted(data.deletedSlots, timeMs);
     }
@@ -153,6 +176,34 @@ export function InkReplay({
     if (timeRef.current >= durationMs) seek(0);
     setPlaying(true);
   }
+
+  function stepPrevStroke(): void {
+    if (empty) return;
+    setPlaying(false);
+    const current = timeRef.current;
+    let target = 0;
+    for (const endMs of strokeEndTimes) {
+      if (endMs < current - STEP_EPSILON_MS) {
+        target = endMs;
+      } else {
+        break;
+      }
+    }
+    seek(target);
+  }
+
+  function stepNextStroke(): void {
+    if (empty) return;
+    setPlaying(false);
+    const current = timeRef.current;
+    const nextEnd = strokeEndTimes.find(
+      (endMs) => endMs > current + STEP_EPSILON_MS,
+    );
+    seek(nextEnd ?? durationMs);
+  }
+
+  const canStepPrev = !empty && timeMs > STEP_EPSILON_MS;
+  const canStepNext = !empty && timeMs < durationMs - STEP_EPSILON_MS;
 
   // atrament 画布纵横比（内容 maxY 近似，见 model.ts contentHeight）
   const aspectStyle =
@@ -205,7 +256,7 @@ export function InkReplay({
         </div>
       )}
 
-      {/* LR-PR4：长停顿标记（real 口径；显示等待已压缩到上限，此处如实标注实际时长） */}
+      {/* 长停顿标记（real 口径；显示等待已压缩到上限，此处如实标注实际时长） */}
       {data.engine === "atrament" && data.pauses.length > 0 ? (
         <ul
           aria-label="长停顿标记"
@@ -223,12 +274,12 @@ export function InkReplay({
         </ul>
       ) : null}
 
-      {/* 控制条（桌面紧凑、触屏 ≥44px） */}
+      {/* 控制条（触控目标均 ≥44×44px） */}
       <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-card px-2.5 py-1.5">
         <Button
           type="button"
           variant={playing ? "secondary" : "default"}
-          className="h-9 max-md:min-h-11 pointer-coarse:min-h-11 min-w-15 px-3"
+          className="min-h-11 min-w-15 px-3"
           disabled={empty}
           onClick={togglePlay}
         >
@@ -239,6 +290,28 @@ export function InkReplay({
           )}
           {playing ? "暂停" : "播放"}
         </Button>
+        <div className="flex items-center gap-1" role="group" aria-label="单步步进">
+          <Button
+            type="button"
+            variant="outline"
+            className="min-h-11 min-w-11 px-2.5 text-xs"
+            disabled={!canStepPrev}
+            onClick={stepPrevStroke}
+          >
+            <ChevronLeft aria-hidden className="size-4" />
+            上一笔
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            className="min-h-11 min-w-11 px-2.5 text-xs"
+            disabled={!canStepNext}
+            onClick={stepNextStroke}
+          >
+            下一笔
+            <ChevronRight aria-hidden className="size-4" />
+          </Button>
+        </div>
         <input
           type="range"
           aria-label="回放进度"
