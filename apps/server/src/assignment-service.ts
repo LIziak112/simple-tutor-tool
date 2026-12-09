@@ -348,7 +348,7 @@ export class AssignmentService {
     if (!view.ok) return fail(view.error.code, view.error.message);
     return { attemptId: runIdToUuid(attempt.run_id), runId: attempt.run_id, attemptNo: attempt.attempt_no, submittedAt: attempt.submitted_at,
       feedbackMode: attempt.feedback_mode, allowPerQuestionFeedback: a.allow_per_question_feedback === 1,
-      allowedActions: { submit: !attempt.submitted_at && view.value.runCompleted, redo: !!attempt.submitted_at && a.allow_redo === 1 }, view: view.value };
+      allowedActions: { submit: !attempt.submitted_at, redo: !!attempt.submitted_at && a.allow_redo === 1 }, view: view.value };
   }
   private async refreshRelease(actor: ActorContext, a: AssignmentRow, attempt: AttemptRow) {
     if (attempt.feedback_mode === 'per_question') return;

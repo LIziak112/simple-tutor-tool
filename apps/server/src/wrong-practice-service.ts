@@ -190,7 +190,7 @@ export class WrongPracticeService {
       startedAt: row.started_at, submittedAt: row.submitted_at, scoreAuto,
       wrongScopeLabel: scope ? wrongScopeLabelOf(scope) : null }),
       ...kernelAssignmentAttemptSchema.parse({ attemptId: runIdToUuid(row.run_id), runId: row.run_id, attemptNo: row.attempt_no, submittedAt: row.submitted_at,
-        feedbackMode: row.feedback_mode, allowPerQuestionFeedback, allowedActions: { submit: !row.submitted_at && view.runCompleted, redo: false } }), view };
+        feedbackMode: row.feedback_mode, allowPerQuestionFeedback, allowedActions: { submit: !row.submitted_at, redo: false } }), view };
   }
 
   async detail(actor: ActorContext, reference: string) {

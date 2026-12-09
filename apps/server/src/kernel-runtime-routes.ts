@@ -17,7 +17,6 @@ import {
   type HostAnchor,
   type KernelCommand,
   type KernelErrorCode,
-  type NamespaceId,
   type NodeId,
   type OperationId,
   type PolicyBundle,
@@ -38,6 +37,7 @@ import {
   allowsHistoricalGraceDelivery, bindFrozenDraftInk, boundFrozenDraftInk, isHistoricalTimedRun,
   projectHistoricalGraceView, readAnswerDraft, readHistoricalGraceView, saveAnswerDraft,
 } from './host-answer-drafts.js';
+import { backfillLegacyPublicQuestionRubric } from './host-rubric-reviews.js';
 import {
   inkArtifactRefSchema, prepareNativeSubmissionEvidence, submittedInkRefs, unwrapCommandCompanionInk,
 } from './host-submitted-evidence.js';
@@ -658,7 +658,13 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     const authentication = resolvePortalAndActor(c);
     if (!authentication.ok) return c.json({ ok: false, error: 'UNAUTHORIZED' }, authentication.status);
     const actor = authentication.actor;
-    if (actor.hostMeta?.['role'] !== 'student') return c.json({ ok: false, error: 'UNAUTHORIZED' }, 403);
+    const role = actor.hostMeta?.['role'];
+    if (role !== 'student' && role !== 'personal') return c.json({ ok: false, error: 'UNAUTHORIZED' }, 403);
+    const rawPhase = c.req.query('phase');
+    if (rawPhase !== undefined && rawPhase !== 'scratch' && rawPhase !== 'correction') {
+      return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
+    }
+    const phase = rawPhase === 'correction' ? 'correction' : 'scratch';
     const writing = c.req.method === 'PUT';
     const runId = c.req.param('runId');
     const rawNode = c.req.param('nodeId');
@@ -670,7 +676,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
       if (!anchor || anchor.namespaceId !== actor.namespaceId || anchor.learnerId !== actor.principalId) {
         return c.json({ ok: false, error: 'UNAUTHORIZED' }, 403);
       }
-      await authorizeLearningRun(actor, runId, writing ? 'submit_delivery' : undefined);
+      await authorizeLearningRun(actor, runId, writing && phase === 'scratch' ? 'submit_delivery' : undefined);
       const view = await handle.app.kernel.engine.getView(actor, runId);
       if (!view.ok) return c.json(view, statusForKernelError(view.error.code));
       const nodeId = rawNode as NodeId;
@@ -678,7 +684,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
       if (!node) return c.json({ ok: false, error: 'NOT_FOUND' }, 404);
       const originErasureSeq = multiKernel.getWritableRunOrigin(actor, runId, anchor);
       if (originErasureSeq === undefined) return c.json({ ok: false, error: 'NOT_FOUND' }, 404);
-      const scopeKey = [actor.namespaceId, anchor.learnerOpaqueId, runId, nodeId, 'scratch'].join('|');
+      const scopeKey = [actor.namespaceId, anchor.learnerOpaqueId, runId, nodeId, phase].join('|');
       const store = multiKernel.annotationStore;
       c.header('Cache-Control', 'private, no-store');
       if (!writing) {
@@ -690,11 +696,20 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
       }
       const nowMs = Date.parse(clock.nowIso());
       const deadline = view.value.effectiveDeadline;
-      if (
+      const isSubmitted = Boolean(
+        handle.app.kernel.store.db
+          .prepare('SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND submitted_at IS NOT NULL')
+          .get(actor.namespaceId, runId),
+      );
+      if (phase === 'correction') {
+        if (!isSubmitted && node.feedback === undefined && view.value.summary === undefined) {
+          return c.json({ ok: false, error: 'DRAFT_LOCKED' }, 409);
+        }
+      } else if (
         view.value.deadlinePassed ||
         (deadline && nowMs >= Date.parse(deadline)) ||
         !(node.allowedCommands.includes('submit_delivery') || node.allowedCommands.includes('amend_delivery')) ||
-        handle.app.kernel.store.db.prepare('SELECT 1 FROM host_learning_attempts WHERE namespace_id=? AND run_id=? AND submitted_at IS NOT NULL').get(actor.namespaceId, runId)
+        isSubmitted
       ) {
         return c.json({ ok: false, error: 'DRAFT_LOCKED' }, 409);
       }
@@ -779,7 +794,8 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     };
 
     const publicItems: Omit<PublicContentItem, 'ownerPrincipalId' | 'restrictedAssetKeys'>[] = rawPublicItems.map((ci) => {
-      const ordering = ci.kind === 'ownclass.question.ordering' ? questionPublicSchema.safeParse(ci.publicPayload) : undefined;
+      const basePayload = backfillLegacyPublicQuestionRubric(db, ci);
+      const ordering = ci.kind === 'ownclass.question.ordering' ? questionPublicSchema.safeParse(basePayload) : undefined;
       return {
         schemaVersion: ci.schemaVersion,
         namespaceId: ci.namespaceId,
@@ -787,7 +803,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
         version: ci.version,
         kind: ci.kind,
         visibility: ci.visibility,
-        publicPayload: ordering?.success ? effectiveOrderingQuestion(ordering.data, anchor) : ci.publicPayload,
+        publicPayload: ordering?.success ? effectiveOrderingQuestion(ordering.data, anchor) : basePayload,
         createdAt: ci.createdAt,
       };
     });

@@ -12,6 +12,7 @@ import { runIdToUuid, toUuidLike } from './host-crypto-primitives.js';
 import { frozenQuestionRevision, questionOriginsForRun, readLearningQuestionSources } from './learning-question-origin.js';
 import { historicalSelfRevision, readReleasedHistoricalReview } from './learning-review-projection.js';
 import { readLearningFactsForRuns, readQuestionCorrection } from './host-question-learning.js';
+import { backfillLegacyPublicQuestionRubric } from './host-rubric-reviews.js';
 import { readSubmittedEvidence } from './host-submitted-evidence.js';
 import { readLearningRunOrigins } from './kernel-read-projections.js';
 
@@ -39,6 +40,7 @@ export async function readStudentLearning(
   const origins = readLearningRunOrigins(db, actor.namespaceId, anchors);
   const questionSources = readLearningQuestionSources(db, actor.namespaceId,
     authorized.map(({ anchor, bootstrap }) => ({ runId: anchor.runId, spec: bootstrap.spec })), origins);
+  const kernelDb = handle.app.kernel.store.db;
   const runs = [];
   for (const { anchor, bootstrap } of authorized) {
     if (!engine.getRunAnchor(anchor.runId)) continue;
@@ -51,7 +53,11 @@ export async function readStudentLearning(
       const ref = node.slots.find(slot => slot.itemRef)?.itemRef;
       const item = ref ? publicItems.find(i => i.itemId === ref.itemId && i.version === ref.version) : undefined;
       const question = item?.kind.startsWith('ownclass.question.')
-        ? effectiveOrderingQuestion(questionPublicSchema.parse(item.publicPayload), anchor) : null;
+        ? effectiveOrderingQuestion(
+            questionPublicSchema.parse(backfillLegacyPublicQuestionRubric(kernelDb, item)),
+            anchor,
+          )
+        : null;
       const deliveries = projected.attempts?.flatMap(a => a.deliveries) ?? [];
       const target = projected.feedback?.unitVerdicts?.find(verdict => verdict.status === 'resolved')?.target;
       const latest = target?.scope === 'slot' ? deliveries.find(delivery => delivery.factId === target.deliveryId) : deliveries.at(-1);

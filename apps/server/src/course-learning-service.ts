@@ -4,8 +4,11 @@ import { lintDocument } from '@tutor/md-dsl';
 import type { ActorContext, ActorOpaqueId, Clock, RunId, SpecId } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
+  ATTEMPT_TIME_UP_GRACE_SEC,
   kernelAssignmentAttemptSchema,
   lessonLandingDataSchema,
+  practiceRecommendationSchema,
+  studentUnitLandingDataSchema,
   type CourseItemUpdateRequest,
   type LessonRestartRequest,
   type PracticeFeedbackMode,
@@ -246,6 +249,11 @@ export class CourseLearningService {
   private async courseAttemptData(actor: ActorContext, attempt: AttemptRow) {
     const projected = await this.handle.app.kernel.engine.getView(actor, attempt.run_id);
     if (!projected.ok) throw new Error(projected.error.message);
+    const isLesson = Boolean(
+      this.getDb()
+        .prepare('SELECT 1 FROM host_course_attempt_sources WHERE namespace_id = ? AND run_id = ?')
+        .get(actor.namespaceId, attempt.run_id),
+    );
     return {
       ...kernelAssignmentAttemptSchema.parse({
         attemptId: runIdToUuid(attempt.run_id),
@@ -257,7 +265,7 @@ export class CourseLearningService {
           attempt.feedback_mode === 'per_question' ||
           readPracticeFeedbackSettings(this.getDb(), actor.namespaceId).practiceFeedbackPolicy !== 'after_attempt',
         allowedActions: {
-          submit: attempt.submitted_at === null && isCourseRunSubmittable(projected.value),
+          submit: attempt.submitted_at === null && (!isLesson || isCourseRunSubmittable(projected.value)),
           redo: this.canRedo(actor, attempt),
         },
       }),
@@ -271,6 +279,7 @@ export class CourseLearningService {
     lecture?: LectureRow | undefined,
     redo?: { operationId: string; previousRunId: RunId },
     requestedFeedbackMode?: PracticeFeedbackMode | undefined,
+    timeLimitMinutes?: number | undefined,
   ) {
     const isLesson = lecture !== undefined;
     const feedbackMode: PracticeFeedbackMode = isLesson
@@ -299,6 +308,18 @@ export class CourseLearningService {
       actor,
       operationId,
       spec: { kind: 'registered', specId, specVersion: context.unit.spec_version },
+      ...(isLesson || timeLimitMinutes === undefined
+        ? {}
+        : {
+            policyOverrides: {
+              timing: {
+                mode: 'hard_deadline' as const,
+                limitSeconds: timeLimitMinutes * 60,
+                sharedClockScope: 'run' as const,
+                gracePeriodSeconds: ATTEMPT_TIME_UP_GRACE_SEC,
+              },
+            },
+          }),
       hostAnchor: {
         containerType: 'course',
         containerId: context.course.course_id,
@@ -417,6 +438,91 @@ export class CourseLearningService {
     });
   }
 
+  async unitLanding(actor: ActorContext, courseId: string, unitId: string) {
+    const { course, unit } = this.catalog.unitContext(actor, courseId, unitId);
+    const parsedUnit = lintDocument(unit.markdown).parsed;
+    const typeDistribution: Record<string, number> = {};
+    for (const u of parsedUnit.units) {
+      for (const q of u.questions) {
+        typeDistribution[q.type] = (typeDistribution[q.type] ?? 0) + 1;
+      }
+    }
+    const rawRecommendation = parsedUnit.frontmatter?.practice ?? parsedUnit.units[0]?.practice;
+    const checkedRecommendation =
+      rawRecommendation !== undefined ? practiceRecommendationSchema.safeParse(rawRecommendation) : undefined;
+    const practiceRecommendation = checkedRecommendation?.success ? checkedRecommendation.data : null;
+
+    const attemptRows = z.array(attemptRowSchema).parse(
+      this.getDb()
+        .prepare(
+          `SELECT h.namespace_id, h.run_id, h.student_id, h.source_type, h.assignment_id,
+                  h.course_id, h.unit_id, h.attempt_no, h.feedback_mode, h.started_at, h.submitted_at
+           FROM host_learning_attempts h
+           LEFT JOIN host_course_attempt_sources s ON s.namespace_id = h.namespace_id AND s.run_id = h.run_id
+           WHERE h.namespace_id = ? AND h.student_id = ? AND h.source_type = 'course'
+             AND h.assignment_id IS NULL AND h.course_id = ? AND h.unit_id = ? AND s.run_id IS NULL
+           ORDER BY h.attempt_no DESC`,
+        )
+        .all(actor.namespaceId, actor.principalId, course.course_id, unit.id),
+    );
+
+    const attempts = [];
+    const submittedEntries: Array<{ attemptNo: number; metrics: SubmittedCourseAttemptMetrics }> = [];
+    for (const row of attemptRows) {
+      if (row.submitted_at === null) {
+        attempts.push({
+          attemptId: runIdToUuid(row.run_id),
+          attemptNo: row.attempt_no,
+          status: 'draft' as const,
+          score: null,
+          startedAt: row.started_at,
+          submittedAt: null,
+        });
+        continue;
+      }
+      await this.releaseCourseFeedback(actor, row);
+      const metrics = await projectSubmittedCourseAttemptMetrics(this.handle, actor, row.run_id);
+      attempts.push({
+        attemptId: runIdToUuid(row.run_id),
+        attemptNo: row.attempt_no,
+        status: metrics.status,
+        score: metrics.score,
+        ...(metrics.resultCounts ? { resultCounts: metrics.resultCounts } : {}),
+        startedAt: row.started_at,
+        submittedAt: row.submitted_at,
+      });
+      submittedEntries.push({ attemptNo: row.attempt_no, metrics });
+    }
+
+    const chronologicalSubmitted = [...submittedEntries]
+      .sort((a, b) => a.attemptNo - b.attemptNo)
+      .map((entry) => entry.metrics);
+    const summary =
+      attemptRows.length === 0
+        ? null
+        : buildCourseAttemptSummary(
+            attemptRows.length,
+            attemptRows.some((row) => row.submitted_at === null),
+            chronologicalSubmitted,
+          );
+    const fmTopic =
+      typeof parsedUnit.frontmatter?.topic === 'string' ? parsedUnit.frontmatter.topic.trim() : '';
+    const topic = unit.topic.trim() || fmTopic || null;
+
+    return studentUnitLandingDataSchema.parse({
+      courseId: course.course_id,
+      courseName: course.title,
+      unitId: unit.id,
+      title: unit.title,
+      topic,
+      questionCount: unit.question_count,
+      typeDistribution,
+      practiceRecommendation,
+      attempts,
+      summary,
+    });
+  }
+
   private openKey(actor: ActorContext, courseId: string) {
     return JSON.stringify([actor.namespaceId, actor.principalId, courseId, 'open']);
   }
@@ -500,6 +606,7 @@ export class CourseLearningService {
     courseId: string,
     unitId: string,
     requestedFeedbackMode?: PracticeFeedbackMode | undefined,
+    timeLimitMinutes?: number | undefined,
   ) {
     return this.exclusive(this.openKey(actor, courseId), async () => {
       const previous = this.latestUnitAttempt(actor.namespaceId, actor.principalId, courseId, unitId);
@@ -507,7 +614,7 @@ export class CourseLearningService {
       const context = this.catalog.unitContext(actor, courseId, unitId);
       const latest = this.latestUnitAttempt(actor.namespaceId, actor.principalId, courseId, unitId);
       if (latest) return this.courseAttemptData(actor, latest);
-      return this.startCourseAttempt(actor, context, undefined, undefined, requestedFeedbackMode);
+      return this.startCourseAttempt(actor, context, undefined, undefined, requestedFeedbackMode, timeLimitMinutes);
     });
   }
 
@@ -517,6 +624,7 @@ export class CourseLearningService {
     unitId: string,
     rawRunId: string,
     requestedFeedbackMode?: PracticeFeedbackMode | undefined,
+    timeLimitMinutes?: number | undefined,
   ) {
     const runId = runIdSchema.parse(rawRunId);
     return this.exclusive(this.openKey(actor, courseId), async () => {
@@ -539,7 +647,7 @@ export class CourseLearningService {
       if (latest?.run_id !== runId) {
         return fail('ALREADY_SUBMITTED', '该作答已不是最新一次，无法再次重开。', 409);
       }
-      return this.startCourseAttempt(actor, context, undefined, undefined, requestedFeedbackMode);
+      return this.startCourseAttempt(actor, context, undefined, undefined, requestedFeedbackMode, timeLimitMinutes);
     });
   }
 

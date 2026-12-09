@@ -157,6 +157,7 @@ function buildPublicQuestionPayload(
   }
   if (q.wordMin !== undefined) rawPublic['wordMin'] = q.wordMin;
   if (q.wordMax !== undefined) rawPublic['wordMax'] = q.wordMax;
+  if (q.rubric !== undefined) rawPublic['rubric'] = q.rubric;
   if (effectiveMaterialRefs.length > 0) rawPublic['materialRefs'] = effectiveMaterialRefs;
   return toPlainRecord(questionPublicSchema.parse(rawPublic));
 }

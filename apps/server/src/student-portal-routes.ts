@@ -3,22 +3,30 @@ import { z } from 'zod';
 import type { ActorContext, NamespaceId, PrincipalId } from '@learning-kernel/core';
 import { STUDENT_SESSION_COOKIE } from '@ownclass/plugins';
 import {
+  attemptTimeLimitMinutesSchema,
   learningContextRequestSchema,
   learningContextSchema,
   lessonRestartRequestSchema,
   practiceWorkflowStartOptionsFields,
   rejectFeedbackModeWithoutVersion,
+  rubricReviewSchema,
   studentAttemptContextSchema,
   studentLectureDetailQuerySchema,
   studentQuestionReviewFactsSchema,
   studentQuestionReviewFactWriteSchema,
   studentRecordsQuerySchema,
   wrongQuestionsQuerySchema,
+  type Rubric,
 } from '@tutor/contract';
 import { CourseLearningError } from './course-catalog-projection.js';
 import { CourseLearningService } from './course-learning-service.js';
 import { readCookieValue, runIdToUuid } from './host-crypto-primitives.js';
 import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
+import {
+  readRunRubricReviews,
+  saveFinalRubricReview,
+  saveSelfRubricReview,
+} from './host-rubric-reviews.js';
 import { ensureStageCSchema } from './host-stagec-kv.js';
 import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
 import { mountLectureEventRoutes } from './lecture-event-routes.js';
@@ -45,13 +53,17 @@ const courseAttemptRunRequestSchema = z
   })
   .strict();
 const courseUnitAttemptRequestSchema = z
-  .object(practiceWorkflowStartOptionsFields)
+  .object({
+    ...practiceWorkflowStartOptionsFields,
+    timeLimitMinutes: attemptTimeLimitMinutesSchema.optional(),
+  })
   .strict()
   .superRefine(rejectFeedbackModeWithoutVersion);
 const courseUnitRedoRequestSchema = z
   .object({
     runId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/),
     ...practiceWorkflowStartOptionsFields,
+    timeLimitMinutes: attemptTimeLimitMinutesSchema.optional(),
   })
   .strict()
   .superRefine(rejectFeedbackModeWithoutVersion);
@@ -147,6 +159,28 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     }
   });
 
+  app.get('/api/student/courses/:courseId/units/:unitId/landing', async (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    ensureStageCSchema(getDb());
+    c.header('Cache-Control', 'private, no-store');
+    try {
+      return c.json({
+        ok: true,
+        data: await courseLearning.unitLanding(
+          auth.actor,
+          c.req.param('courseId'),
+          c.req.param('unitId'),
+        ),
+      });
+    } catch (error) {
+      if (error instanceof CourseLearningError) {
+        return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      }
+      throw error;
+    }
+  });
+
   app.post('/api/student/courses/:courseId/units/:unitId/attempt', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
@@ -165,6 +199,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
           c.req.param('courseId'),
           c.req.param('unitId'),
           parsed.data.feedbackMode,
+          parsed.data.timeLimitMinutes,
         ),
       });
     } catch (error) {
@@ -222,6 +257,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
           c.req.param('unitId'),
           parsed.data.runId,
           parsed.data.feedbackMode,
+          parsed.data.timeLimitMinutes,
         ),
       });
     } catch (error) {
@@ -455,6 +491,58 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     }
     c.header('Cache-Control', 'private, no-store');
     return c.json({ ok: true, data: null });
+  });
+
+  app.get('/api/student/attempts/:id/rubric', async (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const db = getDb();
+    const [run] = await readStudentLearning(handle, db, auth.actor, authorizeLearningRead, new Set([c.req.param('id')]));
+    if (!run) return c.json({ ok: false, error: 'NOT_FOUND', message: '作答不存在或无权访问。' }, 404);
+    const rubricByNodeId: Record<string, Rubric> = {};
+    for (const node of run.nodes) {
+      if (node.projected.active && node.question?.rubric !== undefined) {
+        rubricByNodeId[node.nodeId] = node.question.rubric;
+      }
+    }
+    const reviews = readRunRubricReviews(db, auth.namespaceId, run.record.runId, rubricByNodeId);
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ ok: true, data: z.record(z.string(), rubricReviewSchema).parse(reviews) });
+  });
+
+  app.put('/api/student/attempts/:id/rubric/:nodeId', async (c) => {
+    const auth = requireStudent(c);
+    if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+    const body = await readJsonBounded(c.req.raw);
+    if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
+    const { kind, ...payload } = body.data;
+    if (kind !== 'self' && kind !== 'final') {
+      return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '量表评定类型无效。' }, 400);
+    }
+    const db = getDb();
+    const [run] = await readStudentLearning(handle, db, auth.actor, authorizeLearningRead, new Set([c.req.param('id')]));
+    const nodeId = c.req.param('nodeId');
+    const targetNode = run?.nodes.find((item) => item.nodeId === nodeId && item.projected.active && item.question !== null);
+    if (!run || !targetNode?.question) {
+      return c.json({ ok: false, error: 'NOT_FOUND', message: '题目不存在或无权访问。' }, 404);
+    }
+    const rubric = targetNode.question.rubric;
+    if (!rubric) {
+      return c.json({ ok: false, error: 'RUBRIC_UNAVAILABLE', message: '该题未配置公开量表。' }, 400);
+    }
+    if (run.record.submittedAt === null) {
+      return c.json({ ok: false, error: 'DRAFT_LOCKED', message: '交卷后方可填写量表评定。' }, 409);
+    }
+    const scope = { namespaceId: auth.namespaceId, runId: run.record.runId, nodeId };
+    const saved =
+      kind === 'self'
+        ? saveSelfRubricReview(db, scope, rubric, payload, clock.nowIso())
+        : saveFinalRubricReview(db, scope, rubric, payload, clock.nowIso());
+    if (!saved.ok) {
+      return c.json({ ok: false, error: saved.code, message: saved.message }, saved.status);
+    }
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ ok: true, data: saved.review });
   });
 
   app.get('/api/student/notebook/questions/:questionId', async (c) => {
