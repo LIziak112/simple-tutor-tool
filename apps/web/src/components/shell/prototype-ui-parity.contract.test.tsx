@@ -4,21 +4,28 @@ import type {
   AnalyticsQuestionsData,
   CourseDetailData,
   CourseStudentViewData,
+  StudentAssignmentListData,
+  StudentCourseListData,
 } from "@tutor/contract";
 import { createRef } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AppShellSidebar } from "@/components/shell/AppShellSidebar";
 import { CourseCatalogTab } from "@/features/courses/CourseCatalogTab";
+import { MemoQuickCapture } from "@/features/memos/MemoQuickCapture";
+import { AiQueueButton } from "@/features/student-ai/AiQueueButton";
 import {
   AttemptListFilters,
   type AttemptListUrlState,
 } from "@/features/teacher-grading/attempt-filters";
 import { InkLightbox } from "@/features/teacher-grading/InkLightbox";
+import { setGlobalTheme } from "@/features/theme/ThemeProvider";
 import {
   applyThemeToDocument,
   resolveThemeSpec,
   THEME_REGISTRY,
 } from "@/features/theme/theme-registry";
+import StudentHomePage from "@/pages/student/StudentHomePage";
 import InsightsQuestionsPage from "@/pages/teacher/InsightsQuestionsPage";
 import {
   fetchAnalyticsQuestionsApi,
@@ -28,6 +35,7 @@ import {
   fetchLibraryUnits,
   fetchTeacherCourses,
 } from "@/test/api-mock-seam";
+import { testClientServices } from "@/test/portal-fixture";
 import {
   cleanup,
   fireEvent,
@@ -35,6 +43,7 @@ import {
   screen,
   within,
 } from "@/test/render-with-portal";
+import { renderWithStudentRoutes } from "@/test/student-routes";
 
 vi.mock("@/features/ink/replay/draw.ts", () => ({
   createAtramentReplayCanvas: () => ({
@@ -183,9 +192,49 @@ const ANALYTICS_DATA: AnalyticsQuestionsData = {
   ],
 };
 
+const HOME_ASSIGNMENTS: StudentAssignmentListData = {
+  assignments: [
+    {
+      id: "44444444-4444-4444-8444-444444444444",
+      title: "有理数周末焦点作业",
+      units: [{ id: "unit-1", title: "有理数运算" }],
+      unitCount: 1,
+      questionCount: 5,
+      dueAt: "2026-10-01T12:00:00.000Z",
+      createdAt: "2026-09-26T08:00:00.000Z",
+      status: "in_progress",
+      practiceSubmittedCount: 2,
+    },
+    {
+      id: "55555555-5555-4555-8555-555555555555",
+      title: "数轴绝对值巩固",
+      units: [{ id: "unit-2", title: "数轴与绝对值" }],
+      unitCount: 1,
+      questionCount: 4,
+      dueAt: null,
+      createdAt: "2026-09-25T08:00:00.000Z",
+      status: "not_started",
+    },
+  ],
+};
+
+const HOME_COURSES: StudentCourseListData = {
+  courses: [
+    {
+      id: "12121212-1212-4121-8121-121212121212",
+      name: "初一数学秋季班",
+      description: "有理数与整式加减",
+      visibleLectureCount: 4,
+      visibleUnitCount: 5,
+      completedUnitCount: 3,
+    },
+  ],
+};
+
 beforeEach(() => {
   vi.clearAllMocks();
-  applyThemeToDocument("light");
+  localStorage.clear();
+  setGlobalTheme("light");
   vi.mocked(fetchTeacherCourses).mockResolvedValue({ courses: [] });
   vi.mocked(fetchAnalyticsQuestionsApi).mockResolvedValue(ANALYTICS_DATA);
   vi.mocked(fetchCourseStudentView).mockResolvedValue(STUDENT_VIEW_DATA);
@@ -196,11 +245,144 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  applyThemeToDocument("light");
+  setGlobalTheme("light");
   vi.restoreAllMocks();
 });
 
-describe("prototype-ui-parity 契约：教师端看图缺陷清零与三皮肤纸底红线", () => {
+describe("prototype-ui-parity 跨轨联合契约：左下角单轴侧栏、单轴叙事首页与教师端缺陷清零", () => {
+  it("AppShellSidebar 左下角 sidebarUtilitySlot 单轴挂载助教答疑双角标 + 随手记 + 底栏三图标换肤胶囊，且 StudentHomePage 渲染唯一 focal 焦点卡、row 分割线行与 15px SVG 环形进度", async () => {
+    vi.spyOn(
+      testClientServices,
+      "fetchStudentAiQueueSummaryApi",
+    ).mockResolvedValue({
+      pendingCount: 1,
+      processingCount: 1,
+      unreadReplyCount: 1,
+    });
+    const onOpenShortcuts = vi.fn();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { container: sidebarContainer } = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/s/home"]}>
+          <AppShellSidebar
+            collapsed={false}
+            brandHref="/s/home"
+            brandSubtitle="学生端"
+            navAriaLabel="学生端主导航"
+            groups={[]}
+            pathname="/s/home"
+            sidebarUtilitySlot={({ collapsed }) => (
+              <>
+                <AiQueueButton variant="sidebar" collapsed={collapsed} />
+                <MemoQuickCapture variant="sidebar" collapsed={collapsed} />
+              </>
+            )}
+            sidebarIdentitySlot={<span className="truncate">张三</span>}
+            onToggleSidebar={vi.fn()}
+            onOpenCommandPalette={vi.fn()}
+            onOpenShortcuts={onOpenShortcuts}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const utilityStack = sidebarContainer.querySelector(
+      '[data-slot="sidebar-utility-stack"]',
+    );
+    expect(utilityStack).not.toBeNull();
+
+    const aiBtn = await within(utilityStack as HTMLElement).findByRole(
+      "button",
+      {
+        name: "助教队列：待处理 2，新回复 1",
+      },
+    );
+    expect(aiBtn).toHaveTextContent("助教答疑");
+    const badges = aiBtn.querySelectorAll("span[title]");
+    expect(Array.from(badges).map((el) => el.getAttribute("title"))).toEqual([
+      "待处理 2",
+      "新回复 1",
+    ]);
+
+    const memoBtn = within(utilityStack as HTMLElement).getByRole("button", {
+      name: "随手记",
+    });
+    expect(memoBtn).toHaveTextContent("⌘J");
+
+    // 底栏内联三图标一键换肤胶囊 + ? 快捷键按钮
+    const themeGroup = screen.getByRole("group", { name: "界面外观" });
+    const paperBtn = within(themeGroup).getByRole("button", {
+      name: "切换到暖纸主题",
+    });
+    const darkBtn = within(themeGroup).getByRole("button", {
+      name: "切换到深夜主题",
+    });
+    const lightBtn = within(themeGroup).getByRole("button", {
+      name: "切换到日光主题",
+    });
+
+    fireEvent.click(paperBtn);
+    expect(document.documentElement.dataset.theme).toBe("paper");
+    expect(paperBtn).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(darkBtn);
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement).toHaveClass("dark");
+    expect(resolveThemeSpec("dark").paperSurface).toBe("#F1EFE9");
+
+    fireEvent.click(lightBtn);
+    expect(document.documentElement.dataset.theme).toBe("light");
+
+    fireEvent.click(screen.getByRole("button", { name: "外观主题与快捷键" }));
+    expect(onOpenShortcuts).toHaveBeenCalledTimes(1);
+
+    // 跨轨联合核验：StudentHomePage 单轴 focal / row 变体与 15px SVG StudentProgressRing
+    cleanup();
+    vi.spyOn(testClientServices, "fetchStudentMe").mockResolvedValue({
+      id: STUDENT_ID,
+      displayName: "张三",
+      loginName: "zhangsan",
+      accountKind: "class",
+      passwordEnabled: true,
+      linkEnabled: true,
+    });
+    vi.spyOn(
+      testClientServices,
+      "fetchStudentAssignmentsApi",
+    ).mockResolvedValue(HOME_ASSIGNMENTS);
+    vi.spyOn(testClientServices, "fetchStudentCoursesApi").mockResolvedValue(
+      HOME_COURSES,
+    );
+    vi.spyOn(
+      testClientServices,
+      "fetchStudentWrongQuestionsApi",
+    ).mockResolvedValue({ questions: [] });
+
+    const { container: homeContainer } = renderWithStudentRoutes({
+      initialPath: "/s/home",
+      routePath: "/s/home",
+      element: <StudentHomePage />,
+    });
+
+    expect(await screen.findByText("有理数周末焦点作业")).toBeVisible();
+    const cards = homeContainer.querySelectorAll(
+      '[data-slot="student-assignment-card"]',
+    );
+    expect(cards).toHaveLength(2);
+    expect(cards[0]?.getAttribute("data-variant")).toBe("focal");
+    expect(cards[1]?.getAttribute("data-variant")).toBe("row");
+
+    const ring = screen.getByRole("progressbar", {
+      name: "初一数学秋季班 的练习进度",
+    });
+    expect(ring).toHaveAttribute("aria-valuenow", "60");
+    expect(ring.tagName.toLowerCase()).toBe("svg");
+    expect(ring.querySelectorAll("circle").length).toBeGreaterThanOrEqual(2);
+  });
+
   it("日光与暖纸主题下打开 InkLightbox 时，快照与回放切换胶囊保持恒定高对比度且无笔画时安全降级快照", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify(INK_REPLAY_PAYLOAD), {
