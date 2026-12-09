@@ -1,10 +1,10 @@
 /**
  * Reusable React Extension-Point Host Components (`ToolMountHost` & `ToolSurfaceHost`)
  *
- * Hardened (M-1, M-2):
+ * Hardened (M-1, M-2, C-5):
  * - Uses `useSyncExternalStore` scoped strictly to `context.scopeKey` (zero whole-page re-renders).
- * - Honors `keepAlive`: mounts lazily on first activation, then hides via `hidden` attribute while
- *   passing `isActive: false` so `InkPad` freezes input without destroying Undo/Redo history.
+ * - Honors `keepAlive` & `keepSurfaceVisibleWhenInactive`: persistent surfaces (such as stem
+ *   annotation Portals) stay unhidden when inactive while interactive surfaces hide cleanly.
  */
 import { type ReactNode, useCallback, useSyncExternalStore } from 'react';
 import type {
@@ -82,24 +82,33 @@ export function ToolSurfaceHost<TExtra = unknown>({
   const mountedPlugins = plugins.filter((p) => controller.shouldMountSurface(context.scopeKey, p.toolId));
   if (mountedPlugins.length === 0) return null;
 
+  const entries = mountedPlugins
+    .map((plugin) => {
+      const isActive = controller.isActive(context.scopeKey, plugin.toolId);
+      const shouldHide = !isActive && plugin.keepSurfaceVisibleWhenInactive !== true;
+      const surface = plugin.renderSurface({
+        ...context,
+        mount,
+        isActive,
+        toggle: () => controller.toggle(context.scopeKey, plugin.toolId),
+        activate: () => controller.activate(context.scopeKey, plugin.toolId),
+        deactivate: () => controller.deactivate(context.scopeKey, plugin.toolId),
+        ...(extra !== undefined ? { extra } : {}),
+      });
+      if (surface === null) return null;
+      return (
+        <div key={plugin.toolId} data-tool-surface={plugin.toolId} hidden={shouldHide}>
+          {surface}
+        </div>
+      );
+    })
+    .filter((node) => node !== null);
+
+  if (entries.length === 0) return null;
+
   return (
     <div className={className} data-tool-surface-mount={mount}>
-      {mountedPlugins.map((plugin) => {
-        const isActive = controller.isActive(context.scopeKey, plugin.toolId);
-        return (
-          <div key={plugin.toolId} data-tool-surface={plugin.toolId} hidden={!isActive}>
-            {plugin.renderSurface({
-              ...context,
-              mount,
-              isActive,
-              toggle: () => controller.toggle(context.scopeKey, plugin.toolId),
-              activate: () => controller.activate(context.scopeKey, plugin.toolId),
-              deactivate: () => controller.deactivate(context.scopeKey, plugin.toolId),
-              ...(extra !== undefined ? { extra } : {}),
-            })}
-          </div>
-        );
-      })}
+      {entries}
     </div>
   );
 }

@@ -7,14 +7,14 @@ import {
   type NoteDoc,
   type ScratchEvidence,
 } from '@tutor/contract';
-import { useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
-import { KernelEvidenceCanvas, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
+import { KernelEvidenceCanvas } from '@/features/ink/components/ink-evidence-canvas';
 import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
-import { useKernelInkPreferences } from './use-kernel-ink-preferences.js';
+import { KernelNoteScratchpad, type ScratchpadLayoutMode } from './KernelNoteScratchpad.js';
 
 const SCRATCH_ACTION_BTN =
-  'min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50';
+  'min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50';
 
 const submittedQuestionEvidence = z.object({
   nodeId: z.string(),
@@ -41,7 +41,7 @@ export function useStudentSubmittedEvidence(runId: RunId, deliveryKey: string | 
     void fetch('/api/student/attempts/' + encodeURIComponent(runId) + '/context', {
       headers: { 'x-portal': 'student' }, credentials: 'include', signal: ac.signal,
     }).then(async (response) => {
-      if (response.status === 404) return; // Standalone runs need not have a host attempt record.
+      if (response.status === 404) return;
       if (!response.ok) throw new Error('Attempt evidence unavailable');
       const { data } = studentEvidenceProjection.parse(await response.json());
       if (data.runId !== runId) throw new Error('Attempt evidence belongs to another run');
@@ -111,8 +111,20 @@ type LocalVersion = z.infer<typeof localVersion>;
 
 const blankPaper: NoteDoc = { version: 1, ink: { width: 1000, strokes: [] }, paperHeightLogical: 400, background: 'grid' };
 
-function scratchDraftKey(scope: string, nodeId: string) {
+export function scratchDraftKey(scope: string, nodeId: string) {
   return 'ownclass:scratchpad:v1:' + JSON.stringify([scope, nodeId]);
+}
+
+export function readStoredScratchStrokeCount(scope: string | undefined, nodeId: string): number {
+  if (!scope || typeof window === 'undefined') return 0;
+  try {
+    const raw = window.localStorage.getItem(scratchDraftKey(scope, nodeId));
+    if (!raw) return 0;
+    const parsed = localVersion.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data.document.ink.strokes.length : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function scratchDraftUrl(runId: RunId, nodeId: string) {
@@ -159,21 +171,35 @@ export async function flushStoredScratchpad(runId: RunId, nodeId: string, scope:
 }
 
 export function KernelScratchpadPanel({
-  runId, nodeId, scope, inputEnabled, onSettling,
+  runId,
+  nodeId,
+  scope,
+  inputEnabled,
+  onSettling,
+  layout: controlledLayout,
+  onLayoutChange,
+  onStrokeCountChange,
+  stemPreview,
 }: {
   readonly runId: RunId;
   readonly nodeId: string;
   readonly scope: string | undefined;
   readonly inputEnabled: boolean;
   readonly onSettling: ((flush: (() => Promise<boolean>) | undefined) => void) | undefined;
+  readonly layout?: ScratchpadLayoutMode | undefined;
+  readonly onLayoutChange?: ((mode: ScratchpadLayoutMode) => void) | undefined;
+  readonly onStrokeCountChange?: ((count: number) => void) | undefined;
+  readonly stemPreview?: ReactNode | undefined;
 }) {
-  const inkPrefs = useKernelInkPreferences();
   const url = scratchDraftUrl(runId, nodeId);
   const key = scope ? scratchDraftKey(scope, nodeId) : undefined;
   const [current, setCurrent] = useState<LocalVersion>();
   const [localSaved, setLocalSaved] = useState<boolean>();
   const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'offline' | 'failed' | 'conflict'>('idle');
   const [limitError, setLimitError] = useState(false);
+  const [uncontrolledLayout, setUncontrolledLayout] = useState<ScratchpadLayoutMode>('bottom');
+  const effectiveLayout = controlledLayout ?? uncontrolledLayout;
+
   const controller = useRef<AbortController | null>(null);
   const live = useRef<LocalVersion>(undefined);
   const draftRead = useRef<Promise<void>>(undefined);
@@ -182,10 +208,15 @@ export function KernelScratchpadPanel({
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const localReadError = useRef(false);
   const localSnapshot = useRef<string | null>(null);
+  const onStrokeCountChangeRef = useRef(onStrokeCountChange);
+  onStrokeCountChangeRef.current = onStrokeCountChange;
 
   function update(version: LocalVersion | undefined) {
     live.current = version;
     setCurrent(version);
+    if (version) {
+      onStrokeCountChangeRef.current?.(version.document.ink.strokes.length);
+    }
   }
 
   function persistLocal(version: LocalVersion): boolean {
@@ -345,11 +376,10 @@ export function KernelScratchpadPanel({
     if (useLocal) void flush();
   }
 
-  function change(edit: (strokes: NoteDoc['ink']['strokes']) => NoteDoc['ink']['strokes']) {
+  function applyDocEdit(updater: (currentDoc: NoteDoc) => NoteDoc) {
     const latest = live.current;
     if (!latest || !inputEnabled) return;
-    const doc = latest.document;
-    const parsed = noteDocSchema.safeParse({ ...doc, ink: { ...doc.ink, strokes: edit(doc.ink.strokes) } });
+    const parsed = noteDocSchema.safeParse(updater(latest.document));
     if (!parsed.success) {
       setLimitError(true);
       return;
@@ -364,7 +394,6 @@ export function KernelScratchpadPanel({
 
   if (!current) return <p role="status" className="text-xs">正在读取本题演算纸…</p>;
 
-  const doc = current.document;
   const writable = inputEnabled;
   const cloudReceipt = syncStatus === 'syncing' ? '正在同步云端…'
     : syncStatus === 'conflict' ? '云端版本已更新 · 本稿待确认'
@@ -374,45 +403,34 @@ export function KernelScratchpadPanel({
   const localReceipt = localSaved === false ? '本机保存未确认'
     : localSaved ? '本机已存' : '本机尚无草稿';
 
+  const handleLayoutChange = (next: ScratchpadLayoutMode) => {
+    if (controlledLayout === undefined) setUncontrolledLayout(next);
+    onLayoutChange?.(next);
+  };
+
+  const actionSlot = syncStatus === 'conflict' ? (
+    <div className="flex flex-wrap gap-2 text-xs">
+      <button type="button" disabled={!writable} onClick={() => resolve(false)} className={SCRATCH_ACTION_BTN}>采用云端演算纸</button>
+      <button type="button" disabled={!writable} onClick={() => resolve(true)} className={SCRATCH_ACTION_BTN}>用本机演算纸覆盖云端</button>
+    </div>
+  ) : current.mutationId ? (
+    <div className="flex flex-wrap gap-2 text-xs">
+      <button type="button" disabled={!writable || syncStatus === 'syncing'} onClick={() => void flush()} className={SCRATCH_ACTION_BTN}>重试同步演算纸</button>
+    </div>
+  ) : null;
+
   return (
-    <section aria-label="本题独立演算纸" className="space-y-2 rounded-xl border border-[var(--border-hairline)] p-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span className="font-medium">本题独立演算纸</span>
-        <p role="status">{localReceipt} · {cloudReceipt}</p>
-      </div>
-      {current.mutationId ? <p className="text-xs text-muted-foreground">提交时仅封存云端已确认的版本。</p> : null}
-      {limitError ? <p role="alert" className="text-xs">本题演算纸已达笔迹上限。</p> : null}
-      <div className="flex flex-wrap gap-3 text-xs">
-        <button
-          type="button"
-          disabled={!writable || doc.ink.strokes.length === 0}
-          onClick={() => change(strokes => strokes.slice(0, -1))}
-          className={SCRATCH_ACTION_BTN}
-        >
-          撤销演算纸末笔
-        </button>
-        {syncStatus === 'conflict' ? <>
-          <button type="button" disabled={!writable} onClick={() => resolve(false)} className={SCRATCH_ACTION_BTN}>采用云端演算纸</button>
-          <button type="button" disabled={!writable} onClick={() => resolve(true)} className={SCRATCH_ACTION_BTN}>用本机演算纸覆盖云端</button>
-        </> : current.mutationId ? (
-          <button type="button" disabled={!writable || syncStatus === 'syncing'} onClick={() => void flush()} className={SCRATCH_ACTION_BTN}>重试同步演算纸</button>
-        ) : null}
-      </div>
-      <div className="w-full overflow-hidden rounded-md border" style={paperStyle(doc)}>
-        <KernelEvidenceCanvas
-          width={doc.ink.width}
-          height={doc.paperHeightLogical}
-          strokes={doc.ink.strokes}
-          label="独立演算纸画布"
-          color={inkPrefs.evidenceCanvas.color}
-          weight={inkPrefs.evidenceCanvas.weight}
-          allowTouchDraw={inkPrefs.allowTouchDraw}
-          className="block h-full w-full"
-          onStroke={writable ? (stroke: EvidenceStroke) => change(strokes => [
-            ...strokes, { ...stroke, points: [...stroke.points], id: crypto.randomUUID() },
-          ]) : undefined}
-        />
-      </div>
-    </section>
+    <KernelNoteScratchpad
+      document={current.document}
+      inputEnabled={writable}
+      layout={effectiveLayout}
+      onLayoutChange={handleLayoutChange}
+      onDocumentChange={applyDocEdit}
+      stemPreview={stemPreview}
+      statusNode={<p role="status" className="text-muted-foreground">{localReceipt} · {cloudReceipt}</p>}
+      actionSlot={actionSlot}
+      limitError={limitError}
+      hasPendingMutation={Boolean(current.mutationId)}
+    />
   );
 }

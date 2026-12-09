@@ -9,6 +9,9 @@
  *   when deactivated or preempted by `exclusiveGroup` — preserving Undo/Redo history!
  * - M-2: Scoped subscription (`subscribeScope(scopeKey, fn)` + `getScopeVersion(scopeKey)`)
  *   designed for React `useSyncExternalStore` with zero whole-page re-renders.
+ * - C-5/C-6: Supports `eagerMount?: boolean`, `keepSurfaceVisibleWhenInactive?: boolean`, and
+ *   `crossScopeExclusiveGroup?: string` so persistent stem annotation overlays mount on first render,
+ *   stay visible when inactive, and coexist with same-question canvases without mutual preemption.
  */
 export type ToolMountPoint =
   | 'page-header'
@@ -58,7 +61,13 @@ export interface WorkspaceToolPlugin<TOutput = unknown, TExtra = unknown> {
   readonly activationMode: ToolActivationMode;
   /** Keep surface mounted (hidden + input disabled) after first activation to preserve Undo/Redo state (M-1). */
   readonly keepAlive?: boolean;
+  /** Mount surface on initial render before manual activation (e.g., persistent stem annotation Portal). */
+  readonly eagerMount?: boolean;
+  /** Keep surface DOM unhidden when inactive so persistent overlays stay visible while toolbars collapse. */
+  readonly keepSurfaceVisibleWhenInactive?: boolean;
   readonly exclusiveGroup?: string;
+  /** Preempts tools in the same group ONLY across different scopes (`otherScope !== scopeKey`), allowing same-question coexistence. */
+  readonly crossScopeExclusiveGroup?: string;
   readonly defaultOrder?: number;
   isAvailable?(ctx: ToolAvailabilityContext): boolean;
   renderTrigger?(ctx: ToolRenderTriggerContext<TExtra>): TOutput;
@@ -175,10 +184,11 @@ export class ToolActivationController<TOutput = unknown, TExtra = unknown> {
     return this.activeByScope.get(scopeKey)?.has(toolId) ?? false;
   }
 
-  /** True if the surface should be mounted in DOM (either currently active, or keepAlive & previously activated). */
+  /** True if the surface should be mounted in DOM (eagerMount, currently active, or keepAlive & previously activated). */
   shouldMountSurface(scopeKey: string, toolId: string): boolean {
     const plugin = this.registry.get(toolId);
     if (!plugin) return false;
+    if (plugin.eagerMount) return true;
     if (this.isActive(scopeKey, toolId)) return true;
     if (plugin.keepAlive && this.mountedByScope.get(scopeKey)?.has(toolId)) return true;
     return false;
@@ -188,13 +198,21 @@ export class ToolActivationController<TOutput = unknown, TExtra = unknown> {
     const plugin = this.registry.get(toolId);
     if (!plugin) return;
     const preemptedScopes: string[] = [];
-    if (plugin.exclusiveGroup) {
+    if (plugin.exclusiveGroup || plugin.crossScopeExclusiveGroup) {
       for (const [otherScope, activeSet] of this.activeByScope.entries()) {
         let changed = false;
         for (const otherId of Array.from(activeSet)) {
           if (otherScope === scopeKey && otherId === toolId) continue;
           const other = this.registry.get(otherId);
-          if (other?.exclusiveGroup === plugin.exclusiveGroup) {
+          const sameGroup = Boolean(
+            plugin.exclusiveGroup && other?.exclusiveGroup === plugin.exclusiveGroup,
+          );
+          const crossScopeGroup = Boolean(
+            otherScope !== scopeKey &&
+              plugin.crossScopeExclusiveGroup &&
+              other?.crossScopeExclusiveGroup === plugin.crossScopeExclusiveGroup,
+          );
+          if (sameGroup || crossScopeGroup) {
             activeSet.delete(otherId);
             changed = true;
           }

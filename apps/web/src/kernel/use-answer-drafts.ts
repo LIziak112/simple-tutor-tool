@@ -1,6 +1,12 @@
-import type { NodeId, RunId } from '@learning-kernel/core';
+import type { ArtifactRef, NodeId, RunId } from '@learning-kernel/core';
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
-import type { KernelAnswerDraft } from '@tutor/contract';
+import {
+  type KernelAnswerDraft,
+  parseFrozenKernelInkDraft,
+  parseKernelInkDraftString,
+  serializeKernelInkDoc,
+  studentAnswerSchema,
+} from '@tutor/contract';
 import { useEffect, useReducer, useRef } from 'react';
 
 type DraftValue = KernelAnswerDraft['value'];
@@ -29,16 +35,66 @@ function sameValue(a: DraftValue | undefined, b: DraftValue): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+/**
+ * 保护结构化 JSON 作答值（如 `{ kind: 'fill', values: [...] }`）：
+ * 避免通用 `unwrapLegacyAnswerValue` 将多空数组压扁成逗号拼接串引发 CAS 回执不匹配。
+ */
+function normalizeSlotValue(slot: AnswerDraftSlot, value: DraftValue): DraftValue {
+  if (typeof value === 'string' && value.trim().startsWith('{')) {
+    try {
+      const parsed = studentAnswerSchema.safeParse(JSON.parse(value));
+      if (parsed.success) return JSON.stringify(parsed.data);
+    } catch {
+      // 非标准 StudentAnswer JSON（如手写草稿信封），继续走槽位专属 normalize
+    }
+  }
+  return slot.normalize(value);
+}
+
+function isInkDraftRow(row: DraftRow): boolean {
+  return row.slot.key.startsWith('ink:') || row.slot.slotId.endsWith('__ink');
+}
+
+/** 将尚未冻结的 `ink_draft_v1` 脏手写笔迹同步调用 `/api/kernel/artifacts/freeze` 冻结为受核验 `ArtifactRef`。 */
+export async function freezePendingInkDraftValue(
+  client: OwnClassKernelClient,
+  runId: RunId,
+  nodeId: NodeId,
+  draftValue: DraftValue | undefined,
+  signal?: AbortSignal,
+): Promise<ArtifactRef | undefined> {
+  if (typeof draftValue !== 'string' || draftValue.length === 0) return undefined;
+  const alreadyFrozen = parseFrozenKernelInkDraft(draftValue);
+  if (alreadyFrozen) return undefined;
+  const doc = parseKernelInkDraftString(draftValue);
+  if (!doc) return undefined;
+  const rawContent = serializeKernelInkDoc(doc);
+  if (!rawContent) return undefined;
+  const frozen = await client.freezeArtifact(
+    { driverKey: 'ownclass.ink@1.0.0', rawContent, runId, nodeId },
+    signal,
+  );
+  if (!frozen.ok) {
+    throw new Error(frozen.error.message);
+  }
+  return frozen.value;
+}
+
 export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
   const [, redraw] = useReducer((value: number) => value + 1, 0);
   const rows = useRef(new Map<string, DraftRow>());
   const lifecycle = useRef<AbortController>(null);
+
   useEffect(() => {
     const controller = new AbortController();
     lifecycle.current = controller;
     const entries = rows.current;
-    const flushPending = () => { if (document.visibilityState === 'hidden') void flush(); };
-    const retryOnline = () => { void flush(); };
+    const flushPending = () => {
+      if (document.visibilityState === 'hidden') void flush();
+    };
+    const retryOnline = () => {
+      void flush();
+    };
     document.addEventListener('visibilitychange', flushPending, { signal: controller.signal });
     window.addEventListener('online', retryOnline, { signal: controller.signal });
     window.addEventListener('pagehide', retryOnline, { signal: controller.signal });
@@ -57,9 +113,10 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
     }
     let existingValue: DraftValue | undefined;
     try {
-      existingValue = slot.readLocal();
+      const local = slot.readLocal();
+      existingValue = local === undefined ? undefined : normalizeSlotValue(slot, local);
     } catch {
-      // An unreadable local record never grants permission to overwrite cloud state.
+      // 本机记录损坏时绝不覆盖云端已确认状态
     }
     const row: DraftRow = { slot, desired: existingValue };
     rows.current.set(slot.key, row);
@@ -68,6 +125,7 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
 
   function process(row: DraftRow) {
     clearTimeout(row.timer);
+    row.timer = undefined;
     if (row.work || row.conflict || (row.confirmed && row.desired === undefined)) return row.work;
     const ac = lifecycle.current;
     if (!ac || ac.signal.aborted) return;
@@ -75,7 +133,7 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
     row.status = 'pending';
     redraw();
     row.work = (async () => {
-      const { nodeId, slotId, normalize } = row.slot;
+      const { nodeId, slotId } = row.slot;
       if (!row.confirmed) {
         const result = await client.getAnswerDraft(runId, nodeId, slotId, requestSignal());
         if (ac.signal.aborted) return;
@@ -83,8 +141,12 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
           row.status = 'error';
           return;
         }
-        const remote = { ...result.draft, value: normalize(result.draft.value) };
-        if (row.desired !== undefined && !sameValue(row.desired, remote.value) && remote.revision !== 0) {
+        const remote = { ...result.draft, value: normalizeSlotValue(row.slot, result.draft.value) };
+        if (
+          row.desired !== undefined &&
+          !sameValue(normalizeSlotValue(row.slot, row.desired), remote.value) &&
+          remote.revision !== 0
+        ) {
           row.conflict = remote;
           return;
         }
@@ -92,7 +154,7 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
         if (row.desired === undefined && remote.revision !== 0) row.slot.apply(remote.value);
       }
       while (row.desired !== undefined && row.confirmed) {
-        const desired = row.desired;
+        const desired = normalizeSlotValue(row.slot, row.desired);
         if (sameValue(desired, row.confirmed.value)) {
           row.desired = undefined;
           break;
@@ -103,34 +165,44 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
           return;
         }
         const expectedRevision = row.confirmed.revision;
-        const result = await client.saveAnswerDraft(runId, nodeId, slotId, {
-          expectedRevision, value: desired,
-        }, requestSignal());
+        const result = await client.saveAnswerDraft(
+          runId,
+          nodeId,
+          slotId,
+          { expectedRevision, value: desired },
+          requestSignal(),
+        );
         if (ac.signal.aborted) return;
         if (result.status === 'locked') {
           row.status = 'locked';
           const latest = await client.getAnswerDraft(runId, nodeId, slotId, requestSignal());
           if (ac.signal.aborted) return;
-          if (latest.status === 'saved') row.conflict = { ...latest.draft, value: normalize(latest.draft.value) };
+          if (latest.status === 'saved') {
+            row.conflict = { ...latest.draft, value: normalizeSlotValue(row.slot, latest.draft.value) };
+          }
           return;
         }
         if (result.status === 'conflict') {
           const latest = await client.getAnswerDraft(runId, nodeId, slotId, requestSignal());
           if (ac.signal.aborted) return;
-          const current = latest.status === 'saved' && latest.draft.revision >= result.draft.revision
-            ? latest.draft : result.draft;
+          const current =
+            latest.status === 'saved' && latest.draft.revision >= result.draft.revision
+              ? latest.draft
+              : result.draft;
           if (current.revision < expectedRevision) {
             row.status = 'error';
             return;
           }
-          const remote = { ...current, value: normalize(current.value) };
-          if (!sameValue(row.desired, remote.value)) {
+          const remote = { ...current, value: normalizeSlotValue(row.slot, current.value) };
+          const currentDesired =
+            row.desired === undefined ? undefined : normalizeSlotValue(row.slot, row.desired);
+          if (!sameValue(currentDesired, remote.value)) {
             row.conflict = remote;
             return;
           }
           row.confirmed = remote;
         } else if (result.status === 'saved') {
-          const saved = { ...result.draft, value: normalize(result.draft.value) };
+          const saved = { ...result.draft, value: normalizeSlotValue(row.slot, result.draft.value) };
           if (saved.revision <= expectedRevision || !sameValue(desired, saved.value)) {
             row.status = 'error';
             return;
@@ -142,29 +214,92 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
         }
       }
       row.status = undefined;
-    })().catch(() => {
-      row.status = 'error';
-    }).finally(() => {
-      row.work = undefined;
-      if (!ac.signal.aborted) redraw();
-    });
+    })()
+      .catch(() => {
+        row.status = 'error';
+      })
+      .finally(() => {
+        row.work = undefined;
+        if (!ac.signal.aborted) redraw();
+      });
     return row.work;
   }
 
   function queue(slot: AnswerDraftSlot, value: DraftValue) {
     const row = register(slot);
-    row.desired = value;
+    row.desired = normalizeSlotValue(slot, value);
     clearTimeout(row.timer);
-    row.timer = setTimeout(() => { void process(row); }, 400);
+    row.timer = setTimeout(() => {
+      void process(row);
+    }, 400);
   }
 
   async function flush(nodeId?: NodeId) {
-    const selected = [...rows.current.values()].filter(row => nodeId === undefined || row.slot.nodeId === nodeId);
-    await Promise.all(selected.map(process));
+    const selectRows = () =>
+      [...rows.current.values()].filter((row) => nodeId === undefined || row.slot.nodeId === nodeId);
+    for (let pass = 0; pass < 2; pass += 1) {
+      const selected = selectRows();
+      await Promise.all(selected.map(process));
+      const needsSecondPass = selected.some(
+        (row) => row.desired !== undefined && !row.conflict && !row.status && !row.work,
+      );
+      if (!needsSecondPass) break;
+    }
+    const settled = selectRows();
     return {
-      conflicted: selected.some(row => row.conflict !== undefined && row.status !== 'locked'),
-      unsettled: selected.some(row => row.desired !== undefined),
+      conflicted: settled.some((row) => row.conflict !== undefined && row.status !== 'locked'),
+      unsettled: settled.some((row) => row.desired !== undefined),
     };
+  }
+
+  /**
+   * 整卷交卷与单题刷盘桥：先将待存草稿刷盘，并将尚未冻结的 `slotId__ink` 脏手写笔迹
+   * 同步调用 `/api/kernel/artifacts/freeze`（`ownclass.ink@1.0.0`）冻结为受核验 `ArtifactRef`。
+   */
+  async function flushDrafts(options?: {
+    readonly nodeId?: NodeId | undefined;
+    readonly freezeDirtyInk?: boolean | undefined;
+  }) {
+    const targetNodeId = options?.nodeId;
+    const shouldFreeze = options?.freezeDirtyInk ?? true;
+    const frozenRefs: Record<string, ArtifactRef> = {};
+
+    const initialSync = await flush(targetNodeId);
+    if (!shouldFreeze || initialSync.conflicted) {
+      return { ...initialSync, frozenRefs };
+    }
+
+    const ac = lifecycle.current;
+    if (!ac || ac.signal.aborted) {
+      return { conflicted: false, unsettled: true, frozenRefs };
+    }
+
+    const inkRows = [...rows.current.values()].filter(
+      (row) =>
+        isInkDraftRow(row) &&
+        row.slot.canSave &&
+        (targetNodeId === undefined || row.slot.nodeId === targetNodeId),
+    );
+
+    for (const row of inkRows) {
+      const candidate = row.desired !== undefined ? row.desired : row.confirmed?.value;
+      const ref = await freezePendingInkDraftValue(
+        client,
+        runId,
+        row.slot.nodeId,
+        candidate,
+        AbortSignal.any([ac.signal, AbortSignal.timeout(15_000)]),
+      );
+      if (!ref || ac.signal.aborted) continue;
+      const frozenEnvelope = JSON.stringify({ kind: 'frozen_ink_draft_v1', ref });
+      frozenRefs[row.slot.key] = ref;
+      row.slot.apply(frozenEnvelope);
+      row.desired = normalizeSlotValue(row.slot, frozenEnvelope);
+      await process(row);
+    }
+
+    const finalSync = await flush(targetNodeId);
+    return { ...finalSync, frozenRefs };
   }
 
   function resolve(row: DraftRow, choice: 'cloud' | 'local') {
@@ -188,5 +323,14 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
     return row?.confirmed?.revision ? row.confirmed.value : undefined;
   }
 
-  return { register, process, queue, flush, resolve, valueAt, rows: [...rows.current.values()] };
+  return {
+    register,
+    process,
+    queue,
+    flush,
+    flushDrafts,
+    resolve,
+    valueAt,
+    rows: [...rows.current.values()],
+  };
 }
