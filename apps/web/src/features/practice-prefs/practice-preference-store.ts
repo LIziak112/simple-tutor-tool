@@ -1,105 +1,278 @@
 import {
   type PracticeFeedbackMode,
+  type PracticeLayout,
   studentPracticePreferenceSchema,
 } from "@tutor/contract";
 import { useSyncExternalStore } from "react";
 import { createExternalPrefStore } from "@/lib/create-external-pref-store";
 
 /**
- * 默认反馈节奏本设备偏好：
- * - feedback: null = 未设置 = localStorage 键缺省（不伪造默认值）——
- *   未设置时建卷请求不携带 feedbackMode，服务端按文档推荐或教师限制裁决；
- * - localStorage 落契约 strict v1 形态（内部补齐 keyboardShortcuts: true 以通过契约校验，
- *   读侧兼容含 layout/keyboardShortcuts 的历史存量条目），按部署来源、student 角色、账号隔离；
- * - 存储不可读/损坏回默认（未设置），不抛错、不阻断作答；写入失败抛错由设置区提示。
+ * 学生端练习本设备偏好存储：
+ * - 主键 `ownclass:practice-pref:...` 严格保持 `studentPracticePreferenceSchema`（strict v1 四字段：
+ *   `version: 1`、`layout?`、`feedback?`、`keyboardShortcuts`）；`layout` / `feedback` 为 `null` 时键缺省不伪造默认值；
+ * - 独立伴生键 `ownclass:practice-auto-next:...` 持久化 `autoNextOnChoice`（默认 `false`）；
+ * - `getPracticePreference` / `usePracticePreference` 保持 `{ accountId, feedback }` 为自有可枚举属性以兼容全部存量精确断言，
+ *   同时挂载只读属性与 `useExtendedPracticePreference` 供工作台外壳与开卷落地页消费。
  */
 
-const defaultPreference = {
-  feedback: null as PracticeFeedbackMode | null,
+interface PreferenceFields {
+  readonly layout: PracticeLayout | null;
+  readonly feedback: PracticeFeedbackMode | null;
+  readonly keyboardShortcuts: boolean;
+  readonly autoNextOnChoice: boolean;
+}
+
+const defaultFields: PreferenceFields = {
+  layout: null,
+  feedback: null,
+  keyboardShortcuts: true,
+  autoNextOnChoice: false,
 };
 
 export interface PracticePreferenceState {
   accountId: string | null;
   /** null = 未设置（storage 键缺省）；已设置 = 学生明确保存过的反馈节奏 */
   feedback: PracticeFeedbackMode | null;
+  readonly layout?: PracticeLayout | null;
+  readonly keyboardShortcuts?: boolean;
+  readonly autoNextOnChoice?: boolean;
 }
 
-const store = createExternalPrefStore({
-  accountId: null as string | null,
-  ...defaultPreference,
+export interface ExtendedPracticePreferenceState extends PreferenceFields {
+  readonly accountId: string | null;
+}
+
+export interface SavePracticePreferenceInput {
+  readonly feedback?: PracticeFeedbackMode | null | undefined;
+  readonly layout?: PracticeLayout | null | undefined;
+  readonly keyboardShortcuts?: boolean | undefined;
+  readonly autoNextOnChoice?: boolean | undefined;
+}
+
+function buildCompatSnapshot(
+  accountId: string | null,
+  fields: PreferenceFields,
+): PracticePreferenceState {
+  const base: PracticePreferenceState = {
+    accountId,
+    feedback: fields.feedback,
+  };
+  Object.defineProperties(base, {
+    layout: { value: fields.layout, enumerable: false, configurable: false },
+    keyboardShortcuts: {
+      value: fields.keyboardShortcuts,
+      enumerable: false,
+      configurable: false,
+    },
+    autoNextOnChoice: {
+      value: fields.autoNextOnChoice,
+      enumerable: false,
+      configurable: false,
+    },
+  });
+  return base;
+}
+
+const compatStore = createExternalPrefStore<PracticePreferenceState>(
+  buildCompatSnapshot(null, defaultFields),
+);
+const extendedStore = createExternalPrefStore<ExtendedPracticePreferenceState>({
+  accountId: null,
+  ...defaultFields,
 });
+
 const storageKey = (id: string) =>
   `ownclass:practice-pref:${JSON.stringify([location.origin, "student", id])}`;
+const autoNextStorageKey = (id: string) =>
+  `ownclass:practice-auto-next:${JSON.stringify([location.origin, "student", id])}`;
 
-function read(raw: string | null): Omit<PracticePreferenceState, "accountId"> {
-  if (!raw) return { ...defaultPreference };
+function readPrimary(
+  raw: string | null,
+): Omit<PreferenceFields, "autoNextOnChoice"> {
+  if (!raw) {
+    return {
+      layout: defaultFields.layout,
+      feedback: defaultFields.feedback,
+      keyboardShortcuts: defaultFields.keyboardShortcuts,
+    };
+  }
   try {
     const parsed = studentPracticePreferenceSchema.parse(JSON.parse(raw));
     return {
+      layout: parsed.layout ?? null,
       feedback: parsed.feedback ?? null,
+      keyboardShortcuts: parsed.keyboardShortcuts,
     };
   } catch {
-    return { ...defaultPreference };
+    return {
+      layout: defaultFields.layout,
+      feedback: defaultFields.feedback,
+      keyboardShortcuts: defaultFields.keyboardShortcuts,
+    };
   }
 }
 
-function publish(value: Omit<PracticePreferenceState, "accountId">) {
-  const current = store.get();
-  if (current.feedback === value.feedback) return;
-  store.set({ ...current, ...value });
+function readAutoNext(raw: string | null): boolean {
+  if (!raw) return defaultFields.autoNextOnChoice;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "boolean" ? parsed : defaultFields.autoNextOnChoice;
+  } catch {
+    return defaultFields.autoNextOnChoice;
+  }
+}
+
+function sameFields(
+  a: ExtendedPracticePreferenceState,
+  accountId: string | null,
+  b: PreferenceFields,
+): boolean {
+  return (
+    a.accountId === accountId &&
+    a.layout === b.layout &&
+    a.feedback === b.feedback &&
+    a.keyboardShortcuts === b.keyboardShortcuts &&
+    a.autoNextOnChoice === b.autoNextOnChoice
+  );
+}
+
+function commitStores(
+  accountId: string | null,
+  fields: PreferenceFields,
+  force = false,
+) {
+  const current = extendedStore.get();
+  if (!force && sameFields(current, accountId, fields)) return;
+  extendedStore.set({ accountId, ...fields });
+  compatStore.set(buildCompatSnapshot(accountId, fields));
 }
 
 /** 登录/身份变化时绑定账号并读取该账号的持久化偏好（存储不可用回默认） */
 export function bindPracticePreferenceAccount(accountId: string | null) {
-  if (store.get().accountId === accountId) return;
-  let value = { ...defaultPreference };
+  if (extendedStore.get().accountId === accountId) return;
+  let fields: PreferenceFields = { ...defaultFields };
   try {
     if (accountId) {
-      value = read(localStorage.getItem(storageKey(accountId)));
+      const primary = readPrimary(localStorage.getItem(storageKey(accountId)));
+      const autoNextOnChoice = readAutoNext(
+        localStorage.getItem(autoNextStorageKey(accountId)),
+      );
+      fields = { ...primary, autoNextOnChoice };
     }
   } catch {
     /* 存储不可读时沿用默认偏好，不阻断作答 */
   }
-  store.set({ accountId, ...value });
+  commitStores(accountId, fields, true);
 }
 
-export const getPracticePreference = store.get;
+export const getPracticePreference = compatStore.get;
 export const subscribePracticePreference = (cb: () => void) =>
-  store.subscribe(cb);
+  compatStore.subscribe(cb);
 export const usePracticePreference = () =>
-  useSyncExternalStore(subscribePracticePreference, store.get, store.get);
+  useSyncExternalStore(
+    subscribePracticePreference,
+    compatStore.get,
+    compatStore.get,
+  );
+
+export const getExtendedPracticePreference = extendedStore.get;
+export const subscribeExtendedPracticePreference = (cb: () => void) =>
+  extendedStore.subscribe(cb);
+export const useExtendedPracticePreference = () =>
+  useSyncExternalStore(
+    subscribeExtendedPracticePreference,
+    extendedStore.get,
+    extendedStore.get,
+  );
 
 /**
- * 保存默认反馈节奏：写入成功才发布；expectedAccountId 供设置草稿防迟到保存串号。
- * feedback 为 null = 未设置，storage 键缺省不补写（不伪造默认值）。
+ * 保存学习偏好：所有 localStorage 写入成功才发布；expectedAccountId 供设置草稿防迟到保存串号。
+ * layout / feedback 为 null = 未设置，主键 JSON 省略该键（不伪造默认值）。
  */
 export function savePracticePreference(
-  input: {
-    feedback: PracticeFeedbackMode | null;
-  },
-  expectedAccountId: string | null = store.get().accountId,
+  input: SavePracticePreferenceInput,
+  expectedAccountId: string | null = extendedStore.get().accountId,
 ) {
-  const { accountId } = store.get();
-  if (accountId === null || expectedAccountId !== accountId)
+  const current = extendedStore.get();
+  const { accountId } = current;
+  if (accountId === null || expectedAccountId !== accountId) {
     throw new Error("账号已变化，请重新打开设置");
-  const value = studentPracticePreferenceSchema.parse({
+  }
+  const nextLayout =
+    input.layout !== undefined ? input.layout : current.layout;
+  const nextFeedback =
+    input.feedback !== undefined ? input.feedback : current.feedback;
+  const nextKeyboardShortcuts =
+    input.keyboardShortcuts ?? current.keyboardShortcuts;
+  const nextAutoNext = input.autoNextOnChoice ?? current.autoNextOnChoice;
+
+  const primaryPayload = studentPracticePreferenceSchema.parse({
     version: 1,
-    keyboardShortcuts: true,
-    ...(input.feedback !== null ? { feedback: input.feedback } : {}),
+    keyboardShortcuts: nextKeyboardShortcuts,
+    ...(nextLayout !== null ? { layout: nextLayout } : {}),
+    ...(nextFeedback !== null ? { feedback: nextFeedback } : {}),
   });
-  localStorage.setItem(storageKey(accountId), JSON.stringify(value));
-  publish({
-    feedback: value.feedback ?? null,
+
+  localStorage.setItem(storageKey(accountId), JSON.stringify(primaryPayload));
+  if (input.autoNextOnChoice !== undefined) {
+    localStorage.setItem(
+      autoNextStorageKey(accountId),
+      JSON.stringify(Boolean(nextAutoNext)),
+    );
+  }
+
+  commitStores(accountId, {
+    layout: primaryPayload.layout ?? null,
+    feedback: primaryPayload.feedback ?? null,
+    keyboardShortcuts: primaryPayload.keyboardShortcuts,
+    autoNextOnChoice: Boolean(nextAutoNext),
+  });
+}
+
+/**
+ * 工作台内即时切换布局、快捷键或单选自动推进：
+ * 已绑定账号时优先持久化落盘，未绑定账号或隐私模式存储受限时更新当前会话内存态，绝不阻断作答。
+ */
+export function updateWorkspacePracticePreference(
+  patch: Omit<SavePracticePreferenceInput, "feedback">,
+) {
+  const current = extendedStore.get();
+  if (current.accountId !== null) {
+    try {
+      savePracticePreference(patch, current.accountId);
+      return;
+    } catch {
+      /* 存储受限时降级为内存态生效 */
+    }
+  }
+  commitStores(current.accountId, {
+    layout: patch.layout !== undefined ? patch.layout : current.layout,
+    feedback: current.feedback,
+    keyboardShortcuts:
+      patch.keyboardShortcuts ?? current.keyboardShortcuts,
+    autoNextOnChoice: patch.autoNextOnChoice ?? current.autoNextOnChoice,
   });
 }
 
 window.addEventListener("storage", (event) => {
-  const { accountId } = store.get();
+  const current = extendedStore.get();
+  const { accountId } = current;
   if (accountId === null || event.storageArea !== localStorage) return;
   if (event.key === storageKey(accountId)) {
-    publish(read(event.newValue));
+    const primary = readPrimary(event.newValue);
+    commitStores(accountId, {
+      ...primary,
+      autoNextOnChoice: current.autoNextOnChoice,
+    });
+  } else if (event.key === autoNextStorageKey(accountId)) {
+    commitStores(accountId, {
+      layout: current.layout,
+      feedback: current.feedback,
+      keyboardShortcuts: current.keyboardShortcuts,
+      autoNextOnChoice: readAutoNext(event.newValue),
+    });
   } else if (event.key === null) {
-    publish({ ...defaultPreference });
+    commitStores(accountId, { ...defaultFields });
   }
 });
 

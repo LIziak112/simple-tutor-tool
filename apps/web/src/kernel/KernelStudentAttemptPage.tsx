@@ -8,8 +8,6 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { z } from 'zod';
-import { AttemptStickyActionBar } from '@/components/patterns/AttemptStickyActionBar';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
@@ -63,7 +61,6 @@ export function KernelStudentAttemptPage() {
   const { attemptId } = useParams<{ attemptId: string }>();
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [error, setError] = useState<string | null>(null);
-  const [syncPhase, setSyncPhase] = useState<AttemptSyncPhase>('idle');
   const [draftBridge, setDraftBridge] = useState<KernelWorkspaceDraftBridge | null>(null);
   const syncPhaseRef = useRef<AttemptSyncPhase>('idle');
   const readSyncPhase = (): AttemptSyncPhase => syncPhaseRef.current;
@@ -78,7 +75,6 @@ export function KernelStudentAttemptPage() {
     refreshAbortRef.current?.abort();
     refreshAbortRef.current = null;
     syncPhaseRef.current = 'idle';
-    setSyncPhase('idle');
     setDraftBridge(null);
     setState({ kind: 'loading' });
     setError(null);
@@ -153,7 +149,6 @@ export function KernelStudentAttemptPage() {
     const refreshAc = new AbortController();
     refreshAbortRef.current = refreshAc;
     syncPhaseRef.current = 'refreshing';
-    setSyncPhase('refreshing');
 
     try {
       const response = await data(
@@ -191,7 +186,6 @@ export function KernelStudentAttemptPage() {
       }
       if (readSyncPhase() === 'refreshing' && !pageAc.signal.aborted) {
         syncPhaseRef.current = 'idle';
-        setSyncPhase('idle');
       }
     }
   }
@@ -207,7 +201,6 @@ export function KernelStudentAttemptPage() {
     refreshAbortRef.current?.abort();
     refreshAbortRef.current = null;
     syncPhaseRef.current = 'submitting';
-    setSyncPhase('submitting');
     setError(null);
 
     try {
@@ -249,7 +242,6 @@ export function KernelStudentAttemptPage() {
       }
     } finally {
       syncPhaseRef.current = 'idle';
-      if (!pageAc.signal.aborted) setSyncPhase('idle');
     }
   }
 
@@ -282,15 +274,11 @@ export function KernelStudentAttemptPage() {
         state.record.submittedAt === null &&
         state.record.sourceType === 'assignment' &&
         Boolean(state.record.assignmentId);
-      const isSubmitting = syncPhase === 'submitting';
-      const canSubmit =
-        Boolean(state.attempt?.allowedActions.submit) ||
-        Boolean(draftBridge?.canSatisfyAllRequiredOnFlush);
 
       return (
         <div>
           {hasAssignmentBanner && state.record.assignmentId ? (
-            <div className="mx-auto mt-3 max-w-[880px] flex items-center justify-between gap-3 rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-4 py-2.5 text-xs text-[var(--status-info-fg)]">
+            <div className="mx-auto mt-3 flex max-w-[880px] items-center justify-between gap-3 rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-4 py-2.5 text-xs text-[var(--status-info-fg)]">
               <span>当前为未交卷作业草稿，如需整卷交卷请前往作业作答页操作。</span>
               <Link
                 className="shrink-0 font-semibold underline underline-offset-2"
@@ -312,60 +300,37 @@ export function KernelStudentAttemptPage() {
             headerTitle={title}
             backHref={backHref}
             backLabel={backLabel}
-            hasFixedBottomBar={Boolean(state.attempt)}
+            startedAt={state.record.startedAt}
+            feedbackMode={state.attempt?.feedbackMode}
+            hasFixedBottomBar
+            onSubmitAttempt={
+              state.attempt && !state.attempt.submittedAt
+                ? submitWrongPractice
+                : undefined
+            }
+            extraBottomActions={
+              state.attempt ? (
+                <Button
+                  asChild
+                  variant="outline"
+                  size="sm"
+                  className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11"
+                >
+                  <Link to="/s/wrong">返回错题本</Link>
+                </Button>
+              ) : undefined
+            }
+            bottomNoticesSlot={
+              error ? (
+                <p role="alert" className="text-destructive">
+                  {error}
+                </p>
+              ) : undefined
+            }
             onCommandComplete={() => {
               void refreshWrongPractice();
             }}
           />
-
-          {state.attempt ? (
-            <section aria-label="错题练习交卷状态">
-              <AttemptStickyActionBar
-                variant="fixed-bottom"
-                progressText={
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-foreground">
-                      错题重练 · 第 {state.attempt.attemptNo} 次
-                    </span>
-                    {state.attempt.submittedAt ? (
-                      <Badge variant="success" role="status">
-                        已交卷
-                      </Badge>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">
-                        提交各题后，再确认整卷交卷。
-                      </span>
-                    )}
-                  </span>
-                }
-                noticesSlot={
-                  error ? (
-                    <p role="alert" className="text-destructive">
-                      {error}
-                    </p>
-                  ) : undefined
-                }
-                actionsSlot={
-                  <>
-                    <Button asChild variant="outline" size="sm">
-                      <Link to="/s/wrong">返回错题本</Link>
-                    </Button>
-                    {!state.attempt.submittedAt ? (
-                      <Button
-                        type="button"
-                        disabled={isSubmitting || !canSubmit}
-                        onClick={() => {
-                          void submitWrongPractice();
-                        }}
-                      >
-                        {isSubmitting ? '正在交卷…' : '确认交卷'}
-                      </Button>
-                    ) : null}
-                  </>
-                }
-              />
-            </section>
-          ) : null}
         </div>
       );
     }

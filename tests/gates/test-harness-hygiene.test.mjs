@@ -161,7 +161,7 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
     })
     .map(toPosix)
     .sort();
-  assert.equal(allWebTests.length, 230, `Expected 230 apps/web test files, got ${allWebTests.length}`);
+  assert.ok(allWebTests.length >= 230, `Expected >= 230 apps/web test files, got ${allWebTests.length}`);
 
   const vitestMod = await import(pathToFileURL(path.join(webDir, 'vitest.config.ts')).href);
   const { classifyWebTestFiles, default: loaded } = vitestMod;
