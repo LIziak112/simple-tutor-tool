@@ -1,17 +1,49 @@
 /**
- * 单题云端草稿冲突与异常横幅、排序/对照自评区与内核投影反馈对照卡。
+ * 单题云端草稿冲突与异常横幅、排序/对照自评区与内核投影反馈对照卡：
+ * - 单选/多选在已释放反馈时通过只读 OptionComparisonList (variant="student") 高亮正确项与本人错选；
+ * - 挂载开放题公开量表 KernelRubricReviewSection、「原题重做订正」防剧透工作台与本地复盘卡片 PNG 导出。
  */
 import type {
   DeliveryId, NodeId, ProjectedNodeView, SlotId, VerdictTarget,
 } from '@learning-kernel/core';
-import type { PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import {
-  formatQuestionAnswers, type orderingAnswersSchema, type releasedKernelReviewSchema,
+  optionIndexToLetter,
+  type PublicRunSpec,
+  parseQuestionSlotMeta,
+  type RunBootstrapData,
+} from '@ownclass/web-sdk';
+import {
+  formatQuestionAnswers,
+  type orderingAnswersSchema,
+  type PublicOption,
+  type QuestionAnswers,
+  questionAnswersSchema,
+  type releasedKernelReviewSchema,
+  rubricSchema,
 } from '@tutor/contract';
+import { Download, RotateCcw } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import type { z } from 'zod';
+import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import {
-  type FeedbackAnswerLabels, formatFeedbackAssetLabel, formatFeedbackAssetMarkdown, type OutcomeBadge,
+  OptionComparisonList,
+  optionCorrectOf,
+} from '@/features/question-display/views/choice-comparison';
+import { OPEN_NODE_CORRECTION_EVENT } from '@/features/student/AttemptReviewFacts';
+import { downloadQuestionReviewCardPng } from './export-question-review-card.js';
+import {
+  KernelCorrectionWorkspace,
+  useKernelReviewWorkspaceContext,
+} from './KernelCorrectionWorkspace.js';
+import { KernelRubricReviewSection } from './KernelRubricReviewSection.js';
+import {
+  type FeedbackAnswerLabels,
+  formatFeedbackAssetLabel,
+  formatFeedbackAssetMarkdown,
+  KERNEL_QUESTION_TYPE_LABELS,
+  OPTION_CARD_TYPES,
+  type OutcomeBadge,
 } from './kernel-attempt-formatters.js';
 import { readOrderingInput } from './OrderingSlotInput.js';
 import { readMatchingInput } from './slot-input-renderers.js';
@@ -30,6 +62,10 @@ type NodeReviewEntry = ReleasedReviewMap[string];
 const REFERENCE_ASSET_KEYS = new Set(['answer', 'answers', 'correctAnswer', 'referenceAnswer']);
 const CLOUD_DRAFT_ACTION_BUTTON_CLASS =
   'min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-3 font-medium transition-colors hover:bg-[var(--surface-hover)]';
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
 
 function isActionableCloudRow(row: CloudDraftRow, nodeId: NodeId): boolean {
   if (row.slot.nodeId !== nodeId) return false;
@@ -209,37 +245,196 @@ function formatStudentDisplay(payload: ReturnType<typeof resolvePrimaryDelivered
   return payload?.kind === 'artifact_ref' ? '手写作答' : '未作答';
 }
 
+function parseOptionIndexesFromValue(raw: unknown, optionCount: number): number[] {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw >= 0 && raw < optionCount ? [raw] : [];
+  }
+  if (Array.isArray(raw)) {
+    const out = new Set<number>();
+    for (const item of raw) {
+      for (const idx of parseOptionIndexesFromValue(item, optionCount)) out.add(idx);
+    }
+    return [...out].sort((a, b) => a - b);
+  }
+  if (typeof raw !== 'string') return [];
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) return parseOptionIndexesFromValue(parsed, optionCount);
+    } catch {
+      // 非 JSON 数组时继续按字母解析
+    }
+  }
+  const letters = trimmed.toUpperCase().match(/[A-Z]/g) ?? [];
+  const indexes = new Set<number>();
+  for (const ch of letters) {
+    const idx = ch.charCodeAt(0) - 65;
+    if (idx >= 0 && idx < optionCount) indexes.add(idx);
+  }
+  return [...indexes].sort((a, b) => a - b);
+}
+
 export interface KernelNodeFeedbackSectionProps {
-  readonly nodeSpec: SpecNode; readonly nodeView: ProjectedNodeView; readonly primarySlot: SpecNodeSlot;
-  readonly primaryItem: PublicItem | undefined; readonly publicItems: PublicItemMap; readonly outcomeBadge: OutcomeBadge | null;
+  readonly nodeSpec: SpecNode;
+  readonly nodeView: ProjectedNodeView;
+  readonly primarySlot: SpecNodeSlot;
+  readonly primaryItem: PublicItem | undefined;
+  readonly publicItems: PublicItemMap;
+  readonly outcomeBadge: OutcomeBadge | null;
   readonly reviewEntry?: NodeReviewEntry | undefined;
 }
 
 export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
+  const reviewCtx = useKernelReviewWorkspaceContext();
+  const [correctionOpen, setCorrectionOpen] = useState(false);
+  const [spoilerVisible, setSpoilerVisible] = useState(false);
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onOpenRequest = (ev: Event) => {
+      const detail: unknown = ev instanceof CustomEvent ? ev.detail : null;
+      if (isPlainRecord(detail) && detail['nodeId'] === p.nodeSpec.nodeId) {
+        setCorrectionOpen(true);
+      }
+    };
+    window.addEventListener(OPEN_NODE_CORRECTION_EVENT, onOpenRequest);
+    return () => window.removeEventListener(OPEN_NODE_CORRECTION_EVENT, onOpenRequest);
+  }, [p.nodeSpec.nodeId]);
+
+  const feedbackReleased = p.nodeView.feedback !== undefined;
   const teacherComment = p.reviewEntry?.teacherComment?.trim() || null;
-  if (!p.nodeView.feedback && !teacherComment) return null;
-  const entries = Object.entries(p.nodeView.feedback?.assets ?? {});
+  if (!feedbackReleased && !teacherComment) return null;
+
+  const meta = parseQuestionSlotMeta(p.primaryItem);
+  const payload = isPlainRecord(p.primaryItem?.publicPayload) ? p.primaryItem.publicPayload : null;
+  const questionId = typeof payload?.['id'] === 'string' && payload['id'].trim() ? payload['id'] : p.nodeSpec.nodeId;
+  const stemMd = typeof payload?.['stemMd'] === 'string' ? payload['stemMd'] : '';
+  const parsedRubric = payload ? rubricSchema.safeParse(payload['rubric']) : null;
+
+  const entries = feedbackReleased ? Object.entries(p.nodeView.feedback?.assets ?? {}) : [];
   const refEntry = entries.find(([key]) => REFERENCE_ASSET_KEYS.has(key));
   const otherEntries = entries.filter(([key]) => key !== refEntry?.[0] && !(teacherComment && key === 'teacherComment'));
   const hintEntryCount = otherEntries.filter(([key]) => /^hint_\d+$/.test(key)).length;
   const labels = buildFeedbackAnswerLabels(p.primaryItem, p.nodeSpec.materialRefs, p.publicItems);
-  const studentDisplay = formatStudentDisplay(resolvePrimaryDeliveredPayload(p.nodeView, p.primarySlot.slotId), labels);
+  const deliveredPayload = resolvePrimaryDeliveredPayload(p.nodeView, p.primarySlot.slotId);
+  const studentDisplay = formatStudentDisplay(deliveredPayload, labels);
+  const referenceMarkdown = refEntry ? formatFeedbackAssetMarkdown(refEntry[1], labels) : null;
+
+  const parsedAnswerResult = refEntry ? questionAnswersSchema.safeParse(refEntry[1]) : null;
+  const parsedAnswers: QuestionAnswers | null =
+    parsedAnswerResult && parsedAnswerResult.success ? parsedAnswerResult.data : null;
+
+  const isChoiceOrMulti = OPTION_CARD_TYPES.has(meta.questionType) && meta.options.length > 0;
+  const publicOptions: readonly PublicOption[] = meta.options.map((text, index) => ({
+    index,
+    key: optionIndexToLetter(index),
+    text,
+  }));
+  const pickedIndexes =
+    deliveredPayload?.kind === 'scalar'
+      ? parseOptionIndexesFromValue(deliveredPayload.value, meta.options.length)
+      : [];
+  const schemaCorrectIndexes = optionCorrectOf(parsedAnswers);
+  const correctIndexes =
+    schemaCorrectIndexes.length > 0
+      ? schemaCorrectIndexes
+      : referenceMarkdown
+        ? parseOptionIndexesFromValue(referenceMarkdown, meta.options.length)
+        : [];
+
+  const questionNo = reviewCtx?.questionNoByNodeId.get(p.nodeSpec.nodeId) ?? 1;
+  const typeLabel = KERNEL_QUESTION_TYPE_LABELS[meta.questionType] || meta.questionType || '题目';
+  const reviewFact = reviewCtx?.reviewFactByNodeId.get(p.nodeSpec.nodeId);
+  const hideOuterSpoilers = correctionOpen && !spoilerVisible;
+
+  const solutionMarkdowns = otherEntries.map(([key, val]) => ({
+    label: formatFeedbackAssetLabel(key, hintEntryCount),
+    content: formatFeedbackAssetMarkdown(val),
+  }));
+
+  async function handleExportCard() {
+    setExportStatus(null);
+    const ok = await downloadQuestionReviewCardPng({
+      questionNo,
+      typeLabel,
+      stemMd,
+      studentAnswerText: studentDisplay,
+      outcomeLabel: p.outcomeBadge?.label ?? null,
+      referenceAnswerText: referenceMarkdown,
+      correctionNoteText: reviewFact?.correction?.text ?? null,
+    });
+    setExportStatus(ok ? '复盘卡片已导出' : '当前环境暂不支持离线画布导出');
+  }
 
   return (
-    <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/65 p-4 text-xs leading-relaxed">
-      {p.outcomeBadge ? (
-        <div className="flex items-center gap-2 font-semibold text-foreground">
-          <span>判分结果：</span>
-          <span className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${p.outcomeBadge.tone}`}>{p.outcomeBadge.label}</span>
-        </div>
-      ) : null}
+    <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/65 p-4 text-xs leading-relaxed">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {p.outcomeBadge ? (
+          <div className="flex items-center gap-2 font-semibold text-foreground">
+            <span>判分结果：</span>
+            <span className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${p.outcomeBadge.tone}`}>{p.outcomeBadge.label}</span>
+          </div>
+        ) : <span />}
+
+        {feedbackReleased ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {reviewCtx ? (
+              <Button
+                type="button"
+                variant={correctionOpen ? 'secondary' : 'outline'}
+                size="sm"
+                aria-expanded={correctionOpen}
+                onClick={() => {
+                  const next = !correctionOpen;
+                  setCorrectionOpen(next);
+                  if (next) setSpoilerVisible(false);
+                }}
+                className="min-h-11 gap-1.5 text-xs"
+              >
+                <RotateCcw aria-hidden className="size-3.5" />
+                <span>原题重做订正</span>
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void handleExportCard()}
+              className="min-h-11 gap-1.5 text-xs"
+            >
+              <Download aria-hidden className="size-3.5" />
+              <span>导出复盘卡片</span>
+            </Button>
+          </div>
+        ) : null}
+      </div>
+
+      {exportStatus ? <p role="status" className="text-[11px] text-muted-foreground">{exportStatus}</p> : null}
+
       {teacherComment ? (
         <div className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground">
           <div className="text-[11px] font-semibold text-muted-foreground">教师评语</div>
           <div className="text-sm leading-relaxed"><RichMarkdown source={teacherComment} /></div>
         </div>
       ) : null}
-      {refEntry ? (
+
+      {feedbackReleased && isChoiceOrMulti && !hideOuterSpoilers ? (
+        <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-3 text-foreground">
+          <div className="text-[11px] font-semibold text-muted-foreground">选项对照</div>
+          <OptionComparisonList
+            options={publicOptions}
+            picked={pickedIndexes}
+            correct={correctIndexes}
+            variant="student"
+            released
+          />
+        </div>
+      ) : null}
+
+      {feedbackReleased && refEntry && !hideOuterSpoilers ? (
         <div className="grid gap-2.5 sm:grid-cols-2">
           <div className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground">
             <div className="text-[11px] font-semibold text-muted-foreground">我的作答</div>
@@ -247,16 +442,52 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
           </div>
           <div className="space-y-1 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)]/55 px-3 py-2.5 text-foreground">
             <div className="text-[11px] font-semibold text-[var(--status-success-fg)]">{formatFeedbackAssetLabel(refEntry[0])}</div>
-            <div className="text-sm font-medium leading-relaxed"><RichMarkdown source={formatFeedbackAssetMarkdown(refEntry[1], labels)} /></div>
+            <div className="text-sm font-medium leading-relaxed"><RichMarkdown source={referenceMarkdown ?? ''} /></div>
           </div>
         </div>
       ) : null}
-      {otherEntries.map(([key, val]) => (
-        <div key={key} className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground">
-          <div className="text-[11px] font-semibold text-muted-foreground">{formatFeedbackAssetLabel(key, hintEntryCount)}</div>
-          <div className="text-sm leading-relaxed"><RichMarkdown source={formatFeedbackAssetMarkdown(val)} /></div>
-        </div>
-      ))}
+
+      {feedbackReleased && !hideOuterSpoilers ? (
+        otherEntries.map(([key, val]) => (
+          <div key={key} className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground">
+            <div className="text-[11px] font-semibold text-muted-foreground">{formatFeedbackAssetLabel(key, hintEntryCount)}</div>
+            <div className="text-sm leading-relaxed"><RichMarkdown source={formatFeedbackAssetMarkdown(val)} /></div>
+          </div>
+        ))
+      ) : null}
+
+      {feedbackReleased && parsedRubric?.success && reviewCtx?.reviewAttemptId ? (
+        <KernelRubricReviewSection
+          attemptId={reviewCtx.reviewAttemptId}
+          nodeId={p.nodeSpec.nodeId}
+          questionId={questionId}
+          rubric={parsedRubric.data}
+          initialReview={reviewCtx.rubricByNodeId.get(p.nodeSpec.nodeId)}
+          baseUrl={reviewCtx.baseUrl}
+          onReviewUpdated={(rev) => reviewCtx.onRubricUpdated(p.nodeSpec.nodeId, rev)}
+        />
+      ) : null}
+
+      {feedbackReleased && correctionOpen && reviewCtx ? (
+        <KernelCorrectionWorkspace
+          runId={reviewCtx.runId}
+          nodeId={p.nodeSpec.nodeId}
+          attemptId={reviewCtx.reviewAttemptId}
+          questionId={questionId}
+          questionNo={questionNo}
+          stemMd={stemMd}
+          meta={meta}
+          releasedAnswers={parsedAnswers}
+          fallbackAnswerText={referenceMarkdown}
+          studentOriginalDisplay={studentDisplay}
+          solutionMarkdowns={solutionMarkdowns}
+          initialFact={reviewFact}
+          spoilerVisible={spoilerVisible}
+          onSpoilerVisibleChange={setSpoilerVisible}
+          baseUrl={reviewCtx.baseUrl}
+          onCorrectionSaved={reviewCtx.onCorrectionSaved}
+        />
+      ) : null}
     </div>
   );
 }

@@ -1,19 +1,37 @@
+/**
+ * 学生端课程单元练习与边学边练运行器（受保护手写祖先容器：零位移缩放滤镜或布局隔离类）：
+ * - `/s/courses/:id/units/:unitId` 先展示 KernelCourseUnitLandingView 开卷选配，无宿主或未桩化 `/landing` 自动平滑回退；
+ * - 清零外层硬编码 AttemptStickyActionBar 与旧 canSubmit 门控，统一透传至 KernelRunPage；
+ * - `/s/lectures/:id/lesson/run` 开启 `isLesson` 并接入 KernelLessonOutlineFrame 大纲目录。
+ */
 import type { ProjectedView } from "@learning-kernel/core";
+import { QueryClientContext } from "@tanstack/react-query";
 import {
   type KernelAssignmentAttempt,
   kernelAssignmentAttemptSchema,
+  type StudentUnitLandingData,
 } from "@tutor/contract";
-import { useEffect, useRef, useState } from "react";
-import { Link, useParams, useSearchParams } from "react-router";
+import { useContext, useEffect, useRef, useState } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { z } from "zod";
-import { AttemptStickyActionBar } from "../components/patterns/AttemptStickyActionBar.js";
-import { Badge } from "../components/ui/badge.js";
 import { Button } from "../components/ui/button.js";
 import { Skeleton } from "../components/ui/skeleton.js";
 import { workflowStartOptions } from "../features/practice-prefs/practice-preference-store.js";
+import { useOptionalPortalRuntime } from "../features/runtime/portal-runtime.js";
 import { useStudentWorkspace } from "../features/student/student-workspace-layout.js";
 import type { KernelWorkspaceDraftBridge } from "./KernelAttemptWorkspace.js";
-import { KernelRunPage, projectedViewPayloadSchema } from "./KernelRunPage.js";
+import {
+  CourseUnitLandingHttpErrorCard,
+  type CourseUnitStartOptionsPayload,
+  fetchCourseUnitLanding,
+  KernelCourseUnitLandingView,
+} from "./KernelCourseUnitLandingView.js";
+import { KernelLessonOutlineFrame } from "./KernelLessonOutlineFrame.js";
+import {
+  KernelRunPage,
+  type KernelWorkspaceFrameContext,
+  projectedViewPayloadSchema,
+} from "./KernelRunPage.js";
 
 const courseAttemptErrorSchema = z.object({ message: z.string().optional() });
 const courseAttemptResponseSchema = kernelAssignmentAttemptSchema.extend({
@@ -41,6 +59,16 @@ async function readCourseAttempt(
 
 type CourseAttemptState =
   | { readonly kind: "loading" }
+  | {
+      readonly kind: "landing";
+      readonly landing: StudentUnitLandingData;
+    }
+  | {
+      readonly kind: "landing_error";
+      readonly status: number;
+      readonly code: string;
+      readonly message: string;
+    }
   | { readonly kind: "error"; readonly message: string }
   | {
       readonly kind: "ready";
@@ -50,8 +78,13 @@ type CourseAttemptState =
 
 type KernelCourseRunPageProps = {
   readonly endpoint: string;
+  readonly courseId?: string | undefined;
+  readonly unitId?: string | undefined;
+  readonly enableUnitLanding?: boolean | undefined;
   readonly querySuffix?: string | undefined;
   readonly usePracticeWorkflow?: boolean | undefined;
+  readonly isLesson?: boolean | undefined;
+  readonly wrapWorkspace?: ((ctx: KernelWorkspaceFrameContext) => React.ReactNode) | undefined;
   readonly validIdentity: boolean;
   readonly missingIdentityMessage: string;
   readonly initializationFailureMessage: string;
@@ -64,8 +97,13 @@ type KernelCourseRunPageProps = {
 
 function KernelCourseRunPage({
   endpoint,
+  courseId,
+  unitId,
+  enableUnitLanding = false,
   querySuffix = "",
   usePracticeWorkflow = false,
+  isLesson = false,
+  wrapWorkspace,
   validIdentity,
   missingIdentityMessage,
   initializationFailureMessage,
@@ -76,16 +114,56 @@ function KernelCourseRunPage({
   returnLabel,
 }: KernelCourseRunPageProps) {
   useStudentWorkspace();
+  const navigate = useNavigate();
   const [state, setState] = useState<CourseAttemptState>({ kind: "loading" });
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [reloadSeq, setReloadSeq] = useState(0);
+  const [landingHeading, setLandingHeading] = useState<string | null>(null);
   const [draftBridge, setDraftBridge] =
     useState<KernelWorkspaceDraftBridge | null>(null);
+  const lastOptionsRef = useRef<CourseUnitStartOptionsPayload | null>(null);
   const pageAbortRef = useRef<AbortController | null>(null);
   const refreshAbortRef = useRef<AbortController | null>(null);
   const actionBusyRef = useRef(false);
   const actionUrl = (action: "attempt" | "submit" | "redo") =>
     `${endpoint}/${action}${querySuffix}`;
+
+  async function openDirectAttempt(
+    ac: AbortController,
+    customBody?: Record<string, unknown>,
+  ): Promise<void> {
+    const bodyPayload =
+      customBody ?? (usePracticeWorkflow ? workflowStartOptions() : {});
+    try {
+      const response = await fetch(actionUrl("attempt"), {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json", "x-portal": "student" },
+        body: JSON.stringify(bodyPayload),
+        signal: ac.signal,
+      });
+      const parsed = await readCourseAttempt(response);
+      if (!ac.signal.aborted) {
+        const { view, ...attempt } = parsed;
+        setState({
+          kind: "ready",
+          attempt,
+          ...(view ? { latestView: view } : {}),
+        });
+      }
+    } catch (error: unknown) {
+      if (!ac.signal.aborted) {
+        setState({
+          kind: "error",
+          message:
+            error instanceof Error
+              ? error.message
+              : initializationFailureMessage,
+        });
+      }
+    }
+  }
 
   useEffect(() => {
     const ac = new AbortController();
@@ -93,7 +171,9 @@ function KernelCourseRunPage({
     refreshAbortRef.current?.abort();
     refreshAbortRef.current = null;
     actionBusyRef.current = false;
+    lastOptionsRef.current = null;
     setBusy(false);
+    setLandingHeading(null);
     setDraftBridge(null);
     setState({ kind: "loading" });
     setActionError(null);
@@ -101,48 +181,101 @@ function KernelCourseRunPage({
       setState({ kind: "error", message: missingIdentityMessage });
       return () => ac.abort();
     }
-    void fetch(`${endpoint}/attempt${querySuffix}`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json", "x-portal": "student" },
-      body: JSON.stringify(usePracticeWorkflow ? workflowStartOptions() : {}),
-      signal: ac.signal,
-    })
-      .then(readCourseAttempt)
-      .then((parsed) => {
-        if (!ac.signal.aborted) {
-          const { view, ...attempt } = parsed;
-          setState({
-            kind: "ready",
-            attempt,
-            ...(view ? { latestView: view } : {}),
-          });
+
+    if (enableUnitLanding && courseId && unitId) {
+      void (async () => {
+        try {
+          const outcome = await fetchCourseUnitLanding(courseId, unitId, ac.signal);
+          if (ac.signal.aborted) return;
+          if (outcome.kind === "ok") {
+            setLandingHeading(outcome.data.title);
+            setState({ kind: "landing", landing: outcome.data });
+            return;
+          }
+          if (outcome.kind === "http_error") {
+            setState({
+              kind: "landing_error",
+              status: outcome.status,
+              code: outcome.code,
+              message: outcome.message,
+            });
+            return;
+          }
+          await openDirectAttempt(ac);
+        } catch {
+          if (!ac.signal.aborted) {
+            await openDirectAttempt(ac);
+          }
         }
-      })
-      .catch((error: unknown) => {
-        if (!ac.signal.aborted) {
-          setState({
-            kind: "error",
-            message:
-              error instanceof Error
-                ? error.message
-                : initializationFailureMessage,
-          });
-        }
-      });
+      })();
+    } else {
+      void openDirectAttempt(ac);
+    }
+
     return () => {
       refreshAbortRef.current?.abort();
       refreshAbortRef.current = null;
       ac.abort();
     };
   }, [
+    courseId,
+    enableUnitLanding,
     endpoint,
     initializationFailureMessage,
     missingIdentityMessage,
     querySuffix,
+    reloadSeq,
+    unitId,
     usePracticeWorkflow,
     validIdentity,
   ]);
+
+  async function startFromLanding(
+    action: "attempt" | "redo",
+    options?: CourseUnitStartOptionsPayload,
+    latestRunId?: string,
+  ): Promise<void> {
+    if (actionBusyRef.current) return;
+    const pageAc = pageAbortRef.current;
+    if (!pageAc || pageAc.signal.aborted) return;
+    actionBusyRef.current = true;
+    setBusy(true);
+    setActionError(null);
+    if (options) lastOptionsRef.current = options;
+    try {
+      const baseOpts = options ?? workflowStartOptions();
+      const payload =
+        action === "redo" && latestRunId
+          ? { runId: latestRunId, ...baseOpts }
+          : baseOpts;
+      const response = await fetch(actionUrl(action), {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json", "x-portal": "student" },
+        body: JSON.stringify(payload),
+        signal: pageAc.signal,
+      });
+      const parsed = await readCourseAttempt(response);
+      if (!pageAc.signal.aborted) {
+        const { view, ...attempt } = parsed;
+        setDraftBridge(null);
+        setState({
+          kind: "ready",
+          attempt,
+          ...(view ? { latestView: view } : {}),
+        });
+      }
+    } catch (error) {
+      if (!pageAc.signal.aborted) {
+        setActionError(
+          error instanceof Error ? error.message : initializationFailureMessage,
+        );
+      }
+    } finally {
+      actionBusyRef.current = false;
+      if (!pageAc.signal.aborted) setBusy(false);
+    }
+  }
 
   async function refreshAttempt(): Promise<void> {
     if (actionBusyRef.current) return;
@@ -252,13 +385,16 @@ function KernelCourseRunPage({
     setBusy(true);
     setActionError(null);
     try {
+      const workflowOpts = usePracticeWorkflow
+        ? (lastOptionsRef.current ?? workflowStartOptions())
+        : {};
       const response = await fetch(actionUrl("redo"), {
         method: "POST",
         credentials: "include",
         headers: { "content-type": "application/json", "x-portal": "student" },
         body: JSON.stringify(
           usePracticeWorkflow
-            ? { runId: attempt.runId, ...workflowStartOptions() }
+            ? { runId: attempt.runId, ...workflowOpts }
             : { runId: attempt.runId },
         ),
         signal: pageAc.signal,
@@ -294,6 +430,64 @@ function KernelCourseRunPage({
           <Skeleton className="h-44 w-full rounded-xl" />
         </div>
       );
+    case "landing_error":
+      return (
+        <CourseUnitLandingHttpErrorCard
+          status={state.status}
+          code={state.code}
+          message={state.message}
+          backTo={returnUrl}
+          backLabel={returnLabel}
+          onRetry={() => setReloadSeq((s) => s + 1)}
+        />
+      );
+    case "landing":
+      return (
+        <KernelCourseUnitLandingView
+          landing={state.landing}
+          backTo={returnUrl}
+          backLabel={returnLabel}
+          busy={busy}
+          error={actionError}
+          onStartOrContinue={(options) => {
+            void startFromLanding("attempt", options);
+          }}
+          onRedo={(options) => {
+            void (async () => {
+              const pageAc = pageAbortRef.current;
+              if (!pageAc || pageAc.signal.aborted) return;
+              lastOptionsRef.current = options;
+              try {
+                const curRes = await fetch(actionUrl("attempt"), {
+                  method: "POST",
+                  credentials: "include",
+                  headers: { "content-type": "application/json", "x-portal": "student" },
+                  body: JSON.stringify(options),
+                  signal: pageAc.signal,
+                });
+                const curAttempt = await readCourseAttempt(curRes);
+                if (pageAc.signal.aborted) return;
+                if (curAttempt.submittedAt === null) {
+                  const { view, ...attempt } = curAttempt;
+                  setState({ kind: "ready", attempt, ...(view ? { latestView: view } : {}) });
+                  return;
+                }
+                await startFromLanding("redo", options, curAttempt.runId);
+              } catch (err) {
+                if (!pageAc.signal.aborted) {
+                  setActionError(err instanceof Error ? err.message : "开始新一次失败，请重试。");
+                }
+              }
+            })();
+          }}
+          onOpenLatestSubmitted={() => {
+            void startFromLanding("attempt");
+          }}
+          onViewSubmittedAttempt={(targetAttemptId) => {
+            void navigate(`/s/attempts/${encodeURIComponent(targetAttemptId)}`);
+          }}
+        />
+      );
     case "error":
       return (
         <div className="mx-auto my-8 max-w-[680px] space-y-3 rounded-xl border border-[var(--status-danger-border)] bg-card p-6 text-sm shadow-[var(--card-shadow)]">
@@ -307,9 +501,7 @@ function KernelCourseRunPage({
       );
     case "ready": {
       const { attempt } = state;
-      const canSubmit =
-        attempt.allowedActions.submit ||
-        Boolean(draftBridge?.canSatisfyAllRequiredOnFlush);
+      const isSubmitted = attempt.submittedAt !== null;
 
       return (
         <div aria-label={sectionLabel}>
@@ -318,71 +510,39 @@ function KernelCourseRunPage({
             portal="student"
             runIdOverride={attempt.runId}
             reviewAttemptId={attempt.attemptId}
-            readOnly={attempt.submittedAt !== null}
+            readOnly={isSubmitted}
             latestServerView={state.latestView}
             onDraftBridgeChange={setDraftBridge}
-            headerTitle={heading}
+            headerTitle={landingHeading ?? heading}
             headerSubtitle={`第 ${attempt.attemptNo} 次作答`}
             backHref={returnUrl}
             backLabel={returnLabel}
-            hasFixedBottomBar
-            onCommandComplete={() => {
-              void refreshAttempt();
-            }}
-          />
-
-          <AttemptStickyActionBar
-            variant="fixed-bottom"
-            progressText={
-              <span className="flex flex-wrap items-center gap-2">
-                <span className="font-medium text-foreground">
-                  第 {attempt.attemptNo} 次作答
-                </span>
-                {attempt.submittedAt ? (
-                  <Badge variant="success" role="status">
-                    已交卷，当前为只读结果
-                  </Badge>
-                ) : (
-                  <span className="text-xs text-muted-foreground">
-                    各题保存提交后，点击右侧按钮确认整卷交卷
-                  </span>
-                )}
-              </span>
+            feedbackMode={attempt.feedbackMode}
+            isLesson={isLesson}
+            wrapWorkspace={wrapWorkspace}
+            hasFixedBottomBar={!isLesson}
+            onSubmitAttempt={
+              !isSubmitted
+                ? () => submitAttempt(attempt)
+                : undefined
             }
-            noticesSlot={
+            onRedoAttempt={
+              isSubmitted && attempt.allowedActions.redo && !busy
+                ? () => {
+                    void redoAttempt(attempt);
+                  }
+                : undefined
+            }
+            bottomNoticesSlot={
               actionError ? (
                 <p className="text-destructive" role="alert">
                   {actionError}
                 </p>
               ) : undefined
             }
-            actionsSlot={
-              <>
-                {!attempt.submittedAt ? (
-                  <Button
-                    type="button"
-                    disabled={busy || !canSubmit}
-                    onClick={() => {
-                      void submitAttempt(attempt);
-                    }}
-                  >
-                    {busy ? "正在交卷…" : "确认交卷"}
-                  </Button>
-                ) : null}
-                {attempt.submittedAt && attempt.allowedActions.redo ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={busy}
-                    onClick={() => {
-                      void redoAttempt(attempt);
-                    }}
-                  >
-                    {busy ? "正在开始…" : "再做一次"}
-                  </Button>
-                ) : null}
-              </>
-            }
+            onCommandComplete={() => {
+              void refreshAttempt();
+            }}
           />
         </div>
       );
@@ -411,6 +571,12 @@ export function KernelStudentLessonRunPage() {
     <KernelCourseRunPage
       endpoint={`/api/student/lectures/${encodeURIComponent(id ?? "")}/lesson`}
       querySuffix={querySuffix}
+      isLesson
+      wrapWorkspace={({ runId, spec, publicItems, children }) => (
+        <KernelLessonOutlineFrame runId={runId} spec={spec} publicItems={publicItems}>
+          {children}
+        </KernelLessonOutlineFrame>
+      )}
       validIdentity={Boolean(id)}
       missingIdentityMessage="缺少讲义 ID。"
       initializationFailureMessage="讲练会话初始化失败。"
@@ -426,10 +592,16 @@ export function KernelStudentLessonRunPage() {
 /** 学生端 `/s/courses/:id/units/:unitId` 课程练习运行器。 */
 export function KernelStudentCourseUnitRunPage() {
   const { id, unitId } = useParams<{ id: string; unitId: string }>();
+  const runtime = useOptionalPortalRuntime();
+  const queryClient = useContext(QueryClientContext);
+  const hasHostEnvironment = runtime !== null || queryClient !== undefined;
   const returnUrl = id ? `/s/courses/${encodeURIComponent(id)}` : "/s/courses";
   return (
     <KernelCourseRunPage
       endpoint={`/api/student/courses/${encodeURIComponent(id ?? "")}/units/${encodeURIComponent(unitId ?? "")}`}
+      courseId={id}
+      unitId={unitId}
+      enableUnitLanding={hasHostEnvironment}
       usePracticeWorkflow
       validIdentity={Boolean(id && unitId)}
       missingIdentityMessage="缺少课程或练习 ID。"

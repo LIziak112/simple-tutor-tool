@@ -1,24 +1,33 @@
 /**
- * P0-2: Route-Level Kernel Run Page (v11 Focus Cabin & Teacher Grading Desk)
- *
- * - Passes `initialView={state.data.initialView}` directly to workspace (single roundtrip!)
- * - Memoizes `publicItemMap` via `useMemo`
- * - Enters `useStudentWorkspace()` on standalone student `/s/runs/:runId` and `/p/learn/runs/:runId` routes
+ * Route-Level Kernel Run Page (Focus Cabin, Unified Result Summary & Teacher Grading Desk)
+ * - 受保护手写祖先容器：严禁引入任何位移缩放滤镜或布局隔离类。
  */
 import { KERNEL_ID_PATTERN, type ProjectedView, type RunId } from '@learning-kernel/core';
-import { OwnClassKernelClient, type RunBootstrapData, type ToolPlacementConfig } from '@ownclass/web-sdk';
+import {
+  OwnClassKernelClient,
+  type PublicRunSpec,
+  type RunBootstrapData,
+  type ToolPlacementConfig,
+} from '@ownclass/web-sdk';
 import type { TeacherAttemptDetailData } from '@tutor/contract';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { z } from 'zod';
+import { AttemptStickyActionBar } from '@/components/patterns/AttemptStickyActionBar';
 import { PageShellContainer } from '@/components/patterns/PageShellContainer';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
+import {
+  type AttemptResultFilterKey,
+  KernelAttemptResultSummary,
+  useAttemptReviewSupplementalData,
+} from './KernelAttemptResultSummary.js';
 import { KernelAttemptReviewPanel } from './KernelAttemptReviewPanel.js';
 import type { HistoricalDeadlineInfo } from './KernelAttemptTimerPill.js';
 import { KernelAttemptWorkspace, type KernelWorkspaceDraftBridge } from './KernelAttemptWorkspace.js';
+import { KernelLessonOutlineFrame } from './KernelLessonOutlineFrame.js';
 import { KernelTeacherGradingWorkspace } from './KernelTeacherGradingWorkspace.js';
 import { purgeBrowserOfflineTombstone } from './indexeddb-offline-adapter.js';
 
@@ -57,6 +66,13 @@ function isValidRunId(raw: string | undefined): raw is RunId {
   return typeof raw === 'string' && raw.length > 0 && raw.length <= 128 && KERNEL_ID_PATTERN.test(raw);
 }
 
+export interface KernelWorkspaceFrameContext {
+  readonly runId: RunId;
+  readonly spec: PublicRunSpec;
+  readonly publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>;
+  readonly children: ReactNode;
+}
+
 export interface KernelRunPageProps {
   readonly portal: 'student' | 'teacher';
   readonly baseUrl?: string | undefined;
@@ -77,6 +93,7 @@ export interface KernelRunPageProps {
   readonly onSubmitAttempt?: (() => Promise<void>) | undefined;
   readonly onRedoAttempt?: (() => void) | undefined;
   readonly isLesson?: boolean | undefined;
+  readonly wrapWorkspace?: ((ctx: KernelWorkspaceFrameContext) => ReactNode) | undefined;
   readonly resultSummarySlot?: ReactNode | undefined;
   readonly extraBottomActions?: ReactNode | undefined;
   readonly bottomNoticesSlot?: ReactNode | undefined;
@@ -104,6 +121,7 @@ export function KernelRunPage({
   onSubmitAttempt,
   onRedoAttempt,
   isLesson,
+  wrapWorkspace,
   resultSummarySlot,
   extraBottomActions,
   bottomNoticesSlot,
@@ -115,6 +133,7 @@ export function KernelRunPage({
   const rawRunId = runIdOverride ?? routeRunId;
   const [state, setState] = useState<BootstrapState>({ kind: 'loading' });
   const [activeView, setActiveView] = useState<ProjectedView | null>(null);
+  const [resultFilterKey, setResultFilterKey] = useState<AttemptResultFilterKey>('all');
   const prevReadOnlyRef = useRef(Boolean(readOnly));
   const onDraftBridgeChangeRef = useRef(onDraftBridgeChange);
   onDraftBridgeChangeRef.current = onDraftBridgeChange;
@@ -137,6 +156,10 @@ export function KernelRunPage({
       }),
     [baseUrl, portal],
   );
+
+  useEffect(() => {
+    setResultFilterKey('all');
+  }, [rawRunId, reviewAttemptId]);
 
   useEffect(() => {
     setActiveView(null);
@@ -217,6 +240,20 @@ export function KernelRunPage({
     [state],
   );
 
+  const shouldInjectResultSummary =
+    portal === 'student' &&
+    Boolean(readOnly) &&
+    Boolean(reviewAttemptId) &&
+    !isLesson &&
+    resultSummarySlot === undefined;
+
+  const reviewSupplemental = useAttemptReviewSupplementalData({
+    attemptId: reviewAttemptId,
+    publicItems: publicItemMap,
+    baseUrl,
+    enabled: shouldInjectResultSummary && state.kind === 'ready',
+  });
+
   switch (state.kind) {
     case 'loading':
       return portal === 'teacher' ? (
@@ -228,11 +265,25 @@ export function KernelRunPage({
           </div>
         </PageShellContainer>
       ) : (
-        <div className="mx-auto max-w-[880px] space-y-4 py-8" role="status">
-          <p className="text-sm text-muted-foreground">正在打开练习内容…</p>
-          <Skeleton className="h-36 w-full rounded-xl" />
-          <Skeleton className="h-44 w-full rounded-xl" />
-        </div>
+        <>
+          <div className="mx-auto max-w-[880px] space-y-4 py-8" role="status">
+            <p className="text-sm text-muted-foreground">正在打开练习内容…</p>
+            <Skeleton className="h-36 w-full rounded-xl" />
+            <Skeleton className="h-44 w-full rounded-xl" />
+          </div>
+          {readOnly && onRedoAttempt ? (
+            <AttemptStickyActionBar
+              variant="fixed-bottom"
+              progressText={<span role="status" className="font-medium text-foreground">已交卷，当前为只读结果</span>}
+              noticesSlot={bottomNoticesSlot}
+              actionsSlot={
+                <Button type="button" variant="outline" onClick={onRedoAttempt}>
+                  再做一次
+                </Button>
+              }
+            />
+          ) : null}
+        </>
       );
     case 'error':
       return portal === 'teacher' ? (
@@ -275,8 +326,26 @@ export function KernelRunPage({
         );
       }
       const effectiveView = activeView ?? latestServerView ?? state.data.initialView;
-      const showBottomClearance = hasFixedBottomBar ?? !isLesson;
-      return (
+      const showBottomClearance = isLesson ? false : (hasFixedBottomBar ?? true);
+      const effectiveResultSummary = shouldInjectResultSummary ? (
+        <KernelAttemptResultSummary
+          spec={state.data.spec}
+          publicItems={publicItemMap}
+          view={effectiveView}
+          supplemental={reviewSupplemental}
+          activeFilter={resultFilterKey}
+          onFilterChange={setResultFilterKey}
+          headerTitle={headerTitle}
+          startedAt={startedAt}
+          baseUrl={baseUrl}
+          onRedoAttempt={onRedoAttempt}
+          redoLabel="再练一遍"
+        />
+      ) : (
+        resultSummarySlot
+      );
+
+      const workspaceBody = (
         <div className={showBottomClearance ? 'pb-24' : 'pb-10'}>
           <KernelAttemptWorkspace
             runId={state.data.runId}
@@ -306,7 +375,9 @@ export function KernelRunPage({
             startedAt={startedAt}
             feedbackMode={feedbackMode}
             isLesson={isLesson}
-            resultSummarySlot={resultSummarySlot}
+            resultSummarySlot={effectiveResultSummary}
+            resultFilterKey={resultFilterKey}
+            reviewSupplemental={reviewSupplemental}
             onSubmitAttempt={onSubmitAttempt}
             onRedoAttempt={onRedoAttempt}
             extraBottomActions={extraBottomActions}
@@ -324,6 +395,31 @@ export function KernelRunPage({
           ) : null}
         </div>
       );
+
+      if (wrapWorkspace) {
+        return (
+          <>
+            {wrapWorkspace({
+              runId: state.data.runId,
+              spec: state.data.spec,
+              publicItems: publicItemMap,
+              children: workspaceBody,
+            })}
+          </>
+        );
+      }
+      if (isLesson) {
+        return (
+          <KernelLessonOutlineFrame
+            runId={state.data.runId}
+            spec={state.data.spec}
+            publicItems={publicItemMap}
+          >
+            {workspaceBody}
+          </KernelLessonOutlineFrame>
+        );
+      }
+      return workspaceBody;
     }
     default: {
       const _exhaustive: never = state;

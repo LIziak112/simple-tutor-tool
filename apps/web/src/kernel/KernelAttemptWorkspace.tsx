@@ -16,16 +16,22 @@ import { z } from 'zod';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import { QuestionPillStrip } from '@/components/patterns/QuestionPillStrip';
 import { SelectionTutorPopover } from '@/components/patterns/SelectionTutorPopover';
+import { Button } from '@/components/ui/button';
 import {
   updateWorkspacePracticePreference, useExtendedPracticePreference,
 } from '@/features/practice-prefs/practice-preference-store';
 import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
 import {
-  type AnswerCardDraftSnapshot, buildQuestionStatusItems, hasNonBlankNodeDelivery,
-  KernelAttemptAnswerCard, nodeHasEffectiveAnswer, QuestionQuickFlagBar,
+  type AnswerCardDraftSnapshot, type AnswerCardQuestionItem, buildQuestionStatusItems,
+  hasNonBlankNodeDelivery, KernelAttemptAnswerCard, nodeHasEffectiveAnswer, QuestionQuickFlagBar,
 } from './KernelAttemptAnswerCard.js';
 import { KernelAttemptBottomBar, type PostFlushInspectionResult } from './KernelAttemptBottomBar.js';
+import type { AttemptResultFilterKey, AttemptReviewSupplementalState } from './KernelAttemptResultSummary.js';
 import { type HistoricalDeadlineInfo, KernelAttemptTimerPill } from './KernelAttemptTimerPill.js';
+import {
+  KernelReviewWorkspaceContext,
+  type KernelReviewWorkspaceContextValue,
+} from './KernelCorrectionWorkspace.js';
 import { useSafeLocationSearch } from './KernelFormalQuestionAiSection.js';
 import type { KernelInkDoc } from './KernelInkPad.js';
 import { KernelMaterialSegmentSection, useMaterialInkControllers } from './KernelMaterialSplitSection.js';
@@ -82,6 +88,8 @@ export interface KernelAttemptWorkspaceProps {
   readonly feedbackMode?: 'per_question' | 'after_attempt' | undefined;
   readonly isLesson?: boolean | undefined;
   readonly resultSummarySlot?: ReactNode | undefined;
+  readonly resultFilterKey?: AttemptResultFilterKey | undefined;
+  readonly reviewSupplemental?: AttemptReviewSupplementalState | undefined;
   readonly onSubmitAttempt?: (() => Promise<void>) | undefined;
   readonly onRedoAttempt?: (() => void) | undefined;
   readonly extraBottomActions?: ReactNode | undefined;
@@ -143,6 +151,19 @@ function isFocusedNodeWritable(focusedSpec: PublicRunSpec['nodes'][number] | und
   return Boolean(nv && (nv.allowedCommands.includes('submit_delivery') || nv.allowedCommands.includes('amend_delivery')));
 }
 
+function matchesReviewFilter(
+  filterKey: AttemptResultFilterKey, nodeId: string, cardItem: AnswerCardQuestionItem | undefined,
+  unsureSet: ReadonlySet<string>, supplemental: AttemptReviewSupplementalState | undefined,
+): boolean {
+  switch (filterKey) {
+    case 'all': return true;
+    case 'wrong': return cardItem?.outcome === 'incorrect';
+    case 'pending': return cardItem?.outcome === 'pending';
+    case 'unsure': return unsureSet.has(nodeId) || Boolean(supplemental?.unsureFromFacts.has(nodeId));
+    case 'corrected': return Boolean(supplemental?.correctedNodeIds.has(nodeId));
+  }
+}
+
 export function KernelAttemptWorkspace(props: KernelAttemptWorkspaceProps) {
   const contextIdentity = JSON.stringify([
     props.namespaceId, props.principalId, props.authContextEpoch ?? 1, props.runId,
@@ -169,6 +190,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const [activeNodeId, setActiveNodeId] = useState<NodeId | undefined>(() => p.spec.nodes[0]?.nodeId);
   const [answerCardOpen, setAnswerCardOpen] = useState(false);
   const [externalSubmitSeq, setExternalSubmitSeq] = useState(0);
+  const [lessonSubmitting, setLessonSubmitting] = useState(false);
   const [quotedExcerpt, setQuotedExcerpt] = useState<{ readonly nodeId: NodeId; readonly text: string } | null>(null);
   const [companionDrafts, setCompanionDrafts] = useState<Record<string, { readonly text: string; readonly seq: number }>>({});
   const companionSeqRef = useRef(0);
@@ -322,6 +344,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   }, p.localScope ?? p.runId);
 
   const nodeIds = useMemo(() => p.spec.nodes.map((n) => n.nodeId), [p.spec.nodes]);
+  const questionNoByNodeId = useMemo(() => new Map(p.spec.nodes.map((n, idx) => [n.nodeId, idx + 1] as const)), [p.spec.nodes]);
   const focusedSpec = p.spec.nodes.find((n) => n.nodeId === activeNodeId) ?? p.spec.nodes[0];
   const focusedIdx = focusedSpec ? p.spec.nodes.findIndex((n) => n.nodeId === focusedSpec.nodeId) : 0;
   const lazyMount = useLazyQuestionMount(nodeIds, focusedSpec?.nodeId, dirtyNodeIds, layoutMode);
@@ -348,6 +371,14 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const registeredToolIds = useMemo(() => SHARED_TOOL_REGISTRY.listAll().map((t) => t.toolId), []);
   const effectivePlacement = useMemo(() => buildToolPlacement(p.toolPlacement, toolMode, registeredToolIds), [registeredToolIds, toolMode, p.toolPlacement]);
 
+  const reviewContextValue = useMemo<KernelReviewWorkspaceContextValue>(() => ({
+    runId: p.runId, reviewAttemptId: p.reviewAttemptId, baseUrl: p.baseUrl ?? '', readOnly, questionNoByNodeId,
+    reviewFactByNodeId: p.reviewSupplemental?.reviewFactByNodeId ?? new Map(),
+    rubricByNodeId: p.reviewSupplemental?.rubricByNodeId ?? new Map(),
+    onCorrectionSaved: (nid, note) => p.reviewSupplemental?.updateCorrectionNote(nid, note),
+    onRubricUpdated: (nid, rev) => p.reviewSupplemental?.updateRubricReview(nid, rev),
+  }), [p.baseUrl, p.reviewAttemptId, p.reviewSupplemental, p.runId, questionNoByNodeId, readOnly]);
+
   if (!readOnly && (drafts.draftReceipt === 'loading' || drafts.draftReceipt === 'read_error')) {
     return <div role="status" className="mx-auto max-w-3xl p-8 text-sm">{drafts.draftReceipt === 'loading' ? '正在读取本机草稿…' : <button type="button" onClick={drafts.retryDraftRead}>本机草稿读取失败 · 重试</button>}</div>;
   }
@@ -357,6 +388,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
 
   const view = projection.view;
   const { pills, cards } = buildQuestionStatusItems(p.spec, view, p.publicItems, drafts, focusedSpec?.nodeId, readOnly, flags.flagged, flags.unsure, layoutMode);
+  const cardByNodeId = new Map(cards.map((c) => [c.nodeId, c]));
   const answeredCount = cards.filter((c) => c.answered).length;
   const submittedCount = cards.filter((c) => c.submitted).length;
   const unansweredCount = cards.length - answeredCount;
@@ -391,116 +423,155 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     onSaveOrderingReview: submission.saveOrderingReview, onSubmitOrAmendNode: submission.handleSubmitOrAmendNode, onRequestHint: submission.handleRequestHint,
   };
 
+  const activeResultFilter = readOnly && !isLesson ? (p.resultFilterKey ?? 'all') : 'all';
   const rawSegments = groupNodeSegments(p.spec.nodes, p.publicItems);
-  const visibleSegments = layoutMode === 'single' && focusedSpec
+  const layoutSegments = layoutMode === 'single' && focusedSpec && activeResultFilter === 'all'
     ? rawSegments.map((seg) => ({ ...seg, items: seg.items.filter((item) => item.nodeSpec.nodeId === focusedSpec.nodeId) })).filter((seg) => seg.items.length > 0)
     : rawSegments;
+  const visibleSegments = activeResultFilter === 'all'
+    ? layoutSegments
+    : layoutSegments.map((seg) => ({
+        ...seg,
+        items: seg.items.filter((item) => matchesReviewFilter(activeResultFilter, item.nodeSpec.nodeId, cardByNodeId.get(item.nodeSpec.nodeId), flags.unsure, p.reviewSupplemental)),
+      })).filter((seg) => seg.items.length > 0);
 
   return (
-    <div data-slot="kernel-attempt-workspace" data-keyboard-open={keyboardOpen ? 'true' : undefined} className="group/workspace space-y-6">
-      {drafts.draftReceipt === 'write_error' ? <button type="button" onClick={drafts.retryLocalDraftWrites} className="max-md:min-h-11 pointer-coarse:min-h-11 text-sm underline">重试保存草稿</button> : null}
+    <KernelReviewWorkspaceContext.Provider value={reviewContextValue}>
+      <div data-slot="kernel-attempt-workspace" data-keyboard-open={keyboardOpen ? 'true' : undefined} className="group/workspace space-y-6">
+        {drafts.draftReceipt === 'write_error' ? <button type="button" onClick={drafts.retryLocalDraftWrites} className="max-md:min-h-11 pointer-coarse:min-h-11 text-sm underline">重试保存草稿</button> : null}
 
-      <FocusCabinHeader
-        title={p.headerTitle ?? '专注练习'}
-        subtitle={<>{p.headerSubtitle ? <span>{p.headerSubtitle} · </span> : null}<span>已提交 {submittedCount} / {p.spec.nodes.length} 题</span>{view.summary ? <span className="font-medium text-foreground">· 答对 {view.summary.numerator} / {view.summary.denominator}</span> : null}</>}
-        backHref={p.backHref ?? '/s/home'} backLabel={p.backLabel ?? '返回首页'}
-        saveStatus={resolveWorkspaceSaveIndicator(readOnly, submission.pendingKeys.size > 0, drafts.draftReceipt)}
-        timerSlot={!isLesson ? <KernelAttemptTimerPill effectiveDeadline={view.effectiveDeadline} historicalDeadline={p.historicalDeadline} startedAt={p.startedAt} readOnly={readOnly} compactHidden={toolMode === 'hidden'} onExpireAutoSubmit={p.onSubmitAttempt ? () => void sealBlankNodesAndSubmit() : undefined} /> : undefined}
-        layoutMode={!isLesson ? layoutMode : undefined}
-        onLayoutModeChange={!isLesson ? (next) => { setSessionLayout(next); updateWorkspacePracticePreference({ layout: next }); } : undefined}
-        onOpenAnswerCard={!isLesson ? () => setAnswerCardOpen((v) => !v) : undefined}
-        answerCardOpen={!isLesson ? answerCardOpen : undefined}
-        answerCardBadgeCount={!isLesson && !readOnly ? unansweredCount : undefined}
-        centerSlot={<QuestionPillStrip items={pills} onSelect={(id) => selectAndFocusNode(id as NodeId)} />}
-        actionsSlot={
-          <div className="flex flex-wrap items-center gap-1.5">
-            <div role="group" aria-label="工具栏位置" className="hidden items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5 text-[11px] sm:inline-flex">
-              {TOOL_MODE_OPTIONS.map(([mode, label]) => (
-                <button key={mode} type="button" aria-pressed={toolMode === mode} onClick={() => { setToolMode(mode); if (mode === 'hidden') toolController.resetAll(); }}
-                  className={`max-md:min-h-11 pointer-coarse:min-h-11 rounded-md px-2 py-1 font-medium transition-colors ${toolMode === mode ? 'bg-card text-foreground shadow-2xs' : 'text-muted-foreground hover:text-foreground'}`}>{label}</button>
-              ))}
+        <FocusCabinHeader
+          title={p.headerTitle ?? '专注练习'}
+          subtitle={<>{p.headerSubtitle ? <><span>{p.headerSubtitle}</span><span aria-hidden="true"> · </span></> : null}<span>已提交 {submittedCount} / {p.spec.nodes.length} 题</span>{view.summary ? <span className="font-medium text-foreground">· 答对 {view.summary.numerator} / {view.summary.denominator}</span> : null}</>}
+          backHref={p.backHref ?? '/s/home'} backLabel={p.backLabel ?? '返回首页'}
+          saveStatus={resolveWorkspaceSaveIndicator(readOnly, submission.pendingKeys.size > 0, drafts.draftReceipt)}
+          timerSlot={!isLesson ? <KernelAttemptTimerPill effectiveDeadline={view.effectiveDeadline} historicalDeadline={p.historicalDeadline} startedAt={p.startedAt} readOnly={readOnly} compactHidden={toolMode === 'hidden'} onExpireAutoSubmit={p.onSubmitAttempt ? () => void sealBlankNodesAndSubmit() : undefined} /> : undefined}
+          layoutMode={!isLesson ? layoutMode : undefined}
+          onLayoutModeChange={!isLesson ? (next) => { setSessionLayout(next); updateWorkspacePracticePreference({ layout: next }); } : undefined}
+          onOpenAnswerCard={!isLesson ? () => setAnswerCardOpen((v) => !v) : undefined}
+          answerCardOpen={!isLesson ? answerCardOpen : undefined}
+          answerCardBadgeCount={!isLesson && !readOnly ? unansweredCount : undefined}
+          centerSlot={!isLesson ? <QuestionPillStrip items={pills} onSelect={(id) => selectAndFocusNode(id as NodeId)} /> : undefined}
+          actionsSlot={
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div role="group" aria-label="工具栏位置" className="hidden items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5 text-[11px] sm:inline-flex">
+                {TOOL_MODE_OPTIONS.map(([mode, label]) => (
+                  <button key={mode} type="button" aria-pressed={toolMode === mode} onClick={() => { setToolMode(mode); if (mode === 'hidden') toolController.resetAll(); }}
+                    className={`max-md:min-h-11 pointer-coarse:min-h-11 rounded-md px-2 py-1 font-medium transition-colors ${toolMode === mode ? 'bg-card text-foreground shadow-2xs' : 'text-muted-foreground hover:text-foreground'}`}>{label}</button>
+                ))}
+              </div>
+              <ToolMountHost<KernelToolExtra> mount="page-header" registry={SHARED_TOOL_REGISTRY} controller={toolController} placement={effectivePlacement} context={pageHeaderContext} extra={pageHeaderExtra} />
             </div>
-            <ToolMountHost<KernelToolExtra> mount="page-header" registry={SHARED_TOOL_REGISTRY} controller={toolController} placement={effectivePlacement} context={pageHeaderContext} extra={pageHeaderExtra} />
-          </div>
-        }
-        className="-mx-3 sm:-mx-6"
-      />
+          }
+          className="-mx-3 sm:-mx-6"
+        />
 
-      {p.resultSummarySlot ? <div className="mx-auto max-w-[880px]">{p.resultSummarySlot}</div> : null}
+        {p.resultSummarySlot ? <div className="mx-auto max-w-[880px]">{p.resultSummarySlot}</div> : null}
 
-      <main ref={mainColumnRef} className="space-y-6">
-        {quotedExcerpt ? (
-          <div role="region" aria-label="题面摘录提示" className="mx-auto flex max-w-[880px] flex-wrap items-start justify-between gap-3 rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-4 py-3 text-xs leading-relaxed">
-            <div className="min-w-0 flex-1 space-y-1">
-              <p className="font-semibold text-[var(--status-info-fg)]">已摘录题面片段（可对照下方提示或手写演算）</p>
-              <blockquote className="border-l-2 border-[var(--status-info-border)] pl-2.5 text-muted-foreground">{quotedExcerpt.text}</blockquote>
+        <main ref={mainColumnRef} className="space-y-6">
+          {quotedExcerpt ? (
+            <div role="region" aria-label="题面摘录提示" className="mx-auto flex max-w-[880px] flex-wrap items-start justify-between gap-3 rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-4 py-3 text-xs leading-relaxed">
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="font-semibold text-[var(--status-info-fg)]">已摘录题面片段（可对照下方提示或手写演算）</p>
+                <blockquote className="border-l-2 border-[var(--status-info-border)] pl-2.5 text-muted-foreground">{quotedExcerpt.text}</blockquote>
+              </div>
+              <button type="button" onClick={() => setQuotedExcerpt(null)} className="min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-2.5 text-xs text-muted-foreground hover:text-foreground">收起摘录</button>
             </div>
-            <button type="button" onClick={() => setQuotedExcerpt(null)} className="min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-2.5 text-xs text-muted-foreground hover:text-foreground">收起摘录</button>
-          </div>
-        ) : null}
-        {submission.errorMsg ? <div role="alert" className="mx-auto max-w-[880px] rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-4 py-3 text-xs font-medium text-[var(--status-danger-fg)]">{submission.errorMsg}</div> : null}
+          ) : null}
+          {submission.errorMsg ? <div role="alert" className="mx-auto max-w-[880px] rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-4 py-3 text-xs font-medium text-[var(--status-danger-fg)]">{submission.errorMsg}</div> : null}
 
-        {visibleSegments.map((seg, segIdx) => (
-          <KernelMaterialSegmentSection
-            key={seg.materialRefs.length === 0 ? (seg.items[0]?.nodeSpec.nodeId ?? `solo-${segIdx}`) : `mat-seg-${seg.items[0]?.nodeSpec.nodeId ?? segIdx}`}
-            seg={seg} publicItems={p.publicItems} readOnly={readOnly} toolMode={toolMode}
-            materialInkControllers={materialInkControllers} toolController={toolController}
-            renderQuestionCard={(entry, inMaterialSplit) => {
-              const nid = entry.nodeSpec.nodeId;
-              if (!lazyMount.isNodeMounted(nid)) {
-                return <div key={nid} id={`node-${nid}`} ref={lazyMount.observeNodeSlot(nid)} data-lazy-placeholder={nid} className={`min-h-[220px] rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-xs text-muted-foreground ${inMaterialSplit ? 'w-full' : 'mx-auto w-full max-w-[880px]'}`}>第 {entry.idx + 1} 题加载中…</div>;
-              }
-              return (
-                <div key={nid} ref={lazyMount.isLazyEnabled ? lazyMount.observeNodeSlot(nid) : undefined} className="space-y-2">
-                  {!isLesson ? <QuestionQuickFlagBar idx={entry.idx} total={p.spec.nodes.length} singleMode={layoutMode === 'single'} inMaterialSplit={inMaterialSplit} readOnly={readOnly} flagged={flags.flagged.has(nid)} unsure={flags.unsure.has(nid)} onToggleFlagged={() => flags.toggleFlagged(nid)} onToggleUnsure={() => flags.toggleUnsure(nid)} /> : null}
-                  <KernelQuestionNodeCard entry={entry} inMaterialSplit={inMaterialSplit} shared={shared} />
-                </div>
-              );
+          {visibleSegments.length === 0 ? (
+            <div className="mx-auto max-w-[880px] rounded-xl border border-dashed border-[var(--border-subtle)] bg-card px-6 py-10 text-center text-sm text-muted-foreground">当前筛选条件下没有对应题目</div>
+          ) : (
+            visibleSegments.map((seg, segIdx) => (
+              <KernelMaterialSegmentSection
+                key={seg.materialRefs.length === 0 ? (seg.items[0]?.nodeSpec.nodeId ?? `solo-${segIdx}`) : `mat-seg-${seg.items[0]?.nodeSpec.nodeId ?? segIdx}`}
+                seg={seg} publicItems={p.publicItems} readOnly={readOnly} toolMode={toolMode}
+                materialInkControllers={materialInkControllers} toolController={toolController}
+                renderQuestionCard={(entry, inMaterialSplit) => {
+                  const nid = entry.nodeSpec.nodeId;
+                  if (activeResultFilter === 'all' && !lazyMount.isNodeMounted(nid)) {
+                    return <div key={nid} id={`node-${nid}`} ref={lazyMount.observeNodeSlot(nid)} data-lazy-placeholder={nid} className={`min-h-[220px] rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-xs text-muted-foreground ${inMaterialSplit ? 'w-full' : 'mx-auto w-full max-w-[880px]'}`}>第 {entry.idx + 1} 题加载中…</div>;
+                  }
+                  const nodeFlagged = flags.flagged.has(nid);
+                  const nodeUnsure = flags.unsure.has(nid);
+                  return (
+                    <div key={nid} ref={lazyMount.isLazyEnabled && activeResultFilter === 'all' ? lazyMount.observeNodeSlot(nid) : undefined} className="space-y-2">
+                      {!isLesson && layoutMode === 'list' ? (
+                        <QuestionQuickFlagBar idx={entry.idx} total={p.spec.nodes.length} singleMode={false} inMaterialSplit={inMaterialSplit} readOnly={readOnly} flagged={nodeFlagged} unsure={nodeUnsure} onToggleFlagged={() => flags.toggleFlagged(nid)} onToggleUnsure={() => flags.toggleUnsure(nid)} />
+                      ) : null}
+                      <KernelQuestionNodeCard
+                        entry={entry} inMaterialSplit={inMaterialSplit} shared={shared}
+                        isFlagged={!isLesson ? nodeFlagged : undefined} isUnsure={!isLesson ? nodeUnsure : undefined}
+                        onToggleFlagged={!isLesson && !readOnly ? () => flags.toggleFlagged(nid) : undefined}
+                        onToggleUnsure={!isLesson ? () => flags.toggleUnsure(nid) : undefined}
+                      />
+                    </div>
+                  );
+                }}
+              />
+            ))
+          )}
+
+          {isLesson && (p.onSubmitAttempt || readOnly || p.bottomNoticesSlot) ? (
+            <div data-slot="lesson-inline-completion" className="mx-auto flex max-w-[880px] flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-card px-5 py-4 text-sm shadow-[var(--card-shadow)]">
+              <div className="space-y-1">
+                {readOnly ? <span role="status" className="font-medium text-foreground">已交卷，当前为只读结果</span> : <span className="text-xs text-muted-foreground">阅读完本节讲义并完成随堂练习后，点击右侧按钮保存本轮讲练记录</span>}
+                {p.bottomNoticesSlot}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {!readOnly && p.onSubmitAttempt ? (
+                  <Button type="button" disabled={lessonSubmitting} className="min-h-11 px-4 font-semibold" onClick={() => { if (lessonSubmitting) return; setLessonSubmitting(true); void sealBlankNodesAndSubmit().finally(() => setLessonSubmitting(false)); }}>
+                    {lessonSubmitting ? '正在交卷…' : '确认交卷'}
+                  </Button>
+                ) : null}
+                {readOnly && p.onRedoAttempt ? <Button type="button" variant="outline" className="min-h-11 px-4" onClick={p.onRedoAttempt}>再做一次</Button> : null}
+              </div>
+            </div>
+          ) : null}
+
+          <SelectionTutorPopover
+            containerRef={mainColumnRef} disabled={false}
+            allowAskTutor={toolMode !== 'hidden' && effectivePlacement['ownclass.ai_companion']?.enabled !== false}
+            onAskTutor={({ selectedText, questionId }) => {
+              const targetNode = questionId && KERNEL_ID_PATTERN.test(questionId) ? (questionId as NodeId) : (activeNodeId ?? p.spec.nodes[0]?.nodeId);
+              if (!targetNode) return;
+              selectAndFocusNode(targetNode); setQuotedExcerpt({ nodeId: targetNode, text: selectedText });
+              companionSeqRef.current += 1;
+              setCompanionDrafts((prev) => ({ ...prev, [targetNode]: { text: `> ${selectedText.slice(0, 280)}\n\n针对这段题面内容，我想请教：`, seq: companionSeqRef.current } }));
+              toolController.activate(targetNode, 'ownclass.ai_companion');
             }}
           />
-        ))}
+        </main>
 
-        <SelectionTutorPopover
-          containerRef={mainColumnRef} disabled={false}
-          allowAskTutor={toolMode !== 'hidden' && effectivePlacement['ownclass.ai_companion']?.enabled !== false}
-          onAskTutor={({ selectedText, questionId }) => {
-            const targetNode = questionId && KERNEL_ID_PATTERN.test(questionId) ? (questionId as NodeId) : (activeNodeId ?? p.spec.nodes[0]?.nodeId);
-            if (!targetNode) return;
-            selectAndFocusNode(targetNode); setQuotedExcerpt({ nodeId: targetNode, text: selectedText });
-            companionSeqRef.current += 1;
-            setCompanionDrafts((prev) => ({ ...prev, [targetNode]: { text: `> ${selectedText.slice(0, 280)}\n\n针对这段题面内容，我想请教：`, seq: companionSeqRef.current } }));
-            toolController.activate(targetNode, 'ownclass.ai_companion');
-          }}
-        />
-      </main>
-
-      {!isLesson ? (
-        <>
-          <KernelAttemptAnswerCard
-            open={answerCardOpen} onClose={() => setAnswerCardOpen(false)} items={cards} readOnly={readOnly}
-            onSelectQuestion={(id) => selectAndFocusNode(id as NodeId)} onJumpNextUnanswered={jumpNextUnanswered}
-            onRequestSubmit={!readOnly && p.onSubmitAttempt ? () => setExternalSubmitSeq((s) => s + 1) : undefined}
-            autoNextOnChoice={extendedPref.autoNextOnChoice} onToggleAutoNextOnChoice={(next) => updateWorkspacePracticePreference({ autoNextOnChoice: next })}
-            keyboardShortcuts={extendedPref.keyboardShortcuts} onToggleKeyboardShortcuts={(next) => updateWorkspacePracticePreference({ keyboardShortcuts: next })}
-          />
-          <KernelAttemptBottomBar
-            layoutMode={layoutMode} readOnly={readOnly} totalCount={p.spec.nodes.length}
-            answeredCount={answeredCount} submittedCount={submittedCount} unansweredCount={unansweredCount} flaggedCount={flags.flagged.size}
-            showSubmittedProgress={isPerQuestionMode || submittedCount > 0} activeIndex={Math.max(0, focusedIdx)}
-            answerCardOpen={answerCardOpen} onToggleAnswerCard={() => setAnswerCardOpen((v) => !v)}
-            onPrevQuestion={() => { const prev = p.spec.nodes[focusedIdx - 1]; if (prev) selectAndFocusNode(prev.nodeId); }}
-            onNextQuestion={() => { const next = p.spec.nodes[focusedIdx + 1]; if (next) selectAndFocusNode(next.nodeId); }}
-            onJumpNextUnanswered={jumpNextUnanswered} showPerQuestionSubmit={isPerQuestionMode}
-            canSubmitCurrentNode={Boolean(focusedSpec && focusedWritable)}
-            isCurrentNodeSubmitting={Boolean(focusedSpec && submission.pendingKeys.has(`submit:${focusedSpec.nodeId}`))}
-            onSubmitCurrentNode={() => { if (focusedSpec) void submission.handleSubmitOrAmendNode(focusedSpec); }}
-            onFlushDirtyNodes={() => flushUnsubmittedDraftsRef.current()} onInspectPostFlushState={inspectPostFlushState}
-            onSealBlankNodesAndSubmit={p.onSubmitAttempt ? sealBlankNodesAndSubmit : undefined}
-            onRedoAttempt={p.onRedoAttempt} extraBottomActions={p.extraBottomActions}
-            noticesSlot={p.bottomNoticesSlot} externalSubmitRequestSeq={externalSubmitSeq}
-          />
-        </>
-      ) : null}
-    </div>
+        {!isLesson ? (
+          <>
+            <KernelAttemptAnswerCard
+              open={answerCardOpen} onClose={() => setAnswerCardOpen(false)} items={cards} readOnly={readOnly}
+              onSelectQuestion={(id) => selectAndFocusNode(id as NodeId)} onJumpNextUnanswered={jumpNextUnanswered}
+              onRequestSubmit={!readOnly && p.onSubmitAttempt ? () => setExternalSubmitSeq((s) => s + 1) : undefined}
+              autoNextOnChoice={extendedPref.autoNextOnChoice} onToggleAutoNextOnChoice={(next) => updateWorkspacePracticePreference({ autoNextOnChoice: next })}
+              keyboardShortcuts={extendedPref.keyboardShortcuts} onToggleKeyboardShortcuts={(next) => updateWorkspacePracticePreference({ keyboardShortcuts: next })}
+            />
+            <KernelAttemptBottomBar
+              layoutMode={layoutMode} readOnly={readOnly} totalCount={p.spec.nodes.length}
+              answeredCount={answeredCount} submittedCount={submittedCount} unansweredCount={unansweredCount} flaggedCount={flags.flagged.size}
+              showSubmittedProgress={isPerQuestionMode || submittedCount > 0} activeIndex={Math.max(0, focusedIdx)}
+              answerCardOpen={answerCardOpen} onToggleAnswerCard={() => setAnswerCardOpen((v) => !v)}
+              onPrevQuestion={() => { const prev = p.spec.nodes[focusedIdx - 1]; if (prev) selectAndFocusNode(prev.nodeId); }}
+              onNextQuestion={() => { const next = p.spec.nodes[focusedIdx + 1]; if (next) selectAndFocusNode(next.nodeId); }}
+              onJumpNextUnanswered={jumpNextUnanswered} showPerQuestionSubmit={isPerQuestionMode}
+              canSubmitCurrentNode={Boolean(focusedSpec && focusedWritable)}
+              isCurrentNodeSubmitting={Boolean(focusedSpec && submission.pendingKeys.has(`submit:${focusedSpec.nodeId}`))}
+              onSubmitCurrentNode={() => { if (focusedSpec) void submission.handleSubmitOrAmendNode(focusedSpec); }}
+              onFlushDirtyNodes={() => flushUnsubmittedDraftsRef.current()} onInspectPostFlushState={inspectPostFlushState}
+              onSealBlankNodesAndSubmit={p.onSubmitAttempt ? sealBlankNodesAndSubmit : undefined}
+              onRedoAttempt={p.onRedoAttempt} extraBottomActions={p.extraBottomActions}
+              noticesSlot={p.bottomNoticesSlot} externalSubmitRequestSeq={externalSubmitSeq}
+            />
+          </>
+        ) : null}
+      </div>
+    </KernelReviewWorkspaceContext.Provider>
   );
 }
