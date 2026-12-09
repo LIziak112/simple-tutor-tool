@@ -1,9 +1,12 @@
+import type { ActorContext, ActorOpaqueId } from '@learning-kernel/core';
+import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
 import { aiAttemptReviewMcpClaimViewSchema, aiMcpSubmitReplyRequestSchema, MEMO_MCP_MEDIA_MAX_BYTES, memoAgentCreateSchema, memoSchema, reportCreateRequestSchema } from '@tutor/contract';
 import { buildTeacherAttemptCards, buildTeacherAttemptDetail } from './contract-dto-builders.js';
 import { publicStudentId } from './host-crypto-primitives.js';
+import { syncRubricOpinionFromAiTranscript } from './host-rubric-reviews.js';
 import { readStudentLearning, studentNotebookQuestion, type AuthorizeLearningRead } from './student-learning-reads.js';
 import { resolveMcpIdentity, type McpIdentity, type McpEndpoint } from './mcp-auth.js';
 import { ReportError, type ReportService } from './report-service.js';
@@ -30,6 +33,8 @@ type MountMcpRoutesDeps = McpWriteDeps & {
   readonly memoMedia: MemoMediaService;
   readonly authorizeLearningRead: AuthorizeLearningRead;
   readonly isMaintenanceBusy: () => boolean;
+  readonly cognitiveStore?: SqliteCognitiveStore;
+  readonly resolveActorOpaqueId?: (actor: ActorContext) => ActorOpaqueId;
 }
 const pageSchema = { limit: z.number().int().min(1).max(100).default(30), offset: z.number().int().min(0).max(100000).default(0) };
 const readAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -185,7 +190,18 @@ function createServer(deps: MountMcpRoutesDeps, identity: McpIdentity) {
       inputSchema: aiMcpSubmitReplyRequestSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     }, input => guarded(async () => {
       if (!identity.connectionId) throw new McpReadError('缺少授权连接。');
-      return { ...await deps.formalAiTasks.submitMcpReply(actor, input, identity.connectionId) };
+      const submitted = await deps.formalAiTasks.submitMcpReply(actor, input, identity.connectionId);
+      if (deps.cognitiveStore) {
+        syncRubricOpinionFromAiTranscript({
+          db: deps.getDb(),
+          cognitiveStore: deps.cognitiveStore,
+          namespaceId: actor.namespaceId,
+          learnerOpaqueId: deps.resolveActorOpaqueId?.(actor),
+          taskId: submitted.task.id,
+          nowIso: deps.clock.nowIso(),
+        });
+      }
+      return { ...submitted };
     }));
   }
   registerMcpAttemptReviewTools(server, deps, identity);

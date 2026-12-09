@@ -17,6 +17,7 @@ import { randomUuid } from '@/lib/uuid';
 
 const LEVELS = [1, 2, 3, 4] as const;
 const STUDENT_HEADERS = { 'x-portal': 'student' } as const;
+const RUBRIC_POLL_INTERVAL_MS = 2500;
 const rubricMapEnvelopeSchema = z.record(z.string(), rubricReviewSchema);
 
 export interface KernelRubricReviewSectionProps {
@@ -43,9 +44,19 @@ function buildInitialLevelMap(rubric: Rubric, review: RubricReview, source: 'sel
   return map;
 }
 
+export function buildRubricOpinionQuestionPrompt(rubric: Rubric): string {
+  const itemsLabel = rubric.items.map((item) => `${item.id}(${item.title})`).join('、');
+  return [
+    `请结合我的作答与本题公开量表（量表项：${itemsLabel}）逐项给出 1–4 档评定意见及原文依据。`,
+    '请在回复末尾附独占一行的 ```rubric-opinion 围栏代码块（闭合 ``` 亦独占一行），严格按以下 JSON 结构输出：',
+    '{"ratings":[{"id":"量表项id","level":3,"evidence":"对应原文依据"}],"note":"整体评语"}',
+  ].join('\n');
+}
+
 export function KernelRubricReviewSection({
   attemptId, nodeId, questionId, rubric, initialReview, baseUrl = '', onReviewUpdated,
 }: KernelRubricReviewSectionProps) {
+  const targetQuestionId = nodeId || questionId;
   const [review, setReview] = useState<RubricReview>(
     () => initialReview ?? { rubric, self: null, agent: null, final: null, pendingAgentTaskId: null },
   );
@@ -91,6 +102,46 @@ export function KernelRubricReviewSection({
     return () => ac.abort();
   }, [attemptId, baseUrl, initialReview, nodeId, rubric]);
 
+  useEffect(() => {
+    if (review.pendingAgentTaskId === null || !attemptId) return;
+    const ac = new AbortController();
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const res = await fetch(
+            `${baseUrl}/api/student/attempts/${encodeURIComponent(attemptId)}/rubric`,
+            { credentials: 'include', headers: STUDENT_HEADERS, signal: ac.signal },
+          );
+          if (ac.signal.aborted || !res.ok) return;
+          const envelope = z.object({ ok: z.literal(true), data: rubricMapEnvelopeSchema }).safeParse(await res.json());
+          const latest = envelope.success ? envelope.data.data[nodeId] : undefined;
+          if (ac.signal.aborted || !latest) return;
+          if (
+            latest.pendingAgentTaskId !== review.pendingAgentTaskId ||
+            latest.agent?.taskId !== review.agent?.taskId ||
+            latest.agent?.at !== review.agent?.at
+          ) {
+            setCustomLevels(buildInitialLevelMap(rubric, latest, 'final'));
+            setReview(latest);
+            if (latest.agent && latest.agent.taskId !== review.agent?.taskId) {
+              setStatusMsg('已同步 AI 量表参谋意见');
+              setErrorMsg(null);
+            } else if (latest.pendingAgentTaskId === null) {
+              setStatusMsg('量表参谋任务已结束，可重新发起或直接完成裁定');
+            }
+            onReviewUpdated?.(latest);
+          }
+        } catch {
+          /* 轮询期间离线或组件卸载时静默兜底 */
+        }
+      })();
+    }, RUBRIC_POLL_INTERVAL_MS);
+    return () => {
+      ac.abort();
+      window.clearInterval(timer);
+    };
+  }, [attemptId, baseUrl, nodeId, onReviewUpdated, review.agent?.at, review.agent?.taskId, review.pendingAgentTaskId, rubric]);
+
   const disagreements = useMemo(
     () => (review.self && review.agent ? new Set(rubricDisagreementsOf(review.self.ratings, review.agent.ratings)) : new Set<string>()),
     [review.agent, review.self],
@@ -128,7 +179,7 @@ export function KernelRubricReviewSection({
   }
 
   async function requestAiRubricOpinion() {
-    if (!questionId) return;
+    if (!targetQuestionId) return;
     setBusy(true); setErrorMsg(null); setStatusMsg(null);
     try {
       const task = await callApiData(aiTaskPublicSchema, () =>
@@ -136,16 +187,17 @@ export function KernelRubricReviewSection({
           method: 'POST', credentials: 'include',
           headers: { ...STUDENT_HEADERS, 'content-type': 'application/json' },
           body: JSON.stringify({
-            attemptId, questionId,
-            question: '请结合我的作答与本题公开量表逐项给出 1–4 档评定意见及依据。',
+            attemptId,
+            questionId: targetQuestionId,
+            question: buildRubricOpinionQuestionPrompt(rubric),
             channel: 'inapp',
-            materials: { useAnnotation: false, useDraft: false, useFormalInk: false },
+            materials: { annotation: false, draft: false, formalInk: false },
             mutationId: randomUuid(),
             purpose: 'rubric_opinion',
           }),
         }),
       );
-      acceptUpdated({ ...review, pendingAgentTaskId: task.id }, '已发起 AI 量表参谋，完成后可刷新查看意见');
+      acceptUpdated({ ...review, pendingAgentTaskId: task.id }, '已发起 AI 量表参谋，完成后将自动同步意见');
     } catch (err) {
       setErrorMsg(requestErrorMessage(err, '发起 AI 量表参谋失败。'));
     } finally {
@@ -215,7 +267,7 @@ export function KernelRubricReviewSection({
           {disagreements.size > 0 ? <Badge variant="info"><AlertTriangle aria-hidden className="mr-1 inline size-3" />{disagreements.size} 项存在分歧</Badge> : null}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <Button type="button" variant="outline" size="sm" disabled={busy || Boolean(review.pendingAgentTaskId) || !questionId} onClick={() => void requestAiRubricOpinion()} className="min-h-11 gap-1.5 text-xs">
+          <Button type="button" variant="outline" size="sm" disabled={busy || Boolean(review.pendingAgentTaskId) || !targetQuestionId} onClick={() => void requestAiRubricOpinion()} className="min-h-11 gap-1.5 text-xs">
             <Sparkles aria-hidden className="size-3.5" /><span>{review.pendingAgentTaskId ? 'AI 参谋生成中…' : '请求 AI 量表参谋'}</span>
           </Button>
           {review.pendingAgentTaskId ? (

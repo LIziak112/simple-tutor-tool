@@ -474,6 +474,8 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     blobDir: options.blobDir,
     authorizeLearningRead,
     isMaintenanceBusy,
+    cognitiveStore: multiKernel.cognitiveStore,
+    resolveActorOpaqueId: multiKernel.resolveActorOpaqueId,
   });
 
   const backupService = new HostBackupService({

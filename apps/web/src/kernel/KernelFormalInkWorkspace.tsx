@@ -1,11 +1,4 @@
-import {
-  INK_LOGICAL_WIDTH,
-  type InkDeletedStroke,
-  type InkDoc,
-  type InkStroke,
-  type KernelInkDoc,
-  type NoteBackground,
-} from '@tutor/contract';
+import type { KernelInkDoc, NoteBackground } from '@tutor/contract';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { InkPenColor, InkPenSize } from '@/features/ink/engine/ink-engine';
@@ -25,103 +18,6 @@ const FORMAL_GROW_TRIGGER_LOGICAL = 120;
 const FORMAL_GROW_STEP_LOGICAL = 400;
 const FORMAL_HEIGHT_KEY_PREFIX = 'ownclass:formal-ink-height:v1:';
 const FORMAL_BG_KEY = 'ownclass:formal-ink-bg:v1';
-
-function normalizeStrokeId(rawId: string, index: number): string {
-  const cleaned = rawId.replace(/[^0-9A-Za-z_-]/g, '_');
-  if (cleaned.length >= 8 && cleaned.length <= 40) return cleaned;
-  if (cleaned.length > 40) return cleaned.slice(0, 40);
-  const padded = `ink_stk_${index}_${cleaned}`;
-  return padded.length >= 8 ? padded.slice(0, 40) : `${padded}_00000000`.slice(0, 12);
-}
-
-export function kernelInkDocToAtramentDoc(doc: KernelInkDoc | undefined): InkDoc {
-  if (!doc || doc.strokes.length === 0) {
-    return {
-      engine: 'atrament',
-      version: 1,
-      data: { width: INK_LOGICAL_WIDTH, strokes: [] },
-      updatedAt: 0,
-    };
-  }
-  const strokes: InkStroke[] = [];
-  const deleted: InkDeletedStroke[] = [];
-  doc.strokes.forEach((s, idx) => {
-    const id = normalizeStrokeId(s.strokeId, idx);
-    const points = s.points.map((pt) => ({
-      x: pt.x,
-      y: pt.y,
-      p: Math.max(0, Math.min(1, pt.pressure)),
-      t: Math.max(0, pt.timestampMs),
-    }));
-    if (points.length === 0) return;
-    if (s.deleted) {
-      const lastTs = Math.max(1, Math.round(s.points.at(-1)?.timestampMs ?? 1));
-      deleted.push({
-        id,
-        tool: s.tool,
-        color: s.color,
-        weight: s.width,
-        points,
-        deletedAt: lastTs,
-        deletedBy: 'eraser',
-      });
-    } else {
-      strokes.push({
-        id,
-        tool: s.tool,
-        color: s.color,
-        weight: s.width,
-        points,
-      });
-    }
-  });
-  return {
-    engine: 'atrament',
-    version: 1,
-    data: {
-      width: INK_LOGICAL_WIDTH,
-      strokes,
-      ...(deleted.length > 0 ? { deleted } : {}),
-    },
-    updatedAt: strokes.length + deleted.length,
-  };
-}
-
-export function atramentDocToKernelInkDoc(doc: InkDoc): KernelInkDoc {
-  if (doc.engine !== 'atrament') {
-    return { engine: 'ink-kit', logicalWidth: 1000, strokes: [] };
-  }
-  const active = doc.data.strokes.map((s, idx) => ({
-    strokeId: normalizeStrokeId(s.id ?? `formal_${idx}`, idx),
-    tool: s.tool,
-    color: s.color,
-    width: s.weight,
-    points: s.points.map((pt) => ({
-      x: pt.x,
-      y: pt.y,
-      pressure: pt.p,
-      timestampMs: pt.t,
-    })),
-  }));
-  const erased = (doc.data.deleted ?? []).map((s, idx) => ({
-    strokeId: normalizeStrokeId(s.id, active.length + idx),
-    tool: s.tool,
-    color: s.color,
-    width: s.weight,
-    deleted: true as const,
-    points: s.points.map((pt) => ({
-      x: pt.x,
-      y: pt.y,
-      pressure: pt.p,
-      timestampMs: pt.t,
-    })),
-  }));
-  return {
-    engine: 'ink-kit',
-    logicalWidth: 1000,
-    strokes: [...active, ...erased],
-  };
-}
 
 function inferLogicalHeightFromStrokes(doc: KernelInkDoc | undefined): number {
   let maxY = 0;

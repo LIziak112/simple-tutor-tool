@@ -5,7 +5,8 @@ import type {
 } from '@learning-kernel/core';
 import type { PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { aiTaskCreateRequestSchema, aiTaskPublicSchema, type Rubric } from '@tutor/contract';
 import type { ReactNode } from 'react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,12 +20,14 @@ import { createTestRuntime } from '@/test/portal-fixture';
 import { renderQuestionReviewCardBlob, stripMarkdownForReviewCard } from '../export-question-review-card.js';
 import { readLessonScrollPosition, rememberLessonScrollPosition } from '../KernelLessonOutlineFrame.js';
 import { KernelStudentCourseUnitRunPage, KernelStudentLessonRunPage } from '../KernelMigratedPages.js';
+import { KernelRubricReviewSection } from '../KernelRubricReviewSection.js';
 import { KernelRunPage } from '../KernelRunPage.js';
 
 const COURSE_ID = '11111111-1111-4111-8111-111111111111';
 const LECTURE_ID = '22222222-2222-4222-8222-222222222222';
 const ATTEMPT_ID = '33333333-3333-4333-8333-333333333333';
 const WRONG_NEW_ATTEMPT_ID = '77777777-7777-4777-8777-777777777777';
+const AI_TASK_ID = '88888888-8888-4888-8888-888888888888';
 const RUN_ID = 'run_track4_review' as RunId;
 const LESSON_RUN_ID = 'run_track4_lesson' as RunId;
 const NS_ID = 'ns_t4' as NamespaceId;
@@ -63,6 +66,31 @@ function mkDelivery(nodeId: NodeId, scalarVal: string, seq: number): NonNullable
     nodeId, attemptId: attId, isPostReveal: false, entries: [{ slotId: SLOT_ID, payload: { kind: 'scalar', value: scalarVal } }],
   };
   return [{ attemptId: attId, sequence: 1, deliveries: [fact] }];
+}
+
+function makeValidPublicAiTask(req: ReturnType<typeof aiTaskCreateRequestSchema.parse>) {
+  return aiTaskPublicSchema.parse({
+    id: AI_TASK_ID,
+    attemptId: req.attemptId,
+    questionId: req.questionId,
+    questionRevisionId: `${RUN_ID}:${req.questionId}:${req.questionId}@1.0.0`,
+    channel: req.channel,
+    status: 'created',
+    modeAtSend: 'open_study',
+    question: req.question,
+    beforeSubmit: false,
+    contextVersion: 'sha256:ctx-rubric-opinion',
+    snapshotAt: '2026-12-09T01:11:00.000Z',
+    hasReply: false,
+    replyDeliveredAt: null,
+    errorText: null,
+    retryCount: 0,
+    archivedAt: null,
+    allowedActions: ['dispatch', 'share', 'cancel'],
+    materials: [],
+    createdAt: '2026-12-09T01:11:00.000Z',
+    updatedAt: '2026-12-09T01:11:00.000Z',
+  });
 }
 
 function buildReviewBootstrap(options?: { readonly releaseQ1?: boolean; readonly releaseQ2?: boolean }) {
@@ -161,6 +189,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   bindPracticePreferenceAccount(null);
   vi.restoreAllMocks();
@@ -268,12 +297,12 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
     expect(scrollToSpy).toBeDefined();
   });
 
-  it('③④⑤ KernelRunPage 只读复盘态自动呈现结果汇总、筛选与一键练错题，订正台防剧透隔离 ?phase=correction，开放题完成量表自评与最终裁定', async () => {
+  it('③④⑤ KernelRunPage 只读复盘态自动呈现结果汇总、筛选与一键练错题，订正台防剧透隔离 ?phase=correction，开放题按严格契约请求量表参谋与最终裁定', async () => {
     const wrongPracticePosts: unknown[] = [];
     const scratchPutUrls: string[] = [];
     const reviewFactPuts: unknown[] = [];
     const rubricPuts: Array<{ url: string; body: unknown }> = [];
-    const aiTaskPosts: unknown[] = [];
+    const aiTaskPosts: Array<ReturnType<typeof aiTaskCreateRequestSchema.parse>> = [];
 
     let currentRubricState = {
       rubric: {
@@ -341,15 +370,9 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
         return Response.json({ ok: true, data: currentRubricState });
       }
       if (url.pathname === '/api/student/ai/tasks' && method === 'POST') {
-        aiTaskPosts.push(JSON.parse(String(init?.body ?? '{}')));
-        return Response.json({
-          ok: true,
-          data: {
-            id: '88888888-8888-4888-8888-888888888888', attemptId: ATTEMPT_ID, questionId: 'q-open-rubric',
-            channel: 'inapp', purpose: 'rubric_opinion', status: 'created', unreadReply: false,
-            archivedAt: null, createdAt: '2026-12-09T01:11:00.000Z', updatedAt: '2026-12-09T01:11:00.000Z',
-          },
-        });
+        const parsedReq = aiTaskCreateRequestSchema.parse(JSON.parse(String(init?.body ?? '{}')));
+        aiTaskPosts.push(parsedReq);
+        return Response.json({ ok: true, data: makeValidPublicAiTask(parsedReq) }, { status: 201 });
       }
       if (url.pathname.startsWith('/api/v3/scratch-drafts/')) {
         if (method === 'PUT') { scratchPutUrls.push(`${url.pathname}${url.search}`); return Response.json({ ok: true, value: { status: 'saved', newRevision: 2 } }); }
@@ -433,7 +456,12 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
 
     fireEvent.click(within(rubricSection).getByRole('button', { name: '请求 AI 量表参谋' }));
     await waitFor(() => expect(aiTaskPosts).toHaveLength(1));
-    expect((aiTaskPosts[0] as { purpose?: string }).purpose).toBe('rubric_opinion');
+    expect(aiTaskPosts[0]?.purpose).toBe('rubric_opinion');
+    expect(aiTaskPosts[0]?.materials).toEqual({ annotation: false, draft: false, formalInk: false });
+    expect(aiTaskPosts[0]?.questionId).toBe('q_rubric_node');
+    expect(aiTaskPosts[0]?.question).toContain('r1(推导完整性)');
+    expect(aiTaskPosts[0]?.question).toContain('r2(结论准确性)');
+    expect(aiTaskPosts[0]?.question).toContain('rubric-opinion');
 
     fireEvent.click(within(rubricSection).getByRole('button', { name: '采纳 AI 意见' }));
     await waitFor(() => expect(rubricPuts).toHaveLength(2));
@@ -447,6 +475,100 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
 
     expect(stripMarkdownForReviewCard('求 $x^2+1$ 在 [[3]] 处的值')).toBe('求 x^2+1 在 ____ 处的值');
     expect(await renderQuestionReviewCardBlob({ questionNo: 1, typeLabel: '单选', stemMd: '题干', studentAnswerText: 'A', outcomeLabel: '需要订正' })).toBeNull();
+  });
+
+  it('⑥ 破坏性反例与自动轮询：POST /api/student/ai/tasks 返回 HTTP 400 VALIDATION_ERROR 时展示告警且不锁死按钮；发起成功后 2500ms 轮询自动同步意见或释放锁', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const rubric: Rubric = {
+      levels: 4,
+      items: [
+        { id: 'r1', title: '推导完整性', desc: '关键步骤齐全' },
+        { id: 'r2', title: '结论准确性', desc: '开闭区间无误' },
+      ],
+    };
+
+    let shouldFailCreate = true;
+    let pollStage: 'pending' | 'synced' = 'pending';
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://localhost');
+      const method = init?.method ?? 'GET';
+      if (url.pathname === '/api/student/ai/tasks' && method === 'POST') {
+        const parsedReq = aiTaskCreateRequestSchema.parse(JSON.parse(String(init?.body ?? '{}')));
+        if (shouldFailCreate) {
+          return Response.json(
+            { ok: false, error: 'VALIDATION_ERROR', message: '量表参谋任务参数校验被服务端拒绝' },
+            { status: 400 },
+          );
+        }
+        return Response.json({ ok: true, data: makeValidPublicAiTask(parsedReq) }, { status: 201 });
+      }
+      if (url.pathname === `/api/student/attempts/${ATTEMPT_ID}/rubric` && method === 'GET') {
+        if (pollStage === 'pending') {
+          return Response.json({
+            ok: true,
+            data: {
+              q_rubric_node: {
+                rubric,
+                self: null,
+                agent: null,
+                final: null,
+                pendingAgentTaskId: AI_TASK_ID,
+              },
+            },
+          });
+        }
+        return Response.json({
+          ok: true,
+          data: {
+            q_rubric_node: {
+              rubric,
+              self: null,
+              agent: {
+                source: 'agent',
+                ratings: [
+                  { id: 'r1', level: 4, evidence: '配方无误' },
+                  { id: 'r2', level: 3, evidence: '区间端点准确' },
+                ],
+                note: '自动轮询同步的参谋意见',
+                at: '2026-12-09T01:15:00.000Z',
+                taskId: AI_TASK_ID,
+              },
+              final: null,
+              pendingAgentTaskId: null,
+            },
+          },
+        });
+      }
+      return Response.json({ ok: false, error: 'NOT_FOUND', message: 'not stubbed' }, { status: 404 });
+    }));
+
+    render(
+      <KernelRubricReviewSection
+        attemptId={ATTEMPT_ID}
+        nodeId="q_rubric_node"
+        questionId="q-open-rubric"
+        rubric={rubric}
+        initialReview={{ rubric, self: null, agent: null, final: null, pendingAgentTaskId: null }}
+      />,
+    );
+
+    const requestBtn = screen.getByRole('button', { name: '请求 AI 量表参谋' });
+    fireEvent.click(requestBtn);
+    expect(await screen.findByRole('alert')).toHaveTextContent('量表参谋任务参数校验被服务端拒绝');
+    expect(screen.getByRole('button', { name: '请求 AI 量表参谋' })).not.toBeDisabled();
+
+    shouldFailCreate = false;
+    fireEvent.click(screen.getByRole('button', { name: '请求 AI 量表参谋' }));
+    expect(await screen.findByRole('button', { name: 'AI 参谋生成中…' })).toBeDisabled();
+
+    pollStage = 'synced';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2600);
+    });
+
+    expect(await screen.findByText(/自动轮询同步的参谋意见/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '请求 AI 量表参谋' })).not.toBeDisabled();
   });
 
   it('Student 门户只读 KernelRunPage 一键练错题跳转到 /s/attempts/:id', async () => {

@@ -26,6 +26,10 @@ import {
   formalAiTaskRecordSchema,
   projectExpiredMcpLease,
 } from './formal-ai-task-context.js';
+import {
+  clearPendingRubricAgentTaskByTaskId,
+  setPendingRubricAgentTask,
+} from './host-rubric-reviews.js';
 import { ensureStudentAiSchema, listDecryptedStudentAiConnections } from './student-ai-connection-service.js';
 import { readStudentLearning } from './student-learning-reads.js';
 import type { MountStudentPortalDeps, StudentAiEnv } from './student-portal-types.js';
@@ -587,7 +591,43 @@ export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Conte
       readJsonBounded,
       aiTaskCreateRequestSchema,
       '任务参数无效。',
-      (input) => formalAiTasks.createTask(c.var.actor, input),
+      async (input) => {
+        const created = await formalAiTasks.createTask(c.var.actor, input);
+        if (
+          input.purpose === 'rubric_opinion' &&
+          deps.handle &&
+          deps.authorizeLearningRead &&
+          created.status !== 'replied' &&
+          created.status !== 'failed' &&
+          created.status !== 'cancelled'
+        ) {
+          const runs = await readStudentLearning(
+            deps.handle,
+            deps.getDb(),
+            c.var.actor,
+            deps.authorizeLearningRead,
+            new Set([input.attemptId]),
+          );
+          const run = runs.find(
+            (candidate) =>
+              candidate.record.attemptId === input.attemptId ||
+              candidate.record.runId === input.attemptId,
+          );
+          if (run) {
+            setPendingRubricAgentTask(
+              deps.getDb(),
+              {
+                namespaceId: c.var.actor.namespaceId,
+                runId: run.record.runId,
+                nodeId: created.questionId,
+              },
+              created.id,
+              currentNowIso(deps),
+            );
+          }
+        }
+        return created;
+      },
       201,
     ),
   );
@@ -632,6 +672,17 @@ export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Conte
   app.post('/api/student/ai/tasks/:id/:action', requireStudent, requireFormalTasks, (c) => {
     const action = queueActionSchema.safeParse(c.req.param('action'));
     if (!action.success) return c.json({ ok: false, error: 'NOT_FOUND', message: 'AI 任务操作不存在。' }, 404);
-    return taskResponse(c, () => formalAiTasks.applyQueueAction(c.var.actor, c.req.param('id'), action.data));
+    return taskResponse(c, async () => {
+      const updated = await formalAiTasks.applyQueueAction(c.var.actor, c.req.param('id'), action.data);
+      if (action.data === 'cancel' || updated.status === 'cancelled') {
+        clearPendingRubricAgentTaskByTaskId(
+          deps.getDb(),
+          c.var.actor.namespaceId,
+          updated.id,
+          currentNowIso(deps),
+        );
+      }
+      return updated;
+    });
   });
 }

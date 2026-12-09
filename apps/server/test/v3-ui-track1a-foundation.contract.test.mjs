@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import https from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
+  aiTaskDetailDataSchema,
+  aiTaskPublicSchema,
   rubricReviewSchema,
   studentUnitLandingDataSchema,
 } from '@tutor/contract';
@@ -92,6 +99,32 @@ async function fetchJson(app, pathname, { method = 'GET', cookie = '', portal, b
   const text = await res.text();
   const json = text ? JSON.parse(text) : null;
   return { status: res.status, json, text, res };
+}
+
+async function callStudentMcpTool(app, bearerToken, name, args) {
+  const req = new Request('http://localhost/mcp/student', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      authorization: `Bearer ${bearerToken}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    }),
+  });
+  const res = await app.fetch(req);
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  const jsonLine = text
+    .split('\n')
+    .map((line) => line.replace(/^data:\s*/, '').trim())
+    .find((line) => line.startsWith('{'));
+  const rpc = JSON.parse(jsonLine ?? text);
+  return rpc.result?.structuredContent ?? JSON.parse(rpc.result?.content?.[0]?.text ?? '{}');
 }
 
 async function createTrack1AFixture(t) {
@@ -982,4 +1015,371 @@ test('⑤ 量表评定：交卷前拒写 409、非量表题 400、自评缺项 4
   assert.equal(persistedReview.agent?.taskId, taskId);
   assert.equal(persistedReview.final?.decision, 'agent');
   assert.equal(persistedReview.final?.note, '采纳 AI 逐项证据评定');
+});
+
+test('⑥ 量表 AI 参谋全链路 L2 路由契约（F1）：建任务写 pendingAgentTaskId、MCP/页内回信解析未闭合/标准 rubric-opinion 块落库并剥离裸 JSON、损坏块/取消/失败自动释放锁', async (t) => {
+  const f = await createTrack1AFixture(t);
+
+  const opened = await fetchJson(
+    f.server.app,
+    `/api/student/courses/${f.courseId}/units/${f.unitId}/attempt`,
+    { method: 'POST', cookie: f.student1.cookie, body: {} },
+  );
+  const { runId, attemptId } = opened.json.data;
+  const boot = await fetchJson(f.server.app, `/api/kernel/runs/${runId}/bootstrap`, {
+    cookie: f.student1.cookie,
+    portal: 'student',
+  });
+  const choiceItem = boot.json.value.publicItems.find((it) => it.kind === 'ownclass.question.choice');
+  const essayItem = boot.json.value.publicItems.find((it) => it.kind === 'ownclass.question.response');
+  const choiceNode = boot.json.value.spec.nodes.find((n) =>
+    n.slots.some((s) => s.itemRef?.itemId === choiceItem.itemId),
+  );
+  const essayNode = boot.json.value.spec.nodes.find((n) =>
+    n.slots.some((s) => s.itemRef?.itemId === essayItem.itemId),
+  );
+
+  for (const [node, payload] of [
+    [choiceNode, { kind: 'scalar', value: 'A' }],
+    [essayNode, { kind: 'scalar', value: '既要数据治理提效，也要为老年人保留人工服务窗口。' }],
+  ]) {
+    const del = await fetchJson(f.server.app, `/api/kernel/runs/${runId}/commands`, {
+      method: 'POST',
+      cookie: f.student1.cookie,
+      portal: 'student',
+      body: {
+        kind: 'submit_delivery',
+        operationId: randomUUID(),
+        runId,
+        nodeId: node.nodeId,
+        attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+        entries: [{ slotId: node.slots[0].slotId, payload }],
+      },
+    });
+    assert.equal(del.status, 200, del.text);
+  }
+  const sub = await fetchJson(
+    f.server.app,
+    `/api/student/courses/${f.courseId}/units/${f.unitId}/submit`,
+    { method: 'POST', cookie: f.student1.cookie, body: { runId } },
+  );
+  assert.equal(sub.status, 200, sub.text);
+
+  // 配置 MCP 与页内双连接
+  const mcpConn = await fetchJson(f.server.app, '/api/student/ai/connections', {
+    method: 'POST',
+    cookie: f.student1.cookie,
+    portal: 'student',
+    body: { channel: 'mcp', isDefault: true },
+  });
+  assert.equal(mcpConn.status, 201, mcpConn.text);
+  const mcpToken = mcpConn.json.data.credential.token;
+
+  const inappConn = await fetchJson(f.server.app, '/api/student/ai/connections', {
+    method: 'POST',
+    cookie: f.student1.cookie,
+    portal: 'student',
+    body: {
+      channel: 'inapp',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      apiKey: 'sk-synthetic-rubric-test-1234567890',
+      isDefault: false,
+    },
+  });
+  assert.equal(inappConn.status, 201, inappConn.text);
+
+  // 反例 0：错误 materials 键名必被严格 schema 400 拦截
+  const badMaterialsRes = await fetchJson(f.server.app, '/api/student/ai/tasks', {
+    method: 'POST',
+    cookie: f.student1.cookie,
+    portal: 'student',
+    body: {
+      attemptId,
+      questionId: essayNode.nodeId,
+      question: '请按量表评定',
+      channel: 'mcp',
+      materials: { useAnnotation: false, useDraft: false, useFormalInk: false },
+      mutationId: randomUUID(),
+      purpose: 'rubric_opinion',
+    },
+  });
+  assert.equal(badMaterialsRes.status, 400);
+  assert.equal(badMaterialsRes.json.error, 'VALIDATION_ERROR');
+
+  // 1) 正例（MCP 通道 + 未闭合围栏容错补齐）：建任务立写 pendingAgentTaskId -> 回信自动落库 agent 并剥离裸 JSON -> 支持 decision: 'agent'
+  const createMcpTask = await fetchJson(f.server.app, '/api/student/ai/tasks', {
+    method: 'POST',
+    cookie: f.student1.cookie,
+    portal: 'student',
+    body: {
+      attemptId,
+      questionId: essayNode.nodeId,
+      question: '请结合量表 r1(要点覆盖)、r2(论证结构) 给出评定并在末尾附 rubric-opinion 围栏块。',
+      channel: 'mcp',
+      materials: { annotation: false, draft: false, formalInk: false },
+      mutationId: randomUUID(),
+      purpose: 'rubric_opinion',
+    },
+  });
+  assert.equal(createMcpTask.status, 201, createMcpTask.text);
+  const task1 = aiTaskPublicSchema.parse(createMcpTask.json.data);
+
+  const pendingCheck1 = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${attemptId}/rubric`,
+    { cookie: f.student1.cookie },
+  );
+  assert.equal(pendingCheck1.status, 200);
+  assert.equal(pendingCheck1.json.data[essayNode.nodeId].pendingAgentTaskId, task1.id);
+  assert.equal(pendingCheck1.json.data[essayNode.nodeId].agent, null);
+
+  const claimed1 = await callStudentMcpTool(f.server.app, mcpToken, 'claim_ai_task', {
+    taskId: task1.id,
+  });
+  assert.ok(claimed1.lease?.leaseToken);
+
+  // 故意省略闭合 ``` 验证未闭合围栏容错补齐与裸 JSON 剥离
+  const unclosedReplyMd = [
+    '你准确抓住了数字化效率与老年人人工窗口之间的张力。',
+    '',
+    '```rubric-opinion',
+    JSON.stringify({
+      ratings: [
+        { id: 'r1', level: 4, evidence: '明确提出为老年人保留人工服务窗口' },
+        { id: 'r2', level: 3, evidence: '并列对比清晰但缺少过渡总结' },
+      ],
+      note: '论点扎实，结尾可补一段制度衔接总结',
+    }),
+  ].join('\n');
+
+  await callStudentMcpTool(f.server.app, mcpToken, 'submit_ai_reply', {
+    taskId: task1.id,
+    leaseToken: claimed1.lease.leaseToken,
+    replyMarkdown: unclosedReplyMd,
+  });
+
+  const syncedCheck1 = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${attemptId}/rubric`,
+    { cookie: f.student1.cookie },
+  );
+  assert.equal(syncedCheck1.status, 200, syncedCheck1.text);
+  const review1 = rubricReviewSchema.parse(syncedCheck1.json.data[essayNode.nodeId]);
+  assert.equal(review1.pendingAgentTaskId, null);
+  assert.equal(review1.agent?.taskId, task1.id);
+  assert.equal(review1.agent?.ratings[0]?.level, 4);
+  assert.equal(review1.agent?.ratings[1]?.level, 3);
+  assert.equal(review1.agent?.note, '论点扎实，结尾可补一段制度衔接总结');
+
+  const detailRes1 = await fetchJson(f.server.app, `/api/student/ai/tasks/${task1.id}`, {
+    cookie: f.student1.cookie,
+    portal: 'student',
+  });
+  assert.equal(detailRes1.status, 200, detailRes1.text);
+  const detail1 = aiTaskDetailDataSchema.parse(detailRes1.json.data);
+  const assistantMsg1 = detail1.messages.find((m) => m.role === 'assistant');
+  assert.ok(assistantMsg1);
+  assert.equal(assistantMsg1.contentMd.includes('```rubric-opinion'), false);
+  assert.equal(assistantMsg1.contentMd.includes('"ratings"'), false);
+  assert.equal(assistantMsg1.contentMd.includes('量表参谋评定意见'), true);
+  assert.equal(assistantMsg1.contentMd.includes('**要点覆盖**：4 / 4 档'), true);
+
+  const adoptAgent1 = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${attemptId}/rubric/${essayNode.nodeId}`,
+    {
+      method: 'PUT',
+      cookie: f.student1.cookie,
+      body: { kind: 'final', decision: 'agent', note: '采纳 AI 量表参谋意见' },
+    },
+  );
+  assert.equal(adoptAgent1.status, 200, adoptAgent1.text);
+  assert.equal(adoptAgent1.json.data.final.decision, 'agent');
+
+  // 2) 反例 A：回信中 rubric-opinion JSON 损坏时自动释放 pendingAgentTaskId 且不覆盖既有有效 agent
+  const createBrokenTask = await fetchJson(f.server.app, '/api/student/ai/tasks', {
+    method: 'POST',
+    cookie: f.student1.cookie,
+    portal: 'student',
+    body: {
+      attemptId,
+      questionId: essayNode.nodeId,
+      question: '再次请求量表参谋（测试损坏 JSON 反例）',
+      channel: 'mcp',
+      materials: { annotation: false, draft: false, formalInk: false },
+      mutationId: randomUUID(),
+      purpose: 'rubric_opinion',
+    },
+  });
+  assert.equal(createBrokenTask.status, 201);
+  const task2 = aiTaskPublicSchema.parse(createBrokenTask.json.data);
+  const pendingCheck2 = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${attemptId}/rubric`,
+    { cookie: f.student1.cookie },
+  );
+  assert.equal(pendingCheck2.json.data[essayNode.nodeId].pendingAgentTaskId, task2.id);
+
+  const claimed2 = await callStudentMcpTool(f.server.app, mcpToken, 'claim_ai_task', {
+    taskId: task2.id,
+  });
+  await callStudentMcpTool(f.server.app, mcpToken, 'submit_ai_reply', {
+    taskId: task2.id,
+    leaseToken: claimed2.lease.leaseToken,
+    replyMarkdown: '分析如下：\n\n```rubric-opinion\n{bad_json: true\n```',
+  });
+
+  const unlockedAfterBroken = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${attemptId}/rubric`,
+    { cookie: f.student1.cookie },
+  );
+  assert.equal(unlockedAfterBroken.json.data[essayNode.nodeId].pendingAgentTaskId, null);
+  assert.equal(unlockedAfterBroken.json.data[essayNode.nodeId].agent.taskId, task1.id);
+
+  // 3) 反例 B：取消在途任务立即清空 pendingAgentTaskId
+  const createCancelTask = await fetchJson(f.server.app, '/api/student/ai/tasks', {
+    method: 'POST',
+    cookie: f.student1.cookie,
+    portal: 'student',
+    body: {
+      attemptId,
+      questionId: essayNode.nodeId,
+      question: '第三次请求量表参谋（测试主动取消解锁）',
+      channel: 'mcp',
+      materials: { annotation: false, draft: false, formalInk: false },
+      mutationId: randomUUID(),
+      purpose: 'rubric_opinion',
+    },
+  });
+  assert.equal(createCancelTask.status, 201);
+  const task3 = aiTaskPublicSchema.parse(createCancelTask.json.data);
+
+  const cancelRes = await fetchJson(
+    f.server.app,
+    `/api/student/ai/tasks/${task3.id}/cancel`,
+    { method: 'POST', cookie: f.student1.cookie, portal: 'student' },
+  );
+  assert.equal(cancelRes.status, 200, cancelRes.text);
+  const unlockedAfterCancel = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${attemptId}/rubric`,
+    { cookie: f.student1.cookie },
+  );
+  assert.equal(unlockedAfterCancel.json.data[essayNode.nodeId].pendingAgentTaskId, null);
+
+  // 4) 页内通道（AiTaskWorker 自动消费）：先测上游 500 失败解锁反例，再测成功回信自动落库
+  let shouldFailHttps = true;
+  const httpsStub = t.mock.method(https, 'request', (_url, _options, onResponse) =>
+    Object.assign(new EventEmitter(), {
+      end() {
+        if (shouldFailHttps) {
+          const errRes = Object.assign(new PassThrough(), { statusCode: 500 });
+          onResponse(errRes);
+          errRes.end(JSON.stringify({ error: { message: 'upstream error' } }));
+          return;
+        }
+        const okRes = Object.assign(new PassThrough(), { statusCode: 200 });
+        onResponse(okRes);
+        okRes.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: [
+                    '页内模型复核完毕。',
+                    '',
+                    '```rubric-opinion',
+                    JSON.stringify({
+                      ratings: [
+                        { id: 'r1', level: 3, evidence: '页内提取核心对策' },
+                        { id: 'r2', level: 4, evidence: '页内确认结构严谨' },
+                      ],
+                      note: '页内参谋自动落库完成',
+                    }),
+                    '```',
+                  ].join('\n'),
+                },
+              },
+            ],
+          }),
+        );
+      },
+    }),
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    httpsStub.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const inappFailCreate = await fetchJson(f.server.app, '/api/student/ai/tasks', {
+    method: 'POST',
+    cookie: f.student1.cookie,
+    portal: 'student',
+    body: {
+      attemptId,
+      questionId: essayNode.nodeId,
+      question: '页内通道失败反例测试',
+      channel: 'inapp',
+      materials: { annotation: false, draft: false, formalInk: false },
+      mutationId: randomUUID(),
+      purpose: 'rubric_opinion',
+    },
+  });
+  assert.equal(inappFailCreate.status, 201, inappFailCreate.text);
+  const task4 = aiTaskPublicSchema.parse(inappFailCreate.json.data);
+
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const detail = await fetchJson(f.server.app, `/api/student/ai/tasks/${task4.id}`, {
+      cookie: f.student1.cookie,
+      portal: 'student',
+    });
+    if (detail.json?.data?.task?.status === 'failed') break;
+    await delay(25);
+  }
+  const afterInappFail = await fetchJson(
+    f.server.app,
+    `/api/student/attempts/${attemptId}/rubric`,
+    { cookie: f.student1.cookie },
+  );
+  assert.equal(afterInappFail.json.data[essayNode.nodeId].pendingAgentTaskId, null);
+
+  shouldFailHttps = false;
+  const inappOkCreate = await fetchJson(f.server.app, '/api/student/ai/tasks', {
+    method: 'POST',
+    cookie: f.student1.cookie,
+    portal: 'student',
+    body: {
+      attemptId,
+      questionId: essayNode.nodeId,
+      question: '页内通道自动同步测试',
+      channel: 'inapp',
+      materials: { annotation: false, draft: false, formalInk: false },
+      mutationId: randomUUID(),
+      purpose: 'rubric_opinion',
+    },
+  });
+  assert.equal(inappOkCreate.status, 201, inappOkCreate.text);
+  const task5 = aiTaskPublicSchema.parse(inappOkCreate.json.data);
+
+  let latestRubricReview = null;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const check = await fetchJson(
+      f.server.app,
+      `/api/student/attempts/${attemptId}/rubric`,
+      { cookie: f.student1.cookie },
+    );
+    const rev = rubricReviewSchema.parse(check.json.data[essayNode.nodeId]);
+    if (rev.agent?.taskId === task5.id) {
+      latestRubricReview = rev;
+      break;
+    }
+    await delay(25);
+  }
+  assert.ok(latestRubricReview, 'expected AiTaskWorker to persist rubric opinion from inapp reply');
+  assert.equal(latestRubricReview.pendingAgentTaskId, null);
+  assert.equal(latestRubricReview.agent?.note, '页内参谋自动落库完成');
+  assert.equal(latestRubricReview.agent?.ratings[1]?.level, 4);
 });

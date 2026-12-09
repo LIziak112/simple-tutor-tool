@@ -4,9 +4,15 @@ import type {
   AttemptId,
   DeliveryFact,
   DeliveryId,
+  ItemId,
+  ItemVersion,
+  NamespaceId,
+  NodeId,
   OperationId,
   ProjectedNodeView,
+  ProjectedView,
   RunId,
+  SlotId,
   VersionedDigest,
 } from '@learning-kernel/core';
 import { OwnClassKernelClient, type PublicRunSpec, type RunBootstrapData } from '@ownclass/web-sdk';
@@ -22,17 +28,37 @@ import {
 } from '@tutor/contract';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { bindPracticePreferenceAccount, savePracticePreference } from '@/features/practice-prefs/practice-preference-store';
 import { runIdToUuid } from '@/lib/uuid';
 import {
   KernelAiCompanionDock,
   setAiCompanionDisplayMode,
 } from '../KernelAiCompanionDock';
 import { KernelAiCompanionPanel } from '../KernelAiCompanionPanel';
+import { KernelAttemptWorkspace } from '../KernelAttemptWorkspace';
 import { KernelFormalQuestionAiSection } from '../KernelFormalQuestionAiSection';
 import { KernelInkViewer } from '../KernelInkViewer';
 import { KernelTeacherQuestionCard } from '../KernelTeacherQuestionCard';
 
 type AiTaskMaterialItem = AiTaskPublic['materials'][number];
+
+const FORBIDDEN_ANCESTOR_CLASS_RE =
+  /(?:^|\s)(?:transform|-?translate-|scale-|rotate-|skew-|filter|backdrop-blur|backdrop-filter|contain-)/;
+
+function assertZeroTransformAncestorChain(target: Element | null) {
+  expect(target).not.toBeNull();
+  let cur: Element | null = target;
+  while (cur && cur !== document.documentElement) {
+    const cls = cur.getAttribute('class') ?? '';
+    expect(cls).not.toMatch(FORBIDDEN_ANCESTOR_CLASS_RE);
+    if (cur instanceof HTMLElement) {
+      expect(cur.style.transform).toBe('');
+      expect(cur.style.filter).toBe('');
+      expect(cur.style.contain).toBe('');
+    }
+    cur = cur.parentElement;
+  }
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -66,6 +92,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  bindPracticePreferenceAccount(null);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   window.localStorage.clear();
@@ -391,12 +418,234 @@ describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic i
 
     const dockRoot = container.querySelector('[data-slot="ai-companion-dock"]')!;
     expect(dockRoot).toHaveAttribute('data-dock-mode', 'floating');
+    const floatingDrawer = container.querySelector('[data-slot="ai-companion-floating-drawer"]')!;
+    expect(floatingDrawer).not.toBeNull();
+    expect(floatingDrawer.className).toContain('fixed');
+    assertZeroTransformAncestorChain(floatingDrawer);
 
     fireEvent.click(screen.getByRole('button', { name: '浮层面板' }));
     expect(dockRoot).toHaveAttribute('data-dock-mode', 'docked');
     expect(screen.getByLabelText('右侧并排伴学栏').className).not.toMatch(
-      /transform|translate-|scale-|backdrop-blur|contain/,
+      FORBIDDEN_ANCESTOR_CLASS_RE,
     );
+  });
+
+  it('mounts KernelAiCompanionDock inside real KernelAttemptWorkspace and toggles floating <-> docked live on both standalone and material-split questions with zero transform ancestors', async () => {
+    bindPracticePreferenceAccount('stu-dock-test');
+    savePracticePreference({ feedback: 'per_question', layout: 'list' });
+
+    const wsRunId = 'run_ws_dock_real' as RunId;
+    const soloNodeId = 'q_solo_ink' as NodeId;
+    const matNodeId = 'q_mat_split' as NodeId;
+    const matItemId = 'mat_shared_passage' as ItemId;
+    const slotId = 'main' as SlotId;
+    const ver = '1.0.0' as ItemVersion;
+    const ns = 'ns_dock' as NamespaceId;
+
+    const spec: PublicRunSpec = {
+      specId: 'spec_ws_dock',
+      version: '1.0.0',
+      nodes: [
+        {
+          nodeId: soloNodeId,
+          materialRefs: [],
+          slots: [
+            {
+              slotId,
+              itemRef: { itemId: soloNodeId as unknown as ItemId, version: ver },
+              acceptKinds: ['scalar', 'artifact_ref'],
+              artifactDriverId: 'ownclass.ink',
+            },
+          ],
+        },
+        {
+          nodeId: matNodeId,
+          materialRefs: [{ itemId: matItemId, version: ver }],
+          slots: [
+            {
+              slotId,
+              itemRef: { itemId: matNodeId as unknown as ItemId, version: ver },
+              acceptKinds: ['scalar', 'artifact_ref'],
+              artifactDriverId: 'ownclass.ink',
+            },
+          ],
+        },
+      ],
+    };
+
+    const publicItems = new Map<string, RunBootstrapData['publicItems'][number]>([
+      [
+        `${soloNodeId}@${ver}`,
+        {
+          schemaVersion: 1,
+          namespaceId: ns,
+          itemId: soloNodeId as unknown as ItemId,
+          version: ver,
+          kind: 'ownclass.question.response',
+          visibility: 'public',
+          createdAt: '2026-12-09T08:00:00.000Z',
+          publicPayload: {
+            id: 'solo-q1',
+            type: 'response',
+            difficulty: 2,
+            knowledge: ['单调性'],
+            stemMd: '普通解答题：证明 $f(x)=x^3$ 在 $\\mathbb{R}$ 上单调递增。',
+            hintCount: 0,
+          },
+        },
+      ],
+      [
+        `${matItemId}@${ver}`,
+        {
+          schemaVersion: 1,
+          namespaceId: ns,
+          itemId: matItemId,
+          version: ver,
+          kind: 'ownclass.material',
+          visibility: 'public',
+          createdAt: '2026-12-09T08:00:00.000Z',
+          publicPayload: {
+            title: '函数与导数阅读材料',
+            contentMd: '设可导函数在区间内导数恒正，则该函数在此区间严格递增。',
+          },
+        },
+      ],
+      [
+        `${matNodeId}@${ver}`,
+        {
+          schemaVersion: 1,
+          namespaceId: ns,
+          itemId: matNodeId as unknown as ItemId,
+          version: ver,
+          kind: 'ownclass.question.response',
+          visibility: 'public',
+          createdAt: '2026-12-09T08:00:00.000Z',
+          publicPayload: {
+            id: 'mat-q2',
+            type: 'response',
+            difficulty: 3,
+            knowledge: ['导数应用'],
+            stemMd: '材料分栏题：结合左侧材料说明极值点判别条件。',
+            hintCount: 0,
+          },
+        },
+      ],
+    ]);
+
+    const initialView: ProjectedView = {
+      runId: wsRunId,
+      policyRevision: 1,
+      deadlineRevision: 1,
+      runCompleted: false,
+      deadlinePassed: false,
+      nodes: {
+        [soloNodeId]: {
+          nodeId: soloNodeId,
+          active: true,
+          unlocked: true,
+          completed: false,
+          hasPendingEval: false,
+          attemptCount: 0,
+          canStartNewAttempt: true,
+          allowedCommands: ['submit_delivery'],
+          attempts: [],
+        },
+        [matNodeId]: {
+          nodeId: matNodeId,
+          active: true,
+          unlocked: true,
+          completed: false,
+          hasPendingEval: false,
+          attemptCount: 0,
+          canStartNewAttempt: true,
+          allowedCommands: ['submit_delivery'],
+          attempts: [],
+        },
+      },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/student/ai/status?')) {
+          return jsonResponse({ ok: true, data: makeOpenStatus(false) });
+        }
+        if (url.includes('/api/student/ai/tasks?')) {
+          return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
+        }
+        if (url.includes('/api/v3/cognitive/memories')) {
+          return jsonResponse({ ok: true, value: { learnerOpaqueId: 'l1', memories: [] } });
+        }
+        if (url.includes('/api/v3/annotations/') || url.includes('/api/v3/scratch-drafts/')) {
+          return jsonResponse({ ok: true, value: { revision: 0, draft: null, document: null } });
+        }
+        return jsonResponse({ ok: true, data: { items: {} }, value: { items: {} } });
+      }),
+    );
+
+    const client = new OwnClassKernelClient({
+      baseUrl: 'http://localhost',
+      fetchImpl: (input, init) => fetch(input, init),
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <KernelAttemptWorkspace
+            runId={wsRunId}
+            spec={spec}
+            publicItems={publicItems}
+            client={client}
+            initialView={initialView}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const soloCard = await waitFor(() => {
+      const el = container.querySelector(`[data-question-id="${soloNodeId}"]`);
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    });
+    const matCard = container.querySelector(`[data-question-id="${matNodeId}"]`) as HTMLElement;
+    expect(matCard).not.toBeNull();
+
+    // 1. 打开普通题 AI 伴学 -> 默认 floating 真浮层，祖先链零 transform，切换至 docked 再切回 floating
+    fireEvent.click(within(soloCard).getByRole('button', { name: 'AI 伴学' }));
+    const soloDock = soloCard.querySelector('[data-slot="ai-companion-dock"]')!;
+    expect(soloDock).toHaveAttribute('data-dock-mode', 'floating');
+    expect(soloCard.querySelector('[data-slot="ai-companion-floating-drawer"]')).not.toBeNull();
+    assertZeroTransformAncestorChain(soloCard.querySelector(`[data-formal-ink-workspace="${soloNodeId}:${slotId}"]`));
+    assertZeroTransformAncestorChain(soloCard.querySelector('[data-slot="ai-companion-floating-drawer"]'));
+
+    fireEvent.click(within(soloCard).getByRole('button', { name: '浮层面板' }));
+    expect(soloDock).toHaveAttribute('data-dock-mode', 'docked');
+    expect(soloCard.querySelector('[data-slot="ai-companion-dock-rail"]')).not.toBeNull();
+    assertZeroTransformAncestorChain(soloCard.querySelector(`[data-formal-ink-workspace="${soloNodeId}:${slotId}"]`));
+    assertZeroTransformAncestorChain(soloCard.querySelector('[data-slot="ai-companion-dock-rail"]'));
+
+    fireEvent.click(within(soloCard).getByRole('button', { name: '右侧并排对照' }));
+    expect(soloDock).toHaveAttribute('data-dock-mode', 'floating');
+    fireEvent.click(within(soloCard).getByRole('button', { name: '收起伴学' }));
+    expect(soloCard.querySelector('[data-slot="ai-companion-floating-drawer"]')).toBeNull();
+
+    // 2. 打开材料分栏题 AI 伴学 -> 同样在 floating 与 docked 之间实时双向切换且手写祖先链零 transform
+    fireEvent.click(within(matCard).getByRole('button', { name: 'AI 伴学' }));
+    const matDock = matCard.querySelector('[data-slot="ai-companion-dock"]')!;
+    expect(matDock).toHaveAttribute('data-dock-mode', 'floating');
+    expect(matCard.querySelector('[data-slot="ai-companion-floating-drawer"]')).not.toBeNull();
+    assertZeroTransformAncestorChain(matCard.querySelector(`[data-formal-ink-workspace="${matNodeId}:${slotId}"]`));
+
+    fireEvent.click(within(matCard).getByRole('button', { name: '浮层面板' }));
+    expect(matDock).toHaveAttribute('data-dock-mode', 'docked');
+    expect(matCard.querySelector('[data-slot="ai-companion-dock-rail"]')).not.toBeNull();
+    assertZeroTransformAncestorChain(matCard.querySelector(`[data-formal-ink-workspace="${matNodeId}:${slotId}"]`));
+    assertZeroTransformAncestorChain(matCard.querySelector('[data-slot="ai-companion-dock-rail"]'));
+
+    fireEvent.click(within(matCard).getByRole('button', { name: '右侧并排对照' }));
+    expect(matDock).toHaveAttribute('data-dock-mode', 'floating');
   });
 });
 

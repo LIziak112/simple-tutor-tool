@@ -24,6 +24,7 @@ import { readCookieValue, runIdToUuid } from './host-crypto-primitives.js';
 import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
 import {
   readRunRubricReviews,
+  reconcileRunRubricReviewsFromAiTasks,
   saveFinalRubricReview,
   saveSelfRubricReview,
 } from './host-rubric-reviews.js';
@@ -506,6 +507,16 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
         rubricByNodeId[node.nodeId] = node.question.rubric;
       }
     }
+    reconcileRunRubricReviewsFromAiTasks({
+      db,
+      cognitiveStore: deps.cognitiveStore,
+      namespaceId: auth.namespaceId,
+      learnerOpaqueId: deps.resolveActorOpaqueId?.(auth.actor),
+      runId: run.record.runId,
+      attemptId: run.record.attemptId,
+      rubricByNodeId,
+      nowIso: clock.nowIso(),
+    });
     const reviews = readRunRubricReviews(db, auth.namespaceId, run.record.runId, rubricByNodeId);
     c.header('Cache-Control', 'private, no-store');
     return c.json({ ok: true, data: z.record(z.string(), rubricReviewSchema).parse(reviews) });
@@ -535,6 +546,16 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     if (run.record.submittedAt === null) {
       return c.json({ ok: false, error: 'DRAFT_LOCKED', message: '交卷后方可填写量表评定。' }, 409);
     }
+    reconcileRunRubricReviewsFromAiTasks({
+      db,
+      cognitiveStore: deps.cognitiveStore,
+      namespaceId: auth.namespaceId,
+      learnerOpaqueId: deps.resolveActorOpaqueId?.(auth.actor),
+      runId: run.record.runId,
+      attemptId: run.record.attemptId,
+      rubricByNodeId: { [nodeId]: rubric },
+      nowIso: clock.nowIso(),
+    });
     const scope = { namespaceId: auth.namespaceId, runId: run.record.runId, nodeId };
     const saved =
       parsedStage.data === 'self'

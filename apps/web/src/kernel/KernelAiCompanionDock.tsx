@@ -62,10 +62,10 @@ export interface KernelAiCompanionDockProps {
 }
 
 /**
- * 桌面宽屏（`>= 1280px`）可切换的右侧固定并排伴学容器：
- * - 纯 Flex/Grid 同级流式并排与 `sticky top-16`；
- * - 零 `transform / filter / backdrop-filter / contain`，确保左侧手写纸面与题干圈画零坐标偏移；
- * - 窄屏（`< 1280px`）或浮层模式下自动回退为抽屉面板布局。
+ * 桌面宽屏（`>= 1280px`）可切换的右侧粘性并排 / 真浮层抽屉伴学容器：
+ * - `floating` 模式下保持主内容自然居中，以 `fixed` 浮层抽屉挂载伴学面板；
+ * - `docked` 模式下切换为 `xl:grid-cols-[minmax(0,1fr)_380px]` 同级流式并排与 `sticky top-16`；
+ * - 保持恒定 React Fiber 子树结构（切换模式时不卸载主画布与伴学输入框）且全程零 `transform / filter / backdrop-filter / contain`。
  */
 export function KernelAiCompanionDock({
   children,
@@ -76,35 +76,32 @@ export function KernelAiCompanionDock({
 }: KernelAiCompanionDockProps) {
   const [storedMode] = useAiCompanionDisplayMode();
   const effectiveMode = controlledMode ?? storedMode;
-  const isDockedOpen = open && companion !== null && effectiveMode === 'docked';
-
-  if (!isDockedOpen) {
-    return (
-      <div data-slot="ai-companion-dock" data-dock-mode="floating" className={className}>
-        {children}
-        {open && companion !== null ? (
-          <div data-slot="ai-companion-floating-drawer" className="mt-4">
-            {companion}
-          </div>
-        ) : null}
-      </div>
-    );
-  }
+  const hasCompanion = open && companion !== null;
+  const isDockedOpen = hasCompanion && effectiveMode === 'docked';
+  const rootClassName = isDockedOpen
+    ? `xl:grid xl:grid-cols-[minmax(0,1fr)_380px] xl:items-start xl:gap-5 ${className ?? ''}`.trim()
+    : className;
 
   return (
     <div
       data-slot="ai-companion-dock"
-      data-dock-mode="docked"
-      className={`xl:grid xl:grid-cols-[minmax(0,1fr)_380px] xl:items-start xl:gap-5 ${className ?? ''}`}
+      data-dock-mode={isDockedOpen ? 'docked' : 'floating'}
+      className={rootClassName}
     >
       <div className="min-w-0">{children}</div>
-      <aside
-        data-slot="ai-companion-dock-rail"
-        aria-label="右侧并排伴学栏"
-        className="mt-4 xl:sticky xl:top-16 xl:mt-0 xl:max-h-[calc(100dvh-5rem)] xl:overflow-y-auto"
-      >
-        {companion}
-      </aside>
+      {hasCompanion ? (
+        <aside
+          data-slot={isDockedOpen ? 'ai-companion-dock-rail' : 'ai-companion-floating-drawer'}
+          aria-label={isDockedOpen ? '右侧并排伴学栏' : '浮层伴学抽屉'}
+          className={
+            isDockedOpen
+              ? 'mt-4 xl:sticky xl:top-16 xl:mt-0 xl:max-h-[calc(100dvh-5rem)] xl:overflow-y-auto'
+              : 'fixed right-4 bottom-20 z-30 max-h-[calc(100dvh-7rem)] w-[min(380px,calc(100vw-2rem))] overflow-y-auto rounded-2xl border border-[var(--border-strong)] bg-card shadow-xl'
+          }
+        >
+          {companion}
+        </aside>
+      ) : null}
     </div>
   );
 }

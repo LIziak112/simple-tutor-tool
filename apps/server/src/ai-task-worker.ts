@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { Clock, NamespaceId, ActorOpaqueId } from '@learning-kernel/core';
 import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
 import type { FormalAiTaskService } from './formal-ai-task-service.js';
+import { syncRubricOpinionFromAiTranscript } from './host-rubric-reviews.js';
 import { activeAiLearner, completeStudentAiTask } from './student-ai-provider.js';
 
 const companionRecord = z.object({
@@ -87,7 +88,17 @@ export class AiTaskWorker {
         if (!companion.success) {
           const formal = z.object({ kind: z.literal('formal_ai_task'), task: z.object({ id: z.uuid() }) }).safeParse(row.content);
           if (!formal.success || taskId.data !== formal.data.task.id) continue;
-          if (await this.deps.formal.consumeInappTask(actor, taskId.data, signal)) return true;
+          if (await this.deps.formal.consumeInappTask(actor, taskId.data, signal)) {
+            syncRubricOpinionFromAiTranscript({
+              db: this.deps.getDb(),
+              cognitiveStore: store,
+              namespaceId: row.namespaceId as NamespaceId,
+              learnerOpaqueId: row.learnerOpaqueId as ActorOpaqueId,
+              taskId: taskId.data,
+              nowIso: this.deps.clock.nowIso(),
+            });
+            return true;
+          }
           if (signal.aborted) return false;
           continue;
         }

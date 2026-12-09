@@ -33,6 +33,7 @@ import {
   DirectiveSessionProvider,
 } from '@/features/markdown/directives/session-context';
 import { BlockHost } from './BlockHost.js';
+import { KernelAiCompanionDock, useAiCompanionDisplayMode } from './KernelAiCompanionDock.js';
 import { KernelFormalInkWorkspace } from './KernelFormalInkWorkspace.js';
 import { useSafeLocationSearch } from './KernelFormalQuestionAiSection.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
@@ -422,14 +423,27 @@ function QuestionEvidenceStatus({
   );
 }
 
-function resolveCardClassNames(inMaterialSplit: boolean, isFocused: boolean, sideBySideScratch: boolean) {
-  const widthCap = inMaterialSplit ? 'w-full' : sideBySideScratch ? 'w-full max-w-[1360px]' : 'w-full max-w-[880px]';
+function resolveCardClassNames(
+  inMaterialSplit: boolean,
+  isFocused: boolean,
+  sideBySideScratch: boolean,
+  isDockedOpen: boolean,
+) {
+  const dockWidth = inMaterialSplit
+    ? 'w-full'
+    : isDockedOpen
+      ? sideBySideScratch
+        ? 'mx-auto w-full max-w-[1680px]'
+        : 'mx-auto w-full max-w-[1280px]'
+      : sideBySideScratch
+        ? 'mx-auto w-full max-w-[1360px]'
+        : 'mx-auto w-full max-w-[880px]';
   return {
-    wrapper: inMaterialSplit ? 'scroll-mt-20 space-y-4' : 'scroll-mt-20 flex flex-col gap-5 lg:flex-row lg:items-start lg:justify-center',
-    card: `min-w-0 flex-1 space-y-5 rounded-xl border bg-card p-5 text-card-foreground shadow-[var(--card-shadow)] transition-colors sm:p-6 ${widthCap} ${
+    wrapper: 'scroll-mt-20 w-full',
+    dock: dockWidth,
+    card: `min-w-0 w-full space-y-5 rounded-xl border bg-card p-5 text-card-foreground shadow-[var(--card-shadow)] transition-colors sm:p-6 ${
       isFocused ? 'border-[var(--border-strong)]' : 'border-[var(--border-hairline)]'
     }`,
-    floating: inMaterialSplit ? 'w-full' : 'w-full shrink-0 lg:sticky lg:top-18 lg:w-[360px]',
   };
 }
 
@@ -444,6 +458,7 @@ export function KernelQuestionNodeCard({
 }: KernelQuestionNodeCardProps) {
   const { nodeSpec, idx } = entry;
   const locationSearch = useSafeLocationSearch();
+  const [companionDisplayMode] = useAiCompanionDisplayMode();
   const handledAiQuestionRef = useRef<string | null>(null);
   const nodeView = shared.view.nodes?.[nodeSpec.nodeId];
   const primarySlot = nodeSpec.slots[0];
@@ -585,7 +600,23 @@ export function KernelQuestionNodeCard({
 
   const isScratchActive = shared.toolController.isActive(nodeSpec.nodeId, 'ownclass.scratchpad');
   const sideBySideScratch = isScratchActive && scratchLayout === 'side';
-  const cls = resolveCardClassNames(inMaterialSplit, shared.focusedNodeId === nodeSpec.nodeId, sideBySideScratch);
+  const hasOpenFloatingPanel = SHARED_TOOL_REGISTRY.resolveSurfacesForMount(
+    'floating-panel',
+    toolCtx,
+    shared.effectivePlacement,
+  ).some(
+    (plugin) =>
+      shared.toolController.shouldMountSurface(toolCtx.scopeKey, plugin.toolId) &&
+      (shared.toolController.isActive(toolCtx.scopeKey, plugin.toolId) ||
+        plugin.keepSurfaceVisibleWhenInactive === true),
+  );
+  const isDockedOpen = hasOpenFloatingPanel && companionDisplayMode === 'docked';
+  const cls = resolveCardClassNames(
+    inMaterialSplit,
+    shared.focusedNodeId === nodeSpec.nodeId,
+    sideBySideScratch,
+    isDockedOpen,
+  );
 
   return (
     <div
@@ -595,114 +626,122 @@ export function KernelQuestionNodeCard({
       onClick={() => shared.onSelectNode(nodeSpec.nodeId)}
       className={cls.wrapper}
     >
-      <div className={cls.card}>
-        <QuestionCardHeader
-          idx={idx}
-          typeLabel={typeLabel}
-          meta={meta}
-          outcomeBadge={outcomeBadge}
-          toolController={shared.toolController}
-          effectivePlacement={shared.effectivePlacement}
-          toolCtx={toolCtx}
-          toolExtra={toolExtra}
-          isFlagged={isFlagged}
-          isUnsure={isUnsure}
-          onToggleFlagged={onToggleFlagged}
-          onToggleUnsure={onToggleUnsure}
-        />
-        <div
-          data-three-canvas-layout={sideBySideScratch ? 'side' : 'stack'}
-          className={sideBySideScratch ? 'grid gap-5 md:grid-cols-2 md:items-start' : 'space-y-4'}
-        >
-          <div className="min-w-0 space-y-4">
-            <QuestionStemAndSlots
-              runId={shared.runId}
-              nodeSpec={nodeSpec}
-              stemItem={stemItem}
-              primaryItem={primaryItem}
-              publicItems={shared.publicItems}
-              client={shared.client}
-              readOnly={shared.readOnly}
-              canWrite={flags.canWrite}
-              isSubmitPending={isSubmitPending}
-              annotationTargetId={annotationTargetId}
-              submittedInk={submittedInk}
-              drafts={shared.drafts}
-              inlineBlankCount={inlineBlankCount}
-              fillSessionState={fillSessionState}
-              stemPreviewNode={stemPreviewNode}
-              formalInkExpanded={formalInkExpanded}
-              onFormalInkExpandedChange={(next) => {
-                setFormalInkExpanded(next);
-                if (!next) shared.toolController.deactivate(nodeSpec.nodeId, 'ownclass.ink');
-              }}
-            />
+      <KernelAiCompanionDock
+        open={hasOpenFloatingPanel}
+        mode={companionDisplayMode}
+        className={cls.dock}
+        companion={
+          <ToolSurfaceHost<KernelToolExtra>
+            mount="floating-panel"
+            registry={SHARED_TOOL_REGISTRY}
+            controller={shared.toolController}
+            placement={shared.effectivePlacement}
+            context={toolCtx}
+            extra={toolExtra}
+            className="w-full"
+          />
+        }
+      >
+        <div className={cls.card}>
+          <QuestionCardHeader
+            idx={idx}
+            typeLabel={typeLabel}
+            meta={meta}
+            outcomeBadge={outcomeBadge}
+            toolController={shared.toolController}
+            effectivePlacement={shared.effectivePlacement}
+            toolCtx={toolCtx}
+            toolExtra={toolExtra}
+            isFlagged={isFlagged}
+            isUnsure={isUnsure}
+            onToggleFlagged={onToggleFlagged}
+            onToggleUnsure={onToggleUnsure}
+          />
+          <div
+            data-three-canvas-layout={sideBySideScratch ? 'side' : 'stack'}
+            className={sideBySideScratch ? 'grid gap-5 md:grid-cols-2 md:items-start' : 'space-y-4'}
+          >
+            <div className="min-w-0 space-y-4">
+              <QuestionStemAndSlots
+                runId={shared.runId}
+                nodeSpec={nodeSpec}
+                stemItem={stemItem}
+                primaryItem={primaryItem}
+                publicItems={shared.publicItems}
+                client={shared.client}
+                readOnly={shared.readOnly}
+                canWrite={flags.canWrite}
+                isSubmitPending={isSubmitPending}
+                annotationTargetId={annotationTargetId}
+                submittedInk={submittedInk}
+                drafts={shared.drafts}
+                inlineBlankCount={inlineBlankCount}
+                fillSessionState={fillSessionState}
+                stemPreviewNode={stemPreviewNode}
+                formalInkExpanded={formalInkExpanded}
+                onFormalInkExpandedChange={(next) => {
+                  setFormalInkExpanded(next);
+                  if (!next) shared.toolController.deactivate(nodeSpec.nodeId, 'ownclass.ink');
+                }}
+              />
+            </div>
+            <div className="min-w-0 space-y-4">
+              <ToolSurfaceHost<KernelToolExtra>
+                mount="slot-inline"
+                registry={SHARED_TOOL_REGISTRY}
+                controller={shared.toolController}
+                placement={shared.effectivePlacement}
+                context={toolCtx}
+                extra={toolExtra}
+              />
+            </div>
           </div>
-          <div className="min-w-0 space-y-4">
-            <ToolSurfaceHost<KernelToolExtra>
-              mount="slot-inline"
-              registry={SHARED_TOOL_REGISTRY}
-              controller={shared.toolController}
-              placement={shared.effectivePlacement}
-              context={toolCtx}
-              extra={toolExtra}
-            />
-          </div>
+          <ToolSurfaceHost<KernelToolExtra>
+            mount="block-overlay"
+            registry={SHARED_TOOL_REGISTRY}
+            controller={shared.toolController}
+            placement={shared.effectivePlacement}
+            context={toolCtx}
+            extra={toolExtra}
+          />
+          <QuestionEvidenceStatus
+            idx={idx}
+            evidence={evidence}
+            showSealedScratch={flags.showSealedScratch}
+            evidenceError={Boolean(shared.submittedEvidence.error)}
+          />
+          <KernelCloudDraftBanners nodeId={nodeSpec.nodeId} readOnly={shared.readOnly} cloudDrafts={shared.drafts.cloudDrafts} />
+          <KernelOrderingSelfReviewSection
+            nodeId={nodeSpec.nodeId}
+            primarySlotId={primarySlot.slotId}
+            primaryItem={primaryItem}
+            nodeView={nodeView}
+            reference={shared.orderingMap?.[nodeSpec.nodeId]}
+            selfReview={shared.reviewMap?.[nodeSpec.nodeId]}
+            pendingKeys={shared.pendingKeys}
+            onSaveOrderingReview={shared.onSaveOrderingReview}
+          />
+          <KernelNodeFeedbackSection
+            nodeSpec={nodeSpec}
+            nodeView={nodeView}
+            primarySlot={primarySlot}
+            primaryItem={primaryItem}
+            publicItems={shared.publicItems}
+            outcomeBadge={outcomeBadge}
+            reviewEntry={shared.reviewMap?.[nodeSpec.nodeId]}
+          />
+          <QuestionActionBar
+            readOnly={shared.readOnly}
+            canWrite={flags.canWrite}
+            canAmendWithOpenAttempt={flags.canAmendOpen}
+            canHint={flags.canHint}
+            isHintPending={shared.pendingKeys.has(`hint:${nodeSpec.nodeId}`)}
+            isSubmitPending={isSubmitPending}
+            onRequestHint={() => void shared.onRequestHint(nodeSpec.nodeId)}
+            onSubmit={() => void shared.onSubmitOrAmendNode(nodeSpec)}
+          />
         </div>
-        <ToolSurfaceHost<KernelToolExtra>
-          mount="block-overlay"
-          registry={SHARED_TOOL_REGISTRY}
-          controller={shared.toolController}
-          placement={shared.effectivePlacement}
-          context={toolCtx}
-          extra={toolExtra}
-        />
-        <QuestionEvidenceStatus
-          idx={idx}
-          evidence={evidence}
-          showSealedScratch={flags.showSealedScratch}
-          evidenceError={Boolean(shared.submittedEvidence.error)}
-        />
-        <KernelCloudDraftBanners nodeId={nodeSpec.nodeId} readOnly={shared.readOnly} cloudDrafts={shared.drafts.cloudDrafts} />
-        <KernelOrderingSelfReviewSection
-          nodeId={nodeSpec.nodeId}
-          primarySlotId={primarySlot.slotId}
-          primaryItem={primaryItem}
-          nodeView={nodeView}
-          reference={shared.orderingMap?.[nodeSpec.nodeId]}
-          selfReview={shared.reviewMap?.[nodeSpec.nodeId]}
-          pendingKeys={shared.pendingKeys}
-          onSaveOrderingReview={shared.onSaveOrderingReview}
-        />
-        <KernelNodeFeedbackSection
-          nodeSpec={nodeSpec}
-          nodeView={nodeView}
-          primarySlot={primarySlot}
-          primaryItem={primaryItem}
-          publicItems={shared.publicItems}
-          outcomeBadge={outcomeBadge}
-          reviewEntry={shared.reviewMap?.[nodeSpec.nodeId]}
-        />
-        <QuestionActionBar
-          readOnly={shared.readOnly}
-          canWrite={flags.canWrite}
-          canAmendWithOpenAttempt={flags.canAmendOpen}
-          canHint={flags.canHint}
-          isHintPending={shared.pendingKeys.has(`hint:${nodeSpec.nodeId}`)}
-          isSubmitPending={isSubmitPending}
-          onRequestHint={() => void shared.onRequestHint(nodeSpec.nodeId)}
-          onSubmit={() => void shared.onSubmitOrAmendNode(nodeSpec)}
-        />
-      </div>
-      <ToolSurfaceHost<KernelToolExtra>
-        mount="floating-panel"
-        registry={SHARED_TOOL_REGISTRY}
-        controller={shared.toolController}
-        placement={shared.effectivePlacement}
-        context={toolCtx}
-        extra={toolExtra}
-        className={cls.floating}
-      />
+      </KernelAiCompanionDock>
     </div>
   );
 }
