@@ -6,7 +6,7 @@ import {
   type AnnotationDoc,
   type HistoricalAnnotation,
 } from '@tutor/contract';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { z } from 'zod';
 import { KernelEvidenceCanvas, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
@@ -18,7 +18,29 @@ export { KernelEvidenceCanvas, type EvidencePoint, type EvidenceStroke } from '@
 export { optionInkAnchor, questionInkAnchor } from './question-ink-anchors.js';
 
 const ANNOTATION_ACTION_BTN =
-  'min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50';
+  'inline-flex min-h-11 min-w-11 items-center justify-center gap-1 rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50';
+
+const ANNOTATION_ACTIVE_BTN =
+  'inline-flex min-h-11 min-w-11 items-center justify-center gap-1 rounded-lg border border-primary bg-[var(--surface-selected)] px-2.5 py-1 text-xs font-semibold text-primary shadow-2xs transition-colors disabled:opacity-50';
+
+type AnnotationToolPreset = {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: 'pen' | 'highlighter' | 'eraser';
+  readonly color: string;
+  readonly weight: number;
+  readonly swatchBg: string;
+};
+
+const ANNOTATION_TOOL_PRESETS: readonly AnnotationToolPreset[] = [
+  { id: 'pen-black', label: '墨黑', kind: 'pen', color: '#1f2328', weight: 4, swatchBg: '#1f2328' },
+  { id: 'pen-red', label: '朱红', kind: 'pen', color: '#dc2626', weight: 4, swatchBg: '#dc2626' },
+  { id: 'pen-blue', label: '靛蓝', kind: 'pen', color: '#1d4ed8', weight: 4, swatchBg: '#1d4ed8' },
+  { id: 'hl-yellow', label: '荧光黄', kind: 'highlighter', color: 'rgba(250, 204, 21, 0.45)', weight: 16, swatchBg: '#facc15' },
+  { id: 'hl-green', label: '荧光绿', kind: 'highlighter', color: 'rgba(74, 222, 128, 0.42)', weight: 16, swatchBg: '#4ade80' },
+];
+
+const ANNOTATION_ERASE_RADIUS = 18;
 
 const markSchema = z.strictObject({
   id: z.string(),
@@ -207,7 +229,6 @@ function strokeCentre(points: readonly { x: number; y: number }[]) {
   return { x: (minX + maxX) / 2, y: (minY + maxY) / 2 };
 }
 
-/** Anchor each complete stroke to the content enclosing the centre of its bounds. */
 function choosePlacement(target: HTMLElement, stroke: EvidenceStroke): InkPlacement | undefined {
   const centre = strokeCentre(stroke.points);
   const { anchors } = measureAnchors(target);
@@ -236,6 +257,35 @@ function replayStroke(stroke: NativeStroke, canvasHeight: number, destination?: 
   };
 }
 
+function distSqToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return (px - ax) * (px - ax) + (py - ay) * (py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  const cx = ax + t * dx;
+  const cy = ay + t * dy;
+  return (px - cx) * (px - cx) + (py - cy) * (py - cy);
+}
+
+function eraserHitsProjectedStroke(projected: EvidenceStroke, gesturePoints: readonly { x: number; y: number }[]): boolean {
+  if (projected.points.length === 0 || gesturePoints.length === 0) return false;
+  const rSq = (ANNOTATION_ERASE_RADIUS + projected.weight / 2) ** 2;
+  for (const gp of gesturePoints) {
+    if (projected.points.length === 1) {
+      const p0 = projected.points[0]!;
+      if ((gp.x - p0.x) ** 2 + (gp.y - p0.y) ** 2 <= rSq) return true;
+      continue;
+    }
+    for (let i = 1; i < projected.points.length; i += 1) {
+      const prev = projected.points[i - 1]!;
+      const cur = projected.points[i]!;
+      if (distSqToSegment(gp.x, gp.y, prev.x, prev.y, cur.x, cur.y) <= rSq) return true;
+    }
+  }
+  return false;
+}
+
 export function KernelAnnotationPanel({
   runId, nodeId, client, readOnly, onClose, active = true, targetId, draftScope,
 }: {
@@ -257,6 +307,28 @@ export function KernelAnnotationPanel({
   const [status, setStatus] = useState('');
   const [baseStatus, setBaseStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [retry, setRetry] = useState(() => 0);
+
+  const [selectedToolId, setSelectedToolId] = useState<string>('pen-blue');
+  const [userPickedTool, setUserPickedTool] = useState(false);
+  const [confirmingClear, setConfirmingClear] = useState(false);
+  const [undoStack, setUndoStack] = useState<NativeStroke[][]>([]);
+  const [redoStack, setRedoStack] = useState<NativeStroke[][]>([]);
+
+  const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(() =>
+    targetId && typeof document !== 'undefined' ? document.getElementById(targetId) : null,
+  );
+  useLayoutEffect(() => {
+    if (typeof document === 'undefined' || !targetId) {
+      setPortalTarget(null);
+      return;
+    }
+    setPortalTarget(document.getElementById(targetId));
+  }, [targetId]);
+
+  useEffect(() => {
+    if (!active) setConfirmingClear(false);
+  }, [active]);
+
   const localKey = draftScope && !readOnly
     ? 'ownclass:question-ink:v1:' + JSON.stringify([draftScope, runId, nodeId])
     : undefined;
@@ -282,7 +354,6 @@ export function KernelAnnotationPanel({
     const copy = localCopy.current;
     if (!copy || copy.key !== localKey) return false;
     try {
-      // Leave newer edits from another tab alone, including after a slow cloud receipt.
       if (window.localStorage.getItem(copy.key) !== copy.raw) return false;
       const raw = JSON.stringify({ confirmed, pending: unconfirmed });
       if (raw !== copy.raw) window.localStorage.setItem(copy.key, raw);
@@ -414,6 +485,8 @@ export function KernelAnnotationPanel({
     setSaving(false);
     setStatus('');
     setBaseStatus('loading');
+    setUndoStack([]);
+    setRedoStack([]);
     locked.current = false;
 
     function showLocal() {
@@ -456,8 +529,6 @@ export function KernelAnnotationPanel({
       setState(remote);
       if (remote.kind !== 'native') return;
       if (restored) {
-        // The queued write retains its original revision, snapshot and mutation ID.
-        // An older GET is only the confirmed view; it cannot replace the queued ink.
         void save(restored, cached?.confirmed ?? remote);
       } else {
         remember(remote);
@@ -509,11 +580,21 @@ export function KernelAnnotationPanel({
 
   const shown = readOnly && phase === 'correction' && correctionState ? correctionState : (pending?.draft ?? state);
   const editable = active && !readOnly && !pending;
-  const target = targetId ? document.getElementById(targetId) : null;
+  const target = portalTarget ?? (targetId && typeof document !== 'undefined' ? document.getElementById(targetId) : null);
   const placements = useQuestionInkPlacements(shown.kind === 'native' ? target : null);
   const marks = shown.kind === 'native' ? shown.marks : [];
   const historicalEditable = shown.kind === 'historical' && shown.source.access === 'editable'
     && !shown.source.sealedAt && shown.source.layout !== null && !readOnly;
+
+  const activePreset = ANNOTATION_TOOL_PRESETS.find((p) => p.id === selectedToolId);
+  const isEraserMode = selectedToolId === 'eraser';
+  const canvasColor = userPickedTool && activePreset
+    ? activePreset.color
+    : inkPrefs.evidenceCanvas.color;
+  const canvasWeight = userPickedTool && activePreset
+    ? activePreset.weight
+    : inkPrefs.evidenceCanvas.weight;
+  const canvasTool: 'pen' | 'highlighter' = activePreset?.kind === 'highlighter' ? 'highlighter' : 'pen';
 
   function selectPhase(next: 'scratch' | 'correction') {
     if (next === phase) return;
@@ -521,8 +602,51 @@ export function KernelAnnotationPanel({
     setBaseStatus('loading');
   }
 
-  function addNativeStroke(stroke: EvidenceStroke) {
-    if (state.kind !== 'native') return;
+  function commitUserStrokeChange(nextStrokes: NativeStroke[]) {
+    if (state.kind !== 'native' || !editable) return;
+    setUndoStack((prev) => [...prev.slice(-39), state.strokes]);
+    setRedoStack([]);
+    saveInk(nextStrokes);
+  }
+
+  function handleUndo() {
+    if (state.kind !== 'native' || !editable || undoStack.length === 0) return;
+    const previous = undoStack[undoStack.length - 1];
+    if (!previous) return;
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((prev) => [...prev, state.strokes]);
+    saveInk(previous);
+  }
+
+  function handleRedo() {
+    if (state.kind !== 'native' || !editable || redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    if (!next) return;
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((prev) => [...prev, state.strokes]);
+    saveInk(next);
+  }
+
+  function handleNativeCanvasGesture(stroke: EvidenceStroke) {
+    if (state.kind !== 'native' || !editable) return;
+    if (isEraserMode) {
+      const destinations = new Map(placements.anchors.map((placement) => [placement.key, placement]));
+      let erasedAny = false;
+      const updated = state.strokes.map((existing) => {
+        if (existing.deleted) return existing;
+        const dest = existing.placement && destinations.get(existing.placement.key);
+        const projected = dest
+          ? replayStroke(existing, placements.height, dest)
+          : replayStroke(existing, QUESTION_INK_SIZE);
+        if (eraserHitsProjectedStroke(projected, stroke.points)) {
+          erasedAny = true;
+          return { ...existing, deleted: true };
+        }
+        return existing;
+      });
+      if (erasedAny) commitUserStrokeChange(updated);
+      return;
+    }
     const placement = target ? choosePlacement(target, stroke) : undefined;
     const next: NativeStroke = {
       strokeId: crypto.randomUUID(), tool: stroke.tool, color: stroke.color, width: stroke.weight,
@@ -530,7 +654,7 @@ export function KernelAnnotationPanel({
       coordinateHeight: placements.height,
       ...(placement ? { placement } : {}),
     };
-    void saveInk([...state.strokes, next]);
+    commitUserStrokeChange([...state.strokes, next]);
   }
 
   function saveInk(strokes: NativeStroke[]) {
@@ -560,18 +684,21 @@ export function KernelAnnotationPanel({
       else unplaced.push(replayStroke(stroke, QUESTION_INK_SIZE));
     }
   }
+
+  const hasActiveStrokes = shown.kind === 'native' && shown.strokes.some((s) => !s.deleted);
   const nativeCanvas = shown.kind === 'native' && target && (editable || attached.length > 0) ? (
     <KernelEvidenceCanvas
       width={QUESTION_INK_SIZE}
       height={placements.height}
       label="题干圈画画布"
       adaptToTheme
-      color={inkPrefs.evidenceCanvas.color}
-      weight={inkPrefs.evidenceCanvas.weight}
+      tool={canvasTool}
+      color={canvasColor}
+      weight={canvasWeight}
       allowTouchDraw={inkPrefs.allowTouchDraw}
       className="absolute inset-0 z-10 h-full w-full"
       strokes={attached}
-      onStroke={editable ? addNativeStroke : undefined}
+      onStroke={editable ? handleNativeCanvasGesture : undefined}
     />
   ) : null;
 
@@ -580,16 +707,114 @@ export function KernelAnnotationPanel({
       {target && nativeCanvas ? createPortal(nativeCanvas, target) : null}
       {active ? (
         <section aria-label="题干圈画记录" className="mt-2 space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-card p-3.5 text-xs">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-semibold">题干批注记录{marks.length > 0 ? '（' + marks.length + '）' : ''}</span>
             <button
               type="button"
               onClick={onClose}
-              className="min-h-8 max-md:min-h-11 max-md:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11 rounded-md px-2 text-muted-foreground"
+              className={ANNOTATION_ACTION_BTN}
             >
               收起
             </button>
           </div>
+
+          {!readOnly && shown.kind === 'native' ? (
+            <div
+              role="toolbar"
+              aria-label="题干圈画工具栏"
+              className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/70 p-1.5"
+            >
+              <div className="flex flex-wrap items-center gap-1">
+                {ANNOTATION_TOOL_PRESETS.map((preset) => {
+                  const isSelected = selectedToolId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      aria-pressed={isSelected}
+                      disabled={!editable}
+                      onClick={() => {
+                        setUserPickedTool(true);
+                        setSelectedToolId(preset.id);
+                      }}
+                      className={isSelected ? ANNOTATION_ACTIVE_BTN : ANNOTATION_ACTION_BTN}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="size-3 rounded-full border border-black/15"
+                        style={{ backgroundColor: preset.swatchBg }}
+                      />
+                      <span>{preset.label}</span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  aria-pressed={isEraserMode}
+                  disabled={!editable}
+                  onClick={() => {
+                    setUserPickedTool(true);
+                    setSelectedToolId('eraser');
+                  }}
+                  className={isEraserMode ? ANNOTATION_ACTIVE_BTN : ANNOTATION_ACTION_BTN}
+                >
+                  橡皮擦
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  disabled={!editable || undoStack.length === 0}
+                  onClick={handleUndo}
+                  className={ANNOTATION_ACTION_BTN}
+                >
+                  撤销
+                </button>
+                <button
+                  type="button"
+                  disabled={!editable || redoStack.length === 0}
+                  onClick={handleRedo}
+                  className={ANNOTATION_ACTION_BTN}
+                >
+                  重做
+                </button>
+                {confirmingClear ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={!editable}
+                      onClick={() => {
+                        setConfirmingClear(false);
+                        commitUserStrokeChange([]);
+                      }}
+                      className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-destructive bg-destructive px-2.5 py-1 text-xs font-medium text-destructive-foreground"
+                    >
+                      确认清空？
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!editable}
+                      onClick={() => setConfirmingClear(false)}
+                      className={ANNOTATION_ACTION_BTN}
+                    >
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!editable || !hasActiveStrokes}
+                    onClick={() => setConfirmingClear(true)}
+                    className={`${ANNOTATION_ACTION_BTN} text-destructive`}
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : null}
+
           {readOnly && correctionState !== null ? (
             <div role="group" aria-label="历史圈画阶段" className="flex flex-wrap gap-2">
               {([
@@ -603,8 +828,8 @@ export function KernelAnnotationPanel({
                   onClick={() => selectPhase(value)}
                   className={
                     phase === value
-                      ? 'min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg border border-primary bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground shadow-2xs transition-colors'
-                      : ANNOTATION_ACTION_BTN
+                      ? 'min-h-11 min-w-11 pointer-coarse:min-h-11 rounded-lg border border-primary bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground shadow-2xs transition-colors'
+                      : `${ANNOTATION_ACTION_BTN} pointer-coarse:min-h-11`
                   }
                 >
                   {text}
@@ -672,21 +897,16 @@ export function KernelAnnotationPanel({
                 value={noteText}
                 onChange={(e) => setNoteText(e.target.value)}
                 placeholder="记下题干关键条件或审题提醒…"
-                className="min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5"
+                className="min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5"
               />
               <button
                 type="submit"
                 disabled={!editable || !noteText.trim()}
-                className="min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 rounded-lg bg-primary px-3 text-primary-foreground disabled:opacity-50"
+                className="min-h-11 rounded-lg bg-primary px-3 text-primary-foreground disabled:opacity-50"
               >
                 保存批注
               </button>
             </form>
-          ) : null}
-          {localKey && shown.kind === 'native' && shown.strokes.some(stroke => !stroke.deleted) ? (
-            <button type="button" disabled={!editable} onClick={() => saveInk([])} className={ANNOTATION_ACTION_BTN}>
-              清除题干笔迹
-            </button>
           ) : null}
           {status ? <p role="status">{status}</p> : null}
           {localSaved !== undefined && pending ? (

@@ -1,10 +1,9 @@
 /**
  * OwnClass v3 触感槽位输入渲染器注册表（`createReactSlotInputRegistry`）
  *
- * - 对齐 `@tutor/contract` 权威题型：`multi`、`choice`、`judge`、`response`、`solve`、`apply`、`find-error`。
- * - 单选/判断使用包裹在样式化 `<label>` 卡片内的原生 `<input type="radio" className="sr-only" />`，支持键盘方向键导航与焦点环。
- * - 完整绑定 `<label htmlFor={inputId}>`、`id={inputId}` 与 `aria-describedby`。
- * - 粗指针设备（含 iPad 横屏）交互控件统一满足 `>= 44×44px` 热区红线。
+ * - 对齐 `@tutor/contract` 权威题型：`multi`、`choice`、`judge`、`fill`、`response`、`solve`、`apply`、`find-error`。
+ * - 题干已含 `[[...]]` 原位挖空的 `fill` 题自动隐藏底部重复填空框；无原位挖空的 `fill` 题与解答题最终结论槽接入 `KernelFinalAnswerInput`（支持本地零 CDN `MathLive` 公式键盘）。
+ * - 含 `ownclass.ink` 的手写/解答题在最终结论下方默认展开 `KernelFormalInkWorkspace`。
  */
 import {
   optionIndexToLetter,
@@ -14,18 +13,21 @@ import {
   type SlotInputRenderContext,
   toggleMultiChoiceValue,
 } from '@ownclass/web-sdk';
-import type { ReactNode } from 'react';
 import {
+  type KernelInkDoc,
+  type MatchingOptionsStudent,
+  type MatchingSlot,
   materialPublicSchema,
   questionPublicSchema,
   studentAnswerFromScalar,
-  type MatchingOptionsStudent,
-  type MatchingSlot,
 } from '@tutor/contract';
-import { expandSelectionIds } from '@tutor/md-dsl';
+import { expandSelectionIds, processor } from '@tutor/md-dsl';
+import type { ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
-import { optionInkAnchor, questionInkAnchor } from './question-ink-anchors.js';
+import { KernelFinalAnswerInput } from './KernelFinalAnswerInput.js';
+import { KernelFormalInkWorkspace } from './KernelFormalInkWorkspace.js';
 import { OrderingSlotInput } from './OrderingSlotInput.js';
+import { optionInkAnchor, questionInkAnchor } from './question-ink-anchors.js';
 
 const LONG_TEXT_TYPES = new Set([
   'response',
@@ -44,13 +46,74 @@ const FINAL_ANSWER_HANDWRITTEN_TYPES = new Set([
   'find-error',
 ]);
 
-interface MatchingInput {
+const INLINE_BLANK_RE = /\[\[[^[\]]*\]\]/g;
+
+interface AstNodeLike {
+  readonly type?: string;
+  readonly name?: string;
+  readonly value?: unknown;
+  readonly children?: readonly AstNodeLike[];
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+/** 精确统计题干非数学/代码环境内的 `[[...]]` / `:blank` 原位挖空数量（跳过 `$[[1,2]]$` 等公式记号）。 */
+export function countInlineStemBlanks(stemMd: string): number {
+  if (!stemMd.includes('[[') && !stemMd.includes(':blank')) return 0;
+  const root = processor.parse(stemMd) as AstNodeLike;
+  let count = 0;
+  const walk = (node: AstNodeLike): void => {
+    const t = node.type;
+    if (t === 'math' || t === 'inlineMath' || t === 'code' || t === 'inlineCode') {
+      return;
+    }
+    if (t === 'textDirective' && node.name === 'blank') {
+      count += 1;
+      return;
+    }
+    if (t === 'text' && typeof node.value === 'string' && node.value.includes('[[')) {
+      INLINE_BLANK_RE.lastIndex = 0;
+      const matches = node.value.match(INLINE_BLANK_RE);
+      if (matches) count += matches.length;
+      return;
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) walk(child);
+    }
+  };
+  walk(root);
+  return count;
+}
+
+function readStemMdFromItem(item: PublicItemDto | undefined): string {
+  const payload = item?.publicPayload;
+  if (!isPlainObject(payload)) return '';
+  return typeof payload['stemMd'] === 'string' ? payload['stemMd'] : '';
+}
+
+export interface MatchingInput {
   readonly pool: MatchingOptionsStudent;
   readonly slots: readonly MatchingSlot[];
 }
 
-interface OwnClassSlotInputContext extends SlotInputRenderContext {
-  readonly meta: SlotInputRenderContext['meta'] & { readonly matching?: MatchingInput | undefined };
+export interface FormalInkSlotMountProps {
+  readonly draftKey: string;
+  readonly inputEnabled: boolean;
+  readonly initial?: KernelInkDoc | undefined;
+  readonly onInkChange: (doc: KernelInkDoc) => void;
+  readonly stemPreview?: ReactNode | undefined;
+  readonly expanded?: boolean | undefined;
+  readonly onExpandedChange?: ((expanded: boolean) => void) | undefined;
+}
+
+export interface OwnClassSlotInputContext extends SlotInputRenderContext {
+  readonly meta: SlotInputRenderContext['meta'] & {
+    readonly matching?: MatchingInput | undefined;
+    readonly inlineBlankCount?: number | undefined;
+    readonly formalInk?: FormalInkSlotMountProps | undefined;
+  };
 }
 
 const matchingInputSchema = questionPublicSchema.pick({
@@ -70,7 +133,6 @@ export function readMatchingInput(
   const { matchingOptions: pool, matchingSlots, materialRefs: questionRefs = [] } = parsed.data;
   if (matchingSlots) return { pool, slots: matchingSlots };
 
-  // 早期冻结题目将配对声明与已授权共享材料快照分开携带，按材料槽位顺序展开还原。
   const materials = new Map<string, readonly string[]>();
   for (const { itemId, version } of materialRefs) {
     const material = publicItems.get(`${itemId}@${version}`);
@@ -183,7 +245,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                   <button
                     type="button"
                     onClick={handleClearAll}
-                    className="min-h-7 max-md:min-h-11 pointer-coarse:min-h-11 rounded-md border border-[var(--border-control)] bg-card px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                    className="min-h-11 rounded-md border border-[var(--border-control)] bg-card px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                   >
                     清空全部
                   </button>
@@ -267,7 +329,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                         disabled={ctx.disabled}
                         value={chosenMeta ? chosenId : ''}
                         onChange={(e) => handleSelectSlot(mSlot.id, e.target.value)}
-                        className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5 text-sm text-foreground shadow-2xs transition-colors focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/30 disabled:opacity-60"
+                        className="min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5 text-sm text-foreground shadow-2xs transition-colors focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/30 disabled:opacity-60"
                       >
                         <option value="">— 请选择候选项 —</option>
                         {matchingOptions.map((opt, idx) => {
@@ -292,7 +354,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                           type="button"
                           aria-label={`清空第 ${mSlot.ordinal} 空`}
                           onClick={() => handleSelectSlot(mSlot.id, '')}
-                          className="min-h-9 max-md:min-h-11 pointer-coarse:min-h-11 shrink-0 rounded-lg border border-[var(--border-control)] bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                          className="min-h-11 shrink-0 rounded-lg border border-[var(--border-control)] bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                         >
                           清空
                         </button>
@@ -501,18 +563,41 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     },
   });
 
-  // 4. 解答/简答/应用/纠错长文本作答区
+  // 4. 填空题：题干已含 `[[...]]` 原位挖空时隐藏底部重复框；无原位挖空时保留底部输入并支持公式键盘
+  registry.register({
+    id: 'ownclass.input.fill',
+    priority: 95,
+    matches: (ctx) => ctx.meta.questionType === 'fill',
+    render: (ctx: OwnClassSlotInputContext) => {
+      const inlineCount = ctx.meta.inlineBlankCount ?? countInlineStemBlanks(readStemMdFromItem(ctx.item));
+      if (inlineCount > 0) {
+        return null;
+      }
+      const inputId = `slot-${ctx.nodeId}-${ctx.slot.slotId}`;
+      return (
+        <KernelFinalAnswerInput
+          id={inputId}
+          label="填空答案"
+          value={ctx.value}
+          disabled={ctx.disabled}
+          onChange={ctx.onChange}
+          placeholder="输入填空答案（支持随手写或切换公式键盘）"
+          inkAnchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', ctx.slot.slotId) : undefined}
+        />
+      );
+    },
+  });
+
+  // 5. 解答/简答/应用/纠错作答区：最终结论槽接入 KernelFinalAnswerInput，并在下方默认展开正式手写答题纸
   registry.register({
     id: 'ownclass.input.long-text',
     priority: 80,
     matches: (ctx) => LONG_TEXT_TYPES.has(ctx.meta.questionType),
-    render: (ctx) => {
+    render: (ctx: OwnClassSlotInputContext) => {
       const inputId = `slot-${ctx.nodeId}-${ctx.slot.slotId}`;
       const hintId = `${inputId}-hint`;
       const charCount = ctx.value.trim().length;
-      const isHandwrittenFinal = FINAL_ANSWER_HANDWRITTEN_TYPES.has(
-        ctx.meta.questionType
-      );
+      const isHandwrittenFinal = FINAL_ANSWER_HANDWRITTEN_TYPES.has(ctx.meta.questionType);
       const rangeHint =
         ctx.meta.wordMin !== undefined && ctx.meta.wordMax !== undefined
           ? `建议 ${ctx.meta.wordMin}–${ctx.meta.wordMax} 字`
@@ -521,65 +606,60 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
             : ctx.meta.wordMax !== undefined
               ? `不超过 ${ctx.meta.wordMax} 字`
               : null;
+      const hintText = `已输入 ${charCount} 字${rangeHint ? ` · ${rangeHint}` : ''}`;
+
       return (
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-            <label htmlFor={inputId} className="min-w-0 font-medium text-foreground">
-              {isHandwrittenFinal
-                ? '最终答案（推导过程请展开「手写作答」）'
-                : '文字作答区'}
-            </label>
-            <span id={hintId} className="shrink-0 whitespace-nowrap tabular-nums">
-              已输入 {charCount} 字{rangeHint ? ` · ${rangeHint}` : ''}
-            </span>
-          </div>
-          <textarea
+        <div className="space-y-3">
+          <KernelFinalAnswerInput
             id={inputId}
-            aria-describedby={hintId}
-            rows={isHandwrittenFinal ? 2 : 4}
-            disabled={ctx.disabled}
+            label={isHandwrittenFinal ? '最终答案（完整推导过程可在下方正式手写区书写）' : '文字结论 / 作答区'}
             value={ctx.value}
-            onChange={(e) => ctx.onChange(e.target.value)}
+            disabled={ctx.disabled}
+            onChange={ctx.onChange}
+            hintId={hintId}
+            hintText={hintText}
+            multiline
+            rows={isHandwrittenFinal ? 2 : 3}
             placeholder={
               isHandwrittenFinal
-                ? '填写最终结论（如 3/2 或 x = 2），完整过程可在手写板书写'
-                : '在此输入完整文字解答…'
+                ? '填写最终结论（如 3/2 或 x = 2），也可切换公式键盘输入'
+                : '在此输入文字结论（下方正式手写区可直接落笔书写过程）…'
             }
-            className="w-full resize-y rounded-xl border border-[var(--border-control)] bg-card px-3.5 py-2.5 text-sm leading-relaxed text-foreground shadow-2xs transition-colors placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:opacity-60"
+            inkAnchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', ctx.slot.slotId) : undefined}
           />
+          {ctx.meta.formalInk ? (
+            <KernelFormalInkWorkspace {...ctx.meta.formalInk} />
+          ) : null}
         </div>
       );
     },
   });
 
-  // 5. 填空与数值标量兜底输入区
+  // 6. 标量兜底输入区（支持切换公式键盘，若槽位绑定 ownclass.ink 同样默认展开正式手写区）
   registry.register({
     id: 'ownclass.input.scalar-fallback',
     priority: 0,
     matches: () => true,
-    render: (ctx) => {
+    render: (ctx: OwnClassSlotInputContext) => {
       const inputId = `slot-${ctx.nodeId}-${ctx.slot.slotId}`;
       const slotLabel =
         ctx.slot.slotId === 'response'
           ? '填写答案'
           : `填写答案（${ctx.slot.slotId}）`;
       return (
-        <div className="space-y-1.5" data-question-ink-anchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', ctx.slot.slotId) : undefined}>
-          <label
-            htmlFor={inputId}
-            className="block text-xs font-medium text-foreground"
-          >
-            {slotLabel}
-          </label>
-          <input
+        <div className="space-y-3">
+          <KernelFinalAnswerInput
             id={inputId}
-            type="text"
-            disabled={ctx.disabled}
+            label={slotLabel}
             value={ctx.value}
-            onChange={(e) => ctx.onChange(e.target.value)}
+            disabled={ctx.disabled}
+            onChange={ctx.onChange}
             placeholder="输入数值、表达式或简短答案（如 0.5、1/2）"
-            className="min-h-[42px] max-md:min-h-11 pointer-coarse:min-h-11 w-full rounded-xl border border-[var(--border-control)] bg-card px-3.5 py-2 text-sm text-foreground shadow-2xs transition-colors placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:opacity-60"
+            inkAnchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', ctx.slot.slotId) : undefined}
           />
+          {ctx.meta.formalInk ? (
+            <KernelFormalInkWorkspace {...ctx.meta.formalInk} />
+          ) : null}
         </div>
       );
     },
