@@ -25,6 +25,8 @@ vi.mock('./KernelRunPage.js', async (importOriginal) => {
       reviewAttemptId?: string;
       latestServerView?: ProjectedView;
       onDraftBridgeChange?: (bridge: KernelWorkspaceDraftBridge | null) => void;
+      onSubmitAttempt?: () => Promise<void>;
+      onRedoAttempt?: () => void;
     }) => {
       useEffect(() => {
         harness.mounts += 1;
@@ -41,6 +43,22 @@ vi.mock('./KernelRunPage.js', async (importOriginal) => {
           <button type="button" onClick={props.onCommandComplete}>
             完成一道题
           </button>
+          {props.readOnly ? <span>已交卷</span> : null}
+          {!props.readOnly && props.onSubmitAttempt ? (
+            <button
+              type="button"
+              onClick={() => {
+                void props.onSubmitAttempt?.();
+              }}
+            >
+              交卷
+            </button>
+          ) : null}
+          {props.readOnly && props.onRedoAttempt ? (
+            <button type="button" onClick={props.onRedoAttempt}>
+              再做一次
+            </button>
+          ) : null}
         </div>
       );
     },
@@ -89,7 +107,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('resolves a public attempt id and uses the server submit permission before switching read-only in place', async () => {
+it('resolves a public attempt id and delegates unified whole-attempt submit before switching read-only in place', async () => {
   let ready = false;
   let submitted = false;
   vi.stubGlobal(
@@ -131,12 +149,12 @@ it('resolves a public attempt id and uses the server submit permission before sw
       </Routes>
     </MemoryRouter>,
   );
-  expect(await screen.findByRole('button', { name: '确认交卷' })).toBeDisabled();
+  expect(await screen.findByRole('button', { name: '交卷' })).toBeEnabled();
   expect(harness.mounts).toBe(1);
   ready = true;
   fireEvent.click(screen.getByRole('button', { name: '完成一道题' }));
-  await waitFor(() => expect(screen.getByRole('button', { name: '确认交卷' })).toBeEnabled());
-  fireEvent.click(screen.getByRole('button', { name: '确认交卷' }));
+  await waitFor(() => expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled());
+  fireEvent.click(screen.getByRole('button', { name: '交卷' }));
   await screen.findByText('已交卷');
   expect(screen.getByText(`run:${runId}:readonly:true:review:${attemptId}:hasView:true`)).toBeInTheDocument();
   expect(harness.mounts).toBe(1);
@@ -214,19 +232,19 @@ it('F-01 & F-02: keeps submit button enabled without fake submitting text during
     </MemoryRouter>,
   );
 
-  const submitBtn = await screen.findByRole('button', { name: '确认交卷' });
+  const submitBtn = await screen.findByRole('button', { name: '交卷' });
   expect(submitBtn).toBeEnabled();
 
   // Trigger a slow background GET refresh
   fireEvent.click(screen.getByRole('button', { name: '完成一道题' }));
   await waitFor(() => expect(refreshCalls).toBe(2));
 
-  // Button must stay enabled and keep text '确认交卷' while background refresh is in flight
+  // Button must stay enabled and keep text '交卷' while background refresh is in flight
   expect(screen.queryByRole('button', { name: '正在交卷…' })).toBeNull();
-  expect(screen.getByRole('button', { name: '确认交卷' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled();
 
   // Clicking submit immediately aborts the stale refresh GET without aborting the submit POST
-  fireEvent.click(screen.getByRole('button', { name: '确认交卷' }));
+  fireEvent.click(screen.getByRole('button', { name: '交卷' }));
   expect(slowRefreshSignal?.aborted).toBe(true);
 
   await screen.findByText('已交卷');
@@ -235,7 +253,7 @@ it('F-01 & F-02: keeps submit button enabled without fake submitting text during
   expect(harness.mounts).toBe(1);
 });
 
-it('F-05: unlocks submit via draftBridge, flushes dirty drafts before sealing, and aborts sealing if any node flush fails', async () => {
+it('F-05: flushes dirty drafts via draftBridge before sealing, and aborts sealing if any node flush fails', async () => {
   let submitPostCount = 0;
   vi.stubGlobal(
     'fetch',
@@ -290,7 +308,8 @@ it('F-05: unlocks submit via draftBridge, flushes dirty drafts before sealing, a
     </MemoryRouter>,
   );
 
-  expect(await screen.findByRole('button', { name: '确认交卷' })).toBeDisabled();
+  const submitBtn = await screen.findByRole('button', { name: '交卷' });
+  expect(submitBtn).toBeEnabled();
 
   // First attempt: flushUnsubmittedDrafts fails -> must abort whole-run submit POST
   const failingFlush = vi.fn(async () => false);
@@ -302,13 +321,11 @@ it('F-05: unlocks submit via draftBridge, flushes dirty drafts before sealing, a
     });
   });
 
-  const unlockedBtn = await screen.findByRole('button', { name: '确认交卷' });
-  expect(unlockedBtn).toBeEnabled();
-  fireEvent.click(unlockedBtn);
+  fireEvent.click(submitBtn);
   await waitFor(() => expect(failingFlush).toHaveBeenCalledTimes(1));
   expect(submitPostCount).toBe(0);
   expect(screen.queryByText('已交卷')).toBeNull();
-  expect(screen.getByRole('button', { name: '确认交卷' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled();
 
   // Second attempt: flushUnsubmittedDrafts succeeds -> proceeds to POST /submit and switches read-only in place
   const succeedingFlush = vi.fn(async () => true);
@@ -320,7 +337,7 @@ it('F-05: unlocks submit via draftBridge, flushes dirty drafts before sealing, a
     });
   });
 
-  fireEvent.click(screen.getByRole('button', { name: '确认交卷' }));
+  fireEvent.click(screen.getByRole('button', { name: '交卷' }));
   await screen.findByText('已交卷');
   expect(succeedingFlush).toHaveBeenCalledTimes(1);
   expect(submitPostCount).toBe(1);
@@ -409,7 +426,7 @@ it('F-02 & F-05 across Assignment (5-state union) and Course shells: flushes dir
     </MemoryRouter>,
   );
 
-  expect(await screen.findByRole('button', { name: '确认交卷' })).toBeDisabled();
+  expect(await screen.findByRole('button', { name: '交卷' })).toBeEnabled();
   expect(harness.mounts).toBe(1);
 
   const asgnFlush = vi.fn(async () => true);
@@ -420,7 +437,7 @@ it('F-02 & F-05 across Assignment (5-state union) and Course shells: flushes dir
       flushUnsubmittedDrafts: asgnFlush,
     });
   });
-  fireEvent.click(await screen.findByRole('button', { name: '确认交卷' }));
+  fireEvent.click(await screen.findByRole('button', { name: '交卷' }));
   await screen.findByText('已交卷');
   expect(asgnFlush).toHaveBeenCalledTimes(1);
   // In-place submit: zero remount!
@@ -445,10 +462,10 @@ it('F-02 & F-05 across Assignment (5-state union) and Course shells: flushes dir
       </Routes>
     </MemoryRouter>,
   );
-  const courseSubmit = await screen.findByRole('button', { name: '确认交卷' });
+  const courseSubmit = await screen.findByRole('button', { name: '交卷' });
   expect(harness.mounts).toBe(1);
   fireEvent.click(courseSubmit);
-  await screen.findByText('已交卷，当前为只读结果');
+  await screen.findByText('已交卷');
   expect(harness.mounts).toBe(1);
   expect(screen.getByText(`run:run_course_a:readonly:true:review:${attemptId}:hasView:true`)).toBeInTheDocument();
 });

@@ -275,14 +275,14 @@ describe('PR229 门户与资源库前端接线集成测试', () => {
     expect(attemptStarts).toBe(0);
     fireEvent.click(screen.getByRole('button', { name: '开始练习' }));
     expect(await screen.findByText('本人工作台合成题')).toBeVisible();
-    expect(screen.getByRole('button', { name: '确认交卷' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled();
 
     fireEvent.click(screen.getByRole('radio', { name: '甲' }));
     fireEvent.click(screen.getByRole('button', { name: '提交本题' }));
-    const confirmBtn = screen.getByRole('button', { name: '确认交卷' });
+    const confirmBtn = screen.getByRole('button', { name: '交卷' });
     await waitFor(() => expect(confirmBtn).toBeEnabled());
     fireEvent.click(confirmBtn);
-    expect(await screen.findByText('已交卷，当前为只读结果')).toBeVisible();
+    expect(await screen.findByText('已交卷 · 只读')).toBeVisible();
     expect(legacyGetReads).toEqual([]);
     unitView.unmount();
 

@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { Memo } from "@tutor/contract";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,30 +10,51 @@ import StudentSettingsPage from "@/pages/student/StudentSettingsPage";
 import { portalCapabilitiesOf } from "@/portals/registry";
 import { createPortalRoutes } from "@/portals/routes";
 import { createTestRuntime, testClientServices } from "@/test/portal-fixture";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   PersonalAttemptReviewPage,
   PersonalCourseUnitPage,
 } from "./PersonalLearningWorkspace";
 
-vi.mock("@/kernel/KernelRunPage", () => ({
-  KernelRunPage: (props: {
-    portal: string;
-    runIdOverride?: string;
-    readOnly?: boolean;
-    backHref?: string;
-  }) => (
-    <div
-      data-testid="mock-kernel-run"
-      data-portal={props.portal}
-      data-run-id={props.runIdOverride ?? ""}
-      data-readonly={String(Boolean(props.readOnly))}
-      data-back-href={props.backHref ?? ""}
-    />
-  ),
-  StudentKernelRunPage: () => <div data-testid="mock-student-kernel-run" />,
-  TeacherKernelRunPage: () => <div data-testid="mock-teacher-kernel-run" />,
-}));
+vi.mock("@/kernel/KernelRunPage", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/kernel/KernelRunPage")>();
+  return {
+    ...actual,
+    KernelRunPage: (props: {
+      portal: string;
+      runIdOverride?: string;
+      readOnly?: boolean;
+      backHref?: string;
+      onSubmitAttempt?: () => Promise<void>;
+      onRedoAttempt?: () => void;
+    }) => (
+      <div
+        data-testid="mock-kernel-run"
+        data-portal={props.portal}
+        data-run-id={props.runIdOverride ?? ""}
+        data-readonly={String(Boolean(props.readOnly))}
+        data-back-href={props.backHref ?? ""}
+      >
+        {!props.readOnly && props.onSubmitAttempt ? (
+          <button
+            type="button"
+            onClick={() => {
+              void props.onSubmitAttempt?.();
+            }}
+          >
+            交卷
+          </button>
+        ) : null}
+        {props.readOnly && props.onRedoAttempt ? (
+          <button type="button" onClick={() => props.onRedoAttempt?.()}>
+            再做一次
+          </button>
+        ) : null}
+      </div>
+    ),
+    StudentKernelRunPage: () => <div data-testid="mock-student-kernel-run" />,
+    TeacherKernelRunPage: () => <div data-testid="mock-teacher-kernel-run" />,
+  };
+});
 
 vi.mock("@/features/auth/student-auth", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/features/auth/student-auth")>();
@@ -231,7 +253,7 @@ describe("PersonalLearningWorkspace & /p/learn 全链路闭环", () => {
       </Routes>,
     );
 
-    const submitBtn = await screen.findByRole("button", { name: "确认交卷" });
+    const submitBtn = await screen.findByRole("button", { name: "交卷" });
     expect(submitBtn).toBeEnabled();
     expect(screen.getByTestId("mock-kernel-run")).toHaveAttribute("data-portal", "student");
     expect(screen.getByTestId("mock-kernel-run")).toHaveAttribute("data-back-href", "/p/learn/wrong");
@@ -408,13 +430,16 @@ describe("PersonalLearningWorkspace & /p/learn 全链路闭环", () => {
     );
 
     fireEvent.click(await screen.findByRole("button", { name: "查看已交卷" }));
-    const redoBtn = await screen.findByRole("button", { name: "再做一次" });
-    fireEvent.click(redoBtn);
+    const mountedRun = await screen.findByTestId("mock-kernel-run");
+    expect(mountedRun).toHaveAttribute("data-run-id", "run_unit_1");
+    expect(mountedRun).toHaveAttribute("data-readonly", "true");
+
+    fireEvent.click(within(mountedRun).getByRole("button", { name: "再做一次" }));
 
     await waitFor(() => {
       expect(screen.getByTestId("mock-kernel-run")).toHaveAttribute("data-run-id", "run_unit_2");
       expect(screen.getByTestId("mock-kernel-run")).toHaveAttribute("data-readonly", "false");
-      expect(screen.getByRole("button", { name: "确认交卷" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "交卷" })).toBeEnabled();
     });
   });
 
