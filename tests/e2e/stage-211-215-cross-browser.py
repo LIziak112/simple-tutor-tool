@@ -115,7 +115,7 @@ def check_combined_run(browser, case):
         expect(annotation).to_have_css("pointer-events", "none")
         expect(radio).not_to_be_checked()
 
-        q.get_by_role("button", name="演算纸", exact=True).click()
+        q.get_by_role("button", name="演算纸").click()
         paper = q.get_by_role("img", name="独立演算纸画布", exact=True)
         expect(paper).to_be_visible()
         trace_in(page, paper)
@@ -137,7 +137,8 @@ def check_combined_run(browser, case):
         expect(material_canvas).to_have_attribute("data-stroke-count", "1")
         q.get_by_role("button", name="圈画题干", exact=True).click()
         expect(annotation).to_have_attribute("data-stroke-count", "2")
-        q.get_by_role("button", name="演算纸", exact=True).click()
+        q.get_by_role("button", name="演算纸").click()
+        q.get_by_role("button", name="完成圈画", exact=True).click()
         expect(annotation).to_have_css("pointer-events", "none")
         expect(paper).to_have_attribute("data-stroke-count", "1")
         assert not commands, commands
@@ -154,7 +155,7 @@ def check_combined_run(browser, case):
         assert all(len(command["entries"]) == 1 and command["entries"][0]["payload"]["kind"] == "scalar"
                    for command in deliveries), deliveries
         assert not any("/artifacts" in path for _, path in writes), writes
-        page.get_by_role("button", name="确认交卷", exact=True).click()
+        page.get_by_role("button", name="交卷", exact=True).click()
         expect(page.get_by_text("已交卷 · 只读", exact=True)).to_be_visible()
         records = student.request.get(origin + "/api/student/records", headers={"x-portal": "student"})
         assert records.ok

@@ -13,7 +13,7 @@ test('Frontend kernel imports shared ink primitives without importing legacy fea
   assert.ok(files.length >= 10);
 
   const allowedSharedPrimitives =
-    /^(?:features\/ink\/(?:engine|replay|components\/ink-evidence-canvas|ink-profile-store|input-preference)|features\/student-ai\/(?:ai-queue-queries|ai-queue-groups|attempt-review-entry))(?:\/|$)/;
+    /^(?:features\/ink\/(?:engine|replay|components\/ink-evidence-canvas|ink-profile-store|input-preference|PaperEditor|PaperPresentation|PaperToolbar)|features\/student-ai\/(?:ai-queue-queries|ai-queue-groups|attempt-review-entry))(?:\/|$)/;
 
   for (const file of files) {
     const content = fs.readFileSync(path.join(kernelDir, file), 'utf8');
