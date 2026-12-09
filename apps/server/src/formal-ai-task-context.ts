@@ -18,6 +18,7 @@ import {
   aiMcpListMyTasksDataSchema,
   aiMcpSubmitReplyRequestSchema,
   aiMessageSchema,
+  aiTaskMaterialInternalSchema,
   aiTaskPublicSchema,
   aiTaskUpdatePendingRequestSchema,
   questionAnswersSchema,
@@ -52,6 +53,8 @@ export const formalAiTaskRecordSchema = z
     contextSnapshot: aiContextSnapshotSchema,
     messages: z.array(aiMessageSchema),
     facts: z.array(aiFactSchema),
+    awaitingMaterialsUntil: z.string().nullable().optional(),
+    internalMaterials: z.array(aiTaskMaterialInternalSchema).optional(),
     lease: formalAiTaskLeaseSchema.nullable().optional(),
     shareTickets: z
       .array(
@@ -91,6 +94,8 @@ export type FormalAiTaskUpdatePendingInput = z.infer<typeof aiTaskUpdatePendingR
 
 export type FormalAiTaskErrorCode =
   | 'AI_CONNECTION_REQUIRED'
+  | 'AI_MATERIAL_COUNT'
+  | 'AI_MATERIAL_TOO_LARGE'
   | 'AI_POLICY_DISABLED'
   | 'AI_TASK_CONFLICT'
   | 'CAPABILITY_UNAVAILABLE'
@@ -117,7 +122,30 @@ export type FormalAiTaskServiceDeps = {
   readonly resolveActorOpaqueId: (actor: ActorContext) => ActorOpaqueId;
   readonly authorizeLearningRead: AuthorizeLearningRead;
   readonly wakeWorker?: () => void;
+  readonly blobDir?: string;
 };
+
+const handleOptionsBlobDirSchema = z.object({
+  blobDir: z.string().min(1),
+});
+
+export function resolveFormalAiBlobDir(
+  deps: Pick<FormalAiTaskServiceDeps, 'blobDir' | 'handle'>,
+  overrideBlobDir?: string,
+): string {
+  if (overrideBlobDir && overrideBlobDir.trim().length > 0) {
+    return overrideBlobDir;
+  }
+  if (deps.blobDir && deps.blobDir.trim().length > 0) {
+    return deps.blobDir;
+  }
+  const rawOptions: unknown = Reflect.get(deps.handle, 'options');
+  const parsed = handleOptionsBlobDirSchema.safeParse(rawOptions);
+  if (parsed.success) {
+    return parsed.data.blobDir;
+  }
+  throw new FormalAiTaskError('CAPABILITY_UNAVAILABLE', 'AI 任务材料存储目录不可用。', 503);
+}
 
 export interface FormalAiTaskUnlockedRepo {
   readonly deps: FormalAiTaskServiceDeps;

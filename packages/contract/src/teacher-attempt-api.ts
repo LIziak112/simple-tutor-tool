@@ -239,6 +239,7 @@ export const teacherAttemptInkSchema = z.object({
 export const teacherAttemptDetailQuestionSchema = reviewEvidenceMetadataSchema
   .pick({ hasScratch: true, materialIds: true, memoSequences: true })
   .extend({
+    hasAiHelp: z.boolean().optional(),
     rubricReview: rubricReviewSchema.nullable().optional(),
     settlementSeq: z.number().int().positive().nullable().optional(),
     /** 题目 id（来自 DSL） */

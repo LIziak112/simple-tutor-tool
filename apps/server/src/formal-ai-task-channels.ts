@@ -15,6 +15,7 @@ import {
   aiTaskPublicSchema,
   type AiTeachingMode,
 } from '@tutor/contract';
+import type { AiProviderPromptImage } from './ai-provider-diagnostics.js';
 import {
   allowedActionsForChannel,
   boundReply,
@@ -25,6 +26,7 @@ import {
   ownsMcpConnection,
   readFormalAiCurrentTaskPolicy,
   requireUsableMode,
+  resolveFormalAiBlobDir,
   transcriptId,
   type FormalAiMcpClaimView,
   type FormalAiMcpListData,
@@ -34,6 +36,7 @@ import {
   type FormalAiTaskRecord,
   type FormalAiTaskUnlockedRepo,
 } from './formal-ai-task-context.js';
+import { readFormalAiTaskMaterialBytes } from './formal-ai-task-materials.js';
 import { activeAiLearner, completeStudentAiTask } from './student-ai-provider.js';
 
 type InappPhase1Outcome =
@@ -43,7 +46,60 @@ type InappPhase1Outcome =
       readonly dispatchedRecord: FormalAiTaskRecord;
       readonly modeAtSend: AiTeachingMode;
       readonly outbound: string;
+      readonly images: readonly AiProviderPromptImage[];
     };
+
+function normalizeRubricOpinionReply(replyMarkdown: string): string {
+  const trimmed = replyMarkdown.trim();
+  const fenceMatches = trimmed.match(/^```/gm);
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    return `${trimmed}\n\`\`\``;
+  }
+  return replyMarkdown;
+}
+
+function loadBackedTaskMaterials(
+  repo: FormalAiTaskUnlockedRepo,
+  actor: ActorContext,
+  record: FormalAiTaskRecord,
+) {
+  const ready = record.task.materials.filter((m) => m.state === 'ready');
+  if (ready.length === 0) return [];
+  let blobDir: string;
+  try {
+    blobDir = resolveFormalAiBlobDir(repo.deps);
+  } catch {
+    return [];
+  }
+  const backed: {
+    readonly material: FormalAiTaskRecord['task']['materials'][number];
+    readonly bytes: Buffer;
+  }[] = [];
+  for (const material of ready) {
+    const bytes = readFormalAiTaskMaterialBytes({
+      blobDir,
+      namespaceId: actor.namespaceId,
+      taskId: record.task.id,
+      materialIdOrFile: material.id,
+      allowedMaterials: record.task.materials,
+    });
+    if (bytes) {
+      backed.push({ material, bytes });
+    }
+  }
+  return backed;
+}
+
+function loadReadyTaskImages(
+  repo: FormalAiTaskUnlockedRepo,
+  actor: ActorContext,
+  record: FormalAiTaskRecord,
+): readonly AiProviderPromptImage[] {
+  return loadBackedTaskMaterials(repo, actor, record).map(({ bytes }) => ({
+    mimeType: 'image/png',
+    base64: bytes.toString('base64'),
+  }));
+}
 
 function persistDispatchFailure(
   repo: FormalAiTaskUnlockedRepo,
@@ -111,6 +167,14 @@ export async function consumeFormalAiInappTask(
     if (initial.task.status !== 'created') {
       return { kind: 'done', handled: false };
     }
+    const nowCheck = repo.deps.clock.nowIso();
+    if (
+      initial.awaitingMaterialsUntil !== null &&
+      initial.awaitingMaterialsUntil !== undefined &&
+      Date.parse(initial.awaitingMaterialsUntil) > Date.parse(nowCheck)
+    ) {
+      return { kind: 'done', handled: false };
+    }
     try {
       const { beforeSubmit, completed, resolution, prompt } = await readFormalAiCurrentTaskPolicy(
         repo.deps,
@@ -140,6 +204,7 @@ export async function consumeFormalAiInappTask(
       };
       const dispatchedRecord: FormalAiTaskRecord = {
         ...initial,
+        ...(initial.awaitingMaterialsUntil !== undefined ? { awaitingMaterialsUntil: null } : {}),
         task,
         contextSnapshot,
         facts: [
@@ -154,12 +219,13 @@ export async function consumeFormalAiInappTask(
         ],
       };
       repo.persistRecord(actor, dispatchedRecord);
+      const images = loadReadyTaskImages(repo, actor, dispatchedRecord);
       const { promptSnapshotMd, ...question } = contextSnapshot;
       const outbound = `${promptSnapshotMd}\n\n以下 JSON 是待分析的题目和对话内容。\n${JSON.stringify({
         question,
         messages: dispatchedRecord.messages.map(({ role, contentMd }) => ({ role, contentMd })),
       })}`;
-      return { kind: 'dispatch', dispatchedRecord, modeAtSend, outbound };
+      return { kind: 'dispatch', dispatchedRecord, modeAtSend, outbound, images };
     } catch (error) {
       if (!canUpdate(initial)) return { kind: 'done', handled: false };
       persistDispatchFailure(repo, actor, initial, error);
@@ -177,6 +243,7 @@ export async function consumeFormalAiInappTask(
       null,
       phase1.outbound,
       signal,
+      phase1.images,
     );
     providerOutcome = { ok: true, reply };
   } catch (error) {
@@ -199,11 +266,15 @@ export async function consumeFormalAiInappTask(
       requireUsableMode(current.resolution, modeAtSend);
       if (!canUpdate(dispatchedRecord)) return false;
       const finishedAt = repo.deps.clock.nowIso();
+      const rawReply =
+        dispatchedRecord.contextSnapshot.purpose === 'rubric_opinion'
+          ? normalizeRubricOpinionReply(providerOutcome.reply)
+          : providerOutcome.reply;
       const message = aiMessageSchema.parse({
         id: crypto.randomUUID(),
         taskId,
         role: 'assistant',
-        contentMd: boundReply(providerOutcome.reply).contentMd,
+        contentMd: boundReply(rawReply).contentMd,
         createdAt: finishedAt,
       });
       repo.persistRecord(actor, {
@@ -357,13 +428,19 @@ export async function openFormalAiShareTicket(
         }),
       ],
     });
+    const shareMaterials = loadBackedTaskMaterials(repo, actor, record).map(({ material }, index) => ({
+      index,
+      kind: material.kind,
+      downloadUrl: `/api/student/ai/tasks/${taskId}/materials/${material.id}.png`,
+      byteSize: material.byteSize,
+    }));
     return aiShareViewSchema.parse({
       taskId,
       questionLabel: shared.questionLabel,
       snapshotAt: shared.context.capturedAt,
       context: contextForDispatch(shared.context, completed && mode === 'open_study', prompt),
       studentQuestion: shared.studentQuestion,
-      materials: [],
+      materials: shareMaterials,
     });
   });
 }
@@ -485,13 +562,21 @@ export async function claimFormalAiMcpTaskUnlocked(
     },
   });
   repo.persistRecord(actor, next);
+  const claimMaterials = loadBackedTaskMaterials(repo, actor, next).map(({ material }, index) => ({
+    index,
+    kind: material.kind,
+    downloadUrl: `/api/student/ai/tasks/${task.id}/materials/${material.id}.png`,
+    byteSize: material.byteSize,
+    pixelWidth: material.pixelWidth,
+    pixelHeight: material.pixelHeight,
+  }));
   return aiMcpClaimViewSchema.parse({
     taskId: task.id,
     attemptId: task.attemptId,
     questionId: task.questionId,
     questionRevisionId: task.questionRevisionId,
     context: next.contextSnapshot,
-    materials: [],
+    materials: claimMaterials,
     lease: { leaseToken, leaseUntil },
     turnsUsed: record.messages.filter((message) => message.role === 'assistant').length,
   });

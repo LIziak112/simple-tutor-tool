@@ -9,6 +9,21 @@ import {
   AI_PROVIDER_MODELS_MAX_COUNT,
 } from '@tutor/contract';
 
+export interface AiProviderPromptImage {
+  readonly mimeType: 'image/png';
+  readonly base64: string;
+}
+
+const VISION_FALLBACK_HEADER =
+  '[提示：当前所连 AI 模型不支持读取手写图片，以下仅依据题干与文字作答分析]';
+
+class ProviderHttpStatusError extends Error {
+  constructor(public readonly statusCode: number) {
+    super('AI provider rejected diagnostic');
+    this.name = 'ProviderHttpStatusError';
+  }
+}
+
 function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split('.').map((n) => Number(n));
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
@@ -149,13 +164,35 @@ export async function resolvesToPublicAddresses(raw: string): Promise<boolean> {
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
-function requestProviderJson(baseUrl: string, apiKey: string, completion?: { model: string; prompt: string; maxTokens: number; signal?: AbortSignal }): Promise<unknown> {
+function requestProviderJson(
+  baseUrl: string,
+  apiKey: string,
+  completion?: {
+    model: string;
+    prompt: string;
+    maxTokens: number;
+    signal?: AbortSignal;
+    images?: readonly AiProviderPromptImage[];
+  },
+): Promise<unknown> {
   if (!isAllowedHttpsUrl(baseUrl)) return Promise.reject(new Error('Invalid AI provider address'));
   const url = new URL(baseUrl);
   url.pathname = url.pathname.replace(/\/+$/, '') + (completion === undefined ? '/models' : '/chat/completions');
+  const messageContent =
+    completion === undefined
+      ? undefined
+      : completion.images !== undefined && completion.images.length > 0
+        ? [
+            { type: 'text', text: completion.prompt },
+            ...completion.images.map((img) => ({
+              type: 'image_url',
+              image_url: { url: 'data:' + img.mimeType + ';base64,' + img.base64 },
+            })),
+          ]
+        : completion.prompt;
   const payload = completion === undefined ? undefined : JSON.stringify({
     model: completion.model,
-    messages: [{ role: 'user', content: completion.prompt }],
+    messages: [{ role: 'user', content: messageContent }],
     max_tokens: completion.maxTokens,
     stream: false,
   });
@@ -176,7 +213,9 @@ function requestProviderJson(baseUrl: string, apiKey: string, completion?: { mod
     }, async (response) => {
       try {
         if (response.statusCode === undefined || response.statusCode < 200 || response.statusCode >= 300) {
+          const code = response.statusCode;
           response.destroy();
+          if (code !== undefined) throw new ProviderHttpStatusError(code);
           throw new Error('AI provider rejected diagnostic');
         }
         const chunks: Buffer[] = [];
@@ -225,7 +264,43 @@ export async function testDiagnosticModel(baseUrl: string, apiKey: string, model
   }
 }
 
-export async function completeProviderPrompt(baseUrl: string, apiKey: string, model: string, prompt: string, signal: AbortSignal): Promise<string> {
-  const reply = providerReplySchema.parse(await requestProviderJson(baseUrl, apiKey, { model, prompt, maxTokens: 2048, signal }));
-  return reply.choices[0]!.message.content;
+export async function completeProviderPrompt(
+  baseUrl: string,
+  apiKey: string,
+  model: string,
+  prompt: string,
+  signal: AbortSignal,
+  images?: readonly AiProviderPromptImage[],
+): Promise<string> {
+  const hasImages = images !== undefined && images.length > 0;
+  try {
+    const reply = providerReplySchema.parse(
+      await requestProviderJson(baseUrl, apiKey, {
+        model,
+        prompt,
+        maxTokens: 2048,
+        signal,
+        ...(hasImages ? { images } : {}),
+      }),
+    );
+    return reply.choices[0]!.message.content;
+  } catch (error) {
+    if (
+      hasImages &&
+      !signal.aborted &&
+      error instanceof ProviderHttpStatusError &&
+      (error.statusCode === 400 || error.statusCode === 422)
+    ) {
+      const fallbackReply = providerReplySchema.parse(
+        await requestProviderJson(baseUrl, apiKey, {
+          model,
+          prompt,
+          maxTokens: 2048,
+          signal,
+        }),
+      );
+      return `${VISION_FALLBACK_HEADER}\n\n${fallbackReply.choices[0]!.message.content}`;
+    }
+    throw error;
+  }
 }

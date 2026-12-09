@@ -9,7 +9,7 @@ const MAX_CHUNKS = 16384;
 const PAPER_RGB = [241, 239, 233] as const;
 const DEFAULT_INK_RGBA = [28, 27, 26, 1] as const;
 const MIN_CANVAS_HEIGHT = 400;
-const MAX_CANVAS_HEIGHT = 3000;
+const MAX_CANVAS_HEIGHT = 4200;
 const BOTTOM_PADDING_PX = 24;
 
 export interface InkRasterPoint {

@@ -656,7 +656,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.get('/api/teacher/attempts/:id', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const detail = await buildTeacherAttemptDetail(handle, getDb(), auth.actor, c.req.param('id'));
+    const detail = await buildTeacherAttemptDetail(handle, getDb(), auth.actor, c.req.param('id'), deps.cognitiveStore);
     if (!detail) return c.json({ ok: false, error: 'ATTEMPT_NOT_FOUND', message: '作答记录不存在。' }, 404);
     return c.json({ ok: true, data: detail });
   });

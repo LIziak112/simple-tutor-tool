@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { ActorContext, NamespaceId, PrincipalId } from '@learning-kernel/core';
-import { completeProviderPrompt } from './ai-provider-diagnostics.js';
+import { completeProviderPrompt, type AiProviderPromptImage } from './ai-provider-diagnostics.js';
 import { decryptSecret } from './host-crypto-primitives.js';
 import { isAccountDisabled, personalAccountOwner } from './sqlite-session-store.js';
 import { readStudentLoginSettings } from './student-login-settings.js';
@@ -20,8 +20,14 @@ export function activeAiLearner(db: Database.Database, namespaceId: string, lear
     auditPurpose: 'student AI task', hostMeta: { role: 'student' } };
 }
 
-export async function completeStudentAiTask(db: Database.Database, actor: Pick<ActorContext, 'namespaceId' | 'principalId'>,
-  connectionId: string | null, prompt: string, signal: AbortSignal): Promise<string> {
+export async function completeStudentAiTask(
+  db: Database.Database,
+  actor: Pick<ActorContext, 'namespaceId' | 'principalId'>,
+  connectionId: string | null,
+  prompt: string,
+  signal: AbortSignal,
+  images?: readonly AiProviderPromptImage[],
+): Promise<string> {
   const provider = z.object({ base_url: z.string(), model_name: z.string().min(1), api_key_ciphertext: z.string() }).optional()
     .parse(db.prepare(`SELECT base_url, model_name, api_key_ciphertext FROM host_student_ai_connections
       WHERE namespace_id = ? AND student_id = ? AND base_url LIKE 'https://%' AND (? IS NULL OR id = ?)
@@ -29,6 +35,6 @@ export async function completeStudentAiTask(db: Database.Database, actor: Pick<A
         created_at DESC, id LIMIT 1`).get(actor.namespaceId, actor.principalId, connectionId, connectionId));
   const apiKey = provider && decryptSecret(provider.api_key_ciphertext);
   if (!provider || !apiKey) throw new Error('AI provider connection unavailable');
-  const reply = await completeProviderPrompt(provider.base_url, apiKey, provider.model_name, prompt, signal);
+  const reply = await completeProviderPrompt(provider.base_url, apiKey, provider.model_name, prompt, signal, images);
   return reply.replaceAll(apiKey, '[已隐藏的凭证]');
 }
