@@ -137,7 +137,7 @@ describe('private memo media source routes', { timeout: 30_000 }, () => {
         const body = new FormData();
         body.append('zip', new Blob([new Uint8Array(bytes)]), 'fixture.zip');
         body.append('password', PASSWORD);
-        const response = await server.app.request('/api/teacher/backup/restore', { method: 'POST', headers: { cookie: owner.cookie }, body });
+        const response = await server.app.request('/api/teacher/backup/restore', { method: 'POST', headers: { cookie: owner.cookie, 'x-portal': 'teacher' }, body });
         expect(response.status).toBe(200);
     };
     for (const range of ['bytes=-9999999999999999999999999', 'bytes=0-9999999999999999999999999']) {

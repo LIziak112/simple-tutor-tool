@@ -65,7 +65,7 @@ describe('attachment source-route request authorization boundaries', () => {
     const logout = async () => { const response = await app.request('http://localhost/api/teacher/logout', { method: 'POST', headers: { cookie } }); expect(response.status).toBe(200); expect(sessionStore.findByToken(token, NOW)).toBeNull(); };
     it('accepts same-origin and non-browser requests through the real parser and storage', async () => {
         expect((await upload()).status).toBe(201);
-        expect((await upload(docx(), {})).status).toBe(201);
+        expect((await upload(docx(), { 'x-portal': 'teacher' })).status).toBe(201);
         expect(rows()).toBe(2);
     });
     for (const headers of [
@@ -73,6 +73,7 @@ describe('attachment source-route request authorization boundaries', () => {
         { origin: 'null' },
         { origin: ORIGIN, 'sec-fetch-site': 'cross-site' },
         { 'sec-fetch-site': 'cross-site' },
+        {},
         { origin: 'https://outside.example.test', 'x-forwarded-host': 'outside.example.test', 'x-forwarded-proto': 'https' },
     ]) {
         it(`rejects cross-origin multipart before creating rows or blobs: ${JSON.stringify(headers)}`, async () => {

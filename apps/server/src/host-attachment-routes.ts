@@ -3,9 +3,11 @@ import type { ActorContext, Clock } from '@learning-kernel/core';
 import { resolveActorFromCookies } from '@ownclass/plugins';
 import { ATTACHMENT_MAX_UPLOAD_BYTES } from '@tutor/contract';
 import { z } from 'zod';
-import type { SqliteSessionStore } from './sqlite-session-store.js';
 import { HostAttachmentError } from './host-attachment-content.js';
 import type { HostAttachmentService } from './host-attachment-service.js';
+import { checkCsrfRequest } from './http-boundary.js';
+import { extractSocketRemoteAddress, isTrustedProxyPeer } from './login-rate-limit.js';
+import type { SqliteSessionStore } from './sqlite-session-store.js';
 
 const MULTIPART_BODY_LIMIT = ATTACHMENT_MAX_UPLOAD_BYTES + 64 * 1024;
 const JSON_BODY_LIMIT = 7_100_000;
@@ -69,12 +71,11 @@ export function mountHostAttachmentRoutes(deps: { app: Hono; attachments: HostAt
       }
     };
     try {
-      if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
-        const origin = c.req.header('origin');
-        const expected = new URL(process.env['PUBLIC_URL'] ?? c.req.url).origin;
-        if (c.req.header('sec-fetch-site') === 'cross-site' || (origin !== undefined && origin !== expected)) {
-          throw new HostAttachmentError('FORBIDDEN', '不允许跨站修改资料。', 403);
-        }
+      const csrf = checkCsrfRequest(c.req.raw, {
+        trustedProxyPeer: isTrustedProxyPeer(extractSocketRemoteAddress(c)),
+      });
+      if (!csrf.allowed) {
+        throw new HostAttachmentError('FORBIDDEN', '不允许跨站修改资料。', 403);
       }
       const response = await operation(actor, assertCurrent);
       assertCurrent();

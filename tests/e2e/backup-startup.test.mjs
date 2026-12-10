@@ -54,7 +54,7 @@ test('development backup and encrypted state retain their effective key across p
     const form = new FormData();
     form.set('zip', new File([zip], 'fixture.zip', { type: 'application/zip' }));
     form.set('password', 'synthetic-password123');
-    const restored = await fetch(processServer.url + '/api/teacher/backup/restore', { method: 'POST', headers: { cookie }, body: form });
+    const restored = await fetch(processServer.url + '/api/teacher/backup/restore', { method: 'POST', headers: { cookie, origin: processServer.url }, body: form });
     assert.equal(restored.status, 200, await restored.clone().text());
     assert.equal((await restored.json()).data.sessionWarning, true);
   } finally { await processServer.close(); }

@@ -127,9 +127,6 @@ export function mountMemoMediaRoutes(deps: MountMemoMediaRoutesDeps): void {
     }
   }
   app.post('/api/student/memos/media', c => respond(c, 'student', async actor => {
-    const origin = c.req.header('origin');
-    const expected = new URL(process.env['PUBLIC_URL'] ?? c.req.url).origin;
-    if (c.req.header('sec-fetch-site') === 'cross-site' || (origin !== undefined && origin !== expected)) throw new MemoMediaError('FORBIDDEN', '不允许跨站上传。', 403);
     const declared = c.req.header(MEMO_OUTBOX_ACCOUNT_HEADER);
     if (declared !== undefined && declared !== actor.principalId && declared !== publicStudentId(actor.principalId)) {
       throw new MemoMediaError(MEMO_OUTBOX_ACCOUNT_CHANGED, '随笔补传账号与当前登录账号不一致。', 409);

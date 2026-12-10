@@ -48,9 +48,20 @@ const server = createOwnClassV3Server({
 
 await server.startAutomaticBackups();
 
-const httpServer = serve({ fetch: server.app.fetch, hostname: host, port }, (info) => {
-  process.stdout.write(`OwnClass v3 Hono server listening on http://${info.address}:${info.port}\n`);
-});
+const httpServer = serve(
+  {
+    fetch: (request, env) =>
+      server.app.fetch(request, {
+        ...env,
+        remoteAddress: env?.incoming?.socket?.remoteAddress,
+      }),
+    hostname: host,
+    port,
+  },
+  (info) => {
+    process.stdout.write(`OwnClass v3 Hono server listening on http://${info.address}:${info.port}\n`);
+  },
+);
 
 let stopping = false;
 const shutdown = () => {

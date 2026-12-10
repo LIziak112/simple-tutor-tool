@@ -24,7 +24,16 @@ import { HostMediaService, mountHostMediaRoutes } from './host-media-service.js'
 import { HostMemoService } from './host-memo-service.js';
 import { HostMemoDurabilityStore } from './host-memo-store.js';
 import { ensureOuterSchema, ensureStageCSchema } from './host-stagec-kv.js';
+import {
+  applyGatewayResponseHeaders,
+  checkCsrfRequest,
+  getOrInitRequestTrace,
+  isHttpsRequest,
+  readJsonBounded,
+  writeStructuredServerErrorLog,
+} from './http-boundary.js';
 import { mountKernelRuntimeRoutes } from './kernel-runtime-routes.js';
+import { extractSocketRemoteAddress, isTrustedProxyPeer } from './login-rate-limit.js';
 import { mountMcpRoutes } from './mcp-routes.js';
 import { mountMemoMediaRoutes } from './memo-media-routes.js';
 import { MemoMediaService, pruneHostMemoMedia } from './memo-media-service.js';
@@ -54,14 +63,20 @@ type CreateV3ServerOptions = {
   readonly adminPrincipalIds?: readonly string[];
 };
 
-const MAX_BODY_BYTES = 4 * 1024 * 1024;
-
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
 export function createOwnClassV3Server(options: CreateV3ServerOptions) {
-  const clock: Clock = options.clock ?? { nowIso: () => new Date().toISOString(), monotonicMs: () => Date.now() };
+  const rawClock = options.clock;
+  const clock: Clock = rawClock
+    ? {
+        nowIso: () => rawClock.nowIso(),
+        monotonicMs:
+          typeof rawClock.monotonicMs === 'function'
+            ? () => rawClock.monotonicMs()
+            : () => {
+                const parsed = Date.parse(rawClock.nowIso());
+                return Number.isFinite(parsed) ? parsed : Date.now();
+              },
+      }
+    : { nowIso: () => new Date().toISOString(), monotonicMs: () => Date.now() };
 
   const databaseConnection = options.databasePath ?? options.dbPath ?? ':memory:';
   const resolvedDatabasePath = sqliteFilePath(databaseConnection);
@@ -132,22 +147,76 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
 
   const app = new Hono();
 
+  const finalizeGatewayResponse = (
+    c: { readonly req: { readonly raw: Request }; readonly env?: unknown },
+    res: Response,
+  ): Response => {
+    const trace = getOrInitRequestTrace(c.req.raw, () => clock.monotonicMs());
+    const trustedPeer = isTrustedProxyPeer(extractSocketRemoteAddress(c));
+    return applyGatewayResponseHeaders(res, {
+      requestId: trace.requestId,
+      isHttps: isHttpsRequest(c.req.raw, trustedPeer),
+    });
+  };
+
+  app.use('*', async (c, next) => {
+    const trace = getOrInitRequestTrace(c.req.raw, () => clock.monotonicMs());
+    c.header('x-request-id', trace.requestId);
+    const trustedPeer = isTrustedProxyPeer(extractSocketRemoteAddress(c));
+    const csrf = checkCsrfRequest(c.req.raw, { trustedProxyPeer: trustedPeer });
+    if (!csrf.allowed) {
+      const denied =
+        csrf.kind === 'mcp'
+          ? c.json({ error: csrf.message }, 403)
+          : c.json({ ok: false, error: 'FORBIDDEN', message: csrf.message }, 403);
+      return finalizeGatewayResponse(c, denied);
+    }
+    await next();
+    c.res = finalizeGatewayResponse(c, c.res);
+  });
+
   app.onError((error, c) => {
+    const trace = getOrInitRequestTrace(c.req.raw, () => clock.monotonicMs());
     if (error instanceof AssignmentError || error instanceof CourseLearningError) {
-      return c.json(
-        {
-          ok: false,
-          error: error.code,
-          message: error.message,
-          ...(error instanceof AssignmentError ? error.extra : undefined),
-        },
-        error.status,
+      return finalizeGatewayResponse(
+        c,
+        c.json(
+          {
+            ok: false,
+            error: error.code,
+            message: error.message,
+            ...(error instanceof AssignmentError ? error.extra : undefined),
+          },
+          error.status,
+        ),
       );
     }
     if (error instanceof WriteQueueBusyError) {
-      return c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: error.message, retryable: true } }, 503);
+      return finalizeGatewayResponse(
+        c,
+        c.json({ ok: false, error: { code: 'CONCURRENCY_CONFLICT', message: error.message, retryable: true } }, 503),
+      );
     }
-    return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Internal server error.', retryable: true } }, 500);
+    writeStructuredServerErrorLog({
+      ts: clock.nowIso(),
+      requestId: trace.requestId,
+      method: c.req.method,
+      url: c.req.url,
+      status: 500,
+      durationMs: clock.monotonicMs() - trace.startMs,
+      error,
+    });
+    return finalizeGatewayResponse(
+      c,
+      c.json(
+        {
+          ok: false,
+          requestId: trace.requestId,
+          error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Internal server error.', retryable: true },
+        },
+        500,
+      ),
+    );
   });
 
   const resolvePortalAndActor = (c: {
@@ -178,28 +247,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     });
     if (!actor) return { ok: false, status: 401, message: 'Authentication required.' };
     return { ok: true, actor };
-  };
-
-  const readJsonBounded = async (
-    req: Request,
-  ): Promise<
-    | { readonly ok: true; readonly data: Record<string, unknown> }
-    | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }
-  > => {
-    const ct = req.headers.get('content-type') ?? '';
-    if (!ct.toLowerCase().includes('application/json')) {
-      return { ok: false, status: 415, message: 'Content-Type must be application/json.' };
-    }
-    const raw = await req.arrayBuffer();
-    if (raw.byteLength > MAX_BODY_BYTES) return { ok: false, status: 413, message: 'Payload exceeds 4MB limit.' };
-    if (raw.byteLength === 0) return { ok: true, data: {} };
-    try {
-      const parsed: unknown = JSON.parse(new TextDecoder().decode(raw));
-      if (!isPlainObject(parsed)) return { ok: false, status: 400, message: 'Request body must be a JSON object.' };
-      return { ok: true, data: parsed };
-    } catch {
-      return { ok: false, status: 400, message: 'Invalid JSON body.' };
-    }
   };
 
   const isAdminPrincipal = (principalId: string): boolean => {

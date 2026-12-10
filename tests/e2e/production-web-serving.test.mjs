@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,11 +8,13 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
 
-test('production server serves built web and deep links, never HTML for missing API/assets or private files', async (t) => {
+test('production server serves built web and deep links, streams large static assets, and never serves HTML or cacheable 404s for missing API/assets or private files', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-web-serving-'));
   const root = path.join(dir, 'web');fs.mkdirSync(path.join(root, 'assets'),{recursive:true});
   fs.writeFileSync(path.join(root,'index.html'), '<!doctype html><title>production-shell</title>');
   fs.writeFileSync(path.join(root,'assets','test.js'),'export const ready = true;');
+  const fontBytes = crypto.randomBytes(128 * 1024);
+  fs.writeFileSync(path.join(root,'assets','math.woff2'), fontBytes);
   fs.writeFileSync(path.join(dir,'secret.key'),'private-file');
   const server=createOwnClassV3Server({databasePath:path.join(dir,'ownclass.db'),blobDir:path.join(dir,'blobs'),backupDir:path.join(dir,'backups'),webRoot:root});
   t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
@@ -20,8 +23,12 @@ test('production server serves built web and deep links, never HTML for missing 
     assert.equal(r.status,200,url);assert.match(await r.text(),/production-shell/);assert.match(r.headers.get('cache-control'),/no-cache/);
   }
   const js=await server.app.request('http://localhost/assets/test.js');assert.equal(js.status,200);assert.match(js.headers.get('content-type'),/javascript/);
+  const font=await server.app.request('http://localhost/assets/math.woff2');
+  assert.equal(font.status,200);assert.equal(font.headers.get('content-type'),'font/woff2');assert.equal(font.headers.get('content-length'),String(fontBytes.length));
+  assert.deepEqual(Buffer.from(await font.arrayBuffer()),fontBytes);
   for(const url of ['/api/missing','/assets/missing.js','/secret.key','/%2e%2e%2fsecret.key','/assets/%2e%2e%2f%2e%2e%2fsecret.key']){
     const r=await server.app.request('http://localhost'+url,{headers:{Accept:'text/html'}});assert.equal(r.status,404,url);assert.doesNotMatch(await r.text(),/private-file|production-shell/);
+    if (!url.startsWith('/api/')) assert.equal(r.headers.get('cache-control'), 'no-store', url);
   }
   assert.equal((await server.app.request('http://localhost/api/public/health')).status,200);
 });

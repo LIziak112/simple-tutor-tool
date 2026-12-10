@@ -22,6 +22,7 @@ import { mcpWrongPracticeRequestSchema, type WrongPracticeService } from './wron
 import { HostMemoError, type HostMemoService } from './host-memo-service.js';
 import { MemoMediaError, type MemoMediaService } from './memo-media-service.js';
 import { HostMediaError } from './host-media-service.js';
+import { checkCsrfRequest, parseAllowedPublicOrigins } from './http-boundary.js';
 
 type MountMcpRoutesDeps = McpWriteDeps & {
   readonly app: Hono;
@@ -215,13 +216,12 @@ export function mountMcpRoutes(deps: MountMcpRoutesDeps): void {
   const endpoints: readonly { path: string; role: McpEndpoint }[] = [{ path: '/mcp', role: 'teacher' }, { path: '/mcp/student', role: 'student' }, { path: '/mcp/personal', role: 'personal' }];
   for (const endpoint of endpoints) deps.app.all(endpoint.path, async c => {
     if (deps.isMaintenanceBusy()) return c.json({ error: 'Maintenance in progress.' }, 503);
-    const configured = process.env['PUBLIC_URL'];
+    const configuredOrigins = parseAllowedPublicOrigins();
     const requestUrl = new URL(c.req.url);
-    const expected = new URL(configured ?? c.req.url);
-    const origin = c.req.header('origin');
     const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(requestUrl.hostname);
-    const hostAllowed = loopback || (configured !== undefined && requestUrl.host === expected.host);
-    if ((origin && origin !== expected.origin) || !hostAllowed) return c.json({ error: 'Invalid request origin or host.' }, 403);
+    const hostAllowed =
+      loopback || configuredOrigins.some(allowed => new URL(allowed).host === requestUrl.host);
+    if (!checkCsrfRequest(c.req.raw).allowed || !hostAllowed) return c.json({ error: 'Invalid request origin or host.' }, 403);
     const identity = resolveMcpIdentity(deps.getDb(), c.req.header('authorization'), endpoint.role);
     if (!identity) { c.header('WWW-Authenticate', 'Bearer realm="ownclass-mcp"'); return c.json({ error: 'Invalid or missing token.' }, 401); }
     c.header('Cache-Control', 'no-store');

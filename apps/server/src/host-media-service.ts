@@ -246,11 +246,6 @@ export function mountHostMediaRoutes(deps: {
     const actor = resolve(c, 'teacher');
     if (!actor) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '需要教师登录。' }, 401);
     try {
-      const origin = c.req.header('origin');
-      const expected = new URL(process.env['PUBLIC_URL'] ?? c.req.url).origin;
-      if (c.req.header('sec-fetch-site') === 'cross-site' || (origin !== undefined && origin !== expected)) {
-        throw new HostMediaError('FORBIDDEN', '不允许跨站上传图片。', 403);
-      }
       const contentType = c.req.header('content-type')?.split(';')[0]?.trim().toLowerCase();
       if (contentType !== 'multipart/form-data') {
         throw new HostMediaError('VALIDATION_ERROR', '需要 multipart/form-data。', 415);

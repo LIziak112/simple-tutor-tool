@@ -30,6 +30,8 @@ import {
   clearPendingRubricAgentTaskByTaskId,
   setPendingRubricAgentTask,
 } from './host-rubric-reviews.js';
+import { readJsonBounded, resolveEffectivePublicOrigin } from './http-boundary.js';
+import { extractSocketRemoteAddress, isTrustedProxyPeer } from './login-rate-limit.js';
 import { ensureStudentAiSchema, listDecryptedStudentAiConnections } from './student-ai-connection-service.js';
 import { readStudentLearning } from './student-learning-reads.js';
 import type { MountStudentPortalDeps, StudentAiEnv } from './student-portal-types.js';
@@ -77,65 +79,14 @@ const lessonAttemptSourceRowSchema = z.object({
 const legacyOpaqueId = z.custom<ActorOpaqueId>((value) => typeof value === 'string');
 const taskEnvelope = z.object({ task: aiTaskPublicSchema });
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /**
  * 单题 AI 材料批量上传路由专用 12MiB 有界流式 JSON 读取器：
- * 直接读取 c.req.raw，容纳 <= 8MiB 原始 PNG 转 Base64 后的合法载荷，同时流式熔断超 12MiB 请求。
+ * 统一委托给 `http-boundary.ts` 流式底座，容纳 <= 8MiB 原始 PNG 转 Base64 后的合法载荷，同时流式熔断超 12MiB 请求。
  */
-async function readAiMaterialJsonBounded(
-  req: Request,
-): Promise<
-  | { readonly ok: true; readonly data: Record<string, unknown> }
-  | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }
-> {
-  const ct = req.headers.get('content-type') ?? '';
-  if (!ct.toLowerCase().includes('application/json')) {
-    return { ok: false, status: 415, message: 'Content-Type must be application/json.' };
-  }
-  const declaredLen = req.headers.get('content-length');
-  if (declaredLen !== null && declaredLen.trim() !== '') {
-    const parsedLen = Number(declaredLen);
-    if (Number.isFinite(parsedLen) && parsedLen > AI_MATERIAL_JSON_MAX_BYTES) {
-      return { ok: false, status: 413, message: '材料请求体超过 12MiB 上限。' };
-    }
-  }
-  if (!req.body) {
-    return { ok: true, data: {} };
-  }
-  const reader = req.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      totalBytes += value.byteLength;
-      if (totalBytes > AI_MATERIAL_JSON_MAX_BYTES) {
-        await reader.cancel().catch(() => undefined);
-        return { ok: false, status: 413, message: '材料请求体超过 12MiB 上限。' };
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  if (totalBytes === 0) {
-    return { ok: true, data: {} };
-  }
-  try {
-    const rawText = Buffer.concat(chunks, totalBytes).toString('utf8');
-    const parsed: unknown = JSON.parse(rawText);
-    if (!isPlainRecord(parsed)) {
-      return { ok: false, status: 400, message: 'Request body must be a JSON object.' };
-    }
-    return { ok: true, data: parsed };
-  } catch {
-    return { ok: false, status: 400, message: 'Invalid JSON body.' };
-  }
+function readAiMaterialJsonBounded(req: Request) {
+  return readJsonBounded(req, AI_MATERIAL_JSON_MAX_BYTES, {
+    tooLargeMessage: '材料请求体超过 12MiB 上限。',
+  });
 }
 
 function currentNowIso(deps: Partial<Pick<MountStudentPortalDeps, 'clock'>>): string {
@@ -462,13 +413,13 @@ async function taskResponse(c: Context, getData: () => unknown, status: 200 | 20
 
 async function taskWithBody<T>(
   c: Context,
-  readJsonBounded: TaskDeps['readJsonBounded'],
+  readJson: TaskDeps['readJsonBounded'],
   schema: z.ZodType<T>,
   invalidMessage: string,
   apply: (input: T) => unknown,
   status: 200 | 201 = 200,
 ) {
-  const body = await readJsonBounded(c.req.raw);
+  const body = await readJson(c.req.raw);
   if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
   const input = schema.safeParse(body.data);
   if (!input.success) {
@@ -531,8 +482,8 @@ function getTaskMaterialFile(
 
 async function createShare(c: Context<StudentAiEnv, '/api/student/ai/tasks/:id/share'>, deps: TaskDeps) {
   const { actor } = c.var;
-  const { readJsonBounded, getDb, formalAiTasks } = deps;
-  const body = await readJsonBounded(c.req.raw);
+  const { readJsonBounded: readJson, getDb, formalAiTasks } = deps;
+  const body = await readJson(c.req.raw);
   if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
   const input = aiTaskShareRequestSchema.safeParse(body.data);
   if (!input.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '链接有效期无效。' }, 400);
@@ -541,7 +492,8 @@ async function createShare(c: Context<StudentAiEnv, '/api/student/ai/tasks/:id/s
   );
   if (!connection) return c.json({ ok: false, error: 'AI_CONNECTION_REQUIRED', message: '请先配置链接通道。' }, 409);
   return taskResponse(c, async () => {
-    const origin = process.env['PUBLIC_URL'] ?? new URL(c.req.url).origin;
+    const trustedPeer = isTrustedProxyPeer(extractSocketRemoteAddress(c));
+    const origin = resolveEffectivePublicOrigin(c.req.raw, trustedPeer);
     const data = await formalAiTasks.createShareTicket(
       actor,
       c.req.param('id'),
@@ -569,7 +521,7 @@ async function getStatus(c: Context<StudentAiEnv>, { getDb, formalAiTasks }: Tas
 }
 
 export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Context) => ActorContext | null) {
-  const { app, formalAiTasks, readJsonBounded } = deps;
+  const { app, formalAiTasks, readJsonBounded: readJson } = deps;
   const requireStudent = createMiddleware<StudentAiEnv>(async (c, next) => {
     const actor = studentActor(c);
     if (!actor) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
@@ -588,7 +540,7 @@ export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Conte
   app.post('/api/student/ai/tasks', requireStudent, requireFormalTasks, (c) =>
     taskWithBody(
       c,
-      readJsonBounded,
+      readJson,
       aiTaskCreateRequestSchema,
       '任务参数无效。',
       async (input) => {
@@ -643,12 +595,12 @@ export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Conte
     return taskResponse(c, () => formalAiTasks.getTaskDetail(c.var.actor, id.data));
   });
   app.post('/api/student/ai/tasks/:id/update-pending', requireStudent, requireFormalTasks, (c) =>
-    taskWithBody(c, readJsonBounded, aiTaskUpdatePendingRequestSchema, '待处理任务参数无效。', (input) =>
+    taskWithBody(c, readJson, aiTaskUpdatePendingRequestSchema, '待处理任务参数无效。', (input) =>
       formalAiTasks.updatePendingTask(c.var.actor, c.req.param('id'), input),
     ),
   );
   app.post('/api/student/ai/tasks/:id/followup', requireStudent, requireFormalTasks, (c) =>
-    taskWithBody(c, readJsonBounded, aiTaskFollowupRequestSchema, '追问参数无效。', (input) =>
+    taskWithBody(c, readJson, aiTaskFollowupRequestSchema, '追问参数无效。', (input) =>
       formalAiTasks.followupTask(c.var.actor, c.req.param('id'), input),
     ),
   );

@@ -61,9 +61,6 @@ export function mountHostBackupRoutes(deps: HostBackupRouteDeps): void {
     const actor = deps.resolveActor(c);
     if (!actor) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     if (!deps.isOperator(actor)) return c.json({ ok: false, error: 'BACKUP_OPERATOR_REQUIRED', message: '只有实例管理员可以备份与恢复整站数据。' }, 403);
-    const origin = c.req.header('origin');
-    const expectedOrigin = new URL(process.env['PUBLIC_URL'] ?? c.req.url).origin;
-    if (c.req.header('sec-fetch-site') === 'cross-site' || (origin && origin !== expectedOrigin)) return c.json({ ok: false, error: 'FORBIDDEN', message: '不允许跨站备份请求。' }, 403);
     try { return await fn(actor); }
     catch (error) {
       if (error instanceof BackupError) return c.json({ ok: false, error: error.code, message: error.message }, error.status);

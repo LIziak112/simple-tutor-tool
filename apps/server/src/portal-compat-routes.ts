@@ -26,11 +26,14 @@ import {
   TEACHER_SESSION_COOKIE,
 } from '@ownclass/plugins';
 import { ensureOuterSchema } from './host-stagec-kv.js';
+import { resolveEffectivePublicOrigin } from './http-boundary.js';
 import {
   buildLoginRateLimitScopeKey,
   checkLoginRateLimit,
   clearLoginRateLimit,
   extractLoginClientIp,
+  extractSocketRemoteAddress,
+  isTrustedProxyPeer,
   recordLoginCredentialFailure,
 } from './login-rate-limit.js';
 import { isAccountDisabled, personalAccountOwner, type SqliteSessionStore } from './sqlite-session-store.js';
@@ -120,8 +123,8 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
 
   // 1. Public Config & Teacher Status (used by main.tsx PWA check, HomePage, SetupPage, LoginPage)
   app.get('/api/public/config', (c) => {
-    const reqUrl = new URL(c.req.url);
-    const publicUrl = (process.env['PUBLIC_URL'] ?? `${reqUrl.protocol}//${reqUrl.host}`).replace(/\/+$/, '');
+    const trustedPeer = isTrustedProxyPeer(extractSocketRemoteAddress(c));
+    const publicUrl = resolveEffectivePublicOrigin(c.req.raw, trustedPeer).replace(/\/+$/, '');
     return c.json({
       ok: true,
       data: {
@@ -630,6 +633,16 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
     const db = getDb();
     ensureOuterSchema(db);
+    const inviteRateScope = buildLoginRateLimitScopeKey({
+      portal: 'personal_register',
+      loginName: '__invite__',
+      clientIp: extractLoginClientIp(c),
+    });
+    const precheck = checkLoginRateLimit(db, inviteRateScope, clock.nowIso());
+    if (!precheck.allowed) {
+      c.header('Retry-After', String(precheck.retryAfterSeconds));
+      return c.json({ ok: false, error: 'LOCKED', message: precheck.message }, 429);
+    }
     const checkInvite = (): { ok: true } | { ok: false; status: 403 | 409; error: string; message: string } => {
       const teacherCnt = countRowSchema.parse(
         db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get(),
@@ -652,8 +665,19 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       return { ok: true };
     };
 
+    const respondInviteFailure = (failureInfo: { readonly status: 403 | 409; readonly error: string; readonly message: string }) => {
+      if (failureInfo.error === 'INVITE_CODE_INVALID') {
+        const failure = recordLoginCredentialFailure(db, inviteRateScope, clock.nowIso());
+        if (failure.locked) {
+          c.header('Retry-After', String(failure.retryAfterSeconds));
+          return c.json({ ok: false, error: 'LOCKED', message: failure.message }, 429);
+        }
+      }
+      return c.json({ ok: false, error: failureInfo.error, message: failureInfo.message }, failureInfo.status);
+    };
+
     const pre = checkInvite();
-    if (!pre.ok) return c.json({ ok: false, error: pre.error, message: pre.message }, pre.status);
+    if (!pre.ok) return respondInviteFailure(pre);
 
     const accountId = crypto.randomUUID();
     const namespaceId = `ns_${accountId.replace(/-/g, '').slice(0, 16)}`;
@@ -692,7 +716,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
           },
         )
         .immediate();
-      if (!outcome.ok) return c.json({ ok: false, error: outcome.error, message: outcome.message }, outcome.status);
+      if (!outcome.ok) return respondInviteFailure(outcome);
       pairedTokens = { tToken: outcome.tToken, sToken: outcome.sToken };
     } catch (err) {
       if (isUniqueConstraintError(err)) {
@@ -701,6 +725,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       throw err;
     }
 
+    clearLoginRateLimit(db, inviteRateScope);
     c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, pairedTokens.tToken, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
     c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, pairedTokens.sToken, SESSION_MAX_AGE_SECONDS, isSecureContext(c)), { append: true });
     return c.json(

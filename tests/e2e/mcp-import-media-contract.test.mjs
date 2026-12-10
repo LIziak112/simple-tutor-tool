@@ -64,7 +64,7 @@ test('existing attachment upload accepts the actual web multipart contract inste
   for (const [i, object] of objects.entries()) { offsets.push(Buffer.byteLength(pdf)); pdf += `${i + 1} 0 obj\n${object}\nendobj\n`; }
   const xref = Buffer.byteLength(pdf); pdf += `xref\n0 5\n0000000000 65535 f \n${offsets.slice(1).map(offset => String(offset).padStart(10, '0') + ' 00000 n \n').join('')}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
   const form = new FormData(); form.append('file', new Blob([pdf], { type: 'application/pdf' }), 'synthetic.pdf'); form.append('visibility', 'teacher_only');
-  const response = await f.server.app.request('http://localhost/api/teacher/attachments', { method: 'POST', headers: { Cookie: f.cookie }, body: form });
+  const response = await f.server.app.request('http://localhost/api/teacher/attachments', { method: 'POST', headers: { Cookie: f.cookie, Origin: 'http://localhost', 'Sec-Fetch-Site': 'same-origin' }, body: form });
   const body = await response.json(); assert.equal(response.status, 201, JSON.stringify(body));
 });
 

@@ -39,7 +39,7 @@ async function fixture(t) {
   async function upload(owner, bytes = pdf(), fields = {}, name = 'synthetic.pdf', status = 201) {
     const form = new FormData(); form.append('file', new Blob([bytes], { type: 'application/octet-stream' }), name);
     for (const [key, value] of Object.entries(fields)) form.append(key, value);
-    const r = await server.app.request('http://localhost/api/teacher/attachments', { method: 'POST', headers: { Cookie: owner.cookie }, body: form });
+    const r = await server.app.request('http://localhost/api/teacher/attachments', { method: 'POST', headers: { Cookie: owner.cookie, Origin: 'http://localhost' }, body: form });
     const value = await r.json(); assert.equal(r.status, status, JSON.stringify(value));
     if (status === 415) assert.equal(value.error, 'ATTACHMENT_UNSUPPORTED_TYPE');
     return value.data;
@@ -111,7 +111,7 @@ test('multipart parsing rejects invalid fields, duplicate files, fake signatures
   await f.upload(f.owner, pdf(), { visibility: 'public' }, 'synthetic.pdf', 400);
   await f.upload(f.owner, pdf(), { unexpected: 'field' }, 'synthetic.pdf', 400);
   const duplicate = new FormData(); duplicate.append('file', new Blob([pdf()]), 'one.pdf'); duplicate.append('file', new Blob([pdf()]), 'two.pdf');
-  assert.equal((await f.server.app.request('http://localhost/api/teacher/attachments', { method: 'POST', headers: { Cookie: f.owner.cookie }, body: duplicate })).status, 400);
+  assert.equal((await f.server.app.request('http://localhost/api/teacher/attachments', { method: 'POST', headers: { Cookie: f.owner.cookie, Origin: 'http://localhost' }, body: duplicate })).status, 400);
   await f.upload(f.owner, Buffer.alloc(ATTACHMENT_MAX_UPLOAD_BYTES + 1), {}, 'large.pdf', 413);
   assert.equal(f.server.handle.app.kernel.store.db.prepare('SELECT COUNT(*) AS count FROM host_attachments').get().count, 0);
 });
@@ -168,7 +168,7 @@ test('failed database insert leaves no unreferenced blob and preserves existing 
 test('chunked uploads without Content-Length are stopped and cancelled at the streaming body budget', async t => {
   const f = await fixture(t); let chunks = 0; let cancelled = false;
   const body = new ReadableStream({ pull(controller) { chunks += 1; controller.enqueue(new Uint8Array(1024 * 1024)); }, cancel() { cancelled = true; } });
-  const request = new Request('http://localhost/api/teacher/attachments', { method: 'POST', headers: { Cookie: f.owner.cookie, 'Content-Type': 'multipart/form-data; boundary=synthetic' }, body, duplex: 'half' });
+  const request = new Request('http://localhost/api/teacher/attachments', { method: 'POST', headers: { Cookie: f.owner.cookie, Origin: 'http://localhost', 'Content-Type': 'multipart/form-data; boundary=synthetic' }, body, duplex: 'half' });
   const response = await f.server.app.request(request); assert.equal(response.status, 413, await response.clone().text());
   assert.equal(cancelled, true); assert.ok(chunks <= 23); assert.equal(f.server.handle.app.kernel.store.db.prepare('SELECT COUNT(*) AS count FROM host_attachments').get().count, 0);
 });
@@ -181,7 +181,7 @@ test('attachment rows, shared blobs and retired upload IDs survive an authorized
   const backup = await f.request(f.owner.cookie, '/api/teacher/backup/download'); assert.equal(backup.status, 200, await backup.clone().text());
   const bytes = Buffer.from(await backup.arrayBuffer()); const newer = await f.upload(f.owner, pdf('after backup'));
   const form = new FormData(); form.append('password', 'Synthetic-only-123!'); form.append('zip', new Blob([bytes], { type: 'application/zip' }), 'synthetic-backup.zip');
-  const restored = await f.server.app.request('http://localhost/api/teacher/backup/restore', { method: 'POST', headers: { Cookie: f.owner.cookie }, body: form });
+  const restored = await f.server.app.request('http://localhost/api/teacher/backup/restore', { method: 'POST', headers: { Cookie: f.owner.cookie, Origin: 'http://localhost' }, body: form });
   assert.equal(restored.status, 200, await restored.clone().text());
   await f.file(f.owner, retained.id); await f.file(f.owner, deleted.id, 'teacher', 404); await f.file(f.owner, newer.id, 'teacher', 404);
   await f.upload(f.owner, pdf(), { uploadId }, 'synthetic.pdf', 409);

@@ -325,7 +325,7 @@ test('media uploaded after a backup survives failure after restored-tree activat
   const form = new FormData();
   form.set('clientId', crypto.randomUUID()); form.set('kind', 'image');
   form.set('file', new File([ONE_PIXEL_PNG], 'rollback.png', { type: 'image/png' }));
-  const upload = await f.server.app.request('http://localhost/api/student/memos/media', { method: 'POST', headers: { cookie }, body: form });
+  const upload = await f.server.app.request('http://localhost/api/student/memos/media', { method: 'POST', headers: { cookie, 'x-portal': 'student' }, body: form });
   assert.equal(upload.status, 201, await upload.clone().text());
   const memo = (await upload.json()).data;
   const capture = HostBlobErasure.prototype.captureRecoverySnapshot;

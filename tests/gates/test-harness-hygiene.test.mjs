@@ -251,7 +251,7 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
   assert.match(wipViolations[1], /^tests\/unit\/probe\.wip\.test\.mjs:1:1 \[RESIDUAL_WIP_TEST\]/);
 });
 
-test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (2) + non-browser (60) sets cover all 62 tests/e2e/*.test.mjs', () => {
+test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (2) + non-browser (61) sets cover all 63 tests/e2e/*.test.mjs', () => {
   const rogueTsE2e = fs.globSync('tests/e2e/*.test.ts', { cwd: REPO_ROOT }).map(toPosix).sort();
   assert.equal(
     rogueTsE2e.length,
@@ -260,17 +260,17 @@ test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (2) + non-brows
   );
 
   const allE2e = fs.globSync('tests/e2e/*.test.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
-  assert.equal(allE2e.length, 62, `Expected 62 tests/e2e/*.test.mjs files, got ${allE2e.length}`);
+  assert.equal(allE2e.length, 63, `Expected 63 tests/e2e/*.test.mjs files, got ${allE2e.length}`);
   const browserSet = new Set(BROWSER_OWNED_E2E_FILES.map(toPosix));
   const nonBrowserSet = new Set(discoverNonBrowserE2eFiles(REPO_ROOT).map(toPosix));
   assert.equal(browserSet.size, 2);
-  assert.equal(nonBrowserSet.size, 60);
+  assert.equal(nonBrowserSet.size, 61);
   assert.deepEqual([...browserSet].filter((f) => nonBrowserSet.has(f)), []);
   assert.equal(browserSet.size + nonBrowserSet.size, allE2e.length);
   assert.deepEqual([...browserSet, ...nonBrowserSet].sort(), allE2e);
 });
 
-test('Check 5: scanE2eHarnessViolations passes on all 62 .test.mjs files and catches rogue scryptSync / migrate-v2-to-v3 subprocesses', (t) => {
+test('Check 5: scanE2eHarnessViolations passes on all 63 .test.mjs files and catches rogue scryptSync / migrate-v2-to-v3 subprocesses', (t) => {
   assert.deepEqual(scanE2eHarnessViolations(REPO_ROOT), []);
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-harness-hygiene-'));

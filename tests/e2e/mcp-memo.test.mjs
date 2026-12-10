@@ -112,7 +112,7 @@ describe('MCP add_memo shared Host persistence', { timeout: 30_000 }, () => {
         const body = new FormData();
         body.append('zip', new Blob([new Uint8Array(bytes)]), 'fixture.zip');
         body.append('password', PASSWORD);
-        const response = await server.app.request('/api/teacher/backup/restore', { method: 'POST', headers: { cookie: teacher }, body });
+        const response = await server.app.request('/api/teacher/backup/restore', { method: 'POST', headers: { cookie: teacher, 'x-portal': 'teacher' }, body });
         expect(response.status, await response.clone().text()).toBe(200);
     };
     it('creates pure text without live context, persists agent source, and never auto-shares', async () => {

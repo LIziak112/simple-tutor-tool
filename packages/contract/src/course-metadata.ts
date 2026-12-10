@@ -10,7 +10,7 @@ export const courseOrderSchema = z.number().int().nonnegative();
 export const courseCreateRequestSchema = z.object({
   examType: z.string().trim().max(80).nullable().optional(),
   reviewTemplateId: reviewTemplateIdSchema.nullable().optional(),
-  title: z.string().trim().min(1, "课程名不能为空"),
+  title: z.string().trim().min(1, "课程名不能为空").max(120, "课程名最多 120 个字符"),
   order: courseOrderSchema.optional(),
   description: z.string().trim().max(500, "课程简介最多 500 个字符").optional(),
 });
@@ -25,8 +25,8 @@ export const courseUpdateRequestSchema = z
   .object({
     examType: z.string().trim().max(80).nullable().optional(),
     reviewTemplateId: reviewTemplateIdSchema.nullable().optional(),
-    title: z.string().trim().min(1, "课程名不能为空").optional(),
-    name: z.string().trim().min(1, "课程名不能为空").optional(),
+    title: z.string().trim().min(1, "课程名不能为空").max(120, "课程名最多 120 个字符").optional(),
+    name: z.string().trim().min(1, "课程名不能为空").max(120, "课程名最多 120 个字符").optional(),
     description: z
       .string()
       .trim()

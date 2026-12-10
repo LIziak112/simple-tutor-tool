@@ -25,11 +25,11 @@ export class AssignmentError extends Error {
   constructor(
     readonly code: string,
     message: string,
-    readonly status: 400 | 403 | 404 | 409 = 400,
+    readonly status: 400 | 403 | 404 | 409 | 413 | 415 = 400,
     readonly extra?: Record<string, unknown>,
   ) { super(message); }
 }
-const fail = (code: string, message: string, status: 400 | 403 | 404 | 409 = 400, extra?: Record<string, unknown>): never => {
+const fail = (code: string, message: string, status: 400 | 403 | 404 | 409 | 413 | 415 = 400, extra?: Record<string, unknown>): never => {
   throw new AssignmentError(code, message, status, extra);
 };
 const hash = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
@@ -411,7 +411,7 @@ export function mountAssignmentRoutes(deps: {
   };
   const body = async <T>(c: Context, schema: z.ZodType<T>) => {
     const result = await deps.readJsonBounded(c.req.raw);
-    if (!result.ok) throw new AssignmentError('VALIDATION_ERROR', result.message);
+    if (!result.ok) throw new AssignmentError('VALIDATION_ERROR', result.message, result.status);
     const parsed = schema.safeParse(result.data);
     if (!parsed.success) throw new AssignmentError('VALIDATION_ERROR', parsed.error.issues[0]?.message ?? '请求参数无效。');
     return parsed.data;

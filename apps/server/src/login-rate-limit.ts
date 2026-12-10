@@ -1,10 +1,12 @@
 /**
- * Deterministic SQLite-backed login brute-force protection state machine.
+ * Deterministic SQLite-backed login & invite brute-force protection state machine
+ * and trusted-proxy-aware client IP resolver.
  *
  * Isolates consecutive credential failure counters by `(portal, normalizedLoginName, clientIp)`,
  * driven strictly by injected `Clock` (`nowIso`) so lockouts survive restarts and
  * virtual-clock tests verify 10-minute unlock with zero wall-clock sleep.
  */
+import net from 'node:net';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 
@@ -19,16 +21,203 @@ const rateLimitRowSchema = z.object({
   locked_until_ms: z.number().int().nullable(),
 });
 
-export function extractLoginClientIp(c: { req: { header: (name: string) => string | undefined } }): string {
-  const realIp = c.req.header('x-real-ip')?.trim();
-  const forwarded = c.req.header('x-forwarded-for')?.split(',')[0]?.trim();
-  const candidate = (realIp || forwarded || '').toLowerCase().slice(0, 64);
-  return candidate.length > 0 ? candidate : 'local';
+type IpFamily = 'ipv4' | 'ipv6';
+
+export type RequestIpContext = {
+  readonly req: { readonly header: (name: string) => string | undefined };
+  readonly env?: unknown;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+export function normalizeIpAddress(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  let value = raw.trim().toLowerCase();
+  if (!value) return null;
+
+  if (value.startsWith('[')) {
+    const closeIdx = value.indexOf(']');
+    if (closeIdx <= 1) return null;
+    value = value.slice(1, closeIdx);
+  } else {
+    const firstColon = value.indexOf(':');
+    const lastColon = value.lastIndexOf(':');
+    if (firstColon > 0 && firstColon === lastColon) {
+      const maybeHost = value.slice(0, firstColon);
+      const maybePort = value.slice(firstColon + 1);
+      if (/^\d+$/.test(maybePort) && net.isIP(maybeHost) === 4) {
+        value = maybeHost;
+      }
+    }
+  }
+
+  const zoneIdx = value.indexOf('%');
+  if (zoneIdx > 0) value = value.slice(0, zoneIdx);
+
+  if (value.startsWith('::ffff:')) {
+    const mappedV4 = value.slice('::ffff:'.length);
+    if (net.isIP(mappedV4) === 4) return mappedV4;
+  }
+
+  const ver = net.isIP(value);
+  if (ver === 4 || ver === 6) return value;
+  return null;
+}
+
+function ipFamilyOf(ip: string): IpFamily | null {
+  const ver = net.isIP(ip);
+  return ver === 4 ? 'ipv4' : ver === 6 ? 'ipv6' : null;
+}
+
+function isTruthyEnvFlag(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on';
+}
+
+export type TrustedProxyPolicy = {
+  readonly enabled: boolean;
+  readonly hasExplicitEntries: boolean;
+  isTrusted(ip: string): boolean;
+};
+
+function addLoopbackRanges(blockList: net.BlockList): void {
+  blockList.addSubnet('127.0.0.0', 8, 'ipv4');
+  blockList.addAddress('::1', 'ipv6');
+}
+
+export function buildTrustedProxyPolicy(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): TrustedProxyPolicy {
+  const trustProxyFlag = isTruthyEnvFlag(env['TRUST_PROXY']);
+  const rawList = (env['TRUSTED_PROXIES'] ?? '').trim();
+  if (!trustProxyFlag && rawList.length === 0) {
+    return {
+      enabled: false,
+      hasExplicitEntries: false,
+      isTrusted: () => false,
+    };
+  }
+
+  const blockList = new net.BlockList();
+  // Loopback (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) is trusted by default once proxy trust is enabled.
+  addLoopbackRanges(blockList);
+
+  let addedExplicit = false;
+  if (rawList.length > 0) {
+    for (const token of rawList.split(',')) {
+      const entry = token.trim().toLowerCase();
+      if (!entry) continue;
+      if (entry === 'loopback') {
+        addLoopbackRanges(blockList);
+        addedExplicit = true;
+        continue;
+      }
+      const slashIdx = entry.indexOf('/');
+      if (slashIdx > 0) {
+        const rawNet = entry.slice(0, slashIdx);
+        const rawPrefix = entry.slice(slashIdx + 1);
+        const normNet = normalizeIpAddress(rawNet);
+        const family = normNet ? ipFamilyOf(normNet) : null;
+        if (!normNet || !family || !/^\d+$/.test(rawPrefix)) continue;
+        const maxPrefix = family === 'ipv4' ? 32 : 128;
+        const prefix = Number(rawPrefix);
+        if (prefix < 0 || prefix > maxPrefix) continue;
+        blockList.addSubnet(normNet, prefix, family);
+        addedExplicit = true;
+      } else {
+        const normIp = normalizeIpAddress(entry);
+        const family = normIp ? ipFamilyOf(normIp) : null;
+        if (!normIp || !family) continue;
+        blockList.addAddress(normIp, family);
+        addedExplicit = true;
+      }
+    }
+  }
+
+  return {
+    enabled: trustProxyFlag || addedExplicit,
+    hasExplicitEntries: addedExplicit,
+    isTrusted(ip: string): boolean {
+      const normalized = normalizeIpAddress(ip);
+      const family = normalized ? ipFamilyOf(normalized) : null;
+      if (!normalized || !family) return false;
+      return blockList.check(normalized, family);
+    },
+  };
+}
+
+export function extractSocketRemoteAddress(c: { readonly env?: unknown }): string | null {
+  const env = c.env;
+  if (!isRecord(env)) return null;
+  if (typeof env['remoteAddress'] === 'string') {
+    return normalizeIpAddress(env['remoteAddress']);
+  }
+  const bindings = isRecord(env['server']) ? env['server'] : env;
+  const incoming = isRecord(bindings['incoming']) ? bindings['incoming'] : null;
+  const socket = incoming && isRecord(incoming['socket']) ? incoming['socket'] : null;
+  if (socket && typeof socket['remoteAddress'] === 'string') {
+    return normalizeIpAddress(socket['remoteAddress']);
+  }
+  return null;
+}
+
+export function isTrustedProxyPeer(
+  remoteAddress: string | null,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  const policy = buildTrustedProxyPolicy(env);
+  if (!policy.enabled) return false;
+  const effectivePeer = remoteAddress ?? '127.0.0.1';
+  return policy.isTrusted(effectivePeer);
+}
+
+export function extractLoginClientIp(
+  c: RequestIpContext,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const socketIp = extractSocketRemoteAddress(c);
+  const policy = buildTrustedProxyPolicy(env);
+
+  if (!policy.enabled) {
+    return socketIp ?? 'local';
+  }
+
+  const effectivePeerIp = socketIp ?? '127.0.0.1';
+  if (!policy.isTrusted(effectivePeerIp)) {
+    return effectivePeerIp;
+  }
+
+  const rawForwarded = c.req.header('x-forwarded-for');
+  if (rawForwarded) {
+    const hops = rawForwarded
+      .split(',')
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    for (let idx = hops.length - 1; idx >= 0; idx -= 1) {
+      const normalizedHop = normalizeIpAddress(hops[idx]);
+      if (!normalizedHop) {
+        // Malformed hop encountered while scanning right-to-left: stop before attacker-controlled prefix.
+        break;
+      }
+      if (!policy.isTrusted(normalizedHop)) {
+        return normalizedHop.slice(0, 64);
+      }
+    }
+  }
+
+  return socketIp ?? 'local';
 }
 
 export function buildLoginRateLimitScopeKey(
   input:
-    | { readonly portal: 'teacher' | 'personal'; readonly loginName: string; readonly clientIp: string }
+    | {
+        readonly portal: 'teacher' | 'personal' | 'personal_register';
+        readonly loginName: string;
+        readonly clientIp: string;
+      }
     | {
         readonly portal: 'student';
         readonly loginName: string;

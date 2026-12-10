@@ -8,6 +8,7 @@ import { sharedMemoSchema, studentListDataSchema, studentUpdateRequestSchema } f
 import { decryptSecret, encryptSecret, publicStudentId, toUuidLike } from './host-crypto-primitives.js';
 import { readHostMemoMetadata } from './host-memo-store.js';
 import { ensureOuterSchema, ensureStageCSchema, getKvPref, resolveNamespaceStudentId, setKvPref } from './host-stagec-kv.js';
+import { MAX_BODY_BYTES, readStreamBoundedBytes } from './http-boundary.js';
 import { projectNamespaceRuns } from './kernel-read-projections.js';
 import { readHostMemoPresentation } from './memo-media-service.js';
 import { hashHostPassword } from './password-auth.js';
@@ -468,8 +469,11 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
     let customPassword: string | undefined;
     const ct = (c.req.header('content-type') ?? '').trim().toLowerCase();
     if (ct.length === 0) {
-      const raw = await c.req.raw.arrayBuffer();
-      if (raw.byteLength > 0) {
+      const raw = await readStreamBoundedBytes(c.req.raw, MAX_BODY_BYTES);
+      if (!raw.ok) {
+        return c.json({ ok: false, error: 'VALIDATION_FAILED', message: raw.message }, raw.status);
+      }
+      if (raw.bytes.byteLength > 0) {
         return c.json({ ok: false, error: 'VALIDATION_FAILED', message: 'Content-Type must be application/json.' }, 415);
       }
     } else {

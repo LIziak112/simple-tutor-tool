@@ -102,7 +102,7 @@ test('HTTP POST /api/teacher/media uploads real image and GET /blobs/media/:file
   assert.equal(
     (await f.server.app.request('http://localhost/api/teacher/media', {
       method: 'POST',
-      headers: { Cookie: f.teacherCookie },
+      headers: { Cookie: f.teacherCookie, Origin: 'http://localhost' },
       body: fakeForm,
     })).status,
     415,
@@ -113,7 +113,7 @@ test('HTTP POST /api/teacher/media uploads real image and GET /blobs/media/:file
   form.append('file', new Blob([PNG], { type: 'image/png' }), 'diagram.png');
   const res = await f.server.app.request('http://localhost/api/teacher/media', {
     method: 'POST',
-    headers: { Cookie: f.teacherCookie },
+    headers: { Cookie: f.teacherCookie, Origin: 'http://localhost' },
     body: form,
   });
   assert.equal(res.status, 201);
@@ -202,7 +202,7 @@ test('MCP get_memo_media enforces liveContextEnabled and returns owned memo medi
   form.append('clientId', randomUUID());
   const createRes = await f.server.app.request('http://localhost/api/student/memos/media', {
     method: 'POST',
-    headers: { Cookie: f.studentCookie },
+    headers: { Cookie: f.studentCookie, Origin: 'http://localhost' },
     body: form,
   });
   assert.equal(createRes.status, 201);
