@@ -2,5 +2,6 @@
   "name": "better-sqlite3",
   "version": "13.2.0",
   "description": "Zero-native-build drop-in better-sqlite3 workspace adapter powered by Node.js built-in node:sqlite (DatabaseSync)",
-  "main": "lib/index.js"
+  "main": "lib/index.js",
+  "types": "index.d.ts"
 }

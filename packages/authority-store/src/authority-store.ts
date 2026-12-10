@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
 import Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { ActorOpaqueId, NamespaceId, PrincipalId, RunId, VersionedDigest } from '@learning-kernel/core';
@@ -47,10 +46,6 @@ export interface ToolInvocationRecord {
 }
 
 const SCHEMA_SQL = `
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-PRAGMA synchronous = NORMAL;
-
 CREATE TABLE IF NOT EXISTS restore_incarnations (
   incarnation INTEGER PRIMARY KEY AUTOINCREMENT,
   backup_id TEXT NOT NULL,
@@ -144,23 +139,35 @@ export class SqliteAuthorityStore {
   public readonly dbPath: string;
   private readonly nowMs: () => number;
   private db: Database.Database | null;
+  private readonly reopenListeners = new Set<(db: Database.Database) => void>();
 
   constructor(dbPath: string, nowMs = () => Date.now()) {
     this.dbPath = dbPath;
     this.nowMs = nowMs;
-    if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+    this.db = Database.openManagedDatabase(dbPath, 'authority_full');
+    try {
+      this.initializeSchema();
+    } catch (err) {
+      this.close();
+      throw err;
     }
-    this.db = new Database(dbPath);
-    this.db.exec(SCHEMA_SQL);
+  }
+
+  private initializeSchema(): void {
+    const db = this.requireDb();
+    db.exec(SCHEMA_SQL);
     this.ensureCompositeRunOriginsPk();
-    const existing = this.db.prepare('SELECT MAX(incarnation) AS m FROM restore_incarnations').get() as {
+    const existing = db.prepare('SELECT MAX(incarnation) AS m FROM restore_incarnations').get() as {
       m: number | null;
     };
     if (!existing.m) {
-      this.db
+      db
         .prepare('INSERT INTO restore_incarnations (backup_id, created_at_ms) VALUES (?, ?)')
         .run('initial', this.nowMs());
+    }
+    Database.assertManagedDatabasePragmas(db, 'authority_full');
+    for (const listener of this.reopenListeners) {
+      listener(db);
     }
   }
 
@@ -174,7 +181,7 @@ export class SqliteAuthorityStore {
     if (pkCols.length === 2 && pkCols[0] === 'namespace_id' && pkCols[1] === 'run_id') {
       return;
     }
-    this.runImmediate((tx) => {
+    Database.runForeignKeySafeTableRebuild(db, (tx) => {
       tx.exec(`
         CREATE TABLE run_erasure_origins_migrated (
           run_id TEXT NOT NULL,
@@ -198,6 +205,21 @@ export class SqliteAuthorityStore {
     });
   }
 
+  getDb(): Database.Database {
+    return this.requireDb();
+  }
+
+  get isOpen(): boolean {
+    return Boolean(this.db && this.db.open);
+  }
+
+  onDatabaseReopened(listener: (db: Database.Database) => void): () => void {
+    this.reopenListeners.add(listener);
+    return () => {
+      this.reopenListeners.delete(listener);
+    };
+  }
+
   private requireDb(): Database.Database {
     if (!this.db || !this.db.open) {
       throw new Error('AUTHORITY_UNAVAILABLE');
@@ -207,15 +229,7 @@ export class SqliteAuthorityStore {
 
   private runImmediate<T>(fn: (db: Database.Database) => T): T {
     const db = this.requireDb();
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const res = fn(db);
-      db.exec('COMMIT');
-      return res;
-    } catch (err) {
-      if (db.inTransaction) db.exec('ROLLBACK');
-      throw err;
-    }
+    return db.transaction(() => fn(db)).immediate();
   }
 
   getIncompleteRecovery(): IncompleteRecoveryOperation | null {
@@ -266,8 +280,57 @@ export class SqliteAuthorityStore {
   }
 
   backupToFile(targetPath: string): void {
+    if (fs.existsSync(targetPath)) fs.rmSync(targetPath, { force: true });
     this.getRecoveryIdentity();
     this.requireDb().exec(`VACUUM INTO '${targetPath.replace(/'/g, "''")}'`);
+  }
+
+  /**
+   * WAL-safe atomic replacement of authority.db with automatic rollback and dynamic handle rebind.
+   */
+  restoreFromFile(sourceFilePath: string): void {
+    const currentDb = this.requireDb();
+    if (currentDb.memory) {
+      throw new Error('Cannot file-restore in-memory authority.db');
+    }
+    const rollbackPath = `${this.dbPath}.pre-restore.bak`;
+    this.backupToFile(rollbackPath);
+    let activeClosed = false;
+    try {
+      this.db = Database.atomicReplaceDbFile({
+        targetDbPath: this.dbPath,
+        sourceFilePath,
+        activeDb: currentDb,
+        closeActive: () => {
+          if (this.db && this.db.open) this.db.close();
+          this.db = null;
+          activeClosed = true;
+        },
+        profile: 'authority_full',
+      });
+      this.initializeSchema();
+      if (fs.existsSync(rollbackPath)) fs.rmSync(rollbackPath, { force: true });
+    } catch (err) {
+      if (!activeClosed) {
+        if (fs.existsSync(rollbackPath)) fs.rmSync(rollbackPath, { force: true });
+        throw err;
+      }
+      if (fs.existsSync(rollbackPath)) {
+        this.db = Database.atomicReplaceDbFile({
+          targetDbPath: this.dbPath,
+          sourceFilePath: rollbackPath,
+          activeDb: this.db,
+          closeActive: () => {
+            if (this.db && this.db.open) this.db.close();
+            this.db = null;
+          },
+          profile: 'authority_full',
+        });
+        this.initializeSchema();
+        fs.rmSync(rollbackPath, { force: true });
+      }
+      throw err;
+    }
   }
 
   getLatestErasureSeq(): number {

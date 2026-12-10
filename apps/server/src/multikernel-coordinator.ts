@@ -43,6 +43,7 @@ type MultiKernelCoordinatorDeps = {
   readonly handle: RestartableOwnClassKernel;
   readonly databasePath: string;
   readonly authorityPath: string;
+  readonly authorityStore?: SqliteAuthorityStore;
   readonly backupDir: string;
   readonly clock: { readonly nowIso: () => string };
   readonly isSystemAdmin: (actor: ActorContext) => boolean;
@@ -91,9 +92,21 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
   const cognitivePath = inMemory ? ':memory:' : base + '.cognitive.db';
 
   const nowMs = () => Date.parse(deps.clock.nowIso()) || 1_700_000_000_000;
-  const authorityStore = new SqliteAuthorityStore(deps.authorityPath, nowMs);
-  const annotationStore = new SqliteAnnotationStore(annotationPath);
-  const cognitiveStore = new SqliteCognitiveStore(cognitivePath);
+  const ownsAuthorityStore = deps.authorityStore === undefined;
+  const authorityStore = deps.authorityStore ?? new SqliteAuthorityStore(deps.authorityPath, nowMs);
+  let openedAnnotation: SqliteAnnotationStore | undefined;
+  let openedCognitive: SqliteCognitiveStore | undefined;
+  try {
+    openedAnnotation = new SqliteAnnotationStore(annotationPath);
+    openedCognitive = new SqliteCognitiveStore(cognitivePath);
+  } catch (err) {
+    openedCognitive?.close();
+    openedAnnotation?.close();
+    if (ownsAuthorityStore) authorityStore.close();
+    throw err;
+  }
+  const annotationStore = openedAnnotation;
+  const cognitiveStore = openedCognitive;
   const recoveryCoordinator = new ProductRecoveryCoordinator(authorityStore);
   const toolExecutor = new AuthorityBackedToolExecutor(authorityStore);
 

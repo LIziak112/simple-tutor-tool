@@ -1,4 +1,4 @@
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { z } from 'zod';
 import { ensureAssignmentSchema } from './assignment-schema.js';
 import { publicStudentId } from './host-crypto-primitives.js';
@@ -8,7 +8,7 @@ const countRowSchema = z.object({ cnt: z.number().int().nonnegative() });
 const kvPrefRowSchema = z.object({ value_json: z.string() }).optional();
 const studentIdRowSchema = z.object({ student_id: z.string() });
 
-const studentPasswordTable = `CREATE TABLE IF NOT EXISTS host_student_passwords (
+const studentPasswordColumns = `
   student_id TEXT PRIMARY KEY,
   namespace_id TEXT NOT NULL,
   login_name TEXT NOT NULL,
@@ -16,7 +16,9 @@ const studentPasswordTable = `CREATE TABLE IF NOT EXISTS host_student_passwords 
   password_hash TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(namespace_id, login_name)
-)`;
+`;
+
+const studentPasswordTable = `CREATE TABLE IF NOT EXISTS host_student_passwords (${studentPasswordColumns})`;
 
 const OUTER_TABLES = [
   'host_accounts',
@@ -130,13 +132,13 @@ export function ensureOuterSchema(db: Database.Database): void {
     )
     .get();
   if (oldConstraint) {
-    db.transaction(() =>
-      db.exec(`ALTER TABLE host_student_passwords RENAME TO host_student_passwords_old;
-        ${studentPasswordTable};
-        INSERT INTO host_student_passwords(student_id,namespace_id,login_name,password_salt,password_hash,updated_at)
-          SELECT student_id,namespace_id,login_name,password_salt,password_hash,updated_at FROM host_student_passwords_old;
-        DROP TABLE host_student_passwords_old;`),
-    ).immediate();
+    Database.runForeignKeySafeTableRebuild(db, (tx) => {
+      tx.exec(`CREATE TABLE host_student_passwords_migrated (${studentPasswordColumns});
+        INSERT INTO host_student_passwords_migrated(student_id,namespace_id,login_name,password_salt,password_hash,updated_at)
+          SELECT student_id,namespace_id,login_name,password_salt,password_hash,updated_at FROM host_student_passwords;
+        DROP TABLE host_student_passwords;
+        ALTER TABLE host_student_passwords_migrated RENAME TO host_student_passwords;`);
+    });
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_host_student_password_login ON host_student_passwords(login_name)');
   outerInitializedDbs.add(db);

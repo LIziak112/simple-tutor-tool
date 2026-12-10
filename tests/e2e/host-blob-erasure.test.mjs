@@ -97,7 +97,7 @@ test('recovery blob erasure waits until every run sharing an ArtifactRef is eras
     blobDir,
     backupDir: path.join(dir, 'backups'),
   });
-  const memoDurability = new HostMemoDurabilityStore(server.authorityStore.dbPath);
+  const memoDurability = new HostMemoDurabilityStore(server.authorityStore);
   t.after(() => {
     memoDurability.close();
     server.close();

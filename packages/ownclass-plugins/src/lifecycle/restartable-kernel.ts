@@ -2,10 +2,12 @@
  * Restartable Kernel Handle (Backup & Restore Compatibility)
  *
  * - `backupToFile` VACUUMs into a sibling temp file, then atomically renames over targetBackupPath.
- * - `restoreFromFile` validates backup integrity read-only BEFORE closing active DB, saves a
- *   `.pre-restore.bak` rollback snapshot, atomically swaps via rename, and auto-rolls back on error.
+ * - `restoreFromFile` uses `atomicReplaceDbFile` to validate backup integrity on a sibling `.stage-*`
+ *   copy BEFORE touching the live DB or its `-wal`, fold active WAL cleanly, swap via `renameSync`,
+ *   purge stale `-wal`/`-shm` before reopen, and auto-roll back via `atomicReplaceDbFile` on error.
  */
 import fs from 'node:fs';
+import path from 'node:path';
 import Database from 'better-sqlite3';
 import { sqliteFilePath } from '@learning-kernel/runtime';
 import { OwnClassKernelApp, type OwnClassKernelAppOptions } from '../server/kernel-app.js';
@@ -18,7 +20,17 @@ export class RestartableOwnClassKernel {
 
   constructor(options: OwnClassKernelAppOptions) {
     this.options = options;
+    const resolved = sqliteFilePath(options.databasePath);
+    if (resolved !== ':memory:' && !resolved.startsWith('file:')) {
+      fs.mkdirSync(path.dirname(path.resolve(resolved)), { recursive: true });
+    }
     this.current = new OwnClassKernelApp(options);
+    try {
+      Database.assertManagedDatabasePragmas(this.current.kernel.store.db, 'normal');
+    } catch (err) {
+      this.current.close();
+      throw err;
+    }
   }
 
   get app(): OwnClassKernelApp {
@@ -47,7 +59,7 @@ export class RestartableOwnClassKernel {
   }
 
   /**
-   * Transactional hot-restore with read-only preflight check and automatic rollback.
+   * Transactional WAL-safe hot-restore with sibling staging quick_check and automatic rollback.
    */
   restoreFromFile(backupFilePath: string): void {
     if (this.restoring) {
@@ -57,43 +69,44 @@ export class RestartableOwnClassKernel {
       throw new Error(`Backup file not found: ${backupFilePath}`);
     }
 
-    let probe: Database.Database | undefined;
-    try {
-      probe = new Database(backupFilePath, { readonly: true, fileMustExist: true });
-      const check = probe.pragma('quick_check', { simple: true });
-      if (check !== 'ok') {
-        throw new Error(`Backup integrity check failed: ${String(check)}`);
-      }
-    } finally {
-      probe?.close();
-    }
-
     const source = sqliteFilePath(this.options.databasePath);
+    if (source === ':memory:' || this.current.kernel.store.db.memory) {
+      throw new Error('Cannot file-restore an in-memory kernel database.');
+    }
     const rollbackPath = `${source}.pre-restore.bak`;
-    const stagingPath = `${source}.restore-stage`;
     this.backupToFile(rollbackPath);
 
     this.restoring = true;
+    let activeClosed = false;
     try {
-      this.current.close();
-      for (const suffix of ['-wal', '-shm']) {
-        const sidecar = `${source}${suffix}`;
-        if (fs.existsSync(sidecar)) fs.rmSync(sidecar, { force: true });
-      }
-      fs.copyFileSync(backupFilePath, stagingPath);
-      fs.renameSync(stagingPath, source);
-      this.current = new OwnClassKernelApp(this.options);
+      this.current = Database.atomicReplaceDbFile({
+        targetDbPath: source,
+        sourceFilePath: backupFilePath,
+        activeDb: this.current.kernel.store.db,
+        closeActive: () => {
+          this.current.close();
+          activeClosed = true;
+        },
+        profile: 'normal',
+        reopenWith: () => new OwnClassKernelApp(this.options),
+        selectDb: (app) => app.kernel.store.db,
+      });
       this.generation += 1;
       if (fs.existsSync(rollbackPath)) fs.rmSync(rollbackPath, { force: true });
     } catch (err) {
-      if (fs.existsSync(stagingPath)) fs.rmSync(stagingPath, { force: true });
+      if (!activeClosed) {
+        if (fs.existsSync(rollbackPath)) fs.rmSync(rollbackPath, { force: true });
+        throw err;
+      }
       if (fs.existsSync(rollbackPath)) {
-        for (const suffix of ['-wal', '-shm']) {
-          const sidecar = `${source}${suffix}`;
-          if (fs.existsSync(sidecar)) fs.rmSync(sidecar, { force: true });
-        }
-        fs.copyFileSync(rollbackPath, source);
-        this.current = new OwnClassKernelApp(this.options);
+        this.current = Database.atomicReplaceDbFile({
+          targetDbPath: source,
+          sourceFilePath: rollbackPath,
+          activeDb: null,
+          profile: 'normal',
+          reopenWith: () => new OwnClassKernelApp(this.options),
+          selectDb: (app) => app.kernel.store.db,
+        });
         fs.rmSync(rollbackPath, { force: true });
       }
       throw err;

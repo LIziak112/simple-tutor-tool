@@ -1,7 +1,14 @@
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { z } from 'zod';
 import { ensureSubmittedEvidenceSchema } from './host-submitted-evidence.js';
 import { ensureQuestionLearningSchema } from './host-question-learning.js';
+
+export function runForeignKeySafeTableRebuild<T>(
+  db: Database.Database,
+  rebuildFn: (db: Database.Database) => T,
+): T {
+  return Database.runForeignKeySafeTableRebuild(db, rebuildFn);
+}
 
 const learningAttemptColumns = `
   namespace_id TEXT NOT NULL,
@@ -13,8 +20,13 @@ const learningAttemptColumns = `
   unit_id TEXT,
   started_at TEXT NOT NULL,
   submitted_at TEXT,
-  attempt_no INTEGER NOT NULL,
+  attempt_no INTEGER NOT NULL CHECK(attempt_no > 0),
   feedback_mode TEXT NOT NULL CHECK(feedback_mode IN ('per_question', 'after_attempt')),
+  CHECK(
+    (source_type = 'assignment' AND assignment_id IS NOT NULL) OR
+    (source_type = 'course' AND assignment_id IS NULL) OR
+    (source_type = 'wrong' AND assignment_id IS NULL AND course_id IS NULL AND unit_id IS NULL)
+  ),
   UNIQUE(namespace_id, student_id, assignment_id, attempt_no)
 `;
 
@@ -22,17 +34,19 @@ export function ensureAssignmentSchema(db: Database.Database): void {
   const existing = z.object({ sql: z.string() }).optional().parse(
     db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='host_learning_attempts'").get(),
   );
-  if (existing && !existing.sql.includes("'wrong'")) {
-    db.transaction(() => {
-      const dependentSql = z.array(z.object({ sql: z.string() })).parse(db.prepare(
-        "SELECT sql FROM sqlite_master WHERE tbl_name='host_learning_attempts' AND type IN ('index','trigger') AND sql IS NOT NULL",
-      ).all());
-      db.exec(`CREATE TABLE host_learning_attempts_with_wrong (${learningAttemptColumns});
+  if (existing && (!existing.sql.includes("'wrong'") || !existing.sql.includes('attempt_no > 0'))) {
+    runForeignKeySafeTableRebuild(db, (tx) => {
+      const dependentSql = z.array(z.object({ sql: z.string() })).parse(
+        tx.prepare(
+          "SELECT sql FROM sqlite_master WHERE tbl_name='host_learning_attempts' AND type IN ('index','trigger') AND sql IS NOT NULL",
+        ).all(),
+      );
+      tx.exec(`CREATE TABLE host_learning_attempts_with_wrong (${learningAttemptColumns});
         INSERT INTO host_learning_attempts_with_wrong SELECT * FROM host_learning_attempts;
         DROP TABLE host_learning_attempts;
         ALTER TABLE host_learning_attempts_with_wrong RENAME TO host_learning_attempts;`);
-      for (const dependency of dependentSql) db.exec(dependency.sql);
-    }).immediate();
+      for (const dependency of dependentSql) tx.exec(dependency.sql);
+    });
   }
   db.exec(`
     CREATE TABLE IF NOT EXISTS host_assignment_policies (
@@ -104,7 +118,14 @@ export function ensureAssignmentSchema(db: Database.Database): void {
       public_digest TEXT NOT NULL,
       PRIMARY KEY(namespace_id, spec_id, node_id)
     );
-    CREATE INDEX IF NOT EXISTS idx_hla_assignment_student ON host_learning_attempts(namespace_id, assignment_id, student_id, attempt_no DESC);
+    CREATE INDEX IF NOT EXISTS idx_hla_assignment_student
+      ON host_learning_attempts(namespace_id, assignment_id, student_id, attempt_no DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_hla_unique_course_attempt
+      ON host_learning_attempts(namespace_id, student_id, course_id, unit_id, attempt_no)
+      WHERE source_type = 'course' AND course_id IS NOT NULL AND unit_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_hla_unique_wrong_attempt
+      ON host_learning_attempts(namespace_id, student_id, attempt_no)
+      WHERE source_type = 'wrong';
     CREATE TABLE IF NOT EXISTS host_assignment_question_origins (
       namespace_id TEXT NOT NULL,
       spec_id TEXT NOT NULL,

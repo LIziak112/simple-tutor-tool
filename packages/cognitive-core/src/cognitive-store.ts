@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import path from 'node:path';
 import Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
@@ -18,10 +17,6 @@ import type {
 import { ExplorationTrailViewSchema } from './tool-and-trail.js';
 
 const SCHEMA_SQL = `
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-PRAGMA synchronous = NORMAL;
-
 -- === AUTHORITATIVE SUBSET (Backed up, restored, force-erased; NEVER cleared as projection) ===
 CREATE TABLE IF NOT EXISTS memory_user_overrides (
   memory_id TEXT NOT NULL,
@@ -163,11 +158,17 @@ export class SqliteCognitiveStore {
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
-    if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+    this.db = Database.openManagedDatabase(dbPath, 'normal');
+    try {
+      this.ensureSchema();
+    } catch (err) {
+      this.db.close();
+      throw err;
     }
-    this.db = new Database(dbPath);
-    this.ensureSchema();
+  }
+
+  getDb(): Database.Database {
+    return this.db;
   }
 
   private ensureSchema(): void {
@@ -178,15 +179,7 @@ export class SqliteCognitiveStore {
   }
 
   private runImmediate<T>(fn: (db: Database.Database) => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const res = fn(this.db);
-      this.db.exec('COMMIT');
-      return res;
-    } catch (err) {
-      if (this.db.inTransaction) this.db.exec('ROLLBACK');
-      throw err;
-    }
+    return this.db.transaction(() => fn(this.db)).immediate();
   }
 
   /** Consumes OutboxEnvelopeV2 directly to upsert deterministic memory_auto_projections. */
@@ -664,27 +657,41 @@ export class SqliteCognitiveStore {
       restoreFromBackup: (backupId: string) => {
         this.preRestoreBackupPath = null;
         const src = backupResolver(backupId);
+        if (this.db.memory || this.dbPath === ':memory:') throw new Error('Cannot file-restore in-memory cognitive.db');
         const rollback = `${this.dbPath}.pre-restore.bak`;
         this.backupToFile(rollback);
         this.preRestoreBackupPath = rollback;
-        this.db.close();
-        for (const sfx of ['-wal', '-shm']) {
-          if (fs.existsSync(`${this.dbPath}${sfx}`)) fs.rmSync(`${this.dbPath}${sfx}`, { force: true });
+        let activeClosed = false;
+        try {
+          this.db = Database.atomicReplaceDbFile({
+            targetDbPath: this.dbPath,
+            sourceFilePath: src,
+            activeDb: this.db,
+            closeActive: () => {
+              if (this.db.open) this.db.close();
+              activeClosed = true;
+            },
+            profile: 'normal',
+          });
+          this.ensureSchema();
+        } catch (err) {
+          if (!activeClosed) {
+            fs.rmSync(rollback, { force: true });
+            this.preRestoreBackupPath = null;
+          }
+          throw err;
         }
-        fs.copyFileSync(src, this.dbPath);
-        this.db = new Database(this.dbPath);
-        this.ensureSchema();
       },
       rollbackRestore: () => {
         if (!this.preRestoreBackupPath) return;
         const rollbackPath = this.preRestoreBackupPath;
         if (!fs.existsSync(rollbackPath)) throw new Error('Cognitive rollback snapshot is missing.');
-        this.db.close();
-        for (const sfx of ['-wal', '-shm']) {
-          if (fs.existsSync(`${this.dbPath}${sfx}`)) fs.rmSync(`${this.dbPath}${sfx}`, { force: true });
-        }
-        fs.copyFileSync(rollbackPath, this.dbPath);
-        this.db = new Database(this.dbPath);
+        this.db = Database.atomicReplaceDbFile({
+          targetDbPath: this.dbPath,
+          sourceFilePath: rollbackPath,
+          activeDb: this.db,
+          profile: 'normal',
+        });
         this.ensureSchema();
         fs.rmSync(rollbackPath, { force: true });
         this.preRestoreBackupPath = null;

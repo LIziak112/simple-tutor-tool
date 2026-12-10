@@ -4,6 +4,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { KERNEL_ID_PATTERN, type ActorContext, type Clock } from '@learning-kernel/core';
 import { sqliteFilePath, WriteQueueBusyError } from '@learning-kernel/runtime';
+import { SqliteAuthorityStore } from '@ownclass/authority-store';
 import {
   resolveActorFromCookies,
   RestartableOwnClassKernel,
@@ -290,10 +291,20 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     resolvedDatabasePath === ':memory:'
       ? `file:ownclass-authority-${crypto.randomUUID()}?mode=memory&cache=shared`
       : authorityStorePathForDatabase(resolvedDatabasePath, databaseConnection);
+  const authorityNowMs = () => Date.parse(clock.nowIso()) || 1_700_000_000_000;
+  const authorityStore = (() => {
+    try {
+      return new SqliteAuthorityStore(authorityPath, authorityNowMs);
+    } catch (error) {
+      handle.close();
+      throw error;
+    }
+  })();
   const memoDurability = (() => {
     try {
-      return new HostMemoDurabilityStore(authorityPath);
+      return new HostMemoDurabilityStore(authorityStore);
     } catch (error) {
+      authorityStore.close();
       handle.close();
       throw error;
     }
@@ -317,6 +328,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         handle,
         databasePath: resolvedDatabasePath,
         authorityPath,
+        authorityStore,
         backupDir: options.backupDir,
         clock,
         isSystemAdmin,
@@ -329,6 +341,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       });
     } catch (error) {
       memoDurability.close();
+      authorityStore.close();
       handle.close();
       throw error;
     }
@@ -562,6 +575,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     app,
     handle,
     sessionStore,
+    memoDurability,
     authorityStore: multiKernel.authorityStore,
     annotationStore: multiKernel.annotationStore,
     cognitiveStore: multiKernel.cognitiveStore,

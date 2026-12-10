@@ -55,7 +55,7 @@ export async function migrateLegacyAttempts({
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
 
-  const usedAssignAttemptNos = new Map();
+  const usedAttemptNos = new Map();
   let migratedRuns = 0;
   let migratedAnsweredResponses = 0;
   let migratedManualVerdicts = 0;
@@ -364,17 +364,26 @@ export async function migrateLegacyAttempts({
       }
     }
 
-    let attemptNo = att.attempt_no ?? 1;
-    if (am) {
-      const aKey = `${ns}\0${att.student_id}\0${am.assignmentId}`;
-      const usedSet = usedAssignAttemptNos.get(aKey) ?? new Set();
+    const effectiveCourseId = v3SourceType === 'wrong' ? null : resolvedCourseId;
+    const effectiveUnitId = v3SourceType === 'wrong' ? null : resolvedUnitId;
+    let attemptNo = Number.isSafeInteger(att.attempt_no) && att.attempt_no > 0 ? att.attempt_no : 1;
+    const dedupKey =
+      v3SourceType === 'assignment' && am
+        ? `assignment\0${ns}\0${att.student_id}\0${am.assignmentId}`
+        : v3SourceType === 'wrong'
+          ? `wrong\0${ns}\0${att.student_id}`
+          : effectiveCourseId && effectiveUnitId
+            ? `course\0${ns}\0${att.student_id}\0${effectiveCourseId}\0${effectiveUnitId}`
+            : null;
+    if (dedupKey) {
+      const usedSet = usedAttemptNos.get(dedupKey) ?? new Set();
       while (usedSet.has(attemptNo)) attemptNo += 1;
       usedSet.add(attemptNo);
-      usedAssignAttemptNos.set(aKey, usedSet);
+      usedAttemptNos.set(dedupKey, usedSet);
     }
 
     insertLearningAttempt.run(ns, runId, att.student_id, v3SourceType, am?.assignmentId ?? null,
-      resolvedCourseId, v3SourceType === 'wrong' ? null : resolvedUnitId, att.started_at || nowIso,
+      effectiveCourseId, effectiveUnitId, att.started_at || nowIso,
       effectiveSubmittedAt, attemptNo, feedbackMode);
 
     for (const { nodeId, slotId, revision, value, recordedAt, frozenInk } of drafts) {
@@ -382,8 +391,8 @@ export async function migrateLegacyAttempts({
     }
 
     // host_course_attempt_sources is strictly for `lesson` attempts (both course_id & lecture_id required)
-    if (att.lecture_id && resolvedCourseId && resolvedUnitId) {
-      insertCourseAttemptSrc.run(ns, runId, resolvedCourseId, resolvedUnitId, att.lecture_id);
+    if (att.lecture_id && effectiveCourseId && effectiveUnitId) {
+      insertCourseAttemptSrc.run(ns, runId, effectiveCourseId, effectiveUnitId, att.lecture_id);
     }
   }
 

@@ -1,6 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import Database from 'better-sqlite3';
 import {
   learningContextSchema,
@@ -87,10 +85,16 @@ export interface HostMemoMetadata {
   readonly recordedAt: string;
 }
 
+export interface AuthorityDatabaseProvider {
+  readonly dbPath: string;
+  getDb(): Database.Database;
+  onDatabaseReopened?: (listener: (db: Database.Database) => void) => () => void;
+}
+
 type HostMemoErasureReport = {
   readonly removedMemoCount: number;
   readonly removedMemoShareCount: number;
-}
+};
 
 const HOST_MEMO_STATE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS host_memo_client_keys (
@@ -151,28 +155,60 @@ function memoStateRank(state: HostMemoClientKey['state']): number {
 
 /**
  * Content-free memo idempotency and sequence authority. Its tables live in the
- * monotonic live authority database, which is included in signed snapshots for audit
- * but deliberately never replaced by an older business restore.
+ * monotonic live authority database, sharing the single in-process `authority_full`
+ * handle with `SqliteAuthorityStore` so reopen/close events remain 100% synchronized.
  */
 export class HostMemoDurabilityStore {
-  private readonly db: Database.Database;
+  public readonly dbPath: string;
+  private ownedDb: Database.Database | null;
+  private readonly resolveDb: () => Database.Database;
+  private unsubscribeReopen: (() => void) | undefined;
 
-  constructor(readonly dbPath: string) {
-    if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+  constructor(source: string | AuthorityDatabaseProvider) {
+    if (typeof source === 'string') {
+      this.dbPath = source;
+      const opened = Database.openManagedDatabase(source, 'authority_full');
+      this.ownedDb = opened;
+      this.resolveDb = () => {
+        if (!this.ownedDb || !this.ownedDb.open) {
+          throw new Error('AUTHORITY_UNAVAILABLE');
+        }
+        return this.ownedDb;
+      };
+      try {
+        opened.exec(HOST_MEMO_STATE_SCHEMA_SQL);
+      } catch (err) {
+        opened.close();
+        this.ownedDb = null;
+        throw err;
+      }
+      return;
     }
-    this.db = new Database(dbPath);
-    this.db.pragma('journal_mode = WAL');
-    this.db.pragma('synchronous = FULL');
-    this.db.exec(HOST_MEMO_STATE_SCHEMA_SQL);
+
+    this.dbPath = source.dbPath;
+    this.ownedDb = null;
+    this.resolveDb = () => source.getDb();
+    this.resolveDb().exec(HOST_MEMO_STATE_SCHEMA_SQL);
+    this.unsubscribeReopen = source.onDatabaseReopened?.((reopenedDb) => {
+      reopenedDb.exec(HOST_MEMO_STATE_SCHEMA_SQL);
+    });
+  }
+
+  getDb(): Database.Database {
+    return this.resolveDb();
   }
 
   close(): void {
-    if (this.db.open) this.db.close();
+    this.unsubscribeReopen?.();
+    this.unsubscribeReopen = undefined;
+    if (this.ownedDb && this.ownedDb.open) {
+      this.ownedDb.close();
+    }
+    this.ownedDb = null;
   }
 
   readClientKey(clientId: string): HostMemoClientKey | null {
-    return readHostMemoClientKey(this.db, clientId);
+    return readHostMemoClientKey(this.resolveDb(), clientId);
   }
 
   reserveClientKey(input: {
@@ -181,8 +217,9 @@ export class HostMemoDurabilityStore {
     readonly memoId: string;
     readonly originErasureSeq: number;
   }): HostMemoClientReservation {
-    return this.db.transaction((): HostMemoClientReservation => {
-      const existing = readHostMemoClientKey(this.db, input.clientId);
+    const db = this.resolveDb();
+    return db.transaction((): HostMemoClientReservation => {
+      const existing = readHostMemoClientKey(db, input.clientId);
       if (existing !== null) {
         if (existing.owner_key_hash !== input.ownerKeyHash) {
           return { kind: 'conflict' };
@@ -192,8 +229,8 @@ export class HostMemoDurabilityStore {
         }
         return { kind: 'existing', key: existing };
       }
-      const memoSeq = allocateHostMemoSequence(this.db, input.ownerKeyHash);
-      recordActiveHostMemoClientKey(this.db, {
+      const memoSeq = allocateHostMemoSequence(db, input.ownerKeyHash);
+      recordActiveHostMemoClientKey(db, {
         clientId: input.clientId,
         ownerKeyHash: input.ownerKeyHash,
         memoId: input.memoId,
@@ -205,21 +242,24 @@ export class HostMemoDurabilityStore {
   }
 
   allocateOwnerSequence(ownerKeyHash: string): number {
-    return this.db
-      .transaction(() => allocateHostMemoSequence(this.db, ownerKeyHash))
+    const db = this.resolveDb();
+    return db
+      .transaction(() => allocateHostMemoSequence(db, ownerKeyHash))
       .immediate();
   }
 
   tombstoneDeletedMemo(memoId: string): void {
-    this.db
-      .transaction(() => tombstoneDeletedHostMemo(this.db, memoId))
+    const db = this.resolveDb();
+    db
+      .transaction(() => tombstoneDeletedHostMemo(db, memoId))
       .immediate();
   }
 
   eraseOwnerThrough(ownerKeyHash: string, erasedThroughSeq: number): void {
-    this.db
+    const db = this.resolveDb();
+    db
       .transaction(() => {
-        this.db
+        db
           .prepare(
             `UPDATE host_memo_client_keys
              SET memo_id = NULL, state = 'erased'
@@ -238,6 +278,7 @@ export class HostMemoDurabilityStore {
     businessDb: Database.Database,
     importLiveState: boolean,
   ): void {
+    const db = this.resolveDb();
     ensureHostMemoSchema(businessDb);
     const businessKeys = z.array(hostMemoClientKeyRowSchema).parse(
       businessDb
@@ -258,26 +299,26 @@ export class HostMemoDurabilityStore {
     );
 
     if (importLiveState) {
-      this.db
+      db
         .transaction(() => {
-          const readKey = this.db.prepare(
+          const readKey = db.prepare(
             `SELECT client_id_hash, owner_key_hash, memo_id, memo_seq,
                     origin_erasure_seq, state
              FROM host_memo_client_keys
              WHERE client_id_hash = ?`,
           );
-          const insertKey = this.db.prepare(
+          const insertKey = db.prepare(
             `INSERT INTO host_memo_client_keys
              (client_id_hash, owner_key_hash, memo_id, memo_seq,
               origin_erasure_seq, state)
              VALUES (?, ?, ?, ?, ?, ?)`,
           );
-          const updateKey = this.db.prepare(
+          const updateKey = db.prepare(
             `UPDATE host_memo_client_keys
              SET memo_id = ?, memo_seq = ?, state = ?
              WHERE client_id_hash = ?`,
           );
-          const upsertOwner = this.db.prepare(
+          const upsertOwner = db.prepare(
             `INSERT INTO host_memo_owner_sequences (owner_key_hash, last_seq)
              VALUES (?, ?)
              ON CONFLICT(owner_key_hash) DO UPDATE
@@ -318,7 +359,7 @@ export class HostMemoDurabilityStore {
     }
 
     const durableKeys = z.array(hostMemoClientKeyRowSchema).parse(
-      this.db
+      db
         .prepare(
           `SELECT client_id_hash, owner_key_hash, memo_id, memo_seq,
                   origin_erasure_seq, state
@@ -327,7 +368,7 @@ export class HostMemoDurabilityStore {
         .all(),
     );
     const durableOwners = z.array(hostMemoOwnerSequenceRowSchema).parse(
-      this.db
+      db
         .prepare(
           `SELECT owner_key_hash, last_seq
            FROM host_memo_owner_sequences`,
@@ -499,7 +540,6 @@ export function readHostMemoMetadata(
   };
 }
 
-
 function addHostMemoColumns(db: Database.Database): void {
   const columns = new Set(
     z
@@ -534,7 +574,6 @@ function nextUnusedSequence(
 }
 
 function backfillHostMemoRows(db: Database.Database): void {
-
   const rows = z.array(hostMemoMigrationRowSchema).parse(
     db
       .prepare(
