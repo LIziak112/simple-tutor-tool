@@ -4,8 +4,7 @@
  */
 import type { DeliveryFact, OperationId, ProjectedView } from '@learning-kernel/core';
 import type { PublicRunSpec, ToolPlacementConfig, ToolPlacementOverride } from '@ownclass/web-sdk';
-import { formatQuestionAnswers, matchingAnswersSchema, orderingAnswersSchema } from '@tutor/contract';
-import { z } from 'zod';
+import { formatQuestionAnswers, questionAnswersSchema } from '@tutor/contract';
 import type { QuestionPillStatus } from '@/components/patterns/QuestionPillStrip';
 
 export interface OutcomeBadge { readonly label: string; readonly tone: string }
@@ -111,7 +110,7 @@ export function buildToolPlacement(
 }
 
 function unwrapObjectDirectField(obj: Record<string, unknown>): string | null {
-  for (const key of ['finalAnswer', 'content', 'text'] as const) {
+  for (const key of ['finalAnswer', 'answer', 'referenceMd', 'content', 'text'] as const) {
     if (typeof obj[key] === 'string') return obj[key];
   }
   const val = obj['value'];
@@ -149,25 +148,30 @@ export function unwrapLegacyAnswerValue(raw: unknown): string {
   return parsed ? unwrapLegacyAnswerValue(parsed) : str;
 }
 
-const structuredReferenceSchema = z.union([matchingAnswersSchema, orderingAnswersSchema]);
-
-function tryFormatStructuredReference(unwrapped: string, labels?: FeedbackAnswerLabels): string | null {
-  if (!unwrapped.startsWith('{')) return null;
-  try {
-    const parsed = structuredReferenceSchema.safeParse(JSON.parse(unwrapped));
-    return parsed.success ? formatQuestionAnswers(parsed.data, labels ? { labels } : undefined) : null;
-  } catch {
-    return null;
+function tryFormatQuestionAnswers(candidate: unknown, labels?: FeedbackAnswerLabels): string | null {
+  let obj: unknown = candidate;
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
   }
+  const parsed = questionAnswersSchema.safeParse(obj);
+  return parsed.success ? formatQuestionAnswers(parsed.data, labels ? { labels } : undefined) : null;
 }
 
 export function formatFeedbackAssetMarkdown(raw: unknown, labels?: FeedbackAnswerLabels): string {
+  const directStructured = tryFormatQuestionAnswers(raw, labels);
+  if (directStructured !== null) return directStructured;
   const unwrapped = typeof raw === 'boolean' ? String(raw) : unwrapLegacyAnswerValue(raw);
-  const structured = tryFormatStructuredReference(unwrapped, labels);
+  const structured = tryFormatQuestionAnswers(unwrapped, labels);
   if (structured !== null) return structured;
   const norm = unwrapped.trim().toLowerCase();
-  if (norm === 'true') return '正确';
-  if (norm === 'false') return '错误';
+  if (norm === 'true') return '对';
+  if (norm === 'false') return '错';
   return unwrapped;
 }
 

@@ -156,10 +156,10 @@ export function FocusCabinHeader({
           {backControl}
           <div className="min-w-0 flex-1">
             <div className="flex min-w-0 items-center gap-2">
+              {badge ? <span className="shrink-0">{badge}</span> : null}
               <h1 className="truncate text-base leading-[1.45] font-semibold tracking-tight text-foreground sm:text-lg">
                 {title}
               </h1>
-              {badge ? <span className="shrink-0">{badge}</span> : null}
             </div>
             {subtitle ? (
               <div className="mt-0.5 hidden flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground tabular-nums sm:flex">

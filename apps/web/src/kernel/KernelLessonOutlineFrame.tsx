@@ -253,22 +253,21 @@ export function KernelLessonOutlineFrame({
 
   return (
     <div data-slot="kernel-lesson-outline-frame" className="space-y-3">
-      <div className="flex w-full items-center justify-between gap-2 px-1">
-        <ReadingOutlineTrigger
-          hasItems={items.length > 0}
-          isDesktop={isDesktop}
-          desktopOpen={desktopOpen}
-          mobileOpen={mobileOpen}
-          desktopControlsId={desktopControlsId}
-          mobileControlsId={mobileControlsId}
-          triggerRef={triggerRef}
-          onToggleDesktop={() => setDesktopOpen((prev) => !prev)}
-          onOpenMobile={() => setMobileOpen(true)}
-        />
-        <span className="text-xs text-muted-foreground tabular-nums">
-          共 {items.length} 个学习节点
-        </span>
-      </div>
+      {!isDesktop || !desktopOpen ? (
+        <div className="flex w-full items-center gap-2 px-1 lg:hidden">
+          <ReadingOutlineTrigger
+            hasItems={items.length > 0}
+            isDesktop={isDesktop}
+            desktopOpen={desktopOpen}
+            mobileOpen={mobileOpen}
+            desktopControlsId={desktopControlsId}
+            mobileControlsId={mobileControlsId}
+            triggerRef={triggerRef}
+            onToggleDesktop={() => setDesktopOpen((prev) => !prev)}
+            onOpenMobile={() => setMobileOpen(true)}
+          />
+        </div>
+      ) : null}
 
       <ReadingOutlineMobileDialog
         id={mobileControlsId}

@@ -159,7 +159,7 @@ export function KernelFinalAnswerInput({
               {hintText}
             </span>
           ) : null}
-          {allowMathKeyboard ? (
+          {allowMathKeyboard && !disabled ? (
             <fieldset
               aria-label="输入方式"
               className="m-0 flex overflow-hidden rounded-lg border border-border p-0"

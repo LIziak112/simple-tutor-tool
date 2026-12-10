@@ -193,6 +193,15 @@ export function KernelAttemptBottomBar({
   if (!readOnly && annotationActive) {
     return null;
   }
+  if (
+    readOnly &&
+    layoutMode === 'list' &&
+    !onRedoAttempt &&
+    !extraBottomActions &&
+    !noticesSlot
+  ) {
+    return null;
+  }
 
   const badgeParts: string[] = [];
   if (!readOnly && unansweredCount > 0) badgeParts.push(`未答 ${unansweredCount}`);

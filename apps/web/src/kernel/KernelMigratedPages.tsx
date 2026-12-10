@@ -514,7 +514,7 @@ function KernelCourseRunPage({
             latestServerView={state.latestView}
             onDraftBridgeChange={setDraftBridge}
             headerTitle={landingHeading ?? heading}
-            headerSubtitle={`第 ${attempt.attemptNo} 次作答`}
+            headerSubtitle={isLesson ? `讲练 · 第 ${attempt.attemptNo} 次` : `第 ${attempt.attemptNo} 次作答`}
             backHref={returnUrl}
             backLabel={returnLabel}
             feedbackMode={attempt.feedbackMode}

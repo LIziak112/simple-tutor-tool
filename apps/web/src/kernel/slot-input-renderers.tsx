@@ -120,11 +120,18 @@ export interface FormalInkSlotMountProps {
   readonly onExpandedChange?: ((expanded: boolean) => void) | undefined;
 }
 
+export interface ChoiceReviewComparisonMeta {
+  readonly released: boolean;
+  readonly pickedIndexes: readonly number[];
+  readonly correctIndexes: readonly number[];
+}
+
 export interface OwnClassSlotInputContext extends SlotInputRenderContext {
   readonly meta: SlotInputRenderContext['meta'] & {
     readonly matching?: MatchingInput | undefined;
     readonly inlineBlankCount?: number | undefined;
     readonly formalInk?: FormalInkSlotMountProps | undefined;
+    readonly reviewComparison?: ChoiceReviewComparisonMeta | undefined;
   };
 }
 
@@ -173,7 +180,15 @@ function summarizePlainPreview(md: string, maxChars = 68): string {
   return `${oneLine.slice(0, maxChars - 1)}…`;
 }
 
-function ChoiceOptionBody({ letter, text }: { readonly letter: string; readonly text: string }) {
+function ChoiceOptionBody({
+  letter,
+  text,
+  reviewBadge,
+}: {
+  readonly letter: string;
+  readonly text: string;
+  readonly reviewBadge?: { readonly text: string; readonly className: string } | null | undefined;
+}) {
   return (
     <>
       <span className="w-5 shrink-0 text-center text-sm leading-7 font-semibold text-foreground">
@@ -183,11 +198,70 @@ function ChoiceOptionBody({ letter, text }: { readonly letter: string; readonly 
         source={escapeChoiceOptionSource(text)}
         className="question-markdown min-w-0 flex-1 text-base leading-[1.75] [&_p]:my-0"
       />
+      {reviewBadge ? (
+        <span className={`shrink-0 text-xs font-medium ${reviewBadge.className}`}>
+          {reviewBadge.text}
+        </span>
+      ) : null}
     </>
   );
 }
 
-function choiceOptionClassName(active: boolean, disabled: boolean): string {
+function resolveChoiceOptionReviewPresentation(
+  idx: number,
+  rc: ChoiceReviewComparisonMeta | undefined,
+): {
+  readonly toneClass: string;
+  readonly badge: { readonly text: string; readonly className: string } | null;
+} | null {
+  if (!rc) return null;
+  const isPicked = rc.pickedIndexes.includes(idx);
+  const isCorrect = rc.released && rc.correctIndexes.includes(idx);
+  if (isCorrect) {
+    return {
+      toneClass:
+        'border-emerald-300 bg-emerald-50 dark:border-emerald-500/40 dark:bg-emerald-500/10',
+      badge: {
+        text: isPicked ? '正确项 · 你的选择' : '正确项',
+        className: 'text-emerald-700 dark:text-emerald-300',
+      },
+    };
+  }
+  if (isPicked && rc.released) {
+    return {
+      toneClass:
+        'border-red-300 bg-red-50 dark:border-red-500/40 dark:bg-red-500/10',
+      badge: {
+        text: '你的选择',
+        className: 'text-red-700 dark:text-red-300',
+      },
+    };
+  }
+  if (isPicked) {
+    return {
+      toneClass: 'border-primary bg-primary/5',
+      badge: {
+        text: '你的选择',
+        className: 'text-foreground',
+      },
+    };
+  }
+  return {
+    toneClass: 'border-border bg-card',
+    badge: null,
+  };
+}
+
+function choiceOptionClassName(
+  active: boolean,
+  disabled: boolean,
+  reviewToneClass?: string | undefined,
+): string {
+  if (reviewToneClass !== undefined) {
+    return `flex min-h-11 w-full items-center gap-3 rounded-lg border px-3 py-2 text-left outline-none transition-colors ${
+      disabled ? 'cursor-default' : 'cursor-pointer'
+    } ${reviewToneClass}`;
+  }
   return `flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 text-left outline-none transition-colors has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-ring ${
     disabled ? 'cursor-not-allowed opacity-60' : ''
   } ${
@@ -423,7 +497,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
       (ctx.meta.questionType === 'choice' ||
         ctx.meta.questionType === 'single-choice') &&
       ctx.meta.options.length > 0,
-    render: (ctx) => {
+    render: (ctx: OwnClassSlotInputContext) => {
       const selected = ctx.value.trim().toUpperCase();
       const groupName = `choice-${ctx.nodeId}-${ctx.slot.slotId}`;
       return (
@@ -431,11 +505,12 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
           {ctx.meta.options.map((optText, idx) => {
             const letter = optionIndexToLetter(idx);
             const active = selected === letter;
+            const reviewPres = resolveChoiceOptionReviewPresentation(idx, ctx.meta.reviewComparison);
             return (
               <label
                 key={`${groupName}:${letter}`}
                 data-question-ink-anchor={ctx.item ? optionInkAnchor(ctx.item, ctx.meta.options, idx) : undefined}
-                className={choiceOptionClassName(active, ctx.disabled)}
+                className={choiceOptionClassName(active, ctx.disabled, reviewPres?.toneClass)}
               >
                 <input
                   type="radio"
@@ -446,7 +521,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                   onChange={() => ctx.onChange(letter)}
                   className="sr-only"
                 />
-                <ChoiceOptionBody letter={letter} text={optText} />
+                <ChoiceOptionBody letter={letter} text={optText} reviewBadge={reviewPres?.badge} />
               </label>
             );
           })}
@@ -464,7 +539,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
         ctx.meta.questionType === 'multi-choice' ||
         ctx.meta.questionType === 'multiple-choice') &&
       ctx.meta.options.length > 0,
-    render: (ctx) => {
+    render: (ctx: OwnClassSlotInputContext) => {
       const selectedSet = new Set(
         ctx.value
           .split(',')
@@ -479,11 +554,12 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
           {ctx.meta.options.map((optText, idx) => {
             const letter = optionIndexToLetter(idx);
             const active = selectedSet.has(letter);
+            const reviewPres = resolveChoiceOptionReviewPresentation(idx, ctx.meta.reviewComparison);
             return (
               <label
                 key={`${ctx.nodeId}:${ctx.slot.slotId}:${letter}`}
                 data-question-ink-anchor={ctx.item ? optionInkAnchor(ctx.item, ctx.meta.options, idx) : undefined}
-                className={choiceOptionClassName(active, ctx.disabled)}
+                className={choiceOptionClassName(active, ctx.disabled, reviewPres?.toneClass)}
               >
                 <input
                   type="checkbox"
@@ -493,7 +569,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
                   onChange={() => ctx.onChange(toggleMultiChoiceValue(ctx.value, letter))}
                   className="sr-only"
                 />
-                <ChoiceOptionBody letter={letter} text={optText} />
+                <ChoiceOptionBody letter={letter} text={optText} reviewBadge={reviewPres?.badge} />
               </label>
             );
           })}

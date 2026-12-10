@@ -1,13 +1,13 @@
 /**
- * 单题云端草稿冲突与异常横幅、排序/对照自评区与内核投影反馈对照卡：
- * - 单选/多选在已释放反馈时通过只读 OptionComparisonList (variant="student") 高亮正确项与本人错选；
- * - 挂载开放题公开量表 KernelRubricReviewSection、「原题重做订正」防剧透工作台与本地复盘卡片 PNG 导出。
+ * 单题云端草稿冲突与异常横幅、排序/对照自评区与去套娃复盘反馈区（1:1 对齐 V2 ResultQuestionCard）：
+ * - 选择题正确项/错选项原位标绿/标红（不再重复渲染下方「选项对照」白框）；
+ * - 去除厚重灰底套娃外框，采用 V2 平铺两栏「你的答案 / 参考答案」、左竖线老师评语与默认折叠 `SolutionFold`（`[查看详解]`）；
+ * - 挂载开放题公开量表 `KernelRubricReviewSection`、「原题重做订正」防剧透工作台与本地复盘卡片 PNG 导出。
  */
 import type {
   DeliveryId, NodeId, ProjectedNodeView, SlotId, VerdictTarget,
 } from '@learning-kernel/core';
 import {
-  optionIndexToLetter,
   type PublicRunSpec,
   parseQuestionSlotMeta,
   type RunBootstrapData,
@@ -15,21 +15,18 @@ import {
 import {
   formatQuestionAnswers,
   type orderingAnswersSchema,
-  type PublicOption,
   type QuestionAnswers,
   questionAnswersSchema,
   type releasedKernelReviewSchema,
   rubricSchema,
 } from '@tutor/contract';
-import { Download, RotateCcw } from 'lucide-react';
+import { Download, PenLine, RotateCcw } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { z } from 'zod';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
-import {
-  OptionComparisonList,
-  optionCorrectOf,
-} from '@/features/question-display/views/choice-comparison';
+import { SolutionFold } from '@/features/question-display/SolutionFold';
+import { optionCorrectOf } from '@/features/question-display/views/choice-comparison';
 import { OPEN_NODE_CORRECTION_EVENT } from '@/features/student/AttemptReviewFacts';
 import { downloadQuestionReviewCardPng } from './export-question-review-card.js';
 import {
@@ -42,11 +39,13 @@ import {
   formatFeedbackAssetLabel,
   formatFeedbackAssetMarkdown,
   KERNEL_QUESTION_TYPE_LABELS,
-  OPTION_CARD_TYPES,
   type OutcomeBadge,
 } from './kernel-attempt-formatters.js';
 import { readOrderingInput } from './OrderingSlotInput.js';
-import { readMatchingInput } from './slot-input-renderers.js';
+import {
+  type ChoiceReviewComparisonMeta,
+  readMatchingInput,
+} from './slot-input-renderers.js';
 import type { useAnswerDrafts } from './use-answer-drafts.js';
 
 type SpecNode = PublicRunSpec['nodes'][number];
@@ -65,6 +64,10 @@ const CLOUD_DRAFT_ACTION_BUTTON_CLASS =
 
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+function isHintAssetKey(key: string): boolean {
+  return key === 'hint' || /^hint_\d+$/.test(key);
 }
 
 function isActionableCloudRow(row: CloudDraftRow, nodeId: NodeId): boolean {
@@ -183,7 +186,7 @@ export function KernelOrderingSelfReviewSection(props: KernelOrderingSelfReviewP
   return (
     <section
       aria-label={model.sectionLabel}
-      className="space-y-2 rounded-xl border border-[var(--border-hairline)] p-4"
+      className="space-y-2 border-t border-border pt-3 text-sm"
     >
       {model.referenceSequenceMarkdown !== null ? (
         <>
@@ -276,6 +279,53 @@ function parseOptionIndexesFromValue(raw: unknown, optionCount: number): number[
   return [...indexes].sort((a, b) => a - b);
 }
 
+/**
+ * 计算单选/多选题原位选项绿/红高亮状态（仅在交卷只读态或单题判分已公布时启用）。
+ */
+export function resolveChoiceReviewComparison(
+  nodeView: ProjectedNodeView,
+  primarySlotId: SlotId,
+  optionCount: number,
+  readOnly: boolean,
+): ChoiceReviewComparisonMeta | undefined {
+  if (optionCount <= 0) return undefined;
+  const hasVerdict = nodeView.feedback?.verdictFields !== undefined;
+  if (!readOnly && !hasVerdict) return undefined;
+
+  const deliveredPayload = resolvePrimaryDeliveredPayload(nodeView, primarySlotId);
+  const pickedIndexes =
+    deliveredPayload?.kind === 'scalar'
+      ? parseOptionIndexesFromValue(deliveredPayload.value, optionCount)
+      : [];
+
+  const entries = nodeView.feedback ? Object.entries(nodeView.feedback.assets ?? {}) : [];
+  const refEntry = entries.find(([key]) => REFERENCE_ASSET_KEYS.has(key));
+  const released = hasVerdict || refEntry !== undefined;
+  if (!released) {
+    return { released: false, pickedIndexes, correctIndexes: [] };
+  }
+
+  const parsedAnswerResult = refEntry ? questionAnswersSchema.safeParse(refEntry[1]) : null;
+  const parsedAnswers: QuestionAnswers | null =
+    parsedAnswerResult && parsedAnswerResult.success ? parsedAnswerResult.data : null;
+  const schemaCorrect = optionCorrectOf(parsedAnswers);
+  const rawRefMd = refEntry ? formatFeedbackAssetMarkdown(refEntry[1]) : null;
+  const parsedCorrect =
+    schemaCorrect.length > 0
+      ? schemaCorrect
+      : rawRefMd
+        ? parseOptionIndexesFromValue(rawRefMd, optionCount)
+        : [];
+  const correctIndexes =
+    parsedCorrect.length > 0
+      ? parsedCorrect
+      : nodeView.feedback?.verdictFields?.outcome === 'correct'
+        ? pickedIndexes
+        : [];
+
+  return { released: true, pickedIndexes, correctIndexes };
+}
+
 export interface KernelNodeFeedbackSectionProps {
   readonly nodeSpec: SpecNode;
   readonly nodeView: ProjectedNodeView;
@@ -284,6 +334,7 @@ export interface KernelNodeFeedbackSectionProps {
   readonly publicItems: PublicItemMap;
   readonly outcomeBadge: OutcomeBadge | null;
   readonly reviewEntry?: NodeReviewEntry | undefined;
+  readonly onHideSpoilersChange?: ((hide: boolean) => void) | undefined;
 }
 
 export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
@@ -292,12 +343,19 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
   const [spoilerVisible, setSpoilerVisible] = useState(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
 
+  const hideOuterSpoilers = correctionOpen && !spoilerVisible;
+
+  useEffect(() => {
+    p.onHideSpoilersChange?.(hideOuterSpoilers);
+  }, [hideOuterSpoilers, p.onHideSpoilersChange]);
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onOpenRequest = (ev: Event) => {
       const detail: unknown = ev instanceof CustomEvent ? ev.detail : null;
       if (isPlainRecord(detail) && detail['nodeId'] === p.nodeSpec.nodeId) {
         setCorrectionOpen(true);
+        setSpoilerVisible(false);
       }
     };
     window.addEventListener(OPEN_NODE_CORRECTION_EVENT, onOpenRequest);
@@ -317,7 +375,10 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
   const entries = feedbackReleased ? Object.entries(p.nodeView.feedback?.assets ?? {}) : [];
   const refEntry = entries.find(([key]) => REFERENCE_ASSET_KEYS.has(key));
   const otherEntries = entries.filter(([key]) => key !== refEntry?.[0] && !(teacherComment && key === 'teacherComment'));
-  const hintEntryCount = otherEntries.filter(([key]) => /^hint_\d+$/.test(key)).length;
+  const hintEntries = otherEntries.filter(([key]) => isHintAssetKey(key));
+  const explanationEntries = otherEntries.filter(([key]) => !isHintAssetKey(key));
+  const hintEntryCount = hintEntries.length;
+
   const labels = buildFeedbackAnswerLabels(p.primaryItem, p.nodeSpec.materialRefs, p.publicItems);
   const deliveredPayload = resolvePrimaryDeliveredPayload(p.nodeView, p.primarySlot.slotId);
   const studentDisplay = formatStudentDisplay(deliveredPayload, labels);
@@ -327,34 +388,26 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
   const parsedAnswers: QuestionAnswers | null =
     parsedAnswerResult && parsedAnswerResult.success ? parsedAnswerResult.data : null;
 
-  const isChoiceOrMulti = OPTION_CARD_TYPES.has(meta.questionType) && meta.options.length > 0;
-  const publicOptions: readonly PublicOption[] = meta.options.map((text, index) => ({
-    index,
-    key: optionIndexToLetter(index),
-    text,
-  }));
-  const pickedIndexes =
-    deliveredPayload?.kind === 'scalar'
-      ? parseOptionIndexesFromValue(deliveredPayload.value, meta.options.length)
-      : [];
-  const schemaCorrectIndexes = optionCorrectOf(parsedAnswers);
-  const correctIndexes =
-    schemaCorrectIndexes.length > 0
-      ? schemaCorrectIndexes
-      : referenceMarkdown
-        ? parseOptionIndexesFromValue(referenceMarkdown, meta.options.length)
-        : [];
-
   const questionNo = reviewCtx?.questionNoByNodeId.get(p.nodeSpec.nodeId) ?? 1;
   const typeLabel = KERNEL_QUESTION_TYPE_LABELS[meta.questionType] || meta.questionType || '题目';
   const reviewFact = reviewCtx?.reviewFactByNodeId.get(p.nodeSpec.nodeId);
   const notebookQuestionKey = reviewFact?.questionKey ?? questionId;
-  const hideOuterSpoilers = correctionOpen && !spoilerVisible;
 
   const solutionMarkdowns = otherEntries.map(([key, val]) => ({
     label: formatFeedbackAssetLabel(key, hintEntryCount),
     content: formatFeedbackAssetMarkdown(val),
   }));
+  const combinedSolutionMd =
+    explanationEntries
+      .map(([, val]) => formatFeedbackAssetMarkdown(val).trim())
+      .filter(Boolean)
+      .join('\n\n') || null;
+
+  const hasVerdictOrReadOnly =
+    Boolean(reviewCtx?.readOnly) ||
+    p.nodeView.feedback?.verdictFields !== undefined ||
+    refEntry !== undefined ||
+    explanationEntries.length > 0;
 
   async function handleExportCard() {
     setExportStatus(null);
@@ -370,91 +423,108 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
     setExportStatus(ok ? '复盘卡片已导出' : '当前环境暂不支持离线画布导出');
   }
 
+  const reviewActionButtons = feedbackReleased && hasVerdictOrReadOnly ? (
+    <>
+      {reviewCtx ? (
+        <Button
+          type="button"
+          variant={correctionOpen ? 'secondary' : 'outline'}
+          aria-expanded={correctionOpen}
+          onClick={() => {
+            const next = !correctionOpen;
+            setCorrectionOpen(next);
+            if (next) setSpoilerVisible(false);
+          }}
+          className="min-h-11 gap-1.5"
+        >
+          <RotateCcw aria-hidden className="size-4" />
+          <span>原题重做订正</span>
+        </Button>
+      ) : null}
+      <Button
+        type="button"
+        variant="outline"
+        onClick={() => void handleExportCard()}
+        className="min-h-11 gap-1.5"
+      >
+        <Download aria-hidden className="size-4" />
+        <span>导出复盘卡片</span>
+      </Button>
+    </>
+  ) : null;
+
   return (
-    <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/65 p-4 text-xs leading-relaxed">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        {p.outcomeBadge ? (
-          <div className="flex items-center gap-2 font-semibold text-foreground">
-            <span>判分结果：</span>
-            <span className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${p.outcomeBadge.tone}`}>{p.outcomeBadge.label}</span>
+    <div className="space-y-3 pt-1 text-sm leading-relaxed">
+      {feedbackReleased && refEntry && !hideOuterSpoilers ? (
+        <div className="grid min-w-0 gap-3 border-t border-border pt-3 text-sm sm:grid-cols-2 sm:gap-6">
+          <div className="min-w-0">
+            <p className="mb-1 text-muted-foreground">你的答案：</p>
+            <div className="break-words font-medium text-foreground [overflow-wrap:anywhere]">
+              <RichMarkdown source={studentDisplay} className="[&_p]:my-0" />
+            </div>
           </div>
-        ) : <span />}
-
-        {feedbackReleased ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {reviewCtx ? (
-              <Button
-                type="button"
-                variant={correctionOpen ? 'secondary' : 'outline'}
-                size="sm"
-                aria-expanded={correctionOpen}
-                onClick={() => {
-                  const next = !correctionOpen;
-                  setCorrectionOpen(next);
-                  if (next) setSpoilerVisible(false);
-                }}
-                className="min-h-11 gap-1.5 text-xs"
-              >
-                <RotateCcw aria-hidden className="size-3.5" />
-                <span>原题重做订正</span>
-              </Button>
-            ) : null}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void handleExportCard()}
-              className="min-h-11 gap-1.5 text-xs"
-            >
-              <Download aria-hidden className="size-3.5" />
-              <span>导出复盘卡片</span>
-            </Button>
+          <div className="min-w-0">
+            <p className="mb-1 text-muted-foreground">{formatFeedbackAssetLabel(refEntry[0])}：</p>
+            <div className="break-words font-medium text-foreground [overflow-wrap:anywhere]">
+              <RichMarkdown source={referenceMarkdown ?? ''} className="[&_p]:my-0" />
+            </div>
           </div>
-        ) : null}
-      </div>
-
-      {exportStatus ? <p role="status" className="text-[11px] text-muted-foreground">{exportStatus}</p> : null}
+        </div>
+      ) : null}
 
       {teacherComment ? (
-        <div className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground">
-          <div className="text-[11px] font-semibold text-muted-foreground">教师评语</div>
-          <div className="text-sm leading-relaxed"><RichMarkdown source={teacherComment} /></div>
+        <div className="flex flex-col gap-1 border-l-2 border-sky-500 pl-3">
+          <p className="flex items-center gap-1.5 text-sm font-medium text-sky-800 dark:text-sky-300">
+            <PenLine aria-hidden className="size-4 shrink-0" />
+            <span>教师评语</span>
+          </p>
+          <div className="break-words text-sm text-foreground [overflow-wrap:anywhere]">
+            <RichMarkdown source={teacherComment} className="[&_p]:my-0" />
+          </div>
         </div>
       ) : null}
 
-      {feedbackReleased && isChoiceOrMulti && !hideOuterSpoilers ? (
-        <div className="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-card p-3 text-foreground">
-          <div className="text-[11px] font-semibold text-muted-foreground">选项对照</div>
-          <OptionComparisonList
-            options={publicOptions}
-            picked={pickedIndexes}
-            correct={correctIndexes}
-            variant="student"
-            released
+      {feedbackReleased && !hideOuterSpoilers && hintEntries.length > 0 ? (
+        <div className="space-y-2 border-t border-border pt-3">
+          {hintEntries.map(([key, val]) => (
+            <div key={key} className="space-y-1 border-l-2 border-amber-400/80 pl-3">
+              <div className="text-xs font-medium text-muted-foreground">
+                {formatFeedbackAssetLabel(key, hintEntryCount)}
+              </div>
+              <div className="text-sm text-foreground">
+                <RichMarkdown source={formatFeedbackAssetMarkdown(val)} />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {feedbackReleased && hasVerdictOrReadOnly ? (
+        !hideOuterSpoilers ? (
+          <SolutionFold
+            enabled={feedbackReleased}
+            solutionMd={combinedSolutionMd}
+            renderLayout={(solutionTrigger, solutionContent) => (
+              <div className="space-y-2.5 border-t border-border pt-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  {solutionTrigger}
+                  {reviewActionButtons}
+                </div>
+                {solutionContent}
+              </div>
+            )}
           />
-        </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
+            {reviewActionButtons}
+          </div>
+        )
       ) : null}
 
-      {feedbackReleased && refEntry && !hideOuterSpoilers ? (
-        <div className="grid gap-2.5 sm:grid-cols-2">
-          <div className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground">
-            <div className="text-[11px] font-semibold text-muted-foreground">我的作答</div>
-            <div className="text-sm font-medium leading-relaxed"><RichMarkdown source={studentDisplay} /></div>
-          </div>
-          <div className="space-y-1 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)]/55 px-3 py-2.5 text-foreground">
-            <div className="text-[11px] font-semibold text-[var(--status-success-fg)]">{formatFeedbackAssetLabel(refEntry[0])}</div>
-            <div className="text-sm font-medium leading-relaxed"><RichMarkdown source={referenceMarkdown ?? ''} /></div>
-          </div>
-        </div>
-      ) : null}
-
-      {feedbackReleased && !hideOuterSpoilers ? (
-        otherEntries.map(([key, val]) => (
-          <div key={key} className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2.5 text-foreground">
-            <div className="text-[11px] font-semibold text-muted-foreground">{formatFeedbackAssetLabel(key, hintEntryCount)}</div>
-            <div className="text-sm leading-relaxed"><RichMarkdown source={formatFeedbackAssetMarkdown(val)} /></div>
-          </div>
-        ))
+      {exportStatus ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          {exportStatus}
+        </p>
       ) : null}
 
       {feedbackReleased && parsedRubric?.success && reviewCtx?.reviewAttemptId ? (

@@ -493,15 +493,31 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     submission.pendingKeys.size > 0,
     drafts.draftReceipt,
   );
-  const resolvedTitle = p.headerTitle ?? '专注练习';
+  const inferredLectureTitle = (() => {
+    if (!isLesson) return undefined;
+    for (const item of p.publicItems.values()) {
+      if (item.kind !== 'ownclass.lecture' || typeof item.publicPayload !== 'object' || item.publicPayload === null) continue;
+      const payload = item.publicPayload as Record<string, unknown>;
+      const md = typeof payload['markdown'] === 'string' ? payload['markdown'] : '';
+      const h1 = md.match(/^#\s+(.+)$/m)?.[1]?.trim();
+      if (h1) return h1;
+      const rawTitle = typeof payload['title'] === 'string' ? payload['title'].trim() : '';
+      if (rawTitle) return rawTitle;
+    }
+    return undefined;
+  })();
+  const resolvedTitle =
+    isLesson && (!p.headerTitle || p.headerTitle === '边学边练')
+      ? (inferredLectureTitle ?? p.headerTitle ?? '边学边练')
+      : (p.headerTitle ?? '专注练习');
   const subtitleNode = (
     <>
       {p.headerSubtitle ? <span>{p.headerSubtitle}</span> : null}
-      <span>共 {p.spec.nodes.length} 题</span>
+      {!isLesson ? <span>共 {p.spec.nodes.length} 题</span> : null}
       {!readOnly && submittedCount > 0 ? (
         <span>已提交 {submittedCount} / {p.spec.nodes.length} 题</span>
       ) : null}
-      {view.summary ? (
+      {view.summary && (readOnly || submittedCount > 0) ? (
         <span className="font-medium text-foreground">
           答对 {view.summary.numerator} / {view.summary.denominator}
         </span>
@@ -525,7 +541,13 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
       {submission.errorMsg ? <div role="alert" className="w-full rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-4 py-3 text-xs font-medium text-[var(--status-danger-fg)]">{submission.errorMsg}</div> : null}
 
       {visibleSegments.length === 0 ? (
-        <div className="w-full rounded-xl border border-dashed border-[var(--border-subtle)] bg-card px-6 py-10 text-center text-sm text-muted-foreground">当前筛选条件下没有对应题目</div>
+        isLesson && p.spec.nodes.length === 0 ? (
+          <p className="w-full rounded-2xl border border-dashed border-border bg-card px-4 py-3 text-sm text-muted-foreground">
+            这份讲练页暂时没有题目，可以先阅读讲义内容。
+          </p>
+        ) : (
+          <div className="w-full rounded-xl border border-dashed border-[var(--border-subtle)] bg-card px-6 py-10 text-center text-sm text-muted-foreground">当前筛选条件下没有对应题目</div>
+        )
       ) : (
         visibleSegments.map((seg, segIdx) => (
           <KernelMaterialSegmentSection

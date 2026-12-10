@@ -44,7 +44,10 @@ import { KernelFormalInkWorkspace } from './KernelFormalInkWorkspace.js';
 import { useSafeLocationSearch } from './KernelFormalQuestionAiSection.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
 import {
-  KernelCloudDraftBanners, KernelNodeFeedbackSection, KernelOrderingSelfReviewSection,
+  KernelCloudDraftBanners,
+  KernelNodeFeedbackSection,
+  KernelOrderingSelfReviewSection,
+  resolveChoiceReviewComparison,
 } from './KernelNodeFeedbackSection.js';
 import type { ScratchpadLayoutMode } from './KernelNoteScratchpad.js';
 import { KernelQuestionCardHeader } from './KernelQuestionCardHeader.js';
@@ -63,6 +66,7 @@ import {
   createReactBlockRegistry, createReactToolMountRegistry, type KernelToolExtra,
 } from './react-registries.js';
 import {
+  type ChoiceReviewComparisonMeta,
   countInlineStemBlanks,
   createReactSlotInputRegistry,
   type FormalInkSlotMountProps,
@@ -230,6 +234,8 @@ function QuestionStemAndSlots(p: {
   readonly stemPreviewNode: ReactNode;
   readonly formalInkExpanded: boolean;
   readonly onFormalInkExpandedChange: (expanded: boolean) => void;
+  readonly reviewComparison?: ChoiceReviewComparisonMeta | undefined;
+  readonly hideReviewSpoilers?: boolean | undefined;
 }) {
   const scalarSlots = p.nodeSpec.slots.filter((s) => s.acceptKinds.includes('scalar'));
   const pureInkSlots = p.nodeSpec.slots.filter(
@@ -276,6 +282,13 @@ function QuestionStemAndSlots(p: {
                 onExpandedChange: p.onFormalInkExpandedChange,
               }
             : undefined;
+          const slotReviewComparison =
+            OPTION_CARD_TYPES.has(parsedMeta.questionType) && parsedMeta.options.length > 0
+              ? (p.hideReviewSpoilers
+                  ? { released: false, pickedIndexes: [], correctIndexes: [] }
+                  : p.reviewComparison)
+              : undefined;
+          const rawValue = fixedOrderingScalar(slotItem) ?? p.drafts.scalarDrafts[draftKey] ?? '';
           const slotCtx: OwnClassSlotInputContext = {
             nodeId: p.nodeSpec.nodeId,
             slot,
@@ -285,8 +298,9 @@ function QuestionStemAndSlots(p: {
               matching: readMatchingInput(slotItem, p.nodeSpec.materialRefs, p.publicItems),
               inlineBlankCount: p.inlineBlankCount,
               ...(formalInkProps ? { formalInk: formalInkProps } : {}),
+              ...(slotReviewComparison ? { reviewComparison: slotReviewComparison } : {}),
             },
-            value: fixedOrderingScalar(slotItem) ?? p.drafts.scalarDrafts[draftKey] ?? '',
+            value: p.hideReviewSpoilers ? '' : rawValue,
             disabled: !p.canWrite || p.isSubmitPending,
             onChange: (nextVal) => p.drafts.changeScalarDraft(p.nodeSpec.nodeId, slot, nextVal),
           };
@@ -416,10 +430,41 @@ function deriveNodeFlags(nodeView: ProjectedNodeView, readOnly: boolean, hintCou
   };
 }
 
+function resolveReviewStripeClass(
+  nodeView: ProjectedNodeView,
+  attemptSummaryReleased: boolean,
+  readOnly: boolean,
+  answered: boolean,
+): string {
+  const showSemanticStripe =
+    readOnly ||
+    nodeView.feedback?.verdictFields !== undefined ||
+    nodeView.hasPendingEval;
+  if (!showSemanticStripe) return '';
+  const released = attemptSummaryReleased || nodeView.feedback !== undefined;
+  if (!released) {
+    return answered
+      ? 'border-l-[6px] border-l-sky-400'
+      : 'border-l-[6px] border-l-muted';
+  }
+  const outcome = nodeView.feedback?.verdictFields?.outcome;
+  if (outcome === 'correct') return 'border-l-[6px] border-l-emerald-500';
+  if (outcome === 'incorrect') {
+    return answered
+      ? 'border-l-[6px] border-l-red-500'
+      : 'border-l-[6px] border-l-muted';
+  }
+  if (!answered && !nodeView.hasPendingEval && outcome === undefined) {
+    return 'border-l-[6px] border-l-muted';
+  }
+  return 'border-l-[6px] border-l-amber-400';
+}
+
 function resolveCardClassNames(
   inMaterialSplit: boolean,
   sideBySideScratch: boolean,
   isDockedOpen: boolean,
+  reviewStripeClass: string,
 ) {
   const dockWidth = inMaterialSplit
     ? 'w-full'
@@ -433,7 +478,7 @@ function resolveCardClassNames(
   return {
     wrapper: 'scroll-mt-20 w-full',
     dock: dockWidth,
-    card: 'min-w-0 w-full space-y-3 rounded-[8px] border border-border bg-card px-4 py-3 text-card-foreground sm:px-5 sm:py-4',
+    card: `min-w-0 w-full space-y-3 rounded-[8px] border border-border bg-card px-4 py-3 text-card-foreground sm:px-5 sm:py-4 ${reviewStripeClass}`.trim(),
   };
 }
 
@@ -479,6 +524,7 @@ export function KernelQuestionNodeCard({
   const [formalInkExpanded, setFormalInkExpanded] = useState<boolean>(() => hasExistingFormalInk);
   const [annotationStrokeCount, setAnnotationStrokeCount] = useState(0);
   const [annotationHidden, setAnnotationHidden] = useState(false);
+  const [hideReviewSpoilers, setHideReviewSpoilers] = useState(false);
   const [scratchLayout, setScratchLayout] = useState<ScratchpadLayoutMode>('bottom');
   const [scratchStrokeCount, setScratchStrokeCount] = useState<number>(() =>
     readStoredScratchStrokeCount(shared.localScope, nodeSpec.nodeId),
@@ -488,6 +534,7 @@ export function KernelQuestionNodeCard({
     userToggledFormalInkRef.current = false;
     setFormalInkExpanded(hasExistingFormalInk);
     setAnnotationHidden(false);
+    setHideReviewSpoilers(false);
     setScratchStrokeCount(readStoredScratchStrokeCount(shared.localScope, nodeSpec.nodeId));
   }, [nodeSpec.nodeId, shared.localScope]);
 
@@ -662,7 +709,11 @@ export function KernelQuestionNodeCard({
         plugin.keepSurfaceVisibleWhenInactive === true),
   );
   const isDockedOpen = hasOpenFloatingPanel && companionDisplayMode === 'docked';
-  const cls = resolveCardClassNames(inMaterialSplit, sideBySideScratch, isDockedOpen);
+  const reviewStripeClass = resolveReviewStripeClass(nodeView, shared.view.summary !== undefined, shared.readOnly, completion.state !== 'empty' || Boolean(submittedInk));
+  const choiceReviewComparison = OPTION_CARD_TYPES.has(meta.questionType)
+    ? resolveChoiceReviewComparison(nodeView, primarySlot.slotId, meta.options.length, shared.readOnly)
+    : undefined;
+  const cls = resolveCardClassNames(inMaterialSplit, sideBySideScratch, isDockedOpen, reviewStripeClass);
   const surfaceKind = shared.isLesson ? 'lesson' : shared.readOnly ? 'result' : 'attempt';
 
   return (
@@ -744,6 +795,8 @@ export function KernelQuestionNodeCard({
                 fillSessionState={fillSessionState}
                 stemPreviewNode={stemPreviewNode}
                 formalInkExpanded={formalInkExpanded}
+                reviewComparison={choiceReviewComparison}
+                hideReviewSpoilers={hideReviewSpoilers}
                 onFormalInkExpandedChange={(next) => {
                   userToggledFormalInkRef.current = true;
                   setFormalInkExpanded(next);
@@ -772,7 +825,7 @@ export function KernelQuestionNodeCard({
             context={toolCtx}
             extra={toolExtra}
           />
-          {evidence?.scratchEvidence && flags.showSealedScratch ? (
+          {evidence?.scratchEvidence && evidence.scratchEvidence.state !== 'none' && flags.showSealedScratch ? (
             <KernelSealedScratchpad evidence={evidence.scratchEvidence} />
           ) : null}
           {evidence?.inkState === 'legacy_unverified' && !evidence.ink ? (
@@ -800,6 +853,7 @@ export function KernelQuestionNodeCard({
             publicItems={shared.publicItems}
             outcomeBadge={outcomeBadge}
             reviewEntry={shared.reviewMap?.[nodeSpec.nodeId]}
+            onHideSpoilersChange={setHideReviewSpoilers}
           />
           <QuestionActionBar
             readOnly={shared.readOnly}

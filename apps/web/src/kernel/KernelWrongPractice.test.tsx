@@ -1,6 +1,6 @@
 import type { ProjectedView, RunId } from '@learning-kernel/core';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { useEffect } from 'react';
+import { useLayoutEffect } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { KernelWorkspaceDraftBridge } from './KernelAttemptWorkspace.js';
@@ -28,13 +28,13 @@ vi.mock('./KernelRunPage.js', async (importOriginal) => {
       onSubmitAttempt?: () => Promise<void>;
       onRedoAttempt?: () => void;
     }) => {
-      useEffect(() => {
+      useLayoutEffect(() => {
         harness.mounts += 1;
         return () => {
           harness.unmounts += 1;
         };
       }, []);
-      useEffect(() => {
+      useLayoutEffect(() => {
         harness.latestBridgeSetter = props.onDraftBridgeChange ?? null;
       }, [props.onDraftBridgeChange]);
       return (

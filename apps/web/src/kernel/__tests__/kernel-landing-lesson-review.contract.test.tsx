@@ -457,6 +457,16 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
     expect(screen.getByLabelText('各题型模块得分明细')).toHaveTextContent('单选');
     expect(screen.getByText('正确项')).toBeInTheDocument();
     expect(screen.getByText('你的选择')).toBeInTheDocument();
+    expect(screen.queryByText('选项对照')).toBeNull();
+    expect(document.querySelector('[data-slot="attempt-bottom-bar"]')).not.toBeNull();
+    const wrongCardInner = document.querySelector('#node-q_wrong_node .border-l-red-500');
+    expect(wrongCardInner).not.toBeNull();
+    expect(screen.queryByText(/配方得/)).toBeNull();
+    const solutionBtn = screen.getByRole('button', { name: '查看详解' });
+    expect(solutionBtn).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(solutionBtn);
+    expect(solutionBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText(/配方得/)).toBeInTheDocument();
 
     const filterGroup = within(summary).getByRole('group', { name: '交卷结果筛选' });
     fireEvent.click(within(filterGroup).getByRole('button', { name: /^错题/ }));
@@ -767,6 +777,7 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
     ));
 
     const openCorrectionBtns = await screen.findAllByRole('button', { name: '原题重做订正' });
+    expect(document.querySelector('[data-slot="attempt-bottom-bar"]')).toBeNull();
     fireEvent.click(openCorrectionBtns[0]!);
     const correctionSection = await screen.findByLabelText('第 1 题原题重做订正台');
 

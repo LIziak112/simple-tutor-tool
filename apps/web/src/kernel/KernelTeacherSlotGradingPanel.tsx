@@ -3,11 +3,12 @@ import type {
 } from '@learning-kernel/core';
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
 import type { TeacherAttemptDetailData } from '@tutor/contract';
-import { Check, ChevronDown, RotateCcw, X } from 'lucide-react';
+import { Check, RotateCcw, X } from 'lucide-react';
 import { useId, useState } from 'react';
 import { z } from 'zod';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+import { SolutionFold } from '@/features/question-display/SolutionFold';
 
 const verdictOutcomeSchema = z.enum(['correct', 'incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable']);
 
@@ -313,19 +314,6 @@ export async function revokeSlotManualLedger(opts: {
   return { ok: true, clearedMeta: { manualTargets: [], rationale: null } };
 }
 
-function KernelSolutionFold({ solutionMd }: { readonly solutionMd: string }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="space-y-2">
-      <Button type="button" variant="outline" className="h-8 max-md:min-h-11 pointer-coarse:min-h-11 text-xs" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        查看标准解析
-        <ChevronDown aria-hidden className={`size-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
-      </Button>
-      {open ? <div className="rounded-lg border border-[var(--border-hairline)] bg-card p-3.5 text-sm"><RichMarkdown source={solutionMd} className="text-sm" /></div> : null}
-    </div>
-  );
-}
-
 export interface KernelTeacherSlotGradingPanelProps {
   readonly slotId: SlotId;
   readonly deliveryId: DeliveryId | undefined;
@@ -382,7 +370,7 @@ export function KernelTeacherSlotGradingPanel({
         <p className="rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2 text-xs text-muted-foreground">无标准答案（由老师人工裁定）</p>
       ) : null}
 
-      {questionMetaRow?.solutionMd ? <KernelSolutionFold solutionMd={questionMetaRow.solutionMd} /> : null}
+      {questionMetaRow?.solutionMd ? <SolutionFold solutionMd={questionMetaRow.solutionMd} /> : null}
 
       {savedComment.trim() !== '' ? (
         <div role="region" aria-label="已存评语" className="space-y-1 rounded-lg border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 text-xs">

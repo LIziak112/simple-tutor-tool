@@ -334,7 +334,12 @@ export function KernelRunPage({
         );
       }
       const effectiveView = activeView ?? latestServerView ?? state.data.initialView;
-      const showBottomClearance = isLesson ? false : (hasFixedBottomBar ?? true);
+      const hasReadOnlyBottomActions = Boolean(onRedoAttempt || extraBottomActions || bottomNoticesSlot);
+      const showBottomClearance = isLesson
+        ? false
+        : readOnly && !hasReadOnlyBottomActions
+          ? false
+          : (hasFixedBottomBar ?? true);
       const effectiveResultSummary = shouldInjectResultSummary ? (
         <KernelAttemptResultSummary
           spec={state.data.spec}
