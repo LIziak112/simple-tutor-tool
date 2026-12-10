@@ -424,7 +424,7 @@ function KernelCourseRunPage({
   switch (state.kind) {
     case "loading":
       return (
-        <div className="mx-auto max-w-[880px] space-y-4 py-8" role="status">
+        <div className="w-full space-y-4 py-8" role="status">
           <p className="text-sm text-muted-foreground">{loadingMessage}</p>
           <Skeleton className="h-32 w-full rounded-xl" />
           <Skeleton className="h-44 w-full rounded-xl" />

@@ -271,7 +271,7 @@ export function KernelStudentAssignmentAttemptPage() {
   switch (state.kind) {
     case 'loading':
       return (
-        <div className="mx-auto max-w-[880px] space-y-4 py-8" role="status">
+        <div className="w-full space-y-4 py-8" role="status">
           <p className="text-sm text-muted-foreground">正在加载作业…</p>
           <Skeleton className="h-32 w-full rounded-xl" />
           <Skeleton className="h-48 w-full rounded-xl" />
@@ -298,7 +298,7 @@ export function KernelStudentAssignmentAttemptPage() {
             title={session.title}
             backHref="/s/assignments"
             backLabel="返回作业"
-            className="-mx-3 sm:-mx-6"
+            className="-mx-3 -mt-4 sm:-mx-6"
           />
           <section
             aria-label="作业交卷状态"

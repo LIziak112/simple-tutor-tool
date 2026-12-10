@@ -451,7 +451,7 @@ function resolveCardClassNames(
         : 'mx-auto w-full max-w-[1280px]'
       : sideBySideScratch
         ? 'mx-auto w-full max-w-[1360px]'
-        : 'mx-auto w-full max-w-[880px]';
+        : 'w-full';
   return {
     wrapper: 'scroll-mt-20 w-full',
     dock: dockWidth,

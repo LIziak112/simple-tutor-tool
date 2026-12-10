@@ -274,7 +274,7 @@ export function KernelRunPage({
         </PageShellContainer>
       ) : (
         <>
-          <div className="mx-auto max-w-[880px] space-y-4 py-8" role="status">
+          <div className="w-full space-y-4 py-8" role="status">
             <p className="text-sm text-muted-foreground">正在打开练习内容…</p>
             <Skeleton className="h-36 w-full rounded-xl" />
             <Skeleton className="h-44 w-full rounded-xl" />
@@ -353,7 +353,27 @@ export function KernelRunPage({
         resultSummarySlot
       );
 
-      const workspaceBody = (
+      const wrapMain = wrapWorkspace
+        ? (mainContent: ReactNode) =>
+            wrapWorkspace({
+              runId: state.data.runId,
+              spec: state.data.spec,
+              publicItems: publicItemMap,
+              children: mainContent,
+            })
+        : isLesson
+          ? (mainContent: ReactNode) => (
+              <KernelLessonOutlineFrame
+                runId={state.data.runId}
+                spec={state.data.spec}
+                publicItems={publicItemMap}
+              >
+                {mainContent}
+              </KernelLessonOutlineFrame>
+            )
+          : undefined;
+
+      return (
         <div className={showBottomClearance ? 'pb-24' : 'pb-10'}>
           <KernelAttemptWorkspace
             runId={state.data.runId}
@@ -383,6 +403,7 @@ export function KernelRunPage({
             startedAt={startedAt}
             feedbackMode={feedbackMode}
             isLesson={isLesson}
+            wrapMain={wrapMain}
             resultSummarySlot={effectiveResultSummary}
             resultFilterKey={resultFilterKey}
             reviewSupplemental={reviewSupplemental}
@@ -392,7 +413,7 @@ export function KernelRunPage({
             bottomNoticesSlot={bottomNoticesSlot}
           />
           {readOnly && reviewAttemptId ? (
-            <div className="mx-auto mt-6 max-w-[880px]">
+            <div className="mt-6 w-full">
               <KernelAttemptReviewPanel
                 attemptId={reviewAttemptId}
                 ownerKey={`${state.data.namespaceId}:${state.data.principalId}`}
@@ -403,31 +424,6 @@ export function KernelRunPage({
           ) : null}
         </div>
       );
-
-      if (wrapWorkspace) {
-        return (
-          <>
-            {wrapWorkspace({
-              runId: state.data.runId,
-              spec: state.data.spec,
-              publicItems: publicItemMap,
-              children: workspaceBody,
-            })}
-          </>
-        );
-      }
-      if (isLesson) {
-        return (
-          <KernelLessonOutlineFrame
-            runId={state.data.runId}
-            spec={state.data.spec}
-            publicItems={publicItemMap}
-          >
-            {workspaceBody}
-          </KernelLessonOutlineFrame>
-        );
-      }
-      return workspaceBody;
     }
     default: {
       const _exhaustive: never = state;

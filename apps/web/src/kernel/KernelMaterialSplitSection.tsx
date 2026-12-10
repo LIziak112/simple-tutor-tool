@@ -230,7 +230,7 @@ function LessonLectureSliceList({
           <article
             key={key}
             data-lesson-md={position}
-            className={`${inSplitColumn ? 'w-full' : 'mx-auto w-full max-w-[880px]'} rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-[15px] leading-[1.8] text-card-foreground shadow-[var(--card-shadow)] sm:p-6`}
+            className={`w-full rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-[15px] leading-[1.8] text-card-foreground shadow-[var(--card-shadow)] sm:p-6`}
           >
             <BlockHost itemId={item.itemId} itemVersion={item.version}>
               {SHARED_BLOCK_REGISTRY.render({ item, mode: readOnly ? 'readonly' : 'interactive' })}
@@ -287,13 +287,14 @@ const ARRANGEMENT_BTN_BASE =
   'inline-flex min-h-11 min-w-11 pointer-coarse:min-h-11 items-center justify-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors';
 
 export function KernelMaterialSegmentSection({
-  seg, publicItems, readOnly, materialInkControllers, toolController, renderQuestionCard,
+  seg, publicItems, readOnly, materialInkControllers, toolController, onSplitArrangementChange, renderQuestionCard,
 }: {
   readonly seg: NodeSegment;
   readonly publicItems: ReadonlyMap<string, PublicItem>;
   readonly readOnly: boolean;
   readonly materialInkControllers: ReadonlyMap<string, MaterialInkController>;
   readonly toolController: ToolActivationController;
+  readonly onSplitArrangementChange?: ((materialKey: string, isSplit: boolean) => void) | undefined;
   readonly renderQuestionCard: (entry: IndexedNode, inMaterialSplit: boolean) => ReactNode;
 }) {
   const [arrangement, setArrangement] = useState<MaterialLayoutArrangement>(readInitialLayoutArrangement);
@@ -303,6 +304,12 @@ export function KernelMaterialSegmentSection({
   const sectionRef = useRef<HTMLElement>(null);
   const asideRef = useRef<HTMLElement>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (seg.materialRefs.length > 0 && seg.materialKey) {
+      onSplitArrangementChange?.(seg.materialKey, arrangement === 'split');
+    }
+  }, [arrangement, onSplitArrangementChange, seg.materialKey, seg.materialRefs.length]);
 
   useEffect(() => {
     return () => {

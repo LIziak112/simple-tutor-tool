@@ -248,7 +248,7 @@ export function KernelStudentAttemptPage() {
   switch (state.kind) {
     case 'loading':
       return (
-        <div role="status" className="mx-auto max-w-[880px] space-y-4 py-8">
+        <div role="status" className="w-full space-y-4 py-8">
           <p className="text-sm text-muted-foreground">正在加载作答…</p>
           <Skeleton className="h-32 w-full rounded-xl" />
           <Skeleton className="h-44 w-full rounded-xl" />
@@ -281,7 +281,7 @@ export function KernelStudentAttemptPage() {
       return (
         <div>
           {hasAssignmentBanner && state.record.assignmentId ? (
-            <div className="mx-auto mt-3 flex max-w-[880px] items-center justify-between gap-3 rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-4 py-2.5 text-xs text-[var(--status-info-fg)]">
+            <div className="mt-3 flex w-full items-center justify-between gap-3 rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-4 py-2.5 text-xs text-[var(--status-info-fg)]">
               <span>当前为未交卷作业草稿，如需整卷交卷请前往作业作答页操作。</span>
               <Link
                 className="shrink-0 font-semibold underline underline-offset-2"

@@ -13,7 +13,7 @@ export interface AttemptStickyActionBarProps {
 }
 
 /**
- * 专注作答与复盘共用吸底/卡底操作栏（v11 规范，纯不透明 bg-card，零 backdrop-filter / transform）。
+ * 专注作答与复盘共用吸底/卡底操作栏（1120px 版心，纯不透明 bg-card，零 backdrop-filter / transform）。
  */
 export function AttemptStickyActionBar({
   variant = "fixed-bottom",
@@ -22,7 +22,7 @@ export function AttemptStickyActionBar({
   progressRatio,
   noticesSlot,
   actionsSlot,
-  maxWidthClassName = "max-w-[1360px]",
+  maxWidthClassName = "max-w-[1120px]",
   className,
 }: AttemptStickyActionBarProps) {
   const clampedRatio =
@@ -84,21 +84,26 @@ export function AttemptStickyActionBar({
     >
       <div
         className={cn(
-          "mx-auto flex min-h-14 w-full items-center justify-between gap-3 px-3 py-1.5 sm:px-6",
+          "mx-auto flex min-h-14 w-full items-center justify-between gap-3 px-3 py-1.5 sm:min-h-16 sm:px-6 sm:py-2",
           maxWidthClassName,
         )}
       >
         <div className="flex min-w-0 flex-1 items-center gap-3">
           {leadingSlot}
           {progressText ? (
-            <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <div
+              className={cn(
+                "min-w-0 flex-1 flex-col gap-1.5",
+                leadingSlot ? "hidden sm:flex" : "flex",
+              )}
+            >
               <div className="text-xs text-foreground tabular-nums sm:text-sm">
                 {progressText}
               </div>
               {clampedRatio !== undefined ? (
                 <div
                   aria-hidden="true"
-                  className="hidden h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-muted sm:block"
+                  className="h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-muted"
                 >
                   <div
                     className="h-full rounded-full bg-primary motion-safe:transition-[width]"

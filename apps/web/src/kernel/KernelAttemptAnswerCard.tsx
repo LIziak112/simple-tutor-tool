@@ -1,5 +1,6 @@
 import type { NodeId, ProjectedNodeView, ProjectedView } from '@learning-kernel/core';
-import type { PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
+import { parseQuestionSlotMeta, type PublicRunSpec, type RunBootstrapData } from '@ownclass/web-sdk';
+import { studentAnswerFromScalar } from '@tutor/contract';
 import { X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { QuestionPillItem, QuestionPillStatus } from '@/components/patterns/QuestionPillStrip';
@@ -7,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { extractScalarDraftsFromView, resolveQuestionPillStatus } from './kernel-attempt-formatters.js';
 import { hasActiveInkStrokes, type KernelDraftJournalController } from './kernel-draft-journal.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
+import { countInlineStemBlanks } from './slot-input-renderers.js';
 
 export type AnswerCardFilterKey =
   | 'all'
@@ -21,6 +23,8 @@ export interface AnswerCardQuestionItem {
   readonly index: number;
   readonly status: QuestionPillStatus;
   readonly statusLabel: string;
+  readonly completionState: 'empty' | 'partial' | 'filled';
+  readonly completionLabel: string;
   readonly answered: boolean;
   readonly submitted: boolean;
   readonly outcome?: 'correct' | 'incorrect' | 'pending' | undefined;
@@ -45,6 +49,32 @@ export function hasNonBlankNodeDelivery(nodeView: ProjectedNodeView | undefined)
   );
 }
 
+function slotHasEffectiveInk(
+  nodeSpec: PublicRunSpec['nodes'][number],
+  slot: PublicRunSpec['nodes'][number]['slots'][number],
+  nodeView: ProjectedNodeView | undefined,
+  drafts: AnswerCardDraftSnapshot,
+): boolean {
+  if (!slot.acceptKinds.includes('artifact_ref') || slot.artifactDriverId !== 'ownclass.ink') {
+    return false;
+  }
+  const key = `${nodeSpec.nodeId}:${slot.slotId}`;
+  const localInkPresent = Boolean(drafts.frozenInk[key] || hasActiveInkStrokes(drafts.inkDrafts[key]));
+  if (drafts.dirtyInkKeys.has(key)) return localInkPresent;
+  if (localInkPresent) return true;
+  const deliveries = nodeView?.attempts?.at(-1)?.deliveries ?? [];
+  for (let i = deliveries.length - 1; i >= 0; i--) {
+    const delivery = deliveries[i];
+    if (!delivery) continue;
+    for (const entry of delivery.entries) {
+      if (entry.slotId !== slot.slotId) continue;
+      const payload = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
+      if (payload?.kind === 'artifact_ref') return true;
+    }
+  }
+  return false;
+}
+
 export function nodeHasEffectiveAnswer(
   nodeSpec: PublicRunSpec['nodes'][number],
   nodeView: ProjectedNodeView | undefined,
@@ -59,23 +89,87 @@ export function nodeHasEffectiveAnswer(
       const effectiveScalar = fixedOrderingScalar(item) ?? drafts.scalarDrafts[key] ?? deliveredScalars[key] ?? '';
       if (effectiveScalar.trim().length > 0) return true;
     }
-    if (slot.acceptKinds.includes('artifact_ref') && slot.artifactDriverId === 'ownclass.ink') {
-      const localInkPresent = Boolean(drafts.frozenInk[key] || hasActiveInkStrokes(drafts.inkDrafts[key]));
-      if (drafts.dirtyInkKeys.has(key)) return localInkPresent;
-      if (localInkPresent) return true;
-      const deliveries = nodeView?.attempts?.at(-1)?.deliveries ?? [];
-      for (let i = deliveries.length - 1; i >= 0; i--) {
-        const delivery = deliveries[i];
-        if (!delivery) continue;
-        for (const entry of delivery.entries) {
-          if (entry.slotId !== slot.slotId) continue;
-          const payload = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
-          if (payload?.kind === 'artifact_ref') return true;
-        }
-      }
+    if (slotHasEffectiveInk(nodeSpec, slot, nodeView, drafts)) {
+      return true;
     }
     return false;
   });
+}
+
+const FINAL_ANSWER_INK_TYPES = new Set(['solve', 'apply', 'find-error']);
+
+export function resolveNodeCompletion(
+  nodeSpec: PublicRunSpec['nodes'][number],
+  nodeView: ProjectedNodeView | undefined,
+  deliveredScalars: Readonly<Record<string, string>>,
+  publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>,
+  drafts: AnswerCardDraftSnapshot,
+): { readonly state: 'empty' | 'partial' | 'filled'; readonly label: string } {
+  const primaryRef = nodeSpec.slots[0]?.itemRef;
+  const primaryItem = primaryRef ? publicItems.get(`${primaryRef.itemId}@${primaryRef.version}`) : undefined;
+  const qType = parseQuestionSlotMeta(primaryItem).questionType;
+  const rawPayload =
+    typeof primaryItem?.publicPayload === 'object' && primaryItem.publicPayload !== null
+      ? (primaryItem.publicPayload as Record<string, unknown>)
+      : undefined;
+  const stemMd = typeof rawPayload?.['stemMd'] === 'string' ? rawPayload['stemMd'] : '';
+
+  let scalarValue = '';
+  let hasInk = false;
+  for (const slot of nodeSpec.slots) {
+    const key = `${nodeSpec.nodeId}:${slot.slotId}`;
+    if (slot.acceptKinds.includes('scalar')) {
+      const item = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
+      const val = fixedOrderingScalar(item) ?? drafts.scalarDrafts[key] ?? deliveredScalars[key] ?? '';
+      if (val.trim().length > 0 && scalarValue.length === 0) scalarValue = val;
+    }
+    if (slotHasEffectiveInk(nodeSpec, slot, nodeView, drafts)) {
+      hasInk = true;
+    }
+  }
+
+  if (qType === 'fill') {
+    const blankCount = Math.max(1, countInlineStemBlanks(stemMd));
+    if (blankCount > 1) {
+      if (scalarValue.trim().length === 0) return { state: 'empty', label: '未填写' };
+      const parsed = studentAnswerFromScalar('fill', scalarValue);
+      const values = parsed?.kind === 'fill' ? parsed.values : [scalarValue];
+      const filledCount = values.slice(0, blankCount).filter((v) => v.trim().length > 0).length;
+      if (filledCount <= 0) return { state: 'empty', label: '未填写' };
+      if (filledCount < blankCount) {
+        return { state: 'partial', label: `已填 ${filledCount}/${blankCount} 空` };
+      }
+      return { state: 'filled', label: '已填写' };
+    }
+  }
+
+  if (qType === 'matching' && Array.isArray(rawPayload?.['matchingSlots'])) {
+    const totalSlots = rawPayload['matchingSlots'].length;
+    if (totalSlots > 1) {
+      if (scalarValue.trim().length === 0) return { state: 'empty', label: '未填写' };
+      const parsed = studentAnswerFromScalar('matching', scalarValue);
+      const filledCount =
+        parsed?.kind === 'matching'
+          ? Object.values(parsed.pairs).filter((v) => typeof v === 'string' && v.trim().length > 0).length
+          : 0;
+      if (filledCount <= 0) return { state: 'empty', label: '未填写' };
+      if (filledCount < totalSlots) {
+        return { state: 'partial', label: `已填 ${filledCount}/${totalSlots} 空` };
+      }
+      return { state: 'filled', label: '已填写' };
+    }
+  }
+
+  if (FINAL_ANSWER_INK_TYPES.has(qType)) {
+    if (scalarValue.trim().length > 0) return { state: 'filled', label: '已填写' };
+    if (hasInk) return { state: 'partial', label: '已写过程，未填最终答案' };
+    return { state: 'empty', label: '未填写' };
+  }
+
+  if (scalarValue.trim().length > 0 || hasInk) {
+    return { state: 'filled', label: '已填写' };
+  }
+  return { state: 'empty', label: '未填写' };
 }
 
 export function buildQuestionStatusItems(
@@ -96,6 +190,11 @@ export function buildQuestionStatusItems(
     const nv = view.nodes?.[nodeSpec.nodeId];
     const submitted = hasNonBlankNodeDelivery(nv);
     const answered = submitted || nodeHasEffectiveAnswer(nodeSpec, nv, deliveredScalars, publicItems, drafts);
+    const completion = resolveNodeCompletion(nodeSpec, nv, deliveredScalars, publicItems, drafts);
+    const effectiveCompletionState =
+      completion.state === 'empty' && submitted ? ('filled' as const) : completion.state;
+    const effectiveCompletionLabel =
+      completion.state === 'empty' && submitted ? '已填写' : completion.label;
     const rawOutcome = nv?.feedback?.verdictFields?.outcome;
     const isReleasedOrReadOnly = readOnly || nv?.feedback !== undefined || view.summary !== undefined;
     const outcome: AnswerCardQuestionItem['outcome'] =
@@ -109,7 +208,12 @@ export function buildQuestionStatusItems(
     const resolved =
       outcome === 'pending'
         ? { status: 'pending' as const, statusText: '待老师批改' }
-        : resolveQuestionPillStatus(rawOutcome, submitted, answered);
+        : resolveQuestionPillStatus(
+            rawOutcome,
+            submitted,
+            effectiveCompletionState,
+            effectiveCompletionLabel,
+          );
     const isFlagged = flagged.has(nodeSpec.nodeId);
     const isUnsure = unsure.has(nodeSpec.nodeId);
     const current = focusedNodeId === nodeSpec.nodeId;
@@ -128,6 +232,8 @@ export function buildQuestionStatusItems(
       index: idx,
       status: resolved.status,
       statusLabel: resolved.statusText,
+      completionState: effectiveCompletionState,
+      completionLabel: effectiveCompletionLabel,
       answered,
       submitted,
       outcome,
@@ -190,12 +296,12 @@ function resolveGridCellTone(item: AnswerCardQuestionItem): string {
       return 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] font-semibold text-[var(--status-warning-fg)]';
     case 'submitted':
     case 'answered':
-      return 'border-[var(--border-strong)] bg-card font-semibold text-foreground hover:bg-[var(--surface-hover)]';
+      return 'border-primary bg-primary font-semibold text-primary-foreground hover:opacity-95';
     case 'partial':
-      return 'border-dashed border-primary/70 bg-[var(--surface-selected)] font-medium text-foreground hover:bg-[var(--surface-hover)]';
+      return 'border-primary bg-primary/10 font-medium text-primary hover:bg-primary/15';
     case 'empty':
     default:
-      return 'border-[var(--border-hairline)] bg-[var(--surface-subtle)]/75 font-medium text-muted-foreground hover:border-[var(--border-control)] hover:bg-card hover:text-foreground';
+      return 'border-[var(--border-hairline)] bg-card font-medium text-foreground hover:border-[var(--border-control)]';
   }
 }
 
@@ -306,17 +412,9 @@ export function KernelAttemptAnswerCard({
           </div>
 
           <div aria-label="答题卡图例" className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-muted-foreground">
-            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2.5 rounded-xs bg-primary" />当前题</span>
-            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2.5 rounded-xs border border-dashed border-primary bg-[var(--surface-selected)]" />已填草稿</span>
-            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2.5 rounded-xs border border-[var(--border-strong)] bg-card" />已提交</span>
-            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2.5 rounded-xs border border-[var(--status-success-border)] bg-[var(--status-success-bg)]" />判对</span>
-            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2.5 rounded-xs border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)]" />判错</span>
-            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2.5 rounded-xs border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)]" />待批</span>
-            <span className="inline-flex items-center gap-1"><span aria-hidden className="size-2 rounded-full bg-[var(--status-warning-fg)]" />待检查</span>
-            <span className="inline-flex items-center gap-1">
-              <span aria-hidden className="inline-flex size-3.5 items-center justify-center rounded-full bg-[var(--status-info-bg)] text-[9px] font-bold text-[var(--status-info-fg)]">?</span>
-              不会
-            </span>
+            <span>○ 未填写</span>
+            <span>◐ 部分填写</span>
+            <span>● 已填写</span>
           </div>
         </div>
 

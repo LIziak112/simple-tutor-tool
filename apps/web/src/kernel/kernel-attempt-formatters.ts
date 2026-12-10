@@ -28,7 +28,7 @@ export type WorkspaceSaveIndicator =
   | { readonly tone: 'readonly'; readonly label: '已交卷 · 只读' }
   | { readonly tone: 'saving'; readonly label: '正在保存…' }
   | { readonly tone: 'error'; readonly label: '本机草稿保存失败' }
-  | { readonly tone: 'saved'; readonly label: '草稿已存到本机' };
+  | { readonly tone: 'saved'; readonly label: '草稿已存到本机' | '全部已保存' };
 export type FeedbackAnswerLabels = NonNullable<Parameters<typeof formatQuestionAnswers>[1]>['labels'];
 
 export const KERNEL_QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = {
@@ -241,13 +241,21 @@ export function groupNodeSegments(
 export function resolveQuestionPillStatus(
   outcome: unknown,
   hasSubmission: boolean,
-  hasLocalDraft: boolean
+  completionState: 'empty' | 'partial' | 'filled' | boolean,
+  completionText?: string,
 ): { readonly status: QuestionPillStatus; readonly statusText: string } {
   if (outcome === 'correct') return { status: 'correct', statusText: '回答正确' };
   if (outcome === 'incorrect') return { status: 'incorrect', statusText: '待订正' };
   if (hasSubmission) return { status: 'submitted', statusText: '已提交' };
-  if (hasLocalDraft) return { status: 'partial', statusText: '草稿已填' };
-  return { status: 'empty', statusText: '未作答' };
+  const state =
+    typeof completionState === 'boolean'
+      ? completionState
+        ? 'filled'
+        : 'empty'
+      : completionState;
+  if (state === 'filled') return { status: 'answered', statusText: completionText ?? '已填写' };
+  if (state === 'partial') return { status: 'partial', statusText: completionText ?? '部分填写' };
+  return { status: 'empty', statusText: completionText ?? '未填写' };
 }
 
 export function resolveWorkspaceSaveIndicator(
@@ -259,5 +267,5 @@ export function resolveWorkspaceSaveIndicator(
   if (hasPending) return { tone: 'saving', label: '正在保存…' };
   if (draftReceipt === 'write_error') return { tone: 'error', label: '本机草稿保存失败' };
   if (draftReceipt === 'saved') return { tone: 'saved', label: '草稿已存到本机' };
-  return undefined;
+  return { tone: 'saved', label: '全部已保存' };
 }

@@ -16,7 +16,6 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { workflowStartOptions } from "@/features/practice-prefs/practice-preference-store";
 import { type PortalRoutes, usePortalRuntime } from "@/features/runtime/portal-runtime";
-import { AttemptReviewFacts } from "@/features/student/AttemptReviewFacts";
 import { recordsReturnTarget } from "@/features/student/record-review-navigation";
 import { studentCoursesKey } from "@/features/student/student-queries";
 import { useStudentWorkspace } from "@/features/student/student-workspace-layout";
@@ -275,7 +274,7 @@ function PersonalWrongRun({
 
   if (wrong.isPending) {
     return (
-      <div className="mx-auto max-w-[880px] space-y-4 py-8" role="status">
+      <div className="w-full space-y-4 py-8" role="status">
         <p className="text-sm text-muted-foreground">正在加载错题重练…</p>
         <Skeleton className="h-32 w-full rounded-xl" />
       </div>
@@ -604,7 +603,7 @@ function LessonRunSession({
 
   if (lesson.isPending) {
     return (
-      <div className="mx-auto max-w-[880px] space-y-4 py-8" role="status">
+      <div className="w-full space-y-4 py-8" role="status">
         <p className="text-sm text-muted-foreground">正在打开边学边练工作区…</p>
         <Skeleton className="h-32 w-full rounded-xl" />
         <Skeleton className="h-44 w-full rounded-xl" />
@@ -737,7 +736,6 @@ export function PersonalAttemptReviewPage() {
   if (record.sourceType === "wrong") {
     return (
       <>
-        <AttemptReviewFacts key={`facts:${record.attemptId}`} attemptId={record.attemptId} />
         <PersonalWrongRun
           key={`wrong:${record.attemptId}`}
           runId={runId}
@@ -755,7 +753,6 @@ export function PersonalAttemptReviewPage() {
   const isLessonRecord = Boolean(record.lectureId);
   return (
     <>
-      <AttemptReviewFacts key={`facts:${record.attemptId}`} attemptId={record.attemptId} />
       <PersonalRun
         key={`course:${record.attemptId}`}
         runId={runId}

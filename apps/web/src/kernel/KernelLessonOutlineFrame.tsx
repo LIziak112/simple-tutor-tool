@@ -253,7 +253,7 @@ export function KernelLessonOutlineFrame({
 
   return (
     <div data-slot="kernel-lesson-outline-frame" className="space-y-3">
-      <div className="mx-auto flex max-w-[1180px] items-center justify-between gap-2 px-1">
+      <div className="flex w-full items-center justify-between gap-2 px-1">
         <ReadingOutlineTrigger
           hasItems={items.length > 0}
           isDesktop={isDesktop}
@@ -285,7 +285,7 @@ export function KernelLessonOutlineFrame({
         onNavigate={navigateMobile}
       />
 
-      <div className="mx-auto flex max-w-[1180px] items-start gap-5">
+      <div className="flex w-full items-start gap-5">
         {desktopOpen ? (
           <aside className="hidden shrink-0 lg:block">
             <ReadingOutlineDesktopSidebar

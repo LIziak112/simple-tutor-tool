@@ -1,5 +1,5 @@
 import type { ToolActivationController } from '@ownclass/web-sdk';
-import { ChevronLeft, ChevronRight, LayoutGrid } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Grid2X2 } from 'lucide-react';
 import {
   type ReactNode,
   useCallback,
@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { AttemptStickyActionBar } from '@/components/patterns/AttemptStickyActionBar';
 import { Button } from '@/components/ui/button';
+import { useLgViewport } from './KernelAttemptShellParts.js';
 
 export interface PostFlushInspectionResult {
   readonly unansweredQuestionNos: readonly number[];
@@ -27,6 +28,7 @@ export interface KernelAttemptBottomBarProps {
   readonly showSubmittedProgress: boolean;
   readonly activeIndex: number;
   readonly answerCardOpen: boolean;
+  readonly wideRailExpanded?: boolean | undefined;
   readonly onToggleAnswerCard: () => void;
   readonly onPrevQuestion: () => void;
   readonly onNextQuestion: () => void;
@@ -87,7 +89,8 @@ function formatSubmitConfirmMessage(
 
 /**
  * 工作台唯一内建吸底操作栏与整卷交卷确认状态机（复用 AttemptStickyActionBar，零 transform / backdrop-filter / contain）。
- * 当任意题目的可写题面圈画激活时自动让位给底部圈画工具栏。
+ * - 当任意题目的可写题面圈画激活时自动让位给底部圈画工具栏；
+ * - 当宽屏（lg:）左侧 196px 常驻答题卡窄轨展开时，同步隐藏重复的 [答题卡] 与 [下一未答] 按钮，仅保留进度条与 [交卷]。
  */
 export function KernelAttemptBottomBar({
   layoutMode,
@@ -100,6 +103,7 @@ export function KernelAttemptBottomBar({
   showSubmittedProgress,
   activeIndex,
   answerCardOpen,
+  wideRailExpanded = false,
   onToggleAnswerCard,
   onPrevQuestion,
   onNextQuestion,
@@ -119,6 +123,9 @@ export function KernelAttemptBottomBar({
   nodeIds,
 }: KernelAttemptBottomBarProps) {
   const annotationActive = useIsAnyAnnotationActive(toolController, nodeIds);
+  const isLgViewport = useLgViewport();
+  const hideRailDuplicates = wideRailExpanded && isLgViewport;
+
   const [submitBusy, setSubmitBusy] = useState(false);
   const [confirmState, setConfirmState] = useState<PostFlushInspectionResult | null>(null);
   const busyLockRef = useRef(false);
@@ -198,36 +205,44 @@ export function KernelAttemptBottomBar({
       <AttemptStickyActionBar
         variant="fixed-bottom"
         leadingSlot={
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            aria-expanded={answerCardOpen}
-            onClick={onToggleAnswerCard}
-            className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11 shrink-0 gap-1.5 px-3"
-          >
-            <LayoutGrid aria-hidden className="size-3.5" />
-            <span>答题卡</span>
-            {badgeParts.length > 0 ? (
-              <span className="rounded-md bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
-                {badgeParts.join(' · ')}
+          hideRailDuplicates ? undefined : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-expanded={answerCardOpen}
+              onClick={onToggleAnswerCard}
+              className={`min-h-11 shrink-0 gap-1.5 px-2.5 text-sm font-medium text-foreground ${
+                wideRailExpanded ? 'lg:hidden' : ''
+              }`}
+            >
+              <Grid2X2 aria-hidden className="size-4 shrink-0" />
+              <span>答题卡</span>
+              <span className="text-foreground/85 tabular-nums sm:hidden">
+                · 已填 {answeredCount}/{totalCount}
               </span>
-            ) : null}
-          </Button>
+              {badgeParts.length > 0 ? (
+                <span className="hidden rounded-md bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums sm:inline">
+                  {badgeParts.join(' · ')}
+                </span>
+              ) : null}
+              <ChevronDown aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+            </Button>
+          )
         }
         progressText={
           readOnly ? (
             <span className="font-medium text-foreground tabular-nums">
-              已交卷 · 已填写 {answeredCount} / {totalCount}
+              已交卷 · 已填写 {answeredCount} / {totalCount} 题
             </span>
           ) : (
             <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
-              <span className="font-medium text-foreground">
-                已填写 {answeredCount} / {totalCount}
+              <span className="text-foreground">
+                已填写 <b className="font-semibold text-primary">{answeredCount}</b> / {totalCount} 题
               </span>
               {showSubmittedProgress ? (
                 <span className="text-muted-foreground">
-                  · 已提交 {submittedCount} / {totalCount}
+                  · 已提交 {submittedCount} / {totalCount} 题
                 </span>
               ) : null}
             </span>
@@ -276,14 +291,16 @@ export function KernelAttemptBottomBar({
                   <ChevronRight aria-hidden className="size-3.5" />
                 </Button>
               </>
-            ) : !readOnly ? (
+            ) : !readOnly && !hideRailDuplicates ? (
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 disabled={unansweredCount === 0 || submitBusy}
                 onClick={onJumpNextUnanswered}
-                className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11 px-3"
+                className={`hidden min-h-10 px-3 sm:inline-flex ${
+                  wideRailExpanded ? 'lg:hidden' : ''
+                }`}
               >
                 下一未答
               </Button>
@@ -292,12 +309,11 @@ export function KernelAttemptBottomBar({
             {!readOnly && onSealBlankNodesAndSubmit ? (
               <Button
                 type="button"
-                size="sm"
                 disabled={submitBusy}
                 onClick={() => {
                   void startSubmitInspectionFlow();
                 }}
-                className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11 px-4 font-semibold"
+                className="h-11 min-w-[88px] px-4 text-base font-semibold"
               >
                 {submitBusy ? '正在交卷…' : '交卷'}
               </Button>
@@ -307,9 +323,8 @@ export function KernelAttemptBottomBar({
               <Button
                 type="button"
                 variant="outline"
-                size="sm"
                 onClick={onRedoAttempt}
-                className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11 px-3.5"
+                className="h-11 px-4 font-medium"
               >
                 再做一次
               </Button>

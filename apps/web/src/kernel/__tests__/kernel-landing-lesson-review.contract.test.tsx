@@ -477,7 +477,9 @@ describe('子轨道 4：双端单元开卷落地页、讲练大纲、结果汇�
     fireEvent.click(within(correctionSection).getByRole('button', { name: '查看原答案与解析' }));
     expect(within(correctionSection).getByText(/配方得/)).toBeInTheDocument();
 
-    fireEvent.click(within(correctionSection).getByRole('button', { name: /加一页/ }));
+    const correctionMoreBtn = within(correctionSection).getByRole('button', { name: '更多操作（订正演算纸画布）' });
+    fireEvent.pointerDown(correctionMoreBtn, { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole('menuitem', { name: '加一页' }));
     await waitFor(() => expect(scratchPutUrls).toContain(`/api/v3/scratch-drafts/${RUN_ID}/q_wrong_node?phase=correction`));
     expect(Object.keys(localStorage).some((k) => k.startsWith('ownclass:scratchpad:v1:'))).toBe(false);
 

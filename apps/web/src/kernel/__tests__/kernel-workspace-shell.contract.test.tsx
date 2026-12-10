@@ -208,7 +208,17 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(screen.getByText(/第二题题干/)).toBeInTheDocument();
     expect(screen.getByText(/第三题题干/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: '单题' }));
+    const rail = screen.getByRole('complementary', { name: '答题定位' });
+    expect(within(rail).getByRole('button', { name: '收起答题卡' })).toHaveAttribute('aria-expanded', 'true');
+    expect(within(rail).getByRole('button', { name: /下一道未答/ })).toBeInTheDocument();
+    expect(within(rail).getByText('○ 未填写')).toBeInTheDocument();
+    expect(within(rail).getByText('◐ 部分填写')).toBeInTheDocument();
+    expect(within(rail).getByText('● 已填写')).toBeInTheDocument();
+    expect(within(rail).queryByRole('group', { name: '答题卡状态筛选' })).toBeNull();
+
+    const moreBtn = screen.getByRole('button', { name: '练习更多' });
+    fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: '单题模式' }));
     expect(screen.getByText(/第一题题干/)).toBeInTheDocument();
     expect(screen.queryByText(/第二题题干/)).toBeNull();
 
@@ -629,7 +639,9 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
       </MemoryRouter>,
     );
     await screen.findByText(/第一题题干/);
-    fireEvent.click(screen.getByRole('button', { name: '单题' }));
+    const moreBtn2 = screen.getByRole('button', { name: '练习更多' });
+    fireEvent.pointerDown(moreBtn2, { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: '单题模式' }));
     const singleCard1 = document.getElementById(`node-${Q1}`)!;
     expect(screen.getAllByRole('button', { name: '提交本题' })).toHaveLength(1);
     expect(within(singleCard1).queryByRole('button', { name: '提交本题' })).toBeNull();
@@ -804,6 +816,46 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(screen.getAllByRole('button', { name: '提交本题' })).toHaveLength(3);
     expect(studentLessonPage.container.querySelector('[data-slot="attempt-bottom-bar"]')).toBeNull();
     studentLessonPage.unmount();
+
+    // 宽屏 lg: 列表态下，左轨默认展开，吸底栏同步隐藏重复的 [答题卡] 与 [下一未答] 按钮
+    const origMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: (q: string) => ({
+        matches: q.includes('1024px'),
+        media: q,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    });
+    const wideList = render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={RUN_ID}
+          namespaceId={NS_ID}
+          principalId={STU_ID}
+          spec={freshFixture.spec}
+          publicItems={freshFixture.publicItems}
+          client={client}
+          initialView={freshFixture.buildView()}
+          onSubmitAttempt={async () => undefined}
+        />
+      </MemoryRouter>,
+    );
+    await screen.findByText(/第一题题干/);
+    const wideBottomBar = wideList.container.querySelector('[data-slot="attempt-bottom-bar"]') as HTMLElement;
+    expect(within(wideBottomBar).queryByRole('button', { name: /^答题卡/ })).toBeNull();
+    expect(within(wideBottomBar).queryByRole('button', { name: '下一未答' })).toBeNull();
+    expect(within(wideBottomBar).getByRole('button', { name: '交卷' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '收起答题卡' }));
+    expect(within(wideBottomBar).getByRole('button', { name: /^答题卡/ })).toBeInTheDocument();
+    expect(within(wideBottomBar).getByRole('button', { name: '下一未答' })).toBeInTheDocument();
+    wideList.unmount();
+    Object.defineProperty(window, 'matchMedia', { configurable: true, value: origMatchMedia });
 
     // L4-B：学生端记录页 `/s/attempts/:attemptId` 打开已解锁单题反馈的逐题课程草稿
     const studentUnlockedPage = render(
