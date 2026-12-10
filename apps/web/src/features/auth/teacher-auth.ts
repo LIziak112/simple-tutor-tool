@@ -38,7 +38,7 @@ export function useTeacherMe({ freshOnMount = false } = {}) {
 
   return useQuery({
     queryKey: teacherMeKey,
-    queryFn: fetchTeacherMe,
+    queryFn: ({ signal }) => fetchTeacherMe(signal),
     // 401 不重试：守卫需要立刻感知并跳登录页
     retry: false,
     staleTime: freshOnMount ? 0 : 5 * 60_000,

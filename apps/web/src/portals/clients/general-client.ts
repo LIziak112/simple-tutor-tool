@@ -114,8 +114,12 @@ export function createGeneralClient(
       method: "POST",
     });
   }
-  function fetchTeacherMe(): Promise<TeacherInfo> {
-    return api.request(teacherInfoSchema, "/api/teacher/me");
+  function fetchTeacherMe(signal?: AbortSignal): Promise<TeacherInfo> {
+    return api.request(
+      teacherInfoSchema,
+      "/api/teacher/me",
+      signal === undefined ? {} : { signal },
+    );
   }
   function fetchContentTree(): Promise<ContentTree> {
     return api.request(contentTreeSchema, "/api/teacher/content");

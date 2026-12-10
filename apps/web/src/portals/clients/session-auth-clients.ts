@@ -51,7 +51,12 @@ export function createLearnerSessionClient(
         method: "POST",
         json: request,
       }),
-    fetchStudentMe: () => api.request(studentMeDataSchema, "/api/student/me"),
+    fetchStudentMe: (signal?: AbortSignal) =>
+      api.request(
+        studentMeDataSchema,
+        "/api/student/me",
+        signal === undefined ? {} : { signal },
+      ),
     logoutStudentApi: () =>
       api.request(z.null(), "/api/student/logout", { method: "POST", json: {} }),
     fetchStudentAssignmentsApi: () =>

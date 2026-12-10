@@ -114,8 +114,8 @@ export const studentSummarySchema = z.object({
   passwordEnabled: z.boolean(),
   /** 是否已设置过密码（重置密码 / 自助改密的判断依据；与 passwordEnabled 独立） */
   hasPassword: z.boolean(),
-  /** 当前专属链接令牌（教师复制 `${origin}/s/${linkToken}` 用；重置后立即更换） */
-  linkToken: z.string().min(1),
+  /** 当前可复制的专属链接令牌明文；历史记录未存可逆密文或密钥变更后为 null（需重置链接生成，服务端绝不返回伪造占位串） */
+  linkToken: z.string().min(1).nullable(),
   /** 备注；未填为 null */
   note: z.string().nullable(),
   /** 是否已归档（archivedAt 非空） */

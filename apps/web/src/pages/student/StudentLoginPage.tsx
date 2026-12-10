@@ -1,6 +1,6 @@
 import { GraduationCap, Loader2, LogIn, TriangleAlert } from "lucide-react";
 import { type FormEvent, useState } from "react";
-import { Navigate, useNavigate, useSearchParams } from "react-router";
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from "react-router";
 import { AuthCardShell } from "@/components/patterns/AuthCardShell";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -19,10 +19,18 @@ export default function StudentLoginPage() {
   const [password, setPassword] = useState("");
   const [teacherLoginName, setTeacherLoginName] = useState("");
   const [teacherRequiredFor, setTeacherRequiredFor] = useState<string | null>(null);
+  const location = useLocation();
+  const forcePasswordLogin = Boolean(
+    (location.state as { forcePasswordLogin?: boolean } | null)
+      ?.forcePasswordLogin,
+  );
   const normalizedLoginName = loginName.trim();
   const needsTeacher = teacherRequiredFor === normalizedLoginName;
 
-  if (meQuery.isSuccess && (loginMutation.isIdle || loginMutation.isSuccess)) {
+  if (
+    meQuery.isSuccess &&
+    ((!forcePasswordLogin && loginMutation.isIdle) || loginMutation.isSuccess)
+  ) {
     return (
       <Navigate
         to={
@@ -75,6 +83,18 @@ export default function StudentLoginPage() {
           className="flex flex-col gap-[clamp(0.75rem,1.6dvh,1rem)]"
           onSubmit={handleSubmit}
         >
+          {forcePasswordLogin && meQuery.isSuccess ? (
+            <p className="rounded-lg border border-[var(--border-hairline)] bg-muted/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+              当前浏览器已登录「{meQuery.data.displayName}」。输入新的登录名与密码可切换账号，或{" "}
+              <Link
+                to={meQuery.data.accountKind === "personal" ? "/p/learn/home" : "/s/home"}
+                className="font-medium text-primary underline underline-offset-2"
+              >
+                继续使用当前账号
+              </Link>
+              。
+            </p>
+          ) : null}
           <div className="flex flex-col gap-1.5">
             <label htmlFor="student-login-name" className="text-sm font-medium">
               登录名

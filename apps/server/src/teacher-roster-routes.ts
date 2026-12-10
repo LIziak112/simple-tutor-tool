@@ -28,6 +28,7 @@ const studentCreateSchema = z.object({
 const studentRowSchema = z.object({
   student_id: z.string(),
   display_name: z.string(),
+  login_token_hash: z.string(),
   created_at: z.string(),
 });
 
@@ -89,7 +90,7 @@ function formatSharedTextMemo(row: z.infer<typeof sharedTextMemoRowSchema>) {
 function formatTeacherStudent(
   db: Database.Database,
   namespaceId: string,
-  r: { student_id: string; display_name: string; created_at: string },
+  r: { student_id: string; display_name: string; login_token_hash: string; created_at: string },
 ) {
   ensureOuterSchema(db);
   const meta = getKvPref<{
@@ -104,7 +105,11 @@ function formatTeacherStudent(
   const hasPw = Boolean(
     db.prepare('SELECT 1 FROM host_student_passwords WHERE student_id = ? AND namespace_id = ?').get(r.student_id, namespaceId),
   );
-  const linkToken = meta.linkTokenEnc ? (decryptSecret(meta.linkTokenEnc) ?? '') : '';
+  const decryptedLinkToken = meta.linkTokenEnc ? decryptSecret(meta.linkTokenEnc) : null;
+  const linkToken =
+    decryptedLinkToken && sha256Hex(decryptedLinkToken) === r.login_token_hash
+      ? decryptedLinkToken
+      : null;
   return {
     id: publicStudentId(r.student_id),
     studentId: r.student_id,
@@ -113,7 +118,7 @@ function formatTeacherStudent(
     linkEnabled: meta.linkEnabled !== false,
     passwordEnabled: hasPw ? meta.passwordEnabled !== false : false,
     hasPassword: hasPw,
-    linkToken: linkToken || `stulnk_${r.student_id.replace(/-/g, '').slice(0, 16)}`,
+    linkToken,
     note: meta.note ?? null,
     archived: meta.archived === true,
     createdAt: r.created_at,
@@ -158,7 +163,7 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
       .array(studentRowSchema)
       .parse(
         db
-          .prepare('SELECT student_id, display_name, created_at FROM host_students WHERE namespace_id = ? ORDER BY created_at DESC')
+          .prepare('SELECT student_id, display_name, login_token_hash, created_at FROM host_students WHERE namespace_id = ? ORDER BY created_at DESC')
           .all(auth.namespaceId),
       );
     const projection = await projectNamespaceRuns(handle, db, auth.actor);
@@ -336,6 +341,7 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
         return formatTeacherStudent(db, auth.namespaceId, {
           student_id: studentId,
           display_name: parsed.data.displayName,
+          login_token_hash: sha256Hex(loginToken),
           created_at: createdAt,
         });
       })
@@ -378,7 +384,7 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
                 .optional()
                 .parse(
                   db
-                    .prepare('SELECT student_id, display_name, created_at FROM host_students WHERE student_id = ? AND namespace_id = ?')
+                    .prepare('SELECT student_id, display_name, login_token_hash, created_at FROM host_students WHERE student_id = ? AND namespace_id = ?')
                     .get(sid, auth.namespaceId),
                 )
             : undefined;

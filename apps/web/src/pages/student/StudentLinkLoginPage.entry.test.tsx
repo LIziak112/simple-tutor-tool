@@ -531,6 +531,9 @@ describe("冷启动空缓存 + 既有学生 Cookie 会话下的专属链接三�
         if (url.pathname === "/api/student/me") {
           return shell(A);
         }
+        if (url.pathname === "/api/public/student/login") {
+          return shell(B);
+        }
         if (url.pathname.startsWith("/api/public/s/")) {
           const reply = deferred<Response>();
           links.push({
@@ -610,6 +613,18 @@ describe("冷启动空缓存 + 既有学生 Cookie 会话下的专属链接三�
     expect(screen.getByLabelText("登录名")).toBeVisible();
     expect(screen.getByLabelText("密码")).toBeVisible();
     expect(screen.queryByText("学生首页")).toBeNull();
+    expect(await screen.findByText(/当前浏览器已登录「学生甲」/)).toBeVisible();
+
+    fireEvent.change(screen.getByLabelText("登录名"), {
+      target: { value: "学生乙" },
+    });
+    fireEvent.change(screen.getByLabelText("密码"), {
+      target: { value: "valid-pass-b" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+    await home();
+    expect(client.getQueryData(["student", "me"])).toEqual(B);
+    expect(currentLearnerSession()?.studentId).toBe(B.id);
   });
 
   it("从首页携带已在途的 /api/student/me 切入专属链接时，旧在途探测回包同样不得中断链接登录", async () => {

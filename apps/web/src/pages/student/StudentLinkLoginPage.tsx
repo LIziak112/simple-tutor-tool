@@ -34,7 +34,7 @@ export default function StudentLinkLoginPage() {
             subtitle="这条专属链接不存在或已被重置。请联系老师重新发送链接，或改用登录名和密码登录。"
           >
             <Button asChild className="h-11 w-full text-sm font-semibold">
-              <Link to="/s/login">
+              <Link to="/s/login" state={{ forcePasswordLogin: true }}>
                 去密码登录
                 <ArrowRight aria-hidden className="size-4" />
               </Link>

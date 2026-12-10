@@ -154,7 +154,10 @@ export async function migrateLegacyCatalog({ v2, v3db, server, nowIso, upsertPre
       continue;
     }
     studentNs.set(s.id, { namespaceId: ns, teacherId: s.teacher_id });
-    const tokenHash = sha256Hex(s.link_token || crypto.randomUUID());
+    const rawLinkToken = typeof s.link_token === 'string' && s.link_token.trim().length >= 16
+      ? s.link_token.trim()
+      : `stulnk_${crypto.randomBytes(18).toString('hex')}`;
+    const tokenHash = sha256Hex(rawLinkToken);
     insertStudent.run(s.id, ns, s.display_name, tokenHash, '2099-12-31T23:59:59.000Z', s.created_at || nowIso);
     if (s.login_name && s.password_hash) insertStudentPw.run(s.id, ns, s.login_name, s.password_hash, s.created_at || nowIso);
     const meta = {
@@ -163,6 +166,7 @@ export async function migrateLegacyCatalog({ v2, v3db, server, nowIso, upsertPre
       passwordEnabled: Boolean(s.password_enabled),
       archived: Boolean(s.archived_at),
       ...(s.note ? { note: s.note } : {}),
+      linkTokenEnc: encryptSecret(rawLinkToken),
     };
     upsertPref.run(ns, s.id, 'student_meta', JSON.stringify(meta), nowIso);
   }

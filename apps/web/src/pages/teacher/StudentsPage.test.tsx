@@ -246,6 +246,19 @@ describe("StudentsPage 列表与操作", () => {
     ).toBeInTheDocument();
   });
 
+  it("历史学生未存明文令牌（linkToken 为 null）时禁用复制并提示需重置后复制，不拼伪造死链", async () => {
+    mockedFetch.mockResolvedValueOnce({
+      students: [{ ...STUDENT_A, linkToken: null }],
+    });
+    renderPage();
+    const disabledBtn = await screen.findByRole("button", {
+      name: "需重置后复制",
+    });
+    expect(disabledBtn).toBeDisabled();
+    fireEvent.click(disabledBtn);
+    expect(mockedCopy).not.toHaveBeenCalled();
+  });
+
   it("复制专属链接：拼完整地址 origin/s/token 并给出成功反馈", async () => {
     renderPage();
     const copyButtons = await screen.findAllByRole("button", {

@@ -68,7 +68,7 @@ async function fixture(t, onlyPapers) {
 
   return {
     tick, restart, repeat: ws.repeat, report: ws.report, migrationExit: ws.result.status,
-    student, teacher, records, record, detail, view, boot, assignment, open, submit, delivery, verdict,
+    http, student, teacher, records, record, detail, view, boot, assignment, open, submit, delivery, verdict,
   };
 }
 

@@ -5,9 +5,8 @@ import {
   usePortalRuntime,
 } from "@/features/runtime/portal-runtime";
 import { captureAccountIdentity } from "./account-identity";
-
 import type { AuthOperation } from "./auth-operation";
-import { useApplyStudentAuthed } from "./student-auth";
+import { studentMeKey, useApplyStudentAuthed } from "./student-auth";
 
 type EntryResult = {
   readonly token: string;
@@ -21,7 +20,6 @@ type EntryResult = {
 /** 一次页面入口拥有兑换和身份应用；结果不跨卸载缓存，也不以设备id提供认证。 */
 export function useStudentLinkEntry(token: string) {
   const { loginStudentByLinkApi } = usePortalClients();
-
   const applyAuthed = useApplyStudentAuthed();
   const { signal } = usePortalRuntime();
   // 每次入口setup只捕获当时的操作；自身写入me导致Host换租约不重做兑换。
@@ -38,24 +36,37 @@ export function useStudentLinkEntry(token: string) {
   });
   useEffect(() => {
     if (token.length === 0) return;
-    const { loginStudentByLinkApi, applyAuthed, signal } = operations.current;
-    const identity = captureAccountIdentity(queryClient, "student");
+    const { loginStudentByLinkApi, applyAuthed } = operations.current;
+    let activeSignal = operations.current.signal;
     const id = ++generation.current;
     const controller = new AbortController();
+    let identity: ReturnType<typeof captureAccountIdentity> | null =
+      queryClient.isFetching({ queryKey: studentMeKey, exact: true }) === 0
+        ? captureAccountIdentity(queryClient, "student")
+        : null;
     const ownsEntry = () =>
       generation.current === id && !controller.signal.aborted;
     const isCurrent = () =>
-      ownsEntry() && !signal.aborted && identity.isCurrent();
+      ownsEntry() && !activeSignal.aborted && (identity?.isCurrent() ?? true);
     setResult({ token, attempt, status: "pending" });
     async function exchange() {
       if (!ownsEntry()) return;
       try {
+        if (identity === null) {
+          await queryClient.cancelQueries({
+            queryKey: studentMeKey,
+            exact: true,
+          });
+          if (!ownsEntry()) return;
+          activeSignal = operations.current.signal;
+          identity = captureAccountIdentity(queryClient, "student");
+        }
         if (!isCurrent())
-          throw signal.reason ?? new Error("账号状态已更新，请重试");
+          throw activeSignal.reason ?? new Error("账号状态已更新，请重试");
         const student = await loginStudentByLinkApi(token, controller.signal);
         if (!ownsEntry()) return;
         if (!isCurrent())
-          throw signal.reason ?? new Error("账号状态已更新，请重试");
+          throw activeSignal.reason ?? new Error("账号状态已更新，请重试");
         const applied = await applyAuthed(student, isCurrent);
         // 身份已由本入口成功提交后，自己的Host换租约不应重新兑换；
         // 提交前外部换主体仍由捕获的旧signal阻止clear和写缓存。
@@ -73,7 +84,7 @@ export function useStudentLinkEntry(token: string) {
     return () => {
       generation.current++;
       controller.abort();
-      identity.finish();
+      identity?.finish();
     };
   }, [token, attempt, queryClient]);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);

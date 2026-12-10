@@ -23,7 +23,7 @@ export function useStudentMe() {
 
   return useQuery({
     queryKey: studentMeKey,
-    queryFn: fetchStudentMe,
+    queryFn: ({ signal }) => fetchStudentMe(signal),
     // 401 不重试：守卫需要立刻感知并跳登录页
     retry: false,
     staleTime: 5 * 60_000,

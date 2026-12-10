@@ -226,6 +226,7 @@ function StudentCard({
     resetLinkMutation.isPending;
 
   async function handleCopyLink() {
+    if (!student.linkToken) return;
     const ok = await copyText(studentLinkUrl(student.linkToken));
     setCopied(ok ? "ok" : "fail");
     window.setTimeout(() => setCopied(null), 2000);
@@ -339,11 +340,16 @@ function StudentCard({
           <Button
             variant="outline"
             className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
-            disabled={busy}
+            disabled={busy || student.linkToken === null}
+            title={
+              student.linkToken === null
+                ? "旧链接未保存明文，请点「重置链接」生成新链接"
+                : undefined
+            }
             onClick={() => void handleCopyLink()}
           >
             <Copy aria-hidden className="size-3.5" />
-            复制专属链接
+            {student.linkToken === null ? "需重置后复制" : "复制专属链接"}
           </Button>
           <Button
             variant="outline"

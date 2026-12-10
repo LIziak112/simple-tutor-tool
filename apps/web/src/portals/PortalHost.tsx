@@ -17,13 +17,38 @@ import { watchSubjectIdentity } from "./subject-identity";
 import { createSubjectScope } from "./subject-scope";
 import { teacherLandingAfterAuth } from "./teacher-auth-landing";
 
+const RESERVED_STUDENT_ROOT_SEGMENTS = new Set([
+  "login",
+  "ink-feel",
+  "home",
+  "settings",
+  "courses",
+  "lectures",
+  "reports",
+  "records",
+  "wrong",
+  "memos",
+  "cognitive",
+  "assignments",
+]);
+
+/** 识别 `/s/:token` 专属链接入口：该入口正在用新令牌覆写会话，禁止并发探测旧 `/api/student/me` 抢先中止未确认租约。 */
+export function isStudentLinkEntryPath(pathname: string): boolean {
+  const segments = pathname.split("/").filter(Boolean);
+  return (
+    segments.length === 2 &&
+    segments[0] === "s" &&
+    !RESERVED_STUDENT_ROOT_SEGMENTS.has(segments[1] ?? "")
+  );
+}
+
 function roleSessionQuery(role: "student" | "teacher") {
   return {
     queryKey: [role, "me"] as const,
-    queryFn: () =>
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
       role === "student"
-        ? defaultClientServices.fetchStudentMe()
-        : defaultClientServices.fetchTeacherMe(),
+        ? defaultClientServices.fetchStudentMe(signal)
+        : defaultClientServices.fetchTeacherMe(signal),
     retry: false,
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
@@ -48,7 +73,11 @@ export function PortalHost({ children }: { children: ReactNode }) {
       ? "management"
       : "learning";
   const role = view === "management" ? "teacher" : "student";
-  const session = useQuery<StudentMeData | TeacherInfo>(roleSessionQuery(role));
+  const isLinkEntry = role === "student" && isStudentLinkEntryPath(pathname);
+  const session = useQuery<StudentMeData | TeacherInfo>({
+    ...roleSessionQuery(role),
+    enabled: !isLinkEntry,
+  });
   const peer = useQuery<StudentMeData | TeacherInfo>({
     ...roleSessionQuery(role === "student" ? "teacher" : "student"),
     enabled: portal === "personal",

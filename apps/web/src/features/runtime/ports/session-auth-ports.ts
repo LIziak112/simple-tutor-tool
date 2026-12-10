@@ -54,7 +54,7 @@ export interface GeneralPorts {
   loginTeacher(request: TeacherLoginRequest): Promise<TeacherLoginData>;
   registerTeacher(request: TeacherRegisterRequest): Promise<TeacherInfo>;
   logoutTeacher(): Promise<null>;
-  fetchTeacherMe(): Promise<TeacherInfo>;
+  fetchTeacherMe(signal?: AbortSignal): Promise<TeacherInfo>;
   fetchContentTree(): Promise<ContentTree>;
   previewImport(request: ImportPreviewRequest): Promise<ImportPreviewData>;
   commitImport(request: ImportCommitRequest): Promise<ImportCommitData>;
@@ -66,7 +66,7 @@ export interface GeneralPorts {
 
 export interface LearnerSessionPorts {
   loginStudentApi(request: StudentLoginRequest): Promise<StudentMeData>;
-  fetchStudentMe(): Promise<StudentMeData>;
+  fetchStudentMe(signal?: AbortSignal): Promise<StudentMeData>;
   logoutStudentApi(): Promise<null>;
   fetchStudentAssignmentsApi(): Promise<StudentAssignmentListData>;
   fetchStudentLecturesApi(): Promise<StudentLectureListData>;
