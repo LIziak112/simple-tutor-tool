@@ -631,4 +631,199 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(within(singleCard1).getByRole('button', { name: '查看思路提示' })).toBeVisible();
     perQuestionSingle.unmount();
   });
+
+  it('⑥ 讲练草稿与已解锁单题反馈草稿保留逐题「提交本题」，普通整卷未交卷草稿维持 0 个卡底提交条', async () => {
+    const freshFixture = buildThreeQuestionFixture();
+    const unlockedFixture = buildThreeQuestionFixture({ q1SubmittedIncorrect: true });
+    const lectureId = '33333333-3333-4333-8333-333333333333';
+    const lessonAttemptId = '44444444-4444-4444-8444-444444444444';
+    const unlockedAttemptId = '55555555-5555-4555-8555-555555555555';
+    const wholePaperAttemptId = '66666666-6666-4666-8666-666666666666';
+    const assignmentId = '77777777-7777-4777-8777-777777777777';
+    const lessonRunId = 'run_lesson_draft' as RunId;
+    const unlockedRunId = 'run_unlocked_draft' as RunId;
+    const wholePaperRunId = 'run_whole_draft' as RunId;
+
+    const client = new OwnClassKernelClient({
+      baseUrl: '',
+      fetchImpl: async () => Response.json({ ok: true, data: { revision: 0, value: null }, value: { revision: 0, draft: null, acceptedCount: 0 } }),
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === `/api/student/attempts/${lessonAttemptId}/context`) {
+        return Response.json({
+          ok: true,
+          data: {
+            attemptId: lessonAttemptId, runId: lessonRunId, sourceType: 'course',
+            courseId: null, courseName: null, assignmentId: null, assignmentTitle: null,
+            unitId: null, unitTitle: '一次函数随堂讲练', lectureId,
+            attemptNo: 1, status: 'draft', score: null, pendingCount: 0, answersReleased: false,
+            startedAt: '2026-12-09T00:00:00Z', submittedAt: null,
+          },
+        });
+      }
+      if (url.pathname === `/api/student/attempts/${unlockedAttemptId}/context`) {
+        return Response.json({
+          ok: true,
+          data: {
+            attemptId: unlockedAttemptId, runId: unlockedRunId, sourceType: 'course',
+            courseId: null, courseName: null, assignmentId: null, assignmentTitle: null,
+            unitId: null, unitTitle: '一次函数逐题练习', lectureId: null,
+            attemptNo: 1, status: 'draft', score: null, pendingCount: 0, answersReleased: false,
+            startedAt: '2026-12-09T00:00:00Z', submittedAt: null,
+          },
+        });
+      }
+      if (url.pathname === `/api/student/attempts/${wholePaperAttemptId}/context`) {
+        return Response.json({
+          ok: true,
+          data: {
+            attemptId: wholePaperAttemptId, runId: wholePaperRunId, sourceType: 'assignment',
+            courseId: null, courseName: null, assignmentId, assignmentTitle: '一次函数整卷草稿',
+            unitId: null, unitTitle: null, lectureId: null,
+            attemptNo: 1, status: 'draft', score: null, pendingCount: 0, answersReleased: false,
+            startedAt: '2026-12-09T00:00:00Z', submittedAt: null,
+          },
+        });
+      }
+      if (url.pathname === `/api/kernel/runs/${lessonRunId}/bootstrap`) {
+        return Response.json({
+          ok: true,
+          value: {
+            runId: lessonRunId, namespaceId: NS_ID, principalId: STU_ID, learnerOpaqueId: 'opq_1', originErasureSeq: 0,
+            spec: freshFixture.spec, publicItems: freshFixture.publicItemsList,
+            initialView: { ...freshFixture.buildView(), runId: lessonRunId },
+          },
+        });
+      }
+      if (url.pathname === `/api/kernel/runs/${unlockedRunId}/bootstrap`) {
+        return Response.json({
+          ok: true,
+          value: {
+            runId: unlockedRunId, namespaceId: NS_ID, principalId: STU_ID, learnerOpaqueId: 'opq_1', originErasureSeq: 0,
+            spec: unlockedFixture.spec, publicItems: unlockedFixture.publicItemsList,
+            initialView: { ...unlockedFixture.buildView(), runId: unlockedRunId },
+          },
+        });
+      }
+      if (url.pathname === `/api/kernel/runs/${wholePaperRunId}/bootstrap`) {
+        return Response.json({
+          ok: true,
+          value: {
+            runId: wholePaperRunId, namespaceId: NS_ID, principalId: STU_ID, learnerOpaqueId: 'opq_1', originErasureSeq: 0,
+            spec: freshFixture.spec, publicItems: freshFixture.publicItemsList,
+            initialView: { ...freshFixture.buildView(), runId: wholePaperRunId },
+          },
+        });
+      }
+      if (url.pathname.includes('/answer-drafts/')) return Response.json({ ok: true, data: { revision: 0, value: null } });
+      return Response.json({ ok: true, data: { questions: [], tasks: [], nextCursor: null }, value: { acceptedCount: 0, items: {} } });
+    }));
+
+    // L3-A：对齐个人端 PersonalAttemptReviewPage（isLesson=true, feedbackMode=undefined, onSubmitAttempt 存在）
+    const personalLessonDraft = render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={RUN_ID}
+          namespaceId={NS_ID}
+          principalId={STU_ID}
+          isLesson
+          feedbackMode={undefined}
+          spec={freshFixture.spec}
+          publicItems={freshFixture.publicItems}
+          client={client}
+          initialView={freshFixture.buildView()}
+          onSubmitAttempt={async () => undefined}
+        />
+      </MemoryRouter>,
+    );
+    await screen.findByText(/第一题题干/);
+    expect(screen.getAllByRole('button', { name: '提交本题' })).toHaveLength(3);
+    expect(screen.getByRole('button', { name: '确认交卷' })).toBeEnabled();
+    expect(personalLessonDraft.container.querySelector('[data-slot="attempt-bottom-bar"]')).toBeNull();
+    personalLessonDraft.unmount();
+
+    // L3-B：已解锁节点级 feedback 的未交卷逐题草稿（即使 feedbackMode="after_attempt" 或 undefined 且存在 onSubmitAttempt）
+    const unlockedWorkspaceDraft = render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={RUN_ID}
+          namespaceId={NS_ID}
+          principalId={STU_ID}
+          isLesson={false}
+          feedbackMode={undefined}
+          spec={unlockedFixture.spec}
+          publicItems={unlockedFixture.publicItems}
+          client={client}
+          initialView={unlockedFixture.buildView()}
+          onSubmitAttempt={async () => undefined}
+        />
+      </MemoryRouter>,
+    );
+    await screen.findByText(/第一题题干/);
+    expect(screen.getAllByRole('button', { name: '提交本题' })).toHaveLength(3);
+    unlockedWorkspaceDraft.unmount();
+
+    // L3-C：普通整卷未交卷草稿（isLesson=false, hasUnlockedNodeFeedback=false, feedbackMode=undefined, onSubmitAttempt 存在）
+    const wholeWorkspaceDraft = render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={RUN_ID}
+          namespaceId={NS_ID}
+          principalId={STU_ID}
+          isLesson={false}
+          feedbackMode={undefined}
+          spec={freshFixture.spec}
+          publicItems={freshFixture.publicItems}
+          client={client}
+          initialView={freshFixture.buildView()}
+          onSubmitAttempt={async () => undefined}
+        />
+      </MemoryRouter>,
+    );
+    await screen.findByText(/第一题题干/);
+    expect(screen.queryByRole('button', { name: '提交本题' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '保存修改' })).toBeNull();
+    wholeWorkspaceDraft.unmount();
+
+    // L4-A：学生端记录页 `/s/attempts/:attemptId` 打开未交卷讲练草稿（含 lectureId）
+    const studentLessonPage = render(
+      <TestPortalProvider runtime={createTestRuntime()}>
+        <MemoryRouter initialEntries={[`/s/attempts/${lessonAttemptId}`]}>
+          <Routes><Route path="/s/attempts/:attemptId" element={<KernelStudentAttemptPage />} /></Routes>
+        </MemoryRouter>
+      </TestPortalProvider>,
+    );
+    await screen.findByText(/第一题题干/);
+    expect(screen.getAllByRole('button', { name: '提交本题' })).toHaveLength(3);
+    expect(studentLessonPage.container.querySelector('[data-slot="attempt-bottom-bar"]')).toBeNull();
+    studentLessonPage.unmount();
+
+    // L4-B：学生端记录页 `/s/attempts/:attemptId` 打开已解锁单题反馈的逐题课程草稿
+    const studentUnlockedPage = render(
+      <TestPortalProvider runtime={createTestRuntime()}>
+        <MemoryRouter initialEntries={[`/s/attempts/${unlockedAttemptId}`]}>
+          <Routes><Route path="/s/attempts/:attemptId" element={<KernelStudentAttemptPage />} /></Routes>
+        </MemoryRouter>
+      </TestPortalProvider>,
+    );
+    await screen.findByText(/第一题题干/);
+    expect(screen.getAllByRole('button', { name: '提交本题' })).toHaveLength(3);
+    studentUnlockedPage.unmount();
+
+    // L4-C：学生端记录页 `/s/attempts/:attemptId` 打开普通整卷未交卷草稿（isLesson=false, hasUnlockedNodeFeedback=false）
+    const studentWholePaperPage = render(
+      <TestPortalProvider runtime={createTestRuntime()}>
+        <MemoryRouter initialEntries={[`/s/attempts/${wholePaperAttemptId}`]}>
+          <Routes><Route path="/s/attempts/:attemptId" element={<KernelStudentAttemptPage />} /></Routes>
+        </MemoryRouter>
+      </TestPortalProvider>,
+    );
+    await screen.findByText(/第一题题干/);
+    expect(screen.getByText(/当前为未交卷作业草稿/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '提交本题' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '保存修改' })).toBeNull();
+    studentWholePaperPage.unmount();
+  });
 });

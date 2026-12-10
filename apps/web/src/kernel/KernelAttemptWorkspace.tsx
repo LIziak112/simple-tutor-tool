@@ -394,8 +394,10 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const unansweredCount = cards.length - answeredCount;
   const hasUnlockedNodeFeedback = p.spec.nodes.some((n) => view.nodes?.[n.nodeId]?.feedback !== undefined);
   const isPerQuestionMode =
+    isLesson ||
     p.feedbackMode === 'per_question' ||
-    (p.feedbackMode === undefined && (hasUnlockedNodeFeedback || (!p.onSubmitAttempt && !isLesson)));
+    hasUnlockedNodeFeedback ||
+    (p.feedbackMode === undefined && !p.onSubmitAttempt);
   const showCardSubmitBar = isPerQuestionMode && (isLesson || layoutMode === 'list');
   const jumpNextUnanswered = () => {
     for (let offset = 1; offset <= cards.length; offset += 1) {

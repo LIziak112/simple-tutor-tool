@@ -2,8 +2,8 @@ import type { ProjectedView } from '@learning-kernel/core';
 import {
   type KernelAssignmentAttempt,
   kernelAssignmentAttemptSchema,
-  type StudentRecordRow,
-  studentRecordRowSchema,
+  type StudentAttemptContext,
+  studentAttemptContextSchema,
 } from '@tutor/contract';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
@@ -36,14 +36,14 @@ type State =
   | { readonly kind: 'error'; readonly message: string }
   | {
       readonly kind: 'ready';
-      readonly record: StudentRecordRow;
+      readonly record: StudentAttemptContext;
       readonly runId: string;
       readonly attempt: KernelAssignmentAttempt | null;
       readonly latestView?: ProjectedView | undefined;
     };
 
 function resolveAttemptTitle(
-  record: StudentRecordRow,
+  record: StudentAttemptContext,
   attempt: KernelAssignmentAttempt | null,
 ): string {
   if (attempt) return `错题重练 · 第 ${attempt.attemptNo} 次`;
@@ -90,7 +90,7 @@ export function KernelStudentAttemptPage() {
               signal: ac.signal,
             },
           ),
-          studentRecordRowSchema,
+          studentAttemptContextSchema,
         );
         if (!record.runId) throw new Error('当前练习记录缺少运行标识，请刷新后重试。');
         const attemptResponse =
@@ -269,6 +269,9 @@ export function KernelStudentAttemptPage() {
       const title = resolveAttemptTitle(state.record, state.attempt);
       const backHref = state.attempt ? '/s/wrong' : '/s/records';
       const backLabel = state.attempt ? '返回错题本' : '返回记录';
+      const isLessonRecord = Boolean(state.record.lectureId);
+      const effectiveFeedbackMode =
+        state.attempt?.feedbackMode ?? (isLessonRecord ? 'per_question' : 'after_attempt');
       const hasAssignmentBanner =
         !state.attempt &&
         state.record.submittedAt === null &&
@@ -301,8 +304,9 @@ export function KernelStudentAttemptPage() {
             backHref={backHref}
             backLabel={backLabel}
             startedAt={state.record.startedAt}
-            feedbackMode={state.attempt?.feedbackMode ?? 'after_attempt'}
-            hasFixedBottomBar
+            isLesson={isLessonRecord}
+            feedbackMode={effectiveFeedbackMode}
+            hasFixedBottomBar={!isLessonRecord}
             onSubmitAttempt={
               state.attempt && !state.attempt.submittedAt
                 ? submitWrongPractice
