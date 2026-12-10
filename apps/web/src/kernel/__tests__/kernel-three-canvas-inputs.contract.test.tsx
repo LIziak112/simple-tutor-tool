@@ -166,7 +166,7 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
     drawPenStroke(formalCanvas, 12, 80, 90, 220, 190);
     await waitFor(() => expect(formalCanvas.getAttribute('data-stroke-count')).toBe('1'));
 
-    fireEvent.click(screen.getByRole('button', { name: '完成圈画' }));
+    fireEvent.click(screen.getByRole('button', { name: '完成标画' }));
     expect(screen.queryByRole('toolbar', { name: '题干圈画工具栏' })).toBeNull();
     const persistentStemCanvas = within(stemTarget).getByRole('img', { name: '题干圈画画布' }) as HTMLCanvasElement;
     expect(persistentStemCanvas).toBeInTheDocument();
@@ -246,15 +246,23 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
     await waitFor(() => expect(canvas.getAttribute('data-stroke-count')).toBe('1'));
     expect(Number(formalSection.querySelector('[data-slot="paper-editor"]')!.getAttribute('data-paper-height-logical'))).toBeGreaterThan(640);
 
-    fireEvent.click(within(formalSection).getByRole('button', { name: '清空' }));
-    expect(canvas.getAttribute('data-stroke-count')).toBe('1');
-    expect(within(formalSection).getByRole('button', { name: '确认清空？' })).toBeVisible();
+    const openMoreAndClickClear = async () => {
+      const moreBtn = within(formalSection).getByRole('button', { name: '更多操作（正式手写答题纸）' });
+      fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
+      const addPageItem = await screen.findByRole('menuitem', { name: '加一页' });
+      expect(addPageItem.textContent).toBe('加一页');
+      fireEvent.click(screen.getByRole('menuitem', { name: '清空作答纸' }));
+    };
 
-    fireEvent.click(within(formalSection).getByRole('button', { name: '取消' }));
+    await openMoreAndClickClear();
+    expect(canvas.getAttribute('data-stroke-count')).toBe('1');
+    expect(await screen.findByRole('button', { name: '确认清空？' })).toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
     expect(canvas.getAttribute('data-stroke-count')).toBe('1');
 
-    fireEvent.click(within(formalSection).getByRole('button', { name: '清空' }));
-    fireEvent.click(within(formalSection).getByRole('button', { name: '确认清空？' }));
+    await openMoreAndClickClear();
+    fireEvent.click(await screen.findByRole('button', { name: '确认清空？' }));
     await waitFor(() => expect(canvas.getAttribute('data-stroke-count')).toBe('0'));
 
     expect(

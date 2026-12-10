@@ -47,9 +47,16 @@ def check(browser, case):
 
         def open_ink(node):
             q = card(node)
-            if not q.get_by_role("button", name="完成圈画", exact=True).count():
-                q.get_by_role("button", name="圈画题干", exact=True).click()
+            trigger = q.locator('[data-tool-trigger="ownclass.annotation"] button').first
+            if trigger.get_attribute("aria-pressed") != "true":
+                trigger.click()
+            expect(page.get_by_role("toolbar", name="题干圈画工具栏", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="完成标画", exact=True)).to_be_visible()
             return q, q.get_by_role("img", name="题干圈画画布", exact=True)
+
+        def close_ink():
+            page.get_by_role("button", name="完成标画", exact=True).click()
+            expect(page.get_by_role("toolbar", name="题干圈画工具栏", exact=True)).to_have_count(0)
 
         def get_saved(node):
             response = student.request.get(
@@ -65,7 +72,7 @@ def check(browser, case):
             q, layer = open_ink(node)
             expect(layer).to_have_attribute("data-stroke-count", "0")
             stem = q.get_by_text(f"作答第 {number} 题", exact=True).first
-            option = q.locator("label").filter(has_text="第一个选项").first
+            option = q.locator("[data-question-ink-anchor]").filter(has_text="第一个选项").first
             trace_in(page, stem)
             expect(q.get_by_text("题干圈画已保存", exact=True)).to_be_visible()
             assert get_saved(node)["revision"] == 1
@@ -87,7 +94,7 @@ def check(browser, case):
                 expect(other_layer).to_have_attribute("data-stroke-count", "0")
                 expect(other_question.get_by_text("本机已存 · 待云端确认")).to_have_count(0)
                 assert get_saved(neighbor)["revision"] == 0
-                other_question.get_by_role("button", name="完成圈画", exact=True).click()
+                close_ink()
                 q, layer = open_ink(node)
                 expect(layer).to_have_attribute("data-stroke-count", "2")
                 local_pending(q)
@@ -109,7 +116,7 @@ def check(browser, case):
             assert all(body == attempted[0] for body in attempted), attempted
             expect(q.get_by_text("本机已存 · 待云端确认", exact=True)).to_have_count(0)
             print(f"Chromium q{number}: refresh {'before' if reload_offline else 'after'} reconnect; old cloud GET did not replace local ink; replayed one exact mutation, persisted revision 2")
-            q.get_by_role("button", name="完成圈画", exact=True).click()
+            close_ink()
 
         write_pair(first, 1, reload_offline=True)
         write_pair(second, 2, reload_offline=False)
@@ -117,8 +124,9 @@ def check(browser, case):
         q, layer = open_ink(first)
         expect(layer).to_have_attribute("data-stroke-count", "2")
         blocked.add(first)
-        q.get_by_role("button", name="清空", exact=True).click()
-        q.get_by_role("button", name="确认清空？", exact=True).click()
+        page.get_by_role("button", name="更多标画操作", exact=True).click()
+        page.get_by_role("menuitem", name="清空标画", exact=True).click()
+        page.get_by_role("button", name="确认清空？", exact=True).click()
         local_pending(q)
         page.reload()
         q, layer = open_ink(first)

@@ -566,7 +566,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
               onFlushDirtyNodes={() => flushUnsubmittedDraftsRef.current()} onInspectPostFlushState={inspectPostFlushState}
               onSealBlankNodesAndSubmit={p.onSubmitAttempt ? sealBlankNodesAndSubmit : undefined}
               onRedoAttempt={p.onRedoAttempt} extraBottomActions={p.extraBottomActions}
-              noticesSlot={p.bottomNoticesSlot} externalSubmitRequestSeq={externalSubmitSeq}
+              noticesSlot={p.bottomNoticesSlot} externalSubmitRequestSeq={externalSubmitSeq} toolController={toolController} nodeIds={nodeIds}
             />
           </>
         ) : null}

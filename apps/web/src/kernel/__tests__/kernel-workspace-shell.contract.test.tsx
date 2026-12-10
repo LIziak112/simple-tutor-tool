@@ -573,7 +573,12 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
 
     // 4. 展开圈画题干：仅渲染紧凑圈画工具栏，无文字批注框
     fireEvent.click(within(card1).getByRole('button', { name: '圈画题干' }));
-    expect(within(card1).getByRole('toolbar', { name: '题干圈画工具栏' })).toBeVisible();
+    expect(within(card1).queryByRole('toolbar', { name: '题干圈画工具栏' })).toBeNull();
+    expect(screen.getByRole('toolbar', { name: '题干圈画工具栏' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '完成标画' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: '交卷' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '完成标画' }));
+    expect(screen.getByRole('button', { name: '交卷' })).toBeVisible();
     expect(screen.queryByText(/题干批注记录/)).toBeNull();
     expect(screen.queryByPlaceholderText('记下题干关键条件或审题提醒…')).toBeNull();
     expect(screen.queryByRole('button', { name: '保存批注' })).toBeNull();

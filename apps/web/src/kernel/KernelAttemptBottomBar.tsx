@@ -1,5 +1,13 @@
+import type { ToolActivationController } from '@ownclass/web-sdk';
 import { ChevronLeft, ChevronRight, LayoutGrid } from 'lucide-react';
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { AttemptStickyActionBar } from '@/components/patterns/AttemptStickyActionBar';
 import { Button } from '@/components/ui/button';
 
@@ -34,6 +42,33 @@ export interface KernelAttemptBottomBarProps {
   readonly extraBottomActions?: ReactNode | undefined;
   readonly noticesSlot?: ReactNode | undefined;
   readonly externalSubmitRequestSeq?: number | undefined;
+  readonly toolController?: ToolActivationController | undefined;
+  readonly nodeIds?: readonly string[] | undefined;
+}
+
+function useIsAnyAnnotationActive(
+  controller: ToolActivationController | undefined,
+  nodeIds: readonly string[] | undefined,
+): boolean {
+  const subscribe = useCallback(
+    (cb: () => void) => {
+      if (!controller || !nodeIds || nodeIds.length === 0) return () => {};
+      const unsubs = nodeIds.map((id) => controller.subscribeScope(id, cb));
+      return () => {
+        for (const unsub of unsubs) unsub();
+      };
+    },
+    [controller, nodeIds],
+  );
+  const getSnapshot = useCallback(
+    () =>
+      Boolean(
+        controller &&
+          nodeIds?.some((id) => controller.isActive(id, 'ownclass.annotation')),
+      ),
+    [controller, nodeIds],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, () => false);
 }
 
 function formatSubmitConfirmMessage(
@@ -52,6 +87,7 @@ function formatSubmitConfirmMessage(
 
 /**
  * 工作台唯一内建吸底操作栏与整卷交卷确认状态机（复用 AttemptStickyActionBar，零 transform / backdrop-filter / contain）。
+ * 当任意题目的可写题面圈画激活时自动让位给底部圈画工具栏。
  */
 export function KernelAttemptBottomBar({
   layoutMode,
@@ -79,7 +115,10 @@ export function KernelAttemptBottomBar({
   extraBottomActions,
   noticesSlot,
   externalSubmitRequestSeq = 0,
+  toolController,
+  nodeIds,
 }: KernelAttemptBottomBarProps) {
+  const annotationActive = useIsAnyAnnotationActive(toolController, nodeIds);
   const [submitBusy, setSubmitBusy] = useState(false);
   const [confirmState, setConfirmState] = useState<PostFlushInspectionResult | null>(null);
   const busyLockRef = useRef(false);
@@ -143,6 +182,10 @@ export function KernelAttemptBottomBar({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [confirmState]);
+
+  if (!readOnly && annotationActive) {
+    return null;
+  }
 
   const badgeParts: string[] = [];
   if (!readOnly && unansweredCount > 0) badgeParts.push(`未答 ${unansweredCount}`);

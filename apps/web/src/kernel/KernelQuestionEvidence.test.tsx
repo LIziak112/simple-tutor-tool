@@ -225,7 +225,7 @@ it('retains unconfirmed question ink in memory across online reconnects when loc
     const savedBody = JSON.parse(String(fetchImpl.mock.calls[4]?.[1]?.body));
     expect(savedBody.draft.strokes).toHaveLength(1);
 
-    fireEvent.click(screen.getByRole('button', { name: '收起圈画' }));
+    fireEvent.click(screen.getByRole('button', { name: '完成标画' }));
     expect(onClose).toHaveBeenCalledOnce();
   } finally {
     target.remove();

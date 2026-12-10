@@ -1,16 +1,23 @@
 import type { KernelInkDoc, NoteBackground } from '@tutor/contract';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Maximize2, Minimize2, Plus } from 'lucide-react';
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { InkPenColor, InkPenSize } from '@/features/ink/engine/ink-engine';
+import { Button } from '@/components/ui/button';
 import {
-  INK_HIGHLIGHTER,
-  INK_PEN_COLORS,
-  INK_PEN_SIZES,
-} from '@/features/ink/engine/types';
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
+import type { InkPenColor, InkPenSize } from '@/features/ink/engine/ink-engine';
+import { INK_PEN_COLORS, INK_PEN_SIZES } from '@/features/ink/engine/types';
+import { SessionPrefToggleButton } from '@/features/ink/InkPad';
 import { useInkProfileSelection } from '@/features/ink/ink-profile-store';
+import { NoteToolbar } from '@/features/ink/NoteToolbar';
 import { MAX_PAPER_HEIGHT_LOGICAL } from '@/features/ink/PaperEditor';
 import { PaperPresentation } from '@/features/ink/PaperPresentation';
-import { type PaperActiveTool, PaperToolbar } from '@/features/ink/PaperToolbar';
 import { KernelInkPad, type KernelInkPadController } from './KernelInkPad.js';
 
 const DEFAULT_FORMAL_PAPER_HEIGHT_LOGICAL = 640;
@@ -18,6 +25,15 @@ const FORMAL_GROW_TRIGGER_LOGICAL = 120;
 const FORMAL_GROW_STEP_LOGICAL = 400;
 const FORMAL_HEIGHT_KEY_PREFIX = 'ownclass:formal-ink-height:v1:';
 const FORMAL_BG_KEY = 'ownclass:formal-ink-bg:v1';
+
+const PAPER_BG_OPTIONS: ReadonlyArray<{
+  readonly value: NoteBackground;
+  readonly label: string;
+}> = [
+  { value: 'grid', label: '方格' },
+  { value: 'line', label: '横线' },
+  { value: 'white', label: '白纸' },
+];
 
 function inferLogicalHeightFromStrokes(doc: KernelInkDoc | undefined): number {
   let maxY = 0;
@@ -32,7 +48,10 @@ function inferLogicalHeightFromStrokes(doc: KernelInkDoc | undefined): number {
   }
   return Math.min(
     MAX_PAPER_HEIGHT_LOGICAL,
-    Math.max(DEFAULT_FORMAL_PAPER_HEIGHT_LOGICAL + FORMAL_GROW_STEP_LOGICAL, Math.ceil(maxY + FORMAL_GROW_STEP_LOGICAL)),
+    Math.max(
+      DEFAULT_FORMAL_PAPER_HEIGHT_LOGICAL + FORMAL_GROW_STEP_LOGICAL,
+      Math.ceil(maxY + FORMAL_GROW_STEP_LOGICAL),
+    ),
   );
 }
 
@@ -93,9 +112,8 @@ export interface KernelFormalInkWorkspaceProps {
 
 /**
  * 正式手写答题区工作台：
- * - 对含 `ownclass.ink` 槽位的可写解答题默认展开，开启题干圈画或演算纸时绝不自动隐藏；
- * - 底层由 `@ownclass/ink-kit` (`KernelInkPad` + `deferEraseUntilPointerUp: true`) 驱动，确保刷新前后与橡皮擦取消（PR #214）像素严格一致；
- * - 顶栏挂载完整 `PaperToolbar`（粗细/多色/荧光笔/橡皮/清空二次确认/手指书写/纸纹切换/+加一页/全屏书写）。
+ * - 底层由 `@ownclass/ink-kit` (`KernelInkPad` + `deferEraseUntilPointerUp: true`) 驱动；
+ * - 顶栏与 V2 保持一致挂载精简 `<NoteToolbar compact>`，纸纹切换、加一页、全屏与清空确认收纳至更多菜单。
  */
 export function KernelFormalInkWorkspace({
   draftKey,
@@ -114,10 +132,11 @@ export function KernelFormalInkWorkspace({
   const isExpanded = controlledExpanded ?? uncontrolledExpanded;
   const [fullscreen, setFullscreen] = useState(false);
   const [background, setBackground] = useState<NoteBackground>(readStoredBackground);
-  const [tool, setTool] = useState<PaperActiveTool>('pen');
+  const [tool, setTool] = useState<'pen' | 'eraser'>('pen');
   const [color, setColor] = useState<InkPenColor>(profile.config.color);
   const [size, setSize] = useState<InkPenSize>(profile.config.size);
   const [history, setHistory] = useState({ canUndo: false, canRedo: false });
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [paperHeightLogical, setPaperHeightLogical] = useState<number>(() =>
     readStoredPaperHeight(draftKey, initial),
   );
@@ -144,13 +163,7 @@ export function KernelFormalInkWorkspace({
   useLayoutEffect(() => {
     const ctrl = controllerRef.current;
     if (!ctrl) return;
-    if (tool === 'highlighter') {
-      ctrl.setToolbar({
-        activeTool: 'highlighter',
-        color: INK_HIGHLIGHTER.color,
-        width: INK_HIGHLIGHTER.weight,
-      });
-    } else if (tool === 'eraser') {
+    if (tool === 'eraser') {
       ctrl.setToolbar({ activeTool: 'eraser', eraserRadiusPx: 14 });
     } else {
       ctrl.setToolbar({
@@ -166,6 +179,10 @@ export function KernelFormalInkWorkspace({
   ).length;
   const effectiveEnabled = inputEnabled && isExpanded;
 
+  useEffect(() => {
+    if (!effectiveEnabled) setConfirmClearOpen(false);
+  }, [effectiveEnabled]);
+
   const toggleExpanded = () => {
     const next = !isExpanded;
     if (controlledExpanded === undefined) setUncontrolledExpanded(next);
@@ -180,7 +197,10 @@ export function KernelFormalInkWorkspace({
     } catch {
       // Ignore storage quota errors
     }
-    if (emitChange && latestKernelDocRef.current.strokes.some((s) => !s.deleted && s.points.length > 0)) {
+    if (
+      emitChange &&
+      latestKernelDocRef.current.strokes.some((s) => !s.deleted && s.points.length > 0)
+    ) {
       onInkChange?.({ ...latestKernelDocRef.current });
     }
   };
@@ -203,38 +223,52 @@ export function KernelFormalInkWorkspace({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold text-foreground">正式手写答题区</span>
+          <span className="text-xs font-semibold text-foreground">手写答题区</span>
           {activeStrokeCount > 0 ? (
             <span className="rounded-md bg-card px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
-              已写 {activeStrokeCount} 笔
+              {activeStrokeCount} 笔
             </span>
           ) : null}
         </div>
-        <button
-          type="button"
-          aria-expanded={isExpanded}
-          onClick={toggleExpanded}
-          className="inline-flex min-h-11 min-w-11 items-center gap-1 rounded-lg border border-[var(--border-control)] bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
-        >
-          {isExpanded ? (
-            <>
-              <ChevronUp aria-hidden className="size-3.5" />
-              <span>收起手写纸</span>
-            </>
-          ) : (
-            <>
-              <ChevronDown aria-hidden className="size-3.5" />
-              <span>展开手写纸</span>
-            </>
-          )}
-        </button>
+        <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant="ghost"
+            className="size-11 p-0"
+            title="全屏作答"
+            aria-label="全屏作答"
+            disabled={!effectiveEnabled}
+            onClick={() => setFullscreen(true)}
+          >
+            <Maximize2 aria-hidden className="size-4" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            aria-expanded={isExpanded}
+            onClick={toggleExpanded}
+            className="h-11 gap-1 px-2.5 text-xs font-medium"
+          >
+            {isExpanded ? (
+              <>
+                <ChevronUp aria-hidden className="size-4" />
+                <span>收起</span>
+              </>
+            ) : (
+              <>
+                <ChevronDown aria-hidden className="size-4" />
+                <span>展开</span>
+              </>
+            )}
+          </Button>
+        </div>
       </div>
 
       <div data-tool-surface="ownclass.ink" hidden={!isExpanded}>
         <PaperPresentation
           fullscreen={fullscreen}
           label={label}
-          heading="正式手写答题区 · 全屏沉浸书写"
+          heading="正式手写作答"
           contextLabel="题干对照（点击折叠或展开）"
           context={stemPreview}
           onClose={() => setFullscreen(false)}
@@ -245,7 +279,8 @@ export function KernelFormalInkWorkspace({
             className="flex min-w-0 flex-col gap-2"
           >
             <div inert={!effectiveEnabled}>
-              <PaperToolbar
+              <NoteToolbar
+                compact
                 label={label}
                 tool={tool}
                 onToolChange={setTool}
@@ -257,16 +292,46 @@ export function KernelFormalInkWorkspace({
                 canRedo={history.canRedo}
                 onUndo={() => controllerRef.current?.undo()}
                 onRedo={() => controllerRef.current?.redo()}
-                onClearRequest={() => controllerRef.current?.clear()}
-                clearLabel="清空"
+                onClearRequest={() => setConfirmClearOpen(true)}
+                clearLabel="清空作答纸"
                 disabled={!effectiveEnabled}
-                allowFingerWriting
-                onAddPage={() => persistHeight(paperHeightLogical + FORMAL_GROW_STEP_LOGICAL)}
-                canAddPage={paperHeightLogical < MAX_PAPER_HEIGHT_LOGICAL}
-                background={background}
-                onBackgroundChange={changeBackground}
-                fullscreen={fullscreen}
-                onToggleFullscreen={() => setFullscreen((cur) => !cur)}
+                fingerToggle={
+                  <SessionPrefToggleButton
+                    disabled={!effectiveEnabled}
+                    iconOnly
+                    className="size-11 shrink-0 p-0"
+                  />
+                }
+                menuExtras={
+                  <>
+                    {PAPER_BG_OPTIONS.map((item) => (
+                      <DropdownMenuItem
+                        key={item.value}
+                        role="menuitemradio"
+                        aria-checked={background === item.value}
+                        onSelect={() => changeBackground(item.value)}
+                      >
+                        <Check
+                          aria-hidden
+                          className={background === item.value ? 'visible' : 'invisible'}
+                        />
+                        纸纹：{item.label}
+                      </DropdownMenuItem>
+                    ))}
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      disabled={paperHeightLogical >= MAX_PAPER_HEIGHT_LOGICAL}
+                      onSelect={() => persistHeight(paperHeightLogical + FORMAL_GROW_STEP_LOGICAL)}
+                    >
+                      <Plus aria-hidden />
+                      加一页
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setFullscreen((cur) => !cur)}>
+                      {fullscreen ? <Minimize2 aria-hidden /> : <Maximize2 aria-hidden />}
+                      {fullscreen ? '退出全屏' : '全屏书写'}
+                    </DropdownMenuItem>
+                  </>
+                }
               />
             </div>
 
@@ -292,6 +357,38 @@ export function KernelFormalInkWorkspace({
           </div>
         </PaperPresentation>
       </div>
+
+      <Dialog open={confirmClearOpen} onOpenChange={setConfirmClearOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>清空作答纸？</DialogTitle>
+            <DialogDescription>
+              将清除本题手写笔迹，清空后可用「撤销」恢复。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              className="h-11"
+              onClick={() => setConfirmClearOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              className="h-11"
+              onClick={() => {
+                setConfirmClearOpen(false);
+                controllerRef.current?.clear();
+              }}
+            >
+              确认清空？
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </section>
   );
 }
