@@ -36,6 +36,7 @@ type MountMcpRoutesDeps = McpWriteDeps & {
   readonly isMaintenanceBusy: () => boolean;
   readonly cognitiveStore?: SqliteCognitiveStore;
   readonly resolveActorOpaqueId?: (actor: ActorContext) => ActorOpaqueId;
+  readonly ensureActorOpaqueId?: (actor: ActorContext) => Promise<ActorOpaqueId>;
 }
 const pageSchema = { limit: z.number().int().min(1).max(100).default(30), offset: z.number().int().min(0).max(100000).default(0) };
 const readAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -224,6 +225,7 @@ export function mountMcpRoutes(deps: MountMcpRoutesDeps): void {
     if (!checkCsrfRequest(c.req.raw).allowed || !hostAllowed) return c.json({ error: 'Invalid request origin or host.' }, 403);
     const identity = resolveMcpIdentity(deps.getDb(), c.req.header('authorization'), endpoint.role);
     if (!identity) { c.header('WWW-Authenticate', 'Bearer realm="ownclass-mcp"'); return c.json({ error: 'Invalid or missing token.' }, 401); }
+    await deps.ensureActorOpaqueId?.(identity.actor);
     c.header('Cache-Control', 'no-store');
     // A fresh factory closes over this request's verified actor; no connection can retain a revoked identity.
     const handler = createMcpHandler(() => createServer(deps, identity), { legacy: 'stateless', responseMode: 'auto', maxRequestBodySize: 4 * 1024 * 1024, maxSubscriptions: 0 });

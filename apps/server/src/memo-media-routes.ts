@@ -102,6 +102,7 @@ type MountMemoMediaRoutesDeps = {
   readonly sessionStore: SqliteSessionStore;
   readonly clock: Clock;
   readonly isMaintenanceBusy: () => boolean;
+  readonly isReadFenced?: () => boolean;
 }
 
 export function mountMemoMediaRoutes(deps: MountMemoMediaRoutesDeps): void {
@@ -117,7 +118,9 @@ export function mountMemoMediaRoutes(deps: MountMemoMediaRoutesDeps): void {
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('Cross-Origin-Resource-Policy', 'same-origin');
     try {
-      if (deps.isMaintenanceBusy()) throw new MemoMediaError('MEMO_STORAGE_BUSY', '数据恢复中，请稍后重试。', 409);
+      const readOnly = c.req.method === 'GET' || c.req.method === 'HEAD';
+      const fenced = readOnly ? (deps.isReadFenced ?? deps.isMaintenanceBusy)() : deps.isMaintenanceBusy();
+      if (fenced) throw new MemoMediaError('MEMO_STORAGE_BUSY', '数据恢复中，请稍后重试。', 409);
       const actor = resolve(c, portal);
       if (!actor) throw new MemoMediaError('UNAUTHORIZED', '请先登录。', 401);
       return await operation(actor);

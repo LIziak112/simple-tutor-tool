@@ -7,6 +7,9 @@ import type { LearningPackZipEntry } from './learning-pack-zip.js';
 
 const studentIdStringSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/);
 
+export const EMPTY_BUFFER = Buffer.alloc(0);
+export const OVER_LIMIT_HINT = '请减少学生数量、取消手写 PNG，或缩短时间范围后重试。';
+
 export const studentRowSchema = z.object({
   student_id: studentIdStringSchema,
   display_name: z.string().min(1),
@@ -60,6 +63,13 @@ export const SAFE_ARTIFACT_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 export const TEACHER_COMMENT_NOTE =
   '教师评语按原文导出，可能包含学生真实姓名；化名不会改写教师评语中的文字。';
 
+export type LearningPackBuildMode = 'preview' | 'export';
+
+export interface LearningPackByteBudget {
+  usedBytes: number;
+  readonly limitBytes: number;
+}
+
 export interface LearningPackFailure {
   readonly status: 400 | 404 | 413;
   readonly code:
@@ -78,7 +88,15 @@ export interface LearningPackFailureResult {
 }
 
 export interface PackFile extends LearningPackZipEntry {
-  readonly kind: 'summary' | 'prompt' | 'schema' | 'mapping' | 'ink' | 'evidence';
+  readonly kind: 'summary' | 'prompt' | 'schema' | 'mapping' | 'ink' | 'media' | 'evidence';
+  readonly refs: readonly string[];
+  readonly estimatedBytes?: number;
+}
+
+export interface MissingPackAsset {
+  readonly path: string;
+  readonly kind: 'media' | 'evidence-image' | 'ink' | 'annotation';
+  readonly reason: string;
   readonly refs: readonly string[];
 }
 
@@ -125,6 +143,11 @@ export interface AssignmentProjection {
   readonly title: string;
 }
 
+export interface QuestionMediaItem {
+  readonly src: string;
+  readonly present: boolean;
+}
+
 export interface QuestionProjection {
   readonly nodeId: string;
   readonly questionId: string;
@@ -134,6 +157,8 @@ export interface QuestionProjection {
   readonly public: PublicQuestion;
   readonly snapshotHash: string;
   ref: string;
+  renderedOverride?: Record<string, unknown>;
+  media?: readonly QuestionMediaItem[];
 }
 
 export interface ResponseProjection {
@@ -191,6 +216,22 @@ export function failure(
   message: string,
 ): LearningPackFailureResult {
   return { ok: false, error: { status, code, message } };
+}
+
+export function chargeLearningPackBudget(
+  budget: LearningPackByteBudget | undefined,
+  addBytes: number,
+): LearningPackFailureResult | null {
+  if (!budget) return null;
+  budget.usedBytes += addBytes;
+  if (budget.usedBytes > budget.limitBytes) {
+    return failure(413, 'EXPORT_TOO_LARGE', `学情数据包超过 50MB 上限，${OVER_LIMIT_HINT}`);
+  }
+  return null;
+}
+
+export function packFileBytes(file: Pick<PackFile, 'bytes' | 'estimatedBytes'>): number {
+  return file.estimatedBytes ?? file.bytes.byteLength;
 }
 
 export function utf8(text: string): Buffer {

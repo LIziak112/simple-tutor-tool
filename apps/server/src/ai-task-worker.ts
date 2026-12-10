@@ -27,6 +27,8 @@ interface AiWorkerDeps {
 /** The database owns the queue. A single in-flight provider call bounds concurrency across both task types. */
 export class AiTaskWorker {
   private running: AbortController | undefined;
+  private runningTask: Promise<void> | undefined;
+  private immediate: ReturnType<typeof setImmediate> | undefined;
   private timer: ReturnType<typeof setInterval>;
   private closed = false;
   private pendingWake = false;
@@ -46,23 +48,63 @@ export class AiTaskWorker {
     this.pendingWake = false;
     const controller = new AbortController();
     this.running = controller;
-    setImmediate(() => {
-      void this.drain(controller.signal).catch(() => {
-        process.stderr.write('AI task worker paused after a queue read/write failure.\n');
-      }).finally(() => {
-        this.running = undefined;
-        if (this.pendingWake) this.wake();
+    this.runningTask = new Promise<void>((resolve) => {
+      const immediate = setImmediate(() => {
+        this.immediate = undefined;
+        void this.drain(controller.signal)
+          .catch(() => {
+            process.stderr.write('AI task worker paused after a queue read/write failure.\n');
+          })
+          .finally(() => {
+            this.running = undefined;
+            this.runningTask = undefined;
+            resolve();
+            if (this.pendingWake && !this.closed) this.wake();
+          });
       });
-    }).unref();
+      immediate.unref();
+      this.immediate = immediate;
+    });
   }
 
   interrupt(): void {
     this.running?.abort();
   }
 
-  close(): void {
+  stopAccepting(): void {
     this.closed = true;
+    this.pendingWake = false;
     clearInterval(this.timer);
+  }
+
+  async waitForIdle(graceMs?: number): Promise<void> {
+    const active = this.runningTask;
+    if (!active) return;
+    this.immediate?.ref();
+    if (graceMs === undefined) {
+      await active;
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        active,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            this.interrupt();
+            resolve();
+          }, graceMs);
+        }),
+      ]);
+      this.immediate?.ref();
+      if (this.runningTask) await this.runningTask;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  close(): void {
+    this.stopAccepting();
     this.interrupt();
   }
 

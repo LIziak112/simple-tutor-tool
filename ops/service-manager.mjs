@@ -27,6 +27,7 @@ export function loadOpsConfig(projectRoot) {
     dataDir: defaultDataDir(projectRoot),
     host: '127.0.0.1',
     port: 8787,
+    publicUrl: process.env.PUBLIC_URL || '',
     webDevPort: 5173,
     adminIds: [],
     opsPort: Number(process.env.OPS_PORT || 8799),
@@ -126,7 +127,7 @@ function inspectAndCleanDependencies(projectRoot, logFn) {
   return { ready: hasTsc && hasVite && hasBs3Adapter, hasTsc, hasVite, hasBs3Adapter };
 }
 
-function terminateChildGracefully(child) {
+export function terminateChildGracefully(child, escalationMs = 20_000) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return new Promise((resolve, reject) => {
     let expiry;
@@ -151,7 +152,7 @@ function terminateChildGracefully(child) {
       }, 4000);
       if (process.platform === 'win32') taskkill(true);
       else signalGroup('SIGKILL');
-    }, 6000);
+    }, escalationMs);
     child.once('exit', onExit);
     if (process.platform !== 'win32') signalGroup('SIGTERM');
     else if (child.connected) child.send({ type: 'ownclass.shutdown' }, () => {});
@@ -486,6 +487,9 @@ export class OpsServiceSupervisor {
       OWNCLASS_DATA_DIR: absDataDir,
       OWNCLASS_SECRET_KEY: secretKey,
       OWNCLASS_ADMIN_IDS: (this.config.adminIds || []).join(','),
+      ...(String(this.config.publicUrl || process.env.PUBLIC_URL || '').trim()
+        ? { PUBLIC_URL: String(this.config.publicUrl || process.env.PUBLIC_URL).trim() }
+        : {}),
     };
 
     this.appendLog('SYS', `▶ 正在启动 OwnClass 服务 (模式=${this.config.mode}，地址=http://${host}:${port}，数据目录=${absDataDir})`);
@@ -613,6 +617,10 @@ export function generateCloudDeployFiles(projectRoot, config) {
   const port = Number(config.port || 8787);
   const opsPort = Number(config.opsPort || 8799);
   const adminCsv = (config.adminIds || []).join(',');
+  const publicUrl = String(config.publicUrl ?? process.env.PUBLIC_URL ?? '').trim();
+  const publicUrlLine = publicUrl
+    ? `Environment=PUBLIC_URL=${publicUrl}`
+    : '# Environment=PUBLIC_URL=https://www.ownclass.top';
   const intervalHours = Math.max(1, Math.min(24, Math.round(Number(config.autoBackup?.intervalHours || 6))));
 
   const ownclassService = `[Unit]
@@ -630,7 +638,10 @@ Environment=PORT=${port}
 Environment=OWNCLASS_DATA_DIR=${absDataDir}
 Environment=OWNCLASS_SECRET_KEY=${secretKey}
 Environment=OWNCLASS_ADMIN_IDS=${adminCsv}
+# Public HTTPS origin used for CSRF validation, PWA capability detection, and student share links:
+${publicUrlLine}
 ExecStart=${nodeBin} ${path.join(projectRoot, 'apps/server/dist/start.js')}
+TimeoutStopSec=25
 Restart=always
 RestartSec=5
 LimitNOFILE=65535

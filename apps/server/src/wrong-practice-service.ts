@@ -159,6 +159,12 @@ export class WrongPracticeService {
     });
   }
 
+  private needsRelease(row: AttemptRow): boolean {
+    if (!row.submitted_at || row.feedback_mode === 'per_question') return false;
+    const anchor = this.deps.handle.app.kernel.engine.getRunAnchor(row.run_id);
+    return !anchor || !anchor.runtimeOverrides.reviewReleased;
+  }
+
   private async release(actor: ActorContext, row: AttemptRow): Promise<void> {
     if (!row.submitted_at || row.feedback_mode === 'per_question') return;
     const policy: ActorContext = { namespaceId: actor.namespaceId, principalId: principalId.parse('host.wrong-policy'), principalKind: 'system', auditPurpose: 'wrong-practice-feedback-release', hostMeta: { role: 'assignment-policy' } };
@@ -195,7 +201,10 @@ export class WrongPracticeService {
 
   async detail(actor: ActorContext, reference: string) {
     const row = this.owned(actor, reference);
-    return this.exclusive(row.run_id, () => this.data(actor, row));
+    if (this.needsRelease(row)) {
+      await this.exclusive(row.run_id, () => this.release(actor, row));
+    }
+    return this.data(actor, row);
   }
 
   async submit(actor: ActorContext, reference: string) {
@@ -223,7 +232,9 @@ export class WrongPracticeService {
       if (row.submitted_at && commandKind) return fail('ALREADY_SUBMITTED', '已交卷，不能继续修改。', 409);
     }
     if (commandKind === 'update_runtime_override') return fail('UNAUTHORIZED', '反馈公布由宿主策略管理。', 403);
-    await this.exclusive(row.run_id, () => this.release(actor, row));
+    if (this.needsRelease(row)) {
+      await this.exclusive(row.run_id, () => this.release(actor, row));
+    }
   }
 }
 

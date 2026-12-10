@@ -746,6 +746,12 @@ export class SqliteAuthorityStore {
     });
   }
 
+  checkpointWal(): void {
+    if (this.db && this.db.open) {
+      this.db.pragma('wal_checkpoint(TRUNCATE)');
+    }
+  }
+
   close(): void {
     if (this.db && this.db.open) {
       this.db.close();

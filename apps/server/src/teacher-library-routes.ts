@@ -12,7 +12,7 @@ import { HostLibraryService, LibraryError, type LibraryKind } from './host-libra
 import { CourseCatalogError, type HostCourseCatalogService } from './host-course-catalog-service.js';
 import { SharedContentError, type ContentImportService, type SharedContentService } from './shared-content-service.js';
 import type { HostMediaService } from './host-media-service.js';
-import { createLearningPackZip, type LearningPackZipEntry } from './learning-pack-zip.js';
+import { createLearningPackZipAsync, type LearningPackZipEntry } from './learning-pack-zip.js';
 
 type ReadJson = (request: Request) => Promise<
   { ok: true; data: Record<string, unknown> } | { ok: false; status: 400 | 413 | 415; message: string }
@@ -117,7 +117,7 @@ export function mountTeacherLibraryRoutes(deps: {
       c.header('Content-Disposition', 'attachment; filename="content.md"');
       return c.body(markdown, 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
     }));
-    app.get(root + '/export-pack.zip', handle((actor, c) => {
+    app.get(root + '/export-pack.zip', handle(async (actor, c) => {
       const markdown = library.exportSource(actor, kind, resourceId(c));
       const issues = lintDocument(markdown).issues.filter(issue => issue.level === 'error');
       if (issues.length) return c.json({ ok: false, error: 'LINT_ERROR', message: '教学包原文校验失败。', _issues: issues }, 422);
@@ -138,7 +138,7 @@ export function mountTeacherLibraryRoutes(deps: {
         files.push({ path: `blobs/media/${filename}`, bytes: image.bytes });
       }
       c.header('Content-Disposition', 'attachment; filename="teaching-pack.zip"');
-      return c.body(new Uint8Array(createLearningPackZip(files, deps.clock.nowIso())), 200, { 'Content-Type': 'application/zip' });
+      return c.body(new Uint8Array(await createLearningPackZipAsync(files, deps.clock.nowIso())), 200, { 'Content-Type': 'application/zip' });
     }));
   }
   app.patch(route('unit'), handle(async (actor, c) => c.json({

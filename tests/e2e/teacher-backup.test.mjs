@@ -436,7 +436,16 @@ for (const change of ['revoke-operator', 'change-password']) {
     try {
       let paused = false;
       for (let i = 0; i < 100; i++) {
-        if ((await f.call('/api/teacher/me')).status === 503) { paused = true; break; }
+        const probe = change === 'revoke-operator'
+          ? await f.call('/api/teacher/courses', f.admin, { name: 'fence-probe' })
+          : await f.call('/api/teacher/me');
+        if (probe.status === 503) {
+          if (change === 'revoke-operator') {
+            assert.equal((await f.call('/api/teacher/me')).status, 200, 'read-only GET must stay 200 during backup write fence');
+          }
+          paused = true;
+          break;
+        }
         await setImmediate();
       }
       assert.equal(paused, true, 'backup must wait for the active request to finish');

@@ -40,7 +40,7 @@ import { ensureRubricReviewsSchema } from './host-rubric-reviews.js';
 import { ensureStageCSchema, getKvPref, resolveNamespaceStudentId, setKvPref } from './host-stagec-kv.js';
 import { ensureLectureEventSchema } from './lecture-event-routes.js';
 import { prepareLearningPack } from './learning-pack-export.js';
-import { createLearningPackZip } from './learning-pack-zip.js';
+import { createLearningPackZipAsync } from './learning-pack-zip.js';
 import { readPracticeFeedbackSettings } from './ordering-review-policy.js';
 import { mountPortalDeviceInkRoutes } from './portal-device-ink-routes.js';
 import { mountTeacherSharedRoutes } from './shared-content-routes.js';
@@ -82,6 +82,9 @@ type MountTeacherPortalDeps = {
   readonly media: HostMediaService;
   readonly courseLearning: () => CourseLearningService;
   readonly cognitiveStore?: SqliteCognitiveStore;
+  readonly ensurePrincipalsBound?: (
+    bindings: readonly { readonly namespaceId: NamespaceId; readonly principalId: PrincipalId }[],
+  ) => Promise<void>;
   readonly readJsonBounded: (
     req: Request,
   ) => Promise<
@@ -594,7 +597,16 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     return c.json({ ok: true, data: null });
   });
 
-  mountTeacherRosterRoutes({ app, getDb, handle, sessionStore, clock, readJsonBounded, requireTeacher });
+  mountTeacherRosterRoutes({
+    app,
+    getDb,
+    handle,
+    sessionStore,
+    clock,
+    readJsonBounded,
+    requireTeacher,
+    ...(deps.ensurePrincipalsBound === undefined ? {} : { ensurePrincipalsBound: deps.ensurePrincipalsBound }),
+  });
 
   app.get('/api/teacher/analytics/student/:id', async (c) => {
     const auth = requireTeacher(c);
@@ -692,6 +704,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   const prepareLearningPackRequest = async (
     request: Request,
     auth: { readonly namespaceId: NamespaceId; readonly principalId: PrincipalId },
+    mode: 'preview' | 'export',
   ) => {
     const parsed = await readValidatedJson(request, learningPackExportRequestSchema);
     if (!parsed.ok) {
@@ -714,13 +727,14 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       request: parsed.data,
       generatedAt: clock.nowIso(),
       blobDir,
+      mode,
     });
   };
 
   app.post('/api/teacher/export/learning-pack/preview', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const prepared = await prepareLearningPackRequest(c.req.raw, auth);
+    const prepared = await prepareLearningPackRequest(c.req.raw, auth, 'preview');
     if (!prepared.ok) return c.json({ ok: false, error: prepared.error.code, message: prepared.error.message }, prepared.error.status);
     return c.json({ ok: true, data: prepared.value.preview });
   });
@@ -728,7 +742,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   app.post('/api/teacher/export/learning-pack', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
-    const prepared = await prepareLearningPackRequest(c.req.raw, auth);
+    const prepared = await prepareLearningPackRequest(c.req.raw, auth, 'export');
     if (!prepared.ok) return c.json({ ok: false, error: prepared.error.code, message: prepared.error.message }, prepared.error.status);
     if (prepared.value.preview.overLimit) {
       return c.json(
@@ -736,7 +750,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
         413,
       );
     }
-    const zip = createLearningPackZip(prepared.value.files, prepared.value.generatedAt);
+    const zip = await createLearningPackZipAsync(prepared.value.files, prepared.value.generatedAt);
     c.header('Content-Type', 'application/zip');
     c.header('Content-Disposition', 'attachment; filename="ownclass-learning-pack.zip"');
     c.header('Content-Length', String(zip.byteLength));

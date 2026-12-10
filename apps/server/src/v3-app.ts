@@ -2,12 +2,14 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { KERNEL_ID_PATTERN, type ActorContext, type Clock } from '@learning-kernel/core';
+import { KERNEL_ID_PATTERN, type ActorContext, type Clock, type NamespaceId, type PrincipalId } from '@learning-kernel/core';
 import { sqliteFilePath, WriteQueueBusyError } from '@learning-kernel/runtime';
 import { SqliteAuthorityStore } from '@ownclass/authority-store';
 import {
   resolveActorFromCookies,
   RestartableOwnClassKernel,
+  STUDENT_SESSION_COOKIE,
+  TEACHER_SESSION_COOKIE,
   type OwnClassRole,
 } from '@ownclass/plugins';
 import { ensureAdvancedSchema, mountAdvancedPortalRoutes } from './advanced-portal-routes.js';
@@ -17,10 +19,10 @@ import { AttemptReviewService, mountAttemptReviewRoutes } from './attempt-review
 import { mountCognitiveAnnotationRoutes } from './cognitive-annotation-routes.js';
 import { CourseLearningError } from './course-learning-service.js';
 import { FormalAiTaskService } from './formal-ai-task-service.js';
-import { BackupError, HostBackupService } from './host-backup-service.js';
+import { BackupError, HostBackupService, type StagedHostSnapshot } from './host-backup-service.js';
 import { mountHostBackupRoutes } from './host-backup-routes.js';
 import { HostBlobErasure } from './host-blob-erasure.js';
-import { getSecretMaterialForBackup } from './host-crypto-primitives.js';
+import { getSecretMaterialForBackup, readCookieValue } from './host-crypto-primitives.js';
 import { HostMediaService, mountHostMediaRoutes } from './host-media-service.js';
 import { HostMemoService } from './host-memo-service.js';
 import { HostMemoDurabilityStore } from './host-memo-store.js';
@@ -44,6 +46,7 @@ import {
   authorityStorePathForDatabase,
   createMultiKernelCoordinator,
   type MultiKernelHostBundle,
+  type PrincipalBindingTarget,
 } from './multikernel-coordinator.js';
 import { mountOriginalPortalShellRoutes } from './portal-compat-routes.js';
 import { mountProductionWeb } from './production-web.js';
@@ -65,6 +68,31 @@ type CreateV3ServerOptions = {
   readonly clock?: Clock;
   readonly adminPrincipalIds?: readonly string[];
 };
+
+type MaintenanceMode = 'none' | 'backup-fence' | 'backup-packaging' | 'full-fence';
+
+function waitForCountZero(
+  readCount: () => number,
+  waiters: Set<() => void>,
+  timeoutMs: number,
+  onTimeout?: () => Error,
+): Promise<void> {
+  if (readCount() <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const finish = () => {
+      if (readCount() > 0) return;
+      clearTimeout(timer);
+      waiters.delete(finish);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      waiters.delete(finish);
+      if (onTimeout) reject(onTimeout());
+      else resolve();
+    }, timeoutMs);
+    waiters.add(finish);
+  });
+}
 
 export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   const rawClock = options.clock;
@@ -116,36 +144,121 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   handle = new RestartableOwnClassKernel({ databasePath: databaseConnection, blobDir: options.blobDir, clock, sessionStore: sessionStoreProxy });
   sessionStore = new SqliteSessionStore(() => handle.app.kernel.store.db);
 
-  let maintenanceBusy = false;
+  let maintenanceMode: MaintenanceMode = 'none';
+  let activePackagingPromise: Promise<unknown> | null = null;
+  let activeMaintenancePromise: Promise<unknown> | null = null;
+  let restoreWaiting = false;
+  let shuttingDown = false;
+  let closed = false;
+  let gracefulClosePromise: Promise<void> | null = null;
   let aiWorker: AiTaskWorker | undefined;
-  const isMaintenanceBusy = () => maintenanceBusy || multiKernel.recoveryCoordinator.isWritesPaused();
+
+  const isRecoveryPaused = () => multiKernel.recoveryCoordinator.isWritesPaused();
+  const isReadFenced = () => shuttingDown || maintenanceMode === 'full-fence' || isRecoveryPaused();
+  const isWriteFenced = () =>
+    shuttingDown || maintenanceMode === 'backup-fence' || maintenanceMode === 'full-fence' || isRecoveryPaused();
+  const isBackupBusy = () => shuttingDown || maintenanceMode !== 'none' || restoreWaiting || isRecoveryPaused();
+  const isRestoreBusy = () =>
+    shuttingDown ||
+    maintenanceMode === 'backup-fence' ||
+    maintenanceMode === 'full-fence' ||
+    restoreWaiting ||
+    isRecoveryPaused();
+
   let activeRequests = 0;
+  let activeWriteRequests = 0;
+  let activeBackupRouteRequests = 0;
   let backupTimer: ReturnType<typeof setInterval> | undefined;
-  const drained = new Set<() => void>();
-  const withMaintenance = async <T>(fn: () => T | Promise<T>): Promise<T> => {
-    if (isMaintenanceBusy()) throw new BackupError('BACKUP_RESTORE_FAILED', '维护操作正在进行。', 409);
-    maintenanceBusy = true;
-    aiWorker?.interrupt();
+  const allDrained = new Set<() => void>();
+  const writesDrained = new Set<() => void>();
+  const backupRoutesDrained = new Set<() => void>();
+
+  const trackMaintenancePromise = async <T>(work: () => Promise<T>): Promise<T> => {
+    const p = work();
+    activeMaintenancePromise = p.then(
+      () => undefined,
+      () => undefined,
+    );
     try {
-      if (activeRequests > 0) {
-        await new Promise<void>((resolve, reject) => {
-          const finish = () => {
-            clearTimeout(timer);
-            drained.delete(finish);
-            resolve();
-          };
-          const timer = setTimeout(() => {
-            drained.delete(finish);
-            reject(new BackupError('BACKUP_RESTORE_FAILED', '仍有请求执行中，本次备份未开始。', 409));
-          }, 10_000);
-          drained.add(finish);
-        });
-      }
-      return await fn();
+      return await p;
     } finally {
-      maintenanceBusy = multiKernel.recoveryCoordinator.isWritesPaused();
-      aiWorker?.wake();
+      if (activeMaintenancePromise !== null) activeMaintenancePromise = null;
     }
+  };
+
+  const runFencedBackup = async (prepareInFence?: () => void) => {
+    if (isBackupBusy()) throw new BackupError('BACKUP_RESTORE_FAILED', '维护操作正在进行。', 409);
+    return trackMaintenancePromise(async () => {
+      maintenanceMode = 'backup-fence';
+      let staged: StagedHostSnapshot;
+      try {
+        aiWorker?.interrupt();
+        await aiWorker?.waitForIdle(5_000);
+        await waitForCountZero(
+          () => activeWriteRequests,
+          writesDrained,
+          10_000,
+          () => new BackupError('BACKUP_RESTORE_FAILED', '仍有请求执行中，本次备份未开始。', 409),
+        );
+        await handle.app.kernel.engine._withWriteLock('__backup_fence__', () => {});
+        prepareInFence?.();
+        staged = backupService.stageSnapshot();
+      } catch (error) {
+        maintenanceMode = 'none';
+        if (!shuttingDown && !isRecoveryPaused()) aiWorker?.wake();
+        throw error;
+      }
+
+      maintenanceMode = 'backup-packaging';
+      if (!shuttingDown && !isRecoveryPaused()) aiWorker?.wake();
+
+      const packaging = backupService.finalizeStagedSnapshot(staged);
+      activePackagingPromise = packaging.then(
+        () => undefined,
+        () => undefined,
+      );
+      try {
+        return await packaging;
+      } finally {
+        activePackagingPromise = null;
+        if (maintenanceMode === 'backup-packaging') {
+          maintenanceMode = 'none';
+        }
+      }
+    });
+  };
+
+  const withFullMaintenance = async <T>(fn: () => T | Promise<T>): Promise<T> => {
+    if (isRestoreBusy()) throw new BackupError('BACKUP_RESTORE_FAILED', '维护操作正在进行。', 409);
+    if (activePackagingPromise) {
+      restoreWaiting = true;
+      try {
+        await activePackagingPromise;
+      } finally {
+        restoreWaiting = false;
+      }
+      if (isRestoreBusy() || maintenanceMode !== 'none') {
+        throw new BackupError('BACKUP_RESTORE_FAILED', '维护操作正在进行。', 409);
+      }
+    }
+    return trackMaintenancePromise(async () => {
+      maintenanceMode = 'full-fence';
+      aiWorker?.interrupt();
+      try {
+        await aiWorker?.waitForIdle(5_000);
+        await waitForCountZero(
+          () => activeRequests,
+          allDrained,
+          10_000,
+          () => new BackupError('BACKUP_RESTORE_FAILED', '仍有请求执行中，本次备份未开始。', 409),
+        );
+        await handle.app.kernel.engine._withWriteLock('__restore_fence__', () => {});
+        return await fn();
+      } finally {
+        maintenanceMode = 'none';
+        if (!shuttingDown && !isRecoveryPaused()) aiWorker?.wake();
+      }
+    });
   };
 
   const app = new Hono();
@@ -261,31 +374,67 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   const isSystemAdmin = (actor: ActorContext): boolean =>
     actor.hostMeta?.['role'] === 'teacher' && isAdminPrincipal(actor.principalId);
 
-  app.get('/api/health', (c) =>
-    c.json({ ok: true, version: '3.0.0-kernel-v2.7', openGeneration: handle.openGeneration }),
-  );
+  app.get('/api/health', (c) => {
+    if (shuttingDown) {
+      return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Server shutting down.', retryable: true } }, 503);
+    }
+    return c.json({ ok: true, version: '3.0.0-kernel-v2.7', openGeneration: handle.openGeneration });
+  });
+
+  const prebindAuthenticatedWriteCookies = (cookieHeader: string | undefined): Promise<void> | undefined => {
+    if (!cookieHeader) return undefined;
+    const nowIso = clock.nowIso();
+    const targets: PrincipalBindingTarget[] = [];
+    for (const cookieName of [TEACHER_SESSION_COOKIE, STUDENT_SESSION_COOKIE]) {
+      const token = readCookieValue(cookieHeader, cookieName);
+      if (!token) continue;
+      const sess = sessionStore.findByToken(token, nowIso);
+      if (!sess) continue;
+      const namespaceId = sess.namespaceId as NamespaceId;
+      const principalId = sess.subjectId as PrincipalId;
+      if (handle.app.kernel.engine.getPrincipalOpaqueId(namespaceId, principalId) === undefined) {
+        targets.push({ namespaceId, principalId });
+      }
+    }
+    return targets.length > 0 ? multiKernel.ensurePrincipalsBound(targets) : undefined;
+  };
 
   app.use('*', async (c, next) => {
     const pathname = new URL(c.req.url).pathname;
-    if (
-      (!pathname.startsWith('/api/') && !pathname.startsWith('/mcp')) ||
-      pathname === '/api/health' ||
-      pathname.startsWith('/api/teacher/backup/')
-    ) {
+    if ((!pathname.startsWith('/api/') && !pathname.startsWith('/mcp')) || pathname === '/api/health') {
       return next();
     }
-    if (isMaintenanceBusy()) {
+    if (shuttingDown) {
+      return c.json(
+        { ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Server shutting down.', retryable: true } },
+        503,
+      );
+    }
+    if (pathname.startsWith('/api/teacher/backup/')) {
+      return next();
+    }
+    const isReadOnlyMethod = c.req.method === 'GET' || c.req.method === 'HEAD' || c.req.method === 'OPTIONS';
+    if (isReadOnlyMethod ? isReadFenced() : isWriteFenced()) {
       return c.json(
         { ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Maintenance in progress.', retryable: true } },
         503,
       );
     }
     activeRequests += 1;
+    if (!isReadOnlyMethod) activeWriteRequests += 1;
     try {
+      if (!isReadOnlyMethod) {
+        const prebind = prebindAuthenticatedWriteCookies(c.req.header('cookie'));
+        if (prebind) await prebind;
+      }
       return await next();
     } finally {
+      if (!isReadOnlyMethod) {
+        activeWriteRequests -= 1;
+        if (activeWriteRequests === 0) for (const finish of writesDrained) finish();
+      }
       activeRequests -= 1;
-      if (activeRequests === 0) for (const finish of drained) finish();
+      if (activeRequests === 0) for (const finish of allDrained) finish();
     }
   });
 
@@ -327,10 +476,15 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     memoDurability.reconcileBusinessDb(db, mode !== 'restore');
   }
 
-  function reinitializeHostAfterRestore(reason: 'restore' | 'rollback' = 'restore'): void {
-    initializeCoreHostSchemas(reason);
-    courseLearning.ensureSchema();
-    imports.ensureSchema();
+  function reinitializeHostAfterRestore(reason: 'restore' | 'rollback' | 'finalized' = 'finalized'): void {
+    if (reason !== 'finalized') {
+      initializeCoreHostSchemas(reason);
+      courseLearning.ensureSchema();
+      imports.ensureSchema();
+    }
+    if (reason !== 'restore') {
+      multiKernel.ensureHostPrincipalsBound();
+    }
   }
 
   const blobErasure = new HostBlobErasure(handle, options.blobDir, memoDurability, () => multiKernel.authorityStore);
@@ -401,7 +555,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
 
   mountOriginalPortalShellRoutes({
     app, getDb: () => handle.app.kernel.store.db, sessionStore, clock, adminPrincipalIds: adminSet,
-    isAdminPrincipal, readJsonBounded,
+    isAdminPrincipal, ensurePrincipalsBound: multiKernel.ensurePrincipalsBound, readJsonBounded,
   });
 
   const media = new HostMediaService(options.blobDir);
@@ -419,6 +573,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     clock,
     readJsonBounded,
     cognitiveStore: multiKernel.cognitiveStore,
+    ensurePrincipalsBound: multiKernel.ensurePrincipalsBound,
   });
 
   async function authorizeLearningRun(actor: ActorContext, runId: string, commandKind?: string, manualGrade = false) {
@@ -451,7 +606,15 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     authorizeLearningRead,
     courseLearning: () => courseLearning,
   });
-  mountMemoMediaRoutes({ app, service: memoMedia, memos, sessionStore, clock, isMaintenanceBusy });
+  mountMemoMediaRoutes({
+    app,
+    service: memoMedia,
+    memos,
+    sessionStore,
+    clock,
+    isMaintenanceBusy: isWriteFenced,
+    isReadFenced,
+  });
   const formalAiTasks = new FormalAiTaskService({
     getDb: () => handle.app.kernel.store.db, handle, clock, cognitiveStore: multiKernel.cognitiveStore,
     authorityStore: multiKernel.authorityStore, resolveActorOpaqueId: multiKernel.resolveActorOpaqueId,
@@ -489,6 +652,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     cognitiveStore: multiKernel.cognitiveStore,
     authorityStore: multiKernel.authorityStore,
     resolveActorOpaqueId: multiKernel.resolveActorOpaqueId,
+    ensurePrincipalsBound: multiKernel.ensurePrincipalsBound,
     wakeAiWorker: () => aiWorker?.wake(),
   });
 
@@ -516,11 +680,11 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   });
   mountKernelRuntimeRoutes({
     app, handle, multiKernel, clock, assignments, courseLearning, wrongPractice,
-    isMaintenanceBusy, authorizeLearningRun, resolvePortalAndActor, readJsonBounded,
+    isMaintenanceBusy: isWriteFenced, isReadFenced, authorizeLearningRun, resolvePortalAndActor, readJsonBounded,
   });
   aiWorker = new AiTaskWorker({
     getDb: () => handle.app.kernel.store.db, cognitiveStore: multiKernel.cognitiveStore,
-    formal: formalAiTasks, clock, isMaintenanceBusy,
+    formal: formalAiTasks, clock, isMaintenanceBusy: isWriteFenced,
   });
   const attemptReviews = new AttemptReviewService({
     getDb: () => handle.app.kernel.store.db, handle, clock, cognitiveStore: multiKernel.cognitiveStore,
@@ -545,9 +709,10 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     clock,
     blobDir: options.blobDir,
     authorizeLearningRead,
-    isMaintenanceBusy,
+    isMaintenanceBusy: isWriteFenced,
     cognitiveStore: multiKernel.cognitiveStore,
     resolveActorOpaqueId: multiKernel.resolveActorOpaqueId,
+    ensureActorOpaqueId: multiKernel.ensureActorOpaqueId,
   });
 
   const backupService = new HostBackupService({
@@ -567,20 +732,68 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     resolveActor: (c) =>
       resolveActorFromCookies({ cookieHeader: c.req.header('cookie'), portal: 'teacher', sessions: sessionStoreProxy, nowIso: clock.nowIso() }),
     isOperator: isSystemAdmin,
-    withMaintenance,
-    isMaintenanceBusy,
+    runFencedBackup,
+    withFullMaintenance,
+    isBackupBusy,
+    isRestoreBusy,
+    onRouteEnter: () => {
+      activeBackupRouteRequests += 1;
+    },
+    onRouteLeave: () => {
+      activeBackupRouteRequests -= 1;
+      if (activeBackupRouteRequests === 0) for (const finish of backupRoutesDrained) finish();
+    },
     secret: getSecretMaterialForBackup,
   });
 
   mountSpecDocumentRoutes(app);
   if (options.webRoot) mountProductionWeb(app, options.webRoot);
   try {
-    if (!multiKernel.recoveryCoordinator.isWritesPaused()) multiKernel.replayAcceptedErasures();
+    if (!multiKernel.recoveryCoordinator.isWritesPaused()) {
+      multiKernel.replayAcceptedErasures();
+      multiKernel.ensureHostPrincipalsBound();
+    }
   } catch (error) {
     multiKernel.close();
     memoDurability.close();
     handle.close();
     throw error;
+  }
+
+  function checkpointAllOpenDatabases(): void {
+    const checkpointDb = (db: { readonly open?: boolean; pragma: (sql: string) => unknown } | undefined) => {
+      try {
+        if (db?.open !== false) db?.pragma('wal_checkpoint(TRUNCATE)');
+      } catch {
+        // Ignore in-memory or already-closed handles during teardown.
+      }
+    };
+    checkpointDb(multiKernel.cognitiveStore.getDb());
+    checkpointDb(multiKernel.annotationStore.getDb());
+    try {
+      multiKernel.authorityStore.checkpointWal();
+    } catch {
+      // Ignore if already closed.
+    }
+    try {
+      checkpointDb(handle.app.kernel.store.db);
+    } catch {
+      // Ignore if kernel is mid-restore or closed.
+    }
+  }
+
+  function closeHandlesSync(): void {
+    if (closed) return;
+    closed = true;
+    shuttingDown = true;
+    aiWorker?.close();
+    if (backupTimer) {
+      clearInterval(backupTimer);
+      backupTimer = undefined;
+    }
+    memoDurability.close();
+    multiKernel.close();
+    handle.close();
   }
 
   return {
@@ -592,11 +805,13 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     annotationStore: multiKernel.annotationStore,
     cognitiveStore: multiKernel.cognitiveStore,
     recoveryCoordinator: multiKernel.recoveryCoordinator,
+    ensureHostPrincipalsBound: () => multiKernel.ensureHostPrincipalsBound(),
     async startAutomaticBackups() {
-      if (backupTimer) return;
+      if (backupTimer || shuttingDown || closed) return;
       const takeBackup = async () => {
+        if (shuttingDown || closed) return;
         try {
-          await withMaintenance(() => backupService.snapshot());
+          await runFencedBackup();
         } catch (error) {
           const parsed = z.object({ code: z.string() }).safeParse(error);
           const storageUnavailable =
@@ -606,17 +821,41 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         }
       };
       await takeBackup();
+      if (shuttingDown || closed) return;
       backupTimer = setInterval(() => {
         void takeBackup().catch(() => process.stderr.write('Automatic backup failed; inspect storage and recovery state.\n'));
       }, 24 * 60 * 60 * 1000);
       backupTimer.unref();
     },
+    async gracefulClose(): Promise<void> {
+      if (closed) return;
+      if (gracefulClosePromise) return gracefulClosePromise;
+      gracefulClosePromise = (async () => {
+        shuttingDown = true;
+        if (backupTimer) {
+          clearInterval(backupTimer);
+          backupTimer = undefined;
+        }
+        aiWorker?.stopAccepting();
+        await aiWorker?.waitForIdle(5_000);
+        await waitForCountZero(() => activeRequests, allDrained, 12_000);
+        await waitForCountZero(() => activeBackupRouteRequests, backupRoutesDrained, 12_000);
+        if (activeMaintenancePromise) await activeMaintenancePromise;
+        if (activePackagingPromise) await activePackagingPromise;
+        try {
+          await handle.app.kernel.engine._withWriteLock('__graceful_close__', () => {});
+        } catch {
+          // Ignore if kernel handle was already closed.
+        }
+        if (!closed) {
+          checkpointAllOpenDatabases();
+          closeHandlesSync();
+        }
+      })();
+      return gracefulClosePromise;
+    },
     close() {
-      aiWorker?.close();
-      if (backupTimer) clearInterval(backupTimer);
-      memoDurability.close();
-      multiKernel.close();
-      handle.close();
+      closeHandlesSync();
     },
   };
 }

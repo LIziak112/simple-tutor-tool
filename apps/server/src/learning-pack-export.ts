@@ -12,22 +12,22 @@ import { ensureStageCSchema } from './host-stagec-kv.js';
 import { submittedInkRefs } from './host-submitted-evidence.js';
 import type { LearningPackZipEntry } from './learning-pack-zip.js';
 import {
-  collectInkFiles, projectedDelivery, readInkEvidenceAsset, sameArtifactIdentity, type InkEvidenceAsset,
+  collectInkFiles, collectMediaPackFiles, projectedDelivery, readInkEvidenceAsset,
+  rewriteAndCollectMarkdownMedia, sameArtifactIdentity, type AssetCollectionOptions, type InkEvidenceAsset,
 } from './learning-pack-ink-assets.js';
 import {
   hasUnreconstructableJointEvaluation, parseLecture, projectAttempt, resolveSubmittedArtifactRef,
 } from './learning-pack-projections.js';
-import { buildSummary, renderSummaryMarkdown, serializeLearningPack } from './learning-pack-renderers.js';
+import { buildSummary, renderQuestion, renderSummaryMarkdown, serializeLearningPack } from './learning-pack-renderers.js';
 import {
-  assignmentRowSchema, courseRowSchema, failure, hostLearningAttemptRowSchema, jsonFile,
-  kvPrefRowSchema, lectureRowSchema, parseJson, studentIdRowSchema, studentMetaSchema, studentRowSchema,
-  uniqueInOrder, unitRowSchema, utf8,
-  type AssignmentProjection, type AttemptProjection, type HostLearningAttempt, type LearningPackFailure,
-  type LearningPackFailureResult, type LearningPackPreparationResult, type PackFile,
-  type PreparedLearningPack, type QuestionProjection, type ResponseProjection, type Snapshot,
-  type SnapshotFact, type SnapshotRun, type StudentProjection,
+  assignmentRowSchema, chargeLearningPackBudget, courseRowSchema, failure, hostLearningAttemptRowSchema, jsonFile,
+  kvPrefRowSchema, lectureRowSchema, OVER_LIMIT_HINT, packFileBytes, parseJson, studentIdRowSchema,
+  studentMetaSchema, studentRowSchema, uniqueInOrder, unitRowSchema, utf8,
+  type AssignmentProjection, type AttemptProjection, type HostLearningAttempt, type LearningPackBuildMode,
+  type LearningPackByteBudget, type LearningPackFailureResult, type LearningPackPreparationResult,
+  type MissingPackAsset, type PackFile, type PreparedLearningPack, type QuestionProjection,
+  type ResponseProjection, type Snapshot, type SnapshotFact, type SnapshotRun, type StudentProjection,
 } from './learning-pack-types.js';
-
 
 type StepResult<T> = { readonly ok: true; readonly value: T } | LearningPackFailureResult;
 
@@ -238,8 +238,8 @@ function buildFrozenEvidence(evidenceRef: string, r: ResponseProjection, ref: Ar
       artifactRef: { schemaVersion, artifactId, revision, driverId, driverVersion, contentHash, mimeType },
       images: [{ file: filePath, spec: 'analysis', pageIndex: 0, crop: { x: 0, y: 0, width: 1000, height: asset.logicalHeight }, pixelWidth: asset.pixelWidth, pixelHeight: asset.pixelHeight, state: 'ready' }],
     },
-    image: { file: filePath, ref: evidenceRef, phase: 'scratch' as const, pageIndex: 0, state: 'ready' as const, bytes: asset.png.byteLength },
-    file: { path: filePath, bytes: asset.png, kind: 'evidence' as const, refs: [evidenceRef, r.question.ref] },
+    image: { file: filePath, ref: evidenceRef, phase: 'scratch' as const, pageIndex: 0, state: 'ready' as const, bytes: asset.byteLength },
+    file: { path: filePath, bytes: asset.png, estimatedBytes: asset.byteLength, kind: 'evidence' as const, refs: [evidenceRef, r.question.ref] },
   };
 }
 
@@ -249,7 +249,7 @@ function collectResponseEvidence(
   view: ProjectedView,
   runId: string,
   r: ResponseProjection,
-  ctx: { readonly evidenceRef: string; readonly blobDir: string },
+  ctx: { readonly evidenceRef: string; readonly blobDir: string; readonly assetOptions?: AssetCollectionOptions },
 ) {
   r.evidenceRefs = [ctx.evidenceRef];
   const delivery = projectedDelivery(view, r.question.nodeId, r.deliveryId);
@@ -266,8 +266,8 @@ function collectResponseEvidence(
   if (!sameArtifactIdentity(projectedRef, r.artifactRef)) {
     return failure(400, 'VALIDATION_ERROR', `作答 ${runId} 的历史 ArtifactRef 与授权投影不一致，已拒绝导出 evidence。`);
   }
-  const asset = readInkEvidenceAsset(ctx.blobDir, projectedRef);
-  if (!asset.ok) return failure(400, 'VALIDATION_ERROR', asset.message);
+  const asset = readInkEvidenceAsset(ctx.blobDir, projectedRef, ctx.assetOptions);
+  if (!asset.ok) return asset;
   return { ok: true as const, value: buildFrozenEvidence(ctx.evidenceRef, r, projectedRef, asset.value) };
 }
 
@@ -277,6 +277,7 @@ async function collectEvidenceArtifacts(
   actor: ActorContext,
   blobDir: string,
   attempts: readonly AttemptProjection[],
+  assetOptions?: AssetCollectionOptions,
 ) {
   const items: Array<Record<string, unknown>> = [];
   const images: LearningPackPreviewData['evidenceImages'] = [];
@@ -291,6 +292,7 @@ async function collectEvidenceArtifacts(
       const res = collectResponseEvidence(db, namespaceId, bootstrap.value.view, runId, r, {
         evidenceRef: `e${String(index).padStart(3, '0')}`,
         blobDir,
+        ...(assetOptions === undefined ? {} : { assetOptions }),
       });
       if (!res.ok) return res;
       items.push(res.value.item);
@@ -303,6 +305,72 @@ async function collectEvidenceArtifacts(
   return { ok: true as const, value: { items, images, files } };
 }
 
+function recordMediaRefs(target: Map<string, Set<string>>, paths: ReadonlySet<string>, ref: string): void {
+  for (const p of paths) {
+    let refs = target.get(p);
+    if (!refs) {
+      refs = new Set<string>();
+      target.set(p, refs);
+    }
+    refs.add(ref);
+  }
+}
+
+function normalizeAnswerValueMedia(value: unknown, paths: Set<string>): unknown {
+  if (typeof value === 'string') return rewriteAndCollectMarkdownMedia(value, paths);
+  if (Array.isArray(value)) return value.map((item) => normalizeAnswerValueMedia(item, paths));
+  return value;
+}
+
+function scanAndNormalizeExportMarkdown(
+  questions: readonly QuestionProjection[],
+  questionLevel: LearningPackExportRequest['modules']['questions'],
+  lectureItems: readonly Record<string, unknown>[],
+): { readonly refsByMediaPath: Map<string, Set<string>>; readonly pathsByQuestion: Map<QuestionProjection, string[]> } {
+  const refsByMediaPath = new Map<string, Set<string>>();
+  const pathsByQuestion = new Map<QuestionProjection, string[]>();
+
+  if (questionLevel !== undefined) {
+    for (const q of questions) {
+      const rendered = renderQuestion(q, questionLevel);
+      const qPaths = new Set<string>();
+      if (typeof rendered['stemMd'] === 'string') {
+        rendered['stemMd'] = rewriteAndCollectMarkdownMedia(rendered['stemMd'], qPaths);
+      }
+      if (Array.isArray(rendered['options'])) {
+        rendered['options'] = rendered['options'].map((opt) =>
+          typeof opt === 'string' ? rewriteAndCollectMarkdownMedia(opt, qPaths) : opt,
+        );
+      }
+      if (rendered['answers'] !== undefined) {
+        rendered['answers'] = normalizeAnswerValueMedia(rendered['answers'], qPaths);
+      }
+      if (typeof rendered['solutionMd'] === 'string') {
+        rendered['solutionMd'] = rewriteAndCollectMarkdownMedia(rendered['solutionMd'], qPaths);
+      }
+      q.renderedOverride = rendered;
+      pathsByQuestion.set(q, [...qPaths]);
+      recordMediaRefs(refsByMediaPath, qPaths, q.ref);
+    }
+  }
+
+  for (const lecture of lectureItems) {
+    const lectureId = typeof lecture['lectureId'] === 'string' ? lecture['lectureId'] : 'lecture';
+    const sections = lecture['sections'];
+    if (!Array.isArray(sections)) continue;
+    const lPaths = new Set<string>();
+    for (const section of sections) {
+      if (typeof section === 'object' && section !== null && typeof (section as Record<string, unknown>)['markdown'] === 'string') {
+        const rec = section as Record<string, unknown>;
+        rec['markdown'] = rewriteAndCollectMarkdownMedia(rec['markdown'] as string, lPaths);
+      }
+    }
+    recordMediaRefs(refsByMediaPath, lPaths, lectureId);
+  }
+
+  return { refsByMediaPath, pathsByQuestion };
+}
+
 function loadLectureItems(db: Database.Database, namespaceId: NamespaceId, picks: LearningPackExportRequest['modules']['lectures']): StepResult<readonly Record<string, unknown>[]> {
   const items: Array<Record<string, unknown>> = [];
   for (const pick of picks) {
@@ -312,7 +380,12 @@ function loadLectureItems(db: Database.Database, namespaceId: NamespaceId, picks
     if (!row.success) return failure(404, 'LECTURE_NOT_FOUND', '讲义不存在、已删除或不属于当前教师。');
     const parsed = parseLecture(row.data.markdown);
     const selected = new Set(uniqueInOrder(pick.sectionIndexes.map(String)).map(Number));
-    items.push({ lectureId: row.data.id, title: row.data.title, outline: parsed.outline, sections: parsed.sections.filter((s) => selected.has(s.headingIndex)) });
+    items.push({
+      lectureId: row.data.id,
+      title: row.data.title,
+      outline: parsed.outline,
+      sections: parsed.sections.filter((s) => selected.has(s.headingIndex)).map((s) => ({ ...s })),
+    });
   }
   return { ok: true, value: items };
 }
@@ -321,46 +394,66 @@ function assemblePackFiles(input: {
   readonly ctx: ExportContext; readonly attempts: readonly AttemptProjection[]; readonly questions: readonly QuestionProjection[];
   readonly lectureItems: readonly Record<string, unknown>[]; readonly evidenceItems: readonly Record<string, unknown>[];
   readonly evidenceImages: LearningPackPreviewData['evidenceImages']; readonly extraFiles: readonly PackFile[];
-}): PreparedLearningPack {
-  const { ctx, attempts, questions, lectureItems, evidenceItems, evidenceImages, extraFiles } = input;
+  readonly missingAssets: readonly MissingPackAsset[]; readonly budget?: LearningPackByteBudget;
+}): StepResult<PreparedLearningPack> {
+  const { ctx, attempts, questions, lectureItems, evidenceItems, evidenceImages, extraFiles, missingAssets, budget } = input;
   const { request, selectedStudents, generatedAt, asOf, from } = ctx;
   const summary = buildSummary(selectedStudents, attempts);
   const goalSlotKey = learningPackGoalPromptSlotKeyOf(request.goal);
   const goalSlot = buildAiPromptSettings(ctx.db, ctx.namespaceId, '__ns__', 'teacher').slots.find((s) => s.key === goalSlotKey);
+  const hasMedia = extraFiles.some((f) => f.kind === 'media');
   const prompt = renderLearningPackPrompt({
     goal: request.goal, lectures: request.modules.lectures.length > 0, questionLevel: request.modules.questions ?? null,
     responses: request.modules.responses, summaries: request.modules.summaries, ink: request.modules.ink,
     traces: request.modules.traces, evidence: request.modules.evidence, evidencePhases: request.modules.evidencePhases,
+    media: hasMedia,
     anonymized: request.privacy.anonymize,
     ...(goalSlot?.isCustom ? { goalInstructionOverrideMd: goalSlot.body } : {}),
     ...(request.customPrompt === undefined ? {} : { customPrompt: request.customPrompt }),
   });
   const summaryMd = renderSummaryMarkdown({ request, students: selectedStudents, summary, attempts, asOf });
   const schemaJson = request.packVersion === 2 ? learningPackV2JsonSchema() : learningPackJsonSchema();
-  const commonFiles: PackFile[] = [
+  const textMetadataFiles: PackFile[] = [
     { path: 'summary.md', bytes: utf8(summaryMd), kind: 'summary', refs: [] },
     { path: 'prompt.md', bytes: utf8(prompt), kind: 'prompt', refs: [] },
     { path: 'schema.json', bytes: jsonFile(schemaJson), kind: 'schema', refs: [] },
     ...(request.privacy.anonymize
       ? [{ path: '映射.txt', bytes: utf8(`${selectedStudents.map((s) => `${s.name} ↔ ${s.realName}`).join('\n')}\n`), kind: 'mapping' as const, refs: [] }]
       : []),
-    ...extraFiles,
   ];
+  const commonFiles: PackFile[] = [...textMetadataFiles, ...extraFiles];
   const pack = serializeLearningPack({
-    request, generatedAt, from, asOf, students: selectedStudents, attempts, questions, lectureItems, evidenceItems, commonFiles, summary,
+    request, generatedAt, from, asOf, students: selectedStudents, attempts, questions, lectureItems, evidenceItems, commonFiles, missingAssets, summary,
   });
+  const packBytes = jsonFile(pack);
+  const metadataBytes = packBytes.byteLength + textMetadataFiles.reduce((sum, f) => sum + f.bytes.byteLength, 0);
+  const overBudget = chargeLearningPackBudget(budget, metadataBytes);
+  if (overBudget) return overBudget;
+
   const files: LearningPackZipEntry[] = [
-    { path: 'pack.json', bytes: jsonFile(pack) },
+    { path: 'pack.json', bytes: packBytes },
     ...commonFiles.map(({ path: filePath, bytes }) => ({ path: filePath, bytes })),
   ];
-  const previewFiles = files.map((f) => ({ path: f.path, estimatedBytes: f.bytes.byteLength }));
+  const previewFiles = [
+    { path: 'pack.json', estimatedBytes: packBytes.byteLength },
+    ...commonFiles.map((f) => ({ path: f.path, estimatedBytes: packFileBytes(f) })),
+  ];
   const totalEstimatedBytes = previewFiles.reduce((sum, f) => sum + f.estimatedBytes, 0);
   const overLimit = totalEstimatedBytes > LEARNING_PACK_MAX_BYTES;
   return {
-    generatedAt, files,
-    preview: {
-      files: previewFiles, totalEstimatedBytes, limitBytes: LEARNING_PACK_MAX_BYTES, overLimit,
-      hint: overLimit ? '请减少学生数量、取消手写 PNG，或缩短时间范围后重试。' : null, asOf, evidenceImages,
+    ok: true,
+    value: {
+      generatedAt,
+      files,
+      preview: {
+        files: previewFiles,
+        totalEstimatedBytes,
+        limitBytes: LEARNING_PACK_MAX_BYTES,
+        overLimit,
+        hint: overLimit ? OVER_LIMIT_HINT : null,
+        asOf,
+        evidenceImages,
+      },
     },
   };
 }
@@ -369,7 +462,13 @@ export async function prepareLearningPack(input: {
   readonly handle: RestartableOwnClassKernel; readonly db: Database.Database; readonly actor: ActorContext;
   readonly namespaceId: NamespaceId; readonly request: LearningPackExportRequest;
   readonly generatedAt: string; readonly blobDir: string;
+  readonly mode?: LearningPackBuildMode;
 }): Promise<LearningPackPreparationResult> {
+  const mode: LearningPackBuildMode = input.mode ?? 'export';
+  const budget: LearningPackByteBudget | undefined =
+    mode === 'export' ? { usedBytes: 0, limitBytes: LEARNING_PACK_MAX_BYTES } : undefined;
+  const assetOptions: AssetCollectionOptions = { mode, ...(budget === undefined ? {} : { budget }) };
+
   const ctxResult = loadExportContext(input.db, input.namespaceId, input.request, input.generatedAt);
   if (!ctxResult.ok) return ctxResult;
   const ctx = ctxResult.value;
@@ -378,22 +477,57 @@ export async function prepareLearningPack(input: {
   const projected = collectAttemptsAndQuestions(ctx, snapshot);
   if (!projected.ok) return projected;
 
+  const lecturesResult = loadLectureItems(input.db, input.namespaceId, ctx.request.modules.lectures);
+  if (!lecturesResult.ok) return lecturesResult;
+
   const extraFiles: PackFile[] = [];
   if (ctx.request.modules.ink) {
-    const inkResult = collectInkFiles(projected.value.attempts, ctx.studentNameById, input.blobDir);
+    const inkResult = collectInkFiles(projected.value.attempts, ctx.studentNameById, input.blobDir, assetOptions);
     if (!inkResult.ok) return inkResult;
     extraFiles.push(...inkResult.value);
   }
   let evidenceItems: readonly Record<string, unknown>[] = [];
   let evidenceImages: LearningPackPreviewData['evidenceImages'] = [];
   if (ctx.request.modules.evidence) {
-    const evResult = await collectEvidenceArtifacts(input.handle, input.db, input.actor, input.blobDir, projected.value.attempts);
+    const evResult = await collectEvidenceArtifacts(
+      input.handle,
+      input.db,
+      input.actor,
+      input.blobDir,
+      projected.value.attempts,
+      assetOptions,
+    );
     if (!evResult.ok) return evResult;
     evidenceItems = evResult.value.items;
     evidenceImages = evResult.value.images;
     extraFiles.push(...evResult.value.files);
   }
-  const lecturesResult = loadLectureItems(input.db, input.namespaceId, ctx.request.modules.lectures);
-  if (!lecturesResult.ok) return lecturesResult;
-  return { ok: true, value: assemblePackFiles({ ctx, attempts: projected.value.attempts, questions: projected.value.questions, lectureItems: lecturesResult.value, evidenceItems, evidenceImages, extraFiles }) };
+
+  const { refsByMediaPath, pathsByQuestion } = scanAndNormalizeExportMarkdown(
+    projected.value.questions,
+    ctx.request.modules.questions,
+    lecturesResult.value,
+  );
+  let missingAssets: readonly MissingPackAsset[] = [];
+  if (refsByMediaPath.size > 0) {
+    const mediaResult = collectMediaPackFiles(input.blobDir, refsByMediaPath, assetOptions);
+    if (!mediaResult.ok) return mediaResult;
+    extraFiles.push(...mediaResult.value.files);
+    missingAssets = mediaResult.value.missing;
+    for (const [q, paths] of pathsByQuestion) {
+      q.media = paths.map((src) => ({ src, present: mediaResult.value.presentPaths.has(src) }));
+    }
+  }
+
+  return assemblePackFiles({
+    ctx,
+    attempts: projected.value.attempts,
+    questions: projected.value.questions,
+    lectureItems: lecturesResult.value,
+    evidenceItems,
+    evidenceImages,
+    extraFiles,
+    missingAssets,
+    ...(budget === undefined ? {} : { budget }),
+  });
 }

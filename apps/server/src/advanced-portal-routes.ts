@@ -44,6 +44,9 @@ type MountAdvancedPortalDeps = {
   readonly cognitiveStore: SqliteCognitiveStore;
   readonly authorityStore?: SqliteAuthorityStore;
   readonly resolveActorOpaqueId?: (actor: ActorContext) => ActorOpaqueId;
+  readonly ensurePrincipalsBound?: (
+    bindings: readonly { readonly namespaceId: NamespaceId; readonly principalId: PrincipalId }[],
+  ) => Promise<void>;
   readonly wakeAiWorker?: () => void;
 };
 
@@ -88,6 +91,7 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     clock,
     ...(deps.sharedDir === undefined ? {} : { sharedDir: deps.sharedDir }),
     adminPrincipalIds,
+    ...(deps.ensurePrincipalsBound === undefined ? {} : { ensurePrincipalsBound: deps.ensurePrincipalsBound }),
     readJsonBounded,
   });
 

@@ -150,6 +150,9 @@ type MountTeacherRosterDeps = {
     | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }
   >;
   readonly requireTeacher: (c: Context) => TeacherRosterAuth;
+  readonly ensurePrincipalsBound?: (
+    bindings: readonly { readonly namespaceId: NamespaceId; readonly principalId: PrincipalId }[],
+  ) => Promise<void>;
 };
 
 export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
@@ -345,6 +348,7 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
       })
       .immediate();
     if (!student) return c.json({ ok: false, error: 'LOGIN_NAME_TAKEN', message: '该学生登录名已被占用。' }, 409);
+    await deps.ensurePrincipalsBound?.([{ namespaceId: auth.namespaceId, principalId: studentId as PrincipalId }]);
     return c.json(
       {
         ok: true,

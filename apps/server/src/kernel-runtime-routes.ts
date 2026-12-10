@@ -316,6 +316,7 @@ type KernelRuntimeRouteDeps = {
   readonly courseLearning: CourseLearningService;
   readonly wrongPractice: WrongPracticeService;
   readonly isMaintenanceBusy: () => boolean;
+  readonly isReadFenced?: () => boolean;
   readonly authorizeLearningRun: (actor: ActorContext, runId: string, commandKind?: string, manualGrade?: boolean) => Promise<void>;
   readonly resolvePortalAndActor: (c: PortalHeaderReader) =>
     | { readonly ok: true; readonly actor: ActorContext }
@@ -331,6 +332,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     app, handle, multiKernel, clock, assignments, courseLearning, wrongPractice,
     isMaintenanceBusy, authorizeLearningRun, resolvePortalAndActor, readJsonBounded,
   } = deps;
+  const isReadFenced = deps.isReadFenced ?? isMaintenanceBusy;
 
   async function releasedHistoricalReview(
     actor: ActorContext,
@@ -587,7 +589,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
   });
 
   app.on(['GET', 'PUT'], '/api/kernel/runs/:runId/answer-drafts/:nodeId/:slotId', async (c) => {
-    if (isMaintenanceBusy()) return c.json({ ok: false, error: 'CAPABILITY_UNAVAILABLE' }, 503);
+    if (c.req.method === 'PUT' ? isMaintenanceBusy() : isReadFenced()) return c.json({ ok: false, error: 'CAPABILITY_UNAVAILABLE' }, 503);
     const auth = resolvePortalAndActor(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: auth.message }, auth.status);
     const { runId, nodeId, slotId } = c.req.param();
@@ -654,7 +656,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
   });
 
   app.on(['GET', 'PUT'], '/api/v3/scratch-drafts/:runId/:nodeId', async (c) => {
-    if (isMaintenanceBusy()) return c.json({ ok: false, error: 'CAPABILITY_UNAVAILABLE' }, 503);
+    if (c.req.method === 'PUT' ? isMaintenanceBusy() : isReadFenced()) return c.json({ ok: false, error: 'CAPABILITY_UNAVAILABLE' }, 503);
     const authentication = resolvePortalAndActor(c);
     if (!authentication.ok) return c.json({ ok: false, error: 'UNAUTHORIZED' }, authentication.status);
     const actor = authentication.actor;
@@ -671,7 +673,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     if (!isValidRunId(runId) || !KERNEL_ID_PATTERN.test(rawNode)) return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
     const body = writing ? await readJsonBounded(c.req.raw) : undefined;
     if (body && !body.ok) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: body.message }, body.status);
-    return handle.app.kernel.engine._withWriteLock(runId, async () => {
+    const handleScratch = async () => {
       const anchor = handle.app.kernel.engine.getRunAnchor(runId);
       if (!anchor || anchor.namespaceId !== actor.namespaceId || anchor.learnerId !== actor.principalId) {
         return c.json({ ok: false, error: 'UNAUTHORIZED' }, 403);
@@ -721,11 +723,12 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
         payloadSchemaVersion: 1, draft: write.data.document, nowMs,
       });
       return c.json({ ok: result.status === 'saved', value: result }, result.status === 'saved' ? 200 : 409);
-    });
+    };
+    return writing ? handle.app.kernel.engine._withWriteLock(runId, handleScratch) : handleScratch();
   });
 
   app.get('/api/kernel/runs/:runId/view', async (c) => {
-    if (isMaintenanceBusy()) return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Maintenance in progress.', retryable: true } }, 503);
+    if (isReadFenced()) return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Maintenance in progress.', retryable: true } }, 503);
     const auth = resolvePortalAndActor(c);
     if (!auth.ok) return c.json({ ok: false, error: { code: auth.status === 401 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED', message: auth.message, retryable: false } }, auth.status);
     const rawRunId = c.req.param('runId');
@@ -743,7 +746,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
   });
 
   app.get('/api/kernel/runs/:runId/bootstrap', async (c) => {
-    if (isMaintenanceBusy()) return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Maintenance in progress.', retryable: true } }, 503);
+    if (isReadFenced()) return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Maintenance in progress.', retryable: true } }, 503);
     const auth = resolvePortalAndActor(c);
     if (!auth.ok) return c.json({ ok: false, error: { code: auth.status === 401 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED', message: auth.message, retryable: false } }, auth.status);
     const rawRunId = c.req.param('runId');
@@ -839,7 +842,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
   });
 
   app.get('/api/kernel/artifacts/:driverId/:artifactId/:revision', async (c) => {
-    if (isMaintenanceBusy()) return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Maintenance in progress.', retryable: true } }, 503);
+    if (isReadFenced()) return c.json({ ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: 'Maintenance in progress.', retryable: true } }, 503);
     const auth = resolvePortalAndActor(c);
     if (!auth.ok) return c.json({ ok: false, error: { code: auth.status === 401 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED', message: auth.message, retryable: false } }, auth.status);
 

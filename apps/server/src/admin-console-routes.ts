@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
-import type { Clock, NamespaceId } from '@learning-kernel/core';
+import type { Clock, NamespaceId, PrincipalId } from '@learning-kernel/core';
 import {
   STUDENT_SESSION_COOKIE,
   TEACHER_SESSION_COOKIE,
@@ -85,6 +85,9 @@ type MountAdminConsoleDeps = {
   readonly clock: Clock;
   readonly sharedDir?: string;
   readonly adminPrincipalIds: ReadonlySet<string>;
+  readonly ensurePrincipalsBound?: (
+    bindings: readonly { readonly namespaceId: NamespaceId; readonly principalId: PrincipalId }[],
+  ) => Promise<void>;
   readonly readJsonBounded: (
     req: Request,
   ) => Promise<
@@ -243,25 +246,42 @@ export function mountAdminConsoleRoutes(deps: MountAdminConsoleDeps): void {
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '教师参数无效。' }, 400);
     const { loginName, password } = parsed.data;
     const db = getDb();
-    return db
-      .transaction(() => {
-        if (!requireAdmin(c)) return adminDenied(c);
-        if (db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(loginName)) return loginNameConflict(c);
+    const outcome = db
+      .transaction(
+        ():
+          | { readonly kind: 'denied' }
+          | { readonly kind: 'conflict' }
+          | {
+              readonly kind: 'created';
+              readonly accountId: string;
+              readonly namespaceId: string;
+              readonly teacher: ReturnType<typeof readTeacher>;
+              readonly initialPassword: string | null;
+            } => {
+          if (!requireAdmin(c)) return { kind: 'denied' };
+          if (db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(loginName)) return { kind: 'conflict' };
 
-        const accountId = crypto.randomUUID();
-        const namespaceId = `ns_${accountId.replace(/-/g, '').slice(0, 16)}`;
-        const effectivePassword = password ?? crypto.randomBytes(9).toString('base64url');
-        const initialPassword = password === undefined ? effectivePassword : null;
-        const salt = crypto.randomBytes(16).toString('hex');
-        const pwHash = hashHostPassword(effectivePassword, salt);
-        db.prepare(
-          `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
-           VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)`,
-        ).run(accountId, namespaceId, loginName, salt, pwHash, loginName, clock.nowIso());
-        c.header('Cache-Control', 'no-store');
-        return c.json({ ok: true, data: { teacher: readTeacher(db, accountId), initialPassword } }, 201);
-      })
+          const accountId = crypto.randomUUID();
+          const namespaceId = `ns_${accountId.replace(/-/g, '').slice(0, 16)}`;
+          const effectivePassword = password ?? crypto.randomBytes(9).toString('base64url');
+          const initialPassword = password === undefined ? effectivePassword : null;
+          const salt = crypto.randomBytes(16).toString('hex');
+          const pwHash = hashHostPassword(effectivePassword, salt);
+          db.prepare(
+            `INSERT INTO host_accounts (account_id, namespace_id, role, username, password_salt, password_hash, display_name, created_at)
+             VALUES (?, ?, 'teacher', ?, ?, ?, ?, ?)`,
+          ).run(accountId, namespaceId, loginName, salt, pwHash, loginName, clock.nowIso());
+          return { kind: 'created', accountId, namespaceId, teacher: readTeacher(db, accountId), initialPassword };
+        },
+      )
       .immediate();
+    if (outcome.kind === 'denied') return adminDenied(c);
+    if (outcome.kind === 'conflict') return loginNameConflict(c);
+    await deps.ensurePrincipalsBound?.([
+      { namespaceId: outcome.namespaceId as NamespaceId, principalId: outcome.accountId as PrincipalId },
+    ]);
+    c.header('Cache-Control', 'no-store');
+    return c.json({ ok: true, data: { teacher: outcome.teacher, initialPassword: outcome.initialPassword } }, 201);
   });
 
   app.patch('/api/admin/teachers/:id', async (c) => {

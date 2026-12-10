@@ -7,16 +7,23 @@ import { BACKUP_MAX_UPLOAD_BYTES, BACKUP_UPLOAD_BODY_LIMIT, backupRestoreResultS
 import type { ActorContext } from '@learning-kernel/core';
 import { BackupError, type HostBackupService } from './host-backup-service.js';
 
+type BackupSnapshotOutcome = Awaited<ReturnType<HostBackupService['snapshot']>>;
+
 type HostBackupRouteDeps = {
   readonly app: Hono;
   readonly service: HostBackupService;
   readonly getDb: () => Database.Database;
   readonly resolveActor: (c: Context) => ActorContext | null;
   readonly isOperator: (actor: ActorContext) => boolean;
-  readonly withMaintenance: <T>(fn: () => Promise<T> | T) => Promise<T>;
-  readonly isMaintenanceBusy: () => boolean;
+  readonly runFencedBackup: (prepareInFence?: () => void) => Promise<BackupSnapshotOutcome>;
+  readonly withFullMaintenance: <T>(fn: () => Promise<T> | T) => Promise<T>;
+  readonly isBackupBusy: () => boolean;
+  readonly isRestoreBusy: () => boolean;
+  readonly onRouteEnter?: () => void;
+  readonly onRouteLeave?: () => void;
   readonly secret: () => string;
-}
+};
+
 async function boundedMultipart(request: Request): Promise<FormData> {
   if (!request.headers.get('content-type')?.startsWith('multipart/form-data;')) throw new BackupError('BACKUP_ZIP_INVALID', '请上传 multipart ZIP 与登录密码。');
   const length = Number(request.headers.get('content-length') ?? 0);
@@ -39,8 +46,18 @@ async function boundedMultipart(request: Request): Promise<FormData> {
 export function mountHostBackupRoutes(deps: HostBackupRouteDeps): void {
   const { app, service } = deps;
   const usedChallenges = new Map<string, number>();
+
+  const trackRoute = async <T>(fn: () => Promise<T> | T): Promise<T> => {
+    deps.onRouteEnter?.();
+    try {
+      return await fn();
+    } finally {
+      deps.onRouteLeave?.();
+    }
+  };
+
   // The ops process reads the ZIP from the instance filesystem. Only its filename crosses HTTP.
-  app.post('/api/teacher/backup/ops-snapshot', async c => {
+  app.post('/api/teacher/backup/ops-snapshot', c => trackRoute(async () => {
     const challenge = c.req.header('x-ownclass-backup-challenge') ?? '';
     const signature = c.req.header('x-ownclass-backup-signature') ?? '';
     const now = Date.now();
@@ -51,13 +68,24 @@ export function mountHostBackupRoutes(deps: HostBackupRouteDeps): void {
     }
     const mac = crypto.createHmac('sha256', deps.secret()).update('ops-snapshot-v1:' + challenge).digest();
     if (!crypto.timingSafeEqual(mac, Buffer.from(signature, 'hex'))) return c.json({ ok: false }, 403);
+    if (deps.isBackupBusy()) return c.json({ ok: false, error: 'BACKUP_RESTORE_FAILED', message: '维护操作正在进行。' }, 409);
     usedChallenges.set(challenge, now + 60_000);
-    const { filename, fileCount } = await deps.withMaintenance(() => service.snapshot());
-    return c.json({ filename, fileCount });
-  });
-  const run = async (c: Context, fn: (actor: ActorContext) => Promise<Response> | Response) => {
+    try {
+      const { filename, fileCount } = await deps.runFencedBackup();
+      return c.json({ filename, fileCount });
+    } catch (error) {
+      if (error instanceof BackupError) return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      return c.json({ ok: false, error: 'BACKUP_RESTORE_FAILED', message: '备份操作失败，未确认成功。请检查服务端存储状态。' }, 500);
+    }
+  }));
+
+  const run = async (
+    c: Context,
+    isBusy: () => boolean,
+    fn: (actor: ActorContext) => Promise<Response> | Response,
+  ) => trackRoute(async () => {
     c.header('Cache-Control', 'no-store');
-    if (deps.isMaintenanceBusy()) return c.json({ ok: false, error: 'BACKUP_RESTORE_FAILED', message: '维护操作正在进行。' }, 409);
+    if (isBusy()) return c.json({ ok: false, error: 'BACKUP_RESTORE_FAILED', message: '维护操作正在进行。' }, 409);
     const actor = deps.resolveActor(c);
     if (!actor) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     if (!deps.isOperator(actor)) return c.json({ ok: false, error: 'BACKUP_OPERATOR_REQUIRED', message: '只有实例管理员可以备份与恢复整站数据。' }, 403);
@@ -66,24 +94,31 @@ export function mountHostBackupRoutes(deps: HostBackupRouteDeps): void {
       if (error instanceof BackupError) return c.json({ ok: false, error: error.code, message: error.message }, error.status);
       return c.json({ ok: false, error: 'BACKUP_RESTORE_FAILED', message: '备份操作失败，未确认成功。请检查服务端存储状态。' }, 500);
     }
-  };
-  app.get('/api/teacher/backup/snapshots', c => run(c, () => c.json({ ok: true, data: backupSnapshotListDataSchema.parse({ snapshots: service.list().snapshots.slice(0, 14) }) })));
-  app.get('/api/teacher/backup/download', c => run(c, async actor => {
-    const snapshot = await deps.withMaintenance(() => {
+  });
+
+  app.get('/api/teacher/backup/snapshots', c => run(c, deps.isBackupBusy, () =>
+    c.json({ ok: true, data: backupSnapshotListDataSchema.parse({ snapshots: service.list().snapshots.slice(0, 14) }) }),
+  ));
+
+  app.get('/api/teacher/backup/download', c => run(c, deps.isBackupBusy, async actor => {
+    const snapshot = await deps.runFencedBackup(() => {
       const fresh = deps.resolveActor(c);
-      if (!fresh || fresh.principalId !== actor.principalId || !deps.isOperator(fresh)) throw new BackupError('BACKUP_OPERATOR_REQUIRED', '备份操作权限已失效。', 403);
-      return service.snapshot();
+      if (!fresh || fresh.principalId !== actor.principalId || !deps.isOperator(fresh)) {
+        throw new BackupError('BACKUP_OPERATOR_REQUIRED', '备份操作权限已失效。', 403);
+      }
     });
-    c.header('Content-Type', 'application/zip'); c.header('Content-Disposition', `attachment; filename="${snapshot.filename}"`);
+    c.header('Content-Type', 'application/zip');
+    c.header('Content-Disposition', `attachment; filename="${snapshot.filename}"`);
     return c.body(new Uint8Array(snapshot.bytes));
   }));
-  app.post('/api/teacher/backup/restore', c => run(c, async actor => {
+
+  app.post('/api/teacher/backup/restore', c => run(c, deps.isRestoreBusy, async actor => {
     const form = await boundedMultipart(c.req.raw);
     const zip = form.get('zip'), password = form.get('password');
     if (!(zip instanceof File) || typeof password !== 'string' || password.length === 0 || password.length > 1024 || form.getAll('zip').length !== 1 || form.getAll('password').length !== 1) throw new BackupError('BACKUP_ZIP_INVALID', '请提供一个 ZIP 文件和登录密码。');
     if (zip.size > BACKUP_MAX_UPLOAD_BYTES) throw new BackupError('BACKUP_TOO_LARGE', 'ZIP 文件不能超过 256 MB。', 413);
     const bytes = Buffer.from(await zip.arrayBuffer());
-    const result = await deps.withMaintenance(async () => {
+    const result = await deps.withFullMaintenance(async () => {
       // Upload parsing and request draining can yield; authorize only the final state.
       const fresh = deps.resolveActor(c);
       if (!fresh || fresh.principalId !== actor.principalId || !deps.isOperator(fresh)) throw new BackupError('BACKUP_OPERATOR_REQUIRED', '备份操作权限已失效。', 403);

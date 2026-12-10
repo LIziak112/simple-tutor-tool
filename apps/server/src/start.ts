@@ -69,18 +69,24 @@ const shutdown = () => {
   stopping = true;
   const deadline = setTimeout(() => process.exit(1), 15_000);
   deadline.unref();
-  httpServer.close((error) => {
+  const closeHttp = new Promise<Error | undefined>((resolve) => {
+    httpServer.close((error) => resolve(error));
+  });
+  if ('closeIdleConnections' in httpServer && typeof httpServer.closeIdleConnections === 'function') {
+    httpServer.closeIdleConnections();
+  }
+  void (async () => {
     try {
-      server.close();
+      const [, httpError] = await Promise.all([server.gracefulClose(), closeHttp]);
       clearTimeout(deadline);
-      process.exit(error ? 1 : 0);
+      process.exit(httpError ? 1 : 0);
     } catch {
       process.exit(1);
     }
-  });
+  })();
 };
 process.once('SIGTERM', shutdown);
 process.once('SIGINT', shutdown);
-process.on('message', message => {
+process.on('message', (message) => {
   if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'ownclass.shutdown') shutdown();
 });

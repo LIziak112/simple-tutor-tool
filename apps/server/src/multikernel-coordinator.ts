@@ -9,6 +9,7 @@ import {
   type ActorOpaqueId,
   type NamespaceId,
   type OutboxEnvelopeV2,
+  type PrincipalId,
   type RunAnchor,
   type RunId,
 } from '@learning-kernel/core';
@@ -38,6 +39,11 @@ const erasureRequest = z.discriminatedUnion('scope', [
 
 type PortalHeaderReader = { req: { header: (name: string) => string | undefined } };
 
+export type PrincipalBindingTarget = {
+  readonly namespaceId: NamespaceId;
+  readonly principalId: PrincipalId;
+};
+
 type MultiKernelCoordinatorDeps = {
   readonly app: Hono;
   readonly handle: RestartableOwnClassKernel;
@@ -56,7 +62,7 @@ type MultiKernelCoordinatorDeps = {
   >;
   readonly onAuthorityErasure?: () => void;
   readonly onBeforeAuthorityErasure?: (record: ErasureLedgerRecord) => void;
-  readonly onKernelStoreReopened?: (reason: 'restore' | 'rollback') => void;
+  readonly onKernelStoreReopened?: (reason: 'restore' | 'rollback' | 'finalized') => void;
 };
 
 export interface MultiKernelHostBundle {
@@ -67,6 +73,9 @@ export interface MultiKernelHostBundle {
   readonly recoveryCoordinator: ProductRecoveryCoordinator;
   readonly toolExecutor: AuthorityBackedToolExecutor;
   resolveActorOpaqueId(actor: ActorContext): ActorOpaqueId;
+  ensureActorOpaqueId(actor: ActorContext): Promise<ActorOpaqueId>;
+  ensurePrincipalsBound(bindings: readonly PrincipalBindingTarget[]): Promise<void>;
+  ensureHostPrincipalsBound(namespaceFilter?: NamespaceId): void;
   getWritableRunOrigin(actor: ActorContext, runId: RunId, authorizedAnchor?: RunAnchor): number | undefined;
   isCurrentRun(namespaceId: NamespaceId, runId: RunId): boolean;
   syncCognitiveOutboxForNamespace(namespaceId: NamespaceId): { readonly syncedCount: number; readonly cursor: string };
@@ -84,6 +93,11 @@ export function authorityStorePathForDatabase(databasePath: string, connection =
   const legacy = authorityPath(connection);
   return databasePath !== connection && fs.existsSync(legacy) ? legacy : authorityPath(databasePath);
 }
+
+const hostPrincipalRowSchema = z.object({
+  namespace_id: z.string(),
+  principal_id: z.string(),
+});
 
 export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): MultiKernelHostBundle {
   const inMemory = deps.databasePath === ':memory:';
@@ -109,6 +123,67 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
   const cognitiveStore = openedCognitive;
   const recoveryCoordinator = new ProductRecoveryCoordinator(authorityStore);
   const toolExecutor = new AuthorityBackedToolExecutor(authorityStore);
+
+  function collectUnboundHostPrincipals(namespaceFilter?: NamespaceId): PrincipalBindingTarget[] {
+    const { kernel } = deps.handle.app;
+    const db = kernel.store.db;
+    const tables = new Set(
+      z.array(z.string()).parse(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").pluck().all()),
+    );
+    const pending: PrincipalBindingTarget[] = [];
+    const seen = new Set<string>();
+    const scanQuery = (sql: string, params: readonly string[]) => {
+      for (const raw of db.prepare(sql).all(...params)) {
+        const parsed = hostPrincipalRowSchema.safeParse(raw);
+        if (!parsed.success) continue;
+        const { namespace_id: ns, principal_id: pid } = parsed.data;
+        if (!isValidKernelId(ns) || !isValidKernelId(pid)) continue;
+        const key = `${ns}\n${pid}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const namespaceId = ns as NamespaceId;
+        const principalId = pid as PrincipalId;
+        if (kernel.engine.getPrincipalOpaqueId(namespaceId, principalId) === undefined) {
+          pending.push({ namespaceId, principalId });
+        }
+      }
+    };
+    if (tables.has('host_students')) {
+      if (namespaceFilter !== undefined) {
+        scanQuery('SELECT namespace_id, student_id AS principal_id FROM host_students WHERE namespace_id = ?', [namespaceFilter]);
+      } else {
+        scanQuery('SELECT namespace_id, student_id AS principal_id FROM host_students', []);
+      }
+    }
+    if (tables.has('host_accounts')) {
+      if (namespaceFilter !== undefined) {
+        scanQuery('SELECT namespace_id, account_id AS principal_id FROM host_accounts WHERE namespace_id = ?', [namespaceFilter]);
+      } else {
+        scanQuery('SELECT namespace_id, account_id AS principal_id FROM host_accounts', []);
+      }
+    }
+    return pending;
+  }
+
+  function bindTargetsInMemory(targets: readonly PrincipalBindingTarget[]): number {
+    const { engine } = deps.handle.app.kernel;
+    let minted = 0;
+    for (const target of targets) {
+      if (engine.getPrincipalOpaqueId(target.namespaceId, target.principalId) === undefined) {
+        engine.ensurePrincipalOpaqueId(target.namespaceId, target.principalId);
+        minted += 1;
+      }
+    }
+    return minted;
+  }
+
+  function ensureHostPrincipalsBound(namespaceFilter?: NamespaceId): void {
+    const missing = collectUnboundHostPrincipals(namespaceFilter);
+    if (missing.length === 0) return;
+    deps.handle.app.kernel.withSynchronousPersistence(() => {
+      bindTargetsInMemory(missing);
+    });
+  }
 
   function getWritableRunOrigin(actor: ActorContext, runId: RunId, authorizedAnchor?: RunAnchor): number | undefined {
     const anchor = deps.handle.app.kernel.engine.getRunAnchor(runId);
@@ -194,7 +269,12 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
     deps.onBeforeAuthorityErasure?.(record);
     annotationStore.applyErasure(record, context.runIds);
     cognitiveStore.forceApplyErasure(record, context);
-    kernel.withSynchronousPersistence(() => forceKernelErasure(record, context.runIds));
+    kernel.withSynchronousPersistence(() => {
+      forceKernelErasure(record, context.runIds);
+      if (record.scope.scope === 'subject') {
+        bindTargetsInMemory(collectUnboundHostPrincipals(record.namespaceId));
+      }
+    });
     deps.onAuthorityErasure?.();
     const ack = { eraseOpId: record.eraseOpId, scope: record.scope, purgedAtMs: nowMs() };
     for (const participantId of ['kernel.db', 'annotation.db', 'cognitive.db:authoritative']) {
@@ -347,12 +427,32 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
   function resolveActorOpaqueId(actor: ActorContext): ActorOpaqueId {
     const { kernel } = deps.handle.app;
     const existing = kernel.engine.getPrincipalOpaqueId(actor.namespaceId, actor.principalId);
-    return (
-      existing ??
-      kernel.withSynchronousPersistence(
-        () => kernel.engine.ensurePrincipalOpaqueId(actor.namespaceId, actor.principalId).actorOpaqueId,
-      )
+    if (existing !== undefined) return existing;
+    return kernel.withSynchronousPersistence(
+      () => kernel.engine.ensurePrincipalOpaqueId(actor.namespaceId, actor.principalId).actorOpaqueId,
     );
+  }
+
+  async function ensureActorOpaqueId(actor: ActorContext): Promise<ActorOpaqueId> {
+    const { kernel } = deps.handle.app;
+    const existing = kernel.engine.getPrincipalOpaqueId(actor.namespaceId, actor.principalId);
+    if (existing !== undefined) return existing;
+    const bound = await kernel.withCommitVisiblePersistence(() => ({
+      ok: true as const,
+      value: kernel.engine.ensurePrincipalOpaqueId(actor.namespaceId, actor.principalId).actorOpaqueId,
+    }));
+    return bound.value;
+  }
+
+  async function ensurePrincipalsBound(bindings: readonly PrincipalBindingTarget[]): Promise<void> {
+    const { kernel } = deps.handle.app;
+    const missing = bindings.filter(
+      (b) => kernel.engine.getPrincipalOpaqueId(b.namespaceId, b.principalId) === undefined,
+    );
+    if (missing.length === 0) return;
+    await kernel.withCommitVisiblePersistence(() => ({
+      ok: bindTargetsInMemory(missing) > 0,
+    }));
   }
 
   recoveryCoordinator.registerRebuildableProjection(
@@ -524,6 +624,9 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
     recoveryCoordinator,
     toolExecutor,
     resolveActorOpaqueId,
+    ensureActorOpaqueId,
+    ensurePrincipalsBound,
+    ensureHostPrincipalsBound,
     getWritableRunOrigin,
     isCurrentRun,
     syncCognitiveOutboxForNamespace,
@@ -564,6 +667,8 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
             },
             nowMs(),
           );
+          ensureHostPrincipalsBound();
+          deps.onKernelStoreReopened?.('finalized');
           if (preRestoreKernelPath && fs.existsSync(preRestoreKernelPath)) {
             fs.rmSync(preRestoreKernelPath, { force: true });
             preRestoreKernelPath = null;
@@ -587,7 +692,9 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
         annotationStore.applyErasure(e, context.runIds);
         cognitiveStore.forceApplyErasure(e, context);
       }
+      bindTargetsInMemory(collectUnboundHostPrincipals());
       deps.handle.app.kernel.store.persist(deps.handle.app.kernel.engine, deps.handle.app.kernel.subsystems);
+      deps.onKernelStoreReopened?.('finalized');
       cognitiveStore.clearRebuildableProjections();
       const { entries: rebuiltEntries } = collectOutboxV2FromKernel({ afterCursor: 'seq:0' });
       if (rebuiltEntries.length > 0) {

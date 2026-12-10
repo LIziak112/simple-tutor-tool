@@ -62,7 +62,18 @@ test('a backup taken before the first opaque ID cannot restore an erased profile
   const studentCookie = cookiePair(login);
   const studentToken = studentCookie.split('=')[1];
   const { namespaceId } = server.sessionStore.findByToken(studentToken);
-  assert.equal(server.handle.app.kernel.engine.getPrincipalOpaqueId(namespaceId, student.id), undefined);
+  assert.match(server.handle.app.kernel.engine.getPrincipalOpaqueId(namespaceId, student.id) ?? '', /^opq_/);
+  // Simulate a legacy pre-PR-4 backup taken before eager principal_bindings existed for this student:
+  const { kernel } = server.handle.app;
+  const snap = kernel.engine.exportPersistenceSnapshot();
+  kernel.engine.hydrateFromPersistenceSnapshot({
+    ...snap,
+    principalBindings: snap.principalBindings.filter(
+      b => !(b.namespaceId === namespaceId && b.principalId === student.id),
+    ),
+  });
+  kernel.store.persist(kernel.engine, kernel.subsystems);
+  assert.equal(kernel.engine.getPrincipalOpaqueId(namespaceId, student.id), undefined);
   assert.deepEqual([...server.handle.app.kernel.engine.readRunAnchors(namespaceId, student.id)], []);
 
   const backup = await app.request('/api/teacher/backup/download', { headers: { cookie: teacherCookie, 'x-portal': 'teacher' } });

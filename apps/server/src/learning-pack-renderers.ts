@@ -4,8 +4,8 @@ import {
 } from '@tutor/contract';
 import { publicStudentId } from './host-crypto-primitives.js';
 import {
-  TEACHER_COMMENT_NOTE,
-  type AttemptProjection, type PackFile, type QuestionProjection,
+  packFileBytes, TEACHER_COMMENT_NOTE,
+  type AttemptProjection, type MissingPackAsset, type PackFile, type QuestionProjection,
   type ResponseProjection, type StudentProjection,
 } from './learning-pack-types.js';
 
@@ -30,6 +30,7 @@ type SerializePackInput = {
   readonly lectureItems: readonly Record<string, unknown>[];
   readonly evidenceItems: readonly Record<string, unknown>[];
   readonly commonFiles: readonly PackFile[];
+  readonly missingAssets?: readonly MissingPackAsset[];
   readonly summary: LearningPackSummary;
 }
 
@@ -37,7 +38,8 @@ function definedProps(entries: Record<string, unknown>): Record<string, unknown>
   return Object.fromEntries(Object.entries(entries).filter(([, value]) => value !== undefined));
 }
 
-function renderQuestion(question: QuestionProjection, level: 'stem' | 'answer' | 'solution'): Record<string, unknown> {
+export function renderQuestion(question: QuestionProjection, level: 'stem' | 'answer' | 'solution'): Record<string, unknown> {
+  if (question.renderedOverride) return { ...question.renderedOverride };
   const full = question.full;
   const base: Record<string, unknown> = {
     questionId: question.questionId, unitId: question.unitId, unitTitle: question.unitTitle,
@@ -148,7 +150,9 @@ function traceJson(response: ResponseProjection): Record<string, unknown> {
 
 function serializeQuestionItem(q: QuestionProjection, level: 'stem' | 'answer' | 'solution', isV2: boolean) {
   const rendered = renderQuestion(q, level);
-  return isV2 ? { ...rendered, ref: q.ref, present: true, snapshotHash: q.snapshotHash, media: [] } : rendered;
+  return isV2
+    ? { ...rendered, ref: q.ref, present: true, snapshotHash: q.snapshotHash, media: q.media ? [...q.media] : [] }
+    : rendered;
 }
 
 function serializeResponseItem(r: ResponseProjection, isV2: boolean): Record<string, unknown> {
@@ -177,17 +181,21 @@ function buildPackAttemptSection(input: SerializePackInput, isV2: boolean): Reco
   return Object.keys(section).length > 0 ? section : undefined;
 }
 
-function buildV2Manifest(request: LearningPackExportRequest, commonFiles: readonly PackFile[]) {
+function buildV2Manifest(
+  request: LearningPackExportRequest,
+  commonFiles: readonly PackFile[],
+  missingAssets: readonly MissingPackAsset[],
+) {
   const missingQuestionContext = request.modules.questions === undefined && request.modules.responses;
   return {
-    files: commonFiles.map((f) => ({ path: f.path, kind: f.kind, bytes: f.bytes.byteLength, refs: [...f.refs] })),
-    missing: [],
+    files: commonFiles.map((f) => ({ path: f.path, kind: f.kind, bytes: packFileBytes(f), refs: [...f.refs] })),
+    missing: missingAssets.map((m) => ({ path: m.path, kind: m.kind, reason: m.reason, refs: [...m.refs] })),
     contextNotes: missingQuestionContext ? ['题目内容模块未勾选：逐题作答仅携带快照身份，题目上下文未提供。'] : [],
   };
 }
 
 export function serializeLearningPack(input: SerializePackInput): unknown {
-  const { request, generatedAt, from, asOf, students, attempts, evidenceItems, commonFiles, summary } = input;
+  const { request, generatedAt, from, asOf, students, attempts, evidenceItems, commonFiles, missingAssets = [], summary } = input;
   const isV2 = request.packVersion === 2;
   const metaModules = {
     lectures: request.modules.lectures.length > 0, questions: request.modules.questions ?? null,
@@ -211,6 +219,6 @@ export function serializeLearningPack(input: SerializePackInput): unknown {
     meta: { ...metaBase, version: 2, modules: { ...metaModules, evidence: request.modules.evidence, evidencePhases: request.modules.evidencePhases } },
     ...shared,
     ...definedProps({ evidence: request.modules.evidence ? evidenceItems : undefined }),
-    manifest: buildV2Manifest(request, commonFiles),
+    manifest: buildV2Manifest(request, commonFiles, missingAssets),
   });
 }

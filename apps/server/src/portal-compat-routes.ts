@@ -20,7 +20,7 @@ import {
   teacherRegisterRequestSchema,
   teacherSetupRequestSchema,
 } from '@tutor/contract';
-import type { Clock } from '@learning-kernel/core';
+import type { Clock, NamespaceId, PrincipalId } from '@learning-kernel/core';
 import {
   STUDENT_SESSION_COOKIE,
   TEACHER_SESSION_COOKIE,
@@ -108,6 +108,9 @@ type MountPortalCompatDeps = {
   readonly clock: Clock;
   readonly adminPrincipalIds: Set<string>;
   readonly isAdminPrincipal: (principalId: string) => boolean;
+  readonly ensurePrincipalsBound?: (
+    bindings: readonly { readonly namespaceId: NamespaceId; readonly principalId: PrincipalId }[],
+  ) => Promise<void>;
   readonly readJsonBounded: (
     req: Request
   ) => Promise<{ readonly ok: true; readonly data: Record<string, unknown> } | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }>;
@@ -245,6 +248,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       throw err;
     }
 
+    await deps.ensurePrincipalsBound?.([{ namespaceId: namespaceId as NamespaceId, principalId: accountId as PrincipalId }]);
     c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sessionToken, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
     return c.json(
       {
@@ -326,6 +330,7 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       throw err;
     }
 
+    await deps.ensurePrincipalsBound?.([{ namespaceId: namespaceId as NamespaceId, principalId: accountId as PrincipalId }]);
     c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sessionToken, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
     return c.json(
       {
@@ -718,6 +723,10 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
 
     clearLoginRateLimit(db, inviteRateScope);
+    await deps.ensurePrincipalsBound?.([
+      { namespaceId: namespaceId as NamespaceId, principalId: accountId as PrincipalId },
+      { namespaceId: namespaceId as NamespaceId, principalId: studentId as PrincipalId },
+    ]);
     c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, pairedTokens.tToken, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
     c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, pairedTokens.sToken, SESSION_MAX_AGE_SECONDS, isSecureContext(c)), { append: true });
     return c.json(

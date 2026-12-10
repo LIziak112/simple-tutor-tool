@@ -661,6 +661,7 @@ export class CourseLearningService {
   }
 
   private async releaseCourseFeedback(actor: ActorContext, attempt: AttemptRow): Promise<void> {
+    if (this.handle.app.kernel.engine.getRunAnchor(attempt.run_id)?.runtimeOverrides.reviewReleased) return;
     const policy = this.policyActor(actor);
     const bootstrap = await this.handle.app.kernel.engine.getAuthorizedRunBootstrap(policy, attempt.run_id);
     if (!bootstrap.ok) throw new Error(bootstrap.error.message);

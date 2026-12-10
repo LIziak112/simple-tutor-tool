@@ -123,6 +123,7 @@ async function migrateLiveSnapshot({ source, target, destination, snapDbPath, as
     });
 
     // Flush all Kernel ContentItems, CompiledSpecs, Runs, Attempts, Facts & Verdicts atomically in a single SQLite transaction
+    server.ensureHostPrincipalsBound();
     deferKernelPersist = false;
     realPersist(server.handle.app.kernel.engine, server.handle.app.kernel.subsystems);
 

@@ -8,7 +8,7 @@ import { BACKUP_KEEP_COUNT, BACKUP_MAX_UPLOAD_BYTES, type BackupRestoreResult, t
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import type { HostBlobErasure } from './host-blob-erasure.js';
 import type { MultiKernelHostBundle } from './multikernel-coordinator.js';
-import { createLearningPackZip, type LearningPackZipEntry } from './learning-pack-zip.js';
+import { createLearningPackZip, createLearningPackZipAsync, type LearningPackZipEntry } from './learning-pack-zip.js';
 
 const SNAPSHOT_NAME = /^ownclass-[0-9T-]+-[0-9a-f-]+\.zip$/;
 const MAX_ENTRIES = 10_000;
@@ -25,6 +25,12 @@ export class BackupError extends Error {
 }
 function invalid(message = '备份格式、完整性或实例身份不匹配。'): never { throw new BackupError('BACKUP_ZIP_INVALID', message); }
 function tooLarge(): never { throw new BackupError('BACKUP_TOO_LARGE', '备份文件或展开大小超过 256 MB / 10000 个文件的上限。', 413); }
+
+function errnoCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const code = Reflect.get(error, 'code');
+  return typeof code === 'string' ? code : undefined;
+}
 
 function portable(name: string): boolean {
   if (name.length > 1024 || name.includes('\\') || /[\x00-\x1f:]/.test(name)) return false;
@@ -100,6 +106,63 @@ function collectTree(label: string, root: string, entries: LearningPackZipEntry[
   visit(root, label);
 }
 
+function linkOrCopyFile(sourcePath: string, stagedPath: string): void {
+  fs.mkdirSync(path.dirname(stagedPath), { recursive: true });
+  try {
+    fs.linkSync(sourcePath, stagedPath);
+  } catch (error) {
+    const code = errnoCode(error);
+    if (code === 'EXDEV' || code === 'EMLINK' || code === 'ENOTSUP' || code === 'EPERM' || code === 'EACCES') {
+      fs.copyFileSync(sourcePath, stagedPath, fs.constants.COPYFILE_EXCL);
+      return;
+    }
+    throw error;
+  }
+}
+
+type StagedFileRecord =
+  | { readonly kind: 'disk'; readonly entryPath: string; readonly stagedPath: string }
+  | { readonly kind: 'memory'; readonly entryPath: string; readonly bytes: Buffer };
+
+export interface StagedHostSnapshot {
+  readonly staging: string;
+  readonly secret: string;
+  readonly instanceId: string;
+  readonly createdAt: string;
+  readonly records: readonly StagedFileRecord[];
+}
+
+function freezeTreeWithHardlinks(
+  label: string,
+  root: string,
+  stagedTreeDir: string,
+  records: StagedFileRecord[],
+  budget: { bytes: number },
+): void {
+  assertRegularTree(root);
+  if (!fs.existsSync(root)) return;
+  const visit = (dir: string, prefix: string, stagedDir: string) => {
+    for (const child of fs.readdirSync(dir).sort()) {
+      const sourcePath = path.join(dir, child);
+      const entryPath = `${prefix}/${child}`;
+      const stagedPath = path.join(stagedDir, child);
+      const st = fs.lstatSync(sourcePath);
+      if (st.isSymbolicLink() || !portable(entryPath)) invalid('备份包含不可移植路径或符号链接。');
+      if (st.isDirectory()) {
+        visit(sourcePath, entryPath, stagedPath);
+      } else if (st.isFile()) {
+        budget.bytes += st.size;
+        if (budget.bytes > BACKUP_MAX_UPLOAD_BYTES || records.length >= MAX_ENTRIES - 2) tooLarge();
+        linkOrCopyFile(sourcePath, stagedPath);
+        records.push({ kind: 'disk', entryPath, stagedPath });
+      } else {
+        invalid('备份目录包含不支持的特殊文件。');
+      }
+    }
+  };
+  visit(root, label, stagedTreeDir);
+}
+
 export function createHostSnapshot(options: {
   root: string;
   roots: ReadonlyMap<string, string>;
@@ -119,7 +182,10 @@ export function createHostSnapshot(options: {
       if (budget.bytes > BACKUP_MAX_UPLOAD_BYTES) tooLarge();
       entries.push({ path: file, bytes: fs.readFileSync(path.join(staging, file)) });
     }
-    entries.push({ path: 'secret.key', bytes: Buffer.from(options.secret) });
+    const secretBytes = Buffer.from(options.secret);
+    budget.bytes += secretBytes.byteLength;
+    if (budget.bytes > BACKUP_MAX_UPLOAD_BYTES) tooLarge();
+    entries.push({ path: 'secret.key', bytes: secretBytes });
     for (const [label, root] of options.roots) collectTree(label, root, entries, budget);
     const names = new Set<string>();
     for (const entry of entries) {
@@ -199,20 +265,102 @@ export class HostBackupService {
     this.deps.blobErasure.clearRecoverySnapshot();
   }
   private hmac(bytes: Buffer): Buffer { return crypto.createHmac('sha256', this.deps.secret()).update(bytes).digest(); }
-  snapshot() {
-    const result = createHostSnapshot({
-      root: this.root, roots: this.roots, secret: this.deps.secret(),
-      createdAt: this.deps.nowIso(), instanceId: this.deps.multiKernel.authorityStore.getRecoveryIdentity(),
-      snapshotDatabases: staging => {
-        this.deps.handle.backupToFile(path.join(staging, 'kernel.db'));
-        this.deps.multiKernel.annotationStore.backupToFile(path.join(staging, 'annotation.db'));
-        this.deps.multiKernel.cognitiveStore.backupToFile(path.join(staging, 'cognitive.db'));
-        this.deps.multiKernel.authorityStore.backupToFile(path.join(staging, 'authority.db'));
-      },
-    });
-    for (const old of this.list().snapshots.slice(BACKUP_KEEP_COUNT)) fs.unlinkSync(path.join(this.root, old.filename));
-    return result;
+  private pruneSnapshots(): void {
+    for (const old of this.list().snapshots.slice(BACKUP_KEEP_COUNT)) {
+      fs.rmSync(path.join(this.root, old.filename), { force: true });
+    }
   }
+
+  /**
+   * Phase 1 (runs inside short write fence): VACUUMs the 4 SQLite planes into `staging/`
+   * and freezes `blobs/` + `shared/` via hardlink tree (`fs.linkSync`, falling back to `copyFileSync` on `EXDEV`).
+   */
+  stageSnapshot(): StagedHostSnapshot {
+    assertRegularTree(this.root);
+    const staging = fs.mkdtempSync(path.join(this.root, '.snapshot-'));
+    try {
+      const secret = this.deps.secret();
+      const createdAt = this.deps.nowIso();
+      const instanceId = z.uuid().parse(this.deps.multiKernel.authorityStore.getRecoveryIdentity());
+      this.deps.handle.backupToFile(path.join(staging, 'kernel.db'));
+      this.deps.multiKernel.annotationStore.backupToFile(path.join(staging, 'annotation.db'));
+      this.deps.multiKernel.cognitiveStore.backupToFile(path.join(staging, 'cognitive.db'));
+      this.deps.multiKernel.authorityStore.backupToFile(path.join(staging, 'authority.db'));
+
+      const records: StagedFileRecord[] = [];
+      const budget = { bytes: 0 };
+      for (const file of DATABASE_FILES) {
+        const stagedDbPath = path.join(staging, file);
+        budget.bytes += fs.statSync(stagedDbPath).size;
+        if (budget.bytes > BACKUP_MAX_UPLOAD_BYTES) tooLarge();
+        records.push({ kind: 'disk', entryPath: file, stagedPath: stagedDbPath });
+      }
+      const secretBytes = Buffer.from(secret);
+      budget.bytes += secretBytes.byteLength;
+      if (budget.bytes > BACKUP_MAX_UPLOAD_BYTES) tooLarge();
+      records.push({ kind: 'memory', entryPath: 'secret.key', bytes: secretBytes });
+
+      for (const [label, rootDir] of this.roots) {
+        freezeTreeWithHardlinks(label, rootDir, path.join(staging, 'trees', label), records, budget);
+      }
+
+      const names = new Set<string>();
+      for (const rec of records) {
+        const name = rec.entryPath.toLowerCase();
+        if (!allowedFile(rec.entryPath) || names.has(name)) invalid('备份包含不可移植或大小写冲突的路径。');
+        names.add(name);
+      }
+      return { staging, secret, instanceId, createdAt, records };
+    } catch (error) {
+      fs.rmSync(staging, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  /**
+   * Phase 2 (runs outside write fence): asynchronously reads immutable staged files,
+   * computes SHA-256 + manifest HMAC, compresses ZIP without blocking the event loop, and cleans `staging/`.
+   */
+  async finalizeStagedSnapshot(staged: StagedHostSnapshot) {
+    try {
+      const entries: LearningPackZipEntry[] = [];
+      let totalBytes = 0;
+      for (const rec of staged.records) {
+        const bytes = rec.kind === 'memory' ? rec.bytes : await fs.promises.readFile(rec.stagedPath);
+        totalBytes += bytes.byteLength;
+        if (totalBytes > BACKUP_MAX_UPLOAD_BYTES) tooLarge();
+        entries.push({ path: rec.entryPath, bytes });
+      }
+      const manifest = Buffer.from(JSON.stringify({
+        format: 'ownclass-v3',
+        version: 1,
+        instanceId: staged.instanceId,
+        createdAt: staged.createdAt,
+        files: entries.map(entry => ({ path: entry.path, size: entry.bytes.length, sha256: sha256(entry.bytes) })),
+      }));
+      const hmacBytes = crypto.createHmac('sha256', staged.secret).update(manifest).digest();
+      entries.push({ path: 'manifest.json', bytes: manifest }, { path: 'manifest.hmac', bytes: hmacBytes });
+      if (entries.length > MAX_ENTRIES || totalBytes + manifest.byteLength + hmacBytes.byteLength > BACKUP_MAX_UPLOAD_BYTES) {
+        tooLarge();
+      }
+      const bytes = await createLearningPackZipAsync(entries, staged.createdAt);
+      if (bytes.length > BACKUP_MAX_UPLOAD_BYTES) tooLarge();
+      const filename = `ownclass-${staged.createdAt.replace(/[:.Z]/g, '')}-${crypto.randomUUID()}.zip`;
+      const archivePath = path.join(staged.staging, 'archive.zip');
+      fs.writeFileSync(archivePath, bytes, { flag: 'wx', mode: 0o600, flush: true });
+      fs.renameSync(archivePath, path.join(this.root, filename));
+      this.pruneSnapshots();
+      return { filename, bytes, fileCount: entries.length - 2 };
+    } finally {
+      fs.rmSync(staged.staging, { recursive: true, force: true });
+    }
+  }
+
+  async snapshot() {
+    const staged = this.stageSnapshot();
+    return this.finalizeStagedSnapshot(staged);
+  }
+
   list(): BackupSnapshotList {
     assertRegularTree(this.root);
     return { snapshots: fs.readdirSync(this.root).filter(name => SNAPSHOT_NAME.test(name)).flatMap(filename => {
@@ -267,7 +415,13 @@ export class HostBackupService {
         }
         this.pendingTrees.push({ target, staged, previous, movedOld: false, movedNew: false });
       }
-      this.snapshot();
+      try {
+        await this.snapshot();
+      } catch (snapError) {
+        if (!(snapError instanceof BackupError && snapError.code === 'BACKUP_TOO_LARGE')) {
+          throw snapError;
+        }
+      }
       touched = true;
       await this.deps.multiKernel.restoreWithAuthority(id, stagedDb);
       return { dbFilename: 'kernel.db', snapshotTime: manifest.data.createdAt, restoredFiles: manifest.data.files.length - 2, sessionWarning: true };

@@ -1,4 +1,7 @@
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+
+const deflateRawAsync = promisify(zlib.deflateRaw);
 
 export interface LearningPackZipEntry {
   readonly path: string;
@@ -53,7 +56,87 @@ function dosDateTime(iso: string): { readonly date: number; readonly time: numbe
   };
 }
 
-/** Builds a deterministic, UTF-8, non-ZIP64 archive using raw DEFLATE entries. */
+function appendZipRecord(
+  state: {
+    readonly localParts: Buffer[];
+    readonly centralParts: Buffer[];
+    localOffset: number;
+    readonly stamp: { readonly date: number; readonly time: number };
+  },
+  name: Buffer,
+  uncompressedBytes: Buffer,
+  compressed: Buffer,
+): void {
+  const checksum = crc32(uncompressedBytes);
+
+  const localHeader = Buffer.alloc(30);
+  localHeader.writeUInt32LE(0x04034b50, 0);
+  localHeader.writeUInt16LE(20, 4);
+  localHeader.writeUInt16LE(0x0800, 6);
+  localHeader.writeUInt16LE(8, 8);
+  localHeader.writeUInt16LE(state.stamp.time, 10);
+  localHeader.writeUInt16LE(state.stamp.date, 12);
+  localHeader.writeUInt32LE(checksum, 14);
+  localHeader.writeUInt32LE(compressed.byteLength, 18);
+  localHeader.writeUInt32LE(uncompressedBytes.byteLength, 22);
+  localHeader.writeUInt16LE(name.byteLength, 26);
+  localHeader.writeUInt16LE(0, 28);
+  state.localParts.push(localHeader, name, compressed);
+
+  const centralHeader = Buffer.alloc(46);
+  centralHeader.writeUInt32LE(0x02014b50, 0);
+  centralHeader.writeUInt16LE(20, 4);
+  centralHeader.writeUInt16LE(20, 6);
+  centralHeader.writeUInt16LE(0x0800, 8);
+  centralHeader.writeUInt16LE(8, 10);
+  centralHeader.writeUInt16LE(state.stamp.time, 12);
+  centralHeader.writeUInt16LE(state.stamp.date, 14);
+  centralHeader.writeUInt32LE(checksum, 16);
+  centralHeader.writeUInt32LE(compressed.byteLength, 20);
+  centralHeader.writeUInt32LE(uncompressedBytes.byteLength, 24);
+  centralHeader.writeUInt16LE(name.byteLength, 28);
+  centralHeader.writeUInt16LE(0, 30);
+  centralHeader.writeUInt16LE(0, 32);
+  centralHeader.writeUInt16LE(0, 34);
+  centralHeader.writeUInt16LE(0, 36);
+  centralHeader.writeUInt32LE(0, 38);
+  centralHeader.writeUInt32LE(state.localOffset, 42);
+  state.centralParts.push(centralHeader, name);
+
+  state.localOffset += localHeader.byteLength + name.byteLength + compressed.byteLength;
+}
+
+function finalizeZipArchive(
+  entryCount: number,
+  state: {
+    readonly localParts: readonly Buffer[];
+    readonly centralParts: readonly Buffer[];
+    readonly localOffset: number;
+  },
+): Buffer {
+  const centralDirectory = Buffer.concat(state.centralParts);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(0, 4);
+  end.writeUInt16LE(0, 6);
+  end.writeUInt16LE(entryCount, 8);
+  end.writeUInt16LE(entryCount, 10);
+  end.writeUInt32LE(centralDirectory.byteLength, 12);
+  end.writeUInt32LE(state.localOffset, 16);
+  end.writeUInt16LE(0, 20);
+  return Buffer.concat([...state.localParts, centralDirectory, end]);
+}
+
+function prepareZipEntryName(seen: Set<string>, entryPath: string): Buffer {
+  assertPortablePath(entryPath);
+  if (seen.has(entryPath)) throw new Error(`Duplicate ZIP entry path: ${entryPath}`);
+  seen.add(entryPath);
+  const name = Buffer.from(entryPath, 'utf8');
+  if (name.byteLength > 0xffff) throw new Error(`ZIP entry path is too long: ${entryPath}`);
+  return name;
+}
+
+/** Builds a deterministic, UTF-8, non-ZIP64 archive using synchronous raw DEFLATE entries. */
 export function createLearningPackZip(
   entries: readonly LearningPackZipEntry[],
   generatedAt: string,
@@ -61,70 +144,40 @@ export function createLearningPackZip(
   if (entries.length > 0xffff) {
     throw new Error('ZIP entry count exceeds the non-ZIP64 limit.');
   }
-
   const seen = new Set<string>();
-  const localParts: Buffer[] = [];
-  const centralParts: Buffer[] = [];
-  let localOffset = 0;
-  const stamp = dosDateTime(generatedAt);
-
+  const state = {
+    localParts: [] as Buffer[],
+    centralParts: [] as Buffer[],
+    localOffset: 0,
+    stamp: dosDateTime(generatedAt),
+  };
   for (const entry of entries) {
-    assertPortablePath(entry.path);
-    if (seen.has(entry.path)) throw new Error(`Duplicate ZIP entry path: ${entry.path}`);
-    seen.add(entry.path);
-
-    const name = Buffer.from(entry.path, 'utf8');
-    if (name.byteLength > 0xffff) throw new Error(`ZIP entry path is too long: ${entry.path}`);
+    const name = prepareZipEntryName(seen, entry.path);
     const compressed = zlib.deflateRawSync(entry.bytes, { level: 6 });
-    const checksum = crc32(entry.bytes);
-
-    const localHeader = Buffer.alloc(30);
-    localHeader.writeUInt32LE(0x04034b50, 0);
-    localHeader.writeUInt16LE(20, 4);
-    localHeader.writeUInt16LE(0x0800, 6);
-    localHeader.writeUInt16LE(8, 8);
-    localHeader.writeUInt16LE(stamp.time, 10);
-    localHeader.writeUInt16LE(stamp.date, 12);
-    localHeader.writeUInt32LE(checksum, 14);
-    localHeader.writeUInt32LE(compressed.byteLength, 18);
-    localHeader.writeUInt32LE(entry.bytes.byteLength, 22);
-    localHeader.writeUInt16LE(name.byteLength, 26);
-    localHeader.writeUInt16LE(0, 28);
-    localParts.push(localHeader, name, compressed);
-
-    const centralHeader = Buffer.alloc(46);
-    centralHeader.writeUInt32LE(0x02014b50, 0);
-    centralHeader.writeUInt16LE(20, 4);
-    centralHeader.writeUInt16LE(20, 6);
-    centralHeader.writeUInt16LE(0x0800, 8);
-    centralHeader.writeUInt16LE(8, 10);
-    centralHeader.writeUInt16LE(stamp.time, 12);
-    centralHeader.writeUInt16LE(stamp.date, 14);
-    centralHeader.writeUInt32LE(checksum, 16);
-    centralHeader.writeUInt32LE(compressed.byteLength, 20);
-    centralHeader.writeUInt32LE(entry.bytes.byteLength, 24);
-    centralHeader.writeUInt16LE(name.byteLength, 28);
-    centralHeader.writeUInt16LE(0, 30);
-    centralHeader.writeUInt16LE(0, 32);
-    centralHeader.writeUInt16LE(0, 34);
-    centralHeader.writeUInt16LE(0, 36);
-    centralHeader.writeUInt32LE(0, 38);
-    centralHeader.writeUInt32LE(localOffset, 42);
-    centralParts.push(centralHeader, name);
-
-    localOffset += localHeader.byteLength + name.byteLength + compressed.byteLength;
+    appendZipRecord(state, name, entry.bytes, compressed);
   }
+  return finalizeZipArchive(entries.length, state);
+}
 
-  const centralDirectory = Buffer.concat(centralParts);
-  const end = Buffer.alloc(22);
-  end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(0, 4);
-  end.writeUInt16LE(0, 6);
-  end.writeUInt16LE(entries.length, 8);
-  end.writeUInt16LE(entries.length, 10);
-  end.writeUInt32LE(centralDirectory.byteLength, 12);
-  end.writeUInt32LE(localOffset, 16);
-  end.writeUInt16LE(0, 20);
-
-  return Buffer.concat([...localParts, centralDirectory, end]);
+/** Builds an identical deterministic ZIP archive asynchronously using libuv thread-pool DEFLATE. */
+export async function createLearningPackZipAsync(
+  entries: readonly LearningPackZipEntry[],
+  generatedAt: string,
+): Promise<Buffer> {
+  if (entries.length > 0xffff) {
+    throw new Error('ZIP entry count exceeds the non-ZIP64 limit.');
+  }
+  const seen = new Set<string>();
+  const state = {
+    localParts: [] as Buffer[],
+    centralParts: [] as Buffer[],
+    localOffset: 0,
+    stamp: dosDateTime(generatedAt),
+  };
+  for (const entry of entries) {
+    const name = prepareZipEntryName(seen, entry.path);
+    const compressed = await deflateRawAsync(entry.bytes, { level: 6 });
+    appendZipRecord(state, name, entry.bytes, compressed);
+  }
+  return finalizeZipArchive(entries.length, state);
 }

@@ -350,9 +350,17 @@ export class AssignmentService {
       feedbackMode: attempt.feedback_mode, allowPerQuestionFeedback: a.allow_per_question_feedback === 1,
       allowedActions: { submit: !attempt.submitted_at, redo: !!attempt.submitted_at && a.allow_redo === 1 }, view: view.value };
   }
+  private expectedRelease(a: AssignmentRow, attempt: AttemptRow): boolean {
+    return !!attempt.submitted_at && (a.answer_release === 'on_submit' || !!a.due_at && Date.parse(this.clock.nowIso()) >= Date.parse(a.due_at));
+  }
+  private needsReleaseSync(a: AssignmentRow, attempt: AttemptRow): boolean {
+    if (attempt.feedback_mode === 'per_question') return false;
+    const anchor = this.handle.app.kernel.engine.getRunAnchor(attempt.run_id);
+    return !anchor || anchor.runtimeOverrides.reviewReleased !== this.expectedRelease(a, attempt);
+  }
   private async refreshRelease(actor: ActorContext, a: AssignmentRow, attempt: AttemptRow) {
     if (attempt.feedback_mode === 'per_question') return;
-    const release = !!attempt.submitted_at && (a.answer_release === 'on_submit' || !!a.due_at && Date.parse(this.clock.nowIso()) >= Date.parse(a.due_at));
+    const release = this.expectedRelease(a, attempt);
     const system = this.policyActor(actor);
     const boot = await this.handle.app.kernel.engine.getAuthorizedRunBootstrap(system, attempt.run_id);
     if (!boot.ok) return fail(boot.error.code, boot.error.message);
@@ -392,7 +400,9 @@ export class AssignmentService {
       if (commandKind && attempt.submitted_at) return fail('ALREADY_SUBMITTED', '已交卷，不能继续修改。', 409);
     }
     if (commandKind === 'update_runtime_override') return fail('UNAUTHORIZED', '作业公布由宿主策略管理。', 403);
-    await this.exclusive(actor.namespaceId, () => this.refreshRelease(actor, a, attempt));
+    if (this.needsReleaseSync(a, attempt)) {
+      await this.exclusive(actor.namespaceId, () => this.refreshRelease(actor, a, attempt));
+    }
   }
 }
 
