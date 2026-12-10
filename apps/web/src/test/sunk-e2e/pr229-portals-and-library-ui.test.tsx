@@ -146,9 +146,33 @@ describe('PR229 门户与资源库前端接线集成测试', () => {
         return okJson(null);
       }
       if (url.pathname === `/api/student/attempts/${attemptId}/context`) {
-        return okJson({ attemptId, runId, sourceType: 'assignment', courseId: null, courseName: null, assignmentId: '01996666-6666-4666-8666-666666666666', assignmentTitle: '独立逐题', unitId: 'u_review', unitTitle: '逐题来源', attemptNo: 1, status: 'graded', score: 50, startedAt: nowIso, submittedAt: nowIso, answersReleased: true, resultCounts: { correctCount: 1, totalCount: 2, pendingCount: 0, pendingSelfReviewCount: 0 } });
+        return okJson({ attemptId, runId, sourceType: 'assignment', courseId: null, courseName: null, assignmentId: '01996666-6666-4666-8666-666666666666', assignmentTitle: '独立逐题', unitId: 'u_review', unitTitle: '逐题来源', attemptNo: 1, status: 'graded', score: 50, pendingCount: 0, startedAt: nowIso, submittedAt: nowIso, answersReleased: true, resultCounts: { correctCount: 1, totalCount: 2, pendingCount: 0, pendingSelfReviewCount: 0 } });
       }
-      if (url.pathname === `/api/kernel/runs/${runId}/bootstrap`) return Response.json(makeChoiceBootstrap(runId, '答对但存疑', 'correct'));
+      if (url.pathname === `/api/kernel/runs/${runId}/bootstrap`) return Response.json({
+        ok: true,
+        value: {
+          runId, namespaceId: 'ns_229', principalId: 'stu_229', learnerOpaqueId: 'opaque_229', originErasureSeq: 0,
+          spec: {
+            specId: 'spec_229_review', version: '1.0.0',
+            nodes: [
+              { nodeId: 'n_flag', materialRefs: [], slots: [{ slotId: 'response', acceptKinds: ['scalar'], itemRef: { itemId: 'item_flag', version: '1.0.0' } }] },
+              { nodeId: 'n_wrong', materialRefs: [], slots: [{ slotId: 'response', acceptKinds: ['scalar'], itemRef: { itemId: 'item_wrong', version: '1.0.0' } }] },
+            ],
+          },
+          publicItems: [
+            { itemId: 'item_flag', version: '1.0.0', kind: 'ownclass.question.choice', publicPayload: { id: 'n_flag', type: 'choice', stemMd: '答对但存疑', options: ['甲', '乙'], knowledge: ['代数'], difficulty: 1, hintCount: 0 } },
+            { itemId: 'item_wrong', version: '1.0.0', kind: 'ownclass.question.choice', publicPayload: { id: 'n_wrong', type: 'choice', stemMd: '答错后订正', options: ['甲', '乙'], knowledge: ['代数'], difficulty: 1, hintCount: 0 } },
+          ],
+          initialView: {
+            runId, runCompleted: true, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
+            summary: { numerator: 1, denominator: 2 },
+            nodes: {
+              n_flag: { nodeId: 'n_flag', active: false, unlocked: true, completed: true, hasPendingEval: false, attemptCount: 1, canStartNewAttempt: false, allowedCommands: [], attempts: [], feedback: { verdictFields: { outcome: 'correct' } } },
+              n_wrong: { nodeId: 'n_wrong', active: false, unlocked: true, completed: true, hasPendingEval: false, attemptCount: 1, canStartNewAttempt: false, allowedCommands: [], attempts: [], feedback: { verdictFields: { outcome: 'incorrect' } } },
+            },
+          },
+        },
+      });
       if (url.pathname === `/api/teacher/analytics/student/${studentId}` || url.pathname === `/api/teacher/analytics/students/${studentId}`) {
         return okJson({ studentId, studentName: '目录成员', archived: false, range: { days: 30, from: nowIso, to: nowIso }, trend: [], knowledge: [], totals: { judgedCount: 2, correctCount: 1, pendingCount: 0, correctRate: 0.5 }, anomalies: [], redo: [], wrongQuestions: [], offline: { offlineShare: 0, activeSecTotal: 60, offlineSecTotal: 0 }, lectures: [] });
       }
@@ -172,26 +196,31 @@ describe('PR229 门户与资源库前端接线集成测试', () => {
     });
 
     const studentView = renderWithPortal('student', 'learning', `/s/attempts/${attemptId}`, <Routes><Route path="/s/attempts/:attemptId" element={<StudentAttemptReviewPage />} /></Routes>);
-    const details = (await screen.findByText('题目复盘')).closest('details') as HTMLDetailsElement;
-    details.open = true; fireEvent(details, new Event('toggle'));
+    expect(await screen.findByText('答对但存疑')).toBeVisible();
+    expect(screen.queryByText('题目复盘')).toBeNull();
 
-    const flagRow = (await within(details).findByText('答对但存疑')).closest('li') as HTMLElement;
-    expect(within(flagRow).queryByRole('textbox')).toBeNull();
-    fireEvent.click(within(flagRow).getByRole('button', { name: '标记存疑' }));
-    expect(await within(flagRow).findByRole('button', { name: '取消存疑标记' })).toBeVisible();
+    const flagCard = document.getElementById('node-n_flag')!;
+    fireEvent.pointerDown(within(flagCard).getByRole('button', { name: '第 1 题更多' }), { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole('menuitem', { name: '标记不会（进错题本）' }));
+    await waitFor(() => expect(within(flagCard).getByLabelText('标过不会')).toBeInTheDocument());
 
-    const wrongRow = within(details).getByText('答错后订正').closest('li') as HTMLElement;
-    expect(within(wrongRow).queryByRole('button', { name: '标记存疑' })).toBeNull();
-    fireEvent.change(within(wrongRow).getByRole('textbox'), { target: { value: '重新核对后选择甲。' } });
-    fireEvent.click(within(wrongRow).getByRole('button', { name: '保存订正' }));
-    expect(await within(details).findByText('已保存')).toBeVisible();
+    const wrongCard = document.getElementById('node-n_wrong')!;
+    fireEvent.pointerDown(within(wrongCard).getByRole('button', { name: '第 2 题更多' }), { button: 0, ctrlKey: false });
+    expect(screen.queryByRole('menuitem', { name: /不会/ })).toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    fireEvent.click(within(wrongCard).getByRole('button', { name: /原题重做订正/ }));
+    const noteInput = await within(wrongCard).findByPlaceholderText(/记录这道题卡住的原因/);
+    fireEvent.change(noteInput, { target: { value: '重新核对后选择甲。' } });
+    fireEvent.click(within(wrongCard).getByRole('button', { name: '保存订正笔记' }));
+    expect(await within(wrongCard).findByText('错因订正笔记已保存')).toBeVisible();
     studentView.unmount();
 
     const studentReload = renderWithPortal('student', 'learning', `/s/attempts/${attemptId}`, <Routes><Route path="/s/attempts/:attemptId" element={<StudentAttemptReviewPage />} /></Routes>);
-    const reloadedDetails = (await screen.findByText('题目复盘')).closest('details') as HTMLDetailsElement;
-    reloadedDetails.open = true; fireEvent(reloadedDetails, new Event('toggle'));
-    const reloadedWrongRow = (await within(reloadedDetails).findByText('答错后订正')).closest('li') as HTMLElement;
-    expect(within(reloadedWrongRow).getByRole('textbox')).toHaveValue('重新核对后选择甲。');
+    expect(await screen.findByText('答错后订正')).toBeVisible();
+    const reloadedWrongCard = document.getElementById('node-n_wrong')!;
+    fireEvent.click(within(reloadedWrongCard).getByRole('button', { name: /查看已订正记录|原题重做订正/ }));
+    expect(await within(reloadedWrongCard).findByPlaceholderText(/记录这道题卡住的原因/)).toHaveValue('重新核对后选择甲。');
     studentReload.unmount();
 
     const teacherStudentView = renderWithPortal('teacher', 'management', `/t/students/${studentId}?days=all`, <Routes><Route path="/t/students/:id" element={<StudentHomePage />} /></Routes>);
@@ -278,7 +307,7 @@ describe('PR229 门户与资源库前端接线集成测试', () => {
     expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled();
 
     expect(screen.queryByRole('button', { name: '提交本题' })).toBeNull();
-    fireEvent.click(screen.getByRole('radio', { name: '甲' }));
+    fireEvent.click(screen.getByRole('radio', { name: /甲/ }));
     const confirmBtn = screen.getByRole('button', { name: '交卷' });
     await waitFor(() => expect(confirmBtn).toBeEnabled());
     fireEvent.click(confirmBtn);

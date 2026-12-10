@@ -1,10 +1,21 @@
 """Probe the ordinary formal-answer page with real pointer strokes."""
 
 import json
+import re
 import sys
 from urllib.parse import quote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
+
+
+def ensure_formal_pad_open(question):
+    btn = question.get_by_role("button", name="手写", exact=True)
+    btn.wait_for(state="visible")
+    if btn.get_attribute("aria-expanded") != "true":
+        btn.click()
+    canvas = question.locator('[data-tool-surface="ownclass.ink"] canvas')
+    canvas.wait_for(state="visible")
+    return canvas
 
 
 def check_formal_ink(browser, case):
@@ -65,8 +76,7 @@ def check_formal_ink(browser, case):
             page.evaluate("() => sessionStorage.setItem('formal-ink-drop-draft', '1')")
 
         def open_pad():
-            question.get_by_role("button", name="手写作答", exact=True).click()
-            canvas.wait_for()
+            ensure_formal_pad_open(question)
 
         def draw():
             canvas.scroll_into_view_if_needed()
@@ -187,10 +197,7 @@ def check_durable_replay(browser, case):
             return page.locator(f"#node-{node_id}")
 
         def ink_pad(question):
-            question.get_by_role("button", name="手写作答", exact=True).click()
-            canvas = question.locator('[data-tool-surface="ownclass.ink"] canvas')
-            canvas.wait_for()
-            return canvas
+            return ensure_formal_pad_open(question)
 
         def pixels(canvas):
             return canvas.evaluate("""canvas =>
@@ -199,7 +206,7 @@ def check_durable_replay(browser, case):
 
         open_run(case["token"], case["runId"])
         question = card(case["nodeId"])
-        scalar = question.locator("textarea").first
+        scalar = question.get_by_label("最终答案")
         scalar.fill("4")
         expect(page.get_by_text("草稿已存到本机")).to_be_visible()
         write_fault("scalar")
@@ -231,12 +238,12 @@ def check_durable_replay(browser, case):
         expect(scalar).to_have_value("5")
         assert pixels(ink_pad(question))
         assert not pixels(ink_pad(card(case["neighborNodeId"])))
-        expect(card(case["neighborNodeId"]).locator("textarea").first).to_have_value("")
+        expect(card(case["neighborNodeId"]).get_by_label("最终答案")).to_have_value("")
         assert not commands and not freezes
 
         open_run(case["otherToken"], case["otherRunId"])
         other = card(case["otherNodeId"])
-        expect(other.locator("textarea").first).to_have_value("")
+        expect(other.get_by_label("最终答案")).to_have_value("")
         assert not pixels(ink_pad(other))
         open_run(case["token"], case["runId"])
         expect(scalar).to_have_value("5")
@@ -270,7 +277,7 @@ def check_durable_replay(browser, case):
         assert len(facts) == 1 and len(freezes) == 2 and commands[1] == commands[0]
         assert cache(case["nodeId"], "submission") == frozen
         page.reload()
-        expect(page.get_by_text("已提交 1 / 4 题")).to_be_visible()
+        expect(page.get_by_text("已提交 1 / 4 题", exact=True)).to_be_visible()
         assert len(commands) == 2 and len(freezes) == 2
         print("Chromium: local draft quota failure, account/question isolation, pending-ID recovery and exact replay passed.",
               flush=True)
@@ -294,9 +301,10 @@ def check_eraser_cancel(browser, case):
         question = page.locator("#node-" + case["nodeId"])
         pad = question.locator('[data-tool-surface="ownclass.ink"]')
         canvas = pad.locator("canvas")
+        eraser_name = re.compile(r"^橡皮擦?$")
 
         def open_pad():
-            question.get_by_role("button", name="手写作答", exact=True).click()
+            ensure_formal_pad_open(question)
             canvas.scroll_into_view_if_needed()
 
         def snapshot():
@@ -331,7 +339,7 @@ def check_eraser_cancel(browser, case):
         open_pad()
         assert snapshot() == saved
 
-        pad.get_by_role("button", name="橡皮擦", exact=True).click()
+        pad.get_by_role("button", name=eraser_name).click()
         canvas.evaluate("""el => el.addEventListener('pointerdown',
             event => { el.dataset.testPointerId = event.pointerId; }, { once: true })""")
         begin_stroke(12, 3)
@@ -344,7 +352,7 @@ def check_eraser_cancel(browser, case):
         open_pad()
         assert snapshot() == saved
 
-        pad.get_by_role("button", name="橡皮擦", exact=True).click()
+        pad.get_by_role("button", name=eraser_name).click()
         begin_stroke(12, 3)
         page.mouse.up()
         assert snapshot()["pixels"] == 0

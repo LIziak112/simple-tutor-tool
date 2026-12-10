@@ -1,11 +1,10 @@
 /**
- * OwnClass v3 Real React TSX Registries
+ * OwnClass v3 Real React TSX Registries (V2 Header Trigger & Single-Canvas Parity)
  *
- * Mounts production block & tool components:
  * - `RichMarkdown` (`@/features/markdown/RichMarkdown`) -> BlockRendererRegistry
- * - `KernelAnnotationPanel` -> ToolMountRegistry (`ownclass.annotation`, eagerMount + keepSurfaceVisibleWhenInactive)
- * - `KernelScratchpadPanel` -> ToolMountRegistry (`ownclass.scratchpad`, live stroke count `演算纸 · N 笔`)
- * - Non-exclusive three-canvas coexistence within each question (formal ink, stem annotation, and scratchpad stay open simultaneously)
+ * - `KernelAnnotationPanel` -> ToolMountRegistry (`ownclass.annotation`, order 10, frameless `圈画`)
+ * - Strictly mutually-exclusive `ownclass.scratchpad` (`草稿`, non-handwritten) OR `ownclass.ink` (`手写`, handwritten) at order 20
+ * - `KernelAiCompanionPanel` -> ToolMountRegistry (`ownclass.ai_companion`, order 30, frameless `✨`)
  */
 import type { RunId } from '@learning-kernel/core';
 import {
@@ -15,8 +14,9 @@ import {
   ToolMountRegistry,
 } from '@ownclass/web-sdk';
 import { slotNumberedContentOf } from '@tutor/md-dsl';
-import { Highlighter, NotebookPen, PenLine, Sparkles } from 'lucide-react';
+import { NotebookPen, Pencil, Sparkles } from 'lucide-react';
 import { Fragment, type ReactNode } from 'react';
+import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
 import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
@@ -25,6 +25,7 @@ import type { ScratchpadLayoutMode } from './KernelNoteScratchpad.js';
 import { KernelScratchpadPanel } from './KernelScratchpadPanel.js';
 import { extractNestedBlockItems, toSafePublicProps } from './ownclass-registries.js';
 import { optionInkAnchor, questionInkAnchor } from './question-ink-anchors.js';
+import { judgeDisplayStemOf } from './slot-input-renderers.js';
 
 export interface KernelToolExtra {
   readonly runId: RunId;
@@ -33,6 +34,10 @@ export interface KernelToolExtra {
   readonly nodeId?: string;
   readonly annotationTargetId?: string | undefined;
   readonly annotationDraftScope?: string | undefined;
+  readonly annotationVisible?: boolean | undefined;
+  readonly annotationStrokeCount?: number | undefined;
+  readonly onAnnotationStrokeCountChange?: ((count: number) => void) | undefined;
+  readonly onShowAnnotation?: (() => void) | undefined;
   readonly scratchScope?: string | undefined;
   readonly scratchBusy?: boolean | undefined;
   readonly scratchStrokeCount?: number | undefined;
@@ -42,6 +47,8 @@ export interface KernelToolExtra {
   readonly stemPreviewNode?: ReactNode | undefined;
   readonly formalInkManagedInline?: boolean | undefined;
   readonly formalInkExpanded?: boolean | undefined;
+  readonly formalInkHasStrokes?: boolean | undefined;
+  readonly hasOtherScopePointerActive?: boolean | undefined;
   readonly onExpandFormalInk?: (() => void) | undefined;
   readonly onCollapseFormalInk?: (() => void) | undefined;
   readonly onScratchSettling?: ((flush: (() => Promise<boolean>) | undefined) => void) | undefined;
@@ -53,13 +60,6 @@ export interface KernelToolExtra {
     | { readonly text: string; readonly seq: number }
     | undefined;
 }
-
-const TOOL_TRIGGER_BASE =
-  'inline-flex min-h-11 min-w-11 pointer-coarse:min-h-11 pointer-coarse:px-3 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors';
-const TOOL_TRIGGER_IDLE =
-  'border-[var(--border-control)] bg-card text-foreground hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]';
-const TOOL_TRIGGER_ACTIVE =
-  'border-primary bg-[var(--surface-selected)] text-primary shadow-2xs';
 
 function materialSlotIds(value: unknown): readonly { readonly id: string }[] {
   if (!Array.isArray(value)) return [];
@@ -105,7 +105,7 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
       const contentMd = slotNumberedContentOf(rawContentMd, materialSlotIds(props['slots']));
       return (
         <section
-          className="space-y-2.5 text-[15px] leading-[1.75] text-foreground"
+          className="space-y-2.5 text-base leading-[1.75] text-foreground"
           data-block-kind={ctx.item.kind}
         >
           {title ? (
@@ -176,20 +176,45 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
   });
 
   reg.register({
+    kind: 'ownclass.question.judge',
+    displayName: '判断题题干块（末尾空标记转括号）',
+    supportsAnnotations: true,
+    render: (ctx) => {
+      const props = toSafePublicProps(ctx.item.publicPayload);
+      const rawStemMd =
+        typeof props['stemMd'] === 'string' ? props['stemMd'] : '';
+      return (
+        <div className="space-y-2" data-block-kind={ctx.item.kind}>
+          <div data-question-ink-anchor={questionInkAnchor(ctx.item, 'stem', rawStemMd)}>
+            <RichMarkdown
+              source={judgeDisplayStemOf(rawStemMd)}
+              className="question-markdown text-base leading-[1.75]"
+            />
+          </div>
+        </div>
+      );
+    },
+  });
+
+  reg.register({
     kind: 'ownclass.question.*',
     displayName: '题目块（RichMarkdown 题干 + 公开选项）',
     supportsAnnotations: true,
     render: (ctx) => {
       const props = toSafePublicProps(ctx.item.publicPayload);
-      const stemMd =
+      const rawStemMd =
         typeof props['stemMd'] === 'string' ? props['stemMd'] : '';
+      const displayStem = rawStemMd;
       const options = Array.isArray(props['options'])
         ? props['options'].filter((opt): opt is string => typeof opt === 'string')
         : [];
       return (
         <div className="space-y-2" data-block-kind={ctx.item.kind}>
-          <div data-question-ink-anchor={questionInkAnchor(ctx.item, 'stem', stemMd)}>
-            <RichMarkdown source={stemMd} />
+          <div data-question-ink-anchor={questionInkAnchor(ctx.item, 'stem', rawStemMd)}>
+            <RichMarkdown
+              source={displayStem}
+              className="question-markdown text-base leading-[1.75]"
+            />
           </div>
           {options.length > 0 ? (
             <ul className="space-y-1 pl-4 text-sm">
@@ -221,10 +246,10 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
 }
 
 /**
- * Real React ToolMountRegistry with single-question three-canvas coexistence:
- * - `ownclass.ink`, `ownclass.annotation`, and `ownclass.scratchpad` have zero intra-question `exclusiveGroup` preemption;
- * - `ownclass.annotation` mounts eagerly and keeps its Portal surface unhidden when inactive;
- * - `ownclass.scratchpad` displays live `演算纸 · N 笔` stroke count when strokes exist.
+ * Real React ToolMountRegistry aligned 1:1 with V2 `AttemptQuestionMeta`:
+ * - Order 10: `ownclass.annotation` (`圈画`)
+ * - Order 20: Strictly mutually-exclusive `ownclass.scratchpad` (`草稿`) OR `ownclass.ink` (`手写`)
+ * - Order 30: `ownclass.ai_companion` (`✨`, `aria-label="AI 伴学"`)
  */
 export function createReactToolMountRegistry(): ToolMountRegistry<
   ReactNode,
@@ -233,54 +258,8 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
   const reg = new ToolMountRegistry<ReactNode, KernelToolExtra>();
 
   reg.register({
-    toolId: 'ownclass.ink',
-    displayName: '手写作答',
-    iconKey: 'pen',
-    allowedMounts: ['block-header', 'page-header'],
-    defaultMount: 'block-header',
-    surfaceMount: 'slot-inline',
-    activationMode: 'toggle',
-    keepAlive: true,
-    crossScopeExclusiveGroup: 'cross-scope-pointer',
-    defaultOrder: 10,
-    isAvailable: (ctx) => Boolean(ctx.slotDriverIds?.includes('ownclass.ink')) && !ctx.readOnly,
-    renderTrigger: (ctx) => (
-      <button
-        type="button"
-        onClick={() => {
-          if (ctx.isActive) {
-            ctx.deactivate();
-            ctx.extra?.onCollapseFormalInk?.();
-          } else {
-            ctx.activate();
-            ctx.extra?.onExpandFormalInk?.();
-          }
-        }}
-        aria-pressed={ctx.isActive}
-        className={`${TOOL_TRIGGER_BASE} ${ctx.isActive ? TOOL_TRIGGER_ACTIVE : TOOL_TRIGGER_IDLE}`}
-      >
-        <PenLine aria-hidden className="size-3.5" />
-        <span>{ctx.isActive ? '收起手写' : '手写作答'}</span>
-      </button>
-    ),
-    renderSurface: (ctx) => {
-      if (ctx.extra?.formalInkManagedInline) return null;
-      return (
-        <div className="mt-2">
-          <KernelInkPad
-            inputEnabled={!ctx.readOnly && ctx.isActive}
-            initial={ctx.extra?.initialInkDoc}
-            label="手写演算区"
-            onDocChange={(doc) => ctx.extra?.onInkChange?.(doc)}
-          />
-        </div>
-      );
-    },
-  });
-
-  reg.register({
     toolId: 'ownclass.annotation',
-    displayName: '圈画题干',
+    displayName: '圈画',
     iconKey: 'highlighter',
     allowedMounts: ['block-header', 'page-header'],
     defaultMount: 'block-header',
@@ -290,29 +269,34 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
     eagerMount: true,
     keepSurfaceVisibleWhenInactive: true,
     crossScopeExclusiveGroup: 'cross-scope-pointer',
-    defaultOrder: 20,
+    defaultOrder: 10,
     isAvailable: (ctx) => Boolean(ctx.nodeId),
-    renderTrigger: (ctx) => (
-      <button
-        type="button"
-        onClick={ctx.toggle}
-        aria-pressed={ctx.isActive}
-        className={`${TOOL_TRIGGER_BASE} ${
-          ctx.isActive ? TOOL_TRIGGER_ACTIVE : TOOL_TRIGGER_IDLE
-        }`}
-      >
-        <Highlighter aria-hidden className="size-3.5" />
-        <span>
-          {ctx.isActive
-            ? ctx.readOnly
-              ? '收起圈画'
-              : '完成圈画'
-            : ctx.readOnly
-              ? '查看题干圈画'
-              : '圈画题干'}
-        </span>
-      </button>
-    ),
+    renderTrigger: (ctx) => {
+      if (ctx.readOnly) return null;
+      const strokeCount = ctx.extra?.annotationStrokeCount ?? 0;
+      const highlighted = ctx.isActive || strokeCount > 0;
+      return (
+        <Button
+          type="button"
+          variant="ghost"
+          title="圈画题干"
+          aria-pressed={ctx.isActive}
+          aria-expanded={ctx.isActive}
+          data-annotation-trigger=""
+          onClick={() => {
+            if (!ctx.isActive) ctx.extra?.onShowAnnotation?.();
+            ctx.toggle();
+          }}
+          className={`h-11 min-w-11 pointer-coarse:min-h-11 gap-1.5 px-2 text-sm font-medium ${
+            ctx.isActive ? 'bg-accent text-primary' : ''
+          }`}
+        >
+          <Pencil aria-hidden className={`size-4 ${highlighted ? 'text-primary' : ''}`} />
+          <span className="sr-only sm:not-sr-only">圈画</span>
+          {strokeCount > 0 ? <span aria-hidden className="size-1.5 rounded-full bg-primary" /> : null}
+        </Button>
+      );
+    },
     renderSurface: (ctx) =>
       ctx.extra?.runId && ctx.extra.client && ctx.nodeId ? (
         <KernelAnnotationPanel
@@ -323,56 +307,9 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
           active={ctx.isActive}
           targetId={ctx.extra.annotationTargetId}
           draftScope={ctx.extra.annotationDraftScope}
+          visible={ctx.extra.annotationVisible ?? true}
+          onStrokeCountChange={ctx.extra.onAnnotationStrokeCountChange}
           onClose={ctx.deactivate}
-        />
-      ) : null,
-  });
-
-  reg.register({
-    toolId: 'ownclass.scratchpad',
-    displayName: '演算纸',
-    iconKey: 'notebook-pen',
-    allowedMounts: ['block-header', 'page-header'],
-    defaultMount: 'block-header',
-    surfaceMount: 'slot-inline',
-    activationMode: 'toggle',
-    keepAlive: true,
-    crossScopeExclusiveGroup: 'cross-scope-pointer',
-    defaultOrder: 25,
-    isAvailable: (ctx) =>
-      (ctx.role === 'student' || ctx.role === 'personal') && Boolean(ctx.nodeId) && !ctx.readOnly,
-    renderTrigger: (ctx) => {
-      const strokeCount = ctx.extra?.scratchStrokeCount ?? 0;
-      const baseLabel = strokeCount > 0 ? `演算纸 · ${strokeCount} 笔` : '演算纸';
-      const label = ctx.isActive
-        ? strokeCount > 0
-          ? `收起 · ${baseLabel}`
-          : '收起演算纸'
-        : baseLabel;
-      return (
-        <button
-          type="button"
-          onClick={ctx.toggle}
-          aria-pressed={ctx.isActive}
-          className={`${TOOL_TRIGGER_BASE} ${ctx.isActive ? TOOL_TRIGGER_ACTIVE : TOOL_TRIGGER_IDLE}`}
-        >
-          <NotebookPen aria-hidden className="size-3.5" />
-          <span>{label}</span>
-        </button>
-      );
-    },
-    renderSurface: (ctx) =>
-      ctx.extra && ctx.nodeId ? (
-        <KernelScratchpadPanel
-          runId={ctx.extra.runId}
-          nodeId={ctx.nodeId}
-          scope={ctx.extra.scratchScope}
-          inputEnabled={ctx.isActive && !ctx.readOnly && !ctx.extra.scratchBusy}
-          onSettling={ctx.extra.onScratchSettling}
-          layout={ctx.extra.scratchLayout}
-          onLayoutChange={ctx.extra.onScratchLayoutChange}
-          onStrokeCountChange={ctx.extra.onScratchStrokeCountChange}
-          stemPreview={ctx.extra.stemPreviewNode}
         />
       ) : null,
   });
@@ -393,8 +330,129 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
   });
 
   reg.register({
+    toolId: 'ownclass.ink',
+    displayName: '手写',
+    iconKey: 'pen',
+    allowedMounts: ['block-header', 'page-header'],
+    defaultMount: 'block-header',
+    surfaceMount: 'slot-inline',
+    activationMode: 'toggle',
+    keepAlive: true,
+    crossScopeExclusiveGroup: 'cross-scope-pointer',
+    defaultOrder: 20,
+    isAvailable: (ctx) => Boolean(ctx.slotDriverIds?.includes('ownclass.ink')) && !ctx.readOnly,
+    renderTrigger: (ctx) => {
+      const managedInline = Boolean(ctx.extra?.formalInkManagedInline);
+      const isExpanded = managedInline ? Boolean(ctx.extra?.formalInkExpanded) : ctx.isActive;
+      const hasStrokes = Boolean(ctx.extra?.formalInkHasStrokes);
+      const highlighted = isExpanded || ctx.isActive || hasStrokes;
+      return (
+        <Button
+          type="button"
+          variant="ghost"
+          title="手写作答"
+          aria-pressed={ctx.isActive}
+          aria-expanded={isExpanded}
+          data-paper-trigger=""
+          onClick={() => {
+            if (!managedInline) {
+              ctx.toggle();
+              return;
+            }
+            if (!isExpanded) {
+              ctx.activate();
+              ctx.extra?.onExpandFormalInk?.();
+              return;
+            }
+            if (!ctx.isActive && ctx.extra?.hasOtherScopePointerActive) {
+              ctx.activate();
+              return;
+            }
+            ctx.deactivate();
+            ctx.extra?.onCollapseFormalInk?.();
+          }}
+          className={`h-11 min-w-11 pointer-coarse:min-h-11 gap-1.5 px-2 text-sm font-medium ${
+            isExpanded ? 'bg-accent/60 text-primary' : ''
+          }`}
+        >
+          <NotebookPen aria-hidden className={`size-4 ${highlighted ? 'text-primary' : ''}`} />
+          <span className="sr-only sm:not-sr-only">手写</span>
+          {hasStrokes ? <span aria-hidden className="size-1.5 rounded-full bg-primary" /> : null}
+        </Button>
+      );
+    },
+    renderSurface: (ctx) => {
+      if (ctx.extra?.formalInkManagedInline) return null;
+      return (
+        <div className="mt-2">
+          <KernelInkPad
+            inputEnabled={!ctx.readOnly && ctx.isActive}
+            initial={ctx.extra?.initialInkDoc}
+            label="手写演算区"
+            onDocChange={(doc) => ctx.extra?.onInkChange?.(doc)}
+          />
+        </div>
+      );
+    },
+  });
+
+  reg.register({
+    toolId: 'ownclass.scratchpad',
+    displayName: '草稿',
+    iconKey: 'notebook-pen',
+    allowedMounts: ['block-header', 'page-header'],
+    defaultMount: 'block-header',
+    surfaceMount: 'slot-inline',
+    activationMode: 'toggle',
+    keepAlive: true,
+    crossScopeExclusiveGroup: 'cross-scope-pointer',
+    defaultOrder: 20,
+    isAvailable: (ctx) =>
+      (ctx.role === 'student' || ctx.role === 'personal') &&
+      Boolean(ctx.nodeId) &&
+      !ctx.slotDriverIds?.includes('ownclass.ink') &&
+      !ctx.readOnly,
+    renderTrigger: (ctx) => {
+      const strokeCount = ctx.extra?.scratchStrokeCount ?? 0;
+      const highlighted = ctx.isActive || strokeCount > 0;
+      return (
+        <Button
+          type="button"
+          variant="ghost"
+          title="草稿纸"
+          aria-pressed={ctx.isActive}
+          aria-expanded={ctx.isActive}
+          data-paper-trigger=""
+          onClick={ctx.toggle}
+          className={`h-11 min-w-11 pointer-coarse:min-h-11 gap-1.5 px-2 text-sm font-medium ${
+            ctx.isActive ? 'bg-accent text-primary' : ''
+          }`}
+        >
+          <NotebookPen aria-hidden className={`size-4 ${highlighted ? 'text-primary' : ''}`} />
+          <span className="sr-only sm:not-sr-only">草稿</span>
+          {strokeCount > 0 ? <span aria-hidden className="size-1.5 rounded-full bg-primary" /> : null}
+        </Button>
+      );
+    },
+    renderSurface: (ctx) =>
+      ctx.extra && ctx.nodeId ? (
+        <KernelScratchpadPanel
+          runId={ctx.extra.runId}
+          nodeId={ctx.nodeId}
+          scope={ctx.extra.scratchScope}
+          inputEnabled={ctx.isActive && !ctx.readOnly && !ctx.extra.scratchBusy}
+          onSettling={ctx.extra.onScratchSettling}
+          layout={ctx.extra.scratchLayout}
+          onLayoutChange={ctx.extra.onScratchLayoutChange}
+          onStrokeCountChange={ctx.extra.onScratchStrokeCountChange}
+          stemPreview={ctx.extra.stemPreviewNode}
+        />
+      ) : null,
+  });
+
+  reg.register({
     toolId: 'ownclass.ai_companion',
-    displayName: 'AI 伴学与记忆',
+    displayName: 'AI 伴学',
     iconKey: 'sparkles',
     allowedMounts: ['block-header', 'page-header'],
     defaultMount: 'block-header',
@@ -403,17 +461,19 @@ export function createReactToolMountRegistry(): ToolMountRegistry<
     defaultOrder: 30,
     isAvailable: () => true,
     renderTrigger: (ctx) => (
-      <button
+      <Button
         type="button"
+        variant="ghost"
         onClick={ctx.toggle}
         aria-pressed={ctx.isActive}
-        className={`${TOOL_TRIGGER_BASE} ${
-          ctx.isActive ? TOOL_TRIGGER_ACTIVE : TOOL_TRIGGER_IDLE
+        aria-label="AI 伴学"
+        title="AI 伴学"
+        className={`size-11 pointer-coarse:min-h-11 p-0 ${
+          ctx.isActive ? 'bg-accent text-primary' : ''
         }`}
       >
-        <Sparkles aria-hidden className="size-3.5" />
-        <span>{ctx.isActive ? '收起伴学' : 'AI 伴学'}</span>
-      </button>
+        <Sparkles aria-hidden className={`size-4 ${ctx.isActive ? 'text-primary' : ''}`} />
+      </Button>
     ),
     renderSurface: (ctx) =>
       ctx.extra?.runId && ctx.extra.client ? (

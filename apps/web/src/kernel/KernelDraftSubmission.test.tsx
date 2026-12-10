@@ -365,7 +365,7 @@ it('tracks focus/visibility/offline telemetry without advancing clientAt past Da
     </MemoryRouter>,
   );
 
-  const cardA = await screen.findByRole('link', { name: /第 1 题/ });
+  const cardA = await screen.findByRole('button', { name: /^第 1 题，/ });
   expect(cardA).toBeVisible();
   expect(telemetryBatches).toHaveLength(0);
 
@@ -439,7 +439,7 @@ it('stays completely silent in readOnly mode and degrades safely when client lac
       <KernelAttemptWorkspace runId={runId} spec={spec} publicItems={publicItems} client={roClient} initialView={roView} readOnly />
     </MemoryRouter>,
   );
-  await screen.findByRole('link', { name: /第 1 题/ });
+  await screen.findByRole('button', { name: /^第 1 题，/ });
   act(() => {
     window.dispatchEvent(new Event('offline'));
     document.dispatchEvent(new Event('visibilitychange'));
@@ -577,7 +577,7 @@ it('F-06: batch-registers all 4 offline-hydrated questions on reload and syncs q
   );
 
   // Page reloads while offline; student stays focused on question 1 only
-  expect(await screen.findByRole('link', { name: /第 1 题/ })).toHaveAttribute('aria-current', 'location');
+  expect(await screen.findByRole('button', { name: /^第 1 题，/ })).toHaveAttribute('aria-current', 'location');
   expect(savedByNode.size).toBe(0);
 
   // Reconnect network and emit 'online' without touching questions 2, 3, or 4

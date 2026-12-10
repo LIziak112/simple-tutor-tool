@@ -257,7 +257,7 @@ describe("PersonalLearningWorkspace & /p/learn 全链路闭环", () => {
     expect(submitBtn).toBeEnabled();
     expect(screen.getByTestId("mock-kernel-run")).toHaveAttribute("data-portal", "student");
     expect(screen.getByTestId("mock-kernel-run")).toHaveAttribute("data-back-href", "/p/learn/wrong");
-    expect(screen.getByText("题目复盘")).toBeInTheDocument();
+    expect(screen.queryByText("题目复盘")).toBeNull();
 
     fireEvent.click(submitBtn);
     await waitFor(() => {

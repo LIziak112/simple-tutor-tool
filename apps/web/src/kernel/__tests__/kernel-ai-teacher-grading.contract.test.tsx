@@ -599,7 +599,7 @@ describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic i
 
     fireEvent.click(within(soloCard).getByRole('button', { name: '右侧并排对照' }));
     expect(soloDock).toHaveAttribute('data-dock-mode', 'floating');
-    fireEvent.click(within(soloCard).getByRole('button', { name: '收起伴学' }));
+    fireEvent.click(within(soloCard).getByRole('button', { name: 'AI 伴学' }));
     expect(soloCard.querySelector('[data-slot="ai-companion-floating-drawer"]')).toBeNull();
 
     // 2. 打开材料分栏题 AI 伴学 -> 同样在 floating 与 docked 之间实时双向切换且手写祖先链零 transform

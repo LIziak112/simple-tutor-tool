@@ -85,6 +85,7 @@ export function KernelAnnotationPanel({
   targetId,
   draftScope,
   visible = true,
+  onStrokeCountChange,
 }: {
   readonly runId: RunId;
   readonly nodeId: string;
@@ -95,6 +96,7 @@ export function KernelAnnotationPanel({
   readonly targetId?: string | undefined;
   readonly draftScope?: string | undefined;
   readonly visible?: boolean | undefined;
+  readonly onStrokeCountChange?: ((count: number) => void) | undefined;
 }) {
   const inkPrefs = useKernelInkPreferences();
   const profile = useInkProfileSelection();
@@ -265,7 +267,18 @@ export function KernelAnnotationPanel({
     }
   }
 
-  const hasActiveStrokes = shown.kind === 'native' && shown.strokes.some((s) => !s.deleted);
+  const activeStrokeCount =
+    shown.kind === 'native'
+      ? shown.strokes.filter((s) => !s.deleted).length
+      : shown.kind === 'historical'
+        ? shown.document.strokes.length
+        : 0;
+
+  useEffect(() => {
+    onStrokeCountChange?.(activeStrokeCount);
+  }, [activeStrokeCount, onStrokeCountChange]);
+
+  const hasActiveStrokes = activeStrokeCount > 0;
   const showOverlay = visible || active;
   const nativeCanvas =
     shown.kind === 'native' && target && showOverlay && (editable || attached.length > 0) ? (
@@ -298,7 +311,7 @@ export function KernelAnnotationPanel({
     showPhaseSwitcher ||
     showLoadingOrUnavailable ||
     unplaced.length > 0 ||
-    shown.kind === 'historical' ||
+    (shown.kind === 'historical' && showOverlay) ||
     showReadOnlyEmptyNotice ||
     Boolean(status) ||
     showLocalPendingStatus ||
@@ -347,7 +360,7 @@ export function KernelAnnotationPanel({
               />
             </div>
           ) : null}
-          {shown.kind === 'historical' ? (
+          {shown.kind === 'historical' && showOverlay ? (
             <div className="space-y-2">
               <p>
                 {baseStatus === 'error'

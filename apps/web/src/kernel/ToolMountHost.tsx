@@ -47,23 +47,31 @@ export function ToolMountHost<TExtra = unknown>({
   const plugins = registry.resolveTriggersForMount(mount, context, placement);
   if (plugins.length === 0) return null;
 
+  const renderedTriggers = plugins
+    .map((plugin) => {
+      const isActive = controller.isActive(context.scopeKey, plugin.toolId);
+      const triggerNode = plugin.renderTrigger?.({
+        ...context,
+        isActive,
+        toggle: () => controller.toggle(context.scopeKey, plugin.toolId),
+        activate: () => controller.activate(context.scopeKey, plugin.toolId),
+        deactivate: () => controller.deactivate(context.scopeKey, plugin.toolId),
+        ...(extra !== undefined ? { extra } : {}),
+      });
+      if (triggerNode === null || triggerNode === undefined) return null;
+      return (
+        <div key={plugin.toolId} data-tool-trigger={plugin.toolId}>
+          {triggerNode}
+        </div>
+      );
+    })
+    .filter((entry) => entry !== null);
+
+  if (renderedTriggers.length === 0) return null;
+
   return (
-    <div className={className ?? 'flex items-center gap-1.5'} data-tool-mount={mount}>
-      {plugins.map((plugin) => {
-        const isActive = controller.isActive(context.scopeKey, plugin.toolId);
-        return (
-          <div key={plugin.toolId} data-tool-trigger={plugin.toolId}>
-            {plugin.renderTrigger?.({
-              ...context,
-              isActive,
-              toggle: () => controller.toggle(context.scopeKey, plugin.toolId),
-              activate: () => controller.activate(context.scopeKey, plugin.toolId),
-              deactivate: () => controller.deactivate(context.scopeKey, plugin.toolId),
-              ...(extra !== undefined ? { extra } : {}),
-            })}
-          </div>
-        );
-      })}
+    <div className={className ?? 'flex items-center gap-1'} data-tool-mount={mount}>
+      {renderedTriggers}
     </div>
   );
 }

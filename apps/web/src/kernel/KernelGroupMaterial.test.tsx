@@ -499,30 +499,30 @@ describe('PR #208 BlockRendererRegistry Shared Material & Nested renderBlock Exp
     const card2 = document.getElementById(`node-${qSub2}`)!;
 
     // Verify 44px coarse-pointer classes on triggers & standalone hint button in after_attempt mode
-    expect(within(card1).getByRole('button', { name: '手写作答' }).className).toContain('pointer-coarse:min-h-11');
-    expect(within(card1).getByRole('button', { name: '查看思路提示' }).className).toContain('pointer-coarse:min-h-11');
+    expect(within(card1).getByRole('button', { name: '手写' }).className).toContain('pointer-coarse:min-h-11');
+    expect(within(card1).getByRole('button', { name: /给我一点提示/ }).className).toContain('pointer-coarse:min-h-11');
     expect(within(card1).queryByRole('button', { name: '提交本题' })).toBeNull();
 
     // 1) Open AI companion & InkPad on q-sub-1
     fireEvent.click(within(card1).getByRole('button', { name: 'AI 伴学' }));
-    fireEvent.click(within(card1).getByRole('button', { name: '手写作答' }));
-    expect(within(card1).getByRole('button', { name: '收起伴学' })).toHaveAttribute('aria-pressed', 'true');
-    expect(within(card1).getByRole('button', { name: '收起手写' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(within(card1).getByRole('button', { name: '手写' }));
+    expect(within(card1).getByRole('button', { name: 'AI 伴学' })).toHaveAttribute('aria-pressed', 'true');
+    expect(within(card1).getByRole('button', { name: '手写' })).toHaveAttribute('aria-pressed', 'true');
 
     // 2) Activate shared material ink -> preempts q-sub-1 InkPad while keeping q-sub-1 AI companion active!
     fireEvent.click(matToggle);
     expect(within(matAside).getByRole('button', { name: '完成圈画' })).toHaveAttribute('aria-pressed', 'true');
-    expect(within(card1).getByRole('button', { name: '手写作答' })).toHaveAttribute('aria-pressed', 'false');
-    expect(within(card1).getByRole('button', { name: '收起伴学' })).toHaveAttribute('aria-pressed', 'true');
+    expect(within(card1).getByRole('button', { name: '手写' })).toHaveAttribute('aria-pressed', 'false');
+    expect(within(card1).getByRole('button', { name: 'AI 伴学' })).toHaveAttribute('aria-pressed', 'true');
 
     // 3) Activate annotation on q-sub-2 -> preempts shared material ink!
-    fireEvent.click(within(card2).getByRole('button', { name: '圈画题干' }));
-    expect(within(card2).getByRole('button', { name: '完成圈画' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(within(card2).getByRole('button', { name: '圈画' }));
+    expect(within(card2).getByRole('button', { name: '圈画' })).toHaveAttribute('aria-pressed', 'true');
     expect(within(matAside).getByRole('button', { name: '圈画材料' })).toHaveAttribute('aria-pressed', 'false');
 
     // 4) Activate InkPad on q-sub-1 -> preempts q-sub-2 annotation!
-    fireEvent.click(within(card1).getByRole('button', { name: '手写作答' }));
-    expect(within(card1).getByRole('button', { name: '收起手写' })).toHaveAttribute('aria-pressed', 'true');
-    expect(within(card2).getByRole('button', { name: '圈画题干' })).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(within(card1).getByRole('button', { name: '手写' }));
+    expect(within(card1).getByRole('button', { name: '手写' })).toHaveAttribute('aria-pressed', 'true');
+    expect(within(card2).getByRole('button', { name: '圈画' })).toHaveAttribute('aria-pressed', 'false');
   });
 });

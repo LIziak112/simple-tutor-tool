@@ -262,7 +262,7 @@ describe('KernelAttemptWorkspace kind: lesson prose flow, shared material preser
     expect(screen.queryByLabelText('第 3 题阅读材料')).not.toBeInTheDocument();
 
     // 3. Only q1 (hintCount=2) shows "查看思路提示"; q2 and q3 (hintCount=0) do NOT show dead hint buttons!
-    const hintButtonsInitial = screen.getAllByRole('button', { name: '查看思路提示' });
+    const hintButtonsInitial = screen.getAllByRole('button', { name: /给我一点提示/ });
     expect(hintButtonsInitial).toHaveLength(1);
 
     // 4. First hint click -> shows Chinese "思路提示", ZERO raw "hint_1", button stays for 2nd hint
@@ -272,16 +272,16 @@ describe('KernelAttemptWorkspace kind: lesson prose flow, shared material preser
     });
     expect(screen.getByText('思路提示')).toBeInTheDocument();
     expect(screen.queryByText('hint_1')).not.toBeInTheDocument();
-    expect(screen.getAllByRole('button', { name: '查看思路提示' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: /给我一点提示/ })).toHaveLength(1);
 
     // 5. Second hint click -> unlocks hint_2 with numbered Chinese labels ("思路提示 1" / "思路提示 2") and hides button!
-    fireEvent.click(screen.getByRole('button', { name: '查看思路提示' }));
+    fireEvent.click(screen.getByRole('button', { name: /给我一点提示/ }));
     await waitFor(() => {
       expect(screen.getByText('第二条思路：比对主语指代。')).toBeInTheDocument();
     });
     expect(screen.getByText('思路提示 1')).toBeInTheDocument();
     expect(screen.getByText('思路提示 2')).toBeInTheDocument();
     expect(screen.queryByText('hint_2')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '查看思路提示' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /给我一点提示/ })).not.toBeInTheDocument();
   });
 });

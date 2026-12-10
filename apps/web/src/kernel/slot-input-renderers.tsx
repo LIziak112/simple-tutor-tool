@@ -1,15 +1,16 @@
 /**
- * OwnClass v3 触感槽位输入渲染器注册表（`createReactSlotInputRegistry`）
+ * OwnClass v3 触感槽位输入渲染器注册表（1:1 对齐 V2 `5fe76b9` 原版题型输入）
  *
- * - 对齐 `@tutor/contract` 权威题型：`multi`、`choice`、`judge`、`fill`、`response`、`solve`、`apply`、`find-error`。
- * - 题干已含 `[[...]]` 原位挖空的 `fill` 题自动隐藏底部重复填空框；无原位挖空的 `fill` 题与解答题最终结论槽接入 `KernelFinalAnswerInput`（支持本地零 CDN `MathLive` 公式键盘）。
- * - 含 `ownclass.ink` 的手写/解答题在最终结论下方默认展开 `KernelFormalInkWorkspace`。
+ * - 单选/多选：`flex flex-col gap-1.5` 单列全宽（`16px`，纯数字加点转义，无多选顶部说明小字）；
+ * - 判断题：全宽双大钮 `对` / `错`（配合 `judgeDisplayStemOf` 将题干末尾 `[[]]` / `:blank` 替换为 `（　）`）；
+ * - 计算/应用/纠错（`solve / apply / find-error`）：`最终答案` + `[普通输入 | 数学键盘]` + 单行 `h-11` `<input type="text">`；
+ * - 开放论述（`response`）：保留多行 `<textarea>` 且不挂数学键盘切换。
  */
 import {
   optionIndexToLetter,
-  SlotInputRegistry,
   type PublicItemDto,
   type PublicRunSpec,
+  SlotInputRegistry,
   type SlotInputRenderContext,
   toggleMultiChoiceValue,
 } from '@ownclass/web-sdk';
@@ -22,6 +23,7 @@ import {
   studentAnswerFromScalar,
 } from '@tutor/contract';
 import { expandSelectionIds, processor } from '@tutor/md-dsl';
+import { Check, X } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { KernelFinalAnswerInput } from './KernelFinalAnswerInput.js';
@@ -47,6 +49,17 @@ const FINAL_ANSWER_HANDWRITTEN_TYPES = new Set([
 ]);
 
 const INLINE_BLANK_RE = /\[\[[^[\]]*\]\]/g;
+const JUDGE_TAIL_BLANK_RE = /\s*(?:\[\[\]\]|:blank(?:\[[^\]]*\])?(?:\{[^}]*\})?)\s*$/;
+const PURE_NUMBER_DOT_OPTION_RE = /^(\s*\d+)\.(\s*)$/;
+
+/** 判断题题干显示形态：尾部 `[[]]` 或空白 `:blank` 替换为 `（　）`（对齐 V2 `judgeDisplayStemOf`）。 */
+export function judgeDisplayStemOf(stemMd: string): string {
+  return stemMd.replace(JUDGE_TAIL_BLANK_RE, '（　）');
+}
+
+function escapeChoiceOptionSource(text: string): string {
+  return text.replace(PURE_NUMBER_DOT_OPTION_RE, '$1\\.$2');
+}
 
 interface AstNodeLike {
   readonly type?: string;
@@ -77,7 +90,6 @@ export function countInlineStemBlanks(stemMd: string): number {
       INLINE_BLANK_RE.lastIndex = 0;
       const matches = node.value.match(INLINE_BLANK_RE);
       if (matches) count += matches.length;
-      return;
     }
     if (Array.isArray(node.children)) {
       for (const child of node.children) walk(child);
@@ -161,6 +173,30 @@ function summarizePlainPreview(md: string, maxChars = 68): string {
   return `${oneLine.slice(0, maxChars - 1)}…`;
 }
 
+function ChoiceOptionBody({ letter, text }: { readonly letter: string; readonly text: string }) {
+  return (
+    <>
+      <span className="w-5 shrink-0 text-center text-sm leading-7 font-semibold text-foreground">
+        <span className="sr-only">选项</span> {letter}
+      </span>
+      <RichMarkdown
+        source={escapeChoiceOptionSource(text)}
+        className="question-markdown min-w-0 flex-1 text-base leading-[1.75] [&_p]:my-0"
+      />
+    </>
+  );
+}
+
+function choiceOptionClassName(active: boolean, disabled: boolean): string {
+  return `flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 text-left outline-none transition-colors has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-ring ${
+    disabled ? 'cursor-not-allowed opacity-60' : ''
+  } ${
+    active
+      ? 'border-primary bg-primary/5 ring-1 ring-primary'
+      : 'border-border bg-card hover:border-primary/40 hover:bg-accent/40'
+  }`;
+}
+
 export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
   const registry = new SlotInputRegistry<ReactNode>();
 
@@ -213,7 +249,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
           }
           nextPairs.set(targetSlotId, nextOptionId);
         }
-        const sortedPairs = [...nextPairs].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+        const sortedPairs = [...nextPairs].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
         ctx.onChange(sortedPairs.length ? JSON.stringify({ kind: 'matching', pairs: Object.fromEntries(sortedPairs) }) : '');
       };
 
@@ -379,7 +415,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     },
   });
 
-  // 1. 单选题触感选项卡片
+  // 1. 单选题（V2 单列全宽 16px）
   registry.register({
     id: 'ownclass.input.choice',
     priority: 100,
@@ -391,56 +427,35 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
       const selected = ctx.value.trim().toUpperCase();
       const groupName = `choice-${ctx.nodeId}-${ctx.slot.slotId}`;
       return (
-        <fieldset className="space-y-2">
-          <legend className="sr-only">题目 {ctx.nodeId} 单选题选项</legend>
-          <div className="grid gap-2.5 sm:grid-cols-2">
-            {ctx.meta.options.map((optText, idx) => {
-              const letter = optionIndexToLetter(idx);
-              const active = selected === letter;
-              return (
-                <label
-                  key={`${groupName}:${letter}`}
-                  data-question-ink-anchor={ctx.item ? optionInkAnchor(ctx.item, ctx.meta.options, idx) : undefined}
-                  className={`group flex min-h-[50px] cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-within:ring-2 focus-within:ring-ring/35 ${
-                    ctx.disabled ? 'cursor-not-allowed opacity-60' : ''
-                  } ${
-                    active
-                      ? 'border-primary bg-[var(--surface-selected)] shadow-2xs'
-                      : 'border-[var(--border-control)] bg-card hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name={groupName}
-                    value={letter}
-                    checked={active}
-                    disabled={ctx.disabled}
-                    onChange={() => ctx.onChange(letter)}
-                    className="sr-only"
-                  />
-                  <span
-                    aria-hidden="true"
-                    className={`mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold transition-colors ${
-                      active
-                        ? 'bg-primary text-primary-foreground'
-                        : 'border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-muted-foreground group-hover:text-foreground'
-                    }`}
-                  >
-                    {letter}
-                  </span>
-                  <div className="min-w-0 flex-1 text-sm leading-relaxed text-foreground">
-                    <RichMarkdown source={optText} />
-                  </div>
-                </label>
-              );
-            })}
-          </div>
-        </fieldset>
+        <div className="flex flex-col gap-1.5" role="radiogroup" aria-label="单选题选项">
+          {ctx.meta.options.map((optText, idx) => {
+            const letter = optionIndexToLetter(idx);
+            const active = selected === letter;
+            return (
+              <label
+                key={`${groupName}:${letter}`}
+                data-question-ink-anchor={ctx.item ? optionInkAnchor(ctx.item, ctx.meta.options, idx) : undefined}
+                className={choiceOptionClassName(active, ctx.disabled)}
+              >
+                <input
+                  type="radio"
+                  name={groupName}
+                  value={letter}
+                  checked={active}
+                  disabled={ctx.disabled}
+                  onChange={() => ctx.onChange(letter)}
+                  className="sr-only"
+                />
+                <ChoiceOptionBody letter={letter} text={optText} />
+              </label>
+            );
+          })}
+        </div>
       );
     },
   });
 
-  // 2. 多选题触感选项卡片
+  // 2. 多选题（V2 单列全宽 16px，移除顶部说明小字）
   registry.register({
     id: 'ownclass.input.multi-choice',
     priority: 100,
@@ -454,62 +469,40 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
         ctx.value
           .split(',')
           .map((s) => s.trim().toUpperCase())
-          .filter(Boolean)
+          .filter(Boolean),
       );
       return (
-        <fieldset className="space-y-2">
-          <legend className="text-[11px] font-medium tracking-wide text-muted-foreground">
-            多选题 · 可选择多项
-          </legend>
-          <div className="grid gap-2.5 sm:grid-cols-2">
-            {ctx.meta.options.map((optText, idx) => {
-              const letter = optionIndexToLetter(idx);
-              const active = selectedSet.has(letter);
-              return (
-                <label
-                  key={`${ctx.nodeId}:${ctx.slot.slotId}:${letter}`}
-                  data-question-ink-anchor={ctx.item ? optionInkAnchor(ctx.item, ctx.meta.options, idx) : undefined}
-                  className={`group flex min-h-[50px] cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-within:ring-2 focus-within:ring-ring/35 ${
-                    ctx.disabled ? 'cursor-not-allowed opacity-60' : ''
-                  } ${
-                    active
-                      ? 'border-primary bg-[var(--surface-selected)] shadow-2xs'
-                      : 'border-[var(--border-control)] bg-card hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]'
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    value={letter}
-                    checked={active}
-                    disabled={ctx.disabled}
-                    onChange={() =>
-                      ctx.onChange(toggleMultiChoiceValue(ctx.value, letter))
-                    }
-                    className="sr-only"
-                  />
-                  <span
-                    aria-hidden="true"
-                    className={`mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold transition-colors ${
-                      active
-                        ? 'bg-primary text-primary-foreground'
-                        : 'border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-muted-foreground group-hover:text-foreground'
-                    }`}
-                  >
-                    {letter}
-                  </span>
-                  <div className="min-w-0 flex-1 text-sm leading-relaxed text-foreground">
-                    <RichMarkdown source={optText} />
-                  </div>
-                </label>
-              );
-            })}
-          </div>
+        <fieldset
+          aria-label="多选题选项"
+          className="m-0 flex flex-col gap-1.5 border-0 p-0"
+        >
+          {ctx.meta.options.map((optText, idx) => {
+            const letter = optionIndexToLetter(idx);
+            const active = selectedSet.has(letter);
+            return (
+              <label
+                key={`${ctx.nodeId}:${ctx.slot.slotId}:${letter}`}
+                data-question-ink-anchor={ctx.item ? optionInkAnchor(ctx.item, ctx.meta.options, idx) : undefined}
+                className={choiceOptionClassName(active, ctx.disabled)}
+              >
+                <input
+                  type="checkbox"
+                  value={letter}
+                  checked={active}
+                  disabled={ctx.disabled}
+                  onChange={() => ctx.onChange(toggleMultiChoiceValue(ctx.value, letter))}
+                  className="sr-only"
+                />
+                <ChoiceOptionBody letter={letter} text={optText} />
+              </label>
+            );
+          })}
         </fieldset>
       );
     },
   });
 
-  // 3. 判断题触感选项卡片
+  // 3. 判断题（V2 全宽双大钮 对 / 错）
   registry.register({
     id: 'ownclass.input.judge',
     priority: 100,
@@ -519,51 +512,60 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     render: (ctx) => {
       const normalized = ctx.value.trim().toLowerCase();
       const groupName = `judge-${ctx.nodeId}-${ctx.slot.slotId}`;
-      const choices = [
-        { val: 'true', label: '正确', symbol: '✓' },
-        { val: 'false', label: '错误', symbol: '✕' },
-      ] as const;
+      const labelClass = (selected: boolean) =>
+        `flex min-h-12 flex-1 cursor-pointer items-center justify-center gap-2 rounded-lg border-2 text-base font-medium outline-none transition-colors has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-ring ${
+          ctx.disabled ? 'cursor-not-allowed opacity-60' : ''
+        } ${
+          selected
+            ? 'border-primary bg-primary/10 text-primary'
+            : 'border-border bg-card text-foreground hover:bg-muted/60'
+        }`;
       return (
-        <fieldset className="max-w-md">
-          <legend className="sr-only">题目 {ctx.nodeId} 判断题</legend>
-          <div className="grid grid-cols-2 gap-3">
-            {choices.map((c) => {
-              const active = normalized === c.val;
-              return (
-                <label
-                  key={c.val}
-                  data-question-ink-anchor={ctx.item ? questionInkAnchor(ctx.item, 'option', c.val) : undefined}
-                  className={`flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-xl border px-4 text-sm font-medium transition-colors focus-within:ring-2 focus-within:ring-ring/35 ${
-                    ctx.disabled ? 'cursor-not-allowed opacity-60' : ''
-                  } ${
-                    active
-                      ? 'border-primary bg-[var(--surface-selected)] text-foreground shadow-2xs'
-                      : 'border-[var(--border-control)] bg-card text-muted-foreground hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-foreground'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name={groupName}
-                    value={c.val}
-                    checked={active}
-                    disabled={ctx.disabled}
-                    onChange={() => ctx.onChange(c.val)}
-                    className="sr-only"
-                  />
-                  <span aria-hidden="true" className="text-base">
-                    {c.symbol}
-                  </span>
-                  <span>{c.label}</span>
-                </label>
-              );
-            })}
-          </div>
-        </fieldset>
+        <div className="flex gap-3" role="radiogroup" aria-label="判断对错">
+          <label
+            data-question-ink-anchor={ctx.item ? questionInkAnchor(ctx.item, 'option', 'true') : undefined}
+            className={labelClass(normalized === 'true')}
+          >
+            <input
+              type="radio"
+              name={groupName}
+              aria-label="对"
+              value="true"
+              checked={normalized === 'true'}
+              disabled={ctx.disabled}
+              onChange={() => ctx.onChange('true')}
+              className="sr-only"
+            />
+            <span className="flex items-center gap-2">
+              <Check aria-hidden className={`size-5 ${normalized === 'true' ? '' : 'invisible'}`} />
+              <span>对</span>
+            </span>
+          </label>
+          <label
+            data-question-ink-anchor={ctx.item ? questionInkAnchor(ctx.item, 'option', 'false') : undefined}
+            className={labelClass(normalized === 'false')}
+          >
+            <input
+              type="radio"
+              name={groupName}
+              aria-label="错"
+              value="false"
+              checked={normalized === 'false'}
+              disabled={ctx.disabled}
+              onChange={() => ctx.onChange('false')}
+              className="sr-only"
+            />
+            <span className="flex items-center gap-2">
+              <X aria-hidden className={`size-5 ${normalized === 'false' ? '' : 'invisible'}`} />
+              <span>错</span>
+            </span>
+          </label>
+        </div>
       );
     },
   });
 
-  // 4. 填空题：题干已含 `[[...]]` 原位挖空时隐藏底部重复框；无原位挖空时保留底部输入并支持公式键盘
+  // 4. 填空题：题干已含 `[[...]]` 原位挖空时隐藏底部重复框；无原位挖空时保留底部单行输入并支持数学键盘
   registry.register({
     id: 'ownclass.input.fill',
     priority: 95,
@@ -581,61 +583,60 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
           value={ctx.value}
           disabled={ctx.disabled}
           onChange={ctx.onChange}
-          placeholder="输入填空答案（支持随手写或切换公式键盘）"
+          placeholder="填写填空答案（如计算结果）"
           inkAnchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', ctx.slot.slotId) : undefined}
         />
       );
     },
   });
 
-  // 5. 解答/简答/应用/纠错作答区：最终结论槽接入 KernelFinalAnswerInput，并在下方默认展开正式手写答题纸
+  // 5. 计算/应用/纠错（单行 h-11 最终答案 + 双段切换）与文字论述 response（多行 textarea 无数学键盘）
   registry.register({
     id: 'ownclass.input.long-text',
     priority: 80,
     matches: (ctx) => LONG_TEXT_TYPES.has(ctx.meta.questionType),
     render: (ctx: OwnClassSlotInputContext) => {
       const inputId = `slot-${ctx.nodeId}-${ctx.slot.slotId}`;
-      const hintId = `${inputId}-hint`;
-      const charCount = ctx.value.trim().length;
       const isHandwrittenFinal = FINAL_ANSWER_HANDWRITTEN_TYPES.has(ctx.meta.questionType);
       const rangeHint =
-        ctx.meta.wordMin !== undefined && ctx.meta.wordMax !== undefined
+        !isHandwrittenFinal && ctx.meta.wordMin !== undefined && ctx.meta.wordMax !== undefined
           ? `建议 ${ctx.meta.wordMin}–${ctx.meta.wordMax} 字`
-          : ctx.meta.wordMin !== undefined
+          : !isHandwrittenFinal && ctx.meta.wordMin !== undefined
             ? `不少于 ${ctx.meta.wordMin} 字`
-            : ctx.meta.wordMax !== undefined
+            : !isHandwrittenFinal && ctx.meta.wordMax !== undefined
               ? `不超过 ${ctx.meta.wordMax} 字`
-              : null;
-      const hintText = `已输入 ${charCount} 字${rangeHint ? ` · ${rangeHint}` : ''}`;
+              : undefined;
+      const hintId = rangeHint ? `${inputId}-hint` : undefined;
 
       return (
         <div className="space-y-3">
+          {ctx.meta.formalInk ? (
+            <KernelFormalInkWorkspace {...ctx.meta.formalInk} />
+          ) : null}
           <KernelFinalAnswerInput
             id={inputId}
-            label={isHandwrittenFinal ? '最终答案（完整推导过程可在下方正式手写区书写）' : '文字结论 / 作答区'}
+            label={isHandwrittenFinal ? '最终答案' : '作答内容'}
             value={ctx.value}
             disabled={ctx.disabled}
             onChange={ctx.onChange}
             hintId={hintId}
-            hintText={hintText}
-            multiline
-            rows={isHandwrittenFinal ? 2 : 3}
+            hintText={rangeHint}
+            multiline={!isHandwrittenFinal}
+            rows={4}
+            allowMathKeyboard={isHandwrittenFinal}
             placeholder={
               isHandwrittenFinal
-                ? '填写最终结论（如 3/2 或 x = 2），也可切换公式键盘输入'
-                : '在此输入文字结论（下方正式手写区可直接落笔书写过程）…'
+                ? '填写最终答案（如计算结果）'
+                : '输入作答内容…'
             }
             inkAnchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', ctx.slot.slotId) : undefined}
           />
-          {ctx.meta.formalInk ? (
-            <KernelFormalInkWorkspace {...ctx.meta.formalInk} />
-          ) : null}
         </div>
       );
     },
   });
 
-  // 6. 标量兜底输入区（支持切换公式键盘，若槽位绑定 ownclass.ink 同样默认展开正式手写区）
+  // 6. 标量兜底输入区
   registry.register({
     id: 'ownclass.input.scalar-fallback',
     priority: 0,
@@ -644,22 +645,22 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
       const inputId = `slot-${ctx.nodeId}-${ctx.slot.slotId}`;
       const slotLabel =
         ctx.slot.slotId === 'response'
-          ? '填写答案'
+          ? '最终答案'
           : `填写答案（${ctx.slot.slotId}）`;
       return (
         <div className="space-y-3">
+          {ctx.meta.formalInk ? (
+            <KernelFormalInkWorkspace {...ctx.meta.formalInk} />
+          ) : null}
           <KernelFinalAnswerInput
             id={inputId}
             label={slotLabel}
             value={ctx.value}
             disabled={ctx.disabled}
             onChange={ctx.onChange}
-            placeholder="输入数值、表达式或简短答案（如 0.5、1/2）"
+            placeholder="填写最终答案（如计算结果）"
             inkAnchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', ctx.slot.slotId) : undefined}
           />
-          {ctx.meta.formalInk ? (
-            <KernelFormalInkWorkspace {...ctx.meta.formalInk} />
-          ) : null}
         </div>
       );
     },

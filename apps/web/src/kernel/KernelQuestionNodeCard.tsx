@@ -1,6 +1,6 @@
 /**
- * Question node card (stem with inline DirectiveSessionProvider blanks,
- * non-exclusive three-canvas layout, optional flag/unsure toggles, feedback, and conditional per-question action bar).
+ * Question node card (V2 AttemptQuestionCard parity: anti-spoiler header, single-canvas
+ * scratchpad vs formal-ink division, inline DirectiveSessionProvider blanks, hints, and conditional per-question action bar).
  *
  * Protected handwriting ancestor container: zero transform / filter / backdrop-filter / contain.
  */
@@ -13,14 +13,16 @@ import {
 } from '@ownclass/web-sdk';
 import {
   type orderingAnswersSchema,
+  type QuestionType,
   type releasedKernelReviewSchema,
   studentAnswerFromScalar,
 } from '@tutor/contract';
-import { Flag, HelpCircle } from 'lucide-react';
+import { Lightbulb, LoaderCircle } from 'lucide-react';
 import {
   type MutableRefObject,
   type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -28,12 +30,16 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type { z } from 'zod';
+import { Button } from '@/components/ui/button';
+import { LearningHostContext } from '@/features/learning-context/learning-context-store';
 import {
   type DirectiveFillState,
   DirectiveSessionProvider,
 } from '@/features/markdown/directives/session-context';
+import { HANDWRITTEN_TYPES } from '@/features/question-display/answer-format';
 import { BlockHost } from './BlockHost.js';
 import { KernelAiCompanionDock, useAiCompanionDisplayMode } from './KernelAiCompanionDock.js';
+import { resolveNodeCompletion } from './KernelAttemptAnswerCard.js';
 import { KernelFormalInkWorkspace } from './KernelFormalInkWorkspace.js';
 import { useSafeLocationSearch } from './KernelFormalQuestionAiSection.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
@@ -41,16 +47,17 @@ import {
   KernelCloudDraftBanners, KernelNodeFeedbackSection, KernelOrderingSelfReviewSection,
 } from './KernelNodeFeedbackSection.js';
 import type { ScratchpadLayoutMode } from './KernelNoteScratchpad.js';
+import { KernelQuestionCardHeader } from './KernelQuestionCardHeader.js';
 import {
   KernelSealedScratchpad,
   readStoredScratchStrokeCount,
   type useStudentSubmittedEvidence,
 } from './KernelScratchpadPanel.js';
 import {
-  formatOutcomeBadge, type IndexedNode, KERNEL_QUESTION_TYPE_LABELS,
-  OPTION_CARD_TYPES, type OutcomeBadge,
+  extractScalarDraftsFromView, formatOutcomeBadge, type IndexedNode,
+  OPTION_CARD_TYPES,
 } from './kernel-attempt-formatters.js';
-import type { KernelDraftJournalController } from './kernel-draft-journal.js';
+import { hasActiveInkStrokes, type KernelDraftJournalController } from './kernel-draft-journal.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
 import {
   createReactBlockRegistry, createReactToolMountRegistry, type KernelToolExtra,
@@ -62,11 +69,24 @@ import {
   type OwnClassSlotInputContext,
   readMatchingInput,
 } from './slot-input-renderers.js';
-import { ToolMountHost, ToolSurfaceHost } from './ToolMountHost.js';
+import { ToolSurfaceHost } from './ToolMountHost.js';
 
 export const SHARED_BLOCK_REGISTRY = createReactBlockRegistry();
 export const SHARED_TOOL_REGISTRY = createReactToolMountRegistry();
 const SHARED_SLOT_INPUT_REGISTRY = createReactSlotInputRegistry();
+
+const NON_HANDWRITTEN_TYPES = new Set([
+  'judge',
+  'true-false',
+  'choice',
+  'single-choice',
+  'multi',
+  'multi-choice',
+  'multiple-choice',
+  'fill',
+  'matching',
+  'ordering',
+]);
 
 type SpecNode = PublicRunSpec['nodes'][number];
 type PublicItem = RunBootstrapData['publicItems'][number];
@@ -76,19 +96,30 @@ type OrderingMap = Record<string, z.infer<typeof orderingAnswersSchema>>;
 type ReviewMap = z.infer<typeof releasedKernelReviewSchema>;
 
 export interface KernelWorkspaceSharedProps {
-  readonly runId: RunId; readonly localScope: string | undefined; readonly readOnly: boolean;
+  readonly runId: RunId;
+  readonly localScope: string | undefined;
+  readonly readOnly: boolean;
   readonly showCardSubmitBar: boolean;
-  readonly view: ProjectedView; readonly publicItems: PublicItemMap; readonly client: OwnClassKernelClient;
-  readonly focusedNodeId: NodeId | undefined; readonly onSelectNode: (nodeId: NodeId) => void;
+  readonly isLesson?: boolean | undefined;
+  readonly reviewAttemptId?: string | undefined;
+  readonly allScopeKeys?: readonly string[] | undefined;
+  readonly deliveredScalars?: Readonly<Record<string, string>> | undefined;
+  readonly view: ProjectedView;
+  readonly publicItems: PublicItemMap;
+  readonly client: OwnClassKernelClient;
+  readonly focusedNodeId: NodeId | undefined;
+  readonly onSelectNode: (nodeId: NodeId) => void;
   readonly toolController: ToolActivationController;
   readonly effectivePlacement: ToolPlacementConfig;
   readonly companionDrafts: Readonly<Record<string, { readonly text: string; readonly seq: number }>>;
-  readonly drafts: KernelDraftJournalController; readonly pendingKeys: ReadonlySet<string>;
+  readonly drafts: KernelDraftJournalController;
+  readonly pendingKeys: ReadonlySet<string>;
   readonly scratchFlushers: MutableRefObject<Map<string, () => Promise<boolean>>>;
   readonly submittedEvidence: SubmittedEvidenceResult;
-  readonly orderingMap: OrderingMap | undefined; readonly reviewMap: ReviewMap | undefined;
+  readonly orderingMap: OrderingMap | undefined;
+  readonly reviewMap: ReviewMap | undefined;
   readonly onSaveOrderingReview: (
-    nodeId: NodeId, target: Extract<VerdictTarget, { scope: 'slot' }>, revision: number, outcome: 'correct' | 'incorrect'
+    nodeId: NodeId, target: Extract<VerdictTarget, { scope: 'slot' }>, revision: number, outcome: 'correct' | 'incorrect',
   ) => Promise<void>;
   readonly onSubmitOrAmendNode: (nodeSpec: SpecNode) => Promise<void>;
   readonly onRequestHint: (nodeId: NodeId) => Promise<void>;
@@ -136,87 +167,10 @@ function buildStemBlockItem(primaryItem: PublicItem | undefined, meta: ReturnTyp
   return { ...primaryItem, publicPayload: { ...primaryItem.publicPayload, options: undefined } };
 }
 
-const FLAG_BTN_BASE =
-  'inline-flex min-h-11 min-w-11 items-center justify-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors';
-
-const HINT_BTN_CLASS =
-  'min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50';
-
-function QuestionCardHeader(p: {
-  readonly idx: number; readonly typeLabel: string; readonly meta: ReturnType<typeof parseQuestionSlotMeta>;
-  readonly outcomeBadge: OutcomeBadge | null; readonly toolController: ToolActivationController;
-  readonly effectivePlacement: ToolPlacementConfig;
-  readonly toolCtx: { readonly scopeKey: string; readonly nodeId: NodeId; readonly slotDriverIds: string[]; readonly readOnly: boolean; readonly role: 'student' };
-  readonly toolExtra: KernelToolExtra;
-  readonly isFlagged?: boolean | undefined;
-  readonly isUnsure?: boolean | undefined;
-  readonly onToggleFlagged?: (() => void) | undefined;
-  readonly onToggleUnsure?: (() => void) | undefined;
-}) {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-hairline)] pb-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="inline-flex items-center rounded-md bg-[var(--surface-subtle)] px-2.5 py-1 text-xs font-semibold text-foreground tabular-nums">
-          第 {p.idx + 1} 题 · {p.typeLabel}
-        </span>
-        {p.meta.difficulty !== undefined ? (
-          <span className="rounded-md bg-[var(--surface-subtle)]/70 px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">难度 {p.meta.difficulty}</span>
-        ) : null}
-        {p.meta.knowledge.slice(0, 3).map((tag) => (
-          <span key={tag} className="rounded-md border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] text-muted-foreground">#{tag}</span>
-        ))}
-        {p.outcomeBadge ? (
-          <span className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${p.outcomeBadge.tone}`}>{p.outcomeBadge.label}</span>
-        ) : null}
-      </div>
-      <div className="flex flex-wrap items-center gap-1.5">
-        {p.onToggleFlagged ? (
-          <button
-            type="button"
-            aria-pressed={Boolean(p.isFlagged)}
-            onClick={(e) => {
-              e.stopPropagation();
-              p.onToggleFlagged?.();
-            }}
-            className={`${FLAG_BTN_BASE} ${
-              p.isFlagged
-                ? 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'
-                : 'border-[var(--border-control)] bg-card text-foreground hover:bg-[var(--surface-hover)]'
-            }`}
-          >
-            <Flag aria-hidden className="size-3.5 shrink-0" />
-            <span>待检查</span>
-          </button>
-        ) : null}
-        {p.onToggleUnsure ? (
-          <button
-            type="button"
-            aria-pressed={Boolean(p.isUnsure)}
-            onClick={(e) => {
-              e.stopPropagation();
-              p.onToggleUnsure?.();
-            }}
-            className={`${FLAG_BTN_BASE} ${
-              p.isUnsure
-                ? 'border-primary bg-[var(--surface-selected)] text-primary'
-                : 'border-[var(--border-control)] bg-card text-foreground hover:bg-[var(--surface-hover)]'
-            }`}
-          >
-            <HelpCircle aria-hidden className="size-3.5 shrink-0" />
-            <span>不会</span>
-          </button>
-        ) : null}
-        <ToolMountHost<KernelToolExtra>
-          mount="block-header"
-          registry={SHARED_TOOL_REGISTRY}
-          controller={p.toolController}
-          placement={p.effectivePlacement}
-          context={p.toolCtx}
-          extra={p.toolExtra}
-        />
-      </div>
-    </div>
-  );
+function isHandwrittenQuestionNode(questionType: string, rawSlotDriverIds: readonly string[]): boolean {
+  if (NON_HANDWRITTEN_TYPES.has(questionType)) return false;
+  if (HANDWRITTEN_TYPES.has(questionType as QuestionType)) return true;
+  return rawSlotDriverIds.includes('ownclass.ink');
 }
 
 function resolveFallbackDeliveredInk(nodeView: ProjectedNodeView): import('@learning-kernel/core').ArtifactRef | undefined {
@@ -268,7 +222,7 @@ function QuestionInkPreviewList({
 function QuestionStemAndSlots(p: {
   readonly runId: RunId; readonly nodeSpec: SpecNode; readonly stemItem: PublicItem | undefined;
   readonly primaryItem: PublicItem | undefined; readonly publicItems: PublicItemMap; readonly client: OwnClassKernelClient;
-  readonly readOnly: boolean; readonly canWrite: boolean; readonly isSubmitPending: boolean;
+  readonly readOnly: boolean; readonly canWrite: boolean; readonly isHandwritten: boolean; readonly isSubmitPending: boolean;
   readonly annotationTargetId: string; readonly submittedInk: ReturnType<typeof submittedInkLocator>;
   readonly drafts: KernelDraftJournalController;
   readonly inlineBlankCount: number;
@@ -282,13 +236,13 @@ function QuestionStemAndSlots(p: {
     (s) => s.artifactDriverId === 'ownclass.ink' && !s.acceptKinds.includes('scalar'),
   );
   const stemNode = p.stemItem ? (
-    <BlockHost itemId={p.stemItem.itemId} itemVersion={p.stemItem.version} className="relative text-[15px] leading-[1.7] text-foreground">
+    <BlockHost itemId={p.stemItem.itemId} itemVersion={p.stemItem.version} className="relative text-base leading-[1.75] text-foreground">
       {SHARED_BLOCK_REGISTRY.render({ item: p.stemItem, mode: p.readOnly ? 'readonly' : 'interactive' })}
     </BlockHost>
   ) : null;
 
   return (
-    <div id={p.annotationTargetId} className="relative space-y-4">
+    <div id={p.annotationTargetId} className="relative space-y-3">
       {stemNode ? (
         p.fillSessionState ? (
           <DirectiveSessionProvider fill={p.fillSessionState}>{stemNode}</DirectiveSessionProvider>
@@ -305,15 +259,12 @@ function QuestionStemAndSlots(p: {
         frozenInk={p.drafts.frozenInk}
         inkDrafts={p.drafts.inkDrafts}
       />
-      <div className="space-y-4 pt-1">
+      <div className="space-y-3">
         {scalarSlots.map((slot) => {
           const draftKey = `${p.nodeSpec.nodeId}:${slot.slotId}`;
           const slotItem = slot.itemRef ? p.publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : p.primaryItem;
           const parsedMeta = parseQuestionSlotMeta(slotItem);
-          const hasFormalInkOnSlot =
-            !p.readOnly &&
-            p.canWrite &&
-            (slot.artifactDriverId === 'ownclass.ink' || parsedMeta.questionType === 'response');
+          const hasFormalInkOnSlot = !p.readOnly && p.canWrite && p.isHandwritten;
           const formalInkProps: FormalInkSlotMountProps | undefined = hasFormalInkOnSlot
             ? {
                 draftKey,
@@ -347,7 +298,7 @@ function QuestionStemAndSlots(p: {
             </div>
           );
         })}
-        {!p.readOnly && p.canWrite
+        {!p.readOnly && p.canWrite && p.isHandwritten
           ? pureInkSlots.map((slot) => {
               const draftKey = `${p.nodeSpec.nodeId}:${slot.slotId}`;
               return (
@@ -369,35 +320,80 @@ function QuestionStemAndSlots(p: {
   );
 }
 
+function HintTriggerButton({
+  remainingHints,
+  isHintPending,
+  onRequestHint,
+}: {
+  readonly remainingHints: number;
+  readonly isHintPending: boolean;
+  readonly onRequestHint: () => void;
+}) {
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      disabled={isHintPending}
+      onClick={onRequestHint}
+      className="min-h-11 pointer-coarse:min-h-11 w-fit gap-2 rounded-lg text-sm font-medium"
+    >
+      {isHintPending ? (
+        <LoaderCircle aria-hidden className="size-4 animate-spin" />
+      ) : (
+        <Lightbulb aria-hidden className="size-4" />
+      )}
+      <span>
+        {isHintPending ? '正在获取提示…' : `给我一点提示（剩余 ${remainingHints} 条）`}
+      </span>
+    </Button>
+  );
+}
+
 function QuestionActionBar(p: {
-  readonly readOnly: boolean; readonly showSubmitBar: boolean;
-  readonly canWrite: boolean; readonly canAmendWithOpenAttempt: boolean;
-  readonly canHint: boolean; readonly isHintPending: boolean; readonly isSubmitPending: boolean;
-  readonly onRequestHint: () => void; readonly onSubmit: () => void;
+  readonly readOnly: boolean;
+  readonly showSubmitBar: boolean;
+  readonly canWrite: boolean;
+  readonly canAmendWithOpenAttempt: boolean;
+  readonly canHint: boolean;
+  readonly remainingHints: number;
+  readonly isHintPending: boolean;
+  readonly isSubmitPending: boolean;
+  readonly onRequestHint: () => void;
+  readonly onSubmit: () => void;
 }) {
   if (p.readOnly) return null;
   if (!p.showSubmitBar) {
     if (!p.canHint) return null;
     return (
-      <div className="flex items-center justify-start pt-1">
-        <button type="button" disabled={p.isHintPending} onClick={p.onRequestHint} className={HINT_BTN_CLASS}>
-          查看思路提示
-        </button>
+      <div className="flex items-center justify-start">
+        <HintTriggerButton
+          remainingHints={p.remainingHints}
+          isHintPending={p.isHintPending}
+          onRequestHint={p.onRequestHint}
+        />
       </div>
     );
   }
   const submitLabel = p.isSubmitPending ? '正在保存…' : p.canAmendWithOpenAttempt ? '保存修改' : '提交本题';
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3.5">
-      <span className="text-xs text-muted-foreground">{p.canWrite ? '支持随时修改重交，保存后自动同步本轮结果' : '本题已锁定提交'}</span>
-      <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
+      <span className="text-xs text-muted-foreground">
+        {p.canWrite ? '支持随时修改重交，保存后自动同步本轮结果' : '本题已锁定提交'}
+      </span>
+      <div className="flex flex-wrap items-center gap-2">
         {p.canHint ? (
-          <button type="button" disabled={p.isHintPending} onClick={p.onRequestHint} className={HINT_BTN_CLASS}>
-            查看思路提示
-          </button>
+          <HintTriggerButton
+            remainingHints={p.remainingHints}
+            isHintPending={p.isHintPending}
+            onRequestHint={p.onRequestHint}
+          />
         ) : null}
-        <button type="button" disabled={!p.canWrite || p.isSubmitPending} onClick={p.onSubmit}
-          className="min-h-11 pointer-coarse:min-h-11 rounded-lg bg-primary px-4 text-xs font-semibold text-primary-foreground shadow-2xs transition-colors hover:bg-primary/90 disabled:opacity-50">
+        <button
+          type="button"
+          disabled={!p.canWrite || p.isSubmitPending}
+          onClick={p.onSubmit}
+          className="min-h-11 pointer-coarse:min-h-11 rounded-lg bg-primary px-4 text-xs font-semibold text-primary-foreground shadow-2xs transition-colors hover:bg-primary/90 disabled:opacity-50"
+        >
           {submitLabel}
         </button>
       </div>
@@ -410,36 +406,18 @@ function deriveNodeFlags(nodeView: ProjectedNodeView, readOnly: boolean, hintCou
   const canAmend = !readOnly && nodeView.allowedCommands.includes('amend_delivery');
   const hasDeliveries = (nodeView.attempts?.at(-1)?.deliveries.length ?? 0) > 0;
   const unlockedHintCount = Object.keys(nodeView.feedback?.assets ?? {}).filter((k) => /^hint_\d+$/.test(k)).length;
+  const remainingHints = Math.max(0, hintCount - unlockedHintCount);
   return {
     canWrite: canSubmit || canAmend,
     canAmendOpen: canAmend && Boolean(nodeView.currentOpenAttemptId),
-    canHint: !readOnly && nodeView.allowedCommands.includes('request_hint') && hintCount > unlockedHintCount,
+    canHint: !readOnly && nodeView.allowedCommands.includes('request_hint') && remainingHints > 0,
+    remainingHints,
     showSealedScratch: readOnly || hasDeliveries,
   };
 }
 
-function QuestionEvidenceStatus({
-  idx, evidence, showSealedScratch, evidenceError,
-}: {
-  readonly idx: number;
-  readonly evidence: NonNullable<SubmittedEvidenceResult['evidence']> extends ReadonlyMap<string, infer V> ? V | undefined : never;
-  readonly showSealedScratch: boolean;
-  readonly evidenceError: boolean;
-}) {
-  return (
-    <>
-      {evidence?.scratchEvidence && showSealedScratch ? <KernelSealedScratchpad evidence={evidence.scratchEvidence} /> : null}
-      {evidence?.inkState === 'legacy_unverified' && !evidence.ink ? (
-        <p role="status" className="text-xs text-muted-foreground">正式手写作答 · 历史原稿待核验</p>
-      ) : null}
-      {idx === 0 && evidenceError ? <p role="status" className="text-xs text-muted-foreground">随交记录暂时无法读取。</p> : null}
-    </>
-  );
-}
-
 function resolveCardClassNames(
   inMaterialSplit: boolean,
-  isFocused: boolean,
   sideBySideScratch: boolean,
   isDockedOpen: boolean,
 ) {
@@ -455,9 +433,7 @@ function resolveCardClassNames(
   return {
     wrapper: 'scroll-mt-20 w-full',
     dock: dockWidth,
-    card: `min-w-0 w-full space-y-5 rounded-xl border bg-card p-5 text-card-foreground shadow-[var(--card-shadow)] transition-colors sm:p-6 ${
-      isFocused ? 'border-[var(--border-strong)]' : 'border-[var(--border-hairline)]'
-    }`,
+    card: 'min-w-0 w-full space-y-3 rounded-[8px] border border-border bg-card px-4 py-3 text-card-foreground sm:px-5 sm:py-4',
   };
 }
 
@@ -472,20 +448,54 @@ export function KernelQuestionNodeCard({
 }: KernelQuestionNodeCardProps) {
   const { nodeSpec, idx } = entry;
   const locationSearch = useSafeLocationSearch();
+  const learningLease = useContext(LearningHostContext);
   const [companionDisplayMode] = useAiCompanionDisplayMode();
   const handledAiQuestionRef = useRef<string | null>(null);
+  const userToggledFormalInkRef = useRef(false);
   const nodeView = shared.view.nodes?.[nodeSpec.nodeId];
   const primarySlot = nodeSpec.slots[0];
 
-  const [formalInkExpanded, setFormalInkExpanded] = useState(true);
+  const evidence = shared.submittedEvidence.evidence?.get(nodeSpec.nodeId);
+  const submittedInk = useMemo(
+    () =>
+      nodeView
+        ? evidence !== undefined
+          ? submittedInkLocator(evidence.ink?.documentUrl, shared.runId, nodeSpec.nodeId)
+          : resolveFallbackDeliveredInk(nodeView)
+        : undefined,
+    [evidence, nodeSpec.nodeId, nodeView, shared.runId],
+  );
+
+  const hasExistingFormalInk = useMemo(
+    () =>
+      Boolean(submittedInk) ||
+      nodeSpec.slots.some((slot) => {
+        const key = `${nodeSpec.nodeId}:${slot.slotId}`;
+        return Boolean(shared.drafts.frozenInk[key] || hasActiveInkStrokes(shared.drafts.inkDrafts[key]));
+      }),
+    [nodeSpec.nodeId, nodeSpec.slots, shared.drafts.frozenInk, shared.drafts.inkDrafts, submittedInk],
+  );
+
+  const [formalInkExpanded, setFormalInkExpanded] = useState<boolean>(() => hasExistingFormalInk);
+  const [annotationStrokeCount, setAnnotationStrokeCount] = useState(0);
+  const [annotationHidden, setAnnotationHidden] = useState(false);
   const [scratchLayout, setScratchLayout] = useState<ScratchpadLayoutMode>('bottom');
   const [scratchStrokeCount, setScratchStrokeCount] = useState<number>(() =>
     readStoredScratchStrokeCount(shared.localScope, nodeSpec.nodeId),
   );
 
   useEffect(() => {
+    userToggledFormalInkRef.current = false;
+    setFormalInkExpanded(hasExistingFormalInk);
+    setAnnotationHidden(false);
     setScratchStrokeCount(readStoredScratchStrokeCount(shared.localScope, nodeSpec.nodeId));
   }, [nodeSpec.nodeId, shared.localScope]);
+
+  useEffect(() => {
+    if (hasExistingFormalInk && !userToggledFormalInkRef.current) {
+      setFormalInkExpanded(true);
+    }
+  }, [hasExistingFormalInk]);
 
   const subscribeScope = useCallback(
     (cb: () => void) => shared.toolController.subscribeScope(nodeSpec.nodeId, cb),
@@ -536,15 +546,22 @@ export function KernelQuestionNodeCard({
   if (!nodeView || !primarySlot) return null;
 
   const inkSlot = nodeSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? primarySlot;
-  const slotDriverIds = nodeSpec.slots.map((s) => s.artifactDriverId).filter((d): d is string => typeof d === 'string');
+  const rawSlotDriverIds = nodeSpec.slots.map((s) => s.artifactDriverId).filter((d): d is string => typeof d === 'string');
+  const isHandwritten = isHandwrittenQuestionNode(meta.questionType, rawSlotDriverIds);
+  const slotDriverIds = isHandwritten
+    ? (rawSlotDriverIds.includes('ownclass.ink') ? rawSlotDriverIds : [...rawSlotDriverIds, 'ownclass.ink'])
+    : rawSlotDriverIds.filter((d) => d !== 'ownclass.ink');
+
   const flags = deriveNodeFlags(nodeView, shared.readOnly, meta.hintCount);
   const outcomeBadge = formatOutcomeBadge(nodeView.feedback?.verdictFields?.outcome);
-  const typeLabel = KERNEL_QUESTION_TYPE_LABELS[meta.questionType] || meta.questionType || '题目';
+  const completion = resolveNodeCompletion(
+    nodeSpec,
+    nodeView,
+    shared.deliveredScalars ?? extractScalarDraftsFromView(shared.view),
+    shared.publicItems,
+    shared.drafts,
+  );
   const annotationTargetId = `question-annotation-target-${nodeSpec.nodeId}`;
-  const evidence = shared.submittedEvidence.evidence?.get(nodeSpec.nodeId);
-  const submittedInk = evidence !== undefined
-    ? submittedInkLocator(evidence.ink?.documentUrl, shared.runId, nodeSpec.nodeId)
-    : resolveFallbackDeliveredInk(nodeView);
   const isSubmitPending = shared.pendingKeys.has(`submit:${nodeSpec.nodeId}`);
 
   const primaryScalarSlot = nodeSpec.slots.find((s) => s.acceptKinds.includes('scalar'));
@@ -572,11 +589,19 @@ export function KernelQuestionNodeCard({
         }
       : undefined;
 
-  const hasFormalInkInline =
-    !shared.readOnly &&
-    flags.canWrite &&
-    (slotDriverIds.includes('ownclass.ink') || meta.questionType === 'response');
+  const hasFormalInkInline = !shared.readOnly && flags.canWrite && isHandwritten;
   const inkDraftKey = `${nodeSpec.nodeId}:${inkSlot.slotId}`;
+
+  const hasOtherScopePointerActive = Boolean(
+    shared.allScopeKeys?.some(
+      (key) =>
+        key !== nodeSpec.nodeId &&
+        (shared.toolController.isActive(key, 'ownclass.annotation') ||
+          shared.toolController.isActive(key, 'ownclass.ink') ||
+          shared.toolController.isActive(key, 'ownclass.scratchpad') ||
+          shared.toolController.isActive(key, 'ownclass.material_ink')),
+    ),
+  );
 
   const toolCtx = {
     scopeKey: nodeSpec.nodeId,
@@ -590,6 +615,10 @@ export function KernelQuestionNodeCard({
     client: shared.client,
     annotationTargetId,
     annotationDraftScope: shared.localScope,
+    annotationVisible: !annotationHidden,
+    annotationStrokeCount,
+    onAnnotationStrokeCountChange: setAnnotationStrokeCount,
+    onShowAnnotation: () => setAnnotationHidden(false),
     scratchScope: shared.localScope,
     scratchBusy: isSubmitPending,
     scratchStrokeCount,
@@ -599,8 +628,16 @@ export function KernelQuestionNodeCard({
     stemPreviewNode,
     formalInkManagedInline: hasFormalInkInline,
     formalInkExpanded,
-    onExpandFormalInk: () => setFormalInkExpanded(true),
-    onCollapseFormalInk: () => setFormalInkExpanded(false),
+    formalInkHasStrokes: hasExistingFormalInk,
+    hasOtherScopePointerActive,
+    onExpandFormalInk: () => {
+      userToggledFormalInkRef.current = true;
+      setFormalInkExpanded(true);
+    },
+    onCollapseFormalInk: () => {
+      userToggledFormalInkRef.current = true;
+      setFormalInkExpanded(false);
+    },
     onScratchSettling: (flush) => {
       if (flush) shared.scratchFlushers.current.set(nodeSpec.nodeId, flush);
       else shared.scratchFlushers.current.delete(nodeSpec.nodeId);
@@ -612,7 +649,7 @@ export function KernelQuestionNodeCard({
     onInkChange: (doc) => shared.drafts.changeInkDraft(inkDraftKey, doc),
   };
 
-  const isScratchActive = shared.toolController.isActive(nodeSpec.nodeId, 'ownclass.scratchpad');
+  const isScratchActive = !isHandwritten && shared.toolController.isActive(nodeSpec.nodeId, 'ownclass.scratchpad');
   const sideBySideScratch = isScratchActive && scratchLayout === 'side';
   const hasOpenFloatingPanel = SHARED_TOOL_REGISTRY.resolveSurfacesForMount(
     'floating-panel',
@@ -625,17 +662,16 @@ export function KernelQuestionNodeCard({
         plugin.keepSurfaceVisibleWhenInactive === true),
   );
   const isDockedOpen = hasOpenFloatingPanel && companionDisplayMode === 'docked';
-  const cls = resolveCardClassNames(
-    inMaterialSplit,
-    shared.focusedNodeId === nodeSpec.nodeId,
-    sideBySideScratch,
-    isDockedOpen,
-  );
+  const cls = resolveCardClassNames(inMaterialSplit, sideBySideScratch, isDockedOpen);
+  const surfaceKind = shared.isLesson ? 'lesson' : shared.readOnly ? 'result' : 'attempt';
 
   return (
     <div
       id={`node-${nodeSpec.nodeId}`}
       data-question-id={nodeSpec.nodeId}
+      data-learning-attempt={shared.reviewAttemptId}
+      data-learning-view={learningLease?.viewId}
+      data-learning-surface={surfaceKind}
       onFocusCapture={() => shared.onSelectNode(nodeSpec.nodeId)}
       onClick={() => shared.onSelectNode(nodeSpec.nodeId)}
       className={cls.wrapper}
@@ -657,11 +693,25 @@ export function KernelQuestionNodeCard({
         }
       >
         <div className={cls.card}>
-          <QuestionCardHeader
+          <KernelQuestionCardHeader
             idx={idx}
-            typeLabel={typeLabel}
+            nodeId={nodeSpec.nodeId}
             meta={meta}
+            stemMd={stemMd}
+            readOnly={shared.readOnly}
+            isLesson={Boolean(shared.isLesson)}
+            reviewAttemptId={shared.reviewAttemptId}
+            completionLabel={completion.label}
             outcomeBadge={outcomeBadge}
+            annotationStrokeCount={annotationStrokeCount}
+            annotationHidden={annotationHidden}
+            onToggleAnnotationHidden={() => {
+              if (shared.toolController.isActive(nodeSpec.nodeId, 'ownclass.annotation')) {
+                shared.toolController.deactivate(nodeSpec.nodeId, 'ownclass.annotation');
+              }
+              setAnnotationHidden((v) => !v);
+            }}
+            toolRegistry={SHARED_TOOL_REGISTRY}
             toolController={shared.toolController}
             effectivePlacement={shared.effectivePlacement}
             toolCtx={toolCtx}
@@ -673,9 +723,9 @@ export function KernelQuestionNodeCard({
           />
           <div
             data-three-canvas-layout={sideBySideScratch ? 'side' : 'stack'}
-            className={sideBySideScratch ? 'grid gap-5 md:grid-cols-2 md:items-start' : 'space-y-4'}
+            className={sideBySideScratch ? 'grid gap-5 md:grid-cols-2 md:items-start' : 'space-y-3'}
           >
-            <div className="min-w-0 space-y-4">
+            <div className="min-w-0 space-y-3">
               <QuestionStemAndSlots
                 runId={shared.runId}
                 nodeSpec={nodeSpec}
@@ -685,6 +735,7 @@ export function KernelQuestionNodeCard({
                 client={shared.client}
                 readOnly={shared.readOnly}
                 canWrite={flags.canWrite}
+                isHandwritten={isHandwritten}
                 isSubmitPending={isSubmitPending}
                 annotationTargetId={annotationTargetId}
                 submittedInk={submittedInk}
@@ -694,21 +745,24 @@ export function KernelQuestionNodeCard({
                 stemPreviewNode={stemPreviewNode}
                 formalInkExpanded={formalInkExpanded}
                 onFormalInkExpandedChange={(next) => {
+                  userToggledFormalInkRef.current = true;
                   setFormalInkExpanded(next);
                   if (!next) shared.toolController.deactivate(nodeSpec.nodeId, 'ownclass.ink');
                 }}
               />
             </div>
-            <div className="min-w-0 space-y-4">
-              <ToolSurfaceHost<KernelToolExtra>
-                mount="slot-inline"
-                registry={SHARED_TOOL_REGISTRY}
-                controller={shared.toolController}
-                placement={shared.effectivePlacement}
-                context={toolCtx}
-                extra={toolExtra}
-              />
-            </div>
+            {!isHandwritten ? (
+              <div className="min-w-0 space-y-3">
+                <ToolSurfaceHost<KernelToolExtra>
+                  mount="slot-inline"
+                  registry={SHARED_TOOL_REGISTRY}
+                  controller={shared.toolController}
+                  placement={shared.effectivePlacement}
+                  context={toolCtx}
+                  extra={toolExtra}
+                />
+              </div>
+            ) : null}
           </div>
           <ToolSurfaceHost<KernelToolExtra>
             mount="block-overlay"
@@ -718,12 +772,15 @@ export function KernelQuestionNodeCard({
             context={toolCtx}
             extra={toolExtra}
           />
-          <QuestionEvidenceStatus
-            idx={idx}
-            evidence={evidence}
-            showSealedScratch={flags.showSealedScratch}
-            evidenceError={Boolean(shared.submittedEvidence.error)}
-          />
+          {evidence?.scratchEvidence && flags.showSealedScratch ? (
+            <KernelSealedScratchpad evidence={evidence.scratchEvidence} />
+          ) : null}
+          {evidence?.inkState === 'legacy_unverified' && !evidence.ink ? (
+            <p role="status" className="text-xs text-muted-foreground">正式手写作答 · 历史原稿待核验</p>
+          ) : null}
+          {idx === 0 && Boolean(shared.submittedEvidence.error) ? (
+            <p role="status" className="text-xs text-muted-foreground">随交记录暂时无法读取。</p>
+          ) : null}
           <KernelCloudDraftBanners nodeId={nodeSpec.nodeId} readOnly={shared.readOnly} cloudDrafts={shared.drafts.cloudDrafts} />
           <KernelOrderingSelfReviewSection
             nodeId={nodeSpec.nodeId}
@@ -750,6 +807,7 @@ export function KernelQuestionNodeCard({
             canWrite={flags.canWrite}
             canAmendWithOpenAttempt={flags.canAmendOpen}
             canHint={flags.canHint}
+            remainingHints={flags.remainingHints}
             isHintPending={shared.pendingKeys.has(`hint:${nodeSpec.nodeId}`)}
             isSubmitPending={isSubmitPending}
             onRequestHint={() => void shared.onRequestHint(nodeSpec.nodeId)}

@@ -1,5 +1,5 @@
 import type { KernelInkDoc, NoteBackground } from '@tutor/contract';
-import { Check, ChevronDown, ChevronUp, Maximize2, Minimize2, Plus } from 'lucide-react';
+import { Check, ChevronUp, Maximize2, Minimize2, Plus } from 'lucide-react';
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import {
@@ -110,11 +110,6 @@ export interface KernelFormalInkWorkspaceProps {
   readonly label?: string | undefined;
 }
 
-/**
- * 正式手写答题区工作台：
- * - 底层由 `@ownclass/ink-kit` (`KernelInkPad` + `deferEraseUntilPointerUp: true`) 驱动；
- * - 顶栏与 V2 保持一致挂载精简 `<NoteToolbar compact>`，纸纹切换、加一页、全屏与清空确认收纳至更多菜单。
- */
 export function KernelFormalInkWorkspace({
   draftKey,
   inputEnabled,
@@ -122,7 +117,7 @@ export function KernelFormalInkWorkspace({
   onInkChange,
   stemPreview,
   expanded: controlledExpanded,
-  defaultExpanded = true,
+  defaultExpanded = false,
   onExpandedChange,
   label = '正式手写答题纸',
 }: KernelFormalInkWorkspaceProps) {
@@ -183,10 +178,9 @@ export function KernelFormalInkWorkspace({
     if (!effectiveEnabled) setConfirmClearOpen(false);
   }, [effectiveEnabled]);
 
-  const toggleExpanded = () => {
-    const next = !isExpanded;
-    if (controlledExpanded === undefined) setUncontrolledExpanded(next);
-    onExpandedChange?.(next);
+  const collapseWorkspace = () => {
+    if (controlledExpanded === undefined) setUncontrolledExpanded(false);
+    onExpandedChange?.(false);
   };
 
   const persistHeight = (nextHeight: number, emitChange = true) => {
@@ -219,7 +213,8 @@ export function KernelFormalInkWorkspace({
       aria-label="正式手写答题区"
       data-formal-ink-workspace={draftKey}
       data-expanded={isExpanded ? 'true' : 'false'}
-      className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/45 p-3"
+      hidden={!isExpanded}
+      className="space-y-2.5 rounded-xl border border-border bg-muted/25 p-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
@@ -246,25 +241,16 @@ export function KernelFormalInkWorkspace({
             type="button"
             variant="ghost"
             aria-expanded={isExpanded}
-            onClick={toggleExpanded}
+            onClick={collapseWorkspace}
             className="h-11 gap-1 px-2.5 text-xs font-medium"
           >
-            {isExpanded ? (
-              <>
-                <ChevronUp aria-hidden className="size-4" />
-                <span>收起</span>
-              </>
-            ) : (
-              <>
-                <ChevronDown aria-hidden className="size-4" />
-                <span>展开</span>
-              </>
-            )}
+            <ChevronUp aria-hidden className="size-4" />
+            <span>收起</span>
           </Button>
         </div>
       </div>
 
-      <div data-tool-surface="ownclass.ink" hidden={!isExpanded}>
+      <div data-tool-surface="ownclass.ink">
         <PaperPresentation
           fullscreen={fullscreen}
           label={label}

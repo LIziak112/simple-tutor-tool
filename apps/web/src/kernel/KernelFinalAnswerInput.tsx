@@ -1,9 +1,9 @@
 import 'mathlive/fonts.css';
 import 'mathlive/static.css';
 
-import { Calculator, Keyboard } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { Keyboard, Sigma } from 'lucide-react';
 import type { MathfieldElement as MathfieldElementType } from 'mathlive';
+import { useEffect, useRef, useState } from 'react';
 
 export interface MathfieldConstructorLike {
   fontsDirectory: string | null;
@@ -14,10 +14,6 @@ export interface MathfieldConstructorLike {
   };
 }
 
-/**
- * 在实例化 `<math-field>` 前显式锁定本地字体与零音效目录，
- * 配合本地打包的 `mathlive/fonts.css`，确保 100% 零外部 CDN 请求。
- */
 export function configureLocalMathfield(ctor: {
   fontsDirectory: string | null;
   soundsDirectory: string | null;
@@ -41,26 +37,22 @@ export interface KernelFinalAnswerInputProps {
   readonly hintId?: string | undefined;
   readonly multiline?: boolean | undefined;
   readonly rows?: number | undefined;
+  readonly allowMathKeyboard?: boolean | undefined;
   readonly inkAnchor?: string | undefined;
 }
 
-/**
- * 恢复 V2 FinalAnswerInput：
- * - 默认渲染普通文本输入框（兼容 iPad Apple Pencil 随手写 Scribble）；
- * - 点击「公式键盘」动态按需 `import("mathlive")`，在创建 `<math-field>` 前锁死
- *   `MathfieldElement.fontsDirectory = null` 与 `soundsDirectory = null`，双向同步 LaTeX 字符串。
- */
 export function KernelFinalAnswerInput({
   id,
   label,
   value,
   disabled,
   onChange,
-  placeholder = '输入数值、表达式或简短答案（如 0.5、1/2）',
+  placeholder = '填写最终答案（如计算结果）',
   hintText,
   hintId,
   multiline = false,
   rows = 3,
+  allowMathKeyboard = true,
   inkAnchor,
 }: KernelFinalAnswerInputProps) {
   const [mode, setMode] = useState<'text' | 'math'>('text');
@@ -77,7 +69,13 @@ export function KernelFinalAnswerInput({
   onChangeRef.current = onChange;
 
   useEffect(() => {
-    if (mode !== 'math') {
+    if (!allowMathKeyboard && mode !== 'text') {
+      setMode('text');
+    }
+  }, [allowMathKeyboard, mode]);
+
+  useEffect(() => {
+    if (mode !== 'math' || !allowMathKeyboard) {
       mathElementRef.current = null;
       setMathReady(false);
       setUseFallbackMathDom(false);
@@ -103,11 +101,11 @@ export function KernelFinalAnswerInput({
             const field = new maybeCtor();
             field.value = latestValueRef.current;
             field.readOnly = latestDisabledRef.current;
-            field.setAttribute('aria-label', `${label}（数学公式输入）`);
+            field.setAttribute('aria-label', label);
             field.setAttribute('data-fonts-directory', String(maybeCtor.fontsDirectory));
             field.setAttribute('data-sounds-directory', String(maybeCtor.soundsDirectory));
             field.className =
-              'block min-h-11 w-full rounded-xl border border-[var(--border-control)] bg-card px-3.5 py-2 text-base text-foreground shadow-2xs focus-within:border-primary focus-within:outline-none focus-within:ring-2 focus-within:ring-ring/25';
+              'math-field-final-answer block h-11 w-full rounded-md border border-border bg-background px-3 text-base text-foreground outline-none focus-within:border-primary focus-within:ring-2 focus-within:ring-ring/30';
             const onInput = () => {
               onChangeRef.current(field.value);
             };
@@ -118,7 +116,7 @@ export function KernelFinalAnswerInput({
             setMathReady(true);
             return;
           } catch {
-            // 无完整 Web Component ShadowDOM 的测试环境自动退回本地零 CDN `<math-field>` 节点
+            // Fallback DOM for jsdom
           }
         }
         setUseFallbackMathDom(true);
@@ -136,7 +134,7 @@ export function KernelFinalAnswerInput({
       if (host) host.replaceChildren();
       mathElementRef.current = null;
     };
-  }, [label, mode]);
+  }, [allowMathKeyboard, label, mode]);
 
   useEffect(() => {
     const el = mathElementRef.current;
@@ -147,44 +145,57 @@ export function KernelFinalAnswerInput({
     el.readOnly = disabled;
   }, [disabled, value]);
 
+  const effectiveMode = allowMathKeyboard ? mode : 'text';
+
   return (
-    <div className="space-y-1.5" data-question-ink-anchor={inkAnchor}>
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <label htmlFor={id} className="min-w-0 font-medium text-foreground">
+    <div className="flex flex-col gap-1.5" data-question-ink-anchor={inkAnchor}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label htmlFor={id} className="min-w-0 text-sm font-medium text-foreground">
           {label}
         </label>
         <div className="flex items-center gap-2">
           {hintText ? (
-            <span id={hintId} className="shrink-0 whitespace-nowrap tabular-nums">
+            <span id={hintId} className="shrink-0 whitespace-nowrap text-xs text-muted-foreground tabular-nums">
               {hintText}
             </span>
           ) : null}
-          <button
-            type="button"
-            aria-pressed={mode === 'math'}
-            onClick={() => setMode((cur) => (cur === 'text' ? 'math' : 'text'))}
-            className={`inline-flex min-h-11 min-w-11 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
-              mode === 'math'
-                ? 'border-primary bg-[var(--surface-selected)] text-primary shadow-2xs'
-                : 'border-[var(--border-control)] bg-card text-foreground hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]'
-            }`}
-          >
-            {mode === 'math' ? (
-              <>
-                <Keyboard aria-hidden className="size-3.5 shrink-0" />
-                <span>关闭公式键盘</span>
-              </>
-            ) : (
-              <>
-                <Calculator aria-hidden className="size-3.5 shrink-0" />
-                <span>公式键盘</span>
-              </>
-            )}
-          </button>
+          {allowMathKeyboard ? (
+            <fieldset
+              aria-label="输入方式"
+              className="m-0 flex overflow-hidden rounded-lg border border-border p-0"
+            >
+              <button
+                type="button"
+                aria-pressed={effectiveMode === 'text'}
+                onClick={() => setMode('text')}
+                className={`flex h-11 pointer-coarse:min-h-11 items-center gap-1.5 px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                  effectiveMode === 'text'
+                    ? 'bg-primary text-primary-foreground'
+                    : 'bg-background text-foreground hover:bg-muted'
+                }`}
+              >
+                <Keyboard aria-hidden className="size-4" />
+                <span>普通输入</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={effectiveMode === 'math'}
+                onClick={() => setMode('math')}
+                className={`flex h-11 pointer-coarse:min-h-11 items-center gap-1.5 px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                  effectiveMode === 'math'
+                    ? 'bg-primary text-primary-foreground'
+                    : 'bg-background text-foreground hover:bg-muted'
+                }`}
+              >
+                <Sigma aria-hidden className="size-4" />
+                <span>数学键盘</span>
+              </button>
+            </fieldset>
+          ) : null}
         </div>
       </div>
 
-      {mode === 'text' ? (
+      {effectiveMode === 'text' ? (
         multiline ? (
           <textarea
             id={id}
@@ -194,7 +205,7 @@ export function KernelFinalAnswerInput({
             value={value}
             onChange={(e) => onChange(e.target.value)}
             placeholder={placeholder}
-            className="w-full resize-y rounded-xl border border-[var(--border-control)] bg-card px-3.5 py-2.5 text-sm leading-relaxed text-foreground shadow-2xs transition-colors placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:opacity-60"
+            className="w-full resize-y rounded-md border border-border bg-muted/35 px-3 py-2.5 text-base leading-relaxed text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-primary focus:bg-background focus:ring-2 focus:ring-ring/30 disabled:opacity-60"
           />
         ) : (
           <input
@@ -205,15 +216,19 @@ export function KernelFinalAnswerInput({
             value={value}
             onChange={(e) => onChange(e.target.value)}
             placeholder={placeholder}
-            className="min-h-11 w-full rounded-xl border border-[var(--border-control)] bg-card px-3.5 py-2 text-sm text-foreground shadow-2xs transition-colors placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:opacity-60"
+            className="h-11 min-w-0 w-full rounded-md border border-border bg-muted/35 px-3 text-base text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-primary focus:bg-background focus:ring-2 focus:ring-ring/30 disabled:opacity-60"
           />
         )
       ) : (
         <div className="space-y-1.5" data-slot="mathlive-field-container">
           <div ref={mathHostRef} />
           {!mathReady ? (
-            <p role="status" className="text-xs text-muted-foreground">
-              正在加载本地公式键盘…
+            <p
+              role="status"
+              aria-live="polite"
+              className="flex h-11 items-center rounded-md border border-border bg-muted/40 px-3 text-sm text-muted-foreground"
+            >
+              数学键盘加载中…
             </p>
           ) : null}
           {useFallbackMathDom ? (
@@ -221,7 +236,7 @@ export function KernelFinalAnswerInput({
               data-math-field-fallback="local"
               data-fonts-directory="null"
               data-sounds-directory="null"
-              className="rounded-xl border border-[var(--border-control)] bg-card px-3.5 py-2"
+              className="rounded-md border border-border bg-muted/35 px-3"
             >
               <input
                 id={id}
@@ -231,7 +246,7 @@ export function KernelFinalAnswerInput({
                 value={value}
                 onChange={(e) => onChange(e.target.value)}
                 placeholder="输入 LaTeX 数学公式（如 \frac{3}{2} 或 \sqrt{2}）"
-                className="min-h-11 w-full bg-transparent font-mono text-sm text-foreground outline-none disabled:opacity-60"
+                className="h-11 w-full bg-transparent font-mono text-sm text-foreground outline-none disabled:opacity-60"
               />
             </div>
           ) : null}

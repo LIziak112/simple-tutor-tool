@@ -17,6 +17,7 @@ import { z } from 'zod';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import { SelectionTutorPopover } from '@/components/patterns/SelectionTutorPopover';
 import { Button } from '@/components/ui/button';
+import { useMemoQuickCaptureScope } from '@/features/memos/MemoQuickCapture';
 import {
   updateWorkspacePracticePreference, useExtendedPracticePreference,
 } from '@/features/practice-prefs/practice-preference-store';
@@ -182,6 +183,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const locationSearch = useSafeLocationSearch();
   const extendedPref = useExtendedPracticePreference();
   const keyboardOpen = useVisualViewportKeyboardOpen();
+  const memoScope = useMemoQuickCaptureScope();
 
   const urlLayout = useMemo<'single' | 'list' | null>(() => {
     const raw = new URLSearchParams(locationSearch).get('layout');
@@ -378,6 +380,13 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const submittedEvidence = useStudentSubmittedEvidence(p.runId, readOnly || deliveryIds.length > 0 ? JSON.stringify(deliveryIds) : null);
   const toolController = useMemo(() => new ToolActivationController(SHARED_TOOL_REGISTRY), []);
   const materialInkControllers = useMaterialInkControllers({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, learnerOpaqueId: p.learnerOpaqueId, originErasureSeq: p.originErasureSeq, readOnly, nodes: p.spec.nodes, publicItems: p.publicItems, toolController });
+  const allScopeKeys = useMemo(
+    () => [
+      ...nodeIds,
+      ...[...materialInkControllers.keys()].map((k) => `material:${k}`),
+    ],
+    [materialInkControllers, nodeIds],
+  );
   const registeredToolIds = useMemo(() => SHARED_TOOL_REGISTRY.listAll().map((t) => t.toolId), []);
   const effectivePlacement = useMemo(() => buildToolPlacement(p.toolPlacement, registeredToolIds), [registeredToolIds, p.toolPlacement]);
 
@@ -401,12 +410,17 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   }
 
   const view = projection.view;
+  const deliveredScalars = extractScalarDraftsFromView(view);
   const { cards } = buildQuestionStatusItems(p.spec, view, p.publicItems, drafts, focusedSpec?.nodeId, readOnly, flags.flagged, flags.unsure, layoutMode);
   const cardByNodeId = new Map(cards.map((c) => [c.nodeId, c]));
   const answeredCount = cards.filter((c) => c.answered).length;
   const submittedCount = cards.filter((c) => c.submitted).length;
   const unansweredCount = cards.length - answeredCount;
-  const hasUnlockedNodeFeedback = p.spec.nodes.some((n) => view.nodes?.[n.nodeId]?.feedback !== undefined);
+  const hasUnlockedNodeFeedback = p.spec.nodes.some((n) => {
+    const fb = view.nodes?.[n.nodeId]?.feedback;
+    if (!fb) return false;
+    return fb.verdictFields !== undefined || p.feedbackMode !== 'after_attempt';
+  });
   const isPerQuestionMode =
     isLesson ||
     p.feedbackMode === 'per_question' ||
@@ -441,7 +455,8 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const hasPageHeaderTools =
     SHARED_TOOL_REGISTRY.resolveTriggersForMount('page-header', pageHeaderContext, effectivePlacement).length > 0;
   const shared: KernelWorkspaceSharedProps = {
-    runId: p.runId, localScope: p.localScope, readOnly, showCardSubmitBar, view, publicItems: p.publicItems, client: p.client, focusedNodeId: focusedSpec?.nodeId,
+    runId: p.runId, localScope: p.localScope, readOnly, showCardSubmitBar, isLesson,
+    reviewAttemptId: p.reviewAttemptId, allScopeKeys, deliveredScalars, view, publicItems: p.publicItems, client: p.client, focusedNodeId: focusedSpec?.nodeId,
     onSelectNode: activateNodeInPlace, toolController, effectivePlacement, companionDrafts,
     drafts: workspaceDrafts, pendingKeys: submission.pendingKeys, scratchFlushers: submission.scratchFlushers, submittedEvidence,
     orderingMap: orderingReferences.success ? orderingReferences.data : undefined, reviewMap: reviewData.success ? reviewData.data : undefined,
@@ -495,7 +510,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   );
 
   const mainColumn = (
-    <main ref={mainColumnRef} className="min-w-0 space-y-5">
+    <main ref={mainColumnRef} className="min-w-0 space-y-4">
       {p.resultSummarySlot ? <div className="w-full">{p.resultSummarySlot}</div> : null}
 
       {quotedExcerpt ? (
@@ -521,17 +536,19 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
             renderQuestionCard={(entry, inMaterialSplit) => {
               const nid = entry.nodeSpec.nodeId;
               if (activeResultFilter === 'all' && !lazyMount.isNodeMounted(nid)) {
-                return <div key={nid} id={`node-${nid}`} ref={lazyMount.observeNodeSlot(nid)} data-lazy-placeholder={nid} className="min-h-[220px] w-full rounded-xl border border-[var(--border-hairline)] bg-card p-5 text-xs text-muted-foreground">第 {entry.idx + 1} 题加载中…</div>;
+                return <div key={nid} id={`node-${nid}`} ref={lazyMount.observeNodeSlot(nid)} data-lazy-placeholder={nid} className="min-h-[220px] w-full rounded-[8px] border border-border bg-card p-5 text-xs text-muted-foreground">第 {entry.idx + 1} 题加载中…</div>;
               }
               const nodeFlagged = flags.flagged.has(nid);
-              const nodeUnsure = flags.unsure.has(nid);
+              const nodeUnsure = flags.unsure.has(nid) || Boolean(p.reviewSupplemental?.unsureFromFacts.has(nid));
+              const reviewFact = p.reviewSupplemental?.reviewFactByNodeId.get(nid);
+              const allowUnsureToggle = !isLesson && (!readOnly || reviewFact?.canFlag !== false);
               return (
                 <div key={nid} ref={lazyMount.isLazyEnabled && activeResultFilter === 'all' ? lazyMount.observeNodeSlot(nid) : undefined}>
                   <KernelQuestionNodeCard
                     entry={entry} inMaterialSplit={inMaterialSplit} shared={shared}
                     isFlagged={!isLesson ? nodeFlagged : undefined} isUnsure={!isLesson ? nodeUnsure : undefined}
                     onToggleFlagged={!isLesson && !readOnly ? () => flags.toggleFlagged(nid) : undefined}
-                    onToggleUnsure={!isLesson ? () => flags.toggleUnsure(nid) : undefined}
+                    onToggleUnsure={allowUnsureToggle ? () => flags.toggleUnsure(nid) : undefined}
                   />
                 </div>
               );
@@ -568,6 +585,17 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
           setCompanionDrafts((prev) => ({ ...prev, [targetNode]: { text: `> ${selectedText.slice(0, 280)}\n\n针对这段题面内容，我想请教：`, seq: companionSeqRef.current } }));
           toolController.activate(targetNode, 'ownclass.ai_companion');
         }}
+        onQuoteMemo={
+          memoScope
+            ? ({ selectedText, questionId }) => {
+                const qNo = questionId ? questionNoByNodeId.get(questionId as NodeId) : undefined;
+                const prefix = qNo
+                  ? `【${resolvedTitle} · 第 ${qNo} 题】\n`
+                  : `【${resolvedTitle}】\n`;
+                memoScope.openCapture({ initialText: `${prefix}> ${selectedText}\n\n` });
+              }
+            : undefined
+        }
       />
     </main>
   );

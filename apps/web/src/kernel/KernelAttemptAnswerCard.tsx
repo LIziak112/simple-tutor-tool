@@ -128,37 +128,36 @@ export function resolveNodeCompletion(
     }
   }
 
-  if (qType === 'fill') {
-    const blankCount = Math.max(1, countInlineStemBlanks(stemMd));
-    if (blankCount > 1) {
+  const multiSlotResolvers: Readonly<
+    Record<string, () => { readonly state: 'empty' | 'partial' | 'filled'; readonly label: string } | null>
+  > = {
+    fill: () => {
+      const blankCount = Math.max(1, countInlineStemBlanks(stemMd));
+      if (blankCount <= 1) return null;
       if (scalarValue.trim().length === 0) return { state: 'empty', label: '未填写' };
       const parsed = studentAnswerFromScalar('fill', scalarValue);
-      const values = parsed?.kind === 'fill' ? parsed.values : [scalarValue];
+      const values = parsed ? parsed.values : [scalarValue];
       const filledCount = values.slice(0, blankCount).filter((v) => v.trim().length > 0).length;
       if (filledCount <= 0) return { state: 'empty', label: '未填写' };
-      if (filledCount < blankCount) {
-        return { state: 'partial', label: `已填 ${filledCount}/${blankCount} 空` };
-      }
+      if (filledCount < blankCount) return { state: 'partial', label: `已填 ${filledCount}/${blankCount} 空` };
       return { state: 'filled', label: '已填写' };
-    }
-  }
-
-  if (qType === 'matching' && Array.isArray(rawPayload?.['matchingSlots'])) {
-    const totalSlots = rawPayload['matchingSlots'].length;
-    if (totalSlots > 1) {
+    },
+    matching: () => {
+      if (!Array.isArray(rawPayload?.['matchingSlots'])) return null;
+      const totalSlots = rawPayload['matchingSlots'].length;
+      if (totalSlots <= 1) return null;
       if (scalarValue.trim().length === 0) return { state: 'empty', label: '未填写' };
       const parsed = studentAnswerFromScalar('matching', scalarValue);
-      const filledCount =
-        parsed?.kind === 'matching'
-          ? Object.values(parsed.pairs).filter((v) => typeof v === 'string' && v.trim().length > 0).length
-          : 0;
+      const filledCount = parsed
+        ? Object.values(parsed.pairs).filter((v) => typeof v === 'string' && v.trim().length > 0).length
+        : 0;
       if (filledCount <= 0) return { state: 'empty', label: '未填写' };
-      if (filledCount < totalSlots) {
-        return { state: 'partial', label: `已填 ${filledCount}/${totalSlots} 空` };
-      }
+      if (filledCount < totalSlots) return { state: 'partial', label: `已填 ${filledCount}/${totalSlots} 空` };
       return { state: 'filled', label: '已填写' };
-    }
-  }
+    },
+  };
+  const multiSlotResolved = multiSlotResolvers[qType]?.();
+  if (multiSlotResolved) return multiSlotResolved;
 
   if (FINAL_ANSWER_INK_TYPES.has(qType)) {
     if (scalarValue.trim().length > 0) return { state: 'filled', label: '已填写' };

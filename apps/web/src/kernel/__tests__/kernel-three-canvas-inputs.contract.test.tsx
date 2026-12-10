@@ -54,7 +54,7 @@ function drawPenStroke(canvas: Element, pointerId: number, x1: number, y1: numbe
   fireEvent.pointerUp(canvas, { ...base, clientX: x2, clientY: y2, pressure: 0.7 });
 }
 
-describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, Inline Blanks, Local MathLive & Material Split', () => {
+describe('Track 3 Contract — Single-Canvas Mutual Exclusion, Persistent Annotation, Inline Blanks, Local MathLive & Material Split', () => {
   beforeEach(() => {
     localStorage.clear();
     sessionStorage.clear();
@@ -68,25 +68,39 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
     vi.unstubAllGlobals();
   });
 
-  it('① default-expands formal ink on mount, coexists with stem annotation & side-by-side scratchpad without hidden preemption, keeps inactive stem ink pointer-events:none, and freezes dirty slotId__ink drafts', async () => {
+  it('① enforces single-canvas division (solve=手写 default-collapsed when empty & auto-expanded with strokes; fill=草稿 side-by-side), hides spoilers until menu toggle, keeps inactive stem ink pointer-events:none, and freezes dirty slotId__ink drafts', async () => {
     const qSolve = 'q_solve_1' as NodeId;
+    const qFill = 'q_fill_scratch' as NodeId;
     const stemMd = '已知函数 $f(x) = x^2 - 2x$，求最小值并写出推导过程。';
     const itemDto = makeQuestionItem(qSolve, 'solve', stemMd);
+    const fillDto = makeQuestionItem(qFill, 'fill', '计算：$1 + 2 = $ [[]]。');
     const stemAnchorKey = questionInkAnchor(itemDto, 'stem', stemMd);
     const spec: PublicRunSpec = {
       specId: 'spec_track3_ink', version: '1.0.0',
-      nodes: [{
-        nodeId: qSolve, materialRefs: [],
-        slots: [{
-          slotId: SLOT_RESP, itemRef: { itemId: qSolve as never, version: '1.0.0' as never },
-          acceptKinds: ['scalar', 'artifact_ref'], artifactDriverId: 'ownclass.ink',
-        }],
-      }],
+      nodes: [
+        {
+          nodeId: qSolve, materialRefs: [],
+          slots: [{
+            slotId: SLOT_RESP, itemRef: { itemId: qSolve as never, version: '1.0.0' as never },
+            acceptKinds: ['scalar', 'artifact_ref'], artifactDriverId: 'ownclass.ink',
+          }],
+        },
+        {
+          nodeId: qFill, materialRefs: [],
+          slots: [{
+            slotId: SLOT_RESP, itemRef: { itemId: qFill as never, version: '1.0.0' as never },
+            acceptKinds: ['scalar'],
+          }],
+        },
+      ],
     };
     const fetchSpy = vi.fn<typeof fetch>(async (input, init) => {
       const url = new URL(String(input), 'http://kernel.test');
       if (url.pathname.includes('/api/v3/annotations/')) {
         if (init?.method === 'PUT') return Response.json({ ok: true, value: { status: 'saved', newRevision: 2 } });
+        if (!url.pathname.endsWith(`/${qSolve}`)) {
+          return Response.json({ ok: true, value: { revision: 0, draft: null } });
+        }
         return Response.json({
           ok: true,
           value: {
@@ -123,12 +137,31 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
       <MemoryRouter>
         <KernelAttemptWorkspace
           runId={RUN_ID} namespaceId={NS_ID} principalId={STU_ID} spec={spec}
-          publicItems={new Map([[`${qSolve}@1.0.0`, itemDto]])} client={client} initialView={makeView([qSolve])}
+          publicItems={new Map([[`${qSolve}@1.0.0`, itemDto], [`${qFill}@1.0.0`, fillDto]])}
+          client={client} initialView={makeView([qSolve, qFill])}
         />
       </MemoryRouter>,
     );
 
-    const formalSection = await screen.findByRole('region', { name: '正式手写答题区' });
+    const solveCard = await waitFor(() => document.getElementById(`node-${qSolve}`)!);
+    const fillCard = document.getElementById(`node-${qFill}`)!;
+
+    // Anti-spoiler: difficulty & knowledge tags hidden by default in !readOnly
+    expect(within(solveCard).queryByText('函数')).toBeNull();
+    expect(within(solveCard).queryByLabelText(/难度 2 星/)).toBeNull();
+
+    // Single-canvas mutual exclusion: solve has 手写 and NO 草稿; fill has 草稿 and NO 手写
+    expect(within(solveCard).getByRole('button', { name: '手写' })).toBeVisible();
+    expect(within(solveCard).queryByRole('button', { name: '草稿' })).toBeNull();
+    expect(within(fillCard).getByRole('button', { name: '草稿' })).toBeVisible();
+    expect(within(fillCard).queryByRole('button', { name: '手写' })).toBeNull();
+
+    // Empty formal ink starts collapsed (hidden) by default
+    const collapsedSection = solveCard.querySelector('[data-formal-ink-workspace]')!;
+    expect(collapsedSection).toHaveAttribute('data-expanded', 'false');
+    expect(collapsedSection).toHaveAttribute('hidden');
+    fireEvent.click(within(solveCard).getByRole('button', { name: '手写' }));
+    const formalSection = within(solveCard).getByRole('region', { name: '正式手写答题区' });
     expect(formalSection).toHaveAttribute('data-expanded', 'true');
     const formalCanvas = within(formalSection).getByRole('img', { name: '正式手写答题纸' });
     expect(formalCanvas).toBeVisible();
@@ -142,25 +175,10 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
     expect(stemCanvas.getAttribute('data-stroke-count')).toBe('1');
     expect(stemCanvas.style.pointerEvents).toBe('none');
 
-    fireEvent.click(screen.getByRole('button', { name: '圈画题干' }));
+    fireEvent.click(within(solveCard).getByRole('button', { name: '圈画' }));
     expect(screen.getByRole('toolbar', { name: '题干圈画工具栏' })).toBeVisible();
-    expect(screen.queryByText(/题干批注记录/)).toBeNull();
-    expect(screen.queryByRole('button', { name: '保存批注' })).toBeNull();
     expect(stemCanvas.style.pointerEvents).toBe('auto');
-
-    fireEvent.click(screen.getByRole('button', { name: '演算纸' }));
-    const scratchSection = await screen.findByRole('region', { name: '本题独立演算纸' });
-    fireEvent.click(within(scratchSection).getByRole('button', { name: '右侧并排' }));
-
-    expect(formalSection.closest('[data-three-canvas-layout]')).toHaveAttribute('data-three-canvas-layout', 'side');
     expect(formalSection).toHaveAttribute('data-expanded', 'true');
-    expect([formalSection.closest('[hidden]'), scratchSection.closest('[hidden]'), stemCanvas.closest('[hidden]')]).toEqual([null, null, null]);
-
-    const scratchCanvas = within(scratchSection).getByRole('img', { name: '独立演算纸画布' });
-    mockBox(scratchCanvas, 800, 500);
-    drawPenStroke(scratchCanvas, 11, 50, 60, 160, 120);
-    await waitFor(() => expect(scratchCanvas.getAttribute('data-stroke-count')).toBe('1'));
-    expect(screen.getByRole('button', { name: /演算纸 · 1 笔/ })).toBeVisible();
 
     mockBox(formalCanvas, 800, 500);
     drawPenStroke(formalCanvas, 12, 80, 90, 220, 190);
@@ -169,9 +187,18 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
     fireEvent.click(screen.getByRole('button', { name: '完成标画' }));
     expect(screen.queryByRole('toolbar', { name: '题干圈画工具栏' })).toBeNull();
     const persistentStemCanvas = within(stemTarget).getByRole('img', { name: '题干圈画画布' }) as HTMLCanvasElement;
-    expect(persistentStemCanvas).toBeInTheDocument();
-    expect(persistentStemCanvas.getAttribute('data-stroke-count')).toBe('1');
     expect(persistentStemCanvas.style.pointerEvents).toBe('none');
+
+    // Fill card supports side-by-side scratchpad layout
+    fireEvent.click(within(fillCard).getByRole('button', { name: '草稿' }));
+    const scratchSection = await within(fillCard).findByRole('region', { name: '本题独立演算纸' });
+    fireEvent.click(within(scratchSection).getByRole('button', { name: '右侧并排' }));
+    expect(scratchSection.closest('[data-three-canvas-layout]')).toHaveAttribute('data-three-canvas-layout', 'side');
+
+    const scratchCanvas = within(scratchSection).getByRole('img', { name: '独立演算纸画布' });
+    mockBox(scratchCanvas, 800, 500);
+    drawPenStroke(scratchCanvas, 11, 50, 60, 160, 120);
+    await waitFor(() => expect(scratchCanvas.getAttribute('data-stroke-count')).toBe('1'));
 
     const frozenRef: ArtifactRef = {
       schemaVersion: 1, artifactId: 'frozen_ink_track3' as ArtifactRef['artifactId'], revision: 1,
@@ -238,6 +265,8 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
       </MemoryRouter>,
     );
 
+    const card = await waitFor(() => document.getElementById(`node-${qInk}`)!);
+    fireEvent.click(within(card).getByRole('button', { name: '手写' }));
     const formalSection = await screen.findByRole('region', { name: '正式手写答题区' });
     const canvas = within(formalSection).getByRole('img', { name: '正式手写答题纸' });
     mockBox(canvas, 1000, 640);
@@ -323,7 +352,7 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
 
     const cardBottom = document.getElementById(`node-${qBottom}`)!;
     expect(within(cardBottom).getByLabelText('填空答案')).toBeVisible();
-    expect(within(cardBottom).getByRole('button', { name: '公式键盘' })).toBeVisible();
+    expect(within(cardBottom).getByRole('button', { name: '数学键盘' })).toBeVisible();
   });
 
   it('④ switches KernelFinalAnswerInput into local MathLive formula mode with zero external CDN URLs and bidirectional LaTeX sync', async () => {
@@ -339,7 +368,7 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
     );
     expect((screen.getByLabelText('最终答案') as HTMLInputElement).value).toBe('\\frac{1}{2}');
 
-    fireEvent.click(screen.getByRole('button', { name: '公式键盘' }));
+    fireEvent.click(screen.getByRole('button', { name: '数学键盘' }));
     await waitFor(() => {
       const lockedEl = document.querySelector('[data-slot="mathlive-field-container"] [data-fonts-directory]');
       expect([lockedEl?.getAttribute('data-fonts-directory'), lockedEl?.getAttribute('data-sounds-directory')]).toEqual(['null', 'null']);
@@ -351,11 +380,11 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
     expect(networkSpy).not.toHaveBeenCalled();
 
     rerender(<KernelFinalAnswerInput id="final-ans-1" label="最终答案" value={'x = \\sqrt{3}'} disabled={false} onChange={onChange} />);
-    fireEvent.click(screen.getByRole('button', { name: '关闭公式键盘' }));
+    fireEvent.click(screen.getByRole('button', { name: '普通输入' }));
     expect((screen.getByLabelText('最终答案') as HTMLInputElement).value).toBe('x = \\sqrt{3}');
   });
 
-  it('⑤ clamps KernelMaterialSplitSection drag handle to 35%–65%, toggles split/stack arrangement, remembers scroll position, and supports optional card flag/unsure toggles', () => {
+  it('⑤ clamps KernelMaterialSplitSection drag handle to 35%–65%, toggles split/stack arrangement, remembers scroll position, and supports flag/unsure via question more menu', async () => {
     expect([clampMaterialSplitRatio(12), clampMaterialSplitRatio(88), clampMaterialSplitRatio(50)]).toEqual([35, 65, 50]);
     const matId = 'mat_split_1' as never;
     const q1 = 'q_mat_sub_1' as NodeId;
@@ -410,12 +439,12 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
       </MemoryRouter>,
     );
 
-    const flagBtn = screen.getByRole('button', { name: '待检查' });
-    const unsureBtn = screen.getByRole('button', { name: '不会' });
-    expect(flagBtn).toHaveAttribute('aria-pressed', 'true');
-    expect(flagBtn.className).toContain('min-h-11');
-    fireEvent.click(flagBtn);
-    fireEvent.click(unsureBtn);
+    expect(screen.getByLabelText('待检查')).toBeInTheDocument();
+    const moreBtn = screen.getByRole('button', { name: '第 1 题更多' });
+    fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole('menuitem', { name: '取消待检查' }));
+    fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole('menuitem', { name: '标记不会（进错题本）' }));
     expect(onToggleFlagged).toHaveBeenCalledOnce();
     expect(onToggleUnsure).toHaveBeenCalledOnce();
 

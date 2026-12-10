@@ -11,7 +11,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react';
-import { type ReactNode, useContext, useEffect, useId, useState } from 'react';
+import { Component, type ReactNode, Suspense, useContext, useEffect, useId, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -33,6 +33,7 @@ import {
   MemoQuickCaptureDialog,
   useMemoQuickCaptureScope,
 } from '@/features/memos/MemoQuickCapture';
+import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { AiQueueButton } from '@/features/student-ai/AiQueueButton';
 import type { AnswerCardQuestionItem } from './KernelAttemptAnswerCard.js';
 
@@ -59,14 +60,35 @@ export function useLgViewport(): boolean {
 }
 
 /** 仅在存在 QueryClient 上下文时挂载顶栏求助记录按钮，避免裸组件单测报错。 */
+class AiQueueSafeBoundary extends Component<
+  { readonly children: ReactNode },
+  { readonly failed: boolean }
+> {
+  override state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  override render() {
+    if (this.state.failed) return null;
+    return this.props.children;
+  }
+}
+
 export function OptionalAiQueueButton({
   currentAttemptId,
 }: {
   readonly currentAttemptId?: string | undefined;
 }) {
   const queryClient = useContext(QueryClientContext);
-  if (!queryClient) return null;
-  return <AiQueueButton currentAttemptId={currentAttemptId} />;
+  const portalRuntime = useOptionalPortalRuntime();
+  if (!queryClient || !portalRuntime) return null;
+  return (
+    <AiQueueSafeBoundary>
+      <Suspense fallback={null}>
+        <AiQueueButton currentAttemptId={currentAttemptId} />
+      </Suspense>
+    </AiQueueSafeBoundary>
+  );
 }
 
 export interface KernelAttemptMoreMenuProps {

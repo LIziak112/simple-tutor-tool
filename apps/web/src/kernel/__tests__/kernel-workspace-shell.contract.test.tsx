@@ -231,13 +231,15 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     fireEvent.keyDown(fillInput, { key: 'ArrowRight', bubbles: true });
     expect(screen.getByText(/第二题题干/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: '待检查' }));
-    expect(screen.getByRole('button', { name: '待检查' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.pointerDown(screen.getByRole('button', { name: '第 2 题更多' }), { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole('menuitem', { name: '标记待检查' }));
+    expect(screen.getByLabelText('待检查')).toBeInTheDocument();
 
     fillInput.blur();
     fireEvent.keyDown(window, { key: 'ArrowRight' });
     expect(await screen.findByText(/第三题题干/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '不会' }));
+    fireEvent.pointerDown(screen.getByRole('button', { name: '第 3 题更多' }), { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole('menuitem', { name: '标记不会（进错题本）' }));
     await waitFor(() => expect(reviewFactWrites).toHaveLength(1));
     expect(reviewFactWrites[0]).toEqual({
       url: `/api/student/attempts/${attemptId}/review-facts/${Q3}`,
@@ -371,7 +373,11 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
           fixture.nodesState[body.nodeId] = fixture.mkDeliveredNode(body.nodeId, body.entries[0]!.payload, fixture.nextSeq());
           return Response.json({ ok: true, value: { fact: null, view: fixture.buildView() } });
         }
-        return Response.json({ ok: true, data: { revision: 1, value: null }, value: { acceptedCount: 0 } });
+        if (url.pathname.includes('/answer-drafts/') && init?.method === 'PUT') {
+          const draftBody = JSON.parse(String(init.body)) as { expectedRevision: number; value: unknown };
+          return Response.json({ ok: true, data: { revision: draftBody.expectedRevision + 1, value: draftBody.value } });
+        }
+        return Response.json({ ok: true, data: { revision: 0, value: null }, value: { acceptedCount: 0 } });
       },
     });
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: true, data: { questions: [] } })));
@@ -388,7 +394,8 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     await screen.findByText(/第一题题干/);
     fireEvent.click(screen.getByRole('radio', { name: /y = 2x \+ 1/ }));
     const card3 = document.getElementById(`node-${Q3}`)!;
-    fireEvent.click(within(card3).getByRole('button', { name: '待检查' }));
+    fireEvent.pointerDown(within(card3).getByRole('button', { name: '第 3 题更多' }), { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole('menuitem', { name: '标记待检查' }));
 
     const submitBtn = screen.getByRole('button', { name: '交卷' });
     expect(submitBtn).toBeEnabled();
@@ -579,10 +586,10 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(screen.queryByRole('button', { name: '提交本题' })).toBeNull();
     expect(screen.queryByRole('button', { name: '保存修改' })).toBeNull();
     expect(screen.queryByText(/支持随时修改重交|本题已锁定提交/)).toBeNull();
-    expect(within(card1).getByRole('button', { name: '查看思路提示' })).toBeVisible();
+    expect(within(card1).getByRole('button', { name: /给我一点提示/ })).toBeVisible();
 
     // 4. 展开圈画题干：仅渲染紧凑圈画工具栏，无文字批注框
-    fireEvent.click(within(card1).getByRole('button', { name: '圈画题干' }));
+    fireEvent.click(within(card1).getByRole('button', { name: '圈画' }));
     expect(within(card1).queryByRole('toolbar', { name: '题干圈画工具栏' })).toBeNull();
     expect(screen.getByRole('toolbar', { name: '题干圈画工具栏' })).toBeVisible();
     expect(screen.getByRole('button', { name: '完成标画' })).toBeVisible();
@@ -645,7 +652,7 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     const singleCard1 = document.getElementById(`node-${Q1}`)!;
     expect(screen.getAllByRole('button', { name: '提交本题' })).toHaveLength(1);
     expect(within(singleCard1).queryByRole('button', { name: '提交本题' })).toBeNull();
-    expect(within(singleCard1).getByRole('button', { name: '查看思路提示' })).toBeVisible();
+    expect(within(singleCard1).getByRole('button', { name: /给我一点提示/ })).toBeVisible();
     perQuestionSingle.unmount();
   });
 
