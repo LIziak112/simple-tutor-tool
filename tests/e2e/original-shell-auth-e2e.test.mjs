@@ -349,6 +349,7 @@ test('Legacy non-UUID student IDs work across roster and course member writes, r
   const listRes = await (await app.request('http://localhost/api/teacher/students', { headers: { Cookie: teacherCookie } })).json();
   const legacySummary = listRes.data.students.find((s) => s.displayName === '迁移老学生');
   assert.ok(legacySummary);
+  assert.equal(legacySummary.linkToken, null, 'unrecoverable legacy hash without linkTokenEnc must never fabricate a fake stulnk_ token');
   const pubStuId = legacySummary.id;
   assert.notEqual(pubStuId, 'stu_v2_legacy_01');
 

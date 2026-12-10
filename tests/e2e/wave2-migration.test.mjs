@@ -536,3 +536,13 @@ test('Grace submission uses the exact saved ink revision and locks scratch at th
   assert.equal((await submit(another, 409)).error.code, 'DRAFT_REQUIRED');
   assert.deepEqual((await submit(original, 200)).fact.entries[0].payload.ref, original);
 });
+
+test('Migrated student linkToken returned by teacher roster preserves V2 token and logs in via /api/public/s/:token', async (t) => {
+  const f = await fixture(t);
+  const roster = await f.teacher('/api/teacher/students');
+  const migrated = roster.students.find((s) => s.id === learnerId);
+  assert.ok(migrated, 'migrated learner must appear in teacher roster');
+  assert.equal(migrated.linkToken, loginToken);
+  const res = await f.http('public', `/api/public/s/${encodeURIComponent(migrated.linkToken)}`);
+  assert.equal(res.id, learnerId);
+});
