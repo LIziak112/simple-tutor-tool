@@ -1,6 +1,6 @@
 /**
  * Question node card (stem with inline DirectiveSessionProvider blanks,
- * non-exclusive three-canvas layout, optional flag/unsure toggles, feedback, and action bar).
+ * non-exclusive three-canvas layout, optional flag/unsure toggles, feedback, and conditional per-question action bar).
  *
  * Protected handwriting ancestor container: zero transform / filter / backdrop-filter / contain.
  */
@@ -48,7 +48,7 @@ import {
 } from './KernelScratchpadPanel.js';
 import {
   formatOutcomeBadge, type IndexedNode, KERNEL_QUESTION_TYPE_LABELS,
-  OPTION_CARD_TYPES, type OutcomeBadge, type ToolPresetMode,
+  OPTION_CARD_TYPES, type OutcomeBadge,
 } from './kernel-attempt-formatters.js';
 import type { KernelDraftJournalController } from './kernel-draft-journal.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
@@ -77,9 +77,10 @@ type ReviewMap = z.infer<typeof releasedKernelReviewSchema>;
 
 export interface KernelWorkspaceSharedProps {
   readonly runId: RunId; readonly localScope: string | undefined; readonly readOnly: boolean;
+  readonly showCardSubmitBar: boolean;
   readonly view: ProjectedView; readonly publicItems: PublicItemMap; readonly client: OwnClassKernelClient;
   readonly focusedNodeId: NodeId | undefined; readonly onSelectNode: (nodeId: NodeId) => void;
-  readonly toolMode: ToolPresetMode; readonly toolController: ToolActivationController;
+  readonly toolController: ToolActivationController;
   readonly effectivePlacement: ToolPlacementConfig;
   readonly companionDrafts: Readonly<Record<string, { readonly text: string; readonly seq: number }>>;
   readonly drafts: KernelDraftJournalController; readonly pendingKeys: ReadonlySet<string>;
@@ -137,6 +138,9 @@ function buildStemBlockItem(primaryItem: PublicItem | undefined, meta: ReturnTyp
 
 const FLAG_BTN_BASE =
   'inline-flex min-h-11 min-w-11 items-center justify-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors';
+
+const HINT_BTN_CLASS =
+  'min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50';
 
 function QuestionCardHeader(p: {
   readonly idx: number; readonly typeLabel: string; readonly meta: ReturnType<typeof parseQuestionSlotMeta>;
@@ -366,19 +370,29 @@ function QuestionStemAndSlots(p: {
 }
 
 function QuestionActionBar(p: {
-  readonly readOnly: boolean; readonly canWrite: boolean; readonly canAmendWithOpenAttempt: boolean;
+  readonly readOnly: boolean; readonly showSubmitBar: boolean;
+  readonly canWrite: boolean; readonly canAmendWithOpenAttempt: boolean;
   readonly canHint: boolean; readonly isHintPending: boolean; readonly isSubmitPending: boolean;
   readonly onRequestHint: () => void; readonly onSubmit: () => void;
 }) {
   if (p.readOnly) return null;
+  if (!p.showSubmitBar) {
+    if (!p.canHint) return null;
+    return (
+      <div className="flex items-center justify-start pt-1">
+        <button type="button" disabled={p.isHintPending} onClick={p.onRequestHint} className={HINT_BTN_CLASS}>
+          查看思路提示
+        </button>
+      </div>
+    );
+  }
   const submitLabel = p.isSubmitPending ? '正在保存…' : p.canAmendWithOpenAttempt ? '保存修改' : '提交本题';
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3.5">
       <span className="text-xs text-muted-foreground">{p.canWrite ? '支持随时修改重交，保存后自动同步本轮结果' : '本题已锁定提交'}</span>
       <div className="flex items-center gap-2">
         {p.canHint ? (
-          <button type="button" disabled={p.isHintPending} onClick={p.onRequestHint}
-            className="min-h-11 pointer-coarse:min-h-11 rounded-lg border border-[var(--border-control)] bg-card px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50">
+          <button type="button" disabled={p.isHintPending} onClick={p.onRequestHint} className={HINT_BTN_CLASS}>
             查看思路提示
           </button>
         ) : null}
@@ -732,6 +746,7 @@ export function KernelQuestionNodeCard({
           />
           <QuestionActionBar
             readOnly={shared.readOnly}
+            showSubmitBar={shared.showCardSubmitBar}
             canWrite={flags.canWrite}
             canAmendWithOpenAttempt={flags.canAmendOpen}
             canHint={flags.canHint}

@@ -8,7 +8,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  bindPracticePreferenceAccount, getExtendedPracticePreference, getPracticePreference, savePracticePreference,
+  bindPracticePreferenceAccount, getExtendedPracticePreference, getPracticePreference,
+  savePracticePreference, updateWorkspacePracticePreference,
 } from '@/features/practice-prefs/practice-preference-store';
 import { runIdToUuid } from '@/lib/uuid';
 import { createTestRuntime, TestPortalProvider } from '@/test/portal-fixture';
@@ -29,7 +30,11 @@ const Q2 = 'q_2' as NodeId;
 const Q3 = 'q_3' as NodeId;
 const asItemId = (id: string) => id as ItemId;
 
-function buildThreeQuestionFixture(options?: { readonly q1SubmittedIncorrect?: boolean; readonly q3Submitted?: boolean }) {
+function buildThreeQuestionFixture(options?: {
+  readonly q1SubmittedIncorrect?: boolean;
+  readonly q3Submitted?: boolean;
+  readonly q1HintCount?: number;
+}) {
   const spec: PublicRunSpec = {
     specId: 'spec_track2_shell', version: '1.0.0',
     nodes: [Q1, Q2, Q3].map((id) => ({
@@ -46,7 +51,7 @@ function buildThreeQuestionFixture(options?: { readonly q1SubmittedIncorrect?: b
   const publicItemsList: RunBootstrapData['publicItems'] = [
     mkItem(Q1, 'ownclass.question.choice', {
       id: 'q-1', type: 'choice', difficulty: 2, knowledge: ['一次函数'],
-      stemMd: '第一题题干：选择斜率为正的直线。', options: ['y = -x', 'y = 2x + 1'], hintCount: 0,
+      stemMd: '第一题题干：选择斜率为正的直线。', options: ['y = -x', 'y = 2x + 1'], hintCount: options?.q1HintCount ?? 0,
     }),
     mkItem(Q2, 'ownclass.question.fill', {
       id: 'q-2', type: 'fill', difficulty: 2, knowledge: ['截距'],
@@ -77,14 +82,16 @@ function buildThreeQuestionFixture(options?: { readonly q1SubmittedIncorrect?: b
     };
   };
 
-  const mkOpenNode = (nodeId: NodeId): ProjectedNodeView => ({
+  const mkOpenNode = (nodeId: NodeId, extraAllowed: readonly ProjectedNodeView['allowedCommands'][number][] = []): ProjectedNodeView => ({
     nodeId, active: true, unlocked: true, completed: false, hasPendingEval: false,
-    attemptCount: 0, canStartNewAttempt: true, allowedCommands: ['submit_delivery'], attempts: [],
+    attemptCount: 0, canStartNewAttempt: true, allowedCommands: ['submit_delivery', ...extraAllowed], attempts: [],
   });
 
   let runSeq = 1;
   const nodesState: Record<string, ProjectedNodeView> = {
-    [Q1]: options?.q1SubmittedIncorrect ? mkDeliveredNode(Q1, { kind: 'scalar', value: 'A' }, ++runSeq, 'incorrect') : mkOpenNode(Q1),
+    [Q1]: options?.q1SubmittedIncorrect
+      ? mkDeliveredNode(Q1, { kind: 'scalar', value: 'A' }, ++runSeq, 'incorrect')
+      : mkOpenNode(Q1, (options?.q1HintCount ?? 0) > 0 ? ['request_hint'] : []),
     [Q2]: mkOpenNode(Q2),
     [Q3]: options?.q3Submitted ? mkDeliveredNode(Q3, { kind: 'scalar', value: 'A' }, ++runSeq) : mkOpenNode(Q3),
   };
@@ -102,6 +109,7 @@ function buildThreeQuestionFixture(options?: { readonly q1SubmittedIncorrect?: b
 beforeEach(() => {
   localStorage.clear();
   bindPracticePreferenceAccount(null);
+  updateWorkspacePracticePreference({ layout: null, keyboardShortcuts: true, autoNextOnChoice: false });
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
 });
 
@@ -109,6 +117,7 @@ afterEach(() => {
   cleanup();
   localStorage.clear();
   bindPracticePreferenceAccount(null);
+  updateWorkspacePracticePreference({ layout: null, keyboardShortcuts: true, autoNextOnChoice: false });
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -368,7 +377,8 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
 
     await screen.findByText(/第一题题干/);
     fireEvent.click(screen.getByRole('radio', { name: /y = 2x \+ 1/ }));
-    fireEvent.click(screen.getByRole('button', { name: '第 3 题待检查' }));
+    const card3 = document.getElementById(`node-${Q3}`)!;
+    fireEvent.click(within(card3).getByRole('button', { name: '待检查' }));
 
     const submitBtn = screen.getByRole('button', { name: '交卷' });
     expect(submitBtn).toBeEnabled();
@@ -485,5 +495,140 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
     expect(timer.className).toContain('status-warning');
     act(() => { vi.advanceTimersByTime(4000); });
     expect(onExpire).toHaveBeenCalledTimes(1);
+  });
+
+  it('⑤ 整卷模式清零 5 类试验台残留控件，兼容程序化 toolPlacement 挂载，且逐题单题模式保留独立提示零双提交叠压', async () => {
+    const fixture = buildThreeQuestionFixture({ q1HintCount: 1 });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v3/cognitive/memories')) {
+        throw new Error(`Unexpected cognitive memories request: ${url}`);
+      }
+      if (url.includes('/api/student/ai/status?')) {
+        return Response.json({
+          ok: true,
+          data: {
+            resolution: { usable: true, mode: 'guided_only', reason: 'teacher_default' },
+            completed: false,
+            channelDefault: 'inapp',
+            connectionReady: true,
+            firstUseRequired: false,
+            taskSummary: { total: 0, active: 0, unreadReplies: 0 },
+          },
+        });
+      }
+      if (url.includes('/api/student/ai/tasks?')) {
+        return Response.json({ ok: true, data: { tasks: [], nextCursor: null } });
+      }
+      return Response.json({ ok: true, data: { questions: [], revision: 0, value: null }, value: { revision: 0, draft: null } });
+    }));
+
+    const client = new OwnClassKernelClient({
+      baseUrl: '',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes('/api/v3/cognitive/memories')) {
+          throw new Error(`Unexpected cognitive memories request: ${url}`);
+        }
+        return Response.json({ ok: true, data: { revision: 0, value: null }, value: { revision: 0, draft: null, acceptedCount: 0 } });
+      },
+    });
+
+    const afterAttempt = render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={RUN_ID}
+          namespaceId={NS_ID}
+          principalId={STU_ID}
+          feedbackMode="after_attempt"
+          spec={fixture.spec}
+          publicItems={fixture.publicItems}
+          client={client}
+          initialView={fixture.buildView()}
+          onSubmitAttempt={async () => undefined}
+        />
+      </MemoryRouter>,
+    );
+
+    await screen.findByText(/第一题题干/);
+    const card1 = document.getElementById(`node-${Q1}`)!;
+
+    // 1. 顶栏无工具栏位置试验按钮组，且默认 0 工具挂载至 page-header 时不渲染空容器
+    expect(screen.queryByRole('group', { name: '工具栏位置' })).toBeNull();
+    for (const removedPreset of ['题头工具', '顶栏工具', '简洁']) {
+      expect(screen.queryByRole('button', { name: removedPreset })).toBeNull();
+    }
+    expect(afterAttempt.container.querySelector('[data-tool-mount="page-header"]')).toBeNull();
+
+    // 2. 卡外无重复 QuestionQuickFlagBar
+    expect(screen.queryByText(/^题号\s*\d+$/)).toBeNull();
+    expect(screen.queryByRole('button', { name: '第 1 题待检查' })).toBeNull();
+
+    // 3. 整卷模式卡底无 QuestionActionBar 提交条，但保留独立轻量「查看思路提示」
+    expect(screen.queryByRole('button', { name: '提交本题' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '保存修改' })).toBeNull();
+    expect(screen.queryByText(/支持随时修改重交|本题已锁定提交/)).toBeNull();
+    expect(within(card1).getByRole('button', { name: '查看思路提示' })).toBeVisible();
+
+    // 4. 展开圈画题干：仅渲染紧凑圈画工具栏，无文字批注框
+    fireEvent.click(within(card1).getByRole('button', { name: '圈画题干' }));
+    expect(within(card1).getByRole('toolbar', { name: '题干圈画工具栏' })).toBeVisible();
+    expect(screen.queryByText(/题干批注记录/)).toBeNull();
+    expect(screen.queryByPlaceholderText('记下题干关键条件或审题提醒…')).toBeNull();
+    expect(screen.queryByRole('button', { name: '保存批注' })).toBeNull();
+
+    // 5. 展开 AI 伴学：标题与无障碍标签净化为 AI 伴学，无分区标签与学习记忆列表
+    fireEvent.click(within(card1).getByRole('button', { name: 'AI 伴学' }));
+    expect(await screen.findByRole('complementary', { name: 'AI 伴学' })).toBeVisible();
+    expect(screen.queryByLabelText('AI 伴学与学习记忆')).toBeNull();
+    expect(screen.queryByRole('tablist', { name: '伴学面板分区' })).toBeNull();
+    expect(screen.queryByText(/学习记忆（/)).toBeNull();
+    afterAttempt.unmount();
+
+    // 6. 程序化传入 toolPlacement 挂载 page-header 时顶栏正常渲染槽位
+    const pageHeaderMount = render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={RUN_ID}
+          namespaceId={NS_ID}
+          principalId={STU_ID}
+          feedbackMode="after_attempt"
+          toolPlacement={{ 'ownclass.ai_companion': { enabled: true, mount: 'page-header' } }}
+          spec={fixture.spec}
+          publicItems={fixture.publicItems}
+          client={client}
+          initialView={fixture.buildView()}
+          onSubmitAttempt={async () => undefined}
+        />
+      </MemoryRouter>,
+    );
+    await screen.findByText(/第一题题干/);
+    expect(pageHeaderMount.container.querySelector('[data-tool-mount="page-header"]')).not.toBeNull();
+    pageHeaderMount.unmount();
+
+    // 7. 逐题模式切至「单题」布局时：底栏仅出现唯一 1 个「提交本题」（卡底零重复叠压），且保留卡内独立「查看思路提示」
+    const perQuestionSingle = render(
+      <MemoryRouter>
+        <KernelAttemptWorkspace
+          runId={RUN_ID}
+          namespaceId={NS_ID}
+          principalId={STU_ID}
+          feedbackMode="per_question"
+          spec={fixture.spec}
+          publicItems={fixture.publicItems}
+          client={client}
+          initialView={fixture.buildView()}
+          onSubmitAttempt={async () => undefined}
+        />
+      </MemoryRouter>,
+    );
+    await screen.findByText(/第一题题干/);
+    fireEvent.click(screen.getByRole('button', { name: '单题' }));
+    const singleCard1 = document.getElementById(`node-${Q1}`)!;
+    expect(screen.getAllByRole('button', { name: '提交本题' })).toHaveLength(1);
+    expect(within(singleCard1).queryByRole('button', { name: '提交本题' })).toBeNull();
+    expect(within(singleCard1).getByRole('button', { name: '查看思路提示' })).toBeVisible();
+    perQuestionSingle.unmount();
   });
 });

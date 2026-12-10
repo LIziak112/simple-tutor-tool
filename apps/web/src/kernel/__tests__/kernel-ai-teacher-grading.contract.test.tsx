@@ -1,30 +1,14 @@
 // @vitest-environment jsdom
 import type {
-  ActorOpaqueId,
-  AttemptId,
-  DeliveryFact,
-  DeliveryId,
-  ItemId,
-  ItemVersion,
-  NamespaceId,
-  NodeId,
-  OperationId,
-  ProjectedNodeView,
-  ProjectedView,
-  RunId,
-  SlotId,
-  VersionedDigest,
+  ActorOpaqueId, AttemptId, DeliveryFact, DeliveryId, ItemId, ItemVersion,
+  NamespaceId, NodeId, OperationId, ProjectedNodeView, ProjectedView, RunId, SlotId, VersionedDigest,
 } from '@learning-kernel/core';
 import { OwnClassKernelClient, type PublicRunSpec, type RunBootstrapData } from '@ownclass/web-sdk';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import {
-  aiMaterialBatchUploadRequestSchema,
-  aiTaskCreateRequestSchema,
-  type AiMessage,
-  type AiStatusData,
-  type AiTaskPublic,
-  type TeacherAttemptDetailData,
+  aiMaterialBatchUploadRequestSchema, aiTaskCreateRequestSchema,
+  type AiMessage, type AiStatusData, type AiTaskPublic, type TeacherAttemptDetailData,
 } from '@tutor/contract';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -121,26 +105,13 @@ describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic i
 
   function makeTask(overrides: Partial<AiTaskPublic> = {}): AiTaskPublic {
     return {
-      id: TASK_ID,
-      attemptId: ATTEMPT_ID,
-      questionId: QUESTION_ID,
+      id: TASK_ID, attemptId: ATTEMPT_ID, questionId: QUESTION_ID,
       questionRevisionId: `${RUN_ID}:${QUESTION_ID}:item_1@1`,
-      channel: 'inapp',
-      status: 'replied',
-      modeAtSend: 'guided_only',
-      question: '帮我看卡在哪一步',
-      beforeSubmit: true,
-      contextVersion: 'ctx-v1',
-      snapshotAt: '2026-12-09T08:00:00.000Z',
-      hasReply: true,
-      replyDeliveredAt: '2026-12-09T08:00:02.000Z',
-      errorText: null,
-      retryCount: 0,
-      archivedAt: null,
-      allowedActions: ['followup', 'share', 'archive'],
-      materials: [],
-      createdAt: '2026-12-09T08:00:00.000Z',
-      updatedAt: '2026-12-09T08:00:02.000Z',
+      channel: 'inapp', status: 'replied', modeAtSend: 'guided_only', question: '帮我看卡在哪一步',
+      beforeSubmit: true, contextVersion: 'ctx-v1', snapshotAt: '2026-12-09T08:00:00.000Z',
+      hasReply: true, replyDeliveredAt: '2026-12-09T08:00:02.000Z', errorText: null, retryCount: 0,
+      archivedAt: null, allowedActions: ['followup', 'share', 'archive'], materials: [],
+      createdAt: '2026-12-09T08:00:00.000Z', updatedAt: '2026-12-09T08:00:02.000Z',
       ...overrides,
     };
   }
@@ -379,7 +350,7 @@ describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic i
       fetchImpl: async (input) => {
         const url = String(input);
         if (url.endsWith('/api/v3/cognitive/memories')) {
-          return jsonResponse({ ok: true, value: { learnerOpaqueId: 'l1', memories: [] } });
+          throw new Error(`Unexpected cognitive memories request: ${url}`);
         }
         return jsonResponse(
           {
@@ -575,7 +546,7 @@ describe('KernelFormalQuestionAiSection: KaTeX rendering, prompt chips, atomic i
           return jsonResponse({ ok: true, data: { tasks: [], nextCursor: null } });
         }
         if (url.includes('/api/v3/cognitive/memories')) {
-          return jsonResponse({ ok: true, value: { learnerOpaqueId: 'l1', memories: [] } });
+          throw new Error(`Unexpected cognitive memories request: ${url}`);
         }
         if (url.includes('/api/v3/annotations/') || url.includes('/api/v3/scratch-drafts/')) {
           return jsonResponse({ ok: true, value: { revision: 0, draft: null, document: null } });

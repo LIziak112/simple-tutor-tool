@@ -144,6 +144,8 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
 
     fireEvent.click(screen.getByRole('button', { name: '圈画题干' }));
     expect(screen.getByRole('toolbar', { name: '题干圈画工具栏' })).toBeVisible();
+    expect(screen.queryByText(/题干批注记录/)).toBeNull();
+    expect(screen.queryByRole('button', { name: '保存批注' })).toBeNull();
     expect(stemCanvas.style.pointerEvents).toBe('auto');
 
     fireEvent.click(screen.getByRole('button', { name: '演算纸' }));
@@ -363,9 +365,9 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
     const onToggleFlagged = vi.fn();
     const onToggleUnsure = vi.fn();
     const sharedStub: KernelWorkspaceSharedProps = {
-      runId: RUN_ID, localScope: 'scope_mat', readOnly: false, view: makeView([q1]), publicItems,
+      runId: RUN_ID, localScope: 'scope_mat', readOnly: false, showCardSubmitBar: false, view: makeView([q1]), publicItems,
       client: new OwnClassKernelClient({ baseUrl: '', fetchImpl: async () => Response.json({ ok: true, value: { revision: 0, draft: null } }) }),
-      focusedNodeId: q1, onSelectNode: () => {}, toolMode: 'block-header', toolController, effectivePlacement: {}, companionDrafts: {},
+      focusedNodeId: q1, onSelectNode: () => {}, toolController, effectivePlacement: {}, companionDrafts: {},
       drafts: {
         scalarDrafts: {}, setScalarDrafts: () => {}, inkDrafts: {}, frozenInk: {},
         dirtyInkKeys: new Set(), dirtyInkKeysRef: { current: new Set() }, clearNodeDirtyInk: () => {},
@@ -388,7 +390,7 @@ describe('Track 3 Contract — Three-Canvas Coexistence, Persistent Annotation, 
       <MemoryRouter>
         <KernelMaterialSegmentSection
           seg={{ materialKey: 'mat_split_1@1.0.0', materialRefs: nodeSpec.materialRefs, items: [{ nodeSpec, idx: 0 }] }}
-          publicItems={publicItems} readOnly={false} toolMode="block-header"
+          publicItems={publicItems} readOnly={false}
           materialInkControllers={new Map()} toolController={toolController}
           renderQuestionCard={(entry, inSplit) => (
             <KernelQuestionNodeCard

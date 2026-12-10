@@ -465,7 +465,7 @@ describe('PR #208 BlockRendererRegistry Shared Material & Nested renderBlock Exp
           return Response.json({ ok: true, value: { revision: 0, draft: null } });
         }
         if (url.includes('/api/v3/cognitive/memories')) {
-          return Response.json({ ok: true, value: { learnerOpaqueId: opId, memories: [] } });
+          throw new Error(`Unexpected cognitive memories request: ${url}`);
         }
         if (url.includes('/api/v3/cognitive/chats/')) {
           return Response.json({ ok: false, error: { code: 'NOT_FOUND', message: 'empty', retryable: false } }, { status: 404 });
@@ -482,6 +482,7 @@ describe('PR #208 BlockRendererRegistry Shared Material & Nested renderBlock Exp
           principalId={stu}
           learnerOpaqueId={opId}
           originErasureSeq={0}
+          feedbackMode="after_attempt"
           spec={spec}
           publicItems={publicItems}
           client={client}
@@ -497,10 +498,10 @@ describe('PR #208 BlockRendererRegistry Shared Material & Nested renderBlock Exp
     const card1 = document.getElementById(`node-${qSub1}`)!;
     const card2 = document.getElementById(`node-${qSub2}`)!;
 
-    // Verify 44px coarse-pointer classes on triggers & QuestionActionBar
+    // Verify 44px coarse-pointer classes on triggers & standalone hint button in after_attempt mode
     expect(within(card1).getByRole('button', { name: '手写作答' }).className).toContain('pointer-coarse:min-h-11');
     expect(within(card1).getByRole('button', { name: '查看思路提示' }).className).toContain('pointer-coarse:min-h-11');
-    expect(within(card1).getByRole('button', { name: '提交本题' }).className).toContain('pointer-coarse:min-h-11');
+    expect(within(card1).queryByRole('button', { name: '提交本题' })).toBeNull();
 
     // 1) Open AI companion & InkPad on q-sub-1
     fireEvent.click(within(card1).getByRole('button', { name: 'AI 伴学' }));

@@ -277,8 +277,8 @@ describe('PR229 门户与资源库前端接线集成测试', () => {
     expect(await screen.findByText('本人工作台合成题')).toBeVisible();
     expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled();
 
+    expect(screen.queryByRole('button', { name: '提交本题' })).toBeNull();
     fireEvent.click(screen.getByRole('radio', { name: '甲' }));
-    fireEvent.click(screen.getByRole('button', { name: '提交本题' }));
     const confirmBtn = screen.getByRole('button', { name: '交卷' });
     await waitFor(() => expect(confirmBtn).toBeEnabled());
     fireEvent.click(confirmBtn);

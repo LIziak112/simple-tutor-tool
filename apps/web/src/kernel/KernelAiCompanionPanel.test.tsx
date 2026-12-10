@@ -32,14 +32,8 @@ function clientWithChatResult(
     baseUrl: 'http://kernel.test',
     fetchImpl: async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
-      if (url.endsWith('/api/v3/cognitive/memories')) {
-        return jsonResponse(
-          {
-            ok: true,
-            value: { learnerOpaqueId: 'learner-test', memories: [] },
-          },
-          200,
-        );
+      if (url.includes('/api/v3/cognitive/memories')) {
+        throw new Error(`Unexpected cognitive memories request: ${url}`);
       }
       if (
         url.endsWith(
@@ -69,7 +63,7 @@ afterEach(() => {
 });
 
 describe('KernelAiCompanionPanel chat history loading', () => {
-  it('treats only a missing first transcript as empty history', async () => {
+  it('treats only a missing first transcript as empty history and purifies panel chrome to AI 伴学', async () => {
     const client = clientWithChatResult(
       {
         ok: false,
@@ -92,6 +86,12 @@ describe('KernelAiCompanionPanel chat history loading', () => {
     expect(
       await screen.findByText('伴学对话记录（0）'),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole('complementary', { name: 'AI 伴学' }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText('AI 伴学与学习记忆')).toBeNull();
+    expect(screen.queryByRole('tablist', { name: '伴学面板分区' })).toBeNull();
+    expect(screen.queryByText(/学习记忆（/)).toBeNull();
     expect(screen.queryByText('伴学记录不存在。')).not.toBeInTheDocument();
   });
 
@@ -129,9 +129,6 @@ describe('KernelAiCompanionPanel chat history loading', () => {
       baseUrl: 'http://kernel.test',
       fetchImpl: async (input, init) => {
         const url = String(input);
-        if (url.endsWith('/api/v3/cognitive/memories')) {
-          return jsonResponse({ ok: true, value: { learnerOpaqueId: 'learner-test', memories: [] } });
-        }
         if (url.endsWith('/api/v3/cognitive/chats/chat_q1') && init?.method === 'POST') {
           return saveFirst.promise;
         }
@@ -177,14 +174,14 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
   const TASK_1_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
   const TASK_2_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2';
 
-  function makeMemoryClient(): OwnClassKernelClient {
+  function makeSilentCognitiveClient(): OwnClassKernelClient {
     return new OwnClassKernelClient({
       baseUrl: 'http://kernel.test',
-      fetchImpl: async () =>
-        jsonResponse({
-          ok: true,
-          value: { learnerOpaqueId: 'learner-test', memories: [] },
-        }),
+      fetchImpl: async (input) => {
+        throw new Error(
+          `Unexpected cognitive request in formal question mode: ${String(input)}`,
+        );
+      },
     });
   }
 
@@ -225,7 +222,7 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
     expect(runIdToUuid(RUN_ID)).toBe(ATTEMPT_ID);
   });
 
-  it('blocks composer when readStudentAiPolicy resolves usable=false on blind/unreleased attempts', async () => {
+  it('blocks composer when readStudentAiPolicy resolves usable=false on blind/unreleased attempts and emits zero memory requests', async () => {
     const blockedStatus: AiStatusData = {
       resolution: { usable: false, reason: 'teacher_default_closed' },
       completed: false,
@@ -250,7 +247,7 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
 
     render(
       <KernelAiCompanionPanel
-        client={makeMemoryClient()}
+        client={makeSilentCognitiveClient()}
         transcriptId={`run_${RUN_ID}_${QUESTION_ID}`}
         runId={RUN_ID}
         questionId={QUESTION_ID}
@@ -260,6 +257,11 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
     expect(
       await screen.findByText(/交卷并公布成绩后方可使用/),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole('complementary', { name: 'AI 伴学' }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('tablist', { name: '伴学面板分区' })).toBeNull();
+    expect(screen.queryByText(/学习记忆（/)).toBeNull();
     expect(screen.getByLabelText('本题求助问题')).toBeDisabled();
     expect(screen.getByRole('button', { name: '发送求助' })).toBeDisabled();
   });
@@ -364,12 +366,12 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
-    const memoryClient = makeMemoryClient();
+    const silentClient = makeSilentCognitiveClient();
 
     const view = render(
       <QueryClientProvider client={queryClient}>
         <KernelAiCompanionPanel
-          client={memoryClient}
+          client={silentClient}
           transcriptId={`run_${RUN_ID}_${QUESTION_ID}`}
           runId={RUN_ID}
           questionId={QUESTION_ID}
@@ -393,7 +395,7 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
     view.rerender(
       <QueryClientProvider client={queryClient}>
         <KernelAiCompanionPanel
-          client={memoryClient}
+          client={silentClient}
           transcriptId={`run_${RUN_ID}_${QUESTION_ID}`}
           runId={RUN_ID}
           questionId={QUESTION_ID}
@@ -480,7 +482,7 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
     render(
       <MemoryRouter initialEntries={[`/s/attempts/${ATTEMPT_ID}?aiQuestion=${QUESTION_ID}&aiTask=${TASK_2_ID}`]}>
         <KernelAiCompanionPanel
-          client={makeMemoryClient()}
+          client={makeSilentCognitiveClient()}
           transcriptId={`run_${RUN_ID}_${QUESTION_ID}`}
           runId={RUN_ID}
           questionId={QUESTION_ID}
@@ -536,10 +538,10 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
       }),
     );
 
-    const memoryClient = makeMemoryClient();
+    const silentClient = makeSilentCognitiveClient();
     const view = render(
       <KernelAiCompanionPanel
-        client={memoryClient}
+        client={silentClient}
         transcriptId={`run_${RUN_ID}_node_q1`}
         runId={RUN_ID}
         questionId="node_q1"
@@ -555,7 +557,7 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
     // Immediately switch to node_q2 while POST for node_q1 is still in flight
     view.rerender(
       <KernelAiCompanionPanel
-        client={memoryClient}
+        client={silentClient}
         transcriptId={`run_${RUN_ID}_node_q2`}
         runId={RUN_ID}
         questionId="node_q2"

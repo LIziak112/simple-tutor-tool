@@ -33,6 +33,8 @@ it('does not turn an unavailable historical annotation into a writable blank', a
 
   await screen.findByText('旧稿原底图或笔迹无法核验。');
   expect(screen.queryByRole('img')).toBeNull();
+  expect(screen.queryByText(/题干批注记录/)).toBeNull();
+  expect(screen.queryByPlaceholderText('记下题干关键条件或审题提醒…')).toBeNull();
   expect(screen.queryByRole('button', { name: '保存批注' })).toBeNull();
   expect(fetchImpl).toHaveBeenCalledOnce();
   expect(fetchImpl.mock.calls[0]?.[0]).toBe('/api/v3/annotations/run_evidence/node_evidence');
@@ -146,7 +148,7 @@ it('leaves a conflicting scratchpad pending until the learner chooses a revision
   }
 });
 
-it('retains unconfirmed question ink in memory across online reconnects when localStorage is unavailable', async () => {
+it('retains unconfirmed question ink in memory across online reconnects when localStorage is unavailable and renders zero text-callout box', async () => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
   vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
     throw new Error('SecurityError');
@@ -181,6 +183,7 @@ it('retains unconfirmed question ink in memory across online reconnects when loc
     .mockResolvedValueOnce(Response.json({ ok: true, value: { status: 'saved', newRevision: 1, replayed: false } }));
 
   const client = new OwnClassKernelClient({ baseUrl: '', fetchImpl });
+  const onClose = vi.fn();
   try {
     render(
       <KernelAnnotationPanel
@@ -190,11 +193,15 @@ it('retains unconfirmed question ink in memory across online reconnects when loc
         readOnly={false}
         draftScope="restricted-learner"
         targetId="stem-target-restricted"
-        onClose={() => {}}
+        onClose={onClose}
       />,
     );
 
     const canvas = await screen.findByRole('img', { name: '题干圈画画布' });
+    expect(screen.getByRole('toolbar', { name: '题干圈画工具栏' })).toBeTruthy();
+    expect(screen.queryByText(/题干批注记录/)).toBeNull();
+    expect(screen.queryByPlaceholderText('记下题干关键条件或审题提醒…')).toBeNull();
+    expect(screen.queryByRole('button', { name: '保存批注' })).toBeNull();
     vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
       x: 0, y: 0, left: 0, top: 0, right: 1000, bottom: 400, width: 1000, height: 400, toJSON: () => ({}),
     });
@@ -217,6 +224,9 @@ it('retains unconfirmed question ink in memory across online reconnects when loc
     expect(fetchImpl).toHaveBeenCalledTimes(5);
     const savedBody = JSON.parse(String(fetchImpl.mock.calls[4]?.[1]?.body));
     expect(savedBody.draft.strokes).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '收起圈画' }));
+    expect(onClose).toHaveBeenCalledOnce();
   } finally {
     target.remove();
   }

@@ -301,7 +301,7 @@ export function KernelStudentAttemptPage() {
             backHref={backHref}
             backLabel={backLabel}
             startedAt={state.record.startedAt}
-            feedbackMode={state.attempt?.feedbackMode}
+            feedbackMode={state.attempt?.feedbackMode ?? 'after_attempt'}
             hasFixedBottomBar
             onSubmitAttempt={
               state.attempt && !state.attempt.submittedAt

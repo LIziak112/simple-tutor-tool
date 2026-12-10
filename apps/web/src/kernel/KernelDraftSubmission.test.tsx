@@ -91,7 +91,8 @@ function workspace(
   const mount = () => render(<MemoryRouter>
     <KernelAttemptWorkspace
       runId={runId} namespaceId={'migration_namespace' as NamespaceId}
-      principalId={'migration_learner' as PrincipalId} {...{ spec, client, publicItems, initialView: view }}
+      principalId={'migration_learner' as PrincipalId} feedbackMode="per_question"
+      {...{ spec, client, publicItems, initialView: view }}
     />
   </MemoryRouter>);
   return { mount, requests, view };
@@ -355,6 +356,7 @@ it('tracks focus/visibility/offline telemetry without advancing clientAt past Da
         runId={runId}
         namespaceId={'migration_namespace' as NamespaceId}
         principalId={'migration_learner' as PrincipalId}
+        feedbackMode="per_question"
         spec={twoNodeSpec}
         publicItems={publicItems}
         client={client}
@@ -465,6 +467,7 @@ it('stays completely silent in readOnly mode and degrades safely when client lac
         runId={runId}
         namespaceId={'migration_namespace' as NamespaceId}
         principalId={'migration_learner' as PrincipalId}
+        feedbackMode="per_question"
         spec={spec}
         publicItems={publicItems}
         client={partialClient}
@@ -642,6 +645,7 @@ it('F-06: aborts hung executeCommand after timeout, releases in-flight lock, ret
         runId={runId}
         namespaceId={'migration_namespace' as NamespaceId}
         principalId={'migration_learner' as PrincipalId}
+        feedbackMode="per_question"
         spec={spec}
         publicItems={publicItems}
         client={client}

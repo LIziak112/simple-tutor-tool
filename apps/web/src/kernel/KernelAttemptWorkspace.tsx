@@ -23,7 +23,7 @@ import {
 import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
 import {
   type AnswerCardDraftSnapshot, type AnswerCardQuestionItem, buildQuestionStatusItems,
-  hasNonBlankNodeDelivery, KernelAttemptAnswerCard, nodeHasEffectiveAnswer, QuestionQuickFlagBar,
+  hasNonBlankNodeDelivery, KernelAttemptAnswerCard, nodeHasEffectiveAnswer,
 } from './KernelAttemptAnswerCard.js';
 import { KernelAttemptBottomBar, type PostFlushInspectionResult } from './KernelAttemptBottomBar.js';
 import type { AttemptResultFilterKey, AttemptReviewSupplementalState } from './KernelAttemptResultSummary.js';
@@ -38,8 +38,8 @@ import { KernelMaterialSegmentSection, useMaterialInkControllers } from './Kerne
 import { KernelQuestionNodeCard, type KernelWorkspaceSharedProps, SHARED_TOOL_REGISTRY } from './KernelQuestionNodeCard.js';
 import { useStudentSubmittedEvidence } from './KernelScratchpadPanel.js';
 import {
-  buildToolPlacement, extractScalarDraftsFromView, groupNodeSegments, inferInitialToolMode,
-  makeStableOpId, resolveWorkspaceSaveIndicator, SINGLE_CHOICE_TYPES, type ToolPresetMode,
+  buildToolPlacement, extractScalarDraftsFromView, groupNodeSegments,
+  makeStableOpId, resolveWorkspaceSaveIndicator, SINGLE_CHOICE_TYPES,
 } from './kernel-attempt-formatters.js';
 import { hasActiveInkStrokes, type KernelDraftJournalController, useKernelDraftJournal } from './kernel-draft-journal.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
@@ -95,8 +95,6 @@ export interface KernelAttemptWorkspaceProps {
   readonly extraBottomActions?: ReactNode | undefined;
   readonly bottomNoticesSlot?: ReactNode | undefined;
 }
-
-const TOOL_MODE_OPTIONS = [['block-header', '题头工具'], ['page-header', '顶栏工具'], ['hidden', '简洁']] as const;
 
 function countNodeDeliveries(nodeView: ProjectedNodeView | undefined): number {
   return nodeView?.attempts?.at(-1)?.deliveries?.length ?? 0;
@@ -195,7 +193,6 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const [companionDrafts, setCompanionDrafts] = useState<Record<string, { readonly text: string; readonly seq: number }>>({});
   const companionSeqRef = useRef(0);
   const mainColumnRef = useRef<HTMLElement>(null);
-  const [toolMode, setToolMode] = useState<ToolPresetMode>(() => inferInitialToolMode(p.toolPlacement));
 
   const projection = useKernelProjectionState({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, authContextEpoch: p.authContextEpoch, initialView: p.initialView });
   const drafts = useKernelDraftJournal({ runId: p.runId, localScope: p.localScope, readOnly, spec: p.spec, publicItems: p.publicItems, client: p.client, initialView: p.initialView, view: projection.view, activeNodeId });
@@ -372,7 +369,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const toolController = useMemo(() => new ToolActivationController(SHARED_TOOL_REGISTRY), []);
   const materialInkControllers = useMaterialInkControllers({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, learnerOpaqueId: p.learnerOpaqueId, originErasureSeq: p.originErasureSeq, readOnly, nodes: p.spec.nodes, publicItems: p.publicItems, toolController });
   const registeredToolIds = useMemo(() => SHARED_TOOL_REGISTRY.listAll().map((t) => t.toolId), []);
-  const effectivePlacement = useMemo(() => buildToolPlacement(p.toolPlacement, toolMode, registeredToolIds), [registeredToolIds, toolMode, p.toolPlacement]);
+  const effectivePlacement = useMemo(() => buildToolPlacement(p.toolPlacement, registeredToolIds), [registeredToolIds, p.toolPlacement]);
 
   const reviewContextValue = useMemo<KernelReviewWorkspaceContextValue>(() => ({
     runId: p.runId, reviewAttemptId: p.reviewAttemptId, baseUrl: p.baseUrl ?? '', readOnly, questionNoByNodeId,
@@ -395,7 +392,11 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const answeredCount = cards.filter((c) => c.answered).length;
   const submittedCount = cards.filter((c) => c.submitted).length;
   const unansweredCount = cards.length - answeredCount;
-  const isPerQuestionMode = p.feedbackMode === 'per_question' || p.spec.nodes.some((n) => view.nodes?.[n.nodeId]?.feedback !== undefined);
+  const hasUnlockedNodeFeedback = p.spec.nodes.some((n) => view.nodes?.[n.nodeId]?.feedback !== undefined);
+  const isPerQuestionMode =
+    p.feedbackMode === 'per_question' ||
+    (p.feedbackMode === undefined && (hasUnlockedNodeFeedback || (!p.onSubmitAttempt && !isLesson)));
+  const showCardSubmitBar = isPerQuestionMode && (isLesson || layoutMode === 'list');
   const jumpNextUnanswered = () => {
     for (let offset = 1; offset <= cards.length; offset += 1) {
       const candidate = cards[(Math.max(0, focusedIdx) + offset) % cards.length];
@@ -418,9 +419,11 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     ...(inkKey && drafts.inkDrafts[inkKey] ? { initialInkDoc: drafts.inkDrafts[inkKey] } : {}),
     ...(inkKey ? { onInkChange: (doc: KernelInkDoc) => drafts.changeInkDraft(inkKey, doc) } : {}),
   };
+  const hasPageHeaderTools =
+    SHARED_TOOL_REGISTRY.resolveTriggersForMount('page-header', pageHeaderContext, effectivePlacement).length > 0;
   const shared: KernelWorkspaceSharedProps = {
-    runId: p.runId, localScope: p.localScope, readOnly, view, publicItems: p.publicItems, client: p.client, focusedNodeId: focusedSpec?.nodeId,
-    onSelectNode: activateNodeInPlace, toolMode, toolController, effectivePlacement, companionDrafts,
+    runId: p.runId, localScope: p.localScope, readOnly, showCardSubmitBar, view, publicItems: p.publicItems, client: p.client, focusedNodeId: focusedSpec?.nodeId,
+    onSelectNode: activateNodeInPlace, toolController, effectivePlacement, companionDrafts,
     drafts: workspaceDrafts, pendingKeys: submission.pendingKeys, scratchFlushers: submission.scratchFlushers, submittedEvidence,
     orderingMap: orderingReferences.success ? orderingReferences.data : undefined, reviewMap: reviewData.success ? reviewData.data : undefined,
     onSaveOrderingReview: submission.saveOrderingReview, onSubmitOrAmendNode: submission.handleSubmitOrAmendNode, onRequestHint: submission.handleRequestHint,
@@ -448,7 +451,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
           subtitle={<>{p.headerSubtitle ? <><span>{p.headerSubtitle}</span><span aria-hidden="true"> · </span></> : null}<span>已提交 {submittedCount} / {p.spec.nodes.length} 题</span>{view.summary ? <span className="font-medium text-foreground">· 答对 {view.summary.numerator} / {view.summary.denominator}</span> : null}</>}
           backHref={p.backHref ?? '/s/home'} backLabel={p.backLabel ?? '返回首页'}
           saveStatus={resolveWorkspaceSaveIndicator(readOnly, submission.pendingKeys.size > 0, drafts.draftReceipt)}
-          timerSlot={!isLesson ? <KernelAttemptTimerPill effectiveDeadline={view.effectiveDeadline} historicalDeadline={p.historicalDeadline} startedAt={p.startedAt} readOnly={readOnly} compactHidden={toolMode === 'hidden'} onExpireAutoSubmit={p.onSubmitAttempt ? () => void sealBlankNodesAndSubmit() : undefined} /> : undefined}
+          timerSlot={!isLesson ? <KernelAttemptTimerPill effectiveDeadline={view.effectiveDeadline} historicalDeadline={p.historicalDeadline} startedAt={p.startedAt} readOnly={readOnly} onExpireAutoSubmit={p.onSubmitAttempt ? () => void sealBlankNodesAndSubmit() : undefined} /> : undefined}
           layoutMode={!isLesson ? layoutMode : undefined}
           onLayoutModeChange={!isLesson ? (next) => { setSessionLayout(next); updateWorkspacePracticePreference({ layout: next }); } : undefined}
           onOpenAnswerCard={!isLesson ? () => setAnswerCardOpen((v) => !v) : undefined}
@@ -456,15 +459,9 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
           answerCardBadgeCount={!isLesson && !readOnly ? unansweredCount : undefined}
           centerSlot={!isLesson ? <QuestionPillStrip items={pills} onSelect={(id) => selectAndFocusNode(id as NodeId)} /> : undefined}
           actionsSlot={
-            <div className="flex flex-wrap items-center gap-1.5">
-              <div role="group" aria-label="工具栏位置" className="hidden items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5 text-[11px] sm:inline-flex">
-                {TOOL_MODE_OPTIONS.map(([mode, label]) => (
-                  <button key={mode} type="button" aria-pressed={toolMode === mode} onClick={() => { setToolMode(mode); if (mode === 'hidden') toolController.resetAll(); }}
-                    className={`max-md:min-h-11 pointer-coarse:min-h-11 rounded-md px-2 py-1 font-medium transition-colors ${toolMode === mode ? 'bg-card text-foreground shadow-2xs' : 'text-muted-foreground hover:text-foreground'}`}>{label}</button>
-                ))}
-              </div>
+            hasPageHeaderTools ? (
               <ToolMountHost<KernelToolExtra> mount="page-header" registry={SHARED_TOOL_REGISTRY} controller={toolController} placement={effectivePlacement} context={pageHeaderContext} extra={pageHeaderExtra} />
-            </div>
+            ) : undefined
           }
           className="-mx-3 sm:-mx-6"
         />
@@ -489,7 +486,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
             visibleSegments.map((seg, segIdx) => (
               <KernelMaterialSegmentSection
                 key={seg.materialRefs.length === 0 ? (seg.items[0]?.nodeSpec.nodeId ?? `solo-${segIdx}`) : `mat-seg-${seg.items[0]?.nodeSpec.nodeId ?? segIdx}`}
-                seg={seg} publicItems={p.publicItems} readOnly={readOnly} toolMode={toolMode}
+                seg={seg} publicItems={p.publicItems} readOnly={readOnly}
                 materialInkControllers={materialInkControllers} toolController={toolController}
                 renderQuestionCard={(entry, inMaterialSplit) => {
                   const nid = entry.nodeSpec.nodeId;
@@ -499,10 +496,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
                   const nodeFlagged = flags.flagged.has(nid);
                   const nodeUnsure = flags.unsure.has(nid);
                   return (
-                    <div key={nid} ref={lazyMount.isLazyEnabled && activeResultFilter === 'all' ? lazyMount.observeNodeSlot(nid) : undefined} className="space-y-2">
-                      {!isLesson && layoutMode === 'list' ? (
-                        <QuestionQuickFlagBar idx={entry.idx} total={p.spec.nodes.length} singleMode={false} inMaterialSplit={inMaterialSplit} readOnly={readOnly} flagged={nodeFlagged} unsure={nodeUnsure} onToggleFlagged={() => flags.toggleFlagged(nid)} onToggleUnsure={() => flags.toggleUnsure(nid)} />
-                      ) : null}
+                    <div key={nid} ref={lazyMount.isLazyEnabled && activeResultFilter === 'all' ? lazyMount.observeNodeSlot(nid) : undefined}>
                       <KernelQuestionNodeCard
                         entry={entry} inMaterialSplit={inMaterialSplit} shared={shared}
                         isFlagged={!isLesson ? nodeFlagged : undefined} isUnsure={!isLesson ? nodeUnsure : undefined}
@@ -535,7 +529,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
 
           <SelectionTutorPopover
             containerRef={mainColumnRef} disabled={false}
-            allowAskTutor={toolMode !== 'hidden' && effectivePlacement['ownclass.ai_companion']?.enabled !== false}
+            allowAskTutor={effectivePlacement['ownclass.ai_companion']?.enabled !== false}
             onAskTutor={({ selectedText, questionId }) => {
               const targetNode = questionId && KERNEL_ID_PATTERN.test(questionId) ? (questionId as NodeId) : (activeNodeId ?? p.spec.nodes[0]?.nodeId);
               if (!targetNode) return;

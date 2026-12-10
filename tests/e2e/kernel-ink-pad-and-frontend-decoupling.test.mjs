@@ -7,21 +7,35 @@ import ts from 'typescript';
 import { InkCanvasEngine } from '@ownclass/ink-kit';
 import { InkArtifactDriver } from '@ownclass/plugins';
 
-test('Frontend kernel imports shared ink primitives without importing legacy feature implementations', () => {
+const RETIRED_KERNEL_IMPORT_RE =
+  /^(?:features\/(?:attempt|answering|teacher-attempts)|pages\/(?:teacher\/AttemptDetailPage|student\/(?:StudentAssignmentAttemptPage|StudentAttemptPage|StudentLessonPage|StudentCourseUnitPage))|@learning-kernel\/runtime|@ownclass\/(?:plugins|authority-store|annotation-store|cognitive-core))(?:\/|\.tsx?$|$)/;
+
+test('Frontend kernel freely reuses active features/* UI components while blocking retired glue and server packages', () => {
   const kernelDir = path.resolve('apps/web/src/kernel');
-  const files = fs.readdirSync(kernelDir, { recursive: true }).filter((f) => /\.tsx?$/.test(f));
+  const files = fs.readdirSync(kernelDir, { recursive: true }).filter((f) => /\.tsx?$/.test(String(f)));
   assert.ok(files.length >= 10);
 
-  const allowedSharedPrimitives =
-    /^(?:features\/ink\/(?:engine|replay|components\/ink-evidence-canvas|ink-profile-store|input-preference|PaperEditor|PaperPresentation|PaperToolbar)|features\/student-ai\/(?:ai-queue-queries|ai-queue-groups|attempt-review-entry))(?:\/|$)/;
+  for (const activeModule of [
+    'features/ink/CompactInkToolbar',
+    'features/ink/NoteToolbar',
+    'features/ink/InkPad',
+    'features/annotation/use-reading-toolbar',
+    'features/markdown/SolutionFold',
+    'features/student-ai/QuestionMemoCapture',
+    'components/patterns/MaterialPanel',
+    'components/patterns/AiTutorPrimitives',
+  ]) {
+    assert.equal(RETIRED_KERNEL_IMPORT_RE.test(activeModule), false, `${activeModule} must remain importable by kernel/*`);
+  }
 
   for (const file of files) {
-    const content = fs.readFileSync(path.join(kernelDir, file), 'utf8');
+    const relFile = String(file);
+    const content = fs.readFileSync(path.join(kernelDir, relFile), 'utf8');
     for (const { fileName } of ts.preProcessFile(content).importedFiles) {
-      const sourcePath = fileName.startsWith('.') ? path.relative(path.resolve(kernelDir, '..'), path.resolve(kernelDir, path.dirname(file), fileName)).split(path.sep).join('/')
+      const sourcePath = fileName.startsWith('.')
+        ? path.relative(path.resolve(kernelDir, '..'), path.resolve(kernelDir, path.dirname(relFile), fileName)).split(path.sep).join('/')
         : fileName.replace(/^@\//, '');
-      if (allowedSharedPrimitives.test(sourcePath)) continue;
-      assert.doesNotMatch(sourcePath, /^features\/(?:ink|annotation|student-ai)(?:\/|$)/, `${file} imports ${fileName}`);
+      assert.doesNotMatch(sourcePath, RETIRED_KERNEL_IMPORT_RE, `${relFile} imports retired or cross-plane module ${fileName}`);
     }
   }
 });

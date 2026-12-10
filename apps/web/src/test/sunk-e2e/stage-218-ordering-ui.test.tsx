@@ -133,7 +133,7 @@ describe('Stage 218 排序题前端工作台集成测试', () => {
     const mountWorkspace = (readOnly = false) =>
       render(
         <MemoryRouter>
-          <KernelAttemptWorkspace runId={runId} namespaceId={namespaceId} principalId={principalId} spec={spec} publicItems={publicItems} client={client} initialView={currentView} readOnly={readOnly} />
+          <KernelAttemptWorkspace runId={runId} namespaceId={namespaceId} principalId={principalId} feedbackMode="per_question" spec={spec} publicItems={publicItems} client={client} initialView={currentView} readOnly={readOnly} />
         </MemoryRouter>,
       );
 
@@ -204,7 +204,7 @@ describe('Stage 218 排序题前端工作台集成测试', () => {
 
     render(
       <MemoryRouter>
-        <KernelAttemptWorkspace runId={runId} namespaceId={namespaceId} principalId={principalId} spec={makeSpec(true)} publicItems={makePublicItems(true)} client={new OwnClassKernelClient({ baseUrl: '', fetchImpl })} initialView={initialView} />
+        <KernelAttemptWorkspace runId={runId} namespaceId={namespaceId} principalId={principalId} feedbackMode="per_question" spec={makeSpec(true)} publicItems={makePublicItems(true)} client={new OwnClassKernelClient({ baseUrl: '', fetchImpl })} initialView={initialView} />
       </MemoryRouter>,
     );
 

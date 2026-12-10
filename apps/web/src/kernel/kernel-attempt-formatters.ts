@@ -8,7 +8,6 @@ import { formatQuestionAnswers, matchingAnswersSchema, orderingAnswersSchema } f
 import { z } from 'zod';
 import type { QuestionPillStatus } from '@/components/patterns/QuestionPillStrip';
 
-export type ToolPresetMode = 'block-header' | 'page-header' | 'hidden';
 export interface OutcomeBadge { readonly label: string; readonly tone: string }
 export interface IndexedNode { readonly nodeSpec: PublicRunSpec['nodes'][number]; readonly idx: number }
 export interface NodeSegment {
@@ -95,27 +94,18 @@ export function formatOutcomeBadge(outcome: unknown): OutcomeBadge | null {
   };
 }
 
-export function inferInitialToolMode(base: ToolPlacementConfig | undefined): ToolPresetMode {
-  if (!base) return 'block-header';
-  const vals = Object.values(base);
-  if (vals.length > 0 && vals.every((v) => v.enabled === false)) return 'hidden';
-  if (vals.some((v) => v.enabled !== false && v.mount === 'page-header')) return 'page-header';
-  return 'block-header';
-}
-
-function buildSingleToolOverride(prev: ToolPlacementOverride | undefined, mode: ToolPresetMode): ToolPlacementOverride {
-  if (mode === 'hidden') return { ...(prev ?? {}), enabled: false };
-  return { ...(prev ?? {}), enabled: prev?.enabled ?? true, mount: mode };
-}
-
 export function buildToolPlacement(
   base: ToolPlacementConfig | undefined,
-  mode: ToolPresetMode,
-  registeredIds: readonly string[]
+  registeredIds: readonly string[],
 ): ToolPlacementConfig {
   const out: Record<string, ToolPlacementOverride> = {};
   for (const id of new Set([...registeredIds, ...Object.keys(base ?? {})])) {
-    out[id] = buildSingleToolOverride(base?.[id], mode);
+    const prev = base?.[id];
+    out[id] = {
+      ...(prev ?? {}),
+      enabled: prev?.enabled ?? true,
+      mount: prev?.mount ?? 'block-header',
+    };
   }
   return out;
 }

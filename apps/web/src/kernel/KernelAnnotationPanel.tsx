@@ -42,13 +42,12 @@ const ANNOTATION_TOOL_PRESETS: readonly AnnotationToolPreset[] = [
 
 const ANNOTATION_ERASE_RADIUS = 18;
 
-const markSchema = z.strictObject({
+const legacyMarkSchema = z.strictObject({
   id: z.string(),
   kind: z.enum(['highlight', 'callout', 'underline']),
   range: z.tuple([z.number(), z.number()]),
   note: z.string().optional(),
 });
-type AnnotationMark = z.infer<typeof markSchema>;
 
 const placementSchema = z.strictObject({
   key: z.string().regex(/^sha256:jcs-v1:[a-f0-9]{64}$/),
@@ -68,7 +67,7 @@ const nativeStrokeSchema = z.strictObject({
   deleted: z.boolean().optional(),
 });
 
-const textDraftSchema = z.strictObject({ anchorTargetId: z.string().min(1), marks: z.array(markSchema) });
+const legacyTextDraftSchema = z.strictObject({ anchorTargetId: z.string().min(1), marks: z.array(legacyMarkSchema) });
 const extensionDraftSchema = z.strictObject({
   anchorTargetId: z.string().min(1), marks: z.array(nativeStrokeSchema).min(1),
 });
@@ -80,7 +79,7 @@ type NativeStroke = z.infer<typeof placedStrokeSchema>;
 const inkDraftSchema = z.strictObject({
   anchorTargetId: z.string().min(1),
   logicalWidth: z.literal(1000).optional(),
-  marks: z.array(markSchema).optional(),
+  marks: z.array(legacyMarkSchema).optional(),
   strokes: z.array(placedStrokeSchema),
 });
 
@@ -91,13 +90,11 @@ const responseSchema = z.object({
   historicalIssue: z.string().optional(),
 });
 
-const MARK_KIND_LABELS = { highlight: '荧光标记', callout: '重点批注', underline: '下划线' } as const;
-
 const nativeDraftSchema = z.strictObject({
   kind: z.literal('native'),
   revision: responseSchema.shape.revision,
   anchor: inkDraftSchema.shape.anchorTargetId,
-  marks: z.array(markSchema),
+  marks: z.array(legacyMarkSchema).optional(),
   strokes: inkDraftSchema.shape.strokes,
 });
 const pendingInkSchema = z.strictObject({
@@ -113,11 +110,12 @@ type PendingInk = z.infer<typeof pendingInkSchema>;
 type ReadableDraft = NativeDraft
   | { kind: 'historical'; revision: number; source: HistoricalAnnotation; document: AnnotationDoc };
 type AnnotationState = ReadableDraft | { kind: 'loading' | 'unavailable'; message: string };
-type AnnotationChange = { draft: ReadableDraft; payload: unknown; mutationId: string; note: boolean };
+type AnnotationChange = { draft: ReadableDraft; payload: unknown; mutationId: string };
 
 function inkChange({ draft, mutationId }: PendingInk): AnnotationChange {
   return {
-    draft, mutationId, note: false,
+    draft,
+    mutationId,
     payload: { anchorTargetId: draft.anchor, logicalWidth: 1000, strokes: draft.strokes },
   };
 }
@@ -148,19 +146,19 @@ function readDraft(raw: unknown, nodeId: string): AnnotationState {
     return { kind: 'historical', revision, source: historical, document: document.data };
   }
   if (draft === null && revision === 0) {
-    return { kind: 'native', revision, anchor: nodeId, marks: [], strokes: [] };
+    return { kind: 'native', revision, anchor: nodeId, strokes: [] };
   }
   const ink = inkDraftSchema.safeParse(draft);
   if (ink.success) {
-    return { kind: 'native', revision, anchor: ink.data.anchorTargetId, marks: ink.data.marks ?? [], strokes: ink.data.strokes };
+    return { kind: 'native', revision, anchor: ink.data.anchorTargetId, strokes: ink.data.strokes };
   }
-  const text = textDraftSchema.safeParse(draft);
+  const text = legacyTextDraftSchema.safeParse(draft);
   if (text.success) {
-    return { kind: 'native', revision, anchor: text.data.anchorTargetId, marks: text.data.marks, strokes: [] };
+    return { kind: 'native', revision, anchor: text.data.anchorTargetId, strokes: [] };
   }
   const extension = extensionDraftSchema.safeParse(draft);
   if (extension.success) {
-    return { kind: 'native', revision, anchor: extension.data.anchorTargetId, marks: [], strokes: extension.data.marks };
+    return { kind: 'native', revision, anchor: extension.data.anchorTargetId, strokes: extension.data.marks };
   }
   return { kind: 'unavailable', message: '此格式的旧圈画无法在当前题目中回放。' };
 }
@@ -303,7 +301,6 @@ export function KernelAnnotationPanel({
   const [phase, setPhase] = useState<'scratch' | 'correction'>('scratch');
   const [correctionState, setCorrectionState] = useState<AnnotationState | null>(null);
   const probedCorrectionKeyRef = useRef<string | null>(null);
-  const [noteText, setNoteText] = useState('');
   const [status, setStatus] = useState('');
   const [baseStatus, setBaseStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [retry, setRetry] = useState(() => 0);
@@ -351,7 +348,7 @@ export function KernelAnnotationPanel({
       return;
     }
     const change = pendingRef.current;
-    if (becameActive && localKey && !locked.current && change?.draft.kind === 'native' && !change.note) {
+    if (becameActive && localKey && !locked.current && change?.draft.kind === 'native') {
       setRetry((value) => value + 1);
     }
   }, [active, localKey]);
@@ -383,8 +380,8 @@ export function KernelAnnotationPanel({
     locked.current = true;
     const work = (async () => {
       setPending(change);
-      const localInk = Boolean(localKey && confirmed && change.draft.kind === 'native' && !change.note);
-      if (localKey && confirmed && change.draft.kind === 'native' && !change.note) {
+      const localInk = Boolean(localKey && confirmed && change.draft.kind === 'native');
+      if (localKey && confirmed && change.draft.kind === 'native') {
         setLocalSaved(remember(confirmed, { draft: change.draft, mutationId: change.mutationId }));
       }
       setSaving(true);
@@ -396,7 +393,7 @@ export function KernelAnnotationPanel({
       try {
         let result = await send(change);
         if (ac.signal.aborted) return;
-        if (result.ok && result.value.status === 'revision_conflict' && change.draft.kind === 'native' && !change.note) {
+        if (result.ok && result.value.status === 'revision_conflict' && change.draft.kind === 'native') {
           const latest = await client.getNodeAnnotation(runId, nodeId, AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]));
           if (ac.signal.aborted) return;
           const remote = latest.ok ? readDraft(latest.value, nodeId) : undefined;
@@ -414,16 +411,13 @@ export function KernelAnnotationPanel({
         }
         if (ac.signal.aborted) return;
         if (result.ok && result.value.status === 'saved') {
-          const saved = change.draft.kind === 'native' && confirmed && change.note
-            ? { ...change.draft, strokes: confirmed.strokes, revision: result.value.newRevision }
-            : { ...change.draft, revision: result.value.newRevision };
+          const saved = { ...change.draft, revision: result.value.newRevision };
           if (localKey && saved.kind === 'native') lastNativeRef.current = { key: localKey, draft: saved };
           setState(saved);
           if (saved.kind === 'native') remember(saved);
           setPending(null);
           setLocalSaved(undefined);
-          if (change.note) setNoteText('');
-          setStatus(change.note ? '题干批注已保存' : '题干圈画已保存');
+          setStatus('题干圈画已保存');
         } else if (result.ok && result.value.status === 'revision_conflict') {
           setStatus(localInk ? '云端圈画已在其他窗口更新，本机待同步笔迹仍保留。' : '圈画已在其他窗口更新。重新读取后可继续。');
         } else {
@@ -446,10 +440,9 @@ export function KernelAnnotationPanel({
     async () => {
       if (readOnly) return;
       if (inFlightRef.current) await inFlightRef.current;
-      if (noteText.trim()) throw new Error('题干批注尚未保存，请先保存或清空后再更新');
       const unconfirmed = pendingRef.current;
       if (!unconfirmed) return;
-      if (localKey && state.kind === 'native' && unconfirmed.draft.kind === 'native' && !unconfirmed.note) {
+      if (localKey && state.kind === 'native' && unconfirmed.draft.kind === 'native') {
         if (!remember(state, { draft: unconfirmed.draft, mutationId: unconfirmed.mutationId })) {
           throw new Error('题干圈画本机保存未完成，请保持页面打开并重试');
         }
@@ -485,7 +478,7 @@ export function KernelAnnotationPanel({
         // A corrupt or inaccessible local record must not be overwritten.
       }
     }
-    const restored = discard ? null : oldPending?.draft.kind === 'native' && !oldPending.note
+    const restored = discard ? null : oldPending?.draft.kind === 'native'
       ? oldPending
       : cached?.pending ? inkChange(cached.pending) : null;
     if (discard && cached) {
@@ -508,8 +501,7 @@ export function KernelAnnotationPanel({
         activeRef.current &&
         localKey &&
         !locked.current &&
-        restored?.draft.kind === 'native' &&
-        !restored.note
+        restored?.draft.kind === 'native'
       ) {
         setRetry((value) => value + 1);
       }
@@ -564,7 +556,7 @@ export function KernelAnnotationPanel({
     }).catch(showLocal);
     const onOnline = () => {
       const change = pendingRef.current;
-      if (localKey && !locked.current && change?.draft.kind === 'native' && !change.note) {
+      if (localKey && !locked.current && change?.draft.kind === 'native') {
         setRetry(value => value + 1);
       }
     };
@@ -610,7 +602,6 @@ export function KernelAnnotationPanel({
   const editable = active && !readOnly && !pending;
   const target = portalTarget ?? (targetId && typeof document !== 'undefined' ? document.getElementById(targetId) : null);
   const placements = useQuestionInkPlacements(shown.kind === 'native' ? target : null);
-  const marks = shown.kind === 'native' ? shown.marks : [];
   const historicalEditable = shown.kind === 'historical' && shown.source.access === 'editable'
     && !shown.source.sealedAt && shown.source.layout !== null && !readOnly;
 
@@ -698,7 +689,7 @@ export function KernelAnnotationPanel({
       setStatus('旧稿笔迹已达保存上限。');
       return;
     }
-    void save({ draft: { ...state, document: parsed.data }, note: false, mutationId: crypto.randomUUID(), payload: parsed.data });
+    void save({ draft: { ...state, document: parsed.data }, mutationId: crypto.randomUUID(), payload: parsed.data });
   }
 
   const attached: EvidenceStroke[] = [];
@@ -730,23 +721,29 @@ export function KernelAnnotationPanel({
     />
   ) : null;
 
+  const showToolbar = !readOnly && shown.kind === 'native';
+  const showPhaseSwitcher = readOnly && correctionState !== null;
+  const showLoadingOrUnavailable = shown.kind === 'loading' || shown.kind === 'unavailable';
+  const showReadOnlyEmptyNotice = shown.kind === 'native' && readOnly && !hasActiveStrokes;
+  const showLocalPendingStatus = localSaved !== undefined && Boolean(pending);
+  const showPendingRetryActions = Boolean(pending && !saving && !readOnly);
+  const hasVisiblePanelContent =
+    showToolbar ||
+    showPhaseSwitcher ||
+    showLoadingOrUnavailable ||
+    unplaced.length > 0 ||
+    shown.kind === 'historical' ||
+    showReadOnlyEmptyNotice ||
+    Boolean(status) ||
+    showLocalPendingStatus ||
+    showPendingRetryActions;
+
   return (
     <>
       {target && nativeCanvas ? createPortal(nativeCanvas, target) : null}
-      {active ? (
-        <section aria-label="题干圈画记录" className="mt-2 space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-card p-3.5 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-semibold">题干批注记录{marks.length > 0 ? '（' + marks.length + '）' : ''}</span>
-            <button
-              type="button"
-              onClick={onClose}
-              className={ANNOTATION_ACTION_BTN}
-            >
-              收起
-            </button>
-          </div>
-
-          {!readOnly && shown.kind === 'native' ? (
+      {active && hasVisiblePanelContent ? (
+        <section aria-label="题干圈画工具区" className="mt-2 space-y-2 text-xs">
+          {showToolbar ? (
             <div
               role="toolbar"
               aria-label="题干圈画工具栏"
@@ -839,11 +836,18 @@ export function KernelAnnotationPanel({
                     清空
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className={ANNOTATION_ACTION_BTN}
+                >
+                  收起圈画
+                </button>
               </div>
             </div>
           ) : null}
 
-          {readOnly && correctionState !== null ? (
+          {showPhaseSwitcher ? (
             <div role="group" aria-label="历史圈画阶段" className="flex flex-wrap gap-2">
               {([
                 ['scratch', '作答期圈画'],
@@ -865,7 +869,7 @@ export function KernelAnnotationPanel({
               ))}
             </div>
           ) : null}
-          {shown.kind === 'loading' || shown.kind === 'unavailable' ? <p role="status">{shown.message}</p> : null}
+          {showLoadingOrUnavailable ? <p role="status">{shown.message}</p> : null}
           {unplaced.length > 0 ? (
             <div className="space-y-2">
               <p>部分笔迹无法和当前题面定位，下面保留其原始画布坐标。</p>
@@ -905,42 +909,12 @@ export function KernelAnnotationPanel({
               </div>
             </div>
           ) : null}
-          {marks.length > 0 ? (
-            <ul className="space-y-1.5">
-              {marks.map((mark) => <li key={mark.id}>[{MARK_KIND_LABELS[mark.kind]}] {mark.note ?? ''}</li>)}
-            </ul>
-          ) : shown.kind === 'native' && readOnly && shown.strokes.length === 0 ? <p>本题没有保存题干圈画。</p> : null}
-          {shown.kind === 'native' && !readOnly ? (
-            <form className="flex gap-2" onSubmit={(event) => {
-              event.preventDefault();
-              const note = noteText.trim();
-              if (!editable || !note) return;
-              const nextMarks: AnnotationMark[] = [...shown.marks, {
-                id: crypto.randomUUID(), kind: 'callout', range: [0, note.length], note,
-              }];
-              void save({ draft: { ...shown, marks: nextMarks }, note: true, mutationId: crypto.randomUUID(),
-                payload: { anchorTargetId: shown.anchor, marks: nextMarks } });
-            }}>
-              <input
-                value={noteText}
-                onChange={(e) => setNoteText(e.target.value)}
-                placeholder="记下题干关键条件或审题提醒…"
-                className="min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5"
-              />
-              <button
-                type="submit"
-                disabled={!editable || !noteText.trim()}
-                className="min-h-11 rounded-lg bg-primary px-3 text-primary-foreground disabled:opacity-50"
-              >
-                保存批注
-              </button>
-            </form>
-          ) : null}
+          {showReadOnlyEmptyNotice ? <p>本题没有保存题干圈画。</p> : null}
           {status ? <p role="status">{status}</p> : null}
-          {localSaved !== undefined && pending ? (
+          {showLocalPendingStatus ? (
             <p role="status">{localSaved ? '本机已存 · 待云端确认' : '本机未能保存 · 待云端确认'}</p>
           ) : null}
-          {pending && !saving && !readOnly ? (
+          {showPendingRetryActions && pending ? (
             <div className="flex flex-wrap gap-3">
               <button
                 type="button"

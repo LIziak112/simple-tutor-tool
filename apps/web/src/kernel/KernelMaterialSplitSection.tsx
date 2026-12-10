@@ -34,7 +34,6 @@ import {
   type IndexedNode,
   type NodeSegment,
   partitionNodeMaterialRefs,
-  type ToolPresetMode,
 } from './kernel-attempt-formatters.js';
 import { useKernelInkPreferences } from './use-kernel-ink-preferences.js';
 
@@ -244,10 +243,10 @@ function LessonLectureSliceList({
 }
 
 function KernelMaterialItemBlock({
-  matKey, item, matCtrl, readOnly, toolMode, toolController,
+  matKey, item, matCtrl, readOnly, toolController,
 }: {
   readonly matKey: string; readonly item: PublicItem | undefined; readonly matCtrl: MaterialInkController | undefined;
-  readonly readOnly: boolean; readonly toolMode: ToolPresetMode; readonly toolController: ToolActivationController;
+  readonly readOnly: boolean; readonly toolController: ToolActivationController;
 }) {
   const scopeKey = `material:${matKey}`;
   useSyncExternalStore(
@@ -258,13 +257,13 @@ function KernelMaterialItemBlock({
   if (!item) return null;
   const material = SHARED_BLOCK_REGISTRY.render({ item, mode: readOnly ? 'readonly' : 'interactive' });
   if (!matCtrl) return <BlockHost itemId={item.itemId} itemVersion={item.version}>{material}</BlockHost>;
-  const captureActive = !readOnly && toolMode !== 'hidden' && toolController.isActive(scopeKey, 'ownclass.material_ink');
+  const captureActive = !readOnly && toolController.isActive(scopeKey, 'ownclass.material_ink');
   return (
     <div className="space-y-2.5">
       <KernelMaterialInkToolbar
         controller={matCtrl} captureActive={captureActive}
         onToggleCapture={() => toolController.toggle(scopeKey, 'ownclass.material_ink')}
-        readOnly={readOnly} hidden={!readOnly && toolMode === 'hidden'}
+        readOnly={readOnly}
       />
       <KernelMaterialInkFrame controller={matCtrl}>
         <BlockHost
@@ -288,12 +287,11 @@ const ARRANGEMENT_BTN_BASE =
   'inline-flex min-h-11 min-w-11 pointer-coarse:min-h-11 items-center justify-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors';
 
 export function KernelMaterialSegmentSection({
-  seg, publicItems, readOnly, toolMode, materialInkControllers, toolController, renderQuestionCard,
+  seg, publicItems, readOnly, materialInkControllers, toolController, renderQuestionCard,
 }: {
   readonly seg: NodeSegment;
   readonly publicItems: ReadonlyMap<string, PublicItem>;
   readonly readOnly: boolean;
-  readonly toolMode: ToolPresetMode;
   readonly materialInkControllers: ReadonlyMap<string, MaterialInkController>;
   readonly toolController: ToolActivationController;
   readonly renderQuestionCard: (entry: IndexedNode, inMaterialSplit: boolean) => ReactNode;
@@ -464,7 +462,7 @@ export function KernelMaterialSegmentSection({
             return (
               <KernelMaterialItemBlock
                 key={matKey} matKey={matKey} item={publicItems.get(matKey)} matCtrl={materialInkControllers.get(matKey)}
-                readOnly={readOnly} toolMode={toolMode} toolController={toolController}
+                readOnly={readOnly} toolController={toolController}
               />
             );
           })}

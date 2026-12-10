@@ -1,6 +1,6 @@
 import type { NodeId, ProjectedNodeView, ProjectedView } from '@learning-kernel/core';
 import type { PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
-import { Flag, HelpCircle, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { QuestionPillItem, QuestionPillStatus } from '@/components/patterns/QuestionPillStrip';
 import { Button } from '@/components/ui/button';
@@ -137,60 +137,6 @@ export function buildQuestionStatusItems(
     });
   });
   return { pills, cards };
-}
-
-export function QuestionQuickFlagBar(p: {
-  readonly idx: number;
-  readonly total: number;
-  readonly singleMode: boolean;
-  readonly inMaterialSplit: boolean;
-  readonly readOnly: boolean;
-  readonly flagged: boolean;
-  readonly unsure: boolean;
-  readonly onToggleFlagged: () => void;
-  readonly onToggleUnsure: () => void;
-}) {
-  const flagAria = p.singleMode ? '待检查' : `第 ${p.idx + 1} 题待检查`;
-  const unsureAria = p.singleMode ? '不会' : `第 ${p.idx + 1} 题不会`;
-  return (
-    <div className={`flex flex-wrap items-center justify-between gap-2 text-xs ${p.inMaterialSplit ? 'w-full' : 'mx-auto w-full max-w-[880px]'}`}>
-      <span className="text-muted-foreground tabular-nums">
-        {p.singleMode ? `当前第 ${p.idx + 1} / ${p.total} 题` : `题号 ${p.idx + 1}`}
-      </span>
-      <div className="flex items-center gap-1.5">
-        {!p.readOnly ? (
-          <button
-            type="button"
-            aria-label={flagAria}
-            aria-pressed={p.flagged}
-            onClick={p.onToggleFlagged}
-            className={`inline-flex min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1 rounded-lg border px-2.5 py-1 font-medium transition-colors ${
-              p.flagged
-                ? 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'
-                : 'border-[var(--border-hairline)] bg-card text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            <Flag aria-hidden className="size-3.5" />
-            <span>待检查</span>
-          </button>
-        ) : null}
-        <button
-          type="button"
-          aria-label={unsureAria}
-          aria-pressed={p.unsure}
-          onClick={p.onToggleUnsure}
-          className={`inline-flex min-h-8 max-md:min-h-11 pointer-coarse:min-h-11 items-center gap-1 rounded-lg border px-2.5 py-1 font-medium transition-colors ${
-            p.unsure
-              ? 'border-[var(--status-info-border)] bg-[var(--status-info-bg)] text-[var(--status-info-fg)]'
-              : 'border-[var(--border-hairline)] bg-card text-muted-foreground hover:text-foreground'
-          }`}
-        >
-          <HelpCircle aria-hidden className="size-3.5" />
-          <span>不会</span>
-        </button>
-      </div>
-    </div>
-  );
 }
 
 export interface KernelAttemptAnswerCardProps {

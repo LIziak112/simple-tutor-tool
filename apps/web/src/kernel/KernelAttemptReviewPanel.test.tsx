@@ -167,18 +167,12 @@ it('preserves an archived report opened via ?aiReview=<taskId> even when initial
 
 it('focuses the review panel without fetching invalid detail when ?aiReview=panel', async () => {
   tasks = [freshTask()];
-  const scrollSpy = vi.fn();
-  const originalScroll = HTMLElement.prototype.scrollIntoView;
-  HTMLElement.prototype.scrollIntoView = scrollSpy;
-  try {
-    render(
-      <MemoryRouter initialEntries={[`/s/attempts/${attemptId}?aiReview=panel`]}>
-        <KernelAttemptReviewPanel attemptId={attemptId} ownerKey="student-a" released />
-      </MemoryRouter>
-    );
-    expect(await screen.findByText('等待领取')).toBeInTheDocument();
-    expect(scrollSpy).toHaveBeenCalled();
-  } finally {
-    HTMLElement.prototype.scrollIntoView = originalScroll;
-  }
+  const scrollSpy = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {});
+  render(
+    <MemoryRouter initialEntries={[`/s/attempts/${attemptId}?aiReview=panel`]}>
+      <KernelAttemptReviewPanel attemptId={attemptId} ownerKey="student-a" released />
+    </MemoryRouter>
+  );
+  expect(await screen.findByText('等待领取')).toBeInTheDocument();
+  expect(scrollSpy).toHaveBeenCalled();
 });

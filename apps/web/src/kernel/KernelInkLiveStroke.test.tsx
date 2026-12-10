@@ -498,7 +498,8 @@ describe('Four-Canvas Ink Profile Sync, Evidence Canvas Hardening, 44px Coarse T
     render(
       <KernelAnnotationPanel runId={'run_ann' as RunId} nodeId="q1" client={roClient} readOnly={true} active={true} onClose={() => {}} />,
     );
-    await screen.findByText('[重点批注] 审题批注');
+    await screen.findByText('本题没有保存题干圈画。');
+    expect(screen.queryByText(/重点批注|题干批注记录/)).toBeNull();
     const corrBtn = await screen.findByRole('button', { name: '订正期圈画' });
     expect(corrBtn.className).toContain('pointer-coarse:min-h-11');
     expect(roCalls).toEqual([
@@ -509,7 +510,8 @@ describe('Four-Canvas Ink Profile Sync, Evidence Canvas Hardening, 44px Coarse T
     fireEvent.click(corrBtn);
     await screen.findByAltText('旧稿题干原底图');
     fireEvent.click(screen.getByRole('button', { name: '作答期圈画' }));
-    await screen.findByText('[重点批注] 审题批注');
+    await screen.findByText('本题没有保存题干圈画。');
+    expect(screen.queryByText(/重点批注|题干批注记录/)).toBeNull();
   });
 
   it('renders 正式手写作答 · 历史原稿待核验 in both student review and teacher grading views when inkState is legacy_unverified without ink', async () => {

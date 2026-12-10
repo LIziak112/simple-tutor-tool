@@ -204,7 +204,7 @@ describe('Stage 217 七选五配对题前端工作台集成测试', () => {
     const first = mountAssignmentPage();
     const questionCard = await findById(`node-${nodeId}`);
 
-    expect(within(questionCard).getByRole('button', { name: '提交本题' })).toBeVisible();
+    expect(within(questionCard).queryByRole('button', { name: '提交本题' })).toBeNull();
     const pool = within(questionCard).getByRole('region', { name: '配对候选项池' });
     expect(within(pool).getAllByRole('listitem')).toHaveLength(7);
     expect(within(pool).getByText(/During deep sleep/)).toBeVisible();
@@ -231,15 +231,15 @@ describe('Stage 217 七选五配对题前端工作台集成测试', () => {
     for (const n of [2, 3, 4, 5] as const) {
       fireEvent.change(slot(reloadedCard, n), { target: { value: SUBMITTED_PAIRS[`slot-${n}`] } });
     }
-    fireEvent.click(within(reloadedCard).getByRole('button', { name: '提交本题' }));
-    await waitFor(() => expect(submittedCommands).toHaveLength(1));
-    expect(submittedCommands[0]).toMatchObject({
-      entries: [{ slotId, payload: { kind: 'scalar', value: JSON.stringify({ kind: 'matching', pairs: SUBMITTED_PAIRS }) } }],
-    });
+    expect(within(reloadedCard).queryByRole('button', { name: '提交本题' })).toBeNull();
 
     const confirmBtn = await screen.findByRole('button', { name: '交卷' });
     await waitFor(() => expect(confirmBtn).toBeEnabled());
     fireEvent.click(confirmBtn);
+    await waitFor(() => expect(submittedCommands).toHaveLength(1));
+    expect(submittedCommands[0]).toMatchObject({
+      entries: [{ slotId, payload: { kind: 'scalar', value: JSON.stringify({ kind: 'matching', pairs: SUBMITTED_PAIRS }) } }],
+    });
     expect(await screen.findByText('已交卷 · 只读')).toBeVisible();
     expect(requestPaths.some((p) => p === '/api/v3/drafts' || p.startsWith('/api/v3/drafts/'))).toBe(false);
   });
