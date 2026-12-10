@@ -107,7 +107,9 @@ function formatTeacherStudent(
   );
   const decryptedLinkToken = meta.linkTokenEnc ? decryptSecret(meta.linkTokenEnc) : null;
   const linkToken =
-    decryptedLinkToken && sha256Hex(decryptedLinkToken) === r.login_token_hash
+    decryptedLinkToken &&
+    /^[A-Za-z0-9._~-]{16,128}$/.test(decryptedLinkToken) &&
+    sha256Hex(decryptedLinkToken) === r.login_token_hash
       ? decryptedLinkToken
       : null;
   return {

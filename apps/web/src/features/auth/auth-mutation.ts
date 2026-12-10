@@ -28,6 +28,7 @@ type Options<Data, Variables> = Omit<
 interface Input<Data, Variables> {
   value: Variables;
   operation: AuthOperation;
+  roles: readonly AuthRole[];
   rpc: (value: Variables) => Promise<Data>;
   complete: (data: Data, operation: AuthOperation) => Promise<AuthOperation>;
 }
@@ -45,6 +46,18 @@ export function useAccountMutation<Data, Variables = void>(
     mutationFn: async (input) => {
       const operation = input.operation;
       try {
+        const fetchingMeRoles = input.roles.filter(
+          (role) =>
+            cache.isFetching({ queryKey: [role, "me"], exact: true }) > 0,
+        );
+        if (fetchingMeRoles.length > 0) {
+          await Promise.all(
+            fetchingMeRoles.map((role) =>
+              cache.cancelQueries({ queryKey: [role, "me"], exact: true }),
+            ),
+          );
+          operation.assertCurrent();
+        }
         let data: Data;
         try {
           data = await input.rpc(input.value);
@@ -86,7 +99,7 @@ export function useAccountMutation<Data, Variables = void>(
     operation.select(initialRoles);
     current.current = operation;
     setLateError(null);
-    return { value, operation, rpc, complete };
+    return { value, operation, roles: initialRoles, rpc, complete };
   };
   const callbacks = (
     input: Input<Data, Variables>,

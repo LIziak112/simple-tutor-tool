@@ -717,4 +717,203 @@ describe("冷启动空缓存 + 既有学生 Cookie 会话下的专属链接三�
     expect(client.getQueryData(["student", "me"])).toEqual(B);
     expect(currentLearnerSession()?.studentId).toBe(B.id);
   });
+
+  it("从失效链接点去密码登录后，若 /api/student/me 尚在途时立即提交新密码登录，旧 me 回包不得中止 POST /login", async () => {
+    const meReply = deferred<Response>();
+    const loginReply = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = new URL(
+          input instanceof Request ? input.url : String(input),
+          "http://localhost",
+        );
+        paths.push(url.pathname);
+        if (url.pathname === "/api/student/me") {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              meReply.reject(
+                (init.signal?.reason as Error) ??
+                  Object.assign(new Error("aborted"), { name: "AbortError" }),
+              );
+            },
+            { once: true },
+          );
+          return meReply.promise;
+        }
+        if (url.pathname === "/api/public/student/login") {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              loginReply.reject(
+                (init.signal?.reason as Error) ??
+                  Object.assign(new Error("aborted"), { name: "AbortError" }),
+              );
+            },
+            { once: true },
+          );
+          return loginReply.promise;
+        }
+        if (url.pathname.startsWith("/api/public/s/")) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: "UNAUTHORIZED",
+              message: "登录链接无效或已过期。",
+            }),
+            { status: 401, headers: { "content-type": "application/json" } },
+          );
+        }
+        return shell({ assignments: [], courses: [], lectures: [] });
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <PortalHost>
+              <Outlet />
+            </PortalHost>
+          ),
+          children: [
+            { path: "/s/login", element: <StudentLoginPage /> },
+            { path: "/s/:token", element: <StudentLinkLoginPage /> },
+            { path: "/s/home", element: <p>学生首页</p> },
+          ],
+        },
+      ],
+      { initialEntries: ["/s/fast-invalid-token"] },
+    );
+    render(
+      <StrictMode>
+        <QueryClientProvider client={client}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "链接已失效" }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("link", { name: "去密码登录" }));
+    expect(
+      await screen.findByRole("heading", { name: "学生登录" }),
+    ).toBeVisible();
+
+    fireEvent.change(screen.getByLabelText("登录名"), {
+      target: { value: "学生乙" },
+    });
+    fireEvent.change(screen.getByLabelText("密码"), {
+      target: { value: "pass-b-fast" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+
+    await waitFor(() =>
+      expect(paths).toContain("/api/public/student/login"),
+    );
+    await act(async () => {
+      meReply.resolve(shell(A));
+    });
+    await act(async () => {
+      loginReply.resolve(shell(B));
+    });
+
+    await home();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(client.getQueryData(["student", "me"])).toEqual(B);
+    expect(currentLearnerSession()?.studentId).toBe(B.id);
+  });
+
+  it("携带在途 /api/student/me 热切入专属链接的微任务窗口内若外部更新了会话，不得把新会话当基线覆写掉", async () => {
+    const meReply = deferred<Response>();
+    const refreshedA: StudentMeData = {
+      ...A,
+      displayName: "学生甲（外部新登录）",
+      passwordEnabled: true,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = new URL(
+          input instanceof Request ? input.url : String(input),
+          "http://localhost",
+        );
+        paths.push(url.pathname);
+        if (url.pathname === "/api/student/me") {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              meReply.reject(
+                (init.signal?.reason as Error) ??
+                  Object.assign(new Error("aborted"), { name: "AbortError" }),
+              );
+            },
+            { once: true },
+          );
+          return meReply.promise;
+        }
+        if (url.pathname.startsWith("/api/public/s/")) {
+          return shell(B);
+        }
+        return shell({ assignments: [], courses: [], lectures: [] });
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    client.setQueryData(["student", "me"], A);
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <PortalHost>
+              <Outlet />
+            </PortalHost>
+          ),
+          children: [
+            { path: "/s/login", element: <StudentLoginPage /> },
+            { path: "/s/:token", element: <StudentLinkLoginPage /> },
+            { path: "/s/home", element: <p>学生首页</p> },
+          ],
+        },
+      ],
+      { initialEntries: ["/s/login"] },
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    void client.invalidateQueries({ queryKey: ["student", "me"], exact: true });
+    await waitFor(() => expect(paths).toContain("/api/student/me"));
+
+    const originalCancelQueries = client.cancelQueries.bind(client);
+    vi.spyOn(client, "cancelQueries").mockImplementationOnce(async (...args) => {
+      const result = await originalCancelQueries(...args);
+      client.setQueryData(["student", "me"], refreshedA);
+      client.setQueryData(["student", "private-a"], { freshSession: true });
+      return result;
+    });
+
+    await act(async () => {
+      await router.navigate("/s/warm-race-same-id");
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByText("正在通过专属链接登录…")).toBeNull(),
+    );
+    expect(screen.getByText("无法完成请求")).toBeVisible();
+    expect(paths).not.toContain("/api/public/s/warm-race-same-id");
+    expect(client.getQueryData(["student", "me"])).toEqual(refreshedA);
+    expect(client.getQueryData(["student", "private-a"])).toEqual({
+      freshSession: true,
+    });
+  });
 });

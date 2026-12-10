@@ -147,6 +147,8 @@ export async function migrateLegacyCatalog({ v2, v3db, server, nowIso, upsertPre
     `INSERT INTO host_student_passwords (student_id, namespace_id, login_name, password_salt, password_hash, updated_at)
      VALUES (?, ?, ?, '', ?, ?)`,
   );
+  const validStudentLinkTokenRe = /^[A-Za-z0-9._~-]{16,128}$/;
+  const usedStudentTokenHashes = new Set();
   for (const s of v2Students) {
     const ns = teacherNs.get(s.teacher_id);
     if (!ns) {
@@ -154,10 +156,19 @@ export async function migrateLegacyCatalog({ v2, v3db, server, nowIso, upsertPre
       continue;
     }
     studentNs.set(s.id, { namespaceId: ns, teacherId: s.teacher_id });
-    const rawLinkToken = typeof s.link_token === 'string' && s.link_token.trim().length >= 16
-      ? s.link_token.trim()
-      : `stulnk_${crypto.randomBytes(18).toString('hex')}`;
-    const tokenHash = sha256Hex(rawLinkToken);
+    const candidate = typeof s.link_token === 'string' ? s.link_token.trim() : '';
+    let rawLinkToken = candidate;
+    let tokenHash = validStudentLinkTokenRe.test(rawLinkToken) ? sha256Hex(rawLinkToken) : '';
+    if (!tokenHash || usedStudentTokenHashes.has(tokenHash)) {
+      if (candidate.length > 0) {
+        warnings.push(`Student ${s.id} had invalid or duplicate legacy link_token; rotated to a fresh token.`);
+      }
+      do {
+        rawLinkToken = `stulnk_${crypto.randomBytes(18).toString('hex')}`;
+        tokenHash = sha256Hex(rawLinkToken);
+      } while (usedStudentTokenHashes.has(tokenHash));
+    }
+    usedStudentTokenHashes.add(tokenHash);
     insertStudent.run(s.id, ns, s.display_name, tokenHash, '2099-12-31T23:59:59.000Z', s.created_at || nowIso);
     if (s.login_name && s.password_hash) insertStudentPw.run(s.id, ns, s.login_name, s.password_hash, s.created_at || nowIso);
     const meta = {

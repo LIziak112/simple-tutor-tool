@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { serializeKernelInkDoc } from '@tutor/contract';
@@ -545,4 +546,58 @@ test('Migrated student linkToken returned by teacher roster preserves V2 token a
   assert.equal(migrated.linkToken, loginToken);
   const res = await f.http('public', `/api/public/s/${encodeURIComponent(migrated.linkToken)}`);
   assert.equal(res.id, learnerId);
+});
+
+test('Migration repairs oversized, non-URL-safe, and duplicate legacy V2 student link_tokens into unique valid tokens', async (t) => {
+  let currentIso = at('10:20');
+  const ws = await prepareMigratedWorkspace({
+    prefix: 'ownclass-wave2-badtokens-',
+    useGolden: false,
+    inProcess: true,
+    seedSource: (src) => {
+      seedWave2LegacySource(src, []);
+      const v2 = new Database(src + '/tutor.db');
+      try {
+        const teacherRow = v2.prepare('SELECT id FROM teachers LIMIT 1').get();
+        const ins = v2.prepare(
+          `INSERT INTO students (id, teacher_id, display_name, link_token, link_enabled, password_enabled, created_at)
+           VALUES (?, ?, ?, ?, 1, 0, ?)`,
+        );
+        ins.run('20000000-0000-4000-8000-000000000091', teacherRow.id, '超长令牌学生', 'stulnk_' + 'x'.repeat(130), currentIso);
+        ins.run('20000000-0000-4000-8000-000000000092', teacherRow.id, '斜杠令牌学生', 'AbCdEfGhIjKl/MnOpQrStUvW', currentIso);
+        ins.run('20000000-0000-4000-8000-000000000093', teacherRow.id, '碰撞令牌甲', 'shared_legacy_link_token_1234', currentIso);
+        ins.run('20000000-0000-4000-8000-000000000094', teacherRow.id, '碰撞令牌乙', 'shared_legacy_link_token_1234 ', currentIso);
+      } finally {
+        v2.close();
+      }
+    },
+  });
+  const srv = createV3TestServer({
+    initialDataDir: ws.target,
+    clock: { nowIso: () => currentIso, monotonicMs: () => Date.parse(currentIso) },
+    accounts: [
+      { role: 'teacher', portal: 'teacher', loginPath: '/api/public/teacher/login', body: { loginName: 'wave2_teacher', password } },
+    ],
+  });
+  t.after(async () => {
+    try {
+      await srv.stop();
+    } finally {
+      ws.cleanup();
+    }
+  });
+  await srv.restart();
+  const roster = await srv.teacher('/api/teacher/students');
+  for (const id of [
+    '20000000-0000-4000-8000-000000000091',
+    '20000000-0000-4000-8000-000000000092',
+    '20000000-0000-4000-8000-000000000093',
+    '20000000-0000-4000-8000-000000000094',
+  ]) {
+    const stu = roster.students.find((s) => s.id === id);
+    assert.ok(stu && stu.linkToken, `expected valid linkToken for ${id}`);
+    assert.match(stu.linkToken, /^[A-Za-z0-9._~-]{16,128}$/);
+    const authed = await srv.http('public', `/api/public/s/${encodeURIComponent(stu.linkToken)}`);
+    assert.equal(authed.id, id);
+  }
 });

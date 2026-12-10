@@ -36,37 +36,33 @@ export function useStudentLinkEntry(token: string) {
   });
   useEffect(() => {
     if (token.length === 0) return;
-    const { loginStudentByLinkApi, applyAuthed } = operations.current;
-    let activeSignal = operations.current.signal;
+    const { loginStudentByLinkApi, applyAuthed, signal } = operations.current;
+    const identity = captureAccountIdentity(queryClient, "student");
+    const hadInFlightMe =
+      queryClient.isFetching({ queryKey: studentMeKey, exact: true }) > 0;
     const id = ++generation.current;
     const controller = new AbortController();
-    let identity: ReturnType<typeof captureAccountIdentity> | null =
-      queryClient.isFetching({ queryKey: studentMeKey, exact: true }) === 0
-        ? captureAccountIdentity(queryClient, "student")
-        : null;
     const ownsEntry = () =>
       generation.current === id && !controller.signal.aborted;
     const isCurrent = () =>
-      ownsEntry() && !activeSignal.aborted && (identity?.isCurrent() ?? true);
+      ownsEntry() && !signal.aborted && identity.isCurrent();
     setResult({ token, attempt, status: "pending" });
     async function exchange() {
       if (!ownsEntry()) return;
       try {
-        if (identity === null) {
+        if (hadInFlightMe) {
           await queryClient.cancelQueries({
             queryKey: studentMeKey,
             exact: true,
           });
           if (!ownsEntry()) return;
-          activeSignal = operations.current.signal;
-          identity = captureAccountIdentity(queryClient, "student");
         }
         if (!isCurrent())
-          throw activeSignal.reason ?? new Error("账号状态已更新，请重试");
+          throw signal.reason ?? new Error("账号状态已更新，请重试");
         const student = await loginStudentByLinkApi(token, controller.signal);
         if (!ownsEntry()) return;
         if (!isCurrent())
-          throw activeSignal.reason ?? new Error("账号状态已更新，请重试");
+          throw signal.reason ?? new Error("账号状态已更新，请重试");
         const applied = await applyAuthed(student, isCurrent);
         // 身份已由本入口成功提交后，自己的Host换租约不应重新兑换；
         // 提交前外部换主体仍由捕获的旧signal阻止clear和写缓存。
@@ -84,7 +80,7 @@ export function useStudentLinkEntry(token: string) {
     return () => {
       generation.current++;
       controller.abort();
-      identity?.finish();
+      identity.finish();
     };
   }, [token, attempt, queryClient]);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);

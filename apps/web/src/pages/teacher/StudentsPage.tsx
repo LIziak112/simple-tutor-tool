@@ -38,7 +38,7 @@ import {
 } from "./StudentManagementDialogs";
 
 export function studentLinkUrl(linkToken: string): string {
-  return `${window.location.origin}/s/${linkToken}`;
+  return `${window.location.origin}/s/${encodeURIComponent(linkToken)}`;
 }
 
 export function StudentsPage() {

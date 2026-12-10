@@ -37,8 +37,8 @@ export function isStudentLinkEntryPath(pathname: string): boolean {
   const segments = pathname.split("/").filter(Boolean);
   return (
     segments.length === 2 &&
-    segments[0] === "s" &&
-    !RESERVED_STUDENT_ROOT_SEGMENTS.has(segments[1] ?? "")
+    segments[0]?.toLowerCase() === "s" &&
+    !RESERVED_STUDENT_ROOT_SEGMENTS.has(segments[1]?.toLowerCase() ?? "")
   );
 }
 
