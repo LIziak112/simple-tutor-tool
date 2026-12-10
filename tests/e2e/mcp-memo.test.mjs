@@ -58,7 +58,7 @@ describe('MCP add_memo shared Host persistence', { timeout: 30_000 }, () => {
         const created = await payload(await request(owner, '/api/teacher/students', { displayName: name }, 201), studentSchema);
         const auth = cookie(await request('', '/api/public/s/' + encodeURIComponent(created.linkToken)));
         const connection = await payload(await request(auth, '/api/student/ai/connections', { channel: 'mcp' }, 201), connectionSchema);
-        return { id: created.student.id, cookie: auth, connection };
+        return { id: created.student.id, linkToken: created.linkToken, cookie: auth, connection };
     };
     const withClient = async (token, run, endpoint = '/mcp/student') => {
         const client = new Client({ name: 'in-process-memo-fixture', version: '1' });
@@ -89,7 +89,7 @@ describe('MCP add_memo shared Host persistence', { timeout: 30_000 }, () => {
         root = mkdtempSync(join(tmpdir(), 'ownclass-mcp-memo-'));
         cpSync(seed.dir, root, { recursive: true });
         server = open();
-        ({ teacher, teacherToken, alice, bob } = seed.meta);
+        teacher = seed.meta.teacher; teacherToken = seed.meta.teacherToken; alice = { ...seed.meta.alice }; bob = { ...seed.meta.bob };
     });
     afterEach(() => {
         vi.restoreAllMocks();
@@ -114,6 +114,11 @@ describe('MCP add_memo shared Host persistence', { timeout: 30_000 }, () => {
         body.append('password', PASSWORD);
         const response = await server.app.request('/api/teacher/backup/restore', { method: 'POST', headers: { cookie: teacher, 'x-portal': 'teacher' }, body });
         expect(response.status, await response.clone().text()).toBe(200);
+        teacher = cookie(await request('', '/api/public/teacher/login', { loginName: 'memo_teacher', password: PASSWORD }));
+        for (const learner of [alice, bob]) {
+            const login = await server.app.request('http://localhost/api/public/s/' + encodeURIComponent(learner.linkToken));
+            if (login.status === 200) learner.cookie = cookie(login);
+        }
     };
     it('creates pure text without live context, persists agent source, and never auto-shares', async () => {
         const first = await create({ text: '  Agent memo  ', tags: ['易错', '易错'], recordedAt: '2026-11-25T08:00:00+08:00' });

@@ -2,9 +2,13 @@ import Database from 'better-sqlite3';
 import { z } from 'zod';
 import { ensureAssignmentSchema } from './assignment-schema.js';
 import { publicStudentId } from './host-crypto-primitives.js';
-import { backfillPendingHostMemoRows, ensureHostMemoSchema } from './host-memo-store.js';
+import {
+  ensureHostMemoSchema,
+  hasCachedSqliteTable,
+  registerInitializedSqliteTables,
+} from './host-memo-store.js';
+export { hasCachedSqliteTable, registerInitializedSqliteTables };
 
-const countRowSchema = z.object({ cnt: z.number().int().nonnegative() });
 const kvPrefRowSchema = z.object({ value_json: z.string() }).optional();
 const studentIdRowSchema = z.object({ student_id: z.string() });
 
@@ -32,8 +36,6 @@ const OUTER_TABLES = [
   'host_disabled_accounts',
 ] as const;
 
-const OUTER_TABLES_IN_SQL = OUTER_TABLES.map((t) => `'${t}'`).join(', ');
-
 const OUTER_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS host_accounts (
   account_id TEXT PRIMARY KEY,
@@ -45,6 +47,7 @@ CREATE TABLE IF NOT EXISTS host_accounts (
   display_name TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_host_accounts_ns_role ON host_accounts(namespace_id, role);
 
 CREATE TABLE IF NOT EXISTS host_courses (
   course_id TEXT PRIMARY KEY,
@@ -84,6 +87,7 @@ CREATE TABLE IF NOT EXISTS host_login_rate_limits (
   first_failed_at_ms INTEGER NOT NULL,
   locked_until_ms INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_host_login_rate_limits_locked_until ON host_login_rate_limits(locked_until_ms);
 
 CREATE TABLE IF NOT EXISTS host_kv_prefs (
   namespace_id TEXT NOT NULL,
@@ -109,16 +113,8 @@ CREATE TABLE IF NOT EXISTS host_disabled_accounts (
 
 const outerInitializedDbs = new WeakSet<Database.Database>();
 const stageCInitializedDbs = new WeakSet<Database.Database>();
-
-function hasAllSentinelTables(db: Database.Database, inListSql: string, expectedCount: number): boolean {
-  const row = countRowSchema.safeParse(
-    db.prepare(`SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name IN (${inListSql})`).get(),
-  );
-  return row.success && row.data.cnt === expectedCount;
-}
-
-export function ensureOuterSchema(db: Database.Database): void {
-  if (outerInitializedDbs.has(db) && hasAllSentinelTables(db, OUTER_TABLES_IN_SQL, OUTER_TABLES.length)) {
+export function ensureOuterSchema(db: Database.Database, options?: { readonly force?: boolean }): void {
+  if (!options?.force && outerInitializedDbs.has(db)) {
     return;
   }
   db.exec(OUTER_SCHEMA_SQL);
@@ -142,6 +138,7 @@ export function ensureOuterSchema(db: Database.Database): void {
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_host_student_password_login ON host_student_passwords(login_name)');
   outerInitializedDbs.add(db);
+  registerInitializedSqliteTables(db, OUTER_TABLES);
 }
 
 function ensureLibrarySchema(db: Database.Database): void {
@@ -180,8 +177,6 @@ const STAGE_C_SENTINEL_TABLES = [
   'host_assignment_question_origins',
   'host_assignment_specs',
 ] as const;
-
-const STAGE_C_TABLES_IN_SQL = STAGE_C_SENTINEL_TABLES.map((t) => `'${t}'`).join(', ');
 
 const STAGE_C_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS host_library_folders (
@@ -227,6 +222,7 @@ CREATE TABLE IF NOT EXISTS host_course_members (
   added_at TEXT NOT NULL,
   PRIMARY KEY (namespace_id, course_id, student_id)
 );
+CREATE INDEX IF NOT EXISTS idx_hcm_ns_student ON host_course_members(namespace_id, student_id);
 
 CREATE TABLE IF NOT EXISTS host_course_items (
   id TEXT PRIMARY KEY,
@@ -239,6 +235,8 @@ CREATE TABLE IF NOT EXISTS host_course_items (
   visible INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_host_course_items_ns_course_order
+  ON host_course_items(namespace_id, course_id, sort_order);
 
 CREATE TABLE IF NOT EXISTS host_assignments (
   id TEXT PRIMARY KEY,
@@ -266,20 +264,17 @@ CREATE INDEX IF NOT EXISTS idx_host_memo_shares_teacher
   ON host_memo_shares(namespace_id, teacher_id, owner_principal_id, shared_at);
 `;
 
-export function ensureStageCSchema(db: Database.Database): void {
-  ensureOuterSchema(db);
-  if (
-    stageCInitializedDbs.has(db) &&
-    hasAllSentinelTables(db, STAGE_C_TABLES_IN_SQL, STAGE_C_SENTINEL_TABLES.length)
-  ) {
-    backfillPendingHostMemoRows(db);
+export function ensureStageCSchema(db: Database.Database, options?: { readonly force?: boolean }): void {
+  if (!options?.force && stageCInitializedDbs.has(db)) {
     return;
   }
+  ensureOuterSchema(db, options);
   db.exec(STAGE_C_SCHEMA_SQL);
   ensureHostMemoSchema(db);
   ensureAssignmentSchema(db);
   ensureLibrarySchema(db);
   stageCInitializedDbs.add(db);
+  registerInitializedSqliteTables(db, STAGE_C_SENTINEL_TABLES);
 }
 
 export function resolveNamespaceStudentId(

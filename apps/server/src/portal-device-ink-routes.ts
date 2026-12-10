@@ -15,13 +15,12 @@ import {
   type Device,
 } from '@tutor/contract';
 import { updateInkProfile, writeInkProfileSnapshot } from './host-account-preferences.js';
-import { ensureOuterSchema, ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
+import { ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 
 const kvValueRowSchema = z.object({ value_json: z.string() }).optional();
 
 function readStoredDevices(db: Database.Database, namespaceId: string, scopeId: string): Device[] {
-  ensureOuterSchema(db);
   try {
     const row = kvValueRowSchema.parse(
       db
@@ -50,7 +49,6 @@ function writeStoredDevices(
   devices: readonly Device[],
   nowIso: string,
 ): void {
-  ensureOuterSchema(db);
   db.prepare(
     `INSERT INTO host_kv_prefs (namespace_id, scope_id, pref_key, value_json, updated_at)
      VALUES (?, ?, 'registered_devices', ?, ?)
@@ -67,7 +65,6 @@ function buildDeviceList(
   subjectType: 'teacher' | 'student',
   bindDevice: (deviceId: string | undefined) => string | null,
 ): { devices: Device[]; unassignedSessionCount: number; currentDeviceId: string | null } {
-  ensureOuterSchema(db);
   const ts = nowIso;
   const rawId = headerGetter?.(DEVICE_ID_HEADER)?.trim();
   const rawInfo = headerGetter?.(DEVICE_INFO_HEADER);
@@ -157,7 +154,6 @@ function renameStoredDevice(
 ): { ok: true; data: Device } | { ok: false; status: 400 | 404; error: string; message: string } {
   const parsed = deviceRenameSchema.safeParse(rawBody);
   if (!parsed.success) return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '设备名称格式无效。' };
-  ensureOuterSchema(db);
   return db
     .transaction(
       (): { ok: true; data: Device } | { ok: false; status: 404; error: string; message: string } => {
@@ -192,7 +188,6 @@ function mergeStoredDevices(
   if (!parsed.success) return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '设备合并参数无效。' };
   const targetId = parsed.data.targetDeviceId;
   if (sourceId === targetId) return { ok: false, status: 400, error: 'VALIDATION_ERROR', message: '不能将设备合并到自身。' };
-  ensureOuterSchema(db);
   return db
     .transaction(
       (): { ok: true; data: Device } | { ok: false; status: 404; error: string; message: string } => {
@@ -237,7 +232,6 @@ function revokeStoredDeviceSessions(
   nowIso: string,
   subjectType: 'teacher' | 'student',
 ): { ok: true; data: { revoked: number } } | { ok: false; status: 404; error: string; message: string } {
-  ensureOuterSchema(db);
   return db
     .transaction(() => {
       const devices = readStoredDevices(db, namespaceId, scopeId);
@@ -280,6 +274,7 @@ type MountPortalDeviceInkDeps = {
 
 export function mountPortalDeviceInkRoutes(deps: MountPortalDeviceInkDeps): void {
   const { app, portal, getDb, sessionStore, clock, readJsonBounded, requireAuth } = deps;
+  ensureStageCSchema(getDb());
   const unauthorizedMessage = portal === 'teacher' ? '未登录教师账号。' : '未登录学生账号。';
   const devicesBase = `/api/${portal}/devices`;
   const inkBase = `/api/${portal}/ink-profiles`;
@@ -371,7 +366,6 @@ export function mountPortalDeviceInkRoutes(deps: MountPortalDeviceInkDeps): void
     const auth = requireAuth(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: unauthorizedMessage }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     if (portal === 'teacher') {
       return c.json({ ok: true, data: getKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] }) });
     }
@@ -387,7 +381,6 @@ export function mountPortalDeviceInkRoutes(deps: MountPortalDeviceInkDeps): void
     const parsed = inkProfileWriteSchema.safeParse(body.data);
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '笔迹预设参数无效。' }, 400);
     const db = getDb();
-    ensureStageCSchema(db);
     const profile = db
       .transaction(() => {
         const nowIso = clock.nowIso();
@@ -413,7 +406,6 @@ export function mountPortalDeviceInkRoutes(deps: MountPortalDeviceInkDeps): void
     const parsed = inkProfileUpdateSchema.safeParse(body.data);
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '笔迹预设参数无效。' }, 400);
     const db = getDb();
-    ensureStageCSchema(db);
     const updated = updateInkProfile(db, auth.namespaceId, auth.principalId, portal, c.req.param('id'), parsed.data, clock.nowIso());
     if (updated === 'missing') return c.json({ ok: false, error: 'NOT_FOUND', message: '配置不存在。' }, 404);
     if (updated === 'stale') return c.json({ ok: false, error: 'INK_PROFILE_STALE', message: '配置已在其他页面被修改。' }, 409);
@@ -424,7 +416,6 @@ export function mountPortalDeviceInkRoutes(deps: MountPortalDeviceInkDeps): void
     const auth = requireAuth(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: unauthorizedMessage }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     db.transaction(() => {
       const targetId = c.req.param('id');
       if (portal === 'teacher') {
@@ -465,7 +456,6 @@ export function mountPortalDeviceInkRoutes(deps: MountPortalDeviceInkDeps): void
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const profiles = Array.isArray(body.data['profiles']) ? body.data['profiles'] : [];
     const db = getDb();
-    ensureStageCSchema(db);
     if (!writeInkProfileSnapshot(db, auth.namespaceId, auth.principalId, portal, profiles, clock.nowIso())) {
       return c.json({ ok: false, error: 'INK_PROFILE_STALE', message: '请重新载入后逐项修改配置。' }, 409);
     }

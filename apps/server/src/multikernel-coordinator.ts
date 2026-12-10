@@ -56,7 +56,7 @@ type MultiKernelCoordinatorDeps = {
   >;
   readonly onAuthorityErasure?: () => void;
   readonly onBeforeAuthorityErasure?: (record: ErasureLedgerRecord) => void;
-  readonly onKernelStoreReopened?: () => void;
+  readonly onKernelStoreReopened?: (reason: 'restore' | 'rollback') => void;
 };
 
 export interface MultiKernelHostBundle {
@@ -237,7 +237,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
       deps.handle.restoreFromFile(pendingKernelBackupPath);
       deps.handle.app.kernel.engine.setRestoreIncarnation(newIncarnation, true);
       deps.handle.app.kernel.subsystems.setRestoreIncarnation(newIncarnation, true);
-      deps.onKernelStoreReopened?.();
+      deps.onKernelStoreReopened?.('restore');
     },
     rollbackRestore: () => {
       if (preRestoreKernelPath) {
@@ -247,7 +247,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
       const currentIncarnation = authorityStore.getCurrentIncarnation();
       deps.handle.app.kernel.engine.setRestoreIncarnation(currentIncarnation, true);
       deps.handle.app.kernel.subsystems.setRestoreIncarnation(currentIncarnation, true);
-      deps.onKernelStoreReopened?.();
+      deps.onKernelStoreReopened?.('rollback');
       if (preRestoreKernelPath) {
         fs.rmSync(preRestoreKernelPath, { force: true });
         preRestoreKernelPath = null;
@@ -578,7 +578,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
       const newInc = authorityStore.issueNextIncarnation(backupName, nowMs());
       deps.handle.app.kernel.engine.setRestoreIncarnation(newInc, true);
       deps.handle.app.kernel.subsystems.setRestoreIncarnation(newInc, true);
-      deps.onKernelStoreReopened?.();
+      deps.onKernelStoreReopened?.('restore');
       const erasures = authorityStore.listAllErasures();
       for (const e of erasures) {
         const context = cognitiveErasureContext(e);

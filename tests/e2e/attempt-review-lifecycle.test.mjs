@@ -39,13 +39,13 @@ async function fixture(t, { afterDue = false } = {}) {
     }
     const registered = await raw('', '/api/public/teacher/setup', { loginName: 'review_teacher', password: 'Synthetic-only-123!' });
     assert.equal(registered.status, 201);
-    const teacherCookie = cookieOf(registered);
+    let teacherCookie = cookieOf(registered);
     async function createStudent(displayName) {
         const student = await req(teacherCookie, '/api/teacher/students', { displayName }, 201);
         const login = await raw('', '/api/public/s/' + encodeURIComponent(student.linkToken));
         const cookie = cookieOf(login);
         const connection = await req(cookie, '/api/student/ai/connections', { channel: 'mcp' }, 201);
-        return { id: student.student.id, cookie, token: connection.credential.token, connectionId: connection.connection.id };
+        return { id: student.student.id, linkToken: student.linkToken, cookie, token: connection.credential.token, connectionId: connection.connection.id };
     }
     const students = [await createStudent('Review owner'), await createStudent('Other owner')];
     const unit = await req(teacherCookie, '/api/teacher/import/commit', { markdown: '---\nkind: practice\nunit: whole_review\n---\n\n::::question{id=q1 type=choice difficulty=2 knowledge="algebra"}\nWhich value is two?\n- [x] Two\n- [ ] Three\n::::\n\n::::question{id=q2 type=choice difficulty=1}\nWhich value is one?\n- [x] One\n- [ ] Four\n::::\n' });
@@ -87,7 +87,7 @@ async function fixture(t, { afterDue = false } = {}) {
         const input = { attemptId, mutationId, expectedPreviewVersion: preview.opaquePreviewVersion, purpose: 'Explain mistakes without changing grades.', channel: 'mcp' };
         return { input, ...aiAttemptReviewCreateDataSchema.parse(await http('', input, 201)) };
     }
-    return { raw, req, http, call, rpc, create, finish, attemptId, runId, students, teacherCookie, boot,
+    return { raw, req, http, call, rpc, create, finish, attemptId, runId, students, get teacherCookie() { return teacherCookie; }, boot,
         async backup() {
             const response = await raw(teacherCookie, '/api/teacher/backup/download');
             assert.equal(response.status, 200, await response.clone().text());
@@ -99,6 +99,13 @@ async function fixture(t, { afterDue = false } = {}) {
             form.set('zip', new File([bytes], 'synthetic-review-backup.zip', { type: 'application/zip' }));
             const response = await server.app.request('http://localhost/api/teacher/backup/restore', { method: 'POST', headers: { Cookie: teacherCookie, 'x-portal': 'teacher' }, body: form });
             assert.equal(response.status, 200, await response.text());
+            const tLogin = await raw('', '/api/public/teacher/login', { loginName: 'review_teacher', password: 'Synthetic-only-123!' });
+            assert.equal(tLogin.status, 200);
+            teacherCookie = cookieOf(tLogin);
+            for (const s of students) {
+                const sLogin = await raw('', '/api/public/s/' + encodeURIComponent(s.linkToken));
+                if (sLogin.status === 200) s.cookie = cookieOf(sLogin);
+            }
         },
         server: () => server, advance: (ms) => { now = new Date(Date.parse(now) + ms).toISOString(); },
         restart: () => { server.close(); server = openFastV3Server(options); }, };

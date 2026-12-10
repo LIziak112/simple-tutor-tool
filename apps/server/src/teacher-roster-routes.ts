@@ -7,7 +7,7 @@ import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { sharedMemoSchema, studentListDataSchema, studentUpdateRequestSchema } from '@tutor/contract';
 import { decryptSecret, encryptSecret, publicStudentId, toUuidLike } from './host-crypto-primitives.js';
 import { readHostMemoMetadata } from './host-memo-store.js';
-import { ensureOuterSchema, ensureStageCSchema, getKvPref, resolveNamespaceStudentId, setKvPref } from './host-stagec-kv.js';
+import { ensureStageCSchema, getKvPref, hasCachedSqliteTable, resolveNamespaceStudentId, setKvPref } from './host-stagec-kv.js';
 import { MAX_BODY_BYTES, readStreamBoundedBytes } from './http-boundary.js';
 import { projectNamespaceRuns } from './kernel-read-projections.js';
 import { readHostMemoPresentation } from './memo-media-service.js';
@@ -93,7 +93,6 @@ function formatTeacherStudent(
   namespaceId: string,
   r: { student_id: string; display_name: string; login_token_hash: string; created_at: string },
 ) {
-  ensureOuterSchema(db);
   const meta = getKvPref<{
     loginName?: string;
     note?: string | null;
@@ -155,12 +154,12 @@ type MountTeacherRosterDeps = {
 
 export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
   const { app, getDb, handle, sessionStore, clock, readJsonBounded, requireTeacher } = deps;
+  ensureStageCSchema(getDb());
 
   app.get('/api/teacher/students', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     const includeArchived = c.req.query('includeArchived') === 'true';
     const rows = z
       .array(studentRowSchema)
@@ -170,9 +169,7 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
           .all(auth.namespaceId),
       );
     const projection = await projectNamespaceRuns(handle, db, auth.actor);
-    const hasLessonSources = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_course_attempt_sources'").get(),
-    );
+    const hasLessonSources = hasCachedSqliteTable(db, 'host_course_attempt_sources');
     const lessonRunIds = new Set(
       hasLessonSources
         ? z
@@ -230,7 +227,6 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.message }, 400);
     }
     const db = getDb();
-    ensureStageCSchema(db);
     const sid = resolveNamespaceStudentId(db, auth.namespaceId, c.req.param('studentId'));
     if (!sid) {
       return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
@@ -305,7 +301,6 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
     const parsed = studentCreateSchema.safeParse(body.data);
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '请输入有效的学生姓名。' }, 400);
     const db = getDb();
-    ensureStageCSchema(db);
     const studentId = crypto.randomUUID();
     const loginToken = `stulnk_${crypto.randomBytes(18).toString('hex')}`;
     const createdAt = clock.nowIso();
@@ -372,7 +367,6 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '学生资料格式不合法。' }, 400);
     const changes = parsed.data;
     const db = getDb();
-    ensureStageCSchema(db);
     const nowIso = clock.nowIso();
     const requestedId = c.req.param('id');
     const outcome = db
@@ -437,7 +431,6 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     const requestedId = c.req.param('id');
     const loginToken = `stulnk_${crypto.randomBytes(18).toString('hex')}`;
     const linkTokenEnc = encryptSecret(loginToken);
@@ -488,7 +481,6 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
       }
     }
     const db = getDb();
-    ensureStageCSchema(db);
     const requestedId = c.req.param('id');
     if (!resolveNamespaceStudentId(db, auth.namespaceId, requestedId)) {
       return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);

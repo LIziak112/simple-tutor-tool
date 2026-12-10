@@ -14,6 +14,9 @@ import {
 } from '@tutor/contract';
 
 import { unitQuestions, unitSource, questionRevisions } from './host-library-service.js';
+import { registerInitializedSqliteTables } from './host-stagec-kv.js';
+
+const contentImportInitializedDbs = new WeakSet<Database.Database>();
 
 export class SharedContentError extends Error {
   constructor(readonly code: string, message: string, readonly status: 400 | 401 | 403 | 404 | 413 | 415 | 422 = 400) { super(message); }
@@ -37,6 +40,9 @@ export class ContentImportService {
   }
   ensureSchema(): void {
     const db = this.getDb();
+    if (contentImportInitializedDbs.has(db)) {
+      return;
+    }
     db.exec(`CREATE TABLE IF NOT EXISTS host_content_import_keys (
       namespace_id TEXT NOT NULL, dsl_unit_id TEXT NOT NULL, library_unit_id TEXT NOT NULL,
       PRIMARY KEY(namespace_id, dsl_unit_id));
@@ -51,6 +57,13 @@ export class ContentImportService {
     const columns = z.array(z.object({ name: z.string() })).parse(db.prepare('PRAGMA table_info(host_content_imports)').all());
     if (!columns.some(column => column.name === 'batch_id')) db.exec('ALTER TABLE host_content_imports ADD COLUMN batch_id TEXT');
     if (!columns.some(column => column.name === 'source_path')) db.exec('ALTER TABLE host_content_imports ADD COLUMN source_path TEXT');
+    contentImportInitializedDbs.add(db);
+    registerInitializedSqliteTables(db, [
+      'host_content_import_keys',
+      'host_content_imports',
+      'host_content_lesson_units',
+      'host_content_lesson_supersessions',
+    ]);
   }
   private folder(actor: ActorContext, folderId: string | null | undefined) {
     if (!folderId) return null;

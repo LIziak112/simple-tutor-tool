@@ -11,6 +11,9 @@ import {
   studentAttachmentSchema, type Attachment, type AttachmentFormat,
 } from '@tutor/contract';
 import { detectDocumentFormat, validateLegacyAttachmentBytes, HostAttachmentError } from './host-attachment-content.js';
+import { registerInitializedSqliteTables } from './host-stagec-kv.js';
+
+const attachmentInitializedDbs = new WeakSet<Database.Database>();
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const rowSchema = z.object({
@@ -33,6 +36,9 @@ const schemaColumns = {
 };
 
 export function ensureHostAttachmentSchema(db: Database.Database): void {
+  if (attachmentInitializedDbs.has(db)) {
+    return;
+  }
   db.exec(`CREATE TABLE IF NOT EXISTS host_attachments (
     id TEXT PRIMARY KEY, namespace_id TEXT NOT NULL, course_id TEXT,
     filename TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL,
@@ -48,6 +54,8 @@ export function ensureHostAttachmentSchema(db: Database.Database): void {
       CREATE INDEX IF NOT EXISTS idx_hatt_blob ON host_attachments(storage_rel_path) WHERE deleted_at IS NULL;
       CREATE INDEX IF NOT EXISTS idx_hatt_ns ON host_attachments(namespace_id);`);
   }).immediate();
+  attachmentInitializedDbs.add(db);
+  registerInitializedSqliteTables(db, ['host_attachments']);
 }
 
 function notFound(): never { throw new HostAttachmentError('ATTACHMENT_NOT_FOUND', '资料不存在或无权访问。', 404); }

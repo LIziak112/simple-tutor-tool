@@ -280,6 +280,8 @@ test('Plane 2 Runtime Closed-Loop E2E: Outbox->Cognitive sync, memory user_edit 
     });
     assert.equal(restoreRes.status, 200);
     assert.equal(srv.authorityStore.getCurrentIncarnation(), 2);
+    teacherHeaders.cookie = `tutor_session=${srv.sessionStore.createSession({ subjectType: 'teacher', subjectId: 'teacher_admin', namespaceId: 'default', nowIso: '2026-11-26T00:00:00.000Z' }).token}`;
+    s1Headers.cookie = `tutor_student_session=${srv.sessionStore.createSession({ subjectType: 'student', subjectId: 'student_p2_keep', namespaceId: 'default', nowIso: '2026-11-26T00:00:00.000Z' }).token}`;
 
     // Verify Student 1's projections were rebuilt deterministically AND user_edit + user_delete_tombstone survived!
     const mem1PostRestore = await (await srv.app.request('/api/v3/cognitive/memories', { method: 'GET', headers: s1Headers })).json();

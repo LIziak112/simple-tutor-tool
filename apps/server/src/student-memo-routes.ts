@@ -37,15 +37,14 @@ const legacyMemoCreateTextSchema = z
   })
   .strict();
 
-async function listMemos(c: Context<MemoEnv>, { getDb, memos }: MemoRouteDeps) {
+async function listMemos(c: Context<MemoEnv>, { getDb, memos, memoDurability }: MemoRouteDeps) {
   const actor = c.var.memoActor;
   const query = memoListQuerySchema.safeParse(c.req.query());
   if (!query.success) {
     return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.message }, 400);
   }
   const db = getDb();
-  ensureStageCSchema(db);
-  const owned = readOwnedMemos(db, actor.namespaceId, actor.principalId).map((entry) => entry.memo);
+  const owned = readOwnedMemos(db, actor.namespaceId, actor.principalId, memoDurability).map((entry) => entry.memo);
   const visible = await memos.projectOwnedMemos(actor, owned);
   c.header('Cache-Control', 'private, no-store');
   try {
@@ -62,13 +61,12 @@ async function listMemos(c: Context<MemoEnv>, { getDb, memos }: MemoRouteDeps) {
   }
 }
 
-function listMemoTags(c: Context<MemoEnv>, { getDb }: MemoRouteDeps) {
+function listMemoTags(c: Context<MemoEnv>, { getDb, memoDurability }: MemoRouteDeps) {
   const actor = c.var.memoActor;
   const db = getDb();
-  ensureStageCSchema(db);
   const seen = new Set<string>();
   const tags: string[] = [];
-  const memos = readOwnedMemos(db, actor.namespaceId, actor.principalId)
+  const memos = readOwnedMemos(db, actor.namespaceId, actor.principalId, memoDurability)
     .map((entry) => entry.memo)
     .sort((left, right) => right.recordedAt.localeCompare(left.recordedAt));
   for (const memo of memos) {
@@ -136,7 +134,7 @@ async function createMemo(c: Context<MemoEnv>, { readJsonBounded, memos }: MemoR
   }
 }
 
-async function patchMemo(c: MemoItemContext, { getDb, readJsonBounded, memos }: MemoRouteDeps) {
+async function patchMemo(c: MemoItemContext, { getDb, readJsonBounded, memos, memoDurability }: MemoRouteDeps) {
   const actor = c.var.memoActor;
   const body = await readJsonBounded(c.req.raw);
   if (!body.ok) {
@@ -147,8 +145,7 @@ async function patchMemo(c: MemoItemContext, { getDb, readJsonBounded, memos }: 
     return c.json({ ok: false, error: 'VALIDATION_ERROR', message: parsed.error.message }, 400);
   }
   const db = getDb();
-  ensureStageCSchema(db);
-  const existing = findOwnedMemo(db, actor.namespaceId, actor.principalId, c.req.param('id'));
+  const existing = findOwnedMemo(db, actor.namespaceId, actor.principalId, c.req.param('id'), memoDurability);
   if (existing === null) {
     return c.json({ ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' }, 404);
   }
@@ -168,9 +165,7 @@ function deleteMemo(c: MemoItemContext, deps: MemoRouteDeps) {
   const { getDb, memoDurability } = deps;
   const actor = c.var.memoActor;
   const db = getDb();
-  ensureStageCSchema(db);
-  memoDurability.reconcileBusinessDb(db, true);
-  const existing = findOwnedMemo(db, actor.namespaceId, actor.principalId, c.req.param('id'));
+  const existing = findOwnedMemo(db, actor.namespaceId, actor.principalId, c.req.param('id'), memoDurability);
   if (existing === null) {
     return c.json({ ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' }, 404);
   }
@@ -185,8 +180,11 @@ function deleteMemo(c: MemoItemContext, deps: MemoRouteDeps) {
       `DELETE FROM host_memos
        WHERE memo_id = ? AND namespace_id = ? AND owner_principal_id = ?`,
     ).run(existing.row.memo_id, actor.namespaceId, actor.principalId);
-  })();
-  deps.pruneMemoMedia();
+  }).immediate();
+  deps.pruneMemoMedia({
+    namespaceId: actor.namespaceId,
+    candidateTagsJson: [existing.row.tags_json],
+  });
   return c.json({ ok: true, data: { id: existing.memo.id } });
 }
 
@@ -197,8 +195,7 @@ async function readMemoSource(
 ) {
   const actor = c.var.memoActor;
   const db = deps.getDb();
-  ensureStageCSchema(db);
-  const existing = findOwnedMemo(db, actor.namespaceId, actor.principalId, c.req.param('id') ?? '');
+  const existing = findOwnedMemo(db, actor.namespaceId, actor.principalId, c.req.param('id') ?? '', deps.memoDurability);
   if (existing === null) {
     return c.json({ ok: false, error: 'MEMO_NOT_FOUND', message: '随笔不存在。' }, 404);
   }
@@ -211,7 +208,8 @@ async function readMemoSource(
 }
 
 export function mountStudentMemoRoutes(deps: MemoRouteDeps, studentActor: (c: Context) => ActorContext | null) {
-  const { app } = deps;
+  const { app, getDb } = deps;
+  ensureStageCSchema(getDb());
   const requireStudent = createMiddleware<MemoEnv>(async (c, next) => {
     const actor = studentActor(c);
     if (!actor) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);

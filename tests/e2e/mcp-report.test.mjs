@@ -464,6 +464,9 @@ test('report subject erasure survives recovery of a pre-erasure backup', async t
   restoreForm.set('zip', new File([zipBytes], 'before-erasure.zip', { type: 'application/zip' }));
   const restoreRes = await f.app().request('http://localhost/api/teacher/backup/restore', { method: 'POST', headers: { Cookie: teacher.cookie, 'x-portal': 'teacher' }, body: restoreForm });
   assert.equal(restoreRes.status, 200, await restoreRes.clone().text());
+  const relogin = await f.raw('', '/api/public/teacher/login', { loginName: 'erasure_mcp', password: 'Synthetic-only-123!' });
+  assert.equal(relogin.status, 200);
+  teacher.cookie = relogin.headers.get('set-cookie').split(';')[0];
   await f.req(teacher.cookie, `/api/teacher/reports/${saved.id}`, undefined, 404);
   await f.req(learner.cookie, '/api/student/reports', undefined, 401);
   f.restart();

@@ -42,6 +42,9 @@ import {
   type SubmittedCourseAttemptMetrics,
 } from './course-lesson-policy.js';
 import { runIdToUuid } from './host-crypto-primitives.js';
+import { hasCachedSqliteTable, registerInitializedSqliteTables } from './host-stagec-kv.js';
+
+const courseLearningInitializedDbs = new WeakSet<Database.Database>();
 import { orderingReviewLocator, readPracticeFeedbackSettings } from './ordering-review-policy.js';
 
 export { CourseLearningError, courseDirectoryOrderSql };
@@ -67,7 +70,11 @@ export class CourseLearningService {
   }
 
   ensureSchema(): void {
-    this.getDb().exec(`
+    const db = this.getDb();
+    if (courseLearningInitializedDbs.has(db)) {
+      return;
+    }
+    db.exec(`
       CREATE TABLE IF NOT EXISTS host_course_attempt_sources (
         namespace_id TEXT NOT NULL,
         run_id TEXT PRIMARY KEY,
@@ -85,6 +92,8 @@ export class CourseLearningService {
       CREATE INDEX IF NOT EXISTS idx_hcas_course_unit
         ON host_course_attempt_sources(namespace_id, course_id, unit_id);
     `);
+    courseLearningInitializedDbs.add(db);
+    registerInitializedSqliteTables(db, ['host_course_attempt_sources', 'host_lesson_redo_operations']);
   }
 
   private exclusive<T>(key: string, operation: () => Promise<T>): Promise<T> {
@@ -758,7 +767,7 @@ export class CourseLearningService {
     const historicalUnit = this.catalog.unit(actor.namespaceId, attempt.unit_id);
     if (
       !historicalUnit ||
-      !this.getDb().prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_content_lesson_supersessions'").get()
+      !hasCachedSqliteTable(this.getDb(), 'host_content_lesson_supersessions')
     ) {
       return fail('UNAUTHORIZED', '课程作答来源已失效。', 403);
     }

@@ -1,10 +1,12 @@
 import type { ActorContext } from '@learning-kernel/core';
+import type Database from 'better-sqlite3';
 import type { Context } from 'hono';
 import {
   learningEventBatchDataSchema,
   lectureEventBatchRequestSchema,
 } from '@tutor/contract';
 import { CourseLearningError, type CourseLearningService } from './course-learning-service.js';
+import { registerInitializedSqliteTables } from './host-stagec-kv.js';
 import type { MountStudentPortalDeps } from './student-portal-types.js';
 
 const LECTURE_EVENT_SCHEMA = `
@@ -18,10 +20,21 @@ CREATE TABLE IF NOT EXISTS host_lecture_events (
   recorded_at TEXT NOT NULL,
   PRIMARY KEY (namespace_id, student_id, lecture_id, event_id)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_hle_ns_student_recorded
+  ON host_lecture_events(namespace_id, student_id, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_hle_ns_lecture_recorded
+  ON host_lecture_events(namespace_id, lecture_id, recorded_at);
 `;
 
+const lectureEventInitializedDbs = new WeakSet<Database.Database>();
+
 export function ensureLectureEventSchema(db: ReturnType<MountStudentPortalDeps['getDb']>): void {
+  if (lectureEventInitializedDbs.has(db)) {
+    return;
+  }
   db.exec(LECTURE_EVENT_SCHEMA);
+  lectureEventInitializedDbs.add(db);
+  registerInitializedSqliteTables(db, ['host_lecture_events']);
 }
 
 class LectureEventIdConflict extends Error {}
@@ -37,6 +50,8 @@ export function mountLectureEventRoutes({
   studentActor: (context: Context) => ActorContext | null;
   courseLearning: CourseLearningService;
 }) {
+  ensureLectureEventSchema(getDb());
+
   app.post('/api/student/events/deliver', async (c) => {
     if (!studentActor(c)) {
       return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
@@ -60,7 +75,6 @@ export function mountLectureEventRoutes({
     }
 
     const db = getDb();
-    ensureLectureEventSchema(db);
     try {
       const accepted = db.transaction(() => {
         const lecture = courseLearning.lectureDetail(actor, lectureId);

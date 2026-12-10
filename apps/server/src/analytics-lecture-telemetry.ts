@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { NamespaceId, PrincipalId } from '@learning-kernel/core';
 import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
@@ -18,6 +19,14 @@ import { ensureLectureEventSchema } from './lecture-event-routes.js';
 type AnalyticsLectureReadingMap = z.infer<typeof analyticsLectureReadingMapSchema>;
 
 const FOLD_DIRECTIVE_NAMES = new Set(['hint', 'solution', 'fold']);
+
+/** 单步活跃停留时长增量上限：10 分钟（600s），拦截锁屏休眠数小时唤醒产生的脏峰值 */
+export const MAX_SINGLE_STEP_DWELL_MS = 600_000;
+
+/** 客户端离线补传容忍的时钟前偏窗口（24h），用于 SQL 层 recorded_at 下界预裁剪 */
+const RECORDED_AT_LOWER_BOUND_SKEW_MS = 86_400_000;
+
+const MAX_SKELETON_CACHE_ENTRIES = 128;
 
 /** 讲义阅读地图行为推断阈值（全部为时间代理的行为推断，非注意力测量） */
 const TRACE_THRESHOLDS = {
@@ -90,6 +99,8 @@ function expectedSecFromMetrics(minSec: number, chars: number, bonus: number): n
   return Math.max(minSec, Math.ceil(chars / TRACE_THRESHOLDS.charsPerSec) + bonus * TRACE_THRESHOLDS.mathOrMediaBonusSec);
 }
 
+type LectureMapSkeleton = ReturnType<typeof parseLectureMapSkeleton>;
+
 function parseLectureMapSkeleton(markdown: string) {
   const structure = analyzeLectureStructure(markdown);
   const parsedRoot: unknown = processor.parse(markdown);
@@ -148,6 +159,26 @@ function parseLectureMapSkeleton(markdown: string) {
   };
 }
 
+const lectureSkeletonCache = new Map<string, LectureMapSkeleton>();
+
+function getCachedLectureMapSkeleton(lectureId: string, updatedAt: string, markdown: string): LectureMapSkeleton {
+  const digest = crypto.createHash('sha256').update(markdown, 'utf8').digest('hex');
+  const key = `${lectureId}\0${updatedAt}\0${markdown.length}\0${digest}`;
+  const cached = lectureSkeletonCache.get(key);
+  if (cached !== undefined) {
+    lectureSkeletonCache.delete(key);
+    lectureSkeletonCache.set(key, cached);
+    return cached;
+  }
+  const parsed = parseLectureMapSkeleton(markdown);
+  if (lectureSkeletonCache.size >= MAX_SKELETON_CACHE_ENTRIES) {
+    const oldestKey = lectureSkeletonCache.keys().next().value;
+    if (oldestKey !== undefined) lectureSkeletonCache.delete(oldestKey);
+  }
+  lectureSkeletonCache.set(key, parsed);
+  return parsed;
+}
+
 function curHasTextValue(node: AstNodeLike): boolean {
   return node.type === 'code' || node.type === 'inlineCode';
 }
@@ -186,11 +217,10 @@ function normalizeLectureEvents(events: readonly LectureEvent[]): NormalizedEven
 }
 
 function computeLectureReadingMap(
-  markdown: string,
+  skeleton: LectureMapSkeleton,
   currentUpdatedAt: string,
   rawEvents: readonly LectureEvent[],
 ): AnalyticsLectureReadingMap {
-  const skeleton = parseLectureMapSkeleton(markdown);
   const events = normalizeLectureEvents(rawEvents);
 
   const sectionStates = skeleton.sections.map((s) => ({
@@ -233,7 +263,7 @@ function computeLectureReadingMap(
 
   for (const ev of events) {
     if (visible && prevTs !== null && ev.clientTs > prevTs) {
-      const delta = ev.clientTs - prevTs;
+      const delta = Math.min(ev.clientTs - prevTs, MAX_SINGLE_STEP_DWELL_MS);
       if (!idle) totalVisibleActiveMs += delta;
       if (currentHeadingIndex !== null) {
         const sec = sectionStates[currentHeadingIndex];
@@ -441,11 +471,15 @@ function computeLectureReadingMap(
   });
 }
 
-const lectureEventRowSchema = z.object({
+const lightweightLectureEventRowSchema = z.object({
   lecture_id: z.string(),
   event_id: z.string(),
   payload_json: z.string(),
   recorded_at: z.string(),
+});
+
+const lectureSourceRowSchema = z.object({
+  id: z.string(),
   title: z.string(),
   markdown: z.string(),
   updated_at: z.string(),
@@ -472,28 +506,61 @@ export function loadStudentLectureReadingMaps(
     allowedLectureIds = new Set(courseRefs.map((r) => r.ref_id));
   }
 
-  // CRITICAL: host_lecture_events is WITHOUT ROWID — order strictly by primary key column event_id, NEVER e.rowid!
-  const rows = z.array(lectureEventRowSchema).parse(
-    db
-      .prepare(
-        `SELECT e.lecture_id, e.event_id, e.payload_json, e.recorded_at, l.title, l.markdown, l.updated_at
-         FROM host_lecture_events e
-         JOIN host_library_lectures l ON l.id = e.lecture_id AND l.namespace_id = e.namespace_id
-         WHERE e.namespace_id = ? AND e.student_id IN (?, ?) AND l.deleted_at IS NULL
-         ORDER BY e.recorded_at ASC, e.event_id ASC`,
-      )
-      .all(namespaceId, studentId, publicStudentId(studentId)),
-  );
-
   const fromMs = range.from === null ? null : Date.parse(range.from);
   const toMs = Date.parse(range.to);
+  if (!Number.isFinite(toMs)) return [];
+  const upperRecordedAtIso = new Date(toMs).toISOString();
+  const lowerRecordedAtIso =
+    fromMs !== null && Number.isFinite(fromMs)
+      ? new Date(Math.max(0, fromMs - RECORDED_AT_LOWER_BOUND_SKEW_MS)).toISOString()
+      : null;
+
+  const publicId = publicStudentId(studentId);
+  // CRITICAL: host_lecture_events is WITHOUT ROWID — order strictly by (recorded_at, event_id), NEVER e.rowid,
+  // and NEVER JOIN host_library_lectures (which would duplicate 1MB+ markdown across thousands of event rows).
+  const rawRows =
+    publicId === studentId
+      ? lowerRecordedAtIso !== null
+        ? db
+            .prepare(
+              `SELECT lecture_id, event_id, payload_json, recorded_at
+               FROM host_lecture_events
+               WHERE namespace_id = ? AND student_id = ? AND recorded_at >= ? AND recorded_at <= ?
+               ORDER BY recorded_at ASC, event_id ASC`,
+            )
+            .all(namespaceId, studentId, lowerRecordedAtIso, upperRecordedAtIso)
+        : db
+            .prepare(
+              `SELECT lecture_id, event_id, payload_json, recorded_at
+               FROM host_lecture_events
+               WHERE namespace_id = ? AND student_id = ? AND recorded_at <= ?
+               ORDER BY recorded_at ASC, event_id ASC`,
+            )
+            .all(namespaceId, studentId, upperRecordedAtIso)
+      : lowerRecordedAtIso !== null
+        ? db
+            .prepare(
+              `SELECT lecture_id, event_id, payload_json, recorded_at
+               FROM host_lecture_events
+               WHERE namespace_id = ? AND student_id IN (?, ?) AND recorded_at >= ? AND recorded_at <= ?
+               ORDER BY recorded_at ASC, event_id ASC`,
+            )
+            .all(namespaceId, studentId, publicId, lowerRecordedAtIso, upperRecordedAtIso)
+        : db
+            .prepare(
+              `SELECT lecture_id, event_id, payload_json, recorded_at
+               FROM host_lecture_events
+               WHERE namespace_id = ? AND student_id IN (?, ?) AND recorded_at <= ?
+               ORDER BY recorded_at ASC, event_id ASC`,
+            )
+            .all(namespaceId, studentId, publicId, upperRecordedAtIso);
+
+  const rows = z.array(lightweightLectureEventRowSchema).parse(rawRows);
+  if (rows.length === 0) return [];
 
   const grouped = new Map<
     string,
     {
-      title: string;
-      markdown: string;
-      updatedAt: string;
       seenIds: Set<string>;
       events: LectureEvent[];
       latestMs: number;
@@ -518,9 +585,6 @@ export function loadStudentLectureReadingMaps(
     let bucket = grouped.get(row.lecture_id);
     if (!bucket) {
       bucket = {
-        title: row.title,
-        markdown: row.markdown,
-        updatedAt: row.updated_at,
         seenIds: new Set(),
         events: [],
         latestMs: Number.NEGATIVE_INFINITY,
@@ -533,17 +597,40 @@ export function loadStudentLectureReadingMaps(
     bucket.latestMs = Math.max(bucket.latestMs, ev.clientTs, recordedMs);
   }
 
-  return [...grouped.entries()]
-    .filter(([, b]) => b.events.length > 0)
-    .map(([rawId, b]) => ({
-      latestMs: b.latestMs,
+  if (grouped.size === 0) return [];
+
+  const distinctLectureIds = [...grouped.keys()];
+  const lectures = z
+    .array(lectureSourceRowSchema)
+    .parse(
+      db
+        .prepare(
+          `SELECT id, title, markdown, updated_at
+           FROM host_library_lectures
+           WHERE namespace_id = ? AND deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))`,
+        )
+        .all(namespaceId, JSON.stringify(distinctLectureIds)),
+    );
+  const lectureById = new Map(lectures.map((lecture) => [lecture.id, lecture]));
+
+  const results: Array<{ readonly latestMs: number; readonly entry: AnalyticsLectureMapEntry }> = [];
+  for (const [rawId, bucket] of grouped) {
+    if (bucket.events.length === 0) continue;
+    const lecture = lectureById.get(rawId);
+    if (!lecture) continue;
+    const skeleton = getCachedLectureMapSkeleton(lecture.id, lecture.updated_at, lecture.markdown);
+    results.push({
+      latestMs: bucket.latestMs,
       entry: {
         lectureId: publicStudentId(rawId),
-        title: b.title,
-        updatedAt: b.updatedAt,
-        map: computeLectureReadingMap(b.markdown, b.updatedAt, b.events),
-      } satisfies AnalyticsLectureMapEntry,
-    }))
+        title: lecture.title,
+        updatedAt: lecture.updated_at,
+        map: computeLectureReadingMap(skeleton, lecture.updated_at, bucket.events),
+      },
+    });
+  }
+
+  return results
     .sort((a, b) => b.latestMs - a.latestMs || a.entry.lectureId.localeCompare(b.entry.lectureId))
     .map((item) => item.entry);
 }

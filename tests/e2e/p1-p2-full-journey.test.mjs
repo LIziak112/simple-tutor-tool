@@ -369,8 +369,21 @@ test('P1+P2 Full Product Journey & Security Regressions (C-1, H-1, H-2, H-4, M-3
     });
     assert.equal(rst.status, 200);
 
+    assert.equal(
+      (await app.request('http://localhost/api/teacher/courses', {
+        headers: { Cookie: teacherACookie, 'x-portal': 'teacher' },
+      })).status,
+      401,
+    );
+    const reloginA = await app.request('http://localhost/api/public/teacher/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loginName: 'teacher_alice', password: 'StrongPassword123!' }),
+    });
+    assert.equal(reloginA.status, 200);
+    const freshTeacherACookie = extractCookie(reloginA);
     const coursesAfterRestore = await app.request('http://localhost/api/teacher/courses', {
-      headers: { Cookie: teacherACookie, 'x-portal': 'teacher' },
+      headers: { Cookie: freshTeacherACookie, 'x-portal': 'teacher' },
     });
     assert.equal(coursesAfterRestore.status, 200);
     assert.equal((await coursesAfterRestore.json()).data.courses.length, 1);

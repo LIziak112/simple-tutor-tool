@@ -164,7 +164,7 @@ test('Full-Stack v3 E2E: Hono Server + Dual-Cookie SQLite Sessions + Web SDK + I
     assert.equal(redo.ok, true);
     assert.equal(redo.value.view.nodes['q_choice'].completed, true);
 
-    // 6. Hot-restore snap1.zip in-process -> q_ink delivery & q_choice redo vanish cleanly, sessions stay valid!
+    // 6. Hot-restore snap1.zip in-process -> pre-restore sessions are purged, q_ink delivery & q_choice redo vanish cleanly!
     const restForm = new FormData();
     restForm.set('password', ADMIN_PW);
     restForm.set('zip', new File([snap1Zip], 'snap1.zip', { type: 'application/zip' }));
@@ -177,8 +177,14 @@ test('Full-Stack v3 E2E: Hono Server + Dual-Cookie SQLite Sessions + Web SDK + I
     const restRes = await restHttp.json();
     assert.equal(restRes.ok, true);
     assert.equal(srv.handle.openGeneration, 2);
+    assert.equal((await studentClient.getView(runId)).ok, false, 'pre-restore student session must be invalidated on restore');
 
-    const viewAfterRestore = await studentClient.getView(runId);
+    const postRestoreStuSess = srv.sessionStore.createSession({ subjectType: 'student', subjectId: 'stu_1', namespaceId: 'ns_e2e', nowIso: '2026-11-24T13:00:00.000Z' });
+    const postRestoreStudentClient = new OwnClassKernelClient({
+      baseUrl,
+      headers: { cookie: `${STUDENT_SESSION_COOKIE}=${postRestoreStuSess.token}`, 'x-portal': 'student' },
+    });
+    const viewAfterRestore = await postRestoreStudentClient.getView(runId);
     assert.equal(viewAfterRestore.ok, true);
     assert.equal(viewAfterRestore.value.nodes['q_choice'].completed, false);
     assert.equal(viewAfterRestore.value.nodes['q_ink'].attemptCount, 0);

@@ -43,6 +43,7 @@ const hostMemoMigrationRowSchema = z
   .strict();
 type HostMemoMigrationRow = z.infer<typeof hostMemoMigrationRowSchema>;
 
+const hostMemoClientKeyStateSchema = z.enum(['pending', 'active', 'deleted', 'erased']);
 const hostMemoClientKeyRowSchema = z
   .object({
     client_id_hash: z.string().regex(/^[0-9a-f]{64}$/),
@@ -50,7 +51,7 @@ const hostMemoClientKeyRowSchema = z
     memo_id: z.string().nullable(),
     memo_seq: z.number().int().positive(),
     origin_erasure_seq: z.number().int().nonnegative(),
-    state: z.enum(['active', 'deleted', 'erased']),
+    state: hostMemoClientKeyStateSchema,
   })
   .strict();
 type HostMemoClientKey = z.infer<typeof hostMemoClientKeyRowSchema>;
@@ -70,6 +71,7 @@ const hostMemoOwnerSequenceRowSchema = z
   .strict();
 const hostMemoTargetRowSchema = z.object({ memo_id: z.string().min(1) }).strict();
 const tableInfoRowSchema = z.object({ name: z.string().min(1) }).passthrough();
+const tableSqlRowSchema = z.object({ sql: z.string() }).optional();
 
 export interface HostMemoMetadata {
   readonly clientId: string | null;
@@ -96,34 +98,56 @@ type HostMemoErasureReport = {
   readonly removedMemoShareCount: number;
 };
 
-const HOST_MEMO_STATE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS host_memo_client_keys (
+const HOST_MEMO_CLIENT_KEY_COLUMNS_SQL = `
   client_id_hash TEXT PRIMARY KEY,
   owner_key_hash TEXT NOT NULL,
   memo_id TEXT,
   memo_seq INTEGER NOT NULL CHECK (memo_seq > 0),
   origin_erasure_seq INTEGER NOT NULL CHECK (origin_erasure_seq >= 0),
-  state TEXT NOT NULL CHECK (state IN ('active', 'deleted', 'erased'))
-);
+  state TEXT NOT NULL CHECK (state IN ('pending', 'active', 'deleted', 'erased'))
+`;
+
+const HOST_MEMO_CLIENT_KEY_INDEXES_SQL = `
 CREATE INDEX IF NOT EXISTS idx_host_memo_client_owner
   ON host_memo_client_keys(owner_key_hash, origin_erasure_seq, state);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_host_memo_client_active_memo
   ON host_memo_client_keys(memo_id) WHERE memo_id IS NOT NULL;
+`;
 
+const HOST_MEMO_STATE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS host_memo_client_keys (${HOST_MEMO_CLIENT_KEY_COLUMNS_SQL});
+${HOST_MEMO_CLIENT_KEY_INDEXES_SQL}
 CREATE TABLE IF NOT EXISTS host_memo_owner_sequences (
   owner_key_hash TEXT PRIMARY KEY,
   last_seq INTEGER NOT NULL CHECK (last_seq >= 0)
 );
 `;
 
+function ensureHostMemoStateSchema(db: Database.Database): void {
+  db.exec(HOST_MEMO_STATE_SCHEMA_SQL);
+  const existing = tableSqlRowSchema.parse(
+    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'host_memo_client_keys'").get(),
+  );
+  if (existing && !existing.sql.includes("'pending'")) {
+    Database.runForeignKeySafeTableRebuild(db, (tx) => {
+      tx.exec(`
+        CREATE TABLE host_memo_client_keys_v2 (${HOST_MEMO_CLIENT_KEY_COLUMNS_SQL});
+        INSERT INTO host_memo_client_keys_v2 (client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state)
+          SELECT client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state
+          FROM host_memo_client_keys;
+        DROP TABLE host_memo_client_keys;
+        ALTER TABLE host_memo_client_keys_v2 RENAME TO host_memo_client_keys;
+        ${HOST_MEMO_CLIENT_KEY_INDEXES_SQL}
+      `);
+    });
+  }
+}
+
 function sha256(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
 }
 
-export function hostMemoOwnerKeyHash(
-  namespaceId: string,
-  principalId: string,
-): string {
+export function hostMemoOwnerKeyHash(namespaceId: string, principalId: string): string {
   return sha256(`${namespaceId}\0${principalId}`);
 }
 
@@ -140,12 +164,14 @@ export function nextHostMemoOriginErasureSeq(latestErasureSeq: number): number {
 
 function memoStateRank(state: HostMemoClientKey['state']): number {
   switch (state) {
-    case 'active':
+    case 'pending':
       return 0;
-    case 'deleted':
+    case 'active':
       return 1;
-    case 'erased':
+    case 'deleted':
       return 2;
+    case 'erased':
+      return 3;
     default: {
       const _exhaustive: never = state;
       return _exhaustive;
@@ -170,13 +196,11 @@ export class HostMemoDurabilityStore {
       const opened = Database.openManagedDatabase(source, 'authority_full');
       this.ownedDb = opened;
       this.resolveDb = () => {
-        if (!this.ownedDb || !this.ownedDb.open) {
-          throw new Error('AUTHORITY_UNAVAILABLE');
-        }
+        if (!this.ownedDb || !this.ownedDb.open) throw new Error('AUTHORITY_UNAVAILABLE');
         return this.ownedDb;
       };
       try {
-        opened.exec(HOST_MEMO_STATE_SCHEMA_SQL);
+        ensureHostMemoStateSchema(opened);
       } catch (err) {
         opened.close();
         this.ownedDb = null;
@@ -188,9 +212,9 @@ export class HostMemoDurabilityStore {
     this.dbPath = source.dbPath;
     this.ownedDb = null;
     this.resolveDb = () => source.getDb();
-    this.resolveDb().exec(HOST_MEMO_STATE_SCHEMA_SQL);
+    ensureHostMemoStateSchema(this.resolveDb());
     this.unsubscribeReopen = source.onDatabaseReopened?.((reopenedDb) => {
-      reopenedDb.exec(HOST_MEMO_STATE_SCHEMA_SQL);
+      ensureHostMemoStateSchema(reopenedDb);
     });
   }
 
@@ -201,9 +225,7 @@ export class HostMemoDurabilityStore {
   close(): void {
     this.unsubscribeReopen?.();
     this.unsubscribeReopen = undefined;
-    if (this.ownedDb && this.ownedDb.open) {
-      this.ownedDb.close();
-    }
+    if (this.ownedDb && this.ownedDb.open) this.ownedDb.close();
     this.ownedDb = null;
   }
 
@@ -216,275 +238,269 @@ export class HostMemoDurabilityStore {
     readonly ownerKeyHash: string;
     readonly memoId: string;
     readonly originErasureSeq: number;
+    readonly hasCommittedMemo?: (memoId: string) => boolean;
   }): HostMemoClientReservation {
     const db = this.resolveDb();
     return db.transaction((): HostMemoClientReservation => {
       const existing = readHostMemoClientKey(db, input.clientId);
       if (existing !== null) {
-        if (existing.owner_key_hash !== input.ownerKeyHash) {
-          return { kind: 'conflict' };
+        if (existing.owner_key_hash !== input.ownerKeyHash) return { kind: 'conflict' };
+        if (existing.state === 'deleted' || existing.state === 'erased') return { kind: 'stale' };
+        if (existing.state === 'pending') {
+          if (existing.memo_id !== null && input.hasCommittedMemo?.(existing.memo_id)) {
+            db.prepare("UPDATE host_memo_client_keys SET state = 'active' WHERE client_id_hash = ?")
+              .run(existing.client_id_hash);
+            return { kind: 'existing', key: { ...existing, state: 'active' } };
+          }
+          db.prepare(
+            `UPDATE host_memo_client_keys
+             SET memo_id = ?, origin_erasure_seq = ?, state = 'pending'
+             WHERE client_id_hash = ?`,
+          ).run(input.memoId, input.originErasureSeq, existing.client_id_hash);
+          return { kind: 'reserved', memoSeq: existing.memo_seq };
         }
-        if (existing.state !== 'active' || existing.memo_id === null) {
-          return { kind: 'stale' };
-        }
+        if (existing.memo_id === null) return { kind: 'stale' };
         return { kind: 'existing', key: existing };
       }
       const memoSeq = allocateHostMemoSequence(db, input.ownerKeyHash);
-      recordActiveHostMemoClientKey(db, {
+      recordHostMemoClientKey(db, {
         clientId: input.clientId,
         ownerKeyHash: input.ownerKeyHash,
         memoId: input.memoId,
         memoSeq,
         originErasureSeq: input.originErasureSeq,
+        state: 'pending',
       });
       return { kind: 'reserved', memoSeq };
     }).immediate();
   }
 
+  confirmClientKey(clientId: string, memoId: string): void {
+    const db = this.resolveDb();
+    db.prepare(
+      `UPDATE host_memo_client_keys
+       SET state = 'active'
+       WHERE client_id_hash = ? AND memo_id = ? AND state = 'pending'`,
+    ).run(hostMemoClientIdHash(clientId), memoId);
+  }
+
+  releasePendingClientKey(clientId: string, memoId: string): void {
+    const db = this.resolveDb();
+    db.prepare(
+      `DELETE FROM host_memo_client_keys
+       WHERE client_id_hash = ? AND memo_id = ? AND state = 'pending'`,
+    ).run(hostMemoClientIdHash(clientId), memoId);
+  }
+
   allocateOwnerSequence(ownerKeyHash: string): number {
     const db = this.resolveDb();
-    return db
-      .transaction(() => allocateHostMemoSequence(db, ownerKeyHash))
-      .immediate();
+    return db.transaction(() => allocateHostMemoSequence(db, ownerKeyHash)).immediate();
   }
 
   tombstoneDeletedMemo(memoId: string): void {
     const db = this.resolveDb();
-    db
-      .transaction(() => tombstoneDeletedHostMemo(db, memoId))
-      .immediate();
+    db.transaction(() => tombstoneDeletedHostMemo(db, memoId)).immediate();
   }
 
   eraseOwnerThrough(ownerKeyHash: string, erasedThroughSeq: number): void {
     const db = this.resolveDb();
-    db
-      .transaction(() => {
-        db
-          .prepare(
-            `UPDATE host_memo_client_keys
-             SET memo_id = NULL, state = 'erased'
-             WHERE owner_key_hash = ? AND origin_erasure_seq <= ?`,
-          )
-          .run(ownerKeyHash, erasedThroughSeq);
-      })
-      .immediate();
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE host_memo_client_keys
+         SET memo_id = NULL, state = 'erased'
+         WHERE owner_key_hash = ? AND origin_erasure_seq <= ?`,
+      ).run(ownerKeyHash, erasedThroughSeq);
+    }).immediate();
   }
 
   /**
-   * Imports live state only during startup/normal writes. Recovery passes false so a
+   * Imports live state only during startup/legacy backfill. Recovery passes false so a
    * rollbackable snapshot can never strengthen or overwrite this monotonic authority state.
    */
-  reconcileBusinessDb(
-    businessDb: Database.Database,
-    importLiveState: boolean,
-  ): void {
+  reconcileBusinessDb(businessDb: Database.Database, importLiveState: boolean): void {
     const db = this.resolveDb();
     ensureHostMemoSchema(businessDb);
     const businessKeys = z.array(hostMemoClientKeyRowSchema).parse(
       businessDb
         .prepare(
-          `SELECT client_id_hash, owner_key_hash, memo_id, memo_seq,
-                  origin_erasure_seq, state
+          `SELECT client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state
            FROM host_memo_client_keys`,
         )
         .all(),
     );
     const businessOwners = z.array(hostMemoOwnerSequenceRowSchema).parse(
-      businessDb
-        .prepare(
-          `SELECT owner_key_hash, last_seq
-           FROM host_memo_owner_sequences`,
-        )
-        .all(),
+      businessDb.prepare('SELECT owner_key_hash, last_seq FROM host_memo_owner_sequences').all(),
     );
+    const hasMemoInBusiness = businessDb.prepare('SELECT 1 FROM host_memos WHERE memo_id = ?');
 
     if (importLiveState) {
-      db
-        .transaction(() => {
-          const readKey = db.prepare(
-            `SELECT client_id_hash, owner_key_hash, memo_id, memo_seq,
-                    origin_erasure_seq, state
-             FROM host_memo_client_keys
-             WHERE client_id_hash = ?`,
-          );
-          const insertKey = db.prepare(
-            `INSERT INTO host_memo_client_keys
-             (client_id_hash, owner_key_hash, memo_id, memo_seq,
-              origin_erasure_seq, state)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-          );
-          const updateKey = db.prepare(
-            `UPDATE host_memo_client_keys
-             SET memo_id = ?, memo_seq = ?, state = ?
-             WHERE client_id_hash = ?`,
-          );
-          const upsertOwner = db.prepare(
-            `INSERT INTO host_memo_owner_sequences (owner_key_hash, last_seq)
-             VALUES (?, ?)
-             ON CONFLICT(owner_key_hash) DO UPDATE
-             SET last_seq = MAX(host_memo_owner_sequences.last_seq, excluded.last_seq)`,
-          );
-          for (const owner of businessOwners) {
-            upsertOwner.run(owner.owner_key_hash, owner.last_seq);
-          }
-          for (const key of businessKeys) {
-            const existing = hostMemoClientKeyRowSchema.optional().parse(
-              readKey.get(key.client_id_hash),
-            );
-            if (existing === undefined) {
-              insertKey.run(
-                key.client_id_hash,
-                key.owner_key_hash,
-                key.memo_id,
-                key.memo_seq,
-                key.origin_erasure_seq,
-                key.state,
-              );
-              continue;
-            }
-            if (existing.owner_key_hash !== key.owner_key_hash) continue;
-            const state =
-              memoStateRank(existing.state) >= memoStateRank(key.state)
-                ? existing.state
-                : key.state;
-            updateKey.run(
-              state === 'active' ? existing.memo_id ?? key.memo_id : null,
-              Math.max(existing.memo_seq, key.memo_seq),
-              state,
-              key.client_id_hash,
-            );
-          }
-        })
-        .immediate();
-    }
-
-    const durableKeys = z.array(hostMemoClientKeyRowSchema).parse(
-      db
-        .prepare(
-          `SELECT client_id_hash, owner_key_hash, memo_id, memo_seq,
-                  origin_erasure_seq, state
-           FROM host_memo_client_keys`,
-        )
-        .all(),
-    );
-    const durableOwners = z.array(hostMemoOwnerSequenceRowSchema).parse(
-      db
-        .prepare(
-          `SELECT owner_key_hash, last_seq
-           FROM host_memo_owner_sequences`,
-        )
-        .all(),
-    );
-    const businessKeyByHash = new Map(
-      businessKeys.map((key) => [key.client_id_hash, key]),
-    );
-    const shareTable = tableInfoRowSchema.optional().parse(
-      businessDb
-        .prepare(
-          `SELECT name
-           FROM sqlite_master
-           WHERE type = 'table' AND name = 'host_memo_shares'`,
-        )
-        .get(),
-    );
-
-    businessDb
-      .transaction(() => {
-        const insertProjectionKey = businessDb.prepare(
-          `INSERT OR IGNORE INTO host_memo_client_keys
-           (client_id_hash, owner_key_hash, memo_id, memo_seq,
-            origin_erasure_seq, state)
+      db.transaction(() => {
+        const readKey = db.prepare(
+          `SELECT client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state
+           FROM host_memo_client_keys WHERE client_id_hash = ?`,
+        );
+        const insertKey = db.prepare(
+          `INSERT INTO host_memo_client_keys
+           (client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state)
            VALUES (?, ?, ?, ?, ?, ?)`,
         );
-        const updateProjectionKey = businessDb.prepare(
-          `UPDATE host_memo_client_keys
-           SET memo_id = ?, memo_seq = ?, origin_erasure_seq = ?, state = ?
-           WHERE client_id_hash = ? AND owner_key_hash = ?`,
+        const updateKey = db.prepare(
+          `UPDATE host_memo_client_keys SET memo_id = ?, memo_seq = ?, state = ? WHERE client_id_hash = ?`,
         );
-        const deleteMemo = businessDb.prepare(
-          `DELETE FROM host_memos WHERE memo_id = ?`,
-        );
-        const deleteShares =
-          shareTable === undefined
-            ? null
-            : businessDb.prepare(
-                `DELETE FROM host_memo_shares WHERE memo_id = ?`,
-              );
-        const updateMemoSequence = businessDb.prepare(
-          `UPDATE host_memos SET memo_seq = ? WHERE memo_id = ?`,
-        );
-        const upsertOwner = businessDb.prepare(
+        const upsertOwner = db.prepare(
           `INSERT INTO host_memo_owner_sequences (owner_key_hash, last_seq)
            VALUES (?, ?)
            ON CONFLICT(owner_key_hash) DO UPDATE
            SET last_seq = MAX(host_memo_owner_sequences.last_seq, excluded.last_seq)`,
         );
-
-        for (const key of durableKeys) {
-          const projected = businessKeyByHash.get(key.client_id_hash);
-          if (projected === undefined) {
-            insertProjectionKey.run(
-              key.client_id_hash,
-              key.owner_key_hash,
-              key.memo_id,
-              key.memo_seq,
-              key.origin_erasure_seq,
-              key.state,
-            );
-          } else if (projected.owner_key_hash !== key.owner_key_hash) {
-            continue;
-          }
-
-          if (key.state !== 'active') {
-            const targetMemoId = projected?.memo_id ?? null;
-            if (targetMemoId !== null) {
-              deleteShares?.run(targetMemoId);
-              deleteMemo.run(targetMemoId);
+        for (const owner of businessOwners) {
+          upsertOwner.run(owner.owner_key_hash, owner.last_seq);
+        }
+        for (const key of businessKeys) {
+          const existing = hostMemoClientKeyRowSchema.optional().parse(readKey.get(key.client_id_hash));
+          if (existing === undefined) {
+            if (key.state === 'pending' && (key.memo_id === null || !hasMemoInBusiness.get(key.memo_id))) {
+              continue;
             }
-            updateProjectionKey.run(
-              null,
-              key.memo_seq,
-              key.origin_erasure_seq,
-              key.state,
+            const resolvedState = key.state === 'pending' ? 'active' : key.state;
+            insertKey.run(
               key.client_id_hash,
               key.owner_key_hash,
+              resolvedState === 'active' ? key.memo_id : null,
+              key.memo_seq,
+              key.origin_erasure_seq,
+              resolvedState,
             );
             continue;
           }
+          if (existing.owner_key_hash !== key.owner_key_hash) continue;
+          const state = memoStateRank(existing.state) >= memoStateRank(key.state) ? existing.state : key.state;
+          updateKey.run(
+            state === 'active' || state === 'pending' ? existing.memo_id ?? key.memo_id : null,
+            Math.max(existing.memo_seq, key.memo_seq),
+            state,
+            key.client_id_hash,
+          );
+        }
 
-          if (
-            projected?.memo_id !== null &&
-            projected?.memo_id !== undefined &&
-            key.memo_id !== null &&
-            projected.memo_id !== key.memo_id
-          ) {
-            deleteShares?.run(projected.memo_id);
-            deleteMemo.run(projected.memo_id);
+        const pendingDurable = z.array(hostMemoClientKeyRowSchema).parse(
+          db
+            .prepare(
+              `SELECT client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state
+               FROM host_memo_client_keys WHERE state = 'pending'`,
+            )
+            .all(),
+        );
+        const promotePending = db.prepare("UPDATE host_memo_client_keys SET state = 'active' WHERE client_id_hash = ?");
+        const deletePending = db.prepare("DELETE FROM host_memo_client_keys WHERE client_id_hash = ? AND state = 'pending'");
+        for (const key of pendingDurable) {
+          if (key.memo_id !== null && hasMemoInBusiness.get(key.memo_id)) {
+            promotePending.run(key.client_id_hash);
+          } else {
+            deletePending.run(key.client_id_hash);
           }
-          updateProjectionKey.run(
-            key.memo_id,
+        }
+      }).immediate();
+    }
+
+    const durableKeys = z.array(hostMemoClientKeyRowSchema).parse(
+      db
+        .prepare(
+          `SELECT client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state
+           FROM host_memo_client_keys`,
+        )
+        .all(),
+    );
+    const durableOwners = z.array(hostMemoOwnerSequenceRowSchema).parse(
+      db.prepare('SELECT owner_key_hash, last_seq FROM host_memo_owner_sequences').all(),
+    );
+    const businessKeyByHash = new Map(businessKeys.map((key) => [key.client_id_hash, key]));
+    const shareTable = tableInfoRowSchema.optional().parse(
+      businessDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'host_memo_shares'").get(),
+    );
+
+    businessDb.transaction(() => {
+      const insertProjectionKey = businessDb.prepare(
+        `INSERT OR IGNORE INTO host_memo_client_keys
+         (client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      const updateProjectionKey = businessDb.prepare(
+        `UPDATE host_memo_client_keys
+         SET memo_id = ?, memo_seq = ?, origin_erasure_seq = ?, state = ?
+         WHERE client_id_hash = ? AND owner_key_hash = ?`,
+      );
+      const deleteProjectionPending = businessDb.prepare(
+        `DELETE FROM host_memo_client_keys WHERE client_id_hash = ? AND owner_key_hash = ?`,
+      );
+      const deleteMemo = businessDb.prepare('DELETE FROM host_memos WHERE memo_id = ?');
+      const deleteShares = shareTable === undefined ? null : businessDb.prepare('DELETE FROM host_memo_shares WHERE memo_id = ?');
+      const updateMemoSequence = businessDb.prepare(
+        'UPDATE host_memos SET memo_seq = ? WHERE memo_id = ? AND (memo_seq IS NULL OR memo_seq <> ?)',
+      );
+      const upsertOwner = businessDb.prepare(
+        `INSERT INTO host_memo_owner_sequences (owner_key_hash, last_seq)
+         VALUES (?, ?)
+         ON CONFLICT(owner_key_hash) DO UPDATE
+         SET last_seq = MAX(host_memo_owner_sequences.last_seq, excluded.last_seq)`,
+      );
+
+      for (const key of durableKeys) {
+        const projected = businessKeyByHash.get(key.client_id_hash);
+        if (projected !== undefined && projected.owner_key_hash !== key.owner_key_hash) continue;
+
+        if (key.state === 'pending') {
+          if (key.memo_id !== null && hasMemoInBusiness.get(key.memo_id)) {
+            if (projected === undefined) {
+              insertProjectionKey.run(key.client_id_hash, key.owner_key_hash, key.memo_id, key.memo_seq, key.origin_erasure_seq, 'active');
+            } else {
+              updateProjectionKey.run(key.memo_id, key.memo_seq, key.origin_erasure_seq, 'active', key.client_id_hash, key.owner_key_hash);
+            }
+            updateMemoSequence.run(key.memo_seq, key.memo_id, key.memo_seq);
+          } else if (projected !== undefined) {
+            deleteProjectionPending.run(key.client_id_hash, key.owner_key_hash);
+          }
+          continue;
+        }
+
+        if (projected === undefined) {
+          insertProjectionKey.run(
+            key.client_id_hash,
+            key.owner_key_hash,
+            key.state === 'active' ? key.memo_id : null,
             key.memo_seq,
             key.origin_erasure_seq,
             key.state,
-            key.client_id_hash,
-            key.owner_key_hash,
           );
-          if (key.memo_id !== null) {
-            updateMemoSequence.run(key.memo_seq, key.memo_id);
+        }
+
+        if (key.state !== 'active') {
+          const targetMemoId = projected?.memo_id ?? null;
+          if (targetMemoId !== null) {
+            deleteShares?.run(targetMemoId);
+            deleteMemo.run(targetMemoId);
           }
+          updateProjectionKey.run(null, key.memo_seq, key.origin_erasure_seq, key.state, key.client_id_hash, key.owner_key_hash);
+          continue;
         }
-        for (const owner of durableOwners) {
-          upsertOwner.run(owner.owner_key_hash, owner.last_seq);
+
+        if (projected?.memo_id != null && key.memo_id !== null && projected.memo_id !== key.memo_id) {
+          deleteShares?.run(projected.memo_id);
+          deleteMemo.run(projected.memo_id);
         }
-      })
-      .immediate();
+        updateProjectionKey.run(key.memo_id, key.memo_seq, key.origin_erasure_seq, key.state, key.client_id_hash, key.owner_key_hash);
+        if (key.memo_id !== null) {
+          updateMemoSequence.run(key.memo_seq, key.memo_id, key.memo_seq);
+        }
+      }
+      for (const owner of durableOwners) {
+        upsertOwner.run(owner.owner_key_hash, owner.last_seq);
+      }
+    }).immediate();
   }
 }
 
-export function canonicalMemoIso(
-  value: string | null | undefined,
-  fallback: string,
-): string {
+export function canonicalMemoIso(value: string | null | undefined, fallback: string): string {
   const primaryMs = value === null || value === undefined ? Number.NaN : Date.parse(value);
   if (Number.isFinite(primaryMs)) return new Date(primaryMs).toISOString();
   const fallbackMs = Date.parse(fallback);
@@ -492,10 +508,7 @@ export function canonicalMemoIso(
   throw new Error('Stored memo timestamp is invalid.');
 }
 
-export function readHostMemoMetadata(
-  raw: string,
-  createdAt: string,
-): HostMemoMetadata {
+export function readHostMemoMetadata(raw: string, createdAt: string): HostMemoMetadata {
   let decoded: unknown = null;
   try {
     decoded = JSON.parse(raw);
@@ -505,17 +518,10 @@ export function readHostMemoMetadata(
   const legacyTags = z.array(z.string()).safeParse(decoded);
   const envelope = hostMemoMetadataEnvelopeSchema.safeParse(decoded);
   const value = envelope.success ? envelope.data : {};
-  const tags = z.array(z.string()).safeParse(
-    legacyTags.success ? legacyTags.data : value.tags,
-  );
+  const tags = z.array(z.string()).safeParse(legacyTags.success ? legacyTags.data : value.tags);
   const clientId = z.uuid().safeParse(value.clientId);
   const seq = z.number().int().positive().safeParse(value.seq);
-  const parentMemoSeq = z
-    .number()
-    .int()
-    .positive()
-    .nullable()
-    .safeParse(value.parentMemoSeq);
+  const parentMemoSeq = z.number().int().positive().nullable().safeParse(value.parentMemoSeq);
   const context = learningContextSchema.nullable().safeParse(value.context);
   const deviceId = z.uuid().nullable().safeParse(value.deviceId);
   const anchor = memoAnchorSchema.safeParse(value.anchor);
@@ -533,41 +539,25 @@ export function readHostMemoMetadata(
     tags: normalizeMemoTags(tags.success ? tags.data : []),
     device: device.success ? device.data : 'desktop',
     source: source.success ? source.data : 'self',
-    recordedAt: canonicalMemoIso(
-      recordedAt.success ? recordedAt.data : null,
-      createdAt,
-    ),
+    recordedAt: canonicalMemoIso(recordedAt.success ? recordedAt.data : null, createdAt),
   };
 }
 
 function addHostMemoColumns(db: Database.Database): void {
   const columns = new Set(
-    z
-      .array(tableInfoRowSchema)
-      .parse(db.prepare('PRAGMA table_info(host_memos)').all())
-      .map((row) => row.name),
+    z.array(tableInfoRowSchema).parse(db.prepare('PRAGMA table_info(host_memos)').all()).map((row) => row.name),
   );
   if (columns.size === 0) {
     throw new Error('host_memos must exist before memo state schema initialization.');
   }
-  if (!columns.has('memo_seq')) {
-    db.exec('ALTER TABLE host_memos ADD COLUMN memo_seq INTEGER');
-  }
+  if (!columns.has('memo_seq')) db.exec('ALTER TABLE host_memos ADD COLUMN memo_seq INTEGER');
   if (!columns.has('origin_erasure_seq')) {
-    db.exec(
-      'ALTER TABLE host_memos ADD COLUMN origin_erasure_seq INTEGER NOT NULL DEFAULT 0',
-    );
+    db.exec('ALTER TABLE host_memos ADD COLUMN origin_erasure_seq INTEGER NOT NULL DEFAULT 0');
   }
-  if (!columns.has('recorded_at_utc')) {
-    db.exec('ALTER TABLE host_memos ADD COLUMN recorded_at_utc TEXT');
-  }
+  if (!columns.has('recorded_at_utc')) db.exec('ALTER TABLE host_memos ADD COLUMN recorded_at_utc TEXT');
 }
 
-function nextUnusedSequence(
-  reserved: ReadonlySet<number>,
-  used: ReadonlySet<number>,
-  start: number,
-): number {
+function nextUnusedSequence(reserved: ReadonlySet<number>, used: ReadonlySet<number>, start: number): number {
   let candidate = start;
   while (reserved.has(candidate) || used.has(candidate)) candidate += 1;
   return candidate;
@@ -580,27 +570,19 @@ function backfillHostMemoRows(db: Database.Database): void {
         `SELECT memo_id, namespace_id, owner_principal_id, tags_json, created_at,
                 memo_seq, origin_erasure_seq, recorded_at_utc
          FROM host_memos
-         ORDER BY namespace_id ASC, owner_principal_id ASC,
-                  created_at ASC, memo_id ASC`,
+         ORDER BY namespace_id ASC, owner_principal_id ASC, created_at ASC, memo_id ASC`,
       )
       .all(),
   );
   const byOwner = new Map<string, HostMemoMigrationRow[]>();
   for (const row of rows) {
-    const ownerHash = hostMemoOwnerKeyHash(
-      row.namespace_id,
-      row.owner_principal_id,
-    );
+    const ownerHash = hostMemoOwnerKeyHash(row.namespace_id, row.owner_principal_id);
     const ownerRows = byOwner.get(ownerHash);
     if (ownerRows === undefined) byOwner.set(ownerHash, [row]);
     else ownerRows.push(row);
   }
 
-  const updateMemo = db.prepare(
-    `UPDATE host_memos
-     SET memo_seq = ?, recorded_at_utc = ?
-     WHERE memo_id = ?`,
-  );
+  const updateMemo = db.prepare('UPDATE host_memos SET memo_seq = ?, recorded_at_utc = ? WHERE memo_id = ?');
   const insertClientKey = db.prepare(
     `INSERT OR IGNORE INTO host_memo_client_keys
      (client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state)
@@ -635,24 +617,13 @@ function backfillHostMemoRows(db: Database.Database): void {
       used.add(sequence);
       nextCandidate = Math.max(nextCandidate, sequence + 1);
       lastSequence = Math.max(lastSequence, sequence);
-      const recordedAt = canonicalMemoIso(
-        entry.row.recorded_at_utc ?? entry.metadata.recordedAt,
-        entry.row.created_at,
-      );
-      updateMemo.run(sequence, recordedAt, entry.row.memo_id);
+      const recordedAt = canonicalMemoIso(entry.row.recorded_at_utc ?? entry.metadata.recordedAt, entry.row.created_at);
+      if (entry.row.memo_seq !== sequence || entry.row.recorded_at_utc !== recordedAt) {
+        updateMemo.run(sequence, recordedAt, entry.row.memo_id);
+      }
       const legacyClientId = z.uuid().safeParse(entry.row.memo_id);
-      const clientId =
-        entry.metadata.clientId ??
-        (legacyClientId.success
-          ? legacyClientId.data
-          : `legacy-memo:${entry.row.memo_id}`);
-      insertClientKey.run(
-        hostMemoClientIdHash(clientId),
-        ownerHash,
-        entry.row.memo_id,
-        sequence,
-        entry.row.origin_erasure_seq,
-      );
+      const clientId = entry.metadata.clientId ?? (legacyClientId.success ? legacyClientId.data : `legacy-memo:${entry.row.memo_id}`);
+      insertClientKey.run(hostMemoClientIdHash(clientId), ownerHash, entry.row.memo_id, sequence, entry.row.origin_erasure_seq);
     }
     upsertOwnerSequence.run(ownerHash, lastSequence);
   }
@@ -662,13 +633,9 @@ function hasIncompleteHostMemoRows(db: Database.Database): boolean {
   return (
     db
       .prepare(
-        `SELECT 1
-         FROM host_memos AS memo
+        `SELECT 1 FROM host_memos AS memo
          WHERE memo_seq IS NULL OR recorded_at_utc IS NULL
-            OR NOT EXISTS (
-              SELECT 1 FROM host_memo_client_keys AS client_key
-              WHERE client_key.memo_id = memo.memo_id
-            )
+            OR NOT EXISTS (SELECT 1 FROM host_memo_client_keys AS client_key WHERE client_key.memo_id = memo.memo_id)
          LIMIT 1`,
       )
       .get() !== undefined
@@ -686,32 +653,24 @@ export function backfillPendingHostMemoRows(db: Database.Database): void {
 
 export function ensureHostMemoSchema(db: Database.Database): void {
   addHostMemoColumns(db);
-  db.exec(HOST_MEMO_STATE_SCHEMA_SQL);
+  ensureHostMemoStateSchema(db);
   backfillPendingHostMemoRows(db);
 }
 
-function readHostMemoClientKey(
-  db: Database.Database,
-  clientId: string,
-): HostMemoClientKey | null {
+function readHostMemoClientKey(db: Database.Database, clientId: string): HostMemoClientKey | null {
   return (
     hostMemoClientKeyRowSchema.optional().parse(
       db
         .prepare(
-          `SELECT client_id_hash, owner_key_hash, memo_id, memo_seq,
-                  origin_erasure_seq, state
-           FROM host_memo_client_keys
-           WHERE client_id_hash = ?`,
+          `SELECT client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state
+           FROM host_memo_client_keys WHERE client_id_hash = ?`,
         )
         .get(hostMemoClientIdHash(clientId)),
     ) ?? null
   );
 }
 
-function allocateHostMemoSequence(
-  db: Database.Database,
-  ownerKeyHash: string,
-): number {
+function allocateHostMemoSequence(db: Database.Database, ownerKeyHash: string): number {
   return hostMemoSeqRowSchema.parse(
     db
       .prepare(
@@ -738,6 +697,38 @@ export function recordHostMemoOwnerSequenceAtLeast(
   ).run(ownerKeyHash, memoSeq);
 }
 
+function recordHostMemoClientKey(
+  db: Database.Database,
+  input: {
+    readonly clientId: string;
+    readonly ownerKeyHash: string;
+    readonly memoId: string;
+    readonly memoSeq: number;
+    readonly originErasureSeq: number;
+    readonly state: 'pending' | 'active';
+  },
+): void {
+  db.prepare(
+    `INSERT INTO host_memo_client_keys
+     (client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(client_id_hash) DO UPDATE SET
+       memo_id = excluded.memo_id,
+       memo_seq = excluded.memo_seq,
+       origin_erasure_seq = excluded.origin_erasure_seq,
+       state = excluded.state
+     WHERE host_memo_client_keys.owner_key_hash = excluded.owner_key_hash
+       AND host_memo_client_keys.state IN ('pending', 'active')`,
+  ).run(
+    hostMemoClientIdHash(input.clientId),
+    input.ownerKeyHash,
+    input.memoId,
+    input.memoSeq,
+    input.originErasureSeq,
+    input.state,
+  );
+}
+
 export function recordActiveHostMemoClientKey(
   db: Database.Database,
   input: {
@@ -748,27 +739,14 @@ export function recordActiveHostMemoClientKey(
     readonly originErasureSeq: number;
   },
 ): void {
-  db.prepare(
-    `INSERT INTO host_memo_client_keys
-     (client_id_hash, owner_key_hash, memo_id, memo_seq, origin_erasure_seq, state)
-     VALUES (?, ?, ?, ?, ?, 'active')`,
-  ).run(
-    hostMemoClientIdHash(input.clientId),
-    input.ownerKeyHash,
-    input.memoId,
-    input.memoSeq,
-    input.originErasureSeq,
-  );
+  recordHostMemoClientKey(db, { ...input, state: 'active' });
 }
 
-export function tombstoneDeletedHostMemo(
-  db: Database.Database,
-  memoId: string,
-): void {
+export function tombstoneDeletedHostMemo(db: Database.Database, memoId: string): void {
   db.prepare(
     `UPDATE host_memo_client_keys
      SET memo_id = NULL, state = 'deleted'
-     WHERE memo_id = ? AND state = 'active'`,
+     WHERE memo_id = ? AND state IN ('active', 'pending')`,
   ).run(memoId);
 }
 
@@ -783,25 +761,16 @@ export function eraseHostMemosForSubject(
   },
 ): HostMemoErasureReport {
   durability.reconcileBusinessDb(db, input.importLiveState);
-  const ownerHash = hostMemoOwnerKeyHash(
-    input.namespaceId,
-    input.principalId,
-  );
+  const ownerHash = hostMemoOwnerKeyHash(input.namespaceId, input.principalId);
   durability.eraseOwnerThrough(ownerHash, input.erasedThroughSeq);
   return db.transaction(() => {
     const targets = z.array(hostMemoTargetRowSchema).parse(
       db
         .prepare(
-          `SELECT memo_id
-           FROM host_memos
-           WHERE namespace_id = ? AND owner_principal_id = ?
-             AND origin_erasure_seq <= ?`,
+          `SELECT memo_id FROM host_memos
+           WHERE namespace_id = ? AND owner_principal_id = ? AND origin_erasure_seq <= ?`,
         )
-        .all(
-          input.namespaceId,
-          input.principalId,
-          input.erasedThroughSeq,
-        ),
+        .all(input.namespaceId, input.principalId, input.erasedThroughSeq),
     );
     db.prepare(
       `UPDATE host_memo_client_keys
@@ -814,26 +783,45 @@ export function eraseHostMemosForSubject(
       removedMemoShareCount = db
         .prepare(
           `DELETE FROM host_memo_shares
-           WHERE namespace_id = ? AND owner_principal_id = ?
-             AND memo_id IN (${placeholders})`,
+           WHERE namespace_id = ? AND owner_principal_id = ? AND memo_id IN (${placeholders})`,
         )
-        .run(
-          input.namespaceId,
-          input.principalId,
-          ...targets.map((target) => target.memo_id),
-        ).changes;
+        .run(input.namespaceId, input.principalId, ...targets.map((target) => target.memo_id)).changes;
     }
     const removedMemoCount = db
       .prepare(
         `DELETE FROM host_memos
-         WHERE namespace_id = ? AND owner_principal_id = ?
-           AND origin_erasure_seq <= ?`,
+         WHERE namespace_id = ? AND owner_principal_id = ? AND origin_erasure_seq <= ?`,
       )
-      .run(
-        input.namespaceId,
-        input.principalId,
-        input.erasedThroughSeq,
-      ).changes;
+      .run(input.namespaceId, input.principalId, input.erasedThroughSeq).changes;
     return { removedMemoCount, removedMemoShareCount };
   }).immediate();
+}
+
+const knownTablesByDb = new WeakMap<Database.Database, Set<string>>();
+
+export function registerInitializedSqliteTables(db: Database.Database, tables: readonly string[]): void {
+  let set = knownTablesByDb.get(db);
+  if (!set) {
+    set = new Set<string>();
+    knownTablesByDb.set(db, set);
+  }
+  for (const table of tables) {
+    set.add(table);
+  }
+}
+
+export function hasCachedSqliteTable(db: Database.Database, tableName: string): boolean {
+  let set = knownTablesByDb.get(db);
+  if (set?.has(tableName)) return true;
+  const exists = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName),
+  );
+  if (exists) {
+    if (!set) {
+      set = new Set<string>();
+      knownTablesByDb.set(db, set);
+    }
+    set.add(tableName);
+  }
+  return exists;
 }

@@ -116,7 +116,7 @@ async function createStudent(server, teacher, suffix) {
     const created = studentCreateShellSchema.parse(await json(response)).data;
     const login = await server.app.request(`http://localhost/api/public/s/${encodeURIComponent(created.linkToken)}`);
     expect(login.status).toBe(200);
-    return { id: created.student.id, cookie: cookiePair(login) };
+    return { id: created.student.id, linkToken: created.linkToken, cookie: cookiePair(login) };
 }
 const getMemoRoutesSeed = createSeededTemplateCache("ownclass-memo-routes-seed-", async (seedDir) => {
     cloneBlankV3DataDir(seedDir, { dbFileName: "ownclass.sqlite", writeSecretFile: false });
@@ -157,7 +157,10 @@ async function createFixture(root) {
     const seed = await getMemoRoutesSeed();
     cpSync(seed.dir, root, { recursive: true });
     const server = openServer();
-    const { teacher, otherTeacher, firstStudent, secondStudent } = seed.meta;
+    const teacher = { ...seed.meta.teacher };
+    const otherTeacher = { ...seed.meta.otherTeacher };
+    const firstStudent = { ...seed.meta.firstStudent };
+    const secondStudent = { ...seed.meta.secondStudent };
     const fixture = {
         server,
         teacher,
@@ -255,6 +258,18 @@ async function restoreBackupZip(fixture, bytes) {
         body: form,
     });
     expect(response.status).toBe(200);
+    const tLogin = await fixture.server.app.request("http://localhost/api/public/teacher/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ loginName: "memo_owner", password: "MemoRoutePass123!" }),
+    });
+    expect(tLogin.status).toBe(200);
+    fixture.teacher.cookie = cookiePair(tLogin);
+    for (const stu of [fixture.firstStudent, fixture.secondStudent]) {
+        if (!stu.linkToken) continue;
+        const sLogin = await fixture.server.app.request(`http://localhost/api/public/s/${encodeURIComponent(stu.linkToken)}`);
+        if (sLogin.status === 200) stu.cookie = cookiePair(sLogin);
+    }
 }
 function adminHeaders(fixture) {
     return {
@@ -857,6 +872,8 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         });
         const backupZip = await takeBackupZip(fixture);
         await restoreBackupZip(fixture, backupZip);
+        const postRestoreSess = fixture.server.sessionStore.createSession({ subjectType: "student", subjectId: student.id, namespaceId, nowIso: "2026-11-27T08:00:01.000Z" });
+        student.cookie = `tutor_student_session=${postRestoreSess.token}`;
         const list = memoListShellSchema.parse(await json(await fixture.server.app.request("http://localhost/api/student/memos", { headers: { cookie: student.cookie } }))).data;
         expect(list.memos.map((memo) => memo.id)).toEqual([fresh.memo.id]);
     });

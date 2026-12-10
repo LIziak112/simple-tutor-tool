@@ -17,6 +17,7 @@ import {
   type RubricReview,
 } from '@tutor/contract';
 import { runIdToUuid } from './host-crypto-primitives.js';
+import { hasCachedSqliteTable, registerInitializedSqliteTables } from './host-stagec-kv.js';
 
 /**
  * 宿主开放题量表评定持久化、AI 量表参谋回信幂等同步与存量旧卷公开量表只读回填底座：
@@ -134,13 +135,16 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const rubricReviewsInitializedDbs = new WeakSet<Database.Database>();
+
 function hasSqliteTable(db: Database.Database, tableName: string): boolean {
-  return Boolean(
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName),
-  );
+  return hasCachedSqliteTable(db, tableName);
 }
 
 export function ensureRubricReviewsSchema(db: Database.Database): void {
+  if (rubricReviewsInitializedDbs.has(db)) {
+    return;
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS host_question_rubric_reviews (
       namespace_id TEXT NOT NULL,
@@ -154,6 +158,8 @@ export function ensureRubricReviewsSchema(db: Database.Database): void {
       PRIMARY KEY (namespace_id, run_id, node_id)
     );
   `);
+  rubricReviewsInitializedDbs.add(db);
+  registerInitializedSqliteTables(db, ['host_question_rubric_reviews']);
 }
 
 export function backfillLegacyPublicQuestionRubric(

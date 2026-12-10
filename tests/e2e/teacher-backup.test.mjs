@@ -83,7 +83,15 @@ async function fixture(t, configure = () => {}) {
     },
     async restore(bytes, password = 'password123', headers = admin) {
       const form = new FormData(); form.set('password', password); form.set('zip', new File([bytes], 'backup.zip', { type: 'application/zip' }));
-      return server.app.request('http://localhost/api/teacher/backup/restore', { method: 'POST', headers, body: form });
+      const res = await server.app.request('http://localhost/api/teacher/backup/restore', { method: 'POST', headers, body: form });
+      if (res.status === 200 && headers === admin) {
+        const login = await server.app.request('http://localhost/api/public/teacher/login', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ loginName: 'backup-admin', password }),
+        });
+        if (login.status === 200) admin.cookie = login.headers.get('set-cookie').split(';')[0];
+      }
+      return res;
     },
   };
 }

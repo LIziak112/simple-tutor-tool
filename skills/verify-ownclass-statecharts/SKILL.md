@@ -9,7 +9,7 @@ Runs bounded exhaustive BFS directly against live unlocked TypeScript modules in
 
 ## Sync Anchor
 
-- **sync_commit**: `6b892362a6cefffb0258d8f65d54ecb6c2539159`
+- **sync_commit**: `a0cdecdd1d7fac934933be1467a6961501c7f5e8`
 
 ## When to Use
 
@@ -64,7 +64,7 @@ node --disable-warning=ExperimentalWarning --experimental-transform-types specs/
 
 ## Open Findings at Sync Commit
 
-Zero (`0`) open findings exist at `6b892362a6cefffb0258d8f65d54ecb6c2539159`. All 16 invariants across `formal-ai-task` (`8/8`), `recovery-coordinator` (`3/3`), and `scoped-event-outbox` (`5/5`) hold with `0` violations in both strict (`npm run verify:statechart`) and regression (`npm run gate:statechart`) modes, and all 6 previously caught findings (`F-AI-1..4`, `F-OUTBOX-1..2`) are resolved and locked by `18/18` real-code scratch mutations.
+Zero (`0`) open findings exist at `a0cdecdd1d7fac934933be1467a6961501c7f5e8`. All 16 invariants across `formal-ai-task` (`8/8`), `recovery-coordinator` (`3/3`), and `scoped-event-outbox` (`5/5`) hold with `0` violations in both strict (`npm run verify:statechart`) and regression (`npm run gate:statechart`) modes, and all 6 previously caught findings (`F-AI-1..4`, `F-OUTBOX-1..2`) are resolved and locked by `18/18` real-code scratch mutations.
 
 ## Steps for Verifying Changes and Upkeep
 

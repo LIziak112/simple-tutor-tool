@@ -6,7 +6,9 @@ import type { ActorContext, DeliveryFact, ProjectedNodeView, RunAnchor, RunId } 
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { questionPublicSchema, type QuestionPublic, type TeacherAttemptSource } from '@tutor/contract';
 import { frozenQuestionRevision, questionOriginsForRun, readLearningQuestionSources, type LearningQuestionOrigin } from './learning-question-origin.js';
+import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 import { readLegacyRunFocus, readQuestionLearning, readLearningFactsForRuns } from './host-question-learning.js';
+import { resolveNamespaceStudentId } from './host-stagec-kv.js';
 const originSchema = z.object({
   run_id: z.string(), student_id: z.string(),
   source_type: z.enum(['assignment', 'course', 'wrong']), assignment_id: z.string().nullable(), assignment_title: z.string().nullable(),
@@ -161,25 +163,59 @@ type ProjectedWrongQuestion = {
   readonly question: ProjectedQuestion;
 }
 
+export interface ProjectNamespaceRunsFilter {
+  readonly studentId?: string | undefined;
+  readonly runIds?: ReadonlySet<string> | undefined;
+}
+
 export async function projectNamespaceRuns(
   handle: RestartableOwnClassKernel,
   db: Database.Database,
   actor: ActorContext,
-  filterLearnerId?: string,
+  filterOrLearnerId?: string | ProjectNamespaceRunsFilter,
 ): Promise<{
   readonly attempts: readonly ProjectedAttemptRow[];
   readonly pendingMarks: readonly ProjectedPendingMark[];
   readonly wrongQuestions: readonly ProjectedWrongQuestion[];
 }> {
+  const filter: ProjectNamespaceRunsFilter =
+    typeof filterOrLearnerId === 'string'
+      ? { studentId: filterOrLearnerId }
+      : (filterOrLearnerId ?? {});
+  if (filter.runIds !== undefined && filter.runIds.size === 0) {
+    return { attempts: [], pendingMarks: [], wrongQuestions: [] };
+  }
+  const resolvedLearnerId =
+    filter.studentId === undefined
+      ? undefined
+      : (resolveNamespaceStudentId(db, actor.namespaceId, filter.studentId) ?? undefined);
   const engine = handle.app.kernel.engine;
   const authorized = [];
-  for (const anchor of [...engine.readRunAnchors(actor.namespaceId, filterLearnerId)]) {
+  for (const anchor of [...engine.readRunAnchors(actor.namespaceId, resolvedLearnerId)]) {
+    if (
+      filter.studentId !== undefined &&
+      resolvedLearnerId === undefined &&
+      anchor.learnerId !== filter.studentId &&
+      publicStudentId(anchor.learnerId) !== filter.studentId
+    ) {
+      continue;
+    }
+    if (
+      filter.runIds !== undefined &&
+      !filter.runIds.has(anchor.runId) &&
+      !filter.runIds.has(runIdToUuid(anchor.runId))
+    ) {
+      continue;
+    }
     const result = await engine.getAuthorizedRunBootstrap(actor, anchor.runId);
     if (!result.ok) {
       if (result.error.code === 'UNAUTHORIZED' || !engine.getRunAnchor(anchor.runId)) continue;
       throw new Error(result.error.message);
     }
     authorized.push({ anchor, bootstrap: result.value });
+  }
+  if (authorized.length === 0) {
+    return { attempts: [], pendingMarks: [], wrongQuestions: [] };
   }
   const anchors = authorized.map(({ anchor }) => anchor);
   const runIds = anchors.map(anchor => anchor.runId);

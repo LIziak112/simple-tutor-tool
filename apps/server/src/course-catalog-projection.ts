@@ -387,17 +387,18 @@ export class CourseCatalogProjection {
       unit ? [{ unitId: unit.id, title: unit.title, order: raw.sort_order }] : [],
     );
     const { attempts } = await projectNamespaceRuns(this.handle, this.getDb(), actor);
-    const course = attempts.filter(
-      (row) => row.source.sourceType === 'course' && row.source.courseId === courseId,
-    );
+    const byStudentUnit = new Map<string, (typeof attempts)[number][]>();
+    for (const row of attempts) {
+      if (row.source.sourceType !== 'course' || row.source.courseId !== courseId || row.source.unitId === null) continue;
+      const key = `${publicStudentId(row.studentId)} ${row.source.unitId}`;
+      const bucket = byStudentUnit.get(key);
+      if (bucket) bucket.push(row);
+      else byStudentUnit.set(key, [row]);
+    }
     const cells = members.flatMap((member) =>
       units.flatMap((unit) => {
-        const rows = course.filter(
-          (row) =>
-            publicStudentId(row.studentId) === member.studentId &&
-            row.source.unitId === unit.unitId,
-        );
-        if (rows.length === 0) return [];
+        const rows = byStudentUnit.get(`${member.studentId} ${unit.unitId}`);
+        if (!rows || rows.length === 0) return [];
         const { submitted, latest, firstScore, firstResultCounts, latestSubmittedAt } =
           summarizeCourseAttempts(rows);
         const scoreOf = (row: (typeof rows)[number]) =>

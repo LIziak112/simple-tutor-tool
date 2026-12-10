@@ -33,9 +33,15 @@ CREATE TABLE IF NOT EXISTS host_disabled_accounts (
 );
 `;
 
+const adminConsoleInitializedDbs = new WeakSet<Database.Database>();
+
 export function ensureAdminConsoleSchema(db: Database.Database): void {
+  if (adminConsoleInitializedDbs.has(db)) {
+    return;
+  }
   ensureStageCSchema(db);
   db.exec(ADMIN_CONSOLE_SCHEMA_SQL);
+  adminConsoleInitializedDbs.add(db);
 }
 
 const adminSettingsPatchSchema = z.object({
@@ -109,9 +115,7 @@ export function mountAdminConsoleRoutes(deps: MountAdminConsoleDeps): void {
 
   const isAdminPrincipal = (accountId: string): boolean => {
     if (adminPrincipalIds.has(accountId)) return true;
-    const db = getDb();
-    ensureAdminConsoleSchema(db);
-    return Boolean(db.prepare('SELECT 1 FROM host_admin_accounts WHERE account_id = ?').get(accountId));
+    return Boolean(getDb().prepare('SELECT 1 FROM host_admin_accounts WHERE account_id = ?').get(accountId));
   };
 
   const requireAdmin = (c: { req: { header: (name: string) => string | undefined } }) => {
@@ -127,7 +131,6 @@ export function mountAdminConsoleRoutes(deps: MountAdminConsoleDeps): void {
     const auth = requireAdmin(c);
     if (!auth) return c.json({ ok: false, error: 'ADMIN_ONLY', message: '需要系统管理员权限。' }, 403);
     const db = getDb();
-    ensureAdminConsoleSchema(db);
     const teacherCount =
       (db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get() as { cnt: number })?.cnt ?? 0;
     const disabledCount =
@@ -381,7 +384,6 @@ export function mountAdminConsoleRoutes(deps: MountAdminConsoleDeps): void {
     const auth = requireAdmin(c);
     if (!auth) return c.json({ ok: false, error: 'FORBIDDEN', message: '需要系统管理员权限。' }, 403);
     const db = getDb();
-    ensureAdminConsoleSchema(db);
     return c.json({ ok: true, data: readAdminSettings(db) });
   });
 
@@ -393,7 +395,6 @@ export function mountAdminConsoleRoutes(deps: MountAdminConsoleDeps): void {
     const parsed = adminSettingsPatchSchema.safeParse(body.data);
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '设置参数无效。' }, 400);
     const db = getDb();
-    ensureAdminConsoleSchema(db);
     return db
       .transaction(() => {
         if (!requireAdmin(c)) return adminDenied(c);

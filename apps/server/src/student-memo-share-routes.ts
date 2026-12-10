@@ -93,6 +93,8 @@ function memoNotFound(c: Context) {
 export function mountStudentMemoShareRoutes({
   app, getDb, clock, readJsonBounded, studentActor, findOwnedMemoId,
 }: MemoShareDeps) {
+  ensureStageCSchema(getDb());
+
   const requireStudent = createMiddleware<{ Variables: { shareActor: ActorContext } }>(async (c, next) => {
     const actor = studentActor(c);
     if (!actor) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
@@ -102,7 +104,6 @@ export function mountStudentMemoShareRoutes({
 
   function lookupMemo(actor: ActorContext, publicId: string) {
     const db = getDb();
-    ensureStageCSchema(db);
     return { db, storedId: findOwnedMemoId(db, actor, publicId) };
   }
 

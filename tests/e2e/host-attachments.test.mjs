@@ -183,6 +183,9 @@ test('attachment rows, shared blobs and retired upload IDs survive an authorized
   const form = new FormData(); form.append('password', 'Synthetic-only-123!'); form.append('zip', new Blob([bytes], { type: 'application/zip' }), 'synthetic-backup.zip');
   const restored = await f.server.app.request('http://localhost/api/teacher/backup/restore', { method: 'POST', headers: { Cookie: f.owner.cookie, Origin: 'http://localhost' }, body: form });
   assert.equal(restored.status, 200, await restored.clone().text());
+  const relogin = await f.request('', '/api/public/teacher/login', { loginName: 'attachment_owner', password: 'Synthetic-only-123!' });
+  assert.equal(relogin.status, 200);
+  f.owner.cookie = relogin.headers.get('set-cookie').split(';')[0];
   await f.file(f.owner, retained.id); await f.file(f.owner, deleted.id, 'teacher', 404); await f.file(f.owner, newer.id, 'teacher', 404);
   await f.upload(f.owner, pdf(), { uploadId }, 'synthetic.pdf', 409);
 });

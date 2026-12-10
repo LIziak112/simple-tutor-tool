@@ -24,7 +24,8 @@ import { getSecretMaterialForBackup } from './host-crypto-primitives.js';
 import { HostMediaService, mountHostMediaRoutes } from './host-media-service.js';
 import { HostMemoService } from './host-memo-service.js';
 import { HostMemoDurabilityStore } from './host-memo-store.js';
-import { ensureOuterSchema, ensureStageCSchema } from './host-stagec-kv.js';
+import { ensureRubricReviewsSchema } from './host-rubric-reviews.js';
+import { ensureOuterSchema, ensureStageCSchema, registerInitializedSqliteTables } from './host-stagec-kv.js';
 import {
   applyGatewayResponseHeaders,
   checkCsrfRequest,
@@ -34,6 +35,7 @@ import {
   writeStructuredServerErrorLog,
 } from './http-boundary.js';
 import { mountKernelRuntimeRoutes } from './kernel-runtime-routes.js';
+import { ensureLectureEventSchema } from './lecture-event-routes.js';
 import { extractSocketRemoteAddress, isTrustedProxyPeer } from './login-rate-limit.js';
 import { mountMcpRoutes } from './mcp-routes.js';
 import { mountMemoMediaRoutes } from './memo-media-routes.js';
@@ -252,9 +254,9 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
 
   const isAdminPrincipal = (principalId: string): boolean => {
     if (adminSet.has(principalId)) return true;
-    const db = handle.app.kernel.store.db;
-    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_admin_accounts'").get()) return false;
-    return Boolean(db.prepare('SELECT 1 FROM host_admin_accounts WHERE account_id=?').get(principalId));
+    return Boolean(
+      handle.app.kernel.store.db.prepare('SELECT 1 FROM host_admin_accounts WHERE account_id=?').get(principalId),
+    );
   };
   const isSystemAdmin = (actor: ActorContext): boolean =>
     actor.hostMeta?.['role'] === 'teacher' && isAdminPrincipal(actor.principalId);
@@ -310,12 +312,23 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     }
   })();
 
-  function reinitializeHostAfterRestore(): void {
+  function initializeCoreHostSchemas(mode: 'boot' | 'restore' | 'rollback'): void {
+    const db = handle.app.kernel.store.db;
+    registerInitializedSqliteTables(db, ['content_items', 'compiled_specs', 'runs']);
     sessionStore.ensureSchema();
-    ensureOuterSchema(handle.app.kernel.store.db);
-    ensureStageCSchema(handle.app.kernel.store.db);
-    memoDurability.reconcileBusinessDb(handle.app.kernel.store.db, false);
-    ensureAdvancedSchema(handle.app.kernel.store.db);
+    if (mode === 'restore') {
+      db.prepare('DELETE FROM host_sessions').run();
+    }
+    ensureOuterSchema(db);
+    ensureStageCSchema(db);
+    ensureRubricReviewsSchema(db);
+    ensureLectureEventSchema(db);
+    ensureAdvancedSchema(db);
+    memoDurability.reconcileBusinessDb(db, mode !== 'restore');
+  }
+
+  function reinitializeHostAfterRestore(reason: 'restore' | 'rollback' = 'restore'): void {
+    initializeCoreHostSchemas(reason);
     courseLearning.ensureSchema();
     imports.ensureSchema();
   }
@@ -358,8 +371,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     readJsonBounded,
   });
 
-  ensureStageCSchema(handle.app.kernel.store.db);
-  memoDurability.reconcileBusinessDb(handle.app.kernel.store.db, true);
+  initializeCoreHostSchemas('boot');
   pruneHostMemoMedia(handle.app.kernel.store.db, options.blobDir);
   const memoMedia = new MemoMediaService({
     getDb: () => handle.app.kernel.store.db,
@@ -457,8 +469,8 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     cognitiveStore: multiKernel.cognitiveStore,
     authorityStore: multiKernel.authorityStore,
     memoDurability,
-    pruneMemoMedia: () => {
-      pruneHostMemoMedia(handle.app.kernel.store.db, options.blobDir);
+    pruneMemoMedia: (scope) => {
+      pruneHostMemoMedia(handle.app.kernel.store.db, options.blobDir, scope);
     },
     resolveActorOpaqueId: multiKernel.resolveActorOpaqueId,
     formalAiTasks,

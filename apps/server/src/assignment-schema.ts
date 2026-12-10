@@ -30,7 +30,12 @@ const learningAttemptColumns = `
   UNIQUE(namespace_id, student_id, assignment_id, attempt_no)
 `;
 
+const assignmentInitializedDbs = new WeakSet<Database.Database>();
+
 export function ensureAssignmentSchema(db: Database.Database): void {
+  if (assignmentInitializedDbs.has(db)) {
+    return;
+  }
   const existing = z.object({ sql: z.string() }).optional().parse(
     db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='host_learning_attempts'").get(),
   );
@@ -75,6 +80,8 @@ export function ensureAssignmentSchema(db: Database.Database): void {
       removed_at TEXT,
       PRIMARY KEY(namespace_id, assignment_id, student_id)
     );
+    CREATE INDEX IF NOT EXISTS idx_has_ns_student
+      ON host_assignment_students(namespace_id, student_id);
     CREATE TABLE IF NOT EXISTS host_assignment_batches (
       namespace_id TEXT NOT NULL,
       operation_id TEXT NOT NULL,
@@ -120,6 +127,8 @@ export function ensureAssignmentSchema(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_hla_assignment_student
       ON host_learning_attempts(namespace_id, assignment_id, student_id, attempt_no DESC);
+    CREATE INDEX IF NOT EXISTS idx_hla_ns_course_student
+      ON host_learning_attempts(namespace_id, course_id, student_id);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_hla_unique_course_attempt
       ON host_learning_attempts(namespace_id, student_id, course_id, unit_id, attempt_no)
       WHERE source_type = 'course' AND course_id IS NOT NULL AND unit_id IS NOT NULL;
@@ -149,4 +158,5 @@ export function ensureAssignmentSchema(db: Database.Database): void {
   `);
   ensureQuestionLearningSchema(db);
   ensureSubmittedEvidenceSchema(db);
+  assignmentInitializedDbs.add(db);
 }

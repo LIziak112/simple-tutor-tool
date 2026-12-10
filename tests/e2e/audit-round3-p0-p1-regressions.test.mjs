@@ -165,6 +165,10 @@ test('Round 3 Audit Security Regressions: P0-1 composite PK IDOR, P0-2 2nd-erasu
     restoreForm.set('password', adminPw);
     restoreForm.set('zip', new File([bakZip], 'p02_bak.zip', { type: 'application/zip' }));
     assert.equal((await srv.app.request('http://localhost/api/teacher/backup/restore', { method: 'POST', headers: { cookie: tDefault.cookie, 'x-portal': 'teacher' }, body: restoreForm })).status, 200);
+    Object.assign(tDefault, mkHeaders('teacher', 'teacher_admin', 'default'));
+    Object.assign(tTenantB, mkHeaders('teacher', 'teacher_b', 'tenant_b'));
+    Object.assign(sTenantB, mkHeaders('student', 's3_tenant_b', 'tenant_b'));
+    Object.assign(sPreRun, mkHeaders('student', 's_prerun_user', 'default'));
     for (const [headers, run] of [[s1, r1], [s2, r2]]) {
       assert.equal((await srv.app.request('/api/v3/cognitive/memories', { headers })).status, 401);
       assert.equal(srv.handle.app.kernel.engine.getRunAnchor(run.runId), undefined);

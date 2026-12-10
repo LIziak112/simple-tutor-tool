@@ -309,12 +309,18 @@ test('Cross-namespace and phantom sessions return 401 on /me, setup username col
     401,
   );
 
-  // Dropping an outer table on the same connection must be detected and rebuilt by ensureOuterSchema
+  // ensureOuterSchema hits WeakSet with 0 DDL on steady state, and { force: true } rebuilds dropped tables
   ensureOuterSchema(db);
   db.exec('DROP TABLE IF EXISTS host_disabled_accounts');
   ensureOuterSchema(db);
+  assert.equal(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_disabled_accounts'").get(),
+    undefined,
+    'WeakSet hit must return immediately without re-querying sqlite_master on hot path',
+  );
+  ensureOuterSchema(db, { force: true });
   const rebuilt = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_disabled_accounts'").get();
-  assert.ok(rebuilt, 'ensureOuterSchema must recreate dropped outer table on the same Database instance');
+  assert.ok(rebuilt, 'ensureOuterSchema({ force: true }) must recreate dropped outer table');
 });
 
 test('Legacy non-UUID student IDs work across roster and course member writes, reset-password rejects short passwords, and deleting course sections self-heals catalog parents', async (t) => {

@@ -115,6 +115,7 @@ type MountPortalCompatDeps = {
 
 export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): void {
   const { app, getDb, sessionStore, clock, readJsonBounded } = deps;
+  ensureOuterSchema(getDb());
 
   // 0. Public Health (HomePage & general-client.ts)
   app.get('/api/public/health', (c) =>
@@ -157,7 +158,6 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
 
   app.get('/api/public/teacher/status', (c) => {
     const db = getDb();
-    ensureOuterSchema(db);
     const row = countRowSchema.parse(
       db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get(),
     );
@@ -183,7 +183,6 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
 
     const db = getDb();
-    ensureOuterSchema(db);
     const preCount = countRowSchema.parse(
       db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get(),
     ).cnt;
@@ -272,7 +271,6 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
 
     const db = getDb();
-    ensureOuterSchema(db);
     if (!isRegistrationOpen(db)) {
       return c.json({ ok: false, error: 'FORBIDDEN', message: '当前系统已关闭教师自助注册。' }, 403);
     }
@@ -354,7 +352,6 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
 
     const db = getDb();
-    ensureOuterSchema(db);
     const rateScope = buildLoginRateLimitScopeKey({
       portal: 'teacher',
       loginName: parsed.data.loginName,
@@ -434,7 +431,6 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       return c.json({ ok: false, error: 'UNAUTHORIZED', message: '教师会话已失效。' }, 401);
     }
     const db = getDb();
-    ensureOuterSchema(db);
     const row = teacherMeRowSchema.parse(
       db
         .prepare("SELECT account_id, username, created_at FROM host_accounts WHERE account_id = ? AND namespace_id = ? AND role = 'teacher'")
@@ -473,7 +469,6 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '请输入登录名和密码。' }, 400);
     }
     const db = getDb();
-    ensureOuterSchema(db);
     const { loginName, teacherLoginName, password } = parsed.data;
     const matches = z.array(z.object({
       student_id: z.string(), namespace_id: z.string(), password_salt: z.string(), password_hash: z.string(), display_name: z.string(),
@@ -545,7 +540,6 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       return c.json({ ok: false, error: 'UNAUTHORIZED', message: '无效的学生登录链接。' }, 401);
     }
     const db = getDb();
-    ensureOuterSchema(db);
     const nowIso = clock.nowIso();
     const student = studentLinkRowSchema.parse(
       db
@@ -594,7 +588,6 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       return c.json({ ok: false, error: 'UNAUTHORIZED', message: '学生会话已失效。' }, 401);
     }
     const db = getDb();
-    ensureOuterSchema(db);
     const student = studentMeRowSchema.parse(
       db
         .prepare('SELECT student_id, display_name FROM host_students WHERE student_id = ? AND namespace_id = ?')
@@ -632,7 +625,6 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message ?? '注册参数无效' }, 400);
     }
     const db = getDb();
-    ensureOuterSchema(db);
     const inviteRateScope = buildLoginRateLimitScopeKey({
       portal: 'personal_register',
       loginName: '__invite__',
@@ -748,7 +740,6 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message ?? '登录参数无效' }, 400);
     }
     const db = getDb();
-    ensureOuterSchema(db);
     const rateScope = buildLoginRateLimitScopeKey({
       portal: 'personal',
       loginName: parsed.data.loginName,
@@ -812,7 +803,6 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     const sess = sessionStore.findByToken(token, clock.nowIso());
     if (!sess || !sess.isPersonalAccount) return c.json({ ok: true, data: null });
     const db = getDb();
-    ensureOuterSchema(db);
     const tRow = teacherMeRowSchema.parse(
       db
         .prepare("SELECT account_id, username, created_at FROM host_accounts WHERE namespace_id = ? AND role = 'teacher' LIMIT 1")

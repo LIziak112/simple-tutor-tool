@@ -30,6 +30,7 @@ import {
   clearPendingRubricAgentTaskByTaskId,
   setPendingRubricAgentTask,
 } from './host-rubric-reviews.js';
+import { hasCachedSqliteTable } from './host-stagec-kv.js';
 import { readJsonBounded, resolveEffectivePublicOrigin } from './http-boundary.js';
 import { extractSocketRemoteAddress, isTrustedProxyPeer } from './login-rate-limit.js';
 import { ensureStudentAiSchema, listDecryptedStudentAiConnections } from './student-ai-connection-service.js';
@@ -232,13 +233,10 @@ function readLessonAttemptSources(
   runIds: readonly string[],
 ) {
   if (runIds.length === 0) return new Map<string, z.infer<typeof lessonAttemptSourceRowSchema>>();
-  const hasSources = Boolean(
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_course_attempt_sources'").get(),
-  );
-  if (!hasSources) return new Map<string, z.infer<typeof lessonAttemptSourceRowSchema>>();
-  const hasLectures = Boolean(
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_library_lectures'").get(),
-  );
+  if (!hasCachedSqliteTable(db, 'host_course_attempt_sources')) {
+    return new Map<string, z.infer<typeof lessonAttemptSourceRowSchema>>();
+  }
+  const hasLectures = hasCachedSqliteTable(db, 'host_library_lectures');
   const rows = lessonAttemptSourceRowSchema.array().parse(
     db
       .prepare(

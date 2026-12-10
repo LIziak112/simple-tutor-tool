@@ -7,6 +7,7 @@ import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import type { FormalAiTaskService } from './formal-ai-task-service.js';
 import type { HostMemoService } from './host-memo-service.js';
 import type { HostMemoDurabilityStore } from './host-memo-store.js';
+import type { PruneHostMemoMediaScope } from './memo-media-service.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 import type { AuthorizeLearningRead } from './student-learning-reads.js';
 
@@ -26,7 +27,7 @@ export interface MountStudentPortalDeps {
   readonly authorityStore?: SqliteAuthorityStore;
   readonly memoDurability: HostMemoDurabilityStore;
   readonly memos: HostMemoService;
-  readonly pruneMemoMedia: () => void;
+  readonly pruneMemoMedia: (scope?: PruneHostMemoMediaScope) => void;
   readonly resolveActorOpaqueId?: (actor: ActorContext) => ActorOpaqueId;
   readonly formalAiTasks: FormalAiTaskService;
 }

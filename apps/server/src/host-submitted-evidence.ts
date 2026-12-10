@@ -14,6 +14,7 @@ import {
 import { InkArtifactDriver, deriveInkArtifactId, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import { noteDocSchema, scratchEvidenceSchema, type ScratchEvidence } from '@tutor/contract';
 import { z } from 'zod';
+import { hasCachedSqliteTable, registerInitializedSqliteTables } from './host-memo-store.js';
 
 export const inkArtifactRefSchema = z.object({
   schemaVersion: z.literal(1),
@@ -48,6 +49,7 @@ export function ensureSubmittedEvidenceSchema(db: Database.Database) {
     command_hash TEXT NOT NULL, scratch_json TEXT NOT NULL,
     PRIMARY KEY(namespace_id, run_id, node_id, operation_id, command_hash)
   )`);
+  registerInitializedSqliteTables(db, ['host_submitted_evidence', 'host_native_submission_scratch']);
 }
 
 export function restoreSubmittedEvidence(db: Database.Database, scope: Scope, deliveryId: string, input: {
@@ -239,15 +241,14 @@ export async function readSubmittedEvidence(handle: RestartableOwnClassKernel, d
 }
 
 export function eraseSubmittedEvidence(db: Database.Database, namespaceId: string, runId: string) {
-  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   for (const table of ['host_submitted_evidence', 'host_native_submission_scratch']) {
-    if (exists.get(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id=? AND run_id=?`).run(namespaceId, runId);
+    if (hasCachedSqliteTable(db, table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id=? AND run_id=?`).run(namespaceId, runId);
   }
 }
 
 
 export function importedInkOwnership(db: Database.Database) {
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_submitted_evidence'").get()) return [];
+  if (!hasCachedSqliteTable(db, 'host_submitted_evidence')) return [];
   return z.array(artifactRow).parse(db.prepare(
     'SELECT namespace_id, run_id, delivery_id, ink_ref_json FROM host_submitted_evidence WHERE ink_ref_json IS NOT NULL',
   ).all()).map(row => ({ ...row, ref: inkArtifactRefSchema.parse(JSON.parse(row.ink_ref_json)) }));

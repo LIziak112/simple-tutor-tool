@@ -63,7 +63,9 @@ type HostMemoServiceDeps = {
 
 /** One persistence boundary for HTTP originals and learner-owned MCP additions. */
 export class HostMemoService {
-  constructor(private readonly deps: HostMemoServiceDeps) {}
+  constructor(private readonly deps: HostMemoServiceDeps) {
+    ensureStageCSchema(this.deps.getDb());
+  }
 
   createText(actor: ActorContext, raw: unknown): { readonly created: boolean; readonly memo: Memo } {
     return this.persist(actor, parse(memoCreateTextSchema, raw), 'self', null, null);
@@ -163,8 +165,6 @@ export class HostMemoService {
     const incarnation = this.deps.currentIncarnation();
     const erasure = this.deps.latestErasureSeq();
     const anchor = await this.resolveSources(actor, input, liveContextEnabled);
-    // A learning read may suspend while restore/erasure replaces the source. Never write that
-    // captured snapshot as a new-generation memo after either authority boundary changes.
     if (incarnation !== this.deps.currentIncarnation() || erasure !== this.deps.latestErasureSeq() || db !== this.deps.getDb()) {
       throw new HostMemoError('MEMO_CONTEXT_CHANGED', '数据恢复或擦除已改变上下文，请刷新后重试。', 409);
     }
@@ -173,8 +173,6 @@ export class HostMemoService {
         .get(actor.namespaceId, actor.principalId, input.parentMemoSeq));
       if (!parent) throw new HostMemoError('MEMO_PARENT_NOT_FOUND', '父随笔不存在或不属于本人。', 404);
     }
-    // Hash the caller's normalized intent, not resolved labels/current titles or generated IDs.
-    // This stays stable across retries, but HTTP/media client keys cannot masquerade as agent operations.
     const digest = crypto.createHash('sha256').update(JSON.stringify({
       text: input.text, parentMemoSeq: input.parentMemoSeq ?? null, context: input.context ?? null,
       tags: normalizeMemoTags(input.tags ?? []), anchor: input.anchor ?? null,
@@ -253,12 +251,17 @@ export class HostMemoService {
   private persist(actor: ActorContext, input: MemoCreateText, source: Memo['source'], parentMemoSeq: number | null, digest: string | null) {
     this.deps.ensureActorBinding(actor);
     const db = this.deps.getDb();
-    ensureStageCSchema(db);
-    this.deps.memoDurability.reconcileBusinessDb(db, true);
     const ownerKeyHash = hostMemoOwnerKeyHash(actor.namespaceId, actor.principalId);
     const memoId = crypto.randomUUID();
     const originErasureSeq = nextHostMemoOriginErasureSeq(this.deps.latestErasureSeq());
-    const reservation = this.deps.memoDurability.reserveClientKey({ clientId: input.clientId, ownerKeyHash, memoId, originErasureSeq });
+    const hasCommitted = db.prepare('SELECT 1 FROM host_memos WHERE memo_id=? AND namespace_id=? AND owner_principal_id=?');
+    const reservation = this.deps.memoDurability.reserveClientKey({
+      clientId: input.clientId,
+      ownerKeyHash,
+      memoId,
+      originErasureSeq,
+      hasCommittedMemo: (id) => Boolean(hasCommitted.get(id, actor.namespaceId, actor.principalId)),
+    });
     switch (reservation.kind) {
       case 'conflict': throw new HostMemoError('MEMO_CLIENT_ID_CONFLICT', '该随笔客户端编号已被其他账号使用。', 409);
       case 'stale': return stale();
@@ -293,7 +296,11 @@ export class HostMemoService {
             recordHostMemoOwnerSequenceAtLeast(db, ownerKeyHash, row.memo_seq);
             recordActiveHostMemoClientKey(db, { clientId: input.clientId, ownerKeyHash, memoId, memoSeq: row.memo_seq, originErasureSeq });
           }).immediate();
-        } catch (error) { this.deps.memoDurability.tombstoneDeletedMemo(memoId); throw error; }
+          this.deps.memoDurability.confirmClientKey(input.clientId, memoId);
+        } catch (error) {
+          this.deps.memoDurability.releasePendingClientKey(input.clientId, memoId);
+          throw error;
+        }
         return { created: true, memo: format(row) };
       }
       default: { const _exhaustive: never = reservation; return _exhaustive; }

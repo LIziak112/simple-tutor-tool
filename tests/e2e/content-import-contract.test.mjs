@@ -25,7 +25,7 @@ async function fixture(t) {
     const response = await raw('', setup ? '/api/public/teacher/setup' : '/api/public/teacher/register', { loginName: username, password: 'Synthetic-only-123!' });
     assert.equal(response.status, 201); return response.headers.get('set-cookie').split(';')[0];
   }
-  const ac = await teacher('import_owner', true); const bc = await teacher('import_foreign');
+  let ac = await teacher('import_owner', true); const bc = await teacher('import_foreign');
   async function student(name) {
     const created = await req(ac, '/api/teacher/students', { displayName: name }, 201);
     const response = await raw('', '/api/public/s/' + encodeURIComponent(created.linkToken));
@@ -33,7 +33,10 @@ async function fixture(t) {
   }
   const commit = (data, cookie = ac) => req(cookie, '/api/teacher/import/commit', { filename: 'source.md', ...data });
   const preview = data => req(ac, '/api/teacher/import/preview', { filename: 'source.md', ...data });
-  return { server, db: server.handle.app.kernel.store.db, ac, bc, raw, req, student, commit, preview };
+  return {
+    server, db: server.handle.app.kernel.store.db, get ac() { return ac; }, set ac(v) { ac = v; },
+    bc, raw, req, student, commit, preview,
+  };
 }
 
 test('batch preview handles distinct units and folder plans without writes, then reports actual commits', async t => {
@@ -255,6 +258,9 @@ test('restoring a pre-import-schema v3 archive reinitializes the shared importer
   const form = new FormData(); form.set('password', 'Synthetic-only-123!'); form.set('zip', new File([bytes], 'old-v3.zip', { type: 'application/zip' }));
   const restored = await f.server.app.request('http://localhost/api/teacher/backup/restore', { method: 'POST', headers: { Cookie: f.ac, 'x-portal': 'teacher' }, body: form });
   assert.equal(restored.status, 200, await restored.clone().text());
+  const relogin = await f.raw('', '/api/public/teacher/login', { loginName: 'import_owner', password: 'Synthetic-only-123!' });
+  assert.equal(relogin.status, 200);
+  f.ac = relogin.headers.get('set-cookie').split(';')[0];
   const preview = await f.preview({ markdown: practice('restore_origin', 'Restored revision') });
   assert.equal(preview.actions[0].kind, 'updateUnit');
   const batchId = randomUUID(); const committed = await f.commit({ markdown: practice('restore_origin', 'Restored revision'), batchId });

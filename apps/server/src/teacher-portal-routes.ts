@@ -36,7 +36,9 @@ import { CourseCatalogError, HostCourseCatalogService } from './host-course-cata
 import { decryptSecret, encryptSecret, escapeCsvCell, publicHostId, publicStudentId, readCookieValue } from './host-crypto-primitives.js';
 import { HostLibraryService } from './host-library-service.js';
 import type { HostMediaService } from './host-media-service.js';
+import { ensureRubricReviewsSchema } from './host-rubric-reviews.js';
 import { ensureStageCSchema, getKvPref, resolveNamespaceStudentId, setKvPref } from './host-stagec-kv.js';
+import { ensureLectureEventSchema } from './lecture-event-routes.js';
 import { prepareLearningPack } from './learning-pack-export.js';
 import { createLearningPackZip } from './learning-pack-zip.js';
 import { readPracticeFeedbackSettings } from './ordering-review-policy.js';
@@ -91,6 +93,8 @@ type MountTeacherPortalDeps = {
 export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
   const { app, getDb, handle, sessionStore, clock, blobDir, readJsonBounded } = deps;
   ensureStageCSchema(getDb());
+  ensureRubricReviewsSchema(getDb());
+  ensureLectureEventSchema(getDb());
 
   const requireTeacher = (
     c: { req: { header: (name: string) => string | undefined } },
@@ -170,7 +174,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     const wantArchived = c.req.query('archived') === 'true';
     const rows = z
       .array(courseRowSchema)
@@ -194,7 +197,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!parsed.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: parsed.message }, parsed.status);
     const courseName = (parsed.data.title ?? parsed.data.name ?? '').trim();
     const db = getDb();
-    ensureStageCSchema(db);
     const id = crypto.randomUUID();
     const createdAt = clock.nowIso();
     const order = parsed.data.order ?? 0;
@@ -233,7 +235,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const parsed = await readValidatedJson(c.req.raw, courseUpdateRequestSchema);
     if (!parsed.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: parsed.message }, parsed.status);
     const db = getDb();
-    ensureStageCSchema(db);
     const courseId = c.req.param('id');
     const patch = parsed.data;
     const updated = db
@@ -397,7 +398,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     const courseId = c.req.param('id');
     const outcome = db
       .transaction((): 'missing' | 'has_work' | 'deleted' => {
@@ -439,7 +439,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       ? body.data['studentIds'].filter((x): x is string => typeof x === 'string')
       : [];
     const db = getDb();
-    ensureStageCSchema(db);
     const courseId = c.req.param('id');
     return db
       .transaction(() => {
@@ -468,7 +467,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
       ? body.data['studentIds'].filter((x): x is string => typeof x === 'string')
       : [];
     const db = getDb();
-    ensureStageCSchema(db);
     const courseId = c.req.param('id');
     db.transaction(() => {
       const stmt = db.prepare('DELETE FROM host_course_members WHERE course_id = ? AND student_id = ? AND namespace_id = ?');
@@ -554,7 +552,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     const itemId = c.req.param('id');
     db.transaction(() => {
       const target = z
@@ -605,7 +602,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const query = analyticsQuerySchema.safeParse(c.req.query());
     if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message }, 400);
     const db = getDb();
-    ensureStageCSchema(db);
     const sid = resolveNamespaceStudentId(db, auth.namespaceId, c.req.param('id'));
     const stu = sid
       ? z
@@ -632,7 +628,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     const sid = resolveNamespaceStudentId(db, auth.namespaceId, c.req.param('id'));
     if (!sid) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
     const query = questionReviewQuerySchema.safeParse(c.req.query());
@@ -757,7 +752,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const query = analyticsQuerySchema.safeParse(c.req.query());
     if (!query.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message }, 400);
     const db = getDb();
-    ensureStageCSchema(db);
     return c.json({ ok: true, data: await buildAnalyticsOverview(handle, db, auth.actor, clock.nowIso(), query.data) });
   });
 
@@ -781,7 +775,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     return c.json({ ok: true, data: readPracticeFeedbackSettings(db, auth.namespaceId) });
   });
 
@@ -792,7 +785,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     if (!parsed.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: parsed.message }, parsed.status);
     const { baseUpdatedAt, ...changes } = parsed.data;
     const db = getDb();
-    ensureStageCSchema(db);
     const data = db
       .transaction(() => {
         const { updatedAt, ...settings } = readPracticeFeedbackSettings(db, auth.namespaceId);
@@ -811,7 +803,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     const fallback = { enabledCapabilities: ['steps', 'ink'] as const };
     const raw = getKvPref<unknown>(db, auth.namespaceId, '__ns__', 'capability_profile', fallback);
     const parsed = capabilityProfileSchema.safeParse(raw);
@@ -824,7 +815,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const parsed = await readValidatedJson(c.req.raw, capabilityProfileSchema, '辅助作答能力配置无效。');
     if (!parsed.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: parsed.message }, parsed.status);
     const db = getDb();
-    ensureStageCSchema(db);
     setKvPref(db, auth.namespaceId, '__ns__', 'capability_profile', parsed.data, clock.nowIso());
     return c.json({ ok: true, data: parsed.data });
   });
@@ -835,7 +825,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     return c.json({ ok: true, data: buildAiPromptSettings(db, auth.namespaceId, '__ns__', 'teacher') });
   });
 
@@ -845,7 +834,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const db = getDb();
-    ensureStageCSchema(db);
     const result = saveAiPromptSettings(db, auth.namespaceId, '__ns__', 'teacher', body.data, clock.nowIso());
     if (result === 'invalid') return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '提示词参数无效。' }, 400);
     if (result === 'stale') return c.json({ ok: false, error: 'AI_SETTINGS_STALE', message: '提示词已在其他页面被修改。' }, 409);
@@ -856,7 +844,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     const accountKind = getKvPref<unknown>(db, auth.namespaceId, auth.principalId, 'account_kind', null);
     if (accountKind === 'personal') {
       return c.json({ ok: false, error: 'PERSONAL_ACCOUNT_RESTRICTED', message: '个人账号请使用个人 MCP 连接。' }, 409);
@@ -870,7 +857,6 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    ensureStageCSchema(db);
     const accountKind = getKvPref<unknown>(db, auth.namespaceId, auth.principalId, 'account_kind', null);
     if (accountKind === 'personal') {
       return c.json({ ok: false, error: 'PERSONAL_ACCOUNT_RESTRICTED', message: '个人账号请使用个人 MCP 连接。' }, 409);

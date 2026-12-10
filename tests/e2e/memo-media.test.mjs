@@ -41,7 +41,7 @@ async function student(server, owner, name) {
     const created = studentResponse.parse(await response.json()).data;
     const login = await server.app.request(`/api/public/s/${encodeURIComponent(created.linkToken)}`);
     expect(login.status).toBe(200);
-    return { id: created.student.id, cookie: cookie(login) };
+    return { id: created.student.id, linkToken: created.linkToken, cookie: cookie(login) };
 }
 function form(fields = {}, bytes = PNG, mime = 'application/octet-stream') {
     const body = new FormData();
@@ -100,7 +100,11 @@ describe('private memo media source routes', { timeout: 30_000 }, () => {
         root = mkdtempSync(join(tmpdir(), 'ownclass-media-'));
         cpSync(seed.dir, root, { recursive: true });
         server = open();
-        ({ owner, outsider, alice, bob, otherStudent } = seed.meta);
+        owner = { ...seed.meta.owner };
+        outsider = { ...seed.meta.outsider };
+        alice = { ...seed.meta.alice };
+        bob = { ...seed.meta.bob };
+        otherStudent = { ...seed.meta.otherStudent };
     });
     afterEach(() => {
         server?.close();
@@ -139,6 +143,16 @@ describe('private memo media source routes', { timeout: 30_000 }, () => {
         body.append('password', PASSWORD);
         const response = await server.app.request('/api/teacher/backup/restore', { method: 'POST', headers: { cookie: owner.cookie, 'x-portal': 'teacher' }, body });
         expect(response.status).toBe(200);
+        const ownerLogin = await server.app.request('/api/public/teacher/login', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ loginName: 'media_owner', password: PASSWORD }),
+        });
+        expect(ownerLogin.status).toBe(200);
+        owner.cookie = cookie(ownerLogin);
+        for (const stu of [alice, bob, otherStudent]) {
+            const stuLogin = await server.app.request(`/api/public/s/${encodeURIComponent(stu.linkToken)}`);
+            if (stuLogin.status === 200) stu.cookie = cookie(stuLogin);
+        }
     };
     for (const range of ['bytes=-9999999999999999999999999', 'bytes=0-9999999999999999999999999']) {
         it(`rejects unsafe numeric range ${range}`, async () => {

@@ -23,6 +23,7 @@ import { CourseLearningService } from './course-learning-service.js';
 import { readCookieValue, runIdToUuid } from './host-crypto-primitives.js';
 import { saveQuestionCorrection, setQuestionFlag } from './host-question-learning.js';
 import {
+  ensureRubricReviewsSchema,
   readRunRubricReviews,
   reconcileRunRubricReviewsFromAiTasks,
   saveFinalRubricReview,
@@ -83,6 +84,8 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     authorityStore,
     authorizeLearningRead,
   } = deps;
+  ensureStageCSchema(getDb());
+  ensureRubricReviewsSchema(getDb());
   const courseLearning = new CourseLearningService(
     getDb,
     handle,
@@ -136,7 +139,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.get('/api/student/courses', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    ensureStageCSchema(getDb());
     try {
       return c.json({ ok: true, data: await courseLearning.listCourses(auth.actor) });
     } catch (error) {
@@ -150,7 +152,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.get('/api/student/courses/:id', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    ensureStageCSchema(getDb());
     try {
       return c.json({ ok: true, data: await courseLearning.courseDetail(auth.actor, c.req.param('id')) });
     } catch (error) {
@@ -164,7 +165,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.get('/api/student/courses/:courseId/units/:unitId/landing', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    ensureStageCSchema(getDb());
     c.header('Cache-Control', 'private, no-store');
     try {
       return c.json({
@@ -186,7 +186,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.post('/api/student/courses/:courseId/units/:unitId/attempt', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    ensureStageCSchema(getDb());
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const parsed = courseUnitAttemptRequestSchema.safeParse(body.data);
@@ -215,7 +214,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.post('/api/student/courses/:courseId/units/:unitId/submit', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    ensureStageCSchema(getDb());
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const parsed = courseAttemptRunRequestSchema.safeParse(body.data);
@@ -243,7 +241,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.post('/api/student/courses/:courseId/units/:unitId/redo', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    ensureStageCSchema(getDb());
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const parsed = courseUnitRedoRequestSchema.safeParse(body.data);
@@ -273,7 +270,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.get('/api/student/lectures', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    ensureStageCSchema(getDb());
     try {
       return c.json({ ok: true, data: courseLearning.listLectures(auth.actor) });
     } catch (error) {
@@ -287,7 +283,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.get('/api/student/lectures/:id', (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    ensureStageCSchema(getDb());
     const query = studentLectureDetailQuerySchema.safeParse({ courseId: c.req.query('courseId') });
     if (!query.success) {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message ?? '课程参数无效。' }, 400);
@@ -305,7 +300,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.get('/api/student/lectures/:id/lesson/landing', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    ensureStageCSchema(getDb());
     const query = studentLectureDetailQuerySchema.safeParse({ courseId: c.req.query('courseId') });
     if (!query.success) {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message ?? '课程参数无效。' }, 400);
@@ -323,7 +317,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.post('/api/student/lectures/:id/lesson/attempt', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    ensureStageCSchema(getDb());
     const query = studentLectureDetailQuerySchema.safeParse({ courseId: c.req.query('courseId') });
     if (!query.success) {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message ?? '课程参数无效。' }, 400);
@@ -347,7 +340,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.post('/api/student/lectures/:id/lesson/submit', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    ensureStageCSchema(getDb());
     const query = studentLectureDetailQuerySchema.safeParse({ courseId: c.req.query('courseId') });
     if (!query.success) {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message ?? '课程参数无效。' }, 400);
@@ -374,7 +366,6 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
   app.post('/api/student/lectures/:id/lesson/redo', async (c) => {
     const auth = requireStudent(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
-    ensureStageCSchema(getDb());
     const query = studentLectureDetailQuerySchema.safeParse({ courseId: c.req.query('courseId') });
     if (!query.success) {
       return c.json({ ok: false, error: 'VALIDATION_ERROR', message: query.error.issues[0]?.message ?? '课程参数无效。' }, 400);
@@ -423,7 +414,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
     const reference = z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/).safeParse(c.req.param('id'));
     if (!reference.success) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: '作答标识无效。' }, 400);
-    const runs = await readStudentLearning(handle, getDb(), auth.actor, deps.authorizeLearningRead);
+    const runs = await readStudentLearning(handle, getDb(), auth.actor, deps.authorizeLearningRead, new Set([reference.data]));
     const found = runs.find((run) => run.record.attemptId === reference.data || run.record.runId === reference.data);
     c.header('Cache-Control', 'private, no-store');
     if (!found) return c.json({ ok: false, error: 'NOT_FOUND', message: '作答不存在或无权访问。' }, 404);
@@ -586,7 +577,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     readJsonBounded,
     studentActor,
     findOwnedMemoId: (db, actor, publicId) =>
-      findOwnedMemo(db, actor.namespaceId, actor.principalId, publicId)?.row.memo_id,
+      findOwnedMemo(db, actor.namespaceId, actor.principalId, publicId, deps.memoDurability)?.row.memo_id,
   });
 
   mountPortalDeviceInkRoutes({
@@ -675,7 +666,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       });
       return c.json({ ok: true, data: resolved });
     }
-    const runs = await readStudentLearning(handle, db, auth.actor, deps.authorizeLearningRead);
+    const runs = await readStudentLearning(handle, db, auth.actor, deps.authorizeLearningRead, new Set([req.attemptId]));
     const target = selectLearningQuestion(runs, req.attemptId, req.questionId);
     c.header('Cache-Control', 'private, no-store');
     if (!target) return c.json({ ok: false, error: 'NOT_FOUND', message: '题目来源不存在或无权访问。' }, 404);

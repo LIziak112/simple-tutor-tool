@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { studentCorrectionNoteSchema, studentFlagSchema, type StudentFlag } from '@tutor/contract';
+import { hasCachedSqliteTable, registerInitializedSqliteTables } from './host-memo-store.js';
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const legacyFocus = count.nullable().transform(activeSec => ({ metric: 'legacy_focus' as const, version: null, activeSec }));
@@ -49,6 +50,12 @@ export function ensureQuestionLearningSchema(db: Database.Database) {
       PRIMARY KEY(namespace_id, run_id, node_id)
     );
   `);
+  registerInitializedSqliteTables(db, [
+    'host_legacy_run_focus',
+    'host_question_learning',
+    'host_question_corrections',
+    'host_legacy_response_metadata',
+  ]);
 }
 
 export function restoreLegacyRunFocus(db: Database.Database, namespaceId: string, runId: string, activeSec: unknown) {
@@ -166,8 +173,7 @@ export function saveQuestionCorrection(db: Database.Database, scope: QuestionSco
 }
 
 export function eraseQuestionLearning(db: Database.Database, namespaceId: string, runId: string) {
-  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   for (const table of ['host_question_learning', 'host_legacy_run_focus', 'host_question_corrections', 'host_legacy_response_metadata']) {
-    if (exists.get(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id=? AND run_id=?`).run(namespaceId, runId);
+    if (hasCachedSqliteTable(db, table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id=? AND run_id=?`).run(namespaceId, runId);
   }
 }

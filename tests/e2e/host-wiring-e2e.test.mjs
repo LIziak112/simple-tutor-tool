@@ -49,7 +49,7 @@ test('kernel preparation failure does not reuse a rollback image left by earlier
   t.after(() => { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   seedAdminAccount(srv.handle.app.kernel.store.db);
   const session = srv.sessionStore.createSession({ subjectType: 'teacher', subjectId: 'teacher_admin', namespaceId: 'default', nowIso: '2026-11-27T00:00:00.000Z' });
-  const adminCookie = `tutor_session=${session.token}`;
+  let adminCookie = `tutor_session=${session.token}`;
   const setLabel = label => srv.handle.app.kernel.store.db.prepare('UPDATE rollback_fixture SET label=?').run(label);
   srv.handle.app.kernel.store.db.exec("CREATE TABLE rollback_fixture(label TEXT); INSERT INTO rollback_fixture VALUES ('snapshot')");
   const zipBytes = await downloadBackupZip(srv, adminCookie);
@@ -62,6 +62,7 @@ test('kernel preparation failure does not reuse a rollback image left by earlier
   });
   assert.equal((await restoreBackupZip(srv, adminCookie, zipBytes)).status, 500);
   cleanupFailure.mock.restore();
+  adminCookie = `tutor_session=${srv.sessionStore.createSession({ subjectType: 'teacher', subjectId: 'teacher_admin', namespaceId: 'default', nowIso: '2026-11-27T00:00:00.000Z' }).token}`;
   setLabel('current');
   const originalBackup = srv.handle.backupToFile.bind(srv.handle);
   const preparationFailure = t.mock.method(srv.handle, 'backupToFile', target => {
@@ -295,6 +296,7 @@ test('Full-stack Host Wiring E2E: server mounts 4 DBs, emits ProjectedView.proje
     const restRes = await restoreBackupZip(srv, teacherHeaders.cookie, snap1Zip);
     assert.equal(restRes.status, 200);
     assert.equal(srv.authorityStore.getCurrentIncarnation(), 2);
+    teacherHeaders.cookie = `tutor_session=${srv.sessionStore.createSession({ subjectType: 'teacher', subjectId: 'teacher_admin', namespaceId: 'default', nowIso: '2026-11-26T00:00:00.000Z' }).token}`;
 
     // Both the erased Run in kernel.db AND the annotation in annotation.db MUST NOT resurrect after restore!
     const annAfter = await srv.app.request(`/api/v3/annotations/${runId}/n1`, { method: 'GET', headers: studentHeaders });

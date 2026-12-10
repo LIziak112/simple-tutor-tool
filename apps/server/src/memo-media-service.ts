@@ -39,6 +39,11 @@ type MemoRow = z.infer<typeof memoRowSchema>;
 const selectMemo = 'SELECT memo_id, content, tags_json, created_at, memo_seq, recorded_at_utc FROM host_memos';
 const blobFilename = /^[0-9a-f]{64}\.(?:png|jpg|webp|gif|webm|mp4|m4a|ogg|wav|mp3)$/;
 
+export interface PruneHostMemoMediaScope {
+  readonly namespaceId?: string;
+  readonly candidateTagsJson?: readonly string[];
+}
+
 export class MemoMediaError extends Error {
   constructor(readonly code: string, message: string, readonly status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 500 = 400) {
     super(message);
@@ -53,7 +58,6 @@ function code(error: unknown): unknown { return typeof error === 'object' && err
 function storedMedia(raw: string): StoredMedia | null {
   let decoded: unknown;
   try { decoded = JSON.parse(raw); } catch { throw new Error('Stored memo metadata is invalid.'); }
-  // The legacy array and text envelope contain no media descriptor.
   if (Array.isArray(decoded)) return null;
   const envelope = z.object({ memoMedia: z.unknown().optional() }).parse(decoded);
   return envelope.memoMedia === undefined ? null : storedMediaSchema.parse(envelope.memoMedia);
@@ -122,7 +126,6 @@ function detectFormat(bytes: Buffer): MemoMediaFormat {
 
 function mediaRoot(blobDir: string, create: boolean): string | null {
   const root = path.resolve(blobDir, 'memos');
-  // Revalidate each time: signed restore swaps the tree; cached realpaths are unsafe.
   let current = root;
   while (true) {
     try {
@@ -159,11 +162,61 @@ function readBlob(blobDir: string, media: StoredMedia): Buffer {
   } finally { fs.closeSync(fd); }
 }
 
+const tagsRowSchema = z.object({ tags_json: z.string() }).strict();
+
+function isMediaStillReferenced(db: Database.Database, media: StoredMedia, namespaceId?: string): boolean {
+  const targetName = filename(media);
+  const pattern = `%${media.sha256}%`;
+  if (namespaceId !== undefined) {
+    const nsRows = z.array(tagsRowSchema).parse(
+      db.prepare('SELECT tags_json FROM host_memos WHERE namespace_id = ? AND tags_json LIKE ?').all(namespaceId, pattern),
+    );
+    if (nsRows.some((row) => { const m = storedMedia(row.tags_json); return m !== null && filename(m) === targetName; })) {
+      return true;
+    }
+    const otherRows = z.array(tagsRowSchema).parse(
+      db.prepare('SELECT tags_json FROM host_memos WHERE namespace_id <> ? AND tags_json LIKE ?').all(namespaceId, pattern),
+    );
+    return otherRows.some((row) => { const m = storedMedia(row.tags_json); return m !== null && filename(m) === targetName; });
+  }
+  const allRows = z.array(tagsRowSchema).parse(
+    db.prepare('SELECT tags_json FROM host_memos WHERE tags_json LIKE ?').all(pattern),
+  );
+  return allRows.some((row) => { const m = storedMedia(row.tags_json); return m !== null && filename(m) === targetName; });
+}
+
 /** Call after row deletion/erasure, startup reconciliation, and restored-tree activation. */
-export function pruneHostMemoMedia(db: Database.Database, blobDir: string): number {
+export function pruneHostMemoMedia(db: Database.Database, blobDir: string, scope?: PruneHostMemoMediaScope): number {
+  if (scope?.candidateTagsJson !== undefined) {
+    const candidates = new Map<string, StoredMedia>();
+    for (const raw of scope.candidateTagsJson) {
+      const media = storedMedia(raw);
+      if (media !== null) candidates.set(filename(media), media);
+    }
+    if (candidates.size === 0) return 0;
+    const root = mediaRoot(blobDir, false);
+    if (root === null) return 0;
+    let removed = 0;
+    for (const [name, media] of candidates) {
+      if (!blobFilename.test(name) || isMediaStillReferenced(db, media, scope.namespaceId)) continue;
+      const target = path.join(root, name);
+      try {
+        const stat = fs.lstatSync(target);
+        if (stat.isDirectory()) throw new Error('Memo blob unexpectedly resolves to a directory.');
+        fs.unlinkSync(target);
+        removed += 1;
+      } catch (error) {
+        if (code(error) !== 'ENOENT') throw error;
+      }
+    }
+    return removed;
+  }
+
   const root = mediaRoot(blobDir, false);
   if (root === null) return 0;
-  const rows = z.array(z.object({ tags_json: z.string() }).strict()).parse(db.prepare('SELECT tags_json FROM host_memos').all());
+  const rows = z.array(tagsRowSchema).parse(
+    db.prepare(`SELECT tags_json FROM host_memos WHERE tags_json LIKE '%"memoMedia"%'`).all(),
+  );
   const referenced = new Set(rows.flatMap(row => {
     const media = storedMedia(row.tags_json);
     return media === null ? [] : [filename(media)];
@@ -209,11 +262,17 @@ export class MemoMediaService {
     const media = storedMediaSchema.parse({ kind: input.kind, sha256: hash(bytes), format, bytes: bytes.length, durationSec: input.kind === 'voice' ? input.durationSec ?? null : null });
     const db = this.deps.getDb();
     this.deps.ensureActorBinding(actor);
-    this.deps.memoDurability.reconcileBusinessDb(db, true);
     const ownerKeyHash = hostMemoOwnerKeyHash(actor.namespaceId, actor.principalId);
     const memoId = crypto.randomUUID();
     const originErasureSeq = nextHostMemoOriginErasureSeq(this.deps.latestErasureSeq());
-    const reservation = this.deps.memoDurability.reserveClientKey({ clientId: input.clientId, ownerKeyHash, memoId, originErasureSeq });
+    const hasCommitted = db.prepare('SELECT 1 FROM host_memos WHERE memo_id=? AND namespace_id=? AND owner_principal_id=?');
+    const reservation = this.deps.memoDurability.reserveClientKey({
+      clientId: input.clientId,
+      ownerKeyHash,
+      memoId,
+      originErasureSeq,
+      hasCommittedMemo: (id) => Boolean(hasCommitted.get(id, actor.namespaceId, actor.principalId)),
+    });
     switch (reservation.kind) {
       case 'conflict': throw new MemoMediaError('MEMO_CLIENT_ID_CONFLICT', '该随笔客户端编号已被其他账号使用。', 409);
       case 'stale': throw new MemoMediaError(MEMO_STALE_UPLOAD, '该随笔已删除或永久擦除，不能从离线队列恢复。', 409);
@@ -245,9 +304,10 @@ export class MemoMediaService {
         recordHostMemoOwnerSequenceAtLeast(db, ownerKeyHash, row.memo_seq);
         recordActiveHostMemoClientKey(db, { clientId: input.clientId, ownerKeyHash, memoId, memoSeq: row.memo_seq, originErasureSeq });
       }).immediate();
+      this.deps.memoDurability.confirmClientKey(input.clientId, memoId);
     } catch (error) {
-      this.deps.memoDurability.tombstoneDeletedMemo(memoId);
-      pruneHostMemoMedia(db, this.deps.blobDir);
+      this.deps.memoDurability.releasePendingClientKey(input.clientId, memoId);
+      pruneHostMemoMedia(db, this.deps.blobDir, { namespaceId: actor.namespaceId, candidateTagsJson: [row.tags_json] });
       throw error;
     }
     return { created: true, memo: formatMemo(row) };

@@ -23,7 +23,7 @@ import {
 } from '@tutor/contract';
 import { fetchDiagnosticModels, isAllowedHttpsUrl, testDiagnosticModel } from './ai-provider-diagnostics.js';
 import { decryptSecret, encryptSecret, readCookieValue } from './host-crypto-primitives.js';
-import { ensureStageCSchema } from './host-stagec-kv.js';
+import { ensureStageCSchema, registerInitializedSqliteTables } from './host-stagec-kv.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 
 const STUDENT_AI_SCHEMA_SQL = `
@@ -41,9 +41,16 @@ CREATE TABLE IF NOT EXISTS host_student_ai_connections (
 CREATE INDEX IF NOT EXISTS idx_hsac_owner ON host_student_ai_connections(namespace_id, student_id);
 `;
 
+const studentAiInitializedDbs = new WeakSet<Database.Database>();
+
 export function ensureStudentAiSchema(db: Database.Database): void {
+  if (studentAiInitializedDbs.has(db)) {
+    return;
+  }
   ensureStageCSchema(db);
   db.exec(STUDENT_AI_SCHEMA_SQL);
+  studentAiInitializedDbs.add(db);
+  registerInitializedSqliteTables(db, ['host_student_ai_connections']);
 }
 
 const storedAiConnectionMetaSchema = z.object({

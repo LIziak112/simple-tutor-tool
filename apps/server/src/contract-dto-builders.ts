@@ -424,20 +424,25 @@ export async function buildAnalyticsOverview(
 
 export async function buildAnalyticsStudent(
   handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, studentId: string, studentName: string,
-  archived: boolean, nowIso: string, { days, courseId }: AnalyticsQuery,
+  archived: boolean, nowIso: string, { days, courseId: requestedCourse }: AnalyticsQuery,
 ) {
   const range = computeRange(days, nowIso);
-  const projection = await projectAnalyticsScope(handle, db, actor, courseId);
-  const studentAttempts = projection.attempts.filter(a => studentMatches(a, studentId));
+  const resolvedCourseId = requestedCourse === undefined ? undefined : z.array(z.object({ course_id: z.string() })).parse(
+    db.prepare('SELECT course_id FROM host_courses WHERE namespace_id=?').all(actor.namespaceId))
+    .find(row => publicStudentId(row.course_id).toLowerCase() === requestedCourse.toLowerCase())?.course_id ?? requestedCourse;
+  const studentProjection = await projectNamespaceRuns(handle, db, actor, { studentId });
+  const studentDomain = studentProjection.attempts.filter(a => a.hostOrigin !== undefined && studentMatches(a, studentId));
+  const studentAttempts = resolvedCourseId === undefined ? studentDomain : studentDomain.filter(a => a.hostOrigin?.courseId === resolvedCourseId);
   const attempts = regularAnalyticsAttempts(studentAttempts, range);
   const rows = analyticsOccurrences(attempts);
+  const domainAttempts = rows.length === 0 ? studentDomain : (await projectAnalyticsScope(handle, db, actor, requestedCourse)).domainAttempts;
   const knowledge = analyticsKnowledge(rows).map(({ knowledge, totals }) => ({ knowledge, ...totals }));
   const { correctCount, judgedCount, pendingCount, selfJudgedCount, correctRate } = analyticsTotals(rows);
   const data = { studentId: publicStudentId(studentId), studentName, archived, range, trend: analyticsTrend(attempts), knowledge,
     totals: { correctCount, judgedCount, pendingCount, selfJudgedCount, correctRate },
-    anomalies: analyticsAnomalyDetails(analyticsAnomalies(rows, projection.domainAttempts, nowIso)),
+    anomalies: analyticsAnomalyDetails(analyticsAnomalies(rows, domainAttempts, nowIso)),
     redo: analyticsRedo(studentAttempts), wrongQuestions: analyticsWrongHistory(rows), offline: analyticsOffline(attempts),
-    lectures: loadStudentLectureReadingMaps(db, actor.namespaceId, studentId, range, projection.courseId) };
+    lectures: loadStudentLectureReadingMaps(db, actor.namespaceId, studentId, range, resolvedCourseId) };
   analyticsStudentDataSchema.parse(data);
   return data;
 }
@@ -489,7 +494,7 @@ export async function buildQuestionReview(
     } catch { return null; }
   }
   const aiHelpKeys = loadStudentAiHelpKeys(handle, cognitiveStore, actor.namespaceId, studentId);
-  const { attempts } = await projectNamespaceRuns(handle, db, actor, studentId);
+  const { attempts } = await projectNamespaceRuns(handle, db, actor, { studentId });
   const bySource = new Map<string, { key: string; row: z.infer<typeof questionReviewDataSchema>['questions'][number] }>();
   for (const attempt of attempts) {
     if (courseId !== undefined && attempt.hostOrigin?.courseId !== courseId) continue;
@@ -533,7 +538,7 @@ export async function buildQuestionReview(
 type AttemptListFilters = Partial<TeacherAttemptListQuery>;
 
 export async function buildTeacherAttemptCards(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, filters: AttemptListFilters) {
-  const proj = await projectNamespaceRuns(handle, db, actor);
+  const proj = await projectNamespaceRuns(handle, db, actor, filters.studentId === undefined ? undefined : { studentId: filters.studentId });
   const matches = proj.attempts.filter(a => studentMatches(a, filters.studentId)
     && (!filters.status || a.status === filters.status) && (!filters.sourceType || a.source.sourceType === filters.sourceType)
     && (!filters.courseId || a.hostOrigin?.courseId === filters.courseId) && (!filters.assignmentId || a.source.assignmentId === filters.assignmentId)
@@ -558,7 +563,7 @@ export async function buildTeacherAttemptDetail(
   runId: string,
   cognitiveStore?: SqliteCognitiveStore,
 ) {
-  const proj = await projectNamespaceRuns(handle, db, actor);
+  const proj = await projectNamespaceRuns(handle, db, actor, { runIds: new Set([runId]) });
   const a = proj.attempts.find(r => r.runId === runId || runIdToUuid(r.runId) === runId);
   if (!a) return null;
   const attemptId = runIdToUuid(a.runId);
@@ -597,7 +602,7 @@ export async function buildTeacherAttemptDetail(
 export async function buildPendingMarkCards(
   handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, filters: Partial<PendingMarkListQuery>,
 ) {
-  const proj = await projectNamespaceRuns(handle, db, actor);
+  const proj = await projectNamespaceRuns(handle, db, actor, filters.studentId === undefined ? undefined : { studentId: filters.studentId });
   const filtered = proj.pendingMarks.filter(
     m =>
       studentMatches(m.attempt, filters.studentId) &&

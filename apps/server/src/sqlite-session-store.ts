@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { SessionRecord, SessionStore } from '@ownclass/plugins';
 import { z } from 'zod';
+import { registerInitializedSqliteTables } from './host-stagec-kv.js';
 import { readStudentLoginSettings } from './student-login-settings.js';
 
 const SESSION_SCHEMA_SQL = `
@@ -33,6 +34,8 @@ CREATE TABLE IF NOT EXISTS host_disabled_accounts (
   disabled_at TEXT NOT NULL
 );
 `;
+
+const sessionInitializedDbs = new WeakSet<Database.Database>();
 
 function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
@@ -65,10 +68,15 @@ export class SqliteSessionStore implements SessionStore {
 
   ensureSchema(): void {
     const db = this.getDb();
+    if (sessionInitializedDbs.has(db)) {
+      return;
+    }
     db.exec(SESSION_SCHEMA_SQL);
     if (!db.prepare("SELECT 1 FROM pragma_table_info('host_sessions') WHERE name = 'device_id'").get()) {
       db.exec('ALTER TABLE host_sessions ADD COLUMN device_id TEXT');
     }
+    sessionInitializedDbs.add(db);
+    registerInitializedSqliteTables(db, ['host_sessions', 'host_disabled_accounts']);
   }
 
   createSession(input: {
@@ -91,7 +99,6 @@ export class SqliteSessionStore implements SessionStore {
     const createdAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
 
-    this.ensureSchema();
     this.getDb()
       .prepare(
         `INSERT INTO host_sessions (token_hash, subject_type, subject_id, namespace_id, is_personal_account, device_id, expires_at, created_at)
