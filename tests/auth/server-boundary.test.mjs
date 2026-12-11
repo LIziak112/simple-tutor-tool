@@ -161,6 +161,25 @@ test('checkCsrfRequest enforces 3-layer Fetch-Metadata rules, multi-origin PUBLI
     assert.equal(checkCsrfRequest(formWithCookie, { rawPublicUrl: '' }).allowed, false, ct);
   }
 
+  // Layer 3 (PR-11b P1-1): Missing or empty Content-Type with session cookie and no Origin/Sec-Fetch-Site/custom header MUST be rejected (403)
+  const bareBackupGet = new Request('http://localhost/api/teacher/backup/download', {
+    method: 'GET',
+    headers: { cookie: 'tutor_session=sess_123' },
+  });
+  assert.equal(checkCsrfRequest(bareBackupGet, { rawPublicUrl: '' }).allowed, false);
+
+  for (const headers of [
+    { cookie: 'tutor_session=sess_123' },
+    { cookie: 'tutor_session=sess_123', 'content-type': '' },
+    { cookie: 'tutor_session=sess_123', 'content-type': '   ' },
+  ]) {
+    const bodylessPost = new Request('http://localhost/api/teacher/logout', {
+      method: 'POST',
+      headers,
+    });
+    assert.equal(checkCsrfRequest(bodylessPost, { rawPublicUrl: '' }).allowed, false);
+  }
+
   // Layer 3 allows JSON API tests, cookie-less requests, and custom client headers
   const jsonCli = new Request('http://localhost/api/teacher/courses', {
     method: 'POST',
@@ -261,6 +280,22 @@ test('extractLoginClientIp ignores spoofed X-Real-Ip and strips trusted proxy CI
   );
 
   // When peer IS a trusted proxy (`172.18.0.2`), strips trusted proxy hops right-to-left and stops at real client IP (`203.0.113.8`), ignoring attacker-prepended `1.1.1.1` and `X-Real-Ip`
+  // PR-11b P2-1: null / undefined / empty / unparseable remoteAddress MUST fail-closed even when TRUST_PROXY=1 or TRUSTED_PROXIES is set
+  for (const badPeer of [null, undefined, '', '   ', 'invalid-socket-addr']) {
+    assert.equal(isTrustedProxyPeer(badPeer, { TRUST_PROXY: '1' }), false);
+    assert.equal(isTrustedProxyPeer(badPeer, proxyEnv), false);
+    assert.equal(
+      extractLoginClientIp(
+        {
+          env: badPeer === undefined ? {} : { remoteAddress: badPeer },
+          req: { header: (name) => (name.toLowerCase() === 'x-forwarded-for' ? '203.0.113.42' : undefined) },
+        },
+        { TRUST_PROXY: '1' },
+      ),
+      'local',
+    );
+  }
+
   assert.equal(
     extractLoginClientIp(
       mkCtx('172.18.0.2', {

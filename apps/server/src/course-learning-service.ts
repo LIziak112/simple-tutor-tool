@@ -1,3 +1,4 @@
+import { sanitizeProjectedViewForActor } from './learning-review-projection.js';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { lintDocument } from '@tutor/md-dsl';
@@ -270,6 +271,7 @@ export class CourseLearningService {
   private async courseAttemptData(actor: ActorContext, attempt: AttemptRow) {
     const projected = await this.handle.app.kernel.engine.getView(actor, attempt.run_id);
     if (!projected.ok) throw new Error(projected.error.message);
+    const sanitizedView = await sanitizeProjectedViewForActor(this.handle, actor, attempt.run_id, projected.value);
     const isLesson = Boolean(
       this.getDb()
         .prepare('SELECT 1 FROM host_course_attempt_sources WHERE namespace_id = ? AND run_id = ?')
@@ -286,11 +288,11 @@ export class CourseLearningService {
           attempt.feedback_mode === 'per_question' ||
           readPracticeFeedbackSettings(this.getDb(), actor.namespaceId).practiceFeedbackPolicy !== 'after_attempt',
         allowedActions: {
-          submit: attempt.submitted_at === null && (!isLesson || isCourseRunSubmittable(projected.value)),
+          submit: attempt.submitted_at === null && (!isLesson || isCourseRunSubmittable(sanitizedView)),
           redo: this.canRedo(actor, attempt),
         },
       }),
-      view: projected.value,
+      view: sanitizedView,
     };
   }
 

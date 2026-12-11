@@ -1,3 +1,4 @@
+import { sanitizeProjectedViewForActor } from './learning-review-projection.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { Context, Hono } from 'hono';
@@ -291,7 +292,7 @@ export class WrongPracticeService {
     await this.release(actor, row);
     const projectedBoot = await this.deps.handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, row.run_id);
     if (!projectedBoot.ok) return fail(projectedBoot.error.code, projectedBoot.error.message);
-    const { view } = projectedBoot.value;
+    const view = await sanitizeProjectedViewForActor(this.deps.handle, actor, row.run_id, projectedBoot.value.view, projectedBoot.value.spec);
     const rollup = await projectRunForActor(this.deps.handle, actor, row.run_id, {
       settled: row.submitted_at !== null,
       perspective: 'student',

@@ -9,77 +9,22 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { captureEnvKey, createSeededTemplateCache, expect } from "./fixtures/expect-compat.mjs";
 import { cloneBlankV3DataDir, openFastV3Server } from "../harness/in-process-v3-server.mjs";
 
-const teacherAuthShellSchema = z.object({
-    ok: z.literal(true),
-    data: z.object({ id: z.string().min(1) }).passthrough(),
-});
-const studentCreateShellSchema = z.object({
-    ok: z.literal(true),
-    data: z.object({
-        student: z.object({ id: z.string().min(1) }).passthrough(),
-        linkToken: z.string().min(1),
-    }),
-});
+const teacherAuthShellSchema = z.object({ ok: z.literal(true), data: z.object({ id: z.string().min(1) }).passthrough() });
+const studentCreateShellSchema = z.object({ ok: z.literal(true), data: z.object({ student: z.object({ id: z.string().min(1) }).passthrough(), linkToken: z.string().min(1) }) });
 const memoShellSchema = z.object({ ok: z.literal(true), data: memoSchema });
-const memoConflictShellSchema = z.object({
-    ok: z.literal(false),
-    error: z.literal("MEMO_CLIENT_ID_CONFLICT"),
-    message: z.string().min(1),
-});
-const staleMemoShellSchema = z.object({
-    ok: z.literal(false),
-    error: z.literal("MEMO_STALE_UPLOAD"),
-    message: z.string().min(1),
-});
-const publicStudentLoginShellSchema = z.object({
-    ok: z.literal(true),
-    data: z.object({ id: z.uuid() }).passthrough(),
-});
-const principalBindingRowSchema = z
-    .object({
-    namespace_id: z.string().min(1),
-    actor_opaque_id: z.string().min(1),
-})
-    .strict();
+const memoConflictShellSchema = z.object({ ok: z.literal(false), error: z.literal("MEMO_CLIENT_ID_CONFLICT"), message: z.string().min(1) });
+const staleMemoShellSchema = z.object({ ok: z.literal(false), error: z.literal("MEMO_STALE_UPLOAD"), message: z.string().min(1) });
+const publicStudentLoginShellSchema = z.object({ ok: z.literal(true), data: z.object({ id: z.uuid() }).passthrough() });
+const principalBindingRowSchema = z.object({ namespace_id: z.string().min(1), actor_opaque_id: z.string().min(1) }).strict();
 const namespaceRowSchema = z.object({ namespace_id: z.string().min(1) }).strict();
 const authorityTableRowSchema = z.object({ name: z.string().min(1) }).strict();
-const durableMemoKeyRowSchema = z
-    .object({
-    client_id_hash: z.string().regex(/^[0-9a-f]{64}$/),
-    owner_key_hash: z.string().regex(/^[0-9a-f]{64}$/),
-    memo_id: z.string().nullable(),
-    memo_seq: z.number().int().positive(),
-    origin_erasure_seq: z.number().int().nonnegative(),
-    state: z.enum(["active", "deleted", "erased"]),
-})
-    .strict();
-const memoListShellSchema = z.object({
-    ok: z.literal(true),
-    data: memoListDataSchema,
-});
-const tagShellSchema = z.object({
-    ok: z.literal(true),
-    data: z.object({ tags: z.array(z.string()) }),
-});
-const deleteShellSchema = z.object({
-    ok: z.literal(true),
-    data: z.object({ id: z.string().min(1) }),
-});
-const shareShellSchema = z.object({
-    ok: z.literal(true),
-    data: memoShareStateSchema,
-});
-const sourceTargetShellSchema = z.object({
-    ok: z.literal(true),
-    data: memoSourceTargetSchema,
-});
-const sharedListShellSchema = z.object({
-    ok: z.literal(true),
-    data: z.object({
-        memos: z.array(sharedMemoSchema),
-        nextCursor: z.string().nullable(),
-    }),
-});
+const durableMemoKeyRowSchema = z.object({ client_id_hash: z.string().regex(/^[0-9a-f]{64}$/), owner_key_hash: z.string().regex(/^[0-9a-f]{64}$/), memo_id: z.string().nullable(), memo_seq: z.number().int().positive(), origin_erasure_seq: z.number().int().nonnegative(), state: z.enum(["active", "deleted", "erased"]) }).strict();
+const memoListShellSchema = z.object({ ok: z.literal(true), data: memoListDataSchema });
+const tagShellSchema = z.object({ ok: z.literal(true), data: z.object({ tags: z.array(z.string()) }) });
+const deleteShellSchema = z.object({ ok: z.literal(true), data: z.object({ id: z.string().min(1) }) });
+const shareShellSchema = z.object({ ok: z.literal(true), data: memoShareStateSchema });
+const sourceTargetShellSchema = z.object({ ok: z.literal(true), data: memoSourceTargetSchema });
+const sharedListShellSchema = z.object({ ok: z.literal(true), data: z.object({ memos: z.array(sharedMemoSchema), nextCursor: z.string().nullable() }) });
 function cookiePair(response) {
     const header = response.headers.get("set-cookie");
     if (header === null)
@@ -435,9 +380,9 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         expect(mediaOnly.memos).toEqual([]);
         const tags = tagShellSchema.parse(await json(await fixture.server.app.request("http://localhost/api/student/memos/tags", { headers: { cookie: fixture.firstStudent.cookie } }))).data.tags;
         expect(tags).toEqual(["疑问", "易错"]);
-        const forbiddenDelete = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(first.memo.id)}`, { method: "DELETE", headers: { cookie: fixture.secondStudent.cookie } });
+        const forbiddenDelete = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(first.memo.id)}`, { method: "DELETE", headers: { cookie: fixture.secondStudent.cookie, "sec-fetch-site": "same-origin" } });
         expect(forbiddenDelete.status).toBe(404);
-        const deletedResponse = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(first.memo.id)}`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie } });
+        const deletedResponse = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(first.memo.id)}`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie, "sec-fetch-site": "same-origin" } });
         expect(deletedResponse.status).toBe(200);
         expect(deleteShellSchema.parse(await json(deletedResponse)).data).toEqual({
             id: first.memo.id,
@@ -466,7 +411,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         const storedId = "legacy-memo-before-public-ids";
         db.prepare(`INSERT INTO host_memos (memo_id, namespace_id, owner_principal_id, content, tags_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`).run(storedId, namespaceId, student.id, "Legacy share", "[]", "2026-11-27T01:00:00.000Z");
-        const headers = { cookie: student.cookie };
+        const headers = { cookie: student.cookie, "sec-fetch-site": "same-origin" };
         const listed = await fixture.server.app.request("/api/student/memos", { headers });
         const [memo] = memoListShellSchema.parse(await json(listed)).data.memos;
         if (!memo)
@@ -538,7 +483,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         expect(hiddenShare.status).toBe(404);
         const revoked = await fixture.server.app.request(`${memoPath}/share`, {
             method: "DELETE",
-            headers: { cookie: fixture.firstStudent.cookie },
+            headers: { cookie: fixture.firstStudent.cookie, "sec-fetch-site": "same-origin" },
         });
         expect(revoked.status).toBe(200);
         expect(deleteShellSchema.parse(await json(revoked)).data).toEqual({
@@ -554,7 +499,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
             text: "Delete without resurrection",
             recordedAt: "2026-11-27T06:00:00.000Z",
         });
-        const deleted = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(created.memo.id)}`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie } });
+        const deleted = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(created.memo.id)}`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie, "sec-fetch-site": "same-origin" } });
         expect(deleted.status).toBe(200);
         const retried = await fixture.server.app.request("http://localhost/api/student/memos", {
             method: "POST",
@@ -589,7 +534,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         expect(second?.seq).toBe(2);
         if (first === undefined)
             throw new Error("Missing first legacy memo");
-        const deleted = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(first.id)}`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie } });
+        const deleted = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(first.id)}`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie, "sec-fetch-site": "same-origin" } });
         expect(deleted.status).toBe(200);
         const afterDelete = memoListShellSchema.parse(await json(await fixture.server.app.request("http://localhost/api/student/memos", { headers: { cookie: fixture.firstStudent.cookie } }))).data;
         expect(afterDelete.memos.find((memo) => memo.text === "Legacy second")?.seq).toBe(2);
@@ -778,7 +723,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         }))).data.memos;
         const listed = await listMemos();
         expect(listed).toHaveLength(1);
-        const deleted = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(listed[0].id)}`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie } });
+        const deleted = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(listed[0].id)}`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie, "sec-fetch-site": "same-origin" } });
         expect(deleted.status).toBe(200);
         expect(await listMemos()).toEqual([]);
         await restoreBackupZip(fixture, backupZip);
@@ -796,7 +741,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         });
         expect(created.memo.seq).toBe(1);
         const backupZip = await takeBackupZip(fixture);
-        const deleted = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(created.memo.id)}`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie } });
+        const deleted = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(created.memo.id)}`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie, "sec-fetch-site": "same-origin" } });
         expect(deleted.status).toBe(200);
         await restoreBackupZip(fixture, backupZip);
         const expectDeletedState = async () => {
@@ -896,7 +841,7 @@ describe("student memo routes", { timeout: 30_000 }, () => {
         if (revokedId === undefined || firstPage.nextCursor === null) {
             throw new Error("Expected a full first shared-memo page");
         }
-        const revoked = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(revokedId)}/share`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie } });
+        const revoked = await fixture.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(revokedId)}/share`, { method: "DELETE", headers: { cookie: fixture.firstStudent.cookie, "sec-fetch-site": "same-origin" } });
         expect(revoked.status).toBe(200);
         const secondPage = sharedListShellSchema.parse(await json(await fixture.server.app.request(`http://localhost/api/teacher/students/${encodeURIComponent(fixture.firstStudent.id)}/memos?cursor=${encodeURIComponent(firstPage.nextCursor)}`, { headers: { cookie: fixture.teacher.cookie } }))).data;
         const pagedIds = [

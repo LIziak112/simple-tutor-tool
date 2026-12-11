@@ -165,13 +165,13 @@ export function extractSocketRemoteAddress(c: { readonly env?: unknown }): strin
 }
 
 export function isTrustedProxyPeer(
-  remoteAddress: string | null,
+  remoteAddress: string | null | undefined,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
+  if (!remoteAddress) return false;
   const policy = buildTrustedProxyPolicy(env);
   if (!policy.enabled) return false;
-  const effectivePeer = remoteAddress ?? '127.0.0.1';
-  return policy.isTrusted(effectivePeer);
+  return policy.isTrusted(remoteAddress);
 }
 
 export function extractLoginClientIp(
@@ -179,15 +179,12 @@ export function extractLoginClientIp(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): string {
   const socketIp = extractSocketRemoteAddress(c);
-  const policy = buildTrustedProxyPolicy(env);
-
-  if (!policy.enabled) {
-    return socketIp ?? 'local';
+  if (!socketIp) {
+    return 'local';
   }
-
-  const effectivePeerIp = socketIp ?? '127.0.0.1';
-  if (!policy.isTrusted(effectivePeerIp)) {
-    return effectivePeerIp;
+  const policy = buildTrustedProxyPolicy(env);
+  if (!policy.enabled || !policy.isTrusted(socketIp)) {
+    return socketIp;
   }
 
   const rawForwarded = c.req.header('x-forwarded-for');

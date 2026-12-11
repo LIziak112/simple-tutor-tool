@@ -203,7 +203,7 @@ test('Formal Contract Verification: all QA-reported endpoints conform strictly t
     const inkList = await (await app.request('http://localhost/api/teacher/ink-profiles', { headers: { Cookie: tCookie } })).json();
     inkProfileListSchema.parse(inkList.data);
     assert.equal(inkList.data.profiles.length, 1);
-    const inkDel = await app.request(`http://localhost/api/teacher/ink-profiles/${inkProfile.id}`, { method: 'DELETE', headers: { Cookie: tCookie } });
+    const inkDel = await app.request(`http://localhost/api/teacher/ink-profiles/${inkProfile.id}`, { method: 'DELETE', headers: { Cookie: tCookie, 'sec-fetch-site': 'same-origin' } });
     assert.equal(inkDel.status, 200);
 
     // 4. Library Units (knowledge[], typeDistribution{})
@@ -322,7 +322,7 @@ $1 + 1 = ?$
     // Bodyless reset-password (no Content-Type header!) must return 200, not 415
     const bodylessReset = await app.request(`http://localhost/api/teacher/students/${stuId}/reset-password`, {
       method: 'POST',
-      headers: { Cookie: tCookie },
+      headers: { Cookie: tCookie, 'sec-fetch-site': 'same-origin' },
     });
     assert.equal(bodylessReset.status, 200);
 

@@ -838,4 +838,50 @@ describe('PR-8 Architectural Verification (IR-08a / IR-08b / IR-08c & BlockHost 
       target.remove();
     }
   });
+
+  it('PR-11b P1-3, P2-2 & P2-4: retryFailedWrites never clobbers newer strokes, persistToIdbAsync drops stale seq after flushSyncOnTeardown, and window online triggers recovery', async () => {
+    const idb = createFakeIndexedDbHarness();
+    vi.stubGlobal('indexedDB', idb.factory);
+    await inkDraftVault.ensureHydrated();
+
+    // P1-3: k1 & k2 fail initial write; while k1 retry is awaiting IDB, user draws newer stroke on k2
+    inkDraftVault.setFaultInjectorForTest(() => new Error('transient-idb-err'));
+    await inkDraftVault.write('k1', 'old1');
+    await inkDraftVault.write('k2', 'old2');
+    expect(inkDraftVault.getFailedWriteKeys()).toEqual(['k1', 'k2']);
+
+    inkDraftVault.setFaultInjectorForTest(null);
+    idb.setDelayPutCompletion(true);
+    const retryPromise = inkDraftVault.retryFailedWrites();
+    await new Promise((r) => setTimeout(r, 5));
+
+    // User writes new2 while k1 retry put is still in-flight
+    idb.setDelayPutCompletion(false);
+    await inkDraftVault.write('k2', 'new2_user_latest_stroke');
+    idb.flushDelayedPuts();
+    await retryPromise;
+    await inkDraftVault.drainVaultWrites();
+
+    expect(inkDraftVault.readSync('k2')).toBe('new2_user_latest_stroke');
+    expect(idb.kvRows.get('k2')?.value).toBe('new2_user_latest_stroke');
+
+    // P2-2: Same-tick write v1 (seq=1), write v2 (seq=2), then flushSyncOnTeardown commits seq=2 synchronously;
+    // neither async persistToIdbAsync may overwrite with v1_stale or execute redundant stale puts!
+    const putsBefore = idb.getPutTxCount();
+    const p1 = inkDraftVault.write('ink:teardown_q1', 'v1_stale');
+    const p2 = inkDraftVault.write('ink:teardown_q1', 'v2_latest');
+    expect(inkDraftVault.flushSyncOnTeardown('ink:teardown_')).toBe(1);
+    await Promise.all([p1, p2]);
+    await inkDraftVault.drainVaultWrites();
+    expect(idb.kvRows.get('ink:teardown_q1')?.value).toBe('v2_latest');
+    expect(idb.getPutTxCount() - putsBefore).toBe(1);
+
+    // P2-4: window 'online' event triggers retryFailedWrites() automatically
+    inkDraftVault.setFaultInjectorForTest(() => new Error('offline-idb-err'));
+    await inkDraftVault.write('k_online', 'recovered_on_reconnect');
+    expect(inkDraftVault.getFailedWriteKeys()).toContain('k_online');
+    inkDraftVault.setFaultInjectorForTest(null);
+    window.dispatchEvent(new Event('online'));
+    await waitFor(() => expect(idb.kvRows.get('k_online')?.value).toBe('recovered_on_reconnect'));
+  });
 });

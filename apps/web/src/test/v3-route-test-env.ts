@@ -121,6 +121,9 @@ export function installV3FetchStub(
       );
       new Headers(init?.headers).forEach((value, key) => headers.set(key, value));
       headers.set("cookie", cookie);
+      if (!headers.has("sec-fetch-site")) {
+        headers.set("sec-fetch-site", url.origin === "http://localhost" ? "same-origin" : "cross-site");
+      }
       return env.app.request(url.pathname + url.search, {
         ...init,
         headers,

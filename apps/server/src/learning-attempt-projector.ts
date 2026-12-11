@@ -27,9 +27,11 @@ import {
 } from '@tutor/contract';
 import {
   historicalSelfRevision,
+  isRunSummaryOnlyBlindNode,
   readAuthorizedReviewEvidence,
   releasedRunReviewer,
   reviewOfDelivery,
+  sanitizeProjectedViewForActor,
 } from './learning-review-projection.js';
 import { effectiveOrderingQuestion, isOrderingQuestion } from './ordering-review-policy.js';
 
@@ -77,6 +79,7 @@ export interface ProjectedAttemptNode {
   readonly answered: boolean;
   readonly outcome: ProjectedVerdictOutcome;
   readonly review: DeliveryReviewSummary | undefined;
+  readonly perNodeFeedbackBlind?: boolean | undefined;
 }
 
 export interface LearningAttemptProjectionInput {
@@ -124,8 +127,17 @@ export function projectLearningAttempt(
   const migrated = specId.startsWith('v2_frozen_');
 
   const requiredNodes: ProjectedAttemptNode[] = spec.nodes.flatMap((node) => {
-    const projected = view.nodes?.[node.nodeId];
-    if ((node.completionRole !== 'required' && node.completionRole !== 'conditional_required') || !projected?.active) return [];
+    const rawProjected = view.nodes?.[node.nodeId];
+    if ((node.completionRole !== 'required' && node.completionRole !== 'conditional_required') || !rawProjected?.active) return [];
+    const perNodeFeedbackBlind =
+      perspective === 'student' && isRunSummaryOnlyBlindNode(anchor, node, spec.defaultPolicies);
+    const projected: ProjectedNodeView =
+      perNodeFeedbackBlind && rawProjected.feedback !== undefined
+        ? (() => {
+            const { feedback: _omitted, ...redacted } = rawProjected;
+            return redacted;
+          })()
+        : rawProjected;
     let question: QuestionPublic | null;
     if (preparsedQuestions?.has(node.nodeId)) {
       question = preparsedQuestions.get(node.nodeId) ?? null;
@@ -141,14 +153,21 @@ export function projectLearningAttempt(
     }
     const delivery = selectEffectiveNodeDelivery(projected);
     const answered = isGradeableDelivery(delivery);
-    const outcome = outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']);
-    const review = verdicts !== undefined ? reviewOfDelivery(verdicts, delivery) : undefined;
-    return [{ nodeId: node.nodeId, projected, question, delivery, answered, outcome, review }];
+    const outcome = perNodeFeedbackBlind ? undefined : outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']);
+    const review = !perNodeFeedbackBlind && verdicts !== undefined ? reviewOfDelivery(verdicts, delivery) : undefined;
+    return [{ nodeId: node.nodeId, projected, question, delivery, answered, outcome, review, perNodeFeedbackBlind }];
   });
 
   const answeredNodes = requiredNodes.filter((node) => node.answered);
   const unansweredCount = requiredNodes.length - answeredNodes.length;
-  const unresolved = answeredNodes.filter((node) => node.outcome === undefined);
+  const unresolved = answeredNodes.filter((node) => !node.perNodeFeedbackBlind && node.outcome === undefined);
+  const blindAnsweredCount = answeredNodes.filter((node) => node.perNodeFeedbackBlind).length;
+  const blindPendingCount =
+    blindAnsweredCount === 0
+      ? 0
+      : summary === undefined
+        ? blindAnsweredCount
+        : Math.max(0, summary.breakdown.pendingEval - unresolved.length);
   const usesFrozenReview =
     migrated ||
     requiredNodes.some((node) => isOrderingQuestion(node.question) && node.question.gradingPolicy !== undefined);
@@ -156,7 +175,7 @@ export function projectLearningAttempt(
   const needsTeacherNodes = unresolved.filter((node) => node.question?.gradingPolicy !== 'reference_self');
 
   const awaitsAuthority = answeredNodes.some((node) => {
-    if (node.question?.gradingPolicy !== 'reference_self') return false;
+    if (node.perNodeFeedbackBlind || node.question?.gradingPolicy !== 'reference_self') return false;
     if (node.review !== undefined) {
       return node.review.teacherMark === null && node.review.autoCorrect === null;
     }
@@ -175,11 +194,14 @@ export function projectLearningAttempt(
   const submittedNodeCount = view.progress?.submittedNodes ?? answeredNodes.length;
 
   const released = settled && summary !== undefined;
+  const hasDisclosableNodeBreakdown =
+    requiredNodes.length === 0 || requiredNodes.some((node) => !node.perNodeFeedbackBlind);
   const answersReleased =
-    released ||
-    (!settled &&
-      summary !== undefined &&
-      Object.values(view.nodes ?? {}).some((node) => node.active && node.feedback !== undefined));
+    hasDisclosableNodeBreakdown &&
+    (released ||
+      (!settled &&
+        summary !== undefined &&
+        Object.values(view.nodes ?? {}).some((node) => node.active && node.feedback !== undefined)));
   const canDiscloseVerdicts = perspective === 'teacher' ? summary !== undefined : released;
 
   const hasFinal =
@@ -187,6 +209,7 @@ export function projectLearningAttempt(
     canDiscloseVerdicts &&
     requiredNodes.length > 0 &&
     unresolved.length === 0 &&
+    blindPendingCount === 0 &&
     !awaitsAuthority &&
     !hasPendingEval;
 
@@ -209,7 +232,7 @@ export function projectLearningAttempt(
     settled && canDiscloseVerdicts
       ? answeredNodes.filter((node) => node.outcome !== undefined && node.outcome !== 'correct').length
       : 0;
-  const pendingCount = settled ? needsTeacherNodes.length : 0;
+  const pendingCount = settled ? needsTeacherNodes.length + blindPendingCount : 0;
   const selfReviewPendingCount = settled ? needsSelfReview.length : 0;
   const score =
     hasFinal && totalQuestions > 0
@@ -275,10 +298,21 @@ export async function projectRunForActor(
 ): Promise<LearningAttemptProjectionResult> {
   const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, runId);
   if (!boot.ok) throw new Error(boot.error.message);
-  const { spec, publicItems, view } = boot.value;
+  const { spec, publicItems } = boot.value;
+  const view =
+    options.perspective === 'student'
+      ? await sanitizeProjectedViewForActor(handle, actor, runId, boot.value.view, spec)
+      : boot.value.view;
   const anchor = handle.app.kernel.engine.getRunAnchor(runId);
+  const hasDisclosableStudentNodes =
+    options.perspective === 'teacher' ||
+    spec.nodes.some((node) => {
+      if ((node.completionRole !== 'required' && node.completionRole !== 'conditional_required') || !view.nodes?.[node.nodeId]?.active) return false;
+      return !isRunSummaryOnlyBlindNode(anchor, node, spec.defaultPolicies);
+    });
   const canReadReleasedVerdicts =
-    options.perspective === 'teacher' || (options.settled && view.summary !== undefined);
+    hasDisclosableStudentNodes &&
+    (options.perspective === 'teacher' || (options.settled && view.summary !== undefined));
 
   const needsVerdictEvidence =
     canReadReleasedVerdicts &&
@@ -286,6 +320,7 @@ export async function projectRunForActor(
       (anchor?.specId ?? spec.specId).startsWith('v2_frozen_') ||
       spec.nodes.some((node) => {
         if ((node.completionRole !== 'required' && node.completionRole !== 'conditional_required') || !view.nodes?.[node.nodeId]?.active) return false;
+        if (options.perspective === 'student' && isRunSummaryOnlyBlindNode(anchor, node, spec.defaultPolicies)) return false;
         const ref = node.slots.find((slot) => slot.itemRef)?.itemRef;
         const item = ref
           ? publicItems.find((candidate) => candidate.itemId === ref.itemId && candidate.version === ref.version)
@@ -299,7 +334,20 @@ export async function projectRunForActor(
   if (needsVerdictEvidence) {
     const reviewer = options.perspective === 'teacher' ? actor : releasedRunReviewer(actor);
     const evidence = await readAuthorizedReviewEvidence(handle, reviewer, [runId]);
-    verdicts = evidence.verdictsByRun.get(runId) ?? [];
+    const rawVerdicts = evidence.verdictsByRun.get(runId) ?? [];
+    if (options.perspective === 'student') {
+      const blindDeliveryIds = new Set(
+        spec.nodes
+          .filter((node) => isRunSummaryOnlyBlindNode(anchor, node, spec.defaultPolicies))
+          .flatMap((node) => view.nodes?.[node.nodeId]?.attempts?.flatMap((a) => a.deliveries.map((d) => d.factId)) ?? []),
+      );
+      verdicts =
+        blindDeliveryIds.size === 0
+          ? rawVerdicts
+          : rawVerdicts.filter((v) => v.target.scope !== 'slot' || !blindDeliveryIds.has(v.target.deliveryId));
+    } else {
+      verdicts = rawVerdicts;
+    }
   }
 
   return projectLearningAttempt({

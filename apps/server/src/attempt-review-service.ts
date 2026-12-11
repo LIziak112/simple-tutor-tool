@@ -184,7 +184,7 @@ export class AttemptReviewService {
   private async run(actor: ActorContext, attemptId: string) {
     const found = (await this.learning(actor)).find(row => row.record.attemptId === attemptId);
     if (!found) return fail('NOT_FOUND', '学习记录不存在或无权访问。', 404);
-    if (!found.released || found.record.submittedAt === null) return fail('REVIEW_NOT_RELEASED', '请先交卷并等待成绩公布后复盘。', 409);
+    if (!found.released || !found.record.answersReleased || found.record.submittedAt === null) return fail('REVIEW_NOT_RELEASED', '请先交卷并等待成绩公布后复盘。', 409);
     return found;
   }
   private async context(actor: ActorContext, attemptId: string, purpose: string): Promise<AiAttemptReviewSnapshot> {

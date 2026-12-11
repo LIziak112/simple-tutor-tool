@@ -44,7 +44,7 @@ test('development backup and encrypted state retain their effective key across p
   let zip;
   try {
     const cookie = await login(processServer.url, 'setup');
-    const backup = await fetch(processServer.url + '/api/teacher/backup/download', { headers: { cookie } });
+    const backup = await fetch(processServer.url + '/api/teacher/backup/download', { headers: { cookie, 'sec-fetch-site': 'same-origin' } });
     assert.equal(backup.status, 200);
     zip = await backup.arrayBuffer();
   } finally { await processServer.close(); }
@@ -71,7 +71,7 @@ test('automatic backup size failure reports degraded backup without blocking an 
     assert.equal((await fetch(processServer.url + '/api/public/health')).status, 200);
     assert.match(processServer.stderr, /Automatic backup failed/);
     const cookie = await login(processServer.url, 'setup');
-    const response = await fetch(processServer.url + '/api/teacher/backup/download', { headers: { cookie } });
+    const response = await fetch(processServer.url + '/api/teacher/backup/download', { headers: { cookie, 'sec-fetch-site': 'same-origin' } });
     assert.equal(response.status, 413);
     assert.equal((await response.json()).error, 'BACKUP_TOO_LARGE');
   } finally { await processServer.close(); }

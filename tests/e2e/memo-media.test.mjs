@@ -129,11 +129,11 @@ describe('private memo media source routes', { timeout: 30_000 }, () => {
     };
     const files = () => existsSync(join(root, 'blobs', 'memos')) ? readdirSync(join(root, 'blobs', 'memos')) : [];
     const remove = async (id, account = alice) => {
-        const response = await server.app.request(`/api/student/memos/${id}`, { method: 'DELETE', headers: { cookie: account.cookie } });
+        const response = await server.app.request(`/api/student/memos/${id}`, { method: 'DELETE', headers: { cookie: account.cookie, 'sec-fetch-site': 'same-origin' } });
         expect(response.status).toBe(200);
     };
     const snapshot = async () => {
-        const response = await server.app.request('/api/teacher/backup/download', { headers: { cookie: owner.cookie } });
+        const response = await server.app.request('/api/teacher/backup/download', { headers: { cookie: owner.cookie, 'sec-fetch-site': 'same-origin' } });
         expect(response.status).toBe(200);
         return new Uint8Array(await response.arrayBuffer());
     };
@@ -204,7 +204,7 @@ describe('private memo media source routes', { timeout: 30_000 }, () => {
         const list = sharedResponse.parse(await (await server.app.request(`/api/teacher/students/${alice.id}/memos`, { headers: { cookie: owner.cookie } })).json()).data.memos;
         expect(list).toHaveLength(1);
         expect(list[0]).toMatchObject({ kind: 'image', media: { format: 'png', bytes: 68 } });
-        expect((await server.app.request(`/api/student/memos/${memo.id}/share`, { method: 'DELETE', headers: { cookie: alice.cookie } })).status).toBe(200);
+        expect((await server.app.request(`/api/student/memos/${memo.id}/share`, { method: 'DELETE', headers: { cookie: alice.cookie, 'sec-fetch-site': 'same-origin' } })).status).toBe(200);
         const revoked = await readShared(memo.id);
         expect(revoked.status).toBe(404);
         expect(revoked.headers.get('cache-control')).toContain('no-store');

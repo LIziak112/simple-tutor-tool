@@ -203,16 +203,26 @@ export async function saveNodeAnnotationOp(
       };
     }
     let parsed: unknown;
-    try {
-      parsed =
-        typeof res.text === 'function'
-          ? JSON.parse(await ctx.awaitWithSignal(res.text(), effectiveSignal))
-          : await ctx.awaitWithSignal(res.json(), effectiveSignal);
-    } catch {
-      return {
-        ok: false,
-        error: { code: fallbackCode, message: `Malformed JSON response (HTTP ${res.status}).`, retryable: transient || res.ok },
-      };
+    if (typeof res.text === 'function') {
+      const rawText = await ctx.awaitWithSignal(res.text(), effectiveSignal);
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return {
+          ok: false,
+          error: { code: fallbackCode, message: `Malformed JSON response (HTTP ${res.status}).`, retryable: transient || res.ok },
+        };
+      }
+    } else {
+      try {
+        parsed = await ctx.awaitWithSignal(res.json(), effectiveSignal);
+      } catch (parseOrAbortErr) {
+        if (effectiveSignal.aborted) throw parseOrAbortErr;
+        return {
+          ok: false,
+          error: { code: fallbackCode, message: `Malformed JSON response (HTTP ${res.status}).`, retryable: transient || res.ok },
+        };
+      }
     }
     if (isPlainRecord(parsed)) {
       const outcome = saveNodeAnnotationOutcomeSchema.safeParse(parsed['value']);

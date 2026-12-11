@@ -116,7 +116,7 @@ test('Original TeacherLayout & StudentLayout shell auth contracts run natively o
     // 6. Logout revokes sessions in SQLite
     const logoutT = await app.request('http://localhost/api/teacher/logout', {
       method: 'POST',
-      headers: { Cookie: teacherCookie },
+      headers: { Cookie: teacherCookie, 'sec-fetch-site': 'same-origin' },
     });
     assert.equal(logoutT.status, 200);
     const meTAfter = await app.request('http://localhost/api/teacher/me', {
@@ -126,7 +126,7 @@ test('Original TeacherLayout & StudentLayout shell auth contracts run natively o
 
     const logoutS = await app.request('http://localhost/api/student/logout', {
       method: 'POST',
-      headers: { Cookie: studentCookie },
+      headers: { Cookie: studentCookie, 'sec-fetch-site': 'same-origin' },
     });
     assert.equal(logoutS.status, 200);
     const meSAfter = await app.request('http://localhost/api/student/me', {
@@ -370,7 +370,7 @@ test('Legacy non-UUID student IDs work across roster and course member writes, r
 
   const resetLink = await app.request(`http://localhost/api/teacher/students/${pubStuId}/reset-link`, {
     method: 'POST',
-    headers: { Cookie: teacherCookie },
+    headers: { Cookie: teacherCookie, 'sec-fetch-site': 'same-origin' },
   });
   assert.equal(resetLink.status, 200);
   assert.match((await resetLink.json()).data.linkToken, /^stulnk_/);
@@ -406,7 +406,7 @@ test('Legacy non-UUID student IDs work across roster and course member writes, r
   // Bodyless POST still auto-generates random password
   const autoPw = await app.request(`http://localhost/api/teacher/students/${pubStuId}/reset-password`, {
     method: 'POST',
-    headers: { Cookie: teacherCookie },
+    headers: { Cookie: teacherCookie, 'sec-fetch-site': 'same-origin' },
   });
   assert.equal(autoPw.status, 200);
 
@@ -478,7 +478,7 @@ test('Legacy non-UUID student IDs work across roster and course member writes, r
 
   const delOuter = await app.request(`http://localhost/api/teacher/course-items/${outerSecId}`, {
     method: 'DELETE',
-    headers: { Cookie: teacherCookie },
+    headers: { Cookie: teacherCookie, 'sec-fetch-site': 'same-origin' },
   });
   assert.equal(delOuter.status, 200);
 
@@ -491,7 +491,7 @@ test('Legacy non-UUID student IDs work across roster and course member writes, r
   // Remove the non-UUID item via DELETE endpoint as well, then confirm catalog commands work without 404 COURSE_FOLDER_NOT_FOUND
   const delLegacyItem = await app.request('http://localhost/api/teacher/course-items/ci_v2_non_uuid', {
     method: 'DELETE',
-    headers: { Cookie: teacherCookie },
+    headers: { Cookie: teacherCookie, 'sec-fetch-site': 'same-origin' },
   });
   assert.equal(delLegacyItem.status, 200);
 

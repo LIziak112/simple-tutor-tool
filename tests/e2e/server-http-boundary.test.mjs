@@ -266,6 +266,23 @@ test('PR-1.2: root Fetch-Metadata CSRF guard & security headers block cross-site
   });
   assert.equal(bareUrlEncoded.status, 403);
 
+  // PR-11b P1-1: Layer 3 blocks bare-cookie GET /api/teacher/backup/download and bodyless POST /api/teacher/logout (no Origin/Sec-Fetch-Site/Content-Type/custom header)
+  const bareBackupGet = await f.server.app.request('http://localhost/api/teacher/backup/download', {
+    method: 'GET',
+    headers: { cookie: f.teacherCookie },
+  });
+  assert.equal(bareBackupGet.status, 403);
+
+  const bareBodylessLogout = await f.server.app.request('http://localhost/api/teacher/logout', {
+    method: 'POST',
+    headers: { cookie: f.teacherCookie },
+  });
+  assert.equal(bareBodylessLogout.status, 403);
+  const stillLoggedIn = await f.server.app.request('http://localhost/api/teacher/me', {
+    headers: { cookie: f.teacherCookie },
+  });
+  assert.equal(stillLoggedIn.status, 200);
+
   // Same-origin navigator.sendBeacon (POST with Origin + Sec-Fetch-Site: same-origin + text/plain) is allowed by CSRF (reaches route)
   const beaconRes = await f.server.app.request('http://localhost/api/teacher/courses', {
     method: 'POST',
@@ -437,6 +454,24 @@ test('PR-1.3: spoofed X-Real-Ip / X-Forwarded-For cannot bypass login lockout ov
     { remoteAddress: '127.0.0.1' },
   );
   assert.equal(otherClientSuccess.status, 201);
+
+  // PR-11b P2-1: When remoteAddress is null/missing under TRUST_PROXY=1, server fails closed to 'local' and ignores forged X-Forwarded-For
+  process.env.TRUST_PROXY = '1';
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    const nullSockRes = await f.server.app.fetch(
+      new Request('http://localhost/api/public/teacher/login', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-forwarded-for': `198.51.100.${100 + attempt}`,
+        },
+        body: JSON.stringify({ loginName: 'boundary_admin', password: 'wrong-password-null-sock' }),
+      }),
+      { remoteAddress: null },
+    );
+    assert.equal(nullSockRes.status, attempt < 5 ? 401 : 429, `null-socket attempt ${attempt}`);
+  }
+  delete process.env.TRUST_PROXY;
 
   // Advancing virtual clock by 10 minutes + 1 second unlocks `198.51.100.88`
   clock.advanceMs(10 * 60 * 1000 + 1000);

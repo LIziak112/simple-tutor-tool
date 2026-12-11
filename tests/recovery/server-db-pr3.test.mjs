@@ -164,7 +164,7 @@ test('PR3-1: steady-state requests execute 0 sqlite_master queries, 0 full-table
 
     const delRes = await f.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(createdMemo.id)}`, {
       method: 'DELETE',
-      headers: { cookie: studentCookie },
+      headers: { cookie: studentCookie, 'sec-fetch-site': 'same-origin' },
     });
     assert.equal(delRes.status, 200);
     assert.equal(pruneTagScans, 0, 'deleting a text memo with 0 media must skip host_memos media tag scans');
@@ -294,7 +294,7 @@ test('PR3-2: memo transient write failures release pending reservation for safe 
   // 5. Genuinely deleted memo reupload still returns 409 MEMO_STALE_UPLOAD
   const delRes = await f.server.app.request(`http://localhost/api/student/memos/${encodeURIComponent(textSaved.id)}`, {
     method: 'DELETE',
-    headers: { cookie: studentCookie },
+    headers: { cookie: studentCookie, 'sec-fetch-site': 'same-origin' },
   });
   assert.equal(delRes.status, 200);
   const deletedReupload = await f.server.app.request('http://localhost/api/student/memos', {

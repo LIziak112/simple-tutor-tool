@@ -764,25 +764,14 @@ test('Rule 20b adversarial CDN, cross-plane DEPS_BOUNDARY, Chinese block-comment
   }
 });
 
-test('F-07 dual-stack V3 handwriting ancestor parity: both Go oc-guard and Node check-deps guard all 19 containers including KernelAttemptHost, KernelAttemptWorkspace, and QuestionPillStrip', () => {
-  assert.equal(INK_ANCESTOR_FILES.length, 19, 'INK_ANCESTOR_FILES must cover all 19 handwriting ancestor containers');
+test('F-07 & PR-11b P2-3 dual-stack V3 handwriting ancestor parity: both Go oc-guard and Node check-deps guard all 21 containers, KernelRunPage/KernelAttemptHost subtrees, and CSS individual transforms', () => {
+  assert.equal(INK_ANCESTOR_FILES.length, 21, 'INK_ANCESTOR_FILES must cover all 21 handwriting ancestor containers');
 
   const cleanV3Tmp = makeTempRoot({
-    'apps/web/src/kernel/KernelAttemptHost.tsx': [
-      'export function KernelAttemptHost({ children }: { children: unknown }) {',
-      '  return <div data-slot="kernel-attempt-host">{children}</div>;',
-      '}',
-    ].join('\n'),
-    'apps/web/src/kernel/KernelAttemptWorkspace.tsx': [
-      'export function KernelAttemptWorkspace() {',
-      '  return <div className="flex min-w-0 flex-1 bg-card" />;',
-      '}',
-    ].join('\n'),
-    'apps/web/src/components/patterns/QuestionPillStrip.tsx': [
-      'export function QuestionPillStrip() {',
-      '  return <button type="button" className="min-h-11 border bg-card hover:opacity-90">1</button>;',
-      '}',
-    ].join('\n'),
+    'apps/web/src/kernel/KernelAttemptHost.tsx': 'export function KernelAttemptHost({ children }: { children: unknown }) {\n  return <div data-slot="kernel-attempt-host"><div>{children}</div><KernelRunPage /></div>;\n}',
+    'apps/web/src/portals/personal/PersonalLearningWorkspace.tsx': 'export function PersonalLearningWorkspace({ children }: { children: unknown }) {\n  return <section><div>{children}</div><KernelAttemptHost /></section>;\n}',
+    'apps/web/src/kernel/KernelLessonOutlineFrame.tsx': 'export function KernelLessonOutlineFrame({ children }: { children: unknown }) {\n  return <div className="flex min-w-0">{children}</div>;\n}',
+    'apps/web/src/components/patterns/QuestionPillStrip.tsx': 'export function QuestionPillStrip() {\n  return <button type="button" className="min-h-11 border bg-card hover:opacity-90">1</button>;\n}',
   });
   try {
     assertBothStacksPass(cleanV3Tmp);
@@ -793,26 +782,28 @@ test('F-07 dual-stack V3 handwriting ancestor parity: both Go oc-guard and Node 
   const badV3Tmp = makeTempRoot({
     'apps/web/src/kernel/KernelAttemptHost.tsx': [
       'export function KernelAttemptHost({ children }: { children: unknown }) {',
-      '  return <div className="contain-paint">{children}</div>;',
+      '  return <div style={{ scale: "1.02", translate: "0 4px", rotate: "1deg", perspective: "500px", willChange: "transform" }}><div>{children}</div><div className="contain-paint translate-x-2"><KernelRunPage /></div></div>;',
       '}',
     ].join('\n'),
-    'apps/web/src/kernel/KernelAttemptWorkspace.tsx': [
-      'export function KernelAttemptWorkspace() {',
-      '  return <div className="relative backdrop-blur-sm transform" />;',
-      '}',
-    ].join('\n'),
-    'apps/web/src/components/patterns/QuestionPillStrip.tsx': [
-      'export function QuestionPillStrip() {',
-      '  return <button type="button" className="border bg-card hover:brightness-95">1</button>;',
-      '}',
-    ].join('\n'),
+    'apps/web/src/portals/personal/PersonalLearningWorkspace.tsx': 'export function PersonalLearningWorkspace({ children }: { children: unknown }) {\n  return <div><div>{children}</div><div className="backdrop-blur-md"><KernelAttemptHost /></div></div>;\n}',
+    'apps/web/src/kernel/KernelLessonOutlineFrame.tsx': 'export function KernelLessonOutlineFrame({ children }: { children: unknown }) {\n  return <div className="perspective-distant">{children}</div>;\n}',
+    'apps/web/src/kernel/KernelAttemptWorkspace.tsx': 'export function KernelAttemptWorkspace() {\n  return <div className="relative backdrop-blur-sm transform" />;\n}',
+    'apps/web/src/components/patterns/QuestionPillStrip.tsx': 'export function QuestionPillStrip() {\n  return <button type="button" className="border bg-card hover:brightness-95">1</button>;\n}',
   });
   try {
     const { nodeRes, goRes } = assertBothStacksReject(badV3Tmp, [
       /apps\/web\/src\/components\/patterns\/QuestionPillStrip\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*hover:brightness-95/,
       /apps\/web\/src\/kernel\/KernelAttemptHost\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*contain-paint/,
+      /apps\/web\/src\/kernel\/KernelAttemptHost\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*translate-x-2/,
+      /apps\/web\/src\/kernel\/KernelAttemptHost\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*inline style property "scale"/,
+      /apps\/web\/src\/kernel\/KernelAttemptHost\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*inline style property "translate"/,
+      /apps\/web\/src\/kernel\/KernelAttemptHost\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*inline style property "rotate"/,
+      /apps\/web\/src\/kernel\/KernelAttemptHost\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*inline style property "perspective"/,
+      /apps\/web\/src\/kernel\/KernelAttemptHost\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*inline style property "willChange"/,
       /apps\/web\/src\/kernel\/KernelAttemptWorkspace\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*backdrop-blur-sm/,
       /apps\/web\/src\/kernel\/KernelAttemptWorkspace\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*transform/,
+      /apps\/web\/src\/portals\/personal\/PersonalLearningWorkspace\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*backdrop-blur-md/,
+      /apps\/web\/src\/kernel\/KernelLessonOutlineFrame\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*perspective-distant/,
     ]);
 
     const extractInkTraps = (stderr) =>

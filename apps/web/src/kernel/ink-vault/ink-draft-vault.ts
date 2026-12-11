@@ -76,9 +76,10 @@ export class InkDraftVault {
   private readonly sessionTouchedKeys = new Set<string>();
   private readonly dirtyPendingSyncFlush = new Map<string, string | null>();
   private readonly writeSeqByKey = new Map<string, number>();
+  private readonly persistedSeqByKey = new Map<string, number>();
   private writeSeq = 0;
   private readonly inFlightWrites = new Set<Promise<void>>();
-  private readonly failedWrites = new Map<string, string | null>();
+  private readonly failedWrites = new Map<string, { readonly value: string | null; readonly seq: number }>();
   private readonly externalListeners = new Set<VaultExternalChangeListener>();
   private hydrationPromise: Promise<void> | null = null;
   private hydrated = false;
@@ -98,10 +99,17 @@ export class InkDraftVault {
     window.addEventListener('pagehide', () => {
       this.flushSyncOnTeardown();
     });
+    window.addEventListener('online', () => {
+      if (this.hasFailedWrites()) {
+        void this.retryFailedWrites();
+      }
+    });
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') {
           this.flushSyncOnTeardown();
+        } else if (document.visibilityState === 'visible' && this.hasFailedWrites()) {
+          void this.retryFailedWrites();
         }
       });
     }
@@ -365,10 +373,38 @@ export class InkDraftVault {
         const injected = this.faultInjector?.(key, value);
         if (injected) throw injected;
 
+        if (
+          capturedEpoch !== this.epoch ||
+          this.writeSeqByKey.get(key) !== seq ||
+          (this.persistedSeqByKey.get(key) ?? 0) >= seq
+        ) {
+          if (
+            capturedEpoch === this.epoch &&
+            this.writeSeqByKey.get(key) === seq &&
+            (this.persistedSeqByKey.get(key) ?? 0) >= seq
+          ) {
+            this.dirtyPendingSyncFlush.delete(key);
+            this.failedWrites.delete(key);
+            options.onSuccess?.();
+          }
+          return capturedEpoch === this.epoch;
+        }
+
         const store = getBrowserOfflineStore();
         if (store) {
           const db = await store.getDatabase();
           if (capturedEpoch !== this.epoch) return false;
+          if (
+            this.writeSeqByKey.get(key) !== seq ||
+            (this.persistedSeqByKey.get(key) ?? 0) >= seq
+          ) {
+            if (this.writeSeqByKey.get(key) === seq && (this.persistedSeqByKey.get(key) ?? 0) >= seq) {
+              this.dirtyPendingSyncFlush.delete(key);
+              this.failedWrites.delete(key);
+              options.onSuccess?.();
+            }
+            return true;
+          }
           if (hasVaultKvTransactionSupport(db)) {
             const tx = db.transaction([STORE_VAULT_KV], 'readwrite');
             const kvStore = tx.objectStore(STORE_VAULT_KV);
@@ -378,6 +414,9 @@ export class InkDraftVault {
               kvStore.put({ key, value, updatedAt: Date.now() });
             }
             await idbTxDone(tx);
+            if (capturedEpoch === this.epoch && (this.persistedSeqByKey.get(key) ?? 0) < seq) {
+              this.persistedSeqByKey.set(key, seq);
+            }
           }
         }
 
@@ -389,7 +428,7 @@ export class InkDraftVault {
         return true;
       } catch (err) {
         if (capturedEpoch === this.epoch && this.writeSeqByKey.get(key) === seq && options.recordFailure) {
-          this.failedWrites.set(key, value);
+          this.failedWrites.set(key, { value, seq });
           options.onFailure?.(err);
         }
         if (options.rethrow) throw err;
@@ -476,22 +515,34 @@ export class InkDraftVault {
   async retryFailedWrites(entries?: ReadonlyMap<string, string>): Promise<boolean> {
     if (entries) {
       for (const [k, v] of entries) {
+        const seq = ++this.writeSeq;
+        this.sessionTouchedKeys.add(k);
         this.memoryMirror.set(k, v);
-        this.failedWrites.set(k, v);
+        this.writeSeqByKey.set(k, seq);
+        this.dirtyPendingSyncFlush.set(k, v);
+        this.failedWrites.set(k, { value: v, seq });
       }
     }
     if (this.failedWrites.size === 0) return true;
-    const snapshot = [...this.failedWrites.entries()];
+    const failedKeys = [...this.failedWrites.keys()];
     let allOk = true;
-    for (const [key, value] of snapshot) {
-      const seq = ++this.writeSeq;
-      this.writeSeqByKey.set(key, seq);
-      this.dirtyPendingSyncFlush.set(key, value);
-      const ok = await this.persistToIdbAsync(key, value, seq, this.epoch, {
+    for (const key of failedKeys) {
+      const failed = this.failedWrites.get(key);
+      if (!failed) continue;
+      const currentSeq = this.writeSeqByKey.get(key) ?? failed.seq;
+      if (currentSeq > failed.seq || (this.persistedSeqByKey.get(key) ?? 0) >= currentSeq) {
+        this.failedWrites.delete(key);
+        continue;
+      }
+      const latestValue = this.memoryMirror.has(key) ? (this.memoryMirror.get(key) ?? null) : null;
+      this.dirtyPendingSyncFlush.set(key, latestValue);
+      const ok = await this.persistToIdbAsync(key, latestValue, currentSeq, this.epoch, {
         recordFailure: true,
         rethrow: false,
       });
-      if (!ok) allOk = false;
+      if (!ok && this.writeSeqByKey.get(key) === currentSeq) {
+        allOk = false;
+      }
     }
     return allOk && this.failedWrites.size === 0;
   }
@@ -519,14 +570,18 @@ export class InkDraftVault {
       const tx = db.transaction([STORE_VAULT_KV], 'readwrite');
       const kvStore = tx.objectStore(STORE_VAULT_KV);
       let committedCount = 0;
-      for (const [key, value] of entries) {
+      const prevPersistedSeq = new Map<string, number | undefined>();
+      for (const [key, value, seq] of entries) {
+        if ((this.persistedSeqByKey.get(key) ?? 0) >= seq) continue;
         const injected = this.faultInjector?.(key, value);
         if (injected) throw injected;
+        prevPersistedSeq.set(key, this.persistedSeqByKey.get(key));
         if (value === null) {
           kvStore.delete(key);
         } else {
           kvStore.put({ key, value, updatedAt: Date.now() });
         }
+        this.persistedSeqByKey.set(key, seq);
         committedCount += 1;
       }
       for (const [key] of entries) {
@@ -545,16 +600,23 @@ export class InkDraftVault {
           .catch(() => {
             if (capturedEpoch !== this.epoch) return;
             for (const [key, val, seq] of entries) {
+              if (prevPersistedSeq.has(key) && this.persistedSeqByKey.get(key) === seq) {
+                const prior = prevPersistedSeq.get(key);
+                if (prior === undefined) this.persistedSeqByKey.delete(key);
+                else this.persistedSeqByKey.set(key, prior);
+              }
               if (this.writeSeqByKey.get(key) === seq) {
-                this.failedWrites.set(key, val);
+                this.failedWrites.set(key, { value: val, seq });
               }
             }
           }),
       );
       return committedCount;
     } catch {
-      for (const [key, val] of entries) {
-        this.failedWrites.set(key, val);
+      for (const [key, val, seq] of entries) {
+        if (this.writeSeqByKey.get(key) === seq) {
+          this.failedWrites.set(key, { value: val, seq });
+        }
       }
       return 0;
     }
@@ -569,6 +631,7 @@ export class InkDraftVault {
     this.sessionTouchedKeys.clear();
     this.dirtyPendingSyncFlush.clear();
     this.writeSeqByKey.clear();
+    this.persistedSeqByKey.clear();
     this.failedWrites.clear();
     this.hydrationPromise = null;
     this.hydrated = false;
@@ -619,6 +682,7 @@ export class InkDraftVault {
     this.sessionTouchedKeys.clear();
     this.dirtyPendingSyncFlush.clear();
     this.writeSeqByKey.clear();
+    this.persistedSeqByKey.clear();
     this.inFlightWrites.clear();
     this.failedWrites.clear();
     this.externalListeners.clear();

@@ -355,10 +355,10 @@ function hasSessionCookie(cookieHeader: string | null): boolean {
   );
 }
 
-function isSimpleFormContentType(contentTypeHeader: string | null): boolean {
-  if (!contentTypeHeader) return false;
+function isSimpleOrMissingContentType(contentTypeHeader: string | null): boolean {
+  if (!contentTypeHeader) return true;
   const essence = contentTypeHeader.split(';')[0]?.trim().toLowerCase() ?? '';
-  return SIMPLE_FORM_CONTENT_TYPES.has(essence);
+  return essence.length === 0 || SIMPLE_FORM_CONTENT_TYPES.has(essence);
 }
 
 function hasCustomClientHeader(headers: Headers): boolean {
@@ -454,10 +454,10 @@ export function checkCsrfRequest(
     };
   }
 
-  // Layer 3: Both `Origin` and `Sec-Fetch-Site` absent -> block cookie-authenticated simple/multipart browser-form payloads lacking custom headers.
+  // Layer 3: Both `Origin` and `Sec-Fetch-Site` absent -> block cookie-authenticated bodyless/missing-Content-Type and simple/multipart payloads lacking custom headers.
   if (
     hasSessionCookie(req.headers.get('cookie')) &&
-    isSimpleFormContentType(req.headers.get('content-type')) &&
+    isSimpleOrMissingContentType(req.headers.get('content-type')) &&
     !hasCustomClientHeader(req.headers)
   ) {
     return {

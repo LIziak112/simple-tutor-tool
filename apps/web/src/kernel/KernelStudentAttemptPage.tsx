@@ -316,7 +316,6 @@ export function KernelStudentAttemptPage() {
             onBeforeSubmit: () => {
               refreshAbortRef.current?.abort();
               refreshAbortRef.current = null;
-              syncPhaseRef.current = 'submitting';
               setError(null);
             },
             commitSubmit:

@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { effectiveOrderingQuestion } from './ordering-review-policy.js';
-import type { ActorContext, DirectDeliveryPayload, DeliveryPayload, ProjectedNodeView, RunId } from '@learning-kernel/core';
+import type { ActorContext, DirectDeliveryPayload, DeliveryPayload, ProjectedNodeView, RunId, VerdictFact } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   attemptQuestionPublicSchema,
@@ -23,7 +23,7 @@ import {
   selectEffectiveNodeDelivery,
 } from './learning-attempt-projector.js';
 import { frozenQuestionRevision, questionOriginsForRun, readLearningQuestionSources } from './learning-question-origin.js';
-import { readAuthorizedReviewEvidence, releasedRunReviewer } from './learning-review-projection.js';
+import { isClassTeacherActor, isRunSummaryOnlyBlindNode, readAuthorizedReviewEvidence, releasedRunReviewer, sanitizeProjectedViewForActor } from './learning-review-projection.js';
 import { readLearningFactsForRuns, readQuestionCorrection } from './host-question-learning.js';
 import { backfillLegacyPublicQuestionRubric } from './host-rubric-reviews.js';
 import { readSubmittedEvidence } from './host-submitted-evidence.js';
@@ -49,7 +49,8 @@ export async function readStudentLearning(
       if (result.error.code === 'UNAUTHORIZED' || !engine.getRunAnchor(anchor.runId)) continue;
       throw new Error(result.error.message);
     }
-    authorized.push({ anchor, bootstrap: result.value });
+    const sanitizedView = await sanitizeProjectedViewForActor(handle, actor, anchor.runId, result.value.view, result.value.spec);
+    authorized.push({ anchor, bootstrap: { ...result.value, view: sanitizedView } });
   }
   if (authorized.length === 0) return [];
   const anchors = authorized.map(({ anchor }) => anchor);
@@ -88,6 +89,7 @@ export async function readStudentLearning(
           )
         : null;
       preparsedQuestions.set(node.nodeId, question);
+      const perNodeFeedbackBlind = !isClassTeacherActor(actor) && isRunSummaryOnlyBlindNode(anchor, node, spec.defaultPolicies);
       const latest = selectEffectiveNodeDelivery(projected);
       const questionOrigin = questionOrigins.get(node.nodeId);
       return [{
@@ -100,14 +102,17 @@ export async function readStudentLearning(
         latest,
         materialRefs: node.materialRefs,
         learning: questionLearning(anchor.runId, node.nodeId),
-        outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']),
+        perNodeFeedbackBlind,
+        outcome: perNodeFeedbackBlind ? undefined : outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']),
       }];
     });
+    const hasDisclosableNode = nodes.some(n => !n.perNodeFeedbackBlind);
     const needsVerdictEvidence =
       origin.submitted_at !== null &&
       view.summary !== undefined &&
+      hasDisclosableNode &&
       (anchor.specId.startsWith('v2_frozen_') ||
-        nodes.some(n => n.question?.gradingPolicy === 'reference_self' && isGradeableDelivery(n.latest)));
+        nodes.some(n => !n.perNodeFeedbackBlind && n.question?.gradingPolicy === 'reference_self' && isGradeableDelivery(n.latest)));
     if (needsVerdictEvidence) releasedEvidenceRunIds.push(anchor.runId);
     preparedRuns.push({ anchor, bootstrap, origin, nodes, preparsedQuestions });
   }
@@ -115,7 +120,7 @@ export async function readStudentLearning(
   const verdictsByRun =
     releasedEvidenceRunIds.length > 0
       ? (await readAuthorizedReviewEvidence(handle, releasedRunReviewer(actor), releasedEvidenceRunIds)).verdictsByRun
-      : new Map();
+      : new Map<RunId, readonly VerdictFact[]>();
 
   const runs = [];
   for (const { anchor, bootstrap, origin, nodes, preparsedQuestions } of preparedRuns) {
@@ -144,7 +149,14 @@ export async function readStudentLearning(
       anchor,
       settled: submittedAt !== null,
       perspective: 'student',
-      verdicts: verdictsByRun.get(anchor.runId),
+      verdicts: (() => {
+        const rawVerdicts = verdictsByRun.get(anchor.runId);
+        if (!rawVerdicts) return undefined;
+        const blindDeliveryIds = new Set(
+          nodes.filter(n => n.perNodeFeedbackBlind).flatMap(n => n.projected.attempts?.flatMap(a => a.deliveries.map(d => d.factId)) ?? []),
+        );
+        return blindDeliveryIds.size === 0 ? rawVerdicts : rawVerdicts.filter(v => v.target.scope !== 'slot' || !blindDeliveryIds.has(v.target.deliveryId));
+      })(),
       preparsedQuestions,
     });
     const record = {
@@ -186,7 +198,7 @@ export function studentQuestionReviewFacts(db: Database.Database, namespaceId: s
     return [{
       nodeId: node.nodeId, questionKey: node.questionKey, questionNo: index + 1, stemMd: node.question.stemMd,
       studentFlag: node.learning.studentFlag, canFlag: run.record.status === 'draft' && !run.deadlinePassed,
-      canCorrect: run.released && isGradeableDelivery(node.latest), correction: readQuestionCorrection(db, scope),
+      canCorrect: run.released && !node.perNodeFeedbackBlind && isGradeableDelivery(node.latest), correction: readQuestionCorrection(db, scope),
     }];
   });
 }
@@ -238,7 +250,7 @@ export function studentWrongQuestions(runs: StudentLearning, filters: WrongQuest
   for (const run of runs) {
     if (!run.released) continue;
     for (const node of run.nodes) {
-      if (!node.question || !node.projected.active) continue;
+      if (!node.question || !node.projected.active || node.perNodeFeedbackBlind) continue;
       const rows = grouped.get(node.questionKey) ?? [];
       rows.push({ run, node });
       grouped.set(node.questionKey, rows);
@@ -361,7 +373,7 @@ export async function studentNotebookQuestion(
       sourceLabel: run.source.assignmentTitle ?? `${run.source.unitTitle} · 第 ${run.source.attemptNo} 次`, submittedAt: run.record.submittedAt,
       roundOrdinal: i + 1, questionVersion: null,
       question: node.question && node.revision ? attemptQuestionPublicSchema.parse({ ...node.question, questionRevisionId: node.revision }) : null,
-      release: run.released ? releasedAssets(node.projected) : null,
+      release: run.released && !node.perNodeFeedbackBlind ? releasedAssets(node.projected) : null,
       evidence: null,
       kernelEvidence: notebookKernelEvidenceSchema.parse({
         runId: run.record.runId,

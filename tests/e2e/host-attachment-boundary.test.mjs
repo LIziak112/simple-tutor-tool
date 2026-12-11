@@ -62,7 +62,7 @@ describe('attachment source-route request authorization boundaries', () => {
     const upload = (bytes = pdf, headers = { origin: ORIGIN }) => app.request('http://localhost/api/teacher/attachments', { method: 'POST', headers: { cookie, ...headers }, body: form(bytes) });
     const rows = () => z.object({ count: z.number() }).parse(db.prepare('SELECT COUNT(*) AS count FROM host_attachments').get()).count;
     const noWrite = () => { expect(rows()).toBe(0); expect(fs.readdirSync(path.join(root, 'blobs', 'attachments'))).toEqual([]); };
-    const logout = async () => { const response = await app.request('http://localhost/api/teacher/logout', { method: 'POST', headers: { cookie } }); expect(response.status).toBe(200); expect(sessionStore.findByToken(token, NOW)).toBeNull(); };
+    const logout = async () => { const response = await app.request('http://localhost/api/teacher/logout', { method: 'POST', headers: { cookie, 'sec-fetch-site': 'same-origin' } }); expect(response.status).toBe(200); expect(sessionStore.findByToken(token, NOW)).toBeNull(); };
     it('accepts same-origin and non-browser requests through the real parser and storage', async () => {
         expect((await upload()).status).toBe(201);
         expect((await upload(docx(), { 'x-portal': 'teacher' })).status).toBe(201);

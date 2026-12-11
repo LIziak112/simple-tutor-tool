@@ -340,7 +340,6 @@ export interface KernelDraftJournalController {
   readonly draftReceipt: DraftReceiptState; readonly retryDraftRead: () => void; readonly retryLocalDraftWrites: () => void;
   readonly failedDraftWrites: MutableRefObject<Map<string, string>>; readonly frozenInMemory: MutableRefObject<Map<NodeId, FrozenSubmissionJournal>>;
   readonly drainVaultWrites?: (() => Promise<void>) | undefined;
-  readonly flushVaultSyncOnTeardown?: (() => void) | undefined;
   readonly cloudDrafts: ReturnType<typeof useAnswerDrafts>;
   readonly prepareForPwaUpdate: () => Promise<void>;
   readonly changeInkDraft: (key: string, doc: KernelInkDoc) => void; readonly changeScalarDraft: (nodeId: NodeId, slot: SpecNodeSlot, value: string) => void;
@@ -584,7 +583,6 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
     dirtyInkKeys, dirtyInkKeysRef, clearNodeDirtyInk, draftReceipt,
     retryDraftRead: () => setDraftReadAttempt((a) => a + 1), retryLocalDraftWrites, failedDraftWrites, frozenInMemory,
     drainVaultWrites: () => inkDraftVault.drainVaultWrites(),
-    flushVaultSyncOnTeardown: () => { inkDraftVault.flushSyncOnTeardown('ownclass:formal-answer:v1:'); },
     cloudDrafts, prepareForPwaUpdate,
     changeInkDraft: (key, doc) => {
       const curInk = latestInkDraftsRef.current[key] ?? inkDrafts[key];

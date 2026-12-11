@@ -434,20 +434,34 @@ export class OwnClassKernelClient {
         };
       }
       let parsedJson: unknown;
-      try {
-        parsedJson =
-          typeof res.text === 'function'
-            ? JSON.parse(await awaitWithAbort(res.text(), effectiveSignal))
-            : await awaitWithAbort(res.json(), effectiveSignal);
-      } catch {
-        return {
-          ok: false,
-          error: {
-            code: fallbackCode,
-            message: `Malformed or truncated JSON body (HTTP ${res.status}).`,
-            retryable: transient || (res.status >= 200 && res.status < 300),
-          },
-        };
+      if (typeof res.text === 'function') {
+        const rawText = await awaitWithAbort(res.text(), effectiveSignal);
+        try {
+          parsedJson = JSON.parse(rawText);
+        } catch {
+          return {
+            ok: false,
+            error: {
+              code: fallbackCode,
+              message: `Malformed or truncated JSON body (HTTP ${res.status}).`,
+              retryable: transient || (res.status >= 200 && res.status < 300),
+            },
+          };
+        }
+      } else {
+        try {
+          parsedJson = await awaitWithAbort(res.json(), effectiveSignal);
+        } catch (parseOrAbortErr) {
+          if (effectiveSignal.aborted) throw parseOrAbortErr;
+          return {
+            ok: false,
+            error: {
+              code: fallbackCode,
+              message: `Malformed or truncated JSON body (HTTP ${res.status}).`,
+              retryable: transient || (res.status >= 200 && res.status < 300),
+            },
+          };
+        }
       }
       const envelope = parseRawResultEnvelope<KernelErrorCode | AdditionalErrorCode>(parsedJson, isAllowedErrorCode);
       if (!envelope) {
@@ -501,22 +515,6 @@ export class OwnClassKernelClient {
         },
       };
     }
-  }
-
-  requestValidated<T>(
-    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
-    path: string,
-    valueSchema: KernelValueSchema<T>,
-    options?: {
-      readonly body?: unknown;
-      readonly signal?: AbortSignal | undefined;
-      readonly timeoutMs?: number | undefined;
-    },
-  ): Promise<Result<T>> {
-    return this.request(method, path, options?.body, options?.signal, {
-      valueSchema,
-      timeoutMs: options?.timeoutMs,
-    });
   }
 
   publishDocument(

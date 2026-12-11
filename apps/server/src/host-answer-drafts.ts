@@ -1,3 +1,4 @@
+import { sanitizeProjectedViewForActor } from './learning-review-projection.js';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { computeJcsDigest, type ActorContext, type ArtifactRef, type CompiledSpec, type KernelCommand, type NodeSpec, type ProjectedView, type PublicContentItem, type RunAnchor, type RunId, type SlotId } from '@learning-kernel/core';
@@ -233,8 +234,13 @@ export function projectHistoricalGraceView(db: Database.Database, ns: string, bo
 export async function readHistoricalGraceView(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, runId: RunId) {
   const { engine } = handle.app.kernel;
   const anchor = engine.getRunAnchor(runId);
-  if (!anchor || anchor.learnerId !== actor.principalId || !isHistoricalTimedRun(db, anchor)) return engine.getView(actor, runId);
+  if (!anchor || anchor.learnerId !== actor.principalId || !isHistoricalTimedRun(db, anchor)) {
+    const raw = await engine.getView(actor, runId);
+    if (!raw.ok) return raw;
+    return { ok: true as const, value: await sanitizeProjectedViewForActor(handle, actor, runId, raw.value) };
+  }
   const boot = await engine.getAuthorizedRunBootstrap(actor, runId);
   if (!boot.ok) return boot;
-  return { ok: true as const, value: projectHistoricalGraceView(db, actor.namespaceId, boot.value) };
+  const graceView = projectHistoricalGraceView(db, actor.namespaceId, boot.value);
+  return { ok: true as const, value: await sanitizeProjectedViewForActor(handle, actor, runId, graceView, boot.value.spec) };
 }

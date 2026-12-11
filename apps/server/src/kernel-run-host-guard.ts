@@ -5,18 +5,14 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { z } from 'zod';
 import {
   KERNEL_ID_PATTERN,
-  mergePolicyBundle,
   type ActorContext,
   type ArtifactId,
-  type CompiledSpec,
   type CohortId,
   type HostAnchor,
   type KernelErrorCode,
   type NodeId,
   type OperationId,
   type PolicyBundle,
-  type ProjectedNodeView,
-  type ProjectedView,
   type RunId,
   type StartRunSpecInput,
 } from '@learning-kernel/core';
@@ -26,6 +22,9 @@ import { recordHostRunOrigin } from './attempt-settlement-coordinator.js';
 import type { CourseLearningService } from './course-learning-service.js';
 import { bindFrozenDraftInk, isHistoricalTimedRun, projectHistoricalGraceView } from './host-answer-drafts.js';
 import { inkArtifactRefSchema } from './host-submitted-evidence.js';
+import { isClassTeacherActor, sanitizeProjectedViewForActor } from './learning-review-projection.js';
+
+export { isClassTeacherActor, sanitizeProjectedViewForActor };
 import type { MultiKernelHostBundle } from './multikernel-coordinator.js';
 import type { WrongPracticeService } from './wrong-practice-service.js';
 
@@ -126,55 +125,11 @@ export function isValidArtifactId(raw: string): raw is ArtifactId {
   return /^[a-zA-Z0-9._-]{1,64}$/.test(raw) && !raw.includes('..');
 }
 
-export function isClassTeacherActor(actor: ActorContext): boolean {
-  return actor.hostMeta?.['role'] === 'teacher' && actor.hostMeta?.['accountKind'] !== 'personal';
-}
-
 export function isLibraryUnitSpec(db: Database.Database, namespaceId: string, specId: string): boolean {
   if (specId.startsWith('unit_')) return true;
   return Boolean(
     db.prepare('SELECT 1 FROM host_library_units WHERE namespace_id = ? AND spec_id = ? LIMIT 1').get(namespaceId, specId),
   );
-}
-
-/**
- * M2-06 view sanitizer: when the caller lacks class-teacher raw verdict privileges and a node's
- * effective policy sets `feedback.mode === 'run_summary_only' && feedback.allowPerNodeBreakdown === false`,
- * preserve run-level `summary` while stripping per-node `nodes[nodeId].feedback` (verdictFields, answer, solution).
- */
-export async function sanitizeProjectedViewForActor(
-  handle: RestartableOwnClassKernel,
-  actor: ActorContext,
-  runId: RunId,
-  view: ProjectedView,
-  knownSpec?: CompiledSpec,
-): Promise<ProjectedView> {
-  if (isClassTeacherActor(actor) || !view.nodes) return view;
-  if (!Object.values(view.nodes).some((n) => n.feedback !== undefined)) return view;
-  const anchor = handle.app.kernel.engine.getRunAnchor(runId);
-  if (!anchor) return view;
-  let spec = knownSpec;
-  if (!spec) {
-    const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, runId);
-    if (!boot.ok) return view;
-    spec = boot.value.spec;
-  }
-  let changed = false;
-  const nextNodes: Record<NodeId, ProjectedNodeView> = { ...view.nodes };
-  for (const nodeSpec of spec.nodes) {
-    const current = nextNodes[nodeSpec.nodeId];
-    if (!current || current.feedback === undefined) continue;
-    const effective = mergePolicyBundle(anchor.frozenPolicies, nodeSpec.policyOverrides);
-    if (
-      effective.feedback.mode === 'run_summary_only' &&
-      effective.feedback.allowPerNodeBreakdown === false
-    ) {
-      const { feedback: _omitted, ...redacted } = current;
-      nextNodes[nodeSpec.nodeId] = redacted;
-      changed = true;
-    }
-  }
-  return changed ? { ...view, nodes: nextNodes } : view;
 }
 
 type PortalAuthResolver = (c: { req: { header: (name: string) => string | undefined } }) =>

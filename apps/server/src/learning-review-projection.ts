@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import { mergePolicyBundle, type ActorContext, type CompiledSpec, type DeliveryFact, type FactId, type ObjectiveId, type ObservationFact, type ProjectedView, type PublicContentItem, type RunId, type SlotId, type VerdictFact, type VerdictOutcome } from '@learning-kernel/core';
+import { mergePolicyBundle, type ActorContext, type CompiledSpec, type DeliveryFact, type FactId, type NodeId, type NodeSpec, type ObjectiveId, type ObservationFact, type PolicyBundle, type ProjectedNodeView, type ProjectedView, type PublicContentItem, type RunAnchor, type RunId, type SlotId, type VerdictFact, type VerdictOutcome } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { orderingAnswersSchema, questionPublicSchema, releasedKernelReviewSchema, selfReviewRecordSchema, type QuestionAnswers, type TeacherMark } from '@tutor/contract';
 import { effectiveOrderingQuestion, frozenOrderingReview, isOrderingQuestion } from './ordering-review-policy.js';
@@ -105,6 +105,58 @@ export function historicalSelfRevision(grade: unknown): number | undefined {
   return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
+export function isClassTeacherActor(actor: ActorContext): boolean {
+  return actor.hostMeta?.['role'] === 'teacher' && actor.hostMeta?.['accountKind'] !== 'personal';
+}
+
+export function isRunSummaryOnlyBlindNode(
+  anchor: Pick<RunAnchor, 'frozenPolicies'> | undefined,
+  nodeSpec: Pick<NodeSpec, 'policyOverrides'>,
+  fallbackPolicies: PolicyBundle,
+): boolean {
+  const effective = mergePolicyBundle(anchor?.frozenPolicies ?? fallbackPolicies, nodeSpec.policyOverrides);
+  return (
+    effective.feedback.mode === 'run_summary_only' &&
+    effective.feedback.allowPerNodeBreakdown === false
+  );
+}
+
+/**
+ * M2-06 view sanitizer: when the caller lacks class-teacher raw verdict privileges and a node's
+ * effective policy sets `feedback.mode === 'run_summary_only' && feedback.allowPerNodeBreakdown === false`,
+ * preserve run-level `summary` while stripping per-node `nodes[nodeId].feedback` (verdictFields, answer, solution).
+ */
+export async function sanitizeProjectedViewForActor(
+  handle: RestartableOwnClassKernel,
+  actor: ActorContext,
+  runId: RunId,
+  view: ProjectedView,
+  knownSpec?: CompiledSpec,
+): Promise<ProjectedView> {
+  if (isClassTeacherActor(actor) || !view.nodes) return view;
+  if (!Object.values(view.nodes).some((n) => n.feedback !== undefined)) return view;
+  const anchor = handle.app.kernel.engine.getRunAnchor(runId);
+  if (!anchor) return view;
+  let spec = knownSpec;
+  if (!spec) {
+    const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, runId);
+    if (!boot.ok) return view;
+    spec = boot.value.spec;
+  }
+  let changed = false;
+  const nextNodes: Record<NodeId, ProjectedNodeView> = { ...view.nodes };
+  for (const nodeSpec of spec.nodes) {
+    const current = nextNodes[nodeSpec.nodeId];
+    if (!current || current.feedback === undefined) continue;
+    if (isRunSummaryOnlyBlindNode(anchor, nodeSpec, spec.defaultPolicies)) {
+      const { feedback: _omitted, ...redacted } = current;
+      nextNodes[nodeSpec.nodeId] = redacted;
+      changed = true;
+    }
+  }
+  return changed ? { ...view, nodes: nextNodes } : view;
+}
+
 export function releasedRunReviewer(learner: ActorContext): ActorContext {
   return {
     namespaceId: learner.namespaceId,
@@ -121,9 +173,11 @@ export async function readReleasedPracticeGrades(
   boot: { spec: CompiledSpec; view: ProjectedView; publicItems: readonly PublicContentItem[] },
 ) {
   const runId = boot.view.runId;
+  const anchor = handle.app.kernel.engine.getRunAnchor(runId);
   const { verdictsByRun } = await readAuthorizedReviewEvidence(handle, releasedRunReviewer(learner), [runId]);
   const verdicts = verdictsByRun.get(runId) ?? [];
   return boot.spec.nodes.flatMap(node => {
+    if (!isClassTeacherActor(learner) && isRunSummaryOnlyBlindNode(anchor, node, boot.spec.defaultPolicies)) return [];
     const view = boot.view.nodes?.[node.nodeId];
     if (node.completionRole !== 'required' || !view?.active) return [];
     // Formal wrong practice uses a single delivery attempt. Read its automatic lane separately
@@ -149,11 +203,8 @@ export async function readReleasedHistoricalReview(
   const orderingEnabled = frozenOrderingReview(anchor);
   const historical = boot.spec.specId.startsWith('v2_frozen_');
   const outcomes = boot.spec.nodes.flatMap(node => {
-    if (anchor) {
-      const effective = mergePolicyBundle(anchor.frozenPolicies, node.policyOverrides);
-      if (effective.feedback.mode === 'run_summary_only' && effective.feedback.allowPerNodeBreakdown === false) {
-        return [];
-      }
+    if (!isClassTeacherActor(learner) && isRunSummaryOnlyBlindNode(anchor, node, boot.spec.defaultPolicies)) {
+      return [];
     }
     const view = boot.view.nodes?.[node.nodeId];
     const delivery = view?.attempts?.flatMap(a => a.deliveries).at(-1);
@@ -219,6 +270,7 @@ export async function readTeacherManualVerdictState(
   const out: Record<string, TeacherSlotManualState> = {};
 
   for (const node of boot.spec.nodes) {
+    if (!isClassTeacherActor(actor) && isRunSummaryOnlyBlindNode(anchor, node, boot.spec.defaultPolicies)) continue;
     const projectedNode = boot.view.nodes?.[node.nodeId];
     const deliveries = projectedNode?.attempts?.at(-1)?.deliveries ?? [];
     const latestBySlot = new Map<SlotId, DeliveryFact['factId']>();

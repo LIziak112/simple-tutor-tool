@@ -14,7 +14,7 @@ import {
   selectEffectiveNodeDelivery,
 } from './learning-attempt-projector.js';
 import { frozenQuestionRevision, questionOriginsForRun, readLearningQuestionSources, type LearningQuestionOrigin } from './learning-question-origin.js';
-import { readAuthorizedReviewEvidence, releasedRunReviewer, reviewOfDelivery } from './learning-review-projection.js';
+import { isClassTeacherActor, isRunSummaryOnlyBlindNode, readAuthorizedReviewEvidence, releasedRunReviewer, reviewOfDelivery, sanitizeProjectedViewForActor } from './learning-review-projection.js';
 import { effectiveOrderingQuestion } from './ordering-review-policy.js';
 
 const originSchema = z.object({
@@ -320,7 +320,8 @@ export async function projectNamespaceRuns(
       if (result.error.code === 'UNAUTHORIZED' || !engine.getRunAnchor(anchor.runId)) continue;
       throw new Error(result.error.message);
     }
-    authorized.push({ anchor, bootstrap: result.value });
+    const sanitizedView = await sanitizeProjectedViewForActor(handle, actor, anchor.runId, result.value.view, result.value.spec);
+    authorized.push({ anchor, bootstrap: { ...result.value, view: sanitizedView } });
   }
   if (authorized.length === 0) {
     return { attempts: [], pendingMarks: [], wrongQuestions: [] };
@@ -348,7 +349,8 @@ export async function projectNamespaceRuns(
     .filter(({ anchor, bootstrap }) => {
       if (!unauthorizedRuns.has(anchor.runId)) return false;
       const origin = origins.get(anchor.runId);
-      return origin !== undefined && origin.submitted_at !== null && bootstrap.view.summary !== undefined;
+      if (origin === undefined || origin.submitted_at === null || bootstrap.view.summary === undefined) return false;
+      return isClassTeacherActor(actor) || bootstrap.spec.nodes.some(node => !isRunSummaryOnlyBlindNode(anchor, node, bootstrap.spec.defaultPolicies));
     })
     .map(({ anchor }) => anchor.runId);
   if (releasedFallbackRunIds.length > 0) {
@@ -363,7 +365,7 @@ export async function projectNamespaceRuns(
     WHERE namespace_id=? AND student_id IN (SELECT value FROM json_each(?))`)
     .all(actor.namespaceId, JSON.stringify([...new Set(anchors.map(anchor => anchor.learnerId))])));
   const names = new Map(students.map(s => [s.student_id, s.display_name]));
-  const perspective = actor.hostMeta?.['role'] === 'teacher' ? 'teacher' : 'student';
+  const perspective = isClassTeacherActor(actor) ? 'teacher' : 'student';
   const attempts: ProjectedAttemptRow[] = [];
   const pendingMarks: ProjectedPendingMark[] = [];
   const wrongQuestions: ProjectedWrongQuestion[] = [];
@@ -371,7 +373,19 @@ export async function projectNamespaceRuns(
   for (const { anchor, bootstrap } of filteredAuthorized) {
     if (!engine.getRunAnchor(anchor.runId)) continue;
     const { spec, view, publicItems } = bootstrap;
-    const verdicts = verdictsByRun.get(anchor.runId) ?? [];
+    const rawVerdicts = verdictsByRun.get(anchor.runId) ?? [];
+    const verdicts = isClassTeacherActor(actor)
+      ? rawVerdicts
+      : (() => {
+          const blindDeliveryIds = new Set(
+            spec.nodes
+              .filter(node => isRunSummaryOnlyBlindNode(anchor, node, spec.defaultPolicies))
+              .flatMap(node => view.nodes?.[node.nodeId]?.attempts?.flatMap(a => a.deliveries.map(d => d.factId)) ?? []),
+          );
+          return blindDeliveryIds.size === 0
+            ? rawVerdicts
+            : rawVerdicts.filter(v => v.target.scope !== 'slot' || !blindDeliveryIds.has(v.target.deliveryId));
+        })();
     const origin = origins.get(anchor.runId);
     const source: TeacherAttemptSource = origin
       ? {

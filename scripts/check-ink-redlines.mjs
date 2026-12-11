@@ -24,6 +24,8 @@ export const INK_ANCESTOR_FILES = [
   'apps/web/src/kernel/BlockHost.tsx',
   'apps/web/src/kernel/ToolMountHost.tsx',
   'apps/web/src/kernel/KernelTeacherGradingWorkspace.tsx',
+  'apps/web/src/portals/personal/PersonalLearningWorkspace.tsx',
+  'apps/web/src/kernel/KernelLessonOutlineFrame.tsx',
 ];
 
 function stripCommentsPreserveLines(src) {
@@ -95,7 +97,12 @@ function scanOpeningJsxTag(clean, openPos, afterNamePos) {
 export function maskNonAncestorJsxSubtrees(clean) {
   const childrenLocs = [...clean.matchAll(/\{\s*children\s*\}/g)].map((m) => [m.index, m.index + m[0].length]);
   if (childrenLocs.length === 0) return clean;
-  const containsChildren = (start, end) => childrenLocs.some(([s, e]) => s >= start && e <= end);
+  const hostAnchorLocs = [...clean.matchAll(/<(?:KernelRunPage|KernelAttemptHost)\b/g)].map((m) => [
+    m.index,
+    m.index + m[0].length,
+  ]);
+  const anchorLocs = hostAnchorLocs.length > 0 ? [...childrenLocs, ...hostAnchorLocs] : childrenLocs;
+  const containsAnchor = (start, end) => anchorLocs.some(([s, e]) => s >= start && e <= end);
 
   const stack = [];
   const nonAncestorSpans = [];
@@ -125,7 +132,7 @@ export function maskNonAncestorJsxSubtrees(clean) {
         if (matchIdx >= 0) {
           const entry = stack[matchIdx];
           stack.length = matchIdx;
-          if (!containsChildren(entry.openStart, closeEnd)) {
+          if (!containsAnchor(entry.openStart, closeEnd)) {
             nonAncestorSpans.push([entry.openStart, closeEnd]);
           }
         }
@@ -145,7 +152,11 @@ export function maskNonAncestorJsxSubtrees(clean) {
       const tagName = clean.slice(i + 1, j);
       const tagRes = scanOpeningJsxTag(clean, i, j);
       if (tagRes) {
-        if (tagRes.selfClosing) nonAncestorSpans.push([i, tagRes.closePos]);
+        if (tagRes.selfClosing) {
+          if (tagName !== 'KernelRunPage' && tagName !== 'KernelAttemptHost') {
+            nonAncestorSpans.push([i, tagRes.closePos]);
+          }
+        }
         else stack.push({ tagName, openStart: i });
         i = tagRes.closePos;
         continue;
@@ -201,7 +212,10 @@ export function classifyForbiddenTailwindToken(rawToken) {
     ) {
       return prop;
     }
-    return prop === 'will-change' && /(transform|filter|contain)/.test(val) ? 'will-change' : null;
+    return prop === 'will-change' &&
+      /(transform|translate|scale|rotate|perspective|filter|backdrop-filter|contain)/.test(val)
+      ? 'will-change'
+      : null;
   }
 
   if (
@@ -211,6 +225,7 @@ export function classifyForbiddenTailwindToken(rawToken) {
     (core.startsWith('translate-') && core !== 'translate-none') ||
     (core.startsWith('scale-') && core !== 'scale-none') ||
     (core.startsWith('rotate-') && core !== 'rotate-none') ||
+    (core.startsWith('perspective-') && core !== 'perspective-none') ||
     core.startsWith('skew-') ||
     core === 'will-change-transform'
   ) {
@@ -269,6 +284,47 @@ export function classifyForbiddenTailwindToken(rawToken) {
   return null;
 }
 
+function readStyleValueSlice(line, startIdx) {
+  let k = startIdx;
+  let parenDepth = 0;
+  while (k < line.length) {
+    const ch = line[k];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      k = skipQuotedSpan(line, k);
+      continue;
+    }
+    if (ch === '(') parenDepth += 1;
+    else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
+    else if (parenDepth === 0 && (ch === ',' || ch === '}')) break;
+    k += 1;
+  }
+  return line.slice(startIdx, k);
+}
+
+function isForbiddenStylePropValue(prop, rawVal) {
+  const trimmed = rawVal.trim();
+  const isQuoted =
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith('`') && trimmed.endsWith('`')));
+  const unquoted = (isQuoted ? trimmed.slice(1, -1) : trimmed).trim().toLowerCase();
+  if (prop === 'willChange' || prop === 'will-change') {
+    if (isQuoted) {
+      return /(transform|translate|scale|rotate|perspective|filter|backdrop-filter|contain)/.test(unquoted);
+    }
+    return unquoted !== '' && unquoted !== 'auto' && unquoted !== 'none';
+  }
+  return unquoted !== 'none';
+}
+
+const INLINE_STYLE_KEY_RE =
+  /\b(transform|translate|scale|rotate|perspective|filter|backdropFilter|WebkitBackdropFilter|contain|willChange)\s*:/g;
+const QUOTED_STYLE_KEY_RE =
+  /['"](transform|translate|scale|rotate|perspective|filter|backdrop-filter|-webkit-backdrop-filter|contain|will-change)['"]\s*:/g;
+const DOM_STYLE_ASSIGN_RE =
+  /\.style\s*\.\s*(transform|translate|scale|rotate|perspective|filter|backdropFilter|WebkitBackdropFilter|contain|willChange)\s*=/g;
+
 function scanAncestorTsx(relPath, rawSource) {
   const clean = stripCommentsPreserveLines(rawSource);
   const masked = maskNonAncestorJsxSubtrees(clean);
@@ -285,6 +341,7 @@ function scanAncestorTsx(relPath, rawSource) {
       if (ch === '"' || ch === "'" || ch === '`') {
         const endQuote = skipQuotedSpan(line, i);
         const lit = line.slice(i + 1, endQuote > i + 1 && line[endQuote - 1] === ch ? endQuote - 1 : endQuote);
+        nonStr += ' '.repeat(endQuote - i);
         i = endQuote;
         for (const tok of lit.trim().split(/\s+/).filter(Boolean)) {
           const kind = classifyForbiddenTailwindToken(tok);
@@ -294,7 +351,6 @@ function scanAncestorTsx(relPath, rawSource) {
             );
           }
         }
-        nonStr += ' ';
         continue;
       }
       nonStr += ch;
@@ -302,17 +358,19 @@ function scanAncestorTsx(relPath, rawSource) {
     }
 
     if (nonStr.includes(':')) {
-      for (const m of nonStr.matchAll(/\b(transform|filter|backdropFilter|WebkitBackdropFilter|contain)\s*:\s*([^,}\n]+)/g)) {
-        const val = m[2].trim().replace(/^['"]|['"]$/g, '');
-        if (val.toLowerCase() !== 'none') {
+      for (const m of nonStr.matchAll(INLINE_STYLE_KEY_RE)) {
+        const rawVal = readStyleValueSlice(line, m.index + m[0].length);
+        if (isForbiddenStylePropValue(m[1], rawVal)) {
           violations.push(
             `${relPath}:${lineNo} [INK_ANCESTOR_COORDINATE_TRAP] Forbidden inline style property "${m[1]}" on PaperPresentation ancestor chain.`,
           );
         }
       }
-      for (const m of line.matchAll(/['"](transform|filter|backdrop-filter|-webkit-backdrop-filter|contain)['"]\s*:\s*([^,}\n]+)/g)) {
-        const val = m[2].trim().replace(/^['"]|['"]$/g, '');
-        if (val.toLowerCase() !== 'none') {
+    }
+    if (line.includes(':')) {
+      for (const m of line.matchAll(QUOTED_STYLE_KEY_RE)) {
+        const rawVal = readStyleValueSlice(line, m.index + m[0].length);
+        if (isForbiddenStylePropValue(m[1], rawVal)) {
           violations.push(
             `${relPath}:${lineNo} [INK_ANCESTOR_COORDINATE_TRAP] Forbidden style property "${m[1]}" on PaperPresentation ancestor chain.`,
           );
@@ -320,8 +378,7 @@ function scanAncestorTsx(relPath, rawSource) {
       }
     }
     if (nonStr.includes('.style')) {
-      const domAssign = nonStr.match(/\.style\s*\.\s*(transform|filter|backdropFilter|WebkitBackdropFilter|contain)\s*=/);
-      if (domAssign) {
+      for (const domAssign of nonStr.matchAll(DOM_STYLE_ASSIGN_RE)) {
         violations.push(
           `${relPath}:${lineNo} [INK_ANCESTOR_COORDINATE_TRAP] Forbidden imperative .style.${domAssign[1]} mutation on PaperPresentation ancestor chain.`,
         );

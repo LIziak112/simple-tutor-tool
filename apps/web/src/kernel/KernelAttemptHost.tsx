@@ -23,6 +23,7 @@ import {
   orchestrateFinalDraftSeal,
   orchestratePreSubmitDraftFlush,
 } from './attempt-session-adapter.js';
+import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import { AttemptSubmitConfirmDialog } from './KernelAttemptBottomBar.js';
 import {
   KernelRunPage,
@@ -112,6 +113,7 @@ export function KernelAttemptHost({
     setConfirmInspection(null);
     setInPlaceCommitted((prev) => (prev?.runId === runId ? prev : null));
     return () => {
+      inkDraftVault.flushSyncOnTeardown();
       ac.abort();
       if (hostAbortRef.current === ac) {
         hostAbortRef.current = null;
@@ -126,7 +128,15 @@ export function KernelAttemptHost({
   useEffect(() => {
     if (effectiveReadOnly) {
       setConfirmInspection(null);
+      return;
     }
+    const handlePageHide = () => {
+      inkDraftVault.flushSyncOnTeardown();
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+    };
   }, [effectiveReadOnly]);
 
   const handleDraftBridgeChange = useCallback(
@@ -145,13 +155,13 @@ export function KernelAttemptHost({
       const signal = hostAbortRef.current?.signal;
       if (!signal || signal.aborted) return false;
 
-      currentAdapter.onBeforeSubmit?.();
       submittingLockRef.current = true;
       setSubmitting(true);
       setHostError(null);
 
       try {
         const activeBridge = draftBridgeRef.current;
+        adapterRef.current.onBeforeSubmit?.();
         const sealed = await orchestrateFinalDraftSeal(activeBridge);
         if (!sealed || signal.aborted || activeRunIdRef.current !== capturedRunId) {
           return false;
@@ -208,10 +218,10 @@ export function KernelAttemptHost({
       const signal = hostAbortRef.current?.signal;
       if (!signal || signal.aborted) return false;
 
-      currentAdapter.onBeforeSubmit?.();
       submittingLockRef.current = true;
       setSubmitting(true);
       setHostError(null);
+      currentAdapter.onBeforeSubmit?.();
 
       let needsConfirm: AttemptPostFlushInspection | null = null;
       try {

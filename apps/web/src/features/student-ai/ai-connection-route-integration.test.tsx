@@ -171,7 +171,7 @@ describe("v3 真实路由联调（学生连接设置）", { timeout: 30_000 }, (
 
     const deletedResponse = await env.app.request(
       `/api/student/ai/connections/${created.connection.id}`,
-      { method: "DELETE", headers: { cookie } },
+      { method: "DELETE", headers: { cookie, "sec-fetch-site": "same-origin" } },
     );
     expect(deletedResponse.status).toBe(200);
     expect(

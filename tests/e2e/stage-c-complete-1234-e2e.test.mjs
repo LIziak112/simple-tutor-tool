@@ -341,7 +341,7 @@ test('Stage C Items 1+2+3+4 Complete E2E & Security Regressions', async () => {
     const sAtts = await (await app.request(`http://localhost/api/student/courses/${courseId}/attachments`, { headers: { Cookie: s1Cookie } })).json();
     assert.equal(sAtts.data.attachments.length, 1);
 
-    const delAtt = await app.request(`http://localhost/api/teacher/attachments/${attId}`, { method: 'DELETE', headers: { Cookie: tCookie } });
+    const delAtt = await app.request(`http://localhost/api/teacher/attachments/${attId}`, { method: 'DELETE', headers: { Cookie: tCookie, 'sec-fetch-site': 'same-origin' } });
     assert.equal(delAtt.status, 200);
 
     // CSV Export with formula-injection neutralization (=CMD|calc -> '=CMD|calc)

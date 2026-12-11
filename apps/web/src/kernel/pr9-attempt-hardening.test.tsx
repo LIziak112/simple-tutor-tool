@@ -15,7 +15,8 @@ import {
   type RunBootstrapData,
 } from '@ownclass/web-sdk';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import { KernelStudentAttemptPage } from './KernelStudentAttemptPage.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import MemoInkSheet from '@/features/memos/MemoInkSheet';
 import { installVitePreloadErrorHandler } from '@/lib/vite-preload-guard';
@@ -744,5 +745,175 @@ describe('PR-9 Attempt Hardening Empirical Suite', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: '取消' }));
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('PR-11b P1-4: OwnClassKernelClient treats stalled HTTP 409/400 response body stream timeout as retryable: true on executeCommand and saveNodeAnnotation', async () => {
+    const slowBodyFetch = async () =>
+      ({
+        status: 409,
+        ok: false,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: () => new Promise<string>((r) => setTimeout(() => r('{}'), 500)),
+      }) as unknown as Response;
+
+    const client = new OwnClassKernelClient({
+      baseUrl: 'http://localhost:8787',
+      fetchImpl: slowBodyFetch,
+      requestTimeoutMs: 35,
+      commandTimeoutMs: 35,
+    });
+
+    const cmdRes = await client.executeCommand('run_timeout' as RunId, {
+      kind: 'submit_delivery',
+      runId: 'run_timeout' as RunId,
+      nodeId: 'q_1' as NodeId,
+      operationId: 'op_timeout_1' as never,
+      attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+      entries: [{ slotId: 'response' as SlotId, payload: { kind: 'scalar', value: '42' } }],
+    });
+    expect(cmdRes.ok).toBe(false);
+    if (!cmdRes.ok) expect(cmdRes.error.retryable).toBe(true);
+
+    const annRes = await client.saveNodeAnnotation({
+      runId: 'run_timeout' as RunId,
+      nodeId: 'q_1' as NodeId,
+      expectedRevision: 0,
+      mutationId: 'mut_timeout_1',
+      draft: { strokes: [] } as never,
+    });
+    expect(annRes.ok).toBe(false);
+    if (!annRes.ok) expect(annRes.error.retryable).toBe(true);
+  });
+
+  it('PR-11b P1-2 & P2-4: cancelling AttemptSubmitConfirmDialog never deadlocks wrong-practice syncPhaseRef, and pagehide flushes InkDraftVault', async () => {
+    const attemptId = '11111111-1111-4111-8111-111111111111';
+    const wRunId = 'run_wrong_pr11b';
+    const now = '2026-11-27T12:00:00Z';
+    let wrongPracticeGetCount = 0;
+    let commandPostCount = 0;
+    let seq = 1;
+    const answered = new Set<string>(['q_1']);
+    const flushSpy = vi.spyOn(inkDraftVault, 'flushSyncOnTeardown');
+
+    const makeView = (): ProjectedView => {
+      const nodes: Record<string, ProjectedNodeView> = {};
+      for (const nid of ['q_1', 'q_2']) {
+        const done = answered.has(nid);
+        nodes[nid] = {
+          nodeId: nid as NodeId,
+          active: true,
+          unlocked: true,
+          completed: done,
+          hasPendingEval: false,
+          attemptCount: done ? 1 : 0,
+          canStartNewAttempt: true,
+          allowedCommands: ['submit_delivery'],
+          attempts: done
+            ? [{
+                attemptId: `att_${nid}` as never,
+                sequence: 1,
+                deliveries: [{
+                  envelopeVersion: 1, payloadVersion: 1, kind: 'delivery',
+                  factId: `fact_${nid}` as never, runSeq: seq, runId: wRunId as RunId,
+                  operationId: `op_${nid}` as never, payloadHash: ('sha256:jcs-v1:' + 'b'.repeat(64)) as never,
+                  actorOpaqueId: 'stu_1' as never, actorKind: 'human', recordedAt: now,
+                  nodeId: nid as NodeId, attemptId: `att_${nid}` as never, isPostReveal: false,
+                  entries: [{ slotId: 'response' as SlotId, payload: { kind: 'scalar', value: '42' } }],
+                }],
+              }]
+            : [],
+        };
+      }
+      return {
+        runId: wRunId as RunId, runCompleted: false, deadlinePassed: false, policyRevision: 1, deadlineRevision: 1,
+        projectionVersion: { restoreIncarnation: 1, runSeq: seq, policyRevision: 1, deadlineRevision: 1, authContextEpoch: 1 },
+        progress: { totalRequiredNodes: 2, submittedNodes: answered.size, explicitBlankNodes: 0, unansweredNodes: 2 - answered.size },
+        nodes,
+      };
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith(`/api/student/attempts/${attemptId}/context`)) {
+        return Response.json({
+          ok: true,
+          data: {
+            sourceType: 'wrong', courseId: null, courseName: null, assignmentId: null, assignmentTitle: null,
+            unitId: null, unitTitle: null, attemptNo: 1, attemptId, runId: wRunId, status: 'draft',
+            score: null, pendingCount: 0, answersReleased: false, startedAt: now, submittedAt: null,
+          },
+        });
+      }
+      if (url.endsWith(`/api/student/wrong-practice/${wRunId}`) && method === 'GET') {
+        wrongPracticeGetCount += 1;
+        return Response.json({
+          ok: true,
+          data: {
+            attemptId, runId: wRunId, attemptNo: 1, submittedAt: null, feedbackMode: 'per_question',
+            allowPerQuestionFeedback: true, allowedActions: { submit: true, redo: false }, view: makeView(),
+          },
+        });
+      }
+      if (url.endsWith(`/api/kernel/runs/${wRunId}/bootstrap`)) {
+        return Response.json({
+          ok: true,
+          value: {
+            runId: wRunId, namespaceId: 'ns_1', principalId: 'stu_1',
+            spec: {
+              specId: 'spec_1', version: '1',
+              nodes: [
+                { nodeId: 'q_1', materialRefs: [], slots: [{ slotId: 'response', itemRef: { itemId: 'item_1', version: '1' }, acceptKinds: ['scalar'] }] },
+                { nodeId: 'q_2', materialRefs: [], slots: [{ slotId: 'response', itemRef: { itemId: 'item_2', version: '1' }, acceptKinds: ['scalar'] }] },
+              ],
+            },
+            publicItems: [
+              { schemaVersion: 1, namespaceId: 'ns_1', itemId: 'item_1', version: '1', kind: 'ownclass.question.fill', visibility: 'public', createdAt: now, publicPayload: { questionType: 'fill', stemMd: 'Q1' } },
+              { schemaVersion: 1, namespaceId: 'ns_1', itemId: 'item_2', version: '1', kind: 'ownclass.question.fill', visibility: 'public', createdAt: now, publicPayload: { questionType: 'fill', stemMd: 'Q2' } },
+            ],
+            initialView: makeView(),
+          },
+        });
+      }
+      if (url.includes('/answer-drafts/')) {
+        return Response.json({ ok: true, data: method === 'PUT' ? { revision: 1, value: '99' } : { revision: 0, value: null } });
+      }
+      if (url.endsWith(`/api/kernel/runs/${wRunId}/commands`) && method === 'POST') {
+        commandPostCount += 1;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { nodeId?: string };
+        if (body.nodeId) answered.add(body.nodeId);
+        seq += 1;
+        return Response.json({ ok: true, value: { fact: { factId: `fact_${seq}` }, view: makeView() } });
+      }
+      if (url.endsWith('/api/kernel/telemetry')) return Response.json({ ok: true, value: { acceptedCount: 1 } });
+      return Response.json({ ok: true, data: {} });
+    }));
+
+    const view = render(
+      <MemoryRouter initialEntries={[`/s/attempts/${attemptId}`]}>
+        <Routes>
+          <Route path="/s/attempts/:attemptId" element={<KernelStudentAttemptPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const submitBtn = await screen.findByRole('button', { name: '交卷' });
+    expect(wrongPracticeGetCount).toBe(1);
+
+    fireEvent.click(submitBtn);
+    fireEvent.click(await screen.findByRole('button', { name: '返回检查' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    const inputs = await screen.findAllByPlaceholderText(/填写(填空|最终)答案/);
+    fireEvent.change(inputs[inputs.length - 1]!, { target: { value: '99' } });
+    const submitNodeBtns = await screen.findAllByRole('button', { name: /^(提交本题|保存修改)$/ });
+    fireEvent.click(submitNodeBtns[submitNodeBtns.length - 1]!);
+
+    await waitFor(() => expect(commandPostCount).toBe(1));
+    await waitFor(() => expect(wrongPracticeGetCount).toBe(2));
+
+    window.dispatchEvent(new Event('pagehide'));
+    expect(flushSpy).toHaveBeenCalled();
+    view.unmount();
   });
 });
