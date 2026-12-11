@@ -510,6 +510,20 @@ test('Check 6: workspace RegExp aliases run real cross-package vitest related (1
   const pDocsDsl = planChangedVerification(['docs/dsl/规范.md']);
   assert.equal(pDocsDsl.runVitest && pDocsDsl.vitestScope === 'packages', true);
 
+  const pPublicIconLoaded = planChangedVerification(['apps/web/public/icons/apple-touch-icon.png'], {
+    rootExternalGlobs: extGlobs.rootGlobs,
+    webExternalGlobs: extGlobs.webGlobs,
+  });
+  assert.equal(
+    pPublicIconLoaded.runVitest && pPublicIconLoaded.vitestScope === 'web' && pPublicIconLoaded.externalHit,
+    true,
+  );
+  const pPublicIconFallback = planChangedVerification(['apps/web/public/icons/apple-touch-icon.png']);
+  assert.equal(
+    pPublicIconFallback.runVitest && pPublicIconFallback.vitestScope === 'web' && pPublicIconFallback.externalHit,
+    true,
+  );
+
   const pProdWeb = planChangedVerification(['apps/server/src/production-web.ts']);
   assert.equal(pProdWeb.browserAffected, true);
 

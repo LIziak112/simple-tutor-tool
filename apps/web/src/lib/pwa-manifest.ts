@@ -10,12 +10,13 @@ import { BRAND_NAME, BRAND_TAGLINE } from "./brand.ts";
  * - start_url/scope 用根路径 "/"（origin 相对）：同一份 dist 先部署在 http://公网IP
  *   后迁移到 https://域名，manifest 均按当前 origin 解析，无需按 PUBLIC_URL 重构建；
  *   是否注册 SW 由运行时 /api/public/config 的 pwaEnabled 判断（§5.10），与 manifest 无关；
- * - 图标为占位自绘图（scripts/generate-icons.mjs 生成，学士帽风格与 favicon 一致），
- *   正式图标待用户提供后替换 public/icons/ 并重跑生成脚本。
+ * - 默认主题色与背景色统一对齐日光纸墨主色 `#F2F1EE`（与 index.html 首屏 meta theme-color
+ *   及 LIGHT_THEME_SPEC.metaThemeColor 同源）；
+ * - 图标由 scripts/generate-icons.mjs 确定性光栅化生成（皇家钴蓝底 + 暖象牙学士帽 + 琥珀金流苏）。
  */
 
-/** 主题色：与现有 favicon / Tailwind primary（indigo-600）一致 */
-export const PWA_THEME_COLOR = "#4f46e5";
+/** 默认主题色：与日光纸墨壳层底色（LIGHT_THEME_SPEC.metaThemeColor / index.html）一致 */
+export const PWA_THEME_COLOR = "#F2F1EE";
 
 /**
  * vite-plugin-pwa 的 manifest 字段（透传给 web app manifest）。
@@ -43,7 +44,7 @@ export const pwaManifest: PwaManifest = {
   display: "standalone",
   orientation: "any",
   theme_color: PWA_THEME_COLOR,
-  background_color: "#ffffff",
+  background_color: "#F2F1EE",
   icons: [
     {
       src: "/icons/icon-192.png",

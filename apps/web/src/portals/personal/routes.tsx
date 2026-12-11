@@ -31,6 +31,7 @@ const TeacherKernelRunPage = lazy(() =>
 /** 个人门户（`/p/*`）业务路由：复用学习端与管理端共享子路由，认证页统一收口至顶层 `LoginShellLayout` */
 export const personalRoutes = (
   <>
+    <Route path="/p" element={<Navigate to="/p/learn/home" replace />} />
     <Route
       path="/p/learn"
       element={

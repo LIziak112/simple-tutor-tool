@@ -19,7 +19,12 @@ const FALLBACK_ROOT_EXTERNAL_GLOBS = [
   'tests/harness/**',
   'apps/server/src/db/**',
 ];
-const FALLBACK_WEB_EXTERNAL_GLOBS = ['samples/**', 'apps/web/index.html', 'apps/web/src/styles/**'];
+const FALLBACK_WEB_EXTERNAL_GLOBS = [
+  'samples/**',
+  'apps/web/index.html',
+  'apps/web/public/**',
+  'apps/web/src/styles/**',
+];
 const PURE_DOC_FILES = new Set(['AGENTS.md', 'README.md', '运维控制台使用说明.md']);
 const ROOT_INFRA_FILES = new Set(['package.json', 'package-lock.json', 'tsconfig.base.json']);
 

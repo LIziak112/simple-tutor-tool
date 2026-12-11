@@ -19,6 +19,7 @@ export const WEB_EXTERNAL_RERUN_GLOBS = [
   '../../scripts/migrate-*.mjs',
   '../../tests/harness/**',
   'index.html',
+  'public/**',
   'src/styles/**',
 ];
 

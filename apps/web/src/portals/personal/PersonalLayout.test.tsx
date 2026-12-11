@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PendingMarkCard, PersonalSessionData } from "@tutor/contract";
 import { useEffect, useState } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { useStudentWorkspace } from "@/features/student/student-workspace-layout";
 import { useSettingsNavigation } from "@/features/teacher-settings/settings-navigation";
 import { ApiError } from "@/lib/api-response";
@@ -21,6 +21,7 @@ import {
 } from "@/test/render-with-portal";
 import { createPortalRoutes } from "../routes";
 import PersonalLayout from "./PersonalLayout";
+import { personalRoutes } from "./routes";
 
 vi.mock("@/features/student/use-learner-bindings", () => ({
   useLearnerBindings: vi.fn(),
@@ -28,6 +29,11 @@ vi.mock("@/features/student/use-learner-bindings", () => ({
 vi.mock("@/features/ink/use-ink-profiles", () => ({
   useBindInkProfiles: vi.fn(),
 }));
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 function makePendingStub(index: number): PendingMarkCard {
   return {
     sourceType: "course",
@@ -108,14 +114,29 @@ function LoginDestination() {
     </>
   );
 }
-function setup(entry = "/p/learn/home", unauthorized = false, pendingTotal = 0) {
+function LocationProbe() {
+  const location = useLocation();
+  return (
+    <output data-testid="current-location">
+      {location.pathname + location.search + location.hash}
+    </output>
+  );
+}
+function createMockClients(unauthorized = false, pendingTotal = 0) {
   const check = vi.fn(async () => (unauthorized ? null : pair));
   const logout = vi.fn(async () => ({ paired: true }));
   const teacherToken = vi.fn();
-  const pendingMarks = vi.fn(async () => ({ marks: Array.from({ length: pendingTotal }, (_, i) => makePendingStub(i + 1)) }));
+  const pendingMarks = vi.fn(async () => ({
+    marks: Array.from({ length: pendingTotal }, (_, i) =>
+      makePendingStub(i + 1),
+    ),
+  }));
   const clients = {
     ...testClientServices,
-    fetchStudentMe: vi.fn(async () => pair.student),
+    fetchStudentMe: vi.fn(async () => {
+      if (unauthorized) throw new ApiError("UNAUTHORIZED", "请登录", 401);
+      return pair.student;
+    }),
     fetchTeacherMe: vi.fn(async () => {
       if (unauthorized) throw new ApiError("UNAUTHORIZED", "请登录", 401);
       return pair.teacher;
@@ -130,6 +151,11 @@ function setup(entry = "/p/learn/home", unauthorized = false, pendingTotal = 0) 
       unreadReplyCount: 4,
     })),
   };
+  return { clients, check, logout, teacherToken, pendingMarks };
+}
+function setup(entry = "/p/learn/home", unauthorized = false, pendingTotal = 0) {
+  const { clients, check, logout, teacherToken, pendingMarks } =
+    createMockClients(unauthorized, pendingTotal);
   function Host() {
     const location = useLocation();
     const management = location.pathname.startsWith("/p/manage");
@@ -180,6 +206,66 @@ function setup(entry = "/p/learn/home", unauthorized = false, pendingTotal = 0) 
   );
   return { check, logout, teacherToken, pendingMarks };
 }
+
+function setupRealPersonalRoutes(entry: string, unauthorized: boolean) {
+  const { clients } = createMockClients(unauthorized, 0);
+  vi.stubGlobal("fetch", async () =>
+    Response.json({
+      ok: true,
+      data: {
+        items: [],
+        courses: [],
+        lectures: [],
+        records: [],
+        questions: [],
+      },
+    }),
+  );
+  function Host() {
+    const location = useLocation();
+    const management = location.pathname.startsWith("/p/manage");
+    return (
+      <TestPortalProvider
+        runtime={createTestRuntime({
+          portal: "personal",
+          view: management ? "management" : "learning",
+          subject: unauthorized
+            ? null
+            : {
+                type: management ? "teacher" : "student",
+                id: management ? "t" : "s",
+              },
+          accountKind: "personal",
+          clients,
+          routes: createPortalRoutes("personal"),
+        })}
+      >
+        <LocationProbe />
+        <Routes>
+          {personalRoutes}
+          <Route path="/p/login" element={<LoginDestination />} />
+        </Routes>
+      </TestPortalProvider>
+    );
+  }
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({
+          defaultOptions: {
+            queries: { retry: false },
+            mutations: { retry: false },
+          },
+        })
+      }
+    >
+      <MemoryRouter initialEntries={[entry]}>
+        <Host />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
 it("独立个人壳裁剪班级入口，切换前核验双会话，不显示教师导航", async () => {
   const { check } = setup();
   const learn = await screen.findByRole("navigation", { name: "个人学习导航" });
@@ -340,4 +426,19 @@ it("个人管理连接AI只给配对学习指路，不读取教师token", async 
   fireEvent.click(button);
   await screen.findByText("个人学习内容");
   expect(teacherToken).not.toHaveBeenCalled();
+});
+
+it("未登录访问个人门户根路径 /p 经真实守卫重定向到 /p/login?returnTo=%2Fp%2Flearn%2Fhome", async () => {
+  setupRealPersonalRoutes("/p", true);
+  expect(await screen.findByTestId("login-path")).toHaveTextContent(
+    "/p/login?returnTo=%2Fp%2Flearn%2Fhome",
+  );
+});
+
+it("已登录个人双会话访问根路径 /p 自动跳转至 /p/learn/home 并挂载个人学习导航", async () => {
+  setupRealPersonalRoutes("/p", false);
+  await screen.findByRole("navigation", { name: "个人学习导航" });
+  expect(screen.getByTestId("current-location")).toHaveTextContent(
+    "/p/learn/home",
+  );
 });
