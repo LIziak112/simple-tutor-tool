@@ -253,7 +253,7 @@ export function UnifiedAppShell({
                     <Button
                       variant="outline"
                       size="icon"
-                      className="md:hidden"
+                      className="min-h-10 min-w-10 pointer-coarse:min-h-11 pointer-coarse:min-w-11 md:hidden"
                       aria-label="打开导航"
                     >
                       <Menu aria-hidden className="size-4" />

@@ -1,11 +1,18 @@
 import { useCallback, useSyncExternalStore } from "react";
 
 /**
- * 全站视口断点 `matchMedia` 订阅单源（讲义阅读页与统一壳层共享，SSR/无 matchMedia 环境安全回退 false）。
+ * 全站视口断点 `matchMedia` 订阅单源（讲义阅读页、主从工作台与统一壳层共享，SSR/无 matchMedia 环境安全回退 false）。
+ * 四端分级对齐原型规范：
+ * - 桌面宽屏：`>= 1181px`
+ * - iPad 横屏紧凑轨：`901px..1180px`
+ * - iPad 竖屏 / 窄工作台：`<= 900px`
+ * - 手机视口：`<= 767px`
  */
 const DESKTOP_QUERY = "(min-width: 1024px)";
 const MOBILE_QUERY = "(max-width: 767px)";
 const TABLET_RAIL_QUERY = "(min-width: 768px) and (max-width: 1279px)";
+const COMPACT_RAIL_QUERY = "(min-width: 901px) and (max-width: 1180px)";
+const NARROW_WORKBENCH_QUERY = "(max-width: 900px)";
 
 function getServerFalse(): boolean {
   return false;
@@ -53,4 +60,14 @@ export function useMobileViewport(): boolean {
 /** 是否平板紧凑导航轨视口（`768px..1279px`） */
 export function useTabletViewport(): boolean {
   return useMediaQuery(TABLET_RAIL_QUERY);
+}
+
+/** 是否 iPad 横屏紧凑轨视口（`901px..1180px`） */
+export function useCompactRailViewport(): boolean {
+  return useMediaQuery(COMPACT_RAIL_QUERY);
+}
+
+/** 是否窄工作台视口（`<=900px`，主从分栏与批改舱自动切为单列/上下堆叠） */
+export function useNarrowWorkbenchViewport(): boolean {
+  return useMediaQuery(NARROW_WORKBENCH_QUERY);
 }
