@@ -33,8 +33,16 @@ export interface QuestionPillStripProps {
 }
 
 function resolvePillTone(status: QuestionPillStatus, current: boolean): string {
+  const isDone =
+    status === "answered" ||
+    status === "submitted" ||
+    status === "correct" ||
+    status === "incorrect";
+  if (current && isDone) {
+    return "border-[var(--accent-brand,var(--primary))] bg-[var(--accent-brand,var(--primary))] font-semibold text-[var(--accent-brand-fg,var(--primary-foreground))] ring-2 ring-[var(--status-warning-fg)] ring-offset-2 ring-offset-card shadow-2xs";
+  }
   if (current) {
-    return "border-primary bg-primary font-semibold text-primary-foreground shadow-2xs";
+    return "border-[var(--accent-brand,var(--primary))] bg-[var(--accent-brand,var(--primary))] font-semibold text-[var(--accent-brand-fg,var(--primary-foreground))] shadow-2xs";
   }
   switch (status) {
     case "correct":
@@ -45,7 +53,7 @@ function resolvePillTone(status: QuestionPillStatus, current: boolean): string {
       return "border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] font-medium text-[var(--status-warning-fg)]";
     case "submitted":
     case "answered":
-      return "border-[var(--border-strong)] bg-card font-semibold text-foreground hover:bg-[var(--surface-hover)]";
+      return "border-[var(--accent-brand-border,var(--border-strong))] bg-[var(--accent-brand-soft,var(--card))] font-semibold text-[var(--accent-brand,var(--foreground))] hover:opacity-90";
     case "partial":
       return "border-[var(--border-control)] bg-[var(--surface-subtle)] font-medium text-foreground hover:bg-[var(--surface-hover)]";
     case "empty":
@@ -131,6 +139,8 @@ export function QuestionPillStrip({
               href={item.href}
               aria-label={item.ariaLabel}
               aria-current={current ? "location" : undefined}
+              data-current={current ? "true" : "false"}
+              data-status={item.status}
               onClick={(_event: MouseEvent<HTMLAnchorElement>) => {
                 onSelect?.(item.id);
               }}
@@ -148,6 +158,8 @@ export function QuestionPillStrip({
             disabled={item.disabled}
             aria-label={item.ariaLabel}
             aria-current={current ? "location" : undefined}
+            data-current={current ? "true" : "false"}
+            data-status={item.status}
             onClick={() => onSelect?.(item.id)}
             className={pillClass}
           >
