@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { readCourseItemParentsKv } from './host-stagec-kv.js';
 import { z } from 'zod';
 import type { ActorContext, Clock } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
@@ -96,8 +97,7 @@ export class ContentImportService {
     if (!course) return;
     const db = this.getDb();
     if (!db.prepare('SELECT 1 FROM host_courses WHERE namespace_id=? AND course_id=?').get(actor.namespaceId, course.id)) fail('COURSE_NOT_FOUND', '课程不存在。', 404);
-    const row = z.object({ value_json: z.string() }).optional().parse(db.prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id=? AND scope_id=? AND pref_key='course_item_parents'").get(actor.namespaceId, course.id));
-    const parents = z.record(z.string(), z.string().nullable()).parse(row ? JSON.parse(row.value_json) : {});
+    const parents = { ...readCourseItemParentsKv(db, actor.namespaceId, course.id).teacherParents };
     let parentId = course.parentId;
     if (parentId && !db.prepare("SELECT 1 FROM host_course_items WHERE namespace_id=? AND course_id=? AND id=? AND item_type='section'").get(actor.namespaceId, course.id, parentId)) fail('COURSE_FOLDER_NOT_FOUND', '课程目标分节不存在。', 404);
     let order = z.object({ next: z.number() }).parse(db.prepare('SELECT COALESCE(MAX(sort_order),-1)+1 AS next FROM host_course_items WHERE namespace_id=? AND course_id=?').get(actor.namespaceId, course.id)).next;
@@ -428,8 +428,7 @@ export class ContentImportService {
         // Hidden catalog support entry: lessonContext resolves this actual unit;
         // the visible entry and its ID/order/visibility remain the lesson itself.
         db.prepare("INSERT INTO host_course_items(id,course_id,namespace_id,item_type,ref_id,title,sort_order,visible,created_at) VALUES (?,?,?,'unit',?,?,?,0,?)").run(id, course.course_id, actor.namespaceId, unit.id, unit.title, order, now);
-        const row = z.object({ value_json: z.string() }).optional().parse(db.prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id=? AND scope_id=? AND pref_key='course_item_parents'").get(actor.namespaceId, course.course_id));
-        const parents = z.record(z.string(), z.string().nullable()).parse(row ? JSON.parse(row.value_json) : {});
+        const parents = { ...readCourseItemParentsKv(db, actor.namespaceId, course.course_id).teacherParents };
         parents[id] = parents[course.id] ?? null;
         db.prepare("INSERT INTO host_kv_prefs(namespace_id,scope_id,pref_key,value_json,updated_at) VALUES (?,?,'course_item_parents',?,?) ON CONFLICT(namespace_id,scope_id,pref_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(actor.namespaceId, course.course_id, JSON.stringify(parents), now);
       }

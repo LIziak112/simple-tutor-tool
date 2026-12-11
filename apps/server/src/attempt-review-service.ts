@@ -168,15 +168,39 @@ export class AttemptReviewService {
         updatedAt: active ? now : record.task.updatedAt } });
     this.save(actor, next); return next;
   }
+  private warnInvalidTranscript(namespaceId: string, recordId: string): void {
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'attempt_review_record_invalid',
+        namespaceId,
+        transcriptId: recordId,
+      }),
+    );
+  }
   private records(actor: ActorContext) {
-    return this.deps.cognitiveStore.listChatTranscriptRecords(actor.namespaceId, this.opaque(actor), 'attempt_review_')
-      .map(stored => this.reconcile(actor, attemptReviewRecordSchema.parse(stored.content)));
+    return this.deps.cognitiveStore
+      .listChatTranscriptRecords(actor.namespaceId, this.opaque(actor), 'attempt_review_')
+      .flatMap(stored => {
+        const parsed = attemptReviewRecordSchema.safeParse(stored.content);
+        if (!parsed.success) {
+          this.warnInvalidTranscript(actor.namespaceId, stored.transcriptId);
+          return [];
+        }
+        return [this.reconcile(actor, parsed.data)];
+      });
   }
   private record(actor: ActorContext, id: unknown): RecordRow {
     const taskId = parse(idSchema, id);
-    const stored = this.deps.cognitiveStore.getChatTranscript(actor.namespaceId, this.opaque(actor), transcriptId(taskId));
+    const recordId = transcriptId(taskId);
+    const stored = this.deps.cognitiveStore.getChatTranscript(actor.namespaceId, this.opaque(actor), recordId);
     if (!stored) return fail('NOT_FOUND', '复盘任务不存在或无权访问。', 404);
-    return this.reconcile(actor, attemptReviewRecordSchema.parse(stored.content));
+    const parsed = attemptReviewRecordSchema.safeParse(stored.content);
+    if (!parsed.success) {
+      this.warnInvalidTranscript(actor.namespaceId, recordId);
+      return fail('NOT_FOUND', '复盘任务不存在或历史记录已损坏。', 404);
+    }
+    return this.reconcile(actor, parsed.data);
   }
   private learning(actor: ActorContext) {
     return readStudentLearning(this.deps.handle, this.deps.getDb(), actor, this.deps.authorizeLearningRead);

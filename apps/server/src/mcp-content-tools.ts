@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { readCourseItemParentsKv, readCourseMetaKv } from './host-stagec-kv.js';
 import type { McpServer } from '@modelcontextprotocol/server';
 import type { ActorContext, Clock } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
@@ -177,9 +178,8 @@ class McpContentReads {
     const db = this.getDb();
     const rows = z.array(courseSchema).parse(db.prepare('SELECT course_id,title,description,created_at FROM host_courses WHERE namespace_id=? ORDER BY created_at DESC,course_id').all(actor.namespaceId));
     const courses = rows.map(row => {
-      const pref = preferenceSchema.optional().parse(db.prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id=? AND scope_id=? AND pref_key='course_meta'").get(actor.namespaceId, row.course_id));
-      const meta = z.object({ archivedAt: z.string().nullable().optional() }).parse(pref ? JSON.parse(pref.value_json) : {});
-      return { id: row.course_id, name: row.title, description: row.description || null, archivedAt: meta.archivedAt ?? null, createdAt: row.created_at };
+      const meta = readCourseMetaKv(db, actor.namespaceId, row.course_id);
+      return { id: row.course_id, name: row.title, description: row.description || null, archivedAt: meta.archivedAt, createdAt: row.created_at };
     }).filter(row => (row.archivedAt !== null) === archived);
     return { courses: courses.slice(offset, offset + limit), total: courses.length, nextOffset: courses.length > offset + limit ? offset + limit : null };
   }
@@ -188,9 +188,9 @@ class McpContentReads {
     const db = this.getDb();
     const row = courseSchema.optional().parse(db.prepare('SELECT course_id,title,description,created_at FROM host_courses WHERE namespace_id=? AND course_id=?').get(actor.namespaceId, courseId));
     if (!row) throw new McpContentError('COURSE_NOT_FOUND');
-    const pref = preferenceSchema.optional().parse(db.prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id=? AND scope_id=? AND pref_key='course_item_parents'").get(actor.namespaceId, courseId));
-    const parents = z.record(z.string(), z.string().nullable()).parse(pref ? JSON.parse(pref.value_json) : {});
     const items = z.array(courseItemSchema).parse(db.prepare('SELECT id,item_type,ref_id,title,sort_order,visible,created_at FROM host_course_items WHERE namespace_id=? AND course_id=? ORDER BY sort_order,id').all(actor.namespaceId, courseId));
+    const validSections = new Set(items.filter(item => item.item_type === 'section').map(item => item.id));
+    const parents = readCourseItemParentsKv(db, actor.namespaceId, courseId, validSections).teacherParents;
     return { courseId: row.course_id, name: row.title, items: items.map(item => ({ id: item.id, kind: item.item_type, refId: item.ref_id || null, title: item.title, parentId: parents[item.id] ?? null, order: item.sort_order, visible: item.visible === 1 })) };
   }
 }

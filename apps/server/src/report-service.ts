@@ -8,6 +8,7 @@ import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
 import type { SqliteAuthorityStore } from '@ownclass/authority-store';
 import { reportCreateRequestSchema, reportDetailSchema, reportSummarySchema } from '@tutor/contract';
 import { publicStudentId } from './host-crypto-primitives.js';
+import { parseStudentArchivedJson } from './host-stagec-kv.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 import { principalIdSchema } from './mcp-auth.js';
 
@@ -17,6 +18,18 @@ const storedSchema = z.discriminatedUnion('state', [
   z.object({ kind: z.literal('learning-report-v1'), state: z.literal('published'), author: principalIdSchema, report: reportDetailSchema }),
   z.object({ kind: z.literal('learning-report-v1'), state: z.literal('deleted') }),
 ]);
+
+function warnInvalidReportTranscript(namespaceId: string, transcriptId: string): void {
+  console.warn(
+    JSON.stringify({
+      level: 'warn',
+      event: 'learning_report_record_invalid',
+      namespaceId,
+      transcriptId,
+    }),
+  );
+}
+
 export class ReportError extends Error {
   constructor(readonly code: 'STUDENT_NOT_FOUND' | 'REPORT_NOT_FOUND' | 'FORBIDDEN', readonly status: 403 | 404) { super(code); }
 }
@@ -35,14 +48,17 @@ export class ReportService {
       LEFT JOIN host_kv_prefs p ON p.namespace_id=s.namespace_id AND p.scope_id=s.student_id AND p.pref_key='student_meta'
       WHERE s.namespace_id=? ORDER BY s.created_at,s.student_id`).all(actor.namespaceId));
     const rows = records.flatMap(row => {
-      const raw: unknown = row.value_json === null ? {} : JSON.parse(row.value_json);
-      const meta = z.object({ archived: z.boolean().optional() }).parse(raw);
-      return !includeArchived && meta.archived ? [] : [studentSchema.parse(row)];
+      const archived = parseStudentArchivedJson(row.value_json, {
+        namespaceId: actor.namespaceId,
+        studentId: row.student_id,
+      });
+      return !includeArchived && archived ? [] : [studentSchema.parse(row)];
     });
     return actor.hostMeta?.['role'] === 'teacher' ? rows : rows.filter(row => row.student_id === actor.principalId);
   }
   student(actor: ActorContext, requested?: string) {
-    const candidates = this.students(actor, requested !== undefined || actor.hostMeta?.['role'] !== 'teacher');
+    const isTeacher = actor.hostMeta?.['role'] === 'teacher';
+    const candidates = this.students(actor, isTeacher && requested !== undefined);
     const student = requested ? candidates.find(row => row.student_id === requested || publicStudentId(row.student_id) === requested) : candidates.length === 1 ? candidates[0] : undefined;
     if (!student) throw new ReportError('STUDENT_NOT_FOUND', 404);
     return student;
@@ -65,20 +81,40 @@ export class ReportService {
   list(actor: ActorContext, studentId?: string) {
     const student = this.student(actor, studentId);
     const records = this.deps.cognitiveStore.listChatTranscriptRecords(actor.namespaceId, this.subject(actor, student.student_id), prefix);
-    return { reports: records.flatMap(record => {
-      const stored = storedSchema.parse(record.content);
-      if (stored.state === 'deleted' || (actor.hostMeta?.['role'] === 'teacher' && stored.author !== actor.principalId)) return [];
-      return [reportSummarySchema.parse(stored.report)];
-    }).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id)) };
+    return {
+      reports: records
+        .flatMap(record => {
+          const parsed = storedSchema.safeParse(record.content);
+          if (!parsed.success) {
+            warnInvalidReportTranscript(actor.namespaceId, record.transcriptId);
+            return [];
+          }
+          const stored = parsed.data;
+          if (stored.state === 'deleted' || (actor.hostMeta?.['role'] === 'teacher' && stored.author !== actor.principalId)) return [];
+          const summary = reportSummarySchema.safeParse(stored.report);
+          if (!summary.success) {
+            warnInvalidReportTranscript(actor.namespaceId, record.transcriptId);
+            return [];
+          }
+          return [summary.data];
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id)),
+    };
   }
   private find(actor: ActorContext, reportId: string) {
     if (!z.uuid().safeParse(reportId).success) throw new ReportError('REPORT_NOT_FOUND', 404);
-    for (const student of this.students(actor)) {
+    const isTeacher = actor.hostMeta?.['role'] === 'teacher';
+    for (const student of this.students(actor, isTeacher)) {
       const opaque = this.subject(actor, student.student_id);
       const record = this.deps.cognitiveStore.getChatTranscript(actor.namespaceId, opaque, prefix + reportId);
       if (!record) continue;
-      const stored = storedSchema.parse(record.content);
-      if (stored.state === 'deleted' || (actor.hostMeta?.['role'] === 'teacher' && stored.author !== actor.principalId)) continue;
+      const parsed = storedSchema.safeParse(record.content);
+      if (!parsed.success) {
+        warnInvalidReportTranscript(actor.namespaceId, prefix + reportId);
+        continue;
+      }
+      const stored = parsed.data;
+      if (stored.state === 'deleted' || (isTeacher && stored.author !== actor.principalId)) continue;
       return { report: stored.report, opaque };
     }
     throw new ReportError('REPORT_NOT_FOUND', 404);

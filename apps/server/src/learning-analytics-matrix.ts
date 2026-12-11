@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { parseCourseArchivedJson, parseStudentArchivedJson } from './host-stagec-kv.js';
 import { z } from 'zod';
 import { analyticsMatrixSchema, type AnalyticsMatrix } from '@tutor/contract';
 import type { ProjectedAttemptRow } from './kernel-read-projections.js';
@@ -52,10 +53,14 @@ export function buildLearningMatrix(
     db.prepare("SELECT scope_id,pref_key,value_json FROM host_kv_prefs WHERE namespace_id=? AND pref_key IN ('course_meta','student_meta')").all(namespaceId),
   );
   const archivedCourses = new Set(
-    preferences.filter(p => p.pref_key === 'course_meta' && courseMeta.parse(JSON.parse(p.value_json)).archivedAt).map(p => p.scope_id),
+    preferences
+      .filter(p => p.pref_key === 'course_meta' && parseCourseArchivedJson(p.value_json, { namespaceId, courseId: p.scope_id }))
+      .map(p => p.scope_id),
   );
   const archivedStudents = new Set(
-    preferences.filter(p => p.pref_key === 'student_meta' && studentMeta.parse(JSON.parse(p.value_json)).archived === true).map(p => p.scope_id),
+    preferences
+      .filter(p => p.pref_key === 'student_meta' && parseStudentArchivedJson(p.value_json, { namespaceId, studentId: p.scope_id }))
+      .map(p => p.scope_id),
   );
   const assignments = z.array(z.object({ id: z.string(), title: z.string(), due_at: z.string().nullable(), course_id: z.string().nullable(), course_name: z.string().nullable() })).parse(
     db.prepare(`SELECT a.id,a.title,a.due_at,a.course_id,c.title AS course_name FROM host_assignments a

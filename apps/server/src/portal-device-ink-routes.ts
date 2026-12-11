@@ -14,32 +14,41 @@ import {
   inkProfileWriteSchema,
   type Device,
 } from '@tutor/contract';
-import { updateInkProfile, writeInkProfileSnapshot } from './host-account-preferences.js';
-import { ensureStageCSchema, getKvPref, setKvPref } from './host-stagec-kv.js';
+import {
+  readStoredInkProfiles,
+  updateInkProfile,
+  writeInkProfileSnapshot,
+  writeStoredInkProfiles,
+} from './host-account-preferences.js';
+import { ensureStageCSchema, warnInvalidKvPref } from './host-stagec-kv.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 
 const kvValueRowSchema = z.object({ value_json: z.string() }).optional();
 
 function readStoredDevices(db: Database.Database, namespaceId: string, scopeId: string): Device[] {
-  try {
-    const row = kvValueRowSchema.parse(
-      db
-        .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
-        .get(namespaceId, scopeId, 'registered_devices'),
-    );
-    if (row) {
-      const parsed: unknown = JSON.parse(row.value_json);
-      if (Array.isArray(parsed)) {
-        return parsed.flatMap((item) => {
-          const v = deviceSchema.safeParse(item);
-          return v.success ? [v.data] : [];
-        });
-      }
-    }
-  } catch {
-    /* Malformed stored JSON falls back to empty device list. */
+  const row = kvValueRowSchema.safeParse(
+    db
+      .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
+      .get(namespaceId, scopeId, 'registered_devices'),
+  );
+  if (!row.success || !row.data) {
+    return [];
   }
-  return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.data.value_json);
+  } catch {
+    warnInvalidKvPref({ namespaceId, scopeId, prefKey: 'registered_devices', reason: 'invalid_json' });
+    return [];
+  }
+  if (!Array.isArray(parsed)) {
+    warnInvalidKvPref({ namespaceId, scopeId, prefKey: 'registered_devices', reason: 'schema_mismatch' });
+    return [];
+  }
+  return parsed.flatMap((item) => {
+    const v = deviceSchema.safeParse(item);
+    return v.success ? [v.data] : [];
+  });
 }
 
 function writeStoredDevices(
@@ -124,6 +133,7 @@ function buildDeviceList(
     }
   }
   const resolvedDevices = devices ?? readStoredDevices(db, namespaceId, scopeId);
+  const knownDeviceIds = new Set(resolvedDevices.map((device) => device.deviceId));
 
   const counts = z
     .array(z.object({ device_id: z.string().nullable(), count: z.number() }))
@@ -135,11 +145,23 @@ function buildDeviceList(
         )
         .all(namespaceId, scopeId, subjectType, nowIso),
     );
-  const byDevice = new Map(counts.map((row) => [row.device_id, row.count]));
+  const byDevice = new Map<string, number>();
+  let unassignedSessionCount = 0;
+  for (const row of counts) {
+    if (
+      row.device_id === null ||
+      !z.uuid().safeParse(row.device_id).success ||
+      !knownDeviceIds.has(row.device_id)
+    ) {
+      unassignedSessionCount += row.count;
+    } else {
+      byDevice.set(row.device_id, (byDevice.get(row.device_id) ?? 0) + row.count);
+    }
+  }
 
   return {
     devices: resolvedDevices.map((device) => ({ ...device, activeSessionCount: byDevice.get(device.deviceId) ?? 0 })),
-    unassignedSessionCount: byDevice.get(null) ?? 0,
+    unassignedSessionCount,
     currentDeviceId,
   };
 }
@@ -235,19 +257,31 @@ function revokeStoredDeviceSessions(
   return db
     .transaction(() => {
       const devices = readStoredDevices(db, namespaceId, scopeId);
+      if (deviceId === null) {
+        const validDeviceIds = devices
+          .map((d) => d.deviceId)
+          .filter((id) => z.uuid().safeParse(id).success);
+        const { changes } = db
+          .prepare(
+            `DELETE FROM host_sessions
+             WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND expires_at > ?
+               AND (device_id IS NULL OR device_id NOT IN (SELECT value FROM json_each(?)))`,
+          )
+          .run(namespaceId, scopeId, subjectType, nowIso, JSON.stringify(validDeviceIds));
+        return { ok: true, data: { revoked: changes } } as const;
+      }
+
       const { changes } = db
         .prepare(
           `DELETE FROM host_sessions
-           WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND device_id IS ? AND expires_at > ?`,
+           WHERE namespace_id = ? AND subject_id = ? AND subject_type = ? AND device_id = ? AND expires_at > ?`,
         )
         .run(namespaceId, scopeId, subjectType, deviceId, nowIso);
-      if (deviceId !== null) {
-        const next = devices.filter((d) => d.deviceId !== deviceId);
-        if (next.length === devices.length && changes === 0) {
-          return { ok: false, status: 404, error: 'NOT_FOUND', message: '设备记录不存在。' } as const;
-        }
-        writeStoredDevices(db, namespaceId, scopeId, next, nowIso);
+      const next = devices.filter((d) => d.deviceId !== deviceId);
+      if (next.length === devices.length && changes === 0) {
+        return { ok: false, status: 404, error: 'NOT_FOUND', message: '设备记录不存在。' } as const;
       }
+      writeStoredDevices(db, namespaceId, scopeId, next, nowIso);
       return { ok: true, data: { revoked: changes } } as const;
     })
     .immediate();
@@ -365,11 +399,7 @@ export function mountPortalDeviceInkRoutes(deps: MountPortalDeviceInkDeps): void
   app.get(inkBase, (c) => {
     const auth = requireAuth(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: unauthorizedMessage }, 401);
-    const db = getDb();
-    if (portal === 'teacher') {
-      return c.json({ ok: true, data: getKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] }) });
-    }
-    const profiles = getKvPref<unknown[]>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
+    const profiles = readStoredInkProfiles(getDb(), auth.namespaceId, auth.principalId, portal);
     return c.json({ ok: true, data: { profiles } });
   });
 
@@ -385,13 +415,8 @@ export function mountPortalDeviceInkRoutes(deps: MountPortalDeviceInkDeps): void
       .transaction(() => {
         const nowIso = clock.nowIso();
         const created = { id: crypto.randomUUID(), ...parsed.data, revision: 1, updatedAt: nowIso };
-        if (portal === 'teacher') {
-          const cur = getKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [] as unknown[] });
-          setKvPref(db, auth.namespaceId, auth.principalId, 'ink_profiles', { profiles: [...cur.profiles, created] }, nowIso);
-        } else {
-          const list = getKvPref<unknown[]>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
-          setKvPref(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', [...list, created], nowIso);
-        }
+        const existing = readStoredInkProfiles(db, auth.namespaceId, auth.principalId, portal);
+        writeStoredInkProfiles(db, auth.namespaceId, auth.principalId, portal, [...existing, created], nowIso);
         return created;
       })
       .immediate();
@@ -418,33 +443,15 @@ export function mountPortalDeviceInkRoutes(deps: MountPortalDeviceInkDeps): void
     const db = getDb();
     db.transaction(() => {
       const targetId = c.req.param('id');
-      if (portal === 'teacher') {
-        const cur = getKvPref<{ profiles: Array<Record<string, unknown>> }>(
-          db,
-          auth.namespaceId,
-          auth.principalId,
-          'ink_profiles',
-          { profiles: [] },
-        );
-        setKvPref(
-          db,
-          auth.namespaceId,
-          auth.principalId,
-          'ink_profiles',
-          { profiles: cur.profiles.filter((p) => p?.['id'] !== targetId) },
-          clock.nowIso(),
-        );
-      } else {
-        const list = getKvPref<Array<Record<string, unknown>>>(db, auth.namespaceId, auth.principalId, 'student_ink_profiles', []);
-        setKvPref(
-          db,
-          auth.namespaceId,
-          auth.principalId,
-          'student_ink_profiles',
-          list.filter((p) => p?.['id'] !== targetId),
-          clock.nowIso(),
-        );
-      }
+      const existing = readStoredInkProfiles(db, auth.namespaceId, auth.principalId, portal);
+      writeStoredInkProfiles(
+        db,
+        auth.namespaceId,
+        auth.principalId,
+        portal,
+        existing.filter((p) => p['id'] !== targetId),
+        clock.nowIso(),
+      );
     }).immediate();
     return c.json({ ok: true, data: null });
   });

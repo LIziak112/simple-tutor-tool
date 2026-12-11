@@ -470,3 +470,50 @@ test('listChatTranscriptRecords treats underscore and percent characters in pref
   participant.rollbackRestore();
   assert.equal(fs.existsSync(`${dbPath}.pre-restore.bak`), false);
 });
+
+test('SqliteCognitiveStore tolerates corrupt JSON and schema-mismatched rows across transcript and trail reads', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-cog-corrupt-'));
+  const dbPath = path.join(dir, 'cognitive.db');
+  const store = new SqliteCognitiveStore(dbPath);
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  t.after(() => {
+    console.warn = origWarn;
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  store.saveChatTranscript({
+    transcriptId: 'ai_task_valid',
+    namespaceId: 'ns1',
+    learnerOpaqueId: 'opq1',
+    originErasureSeq: 1,
+    content: { kind: 'formal_ai_task', schemaVersion: 1, task: { status: 'queued', channel: 'mcp' } },
+    createdAt: '2026-12-01T00:00:01.000Z',
+  });
+  store.getDb().prepare(
+    'INSERT INTO chat_session_transcripts (transcript_id, namespace_id, learner_opaque_id, origin_erasure_seq, content_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('ai_task_corrupt', 'ns1', 'opq1', 1, '{corrupt-json', '2026-12-01T00:00:02.000Z');
+
+  assert.equal(store.getChatTranscript('ns1', 'opq1', 'ai_task_corrupt'), null);
+  assert.deepEqual(
+    store.listChatTranscriptRecords('ns1', 'opq1', 'ai_task_').map((r) => r.transcriptId),
+    ['ai_task_valid'],
+  );
+  const work = store.listChatTranscriptWork(
+    [{ kind: 'formal_ai_task', statePath: '$.task.status', states: ['queued'], channel: 'mcp' }],
+    null,
+  );
+  assert.deepEqual(work.map((r) => r.transcriptId), ['ai_task_valid']);
+
+  store.getDb().prepare(
+    'INSERT INTO exploration_trails (trail_id, namespace_id, learner_opaque_id, origin_erasure_seq, trail_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('trail_bad_json', 'ns1', 'opq1', 1, '{bad', '2026-12-01T00:00:03.000Z');
+  store.getDb().prepare(
+    'INSERT INTO exploration_trails (trail_id, namespace_id, learner_opaque_id, origin_erasure_seq, trail_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('trail_bad_schema', 'ns1', 'opq1', 1, JSON.stringify({ unexpected: true }), '2026-12-01T00:00:04.000Z');
+
+  assert.deepEqual(store.listExplorationTrails('ns1', 'opq1'), []);
+  assert.ok(warnings.some((w) => w.includes('cognitive_store_deserialization_failed')));
+});

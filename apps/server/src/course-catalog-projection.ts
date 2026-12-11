@@ -30,7 +30,14 @@ import {
   projectSubmittedCourseAttemptMetrics,
   type SubmittedCourseAttemptMetrics,
 } from './course-lesson-policy.js';
-import { hasCachedSqliteTable } from './host-stagec-kv.js';
+import {
+  getValidatedKvPref,
+  hasCachedSqliteTable,
+  isStudentArchivedKv,
+  readCourseItemParentsKv,
+  readCourseMetaKv,
+  warnInvalidKvPref,
+} from './host-stagec-kv.js';
 import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 import { projectNamespaceRuns } from './kernel-read-projections.js';
 import { orderLearningAttempts, summarizeCourseAttempts } from './learning-analytics-matrix.js';
@@ -129,9 +136,6 @@ export const attemptRowSchema = z.object({
 
 export const courseDirectoryOrderSql =
   'c.sort_order ASC, c.title COLLATE BINARY ASC, c.course_id ASC';
-const courseMetaSchema = z.object({ archivedAt: z.string().nullable().optional() });
-const studentMetaSchema = z.object({ archived: z.boolean().optional() });
-const parentMapSchema = z.record(z.string().uuid(), z.string().uuid().nullable());
 const prefRowSchema = z.object({ value_json: z.string() });
 
 export type CourseRow = z.infer<typeof courseRowSchema>;
@@ -147,10 +151,6 @@ export interface VisibleItem {
   readonly unit?: UnitRow | undefined;
 }
 
-function parseStoredJson<T>(raw: string, schema: z.ZodType<T>): T {
-  return schema.parse(JSON.parse(raw) as unknown);
-}
-
 export function digest(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
@@ -162,30 +162,59 @@ export class CourseCatalogProjection {
     private readonly clock: Clock,
   ) {}
 
-  private pref<T>(
-    namespaceId: string,
-    scopeId: string,
-    key: string,
-    schema: z.ZodType<T>,
-    fallback: T,
-  ): T {
-    const raw = this.getDb()
-      .prepare(
-        'SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?',
-      )
-      .get(namespaceId, scopeId, key);
-    if (!raw) return fallback;
-    const row = prefRowSchema.parse(raw);
-    return parseStoredJson(row.value_json, schema);
-  }
-
   private studentArchived(namespaceId: string, studentId: string): boolean {
-    return this.pref(namespaceId, studentId, 'student_meta', studentMetaSchema, {}).archived === true;
+    return isStudentArchivedKv(this.getDb(), namespaceId, studentId);
   }
 
   private courseArchived(namespaceId: string, courseId: string): boolean {
-    const meta = this.pref(namespaceId, courseId, 'course_meta', courseMetaSchema, {});
-    return typeof meta.archivedAt === 'string';
+    return readCourseMetaKv(this.getDb(), namespaceId, courseId).archived;
+  }
+
+  private publishAtState(
+    namespaceId: string,
+    itemId: string,
+  ): { readonly publishAt: string | null; readonly corruptUnreleased: boolean } {
+    const raw = this.getDb()
+      .prepare(
+        "SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = 'course_item_publish_at'",
+      )
+      .get(namespaceId, itemId);
+    if (raw === undefined) {
+      return { publishAt: null, corruptUnreleased: false };
+    }
+    const row = prefRowSchema.safeParse(raw);
+    if (!row.success) {
+      warnInvalidKvPref({
+        namespaceId,
+        scopeId: itemId,
+        prefKey: 'course_item_publish_at',
+        reason: 'invalid_row',
+      });
+      return { publishAt: null, corruptUnreleased: true };
+    }
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(row.data.value_json);
+    } catch {
+      warnInvalidKvPref({
+        namespaceId,
+        scopeId: itemId,
+        prefKey: 'course_item_publish_at',
+        reason: 'invalid_json',
+      });
+      return { publishAt: null, corruptUnreleased: true };
+    }
+    const parsed = z.iso.datetime().nullable().safeParse(decoded);
+    if (!parsed.success) {
+      warnInvalidKvPref({
+        namespaceId,
+        scopeId: itemId,
+        prefKey: 'course_item_publish_at',
+        reason: 'schema_mismatch',
+      });
+      return { publishAt: null, corruptUnreleased: true };
+    }
+    return { publishAt: parsed.data, corruptUnreleased: false };
   }
 
   private findCourse(namespaceId: string, courseId: string): CourseRow | undefined {
@@ -249,8 +278,24 @@ export class CourseCatalogProjection {
     );
   }
 
-  private parentMap(namespaceId: string, courseId: string): Readonly<Record<string, string | null>> {
-    return this.pref(namespaceId, courseId, 'course_item_parents', parentMapSchema, {});
+  private parentHierarchy(
+    namespaceId: string,
+    courseId: string,
+    rows?: readonly z.infer<typeof courseItemRowSchema>[],
+  ) {
+    const catalog = rows ?? this.catalogRows(namespaceId, courseId);
+    const validSectionIds = new Set(
+      catalog.filter((row) => row.item_type === 'section').map((row) => row.id),
+    );
+    return readCourseItemParentsKv(this.getDb(), namespaceId, courseId, validSectionIds);
+  }
+
+  private parentMap(
+    namespaceId: string,
+    courseId: string,
+    rows?: readonly z.infer<typeof courseItemRowSchema>[],
+  ): Readonly<Record<string, string | null>> {
+    return this.parentHierarchy(namespaceId, courseId, rows).teacherParents;
   }
 
   private lessonUnitState(namespaceId: string, lecture: LectureRow): 'ok' | 'deleted' | 'no-questions' {
@@ -295,13 +340,9 @@ export class CourseCatalogProjection {
   private itemState(namespaceId: string, raw: z.infer<typeof courseItemRowSchema>) {
     const lecture = raw.item_type === 'lecture' ? this.lecture(namespaceId, raw.ref_id) : undefined;
     const unit = raw.item_type === 'unit' ? this.unit(namespaceId, raw.ref_id) : undefined;
-    const publishAt = this.pref(
-      namespaceId,
-      raw.id,
-      'course_item_publish_at',
-      z.iso.datetime().nullable(),
-      null,
-    );
+    const { publishAt, corruptUnreleased } = this.publishAtState(namespaceId, raw.id);
+    const isUnreleasedBySchedule =
+      corruptUnreleased || (publishAt !== null && Date.parse(publishAt) > Date.parse(this.clock.nowIso()));
     const resource = lecture ?? unit;
     const lessonEmbed =
       lecture?.kind === 'lesson' && lecture.deleted_at === null
@@ -314,22 +355,30 @@ export class CourseCatalogProjection {
           ? 'no-questions'
           : raw.visible !== 1
             ? 'hidden'
-            : publishAt !== null && Date.parse(publishAt) > Date.parse(this.clock.nowIso())
+            : isUnreleasedBySchedule
               ? 'scheduled'
               : 'visible';
-    return { lecture, unit, resource, publishAt, status } as const;
+    return { lecture, unit, resource, publishAt, corruptUnreleased, isUnreleasedBySchedule, status } as const;
   }
 
   visibleItems(namespaceId: string, courseId: string): VisibleItem[] {
     const rows = this.catalogRows(namespaceId, courseId);
-    const parents = this.parentMap(namespaceId, courseId);
+    const hierarchy = this.parentHierarchy(namespaceId, courseId, rows);
+    if (hierarchy.wholeInvalid) {
+      return [];
+    }
     const items = new Map(rows.map((raw) => [raw.id, { raw, ...this.itemState(namespaceId, raw) }]));
     return [...items.values()].filter((item) => {
       const seen = new Set<string>();
       let current: typeof item | undefined = item;
-      while (current !== undefined && current.status === 'visible' && !seen.has(current.raw.id)) {
+      while (
+        current !== undefined &&
+        current.status === 'visible' &&
+        !hierarchy.isolatedChildIds.has(current.raw.id) &&
+        !seen.has(current.raw.id)
+      ) {
         seen.add(current.raw.id);
-        const parent = parents[current.raw.id];
+        const parent = hierarchy.teacherParents[current.raw.id];
         if (parent == null) return true;
         current = items.get(parent);
       }
@@ -343,27 +392,42 @@ export class CourseCatalogProjection {
     lectureId: string,
   ): LectureRow | undefined {
     const rows = this.catalogRows(namespaceId, courseId);
-    const parents = this.parentMap(namespaceId, courseId);
+    const hierarchy = this.parentHierarchy(namespaceId, courseId, rows);
+    if (hierarchy.wholeInvalid) {
+      return undefined;
+    }
     const items = new Map(rows.map((raw) => [raw.id, { raw, ...this.itemState(namespaceId, raw) }]));
     const target = [...items.values()].find((item) => item.lecture?.id === lectureId);
-    if (!target || (target.status !== 'visible' && target.status !== 'no-questions')) {
+    if (
+      !target ||
+      target.isUnreleasedBySchedule ||
+      hierarchy.isolatedChildIds.has(target.raw.id) ||
+      (target.status !== 'visible' && target.status !== 'no-questions')
+    ) {
       return undefined;
     }
     const seen = new Set<string>([target.raw.id]);
-    let parent = parents[target.raw.id];
+    let parent = hierarchy.teacherParents[target.raw.id];
     while (parent != null) {
       if (seen.has(parent)) return undefined;
       seen.add(parent);
       const ancestor = items.get(parent);
-      if (!ancestor || ancestor.status !== 'visible') return undefined;
-      parent = parents[ancestor.raw.id];
+      if (
+        !ancestor ||
+        ancestor.status !== 'visible' ||
+        hierarchy.isolatedChildIds.has(ancestor.raw.id)
+      ) {
+        return undefined;
+      }
+      parent = hierarchy.teacherParents[ancestor.raw.id];
     }
     return target.lecture;
   }
 
   teacherCatalog(namespaceId: string, courseId: string) {
-    const parents = this.parentMap(namespaceId, courseId);
-    return this.catalogRows(namespaceId, courseId).map((raw) => {
+    const rows = this.catalogRows(namespaceId, courseId);
+    const parents = this.parentMap(namespaceId, courseId, rows);
+    return rows.map((raw) => {
       const { unit, resource, publishAt, status } = this.itemState(namespaceId, raw);
       return courseItemDataSchema.parse({
         id: raw.id,
@@ -742,15 +806,15 @@ export class CourseCatalogProjection {
 
   private enabledCapabilities(namespaceId: string): readonly ('steps' | 'ink')[] {
     const schema = z.object({ enabledCapabilities: z.array(z.enum(['steps', 'ink'])) });
-    const raw = this.pref<Record<string, unknown>>(
+    const fallback = { enabledCapabilities: ['steps', 'ink'] as ('steps' | 'ink')[] };
+    return getValidatedKvPref(
+      this.getDb(),
       namespaceId,
       '__ns__',
       'capability_profile',
-      z.record(z.string(), z.unknown()),
-      {},
-    );
-    const parsed = schema.safeParse(raw);
-    return parsed.success ? parsed.data.enabledCapabilities : ['steps', 'ink'];
+      schema,
+      { missing: fallback, invalid: fallback },
+    ).enabledCapabilities;
   }
 
   lectureDetail(actor: ActorContext, lectureId: string, courseId?: string | undefined) {

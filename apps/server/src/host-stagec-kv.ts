@@ -12,6 +12,10 @@ export { hasCachedSqliteTable, registerInitializedSqliteTables };
 const kvPrefRowSchema = z.object({ value_json: z.string() }).optional();
 const studentIdRowSchema = z.object({ student_id: z.string() });
 
+export const CORRUPT_COURSE_ARCHIVED_AT_SENTINEL = '1970-01-01T00:00:00.000Z';
+export const studentMetaKvSchema = z.object({ archived: z.boolean().optional() });
+export const courseMetaKvSchema = z.object({ archivedAt: z.string().min(1).nullable().optional() });
+
 const studentPasswordColumns = `
   student_id TEXT PRIMARY KEY,
   namespace_id TEXT NOT NULL,
@@ -297,15 +301,246 @@ export function resolveNamespaceStudentId(
   return matched ? matched.student_id : null;
 }
 
+export function warnInvalidKvPref(details: {
+  readonly namespaceId: string;
+  readonly scopeId: string;
+  readonly prefKey: string;
+  readonly reason: 'invalid_row' | 'invalid_json' | 'schema_mismatch' | 'entry_invalid';
+  readonly childKey?: string | undefined;
+}): void {
+  console.warn(
+    JSON.stringify({
+      level: 'warn',
+      event: 'host_kv_prefs_deserialization_failed',
+      ...details,
+    }),
+  );
+}
+
+export interface ValidatedKvPrefFallbacks<T> {
+  /** Returned when no row exists in `host_kv_prefs` for `(ns, scope, key)`. */
+  readonly missing: T;
+  /** Returned when a row exists in `host_kv_prefs` but fails JSON parse or Zod schema validation. */
+  readonly invalid: T;
+}
+
+export function getValidatedKvPref<T>(
+  db: Database.Database,
+  ns: string,
+  scope: string,
+  key: string,
+  schema: z.ZodType<T>,
+  fallbacks: ValidatedKvPrefFallbacks<T>,
+): T {
+  const rawRow = db
+    .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
+    .get(ns, scope, key);
+  if (rawRow === undefined) {
+    return fallbacks.missing;
+  }
+  const row = kvPrefRowSchema.safeParse(rawRow);
+  if (!row.success || !row.data) {
+    warnInvalidKvPref({ namespaceId: ns, scopeId: scope, prefKey: key, reason: 'invalid_row' });
+    return fallbacks.invalid;
+  }
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(row.data.value_json);
+  } catch {
+    warnInvalidKvPref({ namespaceId: ns, scopeId: scope, prefKey: key, reason: 'invalid_json' });
+    return fallbacks.invalid;
+  }
+  const parsed = schema.safeParse(rawJson);
+  if (!parsed.success) {
+    warnInvalidKvPref({ namespaceId: ns, scopeId: scope, prefKey: key, reason: 'schema_mismatch' });
+    return fallbacks.invalid;
+  }
+  return parsed.data;
+}
+
+/** Fail-closed student archive check: corrupt `student_meta` blocks student access (`archived: true`). */
+export function isStudentArchivedKv(db: Database.Database, ns: string, studentId: string): boolean {
+  const meta = getValidatedKvPref(db, ns, studentId, 'student_meta', studentMetaKvSchema, {
+    missing: { archived: false },
+    invalid: { archived: true },
+  });
+  return meta.archived === true;
+}
+
+/** Fail-closed parser for joined `student_meta` `value_json` columns (`null` = missing -> false; corrupt -> true). */
+export function parseStudentArchivedJson(
+  rawJson: string | null | undefined,
+  context: { readonly namespaceId: string; readonly studentId: string },
+): boolean {
+  if (rawJson == null) return false;
+  let value: unknown;
+  try {
+    value = JSON.parse(rawJson);
+  } catch {
+    warnInvalidKvPref({
+      namespaceId: context.namespaceId,
+      scopeId: context.studentId,
+      prefKey: 'student_meta',
+      reason: 'invalid_json',
+    });
+    return true;
+  }
+  const parsed = studentMetaKvSchema.safeParse(value);
+  if (!parsed.success) {
+    warnInvalidKvPref({
+      namespaceId: context.namespaceId,
+      scopeId: context.studentId,
+      prefKey: 'student_meta',
+      reason: 'schema_mismatch',
+    });
+    return true;
+  }
+  return parsed.data.archived === true;
+}
+
+/** Fail-closed course archive reader: corrupt `course_meta` treats course as archived for students while letting teacher views load. */
+export function readCourseMetaKv(
+  db: Database.Database,
+  ns: string,
+  courseId: string,
+): { readonly archived: boolean; readonly archivedAt: string | null } {
+  const meta = getValidatedKvPref(db, ns, courseId, 'course_meta', courseMetaKvSchema, {
+    missing: { archivedAt: null },
+    invalid: { archivedAt: CORRUPT_COURSE_ARCHIVED_AT_SENTINEL },
+  });
+  const archivedAt = typeof meta.archivedAt === 'string' && meta.archivedAt.length > 0 ? meta.archivedAt : null;
+  return { archived: archivedAt !== null, archivedAt };
+}
+
+/** Fail-closed parser for joined `course_meta` `value_json` columns (`null` = missing -> false; corrupt -> true). */
+export function parseCourseArchivedJson(
+  rawJson: string | null | undefined,
+  context: { readonly namespaceId: string; readonly courseId: string },
+): boolean {
+  if (rawJson == null) return false;
+  let value: unknown;
+  try {
+    value = JSON.parse(rawJson);
+  } catch {
+    warnInvalidKvPref({
+      namespaceId: context.namespaceId,
+      scopeId: context.courseId,
+      prefKey: 'course_meta',
+      reason: 'invalid_json',
+    });
+    return true;
+  }
+  const parsed = courseMetaKvSchema.safeParse(value);
+  if (!parsed.success) {
+    warnInvalidKvPref({
+      namespaceId: context.namespaceId,
+      scopeId: context.courseId,
+      prefKey: 'course_meta',
+      reason: 'schema_mismatch',
+    });
+    return true;
+  }
+  return typeof parsed.data.archivedAt === 'string' && parsed.data.archivedAt.length > 0;
+}
+
+export interface ValidatedCourseItemParents {
+  /** True when `course_item_parents` exists in DB and is not a plain JSON object -> student must fail-closed to `[]`. */
+  readonly wholeInvalid: boolean;
+  /** Sanitized UUID -> UUID | null map safe for teacher read/repair endpoints. */
+  readonly teacherParents: Record<string, string | null>;
+  /** Item IDs whose stored parent entry is malformed or points to a missing/non-section parent -> hidden from students. */
+  readonly isolatedChildIds: ReadonlySet<string>;
+}
+
+export function readCourseItemParentsKv(
+  db: Database.Database,
+  ns: string,
+  courseId: string,
+  validSectionIds?: ReadonlySet<string>,
+): ValidatedCourseItemParents {
+  const rawRow = db
+    .prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = 'course_item_parents'")
+    .get(ns, courseId);
+  if (rawRow === undefined) {
+    return { wholeInvalid: false, teacherParents: {}, isolatedChildIds: new Set() };
+  }
+  const row = kvPrefRowSchema.safeParse(rawRow);
+  if (!row.success || !row.data) {
+    warnInvalidKvPref({ namespaceId: ns, scopeId: courseId, prefKey: 'course_item_parents', reason: 'invalid_row' });
+    return { wholeInvalid: true, teacherParents: {}, isolatedChildIds: new Set() };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.data.value_json);
+  } catch {
+    warnInvalidKvPref({ namespaceId: ns, scopeId: courseId, prefKey: 'course_item_parents', reason: 'invalid_json' });
+    return { wholeInvalid: true, teacherParents: {}, isolatedChildIds: new Set() };
+  }
+  const plainObj = z.record(z.string(), z.unknown()).safeParse(parsed);
+  if (!plainObj.success) {
+    warnInvalidKvPref({ namespaceId: ns, scopeId: courseId, prefKey: 'course_item_parents', reason: 'schema_mismatch' });
+    return { wholeInvalid: true, teacherParents: {}, isolatedChildIds: new Set() };
+  }
+
+  const teacherParents: Record<string, string | null> = {};
+  const isolatedChildIds = new Set<string>();
+  for (const [childKey, rawParent] of Object.entries(plainObj.data)) {
+    if (!z.uuid().safeParse(childKey).success) {
+      warnInvalidKvPref({
+        namespaceId: ns,
+        scopeId: courseId,
+        prefKey: 'course_item_parents',
+        reason: 'entry_invalid',
+        childKey,
+      });
+      isolatedChildIds.add(childKey);
+      continue;
+    }
+    if (rawParent === null) {
+      teacherParents[childKey] = null;
+      continue;
+    }
+    const parentUuid = z.uuid().safeParse(rawParent);
+    if (!parentUuid.success) {
+      warnInvalidKvPref({
+        namespaceId: ns,
+        scopeId: courseId,
+        prefKey: 'course_item_parents',
+        reason: 'entry_invalid',
+        childKey,
+      });
+      isolatedChildIds.add(childKey);
+      teacherParents[childKey] = null;
+      continue;
+    }
+    if (parentUuid.data === childKey || (validSectionIds !== undefined && !validSectionIds.has(parentUuid.data))) {
+      warnInvalidKvPref({
+        namespaceId: ns,
+        scopeId: courseId,
+        prefKey: 'course_item_parents',
+        reason: 'entry_invalid',
+        childKey,
+      });
+      isolatedChildIds.add(childKey);
+      teacherParents[childKey] = null;
+      continue;
+    }
+    teacherParents[childKey] = parentUuid.data;
+  }
+
+  return { wholeInvalid: false, teacherParents, isolatedChildIds };
+}
+
 export function getKvPref<T>(db: Database.Database, ns: string, scope: string, key: string, fallback: T): T {
-  const row = kvPrefRowSchema.parse(
+  const row = kvPrefRowSchema.safeParse(
     db
       .prepare('SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
       .get(ns, scope, key),
   );
-  if (!row) return fallback;
+  if (!row.success || !row.data) return fallback;
   try {
-    return JSON.parse(row.value_json) as T;
+    const parsed: unknown = JSON.parse(row.data.value_json);
+    return (parsed === null && fallback !== null && typeof fallback === 'object' ? fallback : parsed) as T;
   } catch {
     return fallback;
   }

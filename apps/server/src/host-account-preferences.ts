@@ -10,21 +10,33 @@ import {
   type InkProfileUpdate,
 } from '@tutor/contract';
 import { z } from 'zod';
-import { getKvPref, setKvPref } from './host-stagec-kv.js';
+import { getValidatedKvPref, setKvPref, warnInvalidKvPref } from './host-stagec-kv.js';
 
 const UNSET_REVISION = '1970-01-01T00:00:00.000Z';
 const PROMPTS_KEY = 'ai_prompts_slots';
 const preferenceRow = z.object({ value_json: z.string(), updated_at: z.string() });
 const promptOverride = z.object({ body: z.string(), updatedAt: z.string().optional() });
 const storedOverrides = z.record(z.string(), z.unknown());
+const teacherInkContainerSchema = z.object({ profiles: z.array(z.unknown()) });
+const studentInkListSchema = z.array(z.unknown());
+const inkItemRecordSchema = z.record(z.string(), z.unknown());
 
 function readPreference(db: Database.Database, ns: string, scope: string, key: string) {
-  const row = preferenceRow.optional().parse(db.prepare(
-    'SELECT value_json, updated_at FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?',
-  ).get(ns, scope, key));
+  const row = preferenceRow.optional().safeParse(
+    db
+      .prepare('SELECT value_json, updated_at FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = ?')
+      .get(ns, scope, key),
+  );
+  if (!row.success || !row.data) {
+    return { value: undefined, updatedAt: UNSET_REVISION };
+  }
   let value: unknown;
-  try { if (row) value = JSON.parse(row.value_json); } catch { /* retain the row's version */ }
-  return { value, updatedAt: row?.updated_at || UNSET_REVISION };
+  try {
+    value = JSON.parse(row.data.value_json);
+  } catch {
+    warnInvalidKvPref({ namespaceId: ns, scopeId: scope, prefKey: key, reason: 'invalid_json' });
+  }
+  return { value, updatedAt: row.data.updated_at || UNSET_REVISION };
 }
 
 function advanceRevision(current: string, now: string): string {
@@ -78,22 +90,68 @@ export function saveAiPromptSettings(
   }).immediate();
 }
 
+/** Fail-safe reader for `ink_profiles` (teacher) and `student_ink_profiles` (student), filtering out non-object items. */
+export function readStoredInkProfiles(
+  db: Database.Database,
+  ns: string,
+  scope: string,
+  role: 'teacher' | 'student',
+): Record<string, unknown>[] {
+  const rawItems =
+    role === 'teacher'
+      ? getValidatedKvPref(db, ns, scope, 'ink_profiles', teacherInkContainerSchema, {
+          missing: { profiles: [] },
+          invalid: { profiles: [] },
+        }).profiles
+      : getValidatedKvPref(db, ns, scope, 'student_ink_profiles', studentInkListSchema, {
+          missing: [],
+          invalid: [],
+        });
+  const validItems: Record<string, unknown>[] = [];
+  for (const item of rawItems) {
+    const parsed = inkItemRecordSchema.safeParse(item);
+    if (parsed.success) {
+      validItems.push(parsed.data);
+    } else {
+      warnInvalidKvPref({
+        namespaceId: ns,
+        scopeId: scope,
+        prefKey: role === 'teacher' ? 'ink_profiles' : 'student_ink_profiles',
+        reason: 'entry_invalid',
+      });
+    }
+  }
+  return validItems;
+}
+
+export function writeStoredInkProfiles(
+  db: Database.Database,
+  ns: string,
+  scope: string,
+  role: 'teacher' | 'student',
+  profiles: readonly unknown[],
+  nowIso: string,
+): void {
+  if (role === 'teacher') {
+    setKvPref(db, ns, scope, 'ink_profiles', { profiles }, nowIso);
+  } else {
+    setKvPref(db, ns, scope, 'student_ink_profiles', profiles, nowIso);
+  }
+}
+
 export function updateInkProfile(
   db: Database.Database, ns: string, scope: string, role: 'teacher' | 'student',
   id: string, input: InkProfileUpdate, now: string,
 ): InkProfile | 'missing' | 'stale' {
   return db.transaction(() => {
-    const key = role === 'teacher' ? 'ink_profiles' : 'student_ink_profiles';
-    const list = role === 'teacher'
-      ? getKvPref<{ profiles: unknown[] }>(db, ns, scope, key, { profiles: [] }).profiles
-      : getKvPref<unknown[]>(db, ns, scope, key, []);
+    const list: unknown[] = readStoredInkProfiles(db, ns, scope, role);
     const index = list.findIndex((profile) => inkProfileSchema.safeParse(profile).data?.id === id);
     if (index < 0) return 'missing' as const;
     const current = inkProfileSchema.parse(list[index]);
     if (current.revision !== input.revision) return 'stale' as const;
     const next = { ...input, id, revision: current.revision + 1, updatedAt: now };
     list[index] = next;
-    setKvPref(db, ns, scope, key, role === 'teacher' ? { profiles: list } : list, now);
+    writeStoredInkProfiles(db, ns, scope, role, list, now);
     return next;
   }).immediate();
 }
@@ -103,10 +161,7 @@ export function writeInkProfileSnapshot(
   profiles: unknown[], now: string,
 ): boolean {
   return db.transaction(() => {
-    const key = role === 'teacher' ? 'ink_profiles' : 'student_ink_profiles';
-    const current = role === 'teacher'
-      ? getKvPref<{ profiles: unknown[] }>(db, ns, scope, key, { profiles: [] }).profiles
-      : getKvPref<unknown[]>(db, ns, scope, key, []);
+    const current = readStoredInkProfiles(db, ns, scope, role);
     const savedPresets = current.map((profile) => inkProfileSchema.safeParse(profile).data).filter((profile) => profile !== undefined);
     const submitted = profiles.map((profile) => inkProfileSchema.safeParse(profile).data).filter((profile) => profile !== undefined);
     // A legacy snapshot may round-trip formal presets, including IDs and revisions, without editing them.
@@ -115,7 +170,7 @@ export function writeInkProfileSnapshot(
       const matches = submitted.filter((candidate) => candidate.id === saved.id);
       if (matches.length !== 1 || !isDeepStrictEqual(matches[0], saved)) return false;
     }
-    setKvPref(db, ns, scope, key, role === 'teacher' ? { profiles } : profiles, now);
+    writeStoredInkProfiles(db, ns, scope, role, profiles, now);
     return true;
   }).immediate();
 }

@@ -4,6 +4,7 @@ import type { ActorContext, Clock } from '@learning-kernel/core';
 import { courseCatalogCommandSchema, courseItemDataSchema, courseItemsAddDataSchema, courseItemsAddRequestSchema } from '@tutor/contract';
 import { z } from 'zod';
 import { parseDocument } from '@tutor/md-dsl';
+import { readCourseItemParentsKv } from './host-stagec-kv.js';
 
 export class CourseCatalogError extends Error {
   constructor(readonly code: string, message: string, readonly status: 400 | 404 | 409 = 400) { super(message); }
@@ -22,9 +23,11 @@ export class HostCourseCatalogService {
   private rows(actor: ActorContext, courseId: string) {
     return z.array(rowSchema).parse(this.getDb().prepare('SELECT id,item_type,ref_id,title,sort_order,visible,created_at FROM host_course_items WHERE namespace_id=? AND course_id=? ORDER BY sort_order,id').all(actor.namespaceId, courseId));
   }
-  private parents(actor: ActorContext, courseId: string) {
-    const pref = prefSchema.optional().parse(this.getDb().prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id=? AND scope_id=? AND pref_key='course_item_parents'").get(actor.namespaceId, courseId));
-    return z.record(z.string(), z.string().nullable()).parse(pref ? JSON.parse(pref.value_json) : {});
+  private parents(actor: ActorContext, courseId: string, rows?: readonly Row[]) {
+    const validSections = rows
+      ? new Set(rows.filter(row => row.item_type === 'section').map(row => row.id))
+      : undefined;
+    return readCourseItemParentsKv(this.getDb(), actor.namespaceId, courseId, validSections).teacherParents;
   }
   private saveParents(actor: ActorContext, courseId: string, parents: Record<string, string | null>) {
     this.getDb().prepare("INSERT INTO host_kv_prefs(namespace_id,scope_id,pref_key,value_json,updated_at) VALUES (?,?,'course_item_parents',?,?) ON CONFLICT(namespace_id,scope_id,pref_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(actor.namespaceId, courseId, JSON.stringify(parents), this.clock.nowIso());
@@ -70,7 +73,7 @@ export class HostCourseCatalogService {
     const db = this.getDb();
     return db.transaction(() => {
       this.course(actor, courseId);
-      const rows = this.rows(actor, courseId); const parents = this.parents(actor, courseId);
+      const rows = this.rows(actor, courseId); const parents = this.parents(actor, courseId, rows);
       this.validateTree(rows, parents); this.folder(rows, input.parentId ?? null);
       const added = []; const skipped = [];
       const existing = new Set(rows.filter(row => row.item_type !== 'section').map(row => `${row.item_type}:${row.ref_id}`));
@@ -115,7 +118,7 @@ export class HostCourseCatalogService {
     const db = this.getDb();
     return db.transaction(() => {
       this.course(actor, courseId);
-      const rows = this.rows(actor, courseId); const parents = this.parents(actor, courseId);
+      const rows = this.rows(actor, courseId); const parents = this.parents(actor, courseId, rows);
       this.validateTree(rows, parents);
       const item = (id: string) => rows.find(row => row.id === id) ?? fail('COURSE_ITEM_NOT_FOUND', '课程条目不存在。', 404);
       if ('ids' in command) {

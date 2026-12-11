@@ -37,7 +37,15 @@ import { decryptSecret, encryptSecret, escapeCsvCell, publicHostId, publicStuden
 import { HostLibraryService } from './host-library-service.js';
 import type { HostMediaService } from './host-media-service.js';
 import { ensureRubricReviewsSchema } from './host-rubric-reviews.js';
-import { ensureStageCSchema, getKvPref, resolveNamespaceStudentId, setKvPref } from './host-stagec-kv.js';
+import {
+  ensureStageCSchema,
+  getKvPref,
+  getValidatedKvPref,
+  isStudentArchivedKv,
+  readCourseMetaKv,
+  resolveNamespaceStudentId,
+  setKvPref,
+} from './host-stagec-kv.js';
 import { ensureLectureEventSchema } from './lecture-event-routes.js';
 import { prepareLearningPack } from './learning-pack-export.js';
 import { computeMcpTokenHash } from './mcp-auth.js';
@@ -262,7 +270,14 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
           auth.namespaceId,
         );
         if (patch.archived !== undefined) {
-          const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, courseId, 'course_meta', {});
+          const meta = getValidatedKvPref(
+            db,
+            auth.namespaceId,
+            courseId,
+            'course_meta',
+            z.record(z.string(), z.unknown()),
+            { missing: {}, invalid: {} },
+          );
           const nowIso = clock.nowIso();
           setKvPref(db, auth.namespaceId, courseId, 'course_meta', { ...meta, archivedAt: patch.archived ? nowIso : null }, nowIso);
         }
@@ -305,7 +320,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
         studentId: publicStudentId(row.student_id),
         displayName: row.display_name,
         joinedAt: row.added_at,
-        archived: getKvPref<{ archived?: boolean }>(db, namespaceId, row.student_id, 'student_meta', {}).archived === true,
+        archived: isStudentArchivedKv(db, namespaceId, row.student_id),
       }));
   const hasCourseWork = (db: Database.Database, namespaceId: string, courseId: string) =>
     Boolean(
@@ -321,8 +336,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     namespaceId: string,
     row: { course_id: string; title: string; description: string; created_at: string; sort_order: number },
   ) => {
-    const meta = getKvPref<{ archivedAt?: string | null }>(db, namespaceId, row.course_id, 'course_meta', {});
-    const archivedAt = typeof meta.archivedAt === 'string' ? meta.archivedAt : null;
+    const { archivedAt } = readCourseMetaKv(db, namespaceId, row.course_id);
     const memberRows = z
       .array(z.object({ student_id: z.string() }))
       .parse(db.prepare('SELECT student_id FROM host_course_members WHERE course_id = ? AND namespace_id = ?').all(row.course_id, namespaceId));
@@ -354,8 +368,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const courseId = c.req.param('id');
     const row = courseById(db, auth.namespaceId, courseId);
     if (!row) return c.json({ ok: false, error: 'COURSE_NOT_FOUND', message: '课程不存在。' }, 404);
-    const meta = getKvPref<{ archivedAt?: string | null }>(db, auth.namespaceId, courseId, 'course_meta', {});
-    const archivedAt = meta.archivedAt ?? null;
+    const { archivedAt } = readCourseMetaKv(db, auth.namespaceId, courseId);
     const data = courseDetailDataSchema.parse({
       id: courseId,
       name: row.title,
@@ -623,14 +636,14 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
           .parse(db.prepare('SELECT student_id, display_name FROM host_students WHERE student_id = ? AND namespace_id = ?').get(sid, auth.namespaceId))
       : undefined;
     if (!stu) return c.json({ ok: false, error: 'STUDENT_NOT_FOUND', message: '学生不存在。' }, 404);
-    const meta = getKvPref<{ archived?: boolean }>(db, auth.namespaceId, stu.student_id, 'student_meta', {});
+    const studentArchived = isStudentArchivedKv(db, auth.namespaceId, stu.student_id);
     const data = await buildAnalyticsStudent(
       handle,
       db,
       auth.actor,
       stu.student_id,
       stu.display_name,
-      meta.archived === true,
+      studentArchived,
       clock.nowIso(),
       query.data,
     );
@@ -818,10 +831,12 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
     const db = getDb();
-    const fallback = { enabledCapabilities: ['steps', 'ink'] as const };
-    const raw = getKvPref<unknown>(db, auth.namespaceId, '__ns__', 'capability_profile', fallback);
-    const parsed = capabilityProfileSchema.safeParse(raw);
-    return c.json({ ok: true, data: parsed.success ? parsed.data : fallback });
+    const fallback = { enabledCapabilities: ['steps', 'ink'] as ('steps' | 'ink')[] };
+    const data = getValidatedKvPref(db, auth.namespaceId, '__ns__', 'capability_profile', capabilityProfileSchema, {
+      missing: fallback,
+      invalid: fallback,
+    });
+    return c.json({ ok: true, data });
   });
 
   app.put('/api/teacher/settings/capability-profile', async (c) => {

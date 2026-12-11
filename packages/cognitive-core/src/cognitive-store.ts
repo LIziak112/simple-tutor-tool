@@ -119,6 +119,31 @@ const transcriptWorkRow = transcriptOwnerRow.extend({
   content_json: z.string(),
   created_at: z.string(),
 });
+const transcriptRecordRow = z.object({
+  transcript_id: z.string(),
+  content_json: z.string(),
+  created_at: z.string(),
+});
+const explorationTrailRow = z.object({
+  trail_id: z.string(),
+  trail_json: z.string(),
+});
+
+function warnCorruptCognitiveRow(details: {
+  readonly table: 'chat_session_transcripts' | 'exploration_trails';
+  readonly reason: 'invalid_row' | 'invalid_json' | 'schema_mismatch';
+  readonly namespaceId: string;
+  readonly learnerOpaqueId: string;
+  readonly recordId: string;
+}): void {
+  console.warn(
+    JSON.stringify({
+      level: 'warn',
+      event: 'cognitive_store_deserialization_failed',
+      ...details,
+    }),
+  );
+}
 
 /**
  * Deterministic stable memoryId so user overrides & delete tombstones hit accurately after rebuild.
@@ -308,13 +333,40 @@ export class SqliteCognitiveStore {
     learnerOpaqueId: ActorOpaqueId,
     transcriptId: string
   ): { readonly transcriptId: string; readonly content: unknown; readonly createdAt: string } | null {
-    const row = this.db
+    const rawRow = this.db
       .prepare(
         'SELECT transcript_id, content_json, created_at FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? AND transcript_id = ?'
       )
-      .get(namespaceId, learnerOpaqueId, transcriptId) as { transcript_id: string; content_json: string; created_at: string } | undefined;
-    if (!row) return null;
-    return { transcriptId: row.transcript_id, content: JSON.parse(row.content_json), createdAt: row.created_at };
+      .get(namespaceId, learnerOpaqueId, transcriptId);
+    if (rawRow === undefined) return null;
+    const parsedRow = transcriptRecordRow.safeParse(rawRow);
+    if (!parsedRow.success) {
+      warnCorruptCognitiveRow({
+        table: 'chat_session_transcripts',
+        reason: 'invalid_row',
+        namespaceId,
+        learnerOpaqueId,
+        recordId: transcriptId,
+      });
+      return null;
+    }
+    try {
+      const content: unknown = JSON.parse(parsedRow.data.content_json);
+      return {
+        transcriptId: parsedRow.data.transcript_id,
+        content,
+        createdAt: parsedRow.data.created_at,
+      };
+    } catch {
+      warnCorruptCognitiveRow({
+        table: 'chat_session_transcripts',
+        reason: 'invalid_json',
+        namespaceId,
+        learnerOpaqueId,
+        recordId: parsedRow.data.transcript_id,
+      });
+      return null;
+    }
   }
 
   listChatTranscriptRecords(
@@ -322,20 +374,48 @@ export class SqliteCognitiveStore {
     learnerOpaqueId: ActorOpaqueId,
     prefix?: string
   ): readonly { readonly transcriptId: string; readonly content: unknown; readonly createdAt: string }[] {
-    const rows = (
-      prefix
-        ? this.db
-            .prepare(
-              "SELECT transcript_id, content_json, created_at FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? AND transcript_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC"
-            )
-            .all(namespaceId, learnerOpaqueId, `${prefix.replace(/[\\%_]/g, '\\$&')}%`)
-        : this.db
-            .prepare(
-              'SELECT transcript_id, content_json, created_at FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? ORDER BY created_at DESC'
-            )
-            .all(namespaceId, learnerOpaqueId)
-    ) as { transcript_id: string; content_json: string; created_at: string }[];
-    return rows.map((r) => ({ transcriptId: r.transcript_id, content: JSON.parse(r.content_json), createdAt: r.created_at }));
+    const rows = prefix
+      ? this.db
+          .prepare(
+            "SELECT transcript_id, content_json, created_at FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? AND transcript_id LIKE ? ESCAPE '\\' ORDER BY created_at DESC"
+          )
+          .all(namespaceId, learnerOpaqueId, `${prefix.replace(/[\\%_]/g, '\\$&')}%`)
+      : this.db
+          .prepare(
+            'SELECT transcript_id, content_json, created_at FROM chat_session_transcripts WHERE namespace_id = ? AND learner_opaque_id = ? ORDER BY created_at DESC'
+          )
+          .all(namespaceId, learnerOpaqueId);
+    const out: { readonly transcriptId: string; readonly content: unknown; readonly createdAt: string }[] = [];
+    for (const rawRow of rows) {
+      const parsedRow = transcriptRecordRow.safeParse(rawRow);
+      if (!parsedRow.success) {
+        warnCorruptCognitiveRow({
+          table: 'chat_session_transcripts',
+          reason: 'invalid_row',
+          namespaceId,
+          learnerOpaqueId,
+          recordId: '<unknown>',
+        });
+        continue;
+      }
+      try {
+        const content: unknown = JSON.parse(parsedRow.data.content_json);
+        out.push({
+          transcriptId: parsedRow.data.transcript_id,
+          content,
+          createdAt: parsedRow.data.created_at,
+        });
+      } catch {
+        warnCorruptCognitiveRow({
+          table: 'chat_session_transcripts',
+          reason: 'invalid_json',
+          namespaceId,
+          learnerOpaqueId,
+          recordId: parsedRow.data.transcript_id,
+        });
+      }
+    }
+    return out;
   }
 
   findChatTranscriptOwner(transcriptId: string) {
@@ -348,16 +428,57 @@ export class SqliteCognitiveStore {
     after: { createdAt: string; transcriptId: string } | null) {
     const rows = this.db.prepare(`SELECT namespace_id, learner_opaque_id, transcript_id, content_json, created_at
       FROM chat_session_transcripts
-      WHERE (? IS NULL OR (created_at, transcript_id) > (?, ?)) AND EXISTS (
-        SELECT 1 FROM json_each(?) f WHERE json_extract(content_json, '$.kind') = json_extract(f.value, '$.kind')
-        AND (json_extract(f.value, '$.channel') IS NULL OR json_extract(content_json, '$.task.channel') = json_extract(f.value, '$.channel'))
-        AND json_extract(content_json, json_extract(f.value, '$.statePath')) IN (SELECT value FROM json_each(f.value, '$.states'))
-      ) ORDER BY created_at, transcript_id LIMIT 32`)
+      WHERE (? IS NULL OR (created_at, transcript_id) > (?, ?))
+        AND CASE
+          WHEN json_valid(content_json) = 1 THEN EXISTS (
+            SELECT 1 FROM json_each(?) f WHERE json_extract(content_json, '$.kind') = json_extract(f.value, '$.kind')
+            AND (json_extract(f.value, '$.channel') IS NULL OR json_extract(content_json, '$.task.channel') = json_extract(f.value, '$.channel'))
+            AND json_extract(content_json, json_extract(f.value, '$.statePath')) IN (SELECT value FROM json_each(f.value, '$.states'))
+          )
+          ELSE 0
+        END
+      ORDER BY created_at, transcript_id LIMIT 32`)
       .all(after?.createdAt ?? null, after?.createdAt ?? null, after?.transcriptId ?? null, JSON.stringify(filters));
-    return z.array(transcriptWorkRow).parse(rows).map(row => {
-      const content: unknown = JSON.parse(row.content_json);
-      return { namespaceId: row.namespace_id, learnerOpaqueId: row.learner_opaque_id, transcriptId: row.transcript_id, createdAt: row.created_at, content };
-    });
+    const out: {
+      namespaceId: string;
+      learnerOpaqueId: string;
+      transcriptId: string;
+      createdAt: string;
+      content: unknown;
+    }[] = [];
+    for (const rawRow of rows) {
+      const parsedRow = transcriptWorkRow.safeParse(rawRow);
+      if (!parsedRow.success) {
+        warnCorruptCognitiveRow({
+          table: 'chat_session_transcripts',
+          reason: 'invalid_row',
+          namespaceId: '<unknown>',
+          learnerOpaqueId: '<unknown>',
+          recordId: '<unknown>',
+        });
+        continue;
+      }
+      const row = parsedRow.data;
+      try {
+        const content: unknown = JSON.parse(row.content_json);
+        out.push({
+          namespaceId: row.namespace_id,
+          learnerOpaqueId: row.learner_opaque_id,
+          transcriptId: row.transcript_id,
+          createdAt: row.created_at,
+          content,
+        });
+      } catch {
+        warnCorruptCognitiveRow({
+          table: 'chat_session_transcripts',
+          reason: 'invalid_json',
+          namespaceId: row.namespace_id,
+          learnerOpaqueId: row.learner_opaque_id,
+          recordId: row.transcript_id,
+        });
+      }
+    }
+    return out;
   }
 
   saveExplorationTrail(input: {
@@ -393,9 +514,48 @@ export class SqliteCognitiveStore {
     learnerOpaqueId: ActorOpaqueId
   ): readonly ReturnType<typeof ExplorationTrailViewSchema.parse>[] {
     const rows = this.db
-      .prepare('SELECT trail_json FROM exploration_trails WHERE namespace_id = ? AND learner_opaque_id = ? ORDER BY trail_id ASC')
-      .all(namespaceId, learnerOpaqueId) as { trail_json: string }[];
-    return rows.map((r) => ExplorationTrailViewSchema.parse(JSON.parse(r.trail_json)));
+      .prepare('SELECT trail_id, trail_json FROM exploration_trails WHERE namespace_id = ? AND learner_opaque_id = ? ORDER BY trail_id ASC')
+      .all(namespaceId, learnerOpaqueId);
+    const out: ReturnType<typeof ExplorationTrailViewSchema.parse>[] = [];
+    for (const rawRow of rows) {
+      const parsedRow = explorationTrailRow.safeParse(rawRow);
+      if (!parsedRow.success) {
+        warnCorruptCognitiveRow({
+          table: 'exploration_trails',
+          reason: 'invalid_row',
+          namespaceId,
+          learnerOpaqueId,
+          recordId: '<unknown>',
+        });
+        continue;
+      }
+      let rawTrail: unknown;
+      try {
+        rawTrail = JSON.parse(parsedRow.data.trail_json);
+      } catch {
+        warnCorruptCognitiveRow({
+          table: 'exploration_trails',
+          reason: 'invalid_json',
+          namespaceId,
+          learnerOpaqueId,
+          recordId: parsedRow.data.trail_id,
+        });
+        continue;
+      }
+      const validated = ExplorationTrailViewSchema.safeParse(rawTrail);
+      if (!validated.success) {
+        warnCorruptCognitiveRow({
+          table: 'exploration_trails',
+          reason: 'schema_mismatch',
+          namespaceId,
+          learnerOpaqueId,
+          recordId: parsedRow.data.trail_id,
+        });
+        continue;
+      }
+      out.push(validated.data);
+    }
+    return out;
   }
 
   getProjectionCursor(namespaceId: NamespaceId): string {

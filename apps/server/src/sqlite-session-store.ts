@@ -1,14 +1,14 @@
 /**
  * Real SQLite SessionStore for OwnClass Dual-Cookie Authentication
  *
- * Security-hardened (H-4, L-2, C-1, Pre443 M1-4):
+ * Security-hardened (H-4, L-2, C-1, Pre443 M1-4, PR-C):
  * - Stores SHA-256(`token`) hashes (`token_hash`) in SQLite, never plaintext tokens.
  * - Binds paired personal teacher + student sessions via `session_group_id` for atomic
  *   dual-portal revocation on logout or password reset.
  * - Filters expired sessions in SQL when `nowIso` is provided and exposes `pruneExpired(nowIso)`.
  * - Enforces `host_disabled_accounts` exclusion inside `findByToken` so disabled accounts are
  *   immediately rejected across all routes, and exposes `revokeBySubject` for immediate revocation.
- * - Validates `nowIso` and `ttlMs > 0` before inserting.
+ * - Self-heals NULL or legacy non-UUID `device_id` on `bindDevice` and tolerates dirty columns on logout.
  */
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
@@ -55,19 +55,23 @@ const sessionRowSchema = z
   })
   .optional();
 
-const sessionRevokeRowSchema = z
+const rawSessionDeviceRowSchema = z
   .object({
-    namespace_id: z.string(),
-    is_personal_account: z.union([z.literal(0), z.literal(1)]),
-    session_group_id: z.string().nullable().optional(),
+    device_id: z.string().nullable(),
   })
   .optional();
 
+const tolerantSessionRevokeRowSchema = z.object({
+  namespace_id: z.unknown(),
+  is_personal_account: z.unknown(),
+  session_group_id: z.unknown(),
+});
+
 export function personalAccountOwner(db: Database.Database, namespaceId: string): string | undefined {
-  return z
+  const parsed = z
     .object({ account_id: z.string() })
     .optional()
-    .parse(
+    .safeParse(
       db
         .prepare(
           `SELECT a.account_id FROM host_accounts a JOIN host_kv_prefs p
@@ -76,7 +80,8 @@ export function personalAccountOwner(db: Database.Database, namespaceId: string)
            ORDER BY a.account_id LIMIT 1`,
         )
         .get(namespaceId),
-    )?.account_id;
+    );
+  return parsed.success ? parsed.data?.account_id : undefined;
 }
 
 export function isAccountDisabled(db: Database.Database, accountId: string): boolean {
@@ -202,15 +207,22 @@ export class SqliteSessionStore implements SessionStore {
     const id = z.uuid().safeParse(deviceId);
     const db = this.getDb();
     const tokenHash = hashToken(token);
-    if (id.success) {
-      db.prepare('UPDATE host_sessions SET device_id = ? WHERE token_hash = ? AND device_id IS NULL').run(id.data, tokenHash);
-    }
-    return (
-      z
-        .object({ device_id: z.uuid().nullable() })
-        .optional()
-        .parse(db.prepare('SELECT device_id FROM host_sessions WHERE token_hash = ?').get(tokenHash))?.device_id ?? null
+    const current = rawSessionDeviceRowSchema.safeParse(
+      db.prepare('SELECT device_id FROM host_sessions WHERE token_hash = ?').get(tokenHash),
     );
+    if (!current.success || !current.data) {
+      return null;
+    }
+    const rawDeviceId = current.data.device_id;
+    const existingValid = z.uuid().safeParse(rawDeviceId);
+    if (existingValid.success) {
+      return existingValid.data;
+    }
+    const healed = id.success ? id.data : null;
+    if (rawDeviceId !== healed) {
+      db.prepare('UPDATE host_sessions SET device_id = ? WHERE token_hash = ?').run(healed, tokenHash);
+    }
+    return healed;
   }
 
   createPersonalSessions(input: {
@@ -258,21 +270,38 @@ export class SqliteSessionStore implements SessionStore {
     const tokenHash = hashToken(token);
     return db
       .transaction(() => {
-        const row = sessionRevokeRowSchema.parse(
-          db.prepare('SELECT namespace_id, is_personal_account, session_group_id FROM host_sessions WHERE token_hash = ?').get(tokenHash),
-        );
-        if (!row) return { revoked: false, paired: false };
-        db.prepare('DELETE FROM host_sessions WHERE token_hash = ?').run(tokenHash);
-        if (row.session_group_id) {
-          db.prepare('DELETE FROM host_sessions WHERE session_group_id = ?').run(row.session_group_id);
+        const rawRow = db
+          .prepare('SELECT namespace_id, is_personal_account, session_group_id FROM host_sessions WHERE token_hash = ?')
+          .get(tokenHash);
+        if (!rawRow) return { revoked: false, paired: false };
+        const deleted = db.prepare('DELETE FROM host_sessions WHERE token_hash = ?').run(tokenHash).changes > 0;
+        const parsed = tolerantSessionRevokeRowSchema.safeParse(rawRow);
+        if (!parsed.success) {
+          return { revoked: deleted, paired: false };
+        }
+        const sessionGroupId =
+          typeof parsed.data.session_group_id === 'string' && parsed.data.session_group_id.trim().length > 0
+            ? parsed.data.session_group_id.trim()
+            : null;
+        if (sessionGroupId !== null) {
+          db.prepare('DELETE FROM host_sessions WHERE session_group_id = ?').run(sessionGroupId);
           return { revoked: true, paired: true };
         }
-        const isPersonal = row.is_personal_account === 1 || personalAccountOwner(db, row.namespace_id) !== undefined;
-        if (isPersonal) {
-          db.prepare('DELETE FROM host_sessions WHERE namespace_id = ? AND is_personal_account = 1').run(row.namespace_id);
+        const namespaceId =
+          typeof parsed.data.namespace_id === 'string' && parsed.data.namespace_id.length > 0
+            ? parsed.data.namespace_id
+            : null;
+        const rawFlag = parsed.data.is_personal_account;
+        const isPersonal =
+          rawFlag === 1 ||
+          rawFlag === true ||
+          rawFlag === '1' ||
+          (namespaceId !== null && personalAccountOwner(db, namespaceId) !== undefined);
+        if (isPersonal && namespaceId !== null) {
+          db.prepare('DELETE FROM host_sessions WHERE namespace_id = ? AND is_personal_account = 1').run(namespaceId);
           return { revoked: true, paired: true };
         }
-        return { revoked: true, paired: false };
+        return { revoked: deleted, paired: false };
       })
       .immediate();
   }

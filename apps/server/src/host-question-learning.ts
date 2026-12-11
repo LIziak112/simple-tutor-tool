@@ -20,6 +20,14 @@ const questionRow = z.object({
   student_flag: studentFlagSchema.nullable(),
   metadata_json: z.string().nullable().optional(),
 });
+const focusRow = z.object({
+  run_id: z.string(),
+  active_sec: count.nullable(),
+});
+const questionBatchRow = questionRow.extend({
+  run_id: z.string(),
+  node_id: z.string(),
+});
 
 interface QuestionScope {
   readonly namespaceId: string;
@@ -27,6 +35,22 @@ interface QuestionScope {
   readonly nodeId: string;
 }
 const key = ({ namespaceId, runId, nodeId }: QuestionScope) => [namespaceId, runId, nodeId] as const;
+
+function warnInvalidQuestionLearning(details: {
+  readonly table: string;
+  readonly reason: 'invalid_row' | 'invalid_json' | 'schema_mismatch';
+  readonly namespaceId: string;
+  readonly runId?: string | undefined;
+  readonly nodeId?: string | undefined;
+}): void {
+  console.warn(
+    JSON.stringify({
+      level: 'warn',
+      event: 'question_learning_deserialization_failed',
+      ...details,
+    }),
+  );
+}
 
 export function ensureQuestionLearningSchema(db: Database.Database) {
   db.exec(`
@@ -77,17 +101,65 @@ export function restoreLegacyQuestionLearning(
 }
 
 function questionFacts(db: Database.Database, scope: QuestionScope) {
-  return questionRow.optional().parse(db.prepare(`SELECT source, active_sec, change_count, student_flag, answered_once, m.metadata_json
-    FROM host_question_learning q LEFT JOIN host_legacy_response_metadata m USING (namespace_id, run_id, node_id)
-    WHERE q.namespace_id=? AND q.run_id=? AND q.node_id=?`).get(...key(scope)));
+  const raw = db
+    .prepare(
+      `SELECT source, active_sec, change_count, student_flag, answered_once, m.metadata_json
+       FROM host_question_learning q LEFT JOIN host_legacy_response_metadata m USING (namespace_id, run_id, node_id)
+       WHERE q.namespace_id=? AND q.run_id=? AND q.node_id=?`,
+    )
+    .get(...key(scope));
+  if (raw === undefined) return undefined;
+  const parsed = questionRow.safeParse(raw);
+  if (!parsed.success) {
+    warnInvalidQuestionLearning({
+      table: 'host_question_learning',
+      reason: 'invalid_row',
+      namespaceId: scope.namespaceId,
+      runId: scope.runId,
+      nodeId: scope.nodeId,
+    });
+    return undefined;
+  }
+  return parsed.data;
+}
+
+function parseLegacyMetadataSafe(
+  rawJson: string | null | undefined,
+  context: { readonly namespaceId: string; readonly runId?: string | undefined; readonly nodeId?: string | undefined },
+): z.infer<typeof legacyMetadata> | undefined {
+  if (rawJson == null) return undefined;
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(rawJson);
+  } catch {
+    warnInvalidQuestionLearning({
+      table: 'host_legacy_response_metadata',
+      reason: 'invalid_json',
+      ...context,
+    });
+    return undefined;
+  }
+  const parsed = legacyMetadata.safeParse(decoded);
+  if (!parsed.success) {
+    warnInvalidQuestionLearning({
+      table: 'host_legacy_response_metadata',
+      reason: 'schema_mismatch',
+      ...context,
+    });
+    return undefined;
+  }
+  return parsed.data;
 }
 
 export function readQuestionLearning(db: Database.Database, scope: QuestionScope) {
-  return projectQuestionLearning(questionFacts(db, scope));
+  return projectQuestionLearning(questionFacts(db, scope), scope);
 }
 
-function projectQuestionLearning(row: z.infer<typeof questionRow> | undefined) {
-  const metadata = row?.metadata_json == null ? undefined : legacyMetadata.parse(JSON.parse(row.metadata_json));
+function projectQuestionLearning(
+  row: z.infer<typeof questionRow> | undefined,
+  context: { readonly namespaceId: string; readonly runId?: string | undefined; readonly nodeId?: string | undefined },
+) {
+  const metadata = parseLegacyMetadataSafe(row?.metadata_json, context);
   return {
     time: row?.source === 'v2_response' ? legacyFocus.parse(row.active_sec) : undefined,
     changeCount: row?.change_count ?? null,
@@ -99,28 +171,67 @@ function projectQuestionLearning(row: z.infer<typeof questionRow> | undefined) {
 
 export function readLearningFactsForRuns(db: Database.Database, namespaceId: string, runIds: readonly string[]) {
   const runs = JSON.stringify(runIds);
-  const focus = z.array(z.object({ run_id: z.string(), active_sec: count.nullable() })).parse(db.prepare(`
-    SELECT run_id,active_sec FROM host_legacy_run_focus WHERE namespace_id=? AND run_id IN (SELECT value FROM json_each(?))`)
-    .all(namespaceId, runs));
-  const questionFacts = questionRow.extend({ run_id: z.string(), node_id: z.string() }).array().parse(db.prepare(`
-    SELECT q.run_id,q.node_id,source,active_sec,change_count,student_flag,answered_once,m.metadata_json
-    FROM host_question_learning q LEFT JOIN host_legacy_response_metadata m USING (namespace_id, run_id, node_id)
-    WHERE q.namespace_id=? AND q.run_id IN (SELECT value FROM json_each(?))`).all(namespaceId, runs));
-  const byRun = new Map<string, Map<string, z.infer<typeof questionRow>>>();
-  for (const row of questionFacts) {
-    const nodes = byRun.get(row.run_id) ?? new Map();
-    nodes.set(row.node_id, row);
-    byRun.set(row.run_id, nodes);
+  const rawFocusRows = db
+    .prepare(
+      'SELECT run_id,active_sec FROM host_legacy_run_focus WHERE namespace_id=? AND run_id IN (SELECT value FROM json_each(?))',
+    )
+    .all(namespaceId, runs);
+  const runFocus = new Map<string, z.infer<typeof legacyFocus>>();
+  for (const rawRow of rawFocusRows) {
+    const parsed = focusRow.safeParse(rawRow);
+    if (!parsed.success) {
+      warnInvalidQuestionLearning({ table: 'host_legacy_run_focus', reason: 'invalid_row', namespaceId });
+      continue;
+    }
+    runFocus.set(parsed.data.run_id, legacyFocus.parse(parsed.data.active_sec));
   }
-  const runFocus = new Map(focus.map(row => [row.run_id, legacyFocus.parse(row.active_sec)]));
-  return { runFocus, questionLearning: (runId: string, nodeId: string) => projectQuestionLearning(byRun.get(runId)?.get(nodeId)) };
+
+  const rawQuestionRows = db
+    .prepare(
+      `SELECT q.run_id,q.node_id,source,active_sec,change_count,student_flag,answered_once,m.metadata_json
+       FROM host_question_learning q LEFT JOIN host_legacy_response_metadata m USING (namespace_id, run_id, node_id)
+       WHERE q.namespace_id=? AND q.run_id IN (SELECT value FROM json_each(?))`,
+    )
+    .all(namespaceId, runs);
+  const byRun = new Map<string, Map<string, z.infer<typeof questionRow>>>();
+  for (const rawRow of rawQuestionRows) {
+    const parsed = questionBatchRow.safeParse(rawRow);
+    if (!parsed.success) {
+      const fallbackIds = z
+        .object({ run_id: z.string().optional(), node_id: z.string().optional() })
+        .safeParse(rawRow).data;
+      warnInvalidQuestionLearning({
+        table: 'host_question_learning',
+        reason: 'invalid_row',
+        namespaceId,
+        runId: fallbackIds?.run_id,
+        nodeId: fallbackIds?.node_id,
+      });
+      continue;
+    }
+    const nodes = byRun.get(parsed.data.run_id) ?? new Map<string, z.infer<typeof questionRow>>();
+    nodes.set(parsed.data.node_id, parsed.data);
+    byRun.set(parsed.data.run_id, nodes);
+  }
+
+  return {
+    runFocus,
+    questionLearning: (runId: string, nodeId: string) =>
+      projectQuestionLearning(byRun.get(runId)?.get(nodeId), { namespaceId, runId, nodeId }),
+  };
 }
 
 export function readLegacyRunFocus(db: Database.Database, namespaceId: string, runId: string) {
-  const row = z.object({ active_sec: count.nullable() }).optional().parse(db.prepare(
-    'SELECT active_sec FROM host_legacy_run_focus WHERE namespace_id=? AND run_id=?',
-  ).get(namespaceId, runId));
-  return row ? legacyFocus.parse(row.active_sec) : undefined;
+  const raw = db
+    .prepare('SELECT active_sec FROM host_legacy_run_focus WHERE namespace_id=? AND run_id=?')
+    .get(namespaceId, runId);
+  if (raw === undefined) return undefined;
+  const parsed = z.object({ active_sec: count.nullable() }).safeParse(raw);
+  if (!parsed.success) {
+    warnInvalidQuestionLearning({ table: 'host_legacy_run_focus', reason: 'invalid_row', namespaceId, runId });
+    return undefined;
+  }
+  return legacyFocus.parse(parsed.data.active_sec);
 }
 
 /** Called within the answer draft CAS transaction, after the expected revision matches. */
@@ -154,9 +265,24 @@ export function hasQuestionCorrection(db: Database.Database, scope: QuestionScop
 }
 
 export function readQuestionCorrection(db: Database.Database, scope: QuestionScope) {
-  return studentCorrectionNoteSchema.optional().parse(db.prepare(
-    'SELECT text,revision,updated_at AS updatedAt FROM host_question_corrections WHERE namespace_id=? AND run_id=? AND node_id=?',
-  ).get(...key(scope))) ?? null;
+  const raw = db
+    .prepare(
+      'SELECT text,revision,updated_at AS updatedAt FROM host_question_corrections WHERE namespace_id=? AND run_id=? AND node_id=?',
+    )
+    .get(...key(scope));
+  if (raw === undefined) return null;
+  const parsed = studentCorrectionNoteSchema.safeParse(raw);
+  if (!parsed.success) {
+    warnInvalidQuestionLearning({
+      table: 'host_question_corrections',
+      reason: 'invalid_row',
+      namespaceId: scope.namespaceId,
+      runId: scope.runId,
+      nodeId: scope.nodeId,
+    });
+    return null;
+  }
+  return parsed.data;
 }
 
 export function saveQuestionCorrection(db: Database.Database, scope: QuestionScope, text: string, expectedRevision: number, updatedAt: string) {
