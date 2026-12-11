@@ -1,15 +1,10 @@
 import type { StudentCourseListData } from "@tutor/contract";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { resetPinStoreCacheForTests } from "@/features/student/course-pin-store";
 import { fetchStudentCoursesApi } from "@/test/api-mock-seam";
-import { screen } from "@/test/render-with-portal";
+import { fireEvent, screen, within } from "@/test/render-with-portal";
 import { renderWithStudentRoutes } from "@/test/student-routes";
 import StudentCoursesPage from "./StudentCoursesPage";
-
-/**
- * 我的课程页组件测试（T2A.5）：课程卡片渲染（名称/简介/计数/进度条/链接）、
- * 「按讲义浏览」二级入口、空态、错误态。API 层 mock
- * （后端行为由 student-courses.test.ts 覆盖）。
- */
 
 vi.mock("@/test/api-mock-seam", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/test/api-mock-seam")>();
@@ -25,7 +20,7 @@ const COURSES: StudentCourseListData = {
   courses: [
     {
       id: "12121212-1212-4121-8121-121212121212",
-      name: "初一上",
+      name: "初一数学上",
       description: "有理数与数轴",
       visibleLectureCount: 3,
       visibleUnitCount: 5,
@@ -33,7 +28,7 @@ const COURSES: StudentCourseListData = {
     },
     {
       id: "23232323-2323-4232-8232-232323232323",
-      name: "计算专项",
+      name: "物理力学专项",
       description: null,
       visibleLectureCount: 2,
       visibleUnitCount: 0,
@@ -52,28 +47,54 @@ function renderPage() {
 
 beforeEach(() => {
   mockedCourses.mockReset();
+  resetPinStoreCacheForTests();
+  window.localStorage.clear();
 });
 
 describe("StudentCoursesPage", () => {
-  it("渲染课程卡片：名称、简介、可见计数、进度条与目录链接", async () => {
+  it("渲染课程主从列表：名称、简介、可见计数、进度条与目录链接", async () => {
     mockedCourses.mockResolvedValue(COURSES);
     renderPage();
 
-    const first = await screen.findByRole("link", {
-      name: "打开课程 初一上",
+    const list = await screen.findByRole("list", { name: "课程列表" });
+    const first = within(list).getByRole("link", {
+      name: "打开课程 初一数学上",
     });
     expect(first).toHaveAttribute(
       "href",
       "/s/courses/12121212-1212-4121-8121-121212121212",
     );
-    expect(screen.getByText("有理数与数轴")).toBeInTheDocument();
-    expect(screen.getByText("3 篇讲义 · 5 个练习")).toBeInTheDocument();
-    expect(screen.getByText("0/5")).toBeInTheDocument();
-    // 无可见练习：显示「练习即将开放」
-    expect(screen.getByText("练习即将开放")).toBeInTheDocument();
+    expect(within(list).getByText("有理数与数轴")).toBeInTheDocument();
+    expect(within(list).getByText("3 篇讲义 · 5 个练习")).toBeInTheDocument();
+    expect(within(list).getByText("0/5")).toBeInTheDocument();
+    expect(within(list).getByText("练习即将开放")).toBeInTheDocument();
     expect(
-      screen.getByRole("link", { name: "打开课程 计算专项" }),
+      within(list).getByRole("link", { name: "打开课程 物理力学专项" }),
     ).toBeInTheDocument();
+  });
+
+  it("支持关键词搜索、行内清空、无匹配同步空态重置与星标置顶", async () => {
+    mockedCourses.mockResolvedValue(COURSES);
+    renderPage();
+
+    await screen.findByRole("list", { name: "课程列表" });
+    const search = screen.getByRole("searchbox", { name: "搜索课程" });
+    fireEvent.change(search, { target: { value: "不存在的课程" } });
+    expect(screen.getByText("没有匹配的课程")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "重置筛选" }));
+    const list = screen.getByRole("list", { name: "课程列表" });
+    expect(
+      within(list).getByRole("link", { name: "打开课程 物理力学专项" }),
+    ).toBeInTheDocument();
+
+    const pinBtn = within(list).getByRole("button", {
+      name: "置顶 物理力学专项 到首页",
+    });
+    fireEvent.click(pinBtn);
+    expect(
+      within(list).getByRole("button", { name: "取消置顶 物理力学专项" }),
+    ).toHaveAttribute("aria-pressed", "true");
   });
 
   it("「按讲义浏览」二级入口指向讲义列表", async () => {
