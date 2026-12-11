@@ -114,12 +114,6 @@ function isValidIdentitySegment(value: unknown): value is string {
   );
 }
 
-/**
- * `localScope` 身份完整性门禁：
- * 严格校验 `(namespaceId, principalId, authContextEpoch, runId, restoreIncarnation)` 五元组、
- * 擦除世代对 `(learnerOpaqueId, originErasureSeq)` 及投影视图 `runId` 一致性；
- * 会话切换瞬间若出现空值、半残缺身份、跨卷旧视图或已中止会话信号，一律阻断离线仓读写。
- */
 export function resolveValidatedLocalScope(input: {
   readonly namespaceId?: NamespaceId | undefined;
   readonly principalId?: PrincipalId | undefined;
@@ -303,8 +297,8 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     frozenInk: drafts.latestFrozenInkRef?.current ?? drafts.frozenInk,
     dirtyInkKeys: drafts.dirtyInkKeysRef.current,
   });
-  const snapshotRef = useRef({ readOnly, draftReady, spec: p.spec, publicItems: p.publicItems, projection, drafts, submission, flagged: flags.flagged });
-  snapshotRef.current = { readOnly, draftReady, spec: p.spec, publicItems: p.publicItems, projection, drafts, submission, flagged: flags.flagged };
+  const snapshotRef = useRef({ readOnly, draftReady, spec: p.spec, publicItems: p.publicItems, projection, drafts, submission, telemetry, flagged: flags.flagged });
+  snapshotRef.current = { readOnly, draftReady, spec: p.spec, publicItems: p.publicItems, projection, drafts, submission, telemetry, flagged: flags.flagged };
 
   const activateNodeInPlace = useCallback((nextNodeId: NodeId) => {
     setActiveNodeId((prev) => {
@@ -406,6 +400,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
       snap.projection.acceptServerProjection(res.value.view);
       p.onCommandComplete?.();
     }
+    await snap.telemetry.flushBeforeAttemptSubmit?.();
     return true;
   }, [p.client, p.onCommandComplete, p.runId]);
 
@@ -506,13 +501,23 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     setSplitMaterialKeys((prev) => (prev[materialKey] === isSplit ? prev : { ...prev, [materialKey]: isSplit }));
   }, []);
 
+  const effectiveAnswersReleased = useMemo(() => {
+    if (p.reviewSupplemental?.contextMeta) {
+      return p.reviewSupplemental.contextMeta.answersReleased;
+    }
+    const v = projection.view;
+    if (!v) return false;
+    return p.spec.nodes.some((n) => v.nodes?.[n.nodeId]?.feedback !== undefined);
+  }, [p.reviewSupplemental?.contextMeta, p.spec.nodes, projection.view]);
+
   const reviewContextValue = useMemo<KernelReviewWorkspaceContextValue>(() => ({
-    runId: p.runId, reviewAttemptId: p.reviewAttemptId, baseUrl: p.baseUrl ?? '', readOnly, questionNoByNodeId,
+    runId: p.runId, reviewAttemptId: p.reviewAttemptId, baseUrl: p.baseUrl ?? '', readOnly,
+    answersReleased: effectiveAnswersReleased, questionNoByNodeId,
     reviewFactByNodeId: p.reviewSupplemental?.reviewFactByNodeId ?? new Map(),
     rubricByNodeId: p.reviewSupplemental?.rubricByNodeId ?? new Map(),
     onCorrectionSaved: (nid, note) => p.reviewSupplemental?.updateCorrectionNote(nid, note),
     onRubricUpdated: (nid, rev) => p.reviewSupplemental?.updateRubricReview(nid, rev),
-  }), [p.baseUrl, p.reviewAttemptId, p.reviewSupplemental, p.runId, questionNoByNodeId, readOnly]);
+  }), [effectiveAnswersReleased, p.baseUrl, p.reviewAttemptId, p.reviewSupplemental, p.runId, questionNoByNodeId, readOnly]);
 
   if (!readOnly && (drafts.draftReceipt === 'loading' || drafts.draftReceipt === 'read_error')) {
     return <div role="status" className="w-full py-8 text-sm">{drafts.draftReceipt === 'loading' ? '正在读取本机草稿…' : <button type="button" onClick={drafts.retryDraftRead}>本机草稿读取失败 · 重试</button>}</div>;
@@ -524,7 +529,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const view = projection.view;
   const canWholeSubmit = Boolean(p.onHostRequestSubmit || p.onSubmitAttempt);
   const deliveredScalars = extractScalarDraftsFromView(view);
-  const { cards } = buildQuestionStatusItems(p.spec, view, p.publicItems, drafts, focusedSpec?.nodeId, readOnly, flags.flagged, flags.unsure, layoutMode);
+  const { cards } = buildQuestionStatusItems(p.spec, view, p.publicItems, drafts, focusedSpec?.nodeId, readOnly, flags.flagged, flags.unsure, layoutMode, effectiveAnswersReleased);
   const cardByNodeId = new Map(cards.map((c) => [c.nodeId, c]));
   const answeredCount = cards.filter((c) => c.answered).length;
   const submittedCount = cards.filter((c) => c.submitted).length;
@@ -568,7 +573,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const hasPageHeaderTools =
     SHARED_TOOL_REGISTRY.resolveTriggersForMount('page-header', pageHeaderContext, effectivePlacement).length > 0;
   const shared: KernelWorkspaceSharedProps = {
-    runId: p.runId, localScope: p.localScope, readOnly, showCardSubmitBar, isLesson,
+    runId: p.runId, localScope: p.localScope, readOnly, answersReleased: effectiveAnswersReleased, showCardSubmitBar, isLesson,
     reviewAttemptId: p.reviewAttemptId, allScopeKeys, deliveredScalars, view, publicItems: p.publicItems, client: p.client, focusedNodeId: focusedSpec?.nodeId,
     onSelectNode: activateNodeInPlace, toolController, effectivePlacement, companionDrafts,
     drafts: workspaceDrafts, pendingKeys: submission.pendingKeys, scratchFlushers: submission.scratchFlushers, submittedEvidence,

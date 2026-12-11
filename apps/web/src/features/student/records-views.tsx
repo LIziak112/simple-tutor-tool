@@ -94,9 +94,11 @@ export function RecordCard({
         <p className="flex flex-wrap items-center gap-2 sm:col-span-2">
           <SourceBadge sourceType={row.sourceType} />
           <RecordStatusBadge status={row.status} />
-          <span className="text-xs tabular-nums text-muted-foreground">
-            {attemptTimeLabel(row.time)}
-          </span>
+          {(!isDraft || row.time !== undefined) && (
+            <span className="text-xs tabular-nums text-muted-foreground">
+              {attemptTimeLabel(row.time)}
+            </span>
+          )}
           <span className="ml-auto text-xs tabular-nums text-muted-foreground">
             {sort === "activity_desc" ? "最近作答 " : "开始于 "}
             {formatCnTime(activityAt)}

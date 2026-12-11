@@ -1,10 +1,15 @@
 /**
- * Pure formatting, tool-placement derivation, and answer unwrapping helpers
- * for KernelAttemptWorkspace.
+ * Pure formatting, tool-placement derivation, 7-state settled outcome classification,
+ * and answer unwrapping helpers for KernelAttemptWorkspace.
  */
-import type { DeliveryFact, OperationId, ProjectedView } from '@learning-kernel/core';
+import type { DeliveryFact, OperationId, ProjectedNodeView, ProjectedView } from '@learning-kernel/core';
 import type { PublicRunSpec, ToolPlacementConfig, ToolPlacementOverride } from '@ownclass/web-sdk';
-import { formatQuestionAnswers, questionAnswersSchema } from '@tutor/contract';
+import {
+  formatQuestionAnswers,
+  isGradeableDelivery,
+  questionAnswersSchema,
+  selectEffectiveNodeDelivery,
+} from '@tutor/contract';
 import type { QuestionPillStatus } from '@/components/patterns/QuestionPillStrip';
 
 export interface OutcomeBadge { readonly label: string; readonly tone: string }
@@ -29,6 +34,23 @@ export type WorkspaceSaveIndicator =
   | { readonly tone: 'error'; readonly label: '本机草稿保存失败' }
   | { readonly tone: 'saved'; readonly label: '草稿已存到本机' | '全部已保存' };
 export type FeedbackAnswerLabels = NonNullable<Parameters<typeof formatQuestionAnswers>[1]>['labels'];
+
+export type SettledNodeOutcomeKind =
+  | 'unreleased'
+  | 'blind_hidden'
+  | 'unanswered'
+  | 'correct'
+  | 'wrong'
+  | 'pending_self_review'
+  | 'pending_teacher';
+
+export interface ClassifySettledNodeOutcomeInput {
+  readonly nodeView: ProjectedNodeView | undefined;
+  readonly readOnly: boolean;
+  readonly answersReleased: boolean;
+  readonly isBlindNode?: boolean | undefined;
+  readonly gradingPolicy?: string | undefined;
+}
 
 export const KERNEL_QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = {
   choice: '单选', 'single-choice': '单选', multi: '多选', 'multi-choice': '多选', 'multiple-choice': '多选',
@@ -59,6 +81,11 @@ export function formatFeedbackAssetLabel(key: string, totalHintCount = 1): strin
   return '反馈详情';
 }
 
+const WARNING_TONE = 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]';
+const DANGER_TONE = 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]';
+const INFO_TONE = 'border-[var(--status-info-border)] bg-[var(--status-info-bg)] text-[var(--status-info-fg)]';
+const NEUTRAL_TONE = 'border-[var(--border-hairline)] bg-muted/60 text-muted-foreground';
+
 const KNOWN_OUTCOME_BADGES: Readonly<Record<string, OutcomeBadge>> = {
   correct: {
     label: '回答正确',
@@ -66,17 +93,73 @@ const KNOWN_OUTCOME_BADGES: Readonly<Record<string, OutcomeBadge>> = {
   },
   incorrect: {
     label: '需要订正',
-    tone: 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]',
+    tone: DANGER_TONE,
+  },
+  partial: {
+    label: '部分正确',
+    tone: WARNING_TONE,
+  },
+  incomplete: {
+    label: '作答不完整',
+    tone: DANGER_TONE,
+  },
+  uncertain: {
+    label: '待确认',
+    tone: WARNING_TONE,
+  },
+  unscorable: {
+    label: '无法自动判分',
+    tone: WARNING_TONE,
+  },
+  unanswered: {
+    label: '未作答',
+    tone: NEUTRAL_TONE,
   },
   pending: {
     label: '待老师批改',
-    tone: 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]',
+    tone: WARNING_TONE,
   },
   pending_review: {
     label: '待老师批改',
-    tone: 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]',
+    tone: WARNING_TONE,
+  },
+  pending_teacher: {
+    label: '待老师批改',
+    tone: WARNING_TONE,
+  },
+  pending_self_review: {
+    label: '待自评',
+    tone: INFO_TONE,
   },
 };
+
+const WRONG_OUTCOME_SET = new Set([
+  'incorrect',
+  'partial',
+  'incomplete',
+  'uncertain',
+  'unscorable',
+]);
+
+export function classifySettledNodeOutcome(
+  input: ClassifySettledNodeOutcomeInput,
+): SettledNodeOutcomeKind {
+  const { nodeView, answersReleased, isBlindNode = false, gradingPolicy } = input;
+  if (isBlindNode) return 'blind_hidden';
+  const hasNodeFeedback = nodeView?.feedback !== undefined;
+  if (!answersReleased && !hasNodeFeedback) return 'unreleased';
+
+  const rawOutcome = nodeView?.feedback?.verdictFields?.outcome;
+  if (rawOutcome === 'correct') return 'correct';
+
+  const answered = isGradeableDelivery(selectEffectiveNodeDelivery(nodeView));
+  if (!answered) return 'unanswered';
+
+  if (typeof rawOutcome === 'string' && WRONG_OUTCOME_SET.has(rawOutcome)) {
+    return 'wrong';
+  }
+  return gradingPolicy === 'reference_self' ? 'pending_self_review' : 'pending_teacher';
+}
 
 export function makeStableOpId(prefix: string): OperationId {
   const rand = typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -89,7 +172,7 @@ export function formatOutcomeBadge(outcome: unknown): OutcomeBadge | null {
   if (typeof outcome !== 'string' || outcome.length === 0) return null;
   return KNOWN_OUTCOME_BADGES[outcome] ?? {
     label: outcome,
-    tone: 'border-[var(--status-info-border)] bg-[var(--status-info-bg)] text-[var(--status-info-fg)]',
+    tone: INFO_TONE,
   };
 }
 
@@ -179,12 +262,21 @@ function seedEntryScalarDraft(nodeId: string, entry: DeliveryFact['entries'][num
   const key = `${nodeId}:${entry.slotId}`;
   if (key in seeded) return;
   const payload = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
-  if (payload?.kind === 'scalar' && payload.value !== undefined && payload.value !== null) {
+  if (!payload || payload.kind === 'explicit_blank') {
+    seeded[key] = '';
+    return;
+  }
+  if (payload.kind === 'scalar' && payload.value !== undefined && payload.value !== null) {
     seeded[key] = unwrapLegacyAnswerValue(payload.value);
   }
 }
 
-function seedNodeScalarDrafts(nodeId: string, deliveries: readonly DeliveryFact[], seeded: Record<string, string>): void {
+function seedNodeScalarDrafts(nodeId: string, nodeView: ProjectedNodeView, seeded: Record<string, string>): void {
+  const effective = selectEffectiveNodeDelivery(nodeView);
+  if (effective) {
+    for (const entry of effective.entries) seedEntryScalarDraft(nodeId, entry, seeded);
+  }
+  const deliveries = nodeView.attempts?.at(-1)?.deliveries ?? [];
   for (let i = deliveries.length - 1; i >= 0; i--) {
     const delivery = deliveries[i];
     if (!delivery) continue;
@@ -196,7 +288,7 @@ export function extractScalarDraftsFromView(view: ProjectedView): Record<string,
   const seeded: Record<string, string> = {};
   if (!view.nodes) return seeded;
   for (const [nodeId, nodeView] of Object.entries(view.nodes)) {
-    seedNodeScalarDrafts(nodeId, nodeView.attempts?.at(-1)?.deliveries ?? [], seeded);
+    seedNodeScalarDrafts(nodeId, nodeView, seeded);
   }
   return seeded;
 }
@@ -249,7 +341,9 @@ export function resolveQuestionPillStatus(
   completionText?: string,
 ): { readonly status: QuestionPillStatus; readonly statusText: string } {
   if (outcome === 'correct') return { status: 'correct', statusText: '回答正确' };
-  if (outcome === 'incorrect') return { status: 'incorrect', statusText: '待订正' };
+  if (typeof outcome === 'string' && WRONG_OUTCOME_SET.has(outcome)) {
+    return { status: 'incorrect', statusText: '待订正' };
+  }
   if (hasSubmission) return { status: 'submitted', statusText: '已提交' };
   const state =
     typeof completionState === 'boolean'

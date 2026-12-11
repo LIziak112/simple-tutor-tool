@@ -1,8 +1,13 @@
 import type { ArtifactRef } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
-import { questionPublicSchema, questionSchema, type LearningPackPreviewData } from '@tutor/contract';
+import {
+  questionPublicSchema,
+  questionSchema,
+  type AttemptTime,
+  type LearningPackPreviewData,
+  type ResponseTime,
+} from '@tutor/contract';
 import { z } from 'zod';
-import type { readQuestionLearning } from './host-question-learning.js';
 import type { LearningPackZipEntry } from './learning-pack-zip.js';
 
 const studentIdStringSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/);
@@ -167,6 +172,7 @@ export interface ResponseProjection {
   readonly deliveryId: string;
   readonly questionId: string;
   readonly no: number;
+  readonly answered: boolean;
   readonly answerText: string | null;
   readonly autoCorrect: boolean | null;
   readonly finalCorrect: boolean | null;
@@ -176,7 +182,7 @@ export interface ResponseProjection {
   readonly activeSec: number | null;
   readonly hintsUsed: number;
   readonly changeCount: number | null;
-  readonly time: ReturnType<typeof readQuestionLearning>['time'];
+  readonly time: ResponseTime | undefined;
   readonly timeToFirstHintSec: number | null;
   readonly hintDwellSec: number;
   readonly inkEditCount: number;
@@ -200,6 +206,7 @@ export interface AttemptProjection {
   readonly unitTitle: string | null;
   readonly startedAt: string;
   readonly submittedAt: string;
+  readonly time?: AttemptTime | undefined;
   readonly status: 'submitted' | 'graded';
   readonly responses: readonly ResponseProjection[];
   readonly scoreAuto: number | null;

@@ -55,13 +55,15 @@ export function renderQuestion(question: QuestionProjection, level: 'stem' | 'an
 function buildStudentSummaryRow(student: StudentProjection, attempts: readonly AttemptProjection[]) {
   const own = attempts.filter((attempt) => attempt.studentId === student.id);
   const responses = own.flatMap((attempt) => attempt.responses);
-  const judged = responses.filter((r) => r.finalCorrect !== null);
+  const actionable = responses.filter((r) => r.answered || r.teacherMark !== null || r.finalCorrect === true);
+  const judged = actionable.filter((r) => r.finalCorrect !== null);
   const correct = judged.filter((r) => r.finalCorrect === true).length;
   const activeSecTotal = responses.reduce((sum, r) => sum + (r.activeSec ?? 0), 0);
   const offlineWeighted = responses.reduce((sum, r) => sum + r.offlineShare * (r.activeSec ?? 0), 0);
   return {
     studentId: publicStudentId(student.id), name: student.name, attemptCount: own.length,
-    judgedCount: judged.length, correctCount: correct, pendingCount: responses.length - judged.length,
+    judgedCount: judged.length, correctCount: correct,
+    pendingCount: actionable.filter((r) => r.finalCorrect === null).length,
     selfJudgedCount: 0, correctRate: judged.length > 0 ? Number((correct / judged.length).toFixed(4)) : null,
     activeSecTotal, offlineShare: activeSecTotal > 0 ? Number((offlineWeighted / activeSecTotal).toFixed(4)) : 0,
   };
@@ -114,6 +116,7 @@ export function renderSummaryMarkdown(input: RenderSummaryMarkdownInput): string
 
 function responseJson(response: ResponseProjection): Record<string, unknown> {
   return {
+    ...(response.time ? { time: response.time } : {}),
     attemptId: response.attemptId, studentId: publicStudentId(response.studentId),
     questionId: response.questionId, no: response.no, answerText: response.answerText,
     autoCorrect: response.autoCorrect, finalCorrect: response.finalCorrect,
@@ -124,6 +127,7 @@ function responseJson(response: ResponseProjection): Record<string, unknown> {
 
 function summaryJson(attempt: AttemptProjection): Record<string, unknown> {
   return {
+    ...(attempt.time ? { time: attempt.time } : {}),
     attemptId: attempt.attemptId, studentId: publicStudentId(attempt.studentId),
     sourceType: attempt.sourceType, assignmentId: attempt.assignment?.id ?? null,
     assignmentTitle: attempt.assignment?.title ?? null, courseId: attempt.courseId,

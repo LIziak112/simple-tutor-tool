@@ -16,10 +16,10 @@ import { z } from 'zod';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { workflowStartOptions } from '@/features/practice-prefs/practice-preference-store';
-import { attemptTimeLabel, formatActivitySec } from '@/features/question-display/attempt-time-label';
+import { attemptTimeLabel } from '@/features/question-display/attempt-time-label';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { resolveWrongPracticeHref, type WrongPracticeLaunchResult } from '@/features/student/use-wrong-practice-launcher';
-import { KERNEL_QUESTION_TYPE_LABELS } from './kernel-attempt-formatters.js';
+import { classifySettledNodeOutcome, KERNEL_QUESTION_TYPE_LABELS } from './kernel-attempt-formatters.js';
 
 export type AttemptResultFilterKey = 'all' | 'wrong' | 'pending' | 'unsure' | 'corrected';
 
@@ -104,7 +104,16 @@ export function useAttemptReviewSupplementalData({
                   const existing = next.get(qf.nodeId);
                   if (!existing) {
                     changed = true;
-                    next.set(qf.nodeId, { nodeId: qf.nodeId, questionKey: qf.questionKey, questionNo: idx + 1, stemMd: '', studentFlag: qf.studentFlag, canFlag: false, canCorrect: ctx.answersReleased, correction: null });
+                    next.set(qf.nodeId, {
+                      nodeId: qf.nodeId,
+                      questionKey: qf.questionKey,
+                      questionNo: idx + 1,
+                      stemMd: '',
+                      studentFlag: qf.studentFlag,
+                      canFlag: false,
+                      canCorrect: false,
+                      correction: null,
+                    });
                   } else if (!existing.questionKey) {
                     changed = true;
                     next.set(qf.nodeId, { ...existing, questionKey: qf.questionKey });
@@ -256,7 +265,7 @@ export function KernelAttemptResultSummary(props: KernelAttemptResultSummaryProp
 
 function ResultSummaryBody({
   spec, publicItems, view, supplemental, activeFilter, onFilterChange,
-  headerTitle, startedAt, baseUrl = '', onRedoAttempt, redoLabel = '再做一次', pathname, onNavigate,
+  headerTitle, baseUrl = '', onRedoAttempt, redoLabel = '再做一次', pathname, onNavigate,
 }: KernelAttemptResultSummaryProps & { readonly pathname: string; readonly onNavigate: (to: string) => void }) {
   const runtime = useOptionalPortalRuntime();
   const [practiceBusy, setPracticeBusy] = useState(false);
@@ -272,11 +281,22 @@ function ResultSummaryBody({
 
   const stats = useMemo(() => {
     const totalCount = spec.nodes.length;
+    const hasDisclosableNodeFeedback = spec.nodes.some((n) => view.nodes?.[n.nodeId]?.feedback !== undefined);
+    const breakdownReleased =
+      supplemental.contextMeta !== null
+        ? supplemental.contextMeta.answersReleased
+        : hasDisclosableNodeFeedback;
+    const summaryReleased =
+      breakdownReleased ||
+      view.summary !== undefined ||
+      supplemental.contextMeta?.resultCounts != null;
+
     let correctCount = 0;
     let wrongCount = 0;
+    let unansweredCount = 0;
     let pendingCount = 0;
+    let pendingSelfCount = 0;
     let pendingRubricCount = 0;
-    let hasAnyFeedback = view.summary !== undefined;
     const wrongQuestionIds: string[] = [];
     const wrongNodes: { readonly nodeId: string; readonly fallbackId: string }[] = [];
     const seenWrongIds = new Set<string>();
@@ -284,11 +304,11 @@ function ResultSummaryBody({
 
     for (const nodeSpec of spec.nodes) {
       const nv = view.nodes?.[nodeSpec.nodeId];
-      if (nv?.feedback !== undefined) hasAnyFeedback = true;
       const primaryRef = nodeSpec.slots[0]?.itemRef;
       const item = primaryRef ? publicItems.get(`${primaryRef.itemId}@${primaryRef.version}`) : undefined;
       const meta = parseQuestionSlotMeta(item);
       const payload = isPlainRecord(item?.publicPayload) ? item.publicPayload : null;
+      const gradingPolicy = typeof payload?.['gradingPolicy'] === 'string' ? payload['gradingPolicy'] : undefined;
       const fallbackId = typeof payload?.['id'] === 'string' && payload['id'].trim() ? payload['id'] : nodeSpec.nodeId;
       const qid = supplemental.reviewFactByNodeId.get(nodeSpec.nodeId)?.questionKey ?? contextQuestionKeyByNodeId.get(nodeSpec.nodeId) ?? fallbackId;
       const typeLabel = KERNEL_QUESTION_TYPE_LABELS[meta.questionType] || meta.questionType || '题目';
@@ -297,18 +317,30 @@ function ResultSummaryBody({
       const bucket = byType.get(typeLabel)!;
       bucket.total += 1;
 
-      const rawOutcome = nv?.feedback?.verdictFields?.outcome;
-      if (rawOutcome === 'correct') {
+      const isBlindNode = summaryReleased && !breakdownReleased && nv?.feedback === undefined;
+      const settledKind = classifySettledNodeOutcome({
+        nodeView: nv,
+        readOnly: true,
+        answersReleased: breakdownReleased,
+        isBlindNode,
+        gradingPolicy,
+      });
+
+      if (settledKind === 'correct') {
         correctCount += 1;
         bucket.correct += 1;
-      } else if (rawOutcome === 'incorrect') {
+      } else if (settledKind === 'wrong') {
         wrongCount += 1;
         bucket.wrong += 1;
         wrongNodes.push({ nodeId: nodeSpec.nodeId, fallbackId });
         if (!seenWrongIds.has(qid)) { seenWrongIds.add(qid); wrongQuestionIds.push(qid); }
-      } else if (rawOutcome === 'pending' || rawOutcome === 'pending_review' || Boolean(nv?.hasPendingEval)) {
+      } else if (settledKind === 'pending_teacher') {
         pendingCount += 1;
         bucket.pending += 1;
+      } else if (settledKind === 'pending_self_review') {
+        pendingSelfCount += 1;
+      } else if (settledKind === 'unanswered') {
+        unansweredCount += 1;
       }
 
       if (payload && rubricSchema.safeParse(payload['rubric']).success) {
@@ -317,30 +349,50 @@ function ResultSummaryBody({
       }
     }
 
-    const released = supplemental.contextMeta?.answersReleased !== undefined ? supplemental.contextMeta.answersReleased || hasAnyFeedback : hasAnyFeedback;
-    if (view.summary && correctCount === 0 && view.summary.numerator > 0) correctCount = view.summary.numerator;
+    if (supplemental.contextMeta?.resultCounts) {
+      correctCount = supplemental.contextMeta.resultCounts.correctCount;
+      if (breakdownReleased && supplemental.contextMeta.resultCounts.wrongCount !== undefined) {
+        wrongCount = supplemental.contextMeta.resultCounts.wrongCount;
+      }
+      if (breakdownReleased && supplemental.contextMeta.resultCounts.unansweredCount !== undefined) {
+        unansweredCount = supplemental.contextMeta.resultCounts.unansweredCount;
+      }
+    } else if (view.summary && correctCount === 0 && view.summary.numerator > 0) {
+      correctCount = view.summary.numerator;
+    }
+
     const serverScore = supplemental.contextMeta?.score ?? null;
-    const accuracyPct = !released || totalCount === 0 ? null : serverScore !== null ? serverScore : Math.round((correctCount / totalCount) * 100);
-    const pendingSelfReviewCount = Math.max(supplemental.contextMeta?.pendingSelfReviewCount ?? 0, pendingRubricCount);
+    const accuracyPct = !summaryReleased || totalCount === 0
+      ? null
+      : serverScore !== null
+        ? serverScore
+        : Math.round((correctCount / totalCount) * 100);
+    const pendingSelfReviewCount = Math.max(
+      supplemental.contextMeta?.pendingSelfReviewCount ?? pendingSelfCount,
+      pendingRubricCount,
+    );
     const breakdownRows = Array.from(byType.entries()).map(([label, b]) => ({ label, ...b }));
 
     return {
-      released, totalCount, correctCount, wrongCount,
+      summaryReleased,
+      breakdownReleased,
+      totalCount,
+      correctCount,
+      wrongCount,
+      unansweredCount,
       pendingCount: supplemental.contextMeta?.pendingCount ?? pendingCount,
-      pendingSelfReviewCount, accuracyPct, wrongQuestionIds, wrongNodes, breakdownRows,
+      pendingSelfReviewCount,
+      accuracyPct,
+      wrongQuestionIds,
+      wrongNodes,
+      breakdownRows,
     };
   }, [contextQuestionKeyByNodeId, publicItems, spec.nodes, supplemental.contextMeta, supplemental.reviewFactByNodeId, supplemental.rubricByNodeId, view]);
 
   const timeDisplay = useMemo(() => {
-    if (supplemental.contextMeta?.time) return attemptTimeLabel(supplemental.contextMeta.time);
-    const startIso = supplemental.contextMeta?.startedAt ?? startedAt;
-    const endIso = supplemental.contextMeta?.submittedAt;
-    if (startIso && endIso) {
-      const diffSec = Math.max(0, Math.round((Date.parse(endIso) - Date.parse(startIso)) / 1000));
-      if (Number.isFinite(diffSec)) return formatActivitySec(diffSec);
-    }
-    return '—';
-  }, [startedAt, supplemental.contextMeta]);
+    if (!supplemental.contextMeta) return '—';
+    return attemptTimeLabel(supplemental.contextMeta.time);
+  }, [supplemental.contextMeta]);
 
   async function launchWrongQuestionsPractice() {
     if (stats.wrongNodes.length === 0 || practiceBusy) return;
@@ -407,18 +459,20 @@ function ResultSummaryBody({
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-semibold text-foreground">
-                {stats.released ? `答对 ${stats.correctCount} / ${stats.totalCount} 题` : '已交卷，成绩与解析待公布'}
+                {stats.summaryReleased ? `答对 ${stats.correctCount} / ${stats.totalCount} 题` : '已交卷，成绩与解析待公布'}
               </h2>
               {stats.pendingCount > 0 ? <Badge variant="warning">待批 {stats.pendingCount} 题</Badge> : null}
               {stats.pendingSelfReviewCount > 0 ? <Badge variant="info">待自评 {stats.pendingSelfReviewCount} 题</Badge> : null}
             </div>
             <p className="text-xs text-muted-foreground tabular-nums">
-              作答用时：{timeDisplay}{stats.released && stats.wrongCount > 0 ? ` · 本卷错题 ${stats.wrongCount} 题` : ''}
+              作答用时：{timeDisplay}
+              {stats.breakdownReleased && stats.wrongCount > 0 ? ` · 本卷错题 ${stats.wrongCount} 题` : ''}
+              {stats.breakdownReleased && stats.unansweredCount > 0 ? ` · 未作答 ${stats.unansweredCount} 题` : ''}
             </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {stats.released && stats.wrongQuestionIds.length > 0 ? (
+          {stats.breakdownReleased && stats.wrongQuestionIds.length > 0 ? (
             <Button type="button" disabled={practiceBusy} onClick={() => void launchWrongQuestionsPractice()} className="min-h-11 gap-1.5 px-4 text-sm font-semibold">
               <BookX aria-hidden className="size-4" />
               <span>{practiceBusy ? '正在组卷…' : `练习本卷错题（${stats.wrongQuestionIds.length} 题）`}</span>
@@ -432,7 +486,7 @@ function ResultSummaryBody({
         </div>
       </div>
       {practiceError ? <p role="alert" className="text-xs text-destructive">{practiceError}</p> : null}
-      {stats.released && stats.breakdownRows.length > 0 ? (
+      {stats.breakdownReleased && stats.breakdownRows.length > 0 ? (
         <div className="overflow-x-auto rounded-lg border border-[var(--border-hairline)]">
           <table className="w-full text-left text-xs tabular-nums" aria-label="各题型模块得分明细">
             <thead className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)]/65 text-muted-foreground">
@@ -458,7 +512,7 @@ function ResultSummaryBody({
           </table>
         </div>
       ) : null}
-      {stats.released ? (
+      {stats.breakdownReleased ? (
         <div role="group" aria-label="交卷结果筛选" className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-hairline)] pt-3">
           {filterTabs.map((tab) => {
             const selected = activeFilter === tab.key;

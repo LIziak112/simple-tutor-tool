@@ -3,13 +3,22 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { ActorContext, DeliveryFact, ProjectedNodeView, RunAnchor, RunId } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
-import { questionPublicSchema, type QuestionPublic, type TeacherAttemptSource } from '@tutor/contract';
+import {
+  aggregateSealedTime,
+  questionPublicSchema,
+  type AttemptTime,
+  type GradeableDeliveryPayloadLike,
+  type QuestionPublic,
+  type ResponseTime,
+  type TeacherAttemptSource,
+} from '@tutor/contract';
 import { ensureAssignmentSchema } from './assignment-schema.js';
 import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
-import { readLegacyRunFocus, readQuestionLearning, readLearningFactsForRuns } from './host-question-learning.js';
+import { readQuestionLearning, readLearningFactsForRuns } from './host-question-learning.js';
 import { resolveNamespaceStudentId } from './host-stagec-kv.js';
 import {
   isGradeableDelivery,
+  isGradeableDeliveryPayload,
   projectLearningAttempt,
   selectEffectiveNodeDelivery,
 } from './learning-attempt-projector.js';
@@ -85,13 +94,29 @@ function loadKnownHostSpecIds(db: Database.Database, namespaceId: string): Set<s
 }
 
 const MAX_TELEMETRY_STEP_MS = 30 * 60 * 1000;
+export const POST_SUBMIT_TELEMETRY_GRACE_MS = 60_000;
+
 const telemetryEventSchema = z.object({
   nodeId: z.string().optional(),
   eventType: z.string(),
   clientAt: z.iso.datetime({ offset: true }),
   recordedAt: z.iso.datetime({ offset: true }),
 });
-type TimedQuestion = { readonly nodeId: string; readonly required: boolean; readonly delivery: DeliveryFact | undefined };
+
+export interface TimedQuestionDeliveryLike {
+  readonly factId: string;
+  readonly clientElapsedMs?: number | undefined;
+  readonly entries: readonly {
+    readonly slotId: string;
+    readonly payload: GradeableDeliveryPayloadLike;
+  }[];
+}
+
+export interface TimedQuestion {
+  readonly nodeId: string;
+  readonly required: boolean;
+  readonly delivery: TimedQuestionDeliveryLike | undefined;
+}
 
 export function projectRunTiming(
   questions: readonly TimedQuestion[],
@@ -101,6 +126,7 @@ export function projectRunTiming(
 ) {
   const start = Date.parse(startedAt);
   const end = submittedAt ? Date.parse(submittedAt) : Number.POSITIVE_INFINITY;
+  const recordedUpper = Number.isFinite(end) ? end + POST_SUBMIT_TELEMETRY_GRACE_MS : Number.POSITIVE_INFINITY;
   const nodeIds = new Set(questions.map(q => q.nodeId));
   const candidateEvents = telemetry.flatMap((raw, order) => {
     const parsed = telemetryEventSchema.safeParse(raw);
@@ -110,7 +136,7 @@ export function projectRunTiming(
     const clientAtMs = Date.parse(event.clientAt);
     const recordedAtMs = Date.parse(event.recordedAt);
     if (!Number.isFinite(clientAtMs) || !Number.isFinite(recordedAtMs)) return [];
-    if (recordedAtMs < start || recordedAtMs > end) return [];
+    if (recordedAtMs < start || recordedAtMs > recordedUpper) return [];
     return [{ ...event, clientAtMs, recordedAtMs, order }];
   });
 
@@ -194,14 +220,110 @@ export function projectRunTiming(
   const required = questions.filter(q => q.required);
   return {
     questionSeconds,
+    measuredNodeIds: measured as ReadonlySet<string>,
     knownActiveSec,
     offlineSecTotal,
     activeSec: required.length > 0 && required.every(q => questionSeconds.get(q.nodeId) !== null) ? knownActiveSec : null,
   };
 }
 
+export type RunTimingProjection = ReturnType<typeof projectRunTiming>;
+
+export function projectResponseTime(input: {
+  readonly legacyQuestionTime: ResponseTime | undefined;
+  readonly hasLegacyRunFocus: boolean;
+  readonly settled: boolean;
+  readonly timing: RunTimingProjection;
+  readonly nodeId: string;
+  readonly delivery: TimedQuestionDeliveryLike | undefined;
+}): ResponseTime | undefined {
+  if (input.hasLegacyRunFocus || input.legacyQuestionTime !== undefined) {
+    return input.legacyQuestionTime;
+  }
+  if (!input.settled) return undefined;
+  const activeSec = input.timing.questionSeconds.get(input.nodeId) ?? null;
+  if (activeSec === null) {
+    return {
+      metric: 'question_activity_sealed',
+      version: 1,
+      value: {
+        state: 'unknown',
+        reason: 'no_client_evidence',
+        activeSec: null,
+        observedSec: null,
+      },
+    };
+  }
+  return {
+    metric: 'question_activity_sealed',
+    version: 1,
+    value: {
+      state: 'available',
+      activeSec,
+      observedSec: activeSec,
+      actions: isGradeableDeliveryContractCompat(input.delivery) ? 1 : 0,
+      viewed: input.timing.measuredNodeIds.has(input.nodeId) || activeSec > 0,
+    },
+  };
+}
+
+function isGradeableDeliveryContractCompat(delivery: TimedQuestionDeliveryLike | undefined): boolean {
+  return (
+    delivery !== undefined &&
+    delivery.entries.length > 0 &&
+    delivery.entries.some(entry => isGradeableDeliveryPayloadCompat(entry.payload))
+  );
+}
+
+function isGradeableDeliveryPayloadCompat(payload: GradeableDeliveryPayloadLike | undefined): boolean {
+  if (!payload || payload.kind === 'explicit_blank') return false;
+  if (payload.kind === 'reuse_delivery') {
+    return payload.frozenPayload !== undefined && isGradeableDeliveryPayloadCompat(payload.frozenPayload);
+  }
+  if (payload.kind === 'artifact_ref') return true;
+  if (payload.value === null || payload.value === undefined) return false;
+  return typeof payload.value !== 'string' || payload.value.trim().length > 0;
+}
+
+export function projectAttemptTime(input: {
+  readonly legacyFocus: AttemptTime | undefined;
+  readonly settled: boolean;
+  readonly timing: RunTimingProjection;
+  readonly questions: readonly TimedQuestion[];
+}): AttemptTime | undefined {
+  if (input.legacyFocus !== undefined) {
+    return input.legacyFocus;
+  }
+  if (!input.settled) return undefined;
+  const required = input.questions.filter(q => q.required);
+  if (required.length === 0) return undefined;
+  const rows = required.map(q => {
+    const activeSec = input.timing.questionSeconds.get(q.nodeId) ?? null;
+    if (activeSec === null) {
+      return {
+        state: 'unknown' as const,
+        reason: 'no_client_evidence' as const,
+        activeSec: null,
+        observedSec: null,
+      };
+    }
+    return {
+      state: 'available' as const,
+      activeSec,
+      observedSec: activeSec,
+      actions: isGradeableDeliveryContractCompat(q.delivery) ? 1 : 0,
+      viewed: input.timing.measuredNodeIds.has(q.nodeId) || activeSec > 0,
+    };
+  });
+  return aggregateSealedTime(rows);
+}
+
 const studentSchema = z.object({ student_id: z.string(), display_name: z.string() });
 const outcomeSchema = z.enum(['correct', 'incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable']).optional();
+
+export type ProjectedQuestionLearning = Omit<ReturnType<typeof readQuestionLearning>, 'time'> & {
+  readonly time: ResponseTime | undefined;
+};
 
 export interface ProjectedQuestion {
   readonly nodeId: string;
@@ -211,7 +333,7 @@ export interface ProjectedQuestion {
   readonly questionOrigin: LearningQuestionOrigin | undefined;
   readonly activeSec: number | null;
   readonly hintsUsed: number;
-  readonly learning: ReturnType<typeof readQuestionLearning>;
+  readonly learning: ProjectedQuestionLearning;
   readonly view: ProjectedNodeView;
   readonly delivery: DeliveryFact | undefined;
   readonly review: ReturnType<typeof reviewOfDelivery>;
@@ -242,7 +364,7 @@ export interface ProjectedAttemptRow {
   readonly createdAt: string;
   readonly submittedAt: string | null;
   readonly activeSec: number | null;
-  readonly time: ReturnType<typeof readLegacyRunFocus>;
+  readonly time: AttemptTime | undefined;
   readonly knownActiveSec: number;
   readonly offlineSecTotal: number;
   readonly questions: readonly ProjectedQuestion[];
@@ -434,7 +556,7 @@ export async function projectNamespaceRuns(
         delivery,
         review: reviewOfDelivery(verdicts, delivery),
         outcome: outcomeSchema.parse(projected.feedback?.verdictFields?.['outcome']),
-        required: node.completionRole === 'required' && projected.active,
+        required: (node.completionRole === 'required' || node.completionRole === 'conditional_required') && projected.active,
       }];
     });
     const deliveryTimes = questions.flatMap(q => q.view.attempts?.flatMap(a => a.deliveries.map(d => d.recordedAt)) ?? []);
@@ -445,8 +567,14 @@ export async function projectNamespaceRuns(
       view.progress.submittedNodes === view.progress.totalRequiredNodes;
     const submittedAt = origin ? origin.submitted_at : standaloneSubmitted ? lastDeliveryAt : null;
     const settled = submittedAt !== null;
-    const time = runFocus.get(anchor.runId);
+    const legacyFocus = runFocus.get(anchor.runId);
     const timing = projectRunTiming(questions, telemetry.get(anchor.runId) ?? [], origin?.started_at ?? anchor.createdAt, submittedAt);
+    const time = projectAttemptTime({
+      legacyFocus,
+      settled,
+      timing,
+      questions,
+    });
     const hintsByNode = new Map<string, number>();
     if (submittedAt !== null) {
       for (const hint of hintsByRun.get(anchor.runId) ?? []) {
@@ -455,9 +583,28 @@ export async function projectNamespaceRuns(
       }
     }
     for (const [index, question] of questions.entries()) {
-      const activeSec = time ? question.learning.time?.activeSec ?? null : timing.questionSeconds.get(question.nodeId) ?? null;
+      const legacyQuestionSec =
+        question.learning.time?.metric === 'legacy_focus'
+          ? question.learning.time.activeSec
+          : null;
+      const activeSec = legacyFocus !== undefined
+        ? legacyQuestionSec
+        : timing.questionSeconds.get(question.nodeId) ?? null;
+      const responseTime = projectResponseTime({
+        legacyQuestionTime: question.learning.time,
+        hasLegacyRunFocus: legacyFocus !== undefined,
+        settled,
+        timing,
+        nodeId: question.nodeId,
+        delivery: question.delivery,
+      });
       const hintsUsed = question.learning.legacyHintsUsed ?? Math.min(question.question?.hintCount ?? 0, hintsByNode.get(question.nodeId) ?? 0);
-      questions[index] = { ...question, activeSec, hintsUsed };
+      questions[index] = {
+        ...question,
+        activeSec,
+        hintsUsed,
+        learning: { ...question.learning, time: responseTime },
+      };
     }
     const rollup = projectLearningAttempt({
       spec,
@@ -496,9 +643,9 @@ export async function projectNamespaceRuns(
       submittedAt,
       questions,
       time,
-      activeSec: time ? time.activeSec : timing.activeSec,
-      knownActiveSec: time ? 0 : timing.knownActiveSec,
-      offlineSecTotal: time ? 0 : timing.offlineSecTotal,
+      activeSec: legacyFocus !== undefined ? legacyFocus.activeSec : timing.activeSec,
+      knownActiveSec: legacyFocus !== undefined ? 0 : timing.knownActiveSec,
+      offlineSecTotal: legacyFocus !== undefined ? 0 : timing.offlineSecTotal,
     };
     attempts.push(attempt);
     if (!origin || !submittedAt) continue;
@@ -513,7 +660,7 @@ export async function projectNamespaceRuns(
       const delivery = q?.delivery;
       if (!q || !delivery) continue;
       for (const entry of delivery.entries) {
-        if (entry.payload.kind === 'explicit_blank') continue;
+        if (!isGradeableDeliveryPayload(entry.payload)) continue;
         const units = q.view.feedback?.unitVerdicts?.filter(
           v => v.target.scope === 'slot' && v.target.deliveryId === delivery.factId && v.target.slotId === entry.slotId,
         );

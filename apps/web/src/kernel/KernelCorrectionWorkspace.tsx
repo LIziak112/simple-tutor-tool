@@ -3,7 +3,7 @@
  * - 默认遮蔽原错选、参考答案与解析，配「查看原答案与解析」显隐开关；
  * - 客观题（单选/多选/判断/填空）支持订正台内重选并即时本地核对正误；
  * - 挂载绑定 `/api/v3/scratch-drafts/:runId/:nodeId?phase=correction` 的白名单 `PaperEditor` 订正演算纸（本机走 InkDraftVault 写穿落盘）；
- * - 集成错因反思笔记保存与按需展开 `GET /api/student/notebook/questions/:questionId` 跨卷历史。
+ * - 集成错因反思笔记保存（未作答或未开放订正时自动关闭云端保存防 409）与按需展开 `GET /api/student/notebook/questions/:questionId` 跨卷历史。
  */
 import type { RunId } from '@learning-kernel/core';
 import { optionIndexToLetter, type ParsedQuestionMeta } from '@ownclass/web-sdk';
@@ -31,6 +31,7 @@ export interface KernelReviewWorkspaceContextValue {
   readonly reviewAttemptId: string | undefined;
   readonly baseUrl: string;
   readonly readOnly: boolean;
+  readonly answersReleased?: boolean | undefined;
   readonly questionNoByNodeId: ReadonlyMap<string, number>;
   readonly reviewFactByNodeId: ReadonlyMap<string, StudentQuestionReviewFact>;
   readonly rubricByNodeId: ReadonlyMap<string, RubricReview>;
@@ -88,6 +89,7 @@ export interface KernelCorrectionWorkspaceProps {
   readonly studentOriginalDisplay: string;
   readonly solutionMarkdowns: readonly { readonly label: string; readonly content: string }[];
   readonly initialFact?: StudentQuestionReviewFact | undefined;
+  readonly canSaveCorrectionNote?: boolean | undefined;
   readonly spoilerVisible: boolean;
   readonly onSpoilerVisibleChange: (visible: boolean) => void;
   readonly baseUrl?: string | undefined;
@@ -97,7 +99,7 @@ export interface KernelCorrectionWorkspaceProps {
 export function KernelCorrectionWorkspace({
   runId, nodeId, attemptId, questionId, questionNo, stemMd, meta,
   releasedAnswers, fallbackAnswerText, studentOriginalDisplay, solutionMarkdowns,
-  initialFact, spoilerVisible, onSpoilerVisibleChange, baseUrl = '', onCorrectionSaved,
+  initialFact, canSaveCorrectionNote, spoilerVisible, onSpoilerVisibleChange, baseUrl = '', onCorrectionSaved,
 }: KernelCorrectionWorkspaceProps) {
   const queryClient = useContext(QueryClientContext);
   const redoSpec = useMemo(
@@ -137,6 +139,8 @@ export function KernelCorrectionWorkspace({
   }
 
   const activeHistoryData = historyKey === questionId ? historyData : null;
+  const allowCloudCorrectionSave =
+    Boolean(attemptId) && (canSaveCorrectionNote ?? initialFact?.canCorrect ?? true);
 
   const correctionScratchUrl = `${baseUrl}/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}?phase=correction`;
   const storageKey = useMemo(() => correctionPadStorageKey(runId, nodeId), [nodeId, runId]);
@@ -186,7 +190,6 @@ export function KernelCorrectionWorkspace({
     })();
 
     return () => {
-      // IR-08a Invariant 3: Flush pending write-through edits synchronously to IndexedDB before aborting view
       inkDraftVault.flushSyncOnTeardown(storageKey);
       ac.abort();
       clearTimeout(saveTimerRef.current);
@@ -215,7 +218,6 @@ export function KernelCorrectionWorkspace({
       const parsed = noteDocSchema.safeParse(updater(cur));
       if (!parsed.success) return cur;
       userEditedSinceMountRef.current = true;
-      // Write-through immediately to InkDraftVault so question switch / unmount never drops recent strokes
       void inkDraftVault.write(storageKey, JSON.stringify(parsed.data));
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = setTimeout(() => { void flushCorrectionPadCloud(parsed.data); }, 220);
@@ -224,7 +226,7 @@ export function KernelCorrectionWorkspace({
   }
 
   async function saveCorrectionNote() {
-    if (!attemptId) return;
+    if (!attemptId || !allowCloudCorrectionSave) return;
     setNoteBusy(true);
     setNoteError(null);
     setNoteStatus(null);
@@ -406,7 +408,7 @@ export function KernelCorrectionWorkspace({
         />
       </div>
 
-      {attemptId ? (
+      {allowCloudCorrectionSave ? (
         <div className="space-y-2 rounded-lg border border-[var(--border-hairline)] p-3">
           <label className="block space-y-1.5">
             <span className="font-semibold text-foreground">错因反思与订正笔记</span>

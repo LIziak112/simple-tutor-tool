@@ -14,6 +14,7 @@ import { PageShellContainer } from '@/components/patterns/PageShellContainer';
 import { Button } from '@/components/ui/button';
 import { formatCnTime } from '@/lib/time';
 import { HostProjectionGate, makeHostProjectionContext } from './host-projection-gate.js';
+import { hasNonBlankNodeDelivery } from './KernelAttemptAnswerCard.js';
 import { KernelTeacherQuestionCard } from './KernelTeacherQuestionCard.js';
 import {
   applyManualAssertReceipt, extractVerdictReceipt, makeTeacherOpId, parseTeacherReviewMap,
@@ -233,16 +234,17 @@ export function KernelTeacherGradingWorkspace({
     );
   }
 
+  const WRONG_OUTCOMES = new Set(['incorrect', 'incomplete', 'uncertain', 'unscorable']);
   let correctCount = 0, wrongCount = 0, partialCount = 0, pendingCount = 0, unansweredCount = 0;
   for (const n of spec.nodes) {
     const nv = view.nodes?.[n.nodeId];
     const outcome = nv?.feedback?.verdictFields?.outcome;
-    const hasSub = (nv?.attempts?.at(-1)?.deliveries?.length ?? 0) > 0;
+    const hasSub = hasNonBlankNodeDelivery(nv);
     if (outcome === 'correct') correctCount += 1;
-    else if (outcome === 'incorrect') wrongCount += 1;
+    else if (!hasSub) unansweredCount += 1;
     else if (outcome === 'partial') partialCount += 1;
-    else if (hasSub) pendingCount += 1;
-    else unansweredCount += 1;
+    else if (typeof outcome === 'string' && WRONG_OUTCOMES.has(outcome)) wrongCount += 1;
+    else pendingCount += 1;
   }
   const gradedCount = correctCount + wrongCount + partialCount;
   const answeredCount = spec.nodes.length - unansweredCount;
@@ -302,13 +304,23 @@ export function KernelTeacherGradingWorkspace({
               {spec.nodes.map((nodeSpec, idx) => {
                 const nv = view.nodes?.[nodeSpec.nodeId];
                 const outcome = nv?.feedback?.verdictFields?.outcome;
-                const hasSub = (nv?.attempts?.at(-1)?.deliveries?.length ?? 0) > 0;
-                const statusText = outcome === 'correct' ? '已判对' : outcome === 'incorrect' ? '已判错' : outcome === 'partial' ? '部分得分' : hasSub ? '待批改' : '未提交';
+                const hasSub = hasNonBlankNodeDelivery(nv);
+                const isWrong = hasSub && typeof outcome === 'string' && WRONG_OUTCOMES.has(outcome);
+                const isPartial = hasSub && outcome === 'partial';
+                const statusText = outcome === 'correct'
+                  ? '已判对'
+                  : !hasSub
+                    ? '未提交'
+                    : isPartial
+                      ? '部分得分'
+                      : isWrong
+                        ? '已判错'
+                        : '待批改';
                 const tone = outcome === 'correct' ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : outcome === 'incorrect' ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                    : outcome === 'partial' ? 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                      : hasSub ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                        : 'border-[var(--border-hairline)] bg-background text-muted-foreground hover:text-foreground';
+                  : !hasSub ? 'border-[var(--border-hairline)] bg-background text-muted-foreground hover:text-foreground'
+                    : isPartial ? 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                      : isWrong ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                        : 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300';
                 return (
                   <a
                     key={nodeSpec.nodeId} href={`#grade-${nodeSpec.nodeId}`} aria-label={`第 ${idx + 1} 题（${statusText}）`}

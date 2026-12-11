@@ -21,7 +21,10 @@ import type {
 } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
+  isGradeableDelivery as isGradeableDeliveryContract,
+  isGradeableDeliveryPayload as isGradeableDeliveryPayloadContract,
   questionPublicSchema,
+  selectEffectiveNodeDelivery as selectEffectiveNodeDeliveryContract,
   type AttemptResultCounts,
   type QuestionPublic,
 } from '@tutor/contract';
@@ -43,32 +46,17 @@ export type ProjectedVerdictOutcome = z.infer<typeof outcomeSchema>;
 export type DeliveryReviewSummary = ReturnType<typeof reviewOfDelivery>;
 
 export function isGradeableDeliveryPayload(payload: DeliveryPayload): boolean {
-  if (payload.kind === 'explicit_blank') return false;
-  if (payload.kind === 'reuse_delivery') {
-    return payload.frozenPayload === undefined || payload.frozenPayload.kind !== 'explicit_blank';
-  }
-  return true;
+  return isGradeableDeliveryPayloadContract(payload);
 }
 
 export function isGradeableDelivery(delivery: DeliveryFact | undefined): boolean {
-  return (
-    delivery !== undefined &&
-    delivery.entries.length > 0 &&
-    delivery.entries.some((entry) => isGradeableDeliveryPayload(entry.payload))
-  );
+  return isGradeableDeliveryContract(delivery);
 }
 
 export function selectEffectiveNodeDelivery(
   projected: ProjectedNodeView | undefined,
 ): DeliveryFact | undefined {
-  if (!projected) return undefined;
-  const deliveries = projected.attempts?.flatMap((attempt) => attempt.deliveries) ?? [];
-  const winningTarget = projected.feedback?.unitVerdicts?.find(
-    (verdict) => verdict.status === 'resolved',
-  )?.target;
-  return winningTarget?.scope === 'slot'
-    ? deliveries.find((delivery) => delivery.factId === winningTarget.deliveryId)
-    : deliveries.at(-1);
+  return selectEffectiveNodeDeliveryContract(projected);
 }
 
 export interface ProjectedAttemptNode {
@@ -256,8 +244,19 @@ export function projectLearningAttempt(
     totalCount: totalQuestions,
     pendingCount,
     pendingSelfReviewCount: selfReviewPendingCount,
+    wrongCount,
+    unansweredCount: settled ? unansweredCount : 0,
   };
-  const resultCounts = released ? teacherResultCounts : null;
+  const resultCounts: AttemptResultCounts | null = released
+    ? answersReleased
+      ? teacherResultCounts
+      : {
+          correctCount,
+          totalCount: totalQuestions,
+          pendingCount,
+          pendingSelfReviewCount: selfReviewPendingCount,
+        }
+    : null;
   const studentPendingCount = !settled ? 0 : released ? pendingCount : null;
 
   return {

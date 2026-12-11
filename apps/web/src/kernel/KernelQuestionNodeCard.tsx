@@ -15,6 +15,7 @@ import {
   type orderingAnswersSchema,
   type QuestionType,
   type releasedKernelReviewSchema,
+  selectEffectiveNodeDelivery,
   studentAnswerFromScalar,
 } from '@tutor/contract';
 import { Lightbulb, LoaderCircle } from 'lucide-react';
@@ -39,7 +40,7 @@ import {
 import { HANDWRITTEN_TYPES } from '@/features/question-display/answer-format';
 import { BlockHost } from './BlockHost.js';
 import { KernelAiCompanionDock, useAiCompanionDisplayMode } from './KernelAiCompanionDock.js';
-import { resolveNodeCompletion } from './KernelAttemptAnswerCard.js';
+import { hasNonBlankNodeDelivery, resolveNodeCompletion } from './KernelAttemptAnswerCard.js';
 import { KernelFormalInkWorkspace } from './KernelFormalInkWorkspace.js';
 import { useSafeLocationSearch } from './KernelFormalQuestionAiSection.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
@@ -57,8 +58,12 @@ import {
   type useStudentSubmittedEvidence,
 } from './KernelScratchpadPanel.js';
 import {
-  extractScalarDraftsFromView, formatOutcomeBadge, type IndexedNode,
+  classifySettledNodeOutcome,
+  extractScalarDraftsFromView,
+  formatOutcomeBadge,
+  type IndexedNode,
   OPTION_CARD_TYPES,
+  type OutcomeBadge,
 } from './kernel-attempt-formatters.js';
 import { hasActiveInkStrokes, type KernelDraftJournalController } from './kernel-draft-journal.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
@@ -103,6 +108,7 @@ export interface KernelWorkspaceSharedProps {
   readonly runId: RunId;
   readonly localScope: string | undefined;
   readonly readOnly: boolean;
+  readonly answersReleased?: boolean | undefined;
   readonly showCardSubmitBar: boolean;
   readonly isLesson?: boolean | undefined;
   readonly reviewAttemptId?: string | undefined;
@@ -178,14 +184,10 @@ function isHandwrittenQuestionNode(questionType: string, rawSlotDriverIds: reado
 }
 
 function resolveFallbackDeliveredInk(nodeView: ProjectedNodeView): import('@learning-kernel/core').ArtifactRef | undefined {
-  const deliveries = nodeView.attempts?.at(-1)?.deliveries;
-  if (!deliveries?.length) return undefined;
-  const latestBySlot = new Map<string, (typeof deliveries)[number]['entries'][number]['payload']>();
-  for (const d of deliveries) {
-    for (const e of d.entries) latestBySlot.set(e.slotId, e.payload);
-  }
-  for (const payload of latestBySlot.values()) {
-    const direct = payload.kind === 'reuse_delivery' ? payload.frozenPayload : payload;
+  const effective = selectEffectiveNodeDelivery(nodeView);
+  if (!effective) return undefined;
+  for (const e of effective.entries) {
+    const direct = e.payload.kind === 'reuse_delivery' ? e.payload.frozenPayload : e.payload;
     if (direct?.kind === 'artifact_ref' && direct.ref.driverId === 'ownclass.ink') return direct.ref;
   }
   return undefined;
@@ -288,7 +290,7 @@ function QuestionStemAndSlots(p: {
                   ? { released: false, pickedIndexes: [], correctIndexes: [] }
                   : p.reviewComparison)
               : undefined;
-          const rawValue = fixedOrderingScalar(slotItem) ?? p.drafts.scalarDrafts[draftKey] ?? '';
+          const rawValue = (p.readOnly ? undefined : fixedOrderingScalar(slotItem)) ?? p.drafts.scalarDrafts[draftKey] ?? '';
           const slotCtx: OwnClassSlotInputContext = {
             nodeId: p.nodeSpec.nodeId,
             slot,
@@ -430,9 +432,42 @@ function deriveNodeFlags(nodeView: ProjectedNodeView, readOnly: boolean, hintCou
   };
 }
 
+function resolveNodeOutcomeBadge(input: {
+  readonly nodeView: ProjectedNodeView;
+  readonly readOnly: boolean;
+  readonly answersReleased: boolean;
+  readonly isBlindNode: boolean;
+  readonly gradingPolicy: string | undefined;
+}): OutcomeBadge | null {
+  const rawOutcome = input.nodeView.feedback?.verdictFields?.outcome;
+  if (!input.readOnly) {
+    if (rawOutcome === undefined) return null;
+    if (rawOutcome !== 'correct' && !hasNonBlankNodeDelivery(input.nodeView)) {
+      return formatOutcomeBadge('unanswered');
+    }
+    return formatOutcomeBadge(rawOutcome);
+  }
+  const kind = classifySettledNodeOutcome(input);
+  switch (kind) {
+    case 'unreleased':
+    case 'blind_hidden':
+      return null;
+    case 'unanswered':
+      return formatOutcomeBadge('unanswered');
+    case 'correct':
+      return formatOutcomeBadge('correct');
+    case 'wrong':
+      return formatOutcomeBadge(typeof rawOutcome === 'string' ? rawOutcome : 'incorrect');
+    case 'pending_self_review':
+      return formatOutcomeBadge('pending_self_review');
+    case 'pending_teacher':
+      return formatOutcomeBadge('pending_teacher');
+  }
+}
+
 function resolveReviewStripeClass(
   nodeView: ProjectedNodeView,
-  attemptSummaryReleased: boolean,
+  answersReleased: boolean,
   readOnly: boolean,
   answered: boolean,
 ): string {
@@ -441,7 +476,7 @@ function resolveReviewStripeClass(
     nodeView.feedback?.verdictFields !== undefined ||
     nodeView.hasPendingEval;
   if (!showSemanticStripe) return '';
-  const released = attemptSummaryReleased || nodeView.feedback !== undefined;
+  const released = answersReleased || nodeView.feedback !== undefined;
   if (!released) {
     return answered
       ? 'border-l-[6px] border-l-sky-400'
@@ -449,13 +484,15 @@ function resolveReviewStripeClass(
   }
   const outcome = nodeView.feedback?.verdictFields?.outcome;
   if (outcome === 'correct') return 'border-l-[6px] border-l-emerald-500';
-  if (outcome === 'incorrect') {
-    return answered
-      ? 'border-l-[6px] border-l-red-500'
-      : 'border-l-[6px] border-l-muted';
-  }
-  if (!answered && !nodeView.hasPendingEval && outcome === undefined) {
-    return 'border-l-[6px] border-l-muted';
+  if (!answered) return 'border-l-[6px] border-l-muted';
+  if (
+    outcome === 'incorrect' ||
+    outcome === 'partial' ||
+    outcome === 'incomplete' ||
+    outcome === 'uncertain' ||
+    outcome === 'unscorable'
+  ) {
+    return 'border-l-[6px] border-l-red-500';
   }
   return 'border-l-[6px] border-l-amber-400';
 }
@@ -580,6 +617,9 @@ export function KernelQuestionNodeCard({
   const stemMd = isPlainObject(primaryItem?.publicPayload) && typeof primaryItem.publicPayload['stemMd'] === 'string'
     ? primaryItem.publicPayload['stemMd']
     : '';
+  const gradingPolicy = isPlainObject(primaryItem?.publicPayload) && typeof primaryItem.publicPayload['gradingPolicy'] === 'string'
+    ? primaryItem.publicPayload['gradingPolicy']
+    : undefined;
   const inlineBlankCount = useMemo(
     () => (meta.questionType === 'fill' ? countInlineStemBlanks(stemMd) : 0),
     [meta.questionType, stemMd],
@@ -605,13 +645,26 @@ export function KernelQuestionNodeCard({
     : rawSlotDriverIds.filter((d) => d !== 'ownclass.ink');
 
   const flags = deriveNodeFlags(nodeView, shared.readOnly, meta.hintCount);
-  const outcomeBadge = formatOutcomeBadge(nodeView.feedback?.verdictFields?.outcome);
+  const answersReleased = shared.answersReleased ?? (nodeView.feedback !== undefined);
+  const isBlindNode =
+    shared.readOnly &&
+    shared.view.summary !== undefined &&
+    !answersReleased &&
+    nodeView.feedback === undefined;
+  const outcomeBadge = resolveNodeOutcomeBadge({
+    nodeView,
+    readOnly: shared.readOnly,
+    answersReleased,
+    isBlindNode,
+    gradingPolicy,
+  });
   const completion = resolveNodeCompletion(
     nodeSpec,
     nodeView,
     shared.deliveredScalars ?? extractScalarDraftsFromView(shared.view),
     shared.publicItems,
     shared.drafts,
+    shared.readOnly,
   );
   const annotationTargetId = `question-annotation-target-${nodeSpec.nodeId}`;
   const isSubmitPending = shared.pendingKeys.has(`submit:${nodeSpec.nodeId}`);
@@ -714,7 +767,10 @@ export function KernelQuestionNodeCard({
         plugin.keepSurfaceVisibleWhenInactive === true),
   );
   const isDockedOpen = hasOpenFloatingPanel && companionDisplayMode === 'docked';
-  const reviewStripeClass = resolveReviewStripeClass(nodeView, shared.view.summary !== undefined, shared.readOnly, completion.state !== 'empty' || Boolean(submittedInk));
+  const effectiveAnswered = shared.readOnly
+    ? hasNonBlankNodeDelivery(nodeView)
+    : (completion.state !== 'empty' || Boolean(submittedInk));
+  const reviewStripeClass = resolveReviewStripeClass(nodeView, answersReleased, shared.readOnly, effectiveAnswered);
   const choiceReviewComparison = OPTION_CARD_TYPES.has(meta.questionType)
     ? resolveChoiceReviewComparison(nodeView, primarySlot.slotId, meta.options.length, shared.readOnly)
     : undefined;

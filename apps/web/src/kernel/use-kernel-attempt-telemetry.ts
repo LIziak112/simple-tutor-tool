@@ -6,7 +6,7 @@
  * - Zero network requests on initial mount or React unmount cleanup (safe under Vitest isolate: false).
  * - Monotonic clientAt clamped to <= Date.now() (never +1ms ahead of server recordedAt).
  * - Lazy one-shot 5000ms setTimeout (never persistent setInterval).
- * - Synchronous span-closing flush before submit_delivery so final focus span <= submittedAt.
+ * - Synchronous span-closing flush before submit_delivery and whole-attempt submit so final focus span <= submittedAt.
  */
 import type { NodeId, RunId, TelemetryEventInput } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec } from '@ownclass/web-sdk';
@@ -18,6 +18,7 @@ const TELEMETRY_BATCH_MAX = 200;
 export interface KernelAttemptTelemetryController {
   readonly snapshotNodeElapsedMs: (nodeId: NodeId) => number;
   readonly flushBeforeNodeSubmit: (nodeId: NodeId) => Promise<void>;
+  readonly flushBeforeAttemptSubmit?: (() => Promise<void>) | undefined;
 }
 
 export interface UseKernelAttemptTelemetryParams {
@@ -294,6 +295,37 @@ export function useKernelAttemptTelemetry(p: UseKernelAttemptTelemetryParams): K
           } else {
             state.segmentStartMs = null;
           }
+        }
+        await flushQueueNow(state);
+      },
+      async flushBeforeAttemptSubmit(): Promise<void> {
+        const state = stateRef.current;
+        if (!state || readOnlyRef.current) return;
+        ensureBootstrapped(state, activeNodeRef.current);
+        const closeMs = nextClientMs(state);
+        const closeAt = new Date(closeMs).toISOString();
+        const focused = state.focusedNodeId;
+        if (focused !== undefined) {
+          settleOpenSegment(state, closeMs);
+        }
+        state.queue.push({
+          runId: state.runId,
+          ...(focused !== undefined ? { nodeId: focused } : {}),
+          eventType: 'submit',
+          clientAt: closeAt,
+          payload: {},
+        });
+        if (focused !== undefined && state.pageVisible) {
+          state.queue.push({
+            runId: state.runId,
+            nodeId: focused,
+            eventType: 'question_focus',
+            clientAt: closeAt,
+            payload: {},
+          });
+          state.segmentStartMs = closeMs;
+        } else {
+          state.segmentStartMs = null;
         }
         await flushQueueNow(state);
       },

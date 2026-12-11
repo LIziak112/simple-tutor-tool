@@ -110,7 +110,12 @@ function releasedAssets(q: ProjectedQuestion) {
 
 function resultCounts(a: ProjectedAttemptRow) {
   return {
-    correctCount: a.correctCount, totalCount: a.totalQuestions, pendingCount: a.pendingCount, pendingSelfReviewCount: a.selfReviewPendingCount,
+    correctCount: a.correctCount,
+    totalCount: a.totalQuestions,
+    pendingCount: a.pendingCount,
+    pendingSelfReviewCount: a.selfReviewPendingCount,
+    wrongCount: a.wrongCount,
+    unansweredCount: a.unansweredCount,
   };
 }
 
@@ -124,10 +129,14 @@ export function questionStatistics(attempts: readonly ProjectedAttemptRow[]) {
   for (const attempt of attempts) {
     for (const question of attempt.questions.filter(q => q.required)) {
       const row = rows.get(question.questionKey) ?? { questionId: question.questionKey, submittedCount: 0, correctCount: 0, wrongCount: 0, pendingCount: 0, times: [], sample: question, attempt };
+      const actionable =
+        isGradeableDelivery(question.delivery) ||
+        question.review.teacherMark !== null ||
+        question.review.selfReview !== null;
       row.submittedCount += 1;
       if (question.outcome === 'correct') row.correctCount += 1;
-      else if (question.outcome !== undefined) row.wrongCount += 1;
-      else if (isGradeableDelivery(question.delivery)) row.pendingCount += 1;
+      else if (actionable && question.outcome !== undefined) row.wrongCount += 1;
+      else if (actionable) row.pendingCount += 1;
       if (question.activeSec !== null) row.times.push(question.activeSec);
       rows.set(question.questionKey, row);
     }
@@ -200,10 +209,13 @@ function analyticsOccurrences(attempts: readonly SubmittedAnalyticsAttempt[]): A
   }).sort(compareRecent);
 }
 
-function analyticsVerdict({ question }: AnalyticsOccurrence) {
+function analyticsVerdict({ question }: AnalyticsOccurrence): 'correct' | 'wrong' | 'unanswered' | null {
   const { teacherMark, selfReview } = question.review;
-  return teacherMark ?? selfReview?.verdict
-    ?? (question.outcome === undefined ? null : question.outcome === 'correct' ? 'correct' : 'wrong');
+  if (teacherMark !== null) return teacherMark;
+  if (selfReview !== null) return selfReview.verdict;
+  if (question.outcome === 'correct') return 'correct';
+  if (!isGradeableDelivery(question.delivery)) return 'unanswered';
+  return question.outcome === undefined ? null : 'wrong';
 }
 
 function analyticsTotals(rows: readonly AnalyticsOccurrence[]) {
@@ -215,7 +227,7 @@ function analyticsTotals(rows: readonly AnalyticsOccurrence[]) {
     const verdict = analyticsVerdict(row);
     if (verdict === 'correct') correctCount += 1;
     else if (verdict === 'wrong') wrongCount += 1;
-    else pendingCount += 1;
+    else if (verdict === null) pendingCount += 1;
     if (row.question.review.teacherMark === null && row.question.review.selfReview !== null) selfJudgedCount += 1;
   }
   const judgedCount = correctCount + wrongCount;

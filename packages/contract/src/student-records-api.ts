@@ -105,6 +105,8 @@ export const studentRecordRowSchema = teacherAttemptSourceSchema.extend({
   /** 最近有效作答确认时间；旧客户端兼容缺省时回退交卷/开始时间。 */
   lastActivityAt: z.iso.datetime().optional(),
   pendingSelfReviewCount: z.number().int().min(0).nullable().optional(),
+  wrongCount: z.number().int().min(0).nullable().optional(),
+  unansweredCount: z.number().int().min(0).nullable().optional(),
   /** attempts.id（点击进入 /s/attempts/:attemptId） */
   attemptId: z.uuid(),
   status: attemptStatusSchema,

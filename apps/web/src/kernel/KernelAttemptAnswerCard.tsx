@@ -1,11 +1,19 @@
 import type { NodeId, ProjectedNodeView, ProjectedView } from '@learning-kernel/core';
 import { parseQuestionSlotMeta, type PublicRunSpec, type RunBootstrapData } from '@ownclass/web-sdk';
-import { studentAnswerFromScalar } from '@tutor/contract';
+import {
+  isGradeableDelivery,
+  selectEffectiveNodeDelivery,
+  studentAnswerFromScalar,
+} from '@tutor/contract';
 import { X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { QuestionPillItem, QuestionPillStatus } from '@/components/patterns/QuestionPillStrip';
 import { Button } from '@/components/ui/button';
-import { extractScalarDraftsFromView, resolveQuestionPillStatus } from './kernel-attempt-formatters.js';
+import {
+  classifySettledNodeOutcome,
+  extractScalarDraftsFromView,
+  resolveQuestionPillStatus,
+} from './kernel-attempt-formatters.js';
 import { hasActiveInkStrokes, type KernelDraftJournalController } from './kernel-draft-journal.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
 import { countInlineStemBlanks } from './slot-input-renderers.js';
@@ -39,29 +47,24 @@ export type AnswerCardDraftSnapshot = Pick<
 >;
 
 export function hasNonBlankNodeDelivery(nodeView: ProjectedNodeView | undefined): boolean {
-  const deliveries = nodeView?.attempts?.at(-1)?.deliveries ?? [];
-  return deliveries.some((d) =>
-    d.entries.some((e) => {
-      const payload = e.payload.kind === 'reuse_delivery' ? e.payload.frozenPayload : e.payload;
-      if (!payload || payload.kind === 'explicit_blank') return false;
-      return payload.kind === 'artifact_ref' || String(payload.value ?? '').trim().length > 0;
-    }),
-  );
+  return isGradeableDelivery(selectEffectiveNodeDelivery(nodeView));
 }
 
-function slotHasEffectiveInk(
-  nodeSpec: PublicRunSpec['nodes'][number],
+function slotHasSealedInk(
   slot: PublicRunSpec['nodes'][number]['slots'][number],
   nodeView: ProjectedNodeView | undefined,
-  drafts: AnswerCardDraftSnapshot,
 ): boolean {
   if (!slot.acceptKinds.includes('artifact_ref') || slot.artifactDriverId !== 'ownclass.ink') {
     return false;
   }
-  const key = `${nodeSpec.nodeId}:${slot.slotId}`;
-  const localInkPresent = Boolean(drafts.frozenInk[key] || hasActiveInkStrokes(drafts.inkDrafts[key]));
-  if (drafts.dirtyInkKeys.has(key)) return localInkPresent;
-  if (localInkPresent) return true;
+  const effective = selectEffectiveNodeDelivery(nodeView);
+  if (effective) {
+    const entry = effective.entries.find((e) => e.slotId === slot.slotId);
+    if (entry) {
+      const payload = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
+      return payload?.kind === 'artifact_ref';
+    }
+  }
   const deliveries = nodeView?.attempts?.at(-1)?.deliveries ?? [];
   for (let i = deliveries.length - 1; i >= 0; i--) {
     const delivery = deliveries[i];
@@ -69,10 +72,30 @@ function slotHasEffectiveInk(
     for (const entry of delivery.entries) {
       if (entry.slotId !== slot.slotId) continue;
       const payload = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
-      if (payload?.kind === 'artifact_ref') return true;
+      return payload?.kind === 'artifact_ref';
     }
   }
   return false;
+}
+
+function slotHasEffectiveInk(
+  nodeSpec: PublicRunSpec['nodes'][number],
+  slot: PublicRunSpec['nodes'][number]['slots'][number],
+  nodeView: ProjectedNodeView | undefined,
+  drafts: AnswerCardDraftSnapshot,
+  readOnly = false,
+): boolean {
+  if (!slot.acceptKinds.includes('artifact_ref') || slot.artifactDriverId !== 'ownclass.ink') {
+    return false;
+  }
+  if (readOnly) {
+    return slotHasSealedInk(slot, nodeView);
+  }
+  const key = `${nodeSpec.nodeId}:${slot.slotId}`;
+  const localInkPresent = Boolean(drafts.frozenInk[key] || hasActiveInkStrokes(drafts.inkDrafts[key]));
+  if (drafts.dirtyInkKeys.has(key)) return localInkPresent;
+  if (localInkPresent) return true;
+  return slotHasSealedInk(slot, nodeView);
 }
 
 export function nodeHasEffectiveAnswer(
@@ -81,7 +104,11 @@ export function nodeHasEffectiveAnswer(
   deliveredScalars: Readonly<Record<string, string>>,
   publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>,
   drafts: AnswerCardDraftSnapshot,
+  readOnly = false,
 ): boolean {
+  if (readOnly) {
+    return hasNonBlankNodeDelivery(nodeView);
+  }
   return nodeSpec.slots.some((slot) => {
     const key = `${nodeSpec.nodeId}:${slot.slotId}`;
     if (slot.acceptKinds.includes('scalar')) {
@@ -89,7 +116,7 @@ export function nodeHasEffectiveAnswer(
       const effectiveScalar = fixedOrderingScalar(item) ?? drafts.scalarDrafts[key] ?? deliveredScalars[key] ?? '';
       if (effectiveScalar.trim().length > 0) return true;
     }
-    if (slotHasEffectiveInk(nodeSpec, slot, nodeView, drafts)) {
+    if (slotHasEffectiveInk(nodeSpec, slot, nodeView, drafts, false)) {
       return true;
     }
     return false;
@@ -104,6 +131,7 @@ export function resolveNodeCompletion(
   deliveredScalars: Readonly<Record<string, string>>,
   publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>,
   drafts: AnswerCardDraftSnapshot,
+  readOnly = false,
 ): { readonly state: 'empty' | 'partial' | 'filled'; readonly label: string } {
   const primaryRef = nodeSpec.slots[0]?.itemRef;
   const primaryItem = primaryRef ? publicItems.get(`${primaryRef.itemId}@${primaryRef.version}`) : undefined;
@@ -120,10 +148,12 @@ export function resolveNodeCompletion(
     const key = `${nodeSpec.nodeId}:${slot.slotId}`;
     if (slot.acceptKinds.includes('scalar')) {
       const item = slot.itemRef ? publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
-      const val = fixedOrderingScalar(item) ?? drafts.scalarDrafts[key] ?? deliveredScalars[key] ?? '';
+      const val = readOnly
+        ? (deliveredScalars[key] ?? '')
+        : (fixedOrderingScalar(item) ?? drafts.scalarDrafts[key] ?? deliveredScalars[key] ?? '');
       if (val.trim().length > 0 && scalarValue.length === 0) scalarValue = val;
     }
-    if (slotHasEffectiveInk(nodeSpec, slot, nodeView, drafts)) {
+    if (slotHasEffectiveInk(nodeSpec, slot, nodeView, drafts, readOnly)) {
       hasInk = true;
     }
   }
@@ -134,11 +164,11 @@ export function resolveNodeCompletion(
     fill: () => {
       const blankCount = Math.max(1, countInlineStemBlanks(stemMd));
       if (blankCount <= 1) return null;
-      if (scalarValue.trim().length === 0) return { state: 'empty', label: '未填写' };
+      if (scalarValue.trim().length === 0) return { state: 'empty', label: readOnly ? '未作答' : '未填写' };
       const parsed = studentAnswerFromScalar('fill', scalarValue);
       const values = parsed ? parsed.values : [scalarValue];
       const filledCount = values.slice(0, blankCount).filter((v) => v.trim().length > 0).length;
-      if (filledCount <= 0) return { state: 'empty', label: '未填写' };
+      if (filledCount <= 0) return { state: 'empty', label: readOnly ? '未作答' : '未填写' };
       if (filledCount < blankCount) return { state: 'partial', label: `已填 ${filledCount}/${blankCount} 空` };
       return { state: 'filled', label: '已填写' };
     },
@@ -146,12 +176,12 @@ export function resolveNodeCompletion(
       if (!Array.isArray(rawPayload?.['matchingSlots'])) return null;
       const totalSlots = rawPayload['matchingSlots'].length;
       if (totalSlots <= 1) return null;
-      if (scalarValue.trim().length === 0) return { state: 'empty', label: '未填写' };
+      if (scalarValue.trim().length === 0) return { state: 'empty', label: readOnly ? '未作答' : '未填写' };
       const parsed = studentAnswerFromScalar('matching', scalarValue);
       const filledCount = parsed
         ? Object.values(parsed.pairs).filter((v) => typeof v === 'string' && v.trim().length > 0).length
         : 0;
-      if (filledCount <= 0) return { state: 'empty', label: '未填写' };
+      if (filledCount <= 0) return { state: 'empty', label: readOnly ? '未作答' : '未填写' };
       if (filledCount < totalSlots) return { state: 'partial', label: `已填 ${filledCount}/${totalSlots} 空` };
       return { state: 'filled', label: '已填写' };
     },
@@ -162,13 +192,26 @@ export function resolveNodeCompletion(
   if (FINAL_ANSWER_INK_TYPES.has(qType)) {
     if (scalarValue.trim().length > 0) return { state: 'filled', label: '已填写' };
     if (hasInk) return { state: 'partial', label: '已写过程，未填最终答案' };
-    return { state: 'empty', label: '未填写' };
+    return { state: 'empty', label: readOnly ? '未作答' : '未填写' };
   }
 
   if (scalarValue.trim().length > 0 || hasInk) {
     return { state: 'filled', label: '已填写' };
   }
-  return { state: 'empty', label: '未填写' };
+  return { state: 'empty', label: readOnly ? '未作答' : '未填写' };
+}
+
+function readNodeGradingPolicy(
+  nodeSpec: PublicRunSpec['nodes'][number],
+  publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>,
+): string | undefined {
+  const ref = nodeSpec.slots[0]?.itemRef;
+  const item = ref ? publicItems.get(`${ref.itemId}@${ref.version}`) : undefined;
+  const payload =
+    typeof item?.publicPayload === 'object' && item.publicPayload !== null && !Array.isArray(item.publicPayload)
+      ? (item.publicPayload as Record<string, unknown>)
+      : null;
+  return typeof payload?.['gradingPolicy'] === 'string' ? payload['gradingPolicy'] : undefined;
 }
 
 export function buildQuestionStatusItems(
@@ -181,38 +224,91 @@ export function buildQuestionStatusItems(
   flagged: ReadonlySet<string>,
   unsure: ReadonlySet<string>,
   layoutMode: 'single' | 'list',
+  answersReleased?: boolean,
 ): { readonly pills: QuestionPillItem[]; readonly cards: AnswerCardQuestionItem[] } {
   const deliveredScalars = extractScalarDraftsFromView(view);
+  const hasAnyNodeFeedback = spec.nodes.some((n) => view.nodes?.[n.nodeId]?.feedback !== undefined);
+  const effectiveAnswersReleased = answersReleased !== undefined ? answersReleased : hasAnyNodeFeedback;
   const pills: QuestionPillItem[] = [];
   const cards: AnswerCardQuestionItem[] = [];
   spec.nodes.forEach((nodeSpec, idx) => {
     const nv = view.nodes?.[nodeSpec.nodeId];
     const submitted = hasNonBlankNodeDelivery(nv);
-    const answered = submitted || nodeHasEffectiveAnswer(nodeSpec, nv, deliveredScalars, publicItems, drafts);
-    const completion = resolveNodeCompletion(nodeSpec, nv, deliveredScalars, publicItems, drafts);
+    const answered = readOnly
+      ? submitted
+      : (submitted || nodeHasEffectiveAnswer(nodeSpec, nv, deliveredScalars, publicItems, drafts, false));
+    const completion = resolveNodeCompletion(nodeSpec, nv, deliveredScalars, publicItems, drafts, readOnly);
     const effectiveCompletionState =
       completion.state === 'empty' && submitted ? ('filled' as const) : completion.state;
     const effectiveCompletionLabel =
       completion.state === 'empty' && submitted ? '已填写' : completion.label;
-    const rawOutcome = nv?.feedback?.verdictFields?.outcome;
-    const isReleasedOrReadOnly = readOnly || nv?.feedback !== undefined || view.summary !== undefined;
-    const outcome: AnswerCardQuestionItem['outcome'] =
-      rawOutcome === 'correct'
-        ? 'correct'
-        : rawOutcome === 'incorrect'
-          ? 'incorrect'
-          : rawOutcome === 'pending' || rawOutcome === 'pending_review' || (submitted && nv?.hasPendingEval && isReleasedOrReadOnly)
-            ? 'pending'
-            : undefined;
-    const resolved =
-      outcome === 'pending'
-        ? { status: 'pending' as const, statusText: '待老师批改' }
-        : resolveQuestionPillStatus(
-            rawOutcome,
-            submitted,
-            effectiveCompletionState,
-            effectiveCompletionLabel,
-          );
+
+    let outcome: AnswerCardQuestionItem['outcome'];
+    let resolved: { readonly status: QuestionPillStatus; readonly statusText: string };
+
+    if (readOnly) {
+      const isBlindNode =
+        view.summary !== undefined && !effectiveAnswersReleased && nv?.feedback === undefined;
+      const settledKind = classifySettledNodeOutcome({
+        nodeView: nv,
+        readOnly: true,
+        answersReleased: effectiveAnswersReleased,
+        isBlindNode,
+        gradingPolicy: readNodeGradingPolicy(nodeSpec, publicItems),
+      });
+      switch (settledKind) {
+        case 'correct':
+          outcome = 'correct';
+          resolved = { status: 'correct', statusText: '回答正确' };
+          break;
+        case 'wrong':
+          outcome = 'incorrect';
+          resolved = { status: 'incorrect', statusText: '待订正' };
+          break;
+        case 'pending_teacher':
+          outcome = 'pending';
+          resolved = { status: 'pending', statusText: '待老师批改' };
+          break;
+        case 'pending_self_review':
+          outcome = undefined;
+          resolved = { status: 'pending', statusText: '待自评' };
+          break;
+        case 'unanswered':
+          outcome = undefined;
+          resolved = { status: 'empty', statusText: '未作答' };
+          break;
+        case 'unreleased':
+        case 'blind_hidden':
+          outcome = undefined;
+          resolved = submitted
+            ? { status: 'submitted', statusText: '已提交' }
+            : { status: 'empty', statusText: '未作答' };
+          break;
+      }
+    } else {
+      const rawOutcome = nv?.feedback?.verdictFields?.outcome;
+      const nodeUnlocked = nv?.feedback !== undefined;
+      outcome =
+        rawOutcome === 'correct'
+          ? 'correct'
+          : submitted &&
+              typeof rawOutcome === 'string' &&
+              ['incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable'].includes(rawOutcome)
+            ? 'incorrect'
+            : rawOutcome === 'pending' || rawOutcome === 'pending_review' || (submitted && nv?.hasPendingEval && nodeUnlocked)
+              ? 'pending'
+              : undefined;
+      resolved =
+        outcome === 'pending'
+          ? { status: 'pending' as const, statusText: '待老师批改' }
+          : resolveQuestionPillStatus(
+              submitted || rawOutcome === 'correct' ? rawOutcome : undefined,
+              submitted,
+              effectiveCompletionState,
+              effectiveCompletionLabel,
+            );
+    }
+
     const isFlagged = flagged.has(nodeSpec.nodeId);
     const isUnsure = unsure.has(nodeSpec.nodeId);
     const current = focusedNodeId === nodeSpec.nodeId;

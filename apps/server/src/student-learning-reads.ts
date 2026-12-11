@@ -27,7 +27,12 @@ import { isClassTeacherActor, isRunSummaryOnlyBlindNode, readAuthorizedReviewEvi
 import { readLearningFactsForRuns, readQuestionCorrection } from './host-question-learning.js';
 import { backfillLegacyPublicQuestionRubric } from './host-rubric-reviews.js';
 import { readSubmittedEvidence } from './host-submitted-evidence.js';
-import { readLearningRunOrigins } from './kernel-read-projections.js';
+import {
+  projectAttemptTime,
+  projectResponseTime,
+  projectRunTiming,
+  readLearningRunOrigins,
+} from './kernel-read-projections.js';
 
 export type AuthorizeLearningRead = (actor: ActorContext, runId: RunId) => Promise<boolean>;
 const outcomeSchema = z.enum(['correct', 'incorrect', 'partial', 'incomplete', 'uncertain', 'unscorable']).optional();
@@ -60,6 +65,7 @@ export async function readStudentLearning(
 
   const hostRunIds = hostBacked.map(({ anchor }) => anchor.runId);
   const { runFocus, questionLearning } = readLearningFactsForRuns(db, actor.namespaceId, hostRunIds);
+  const telemetry = engine.readRunTelemetry(actor.namespaceId, new Set(hostRunIds));
   const questionSources = readLearningQuestionSources(
     db,
     actor.namespaceId,
@@ -92,6 +98,9 @@ export async function readStudentLearning(
       const perNodeFeedbackBlind = !isClassTeacherActor(actor) && isRunSummaryOnlyBlindNode(anchor, node, spec.defaultPolicies);
       const latest = selectEffectiveNodeDelivery(projected);
       const questionOrigin = questionOrigins.get(node.nodeId);
+      const required =
+        (node.completionRole === 'required' || node.completionRole === 'conditional_required') &&
+        projected.active;
       return [{
         nodeId: node.nodeId,
         questionKey: questionOrigin?.questionKey ?? `${anchor.runId}:${node.nodeId}`,
@@ -100,6 +109,7 @@ export async function readStudentLearning(
         question,
         revision: item ? frozenQuestionRevision(anchor.runId, node.nodeId, item.itemId, item.version) : null,
         latest,
+        required,
         materialRefs: node.materialRefs,
         learning: questionLearning(anchor.runId, node.nodeId),
         perNodeFeedbackBlind,
@@ -132,6 +142,39 @@ export async function readStudentLearning(
         .sort()
         .at(-1) ?? anchor.createdAt;
     const submittedAt = origin.submitted_at;
+    const settled = submittedAt !== null;
+    const legacyFocus = runFocus.get(anchor.runId);
+    const timedQuestions = nodes.map(n => ({
+      nodeId: n.nodeId,
+      required: n.required,
+      delivery: n.latest,
+    }));
+    const timing = projectRunTiming(
+      timedQuestions,
+      telemetry.get(anchor.runId) ?? [],
+      origin.started_at,
+      submittedAt,
+    );
+    const attemptTime = projectAttemptTime({
+      legacyFocus,
+      settled,
+      timing,
+      questions: timedQuestions,
+    });
+    const enrichedNodes = nodes.map(node => ({
+      ...node,
+      learning: {
+        ...node.learning,
+        time: projectResponseTime({
+          legacyQuestionTime: node.learning.time,
+          hasLegacyRunFocus: legacyFocus !== undefined,
+          settled,
+          timing,
+          nodeId: node.nodeId,
+          delivery: node.latest,
+        }),
+      },
+    }));
     const source = {
       sourceType: origin.source_type,
       courseId: origin.course_id,
@@ -147,13 +190,13 @@ export async function readStudentLearning(
       publicItems,
       view,
       anchor,
-      settled: submittedAt !== null,
+      settled,
       perspective: 'student',
       verdicts: (() => {
         const rawVerdicts = verdictsByRun.get(anchor.runId);
         if (!rawVerdicts) return undefined;
         const blindDeliveryIds = new Set(
-          nodes.filter(n => n.perNodeFeedbackBlind).flatMap(n => n.projected.attempts?.flatMap(a => a.deliveries.map(d => d.factId)) ?? []),
+          enrichedNodes.filter(n => n.perNodeFeedbackBlind).flatMap(n => n.projected.attempts?.flatMap(a => a.deliveries.map(d => d.factId)) ?? []),
         );
         return blindDeliveryIds.size === 0 ? rawVerdicts : rawVerdicts.filter(v => v.target.scope !== 'slot' || !blindDeliveryIds.has(v.target.deliveryId));
       })(),
@@ -161,6 +204,7 @@ export async function readStudentLearning(
     });
     const record = {
       ...source,
+      ...(attemptTime !== undefined ? { time: attemptTime } : {}),
       attemptId: runIdToUuid(anchor.runId),
       runId: anchor.runId,
       status: rollup.status,
@@ -168,9 +212,14 @@ export async function readStudentLearning(
       resultCounts: rollup.resultCounts,
       answerProgress: {
         answeredCount: rollup.submittedNodeCount,
-        totalCount: view.progress?.totalRequiredNodes ?? spec.nodes.filter(n => n.completionRole === 'required').length,
+        totalCount:
+          view.progress?.totalRequiredNodes ??
+          spec.nodes.filter(n => n.completionRole === 'required' || n.completionRole === 'conditional_required').length,
       },
       pendingCount: rollup.studentPendingCount,
+      pendingSelfReviewCount: !settled ? 0 : rollup.released ? rollup.selfReviewPendingCount : null,
+      wrongCount: !settled ? 0 : rollup.answersReleased ? rollup.wrongCount : null,
+      unansweredCount: !settled ? 0 : rollup.answersReleased ? rollup.unansweredCount : null,
       answersReleased: rollup.answersReleased,
       startedAt: origin.started_at,
       submittedAt,
@@ -179,11 +228,11 @@ export async function readStudentLearning(
     runs.push({
       source,
       record,
-      nodes,
+      nodes: enrichedNodes,
       publicItems,
       released: rollup.released,
       deadlinePassed: view.deadlinePassed,
-      time: runFocus.get(anchor.runId),
+      time: attemptTime,
     });
   }
   return runs;

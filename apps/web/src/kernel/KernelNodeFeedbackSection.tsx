@@ -19,6 +19,7 @@ import {
   questionAnswersSchema,
   type releasedKernelReviewSchema,
   rubricSchema,
+  selectEffectiveNodeDelivery,
 } from '@tutor/contract';
 import { Download, PenLine, RotateCcw } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -29,6 +30,7 @@ import { SolutionFold } from '@/features/question-display/SolutionFold';
 import { optionCorrectOf } from '@/features/question-display/views/choice-comparison';
 import { OPEN_NODE_CORRECTION_EVENT } from '@/features/student/AttemptReviewFacts';
 import { downloadQuestionReviewCardPng } from './export-question-review-card.js';
+import { hasNonBlankNodeDelivery } from './KernelAttemptAnswerCard.js';
 import {
   KernelCorrectionWorkspace,
   useKernelReviewWorkspaceContext,
@@ -133,7 +135,7 @@ export interface KernelOrderingSelfReviewProps {
 }
 
 function resolveLatestDeliveryId(nodeView: ProjectedNodeView): DeliveryId | undefined {
-  return nodeView.attempts?.flatMap((attempt) => attempt.deliveries).at(-1)?.factId;
+  return selectEffectiveNodeDelivery(nodeView)?.factId;
 }
 
 function formatOrderingReferenceMarkdown(
@@ -239,7 +241,10 @@ function buildFeedbackAnswerLabels(
 }
 
 function resolvePrimaryDeliveredPayload(nodeView: ProjectedNodeView, primarySlotId: SlotId) {
-  const entry = nodeView.attempts?.at(-1)?.deliveries.slice().reverse().flatMap((d) => d.entries).find((c) => c.slotId === primarySlotId);
+  const effective = selectEffectiveNodeDelivery(nodeView);
+  const entry =
+    effective?.entries.find((c) => c.slotId === primarySlotId) ??
+    nodeView.attempts?.at(-1)?.deliveries.slice().reverse().flatMap((d) => d.entries).find((c) => c.slotId === primarySlotId);
   return entry?.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry?.payload;
 }
 
@@ -392,6 +397,12 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
   const typeLabel = KERNEL_QUESTION_TYPE_LABELS[meta.questionType] || meta.questionType || '题目';
   const reviewFact = reviewCtx?.reviewFactByNodeId.get(p.nodeSpec.nodeId);
   const notebookQuestionKey = reviewFact?.questionKey ?? questionId;
+  const hasEffectiveAnswer = hasNonBlankNodeDelivery(p.nodeView);
+  const canSaveCorrectionNote =
+    hasEffectiveAnswer &&
+    (reviewFact
+      ? (reviewFact.canCorrect || (reviewFact.stemMd === '' && (reviewCtx?.answersReleased ?? feedbackReleased)))
+      : (reviewCtx?.answersReleased ?? feedbackReleased));
 
   const solutionMarkdowns = otherEntries.map(([key, val]) => ({
     label: formatFeedbackAssetLabel(key, hintEntryCount),
@@ -553,6 +564,7 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
           studentOriginalDisplay={studentDisplay}
           solutionMarkdowns={solutionMarkdowns}
           initialFact={reviewFact}
+          canSaveCorrectionNote={canSaveCorrectionNote}
           spoilerVisible={spoilerVisible}
           onSpoilerVisibleChange={setSpoilerVisible}
           baseUrl={reviewCtx.baseUrl}

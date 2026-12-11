@@ -4,10 +4,16 @@ import {
   DefaultRollupPolicy, DefaultTransitionPolicy,
   type ArtifactRef, type AttemptAnchor, type FactSnapshot, type PublicContentItem,
 } from '@learning-kernel/core';
-import { questionPublicSchema, questionSchema } from '@tutor/contract';
+import { isGradeableDelivery, isGradeableDeliveryPayload, questionPublicSchema, questionSchema, type ResponseTime } from '@tutor/contract';
 import { runIdToUuid } from './host-crypto-primitives.js';
-import { readQuestionLearning } from './host-question-learning.js';
+import { readLegacyRunFocus, readQuestionLearning } from './host-question-learning.js';
 import { submittedInkRefs } from './host-submitted-evidence.js';
+import {
+  projectAttemptTime,
+  projectResponseTime,
+  projectRunTiming,
+  type RunTimingProjection,
+} from './kernel-read-projections.js';
 import {
   artifactRefOf,
   type AssignmentProjection, type AttemptProjection, type DeliveryFact, type HostLearningAttempt,
@@ -65,13 +71,21 @@ function snapshotHash(question: ParsedQuestion): string {
 
 function outcomeAsBoolean(outcome: string | undefined): boolean | null {
   if (outcome === 'correct') return true;
-  if (outcome === 'incorrect' || outcome === 'partial' || outcome === 'incomplete') return false;
+  if (
+    outcome === 'incorrect' ||
+    outcome === 'partial' ||
+    outcome === 'incomplete' ||
+    outcome === 'uncertain' ||
+    outcome === 'unscorable'
+  ) {
+    return false;
+  }
   return null;
 }
 
 function answerTextOf(delivery: DeliveryFact): string | null {
   const entry = delivery.entries.find((c) => c.slotId === 'response') ?? delivery.entries[0];
-  if (!entry) return null;
+  if (!entry || !isGradeableDeliveryPayload(entry.payload)) return null;
   const effective = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
   if (!effective || effective.kind === 'explicit_blank') return null;
   if (effective.kind === 'artifact_ref') return '手写作答';
@@ -193,8 +207,11 @@ function countInkEdits(observations: readonly ObservationFact[]): number {
 }
 
 function traceOf(
+  nodeId: string,
   delivery: DeliveryFact,
   learning: ReturnType<typeof readQuestionLearning>,
+  hasLegacyRunFocus: boolean,
+  timing: RunTimingProjection,
   observations: readonly ObservationFact[],
   submittedAt: string,
 ): TraceFields {
@@ -208,11 +225,19 @@ function traceOf(
   const reviewed = observations.some(
     (f) => f.observationType === 'review_toggle' && Date.parse(f.recordedAt) >= Date.parse(submittedAt) && (f.meta['target'] === 'solution' || f.meta['solution'] === true),
   );
-  const activeSec = learning.time
-    ? learning.time.activeSec
-    : delivery.clientElapsedMs === undefined ? null : Math.max(0, Math.round(delivery.clientElapsedMs / 1000));
+  const responseTime: ResponseTime | undefined = projectResponseTime({
+    legacyQuestionTime: learning.time,
+    hasLegacyRunFocus,
+    settled: true,
+    timing,
+    nodeId,
+    delivery,
+  });
+  const activeSec = hasLegacyRunFocus || learning.time !== undefined
+    ? learning.time?.activeSec ?? null
+    : timing.questionSeconds.get(nodeId) ?? null;
   return {
-    time: learning.time, activeSec, hintsUsed: learning.legacyHintsUsed ?? hintIds.size,
+    time: responseTime, activeSec, hintsUsed: learning.legacyHintsUsed ?? hintIds.size,
     changeCount: learning.changeCount, timeToFirstHintSec: null, hintDwellSec: Math.round(hintDwellMs / 1000),
     inkEditCount: countInkEdits(observations), fullscreenUsed,
     offlineShare: computeOfflineShare(observations), reviewedSolution: observations.length === 0 ? null : reviewed,
@@ -258,15 +283,20 @@ type EvalRollup = ReturnType<typeof historicalEvaluation>['rollup'];
 
 function projectNodeResponse(
   input: ProjectAttemptInput,
-  evalCtx: { readonly deliveries: readonly DeliveryFact[]; readonly rollup: EvalRollup; readonly autoRollup: EvalRollup },
+  evalCtx: {
+    readonly selectedDeliveries: ReadonlyMap<string, DeliveryFact>;
+    readonly rollup: EvalRollup;
+    readonly autoRollup: EvalRollup;
+    readonly hasLegacyRunFocus: boolean;
+    readonly timing: RunTimingProjection;
+  },
   node: SnapshotNode,
   index: number,
 ): ResponseProjection | null {
   const { db, snapshot, run, hostAttempt, spec, facts, unitBySpec, asOfMs } = input;
   const result = evalCtx.rollup.nodes[node.nodeId];
-  if (!result) return null;
-  const delivery = evalCtx.deliveries.filter((d) => d.nodeId === node.nodeId && d.attemptId === result.selectedAttemptId).at(-1);
-  if (!delivery) return null;
+  const delivery = evalCtx.selectedDeliveries.get(node.nodeId);
+  if (!result || !delivery) return null;
   const question = questionForNode(snapshot, spec, node, unitBySpec);
   if (!question) return null;
 
@@ -278,11 +308,21 @@ function projectNodeResponse(
   );
   return {
     attemptId: runIdToUuid(run.anchor.runId), studentId: run.anchor.learnerId, deliveryId: delivery.factId,
-    questionId: question.questionId, no: index + 1, answerText: answerTextOf(delivery),
+    questionId: question.questionId, no: index + 1,
+    answered: isGradeableDelivery(delivery),
+    answerText: answerTextOf(delivery),
     autoCorrect: outcomeAsBoolean(evalCtx.autoRollup.nodes[node.nodeId]?.effective.outcome),
     finalCorrect, teacherMark: feedback.teacherMark, teacherComment: feedback.teacherComment,
     question, artifactRef: resolveSubmittedArtifactRef(delivery, submittedInkRefs(db, nodeKey, delivery)),
-    ...traceOf(delivery, readQuestionLearning(db, nodeKey), observations, hostAttempt.submitted_at),
+    ...traceOf(
+      node.nodeId,
+      delivery,
+      readQuestionLearning(db, nodeKey),
+      evalCtx.hasLegacyRunFocus,
+      evalCtx.timing,
+      observations,
+      hostAttempt.submitted_at,
+    ),
   };
 }
 
@@ -297,7 +337,7 @@ function selectRequiredActiveNodes(spec: SnapshotSpec, transition: ReturnType<ty
 }
 
 export function projectAttempt(input: ProjectAttemptInput): AttemptProjection | null {
-  const { snapshot, run, hostAttempt, spec, facts, assignment, courseName, unitBySpec, unitTitleById, asOfMs } = input;
+  const { db, snapshot, run, hostAttempt, spec, facts, assignment, courseName, unitBySpec, unitTitleById, asOfMs } = input;
   const deliveries = facts
     .filter((f): f is DeliveryFact => f.kind === 'delivery' && Date.parse(f.recordedAt) <= asOfMs)
     .sort((a, b) => a.runSeq - b.runSeq);
@@ -308,15 +348,52 @@ export function projectAttempt(input: ProjectAttemptInput): AttemptProjection | 
   const deliveredIds = new Set(deliveries.map((d) => d.nodeId));
   if (requiredNodes.length === 0 || requiredNodes.some((n) => !deliveredIds.has(n.nodeId))) return null;
 
+  const selectedDeliveries = new Map<string, DeliveryFact>();
+  for (const node of requiredNodes) {
+    const result = evaluation.rollup.nodes[node.nodeId];
+    const selected = result
+      ? deliveries.filter((d) => d.nodeId === node.nodeId && d.attemptId === result.selectedAttemptId).at(-1)
+      : undefined;
+    if (!selected) return null;
+    selectedDeliveries.set(node.nodeId, selected);
+  }
+
+  const legacyFocus = readLegacyRunFocus(db, run.anchor.namespaceId, run.anchor.runId);
+  const timedQuestions = requiredNodes.map((node) => ({
+    nodeId: node.nodeId,
+    required: true,
+    delivery: selectedDeliveries.get(node.nodeId),
+  }));
+  const runTelemetry = (snapshot.telemetryEvents ?? []).filter(
+    (ev) =>
+      ev.namespaceId === run.anchor.namespaceId &&
+      ev.runId === run.anchor.runId &&
+      Date.parse(ev.recordedAt) <= asOfMs,
+  );
+  const timing = projectRunTiming(timedQuestions, runTelemetry, hostAttempt.started_at, hostAttempt.submitted_at);
+  const attemptTime = projectAttemptTime({
+    legacyFocus,
+    settled: true,
+    timing,
+    questions: timedQuestions,
+  });
+
   const responses: ResponseProjection[] = [];
-  const evalCtx = { deliveries, rollup: evaluation.rollup, autoRollup };
+  const evalCtx = {
+    selectedDeliveries,
+    rollup: evaluation.rollup,
+    autoRollup,
+    hasLegacyRunFocus: legacyFocus !== undefined,
+    timing,
+  };
   for (const [index, node] of requiredNodes.entries()) {
     const response = projectNodeResponse(input, evalCtx, node, index);
     if (!response) return null;
     responses.push(response);
   }
 
-  const pendingCount = responses.filter((r) => r.finalCorrect === null).length;
+  const actionable = (r: ResponseProjection) => r.answered || r.teacherMark !== null;
+  const pendingCount = responses.filter((r) => actionable(r) && r.finalCorrect === null).length;
   const status = pendingCount === 0 ? 'graded' : 'submitted';
   const specUnit = unitBySpec.get(`${spec.specId}@${spec.version}`);
   const unitTitle = hostAttempt.unit_id === null ? (specUnit?.title ?? null) : (unitTitleById.get(hostAttempt.unit_id) ?? null);
@@ -325,11 +402,12 @@ export function projectAttempt(input: ProjectAttemptInput): AttemptProjection | 
     run, attemptId: runIdToUuid(run.anchor.runId), studentId: hostAttempt.student_id,
     sourceType: hostAttempt.source_type, assignment, courseId: hostAttempt.course_id, courseName,
     unitId: hostAttempt.unit_id, unitTitle, startedAt: hostAttempt.started_at, submittedAt: hostAttempt.submitted_at,
+    ...(attemptTime ? { time: attemptTime } : {}),
     status, responses,
-    scoreAuto: computeScorePercent(responses.some((r) => r.autoCorrect !== null), autoRollup),
+    scoreAuto: computeScorePercent(responses.some((r) => actionable(r) && r.autoCorrect !== null), autoRollup),
     scoreFinal: computeScorePercent(status === 'graded', evaluation.rollup),
     correctCount: responses.filter((r) => r.finalCorrect === true).length,
-    wrongCount: responses.filter((r) => r.finalCorrect === false).length,
+    wrongCount: responses.filter((r) => actionable(r) && r.finalCorrect === false).length,
     pendingCount, attemptNo: hostAttempt.attempt_no,
   };
 }
