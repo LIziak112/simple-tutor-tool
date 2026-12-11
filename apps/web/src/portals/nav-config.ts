@@ -143,6 +143,17 @@ const RAW_NAV_SPECS: readonly RawNavSpec[] = [
 
   // ---- 管理视角（/t/* 与 /p/manage/*）----
   {
+    id: "manage-home",
+    view: "management",
+    pathKey: "home",
+    label: "今日",
+    group: "教学",
+    icon: Home,
+    capability: "assignments",
+    bottomTabOrder: 1,
+    chordKey: "h",
+  },
+  {
     id: "manage-library",
     view: "management",
     pathKey: "library",

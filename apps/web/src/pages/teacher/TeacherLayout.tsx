@@ -36,7 +36,7 @@ function TeacherShellInner({
       mainId="teacher-content"
       skipLinkLabel="跳到主要内容"
       rootClassName="teacher-theme"
-      brandHref="/t/library"
+      brandHref={personal ? "/t/library" : "/t/home"}
       fallbackPageTitle={personal ? "管理视角" : "教师工作台"}
       badges={pendingCount > 0 ? { "manage-data": pendingCount } : undefined}
       onGuardedNavigate={leave}

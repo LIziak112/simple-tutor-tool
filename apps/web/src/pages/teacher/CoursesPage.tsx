@@ -6,9 +6,10 @@ import {
   GraduationCap,
   Loader2,
   Plus,
+  Star,
   Users,
 } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 import { ErrorState } from "@/components/patterns/ErrorState";
 import { PageHeader } from "@/components/patterns/PageHeader";
@@ -29,14 +30,40 @@ import {
   useTeacherCourses,
   useUpdateCourse,
 } from "@/features/courses/course-queries";
+import { useTeacherMe } from "@/features/auth/teacher-auth";
+import { TeacherCourseFilterBar } from "@/features/courses/TeacherCourseFilterBar";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
+import { usePinnedIds } from "@/features/student/course-pin-store";
+import { resolveCourseSubjectKey, resolveCourseSubjectPalette, type SubjectColorKey } from "@/features/theme/subject-palette";
 import { ApiError } from "@/lib/api-response";
 import { formatRelativeTime } from "@/lib/time";
 
 export function CoursesPage() {
   const [archived, setArchived] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [subjectFilter, setSubjectFilter] = useState<SubjectColorKey | "all">("all");
+  const meQuery = useTeacherMe();
   const coursesQuery = useTeacherCourses(archived);
+  const pinScope = `teacher:${meQuery.data?.id ?? "guest"}`;
+  const { isPinned, togglePin } = usePinnedIds(pinScope);
+  const allCourses = coursesQuery.data?.courses ?? [];
+  const visibleCourses = useMemo(() => {
+    const needle = searchQuery.trim().toLowerCase();
+    return allCourses
+      .filter((c) => {
+        if (subjectFilter !== "all") {
+          const key = resolveCourseSubjectKey({ name: c.name, description: c.description, examType: c.examType });
+          if (key !== subjectFilter) return false;
+        }
+        if (needle) {
+          const hay = `${c.name} ${c.description ?? ""}`.toLowerCase();
+          if (!hay.includes(needle)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => Number(isPinned(b.id)) - Number(isPinned(a.id)));
+  }, [allCourses, searchQuery, subjectFilter, isPinned]);
 
   return (
     <PageShellContainer as="section" width="wide" className="gap-4">
@@ -82,16 +109,45 @@ export function CoursesPage() {
         />
       ) : null}
 
+      {coursesQuery.data && allCourses.length > 0 ? (
+        <TeacherCourseFilterBar
+          courses={allCourses}
+          query={searchQuery}
+          onQueryChange={setSearchQuery}
+          subjectFilter={subjectFilter}
+          onSubjectFilterChange={setSubjectFilter}
+        />
+      ) : null}
+
       {coursesQuery.data &&
-        (coursesQuery.data.courses.length === 0 ? (
+        (allCourses.length === 0 ? (
           <CoursesEmpty
             archived={archived}
             onCreate={() => setCreateOpen(true)}
           />
+        ) : visibleCourses.length === 0 ? (
+          <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-[var(--border-hairline)] bg-card px-6 py-10 text-center">
+            <p className="text-sm font-medium text-foreground">没有匹配的班级课程</p>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setSearchQuery("");
+                setSubjectFilter("all");
+              }}
+            >
+              重置筛选
+            </Button>
+          </div>
         ) : (
           <ul className="grid gap-2.5 md:grid-cols-2">
-            {coursesQuery.data.courses.map((course) => (
-              <CourseCard key={course.id} course={course} />
+            {visibleCourses.map((course) => (
+              <CourseCard
+                key={course.id}
+                course={course}
+                pinned={isPinned(course.id)}
+                onTogglePin={() => togglePin(course.id)}
+              />
             ))}
           </ul>
         ))}
@@ -145,7 +201,20 @@ function CoursesEmpty({
   );
 }
 
-function CourseCard({ course }: { course: CourseSummary }) {
+function CourseCard({
+  course,
+  pinned,
+  onTogglePin,
+}: {
+  course: CourseSummary;
+  pinned: boolean;
+  onTogglePin: () => void;
+}) {
+  const palette = resolveCourseSubjectPalette({
+    name: course.name,
+    description: course.description,
+    examType: course.examType,
+  });
   const routes = usePortalRoutes();
   const navigate = useNavigate();
   const updateMutation = useUpdateCourse(course.id);
@@ -156,7 +225,7 @@ function CourseCard({ course }: { course: CourseSummary }) {
   const busy = updateMutation.isPending || deleteMutation.isPending;
 
   return (
-    <li className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-3.5 text-card-foreground shadow-[var(--card-shadow)] transition-shadow hover:shadow-[var(--card-hover-shadow)]">
+    <li className="relative flex flex-col justify-between gap-2.5 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-3.5 pl-5 text-card-foreground shadow-[var(--card-shadow)] transition-shadow hover:shadow-[var(--card-hover-shadow)]"><span aria-hidden className="absolute inset-y-0 left-0 w-[3px]" style={{ backgroundColor: palette.dotVar }} />
       <div className="flex items-start justify-between gap-3">
         <button
           type="button"
@@ -164,6 +233,7 @@ function CourseCard({ course }: { course: CourseSummary }) {
           onClick={() => void navigate(routes.management(`courses/${course.id}`))}
         >
           <span className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold" style={{ color: palette.fgVar, backgroundColor: palette.bgVar }}>{palette.label}</span>
             <span className="min-w-0 break-words text-[15px] font-semibold text-foreground">
               {course.name}
             </span>
@@ -186,6 +256,17 @@ function CourseCard({ course }: { course: CourseSummary }) {
         </button>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {!course.archived ? (
+            <button
+              type="button"
+              onClick={onTogglePin}
+              aria-label={pinned ? `取消置顶 ${course.name}` : `置顶 ${course.name} 到今日教学台`}
+              aria-pressed={pinned}
+              className={`flex size-9 pointer-coarse:size-11 items-center justify-center rounded-lg transition-colors hover:bg-[var(--surface-hover)] ${pinned ? "text-[var(--status-warning-fg)]" : "text-muted-foreground hover:text-foreground"}`}
+            >
+              <Star aria-hidden className="size-4" fill={pinned ? "currentColor" : "none"} />
+            </button>
+          ) : null}
           <Button
             variant="outline"
             className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"

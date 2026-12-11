@@ -3,6 +3,7 @@ import { Navigate, Route, useLocation, useParams } from "react-router";
 import { TeacherRouteFallback, withPageSuspense } from "./route-fallbacks";
 
 const TeacherLayout = lazy(() => import("../pages/teacher/TeacherLayout"));
+const TeacherHomePage = lazy(() => import("../pages/teacher/TeacherHomePage"));
 const SettingsPage = lazy(() => import("../pages/teacher/SettingsPage"));
 const LibraryPage = lazy(() => import("../pages/teacher/LibraryPage"));
 const SharedPage = lazy(() => import("../pages/teacher/SharedPage"));
@@ -81,7 +82,8 @@ export const teacherRoutes = (
       </Suspense>
     }
   >
-    <Route index element={<Navigate to="/t/library" replace />} />
+    <Route index element={<Navigate to="/t/home" replace />} />
+    <Route path="home" element={withPageSuspense(<TeacherHomePage />)} />
     <Route path="content" element={<Navigate to="/t/library" replace />} />
     {sharedManagementChildRoutes}
     <Route path="students" element={withPageSuspense(<StudentsPage />)} />
