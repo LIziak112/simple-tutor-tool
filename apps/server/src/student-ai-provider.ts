@@ -1,7 +1,11 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { ActorContext, NamespaceId, PrincipalId } from '@learning-kernel/core';
-import { completeProviderPrompt, type AiProviderPromptImage } from './ai-provider-diagnostics.js';
+import {
+  completeProviderPrompt,
+  type AiProviderPromptImage,
+  type AiProviderPromptInput,
+} from './ai-provider-diagnostics.js';
 import { decryptSecret } from './host-crypto-primitives.js';
 import { isAccountDisabled, personalAccountOwner } from './sqlite-session-store.js';
 import { readStudentLoginSettings } from './student-login-settings.js';
@@ -24,7 +28,7 @@ export async function completeStudentAiTask(
   db: Database.Database,
   actor: Pick<ActorContext, 'namespaceId' | 'principalId'>,
   connectionId: string | null,
-  prompt: string,
+  prompt: AiProviderPromptInput,
   signal: AbortSignal,
   images?: readonly AiProviderPromptImage[],
 ): Promise<string> {
@@ -36,5 +40,5 @@ export async function completeStudentAiTask(
   const apiKey = provider && decryptSecret(provider.api_key_ciphertext);
   if (!provider || !apiKey) throw new Error('AI provider connection unavailable');
   const reply = await completeProviderPrompt(provider.base_url, apiKey, provider.model_name, prompt, signal, images);
-  return reply.replaceAll(apiKey, '[已隐藏的凭证]');
+  return apiKey.length >= 3 ? reply.replaceAll(apiKey, '[已隐藏的凭证]') : reply;
 }

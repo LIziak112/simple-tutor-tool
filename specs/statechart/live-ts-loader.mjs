@@ -98,12 +98,14 @@ function wrapProviderDiagnosticsSource(raw) {
   const target = 'export async function completeProviderPrompt(';
   if (!raw.includes(target)) return raw;
   const replacement = [
-    'export async function completeProviderPrompt(baseUrl: string, apiKey: string, model: string, prompt: string, signal: AbortSignal): Promise<string> {',
+    'export async function completeProviderPrompt(baseUrl: string, apiKey: string, model: string, prompt: AiProviderPromptInput, signal: AbortSignal, images?: readonly AiProviderPromptImage[]): Promise<string> {',
     '  const hook = (globalThis as Record<string, unknown>).__FORMAL_AI_PROVIDER_HOOK__;',
     '  if (typeof hook === "function") {',
+    '    const messages = typeof prompt === "string" ? [{ role: "user" as const, content: prompt }] : prompt;',
+    '    const promptText = typeof prompt === "string" ? prompt : JSON.stringify(prompt);',
     '    return hook.length >= 2',
-    '      ? (hook as (b: string, k: string, m: string, p: string, s: AbortSignal) => Promise<string>)(baseUrl, apiKey, model, prompt, signal)',
-    '      : (hook as (ctx: { baseUrl: string; apiKey: string; model: string; prompt: string; signal: AbortSignal }) => Promise<string>)({ baseUrl, apiKey, model, prompt, signal });',
+    '      ? (hook as (b: string, k: string, m: string, p: AiProviderPromptInput, s: AbortSignal, i?: readonly AiProviderPromptImage[]) => Promise<string>)(baseUrl, apiKey, model, prompt, signal, images)',
+    '      : (hook as (ctx: { baseUrl: string; apiKey: string; model: string; prompt: string; messages: readonly AiProviderChatMessage[]; signal: AbortSignal; images?: readonly AiProviderPromptImage[] }) => Promise<string>)({ baseUrl, apiKey, model, prompt: promptText, messages, signal, images });',
     '  }',
     '  throw new Error("Blocked external provider call");',
     '}',

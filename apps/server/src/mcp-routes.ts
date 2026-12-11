@@ -164,6 +164,28 @@ function createServer(deps: MountMcpRoutesDeps, identity: McpIdentity) {
     return { record: run.record, questions: run.nodes.map(node => ({ nodeId: node.nodeId, question: node.question, deliveries: node.projected.attempts ?? [],
       feedback: run.released ? node.projected.feedback ?? null : null })) };
   }));
+  server.registerTool('get_ai_task_material', {
+    description: teacher
+      ? '读取当前教师名下学生正式 AI 任务的手写材料 PNG（Base64 编码）。不能跨租户访问。'
+      : '读取本人一条正式 AI 任务的手写材料 PNG（Base64 编码）；配合 claim_ai_task 领取的材料清单使用。',
+    inputSchema: z.object({ taskId: z.uuid(), materialId: z.string().min(1).max(128) }).strict(),
+    annotations: readAnnotations,
+  }, ({ taskId, materialId }) => guarded(async () => {
+    const found = await deps.formalAiTasks.readTaskMaterialForMcp(identity, taskId, materialId);
+    if (!found) {
+      throw new FormalAiTaskError('NOT_FOUND', '任务材料不存在或无权访问。', 404);
+    }
+    return {
+      taskId,
+      materialId: found.material.id,
+      kind: found.material.kind,
+      contentType: 'image/png',
+      byteSize: found.bytes.byteLength,
+      pixelWidth: found.material.pixelWidth,
+      pixelHeight: found.material.pixelHeight,
+      contentBase64: found.bytes.toString('base64'),
+    };
+  }));
   if (!teacher) server.registerTool('get_question_learning_record', {
     description: '读取本人一道题的授权历次学习记录；未公布答案不会返回。需要开启实时上下文。',
     inputSchema: z.object({ questionId: z.string().min(1).max(512) }).strict(), annotations: readAnnotations,

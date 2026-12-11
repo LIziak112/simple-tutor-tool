@@ -123,7 +123,7 @@ export async function migrateLegacyCatalog({ v2, v3db, server, nowIso, upsertPre
     if (t.account_kind) upsertPref.run(ns, t.id, 'account_kind', JSON.stringify(t.account_kind), nowIso);
     if (t.personal_student_id) upsertPref.run(ns, t.id, 'personal_student_id', JSON.stringify(t.personal_student_id), nowIso);
     if (t.api_token) {
-      upsertPref.run(ns, t.id, 'api_token', JSON.stringify({ hash: sha256Hex(t.api_token), enc: encryptSecret(t.api_token), updatedAt: nowIso }), nowIso);
+      upsertPref.run(ns, t.id, 'api_token', JSON.stringify({ hash: sha256Hex(t.api_token), mcpTokenHash: sha256Hex(`ai-mcp-token:${t.api_token}`), enc: encryptSecret(t.api_token), updatedAt: nowIso }), nowIso);
     }
     if (t.practice_feedback_policy != null || t.student_self_review_enabled != null) {
       const settings = teacherPracticeFeedbackSettingsSchema.parse({

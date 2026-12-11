@@ -24,8 +24,8 @@ import { z } from 'zod';
 import {
   FormalAiTaskError,
   formalAiTaskRecordSchema,
-  projectExpiredMcpLease,
 } from './formal-ai-task-context.js';
+import { projectExpiredMcpLease } from './formal-ai-task-quota-lease.js';
 import {
   clearPendingRubricAgentTaskByTaskId,
   setPendingRubricAgentTask,
@@ -33,6 +33,7 @@ import {
 import { hasCachedSqliteTable } from './host-stagec-kv.js';
 import { readJsonBounded, resolveEffectivePublicOrigin } from './http-boundary.js';
 import { extractSocketRemoteAddress, isTrustedProxyPeer } from './login-rate-limit.js';
+import { extractMcpBearerToken, resolveAnyMcpIdentity } from './mcp-auth.js';
 import { ensureStudentAiSchema, listDecryptedStudentAiConnections } from './student-ai-connection-service.js';
 import { readStudentLearning } from './student-learning-reads.js';
 import type { MountStudentPortalDeps, StudentAiEnv } from './student-portal-types.js';
@@ -80,10 +81,6 @@ const lessonAttemptSourceRowSchema = z.object({
 const legacyOpaqueId = z.custom<ActorOpaqueId>((value) => typeof value === 'string');
 const taskEnvelope = z.object({ task: aiTaskPublicSchema });
 
-/**
- * 单题 AI 材料批量上传路由专用 12MiB 有界流式 JSON 读取器：
- * 统一委托给 `http-boundary.ts` 流式底座，容纳 <= 8MiB 原始 PNG 转 Base64 后的合法载荷，同时流式熔断超 12MiB 请求。
- */
 function readAiMaterialJsonBounded(req: Request) {
   return readJsonBounded(req, AI_MATERIAL_JSON_MAX_BYTES, {
     tooLargeMessage: '材料请求体超过 12MiB 上限。',
@@ -455,18 +452,7 @@ async function uploadTaskMaterials(
   );
 }
 
-function getTaskMaterialFile(
-  c: Context<StudentAiEnv, '/api/student/ai/tasks/:id/materials/:file'>,
-  formalAiTasks: TaskDeps['formalAiTasks'] | undefined,
-) {
-  const id = z.uuid().safeParse(c.req.param('id'));
-  if (!formalAiTasks || !id.success) {
-    return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
-  }
-  const pngBytes = formalAiTasks.readTaskMaterialPng(c.var.actor, id.data, c.req.param('file'));
-  if (!pngBytes) {
-    return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
-  }
+function pngBytesResponse(pngBytes: Buffer, extraHeaders?: Record<string, string>): Response {
   return new Response(new Uint8Array(pngBytes), {
     status: 200,
     headers: {
@@ -474,8 +460,112 @@ function getTaskMaterialFile(
       'Content-Length': String(pngBytes.byteLength),
       'Cache-Control': 'private, no-store',
       'X-Content-Type-Options': 'nosniff',
+      ...extraHeaders,
     },
   });
+}
+
+async function getAuthorizedTaskMaterialFile(
+  c: Context,
+  deps: TaskDeps,
+  studentActor: (c: Context) => ActorContext | null,
+) {
+  const { formalAiTasks } = deps;
+  const cookieActor = studentActor(c);
+  const shareTicket = c.req.query('ticket') ?? c.req.query('shareTicket');
+  const authHeader = c.req.header('authorization');
+  const hasBearerFormat = extractMcpBearerToken(authHeader) !== null;
+
+  if (cookieActor !== null) {
+    const id = z.uuid().safeParse(c.req.param('id'));
+    if (!formalAiTasks || !id.success) {
+      return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
+    }
+    const pngBytes = formalAiTasks.readTaskMaterialPng(cookieActor, id.data, c.req.param('file') ?? '');
+    if (!pngBytes) {
+      return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
+    }
+    return pngBytesResponse(pngBytes);
+  }
+
+  if (typeof shareTicket === 'string' && shareTicket.trim().length > 0) {
+    const id = z.uuid().safeParse(c.req.param('id'));
+    if (!formalAiTasks || !id.success) {
+      return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
+    }
+    try {
+      const pngBytes = await formalAiTasks.readTaskMaterialPngForShareTicket(
+        shareTicket.trim(),
+        c.req.param('file') ?? '',
+        id.data,
+      );
+      if (!pngBytes) {
+        return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
+      }
+      return pngBytesResponse(pngBytes, { 'Referrer-Policy': 'no-referrer' });
+    } catch (error) {
+      if (error instanceof FormalAiTaskError) {
+        return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      }
+      throw error;
+    }
+  }
+
+  if (hasBearerFormat) {
+    const identity = resolveAnyMcpIdentity(deps.getDb(), authHeader);
+    if (!identity) {
+      c.header('WWW-Authenticate', 'Bearer realm="ownclass-mcp"');
+      return c.json({ ok: false, error: 'UNAUTHORIZED', message: '无效或已失效的 MCP 凭证。' }, 401);
+    }
+    const id = z.uuid().safeParse(c.req.param('id'));
+    if (!formalAiTasks || !id.success) {
+      return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
+    }
+    try {
+      const found = await formalAiTasks.readTaskMaterialForMcp(
+        identity,
+        id.data,
+        c.req.param('file') ?? '',
+      );
+      if (!found) {
+        return c.json({ ok: false, error: 'NOT_FOUND', message: '任务材料不存在。' }, 404);
+      }
+      return pngBytesResponse(found.bytes);
+    } catch (error) {
+      if (error instanceof FormalAiTaskError) {
+        return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+      }
+      throw error;
+    }
+  }
+
+  return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);
+}
+
+async function getPublicShareMaterialFile(
+  c: Context,
+  formalAiTasks: TaskDeps['formalAiTasks'] | undefined,
+) {
+  c.header('Cache-Control', 'no-store');
+  c.header('Referrer-Policy', 'no-referrer');
+  if (!formalAiTasks) {
+    return c.json({ ok: false, error: 'CAPABILITY_UNAVAILABLE', message: '正式 AI 任务存储不可用。' }, 503);
+  }
+  try {
+    const pngBytes = await formalAiTasks.readTaskMaterialPngForShareTicket(
+      c.req.param('ticket') ?? '',
+      c.req.param('file') ?? '',
+    );
+    if (!pngBytes) {
+      return c.json({ ok: false, error: 'NOT_FOUND', message: '分享链接无效或已过期。' }, 404);
+    }
+    return pngBytesResponse(pngBytes, { 'Referrer-Policy': 'no-referrer' });
+  } catch (error) {
+    if (error instanceof FormalAiTaskError) {
+      return c.json({ ok: false, error: error.code, message: error.message }, error.status);
+    }
+    throw error;
+  }
 }
 
 async function createShare(c: Context<StudentAiEnv, '/api/student/ai/tasks/:id/share'>, deps: TaskDeps) {
@@ -584,8 +674,8 @@ export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Conte
   app.post('/api/student/ai/tasks/:id/materials', requireStudent, requireFormalTasks, (c) =>
     uploadTaskMaterials(c, formalAiTasks),
   );
-  app.get('/api/student/ai/tasks/:id/materials/:file', requireStudent, (c) =>
-    getTaskMaterialFile(c, formalAiTasks),
+  app.get('/api/student/ai/tasks/:id/materials/:file', (c) =>
+    getAuthorizedTaskMaterialFile(c, deps, studentActor),
   );
   app.get('/api/student/ai/tasks/:id', requireStudent, requireFormalTasks, (c) => {
     const id = z.uuid().safeParse(c.req.param('id'));
@@ -612,6 +702,9 @@ export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Conte
   );
   app.get('/api/student/ai/tasks/:id/share/status', requireStudent, (c) =>
     taskResponse(c, () => formalAiTasks.getShareStatus(c.var.actor, c.req.param('id'))),
+  );
+  app.get('/api/public/ai/share/:ticket/materials/:file', (c) =>
+    getPublicShareMaterialFile(c, formalAiTasks),
   );
   app.get('/api/public/ai/share/:ticket', (c) => {
     c.header('Cache-Control', 'no-store');

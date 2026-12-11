@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
+import type { ActorContext, ActorOpaqueId, NamespaceId } from '@learning-kernel/core';
 import { readableInkPngSize } from '@ownclass/plugins';
 import {
   AI_MATERIAL_MAX_COUNT,
@@ -11,7 +12,17 @@ import {
   aiTaskMaterialSchema,
   type AiMaterialBatchUploadItem,
 } from '@tutor/contract';
-import { FormalAiTaskError } from './formal-ai-task-context.js';
+import {
+  FormalAiTaskError,
+  formalAiTaskRecordSchema,
+  readFormalAiCurrentTaskPolicy,
+  requireUsableMode,
+  resolveFormalAiBlobDir,
+  transcriptId,
+  type FormalAiTaskRecord,
+  type FormalAiTaskUnlockedRepo,
+} from './formal-ai-task-context.js';
+import type { McpIdentity } from './mcp-auth.js';
 
 export type FormalAiTaskMaterialPublic = z.infer<typeof aiTaskMaterialSchema>;
 export type FormalAiTaskMaterialInternal = z.infer<typeof aiTaskMaterialInternalSchema>;
@@ -274,4 +285,101 @@ export function readFormalAiTaskMaterialBytes(input: {
   } catch {
     return null;
   }
+}
+
+export function readFormalAiActorTaskMaterialPng(
+  repo: FormalAiTaskUnlockedRepo,
+  actor: ActorContext,
+  taskId: string,
+  materialIdOrFile: string,
+  blobDir?: string,
+): Buffer | null {
+  const parsedTaskId = z.uuid().safeParse(taskId);
+  if (!parsedTaskId.success) return null;
+  const record = repo.readRawRecord(actor, parsedTaskId.data);
+  if (!record) return null;
+  let targetBlobDir: string;
+  try {
+    targetBlobDir = resolveFormalAiBlobDir(repo.deps, blobDir);
+  } catch {
+    return null;
+  }
+  return readFormalAiTaskMaterialBytes({
+    blobDir: targetBlobDir,
+    namespaceId: actor.namespaceId,
+    taskId: record.task.id,
+    materialIdOrFile,
+    allowedMaterials: record.task.materials,
+  });
+}
+
+export async function readFormalAiMcpTaskMaterial(
+  repo: FormalAiTaskUnlockedRepo,
+  identity: McpIdentity,
+  taskId: string,
+  materialIdOrFile: string,
+  blobDir?: string,
+): Promise<{
+  readonly bytes: Buffer;
+  readonly material: FormalAiTaskMaterialPublic;
+} | null> {
+  const parsedTaskId = z.uuid().safeParse(taskId);
+  if (!parsedTaskId.success) return null;
+  let targetBlobDir: string;
+  try {
+    targetBlobDir = resolveFormalAiBlobDir(repo.deps, blobDir);
+  } catch {
+    return null;
+  }
+
+  let record: FormalAiTaskRecord | null = null;
+  let namespaceId: NamespaceId = identity.actor.namespaceId;
+
+  if (identity.endpoint === 'teacher') {
+    const owner = repo.deps.cognitiveStore.findChatTranscriptOwner(transcriptId(parsedTaskId.data));
+    if (!owner || owner.namespaceId !== identity.actor.namespaceId) return null;
+    const member = repo.deps
+      .getDb()
+      .prepare(
+        `SELECT 1 FROM principal_bindings b
+         JOIN host_students s
+           ON s.namespace_id = b.namespace_id AND s.student_id = b.principal_id
+         WHERE b.namespace_id = ? AND b.actor_opaque_id = ? AND b.tombstoned_at IS NULL
+         LIMIT 1`,
+      )
+      .get(owner.namespaceId, owner.learnerOpaqueId);
+    if (!member) return null;
+    const stored = repo.deps.cognitiveStore.getChatTranscript(
+      owner.namespaceId as NamespaceId,
+      owner.learnerOpaqueId as ActorOpaqueId,
+      transcriptId(parsedTaskId.data),
+    );
+    const parsedRecord = formalAiTaskRecordSchema.safeParse(stored?.content);
+    if (!parsedRecord.success) return null;
+    record = parsedRecord.data;
+    namespaceId = owner.namespaceId as NamespaceId;
+  } else {
+    record = repo.readRawRecord(identity.actor, parsedTaskId.data);
+    if (!record) return null;
+    const { resolution } = await readFormalAiCurrentTaskPolicy(
+      repo.deps,
+      identity.actor,
+      record.task,
+    );
+    const hasReplies = record.messages.some((m) => m.role === 'assistant');
+    requireUsableMode(resolution, hasReplies ? record.task.modeAtSend : undefined);
+  }
+
+  const ready = record.task.materials.filter((m) => m.state === 'ready');
+  const cleaned = materialIdOrFile.replace(/\.png$/i, '').toLowerCase();
+  const matched = ready.find((m) => m.id.toLowerCase() === cleaned);
+  if (!matched) return null;
+  const bytes = readFormalAiTaskMaterialBytes({
+    blobDir: targetBlobDir,
+    namespaceId,
+    taskId: record.task.id,
+    materialIdOrFile: matched.id,
+    allowedMaterials: record.task.materials,
+  });
+  return bytes ? { bytes, material: matched } : null;
 }

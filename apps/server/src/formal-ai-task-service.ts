@@ -14,18 +14,28 @@ import {
 import {
   claimFormalAiMcpTaskUnlocked, consumeFormalAiInappTask, createFormalAiShareTicketUnlocked,
   getFormalAiShareStatusUnlocked, listFormalAiMcpTasksUnlocked, openFormalAiShareTicket,
-  revokeFormalAiShareTicketsUnlocked, submitFormalAiMcpReplyUnlocked,
+  readFormalAiShareTicketMaterialBytes, revokeFormalAiShareTicketsUnlocked, submitFormalAiMcpReplyUnlocked,
 } from './formal-ai-task-channels.js';
 import {
-  allowedActionsForChannel, assembleFormalAiContextSnapshot, configuredChannelBaseUrl,
-  contextVersionOf, FormalAiTaskError, formalAiTaskRecordSchema, isConnectionReady,
-  projectExpiredMcpLease, readFormalAiCurrentTaskPolicy, requireUsableMode,
-  resolveFormalAiBlobDir, transcriptId, type FormalAiMcpClaimView, type FormalAiMcpListData,
-  type FormalAiMcpReplyResult, type FormalAiMcpSubmitReplyInput, type FormalAiQueueAction,
-  type FormalAiTaskErrorCode, type FormalAiTaskLockingRepo, type FormalAiTaskRecord,
-  type FormalAiTaskServiceDeps, type FormalAiTaskUnlockedRepo, type FormalAiTaskUpdatePendingInput,
+  allowedActionsForChannel, assembleFormalAiContextSnapshot, contextVersionOf,
+  FormalAiTaskError, formalAiTaskRecordSchema, isConnectionReady,
+  readFormalAiCurrentTaskPolicy, requireUsableMode, resolveFormalAiBlobDir, transcriptId,
+  type FormalAiMcpClaimView, type FormalAiMcpListData, type FormalAiMcpReplyResult,
+  type FormalAiMcpSubmitReplyInput, type FormalAiQueueAction, type FormalAiTaskErrorCode,
+  type FormalAiTaskLockingRepo, type FormalAiTaskRecord, type FormalAiTaskServiceDeps,
+  type FormalAiTaskUnlockedRepo, type FormalAiTaskUpdatePendingInput,
 } from './formal-ai-task-context.js';
-import { readFormalAiTaskMaterialBytes, storeFormalAiTaskMaterials } from './formal-ai-task-materials.js';
+import {
+  readFormalAiActorTaskMaterialPng,
+  readFormalAiMcpTaskMaterial,
+  storeFormalAiTaskMaterials,
+} from './formal-ai-task-materials.js';
+import {
+  assertFormalAiChannelConfigured, assertFormalAiTaskCreationQuota, FormalAiLeaseCoordinator,
+  isFormalAiAwaitingMaterials, MATERIAL_WAIT_TIMEOUT_MS,
+  renewFormalAiMcpLeaseUnlocked,
+} from './formal-ai-task-quota-lease.js';
+import type { McpIdentity } from './mcp-auth.js';
 
 export {
   FormalAiTaskError, formalAiTaskRecordSchema, type FormalAiMcpClaimView, type FormalAiMcpListData,
@@ -33,26 +43,37 @@ export {
   type FormalAiTaskErrorCode, type FormalAiTaskRecord, type FormalAiTaskServiceDeps,
   type FormalAiTaskUpdatePendingInput,
 } from './formal-ai-task-context.js';
+export { projectExpiredMcpLease } from './formal-ai-task-quota-lease.js';
 
-const MATERIAL_WAIT_TIMEOUT_MS = 15_000;
 const heldLockKeys = new AsyncLocalStorage<ReadonlySet<string>>();
 
 export class FormalAiTaskService {
   private readonly locks = new Map<string, Promise<unknown>>();
-  private readonly materialWaitTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly leaseCoordinator: FormalAiLeaseCoordinator;
   private readonly unlockedRepo: FormalAiTaskUnlockedRepo;
   private readonly lockingRepo: FormalAiTaskLockingRepo;
 
   constructor(private readonly deps: FormalAiTaskServiceDeps) {
+    this.leaseCoordinator = new FormalAiLeaseCoordinator({
+      nowIso: () => this.deps.clock.nowIso(),
+      isLocked: (actor) => this.isLocked(actor),
+      scheduleExclusiveSweep: (actor, sweep) => {
+        void this.exclusive(actor, sweep).catch(() => undefined);
+      },
+      readRawRecords: (actor) => this.readRawRecords(actor),
+      readRawRecord: (actor, taskId) => this.readRawRecord(actor, taskId),
+      persistRecord: (actor, record) => this.persistRecord(actor, record),
+      notifyWakeWorker: () => this.notifyWakeWorker(),
+      runOutsideLock: (fn) => heldLockKeys.exit(fn),
+    });
     this.unlockedRepo = {
       deps: this.deps,
       learnerOpaqueId: (actor) => this.learnerOpaqueId(actor),
       readRawRecord: (actor, taskId) => this.readRawRecord(actor, taskId),
-      readReconciledRecord: (actor, taskId) => this.readReconciledRecord(actor, taskId),
-      reconcileRecordInLock: (actor, record) => this.reconcileRecordInLock(actor, record),
-      listRecords: (actor) => this.listRecords(actor),
-      persistRecord: (actor, record, createOrigin) =>
-        this.persistRecord(actor, record, createOrigin),
+      readReconciledRecord: (actor, taskId) => this.leaseCoordinator.readReconciledRecord(actor, taskId),
+      reconcileRecordInLock: (actor, record) => this.leaseCoordinator.reconcileRecordInLock(actor, record),
+      listRecords: (actor) => this.leaseCoordinator.listReconciledRecords(actor),
+      persistRecord: (actor, record, createOrigin) => this.persistRecord(actor, record, createOrigin),
       unchanged: (actor, record) => this.unchanged(actor, record),
       requireUnchanged: (actor, record) => this.requireUnchanged(actor, record),
     };
@@ -74,64 +95,13 @@ export class FormalAiTaskService {
     return this.locks.has(this.lockKey(actor));
   }
 
-  private isAwaitingMaterials(record: FormalAiTaskRecord, nowIso = this.deps.clock.nowIso()): boolean {
-    return Boolean(
-      record.awaitingMaterialsUntil !== null &&
-        record.awaitingMaterialsUntil !== undefined &&
-        Date.parse(record.awaitingMaterialsUntil) > Date.parse(nowIso),
-    );
-  }
-
-  private clearMaterialWaitTimer(taskId: string): void {
-    const existing = this.materialWaitTimers.get(taskId);
-    if (existing !== undefined) {
-      clearTimeout(existing);
-      this.materialWaitTimers.delete(taskId);
-    }
-  }
-
   private notifyWakeWorker(): void {
     heldLockKeys.exit(() => {
       this.deps.wakeWorker?.();
     });
   }
 
-  private scheduleMaterialWaitTimer(taskId: string, delayMs = MATERIAL_WAIT_TIMEOUT_MS): void {
-    this.clearMaterialWaitTimer(taskId);
-    heldLockKeys.exit(() => {
-      const timer = setTimeout(() => {
-        this.materialWaitTimers.delete(taskId);
-        this.notifyWakeWorker();
-      }, delayMs);
-      timer.unref?.();
-      this.materialWaitTimers.set(taskId, timer);
-    });
-  }
-
-  private wakeIfMaterialWaitExpired(records: readonly FormalAiTaskRecord[], nowIso: string): void {
-    let shouldWake = false;
-    const nowMs = Date.parse(nowIso);
-    for (const record of records) {
-      if (
-        record.task.channel === 'inapp' &&
-        record.task.status === 'created' &&
-        record.awaitingMaterialsUntil !== null &&
-        record.awaitingMaterialsUntil !== undefined &&
-        Date.parse(record.awaitingMaterialsUntil) <= nowMs
-      ) {
-        this.clearMaterialWaitTimer(record.task.id);
-        shouldWake = true;
-      }
-    }
-    if (shouldWake) {
-      this.notifyWakeWorker();
-    }
-  }
-
-  private async exclusive<T>(
-    actor: ActorContext,
-    fn: () => Promise<T> | T,
-  ): Promise<T> {
+  private async exclusive<T>(actor: ActorContext, fn: () => Promise<T> | T): Promise<T> {
     const key = this.lockKey(actor);
     const activeKeys = heldLockKeys.getStore();
     if (activeKeys?.has(key)) {
@@ -171,95 +141,8 @@ export class FormalAiTaskService {
     return parsed.success ? parsed.data : null;
   }
 
-  private reconcileRecordInLock(
-    actor: ActorContext,
-    record: FormalAiTaskRecord,
-  ): FormalAiTaskRecord {
-    const projected = projectExpiredMcpLease(record, this.deps.clock.nowIso());
-    if (projected.changed) this.persistRecord(actor, projected.record);
-    return projected.record;
-  }
-
-  private sweepExpiredLeasesUnlocked(actor: ActorContext): void {
-    const nowIso = this.deps.clock.nowIso();
-    for (const raw of this.readRawRecords(actor)) {
-      const projected = projectExpiredMcpLease(raw, nowIso);
-      if (projected.changed) this.persistRecord(actor, projected.record);
-    }
-  }
-
-  private scheduleDeferredLeaseSweep(actor: ActorContext): void {
-    void this.exclusive(actor, () => {
-      this.sweepExpiredLeasesUnlocked(actor);
-    }).catch(() => undefined);
-  }
-
   reconcileExpiredLeases(actor: ActorContext): void {
-    const nowIso = this.deps.clock.nowIso();
-    const rawRecords = this.readRawRecords(actor);
-    this.wakeIfMaterialWaitExpired(rawRecords, nowIso);
-    const expiredRecords: FormalAiTaskRecord[] = [];
-    for (const raw of rawRecords) {
-      const projected = projectExpiredMcpLease(raw, nowIso);
-      if (projected.changed) expiredRecords.push(projected.record);
-    }
-    if (expiredRecords.length === 0) return;
-    if (this.isLocked(actor)) {
-      this.scheduleDeferredLeaseSweep(actor);
-      return;
-    }
-    for (const next of expiredRecords) {
-      this.persistRecord(actor, next);
-    }
-  }
-
-  private readReconciledRecord(actor: ActorContext, taskId: string): FormalAiTaskRecord | null {
-    const raw = this.readRawRecord(actor, taskId);
-    if (!raw) return null;
-    const projected = projectExpiredMcpLease(raw, this.deps.clock.nowIso());
-    if (!projected.changed) return raw;
-    if (this.isLocked(actor)) {
-      this.scheduleDeferredLeaseSweep(actor);
-      return projected.record;
-    }
-    this.persistRecord(actor, projected.record);
-    return projected.record;
-  }
-
-  private listRecords(actor: ActorContext): readonly FormalAiTaskRecord[] {
-    const nowIso = this.deps.clock.nowIso();
-    const locked = this.isLocked(actor);
-    let sawExpired = false;
-    const result = this.readRawRecords(actor).map((raw) => {
-      const projected = projectExpiredMcpLease(raw, nowIso);
-      if (!projected.changed) return raw;
-      sawExpired = true;
-      if (!locked) this.persistRecord(actor, projected.record);
-      return projected.record;
-    });
-    if (sawExpired && locked) this.scheduleDeferredLeaseSweep(actor);
-    this.wakeIfMaterialWaitExpired(result, nowIso);
-    return result;
-  }
-
-  private assertChannelConfigured(
-    actor: ActorContext,
-    channel: AiTaskCreateRequest['channel'],
-  ): void {
-    const baseUrl = configuredChannelBaseUrl(channel);
-    const sql =
-      channel === 'inapp'
-        ? `SELECT 1 FROM host_student_ai_connections
-           WHERE namespace_id = ? AND student_id = ? AND base_url LIKE ? LIMIT 1`
-        : `SELECT 1 FROM host_student_ai_connections
-           WHERE namespace_id = ? AND student_id = ? AND base_url = ? LIMIT 1`;
-    const found = this.deps
-      .getDb()
-      .prepare(sql)
-      .get(actor.namespaceId, actor.principalId, baseUrl);
-    if (!found) {
-      throw new FormalAiTaskError('AI_CONNECTION_REQUIRED', '请先配置所选 AI 通道。', 409);
-    }
+    this.leaseCoordinator.reconcileExpiredLeases(actor);
   }
 
   private persistRecord(
@@ -283,12 +166,12 @@ export class FormalAiTaskService {
       throw new FormalAiTaskError('AI_TASK_CONFLICT', '任务已更新，请刷新后重试。', 409);
     }
     if (record.task.status !== 'created' || record.awaitingMaterialsUntil === null) {
-      this.clearMaterialWaitTimer(record.task.id);
+      this.leaseCoordinator.clearMaterialWaitTimer(record.task.id);
     }
     if (
       record.task.channel === 'inapp' &&
       record.task.status === 'created' &&
-      !this.isAwaitingMaterials(record)
+      !isFormalAiAwaitingMaterials(record, this.deps.clock.nowIso())
     ) {
       this.notifyWakeWorker();
     }
@@ -338,7 +221,8 @@ export class FormalAiTaskService {
       attemptId,
       questionId,
     });
-    const questionTasks = this.listRecords(actor)
+    const questionTasks = this.unlockedRepo
+      .listRecords(actor)
       .map((record) => record.task)
       .filter((task) => task.attemptId === attemptId && task.questionId === questionId);
     const activeStatuses: readonly AiTaskPublic['status'][] = [
@@ -377,6 +261,16 @@ export class FormalAiTaskService {
     );
   }
 
+  renewMcpLease(
+    actor: ActorContext,
+    input: { readonly taskId: string; readonly leaseToken: string },
+    connectionId?: string,
+  ): Promise<{ readonly leaseToken: string; readonly leaseUntil: string }> {
+    return this.exclusive(actor, () =>
+      renewFormalAiMcpLeaseUnlocked(this.unlockedRepo, actor, input, connectionId),
+    );
+  }
+
   submitMcpReply(
     actor: ActorContext,
     input: FormalAiMcpSubmitReplyInput,
@@ -404,7 +298,7 @@ export class FormalAiTaskService {
     return this.exclusive(actor, async () => {
       const raw = this.readRawRecord(actor, parsedTaskId.data);
       if (!raw) throw new FormalAiTaskError('NOT_FOUND', 'AI 任务不存在。', 404);
-      const record = this.reconcileRecordInLock(actor, raw);
+      const record = this.leaseCoordinator.reconcileRecordInLock(actor, raw);
       if (record.task.status !== 'created' || record.task.archivedAt !== null) {
         throw new FormalAiTaskError('AI_TASK_CONFLICT', '只有待处理任务可以更新。', 409);
       }
@@ -504,7 +398,7 @@ export class FormalAiTaskService {
     return this.exclusive(actor, async () => {
       const raw = this.readRawRecord(actor, parsedTaskId.data);
       if (!raw) throw new FormalAiTaskError('NOT_FOUND', 'AI 任务不存在。', 404);
-      const record = this.reconcileRecordInLock(actor, raw);
+      const record = this.leaseCoordinator.reconcileRecordInLock(actor, raw);
       if (action === 'archive' && record.task.archivedAt !== null) {
         return record.task;
       }
@@ -722,11 +616,11 @@ export class FormalAiTaskService {
   }
 
   async getTaskDetail(actor: ActorContext, taskId: string): Promise<AiTaskDetailData> {
-    const record = this.readReconciledRecord(actor, taskId);
+    const record = this.leaseCoordinator.readReconciledRecord(actor, taskId);
     if (!record) {
       throw new FormalAiTaskError('NOT_FOUND', 'AI 任务不存在。', 404);
     }
-    this.wakeIfMaterialWaitExpired([record], this.deps.clock.nowIso());
+    this.leaseCoordinator.wakeIfMaterialWaitExpired([record], this.deps.clock.nowIso());
     if (record.messages.some((message) => message.role === 'assistant')) {
       const { resolution } = await readFormalAiCurrentTaskPolicy(this.deps, actor, record.task);
       requireUsableMode(resolution, record.task.modeAtSend);
@@ -756,7 +650,7 @@ export class FormalAiTaskService {
     return this.exclusive(actor, async () => {
       const raw = this.readRawRecord(actor, parsedTaskId.data);
       if (!raw) throw new FormalAiTaskError('NOT_FOUND', 'AI 任务不存在。', 404);
-      const record = this.reconcileRecordInLock(actor, raw);
+      const record = this.leaseCoordinator.reconcileRecordInLock(actor, raw);
       if (record.task.archivedAt !== null || record.task.status !== 'created') {
         throw new FormalAiTaskError('AI_TASK_CONFLICT', '当前任务状态不允许上传材料。', 409);
       }
@@ -772,7 +666,7 @@ export class FormalAiTaskService {
               taskId: record.task.id,
               items: parsed.data.items,
             });
-      this.clearMaterialWaitTimer(record.task.id);
+      this.leaseCoordinator.clearMaterialWaitTimer(record.task.id);
       const nowIso = this.deps.clock.nowIso();
       const task = aiTaskPublicSchema.parse({
         ...record.task,
@@ -799,33 +693,39 @@ export class FormalAiTaskService {
     materialIdOrFile: string,
     blobDir?: string,
   ): Buffer | null {
-    const parsedTaskId = z.uuid().safeParse(taskId);
-    if (!parsedTaskId.success) return null;
-    const record = this.readRawRecord(actor, parsedTaskId.data);
-    if (!record) return null;
-    let targetBlobDir: string;
-    try {
-      targetBlobDir = resolveFormalAiBlobDir(this.deps, blobDir);
-    } catch {
-      return null;
-    }
-    return readFormalAiTaskMaterialBytes({
-      blobDir: targetBlobDir,
-      namespaceId: actor.namespaceId,
-      taskId: record.task.id,
+    return readFormalAiActorTaskMaterialPng(this.unlockedRepo, actor, taskId, materialIdOrFile, blobDir);
+  }
+
+  readTaskMaterialPngForShareTicket(
+    ticket: string,
+    materialIdOrFile: string,
+    expectedTaskId?: string,
+    blobDir?: string,
+  ): Promise<Buffer | null> {
+    return readFormalAiShareTicketMaterialBytes(
+      this.unlockedRepo,
+      ticket,
       materialIdOrFile,
-      allowedMaterials: record.task.materials,
-    });
+      expectedTaskId,
+      blobDir,
+    );
+  }
+
+  readTaskMaterialForMcp(
+    identity: McpIdentity,
+    taskId: string,
+    materialIdOrFile: string,
+    blobDir?: string,
+  ) {
+    return readFormalAiMcpTaskMaterial(this.unlockedRepo, identity, taskId, materialIdOrFile, blobDir);
   }
 
   async createTask(actor: ActorContext, input: AiTaskCreateRequest): Promise<AiTaskPublic> {
     const request = aiTaskCreateRequestSchema.parse(input);
     return this.exclusive(actor, async () => {
-      const existingTask = () => {
-        const existing = this.listRecords(actor).find(
-          (record) => record.mutationId === request.mutationId,
-        );
-        if (!existing) return null;
+      const allRecords = this.unlockedRepo.listRecords(actor);
+      const existing = allRecords.find((record) => record.mutationId === request.mutationId);
+      if (existing) {
         const sameRequest =
           existing.task.attemptId === request.attemptId &&
           existing.task.questionId === request.questionId &&
@@ -835,11 +735,14 @@ export class FormalAiTaskService {
           throw new FormalAiTaskError('AI_TASK_CONFLICT', 'mutationId 已用于不同的 AI 任务。', 409);
         }
         return existing.task;
-      };
-      const existing = existingTask();
-      if (existing) return existing;
+      }
 
-      this.assertChannelConfigured(actor, request.channel);
+      assertFormalAiChannelConfigured(this.deps.getDb(), actor, request.channel);
+      assertFormalAiTaskCreationQuota(allRecords, {
+        attemptId: request.attemptId,
+        questionId: request.questionId,
+        nowIso: this.deps.clock.nowIso(),
+      });
       const authority = this.deps.authorityStore;
       const incarnation = authority.getCurrentIncarnation();
       const erasureSeq = authority.getLatestErasureSeq();
@@ -918,7 +821,7 @@ export class FormalAiTaskService {
       });
       this.persistRecord(actor, record, originErasureSeq);
       if (awaitingMaterialsUntil !== null) {
-        this.scheduleMaterialWaitTimer(id, MATERIAL_WAIT_TIMEOUT_MS);
+        this.leaseCoordinator.scheduleMaterialWaitTimer(id, MATERIAL_WAIT_TIMEOUT_MS);
       }
       return task;
     });

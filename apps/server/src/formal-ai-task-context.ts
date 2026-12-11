@@ -11,7 +11,6 @@ import type { SqliteCognitiveStore } from '@ownclass/cognitive-core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
   AI_REPLY_MAX_CHARS,
-  AI_TASK_ALLOWED_ACTIONS,
   aiContextSnapshotSchema,
   aiFactSchema,
   aiMcpClaimViewSchema,
@@ -36,13 +35,16 @@ import {
   type AuthorizeLearningRead,
 } from './student-learning-reads.js';
 
-const formalAiTaskLeaseSchema = z
+export const formalAiTaskLeaseSchema = z
   .object({
     tokenHash: z.string().regex(/^[0-9a-f]{64}$/),
     leaseUntil: z.string().min(1),
     connectionId: z.uuid(),
+    claimedAt: z.string().min(1).optional(),
   })
   .strict();
+
+export type FormalAiTaskLease = z.infer<typeof formalAiTaskLeaseSchema>;
 
 export const formalAiTaskRecordSchema = z
   .object({
@@ -98,6 +100,7 @@ export type FormalAiTaskErrorCode =
   | 'AI_MATERIAL_TOO_LARGE'
   | 'AI_POLICY_DISABLED'
   | 'AI_TASK_CONFLICT'
+  | 'AI_TASK_LIMIT_REACHED'
   | 'CAPABILITY_UNAVAILABLE'
   | 'NOT_FOUND'
   | 'VALIDATION_ERROR';
@@ -106,7 +109,7 @@ export class FormalAiTaskError extends Error {
   constructor(
     public readonly code: FormalAiTaskErrorCode,
     message: string,
-    public readonly status: 400 | 403 | 404 | 409 | 503,
+    public readonly status: 400 | 403 | 404 | 409 | 429 | 503,
   ) {
     super(message);
     this.name = 'FormalAiTaskError';
@@ -186,32 +189,6 @@ export function allowedActionsForChannel(
 
 export function transcriptId(taskId: string): string {
   return `ai_task_${taskId}`;
-}
-
-export function projectExpiredMcpLease(
-  record: FormalAiTaskRecord,
-  nowIso: string,
-): { readonly changed: boolean; readonly record: FormalAiTaskRecord } {
-  const expired =
-    record.task.channel === 'mcp' &&
-    record.task.status === 'claimed' &&
-    record.lease !== null &&
-    record.lease !== undefined &&
-    Date.parse(record.lease.leaseUntil) <= Date.parse(nowIso);
-  if (!expired) return { changed: false, record };
-  return {
-    changed: true,
-    record: formalAiTaskRecordSchema.parse({
-      ...record,
-      task: {
-        ...record.task,
-        status: 'created',
-        allowedActions: allowedActionsForChannel(record.task.channel, AI_TASK_ALLOWED_ACTIONS.created),
-        updatedAt: nowIso,
-      },
-      lease: null,
-    }),
-  };
 }
 
 export function ownsMcpConnection(

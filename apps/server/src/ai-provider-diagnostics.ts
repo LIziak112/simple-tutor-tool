@@ -14,14 +14,97 @@ export interface AiProviderPromptImage {
   readonly base64: string;
 }
 
-const VISION_FALLBACK_HEADER =
+export interface AiProviderChatMessage {
+  readonly role: 'system' | 'user' | 'assistant';
+  readonly content: string;
+}
+
+export type AiProviderPromptInput = string | readonly AiProviderChatMessage[];
+
+export const VISION_FALLBACK_HEADER =
   '[提示：当前所连 AI 模型不支持读取手写图片，以下仅依据题干与文字作答分析]';
 
-class ProviderHttpStatusError extends Error {
-  constructor(public readonly statusCode: number) {
-    super('AI provider rejected diagnostic');
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES = 16 * 1024;
+const MAX_ERROR_MESSAGE_CHARS = 240;
+
+export class ProviderHttpStatusError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    public readonly providerMessage = '',
+    public readonly rawErrorBody = '',
+  ) {
+    super(
+      providerMessage.length > 0
+        ? `AI provider HTTP ${statusCode}: ${providerMessage}`
+        : `AI provider rejected request with HTTP ${statusCode}`,
+    );
     this.name = 'ProviderHttpStatusError';
   }
+}
+
+const VISION_REJECTION_PATTERNS: readonly RegExp[] = [
+  /\bimage_url\b/i,
+  /\binput_image\b/i,
+  /\bmultimodal\b|\bmulti-modal\b/i,
+  /\b(?:does\s+not|doesn't|not|no|non[-\s]?)\s*(?:support(?:ed)?\s+)?vision\b/i,
+  /\bvision\b[^.\n]{0,48}\b(?:not\s+supported|unsupported|disabled|unavailable)\b/i,
+  /\b(?:image|images|picture|media)\b[^.\n]{0,48}\b(?:not\s+supported|unsupported|disabled|not\s+allowed)\b/i,
+  /\b(?:does\s+not|doesn't|cannot|can't)\s+support\s+(?:image|images|vision|multimodal|media)\b/i,
+  /\bcontent\s+must\s+be\s+a\s+string\b/i,
+  /\bunsupported\s+content\s+type\b|\binvalid\s+content\s+type\b|\bunknown\s+(?:part|content)\s+type\b/i,
+  /\bcannot\s+unmarshal\s+array\b[^.\n]{0,80}\bcontent\b/i,
+  /\bmessages(?:\[\d+\]|\.\d+)\.content\b[^.\n]{0,80}\b(?:string|array|untagged\s+enum)\b/i,
+  /不支持(?:图片|图像|视觉|多模态|识图)/u,
+];
+
+function redactKey(text: string, apiKey: string): string {
+  if (!text) return '';
+  return apiKey.length >= 3 ? text.replaceAll(apiKey, '[已隐藏的凭证]') : text;
+}
+
+function extractProviderErrorDetail(rawBody: string, apiKey: string): string {
+  const cleaned = redactKey(rawBody.trim(), apiKey);
+  if (!cleaned || /^<!doctype\s+html|^<html\b/i.test(cleaned)) return '';
+  try {
+    const parsed: unknown = JSON.parse(cleaned);
+    if (parsed && typeof parsed === 'object') {
+      const record = parsed as Record<string, unknown>;
+      const nested = record['error'];
+      if (typeof nested === 'string' && nested.trim().length > 0) {
+        return redactKey(nested.trim(), apiKey).slice(0, MAX_ERROR_MESSAGE_CHARS);
+      }
+      if (nested && typeof nested === 'object') {
+        const errObj = nested as Record<string, unknown>;
+        const msg = typeof errObj['message'] === 'string' ? errObj['message'].trim() : '';
+        const code = typeof errObj['code'] === 'string' ? errObj['code'].trim() : '';
+        const combined = msg && code && !msg.includes(code) ? `${msg} (${code})` : msg || code;
+        if (combined.length > 0) {
+          return redactKey(combined, apiKey).slice(0, MAX_ERROR_MESSAGE_CHARS);
+        }
+      }
+      for (const field of ['message', 'detail']) {
+        const val = record[field];
+        if (typeof val === 'string' && val.trim().length > 0) {
+          return redactKey(val.trim(), apiKey).slice(0, MAX_ERROR_MESSAGE_CHARS);
+        }
+      }
+    }
+  } catch {
+    // Non-JSON plain text body fallback below.
+  }
+  return cleaned.replace(/\s+/g, ' ').slice(0, MAX_ERROR_MESSAGE_CHARS);
+}
+
+export function isVisionUnsupportedProviderError(
+  statusCode: number,
+  rawErrorBody: string,
+  providerMessage = '',
+): boolean {
+  if (statusCode !== 400 && statusCode !== 422) return false;
+  const combined = `${rawErrorBody}\n${providerMessage}`.trim();
+  if (combined.length === 0) return false;
+  return VISION_REJECTION_PATTERNS.some((pattern) => pattern.test(combined));
 }
 
 function isPrivateIpv4(ip: string): boolean {
@@ -155,21 +238,95 @@ export async function resolvesToPublicAddresses(raw: string): Promise<boolean> {
   if (net.isIP(hostname)) return true;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const deadline = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), AI_CONNECTION_TEST_TIMEOUT_MS); });
-    return await Promise.race([deadline, lookupAll(hostname, { all: true }).then(addresses =>
-      addresses.length > 0 && addresses.every(({ address }) => isAllowedAddress(address)))]);
-  } catch { return false; }
-  finally { clearTimeout(timer); }
+    const deadline = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), AI_CONNECTION_TEST_TIMEOUT_MS);
+    });
+    return await Promise.race([
+      deadline,
+      lookupAll(hostname, { all: true }).then(
+        (addresses) => addresses.length > 0 && addresses.every(({ address }) => isAllowedAddress(address)),
+      ),
+    ]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+function buildCompletionMessagesPayload(
+  prompt: AiProviderPromptInput,
+  images?: readonly AiProviderPromptImage[],
+): readonly Record<string, unknown>[] {
+  const hasImages = images !== undefined && images.length > 0;
+  const toImageParts = (text: string) => [
+    { type: 'text', text },
+    ...images!.map((img) => ({
+      type: 'image_url',
+      image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+    })),
+  ];
+
+  if (typeof prompt === 'string') {
+    return [{ role: 'user', content: hasImages ? toImageParts(prompt) : prompt }];
+  }
+  if (prompt.length === 0) {
+    throw new Error('AI completion messages must not be empty');
+  }
+  let targetImageIdx = -1;
+  if (hasImages) {
+    for (let idx = prompt.length - 1; idx >= 0; idx -= 1) {
+      if (prompt[idx]?.role === 'user') {
+        targetImageIdx = idx;
+        break;
+      }
+    }
+  }
+  return prompt.map((msg, idx) => ({
+    role: msg.role,
+    content: idx === targetImageIdx ? toImageParts(msg.content) : msg.content,
+  }));
+}
+
+async function readBoundedErrorBody(response: NodeJS.ReadableStream): Promise<string> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  try {
+    for await (const value of response) {
+      const buf = Buffer.isBuffer(value)
+        ? value
+        : typeof value === 'string'
+          ? Buffer.from(value, 'utf8')
+          : null;
+      if (!buf) break;
+      const remaining = MAX_ERROR_BODY_BYTES - bytes;
+      if (remaining <= 0) {
+        if ('destroy' in response && typeof response.destroy === 'function') {
+          response.destroy();
+        }
+        break;
+      }
+      chunks.push(buf.byteLength > remaining ? buf.subarray(0, remaining) : buf);
+      bytes += buf.byteLength;
+      if (bytes >= MAX_ERROR_BODY_BYTES) {
+        if ('destroy' in response && typeof response.destroy === 'function') {
+          response.destroy();
+        }
+        break;
+      }
+    }
+  } catch {
+    // Ignore stream teardown errors while reading diagnostic error payload.
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 function requestProviderJson(
   baseUrl: string,
   apiKey: string,
   completion?: {
     model: string;
-    prompt: string;
+    prompt: AiProviderPromptInput;
     maxTokens: number;
     signal?: AbortSignal;
     images?: readonly AiProviderPromptImage[];
@@ -177,61 +334,71 @@ function requestProviderJson(
 ): Promise<unknown> {
   if (!isAllowedHttpsUrl(baseUrl)) return Promise.reject(new Error('Invalid AI provider address'));
   const url = new URL(baseUrl);
-  url.pathname = url.pathname.replace(/\/+$/, '') + (completion === undefined ? '/models' : '/chat/completions');
-  const messageContent =
-    completion === undefined
-      ? undefined
-      : completion.images !== undefined && completion.images.length > 0
-        ? [
-            { type: 'text', text: completion.prompt },
-            ...completion.images.map((img) => ({
-              type: 'image_url',
-              image_url: { url: 'data:' + img.mimeType + ';base64,' + img.base64 },
-            })),
-          ]
-        : completion.prompt;
-  const payload = completion === undefined ? undefined : JSON.stringify({
-    model: completion.model,
-    messages: [{ role: 'user', content: messageContent }],
-    max_tokens: completion.maxTokens,
-    stream: false,
-  });
-  const signal = completion?.signal === undefined ? AbortSignal.timeout(AI_CONNECTION_TEST_TIMEOUT_MS)
-    : AbortSignal.any([completion.signal, AbortSignal.timeout(45_000)]);
+  url.pathname =
+    url.pathname.replace(/\/+$/, '') + (completion === undefined ? '/models' : '/chat/completions');
+  let payload: string | undefined;
+  if (completion !== undefined) {
+    try {
+      payload = JSON.stringify({
+        model: completion.model,
+        messages: buildCompletionMessagesPayload(completion.prompt, completion.images),
+        max_tokens: completion.maxTokens,
+        stream: false,
+      });
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  }
+  const signal =
+    completion?.signal === undefined
+      ? AbortSignal.timeout(AI_CONNECTION_TEST_TIMEOUT_MS)
+      : AbortSignal.any([completion.signal, AbortSignal.timeout(45_000)]);
   return new Promise((resolve, reject) => {
     // The addresses checked by guardedLookup are the ones passed to the socket.
-    const outgoing = request(url, {
-      method: payload === undefined ? 'GET' : 'POST',
-      agent: false,
-      lookup: guardedLookup,
-      signal,
-      headers: {
-        authorization: `Bearer ${apiKey}`,
-        accept: 'application/json',
-        ...(payload === undefined ? {} : { 'content-type': 'application/json' }),
+    const outgoing = request(
+      url,
+      {
+        method: payload === undefined ? 'GET' : 'POST',
+        agent: false,
+        lookup: guardedLookup,
+        signal,
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          accept: 'application/json',
+          ...(payload === undefined ? {} : { 'content-type': 'application/json' }),
+        },
       },
-    }, async (response) => {
-      try {
-        if (response.statusCode === undefined || response.statusCode < 200 || response.statusCode >= 300) {
-          const code = response.statusCode;
-          response.destroy();
-          if (code !== undefined) throw new ProviderHttpStatusError(code);
-          throw new Error('AI provider rejected diagnostic');
+      async (response) => {
+        try {
+          if (
+            response.statusCode === undefined ||
+            response.statusCode < 200 ||
+            response.statusCode >= 300
+          ) {
+            const code = response.statusCode;
+            if (code !== undefined) {
+              const rawErr = redactKey(await readBoundedErrorBody(response), apiKey);
+              const detail = extractProviderErrorDetail(rawErr, apiKey);
+              throw new ProviderHttpStatusError(code, detail, rawErr);
+            }
+            response.destroy();
+            throw new Error('AI provider rejected diagnostic');
+          }
+          const chunks: Buffer[] = [];
+          let bytes = 0;
+          for await (const value of response) {
+            if (!Buffer.isBuffer(value)) throw new Error('Invalid AI provider response');
+            bytes += value.length;
+            if (bytes > MAX_RESPONSE_BYTES) throw new Error('AI provider response too large');
+            chunks.push(value);
+          }
+          const result: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          resolve(result);
+        } catch (error) {
+          reject(error);
         }
-        const chunks: Buffer[] = [];
-        let bytes = 0;
-        for await (const value of response) {
-          if (!Buffer.isBuffer(value)) throw new Error('Invalid AI provider response');
-          bytes += value.length;
-          if (bytes > MAX_RESPONSE_BYTES) throw new Error('AI provider response too large');
-          chunks.push(value);
-        }
-        const result: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        resolve(result);
-      } catch (error) {
-        reject(error);
-      }
-    });
+      },
+    );
     outgoing.on('error', reject);
     outgoing.end(payload);
   });
@@ -241,7 +408,9 @@ const providerReplySchema = z.object({
   choices: z.array(z.object({ message: z.object({ content: z.string().trim().min(1) }) })).min(1),
 });
 const providerModelsSchema = z.object({ data: z.array(z.unknown()) });
-const providerModelSchema = z.object({ id: z.string().trim().min(1).max(AI_CONNECTION_MODEL_MAX_CHARS) });
+const providerModelSchema = z.object({
+  id: z.string().trim().min(1).max(AI_CONNECTION_MODEL_MAX_CHARS),
+});
 
 export async function fetchDiagnosticModels(baseUrl: string, apiKey: string): Promise<string[]> {
   const response = providerModelsSchema.parse(await requestProviderJson(baseUrl, apiKey));
@@ -256,9 +425,15 @@ export async function fetchDiagnosticModels(baseUrl: string, apiKey: string): Pr
   return [...models];
 }
 
-export async function testDiagnosticModel(baseUrl: string, apiKey: string, model: string): Promise<boolean> {
+export async function testDiagnosticModel(
+  baseUrl: string,
+  apiKey: string,
+  model: string,
+): Promise<boolean> {
   try {
-    return providerReplySchema.safeParse(await requestProviderJson(baseUrl, apiKey, { model, prompt: 'Reply with OK.', maxTokens: 16 })).success;
+    return providerReplySchema.safeParse(
+      await requestProviderJson(baseUrl, apiKey, { model, prompt: 'Reply with OK.', maxTokens: 16 }),
+    ).success;
   } catch {
     return false;
   }
@@ -268,7 +443,7 @@ export async function completeProviderPrompt(
   baseUrl: string,
   apiKey: string,
   model: string,
-  prompt: string,
+  prompt: AiProviderPromptInput,
   signal: AbortSignal,
   images?: readonly AiProviderPromptImage[],
 ): Promise<string> {
@@ -289,7 +464,7 @@ export async function completeProviderPrompt(
       hasImages &&
       !signal.aborted &&
       error instanceof ProviderHttpStatusError &&
-      (error.statusCode === 400 || error.statusCode === 422)
+      isVisionUnsupportedProviderError(error.statusCode, error.rawErrorBody, error.providerMessage)
     ) {
       const fallbackReply = providerReplySchema.parse(
         await requestProviderJson(baseUrl, apiKey, {

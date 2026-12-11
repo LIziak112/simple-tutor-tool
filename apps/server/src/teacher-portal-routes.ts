@@ -40,6 +40,7 @@ import { ensureRubricReviewsSchema } from './host-rubric-reviews.js';
 import { ensureStageCSchema, getKvPref, resolveNamespaceStudentId, setKvPref } from './host-stagec-kv.js';
 import { ensureLectureEventSchema } from './lecture-event-routes.js';
 import { prepareLearningPack } from './learning-pack-export.js';
+import { computeMcpTokenHash } from './mcp-auth.js';
 import { createLearningPackZipAsync } from './learning-pack-zip.js';
 import { readPracticeFeedbackSettings } from './ordering-review-policy.js';
 import { mountPortalDeviceInkRoutes } from './portal-device-ink-routes.js';
@@ -877,7 +878,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     }
     const rawToken = `octok_${crypto.randomBytes(24).toString('base64url')}`;
     const updatedAt = clock.nowIso();
-    setKvPref(db, auth.namespaceId, auth.principalId, 'api_token', { hash: sha256Hex(rawToken), enc: encryptSecret(rawToken), updatedAt }, updatedAt);
+    setKvPref(db, auth.namespaceId, auth.principalId, 'api_token', { hash: sha256Hex(rawToken), mcpTokenHash: computeMcpTokenHash(rawToken), enc: encryptSecret(rawToken), updatedAt }, updatedAt);
     return c.json({ ok: true, data: { token: rawToken, updatedAt } });
   });
 }

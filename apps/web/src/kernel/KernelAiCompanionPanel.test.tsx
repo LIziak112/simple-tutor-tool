@@ -580,4 +580,149 @@ describe('KernelAiCompanionPanel formal per-question AI task loop', () => {
     expect(screen.queryByText('旧题迟到创建的求助任务')).not.toBeInTheDocument();
     expect(screen.getByText('本题求助记录（0）')).toBeInTheDocument();
   });
+
+  it('polls follow-up created -> dispatching -> replied without duplicate timers and reuses stable mutationId across weak-network retries', async () => {
+    const openStatus: AiStatusData = {
+      resolution: { usable: true, mode: 'open_study', reason: 'completed' },
+      completed: true,
+      channelDefault: 'inapp',
+      connectionReady: true,
+      firstUseRequired: false,
+      taskSummary: { total: 1, active: 0, unreadReplies: 0 },
+    };
+    let currentTask = makeTask({
+      status: 'replied',
+      hasReply: true,
+      replyDeliveredAt: '2026-12-01T10:00:02.000Z',
+      allowedActions: ['followup', 'share', 'archive'],
+    });
+    let currentMessages: AiMessage[] = [
+      {
+        id: '11111111-2222-4333-8444-666666666661',
+        taskId: TASK_1_ID,
+        role: 'student',
+        contentMd: '首问：怎么配方？',
+        createdAt: '2026-12-01T10:00:00.000Z',
+      },
+      {
+        id: '11111111-2222-4333-8444-666666666662',
+        taskId: TASK_1_ID,
+        role: 'assistant',
+        contentMd: '首轮回复：提取二次项系数。',
+        createdAt: '2026-12-01T10:00:01.000Z',
+      },
+    ];
+    const followupMutations: Array<{ readonly question: string; readonly mutationId: string }> = [];
+    let failFollowupCount = 1;
+    let followupPollCount = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/student/ai/status?')) {
+          return jsonResponse({ ok: true, data: openStatus });
+        }
+        if (url.includes('/api/student/ai/tasks?') && (!init?.method || init.method === 'GET')) {
+          return jsonResponse({ ok: true, data: { tasks: [currentTask], nextCursor: null } });
+        }
+        if (url === `/api/student/ai/tasks/${TASK_1_ID}` && (!init?.method || init.method === 'GET')) {
+          if (currentTask.status === 'created') {
+            followupPollCount += 1;
+            currentTask = { ...currentTask, status: 'dispatching', allowedActions: [] };
+          } else if (currentTask.status === 'dispatching') {
+            followupPollCount += 1;
+            currentTask = {
+              ...currentTask,
+              status: 'replied',
+              hasReply: true,
+              replyDeliveredAt: '2026-12-01T10:00:08.000Z',
+              allowedActions: ['followup', 'share', 'archive'],
+            };
+            currentMessages = [
+              ...currentMessages,
+              {
+                id: `11111111-2222-4333-8444-${String(666666666700 + currentMessages.length)}`,
+                taskId: TASK_1_ID,
+                role: 'assistant',
+                contentMd: '追问回复：常数项加一半的平方。',
+                createdAt: '2026-12-01T10:00:08.000Z',
+              },
+            ];
+          }
+          return jsonResponse({
+            ok: true,
+            data: { task: currentTask, messages: currentMessages, facts: [] },
+          });
+        }
+        if (url === `/api/student/ai/tasks/${TASK_1_ID}/followup` && init?.method === 'POST') {
+          const req = aiTaskFollowupRequestSchema.parse(JSON.parse(String(init.body)));
+          followupMutations.push({ question: req.question, mutationId: req.mutationId });
+          if (failFollowupCount > 0) {
+            failFollowupCount -= 1;
+            return jsonResponse({ ok: false, error: 'CAPABILITY_UNAVAILABLE', message: '弱网连接超时' }, 503);
+          }
+          currentTask = {
+            ...currentTask,
+            status: 'created',
+            allowedActions: ['dispatch', 'cancel'],
+          };
+          currentMessages = [
+            ...currentMessages,
+            {
+              id: `11111111-2222-4333-8444-${String(666666666600 + currentMessages.length)}`,
+              taskId: TASK_1_ID,
+              role: 'student',
+              contentMd: req.question,
+              createdAt: '2026-12-01T10:00:05.000Z',
+            },
+          ];
+          return jsonResponse({ ok: true, data: { task: currentTask, messages: currentMessages } });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }),
+    );
+
+    const view = render(
+      <KernelAiCompanionPanel
+        client={makeSilentCognitiveClient()}
+        transcriptId={`run_${RUN_ID}_${QUESTION_ID}`}
+        runId={RUN_ID}
+        questionId={QUESTION_ID}
+        isActive
+      />,
+    );
+
+    expect(await screen.findByText('首轮回复：提取二次项系数。')).toBeInTheDocument();
+
+    // 1st attempt fails over weak network
+    const input = screen.getByLabelText('本题求助问题');
+    fireEvent.change(input, { target: { value: '常数项怎么配？' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送追问' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('弱网连接超时');
+    expect(followupMutations).toHaveLength(1);
+
+    // Retry exact same draft -> MUST reuse identical mutationId
+    fireEvent.click(screen.getByRole('button', { name: '发送追问' }));
+    await waitFor(() => expect(followupMutations).toHaveLength(2));
+    expect(followupMutations[1]?.mutationId).toBe(followupMutations[0]?.mutationId);
+
+    // Polling automatically starts on replied -> created and resolves created -> dispatching -> replied
+    expect(await screen.findByText('追问回复：常数项加一半的平方。', {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(followupPollCount).toBe(2);
+
+    // Editing draft text on next turn mints a distinct mutationId
+    failFollowupCount = 1;
+    fireEvent.change(screen.getByLabelText('本题求助问题'), { target: { value: '第三个追问草稿' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送追问' }));
+    await waitFor(() => expect(followupMutations).toHaveLength(3));
+    expect(followupMutations[2]?.mutationId).not.toBe(followupMutations[0]?.mutationId);
+
+    fireEvent.change(screen.getByLabelText('本题求助问题'), { target: { value: '修改后的第三个追问草稿' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送追问' }));
+    await waitFor(() => expect(followupMutations).toHaveLength(4));
+    expect(followupMutations[3]?.mutationId).not.toBe(followupMutations[2]?.mutationId);
+
+    view.unmount();
+  });
 });

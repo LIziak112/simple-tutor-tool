@@ -34,7 +34,21 @@ const SAMPLE_MD = [
 
 const hasRestricted = (ctx) => Boolean(ctx && (ctx.referenceAnswerMd !== null || ctx.solutionMd !== null || ctx.rubric !== undefined));
 
-function outboundPromptLeaksAnswer(outbound) {
+function outboundPromptLeaksAnswer(outbound, messages) {
+  if (Array.isArray(messages)) {
+    if (messages.length < 2 || messages[0]?.role !== 'system') return true;
+    for (const msg of messages) {
+      if (typeof msg?.content !== 'string') continue;
+      const idx = msg.content.indexOf('\n{"question":');
+      if (idx >= 0) {
+        const jsonLine = msg.content.slice(idx + 1).split('\n')[0];
+        try {
+          if (hasRestricted(JSON.parse(jsonLine)?.question)) return true;
+        } catch { /* ignore */ }
+      }
+    }
+    return false;
+  }
   const marker = '以下 JSON 是待分析的题目和对话内容。\n';
   const idx = outbound.indexOf(marker);
   if (idx < 0) return false;
@@ -104,7 +118,7 @@ export async function runFormalAiModelCheck(opts = {}) {
 
     const opaqueId = handle.app.kernel.withSynchronousPersistence(() => handle.app.kernel.engine.ensurePrincipalOpaqueId(NS, STUDENT_ID).actorOpaqueId);
     const cipher = encryptSecret('sk-live-secret-12345');
-    const insConn = db.prepare('INSERT INTO host_student_ai_connections VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    const insConn = db.prepare('INSERT INTO host_student_ai_connections (id, namespace_id, student_id, label, base_url, model_name, api_key_ciphertext, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
     insConn.run(INAPP_CONN_ID, NS, STUDENT_ID, '{"isDefault":true}', 'https://api.example.com/v1', 'gpt-4o-mini', cipher, initIso, initIso);
     insConn.run(MCP_CONN_ID, NS, STUDENT_ID, '{"isDefault":false}', 'channel://mcp', 'mcp', cipher, initIso, initIso);
     insConn.run(LINK_CONN_ID, NS, STUDENT_ID, '{"isDefault":false,"defaultValidHours":24}', 'channel://link', 'link', cipher, initIso, initIso);
@@ -220,16 +234,18 @@ export async function runFormalAiModelCheck(opts = {}) {
           if (v.status === 'created') {
             const rec = restoreWorld(v);
             let captured = '';
+            let capturedMessages = null;
             const ac = new AbortController();
-            globalThis.__FORMAL_AI_PROVIDER_HOOK__ = async ({ prompt }) => { captured = prompt; ac.abort(); throw new Error('aborted_after_phase1'); };
+            globalThis.__FORMAL_AI_PROVIDER_HOOK__ = async ({ prompt, messages }) => { captured = prompt; capturedMessages = messages ?? null; ac.abort(); throw new Error('aborted_after_phase1'); };
             await service.consumeInappTask(STUDENT_ACTOR, rec.task.id, ac.signal);
-            out.push({ action: 'worker_phase1_dispatch', next: snapshotWorld({ leakedAnswerBeforeOpenRelease: outboundPromptLeaksAnswer(captured) }, v.policyMode, v.nowOffsetSec + 1, { preDispatchRecordJson: v.rawRecordJson }) });
+            out.push({ action: 'worker_phase1_dispatch', next: snapshotWorld({ leakedAnswerBeforeOpenRelease: outboundPromptLeaksAnswer(captured, capturedMessages) }, v.policyMode, v.nowOffsetSec + 1, { preDispatchRecordJson: v.rawRecordJson }) });
           } else if (v.status === 'dispatching') {
             const preRec = restoreWorld(v, v.preDispatchRecordJson ?? v.rawRecordJson);
             let captured = '';
-            globalThis.__FORMAL_AI_PROVIDER_HOOK__ = async ({ prompt }) => { captured = prompt; return '助教提示：先配方化为顶点式 $y=(x-1)^2+2$。'; };
+            let capturedMessages = null;
+            globalThis.__FORMAL_AI_PROVIDER_HOOK__ = async ({ prompt, messages }) => { captured = prompt; capturedMessages = messages ?? null; return '助教提示：先配方化为顶点式 $y=(x-1)^2+2$。'; };
             await service.consumeInappTask(STUDENT_ACTOR, preRec.task.id, new AbortController().signal);
-            out.push({ action: 'worker_phase2_ok', next: snapshotWorld({ leakedAnswerBeforeOpenRelease: outboundPromptLeaksAnswer(captured) }, v.policyMode, v.nowOffsetSec + 1) });
+            out.push({ action: 'worker_phase2_ok', next: snapshotWorld({ leakedAnswerBeforeOpenRelease: outboundPromptLeaksAnswer(captured, capturedMessages) }, v.policyMode, v.nowOffsetSec + 1) });
 
             if (v.retryCount === 0 && v.assistantTurns === 0) {
               const failRec = restoreWorld(v, v.preDispatchRecordJson ?? v.rawRecordJson);

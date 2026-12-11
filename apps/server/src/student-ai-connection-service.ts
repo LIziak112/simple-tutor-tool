@@ -24,6 +24,7 @@ import {
 import { fetchDiagnosticModels, isAllowedHttpsUrl, testDiagnosticModel } from './ai-provider-diagnostics.js';
 import { decryptSecret, encryptSecret, readCookieValue } from './host-crypto-primitives.js';
 import { ensureStageCSchema, registerInitializedSqliteTables } from './host-stagec-kv.js';
+import { computeMcpTokenHash, ensureMcpAuthSchema } from './mcp-auth.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 
 const STUDENT_AI_SCHEMA_SQL = `
@@ -35,6 +36,7 @@ CREATE TABLE IF NOT EXISTS host_student_ai_connections (
   base_url TEXT NOT NULL,
   model_name TEXT NOT NULL,
   api_key_ciphertext TEXT NOT NULL,
+  mcp_token_hash TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -49,6 +51,7 @@ export function ensureStudentAiSchema(db: Database.Database): void {
   }
   ensureStageCSchema(db);
   db.exec(STUDENT_AI_SCHEMA_SQL);
+  ensureMcpAuthSchema(db);
   studentAiInitializedDbs.add(db);
   registerInitializedSqliteTables(db, ['host_student_ai_connections']);
 }
@@ -74,6 +77,7 @@ const storedAiConnectionRowSchema = z
     base_url: z.string(),
     model_name: z.string(),
     api_key_ciphertext: z.string(),
+    mcp_token_hash: z.string().nullable().optional(),
     created_at: z.string().min(1),
     updated_at: z.string().min(1),
   })
@@ -89,7 +93,7 @@ function readOwnedAiConnection(
   return storedAiConnectionRowSchema.optional().parse(
     db
       .prepare(
-        `SELECT id, label, base_url, model_name, api_key_ciphertext, created_at, updated_at
+        `SELECT id, label, base_url, model_name, api_key_ciphertext, mcp_token_hash, created_at, updated_at
          FROM host_student_ai_connections WHERE id = ? AND namespace_id = ? AND student_id = ?`,
       )
       .get(id, namespaceId, studentId),
@@ -181,7 +185,7 @@ function clearDefaultStudentAiConnections(
   const rows = storedAiConnectionRowSchema.array().parse(
     db
       .prepare(
-        `SELECT id, label, base_url, model_name, api_key_ciphertext, created_at, updated_at
+        `SELECT id, label, base_url, model_name, api_key_ciphertext, mcp_token_hash, created_at, updated_at
          FROM host_student_ai_connections
          WHERE namespace_id = ? AND student_id = ? AND id <> ?`,
       )
@@ -218,7 +222,7 @@ export function listDecryptedStudentAiConnections(
   const rows = storedAiConnectionRowSchema.array().parse(
     db
       .prepare(
-        `SELECT id, label, base_url, model_name, api_key_ciphertext, created_at, updated_at
+        `SELECT id, label, base_url, model_name, api_key_ciphertext, mcp_token_hash, created_at, updated_at
          FROM host_student_ai_connections
          WHERE namespace_id = ? AND student_id = ?
          ORDER BY created_at DESC`,
@@ -301,6 +305,7 @@ export function mountStudentAiConnectionRoutes(deps: MountStudentAiConnectionDep
           base_url: parsed.data.baseUrl,
           model_name: parsed.data.model,
           api_key_ciphertext: encryptSecret(parsed.data.apiKey),
+          mcp_token_hash: null,
           created_at: nowIso,
           updated_at: nowIso,
         };
@@ -321,6 +326,7 @@ export function mountStudentAiConnectionRoutes(deps: MountStudentAiConnectionDep
             verifiedAt: null,
           }),
           api_key_ciphertext: encryptSecret(token),
+          mcp_token_hash: computeMcpTokenHash(token),
           created_at: nowIso,
           updated_at: nowIso,
         };
@@ -338,6 +344,7 @@ export function mountStudentAiConnectionRoutes(deps: MountStudentAiConnectionDep
             isDefault,
           }),
           api_key_ciphertext: '',
+          mcp_token_hash: null,
           created_at: nowIso,
           updated_at: nowIso,
         };
@@ -355,8 +362,8 @@ export function mountStudentAiConnectionRoutes(deps: MountStudentAiConnectionDep
       }
       db.prepare(
         `INSERT INTO host_student_ai_connections
-         (id, namespace_id, student_id, label, base_url, model_name, api_key_ciphertext, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, namespace_id, student_id, label, base_url, model_name, api_key_ciphertext, mcp_token_hash, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         storedRow.id,
         auth.namespaceId,
@@ -365,6 +372,7 @@ export function mountStudentAiConnectionRoutes(deps: MountStudentAiConnectionDep
         storedRow.base_url,
         storedRow.model_name,
         storedRow.api_key_ciphertext,
+        storedRow.mcp_token_hash ?? null,
         storedRow.created_at,
         storedRow.updated_at,
       );
@@ -570,6 +578,7 @@ export function mountStudentAiConnectionRoutes(deps: MountStudentAiConnectionDep
               model_name: model,
               api_key_ciphertext:
                 parsed.data.apiKey === undefined ? row.api_key_ciphertext : encryptSecret(parsed.data.apiKey),
+              mcp_token_hash: null,
               updated_at: nowIso,
             };
             break;
@@ -593,6 +602,8 @@ export function mountStudentAiConnectionRoutes(deps: MountStudentAiConnectionDep
                 verifiedAt: resetToken ? null : currentMeta.verifiedAt ?? null,
               }),
               api_key_ciphertext: token === null ? row.api_key_ciphertext : encryptSecret(token),
+              mcp_token_hash:
+                token === null ? row.mcp_token_hash ?? null : computeMcpTokenHash(token),
               updated_at: nowIso,
             };
             if (token !== null) credential = { token };
@@ -606,6 +617,7 @@ export function mountStudentAiConnectionRoutes(deps: MountStudentAiConnectionDep
                 defaultValidHours: parsed.data.defaultValidHours ?? defaultValidHoursFromMeta(currentMeta),
                 isDefault: parsed.data.isDefault ?? currentMeta.isDefault ?? false,
               }),
+              mcp_token_hash: null,
               updated_at: nowIso,
             };
             break;
@@ -621,13 +633,14 @@ export function mountStudentAiConnectionRoutes(deps: MountStudentAiConnectionDep
         }
         db.prepare(
           `UPDATE host_student_ai_connections
-           SET label = ?, base_url = ?, model_name = ?, api_key_ciphertext = ?, updated_at = ?
+           SET label = ?, base_url = ?, model_name = ?, api_key_ciphertext = ?, mcp_token_hash = ?, updated_at = ?
            WHERE id = ? AND namespace_id = ? AND student_id = ?`,
         ).run(
           nextRow.label,
           nextRow.base_url,
           nextRow.model_name,
           nextRow.api_key_ciphertext,
+          nextRow.mcp_token_hash ?? null,
           nextRow.updated_at,
           nextRow.id,
           auth.namespaceId,

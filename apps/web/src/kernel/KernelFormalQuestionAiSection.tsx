@@ -153,6 +153,8 @@ export function KernelFormalQuestionAiSection({
   const appliedDraftSeqRef = useRef<number | null>(externalDraft?.seq ?? null);
   const openedIdsRef = useRef<Set<string>>(new Set());
   const preloadedDetailRef = useRef<{ readonly taskId: string; readonly detail: AiTaskDetailData } | null>(null);
+  const pendingDraftMutationRef = useRef<{ readonly key: string; readonly mutationId: string } | null>(null);
+  const detailFetchInFlightRef = useRef<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const activeScopeRef = useRef(`${attemptId}:${questionId}`);
@@ -162,6 +164,16 @@ export function KernelFormalQuestionAiSection({
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+  };
+
+  const resolveDraftMutationId = (draftKey: string): string => {
+    const existing = pendingDraftMutationRef.current;
+    if (existing !== null && existing.key === draftKey) {
+      return existing.mutationId;
+    }
+    const mutationId = randomUuid();
+    pendingDraftMutationRef.current = { key: draftKey, mutationId };
+    return mutationId;
   };
 
   useEffect(() => {
@@ -255,6 +267,9 @@ export function KernelFormalQuestionAiSection({
     activeScopeRef.current = scope;
     const ac = new AbortController();
     preloadedDetailRef.current = null;
+    pendingDraftMutationRef.current = null;
+    detailFetchInFlightRef.current = null;
+    clearPollTimer();
     setBusy(false);
     setStatusData(null);
     setTasks([]);
@@ -303,22 +318,73 @@ export function KernelFormalQuestionAiSection({
   }, [attemptId, questionId, urlAiTask]);
 
   useEffect(() => {
-    clearPollTimer();
     if (!selectedTaskId) {
       setMessages([]);
       return;
     }
-    const capturedScope = activeScopeRef.current;
+    const preloaded = preloadedDetailRef.current;
+    if (preloaded && preloaded.taskId === selectedTaskId) {
+      preloadedDetailRef.current = null;
+      return;
+    }
+    const capturedScope = `${attemptId}:${questionId}`;
+    const ac = new AbortController();
+    let cancelled = false;
+    detailFetchInFlightRef.current = selectedTaskId;
+    void fetchDetailApi(selectedTaskId, ac.signal)
+      .then((detail) => {
+        if (cancelled || ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== capturedScope) return;
+        mergeTaskIntoList(detail.task);
+        setMessages(detail.messages);
+      })
+      .catch((err) => {
+        if (isAbortReason(err) || cancelled || ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== capturedScope) return;
+        setErrorMsg(requestErrorMessage(err, '读取助教回复失败'));
+      })
+      .finally(() => {
+        if (detailFetchInFlightRef.current === selectedTaskId) {
+          detailFetchInFlightRef.current = null;
+        }
+      });
+    return () => {
+      cancelled = true;
+      ac.abort();
+      if (detailFetchInFlightRef.current === selectedTaskId) {
+        detailFetchInFlightRef.current = null;
+      }
+    };
+  }, [attemptId, questionId, selectedTaskId]);
+
+  const activeTask = tasks.find((t) => t.id === selectedTaskId) ?? null;
+  const shouldPollInapp = activeTask !== null && needsInappPolling(activeTask);
+
+  useEffect(() => {
+    clearPollTimer();
+    if (!selectedTaskId || !shouldPollInapp) {
+      return;
+    }
+    const capturedScope = `${attemptId}:${questionId}`;
     const ac = new AbortController();
     let cancelled = false;
     let pollAttempt = 0;
+
     const scheduleNextPoll = () => {
+      if (cancelled || ac.signal.aborted || !mountedRef.current) return;
+      clearPollTimer();
       const delayMs =
         INAPP_POLL_BACKOFF_MS[Math.min(pollAttempt, INAPP_POLL_BACKOFF_MS.length - 1)] ?? 1500;
       pollAttempt += 1;
-      pollTimerRef.current = window.setTimeout(() => void loadDetail(), delayMs);
+      pollTimerRef.current = window.setTimeout(() => void pollOnce(), delayMs);
     };
-    const loadDetail = async () => {
+
+    const pollOnce = async () => {
+      pollTimerRef.current = null;
+      if (cancelled || ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== capturedScope) return;
+      if (detailFetchInFlightRef.current === selectedTaskId) {
+        scheduleNextPoll();
+        return;
+      }
+      detailFetchInFlightRef.current = selectedTaskId;
       try {
         const detail = await fetchDetailApi(selectedTaskId, ac.signal);
         if (cancelled || ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== capturedScope) return;
@@ -330,25 +396,20 @@ export function KernelFormalQuestionAiSection({
       } catch (err) {
         if (isAbortReason(err) || cancelled || ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== capturedScope) return;
         setErrorMsg(requestErrorMessage(err, '读取助教回复失败'));
+      } finally {
+        if (detailFetchInFlightRef.current === selectedTaskId) {
+          detailFetchInFlightRef.current = null;
+        }
       }
     };
-    const preloaded = preloadedDetailRef.current;
-    if (preloaded && preloaded.taskId === selectedTaskId) {
-      preloadedDetailRef.current = null;
-      if (needsInappPolling(preloaded.detail.task)) {
-        scheduleNextPoll();
-      }
-    } else {
-      void loadDetail();
-    }
+
+    scheduleNextPoll();
     return () => {
       cancelled = true;
       ac.abort();
       clearPollTimer();
     };
-  }, [selectedTaskId]);
-
-  const activeTask = tasks.find((t) => t.id === selectedTaskId) ?? null;
+  }, [attemptId, questionId, selectedTaskId, shouldPollInapp]);
 
   useEffect(() => {
     if (
@@ -386,21 +447,31 @@ export function KernelFormalQuestionAiSection({
     setErrorMsg(null);
     try {
       if (canFollowup && activeTask) {
-        const res = await followupApi(activeTask.id, { question: trimmed, mutationId: randomUuid() });
+        const assistantTurns = messages.filter((m) => m.role === 'assistant').length;
+        const mutationId = resolveDraftMutationId(
+          `followup:${capturedScope}:${activeTask.id}:${assistantTurns}:${trimmed}`,
+        );
+        const res = await followupApi(activeTask.id, { question: trimmed, mutationId });
+        pendingDraftMutationRef.current = null;
         invalidateAiCaches();
         if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
         setQuestionInput('');
         mergeTaskIntoList(res.task);
         setMessages(res.messages);
       } else {
+        const matKey = `${Number(capturedSelection.annotation)}${Number(capturedSelection.draft)}${Number(capturedSelection.formalInk)}`;
+        const mutationId = resolveDraftMutationId(
+          `create:${capturedScope}:${channel}:${matKey}:${trimmed}`,
+        );
         const created = await createTaskApi({
           attemptId: capturedAttemptId,
           questionId: capturedQuestionId,
           question: trimmed,
           channel,
           materials: capturedSelection,
-          mutationId: randomUuid(),
+          mutationId,
         });
+        pendingDraftMutationRef.current = null;
         let taskWithMaterials = created;
         const anyMaterialChecked =
           capturedSelection.annotation || capturedSelection.draft || capturedSelection.formalInk;
@@ -504,7 +575,7 @@ export function KernelFormalQuestionAiSection({
           <span>本题求助记录（{tasks.length}）</span>
         </div>
         {activeTask && usable && !composeNew ? (
-          <button type="button" onClick={() => { setComposeNew(true); setShareInfo(null); }}
+          <button type="button" onClick={() => { pendingDraftMutationRef.current = null; setComposeNew(true); setShareInfo(null); }}
             className="inline-flex min-h-7 items-center gap-1 rounded-md border border-[var(--border-control)] bg-card px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-[var(--surface-hover)]">
             <Plus aria-hidden className="size-3" /><span>新建求助</span>
           </button>
@@ -514,7 +585,7 @@ export function KernelFormalQuestionAiSection({
       {tasks.length > 1 ? (
         <div className="flex flex-wrap gap-1.5">
           {tasks.map((t, index) => (
-            <button key={t.id} type="button" onClick={() => { setComposeNew(false); setShareInfo(null); setMessages([]); setSelectedTaskId(t.id); }}
+            <button key={t.id} type="button" onClick={() => { pendingDraftMutationRef.current = null; setComposeNew(false); setShareInfo(null); setMessages([]); setSelectedTaskId(t.id); }}
               className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
                 selectedTaskId === t.id && !composeNew
                   ? 'border-primary bg-[var(--surface-selected)] text-primary'

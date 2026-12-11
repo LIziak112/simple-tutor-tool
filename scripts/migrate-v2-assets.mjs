@@ -94,8 +94,8 @@ function restoreConnections(ctx, source) {
   const table = 'ai_connections';
   const root = legacyRoot(source);
   const insert = ctx.db.prepare(`INSERT INTO host_student_ai_connections
-    (id, namespace_id, student_id, label, base_url, model_name, api_key_ciphertext, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    (id, namespace_id, student_id, label, base_url, model_name, api_key_ciphertext, mcp_token_hash, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   for (const row of ctx.rows(table)) {
     const ns = ctx.student(row.student_id);
     const config = text.safeParse(parseJson(row.config_json)).data;
@@ -117,6 +117,7 @@ function restoreConnections(ctx, source) {
     }
     let view;
     let secret = '';
+    let mcpTokenHash = null;
     let needsKey = false;
     switch (row.channel) {
       case 'inapp': {
@@ -134,9 +135,9 @@ function restoreConnections(ctx, source) {
       case 'mcp': {
         const token = decryptLegacy(root, config.tokenSealed);
         const hash = typeof config.tokenHash === 'string' && /^[a-f0-9]{64}$/.test(config.tokenHash) ? config.tokenHash : null;
-        if (token && hash === sha256(`ai-mcp-token:${token}`)) secret = encryptSecret(token);
-        else if (hash) secret = `v2-mcp-sha256:${hash}`;
-        else needsKey = true;
+        if (token && hash === sha256(`ai-mcp-token:${token}`)) { secret = encryptSecret(token); mcpTokenHash = hash; }
+        else if (hash) { secret = `v2-mcp-sha256:${hash}`; mcpTokenHash = hash; }
+        else { needsKey = true; mcpTokenHash = ''; }
         view = { ...common, ...verification, tokenFingerprint: config.tokenFingerprint ?? '********',
           liveContextEnabled: config.liveContextEnabled === true,
           ...(needsKey ? { verifyStatus: 'needs_rekey', verifiedAt: null } : {}) };
@@ -156,7 +157,7 @@ function restoreConnections(ctx, source) {
       keyFingerprint: meta.keyFingerprint, imageCapability: meta.imageCapability,
       verifyStatus: meta.verifyStatus, verifiedAt: meta.verifiedAt }) : channel;
     insert.run(id, ns, row.student_id, label, channel === 'inapp' ? view.baseUrl : `channel://${channel}`,
-      channel === 'inapp' ? view.model : JSON.stringify({ channel, ...meta }), secret, createdAt, updatedAt);
+      channel === 'inapp' ? view.model : JSON.stringify({ channel, ...meta }), secret, mcpTokenHash, createdAt, updatedAt);
     ctx.mapped(table);
     if (needsKey) ctx.notice(table, 'credentials must be re-entered');
   }
