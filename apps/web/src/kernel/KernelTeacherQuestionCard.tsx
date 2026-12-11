@@ -19,6 +19,7 @@ import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { OptionComparisonList, optionCorrectOf } from '@/features/question-display/views/choice-comparison';
 import { KernelAnnotationPanel, optionInkAnchor } from './KernelAnnotationPanel.js';
+import { hasNonBlankNodeDelivery } from './KernelAttemptAnswerCard.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
 import { KernelSealedScratchpad } from './KernelScratchpadPanel.js';
 import {
@@ -215,6 +216,7 @@ export function KernelTeacherQuestionCard({
   } : undefined;
 
   const currentOutcome = nodeView.feedback?.verdictFields?.outcome;
+  const hasNonBlankSub = hasNonBlankNodeDelivery(nodeView);
   const questionMetaRow = attemptMeta?.questions.find(
     (q) => q.questionId === nodeSpec.nodeId || (meta.questionType !== 'matching' && q.no === idx + 1),
   );
@@ -257,11 +259,30 @@ export function KernelTeacherQuestionCard({
               <span key={k} className="rounded-md bg-muted/70 px-2 py-0.5 text-[11px] text-muted-foreground">{k}</span>
             ))}
           </div>
-          {currentOutcome ? (
+          {currentOutcome === 'correct' ? (
+            <span className="rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+              {OUTCOME_LABELS['correct']}
+              {typeof nodeView.feedback?.verdictFields?.score === 'number' && (
+                <span className="ml-1.5 tabular-nums">· {nodeView.feedback.verdictFields.score} 分</span>
+              )}
+            </span>
+          ) : !hasNonBlankSub ? (
+            <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
+              {deliveries.length > 0 ? (
+                <>
+                  未作答
+                  <span className="ml-1.5 tabular-nums">
+                    · {typeof nodeView.feedback?.verdictFields?.score === 'number' ? nodeView.feedback.verdictFields.score : 0} 分
+                  </span>
+                </>
+              ) : (
+                '未提交'
+              )}
+            </span>
+          ) : currentOutcome ? (
             <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
-              currentOutcome === 'correct' ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                : currentOutcome === 'partial' ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
-                  : 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
+              currentOutcome === 'partial' ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                : 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
             }`}>
               {OUTCOME_LABELS[String(currentOutcome)] ?? String(currentOutcome)}
               {typeof nodeView.feedback?.verdictFields?.score === 'number' && (
@@ -270,7 +291,7 @@ export function KernelTeacherQuestionCard({
             </span>
           ) : (
             <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-800 dark:text-amber-300">
-              {deliveries.length > 0 ? '待人工批改' : '未提交'}
+              待人工批改
             </span>
           )}
         </div>
@@ -373,7 +394,9 @@ export function KernelTeacherQuestionCard({
                       <div className="rounded-lg border border-[var(--border-hairline)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground">
                         {pickedChoiceIndexes.length > 0
                           ? `学生已选：${pickedChoiceIndexes.map((i) => String.fromCharCode(65 + i)).join('、')}`
-                          : '学生尚未选择本题选项'}
+                          : rawPayload?.kind === 'explicit_blank'
+                            ? '未作答（交卷时留空）'
+                            : '学生尚未选择本题选项'}
                       </div>
                       {companionChoiceInk ? (
                         <KernelInkViewer runId={runId} nodeId={nodeSpec.nodeId} client={client} artifactRef={companionChoiceInk} portal="teacher" />
@@ -382,6 +405,10 @@ export function KernelTeacherQuestionCard({
                   ) : !sub ? (
                     <div className="rounded-lg border border-dashed border-[var(--border-hairline)] bg-card px-3 py-3 text-xs text-muted-foreground">
                       学生尚未提交本题作答
+                    </div>
+                  ) : rawPayload?.kind === 'explicit_blank' ? (
+                    <div className="rounded-lg border border-dashed border-[var(--border-hairline)] bg-card px-3 py-3 text-xs text-muted-foreground">
+                      未作答（交卷时留空）
                     </div>
                   ) : rawPayload?.kind === 'artifact_ref' ? (
                     rawPayload.ref.driverId === 'ownclass.ink' ? (
@@ -412,6 +439,7 @@ export function KernelTeacherQuestionCard({
                   <KernelTeacherSlotGradingPanel
                     slotId={slot.slotId} deliveryId={sub?.deliveryId} nodeView={nodeView}
                     canRecordVerdict={canRecordVerdict} isPending={Boolean(lockKey && pendingKeys.has(lockKey))}
+                    isBlankDelivery={rawPayload?.kind === 'explicit_blank'}
                     refAnswerSummary={refAnswerSummary} questionMetaRow={questionMetaRow} ledger={effectiveLedger}
                     onGrade={(target, outcome, comment) => onManualGrade(effectiveLedger, target, outcome, comment)}
                     onRevoke={() => { if (sub) onRevokeManualGrade(nodeSpec.nodeId, slot.slotId, sub.deliveryId, effectiveLedger); }}

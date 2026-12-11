@@ -1,7 +1,7 @@
 import type { NodeId, ProjectedNodeView, ProjectedView } from '@learning-kernel/core';
 import { parseQuestionSlotMeta, type PublicRunSpec, type RunBootstrapData } from '@ownclass/web-sdk';
 import {
-  isGradeableDelivery,
+  isGradeableDeliveryPayload,
   selectEffectiveNodeDelivery,
   studentAnswerFromScalar,
 } from '@tutor/contract';
@@ -47,7 +47,22 @@ export type AnswerCardDraftSnapshot = Pick<
 >;
 
 export function hasNonBlankNodeDelivery(nodeView: ProjectedNodeView | undefined): boolean {
-  return isGradeableDelivery(selectEffectiveNodeDelivery(nodeView));
+  const deliveries = nodeView?.attempts?.at(-1)?.deliveries;
+  if (!deliveries || deliveries.length === 0) return false;
+  const latestBySlot = new Map<string, (typeof deliveries)[number]['entries'][number]['payload']>();
+  for (let i = deliveries.length - 1; i >= 0; i--) {
+    const delivery = deliveries[i];
+    if (!delivery) continue;
+    for (const entry of delivery.entries) {
+      if (!latestBySlot.has(entry.slotId)) {
+        latestBySlot.set(entry.slotId, entry.payload);
+      }
+    }
+  }
+  for (const payload of latestBySlot.values()) {
+    if (isGradeableDeliveryPayload(payload)) return true;
+  }
+  return false;
 }
 
 function slotHasSealedInk(

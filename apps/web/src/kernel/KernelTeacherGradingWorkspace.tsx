@@ -248,6 +248,10 @@ export function KernelTeacherGradingWorkspace({
   }
   const gradedCount = correctCount + wrongCount + partialCount;
   const answeredCount = spec.nodes.length - unansweredCount;
+  const isSubmittedAttempt =
+    Boolean(attemptMeta?.submittedAt) ||
+    view.runCompleted === true ||
+    spec.nodes.some((n) => (view.nodes?.[n.nodeId]?.attempts?.at(-1)?.deliveries?.length ?? 0) > 0);
   const headingTitle = attemptMeta
     ? `${attemptMeta.studentName} · ${attemptMeta.assignmentTitle ?? attemptMeta.unitTitle ?? attemptMeta.courseName ?? '单卷批改详情'}`
     : '教师批改工作区';
@@ -346,10 +350,17 @@ export function KernelTeacherGradingWorkspace({
             <div role="alert" className="rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive">{errorMsg}</div>
           ) : null}
           {answeredCount === 0 ? (
-            <div className="flex flex-col gap-1 rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] p-4 text-xs text-[var(--status-info-fg)]">
-              <p className="font-semibold">进行中：学生尚未提交作答</p>
-              <p>已答 {answeredCount} / 共 {spec.nodes.length} 题；学生逐题提交后刷新页面即可在此批改与回放手写笔迹。</p>
-            </div>
+            isSubmittedAttempt ? (
+              <div className="flex flex-col gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4 text-xs text-muted-foreground">
+                <p className="font-semibold text-foreground">已交卷：全卷未作答</p>
+                <p>本卷共 {spec.nodes.length} 题均为交卷留空（未作答，0 分），不计入本卷错题，也不会加入学生错题本。</p>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1 rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] p-4 text-xs text-[var(--status-info-fg)]">
+                <p className="font-semibold">进行中：学生尚未提交作答</p>
+                <p>已答 {answeredCount} / 共 {spec.nodes.length} 题；学生逐题提交后刷新页面即可在此批改与回放手写笔迹。</p>
+              </div>
+            )
           ) : null}
           {spec.nodes.map((nodeSpec, idx) => {
             const nodeView = view.nodes?.[nodeSpec.nodeId];

@@ -375,6 +375,7 @@ export interface KernelTeacherSlotGradingPanelProps {
   readonly nodeView: ProjectedNodeView;
   readonly canRecordVerdict: boolean;
   readonly isPending: boolean;
+  readonly isBlankDelivery?: boolean | undefined;
   readonly refAnswerSummary: string | null;
   readonly questionMetaRow: TeacherAttemptDetailData['questions'][number] | undefined;
   readonly ledger: SlotManualLedgerState;
@@ -383,7 +384,7 @@ export interface KernelTeacherSlotGradingPanelProps {
 }
 
 export function KernelTeacherSlotGradingPanel({
-  slotId, deliveryId, nodeView, canRecordVerdict, isPending, refAnswerSummary, questionMetaRow, ledger, onGrade, onRevoke,
+  slotId, deliveryId, nodeView, canRecordVerdict, isPending, isBlankDelivery, refAnswerSummary, questionMetaRow, ledger, onGrade, onRevoke,
 }: KernelTeacherSlotGradingPanelProps) {
   const commentInputId = useId();
   const savedComment = ledger.rationale ?? '';
@@ -486,7 +487,7 @@ export function KernelTeacherSlotGradingPanel({
           <p className="text-[11px] leading-relaxed text-muted-foreground">判分结果会实时记录并同步更新错题本与学情统计。</p>
         </div>
       ) : (
-        <p className="text-xs text-muted-foreground">本题已按客观规则自动判定完成。</p>
+        <p className="text-xs text-muted-foreground">{isBlankDelivery ? '学生未作答本题（已按未作答 0 分记录，不计入错题）。' : '本题已按客观规则自动判定完成。'}</p>
       )}
     </>
   );
