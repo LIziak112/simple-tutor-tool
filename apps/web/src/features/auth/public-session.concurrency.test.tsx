@@ -67,7 +67,7 @@ describe("PR-D [D2] publicSession concurrency & cache coherency", () => {
       logoutStudentApi: vi.fn(async () => null),
       fetchStudentAssignmentsApi: vi.fn(async () => ({ assignments: [] })),
       fetchStudentCoursesApi: vi.fn(async () => ({ courses: [] })),
-      fetchStudentLecturesApi: vi.fn(async () => ({ lectures: [] })),
+      fetchStudentLecturesApi: vi.fn(async () => ({ lectures: [], courses: [] })),
     };
     const runtime = createTestRuntime({ clients });
 
@@ -165,7 +165,7 @@ describe("PR-D [D2] publicSession concurrency & cache coherency", () => {
       loginStudentByLinkApi: vi.fn(() => slowLink.promise),
       fetchStudentAssignmentsApi: vi.fn(async () => ({ assignments: [] })),
       fetchStudentCoursesApi: vi.fn(async () => ({ courses: [] })),
-      fetchStudentLecturesApi: vi.fn(async () => ({ lectures: [] })),
+      fetchStudentLecturesApi: vi.fn(async () => ({ lectures: [], courses: [] })),
     };
     const runtime = createTestRuntime({ clients });
 

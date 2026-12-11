@@ -7,7 +7,7 @@ it("个人管理手写页只读取管理主体，个人学习页只读取学习�
   const clients = {
     fetchTeacherMe: vi.fn(async () => ({ id: "teacher" })),
     fetchStudentMe: vi.fn(async () => ({ id: "student" })),
-    fetchPublicSession: vi.fn(async () => ({ teacher: null, student: null })),
+    fetchPublicSession: vi.fn<() => Promise<{ teacher: { id: string } | null; student: { id: string } | null }>>(async () => ({ teacher: null, student: null })),
   };
   expect(
     await resolveInkProfileAccount(
@@ -32,7 +32,7 @@ it("个人学习会话失效不借管理Cookie继续配置，独立 /dev/ink-fee
     fetchStudentMe: vi.fn(async () => {
       throw new ApiError("UNAUTHORIZED", "请登录", 401);
     }),
-    fetchPublicSession: vi.fn(async () => ({ teacher: null, student: null })),
+    fetchPublicSession: vi.fn<() => Promise<{ teacher: { id: string } | null; student: { id: string } | null }>>(async () => ({ teacher: null, student: null })),
   };
   await expect(
     resolveInkProfileAccount(

@@ -36,6 +36,23 @@ type SlotIdBrand = PublicRunSpec['nodes'][number]['slots'][number]['slotId'];
 type ItemRefType = NonNullable<PublicRunSpec['nodes'][number]['slots'][number]['itemRef']>;
 type ItemIdBrand = ItemRefType['itemId'];
 type SemVerBrand = ItemRefType['version'];
+type PublicItemFixture = RunBootstrapData['publicItems'][number];
+const NS_FIXTURE = 'ns_pra' as PublicItemFixture['namespaceId'];
+function makePublicItem(itemId: string, kind: string, publicPayload: Record<string, unknown>): PublicItemFixture {
+  return {
+    schemaVersion: 1,
+    namespaceId: NS_FIXTURE,
+    itemId: itemId as ItemIdBrand,
+    version: '1.0.0' as SemVerBrand,
+    kind,
+    visibility: 'public',
+    createdAt: '2026-12-11T08:00:00.000Z',
+    publicPayload,
+  };
+}
+function makeNodesMap(entries: Readonly<Record<string, ProjectedNodeView>>): NonNullable<ProjectedView['nodes']> {
+  return entries as NonNullable<ProjectedView['nodes']>;
+}
 
 afterEach(() => {
   cleanup();
@@ -44,6 +61,8 @@ afterEach(() => {
 
 function makeDelivery(factId: string, payload: DeliveryFact['entries'][number]['payload']): DeliveryFact {
   return {
+    envelopeVersion: 1,
+    payloadVersion: 1,
     kind: 'delivery',
     factId: factId as DeliveryFact['factId'],
     runId: 'run_pra_1' as RunId,
@@ -51,7 +70,10 @@ function makeDelivery(factId: string, payload: DeliveryFact['entries'][number]['
     nodeId: 'n1' as DeliveryFact['nodeId'],
     attemptId: 'att_1' as DeliveryFact['attemptId'],
     operationId: `op_${factId}` as DeliveryFact['operationId'],
+    payloadHash: 'sha256:0000000000000000000000000000000000000000000000000000000000000000' as DeliveryFact['payloadHash'],
     actorOpaqueId: 'actor_1' as DeliveryFact['actorOpaqueId'],
+    actorKind: 'human',
+    isPostReveal: false,
     recordedAt: '2026-12-11T09:00:10.000Z',
     entries: [{ slotId: 'response' as SlotIdBrand, payload }],
   };
@@ -111,7 +133,7 @@ describe('PR-A web settled verdict, time parity, and blank-item safety contracts
       deadlinePassed: false,
       policyRevision: 1,
       deadlineRevision: 0,
-      nodes: { n1: amendedToBlank },
+      nodes: makeNodesMap({ n1: amendedToBlank }),
     };
     expect(extractScalarDraftsFromView(viewWithAmendedBlank)['n1:response']).toBe('');
 
@@ -139,27 +161,23 @@ describe('PR-A web settled verdict, time parity, and blank-item safety contracts
       nodes: [
         {
           nodeId: 'n_ord' as NodeIdBrand,
-          completionRole: 'required',
           materialRefs: [],
           slots: [
             {
               slotId: 'response' as SlotIdBrand,
               acceptKinds: ['scalar', 'explicit_blank'],
-              evidenceTier: 'primary',
-              itemRef: { itemId: 'item_ord' as ItemIdBrand, version: '1.0.0' as SemVerBrand },
+                      itemRef: { itemId: 'item_ord' as ItemIdBrand, version: '1.0.0' as SemVerBrand },
             },
           ],
         },
         {
           nodeId: 'n_subj' as NodeIdBrand,
-          completionRole: 'required',
           materialRefs: [],
           slots: [
             {
               slotId: 'response' as SlotIdBrand,
               acceptKinds: ['scalar', 'explicit_blank'],
-              evidenceTier: 'primary',
-              itemRef: { itemId: 'item_subj' as ItemIdBrand, version: '1.0.0' as SemVerBrand },
+                      itemRef: { itemId: 'item_subj' as ItemIdBrand, version: '1.0.0' as SemVerBrand },
             },
           ],
         },
@@ -168,33 +186,23 @@ describe('PR-A web settled verdict, time parity, and blank-item safety contracts
     const publicItems = new Map<string, RunBootstrapData['publicItems'][number]>([
       [
         'item_ord@1.0.0',
-        {
-          itemId: 'item_ord' as ItemIdBrand,
-          version: '1.0.0' as SemVerBrand,
-          kind: 'ownclass.question.ordering',
-          publicPayload: {
-            id: 'q_ord',
-            type: 'ordering',
-            stemMd: '全固定排序',
-            orderingItems: [
-              { id: 's1', text: '第一步' },
-              { id: 's2', text: '第二步' },
-            ],
-            orderingFixedPositions: [
-              { position: 0, itemId: 's1' },
-              { position: 1, itemId: 's2' },
-            ],
-          },
-        },
+        makePublicItem('item_ord', 'ownclass.question.ordering', {
+          id: 'q_ord',
+          type: 'ordering',
+          stemMd: '全固定排序',
+          orderingItems: [
+            { id: 's1', text: '第一步' },
+            { id: 's2', text: '第二步' },
+          ],
+          orderingFixedPositions: [
+            { position: 0, itemId: 's1' },
+            { position: 1, itemId: 's2' },
+          ],
+        }),
       ],
       [
         'item_subj@1.0.0',
-        {
-          itemId: 'item_subj' as ItemIdBrand,
-          version: '1.0.0' as SemVerBrand,
-          kind: 'ownclass.question.response',
-          publicPayload: { id: 'q_subj', type: 'response', stemMd: '主观题待批' },
-        },
+        makePublicItem('item_subj', 'ownclass.question.response', { id: 'q_subj', type: 'response', stemMd: '主观题待批' }),
       ],
     ]);
     const settledView: ProjectedView = {
@@ -204,10 +212,10 @@ describe('PR-A web settled verdict, time parity, and blank-item safety contracts
       policyRevision: 1,
       deadlineRevision: 0,
       summary: { summaryBasis: 'objective_only', numerator: 0, denominator: 2, breakdown: { objectiveCorrect: 0, selfAuthoredPassed: 0, pendingEval: 0, postRevealOnly: 0, explicitBlank: 1, unanswered: 0 } },
-      nodes: {
+      nodes: makeNodesMap({
         n_ord: makeNodeView('n_ord', [makeDelivery('d_ord', { kind: 'explicit_blank' })], 'incorrect'),
         n_subj: answeredPendingSubj,
-      },
+      }),
     };
     const { cards } = buildQuestionStatusItems(
       fixedOrderingSpec,
@@ -236,21 +244,19 @@ describe('PR-A web settled verdict, time parity, and blank-item safety contracts
       nodes: [
         {
           nodeId: 'n1' as NodeIdBrand,
-          completionRole: 'required',
           materialRefs: [],
-          slots: [{ slotId: 'response' as SlotIdBrand, acceptKinds: ['scalar', 'explicit_blank'], evidenceTier: 'primary', itemRef: { itemId: 'i1' as ItemIdBrand, version: '1.0.0' as SemVerBrand } }],
+          slots: [{ slotId: 'response' as SlotIdBrand, acceptKinds: ['scalar', 'explicit_blank'], itemRef: { itemId: 'i1' as ItemIdBrand, version: '1.0.0' as SemVerBrand } }],
         },
         {
           nodeId: 'n2' as NodeIdBrand,
-          completionRole: 'required',
           materialRefs: [],
-          slots: [{ slotId: 'response' as SlotIdBrand, acceptKinds: ['scalar', 'explicit_blank'], evidenceTier: 'primary', itemRef: { itemId: 'i2' as ItemIdBrand, version: '1.0.0' as SemVerBrand } }],
+          slots: [{ slotId: 'response' as SlotIdBrand, acceptKinds: ['scalar', 'explicit_blank'], itemRef: { itemId: 'i2' as ItemIdBrand, version: '1.0.0' as SemVerBrand } }],
         },
       ],
     };
     const items = new Map<string, RunBootstrapData['publicItems'][number]>([
-      ['i1@1.0.0', { itemId: 'i1' as ItemIdBrand, version: '1.0.0' as SemVerBrand, kind: 'ownclass.question.choice', publicPayload: { id: 'q1', type: 'choice', stemMd: 'Q1', options: ['A', 'B'] } }],
-      ['i2@1.0.0', { itemId: 'i2' as ItemIdBrand, version: '1.0.0' as SemVerBrand, kind: 'ownclass.question.choice', publicPayload: { id: 'q2', type: 'choice', stemMd: 'Q2', options: ['A', 'B'] } }],
+      ['i1@1.0.0', makePublicItem('i1', 'ownclass.question.choice', { id: 'q1', type: 'choice', stemMd: 'Q1', options: ['A', 'B'] })],
+      ['i2@1.0.0', makePublicItem('i2', 'ownclass.question.choice', { id: 'q2', type: 'choice', stemMd: 'Q2', options: ['A', 'B'] })],
     ]);
 
     const sealedUnknownTime = aggregateSealedTime([
@@ -265,10 +271,10 @@ describe('PR-A web settled verdict, time parity, and blank-item safety contracts
       policyRevision: 1,
       deadlineRevision: 0,
       summary: { summaryBasis: 'objective_only', numerator: 1, denominator: 2, breakdown: { objectiveCorrect: 1, selfAuthoredPassed: 0, pendingEval: 0, postRevealOnly: 0, explicitBlank: 0, unanswered: 0 } },
-      nodes: {
+      nodes: makeNodesMap({
         n1: makeNodeView('n1', [makeDelivery('d1', { kind: 'scalar', value: 'A' })], undefined, false),
         n2: makeNodeView('n2', [makeDelivery('d2', { kind: 'scalar', value: 'B' })], undefined, false),
-      },
+      }),
     };
 
     const blindSupplemental: AttemptReviewSupplementalState = {
@@ -368,23 +374,21 @@ describe('PR-A web settled verdict, time parity, and blank-item safety contracts
     );
     const nodeSpec: PublicRunSpec['nodes'][number] = {
       nodeId: 'n_blank' as NodeIdBrand,
-      completionRole: 'required',
       materialRefs: [],
       slots: [
         {
           slotId: 'response' as SlotIdBrand,
           acceptKinds: ['scalar', 'explicit_blank'],
-          evidenceTier: 'primary',
-          itemRef: { itemId: 'item_b' as ItemIdBrand, version: '1.0.0' as SemVerBrand },
+              itemRef: { itemId: 'item_b' as ItemIdBrand, version: '1.0.0' as SemVerBrand },
         },
       ],
     };
-    const primaryItem: RunBootstrapData['publicItems'][number] = {
-      itemId: 'item_b' as ItemIdBrand,
-      version: '1.0.0' as SemVerBrand,
-      kind: 'ownclass.question.choice',
-      publicPayload: { id: 'q_b', type: 'choice', stemMd: '未作答单选题', options: ['甲', '乙'] },
-    };
+    const primaryItem = makePublicItem('item_b', 'ownclass.question.choice', {
+      id: 'q_b',
+      type: 'choice',
+      stemMd: '未作答单选题',
+      options: ['甲', '乙'],
+    });
 
     render(
       <KernelReviewWorkspaceContext.Provider
@@ -450,9 +454,8 @@ describe('PR-A web settled verdict, time parity, and blank-item safety contracts
         nodeSpec,
         {
           nodeId: 'n_subj_blank' as NodeIdBrand,
-          completionRole: 'required',
           materialRefs: [],
-          slots: [{ slotId: 'response' as SlotIdBrand, acceptKinds: ['scalar', 'explicit_blank'], evidenceTier: 'primary' }],
+          slots: [{ slotId: 'response' as SlotIdBrand, acceptKinds: ['scalar', 'explicit_blank'] }],
         },
       ],
     };
@@ -462,10 +465,10 @@ describe('PR-A web settled verdict, time parity, and blank-item safety contracts
       deadlinePassed: false,
       policyRevision: 1,
       deadlineRevision: 0,
-      nodes: {
+      nodes: makeNodesMap({
         n_blank: blankNodeView,
         n_subj_blank: makeNodeView('n_subj_blank', [makeDelivery('d_sb', { kind: 'explicit_blank' })], undefined),
-      },
+      }),
     };
     const realClient = new OwnClassKernelClient({ baseUrl: '' });
 
