@@ -400,7 +400,7 @@ export function StudentCourseMasterDetail({
               return (
                 <li
                   key={course.id}
-                  className={`relative overflow-hidden rounded-xl border bg-card transition-colors ${
+                  className={`relative shrink-0 overflow-hidden rounded-xl border bg-card transition-colors ${
                     active
                       ? "border-[var(--accent-brand-border)] bg-[var(--accent-brand-soft)]/35 shadow-[var(--card-shadow)]"
                       : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
@@ -421,7 +421,7 @@ export function StudentCourseMasterDetail({
                     >
                       <div className="flex items-center gap-1.5">
                         <span
-                          className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                          className="inline-flex shrink-0 whitespace-nowrap items-center rounded px-1.5 py-0.5 text-[10px] font-semibold"
                           style={{
                             color: palette.fgVar,
                             backgroundColor: palette.bgVar,
