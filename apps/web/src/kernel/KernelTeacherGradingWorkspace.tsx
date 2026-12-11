@@ -607,7 +607,7 @@ export function KernelTeacherGradingWorkspace({
 
                         {/* v11 双栏对照批改：左「学生作答与笔迹原稿」 vs 右「参考答案与人工批改」 */}
                         <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
-                          <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-4">
+                          <div data-slot="grading-paper-pane" className="min-w-0 space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-4">
                             <div className="flex items-center justify-between gap-2 text-xs font-semibold text-foreground">
                               <span>学生正式手写快照与答案</span>
                               {nodeSpec.slots.length > 1 ? (
