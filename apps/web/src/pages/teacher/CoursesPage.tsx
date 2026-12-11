@@ -226,36 +226,32 @@ function CourseCard({
 
   return (
     <li className="relative flex flex-col justify-between gap-2.5 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-3.5 pl-5 text-card-foreground shadow-[var(--card-shadow)] transition-shadow hover:shadow-[var(--card-hover-shadow)]"><span aria-hidden className="absolute inset-y-0 left-0 w-[3px]" style={{ backgroundColor: palette.dotVar }} />
-      <div className="flex items-start justify-between gap-3">
-        <button
-          type="button"
-          className="flex min-h-9 min-w-0 flex-1 flex-col items-start gap-1 rounded-lg text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11"
-          onClick={() => void navigate(routes.management(`courses/${course.id}`))}
-        >
-          <span className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold" style={{ color: palette.fgVar, backgroundColor: palette.bgVar }}>{palette.label}</span>
-            <span className="min-w-0 break-words text-[15px] font-semibold text-foreground">
-              {course.name}
-            </span>
-            {course.archived && (
-              <span className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-                已归档
-              </span>
-            )}
-            {course.hasAttempts && (
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
-                有作答或作业
-              </span>
-            )}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span
+            className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold"
+            style={{ color: palette.fgVar, backgroundColor: palette.bgVar }}
+          >
+            <span
+              aria-hidden
+              className="size-1.5 rounded-full"
+              style={{ backgroundColor: palette.dotVar }}
+            />
+            {palette.label}
           </span>
-          {course.description && (
-            <span className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-              {course.description}
+          {course.archived && (
+            <span className="rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+              已归档
             </span>
           )}
-        </button>
+          {course.hasAttempts && (
+            <span className="rounded-md bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+              有作答或作业
+            </span>
+          )}
+        </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           {!course.archived ? (
             <button
               type="button"
@@ -306,6 +302,21 @@ function CourseCard({
           </Button>
         </div>
       </div>
+
+      <button
+        type="button"
+        className="flex min-h-9 w-full flex-col items-start gap-1 rounded-lg text-left outline-none transition-colors hover:text-[var(--accent-brand-fg)] focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11"
+        onClick={() => void navigate(routes.management(`courses/${course.id}`))}
+      >
+        <span className="w-full break-words text-[15px] font-semibold leading-snug text-foreground">
+          {course.name}
+        </span>
+        {course.description && (
+          <span className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+            {course.description}
+          </span>
+        )}
+      </button>
 
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-[var(--border-hairline)] pt-2 text-xs text-muted-foreground tabular-nums">
         <span className="flex items-center gap-1">
