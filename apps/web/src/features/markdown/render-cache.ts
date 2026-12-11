@@ -1,5 +1,6 @@
 import type { ReactElement } from "react";
 import Markdown, { type Components } from "react-markdown";
+import { escapeTableMathPipes } from "./escape-table-math-pipes";
 import {
   richMarkdownRehypePlugins,
   richMarkdownRehypePluginsCompact,
@@ -76,8 +77,9 @@ export function renderMarkdownCached(
     }
   }
   const { remarkPlugins, rehypePlugins } = pluginsOf(variant);
+  const preparedSource = escapeTableMathPipes(source);
   const element = Markdown({
-    children: source,
+    children: preparedSource,
     remarkPlugins,
     rehypePlugins,
     components,

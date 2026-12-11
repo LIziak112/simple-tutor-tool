@@ -6,6 +6,7 @@ import { type ComponentProps, memo, type ReactNode } from "react";
 import type { Components } from "react-markdown";
 import ReactMarkdown from "react-markdown";
 import { DirectiveTextHost } from "./directives/directive-host";
+import { escapeTableMathPipes } from "./escape-table-math-pipes";
 import { DirectiveSessionProvider } from "./directives/session-context";
 import {
   richMarkdownRehypePlugins,
@@ -168,7 +169,7 @@ export const InlineMarkdown = memo(function InlineMarkdown({
           rehypePlugins={richMarkdownRehypePlugins}
           components={inlineComponents}
         >
-          {source}
+          {escapeTableMathPipes(source)}
         </ReactMarkdown>
       </DirectiveSessionProvider>
     </span>
