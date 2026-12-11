@@ -164,12 +164,6 @@ func isAuthorizedPackageEntryIndex(relFile string) bool {
 	if parts[0] == "packages" && len(parts) == 5 && parts[1] == "kits" && parts[3] == "src" {
 		return true
 	}
-	if parts[0] == "extensions" && len(parts) == 4 && parts[2] == "src" {
-		return true
-	}
-	if relFile == "apps/authoring-studio/src/index.ts" {
-		return true
-	}
 	if relFile == "packages/workspace-shell/src/core/index.ts" {
 		return true
 	}
@@ -205,7 +199,7 @@ func isProductionTsPath(rel string) bool {
 	if strings.HasSuffix(rel, ".d.ts") || strings.HasSuffix(rel, ".d.mts") || strings.HasSuffix(rel, ".d.cts") {
 		return false
 	}
-	if !strings.HasPrefix(rel, "apps/") && !strings.HasPrefix(rel, "packages/") && !strings.HasPrefix(rel, "extensions/") {
+	if !strings.HasPrefix(rel, "apps/") && !strings.HasPrefix(rel, "packages/") {
 		return false
 	}
 	return !isTestOrFixturePath(rel)
@@ -1224,7 +1218,7 @@ func collectAllWorkspaceScriptsGo(snap *RepoSnapshot) (bool, map[string]bool, ma
 			continue
 		}
 		parts := strings.Split(rel, "/")
-		if !(len(parts) == 3 && (parts[0] == "packages" || parts[0] == "apps" || parts[0] == "extensions")) &&
+		if !(len(parts) == 3 && (parts[0] == "packages" || parts[0] == "apps")) &&
 			!(len(parts) == 4 && parts[0] == "packages" && parts[1] == "kits") {
 			continue
 		}
@@ -1430,8 +1424,7 @@ func runHygieneGates(snap *RepoSnapshot) []string {
 			continue
 		}
 		if !strings.HasPrefix(relFile, "apps/") &&
-			!strings.HasPrefix(relFile, "packages/") &&
-			!strings.HasPrefix(relFile, "extensions/") {
+			!strings.HasPrefix(relFile, "packages/") {
 			continue
 		}
 		ext := strings.ToLower(path.Ext(relFile))

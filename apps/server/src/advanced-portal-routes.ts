@@ -111,7 +111,6 @@ export function mountAdvancedPortalRoutes(deps: MountAdvancedPortalDeps): void {
     const parsed = createAiTaskSchema.safeParse(body.data);
     if (!parsed.success) return c.json({ ok: false, error: 'VALIDATION_FAILED', message: '请输入有效的提问内容。' }, 400);
     const db = getDb();
-    ensureStudentAiSchema(db);
     if (parsed.data.connectionId) {
       const conn = db
         .prepare('SELECT 1 FROM host_student_ai_connections WHERE id = ? AND namespace_id = ? AND student_id = ?')

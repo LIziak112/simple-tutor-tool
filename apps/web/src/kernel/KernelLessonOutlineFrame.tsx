@@ -18,6 +18,7 @@ import {
   ReadingOutlineMobileDialog,
   ReadingOutlineTrigger,
 } from '@/features/student/StudentReadingOutlineFrame';
+import { blockHostViewportScheduler } from './block-host-scheduler.js';
 import {
   groupNodeSegments,
   type IndexedNode,
@@ -229,11 +230,10 @@ export function KernelLessonOutlineFrame({
         window.scrollTo({ top: savedTop, behavior: 'instant' });
       });
     }
-    const onScroll = () => {
+    const sub = blockHostViewportScheduler.subscribe(() => {
       rememberLessonScrollPosition(runId, window.scrollY);
-    };
-    window.addEventListener('scroll', onScroll, { passive: true });
-    return () => window.removeEventListener('scroll', onScroll);
+    });
+    return () => sub.unsubscribe();
   }, [runId]);
 
   const navigateDesktop = useCallback((index: number) => {

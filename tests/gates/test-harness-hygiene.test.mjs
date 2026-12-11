@@ -218,11 +218,11 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
   // 显式阻断全仓任何残留 *.wip.{test,spec,tck}.*（含定额守恒等量替换与 .wip.test.mjs）
   assert.deepEqual(scanResidualWipTestFiles(REPO_ROOT), []);
 
-  // 核验 package.json 的 test:gates 脚本完整覆盖 tests/gates/*.test.mjs 全部 5 个门禁文件
+  // 核验 package.json 的 test:gates 脚本完整覆盖 tests/gates/*.test.mjs 全部 6 个门禁文件
   const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const gateScript = String(rootPkg?.scripts?.['test:gates'] ?? '');
   const diskGateFiles = fs.globSync('tests/gates/*.test.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
-  assert.equal(diskGateFiles.length, 5, `Expected 5 tests/gates/*.test.mjs files, got ${diskGateFiles.length}`);
+  assert.equal(diskGateFiles.length, 6, `Expected 6 tests/gates/*.test.mjs files, got ${diskGateFiles.length}`);
   for (const gf of diskGateFiles) {
     assert.ok(gateScript.includes(gf), `package.json scripts["test:gates"] must include ${gf}`);
   }
@@ -251,7 +251,7 @@ test('Check 3: Vitest zero-whitelist 3-pool web partition (230 files) and 2-pool
   assert.match(wipViolations[1], /^tests\/unit\/probe\.wip\.test\.mjs:1:1 \[RESIDUAL_WIP_TEST\]/);
 });
 
-test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (2) + non-browser (64) sets cover all 66 tests/e2e/*.test.mjs', () => {
+test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (2) + non-browser (63) sets cover all 65 tests/e2e/*.test.mjs', () => {
   const rogueTsE2e = fs.globSync('tests/e2e/*.test.ts', { cwd: REPO_ROOT }).map(toPosix).sort();
   assert.equal(
     rogueTsE2e.length,
@@ -260,17 +260,17 @@ test('Check 4: zero tests/e2e/*.test.ts files exist, and browser (2) + non-brows
   );
 
   const allE2e = fs.globSync('tests/e2e/*.test.mjs', { cwd: REPO_ROOT }).map(toPosix).sort();
-  assert.equal(allE2e.length, 66, `Expected 66 tests/e2e/*.test.mjs files, got ${allE2e.length}`);
+  assert.equal(allE2e.length, 65, `Expected 65 tests/e2e/*.test.mjs files, got ${allE2e.length}`);
   const browserSet = new Set(BROWSER_OWNED_E2E_FILES.map(toPosix));
   const nonBrowserSet = new Set(discoverNonBrowserE2eFiles(REPO_ROOT).map(toPosix));
   assert.equal(browserSet.size, 2);
-  assert.equal(nonBrowserSet.size, 64);
+  assert.equal(nonBrowserSet.size, 63);
   assert.deepEqual([...browserSet].filter((f) => nonBrowserSet.has(f)), []);
   assert.equal(browserSet.size + nonBrowserSet.size, allE2e.length);
   assert.deepEqual([...browserSet, ...nonBrowserSet].sort(), allE2e);
 });
 
-test('Check 5: scanE2eHarnessViolations passes on all 66 .test.mjs files and catches rogue scryptSync / migrate-v2-to-v3 subprocesses', (t) => {
+test('Check 5: scanE2eHarnessViolations passes on all 65 .test.mjs files and catches rogue scryptSync / migrate-v2-to-v3 subprocesses', (t) => {
   assert.deepEqual(scanE2eHarnessViolations(REPO_ROOT), []);
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-harness-hygiene-'));
@@ -488,7 +488,7 @@ test('Check 6: workspace RegExp aliases run real cross-package vitest related (1
   assert.equal(q1.baseRef, c2);
 
   assert.deepEqual(SERVER_RUNTIME_PREFIXES, deriveServerRuntimePrefixes(BUILD_TARGETS));
-  for (const excluded of ['packages/ownclass-web-sdk', 'packages/kits/ink-kit', 'extensions/handwriting', 'apps/authoring-studio', 'apps/web']) {
+  for (const excluded of ['packages/ownclass-web-sdk', 'packages/kits/ink-kit', 'apps/web']) {
     assert.ok(!SERVER_RUNTIME_PREFIXES.includes(excluded), `${excluded} must not escalate server E2E`);
   }
 

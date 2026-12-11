@@ -14,6 +14,7 @@ import {
   offsetToLineCol,
 } from './check-hygiene-gates.mjs';
 import { checkInkRedlines } from './check-ink-redlines.mjs';
+import { checkStructuralRedlines } from './check-structural-redlines.mjs';
 
 function resolveRoot() {
   const idx = process.argv.indexOf('--root');
@@ -193,7 +194,7 @@ function isForbiddenSharedContractImport(spec, absFile) {
   }
   if (!spec.startsWith('.')) return false;
   const resolved = path.relative(ROOT, path.resolve(path.dirname(absFile), spec)).replace(/\\/g, '/');
-  if (hasPrefixSegment(resolved, 'apps') || hasPrefixSegment(resolved, 'extensions')) return true;
+  if (hasPrefixSegment(resolved, 'apps')) return true;
   if (resolved.startsWith('packages/')) {
     const targetPkg = resolved.split('/')[1] ?? '';
     return Boolean(targetPkg && !SHARED_CONTRACT_PKGS.has(targetPkg));
@@ -297,27 +298,6 @@ checkDir(
   'Place React/DOM bindings under packages/workspace-shell/src/shell or apps/web/src/kernel.',
 );
 
-// Rule 8: extensions/* zero horizontal cross-imports
-function resolveSiblingExtension(ownExt, spec, absFile) {
-  if (spec.startsWith('.')) {
-    const resolved = path.relative(ROOT, path.resolve(path.dirname(absFile), spec)).replace(/\\/g, '/');
-    const [top, peer] = resolved.split('/');
-    return top === 'extensions' && peer && peer !== ownExt ? peer : null;
-  }
-  const match = spec.match(/extensions\/([^/]+)/);
-  return match && match[1] !== ownExt ? match[1] : null;
-}
-
-checkDir(
-  'extensions',
-  (relFile, spec, absFile) => {
-    const ownExt = relFile.split('/')[1];
-    const peer = ownExt ? resolveSiblingExtension(ownExt, spec, absFile) : null;
-    return peer ? `extension "${ownExt}" must not cross-import sibling extension "${peer}"` : null;
-  },
-  'Coordinate sibling extensions through @ownclass/workspace-shell host surfaces instead of direct peer imports.',
-);
-
 // Rule 9: packages/cognitive-core/src cannot bypass Guard via kernel-runtime internals
 checkDir(
   'packages/cognitive-core/src',
@@ -349,7 +329,7 @@ for (const uiLayer of ['apps/web/src/components/ui', 'apps/web/src/components/pa
 }
 
 // Rule 11: Full-monorepo zero unauthorized barrel file ratchet
-for (const topDir of ['apps', 'packages', 'extensions']) {
+for (const topDir of ['apps', 'packages']) {
   for (const file of walkFiles(path.join(ROOT, topDir))) {
     const base = path.basename(file);
     if (!BARREL_INDEX_RE.test(base)) continue;
@@ -511,6 +491,9 @@ for (const srcRoot of discoverRuntimeCycleRoots()) {
 
 // Rules 13 & 16-21: Doc drift, handoff ban, TS hygiene, CDN ban, UI jargon, pointer exclusivity, DSL mirrors
 violations.push(...checkHygieneGates(ROOT));
+
+// PR-10: 10 dual-stack structural redlines
+violations.push(...checkStructuralRedlines(ROOT));
 
 // Rule 15: [INK-REDLINES] PaperPresentation ancestor chain & dark --paper-surface guard
 violations.push(...checkInkRedlines(ROOT));

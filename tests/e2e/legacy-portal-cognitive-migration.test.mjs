@@ -95,10 +95,6 @@ test('Legacy Portal -> Plane 2 Migration E2E: /api/student/ai/companion-tasks pe
     assert.equal(readChat.ok, true);
     assert.equal(readChat.value.content.turns[0].text, 'hello plane 2');
 
-    const memRes = await sdk.getCognitiveMemories();
-    assert.equal(memRes.ok, true);
-    assert.equal(memRes.value.learnerOpaqueId, learnerOpaqueId);
-
     // Companion prompts and formal attempt/question tasks share storage, not API DTOs.
     // A mixed student must receive strict formal pages from /tasks and only generic
     // prompts from /companion-tasks; neither projection may fabricate or leak fields.

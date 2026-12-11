@@ -33,12 +33,6 @@ export function isTransientHttpStatus(status: number): boolean {
   return status === 0 || status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599);
 }
 
-export interface ResolvedCognitiveMemory {
-  readonly memoryId: string;
-  readonly content: string;
-  readonly userEdited: boolean;
-}
-
 export type CognitiveChatErrorCode = KernelErrorCode | 'NOT_FOUND';
 export type AnnotationPhase = 'scratch' | 'correction';
 
@@ -119,49 +113,6 @@ const saveNodeAnnotationOutcomeSchema: KernelValueSchema<SaveNodeAnnotationOutco
       }
     }
     return { success: false };
-  },
-};
-
-const cognitiveMemoriesSchema: KernelValueSchema<{
-  readonly learnerOpaqueId: string;
-  readonly memories: readonly ResolvedCognitiveMemory[];
-}> = {
-  safeParse(raw: unknown) {
-    if (!isPlainRecord(raw)) return { success: false };
-    const learnerOpaqueId = raw['learnerOpaqueId'];
-    const memoriesRaw = raw['memories'];
-    if (typeof learnerOpaqueId !== 'string' || !Array.isArray(memoriesRaw)) return { success: false };
-    const memories: ResolvedCognitiveMemory[] = [];
-    for (const item of memoriesRaw) {
-      if (
-        !isPlainRecord(item) ||
-        typeof item['memoryId'] !== 'string' ||
-        typeof item['content'] !== 'string' ||
-        typeof item['userEdited'] !== 'boolean'
-      ) {
-        return { success: false };
-      }
-      memories.push({
-        memoryId: item['memoryId'],
-        content: item['content'],
-        userEdited: item['userEdited'],
-      });
-    }
-    return { success: true, data: { learnerOpaqueId, memories } };
-  },
-};
-
-const overrideCognitiveMemorySchema: KernelValueSchema<{
-  readonly memoryId: string;
-  readonly kind: 'user_edit' | 'user_delete_tombstone';
-}> = {
-  safeParse(raw: unknown) {
-    if (!isPlainRecord(raw)) return { success: false };
-    const memoryId = raw['memoryId'];
-    const kind = raw['kind'];
-    if (typeof memoryId !== 'string') return { success: false };
-    if (kind !== 'user_edit' && kind !== 'user_delete_tombstone') return { success: false };
-    return { success: true, data: { memoryId, kind } };
   },
 };
 
@@ -304,36 +255,6 @@ export async function saveNodeAnnotationOp(
       },
     };
   }
-}
-
-export function getCognitiveMemoriesOp(
-  ctx: Plane2ClientContext,
-  signal?: AbortSignal,
-): Promise<Result<{ readonly learnerOpaqueId: string; readonly memories: readonly ResolvedCognitiveMemory[] }>> {
-  return ctx.request('GET', '/api/v3/cognitive/memories', undefined, signal, {
-    valueSchema: cognitiveMemoriesSchema,
-  });
-}
-
-export function overrideCognitiveMemoryOp(
-  ctx: Plane2ClientContext,
-  input: {
-    readonly memoryId: string;
-    readonly kind: 'user_edit' | 'user_delete_tombstone';
-    readonly editedContent?: string;
-  },
-  signal?: AbortSignal,
-): Promise<Result<{ readonly memoryId: string; readonly kind: 'user_edit' | 'user_delete_tombstone' }>> {
-  return ctx.request(
-    'PUT',
-    `/api/v3/cognitive/memories/${encodeURIComponent(input.memoryId)}/override`,
-    {
-      kind: input.kind,
-      ...(input.editedContent !== undefined ? { editedContent: input.editedContent } : {}),
-    },
-    signal,
-    { valueSchema: overrideCognitiveMemorySchema },
-  );
 }
 
 export function getCognitiveChatOp(

@@ -79,7 +79,11 @@ export async function renderQuestionReviewCardBlob(
   if (typeof document === 'undefined') return null;
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+  if (!ctx) {
+    canvas.width = 0;
+    canvas.height = 0;
+    return null;
+  }
 
   const innerWidth = CARD_WIDTH - CARD_PADDING * 2;
   const bodyMaxWidth = innerWidth - 32;
@@ -176,13 +180,18 @@ export async function renderQuestionReviewCardBlob(
   ctx.font = `400 12px ${SYSTEM_FONT}`;
   ctx.fillText(`OwnClass 复盘卡片 · 导出时间 ${new Date().toISOString().slice(0, 10)}`, CARD_PADDING, cursorY + 18);
 
-  return new Promise<Blob | null>((resolve) => {
-    if (typeof canvas.toBlob !== 'function') {
-      resolve(null);
-      return;
-    }
-    canvas.toBlob((blob) => resolve(blob), 'image/png');
-  });
+  try {
+    return await new Promise<Blob | null>((resolve) => {
+      if (typeof canvas.toBlob !== 'function') {
+        resolve(null);
+        return;
+      }
+      canvas.toBlob((blob) => resolve(blob), 'image/png');
+    });
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 /** 触发浏览器下载单题复盘卡片 PNG */

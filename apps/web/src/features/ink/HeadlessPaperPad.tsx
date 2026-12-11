@@ -74,10 +74,14 @@ export function computeAutoGrownLogicalHeight(
 
 export function supportsCanvas2d(): boolean {
   if (typeof document === "undefined") return false;
+  const probe = document.createElement("canvas");
   try {
-    return document.createElement("canvas").getContext("2d") !== null;
+    return probe.getContext("2d") !== null;
   } catch {
     return false;
+  } finally {
+    probe.width = 0;
+    probe.height = 0;
   }
 }
 

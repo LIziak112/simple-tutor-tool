@@ -482,15 +482,15 @@ func needsLexAndSpecs(rel string, hasDot bool) bool {
 		return false
 	}
 	return strings.HasPrefix(rel, "packages/") ||
-		strings.HasPrefix(rel, "apps/") ||
-		strings.HasPrefix(rel, "extensions/")
+		strings.HasPrefix(rel, "apps/")
 }
 
 func shouldPreloadFile(rel string) bool {
 	if isCodePath(rel) {
 		if !hasDotPathSegment(rel) && (strings.HasPrefix(rel, "packages/") ||
 			strings.HasPrefix(rel, "apps/") ||
-			strings.HasPrefix(rel, "extensions/")) {
+			strings.HasPrefix(rel, "ops/") ||
+			isTestSpecFileRelGo(rel)) {
 			return true
 		}
 		if isCountedSourcePath(rel) {

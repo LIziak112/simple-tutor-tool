@@ -43,13 +43,13 @@ const AI_MATERIAL_JSON_MAX_BYTES = 12 * 1024 * 1024;
 type OptionalOriginDeps = Partial<
   Pick<MountStudentPortalDeps, 'handle' | 'authorizeLearningRead' | 'formalAiTasks' | 'clock'>
 >;
-type TaskStore = Pick<MountStudentPortalDeps, 'cognitiveStore' | 'resolveActorOpaqueId'> &
-  Partial<Pick<MountStudentPortalDeps, 'formalAiTasks' | 'clock'>>;
-type QueueDeps = Pick<MountStudentPortalDeps, 'app' | 'getDb' | 'cognitiveStore' | 'resolveActorOpaqueId'> &
+type TaskStore = Pick<MountStudentPortalDeps, 'cognitiveStore'> &
+  Partial<Pick<MountStudentPortalDeps, 'handle' | 'formalAiTasks' | 'clock'>>;
+type QueueDeps = Pick<MountStudentPortalDeps, 'app' | 'getDb' | 'cognitiveStore'> &
   OptionalOriginDeps;
 type TaskDeps = Pick<
   MountStudentPortalDeps,
-  'app' | 'formalAiTasks' | 'getDb' | 'readJsonBounded' | 'cognitiveStore' | 'resolveActorOpaqueId'
+  'app' | 'formalAiTasks' | 'getDb' | 'readJsonBounded' | 'cognitiveStore'
 > &
   OptionalOriginDeps;
 
@@ -92,10 +92,13 @@ function currentNowIso(deps: Partial<Pick<MountStudentPortalDeps, 'clock'>>): st
 }
 
 function readTaskRecords(deps: TaskStore, actor: ActorContext) {
-  const { cognitiveStore, resolveActorOpaqueId, formalAiTasks } = deps;
+  const { cognitiveStore, handle, formalAiTasks } = deps;
   if (!cognitiveStore) return null;
+  const owner = handle
+    ? handle.app.kernel.engine.getPrincipalOpaqueId(actor.namespaceId, actor.principalId)
+    : legacyOpaqueId.parse(actor.principalId);
+  if (!owner) return [];
   formalAiTasks?.reconcileExpiredLeases?.(actor);
-  const owner = resolveActorOpaqueId ? resolveActorOpaqueId(actor) : legacyOpaqueId.parse(actor.principalId);
   return cognitiveStore.listChatTranscriptRecords(actor.namespaceId, owner, 'ai_task_');
 }
 
@@ -352,7 +355,6 @@ function listCompanionTasks(c: Context<StudentAiEnv>, deps: QueueDeps) {
 }
 
 async function listFormalTasks(c: Context<StudentAiEnv>, deps: QueueDeps) {
-  const { getDb } = deps;
   const { actor } = c.var;
   const rawLimit = c.req.query('limit');
   const query = aiTaskListQuerySchema.safeParse({
@@ -378,7 +380,6 @@ async function listFormalTasks(c: Context<StudentAiEnv>, deps: QueueDeps) {
       const origins = await resolveStudentAiTaskOrigins(deps, actor, page);
       return c.json({ ok: true, data: aiTaskListDataSchema.parse({ tasks: page, nextCursor, origins }) });
     }
-    ensureStudentAiSchema(getDb());
     return c.json({ ok: true, data: paginateStudentAiTasks([], query.data, {}) });
   } catch (error) {
     if (error instanceof Error && error.message === '分页游标无效。') {
@@ -610,6 +611,7 @@ async function getStatus(c: Context<StudentAiEnv>, { getDb, formalAiTasks }: Tas
 
 export function mountStudentAiTaskRoutes(deps: TaskDeps, studentActor: (c: Context) => ActorContext | null) {
   const { app, formalAiTasks, readJsonBounded: readJson } = deps;
+  ensureStudentAiSchema(deps.getDb());
   const requireStudent = createMiddleware<StudentAiEnv>(async (c, next) => {
     const actor = studentActor(c);
     if (!actor) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录学生账号。' }, 401);

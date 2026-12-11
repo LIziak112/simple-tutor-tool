@@ -503,7 +503,7 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       db,
       cognitiveStore: deps.cognitiveStore,
       namespaceId: auth.namespaceId,
-      learnerOpaqueId: deps.resolveActorOpaqueId?.(auth.actor),
+      learnerOpaqueId: handle.app.kernel.engine.getPrincipalOpaqueId(auth.namespaceId, auth.principalId),
       runId: run.record.runId,
       attemptId: run.record.attemptId,
       rubricByNodeId,

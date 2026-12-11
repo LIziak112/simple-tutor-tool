@@ -267,20 +267,6 @@ test('Full-stack Host Wiring E2E: server mounts 4 DBs, emits ProjectedView.proje
     db.prepare('INSERT INTO host_kv_prefs VALUES (?, ?, ?, ?, ?)').run('default', 'student_1', 'personal_note', '"old note"', '2026-11-26T00:00:00.000Z');
     const snap1Zip = await downloadBackupZip(srv, teacherHeaders.cookie);
 
-    // Prepare & execute At-Most-Once tool before restore
-    const prepTool = await srv.app.request('/api/v3/cognitive/tools/prepare', {
-      method: 'POST',
-      headers: teacherHeaders,
-      body: JSON.stringify({ invocationId: 'inv_host_1', exactToolId: 'tool.notify', exactVersion: '1.0.0', args: { to: 's1' } }),
-    });
-    assert.equal(prepTool.status, 200);
-    const execTool1 = await srv.app.request('/api/v3/cognitive/tools/execute', {
-      method: 'POST',
-      headers: teacherHeaders,
-      body: JSON.stringify({ invocationId: 'inv_host_1', exactToolId: 'tool.notify', exactVersion: '1.0.0', args: { to: 's1' } }),
-    });
-    assert.equal(execTool1.status, 200);
-
     // Erase student_1
     const eraseRes = await srv.app.request('/api/v3/authority/erasure', {
       method: 'POST',
@@ -306,16 +292,6 @@ test('Full-stack Host Wiring E2E: server mounts 4 DBs, emits ProjectedView.proje
     assert.equal(restoredDb.prepare("SELECT 1 FROM host_students WHERE student_id = 'student_1'").get(), undefined);
     assert.equal(restoredDb.prepare("SELECT 1 FROM host_kv_prefs WHERE scope_id = 'student_1'").get(), undefined);
     assert.ok(restoredDb.prepare("SELECT 1 FROM host_students WHERE student_id = 'student_2'").get());
-
-    // Tool replay after restore MUST be blocked (`already_consumed`)!
-    const execToolReplay = await srv.app.request('/api/v3/cognitive/tools/execute', {
-      method: 'POST',
-      headers: teacherHeaders,
-      body: JSON.stringify({ invocationId: 'inv_host_1', exactToolId: 'tool.notify', exactVersion: '1.0.0', args: { to: 's1' } }),
-    });
-    assert.equal(execToolReplay.status, 409);
-    assert.equal((await execToolReplay.json()).value.status, 'already_consumed');
-
 
     // Start a fresh live run for student_1 so P0-1 IDOR test probes an active (non-erased) run
     seedStudent('student_1');
@@ -352,23 +328,13 @@ test('Full-stack Host Wiring E2E: server mounts 4 DBs, emits ProjectedView.proje
     });
     assert.equal(idorWrite.status, 403);
 
-    // P0-2 RBAC regression: student CANNOT call replica-grant or read ITT experiment metrics
-    const badReplica = await srv.app.request('/api/v3/authority/replica-grant', {
+    // P0-2 RBAC regression: student CANNOT call admin authority erasure routes
+    const badErasure = await srv.app.request('/api/v3/authority/erasure', {
       method: 'POST',
       headers: studentHeaders,
-      body: JSON.stringify({ learnerOpaqueId, participantId: 'fake_dev', generationSeq: 1 }),
+      body: JSON.stringify({ eraseOpId: 'forged_erase_op', scope: { scope: 'subject', learnerOpaqueId } }),
     });
-    assert.equal(badReplica.status, 403);
-    const badItt = await srv.app.request('/api/v3/cognitive/experiments/exp_1/itt', { method: 'GET', headers: studentHeaders });
-    assert.equal(badItt.status, 403);
-
-    // P0-2 duplicate invocationId returns 409 instead of 500
-    const dupTool = await srv.app.request('/api/v3/cognitive/tools/prepare', {
-      method: 'POST',
-      headers: teacherHeaders,
-      body: JSON.stringify({ invocationId: 'inv_host_1', exactToolId: 'tool.notify', exactVersion: '1.0.0', args: { to: 's1' } }),
-    });
-    assert.equal(dupTool.status, 409);
+    assert.equal(badErasure.status, 403);
 
     // P1-4 protocol alignment: record_observation(hint) is accepted by kernelCommandEnvelopeSchema
     const hintRes = await srv.app.request(`/api/kernel/runs/${liveRunId}/commands`, {

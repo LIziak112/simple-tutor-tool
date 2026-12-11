@@ -523,7 +523,6 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     handle,
     multiKernel,
     clock,
-    isSystemAdmin,
     authorizeLearningRead,
     authorizeLearningWrite: (actor, runId) => authorizeLearningRun(actor, runId, 'submit_delivery'),
     resolvePortalAndActor,

@@ -180,7 +180,6 @@ function readZipEntries(zipBuf) {
   const knownRootEntries = new Set([
     'apps',
     'packages',
-    'extensions',
     'scripts',
     'ops',
     'specs',
@@ -574,9 +573,7 @@ function detectBackendOrWebChanges(relPaths) {
   const needsBackendBuild = relPaths.some(
     (p) =>
       p.startsWith('apps/server/') ||
-      p.startsWith('packages/') ||
-      p.startsWith('extensions/') ||
-      p.startsWith('apps/authoring-studio/'),
+      p.startsWith('packages/'),
   );
   const needsWebBuild = relPaths.some(
     (p) => p.startsWith('apps/web/') || p.startsWith('packages/ownclass-web-sdk/') || p.startsWith('packages/kits/') || p.startsWith('packages/workspace-shell/'),

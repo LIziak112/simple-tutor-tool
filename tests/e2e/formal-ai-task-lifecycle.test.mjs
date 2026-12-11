@@ -669,8 +669,6 @@ test('9. channel allowedActions, disallowed queue actions 409, multi-turn pendin
     [f.studentCookie, `/api/v3/annotations/${f.runId}/${f.nodeId}`, { expectedRevision: null, mutationId: 'mut_null_rev', draft: { text: 'bad' } }],
     [f.studentCookie, `/api/v3/annotations/${f.runId}/${f.nodeId}`, { expectedRevision: false, mutationId: 'mut_false_rev', draft: { text: 'bad' } }],
     [f.studentCookie, `/api/v3/annotations/invalid%20run!/${f.nodeId}`, { expectedRevision: 0, mutationId: 'mut_bad_run', draft: { text: 'bad' } }],
-    [f.teacherCookie, '/api/v3/cognitive/experiments/exp_validation_1/traces', { traceId: 'trace_null_score', assignmentUnitId: 'unit_1', learnerOpaqueId: f.learnerOpaqueId, outcomeScore: null }],
-    [f.teacherCookie, '/api/v3/cognitive/experiments/exp_validation_1/traces', { traceId: 'trace_empty_score', assignmentUnitId: 'unit_1', learnerOpaqueId: f.learnerOpaqueId, outcomeScore: '' }],
     [f.teacherCookie, '/api/v3/outbox/v2?limit=abc', undefined],
     [f.teacherCookie, '/api/v3/outbox/v2?limit=0', undefined],
   ]) {

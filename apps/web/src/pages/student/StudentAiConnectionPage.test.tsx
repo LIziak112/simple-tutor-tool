@@ -180,15 +180,6 @@ describe("StudentAiConnectionPage", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
-        if (url.endsWith("/api/v3/cognitive/memories")) {
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              value: { learnerOpaqueId: "p-learner", memories: [] },
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
         if (url.endsWith("/api/v3/cognitive/chats/student_global_companion")) {
           return new Response(
             JSON.stringify({

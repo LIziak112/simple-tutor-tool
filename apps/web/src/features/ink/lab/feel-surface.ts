@@ -621,6 +621,8 @@ export function createFeelSurface(
         ctx.drawImage(dry, 0, 0);
         return await canvasToPngBlob(output);
       } finally {
+        output.width = 0;
+        output.height = 0;
         releaseCanvasGpuMemory(output);
       }
     },
@@ -637,6 +639,14 @@ export function createFeelSurface(
           wet.removeEventListener(name, listener);
       window.removeEventListener("blur", blur);
       document.removeEventListener("visibilitychange", visibility);
+      if (dry) {
+        dry.width = 0;
+        dry.height = 0;
+      }
+      if (wet) {
+        wet.width = 0;
+        wet.height = 0;
+      }
       releaseCanvasGpuMemory(dry);
       releaseCanvasGpuMemory(wet);
       dry?.remove();

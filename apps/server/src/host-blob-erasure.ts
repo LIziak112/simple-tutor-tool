@@ -24,6 +24,82 @@ import { pruneHostMemoMedia } from './memo-media-service.js';
 const SAFE_ARTIFACT_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const MAX_REUSE_DEPTH = 32;
 
+export const HOST_RUN_ERASURE_TABLES = Object.freeze([
+  'host_frozen_draft_ink',
+  'host_answer_draft_conflicts',
+  'host_learning_answer_drafts',
+  'host_submission_audit',
+  'host_run_origins',
+  'host_course_attempt_sources',
+  'host_wrong_practice_operations',
+  'host_question_rubric_reviews',
+  'host_learning_attempts',
+] as const);
+
+export const HOST_SUBJECT_ERASURE_TABLES = Object.freeze([
+  'host_lecture_events',
+  'host_student_ai_connections',
+  'host_student_ai_tasks',
+  'host_answer_draft_conflicts',
+  'host_submission_audit',
+  'host_wrong_practice_operations',
+  'host_student_passwords',
+  'host_course_members',
+  'host_assignment_students',
+  'host_students',
+] as const);
+
+export const ERASURE_REGISTERED_TABLES = Object.freeze([
+  ...new Set<string>([
+    ...HOST_RUN_ERASURE_TABLES,
+    ...HOST_SUBJECT_ERASURE_TABLES,
+    // Delegated host run/subject erasure tables (host-blob-erasure + question-learning + submitted-evidence + memos)
+    'host_lesson_redo_operations',
+    'host_memos',
+    'host_question_learning',
+    'host_legacy_run_focus',
+    'host_question_corrections',
+    'host_legacy_response_metadata',
+    'host_submitted_evidence',
+    'host_native_submission_scratch',
+    // Plane 1 kernel tables purged atomically by SqliteKernelStore forceKernelErasure
+    'attempts',
+    'command_idempotency',
+    'erased_runs_queue',
+    'eval_jobs',
+    'facts',
+    'outbox',
+    'principal_bindings',
+    'runs',
+    'start_run_idempotency',
+    'telemetry_events',
+    // Plane 2 annotation.db tables purged by SqliteAnnotationStore erasure participant
+    'historical_node_annotations',
+    'node_annotations',
+    // Plane 2 cognitive.db tables purged by SqliteCognitiveStore erasure participant
+    'chat_session_transcripts',
+    'experiment_assignments',
+    'exploration_trails',
+    'memory_auto_projections',
+    'memory_user_overrides',
+    'skill_execution_traces',
+    'study_schedule_records',
+  ]),
+]);
+
+export const ERASURE_EXEMPT_TABLES: Readonly<Record<string, string>> = Object.freeze({
+  erasure_ledger:
+    '权威单调擦除总账（authority.db）：记录 opaqueId / runId 墓碑水位以阻断旧备份恢复复活，绝不可随擦除自删。',
+  erased_subject_owners:
+    '已擦除主体单向 SHA-256 owner_key_hash 映射（authority.db）：用于在恢复旧快照时反查并重放宿主业务表擦除，不含明文学生身份。',
+  run_erasure_origins:
+    'Run 擦除世代起源登记表（authority.db）：为跨恢复世代的 Run 水位判定提供单调参照，仅存 opaqueId 与序号。',
+  replica_registry:
+    '副本参与者世代登记表（authority.db）：追踪需回执 PurgeAck 的参与者集合以确保擦除收敛，仅存 opaqueId 与世代号。',
+  tool_invocation_consumptions:
+    'At-Most-Once 外部工具调用幂等消费账本（authority.db）：防止备份恢复后外部副作用工具重放执行。',
+});
+
 type RunOwner = {
   readonly namespaceId: string;
   readonly learnerOpaqueId: string;
@@ -304,17 +380,7 @@ export class HostBlobErasure {
         }
       }
 
-      for (const table of [
-        'host_frozen_draft_ink',
-        'host_answer_draft_conflicts',
-        'host_learning_answer_drafts',
-        'host_submission_audit',
-        'host_run_origins',
-        'host_course_attempt_sources',
-        'host_wrong_practice_operations',
-        'host_question_rubric_reviews',
-        'host_learning_attempts',
-      ]) {
+      for (const table of HOST_RUN_ERASURE_TABLES) {
         if (tables.has(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id = ? AND run_id ${runSelector}`).run(namespaceId, targetedRuns);
       }
       if (scope.scope === 'subject' && tables.has('host_run_origins')) {
@@ -397,12 +463,7 @@ export class HostBlobErasure {
         if (retainedEnrollment || (currentOpaqueId && currentOpaqueId !== scope.learnerOpaqueId)) return;
         const student = db.prepare('SELECT created_at FROM host_students WHERE namespace_id = ? AND student_id = ?').pluck().get(namespaceId, principalId);
         if (typeof student === 'string' && Date.parse(student) > record.acceptedAtMs) return;
-        for (const table of [
-          'host_lecture_events', 'host_student_ai_connections', 'host_student_ai_tasks',
-          'host_answer_draft_conflicts', 'host_submission_audit',
-          'host_wrong_practice_operations',
-          'host_student_passwords', 'host_course_members', 'host_assignment_students', 'host_students',
-        ]) {
+        for (const table of HOST_SUBJECT_ERASURE_TABLES) {
           if (tables.has(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id = ? AND student_id = ?`).run(namespaceId, principalId);
         }
         if (tables.has('host_wrong_practice_sources')) {

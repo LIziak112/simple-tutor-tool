@@ -41,7 +41,7 @@ const TS_CDN_FONT_RE = /\bnew\s+FontFace\s*\([^)]*?((?:https?:)?\/\/[^"'`)\s,]+)
 const TS_CDN_HOST_RE =
   /(?:(?:https?:)?\/\/)?(?:[a-z0-9-]+\.)*(?:jsdelivr\.net|fonts\.googleapis\.com|fonts\.gstatic\.com|unpkg\.com|cdnjs\.cloudflare\.com|esm\.sh|skypack\.dev)(?:\/[^\s"'`<>)]*)?|(?:https?:)?\/\/cdn\.[a-z0-9.-]+(?:\/[^\s"'`<>)]*)?/gi;
 
-function walkAllFiles(dir, root, out = []) {
+export function walkAllFiles(dir, root, out = []) {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const name = entry.name;
@@ -155,7 +155,7 @@ function canStartRegexLiteral(tokens) {
   return false;
 }
 
-function tokenizeTypeScriptCode(src) {
+export function tokenizeTypeScriptCode(src) {
   const lineStarts = buildLineStarts(src);
   const tokens = [];
   const tplBraceStack = [];
@@ -328,8 +328,6 @@ export function isAuthorizedPackageEntryIndex(relFile) {
   if (!BARREL_INDEX_RE.test(base)) return true;
   if (parts[0] === 'packages' && parts[1] !== 'kits' && parts.length === 4 && parts[2] === 'src') return true;
   if (parts[0] === 'packages' && parts[1] === 'kits' && parts.length === 5 && parts[3] === 'src') return true;
-  if (parts[0] === 'extensions' && parts.length === 4 && parts[2] === 'src') return true;
-  if (relFile === 'apps/authoring-studio/src/index.ts') return true;
   if (relFile === 'packages/workspace-shell/src/core/index.ts') return true;
   if (relFile === 'packages/better-sqlite3/lib/index.js') return true;
   return false;
@@ -337,7 +335,7 @@ export function isAuthorizedPackageEntryIndex(relFile) {
 
 function isProductionTsSource(relFile, rawText) {
   if (!CODE_FILE_RE.test(relFile) || DECLARATION_RE.test(relFile)) return false;
-  if (!/^(?:apps|packages|extensions)\//.test(relFile)) return false;
+  if (!/^(?:apps|packages)\//.test(relFile)) return false;
   if (TEST_FILE_RE.test(relFile) || TEST_SEG_RE.test(relFile)) return false;
   const head = rawText.split('\n', 5).join('\n');
   return !GENERATED_HEADER_RE.test(head);
@@ -742,11 +740,7 @@ export function checkHygieneGates(root) {
   checkDocAndMirrorHygiene(root, allRels, violations);
 
   for (const relFile of allRels) {
-    if (
-      !relFile.startsWith('apps/') &&
-      !relFile.startsWith('packages/') &&
-      !relFile.startsWith('extensions/')
-    ) {
+    if (!relFile.startsWith('apps/') && !relFile.startsWith('packages/')) {
       continue;
     }
     const ext = path.posix.extname(relFile).toLowerCase();

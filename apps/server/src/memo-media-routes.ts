@@ -6,6 +6,7 @@ import {
 } from '@tutor/contract';
 import type { Context, Hono } from 'hono';
 import { publicStudentId } from './host-crypto-primitives.js';
+import { parseMultipartBytes, readMultipartFileBytes } from './http-boundary.js';
 import type { HostMemoService } from './host-memo-service.js';
 import { MemoMediaError, type MemoMediaRead, type MemoMediaService } from './memo-media-service.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
@@ -39,7 +40,7 @@ async function multipart(request: Request): Promise<{ fields: Record<string, unk
     }
   } finally { reader.releaseLock(); }
   let form: FormData;
-  try { form = await new Response(Buffer.concat(chunks), { headers: { 'content-type': contentType } }).formData(); }
+  try { form = await parseMultipartBytes(Buffer.concat(chunks), contentType); }
   catch { return invalid(); }
   const file = form.get('file');
   if (!(file instanceof File) || form.getAll('file').length !== 1) return invalid();
@@ -61,7 +62,7 @@ async function multipart(request: Request): Promise<{ fields: Record<string, unk
       fields[key] = Number(value);
     } else fields[key] = value;
   }
-  return { fields, bytes: new Uint8Array(await file.arrayBuffer()) };
+  return { fields, bytes: new Uint8Array(await readMultipartFileBytes(file)) };
 }
 
 function sendMedia(c: Context, media: MemoMediaRead): Response {

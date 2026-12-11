@@ -12,9 +12,7 @@
     "packages/*",
     "packages/kits/*",
     "apps/server",
-    "apps/web",
-    "extensions/*",
-    "apps/authoring-studio"
+    "apps/web"
   ],
   "scripts": {
     "ops": "node ops/ops-server.mjs --open",
@@ -49,7 +47,7 @@
     "build:server": "tsc -p apps/server/tsconfig.json",
     "gate:deps": "node scripts/check-deps.mjs",
     "dev:server": "npm run build:server && node apps/server/dist/start.js",
-    "test:gates": "node --test tests/gates/file-size-guard.test.mjs tests/gates/sqlite-workspace-smoke.test.mjs tests/gates/step0-gates-negative.test.mjs tests/gates/test-harness-hygiene.test.mjs tests/gates/workspace-direct-dependencies.test.mjs"
+    "test:gates": "node --test tests/gates/erasure-ledger-parity.test.mjs tests/gates/file-size-guard.test.mjs tests/gates/sqlite-workspace-smoke.test.mjs tests/gates/step0-gates-negative.test.mjs tests/gates/test-harness-hygiene.test.mjs tests/gates/workspace-direct-dependencies.test.mjs"
   },
   "overrides": {
     "lodash-es": "4.18.1",
@@ -66,10 +64,6 @@
     "better-sqlite3": "file:packages/better-sqlite3"
   },
   "devDependencies": {
-    "@ownclass/authoring-studio": "1.0.0",
-    "@ownclass/ext-annotation": "1.0.0",
-    "@ownclass/ext-handwriting": "1.0.0",
-    "@ownclass/ext-scratchpad": "1.0.0",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.7",
     "@types/react": "^19.3.1",

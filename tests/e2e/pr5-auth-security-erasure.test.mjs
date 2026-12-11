@@ -906,7 +906,7 @@ test('PR-5 (2 & 3): M2-06 blind assignment summary-only sanitization, M2-01 hint
   });
   assert.equal((await fx.req('/' + mediaSrc, { cookie: teacherBCookie })).status, 404);
 
-  // IDOR #3: Cognitive trails & media/pin endpoints enforce host authorizeLearningRead/Write & artifact-to-run association
+  // IDOR #3: Plane 2 annotation endpoints enforce host authorizeLearningRead/Write after student removal
   const openA2 = (
     await (
       await fx.req(`/api/student/assignments/${assignment.id}/attempt`, {
@@ -917,64 +917,28 @@ test('PR-5 (2 & 3): M2-06 blind assignment summary-only sanitization, M2-01 hint
       })
     ).json()
   ).data;
-  // Student A2 CANNOT pin Student A1's frozenInkRef to Student A2's run, nor query Student A1's artifact pin count via runA2
-  const hijackPin = await fx.req('/api/v3/cognitive/media/pin', {
-    method: 'POST',
-    cookie: stuA2.cookie,
-    portal: 'student',
-    body: {
-      artifactId: frozenInkRef.artifactId,
-      revision: frozenInkRef.revision,
-      runId: openA2.runId,
-      contentHash: frozenInkRef.contentHash,
-    },
-  });
-  assert.equal(hijackPin.status, 403);
-
-  const hijackPinRead = await fx.req(
-    `/api/v3/cognitive/media/pins/${frozenInkRef.artifactId}/${frozenInkRef.revision}?runId=${openA2.runId}`,
-    { cookie: stuA2.cookie, portal: 'student' },
-  );
-  assert.equal(hijackPinRead.status, 403);
-
-  // Remove Student A2 from assignment -> trails PUT and media/pin POST/DELETE on openA2.runId MUST be rejected with 403
   await fx.req(`/api/teacher/assignments/${assignment.id}`, {
     method: 'PATCH',
     cookie: teacherACookie,
     portal: 'teacher',
     body: { removeStudentIds: [stuA2.id], confirmStarted: true },
   });
-  const revokedTrail = await fx.req('/api/v3/cognitive/trails/trail_revoked', {
-    method: 'PUT',
+  const revokedAnnRead = await fx.req(`/api/v3/annotations/${openA2.runId}/${node0.nodeId}`, {
     cookie: stuA2.cookie,
     portal: 'student',
-    body: {
-      state: 'RUNNING',
-      maxLoopVisitsPerNode: 2,
-      entries: [{ runId: openA2.runId, nodeId: node0.nodeId, skillVersion: '1.0.0', checkpointDigest: 'sha256:cp' }],
-    },
   });
-  assert.equal(revokedTrail.status, 403);
-
-  const revokedPin = await fx.req('/api/v3/cognitive/media/pin', {
+  assert.equal(revokedAnnRead.status, 403);
+  const revokedAnnWrite = await fx.req(`/api/v3/annotations/${openA2.runId}/${node0.nodeId}`, {
     method: 'POST',
     cookie: stuA2.cookie,
     portal: 'student',
     body: {
-      artifactId: 'art_after_revoke',
-      revision: 1,
-      runId: openA2.runId,
-      contentHash: 'sha256:jcs-v1:afterrevoke',
+      expectedRevision: 0,
+      mutationId: 'mut_revoked_ann',
+      draft: { anchorTargetId: 'root', marks: [] },
     },
   });
-  assert.equal(revokedPin.status, 403);
-
-  const revokedUnpin = await fx.req(`/api/v3/cognitive/media/pin/${openA2.runId}`, {
-    method: 'DELETE',
-    cookie: stuA2.cookie,
-    portal: 'student',
-  });
-  assert.equal(revokedUnpin.status, 403);
+  assert.equal(revokedAnnWrite.status, 403);
 
   const scaffoldBlocked = await fx.req(`/api/kernel/runs/${lessonOpen.runId}/commands`, {
     method: 'POST',

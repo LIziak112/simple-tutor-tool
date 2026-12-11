@@ -20,7 +20,6 @@ import {
   applyInkHostStyles,
   coalescedPointerEvents,
   createCanvasPointerSession,
-  createOverlayInkCanvas,
   pressureOfPointer,
 } from "./canvas-pointer-session";
 import { buildAtramentDoc, parseAtramentDoc } from "./doc";
@@ -368,7 +367,16 @@ export function createAtramentSurface(
       container = el;
       applyInkHostStyles(el, { positionRelative: true });
 
-      canvas = createOverlayInkCanvas(INK_CANVAS_DATA_SLOT);
+      canvas = document.createElement("canvas");
+      canvas.setAttribute("data-slot", INK_CANVAS_DATA_SLOT);
+      Object.assign(canvas.style, {
+        position: "absolute",
+        inset: "0",
+        width: "100%",
+        height: "100%",
+        display: "block",
+        cursor: "crosshair",
+      });
       hoverDot = createHoverDotElement();
       el.appendChild(canvas);
       el.appendChild(hoverDot);
@@ -481,6 +489,10 @@ export function createAtramentSurface(
       ctx2d = null;
       hoverDot?.remove();
       hoverDot = null;
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
       releaseCanvasGpuMemory(canvas);
       canvas?.remove();
       canvas = null;

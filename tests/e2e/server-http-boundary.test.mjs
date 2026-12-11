@@ -8,6 +8,7 @@ import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { serve } from '@hono/node-server';
 import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
+import { CSRF_EXEMPT_PATHS } from '../../apps/server/dist/http-boundary.js';
 import { cloneBlankV3DataDir, openFastV3Server } from '../harness/in-process-v3-server.mjs';
 
 function makeVirtualClock(initialIso = '2026-12-10T12:00:00.000Z') {
@@ -611,4 +612,61 @@ test('PR-1.4c: production-web returns 404 Cache-Control: no-store for missing as
   assert.equal(getFont.headers.get('content-length'), String(fontBytes.byteLength));
   assert.match(getFont.headers.get('cache-control') ?? '', /immutable/);
   assert.deepEqual(Buffer.from(await getFont.arrayBuffer()), fontBytes);
+});
+
+test('PR-10 Redline 2 [CSRF_ROUTE_BYPASS]: reflective sweep across 100% of server.app.routes non-safe methods + GET /api/teacher/backup/download returns 403 on cross-site cookie requests', async (t) => {
+  const f = await createBoundaryFixture(t);
+  const exemptSet = new Set(CSRF_EXEMPT_PATHS);
+  assert.deepEqual(
+    [...exemptSet].sort(),
+    ['/api/teacher/backup/ops-snapshot', '/mcp', '/mcp/personal', '/mcp/student'],
+  );
+
+  const materializeRoutePath = (routePath) =>
+    routePath
+      .replace(/:action/g, 'cancel')
+      .replace(/:filename/g, 'probe.md')
+      .replace(/:file/g, 'stem.png')
+      .replace(/:[A-Za-z0-9_]+/g, '00000000-0000-4000-8000-000000000001');
+
+  const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+  const targets = new Map();
+  for (const route of f.server.app.routes) {
+    const method = String(route.method).toUpperCase();
+    const rawPath = String(route.path);
+    if (rawPath.includes('*') || exemptSet.has(rawPath)) continue;
+    if (method === 'ALL') {
+      targets.set(`POST ${rawPath}`, { method: 'POST', rawPath });
+      continue;
+    }
+    if (!SAFE_METHODS.has(method)) {
+      targets.set(`${method} ${rawPath}`, { method, rawPath });
+    }
+  }
+  targets.set('GET /api/teacher/backup/download', {
+    method: 'GET',
+    rawPath: '/api/teacher/backup/download',
+  });
+
+  assert.ok(targets.size >= 90, `Expected >= 90 non-exempt state-changing routes, got ${targets.size}`);
+
+  const combinedCookie = `${f.teacherCookie}; ${f.studentCookie}`;
+  for (const [key, { method, rawPath }] of targets) {
+    const concretePath = materializeRoutePath(rawPath);
+    const init = {
+      method,
+      headers: {
+        cookie: combinedCookie,
+        'sec-fetch-site': 'cross-site',
+        ...(method === 'GET' ? {} : { 'content-type': 'application/json' }),
+      },
+      ...(method === 'GET' ? {} : { body: '{}' }),
+    };
+    const res = await f.server.app.request(`http://localhost${concretePath}`, init);
+    assert.equal(
+      res.status,
+      403,
+      `[CSRF_ROUTE_BYPASS] ${key} (probed as ${concretePath}) returned ${res.status} instead of 403`,
+    );
+  }
 });

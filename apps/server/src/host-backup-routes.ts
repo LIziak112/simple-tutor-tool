@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { BACKUP_MAX_UPLOAD_BYTES, BACKUP_UPLOAD_BODY_LIMIT, backupRestoreResultSchema, backupSnapshotListDataSchema } from '@tutor/contract';
 import type { ActorContext } from '@learning-kernel/core';
 import { BackupError, type HostBackupService } from './host-backup-service.js';
+import { parseMultipartBytes, readMultipartFileBytes } from './http-boundary.js';
 
 type BackupSnapshotOutcome = Awaited<ReturnType<HostBackupService['snapshot']>>;
 
@@ -38,8 +39,7 @@ async function boundedMultipart(request: Request): Promise<FormData> {
       if (size > BACKUP_UPLOAD_BODY_LIMIT) { await reader.cancel(); throw new BackupError('BACKUP_TOO_LARGE', '备份上传超过大小限制。', 413); }
       parts.push(value);
     }
-    const response = new Response(Buffer.concat(parts), { headers: { 'content-type': request.headers.get('content-type')! } });
-    try { return await response.formData(); } catch { throw new BackupError('BACKUP_ZIP_INVALID', '备份上传格式不合法。'); }
+    try { return await parseMultipartBytes(Buffer.concat(parts), request.headers.get('content-type')!); } catch { throw new BackupError('BACKUP_ZIP_INVALID', '备份上传格式不合法。'); }
   } finally { reader.releaseLock(); }
 }
 
@@ -117,7 +117,7 @@ export function mountHostBackupRoutes(deps: HostBackupRouteDeps): void {
     const zip = form.get('zip'), password = form.get('password');
     if (!(zip instanceof File) || typeof password !== 'string' || password.length === 0 || password.length > 1024 || form.getAll('zip').length !== 1 || form.getAll('password').length !== 1) throw new BackupError('BACKUP_ZIP_INVALID', '请提供一个 ZIP 文件和登录密码。');
     if (zip.size > BACKUP_MAX_UPLOAD_BYTES) throw new BackupError('BACKUP_TOO_LARGE', 'ZIP 文件不能超过 256 MB。', 413);
-    const bytes = Buffer.from(await zip.arrayBuffer());
+    const bytes = await readMultipartFileBytes(zip);
     const result = await deps.withFullMaintenance(async () => {
       // Upload parsing and request draining can yield; authorize only the final state.
       const fresh = deps.resolveActor(c);

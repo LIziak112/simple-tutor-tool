@@ -42,19 +42,6 @@ export function applyInkHostStyles(
   el.style.setProperty("-webkit-touch-callout", "none");
 }
 
-/** 创建铺满宿主的绝对定位透明书写画布。 */
-export function createOverlayInkCanvas(dataSlot: string): HTMLCanvasElement {
-  const canvas = document.createElement("canvas");
-  canvas.setAttribute("data-slot", dataSlot);
-  canvas.style.position = "absolute";
-  canvas.style.inset = "0";
-  canvas.style.width = "100%";
-  canvas.style.height = "100%";
-  canvas.style.display = "block";
-  canvas.style.cursor = "crosshair";
-  return canvas;
-}
-
 function anyStylusTouch(
   touches: TouchList | Array<{ touchType?: string }> | undefined,
 ): boolean {

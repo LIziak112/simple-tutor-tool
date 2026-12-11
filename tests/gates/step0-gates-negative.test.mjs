@@ -55,23 +55,6 @@ test('W-15 negative proof: check-deps rejects packages/kits/* importing @learnin
   }
 });
 
-test('W-15 / V-18 negative proof: check-deps rejects horizontal cross-import between sibling extensions', () => {
-  const tmp = makeTempRoot({
-    'extensions/handwriting/src/bad.ts': `
-      import { x } from '../../annotation/src/index.js';
-      export const y = x;
-    `,
-    'extensions/annotation/src/index.ts': `export const x = 1;`,
-  });
-  try {
-    const res = spawnSync(process.execPath, [DEPS_SCRIPT, '--root', tmp], { encoding: 'utf8' });
-    assert.notEqual(res.status, 0, 'check-deps must exit non-zero on horizontal extension import');
-    assert.match(res.stderr, /must not cross-import sibling extension/);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
 test('VG-8 negative proof: check-deps rejects packages/cognitive-core importing @learning-kernel/runtime', () => {
   const tmp = makeTempRoot({
     'packages/cognitive-core/src/bad.ts': `
@@ -593,7 +576,7 @@ test('Rule 19 positive & negative proof: NO_HANDOFF_LOG, NO_DUPLICATE_SAMPLES, D
 
 // === Rule 20 adversarial parity suite (interrogate bypass & dual-stack isomorphism regressions) ===
 
-test('Rule 20a adversarial lexer & TS hygiene parity: postfix x! / 2, ++ / 2, if (cond) /any/ regex, CRLF & comment double-casts, (x as unknown) as T, as never as, zod.any(), window.console.log, and optional/bracket pointer-capture across extensions', () => {
+test('Rule 20a adversarial lexer & TS hygiene parity: postfix x! / 2, ++ / 2, if (cond) /any/ regex, CRLF & comment double-casts, (x as unknown) as T, as never as, zod.any(), window.console.log, and optional/bracket pointer-capture across packages', () => {
   const cleanAdvTmp = makeTempRoot({
     'apps/server/src/cond-regex-ok.ts': [
       'export function matchAfterControlParen(cond: boolean, s: string) {',
@@ -637,7 +620,7 @@ test('Rule 20a adversarial lexer & TS hygiene parity: postfix x! / 2, ++ / 2, if
       '  el!["setPointerCapture"](3);',
       '}',
     ].join('\n'),
-    'extensions/scratchpad/src/ext-pointer.ts': [
+    'packages/ownclass-web-sdk/src/ext-pointer.ts': [
       'export function extHijack(el: HTMLElement) {',
       "  el['setPointerCapture'](1);",
       '}',
@@ -657,7 +640,7 @@ test('Rule 20a adversarial lexer & TS hygiene parity: postfix x! / 2, ++ / 2, if
       /apps\/web\/src\/features\/student\/opt-pointer\.tsx:2:7 \[POINTER_CAPTURE_BYPASS\]/,
       /apps\/web\/src\/features\/student\/opt-pointer\.tsx:3:7 \[POINTER_CAPTURE_BYPASS\]/,
       /apps\/web\/src\/features\/student\/opt-pointer\.tsx:4:7 \[POINTER_CAPTURE_BYPASS\]/,
-      /extensions\/scratchpad\/src\/ext-pointer\.ts:2:6 \[POINTER_CAPTURE_BYPASS\]/,
+      /packages\/ownclass-web-sdk\/src\/ext-pointer\.ts:2:6 \[POINTER_CAPTURE_BYPASS\]/,
       /apps\/server\/src\/routes\/index\.mjs:1:1 \[NO_BARREL_FILE\]/,
     ]);
   } finally {
@@ -844,5 +827,111 @@ test('F-07 dual-stack V3 handwriting ancestor parity: both Go oc-guard and Node 
     );
   } finally {
     fs.rmSync(badV3Tmp, { recursive: true, force: true });
+  }
+});
+
+test('PR-10 dual-stack 10 structural redlines positive & negative parity: Go 1.19 oc-guard and Node check-deps align 100% character-for-character', () => {
+  const cleanTmp = makeTempRoot({
+    'apps/server/src/v3-app.ts': "import { checkCsrfRequest } from './http-boundary.js';\nexport const mount = (app: { use: (p: string, fn: (c: { req: { raw: Request } }) => unknown) => void }) => app.use('*', (c) => checkCsrfRequest(c.req.raw));\n",
+    'apps/server/src/http-boundary.ts': [
+      "function requiresCsrfCheck(m: string, p: string) { return m !== 'GET' || p === '/api/teacher/backup/download'; }",
+      'export function checkCsrfRequest(req: Request) {',
+      '  const p = new URL(req.url).pathname;',
+      '  if (!requiresCsrfCheck(req.method, p)) return { allowed: true };',
+      "  if (p === '/mcp' || p === '/mcp/student' || p === '/mcp/personal' || p === '/api/teacher/backup/ops-snapshot') return { allowed: true };",
+      "  return req.headers.get('sec-fetch-site') === 'cross-site' ? { allowed: false, status: 403 } : { allowed: true };",
+      '}',
+      'export const parseBody = (r: Request) => r.json();',
+    ].join('\n'),
+    'apps/server/src/host-blob-erasure.ts': [
+      "export const ERASURE_REGISTERED_TABLES = Object.freeze(['host_students', 'runs']);",
+      "export const ERASURE_EXEMPT_TABLES = Object.freeze({ erasure_ledger: 'monotonic tombstone ledger' });",
+    ].join('\n'),
+    'apps/server/src/demo-routes.ts': [
+      'export function ensureDemoSchema() {}',
+      'export function mountDemoRoutes(app: { get: (p: string, fn: (c: { json: (x: unknown) => unknown }) => unknown) => void }, engine: { getPrincipalOpaqueId: () => string }) {',
+      '  ensureDemoSchema();',
+      "  app.get('/api/demo', (c) => c.json({ id: engine.getPrincipalOpaqueId() }));",
+      '}',
+    ].join('\n'),
+    'apps/server/src/offline-backup.ts': "import fs from 'node:fs';\nexport const snap = (dbPath: string, dst: string) => fs.copyFileSync(dbPath, dst);\n",
+    'apps/server/src/blob-stage.ts': "import fs from 'node:fs';\nexport const stageAsset = (sourcePath: string, stagedPath: string) => fs.copyFileSync(sourcePath, stagedPath);\n",
+    'apps/web/src/kernel/KernelAiCompanionDock.tsx': "export const saveDock = () => window.localStorage.setItem('dock', '1');\n",
+    'apps/web/src/kernel/block-host-scheduler.ts': "export const bind = (fn: () => void) => window.addEventListener('scroll', fn, { passive: true });\n",
+    'apps/web/src/kernel/LocalScrollBox.tsx': "export const bindEl = (el: HTMLElement, fn: () => void) => el.addEventListener('scroll', fn);\n",
+    'apps/web/src/kernel/SafeCanvas.tsx': "export function probeCanvas() { const c = document.createElement('canvas'); try { return c.getContext('2d'); } finally { c.width = 0; c.height = 0; } }\n",
+    'apps/web/src/kernel/SafeAttempt.test.tsx': "import { vi } from 'vitest';\nvi.mock('./other-helper.js');\n",
+  });
+  try {
+    assertBothStacksPass(cleanTmp);
+  } finally {
+    fs.rmSync(cleanTmp, { recursive: true, force: true });
+  }
+
+  const badTmp = makeTempRoot({
+    'apps/server/src/v3-app.ts': "export const boot = (app: { use: (p: string, fn: () => void) => void }) => app.use('*', () => {});\n",
+    'apps/server/src/http-boundary.ts': [
+      'export function checkCsrfRequest(req: Request) {',
+      "  if (new URL(req.url).pathname === '/api/rogue-csrf-hole') return { allowed: true };",
+      "  return req.headers.get('sec-fetch-site') === 'cross-site' ? { allowed: false } : { allowed: true };",
+      '}',
+    ].join('\n'),
+    'apps/server/src/host-blob-erasure.ts': 'export const ERASURE_REGISTERED_TABLES = Object.freeze([]);\n',
+    'apps/server/src/bad-routes.ts': [
+      'import fs from "node:fs";',
+      'export function ensureBadSchema() {}',
+      'async function handleExtra() { ensureBadSchema(); }',
+      'export function mountBadRoutes(app: { get: (p: string, fn: (c: { req: Request }) => unknown) => void; post: (p: string, fn: (c: { req: Request }) => unknown) => void }, k: { resolveActorOpaqueId: () => string; executeCommand: () => void }) {',
+      "  app.post('/api/raw', async (c) => { ensureBadSchema(); fs.copyFileSync('live.db-wal', 'bak'); return c.req.json(); });",
+      "  app.get('/api/mut', () => { k.resolveActorOpaqueId(); k.executeCommand(); return handleExtra(); });",
+      '}',
+    ].join('\n'),
+    'apps/server/src/bad-auth-service.ts': [
+      'export class BadAuthService {',
+      '  async authorizeRun(k: { withSynchronousPersistence: (fn: () => void) => void }) {',
+      '    k.withSynchronousPersistence(() => {});',
+      '  }',
+      '}',
+    ].join('\n'),
+    'apps/web/src/kernel/RogueDraft.ts': [
+      'export function saveRogue(fn: () => void) {',
+      "  window.localStorage.setItem('draft', 'x');",
+      "  window.addEventListener('scroll', fn);",
+      '}',
+    ].join('\n'),
+    'apps/web/src/kernel/LeakyCanvas.tsx': "export const Leaky = () => <canvas data-slot='leak' />;\n",
+    'apps/web/src/kernel/HollowAttempt.test.tsx': [
+      "import { vi } from 'vitest';",
+      "vi.mock('@/kernel/KernelAttemptHost');",
+      "vi.mock('./KernelAttemptWorkspace.tsx');",
+    ].join('\n'),
+  });
+  try {
+    const { nodeRes, goRes } = assertBothStacksReject(badTmp, [
+      /apps\/server\/src\/v3-app\.ts:1:76 \[CSRF_ROUTE_BYPASS\]/,
+      /apps\/server\/src\/http-boundary\.ts:2:37 \[CSRF_ROUTE_BYPASS\].*\/api\/rogue-csrf-hole/,
+      /apps\/server\/src\/host-blob-erasure\.ts:1:1 \[UNREGISTERED_ERASURE_TABLE\]/,
+      /apps\/server\/src\/bad-auth-service\.ts:3:7 \[READ_PATH_SYNC_MUTATION\].*withSynchronousPersistence\(\)/,
+      /apps\/server\/src\/bad-routes\.ts:5:110 \[RAW_BODY_PARSE_BYPASS\].*\.json\(\)/,
+      /apps\/server\/src\/bad-routes\.ts:5:61 \[RAW_DB_COPYFILESYNC\]/,
+      /apps\/server\/src\/bad-routes\.ts:3:32 \[HOT_PATH_SCHEMA_INIT\].*ensureBadSchema\(\)/,
+      /apps\/server\/src\/bad-routes\.ts:5:39 \[HOT_PATH_SCHEMA_INIT\].*ensureBadSchema\(\)/,
+      /apps\/server\/src\/bad-routes\.ts:6:33 \[READ_PATH_SYNC_MUTATION\].*resolveActorOpaqueId\(\)/,
+      /apps\/server\/src\/bad-routes\.ts:6:59 \[READ_PATH_SYNC_MUTATION\].*executeCommand\(\)/,
+      /apps\/web\/src\/kernel\/HollowAttempt\.test\.tsx:2:1 \[HOLLOW_ATTEMPT_MOCK\].*KernelAttemptHost/,
+      /apps\/web\/src\/kernel\/HollowAttempt\.test\.tsx:3:1 \[HOLLOW_ATTEMPT_MOCK\].*KernelAttemptWorkspace/,
+      /apps\/web\/src\/kernel\/LeakyCanvas\.tsx:1:28 \[CANVAS_GPU_LEAK\]/,
+      /apps\/web\/src\/kernel\/RogueDraft\.ts:2:10 \[KERNEL_LOCALSTORAGE_WRITE\]/,
+      /apps\/web\/src\/kernel\/RogueDraft\.ts:3:3 \[DIRECT_WINDOW_SCROLL_LISTENER\]/,
+    ]);
+
+    const normLines = (stderr) => stderr.split('\n').map((l) => l.trim()).filter(Boolean);
+    assert.deepEqual(
+      normLines(goRes.stderr),
+      normLines(nodeRes.stderr),
+      'Go 1.19 oc-guard and Node check-deps must emit byte-identical lines in identical order for all 10 redlines',
+    );
+  } finally {
+    fs.rmSync(badTmp, { recursive: true, force: true });
   }
 });

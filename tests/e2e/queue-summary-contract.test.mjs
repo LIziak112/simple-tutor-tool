@@ -18,8 +18,13 @@ test('queue summary counts waiting, processing and unread independently (cogniti
     mountStudentPortalRoutes({
       app, getDb: () => db, handle: srv.handle, sessionStore: srv.sessionStore, clock,
       readJsonBounded: async () => { throw new Error('No body expected'); },
-      cognitiveStore: srv.cognitiveStore, resolveActorOpaqueId: () => 'test_opaque',
+      cognitiveStore: srv.cognitiveStore,
     });
+    const bound = srv.handle.app.kernel.withSynchronousPersistence(() => ({
+      ok: true,
+      value: srv.handle.app.kernel.engine.ensurePrincipalOpaqueId('class1', 's1').actorOpaqueId,
+    }));
+    const learnerOpaqueId = bound.value;
     const session = srv.sessionStore.createSession({ subjectType: 'student', subjectId: 's1', namespaceId: 'class1', nowIso: clock.nowIso() });
     async function summary() {
       const r = await app.request('/api/student/ai/queue-summary', { headers: { cookie: `tutor_student_session=${session.token}` } });
@@ -29,7 +34,7 @@ test('queue summary counts waiting, processing and unread independently (cogniti
     const states = [['queued', null], ['queued', null], ['running', null], ['completed', null], ['completed', clock.nowIso()], ['failed', null]];
     for (const [i, [status, openedAt]] of states.entries()) {
       const id = `fixture_${i}`;
-      srv.cognitiveStore.saveChatTranscript({ transcriptId: `ai_task_${id}`, namespaceId: 'class1', learnerOpaqueId: 'test_opaque', originErasureSeq: 1, content: { id, status, openedAt }, createdAt: clock.nowIso() });
+      srv.cognitiveStore.saveChatTranscript({ transcriptId: `ai_task_${id}`, namespaceId: 'class1', learnerOpaqueId, originErasureSeq: 1, content: { id, status, openedAt }, createdAt: clock.nowIso() });
     }
     assert.deepEqual(await summary(), { pendingCount: 2, processingCount: 1, unreadReplyCount: 1 });
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }

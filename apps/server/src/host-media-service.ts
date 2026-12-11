@@ -8,6 +8,7 @@ import type { ActorContext, Clock } from '@learning-kernel/core';
 import { resolveActorFromCookies } from '@ownclass/plugins';
 import { mediaUploadResultSchema, type MediaUploadResult } from '@tutor/contract';
 import { registerInitializedSqliteTables } from './host-stagec-kv.js';
+import { parseMultipartBytes, readMultipartFileBytes } from './http-boundary.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 
 export const MEDIA_MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -315,9 +316,7 @@ async function readBoundedMultipartFile(request: Request): Promise<Buffer> {
   const bodyBytes = Buffer.concat(parts);
   let form: FormData;
   try {
-    form = await new Response(new Uint8Array(bodyBytes), {
-      headers: { 'Content-Type': request.headers.get('content-type') ?? '' },
-    }).formData();
+    form = await parseMultipartBytes(bodyBytes, request.headers.get('content-type') ?? '');
   } catch {
     throw new HostMediaError('VALIDATION_ERROR', 'multipart 请求格式无效。', 400);
   }
@@ -329,7 +328,7 @@ async function readBoundedMultipartFile(request: Request): Promise<Buffer> {
   if (file.size > MEDIA_MAX_UPLOAD_BYTES) {
     throw new HostMediaError('MEDIA_TOO_LARGE', '图片不能超过 10 MB。', 413);
   }
-  return Buffer.from(await file.arrayBuffer());
+  return readMultipartFileBytes(file);
 }
 
 export function mountHostMediaRoutes(deps: {

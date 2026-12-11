@@ -5,7 +5,7 @@ import { ATTACHMENT_MAX_UPLOAD_BYTES } from '@tutor/contract';
 import { z } from 'zod';
 import { HostAttachmentError } from './host-attachment-content.js';
 import type { HostAttachmentService } from './host-attachment-service.js';
-import { checkCsrfRequest } from './http-boundary.js';
+import { checkCsrfRequest, parseMultipartBytes, readMultipartFileBytes } from './http-boundary.js';
 import { extractSocketRemoteAddress, isTrustedProxyPeer } from './login-rate-limit.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 
@@ -31,7 +31,7 @@ async function boundedBody(request: Request, limit: number): Promise<Buffer> {
 async function multipart(request: Request): Promise<{ fields: Record<string, string>; name: string; bytes: Buffer }> {
   const bytes = await boundedBody(request, MULTIPART_BODY_LIMIT);
   let form: FormData;
-  try { form = await new Response(new Uint8Array(bytes), { headers: { 'Content-Type': request.headers.get('content-type') ?? '' } }).formData(); }
+  try { form = await parseMultipartBytes(bytes, request.headers.get('content-type') ?? ''); }
   catch { return invalid('multipart 请求格式无效。'); }
   const values = form.getAll('file'); const file = values[0];
   if (values.length !== 1 || file === undefined || typeof file === 'string' || file.size === 0) return invalid('必须上传且只能上传一个非空文件。');
@@ -42,7 +42,7 @@ async function multipart(request: Request): Promise<{ fields: Record<string, str
     if (!['courseId', 'visibility', 'uploadId'].includes(key) || typeof value !== 'string' || value.length > 128 || key in fields) return invalid('附件字段无效或重复。');
     fields[key] = value;
   }
-  return { fields, name: file.name, bytes: Buffer.from(await file.arrayBuffer()) };
+  return { fields, name: file.name, bytes: await readMultipartFileBytes(file) };
 }
 async function jsonBody(request: Request, limit: number): Promise<unknown> {
   if (request.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') throw new HostAttachmentError('VALIDATION_ERROR', '需要 application/json。', 415);

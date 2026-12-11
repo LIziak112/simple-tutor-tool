@@ -35,14 +35,11 @@ import {
 import {
   type CognitiveChatErrorCode,
   type Plane2ClientContext,
-  type ResolvedCognitiveMemory,
   type SaveNodeAnnotationOutcome,
   getCognitiveChatOp,
-  getCognitiveMemoriesOp,
   getNodeAnnotationOp,
   isKernelErrorCode,
   isTransientHttpStatus,
-  overrideCognitiveMemoryOp,
   saveCognitiveChatOp,
   saveNodeAnnotationOp,
 } from './plane2-client-ops.js';
@@ -740,17 +737,6 @@ export class OwnClassKernelClient {
     signal?: AbortSignal,
   ): Promise<Result<SaveNodeAnnotationOutcome>> {
     return saveNodeAnnotationOp(this.plane2Ctx, input, signal);
-  }
-
-  getCognitiveMemories(signal?: AbortSignal): Promise<Result<{ readonly learnerOpaqueId: string; readonly memories: readonly ResolvedCognitiveMemory[] }>> {
-    return getCognitiveMemoriesOp(this.plane2Ctx, signal);
-  }
-
-  overrideCognitiveMemory(
-    input: { readonly memoryId: string; readonly kind: 'user_edit' | 'user_delete_tombstone'; readonly editedContent?: string },
-    signal?: AbortSignal,
-  ): Promise<Result<{ readonly memoryId: string; readonly kind: 'user_edit' | 'user_delete_tombstone' }>> {
-    return overrideCognitiveMemoryOp(this.plane2Ctx, input, signal);
   }
 
   getCognitiveChat(

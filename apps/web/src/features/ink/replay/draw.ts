@@ -275,6 +275,8 @@ export function createAtramentReplayCanvas(
       observer.disconnect();
       resetOrdered();
       atrament.destroy();
+      canvas.width = 0;
+      canvas.height = 0;
       releaseCanvasGpuMemory(canvas);
       canvas.remove();
     },

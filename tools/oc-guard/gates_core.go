@@ -471,7 +471,7 @@ func isForbiddenSharedContractImportGo(fromRel, spec string) bool {
 		return false
 	}
 	resolved := resolveRelativeRelPath(fromRel, spec)
-	if hasPrefixSegment(resolved, "apps") || hasPrefixSegment(resolved, "extensions") {
+	if hasPrefixSegment(resolved, "apps") {
 		return true
 	}
 	if strings.HasPrefix(resolved, "packages/") {
@@ -811,34 +811,6 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 		return ""
 	})
 
-	checkDir("extensions", "Coordinate sibling extensions through @ownclass/workspace-shell host surfaces instead of direct peer imports.", func(relFile, spec string) string {
-		parts := strings.Split(relFile, "/")
-		if len(parts) < 2 {
-			return ""
-		}
-		ownExt := parts[1]
-		var peer string
-		if strings.HasPrefix(spec, ".") {
-			resolved := resolveRelativeRelPath(relFile, spec)
-			rParts := strings.Split(resolved, "/")
-			if len(rParts) >= 2 && rParts[0] == "extensions" && rParts[1] != "" && rParts[1] != ownExt {
-				peer = rParts[1]
-			}
-		} else if idx := strings.Index(spec, "extensions/"); idx >= 0 {
-			rest := spec[idx+len("extensions/"):]
-			if slash := strings.IndexByte(rest, '/'); slash > 0 {
-				rest = rest[:slash]
-			}
-			if rest != "" && rest != ownExt {
-				peer = rest
-			}
-		}
-		if peer != "" {
-			return fmt.Sprintf("extension %q must not cross-import sibling extension %q", ownExt, peer)
-		}
-		return ""
-	})
-
 	checkDir("packages/cognitive-core/src", "Route Plane 2 <-> Plane 1 calls strictly through Guard / AgentKernelBridge contracts.", func(_ string, spec string) string {
 		if strings.HasPrefix(spec, "@learning-kernel/runtime") ||
 			strings.Contains(spec, "kernel-runtime") ||
@@ -867,8 +839,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 
 	for _, rec := range depsFiles {
 		if !strings.HasPrefix(rec.RelPath, "apps/") &&
-			!strings.HasPrefix(rec.RelPath, "packages/") &&
-			!strings.HasPrefix(rec.RelPath, "extensions/") {
+			!strings.HasPrefix(rec.RelPath, "packages/") {
 			continue
 		}
 		base := path.Base(rec.RelPath)
@@ -891,11 +862,16 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 	}
 
 	var hygieneViolations []string
+	var redlineViolations []string
 	var hygieneWg sync.WaitGroup
-	hygieneWg.Add(1)
+	hygieneWg.Add(2)
 	go func() {
 		defer hygieneWg.Done()
 		hygieneViolations = runHygieneGates(snap)
+	}()
+	go func() {
+		defer hygieneWg.Done()
+		redlineViolations = runStructuralRedlines(snap)
 	}()
 
 	cycleRootSet := make(map[string]bool)
@@ -964,6 +940,7 @@ func runDepsGate(snap *RepoSnapshot) GateResult {
 
 	hygieneWg.Wait()
 	violations = append(violations, hygieneViolations...)
+	violations = append(violations, redlineViolations...)
 
 	if len(violations) > 0 {
 		lines := make([]string, 0, len(violations)+1)

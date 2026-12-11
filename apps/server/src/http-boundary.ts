@@ -224,6 +224,26 @@ export async function parseJsonBody<T>(
   return { ok: true, data: parsed.data };
 }
 
+export async function parseMultipartBytes(
+  bodyBytes: Uint8Array | Buffer,
+  contentType: string,
+): Promise<FormData> {
+  return new Response(new Uint8Array(bodyBytes), {
+    headers: { 'Content-Type': contentType },
+  }).formData();
+}
+
+export async function readMultipartFileBytes(file: Blob): Promise<Buffer> {
+  return Buffer.from(await file.arrayBuffer());
+}
+
+export const CSRF_EXEMPT_PATHS = Object.freeze([
+  '/mcp',
+  '/mcp/student',
+  '/mcp/personal',
+  '/api/teacher/backup/ops-snapshot',
+] as const);
+
 function normalizeHttpOrigin(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed === 'null') return null;

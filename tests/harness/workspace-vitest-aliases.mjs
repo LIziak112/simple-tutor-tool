@@ -18,9 +18,6 @@ export const WEB_EXTRA_ENTRIES = Object.freeze([
   ['^@ownclass/workspace-shell/core$', 'packages/workspace-shell/src/core/index.ts'],
   ['^@ownclass/workspace-shell$', 'packages/workspace-shell/src/index.ts'],
   ['^@ownclass/ink-kit$', 'packages/kits/ink-kit/src/index.ts'],
-  ['^@ownclass/ext-handwriting$', 'extensions/handwriting/src/index.ts'],
-  ['^@ownclass/ext-annotation$', 'extensions/annotation/src/index.ts'],
-  ['^@ownclass/ext-scratchpad$', 'extensions/scratchpad/src/index.ts'],
 ]);
 
 /**

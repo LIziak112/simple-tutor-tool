@@ -15,8 +15,6 @@ ENV NODE_ENV=production HOST=0.0.0.0 PORT=8787 OWNCLASS_DATA_DIR=/app/data
 COPY --from=build /repo/package.json /app/package.json
 COPY --from=build /repo/node_modules /app/node_modules
 COPY --from=build /repo/packages /app/packages
-COPY --from=build /repo/extensions /app/extensions
-COPY --from=build /repo/apps/authoring-studio /app/apps/authoring-studio
 COPY --from=build /repo/apps/server/package.json /app/apps/server/package.json
 COPY --from=build /repo/apps/server/dist /app/apps/server/dist
 COPY --from=build /repo/apps/web/package.json /app/apps/web/package.json

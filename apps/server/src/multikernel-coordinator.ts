@@ -580,47 +580,6 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
     });
   });
 
-  deps.app.post('/api/v3/authority/replica-grant', async (c) => {
-    const auth = deps.resolvePortalAndActor(c);
-    if (!auth.ok || !deps.isSystemAdmin(auth.actor)) {
-      return c.json(
-        { ok: false, error: { code: 'UNAUTHORIZED', message: 'Admin privileges required for replica grant.', retryable: false } },
-        403,
-      );
-    }
-    const body = await deps.readJsonBounded(c.req.raw);
-    if (!body.ok) {
-      return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } }, body.status);
-    }
-    const learnerOpaqueId = body.data['learnerOpaqueId'];
-    const participantId = body.data['participantId'];
-    const rawGenerationSeq = body.data['generationSeq'] ?? 1;
-    const runIdRaw = body.data['runId'];
-    if (
-      !isValidKernelId(learnerOpaqueId) ||
-      !isValidKernelId(participantId) ||
-      typeof rawGenerationSeq !== 'number' ||
-      !Number.isInteger(rawGenerationSeq) ||
-      rawGenerationSeq < 0 ||
-      (runIdRaw !== undefined && !isValidKernelId(runIdRaw))
-    ) {
-      return c.json(
-        { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid replica grant parameters.', retryable: false } },
-        400,
-      );
-    }
-    const generationSeq = rawGenerationSeq;
-    const grant = authorityStore.grantReplicaAccess({
-      namespaceId: auth.actor.namespaceId,
-      ...(typeof runIdRaw === 'string' ? { runId: runIdRaw as RunId } : {}),
-      learnerOpaqueId: learnerOpaqueId as ActorOpaqueId,
-      generationSeq,
-      participantId,
-      nowMs: nowMs(),
-    });
-    return c.json({ ok: grant.granted, value: grant }, grant.granted ? 200 : 409);
-  });
-
   deps.app.post('/api/v3/authority/erasure', async (c) => {
     const auth = deps.resolvePortalAndActor(c);
     if (!auth.ok || !deps.isSystemAdmin(auth.actor)) {

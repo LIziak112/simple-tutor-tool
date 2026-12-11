@@ -39,12 +39,8 @@ export const TYPECHECK_TARGETS = [
   { id: 'annotation-store', tsconfig: 'packages/annotation-store/tsconfig.json', outDir: 'packages/annotation-store/dist', deps: ['kernel-core', 'authority-store'] },
   { id: 'kernel-runtime', tsconfig: 'packages/kernel-runtime/tsconfig.json', outDir: 'packages/kernel-runtime/dist', deps: ['kernel-core'] },
   { id: 'authority-store', tsconfig: 'packages/authority-store/tsconfig.json', outDir: 'packages/authority-store/dist', deps: ['kernel-core'] },
-  { id: 'ext:scratchpad', tsconfig: 'extensions/scratchpad/tsconfig.json', outDir: 'extensions/scratchpad/dist', deps: ['ink-kit', 'workspace-shell'] },
-  { id: 'ext:handwriting', tsconfig: 'extensions/handwriting/tsconfig.json', outDir: 'extensions/handwriting/dist', deps: ['ink-kit', 'workspace-shell'] },
-  { id: 'ext:annotation', tsconfig: 'extensions/annotation/tsconfig.json', outDir: 'extensions/annotation/dist', deps: ['ink-kit', 'workspace-shell'] },
   { id: 'kernel-core', tsconfig: 'packages/kernel-core/tsconfig.typecheck.json', outDir: 'packages/kernel-core/dist', scope: 'kernel-core', deps: [] },
   { id: 'ink-kit', tsconfig: 'packages/kits/ink-kit/tsconfig.json', outDir: 'packages/kits/ink-kit/dist', deps: [] },
-  { id: 'authoring-studio', tsconfig: 'apps/authoring-studio/tsconfig.json', outDir: 'apps/authoring-studio/dist', deps: ['kernel-core', 'ink-kit'] },
 ];
 
 const DEFAULT_BY_ID = new Map(TYPECHECK_TARGETS.map((t) => [t.id, t]));

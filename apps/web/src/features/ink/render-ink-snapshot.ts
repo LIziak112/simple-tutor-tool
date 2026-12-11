@@ -127,6 +127,8 @@ async function renderWhiteInkPage(
     }
     return blob;
   } finally {
+    canvas.width = 0;
+    canvas.height = 0;
     canvas.remove();
   }
 }

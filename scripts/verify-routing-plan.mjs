@@ -26,7 +26,6 @@ const ROOT_INFRA_FILES = new Set(['package.json', 'package-lock.json', 'tsconfig
 export const BROWSER_IMPACT_GLOBS = [
   'apps/web/src/features/ink/**',
   'packages/kits/ink-kit/**',
-  'extensions/**',
   'apps/server/src/{start,production-web}.ts',
   'tests/e2e/browser-ink-canvas.test.mjs',
   'tests/e2e/production-web-serving.test.mjs',
@@ -80,7 +79,6 @@ export const WEB_ALLOWED_PACKAGE_PREFIXES = [
   'packages/ownclass-web-sdk',
   'packages/workspace-shell',
   'packages/kits',
-  'extensions',
 ];
 
 export const toPosix = (p) => p.replace(/\\/g, '/').replace(/^\.\//, '');

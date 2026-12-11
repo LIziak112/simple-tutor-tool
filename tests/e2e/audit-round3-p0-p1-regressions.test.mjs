@@ -88,19 +88,6 @@ test('Round 3 Audit Security Regressions: P0-1 composite PK IDOR, P0-2 2nd-erasu
     const s1Read = await (await srv.app.request('/api/v3/cognitive/chats/shared_id', { method: 'GET', headers: s1 })).json();
     assert.equal(s1Read.value.content.secret, 'victim_data');
 
-    // Cross-tenant ITT trace & assignment isolation
-    assert.equal((await srv.app.request('/api/v3/cognitive/experiments/exp_shared/assign', { method: 'POST', headers: tDefault, body: JSON.stringify({ assignmentUnitId: 'u1', learnerOpaqueId: 'opq_a', variantGroup: 'control', policyVersion: 'v1' }) })).status, 200);
-    assert.equal((await srv.app.request('/api/v3/cognitive/experiments/exp_shared/assign', { method: 'POST', headers: tTenantB, body: JSON.stringify({ assignmentUnitId: 'u1', learnerOpaqueId: 'opq_b', variantGroup: 'canary', policyVersion: 'v1' }) })).status, 200);
-    assert.equal((await srv.app.request('/api/v3/cognitive/experiments/exp_shared/traces', { method: 'POST', headers: tDefault, body: JSON.stringify({ traceId: 'tr_shared', assignmentUnitId: 'u1', learnerOpaqueId: 'opq_a', outcomeScore: 0.9 }) })).status, 200);
-    assert.equal((await srv.app.request('/api/v3/cognitive/experiments/exp_shared/traces', { method: 'POST', headers: tTenantB, body: JSON.stringify({ traceId: 'tr_shared', assignmentUnitId: 'u1', learnerOpaqueId: 'opq_b', outcomeScore: 0.1 }) })).status, 200);
-
-    const ittA = await (await srv.app.request('/api/v3/cognitive/experiments/exp_shared/itt', { method: 'GET', headers: tDefault })).json();
-    const ittB = await (await srv.app.request('/api/v3/cognitive/experiments/exp_shared/itt', { method: 'GET', headers: tTenantB })).json();
-    assert.equal(ittA.value.totalAssigned, 1);
-    assert.equal(ittA.value.totalStartedTraces, 1);
-    assert.equal(ittB.value.totalAssigned, 1);
-    assert.equal(ittB.value.totalStartedTraces, 1);
-
     // === P0-2 & P1-2: 2nd Erasure Zombie Resurrection Blocked + Post-Erasure Fresh Run Preserved + PurgeAck ===
     const startRun = async (headers, opId) => {
       const r = await srv.app.request('/api/kernel/runs', {
@@ -145,7 +132,7 @@ test('Round 3 Audit Security Regressions: P0-1 composite PK IDOR, P0-2 2nd-erasu
     });
     assert.equal(e1.status, 200);
     assert.equal((await e1.json()).tombstone.erasedThroughSeq, 1);
-    assert.equal((await srv.app.request('/api/v3/cognitive/memories', { headers: s1 })).status, 401);
+    assert.equal((await srv.app.request('/api/v3/cognitive/chats/probe_tx', { headers: s1 })).status, 401);
 
     // Verify P1-2 PurgeAck converged immediately
     const e1Status = await (await srv.app.request('/api/v3/authority/erasure/erase_s1_p02', { method: 'GET', headers: tDefault })).json();
@@ -158,7 +145,7 @@ test('Round 3 Audit Security Regressions: P0-1 composite PK IDOR, P0-2 2nd-erasu
       body: JSON.stringify({ eraseOpId: 'erase_s2_p02', scope: { scope: 'subject', learnerOpaqueId: r2.learnerOpaqueId } }),
     });
     assert.equal(e2.status, 200);
-    assert.equal((await srv.app.request('/api/v3/cognitive/memories', { headers: s2 })).status, 401);
+    assert.equal((await srv.app.request('/api/v3/cognitive/chats/probe_tx', { headers: s2 })).status, 401);
 
     // Restore old backup -> s1's old r1 MUST NOT resurrect even though global latestSeq (2) > s1.erasedThroughSeq (1)!
     const restoreForm = new FormData();
@@ -170,7 +157,7 @@ test('Round 3 Audit Security Regressions: P0-1 composite PK IDOR, P0-2 2nd-erasu
     Object.assign(sTenantB, mkHeaders('student', 's3_tenant_b', 'tenant_b'));
     Object.assign(sPreRun, mkHeaders('student', 's_prerun_user', 'default'));
     for (const [headers, run] of [[s1, r1], [s2, r2]]) {
-      assert.equal((await srv.app.request('/api/v3/cognitive/memories', { headers })).status, 401);
+      assert.equal((await srv.app.request('/api/v3/cognitive/chats/probe_tx', { headers })).status, 401);
       assert.equal(srv.handle.app.kernel.engine.getRunAnchor(run.runId), undefined);
       assert.equal(srv.cognitiveStore.queryResolvedMemories('default', run.learnerOpaqueId).length, 0);
       assert.equal(srv.cognitiveStore.getChatTranscript('default', run.learnerOpaqueId, 'shared_id'), null);
@@ -186,8 +173,9 @@ test('Round 3 Audit Security Regressions: P0-1 composite PK IDOR, P0-2 2nd-erasu
     assert.notEqual(r1Fresh.learnerOpaqueId, r1.learnerOpaqueId);
     assert.equal(srv.authorityStore.getRunOriginErasureSeq(r1Fresh.runId), 3);
     await submitRun(s1Fresh, r1Fresh.runId, 'op_p02_sub1_fresh', 'fresh_s1');
-    const s1MemFresh = await (await srv.app.request('/api/v3/cognitive/memories', { method: 'GET', headers: s1Fresh })).json();
-    assert.equal(s1MemFresh.value.memories.length, 1);
+    assert.equal((await srv.app.request('/api/v3/cognitive/chats/probe_tx', { method: 'POST', headers: s1Fresh, body: JSON.stringify({ content: { fresh: true } }) })).status, 200);
+    const s1ChatFresh = await (await srv.app.request('/api/v3/cognitive/chats/probe_tx', { method: 'GET', headers: s1Fresh })).json();
+    assert.equal(s1ChatFresh.value.content.fresh, true);
 
     // === P0-3: Pre-Run Student AI Task Keeps Exact Kernel A5 opaqueId & Purges Cleanly ===
     const preAi = await srv.app.request('/api/student/ai/companion-tasks', {
@@ -208,18 +196,6 @@ test('Round 3 Audit Security Regressions: P0-1 composite PK IDOR, P0-2 2nd-erasu
     })).status, 200);
     assert.equal((await srv.app.request('/api/student/ai/companion-tasks', { headers: sPreRun })).status, 401);
     assert.equal(srv.cognitiveStore.listChatTranscriptRecords('default', preRunObj.learnerOpaqueId, 'ai_task_').length, 0);
-
-    // === P1-1: Media Pin Cross-Tenant Isolation ===
-    assert.equal((await srv.app.request('/api/v3/cognitive/media/pin', {
-      method: 'POST',
-      headers: s1Fresh,
-      body: JSON.stringify({ artifactId: 'art_secret', revision: 1, runId: r1Fresh.runId, contentHash: 'sha256:jcs-v1:secret1' }),
-    })).status, 200);
-    // Student without authorized runId gets 403
-    assert.equal((await srv.app.request('/api/v3/cognitive/media/pins/art_secret/1', { method: 'GET', headers: sTenantB })).status, 403);
-    // Cross-tenant teacher gets count 0 (zero leakage)
-    const pinTenantB = await (await srv.app.request('/api/v3/cognitive/media/pins/art_secret/1', { method: 'GET', headers: tTenantB })).json();
-    assert.equal(pinTenantB.value.count, 0);
 
     // === P1-4: Reserved ai_task_ Prefix Blocked + >50 Tasks Queue Summary Accurate ===
     assert.equal((await srv.app.request('/api/v3/cognitive/chats/ai_task_forged', {

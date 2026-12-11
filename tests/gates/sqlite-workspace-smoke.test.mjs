@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { createOwnClassV3Server } from '../../apps/server/dist/v3-app.js';
+import { authorityStorePathForDatabase } from '../../apps/server/dist/multikernel-coordinator.js';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
+const require = createRequire(import.meta.url);
+const Database = require('better-sqlite3');
+
 const checkDatabase = String.raw`
   import assert from 'node:assert/strict';
   import { realpathSync } from 'node:fs';
@@ -55,4 +61,33 @@ test('226-SQLITE: workspace adapter writes, closes, and reopens the same file in
     t.diagnostic(result.stdout.trim());
     assert.equal(readFileSync(path).toString('ascii', 0, 16), 'SQLite format 3\0');
   }
+});
+
+test('PR-10 Redline 3 runtime proof: createOwnClassV3Server maintains exactly 1 open connection to authority.db', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ownclass-authority-single-conn-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const databasePath = join(dir, 'ownclass.db');
+  const authorityDbPath = authorityStorePathForDatabase(databasePath);
+
+  const server = createOwnClassV3Server({
+    databasePath,
+    blobDir: join(dir, 'blobs'),
+    backupDir: join(dir, 'backups'),
+    adminPrincipalIds: ['teacher_admin'],
+  });
+  try {
+    assert.equal(server.authorityStore.dbPath, authorityDbPath);
+    assert.equal(
+      Database.countOpenConnections(authorityDbPath),
+      1,
+      'createOwnClassV3Server must hold exactly 1 open SQLite connection to authority.db',
+    );
+  } finally {
+    server.close();
+  }
+  assert.equal(
+    Database.countOpenConnections(authorityDbPath),
+    0,
+    'closing V3 server must release the single authority.db connection',
+  );
 });

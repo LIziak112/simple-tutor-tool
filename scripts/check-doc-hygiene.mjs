@@ -48,7 +48,7 @@ function collectAllWorkspaceScripts(root) {
     return { hasRootPkg: false, rootScripts, wsScripts };
   }
 
-  for (const wsBase of ['packages', 'packages/kits', 'apps', 'extensions']) {
+  for (const wsBase of ['packages', 'packages/kits', 'apps']) {
     const absBase = path.join(root, wsBase);
     if (!fs.existsSync(absBase)) continue;
     for (const entry of fs.readdirSync(absBase, { withFileTypes: true })) {

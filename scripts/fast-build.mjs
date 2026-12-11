@@ -7,7 +7,7 @@
  * - 启用 `--incremental` 并将 `.tsbuildinfo` 与输入输出摘要统一存放于已 gitignore 的 `dist/.tsbuildinfo/`。
  * - 基于源码、配置、全量祖先包 `.d.ts` 与本包 `dist/` 产物的 SHA-256 双向摘要校验：
  *   无改动或上游 `.d.ts` 未变时毫秒级精准跳过 V8 冷启动；一旦任意输入或产物变动则走 `tsc --incremental` 真实重编。
- * - 支持 `--clean` 彻底清理全部 17 个包的 `dist/` 与增量缓存执行冷构建。
+ * - 支持 `--clean` 彻底清理全部 13 个包的 `dist/` 与增量缓存执行冷构建。
  */
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -25,7 +25,7 @@ const SERVER_DEPS = [
   'ownclass-plugins', 'authority-store', 'annotation-store', 'cognitive-core',
 ];
 
-// 按关键路径优先级排列的全部 17 个构建目标与真实跨包依赖拓扑
+// 按关键路径优先级排列的全部 13 个构建目标与真实跨包依赖拓扑
 export const BUILD_TARGETS = [
   { id: 'contract', tsconfig: 'packages/contract/tsconfig.json', outDir: 'packages/contract/dist', deps: [] },
   { id: 'kernel-core', tsconfig: 'packages/kernel-core/tsconfig.json', outDir: 'packages/kernel-core/dist', deps: [] },
@@ -40,10 +40,6 @@ export const BUILD_TARGETS = [
   { id: 'annotation-store', tsconfig: 'packages/annotation-store/tsconfig.json', outDir: 'packages/annotation-store/dist', deps: ['kernel-core', 'authority-store'] },
   { id: 'server', tsconfig: 'apps/server/tsconfig.json', outDir: 'apps/server/dist', deps: SERVER_DEPS },
   { id: 'ownclass-web-sdk', tsconfig: 'packages/ownclass-web-sdk/tsconfig.json', outDir: 'packages/ownclass-web-sdk/dist', deps: ['kernel-core', 'contract'] },
-  { id: 'ext:handwriting', tsconfig: 'extensions/handwriting/tsconfig.json', outDir: 'extensions/handwriting/dist', deps: ['ink-kit', 'workspace-shell'] },
-  { id: 'ext:annotation', tsconfig: 'extensions/annotation/tsconfig.json', outDir: 'extensions/annotation/dist', deps: ['ink-kit', 'workspace-shell'] },
-  { id: 'ext:scratchpad', tsconfig: 'extensions/scratchpad/tsconfig.json', outDir: 'extensions/scratchpad/dist', deps: ['ink-kit', 'workspace-shell'] },
-  { id: 'authoring-studio', tsconfig: 'apps/authoring-studio/tsconfig.json', outDir: 'apps/authoring-studio/dist', deps: ['kernel-core', 'ink-kit'] },
 ];
 
 export function validateBuildGraph(targets) {

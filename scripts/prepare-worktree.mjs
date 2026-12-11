@@ -157,7 +157,7 @@ export function parseWorktreeArgs(argv) {
 
 function discoverWorkspaceNodeModuleDirs(sourceRoot) {
   const relDirs = ['.'];
-  for (const pat of ['packages/*', 'packages/kits/*', 'apps/*', 'extensions/*']) {
+  for (const pat of ['packages/*', 'packages/kits/*', 'apps/*']) {
     for (const hit of fs.globSync(pat, { cwd: sourceRoot, exclude: (n) => n === 'node_modules' || n === 'dist' })) {
       const norm = hit.replace(/\\/g, '/');
       if (fs.existsSync(path.join(sourceRoot, norm, 'package.json'))) relDirs.push(norm);
