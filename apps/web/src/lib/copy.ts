@@ -1,10 +1,9 @@
 /**
- * 剪贴板复制降级工具 + 全站人话化微文案字典（UI v11 Wave 4 收官基准）。
+ * 剪贴板复制降级工具 + 全站人话化微文案字典（UI v11 Wave 4 收官基准 + PR-9 防误触护栏）。
  *
  * 1. `copyText` / `copyPngBlobToClipboard`：在非 HTTPS 内网 / IP 部署环境下提供诚实降级；
  * 2. `UI_COPY`：集中收口四端门户（学生 / 教师 / 个人学习 / 系统管理）核心微文案，
- *    将底层工程术语（Plane 1/2/3、cognitive.db、幂等、投影、旁路追问、墓碑、CAS、回执等）
- *    统一转化为师生自然易懂的教学语言；协议级参数仅保留在可折叠排障详情内。
+ *    将底层工程术语统一转化为师生自然易懂的教学语言；协议级参数仅保留在可折叠排障详情内。
  */
 
 export const UI_COPY = {
@@ -63,6 +62,46 @@ export const UI_COPY = {
     feedbackLockedHint: "本卷已有题目提交，反馈节奏已固定；仍可随时切换单题或列表布局。",
     inkSurfaceNote: "深色外观下手写演算区自动保持柔和护眼纸底",
   },
+  attemptGuards: {
+    submitConfirmTitle: "交卷前请确认",
+    returnToCheckAction: "返回检查",
+    confirmSubmitAction: "确认交卷",
+    submittingAction: "正在交卷…",
+    submitButtonLabel: "交卷",
+    unansweredCountPrefix: "还有 ",
+    unansweredCountSuffix: " 道题未作答。",
+    submitFailureFallback: "交卷请求失败，请重试。",
+    draftFlushRequiredError: "请先填写答案或完成草稿保存后再交卷。",
+    questionUpdatedInvalidatedError:
+      "题目内容已更新，旧版待交记录已失效，请确认当前答案后重新提交。",
+  },
+  blockBoundary: {
+    degradedTitle: "该内容块显示异常",
+    degradedHint:
+      "当前题块排版出现异常，已自动隔离保护；试卷其余题目可继续正常作答。",
+    retryAction: "重试显示",
+  },
+  memoGuards: {
+    deleteConfirmHint: "确认删除这条随笔吗？删除后不可恢复。",
+    confirmDeleteAction: "确认删除",
+    cancelDeleteAction: "取消",
+    discardInkTitle: "手写随笔尚未保存",
+    discardInkHint: "现在关闭将丢失当前纸面上的手写笔迹，确认放弃吗？",
+    confirmDiscardInkAction: "放弃手写",
+    continueWritingAction: "继续书写",
+  },
+  studentLinkGuards: {
+    dailyActionsGroupLabel: "日常教学操作",
+    highRiskGroupLabel: "凭据重置操作",
+    resetLinkButton: "重置链接",
+    confirmResetTitlePrefix: "确认重置「",
+    confirmResetTitleSuffix: "」的专属链接？",
+    confirmResetWarning:
+      "重置后，学生平板或浏览器中原先收藏的专属登录链接将立即失效，需将新生成的链接重新发送给学生。",
+    confirmResetAction: "确认重置链接",
+    cancelResetAction: "取消",
+    resetSuccessDescription: "旧链接已立即失效，请把新链接发给学生（也可直接复制）。",
+  },
   aiCompanion: {
     cognitiveCenterTitle: "AI 伴学与学习记忆",
     cognitiveCenterSubtitle:
@@ -111,6 +150,27 @@ export const UI_COPY = {
   },
 } as const;
 
+export function formatAttemptSubmitConfirmSummary(
+  unansweredCount: number,
+): string | null {
+  if (unansweredCount <= 0) return null;
+  return `${UI_COPY.attemptGuards.unansweredCountPrefix}${unansweredCount}${UI_COPY.attemptGuards.unansweredCountSuffix}`;
+}
+
+export function formatAttemptSubmitConfirmDetail(
+  unansweredQuestionNos: readonly number[],
+  flaggedQuestionNos: readonly number[],
+): string {
+  const parts: string[] = [];
+  if (unansweredQuestionNos.length > 0) {
+    parts.push(`第 ${unansweredQuestionNos.join("、")} 题尚未作答`);
+  }
+  if (flaggedQuestionNos.length > 0) {
+    parts.push(`第 ${flaggedQuestionNos.join("、")} 题标为待检查`);
+  }
+  return `${parts.join("，")}，确认现在交卷吗？`;
+}
+
 /** 禁止直接裸露给普通师生的底层工程黑话正则表（供测试门禁自动巡检） */
 export const FORBIDDEN_UI_JARGON_PATTERNS: readonly RegExp[] = [
   /Plane\s*[123]/i,
@@ -150,7 +210,6 @@ export async function copyText(text: string): Promise<boolean> {
     const textarea = document.createElement("textarea");
     textarea.value = text;
     textarea.setAttribute("readonly", "");
-    // 移出视口且透明，避免页面闪烁/滚动跳动
     textarea.style.position = "fixed";
     textarea.style.top = "-9999px";
     textarea.style.opacity = "0";

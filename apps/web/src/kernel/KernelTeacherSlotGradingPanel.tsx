@@ -1,5 +1,7 @@
-import type {
-  DeliveryId, FactId, NodeId, ObjectiveId, OperationId, ProjectedNodeView, ProjectedView, RunId, SlotId, VerdictOutcome, VerdictTarget,
+import {
+  KERNEL_ID_PATTERN,
+  type DeliveryId, type FactId, type NodeId, type ObjectiveId, type OperationId,
+  type ProjectedNodeView, type ProjectedView, type RunId, type SlotId, type VerdictOutcome, type VerdictTarget,
 } from '@learning-kernel/core';
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
 import type { TeacherAttemptDetailData } from '@tutor/contract';
@@ -58,6 +60,47 @@ function parseVerdictOutcome(raw: unknown): VerdictOutcome | null {
   return parsed.success ? parsed.data : null;
 }
 
+export function teacherGradingOpStorageKey(runId: RunId): string {
+  return `ownclass:teacher-grading-ops:v1:${runId}`;
+}
+
+export function readPersistedTeacherOpIds(runId: RunId): Map<string, OperationId> {
+  const out = new Map<string, OperationId>();
+  if (typeof window === 'undefined') return out;
+  try {
+    const raw = window.sessionStorage.getItem(teacherGradingOpStorageKey(runId));
+    if (!raw) return out;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObj(parsed)) return out;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string' && v.length > 0 && v.length <= 128 && KERNEL_ID_PATTERN.test(v)) {
+        out.set(k, v as OperationId);
+      }
+    }
+  } catch {
+    // Ignore restricted/corrupted storage
+  }
+  return out;
+}
+
+export function writePersistedTeacherOpIds(runId: RunId, map: ReadonlyMap<string, OperationId>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const storageKey = teacherGradingOpStorageKey(runId);
+    if (map.size === 0) {
+      window.sessionStorage.removeItem(storageKey);
+      return;
+    }
+    const serialized: Record<string, string> = {};
+    for (const [k, v] of map.entries()) {
+      serialized[k] = v;
+    }
+    window.sessionStorage.setItem(storageKey, JSON.stringify(serialized));
+  } catch {
+    // Ignore QuotaExceededError / private mode
+  }
+}
+
 export function makeTeacherOpId(prefix: string): OperationId {
   const rand = typeof crypto !== 'undefined' && 'randomUUID' in crypto
     ? crypto.randomUUID()
@@ -99,13 +142,6 @@ export function parseTeacherReviewMap(raw: unknown): Readonly<Record<string, Slo
   return out;
 }
 
-/**
- * 从受门卫保护的实时 `nodeView` 派生槽位人工批改台账：
- * - 标准教师端（`nodeView.feedback?.unitVerdicts !== undefined`）：判分结果、评语与栈顶 CAS 始终从 `unitVerdicts` 实时派生，
- *   解除静态 `parsedTeacherReview` 的无条件遮蔽；`receiptMeta` / `fromBootstrap` 仅用于补全多层 `append_only` 历史 `factId` 与 `defaultUnitId`。
- * - 个人管理端（`nodeView.feedback?.unitVerdicts === undefined`）：`outcome` 始终从 `nodeView.feedback?.verdictFields?.outcome ?? null` 读取，
- *   仅在 `outcome` 非空时从 `receiptMeta ?? fromBootstrap` 恢复撤回凭据与评语。
- */
 export function resolveInitialSlotLedger(
   slotId: SlotId,
   deliveryId: DeliveryId | undefined,
@@ -238,14 +274,18 @@ export async function revokeSlotManualLedger(opts: {
   readonly currentLedger: SlotManualLedgerState;
   readonly initialView: ProjectedView | null;
   readonly isCurrentRun: () => boolean;
-  readonly onStepView: (view: ProjectedView) => void;
+  readonly onStepView: (view: ProjectedView) => boolean;
   readonly pendingOpIds?: Map<string, OperationId> | undefined;
+  readonly onPersistPendingOpIds?: (() => void) | undefined;
 }): Promise<
   | { readonly ok: true; readonly clearedMeta: SlotReceiptMeta }
   | { readonly ok: false; readonly message: string; readonly partialMeta: SlotReceiptMeta }
   | { readonly aborted: true }
 > {
-  const { client, runId, nodeId, slotId, deliveryId, currentLedger, isCurrentRun, onStepView, pendingOpIds } = opts;
+  const {
+    client, runId, nodeId, slotId, deliveryId, currentLedger,
+    isCurrentRun, onStepView, pendingOpIds, onPersistPendingOpIds,
+  } = opts;
   let latestView = opts.initialView;
   const seenRevoked = new Set<string>();
   const remaining = currentLedger.manualTargets.map((g) => ({ ...g, activeManualFactIds: [...g.activeManualFactIds] }));
@@ -256,7 +296,14 @@ export async function revokeSlotManualLedger(opts: {
     if (existing) return existing;
     const created = makeTeacherOpId('revoke');
     pendingOpIds?.set(opKey, created);
+    onPersistPendingOpIds?.();
     return created;
+  };
+
+  const clearRevokeOpId = (opKey: string) => {
+    if (pendingOpIds?.delete(opKey)) {
+      onPersistPendingOpIds?.();
+    }
   };
 
   for (let gi = remaining.length - 1; gi >= 0; gi -= 1) {
@@ -271,20 +318,24 @@ export async function revokeSlotManualLedger(opts: {
       });
       if (!isCurrentRun()) return { aborted: true };
       if (!res.ok) {
+        if (!res.error.retryable && res.error.code !== 'CAPABILITY_UNAVAILABLE') {
+          clearRevokeOpId(opKey);
+        }
         return {
           ok: false,
           message: res.error.message,
           partialMeta: { manualTargets: remaining.filter((g) => g.activeManualFactIds.length > 0), rationale: currentLedger.rationale },
         };
       }
-      pendingOpIds?.delete(opKey);
+      clearRevokeOpId(opKey);
       seenRevoked.add(factId);
       group.activeManualFactIds.splice(fi, 1);
       const receipt = extractVerdictReceipt(res.value.fact);
       cursorCas = receipt ? receipt.casRevision : cursorCas + 1;
       group.latestCasRevision = cursorCas;
-      latestView = res.value.view;
-      onStepView(latestView);
+      if (onStepView(res.value.view)) {
+        latestView = res.value.view;
+      }
     }
   }
 
@@ -303,12 +354,16 @@ export async function revokeSlotManualLedger(opts: {
     });
     if (!isCurrentRun()) return { aborted: true };
     if (!res.ok) {
+      if (!res.error.retryable && res.error.code !== 'CAPABILITY_UNAVAILABLE') {
+        clearRevokeOpId(opKey);
+      }
       return { ok: false, message: res.error.message, partialMeta: { manualTargets: [], rationale: currentLedger.rationale } };
     }
-    pendingOpIds?.delete(opKey);
+    clearRevokeOpId(opKey);
     seenRevoked.add(residual.winningFactId);
-    latestView = res.value.view;
-    onStepView(latestView);
+    if (onStepView(res.value.view)) {
+      latestView = res.value.view;
+    }
   }
 
   return { ok: true, clearedMeta: { manualTargets: [], rationale: null } };

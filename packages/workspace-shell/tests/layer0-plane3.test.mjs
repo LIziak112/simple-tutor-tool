@@ -12,6 +12,7 @@ import {
   reduceActivation,
   isFreezeTokenValidForCommit,
   evaluateProjectionAcceptance,
+  isComponentWiseMonotonicRevision,
   selectSubmissionPlan,
   validateDraftWithApprovedCodec,
 } from '../dist/core/index.js';
@@ -283,4 +284,45 @@ test('P1-2 & P2-2 regression: full reduceActivation 100 -> 40 -> 41 cross-restor
     deliveryAllowed: true,
   });
   assert.equal(st.deliveryLockedByScope[scope1], true);
+});
+
+test('PR-9 component-wise monotonic revision comparison: accepts pure policyRevision or pure runSeq advances while rejecting mixed regressions', () => {
+  const base = {
+    restoreIncarnation: 1,
+    runSeq: 10,
+    policyRevision: 1,
+    deadlineRevision: 1,
+    authContextEpoch: 1,
+  };
+
+  // Pure policyRevision advance (e.g. teacher releases answers without new delivery facts)
+  const policyAdvance = { ...base, policyRevision: 2 };
+  assert.equal(isComponentWiseMonotonicRevision(base, policyAdvance), true);
+  assert.deepEqual(evaluateProjectionAcceptance(base, policyAdvance), {
+    accept: true,
+    reason: 'newer_revision',
+  });
+
+  // Pure runSeq advance on top of policyRevision=2
+  const factAdvance = { ...policyAdvance, runSeq: 11 };
+  assert.deepEqual(evaluateProjectionAcceptance(policyAdvance, factAdvance), {
+    accept: true,
+    reason: 'newer_revision',
+  });
+
+  // Mixed stale/out-of-order snapshot (higher runSeq=11, but stale policyRevision=1 < 2) MUST be rejected!
+  const mixedRegression = { ...base, runSeq: 11, policyRevision: 1 };
+  assert.equal(isComponentWiseMonotonicRevision(policyAdvance, mixedRegression), false);
+  assert.deepEqual(evaluateProjectionAcceptance(policyAdvance, mixedRegression), {
+    accept: false,
+    reason: 'stale_revision',
+  });
+
+  // Pure deadlineRevision regression MUST also be rejected
+  const deadlineAdvanced = { ...factAdvance, deadlineRevision: 3 };
+  const deadlineRegressed = { ...factAdvance, runSeq: 12, deadlineRevision: 2 };
+  assert.deepEqual(evaluateProjectionAcceptance(deadlineAdvanced, deadlineRegressed), {
+    accept: false,
+    reason: 'stale_revision',
+  });
 });

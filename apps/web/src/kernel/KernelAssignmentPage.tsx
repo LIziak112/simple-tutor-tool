@@ -13,8 +13,8 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { usePracticePreference } from '@/features/practice-prefs/practice-preference-store';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
-import type { KernelWorkspaceDraftBridge } from './KernelAttemptWorkspace.js';
-import { KernelRunPage, projectedViewPayloadSchema } from './KernelRunPage.js';
+import { KernelAttemptHost } from './KernelAttemptHost.js';
+import { projectedViewPayloadSchema } from './KernelRunPage.js';
 
 const errorSchema = z.object({ message: z.string().optional() });
 const attemptResponseSchema = kernelAssignmentAttemptSchema.extend({
@@ -51,6 +51,7 @@ type AssignmentSessionState =
       readonly kind: 'choosing_redo';
       readonly session: KernelAssignmentSession;
       readonly previousAttempt: KernelAssignmentAttempt;
+      readonly previousLatestView?: ProjectedView | undefined;
     };
 
 function toInitialSessionState(
@@ -77,7 +78,6 @@ export function KernelStudentAssignmentAttemptPage() {
   const [userMode, setMode] = useState<'per_question' | 'after_attempt' | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [draftBridge, setDraftBridge] = useState<KernelWorkspaceDraftBridge | null>(null);
   const actionBusyRef = useRef(false);
   const pageAbortRef = useRef<AbortController | null>(null);
   const refreshAbortRef = useRef<AbortController | null>(null);
@@ -101,7 +101,6 @@ export function KernelStudentAssignmentAttemptPage() {
     refreshAbortRef.current = null;
     actionBusyRef.current = false;
     setBusy(false);
-    setDraftBridge(null);
     setState({ kind: 'loading' });
     setMode(null);
     setError(null);
@@ -202,7 +201,6 @@ export function KernelStudentAssignmentAttemptPage() {
       const parsed = await readData(response, attemptResponseSchema);
       if (pageAc.signal.aborted) return;
       const { view, ...attempt } = parsed;
-      setDraftBridge(null);
       setState({
         kind: 'active_run',
         session: { ...current.session, attempt },
@@ -219,22 +217,27 @@ export function KernelStudentAssignmentAttemptPage() {
     }
   }
 
-  async function submitAttempt(): Promise<void> {
-    const current = stateRef.current;
-    if (current.kind !== 'active_run' || actionBusyRef.current) return;
+  async function commitSubmit({
+    runId,
+    signal,
+  }: {
+    readonly runId: string;
+    readonly signal: AbortSignal;
+  }): Promise<{
+    readonly submittedAt: string | null;
+    readonly latestView?: ProjectedView | undefined;
+  }> {
     const pageAc = pageAbortRef.current;
-    if (!pageAc || pageAc.signal.aborted) return;
-
+    if (!pageAc || pageAc.signal.aborted) {
+      return { submittedAt: null };
+    }
+    const combinedSignal = AbortSignal.any([pageAc.signal, signal]);
     refreshAbortRef.current?.abort();
     refreshAbortRef.current = null;
     actionBusyRef.current = true;
     setBusy(true);
     setError(null);
     try {
-      if (draftBridge && !(await draftBridge.flushUnsubmittedDrafts())) {
-        return;
-      }
-      if (pageAc.signal.aborted) return;
       const response = await fetch(`${endpoint}/submit`, {
         method: 'POST',
         credentials: 'include',
@@ -242,11 +245,13 @@ export function KernelStudentAssignmentAttemptPage() {
           'content-type': 'application/json',
           'x-portal': 'student',
         },
-        signal: pageAc.signal,
-        body: JSON.stringify({ runId: current.attempt.runId }),
+        signal: combinedSignal,
+        body: JSON.stringify({ runId }),
       });
       const parsed = await readData(response, attemptResponseSchema);
-      if (pageAc.signal.aborted) return;
+      if (combinedSignal.aborted) {
+        return { submittedAt: parsed.submittedAt, ...(parsed.view ? { latestView: parsed.view } : {}) };
+      }
       const { view, ...attempt } = parsed;
       setState((prev) =>
         prev.kind === 'active_run'
@@ -258,10 +263,7 @@ export function KernelStudentAssignmentAttemptPage() {
             }
           : prev,
       );
-    } catch (err) {
-      if (!pageAc.signal.aborted) {
-        setError(err instanceof Error ? err.message : '操作失败，请重试。');
-      }
+      return { submittedAt: attempt.submittedAt, ...(view ? { latestView: view } : {}) };
     } finally {
       actionBusyRef.current = false;
       if (!pageAc.signal.aborted) setBusy(false);
@@ -373,6 +375,7 @@ export function KernelStudentAssignmentAttemptPage() {
                       kind: 'active_run',
                       session: state.session,
                       attempt: state.previousAttempt,
+                      ...(state.previousLatestView ? { latestView: state.previousLatestView } : {}),
                     });
                   }}
                 >
@@ -389,48 +392,49 @@ export function KernelStudentAssignmentAttemptPage() {
       const isSubmitted = attempt.submittedAt !== null;
 
       return (
-        <div aria-label="作业交卷状态">
-          <KernelRunPage
-            key={attempt.runId}
-            portal="student"
-            runIdOverride={attempt.runId}
-            reviewAttemptId={attempt.attemptId}
-            readOnly={isSubmitted}
-            latestServerView={state.latestView}
-            onDraftBridgeChange={setDraftBridge}
-            headerTitle={session.title}
-            headerSubtitle={`第 ${attempt.attemptNo} 次作答`}
-            backHref="/s/assignments"
-            backLabel="返回作业"
-            feedbackMode={attempt.feedbackMode}
-            hasFixedBottomBar
-            onSubmitAttempt={!isSubmitted ? submitAttempt : undefined}
-            onRedoAttempt={
-              attempt.allowedActions.redo
-                ? () => {
-                    setMode(null);
-                    setError(null);
-                    setDraftBridge(null);
-                    setState({
-                      kind: 'choosing_redo',
-                      session,
-                      previousAttempt: attempt,
-                    });
-                  }
-                : undefined
-            }
-            bottomNoticesSlot={
-              error ? (
-                <p role="alert" className="text-destructive">
-                  {error}
-                </p>
-              ) : undefined
-            }
-            onCommandComplete={() => {
+        <KernelAttemptHost
+          sectionAriaLabel="作业交卷状态"
+          runId={attempt.runId}
+          reviewAttemptId={attempt.attemptId}
+          readOnly={isSubmitted}
+          latestServerView={state.latestView}
+          headerTitle={session.title}
+          headerSubtitle={`第 ${attempt.attemptNo} 次作答`}
+          backHref="/s/assignments"
+          backLabel="返回作业"
+          feedbackMode={attempt.feedbackMode}
+          hasFixedBottomBar
+          bottomNoticesSlot={
+            error ? (
+              <p role="alert" className="text-destructive">
+                {error}
+              </p>
+            ) : undefined
+          }
+          adapter={{
+            onBeforeSubmit: () => {
+              refreshAbortRef.current?.abort();
+              refreshAbortRef.current = null;
+              setError(null);
+            },
+            commitSubmit: !isSubmitted ? commitSubmit : undefined,
+            onCommandComplete: () => {
               void refresh();
-            }}
-          />
-        </div>
+            },
+            onRedoAttempt: attempt.allowedActions.redo
+              ? () => {
+                  setMode(null);
+                  setError(null);
+                  setState({
+                    kind: 'choosing_redo',
+                    session,
+                    previousAttempt: attempt,
+                    ...(state.latestView ? { previousLatestView: state.latestView } : {}),
+                  });
+                }
+              : undefined,
+          }}
+        />
       );
     }
     default: {

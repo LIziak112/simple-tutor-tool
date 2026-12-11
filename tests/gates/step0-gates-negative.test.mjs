@@ -781,10 +781,15 @@ test('Rule 20b adversarial CDN, cross-plane DEPS_BOUNDARY, Chinese block-comment
   }
 });
 
-test('F-07 dual-stack V3 handwriting ancestor parity: both Go oc-guard and Node check-deps guard all 18 containers including KernelAttemptWorkspace and QuestionPillStrip', () => {
-  assert.equal(INK_ANCESTOR_FILES.length, 18, 'INK_ANCESTOR_FILES must cover all 18 handwriting ancestor containers');
+test('F-07 dual-stack V3 handwriting ancestor parity: both Go oc-guard and Node check-deps guard all 19 containers including KernelAttemptHost, KernelAttemptWorkspace, and QuestionPillStrip', () => {
+  assert.equal(INK_ANCESTOR_FILES.length, 19, 'INK_ANCESTOR_FILES must cover all 19 handwriting ancestor containers');
 
   const cleanV3Tmp = makeTempRoot({
+    'apps/web/src/kernel/KernelAttemptHost.tsx': [
+      'export function KernelAttemptHost({ children }: { children: unknown }) {',
+      '  return <div data-slot="kernel-attempt-host">{children}</div>;',
+      '}',
+    ].join('\n'),
     'apps/web/src/kernel/KernelAttemptWorkspace.tsx': [
       'export function KernelAttemptWorkspace() {',
       '  return <div className="flex min-w-0 flex-1 bg-card" />;',
@@ -803,6 +808,11 @@ test('F-07 dual-stack V3 handwriting ancestor parity: both Go oc-guard and Node 
   }
 
   const badV3Tmp = makeTempRoot({
+    'apps/web/src/kernel/KernelAttemptHost.tsx': [
+      'export function KernelAttemptHost({ children }: { children: unknown }) {',
+      '  return <div className="contain-paint">{children}</div>;',
+      '}',
+    ].join('\n'),
     'apps/web/src/kernel/KernelAttemptWorkspace.tsx': [
       'export function KernelAttemptWorkspace() {',
       '  return <div className="relative backdrop-blur-sm transform" />;',
@@ -817,6 +827,7 @@ test('F-07 dual-stack V3 handwriting ancestor parity: both Go oc-guard and Node 
   try {
     const { nodeRes, goRes } = assertBothStacksReject(badV3Tmp, [
       /apps\/web\/src\/components\/patterns\/QuestionPillStrip\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*hover:brightness-95/,
+      /apps\/web\/src\/kernel\/KernelAttemptHost\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*contain-paint/,
       /apps\/web\/src\/kernel\/KernelAttemptWorkspace\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*backdrop-blur-sm/,
       /apps\/web\/src\/kernel\/KernelAttemptWorkspace\.tsx:2 \[INK_ANCESTOR_COORDINATE_TRAP\].*transform/,
     ]);

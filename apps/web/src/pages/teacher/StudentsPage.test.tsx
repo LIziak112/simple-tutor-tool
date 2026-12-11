@@ -284,12 +284,33 @@ describe("StudentsPage 列表与操作", () => {
     expect(mockedResetPassword.mock.calls[0]?.[0]).toBe(STUDENT_A.id);
   });
 
-  it("重置链接：弹窗展示新链接（旧链接立即失效的提示）", async () => {
+  it("重置链接：与复制链接物理分组隔离，先弹二次确认提示旧收藏链接立即失效，确认后才生成新链接", async () => {
     mockedResetLink.mockResolvedValue({ linkToken: "new-token-x" });
     renderPage();
+    const dailyGroups = await screen.findAllByRole("group", { name: "日常教学操作" });
+    const highRiskGroups = await screen.findAllByRole("group", { name: "凭据重置操作" });
+    expect(dailyGroups.length).toBeGreaterThan(0);
+    expect(highRiskGroups.length).toBeGreaterThan(0);
+    expect(dailyGroups[0]).not.toBe(highRiskGroups[0]);
+
     const buttons = await screen.findAllByRole("button", { name: "重置链接" });
     fireEvent.click(must(buttons[0], "重置链接按钮"));
+
+    // 防误触：未点二次确认前绝不发起重置请求
+    expect(mockedResetLink).not.toHaveBeenCalled();
+    expect(await screen.findByText("确认重置「张三」的专属链接？")).toBeInTheDocument();
+    expect(
+      screen.getByText(/学生平板或浏览器中原先收藏的专属登录链接将立即失效/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(mockedResetLink).not.toHaveBeenCalled();
+
+    fireEvent.click(must(buttons[0], "重置链接按钮"));
+    fireEvent.click(await screen.findByRole("button", { name: "确认重置链接" }));
+
     expect(await screen.findByText("张三 的新专属链接")).toBeInTheDocument();
+    expect(mockedResetLink.mock.calls[0]?.[0]).toBe(STUDENT_A.id);
     expect(
       screen.getByText(`${window.location.origin}/s/new-token-x`),
     ).toBeInTheDocument();

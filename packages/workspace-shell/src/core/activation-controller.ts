@@ -12,10 +12,10 @@ export function formatProjectionContextKey(key: ProjectionContextKey): string {
 }
 
 /**
- * Cross-restore & auth-context projection version comparison (W-A1):
- * - Primary key: never-rollback `restoreIncarnation` (backup restore 100 -> 40 -> 41 is ACCEPTED).
- * - Secondary key: `authContextEpoch` (a newer auth/permission context strictly supersedes late responses from an older auth context).
- * - Tertiary keys: (runSeq, policyRevision, deadlineRevision).
+ * Total ordering helper for deterministic sorting/tie-breaking across projection versions.
+ * Note: acceptance gating within the same `(restoreIncarnation, authContextEpoch)` MUST use
+ * `isComponentWiseMonotonicRevision` (`evaluateProjectionAcceptance`) so independent advances
+ * in `runSeq`, `policyRevision`, or `deadlineRevision` never roll back another dimension.
  */
 export function compareServerProjectionVersion(a: ServerProjectionVersion, b: ServerProjectionVersion): number {
   if (a.restoreIncarnation !== b.restoreIncarnation) return a.restoreIncarnation - b.restoreIncarnation;
@@ -23,6 +23,17 @@ export function compareServerProjectionVersion(a: ServerProjectionVersion, b: Se
   if (a.runSeq !== b.runSeq) return a.runSeq - b.runSeq;
   if (a.policyRevision !== b.policyRevision) return a.policyRevision - b.policyRevision;
   return a.deadlineRevision - b.deadlineRevision;
+}
+
+export function isComponentWiseMonotonicRevision(
+  current: Pick<ServerProjectionVersion, 'runSeq' | 'policyRevision' | 'deadlineRevision'>,
+  incoming: Pick<ServerProjectionVersion, 'runSeq' | 'policyRevision' | 'deadlineRevision'>,
+): boolean {
+  return (
+    incoming.runSeq >= current.runSeq &&
+    incoming.policyRevision >= current.policyRevision &&
+    incoming.deadlineRevision >= current.deadlineRevision
+  );
 }
 
 export type ProjectionAcceptanceDecision =
@@ -46,8 +57,9 @@ export function evaluateProjectionAcceptance(
   if (incoming.authContextEpoch < current.authContextEpoch) {
     return { accept: false, reason: 'stale_auth_context' };
   }
-  const cmp = compareServerProjectionVersion(incoming, current);
-  if (cmp >= 0) return { accept: true, reason: 'newer_revision' };
+  if (isComponentWiseMonotonicRevision(current, incoming)) {
+    return { accept: true, reason: 'newer_revision' };
+  }
   return { accept: false, reason: 'stale_revision' };
 }
 
@@ -98,7 +110,6 @@ export function reduceActivation(state: ActivationState, action: ActivationActio
     case 'claim_group': {
       const prev = state.ownerByGroup[action.group];
       if (prev && prev.scopeKey === action.scopeKey && prev.toolId === action.toolId) return state;
-      // Bump leaseEpoch of preempted previous owner's scope (if any) AND activeScope
       let nextMap = state.leaseEpochByScope;
       if (prev) {
         nextMap = bumpMap(nextMap, prev.scopeKey).nextMap;
@@ -139,7 +150,6 @@ export function reduceActivation(state: ActivationState, action: ActivationActio
     case 'sync_server_projection': {
       const ctxStr = formatProjectionContextKey(action.contextKey);
       const boundCtx = state.activeContextByScope?.[action.scopeKey];
-      // Prevent cross-principal / cross-run late responses from overwriting another active context on the same scopeKey
       if (boundCtx !== undefined && boundCtx !== ctxStr) {
         return state;
       }

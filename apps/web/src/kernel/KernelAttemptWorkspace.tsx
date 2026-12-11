@@ -12,7 +12,7 @@ import {
 } from '@ownclass/web-sdk';
 import { orderingAnswersSchema, releasedKernelReviewSchema } from '@tutor/contract';
 import { Sparkles } from 'lucide-react';
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { z } from 'zod';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import { SelectionTutorPopover } from '@/components/patterns/SelectionTutorPopover';
@@ -21,8 +21,11 @@ import { useMemoQuickCaptureScope } from '@/features/memos/MemoQuickCapture';
 import {
   updateWorkspacePracticePreference, useExtendedPracticePreference,
 } from '@/features/practice-prefs/practice-preference-store';
+import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { useReadingToolbar } from '@/features/student/use-reading-toolbar';
+import { UI_COPY } from '@/lib/copy';
 import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
+import type { AttemptSubmitTrigger, KernelWorkspaceDraftBridge } from './attempt-session-adapter.js';
 import {
   type AnswerCardDraftSnapshot, type AnswerCardQuestionItem, buildQuestionStatusItems,
   hasNonBlankNodeDelivery, KernelAttemptAnswerCard, nodeHasEffectiveAnswer,
@@ -57,11 +60,7 @@ import {
 import { useKernelAttemptTelemetry } from './use-kernel-attempt-telemetry.js';
 import { useKernelProjectionState, useKernelSubmissionActions } from './use-kernel-submission-actions.js';
 
-export interface KernelWorkspaceDraftBridge {
-  readonly hasUnsubmittedDraftChanges: boolean;
-  readonly canSatisfyAllRequiredOnFlush: boolean;
-  readonly flushUnsubmittedDrafts: () => Promise<boolean>;
-}
+export type { KernelWorkspaceDraftBridge };
 
 export interface KernelAttemptWorkspaceProps {
   readonly runId: RunId;
@@ -97,9 +96,68 @@ export interface KernelAttemptWorkspaceProps {
   readonly resultFilterKey?: AttemptResultFilterKey | undefined;
   readonly reviewSupplemental?: AttemptReviewSupplementalState | undefined;
   readonly onSubmitAttempt?: (() => Promise<void>) | undefined;
+  readonly onHostRequestSubmit?: ((trigger: AttemptSubmitTrigger) => Promise<boolean>) | undefined;
+  readonly hostSubmitting?: boolean | undefined;
   readonly onRedoAttempt?: (() => void) | undefined;
   readonly extraBottomActions?: ReactNode | undefined;
   readonly bottomNoticesSlot?: ReactNode | undefined;
+}
+
+function isValidIdentitySegment(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    value !== 'undefined' &&
+    value !== 'null' &&
+    KERNEL_ID_PATTERN.test(value)
+  );
+}
+
+/**
+ * `localScope` 身份完整性门禁：
+ * 严格校验 `(namespaceId, principalId, authContextEpoch, runId, restoreIncarnation)` 五元组、
+ * 擦除世代对 `(learnerOpaqueId, originErasureSeq)` 及投影视图 `runId` 一致性；
+ * 会话切换瞬间若出现空值、半残缺身份、跨卷旧视图或已中止会话信号，一律阻断离线仓读写。
+ */
+export function resolveValidatedLocalScope(input: {
+  readonly namespaceId?: NamespaceId | undefined;
+  readonly principalId?: PrincipalId | undefined;
+  readonly authContextEpoch?: number | undefined;
+  readonly runId: RunId;
+  readonly restoreIncarnation?: number | undefined;
+  readonly learnerOpaqueId?: ActorOpaqueId | undefined;
+  readonly originErasureSeq?: number | undefined;
+  readonly initialViewRunId?: RunId | undefined;
+  readonly latestServerViewRunId?: RunId | undefined;
+  readonly sessionAborted?: boolean | undefined;
+}): string | undefined {
+  if (input.sessionAborted) return undefined;
+  if (!isValidIdentitySegment(input.namespaceId)) return undefined;
+  if (!isValidIdentitySegment(input.principalId)) return undefined;
+  if (!isValidIdentitySegment(input.runId)) return undefined;
+  if (input.initialViewRunId !== undefined && input.initialViewRunId !== input.runId) return undefined;
+  if (input.latestServerViewRunId !== undefined && input.latestServerViewRunId !== input.runId) return undefined;
+
+  const authEpoch = input.authContextEpoch ?? 1;
+  const incarnation = input.restoreIncarnation ?? 1;
+  if (!Number.isSafeInteger(authEpoch) || authEpoch < 1) return undefined;
+  if (!Number.isSafeInteger(incarnation) || incarnation < 1) return undefined;
+
+  const hasOpaque = input.learnerOpaqueId !== undefined;
+  const hasErasureSeq = input.originErasureSeq !== undefined;
+  if (hasOpaque !== hasErasureSeq) return undefined;
+  if (
+    hasOpaque &&
+    (!isValidIdentitySegment(input.learnerOpaqueId) ||
+      typeof input.originErasureSeq !== 'number' ||
+      !Number.isSafeInteger(input.originErasureSeq) ||
+      input.originErasureSeq < 0)
+  ) {
+    return undefined;
+  }
+
+  return JSON.stringify([input.namespaceId, input.principalId, authEpoch, input.runId, incarnation]);
 }
 
 function countNodeDeliveries(nodeView: ProjectedNodeView | undefined): number {
@@ -169,11 +227,23 @@ function matchesReviewFilter(
 }
 
 export function KernelAttemptWorkspace(props: KernelAttemptWorkspaceProps) {
+  const runtime = useOptionalPortalRuntime();
+  const restoreIncarnation = props.initialView?.projectionVersion?.restoreIncarnation ?? 1;
   const contextIdentity = JSON.stringify([
-    props.namespaceId, props.principalId, props.authContextEpoch ?? 1, props.runId,
-    props.initialView?.projectionVersion?.restoreIncarnation ?? 1,
+    props.namespaceId, props.principalId, props.authContextEpoch ?? 1, props.runId, restoreIncarnation,
   ]);
-  const localScope = props.namespaceId && props.principalId ? contextIdentity : undefined;
+  const localScope = resolveValidatedLocalScope({
+    namespaceId: props.namespaceId,
+    principalId: props.principalId,
+    authContextEpoch: props.authContextEpoch,
+    runId: props.runId,
+    restoreIncarnation,
+    learnerOpaqueId: props.learnerOpaqueId,
+    originErasureSeq: props.originErasureSeq,
+    initialViewRunId: props.initialView?.runId,
+    latestServerViewRunId: props.latestServerView?.runId,
+    sessionAborted: runtime?.signal.aborted,
+  });
   return <AttemptWorkspace key={contextIdentity} {...props} localScope={localScope} />;
 }
 
@@ -218,6 +288,8 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   onDraftBridgeChangeRef.current = p.onDraftBridgeChange;
   const onSubmitAttemptRef = useRef(p.onSubmitAttempt);
   onSubmitAttemptRef.current = p.onSubmitAttempt;
+  const onHostRequestSubmitRef = useRef(p.onHostRequestSubmit);
+  onHostRequestSubmitRef.current = p.onHostRequestSubmit;
 
   useEffect(() => {
     if (p.latestServerView && p.latestServerView.runId === p.runId) projection.acceptServerProjection(p.latestServerView);
@@ -225,6 +297,12 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   useEffect(() => { if (projection.view) onActiveViewChangeRef.current?.(projection.view); }, [projection.view]);
 
   const draftReady = readOnly || (drafts.draftReceipt !== 'loading' && drafts.draftReceipt !== 'read_error');
+  const currentDraftSnapshot = (): AnswerCardDraftSnapshot => ({
+    scalarDrafts: drafts.latestScalarDraftsRef?.current ?? drafts.scalarDrafts,
+    inkDrafts: drafts.latestInkDraftsRef?.current ?? drafts.inkDrafts,
+    frozenInk: drafts.latestFrozenInkRef?.current ?? drafts.frozenInk,
+    dirtyInkKeys: drafts.dirtyInkKeysRef.current,
+  });
   const snapshotRef = useRef({ readOnly, draftReady, spec: p.spec, publicItems: p.publicItems, projection, drafts, submission, flagged: flags.flagged });
   snapshotRef.current = { readOnly, draftReady, spec: p.spec, publicItems: p.publicItems, projection, drafts, submission, flagged: flags.flagged };
 
@@ -263,14 +341,17 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   }), [drafts, extendedPref.autoNextOnChoice, p.publicItems, p.spec.nodes, readOnly, selectAndFocusNode]);
 
   const flushUnsubmittedDraftsRef = useRef(async (): Promise<boolean> => {
+    await snapshotRef.current.drafts.drainVaultWrites?.();
     await snapshotRef.current.submission.waitForInFlight();
     const snap = snapshotRef.current;
     if (snap.readOnly || !snap.draftReady) return true;
     const latestView = snap.projection.latestViewRef.current ?? snap.projection.view;
     if (!latestView) return false;
     const latestDrafts: AnswerCardDraftSnapshot = {
-      scalarDrafts: snap.drafts.scalarDrafts, inkDrafts: snap.drafts.inkDrafts,
-      frozenInk: snap.drafts.frozenInk, dirtyInkKeys: snap.drafts.dirtyInkKeysRef.current,
+      scalarDrafts: snap.drafts.latestScalarDraftsRef?.current ?? snap.drafts.scalarDrafts,
+      inkDrafts: snap.drafts.latestInkDraftsRef?.current ?? snap.drafts.inkDrafts,
+      frozenInk: snap.drafts.latestFrozenInkRef?.current ?? snap.drafts.frozenInk,
+      dirtyInkKeys: snap.drafts.dirtyInkKeysRef.current,
     };
     const nodesToFlush = collectNodesNeedingSubmissionFlush(snap.spec, latestView, snap.publicItems, latestDrafts);
     if (nodesToFlush.length === 0) return true;
@@ -291,8 +372,10 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     const snap = snapshotRef.current;
     const latestView = snap.projection.latestViewRef.current ?? snap.projection.view;
     const latestDrafts: AnswerCardDraftSnapshot = {
-      scalarDrafts: snap.drafts.scalarDrafts, inkDrafts: snap.drafts.inkDrafts,
-      frozenInk: snap.drafts.frozenInk, dirtyInkKeys: snap.drafts.dirtyInkKeysRef.current,
+      scalarDrafts: snap.drafts.latestScalarDraftsRef?.current ?? snap.drafts.scalarDrafts,
+      inkDrafts: snap.drafts.latestInkDraftsRef?.current ?? snap.drafts.inkDrafts,
+      frozenInk: snap.drafts.latestFrozenInkRef?.current ?? snap.drafts.frozenInk,
+      dirtyInkKeys: snap.drafts.dirtyInkKeysRef.current,
     };
     const deliveredScalars = latestView ? extractScalarDraftsFromView(latestView) : {};
     const unansweredQuestionNos: number[] = [];
@@ -305,8 +388,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     return { unansweredQuestionNos, flaggedQuestionNos };
   }, []);
 
-  const sealBlankNodesAndSubmit = useCallback(async (): Promise<boolean> => {
-    if (!(await flushUnsubmittedDraftsRef.current())) return false;
+  const sealBlankNodesOnly = useCallback(async (): Promise<boolean> => {
     const snap = snapshotRef.current;
     await snap.submission.waitForInFlight();
     let latestView = snap.projection.latestViewRef.current ?? snap.projection.view;
@@ -324,35 +406,52 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
       snap.projection.acceptServerProjection(res.value.view);
       p.onCommandComplete?.();
     }
+    return true;
+  }, [p.client, p.onCommandComplete, p.runId]);
+
+  const sealBlankNodesAndSubmit = useCallback(async (): Promise<boolean> => {
+    if (!(await flushUnsubmittedDraftsRef.current())) return false;
+    if (!(await sealBlankNodesOnly())) return false;
+    const snap = snapshotRef.current;
     if (!onSubmitAttemptRef.current) return true;
     try { await onSubmitAttemptRef.current(); return true; }
-    catch (err) { snap.submission.setErrorMsg(err instanceof Error ? err.message : '交卷请求失败，请重试。'); return false; }
-  }, [p.client, p.onCommandComplete, p.runId]);
+    catch (err) { snap.submission.setErrorMsg(err instanceof Error ? err.message : UI_COPY.attemptGuards.submitFailureFallback); return false; }
+  }, [sealBlankNodesOnly]);
 
   const { dirtyNodeIds, hasUnsubmittedDraftChanges, canSatisfyAllRequiredOnFlush } = useMemo(() => {
     if (readOnly || !draftReady || !projection.view) {
       return { dirtyNodeIds: new Set<string>(), hasUnsubmittedDraftChanges: false, canSatisfyAllRequiredOnFlush: false };
     }
-    const dirtyNodes = collectNodesNeedingSubmissionFlush(p.spec, projection.view, p.publicItems, drafts);
+    const latestDraftSnap = currentDraftSnapshot();
+    const dirtyNodes = collectNodesNeedingSubmissionFlush(p.spec, projection.view, p.publicItems, latestDraftSnap);
     const ids = new Set<string>(dirtyNodes.map((n) => n.nodeId));
     const deliveredScalars = extractScalarDraftsFromView(projection.view);
     const canSatisfy = p.spec.nodes.length > 0 && p.spec.nodes.every((n) => {
       const nv = projection.view?.nodes?.[n.nodeId];
       return ids.has(n.nodeId)
-        ? nodeHasEffectiveAnswer(n, nv, deliveredScalars, p.publicItems, drafts)
-        : countNodeDeliveries(nv) > 0 && nodeHasEffectiveAnswer(n, nv, deliveredScalars, p.publicItems, drafts);
+        ? nodeHasEffectiveAnswer(n, nv, deliveredScalars, p.publicItems, latestDraftSnap)
+        : countNodeDeliveries(nv) > 0 && nodeHasEffectiveAnswer(n, nv, deliveredScalars, p.publicItems, latestDraftSnap);
     });
     return { dirtyNodeIds: ids, hasUnsubmittedDraftChanges: dirtyNodes.length > 0, canSatisfyAllRequiredOnFlush: canSatisfy };
   }, [draftReady, drafts.dirtyInkKeys, drafts.frozenInk, drafts.inkDrafts, drafts.scalarDrafts, p.publicItems, p.spec, projection.view, readOnly]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (readOnly) { onDraftBridgeChangeRef.current?.(null); return; }
-    onDraftBridgeChangeRef.current?.({ hasUnsubmittedDraftChanges, canSatisfyAllRequiredOnFlush, flushUnsubmittedDrafts: () => flushUnsubmittedDraftsRef.current() });
-  }, [canSatisfyAllRequiredOnFlush, hasUnsubmittedDraftChanges, readOnly]);
-  useEffect(() => () => { onDraftBridgeChangeRef.current?.(null); }, []);
+    onDraftBridgeChangeRef.current?.({
+      runId: p.runId,
+      hasUnsubmittedDraftChanges,
+      canSatisfyAllRequiredOnFlush,
+      drainVaultWrites: async () => { await snapshotRef.current.drafts.drainVaultWrites?.(); },
+      flushAllDrafts: () => flushUnsubmittedDraftsRef.current(),
+      flushUnsubmittedDrafts: () => flushUnsubmittedDraftsRef.current(),
+      inspectPostFlushState,
+      sealBlankNodes: sealBlankNodesOnly,
+    });
+  }, [canSatisfyAllRequiredOnFlush, hasUnsubmittedDraftChanges, inspectPostFlushState, p.runId, readOnly, sealBlankNodesOnly]);
+  useLayoutEffect(() => () => { onDraftBridgeChangeRef.current?.(null); }, []);
 
   usePwaUpdateGuard(async () => {
-    if (!readOnly) { await submission.waitForInFlight(); await drafts.prepareForPwaUpdate(); }
+    if (!readOnly && p.localScope) { await submission.waitForInFlight(); await drafts.prepareForPwaUpdate(); }
   }, p.localScope ?? p.runId);
 
   const nodeIds = useMemo(() => p.spec.nodes.map((n) => n.nodeId), [p.spec.nodes]);
@@ -379,7 +478,20 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const deliveryIds = useMemo(() => !projection.view?.nodes ? [] : p.spec.nodes.flatMap(({ nodeId }) => projection.view?.nodes?.[nodeId]?.attempts?.at(-1)?.deliveries.map((d) => d.factId) ?? []), [p.spec.nodes, projection.view]);
   const submittedEvidence = useStudentSubmittedEvidence(p.runId, readOnly || deliveryIds.length > 0 ? JSON.stringify(deliveryIds) : null);
   const toolController = useMemo(() => new ToolActivationController(SHARED_TOOL_REGISTRY), []);
-  const materialInkControllers = useMaterialInkControllers({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, learnerOpaqueId: p.learnerOpaqueId, originErasureSeq: p.originErasureSeq, readOnly, nodes: p.spec.nodes, publicItems: p.publicItems, toolController });
+  const materialScopedIdentity = p.localScope
+    ? { namespaceId: p.namespaceId, principalId: p.principalId, learnerOpaqueId: p.learnerOpaqueId, originErasureSeq: p.originErasureSeq }
+    : { namespaceId: undefined, principalId: undefined, learnerOpaqueId: undefined, originErasureSeq: undefined };
+  const materialInkControllers = useMaterialInkControllers({
+    runId: p.runId,
+    namespaceId: materialScopedIdentity.namespaceId,
+    principalId: materialScopedIdentity.principalId,
+    learnerOpaqueId: materialScopedIdentity.learnerOpaqueId,
+    originErasureSeq: materialScopedIdentity.originErasureSeq,
+    readOnly,
+    nodes: p.spec.nodes,
+    publicItems: p.publicItems,
+    toolController,
+  });
   const allScopeKeys = useMemo(
     () => [
       ...nodeIds,
@@ -410,6 +522,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   }
 
   const view = projection.view;
+  const canWholeSubmit = Boolean(p.onHostRequestSubmit || p.onSubmitAttempt);
   const deliveredScalars = extractScalarDraftsFromView(view);
   const { cards } = buildQuestionStatusItems(p.spec, view, p.publicItems, drafts, focusedSpec?.nodeId, readOnly, flags.flagged, flags.unsure, layoutMode);
   const cardByNodeId = new Map(cards.map((c) => [c.nodeId, c]));
@@ -425,7 +538,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     isLesson ||
     p.feedbackMode === 'per_question' ||
     hasUnlockedNodeFeedback ||
-    (p.feedbackMode === undefined && !p.onSubmitAttempt);
+    (p.feedbackMode === undefined && !canWholeSubmit);
   const showCardSubmitBar = isPerQuestionMode && (isLesson || layoutMode === 'list');
   const jumpNextUnanswered = () => {
     for (let offset = 1; offset <= cards.length; offset += 1) {
@@ -525,6 +638,8 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     </>
   );
 
+  const lessonBusy = lessonSubmitting || Boolean(p.hostSubmitting);
+
   const mainColumn = (
     <main ref={mainColumnRef} className="min-w-0 space-y-4">
       {p.resultSummarySlot ? <div className="w-full">{p.resultSummarySlot}</div> : null}
@@ -579,16 +694,28 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
         ))
       )}
 
-      {isLesson && (p.onSubmitAttempt || readOnly || p.bottomNoticesSlot) ? (
+      {isLesson && (canWholeSubmit || readOnly || p.bottomNoticesSlot) ? (
         <div data-slot="lesson-inline-completion" className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-card px-5 py-4 text-sm shadow-[var(--card-shadow)]">
           <div className="space-y-1">
             {readOnly ? <span role="status" className="font-medium text-foreground">已交卷，当前为只读结果</span> : <span className="text-xs text-muted-foreground">阅读完本节讲义并完成随堂练习后，点击右侧按钮保存本轮讲练记录</span>}
             {p.bottomNoticesSlot}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {!readOnly && p.onSubmitAttempt ? (
-              <Button type="button" disabled={lessonSubmitting} className="min-h-11 px-4 font-semibold" onClick={() => { if (lessonSubmitting) return; setLessonSubmitting(true); void sealBlankNodesAndSubmit().finally(() => setLessonSubmitting(false)); }}>
-                {lessonSubmitting ? '正在交卷…' : '确认交卷'}
+            {!readOnly && canWholeSubmit ? (
+              <Button
+                type="button"
+                disabled={lessonBusy}
+                className="min-h-11 px-4 font-semibold"
+                onClick={() => {
+                  if (lessonBusy) return;
+                  setLessonSubmitting(true);
+                  const runSubmit = onHostRequestSubmitRef.current
+                    ? () => onHostRequestSubmitRef.current!('manual')
+                    : () => sealBlankNodesAndSubmit();
+                  void runSubmit().finally(() => setLessonSubmitting(false));
+                }}
+              >
+                {lessonBusy ? UI_COPY.attemptGuards.submittingAction : UI_COPY.attemptGuards.confirmSubmitAction}
               </Button>
             ) : null}
             {readOnly && p.onRedoAttempt ? <Button type="button" variant="outline" className="min-h-11 px-4" onClick={p.onRedoAttempt}>再做一次</Button> : null}
@@ -637,7 +764,28 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
           backLabel={p.backLabel ?? '返回首页'}
           leadingActionsSlot={<OptionalAiQueueButton currentAttemptId={p.reviewAttemptId} />}
           saveStatus={saveIndicator}
-          timerSlot={!isLesson ? <KernelAttemptTimerPill compactHidden effectiveDeadline={view.effectiveDeadline} historicalDeadline={p.historicalDeadline} startedAt={p.startedAt} readOnly={readOnly} onExpireAutoSubmit={p.onSubmitAttempt ? () => void sealBlankNodesAndSubmit() : undefined} /> : undefined}
+          timerSlot={
+            !isLesson ? (
+              <KernelAttemptTimerPill
+                compactHidden
+                effectiveDeadline={view.effectiveDeadline}
+                historicalDeadline={p.historicalDeadline}
+                startedAt={p.startedAt}
+                readOnly={readOnly}
+                onExpireAutoSubmit={
+                  canWholeSubmit
+                    ? () => {
+                        if (onHostRequestSubmitRef.current) {
+                          void onHostRequestSubmitRef.current('auto_deadline');
+                        } else {
+                          void sealBlankNodesAndSubmit();
+                        }
+                      }
+                    : undefined
+                }
+              />
+            ) : undefined
+          }
           onOpenAnswerCard={!isLesson ? () => setAnswerCardOpen((v) => !v) : undefined}
           answerCardOpen={!isLesson ? answerCardOpen : undefined}
           actionsSlot={
@@ -705,7 +853,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
             <KernelAttemptAnswerCard
               open={answerCardOpen} onClose={() => setAnswerCardOpen(false)} items={cards} readOnly={readOnly}
               onSelectQuestion={(id) => selectAndFocusNode(id as NodeId)} onJumpNextUnanswered={jumpNextUnanswered}
-              onRequestSubmit={!readOnly && p.onSubmitAttempt ? () => setExternalSubmitSeq((s) => s + 1) : undefined}
+              onRequestSubmit={!readOnly && canWholeSubmit ? () => setExternalSubmitSeq((s) => s + 1) : undefined}
               autoNextOnChoice={extendedPref.autoNextOnChoice} onToggleAutoNextOnChoice={(next) => updateWorkspacePracticePreference({ autoNextOnChoice: next })}
               keyboardShortcuts={extendedPref.keyboardShortcuts} onToggleKeyboardShortcuts={(next) => updateWorkspacePracticePreference({ keyboardShortcuts: next })}
             />
@@ -723,6 +871,8 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
               onSubmitCurrentNode={() => { if (focusedSpec) void submission.handleSubmitOrAmendNode(focusedSpec); }}
               onFlushDirtyNodes={() => flushUnsubmittedDraftsRef.current()} onInspectPostFlushState={inspectPostFlushState}
               onSealBlankNodesAndSubmit={p.onSubmitAttempt ? sealBlankNodesAndSubmit : undefined}
+              onHostRequestSubmit={p.onHostRequestSubmit}
+              hostSubmitting={p.hostSubmitting}
               onRedoAttempt={p.onRedoAttempt} extraBottomActions={p.extraBottomActions}
               noticesSlot={p.bottomNoticesSlot} externalSubmitRequestSeq={externalSubmitSeq} toolController={toolController} nodeIds={nodeIds}
             />

@@ -1,69 +1,11 @@
-import type { ProjectedView, RunId } from '@learning-kernel/core';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { useLayoutEffect } from 'react';
+import type { ProjectedNodeView, ProjectedView, RunId } from '@learning-kernel/core';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
-import { afterEach, expect, it, vi } from 'vitest';
-import type { KernelWorkspaceDraftBridge } from './KernelAttemptWorkspace.js';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { resetInkDraftVaultForTest } from './ink-vault/ink-draft-vault.js';
 import { KernelStudentAssignmentAttemptPage } from './KernelAssignmentPage.js';
 import { KernelStudentCourseUnitRunPage } from './KernelMigratedPages.js';
 import { KernelStudentAttemptPage } from './KernelStudentAttemptPage.js';
-
-const harness = vi.hoisted(() => ({
-  mounts: 0,
-  unmounts: 0,
-  latestBridgeSetter: null as ((bridge: KernelWorkspaceDraftBridge | null) => void) | null,
-}));
-
-vi.mock('./KernelRunPage.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./KernelRunPage.js')>();
-  return {
-    ...actual,
-    KernelRunPage: (props: {
-      runIdOverride?: string;
-      onCommandComplete?: () => void;
-      readOnly?: boolean;
-      reviewAttemptId?: string;
-      latestServerView?: ProjectedView;
-      onDraftBridgeChange?: (bridge: KernelWorkspaceDraftBridge | null) => void;
-      onSubmitAttempt?: () => Promise<void>;
-      onRedoAttempt?: () => void;
-    }) => {
-      useLayoutEffect(() => {
-        harness.mounts += 1;
-        return () => {
-          harness.unmounts += 1;
-        };
-      }, []);
-      useLayoutEffect(() => {
-        harness.latestBridgeSetter = props.onDraftBridgeChange ?? null;
-      }, [props.onDraftBridgeChange]);
-      return (
-        <div>
-          <p>{`run:${props.runIdOverride}:readonly:${props.readOnly}:review:${props.reviewAttemptId}:hasView:${Boolean(props.latestServerView)}`}</p>
-          <button type="button" onClick={props.onCommandComplete}>
-            完成一道题
-          </button>
-          {props.readOnly ? <span>已交卷</span> : null}
-          {!props.readOnly && props.onSubmitAttempt ? (
-            <button
-              type="button"
-              onClick={() => {
-                void props.onSubmitAttempt?.();
-              }}
-            >
-              交卷
-            </button>
-          ) : null}
-          {props.readOnly && props.onRedoAttempt ? (
-            <button type="button" onClick={props.onRedoAttempt}>
-              再做一次
-            </button>
-          ) : null}
-        </div>
-      );
-    },
-  };
-});
 
 const attemptId = '11111111-1111-4111-8111-111111111111';
 const assignmentId = '22222222-2222-4222-8222-222222222222';
@@ -81,15 +23,161 @@ const source = {
   attemptNo: 1,
 };
 
-function makeProjectedView(targetRunId: string, completed = true): ProjectedView {
+interface FakeRunOptions {
+  readonly targetRunId: string;
+  readonly nodeIds?: readonly string[];
+  readonly answeredNodeIds?: readonly string[];
+  readonly completed?: boolean;
+  readonly effectiveDeadline?: string;
+}
+
+function createFakeRunServer(opts: FakeRunOptions) {
+  const nodeIds = opts.nodeIds ?? ['q_1'];
+  const valuesByNode = new Map<string, { readonly kind: 'scalar'; readonly value: string } | { readonly kind: 'explicit_blank' }>();
+  for (const nid of opts.answeredNodeIds ?? []) {
+    valuesByNode.set(nid, { kind: 'scalar', value: '42' });
+  }
+  let runSeq = 1;
+  let completed = Boolean(opts.completed);
+
+  const makeView = (): ProjectedView => {
+    const nodes: Record<string, ProjectedNodeView> = {};
+    let submittedNodes = 0;
+    let explicitBlankNodes = 0;
+    for (const nid of nodeIds) {
+      const recorded = valuesByNode.get(nid);
+      const done = recorded !== undefined;
+      if (recorded?.kind === 'scalar') submittedNodes += 1;
+      if (recorded?.kind === 'explicit_blank') explicitBlankNodes += 1;
+      nodes[nid] = {
+        nodeId: nid as ProjectedNodeView['nodeId'],
+        active: true,
+        unlocked: true,
+        completed: done || completed,
+        hasPendingEval: false,
+        attemptCount: done ? 1 : 0,
+        canStartNewAttempt: !completed,
+        allowedCommands: completed ? [] : ['submit_delivery'],
+        attempts: recorded
+          ? [
+              {
+                attemptId: `att_${nid}` as NonNullable<ProjectedNodeView['attempts']>[number]['attemptId'],
+                sequence: 1,
+                deliveries: [
+                  {
+                    envelopeVersion: 1,
+                    payloadVersion: 1,
+                    kind: 'delivery',
+                    factId: `fact_${nid}` as never,
+                    runSeq,
+                    runId: opts.targetRunId as RunId,
+                    operationId: `op_${nid}` as never,
+                    payloadHash: ('sha256:jcs-v1:' + 'b'.repeat(64)) as never,
+                    actorOpaqueId: 'student_actor' as never,
+                    actorKind: 'human',
+                    recordedAt: now,
+                    nodeId: nid as never,
+                    attemptId: `att_${nid}` as never,
+                    isPostReveal: false,
+                    entries: [{ slotId: 'response' as never, payload: recorded }],
+                  },
+                ],
+              },
+            ]
+          : [],
+      };
+    }
+    const unansweredNodes = Math.max(0, nodeIds.length - submittedNodes - explicitBlankNodes);
+    return {
+      runId: opts.targetRunId as RunId,
+      runCompleted: completed,
+      deadlinePassed: false,
+      policyRevision: completed ? 2 : 1,
+      deadlineRevision: 1,
+      ...(opts.effectiveDeadline ? { effectiveDeadline: opts.effectiveDeadline } : {}),
+      projectionVersion: {
+        restoreIncarnation: 1,
+        runSeq,
+        policyRevision: completed ? 2 : 1,
+        deadlineRevision: 1,
+        authContextEpoch: 1,
+      },
+      progress: {
+        totalRequiredNodes: nodeIds.length,
+        submittedNodes,
+        explicitBlankNodes,
+        unansweredNodes,
+      },
+      ...(completed
+        ? {
+            summary: {
+              summaryBasis: 'objective_only',
+              numerator: submittedNodes,
+              denominator: nodeIds.length,
+              breakdown: {
+                objectiveCorrect: submittedNodes,
+                selfAuthoredPassed: 0,
+                pendingEval: 0,
+                postRevealOnly: 0,
+                explicitBlank: 0,
+                unanswered: unansweredNodes,
+              },
+            },
+          }
+        : {}),
+      nodes,
+    };
+  };
+
+  const makeBootstrap = () => ({
+    runId: opts.targetRunId,
+    namespaceId: 'ns_student',
+    principalId: 'stu_1',
+    publicItems: nodeIds.map((nid, idx) => ({
+      itemId: `item_${nid}`,
+      version: '1.0.0',
+      kind: 'ownclass.question.fill',
+      publicPayload: {
+        questionType: 'fill',
+        stemMd: `学生端第 ${idx + 1} 题`,
+      },
+    })),
+    spec: {
+      specId: `spec_${opts.targetRunId}`,
+      version: '1.0.0',
+      nodes: nodeIds.map((nid) => ({
+        nodeId: nid,
+        materialRefs: [],
+        slots: [
+          {
+            slotId: 'response',
+            itemRef: { itemId: `item_${nid}`, version: '1.0.0' },
+            acceptKinds: ['scalar'],
+          },
+        ],
+      })),
+    },
+    initialView: makeView(),
+  });
+
   return {
-    runId: targetRunId as RunId,
-    runCompleted: completed,
-    deadlinePassed: false,
-    policyRevision: 2,
-    deadlineRevision: 1,
-    summary: { summaryBasis: 'objective_only', numerator: 1, denominator: 1, breakdown: { objectiveCorrect: 1, selfAuthoredPassed: 0, pendingEval: 0, postRevealOnly: 0, explicitBlank: 0, unanswered: 0 } },
-    nodes: {},
+    recordDelivery(nodeId: string, rawEntries?: readonly { readonly payload?: { readonly kind?: string; readonly value?: unknown } }[]) {
+      const first = rawEntries?.[0]?.payload;
+      if (first?.kind === 'explicit_blank') {
+        valuesByNode.set(nodeId, { kind: 'explicit_blank' });
+      } else {
+        valuesByNode.set(nodeId, { kind: 'scalar', value: typeof first?.value === 'string' ? first.value : '42' });
+      }
+      runSeq += 1;
+      return makeView();
+    },
+    sealCompleted() {
+      completed = true;
+      runSeq += 1;
+      return makeView();
+    },
+    makeBootstrap,
+    makeView,
   };
 }
 
@@ -99,34 +187,96 @@ const ok = (data: unknown) =>
     headers: { 'content-type': 'application/json' },
   });
 
+function handleSharedKernelAuxFetch(url: string, init?: RequestInit): Response | null {
+  if (url.includes('/api/kernel/telemetry')) {
+    return Response.json({ ok: true, value: { acceptedCount: 1 } });
+  }
+  if (url.includes('/answer-drafts/')) {
+    if (init?.method === 'PUT') {
+      const body = JSON.parse(String(init.body ?? '{}')) as {
+        expectedRevision?: number;
+        value?: unknown;
+      };
+      return Response.json({
+        ok: true,
+        data: { revision: (body.expectedRevision ?? 0) + 1, value: body.value ?? null },
+      });
+    }
+    return Response.json({ ok: true, data: { revision: 0, value: null } });
+  }
+  if (url.includes('/api/student/ai/attempt-reviews')) {
+    return ok({ tasks: [], nextCursor: null });
+  }
+  if (url.includes('/review-facts')) {
+    return ok({ questions: [] });
+  }
+  if (url.includes('/api/v3/annotations/')) {
+    return Response.json({ ok: true, value: { revision: 0, draft: null } });
+  }
+  return null;
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  resetInkDraftVaultForTest();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+});
+
 afterEach(() => {
   cleanup();
-  harness.mounts = 0;
-  harness.unmounts = 0;
-  harness.latestBridgeSetter = null;
+  localStorage.clear();
+  resetInkDraftVaultForTest();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
-it('resolves a public attempt id and delegates unified whole-attempt submit before switching read-only in place', async () => {
-  let ready = false;
+it('resolves a public attempt id on real KernelAttemptHost + KernelRunPage, flushes dirty draft via submit_delivery before /submit, and switches read-only in place without unmounting', async () => {
   let submitted = false;
+  const order: string[] = [];
+  const fakeRun = createFakeRunServer({ targetRunId: runId, nodeIds: ['q_1'] });
+
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (url: string) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
       if (url.includes('/context')) {
         return ok({
           ...source,
           attemptId,
           runId,
-          status: 'draft',
-          score: null,
+          status: submitted ? 'graded' : 'draft',
+          score: submitted ? 100 : null,
           pendingCount: 0,
-          answersReleased: false,
+          answersReleased: true,
           startedAt: now,
-          submittedAt: null,
+          submittedAt: submitted ? now : null,
         });
       }
-      if (url.endsWith('/submit')) submitted = true;
+      if (url.includes(`/api/kernel/runs/${runId}/bootstrap`)) {
+        return Response.json({ ok: true, value: fakeRun.makeBootstrap() });
+      }
+      if (url.endsWith(`/api/kernel/runs/${runId}/commands`) && init?.method === 'POST') {
+        const cmd = JSON.parse(String(init.body ?? '{}')) as { kind?: string; nodeId?: string };
+        order.push(`${cmd.kind}:${cmd.nodeId}`);
+        return Response.json({
+          ok: true,
+          value: { fact: null, view: fakeRun.recordDelivery(cmd.nodeId ?? 'q_1') },
+        });
+      }
+      if (url.endsWith(`/wrong-practice/${runId}/submit`)) {
+        order.push('portal:submit');
+        submitted = true;
+        return ok({
+          attemptId,
+          runId,
+          attemptNo: 1,
+          submittedAt: now,
+          feedbackMode: 'after_attempt',
+          allowPerQuestionFeedback: true,
+          allowedActions: { submit: false, redo: false },
+          view: fakeRun.sealCompleted(),
+        });
+      }
       if (url.includes('/wrong-practice/')) {
         return ok({
           attemptId,
@@ -135,36 +285,51 @@ it('resolves a public attempt id and delegates unified whole-attempt submit befo
           submittedAt: submitted ? now : null,
           feedbackMode: 'after_attempt',
           allowPerQuestionFeedback: true,
-          allowedActions: { submit: ready && !submitted, redo: false },
-          ...(submitted ? { view: makeProjectedView(runId) } : {}),
+          allowedActions: { submit: !submitted, redo: false },
+          ...(submitted ? { view: fakeRun.makeView() } : {}),
         });
       }
+      const shared = handleSharedKernelAuxFetch(url, init);
+      if (shared) return shared;
       throw new Error(`Unexpected request: ${url}`);
     }),
   );
-  render(
+
+  const { container } = render(
     <MemoryRouter initialEntries={[`/s/attempts/${attemptId}`]}>
       <Routes>
         <Route path="/s/attempts/:attemptId" element={<KernelStudentAttemptPage />} />
       </Routes>
     </MemoryRouter>,
   );
-  expect(await screen.findByRole('button', { name: '交卷' })).toBeEnabled();
-  expect(harness.mounts).toBe(1);
-  ready = true;
-  fireEvent.click(screen.getByRole('button', { name: '完成一道题' }));
-  await waitFor(() => expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled());
+
+  const input = await screen.findByPlaceholderText(/填写(填空|最终)答案/);
+  const workspaceNodeBefore = container.querySelector('[data-slot="kernel-attempt-workspace"]');
+  expect(workspaceNodeBefore).not.toBeNull();
+
+  // 学生输入答案（尚未单题提交）后直接点击底栏「交卷」
+  fireEvent.change(input, { target: { value: '42' } });
   fireEvent.click(screen.getByRole('button', { name: '交卷' }));
-  await screen.findByText('已交卷');
-  expect(screen.getByText(`run:${runId}:readonly:true:review:${attemptId}:hasView:true`)).toBeInTheDocument();
-  expect(harness.mounts).toBe(1);
-  expect(harness.unmounts).toBe(0);
+
+  await waitFor(() => {
+    expect(order).toEqual(['submit_delivery:q_1', 'portal:submit']);
+  });
+  await waitFor(() => {
+    expect(screen.queryByRole('button', { name: '交卷' })).toBeNull();
+  });
+  const workspaceNodeAfter = container.querySelector('[data-slot="kernel-attempt-workspace"]');
+  expect(workspaceNodeAfter).toBe(workspaceNodeBefore);
 });
 
-it('F-01 & F-02: keeps submit button enabled without fake submitting text during slow background refresh, aborts stale GET on submit, and preserves in-place read-only view if network drops afterwards', async () => {
+it('F-01 & F-02: keeps submit button enabled during slow background refresh, aborts stale GET on submit, and preserves in-place read-only workspace if network drops afterwards', async () => {
   let refreshCalls = 0;
   let slowRefreshSignal: AbortSignal | undefined;
   let networkDownAfterSubmit = false;
+  const fakeRun = createFakeRunServer({
+    targetRunId: runId,
+    nodeIds: ['q_1'],
+    answeredNodeIds: ['q_1'],
+  });
 
   vi.stubGlobal(
     'fetch',
@@ -186,6 +351,12 @@ it('F-01 & F-02: keeps submit button enabled without fake submitting text during
           submittedAt: null,
         });
       }
+      if (url.includes(`/api/kernel/runs/${runId}/bootstrap`)) {
+        return Response.json({ ok: true, value: fakeRun.makeBootstrap() });
+      }
+      if (url.endsWith(`/api/kernel/runs/${runId}/commands`) && init?.method === 'POST') {
+        return Response.json({ ok: true, value: { fact: null, view: fakeRun.recordDelivery('q_1') } });
+      }
       if (url.endsWith(`/wrong-practice/${runId}`) && (!init?.method || init.method === 'GET')) {
         refreshCalls += 1;
         if (refreshCalls === 1) {
@@ -194,7 +365,7 @@ it('F-01 & F-02: keeps submit button enabled without fake submitting text during
             runId,
             attemptNo: 1,
             submittedAt: null,
-            feedbackMode: 'after_attempt',
+            feedbackMode: 'per_question',
             allowPerQuestionFeedback: true,
             allowedActions: { submit: true, redo: false },
           });
@@ -214,17 +385,19 @@ it('F-01 & F-02: keeps submit button enabled without fake submitting text during
           runId,
           attemptNo: 1,
           submittedAt: now,
-          feedbackMode: 'after_attempt',
+          feedbackMode: 'per_question',
           allowPerQuestionFeedback: true,
           allowedActions: { submit: false, redo: false },
-          view: makeProjectedView(runId),
+          view: fakeRun.sealCompleted(),
         });
       }
+      const shared = handleSharedKernelAuxFetch(url, init);
+      if (shared) return shared;
       throw new Error(`Unexpected request: ${url}`);
     }),
   );
 
-  render(
+  const { container } = render(
     <MemoryRouter initialEntries={[`/s/attempts/${attemptId}`]}>
       <Routes>
         <Route path="/s/attempts/:attemptId" element={<KernelStudentAttemptPage />} />
@@ -232,32 +405,35 @@ it('F-01 & F-02: keeps submit button enabled without fake submitting text during
     </MemoryRouter>,
   );
 
-  const submitBtn = await screen.findByRole('button', { name: '交卷' });
-  expect(submitBtn).toBeEnabled();
+  const input = await screen.findByPlaceholderText(/填写(填空|最终)答案/);
+  const workspaceBefore = container.querySelector('[data-slot="kernel-attempt-workspace"]');
 
-  // Trigger a slow background GET refresh
-  fireEvent.click(screen.getByRole('button', { name: '完成一道题' }));
+  // 单题提交触发宿主慢速后台 GET 刷新
+  fireEvent.change(input, { target: { value: '88' } });
+  fireEvent.click(screen.getByRole('button', { name: /^(提交本题|保存修改)$/ }));
   await waitFor(() => expect(refreshCalls).toBe(2));
 
-  // Button must stay enabled and keep text '交卷' while background refresh is in flight
   expect(screen.queryByRole('button', { name: '正在交卷…' })).toBeNull();
   expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled();
 
-  // Clicking submit immediately aborts the stale refresh GET without aborting the submit POST
   fireEvent.click(screen.getByRole('button', { name: '交卷' }));
   expect(slowRefreshSignal?.aborted).toBe(true);
 
-  await screen.findByText('已交卷');
+  await waitFor(() => {
+    expect(screen.queryByRole('button', { name: '交卷' })).toBeNull();
+  });
   expect(screen.queryByRole('alert')).toBeNull();
-  expect(screen.getByText(`run:${runId}:readonly:true:review:${attemptId}:hasView:true`)).toBeInTheDocument();
-  expect(harness.mounts).toBe(1);
+  expect(container.querySelector('[data-slot="kernel-attempt-workspace"]')).toBe(workspaceBefore);
 });
 
-it('F-05: flushes dirty drafts via draftBridge before sealing, and aborts sealing if any node flush fails', async () => {
+it('F-05: aborts whole-attempt /submit when pre-submit submit_delivery hits gateway 503 HTML error, then succeeds cleanly once gateway recovers', async () => {
   let submitPostCount = 0;
+  let gatewayDown = true;
+  const fakeRun = createFakeRunServer({ targetRunId: runId, nodeIds: ['q_1'] });
+
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes('/context')) {
         return ok({
@@ -272,6 +448,21 @@ it('F-05: flushes dirty drafts via draftBridge before sealing, and aborts sealin
           submittedAt: null,
         });
       }
+      if (url.includes(`/api/kernel/runs/${runId}/bootstrap`)) {
+        return Response.json({ ok: true, value: fakeRun.makeBootstrap() });
+      }
+      if (url.endsWith(`/api/kernel/runs/${runId}/commands`) && init?.method === 'POST') {
+        if (gatewayDown) {
+          return new Response('<html><body>503 Service Temporarily Unavailable</body></html>', {
+            status: 503,
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        return Response.json({
+          ok: true,
+          value: { fact: null, view: fakeRun.recordDelivery('q_1') },
+        });
+      }
       if (url.endsWith(`/wrong-practice/${runId}`)) {
         return ok({
           attemptId,
@@ -280,7 +471,7 @@ it('F-05: flushes dirty drafts via draftBridge before sealing, and aborts sealin
           submittedAt: null,
           feedbackMode: 'after_attempt',
           allowPerQuestionFeedback: true,
-          allowedActions: { submit: false, redo: false },
+          allowedActions: { submit: true, redo: false },
         });
       }
       if (url.endsWith(`/wrong-practice/${runId}/submit`)) {
@@ -293,9 +484,11 @@ it('F-05: flushes dirty drafts via draftBridge before sealing, and aborts sealin
           feedbackMode: 'after_attempt',
           allowPerQuestionFeedback: true,
           allowedActions: { submit: false, redo: false },
-          view: makeProjectedView(runId),
+          view: fakeRun.sealCompleted(),
         });
       }
+      const shared = handleSharedKernelAuxFetch(url, init);
+      if (shared) return shared;
       throw new Error(`Unexpected request: ${url}`);
     }),
   );
@@ -308,44 +501,40 @@ it('F-05: flushes dirty drafts via draftBridge before sealing, and aborts sealin
     </MemoryRouter>,
   );
 
-  const submitBtn = await screen.findByRole('button', { name: '交卷' });
-  expect(submitBtn).toBeEnabled();
+  const input = await screen.findByPlaceholderText(/填写(填空|最终)答案/);
+  fireEvent.change(input, { target: { value: '99' } });
 
-  // First attempt: flushUnsubmittedDrafts fails -> must abort whole-run submit POST
-  const failingFlush = vi.fn(async () => false);
-  act(() => {
-    harness.latestBridgeSetter?.({
-      hasUnsubmittedDraftChanges: true,
-      canSatisfyAllRequiredOnFlush: true,
-      flushUnsubmittedDrafts: failingFlush,
-    });
-  });
-
-  fireEvent.click(submitBtn);
-  await waitFor(() => expect(failingFlush).toHaveBeenCalledTimes(1));
-  expect(submitPostCount).toBe(0);
-  expect(screen.queryByText('已交卷')).toBeNull();
-  expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled();
-
-  // Second attempt: flushUnsubmittedDrafts succeeds -> proceeds to POST /submit and switches read-only in place
-  const succeedingFlush = vi.fn(async () => true);
-  act(() => {
-    harness.latestBridgeSetter?.({
-      hasUnsubmittedDraftChanges: true,
-      canSatisfyAllRequiredOnFlush: true,
-      flushUnsubmittedDrafts: succeedingFlush,
-    });
-  });
-
+  // 第一次点击交卷：网关 503 导致草稿刷盘失败 -> 严禁调用 /submit
   fireEvent.click(screen.getByRole('button', { name: '交卷' }));
-  await screen.findByText('已交卷');
-  expect(succeedingFlush).toHaveBeenCalledTimes(1);
-  expect(submitPostCount).toBe(1);
-  expect(harness.mounts).toBe(1);
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled();
+  });
+  expect(submitPostCount).toBe(0);
+
+  // 网关恢复后再次点击交卷：先重放草稿 submit_delivery，再调 /submit 收卷
+  gatewayDown = false;
+  fireEvent.click(screen.getByRole('button', { name: '交卷' }));
+  await waitFor(() => expect(submitPostCount).toBe(1));
+  await waitFor(() => expect(screen.queryByRole('button', { name: '交卷' })).toBeNull());
 });
 
-it('F-02 & F-05 across Assignment (5-state union) and Course shells: flushes dirty drafts, submits in place without remounting, and only remounts on new redo runId', async () => {
+it('F-02 & F-05 across Assignment and Course shells on /s: guards unanswered required questions on manual submit, submits in place without remounting, and remounts on new redo runId', async () => {
   let asgnSubmitted = false;
+  const order: string[] = [];
+  const asgnRunA = createFakeRunServer({
+    targetRunId: 'run_asgn_a',
+    nodeIds: ['q_1', 'q_2'],
+  });
+  const asgnRunB = createFakeRunServer({
+    targetRunId: 'run_asgn_b',
+    nodeIds: ['q_1'],
+  });
+  const courseRunA = createFakeRunServer({
+    targetRunId: 'run_course_a',
+    nodeIds: ['q_1'],
+    answeredNodeIds: ['q_1'],
+  });
+
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -361,11 +550,28 @@ it('F-02 & F-05 across Assignment (5-state union) and Course shells: flushes dir
             submittedAt: asgnSubmitted ? now : null,
             feedbackMode: 'after_attempt',
             allowPerQuestionFeedback: true,
-            allowedActions: { submit: false, redo: asgnSubmitted },
+            allowedActions: { submit: !asgnSubmitted, redo: asgnSubmitted },
           },
         });
       }
+      if (url.includes('/api/kernel/runs/run_asgn_a/bootstrap')) {
+        return Response.json({ ok: true, value: asgnRunA.makeBootstrap() });
+      }
+      if (url.endsWith('/api/kernel/runs/run_asgn_a/commands') && init?.method === 'POST') {
+        const cmd = JSON.parse(String(init.body ?? '{}')) as {
+          kind?: string;
+          nodeId?: string;
+          entries?: readonly { readonly payload?: { readonly kind?: string; readonly value?: unknown } }[];
+        };
+        const payloadKind = cmd.entries?.[0]?.payload?.kind ?? 'scalar';
+        order.push(`${cmd.kind}:${cmd.nodeId}:${payloadKind}`);
+        return Response.json({
+          ok: true,
+          value: { fact: null, view: asgnRunA.recordDelivery(cmd.nodeId ?? 'q_1', cmd.entries) },
+        });
+      }
       if (url.endsWith(`/api/student/assignments/${assignmentId}/submit`)) {
+        order.push('asgn:submit');
         asgnSubmitted = true;
         return ok({
           attemptId,
@@ -375,7 +581,7 @@ it('F-02 & F-05 across Assignment (5-state union) and Course shells: flushes dir
           feedbackMode: 'after_attempt',
           allowPerQuestionFeedback: true,
           allowedActions: { submit: false, redo: true },
-          view: makeProjectedView('run_asgn_a'),
+          view: asgnRunA.sealCompleted(),
         });
       }
       if (url.endsWith(`/api/student/assignments/${assignmentId}/attempt`)) {
@@ -388,8 +594,11 @@ it('F-02 & F-05 across Assignment (5-state union) and Course shells: flushes dir
           submittedAt: null,
           feedbackMode: 'per_question',
           allowPerQuestionFeedback: true,
-          allowedActions: { submit: false, redo: false },
+          allowedActions: { submit: true, redo: false },
         });
+      }
+      if (url.includes('/api/kernel/runs/run_asgn_b/bootstrap')) {
+        return Response.json({ ok: true, value: asgnRunB.makeBootstrap() });
       }
       if (url.endsWith(`/api/student/courses/${courseId}/units/unit_1/attempt`)) {
         return ok({
@@ -402,6 +611,9 @@ it('F-02 & F-05 across Assignment (5-state union) and Course shells: flushes dir
           allowedActions: { submit: true, redo: false },
         });
       }
+      if (url.includes('/api/kernel/runs/run_course_a/bootstrap')) {
+        return Response.json({ ok: true, value: courseRunA.makeBootstrap() });
+      }
       if (url.endsWith(`/api/student/courses/${courseId}/units/unit_1/submit`)) {
         return ok({
           attemptId,
@@ -411,9 +623,11 @@ it('F-02 & F-05 across Assignment (5-state union) and Course shells: flushes dir
           feedbackMode: 'per_question',
           allowPerQuestionFeedback: true,
           allowedActions: { submit: false, redo: true },
-          view: makeProjectedView('run_course_a'),
+          view: courseRunA.sealCompleted(),
         });
       }
+      const shared = handleSharedKernelAuxFetch(url, init);
+      if (shared) return shared;
       throw new Error(`Unexpected request: ${url}`);
     }),
   );
@@ -426,36 +640,44 @@ it('F-02 & F-05 across Assignment (5-state union) and Course shells: flushes dir
     </MemoryRouter>,
   );
 
-  expect(await screen.findByRole('button', { name: '交卷' })).toBeEnabled();
-  expect(harness.mounts).toBe(1);
+  const inputs = await screen.findAllByPlaceholderText(/填写(填空|最终)答案/);
+  const workspaceBefore = asgnRender.container.querySelector('[data-slot="kernel-attempt-workspace"]');
+  expect(workspaceBefore).not.toBeNull();
 
-  const asgnFlush = vi.fn(async () => true);
-  act(() => {
-    harness.latestBridgeSetter?.({
-      hasUnsubmittedDraftChanges: true,
-      canSatisfyAllRequiredOnFlush: true,
-      flushUnsubmittedDrafts: asgnFlush,
-    });
-  });
-  fireEvent.click(await screen.findByRole('button', { name: '交卷' }));
-  await screen.findByText('已交卷');
-  expect(asgnFlush).toHaveBeenCalledTimes(1);
-  // In-place submit: zero remount!
-  expect(harness.mounts).toBe(1);
-  expect(screen.getByText(`run:run_asgn_a:readonly:true:review:${attemptId}:hasView:true`)).toBeInTheDocument();
+  // 仅填写第 1 题草稿，保留第 2 题未答 -> 点击交卷：先刷第 1 题 submit_delivery，再弹出「还有 1 道题未作答。」确认弹窗
+  fireEvent.change(inputs[0]!, { target: { value: '12' } });
+  fireEvent.click(screen.getByRole('button', { name: '交卷' }));
 
-  // Enter choosing_redo, cancel back to active_run, then confirm redo -> new runId mounts cleanly
-  fireEvent.click(screen.getByRole('button', { name: '再做一次' }));
+  const confirmDialog = await screen.findByRole('dialog', { name: '交卷前请确认' });
+  expect(confirmDialog).toHaveTextContent('还有 1 道题未作答。');
+  expect(order).toEqual(['submit_delivery:q_1:scalar']);
+
+  fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认交卷' }));
+  await waitFor(() => expect(order).toEqual(['submit_delivery:q_1:scalar', 'submit_delivery:q_2:explicit_blank', 'asgn:submit']));
+  await waitFor(() => expect(screen.queryByRole('button', { name: '交卷' })).toBeNull());
+  expect(asgnRender.container.querySelector('[data-slot="kernel-attempt-workspace"]')).toBe(workspaceBefore);
+
+  // 进入重做选择 -> 取消回到原卷 -> 确认重做切换至新 run_asgn_b（此时才挂载新工作区实例）
+  fireEvent.click((await screen.findAllByRole('button', { name: '再做一次' }))[0]!);
   fireEvent.click(await screen.findByRole('button', { name: '取消' }));
-  expect(await screen.findByText('已交卷')).toBeInTheDocument();
-  fireEvent.click(screen.getByRole('button', { name: '再做一次' }));
+  await waitFor(() => {
+    expect(asgnRender.container.querySelector('[data-slot="kernel-attempt-workspace"]')).not.toBeNull();
+    expect(screen.getAllByRole('button', { name: '再做一次' }).length).toBeGreaterThan(0);
+  });
+
+  fireEvent.click(screen.getAllByRole('button', { name: '再做一次' })[0]!);
   fireEvent.click(await screen.findByRole('button', { name: '开始作答' }));
-  expect(await screen.findByText(/run:run_asgn_b:readonly:false/)).toBeInTheDocument();
+
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: '交卷' })).toBeEnabled();
+  });
+  const workspaceRedo = asgnRender.container.querySelector('[data-slot="kernel-attempt-workspace"]');
+  expect(workspaceRedo).not.toBeNull();
+  expect(workspaceRedo).not.toBe(workspaceBefore);
   asgnRender.unmount();
 
-  // Course shell in-place submit check
-  harness.mounts = 0;
-  render(
+  // Course shell 原地交卷不卸载验证
+  const courseRender = render(
     <MemoryRouter initialEntries={[`/s/courses/${courseId}/units/unit_1`]}>
       <Routes>
         <Route path="/s/courses/:id/units/:unitId" element={<KernelStudentCourseUnitRunPage />} />
@@ -463,9 +685,10 @@ it('F-02 & F-05 across Assignment (5-state union) and Course shells: flushes dir
     </MemoryRouter>,
   );
   const courseSubmit = await screen.findByRole('button', { name: '交卷' });
-  expect(harness.mounts).toBe(1);
+  const courseWorkspaceBefore = courseRender.container.querySelector('[data-slot="kernel-attempt-workspace"]');
   fireEvent.click(courseSubmit);
-  await screen.findByText('已交卷');
-  expect(harness.mounts).toBe(1);
-  expect(screen.getByText(`run:run_course_a:readonly:true:review:${attemptId}:hasView:true`)).toBeInTheDocument();
+  await waitFor(() => expect(screen.queryByRole('button', { name: '交卷' })).toBeNull());
+  expect(courseRender.container.querySelector('[data-slot="kernel-attempt-workspace"]')).toBe(
+    courseWorkspaceBefore,
+  );
 });

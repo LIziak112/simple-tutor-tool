@@ -10,11 +10,109 @@ import {
 } from 'react';
 import { AttemptStickyActionBar } from '@/components/patterns/AttemptStickyActionBar';
 import { Button } from '@/components/ui/button';
+import {
+  formatAttemptSubmitConfirmDetail,
+  formatAttemptSubmitConfirmSummary,
+  UI_COPY,
+} from '@/lib/copy';
+import type {
+  AttemptPostFlushInspection,
+  AttemptSubmitTrigger,
+} from './attempt-session-adapter.js';
 import { useLgViewport } from './KernelAttemptShellParts.js';
 
-export interface PostFlushInspectionResult {
-  readonly unansweredQuestionNos: readonly number[];
-  readonly flaggedQuestionNos: readonly number[];
+export type PostFlushInspectionResult = AttemptPostFlushInspection;
+
+export interface AttemptSubmitConfirmDialogProps {
+  readonly inspection: AttemptPostFlushInspection | null;
+  readonly busy: boolean;
+  readonly onCancel: () => void;
+  readonly onConfirm: () => void;
+}
+
+export function AttemptSubmitConfirmDialog({
+  inspection,
+  busy,
+  onCancel,
+  onConfirm,
+}: AttemptSubmitConfirmDialogProps) {
+  useEffect(() => {
+    if (!inspection) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !busy) {
+        event.stopPropagation();
+        onCancel();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [busy, inspection, onCancel]);
+
+  if (!inspection) return null;
+
+  const summaryLine = formatAttemptSubmitConfirmSummary(
+    inspection.unansweredQuestionNos.length,
+  );
+  const detailLine = formatAttemptSubmitConfirmDetail(
+    inspection.unansweredQuestionNos,
+    inspection.flaggedQuestionNos,
+  );
+
+  return (
+    <div
+      data-slot="attempt-submit-confirm-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !busy) {
+          onCancel();
+        }
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="attempt-submit-confirm-title"
+        className="w-full max-w-md space-y-4 rounded-2xl border border-[var(--border-subtle)] bg-card p-6 text-card-foreground shadow-[var(--overlay-shadow)]"
+      >
+        <div className="space-y-1.5">
+          <h2
+            id="attempt-submit-confirm-title"
+            className="text-base font-semibold text-foreground"
+          >
+            {UI_COPY.attemptGuards.submitConfirmTitle}
+          </h2>
+          {summaryLine ? (
+            <p className="text-sm font-medium text-foreground">{summaryLine}</p>
+          ) : null}
+          <p className="text-sm leading-relaxed text-muted-foreground">
+            {detailLine}
+          </p>
+        </div>
+
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy}
+            onClick={onCancel}
+            className="min-h-11"
+          >
+            {UI_COPY.attemptGuards.returnToCheckAction}
+          </Button>
+          <Button
+            type="button"
+            disabled={busy}
+            onClick={onConfirm}
+            className="min-h-11 font-semibold"
+          >
+            {busy
+              ? UI_COPY.attemptGuards.submittingAction
+              : UI_COPY.attemptGuards.confirmSubmitAction}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export interface KernelAttemptBottomBarProps {
@@ -40,6 +138,8 @@ export interface KernelAttemptBottomBarProps {
   readonly onFlushDirtyNodes: () => Promise<boolean>;
   readonly onInspectPostFlushState: () => PostFlushInspectionResult;
   readonly onSealBlankNodesAndSubmit?: (() => Promise<boolean>) | undefined;
+  readonly onHostRequestSubmit?: ((trigger: AttemptSubmitTrigger) => Promise<boolean>) | undefined;
+  readonly hostSubmitting?: boolean | undefined;
   readonly onRedoAttempt?: (() => void) | undefined;
   readonly extraBottomActions?: ReactNode | undefined;
   readonly noticesSlot?: ReactNode | undefined;
@@ -73,24 +173,10 @@ function useIsAnyAnnotationActive(
   return useSyncExternalStore(subscribe, getSnapshot, () => false);
 }
 
-function formatSubmitConfirmMessage(
-  unansweredQuestionNos: readonly number[],
-  flaggedQuestionNos: readonly number[],
-): string {
-  const parts: string[] = [];
-  if (unansweredQuestionNos.length > 0) {
-    parts.push(`第 ${unansweredQuestionNos.join('、')} 题尚未作答`);
-  }
-  if (flaggedQuestionNos.length > 0) {
-    parts.push(`第 ${flaggedQuestionNos.join('、')} 题标为待检查`);
-  }
-  return `${parts.join('，')}，确认现在交卷吗？`;
-}
-
 /**
  * 工作台唯一内建吸底操作栏与整卷交卷确认状态机（复用 AttemptStickyActionBar，零 transform / backdrop-filter / contain）。
- * - 当任意题目的可写题面圈画激活时自动让位给底部圈画工具栏；
- * - 当宽屏（lg:）左侧 196px 常驻答题卡窄轨展开时，同步隐藏重复的 [答题卡] 与 [下一未答] 按钮，仅保留进度条与 [交卷]。
+ * - 当通过 `KernelAttemptHost` 托管时，交卷与确认弹窗由 `onHostRequestSubmit` 统一编排；
+ * - 当孤立挂载 `<KernelAttemptWorkspace>` 单测时，平滑回退至本地 `AttemptSubmitConfirmDialog`。
  */
 export function KernelAttemptBottomBar({
   layoutMode,
@@ -115,6 +201,8 @@ export function KernelAttemptBottomBar({
   onFlushDirtyNodes,
   onInspectPostFlushState,
   onSealBlankNodesAndSubmit,
+  onHostRequestSubmit,
+  hostSubmitting = false,
   onRedoAttempt,
   extraBottomActions,
   noticesSlot,
@@ -126,15 +214,18 @@ export function KernelAttemptBottomBar({
   const isLgViewport = useLgViewport();
   const hideRailDuplicates = wideRailExpanded && isLgViewport;
 
-  const [submitBusy, setSubmitBusy] = useState(false);
+  const [localSubmitBusy, setLocalSubmitBusy] = useState(false);
   const [confirmState, setConfirmState] = useState<PostFlushInspectionResult | null>(null);
   const busyLockRef = useRef(false);
   const handledExternalSeqRef = useRef(externalSubmitRequestSeq);
 
+  const submitBusy = localSubmitBusy || hostSubmitting;
+  const canRequestWholeSubmit = Boolean(onHostRequestSubmit || onSealBlankNodesAndSubmit);
+
   const executeFinalSealAndSubmit = useCallback(async () => {
     if (!onSealBlankNodesAndSubmit || busyLockRef.current) return;
     busyLockRef.current = true;
-    setSubmitBusy(true);
+    setLocalSubmitBusy(true);
     try {
       const ok = await onSealBlankNodesAndSubmit();
       if (ok) {
@@ -142,14 +233,26 @@ export function KernelAttemptBottomBar({
       }
     } finally {
       busyLockRef.current = false;
-      setSubmitBusy(false);
+      setLocalSubmitBusy(false);
     }
   }, [onSealBlankNodesAndSubmit]);
 
   const startSubmitInspectionFlow = useCallback(async () => {
-    if (readOnly || !onSealBlankNodesAndSubmit || busyLockRef.current) return;
+    if (readOnly || busyLockRef.current || hostSubmitting) return;
+    if (onHostRequestSubmit) {
+      busyLockRef.current = true;
+      setLocalSubmitBusy(true);
+      try {
+        await onHostRequestSubmit('manual');
+      } finally {
+        busyLockRef.current = false;
+        setLocalSubmitBusy(false);
+      }
+      return;
+    }
+    if (!onSealBlankNodesAndSubmit) return;
     busyLockRef.current = true;
-    setSubmitBusy(true);
+    setLocalSubmitBusy(true);
     try {
       const flushed = await onFlushDirtyNodes();
       if (!flushed) return;
@@ -167,9 +270,16 @@ export function KernelAttemptBottomBar({
       }
     } finally {
       busyLockRef.current = false;
-      setSubmitBusy(false);
+      setLocalSubmitBusy(false);
     }
-  }, [onFlushDirtyNodes, onInspectPostFlushState, onSealBlankNodesAndSubmit, readOnly]);
+  }, [
+    hostSubmitting,
+    onFlushDirtyNodes,
+    onHostRequestSubmit,
+    onInspectPostFlushState,
+    onSealBlankNodesAndSubmit,
+    readOnly,
+  ]);
 
   useEffect(() => {
     if (externalSubmitRequestSeq !== handledExternalSeqRef.current) {
@@ -177,18 +287,6 @@ export function KernelAttemptBottomBar({
       void startSubmitInspectionFlow();
     }
   }, [externalSubmitRequestSeq, startSubmitInspectionFlow]);
-
-  useEffect(() => {
-    if (!confirmState) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busyLockRef.current) {
-        event.stopPropagation();
-        setConfirmState(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmState]);
 
   if (!readOnly && annotationActive) {
     return null;
@@ -315,7 +413,7 @@ export function KernelAttemptBottomBar({
               </Button>
             ) : null}
 
-            {!readOnly && onSealBlankNodesAndSubmit ? (
+            {!readOnly && canRequestWholeSubmit ? (
               <Button
                 type="button"
                 disabled={submitBusy}
@@ -324,7 +422,9 @@ export function KernelAttemptBottomBar({
                 }}
                 className="h-11 min-w-[88px] px-4 text-base font-semibold"
               >
-                {submitBusy ? '正在交卷…' : '交卷'}
+                {submitBusy
+                  ? UI_COPY.attemptGuards.submittingAction
+                  : UI_COPY.attemptGuards.submitButtonLabel}
               </Button>
             ) : null}
 
@@ -342,60 +442,15 @@ export function KernelAttemptBottomBar({
         }
       />
 
-      {confirmState ? (
-        <div
-          data-slot="attempt-submit-confirm-backdrop"
-          onClick={(event) => {
-            if (event.target === event.currentTarget && !submitBusy) {
-              setConfirmState(null);
-            }
+      {!onHostRequestSubmit ? (
+        <AttemptSubmitConfirmDialog
+          inspection={confirmState}
+          busy={submitBusy}
+          onCancel={() => setConfirmState(null)}
+          onConfirm={() => {
+            void executeFinalSealAndSubmit();
           }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="attempt-submit-confirm-title"
-            className="w-full max-w-md space-y-4 rounded-2xl border border-[var(--border-subtle)] bg-card p-6 text-card-foreground shadow-[var(--overlay-shadow)]"
-          >
-            <div className="space-y-1.5">
-              <h2
-                id="attempt-submit-confirm-title"
-                className="text-base font-semibold text-foreground"
-              >
-                交卷前请确认
-              </h2>
-              <p className="text-sm leading-relaxed text-muted-foreground">
-                {formatSubmitConfirmMessage(
-                  confirmState.unansweredQuestionNos,
-                  confirmState.flaggedQuestionNos,
-                )}
-              </p>
-            </div>
-
-            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-              <Button
-                type="button"
-                variant="outline"
-                disabled={submitBusy}
-                onClick={() => setConfirmState(null)}
-                className="min-h-11"
-              >
-                返回检查
-              </Button>
-              <Button
-                type="button"
-                disabled={submitBusy}
-                onClick={() => {
-                  void executeFinalSealAndSubmit();
-                }}
-                className="min-h-11 font-semibold"
-              >
-                {submitBusy ? '正在交卷…' : '确认交卷'}
-              </Button>
-            </div>
-          </div>
-        </div>
+        />
       ) : null}
     </>
   );

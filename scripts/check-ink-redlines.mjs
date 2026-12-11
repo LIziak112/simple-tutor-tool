@@ -13,6 +13,7 @@ export const INK_ANCESTOR_FILES = [
   'apps/web/src/components/patterns/FocusCabinHeader.tsx',
   'apps/web/src/components/patterns/AttemptStickyActionBar.tsx',
   'apps/web/src/components/patterns/QuestionPillStrip.tsx',
+  'apps/web/src/kernel/KernelAttemptHost.tsx',
   'apps/web/src/kernel/KernelRunPage.tsx',
   'apps/web/src/kernel/KernelAssignmentPage.tsx',
   'apps/web/src/kernel/KernelMigratedPages.tsx',

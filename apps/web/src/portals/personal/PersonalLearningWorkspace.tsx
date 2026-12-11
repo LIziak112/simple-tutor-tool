@@ -19,7 +19,7 @@ import { type PortalRoutes, usePortalRuntime } from "@/features/runtime/portal-r
 import { recordsReturnTarget } from "@/features/student/record-review-navigation";
 import { studentCoursesKey } from "@/features/student/student-queries";
 import { useStudentWorkspace } from "@/features/student/student-workspace-layout";
-import type { KernelWorkspaceDraftBridge } from "@/kernel/KernelAttemptWorkspace";
+import { KernelAttemptHost } from "@/kernel/KernelAttemptHost";
 import {
   CourseUnitLandingHttpErrorCard,
   type CourseUnitStartOptionsPayload,
@@ -27,7 +27,7 @@ import {
   KernelCourseUnitLandingView,
 } from "@/kernel/KernelCourseUnitLandingView";
 import { KernelLessonOutlineFrame } from "@/kernel/KernelLessonOutlineFrame";
-import { KernelRunPage, projectedViewPayloadSchema } from "@/kernel/KernelRunPage";
+import { projectedViewPayloadSchema } from "@/kernel/KernelRunPage";
 import { ApiError, callApiData, isAbortReason } from "@/lib/api-response";
 
 const studentHeaders = { "x-portal": "student" };
@@ -154,16 +154,18 @@ function PersonalRun({
   onRedo?: ((attempt: AttemptWithOptionalView) => void) | undefined;
 }) {
   useStudentWorkspace();
-  const { signal } = usePortalRuntime();
-  const [draftBridge, setDraftBridge] = useState<KernelWorkspaceDraftBridge | null>(null);
+  const { signal: portalSignal } = usePortalRuntime();
 
   const submit = useMutation({
-    mutationFn: async (courseEndpoint: string) => {
-      if (draftBridge && !(await draftBridge.flushUnsubmittedDrafts())) {
-        throw new Error("请先填写答案或完成草稿保存后再交卷。");
-      }
-      return courseAction(courseEndpoint, "submit", signal, runId, querySuffix, false);
-    },
+    mutationFn: async (vars: { readonly courseEndpoint: string; readonly hostSignal: AbortSignal; readonly targetRunId: string }) =>
+      courseAction(
+        vars.courseEndpoint,
+        "submit",
+        AbortSignal.any([portalSignal, vars.hostSignal]),
+        vars.targetRunId,
+        querySuffix,
+        false,
+      ),
     onSuccess: onSubmitted,
   });
 
@@ -172,7 +174,7 @@ function PersonalRun({
       courseAction(
         courseEndpoint,
         "redo",
-        signal,
+        portalSignal,
         runId,
         querySuffix,
         usePracticeWorkflow,
@@ -181,17 +183,12 @@ function PersonalRun({
     onSuccess: (next) => onRedo?.(next),
   });
 
-  const actionError = submit.error ?? redo.error;
-
   return (
-    <KernelRunPage
-      key={runId}
-      portal="student"
-      runIdOverride={runId}
+    <KernelAttemptHost
+      runId={runId}
       reviewAttemptId={attemptId}
       readOnly={submitted}
       latestServerView={latestView}
-      onDraftBridgeChange={setDraftBridge}
       headerTitle={title}
       backHref={backHref}
       backLabel={backLabel}
@@ -208,27 +205,35 @@ function PersonalRun({
           : undefined
       }
       hasFixedBottomBar={!isLesson && Boolean(endpoint)}
-      onSubmitAttempt={
-        endpoint && !submitted
-          ? async () => {
-              await submit.mutateAsync(endpoint);
-            }
-          : undefined
-      }
-      onRedoAttempt={
-        endpoint && submitted && onRedo && !redo.isPending
-          ? () => {
-              redo.mutate(endpoint);
-            }
-          : undefined
-      }
       bottomNoticesSlot={
-        actionError ? (
+        redo.error ? (
           <p role="alert" className="text-destructive">
-            {actionError.message}
+            {redo.error.message}
           </p>
         ) : undefined
       }
+      adapter={{
+        commitSubmit:
+          endpoint && !submitted
+            ? async ({ runId: targetRunId, signal: hostSignal }) => {
+                const updated = await submit.mutateAsync({
+                  courseEndpoint: endpoint,
+                  hostSignal,
+                  targetRunId,
+                });
+                return {
+                  submittedAt: updated.submittedAt,
+                  ...(updated.view ? { latestView: updated.view } : {}),
+                };
+              }
+            : undefined,
+        onRedoAttempt:
+          endpoint && submitted && onRedo && !redo.isPending
+            ? () => {
+                redo.mutate(endpoint);
+              }
+            : undefined,
+      }}
     />
   );
 }
@@ -249,9 +254,8 @@ function PersonalWrongRun({
   onSubmitted: () => void;
 }) {
   useStudentWorkspace();
-  const { signal, subject } = usePortalRuntime();
+  const { signal: portalSignal, subject } = usePortalRuntime();
   const cache = useQueryClient();
-  const [draftBridge, setDraftBridge] = useState<KernelWorkspaceDraftBridge | null>(null);
   const wrongKey = ["student", "personal-wrong-practice", subject?.id, runId] as const;
   const wrong = useQuery({
     queryKey: wrongKey,
@@ -260,12 +264,12 @@ function PersonalWrongRun({
     queryFn: ({ signal: querySignal }) => wrongPracticeAction(runId, false, querySignal),
   });
   const submit = useMutation({
-    mutationFn: async () => {
-      if (draftBridge && !(await draftBridge.flushUnsubmittedDrafts())) {
-        throw new Error("请先完成题目草稿保存后再交卷。");
-      }
-      return wrongPracticeAction(runId, true, signal);
-    },
+    mutationFn: async (vars: { readonly targetRunId: string; readonly hostSignal: AbortSignal }) =>
+      wrongPracticeAction(
+        vars.targetRunId,
+        true,
+        AbortSignal.any([portalSignal, vars.hostSignal]),
+      ),
     onSuccess: (updated) => {
       cache.setQueryData(wrongKey, updated);
       onSubmitted();
@@ -290,50 +294,49 @@ function PersonalWrongRun({
   }
   const attempt = wrong.data;
   const submitted = attempt.submittedAt !== null;
-  const notice = submit.error?.message;
 
   return (
-    <div aria-label="错题练习交卷状态">
-      <KernelRunPage
-        key={runId}
-        portal="student"
-        runIdOverride={runId}
-        reviewAttemptId={attemptId}
-        readOnly={submitted}
-        latestServerView={attempt.view}
-        onDraftBridgeChange={setDraftBridge}
-        headerTitle={`错题重练 · 第 ${attempt.attemptNo} 次`}
-        backHref={backHref}
-        backLabel={backLabel}
-        feedbackMode={attempt.feedbackMode}
-        hasFixedBottomBar
-        onSubmitAttempt={
-          !submitted
-            ? async () => {
-                await submit.mutateAsync();
-              }
-            : undefined
-        }
-        extraBottomActions={
-          <Button
-            asChild
-            variant="outline"
-            size="sm"
-            className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11"
-          >
-            <Link to={wrongBookHref}>返回错题本</Link>
-          </Button>
-        }
-        bottomNoticesSlot={
-          notice ? (
-            <p role="alert" className="text-destructive">
-              {notice}
-            </p>
-          ) : undefined
-        }
-        onCommandComplete={!submitted ? () => { void wrong.refetch(); } : undefined}
-      />
-    </div>
+    <KernelAttemptHost
+      sectionAriaLabel="错题练习交卷状态"
+      runId={runId}
+      reviewAttemptId={attemptId}
+      readOnly={submitted}
+      latestServerView={attempt.view}
+      headerTitle={`错题重练 · 第 ${attempt.attemptNo} 次`}
+      backHref={backHref}
+      backLabel={backLabel}
+      feedbackMode={attempt.feedbackMode}
+      hasFixedBottomBar
+      extraBottomActions={
+        <Button
+          asChild
+          variant="outline"
+          size="sm"
+          className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11"
+        >
+          <Link to={wrongBookHref}>返回错题本</Link>
+        </Button>
+      }
+      adapter={{
+        onBeforeSubmit: () => {
+          void cache.cancelQueries({ queryKey: wrongKey });
+        },
+        commitSubmit: !submitted
+          ? async ({ runId: targetRunId, signal: hostSignal }) => {
+              const updated = await submit.mutateAsync({ targetRunId, hostSignal });
+              return {
+                submittedAt: updated.submittedAt,
+                ...(updated.view ? { latestView: updated.view } : {}),
+              };
+            }
+          : undefined,
+        onCommandComplete: !submitted
+          ? () => {
+              void wrong.refetch();
+            }
+          : undefined,
+      }}
+    />
   );
 }
 
@@ -570,9 +573,8 @@ function LessonRunSession({
   querySuffix: string;
   backHref: string;
 }) {
-  const { signal, subject } = usePortalRuntime();
+  const { signal: portalSignal, subject } = usePortalRuntime();
   const cache = useQueryClient();
-  const [draftBridge, setDraftBridge] = useState<KernelWorkspaceDraftBridge | null>(null);
   const endpoint = `/api/student/lectures/${encodeURIComponent(id)}/lesson`;
   const lessonKey = ["student", "personal-lesson-attempt", subject?.id, id, querySuffix] as const;
   const lesson = useQuery({
@@ -582,17 +584,25 @@ function LessonRunSession({
     queryFn: ({ signal: querySignal }) =>
       courseAction(endpoint, "attempt", querySignal, undefined, querySuffix),
   });
-  const act = useMutation({
-    mutationFn: async (vars: { action: "submit" | "redo"; runId: string }) => {
-      if (
-        vars.action === "submit" &&
-        draftBridge &&
-        !(await draftBridge.flushUnsubmittedDrafts())
-      ) {
-        throw new Error("请先保存随堂练习草稿后再交卷。");
-      }
-      return courseAction(endpoint, vars.action, signal, vars.runId, querySuffix);
+  const submit = useMutation({
+    mutationFn: (vars: { readonly runId: string; readonly hostSignal: AbortSignal }) =>
+      courseAction(
+        endpoint,
+        "submit",
+        AbortSignal.any([portalSignal, vars.hostSignal]),
+        vars.runId,
+        querySuffix,
+      ),
+    onSuccess: (updated) => {
+      cache.setQueryData(lessonKey, updated);
+      void cache.invalidateQueries({ queryKey: studentCoursesKey });
+      void cache.invalidateQueries({ queryKey: ["student", "records"] });
+      void cache.invalidateQueries({ queryKey: ["student", "lesson"] });
     },
+  });
+  const redo = useMutation({
+    mutationFn: (targetRunId: string) =>
+      courseAction(endpoint, "redo", portalSignal, targetRunId, querySuffix),
     onSuccess: (updated) => {
       cache.setQueryData(lessonKey, updated);
       void cache.invalidateQueries({ queryKey: studentCoursesKey });
@@ -615,53 +625,55 @@ function LessonRunSession({
   const submitted = attempt.submittedAt !== null;
 
   return (
-    <div aria-label="讲练交卷状态">
-      <KernelRunPage
-        key={attempt.runId}
-        portal="student"
-        runIdOverride={attempt.runId}
-        reviewAttemptId={attempt.attemptId}
-        readOnly={submitted}
-        latestServerView={attempt.view}
-        onDraftBridgeChange={setDraftBridge}
-        headerTitle="边学边练"
-        headerSubtitle={`第 ${attempt.attemptNo} 次作答`}
-        backHref={backHref}
-        backLabel="返回讲练概览"
-        feedbackMode={attempt.feedbackMode}
-        isLesson
-        wrapWorkspace={({ runId, spec, publicItems, children }) => (
-          <KernelLessonOutlineFrame runId={runId} spec={spec} publicItems={publicItems}>
-            {children}
-          </KernelLessonOutlineFrame>
-        )}
-        hasFixedBottomBar={false}
-        onSubmitAttempt={
-          !submitted
-            ? async () => {
-                await act.mutateAsync({ action: "submit", runId: attempt.runId });
-              }
-            : undefined
-        }
-        onRedoAttempt={
-          submitted && attempt.allowedActions.redo && !act.isPending
+    <KernelAttemptHost
+      sectionAriaLabel="讲练交卷状态"
+      runId={attempt.runId}
+      reviewAttemptId={attempt.attemptId}
+      readOnly={submitted}
+      latestServerView={attempt.view}
+      headerTitle="边学边练"
+      headerSubtitle={`第 ${attempt.attemptNo} 次作答`}
+      backHref={backHref}
+      backLabel="返回讲练概览"
+      feedbackMode={attempt.feedbackMode}
+      isLesson
+      wrapWorkspace={({ runId, spec, publicItems, children }) => (
+        <KernelLessonOutlineFrame runId={runId} spec={spec} publicItems={publicItems}>
+          {children}
+        </KernelLessonOutlineFrame>
+      )}
+      hasFixedBottomBar={false}
+      bottomNoticesSlot={
+        redo.error ? (
+          <p className="text-destructive" role="alert">
+            {redo.error.message}
+          </p>
+        ) : undefined
+      }
+      adapter={{
+        onBeforeSubmit: () => {
+          void cache.cancelQueries({ queryKey: lessonKey });
+        },
+        commitSubmit: !submitted
+          ? async ({ runId: targetRunId, signal: hostSignal }) => {
+              const updated = await submit.mutateAsync({ runId: targetRunId, hostSignal });
+              return {
+                submittedAt: updated.submittedAt,
+                ...(updated.view ? { latestView: updated.view } : {}),
+              };
+            }
+          : undefined,
+        onRedoAttempt:
+          submitted && attempt.allowedActions.redo && !redo.isPending
             ? () => {
-                act.mutate({ action: "redo", runId: attempt.runId });
+                redo.mutate(attempt.runId);
               }
-            : undefined
-        }
-        bottomNoticesSlot={
-          act.error ? (
-            <p className="text-destructive" role="alert">
-              {act.error.message}
-            </p>
-          ) : undefined
-        }
-        onCommandComplete={() => {
+            : undefined,
+        onCommandComplete: () => {
           void lesson.refetch();
-        }}
-      />
-    </div>
+        },
+      }}
+    />
   );
 }
 
@@ -735,48 +747,44 @@ export function PersonalAttemptReviewPage() {
   };
   if (record.sourceType === "wrong") {
     return (
-      <>
-        <PersonalWrongRun
-          key={`wrong:${record.attemptId}`}
-          runId={runId}
-          attemptId={record.attemptId}
-          backHref={explicitReturn ?? routes.learning("wrong")}
-          backLabel={explicitReturn ? "返回记录" : "返回错题本"}
-          wrongBookHref={routes.learning("wrong")}
-          onSubmitted={refreshAfterSubmit}
-        />
-      </>
+      <PersonalWrongRun
+        key={`wrong:${record.attemptId}`}
+        runId={runId}
+        attemptId={record.attemptId}
+        backHref={explicitReturn ?? routes.learning("wrong")}
+        backLabel={explicitReturn ? "返回记录" : "返回错题本"}
+        wrongBookHref={routes.learning("wrong")}
+        onSubmitted={refreshAfterSubmit}
+      />
     );
   }
   const { endpoint, querySuffix } = resolveCourseRecordEndpoint(record);
   const title = record.unitTitle ?? record.assignmentTitle ?? "作答记录";
   const isLessonRecord = Boolean(record.lectureId);
   return (
-    <>
-      <PersonalRun
-        key={`course:${record.attemptId}`}
-        runId={runId}
-        attemptId={record.attemptId}
-        title={title}
-        submitted={record.submittedAt !== null}
-        backHref={fallbackBackHref}
-        backLabel="返回记录"
-        endpoint={endpoint}
-        querySuffix={querySuffix}
-        usePracticeWorkflow={!isLessonRecord}
-        isLesson={isLessonRecord}
-        startedAt={record.startedAt}
-        onSubmitted={refreshAfterSubmit}
-        onRedo={
-          endpoint
-            ? (next) => {
-                void cache.invalidateQueries({ queryKey: studentCoursesKey });
-                void cache.invalidateQueries({ queryKey: ["student", "records"] });
-                void navigate(routes.learning(`attempts/${encodeURIComponent(next.attemptId)}`));
-              }
-            : undefined
-        }
-      />
-    </>
+    <PersonalRun
+      key={`course:${record.attemptId}`}
+      runId={runId}
+      attemptId={record.attemptId}
+      title={title}
+      submitted={record.submittedAt !== null}
+      backHref={fallbackBackHref}
+      backLabel="返回记录"
+      endpoint={endpoint}
+      querySuffix={querySuffix}
+      usePracticeWorkflow={!isLessonRecord}
+      isLesson={isLessonRecord}
+      startedAt={record.startedAt}
+      onSubmitted={refreshAfterSubmit}
+      onRedo={
+        endpoint
+          ? (next) => {
+              void cache.invalidateQueries({ queryKey: studentCoursesKey });
+              void cache.invalidateQueries({ queryKey: ["student", "records"] });
+              void navigate(routes.learning(`attempts/${encodeURIComponent(next.attemptId)}`));
+            }
+          : undefined
+      }
+    />
   );
 }

@@ -21,6 +21,14 @@ import {
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { useTeacherCourses } from "@/features/courses/course-queries";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
 import {
@@ -29,7 +37,7 @@ import {
   useStudents,
   useUpdateStudent,
 } from "@/features/students/student-queries";
-import { copyText } from "@/lib/copy";
+import { copyText, UI_COPY } from "@/lib/copy";
 import { formatRelativeTime } from "@/lib/time";
 import {
   CreateStudentDialog,
@@ -219,6 +227,7 @@ function StudentCard({
   const resetPasswordMutation = useResetStudentPassword();
   const resetLinkMutation = useResetStudentLink();
   const [copied, setCopied] = useState<"ok" | "fail" | null>(null);
+  const [confirmResetLinkOpen, setConfirmResetLinkOpen] = useState(false);
 
   const busy =
     updateMutation.isPending ||
@@ -232,10 +241,29 @@ function StudentCard({
     window.setTimeout(() => setCopied(null), 2000);
   }
 
+  function handleConfirmResetLink() {
+    resetLinkMutation.mutate(student.id, {
+      onSuccess: (data) => {
+        setConfirmResetLinkOpen(false);
+        onOneTime({
+          title: `${student.displayName} 的新专属链接`,
+          description: UI_COPY.studentLinkGuards.resetSuccessDescription,
+          value: studentLinkUrl(data.linkToken),
+          copyLabel: "复制新链接",
+        });
+      },
+      onError: () => {
+        setConfirmResetLinkOpen(false);
+      },
+    });
+  }
+
   const updateError =
     updateMutation.error ??
     resetPasswordMutation.error ??
     resetLinkMutation.error;
+
+  const confirmResetTitle = `${UI_COPY.studentLinkGuards.confirmResetTitlePrefix}${student.displayName}${UI_COPY.studentLinkGuards.confirmResetTitleSuffix}`;
 
   return (
     <li className="flex flex-col gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-card px-4 py-3.5 text-card-foreground shadow-[var(--card-shadow)] transition-shadow hover:shadow-[var(--card-hover-shadow)]">
@@ -305,7 +333,7 @@ function StudentCard({
         </p>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-2.5">
         <div className="flex flex-wrap items-center gap-1.5">
           <LoginMethodToggle
             label="专属链接"
@@ -336,102 +364,140 @@ function StudentCard({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            variant="outline"
-            className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
-            disabled={busy || student.linkToken === null}
-            title={
-              student.linkToken === null
-                ? "旧链接未保存明文，请点「重置链接」生成新链接"
-                : undefined
-            }
-            onClick={() => void handleCopyLink()}
+        <div className="flex flex-wrap items-center gap-3">
+          <div
+            role="group"
+            aria-label={UI_COPY.studentLinkGuards.dailyActionsGroupLabel}
+            className="flex flex-wrap items-center gap-1.5"
           >
-            <Copy aria-hidden className="size-3.5" />
-            {student.linkToken === null ? "需重置后复制" : "复制专属链接"}
-          </Button>
-          <Button
-            variant="outline"
-            className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
-            disabled={busy}
-            onClick={() =>
-              resetPasswordMutation.mutate(student.id, {
-                onSuccess: (data) => {
-                  onOneTime({
-                    title: `${student.displayName} 的新密码`,
-                    description: "新密码只显示这一次，请复制后发给学生。旧密码已立即失效。",
-                    value: data.password,
-                    copyLabel: "复制新密码",
-                  });
-                },
-              })
-            }
+            <Button
+              variant="outline"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+              disabled={busy || student.linkToken === null}
+              title={
+                student.linkToken === null
+                  ? "旧链接未保存明文，请点「重置链接」生成新链接"
+                  : undefined
+              }
+              onClick={() => void handleCopyLink()}
+            >
+              <Copy aria-hidden className="size-3.5" />
+              {student.linkToken === null ? "需重置后复制" : "复制专属链接"}
+            </Button>
+            <Button
+              variant="outline"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+              onClick={onManageCourses}
+            >
+              <GraduationCap aria-hidden className="size-3.5" />
+              管理课程
+            </Button>
+            <Button
+              variant="outline"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+              onClick={onManageAiPolicy}
+            >
+              <BotMessageSquare aria-hidden className="size-3.5" />
+              AI 伴学策略
+            </Button>
+            <Button
+              variant="ghost"
+              className="min-h-9 px-2.5 text-xs pointer-coarse:min-h-11"
+              disabled={busy}
+              onClick={() =>
+                updateMutation.mutate({
+                  id: student.id,
+                  request: { archived: !student.archived },
+                })
+              }
+            >
+              {student.archived ? (
+                <>
+                  <ArchiveRestore aria-hidden className="size-3.5" />
+                  取消归档
+                </>
+              ) : (
+                <>
+                  <Archive aria-hidden className="size-3.5" />
+                  归档
+                </>
+              )}
+            </Button>
+          </div>
+
+          <div
+            role="group"
+            aria-label={UI_COPY.studentLinkGuards.highRiskGroupLabel}
+            className="flex flex-wrap items-center gap-1.5 border-l border-[var(--border-hairline)] pl-3"
           >
-            <KeyRound aria-hidden className="size-3.5" />
-            重置密码
-          </Button>
-          <Button
-            variant="outline"
-            className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
-            disabled={busy}
-            onClick={() =>
-              resetLinkMutation.mutate(student.id, {
-                onSuccess: (data) => {
-                  onOneTime({
-                    title: `${student.displayName} 的新专属链接`,
-                    description: "旧链接已立即失效，请把新链接发给学生（也可直接复制）。",
-                    value: studentLinkUrl(data.linkToken),
-                    copyLabel: "复制新链接",
-                  });
-                },
-              })
-            }
-          >
-            <RotateCcw aria-hidden className="size-3.5" />
-            重置链接
-          </Button>
-          <Button
-            variant="outline"
-            className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
-            onClick={onManageCourses}
-          >
-            <GraduationCap aria-hidden className="size-3.5" />
-            管理课程
-          </Button>
-          <Button
-            variant="outline"
-            className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
-            onClick={onManageAiPolicy}
-          >
-            <BotMessageSquare aria-hidden className="size-3.5" />
-            AI 伴学策略
-          </Button>
-          <Button
-            variant="ghost"
-            className="min-h-9 px-2.5 text-xs pointer-coarse:min-h-11"
-            disabled={busy}
-            onClick={() =>
-              updateMutation.mutate({
-                id: student.id,
-                request: { archived: !student.archived },
-              })
-            }
-          >
-            {student.archived ? (
-              <>
-                <ArchiveRestore aria-hidden className="size-3.5" />
-                取消归档
-              </>
-            ) : (
-              <>
-                <Archive aria-hidden className="size-3.5" />
-                归档
-              </>
-            )}
-          </Button>
+            <Button
+              variant="outline"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+              disabled={busy}
+              onClick={() =>
+                resetPasswordMutation.mutate(student.id, {
+                  onSuccess: (data) => {
+                    onOneTime({
+                      title: `${student.displayName} 的新密码`,
+                      description: "新密码只显示这一次，请复制后发给学生。旧密码已立即失效。",
+                      value: data.password,
+                      copyLabel: "复制新密码",
+                    });
+                  },
+                })
+              }
+            >
+              <KeyRound aria-hidden className="size-3.5" />
+              重置密码
+            </Button>
+            <Button
+              variant="outline"
+              className="min-h-9 border-destructive/35 px-3 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive pointer-coarse:min-h-11"
+              disabled={busy}
+              onClick={() => setConfirmResetLinkOpen(true)}
+            >
+              <RotateCcw aria-hidden className="size-3.5" />
+              {UI_COPY.studentLinkGuards.resetLinkButton}
+            </Button>
+          </div>
         </div>
       </div>
+
+      <Dialog
+        open={confirmResetLinkOpen}
+        onOpenChange={(nextOpen) => {
+          if (!resetLinkMutation.isPending) {
+            setConfirmResetLinkOpen(nextOpen);
+          }
+        }}
+      >
+        <DialogContent closeDisabled={resetLinkMutation.isPending}>
+          <DialogHeader>
+            <DialogTitle>{confirmResetTitle}</DialogTitle>
+            <DialogDescription>
+              {UI_COPY.studentLinkGuards.confirmResetWarning}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={resetLinkMutation.isPending}
+              onClick={() => setConfirmResetLinkOpen(false)}
+            >
+              {UI_COPY.studentLinkGuards.cancelResetAction}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={resetLinkMutation.isPending}
+              onClick={handleConfirmResetLink}
+            >
+              {UI_COPY.studentLinkGuards.confirmResetAction}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {copied && (
         <p

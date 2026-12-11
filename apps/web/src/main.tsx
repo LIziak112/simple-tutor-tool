@@ -9,8 +9,11 @@ import { Toaster } from "./components/ui/sonner-toast";
 import { ThemeProvider } from "./features/theme/ThemeProvider";
 import { callApiData } from "./lib/api-response";
 import { maybeRegisterServiceWorker, registerServiceWorker } from "./lib/pwa";
+import { installVitePreloadErrorHandler } from "./lib/vite-preload-guard";
 import { PortalHost } from "./portals/PortalHost";
 import "./index.css";
+
+installVitePreloadErrorHandler();
 
 const queryClient = new QueryClient({
   defaultOptions: {

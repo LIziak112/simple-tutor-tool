@@ -10,7 +10,7 @@ import {
   type ToolPlacementConfig,
 } from '@ownclass/web-sdk';
 import type { TeacherAttemptDetailData } from '@tutor/contract';
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { z } from 'zod';
 import { AttemptStickyActionBar } from '@/components/patterns/AttemptStickyActionBar';
@@ -19,6 +19,7 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
+import type { AttemptSubmitTrigger } from './attempt-session-adapter.js';
 import {
   type AttemptResultFilterKey,
   KernelAttemptResultSummary,
@@ -91,6 +92,8 @@ export interface KernelRunPageProps {
   readonly pendingQueueHref?: string | undefined;
   readonly hasFixedBottomBar?: boolean | undefined;
   readonly onSubmitAttempt?: (() => Promise<void>) | undefined;
+  readonly onHostRequestSubmit?: ((trigger: AttemptSubmitTrigger) => Promise<boolean>) | undefined;
+  readonly hostSubmitting?: boolean | undefined;
   readonly onRedoAttempt?: (() => void) | undefined;
   readonly isLesson?: boolean | undefined;
   readonly wrapWorkspace?: ((ctx: KernelWorkspaceFrameContext) => ReactNode) | undefined;
@@ -119,6 +122,8 @@ export function KernelRunPage({
   pendingQueueHref,
   hasFixedBottomBar,
   onSubmitAttempt,
+  onHostRequestSubmit,
+  hostSubmitting,
   onRedoAttempt,
   isLesson,
   wrapWorkspace,
@@ -190,13 +195,13 @@ export function KernelRunPage({
     return () => ac.abort();
   }, [client, rawRunId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (portal !== 'student' || state.kind !== 'ready') {
       onDraftBridgeChangeRef.current?.(null);
     }
   }, [portal, state.kind]);
 
-  useEffect(() => () => {
+  useLayoutEffect(() => () => {
     onDraftBridgeChangeRef.current?.(null);
   }, []);
 
@@ -413,6 +418,8 @@ export function KernelRunPage({
             resultFilterKey={resultFilterKey}
             reviewSupplemental={reviewSupplemental}
             onSubmitAttempt={onSubmitAttempt}
+            onHostRequestSubmit={onHostRequestSubmit}
+            hostSubmitting={hostSubmitting}
             onRedoAttempt={onRedoAttempt}
             extraBottomActions={extraBottomActions}
             bottomNoticesSlot={bottomNoticesSlot}

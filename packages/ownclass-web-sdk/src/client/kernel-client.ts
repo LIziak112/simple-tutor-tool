@@ -1,5 +1,11 @@
 /**
- * Stage 3C: Thin Kernel-Native Frontend SDK (`OwnClassKernelClient`)
+ * Stage 3C + PR-9 Hardening: Thin Kernel-Native Frontend SDK (`OwnClassKernelClient`)
+ *
+ * - Runtime `valueSchema` validation on every response (zero blind `as T` casting).
+ * - Bounded default timeouts: `15_000ms` for standard APIs, `2_000ms` non-blocking for telemetry.
+ * - Weak-network transient classification: HTTP `408`, `425`, `429`, and `500..599` (including
+ *   non-JSON Caddy/Nginx HTML error pages or truncated JSON) always classify as `retryable: true`
+ *   so client submission journals are never mistakenly wiped.
  */
 import { KERNEL_ID_PATTERN } from '@learning-kernel/core';
 import type {
@@ -34,12 +40,26 @@ import {
   getCognitiveChatOp,
   getCognitiveMemoriesOp,
   getNodeAnnotationOp,
+  isKernelErrorCode,
+  isTransientHttpStatus,
   overrideCognitiveMemoryOp,
   saveCognitiveChatOp,
   saveNodeAnnotationOp,
 } from './plane2-client-ops.js';
 
-export const DEFAULT_KERNEL_COMMAND_TIMEOUT_MS = 15_000;
+export { isKernelErrorCode, isTransientHttpStatus };
+
+export const DEFAULT_KERNEL_REQUEST_TIMEOUT_MS = 15_000;
+export const DEFAULT_KERNEL_COMMAND_TIMEOUT_MS = DEFAULT_KERNEL_REQUEST_TIMEOUT_MS;
+export const DEFAULT_KERNEL_TELEMETRY_TIMEOUT_MS = 2_000;
+
+export type KernelSchemaParseResult<T> =
+  | { readonly success: true; readonly data: T }
+  | { readonly success: false; readonly error?: unknown };
+
+export interface KernelValueSchema<T> {
+  safeParse(input: unknown): KernelSchemaParseResult<T>;
+}
 
 export type KernelCommandEnvelope =
   | KernelCommand
@@ -95,6 +115,14 @@ export interface KernelClientOptions {
   readonly fetchImpl?: typeof fetch;
   readonly onTombstone?: (signal: KernelTombstoneSignal) => void;
   readonly commandTimeoutMs?: number;
+  readonly requestTimeoutMs?: number;
+  readonly telemetryTimeoutMs?: number;
+}
+
+export interface KernelRequestCallOptions<T> {
+  readonly signal?: AbortSignal | undefined;
+  readonly valueSchema?: KernelValueSchema<T> | undefined;
+  readonly timeoutMs?: number | undefined;
 }
 
 export type KernelTombstoneSignal =
@@ -107,51 +135,198 @@ export type KernelClientResult<T, ErrorCode extends string = KernelErrorCode> =
 
 export type ErrorCodeGuard<ErrorCode extends string> = (code: string) => code is ErrorCode;
 
-const KERNEL_ERROR_CODES = new Set<string>([
-  'VALIDATION_FAILED',
-  'UNAUTHORIZED',
-  'IDEMPOTENCY_CONFLICT',
-  'CONCURRENCY_CONFLICT',
-  'STATE_NOT_ALLOWED',
-  'CAPABILITY_UNAVAILABLE',
-  'PRIVACY_THRESHOLD_UNMET',
-] satisfies readonly KernelErrorCode[]);
 
-function isKernelErrorCode(code: string): code is KernelErrorCode {
-  return KERNEL_ERROR_CODES.has(code);
+
+function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
+  return typeof raw === 'object' && raw !== null && !Array.isArray(raw);
+}
+
+function isKernelIdentifier(raw: unknown): raw is string {
+  return typeof raw === 'string' && raw.length > 0 && raw.length <= 128 && KERNEL_ID_PATTERN.test(raw);
 }
 
 function isTombstone(raw: unknown): raw is KernelTombstoneSignal {
-  if (typeof raw !== 'object' || raw === null) return false;
-  const kind = Reflect.get(raw, 'kind');
+  if (!isPlainRecord(raw)) return false;
+  const kind = raw['kind'];
   if (kind === 'run_erased') {
-    const id = Reflect.get(raw, 'runId');
-    return typeof id === 'string' && KERNEL_ID_PATTERN.test(id);
+    return isKernelIdentifier(raw['runId']);
   }
   if (kind !== 'subject_erased') return false;
-  const id = Reflect.get(raw, 'learnerOpaqueId');
-  const seq = Reflect.get(raw, 'erasedThroughSeq');
-  return typeof id === 'string' && KERNEL_ID_PATTERN.test(id) && typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0;
+  const id = raw['learnerOpaqueId'];
+  const seq = raw['erasedThroughSeq'];
+  return isKernelIdentifier(id) && typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0;
 }
 
-function isResultEnvelope<T, ErrorCode extends string>(
+type RawResultEnvelope<ErrorCode extends string> =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly error: { readonly code: ErrorCode; readonly message: string; readonly retryable: boolean } };
+
+function parseRawResultEnvelope<ErrorCode extends string>(
   raw: unknown,
   isErrorCode: ErrorCodeGuard<ErrorCode>,
-): raw is KernelClientResult<T, ErrorCode> {
-  if (typeof raw !== 'object' || raw === null) return false;
-  const ok = Reflect.get(raw, 'ok');
-  if (ok === true && Reflect.has(raw, 'value')) return true;
-  const rawError = Reflect.get(raw, 'error');
-  if (ok === false && typeof rawError === 'object' && rawError !== null) {
-    const code = Reflect.get(rawError, 'code');
-    return (
+): RawResultEnvelope<ErrorCode> | null {
+  if (!isPlainRecord(raw)) return null;
+  const ok = raw['ok'];
+  if (ok === true && 'value' in raw) {
+    return { ok: true, value: raw['value'] };
+  }
+  const rawError = raw['error'];
+  if (ok === false && isPlainRecord(rawError)) {
+    const code = rawError['code'];
+    const message = rawError['message'];
+    const retryable = rawError['retryable'];
+    if (
       typeof code === 'string' &&
       isErrorCode(code) &&
-      typeof Reflect.get(rawError, 'message') === 'string' &&
-      typeof Reflect.get(rawError, 'retryable') === 'boolean'
-    );
+      typeof message === 'string' &&
+      typeof retryable === 'boolean'
+    ) {
+      return { ok: false, error: { code, message, retryable } };
+    }
   }
-  return false;
+  return null;
+}
+
+function isProjectedViewShape(raw: unknown): raw is ProjectedView {
+  if (!isPlainRecord(raw) || !isKernelIdentifier(raw['runId'])) return false;
+  if (raw['nodes'] !== undefined && !isPlainRecord(raw['nodes'])) return false;
+  if (raw['policyRevision'] !== undefined && (typeof raw['policyRevision'] !== 'number' || !Number.isFinite(raw['policyRevision']))) {
+    return false;
+  }
+  if (raw['deadlineRevision'] !== undefined && (typeof raw['deadlineRevision'] !== 'number' || !Number.isFinite(raw['deadlineRevision']))) {
+    return false;
+  }
+  return true;
+}
+
+const projectedViewSchema: KernelValueSchema<ProjectedView> = {
+  safeParse(raw: unknown) {
+    return isProjectedViewShape(raw) ? { success: true, data: raw } : { success: false };
+  },
+};
+
+function isArtifactRefShape(raw: unknown): raw is ArtifactRef {
+  return (
+    isPlainRecord(raw) &&
+    isKernelIdentifier(raw['artifactId']) &&
+    typeof raw['revision'] === 'number' &&
+    Number.isInteger(raw['revision']) &&
+    raw['revision'] >= 1 &&
+    typeof raw['driverId'] === 'string' &&
+    typeof raw['mimeType'] === 'string' &&
+    typeof raw['contentHash'] === 'string'
+  );
+}
+
+const artifactRefSchema: KernelValueSchema<ArtifactRef> = {
+  safeParse(raw: unknown) {
+    return isArtifactRefShape(raw) ? { success: true, data: raw } : { success: false };
+  },
+};
+
+const publishDocumentSchema: KernelValueSchema<{
+  readonly specId: string;
+  readonly specVersion: string;
+  readonly itemCount: number;
+}> = {
+  safeParse(raw: unknown) {
+    if (!isPlainRecord(raw)) return { success: false };
+    const specId = raw['specId'];
+    const specVersion = raw['specVersion'];
+    const itemCount = raw['itemCount'];
+    if (typeof specId !== 'string' || typeof specVersion !== 'string' || typeof itemCount !== 'number' || !Number.isFinite(itemCount)) {
+      return { success: false };
+    }
+    return { success: true, data: { specId, specVersion, itemCount } };
+  },
+};
+
+function isRunAnchorShape(raw: unknown): raw is RunAnchor {
+  return isPlainRecord(raw) && isKernelIdentifier(raw['runId']);
+}
+
+const startRunSchema: KernelValueSchema<{ readonly run: RunAnchor; readonly view: ProjectedView }> = {
+  safeParse(raw: unknown) {
+    if (!isPlainRecord(raw)) return { success: false };
+    const run = raw['run'];
+    const view = raw['view'];
+    if (!isRunAnchorShape(run) || !isProjectedViewShape(view)) return { success: false };
+    return { success: true, data: { run, view } };
+  },
+};
+
+const executeCommandSchema: KernelValueSchema<{ readonly fact: unknown; readonly view: ProjectedView }> = {
+  safeParse(raw: unknown) {
+    if (!isPlainRecord(raw) || !isProjectedViewShape(raw['view'])) return { success: false };
+    return { success: true, data: { fact: raw['fact'], view: raw['view'] } };
+  },
+};
+
+function isPublicRunSpecShape(raw: unknown): raw is PublicRunSpec {
+  if (!isPlainRecord(raw) || !Array.isArray(raw['nodes'])) return false;
+  for (const node of raw['nodes']) {
+    if (!isPlainRecord(node) || !isKernelIdentifier(node['nodeId']) || !Array.isArray(node['slots'])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isRunBootstrapShape(raw: unknown): raw is RunBootstrapData {
+  if (!isPlainRecord(raw)) return false;
+  if (!isKernelIdentifier(raw['runId'])) return false;
+  if (!isPublicRunSpecShape(raw['spec'])) return false;
+  if (!Array.isArray(raw['publicItems'])) return false;
+  if (!isProjectedViewShape(raw['initialView'])) return false;
+  if (raw['namespaceId'] !== undefined && !isKernelIdentifier(raw['namespaceId'])) return false;
+  if (raw['principalId'] !== undefined && !isKernelIdentifier(raw['principalId'])) return false;
+  return true;
+}
+
+const runBootstrapSchema: KernelValueSchema<RunBootstrapData> = {
+  safeParse(raw: unknown) {
+    return isRunBootstrapShape(raw) ? { success: true, data: raw } : { success: false };
+  },
+};
+
+const renderedArtifactSchema: KernelValueSchema<RenderedArtifactData> = {
+  safeParse(raw: unknown) {
+    if (!isPlainRecord(raw) || !('representation' in raw)) return { success: false };
+    const mimeType = raw['mimeType'];
+    const generatedFromRevision = raw['generatedFromRevision'];
+    if (mimeType !== undefined && typeof mimeType !== 'string') {
+      return { success: false };
+    }
+    if (
+      generatedFromRevision !== undefined &&
+      (typeof generatedFromRevision !== 'number' || !Number.isFinite(generatedFromRevision))
+    ) {
+      return { success: false };
+    }
+    return {
+      success: true,
+      data: {
+        mimeType: mimeType ?? 'application/json',
+        representation: raw['representation'],
+        generatedFromRevision: generatedFromRevision ?? 1,
+      },
+    };
+  },
+};
+
+const recordTelemetrySchema: KernelValueSchema<{ readonly acceptedCount: number }> = {
+  safeParse(raw: unknown) {
+    if (!isPlainRecord(raw)) return { success: false };
+    const acceptedCount = raw['acceptedCount'];
+    if (typeof acceptedCount !== 'number' || !Number.isFinite(acceptedCount) || acceptedCount < 0) {
+      return { success: false };
+    }
+    return { success: true, data: { acceptedCount } };
+  },
+};
+
+function resolvePositiveTimeoutMs(candidate: number | undefined, fallback: number): number {
+  return typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0 ? candidate : fallback;
 }
 
 function toAbortError(signal: AbortSignal): Error {
@@ -181,7 +356,9 @@ export class OwnClassKernelClient {
   private readonly credentials: RequestCredentials;
   private readonly fetchImpl: typeof fetch;
   private readonly onTombstone?: (signal: KernelTombstoneSignal) => void;
+  private readonly requestTimeoutMs: number;
   private readonly commandTimeoutMs: number;
+  private readonly telemetryTimeoutMs: number;
   private readonly plane2Ctx: Plane2ClientContext;
 
   constructor(options: KernelClientOptions) {
@@ -190,21 +367,31 @@ export class OwnClassKernelClient {
     this.credentials = options.credentials ?? 'include';
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     if (options.onTombstone) this.onTombstone = options.onTombstone;
-    this.commandTimeoutMs =
-      typeof options.commandTimeoutMs === 'number' && Number.isFinite(options.commandTimeoutMs) && options.commandTimeoutMs > 0
-        ? options.commandTimeoutMs
-        : DEFAULT_KERNEL_COMMAND_TIMEOUT_MS;
+    this.requestTimeoutMs = resolvePositiveTimeoutMs(
+      options.requestTimeoutMs ?? options.commandTimeoutMs,
+      DEFAULT_KERNEL_REQUEST_TIMEOUT_MS,
+    );
+    this.commandTimeoutMs = resolvePositiveTimeoutMs(
+      options.commandTimeoutMs ?? options.requestTimeoutMs,
+      this.requestTimeoutMs,
+    );
+    this.telemetryTimeoutMs = resolvePositiveTimeoutMs(
+      options.telemetryTimeoutMs,
+      DEFAULT_KERNEL_TELEMETRY_TIMEOUT_MS,
+    );
     this.plane2Ctx = {
       baseUrl: this.baseUrl,
       headers: this.headers,
       credentials: this.credentials,
       fetchImpl: this.fetchImpl,
+      withRequestTimeout: (sig?: AbortSignal) => this.withTimeout(sig, this.requestTimeoutMs),
+      awaitWithSignal: awaitWithAbort,
       request: this.request.bind(this),
     };
   }
 
-  private withCommandTimeout(signal?: AbortSignal): AbortSignal {
-    const timeoutSignal = AbortSignal.timeout(this.commandTimeoutMs);
+  private withTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
     return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   }
 
@@ -213,71 +400,184 @@ export class OwnClassKernelClient {
     path: string,
     body?: unknown,
     signal?: AbortSignal,
-    isAdditionalErrorCode?: ErrorCodeGuard<AdditionalErrorCode>,
+    options?: {
+      readonly isAdditionalErrorCode?: ErrorCodeGuard<AdditionalErrorCode> | undefined;
+      readonly valueSchema?: KernelValueSchema<T> | undefined;
+      readonly timeoutMs?: number | undefined;
+    },
   ): Promise<KernelClientResult<T, KernelErrorCode | AdditionalErrorCode>> {
+    const effectiveTimeoutMs = resolvePositiveTimeoutMs(options?.timeoutMs, this.requestTimeoutMs);
+    const effectiveSignal = this.withTimeout(signal, effectiveTimeoutMs);
     const isAllowedErrorCode = (code: string): code is KernelErrorCode | AdditionalErrorCode =>
-      isKernelErrorCode(code) || (isAdditionalErrorCode?.(code) ?? false);
+      isKernelErrorCode(code) || (options?.isAdditionalErrorCode?.(code) ?? false);
     try {
       const res = await awaitWithAbort(
         this.fetchImpl(`${this.baseUrl}${path}`, {
           method,
           credentials: this.credentials,
-          ...(signal ? { signal } : {}),
+          signal: effectiveSignal,
           headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...this.headers },
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         }),
-        signal,
+        effectiveSignal,
       );
-      const fallbackCode = res.status === 401 || res.status === 403 ? 'UNAUTHORIZED' : 'CAPABILITY_UNAVAILABLE';
-      if (!(res.headers.get('content-type') ?? '').includes('application/json')) {
-        return { ok: false, error: { code: fallbackCode, message: `Unexpected HTTP ${res.status} non-JSON response.`, retryable: res.status >= 500 } };
+      const transient = isTransientHttpStatus(res.status);
+      const fallbackCode: KernelErrorCode =
+        res.status === 401 || res.status === 403 ? 'UNAUTHORIZED' : 'CAPABILITY_UNAVAILABLE';
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!contentType.includes('application/json')) {
+        // Non-JSON gateway HTML (408/429/502/503/504 or 200 captive-portal HTML) is transient/retryable
+        return {
+          ok: false,
+          error: {
+            code: fallbackCode,
+            message: `Unexpected HTTP ${res.status} non-JSON response.`,
+            retryable: transient || (res.status >= 200 && res.status < 300),
+          },
+        };
       }
-      const parsed: unknown = await awaitWithAbort(res.json(), signal);
-      if (!isResultEnvelope<T, KernelErrorCode | AdditionalErrorCode>(parsed, isAllowedErrorCode)) {
-        return { ok: false, error: { code: fallbackCode, message: `Malformed JSON envelope (HTTP ${res.status}).`, retryable: res.status >= 500 } };
+      let parsedJson: unknown;
+      try {
+        parsedJson =
+          typeof res.text === 'function'
+            ? JSON.parse(await awaitWithAbort(res.text(), effectiveSignal))
+            : await awaitWithAbort(res.json(), effectiveSignal);
+      } catch {
+        return {
+          ok: false,
+          error: {
+            code: fallbackCode,
+            message: `Malformed or truncated JSON body (HTTP ${res.status}).`,
+            retryable: transient || (res.status >= 200 && res.status < 300),
+          },
+        };
       }
-      if (!parsed.ok && parsed.error.code === 'STATE_NOT_ALLOWED' && res.status === 404) {
-        const tombstone: unknown = Reflect.get(parsed, 'tombstone');
-        if (isTombstone(tombstone)) this.onTombstone?.(tombstone);
+      const envelope = parseRawResultEnvelope<KernelErrorCode | AdditionalErrorCode>(parsedJson, isAllowedErrorCode);
+      if (!envelope) {
+        return {
+          ok: false,
+          error: {
+            code: fallbackCode,
+            message: `Malformed JSON envelope (HTTP ${res.status}).`,
+            retryable: transient || (res.status >= 200 && res.status < 300),
+          },
+        };
       }
-      return parsed;
+      if (!envelope.ok) {
+        if (envelope.error.code === 'STATE_NOT_ALLOWED' && res.status === 404 && isPlainRecord(parsedJson)) {
+          const tombstone = parsedJson['tombstone'];
+          if (isTombstone(tombstone)) this.onTombstone?.(tombstone);
+        }
+        return transient && !envelope.error.retryable
+          ? { ok: false, error: { ...envelope.error, retryable: true } }
+          : envelope;
+      }
+      if (!options?.valueSchema) {
+        return {
+          ok: false,
+          error: {
+            code: 'VALIDATION_FAILED',
+            message: `Missing valueSchema for ${path}.`,
+            retryable: false,
+          },
+        };
+      }
+      const validated = options.valueSchema.safeParse(envelope.value);
+      if (!validated.success) {
+        return {
+          ok: false,
+          error: {
+            code: transient ? 'CAPABILITY_UNAVAILABLE' : 'VALIDATION_FAILED',
+            message: `Invalid response payload for ${path} (HTTP ${res.status}).`,
+            retryable: transient,
+          },
+        };
+      }
+      return { ok: true, value: validated.data };
     } catch (err) {
-      return { ok: false, error: { code: 'CAPABILITY_UNAVAILABLE', message: err instanceof Error ? err.message : String(err), retryable: true } };
+      return {
+        ok: false,
+        error: {
+          code: 'CAPABILITY_UNAVAILABLE',
+          message: err instanceof Error ? err.message : String(err),
+          retryable: true,
+        },
+      };
     }
   }
 
+  requestValidated<T>(
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+    path: string,
+    valueSchema: KernelValueSchema<T>,
+    options?: {
+      readonly body?: unknown;
+      readonly signal?: AbortSignal | undefined;
+      readonly timeoutMs?: number | undefined;
+    },
+  ): Promise<Result<T>> {
+    return this.request(method, path, options?.body, options?.signal, {
+      valueSchema,
+      timeoutMs: options?.timeoutMs,
+    });
+  }
+
   publishDocument(
-    input: { readonly documentKind: string; readonly specId: string; readonly specVersion: string; readonly presetId: string; readonly presetOptions?: Readonly<Record<string, unknown>>; readonly source: unknown },
+    input: {
+      readonly documentKind: string;
+      readonly specId: string;
+      readonly specVersion: string;
+      readonly presetId: string;
+      readonly presetOptions?: Readonly<Record<string, unknown>>;
+      readonly source: unknown;
+    },
     signal?: AbortSignal,
+    options?: Pick<KernelRequestCallOptions<{ readonly specId: string; readonly specVersion: string; readonly itemCount: number }>, 'valueSchema' | 'timeoutMs'>,
   ): Promise<Result<{ readonly specId: string; readonly specVersion: string; readonly itemCount: number }>> {
-    return this.request('POST', '/api/kernel/documents/publish', input, signal);
+    return this.request('POST', '/api/kernel/documents/publish', input, signal, {
+      valueSchema: options?.valueSchema ?? publishDocumentSchema,
+      timeoutMs: options?.timeoutMs,
+    });
   }
 
   freezeArtifact(
     input: { readonly driverKey: string; readonly rawContent: unknown; readonly runId?: RunId; readonly nodeId?: string },
     signal?: AbortSignal,
+    options?: Pick<KernelRequestCallOptions<ArtifactRef>, 'valueSchema' | 'timeoutMs'>,
   ): Promise<Result<ArtifactRef>> {
-    return this.request('POST', '/api/kernel/artifacts/freeze', input, this.withCommandTimeout(signal));
+    return this.request('POST', '/api/kernel/artifacts/freeze', input, signal, {
+      valueSchema: options?.valueSchema ?? artifactRefSchema,
+      timeoutMs: options?.timeoutMs ?? this.commandTimeoutMs,
+    });
   }
 
   startRun(
     input: { readonly operationId: string; readonly spec: { readonly kind: 'registered'; readonly specId: string; readonly specVersion: string } },
     signal?: AbortSignal,
+    options?: Pick<KernelRequestCallOptions<{ readonly run: RunAnchor; readonly view: ProjectedView }>, 'valueSchema' | 'timeoutMs'>,
   ): Promise<Result<{ readonly run: RunAnchor; readonly view: ProjectedView }>> {
-    return this.request('POST', '/api/kernel/runs', input, signal);
+    return this.request('POST', '/api/kernel/runs', input, signal, {
+      valueSchema: options?.valueSchema ?? startRunSchema,
+      timeoutMs: options?.timeoutMs,
+    });
   }
 
   executeCommand(
     runId: RunId,
     command: KernelCommandEnvelope,
     signal?: AbortSignal,
+    options?: Pick<KernelRequestCallOptions<{ readonly fact: unknown; readonly view: ProjectedView }>, 'valueSchema' | 'timeoutMs'>,
   ): Promise<Result<{ readonly fact: unknown; readonly view: ProjectedView }>> {
     return this.request<{ readonly fact: unknown; readonly view: ProjectedView }, 'DRAFT_REQUIRED'>(
       'POST',
       `/api/kernel/runs/${encodeURIComponent(runId)}/commands`,
       command,
-      this.withCommandTimeout(signal),
-      (code): code is 'DRAFT_REQUIRED' => code === 'DRAFT_REQUIRED',
+      signal,
+      {
+        isAdditionalErrorCode: (code): code is 'DRAFT_REQUIRED' => code === 'DRAFT_REQUIRED',
+        valueSchema: options?.valueSchema ?? executeCommandSchema,
+        timeoutMs: options?.timeoutMs ?? this.commandTimeoutMs,
+      },
     ).then((result) => {
       if (result.ok) return result;
       const code: KernelErrorCode = result.error.code === 'DRAFT_REQUIRED' ? 'STATE_NOT_ALLOWED' : result.error.code;
@@ -285,25 +585,43 @@ export class OwnClassKernelClient {
     });
   }
 
-  getView(runId: RunId, signal?: AbortSignal): Promise<Result<ProjectedView>> {
-    return this.request('GET', `/api/kernel/runs/${encodeURIComponent(runId)}/view`, undefined, signal);
+  getView(
+    runId: RunId,
+    signal?: AbortSignal,
+    options?: Pick<KernelRequestCallOptions<ProjectedView>, 'valueSchema' | 'timeoutMs'>,
+  ): Promise<Result<ProjectedView>> {
+    return this.request('GET', `/api/kernel/runs/${encodeURIComponent(runId)}/view`, undefined, signal, {
+      valueSchema: options?.valueSchema ?? projectedViewSchema,
+      timeoutMs: options?.timeoutMs,
+    });
   }
 
-  getBootstrap(runId: RunId, signal?: AbortSignal): Promise<Result<RunBootstrapData>> {
-    return this.request<RunBootstrapData>('GET', `/api/kernel/runs/${encodeURIComponent(runId)}/bootstrap`, undefined, signal).then((result) => {
+  getBootstrap(
+    runId: RunId,
+    signal?: AbortSignal,
+    options?: Pick<KernelRequestCallOptions<RunBootstrapData>, 'valueSchema' | 'timeoutMs'>,
+  ): Promise<Result<RunBootstrapData>> {
+    return this.request<RunBootstrapData>(
+      'GET',
+      `/api/kernel/runs/${encodeURIComponent(runId)}/bootstrap`,
+      undefined,
+      signal,
+      {
+        valueSchema: options?.valueSchema ?? runBootstrapSchema,
+        timeoutMs: options?.timeoutMs,
+      },
+    ).then((result) => {
       if (!result.ok) return result;
-      if (typeof result.value !== 'object' || result.value === null) {
-        return { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid run bootstrap.', retryable: false } };
-      }
       const { learnerOpaqueId, originErasureSeq } = result.value;
       const validScope =
         (learnerOpaqueId === undefined && originErasureSeq === undefined) ||
-        (typeof learnerOpaqueId === 'string' &&
-          KERNEL_ID_PATTERN.test(learnerOpaqueId) &&
+        (isKernelIdentifier(learnerOpaqueId) &&
           typeof originErasureSeq === 'number' &&
           Number.isSafeInteger(originErasureSeq) &&
           originErasureSeq >= 0);
-      return validScope ? result : { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid offline draft scope.', retryable: false } };
+      return validScope
+        ? result
+        : { ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid offline draft scope.', retryable: false } };
     });
   }
 
@@ -323,21 +641,28 @@ export class OwnClassKernelClient {
     signal?: AbortSignal,
   ): Promise<AnswerDraftResult> {
     const path = [runId, nodeId, slotId].map(encodeURIComponent);
+    const effectiveSignal = this.withTimeout(signal, this.requestTimeoutMs);
     try {
-      const response = await this.fetchImpl(`${this.baseUrl}/api/kernel/runs/${path[0]}/answer-drafts/${path[1]}/${path[2]}`, {
-        method: payload ? 'PUT' : 'GET',
-        credentials: this.credentials,
-        signal: signal ?? null,
-        headers: payload ? { 'content-type': 'application/json', ...this.headers } : this.headers,
-        ...(payload ? { body: JSON.stringify(payload) } : {}),
-      });
-      const raw: unknown = await response.json();
-      if (typeof raw === 'object' && raw !== null) {
-        if (response.status === 409 && Reflect.get(raw, 'error') === 'DRAFT_LOCKED') return { status: 'locked' };
-        const draft = kernelAnswerDraftSchema.safeParse(Reflect.get(raw, 'data'));
+      const response = await awaitWithAbort(
+        this.fetchImpl(`${this.baseUrl}/api/kernel/runs/${path[0]}/answer-drafts/${path[1]}/${path[2]}`, {
+          method: payload ? 'PUT' : 'GET',
+          credentials: this.credentials,
+          signal: effectiveSignal,
+          headers: payload ? { 'content-type': 'application/json', ...this.headers } : this.headers,
+          ...(payload ? { body: JSON.stringify(payload) } : {}),
+        }),
+        effectiveSignal,
+      );
+      const raw: unknown =
+        typeof response.text === 'function'
+          ? JSON.parse(await awaitWithAbort(response.text(), effectiveSignal))
+          : await awaitWithAbort(response.json(), effectiveSignal);
+      if (isPlainRecord(raw)) {
+        if (response.status === 409 && raw['error'] === 'DRAFT_LOCKED') return { status: 'locked' };
+        const draft = kernelAnswerDraftSchema.safeParse(raw['data']);
         if (draft.success) {
-          if (response.ok && Reflect.get(raw, 'ok') === true) return { status: 'saved', draft: draft.data };
-          if (payload && response.status === 409 && Reflect.get(raw, 'ok') === false) return { status: 'conflict', draft: draft.data };
+          if (response.ok && raw['ok'] === true) return { status: 'saved', draft: draft.data };
+          if (payload && response.status === 409 && raw['ok'] === false) return { status: 'conflict', draft: draft.data };
         }
       }
     } catch {
@@ -350,29 +675,55 @@ export class OwnClassKernelClient {
     runId: RunId,
     nodeId: string,
     ref: { readonly artifactId: string; readonly revision: number },
-    signal: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<Blob> {
+    const effectiveSignal = this.withTimeout(signal, this.requestTimeoutMs);
     const query = new URLSearchParams({ runId, nodeId, format: 'png' });
     const url = `${this.baseUrl}/api/kernel/artifacts/ownclass.ink/${encodeURIComponent(ref.artifactId)}/${ref.revision}?${query}`;
-    const response = await this.fetchImpl(url, { credentials: this.credentials, headers: this.headers, signal });
-    if (!response.ok || response.headers.get('content-type') !== 'image/png') throw new Error('无法读取已保存的手写图像。');
-    return response.blob();
+    const response = await awaitWithAbort(
+      this.fetchImpl(url, { credentials: this.credentials, headers: this.headers, signal: effectiveSignal }),
+      effectiveSignal,
+    );
+    if (!response.ok || response.headers.get('content-type') !== 'image/png') {
+      throw new Error('无法读取已保存的手写图像。');
+    }
+    return awaitWithAbort(response.blob(), effectiveSignal);
   }
 
   renderArtifact(
     input: { readonly driverId: string; readonly artifactId: string; readonly revision: number | 'latest'; readonly runId: RunId; readonly nodeId?: string },
     signal?: AbortSignal,
+    options?: Pick<KernelRequestCallOptions<RenderedArtifactData>, 'valueSchema' | 'timeoutMs'>,
   ): Promise<Result<RenderedArtifactData>> {
     if (input.revision !== 'latest' && (!Number.isInteger(input.revision) || input.revision < 1)) {
-      return Promise.resolve({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'revision must be a positive integer or "latest".', retryable: false } });
+      return Promise.resolve({
+        ok: false,
+        error: { code: 'VALIDATION_FAILED', message: 'revision must be a positive integer or "latest".', retryable: false },
+      });
     }
     const qs = new URLSearchParams({ runId: input.runId });
     if (input.nodeId) qs.set('nodeId', input.nodeId);
-    return this.request('GET', `/api/kernel/artifacts/${encodeURIComponent(input.driverId)}/${encodeURIComponent(input.artifactId)}/${input.revision}?${qs}`, undefined, signal);
+    return this.request(
+      'GET',
+      `/api/kernel/artifacts/${encodeURIComponent(input.driverId)}/${encodeURIComponent(input.artifactId)}/${input.revision}?${qs}`,
+      undefined,
+      signal,
+      {
+        valueSchema: options?.valueSchema ?? renderedArtifactSchema,
+        timeoutMs: options?.timeoutMs,
+      },
+    );
   }
 
-  recordTelemetry(events: readonly TelemetryEventInput[], signal?: AbortSignal): Promise<Result<{ readonly acceptedCount: number }>> {
-    return this.request('POST', '/api/kernel/telemetry', { events }, signal);
+  recordTelemetry(
+    events: readonly TelemetryEventInput[],
+    signal?: AbortSignal,
+    options?: Pick<KernelRequestCallOptions<{ readonly acceptedCount: number }>, 'valueSchema' | 'timeoutMs'>,
+  ): Promise<Result<{ readonly acceptedCount: number }>> {
+    return this.request('POST', '/api/kernel/telemetry', { events }, signal, {
+      valueSchema: options?.valueSchema ?? recordTelemetrySchema,
+      timeoutMs: options?.timeoutMs ?? this.telemetryTimeoutMs,
+    });
   }
 
   getNodeAnnotation(
@@ -380,7 +731,7 @@ export class OwnClassKernelClient {
     nodeId: string,
     signal?: AbortSignal,
     options?: { readonly phase?: 'scratch' | 'correction' },
-  ): Promise<Result<{ readonly revision: number; readonly draft: unknown }>> {
+  ): Promise<Result<{ readonly revision: number; readonly draft: unknown; readonly historical?: unknown }>> {
     return getNodeAnnotationOp(this.plane2Ctx, runId, nodeId, signal, options);
   }
 

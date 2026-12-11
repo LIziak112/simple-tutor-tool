@@ -344,7 +344,7 @@ func runFileSizeGate(snap *RepoSnapshot) GateResult {
 }
 
 // ============================================================================
-// Gate 5: [INK-REDLINES]（18 个手写祖先容器 + --paper-surface 坐标与纸色锁）
+// Gate 5: [INK-REDLINES]（19 个手写祖先容器 + --paper-surface 坐标与纸色锁）
 // ============================================================================
 
 var inkAncestorFiles = []string{
@@ -356,6 +356,7 @@ var inkAncestorFiles = []string{
 	"apps/web/src/components/patterns/FocusCabinHeader.tsx",
 	"apps/web/src/components/patterns/AttemptStickyActionBar.tsx",
 	"apps/web/src/components/patterns/QuestionPillStrip.tsx",
+	"apps/web/src/kernel/KernelAttemptHost.tsx",
 	"apps/web/src/kernel/KernelRunPage.tsx",
 	"apps/web/src/kernel/KernelAssignmentPage.tsx",
 	"apps/web/src/kernel/KernelMigratedPages.tsx",

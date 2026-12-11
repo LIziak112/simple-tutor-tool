@@ -285,6 +285,17 @@ describe("StudentMemosPage", () => {
     });
     expect(firstDelete).toBeDefined();
     if (firstDelete !== undefined) fireEvent.click(firstDelete);
+    // 防误触：首次点击仅展开二次确认提示，未真正调用删除接口
+    expect(mockedDelete).not.toHaveBeenCalled();
+    const confirmBar = await screen.findByRole("alertdialog", {
+      name: /确认删除这条随笔吗/,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(mockedDelete).not.toHaveBeenCalled();
+    expect(confirmBar).not.toBeInTheDocument();
+
+    if (firstDelete !== undefined) fireEvent.click(firstDelete);
+    fireEvent.click(await screen.findByRole("button", { name: "确认删除" }));
     await waitFor(() => expect(mockedDelete).toHaveBeenCalledWith("m-text"));
 
     fireEvent.click(screen.getByRole("tab", { name: "语音" }));

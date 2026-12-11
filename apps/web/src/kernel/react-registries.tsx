@@ -1,7 +1,7 @@
 /**
- * OwnClass v3 Real React TSX Registries (V2 Header Trigger & Single-Canvas Parity)
+ * OwnClass v3 Real React TSX Registries (V2 Header Trigger, Single-Canvas Parity & Per-Block ErrorBoundary)
  *
- * - `RichMarkdown` (`@/features/markdown/RichMarkdown`) -> BlockRendererRegistry
+ * - `RichMarkdown` (`@/features/markdown/RichMarkdown`) -> BlockRendererRegistry (wrapped per-block in `KernelBlockErrorBoundary`)
  * - `KernelAnnotationPanel` -> ToolMountRegistry (`ownclass.annotation`, order 10, frameless `圈画`)
  * - Strictly mutually-exclusive `ownclass.scratchpad` (`草稿`, non-handwritten) OR `ownclass.ink` (`手写`, handwritten) at order 20
  * - `KernelAiCompanionPanel` -> ToolMountRegistry (`ownclass.ai_companion`, order 30, frameless `✨`)
@@ -14,10 +14,11 @@ import {
   ToolMountRegistry,
 } from '@ownclass/web-sdk';
 import { slotNumberedContentOf } from '@tutor/md-dsl';
-import { NotebookPen, Pencil, Sparkles } from 'lucide-react';
-import { Fragment, type ReactNode } from 'react';
+import { NotebookPen, Pencil, RotateCcw, Sparkles, TriangleAlert } from 'lucide-react';
+import { Component, Fragment, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+import { UI_COPY } from '@/lib/copy';
 import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
 import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
 import { KernelInkPad, type KernelInkDoc } from './KernelInkPad.js';
@@ -61,6 +62,101 @@ export interface KernelToolExtra {
     | undefined;
 }
 
+interface KernelBlockErrorCardProps {
+  readonly itemKind: string;
+  readonly itemId: string;
+  readonly onRetry?: (() => void) | undefined;
+}
+
+export function KernelBlockDegradedCard({ itemKind, itemId, onRetry }: KernelBlockErrorCardProps) {
+  return (
+    <div
+      role="status"
+      data-slot="block-error-boundary"
+      data-block-kind={itemKind}
+      data-block-item-id={itemId}
+      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-xs text-[var(--status-warning-fg)]"
+    >
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <p className="flex items-center gap-1.5 font-semibold">
+          <TriangleAlert aria-hidden className="size-3.5 shrink-0" />
+          <span>{UI_COPY.blockBoundary.degradedTitle}</span>
+        </p>
+        <p className="leading-relaxed opacity-90">{UI_COPY.blockBoundary.degradedHint}</p>
+      </div>
+      {onRetry ? (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={onRetry}
+          className="h-8 max-md:min-h-11 pointer-coarse:min-h-11 shrink-0 gap-1 text-xs"
+        >
+          <RotateCcw aria-hidden className="size-3" />
+          <span>{UI_COPY.blockBoundary.retryAction}</span>
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+interface KernelBlockErrorBoundaryProps {
+  readonly resetKey: string;
+  readonly itemKind: string;
+  readonly itemId: string;
+  readonly children: ReactNode;
+}
+
+interface KernelBlockErrorBoundaryState {
+  readonly failed: boolean;
+  readonly resetKey: string;
+}
+
+export class KernelBlockErrorBoundary extends Component<
+  KernelBlockErrorBoundaryProps,
+  KernelBlockErrorBoundaryState
+> {
+  override state: KernelBlockErrorBoundaryState = {
+    failed: false,
+    resetKey: this.props.resetKey,
+  };
+
+  static getDerivedStateFromProps(
+    nextProps: KernelBlockErrorBoundaryProps,
+    prevState: KernelBlockErrorBoundaryState,
+  ): Partial<KernelBlockErrorBoundaryState> | null {
+    if (nextProps.resetKey !== prevState.resetKey) {
+      return { failed: false, resetKey: nextProps.resetKey };
+    }
+    return null;
+  }
+
+  static getDerivedStateFromError(): Partial<KernelBlockErrorBoundaryState> {
+    return { failed: true };
+  }
+
+  private readonly handleRetry = () => {
+    this.setState({ failed: false });
+  };
+
+  override render(): ReactNode {
+    if (this.state.failed) {
+      return (
+        <KernelBlockDegradedCard
+          itemKind={this.props.itemKind}
+          itemId={this.props.itemId}
+          onRetry={this.handleRetry}
+        />
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function BlockRenderEvaluator({ evaluate }: { readonly evaluate: () => ReactNode }) {
+  return <>{evaluate()}</>;
+}
+
 function materialSlotIds(value: unknown): readonly { readonly id: string }[] {
   if (!Array.isArray(value)) return [];
   const slots: { id: string }[] = [];
@@ -88,9 +184,29 @@ function renderNestedBlocks(
   );
 }
 
-/** Real React BlockRendererRegistry backed by OwnClass's `RichMarkdown` pipeline. */
+class ReactSafeBlockRendererRegistry extends BlockRendererRegistry<ReactNode> {
+  override render(ctx: BlockRenderContext<ReactNode>): ReactNode {
+    const itemIdStr = typeof ctx.item.itemId === 'string' ? ctx.item.itemId : String(ctx.item.itemId ?? '');
+    const depth = ctx.depth ?? 0;
+    const resetKey = `${ctx.item.kind}:${itemIdStr}:${ctx.mode}:${depth}`;
+    return (
+      <KernelBlockErrorBoundary resetKey={resetKey} itemKind={ctx.item.kind} itemId={itemIdStr}>
+        <BlockRenderEvaluator evaluate={() => super.render(ctx)} />
+      </KernelBlockErrorBoundary>
+    );
+  }
+}
+
+/** Real React BlockRendererRegistry backed by OwnClass's `RichMarkdown` pipeline & per-block ErrorBoundary. */
 export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
-  const reg = new BlockRendererRegistry<ReactNode>();
+  const reg = new ReactSafeBlockRendererRegistry();
+
+  reg.setErrorFallback((_err, ctx) => (
+    <KernelBlockDegradedCard
+      itemKind={ctx.item.kind}
+      itemId={typeof ctx.item.itemId === 'string' ? ctx.item.itemId : String(ctx.item.itemId ?? '')}
+    />
+  ));
 
   reg.register({
     kind: 'ownclass.material',
@@ -134,6 +250,7 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
             <h2 className="text-base font-semibold text-foreground">{title}</h2>
           ) : null}
           <RichMarkdown source={markdown} />
+          {renderNestedBlocks(props['children'], ctx.renderBlock)}
         </article>
       );
     },
@@ -191,6 +308,7 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
               className="question-markdown text-base leading-[1.75]"
             />
           </div>
+          {renderNestedBlocks(props['children'], ctx.renderBlock)}
         </div>
       );
     },
@@ -228,6 +346,7 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
               ))}
             </ul>
           ) : null}
+          {renderNestedBlocks(props['children'], ctx.renderBlock)}
         </div>
       );
     },

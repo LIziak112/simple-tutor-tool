@@ -1,7 +1,7 @@
 /**
  * 学生端课程单元练习与边学边练运行器（受保护手写祖先容器：零位移缩放滤镜或布局隔离类）：
  * - `/s/courses/:id/units/:unitId` 先展示 KernelCourseUnitLandingView 开卷选配，无宿主或未桩化 `/landing` 自动平滑回退；
- * - 清零外层硬编码 AttemptStickyActionBar 与旧 canSubmit 门控，统一透传至 KernelRunPage；
+ * - 统一收敛至 `KernelAttemptHost` 编排草稿桥接、未答题数确认与交卷后原地切复盘；
  * - `/s/lectures/:id/lesson/run` 开启 `isLesson` 并接入 KernelLessonOutlineFrame 大纲目录。
  */
 import type { ProjectedView } from "@learning-kernel/core";
@@ -19,7 +19,7 @@ import { Skeleton } from "../components/ui/skeleton.js";
 import { workflowStartOptions } from "../features/practice-prefs/practice-preference-store.js";
 import { useOptionalPortalRuntime } from "../features/runtime/portal-runtime.js";
 import { useStudentWorkspace } from "../features/student/student-workspace-layout.js";
-import type { KernelWorkspaceDraftBridge } from "./KernelAttemptWorkspace.js";
+import { KernelAttemptHost } from "./KernelAttemptHost.js";
 import {
   CourseUnitLandingHttpErrorCard,
   type CourseUnitStartOptionsPayload,
@@ -28,7 +28,6 @@ import {
 } from "./KernelCourseUnitLandingView.js";
 import { KernelLessonOutlineFrame } from "./KernelLessonOutlineFrame.js";
 import {
-  KernelRunPage,
   type KernelWorkspaceFrameContext,
   projectedViewPayloadSchema,
 } from "./KernelRunPage.js";
@@ -120,8 +119,6 @@ function KernelCourseRunPage({
   const [actionError, setActionError] = useState<string | null>(null);
   const [reloadSeq, setReloadSeq] = useState(0);
   const [landingHeading, setLandingHeading] = useState<string | null>(null);
-  const [draftBridge, setDraftBridge] =
-    useState<KernelWorkspaceDraftBridge | null>(null);
   const lastOptionsRef = useRef<CourseUnitStartOptionsPayload | null>(null);
   const pageAbortRef = useRef<AbortController | null>(null);
   const refreshAbortRef = useRef<AbortController | null>(null);
@@ -174,7 +171,6 @@ function KernelCourseRunPage({
     lastOptionsRef.current = null;
     setBusy(false);
     setLandingHeading(null);
-    setDraftBridge(null);
     setState({ kind: "loading" });
     setActionError(null);
     if (!validIdentity) {
@@ -258,7 +254,6 @@ function KernelCourseRunPage({
       const parsed = await readCourseAttempt(response);
       if (!pageAc.signal.aborted) {
         const { view, ...attempt } = parsed;
-        setDraftBridge(null);
         setState({
           kind: "ready",
           attempt,
@@ -325,32 +320,36 @@ function KernelCourseRunPage({
     }
   }
 
-  async function submitAttempt(
-    attempt: KernelAssignmentAttempt,
-  ): Promise<void> {
-    if (actionBusyRef.current) return;
+  async function commitSubmit({
+    runId,
+    signal,
+  }: {
+    readonly runId: string;
+    readonly signal: AbortSignal;
+  }): Promise<{
+    readonly submittedAt: string | null;
+    readonly latestView?: ProjectedView | undefined;
+  }> {
     const pageAc = pageAbortRef.current;
-    if (!pageAc || pageAc.signal.aborted) return;
-
+    if (!pageAc || pageAc.signal.aborted) {
+      return { submittedAt: null };
+    }
+    const combinedSignal = AbortSignal.any([pageAc.signal, signal]);
     refreshAbortRef.current?.abort();
     refreshAbortRef.current = null;
     actionBusyRef.current = true;
     setBusy(true);
     setActionError(null);
     try {
-      if (draftBridge && !(await draftBridge.flushUnsubmittedDrafts())) {
-        return;
-      }
-      if (pageAc.signal.aborted) return;
       const response = await fetch(actionUrl("submit"), {
         method: "POST",
         credentials: "include",
         headers: { "content-type": "application/json", "x-portal": "student" },
-        body: JSON.stringify({ runId: attempt.runId }),
-        signal: pageAc.signal,
+        body: JSON.stringify({ runId }),
+        signal: combinedSignal,
       });
       const parsed = await readCourseAttempt(response);
-      if (!pageAc.signal.aborted) {
+      if (!combinedSignal.aborted) {
         const { view, ...submitted } = parsed;
         setState((prev) => {
           const nextView =
@@ -362,12 +361,10 @@ function KernelCourseRunPage({
           };
         });
       }
-    } catch (error) {
-      if (!pageAc.signal.aborted) {
-        setActionError(
-          error instanceof Error ? error.message : "交卷失败，请重试。",
-        );
-      }
+      return {
+        submittedAt: parsed.submittedAt,
+        ...(parsed.view ? { latestView: parsed.view } : {}),
+      };
     } finally {
       actionBusyRef.current = false;
       if (!pageAc.signal.aborted) setBusy(false);
@@ -402,7 +399,6 @@ function KernelCourseRunPage({
       const parsed = await readCourseAttempt(response);
       if (!pageAc.signal.aborted) {
         const { view, ...nextAttempt } = parsed;
-        setDraftBridge(null);
         setState({
           kind: "ready",
           attempt: nextAttempt,
@@ -504,47 +500,45 @@ function KernelCourseRunPage({
       const isSubmitted = attempt.submittedAt !== null;
 
       return (
-        <div aria-label={sectionLabel}>
-          <KernelRunPage
-            key={attempt.runId}
-            portal="student"
-            runIdOverride={attempt.runId}
-            reviewAttemptId={attempt.attemptId}
-            readOnly={isSubmitted}
-            latestServerView={state.latestView}
-            onDraftBridgeChange={setDraftBridge}
-            headerTitle={landingHeading ?? heading}
-            headerSubtitle={isLesson ? `讲练 · 第 ${attempt.attemptNo} 次` : `第 ${attempt.attemptNo} 次作答`}
-            backHref={returnUrl}
-            backLabel={returnLabel}
-            feedbackMode={attempt.feedbackMode}
-            isLesson={isLesson}
-            wrapWorkspace={wrapWorkspace}
-            hasFixedBottomBar={!isLesson}
-            onSubmitAttempt={
-              !isSubmitted
-                ? () => submitAttempt(attempt)
-                : undefined
-            }
-            onRedoAttempt={
+        <KernelAttemptHost
+          sectionAriaLabel={sectionLabel}
+          runId={attempt.runId}
+          reviewAttemptId={attempt.attemptId}
+          readOnly={isSubmitted}
+          latestServerView={state.latestView}
+          headerTitle={landingHeading ?? heading}
+          headerSubtitle={isLesson ? `讲练 · 第 ${attempt.attemptNo} 次` : `第 ${attempt.attemptNo} 次作答`}
+          backHref={returnUrl}
+          backLabel={returnLabel}
+          feedbackMode={attempt.feedbackMode}
+          isLesson={isLesson}
+          wrapWorkspace={wrapWorkspace}
+          hasFixedBottomBar={!isLesson}
+          bottomNoticesSlot={
+            actionError ? (
+              <p className="text-destructive" role="alert">
+                {actionError}
+              </p>
+            ) : undefined
+          }
+          adapter={{
+            onBeforeSubmit: () => {
+              refreshAbortRef.current?.abort();
+              refreshAbortRef.current = null;
+              setActionError(null);
+            },
+            commitSubmit: !isSubmitted ? commitSubmit : undefined,
+            onCommandComplete: () => {
+              void refreshAttempt();
+            },
+            onRedoAttempt:
               isSubmitted && attempt.allowedActions.redo && !busy
                 ? () => {
                     void redoAttempt(attempt);
                   }
-                : undefined
-            }
-            bottomNoticesSlot={
-              actionError ? (
-                <p className="text-destructive" role="alert">
-                  {actionError}
-                </p>
-              ) : undefined
-            }
-            onCommandComplete={() => {
-              void refreshAttempt();
-            }}
-          />
-        </div>
+                : undefined,
+          }}
+        />
       );
     }
     default: {

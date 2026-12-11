@@ -13,17 +13,29 @@ import {
 
 /**
  * 前端接收服务端 ProjectedView 更新的统一单调投影门卫（覆盖学生做题台与教师批改台）。
- * 真实响应使用单调递增的 `view.projectionVersion`；精简测试视图回退分支仅对缺失修订号做零值归一，
- * 且严格只统计不可撤回的交付序号 `del.runSeq`（绝不混入可撤回清空的 `unitVerdicts`）。
+ * - 真实响应使用单调递增的 `view.projectionVersion`（按 `runSeq` / `policyRevision` / `deadlineRevision` 分量单调比较）；
+ * - 精简/摘要视图（如缺失 `projectionVersion` 且省略 `nodes` 的放榜摘要快照）在不降低已确认分量的前提下沿用当前未携带维度的基线，
+ *   确保单纯 `policyRevision` 增长（如放榜）或单纯 `runSeq` 增长均不会被误拒，且绝不混入可撤回清空的 `unitVerdicts`。
  */
 export class HostProjectionGate {
   private readonly acceptedByContext = new Map<string, ServerProjectionVersion>();
 
-  private deriveVersion(view: ProjectedView, fallbackAuthEpoch = 1): ServerProjectionVersion {
+  private deriveVersion(
+    view: ProjectedView,
+    current: ServerProjectionVersion | undefined,
+    fallbackAuthEpoch = 1,
+  ): ServerProjectionVersion {
     if (view.projectionVersion) return view.projectionVersion;
-    let maxRunSeq = 0;
-    if (view.nodes) {
-      for (const node of Object.values(view.nodes)) {
+    const sameEpoch =
+      current !== undefined &&
+      current.restoreIncarnation === 1 &&
+      current.authContextEpoch === fallbackAuthEpoch;
+
+    let derivedRunSeq = sameEpoch ? current.runSeq : 0;
+    if (view.nodes !== undefined) {
+      const nodeEntries = Object.values(view.nodes);
+      let maxRunSeq = 0;
+      for (const node of nodeEntries) {
         for (const att of node.attempts ?? []) {
           for (const del of att.deliveries) {
             if (typeof del.runSeq === 'number' && del.runSeq > maxRunSeq) {
@@ -32,12 +44,18 @@ export class HostProjectionGate {
           }
         }
       }
+      // Empty `nodes: {}` on a completed summary-only payload preserves prior runSeq instead of regressing to 0.
+      derivedRunSeq =
+        nodeEntries.length === 0 && view.runCompleted === true && sameEpoch
+          ? Math.max(current.runSeq, maxRunSeq)
+          : maxRunSeq;
     }
+
     return {
       restoreIncarnation: 1,
-      runSeq: maxRunSeq,
-      policyRevision: view.policyRevision ?? 0,
-      deadlineRevision: view.deadlineRevision ?? 0,
+      runSeq: derivedRunSeq,
+      policyRevision: view.policyRevision ?? (sameEpoch ? current.policyRevision : 0),
+      deadlineRevision: view.deadlineRevision ?? (sameEpoch ? current.deadlineRevision : 0),
       authContextEpoch: fallbackAuthEpoch,
     };
   }
@@ -48,8 +66,8 @@ export class HostProjectionGate {
     readonly fallbackAuthEpoch?: number;
   }): { readonly accepted: boolean; readonly version: ServerProjectionVersion; readonly reason: string } {
     const ctxStr = formatProjectionContextKey(input.contextKey);
-    const incoming = this.deriveVersion(input.view, input.fallbackAuthEpoch ?? 1);
     const current = this.acceptedByContext.get(ctxStr);
+    const incoming = this.deriveVersion(input.view, current, input.fallbackAuthEpoch ?? 1);
     const decision = evaluateProjectionAcceptance(current, incoming);
     if (!decision.accept) {
       return { accepted: false, version: incoming, reason: decision.reason };

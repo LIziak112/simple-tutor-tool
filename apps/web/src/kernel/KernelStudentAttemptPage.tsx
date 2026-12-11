@@ -11,8 +11,8 @@ import { z } from 'zod';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
-import type { KernelWorkspaceDraftBridge } from './KernelAttemptWorkspace.js';
-import { KernelRunPage, projectedViewPayloadSchema } from './KernelRunPage.js';
+import { KernelAttemptHost } from './KernelAttemptHost.js';
+import { projectedViewPayloadSchema } from './KernelRunPage.js';
 
 type AttemptSyncPhase = 'idle' | 'refreshing' | 'submitting';
 
@@ -61,7 +61,6 @@ export function KernelStudentAttemptPage() {
   const { attemptId } = useParams<{ attemptId: string }>();
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [error, setError] = useState<string | null>(null);
-  const [draftBridge, setDraftBridge] = useState<KernelWorkspaceDraftBridge | null>(null);
   const syncPhaseRef = useRef<AttemptSyncPhase>('idle');
   const readSyncPhase = (): AttemptSyncPhase => syncPhaseRef.current;
   const pageAbortRef = useRef<AbortController | null>(null);
@@ -75,7 +74,6 @@ export function KernelStudentAttemptPage() {
     refreshAbortRef.current?.abort();
     refreshAbortRef.current = null;
     syncPhaseRef.current = 'idle';
-    setDraftBridge(null);
     setState({ kind: 'loading' });
     setError(null);
     void (async () => {
@@ -190,27 +188,30 @@ export function KernelStudentAttemptPage() {
     }
   }
 
-  async function submitWrongPractice(): Promise<void> {
-    const current = stateRef.current;
-    if (current.kind !== 'ready' || !current.attempt || syncPhaseRef.current === 'submitting') {
-      return;
-    }
+  async function commitWrongPracticeSubmit({
+    runId,
+    signal,
+  }: {
+    readonly runId: string;
+    readonly signal: AbortSignal;
+  }): Promise<{
+    readonly submittedAt: string | null;
+    readonly latestView?: ProjectedView | undefined;
+  }> {
     const pageAc = pageAbortRef.current;
-    if (!pageAc || pageAc.signal.aborted) return;
-
+    if (!pageAc || pageAc.signal.aborted) {
+      return { submittedAt: null };
+    }
+    const combinedSignal = AbortSignal.any([pageAc.signal, signal]);
     refreshAbortRef.current?.abort();
     refreshAbortRef.current = null;
     syncPhaseRef.current = 'submitting';
     setError(null);
 
     try {
-      if (draftBridge && !(await draftBridge.flushUnsubmittedDrafts())) {
-        return;
-      }
-      if (pageAc.signal.aborted) return;
       const response = await data(
         await fetch(
-          `/api/student/wrong-practice/${encodeURIComponent(current.runId)}/submit`,
+          `/api/student/wrong-practice/${encodeURIComponent(runId)}/submit`,
           {
             method: 'POST',
             credentials: 'include',
@@ -218,28 +219,29 @@ export function KernelStudentAttemptPage() {
               'x-portal': 'student',
               'content-type': 'application/json',
             },
-            signal: pageAc.signal,
+            signal: combinedSignal,
             body: '{}',
           },
         ),
         attemptResponseSchema,
       );
-      if (pageAc.signal.aborted) return;
-      const { view, ...attempt } = response;
-      setState((prev) =>
-        prev.kind === 'ready' && prev.runId === attempt.runId
-          ? {
-              ...prev,
-              attempt,
-              record: { ...prev.record, submittedAt: attempt.submittedAt },
-              ...(view ? { latestView: view } : {}),
-            }
-          : prev,
-      );
-    } catch (err) {
-      if (!pageAc.signal.aborted) {
-        setError(err instanceof Error ? err.message : '状态更新失败。');
+      if (!combinedSignal.aborted) {
+        const { view, ...attempt } = response;
+        setState((prev) =>
+          prev.kind === 'ready' && prev.runId === attempt.runId
+            ? {
+                ...prev,
+                attempt,
+                record: { ...prev.record, submittedAt: attempt.submittedAt },
+                ...(view ? { latestView: view } : {}),
+              }
+            : prev,
+        );
       }
+      return {
+        submittedAt: response.submittedAt,
+        ...(response.view ? { latestView: response.view } : {}),
+      };
     } finally {
       syncPhaseRef.current = 'idle';
     }
@@ -279,7 +281,53 @@ export function KernelStudentAttemptPage() {
         Boolean(state.record.assignmentId);
 
       return (
-        <div>
+        <KernelAttemptHost
+          runId={state.runId}
+          readOnly={state.record.submittedAt !== null}
+          reviewAttemptId={state.record.attemptId}
+          latestServerView={state.latestView}
+          headerTitle={title}
+          backHref={backHref}
+          backLabel={backLabel}
+          startedAt={state.record.startedAt}
+          isLesson={isLessonRecord}
+          feedbackMode={effectiveFeedbackMode}
+          hasFixedBottomBar={!isLessonRecord}
+          extraBottomActions={
+            state.attempt ? (
+              <Button
+                asChild
+                variant="outline"
+                size="sm"
+                className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11"
+              >
+                <Link to="/s/wrong">返回错题本</Link>
+              </Button>
+            ) : undefined
+          }
+          bottomNoticesSlot={
+            error ? (
+              <p role="alert" className="text-destructive">
+                {error}
+              </p>
+            ) : undefined
+          }
+          adapter={{
+            onBeforeSubmit: () => {
+              refreshAbortRef.current?.abort();
+              refreshAbortRef.current = null;
+              syncPhaseRef.current = 'submitting';
+              setError(null);
+            },
+            commitSubmit:
+              state.attempt && !state.attempt.submittedAt
+                ? commitWrongPracticeSubmit
+                : undefined,
+            onCommandComplete: () => {
+              void refreshWrongPractice();
+            },
+          }}
+        >
           {hasAssignmentBanner && state.record.assignmentId ? (
             <div className="mt-3 flex w-full items-center justify-between gap-3 rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-4 py-2.5 text-xs text-[var(--status-info-fg)]">
               <span>当前为未交卷作业草稿，如需整卷交卷请前往作业作答页操作。</span>
@@ -291,51 +339,7 @@ export function KernelStudentAttemptPage() {
               </Link>
             </div>
           ) : null}
-
-          <KernelRunPage
-            key={state.runId}
-            portal="student"
-            runIdOverride={state.runId}
-            readOnly={state.record.submittedAt !== null}
-            reviewAttemptId={state.record.attemptId}
-            latestServerView={state.latestView}
-            onDraftBridgeChange={setDraftBridge}
-            headerTitle={title}
-            backHref={backHref}
-            backLabel={backLabel}
-            startedAt={state.record.startedAt}
-            isLesson={isLessonRecord}
-            feedbackMode={effectiveFeedbackMode}
-            hasFixedBottomBar={!isLessonRecord}
-            onSubmitAttempt={
-              state.attempt && !state.attempt.submittedAt
-                ? submitWrongPractice
-                : undefined
-            }
-            extraBottomActions={
-              state.attempt ? (
-                <Button
-                  asChild
-                  variant="outline"
-                  size="sm"
-                  className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11"
-                >
-                  <Link to="/s/wrong">返回错题本</Link>
-                </Button>
-              ) : undefined
-            }
-            bottomNoticesSlot={
-              error ? (
-                <p role="alert" className="text-destructive">
-                  {error}
-                </p>
-              ) : undefined
-            }
-            onCommandComplete={() => {
-              void refreshWrongPractice();
-            }}
-          />
-        </div>
+        </KernelAttemptHost>
       );
     }
     default: {

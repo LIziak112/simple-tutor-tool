@@ -17,7 +17,8 @@ import { HostProjectionGate, makeHostProjectionContext } from './host-projection
 import { KernelTeacherQuestionCard } from './KernelTeacherQuestionCard.js';
 import {
   applyManualAssertReceipt, extractVerdictReceipt, makeTeacherOpId, parseTeacherReviewMap,
-  revokeSlotManualLedger, type SlotManualLedgerState, type SlotReceiptMeta,
+  readPersistedTeacherOpIds, revokeSlotManualLedger, type SlotManualLedgerState, type SlotReceiptMeta,
+  writePersistedTeacherOpIds,
 } from './KernelTeacherSlotGradingPanel.js';
 
 export interface KernelTeacherGradingWorkspaceProps {
@@ -62,16 +63,16 @@ export function KernelTeacherGradingWorkspace({
   const projectionGateRef = useRef<HostProjectionGate>(new HostProjectionGate());
   const [view, setView] = useState<ProjectedView | null>(() => {
     if (initialView?.runId !== runId) return null;
-    projectionGateRef.current.acceptServerProjection({
+    const decision = projectionGateRef.current.acceptServerProjection({
       contextKey: makeHostProjectionContext({ runId }), view: initialView,
     });
-    return initialView;
+    return decision.accepted ? initialView : null;
   });
   const [receiptMetaBySlot, setReceiptMetaBySlot] = useState<Readonly<Record<string, SlotReceiptMeta>>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const inFlightLocksRef = useRef<Set<string>>(new Set());
-  const pendingOpIds = useRef<Map<string, OperationId>>(new Map());
+  const pendingOpIds = useRef<Map<string, OperationId>>(readPersistedTeacherOpIds(runId));
   const activeRunIdRef = useRef<RunId>(runId);
   const gateBoundRunIdRef = useRef<RunId>(runId);
 
@@ -96,7 +97,7 @@ export function KernelTeacherGradingWorkspace({
       setReceiptMetaBySlot({});
       setPendingKeys(new Set());
       inFlightLocksRef.current.clear();
-      pendingOpIds.current.clear();
+      pendingOpIds.current = readPersistedTeacherOpIds(runId);
     }
     if (initialView?.runId === runId) {
       acceptServerProjection(initialView);
@@ -107,8 +108,11 @@ export function KernelTeacherGradingWorkspace({
       try {
         const res = await client.getView(runId, ac.signal);
         if (ac.signal.aborted || activeRunIdRef.current !== runId) return;
-        if (res.ok) acceptServerProjection(res.value);
-        else setErrorMsg(res.error.message);
+        if (res.ok) {
+          acceptServerProjection(res.value);
+        } else {
+          setErrorMsg(res.error.message);
+        }
       } catch (err) {
         if (ac.signal.aborted || activeRunIdRef.current !== runId) return;
         setErrorMsg(err instanceof Error ? err.message : '加载批改视图失败。');
@@ -140,7 +144,11 @@ export function KernelTeacherGradingWorkspace({
     setPendingKeys((prev) => new Set(prev).add(lockKey));
     try {
       let opId = pendingOpIds.current.get(opMapKey);
-      if (!opId) { opId = makeTeacherOpId('mark'); pendingOpIds.current.set(opMapKey, opId); }
+      if (!opId) {
+        opId = makeTeacherOpId('mark');
+        pendingOpIds.current.set(opMapKey, opId);
+        writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current);
+      }
       const res = await client.executeCommand(capturedRunId, {
         kind: 'record_verdict', action: 'assert', operationId: opId, runId: capturedRunId,
         target, lane: 'manual', expectedRevision: 'append_only', outcome,
@@ -149,14 +157,23 @@ export function KernelTeacherGradingWorkspace({
       if (activeRunIdRef.current !== capturedRunId) return;
       if (res.ok) {
         pendingOpIds.current.delete(opMapKey);
+        writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current);
         const receipt = extractVerdictReceipt(res.value.fact);
-        acceptServerProjection(res.value.view);
+        const projectionAccepted = acceptServerProjection(res.value.view);
         setReceiptMetaBySlot((prev) => ({
           ...prev, [slotKey]: applyManualAssertReceipt(prev[slotKey], currentLedger, target, trimmed, receipt),
         }));
         setErrorMsg(null);
-        onCommandComplete?.();
-      } else setErrorMsg(res.error.message);
+        if (projectionAccepted) {
+          onCommandComplete?.();
+        }
+      } else {
+        if (!res.error.retryable && res.error.code !== 'CAPABILITY_UNAVAILABLE') {
+          pendingOpIds.current.delete(opMapKey);
+          writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current);
+        }
+        setErrorMsg(res.error.message);
+      }
     } catch (err) {
       if (activeRunIdRef.current !== capturedRunId) return;
       setErrorMsg(err instanceof Error ? err.message : '批改请求异常。');
@@ -175,17 +192,25 @@ export function KernelTeacherGradingWorkspace({
     inFlightLocksRef.current.add(lockKey);
     setPendingKeys((prev) => new Set(prev).add(lockKey));
     try {
+      let anyProjectionAccepted = false;
       const out = await revokeSlotManualLedger({
         client, runId: capturedRunId, nodeId, slotId, deliveryId, currentLedger, initialView: view,
         isCurrentRun: () => activeRunIdRef.current === capturedRunId,
-        onStepView: (nextView) => { acceptServerProjection(nextView); },
+        onStepView: (nextView) => {
+          const accepted = acceptServerProjection(nextView);
+          if (accepted) anyProjectionAccepted = true;
+          return accepted;
+        },
         pendingOpIds: pendingOpIds.current,
+        onPersistPendingOpIds: () => writePersistedTeacherOpIds(capturedRunId, pendingOpIds.current),
       });
       if ('aborted' in out) return;
       if (out.ok) {
         setReceiptMetaBySlot((prev) => ({ ...prev, [slotKey]: out.clearedMeta }));
         setErrorMsg(null);
-        onCommandComplete?.();
+        if (anyProjectionAccepted) {
+          onCommandComplete?.();
+        }
       } else {
         setReceiptMetaBySlot((prev) => ({ ...prev, [slotKey]: out.partialMeta }));
         setErrorMsg(out.message);

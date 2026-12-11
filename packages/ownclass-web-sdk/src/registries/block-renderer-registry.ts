@@ -1,5 +1,5 @@
 /**
- * Stage 3A: Frontend Content Block Renderer Registry (`BlockRendererRegistry`)
+ * Stage 3A + PR-9 Hardening: Frontend Content Block Renderer Registry (`BlockRendererRegistry`)
  *
  * Decouples document-structure rendering from the workspace shell:
  * - Maps `ContentItem.kind` (e.g. `ownclass.material`, `ownclass.lecture`,
@@ -7,7 +7,8 @@
  *   to a pluggable renderer function/component.
  * - Supports prefix fallbacks (e.g. `ownclass.question.*`) and safe unknown-block fallback.
  * - Host-injected `ctx.renderBlock(childItem)` enables arbitrary nested block composition
- *   with zero plugin-to-plugin cross-imports and a built-in `maxDepth` cycle guard.
+ *   with zero plugin-to-plugin cross-imports and built-in ancestor `itemId` cycle detection
+ *   plus `maxDepth` nesting protection.
  */
 import type { PublicContentItem } from '@learning-kernel/core';
 
@@ -21,8 +22,10 @@ export interface BlockRenderContext<TOutput = unknown> {
   readonly slotValues?: Readonly<Record<string, unknown>> | undefined;
   /** Current nesting depth (0 for top-level blocks). Managed automatically by the registry. */
   readonly depth?: number | undefined;
-  /** Maximum allowed nesting depth before throwing a cycle-guard error (default: 8). */
+  /** Maximum allowed nesting depth before throwing a depth-guard error (default: 8). */
   readonly maxDepth?: number | undefined;
+  /** Ancestor block `itemId` chain for cycle detection across nested `renderBlock` calls. */
+  readonly ancestorItemIds?: ReadonlySet<string> | undefined;
   /**
    * Host-injected recursive renderer for nested child blocks.
    * Plugins MUST call `ctx.renderBlock?.(childItem)` instead of importing sibling block plugins.
@@ -41,6 +44,9 @@ export class BlockRendererRegistry<TOutput = unknown> {
   private readonly exact = new Map<string, BlockRendererDescriptor<TOutput>>();
   private readonly prefixes: { readonly prefix: string; readonly descriptor: BlockRendererDescriptor<TOutput> }[] = [];
   private fallbackRenderer: ((ctx: BlockRenderContext<TOutput>) => TOutput) | undefined;
+  private errorFallbackRenderer:
+    | ((error: unknown, ctx: BlockRenderContext<TOutput>) => TOutput)
+    | undefined;
 
   register(descriptor: BlockRendererDescriptor<TOutput>): void {
     if (descriptor.kind.endsWith('*')) {
@@ -51,7 +57,6 @@ export class BlockRendererRegistry<TOutput = unknown> {
       const existingIdx = this.prefixes.findIndex((p) => p.prefix === prefix);
       if (existingIdx >= 0) this.prefixes.splice(existingIdx, 1, { prefix, descriptor });
       else this.prefixes.push({ prefix, descriptor });
-      // Longest prefix wins
       this.prefixes.sort((a, b) => b.prefix.length - a.prefix.length);
     } else {
       this.exact.set(descriptor.kind, descriptor);
@@ -60,6 +65,10 @@ export class BlockRendererRegistry<TOutput = unknown> {
 
   setFallback(fn: (ctx: BlockRenderContext<TOutput>) => TOutput): void {
     this.fallbackRenderer = fn;
+  }
+
+  setErrorFallback(fn: ((error: unknown, ctx: BlockRenderContext<TOutput>) => TOutput) | undefined): void {
+    this.errorFallbackRenderer = fn;
   }
 
   resolve(kind: string): BlockRendererDescriptor<TOutput> | undefined {
@@ -72,18 +81,41 @@ export class BlockRendererRegistry<TOutput = unknown> {
   }
 
   render(ctx: BlockRenderContext<TOutput>): TOutput {
+    try {
+      return this.renderUnsafe(ctx);
+    } catch (err) {
+      if (this.errorFallbackRenderer) {
+        return this.errorFallbackRenderer(err, ctx);
+      }
+      throw err;
+    }
+  }
+
+  renderUnsafe(ctx: BlockRenderContext<TOutput>): TOutput {
     const depth = ctx.depth ?? 0;
     const maxDepth = ctx.maxDepth ?? DEFAULT_MAX_BLOCK_RENDER_DEPTH;
-    if (depth > maxDepth) {
+    const itemIdKey = typeof ctx.item.itemId === 'string' ? ctx.item.itemId.trim() : '';
+    const ancestors = ctx.ancestorItemIds ?? new Set<string>();
+
+    if (itemIdKey.length > 0 && ancestors.has(itemIdKey)) {
       throw new Error(
-        `BlockRendererRegistry max nesting depth (${maxDepth}) exceeded while rendering "${ctx.item.kind}" (${ctx.item.itemId}).`
+        `BlockRendererRegistry cycle detected (max nesting depth (${maxDepth}) exceeded) while rendering "${ctx.item.kind}" (${itemIdKey}).`,
       );
     }
+    if (depth > maxDepth) {
+      throw new Error(
+        `BlockRendererRegistry max nesting depth (${maxDepth}) exceeded while rendering "${ctx.item.kind}" (${ctx.item.itemId}).`,
+      );
+    }
+
+    const nextAncestors =
+      itemIdKey.length > 0 ? new Set<string>([...ancestors, itemIdKey]) : ancestors;
 
     const enrichedCtx: BlockRenderContext<TOutput> = {
       ...ctx,
       depth,
       maxDepth,
+      ancestorItemIds: ancestors,
       renderBlock: (childItem: BlockRenderItem) =>
         this.render({
           item: childItem,
@@ -91,6 +123,7 @@ export class BlockRendererRegistry<TOutput = unknown> {
           ...(ctx.slotValues !== undefined ? { slotValues: ctx.slotValues } : {}),
           depth: depth + 1,
           maxDepth,
+          ancestorItemIds: nextAncestors,
         }),
     };
 

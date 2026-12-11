@@ -10,7 +10,7 @@ import {
   memoMediaUrl,
 } from "@tutor/contract";
 import { Bot, CloudOff, Loader2, Trash2 } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 import {
@@ -22,6 +22,7 @@ import {
   StudentErrorPanel,
   StudentListSkeleton,
 } from "@/features/student/student-ui";
+import { UI_COPY } from "@/lib/copy";
 
 import {
   MemoDeviceName,
@@ -44,7 +45,7 @@ const MEMO_LIST_KEY = ["student", "memos"] as const;
  * 随笔列表（模块 5 第一步）：本机待传条目置顶（灰底、带「待补传 / 上传失败」，失败的
  * 可重试 / 丢弃），始终先渲染、不等云端；其下是服务端记录时间倒序的游标分页（加载中
  * 骨架 / 失败面板 / 列表三态）；每条按形态渲染（文字 / <audio> / <img>），带锚（可点回
- * 当时的题 / 讲义）、标签、时间、设备、Agent 转记标识与删除。
+ * 当时的题 / 讲义）、标签、时间、设备、Agent 转记标识与二次确认防误删。
  */
 export function MemoList({ filter = {} }: { filter?: MemoListQuery }) {
   const { listMemosApi, deleteMemoApi } = usePortalClients();
@@ -176,6 +177,7 @@ function MemoCard({
   onDelete: () => void;
 }) {
   const routes = usePortalRoutes();
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
 
   const mediaUrl = memoMediaUrl(memo.id);
   return (
@@ -200,8 +202,9 @@ function MemoCard({
           variant="ghost"
           size="icon-sm"
           aria-label="删除这条随笔"
+          aria-expanded={confirmingDelete}
           disabled={deleting}
-          onClick={onDelete}
+          onClick={() => setConfirmingDelete((prev) => !prev)}
         >
           {deleting ? (
             <Loader2 aria-hidden className="size-3.5 animate-spin" />
@@ -210,6 +213,42 @@ function MemoCard({
           )}
         </Button>
       </div>
+      {confirmingDelete && (
+        <div
+          role="alertdialog"
+          aria-label={UI_COPY.memoGuards.deleteConfirmHint}
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs"
+        >
+          <p className="text-foreground">
+            {UI_COPY.memoGuards.deleteConfirmHint}
+          </p>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+              disabled={deleting}
+              onClick={() => setConfirmingDelete(false)}
+            >
+              {UI_COPY.memoGuards.cancelDeleteAction}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              className="min-h-9 px-3 text-xs pointer-coarse:min-h-11"
+              disabled={deleting}
+              onClick={() => {
+                setConfirmingDelete(false);
+                onDelete();
+              }}
+            >
+              {UI_COPY.memoGuards.confirmDeleteAction}
+            </Button>
+          </div>
+        </div>
+      )}
       {memo.kind === "voice" && (
         // biome-ignore lint/a11y/useMediaCaption: 随笔原声回放；转写由 Agent 另记一条
         <audio controls preload="none" src={mediaUrl} className="w-full" />

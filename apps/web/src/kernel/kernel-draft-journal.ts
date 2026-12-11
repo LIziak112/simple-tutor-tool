@@ -44,6 +44,7 @@ export const submissionJournal = z.discriminatedUnion('state', [
   z.object({
     state: z.literal('prepared'), operationId, attemptIntent, amendments,
     companionInk: preparedCompanionInk,
+    specSlotSignature: z.string().optional(),
     clientElapsedMs: z.number().finite().nonnegative().optional(),
     entries: z.array(z.discriminatedUnion('kind', [
       z.object({ kind: z.literal('scalar'), slotId, value: z.string() }),
@@ -54,6 +55,7 @@ export const submissionJournal = z.discriminatedUnion('state', [
   z.object({
     state: z.literal('frozen'), operationId, attemptIntent, amendments,
     companionInk: formalInkRef.optional(),
+    specSlotSignature: z.string().optional(),
     clientElapsedMs: z.number().finite().nonnegative().optional(),
     entries: z.array(z.object({
       slotId, payload: z.discriminatedUnion('kind', [
@@ -67,8 +69,20 @@ export type SubmissionJournal = z.infer<typeof submissionJournal>;
 export type PreparedSubmissionJournal = Extract<SubmissionJournal, { state: 'prepared' }>;
 export type FrozenSubmissionJournal = Extract<SubmissionJournal, { state: 'frozen' }>;
 
+export function computeNodeSlotSignature(nodeSpec: SpecNode): string {
+  return nodeSpec.slots
+    .map((slot) => {
+      const refKey = slot.itemRef ? `${slot.itemRef.itemId}@${slot.itemRef.version}` : '';
+      return `${slot.slotId}:${[...slot.acceptKinds].sort().join(',')}:${slot.artifactDriverId ?? ''}:${refKey}`;
+    })
+    .join('|');
+}
+
 export function draftStorageKey(scope: string, kind: 'scalar' | 'ink' | 'submission', key: string): string {
   return `ownclass:formal-answer:v1:${JSON.stringify([scope, kind, key])}`;
+}
+export function invalidatedJournalStorageKey(journalKey: string): string {
+  return `${journalKey}:invalidated`;
 }
 export function dirtyInkStorageKey(scope: string): string {
   return `ownclass:formal-answer:v1:${JSON.stringify([scope, 'dirty_ink'])}`;
@@ -76,6 +90,27 @@ export function dirtyInkStorageKey(scope: string): string {
 export function readLocalDraft<T>(key: string, schema: z.ZodType<T>): T | undefined {
   const raw = inkDraftVault.readSync(key);
   return raw === undefined ? undefined : schema.parse(JSON.parse(raw));
+}
+export function invalidateSubmissionJournal(journalKey: string, reason: string, staleOperationId?: string): void {
+  const marker = JSON.stringify({
+    invalidatedAt: new Date().toISOString(),
+    reason,
+    ...(staleOperationId ? { operationId: staleOperationId } : {}),
+  });
+  void inkDraftVault.write(invalidatedJournalStorageKey(journalKey), marker);
+  void inkDraftVault.remove(journalKey);
+}
+export function readSubmissionJournalSafely(journalKey: string): SubmissionJournal | undefined {
+  const raw = inkDraftVault.readSync(journalKey);
+  if (raw === undefined) return undefined;
+  try {
+    const parsed = submissionJournal.safeParse(JSON.parse(raw));
+    if (parsed.success) return parsed.data;
+  } catch {
+    // Corrupted JSON falls through to safe invalidation
+  }
+  invalidateSubmissionJournal(journalKey, 'corrupted_journal_schema');
+  return undefined;
 }
 export async function persistSubmissionJournal(journalKey: string, record: SubmissionJournal): Promise<void> {
   try {
@@ -85,7 +120,7 @@ export async function persistSubmissionJournal(journalKey: string, record: Submi
   }
 }
 export function clearSubmissionJournal(journalKey: string, submittedOperationId: OperationId): void {
-  if (readLocalDraft(journalKey, submissionJournal)?.operationId === submittedOperationId) {
+  if (readSubmissionJournalSafely(journalKey)?.operationId === submittedOperationId) {
     void inkDraftVault.remove(journalKey);
   }
 }
@@ -397,6 +432,8 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
   const frozenInMemory = useRef(new Map<NodeId, FrozenSubmissionJournal>());
   const editedScalars = useRef(new Map<string, string>());
   const editedInks = useRef(new Map<string, KernelInkDoc>());
+  const activeScopeRef = useRef<string | undefined>(p.localScope);
+  activeScopeRef.current = p.localScope;
   const cloudDrafts = useAnswerDrafts(p.client, p.runId);
   const previousCloudNode = useRef<NodeId>(undefined);
   const batchRegisteredScopeRef = useRef<string>('');
@@ -416,15 +453,17 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
     setScalarDrafts, setInkDrafts, setFrozenInk, dirtyInkKeysRef, setDirtyInkKeys, setDraftReceipt,
   );
 
-  const enqueueVaultWrite = (storageKey: string, json: string) => {
+  const enqueueVaultWrite = (capturedScope: string | undefined, storageKey: string, json: string) => {
+    if (!capturedScope || activeScopeRef.current !== capturedScope) return;
     failedDraftWrites.current.delete(storageKey);
     void inkDraftVault.write(storageKey, json, {
       onSuccess: () => {
-        if (failedDraftWrites.current.size === 0) {
+        if (activeScopeRef.current === capturedScope && failedDraftWrites.current.size === 0) {
           setDraftReceipt('saved');
         }
       },
       onFailure: () => {
+        if (activeScopeRef.current !== capturedScope) return;
         failedDraftWrites.current.set(storageKey, json);
         setDraftReceipt('write_error');
       },
@@ -435,12 +474,14 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
     void flushFailedWritesToVault(failedDraftWrites.current, setDraftReceipt);
   };
   const storeDraft = (kind: 'scalar' | 'ink', key: string, val: string | KernelInkDoc | ArtifactRef) => {
-    if (!p.localScope) return;
-    enqueueVaultWrite(draftStorageKey(p.localScope, kind, key), JSON.stringify(val));
+    const scope = activeScopeRef.current;
+    if (!scope) return;
+    enqueueVaultWrite(scope, draftStorageKey(scope, kind, key), JSON.stringify(val));
   };
   const persistDirtyInkSet = () => {
-    if (!p.localScope) return;
-    enqueueVaultWrite(dirtyInkStorageKey(p.localScope), JSON.stringify([...dirtyInkKeysRef.current]));
+    const scope = activeScopeRef.current;
+    if (!scope) return;
+    enqueueVaultWrite(scope, dirtyInkStorageKey(scope), JSON.stringify([...dirtyInkKeysRef.current]));
   };
   const markInkDirty = (key: string) => {
     if (dirtyInkKeysRef.current.has(key)) return;
@@ -463,11 +504,12 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
   };
 
   const cloudSlot = (nodeId: NodeId, slot: SpecNodeSlot, kind: 'scalar' | 'ink'): AnswerDraftSlot | undefined => {
-    if (!p.localScope || p.readOnly) return undefined;
+    const scope = activeScopeRef.current;
+    if (!scope || p.readOnly) return undefined;
     const item = slot.itemRef ? p.publicItems.get(`${slot.itemRef.itemId}@${slot.itemRef.version}`) : undefined;
     const hasPriorDelivery = (p.view?.nodes?.[nodeId]?.attempts?.at(-1)?.deliveries?.length ?? 0) > 0;
     const deps: CloudSlotFactoryDeps = {
-      localScope: p.localScope, nodeId, slot, canSave: canNodeSaveCloudDraft(p.view, nodeId),
+      localScope: scope, nodeId, slot, canSave: canNodeSaveCloudDraft(p.view, nodeId),
       hasPriorDelivery, item, latestScalarDraftsRef, latestInkDraftsRef, latestFrozenInkRef,
       setScalarDrafts, setInkDrafts, setFrozenInk, storeDraft, markInkDirty,
     };
@@ -509,20 +551,21 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
 
   const prepareForPwaUpdate = async () => {
     if (p.readOnly) return;
-    if (!p.localScope || draftReceipt === 'loading' || draftReceipt === 'read_error') {
+    const scope = activeScopeRef.current;
+    if (!scope || draftReceipt === 'loading' || draftReceipt === 'read_error') {
       throw new Error('本机草稿尚未就绪，请保持页面打开并重试更新');
     }
     await inkDraftVault.drainVaultWrites();
     for (const [key, val] of editedScalars.current) {
-      const storageKey = draftStorageKey(p.localScope, 'scalar', key);
+      const storageKey = draftStorageKey(scope, 'scalar', key);
       if (!inkDraftVault.hasSync(storageKey)) failedDraftWrites.current.set(storageKey, JSON.stringify(val));
     }
     for (const [key, doc] of editedInks.current) {
-      const storageKey = draftStorageKey(p.localScope, 'ink', key);
+      const storageKey = draftStorageKey(scope, 'ink', key);
       if (!inkDraftVault.hasSync(storageKey)) failedDraftWrites.current.set(storageKey, JSON.stringify(doc));
     }
     for (const [nodeId, journal] of [...frozenInMemory.current.entries()]) {
-      await persistSubmissionJournal(draftStorageKey(p.localScope, 'submission', nodeId), journal);
+      await persistSubmissionJournal(draftStorageKey(scope, 'submission', nodeId), journal);
       frozenInMemory.current.delete(nodeId);
     }
     if (failedDraftWrites.current.size > 0) {
