@@ -1,3 +1,4 @@
+import { runIdToUuid } from './host-crypto-primitives.js';
 import { eraseSubmittedEvidence, importedInkOwnership, inkArtifactRefSchema } from './host-submitted-evidence.js';
 import { eraseQuestionLearning } from './host-question-learning.js';
 import fs from 'node:fs';
@@ -27,6 +28,7 @@ type RunOwner = {
   readonly namespaceId: string;
   readonly learnerOpaqueId: string;
   readonly principalId: string;
+  readonly specId: string;
   readonly originErasureSeq: number;
 };
 
@@ -154,6 +156,7 @@ export class HostBlobErasure {
         namespaceId: run.anchor.namespaceId,
         learnerOpaqueId: run.anchor.learnerOpaqueId,
         principalId: run.anchor.learnerId,
+        specId: run.anchor.specId,
         originErasureSeq: this.authorityStore?.().getRunOriginErasureSeq(run.anchor.runId) ?? 0,
       });
     }
@@ -263,8 +266,57 @@ export class HostBlobErasure {
           if (owners.length === 1 && owners[0]) index.principals.set(key, owners[0]);
         }
       }
-      for (const table of ['host_frozen_draft_ink', 'host_learning_answer_drafts', 'host_course_attempt_sources', 'host_wrong_practice_operations', 'host_learning_attempts']) {
+
+      const candidateWrongSpecs = new Set<string>();
+      for (const runId of targeted) {
+        const specId = index.runs.get(runId)?.specId;
+        if (specId?.startsWith('wrong_')) candidateWrongSpecs.add(specId);
+      }
+      if (tables.has('runs') && targeted.size > 0) {
+        const dbSpecIds = z.array(z.string()).parse(
+          db.prepare(`SELECT DISTINCT spec_id FROM runs WHERE namespace_id = ? AND run_id ${runSelector}`).pluck().all(namespaceId, targetedRuns),
+        );
+        for (const specId of dbSpecIds) {
+          if (specId.startsWith('wrong_')) candidateWrongSpecs.add(specId);
+        }
+      }
+
+      for (const table of [
+        'host_frozen_draft_ink',
+        'host_learning_answer_drafts',
+        'host_course_attempt_sources',
+        'host_wrong_practice_operations',
+        'host_question_rubric_reviews',
+        'host_learning_attempts',
+      ]) {
         if (tables.has(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id = ? AND run_id ${runSelector}`).run(namespaceId, targetedRuns);
+      }
+      if (tables.has('host_wrong_practice_sources') && candidateWrongSpecs.size > 0) {
+        const deleteWrongSource = db.prepare('DELETE FROM host_wrong_practice_sources WHERE namespace_id = ? AND spec_id = ?');
+        for (const specId of candidateWrongSpecs) {
+          const stillReferenced = [...index.runs].some(
+            ([rId, owner]) =>
+              owner.namespaceId === namespaceId &&
+              owner.specId === specId &&
+              !targeted.has(rId) &&
+              !index.erasedRunIds.has(rId),
+          );
+          if (!stillReferenced) {
+            deleteWrongSource.run(namespaceId, specId);
+          }
+        }
+      }
+      if (tables.has('host_student_ai_tasks') && targeted.size > 0) {
+        const aiTaskCols = new Set(
+          z.array(z.object({ name: z.string() })).parse(db.prepare("PRAGMA table_info('host_student_ai_tasks')").all()).map(c => c.name),
+        );
+        if (aiTaskCols.has('run_id')) {
+          db.prepare(`DELETE FROM host_student_ai_tasks WHERE namespace_id = ? AND run_id ${runSelector}`).run(namespaceId, targetedRuns);
+        }
+        if (aiTaskCols.has('attempt_id')) {
+          const attemptRefs = JSON.stringify([...targeted, ...[...targeted].map(r => runIdToUuid(r))]);
+          db.prepare(`DELETE FROM host_student_ai_tasks WHERE namespace_id = ? AND attempt_id ${runSelector}`).run(namespaceId, attemptRefs);
+        }
       }
       if (tables.has('host_lesson_redo_operations')) {
         db.prepare(`DELETE FROM host_lesson_redo_operations WHERE namespace_id = ?
@@ -316,9 +368,24 @@ export class HostBlobErasure {
         if (typeof student === 'string' && Date.parse(student) > record.acceptedAtMs) return;
         for (const table of [
           'host_lecture_events', 'host_student_ai_connections', 'host_student_ai_tasks',
+          'host_wrong_practice_operations',
           'host_student_passwords', 'host_course_members', 'host_assignment_students', 'host_students',
         ]) {
           if (tables.has(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id = ? AND student_id = ?`).run(namespaceId, principalId);
+        }
+        if (tables.has('host_wrong_practice_sources')) {
+          const activeWrongSpecs = new Set(
+            [...index.runs]
+              .filter(([rId, owner]) => owner.namespaceId === namespaceId && !targeted.has(rId) && !index.erasedRunIds.has(rId) && owner.specId.startsWith('wrong_'))
+              .map(([, owner]) => owner.specId),
+          );
+          const storedWrongSpecs = z.array(z.string()).parse(
+            db.prepare('SELECT DISTINCT spec_id FROM host_wrong_practice_sources WHERE namespace_id = ?').pluck().all(namespaceId),
+          );
+          const deleteWrongSource = db.prepare('DELETE FROM host_wrong_practice_sources WHERE namespace_id = ? AND spec_id = ?');
+          for (const specId of storedWrongSpecs) {
+            if (!activeWrongSpecs.has(specId)) deleteWrongSource.run(namespaceId, specId);
+          }
         }
         db.prepare('DELETE FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ?').run(namespaceId, principalId);
         db.prepare("DELETE FROM host_sessions WHERE namespace_id = ? AND subject_type = 'student' AND subject_id = ?").run(namespaceId, principalId);

@@ -129,7 +129,7 @@ export function mountTeacherLibraryRoutes(deps: {
         .flatMap(match => match[1] ?? []));
       let size = 0;
       for (const filename of images) {
-        const image = media.read(filename);
+        const image = media.canAccess(actor.namespaceId, filename) ? media.read(filename) : null;
         if (!image) throw new LibraryError('MEDIA_NOT_FOUND', '教学包引用的图片不存在。');
         size += image.bytes.length;
         if (size > 14 * 1024 * 1024 || files.length >= 200) {

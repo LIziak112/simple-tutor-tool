@@ -71,7 +71,6 @@ const courseUnitRedoRequestSchema = z
   .superRefine(rejectFeedbackModeWithoutVersion);
 const rubricReviewStageSchema = z.enum(['self', 'final']);
 const lectureContextRowSchema = z.object({ id: z.string(), title: z.string() });
-const courseContextRowSchema = z.object({ course_id: z.string(), title: z.string() });
 
 export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLearningService {
   const {
@@ -613,54 +612,34 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
     const db = getDb();
     const req = parsed.data;
     if (req.kind === 'lecture') {
-      const lec = lectureContextRowSchema
-        .optional()
-        .parse(
-          db
-            .prepare('SELECT id, title FROM host_library_lectures WHERE id = ? AND namespace_id = ? AND deleted_at IS NULL LIMIT 1')
-            .get(req.lectureId, auth.namespaceId),
-        );
-      if (!lec) {
-        return c.json({ ok: false, error: 'NOT_FOUND', message: '讲义不存在或无权访问。' }, 404);
+      let visibleLecture: ReturnType<typeof courseLearning.lectureDetail>;
+      try {
+        visibleLecture = courseLearning.lectureDetail(auth.actor, req.lectureId, req.courseId ?? undefined);
+      } catch (error) {
+        if (error instanceof CourseLearningError && (error.status === 403 || error.status === 404)) {
+          return c.json({ ok: false, error: 'NOT_FOUND', message: '讲义不存在或无权访问。' }, 404);
+        }
+        throw error;
       }
-      const courseRow = courseContextRowSchema.optional().parse(
-        req.courseId
-          ? db
-              .prepare(
-                `SELECT c.course_id, c.title FROM host_courses c
-                 JOIN host_course_members m ON m.course_id = c.course_id AND m.namespace_id = c.namespace_id
-                 WHERE c.course_id = ? AND c.namespace_id = ? AND m.student_id = ? LIMIT 1`,
-              )
-              .get(req.courseId, auth.namespaceId, auth.principalId)
-          : db
-              .prepare(
-                `SELECT c.course_id, c.title FROM host_course_items ci
-                 JOIN host_courses c ON c.course_id = ci.course_id AND c.namespace_id = ci.namespace_id
-                 JOIN host_course_members m ON m.course_id = c.course_id AND m.namespace_id = c.namespace_id
-                 WHERE ci.ref_id = ? AND ci.item_type = 'lecture' AND ci.visible = 1 AND ci.namespace_id = ? AND m.student_id = ?
-                 ORDER BY ci.sort_order ASC LIMIT 1`,
-              )
-              .get(req.lectureId, auth.namespaceId, auth.principalId),
-      );
       const resolved = learningContextSchema.parse({
         schemaVersion: 1,
         content: {
-          courseId: courseRow?.course_id ?? null,
+          courseId: visibleLecture.courseId,
           unitId: null,
-          lectureId: lec.id,
+          lectureId: visibleLecture.id,
           sectionId: req.sectionId ?? null,
           questionId: null,
           titles: {
-            course: courseRow?.title ?? null,
+            course: visibleLecture.courseName,
             unit: null,
-            lecture: lec.title,
+            lecture: visibleLecture.title,
           },
         },
         session: null,
         view: {
           surface: 'lecture',
           layout: null,
-          viewId: `lecture:${lec.id}`,
+          viewId: `lecture:${visibleLecture.id}`,
         },
         deviceId: null,
       });
@@ -674,18 +653,37 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       return c.json({ ok: false, error: 'QUESTION_REVISION_CHANGED', message: '冻结题版本不匹配。' }, 409);
     }
     const { run, node, question, revision, questionNo, questionCount } = target;
+    const attemptSource = z
+      .object({ lecture_id: z.string().nullable() })
+      .optional()
+      .parse(
+        db
+          .prepare('SELECT lecture_id FROM host_course_attempt_sources WHERE namespace_id = ? AND run_id = ? LIMIT 1')
+          .get(auth.namespaceId, run.record.runId),
+      );
+    const sourceLectureId = attemptSource?.lecture_id ?? null;
+    const sourceLecture =
+      sourceLectureId !== null
+        ? lectureContextRowSchema
+            .optional()
+            .parse(
+              db
+                .prepare('SELECT id, title FROM host_library_lectures WHERE id = ? AND namespace_id = ? LIMIT 1')
+                .get(sourceLectureId, auth.namespaceId),
+            )
+        : undefined;
     const resolved = learningContextSchema.parse({
       schemaVersion: 1,
       content: {
         courseId: run.source.courseId,
         unitId: node.questionOrigin?.unitId ?? run.source.unitId,
-        lectureId: null,
+        lectureId: sourceLectureId,
         sectionId: null,
         questionId: question.id,
         titles: {
           course: run.source.courseName,
           unit: node.questionOrigin?.unitTitle ?? run.source.unitTitle,
-          lecture: null,
+          lecture: sourceLecture?.title ?? null,
         },
       },
       session: {

@@ -495,7 +495,7 @@ test('#204 a pre-cutoff ink draft can be submitted from its frozen artifact duri
 
   f.tick('2026-11-28T10:05:10.000Z');
   await inspectTimedAssignment(f, 25, true, at('10:05'), 'timed_ink');
-  const ref = await f.student('/api/kernel/artifacts/freeze', { driverKey: 'ownclass.ink@1.0.0', rawContent: serializeKernelInkDoc(ink) });
+  const ref = await f.student('/api/kernel/artifacts/freeze', { driverKey: 'ownclass.ink@1.0.0', runId, nodeId: node.nodeId, rawContent: serializeKernelInkDoc(ink) });
   const delivery = await f.student(`/api/kernel/runs/${runId}/commands`, {
     kind: 'submit_delivery', operationId: randomUUID(), runId, nodeId: node.nodeId,
     attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },

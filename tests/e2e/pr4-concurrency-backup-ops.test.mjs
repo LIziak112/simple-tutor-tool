@@ -758,6 +758,8 @@ title: 含配图讲义
     const nodeId = Object.keys(attempt.view.nodes)[0];
     const freezeRes = await callJson(server.app, 'POST', '/api/kernel/artifacts/freeze', sc, 'student', {
       driverKey: 'ownclass.ink@1.0.0',
+      runId,
+      nodeId,
       rawContent: {
         engine: 'atrament',
         logicalWidth: 1000,

@@ -351,6 +351,13 @@ export function mountAdminConsoleRoutes(deps: MountAdminConsoleDeps): void {
           id,
         );
         sessionStore.revokeBySubject('teacher', id);
+        const owner = z
+          .object({ namespace_id: z.string() })
+          .optional()
+          .parse(db.prepare('SELECT namespace_id FROM host_accounts WHERE account_id = ?').get(id));
+        if (owner && readTeacher(db, id)?.accountKind === 'personal') {
+          sessionStore.revokePersonalStudents(owner.namespace_id);
+        }
         c.header('Cache-Control', 'no-store');
         return c.json({ ok: true, data: { password } });
       })

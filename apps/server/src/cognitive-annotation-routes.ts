@@ -10,12 +10,16 @@ import {
   type ActorContext,
   type ActorOpaqueId,
   type NodeId,
+  type ProjectedView,
   type RunId,
   type VersionedDigest,
 } from '@learning-kernel/core';
 import { readableInkPngSize, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import type { MergeAnnotationDraftResult, VersionedAnnotationDraft } from '@ownclass/annotation-store';
 import { ExplorationTrailViewSchema, evaluateIttPromotionGate } from '@ownclass/cognitive-core';
+import { boundFrozenDraftInk } from './host-answer-drafts.js';
+import { submittedInkRefs } from './host-submitted-evidence.js';
+import { deriveScopedAnnotationArtifactId } from './kernel-run-host-guard.js';
 import type { MultiKernelHostBundle } from './multikernel-coordinator.js';
 
 const MAX_TOOL_TTL_MS = 3_600_000;
@@ -536,6 +540,90 @@ export function mountCognitiveAnnotationRoutes(deps: CognitiveAnnotationRouteDep
     return c.json({ ok: true, value: { learnerOpaqueId, trails } });
   });
 
+  function isArtifactBoundToRun(
+    namespaceId: string,
+    runId: RunId,
+    view: ProjectedView,
+    artifactId: string,
+    revision: number,
+    expectedHash?: string,
+  ): boolean {
+    const db = deps.handle.app.kernel.store.db;
+    const matchHash = (hash: string) => expectedHash === undefined || hash === expectedHash;
+    for (const [nodeId, nv] of Object.entries(view.nodes ?? {})) {
+      if (deriveScopedAnnotationArtifactId(namespaceId, runId, nodeId) === artifactId) return true;
+      const boundDraft = boundFrozenDraftInk(db, { namespaceId, runId, nodeId }, artifactId, revision);
+      if (boundDraft && matchHash(boundDraft.contentHash)) return true;
+      for (const att of nv.attempts ?? []) {
+        for (const del of att.deliveries) {
+          if (submittedInkRefs(db, { namespaceId, runId, nodeId }, del).some((r) => r.artifactId === artifactId && r.revision === revision && matchHash(r.contentHash))) {
+            return true;
+          }
+          for (const entry of del.entries) {
+            const p = entry.payload.kind === 'reuse_delivery' ? entry.payload.frozenPayload : entry.payload;
+            if (p?.kind === 'artifact_ref' && p.ref.artifactId === artifactId && p.ref.revision === revision && matchHash(p.ref.contentHash)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    const pinnedRow = z
+      .object({ content_hash: z.string() })
+      .optional()
+      .parse(
+        cognitiveStore
+          .getDb()
+          .prepare('SELECT content_hash FROM asset_pin_ledger WHERE namespace_id = ? AND artifact_id = ? AND revision = ? AND pinned_by_run_id = ? LIMIT 1')
+          .get(namespaceId, artifactId, revision, runId),
+      );
+    return pinnedRow !== undefined && matchHash(pinnedRow.content_hash);
+  }
+
+  function canAssociatePinWithRun(
+    namespaceId: string,
+    runId: RunId,
+    learnerOpaqueId: ActorOpaqueId,
+    view: ProjectedView,
+    artifactId: string,
+    revision: number,
+    contentHash: string,
+  ): boolean {
+    if (isArtifactBoundToRun(namespaceId, runId, view, artifactId, revision, contentHash)) {
+      return true;
+    }
+    const db = deps.handle.app.kernel.store.db;
+    if (artifactId.startsWith('ink_') || artifactId.startsWith('ann_')) {
+      return false;
+    }
+    if (
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_frozen_draft_ink'").get() &&
+      db.prepare('SELECT 1 FROM host_frozen_draft_ink WHERE namespace_id = ? AND artifact_id = ? AND revision = ? LIMIT 1').get(namespaceId, artifactId, revision)
+    ) {
+      return false;
+    }
+    if (
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'artifacts'").get() &&
+      db.prepare('SELECT 1 FROM artifacts WHERE artifact_id = ? AND revision = ? LIMIT 1').get(artifactId, revision)
+    ) {
+      return false;
+    }
+    const existingPins = z
+      .array(z.object({ pinned_by_run_id: z.string(), content_hash: z.string() }))
+      .parse(
+        cognitiveStore
+          .getDb()
+          .prepare('SELECT pinned_by_run_id, content_hash FROM asset_pin_ledger WHERE namespace_id = ? AND artifact_id = ? AND revision = ?')
+          .all(namespaceId, artifactId, revision),
+      );
+    for (const pin of existingPins) {
+      if (pin.content_hash !== contentHash) return false;
+      const pinOwner = deps.handle.app.kernel.engine.getRunAnchor(pin.pinned_by_run_id as RunId)?.learnerOpaqueId;
+      if (!pinOwner || pinOwner !== learnerOpaqueId) return false;
+    }
+    return true;
+  }
+
   deps.app.put('/api/v3/cognitive/trails/:trailId', async (c) => {
     const auth = deps.resolvePortalAndActor(c);
     if (!auth.ok) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: auth.message, retryable: false } }, auth.status);
@@ -550,6 +638,10 @@ export function mountCognitiveAnnotationRoutes(deps: CognitiveAnnotationRouteDep
       );
     }
     for (const entry of parsed.data.entries) {
+      if (!(await deps.authorizeLearningRead(auth.actor, entry.runId))) {
+        return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: `Unauthorized runId "${entry.runId}" in trail.`, retryable: false } }, 403);
+      }
+      await deps.authorizeLearningWrite(auth.actor, entry.runId);
       const viewCheck = await deps.handle.app.kernel.engine.getView(auth.actor, entry.runId);
       if (!viewCheck.ok) {
         return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: `Unauthorized runId "${entry.runId}" in trail.`, retryable: false } }, 403);
@@ -589,15 +681,27 @@ export function mountCognitiveAnnotationRoutes(deps: CognitiveAnnotationRouteDep
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid media pin payload.', retryable: false } }, 400);
     }
     const revision = rawRevision;
-    const viewRes = await deps.handle.app.kernel.engine.getView(auth.actor, runIdRaw as RunId);
+    const runId = runIdRaw as RunId;
+    if (!(await deps.authorizeLearningRead(auth.actor, runId))) {
+      return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Learning access was revoked.', retryable: false } }, 403);
+    }
+    await deps.authorizeLearningWrite(auth.actor, runId);
+    const viewRes = await deps.handle.app.kernel.engine.getView(auth.actor, runId);
     if (!viewRes.ok) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: viewRes.error.message, retryable: false } }, 403);
     }
-    if (!isCurrentRun(auth.actor.namespaceId, runIdRaw as RunId)) {
+    const anchor = deps.handle.app.kernel.engine.getRunAnchor(runId);
+    if (!anchor || !isCurrentRun(auth.actor.namespaceId, runId)) {
       return c.json({ ok: false, error: { code: 'STATE_NOT_ALLOWED', message: 'This run was erased.', retryable: false } }, 409);
     }
+    if (auth.actor.hostMeta?.['role'] !== 'teacher' && !deps.isSystemAdmin(auth.actor) && getWritableRunOrigin(auth.actor, runId, anchor) === undefined) {
+      return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'This run cannot be modified by this actor.', retryable: false } }, 403);
+    }
+    if (!canAssociatePinWithRun(auth.actor.namespaceId, runId, anchor.learnerOpaqueId, viewRes.value, artifactId, revision, contentHash)) {
+      return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Artifact is not associated with target run.', retryable: false } }, 403);
+    }
     cognitiveStore.pinAssetForRun({
-      namespaceId: auth.actor.namespaceId, artifactId, revision, runId: runIdRaw as RunId,
+      namespaceId: auth.actor.namespaceId, artifactId, revision, runId,
       contentHash: contentHash as VersionedDigest,
     });
     const stats = cognitiveStore.getAssetPinCount(artifactId, revision, auth.actor.namespaceId);
@@ -611,11 +715,19 @@ export function mountCognitiveAnnotationRoutes(deps: CognitiveAnnotationRouteDep
     if (!isValidKernelId(runIdRaw)) {
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid runId.', retryable: false } }, 400);
     }
-    const viewRes = await deps.handle.app.kernel.engine.getView(auth.actor, runIdRaw as RunId);
+    const runId = runIdRaw as RunId;
+    if (!(await deps.authorizeLearningRead(auth.actor, runId))) {
+      return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Learning access was revoked.', retryable: false } }, 403);
+    }
+    await deps.authorizeLearningWrite(auth.actor, runId);
+    const viewRes = await deps.handle.app.kernel.engine.getView(auth.actor, runId);
     if (!viewRes.ok) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: viewRes.error.message, retryable: false } }, 403);
     }
-    return c.json({ ok: true, value: cognitiveStore.releasePinsForRun(runIdRaw as RunId, auth.actor.namespaceId) });
+    if (auth.actor.hostMeta?.['role'] !== 'teacher' && !deps.isSystemAdmin(auth.actor) && getWritableRunOrigin(auth.actor, runId) === undefined) {
+      return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'This run cannot be modified by this actor.', retryable: false } }, 403);
+    }
+    return c.json({ ok: true, value: cognitiveStore.releasePinsForRun(runId, auth.actor.namespaceId) });
   });
 
   deps.app.get('/api/v3/cognitive/media/pins/:artifactId/:revision', async (c) => {
@@ -628,14 +740,33 @@ export function mountCognitiveAnnotationRoutes(deps: CognitiveAnnotationRouteDep
       return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid artifactId or revision.', retryable: false } }, 400);
     }
     const role = auth.actor.hostMeta?.['role'];
+    const runIdQ = c.req.query('runId');
     if (role !== 'teacher' && !deps.isSystemAdmin(auth.actor)) {
-      const runIdQ = c.req.query('runId');
       if (!runIdQ || !isValidKernelId(runIdQ)) {
         return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Teacher role or authorized runId query required.', retryable: false } }, 403);
       }
-      const viewRes = await deps.handle.app.kernel.engine.getView(auth.actor, runIdQ as RunId);
+      const runId = runIdQ as RunId;
+      if (!(await deps.authorizeLearningRead(auth.actor, runId))) {
+        return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Learning access was revoked.', retryable: false } }, 403);
+      }
+      const viewRes = await deps.handle.app.kernel.engine.getView(auth.actor, runId);
       if (!viewRes.ok) {
         return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: viewRes.error.message, retryable: false } }, 403);
+      }
+      if (!isArtifactBoundToRun(auth.actor.namespaceId, runId, viewRes.value, artifactId, revision)) {
+        return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Artifact is not associated with target run.', retryable: false } }, 403);
+      }
+    } else if (runIdQ !== undefined) {
+      if (!isValidKernelId(runIdQ)) {
+        return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid runId query.', retryable: false } }, 400);
+      }
+      const runId = runIdQ as RunId;
+      if (!(await deps.authorizeLearningRead(auth.actor, runId))) {
+        return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Learning access was revoked.', retryable: false } }, 403);
+      }
+      const viewRes = await deps.handle.app.kernel.engine.getView(auth.actor, runId);
+      if (!viewRes.ok || !isArtifactBoundToRun(auth.actor.namespaceId, runId, viewRes.value, artifactId, revision)) {
+        return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Artifact is not associated with target run.', retryable: false } }, 403);
       }
     }
     return c.json({ ok: true, value: cognitiveStore.getAssetPinCount(artifactId, revision, auth.actor.namespaceId) });

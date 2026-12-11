@@ -249,7 +249,9 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
 
     await deps.ensurePrincipalsBound?.([{ namespaceId: namespaceId as NamespaceId, principalId: accountId as PrincipalId }]);
-    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sessionToken, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    const secureSetup = isSecureContext(c);
+    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sessionToken, SESSION_MAX_AGE_SECONDS, secureSetup));
+    c.header('Set-Cookie', clearCookie(STUDENT_SESSION_COOKIE, secureSetup), { append: true });
     return c.json(
       {
         ok: true,
@@ -275,6 +277,9 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
 
     const db = getDb();
+    if (countRowSchema.parse(db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get()).cnt === 0) {
+      return c.json({ ok: false, error: 'TEACHER_NOT_EXISTS', message: '系统尚未完成首次初始化，请先创建首个管理员账号。' }, 409);
+    }
     if (!isRegistrationOpen(db)) {
       return c.json({ ok: false, error: 'FORBIDDEN', message: '当前系统已关闭教师自助注册。' }, 403);
     }
@@ -293,9 +298,13 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       const outcome = db
         .transaction(
           ():
+            | { readonly kind: 'uninitialized' }
             | { readonly kind: 'closed' }
             | { readonly kind: 'conflict' }
             | { readonly kind: 'ok'; readonly token: string } => {
+            if (countRowSchema.parse(db.prepare("SELECT COUNT(1) AS cnt FROM host_accounts WHERE role = 'teacher'").get()).cnt === 0) {
+              return { kind: 'uninitialized' };
+            }
             if (!isRegistrationOpen(db)) return { kind: 'closed' };
             if (db.prepare('SELECT 1 FROM host_accounts WHERE username = ?').get(parsed.data.loginName)) {
               return { kind: 'conflict' };
@@ -316,6 +325,9 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
           },
         )
         .immediate();
+      if (outcome.kind === 'uninitialized') {
+        return c.json({ ok: false, error: 'TEACHER_NOT_EXISTS', message: '系统尚未完成首次初始化，请先创建首个管理员账号。' }, 409);
+      }
       if (outcome.kind === 'closed') {
         return c.json({ ok: false, error: 'FORBIDDEN', message: '当前系统已关闭教师自助注册。' }, 403);
       }
@@ -331,7 +343,9 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
     }
 
     await deps.ensurePrincipalsBound?.([{ namespaceId: namespaceId as NamespaceId, principalId: accountId as PrincipalId }]);
-    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sessionToken, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    const secureReg = isSecureContext(c);
+    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sessionToken, SESSION_MAX_AGE_SECONDS, secureReg));
+    c.header('Set-Cookie', clearCookie(STUDENT_SESSION_COOKIE, secureReg), { append: true });
     return c.json(
       {
         ok: true,
@@ -412,7 +426,9 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       nowIso: clock.nowIso(),
       ttlMs: SESSION_MAX_AGE_SECONDS * 1000,
     });
-    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    const secureLogin = isSecureContext(c);
+    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, secureLogin));
+    c.header('Set-Cookie', clearCookie(STUDENT_SESSION_COOKIE, secureLogin), { append: true });
     return c.json({
       ok: true,
       data: {
@@ -459,9 +475,17 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
   });
 
   app.post('/api/teacher/logout', (c) => {
-    const token = readCookieValue(c.req.header('cookie'), TEACHER_SESSION_COOKIE);
-    if (token) sessionStore.revokeToken(token);
-    c.header('Set-Cookie', clearCookie(TEACHER_SESSION_COOKIE, isSecureContext(c)));
+    const cookieHeader = c.req.header('cookie');
+    const tTok = readCookieValue(cookieHeader, TEACHER_SESSION_COOKIE);
+    const sTok = readCookieValue(cookieHeader, STUDENT_SESSION_COOKIE);
+    const res = tTok ? sessionStore.revokeSessionOrPair(tTok) : { revoked: false, paired: false };
+    const sPersonal = !tTok && sTok ? Boolean(sessionStore.findByToken(sTok)?.isPersonalAccount) : false;
+    const secure = isSecureContext(c);
+    c.header('Set-Cookie', clearCookie(TEACHER_SESSION_COOKIE, secure));
+    if (res.paired || sPersonal) {
+      if (sTok) sessionStore.revokeSessionOrPair(sTok);
+      c.header('Set-Cookie', clearCookie(STUDENT_SESSION_COOKIE, secure), { append: true });
+    }
     return c.json({ ok: true, data: null });
   });
 
@@ -524,7 +548,9 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       nowIso: clock.nowIso(),
       ttlMs: SESSION_MAX_AGE_SECONDS * 1000,
     });
-    c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    const secureStu = isSecureContext(c);
+    c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, secureStu));
+    c.header('Set-Cookie', clearCookie(TEACHER_SESSION_COOKIE, secureStu), { append: true });
     return c.json({
       ok: true,
       data: {
@@ -569,7 +595,9 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
       nowIso,
       ttlMs: SESSION_MAX_AGE_SECONDS * 1000,
     });
-    c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, isSecureContext(c)));
+    const secureStu = isSecureContext(c);
+    c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, sess.token, SESSION_MAX_AGE_SECONDS, secureStu));
+    c.header('Set-Cookie', clearCookie(TEACHER_SESSION_COOKIE, secureStu), { append: true });
     return c.json({
       ok: true,
       data: {
@@ -615,9 +643,17 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
   });
 
   app.post('/api/student/logout', (c) => {
-    const token = readCookieValue(c.req.header('cookie'), STUDENT_SESSION_COOKIE);
-    if (token) sessionStore.revokeToken(token);
-    c.header('Set-Cookie', clearCookie(STUDENT_SESSION_COOKIE, isSecureContext(c)));
+    const cookieHeader = c.req.header('cookie');
+    const sTok = readCookieValue(cookieHeader, STUDENT_SESSION_COOKIE);
+    const tTok = readCookieValue(cookieHeader, TEACHER_SESSION_COOKIE);
+    const res = sTok ? sessionStore.revokeSessionOrPair(sTok) : { revoked: false, paired: false };
+    const tPersonal = !sTok && tTok ? Boolean(sessionStore.findByToken(tTok)?.isPersonalAccount) : false;
+    const secure = isSecureContext(c);
+    c.header('Set-Cookie', clearCookie(STUDENT_SESSION_COOKIE, secure));
+    if (res.paired || tPersonal) {
+      if (tTok) sessionStore.revokeSessionOrPair(tTok);
+      c.header('Set-Cookie', clearCookie(TEACHER_SESSION_COOKIE, secure), { append: true });
+    }
     return c.json({ ok: true, data: null });
   });
 
@@ -707,8 +743,9 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
               `INSERT INTO host_students (student_id, namespace_id, display_name, login_token_hash, login_token_expires_at, created_at)
                VALUES (?, ?, ?, ?, ?, ?)`,
             ).run(studentId, namespaceId, displayName, tokenHash, expiresIso, nowIso);
-            const tSess = sessionStore.createSession({ deviceId: c.req.header(DEVICE_ID_HEADER), subjectType: 'teacher', subjectId: accountId, namespaceId, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
-            const sSess = sessionStore.createSession({ deviceId: c.req.header(DEVICE_ID_HEADER), subjectType: 'student', subjectId: studentId, namespaceId, isPersonalAccount: true, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
+            const sessionGroupId = crypto.randomUUID();
+            const tSess = sessionStore.createSession({ deviceId: c.req.header(DEVICE_ID_HEADER), subjectType: 'teacher', subjectId: accountId, namespaceId, isPersonalAccount: true, sessionGroupId, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
+            const sSess = sessionStore.createSession({ deviceId: c.req.header(DEVICE_ID_HEADER), subjectType: 'student', subjectId: studentId, namespaceId, isPersonalAccount: true, sessionGroupId, nowIso, ttlMs: SESSION_MAX_AGE_SECONDS * 1000 });
             return { ok: true, tToken: tSess.token, sToken: sSess.token };
           },
         )
@@ -804,23 +841,40 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
   });
 
   app.post('/api/public/personal/session/check', async (c) => {
-    const body = await readJsonBounded(c.req.raw);
-    const role = body.ok && body.data['role'] === 'teacher' ? 'teacher' : 'student';
-    const cookieName = role === 'teacher' ? TEACHER_SESSION_COOKIE : STUDENT_SESSION_COOKIE;
-    const token = readCookieValue(c.req.header('cookie'), cookieName);
-    if (!token) return c.json({ ok: true, data: null });
-    const sess = sessionStore.findByToken(token, clock.nowIso());
-    if (!sess || !sess.isPersonalAccount) return c.json({ ok: true, data: null });
+    await readJsonBounded(c.req.raw);
+    const cookieHeader = c.req.header('cookie');
+    const tTok = readCookieValue(cookieHeader, TEACHER_SESSION_COOKIE);
+    const sTok = readCookieValue(cookieHeader, STUDENT_SESSION_COOKIE);
+    if (!tTok || !sTok) return c.json({ ok: true, data: null });
+    const nowIso = clock.nowIso();
+    const tSess = sessionStore.findByToken(tTok, nowIso);
+    const sSess = sessionStore.findByToken(sTok, nowIso);
+    if (
+      !tSess ||
+      !sSess ||
+      tSess.subjectType !== 'teacher' ||
+      sSess.subjectType !== 'student' ||
+      !tSess.isPersonalAccount ||
+      !sSess.isPersonalAccount ||
+      tSess.namespaceId !== sSess.namespaceId
+    ) {
+      return c.json({ ok: true, data: null });
+    }
+    if (tSess.sessionGroupId !== undefined || sSess.sessionGroupId !== undefined) {
+      if (!tSess.sessionGroupId || tSess.sessionGroupId !== sSess.sessionGroupId) {
+        return c.json({ ok: true, data: null });
+      }
+    }
     const db = getDb();
     const tRow = teacherMeRowSchema.parse(
       db
-        .prepare("SELECT account_id, username, created_at FROM host_accounts WHERE namespace_id = ? AND role = 'teacher' LIMIT 1")
-        .get(sess.namespaceId),
+        .prepare("SELECT account_id, username, created_at FROM host_accounts WHERE account_id = ? AND namespace_id = ? AND role = 'teacher' LIMIT 1")
+        .get(tSess.subjectId, tSess.namespaceId),
     );
     const sRow = studentMeRowSchema.parse(
       db
-        .prepare('SELECT student_id, display_name FROM host_students WHERE namespace_id = ? ORDER BY created_at ASC LIMIT 1')
-        .get(sess.namespaceId),
+        .prepare('SELECT student_id, display_name FROM host_students WHERE student_id = ? AND namespace_id = ? LIMIT 1')
+        .get(sSess.subjectId, sSess.namespaceId),
     );
     if (!tRow || !sRow) return c.json({ ok: true, data: null });
     return c.json({
@@ -833,13 +887,15 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
   });
 
   const handlePersonalLogout = (c: { req: { url?: string; header: (name: string) => string | undefined }; header: (name: string, value: string, options?: { append?: boolean }) => void; json: (body: unknown) => Response }) => {
-    const tTok = readCookieValue(c.req.header('cookie'), TEACHER_SESSION_COOKIE);
-    const sTok = readCookieValue(c.req.header('cookie'), STUDENT_SESSION_COOKIE);
-    if (tTok) sessionStore.revokeToken(tTok);
-    if (sTok) sessionStore.revokeToken(sTok);
-    c.header('Set-Cookie', buildCookie(TEACHER_SESSION_COOKIE, '', 0, isSecureContext(c)));
-    c.header('Set-Cookie', buildCookie(STUDENT_SESSION_COOKIE, '', 0, isSecureContext(c)), { append: true });
-    return c.json({ ok: true, data: { paired: Boolean(tTok && sTok) } });
+    const cookieHeader = c.req.header('cookie');
+    const tTok = readCookieValue(cookieHeader, TEACHER_SESSION_COOKIE);
+    const sTok = readCookieValue(cookieHeader, STUDENT_SESSION_COOKIE);
+    const rT = tTok ? sessionStore.revokeSessionOrPair(tTok) : { revoked: false, paired: false };
+    const rS = sTok ? sessionStore.revokeSessionOrPair(sTok) : { revoked: false, paired: false };
+    const secure = isSecureContext(c);
+    c.header('Set-Cookie', clearCookie(TEACHER_SESSION_COOKIE, secure));
+    c.header('Set-Cookie', clearCookie(STUDENT_SESSION_COOKIE, secure), { append: true });
+    return c.json({ ok: true, data: { paired: Boolean((tTok && sTok) || rT.paired || rS.paired) } });
   };
   app.post('/api/public/personal/session/logout', handlePersonalLogout);
 }

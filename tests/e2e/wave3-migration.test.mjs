@@ -362,13 +362,15 @@ test('W3-220 native frozen handwriting resolves from the delivery, not a later f
   const node = findQuestion(await f.boot(runId), 'q1');
   const freeze = strokes => f.student('/api/kernel/artifacts/freeze', {
     driverKey: 'ownclass.ink@1.0.0',
+    runId,
+    nodeId: node.nodeId,
     rawContent: { engine: 'atrament', logicalWidth: 1000, strokes, snapshotPngBase64: image.toString('base64') },
   });
   const ref = await freeze([stroke]);
+  await freeze([later]);
   await f.student(`/api/kernel/runs/${runId}/commands`, { kind: 'submit_delivery', operationId: 'w3-native-ink',
     runId, nodeId: node.nodeId, attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
     entries: [{ slotId: node.slots[0].slotId, payload: { kind: 'artifact_ref', ref } }] });
-  await freeze([later]);
   const q = row(await f.detail({ attemptId: runId }), 'q1');
   assert.equal(q.inkState, 'frozen');
   assert.deepEqual((await f.teacher(q.ink.documentUrl)).representation.strokes, [stroke]);

@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import type { Hono } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { z } from 'zod';
@@ -9,20 +8,14 @@ import {
 import {
   KERNEL_ID_PATTERN,
   type ActorContext,
-  type ArtifactId,
   type ArtifactRef,
   type Clock,
-  type CohortId,
   type DeliveryFact,
-  type HostAnchor,
   type KernelCommand,
   type KernelErrorCode,
   type NodeId,
-  type OperationId,
-  type PolicyBundle,
   type PublicContentItem,
   type RunId,
-  type StartRunSpecInput,
   type TelemetryEventInput,
 } from '@learning-kernel/core';
 import {
@@ -30,17 +23,21 @@ import {
   InkArtifactDriver,
   type RestartableOwnClassKernel,
 } from '@ownclass/plugins';
-import { AssignmentError, type AssignmentService } from './assignment-service.js';
+import type { AssignmentService } from './assignment-service.js';
 import type { CourseLearningService } from './course-learning-service.js';
 import { projectPreSubmitHints } from './course-lesson-policy.js';
 import {
-  allowsHistoricalGraceDelivery, bindFrozenDraftInk, boundFrozenDraftInk, isHistoricalTimedRun,
+  allowsHistoricalGraceDelivery, boundFrozenDraftInk, isHistoricalTimedRun,
   projectHistoricalGraceView, readAnswerDraft, readHistoricalGraceView, saveAnswerDraft,
 } from './host-answer-drafts.js';
 import { backfillLegacyPublicQuestionRubric } from './host-rubric-reviews.js';
 import {
-  inkArtifactRefSchema, prepareNativeSubmissionEvidence, submittedInkRefs, unwrapCommandCompanionInk,
+  prepareNativeSubmissionEvidence, submittedInkRefs, unwrapCommandCompanionInk,
 } from './host-submitted-evidence.js';
+import {
+  deriveScopedAnnotationArtifactId, handleGuardedArtifactFreeze, handleGuardedStartRun,
+  isValidArtifactId, isValidRunId, sanitizeProjectedViewForActor, type KernelHostGuardContext,
+} from './kernel-run-host-guard.js';
 import {
   historicalSelfRevision, isRunSettled, readReleasedHistoricalReview, readTeacherManualVerdictState,
 } from './learning-review-projection.js';
@@ -173,76 +170,6 @@ function isKernelTelemetryBody(value: unknown): value is { readonly events: read
   return telemetryBodySchema.safeParse(value).success;
 }
 
-const feedbackRuleSchema = z.strictObject({
-  verdictFields: z.array(z.enum(['outcome', 'score', 'grade', 'diagnostic_tags', 'rationale'])),
-  assetKeys: stringList,
-});
-const policyOverridesSchema = z
-  .strictObject({
-    presetId: z.string().optional(),
-    retry: z.strictObject({
-      maxAttempts: z.union([nonNegCount, z.literal('unlimited')]),
-      lockOn: z.array(z.enum(['correct', 'revealed', 'any_submit'])),
-      allowAmendOnIncomplete: z.boolean(),
-      maxAmendmentsPerAttempt: nonNegCount,
-      allowPostRevealPractice: z.boolean(),
-    }),
-    reveal: z.strictObject({
-      allowWhen: z.enum(['never', 'after_wrong', 'after_any_submit', 'anytime']),
-      allowHintBeforeSubmit: z.boolean(),
-      allowedScaffolds: stringList,
-    }),
-    feedback: z.strictObject({
-      mode: z.enum(['progressive', 'immediate_full', 'run_summary_only', 'manual_release']),
-      onWrongOrIncomplete: feedbackRuleSchema,
-      onCorrectOrRevealed: feedbackRuleSchema,
-      progressiveHintAssetKeys: stringList.optional(),
-      allowPerNodeBreakdown: z.boolean(),
-    }),
-    rollup: z.strictObject({
-      lanePrecedence: stringList,
-      objectiveLanes: stringList,
-      excludeSelfAuthoredFromObjective: z.boolean(),
-      fallbackToSelfAuthoredOnRevoke: z.boolean(),
-      unitAggregation: z.enum(['all_correct', 'mean_score', 'worst_outcome']),
-      attemptAggregation: z.enum(['first_attempt', 'latest_attempt', 'best_attempt', 'first_pre_reveal']),
-      summaryBasis: z.enum(['objective_only', 'objective_and_self_combined', 'split_display']),
-      allowQuerySummaryBasisSwitch: z.boolean().optional(),
-      denominatorPolicy: z.enum(['evaluated_only', 'all_required_nodes']).optional(),
-    }),
-    timing: z.strictObject({
-      mode: z.enum(['none', 'hard_deadline', 'soft_target']),
-      limitSeconds: z.number().finite().nonnegative().optional(),
-      fixedDeadlineAt: z.iso.datetime().optional(),
-      sharedClockScope: z.enum(['node', 'run']).optional(),
-      blockAmendAfterDeadline: z.boolean().optional(),
-      gracePeriodSeconds: z.number().finite().nonnegative().optional(),
-    }),
-    customPlugin: z
-      .strictObject({ pluginId: z.string().min(1), version: specVer, params: z.record(z.string(), z.unknown()).optional() })
-      .optional(),
-  })
-  .partial();
-const registeredStartSchema = z.object({
-  operationId: kernelId,
-  spec: z.strictObject({ kind: z.literal('registered'), specId: kernelId, specVersion: specVer }),
-  policyOverrides: policyOverridesSchema.optional(),
-  cohortId: kernelId.optional(),
-  hostAnchor: z.strictObject({ containerType: z.string().min(1).max(128), containerId: kernelId, locator: z.unknown().optional() }).optional(),
-});
-
-type RegisteredKernelStart = {
-  readonly operationId: OperationId;
-  readonly spec: Extract<StartRunSpecInput, { readonly kind: 'registered' }>;
-  readonly policyOverrides?: Partial<PolicyBundle>;
-  readonly cohortId?: CohortId;
-  readonly hostAnchor?: HostAnchor;
-};
-
-function isRegisteredKernelStart(value: unknown): value is RegisteredKernelStart {
-  return registeredStartSchema.safeParse(value).success;
-}
-
 const specPresetOptionsSchema = z.strictObject({
   dueAt: z.string().optional(),
   gracePeriodSeconds: z.number().finite().nonnegative().optional(),
@@ -288,23 +215,6 @@ function statusForKernelError(code: KernelErrorCode): ContentfulStatusCode {
   }
 }
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-function isValidRunId(raw: string): raw is RunId {
-  return raw.length > 0 && raw.length <= 128 && KERNEL_ID_PATTERN.test(raw);
-}
-
-function deriveScopedAnnotationArtifactId(namespaceId: string, runId: string, nodeId: string): ArtifactId {
-  const digest = crypto.createHash('sha256').update(`${namespaceId}\0${runId}\0${nodeId}`, 'utf8').digest('hex').slice(0, 32);
-  return `ann_${digest}` as ArtifactId;
-}
-
-function isValidArtifactId(raw: string): raw is ArtifactId {
-  return /^[a-zA-Z0-9._-]{1,64}$/.test(raw) && !raw.includes('..');
-}
-
 type PortalHeaderReader = { req: { header: (name: string) => string | undefined } };
 
 type KernelRuntimeRouteDeps = {
@@ -333,6 +243,10 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     isMaintenanceBusy, authorizeLearningRun, resolvePortalAndActor, readJsonBounded,
   } = deps;
   const isReadFenced = deps.isReadFenced ?? isMaintenanceBusy;
+  const hostGuard: KernelHostGuardContext = {
+    handle, multiKernel, clock, assignments, courseLearning, wrongPractice,
+    authorizeLearningRun, resolvePortalAndActor, statusForKernelError,
+  };
 
   async function releasedHistoricalReview(
     actor: ActorContext,
@@ -379,49 +293,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: { code: auth.status === 401 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED', message: auth.message, retryable: false } }, auth.status);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } }, body.status);
-    const b = body.data;
-    const driverKey = String(b['driverKey'] ?? '');
-
-    let serverDerivedId: string | undefined;
-    if (driverKey === 'ownclass.ink@1.0.0' && (b['runId'] !== undefined || b['nodeId'] !== undefined)) {
-      const runId = b['runId'];
-      const nodeId = b['nodeId'];
-      if (typeof runId !== 'string' || !isValidRunId(runId) || typeof nodeId !== 'string' || !KERNEL_ID_PATTERN.test(nodeId)) {
-        return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid ink scope.', retryable: false } }, 400);
-      }
-      return handle.app.kernel.engine._withWriteLock(runId, async () => {
-        const anchor = handle.app.kernel.engine.getRunAnchor(runId);
-        await authorizeLearningRun(auth.actor, runId, 'freeze_artifact');
-        if (!anchor || anchor.learnerId !== auth.actor.principalId || multiKernel.getWritableRunOrigin(auth.actor, runId, anchor) === undefined) {
-          return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid ink owner.', retryable: false } }, 403);
-        }
-        const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, runId);
-        if (!boot.ok) return c.json(boot, statusForKernelError(boot.error.code));
-        if (!boot.value.spec.nodes.some((node) => node.nodeId === nodeId && node.slots.some((slot) => slot.artifactDriverId === 'ownclass.ink'))) {
-          return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Node has no ink slot.', retryable: false } }, 400);
-        }
-        const out = await handle.app.freezeArtifact(auth.actor, driverKey, b['rawContent']);
-        if (out.ok) bindFrozenDraftInk(handle.app.kernel.store.db, { namespaceId: auth.actor.namespaceId, runId, nodeId }, inkArtifactRefSchema.parse(out.value));
-        return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
-      });
-    }
-    if (driverKey.startsWith('ownclass.annotation@')) {
-      const rawRunId = typeof b['runId'] === 'string' ? b['runId'] : '';
-      const rawNodeId = typeof b['nodeId'] === 'string' ? b['nodeId'] : '';
-      if (!isValidRunId(rawRunId) || !rawNodeId || !KERNEL_ID_PATTERN.test(rawNodeId)) {
-        return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Annotation freeze requires valid runId and nodeId.', retryable: false } }, 400);
-      }
-      await authorizeLearningRun(auth.actor, rawRunId, 'freeze_artifact');
-      const viewRes = await handle.app.kernel.engine.getView(auth.actor, rawRunId);
-      if (!viewRes.ok) return c.json(viewRes, statusForKernelError(viewRes.error.code));
-      if (!viewRes.value.nodes?.[rawNodeId as keyof typeof viewRes.value.nodes]) {
-        return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'nodeId does not belong to run.', retryable: false } }, 400);
-      }
-      serverDerivedId = deriveScopedAnnotationArtifactId(auth.actor.namespaceId, rawRunId, rawNodeId);
-    }
-
-    const out = await handle.app.freezeArtifact(auth.actor, driverKey, b['rawContent'], serverDerivedId);
-    return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
+    return handleGuardedArtifactFreeze(c, hostGuard, auth.actor, body.data);
   });
 
   app.post('/api/kernel/runs', async (c) => {
@@ -430,40 +302,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     if (!auth.ok) return c.json({ ok: false, error: { code: auth.status === 401 ? 'UNAUTHORIZED' : 'VALIDATION_FAILED', message: auth.message, retryable: false } }, auth.status);
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: body.message, retryable: false } }, body.status);
-    const b = body.data;
-    if (isPlainObject(b) && isPlainObject(b['spec']) && b['spec']['kind'] === 'ad_hoc') {
-      return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: '临时试卷编写不对门户会话开放。', retryable: false } }, 403);
-    }
-    if (!isRegisteredKernelStart(b)) {
-      return c.json({ ok: false, error: { code: 'VALIDATION_FAILED', message: 'Invalid registered startRun payload.', retryable: false } }, 400);
-    }
-    const startGuardInput = { spec: b.spec, ...(b.hostAnchor ? { hostAnchor: { ...b.hostAnchor } } : {}) };
-    if (
-      b.spec.specId.startsWith('v2_frozen_') ||
-      assignments.blocksDirectStart(auth.actor.namespaceId, startGuardInput) ||
-      courseLearning.blocksDirectStart(auth.actor.namespaceId, startGuardInput) ||
-      wrongPractice.blocksDirectStart(startGuardInput)
-    ) {
-      throw new AssignmentError('UNAUTHORIZED', '请通过作业或课程入口开卷，不能绕过名单与策略。', 403);
-    }
-    return handle.app.kernel.engine._withWriteLock('__host_start_run__', async () => {
-      if (!resolvePortalAndActor(c).ok) return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Session expired.', retryable: false } }, 401);
-      const out = await handle.app.kernel.startRun({
-        actor: auth.actor,
-        operationId: b.operationId,
-        spec: b.spec,
-        ...(b.policyOverrides !== undefined ? { policyOverrides: b.policyOverrides } : {}),
-        ...(b.cohortId !== undefined ? { cohortId: b.cohortId } : {}),
-        ...(b.hostAnchor !== undefined ? { hostAnchor: b.hostAnchor } : {}),
-      });
-      if (out.ok) {
-        multiKernel.authorityStore.recordRunOriginErasureSeq({
-          runId: out.value.run.runId, namespaceId: out.value.run.namespaceId,
-          learnerOpaqueId: out.value.run.learnerOpaqueId, nowMs: Date.parse(clock.nowIso()) || Date.now(),
-        });
-      }
-      return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
-    });
+    return handleGuardedStartRun(c, hostGuard, auth.actor, body.data);
   });
 
   app.post('/api/kernel/runs/:runId/commands', async (c) => {
@@ -538,7 +377,9 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
           score: cmd.outcome === 'correct' ? 1 : 0,
           grade: `legacy-self:${cmd.expectedRevision + 1}`,
         });
-        return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));
+        if (!out.ok) return c.json(out, statusForKernelError(out.error.code));
+        const sanitized = await sanitizeProjectedViewForActor(handle, auth.actor, urlRunId, out.value.view, boot.value.spec);
+        return c.json({ ok: true, value: { ...out.value, view: sanitized } });
       }
       const db = handle.app.kernel.store.db;
       let writeCompanion: ((delivery: DeliveryFact) => void) | undefined;
@@ -575,7 +416,8 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
           anchor.learnerId === auth.actor.principalId
             ? projectHistoricalGraceView(db, auth.actor.namespaceId, { ...boot.value, view: result.value.view })
             : result.value.view;
-        const view = await projectPreSubmitHints(handle, auth.actor, urlRunId, baseView);
+        const hinted = await projectPreSubmitHints(handle, auth.actor, urlRunId, baseView);
+        const view = await sanitizeProjectedViewForActor(handle, auth.actor, urlRunId, hinted, boot.value.spec);
         return c.json({ ok: true, value: { ...result.value, view } });
       }
       const out =
@@ -583,7 +425,8 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
           ? await handle.app.submitAndAutoGrade(auth.actor, cmd, writeCompanion)
           : await handle.app.kernel.executeCommand(auth.actor, cmd);
       if (!out.ok) return c.json(out, statusForKernelError(out.error.code));
-      const view = await projectPreSubmitHints(handle, auth.actor, urlRunId, out.value.view);
+      const hinted = await projectPreSubmitHints(handle, auth.actor, urlRunId, out.value.view);
+      const view = await sanitizeProjectedViewForActor(handle, auth.actor, urlRunId, hinted);
       return c.json({ ok: true, value: { ...out.value, view } });
     });
   });
@@ -741,7 +584,8 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     await authorizeLearningRun(auth.actor, rawRunId);
     const out = await readHistoricalGraceView(handle, handle.app.kernel.store.db, auth.actor, rawRunId);
     if (!out.ok) return c.json(out, statusForKernelError(out.error.code));
-    const value = await projectPreSubmitHints(handle, auth.actor, rawRunId, out.value);
+    const hinted = await projectPreSubmitHints(handle, auth.actor, rawRunId, out.value);
+    const value = await sanitizeProjectedViewForActor(handle, auth.actor, rawRunId, hinted);
     return c.json({ ok: true, value });
   });
 
@@ -766,7 +610,8 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
       anchor && anchor.learnerId === auth.actor.principalId && isHistoricalTimedRun(db, anchor)
         ? projectHistoricalGraceView(db, auth.actor.namespaceId, bootRes.value)
         : bootRes.value.view;
-    const view = await projectPreSubmitHints(handle, auth.actor, rawRunId, baseView);
+    const hintedView = await projectPreSubmitHints(handle, auth.actor, rawRunId, baseView);
+    const view = await sanitizeProjectedViewForActor(handle, auth.actor, rawRunId, hintedView, spec);
     const review = await releasedHistoricalReview(auth.actor, rawRunId, bootRes.value);
     const teacherReview = await readTeacherManualVerdictState(handle, db, auth.actor, rawRunId, bootRes.value);
     const originErasureSeq = multiKernel.authorityStore.getRunOriginErasureSeq(rawRunId) ?? 0;

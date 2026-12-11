@@ -31,7 +31,7 @@ function observationWrite(engine, actor, runId) {
     operationId: `bench_obs_${i}`,
     runId,
     nodeId: 'n1',
-    observationType: 'hint',
+    observationType: 'custom:bench',
     meta: { seq: i },
   });
 }

@@ -443,7 +443,10 @@ test('analytics D6 counts accepted hints independently of slow or unknown time',
   const assignment = () => f.assignment(unit, { courseId: course, allowPerQuestionFeedback: true });
   const controls = [];
   for (const [hintCount, seconds, openFocus] of [[1, 10, false], [2, undefined, false], [0, 10, false], [0, undefined, true]]) {
-    const runId = await f.finish(await assignment(), { [stem]: { value: 'A', hints: hintCount, seconds, openFocus } });
+    const route = await assignment();
+    const { runId } = await f.api(f.student, route + '/attempt', { workflowVersion: 1, feedbackMode: 'per_question' });
+    await f.answer(runId, { [stem]: { value: 'A', hints: hintCount, seconds, openFocus } });
+    await f.submit(route, runId);
     const detail = await f.detail(runId);
     const [question] = detail.questions;
     assert.equal(question.publicQuestion.hintCount, 2);

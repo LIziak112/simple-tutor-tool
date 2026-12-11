@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import type { ActorContext, CompiledSpec, DeliveryFact, FactId, ObjectiveId, ObservationFact, ProjectedView, PublicContentItem, RunId, SlotId, VerdictFact, VerdictOutcome } from '@learning-kernel/core';
+import { mergePolicyBundle, type ActorContext, type CompiledSpec, type DeliveryFact, type FactId, type ObjectiveId, type ObservationFact, type ProjectedView, type PublicContentItem, type RunId, type SlotId, type VerdictFact, type VerdictOutcome } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { orderingAnswersSchema, questionPublicSchema, releasedKernelReviewSchema, selfReviewRecordSchema, type QuestionAnswers, type TeacherMark } from '@tutor/contract';
 import { effectiveOrderingQuestion, frozenOrderingReview, isOrderingQuestion } from './ordering-review-policy.js';
@@ -149,6 +149,12 @@ export async function readReleasedHistoricalReview(
   const orderingEnabled = frozenOrderingReview(anchor);
   const historical = boot.spec.specId.startsWith('v2_frozen_');
   const outcomes = boot.spec.nodes.flatMap(node => {
+    if (anchor) {
+      const effective = mergePolicyBundle(anchor.frozenPolicies, node.policyOverrides);
+      if (effective.feedback.mode === 'run_summary_only' && effective.feedback.allowPerNodeBreakdown === false) {
+        return [];
+      }
+    }
     const view = boot.view.nodes?.[node.nodeId];
     const delivery = view?.attempts?.flatMap(a => a.deliveries).at(-1);
     const entry = delivery?.entries.find(e => e.payload.kind !== 'explicit_blank');

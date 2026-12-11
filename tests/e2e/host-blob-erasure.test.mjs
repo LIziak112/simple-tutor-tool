@@ -158,6 +158,8 @@ test('recovery blob erasure waits until every run sharing an ArtifactRef is eras
 
   const frozen = await post(app, '/api/kernel/artifacts/freeze', runs[0].cookie, 'student', {
     driverKey: 'ownclass.ink@1.0.0',
+    runId: runs[0].runId,
+    nodeId: runs[0].nodeId,
     rawContent: {
       engine: 'atrament',
       logicalWidth: 1000,

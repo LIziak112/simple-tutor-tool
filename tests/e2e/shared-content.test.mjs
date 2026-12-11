@@ -44,9 +44,12 @@ test('published snapshots are independently previewed, imported and compiled in 
   const repeatPreview = sharedPreviewDataSchema.parse(await f.req(f.bc, '/api/teacher/shared/preview', { filename: published.filename }));
   assert.equal(repeatPreview.actions[0].kind, 'updateUnit');
   const student = await f.req(f.bc, '/api/teacher/students', { displayName: 'Receiver learner' }, 201);
+  const course = await f.req(f.bc, '/api/teacher/courses', { name: 'Shared Receiver Course' }, 201);
+  await f.req(f.bc, `/api/teacher/courses/${course.id}/members`, { studentIds: [student.student.id] });
+  await f.req(f.bc, `/api/teacher/courses/${course.id}/items`, { items: [{ kind: 'unit', refId: imported.units[0].id }], visible: true }, 201);
   const login = await f.raw('', '/api/public/s/' + encodeURIComponent(student.linkToken)); const sc = login.headers.get('set-cookie').split(';')[0];
-  const started = await f.req(sc, '/api/kernel/runs', { operationId: randomUUID(), spec: { kind: 'registered', specId: importedRaw.specId, specVersion: importedRaw.specVersion } });
-  const boot = await f.req(sc, `/api/kernel/runs/${started.run.runId}/bootstrap`);
+  const started = await f.req(sc, `/api/student/courses/${course.id}/units/${imported.units[0].id}/attempt`, {});
+  const boot = await f.req(sc, `/api/kernel/runs/${started.runId}/bootstrap`);
   assert.equal(boot.spec.nodes.length, 1); assert.match(boot.publicItems.find(i => i.kind.startsWith('ownclass.question.')).publicPayload.stemMd, /Frozen shared question/);
   await f.req(f.bc, '/api/teacher/shared/' + encodeURIComponent(published.filename), undefined, 403, 'DELETE');
   await f.req(f.ac, '/api/teacher/shared/' + encodeURIComponent(published.filename), undefined, 200, 'DELETE');
@@ -74,16 +77,26 @@ test('independent imported units and reimports retain immutable historical runs 
   const f = await fixture(t);
   const first = await f.req(f.ac, '/api/teacher/import/commit', { markdown, filename: 'first.md' });
   const student = await f.req(f.ac, '/api/teacher/students', { displayName: 'Collision learner' }, 201);
+  const course = await f.req(f.ac, '/api/teacher/courses', { name: 'Collision Course' }, 201);
+  await f.req(f.ac, `/api/teacher/courses/${course.id}/members`, { studentIds: [student.student.id] });
+  await f.req(f.ac, `/api/teacher/courses/${course.id}/items`, { items: [{ kind: 'unit', refId: first.unitId }], visible: true }, 201);
   const login = await f.raw('', '/api/public/s/' + encodeURIComponent(student.linkToken));
   const cookie = login.headers.get('set-cookie').split(';')[0];
-  const start = unit => f.req(cookie, '/api/kernel/runs', { operationId: randomUUID(), spec: { kind: 'registered', specId: unit.specId, specVersion: unit.specVersion } });
-  const originalRun = await start(first);
+  const originalRun = await f.req(cookie, `/api/student/courses/${course.id}/units/${first.unitId}/attempt`, {});
+  const origNodeId = Object.keys(originalRun.view.nodes)[0];
+  await f.req(cookie, `/api/kernel/runs/${originalRun.runId}/commands`, {
+    kind: 'submit_delivery', operationId: randomUUID(), runId: originalRun.runId, nodeId: origNodeId,
+    attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 },
+    entries: [{ slotId: 'response', payload: { kind: 'scalar', value: 'A' } }],
+  });
+  await f.req(cookie, `/api/student/courses/${course.id}/units/${first.unitId}/submit`, { runId: originalRun.runId });
   const second = await f.req(f.ac, '/api/teacher/import/commit', { markdown: markdown.replace('shared_unit', 'another_unit').replace('Frozen shared question', 'Second unit question'), filename: 'second.md' });
-  const secondRun = await start(second);
+  await f.req(f.ac, `/api/teacher/courses/${course.id}/items`, { items: [{ kind: 'unit', refId: second.unitId }], visible: true }, 201);
+  const secondRun = await f.req(cookie, `/api/student/courses/${course.id}/units/${second.unitId}/attempt`, {});
   const updated = await f.req(f.ac, '/api/teacher/import/commit', { markdown: markdown.replace('Frozen shared question', 'Updated first unit question'), filename: 'first.md' });
-  const updatedRun = await start(updated);
+  const updatedRun = await f.req(cookie, `/api/student/courses/${course.id}/units/${updated.unitId}/redo`, { runId: originalRun.runId });
   for (const [run, expected] of [[originalRun, 'Frozen shared question'], [secondRun, 'Second unit question'], [updatedRun, 'Updated first unit question']]) {
-    const boot = await f.req(cookie, `/api/kernel/runs/${run.run.runId}/bootstrap`);
+    const boot = await f.req(cookie, `/api/kernel/runs/${run.runId}/bootstrap`);
     assert.equal(boot.publicItems.find(item => item.kind.startsWith('ownclass.question.')).publicPayload.stemMd, expected);
   }
   assert.equal(updated.unitId, first.unitId);

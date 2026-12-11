@@ -677,6 +677,8 @@ test('evidence export uses authorized frozen Kernel ArtifactRefs and fails close
     studentCookie,
     {
       driverKey: 'ownclass.ink@1.0.0',
+      runId: startedData.runId,
+      nodeId,
       rawContent: {
         engine: 'atrament',
         logicalWidth: 1000,
@@ -1083,6 +1085,8 @@ title: Track 4 原生手写与伴随手写单元
   // 1) Pure V3 native ink WITHOUT snapshotPngBase64
   const freezePureRes = await postJson(app, '/api/kernel/artifacts/freeze', student1Cookie, {
     driverKey: 'ownclass.ink@1.0.0',
+    runId: runId1,
+    nodeId: nodeInkOnly,
     rawContent: {
       engine: 'atrament',
       logicalWidth: 1000,
@@ -1142,6 +1146,8 @@ title: Track 4 原生手写与伴随手写单元
 
   const freezeCompRes = await postJson(app, '/api/kernel/artifacts/freeze', student1Cookie, {
     driverKey: 'ownclass.ink@1.0.0',
+    runId: runId1,
+    nodeId: nodeSolveBoth,
     rawContent: {
       engine: 'atrament',
       logicalWidth: 1000,
@@ -1246,12 +1252,20 @@ title: Track 4 原生手写与伴随手写单元
   }
 
   // 4) Multi-round redo isolation (same-run instant_practice) + INV-3 physical erasure on student2
+  const pubPracRes = await postJson(app, '/api/kernel/documents/publish', teacherCookie, {
+    documentKind: 'ownclass.md-dsl',
+    specId: 'track4_prac_spec',
+    specVersion: '1.0.0',
+    presetId: 'instant_practice',
+    source: mixedMd,
+  }, { 'x-portal': 'teacher' });
+  assert.equal(pubPracRes.status, 200);
   const login2 = await app.request(`http://localhost/api/public/s/${encodeURIComponent(student2.linkToken)}`);
   assert.equal(login2.status, 200);
   const student2Cookie = cookiePair(login2);
   const started2Res = await postJson(app, '/api/kernel/runs', student2Cookie, {
     operationId: 'op_t4_s2_prac_start',
-    spec: { kind: 'registered', specId: unit.specId, specVersion: unit.specVersion },
+    spec: { kind: 'registered', specId: 'track4_prac_spec', specVersion: '1.0.0' },
   }, { 'x-portal': 'student' });
   assert.equal(started2Res.status, 200, started2Res.status === 200 ? '' : await started2Res.text());
   const run2Data = (await started2Res.json()).value.run;
@@ -1271,6 +1285,8 @@ title: Track 4 原生手写与伴随手写单元
 
   const freezeR1Res = await postJson(app, '/api/kernel/artifacts/freeze', student2Cookie, {
     driverKey: 'ownclass.ink@1.0.0',
+    runId: runId2,
+    nodeId: pNodeSolveBoth,
     rawContent: {
       engine: 'atrament',
       logicalWidth: 1000,

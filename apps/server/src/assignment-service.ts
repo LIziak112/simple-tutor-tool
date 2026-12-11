@@ -66,7 +66,7 @@ export function assignmentPreset(perQuestion: boolean): SpecPreset {
     lockedPolicyKeys: ['retry', 'reveal', 'feedback', 'rollup'], startRunOverridableKeys: ['timing'], maxDisclosableAssetKeys: ['answer', 'solution'],
     buildPolicies: () => ({
       retry: { maxAttempts: 1, lockOn: ['any_submit'], allowAmendOnIncomplete: false, maxAmendmentsPerAttempt: 0, allowPostRevealPractice: false },
-      reveal: { allowWhen: 'never', allowHintBeforeSubmit: false, allowedScaffolds: [] },
+      reveal: { allowWhen: 'never', allowHintBeforeSubmit: perQuestion, allowedScaffolds: [] },
       feedback: { mode: perQuestion ? 'immediate_full' : 'manual_release', allowPerNodeBreakdown: perQuestion,
         onWrongOrIncomplete: { verdictFields: ['outcome', 'score'], assetKeys: ['answer', 'solution'] },
         onCorrectOrRevealed: { verdictFields: ['outcome', 'score'], assetKeys: ['answer', 'solution'] } },

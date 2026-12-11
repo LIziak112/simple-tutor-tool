@@ -604,10 +604,39 @@ export class TransactionalKernelEngine implements KernelEngine {
     });
     if (!auth.ok) return auth;
 
+    const hasRawVerdicts = auth.value.capabilities.has('read:verdicts_raw');
+    const nowIso = this.clock.nowIso();
     const out: Fact[] = [];
     for (const [runId, rec] of this.tables.runs.entries()) {
-      if (rec.anchor.namespaceId === actor.namespaceId && rec.anchor.learnerId === filter.learnerId) {
-        out.push(...(this.tables.factsByRun.get(runId) ?? []));
+      if (rec.status === 'erasing') continue;
+      if (rec.anchor.namespaceId !== actor.namespaceId || rec.anchor.learnerId !== filter.learnerId) continue;
+      const runFacts = this.tables.factsByRun.get(runId) ?? [];
+      if (hasRawVerdicts) {
+        out.push(...runFacts);
+        continue;
+      }
+      const { spec, snapshot, publicItems } = this.tables.hydrateSnapshot(runId, nowIso);
+      const transition = this.transitionPolicy.evaluate({ spec, publicItems, snapshot, actor });
+      const nodeById = new Map(spec.nodes.map((n) => [n.nodeId, n] as const));
+      for (const fact of runFacts) {
+        if (fact.kind !== 'verdict') {
+          out.push(fact);
+          continue;
+        }
+        const delId = fact.target.scope === 'slot' ? fact.target.deliveryId : fact.target.triggerDeliveryId;
+        const delFact = this.tables.factById.get(delId);
+        const targetNodeId = delFact?.kind === 'delivery' ? delFact.nodeId : undefined;
+        const targetNode = targetNodeId !== undefined ? nodeById.get(targetNodeId) : undefined;
+        const policy = mergePolicyBundle(rec.anchor.frozenPolicies, targetNode?.policyOverrides);
+        if (
+          !isFeedbackReleased(policy, transition.runCompleted, rec.anchor.runtimeOverrides.reviewReleased) ||
+          (targetNodeId !== undefined &&
+            policy.feedback.mode === 'run_summary_only' &&
+            policy.feedback.allowPerNodeBreakdown === false)
+        ) {
+          continue;
+        }
+        out.push(fact);
       }
     }
     return kernelOk({ facts: out.slice(0, filter.limit) });

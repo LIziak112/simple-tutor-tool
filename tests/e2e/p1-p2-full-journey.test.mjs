@@ -176,6 +176,8 @@ test('P1+P2 Full Product Journey & Security Regressions (C-1, H-1, H-2, H-4, M-3
       headers: { 'Content-Type': 'application/json', Cookie: studentCookie, 'x-portal': 'student' },
       body: JSON.stringify({
         driverKey: 'ownclass.ink@1.0.0',
+        runId,
+        nodeId: 'q2',
         rawContent: {
           engine: 'atrament',
           logicalWidth: 1000,
@@ -203,6 +205,8 @@ test('P1+P2 Full Product Journey & Security Regressions (C-1, H-1, H-2, H-4, M-3
       headers: { 'Content-Type': 'application/json', Cookie: studentCookie, 'x-portal': 'student' },
       body: JSON.stringify({
         driverKey: 'ownclass.ink@1.0.0',
+        runId,
+        nodeId: 'q2',
         rawContent: {
           engine: 'excalidraw',
           logicalWidth: 1000,
@@ -220,6 +224,8 @@ test('P1+P2 Full Product Journey & Security Regressions (C-1, H-1, H-2, H-4, M-3
       headers: { 'Content-Type': 'application/json', Cookie: studentCookie, 'x-portal': 'student' },
       body: JSON.stringify({
         driverKey: 'ownclass.ink@1.0.0',
+        runId,
+        nodeId: 'q2',
         rawContent: { engine: 'atrament', logicalWidth: 1000, strokes: [], deleted: 'not-an-array' },
       }),
     });

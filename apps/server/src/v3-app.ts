@@ -169,6 +169,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   let activeWriteRequests = 0;
   let activeBackupRouteRequests = 0;
   let backupTimer: ReturnType<typeof setInterval> | undefined;
+  let sessionPruneTimer: ReturnType<typeof setInterval> | undefined;
   const allDrained = new Set<() => void>();
   const writesDrained = new Set<() => void>();
   const backupRoutesDrained = new Set<() => void>();
@@ -479,6 +480,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   function reinitializeHostAfterRestore(reason: 'restore' | 'rollback' | 'finalized' = 'finalized'): void {
     if (reason !== 'finalized') {
       initializeCoreHostSchemas(reason);
+      media.ensureSchema();
       courseLearning.ensureSchema();
       imports.ensureSchema();
     }
@@ -558,7 +560,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     isAdminPrincipal, ensurePrincipalsBound: multiKernel.ensurePrincipalsBound, readJsonBounded,
   });
 
-  const media = new HostMediaService(options.blobDir);
+  const media = new HostMediaService(options.blobDir, () => handle.app.kernel.store.db, () => clock.nowIso());
   const imports = new ContentImportService(() => handle.app.kernel.store.db, handle, clock);
   mountTeacherPortalRoutes({
     imports,
@@ -752,7 +754,18 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     if (!multiKernel.recoveryCoordinator.isWritesPaused()) {
       multiKernel.replayAcceptedErasures();
       multiKernel.ensureHostPrincipalsBound();
+      sessionStore.pruneExpired(clock.nowIso());
     }
+    sessionPruneTimer = setInterval(() => {
+      if (!shuttingDown && !closed && !isWriteFenced()) {
+        try {
+          sessionStore.pruneExpired(clock.nowIso());
+        } catch {
+          // Ignore transient write-lock or maintenance contention during background session pruning.
+        }
+      }
+    }, 24 * 60 * 60 * 1000);
+    sessionPruneTimer.unref();
   } catch (error) {
     multiKernel.close();
     memoDurability.close();
@@ -791,6 +804,10 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       clearInterval(backupTimer);
       backupTimer = undefined;
     }
+    if (sessionPruneTimer) {
+      clearInterval(sessionPruneTimer);
+      sessionPruneTimer = undefined;
+    }
     memoDurability.close();
     multiKernel.close();
     handle.close();
@@ -810,6 +827,13 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       if (backupTimer || shuttingDown || closed) return;
       const takeBackup = async () => {
         if (shuttingDown || closed) return;
+        if (!isWriteFenced()) {
+          try {
+            sessionStore.pruneExpired(clock.nowIso());
+          } catch {
+            // Ignore transient session pruning failure before daily backup.
+          }
+        }
         try {
           await runFencedBackup();
         } catch (error) {
@@ -835,6 +859,10 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
         if (backupTimer) {
           clearInterval(backupTimer);
           backupTimer = undefined;
+        }
+        if (sessionPruneTimer) {
+          clearInterval(sessionPruneTimer);
+          sessionPruneTimer = undefined;
         }
         aiWorker?.stopAccepting();
         await aiWorker?.waitForIdle(5_000);

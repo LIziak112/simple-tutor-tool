@@ -185,7 +185,7 @@ export function registerMcpWriteTools(server: McpServer, deps: McpWriteDeps, ide
   }, ({ dataBase64, filename }) => guarded(() => {
     const label = filename ? `「${filename}」` : '图片';
     const bytes = decodeBase64(dataBase64, MEDIA_MAX_UPLOAD_BYTES, 'MEDIA_TOO_LARGE', label);
-    const uploaded = deps.media.upload(bytes);
+    const uploaded = deps.media.upload(bytes, actor.namespaceId);
     return { ...uploaded, usage: `::image{src="${uploaded.src}" alt="图片说明"}` };
   }));
 
@@ -217,7 +217,7 @@ export function registerMcpWriteTools(server: McpServer, deps: McpWriteDeps, ide
     const imageMap = new Map<string, string>();
     const mediaUploaded: { path: string; src: string; bytes: number }[] = [];
     for (const img of extracted.imageFiles) {
-      const uploaded = deps.media.upload(img.bytes);
+      const uploaded = deps.media.upload(img.bytes, actor.namespaceId);
       imageMap.set(img.path, uploaded.src);
       const base = path.posix.basename(img.path);
       if (!imageMap.has(base)) imageMap.set(base, uploaded.src);

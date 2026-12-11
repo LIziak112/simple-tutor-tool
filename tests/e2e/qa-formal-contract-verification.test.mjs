@@ -281,7 +281,8 @@ $1 + 1 = ?$
 
     const cDetail = await (await app.request(`http://localhost/api/teacher/courses/${courseId}`, { headers: { Cookie: tCookie } })).json();
     courseDetailDataSchema.parse(cDetail.data);
-    assert.ok(cDetail.data.items.some((it) => it.kind === 'unit'));
+    const courseUnitItem = cDetail.data.items.find((it) => it.kind === 'unit');
+    assert.ok(courseUnitItem);
 
     const cProg = await (await app.request(`http://localhost/api/teacher/courses/${courseId}/progress`, { headers: { Cookie: tCookie } })).json();
     courseProgressDataSchema.parse(cProg.data);
@@ -346,13 +347,14 @@ $1 + 1 = ?$
     const sCookie = cookiePair(sLogin);
     const sHdr = { 'Content-Type': 'application/json', Cookie: sCookie };
 
-    // Run 1 (submitted + graded wrong on q_1, pending on q_2)
-    const run1Res = await app.request('http://localhost/api/kernel/runs', {
+    // Run 1 (submitted + graded wrong on q_1, pending on q_2) via course unit attempt + submit
+    const run1Res = await app.request(`http://localhost/api/student/courses/${courseId}/units/${committed.unitId}/attempt`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: sCookie, 'x-portal': 'student' },
-      body: JSON.stringify({ operationId: 'op_qa_r1', spec: { kind: 'registered', specId: committed.specId, specVersion: committed.specVersion } }),
+      headers: sHdr,
+      body: JSON.stringify({ workflowVersion: 1, feedbackMode: 'per_question' }),
     });
-    const run1Id = (await run1Res.json()).value.run.runId;
+    assert.equal(run1Res.status, 200);
+    const run1Id = (await run1Res.json()).data.runId;
     const d1 = await app.request(`http://localhost/api/kernel/runs/${run1Id}/commands`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: sCookie, 'x-portal': 'student' },
@@ -365,15 +367,22 @@ $1 + 1 = ?$
       body: JSON.stringify({ kind: 'submit_delivery', runId: run1Id, operationId: 'op_qa_d2', nodeId: 'q_solve', attemptIntent: { mode: 'start_new', expectedAttemptCount: 0 }, entries: [{ slotId: 'response', payload: { kind: 'scalar', value: '我的解答' } }] }),
     });
     assert.equal(d2.status, 200);
-
-    // Run 2 (draft, 1 hour later)
-    nowMs += 3600_000;
-    const run2Res = await app.request('http://localhost/api/kernel/runs', {
+    const sub1Res = await app.request(`http://localhost/api/student/courses/${courseId}/units/${committed.unitId}/submit`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: sCookie, 'x-portal': 'student' },
-      body: JSON.stringify({ operationId: 'op_qa_r2', spec: { kind: 'registered', specId: committed.specId, specVersion: committed.specVersion } }),
+      headers: sHdr,
+      body: JSON.stringify({ runId: run1Id }),
     });
-    const run2Id = (await run2Res.json()).value.run.runId;
+    assert.equal(sub1Res.status, 200);
+
+    // Run 2 (draft via redo, 1 hour later)
+    nowMs += 3600_000;
+    const run2Res = await app.request(`http://localhost/api/student/courses/${courseId}/units/${committed.unitId}/redo`, {
+      method: 'POST',
+      headers: sHdr,
+      body: JSON.stringify({ runId: run1Id, workflowVersion: 1, feedbackMode: 'per_question' }),
+    });
+    assert.equal(run2Res.status, 200);
+    const run2Id = (await run2Res.json()).data.runId;
 
     // 8. Teacher Student Detail Analytics, Question Review, Reports (User #2!), Overview, Questions, Preview, Attempts, CSV
     const stuAnalytics = await (await app.request(`http://localhost/api/teacher/analytics/student/${stuId}`, { headers: { Cookie: tCookie } })).json();

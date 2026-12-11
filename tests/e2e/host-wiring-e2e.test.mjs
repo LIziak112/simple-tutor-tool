@@ -144,7 +144,7 @@ test('Full-stack Host Wiring E2E: server mounts 4 DBs, emits ProjectedView.proje
       ],
       defaultPolicies: {
         retry: { maxAttempts: 1, lockOn: ['correct'], allowAmendOnIncomplete: false, maxAmendmentsPerAttempt: 0, allowPostRevealPractice: false },
-        reveal: { allowWhen: 'never', allowHintBeforeSubmit: false, allowedScaffolds: [] },
+        reveal: { allowWhen: 'never', allowHintBeforeSubmit: true, allowedScaffolds: [] },
         feedback: { mode: 'immediate_full', onWrongOrIncomplete: { verdictFields: ['outcome'], assetKeys: [] }, onCorrectOrRevealed: { verdictFields: ['outcome'], assetKeys: [] }, allowPerNodeBreakdown: true },
         rollup: { lanePrecedence: ['auto', 'self'], objectiveLanes: ['auto'], excludeSelfAuthoredFromObjective: true, fallbackToSelfAuthoredOnRevoke: false, unitAggregation: 'all_correct', attemptAggregation: 'latest_attempt', summaryBasis: 'objective_only' },
         timing: { mode: 'none' },

@@ -1,15 +1,21 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type Database from 'better-sqlite3';
 import type { Context, Hono } from 'hono';
+import { z } from 'zod';
 import type { ActorContext, Clock } from '@learning-kernel/core';
 import { resolveActorFromCookies } from '@ownclass/plugins';
 import { mediaUploadResultSchema, type MediaUploadResult } from '@tutor/contract';
+import { registerInitializedSqliteTables } from './host-stagec-kv.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 
 export const MEDIA_MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const MULTIPART_BODY_LIMIT = MEDIA_MAX_UPLOAD_BYTES + 64 * 1024;
 const MEDIA_FILENAME_RE = /^[0-9a-f]{64}\.(png|jpe?g|webp|gif)$/;
+const MARKDOWN_MEDIA_REF_RE = /blobs\/media\/([0-9a-f]{64}\.(?:png|jpe?g|webp|gif))/g;
+
+const mediaInitializedDbs = new WeakSet<Database.Database>();
 
 type ImageExt = 'png' | 'jpg' | 'webp' | 'gif';
 const CONTENT_TYPES: Record<string, string> = {
@@ -106,11 +112,107 @@ function verifiedMediaRoot(blobDir: string, create: boolean): string | null {
 }
 
 export class HostMediaService {
-  constructor(private readonly blobDir: string) {
+  constructor(
+    private readonly blobDir: string,
+    private readonly getDb?: () => Database.Database,
+    private readonly nowIso?: () => string,
+  ) {
     verifiedMediaRoot(blobDir, true);
+    if (this.getDb) {
+      this.ensureSchema();
+    }
   }
 
-  upload(rawBytes: Uint8Array): MediaUploadResult {
+  ensureSchema(): void {
+    if (!this.getDb) return;
+    const db = this.getDb();
+    if (mediaInitializedDbs.has(db)) return;
+    const hadTable = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_media_namespaces'").get(),
+    );
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS host_media_namespaces (
+        namespace_id TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (namespace_id, filename)
+      );
+      CREATE INDEX IF NOT EXISTS idx_host_media_namespaces_file ON host_media_namespaces(filename);
+    `);
+    if (!hadTable) {
+      this.backfillLegacyMediaNamespaces(db);
+    }
+    mediaInitializedDbs.add(db);
+    registerInitializedSqliteTables(db, ['host_media_namespaces']);
+  }
+
+  private backfillLegacyMediaNamespaces(db: Database.Database): void {
+    const tables = new Set(
+      z.array(z.string()).parse(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").pluck().all()),
+    );
+    const now = this.nowIso?.() ?? new Date().toISOString();
+    const insert = db.prepare(
+      'INSERT OR IGNORE INTO host_media_namespaces (namespace_id, filename, created_at) VALUES (?, ?, ?)',
+    );
+    const sources: readonly { readonly table: string; readonly column: string }[] = [
+      { table: 'host_library_lectures', column: 'markdown' },
+      { table: 'host_library_units', column: 'markdown' },
+      { table: 'host_assignment_units', column: 'markdown' },
+    ];
+    const rowSchema = z.object({ namespace_id: z.string(), body: z.string() });
+    db.transaction(() => {
+      for (const src of sources) {
+        if (!tables.has(src.table)) continue;
+        for (const raw of db
+          .prepare(`SELECT namespace_id, ${src.column} AS body FROM ${src.table} WHERE instr(${src.column}, 'blobs/media/') > 0`)
+          .iterate()) {
+          const parsed = rowSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          for (const match of parsed.data.body.matchAll(MARKDOWN_MEDIA_REF_RE)) {
+            const fname = match[1];
+            if (fname) insert.run(parsed.data.namespace_id, fname, now);
+          }
+        }
+      }
+    }).immediate();
+  }
+
+  grantFilename(namespaceId: string, filename: string): void {
+    if (!this.getDb || !MEDIA_FILENAME_RE.test(filename)) return;
+    this.ensureSchema();
+    const now = this.nowIso?.() ?? new Date().toISOString();
+    this.getDb()
+      .prepare('INSERT OR IGNORE INTO host_media_namespaces (namespace_id, filename, created_at) VALUES (?, ?, ?)')
+      .run(namespaceId, filename, now);
+  }
+
+  grantFromMarkdown(namespaceId: string, markdown: string): void {
+    if (!this.getDb || !markdown.includes('blobs/media/')) return;
+    this.ensureSchema();
+    const now = this.nowIso?.() ?? new Date().toISOString();
+    const insert = this.getDb().prepare(
+      'INSERT OR IGNORE INTO host_media_namespaces (namespace_id, filename, created_at) VALUES (?, ?, ?)',
+    );
+    for (const match of markdown.matchAll(MARKDOWN_MEDIA_REF_RE)) {
+      const fname = match[1];
+      if (fname && MEDIA_FILENAME_RE.test(fname)) {
+        insert.run(namespaceId, fname, now);
+      }
+    }
+  }
+
+  canAccess(namespaceId: string, filename: string): boolean {
+    if (!MEDIA_FILENAME_RE.test(filename)) return false;
+    if (!this.getDb) return true;
+    this.ensureSchema();
+    return Boolean(
+      this.getDb()
+        .prepare('SELECT 1 FROM host_media_namespaces WHERE namespace_id = ? AND filename = ? LIMIT 1')
+        .get(namespaceId, filename),
+    );
+  }
+
+  upload(rawBytes: Uint8Array, namespaceId?: string): MediaUploadResult {
     const bytes = Buffer.from(rawBytes);
     if (bytes.length === 0) {
       throw new HostMediaError('VALIDATION_ERROR', '图片内容不能为空。', 400);
@@ -144,6 +246,9 @@ export class HostMediaService {
       }
     } finally {
       fs.rmSync(temporary, { force: true });
+    }
+    if (namespaceId !== undefined) {
+      this.grantFilename(namespaceId, filename);
     }
     return mediaUploadResultSchema.parse({
       src: `blobs/media/${filename}`,
@@ -255,7 +360,7 @@ export function mountHostMediaRoutes(deps: {
       if (!current || current.namespaceId !== actor.namespaceId || current.principalId !== actor.principalId) {
         throw new HostMediaError('UNAUTHORIZED', '登录会话已失效，请重新登录。', 401);
       }
-      const result = media.upload(bytes);
+      const result = media.upload(bytes, current.namespaceId);
       return c.json({ ok: true, data: result }, 201);
     } catch (error) {
       if (error instanceof HostMediaError) {
@@ -268,10 +373,15 @@ export function mountHostMediaRoutes(deps: {
   app.get('/blobs/media/:filename', c => {
     const teacher = resolve(c, 'teacher');
     const student = teacher ? null : resolve(c, 'student');
-    if (!teacher && !student) {
+    const actor = teacher ?? student;
+    if (!actor) {
       return c.json({ ok: false, error: 'UNAUTHORIZED', message: '需要登录。' }, 401);
     }
-    const found = media.read(c.req.param('filename'));
+    const filename = c.req.param('filename');
+    if (!media.canAccess(actor.namespaceId, filename)) {
+      return c.notFound();
+    }
+    const found = media.read(filename);
     if (!found) return c.notFound();
     return new Response(new Uint8Array(found.bytes), {
       headers: {

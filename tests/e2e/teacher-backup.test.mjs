@@ -227,6 +227,8 @@ test('restore cannot resurrect artifact blobs erased after an older backup', asy
   assert.ok(nodeId);
   const frozenResponse = await studentPost('/api/kernel/artifacts/freeze', {
     driverKey: 'ownclass.ink@1.0.0',
+    runId: started.runId,
+    nodeId,
     rawContent: {
       engine: 'atrament',
       logicalWidth: 1000,

@@ -25,6 +25,7 @@ export interface SessionRecord {
   readonly subjectId: string;
   readonly namespaceId: string;
   readonly isPersonalAccount?: boolean;
+  readonly sessionGroupId?: string;
   readonly expiresAt: string;
 }
 
@@ -88,6 +89,11 @@ export function resolveActorFromCookies(input: {
       return null;
     }
     if (teacherOk.namespaceId !== studentOk.namespaceId) return null;
+    if (teacherOk.sessionGroupId !== undefined || studentOk.sessionGroupId !== undefined) {
+      if (!teacherOk.sessionGroupId || teacherOk.sessionGroupId !== studentOk.sessionGroupId) {
+        return null;
+      }
+    }
     return {
       namespaceId: teacherOk.namespaceId as NamespaceId,
       principalId: studentOk.subjectId as PrincipalId,
@@ -143,78 +149,82 @@ async function resolveBaseHumanGrant(
   actor: ActorContext,
   resource: Parameters<HostAuthResolver['resolveGrant']>[0]['resource']
 ): Promise<KernelGrant> {
-      const role = actor.hostMeta?.['role'];
-      if (role === 'assignment-policy' && actor.principalKind === 'system') {
-        return {
-          capabilities: new Set(['run:toggle_review', 'read:run_status', 'read:deliveries', 'read:verdicts_gated']),
-          readableNamespaces: [actor.namespaceId],
-        };
-      }
-      if (role === 'teacher') {
-        const canReadRawVerdicts = actor.hostMeta?.['accountKind'] !== 'personal' || resource.runId === undefined;
-        return {
-          capabilities: new Set<KernelCapability>([
-            'content:write',
-            'spec:publish',
-            'run:start',
-            'verdict:assert',
-            'verdict:revoke',
-            'observation:write',
-            'read:run_status',
-            'read:deliveries',
-            'read:verdicts_gated',
-            ...(canReadRawVerdicts ? ['read:verdicts_raw' as const] : []),
-            ...(actor.hostMeta?.['accountKind'] === 'personal' ? [] : ['read:outbox' as const]),
-          ]),
-          readableNamespaces: [actor.namespaceId],
-          assertableVerdictLanes: ['manual', 'auto'],
-          revocableVerdictLanes: ['manual'],
-          allowAssetDisclosure: true,
-        };
-      }
-      if (role === 'personal') {
-        // Personal accounts may author & practice inside their own namespace, never across learners
-        if (resource.learnerId && resource.learnerId !== actor.principalId) {
-          return { capabilities: new Set() };
-        }
-        return {
-          capabilities: new Set([
-            'content:write',
-            'spec:publish',
-            'run:start',
-            'delivery:write',
-            'verdict:assert',
-            'verdict:revoke',
-            'observation:write',
-            'read:run_status',
-            'read:deliveries',
-            'read:verdicts_gated',
-          ]),
-          assertableVerdictLanes: ['self', 'auto'],
-          revocableVerdictLanes: ['self'],
-          allowAssetDisclosure: resource.runId === undefined,
-        };
-      }
-      if (role === 'student') {
-        // Students may only access runs belonging to themselves
-        if (resource.learnerId && resource.learnerId !== actor.principalId) {
-          return { capabilities: new Set() };
-        }
-        return {
-          capabilities: new Set([
-            'run:start',
-            'delivery:write',
-            'verdict:assert',
-            'verdict:revoke',
-            'observation:write',
-            'read:run_status',
-            'read:deliveries',
-            'read:verdicts_gated',
-          ]),
-          assertableVerdictLanes: ['self'],
-          revocableVerdictLanes: ['self'],
-        };
-      }
-      // Fail-closed for any unknown role
+  const role = actor.hostMeta?.['role'];
+  if (role === 'assignment-policy' && actor.principalKind === 'system') {
+    return {
+      capabilities: new Set(['run:toggle_review', 'read:run_status', 'read:deliveries', 'read:verdicts_gated']),
+      readableNamespaces: [actor.namespaceId],
+    };
+  }
+  if (role === 'teacher') {
+    const isPersonal = actor.hostMeta?.['accountKind'] === 'personal';
+    const canReadRawVerdicts = !isPersonal || resource.runId === undefined;
+    return {
+      capabilities: new Set<KernelCapability>([
+        'content:write',
+        'spec:publish',
+        'run:start',
+        'verdict:assert',
+        'verdict:revoke',
+        'observation:write',
+        'read:run_status',
+        'read:deliveries',
+        'read:verdicts_gated',
+        ...(canReadRawVerdicts ? ['read:verdicts_raw' as const] : []),
+        ...(isPersonal ? [] : ['read:outbox' as const]),
+      ]),
+      readableNamespaces: [actor.namespaceId],
+      assertableVerdictLanes: ['manual', 'auto'],
+      revocableVerdictLanes: ['manual'],
+      allowedObservationTypes: isPersonal ? ['hint'] : ['hint', 'custom:rubric_review'],
+      allowAssetDisclosure: true,
+    };
+  }
+  if (role === 'personal') {
+    // Personal accounts may author & practice inside their own namespace, never across learners
+    if (resource.learnerId && resource.learnerId !== actor.principalId) {
       return { capabilities: new Set() };
+    }
+    return {
+      capabilities: new Set([
+        'content:write',
+        'spec:publish',
+        'run:start',
+        'delivery:write',
+        'verdict:assert',
+        'verdict:revoke',
+        'observation:write',
+        'read:run_status',
+        'read:deliveries',
+        'read:verdicts_gated',
+      ]),
+      assertableVerdictLanes: ['self', 'auto'],
+      revocableVerdictLanes: ['self'],
+      allowedObservationTypes: ['hint'],
+      allowAssetDisclosure: resource.runId === undefined,
+    };
+  }
+  if (role === 'student') {
+    // Students may only access runs belonging to themselves
+    if (resource.learnerId && resource.learnerId !== actor.principalId) {
+      return { capabilities: new Set() };
+    }
+    return {
+      capabilities: new Set([
+        'run:start',
+        'delivery:write',
+        'verdict:assert',
+        'verdict:revoke',
+        'observation:write',
+        'read:run_status',
+        'read:deliveries',
+        'read:verdicts_gated',
+      ]),
+      assertableVerdictLanes: ['self'],
+      revocableVerdictLanes: ['self'],
+      allowedObservationTypes: ['hint'],
+    };
+  }
+  // Fail-closed for any unknown role
+  return { capabilities: new Set() };
 }

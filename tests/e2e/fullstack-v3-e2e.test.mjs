@@ -135,6 +135,8 @@ test('Full-Stack v3 E2E: Hono Server + Dual-Cookie SQLite Sessions + Web SDK + I
     // 5. stu_1 freezes InkDoc artifact and submits to q_ink, and redoes q_choice correctly
     const inkRef = await studentClient.freezeArtifact({
       driverKey: 'ownclass.ink@1.0.0',
+      runId,
+      nodeId: 'q_ink',
       rawContent: {
         engine: 'atrament',
         logicalWidth: 1000,

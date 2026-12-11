@@ -171,7 +171,7 @@ export function mountTeacherPortalRoutes(deps: MountTeacherPortalDeps): void {
     readJsonBounded,
     resolveTeacher,
   });
-  mountTeacherSharedRoutes({ app, shared, imports: deps.imports, readJsonBounded, resolveTeacher });
+  mountTeacherSharedRoutes({ app, shared, imports: deps.imports, media: deps.media, readJsonBounded, resolveTeacher });
 
   app.get('/api/teacher/courses', (c) => {
     const auth = requireTeacher(c);

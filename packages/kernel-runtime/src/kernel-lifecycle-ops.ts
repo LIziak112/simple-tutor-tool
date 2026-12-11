@@ -29,7 +29,7 @@ import type {
   VerdictOutcome,
   VerdictTarget,
 } from '@learning-kernel/core';
-import { computeJcsDigest } from '@learning-kernel/core';
+import { computeJcsDigest, mergePolicyBundle } from '@learning-kernel/core';
 import {
   type KernelStateTables,
   kernelErr,
@@ -119,6 +119,42 @@ export function executeCommandWriteTxOp(params: {
       isPostReveal: nodeState.revealed,
     };
   } else if (command.kind === 'record_observation') {
+    const obsType = command.observationType;
+    if (obsType === 'reveal' || obsType === 'hint' || obsType === 'scaffold_used') {
+      if (!command.nodeId) {
+        return kernelErr('STATE_NOT_ALLOWED', `Observation "${obsType}" requires an active target node.`);
+      }
+      const nodeState = transition.nodes[command.nodeId];
+      const nodeSpec = spec.nodes.find((n) => n.nodeId === command.nodeId);
+      if (!nodeState || !nodeSpec || !nodeState.active || !nodeState.unlocked) {
+        return kernelErr('STATE_NOT_ALLOWED', `Node "${command.nodeId}" is not active and unlocked.`);
+      }
+      const neededCmd =
+        obsType === 'reveal'
+          ? 'request_reveal'
+          : obsType === 'hint'
+            ? 'request_hint'
+            : 'activate_scaffold';
+      if (!nodeState.allowedCommands.includes(neededCmd)) {
+        return kernelErr('STATE_NOT_ALLOWED', `Command "${neededCmd}" not allowed on node "${command.nodeId}".`);
+      }
+      if (obsType === 'scaffold_used') {
+        const nodePolicy = mergePolicyBundle(runRec.anchor.frozenPolicies, nodeSpec.policyOverrides);
+        const scaffoldId = typeof command.meta?.['scaffoldId'] === 'string' ? command.meta['scaffoldId'] : undefined;
+        const allowedScaffolds = nodePolicy.reveal.allowedScaffolds;
+        if (
+          allowedScaffolds.length === 0 ||
+          (scaffoldId !== undefined && !allowedScaffolds.includes(scaffoldId))
+        ) {
+          return kernelErr('STATE_NOT_ALLOWED', `Scaffold observation not permitted on node "${command.nodeId}".`);
+        }
+      }
+    } else if (command.nodeId !== undefined) {
+      const nodeState = transition.nodes[command.nodeId];
+      if (!nodeState || !nodeState.active || !nodeState.unlocked) {
+        return kernelErr('STATE_NOT_ALLOWED', `Node "${command.nodeId}" is not active and unlocked.`);
+      }
+    }
     newFact = {
       envelopeVersion: 1, payloadVersion: 1, factId: tables.nextId('obs') as FactId, runSeq: runRec.nextRunSeq++,
       runId: command.runId, operationId: command.operationId, payloadHash,

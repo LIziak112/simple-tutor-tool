@@ -365,6 +365,9 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
   app.patch('/api/teacher/students/:id', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    if (auth.isPersonalAccount) {
+      return c.json({ ok: false, error: 'PERSONAL_ACCOUNT_RESTRICTED', message: '个人账号不可修改班级学生档案。' }, 403);
+    }
     const body = await readJsonBounded(c.req.raw);
     if (!body.ok) return c.json({ ok: false, error: 'VALIDATION_ERROR', message: body.message }, body.status);
     const parsed = studentUpdateRequestSchema.safeParse(body.data);
@@ -434,6 +437,9 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
   app.post('/api/teacher/students/:id/reset-link', (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    if (auth.isPersonalAccount) {
+      return c.json({ ok: false, error: 'PERSONAL_ACCOUNT_RESTRICTED', message: '个人账号不可重置班级学生专属链接。' }, 403);
+    }
     const db = getDb();
     const requestedId = c.req.param('id');
     const loginToken = `stulnk_${crypto.randomBytes(18).toString('hex')}`;
@@ -463,6 +469,9 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
   app.post('/api/teacher/students/:id/reset-password', async (c) => {
     const auth = requireTeacher(c);
     if (!auth.ok) return c.json({ ok: false, error: 'UNAUTHORIZED', message: '未登录教师账号。' }, 401);
+    if (auth.isPersonalAccount) {
+      return c.json({ ok: false, error: 'PERSONAL_ACCOUNT_RESTRICTED', message: '个人账号不可重置班级学生独立密码。' }, 403);
+    }
     let customPassword: string | undefined;
     const ct = (c.req.header('content-type') ?? '').trim().toLowerCase();
     if (ct.length === 0) {

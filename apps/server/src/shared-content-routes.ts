@@ -5,6 +5,7 @@ import {
   importPreviewRequestSchema, importCommitRequestSchema, sharedPreviewRequestSchema, sharedImportRequestSchema,
   sharedPreviewDataSchema, importPreviewBatchRequestSchema, IMPORT_MAX_BATCH_BYTES,
 } from '@tutor/contract';
+import type { HostMediaService } from './host-media-service.js';
 import { ContentImportService, SharedContentError, SharedContentService } from './shared-content-service.js';
 
 type ReadJson = (req: Request) => Promise<{ readonly ok: true; readonly data: Record<string, unknown> } | { readonly ok: false; readonly status: 400 | 413 | 415; readonly message: string }>;
@@ -40,7 +41,7 @@ async function batchBody(request: Request) {
 }
 
 export function mountTeacherSharedRoutes(deps: {
-  app: Hono; shared: SharedContentService; imports: ContentImportService; readJsonBounded: ReadJson;
+  app: Hono; shared: SharedContentService; imports: ContentImportService; media?: HostMediaService; readJsonBounded: ReadJson;
   resolveTeacher: (c: Context) => ActorContext | null;
 }) {
   const { app, shared, imports } = deps;
@@ -62,11 +63,14 @@ export function mountTeacherSharedRoutes(deps: {
   }
   app.post('/api/teacher/shared/preview', c => respond(c, async () => {
     const auth = actor(c); const input = await body(c, sharedPreviewRequestSchema); const file = shared.read(input.filename);
+    deps.media?.grantFromMarkdown(auth.namespaceId, file.markdown);
     return sharedPreviewDataSchema.parse({ ...imports.preview(auth, { ...input, markdown: file.markdown }), markdown: file.markdown });
   }));
   app.post('/api/teacher/shared/import', c => respond(c, async () => {
     const auth = actor(c); const input = await body(c, sharedImportRequestSchema); const file = shared.read(input.filename);
-    return imports.commit(auth, { ...input, markdown: file.markdown });
+    const committed = await imports.commit(auth, { ...input, markdown: file.markdown });
+    deps.media?.grantFromMarkdown(auth.namespaceId, file.markdown);
+    return committed;
   }));
   app.delete('/api/teacher/shared/:filename', c => respond(c, () => shared.delete(actor(c).principalId, false, c.req.param('filename'))));
   app.post('/api/teacher/import/preview', c => respond(c, async () => {

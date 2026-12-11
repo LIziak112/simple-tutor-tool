@@ -1,8 +1,10 @@
 /**
  * Real SQLite SessionStore for OwnClass Dual-Cookie Authentication
  *
- * Security-hardened (H-4, L-2, C-1):
+ * Security-hardened (H-4, L-2, C-1, Pre443 M1-4):
  * - Stores SHA-256(`token`) hashes (`token_hash`) in SQLite, never plaintext tokens.
+ * - Binds paired personal teacher + student sessions via `session_group_id` for atomic
+ *   dual-portal revocation on logout or password reset.
  * - Filters expired sessions in SQL when `nowIso` is provided and exposes `pruneExpired(nowIso)`.
  * - Enforces `host_disabled_accounts` exclusion inside `findByToken` so disabled accounts are
  *   immediately rejected across all routes, and exposes `revokeBySubject` for immediate revocation.
@@ -23,6 +25,7 @@ CREATE TABLE IF NOT EXISTS host_sessions (
   namespace_id TEXT NOT NULL,
   is_personal_account INTEGER NOT NULL DEFAULT 0,
   device_id TEXT,
+  session_group_id TEXT,
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -41,17 +44,39 @@ function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
 }
 
-const sessionRowSchema = z.object({
-  subject_type: z.enum(['teacher', 'student']), subject_id: z.string(), namespace_id: z.string(),
-  is_personal_account: z.union([z.literal(0), z.literal(1)]), expires_at: z.iso.datetime(),
-}).optional();
+const sessionRowSchema = z
+  .object({
+    subject_type: z.enum(['teacher', 'student']),
+    subject_id: z.string(),
+    namespace_id: z.string(),
+    is_personal_account: z.union([z.literal(0), z.literal(1)]),
+    session_group_id: z.string().nullable().optional(),
+    expires_at: z.iso.datetime(),
+  })
+  .optional();
+
+const sessionRevokeRowSchema = z
+  .object({
+    namespace_id: z.string(),
+    is_personal_account: z.union([z.literal(0), z.literal(1)]),
+    session_group_id: z.string().nullable().optional(),
+  })
+  .optional();
 
 export function personalAccountOwner(db: Database.Database, namespaceId: string): string | undefined {
-  return z.object({ account_id: z.string() }).optional().parse(db.prepare(`
-    SELECT a.account_id FROM host_accounts a JOIN host_kv_prefs p
-      ON p.namespace_id = a.namespace_id AND p.scope_id = a.account_id AND p.pref_key = 'account_kind'
-    WHERE a.namespace_id = ? AND a.role = 'teacher' AND p.value_json = '"personal"'
-    ORDER BY a.account_id LIMIT 1`).get(namespaceId))?.account_id;
+  return z
+    .object({ account_id: z.string() })
+    .optional()
+    .parse(
+      db
+        .prepare(
+          `SELECT a.account_id FROM host_accounts a JOIN host_kv_prefs p
+             ON p.namespace_id = a.namespace_id AND p.scope_id = a.account_id AND p.pref_key = 'account_kind'
+           WHERE a.namespace_id = ? AND a.role = 'teacher' AND p.value_json = '"personal"'
+           ORDER BY a.account_id LIMIT 1`,
+        )
+        .get(namespaceId),
+    )?.account_id;
 }
 
 export function isAccountDisabled(db: Database.Database, accountId: string): boolean {
@@ -75,6 +100,10 @@ export class SqliteSessionStore implements SessionStore {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('host_sessions') WHERE name = 'device_id'").get()) {
       db.exec('ALTER TABLE host_sessions ADD COLUMN device_id TEXT');
     }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('host_sessions') WHERE name = 'session_group_id'").get()) {
+      db.exec('ALTER TABLE host_sessions ADD COLUMN session_group_id TEXT');
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS idx_host_sessions_group ON host_sessions(session_group_id)');
     sessionInitializedDbs.add(db);
     registerInitializedSqliteTables(db, ['host_sessions', 'host_disabled_accounts']);
   }
@@ -85,6 +114,7 @@ export class SqliteSessionStore implements SessionStore {
     readonly namespaceId: string;
     readonly isPersonalAccount?: boolean;
     readonly deviceId?: string | undefined;
+    readonly sessionGroupId?: string | undefined;
     readonly ttlMs?: number;
     readonly nowIso?: string;
   }): SessionRecord {
@@ -98,11 +128,13 @@ export class SqliteSessionStore implements SessionStore {
     const tokenHash = hashToken(token);
     const createdAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
+    const sessionGroupId = input.sessionGroupId?.trim() || null;
 
     this.getDb()
       .prepare(
-        `INSERT INTO host_sessions (token_hash, subject_type, subject_id, namespace_id, is_personal_account, device_id, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO host_sessions
+           (token_hash, subject_type, subject_id, namespace_id, is_personal_account, device_id, session_group_id, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         tokenHash,
@@ -111,8 +143,9 @@ export class SqliteSessionStore implements SessionStore {
         input.namespaceId,
         input.isPersonalAccount ? 1 : 0,
         z.uuid().safeParse(input.deviceId).data ?? null,
+        sessionGroupId,
         expiresAt,
-        createdAt
+        createdAt,
       );
 
     return {
@@ -121,6 +154,7 @@ export class SqliteSessionStore implements SessionStore {
       subjectId: input.subjectId,
       namespaceId: input.namespaceId,
       ...(input.isPersonalAccount ? { isPersonalAccount: true } : {}),
+      ...(sessionGroupId ? { sessionGroupId } : {}),
       expiresAt,
     };
   }
@@ -128,11 +162,16 @@ export class SqliteSessionStore implements SessionStore {
   findByToken(token: string, nowIso?: string): SessionRecord | null {
     const tokenHash = hashToken(token);
     const db = this.getDb();
-    const row = sessionRowSchema.safeParse(db.prepare(`SELECT subject_type, subject_id, namespace_id, is_personal_account, expires_at
-      FROM host_sessions WHERE token_hash = ? ${nowIso === undefined ? '' : 'AND expires_at > ?'}`)
-      .get(...(nowIso === undefined ? [tokenHash] : [tokenHash, nowIso])));
+    const row = sessionRowSchema.safeParse(
+      db
+        .prepare(
+          `SELECT subject_type, subject_id, namespace_id, is_personal_account, session_group_id, expires_at
+           FROM host_sessions WHERE token_hash = ? ${nowIso === undefined ? '' : 'AND expires_at > ?'}`,
+        )
+        .get(...(nowIso === undefined ? [tokenHash] : [tokenHash, nowIso])),
+    );
     if (!row.success || !row.data) return null;
-    const { subject_type, subject_id, namespace_id, is_personal_account, expires_at } = row.data;
+    const { subject_type, subject_id, namespace_id, is_personal_account, session_group_id, expires_at } = row.data;
     const owner = personalAccountOwner(db, namespace_id);
     const personal = subject_type === 'teacher' ? owner === subject_id : owner !== undefined;
     if (personal !== (is_personal_account === 1)) return null;
@@ -140,7 +179,13 @@ export class SqliteSessionStore implements SessionStore {
       if (isAccountDisabled(db, subject_id)) return null;
     } else {
       const settings = readStudentLoginSettings(db, namespace_id, subject_id);
-      if (!settings || settings.archived || (owner !== undefined ? isAccountDisabled(db, owner) : !settings.linkEnabled && !settings.passwordEnabled)) return null;
+      if (
+        !settings ||
+        settings.archived ||
+        (owner !== undefined ? isAccountDisabled(db, owner) : !settings.linkEnabled && !settings.passwordEnabled)
+      ) {
+        return null;
+      }
     }
     return {
       token,
@@ -148,6 +193,7 @@ export class SqliteSessionStore implements SessionStore {
       subjectId: subject_id,
       namespaceId: namespace_id,
       ...(personal ? { isPersonalAccount: true } : {}),
+      ...(session_group_id ? { sessionGroupId: session_group_id } : {}),
       expiresAt: expires_at,
     };
   }
@@ -156,25 +202,47 @@ export class SqliteSessionStore implements SessionStore {
     const id = z.uuid().safeParse(deviceId);
     const db = this.getDb();
     const tokenHash = hashToken(token);
-    if (id.success) db.prepare('UPDATE host_sessions SET device_id = ? WHERE token_hash = ? AND device_id IS NULL').run(id.data, tokenHash);
-    return z.object({ device_id: z.uuid().nullable() }).optional()
-      .parse(db.prepare('SELECT device_id FROM host_sessions WHERE token_hash = ?').get(tokenHash))?.device_id ?? null;
+    if (id.success) {
+      db.prepare('UPDATE host_sessions SET device_id = ? WHERE token_hash = ? AND device_id IS NULL').run(id.data, tokenHash);
+    }
+    return (
+      z
+        .object({ device_id: z.uuid().nullable() })
+        .optional()
+        .parse(db.prepare('SELECT device_id FROM host_sessions WHERE token_hash = ?').get(tokenHash))?.device_id ?? null
+    );
   }
 
-  createPersonalSessions(input: { accountId: string; namespaceId: string; nowIso: string; ttlMs: number; deviceId?: string | undefined }) {
+  createPersonalSessions(input: {
+    accountId: string;
+    namespaceId: string;
+    nowIso: string;
+    ttlMs: number;
+    deviceId?: string | undefined;
+    sessionGroupId?: string | undefined;
+  }) {
     const db = this.getDb();
-    const student = z.object({ student_id: z.string(), display_name: z.string() }).optional().parse(db.prepare(`
-      SELECT student_id, display_name FROM host_students WHERE namespace_id = ? ORDER BY created_at, rowid LIMIT 1`)
-      .get(input.namespaceId));
+    const student = z
+      .object({ student_id: z.string(), display_name: z.string() })
+      .optional()
+      .parse(
+        db
+          .prepare('SELECT student_id, display_name FROM host_students WHERE namespace_id = ? ORDER BY created_at, rowid LIMIT 1')
+          .get(input.namespaceId),
+      );
     if (!student || readStudentLoginSettings(db, input.namespaceId, student.student_id)?.archived !== false) return null;
-    return db.transaction(() => {
-      const common = { ...input, isPersonalAccount: true };
-      return {
-        student,
-        teacherSession: this.createSession({ ...common, subjectType: 'teacher', subjectId: input.accountId }),
-        studentSession: this.createSession({ ...common, subjectType: 'student', subjectId: student.student_id }),
-      };
-    }).immediate();
+    return db
+      .transaction(() => {
+        const sessionGroupId = input.sessionGroupId?.trim() || crypto.randomUUID();
+        const common = { ...input, isPersonalAccount: true, sessionGroupId };
+        return {
+          student,
+          sessionGroupId,
+          teacherSession: this.createSession({ ...common, subjectType: 'teacher', subjectId: input.accountId }),
+          studentSession: this.createSession({ ...common, subjectType: 'student', subjectId: student.student_id }),
+        };
+      })
+      .immediate();
   }
 
   revokePersonalStudents(namespaceId: string): void {
@@ -185,10 +253,32 @@ export class SqliteSessionStore implements SessionStore {
     this.getDb().prepare('DELETE FROM host_sessions WHERE token_hash = ?').run(hashToken(token));
   }
 
+  revokeSessionOrPair(token: string): { readonly revoked: boolean; readonly paired: boolean } {
+    const db = this.getDb();
+    const tokenHash = hashToken(token);
+    return db
+      .transaction(() => {
+        const row = sessionRevokeRowSchema.parse(
+          db.prepare('SELECT namespace_id, is_personal_account, session_group_id FROM host_sessions WHERE token_hash = ?').get(tokenHash),
+        );
+        if (!row) return { revoked: false, paired: false };
+        db.prepare('DELETE FROM host_sessions WHERE token_hash = ?').run(tokenHash);
+        if (row.session_group_id) {
+          db.prepare('DELETE FROM host_sessions WHERE session_group_id = ?').run(row.session_group_id);
+          return { revoked: true, paired: true };
+        }
+        const isPersonal = row.is_personal_account === 1 || personalAccountOwner(db, row.namespace_id) !== undefined;
+        if (isPersonal) {
+          db.prepare('DELETE FROM host_sessions WHERE namespace_id = ? AND is_personal_account = 1').run(row.namespace_id);
+          return { revoked: true, paired: true };
+        }
+        return { revoked: true, paired: false };
+      })
+      .immediate();
+  }
+
   revokeBySubject(subjectType: 'teacher' | 'student', subjectId: string): number {
-    const res = this.getDb()
-      .prepare('DELETE FROM host_sessions WHERE subject_type = ? AND subject_id = ?')
-      .run(subjectType, subjectId);
+    const res = this.getDb().prepare('DELETE FROM host_sessions WHERE subject_type = ? AND subject_id = ?').run(subjectType, subjectId);
     return res.changes;
   }
 
