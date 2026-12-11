@@ -1,6 +1,6 @@
 import type { LintIssue } from "@tutor/contract";
 import { describe, expect, it } from "vitest";
-import { extractMaterialsAndGroups } from "./materials.ts";
+import { extractMaterialsAndGroups, slotNumberedContentOf } from "./materials.ts";
 import { processor } from "./shared.ts";
 
 /**
@@ -349,5 +349,31 @@ describe("组实体抽取（第一遍）", () => {
     expect(materials).toEqual([]);
     expect(groups).toEqual([]);
     expect(issues).toEqual([]);
+  });
+});
+
+describe("slotNumberedContentOf（槽位编号不破坏数学公式与代码，兼容匿名槽位）", () => {
+  it("正文 {{}} 与 {{s1}} 正确编号，公式 $a_{{s1}}$ 与代码 `{{s1}}` 完好保留", () => {
+    const content = "正文 {{}} 与 {{s1}} 公式 $a_{{s1}}$ 代码 `{{s1}}`";
+    const numbered = slotNumberedContentOf(content, [
+      { id: "slot-1" },
+      { id: "s1" },
+    ]);
+    expect(numbered).toBe(
+      "正文 **（1）** 与 **（2）** 公式 $a_{{s1}}$ 代码 `{{s1}}`",
+    );
+  });
+
+  it("含字符实体/转义及显式槽位在前的匿名槽位按原文偏移精准编号", () => {
+    const content =
+      "前文 &amp; \\* {{slot-1}} 与 {{slot-2}} 后跟无号 {{}} 及块公式：\n\n$$x_{{slot-1}} + y_{{slot-3}}$$";
+    const numbered = slotNumberedContentOf(content, [
+      { id: "slot-1" },
+      { id: "slot-2" },
+      { id: "slot-3" },
+    ]);
+    expect(numbered).toBe(
+      "前文 &amp; \\* **（1）** 与 **（2）** 后跟无号 **（3）** 及块公式：\n\n$$x_{{slot-1}} + y_{{slot-3}}$$",
+    );
   });
 });

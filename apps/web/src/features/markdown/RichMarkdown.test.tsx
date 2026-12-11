@@ -107,6 +107,17 @@ describe("RichMarkdown：填空标记 [[…]]", () => {
     expect(container.textContent).not.toContain("1/2");
   });
 
+  it("内嵌方括号区间 [[[1,2]]] 与跨内联样式节点 [[*secret*]] 均脱敏为空框，零残留泄露", () => {
+    const { container } = renderMd(
+      "解集为 [[[1,2]]]，关键词为 [[*secret*]]。",
+    );
+    expect(container.querySelectorAll('[data-testid="blank"]')).toHaveLength(2);
+    expect(container.textContent).not.toContain("1,2");
+    expect(container.textContent).not.toContain("secret");
+    expect(container.textContent).not.toContain("[");
+    expect(container.textContent).not.toContain("]");
+  });
+
   it("$…$ 数学环境内的 [[…]] 不识别为填空（与 md-dsl 解析器规则一致）", () => {
     const { container } = renderMd("记号 $a_{[[1]]}$ 与作答空位 [[2]]。");
     expect(container.querySelectorAll('[data-testid="blank"]').length).toBe(1);
@@ -319,6 +330,21 @@ describe("RichMarkdown：版式与强调指令", () => {
     const { container } = renderMd('::graph{fn="x^2" range="-3,3"}');
     expect(container.querySelector("[data-slot='graph']")).not.toBeNull();
   });
+
+  it("外链 <a> 统一补齐 target=_blank 与 rel=noopener noreferrer，站内锚点保持原窗口", () => {
+    renderMd(
+      "参见 [外部参考](https://example.com/ref) 与 [章节锚点](#section-2)。",
+    );
+    const ext = screen.getByRole("link", { name: "外部参考" });
+    expect(ext).toHaveAttribute("href", "https://example.com/ref");
+    expect(ext).toHaveAttribute("target", "_blank");
+    expect(ext).toHaveAttribute("rel", "noopener noreferrer");
+
+    const local = screen.getByRole("link", { name: "章节锚点" });
+    expect(local).toHaveAttribute("href", "#section-2");
+    expect(local).not.toHaveAttribute("target");
+    expect(local).not.toHaveAttribute("rel");
+  });
 });
 
 describe("RichMarkdown：未知指令降级（§5.1.1(3)）", () => {
@@ -377,12 +403,26 @@ describe("RichMarkdown：XSS 防护（rehype-sanitize）", () => {
     "javascript:alert(1)",
     "vbscript:msgbox(1)",
     "data:image/png;base64,AAAA",
-  ])("自动推导白名单后，图片危险协议 %s 仍被剥除", (src) => {
+    "//evil.example/track.png",
+    "blobs/../../etc/passwd",
+    "../secret.png",
+    "blobs/%2e%2e/secret.png",
+  ])("自动推导白名单后，图片危险协议与路径穿越 %s 均被剥除", (src) => {
     const { container } = renderMd(`::image{src="${src}"}\n\n正文保留。`);
     expect(container.querySelector("img")).toBeNull();
-    // T7.2：危险协议被 sanitize 剥除后 src 缺失，注册表 schema 判必填
+    // T7.2：危险协议或非法路径被剥除后 src 缺失，注册表 schema 判必填
     // 缺失 → 整体降级 UnknownDirective（比占位提示更强的失败关闭）
     expect(container).toHaveTextContent("未支持指令：image");
+    expect(container).toHaveTextContent("正文保留。");
+  });
+
+  it.each([
+    "//evil.example/track.png",
+    "blobs/../../etc/passwd",
+    "blobs/%2e%2e/%2e%2e/secret.png",
+  ])("Markdown 原生图片语法 ![alt](%s) 同样拦截协议相对外链与路径穿越", (src) => {
+    const { container } = renderMd(`![图示](${src})\n\n正文保留。`);
+    expect(container.querySelector("img")).toBeNull();
     expect(container).toHaveTextContent("正文保留。");
   });
 
@@ -449,14 +489,18 @@ describe("RichMarkdown compact（单行收敛形态）", () => {
     expect(container.textContent).not.toContain("| a | b |");
   });
 
-  it("块级公式收敛为行内 KaTeX 渲染，指令围栏剥离后内容照常渲染", () => {
+  it("块级公式收敛为行内 KaTeX 渲染，带属性或裸指令围栏剥离后内容照常渲染", () => {
     const { container } = render(
-      <RichMarkdown source={":::hint\n$$E=mc^2$$\n:::"} compact />,
+      <RichMarkdown
+        source={':::fold{title="拓展阅读"}\n$$E=mc^2$$\n:::'}
+        compact
+      />,
     );
     expect(container.querySelector(".katex")).not.toBeNull();
     expect(container.textContent).toContain("E=mc");
     expect(container.textContent).not.toContain("$$");
     expect(container.textContent).not.toContain(":::");
+    expect(container.textContent).not.toContain("拓展阅读");
   });
 
   it("compact 公式走 KaTeX 纯 HTML 输出：不产 <math> 节点，可见渲染照常（回归：jsdom 无 MathMLElement，<math> 会让可访问名计算崩溃）", () => {

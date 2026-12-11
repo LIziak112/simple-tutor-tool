@@ -17,53 +17,99 @@ import { SKIP, visit } from "unist-util-visit";
 import type { QmRefSite } from "./references.ts";
 import {
   canonicalName,
+  innerEndLine,
   isContainer,
   lineRange,
   makeIssue,
+  processor,
   sliceInnerLines,
   sliceLines,
   sliceRangeExcluding,
 } from "./shared.ts";
+import { scanBlankMarkers } from "./stem-markers.ts";
 
 /**
- * 材料/组实体抽取（TT-06 两遍解析第一遍，§5.2.1/§5.2.2/§5.2.3）：
- * - 文档顶层（与题块平级）的 ::::material / ::::group 容器；
- * - 「原文是真相」：sourceMd/contentMd/introMd 按行号切原文，不重新序列化；
- * - 稳定 id：显式属性优先，缺省走 contract material.ts 单源（mat-{unitId}-{n}
- *   等），缺省生成只在解析内存态发生——导入规范化回写源文属 QM-05；
- * - 槽位标记 {{slot-id}} 只在文本节点识别，$…$ 数学与行内代码/代码块内跳过
- *   （复用 [[…]] 的识别纪律，question.ts BLANK_MARKER_RE 同款）；
- * - 材料正文防答案（MATERIAL_CONTAINS_ANSWER）在此层静态检测（安全重点：
- *   材料是全卷学生共享内容，答案型内容经材料正文绕过三投影防线）；
- * - 材料正文非空（MATERIAL_EMPTY）同在此层检测——空正文违反学情数据包
- *   材料条目契约（contentMd min(1)），与防答案同为导入 lint 的正文基线；
- * - 引用合法性（组→子题、题→材料/片段/槽位）在第二遍 references.ts。
- *
- * 纯函数、宽松解析：结构问题记 issues，实体照常产出（阻断交导入层）。
+ * 材料/组实体抽取（TT-06 两遍解析第一遍，§5.2.1/§5.2.2/§5.2.3）。
  */
 
 /** 槽位标记：{{slot-id}}（内容不含花括号；空内容 → 缺省 id） */
 const SLOT_MARKER_RE = /\{\{([^{}]*)\}\}/g;
 
 /**
- * 槽位编号正文（QM-16 单源）：{{slot-id}} → **（N）**（N = 该材料槽位序，
- * 1 起）——完形（choice）/配对（match）的公共材料以编号空位呈现，编号与
- * 子题「第 N 空」文案对应；未声明 id 的标记原样保留（防御：不猜测不崩溃）。
- * 服务端导出/受控 AI 出口与学生端材料面板（MaterialPanel）共用本实现，
- * 不另写副本。
+ * 槽位编号正文（单一事实来源）：`{{slot-id}}` → `**（N）**`（N = 该材料槽位序，1 起）。
+ * - 复用与 collectSlots 一致的 AST 遍历，整体跳过 math / inlineMath / code / inlineCode 子树
+ *   （保护 `$a_{{s1}}$` 等公式下标不被替换成 `**（1）**` 破坏 KaTeX）；
+ * - 按原文偏移收集并倒序替换，避免字符实体或转义引起偏移漂移；
+ * - 匿名槽位 `{{}}` 按材料槽位序 `defaultSlotIdOf(markerOrdinal)` 回查，兼容传入单独匿名序列时的
+ *   `defaultSlotIdOf(anonymousOrdinal)` 回查；未声明 id 的标记原样保留。
  */
 export function slotNumberedContentOf(
   contentMd: string,
   slots: readonly { readonly id: string }[],
 ): string {
-  if (slots.length === 0) return contentMd;
+  if (slots.length === 0 || !contentMd.includes("{{")) return contentMd;
   const ordinalById = new Map(
     slots.map((slot, index) => [slot.id, index + 1] as const),
   );
-  return contentMd.replace(SLOT_MARKER_RE, (raw, id: string) => {
-    const ordinal = ordinalById.get(id.trim());
-    return ordinal === undefined ? raw : `**（${ordinal}）**`;
+  const replacements: Array<{
+    readonly from: number;
+    readonly to: number;
+    readonly text: string;
+  }> = [];
+  let markerOrdinal = 0;
+  let anonymousOrdinal = 0;
+
+  visit(processor.parse(contentMd), (current) => {
+    if (
+      current.type === "math" ||
+      current.type === "inlineMath" ||
+      current.type === "code" ||
+      current.type === "inlineCode"
+    ) {
+      return SKIP;
+    }
+    if (current.type !== "text") return undefined;
+    const start = current.position?.start.offset;
+    const end = current.position?.end.offset;
+    if (start === undefined || end === undefined) return undefined;
+    const raw = contentMd.slice(start, end);
+    for (const match of raw.matchAll(SLOT_MARKER_RE)) {
+      const relIndex = match.index ?? 0;
+      let backslashes = 0;
+      for (let k = relIndex - 1; k >= 0 && raw[k] === "\\"; k -= 1) {
+        backslashes += 1;
+      }
+      if (backslashes % 2 !== 0) continue;
+
+      markerOrdinal += 1;
+      const explicit = (match[1] ?? "").trim();
+      let ordinal: number | undefined;
+      if (explicit.length > 0) {
+        ordinal = ordinalById.get(explicit);
+      } else {
+        anonymousOrdinal += 1;
+        ordinal =
+          ordinalById.get(defaultSlotIdOf(markerOrdinal)) ??
+          ordinalById.get(defaultSlotIdOf(anonymousOrdinal));
+      }
+      if (ordinal !== undefined) {
+        replacements.push({
+          from: start + relIndex,
+          to: start + relIndex + match[0].length,
+          text: `**（${ordinal}）**`,
+        });
+      }
+    }
+    return undefined;
   });
+
+  if (replacements.length === 0) return contentMd;
+  replacements.sort((a, b) => b.from - a.from);
+  let result = contentMd;
+  for (const item of replacements) {
+    result = result.slice(0, item.from) + item.text + result.slice(item.to);
+  }
+  return result;
 }
 
 export function isMaterialContainer(node: Node): node is ContainerDirective {
@@ -74,7 +120,6 @@ export function isGroupContainer(node: Node): node is ContainerDirective {
   return isContainer(node) && canonicalName(node) === "group";
 }
 
-/** 材料顶层的 ::ref 容器谓词（leaf 指令，组/题内引用的统一形态） */
 function isRefDirective(node: Node): node is LeafDirective {
   return (
     node.type === "leafDirective" &&
@@ -82,11 +127,6 @@ function isRefDirective(node: Node): node is LeafDirective {
   );
 }
 
-/**
- * 行内式 ::ref{…} 的属性串解析（valid-03「第 1 空。::ref{…}」形态）：
- * remark-directive 只把行首的 `::ref` 解析成 leafDirective，跟在文字后的
- * 写法是纯文本节点——属性串需在此解析（key=value，值可加引号含空格）。
- */
 export function parseRefAttrs(raw: string): Record<string, string> {
   const attrs: Record<string, string> = {};
   const re = /([a-zA-Z][a-zA-Z0-9-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))/g;
@@ -98,7 +138,6 @@ export function parseRefAttrs(raw: string): Record<string, string> {
   return attrs;
 }
 
-/** 从 ref 属性集还原材料引用契约形态（material/segs/slot/slots 仅在存在时携带） */
 export function materialRefOf(
   attrs: Readonly<Record<string, string | null | undefined>>,
 ): MaterialRef | undefined {
@@ -114,7 +153,6 @@ export function materialRefOf(
 
 export interface MaterialsContext {
   readonly lines: readonly string[];
-  /** 缺省 id 的单元前缀（mat-{unitId}-{n} / grp-{unitId}-{n}） */
   readonly unitId: string;
   readonly issues: LintIssue[];
 }
@@ -122,15 +160,11 @@ export interface MaterialsContext {
 export interface MaterialsResult {
   readonly materials: Material[];
   readonly groups: QuestionGroup[];
-  /** 材料/组容器占用的行区间（mixed 文档剔除讲义原文用，与题块同规则） */
   readonly containerRanges: ReadonlyArray<readonly [number, number]>;
-  /** 组内 ::ref 站点（第二遍引用校验的行号来源；题级站点由 question.ts 登记） */
   readonly sites: QmRefSite[];
-  /** 材料/组声明起始行（GROUP_ORDER_INVALID / SLOT_UNBOUND 的定位） */
   readonly entityLines: ReadonlyMap<string, number>;
 }
 
-/** 第一遍：抽取文档顶层全部材料与组实体（按出现顺序），不做引用校验 */
 export function extractMaterialsAndGroups(
   children: readonly RootContent[],
   ctx: MaterialsContext,
@@ -142,7 +176,6 @@ export function extractMaterialsAndGroups(
   const sites: QmRefSite[] = [];
   const entityLines = new Map<string, number>();
 
-  // MATERIAL_BEFORE_FIRST_HEADING：首个 H1 的起始行（无 H1 时不告警）
   let firstHeadingLine: number | undefined;
   for (const child of children) {
     if (child.type === "heading" && child.depth === 1) {
@@ -204,7 +237,6 @@ export function extractMaterialsAndGroups(
   return { materials, groups, containerRanges, sites, entityLines };
 }
 
-/** 同一文档对 MATERIAL_BEFORE_FIRST_HEADING 只报一次（多处前置不刷屏） */
 function beforeHeadingReported(issues: readonly LintIssue[]): boolean {
   return issues.some((i) => i.code === "MATERIAL_BEFORE_FIRST_HEADING");
 }
@@ -212,13 +244,10 @@ function beforeHeadingReported(issues: readonly LintIssue[]): boolean {
 interface EntityContext {
   readonly lines: readonly string[];
   readonly issues: LintIssue[];
-  /** 缺省 id 的单元前缀 */
   readonly unitId: string;
-  /** 文档内同类出现序号（1 起；显式/缺省 id 都占号，保证缺省 id 稳定） */
   readonly ordinal: number;
 }
 
-/** 抽取单个材料容器（含锚点/槽位/媒体/防答案检测） */
 function extractMaterial(
   node: ContainerDirective,
   ctx: EntityContext & {
@@ -234,7 +263,6 @@ function extractMaterial(
       : defaultMaterialIdOf(ctx.unitId, ctx.ordinal);
   const title = firstAttr(node, "title");
 
-  // id 查重（材料域）
   const firstSeen = ctx.seenMaterialIds.get(id);
   if (firstSeen === undefined) ctx.seenMaterialIds.set(id, start);
   else
@@ -248,7 +276,6 @@ function extractMaterial(
       ),
     );
 
-  // 锚点：材料直接子级的 :::seg（块级结构；嵌套 seg 不属锚点）
   const anchors: Material["anchors"] = [];
   const seenSegIds = new Map<string, number>();
   let segOrdinal = 0;
@@ -276,15 +303,11 @@ function extractMaterial(
     segOrdinal += 1;
   }
 
-  // 槽位与媒体：材料子树文本节点 / ::image
   const slots = collectSlots(node, lines, issues);
   const mediaPaths = collectMediaPaths(node);
   lintMaterialAnswers(node, lines, issues);
 
   const contentMd = sliceInnerLines(node, lines);
-  // MATERIAL_EMPTY：空体材料（容器内无任何非空行，纯空与仅空白行同报——
-  // sliceInnerLines 去首尾空白后同为 ""）。正文非空是学情数据包材料条目
-  // 契约（contentMd min(1)）的 lint 前置；实体照常产出，阻断交导入层
   if (contentMd === "") {
     issues.push(
       makeIssue(
@@ -314,6 +337,7 @@ function lintMaterialAnswers(
   _lines: readonly string[],
   issues: LintIssue[],
 ): void {
+  const answerDirectiveNames = new Set(["answer", "solution", "hint"]);
   visit(node, (current) => {
     if (
       current.type === "math" ||
@@ -325,7 +349,7 @@ function lintMaterialAnswers(
     }
     if (isContainer(current)) {
       const name = canonicalName(current);
-      if (name === "answer" || name === "solution" || name === "hint") {
+      if (answerDirectiveNames.has(name)) {
         const line = current.position?.start.line ?? 1;
         issues.push(
           makeIssue(
@@ -339,27 +363,25 @@ function lintMaterialAnswers(
         return SKIP;
       }
     }
-    if (current.type === "text") {
-      const text = current as Text;
-      const baseLine = text.position?.start.line ?? 1;
-      const baseColumn = text.position?.start.column ?? 1;
-      for (const match of text.value.matchAll(/\[\[([^[\]]+?)\]\]/g)) {
-        issues.push(
-          makeIssue(
-            "error",
-            baseLine,
-            baseColumn + (match.index ?? 0),
-            "MATERIAL_CONTAINS_ANSWER",
-            `材料正文含填空标记 ${match[0]}：[[…]] 携带参考答案，属教师侧内容；材料是学生共享内容，请把答案移进对应题目的题干`,
-          ),
-        );
-      }
-    }
-    return;
+    return undefined;
   });
+
+  for (const hit of scanBlankMarkers([node], {
+    skipContainerNames: answerDirectiveNames,
+  })) {
+    if (hit.content.length === 0) continue;
+    issues.push(
+      makeIssue(
+        "error",
+        hit.line,
+        hit.column,
+        "MATERIAL_CONTAINS_ANSWER",
+        `材料正文含填空标记 ${hit.decodedRaw}：[[…]] 携带参考答案，属教师侧内容；材料是学生共享内容，请把答案移进对应题目的题干`,
+      ),
+    );
+  }
 }
 
-/** 抽取单个组容器（introMd 排除 ::ref 行；引用按书写顺序收集，不校验目标） */
 function extractGroup(
   node: ContainerDirective,
   ctx: EntityContext & {
@@ -428,26 +450,28 @@ function extractGroup(
     ...(title !== undefined ? { title } : {}),
     ...(label !== undefined ? { label } : {}),
     sourceMd: sliceLines(lines, start, end),
-    introMd: sliceRangeExcluding(lines, start + 1, end - 1, excluded),
+    introMd: sliceRangeExcluding(
+      lines,
+      start + 1,
+      innerEndLine(node, lines),
+      excluded,
+    ),
     materialRefs,
     questionIds,
   };
 }
 
-/** 属性取值（trim 后非空才返回） */
 function firstAttr(node: ContainerDirective, key: string): string | undefined {
   const value = node.attributes?.[key]?.trim();
   return value !== undefined && value.length > 0 ? value : undefined;
 }
 
-/** 槽位收集：材料子树文本节点识别 {{…}}，math/code 子树跳过；缺省 slot-{n} */
 function collectSlots(
   node: ContainerDirective,
   _lines: readonly string[],
   issues: LintIssue[],
 ): MaterialSlot[] {
   const slots: MaterialSlot[] = [];
-  // 槽位 id 同域查重（tt-06b P2-1 补齐）：id → 首次出现行（缺省号与显式 id 互相撞名同报）
   const seenSlotIds = new Map<string, number>();
   visit(node, (current) => {
     if (
@@ -480,8 +504,6 @@ function collectSlots(
         }
         slots.push({
           id,
-          // 槽位种类由第二遍引用绑定推导（§5.7.3：choice=完形空位、match=配对槽），
-          // 此处先落 text 占位；未绑定槽位由 SLOT_UNBOUND 报错，kind 不再细分
           slotKind: "text" as SlotKind,
           order: slots.length,
         });
@@ -492,7 +514,6 @@ function collectSlots(
   return slots;
 }
 
-/** 媒体引用：材料子树 ::image 的 src（非空、去重、保序） */
 function collectMediaPaths(node: ContainerDirective): string[] {
   const paths: string[] = [];
   visit(node, (current) => {

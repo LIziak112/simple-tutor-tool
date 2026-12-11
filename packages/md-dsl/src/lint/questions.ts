@@ -3,39 +3,45 @@ import {
   type ParsedDocument,
   questionTypeSchema,
 } from "@tutor/contract";
-import type { Root, Text } from "mdast";
+import type { Root } from "mdast";
 import type { ContainerDirective } from "mdast-util-directive";
 import type { Node } from "unist";
-import { SKIP, visit } from "unist-util-visit";
 import type { ParseOptions } from "../v2/parse.ts";
 import { isQuestionContainer } from "../v2/question.ts";
+import { lineRange, makeIssue } from "../v2/shared.ts";
 import {
-  canonicalName,
-  lineRange,
-  makeIssue,
-  sliceLines,
-} from "../v2/shared.ts";
+  findOptionTaskList,
+  isTaskListItem,
+  scanBlankMarkers,
+} from "../v2/stem-markers.ts";
 
 /**
- * 题目层 lint 规则（T1.5）：解析层「尽量产出、不重复报错」，把题型语义问题留给本层：
+ * 题目层 lint 规则：
  * CHOICE_NO_CORRECT / CHOICE_MULTIPLE_CORRECT / FILL_NO_BLANK / JUDGE_INVALID_ANSWER /
  * JUDGE_MULTIPLE_MARKERS / DUPLICATE_QUESTION_ID。
  *
- * 数据来源：与解析器同一套 AST（重新 parse 一次，纯函数无共享状态）+ 解析产出
- * （parsed.units 的题目，用于 id 查重与「解析层已报过」的抑制判断）。
- * 题干扫描与解析器 question.ts 的规则严格一致：跳过 hint/answer/solution 子树、
- * $…$ 数学与代码子树；[[…]] 标记与任务列表项在文本/列表项节点上识别。
- * type 缺失/未知的题由解析层报（MISSING_QUESTION_TYPE / UNKNOWN_QUESTION_TYPE），本层跳过。
+ * 与解析产出对齐：parseLessonDocument 的 keep 模式会向缺省 id 的题目开围栏注入 id="..."，
+ * 导致 kept.sourceMd 与原始切片不再逐字相等；因此按解析器入库谓词（type 合法即产出 Question，
+ * type 缺失/未知则丢弃且不进 keptQuestions）顺序对位，确保 lesson 自动补 id 后重复题号
+ * 100% 检出 DUPLICATE_QUESTION_ID。
  */
 
-/** 与解析器同源的填空/判断标记正则（内容不含方括号，至少一个字符） */
-const MARKER_RE = /\[\[([^[\]]+?)\]\]/g;
 /** 判断题的合法标记内容（trim 后） */
 const JUDGE_VALUES = new Set(["正确", "错误"]);
 /** 合法题型集合（契约枚举） */
 const VALID_TYPES = new Set<string>(questionTypeSchema.options);
 
-/** 题干里的一个 [[…]] 标记（行列换算到标记起始的「[」） */
+/** 非题干子容器（与 question.ts 分区排除一致） */
+const NON_STEM_CONTAINERS = new Set([
+  "hint",
+  "answer",
+  "solution",
+  "variant",
+  "rubric",
+  "options",
+  "item",
+]);
+
 interface StemMarker {
   readonly raw: string;
   readonly content: string;
@@ -43,7 +49,6 @@ interface StemMarker {
   readonly column: number;
 }
 
-/** 题干里的一个任务列表项（选择题选项） */
 interface StemTaskItem {
   readonly checked: boolean;
   readonly line: number;
@@ -51,12 +56,11 @@ interface StemTaskItem {
 
 export function lintQuestions(
   tree: Root,
-  lines: readonly string[],
+  _lines: readonly string[],
   parsed: ParsedDocument,
   options: ParseOptions,
 ): LintIssue[] {
   const issues: LintIssue[] = [];
-  // 解析产出的题目按文档顺序排列，是题目容器的子序列（被丢弃的题不占位）
   const keptQuestions = parsed.units.flatMap((unit) => unit.questions);
   const startNumber = Math.max(1, Math.floor(options.questionStartNumber ?? 1));
   const idFirstLine = new Map<string, number>();
@@ -68,19 +72,24 @@ export function lintQuestions(
     const [startLine, endLine] = lineRange(child);
     lintOneQuestion(child, { ordinal, startLine, endLine, parsed, issues });
 
-    // 与解析产出按 sourceMd 精确对齐（同一容器切同一批原文行），只对入库题做 id 查重
-    const sourceMd = sliceLines(lines, startLine, endLine);
-    const kept = keptQuestions[keptIndex];
-    if (kept !== undefined && kept.sourceMd === sourceMd) {
+    const rawType = child.attributes?.type;
+    const isKeptByParser =
+      typeof rawType === "string" && VALID_TYPES.has(rawType);
+    if (isKeptByParser) {
+      const kept = keptQuestions[keptIndex];
       keptIndex += 1;
-      const firstLine = idFirstLine.get(kept.id);
-      if (firstLine === undefined) {
-        idFirstLine.set(kept.id, startLine);
-      } else {
-        issues.push(reportDuplicateId(kept.id, ordinal, startLine, firstLine));
+      if (kept !== undefined) {
+        const firstLine = idFirstLine.get(kept.id);
+        if (firstLine === undefined) {
+          idFirstLine.set(kept.id, startLine);
+        } else {
+          issues.push(
+            reportDuplicateId(kept.id, ordinal, startLine, firstLine),
+          );
+        }
       }
     }
-    ordinal += 1; // 与解析器一致：被丢弃的题也占序号
+    ordinal += 1;
   }
   return issues;
 }
@@ -149,7 +158,6 @@ function lintOneQuestion(
       break;
     }
     case "fill": {
-      // 与解析器一致：[[a|b]] 按竖线拆分后至少一个非空片段才算有效空
       const hasBlank = scan.markers.some((marker) =>
         marker.content.split("|").some((part) => part.trim().length > 0),
       );
@@ -173,7 +181,6 @@ function lintOneQuestion(
       );
       for (const marker of scan.markers) {
         const trimmed = marker.content.trim();
-        // 空标记 [[ ]] 已由解析层报 INVALID_BLANK_MARKER，这里不重复
         if (trimmed.length > 0 && !JUDGE_VALUES.has(trimmed)) {
           ctx.issues.push({
             ...makeIssue(
@@ -218,7 +225,6 @@ function lintOneQuestion(
       break;
     }
     default:
-      // solve / apply / find-error：:::answer 可选，无本题型专属规则
       break;
   }
 }
@@ -260,65 +266,28 @@ function reportDuplicateId(
   };
 }
 
-/** 扫描题干子树：[[…]] 标记与任务列表项（跳过 hint/answer/solution 子树与公式/代码，与解析器一致） */
-function scanStem(questionNode: Node): {
+function scanStem(questionNode: ContainerDirective): {
   markers: StemMarker[];
   taskItems: StemTaskItem[];
 } {
-  const markers: StemMarker[] = [];
-  const taskItems: StemTaskItem[] = [];
-  visit(questionNode, (current) => {
-    if (
-      current.type === "math" ||
-      current.type === "inlineMath" ||
-      current.type === "code" ||
-      current.type === "inlineCode"
-    ) {
-      return SKIP;
-    }
-    if (current.type === "containerDirective") {
-      const name = canonicalName(current as ContainerDirective);
-      if (name === "hint" || name === "answer" || name === "solution") {
-        return SKIP;
-      }
-    }
-    if (current.type === "text") {
-      collectMarkers(current as Text, markers);
-    }
-    const checked = (current as { readonly checked?: unknown }).checked;
-    if (current.type === "listItem" && typeof checked === "boolean") {
-      taskItems.push({
-        checked,
-        line: current.position?.start.line ?? 1,
-      });
-    }
-    return;
-  });
+  const markers: StemMarker[] = scanBlankMarkers([questionNode], {
+    skipContainerNames: NON_STEM_CONTAINERS,
+  })
+    .filter((hit) => hit.content.length > 0)
+    .map((hit) => ({
+      raw: hit.decodedRaw,
+      content: hit.content,
+      line: hit.line,
+      column: hit.column,
+    }));
+
+  const optionList = findOptionTaskList(questionNode.children as readonly Node[]);
+  const taskItems: StemTaskItem[] = (optionList?.children ?? [])
+    .filter(isTaskListItem)
+    .map((item) => ({
+      checked: item.checked === true,
+      line: item.position?.start.line ?? 1,
+    }));
+
   return { markers, taskItems };
-}
-
-/** 从文本节点收集标记（换行文本按 \n 换算行列，列指向标记起始的「[」） */
-function collectMarkers(node: Text, markers: StemMarker[]): void {
-  const baseLine = node.position?.start.line ?? 1;
-  const baseColumn = node.position?.start.column ?? 1;
-  for (const match of node.value.matchAll(MARKER_RE)) {
-    const index = match.index ?? 0;
-    const before = node.value.slice(0, index);
-    const newlineCount = countChar(before, "\n");
-    const lastNewline = before.lastIndexOf("\n");
-    markers.push({
-      raw: match[0],
-      content: match[1] ?? "",
-      line: baseLine + newlineCount,
-      column: lastNewline === -1 ? baseColumn + index : index - lastNewline,
-    });
-  }
-}
-
-function countChar(text: string, target: string): number {
-  let count = 0;
-  for (const char of text) {
-    if (char === target) count += 1;
-  }
-  return count;
 }

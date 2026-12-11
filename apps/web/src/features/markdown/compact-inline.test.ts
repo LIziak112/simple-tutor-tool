@@ -24,8 +24,17 @@ describe("compactInlineSource：单行收敛形态的源文降级", () => {
     );
   });
 
-  it("指令围栏标记剥离，内容保留", () => {
+  it("指令围栏标记剥离（兼容裸容器名、带 [label] 或 {attrs} 的容器开栏），内容保留", () => {
     expect(compactInlineSource(":::hint\n提示内容\n:::")).toBe("提示内容\n");
+    expect(
+      compactInlineSource(':::fold{title="拓展阅读"}\n折叠内容\n:::'),
+    ).toBe("折叠内容\n");
+    expect(
+      compactInlineSource(':::tip[重点]{title="小技巧"}\n先通分\n:::'),
+    ).toBe("先通分\n");
+    expect(
+      compactInlineSource('::::question{id="q_1" type=fill}\n题干内容\n::::'),
+    ).toBe("题干内容\n");
   });
 
   it("行内公式与普通文本原样保留", () => {

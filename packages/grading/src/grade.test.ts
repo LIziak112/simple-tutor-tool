@@ -47,6 +47,7 @@ describe("grade：判断题", () => {
       "正确",
       "对",
       "√",
+      "✓",
       "✔",
       "T",
       "TRUE",
@@ -60,6 +61,7 @@ describe("grade：判断题", () => {
       "错误",
       "错",
       "×",
+      "✗",
       "✘",
       "F",
       "FALSE",
@@ -108,6 +110,9 @@ describe("grade：单选题", () => {
   it("验收：索引越界 → false（不是异常）", () => {
     expect(grade(q, { kind: "choice", index: 3 })).toBe(false);
     expect(grade(q, { kind: "choice", index: 99 })).toBe(false);
+    expect(grade(q, { kind: "choice", index: -1 })).toBe(false);
+    expect(grade(q, { kind: "choice", index: 1.5 })).toBe(false);
+    expect(grade(q, { kind: "choice", index: Number.NaN })).toBe(false);
   });
 
   it("单选：与历史标准答案相同的首个越界下标仍判错", () => {
@@ -154,6 +159,9 @@ describe("grade：多选题", () => {
 
   it("任一越界下标 → false；空选（未选任何项）→ false（D1 修订：空选=未作答判错）", () => {
     expect(grade(q, { kind: "multi", indexes: [0, 4] })).toBe(false);
+    expect(grade(q, { kind: "multi", indexes: [-1, 2] })).toBe(false);
+    expect(grade(q, { kind: "multi", indexes: [0, 2.5] })).toBe(false);
+    expect(grade(q, { kind: "multi", indexes: [0, Number.NaN] })).toBe(false);
     expect(grade(q, { kind: "multi", indexes: [] })).toBe(false);
   });
 

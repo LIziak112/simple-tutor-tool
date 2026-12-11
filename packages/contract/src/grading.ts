@@ -11,7 +11,7 @@ import { z } from "zod";
  *   学生端"正确/错误"二按钮）或旧版判断题写法字符串（对/错/√/×/T/F 等，
  *   由 @tutor/grading 的 judgeOf 归一化，兼容旧版行为）；
  * - choice ↔ choice：均为 0 起正确项下标（A=0，字母由顺序推导不单独存）；
- * - multi ↔ multi：均为下标集合，判分做无序集合比较；
+ * - multi ↔ multi：均为无重复下标集合，判分做无序集合比较；
  * - fill ↔ fill：values 按空序与 blanks 一一对应；blanks 内层为等价答案列表；
  * - final ↔ final：solve/apply/find-error 手写题共用，学生只提交"最终答案"文本
  *   （可空串=未填，判 null 进待批）；笔迹矢量不经判分包（存 DATA_DIR/blobs）。
@@ -22,10 +22,14 @@ import { z } from "zod";
  * 不进待批队列）；手写题未作答或未填最终答案 → null（进待批）。题目无标准
  * 答案的判定优先（仍 null）。
  */
+
+/** 短文本作答（判断字符串/填空单空/手写最终答案）的防御性字符上限：覆盖长公式作答并拦截百 KB 恶意载荷 */
+export const STUDENT_ANSWER_MAX_CHARS = 4096;
+
 export const judgeStudentAnswerSchema = z.object({
   kind: z.literal("judge"),
   /** 布尔为标准形态；字符串接受旧版判断题写法，判分时经 judgeOf 归一化 */
-  value: z.union([z.boolean(), z.string()]),
+  value: z.union([z.boolean(), z.string().max(STUDENT_ANSWER_MAX_CHARS)]),
 });
 
 export const choiceStudentAnswerSchema = z.object({
@@ -36,20 +40,25 @@ export const choiceStudentAnswerSchema = z.object({
 
 export const multiStudentAnswerSchema = z.object({
   kind: z.literal("multi"),
-  /** 所选下标集合（无序）；空数组=未选任何项（D1：判分按未作答 → false） */
-  indexes: z.array(z.number().int().min(0)),
+  /** 所选下标集合（无序、无重复）；空数组=未选任何项（D1：判分按未作答 → false） */
+  indexes: z
+    .array(z.number().int().min(0))
+    .refine(
+      (items) => new Set(items).size === items.length,
+      "多选答案下标不能重复",
+    ),
 });
 
 export const fillStudentAnswerSchema = z.object({
   kind: z.literal("fill"),
   /** 按空序的每空作答，与 fillAnswersSchema.blanks 一一对应；元素允许空串 */
-  values: z.array(z.string()),
+  values: z.array(z.string().max(STUDENT_ANSWER_MAX_CHARS)),
 });
 
 export const handwrittenStudentAnswerSchema = z.object({
   kind: z.literal("final"),
   /** 手写题"最终答案"文本；空串=未填（判 null 进待批队列——含只写笔迹未填的情形） */
-  finalAnswer: z.string(),
+  finalAnswer: z.string().max(STUDENT_ANSWER_MAX_CHARS),
 });
 
 /**
@@ -90,13 +99,17 @@ const matchingStudentAnswerSchema = z.object({
 });
 
 /**
- * ordering 学生答案：已放 itemId 序列。部分序列=草稿合法；无重复、干扰项
- * 不得进入、固定项在位为结构约束（inspectShape 报告，DISTRACTOR_IN_SEQUENCE
- * 等），schema 层不拦截。
+ * ordering 学生答案：已放 itemId 序列（部分序列=草稿合法，禁止重复项）。
+ * 干扰项不得进入、固定项在位等依赖题面公开结构的约束由 inspectShape 报告。
  */
 const orderingStudentAnswerSchema = z.object({
   kind: z.literal("ordering"),
-  sequence: z.array(z.string().min(1)),
+  sequence: z
+    .array(z.string().min(1))
+    .refine(
+      (items) => new Set(items).size === items.length,
+      "排序答案序列不能包含重复项",
+    ),
 });
 
 /** 学生答案：按 kind 判别的联合（对应题型的作答形态） */

@@ -2,9 +2,8 @@ import { describe, expect, it } from "vitest";
 import { scanUnclosedContainers } from "./fences";
 
 /**
- * 未闭合容器扫描：逐行冒号栈扫描，语义对齐 micromark-extension-directive 的真实围栏规则
- * （外层容器扫描到「冒号数 ≥ 自身开栏数」的裸围栏即闭合，嵌套容器在父内容结束时隐式闭合；
- * 等价栈语义：裸围栏 N 弹出「自栈底起第一个冒号数 ≤ N 的条目」及其上方全部）。
+ * 未闭合容器扫描：逐行冒号栈扫描，语义对齐 micromark-extension-directive /
+ * CommonMark §4.5 / remark-math@6。
  */
 
 describe("scanUnclosedContainers", () => {
@@ -71,11 +70,32 @@ describe("scanUnclosedContainers", () => {
     ).toEqual([]);
   });
 
+  it("行首三反引号行内代码（info string 含反引号）不进入代码块态，后续未闭合容器照常检出", () => {
+    expect(
+      scanUnclosedContainers([
+        "```a + b``` 是行内代码。",
+        "::::question{type=judge}",
+        "题干 [[正确]]",
+      ]),
+    ).toEqual([{ name: "question", colons: 4, line: 2 }]);
+  });
+
   it("$$ 数学块内的 ::: 不参与配对；单行 $$…$$ 自闭合", () => {
     expect(
       scanUnclosedContainers(["$$", ":::tip", "$$", ':::fold{title="a"}', "x"]),
     ).toEqual([{ name: "fold", colons: 3, line: 4 }]);
     expect(scanUnclosedContainers(["$$x$$", ":::tip", "x", ":::"])).toEqual([]);
+  });
+
+  it("$$1+1=2$$。 带尾随标点的单行公式不卡死在假数学块态，后续未闭合 ::::question 必被检出", () => {
+    expect(
+      scanUnclosedContainers([
+        "$$1+1=2$$。",
+        "",
+        "::::question{type=judge}",
+        "最后一行正文 [[正确]]",
+      ]),
+    ).toEqual([{ name: "question", colons: 4, line: 3 }]);
   });
 
   it("frontmatter 围栏跳过，不当作容器", () => {

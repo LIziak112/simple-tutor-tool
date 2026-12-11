@@ -8,11 +8,12 @@ import {
   RESPONSE_BODY_MAX_CHARS,
   RESPONSE_TITLE_MAX_CHARS,
   responseStudentAnswerSchema,
+  STUDENT_ANSWER_MAX_CHARS,
   studentAnswerSchema,
 } from "./grading";
 
 describe("StudentAnswer：各题型学生答案（T2.5）", () => {
-  it("判断题：布尔为标准形态，字符串写法（旧版 §5 全集）同样可解析", () => {
+  it("判断题：布尔为标准形态，字符串写法（旧版 §5 全集）同样可解析，超长字符串被拒绝", () => {
     expect(
       judgeStudentAnswerSchema.safeParse({ kind: "judge", value: true })
         .success,
@@ -21,17 +22,25 @@ describe("StudentAnswer：各题型学生答案（T2.5）", () => {
       judgeStudentAnswerSchema.safeParse({ kind: "judge", value: false })
         .success,
     ).toBe(true);
-    // 旧版判断题写法：对/错/√/×/T/F/TRUE/FALSE/是/否 等，判分时归一化
     expect(
       judgeStudentAnswerSchema.safeParse({ kind: "judge", value: "对" })
         .success,
     ).toBe(true);
     expect(
-      judgeStudentAnswerSchema.safeParse({ kind: "judge", value: "×" }).success,
+      judgeStudentAnswerSchema.safeParse({ kind: "judge", value: "✓" }).success,
+    ).toBe(true);
+    expect(
+      judgeStudentAnswerSchema.safeParse({ kind: "judge", value: "✗" }).success,
     ).toBe(true);
     expect(
       judgeStudentAnswerSchema.safeParse({ kind: "judge", value: "" }).success,
     ).toBe(true);
+    expect(
+      judgeStudentAnswerSchema.safeParse({
+        kind: "judge",
+        value: "x".repeat(STUDENT_ANSWER_MAX_CHARS + 1),
+      }).success,
+    ).toBe(false);
   });
 
   it("判断题：value 缺省或数字等其他类型被拒绝", () => {
@@ -60,7 +69,7 @@ describe("StudentAnswer：各题型学生答案（T2.5）", () => {
     ).toBe(false);
   });
 
-  it("多选：indexes 为下标集合，允许空数组（未选）", () => {
+  it("多选：indexes 为无重复下标集合，允许空数组（未选），拒绝负数与重复项", () => {
     expect(
       multiStudentAnswerSchema.safeParse({ kind: "multi", indexes: [0, 2] })
         .success,
@@ -73,9 +82,13 @@ describe("StudentAnswer：各题型学生答案（T2.5）", () => {
       multiStudentAnswerSchema.safeParse({ kind: "multi", indexes: [-1] })
         .success,
     ).toBe(false);
+    expect(
+      multiStudentAnswerSchema.safeParse({ kind: "multi", indexes: [1, 1] })
+        .success,
+    ).toBe(false);
   });
 
-  it("填空：values 按空序，元素允许空串（空着交卷）", () => {
+  it("填空：values 按空序，元素允许空串但拦截超长恶意串", () => {
     expect(
       fillStudentAnswerSchema.safeParse({ kind: "fill", values: ["4", "-7"] })
         .success,
@@ -89,15 +102,33 @@ describe("StudentAnswer：各题型学生答案（T2.5）", () => {
     expect(
       fillStudentAnswerSchema.safeParse({ kind: "fill", values: [3] }).success,
     ).toBe(false);
+    expect(
+      fillStudentAnswerSchema.safeParse({
+        kind: "fill",
+        values: ["a".repeat(STUDENT_ANSWER_MAX_CHARS + 1)],
+      }).success,
+    ).toBe(false);
   });
 
-  it("手写题最终答案：finalAnswer 允许空串（未填 → 判 null 进待批）", () => {
+  it("手写题最终答案：finalAnswer 允许空串及正常长公式，拦截超上限恶意串", () => {
     expect(
       handwrittenStudentAnswerSchema.safeParse({
         kind: "final",
         finalAnswer: "-3",
       }).success,
     ).toBe(true);
+    expect(
+      handwrittenStudentAnswerSchema.safeParse({
+        kind: "final",
+        finalAnswer: "x".repeat(STUDENT_ANSWER_MAX_CHARS),
+      }).success,
+    ).toBe(true);
+    expect(
+      handwrittenStudentAnswerSchema.safeParse({
+        kind: "final",
+        finalAnswer: "x".repeat(STUDENT_ANSWER_MAX_CHARS + 1),
+      }).success,
+    ).toBe(false);
     expect(
       handwrittenStudentAnswerSchema.safeParse({
         kind: "final",
@@ -109,7 +140,22 @@ describe("StudentAnswer：各题型学生答案（T2.5）", () => {
     ).toBe(false);
   });
 
-  it("response：title 可缺省、body 允许空串（仅手写作答合法）；标题/正文各有防御性字符上限（拒绝不截断，QM-09）", () => {
+  it("ordering：sequence 拒绝重复项，允许空数组或无重复部分序列", () => {
+    expect(
+      studentAnswerSchema.safeParse({
+        kind: "ordering",
+        sequence: ["it-2", "it-1"],
+      }).success,
+    ).toBe(true);
+    expect(
+      studentAnswerSchema.safeParse({
+        kind: "ordering",
+        sequence: ["it-1", "it-1"],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("response：title 可缺省、body 允许空串；标题/正文各有防御性字符上限", () => {
     expect(
       responseStudentAnswerSchema.safeParse({ kind: "response", body: "" })
         .success,
@@ -121,14 +167,12 @@ describe("StudentAnswer：各题型学生答案（T2.5）", () => {
         body: "第一段……\n\n第二段……",
       }).success,
     ).toBe(true);
-    // 上限内长文不截断可保存（5 万字符量级，远超任何作文题）
     expect(
       responseStudentAnswerSchema.safeParse({
         kind: "response",
         body: "字".repeat(RESPONSE_BODY_MAX_CHARS),
       }).success,
     ).toBe(true);
-    // 超限拒绝（保存与提交同码走 VALIDATION_ERROR，不在任何一层截断长文）
     expect(
       responseStudentAnswerSchema.safeParse({
         kind: "response",
@@ -147,7 +191,7 @@ describe("StudentAnswer：各题型学生答案（T2.5）", () => {
     ).toBe(false);
   });
 
-  it("判别联合：五种 kind 可解析，未知 kind 被拒绝", () => {
+  it("判别联合：已知 kind 可解析，未知 kind 被拒绝", () => {
     expect(
       studentAnswerSchema.safeParse({ kind: "judge", value: true }).success,
     ).toBe(true);

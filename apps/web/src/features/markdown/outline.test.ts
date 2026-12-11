@@ -40,6 +40,24 @@ describe("extractOutline", () => {
     ]);
   });
 
+  it("代码围栏严格匹配字符、长度与尾随空白（单行反引号不误开围栏，短围栏/带尾随字符不提前闭合）", () => {
+    const md = [
+      "```单行行内代码```",
+      "## 一、正常暴露标题",
+      "````md",
+      "```",
+      "## 代码块内的嵌套三反引号后仍非标题",
+      "```` not-closing",
+      "### 尾随非空白亦不闭合代码块",
+      "````",
+      "### 二、四反引号闭合后的真实标题",
+    ].join("\n");
+    expect(extractOutline(md).map((item) => item.text)).toEqual([
+      "一、正常暴露标题",
+      "二、四反引号闭合后的真实标题",
+    ]);
+  });
+
   it("同名标题追加出现序号去重（React key 稳定唯一）", () => {
     const md = "## 练习\n## 讲解\n## 练习";
     const ids = extractOutline(md).map((item) => item.id);
@@ -47,11 +65,25 @@ describe("extractOutline", () => {
     expect(new Set(ids).size).toBe(3);
   });
 
-  it("行尾闭合串（## 标题 ##）按 CommonMark 剥除；空标题行不采集", () => {
-    const md = "## 带闭合 ##\n##\n##   ";
+  it("行尾闭合串（## 标题 ##）按 CommonMark 剥除；紧邻非空白的尾号（## C#）完整保留；空标题行不采集", () => {
+    const md = "## 带闭合 ##\n## C#\n### F# 与 C# ###\n##\n##   \n## ###";
     expect(extractOutline(md)).toEqual([
       { depth: 2, text: "带闭合", id: "h-带闭合" },
+      { depth: 2, text: "C#", id: "h-C#" },
+      { depth: 3, text: "F# 与 C#", id: "h-F#-与-C#" },
     ]);
+  });
+
+  it("防 ReDoS：长空白尾非 # 标题行（2000 空格）线性提取耗时 < 5ms", () => {
+    const line = `## a${" ".repeat(2000)}b`;
+    // 预热一次消除首次 JIT 抖动后实测
+    extractOutline("## warmup");
+    const t0 = performance.now();
+    const result = extractOutline(line);
+    const elapsedMs = performance.now() - t0;
+    expect(result).toHaveLength(1);
+    expect(result[0]?.text).toBe(`a${" ".repeat(2000)}b`);
+    expect(elapsedMs).toBeLessThan(5);
   });
 
   it("无标题的讲义返回空数组", () => {

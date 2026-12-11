@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { resolveFunctionPlot } from "../function-plot-interop";
 import { parseGraphRange } from "../graph-range";
+import { sanitizeImageSrc } from "../sanitize";
 import type { DirectiveProps } from "./types";
 
 /**
@@ -14,12 +15,14 @@ import type { DirectiveProps } from "./types";
  */
 
 /**
- * ::image 的 src 归一化：以 "blobs/" 开头（契约上传路径）→ 前缀 "/" 成根相对
- * 伺服 URL——服务端不变量「契约 src 前加 / 即根相对 URL」一一对应；http(s)
- * 绝对 URL 与其他写法原样返回（危险协议已由 sanitize 的 protocols 白名单拦截）。
+ * ::image 的 src 校验与归一化：先经 sanitizeImageSrc 拦截协议相对外链、危险协议与
+ * 相对路径穿越；以 "blobs/" 开头（契约上传路径）→ 前缀 "/" 成根相对伺服 URL——
+ * 服务端不变量「契约 src 前加 / 即根相对 URL」一一对应；http(s) 绝对 URL 与其他合法站内写法原样返回。
  */
-function normalizeImageSrc(src: string): string {
-  return src.startsWith("blobs/") ? `/${src}` : src;
+function normalizeImageSrc(src: string): string | null {
+  const safe = sanitizeImageSrc(src);
+  if (safe === null) return null;
+  return safe.startsWith("blobs/") ? `/${safe}` : safe;
 }
 
 /**
@@ -27,7 +30,7 @@ function normalizeImageSrc(src: string): string {
  * alt 缺省「图片」。src 必填已由注册表 schema 保证（缺失在渲染层降级），
  * trim 后为空的书写值（schema min(1) 允许纯空白）仍走占位分支。三态齐全：
  * 加载成功（可点击放大，QM-08 长内容细项）/ 加载失败占位（onError 切入，
- * 不裂图；提供「重新加载」重试）/ 空白 src 提示。
+ * 不裂图；提供「重新加载」重试）/ 空白或非法 src 失败关闭提示。
  */
 export function ImageDirective({ attrs }: DirectiveProps<ImageDirectiveAttrs>) {
   const src = attrs.src.trim();
@@ -41,6 +44,18 @@ export function ImageDirective({ attrs }: DirectiveProps<ImageDirectiveAttrs>) {
       <div className="my-3 flex min-h-11 items-center gap-2 rounded-xl border border-dashed border-border bg-muted/40 px-3 text-sm text-muted-foreground">
         <ImageOff aria-hidden className="size-4" />
         图片路径缺失（::image 需要 src 属性）
+      </div>
+    );
+  }
+  const resolved = normalizeImageSrc(src);
+  if (resolved === null) {
+    return (
+      <div
+        role="alert"
+        className="my-3 flex min-h-11 items-center gap-2 rounded-xl border border-dashed border-border bg-muted/40 px-3 text-sm text-muted-foreground"
+      >
+        <ImageOff aria-hidden className="size-4" />
+        图片路径不受支持（仅支持站内媒体路径或 http/https 图片地址）
       </div>
     );
   }
@@ -72,7 +87,6 @@ export function ImageDirective({ attrs }: DirectiveProps<ImageDirectiveAttrs>) {
       </div>
     );
   }
-  const resolved = normalizeImageSrc(src);
   const alt = attrs.alt?.trim() || "图片";
   return (
     <figure data-slot="image-block" className="my-3">

@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { equivalent, parseRational } from "./rational";
+import {
+  equivalent,
+  MAX_RATIONAL_INPUT_LENGTH,
+  parseRational,
+} from "./rational";
 
 /**
  * 数值等价（§5.6 新增，旧版只有 normalize 全等）：
- * 简单有理数（整数/有限小数/分数/\frac）解析为 bigint 精确比较，0.5 = 1/2 = \frac{1}{2}。
- * 旧版没有的行为（科学计数法、百分数、表达式求值、循环小数）一律不支持，用测试锁定。
+ * 简单有理数（整数/有限小数/分数/\frac/\dfrac/\tfrac/\cfrac）解析为 bigint 精确比较。
  */
 
 describe("parseRational：简单有理数解析", () => {
@@ -30,12 +33,16 @@ describe("parseRational：简单有理数解析", () => {
     expect(parseRational("6/3")).toEqual({ num: 2n, denom: 1n });
   });
 
-  it("\\frac / \\dfrac（含分子带负号、整体带符号、省略花括号）", () => {
+  it("\\frac / \\dfrac / \\tfrac / \\cfrac（含分子带负号、整体带符号、省略花括号）", () => {
     expect(parseRational("\\frac{1}{2}")).toEqual({ num: 1n, denom: 2n });
     expect(parseRational("\\dfrac{1}{2}")).toEqual({ num: 1n, denom: 2n });
+    expect(parseRational("\\tfrac{1}{2}")).toEqual({ num: 1n, denom: 2n });
+    expect(parseRational("\\cfrac{1}{2}")).toEqual({ num: 1n, denom: 2n });
     expect(parseRational("\\frac{-1}{2}")).toEqual({ num: -1n, denom: 2n });
     expect(parseRational("-\\frac{1}{2}")).toEqual({ num: -1n, denom: 2n });
+    expect(parseRational("-\\tfrac{1}{2}")).toEqual({ num: -1n, denom: 2n });
     expect(parseRational("\\frac12")).toEqual({ num: 1n, denom: 2n });
+    expect(parseRational("\\tfrac12")).toEqual({ num: 1n, denom: 2n });
   });
 
   it("分母为 0（含 \\frac{1}{0}）返回 null，不抛异常", () => {
@@ -47,16 +54,16 @@ describe("parseRational：简单有理数解析", () => {
   it("非简单有理数形态返回 null", () => {
     expect(parseRational("")).toBeNull();
     expect(parseRational("abc")).toBeNull();
-    expect(parseRational("1e3")).toBeNull(); // 科学计数法不支持
-    expect(parseRational("50%")).toBeNull(); // 百分数不支持（旧版无此规则）
-    expect(parseRational("1+2")).toBeNull(); // 表达式不求值
-    expect(parseRational("\\frac{\\frac{1}{2}}{3}")).toBeNull(); // 嵌套不支持
-    expect(parseRational("\\frac{1}{2}米")).toBeNull(); // 带单位不是纯数值
-    expect(parseRational("5.")).toBeNull(); // "5." 小数点后无数位不支持
-    expect(parseRational("1 2")).toBeNull(); // 内嵌空白（未经 normalize 的原始输入）
+    expect(parseRational("1e3")).toBeNull();
+    expect(parseRational("50%")).toBeNull();
+    expect(parseRational("1+2")).toBeNull();
+    expect(parseRational("\\frac{\\frac{1}{2}}{3}")).toBeNull();
+    expect(parseRational("\\frac{1}{2}米")).toBeNull();
+    expect(parseRational("5.")).toBeNull();
+    expect(parseRational("1 2")).toBeNull();
   });
 
-  it("超长数字串用 bigint 精确解析（浮点会失精度的量级）", () => {
+  it("上限内超浮点精度数字串用 bigint 精确解析", () => {
     expect(parseRational("1000000000000000000000000")).toEqual({
       num: 1000000000000000000000000n,
       denom: 1n,
@@ -66,17 +73,52 @@ describe("parseRational：简单有理数解析", () => {
       denom: 1n,
     });
   });
+
+  it("超过 128 字符及 125KB 相邻斐波那契分数在 < 5ms 返回 null", () => {
+    expect(
+      parseRational("1".repeat(MAX_RATIONAL_INPUT_LENGTH + 1)),
+    ).toBeNull();
+
+    // 快速倍增法 O(log N) 构造 >125KB 的相邻斐波那契分数（欧几里得 gcd 最坏情况输入）
+    const fibPair = (n: number): [bigint, bigint] => {
+      if (n === 0) return [0n, 1n];
+      const [a, b] = fibPair(Math.floor(n / 2));
+      const c = a * (2n * b - a);
+      const d = a * a + b * b;
+      return n % 2 === 0 ? [c, d] : [d, c + d];
+    };
+    const [fn, fn1] = fibPair(307_000);
+    const fibFraction = `${fn1.toString()}/${fn.toString()}`;
+    expect(fibFraction.length).toBeGreaterThan(125_000);
+
+    const t0 = performance.now();
+    const parsed = parseRational(fibFraction);
+    const elapsedMs = performance.now() - t0;
+
+    expect(parsed).toBeNull();
+    expect(elapsedMs).toBeLessThan(5);
+  });
 });
 
 describe("equivalent：答案等价比较（normalize 全等 → 数值等价）", () => {
-  it("快路径：normalize 全等即等价（非数值文本的唯一路径）", () => {
+  it("快路径：normalize 全等即等价，\\leftarrow 与 \\rightarrow 严格不等价", () => {
     expect(equivalent("x = 1", "x=1")).toBe(true);
     expect(equivalent("$(-3)+7$", "\\left(-3\\right)+7")).toBe(true);
     expect(equivalent("x=1", "x=2")).toBe(false);
+    expect(equivalent("A\\leftarrow B", "A\\rightarrow B")).toBe(false);
   });
 
-  it("验收：\\frac{1}{2} = 0.5 = 1/2 = \\dfrac{1}{2} = .5（两两等价）", () => {
-    const forms = ["0.5", "1/2", "\\frac{1}{2}", "\\dfrac{1}{2}", ".5", "0.50"];
+  it("验收：\\frac{1}{2} = \\dfrac{1}{2} = \\tfrac{1}{2} = 0.5 = 1/2 = .5（含 \\(...\\) 与细空格）", () => {
+    const forms = [
+      "0.5",
+      "1/2",
+      "\\frac{1}{2}",
+      "\\dfrac{1}{2}",
+      "\\tfrac{1}{2}",
+      "\\( \\tfrac{1}{2}\\, \\)",
+      ".5",
+      "0.50",
+    ];
     for (const a of forms) {
       for (const b of forms) {
         expect(equivalent(a, b)).toBe(true);
@@ -84,10 +126,12 @@ describe("equivalent：答案等价比较（normalize 全等 → 数值等价）
     }
   });
 
-  it("负数形态与全角/负号变体经 normalize 后数值等价", () => {
+  it("负数形态与全角/连字符负号变体经 normalize 后数值等价", () => {
     expect(equivalent("－0.5", "-1/2")).toBe(true);
+    expect(equivalent("\u20100.5", "-1/2")).toBe(true);
+    expect(equivalent("\u2011\\tfrac{1}{2}", "-0.5")).toBe(true);
     expect(equivalent("−\\frac{1}{2}", "-0.5")).toBe(true);
-    expect(equivalent("-\\dfrac{2}{4}", "0.5")).toBe(false); // -1/2 ≠ +0.5
+    expect(equivalent("-\\dfrac{2}{4}", "0.5")).toBe(false);
   });
 
   it("大数与分数的 bigint 精确等价（浮点比较会失真）", () => {
@@ -102,18 +146,18 @@ describe("equivalent：答案等价比较（normalize 全等 → 数值等价）
   it("有限小数与分数只在精确相等时等价（1/3 ≠ 0.333，含超长小数）", () => {
     expect(equivalent("1/3", "0.333")).toBe(false);
     expect(equivalent("1/3", "0.333333333333333333333333")).toBe(false);
-    expect(equivalent("2/4", "0.5")).toBe(true); // 约分后相等
+    expect(equivalent("2/4", "0.5")).toBe(true);
   });
 
   it("分母为 0 的两份写法：同文本全等成立、跨写法不构成数值等价", () => {
-    expect(equivalent("1/0", "1/0")).toBe(true); // 全等路径
-    expect(equivalent("1/0", "2/0")).toBe(false); // 双方 parse null，无数值等价
+    expect(equivalent("1/0", "1/0")).toBe(true);
+    expect(equivalent("1/0", "2/0")).toBe(false);
     expect(equivalent("\\frac{1}{0}", "1/0")).toBe(false);
   });
 
   it("一侧数值一侧非数值：仅当 normalize 全等", () => {
     expect(equivalent("8", "8米")).toBe(false);
     expect(equivalent("0.5", "1/2米")).toBe(false);
-    expect(equivalent("1e3", "1e3")).toBe(true); // 都不支持 parse，但文本全等
+    expect(equivalent("1e3", "1e3")).toBe(true);
   });
 });

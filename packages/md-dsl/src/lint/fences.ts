@@ -4,32 +4,29 @@ import type { Node, Parent } from "unist";
 import { makeIssue } from "../v2/shared.ts";
 
 /**
- * 未闭合容器扫描（T1.5：UNCLOSED_CONTAINER）。
+ * 未闭合容器扫描（UNCLOSED_CONTAINER）。
  *
- * 为什么需要独立扫描：remark-directive 对未闭合的容器不会报错——实测
- * （micromark-extension-directive@4）它会产出一个延伸到文档末尾（或父容器内容末尾）的
- * containerDirective 节点，之后的全部内容都被吞进该容器（比如后面的题目不再被当作顶层
- * 题目提取）。AST 层看不出「作者忘了写结束围栏」，因此按原文逐行做冒号栈扫描。
- *
- * 栈语义（经探针对齐 micromark 真实行为，见 fences.test.ts）：
+ * 栈语义（对齐 micromark-extension-directive 真实行为）：
  * - 开栏行 `^ {0,3}(:{3,})名称([标签])?({属性})?$` 入栈；
  * - 裸围栏 `^ {0,3}(:{3,})[ \t]*$`：从栈底起找第一个开栏冒号数 ≤ N 的条目，
- *   它及其上方（内部嵌套的）容器一起闭合——等价于 micromark 的
- *   「外层容器扫描到冒号数 ≥ 自身开栏数的裸围栏即闭合，嵌套容器在父内容结束处隐式闭合」；
+ *   它及其上方（内部嵌套的）容器一起闭合；
  * - 文档末尾仍在栈上的容器即未闭合，逐条报 error。
  *
- * 为避免误报，扫描跳过：frontmatter 围栏、```/~~~ 代码块、$$ 数学块
- * （这些区域内的 ::: 不参与指令配对，与解析管线行为一致）。
+ * 跳过区域（与 CommonMark + remark-math@6 解析口径严格对齐）：
+ * - frontmatter 围栏；
+ * - ```/~~~ 代码块：按 CommonMark §4.5，反引号围栏的 info string 不得包含反引号
+ *   （避免 ` ```x``` ` 行内代码误进代码块态）；
+ * - $$ 多行数学块（mathFlow）：按 micromark-extension-math，开栏 `^ {0,3}(\${2,})(.*)$`
+ *   仅当同行尾随文本不含 `$` 时才进入多行数学块（避免 `$$1+1=2$$。` 或 `$$a$$ + $$b$$`
+ *   卡死在假数学块状态导致后续未闭合 `::::question` 漏检）。
  */
 
-/** 开栏行：冒号 ×3+ 指令名（名称不含冒号/空白/花括号/方括号；micromark 允许非 ASCII 名），后接可选 [标签] 与 {属性} */
 const OPEN_FENCE_RE =
   /^ {0,3}(:{3,})([^ \t{:[]+)(?:\[[^\]]*\])?(?:\{.*\})?[ \t]*$/;
-/** 裸闭合围栏：冒号 ×3+ 到行尾（只允许尾随空白） */
 const CLOSE_FENCE_RE = /^ {0,3}(:{3,})[ \t]*$/;
-/** 代码块开栏（与 CommonMark 一致：` 或 ~ ×3+，行首缩进 ≤3） */
-const CODE_FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
-/** frontmatter 起始/结束围栏（remark-frontmatter 的 yaml 围栏） */
+const CODE_FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const MATH_FLOW_OPEN_RE = /^ {0,3}(\${2,})(.*)$/;
+const MATH_FLOW_CLOSE_RE = /^ {0,3}(\${2,})[ \t]*$/;
 const FRONTMATTER_FENCE_RE = /^(?:-{3}|\.{3})[ \t]*$/;
 
 /** 一个未闭合的开栏 */
@@ -47,17 +44,16 @@ export function scanUnclosedContainers(
   let codeFence:
     | { readonly marker: string; readonly length: number }
     | undefined;
-  let inMathBlock = false;
+  let mathFenceLength: number | undefined;
 
   for (let index = skipFrontmatter(lines); index < lines.length; index += 1) {
     const line = lines[index] ?? "";
 
     if (codeFence !== undefined) {
-      // 代码块内：等长及以上同字符围栏才结束代码块，其余行一律跳过
       const fence = CODE_FENCE_RE.exec(line);
       if (fence !== null) {
         const fenceText = fence[1] ?? "";
-        const trailing = line.slice((fence[0] ?? "").length).trim().length;
+        const trailing = (fence[2] ?? "").trim().length;
         if (
           fenceText.startsWith(codeFence.marker) &&
           fenceText.length >= codeFence.length &&
@@ -68,34 +64,49 @@ export function scanUnclosedContainers(
       }
       continue;
     }
-    if (inMathBlock) {
-      if (/^\s*\$\$/.test(line)) inMathBlock = false;
+
+    if (mathFenceLength !== undefined) {
+      const closeMath = MATH_FLOW_CLOSE_RE.exec(line);
+      if (
+        closeMath !== null &&
+        (closeMath[1]?.length ?? 0) >= mathFenceLength
+      ) {
+        mathFenceLength = undefined;
+      }
       continue;
     }
 
     const code = CODE_FENCE_RE.exec(line);
     if (code !== null) {
-      codeFence = {
-        marker: code[1]?.[0] ?? "`",
-        length: code[1]?.length ?? 3,
-      };
-      continue;
+      const fenceText = code[1] ?? "";
+      const marker = fenceText[0] ?? "`";
+      const info = code[2] ?? "";
+      // CommonMark §4.5：反引号开栏行 info string 含反引号时属行内代码，不开启代码块
+      if (marker !== "`" || !info.includes("`")) {
+        codeFence = {
+          marker,
+          length: fenceText.length,
+        };
+        continue;
+      }
     }
-    if (/^ {0,3}\$\$/.test(line)) {
-      // 单行 $$…$$ 是自闭合数学块；只有「以 $$ 开头但不同行收尾」才进入多行数学块
-      const trimmed = line.trim();
-      const selfContained =
-        trimmed.length >= 4 &&
-        trimmed.startsWith("$$") &&
-        trimmed.endsWith("$$");
-      if (!selfContained) inMathBlock = true;
+
+    const math = MATH_FLOW_OPEN_RE.exec(line);
+    if (math !== null) {
+      const openDollars = math[1]?.length ?? 2;
+      const rest = (math[2] ?? "").trim();
+      if (!rest.includes("$")) {
+        // 同行无闭合 $：进入多行 mathFlow 块
+        mathFenceLength = openDollars;
+        continue;
+      }
+      // 单行 $$x$$ 自闭合块直接跳过本行；形如 $$1+1=2$$。 的段落行同样无容器围栏
       continue;
     }
 
     const close = CLOSE_FENCE_RE.exec(line);
     if (close !== null) {
       const colons = close[1]?.length ?? 3;
-      // 自栈底起第一个开栏冒号数 ≤ N 的容器被闭合，其内部嵌套容器随之隐式闭合
       const matched = stack.findIndex(
         (container) => container.colons <= colons,
       );
@@ -131,7 +142,6 @@ export function lintUnclosedContainers(lines: readonly string[]): LintIssue[] {
   });
 }
 
-/** frontmatter 占用的行数（首行是 --- 围栏时，跳到结束围栏之后；否则 0） */
 function skipFrontmatter(lines: readonly string[]): number {
   if ((lines[0] ?? "").trimEnd() !== "---") return 0;
   for (let index = 1; index < lines.length; index += 1) {
@@ -165,7 +175,6 @@ export function lintMisplacedContainerFences(
           issues.push(misplacedFence(line, match[1].length + 1, "表格"));
         }
       } else if (node.type === "text" && inList) {
-        // 一个文本节点可以包含连续几行围栏，位置以 Markdown 原文为准。
         for (
           let line = position.start.line;
           line <= position.end.line;

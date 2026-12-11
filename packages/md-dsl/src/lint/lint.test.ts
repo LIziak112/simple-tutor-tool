@@ -1300,3 +1300,58 @@ it("列表里的表格吞掉围栏时，只在原位报一条表格错误", () =
     },
   ]);
 });
+
+describe("PR-6 回归：lesson 自动补 id 查重与假数学块未闭合围栏", () => {
+  it("kind: lesson 首题无 id + 后两题同 id=dup 必报 DUPLICATE_QUESTION_ID", () => {
+    const markdown = md([
+      "---",
+      "kind: lesson",
+      "unit: 讲练单元",
+      "---",
+      "",
+      "# 第1讲 有理数",
+      "",
+      "::::question{type=judge}",
+      "第一题无显式 id。[[正确]]",
+      "::::",
+      "",
+      "::::question{type=judge id=dup}",
+      "第二题显式 dup。[[正确]]",
+      "::::",
+      "",
+      "::::question{type=judge id=dup}",
+      "第三题重复 dup。[[错误]]",
+      "::::",
+    ]);
+    const { issues } = lintDocument(markdown);
+    const dupIssues = issues.filter((i) => i.code === "DUPLICATE_QUESTION_ID");
+    expect(dupIssues).toHaveLength(1);
+    expect(dupIssues[0]).toMatchObject({
+      level: "error",
+      code: "DUPLICATE_QUESTION_ID",
+      line: 16,
+    });
+    expect(dupIssues[0]?.message).toContain("dup");
+    expect(dupIssues[0]?.message).toContain("12");
+  });
+
+  it("$$1+1=2$$。 后未闭合 ::::question 必报 UNCLOSED_CONTAINER 且解析不截断末行", () => {
+    const markdown = md([
+      "---",
+      "kind: practice",
+      "unit: 练习",
+      "---",
+      "",
+      "$$1+1=2$$。",
+      "",
+      "::::question{type=judge}",
+      "第一行题干",
+      "末行正文不截断 [[正确]]",
+    ]);
+    const result = lintDocument(markdown);
+    expect(codes(result.issues)).toContain("UNCLOSED_CONTAINER");
+    expect(result.parsed.units[0]?.questions[0]?.stemMd).toBe(
+      "第一行题干\n末行正文不截断 [[正确]]",
+    );
+  });
+});

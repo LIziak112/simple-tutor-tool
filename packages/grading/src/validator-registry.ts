@@ -62,9 +62,18 @@ export function assertValidatorCoverage(): void {
   }
 }
 
-// ---------- 七个内置校验器（自 grade.ts 迁入，判分算法一行未动） ----------
-// 签名扩展为可缺省 answer：原 grade 的 unansweredCorrect 未作答分派吸收进
-// 各校验器（客观题 false，fill/手写 null），grade 不再单独分派。
+// ---------- 内置校验器 ----------
+
+function isValidOptionIndex(
+  idx: number,
+  optionCount: number | undefined,
+): boolean {
+  return (
+    Number.isInteger(idx) &&
+    idx >= 0 &&
+    (optionCount === undefined || idx < optionCount)
+  );
+}
 
 /** 判断题：学生答案归一化为布尔（旧版 judgeOf 写法全集；无法识别返回 null） */
 function judgeValueOf(value: boolean | string): boolean | null {
@@ -79,50 +88,44 @@ function gradeJudge(
   question: Question,
   answer?: StudentAnswer,
 ): boolean | null {
-  if (answer === undefined) return false; // D1：未作答客观题判错（原 unansweredCorrect 迁入）
+  if (answer === undefined) return false;
   const answers = question.answers;
   if (answers?.kind !== "judge" || answer.kind !== "judge") return null;
   const picked = judgeValueOf(answer.value);
-  if (picked === null) return null; // 写法无法归一化 → 待批
+  if (picked === null) return null;
   return picked === answers.value;
 }
 
-/** 单选题校验器：下标比较；越界（相对 options 数量）判 false 而非异常；未作答 → false（D1） */
+/** 单选题校验器：下标严格要求非负整数且在 options 范围内；越界或非法判 false；未作答 → false（D1） */
 function gradeChoice(
   question: Question,
   answer?: StudentAnswer,
 ): boolean | null {
-  if (answer === undefined) return false; // D1：未作答客观题判错
+  if (answer === undefined) return false;
   const answers = question.answers;
   if (answers?.kind !== "choice" || answer.kind !== "choice") return null;
   const optionCount = question.options?.length;
-  if (optionCount !== undefined && answer.index >= optionCount) return false; // 索引越界
+  if (!isValidOptionIndex(answer.index, optionCount)) return false;
   return answer.index === answers.index;
 }
 
 /**
- * 多选题校验器：全对才 true（§5.6）；空选=未作答判 false（D1）、任一越界 false；
+ * 多选题校验器：全对才 true（§5.6）；空选=未作答判 false（D1）、任一非整数/负数/越界 false；
  * 未作答（answer 缺省）→ false（D1）。
- * TODO(T2.6+ 需要时)：部分得分配置位——漏选/多选按比例给分，本任务先保持全对制，
- * 预留 question 级 scoring 配置（partialCredit: "none" | "proportional"）接入点。
  */
 function gradeMulti(
   question: Question,
   answer?: StudentAnswer,
 ): boolean | null {
-  if (answer === undefined) return false; // D1：未作答客观题判错
+  if (answer === undefined) return false;
   const answers = question.answers;
   if (answers?.kind !== "multi" || answer.kind !== "multi") return null;
-  if (answer.indexes.length === 0) return false; // D1：空选 = 未作答 → 判错（学生选后又全部取消即落此态）
+  if (answer.indexes.length === 0) return false;
   const optionCount = question.options?.length;
-  if (
-    optionCount !== undefined &&
-    answer.indexes.some((i) => i >= optionCount)
-  ) {
-    return false; // 任一越界 → false
+  if (answer.indexes.some((idx) => !isValidOptionIndex(idx, optionCount))) {
+    return false;
   }
   const expected = new Set(answers.indexes);
-  // 集合相等：长度一致且学生所选项全部在正确集合内（学生答案无去重要求，按集合语义）
   const picked = new Set(answer.indexes);
   if (picked.size !== expected.size) return false;
   for (const index of picked) {
@@ -132,25 +135,17 @@ function gradeMulti(
 }
 
 /**
- * 填空题校验器：恒返回 null——fill 全人工批改（2026-10-02 产品决策，
- * 等价形式长尾误判风险的完整理由单点见 grade.ts 路由第 2 步）。
- * T7.5 起 fill 的 validation.shape=rubric，grade 在路由层即短路返回 null，
- * 本校验器经 grade 不可达——照常登记以维持「契约表引用全部有服务端实现」
- * 的完备性一致（两路同 null）。
+ * 填空题校验器：恒返回 null——fill 全人工批改（2026-10-02 产品决策）。
  */
 function gradeFill(
   _question: Question,
   _answer?: StudentAnswer,
 ): boolean | null {
-  return null; // 2026-10-02：fill 全人工批改，待批队列/scoreAuto/状态机天然支持 null 路径
+  return null;
 }
 
 /**
- * 新题型校验器（TT-05a 域②，决策记录 §5.7.1/D12）：response/matching/
- * ordering 恒 null——新作答停止自动匹配（§5.6），有参考答案且公布后默认
- * 对照自评、无参考答案教师处理。shape=rubric 使 grade 在路由第 2 步即短路
- * null，本校验器经 grade 不可达；照常登记以维持完备性一致（gradeFill 同款
- * 先例——不添加虚假 exact、不造不可达判分器）。
+ * 新题型校验器（TT-05a 域②，决策记录 §5.7.1/D12）：response/matching/ordering 恒 null。
  */
 function gradeNewKindAlwaysNull(
   _question: Question,
@@ -160,25 +155,21 @@ function gradeNewKindAlwaysNull(
 }
 
 /**
- * 手写题（solve/apply/find-error）校验器：三题型共享同一实现（清单要求，
- * 不复制算法）；有最终答案且题目给了 :::answer 才自动判，否则 null 待批。
- * 未作答（answer 缺省，含只写笔迹未填最终答案）→ null。
+ * 手写题（solve/apply/find-error）校验器：三题型共享同一实现；
+ * 有最终答案且题目给了 :::answer 才自动判，否则 null 待批。
  */
 function gradeHandwritten(
   question: Question,
   answer?: StudentAnswer,
 ): boolean | null {
-  if (answer === undefined) return null; // 未作答（含只写笔迹）→ 待批（原 unansweredCorrect 迁入）
+  if (answer === undefined) return null;
   const answers = question.answers;
   if (answers?.kind !== "final" || answer.kind !== "final") return null;
   const finalAnswer = answer.finalAnswer.trim();
-  if (finalAnswer.length === 0) return null; // 未填最终答案（只写笔迹）→ 待批（验收项）
+  if (finalAnswer.length === 0) return null;
   return equivalent(finalAnswer, answers.answer);
 }
 
-// 内置登记：validatorId 与契约题型表同名（judge/choice/multi/fill/solve/
-// apply/find-error + TT-05a response/matching/ordering）；字面量书写，与契约
-// 的漂移由测试的集合相等断言拦截。
 registerValidator("judge", gradeJudge);
 registerValidator("choice", gradeChoice);
 registerValidator("multi", gradeMulti);

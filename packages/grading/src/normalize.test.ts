@@ -2,11 +2,10 @@ import { describe, expect, it } from "vitest";
 import { judgeOf, normalize } from "./normalize";
 
 /**
- * 行为基线：旧版契约 docs/01_任务安排与契约.md §5 与旧版前端实现
- * （public/js/app.js normalize/judgeOf，b4ee184），逐条规则正反例对齐。
+ * 行为基线：旧版契约 docs/01_任务安排与契约.md §5 与 LaTeX 控制序列安全归一化。
  */
 
-describe("normalize：归一化规则（旧版 §5 逐条）", () => {
+describe("normalize：归一化规则", () => {
   describe("NFKC 规格化", () => {
     it("全角字母数字转半角", () => {
       expect(normalize("ＡＢ１２３")).toBe("AB123");
@@ -25,7 +24,7 @@ describe("normalize：归一化规则（旧版 §5 逐条）", () => {
     });
   });
 
-  describe("去掉全部空白", () => {
+  describe("去掉全部空白与 LaTeX 细空格", () => {
     it("空格/制表/换行/回车全去", () => {
       expect(normalize("1 2\t3\n4\r5")).toBe("12345");
     });
@@ -35,15 +34,29 @@ describe("normalize：归一化规则（旧版 §5 逐条）", () => {
     it("纯空白输入得到空串", () => {
       expect(normalize("  \t \n ")).toBe("");
     });
+    it("LaTeX 细空格 \\, \\; \\: \\! 移除，已转义 \\\\, 保留双反斜杠与逗号", () => {
+      expect(normalize("a\\,b\\;c\\:d\\!e")).toBe("abcde");
+      expect(normalize("1\\,000")).toBe("1000");
+      expect(normalize("a\\\\,b")).toBe("a\\\\,b");
+    });
     it("反例：去空白不吞非空白字符，剩余字符原样拼接", () => {
       expect(normalize("x = 1")).toBe("x=1");
       expect(normalize("a b")).toBe("ab");
     });
   });
 
-  describe("形近负号统一为半角 -（验收：负号变体）", () => {
-    // ﹣ U+FE63 / － U+FF0D / – U+2013 / — U+2014 / − U+2212
-    it.each(["﹣5", "－5", "–5", "—5", "−5"])("%s 统一为 -5", (input) => {
+  describe("形近负号与连字符统一为半角 -", () => {
+    // U+2010 ‐ / U+2011 ‑ / U+2012 ‒ / U+2013 – / U+2014 — / U+2212 − / U+FE63 ﹣ / U+FF0D －
+    it.each([
+      "\u20105",
+      "\u20115",
+      "\u20125",
+      "–5",
+      "—5",
+      "−5",
+      "﹣5",
+      "－5",
+    ])("%s 统一为 -5", (input) => {
       expect(normalize(input)).toBe("-5");
     });
     it("负号变体出现在公式中间同样替换", () => {
@@ -55,15 +68,29 @@ describe("normalize：归一化规则（旧版 §5 逐条）", () => {
     });
   });
 
-  describe("去掉 $ 与 \\left \\right", () => {
+  describe("去掉 $、成对 \\(...\\)/\\[...\\] 与具备词边界的 \\left/\\right", () => {
     it("首尾 $ 定界符移除", () => {
       expect(normalize("$\\frac{1}{2}$")).toBe("\\frac{1}{2}");
     });
     it("行内多个 $ 全部移除", () => {
       expect(normalize("$a$ 和 $b$")).toBe("a和b");
     });
+    it("成对 \\(...\\) 与 \\[...\\] 定界符剥除，未配对或跨型失配保留原样", () => {
+      expect(normalize("\\( \\frac{1}{2} \\)")).toBe("\\frac{1}{2}");
+      expect(normalize("\\[ \\left(-3\\right)+7 \\]")).toBe("(-3)+7");
+      expect(normalize("\\(a\\) 和 \\(b\\)")).toBe("a和b");
+      expect(normalize("\\(1+2")).toBe("\\(1+2");
+      expect(normalize("\\(1+2\\]")).toBe("\\(1+2\\]");
+    });
     it("\\left \\right 移除但括号保留", () => {
       expect(normalize("\\left(1+2\\right)\\times 3")).toBe("(1+2)\\times3");
+    });
+    it("保护 \\leftarrow / \\rightarrow / \\leftrightarrow / \\leftharpoonup 等控制序列不被误剥", () => {
+      expect(normalize("A\\leftarrow B")).toBe("A\\leftarrowB");
+      expect(normalize("A\\rightarrow B")).toBe("A\\rightarrowB");
+      expect(normalize("A\\leftarrow B")).not.toBe(normalize("A\\rightarrow B"));
+      expect(normalize("A\\leftrightarrow B")).toBe("A\\leftrightarrowB");
+      expect(normalize("A\\leftharpoonup B")).toBe("A\\leftharpoonupB");
     });
     it("反例：不含这些标记的字符串不动", () => {
       expect(normalize("(1+2)")).toBe("(1+2)");
@@ -90,15 +117,15 @@ describe("normalize：归一化规则（旧版 §5 逐条）", () => {
   });
 });
 
-describe("judgeOf：判断题写法归一化（旧版 §5 全集）", () => {
-  it("正确集：{正确,对,√,✔,T,TRUE,是} → '正确'", () => {
-    for (const text of ["正确", "对", "√", "✔", "T", "TRUE", "是"]) {
+describe("judgeOf：判断题写法归一化", () => {
+  it("正确集：{正确,对,√,✓,✔,T,TRUE,是} → '正确'", () => {
+    for (const text of ["正确", "对", "√", "✓", "✔", "T", "TRUE", "是"]) {
       expect(judgeOf(text)).toBe("正确");
     }
   });
 
-  it("错误集：{错误,错,×,✘,F,FALSE,否} → '错误'", () => {
-    for (const text of ["错误", "错", "×", "✘", "F", "FALSE", "否"]) {
+  it("错误集：{错误,错,×,✗,✘,F,FALSE,否} → '错误'", () => {
+    for (const text of ["错误", "错", "×", "✗", "✘", "F", "FALSE", "否"]) {
       expect(judgeOf(text)).toBe("错误");
     }
   });
@@ -110,9 +137,11 @@ describe("judgeOf：判断题写法归一化（旧版 §5 全集）", () => {
     expect(judgeOf("ｆ")).toBe("错误");
   });
 
-  it("写法两侧的空白与 $ 定界被归一化忽略", () => {
+  it("写法两侧的空白与 $ / \\(...\\) 定界被归一化忽略", () => {
     expect(judgeOf(" 对 ")).toBe("正确");
     expect(judgeOf("$√$")).toBe("正确");
+    expect(judgeOf("\\(✓\\)")).toBe("正确");
+    expect(judgeOf("\\(✗\\)")).toBe("错误");
   });
 
   it("空串或无法识别的写法返回 null", () => {

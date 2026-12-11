@@ -28120,10 +28120,11 @@ var adminSettingsOkSchema = apiOkExtend2(adminSettingsDataSchema);
 var adminOverviewOkSchema = apiOkExtend2(adminOverviewDataSchema);
 
 // packages/contract/src/grading.ts
+var STUDENT_ANSWER_MAX_CHARS = 4096;
 var judgeStudentAnswerSchema = external_exports.object({
   kind: external_exports.literal("judge"),
   /** 布尔为标准形态；字符串接受旧版判断题写法，判分时经 judgeOf 归一化 */
-  value: external_exports.union([external_exports.boolean(), external_exports.string()])
+  value: external_exports.union([external_exports.boolean(), external_exports.string().max(STUDENT_ANSWER_MAX_CHARS)])
 });
 var choiceStudentAnswerSchema = external_exports.object({
   kind: external_exports.literal("choice"),
@@ -28132,18 +28133,21 @@ var choiceStudentAnswerSchema = external_exports.object({
 });
 var multiStudentAnswerSchema = external_exports.object({
   kind: external_exports.literal("multi"),
-  /** 所选下标集合（无序）；空数组=未选任何项（D1：判分按未作答 → false） */
-  indexes: external_exports.array(external_exports.number().int().min(0))
+  /** 所选下标集合（无序、无重复）；空数组=未选任何项（D1：判分按未作答 → false） */
+  indexes: external_exports.array(external_exports.number().int().min(0)).refine(
+    (items) => new Set(items).size === items.length,
+    "多选答案下标不能重复"
+  )
 });
 var fillStudentAnswerSchema = external_exports.object({
   kind: external_exports.literal("fill"),
   /** 按空序的每空作答，与 fillAnswersSchema.blanks 一一对应；元素允许空串 */
-  values: external_exports.array(external_exports.string())
+  values: external_exports.array(external_exports.string().max(STUDENT_ANSWER_MAX_CHARS))
 });
 var handwrittenStudentAnswerSchema = external_exports.object({
   kind: external_exports.literal("final"),
   /** 手写题"最终答案"文本；空串=未填（判 null 进待批队列——含只写笔迹未填的情形） */
-  finalAnswer: external_exports.string()
+  finalAnswer: external_exports.string().max(STUDENT_ANSWER_MAX_CHARS)
 });
 var RESPONSE_TITLE_MAX_CHARS = 200;
 var RESPONSE_BODY_MAX_CHARS = 5e4;
@@ -28158,7 +28162,10 @@ var matchingStudentAnswerSchema = external_exports.object({
 });
 var orderingStudentAnswerSchema = external_exports.object({
   kind: external_exports.literal("ordering"),
-  sequence: external_exports.array(external_exports.string().min(1))
+  sequence: external_exports.array(external_exports.string().min(1)).refine(
+    (items) => new Set(items).size === items.length,
+    "排序答案序列不能包含重复项"
+  )
 });
 var studentAnswerSchema = external_exports.discriminatedUnion("kind", [
   judgeStudentAnswerSchema,
@@ -28441,6 +28448,7 @@ var aiPolicyErrorCodeSchema = external_exports.enum([
 
 // packages/contract/src/student-ai.ts
 var AI_QUESTION_MAX_CHARS = 2e3;
+var AI_MATERIAL_MAX_COUNT = 12;
 var AI_MATERIAL_PNG_MAX_BYTES = 2 * 1024 * 1024;
 var AI_MATERIAL_TOTAL_MAX_BYTES = 8 * 1024 * 1024;
 var AI_BATCH_MAX_QUESTIONS = 30;
@@ -32903,15 +32911,15 @@ var courseOrderSchema = external_exports.number().int().nonnegative();
 var courseCreateRequestSchema = external_exports.object({
   examType: external_exports.string().trim().max(80).nullable().optional(),
   reviewTemplateId: reviewTemplateIdSchema.nullable().optional(),
-  title: external_exports.string().trim().min(1, "课程名不能为空"),
+  title: external_exports.string().trim().min(1, "课程名不能为空").max(120, "课程名最多 120 个字符"),
   order: courseOrderSchema.optional(),
   description: external_exports.string().trim().max(500, "课程简介最多 500 个字符").optional()
 });
 var courseUpdateRequestSchema = external_exports.object({
   examType: external_exports.string().trim().max(80).nullable().optional(),
   reviewTemplateId: reviewTemplateIdSchema.nullable().optional(),
-  title: external_exports.string().trim().min(1, "课程名不能为空").optional(),
-  name: external_exports.string().trim().min(1, "课程名不能为空").optional(),
+  title: external_exports.string().trim().min(1, "课程名不能为空").max(120, "课程名最多 120 个字符").optional(),
+  name: external_exports.string().trim().min(1, "课程名不能为空").max(120, "课程名最多 120 个字符").optional(),
   description: external_exports.string().trim().max(500, "课程简介最多 500 个字符").nullable().optional(),
   archived: external_exports.boolean().optional(),
   order: courseOrderSchema.optional()
@@ -34858,8 +34866,8 @@ var studentSummarySchema = external_exports.object({
   passwordEnabled: external_exports.boolean(),
   /** 是否已设置过密码（重置密码 / 自助改密的判断依据；与 passwordEnabled 独立） */
   hasPassword: external_exports.boolean(),
-  /** 当前专属链接令牌（教师复制 `${origin}/s/${linkToken}` 用；重置后立即更换） */
-  linkToken: external_exports.string().min(1),
+  /** 当前可复制的专属链接令牌明文；历史记录未存可逆密文或密钥变更后为 null（需重置链接生成，服务端绝不返回伪造占位串） */
+  linkToken: external_exports.string().min(1).nullable(),
   /** 备注；未填为 null */
   note: external_exports.string().nullable(),
   /** 是否已归档（archivedAt 非空） */
@@ -35162,6 +35170,7 @@ var studentCorrectionNoteSchema = external_exports.object({
 });
 var studentQuestionReviewFactSchema = external_exports.object({
   nodeId: external_exports.string().min(1),
+  questionKey: external_exports.string().min(1).optional(),
   questionNo: external_exports.number().int().positive(),
   stemMd: external_exports.string(),
   studentFlag: studentFlagSchema.nullable(),
@@ -35408,6 +35417,17 @@ var aiQueueSummaryDataSchema = external_exports.object({
   pendingCount: external_exports.number().int().min(0),
   processingCount: external_exports.number().int().min(0),
   unreadReplyCount: external_exports.number().int().min(0)
+}).strict();
+var aiMaterialBatchUploadItemSchema = external_exports.object({
+  kind: aiMaterialKindSchema,
+  pageIndex: external_exports.number().int().min(0).max(11),
+  pixelWidth: external_exports.number().int().positive(),
+  pixelHeight: external_exports.number().int().positive(),
+  pngBase64: external_exports.string().min(1)
+}).strict();
+var aiMaterialBatchUploadRequestSchema = external_exports.object({
+  items: external_exports.array(aiMaterialBatchUploadItemSchema).max(AI_MATERIAL_MAX_COUNT),
+  finalize: external_exports.literal(true)
 }).strict();
 var aiMaterialUploadReceiptDataSchema = external_exports.object({
   materials: external_exports.array(aiTaskMaterialSchema),
@@ -36003,6 +36023,7 @@ var teacherAttemptInkSchema = external_exports.object({
   documentUrl: external_exports.string().optional()
 });
 var teacherAttemptDetailQuestionSchema = reviewEvidenceMetadataSchema.pick({ hasScratch: true, materialIds: true, memoSequences: true }).extend({
+  hasAiHelp: external_exports.boolean().optional(),
   rubricReview: rubricReviewSchema.nullable().optional(),
   settlementSeq: external_exports.number().int().positive().nullable().optional(),
   /** 题目 id（来自 DSL） */
@@ -36422,6 +36443,7 @@ var studentAttemptContextSchema = studentRecordRowSchema.extend({
   questionFacts: external_exports.array(external_exports.object({
     nodeId: external_exports.string(),
     questionId: external_exports.string(),
+    questionKey: external_exports.string().min(1).optional(),
     questionRevisionId: external_exports.string(),
     studentFlag: studentFlagSchema.nullable(),
     changeCount: external_exports.number().int().nonnegative().nullable(),
@@ -51145,15 +51167,31 @@ var processor = unified().use(remarkParse).use(remarkFrontmatter, ["yaml"]).use(
 var FALLBACK_UNIT_ID = "unit";
 var FALLBACK_UNIT_TITLE = "未命名单元";
 var QUESTION_FENCE_RE = /^(\s*:+question(?:\[[^\]]*\])?)(\{.*\})?(\s*)$/;
+function quoteDirectiveValue(value2) {
+  if (/[\r\n]/.test(value2)) return void 0;
+  if (!value2.includes('"')) return `"${value2}"`;
+  if (!value2.includes("'")) return `'${value2}'`;
+  return void 0;
+}
 function sliceLines(lines, startLine, endLine) {
   const from = Math.max(1, startLine);
   const to = Math.min(endLine, lines.length);
   if (to < from) return "";
   return lines.slice(from - 1, to).join("\n");
 }
-function sliceInnerLines(node3, lines) {
+function innerEndLine(node3, lines) {
   const [start, end] = lineRange(node3);
-  const rows = sliceLines(lines, start + 1, end - 1).split("\n");
+  if (end <= start) return start;
+  const openColons = /^ *(:+)/.exec(lines[start - 1] ?? "")?.[1]?.length ?? 3;
+  const closeMatch = /^ *(:{3,})[ \t]*$/.exec(lines[end - 1] ?? "");
+  const hasClosingFence = closeMatch !== null && (closeMatch[1]?.length ?? 0) >= openColons;
+  return hasClosingFence ? end - 1 : end;
+}
+function sliceInnerLines(node3, lines) {
+  const [start] = lineRange(node3);
+  const innerEnd = innerEndLine(node3, lines);
+  if (innerEnd < start + 1) return "";
+  const rows = sliceLines(lines, start + 1, innerEnd).split("\n");
   return trimBlankEdges(rows).join("\n");
 }
 function sliceRangeExcluding(lines, startLine, endLine, excluded) {
@@ -51308,6 +51346,197 @@ function extractFrontmatter(node3, issues) {
     }
   }
   return void 0;
+}
+
+// packages/md-dsl/src/v2/stem-markers.ts
+var BARRIER_NODE_TYPES = /* @__PURE__ */ new Set([
+  "math",
+  "inlineMath",
+  "code",
+  "inlineCode",
+  "html"
+]);
+var PHRASING_ROOT_TYPES = /* @__PURE__ */ new Set([
+  "paragraph",
+  "heading",
+  "tableCell",
+  "leafDirective"
+]);
+var RAW_BRACKET_TOKEN_RE = /\\([[\]])|\\[\\&]|([[\]])|&(?:#0*91|#[xX]0*5[bB]|lbrack|lsqb);|&(?:#0*93|#[xX]0*5[dD]|rbrack|rsqb);/g;
+var OPEN_BRACKET_ENTITY_RE = /^&(?:#0*91|#[xX]0*5[bB]|lbrack|lsqb);$/;
+function lineColAtOffset(text5, offset, baseLine, baseColumn) {
+  let newlines = 0;
+  let lastNewline = -1;
+  for (let i = 0; i < offset; i += 1) {
+    if (text5.charCodeAt(i) === 10) {
+      newlines += 1;
+      lastNewline = i;
+    }
+  }
+  return {
+    line: baseLine + newlines,
+    column: lastNewline === -1 ? baseColumn + offset : offset - lastNewline
+  };
+}
+function extractRawBracketSpans(raw, nodeStartOffset, baseLine, baseColumn) {
+  const out = [];
+  for (const match of raw.matchAll(RAW_BRACKET_TOKEN_RE)) {
+    const token = match[0];
+    if (token === "\\\\" || token === "\\&") continue;
+    const relStart = match.index ?? 0;
+    const ch = token.endsWith("[") || OPEN_BRACKET_ENTITY_RE.test(token) ? "[" : "]";
+    const { line, column } = lineColAtOffset(raw, relStart, baseLine, baseColumn);
+    out.push({
+      ch,
+      line,
+      column,
+      rawStart: nodeStartOffset + relStart,
+      rawEnd: nodeStartOffset + relStart + token.length
+    });
+  }
+  return out;
+}
+function appendTextToRun(run, node3, source) {
+  const value2 = node3.value;
+  const decodedOffsetBase = run.decoded.length;
+  run.decoded += value2;
+  if (!value2.includes("[") && !value2.includes("]")) return;
+  const baseLine = node3.position?.start.line ?? 1;
+  const baseColumn = node3.position?.start.column ?? 1;
+  const startOff = node3.position?.start.offset;
+  const endOff = node3.position?.end.offset;
+  const decodedIndices = [];
+  for (let i = 0; i < value2.length; i += 1) {
+    const c = value2[i];
+    if (c === "[" || c === "]") {
+      decodedIndices.push({ idx: i, ch: c });
+    }
+  }
+  if (source !== void 0 && startOff !== void 0 && endOff !== void 0) {
+    const raw = source.slice(startOff, endOff);
+    const rawSpans = extractRawBracketSpans(raw, startOff, baseLine, baseColumn);
+    const aligned = rawSpans.length === decodedIndices.length && rawSpans.every((span, idx) => span.ch === decodedIndices[idx]?.ch);
+    if (aligned) {
+      for (let k = 0; k < decodedIndices.length; k += 1) {
+        const dec = decodedIndices[k];
+        const span = rawSpans[k];
+        if (dec !== void 0 && span !== void 0) {
+          run.brackets.set(decodedOffsetBase + dec.idx, span);
+        }
+      }
+      return;
+    }
+    for (const dec of decodedIndices) {
+      const { line, column } = lineColAtOffset(value2, dec.idx, baseLine, baseColumn);
+      run.brackets.set(decodedOffsetBase + dec.idx, {
+        ch: dec.ch,
+        line,
+        column,
+        rawStart: startOff,
+        rawEnd: endOff
+      });
+    }
+    return;
+  }
+  for (const dec of decodedIndices) {
+    const { line, column } = lineColAtOffset(value2, dec.idx, baseLine, baseColumn);
+    run.brackets.set(decodedOffsetBase + dec.idx, {
+      ch: dec.ch,
+      line,
+      column
+    });
+  }
+}
+function flushPhrasingRun(run, hits) {
+  const text5 = run.decoded;
+  if (text5.length >= 4) {
+    let cursor = 0;
+    while (cursor + 3 < text5.length) {
+      const open2 = text5.indexOf("[[", cursor);
+      if (open2 === -1) break;
+      let close2 = text5.indexOf("]]", open2 + 2);
+      if (close2 === -1) break;
+      while (text5[close2 + 2] === "]") {
+        close2 += 1;
+      }
+      const content3 = text5.slice(open2 + 2, close2);
+      const openLoc = run.brackets.get(open2);
+      const closeLoc = run.brackets.get(close2 + 1);
+      hits.push({
+        decodedRaw: `[[${content3}]]`,
+        content: content3,
+        line: openLoc?.line ?? 1,
+        column: openLoc?.column ?? 1,
+        ...openLoc?.rawStart !== void 0 && closeLoc?.rawEnd !== void 0 ? { rawStart: openLoc.rawStart, rawEnd: closeLoc.rawEnd } : {}
+      });
+      cursor = close2 + 2;
+    }
+  }
+  run.decoded = "";
+  run.brackets.clear();
+}
+function scanPhrasingRoot(phrasingRoot, source, hits) {
+  const run = { decoded: "", brackets: /* @__PURE__ */ new Map() };
+  const walkInline = (current) => {
+    if (BARRIER_NODE_TYPES.has(current.type)) {
+      flushPhrasingRun(run, hits);
+      return;
+    }
+    if (current.type === "text") {
+      appendTextToRun(run, current, source);
+      return;
+    }
+    const children = current.children;
+    if (children !== void 0) {
+      for (const child of children) {
+        walkInline(child);
+      }
+    }
+  };
+  walkInline(phrasingRoot);
+  flushPhrasingRun(run, hits);
+}
+function scanBlankMarkers(roots, options = {}) {
+  const hits = [];
+  const { source, skipContainerNames } = options;
+  for (const root2 of roots) {
+    visit2(root2, (current) => {
+      if (BARRIER_NODE_TYPES.has(current.type)) {
+        return SKIP;
+      }
+      if (skipContainerNames !== void 0 && current !== root2 && isContainer(current) && skipContainerNames.has(canonicalName(current))) {
+        return SKIP;
+      }
+      if (PHRASING_ROOT_TYPES.has(current.type)) {
+        scanPhrasingRoot(current, source, hits);
+        return SKIP;
+      }
+      return void 0;
+    });
+  }
+  return hits;
+}
+function isTaskListItem(node3) {
+  return node3.type === "listItem" && typeof node3.checked === "boolean";
+}
+function findOptionTaskList(topLevelNodes) {
+  const candidates2 = [];
+  for (const node3 of topLevelNodes) {
+    if (node3.type !== "list") continue;
+    const list3 = node3;
+    if (list3.children.length > 0 && list3.children.every(isTaskListItem)) {
+      candidates2.push(list3);
+    }
+  }
+  if (candidates2.length === 0) return void 0;
+  if (candidates2.length === 1) return candidates2[0];
+  for (let i = candidates2.length - 1; i >= 0; i -= 1) {
+    const candidate = candidates2[i];
+    if (candidate !== void 0 && candidate.children.some((item) => item.checked === true)) {
+      return candidate;
+    }
+  }
+  return candidates2[candidates2.length - 1];
 }
 
 // packages/md-dsl/src/v2/materials.ts
@@ -51472,13 +51701,14 @@ function extractMaterial(node3, ctx) {
   };
 }
 function lintMaterialAnswers(node3, _lines, issues) {
+  const answerDirectiveNames = /* @__PURE__ */ new Set(["answer", "solution", "hint"]);
   visit2(node3, (current) => {
     if (current.type === "math" || current.type === "inlineMath" || current.type === "code" || current.type === "inlineCode") {
       return SKIP;
     }
     if (isContainer(current)) {
       const name = canonicalName(current);
-      if (name === "answer" || name === "solution" || name === "hint") {
+      if (answerDirectiveNames.has(name)) {
         const line = current.position?.start.line ?? 1;
         issues.push(
           makeIssue(
@@ -51492,24 +51722,22 @@ function lintMaterialAnswers(node3, _lines, issues) {
         return SKIP;
       }
     }
-    if (current.type === "text") {
-      const text5 = current;
-      const baseLine = text5.position?.start.line ?? 1;
-      const baseColumn = text5.position?.start.column ?? 1;
-      for (const match of text5.value.matchAll(/\[\[([^[\]]+?)\]\]/g)) {
-        issues.push(
-          makeIssue(
-            "error",
-            baseLine,
-            baseColumn + (match.index ?? 0),
-            "MATERIAL_CONTAINS_ANSWER",
-            `材料正文含填空标记 ${match[0]}：[[…]] 携带参考答案，属教师侧内容；材料是学生共享内容，请把答案移进对应题目的题干`
-          )
-        );
-      }
-    }
-    return;
+    return void 0;
   });
+  for (const hit of scanBlankMarkers([node3], {
+    skipContainerNames: answerDirectiveNames
+  })) {
+    if (hit.content.length === 0) continue;
+    issues.push(
+      makeIssue(
+        "error",
+        hit.line,
+        hit.column,
+        "MATERIAL_CONTAINS_ANSWER",
+        `材料正文含填空标记 ${hit.decodedRaw}：[[…]] 携带参考答案，属教师侧内容；材料是学生共享内容，请把答案移进对应题目的题干`
+      )
+    );
+  }
 }
 function extractGroup(node3, ctx) {
   const { lines, issues } = ctx;
@@ -51567,7 +51795,12 @@ function extractGroup(node3, ctx) {
     ...title2 !== void 0 ? { title: title2 } : {},
     ...label4 !== void 0 ? { label: label4 } : {},
     sourceMd: sliceLines(lines, start, end),
-    introMd: sliceRangeExcluding(lines, start + 1, end - 1, excluded),
+    introMd: sliceRangeExcluding(
+      lines,
+      start + 1,
+      innerEndLine(node3, lines),
+      excluded
+    ),
     materialRefs,
     questionIds
   };
@@ -51604,8 +51837,6 @@ function collectSlots(node3, _lines, issues) {
         }
         slots.push({
           id,
-          // 槽位种类由第二遍引用绑定推导（§5.7.3：choice=完形空位、match=配对槽），
-          // 此处先落 text 占位；未绑定槽位由 SLOT_UNBOUND 报错，kind 不再细分
           slotKind: "text",
           order: slots.length
         });
@@ -51700,7 +51931,6 @@ function parseRubricBlock(body, questionType, line, column, issues) {
 }
 
 // packages/md-dsl/src/v2/question.ts
-var BLANK_MARKER_RE = /\[\[([^[\]]+?)\]\]/g;
 var TASK_MARKER_RE = /^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]\s*/;
 function isQuestionContainer(node3) {
   return isContainer(node3) && canonicalName(node3) === "question";
@@ -51799,7 +52029,7 @@ function extractQuestion(node3, ctx) {
   const stemMd = sliceRangeExcluding(
     lines,
     startLine + 1,
-    endLine - 1,
+    innerEndLine(node3, lines),
     excluded
   );
   const scan = scanStem(stemNodes, lines, issues);
@@ -51881,10 +52111,6 @@ function extractQuestion(node3, ctx) {
     stemMd,
     hints,
     sourceMd: sliceLines(lines, startLine, endLine),
-    // 解析期 id 注入**前**的显式性（契约可选字段）：lesson keep 模式随后把
-    // 缺省 id 注进 sourceMd/讲义正文，注入后的围栏看不出原本有无显式 id——
-    // 导入预览的缺省题号错位预警以此为准（注入后判定会漏报，PR#40 事故类别）。
-    // 仅随解析产物内存携带，不落库、不进作答快照（见契约字段注释）。
     idExplicit: explicitId !== void 0 && explicitId.length > 0
   };
   if (scan.taskItems.length > 0 && (attrs.type === "choice" || attrs.type === "multi")) {
@@ -51981,48 +52207,35 @@ function parseQuestionAttrs(raw, line, column, issues) {
 function scanStem(nodes, lines, issues) {
   const blanks = [];
   let judge;
-  const taskItems = [];
-  for (const node3 of nodes) {
-    visit2(node3, (current) => {
-      if (current.type === "math" || current.type === "inlineMath" || current.type === "code" || current.type === "inlineCode") {
-        return SKIP;
+  for (const hit of scanBlankMarkers(nodes)) {
+    const content3 = hit.content;
+    if (judge === void 0) {
+      const trimmed = content3.trim();
+      if (trimmed === "正确") judge = true;
+      else if (trimmed === "错误") judge = false;
+    }
+    const alternatives = content3.split("|").map((item) => item.trim()).filter((item) => item.length > 0);
+    if (alternatives.length === 0) {
+      if (content3.length > 0) {
+        issues.push(
+          makeIssue(
+            "error",
+            hit.line,
+            hit.column,
+            "INVALID_BLANK_MARKER",
+            `空的填空标记 ${hit.decodedRaw}：[[ ]] 内必须写参考答案（等价答案用 | 分隔）`
+          )
+        );
       }
-      if (isText(current)) {
-        const startLine = current.position?.start.line ?? 1;
-        const startColumn = current.position?.start.column ?? 1;
-        for (const match of current.value.matchAll(BLANK_MARKER_RE)) {
-          const content3 = match[1] ?? "";
-          if (judge === void 0) {
-            const trimmed = content3.trim();
-            if (trimmed === "正确") judge = true;
-            else if (trimmed === "错误") judge = false;
-          }
-          const alternatives = content3.split("|").map((item) => item.trim()).filter((item) => item.length > 0);
-          if (alternatives.length === 0) {
-            issues.push(
-              makeIssue(
-                "error",
-                startLine,
-                startColumn + (match.index ?? 0),
-                "INVALID_BLANK_MARKER",
-                `空的填空标记 ${match[0]}：[[ ]] 内必须写参考答案（等价答案用 | 分隔）`
-              )
-            );
-            continue;
-          }
-          blanks.push(alternatives);
-        }
-        return;
-      }
-      if (isListItem(current) && typeof current.checked === "boolean") {
-        taskItems.push({
-          checked: current.checked,
-          text: taskItemText(current, lines)
-        });
-      }
-      return;
-    });
+      continue;
+    }
+    blanks.push(alternatives);
   }
+  const optionList = findOptionTaskList(nodes);
+  const taskItems = (optionList?.children ?? []).filter(isTaskListItem).map((item) => ({
+    checked: item.checked === true,
+    text: taskItemText(item, lines)
+  }));
   return { blanks, judge, taskItems };
 }
 function taskItemText(item, lines) {
@@ -52030,9 +52243,6 @@ function taskItemText(item, lines) {
   const rows = sliceLines(lines, start, end).split("\n");
   const first = rows[0] ?? "";
   return [first.replace(TASK_MARKER_RE, ""), ...rows.slice(1)].join("\n").trim();
-}
-function isListItem(node3) {
-  return node3.type === "listItem";
 }
 var INLINE_REF_RE = /::ref\{([^{}]*)\}/g;
 function collectInlineRefs(nodes) {
@@ -52176,9 +52386,7 @@ function extractOrderingItems(nodes, questionId, lines, sequence) {
     return {
       id,
       text: sliceInnerLines(node3, lines),
-      // 固定项的锁定位置来自参考序列的声明位（对学生可见的既定位置提示）
       fixedPosition: parseBoolAttr(node3, "fixed") && position2 >= 0 ? position2 + 1 : null,
-      // 干扰项：不在参考序列即干扰项（显式声明优先；§5.4.1 解析推导）
       distractor: !!(parseBoolAttr(node3, "distractor") || position2 < 0)
     };
   });
@@ -52303,12 +52511,6 @@ function appendFenceAttr(fence4, key, quotedValue) {
   }
   const inner = attrs.slice(1, -1).trimEnd();
   return `${prefix}{${inner.length > 0 ? `${inner} ` : ""}${attr}}${trailing ?? ""}`;
-}
-function quoteDirectiveValue(value2) {
-  if (/[\r\n]/.test(value2)) return void 0;
-  if (!value2.includes('"')) return `"${value2}"`;
-  if (!value2.includes("'")) return `'${value2}'`;
-  return void 0;
 }
 function collectHeadings(children, segmentStart, segmentEnd) {
   const headings = [];
@@ -53505,41 +53707,55 @@ function attrKeys(schema) {
 // packages/md-dsl/src/lint/fences.ts
 var OPEN_FENCE_RE = /^ {0,3}(:{3,})([^ \t{:[]+)(?:\[[^\]]*\])?(?:\{.*\})?[ \t]*$/;
 var CLOSE_FENCE_RE = /^ {0,3}(:{3,})[ \t]*$/;
-var CODE_FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
+var CODE_FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+var MATH_FLOW_OPEN_RE = /^ {0,3}(\${2,})(.*)$/;
+var MATH_FLOW_CLOSE_RE = /^ {0,3}(\${2,})[ \t]*$/;
 var FRONTMATTER_FENCE_RE = /^(?:-{3}|\.{3})[ \t]*$/;
 function scanUnclosedContainers(lines) {
   const stack = [];
   let codeFence;
-  let inMathBlock = false;
+  let mathFenceLength;
   for (let index3 = skipFrontmatter(lines); index3 < lines.length; index3 += 1) {
     const line = lines[index3] ?? "";
     if (codeFence !== void 0) {
       const fence4 = CODE_FENCE_RE.exec(line);
       if (fence4 !== null) {
         const fenceText = fence4[1] ?? "";
-        const trailing = line.slice((fence4[0] ?? "").length).trim().length;
+        const trailing = (fence4[2] ?? "").trim().length;
         if (fenceText.startsWith(codeFence.marker) && fenceText.length >= codeFence.length && trailing === 0) {
           codeFence = void 0;
         }
       }
       continue;
     }
-    if (inMathBlock) {
-      if (/^\s*\$\$/.test(line)) inMathBlock = false;
+    if (mathFenceLength !== void 0) {
+      const closeMath = MATH_FLOW_CLOSE_RE.exec(line);
+      if (closeMath !== null && (closeMath[1]?.length ?? 0) >= mathFenceLength) {
+        mathFenceLength = void 0;
+      }
       continue;
     }
     const code3 = CODE_FENCE_RE.exec(line);
     if (code3 !== null) {
-      codeFence = {
-        marker: code3[1]?.[0] ?? "`",
-        length: code3[1]?.length ?? 3
-      };
-      continue;
+      const fenceText = code3[1] ?? "";
+      const marker = fenceText[0] ?? "`";
+      const info = code3[2] ?? "";
+      if (marker !== "`" || !info.includes("`")) {
+        codeFence = {
+          marker,
+          length: fenceText.length
+        };
+        continue;
+      }
     }
-    if (/^ {0,3}\$\$/.test(line)) {
-      const trimmed = line.trim();
-      const selfContained = trimmed.length >= 4 && trimmed.startsWith("$$") && trimmed.endsWith("$$");
-      if (!selfContained) inMathBlock = true;
+    const math2 = MATH_FLOW_OPEN_RE.exec(line);
+    if (math2 !== null) {
+      const openDollars = math2[1]?.length ?? 2;
+      const rest = (math2[2] ?? "").trim();
+      if (!rest.includes("$")) {
+        mathFenceLength = openDollars;
+        continue;
+      }
       continue;
     }
     const close2 = CLOSE_FENCE_RE.exec(line);
@@ -53742,10 +53958,18 @@ function lintPracticeRecommendation(tree, parsed) {
 }
 
 // packages/md-dsl/src/lint/questions.ts
-var MARKER_RE2 = /\[\[([^[\]]+?)\]\]/g;
 var JUDGE_VALUES = /* @__PURE__ */ new Set(["正确", "错误"]);
 var VALID_TYPES = new Set(questionTypeSchema.options);
-function lintQuestions(tree, lines, parsed, options) {
+var NON_STEM_CONTAINERS = /* @__PURE__ */ new Set([
+  "hint",
+  "answer",
+  "solution",
+  "variant",
+  "rubric",
+  "options",
+  "item"
+]);
+function lintQuestions(tree, _lines, parsed, options) {
   const issues = [];
   const keptQuestions = parsed.units.flatMap((unit) => unit.questions);
   const startNumber = Math.max(1, Math.floor(options.questionStartNumber ?? 1));
@@ -53756,15 +53980,20 @@ function lintQuestions(tree, lines, parsed, options) {
     if (!isQuestionContainer(child)) continue;
     const [startLine, endLine] = lineRange(child);
     lintOneQuestion(child, { ordinal, startLine, endLine, parsed, issues });
-    const sourceMd = sliceLines(lines, startLine, endLine);
-    const kept = keptQuestions[keptIndex];
-    if (kept !== void 0 && kept.sourceMd === sourceMd) {
+    const rawType = child.attributes?.type;
+    const isKeptByParser = typeof rawType === "string" && VALID_TYPES.has(rawType);
+    if (isKeptByParser) {
+      const kept = keptQuestions[keptIndex];
       keptIndex += 1;
-      const firstLine = idFirstLine.get(kept.id);
-      if (firstLine === void 0) {
-        idFirstLine.set(kept.id, startLine);
-      } else {
-        issues.push(reportDuplicateId(kept.id, ordinal, startLine, firstLine));
+      if (kept !== void 0) {
+        const firstLine = idFirstLine.get(kept.id);
+        if (firstLine === void 0) {
+          idFirstLine.set(kept.id, startLine);
+        } else {
+          issues.push(
+            reportDuplicateId(kept.id, ordinal, startLine, firstLine)
+          );
+        }
       }
     }
     ordinal += 1;
@@ -53910,54 +54139,20 @@ function reportDuplicateId(id, ordinal, line, firstLine) {
   };
 }
 function scanStem2(questionNode) {
-  const markers2 = [];
-  const taskItems = [];
-  visit2(questionNode, (current) => {
-    if (current.type === "math" || current.type === "inlineMath" || current.type === "code" || current.type === "inlineCode") {
-      return SKIP;
-    }
-    if (current.type === "containerDirective") {
-      const name = canonicalName(current);
-      if (name === "hint" || name === "answer" || name === "solution") {
-        return SKIP;
-      }
-    }
-    if (current.type === "text") {
-      collectMarkers(current, markers2);
-    }
-    const checked = current.checked;
-    if (current.type === "listItem" && typeof checked === "boolean") {
-      taskItems.push({
-        checked,
-        line: current.position?.start.line ?? 1
-      });
-    }
-    return;
-  });
+  const markers2 = scanBlankMarkers([questionNode], {
+    skipContainerNames: NON_STEM_CONTAINERS
+  }).filter((hit) => hit.content.length > 0).map((hit) => ({
+    raw: hit.decodedRaw,
+    content: hit.content,
+    line: hit.line,
+    column: hit.column
+  }));
+  const optionList = findOptionTaskList(questionNode.children);
+  const taskItems = (optionList?.children ?? []).filter(isTaskListItem).map((item) => ({
+    checked: item.checked === true,
+    line: item.position?.start.line ?? 1
+  }));
   return { markers: markers2, taskItems };
-}
-function collectMarkers(node3, markers2) {
-  const baseLine = node3.position?.start.line ?? 1;
-  const baseColumn = node3.position?.start.column ?? 1;
-  for (const match of node3.value.matchAll(MARKER_RE2)) {
-    const index3 = match.index ?? 0;
-    const before = node3.value.slice(0, index3);
-    const newlineCount = countChar(before, "\n");
-    const lastNewline = before.lastIndexOf("\n");
-    markers2.push({
-      raw: match[0],
-      content: match[1] ?? "",
-      line: baseLine + newlineCount,
-      column: lastNewline === -1 ? baseColumn + index3 : index3 - lastNewline
-    });
-  }
-}
-function countChar(text5, target) {
-  let count = 0;
-  for (const char of text5) {
-    if (char === target) count += 1;
-  }
-  return count;
 }
 
 // packages/md-dsl/src/lint/raw-html.ts

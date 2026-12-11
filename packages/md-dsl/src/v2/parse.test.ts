@@ -1,3 +1,4 @@
+import { withQuestionId } from "./question.ts";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
@@ -1107,5 +1108,58 @@ describe("frontmatter practice 推荐贯通（M5-D1）", () => {
     expect(issue).toBeDefined();
     expect(issue?.level).toBe("error");
     expect(issue?.message).toContain("practice.layout");
+  });
+});
+
+describe("解析与往返保真回归", () => {
+  it("withQuestionId 对含反斜杠或双引号的 id 使用安全引号，重解析往返不倍增反斜杠", () => {
+    const rawQuestion = [
+      "::::question{type=judge}",
+      "题干 [[正确]]",
+      "::::",
+    ].join("\n");
+    const injectedBackslash = withQuestionId(rawQuestion, "u1\\q1");
+    expect(injectedBackslash).toContain('id="u1\\q1"');
+    expect(injectedBackslash).not.toContain('id="u1\\\\q1"');
+
+    const doc = [
+      "---",
+      "kind: practice",
+      "unit: u1",
+      "---",
+      "",
+      injectedBackslash,
+    ].join("\n");
+    expect(parseDocument(doc).units[0]?.questions[0]?.id).toBe("u1\\q1");
+
+    const injectedQuote = withQuestionId(rawQuestion, 'u1"q1');
+    expect(injectedQuote).toContain("id='u1\"q1'");
+    const docQuote = [
+      "---",
+      "kind: practice",
+      "unit: u1",
+      "---",
+      "",
+      injectedQuote,
+    ].join("\n");
+    expect(parseDocument(docQuote).units[0]?.questions[0]?.id).toBe('u1"q1');
+  });
+
+  it("区间答案 [[[1,2]]] 与转义/跨节点填空答案完整抽取", () => {
+    const doc = [
+      "---",
+      "kind: practice",
+      "unit: u1",
+      "---",
+      "",
+      "::::question{type=fill}",
+      "区间是 [[[1,2]]]，转义是 \\[\\[secret\\]\\]，强调是 [[*bold*]]。",
+      "::::",
+    ].join("\n");
+    const parsed = parseDocument(doc);
+    expect(parsed.units[0]?.questions[0]?.answers).toEqual({
+      kind: "fill",
+      blanks: [["[1,2]"], ["secret"], ["bold"]],
+    });
   });
 });

@@ -158,4 +158,15 @@ describe("ImageDirective：放大查看与加载重试（QM-08 长内容细项�
     expect(view.container.querySelector("img")).not.toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
   });
+
+  it.each([
+    "//evil.example/a.png",
+    "blobs/../../etc/passwd",
+    "../secret.png",
+    "blobs/%2e%2e/secret.png",
+  ])("组件直接挂载时同样拦截协议相对外链与路径穿越 %s（不渲染 img）", (unsafeSrc) => {
+    const view = renderImage(unsafeSrc, "危险图片");
+    expect(view.container.querySelector("img")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("图片路径不受支持");
+  });
 });

@@ -1,7 +1,7 @@
 import "katex/dist/katex.min.css";
 
 import { cn } from "cn";
-import { memo } from "react";
+import { type ComponentProps, memo } from "react";
 import type { Components } from "react-markdown";
 import {
   DirectiveContainerHost,
@@ -12,6 +12,7 @@ import { QuestionViewProvider } from "./directives/question-view";
 import type { DirectiveTelemetryInfo } from "./directives/session-context";
 import { DirectiveSessionProvider } from "./directives/session-context";
 import { renderMarkdownCached } from "./render-cache";
+import { sanitizeImageSrc } from "./sanitize";
 
 /**
  * <RichMarkdown source>（T1.8）：Markdown/DSL v2 统一渲染入口。
@@ -21,7 +22,7 @@ import { renderMarkdownCached } from "./render-cache";
  *   remarkParse → remark-frontmatter → remark-math → remark-gfm → remark-directive
  *   → remarkBlank（[[…]] → blank 指令）→ remarkDirectiveHost（指令 → 宿主标签）
  *   → rehype-katex（公式）→ rehype-sanitize（自定义 schema：放行 KaTeX 输出与
- *     指令宿主标签，清除 script/事件属性/javascript: 协议）
+ *     指令宿主标签，清除 script/事件属性/javascript: 协议）→ rehypeSanitizeMediaUrls
  *
  * KaTeX 的 CSS/字体经上方 css 导入随 Vite 本地打包（禁 CDN）。
  * 基础 Markdown 元素排版样式见 src/index.css 的 .rich-markdown 段。
@@ -33,7 +34,9 @@ import { renderMarkdownCached } from "./render-cache";
 const TABLE_BLOCK = /(?:^[^\S\n]*\|.*(?:\n|$))+/gm;
 const IMAGE = /!\[[^\]]*\]\([^)]*\)/g;
 const DISPLAY_MATH = /\$\$([\s\S]+?)\$\$/g;
-const DIRECTIVE_FENCE_LINE = /^[^\S\n]*:::+[a-zA-Z-]*[^\S\n]*\n?/gm;
+const DIRECTIVE_FENCE_LINE =
+  /^[^\S\n]*:{3,}(?:[a-zA-Z][a-zA-Z0-9_-]*(?:\[[^\]\n]*\])?(?:\{[^}\n]*\})?)?[^\S\n]*\n?/gm;
+const EXTERNAL_HREF_RE = new RegExp("^(?:https?:)?/" + "/", "i");
 
 export function compactInlineSource(md: string): string {
   return md
@@ -43,7 +46,41 @@ export function compactInlineSource(md: string): string {
     .replace(DIRECTIVE_FENCE_LINE, "");
 }
 
+function RichMarkdownLink({
+  node: _node,
+  href,
+  children,
+  ...props
+}: ComponentProps<"a"> & { node?: unknown }) {
+  if (typeof href === "string" && EXTERNAL_HREF_RE.test(href.trim())) {
+    return (
+      <a {...props} href={href} target="_blank" rel="noopener noreferrer">
+        {children}
+      </a>
+    );
+  }
+  return (
+    <a {...props} href={href}>
+      {children}
+    </a>
+  );
+}
+
+function RichMarkdownImage({
+  node: _node,
+  src,
+  alt,
+  ...props
+}: ComponentProps<"img"> & { node?: unknown }) {
+  const safeSrc = typeof src === "string" ? sanitizeImageSrc(src) : null;
+  if (safeSrc === null) return null;
+  const resolved = safeSrc.startsWith("blobs/") ? `/${safeSrc}` : safeSrc;
+  return <img {...props} src={resolved} alt={alt ?? ""} />;
+}
+
 const directiveHostComponents: Components = {
+  a: RichMarkdownLink,
+  img: RichMarkdownImage,
   "directive-container": DirectiveContainerHost,
   "directive-leaf": DirectiveLeafHost,
   "directive-text": DirectiveTextHost,
@@ -84,7 +121,7 @@ export interface RichMarkdownProps {
    * 根容器 line-clamp 收敛为单行（超出省略）。解析与 sanitize 与缺省形态
    * 完全一致，仅 KaTeX 输出改纯 HTML（见 pipeline.ts
    * richMarkdownRehypePluginsCompact：行内读屏语义由 sr-only 摘要承担，
-   * 不产 MathML 副本），源文降级见 compact-inline.ts。
+   * 不产 MathML 副本），源文降级见 compactInlineSource。
    */
   compact?: boolean | undefined;
   /**

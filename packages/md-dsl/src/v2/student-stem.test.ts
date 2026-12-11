@@ -74,6 +74,57 @@ describe("stripOptionListMd（题干选项任务列表结构剥离）", () => {
     const stem = "计算 $[1,2]$ 的长度。\n\n已知：\n- 甲\n- 乙";
     expect(stripOptionListMd(stem)).toBe(stem);
   });
+
+  it("不误删引用块、容器指令或前文非选项区的正常任务列表行", () => {
+    const inBoxAndQuote = [
+      "阅读排查清单：",
+      "",
+      "> - [ ] 检查电源",
+      "> - [ ] 检查网线",
+      "",
+      ":::box{title=\"步骤\"}",
+      "- [ ] 第一步",
+      "- [ ] 第二步",
+      ":::",
+      "",
+      "请选择首步（）",
+      "",
+      "- [x] 检查电源",
+      "- [ ] 重启设备",
+    ].join("\n");
+    expect(stripOptionListMd(inBoxAndQuote)).toBe(
+      [
+        "阅读排查清单：",
+        "",
+        "> - [ ] 检查电源",
+        "> - [ ] 检查网线",
+        "",
+        ":::box{title=\"步骤\"}",
+        "- [ ] 第一步",
+        "- [ ] 第二步",
+        ":::",
+        "",
+        "请选择首步（）",
+      ].join("\n"),
+    );
+
+    const twoTopLists = [
+      "小明的待办清单：",
+      "",
+      "- [ ] 预习课文",
+      "- [ ] 完成练习",
+      "",
+      "共有几项待办？",
+      "",
+      "- [ ] 1 项",
+      "- [x] 2 项",
+    ].join("\n");
+    expect(stripOptionListMd(twoTopLists)).toBe(
+      ["小明的待办清单：", "", "- [ ] 预习课文", "- [ ] 完成练习", "", "共有几项待办？"].join(
+        "\n",
+      ),
+    );
+  });
 });
 
 describe("studentStemMd（学生端题干唯一投影：剥选项 + 标记脱敏）", () => {
@@ -140,6 +191,9 @@ describe("samples 语料属性测试（解析器为 oracle：投影后提取不�
       for (const unit of parsed.units) {
         for (const question of unit.questions) {
           const projected = studentStemMd(question);
+          if (stemMdLeaksAnswers(projected)) {
+            violations.push(`${name} ${question.id}: stemMdLeaksAnswers 为 true`);
+          }
           const tree = processor.parse(projected);
           visit(tree, (node) => {
             if (

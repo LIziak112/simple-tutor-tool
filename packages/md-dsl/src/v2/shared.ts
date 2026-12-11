@@ -12,7 +12,7 @@ import type { Node } from "unist";
 /**
  * v2 解析器公共设施（T1.4 自 T1.3 parse.ts 抽出）：
  * 解析管线、frontmatter 兜底值、原文行切分工具、issue 构造与 AST 类型收窄。
- * practice / lecture / mixed 三条解析路径共用，不得各自复制。
+ * practice / lecture / mixed / lesson 四条解析路径共用，不得各自复制。
  */
 
 /** 解析管线：frontmatter → 数学 → GFM（任务列表等） → 指令容器 */
@@ -31,21 +31,28 @@ export const FALLBACK_UNIT_TITLE = "未命名单元";
 /**
  * 围栏属性行内是否已声明 id=（键前是行首/空白/左花括号）。
  * question.ts 的题容器 id 注入/判定与 normalize-ids.ts 的通用围栏注入共用
- * 同一出处（tt-07b P2-4 的「id 排首位紧跟 {」形态两处同判，漏判会重复注入），
- * 不得各自复制。
+ * 同一出处，不得各自复制。
  */
 export const FENCE_ATTR_ID_RE = /(^|[\s{])id\s*=/;
 
 /**
  * question 开围栏行的解析器宽口径（单一出处）：`::…:question` 任意冒号数 +
- * 可选 `[标签]` + 可选 `{属性}`（前后可有空白）。与 remark-directive 对容器
- * 围栏的真实识别同构（lecture.ts 切段注入与 question.ts 的
- * withQuestionId / hasExplicitQuestionId 共用，注入与判定的形态基线不漂移——
- * 审查修复 1：此前 question.ts 自持「恰四冒号、无标签」窄口径，导出/题库
- * 回写遇到 `:::question[标签]{…}` 形态会静默不注入）。
+ * 可选 `[标签]` + 可选 `{属性}`（前后可有空白）。
  */
 export const QUESTION_FENCE_RE =
   /^(\s*:+question(?:\[[^\]]*\])?)(\{.*\})?(\s*)$/;
+
+/**
+ * 指令属性值的安全引号形式：remark-directive 的属性值不支持 `\"` 或 `\\` 转义
+ * （双引号内反斜杠按字面保留），因此按值内引号选择包裹引号；两种引号同时出现
+ * 或含换行时无法安全表示，返回 undefined 由调用方保持原围栏。
+ */
+export function quoteDirectiveValue(value: string): string | undefined {
+  if (/[\r\n]/.test(value)) return undefined;
+  if (!value.includes('"')) return `"${value}"`;
+  if (!value.includes("'")) return `'${value}'`;
+  return undefined;
+}
 
 // ---------- 原文切分工具（「原文是真相」：按行号切原始文本，不重新序列化） ----------
 
@@ -61,10 +68,27 @@ export function sliceLines(
   return lines.slice(from - 1, to).join("\n");
 }
 
-/** 容器指令内部内容（去掉首尾围栏行），去掉首尾空行 */
-export function sliceInnerLines(node: Node, lines: readonly string[]): string {
+/**
+ * 容器指令内部正文的结束行号（1 起）：
+ * 仅当容器末行确实是闭合冒号围栏（冒号数 ≥ 开栏冒号数）时才减 1，
+ * 避免未闭合容器把最后一行正文误当成闭合围栏截断。
+ */
+export function innerEndLine(node: Node, lines: readonly string[]): number {
   const [start, end] = lineRange(node);
-  const rows = sliceLines(lines, start + 1, end - 1).split("\n");
+  if (end <= start) return start;
+  const openColons = /^ *(:+)/.exec(lines[start - 1] ?? "")?.[1]?.length ?? 3;
+  const closeMatch = /^ *(:{3,})[ \t]*$/.exec(lines[end - 1] ?? "");
+  const hasClosingFence =
+    closeMatch !== null && (closeMatch[1]?.length ?? 0) >= openColons;
+  return hasClosingFence ? end - 1 : end;
+}
+
+/** 容器指令内部内容（去掉开栏行及已闭合的尾围栏行），去掉首尾空行 */
+export function sliceInnerLines(node: Node, lines: readonly string[]): string {
+  const [start] = lineRange(node);
+  const innerEnd = innerEndLine(node, lines);
+  if (innerEnd < start + 1) return "";
+  const rows = sliceLines(lines, start + 1, innerEnd).split("\n");
   return trimBlankEdges(rows).join("\n");
 }
 
@@ -123,7 +147,6 @@ export function makeIssue(
   column: number,
   code: string,
   message: string,
-  /** 结构化目标定位（可选，按 code 约定键集；tt-07b P2-1：消费方不从 message 反提取） */
   target?: Readonly<Record<string, string>>,
 ): LintIssue {
   return {
@@ -166,9 +189,7 @@ export function isContainer(node: Node): node is ContainerDirective {
   return node.type === "containerDirective";
 }
 
-/** 指令名经注册表归一到主名（改名走 aliases，AGENTS.md 规则 11）。
- *  参数取结构化最小面：容器/叶子/行内指令节点都有 name（TT-06 起叶子与
- *  行内指令也按主名归一，不再各处手写收窄）。 */
+/** 指令名经注册表归一到主名 */
 export function canonicalName(node: { readonly name: string }): string {
   return getDirective(node.name)?.name ?? node.name;
 }
