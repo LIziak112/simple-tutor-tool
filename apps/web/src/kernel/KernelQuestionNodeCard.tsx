@@ -539,6 +539,11 @@ export function KernelQuestionNodeCard({
   }, [nodeSpec.nodeId, shared.localScope]);
 
   useEffect(() => {
+    if (shared.drafts.draftReceipt === 'loading') return;
+    setScratchStrokeCount((cur) => cur || readStoredScratchStrokeCount(shared.localScope, nodeSpec.nodeId));
+  }, [nodeSpec.nodeId, shared.drafts.draftReceipt, shared.localScope]);
+
+  useEffect(() => {
     if (hasExistingFormalInk && !userToggledFormalInkRef.current) {
       setFormalInkExpanded(true);
     }

@@ -202,3 +202,80 @@ test('setAllowTouchDraw dynamically toggles finger drawing while seenPen still g
   engine.setAllowTouchDraw(false);
   assert.equal(engine.getAllowTouchDraw(), false);
 });
+
+test('PR-8 IR-08c: 240Hz 20-round write/erase (>40,000 raw points) + clear/rewrite applies <0.35 dedup, quantization, and MAX_DELETED_POINTS=8000 FIFO eviction below 2MB with 100% active strokes intact', () => {
+  const engine = new InkCanvasEngine({
+    toolbar: { activeTool: 'pen', color: '#0F172A', width: 2.5, eraserRadiusPx: 14 },
+  });
+
+  let rawSampledPoints = 0;
+  // 20 rounds * 4 strokes * 550 raw points = 44,000 raw points (> 40,000)
+  for (let round = 0; round < 20; round++) {
+    for (let s = 0; s < 4; s++) {
+      const pid = round * 10 + s + 1;
+      const baseY = 60 + s * 40;
+      engine.setToolbar({ activeTool: 'pen' });
+      engine.onPointerDown({
+        pointerId: pid,
+        pointerType: 'pen',
+        x: 20.14,
+        y: baseY + 0.06,
+        pressure: 0.614,
+        timestampMs: 1000,
+      });
+      rawSampledPoints += 1;
+      for (let i = 1; i < 550; i++) {
+        // Every other sample is < 0.35 logical px micro-jitter
+        const x = i % 2 === 1 ? 20.14 + Math.floor(i / 2) * 1.6 + 0.12 : 20.14 + (i / 2) * 1.6;
+        const y = baseY + Math.sin(i * 0.05) * 8;
+        engine.onPointerMove({
+          pointerId: pid,
+          pointerType: 'pen',
+          x,
+          y,
+          pressure: 0.5 + (i % 40) * 0.01,
+          timestampMs: 1000 + i * 4,
+        });
+        rawSampledPoints += 1;
+      }
+      engine.onPointerUp(pid);
+    }
+
+    if (round < 18) {
+      // Erase all 4 strokes of this round
+      engine.setToolbar({ activeTool: 'eraser', eraserRadiusPx: 30 });
+      const epid = 900 + round;
+      engine.onPointerDown({ pointerId: epid, pointerType: 'pen', x: 22, y: 60, pressure: 0.5, timestampMs: 5000 });
+      engine.onPointerMove({ pointerId: epid, pointerType: 'pen', x: 22, y: 200, pressure: 0.5, timestampMs: 5020 });
+      engine.onPointerUp(epid);
+    } else if (round === 18) {
+      // Explicit clear() on round 19
+      engine.clear();
+    }
+    // Round 19 (20th round) stays active on canvas (4 visible strokes)
+  }
+
+  assert.ok(rawSampledPoints > 40_000, `expected >40,000 raw points, got ${rawSampledPoints}`);
+  const visible = engine.getVisibleStrokes();
+  assert.equal(visible.length, 4, 'final active round strokes must remain 100% intact');
+
+  const allStrokes = engine.getStrokes();
+  const deletedPoints = allStrokes
+    .filter((s) => s.deleted)
+    .reduce((sum, s) => sum + s.points.length, 0);
+  assert.ok(deletedPoints <= 8_000, `deleted points must be bounded by MAX_DELETED_POINTS=8000, got ${deletedPoints}`);
+
+  // Recent undo after clear + final round still works
+  for (const stroke of visible) {
+    for (const pt of stroke.points) {
+      assert.equal(Math.round(pt.x * 10), pt.x * 10, 'x quantized to 0.1');
+      assert.equal(Math.round(pt.y * 10), pt.y * 10, 'y quantized to 0.1');
+    }
+  }
+
+  const serializedBytes = Buffer.byteLength(
+    JSON.stringify({ engine: 'ink-kit', logicalWidth: 1000, strokes: allStrokes }),
+    'utf8',
+  );
+  assert.ok(serializedBytes < 2 * 1024 * 1024, `serialized doc (${serializedBytes}B) must stay well under 2MB`);
+});

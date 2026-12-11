@@ -1,12 +1,13 @@
-/** Local draft persistence, submission journal Zod schemas, and cloud-draft bridge. */
+/** Local draft persistence via InkDraftVault, submission journal Zod schemas, and cloud-draft bridge. */
 import {
   KERNEL_ID_PATTERN, type ArtifactRef, type AttemptId, type DeliveryId,
   type NodeId, type OperationId, type ProjectedView, type RunId, type SlotId,
 } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import { kernelInkDocSchema, parseFrozenKernelInkDraft, parseKernelInkDraftString } from '@tutor/contract';
-import { type MutableRefObject, useEffect, useRef, useState } from 'react';
+import { type MutableRefObject, useCallback, useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
+import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import { encodeKernelInkDraftString, type KernelInkDoc } from './KernelInkPad.js';
 import { extractScalarDraftsFromView, unwrapLegacyAnswerValue } from './kernel-attempt-formatters.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
@@ -73,15 +74,20 @@ export function dirtyInkStorageKey(scope: string): string {
   return `ownclass:formal-answer:v1:${JSON.stringify([scope, 'dirty_ink'])}`;
 }
 export function readLocalDraft<T>(key: string, schema: z.ZodType<T>): T | undefined {
-  const raw = window.localStorage.getItem(key);
-  return raw === null ? undefined : schema.parse(JSON.parse(raw));
+  const raw = inkDraftVault.readSync(key);
+  return raw === undefined ? undefined : schema.parse(JSON.parse(raw));
 }
-export function persistSubmissionJournal(journalKey: string, record: SubmissionJournal): void {
-  try { window.localStorage.setItem(journalKey, JSON.stringify(record)); }
-  catch { throw new Error('提交记录未能存到本机，请重试。'); }
+export async function persistSubmissionJournal(journalKey: string, record: SubmissionJournal): Promise<void> {
+  try {
+    await inkDraftVault.writeStrict(journalKey, JSON.stringify(record));
+  } catch {
+    throw new Error('提交记录未能存到本机，请重试。');
+  }
 }
 export function clearSubmissionJournal(journalKey: string, submittedOperationId: OperationId): void {
-  if (readLocalDraft(journalKey, submissionJournal)?.operationId === submittedOperationId) window.localStorage.removeItem(journalKey);
+  if (readLocalDraft(journalKey, submissionJournal)?.operationId === submittedOperationId) {
+    void inkDraftVault.remove(journalKey);
+  }
 }
 export function hasActiveInkStrokes(doc: KernelInkDoc | undefined): boolean {
   return Boolean(doc?.strokes.some((stroke) => !stroke.deleted && stroke.points.length));
@@ -139,6 +145,9 @@ interface CloudSlotFactoryDeps {
   readonly localScope: string; readonly nodeId: NodeId; readonly slot: SpecNodeSlot; readonly canSave: boolean;
   readonly hasPriorDelivery: boolean;
   readonly item: RunBootstrapData['publicItems'][number] | undefined;
+  readonly latestScalarDraftsRef: MutableRefObject<Record<string, string>>;
+  readonly latestInkDraftsRef: MutableRefObject<Record<string, KernelInkDoc>>;
+  readonly latestFrozenInkRef: MutableRefObject<Record<string, ArtifactRef | undefined>>;
   readonly setScalarDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   readonly setInkDrafts: React.Dispatch<React.SetStateAction<Record<string, KernelInkDoc>>>;
   readonly setFrozenInk: React.Dispatch<React.SetStateAction<Record<string, ArtifactRef | undefined>>>;
@@ -154,6 +163,7 @@ function createScalarCloudSlot(deps: CloudSlotFactoryDeps, key: string): AnswerD
     readLocal: () => readLocalDraft(storageKey, z.string()) ?? (deps.canSave ? fixedOrderingScalar(deps.item) : undefined),
     apply: (value) => {
       const scalar = unwrapLegacyAnswerValue(value);
+      deps.latestScalarDraftsRef.current = { ...deps.latestScalarDraftsRef.current, [key]: scalar };
       deps.setScalarDrafts((current) => ({ ...current, [key]: scalar }));
       deps.storeDraft('scalar', key, scalar);
     },
@@ -178,11 +188,13 @@ function createInkCloudSlot(deps: CloudSlotFactoryDeps, key: string): AnswerDraf
       return doc ? encodeKernelInkDraftString(doc) || null : undefined;
     },
     apply: (value) => {
-      const overwritingLocalConflict = deps.hasPriorDelivery && window.localStorage.getItem(storageKey) !== null;
+      const overwritingLocalConflict = deps.hasPriorDelivery && inkDraftVault.hasSync(storageKey);
       const frozen = parseFrozenKernelInkDraft(value);
       const ref = frozen ? formalInkRef.parse(frozen) : undefined;
+      deps.latestFrozenInkRef.current = { ...deps.latestFrozenInkRef.current, [key]: ref };
       deps.setFrozenInk((current) => ({ ...current, [key]: ref }));
       const doc = parseKernelInkDraftString(value) ?? { engine: 'ink-kit', logicalWidth: 1000, strokes: [] };
+      deps.latestInkDraftsRef.current = { ...deps.latestInkDraftsRef.current, [key]: doc };
       deps.setInkDrafts((current) => ({ ...current, [key]: doc }));
       deps.storeDraft('ink', key, ref ?? doc);
       if (overwritingLocalConflict) deps.markInkDirty(key);
@@ -190,21 +202,41 @@ function createInkCloudSlot(deps: CloudSlotFactoryDeps, key: string): AnswerDraf
   };
 }
 
-function flushFailedWritesToStorage(failedWrites: Map<string, string>, setDraftReceipt: (s: DraftReceiptState) => void): void {
-  try {
-    for (const [key, json] of failedWrites) { window.localStorage.setItem(key, json); failedWrites.delete(key); }
-    setDraftReceipt('saved');
-  } catch { setDraftReceipt('write_error'); }
+async function flushFailedWritesToVault(
+  failedWrites: Map<string, string>,
+  setDraftReceipt: (s: DraftReceiptState) => void,
+): Promise<boolean> {
+  const entries = [...failedWrites.entries()];
+  for (const [key, json] of entries) {
+    try {
+      await inkDraftVault.writeStrict(key, json);
+      if (failedWrites.get(key) === json) {
+        failedWrites.delete(key);
+      }
+    } catch {
+      // Retain failed entry for subsequent retry
+    }
+  }
+  const allFlushed = failedWrites.size === 0;
+  setDraftReceipt(allFlushed ? 'saved' : 'write_error');
+  return allFlushed;
 }
 
-function useBeforeUnloadDraftGuard(failedDraftWrites: MutableRefObject<Map<string, string>>, frozenInMemory: MutableRefObject<Map<NodeId, FrozenSubmissionJournal>>): void {
+function useBeforeUnloadDraftGuard(
+  failedDraftWrites: MutableRefObject<Map<string, string>>,
+  frozenInMemory: MutableRefObject<Map<NodeId, FrozenSubmissionJournal>>,
+): void {
   useEffect(() => {
     const guard = (event: BeforeUnloadEvent) => {
+      inkDraftVault.flushSyncOnTeardown();
       if (failedDraftWrites.current.size === 0 && frozenInMemory.current.size === 0) return;
       event.preventDefault(); event.returnValue = '';
     };
     window.addEventListener('beforeunload', guard);
-    return () => window.removeEventListener('beforeunload', guard);
+    return () => {
+      inkDraftVault.flushSyncOnTeardown();
+      window.removeEventListener('beforeunload', guard);
+    };
   }, [failedDraftWrites, frozenInMemory]);
 }
 
@@ -265,10 +297,15 @@ export interface UseKernelDraftJournalParams {
 export interface KernelDraftJournalController {
   readonly scalarDrafts: Record<string, string>; readonly setScalarDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   readonly inkDrafts: Record<string, KernelInkDoc>; readonly frozenInk: Record<string, ArtifactRef | undefined>;
+  readonly latestScalarDraftsRef?: MutableRefObject<Record<string, string>> | undefined;
+  readonly latestInkDraftsRef?: MutableRefObject<Record<string, KernelInkDoc>> | undefined;
+  readonly latestFrozenInkRef?: MutableRefObject<Record<string, ArtifactRef | undefined>> | undefined;
   readonly dirtyInkKeys: ReadonlySet<string>; readonly dirtyInkKeysRef: MutableRefObject<Set<string>>;
   readonly clearNodeDirtyInk: (nodeId: NodeId) => void;
   readonly draftReceipt: DraftReceiptState; readonly retryDraftRead: () => void; readonly retryLocalDraftWrites: () => void;
   readonly failedDraftWrites: MutableRefObject<Map<string, string>>; readonly frozenInMemory: MutableRefObject<Map<NodeId, FrozenSubmissionJournal>>;
+  readonly drainVaultWrites?: (() => Promise<void>) | undefined;
+  readonly flushVaultSyncOnTeardown?: (() => void) | undefined;
   readonly cloudDrafts: ReturnType<typeof useAnswerDrafts>;
   readonly prepareForPwaUpdate: () => Promise<void>;
   readonly changeInkDraft: (key: string, doc: KernelInkDoc) => void; readonly changeScalarDraft: (nodeId: NodeId, slot: SpecNodeSlot, value: string) => void;
@@ -277,6 +314,9 @@ export interface KernelDraftJournalController {
 function useLocalDraftHydrationEffect(
   p: UseKernelDraftJournalParams,
   draftReadAttempt: number,
+  latestScalarDraftsRef: MutableRefObject<Record<string, string>>,
+  latestInkDraftsRef: MutableRefObject<Record<string, KernelInkDoc>>,
+  latestFrozenInkRef: MutableRefObject<Record<string, ArtifactRef | undefined>>,
   setScalarDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>,
   setInkDrafts: React.Dispatch<React.SetStateAction<Record<string, KernelInkDoc>>>,
   setFrozenInk: React.Dispatch<React.SetStateAction<Record<string, ArtifactRef | undefined>>>,
@@ -291,22 +331,64 @@ function useLocalDraftHydrationEffect(
       setDraftReceipt('ready');
       return;
     }
-    try {
-      const { scalars, inks, frozen, dirtyInks } = readAllStoredNodeDrafts(p.localScope, p.spec.nodes);
+    const scope = p.localScope;
+    let cancelled = false;
+    const applyHydratedScope = () => {
+      const { scalars, inks, frozen, dirtyInks } = readAllStoredNodeDrafts(scope, p.spec.nodes);
+      latestScalarDraftsRef.current = { ...latestScalarDraftsRef.current, ...scalars };
+      latestInkDraftsRef.current = { ...inks, ...latestInkDraftsRef.current };
+      latestFrozenInkRef.current = { ...frozen, ...latestFrozenInkRef.current };
       setScalarDrafts((prev) => ({ ...prev, ...scalars }));
-      setInkDrafts(inks);
-      setFrozenInk(frozen);
-      dirtyInkKeysRef.current = new Set(dirtyInks);
-      setDirtyInkKeys(new Set(dirtyInks));
-      setDraftReceipt(Object.keys(scalars).length || Object.keys(inks).length || Object.keys(frozen).length ? 'saved' : 'ready');
-    } catch { setDraftReceipt('read_error'); }
-  }, [dirtyInkKeysRef, draftReadAttempt, p.localScope, p.readOnly, p.spec.nodes, setDirtyInkKeys, setDraftReceipt, setFrozenInk, setInkDrafts, setScalarDrafts]);
+      setInkDrafts((prev) => ({ ...inks, ...prev }));
+      setFrozenInk((prev) => ({ ...frozen, ...prev }));
+      const mergedDirty = new Set([...dirtyInks, ...dirtyInkKeysRef.current]);
+      dirtyInkKeysRef.current = mergedDirty;
+      setDirtyInkKeys(mergedDirty);
+      setDraftReceipt(
+        Object.keys(scalars).length || Object.keys(inks).length || Object.keys(frozen).length
+          ? 'saved'
+          : 'ready',
+      );
+    };
+    try {
+      if (inkDraftVault.tryHydrateSynchronously()) {
+        applyHydratedScope();
+        return () => {
+          cancelled = true;
+          inkDraftVault.flushSyncOnTeardown('ownclass:formal-answer:v1:');
+        };
+      }
+    } catch {
+      setDraftReceipt('read_error');
+      return;
+    }
+    setDraftReceipt('loading');
+    void (async () => {
+      try {
+        await inkDraftVault.hydrateScope(scope);
+        if (!cancelled) applyHydratedScope();
+      } catch {
+        if (!cancelled) setDraftReceipt('read_error');
+      }
+    })();
+    return () => {
+      cancelled = true;
+      inkDraftVault.flushSyncOnTeardown('ownclass:formal-answer:v1:');
+    };
+  }, [
+    dirtyInkKeysRef, draftReadAttempt, latestFrozenInkRef, latestInkDraftsRef, latestScalarDraftsRef,
+    p.localScope, p.readOnly, p.spec.nodes, setDirtyInkKeys, setDraftReceipt, setFrozenInk, setInkDrafts, setScalarDrafts,
+  ]);
 }
 
 export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDraftJournalController {
-  const [scalarDrafts, setScalarDrafts] = useState<Record<string, string>>(() => (p.initialView?.runId === p.runId ? extractScalarDraftsFromView(p.initialView) : {}));
+  const initialScalars = p.initialView?.runId === p.runId ? extractScalarDraftsFromView(p.initialView) : {};
+  const [scalarDrafts, setScalarDraftsState] = useState<Record<string, string>>(() => initialScalars);
   const [inkDrafts, setInkDrafts] = useState<Record<string, KernelInkDoc>>({});
   const [frozenInk, setFrozenInk] = useState<Record<string, ArtifactRef | undefined>>({});
+  const latestScalarDraftsRef = useRef<Record<string, string>>(initialScalars);
+  const latestInkDraftsRef = useRef<Record<string, KernelInkDoc>>({});
+  const latestFrozenInkRef = useRef<Record<string, ArtifactRef | undefined>>({});
   const [dirtyInkKeys, setDirtyInkKeys] = useState<ReadonlySet<string>>(() => new Set());
   const dirtyInkKeysRef = useRef<Set<string>>(new Set());
   const [draftReceipt, setDraftReceipt] = useState<DraftReceiptState>('loading');
@@ -320,19 +402,45 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
   const batchRegisteredScopeRef = useRef<string>('');
   const batchRegisteredNodesRef = useRef<Set<NodeId>>(new Set());
 
-  useBeforeUnloadDraftGuard(failedDraftWrites, frozenInMemory);
-  useLocalDraftHydrationEffect(p, draftReadAttempt, setScalarDrafts, setInkDrafts, setFrozenInk, dirtyInkKeysRef, setDirtyInkKeys, setDraftReceipt);
+  const setScalarDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>> = useCallback((action) => {
+    setScalarDraftsState((prev) => {
+      const next = typeof action === 'function' ? action(prev) : action;
+      latestScalarDraftsRef.current = next;
+      return next;
+    });
+  }, []);
 
-  const retryLocalDraftWrites = () => flushFailedWritesToStorage(failedDraftWrites.current, setDraftReceipt);
+  useBeforeUnloadDraftGuard(failedDraftWrites, frozenInMemory);
+  useLocalDraftHydrationEffect(
+    p, draftReadAttempt, latestScalarDraftsRef, latestInkDraftsRef, latestFrozenInkRef,
+    setScalarDrafts, setInkDrafts, setFrozenInk, dirtyInkKeysRef, setDirtyInkKeys, setDraftReceipt,
+  );
+
+  const enqueueVaultWrite = (storageKey: string, json: string) => {
+    failedDraftWrites.current.delete(storageKey);
+    void inkDraftVault.write(storageKey, json, {
+      onSuccess: () => {
+        if (failedDraftWrites.current.size === 0) {
+          setDraftReceipt('saved');
+        }
+      },
+      onFailure: () => {
+        failedDraftWrites.current.set(storageKey, json);
+        setDraftReceipt('write_error');
+      },
+    });
+  };
+
+  const retryLocalDraftWrites = () => {
+    void flushFailedWritesToVault(failedDraftWrites.current, setDraftReceipt);
+  };
   const storeDraft = (kind: 'scalar' | 'ink', key: string, val: string | KernelInkDoc | ArtifactRef) => {
     if (!p.localScope) return;
-    failedDraftWrites.current.set(draftStorageKey(p.localScope, kind, key), JSON.stringify(val));
-    retryLocalDraftWrites();
+    enqueueVaultWrite(draftStorageKey(p.localScope, kind, key), JSON.stringify(val));
   };
   const persistDirtyInkSet = () => {
     if (!p.localScope) return;
-    failedDraftWrites.current.set(dirtyInkStorageKey(p.localScope), JSON.stringify([...dirtyInkKeysRef.current]));
-    retryLocalDraftWrites();
+    enqueueVaultWrite(dirtyInkStorageKey(p.localScope), JSON.stringify([...dirtyInkKeysRef.current]));
   };
   const markInkDirty = (key: string) => {
     if (dirtyInkKeysRef.current.has(key)) return;
@@ -360,7 +468,8 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
     const hasPriorDelivery = (p.view?.nodes?.[nodeId]?.attempts?.at(-1)?.deliveries?.length ?? 0) > 0;
     const deps: CloudSlotFactoryDeps = {
       localScope: p.localScope, nodeId, slot, canSave: canNodeSaveCloudDraft(p.view, nodeId),
-      hasPriorDelivery, item, setScalarDrafts, setInkDrafts, setFrozenInk, storeDraft, markInkDirty,
+      hasPriorDelivery, item, latestScalarDraftsRef, latestInkDraftsRef, latestFrozenInkRef,
+      setScalarDrafts, setInkDrafts, setFrozenInk, storeDraft, markInkDirty,
     };
     return kind === 'scalar' ? createScalarCloudSlot(deps, `${nodeId}:${slot.slotId}`) : createInkCloudSlot(deps, `${nodeId}:${slot.slotId}`);
   };
@@ -374,7 +483,7 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
       batchRegisteredNodesRef.current.clear();
       const deliveredScalars = extractScalarDraftsFromView(p.view);
       for (const node of p.spec.nodes) {
-        if (nodeHasHydratedLocalDraft(node, deliveredScalars, scalarDrafts, inkDrafts, frozenInk)) {
+        if (nodeHasHydratedLocalDraft(node, deliveredScalars, latestScalarDraftsRef.current, latestInkDraftsRef.current, latestFrozenInkRef.current)) {
           batchRegisteredNodesRef.current.add(node.nodeId);
           if (node.nodeId !== p.activeNodeId) {
             registerNodeCloudSlots(node.nodeId, p.spec.nodes, cloudDrafts, cloudSlot, true);
@@ -389,7 +498,10 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
       }
     }
     if (!p.activeNodeId) return;
-    if (previousCloudNode.current && previousCloudNode.current !== p.activeNodeId) void cloudDrafts.flush(previousCloudNode.current);
+    if (previousCloudNode.current && previousCloudNode.current !== p.activeNodeId) {
+      inkDraftVault.flushSyncOnTeardown('ownclass:formal-answer:v1:');
+      void cloudDrafts.flush(previousCloudNode.current);
+    }
     previousCloudNode.current = p.activeNodeId;
     batchRegisteredNodesRef.current.add(p.activeNodeId);
     registerNodeCloudSlots(p.activeNodeId, p.spec.nodes, cloudDrafts, cloudSlot, true);
@@ -400,19 +512,22 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
     if (!p.localScope || draftReceipt === 'loading' || draftReceipt === 'read_error') {
       throw new Error('本机草稿尚未就绪，请保持页面打开并重试更新');
     }
+    await inkDraftVault.drainVaultWrites();
     for (const [key, val] of editedScalars.current) {
       const storageKey = draftStorageKey(p.localScope, 'scalar', key);
-      if (window.localStorage.getItem(storageKey) === null) failedDraftWrites.current.set(storageKey, JSON.stringify(val));
+      if (!inkDraftVault.hasSync(storageKey)) failedDraftWrites.current.set(storageKey, JSON.stringify(val));
     }
     for (const [key, doc] of editedInks.current) {
       const storageKey = draftStorageKey(p.localScope, 'ink', key);
-      if (window.localStorage.getItem(storageKey) === null) failedDraftWrites.current.set(storageKey, JSON.stringify(doc));
+      if (!inkDraftVault.hasSync(storageKey)) failedDraftWrites.current.set(storageKey, JSON.stringify(doc));
     }
-    for (const [nodeId, journal] of frozenInMemory.current) {
-      persistSubmissionJournal(draftStorageKey(p.localScope, 'submission', nodeId), journal);
+    for (const [nodeId, journal] of [...frozenInMemory.current.entries()]) {
+      await persistSubmissionJournal(draftStorageKey(p.localScope, 'submission', nodeId), journal);
       frozenInMemory.current.delete(nodeId);
     }
-    if (failedDraftWrites.current.size > 0) retryLocalDraftWrites();
+    if (failedDraftWrites.current.size > 0) {
+      await flushFailedWritesToVault(failedDraftWrites.current, setDraftReceipt);
+    }
     if (failedDraftWrites.current.size > 0 || frozenInMemory.current.size > 0) {
       throw new Error('作答或手写草稿本机保存未完成，请保持页面打开并重试');
     }
@@ -421,15 +536,26 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
   };
 
   return {
-    scalarDrafts, setScalarDrafts, inkDrafts, frozenInk, dirtyInkKeys, dirtyInkKeysRef, clearNodeDirtyInk, draftReceipt,
-    retryDraftRead: () => setDraftReadAttempt((a) => a + 1), retryLocalDraftWrites, failedDraftWrites, frozenInMemory, cloudDrafts,
-    prepareForPwaUpdate,
+    scalarDrafts, setScalarDrafts, inkDrafts, frozenInk,
+    latestScalarDraftsRef, latestInkDraftsRef, latestFrozenInkRef,
+    dirtyInkKeys, dirtyInkKeysRef, clearNodeDirtyInk, draftReceipt,
+    retryDraftRead: () => setDraftReadAttempt((a) => a + 1), retryLocalDraftWrites, failedDraftWrites, frozenInMemory,
+    drainVaultWrites: () => inkDraftVault.drainVaultWrites(),
+    flushVaultSyncOnTeardown: () => { inkDraftVault.flushSyncOnTeardown('ownclass:formal-answer:v1:'); },
+    cloudDrafts, prepareForPwaUpdate,
     changeInkDraft: (key, doc) => {
-      if (shouldSkipInkUpdate(inkDrafts[key], frozenInk[key], doc)) return;
+      const curInk = latestInkDraftsRef.current[key] ?? inkDrafts[key];
+      const curFrozen = latestFrozenInkRef.current[key] ?? frozenInk[key];
+      if (shouldSkipInkUpdate(curInk, curFrozen, doc)) return;
       editedInks.current.set(key, doc);
       markInkDirty(key);
+      if (curFrozen) {
+        latestFrozenInkRef.current = { ...latestFrozenInkRef.current, [key]: undefined };
+      }
+      latestInkDraftsRef.current = { ...latestInkDraftsRef.current, [key]: doc };
       setFrozenInk((cur) => (cur[key] ? { ...cur, [key]: undefined } : cur));
-      setInkDrafts((prev) => ({ ...prev, [key]: doc })); storeDraft('ink', key, doc);
+      setInkDrafts((prev) => ({ ...prev, [key]: doc }));
+      storeDraft('ink', key, doc);
       const found = findSpecSlotByDraftKey(p.spec.nodes, key);
       const slotEntry = found ? cloudSlot(found.nodeId, found.slot, 'ink') : undefined;
       if (slotEntry) cloudDrafts.queue(slotEntry, encodeKernelInkDraftString(doc) || null);
@@ -437,6 +563,7 @@ export function useKernelDraftJournal(p: UseKernelDraftJournalParams): KernelDra
     changeScalarDraft: (nodeId, slot, val) => {
       const key = `${nodeId}:${slot.slotId}`;
       editedScalars.current.set(key, val);
+      latestScalarDraftsRef.current = { ...latestScalarDraftsRef.current, [key]: val };
       setScalarDrafts((prev) => ({ ...prev, [key]: val }));
       storeDraft('scalar', key, val);
       const slotEntry = cloudSlot(nodeId, slot, 'scalar');

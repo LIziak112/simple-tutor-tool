@@ -1,6 +1,6 @@
 /**
  * Submission, amendment, hint, ordering self-review, idempotent operation IDs,
- * in-flight re-entrancy locks, and HostProjectionGate projection updates.
+ * in-flight re-entrancy locks, InkDraftVault write draining, and HostProjectionGate projection updates.
  */
 import type {
   ArtifactRef, KernelCommand, NamespaceId, NodeId, OperationId,
@@ -79,7 +79,12 @@ function isSlotAlreadyDelivered(openAttempt: NonNullable<ProjectedNodeView['atte
 }
 function resolveSlotCloudOrLocalInk(key: string, drafts: KernelDraftJournalController) {
   const cloudInk = drafts.cloudDrafts.valueAt(`ink:${key}`);
-  if (cloudInk === undefined) return { ref: drafts.frozenInk[key], doc: drafts.inkDrafts[key] };
+  if (cloudInk === undefined) {
+    return {
+      ref: drafts.latestFrozenInkRef?.current[key] ?? drafts.frozenInk[key],
+      doc: drafts.latestInkDraftsRef?.current[key] ?? drafts.inkDrafts[key],
+    };
+  }
   const saved = parseFrozenKernelInkDraft(cloudInk);
   return { ref: saved ? formalInkRef.parse(saved) : undefined, doc: parseKernelInkDraftString(cloudInk) };
 }
@@ -96,7 +101,8 @@ function resolveSlotScalarEntry(slot: SpecNodeSlot, key: string, publicItems: Pu
   const fixed = fixedOrderingScalar(item);
   if (fixed !== undefined) return { kind: 'scalar', slotId: slot.slotId, value: fixed };
   const cloudScalar = drafts.cloudDrafts.valueAt(`scalar:${key}`);
-  return { kind: 'scalar', slotId: slot.slotId, value: cloudScalar === undefined ? (drafts.scalarDrafts[key] ?? '') : unwrapLegacyAnswerValue(cloudScalar) };
+  const localScalar = drafts.latestScalarDraftsRef?.current[key] ?? drafts.scalarDrafts[key] ?? '';
+  return { kind: 'scalar', slotId: slot.slotId, value: cloudScalar === undefined ? localScalar : unwrapLegacyAnswerValue(cloudScalar) };
 }
 
 function collectPreparedNodeEntries(nodeSpec: SpecNode, openAttempt: NonNullable<ProjectedNodeView['attempts']>[number] | undefined, amendedSlots: ProjectedNodeView['activeAmendTargetsBySlot'] | undefined, publicItems: PublicItemMap, drafts: KernelDraftJournalController): { readonly entries: PreparedSubmissionJournal['entries']; readonly companionInk?: PreparedSubmissionJournal['companionInk'] } {
@@ -261,7 +267,7 @@ async function prepareAndFreezeJournal(ctx: SubmissionExecContext, existing: Sub
   if (!journal) {
     if (!ctx.mounted.current) return null;
     journal = buildPreparedJournal(nodeSpec, nodeView, canAmend, publicItems, ctx.drafts, ctx.telemetry);
-    persistSubmissionJournal(ctx.journalKey, journal);
+    await persistSubmissionJournal(ctx.journalKey, journal);
   }
   if (journal.state === 'prepared') {
     const frozen = await freezeJournalEntries(ctx, journal);
@@ -270,13 +276,15 @@ async function prepareAndFreezeJournal(ctx: SubmissionExecContext, existing: Sub
     ctx.drafts.frozenInMemory.current.set(ctx.nodeId, journal);
   }
   if (ctx.drafts.frozenInMemory.current.has(ctx.nodeId)) {
-    persistSubmissionJournal(ctx.journalKey, journal);
+    await persistSubmissionJournal(ctx.journalKey, journal);
     ctx.drafts.frozenInMemory.current.delete(ctx.nodeId);
   }
   return journal;
 }
 
 async function runNodeSubmissionFlow(ctx: SubmissionExecContext, nodeSpec: SpecNode, nodeView: ProjectedNodeView, deadlinePassed: boolean, canAmend: boolean, publicItems: PublicItemMap): Promise<boolean> {
+  // IR-08a Invariant 2: Drain all in-flight InkDraftVault IDB writes on 0ms lift-pen -> submit
+  await ctx.drafts.drainVaultWrites?.();
   const existing = ctx.drafts.frozenInMemory.current.get(ctx.nodeId) ?? readLocalDraft(ctx.journalKey, submissionJournal);
   if (existing && isOperationDelivered(nodeView, existing.operationId)) {
     clearSubmissionJournal(ctx.journalKey, existing.operationId);

@@ -28,6 +28,7 @@ import { eraseHit } from "./erase";
 import { InkStore, mintStrokeId } from "./history";
 import { fromLogical, toLogical, toLogicalPoint } from "./normalize";
 import { NOTE_PAPER_BG_COLOR, paperBackgroundCss } from "./paper-style";
+import { computeClampedCanvasBackingSize, releaseCanvasGpuMemory } from "./use-ink-canvas-surface";
 import type { InkChangeReason, ToolAwareSurface } from "./surface";
 import {
   asPointerKind,
@@ -162,9 +163,12 @@ export function createAtramentSurface(
     if (!container || !canvas) return false;
     const nextW = container.clientWidth || 300;
     const nextH = container.clientHeight || options.height || 200;
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
-    const nextCanvasW = Math.max(1, Math.round(nextW * dpr));
-    const nextCanvasH = Math.max(1, Math.round(nextH * dpr));
+    const { backingWidth: nextCanvasW, backingHeight: nextCanvasH } =
+      computeClampedCanvasBackingSize({
+        cssWidth: nextW,
+        cssHeight: nextH,
+        maxDpr: MAX_DPR,
+      });
     if (
       nextW === cssWidth &&
       nextH === cssHeight &&
@@ -477,6 +481,7 @@ export function createAtramentSurface(
       ctx2d = null;
       hoverDot?.remove();
       hoverDot = null;
+      releaseCanvasGpuMemory(canvas);
       canvas?.remove();
       canvas = null;
       container = null;

@@ -1,13 +1,15 @@
 /**
  * OwnClass InkArtifactDriver (Kernel v2.7 ArtifactDriver SPI)
  *
- * Hardened P1-5 (Subagent #5 Remediation: H-2, M-1, L-1):
+ * Hardened P1-5 & PR-8 (IR-08c):
  * - H-2: Deep runtime validation of `InkDocPayload` (bounded stroke/point/element counts,
  *   finite numbers, valid `deleted` array, plain-object `appState`, string `snapshotPngBase64`),
  *   uncompressed UTF-8 byte-size check BEFORE JCS/gzip, and `{ maxOutputLength }` on `gunzipSync`.
  * - M-1: Tenant-scoped `artifactId` (`sha256(namespaceId + '\0' + contentHash)`), bounded `EEXIST`
  *   retry loop, `realpathSync` symlink guard, and orphan `.json.gz` cleanup on PNG write failure.
  * - L-1: Includes `pngSha256` in `canonicalPayload` so `contentHash` covers the companion PNG.
+ * - IR-08c: Evicts excess soft-deleted tombstones FIFO (`MAX_DELETED_POINTS = 8_000`) prior to
+ *   canonical freeze while retaining 100% of active strokes and tombstone-duplicate filtering.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -27,7 +29,9 @@ import { readableInkPngSize, renderAtramentInkPng } from '../ink-png.js';
 
 export const INK_LOGICAL_WIDTH = 1000 as const;
 export const INK_MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
+export const INK_MAX_DELETED_POINTS = 8_000;
 const MAX_STROKES = 5_000;
+const MAX_DELETED_STROKES_INPUT = 20_000;
 const MAX_POINTS_PER_STROKE = 20_000;
 const MAX_TOTAL_POINTS = 200_000;
 const MAX_EXCALIDRAW_ELEMENTS = 5_000;
@@ -90,14 +94,16 @@ export function deriveInkArtifactId(namespaceId: string, contentHash: string): A
   return `ink_${tenantHash}` as ArtifactId;
 }
 
-function isValidStroke(raw: unknown, pointBudget: { total: number }): raw is InkStroke {
+function isValidStroke(raw: unknown, pointBudget?: { total: number }): raw is InkStroke {
   if (!isPlainRecord(raw)) return false;
   if (raw['tool'] !== 'pen' && raw['tool'] !== 'highlighter') return false;
   if (typeof raw['color'] !== 'string' || raw['color'].length === 0 || raw['color'].length > 64) return false;
   if (!isFiniteNum(raw['weight']) || raw['weight'] <= 0 || raw['weight'] > 200) return false;
   if (!Array.isArray(raw['points']) || raw['points'].length > MAX_POINTS_PER_STROKE) return false;
-  pointBudget.total += raw['points'].length;
-  if (pointBudget.total > MAX_TOTAL_POINTS) return false;
+  if (pointBudget && raw['deleted'] !== true) {
+    pointBudget.total += raw['points'].length;
+    if (pointBudget.total > MAX_TOTAL_POINTS) return false;
+  }
   for (const pt of raw['points']) {
     if (!isPlainRecord(pt)) return false;
     if (!isFiniteNum(pt['x']) || !isFiniteNum(pt['y']) || !isFiniteNum(pt['p']) || !isFiniteNum(pt['t'])) {
@@ -107,6 +113,43 @@ function isValidStroke(raw: unknown, pointBudget: { total: number }): raw is Ink
   return true;
 }
 
+function evictExcessTombstonesFifo<T extends { readonly points: readonly unknown[] }>(
+  deleted: readonly T[],
+  maxDeletedPoints = INK_MAX_DELETED_POINTS,
+): readonly T[] {
+  let totalPoints = 0;
+  for (const d of deleted) totalPoints += d.points.length;
+  if (totalPoints <= maxDeletedPoints) return deleted;
+  let startIdx = 0;
+  while (startIdx < deleted.length && totalPoints > maxDeletedPoints) {
+    totalPoints -= deleted[startIdx]!.points.length;
+    startIdx += 1;
+  }
+  return deleted.slice(startIdx);
+}
+
+function evictInlineDeletedFromStrokes(
+  strokes: readonly InkStroke[],
+  remainingDeletedBudget: number,
+): readonly InkStroke[] {
+  let inlineDeletedPoints = 0;
+  for (const s of strokes) {
+    if ((s as { readonly deleted?: unknown }).deleted === true) {
+      inlineDeletedPoints += s.points.length;
+    }
+  }
+  if (inlineDeletedPoints <= remainingDeletedBudget) return strokes;
+  const out: InkStroke[] = [];
+  for (const s of strokes) {
+    if ((s as { readonly deleted?: unknown }).deleted === true && inlineDeletedPoints > remainingDeletedBudget) {
+      inlineDeletedPoints -= s.points.length;
+      continue;
+    }
+    out.push(s);
+  }
+  return out;
+}
+
 function isInkDocPayload(raw: unknown): raw is InkDocPayload {
   if (!isPlainRecord(raw)) return false;
   if (raw['logicalWidth'] !== INK_LOGICAL_WIDTH) return false;
@@ -114,14 +157,14 @@ function isInkDocPayload(raw: unknown): raw is InkDocPayload {
 
   if (raw['engine'] === 'atrament') {
     if (!Array.isArray(raw['strokes']) || raw['strokes'].length > MAX_STROKES) return false;
-    const budget = { total: 0 };
+    const activeBudget = { total: 0 };
     for (const s of raw['strokes']) {
-      if (!isValidStroke(s, budget)) return false;
+      if (!isValidStroke(s, activeBudget)) return false;
     }
     if (raw['deleted'] !== undefined) {
-      if (!Array.isArray(raw['deleted']) || raw['deleted'].length > MAX_STROKES) return false;
+      if (!Array.isArray(raw['deleted']) || raw['deleted'].length > MAX_DELETED_STROKES_INPUT) return false;
       for (const d of raw['deleted']) {
-        if (!isValidStroke(d, budget)) return false;
+        if (!isValidStroke(d)) return false;
       }
     }
     return true;
@@ -192,11 +235,31 @@ function prepareInkCanonicalPayload(rawContent: unknown): Result<{
   let canonicalPayload: Record<string, unknown>;
   switch (payload.engine) {
     case 'atrament': {
+      const rawDeleted = payload.deleted ?? [];
+      const trimmedDeleted = evictExcessTombstonesFifo(rawDeleted, INK_MAX_DELETED_POINTS);
+      let keptDeletedPoints = 0;
+      for (const d of trimmedDeleted) keptDeletedPoints += d.points.length;
+      const evictedIds =
+        trimmedDeleted.length < rawDeleted.length
+          ? new Set(
+              rawDeleted
+                .slice(0, rawDeleted.length - trimmedDeleted.length)
+                .map((d) => d.id)
+                .filter((id): id is string => typeof id === 'string' && id.length > 0),
+            )
+          : null;
+      const dedupedStrokes = evictedIds
+        ? payload.strokes.filter((s) => !(s.id && evictedIds.has(s.id)))
+        : payload.strokes;
+      const trimmedStrokes = evictInlineDeletedFromStrokes(
+        dedupedStrokes,
+        Math.max(0, INK_MAX_DELETED_POINTS - keptDeletedPoints),
+      );
       canonicalPayload = {
         engine: 'atrament',
         logicalWidth: INK_LOGICAL_WIDTH,
-        strokes: payload.strokes,
-        deleted: payload.deleted ?? [],
+        strokes: trimmedStrokes,
+        deleted: trimmedDeleted,
         ...(pngSha256 ? { pngSha256 } : {}),
       };
       break;

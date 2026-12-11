@@ -1,6 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
+import { clearInkDraftVaultOnLogout } from "@/kernel/ink-vault/ink-draft-vault";
 import { bindLearnerSession } from "@/lib/learner-session-epoch";
 import { clearAccountQueries } from "./account-query-cache";
 import { useAuthOperationOwner } from "./auth-apply";
@@ -50,6 +51,7 @@ export function useClearIdentitySessions() {
           for (const clear of [
             () => bindLearnerSession(null),
             () => bindPracticePreferenceAccount(null),
+            () => clearInkDraftVaultOnLogout(),
           ]) {
             check();
             clear();

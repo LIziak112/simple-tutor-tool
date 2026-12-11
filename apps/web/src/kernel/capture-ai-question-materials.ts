@@ -8,6 +8,7 @@ import {
   type AiMaterialUploadReceiptData,
 } from '@tutor/contract';
 import { callApiData } from '@/lib/api-response';
+import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 
 /**
  * 经过 `readableInkPngSize`（IHDR + zlib IDAT + CRC32）完整校验的 1×1 纯白 RGB PNG。
@@ -114,23 +115,29 @@ function computeLogicalHeight(strokes: readonly RasterStroke[], explicitHeight?:
   return Math.min(MAX_RASTER_HEIGHT, base);
 }
 
-function safeReadLocalStorageEntries(prefix: string): Array<{ readonly suffix: string; readonly rawValue: string }> {
-  if (typeof window === 'undefined') return [];
-  try {
-    const storage = window.localStorage;
-    const out: Array<{ readonly suffix: string; readonly rawValue: string }> = [];
-    for (let i = 0; i < storage.length; i += 1) {
-      const k = storage.key(i);
-      if (!k || !k.startsWith(prefix)) continue;
-      const val = storage.getItem(k);
-      if (val !== null) {
-        out.push({ suffix: k.slice(prefix.length), rawValue: val });
-      }
-    }
-    return out;
-  } catch {
-    return [];
+function readVaultOrLegacyEntries(prefix: string): Array<{ readonly suffix: string; readonly rawValue: string }> {
+  const bySuffix = new Map<string, string>();
+  for (const entry of inkDraftVault.listEntriesByPrefix(prefix)) {
+    bySuffix.set(entry.suffix, entry.rawValue);
   }
+  if (typeof window !== 'undefined') {
+    try {
+      const storage = window.localStorage;
+      for (let i = 0; i < storage.length; i += 1) {
+        const k = storage.key(i);
+        if (!k || !k.startsWith(prefix)) continue;
+        const suffix = k.slice(prefix.length);
+        if (bySuffix.has(suffix)) continue;
+        const val = storage.getItem(k);
+        if (val !== null) {
+          bySuffix.set(suffix, val);
+        }
+      }
+    } catch {
+      // Ignore restricted localStorage
+    }
+  }
+  return [...bySuffix.entries()].map(([suffix, rawValue]) => ({ suffix, rawValue }));
 }
 
 async function fetchJsonSafely(
@@ -158,7 +165,7 @@ async function collectAnnotationLayer(
   fetchFn: typeof fetch,
   signal?: AbortSignal,
 ): Promise<LayerVectorSnapshot | null> {
-  for (const entry of safeReadLocalStorageEntries('ownclass:question-ink:v1:')) {
+  for (const entry of readVaultOrLegacyEntries('ownclass:question-ink:v1:')) {
     try {
       const keyTuple: unknown = JSON.parse(entry.suffix);
       if (!Array.isArray(keyTuple) || keyTuple[1] !== runId || keyTuple[2] !== questionId) continue;
@@ -221,7 +228,7 @@ async function collectDraftScratchLayer(
   fetchFn: typeof fetch,
   signal?: AbortSignal,
 ): Promise<LayerVectorSnapshot | null> {
-  const candidates = safeReadLocalStorageEntries('ownclass:scratchpad:v1:');
+  const candidates = readVaultOrLegacyEntries('ownclass:scratchpad:v1:');
   let fallbackLocal: LayerVectorSnapshot | null = null;
   for (const entry of candidates) {
     try {
@@ -306,7 +313,7 @@ async function collectFormalInkLayer(
   let fallbackLocal: LayerVectorSnapshot | null = null;
   let frozenArtifactUrl: string | null = null;
 
-  for (const entry of safeReadLocalStorageEntries('ownclass:formal-answer:v1:')) {
+  for (const entry of readVaultOrLegacyEntries('ownclass:formal-answer:v1:')) {
     try {
       const keyTuple: unknown = JSON.parse(entry.suffix);
       if (!Array.isArray(keyTuple) || keyTuple[1] !== 'ink' || typeof keyTuple[2] !== 'string') continue;
@@ -384,6 +391,11 @@ function hasValidPngSignature(base64Body: string): boolean {
   }
 }
 
+function releaseOffscreenCanvas(canvas: HTMLCanvasElement): void {
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
 function renderStrokesOnWhiteCanvas(
   snapshot: LayerVectorSnapshot,
   maxBytes: number,
@@ -399,8 +411,8 @@ function renderStrokesOnWhiteCanvas(
 
   let scale = 1;
   for (let attempt = 0; attempt < 6; attempt += 1) {
-    const pixelWidth = Math.max(1, Math.round(snapshot.logicalWidth * scale));
-    const pixelHeight = Math.max(1, Math.round(snapshot.logicalHeight * scale));
+    const pixelWidth = Math.max(1, Math.min(4096, Math.round(snapshot.logicalWidth * scale)));
+    const pixelHeight = Math.max(1, Math.min(4096, Math.round(snapshot.logicalHeight * scale)));
     const canvas = document.createElement('canvas');
     canvas.width = pixelWidth;
     canvas.height = pixelHeight;
@@ -413,6 +425,7 @@ function renderStrokesOnWhiteCanvas(
     }
 
     if (!ctx) {
+      releaseOffscreenCanvas(canvas);
       return maxBytes >= FALLBACK_1X1_WHITE_PNG_BYTES
         ? {
             pixelWidth: 1,
@@ -458,6 +471,7 @@ function renderStrokesOnWhiteCanvas(
     } catch {
       dataUrl = '';
     }
+    releaseOffscreenCanvas(canvas);
 
     const prefix = 'data:image/png;base64,';
     if (!dataUrl.startsWith(prefix)) {
@@ -507,6 +521,7 @@ export async function captureAndUploadAiQuestionMaterials({
   signal,
 }: CaptureAiQuestionMaterialsInput): Promise<AiMaterialUploadReceiptData> {
   const fetchFn = fetchImpl ?? globalThis.fetch.bind(globalThis);
+  await inkDraftVault.ensureHydrated().catch(() => {});
   const snapshots: LayerVectorSnapshot[] = [];
 
   if (selection.annotation) {

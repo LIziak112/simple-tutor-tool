@@ -39,6 +39,49 @@ import {
   type InkToolConfig,
   resolveToolSpec,
 } from "../engine/types";
+import {
+  computeClampedCanvasBackingSize,
+  releaseCanvasGpuMemory,
+} from "../engine/use-ink-canvas-surface";
+
+/** Fixed-capacity ring buffer preventing unbounded timestamp array growth during long 240Hz sessions. */
+export class TimestampRingBuffer {
+  private readonly buffer: Float64Array;
+  private head = 0;
+  private size = 0;
+
+  constructor(private readonly capacity = 1024) {
+    this.buffer = new Float64Array(Math.max(16, capacity));
+  }
+
+  push(timestampMs: number): void {
+    const cap = this.buffer.length;
+    if (this.size < cap) {
+      this.buffer[(this.head + this.size) % cap] = timestampMs;
+      this.size += 1;
+    } else {
+      this.buffer[this.head] = timestampMs;
+      this.head = (this.head + 1) % cap;
+    }
+  }
+
+  countSince(cutoffMs: number): number {
+    const cap = this.buffer.length;
+    while (this.size > 0 && (this.buffer[this.head] ?? 0) < cutoffMs) {
+      this.head = (this.head + 1) % cap;
+      this.size -= 1;
+    }
+    return this.size;
+  }
+
+  getLength(): number {
+    return this.size;
+  }
+
+  getCapacity(): number {
+    return this.buffer.length;
+  }
+}
 
 /** 仅实验页使用，不改变正式作答的文档或渲染规则。 */
 export interface FeelParams {
@@ -105,15 +148,14 @@ export function createFeelSurface(
   let predicted: InkStrokePoint[] = [];
   let startStamp = 0;
   let lastStamp = -Infinity;
-  // LR-1：本笔绝对时刻与输入来源（pointerdown 捕获，随笔画提交）
   let liveStartedAt = 0;
   let livePointerKind: InkPointerKind | undefined;
   let pendingErase = new Set<number>();
   let erasePrev: Pick<InkStrokePoint, "x" | "y"> | undefined;
   let eraseActive = false;
   let reason: InkChangeReason = "stroke";
-  const samples: number[] = [];
-  const renders: number[] = [];
+  const samples = new TimestampRingBuffer(1024);
+  const renders = new TimestampRingBuffer(1024);
   const stats: FeelStats = {
     sampleRate: 0,
     renderRate: 0,
@@ -187,7 +229,6 @@ export function createFeelSurface(
       if (!wet || !wetCtx) return;
       const started = performance.now();
       clear(wetCtx, wet);
-      // 真点与预测只绘制一个轮廓，避免荧光笔重叠加深。
       if (live)
         paint(
           wetCtx,
@@ -273,7 +314,6 @@ export function createFeelSurface(
       if (decision.action !== "start") continue;
       startStamp = event.timeStamp;
       lastStamp = event.timeStamp;
-      // LR-1：落笔绝对时刻（epoch ms）与输入来源（pointerType 直录）
       liveStartedAt = Date.now();
       livePointerKind = asPointerKind(event.pointerType);
       const first = point(event, rect);
@@ -291,7 +331,6 @@ export function createFeelSurface(
         live = {
           tool: tool.type === "highlighter" ? "highlighter" : "pen",
           ...resolved.brush,
-          // LR-1：笔画身份 + 落笔绝对时刻 + 输入来源（down 捕获）
           id: mintStrokeId(),
           ...(liveStartedAt > 0 ? { startedAt: liveStartedAt } : {}),
           ...(livePointerKind !== undefined
@@ -364,7 +403,6 @@ export function createFeelSurface(
       if (changed) redrawDry();
       return;
     }
-    // raw 负责真实点也不抢占 move 的预测；只接受有界、短时的未来段。
     if (event.type === "pointermove") {
       if (predictionTimer !== null) clearTimeout(predictionTimer);
       predictionTimer = null;
@@ -394,7 +432,6 @@ export function createFeelSurface(
         }, 32);
       changed ||= previousPrediction > 0 || predicted.length > 0;
     } else if (changed) {
-      // 新真实点到达即丢弃过期预测，不等待下一次 move。
       predicted = [];
       if (predictionTimer !== null) clearTimeout(predictionTimer);
       predictionTimer = null;
@@ -413,7 +450,6 @@ export function createFeelSurface(
   };
   const prevent = (event: Event) => event.preventDefault();
   function touch(event: TouchEvent) {
-    // 同时检查新触点与在屏触点，笔先落、手掌后落也不能触发滚动。
     for (const list of [event.changedTouches, event.touches]) {
       if (!list) continue;
       for (const item of Array.from(list)) {
@@ -442,9 +478,12 @@ export function createFeelSurface(
     if (!host || !dry || !wet) return;
     const nextWidth = host.clientWidth || 500;
     const nextHeight = host.clientHeight || 400;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const pixelWidth = Math.round(nextWidth * dpr);
-    const pixelHeight = Math.round(nextHeight * dpr);
+    const { backingWidth: pixelWidth, backingHeight: pixelHeight } =
+      computeClampedCanvasBackingSize({
+        cssWidth: nextWidth,
+        cssHeight: nextHeight,
+        maxDpr: 2,
+      });
     width = nextWidth;
     height = nextHeight;
     if (dry) {
@@ -559,13 +598,11 @@ export function createFeelSurface(
       return () => listeners.delete(cb);
     },
     getStats() {
-      const now = performance.now();
-      for (const times of [samples, renders])
-        while (times[0] !== undefined && times[0] < now - 1000) times.shift();
+      const cutoff = performance.now() - 1000;
       return {
         ...stats,
-        sampleRate: samples.length,
-        renderRate: renders.length,
+        sampleRate: samples.countSince(cutoff),
+        renderRate: renders.countSince(cutoff),
         livePoints: live?.points.length ?? 0,
         predictionPoints: predicted.length,
       };
@@ -576,12 +613,16 @@ export function createFeelSurface(
       const output = document.createElement("canvas");
       output.width = dry.width;
       output.height = dry.height;
-      const ctx = output.getContext("2d");
-      if (!ctx) throw new Error("导出图片失败");
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, output.width, output.height);
-      ctx.drawImage(dry, 0, 0);
-      return canvasToPngBlob(output);
+      try {
+        const ctx = output.getContext("2d");
+        if (!ctx) throw new Error("导出图片失败");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, output.width, output.height);
+        ctx.drawImage(dry, 0, 0);
+        return await canvasToPngBlob(output);
+      } finally {
+        releaseCanvasGpuMemory(output);
+      }
     },
     destroy() {
       finish();
@@ -596,6 +637,8 @@ export function createFeelSurface(
           wet.removeEventListener(name, listener);
       window.removeEventListener("blur", blur);
       document.removeEventListener("visibilitychange", visibility);
+      releaseCanvasGpuMemory(dry);
+      releaseCanvasGpuMemory(wet);
       dry?.remove();
       wet?.remove();
       dry = null;

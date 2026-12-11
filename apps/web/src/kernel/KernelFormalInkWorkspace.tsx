@@ -18,6 +18,7 @@ import { useInkProfileSelection } from '@/features/ink/ink-profile-store';
 import { NoteToolbar } from '@/features/ink/NoteToolbar';
 import { MAX_PAPER_HEIGHT_LOGICAL } from '@/features/ink/PaperEditor';
 import { PaperPresentation } from '@/features/ink/PaperPresentation';
+import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import { KernelInkPad, type KernelInkPadController } from './KernelInkPad.js';
 
 const DEFAULT_FORMAL_PAPER_HEIGHT_LOGICAL = 640;
@@ -74,27 +75,17 @@ function computeKernelInkAutoGrowHeight(doc: KernelInkDoc, currentHeight: number
 
 function readStoredPaperHeight(draftKey: string, doc: KernelInkDoc | undefined): number {
   const inferred = inferLogicalHeightFromStrokes(doc);
-  if (typeof window === 'undefined') return inferred;
-  try {
-    const raw = window.localStorage.getItem(`${FORMAL_HEIGHT_KEY_PREFIX}${draftKey}`);
-    const parsed = raw ? Number(raw) : Number.NaN;
-    if (Number.isFinite(parsed) && parsed >= 200) {
-      return Math.min(MAX_PAPER_HEIGHT_LOGICAL, Math.max(inferred, Math.round(parsed)));
-    }
-  } catch {
-    // Storage restricted in private mode
+  const raw = inkDraftVault.readSync(`${FORMAL_HEIGHT_KEY_PREFIX}${draftKey}`);
+  const parsed = raw ? Number(raw) : Number.NaN;
+  if (Number.isFinite(parsed) && parsed >= 200) {
+    return Math.min(MAX_PAPER_HEIGHT_LOGICAL, Math.max(inferred, Math.round(parsed)));
   }
   return inferred;
 }
 
 function readStoredBackground(): NoteBackground {
-  if (typeof window === 'undefined') return 'grid';
-  try {
-    const raw = window.localStorage.getItem(FORMAL_BG_KEY);
-    if (raw === 'grid' || raw === 'line' || raw === 'white') return raw;
-  } catch {
-    // Ignore storage read restrictions
-  }
+  const raw = inkDraftVault.readSync(FORMAL_BG_KEY);
+  if (raw === 'grid' || raw === 'line' || raw === 'white') return raw;
   return 'grid';
 }
 
@@ -145,7 +136,21 @@ export function KernelFormalInkWorkspace({
   }, [profile.config]);
 
   useEffect(() => {
-    setPaperHeightLogical(readStoredPaperHeight(draftKey, initial));
+    let cancelled = false;
+    setPaperHeightLogical(readStoredPaperHeight(draftKey, latestKernelDocRef.current));
+    void inkDraftVault.ensureHydrated().then(() => {
+      if (cancelled) return;
+      setPaperHeightLogical((cur) =>
+        Math.max(cur, readStoredPaperHeight(draftKey, latestKernelDocRef.current)),
+      );
+      setBackground(readStoredBackground());
+    }).catch(() => {
+      // Ignore restricted IDB read errors
+    });
+    return () => {
+      cancelled = true;
+      inkDraftVault.flushSyncOnTeardown(`${FORMAL_HEIGHT_KEY_PREFIX}${draftKey}`);
+    };
   }, [draftKey]);
 
   useEffect(() => {
@@ -186,11 +191,7 @@ export function KernelFormalInkWorkspace({
   const persistHeight = (nextHeight: number, emitChange = true) => {
     const clamped = Math.min(MAX_PAPER_HEIGHT_LOGICAL, Math.max(200, Math.round(nextHeight)));
     setPaperHeightLogical(clamped);
-    try {
-      window.localStorage.setItem(`${FORMAL_HEIGHT_KEY_PREFIX}${draftKey}`, String(clamped));
-    } catch {
-      // Ignore storage quota errors
-    }
+    void inkDraftVault.write(`${FORMAL_HEIGHT_KEY_PREFIX}${draftKey}`, String(clamped));
     if (
       emitChange &&
       latestKernelDocRef.current.strokes.some((s) => !s.deleted && s.points.length > 0)
@@ -201,11 +202,7 @@ export function KernelFormalInkWorkspace({
 
   const changeBackground = (nextBg: NoteBackground) => {
     setBackground(nextBg);
-    try {
-      window.localStorage.setItem(FORMAL_BG_KEY, nextBg);
-    } catch {
-      // Ignore storage quota errors
-    }
+    void inkDraftVault.write(FORMAL_BG_KEY, nextBg);
   };
 
   return (

@@ -11,6 +11,7 @@ import {
   replayAtramentStroke,
 } from "../engine/atrament-stroke-renderer.ts";
 import type { InkStroke } from "../engine/ink-engine";
+import { computeClampedCanvasBackingSize, releaseCanvasGpuMemory } from "../engine/use-ink-canvas-surface";
 
 /** devicePixelRatio 上限 2（与 atrament-adapter 同口径，控制内存） */
 const MAX_DPR = 2;
@@ -97,9 +98,12 @@ export function createAtramentReplayCanvas(
   function sizeCanvas(): boolean {
     const width = container.clientWidth;
     const height = container.clientHeight;
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
-    const pixelsWide = Math.max(1, Math.round((width || 300) * dpr));
-    const pixelsHigh = Math.max(1, Math.round((height || 200) * dpr));
+    const { backingWidth: pixelsWide, backingHeight: pixelsHigh } =
+      computeClampedCanvasBackingSize({
+        cssWidth: width || 300,
+        cssHeight: height || 200,
+        maxDpr: MAX_DPR,
+      });
     if (
       width === clientWidth &&
       height === clientHeight &&
@@ -271,6 +275,7 @@ export function createAtramentReplayCanvas(
       observer.disconnect();
       resetOrdered();
       atrament.destroy();
+      releaseCanvasGpuMemory(canvas);
       canvas.remove();
     },
   };

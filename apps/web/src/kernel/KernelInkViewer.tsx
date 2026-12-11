@@ -5,12 +5,18 @@
  *   and `strokeCount` in the `hasPng === true` snapshot branch (fixing K2).
  * - Opens `InkLightbox` with explicit `portal` (`student` | `teacher` | `personal`) for full-screen
  *   zoom and stroke-by-stroke `InkReplay` playback without cross-portal 401 errors.
- * - Renders historical Excalidraw `ready_scene` artifacts directly via `InkReplay`.
+ * - Uses `useInkCanvasSurface` on `StrokeReplayCanvas` for clamped Retina DPR (`<= 12MP`, `<= 4096`)
+ *   and immediate GPU texture teardown (`canvas.width = canvas.height = 0`) on unmount.
  */
 import type { RunId } from '@learning-kernel/core';
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
 import { Maximize2, PenLine, RotateCcw } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  INK_SURFACE_LOGICAL_WIDTH,
+  syncCanvasBackingSize,
+  useInkCanvasSurface,
+} from '@/features/ink/engine/use-ink-canvas-surface';
 import { InkReplay } from '@/features/ink/replay/InkReplay';
 import { type InkReplayModel, parseInkReplayData } from '@/features/ink/replay/model';
 import { InkLightbox } from '@/features/teacher-grading/InkLightbox';
@@ -209,14 +215,15 @@ function StrokeReplayCanvas({
     setVisibleCount(strokes.length);
   }, [strokes]);
 
-  useEffect(() => {
+  const paintReplay = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    syncCanvasBackingSize(canvas, INK_SURFACE_LOGICAL_WIDTH, logicalHeight);
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const scaleX = canvas.width / 1000;
-    const scaleY = canvas.height / logicalHeight;
+    const scaleX = canvas.width / INK_SURFACE_LOGICAL_WIDTH;
+    const scaleY = canvas.height / Math.max(1, logicalHeight);
 
     for (let i = 0; i < Math.min(visibleCount, strokes.length); i++) {
       const s = strokes[i]!;
@@ -237,7 +244,16 @@ function StrokeReplayCanvas({
       ctx.stroke();
       ctx.restore();
     }
-  }, [strokes, visibleCount, logicalHeight]);
+  }, [logicalHeight, strokes, visibleCount]);
+
+  useInkCanvasSurface({
+    canvasRef,
+    onRepaint: paintReplay,
+  });
+
+  useEffect(() => {
+    paintReplay();
+  }, [paintReplay]);
 
   return (
     <div className="space-y-2">
@@ -252,7 +268,7 @@ function StrokeReplayCanvas({
         <canvas
           ref={canvasRef}
           width={1000}
-          height={logicalHeight}
+          height={Math.min(4096, logicalHeight)}
           className="block h-auto w-full"
         />
       </div>

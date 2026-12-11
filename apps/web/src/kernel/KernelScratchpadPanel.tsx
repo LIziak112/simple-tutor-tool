@@ -11,6 +11,7 @@ import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import { KernelEvidenceCanvas } from '@/features/ink/components/ink-evidence-canvas';
 import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
+import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import { KernelNoteScratchpad, type ScratchpadLayoutMode } from './KernelNoteScratchpad.js';
 
 const SCRATCH_ACTION_BTN =
@@ -116,9 +117,9 @@ export function scratchDraftKey(scope: string, nodeId: string) {
 }
 
 export function readStoredScratchStrokeCount(scope: string | undefined, nodeId: string): number {
-  if (!scope || typeof window === 'undefined') return 0;
+  if (!scope) return 0;
   try {
-    const raw = window.localStorage.getItem(scratchDraftKey(scope, nodeId));
+    const raw = inkDraftVault.readSync(scratchDraftKey(scope, nodeId));
     if (!raw) return 0;
     const parsed = localVersion.safeParse(JSON.parse(raw));
     return parsed.success ? parsed.data.document.ink.strokes.length : 0;
@@ -154,17 +155,17 @@ async function writeCloud(url: string, version: LocalVersion, signal: AbortSigna
 
 export async function flushStoredScratchpad(runId: RunId, nodeId: string, scope: string): Promise<boolean> {
   try {
+    await inkDraftVault.ensureHydrated();
     const key = scratchDraftKey(scope, nodeId);
-    const raw = localStorage.getItem(key);
-    if (raw === null) return true;
+    const raw = inkDraftVault.readSync(key);
+    if (raw === undefined) return true;
     const version = localVersion.parse(JSON.parse(raw));
     if (!version.mutationId) return true;
     const result = await writeCloud(scratchDraftUrl(runId, nodeId), version, AbortSignal.timeout(8_000));
     const revision = result.revision ?? (JSON.stringify(result.conflict?.document) === JSON.stringify(version.document)
       ? result.conflict?.revision : undefined);
-    if (revision === undefined || localStorage.getItem(key) !== raw) return false;
-    localStorage.setItem(key, JSON.stringify({ revision, document: version.document }));
-    return true;
+    if (revision === undefined || inkDraftVault.readSync(key) !== raw) return false;
+    return await inkDraftVault.write(key, JSON.stringify({ revision, document: version.document }));
   } catch {
     return false;
   }
@@ -219,17 +220,14 @@ export function KernelScratchpadPanel({
     }
   }
 
-  function persistLocal(version: LocalVersion): boolean {
+  async function persistLocal(version: LocalVersion): Promise<boolean> {
     if (!key || localReadError.current) return false;
-    try {
-      if (window.localStorage.getItem(key) !== localSnapshot.current) return false;
-      const serialized = JSON.stringify(version);
-      window.localStorage.setItem(key, serialized);
-      localSnapshot.current = serialized;
-      return true;
-    } catch {
-      return false;
-    }
+    const currentStored = inkDraftVault.readSync(key) ?? null;
+    if (currentStored !== localSnapshot.current) return false;
+    const serialized = JSON.stringify(version);
+    localSnapshot.current = serialized;
+    const ok = await inkDraftVault.write(key, serialized);
+    return ok;
   }
 
   useEffect(() => {
@@ -243,26 +241,30 @@ export function KernelScratchpadPanel({
     setLocalSaved(undefined);
     setSyncStatus('idle');
     setLimitError(false);
-    let local: LocalVersion | undefined;
-    try {
-      const raw = key ? window.localStorage.getItem(key) : null;
-      localSnapshot.current = raw;
-      if (raw !== null) local = localVersion.parse(JSON.parse(raw));
-    } catch {
-      localReadError.current = true;
-      setLocalSaved(false);
-    }
-    function localIsCurrent() {
-      try {
-        return Boolean(key && window.localStorage.getItem(key) === localSnapshot.current);
-      } catch {
-        return false;
+
+    const unsubscribeExternal = inkDraftVault.subscribeExternalChanges((changedKey, newValue) => {
+      if (key && (changedKey === key || changedKey === null) && newValue !== localSnapshot.current) {
+        setLocalSaved(false);
       }
+    });
+
+    function localIsCurrent() {
+      return Boolean(key && (inkDraftVault.readSync(key) ?? null) === localSnapshot.current);
     }
-    window.addEventListener('storage', (event) => {
-      if (key && (event.key === key || event.key === null) && event.newValue !== localSnapshot.current) setLocalSaved(false);
-    }, { signal: ac.signal });
+
     draftRead.current = (async () => {
+      let local: LocalVersion | undefined;
+      try {
+        await inkDraftVault.ensureHydrated();
+        if (ac.signal.aborted) return;
+        const raw = key ? (inkDraftVault.readSync(key) ?? null) : null;
+        localSnapshot.current = raw;
+        if (raw !== null) local = localVersion.parse(JSON.parse(raw));
+      } catch {
+        localReadError.current = true;
+        setLocalSaved(false);
+      }
+      if (ac.signal.aborted) return;
       try {
         const value = await readCloud(url, AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]));
         if (ac.signal.aborted) return;
@@ -279,8 +281,11 @@ export function KernelScratchpadPanel({
           return;
         }
         const confirmed = value;
-        if (!localReadError.current && (value.document || local)) setLocalSaved(persistLocal(confirmed));
-        update(confirmed);
+        if (!localReadError.current && (value.document || local)) {
+          const ok = await persistLocal(confirmed);
+          if (!ac.signal.aborted) setLocalSaved(ok);
+        }
+        if (!ac.signal.aborted) update(confirmed);
       } catch {
         if (ac.signal.aborted) return;
         update(local ?? { revision: 0, document: blankPaper });
@@ -288,11 +293,19 @@ export function KernelScratchpadPanel({
         setSyncStatus(navigator.onLine ? 'failed' : 'offline');
       }
     })();
+
     const retry = () => { if (live.current?.mutationId) void flush(); };
-    const onVisibility = () => { if (document.visibilityState === 'hidden') retry(); };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        if (key) inkDraftVault.flushSyncOnTeardown(key);
+        retry();
+      }
+    };
     window.addEventListener('online', retry, { signal: ac.signal });
     document.addEventListener('visibilitychange', onVisibility, { signal: ac.signal });
     return () => {
+      if (key) inkDraftVault.flushSyncOnTeardown(key);
+      unsubscribeExternal();
       ac.abort();
       clearTimeout(timer.current);
     };
@@ -328,7 +341,8 @@ export function KernelScratchpadPanel({
             ? { ...live.current, revision }
             : { revision, document: version.document };
           update(next);
-          setLocalSaved(persistLocal(next));
+          const ok = await persistLocal(next);
+          if (!ac.signal.aborted) setLocalSaved(ok);
         }
         setSyncStatus('idle');
         return true;
@@ -354,7 +368,7 @@ export function KernelScratchpadPanel({
       await draftRead.current;
       if (localReadError.current) throw new Error('演算纸本机草稿读取失败，请保持页面打开并重试');
       if (conflict.current) throw new Error('演算纸存在云端版本冲突，请先选择保留版本再更新');
-      if (live.current && !persistLocal(live.current)) {
+      if (live.current && !(await persistLocal(live.current))) {
         throw new Error('演算纸本机保存未完成，请保持页面打开并重试');
       }
       if (timer.current || inFlight.current || live.current?.mutationId) {
@@ -371,7 +385,9 @@ export function KernelScratchpadPanel({
     conflict.current = undefined;
     const version = useLocal ? { ...live.current, revision: remote.revision, mutationId: crypto.randomUUID() } : remote;
     update(version);
-    setLocalSaved(persistLocal(version));
+    void persistLocal(version).then((ok) => {
+      if (!controller.current?.signal.aborted) setLocalSaved(ok);
+    });
     setSyncStatus('idle');
     if (useLocal) void flush();
   }
@@ -387,7 +403,9 @@ export function KernelScratchpadPanel({
     setLimitError(false);
     const version = { revision: latest.revision, document: parsed.data, mutationId: crypto.randomUUID() };
     update(version);
-    setLocalSaved(persistLocal(version));
+    void persistLocal(version).then((ok) => {
+      if (!controller.current?.signal.aborted) setLocalSaved(ok);
+    });
     clearTimeout(timer.current);
     timer.current = setTimeout(() => { void flush(); }, 300);
   }

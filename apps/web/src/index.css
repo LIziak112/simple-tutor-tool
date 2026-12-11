@@ -19,7 +19,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   [data-slot="sheet-content"] {
-    transform: translateX(0);
+    transform: none;
     transition:
       transform 240ms var(--ease-drawer),
       opacity 240ms var(--ease-drawer);
@@ -54,6 +54,10 @@
     transform: translateX(100%);
   }
 
+  [data-slot="sheet-content"][data-state="closed"][data-side="bottom"] {
+    transform: translateY(100%);
+  }
+
   @starting-style {
     :is(
         [data-slot="sheet-content"],
@@ -69,6 +73,10 @@
 
     [data-slot="sheet-content"][data-state="open"][data-side="right"] {
       transform: translateX(100%);
+    }
+
+    [data-slot="sheet-content"][data-state="open"][data-side="bottom"] {
+      transform: translateY(100%);
     }
   }
 }

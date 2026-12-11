@@ -2,7 +2,7 @@
  * 干净原题防剧透重做订正工作台 + 跨题复盘上下文桥：
  * - 默认遮蔽原错选、参考答案与解析，配「查看原答案与解析」显隐开关；
  * - 客观题（单选/多选/判断/填空）支持订正台内重选并即时本地核对正误；
- * - 挂载绑定 `/api/v3/scratch-drafts/:runId/:nodeId?phase=correction` 的白名单 `PaperEditor` 订正演算纸；
+ * - 挂载绑定 `/api/v3/scratch-drafts/:runId/:nodeId?phase=correction` 的白名单 `PaperEditor` 订正演算纸（本机走 InkDraftVault 写穿落盘）；
  * - 集成错因反思笔记保存与按需展开 `GET /api/student/notebook/questions/:questionId` 跨卷历史。
  */
 import type { RunId } from '@learning-kernel/core';
@@ -24,6 +24,7 @@ import { PaperEditor } from '@/features/ink/PaperEditor';
 import { DirectiveSessionProvider } from '@/features/markdown/directives/session-context';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { randomUuid } from '@/lib/uuid';
+import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 
 export interface KernelReviewWorkspaceContextValue {
   readonly runId: RunId;
@@ -70,7 +71,7 @@ function noteDocToAtrament(doc: NoteDoc): InkDoc {
   };
 }
 
-function correctionPadStorageKey(runId: string, nodeId: string): string {
+export function correctionPadStorageKey(runId: string, nodeId: string): string {
   return `ownclass:correction-pad:v1:${JSON.stringify([runId, nodeId])}`;
 }
 
@@ -114,6 +115,7 @@ export function KernelCorrectionWorkspace({
   const [padDoc, setPadDoc] = useState<NoteDoc>(BLANK_CORRECTION_DOC);
   const padRevisionRef = useRef<number>(0);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const userEditedSinceMountRef = useRef(false);
   const [padStatus, setPadStatus] = useState<'loading' | 'ready' | 'saving' | 'saved' | 'local_only'>('loading');
 
   const [noteText, setNoteText] = useState<string>(() => initialFact?.correction?.text ?? '');
@@ -147,19 +149,26 @@ export function KernelCorrectionWorkspace({
 
   useEffect(() => {
     const ac = new AbortController();
-    let localDoc: NoteDoc | null = null;
-    try {
-      const raw = window.localStorage.getItem(storageKey);
-      if (raw) {
-        const parsed = noteDocSchema.safeParse(JSON.parse(raw));
-        if (parsed.success) localDoc = parsed.data;
-      }
-    } catch { /* ignore storage limits */ }
+    userEditedSinceMountRef.current = false;
 
     void (async () => {
+      await inkDraftVault.ensureHydrated().catch(() => {});
+      if (ac.signal.aborted) return;
+
+      let localDoc: NoteDoc | null = null;
+      try {
+        const raw = inkDraftVault.readSync(storageKey);
+        if (raw) {
+          const parsed = noteDocSchema.safeParse(JSON.parse(raw));
+          if (parsed.success) localDoc = parsed.data;
+        }
+      } catch {
+        // Ignore malformed local draft
+      }
+
       try {
         const res = await fetch(correctionScratchUrl, { credentials: 'include', headers: { 'x-portal': 'student' }, signal: ac.signal });
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || userEditedSinceMountRef.current) return;
         if (!res.ok) throw new Error('unavailable');
         const parsed = scratchCloudReadSchema.parse(await res.json());
         padRevisionRef.current = parsed.value.revision;
@@ -168,18 +177,24 @@ export function KernelCorrectionWorkspace({
         engineRef.current?.load(noteDocToAtrament(resolved));
         setPadStatus('ready');
       } catch {
-        if (ac.signal.aborted) return;
-        setPadDoc(localDoc ?? BLANK_CORRECTION_DOC);
+        if (ac.signal.aborted || userEditedSinceMountRef.current) return;
+        const resolved = localDoc ?? BLANK_CORRECTION_DOC;
+        setPadDoc(resolved);
+        engineRef.current?.load(noteDocToAtrament(resolved));
         setPadStatus('local_only');
       }
     })();
 
-    return () => { ac.abort(); clearTimeout(saveTimerRef.current); };
+    return () => {
+      // IR-08a Invariant 3: Flush pending write-through edits synchronously to IndexedDB before aborting view
+      inkDraftVault.flushSyncOnTeardown(storageKey);
+      ac.abort();
+      clearTimeout(saveTimerRef.current);
+    };
   }, [correctionScratchUrl, storageKey]);
 
-  async function flushCorrectionPad(docToSave: NoteDoc) {
+  async function flushCorrectionPadCloud(docToSave: NoteDoc) {
     setPadStatus('saving');
-    try { window.localStorage.setItem(storageKey, JSON.stringify(docToSave)); } catch { /* ignore */ }
     try {
       const res = await fetch(correctionScratchUrl, {
         method: 'PUT', credentials: 'include',
@@ -199,8 +214,11 @@ export function KernelCorrectionWorkspace({
     setPadDoc((cur) => {
       const parsed = noteDocSchema.safeParse(updater(cur));
       if (!parsed.success) return cur;
+      userEditedSinceMountRef.current = true;
+      // Write-through immediately to InkDraftVault so question switch / unmount never drops recent strokes
+      void inkDraftVault.write(storageKey, JSON.stringify(parsed.data));
       clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = setTimeout(() => { void flushCorrectionPad(parsed.data); }, 220);
+      saveTimerRef.current = setTimeout(() => { void flushCorrectionPadCloud(parsed.data); }, 220);
       return parsed.data;
     });
   }

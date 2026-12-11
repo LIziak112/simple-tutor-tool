@@ -12,6 +12,7 @@ import { installMemoOutboxBackendForTest } from "@/features/memos/memo-outbox";
 import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
 import { setGlobalTheme } from "@/features/theme/ThemeProvider";
 import { DEFAULT_THEME_ID } from "@/features/theme/theme-registry";
+import { resetInkDraftVaultForTest } from "@/kernel/ink-vault/ink-draft-vault";
 import { installEventStore, memoryEventStore } from "@/lib/event-queue-core";
 import { bindLearnerSession } from "@/lib/learner-session-epoch";
 
@@ -35,6 +36,7 @@ afterEach(() => {
   } catch {
     // 存储被打桩异常时忽略
   }
+  Object.defineProperty(window, "devicePixelRatio", { value: 1, configurable: true, writable: true });
   window.history.replaceState(null, "", "/");
   document.body.removeAttribute("style");
   document.body.removeAttribute("data-scroll-locked");
@@ -50,6 +52,7 @@ afterEach(() => {
   bindInkProfileAccount(null);
   resetSessionInputPreference();
   resetAttachmentUploadStoreForTest();
+  resetInkDraftVaultForTest();
   installEventStore(memoryEventStore());
   installMemoOutboxBackendForTest(null);
   learningContextStore.bindPrincipal(null);

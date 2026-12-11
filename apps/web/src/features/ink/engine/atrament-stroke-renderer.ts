@@ -138,10 +138,15 @@ export async function exportWhiteCanvasPng(
   const out = document.createElement("canvas");
   out.width = sourceCanvas.width;
   out.height = sourceCanvas.height;
-  const ctx = out.getContext("2d");
-  if (!ctx) throw new Error("导出失败：无法创建画布上下文");
-  ctx.fillStyle = NOTE_PAPER_BG_COLOR;
-  ctx.fillRect(0, 0, out.width, out.height);
-  ctx.drawImage(sourceCanvas, 0, 0);
-  return canvasToPngBlob(out);
+  try {
+    const ctx = out.getContext("2d");
+    if (!ctx) throw new Error("导出失败：无法创建画布上下文");
+    ctx.fillStyle = NOTE_PAPER_BG_COLOR;
+    ctx.fillRect(0, 0, out.width, out.height);
+    ctx.drawImage(sourceCanvas, 0, 0);
+    return await canvasToPngBlob(out);
+  } finally {
+    out.width = 0;
+    out.height = 0;
+  }
 }

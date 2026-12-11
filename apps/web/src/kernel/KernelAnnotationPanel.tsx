@@ -10,6 +10,7 @@ import {
   KernelEvidenceCanvas,
 } from '@/features/ink/components/ink-evidence-canvas';
 import type { InkPenColor, InkPenSize } from '@/features/ink/engine/ink-engine';
+import { SessionPrefToggleButton } from '@/features/ink/InkPad';
 import { useInkProfileSelection } from '@/features/ink/ink-profile-store';
 import { NoteToolbar } from '@/features/ink/NoteToolbar';
 import {
@@ -149,7 +150,13 @@ export function KernelAnnotationPanel({
   }, [targetId]);
 
   const { state, shown, pending, localSaved, saving, status, phase, correctionState } = sync;
-  const editable = active && !readOnly && !pending;
+  // Keep canvas writable during active network RTT (`saving === true`); lock only on an unconfirmed failed sync
+  const hasFailedUnsyncedPending = Boolean(pending && !saving);
+  const editable = active && !readOnly && !hasFailedUnsyncedPending;
+  const workingNative =
+    shown.kind === 'native' ? shown : state.kind === 'native' ? state : null;
+  const confirmedNative = state.kind === 'native' ? state : workingNative;
+
   const target =
     portalTarget ??
     (targetId && typeof document !== 'undefined' ? document.getElementById(targetId) : null);
@@ -170,41 +177,50 @@ export function KernelAnnotationPanel({
     : inkPrefs.evidenceCanvas.weight;
 
   function saveInk(strokes: NativeStroke[]) {
-    if (state.kind !== 'native' || !editable) return;
-    void sync.save(inkChange({ draft: { ...state, strokes }, mutationId: crypto.randomUUID() }), state);
+    if (!workingNative || !confirmedNative || !editable) return;
+    void sync.save(
+      inkChange({
+        draft: { ...confirmedNative, strokes },
+        mutationId: crypto.randomUUID(),
+      }),
+      confirmedNative,
+    );
   }
 
   function commitUserStrokeChange(nextStrokes: NativeStroke[]) {
-    if (state.kind !== 'native' || !editable) return;
-    setUndoStack((prev) => [...prev.slice(-39), state.strokes]);
+    if (!workingNative || !editable) return;
+    const currentStrokes = workingNative.strokes;
+    setUndoStack((prev) => [...prev.slice(-39), currentStrokes]);
     setRedoStack([]);
     saveInk(nextStrokes);
   }
 
   function handleUndo() {
-    if (state.kind !== 'native' || !editable || undoStack.length === 0) return;
+    if (!workingNative || !editable || undoStack.length === 0) return;
     const previous = undoStack[undoStack.length - 1];
     if (!previous) return;
+    const currentStrokes = workingNative.strokes;
     setUndoStack((prev) => prev.slice(0, -1));
-    setRedoStack((prev) => [...prev, state.strokes]);
+    setRedoStack((prev) => [...prev, currentStrokes]);
     saveInk(previous);
   }
 
   function handleRedo() {
-    if (state.kind !== 'native' || !editable || redoStack.length === 0) return;
+    if (!workingNative || !editable || redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
     if (!next) return;
+    const currentStrokes = workingNative.strokes;
     setRedoStack((prev) => prev.slice(0, -1));
-    setUndoStack((prev) => [...prev, state.strokes]);
+    setUndoStack((prev) => [...prev, currentStrokes]);
     saveInk(next);
   }
 
   function handleNativeCanvasGesture(stroke: EvidenceStroke) {
-    if (state.kind !== 'native' || !editable) return;
+    if (!workingNative || !editable) return;
     if (isEraserMode) {
       const destinations = new Map(placements.anchors.map((p) => [p.key, p]));
       let erasedAny = false;
-      const updated = state.strokes.map((existing) => {
+      const updated = workingNative.strokes.map((existing) => {
         if (existing.deleted) return existing;
         const dest = existing.placement && destinations.get(existing.placement.key);
         const projected = dest
@@ -234,7 +250,7 @@ export function KernelAnnotationPanel({
       coordinateHeight: placements.height,
       ...(placement ? { placement } : {}),
     };
-    commitUserStrokeChange([...state.strokes, next]);
+    commitUserStrokeChange([...workingNative.strokes, next]);
   }
 
   function addHistoricalStroke(stroke: EvidenceStroke) {
@@ -288,6 +304,8 @@ export function KernelAnnotationPanel({
         label="题干圈画画布"
         adaptToTheme
         tool="pen"
+        eraserMode={isEraserMode}
+        isErasedByPath={eraserHitsProjectedStroke}
         color={canvasColor}
         weight={canvasWeight}
         allowTouchDraw={inkPrefs.allowTouchDraw}
@@ -458,6 +476,13 @@ export function KernelAnnotationPanel({
                   onUndo={handleUndo}
                   onRedo={handleRedo}
                   disabled={!editable}
+                  fingerToggle={
+                    <SessionPrefToggleButton
+                      disabled={!editable}
+                      iconOnly
+                      className="size-11 shrink-0 p-0"
+                    />
+                  }
                   onClearRequest={() => {
                     if (editable && hasActiveStrokes) setConfirmingClear(true);
                   }}

@@ -2,6 +2,9 @@ import { z } from "zod";
 import { studentFlagSchema, teacherMarkSchema } from "./attempt.ts";
 import { selfReviewRecordSchema } from "./self-review.ts";
 
+export const MAX_DELETED_POINTS = 8_000;
+export const KERNEL_INK_MIN_SAMPLE_DISTANCE = 0.35;
+
 const kernelDraftValueSchema = z.union([
   z.string(),
   z.number(),
@@ -110,6 +113,94 @@ export interface KernelInkDoc {
   }[];
 }
 
+function quantizeCoord(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const rounded = Math.round(value * 10) / 10;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+function quantizePressure(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0.5;
+  return Math.max(0.01, Math.min(1, Math.round(value * 100) / 100));
+}
+
+function compactStrokePoints(
+  points: KernelInkDoc["strokes"][number]["points"],
+  minDistance = KERNEL_INK_MIN_SAMPLE_DISTANCE,
+): KernelInkDoc["strokes"][number]["points"] {
+  if (points.length === 0) return [];
+  const normalizePt = (pt: KernelInkDoc["strokes"][number]["points"][number]) => ({
+    x: quantizeCoord(pt.x),
+    y: quantizeCoord(pt.y),
+    pressure: quantizePressure(pt.pressure),
+    timestampMs: Number.isFinite(pt.timestampMs) ? Math.round(pt.timestampMs) : 0,
+  });
+  const first = normalizePt(points[0]!);
+  if (points.length === 1) return [first];
+  const minDistSq = minDistance * minDistance;
+  const out = [first];
+  let prev = first;
+  for (let i = 1; i < points.length; i++) {
+    const cur = normalizePt(points[i]!);
+    const dx = cur.x - prev.x;
+    const dy = cur.y - prev.y;
+    if (dx * dx + dy * dy >= minDistSq) {
+      out.push(cur);
+      prev = cur;
+    }
+  }
+  return out;
+}
+
+/**
+ * Deduplicates `< 0.35` micro-jitter points, quantizes coordinates (`0.1` logical px, `0.01` pressure),
+ * and evicts excess `deleted: true` soft-deleted strokes FIFO when deleted points exceed `maxDeletedPoints`.
+ * Active visible strokes remain 100% intact.
+ */
+export function compactKernelInkDoc(
+  doc: KernelInkDoc,
+  maxDeletedPoints = MAX_DELETED_POINTS,
+): KernelInkDoc {
+  const normalizedStrokes: KernelInkDoc["strokes"][number][] = [];
+  let deletedPoints = 0;
+  for (const stroke of doc.strokes) {
+    const points = compactStrokePoints(stroke.points);
+    if (points.length === 0) continue;
+    if (stroke.deleted) deletedPoints += points.length;
+    normalizedStrokes.push({
+      strokeId: stroke.strokeId,
+      tool: stroke.tool,
+      color: stroke.color,
+      width: stroke.width,
+      points,
+      ...(stroke.deleted === undefined ? {} : { deleted: stroke.deleted }),
+      ...(stroke.layoutRevision === undefined
+        ? {}
+        : { layoutRevision: stroke.layoutRevision }),
+    });
+  }
+  if (deletedPoints <= maxDeletedPoints) {
+    return {
+      engine: "ink-kit",
+      logicalWidth: 1000,
+      strokes: normalizedStrokes,
+    };
+  }
+  const kept: KernelInkDoc["strokes"][number][] = [];
+  for (const stroke of normalizedStrokes) {
+    if (stroke.deleted && deletedPoints > maxDeletedPoints) {
+      deletedPoints -= stroke.points.length;
+      continue;
+    }
+    kept.push(stroke);
+  }
+  return {
+    engine: "ink-kit",
+    logicalWidth: 1000,
+    strokes: kept,
+  };
+}
+
 export function parseKernelInkDraftString(
   raw: unknown,
 ): KernelInkDoc | undefined {
@@ -124,14 +215,15 @@ export function parseKernelInkDraftString(
     if (!envelope.success) return undefined;
     const { kind: _kind, ...doc } = envelope.data;
     const checked = kernelInkDocSchema.safeParse(doc);
-    return checked.success ? checked.data : undefined;
+    return checked.success ? compactKernelInkDoc(checked.data) : undefined;
   } catch {
     return undefined;
   }
 }
 
 export function serializeKernelInkDoc(doc: KernelInkDoc) {
-  const active = doc.strokes.filter(
+  const compacted = compactKernelInkDoc(doc, MAX_DELETED_POINTS);
+  const active = compacted.strokes.filter(
     (stroke) => !stroke.deleted && stroke.points.length > 0,
   );
   if (active.length === 0) return null;
@@ -151,7 +243,7 @@ export function serializeKernelInkDoc(doc: KernelInkDoc) {
     engine: "atrament" as const,
     logicalWidth: 1000 as const,
     strokes: active.map(toArtifactStroke),
-    deleted: doc.strokes.flatMap((stroke) => {
+    deleted: compacted.strokes.flatMap((stroke) => {
       const last = stroke.points.at(-1);
       return stroke.deleted && last
         ? [

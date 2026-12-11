@@ -28,15 +28,16 @@ def check_formal_ink(browser, case):
         drop_draft = expected == "lost"
         if drop_draft:
             context.add_init_script("""(() => {
-              const original = Storage.prototype.setItem;
-              Storage.prototype.setItem = function (key, value) {
-                if (this === localStorage &&
+              const originalPut = IDBObjectStore.prototype.put;
+              IDBObjectStore.prototype.put = function (value, ...rest) {
+                const recKey = value && typeof value === 'object' && typeof value.key === 'string' ? value.key : '';
+                if (this.name === 'ink_vault_kv' &&
                     sessionStorage.getItem('formal-ink-drop-draft') === '1' &&
-                    key.startsWith('ownclass:formal-answer:v1:') &&
-                    key.includes('"ink"')) {
-                  return;
+                    recKey.startsWith('ownclass:formal-answer:v1:') &&
+                    recKey.includes('"ink"')) {
+                  return { onsuccess: null, onerror: null, result: recKey };
                 }
-                return original.call(this, key, value);
+                return originalPut.call(this, value, ...rest);
               };
               const originalFetch = window.fetch.bind(window);
               window.fetch = function (input, init) {
@@ -134,16 +135,19 @@ def check_durable_replay(browser, case):
     context = browser.new_context(service_workers="block", viewport={"width": 1280, "height": 850})
     try:
         context.add_init_script("""(() => {
-          const original = Storage.prototype.setItem;
-          Storage.prototype.setItem = function (key, value) {
+          const originalPut = IDBObjectStore.prototype.put;
+          IDBObjectStore.prototype.put = function (value, ...rest) {
             const fault = sessionStorage.getItem('formal-draft-test-fault');
-            if (this === localStorage && key.startsWith('ownclass:formal-answer:v1:')) {
-              if ((fault === 'scalar' && key.includes('"scalar"')) ||
-                  (fault === 'frozen' && key.includes('"submission"') && JSON.parse(value).state === 'frozen')) {
+            const recKey = value && typeof value === 'object' && typeof value.key === 'string' ? value.key : '';
+            const recVal = value && typeof value === 'object' && typeof value.value === 'string' ? value.value : '';
+            if (this.name === 'ink_vault_kv' && recKey.startsWith('ownclass:formal-answer:v1:')) {
+              if ((fault === 'scalar' && recKey.includes('"scalar"')) ||
+                  (fault === 'frozen' && recKey.includes('"submission"') && JSON.parse(recVal).state === 'frozen')) {
+                try { this.transaction.abort(); } catch {}
                 throw new DOMException('Synthetic local draft write failure', 'QuotaExceededError');
               }
             }
-            return original.call(this, key, value);
+            return originalPut.call(this, value, ...rest);
           };
         })()""")
         commands = []
@@ -179,15 +183,37 @@ def check_durable_replay(browser, case):
             page.goto(origin + "/s/runs/" + run_id)
 
         def cache(node_id, kind):
-            return page.evaluate("""([nodeId, kind]) => {
+            return page.evaluate("""async ([nodeId, kind]) => {
+              await new Promise((r) => setTimeout(r, 20));
               const prefix = 'ownclass:formal-answer:v1:';
-              for (const key of Object.keys(localStorage)) {
-                if (!key.startsWith(prefix)) continue;
-                const [, recordKind, identifier] = JSON.parse(key.slice(prefix.length));
-                if (kind === recordKind && (identifier === nodeId || identifier.startsWith(nodeId + ':')))
-                  return JSON.parse(localStorage.getItem(key));
-              }
-              return null;
+              return await new Promise((resolve, reject) => {
+                const openReq = indexedDB.open('ownclass_plane3_offline_v2');
+                openReq.onerror = () => reject(openReq.error);
+                openReq.onsuccess = () => {
+                  const db = openReq.result;
+                  if (!db.objectStoreNames.contains('ink_vault_kv')) {
+                    db.close();
+                    resolve(null);
+                    return;
+                  }
+                  const tx = db.transaction(['ink_vault_kv'], 'readonly');
+                  const req = tx.objectStore('ink_vault_kv').getAll();
+                  req.onerror = () => { db.close(); reject(req.error); };
+                  req.onsuccess = () => {
+                    const rows = req.result || [];
+                    db.close();
+                    for (const row of rows) {
+                      if (!row || typeof row.key !== 'string' || !row.key.startsWith(prefix)) continue;
+                      const [, recordKind, identifier] = JSON.parse(row.key.slice(prefix.length));
+                      if (kind === recordKind && (identifier === nodeId || identifier.startsWith(nodeId + ':'))) {
+                        resolve(JSON.parse(row.value));
+                        return;
+                      }
+                    }
+                    resolve(null);
+                  };
+                };
+              });
             }""", [node_id, kind])
 
         def write_fault(value):

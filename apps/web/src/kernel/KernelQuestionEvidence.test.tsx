@@ -4,6 +4,7 @@ import { OwnClassKernelClient } from '@ownclass/web-sdk';
 import type { ScratchEvidence } from '@tutor/contract';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { inkDraftVault, resetInkDraftVaultForTest } from './ink-vault/ink-draft-vault.js';
 import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
 import { KernelScratchpadPanel, KernelSealedScratchpad } from './KernelScratchpadPanel.js';
 
@@ -18,6 +19,7 @@ const note: Extract<ScratchEvidence, { state: 'frozen' }>['document'] = {
 
 afterEach(() => {
   cleanup();
+  resetInkDraftVaultForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -59,7 +61,7 @@ it('keeps the three non-frozen states distinct and exposes the projected sealed 
 
 it('keeps cloud confirmation visible when local persistence fails', async () => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
-  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('storage full'); });
+  inkDraftVault.setFaultInjectorForTest(() => new Error('storage full'));
   const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json({
     ok: true, value: { revision: 3, document: note },
   }));
@@ -77,15 +79,12 @@ it('does not replace another tab’s paper when the cloud read finishes', async 
   const key = 'ownclass:scratchpad:v1:' + JSON.stringify([scope, nodeId]);
   render(<KernelScratchpadPanel runId={runId} nodeId={nodeId} scope={scope} inputEnabled onSettling={undefined} />);
 
+  await waitFor(() => expect(inkDraftVault.isHydrated()).toBe(true));
   const newDraft = JSON.stringify({ revision: 3, mutationId: 'other-tab-pending', document: note });
-  window.localStorage.setItem(key, newDraft);
-  try {
-    response.resolve(Response.json({ ok: true, value: { revision: 3, document: note } }));
-    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('本机保存未确认 · 云端已确认 v3'));
-    expect(window.localStorage.getItem(key)).toBe(newDraft);
-  } finally {
-    window.localStorage.removeItem(key);
-  }
+  inkDraftVault.simulateExternalTabWriteForTest(key, newDraft);
+  response.resolve(Response.json({ ok: true, value: { revision: 3, document: note } }));
+  await waitFor(() => expect(screen.getByRole('status').textContent).toBe('本机保存未确认 · 云端已确认 v3'));
+  expect(inkDraftVault.readSync(key)).toBe(newDraft);
 });
 
 it('rebases pending circles once and keeps the strokes from both revisions', async () => {
@@ -156,6 +155,7 @@ it('retains unconfirmed question ink in memory across online reconnects when loc
   vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
     throw new Error('SecurityError');
   });
+  inkDraftVault.setFaultInjectorForTest(() => new Error('SecurityError'));
 
   const target = document.createElement('div');
   target.id = 'stem-target-restricted';

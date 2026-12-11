@@ -1,5 +1,13 @@
-import { type PointerEvent, useEffect, useRef } from 'react';
+import { type PointerEvent, useCallback, useEffect, useRef } from 'react';
 import { drawCanvasStroke } from '@/features/ink/engine/canvas-stroke';
+import {
+  captureCanvasPointerSafely,
+  extractCoalescedPointerSamples,
+  releaseCanvasPointerSafely,
+  sampleLogicalCanvasPoint,
+  syncCanvasBackingSize,
+  useInkCanvasSurface,
+} from '@/features/ink/engine/use-ink-canvas-surface';
 
 export type EvidencePoint = { x: number; y: number; p: number; t: number };
 export interface EvidenceStroke {
@@ -20,7 +28,7 @@ function resolveDarkStrokeColor(strokeColor: string, dark: boolean): string {
   return strokeColor;
 }
 
-/** Canvas uses the document's coordinate domain, including an archived PNG's pixel dimensions. */
+/** Canvas uses the document's logical coordinate domain while dynamically scaling physical DPR (`<= 12MP`, `<= 4096`). */
 export function KernelEvidenceCanvas({
   width,
   height,
@@ -31,6 +39,8 @@ export function KernelEvidenceCanvas({
   weight = 6,
   color = '#1d4ed8',
   tool = 'pen',
+  eraserMode = false,
+  isErasedByPath,
   allowTouchDraw = false,
   adaptToTheme = false,
 }: {
@@ -43,6 +53,8 @@ export function KernelEvidenceCanvas({
   readonly weight?: number;
   readonly color?: string;
   readonly tool?: 'pen' | 'highlighter';
+  readonly eraserMode?: boolean;
+  readonly isErasedByPath?: ((stroke: EvidenceStroke, eraserPoints: readonly EvidencePoint[]) => boolean) | undefined;
   readonly allowTouchDraw?: boolean;
   readonly adaptToTheme?: boolean;
 }) {
@@ -50,40 +62,58 @@ export function KernelEvidenceCanvas({
   const gesture = useRef<{ pointer: number; startedAt: number; points: EvidencePoint[] } | null>(null);
   const seenPenRef = useRef(false);
 
-  function paint(live?: EvidenceStroke) {
-    const canvas = ref.current;
-    if (!canvas) return;
-    if (canvas.width !== width) canvas.width = width;
-    if (canvas.height !== Math.min(4096, height)) canvas.height = Math.min(4096, height);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
-    ctx.clearRect(0, 0, width, height);
-    const dark = adaptToTheme && document.documentElement.dataset['theme'] === 'dark';
-    for (const stroke of live ? [...strokes, live] : strokes) {
-      drawCanvasStroke(ctx, {
-        points: stroke.points,
-        width: stroke.weight,
-        tool: stroke.tool,
-        color: resolveDarkStrokeColor(stroke.color, dark),
-      });
+  const paint = useCallback(
+    (live?: EvidenceStroke, activeEraserPoints?: readonly EvidencePoint[]) => {
+      const canvas = ref.current;
+      if (!canvas) return;
+      const safeLogicalW = Math.max(1, width);
+      const safeLogicalH = Math.max(1, height);
+      syncCanvasBackingSize(canvas, safeLogicalW, safeLogicalH);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(canvas.width / safeLogicalW, 0, 0, canvas.height / safeLogicalH, 0, 0);
+      ctx.clearRect(0, 0, safeLogicalW, safeLogicalH);
+      const dark = adaptToTheme && document.documentElement.dataset['theme'] === 'dark';
+      const visibleStrokes =
+        activeEraserPoints && activeEraserPoints.length > 0 && isErasedByPath
+          ? strokes.filter((s) => !isErasedByPath(s, activeEraserPoints))
+          : strokes;
+      const toRender = live ? [...visibleStrokes, live] : visibleStrokes;
+      for (const stroke of toRender) {
+        drawCanvasStroke(ctx, {
+          points: stroke.points,
+          width: stroke.weight,
+          tool: stroke.tool,
+          color: resolveDarkStrokeColor(stroke.color, dark),
+        });
+      }
+    },
+    [adaptToTheme, height, isErasedByPath, strokes, width],
+  );
+
+  const repaintCurrent = useCallback(() => {
+    const live = gesture.current;
+    if (!live) {
+      paint();
+      return;
     }
-  }
+    if (eraserMode) {
+      paint(undefined, live.points);
+    } else {
+      paint({ tool, color, weight, points: live.points });
+    }
+  }, [color, eraserMode, paint, tool, weight]);
+
+  useInkCanvasSurface({
+    canvasRef: ref,
+    onRepaint: repaintCurrent,
+    adaptToTheme,
+  });
 
   useEffect(() => {
     if (!onStroke) gesture.current = null;
-    paint();
-    if (!adaptToTheme) return;
-    const theme = new MutationObserver(() => paint());
-    theme.observe(document.documentElement, { attributeFilter: ['data-theme'] });
-    return () => theme.disconnect();
-  });
-  useEffect(() => {
-    const canvas = ref.current;
-    return () => {
-      if (canvas) canvas.width = canvas.height = 0;
-    };
-  }, []);
+    repaintCurrent();
+  }, [onStroke, repaintCurrent]);
 
   function sampleCoords(
     box: DOMRect,
@@ -93,25 +123,24 @@ export function KernelEvidenceCanvas({
     timeStamp: number,
     startedAt: number,
   ): EvidencePoint {
-    const clamp = (n: number) => Math.max(0, Math.min(1, n));
+    const logical = sampleLogicalCanvasPoint(box, clientX, clientY, width, height, true);
     return {
-      x: width * (box.width > 0 ? clamp((clientX - box.left) / box.width) : 0),
-      y: height * (box.height > 0 ? clamp((clientY - box.top) / box.height) : 0),
+      x: logical.x,
+      y: logical.y,
       p: pressure > 0 ? pressure : 0.5,
       t: Math.max(0, Math.round(timeStamp - startedAt)),
     };
   }
 
   function point(e: PointerEvent<HTMLCanvasElement>, startedAt: number): EvidencePoint {
-    return sampleCoords(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY, e.pressure, e.timeStamp, startedAt);
-  }
-
-  function safeReleaseCapture(target: HTMLCanvasElement, pointerId: number) {
-    try {
-      if (target.hasPointerCapture?.(pointerId)) target.releasePointerCapture(pointerId);
-    } catch {
-      // Synthetic or already-released pointer events may omit capture state
-    }
+    return sampleCoords(
+      e.currentTarget.getBoundingClientRect(),
+      e.clientX,
+      e.clientY,
+      e.pressure,
+      e.timeStamp,
+      startedAt,
+    );
   }
 
   const ink = (points: EvidencePoint[]): EvidenceStroke => ({ tool, color, weight, points });
@@ -142,46 +171,51 @@ export function KernelEvidenceCanvas({
             return;
           }
         }
-        try {
-          e.currentTarget.setPointerCapture(e.pointerId);
-        } catch {
-          // Synthetic or detached pointer events may omit capture support
-        }
+        captureCanvasPointerSafely(e.currentTarget, e.pointerId);
         const points = [point(e, e.timeStamp)];
         gesture.current = { pointer: e.pointerId, startedAt: e.timeStamp, points };
-        paint(ink(points));
+        if (eraserMode) {
+          paint(undefined, points);
+        } else {
+          paint(ink(points));
+        }
       } : undefined}
       onPointerMove={onStroke ? (e) => {
         const live = gesture.current;
         if (!live || live.pointer !== e.pointerId || live.points.length >= 1999) return;
         const box = e.currentTarget.getBoundingClientRect();
-        const nativeEvt = e.nativeEvent as globalThis.PointerEvent & {
-          getCoalescedEvents?: () => globalThis.PointerEvent[];
-        };
-        const coalesced =
-          typeof nativeEvt.getCoalescedEvents === 'function' ? nativeEvt.getCoalescedEvents() : [];
-        if (coalesced.length > 0) {
-          for (const ce of coalesced) {
-            if (live.points.length >= 1999) break;
-            live.points.push(sampleCoords(box, ce.clientX, ce.clientY, ce.pressure, ce.timeStamp, live.startedAt));
-          }
-        } else {
-          live.points.push(sampleCoords(box, e.clientX, e.clientY, e.pressure, e.timeStamp, live.startedAt));
+        const samples = extractCoalescedPointerSamples(e.nativeEvent);
+        for (const ce of samples) {
+          if (live.points.length >= 1999) break;
+          live.points.push(
+            sampleCoords(
+              box,
+              ce.clientX,
+              ce.clientY,
+              ce.pressure ?? e.pressure,
+              ce.timeStamp ?? e.timeStamp,
+              live.startedAt,
+            ),
+          );
         }
-        paint(ink(live.points));
+        if (eraserMode) {
+          paint(undefined, live.points);
+        } else {
+          paint(ink(live.points));
+        }
       } : undefined}
       onPointerUp={onStroke ? (e) => {
         const live = gesture.current;
         if (!live || live.pointer !== e.pointerId) return;
         gesture.current = null;
-        safeReleaseCapture(e.currentTarget, e.pointerId);
+        releaseCanvasPointerSafely(e.currentTarget, e.pointerId);
         if (live.points.length > 1) live.points.push(point(e, live.startedAt));
         onStroke(ink(live.points));
       } : undefined}
       onPointerCancel={(e) => {
         if (gesture.current?.pointer !== e.pointerId) return;
         gesture.current = null;
-        safeReleaseCapture(e.currentTarget, e.pointerId);
+        releaseCanvasPointerSafely(e.currentTarget, e.pointerId);
         paint();
       }}
       onLostPointerCapture={(e) => {

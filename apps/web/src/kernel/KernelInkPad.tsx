@@ -1,13 +1,10 @@
 /**
- * Plane 3 Decoupled Handwriting Pad (`KernelInkPad`)
+ * Decoupled Handwriting Pad (`KernelInkPad`)
  *
- * Powered directly by `@ownclass/ink-kit` (`InkCanvasEngine`) with ZERO dependency on
- * legacy `apps/web/src/features/ink/*` (`atrament` / `excalidraw`).
- *
- * - Renders accepted & predicted active-stroke points frame-by-frame during drag BEFORE pointerup (PR #214).
- * - Emits confirmed `onDocChange` only after a confirmed gesture, undo, redo, or clear,
- *   keeping transient predicted points out of persisted drafts and frozen artifacts (PR #214 & PR #213).
- * - Syncs session `allowTouchDraw` (`touch-none` vs `touch-pan-y`) and custom profile color/size defaults.
+ * Powered by `@ownclass/ink-kit` (`InkCanvasEngine`) + `useInkCanvasSurface` (`IR-08b`):
+ * - Decouples `logicalWidth = 1000` pointer sampling from dynamically clamped physical DPR (`<= 12MP`, `<= 4096`).
+ * - Samples 240Hz `getCoalescedEvents?.()` frames with transient predicted wet points excluded from archived strokes.
+ * - Zeroes `canvas.width = canvas.height = 0` on unmount to immediately release iPad WebKit GPU texture memory.
  * - Preserves warm `#F1EFE9` `--paper-surface` across light, paper, and dark themes with zero transform/filter.
  */
 import {
@@ -21,6 +18,17 @@ import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useRef, us
 
 import type { KernelInkDoc, NoteBackground } from '@tutor/contract';
 import { drawInkStrokesOnCanvas } from '@/features/ink/engine/canvas-stroke';
+import {
+  captureCanvasPointerSafely,
+  extractCoalescedPointerSamples,
+  extractPredictedPointerSamples,
+  INK_SURFACE_LOGICAL_WIDTH,
+  type RawPointerSampleLike,
+  releaseCanvasPointerSafely,
+  sampleLogicalCanvasPoint,
+  syncCanvasBackingSize,
+  useInkCanvasSurface,
+} from '@/features/ink/engine/use-ink-canvas-surface';
 import { useKernelInkPreferences } from './use-kernel-ink-preferences.js';
 
 export { drawInkStrokesOnCanvas } from '@/features/ink/engine/canvas-stroke';
@@ -196,8 +204,14 @@ export function KernelInkPad({
     setVisibleStrokeCount(visible.length);
     setHasActiveStroke(active !== null);
     if (!canvas) return;
+    syncCanvasBackingSize(canvas, INK_SURFACE_LOGICAL_WIDTH, logicalHeight);
     drawInkStrokesOnCanvas(canvas, visible, active, logicalHeight);
   }, [engine, logicalHeight]);
+
+  useInkCanvasSurface({
+    canvasRef,
+    onRepaint: paintNow,
+  });
 
   useEffect(() => {
     paintNow();
@@ -265,6 +279,7 @@ export function KernelInkPad({
   }, [controllerRef, emitConfirmedChange, engine, notifyHistory, paintNow]);
 
   const cancelPointerGesture = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    releaseCanvasPointerSafely(e.currentTarget, e.pointerId);
     engine.onPointerCancel(e.pointerId);
     paintNow();
     notifyHistory();
@@ -272,25 +287,26 @@ export function KernelInkPad({
 
   const toPointSample = (
     rect: DOMRect,
-    raw: {
-      readonly pointerId: number;
-      readonly pointerType: string;
-      readonly clientX: number;
-      readonly clientY: number;
-      readonly pressure: number;
-      readonly width?: number;
-      readonly height?: number;
-    }
+    fallback: { readonly pointerId: number; readonly pointerType: string; readonly pressure: number },
+    raw: RawPointerSampleLike,
   ): PointerSample => {
-    const normX = rect.width > 0 ? ((raw.clientX - rect.left) / rect.width) * 1000 : 0;
-    const normY = rect.height > 0 ? ((raw.clientY - rect.top) / rect.height) * logicalHeight : 0;
-    const pointerType = raw.pointerType === 'pen' || raw.pointerType === 'touch' ? raw.pointerType : 'mouse';
+    const logical = sampleLogicalCanvasPoint(
+      rect,
+      raw.clientX,
+      raw.clientY,
+      INK_SURFACE_LOGICAL_WIDTH,
+      logicalHeight,
+      false,
+    );
+    const rawType = raw.pointerType ?? fallback.pointerType;
+    const pointerType = rawType === 'pen' || rawType === 'touch' ? rawType : 'mouse';
+    const rawPressure = raw.pressure ?? fallback.pressure;
     return {
-      pointerId: raw.pointerId,
+      pointerId: raw.pointerId ?? fallback.pointerId,
       pointerType,
-      x: normX,
-      y: normY,
-      pressure: raw.pressure > 0 ? raw.pressure : 0.5,
+      x: logical.x,
+      y: logical.y,
+      pressure: rawPressure > 0 ? rawPressure : 0.5,
       ...(raw.width !== undefined ? { contactWidth: raw.width } : {}),
       ...(raw.height !== undefined ? { contactHeight: raw.height } : {}),
       timestampMs: Date.now(),
@@ -315,35 +331,34 @@ export function KernelInkPad({
       role={canvasAriaLabel ? 'img' : undefined}
       aria-label={canvasAriaLabel}
       width={1000}
-      height={logicalHeight}
+      height={Math.min(4096, logicalHeight)}
       data-stroke-count={visibleStrokeCount}
       data-active-stroke={hasActiveStroke ? 'true' : 'false'}
       onPointerDown={(e) => {
         if (!inputEnabled) return;
         const rect = e.currentTarget.getBoundingClientRect();
-        const sample = toPointSample(rect, e);
+        const sample = toPointSample(rect, e, e);
         const down = engine.onPointerDown(sample);
         if (!down.accepted) return;
-        try {
-          e.currentTarget.setPointerCapture(e.pointerId);
-        } catch {
-          // Synthetic or detached pointer events may omit capture support
-        }
+        captureCanvasPointerSafely(e.currentTarget, e.pointerId);
         paintNow();
       }}
       onPointerMove={(e) => {
         if (!inputEnabled) return;
         if (e.buttons === 0 && e.pointerType === 'mouse') return;
         const rect = e.currentTarget.getBoundingClientRect();
-        const sample = toPointSample(rect, e);
-        const nativeEvt = e.nativeEvent as PointerEvent & {
-          getPredictedEvents?: () => PointerEvent[];
-        };
-        const rawPredicted =
-          typeof nativeEvt.getPredictedEvents === 'function' ? nativeEvt.getPredictedEvents() : [];
-        const predicted = rawPredicted.map((pe) => toPointSample(rect, pe));
-        const moved = engine.onPointerMove(sample, predicted);
-        if (!moved.accepted) return;
+        const coalesced = extractCoalescedPointerSamples(e.nativeEvent);
+        const predicted = extractPredictedPointerSamples(e.nativeEvent).map((pe) =>
+          toPointSample(rect, e, pe),
+        );
+        let acceptedAny = false;
+        for (let i = 0; i < coalesced.length; i++) {
+          const sample = toPointSample(rect, e, coalesced[i]!);
+          const isLast = i + 1 === coalesced.length;
+          const moved = engine.onPointerMove(sample, isLast ? predicted : undefined);
+          if (moved.accepted) acceptedAny = true;
+        }
+        if (!acceptedAny) return;
         paintNow();
       }}
       onPointerUp={(e) => {
@@ -351,6 +366,7 @@ export function KernelInkPad({
           cancelPointerGesture(e);
           return;
         }
+        releaseCanvasPointerSafely(e.currentTarget, e.pointerId);
         if (engine.finishPointerGesture(e.pointerId)) {
           emitConfirmedChange();
         } else {

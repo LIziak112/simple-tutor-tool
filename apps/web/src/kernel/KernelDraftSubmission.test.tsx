@@ -12,6 +12,7 @@ import {
   KernelAttemptWorkspace,
   type KernelWorkspaceDraftBridge,
 } from './KernelAttemptWorkspace.js';
+import { inkDraftVault, resetInkDraftVaultForTest } from './ink-vault/ink-draft-vault.js';
 import { draftStorageKey, submissionJournal } from './kernel-draft-journal.js';
 
 const runId = 'restored_run' as RunId;
@@ -100,6 +101,7 @@ function workspace(
 
 beforeEach(() => {
   localStorage.clear();
+  resetInkDraftVaultForTest();
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
   vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 404 })));
 });
@@ -107,6 +109,7 @@ beforeEach(() => {
 afterEach(() => {
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
   localStorage.clear();
+  resetInkDraftVaultForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -187,7 +190,8 @@ it('flushes debounced scalar drafts to kernel-draft-journal local storage and aw
 
   const localScope = JSON.stringify(['migration_namespace', 'migration_learner', 1, runId, 1]);
   const scalarKey = draftStorageKey(localScope, 'scalar', `${nodeId}:${response}`);
-  expect(localStorage.getItem(scalarKey)).toBe(JSON.stringify('x = 12'));
+  expect(inkDraftVault.readSync(scalarKey)).toBe(JSON.stringify('x = 12'));
+  expect(localStorage.getItem(scalarKey)).toBeNull();
 
   let settled = false;
   const preparing = preparePwaUpdate().then((prepared) => {
@@ -663,8 +667,8 @@ it('F-06: aborts hung executeCommand after timeout, releases in-flight lock, ret
   const submitBtn = screen.getByRole('button', { name: '提交本题' });
   expect(submitBtn).toBeEnabled();
 
-  const rawJournal = localStorage.getItem(journalKey);
-  expect(rawJournal).not.toBeNull();
+  const rawJournal = inkDraftVault.readSync(journalKey);
+  expect(rawJournal).toBeDefined();
   const parsedJournal = submissionJournal.parse(JSON.parse(String(rawJournal)));
   expect(parsedJournal.state).toBe('frozen');
   expect(commandCalls).toHaveLength(1);
@@ -675,7 +679,7 @@ it('F-06: aborts hung executeCommand after timeout, releases in-flight lock, ret
   fireEvent.click(submitBtn);
   await waitFor(() => expect(commandCalls).toHaveLength(2));
   expect(commandCalls[1]?.operationId).toBe(commandCalls[0]?.operationId);
-  await waitFor(() => expect(localStorage.getItem(journalKey)).toBeNull());
+  await waitFor(() => expect(inkDraftVault.readSync(journalKey)).toBeUndefined());
   handle.unmount();
 });
 

@@ -3,21 +3,46 @@ import { ActorOpaqueIdSchema, RunIdSchema, ScopeKeySchema } from '@ownclass/work
 import type { OfflineSaveResult, StoredDraftRecord } from '@ownclass/workspace-shell';
 import { z } from 'zod';
 
-const DB_NAME = 'ownclass_plane3_offline_v2';
-const DB_VERSION = 1;
-const STORE_DRAFTS = 'drafts';
-const STORE_TOMBSTONES = 'tombstones';
-const STORE_BASE_IMAGES = 'base_images';
+export const OFFLINE_IDB_NAME = 'ownclass_plane3_offline_v2';
+export const OFFLINE_IDB_VERSION = 2;
+export const STORE_DRAFTS = 'drafts';
+export const STORE_TOMBSTONES = 'tombstones';
+export const STORE_BASE_IMAGES = 'base_images';
+export const STORE_VAULT_KV = 'ink_vault_kv';
 const TOMBSTONE_CHANNEL = 'ownclass_plane3_tombstone_sync';
+
 let offlineStore: BrowserIndexedDbOfflineStore | undefined;
+let offlineStoreFactory: IDBFactory | undefined;
 
 function ignoreRestrictedStorageError(): void {
   // 受限隐私模式或已关闭数据库上的后台清理与关闭操作无需中断前台流程
 }
 
+export function hasVaultKvTransactionSupport(db: IDBDatabase | null | undefined): db is IDBDatabase {
+  if (!db || typeof db.transaction !== 'function') return false;
+  if (!db.objectStoreNames || typeof db.objectStoreNames.contains !== 'function') return true;
+  return db.objectStoreNames.contains(STORE_VAULT_KV);
+}
+
 export function getBrowserOfflineStore(): BrowserIndexedDbOfflineStore | undefined {
-  if (typeof indexedDB === 'undefined') return undefined;
-  return (offlineStore ??= new BrowserIndexedDbOfflineStore());
+  if (typeof indexedDB === 'undefined' || indexedDB === null) return undefined;
+  if (offlineStore && offlineStoreFactory !== indexedDB) {
+    offlineStore.close();
+    offlineStore = undefined;
+  }
+  if (!offlineStore) {
+    offlineStoreFactory = indexedDB;
+    offlineStore = new BrowserIndexedDbOfflineStore();
+  }
+  return offlineStore;
+}
+
+export function resetBrowserOfflineStoreForTest(): void {
+  if (offlineStore) {
+    offlineStore.close();
+    offlineStore = undefined;
+  }
+  offlineStoreFactory = undefined;
 }
 
 export function purgeBrowserOfflineTombstone(signal: ClientTombstoneSignal): void {
@@ -50,14 +75,14 @@ export function appliesOfflineTombstone(signal: ClientTombstoneSignal, meta: Sto
     : meta.learnerOpaqueId === signal.learnerOpaqueId && meta.originErasureSeq <= signal.erasedThroughSeq;
 }
 
-function reqToPromise<T>(req: IDBRequest<T>): Promise<T> {
+export function idbReqToPromise<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'));
   });
 }
 
-function txDone(tx: IDBTransaction): Promise<void> {
+export function idbTxDone(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
@@ -76,19 +101,20 @@ function abortQuietly(tx: IDBTransaction): void {
 }
 
 /**
- * Browser-native IndexedDB transactional offline store (W-A5 / W-7, P2-9 hardened):
- * - Single readwrite transaction across `drafts`, `tombstones`, and `base_images`
- * - Decrements previous baseImage refcount when a draft switches sharedBaseImageId
- * - Quietly absorbs intentional abort on tombstone hit & catches open error on close()
+ * Browser-native IndexedDB transactional offline store (W-A5 / W-7, P2-9 & PR-8 InkDraftVault hardened):
+ * - Single readwrite transaction across `drafts`, `tombstones`, `base_images`, and `ink_vault_kv`
+ * - Exposes cached synchronous `IDBDatabase` handle (`getSyncDatabase`) so teardown / pagehide
+ *   can commit write-through ink & draft mutations synchronously in the unmount call stack
  */
 export class BrowserIndexedDbOfflineStore {
   private readonly dbPromise: Promise<IDBDatabase>;
+  private syncDb: IDBDatabase | null = null;
   private readonly channel: BroadcastChannel | null;
   private readonly listeners = new Set<(signal: ClientTombstoneSignal) => void>();
 
-  constructor(dbName = DB_NAME) {
+  constructor(dbName = OFFLINE_IDB_NAME) {
     this.dbPromise = new Promise((resolve, reject) => {
-      const openReq = indexedDB.open(dbName, DB_VERSION);
+      const openReq = indexedDB.open(dbName, OFFLINE_IDB_VERSION);
       openReq.onupgradeneeded = () => {
         const db = openReq.result;
         if (!db.objectStoreNames.contains(STORE_DRAFTS)) {
@@ -100,8 +126,25 @@ export class BrowserIndexedDbOfflineStore {
         if (!db.objectStoreNames.contains(STORE_BASE_IMAGES)) {
           db.createObjectStore(STORE_BASE_IMAGES, { keyPath: 'imageId' });
         }
+        if (!db.objectStoreNames.contains(STORE_VAULT_KV)) {
+          db.createObjectStore(STORE_VAULT_KV, { keyPath: 'key' });
+        }
       };
-      openReq.onsuccess = () => resolve(openReq.result);
+      openReq.onsuccess = () => {
+        const db = openReq.result;
+        this.syncDb = db;
+        if ('onversionchange' in db) {
+          db.onversionchange = () => {
+            this.syncDb = null;
+            try {
+              db.close();
+            } catch {
+              // Ignore close errors during version upgrade
+            }
+          };
+        }
+        resolve(db);
+      };
       openReq.onerror = () => reject(openReq.error ?? new Error('Failed to open IndexedDB'));
     });
     void this.dbPromise.catch(ignoreRestrictedStorageError);
@@ -111,6 +154,30 @@ export class BrowserIndexedDbOfflineStore {
       const parsed = tombstoneMessage.safeParse(event.data);
       if (parsed.success) void this.applyTombstonePurge(parsed.data.signal, false).catch(ignoreRestrictedStorageError);
     };
+  }
+
+  getDatabase(): Promise<IDBDatabase> {
+    return this.dbPromise;
+  }
+
+  getSyncDatabase(): IDBDatabase | null {
+    return this.syncDb;
+  }
+
+  async clearAllVaultAndDraftStores(): Promise<void> {
+    const db = await this.dbPromise;
+    if (!db || typeof db.transaction !== 'function') return;
+    const storeNames = [STORE_VAULT_KV, STORE_DRAFTS, STORE_BASE_IMAGES].filter((name) =>
+      !db.objectStoreNames || typeof db.objectStoreNames.contains !== 'function'
+        ? true
+        : db.objectStoreNames.contains(name),
+    );
+    if (storeNames.length === 0) return;
+    const tx = db.transaction(storeNames, 'readwrite');
+    for (const name of storeNames) {
+      tx.objectStore(name).clear();
+    }
+    await idbTxDone(tx);
   }
 
   onTombstone(listener: (signal: ClientTombstoneSignal) => void): () => void {
@@ -124,9 +191,9 @@ export class BrowserIndexedDbOfflineStore {
     const tombStore = tx.objectStore(STORE_TOMBSTONES);
     const draftStore = tx.objectStore(STORE_DRAFTS);
 
-    const parsed = draftSchema.safeParse(await reqToPromise<unknown>(draftStore.get(scopeKey)));
+    const parsed = draftSchema.safeParse(await idbReqToPromise<unknown>(draftStore.get(scopeKey)));
     if (!parsed.success) {
-      await txDone(tx);
+      await idbTxDone(tx);
       return undefined;
     }
     const rec = parsed.data;
@@ -134,22 +201,22 @@ export class BrowserIndexedDbOfflineStore {
     const legacy = rec.meta.originErasureSeq === 0 && rec.meta.learnerOpaqueId === legacyPrincipalId;
     if (rec.scopeKey !== scopeKey || rec.meta.runId !== meta.runId ||
       (!legacy && (rec.meta.learnerOpaqueId !== meta.learnerOpaqueId || rec.meta.originErasureSeq !== meta.originErasureSeq))) {
-      await txDone(tx);
+      await idbTxDone(tx);
       return undefined;
     }
-    const runTomb = runTombstone.parse(await reqToPromise<unknown>(tombStore.get(`run:${meta.runId}`)));
+    const runTomb = runTombstone.parse(await idbReqToPromise<unknown>(tombStore.get(`run:${meta.runId}`)));
     if (runTomb) {
-      await txDone(tx);
+      await idbTxDone(tx);
       return undefined;
     }
-    const subjTomb = subjectTombstone.parse(await reqToPromise<unknown>(tombStore.get(`subj:${meta.learnerOpaqueId}`)));
+    const subjTomb = subjectTombstone.parse(await idbReqToPromise<unknown>(tombStore.get(`subj:${meta.learnerOpaqueId}`)));
     if (subjTomb && appliesOfflineTombstone(subjTomb, meta)) {
-      await txDone(tx);
+      await idbTxDone(tx);
       return undefined;
     }
     const trusted = { ...rec, meta };
     if (origin && legacy) draftStore.put(trusted);
-    await txDone(tx);
+    await idbTxDone(tx);
     return trusted;
   }
 
@@ -160,13 +227,13 @@ export class BrowserIndexedDbOfflineStore {
     const draftStore = tx.objectStore(STORE_DRAFTS);
     const imgStore = tx.objectStore(STORE_BASE_IMAGES);
 
-    const runTomb = runTombstone.parse(await reqToPromise<unknown>(tombStore.get(`run:${input.meta.runId}`)));
+    const runTomb = runTombstone.parse(await idbReqToPromise<unknown>(tombStore.get(`run:${input.meta.runId}`)));
     if (runTomb) {
       abortQuietly(tx);
       return { status: 'rejected_tombstoned', signal: { kind: 'run_erased', runId: input.meta.runId } };
     }
 
-    const subjTomb = subjectTombstone.parse(await reqToPromise<unknown>(tombStore.get(`subj:${input.meta.learnerOpaqueId}`)));
+    const subjTomb = subjectTombstone.parse(await idbReqToPromise<unknown>(tombStore.get(`subj:${input.meta.learnerOpaqueId}`)));
     if (subjTomb && appliesOfflineTombstone(subjTomb, input.meta)) {
       abortQuietly(tx);
       return {
@@ -179,11 +246,10 @@ export class BrowserIndexedDbOfflineStore {
       };
     }
 
-    const previous = draftSchema.safeParse(await reqToPromise<unknown>(draftStore.get(input.scopeKey)));
+    const previous = draftSchema.safeParse(await idbReqToPromise<unknown>(draftStore.get(input.scopeKey)));
     const prev = previous.success ? previous.data : undefined;
-    // P2-9 FIX: Decrement old sharedBaseImageId refcount when switching base images
     if (prev?.sharedBaseImageId && prev.sharedBaseImageId !== input.sharedBaseImageId) {
-      const oldImg = baseImage.parse(await reqToPromise<unknown>(imgStore.get(prev.sharedBaseImageId)));
+      const oldImg = baseImage.parse(await idbReqToPromise<unknown>(imgStore.get(prev.sharedBaseImageId)));
       if (oldImg) {
         const nextCount = Math.max(0, oldImg.refCount - 1);
         if (nextCount === 0) imgStore.delete(prev.sharedBaseImageId);
@@ -191,13 +257,13 @@ export class BrowserIndexedDbOfflineStore {
       }
     }
     if (input.sharedBaseImageId && prev?.sharedBaseImageId !== input.sharedBaseImageId) {
-      const img = baseImage.parse(await reqToPromise<unknown>(imgStore.get(input.sharedBaseImageId)));
+      const img = baseImage.parse(await idbReqToPromise<unknown>(imgStore.get(input.sharedBaseImageId)));
       if (img) {
         imgStore.put({ ...img, refCount: img.refCount + 1 });
       }
     }
     draftStore.put(input);
-    await txDone(tx);
+    await idbTxDone(tx);
     return { status: 'saved' };
   }
 
@@ -214,7 +280,7 @@ export class BrowserIndexedDbOfflineStore {
     if (signal.kind === 'run_erased') {
       tombStore.put({ key: `run:${signal.runId}`, kind: 'run_erased', runId: signal.runId });
     } else {
-      const existing = subjectTombstone.parse(await reqToPromise<unknown>(tombStore.get(`subj:${signal.learnerOpaqueId}`)));
+      const existing = subjectTombstone.parse(await idbReqToPromise<unknown>(tombStore.get(`subj:${signal.learnerOpaqueId}`)));
       const nextSeq = Math.max(existing?.erasedThroughSeq ?? -1, signal.erasedThroughSeq);
       signal = { ...signal, erasedThroughSeq: nextSeq };
       tombStore.put({
@@ -225,7 +291,7 @@ export class BrowserIndexedDbOfflineStore {
       });
     }
 
-    const allDrafts = await reqToPromise<unknown[]>(draftStore.getAll());
+    const allDrafts = await idbReqToPromise<unknown[]>(draftStore.getAll());
     const purgedScopes: ScopeKey[] = [];
     const freedBaseImages: string[] = [];
 
@@ -237,7 +303,7 @@ export class BrowserIndexedDbOfflineStore {
       draftStore.delete(rec.scopeKey);
       purgedScopes.push(rec.scopeKey);
       if (rec.sharedBaseImageId) {
-        const img = baseImage.safeParse(await reqToPromise<unknown>(imgStore.get(rec.sharedBaseImageId)));
+        const img = baseImage.safeParse(await idbReqToPromise<unknown>(imgStore.get(rec.sharedBaseImageId)));
         if (img.success && img.data) {
           const nextCount = Math.max(0, img.data.refCount - 1);
           if (nextCount === 0) {
@@ -250,7 +316,7 @@ export class BrowserIndexedDbOfflineStore {
       }
     }
 
-    await txDone(tx);
+    await idbTxDone(tx);
     for (const listen of this.listeners) listen(signal);
     if (broadcast) this.channel?.postMessage({ type: 'tombstone_applied', signal });
     return { purgedScopes, freedBaseImages };
@@ -259,9 +325,13 @@ export class BrowserIndexedDbOfflineStore {
   close(): void {
     if (offlineStore === this) {
       offlineStore = undefined;
+      offlineStoreFactory = undefined;
     }
+    this.syncDb = null;
     this.channel?.close();
     this.listeners.clear();
-    void this.dbPromise.then((db) => db.close()).catch(ignoreRestrictedStorageError);
+    void this.dbPromise.then((db) => {
+      if (db && typeof db.close === 'function') db.close();
+    }).catch(ignoreRestrictedStorageError);
   }
 }

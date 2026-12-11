@@ -7,6 +7,7 @@ import {
   type ItemId,
   type ItemVersion,
 } from '@ownclass/workspace-shell';
+import { blockHostViewportScheduler } from './block-host-scheduler.js';
 
 export interface BlockHostProps {
   readonly itemId: ItemId;
@@ -17,9 +18,9 @@ export interface BlockHostProps {
 }
 
 /**
- * Plane 3 Layer 1 React `<BlockHost>` component (W-A4 / W-5 / W-6):
- * Funnels ResizeObserver, capture-phase scroll, and visualViewport events into a single
- * rAF dirty queue backed by `DomBlockHostSurface`, never mutating historical AnnotationDocs.
+ * Layer 1 React `<BlockHost>` component (W-A4 / W-5 / W-6 / PR-8 single scheduler):
+ * Funnels per-element ResizeObserver and shared global viewport scroll/resize events through
+ * `blockHostViewportScheduler` into a single rAF batch flush backed by `DomBlockHostSurface`.
  */
 export function BlockHost({ itemId, itemVersion, className, children, renderOverlay }: BlockHostProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -56,32 +57,26 @@ export function BlockHost({ itemId, itemVersion, className, children, renderOver
     });
     setSurface(domSurface);
 
-    let rafId: number | null = null;
-    const scheduleMeasure = () => {
+    const subscription = blockHostViewportScheduler.subscribe(() => {
       domSurface.markDirty();
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        if (domSurface.flushPendingMeasurement()) {
-          setRevTick((t) => t + 1);
-        }
-      });
+      if (domSurface.flushPendingMeasurement()) {
+        setRevTick((t) => t + 1);
+      }
+    });
+
+    const scheduleLocalMeasure = () => {
+      domSurface.markDirty();
+      subscription.markDirty();
     };
 
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleMeasure) : null;
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleLocalMeasure) : null;
     ro?.observe(el);
-    el.addEventListener('scroll', scheduleMeasure, { capture: true, passive: true });
-    window.addEventListener('scroll', scheduleMeasure, { capture: true, passive: true });
-    window.visualViewport?.addEventListener('resize', scheduleMeasure);
-    window.visualViewport?.addEventListener('scroll', scheduleMeasure);
+    el.addEventListener('scroll', scheduleLocalMeasure, { capture: true, passive: true });
 
     return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      subscription.unsubscribe();
       ro?.disconnect();
-      el.removeEventListener('scroll', scheduleMeasure, { capture: true });
-      window.removeEventListener('scroll', scheduleMeasure, { capture: true });
-      window.visualViewport?.removeEventListener('resize', scheduleMeasure);
-      window.visualViewport?.removeEventListener('scroll', scheduleMeasure);
+      el.removeEventListener('scroll', scheduleLocalMeasure, { capture: true });
     };
   }, [itemId, itemVersion]);
 

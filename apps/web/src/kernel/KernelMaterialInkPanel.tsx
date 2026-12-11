@@ -16,6 +16,16 @@ import { type ReactNode, useCallback, useLayoutEffect, useRef, useSyncExternalSt
 import { appliesOfflineTombstone, type BrowserIndexedDbOfflineStore } from './indexeddb-offline-adapter.js';
 import type { KernelInkPreferences } from './use-kernel-ink-preferences.js';
 import { drawInkStrokesOnCanvas } from '@/features/ink/engine/canvas-stroke';
+import {
+  captureCanvasPointerSafely,
+  extractCoalescedPointerSamples,
+  extractPredictedPointerSamples,
+  type RawPointerSampleLike,
+  releaseCanvasPointerSafely,
+  sampleLogicalCanvasPoint,
+  syncCanvasBackingSize,
+  useInkCanvasSurface,
+} from '@/features/ink/engine/use-ink-canvas-surface';
 import './material-ink.css';
 
 type MaterialInkStore = Pick<BrowserIndexedDbOfflineStore, 'loadDraft' | 'saveDraft' | 'onTombstone'>;
@@ -669,9 +679,9 @@ export function KernelMaterialInkOverlay({
     const rect = canvas.getBoundingClientRect();
     const canvasLogicalHeight = logicalHeightFor(rect);
     if (canvasLogicalHeight <= 0) return;
-    const height = Math.min(MAX_CANVAS_HEIGHT, Math.ceil(canvasLogicalHeight));
-    if (canvas.width !== LOGICAL_WIDTH) canvas.width = LOGICAL_WIDTH;
-    if (canvas.height !== height) canvas.height = height;
+    syncCanvasBackingSize(canvas, LOGICAL_WIDTH, canvasLogicalHeight, {
+      maxSidePixels: MAX_CANVAS_HEIGHT,
+    });
     const snapshot = controller.getSnapshot();
     const legacy = snapshot.showLegacy ? snapshot.legacy : null;
     const style = getComputedStyle(canvas);
@@ -696,41 +706,29 @@ export function KernelMaterialInkOverlay({
     if (hasCanvas) repaint();
   }, [hasCanvas, repaint, snap.strokes, snap.activeStroke, snap.showLegacy, layoutRev]);
 
-  useLayoutEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(repaint);
-    resize?.observe(canvas);
-    const theme = new MutationObserver(repaint);
-    theme.observe(document.documentElement, { attributeFilter: ['data-theme'] });
-    return () => {
-      resize?.disconnect();
-      theme.disconnect();
-      canvas.width = canvas.height = 0;
-    };
-  }, [hasCanvas, repaint]);
+  useInkCanvasSurface({
+    canvasRef,
+    onRepaint: repaint,
+    adaptToTheme: true,
+    enabled: hasCanvas,
+  });
 
   const toSample = (
     rect: DOMRect,
-    raw: {
-      readonly pointerId: number;
-      readonly pointerType: string;
-      readonly clientX: number;
-      readonly clientY: number;
-      readonly pressure: number;
-      readonly width?: number;
-      readonly height?: number;
-    }
+    fallback: { readonly pointerId: number; readonly pointerType: string; readonly pressure: number },
+    raw: RawPointerSampleLike,
   ): PointerSample => {
-    const scale = rect.width > 0 ? LOGICAL_WIDTH / rect.width : 0;
-    const pointerType =
-      raw.pointerType === 'pen' || raw.pointerType === 'touch' ? raw.pointerType : 'mouse';
+    const logicalH = logicalHeightFor(rect);
+    const logical = sampleLogicalCanvasPoint(rect, raw.clientX, raw.clientY, LOGICAL_WIDTH, logicalH, true);
+    const rawType = raw.pointerType ?? fallback.pointerType;
+    const pointerType = rawType === 'pen' || rawType === 'touch' ? rawType : 'mouse';
+    const rawPressure = raw.pressure ?? fallback.pressure;
     return {
-      pointerId: raw.pointerId,
+      pointerId: raw.pointerId ?? fallback.pointerId,
       pointerType,
-      x: Math.max(0, Math.min(LOGICAL_WIDTH, (raw.clientX - rect.left) * scale)),
-      y: Math.max(0, Math.min(logicalHeightFor(rect), (raw.clientY - rect.top) * scale)),
-      pressure: raw.pressure > 0 ? raw.pressure : 0.5,
+      x: logical.x,
+      y: logical.y,
+      pressure: rawPressure > 0 ? rawPressure : 0.5,
       ...(raw.width !== undefined ? { contactWidth: raw.width } : {}),
       ...(raw.height !== undefined ? { contactHeight: raw.height } : {}),
       timestampMs: Date.now(),
@@ -759,13 +757,9 @@ export function KernelMaterialInkOverlay({
         const rect = e.currentTarget.getBoundingClientRect();
         if (logicalHeightFor(rect) <= 0) return;
         freezeCanvasLayout(controller, e.currentTarget, rect);
-        const down = controller.engine.onPointerDown(toSample(rect, e));
+        const down = controller.engine.onPointerDown(toSample(rect, e, e));
         if (!down.accepted) return;
-        try {
-          e.currentTarget.setPointerCapture(e.pointerId);
-        } catch {
-          // Synthetic test events may omit setPointerCapture
-        }
+        captureCanvasPointerSafely(e.currentTarget, e.pointerId);
         controller.notifyLivePointerFrame();
         repaint();
       }}
@@ -773,20 +767,24 @@ export function KernelMaterialInkOverlay({
         if (!interactive) return;
         if (e.buttons === 0 && e.pointerType === 'mouse') return;
         const rect = e.currentTarget.getBoundingClientRect();
-        const nativeEvt = e.nativeEvent as PointerEvent & {
-          getPredictedEvents?: () => PointerEvent[];
-        };
-        const predicted =
-          typeof nativeEvt.getPredictedEvents === 'function'
-            ? nativeEvt.getPredictedEvents().map((pe) => toSample(rect, pe))
-            : [];
-        const moved = controller.engine.onPointerMove(toSample(rect, e), predicted);
-        if (!moved.accepted) return;
+        const coalesced = extractCoalescedPointerSamples(e.nativeEvent);
+        const predicted = extractPredictedPointerSamples(e.nativeEvent).map((pe) =>
+          toSample(rect, e, pe),
+        );
+        let acceptedAny = false;
+        for (let i = 0; i < coalesced.length; i++) {
+          const sample = toSample(rect, e, coalesced[i]!);
+          const isLast = i + 1 === coalesced.length;
+          const moved = controller.engine.onPointerMove(sample, isLast ? predicted : undefined);
+          if (moved.accepted) acceptedAny = true;
+        }
+        if (!acceptedAny) return;
         controller.notifyLivePointerFrame();
         repaint();
       }}
       onPointerUp={(e) => {
         if (!interactive) return;
+        releaseCanvasPointerSafely(e.currentTarget, e.pointerId);
         if (controller.engine.finishPointerGesture(e.pointerId)) {
           controller.commitStrokesMutation();
         } else {
@@ -795,6 +793,7 @@ export function KernelMaterialInkOverlay({
         repaint();
       }}
       onPointerCancel={(e) => {
+        releaseCanvasPointerSafely(e.currentTarget, e.pointerId);
         controller.engine.onPointerCancel(e.pointerId);
         controller.notifyLivePointerFrame();
         repaint();
