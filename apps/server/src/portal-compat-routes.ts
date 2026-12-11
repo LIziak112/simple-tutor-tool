@@ -14,6 +14,7 @@ import type { Hono } from 'hono';
 import { z } from 'zod';
 import {
   DEVICE_ID_HEADER,
+  type PublicSessionSnapshot,
   personalRegisterRequestSchema,
   studentLoginRequestSchema,
   teacherLoginRequestSchema,
@@ -124,6 +125,84 @@ export function mountOriginalPortalShellRoutes(deps: MountPortalCompatDeps): voi
   app.get('/api/public/health', (c) =>
     c.json({ ok: true, data: { time: clock.nowIso() } })
   );
+
+  // 0b. Public Zero-401 Session Snapshot (HomePage, StudentLoginPage, standalone /dev/ink-feel)
+  app.get('/api/public/session', (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const cookieHeader = c.req.header('cookie');
+    const tTok = readCookieValue(cookieHeader, TEACHER_SESSION_COOKIE);
+    const sTok = readCookieValue(cookieHeader, STUDENT_SESSION_COOKIE);
+    if (!tTok && !sTok) {
+      return c.json({ ok: true, data: { teacher: null, student: null } });
+    }
+    const nowIso = clock.nowIso();
+    const rawTSess = tTok ? sessionStore.findByToken(tTok, nowIso) : null;
+    const rawSSess = sTok ? sessionStore.findByToken(sTok, nowIso) : null;
+    let tSess = rawTSess?.subjectType === 'teacher' ? rawTSess : null;
+    let sSess = rawSSess?.subjectType === 'student' ? rawSSess : null;
+
+    const db = getDb();
+    const groupMismatch =
+      Boolean(tSess && sSess) &&
+      (tSess!.sessionGroupId !== undefined || sSess!.sessionGroupId !== undefined) &&
+      (!tSess!.sessionGroupId || tSess!.sessionGroupId !== sSess!.sessionGroupId);
+    const validPersonalPair = Boolean(
+      tSess?.isPersonalAccount &&
+        sSess?.isPersonalAccount &&
+        tSess.namespaceId === sSess.namespaceId &&
+        !groupMismatch &&
+        personalAccountOwner(db, tSess.namespaceId) === tSess.subjectId,
+    );
+    if (tSess?.isPersonalAccount && !validPersonalPair) tSess = null;
+    if (sSess?.isPersonalAccount && !validPersonalPair) sSess = null;
+
+    let teacher: PublicSessionSnapshot['teacher'] = null;
+    if (tSess && !isAccountDisabled(db, tSess.subjectId)) {
+      const tRow = teacherMeRowSchema.parse(
+        db
+          .prepare("SELECT account_id, username, created_at FROM host_accounts WHERE account_id = ? AND namespace_id = ? AND role = 'teacher' LIMIT 1")
+          .get(tSess.subjectId, tSess.namespaceId),
+      );
+      if (tRow) {
+        const isPersonal = Boolean(tSess.isPersonalAccount);
+        const isAdmin = !isPersonal && deps.isAdminPrincipal(tRow.account_id);
+        teacher = {
+          id: publicHostId(tRow.account_id),
+          loginName: tRow.username,
+          isAdmin,
+          canManageInstanceBackup: isAdmin,
+          accountKind: isPersonal ? 'personal' : 'class',
+          createdAt: tRow.created_at,
+        };
+      }
+    }
+
+    let student: PublicSessionSnapshot['student'] = null;
+    if (sSess) {
+      const sRow = studentMeRowSchema.parse(
+        db
+          .prepare('SELECT student_id, display_name FROM host_students WHERE student_id = ? AND namespace_id = ? LIMIT 1')
+          .get(sSess.subjectId, sSess.namespaceId),
+      );
+      const settings = sRow ? readStudentLoginSettings(db, sSess.namespaceId, sSess.subjectId) : null;
+      if (sRow && settings && !settings.archived) {
+        const isPersonal = Boolean(sSess.isPersonalAccount);
+        student = {
+          id: publicStudentId(sSess.subjectId),
+          displayName: sRow.display_name,
+          loginName: isPersonal ? (teacher?.loginName ?? settings.loginName ?? sRow.display_name) : (settings.loginName ?? sRow.display_name),
+          linkEnabled: isPersonal ? false : settings.linkEnabled,
+          passwordEnabled: isPersonal ? true : settings.passwordEnabled,
+          accountKind: isPersonal ? 'personal' : 'class',
+        };
+      }
+    }
+
+    if (validPersonalPair && (!teacher || !student)) {
+      return c.json({ ok: true, data: { teacher: null, student: null } });
+    }
+    return c.json({ ok: true, data: { teacher, student } });
+  });
 
   // 1. Public Config & Teacher Status (used by main.tsx PWA check, HomePage, SetupPage, LoginPage)
   app.get('/api/public/config', (c) => {

@@ -16,8 +16,7 @@ import {
 } from "lucide-react";
 import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
-import { useStudentMe } from "@/features/auth/student-auth";
-import { useTeacherMe } from "@/features/auth/teacher-auth";
+import { usePublicSession } from "@/features/auth/public-session";
 import { usePortalClients } from "@/features/runtime/portal-runtime";
 import { useTheme } from "@/features/theme/ThemeProvider";
 import type { ThemeId } from "@/features/theme/theme-registry";
@@ -129,17 +128,18 @@ export function HomePage() {
     queryFn: fetchHealth,
   });
   const { data } = healthQuery;
-  const studentMe = useStudentMe();
-  const teacherMe = useTeacherMe();
+  const publicSession = usePublicSession();
+  const studentSnapshot = publicSession.data?.student ?? null;
+  const teacherSnapshot = publicSession.data?.teacher ?? null;
   const student =
-    studentMe.data?.accountKind === "class" ? studentMe.data : undefined;
+    studentSnapshot?.accountKind === "class" ? studentSnapshot : undefined;
   const teacher =
-    teacherMe.data?.accountKind === "class" ? teacherMe.data : undefined;
+    teacherSnapshot?.accountKind === "class" ? teacherSnapshot : undefined;
   const personalStudent =
-    studentMe.data?.accountKind === "personal" ? studentMe.data : null;
+    studentSnapshot?.accountKind === "personal" ? studentSnapshot : null;
   const personalTeacher =
-    teacherMe.data?.accountKind === "personal" ? teacherMe.data : null;
-  const isAdmin = teacherMe.data?.isAdmin === true;
+    teacherSnapshot?.accountKind === "personal" ? teacherSnapshot : null;
+  const isAdmin = teacherSnapshot?.isAdmin === true;
 
   const containerWidth = isAdmin ? "max-w-[820px]" : "max-w-4xl";
   const gridCols = isAdmin ? "sm:grid-cols-2" : "sm:grid-cols-3";
@@ -256,15 +256,15 @@ export function HomePage() {
             !student && !teacher && (personalStudent || personalTeacher),
           )}
         />
-        {isAdmin && teacherMe.data && (
+        {isAdmin && teacherSnapshot && (
           <RoleEntryCard
             to={PORTALS.admin.homePath}
             icon={ShieldCheck}
             title={PORTALS.admin.label}
-            badgeText={`已登录：${teacherMe.data.loginName}`}
+            badgeText={`已登录：${teacherSnapshot.loginName}`}
             badgeTone="admin"
             description="管理全站教师账号、自助注册开关、个人注册邀请码与共享文件目录。"
-            actionLabel={`以${teacherMe.data.loginName}身份进入`}
+            actionLabel={`以${teacherSnapshot.loginName}身份进入`}
           />
         )}
       </section>

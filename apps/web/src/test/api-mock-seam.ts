@@ -103,6 +103,7 @@ export const fetchPendingMarksApi = defaultClientServices.fetchPendingMarksApi;
 export const fetchPracticeFeedbackSettings =
   defaultClientServices.fetchPracticeFeedbackSettings;
 export const fetchPublicConfig = defaultClientServices.fetchPublicConfig;
+export const fetchPublicSession = defaultClientServices.fetchPublicSession;
 export const fetchQuestionDetail = defaultClientServices.fetchQuestionDetail;
 export const fetchQuestionReviewApi =
   defaultClientServices.fetchQuestionReviewApi;

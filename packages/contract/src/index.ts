@@ -20,6 +20,7 @@ export * from "./attempt-summary.ts";
 export * from "./attempt-time-ledger.ts";
 export * from "./attempt-timing.ts";
 export * from "./attempt.ts";
+export * from "./auth-api.ts";
 export * from "./auth.ts";
 export * from "./backup-api.ts";
 export * from "./capability.ts";

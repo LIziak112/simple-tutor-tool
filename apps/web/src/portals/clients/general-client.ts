@@ -14,6 +14,8 @@ import {
   type ImportPreviewRequest,
   publicConfigDataSchema,
   type PublicConfigData,
+  publicSessionSnapshotSchema,
+  type PublicSessionSnapshot,
   specFileContentTypes,
   type SpecFileName,
   teacherInfoSchema,
@@ -63,6 +65,15 @@ export function createGeneralClient(
   }
   function fetchPublicConfig(): Promise<PublicConfigData> {
     return api.request(publicConfigDataSchema, "/api/public/config");
+  }
+  function fetchPublicSession(
+    signal?: AbortSignal,
+  ): Promise<PublicSessionSnapshot> {
+    return api.request(
+      publicSessionSnapshotSchema,
+      "/api/public/session",
+      signal === undefined ? {} : { signal },
+    );
   }
   async function fetchSpecFile(file: SpecFileName): Promise<string> {
     let res: Response;
@@ -160,6 +171,7 @@ export function createGeneralClient(
     saveBlobAs,
     fetchTeacherStatus,
     fetchPublicConfig,
+    fetchPublicSession,
     fetchSpecFile,
     setupTeacher,
     loginTeacher,

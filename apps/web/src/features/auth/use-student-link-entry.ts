@@ -6,6 +6,7 @@ import {
 } from "@/features/runtime/portal-runtime";
 import { captureAccountIdentity } from "./account-identity";
 import type { AuthOperation } from "./auth-operation";
+import { publicSessionKey } from "./public-session";
 import { studentMeKey, useApplyStudentAuthed } from "./student-auth";
 
 type EntryResult = {
@@ -40,6 +41,8 @@ export function useStudentLinkEntry(token: string) {
     const identity = captureAccountIdentity(queryClient, "student");
     const hadInFlightMe =
       queryClient.isFetching({ queryKey: studentMeKey, exact: true }) > 0;
+    const hadInFlightPublicSession =
+      queryClient.isFetching({ queryKey: publicSessionKey, exact: true }) > 0;
     const id = ++generation.current;
     const controller = new AbortController();
     const ownsEntry = () =>
@@ -50,11 +53,15 @@ export function useStudentLinkEntry(token: string) {
     async function exchange() {
       if (!ownsEntry()) return;
       try {
-        if (hadInFlightMe) {
-          await queryClient.cancelQueries({
-            queryKey: studentMeKey,
-            exact: true,
-          });
+        if (hadInFlightMe || hadInFlightPublicSession) {
+          await Promise.all([
+            ...(hadInFlightMe
+              ? [queryClient.cancelQueries({ queryKey: studentMeKey, exact: true })]
+              : []),
+            ...(hadInFlightPublicSession
+              ? [queryClient.cancelQueries({ queryKey: publicSessionKey, exact: true })]
+              : []),
+          ]);
           if (!ownsEntry()) return;
         }
         if (!isCurrent())

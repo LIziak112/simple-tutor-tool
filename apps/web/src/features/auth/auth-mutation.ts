@@ -10,6 +10,7 @@ import {
   type AuthRole,
   createAuthOperation,
 } from "./auth-operation";
+import { publicSessionKey } from "./public-session";
 export interface AuthConfirmation {
   readonly signal: AbortSignal;
   isCurrent(): boolean;
@@ -50,12 +51,17 @@ export function useAccountMutation<Data, Variables = void>(
           (role) =>
             cache.isFetching({ queryKey: [role, "me"], exact: true }) > 0,
         );
-        if (fetchingMeRoles.length > 0) {
-          await Promise.all(
-            fetchingMeRoles.map((role) =>
+        const fetchingPublicSession =
+          cache.isFetching({ queryKey: publicSessionKey, exact: true }) > 0;
+        if (fetchingMeRoles.length > 0 || fetchingPublicSession) {
+          await Promise.all([
+            ...fetchingMeRoles.map((role) =>
               cache.cancelQueries({ queryKey: [role, "me"], exact: true }),
             ),
-          );
+            ...(fetchingPublicSession
+              ? [cache.cancelQueries({ queryKey: publicSessionKey, exact: true })]
+              : []),
+          ]);
           operation.assertCurrent();
         }
         let data: Data;

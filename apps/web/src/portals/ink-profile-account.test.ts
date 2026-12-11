@@ -7,6 +7,7 @@ it("个人管理手写页只读取管理主体，个人学习页只读取学习�
   const clients = {
     fetchTeacherMe: vi.fn(async () => ({ id: "teacher" })),
     fetchStudentMe: vi.fn(async () => ({ id: "student" })),
+    fetchPublicSession: vi.fn(async () => ({ teacher: null, student: null })),
   };
   expect(
     await resolveInkProfileAccount(
@@ -16,6 +17,7 @@ it("个人管理手写页只读取管理主体，个人学习页只读取学习�
     ),
   ).toEqual({ role: "teacher", id: "teacher" });
   expect(clients.fetchStudentMe).not.toHaveBeenCalled();
+  expect(clients.fetchPublicSession).not.toHaveBeenCalled();
   expect(
     await resolveInkProfileAccount(
       createPortalRoutes("personal"),
@@ -24,12 +26,13 @@ it("个人管理手写页只读取管理主体，个人学习页只读取学习�
     ),
   ).toEqual({ role: "student", id: "student" });
 });
-it("个人学习会话失效不借管理Cookie继续配置，全局独立试写页保留旧降级", async () => {
+it("个人学习会话失效不借管理Cookie继续配置，独立 /dev/ink-feel 走零 401 公开快照探测", async () => {
   const clients = {
     fetchTeacherMe: vi.fn(async () => ({ id: "teacher" })),
     fetchStudentMe: vi.fn(async () => {
       throw new ApiError("UNAUTHORIZED", "请登录", 401);
     }),
+    fetchPublicSession: vi.fn(async () => ({ teacher: null, student: null })),
   };
   await expect(
     resolveInkProfileAccount(
@@ -39,11 +42,28 @@ it("个人学习会话失效不借管理Cookie继续配置，全局独立试写�
     ),
   ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
   expect(clients.fetchTeacherMe).not.toHaveBeenCalled();
+
+  clients.fetchStudentMe.mockClear();
   expect(
     await resolveInkProfileAccount(
       createPortalRoutes("student"),
-      "/ink-feel",
+      "/dev/ink-feel",
       clients,
     ),
-  ).toEqual({ role: "teacher", id: "teacher" });
+  ).toBeNull();
+  expect(clients.fetchPublicSession).toHaveBeenCalledTimes(1);
+  expect(clients.fetchStudentMe).not.toHaveBeenCalled();
+  expect(clients.fetchTeacherMe).not.toHaveBeenCalled();
+
+  clients.fetchPublicSession.mockResolvedValueOnce({
+    teacher: { id: "teacher-pub" },
+    student: null,
+  });
+  expect(
+    await resolveInkProfileAccount(
+      createPortalRoutes("student"),
+      "/dev/ink-feel",
+      clients,
+    ),
+  ).toEqual({ role: "teacher", id: "teacher-pub" });
 });

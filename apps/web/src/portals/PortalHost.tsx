@@ -42,6 +42,16 @@ export function isStudentLinkEntryPath(pathname: string): boolean {
   );
 }
 
+/** 识别匿名公开落地页、独立开发试写页与认证登录壳：禁用严格 `/api/*\/me` 探测以清零冷启动 401 噪音。 */
+export function isAnonymousOrAuthShellPath(pathname: string): boolean {
+  return (
+    pathname === "/" ||
+    pathname === "/dev" ||
+    pathname.startsWith("/dev/") ||
+    /^\/(?:s|t|p)\/(?:login|register|setup)(?:\/|$)/i.test(pathname)
+  );
+}
+
 function roleSessionQuery(role: "student" | "teacher") {
   return {
     queryKey: [role, "me"] as const,
@@ -74,13 +84,14 @@ export function PortalHost({ children }: { children: ReactNode }) {
       : "learning";
   const role = view === "management" ? "teacher" : "student";
   const isLinkEntry = role === "student" && isStudentLinkEntryPath(pathname);
+  const isPublicOrAuthShell = isAnonymousOrAuthShellPath(pathname);
   const session = useQuery<StudentMeData | TeacherInfo>({
     ...roleSessionQuery(role),
-    enabled: !isLinkEntry,
+    enabled: !isLinkEntry && !isPublicOrAuthShell,
   });
   const peer = useQuery<StudentMeData | TeacherInfo>({
     ...roleSessionQuery(role === "student" ? "teacher" : "student"),
-    enabled: portal === "personal",
+    enabled: portal === "personal" && !isPublicOrAuthShell,
   });
   // 个人端沿用两侧既有缓存；任一侧变化都撤销旧租约，不把新Cookie借给旧工作。
   const pairedSubjectId =

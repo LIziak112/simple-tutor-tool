@@ -1,3 +1,5 @@
+import { useQueryClient } from "@tanstack/react-query";
+import type { StudentMeData } from "@tutor/contract";
 import { GraduationCap, Loader2, LogIn, TriangleAlert } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from "react-router";
@@ -5,14 +7,18 @@ import { AuthCardShell } from "@/components/patterns/AuthCardShell";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { LoginShell } from "@/features/auth/LoginShell";
-import { useLoginStudent, useStudentMe } from "@/features/auth/student-auth";
+import { usePublicSession } from "@/features/auth/public-session";
+import { studentMeKey, useLoginStudent } from "@/features/auth/student-auth";
 import { ApiError } from "@/lib/api-response";
 import { safeReturnTo } from "@/portals/registry";
 
 export default function StudentLoginPage() {
   const [searchParams] = useSearchParams();
   const returnTo = searchParams.get("returnTo");
-  const meQuery = useStudentMe();
+  const publicSession = usePublicSession();
+  const cachedStudent = useQueryClient().getQueryData<StudentMeData>(studentMeKey);
+  const activeStudent =
+    publicSession.data !== undefined ? publicSession.data.student : (cachedStudent ?? null);
   const loginMutation = useLoginStudent();
   const navigate = useNavigate();
   const [loginName, setLoginName] = useState("");
@@ -28,15 +34,17 @@ export default function StudentLoginPage() {
   const needsTeacher = teacherRequiredFor === normalizedLoginName;
 
   if (
-    meQuery.isSuccess &&
-    ((!forcePasswordLogin && loginMutation.isIdle) || loginMutation.isSuccess)
+    (activeStudent !== null && !forcePasswordLogin && loginMutation.isIdle) ||
+    (loginMutation.isSuccess && activeStudent !== null)
   ) {
     return (
       <Navigate
         to={
           loginMutation.isSuccess
             ? safeReturnTo(returnTo, "student")
-            : "/s/home"
+            : activeStudent.accountKind === "personal"
+              ? "/p/learn/home"
+              : "/s/home"
         }
         replace
       />
@@ -83,11 +91,11 @@ export default function StudentLoginPage() {
           className="flex flex-col gap-[clamp(0.75rem,1.6dvh,1rem)]"
           onSubmit={handleSubmit}
         >
-          {forcePasswordLogin && meQuery.isSuccess ? (
+          {forcePasswordLogin && activeStudent !== null ? (
             <p className="rounded-lg border border-[var(--border-hairline)] bg-muted/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
-              当前浏览器已登录「{meQuery.data.displayName}」。输入新的登录名与密码可切换账号，或{" "}
+              当前浏览器已登录「{activeStudent.displayName}」。输入新的登录名与密码可切换账号，或{" "}
               <Link
-                to={meQuery.data.accountKind === "personal" ? "/p/learn/home" : "/s/home"}
+                to={activeStudent.accountKind === "personal" ? "/p/learn/home" : "/s/home"}
                 className="font-medium text-primary underline underline-offset-2"
               >
                 继续使用当前账号

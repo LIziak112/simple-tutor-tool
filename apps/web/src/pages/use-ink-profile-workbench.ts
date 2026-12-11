@@ -60,6 +60,7 @@ export function useInkProfileWorkbench() {
   const {
     fetchTeacherMe,
     fetchStudentMe,
+    fetchPublicSession,
     fetchInkProfiles,
     saveInkProfileApi,
     deleteInkProfileApi,
@@ -95,8 +96,9 @@ export function useInkProfileWorkbench() {
         const resolved = await resolveInkProfileAccount(routes, pathname, {
           fetchTeacherMe,
           fetchStudentMe,
+          fetchPublicSession,
         });
-        if (!active) return;
+        if (!active || !resolved) return;
         accountRef.current = resolved;
         setAccount(resolved);
         bindInkProfileAccount(resolved);
@@ -125,7 +127,7 @@ export function useInkProfileWorkbench() {
       active = false;
       accountRef.current = null;
     };
-  }, [pathname, fetchTeacherMe, fetchStudentMe, fetchInkProfiles, routes]);
+  }, [pathname, fetchTeacherMe, fetchStudentMe, fetchPublicSession, fetchInkProfiles, routes]);
 
   useEffect(() => {
     const before = (e: BeforeUnloadEvent) => {

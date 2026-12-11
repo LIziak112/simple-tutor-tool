@@ -13,6 +13,10 @@ import { LoginShell } from "./LoginShell";
 
 beforeEach(() => {
   document.documentElement.classList.remove("student-theme");
+  vi.spyOn(testClientServices, "fetchPublicSession").mockResolvedValue({
+    teacher: null,
+    student: null,
+  });
   vi.spyOn(testClientServices, "fetchStudentMe").mockRejectedValue(
     new ApiError("UNAUTHORIZED", "未登录或会话已过期，请重新登录", 401),
   );

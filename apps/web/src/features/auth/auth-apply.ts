@@ -1,10 +1,11 @@
 import { useQueryClient } from "@tanstack/react-query";
-import type { StudentMeData, TeacherInfo } from "@tutor/contract";
+import type { PublicSessionSnapshot, StudentMeData, TeacherInfo } from "@tutor/contract";
 import { useCallback, useEffect, useRef } from "react";
 import { bindPracticePreferenceAccount } from "@/features/practice-prefs/practice-preference-store";
 import { usePortalRuntime } from "@/features/runtime/portal-runtime";
 import { bindLearnerSession } from "@/lib/learner-session-epoch";
 import { clearAccountQueries } from "./account-query-cache";
+import { publicSessionKey } from "./public-session";
 import {
   AuthCancelledError,
   type AuthOperation,
@@ -76,6 +77,22 @@ export function useApplyIdentity() {
             cache.setQueryData([role, "me"], values[role]),
           );
         }
+        operation.assertCurrent();
+        cache.setQueryData<PublicSessionSnapshot>(publicSessionKey, (prev) => ({
+          teacher:
+            values.teacher !== undefined
+              ? values.teacher
+              : values.student !== undefined
+                ? null
+                : (prev?.teacher ?? null),
+          student:
+            values.student !== undefined
+              ? values.student
+              : values.teacher !== undefined
+                ? null
+                : (prev?.student ?? null),
+        }));
+        void cache.invalidateQueries({ queryKey: publicSessionKey, refetchType: "none" });
         operation.assertCurrent();
         if (student) prefetchStudentAfterAuth(student, cache);
         operation.assertCurrent();

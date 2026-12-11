@@ -7,10 +7,11 @@ import {
   usePortalRuntime,
 } from "@/features/runtime/portal-runtime";
 import { act, cleanup, render, waitFor } from "@/test/render-with-portal";
-import { PortalHost } from "./PortalHost";
+import { isAnonymousOrAuthShellPath, PortalHost } from "./PortalHost";
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 function setup(personal: boolean) {
@@ -125,16 +126,6 @@ it("同事件B身份已更新但未React提交时，旧client不发请求且ABA�
       accountKind: "personal",
     });
   });
-  console.log(
-    JSON.stringify({
-      case: "ordinary-old-client",
-      oldRequests: send.mock.calls.length,
-      outcome: await pending.then(
-        (data) => ({ status: "resolved", id: (data as { id: string }).id }),
-        (error: Error) => ({ status: "rejected", name: error.name }),
-      ),
-    }),
-  );
   await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   expect(send).not.toHaveBeenCalled();
   expect(host.runtime().signal.aborted).toBe(false);
@@ -156,4 +147,94 @@ it("同ID正常me刷新保留可用普通租约，不生成长期关闭端口", 
   );
   expect(old.signal.aborted).toBe(false);
   expect(host.runtime().clients).toBe(old.clients);
+});
+
+it("匿名公开路由、独立开发路由与三端认证登录壳全部禁用严格 /api/*/me 探测，受保护门户路由保持启用", async () => {
+  const requestedPaths: string[] = [];
+  const fetchSpy = vi.fn<typeof fetch>(async (input) => {
+    const url = new URL(
+      input instanceof Request ? input.url : String(input),
+      "http://localhost",
+    );
+    requestedPaths.push(url.pathname);
+    if (url.pathname === "/api/student/me") {
+      return Response.json({
+        ok: true,
+        data: {
+          id: "11111111-1111-4111-8111-111111111111",
+          displayName: "S",
+          loginName: "S",
+          linkEnabled: true,
+          passwordEnabled: true,
+          accountKind: "class",
+        },
+      });
+    }
+    return Response.json({
+      ok: true,
+      data: {
+        id: "22222222-2222-4222-8222-222222222222",
+        loginName: "T",
+        isAdmin: true,
+        accountKind: "class",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+  });
+  vi.stubGlobal("fetch", fetchSpy);
+
+  const publicPaths = [
+    "/",
+    "/dev/ink-feel",
+    "/dev/render",
+    "/s/login",
+    "/t/login",
+    "/t/register",
+    "/t/setup",
+    "/p/login",
+    "/p/register",
+  ];
+  for (const path of publicPaths) {
+    expect(isAnonymousOrAuthShellPath(path)).toBe(true);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={[path]}>
+          <PortalHost>
+            <div />
+          </PortalHost>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(requestedPaths).toEqual([]);
+    view.unmount();
+  }
+
+  expect(isAnonymousOrAuthShellPath("/s/home")).toBe(false);
+  expect(isAnonymousOrAuthShellPath("/t/courses")).toBe(false);
+  expect(isAnonymousOrAuthShellPath("/p/learn/home")).toBe(false);
+  expect(isAnonymousOrAuthShellPath("/p/manage/library")).toBe(false);
+  expect(isAnonymousOrAuthShellPath("/a/teachers")).toBe(false);
+
+  const protectedClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={protectedClient}>
+      <MemoryRouter initialEntries={["/p/learn/home"]}>
+        <PortalHost>
+          <div />
+        </PortalHost>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await waitFor(() => {
+    expect(requestedPaths).toContain("/api/student/me");
+    expect(requestedPaths).toContain("/api/teacher/me");
+  });
 });

@@ -3,8 +3,8 @@ import type { StudentMeData, TeacherInfo } from "@tutor/contract";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  ApiError,
   fetchHealth,
+  fetchPublicSession,
   fetchStudentMe,
   fetchTeacherMe,
 } from "@/test/api-mock-seam";
@@ -12,10 +12,10 @@ import { fireEvent, render, screen, waitFor } from "@/test/render-with-portal";
 import { HomePage } from "./HomePage";
 
 /**
- * 首页登录面板测试：未登录时展示学生/教师/个人学习三个入口（链接指向各自登录页）、
- * 已登录时对应卡换文案并直达端内页、个人账号登录后收成一张「个人学习」卡（模块 0）、
+ * 首页登录面板测试（PR-D 零 401 公开会话快照契约）：
+ * 未登录时通过 GET /api/public/session（200 { teacher: null, student: null }）渲染三入口且零 /api/*\/me 401 请求，
+ * 已登录时对应卡换文案并直达端内页、个人账号登录后收成一张「个人学习」卡、
  * 底部系统状态卡三态（成功时间/错误重试）。
- * API 层 mock（真实接口行为由后端测试覆盖）；未登录用真实 ApiError 401。
  */
 
 vi.mock("@/test/api-mock-seam", async (importOriginal) => {
@@ -23,12 +23,14 @@ vi.mock("@/test/api-mock-seam", async (importOriginal) => {
   return {
     ...actual,
     fetchHealth: vi.fn(),
+    fetchPublicSession: vi.fn(),
     fetchStudentMe: vi.fn(),
     fetchTeacherMe: vi.fn(),
   };
 });
 
 const mockedHealth = vi.mocked(fetchHealth);
+const mockedPublicSession = vi.mocked(fetchPublicSession);
 const mockedStudentMe = vi.mocked(fetchStudentMe);
 const mockedTeacherMe = vi.mocked(fetchTeacherMe);
 
@@ -66,18 +68,12 @@ function renderHomePage() {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  // 缺省：两端均未登录（me 401），系统状态正常
-  mockedStudentMe.mockRejectedValue(
-    new ApiError("UNAUTHORIZED", "未登录或会话已过期，请重新登录", 401),
-  );
-  mockedTeacherMe.mockRejectedValue(
-    new ApiError("UNAUTHORIZED", "未登录或会话已过期，请重新登录", 401),
-  );
+  mockedPublicSession.mockResolvedValue({ teacher: null, student: null });
   mockedHealth.mockResolvedValue({ time: "2026-10-05T08:30:00.000Z" });
 });
 
 describe("HomePage 登录入口面板", () => {
-  it("未登录时展示学生/教师两个登录入口，链接指向各自登录页", async () => {
+  it("未登录时通过单一公开会话快照展示学生/教师/个人学习入口且不触发任何 /api/*/me 请求", async () => {
     renderHomePage();
 
     const studentLink = await screen.findByRole("link", { name: /学生登录/ });
@@ -86,28 +82,31 @@ describe("HomePage 登录入口面板", () => {
       "href",
       "/t/login",
     );
-    // 模块 0：个人学习入口
     expect(screen.getByRole("link", { name: /个人学习/ })).toHaveAttribute(
       "href",
       "/p/login",
     );
+    expect(mockedPublicSession).toHaveBeenCalledTimes(1);
+    expect(mockedStudentMe).not.toHaveBeenCalled();
+    expect(mockedTeacherMe).not.toHaveBeenCalled();
   });
 
   it("个人账号已登录（两侧会话同在）→ 个人学习直达 /p/learn/home，其他登录端口保持可达", async () => {
-    mockedStudentMe.mockResolvedValue({
-      ...STUDENT,
-      displayName: "小考",
-      loginName: "kaosheng",
-      accountKind: "personal",
-    });
-    mockedTeacherMe.mockResolvedValue({
-      ...TEACHER,
-      loginName: "kaosheng",
-      accountKind: "personal",
+    mockedPublicSession.mockResolvedValue({
+      student: {
+        ...STUDENT,
+        displayName: "小考",
+        loginName: "kaosheng",
+        accountKind: "personal",
+      },
+      teacher: {
+        ...TEACHER,
+        loginName: "kaosheng",
+        accountKind: "personal",
+      },
     });
     renderHomePage();
 
-    // 探测落定前仍是三卡（个人学习 → /p/login），落定后收成一张已登录卡
     await waitFor(() => {
       expect(screen.getByRole("link", { name: /个人学习/ })).toHaveAttribute(
         "href",
@@ -127,7 +126,7 @@ describe("HomePage 登录入口面板", () => {
   });
 
   it("学生已登录时学生卡直达 /s/home 并显示姓名，教师卡仍是登录入口", async () => {
-    mockedStudentMe.mockResolvedValue(STUDENT);
+    mockedPublicSession.mockResolvedValue({ teacher: null, student: STUDENT });
     renderHomePage();
 
     const studentLink = await screen.findByRole("link", {
@@ -142,12 +141,14 @@ describe("HomePage 登录入口面板", () => {
   });
 
   it("个人管理会话和班级学习会话并存时首页保留两张独立入口", async () => {
-    mockedTeacherMe.mockResolvedValue({
-      ...TEACHER,
-      loginName: "kaosheng",
-      accountKind: "personal",
+    mockedPublicSession.mockResolvedValue({
+      teacher: {
+        ...TEACHER,
+        loginName: "kaosheng",
+        accountKind: "personal",
+      },
+      student: STUDENT,
     });
-    mockedStudentMe.mockResolvedValue(STUDENT);
     renderHomePage();
     const personal = await screen.findByRole("link", {
       name: /个人学习.*kaosheng/,
@@ -161,7 +162,7 @@ describe("HomePage 登录入口面板", () => {
   });
 
   it("教师已登录时教师卡直达 /t 并显示登录名，学生卡仍是登录入口", async () => {
-    mockedTeacherMe.mockResolvedValue(TEACHER);
+    mockedPublicSession.mockResolvedValue({ teacher: TEACHER, student: null });
     renderHomePage();
 
     const teacherLink = await screen.findByRole("link", {
@@ -201,7 +202,10 @@ describe("HomePage 系统状态卡", () => {
 });
 
 it("管理员首页显示管理端登录状态且不自动离开首页", async () => {
-  mockedTeacherMe.mockResolvedValue({ ...TEACHER, isAdmin: true });
+  mockedPublicSession.mockResolvedValue({
+    teacher: { ...TEACHER, isAdmin: true },
+    student: null,
+  });
   renderHomePage();
   expect(
     await screen.findByRole("link", { name: /管理端.*以demo身份进入/ }),

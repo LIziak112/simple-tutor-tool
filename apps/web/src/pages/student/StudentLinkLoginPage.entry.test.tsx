@@ -531,6 +531,9 @@ describe("冷启动空缓存 + 既有学生 Cookie 会话下的专属链接三�
         if (url.pathname === "/api/student/me") {
           return shell(A);
         }
+        if (url.pathname === "/api/public/session") {
+          return shell({ teacher: null, student: A });
+        }
         if (url.pathname === "/api/public/student/login") {
           return shell(B);
         }
@@ -637,7 +640,7 @@ describe("冷启动空缓存 + 既有学生 Cookie 会话下的专属链接三�
           "http://localhost",
         );
         paths.push(url.pathname);
-        if (url.pathname === "/api/student/me") {
+        if (url.pathname === "/api/student/me" || url.pathname === "/api/public/session") {
           init?.signal?.addEventListener(
             "abort",
             () => {
@@ -685,13 +688,13 @@ describe("冷启动空缓存 + 既有学生 Cookie 会话下的专属链接三�
             </PortalHost>
           ),
           children: [
-            { path: "/", element: <p>站点首页</p> },
+            { path: "/s/records", element: <p>练习记录</p> },
             { path: "/s/:token", element: <StudentLinkLoginPage /> },
             { path: "/s/home", element: <p>学生首页</p> },
           ],
         },
       ],
-      { initialEntries: ["/"] },
+      { initialEntries: ["/s/records"] },
     );
     render(
       <StrictMode>
@@ -718,7 +721,7 @@ describe("冷启动空缓存 + 既有学生 Cookie 会话下的专属链接三�
     expect(currentLearnerSession()?.studentId).toBe(B.id);
   });
 
-  it("从失效链接点去密码登录后，若 /api/student/me 尚在途时立即提交新密码登录，旧 me 回包不得中止 POST /login", async () => {
+  it("从失效链接点去密码登录后，若 /api/public/session 尚在途时立即提交新密码登录，旧快照回包不得中止 POST /login", async () => {
     const meReply = deferred<Response>();
     const loginReply = deferred<Response>();
     vi.stubGlobal(
@@ -729,7 +732,7 @@ describe("冷启动空缓存 + 既有学生 Cookie 会话下的专属链接三�
           "http://localhost",
         );
         paths.push(url.pathname);
-        if (url.pathname === "/api/student/me") {
+        if (url.pathname === "/api/student/me" || url.pathname === "/api/public/session") {
           init?.signal?.addEventListener(
             "abort",
             () => {
@@ -817,7 +820,7 @@ describe("冷启动空缓存 + 既有学生 Cookie 会话下的专属链接三�
       expect(paths).toContain("/api/public/student/login"),
     );
     await act(async () => {
-      meReply.resolve(shell(A));
+      meReply.resolve(shell({ teacher: null, student: A }));
     });
     await act(async () => {
       loginReply.resolve(shell(B));

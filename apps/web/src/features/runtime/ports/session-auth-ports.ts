@@ -17,6 +17,7 @@ import type {
   PersonalSessionData,
   PersonalSessionRole,
   PublicConfigData,
+  PublicSessionSnapshot,
   SpecFileName,
   StudentAssignmentListData,
   StudentCourseDetailData,
@@ -49,6 +50,7 @@ export interface GeneralPorts {
   saveBlobAs(blob: Blob, filename: string): void;
   fetchTeacherStatus(): Promise<TeacherStatusData>;
   fetchPublicConfig(): Promise<PublicConfigData>;
+  fetchPublicSession(signal?: AbortSignal): Promise<PublicSessionSnapshot>;
   fetchSpecFile(file: SpecFileName): Promise<string>;
   setupTeacher(request: TeacherSetupRequest): Promise<TeacherInfo>;
   loginTeacher(request: TeacherLoginRequest): Promise<TeacherLoginData>;
