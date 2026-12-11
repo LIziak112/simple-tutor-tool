@@ -25,6 +25,7 @@ import {
   type PolicyBundle,
   type PrincipalId,
   type Result,
+  type RunAnchor,
   type RunId,
   type SlotId,
   type SpecDocument,
@@ -76,6 +77,7 @@ export class OwnClassKernelApp {
   private readonly sessionStore: SessionStore | undefined;
   private readonly allowInsecureDevHeaderAuth: boolean;
   private readonly itemCache = new Map<string, import('@learning-kernel/core').ContentItem>();
+  private readonly pendingStartCompanions = new Map<string, (run: RunAnchor) => void>();
 
   constructor(options: OwnClassKernelAppOptions) {
     this.clock = options.clock ?? {
@@ -119,6 +121,7 @@ export class OwnClassKernelApp {
       artifactDrivers: this.artifactDrivers,
       evaluatorDrivers: this.evaluatorDrivers,
     });
+    this.kernel.startRun = (input) => this.executeAtomicStartRun(input);
   }
 
   private itemCacheKey(ns: string, itemId: string, version: string): string {
@@ -194,6 +197,55 @@ export class OwnClassKernelApp {
         itemCount: compiled.value.items.length,
       },
     };
+  }
+
+  private async executeAtomicStartRun(input: {
+    readonly actor: ActorContext;
+    readonly operationId: OperationId;
+    readonly spec: StartRunSpecInput;
+    readonly policyOverrides?: Partial<PolicyBundle>;
+    readonly cohortId?: CohortId;
+    readonly hostAnchor?: HostAnchor;
+  }) {
+    const key = `${input.actor.namespaceId}\0${input.operationId}`;
+    const writeCompanion = this.pendingStartCompanions.get(key);
+    let newlyStarted = false;
+    return this.kernel.withCommitVisiblePersistence(
+      async () => {
+        const res = await this.kernel.engine.startRun(input);
+        if (res.ok) {
+          newlyStarted = !this.kernel.store.db
+            .prepare('SELECT 1 FROM runs WHERE run_id = ?')
+            .get(res.value.run.runId);
+        }
+        return res;
+      },
+      writeCompanion === undefined
+        ? undefined
+        : (result) => {
+            if (newlyStarted && result.ok) writeCompanion(result.value.run);
+          },
+    );
+  }
+
+  async startRun(
+    input: {
+      readonly actor: ActorContext;
+      readonly operationId: OperationId;
+      readonly spec: StartRunSpecInput;
+      readonly policyOverrides?: Partial<PolicyBundle>;
+      readonly cohortId?: CohortId;
+      readonly hostAnchor?: HostAnchor;
+    },
+    writeCompanion?: (run: RunAnchor) => void,
+  ) {
+    const key = `${input.actor.namespaceId}\0${input.operationId}`;
+    if (writeCompanion !== undefined) this.pendingStartCompanions.set(key, writeCompanion);
+    try {
+      return await this.kernel.startRun(input);
+    } finally {
+      if (writeCompanion !== undefined) this.pendingStartCompanions.delete(key);
+    }
   }
 
   async freezeArtifact(
@@ -389,7 +441,7 @@ export class OwnClassKernelApp {
               error: { code: 'VALIDATION_FAILED', message: 'Invalid startRun payload.', retryable: false },
             });
           }
-          const out = await this.kernel.startRun({
+          const out = await this.startRun({
             actor,
             ...parsedStart,
           });

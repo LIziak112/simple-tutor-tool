@@ -140,10 +140,10 @@ export function effectiveVerdictOf(
  * 共用，TT-09 落地——完成态单源纪律同 phaseOfRows，不各写 sourceType 分支）：
  * - not_submitted：行未提交；
  * - pending_release：已提交未公布（不显示答案、无自评入口；教师可读可批）；
- * - teacher_judged：教师判定（优先于自动）；
+ * - teacher_judged：教师判定（优先于自评与自动）；
+ * - self_reviewed：已自评（与 effectiveVerdictOf 同序：教师 > 自评 > 自动）；
  * - auto_judged：自动判定（旧客观题，现状不变）；
  * - self_pending：有参考答案、未自评——待自评，**不入教师必批队列**；
- * - self_reviewed：已自评（可修正）；
  * - teacher_pending：无参考答案（manual_only）且教师未判——判定来源枯竭，
  *   **进必批队列**（唯一判定出口是教师）。
  *
@@ -177,10 +177,9 @@ export function resolveSelfReviewState(
   if (!input.submitted) return "not_submitted";
   if (!input.released) return "pending_release";
   if (input.teacherMark !== null) return "teacher_judged";
+  if (input.selfReview !== null) return "self_reviewed";
   if (input.autoCorrect !== null) return "auto_judged";
-  if (input.hasReference) {
-    return input.selfReview === null ? "self_pending" : "self_reviewed";
-  }
+  if (input.hasReference) return "self_pending";
   return "teacher_pending";
 }
 

@@ -87,7 +87,13 @@ export function buildLearningMatrix(
       const bucket = assignmentAttempts.get(key);
       if (bucket) bucket.push(attempt);
       else assignmentAttempts.set(key, [attempt]);
-    } else if (attempt.source.sourceType === 'course' && attempt.source.courseId !== null && attempt.source.unitId !== null) {
+    } else if (
+      attempt.source.sourceType === 'course' &&
+      attempt.source.courseId !== null &&
+      attempt.source.unitId !== null &&
+      attempt.hostOrigin !== undefined &&
+      attempt.hostOrigin.lectureId === null
+    ) {
       const key = tripleKey(attempt.studentId, attempt.source.courseId, attempt.source.unitId);
       const bucket = unitAttempts.get(key);
       if (bucket) bucket.push(attempt);

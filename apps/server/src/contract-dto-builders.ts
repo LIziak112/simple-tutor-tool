@@ -34,6 +34,7 @@ import { hasQuestionCorrection } from './host-question-learning.js';
 import { formatSubmittedInk, readSubmittedEvidence } from './host-submitted-evidence.js';
 import { projectNamespaceRuns, type ProjectedAttemptRow, type ProjectedQuestion } from './kernel-read-projections.js';
 import { buildLearningMatrix, summarizeCourseAttempts } from './learning-analytics-matrix.js';
+import { isGradeableDelivery } from './learning-attempt-projector.js';
 
 const DAY_MS = 86_400_000;
 
@@ -126,7 +127,7 @@ export function questionStatistics(attempts: readonly ProjectedAttemptRow[]) {
       row.submittedCount += 1;
       if (question.outcome === 'correct') row.correctCount += 1;
       else if (question.outcome !== undefined) row.wrongCount += 1;
-      else if (question.delivery?.entries.length) row.pendingCount += 1;
+      else if (isGradeableDelivery(question.delivery)) row.pendingCount += 1;
       if (question.activeSec !== null) row.times.push(question.activeSec);
       rows.set(question.questionKey, row);
     }
@@ -163,7 +164,7 @@ function analyticsRedo(attempts: readonly ProjectedAttemptRow[]): AnalyticsRedoR
   for (const attempt of attempts) {
     const { courseId, unitId, sourceType } = attempt.source;
     if (sourceType !== 'course' || unitId === null) continue;
-    const key = JSON.stringify([courseId, unitId]);
+    const key = JSON.stringify([courseId, unitId, attempt.hostOrigin?.lectureId ?? null]);
     const rows = units.get(key) ?? [];
     rows.push(attempt);
     units.set(key, rows);
@@ -300,7 +301,7 @@ function analyticsWrongAnswers(rows: readonly AnalyticsOccurrence[]) {
   for (const row of rows) {
     if (analyticsVerdict(row) !== 'wrong' || !wrongAnswerDistributionTypes.safeParse(row.question.question?.type).success) continue;
     const answer = studentAnswer(row.question);
-    if (!answer && row.question.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank')) continue;
+    if (!answer && isGradeableDelivery(row.question.delivery)) continue;
     const text = answer ? dispatchBehavior(answer, 'teacher-queue', emptyPublicStructure) : null;
     counts.set(text, (counts.get(text) ?? 0) + 1);
   }
@@ -497,14 +498,15 @@ export async function buildQuestionReview(
   const { attempts } = await projectNamespaceRuns(handle, db, actor, { studentId });
   const bySource = new Map<string, { key: string; row: z.infer<typeof questionReviewDataSchema>['questions'][number] }>();
   for (const attempt of attempts) {
-    if (courseId !== undefined && attempt.hostOrigin?.courseId !== courseId) continue;
+    if (attempt.hostOrigin === undefined) continue;
+    if (courseId !== undefined && attempt.hostOrigin.courseId !== courseId) continue;
     const lastAt = attempt.submittedAt ?? attempt.createdAt;
     for (const q of attempt.questions) {
       if (!q.question || !q.delivery || !inTimeRange(q.delivery.recordedAt, from, to)) continue;
       const { teacherMark, autoCorrect, selfReview } = q.review;
       const finalCorrect = teacherMark === null ? autoCorrect : teacherMark === 'correct';
       const effectiveVerdict = effectiveVerdictOf(q.outcome === undefined ? autoCorrect : q.outcome === 'correct', teacherMark, selfReview);
-      const answered = q.delivery.entries.some(e => e.payload.kind !== 'explicit_blank');
+      const answered = isGradeableDelivery(q.delivery);
       const hasCorrection = hasQuestionCorrection(db, { namespaceId: actor.namespaceId, runId: attempt.runId, nodeId: q.nodeId });
       const studentFlag = q.learning.studentFlag;
       if (kind === 'wrong' && (!(answered || teacherMark !== null || selfReview !== null) || effectiveVerdict?.value !== false)) continue;
@@ -540,9 +542,11 @@ type AttemptListFilters = Partial<TeacherAttemptListQuery>;
 export async function buildTeacherAttemptCards(handle: RestartableOwnClassKernel, db: Database.Database, actor: ActorContext, filters: AttemptListFilters) {
   const proj = await projectNamespaceRuns(handle, db, actor, filters.studentId === undefined ? undefined : { studentId: filters.studentId });
   const matches = proj.attempts.filter(a => studentMatches(a, filters.studentId)
-    && (!filters.status || a.status === filters.status) && (!filters.sourceType || a.source.sourceType === filters.sourceType)
-    && (!filters.courseId || a.hostOrigin?.courseId === filters.courseId) && (!filters.assignmentId || a.source.assignmentId === filters.assignmentId)
-    && (!filters.unitId || (a.source.sourceType === 'course' && a.source.courseId !== null && a.source.unitId === filters.unitId))
+    && (!filters.status || a.status === filters.status)
+    && (!filters.sourceType || (a.hostOrigin !== undefined && a.source.sourceType === filters.sourceType))
+    && (!filters.courseId || a.hostOrigin?.courseId === filters.courseId)
+    && (!filters.assignmentId || (a.hostOrigin !== undefined && a.source.assignmentId === filters.assignmentId))
+    && (!filters.unitId || (a.hostOrigin !== undefined && a.source.sourceType === 'course' && a.source.courseId !== null && a.source.unitId === filters.unitId))
     && inTimeRange(a.submittedAt ?? a.createdAt, filters.from, filters.to)
     && inTimeRange(a.createdAt, filters.startedFrom, filters.startedTo));
   const offset = filters.offset ?? 0;
@@ -580,14 +584,17 @@ export async function buildTeacherAttemptDetail(
       ...(a.specId.startsWith('v2_frozen_') && q.questionOrigin ? { frozenSourceRevision: q.questionOrigin.revision } : {}),
       responseId: submitted && q.delivery ? runIdToUuid(q.delivery.factId) : null,
       ...(q.question && q.questionRevisionId ? { publicQuestion: { ...q.question, questionRevisionId: q.questionRevisionId } } : {}),
-      no: index + 1, unitId: a.source.unitId ?? a.specId, unitTitle: a.source.unitTitle ?? a.specId, ...questionMeta(q),
+      no: index + 1,
+      unitId: q.questionOrigin?.unitId ?? a.source.unitId ?? a.specId,
+      unitTitle: q.questionOrigin?.unitTitle ?? a.source.unitTitle ?? a.specId,
+      ...questionMeta(q),
       answer: studentAnswer(q), autoCorrect: submitted ? autoCorrect : null, finalCorrect,
-      answered: q.delivery?.entries.some(e => e.payload.kind !== 'explicit_blank') ?? false, studentFlag: q.learning.studentFlag,
+      answered: isGradeableDelivery(q.delivery), studentFlag: q.learning.studentFlag,
       teacherMark: submitted ? teacherMark : null, teacherComment: submitted ? teacherComment : null,
       ...(submitted && q.question?.gradingPolicy ? { gradingPolicy: q.question.gradingPolicy, selfReview } : {}), ink: formatSubmittedInk(evidence, scope, runIdToUuid), inkState: evidence.inkState,
       scratchEvidence: evidence.scratchEvidence, hasScratch: evidence.scratchEvidence.state === 'frozen',
       materialIds: [], memoSequences: [], activeSec: q.activeSec, time: q.learning.time,
-      hintsUsed: q.learning.legacyHintsUsed ?? (q.view.observations?.filter(o => o.observationType === 'hint').length ?? 0),
+      hintsUsed: q.hintsUsed,
       changeCount: q.learning.changeCount,
       ...(submitted ? releasedAssets(q) : {}),
     };
@@ -620,7 +627,7 @@ export async function buildPendingMarkCards(
       ...questionMeta(m.question), answers: releasedAssets(m.question).answers, answerText: answerText(m.question),
       ink: formatSubmittedInk(evidence, scope, runIdToUuid), activeSec: m.question.activeSec, time: m.question.learning.time,
       submittedAt: m.submittedAt, hasScratch: evidence.scratchEvidence.state === 'frozen', scratchEvidence: evidence.scratchEvidence,
-      hintsUsed: m.question.learning.legacyHintsUsed ?? (m.question.view.observations?.filter(o => o.observationType === 'hint').length ?? 0),
+      hintsUsed: m.question.hintsUsed,
       changeCount: m.question.learning.changeCount,
     };
   }));

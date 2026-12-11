@@ -14,8 +14,10 @@ import {
 } from '@ownclass/plugins';
 import { ensureAdvancedSchema, mountAdvancedPortalRoutes } from './advanced-portal-routes.js';
 import { AiTaskWorker } from './ai-task-worker.js';
+import { ensureAssignmentSchema } from './assignment-schema.js';
 import { AssignmentError, AssignmentService, mountAssignmentRoutes } from './assignment-service.js';
 import { AttemptReviewService, mountAttemptReviewRoutes } from './attempt-review-service.js';
+import { AttemptSettlementCoordinator } from './attempt-settlement-coordinator.js';
 import { mountCognitiveAnnotationRoutes } from './cognitive-annotation-routes.js';
 import { CourseLearningError } from './course-learning-service.js';
 import { FormalAiTaskService } from './formal-ai-task-service.js';
@@ -471,6 +473,7 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     }
     ensureOuterSchema(db);
     ensureStageCSchema(db);
+    ensureAssignmentSchema(db);
     ensureRubricReviewsSchema(db);
     ensureLectureEventSchema(db);
     ensureAdvancedSchema(db);
@@ -539,13 +542,16 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       multiKernel.resolveActorOpaqueId(actor);
     },
   });
+  const settlement = new AttemptSettlementCoordinator(() => handle.app.kernel.store.db, handle, clock);
   const assignments = new AssignmentService(
     () => handle.app.kernel.store.db,
     handle,
     clock,
     (run) => {
-      multiKernel.authorityStore.recordRunOriginErasureSeq({ ...run, nowMs: Date.parse(clock.nowIso()) });
+      multiKernel.authorityStore.recordRunOriginErasureSeq({ ...run, nowMs: Date.parse(clock.nowIso()) || Date.now() });
     },
+    () => multiKernel.authorityStore.getLatestErasureSeq(),
+    settlement,
   );
   mountAssignmentRoutes({
     app,
@@ -579,9 +585,9 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
   });
 
   async function authorizeLearningRun(actor: ActorContext, runId: string, commandKind?: string, manualGrade = false) {
-    await assignments.authorizeRun(actor, runId, commandKind);
+    await assignments.authorizeRun(actor, runId, commandKind, manualGrade);
     await courseLearning.authorizeRun(actor, runId, commandKind, manualGrade);
-    await wrongPractice.authorizeRun(actor, runId, commandKind);
+    await wrongPractice.authorizeRun(actor, runId, commandKind, manualGrade);
   }
   async function authorizeLearningRead(actor: ActorContext, runId: string): Promise<boolean> {
     try {
@@ -671,7 +677,8 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
     authorizeLearningRead,
     latestErasureSeq: () => multiKernel.authorityStore.getLatestErasureSeq(),
     currentIncarnation: () => multiKernel.authorityStore.getCurrentIncarnation(),
-    recordOrigin: (run) => multiKernel.authorityStore.recordRunOriginErasureSeq({ ...run, nowMs: Date.parse(clock.nowIso()) }),
+    recordOrigin: (run) => multiKernel.authorityStore.recordRunOriginErasureSeq({ ...run, nowMs: Date.parse(clock.nowIso()) || Date.now() }),
+    settlement,
   });
   mountWrongPracticeRoutes({
     app,

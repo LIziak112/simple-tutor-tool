@@ -3,8 +3,8 @@ import { z } from 'zod';
 import { computeJcsDigest, type ActorContext, type ArtifactRef, type CompiledSpec, type KernelCommand, type NodeSpec, type ProjectedView, type PublicContentItem, type RunAnchor, type RunId, type SlotId } from '@learning-kernel/core';
 import { computeInkPayloadDigest, deriveInkArtifactId, type RestartableOwnClassKernel } from '@ownclass/plugins';
 import { dispatchIsAnswered, kernelAnswerDraftSchema, parseFrozenKernelInkDraft, parseKernelInkDraftString, questionPublicSchema, serializeKernelInkDoc, studentAnswerFromScalar, type KernelAnswerDraft, type WriteKernelAnswerDraft } from '@tutor/contract';
+import { ensureAssignmentSchema } from './assignment-schema.js';
 import { inkArtifactRefSchema } from './host-submitted-evidence.js';
-
 import { recordDraftLearning } from './host-question-learning.js';
 
 interface Scope {
@@ -14,15 +14,25 @@ interface Scope {
   readonly slotId: string;
 }
 
-const storedDraft = z.object({ revision: z.number().int().positive(), value_json: z.string(), saved_at: z.string() });
+const storedDraft = z.object({
+  revision: z.number().int().positive(),
+  value_json: z.string(),
+  saved_at: z.string(),
+  last_client_mutation_id: z.string().nullable().optional(),
+});
 const scopeParams = (scope: Scope) => [scope.namespaceId, scope.runId, scope.nodeId, scope.slotId] as const;
 
 function read(db: Database.Database, scope: Scope) {
+  ensureAssignmentSchema(db);
   const row = storedDraft.optional().parse(db.prepare(
-    'SELECT revision, value_json, saved_at FROM host_learning_answer_drafts WHERE namespace_id=? AND run_id=? AND node_id=? AND slot_id=?',
+    'SELECT revision, value_json, saved_at, last_client_mutation_id FROM host_learning_answer_drafts WHERE namespace_id=? AND run_id=? AND node_id=? AND slot_id=?',
   ).get(...scopeParams(scope)));
   if (!row) return undefined;
-  return { draft: kernelAnswerDraftSchema.parse({ revision: row.revision, value: JSON.parse(row.value_json) }), savedAt: row.saved_at };
+  return {
+    draft: kernelAnswerDraftSchema.parse({ revision: row.revision, value: JSON.parse(row.value_json) }),
+    savedAt: row.saved_at,
+    lastClientMutationId: row.last_client_mutation_id ?? null,
+  };
 }
 
 export function readAnswerDraft(db: Database.Database, scope: Scope): KernelAnswerDraft {
@@ -30,35 +40,90 @@ export function readAnswerDraft(db: Database.Database, scope: Scope): KernelAnsw
 }
 
 export function recoverAnswerDraft(db: Database.Database, scope: Scope, input: KernelAnswerDraft, savedAt: string, frozenInk = false) {
+  ensureAssignmentSchema(db);
   const draft = kernelAnswerDraftSchema.parse(input);
-  if (draft.revision === 0 || draft.value === null) throw new Error('A restored draft must have a positive revision and an answer');
-  if (frozenInk) bindFrozenDraftInk(db, scope, inkArtifactRefSchema.parse(parseFrozenKernelInkDraft(draft.value)));
-  db.prepare(`INSERT INTO host_learning_answer_drafts(namespace_id, run_id, node_id, slot_id, revision, value_json, saved_at)
-    VALUES (?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`).run(...scopeParams(scope), draft.revision, JSON.stringify(draft.value), savedAt);
+  if (draft.revision === 0) throw new Error('A restored draft must have a positive revision');
+  if (frozenInk) {
+    if (draft.value === null) throw new Error('A frozen ink draft requires a serialized reference');
+    bindFrozenDraftInk(db, scope, inkArtifactRefSchema.parse(parseFrozenKernelInkDraft(draft.value)));
+  }
+  db.prepare(`INSERT INTO host_learning_answer_drafts(namespace_id, run_id, node_id, slot_id, revision, value_json, saved_at, last_client_mutation_id)
+    VALUES (?,?,?,?,?,?,?,NULL) ON CONFLICT DO NOTHING`).run(...scopeParams(scope), draft.revision, JSON.stringify(draft.value), savedAt);
 }
 
 export function bindFrozenDraftInk(db: Database.Database, scope: Omit<Scope, 'slotId'>, ref: z.infer<typeof inkArtifactRefSchema>) {
+  ensureAssignmentSchema(db);
   db.prepare('INSERT OR IGNORE INTO host_frozen_draft_ink VALUES (?,?,?,?,?,?)')
     .run(scope.namespaceId, scope.runId, scope.nodeId, ref.artifactId, ref.revision, JSON.stringify(ref));
 }
 
 export function boundFrozenDraftInk(db: Database.Database, scope: Omit<Scope, 'slotId'>, artifactId: string, revision: number) {
+  ensureAssignmentSchema(db);
   const raw = db.prepare(`SELECT ref_json FROM host_frozen_draft_ink
     WHERE namespace_id=? AND run_id=? AND node_id=? AND artifact_id=? AND revision=?`).pluck()
     .get(scope.namespaceId, scope.runId, scope.nodeId, artifactId, revision);
   return typeof raw === 'string' ? inkArtifactRefSchema.parse(JSON.parse(raw)) : undefined;
 }
 
-export function saveAnswerDraft(db: Database.Database, scope: Scope, request: WriteKernelAnswerDraft, savedAt: string) {
+export function saveAnswerDraft(
+  db: Database.Database,
+  scope: Scope,
+  request: WriteKernelAnswerDraft,
+  savedAt: string,
+  studentId?: string,
+) {
+  ensureAssignmentSchema(db);
   return db.transaction(() => {
-    const current = readAnswerDraft(db, scope);
-    if (current.revision !== request.expectedRevision) return { status: 'conflict' as const, draft: current };
+    const stored = read(db, scope);
+    const current = stored?.draft ?? { revision: 0, value: null };
+    const incomingValueJson = JSON.stringify(request.value);
+    const storedValueJson = JSON.stringify(current.value);
+    if (
+      request.clientMutationId !== undefined &&
+      stored?.lastClientMutationId === request.clientMutationId &&
+      incomingValueJson === storedValueJson &&
+      (request.expectedRevision === current.revision - 1 || request.expectedRevision === current.revision)
+    ) {
+      if (request.studentFlag !== undefined) {
+        recordDraftLearning(db, scope, current.revision, false, current.value !== null, request.studentFlag);
+      }
+      return { status: 'saved' as const, draft: current };
+    }
+    if (current.revision !== request.expectedRevision) {
+      const resolvedStudentId =
+        studentId ??
+        (db
+          .prepare('SELECT student_id FROM host_learning_attempts WHERE namespace_id=? AND run_id=?')
+          .pluck()
+          .get(scope.namespaceId, scope.runId) as string | undefined) ??
+        null;
+      db.prepare(`INSERT INTO host_answer_draft_conflicts(
+        namespace_id, run_id, student_id, node_id, slot_id,
+        stored_revision, stored_value_json, stored_client_mutation_id,
+        incoming_expected_revision, incoming_value_json, incoming_client_mutation_id, recorded_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        scope.namespaceId,
+        scope.runId,
+        resolvedStudentId,
+        scope.nodeId,
+        scope.slotId,
+        current.revision,
+        storedValueJson,
+        stored?.lastClientMutationId ?? null,
+        request.expectedRevision,
+        incomingValueJson,
+        request.clientMutationId ?? null,
+        savedAt,
+      );
+      return { status: 'conflict' as const, draft: current };
+    }
     const draft = kernelAnswerDraftSchema.parse({ revision: current.revision + 1, value: request.value });
-    recordDraftLearning(db, scope, current.revision, JSON.stringify(current.value) !== JSON.stringify(draft.value), draft.value !== null, request.studentFlag);
-    db.prepare(`INSERT INTO host_learning_answer_drafts(namespace_id, run_id, node_id, slot_id, revision, value_json, saved_at)
-      VALUES (?,?,?,?,?,?,?) ON CONFLICT(namespace_id, run_id, node_id, slot_id) DO UPDATE SET
-      revision=excluded.revision, value_json=excluded.value_json, saved_at=excluded.saved_at`)
-      .run(...scopeParams(scope), draft.revision, JSON.stringify(draft.value), savedAt);
+    recordDraftLearning(db, scope, current.revision, storedValueJson !== incomingValueJson, draft.value !== null, request.studentFlag);
+    db.prepare(`INSERT INTO host_learning_answer_drafts(namespace_id, run_id, node_id, slot_id, revision, value_json, saved_at, last_client_mutation_id)
+      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(namespace_id, run_id, node_id, slot_id) DO UPDATE SET
+      revision=excluded.revision, value_json=excluded.value_json, saved_at=excluded.saved_at,
+      last_client_mutation_id=excluded.last_client_mutation_id`)
+      .run(...scopeParams(scope), draft.revision, incomingValueJson, savedAt, request.clientMutationId ?? null);
     return { status: 'saved' as const, draft };
   }).immediate();
 }

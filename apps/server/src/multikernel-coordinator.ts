@@ -24,6 +24,7 @@ import {
 import { SqliteAnnotationStore } from '@ownclass/annotation-store';
 import { AuthorityBackedToolExecutor, computeDeterministicMemoryId, SqliteCognitiveStore } from '@ownclass/cognitive-core';
 import { runIdToUuid } from './host-crypto-primitives.js';
+import { hasCachedSqliteTable } from './host-stagec-kv.js';
 
 function isValidKernelId(v: unknown): v is string {
   return typeof v === 'string' && v.length > 0 && v.length <= 128 && KERNEL_ID_PATTERN.test(v);
@@ -36,6 +37,14 @@ const erasureRequest = z.discriminatedUnion('scope', [
     erasedThroughSeq: z.number().int().nonnegative().optional(),
   }),
 ]);
+
+const hostRunOriginRowSchema = z.object({
+  namespace_id: z.string(),
+  run_id: z.string(),
+  learner_opaque_id: z.string(),
+  origin_erasure_seq: z.number().int().nonnegative(),
+  created_at_ms: z.number().int(),
+});
 
 type PortalHeaderReader = { req: { header: (name: string) => string | undefined } };
 
@@ -76,6 +85,7 @@ export interface MultiKernelHostBundle {
   ensureActorOpaqueId(actor: ActorContext): Promise<ActorOpaqueId>;
   ensurePrincipalsBound(bindings: readonly PrincipalBindingTarget[]): Promise<void>;
   ensureHostPrincipalsBound(namespaceFilter?: NamespaceId): void;
+  resolveRunOriginErasureSeq(runId: RunId, namespaceId?: NamespaceId): number;
   getWritableRunOrigin(actor: ActorContext, runId: RunId, authorizedAnchor?: RunAnchor): number | undefined;
   isCurrentRun(namespaceId: NamespaceId, runId: RunId): boolean;
   syncCognitiveOutboxForNamespace(namespaceId: NamespaceId): { readonly syncedCount: number; readonly cursor: string };
@@ -123,6 +133,70 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
   const cognitiveStore = openedCognitive;
   const recoveryCoordinator = new ProductRecoveryCoordinator(authorityStore);
   const toolExecutor = new AuthorityBackedToolExecutor(authorityStore);
+
+  function reconcileRunOriginsFromKernelDb(): void {
+    const db = deps.handle.app.kernel.store.db;
+    if (!hasCachedSqliteTable(db, 'host_run_origins')) return;
+    const rows = z
+      .array(hostRunOriginRowSchema)
+      .parse(
+        db
+          .prepare(
+            'SELECT namespace_id, run_id, learner_opaque_id, origin_erasure_seq, created_at_ms FROM host_run_origins',
+          )
+          .all(),
+      );
+    for (const row of rows) {
+      if (!isValidKernelId(row.namespace_id) || !isValidKernelId(row.run_id) || !isValidKernelId(row.learner_opaque_id)) {
+        continue;
+      }
+      const runId = row.run_id as RunId;
+      if (authorityStore.getRunOriginErasureSeq(runId) !== undefined) continue;
+      authorityStore.recordRunOriginErasureSeq({
+        runId,
+        namespaceId: row.namespace_id as NamespaceId,
+        learnerOpaqueId: row.learner_opaque_id as ActorOpaqueId,
+        originErasureSeq: row.origin_erasure_seq,
+        nowMs: row.created_at_ms,
+      });
+    }
+  }
+
+  function resolveRunOriginErasureSeq(runId: RunId, namespaceId?: NamespaceId): number {
+    const existing = authorityStore.getRunOriginErasureSeq(runId);
+    if (existing !== undefined) return existing;
+    const db = deps.handle.app.kernel.store.db;
+    if (hasCachedSqliteTable(db, 'host_run_origins')) {
+      const raw =
+        namespaceId !== undefined
+          ? db
+              .prepare(
+                'SELECT namespace_id, run_id, learner_opaque_id, origin_erasure_seq, created_at_ms FROM host_run_origins WHERE namespace_id = ? AND run_id = ?',
+              )
+              .get(namespaceId, runId)
+          : db
+              .prepare(
+                'SELECT namespace_id, run_id, learner_opaque_id, origin_erasure_seq, created_at_ms FROM host_run_origins WHERE run_id = ? LIMIT 1',
+              )
+              .get(runId);
+      const parsed = hostRunOriginRowSchema.safeParse(raw);
+      if (
+        parsed.success &&
+        isValidKernelId(parsed.data.namespace_id) &&
+        isValidKernelId(parsed.data.learner_opaque_id)
+      ) {
+        authorityStore.recordRunOriginErasureSeq({
+          runId,
+          namespaceId: parsed.data.namespace_id as NamespaceId,
+          learnerOpaqueId: parsed.data.learner_opaque_id as ActorOpaqueId,
+          originErasureSeq: parsed.data.origin_erasure_seq,
+          nowMs: parsed.data.created_at_ms,
+        });
+        return parsed.data.origin_erasure_seq;
+      }
+    }
+    return 0;
+  }
 
   function collectUnboundHostPrincipals(namespaceFilter?: NamespaceId): PrincipalBindingTarget[] {
     const { kernel } = deps.handle.app;
@@ -195,7 +269,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
     ) {
       return;
     }
-    const originErasureSeq = authorityStore.getRunOriginErasureSeq(runId) ?? 0;
+    const originErasureSeq = resolveRunOriginErasureSeq(runId, anchor.namespaceId);
     if (
       authorityStore.isRunErased({ namespaceId: anchor.namespaceId, runId, learnerOpaqueId: anchor.learnerOpaqueId, originErasureSeq })
     ) {
@@ -210,7 +284,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
       anchor?.namespaceId === namespaceId &&
       !authorityStore.isRunErased({
         namespaceId, runId, learnerOpaqueId: anchor.learnerOpaqueId,
-        originErasureSeq: authorityStore.getRunOriginErasureSeq(runId) ?? 0,
+        originErasureSeq: resolveRunOriginErasureSeq(runId, namespaceId),
       })
     );
   }
@@ -219,7 +293,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
     const { kernel } = deps.handle.app;
     const removed = kernel.engine.forceEraseForAuthority({
       namespaceId: record.namespaceId, scope: record.scope,
-      runOriginErasureSeq: (runId) => authorityStore.getRunOriginErasureSeq(runId),
+      runOriginErasureSeq: (runId) => resolveRunOriginErasureSeq(runId, record.namespaceId),
       knownSubjectRunIds: runIds,
     });
     kernel.subsystems.forceEraseRuns(removed);
@@ -227,6 +301,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
 
   function erasureRunIds(record: ErasureLedgerRecord): readonly RunId[] {
     if (record.scope.scope === 'run') return [record.scope.runId];
+    reconcileRunOriginsFromKernelDb();
     const { erasedThroughSeq, learnerOpaqueId } = record.scope;
     const origins = authorityStore.listRunOrigins(record.namespaceId, learnerOpaqueId);
     const known = new Map(origins.map((origin) => [origin.runId, origin.originErasureSeq]));
@@ -234,7 +309,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
       .prepare('SELECT run_id FROM runs WHERE namespace_id = ? AND learner_opaque_id = ?')
       .pluck()
       .all(record.namespaceId, learnerOpaqueId) as RunId[];
-    for (const runId of legacy) if (!known.has(runId)) known.set(runId, 0);
+    for (const runId of legacy) if (!known.has(runId)) known.set(runId, resolveRunOriginErasureSeq(runId, record.namespaceId));
     return [...known].filter(([, sequence]) => sequence <= erasedThroughSeq).map(([runId]) => runId);
   }
 
@@ -318,6 +393,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
       deps.handle.app.kernel.engine.setRestoreIncarnation(newIncarnation, true);
       deps.handle.app.kernel.subsystems.setRestoreIncarnation(newIncarnation, true);
       deps.onKernelStoreReopened?.('restore');
+      reconcileRunOriginsFromKernelDb();
     },
     rollbackRestore: () => {
       if (preRestoreKernelPath) {
@@ -328,6 +404,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
       deps.handle.app.kernel.engine.setRestoreIncarnation(currentIncarnation, true);
       deps.handle.app.kernel.subsystems.setRestoreIncarnation(currentIncarnation, true);
       deps.onKernelStoreReopened?.('rollback');
+      reconcileRunOriginsFromKernelDb();
       if (preRestoreKernelPath) {
         fs.rmSync(preRestoreKernelPath, { force: true });
         preRestoreKernelPath = null;
@@ -391,7 +468,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
       (runId) => {
         const anchor = deps.handle.app.kernel.engine.getRunAnchor(runId);
         if (!anchor) return undefined;
-        const immutableOriginSeq = authorityStore.getRunOriginErasureSeq(runId) ?? 0;
+        const immutableOriginSeq = resolveRunOriginErasureSeq(runId, anchor.namespaceId);
         return {
           learnerOpaqueId: anchor.learnerOpaqueId, authorityErasureSeq: immutableOriginSeq,
           specId: anchor.specId, specVersion: anchor.specVersion,
@@ -489,7 +566,8 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
       if (!anchor) return undefined;
       return {
         learnerOpaqueId: anchor.learnerOpaqueId,
-        authorityErasureSeq: authorityStore.getRunOriginErasureSeq(runId) ?? 0, specId: anchor.specId,
+        authorityErasureSeq: resolveRunOriginErasureSeq(runId, anchor.namespaceId),
+        specId: anchor.specId,
         specVersion: anchor.specVersion,
       };
     });
@@ -627,10 +705,12 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
     ensureActorOpaqueId,
     ensurePrincipalsBound,
     ensureHostPrincipalsBound,
+    resolveRunOriginErasureSeq,
     getWritableRunOrigin,
     isCurrentRun,
     syncCognitiveOutboxForNamespace,
     replayAcceptedErasures() {
+      reconcileRunOriginsFromKernelDb();
       const db = deps.handle.app.kernel.store.db;
       const checkpoint = db
         .prepare("SELECT value FROM kernel_meta_counters WHERE counter_key = 'authorityErasureReplayV2'")
@@ -684,6 +764,7 @@ export function createMultiKernelCoordinator(deps: MultiKernelCoordinatorDeps): 
       deps.handle.app.kernel.engine.setRestoreIncarnation(newInc, true);
       deps.handle.app.kernel.subsystems.setRestoreIncarnation(newInc, true);
       deps.onKernelStoreReopened?.('restore');
+      reconcileRunOriginsFromKernelDb();
       const erasures = authorityStore.listAllErasures();
       for (const e of erasures) {
         const context = cognitiveErasureContext(e);

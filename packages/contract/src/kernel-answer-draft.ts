@@ -21,6 +21,7 @@ export const writeKernelAnswerDraftSchema = z
     expectedRevision: z.number().int().nonnegative(),
     studentFlag: studentFlagSchema.nullable().optional(),
     value: kernelDraftValueSchema.nullable(),
+    clientMutationId: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
 

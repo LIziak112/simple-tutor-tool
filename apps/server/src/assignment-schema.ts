@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import { z } from 'zod';
+import { registerInitializedSqliteTables } from './host-memo-store.js';
 import { ensureSubmittedEvidenceSchema } from './host-submitted-evidence.js';
 import { ensureQuestionLearningSchema } from './host-question-learning.js';
 
@@ -90,6 +91,17 @@ export function ensureAssignmentSchema(db: Database.Database): void {
       PRIMARY KEY(namespace_id, operation_id)
     );
     CREATE TABLE IF NOT EXISTS host_learning_attempts (${learningAttemptColumns});
+    CREATE TABLE IF NOT EXISTS host_course_attempt_sources (
+      namespace_id TEXT NOT NULL,
+      run_id TEXT PRIMARY KEY,
+      course_id TEXT NOT NULL,
+      unit_id TEXT NOT NULL,
+      lecture_id TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_hcas_course_unit
+      ON host_course_attempt_sources(namespace_id, course_id, unit_id);
+    CREATE INDEX IF NOT EXISTS idx_hcas_course_lecture
+      ON host_course_attempt_sources(namespace_id, course_id, lecture_id);
     CREATE TABLE IF NOT EXISTS host_learning_answer_drafts (
       namespace_id TEXT NOT NULL,
       run_id TEXT NOT NULL REFERENCES host_learning_attempts(run_id) ON DELETE CASCADE,
@@ -98,8 +110,52 @@ export function ensureAssignmentSchema(db: Database.Database): void {
       revision INTEGER NOT NULL CHECK(revision > 0),
       value_json TEXT NOT NULL,
       saved_at TEXT NOT NULL,
+      last_client_mutation_id TEXT,
       PRIMARY KEY(namespace_id, run_id, node_id, slot_id)
     );
+    CREATE TABLE IF NOT EXISTS host_answer_draft_conflicts (
+      conflict_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      namespace_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      student_id TEXT,
+      node_id TEXT NOT NULL,
+      slot_id TEXT NOT NULL,
+      stored_revision INTEGER NOT NULL,
+      stored_value_json TEXT NOT NULL,
+      stored_client_mutation_id TEXT,
+      incoming_expected_revision INTEGER NOT NULL,
+      incoming_value_json TEXT NOT NULL,
+      incoming_client_mutation_id TEXT,
+      recorded_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_hadc_run
+      ON host_answer_draft_conflicts(namespace_id, run_id);
+    CREATE INDEX IF NOT EXISTS idx_hadc_student
+      ON host_answer_draft_conflicts(namespace_id, student_id);
+    CREATE TABLE IF NOT EXISTS host_submission_audit (
+      namespace_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      student_id TEXT NOT NULL,
+      source_type TEXT NOT NULL CHECK(source_type IN ('assignment', 'course', 'wrong')),
+      request_id TEXT NOT NULL,
+      submitted_at TEXT NOT NULL,
+      answered_count INTEGER NOT NULL CHECK(answered_count >= 0),
+      required_count INTEGER NOT NULL CHECK(required_count >= 0),
+      release_policy TEXT NOT NULL,
+      PRIMARY KEY(namespace_id, run_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_hsa_student
+      ON host_submission_audit(namespace_id, student_id);
+    CREATE TABLE IF NOT EXISTS host_run_origins (
+      namespace_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      learner_opaque_id TEXT NOT NULL,
+      origin_erasure_seq INTEGER NOT NULL CHECK(origin_erasure_seq >= 0),
+      created_at_ms INTEGER NOT NULL,
+      PRIMARY KEY(namespace_id, run_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_hro_learner
+      ON host_run_origins(namespace_id, learner_opaque_id);
     CREATE TABLE IF NOT EXISTS host_frozen_draft_ink (
       namespace_id TEXT NOT NULL, run_id TEXT NOT NULL, node_id TEXT NOT NULL,
       artifact_id TEXT NOT NULL, revision INTEGER NOT NULL, ref_json TEXT NOT NULL,
@@ -129,9 +185,48 @@ export function ensureAssignmentSchema(db: Database.Database): void {
       ON host_learning_attempts(namespace_id, assignment_id, student_id, attempt_no DESC);
     CREATE INDEX IF NOT EXISTS idx_hla_ns_course_student
       ON host_learning_attempts(namespace_id, course_id, student_id);
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_hla_unique_course_attempt
+    DROP INDEX IF EXISTS idx_hla_unique_course_attempt;
+    CREATE INDEX IF NOT EXISTS idx_hla_course_unit_attempt
       ON host_learning_attempts(namespace_id, student_id, course_id, unit_id, attempt_no)
       WHERE source_type = 'course' AND course_id IS NOT NULL AND unit_id IS NOT NULL;
+    CREATE TRIGGER IF NOT EXISTS trg_hla_unique_course_attempt
+    BEFORE INSERT ON host_learning_attempts
+    WHEN NEW.source_type = 'course' AND NEW.course_id IS NOT NULL AND NEW.unit_id IS NOT NULL
+    BEGIN
+      SELECT CASE
+        WHEN EXISTS (
+          SELECT 1 FROM host_course_attempt_sources s_new
+          WHERE s_new.namespace_id = NEW.namespace_id AND s_new.run_id = NEW.run_id
+        ) AND EXISTS (
+          SELECT 1 FROM host_learning_attempts h
+          INNER JOIN host_course_attempt_sources s
+            ON s.namespace_id = h.namespace_id AND s.run_id = h.run_id
+          INNER JOIN host_course_attempt_sources s_new
+            ON s_new.namespace_id = NEW.namespace_id AND s_new.run_id = NEW.run_id
+          WHERE h.namespace_id = NEW.namespace_id
+            AND h.student_id = NEW.student_id
+            AND h.source_type = 'course'
+            AND h.course_id = NEW.course_id
+            AND s.lecture_id = s_new.lecture_id
+            AND h.attempt_no = NEW.attempt_no
+        ) THEN RAISE(ABORT, 'UNIQUE constraint failed: host_learning_attempts.attempt_no')
+        WHEN NOT EXISTS (
+          SELECT 1 FROM host_course_attempt_sources s_new
+          WHERE s_new.namespace_id = NEW.namespace_id AND s_new.run_id = NEW.run_id
+        ) AND EXISTS (
+          SELECT 1 FROM host_learning_attempts h
+          LEFT JOIN host_course_attempt_sources s
+            ON s.namespace_id = h.namespace_id AND s.run_id = h.run_id
+          WHERE h.namespace_id = NEW.namespace_id
+            AND h.student_id = NEW.student_id
+            AND h.source_type = 'course'
+            AND h.course_id = NEW.course_id
+            AND h.unit_id = NEW.unit_id
+            AND s.run_id IS NULL
+            AND h.attempt_no = NEW.attempt_no
+        ) THEN RAISE(ABORT, 'UNIQUE constraint failed: host_learning_attempts.attempt_no')
+      END;
+    END;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_hla_unique_wrong_attempt
       ON host_learning_attempts(namespace_id, student_id, attempt_no)
       WHERE source_type = 'wrong';
@@ -156,7 +251,22 @@ export function ensureAssignmentSchema(db: Database.Database): void {
       PRIMARY KEY(namespace_id, spec_id)
     );
   `);
+  const draftColumns = new Set(
+    z
+      .array(z.object({ name: z.string() }))
+      .parse(db.prepare("PRAGMA table_info('host_learning_answer_drafts')").all())
+      .map((col) => col.name),
+  );
+  if (!draftColumns.has('last_client_mutation_id')) {
+    db.exec('ALTER TABLE host_learning_answer_drafts ADD COLUMN last_client_mutation_id TEXT');
+  }
   ensureQuestionLearningSchema(db);
   ensureSubmittedEvidenceSchema(db);
+  registerInitializedSqliteTables(db, [
+    'host_course_attempt_sources',
+    'host_answer_draft_conflicts',
+    'host_submission_audit',
+    'host_run_origins',
+  ]);
   assignmentInitializedDbs.add(db);
 }

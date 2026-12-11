@@ -445,7 +445,8 @@ test('5. after_due blind-period share scrubbing, ticket revocation 404, due-date
   assert.notEqual(releasedShare.context.referenceAnswerMd, null);
   assert.match(releasedShare.context.solutionMd ?? '', /Combine one unit/);
 
-  await f.req(teacher, `/api/teacher/assignments/${f.assignmentId}`, { dueAt: '2026-11-27T18:00:00.000Z' }, 200, 'PATCH');
+  await f.req(teacher, `/api/teacher/assignments/${f.assignmentId}`, { dueAt: '2026-11-27T18:00:00.000Z' }, 409, 'PATCH');
+  await f.advanceClock(-120_000);
   const retractedShare = await f.req('', releasedSharePath);
   assert.equal(retractedShare.context.referenceAnswerMd, null);
   assert.equal(retractedShare.context.solutionMd, null);

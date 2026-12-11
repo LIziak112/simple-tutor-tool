@@ -345,6 +345,7 @@ export class SqliteAuthorityStore {
     readonly runId: RunId;
     readonly namespaceId: NamespaceId;
     readonly learnerOpaqueId: ActorOpaqueId;
+    readonly originErasureSeq?: number;
     readonly nowMs?: number;
   }): number {
     return this.runImmediate((db) => {
@@ -355,7 +356,11 @@ export class SqliteAuthorityStore {
       const maxRow = db
         .prepare('SELECT COALESCE(MAX(erasure_seq), 0) AS s1, COALESCE(MAX(erased_through_seq), 0) AS s2 FROM erasure_ledger')
         .get() as { s1: number; s2: number };
-      const originSeq = Math.max(maxRow.s1, maxRow.s2) + 1;
+      const computedSeq = Math.max(maxRow.s1, maxRow.s2) + 1;
+      const originSeq =
+        input.originErasureSeq !== undefined && Number.isSafeInteger(input.originErasureSeq) && input.originErasureSeq >= 0
+          ? input.originErasureSeq
+          : computedSeq;
       db.prepare(
         `INSERT INTO run_erasure_origins (run_id, namespace_id, learner_opaque_id, origin_erasure_seq, created_at_ms)
          VALUES (?, ?, ?, ?, ?)`

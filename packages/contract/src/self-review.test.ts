@@ -174,14 +174,22 @@ describe("单题三态推导（§5.5.3 状态机，TT-09 服务端 resolveSelfRe
     );
   });
 
-  it("已提交已公布：teacher 判定优先于 auto（教师权威线）", () => {
+  it("已提交已公布：teacher > self > auto 优先级与 effectiveVerdictOf 一致", () => {
     expect(
       resolveSelfReviewState({
         ...base,
         teacherMark: "correct",
+        selfReview: selfReviewCorrect,
         autoCorrect: false,
       }),
     ).toBe("teacher_judged");
+    expect(
+      resolveSelfReviewState({
+        ...base,
+        selfReview: selfReviewCorrect,
+        autoCorrect: false,
+      }),
+    ).toBe("self_reviewed");
     expect(resolveSelfReviewState({ ...base, autoCorrect: true })).toBe(
       "auto_judged",
     );

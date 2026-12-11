@@ -71,7 +71,9 @@ class McpTeacherLearningReads {
     if (requestedStudent !== undefined && !student) throw new McpTeacherLearningError('STUDENT_NOT_FOUND');
     const owned = new Set(students.map(row => row.student_id));
     const projection = await projectNamespaceRuns(this.deps.handle, db, actor, student?.student_id);
-    return projection.attempts.filter(attempt => owned.has(attempt.studentId) && attempt.submittedAt !== null);
+    return projection.attempts.filter(
+      attempt => attempt.hostOrigin !== undefined && owned.has(attempt.studentId) && attempt.submittedAt !== null,
+    );
   }
 
   async record(actor: ActorContext, raw: unknown) {

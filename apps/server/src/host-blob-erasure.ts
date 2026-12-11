@@ -149,6 +149,15 @@ export class HostBlobErasure {
   }
 
   private captureOwnership(): OwnershipIndex {
+    const db = this.handle.app.kernel.store.db;
+    const hostOriginSeqByRun = new Map<string, number>();
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_run_origins'").get()) {
+      const rowSchema = z.object({ run_id: z.string(), origin_erasure_seq: z.number().int().nonnegative() });
+      for (const raw of db.prepare('SELECT run_id, origin_erasure_seq FROM host_run_origins').iterate()) {
+        const parsed = rowSchema.safeParse(raw);
+        if (parsed.success) hostOriginSeqByRun.set(parsed.data.run_id, parsed.data.origin_erasure_seq);
+      }
+    }
     const snapshot = this.handle.app.kernel.engine.exportPersistenceSnapshot();
     const runs = new Map<RunId, RunOwner>();
     for (const run of snapshot.runs) {
@@ -157,7 +166,10 @@ export class HostBlobErasure {
         learnerOpaqueId: run.anchor.learnerOpaqueId,
         principalId: run.anchor.learnerId,
         specId: run.anchor.specId,
-        originErasureSeq: this.authorityStore?.().getRunOriginErasureSeq(run.anchor.runId) ?? 0,
+        originErasureSeq:
+          this.authorityStore?.().getRunOriginErasureSeq(run.anchor.runId, run.anchor.namespaceId) ??
+          hostOriginSeqByRun.get(run.anchor.runId) ??
+          0,
       });
     }
 
@@ -193,7 +205,7 @@ export class HostBlobErasure {
         }
       }
     }
-    for (const row of importedInkOwnership(this.handle.app.kernel.store.db)) {
+    for (const row of importedInkOwnership(db)) {
       const delivery = deliveries.get(row.delivery_id);
       if (!delivery || delivery.runId !== row.run_id || runs.get(delivery.runId)?.namespaceId !== row.namespace_id) continue;
       const k = artifactKey(row.ref);
@@ -201,7 +213,6 @@ export class HostBlobErasure {
       if (existing) existing.runIds.add(delivery.runId);
       else artifacts.set(k, { ref: row.ref, runIds: new Set([delivery.runId]) });
     }
-    const db = this.handle.app.kernel.store.db;
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_frozen_draft_ink'").get()) {
       const draftBinding = z.object({ namespace_id: z.string(), ref_json: z.string(),
         run_id: z.custom<RunId>(id => typeof id === 'string' && KERNEL_ID_PATTERN.test(id)) });
@@ -253,6 +264,18 @@ export class HostBlobErasure {
     let removedMemoCount = 0;
     let removedMemoShareCount = 0;
     const tables = new Set(z.array(z.string()).parse(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").pluck().all()));
+    if (scope.scope === 'subject' && tables.has('host_run_origins')) {
+      const storedOrigins = z
+        .array(z.object({ run_id: z.custom<RunId>(id => typeof id === 'string' && KERNEL_ID_PATTERN.test(id)), origin_erasure_seq: z.number().int().nonnegative() }))
+        .parse(
+          db
+            .prepare('SELECT run_id, origin_erasure_seq FROM host_run_origins WHERE namespace_id = ? AND learner_opaque_id = ?')
+            .all(namespaceId, scope.learnerOpaqueId),
+        );
+      for (const row of storedOrigins) {
+        if (row.origin_erasure_seq <= scope.erasedThroughSeq) targeted.add(row.run_id);
+      }
+    }
     db.transaction(() => {
       const targetedRuns = JSON.stringify([...targeted]);
       const runSelector = 'IN (SELECT value FROM json_each(?))';
@@ -283,13 +306,21 @@ export class HostBlobErasure {
 
       for (const table of [
         'host_frozen_draft_ink',
+        'host_answer_draft_conflicts',
         'host_learning_answer_drafts',
+        'host_submission_audit',
+        'host_run_origins',
         'host_course_attempt_sources',
         'host_wrong_practice_operations',
         'host_question_rubric_reviews',
         'host_learning_attempts',
       ]) {
         if (tables.has(table)) db.prepare(`DELETE FROM ${table} WHERE namespace_id = ? AND run_id ${runSelector}`).run(namespaceId, targetedRuns);
+      }
+      if (scope.scope === 'subject' && tables.has('host_run_origins')) {
+        db.prepare(
+          'DELETE FROM host_run_origins WHERE namespace_id = ? AND learner_opaque_id = ? AND origin_erasure_seq <= ?',
+        ).run(namespaceId, scope.learnerOpaqueId, scope.erasedThroughSeq);
       }
       if (tables.has('host_wrong_practice_sources') && candidateWrongSpecs.size > 0) {
         const deleteWrongSource = db.prepare('DELETE FROM host_wrong_practice_sources WHERE namespace_id = ? AND spec_id = ?');
@@ -368,6 +399,7 @@ export class HostBlobErasure {
         if (typeof student === 'string' && Date.parse(student) > record.acceptedAtMs) return;
         for (const table of [
           'host_lecture_events', 'host_student_ai_connections', 'host_student_ai_tasks',
+          'host_answer_draft_conflicts', 'host_submission_audit',
           'host_wrong_practice_operations',
           'host_student_passwords', 'host_course_members', 'host_assignment_students', 'host_students',
         ]) {

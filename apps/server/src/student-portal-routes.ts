@@ -93,9 +93,10 @@ export function mountStudentPortalRoutes(deps: MountStudentPortalDeps): CourseLe
       ? (run) =>
           authorityStore.recordRunOriginErasureSeq({
             ...run,
-            nowMs: Date.parse(clock.nowIso()),
+            nowMs: Date.parse(clock.nowIso()) || Date.now(),
           })
       : undefined,
+    authorityStore ? () => authorityStore.getLatestErasureSeq() : () => 0,
   );
   const requireStudent = (
     c: { req: { header: (name: string) => string | undefined } },

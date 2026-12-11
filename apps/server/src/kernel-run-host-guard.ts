@@ -22,6 +22,7 @@ import {
 } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import { AssignmentError, type AssignmentService } from './assignment-service.js';
+import { recordHostRunOrigin } from './attempt-settlement-coordinator.js';
 import type { CourseLearningService } from './course-learning-service.js';
 import { bindFrozenDraftInk, isHistoricalTimedRun, projectHistoricalGraceView } from './host-answer-drafts.js';
 import { inkArtifactRefSchema } from './host-submitted-evidence.js';
@@ -294,20 +295,28 @@ export async function handleGuardedStartRun(
     if (!resolvePortalAndActor(c).ok) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Session expired.', retryable: false } }, 401);
     }
-    const out = await handle.app.kernel.startRun({
-      actor,
-      operationId: b.operationId,
-      spec: b.spec,
-      ...(b.policyOverrides !== undefined ? { policyOverrides: b.policyOverrides } : {}),
-      ...(b.cohortId !== undefined ? { cohortId: b.cohortId } : {}),
-      ...(b.hostAnchor !== undefined ? { hostAnchor: b.hostAnchor } : {}),
-    });
+    const expectedOriginSeq = multiKernel.authorityStore.getLatestErasureSeq() + 1;
+    const nowMs = Date.parse(clock.nowIso()) || Date.now();
+    const out = await handle.app.startRun(
+      {
+        actor,
+        operationId: b.operationId,
+        spec: b.spec,
+        ...(b.policyOverrides !== undefined ? { policyOverrides: b.policyOverrides } : {}),
+        ...(b.cohortId !== undefined ? { cohortId: b.cohortId } : {}),
+        ...(b.hostAnchor !== undefined ? { hostAnchor: b.hostAnchor } : {}),
+      },
+      (run) => {
+        recordHostRunOrigin(db, run, expectedOriginSeq, nowMs);
+      },
+    );
     if (out.ok) {
       multiKernel.authorityStore.recordRunOriginErasureSeq({
         runId: out.value.run.runId,
         namespaceId: out.value.run.namespaceId,
         learnerOpaqueId: out.value.run.learnerOpaqueId,
-        nowMs: Date.parse(clock.nowIso()) || Date.now(),
+        originErasureSeq: expectedOriginSeq,
+        nowMs,
       });
     }
     return c.json(out, out.ok ? 200 : statusForKernelError(out.error.code));

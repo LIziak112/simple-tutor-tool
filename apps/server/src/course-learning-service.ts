@@ -13,6 +13,12 @@ import {
   type LessonRestartRequest,
   type PracticeFeedbackMode,
 } from '@tutor/contract';
+import { ensureAssignmentSchema } from './assignment-schema.js';
+import {
+  AttemptSettlementCoordinator,
+  countViewDeliveryProgress,
+  recordHostRunOrigin,
+} from './attempt-settlement-coordinator.js';
 import {
   attemptRowSchema,
   CourseCatalogProjection,
@@ -43,9 +49,9 @@ import {
 } from './course-lesson-policy.js';
 import { runIdToUuid } from './host-crypto-primitives.js';
 import { hasCachedSqliteTable, registerInitializedSqliteTables } from './host-stagec-kv.js';
+import { orderingReviewLocator, readPracticeFeedbackSettings } from './ordering-review-policy.js';
 
 const courseLearningInitializedDbs = new WeakSet<Database.Database>();
-import { orderingReviewLocator, readPracticeFeedbackSettings } from './ordering-review-policy.js';
 
 export { CourseLearningError, courseDirectoryOrderSql };
 
@@ -53,24 +59,30 @@ type OriginRecorder = (run: {
   readonly runId: RunId;
   readonly namespaceId: ActorContext['namespaceId'];
   readonly learnerOpaqueId: ActorOpaqueId;
+  readonly originErasureSeq?: number;
 }) => void;
 
 export class CourseLearningService {
   private readonly catalog: CourseCatalogProjection;
+  private readonly settlement: AttemptSettlementCoordinator;
 
   constructor(
     private readonly getDb: () => Database.Database,
     private readonly handle: RestartableOwnClassKernel,
     private readonly clock: Clock,
     private readonly recordOrigin?: OriginRecorder | undefined,
+    private readonly latestErasureSeq: () => number = () => 0,
+    settlement?: AttemptSettlementCoordinator | undefined,
   ) {
     this.catalog = new CourseCatalogProjection(this.getDb, this.handle, this.clock);
+    this.settlement = settlement ?? new AttemptSettlementCoordinator(this.getDb, this.handle, this.clock);
     this.ensureSchema();
     this.handle?.app?.presets?.register(buildHostLessonPreset());
   }
 
   ensureSchema(): void {
     const db = this.getDb();
+    ensureAssignmentSchema(db);
     if (courseLearningInitializedDbs.has(db)) {
       return;
     }
@@ -290,18 +302,35 @@ export class CourseLearningService {
     requestedFeedbackMode?: PracticeFeedbackMode | undefined,
     timeLimitMinutes?: number | undefined,
   ) {
+    this.ensureSchema();
+    const db = this.getDb();
     const isLesson = lecture !== undefined;
     const feedbackMode: PracticeFeedbackMode = isLesson
       ? 'per_question'
-      : resolveCourseUnitAttemptMode(this.getDb(), actor.namespaceId, context.unit.markdown, requestedFeedbackMode);
+      : resolveCourseUnitAttemptMode(db, actor.namespaceId, context.unit.markdown, requestedFeedbackMode);
     const attemptNoRow = z.object({ next_attempt: z.number().int().min(1) }).parse(
-      this.getDb()
-        .prepare(
-          `SELECT COALESCE(MAX(attempt_no), 0) + 1 AS next_attempt FROM host_learning_attempts
-           WHERE namespace_id = ? AND student_id = ? AND source_type = 'course'
-             AND assignment_id IS NULL AND course_id = ? AND unit_id = ?`,
-        )
-        .get(actor.namespaceId, actor.principalId, context.course.course_id, context.unit.id),
+      lecture
+        ? db
+            .prepare(
+              `SELECT COALESCE(MAX(h.attempt_no), 0) + 1 AS next_attempt
+               FROM host_learning_attempts h
+               INNER JOIN host_course_attempt_sources s
+                 ON s.namespace_id = h.namespace_id AND s.run_id = h.run_id
+               WHERE h.namespace_id = ? AND h.student_id = ? AND h.source_type = 'course'
+                 AND h.assignment_id IS NULL AND h.course_id = ? AND s.lecture_id = ?`,
+            )
+            .get(actor.namespaceId, actor.principalId, context.course.course_id, lecture.id)
+        : db
+            .prepare(
+              `SELECT COALESCE(MAX(h.attempt_no), 0) + 1 AS next_attempt
+               FROM host_learning_attempts h
+               LEFT JOIN host_course_attempt_sources s
+                 ON s.namespace_id = h.namespace_id AND s.run_id = h.run_id
+               WHERE h.namespace_id = ? AND h.student_id = ? AND h.source_type = 'course'
+                 AND h.assignment_id IS NULL AND h.course_id = ? AND h.unit_id = ?
+                 AND s.run_id IS NULL`,
+            )
+            .get(actor.namespaceId, actor.principalId, context.course.course_id, context.unit.id),
     );
     const specId = await this.ensureCourseSpec(
       actor,
@@ -310,44 +339,49 @@ export class CourseLearningService {
       isLesson,
       !isLesson && feedbackMode === 'per_question',
     );
+    const scopeKey = lecture ? `lesson:${lecture.id}` : 'unit';
     const operationId = operationIdSchema.parse(
-      `course_${digest(`${actor.namespaceId}:${actor.principalId}:${context.course.course_id}:${context.unit.id}:${attemptNoRow.next_attempt}`)}`,
+      `course_${digest(`${actor.namespaceId}:${actor.principalId}:${context.course.course_id}:${context.unit.id}:${scopeKey}:${attemptNoRow.next_attempt}`)}`,
     );
-    const started = await this.handle.app.kernel.startRun({
-      actor,
-      operationId,
-      spec: { kind: 'registered', specId, specVersion: context.unit.spec_version },
-      ...(isLesson || timeLimitMinutes === undefined
-        ? {}
-        : {
-            policyOverrides: {
-              timing: {
-                mode: 'hard_deadline' as const,
-                limitSeconds: timeLimitMinutes * 60,
-                sharedClockScope: 'run' as const,
-                gracePeriodSeconds: ATTEMPT_TIME_UP_GRACE_SEC,
-              },
-            },
-          }),
-      hostAnchor: {
-        containerType: 'course',
-        containerId: context.course.course_id,
-        locator: orderingReviewLocator(this.getDb(), actor.namespaceId),
-      },
-    });
-    if (!started.ok) throw new Error(started.error.message);
-    this.recordOrigin?.(started.value.run);
+    const expectedOriginSeq = this.latestErasureSeq() + 1;
     const nowIso = this.clock.nowIso();
-    this.getDb().transaction(() => {
-      this.getDb()
-        .prepare(
+    const started = await this.handle.app.startRun(
+      {
+        actor,
+        operationId,
+        spec: { kind: 'registered', specId, specVersion: context.unit.spec_version },
+        ...(isLesson || timeLimitMinutes === undefined
+          ? {}
+          : {
+              policyOverrides: {
+                timing: {
+                  mode: 'hard_deadline' as const,
+                  limitSeconds: timeLimitMinutes * 60,
+                  sharedClockScope: 'run' as const,
+                  gracePeriodSeconds: ATTEMPT_TIME_UP_GRACE_SEC,
+                },
+              },
+            }),
+        hostAnchor: {
+          containerType: 'course',
+          containerId: context.course.course_id,
+          locator: orderingReviewLocator(db, actor.namespaceId),
+        },
+      },
+      (run) => {
+        recordHostRunOrigin(db, run, expectedOriginSeq, Date.parse(run.createdAt) || Date.now());
+        if (lecture) {
+          db.prepare(
+            'INSERT INTO host_course_attempt_sources (namespace_id, run_id, course_id, unit_id, lecture_id) VALUES (?, ?, ?, ?, ?)',
+          ).run(actor.namespaceId, run.runId, context.course.course_id, context.unit.id, lecture.id);
+        }
+        db.prepare(
           `INSERT INTO host_learning_attempts
             (namespace_id, run_id, student_id, source_type, assignment_id, course_id, unit_id, started_at, submitted_at, attempt_no, feedback_mode)
            VALUES (?, ?, ?, 'course', NULL, ?, ?, ?, NULL, ?, ?)`,
-        )
-        .run(
+        ).run(
           actor.namespaceId,
-          started.value.run.runId,
+          run.runId,
           actor.principalId,
           context.course.course_id,
           context.unit.id,
@@ -355,13 +389,11 @@ export class CourseLearningService {
           attemptNoRow.next_attempt,
           feedbackMode,
         );
-      if (lecture) {
-        this.getDb()
-          .prepare('INSERT INTO host_course_attempt_sources (namespace_id, run_id, course_id, unit_id, lecture_id) VALUES (?, ?, ?, ?, ?)')
-          .run(actor.namespaceId, started.value.run.runId, context.course.course_id, context.unit.id, lecture.id);
-      }
-      if (redo) this.recordLessonRedo(actor, redo.operationId, redo.previousRunId, started.value.run.runId);
-    })();
+        if (redo) this.recordLessonRedo(actor, redo.operationId, redo.previousRunId, run.runId);
+      },
+    );
+    if (!started.ok) throw new Error(started.error.message);
+    this.recordOrigin?.({ ...started.value.run, originErasureSeq: expectedOriginSeq });
     const stored = this.attemptByRun(actor.namespaceId, started.value.run.runId);
     if (!stored) throw new Error('课程作答创建后未能读取。');
     return this.courseAttemptData(actor, stored);
@@ -537,14 +569,17 @@ export class CourseLearningService {
   }
 
   async openLesson(actor: ActorContext, lectureId: string, courseId: string | undefined) {
-    const sourceCourseId = courseId ?? this.catalog.visibleLesson(actor, lectureId, undefined).course.course_id;
-    return this.exclusive(this.openKey(actor, sourceCourseId), async () => {
-      const previous = this.latestLessonAttempt(actor.namespaceId, actor.principalId, sourceCourseId, lectureId);
+    const prevalidated =
+      courseId === undefined
+        ? this.catalog.visibleLesson(actor, lectureId, undefined).course.course_id
+        : courseId;
+    return this.exclusive(this.openKey(actor, prevalidated), async () => {
+      const previous = this.latestLessonAttempt(actor.namespaceId, actor.principalId, prevalidated, lectureId);
       if (previous) {
         if (previous.submitted_at === null) this.lessonDraftContext(actor, previous, lectureId);
         return this.courseAttemptData(actor, previous);
       }
-      const context = this.catalog.lessonContext(actor, lectureId, sourceCourseId);
+      const context = this.catalog.lessonContext(actor, lectureId, prevalidated);
       return this.startCourseAttempt(actor, context, context.lecture);
     });
   }
@@ -661,37 +696,43 @@ export class CourseLearningService {
   }
 
   private async releaseCourseFeedback(actor: ActorContext, attempt: AttemptRow): Promise<void> {
-    if (this.handle.app.kernel.engine.getRunAnchor(attempt.run_id)?.runtimeOverrides.reviewReleased) return;
-    const policy = this.policyActor(actor);
-    const bootstrap = await this.handle.app.kernel.engine.getAuthorizedRunBootstrap(policy, attempt.run_id);
-    if (!bootstrap.ok) throw new Error(bootstrap.error.message);
-    const view = bootstrap.value.view;
-    if (view.summary !== undefined) return;
-    const released = await this.handle.app.kernel.executeCommand(policy, {
-      kind: 'update_runtime_override',
-      operationId: operationIdSchema.parse(`course_release_${digest(`${attempt.run_id}:${view.policyRevision}`)}`),
+    if (attempt.submitted_at === null) return;
+    const anchor = this.handle.app.kernel.engine.getRunAnchor(attempt.run_id);
+    if (!anchor || anchor.frozenPolicies.feedback.mode !== 'manual_release' || anchor.runtimeOverrides.reviewReleased) {
+      return;
+    }
+    await this.settlement.ensureReviewReleased({
+      namespaceId: actor.namespaceId,
       runId: attempt.run_id,
-      expectedPolicyRevision: view.policyRevision,
-      patch: { reviewReleased: true },
+      policyActor: this.policyActor(actor),
+      operationPrefix: 'course_release',
     });
-    if (!released.ok) throw new Error(released.error.message);
   }
 
   private async submitCourseAttempt(actor: ActorContext, attempt: AttemptRow, context: CourseUnitContext) {
     if (context.course.course_id !== attempt.course_id || context.unit.id !== attempt.unit_id) {
       return fail('ATTEMPT_NOT_FOUND', '课程作答来源已失效。', 404);
     }
-    const projected = await this.handle.app.kernel.engine.getView(actor, attempt.run_id);
-    if (!projected.ok) throw new Error(projected.error.message);
-    if (!isCourseRunSubmittable(projected.value)) {
+    const boot = await this.handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, attempt.run_id);
+    if (!boot.ok) throw new Error(boot.error.message);
+    if (!isCourseRunSubmittable(boot.value.view)) {
       return fail('COURSE_INCOMPLETE', '请先提交全部题目，再确认交卷。', 409);
     }
-    await this.releaseCourseFeedback(actor, attempt);
-    const submittedAt = this.clock.nowIso();
-    this.getDb()
-      .prepare('UPDATE host_learning_attempts SET submitted_at = ? WHERE run_id = ? AND submitted_at IS NULL')
-      .run(submittedAt, attempt.run_id);
-    return this.courseAttemptData(actor, { ...attempt, submitted_at: submittedAt });
+    const progress = countViewDeliveryProgress(boot.value.view, boot.value.spec);
+    const anchor = this.handle.app.kernel.engine.getRunAnchor(attempt.run_id);
+    const settled = await this.settlement.settleAttempt({
+      namespaceId: actor.namespaceId,
+      runId: attempt.run_id,
+      studentId: actor.principalId,
+      sourceType: 'course',
+      releasePolicy: attempt.feedback_mode,
+      answeredCount: progress.answeredCount,
+      requiredCount: progress.requiredCount,
+      policyActor: this.policyActor(actor),
+      operationPrefix: 'course_release',
+      shouldRelease: () => anchor?.frozenPolicies.feedback.mode === 'manual_release',
+    });
+    return this.courseAttemptData(actor, { ...attempt, submitted_at: settled.submittedAt });
   }
 
   async submitLesson(actor: ActorContext, lectureId: string, requestedCourseId: string | undefined, rawRunId: string) {
@@ -754,9 +795,7 @@ export class CourseLearningService {
       return fail('UNAUTHORIZED', '课程作答来源不匹配。', 403);
     }
     const course = this.catalog.authorizedCourse(actor, attempt.course_id);
-    const lecture = this.catalog
-      .visibleItems(actor.namespaceId, attempt.course_id)
-      .find((item) => item.lecture?.id === lectureId)?.lecture;
+    const lecture = this.catalog.draftAccessibleLecture(actor.namespaceId, attempt.course_id, lectureId);
     if (!lecture) return fail('NOT_FOUND', '讲练不存在或尚未开放。', 404);
     const parsed = lecture.kind === 'lesson' ? lintDocument(lecture.markdown).parsed : undefined;
     const emptyLesson =

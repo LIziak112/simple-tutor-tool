@@ -33,7 +33,7 @@ describe('learning attempt schema migration', () => {
       ensureAssignmentSchema(db);
       expect(db.pragma('foreign_keys', { simple: true })).toEqual(1);
       expect(db.prepare('SELECT * FROM host_learning_attempts').all()).toEqual(before);
-      expect(db.prepare('SELECT * FROM host_learning_answer_drafts').all()).toEqual(draftsBefore);
+      expect(db.prepare('SELECT * FROM host_learning_answer_drafts').all()).toEqual(draftsBefore.map(row => ({ ...row, last_client_mutation_id: null })));
       expect(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_hla_course_history'").get()).toEqual({ name: 'idx_hla_course_history' });
       expect(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_hla_assignment_student'").get()).toEqual({ name: 'idx_hla_assignment_student' });
       expect(() => db.prepare('INSERT INTO host_learning_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?)').run('ns', 'wrong-run', 'student', 'wrong', null, null, null, '2026-01-02', null, 1, 'after_attempt')).not.toThrow();

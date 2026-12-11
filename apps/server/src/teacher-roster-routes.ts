@@ -183,11 +183,13 @@ export function mountTeacherRosterRoutes(deps: MountTeacherRosterDeps): void {
     );
     const pendingByStudent = new Map<string, number>();
     for (const mark of projection.pendingMarks) {
+      if (mark.attempt.hostOrigin === undefined) continue;
       pendingByStudent.set(mark.studentId, (pendingByStudent.get(mark.studentId) ?? 0) + 1);
     }
     const lastActivityByStudent = new Map<string, string>();
     const inProgressLessonByStudent = new Map<string, number>();
     for (const attempt of projection.attempts) {
+      if (attempt.hostOrigin === undefined) continue;
       const activityAt = attempt.submittedAt ?? attempt.createdAt;
       const prev = lastActivityByStudent.get(attempt.studentId);
       if (prev === undefined || Date.parse(activityAt) > Date.parse(prev) || (Date.parse(activityAt) === Date.parse(prev) && activityAt > prev)) {

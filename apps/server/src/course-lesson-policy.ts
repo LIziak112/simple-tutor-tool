@@ -4,7 +4,7 @@
  * Isolates interactive lesson (`kind: lesson`) policy semantics from ordinary course
  * practice units (`host.course_unit_blind` / `host.course_unit_instant`), projects
  * unlocked `:::hint` scaffolds safely before first delivery without touching locked kernel
- * files, and computes released `resultCounts` / summary metrics for course & lesson surfaces.
+ * files, and delegates submitted attempt metrics to `learning-attempt-projector.ts`.
  */
 import type Database from 'better-sqlite3';
 import {
@@ -19,17 +19,14 @@ import {
   type RunId,
 } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel, SpecPreset } from '@ownclass/plugins';
-import {
-  questionPublicSchema,
-  type AttemptResultCounts,
-  type PracticeFeedbackMode,
-  type StudentUnitAttemptSummary,
+import type {
+  AttemptResultCounts,
+  PracticeFeedbackMode,
+  StudentUnitAttemptSummary,
 } from '@tutor/contract';
 import { lintDocument } from '@tutor/md-dsl';
-import { readReleasedHistoricalReview } from './learning-review-projection.js';
+import { projectRunForActor } from './learning-attempt-projector.js';
 import {
-  effectiveOrderingQuestion,
-  isOrderingQuestion,
   readPracticeFeedbackSettings,
   resolvePracticeFeedbackMode,
 } from './ordering-review-policy.js';
@@ -290,70 +287,14 @@ export async function projectSubmittedCourseAttemptMetrics(
   actor: ActorContext,
   runId: RunId,
 ): Promise<SubmittedCourseAttemptMetrics> {
-  const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(actor, runId);
-  if (!boot.ok) throw new Error(boot.error.message);
-  const { spec, publicItems, view } = boot.value;
-  const summary = view.summary;
-  const anchor = handle.app.kernel.engine.getRunAnchor(runId);
-
-  if (!summary) {
-    const pending = Object.values(view.nodes ?? {}).filter((node) => node.hasPendingEval).length;
-    return { status: 'submitted', score: null, pending, resultCounts: null };
-  }
-
-  const migrated = anchor?.specId.startsWith('v2_frozen_') ?? false;
-  const nodes = spec.nodes
-    .filter((n) => n.completionRole === 'required' && (view.nodes?.[n.nodeId]?.active ?? false))
-    .map((node) => {
-      const projected = view.nodes?.[node.nodeId];
-      const ref = node.slots.find((slot) => slot.itemRef)?.itemRef;
-      const item = ref ? publicItems.find((i) => i.itemId === ref.itemId && i.version === ref.version) : undefined;
-      const parsedQ = item?.kind.startsWith('ownclass.question.')
-        ? questionPublicSchema.safeParse(item.publicPayload)
-        : undefined;
-      const question = parsedQ?.success ? effectiveOrderingQuestion(parsedQ.data, anchor) : null;
-      const latest = projected?.attempts?.flatMap((a) => a.deliveries).at(-1);
-      const outcome = projected?.feedback?.verdictFields?.outcome;
-      return { projected, question, latest, outcome };
-    });
-
-  const usesFrozenReview =
-    migrated || nodes.some((n) => isOrderingQuestion(n.question) && n.question.gradingPolicy !== undefined);
-  const unresolved = nodes.filter(
-    (n) => n.latest?.entries.some((e) => e.payload.kind !== 'explicit_blank') && n.outcome === undefined,
-  );
-  const selfPending = unresolved.filter((n) => n.question?.gradingPolicy === 'reference_self').length;
-  const teacherPending = unresolved.filter((n) => n.question?.gradingPolicy !== 'reference_self').length;
-  const waitingForTeacher =
-    !migrated &&
-    unresolved.length === 0 &&
-    nodes.some((n) => isOrderingQuestion(n.question) && n.question.gradingPolicy === 'reference_self') &&
-    (await readReleasedHistoricalReview(handle, actor, runId, boot.value)).outcomes.some(
-      (row) => row.public.selfReview !== null && row.public.teacherMark === null,
-    );
-  const hasFinal = usesFrozenReview
-    ? unresolved.length === 0 && !waitingForTeacher
-    : nodes.every((n) => n.outcome !== undefined && !(n.projected?.hasPendingEval ?? false));
-
-  const objective = summary.breakdown.objectiveCorrect ?? 0;
-  const selfCorrect = summary.breakdown.selfAuthoredPassed ?? 0;
-  const pendingCount = usesFrozenReview ? teacherPending : summary.breakdown.pendingEval;
-  const pendingSelfReviewCount = usesFrozenReview ? selfPending : 0;
-  const resultCounts: AttemptResultCounts = {
-    correctCount: migrated ? objective + selfCorrect : summary.numerator,
-    totalCount: summary.denominator,
-    pendingCount,
-    pendingSelfReviewCount,
-  };
-  const score =
-    (!usesFrozenReview || hasFinal) && summary.denominator > 0
-      ? Math.round((summary.numerator / summary.denominator) * 100)
-      : null;
-
+  const projected = await projectRunForActor(handle, actor, runId, {
+    settled: true,
+    perspective: actor.hostMeta?.['role'] === 'teacher' ? 'teacher' : 'student',
+  });
   return {
-    status: hasFinal ? 'graded' : 'submitted',
-    score,
-    pending: pendingCount,
-    resultCounts,
+    status: projected.status === 'graded' ? 'graded' : 'submitted',
+    score: projected.score,
+    pending: projected.pendingCount,
+    resultCounts: projected.resultCounts,
   };
 }

@@ -46,7 +46,6 @@ import { effectiveOrderingQuestion, frozenOrderingReview } from './ordering-revi
 import type { WrongPracticeService } from './wrong-practice-service.js';
 
 const kernelId = z.string().min(1).max(128).regex(KERNEL_ID_PATTERN);
-const specVer = z.string().min(1).max(64);
 const nonNegCount = z.number().int().nonnegative();
 const stringList = z.array(z.string());
 const envelope = { operationId: kernelId, runId: kernelId };
@@ -327,7 +326,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
         anchor &&
         multiKernel.authorityStore.isRunErased({
           namespaceId: anchor.namespaceId, runId: urlRunId, learnerOpaqueId: anchor.learnerOpaqueId,
-          originErasureSeq: multiKernel.authorityStore.getRunOriginErasureSeq(urlRunId) ?? 0,
+          originErasureSeq: multiKernel.resolveRunOriginErasureSeq(urlRunId, anchor.namespaceId),
         })
       ) {
         return c.json({ ok: false, error: { code: 'STATE_NOT_ALLOWED', message: 'This run was erased.', retryable: false } }, 409);
@@ -340,8 +339,8 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
         auth.actor.hostMeta?.['role'] === 'student';
       const manualGrade =
         cmd.kind === 'record_verdict' &&
-        ((cmd.action === 'assert' && cmd.lane === 'manual') ||
-          (cmd.action === 'revoke' && auth.actor.hostMeta?.['role'] === 'teacher'));
+        auth.actor.hostMeta?.['role'] === 'teacher' &&
+        (cmd.action === 'revoke' || cmd.lane !== 'self');
       await authorizeLearningRun(auth.actor, urlRunId, frozenSelfReview ? undefined : cmd.kind, manualGrade);
       if (frozenSelfReview) {
         const boot = await handle.app.kernel.engine.getAuthorizedRunBootstrap(auth.actor, urlRunId);
@@ -492,7 +491,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
       } else if (inkDraft && input.data.value !== null && !parseKernelInkDraftString(input.data.value)) {
         return c.json({ ok: false, error: 'VALIDATION_FAILED' }, 400);
       }
-      const result = saveAnswerDraft(db, scope, input.data, savedAt);
+      const result = saveAnswerDraft(db, scope, input.data, savedAt, actor.principalId);
       return c.json({ ok: result.status === 'saved', data: result.draft }, result.status === 'saved' ? 200 : 409);
     };
     return writing ? handle.app.kernel.engine._withWriteLock(runId, handleDraft) : handleDraft();
@@ -614,7 +613,7 @@ export function mountKernelRuntimeRoutes(deps: KernelRuntimeRouteDeps): void {
     const view = await sanitizeProjectedViewForActor(handle, auth.actor, rawRunId, hintedView, spec);
     const review = await releasedHistoricalReview(auth.actor, rawRunId, bootRes.value);
     const teacherReview = await readTeacherManualVerdictState(handle, db, auth.actor, rawRunId, bootRes.value);
-    const originErasureSeq = multiKernel.authorityStore.getRunOriginErasureSeq(rawRunId) ?? 0;
+    const originErasureSeq = anchor ? multiKernel.resolveRunOriginErasureSeq(rawRunId, anchor.namespaceId) : 0;
     if (
       !anchor ||
       handle.app.kernel.engine.getRunAnchor(rawRunId) !== anchor ||

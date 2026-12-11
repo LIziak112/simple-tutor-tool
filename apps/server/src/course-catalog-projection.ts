@@ -30,6 +30,7 @@ import {
   projectSubmittedCourseAttemptMetrics,
   type SubmittedCourseAttemptMetrics,
 } from './course-lesson-policy.js';
+import { hasCachedSqliteTable } from './host-stagec-kv.js';
 import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 import { projectNamespaceRuns } from './kernel-read-projections.js';
 import { orderLearningAttempts, summarizeCourseAttempts } from './learning-analytics-matrix.js';
@@ -252,6 +253,45 @@ export class CourseCatalogProjection {
     return this.pref(namespaceId, courseId, 'course_item_parents', parentMapSchema, {});
   }
 
+  private lessonUnitState(namespaceId: string, lecture: LectureRow): 'ok' | 'deleted' | 'no-questions' {
+    const db = this.getDb();
+    if (hasCachedSqliteTable(db, 'host_content_lesson_units')) {
+      const ids = z
+        .array(z.object({ unit_id: z.string() }))
+        .parse(
+          db
+            .prepare('SELECT unit_id FROM host_content_lesson_units WHERE namespace_id=? AND lecture_id=?')
+            .all(namespaceId, lecture.id),
+        );
+      if (ids.length > 1) return 'no-questions';
+      const linked = ids[0];
+      if (linked) {
+        const unit = this.unit(namespaceId, linked.unit_id);
+        if (!unit || unit.deleted_at !== null) return 'deleted';
+        return unit.question_count === 0 ? 'no-questions' : 'ok';
+      }
+    }
+    const candidates = z
+      .array(unitRowSchema)
+      .parse(
+        db
+          .prepare(
+            `SELECT id,spec_id,spec_version,title,topic,question_count,markdown,deleted_at,updated_at
+             FROM host_library_units
+             WHERE namespace_id=? AND markdown=?
+             ORDER BY deleted_at IS NULL DESC
+             LIMIT 2`,
+          )
+          .all(namespaceId, lecture.markdown),
+      );
+    if (candidates.length === 1) {
+      const candidate = candidates[0]!;
+      if (candidate.deleted_at !== null) return 'deleted';
+      return candidate.question_count === 0 ? 'no-questions' : 'ok';
+    }
+    return 'no-questions';
+  }
+
   private itemState(namespaceId: string, raw: z.infer<typeof courseItemRowSchema>) {
     const lecture = raw.item_type === 'lecture' ? this.lecture(namespaceId, raw.ref_id) : undefined;
     const unit = raw.item_type === 'unit' ? this.unit(namespaceId, raw.ref_id) : undefined;
@@ -263,10 +303,14 @@ export class CourseCatalogProjection {
       null,
     );
     const resource = lecture ?? unit;
+    const lessonEmbed =
+      lecture?.kind === 'lesson' && lecture.deleted_at === null
+        ? this.lessonUnitState(namespaceId, lecture)
+        : 'ok';
     const status =
-      raw.item_type !== 'section' && (!resource || resource.deleted_at !== null)
+      raw.item_type !== 'section' && (!resource || resource.deleted_at !== null || lessonEmbed === 'deleted')
         ? 'deleted'
-        : unit?.question_count === 0
+        : unit?.question_count === 0 || lessonEmbed === 'no-questions'
           ? 'no-questions'
           : raw.visible !== 1
             ? 'hidden'
@@ -291,6 +335,30 @@ export class CourseCatalogProjection {
       }
       return false;
     });
+  }
+
+  draftAccessibleLecture(
+    namespaceId: string,
+    courseId: string,
+    lectureId: string,
+  ): LectureRow | undefined {
+    const rows = this.catalogRows(namespaceId, courseId);
+    const parents = this.parentMap(namespaceId, courseId);
+    const items = new Map(rows.map((raw) => [raw.id, { raw, ...this.itemState(namespaceId, raw) }]));
+    const target = [...items.values()].find((item) => item.lecture?.id === lectureId);
+    if (!target || (target.status !== 'visible' && target.status !== 'no-questions')) {
+      return undefined;
+    }
+    const seen = new Set<string>([target.raw.id]);
+    let parent = parents[target.raw.id];
+    while (parent != null) {
+      if (seen.has(parent)) return undefined;
+      seen.add(parent);
+      const ancestor = items.get(parent);
+      if (!ancestor || ancestor.status !== 'visible') return undefined;
+      parent = parents[ancestor.raw.id];
+    }
+    return target.lecture;
   }
 
   teacherCatalog(namespaceId: string, courseId: string) {
@@ -389,15 +457,22 @@ export class CourseCatalogProjection {
     const { attempts } = await projectNamespaceRuns(this.handle, this.getDb(), actor);
     const byStudentUnit = new Map<string, (typeof attempts)[number][]>();
     for (const row of attempts) {
-      if (row.source.sourceType !== 'course' || row.source.courseId !== courseId || row.source.unitId === null) continue;
-      const key = `${publicStudentId(row.studentId)} ${row.source.unitId}`;
+      if (
+        row.source.sourceType !== 'course' ||
+        row.source.courseId !== courseId ||
+        row.source.unitId === null ||
+        (row.hostOrigin !== undefined && row.hostOrigin.lectureId !== null)
+      ) {
+        continue;
+      }
+      const key = `${publicStudentId(row.studentId)}\0${row.source.unitId}`;
       const bucket = byStudentUnit.get(key);
       if (bucket) bucket.push(row);
       else byStudentUnit.set(key, [row]);
     }
     const cells = members.flatMap((member) =>
       units.flatMap((unit) => {
-        const rows = byStudentUnit.get(`${member.studentId} ${unit.unitId}`);
+        const rows = byStudentUnit.get(`${member.studentId}\0${unit.unitId}`);
         if (!rows || rows.length === 0) return [];
         const { submitted, latest, firstScore, firstResultCounts, latestSubmittedAt } =
           summarizeCourseAttempts(rows);
@@ -461,12 +536,15 @@ export class CourseCatalogProjection {
     return z.array(attemptRowSchema).parse(
       this.getDb()
         .prepare(
-          `SELECT namespace_id, run_id, student_id, source_type, assignment_id, course_id,
-                  unit_id, attempt_no, feedback_mode, started_at, submitted_at
-           FROM host_learning_attempts
-           WHERE namespace_id = ? AND student_id = ? AND source_type = 'course'
-             AND assignment_id IS NULL AND course_id = ? AND unit_id = ?
-           ORDER BY attempt_no ASC`,
+          `SELECT h.namespace_id, h.run_id, h.student_id, h.source_type, h.assignment_id, h.course_id,
+                  h.unit_id, h.attempt_no, h.feedback_mode, h.started_at, h.submitted_at
+           FROM host_learning_attempts h
+           LEFT JOIN host_course_attempt_sources s
+             ON s.namespace_id = h.namespace_id AND s.run_id = h.run_id
+           WHERE h.namespace_id = ? AND h.student_id = ? AND h.source_type = 'course'
+             AND h.assignment_id IS NULL AND h.course_id = ? AND h.unit_id = ?
+             AND s.run_id IS NULL
+           ORDER BY h.attempt_no ASC`,
         )
         .all(namespaceId, studentId, courseId, unitId),
     );
@@ -568,9 +646,13 @@ export class CourseCatalogProjection {
         const completedRows = z.array(z.object({ unit_id: z.string() })).parse(
           this.getDb()
             .prepare(
-              `SELECT DISTINCT unit_id FROM host_learning_attempts
-               WHERE namespace_id = ? AND student_id = ? AND source_type = 'course'
-                 AND assignment_id IS NULL AND course_id = ? AND submitted_at IS NOT NULL`,
+              `SELECT DISTINCT h.unit_id
+               FROM host_learning_attempts h
+               LEFT JOIN host_course_attempt_sources s
+                 ON s.namespace_id = h.namespace_id AND s.run_id = h.run_id
+               WHERE h.namespace_id = ? AND h.student_id = ? AND h.source_type = 'course'
+                 AND h.assignment_id IS NULL AND h.course_id = ? AND h.submitted_at IS NOT NULL
+                 AND s.run_id IS NULL`,
             )
             .all(actor.namespaceId, actor.principalId, course.course_id),
         );
@@ -736,18 +818,20 @@ export class CourseCatalogProjection {
 
   embeddedUnit(namespaceId: string, lecture: LectureRow): UnitRow | undefined {
     const db = this.getDb();
-    const ids = z
-      .array(z.object({ unit_id: z.string() }))
-      .parse(
-        db
-          .prepare('SELECT unit_id FROM host_content_lesson_units WHERE namespace_id=? AND lecture_id=?')
-          .all(namespaceId, lecture.id),
-      );
-    if (ids.length > 1) return undefined;
-    const linked = ids[0];
-    if (linked) {
-      const unit = this.unit(namespaceId, linked.unit_id);
-      return unit?.deleted_at === null && unit.question_count > 0 ? unit : undefined;
+    if (hasCachedSqliteTable(db, 'host_content_lesson_units')) {
+      const ids = z
+        .array(z.object({ unit_id: z.string() }))
+        .parse(
+          db
+            .prepare('SELECT unit_id FROM host_content_lesson_units WHERE namespace_id=? AND lecture_id=?')
+            .all(namespaceId, lecture.id),
+        );
+      if (ids.length > 1) return undefined;
+      const linked = ids[0];
+      if (linked) {
+        const unit = this.unit(namespaceId, linked.unit_id);
+        return unit?.deleted_at === null && unit.question_count > 0 ? unit : undefined;
+      }
     }
     const candidates = z
       .array(unitRowSchema)
