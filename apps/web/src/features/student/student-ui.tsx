@@ -18,6 +18,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
+import { resolveCourseSubjectPalette } from "@/features/theme/subject-palette";
 import { formatCnTime, formatDueTime } from "@/lib/time";
 import { isAssignmentTodo } from "./assignment-list-filters";
 
@@ -298,8 +299,10 @@ export function StudentErrorPanel({
  */
 export function StudentCourseCard({
   course,
+  pinned = false,
 }: {
   course: StudentCourseSummary;
+  pinned?: boolean | undefined;
 }) {
   const routes = usePortalRoutes();
   const { completedUnitCount, visibleUnitCount } = course;
@@ -307,15 +310,46 @@ export function StudentCourseCard({
     visibleUnitCount > 0
       ? Math.round((completedUnitCount / visibleUnitCount) * 100)
       : 0;
+  const palette = resolveCourseSubjectPalette({
+    name: course.name,
+    description: course.description,
+  });
 
   return (
     <li className="h-full">
       <Link
         to={routes.learning(`courses/${course.id}`)}
         aria-label={`打开课程 ${course.name}`}
-        className="group flex h-full min-h-28 flex-col justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-4 text-card-foreground shadow-[var(--card-shadow)] outline-none transition-[border-color,background-color,box-shadow] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:shadow-[var(--card-hover-shadow)] focus-visible:ring-2 focus-visible:ring-ring"
+        className="group relative flex h-full min-h-30 flex-col justify-between gap-3 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-card p-4 pt-4.5 text-card-foreground shadow-[var(--card-shadow)] outline-none transition-[border-color,background-color,box-shadow] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:shadow-[var(--card-hover-shadow)] focus-visible:ring-2 focus-visible:ring-ring"
       >
+        <span
+          aria-hidden
+          className="absolute inset-x-0 top-0 h-[3px]"
+          style={{ backgroundColor: palette.dotVar }}
+        />
         <div className="flex min-w-0 flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span
+              className="inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-semibold"
+              style={{
+                color: palette.fgVar,
+                backgroundColor: palette.bgVar,
+                borderColor: palette.borderVar,
+              }}
+            >
+              <span
+                aria-hidden
+                className="size-1.5 rounded-full"
+                style={{ backgroundColor: palette.dotVar }}
+              />
+              {palette.label}
+            </span>
+            {pinned ? (
+              <span className="text-[11px] font-medium text-muted-foreground">
+                常学置顶
+              </span>
+            ) : null}
+          </div>
           <div className="flex items-start justify-between gap-2">
             <p className="min-w-0 truncate text-[15px] font-semibold tracking-[-0.01em] text-foreground">
               {course.name}
@@ -356,8 +390,8 @@ export function StudentCourseCard({
               className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-subtle)]"
             >
               <div
-                className="h-full rounded-full bg-foreground/85 transition-[width]"
-                style={{ width: `${percent}%` }}
+                className="h-full rounded-full transition-[width]"
+                style={{ width: `${percent}%`, backgroundColor: palette.dotVar }}
               />
             </div>
           ) : null}

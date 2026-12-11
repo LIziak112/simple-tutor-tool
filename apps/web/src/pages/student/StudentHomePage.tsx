@@ -31,6 +31,7 @@ import {
   StudentSectionLink,
   StudentSectionTitle,
 } from "@/features/student/student-ui";
+import { MAX_HOME_PINNED_CARDS, selectPinnedShelf, usePinnedIds } from "@/features/student/course-pin-store";
 import { loadWrongMasteryStandard } from "@/features/student/wrong-mastery";
 import { portalCapabilitiesOf } from "@/portals/registry";
 
@@ -183,6 +184,12 @@ export default function StudentHomePage() {
   const coursesQuery = useStudentCourses();
   const wrongQuery = useStudentWrongQuestions({ includeResolved: true });
   const masteryStandard = useMemo(() => loadWrongMasteryStandard(), []);
+  const pinScope = `student:${me.data?.id ?? "guest"}`;
+  const { pinnedIds, isPinned } = usePinnedIds(pinScope);
+  const courseShelf = useMemo(
+    () => selectPinnedShelf(coursesQuery.data?.courses ?? [], pinnedIds, MAX_HOME_PINNED_CARDS),
+    [coursesQuery.data?.courses, pinnedIds],
+  );
 
   const focus = useMemo(
     () =>
@@ -207,15 +214,23 @@ export default function StudentHomePage() {
       <StudentSectionTitle
         id="home-courses"
         icon={<School aria-hidden />}
-        title="我的课程"
+        title={courseShelf.hasOverflow ? "常学课程" : "我的课程"}
+        {...(courseShelf.totalCount > 0 ? { count: courseShelf.totalCount } : {})}
         action={
-          <Link
-            to={routes.learning("lectures")}
-            className="inline-flex min-h-9 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <BookOpen aria-hidden className="size-3.5 shrink-0" />
-            按讲义浏览
-          </Link>
+          <div className="flex items-center gap-1">
+            {courseShelf.hasOverflow ? (
+              <StudentSectionLink to={routes.learning("courses")}>
+                查看全部 {courseShelf.totalCount} 门
+              </StudentSectionLink>
+            ) : null}
+            <Link
+              to={routes.learning("lectures")}
+              className="inline-flex min-h-9 pointer-coarse:min-h-11 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <BookOpen aria-hidden className="size-3.5 shrink-0" />
+              按讲义浏览
+            </Link>
+          </div>
         }
       />
 
@@ -246,9 +261,16 @@ export default function StudentHomePage() {
             }
           />
         ) : (
-          <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {coursesQuery.data.courses.map((course) => (
-              <StudentCourseCard key={course.id} course={course} />
+          <ul
+            data-testid="student-home-course-shelf"
+            className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3"
+          >
+            {courseShelf.shelfItems.map((course) => (
+              <StudentCourseCard
+                key={course.id}
+                course={course}
+                pinned={isPinned(course.id)}
+              />
             ))}
           </ul>
         ))}
