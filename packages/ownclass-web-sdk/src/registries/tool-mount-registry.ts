@@ -147,6 +147,8 @@ export class ToolActivationController<TOutput = unknown, TExtra = unknown> {
   private readonly mountedByScope = new Map<string, Set<string>>();
   private readonly scopeVersions = new Map<string, number>();
   private readonly scopeListeners = new Map<string, Set<() => void>>();
+  private globalVersion = 0;
+  private readonly globalListeners = new Set<() => void>();
 
   constructor(registry: ToolMountRegistry<TOutput, TExtra>) {
     this.registry = registry;
@@ -170,11 +172,25 @@ export class ToolActivationController<TOutput = unknown, TExtra = unknown> {
     return this.scopeVersions.get(scopeKey) ?? 0;
   }
 
+  subscribeAll(listener: () => void): () => void {
+    this.globalListeners.add(listener);
+    return () => {
+      this.globalListeners.delete(listener);
+    };
+  }
+
+  getGlobalVersion(): number {
+    return this.globalVersion;
+  }
+
   private emitScope(scopeKey: string): void {
     this.scopeVersions.set(scopeKey, (this.scopeVersions.get(scopeKey) ?? 0) + 1);
+    this.globalVersion += 1;
     const set = this.scopeListeners.get(scopeKey);
-    if (!set) return;
-    for (const fn of set) fn();
+    if (set) {
+      for (const fn of set) fn();
+    }
+    for (const fn of this.globalListeners) fn();
   }
 
   isActive(scopeKey: string, toolId: string): boolean {

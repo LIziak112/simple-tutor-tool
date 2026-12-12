@@ -367,3 +367,72 @@ export function resolveWorkspaceSaveIndicator(
   if (draftReceipt === 'saved') return { tone: 'saved', label: '草稿已存到本机' };
   return { tone: 'saved', label: '全部已保存' };
 }
+
+export function deriveNodeFlags(nodeView: ProjectedNodeView, readOnly: boolean, hintCount: number) {
+  const canSubmit = !readOnly && nodeView.allowedCommands.includes('submit_delivery');
+  const canAmend = !readOnly && nodeView.allowedCommands.includes('amend_delivery');
+  const hasDeliveries = (nodeView.attempts?.at(-1)?.deliveries.length ?? 0) > 0;
+  const unlockedHintCount = Object.keys(nodeView.feedback?.assets ?? {}).filter((k) => /^hint_\d+$/.test(k)).length;
+  const remainingHints = Math.max(0, hintCount - unlockedHintCount);
+  return {
+    canWrite: canSubmit || canAmend,
+    canAmendOpen: canAmend && Boolean(nodeView.currentOpenAttemptId),
+    canHint: !readOnly && nodeView.allowedCommands.includes('request_hint') && remainingHints > 0,
+    remainingHints,
+    showSealedScratch: readOnly || hasDeliveries,
+  };
+}
+
+export function resolveReviewStripeClass(
+  nodeView: ProjectedNodeView,
+  answersReleased: boolean,
+  readOnly: boolean,
+  answered: boolean,
+): string {
+  const showSemanticStripe =
+    readOnly ||
+    nodeView.feedback?.verdictFields !== undefined ||
+    nodeView.hasPendingEval;
+  if (!showSemanticStripe) return '';
+  const released = answersReleased || nodeView.feedback !== undefined;
+  if (!released) {
+    return answered
+      ? 'border-l-[6px] border-l-sky-400'
+      : 'border-l-[6px] border-l-muted';
+  }
+  const outcome = nodeView.feedback?.verdictFields?.outcome;
+  if (outcome === 'correct') return 'border-l-[6px] border-l-emerald-500';
+  if (!answered) return 'border-l-[6px] border-l-muted';
+  if (
+    outcome === 'incorrect' ||
+    outcome === 'partial' ||
+    outcome === 'incomplete' ||
+    outcome === 'uncertain' ||
+    outcome === 'unscorable'
+  ) {
+    return 'border-l-[6px] border-l-red-500';
+  }
+  return 'border-l-[6px] border-l-amber-400';
+}
+
+export function resolveCardClassNames(
+  inMaterialSplit: boolean,
+  sideBySideScratch: boolean,
+  isDockedOpen: boolean,
+  reviewStripeClass: string,
+) {
+  const dockWidth = inMaterialSplit
+    ? 'w-full'
+    : isDockedOpen
+      ? sideBySideScratch
+        ? 'mx-auto w-full max-w-[1680px]'
+        : 'mx-auto w-full max-w-[1280px]'
+      : sideBySideScratch
+        ? 'mx-auto w-full max-w-[1360px]'
+        : 'w-full';
+  return {
+    wrapper: 'scroll-mt-20 w-full',
+    dock: dockWidth,
+    card: `min-w-0 w-full space-y-3 rounded-[8px] border border-border bg-card px-4 py-3 text-card-foreground sm:px-5 sm:py-4 ${reviewStripeClass}`.trim(),
+  };
+}

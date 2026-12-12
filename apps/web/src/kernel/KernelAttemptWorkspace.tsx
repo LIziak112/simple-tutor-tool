@@ -317,22 +317,46 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     }
   }, [activateNodeInPlace, layoutMode]);
 
-  const workspaceDrafts = useMemo<KernelDraftJournalController>(() => ({
-    ...drafts,
-    changeScalarDraft: (nodeId, slot, nextVal) => {
-      const prevVal = drafts.scalarDrafts[`${nodeId}:${slot.slotId}`] ?? '';
-      drafts.changeScalarDraft(nodeId, slot, nextVal);
-      if (readOnly || !extendedPref.autoNextOnChoice || nextVal.trim().length === 0 || nextVal === prevVal) return;
-      const nodeSpec = p.spec.nodes.find((n) => n.nodeId === nodeId);
+  const choiceDraftCtxRef = useRef({
+    drafts,
+    readOnly,
+    autoNextOnChoice: extendedPref.autoNextOnChoice,
+    nodes: p.spec.nodes,
+    publicItems: p.publicItems,
+    selectAndFocusNode,
+  });
+  choiceDraftCtxRef.current = {
+    drafts,
+    readOnly,
+    autoNextOnChoice: extendedPref.autoNextOnChoice,
+    nodes: p.spec.nodes,
+    publicItems: p.publicItems,
+    selectAndFocusNode,
+  };
+
+  const handleWorkspaceScalarChange = useCallback<KernelDraftJournalController['changeScalarDraft']>(
+    (nodeId, slot, nextVal) => {
+      const ctx = choiceDraftCtxRef.current;
+      const latestScalars = ctx.drafts.latestScalarDraftsRef?.current ?? ctx.drafts.scalarDrafts;
+      const prevVal = latestScalars[`${nodeId}:${slot.slotId}`] ?? '';
+      ctx.drafts.changeScalarDraft(nodeId, slot, nextVal);
+      if (ctx.readOnly || !ctx.autoNextOnChoice || nextVal.trim().length === 0 || nextVal === prevVal) return;
+      const nodeSpec = ctx.nodes.find((n) => n.nodeId === nodeId);
       const primaryRef = slot.itemRef ?? nodeSpec?.slots[0]?.itemRef;
-      const slotItem = primaryRef ? p.publicItems.get(`${primaryRef.itemId}@${primaryRef.version}`) : undefined;
+      const slotItem = primaryRef ? ctx.publicItems.get(`${primaryRef.itemId}@${primaryRef.version}`) : undefined;
       if (SINGLE_CHOICE_TYPES.has(parseQuestionSlotMeta(slotItem).questionType)) {
-        const idx = p.spec.nodes.findIndex((n) => n.nodeId === nodeId);
-        const nextNode = idx >= 0 ? p.spec.nodes[idx + 1] : undefined;
-        if (nextNode) selectAndFocusNode(nextNode.nodeId);
+        const idx = ctx.nodes.findIndex((n) => n.nodeId === nodeId);
+        const nextNode = idx >= 0 ? ctx.nodes[idx + 1] : undefined;
+        if (nextNode) ctx.selectAndFocusNode(nextNode.nodeId);
       }
     },
-  }), [drafts, extendedPref.autoNextOnChoice, p.publicItems, p.spec.nodes, readOnly, selectAndFocusNode]);
+    [],
+  );
+
+  const workspaceDrafts = useMemo<KernelDraftJournalController>(
+    () => ({ ...drafts, changeScalarDraft: handleWorkspaceScalarChange }),
+    [drafts, handleWorkspaceScalarChange],
+  );
 
   const flushUnsubmittedDraftsRef = useRef(async (): Promise<boolean> => {
     await snapshotRef.current.drafts.drainVaultWrites?.();
@@ -519,6 +543,15 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     onRubricUpdated: (nid, rev) => p.reviewSupplemental?.updateRubricReview(nid, rev),
   }), [effectiveAnswersReleased, p.baseUrl, p.reviewAttemptId, p.reviewSupplemental, p.runId, questionNoByNodeId, readOnly]);
 
+  const deliveredScalars = useMemo(
+    () => (projection.view ? extractScalarDraftsFromView(projection.view) : {}),
+    [projection.view],
+  );
+  const rawSegments = useMemo(
+    () => groupNodeSegments(p.spec.nodes, p.publicItems),
+    [p.spec.nodes, p.publicItems],
+  );
+
   if (!readOnly && (drafts.draftReceipt === 'loading' || drafts.draftReceipt === 'read_error')) {
     return <div role="status" className="w-full py-8 text-sm">{drafts.draftReceipt === 'loading' ? '正在读取本机草稿…' : <button type="button" onClick={drafts.retryDraftRead}>本机草稿读取失败 · 重试</button>}</div>;
   }
@@ -528,7 +561,6 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
 
   const view = projection.view;
   const canWholeSubmit = Boolean(p.onHostRequestSubmit || p.onSubmitAttempt);
-  const deliveredScalars = extractScalarDraftsFromView(view);
   const { cards } = buildQuestionStatusItems(p.spec, view, p.publicItems, drafts, focusedSpec?.nodeId, readOnly, flags.flagged, flags.unsure, layoutMode, effectiveAnswersReleased);
   const cardByNodeId = new Map(cards.map((c) => [c.nodeId, c]));
   const answeredCount = cards.filter((c) => c.answered).length;
@@ -582,7 +614,6 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   };
 
   const activeResultFilter = readOnly && !isLesson ? (p.resultFilterKey ?? 'all') : 'all';
-  const rawSegments = groupNodeSegments(p.spec.nodes, p.publicItems);
   const layoutSegments = layoutMode === 'single' && focusedSpec && activeResultFilter === 'all'
     ? rawSegments.map((seg) => ({ ...seg, items: seg.items.filter((item) => item.nodeSpec.nodeId === focusedSpec.nodeId) })).filter((seg) => seg.items.length > 0)
     : rawSegments;

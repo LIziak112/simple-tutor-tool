@@ -7,7 +7,7 @@ import {
   type NoteDoc,
   type ScratchEvidence,
 } from '@tutor/contract';
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { z } from 'zod';
 import { KernelEvidenceCanvas } from '@/features/ink/components/ink-evidence-canvas';
 import { usePwaUpdateGuard } from '@/lib/pwa-update-safety';
@@ -53,7 +53,7 @@ export function useStudentSubmittedEvidence(runId: RunId, deliveryKey: string | 
     });
     return () => ac.abort();
   }, [runId, deliveryKey]);
-  return { evidence, error };
+  return useMemo(() => ({ evidence, error }), [evidence, error]);
 }
 
 function paperStyle(document: NoteDoc) {

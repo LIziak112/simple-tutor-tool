@@ -109,6 +109,8 @@ export function createAtramentSurface(
   let livePrev: { x: number; y: number } | null = null;
   let pendingErase = new Set<number>();
   let erasePrev: Pick<InkStrokePoint, "x" | "y"> | undefined;
+  let eraseGestureView: readonly InkStroke[] | null = null;
+  let eraseGestureBoxes: Array<StrokeBounds | null> | null = null;
 
   let reasonOverride: InkChangeReason | null = null;
   let finishCause: QuestionProcessFinish | undefined;
@@ -199,6 +201,8 @@ export function createAtramentSurface(
     liveStrokeIsErase = false;
     pendingErase = new Set();
     erasePrev = undefined;
+    eraseGestureView = null;
+    eraseGestureBoxes = null;
     liveStartedAt = 0;
     livePointerKind = undefined;
     finishCause = undefined;
@@ -217,8 +221,8 @@ export function createAtramentSurface(
       pendingErase.clear();
       if (indices.length > 0) {
         withReason("erase", () => store.commitErase(indices));
+        redraw();
       }
-      redraw();
     } else if (livePoints.length > 0 && liveBrush) {
       if (atrament && livePrev) atrament.endStroke(livePrev.x, livePrev.y);
       const brush = liveBrush;
@@ -274,16 +278,21 @@ export function createAtramentSurface(
     liveStrokeIsErase = tool.type === "eraser";
 
     if (liveStrokeIsErase) {
-      erasePrev = { x: toLogical(cssWidth, x), y: toLogical(cssWidth, y) };
+      const lx = toLogical(cssWidth, x);
+      const ly = toLogical(cssWidth, y);
+      erasePrev = { x: lx, y: ly };
+      eraseGestureView = store.peekStrokes();
+      eraseGestureBoxes = eraseGestureView.map((s) => strokeBounds(s));
       pendingErase = new Set(
         eraseHit(
-          store.peekStrokes(),
-          toLogical(cssWidth, x),
-          toLogical(cssWidth, y),
+          eraseGestureView,
+          lx,
+          ly,
           INK_ERASE_RADIUS,
+          eraseGestureBoxes,
         ),
       );
-      redraw();
+      if (pendingErase.size > 0) redraw();
       return;
     }
 
@@ -319,12 +328,11 @@ export function createAtramentSurface(
     const rect = canvas?.getBoundingClientRect();
     const events = coalescedPointerEvents(e);
 
-    let eraseView: readonly InkStroke[] | null = null;
-    let eraseBoxes: Array<StrokeBounds | null> | null = null;
-    if (liveStrokeIsErase) {
-      eraseView = store.peekStrokes();
-      eraseBoxes = eraseView.map((s) => strokeBounds(s));
-    }
+    const eraseView = liveStrokeIsErase ? (eraseGestureView ?? store.peekStrokes()) : null;
+    const eraseBoxes = liveStrokeIsErase
+      ? (eraseGestureBoxes ?? eraseView!.map((s) => strokeBounds(s)))
+      : null;
+    let eraseChanged = false;
 
     for (const ev of events) {
       const { x, y } = eventToCss(ev, rect);
@@ -340,14 +348,12 @@ export function createAtramentSurface(
           erasePrev,
         );
         erasePrev = { x: lx, y: ly };
-        let changed = false;
         for (const h of hits) {
           if (!pendingErase.has(h)) {
             pendingErase.add(h);
-            changed = true;
+            eraseChanged = true;
           }
         }
-        if (changed) redraw();
         continue;
       }
       if (!atrament || !liveBrush) continue;
@@ -360,6 +366,7 @@ export function createAtramentSurface(
         t: Math.max(0, Math.round(ev.timeStamp - liveStartStamp)),
       });
     }
+    if (eraseChanged) redraw();
   }
 
   return {

@@ -12,10 +12,11 @@ import type { BlockHostSurface, OfflineSaveResult, StoredDraftRecord } from '@ow
 import { ScopeKeySchema, validateDraftWithApprovedCodec } from '@ownclass/workspace-shell/core';
 import { kernelInkStrokeSchema } from '@tutor/contract';
 import { z } from 'zod';
-import { type ReactNode, useCallback, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { appliesOfflineTombstone, type BrowserIndexedDbOfflineStore } from './indexeddb-offline-adapter.js';
 import type { KernelInkPreferences } from './use-kernel-ink-preferences.js';
-import { drawInkStrokesOnCanvas } from '@/features/ink/engine/canvas-stroke';
+import { createDryCanvasCache, type DryCanvasCache } from '@/features/ink/engine/canvas-stroke';
+import { blockHostViewportScheduler } from './block-host-scheduler.js';
 import {
   captureCanvasPointerSafely,
   extractCoalescedPointerSamples,
@@ -673,30 +674,96 @@ export function KernelMaterialInkOverlay({
   const snap = useMaterialInkSnapshot(controller);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const repaint = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const canvasLogicalHeight = logicalHeightFor(rect);
-    if (canvasLogicalHeight <= 0) return;
-    syncCanvasBackingSize(canvas, LOGICAL_WIDTH, canvasLogicalHeight, {
-      maxSidePixels: MAX_CANVAS_HEIGHT,
-    });
-    const snapshot = controller.getSnapshot();
-    const legacy = snapshot.showLegacy ? snapshot.legacy : null;
+  const dryCacheRef = useRef<DryCanvasCache | null>(null);
+  if (!dryCacheRef.current) {
+    dryCacheRef.current = createDryCanvasCache();
+  }
+  const rafIdRef = useRef<number | null>(null);
+  const gestureRectRef = useRef<DOMRect | null>(null);
+  const swatchColorsRef = useRef<{ colors: Map<string, string>; key: string } | null>(null);
+
+  const resolveSwatchColors = useCallback((canvas: HTMLCanvasElement, forceRefresh: boolean) => {
+    if (!forceRefresh && swatchColorsRef.current) {
+      return swatchColorsRef.current;
+    }
     const style = getComputedStyle(canvas);
-    const colors = new Map(MATERIAL_SWATCHES.map(({ id, color }) =>
-      [color, style.getPropertyValue(`--material-ink-${id}`).trim() || color]
-    ));
-    const visible = legacy?.strokes ?? controller.engine.getVisibleStrokes();
-    const active = legacy ? null : controller.engine.getActiveStroke();
-    drawInkStrokesOnCanvas(
-      canvas,
-      visible.map((stroke) => ({ ...stroke, color: colors.get(stroke.color) ?? stroke.color })),
-      active ? { ...active, color: colors.get(active.color) ?? active.color } : null,
-      legacy?.cssWidth === null ? LEGACY_LOGICAL_HEIGHT : canvasLogicalHeight
+    const entries = MATERIAL_SWATCHES.map(({ id, color }) =>
+      [color, style.getPropertyValue(`--material-ink-${id}`).trim() || color] as const,
     );
-  }, [controller]);
+    const key = entries.map(([, v]) => v).join('|');
+    const resolved = { colors: new Map(entries), key };
+    swatchColorsRef.current = resolved;
+    return resolved;
+  }, []);
+
+  const cancelScheduledRepaint = useCallback(() => {
+    if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+  }, []);
+
+  const paintCanvas = useCallback(
+    (forceThemeRefresh: boolean) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = gestureRectRef.current ?? canvas.getBoundingClientRect();
+      const canvasLogicalHeight = logicalHeightFor(rect);
+      if (canvasLogicalHeight <= 0) return;
+      syncCanvasBackingSize(canvas, LOGICAL_WIDTH, canvasLogicalHeight, {
+        maxSidePixels: MAX_CANVAS_HEIGHT,
+      });
+      const snapshot = controller.getSnapshot();
+      const legacy = snapshot.showLegacy ? snapshot.legacy : null;
+      const { colors, key } = resolveSwatchColors(canvas, forceThemeRefresh);
+      const visible = legacy?.strokes ?? controller.engine.getVisibleStrokes();
+      const active = legacy ? null : controller.engine.getActiveStroke();
+      dryCacheRef.current?.draw(
+        canvas,
+        visible,
+        active,
+        legacy?.cssWidth === null ? LEGACY_LOGICAL_HEIGHT : canvasLogicalHeight,
+        colors,
+        key,
+      );
+    },
+    [controller, resolveSwatchColors],
+  );
+
+  const repaint = useCallback(() => {
+    cancelScheduledRepaint();
+    paintCanvas(false);
+  }, [cancelScheduledRepaint, paintCanvas]);
+
+  const repaintOnThemeOrResize = useCallback(() => {
+    gestureRectRef.current = null;
+    cancelScheduledRepaint();
+    swatchColorsRef.current = null;
+    paintCanvas(true);
+  }, [cancelScheduledRepaint, paintCanvas]);
+
+  const scheduleMoveRepaint = useCallback(() => {
+    if (typeof requestAnimationFrame !== 'function') {
+      paintCanvas(false);
+      return;
+    }
+    if (rafIdRef.current !== null) return;
+    rafIdRef.current = requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      paintCanvas(false);
+    });
+  }, [paintCanvas]);
+
+  useEffect(() => {
+    const sub = blockHostViewportScheduler.subscribe(() => {
+      gestureRectRef.current = null;
+    });
+    return () => {
+      sub.unsubscribe();
+      cancelScheduledRepaint();
+      dryCacheRef.current?.dispose();
+    };
+  }, [cancelScheduledRepaint]);
 
   const layoutRev = surface?.currentLayoutRevision ?? 0;
   const interactive = captureActive && !readOnly && snap.hydrated && !snap.erased && !snap.showLegacy;
@@ -708,7 +775,7 @@ export function KernelMaterialInkOverlay({
 
   useInkCanvasSurface({
     canvasRef,
-    onRepaint: repaint,
+    onRepaint: repaintOnThemeOrResize,
     adaptToTheme: true,
     enabled: hasCanvas,
   });
@@ -759,6 +826,7 @@ export function KernelMaterialInkOverlay({
         freezeCanvasLayout(controller, e.currentTarget, rect);
         const down = controller.engine.onPointerDown(toSample(rect, e, e));
         if (!down.accepted) return;
+        gestureRectRef.current = rect;
         captureCanvasPointerSafely(e.currentTarget, e.pointerId);
         controller.notifyLivePointerFrame();
         repaint();
@@ -766,11 +834,12 @@ export function KernelMaterialInkOverlay({
       onPointerMove={(e) => {
         if (!interactive) return;
         if (e.buttons === 0 && e.pointerType === 'mouse') return;
-        const rect = e.currentTarget.getBoundingClientRect();
+        const rect = gestureRectRef.current ?? e.currentTarget.getBoundingClientRect();
         const coalesced = extractCoalescedPointerSamples(e.nativeEvent);
         const predicted = extractPredictedPointerSamples(e.nativeEvent).map((pe) =>
           toSample(rect, e, pe),
         );
+        const prevVisibleCount = controller.engine.getVisibleStrokes().length;
         let acceptedAny = false;
         for (let i = 0; i < coalesced.length; i++) {
           const sample = toSample(rect, e, coalesced[i]!);
@@ -779,10 +848,13 @@ export function KernelMaterialInkOverlay({
           if (moved.accepted) acceptedAny = true;
         }
         if (!acceptedAny) return;
-        controller.notifyLivePointerFrame();
-        repaint();
+        if (controller.engine.getVisibleStrokes().length !== prevVisibleCount) {
+          controller.notifyLivePointerFrame();
+        }
+        scheduleMoveRepaint();
       }}
       onPointerUp={(e) => {
+        gestureRectRef.current = null;
         if (!interactive) return;
         releaseCanvasPointerSafely(e.currentTarget, e.pointerId);
         if (controller.engine.finishPointerGesture(e.pointerId)) {
@@ -793,12 +865,14 @@ export function KernelMaterialInkOverlay({
         repaint();
       }}
       onPointerCancel={(e) => {
+        gestureRectRef.current = null;
         releaseCanvasPointerSafely(e.currentTarget, e.pointerId);
         controller.engine.onPointerCancel(e.pointerId);
         controller.notifyLivePointerFrame();
         repaint();
       }}
       onLostPointerCapture={(e) => {
+        gestureRectRef.current = null;
         controller.engine.onPointerCancel(e.pointerId);
         controller.notifyLivePointerFrame();
         repaint();

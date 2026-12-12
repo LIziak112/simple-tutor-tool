@@ -14,10 +14,11 @@ import {
   type PointerSample,
 } from '@ownclass/ink-kit';
 import { Eraser, Highlighter, PenLine, Redo2, Undo2 } from 'lucide-react';
-import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { KernelInkDoc, NoteBackground } from '@tutor/contract';
-import { drawInkStrokesOnCanvas } from '@/features/ink/engine/canvas-stroke';
+import { createDryCanvasCache, type DryCanvasCache } from '@/features/ink/engine/canvas-stroke';
+import { blockHostViewportScheduler } from './block-host-scheduler.js';
 import {
   captureCanvasPointerSafely,
   extractCoalescedPointerSamples,
@@ -40,7 +41,11 @@ const INK_COLORS = [
   { hex: '#B91C1C', label: '朱红' },
 ] as const;
 
+const encodedInkDraftCache = new WeakMap<KernelInkDoc, string>();
+
 export function encodeKernelInkDraftString(doc: KernelInkDoc): string {
+  const cached = encodedInkDraftCache.get(doc);
+  if (cached !== undefined) return cached;
   const visibleOrDeleted = doc.strokes
     .filter((s) => s.points.length > 0)
     .map(({ deleted, layoutRevision, ...stroke }) => ({
@@ -48,15 +53,17 @@ export function encodeKernelInkDraftString(doc: KernelInkDoc): string {
       ...(deleted === undefined ? {} : { deleted }),
       ...(layoutRevision === undefined ? {} : { layoutRevision }),
     }));
-  if (visibleOrDeleted.length === 0) {
-    return '';
-  }
-  return JSON.stringify({
-    kind: 'ink_draft_v1',
-    engine: 'ink-kit',
-    logicalWidth: 1000,
-    strokes: visibleOrDeleted,
-  });
+  const encoded =
+    visibleOrDeleted.length === 0
+      ? ''
+      : JSON.stringify({
+          kind: 'ink_draft_v1',
+          engine: 'ink-kit',
+          logicalWidth: 1000,
+          strokes: visibleOrDeleted,
+        });
+  encodedInkDraftCache.set(doc, encoded);
+  return encoded;
 }
 
 export interface KernelInkPadController {
@@ -197,20 +204,74 @@ export function KernelInkPad({
     setToolbar(engine.getToolbar());
   }, [effectiveColor, effectivePenWidth, effectiveProfileKey, engine]);
 
+  const dryCacheRef = useRef<DryCanvasCache | null>(null);
+  if (!dryCacheRef.current) {
+    dryCacheRef.current = createDryCanvasCache();
+  }
+  const rafIdRef = useRef<number | null>(null);
+  const gestureRectRef = useRef<DOMRect | null>(null);
+
+  const paintCanvas = useCallback(
+    (syncDomAttributes: boolean) => {
+      const canvas = canvasRef.current;
+      const active = engine.getActiveStroke();
+      const visible = engine.getVisibleStrokes();
+      if (syncDomAttributes) {
+        setVisibleStrokeCount(visible.length);
+        setHasActiveStroke(active !== null);
+      }
+      if (!canvas) return;
+      syncCanvasBackingSize(canvas, INK_SURFACE_LOGICAL_WIDTH, logicalHeight);
+      dryCacheRef.current?.draw(canvas, visible, active, logicalHeight);
+    },
+    [engine, logicalHeight],
+  );
+
+  const cancelScheduledPaint = useCallback(() => {
+    if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+  }, []);
+
   const paintNow = useCallback(() => {
-    const canvas = canvasRef.current;
-    const active = engine.getActiveStroke();
-    const visible = engine.getVisibleStrokes();
-    setVisibleStrokeCount(visible.length);
-    setHasActiveStroke(active !== null);
-    if (!canvas) return;
-    syncCanvasBackingSize(canvas, INK_SURFACE_LOGICAL_WIDTH, logicalHeight);
-    drawInkStrokesOnCanvas(canvas, visible, active, logicalHeight);
-  }, [engine, logicalHeight]);
+    cancelScheduledPaint();
+    paintCanvas(true);
+  }, [cancelScheduledPaint, paintCanvas]);
+
+  const handleSurfaceResizeOrTheme = useCallback(() => {
+    gestureRectRef.current = null;
+    paintNow();
+  }, [paintNow]);
+
+  const scheduleMovePaint = useCallback(() => {
+    const visibleCount = engine.getVisibleStrokes().length;
+    setVisibleStrokeCount((prev) => (prev === visibleCount ? prev : visibleCount));
+    if (typeof requestAnimationFrame !== 'function') {
+      paintCanvas(false);
+      return;
+    }
+    if (rafIdRef.current !== null) return;
+    rafIdRef.current = requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      paintCanvas(false);
+    });
+  }, [engine, paintCanvas]);
+
+  useEffect(() => {
+    const sub = blockHostViewportScheduler.subscribe(() => {
+      gestureRectRef.current = null;
+    });
+    return () => {
+      sub.unsubscribe();
+      cancelScheduledPaint();
+      dryCacheRef.current?.dispose();
+    };
+  }, [cancelScheduledPaint]);
 
   useInkCanvasSurface({
     canvasRef,
-    onRepaint: paintNow,
+    onRepaint: handleSurfaceResizeOrTheme,
   });
 
   useEffect(() => {
@@ -218,7 +279,7 @@ export function KernelInkPad({
     notifyHistory();
   }, [notifyHistory, paintNow]);
 
-  const incomingSig = initial ? encodeKernelInkDraftString(initial) : '';
+  const incomingSig = useMemo(() => (initial ? encodeKernelInkDraftString(initial) : ''), [initial]);
   useEffect(() => {
     if (incomingSig === lastSyncedSignatureRef.current) return;
     if (engine.isDrawing()) return;
@@ -279,6 +340,7 @@ export function KernelInkPad({
   }, [controllerRef, emitConfirmedChange, engine, notifyHistory, paintNow]);
 
   const cancelPointerGesture = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    gestureRectRef.current = null;
     releaseCanvasPointerSafely(e.currentTarget, e.pointerId);
     engine.onPointerCancel(e.pointerId);
     paintNow();
@@ -340,13 +402,14 @@ export function KernelInkPad({
         const sample = toPointSample(rect, e, e);
         const down = engine.onPointerDown(sample);
         if (!down.accepted) return;
+        gestureRectRef.current = rect;
         captureCanvasPointerSafely(e.currentTarget, e.pointerId);
         paintNow();
       }}
       onPointerMove={(e) => {
         if (!inputEnabled) return;
         if (e.buttons === 0 && e.pointerType === 'mouse') return;
-        const rect = e.currentTarget.getBoundingClientRect();
+        const rect = gestureRectRef.current ?? e.currentTarget.getBoundingClientRect();
         const coalesced = extractCoalescedPointerSamples(e.nativeEvent);
         const predicted = extractPredictedPointerSamples(e.nativeEvent).map((pe) =>
           toPointSample(rect, e, pe),
@@ -359,9 +422,10 @@ export function KernelInkPad({
           if (moved.accepted) acceptedAny = true;
         }
         if (!acceptedAny) return;
-        paintNow();
+        scheduleMovePaint();
       }}
       onPointerUp={(e) => {
+        gestureRectRef.current = null;
         if (!inputEnabled) {
           cancelPointerGesture(e);
           return;

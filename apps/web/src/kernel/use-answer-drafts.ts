@@ -323,7 +323,30 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
     return row?.confirmed?.revision ? row.confirmed.value : undefined;
   }
 
-  return {
+  const rowList = [...rows.current.values()];
+  const bannerDigestByNode: Record<string, string> = {};
+  for (const row of rowList) {
+    if (row.conflict || row.status === 'error' || row.status === 'locked') {
+      const nid = row.slot.nodeId;
+      const conflictSig = row.conflict ? `${row.conflict.revision}:${JSON.stringify(row.conflict.value)}` : '';
+      const entrySig = `${row.slot.key}:${row.status ?? ''}:${conflictSig}:${row.slot.canSave}`;
+      bannerDigestByNode[nid] = bannerDigestByNode[nid]
+        ? `${bannerDigestByNode[nid]}|${entrySig}`
+        : entrySig;
+    }
+  }
+
+  const controller: {
+    register: typeof register;
+    process: typeof process;
+    queue: typeof queue;
+    flush: typeof flush;
+    flushDrafts: typeof flushDrafts;
+    resolve: typeof resolve;
+    valueAt: typeof valueAt;
+    rows: DraftRow[];
+    bannerDigestByNode?: Readonly<Record<string, string>> | undefined;
+  } = {
     register,
     process,
     queue,
@@ -331,6 +354,8 @@ export function useAnswerDrafts(client: OwnClassKernelClient, runId: RunId) {
     flushDrafts,
     resolve,
     valueAt,
-    rows: [...rows.current.values()],
+    rows: rowList,
+    bannerDigestByNode,
   };
+  return controller;
 }

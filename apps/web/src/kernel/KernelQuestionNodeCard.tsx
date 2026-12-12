@@ -20,6 +20,7 @@ import {
 } from '@tutor/contract';
 import { Lightbulb, LoaderCircle } from 'lucide-react';
 import {
+  memo,
   type MutableRefObject,
   type ReactNode,
   useCallback,
@@ -59,8 +60,11 @@ import {
 } from './KernelScratchpadPanel.js';
 import {
   classifySettledNodeOutcome,
+  deriveNodeFlags,
   extractScalarDraftsFromView,
   formatOutcomeBadge,
+  resolveCardClassNames,
+  resolveReviewStripeClass,
   type IndexedNode,
   OPTION_CARD_TYPES,
   type OutcomeBadge,
@@ -417,21 +421,6 @@ function QuestionActionBar(p: {
   );
 }
 
-function deriveNodeFlags(nodeView: ProjectedNodeView, readOnly: boolean, hintCount: number) {
-  const canSubmit = !readOnly && nodeView.allowedCommands.includes('submit_delivery');
-  const canAmend = !readOnly && nodeView.allowedCommands.includes('amend_delivery');
-  const hasDeliveries = (nodeView.attempts?.at(-1)?.deliveries.length ?? 0) > 0;
-  const unlockedHintCount = Object.keys(nodeView.feedback?.assets ?? {}).filter((k) => /^hint_\d+$/.test(k)).length;
-  const remainingHints = Math.max(0, hintCount - unlockedHintCount);
-  return {
-    canWrite: canSubmit || canAmend,
-    canAmendOpen: canAmend && Boolean(nodeView.currentOpenAttemptId),
-    canHint: !readOnly && nodeView.allowedCommands.includes('request_hint') && remainingHints > 0,
-    remainingHints,
-    showSealedScratch: readOnly || hasDeliveries,
-  };
-}
-
 function resolveNodeOutcomeBadge(input: {
   readonly nodeView: ProjectedNodeView;
   readonly readOnly: boolean;
@@ -465,61 +454,70 @@ function resolveNodeOutcomeBadge(input: {
   }
 }
 
-function resolveReviewStripeClass(
-  nodeView: ProjectedNodeView,
-  answersReleased: boolean,
-  readOnly: boolean,
-  answered: boolean,
-): string {
-  const showSemanticStripe =
-    readOnly ||
-    nodeView.feedback?.verdictFields !== undefined ||
-    nodeView.hasPendingEval;
-  if (!showSemanticStripe) return '';
-  const released = answersReleased || nodeView.feedback !== undefined;
-  if (!released) {
-    return answered
-      ? 'border-l-[6px] border-l-sky-400'
-      : 'border-l-[6px] border-l-muted';
-  }
-  const outcome = nodeView.feedback?.verdictFields?.outcome;
-  if (outcome === 'correct') return 'border-l-[6px] border-l-emerald-500';
-  if (!answered) return 'border-l-[6px] border-l-muted';
+function areQuestionNodeCardPropsEqual(
+  prev: KernelQuestionNodeCardProps,
+  next: KernelQuestionNodeCardProps,
+): boolean {
   if (
-    outcome === 'incorrect' ||
-    outcome === 'partial' ||
-    outcome === 'incomplete' ||
-    outcome === 'uncertain' ||
-    outcome === 'unscorable'
+    prev.entry.nodeSpec !== next.entry.nodeSpec ||
+    prev.entry.idx !== next.entry.idx ||
+    prev.inMaterialSplit !== next.inMaterialSplit ||
+    prev.isFlagged !== next.isFlagged ||
+    prev.isUnsure !== next.isUnsure ||
+    Boolean(prev.onToggleFlagged) !== Boolean(next.onToggleFlagged) ||
+    Boolean(prev.onToggleUnsure) !== Boolean(next.onToggleUnsure)
   ) {
-    return 'border-l-[6px] border-l-red-500';
+    return false;
   }
-  return 'border-l-[6px] border-l-amber-400';
+  const ps = prev.shared;
+  const ns = next.shared;
+  if (ps === ns) return true;
+  const nid = next.entry.nodeSpec.nodeId;
+  if (
+    ps.runId !== ns.runId ||
+    ps.localScope !== ns.localScope ||
+    ps.readOnly !== ns.readOnly ||
+    ps.answersReleased !== ns.answersReleased ||
+    ps.showCardSubmitBar !== ns.showCardSubmitBar ||
+    ps.isLesson !== ns.isLesson ||
+    ps.reviewAttemptId !== ns.reviewAttemptId ||
+    ps.allScopeKeys !== ns.allScopeKeys ||
+    ps.view !== ns.view ||
+    ps.publicItems !== ns.publicItems ||
+    ps.client !== ns.client ||
+    ps.toolController !== ns.toolController ||
+    ps.effectivePlacement !== ns.effectivePlacement ||
+    ps.submittedEvidence.evidence !== ns.submittedEvidence.evidence ||
+    ps.submittedEvidence.error !== ns.submittedEvidence.error ||
+    ps.orderingMap?.[nid] !== ns.orderingMap?.[nid] ||
+    ps.reviewMap?.[nid] !== ns.reviewMap?.[nid] ||
+    ps.drafts.changeScalarDraft !== ns.drafts.changeScalarDraft ||
+    (ps.drafts.draftReceipt === 'loading') !== (ns.drafts.draftReceipt === 'loading') ||
+    ps.drafts.cloudDrafts.bannerDigestByNode?.[nid] !== ns.drafts.cloudDrafts.bannerDigestByNode?.[nid] ||
+    (ps.focusedNodeId === nid) !== (ns.focusedNodeId === nid) ||
+    ps.companionDrafts[nid] !== ns.companionDrafts[nid] ||
+    ps.pendingKeys.has(`submit:${nid}`) !== ns.pendingKeys.has(`submit:${nid}`) ||
+    ps.pendingKeys.has(`hint:${nid}`) !== ns.pendingKeys.has(`hint:${nid}`) ||
+    ps.pendingKeys.has(`ordering-self:${nid}`) !== ns.pendingKeys.has(`ordering-self:${nid}`)
+  ) {
+    return false;
+  }
+  for (const slot of next.entry.nodeSpec.slots) {
+    const key = `${nid}:${slot.slotId}`;
+    if (
+      ps.drafts.scalarDrafts[key] !== ns.drafts.scalarDrafts[key] ||
+      ps.drafts.inkDrafts[key] !== ns.drafts.inkDrafts[key] ||
+      ps.drafts.frozenInk[key] !== ns.drafts.frozenInk[key] ||
+      ps.drafts.dirtyInkKeys.has(key) !== ns.drafts.dirtyInkKeys.has(key) ||
+      ps.deliveredScalars?.[key] !== ns.deliveredScalars?.[key]
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
-function resolveCardClassNames(
-  inMaterialSplit: boolean,
-  sideBySideScratch: boolean,
-  isDockedOpen: boolean,
-  reviewStripeClass: string,
-) {
-  const dockWidth = inMaterialSplit
-    ? 'w-full'
-    : isDockedOpen
-      ? sideBySideScratch
-        ? 'mx-auto w-full max-w-[1680px]'
-        : 'mx-auto w-full max-w-[1280px]'
-      : sideBySideScratch
-        ? 'mx-auto w-full max-w-[1360px]'
-        : 'w-full';
-  return {
-    wrapper: 'scroll-mt-20 w-full',
-    dock: dockWidth,
-    card: `min-w-0 w-full space-y-3 rounded-[8px] border border-border bg-card px-4 py-3 text-card-foreground sm:px-5 sm:py-4 ${reviewStripeClass}`.trim(),
-  };
-}
-
-export function KernelQuestionNodeCard({
+function KernelQuestionNodeCardImpl({
   entry,
   inMaterialSplit,
   shared,
@@ -596,6 +594,30 @@ export function KernelQuestionNodeCard({
   );
   useSyncExternalStore(subscribeScope, getScopeVersion, getScopeVersion);
 
+  const subscribeAllScopes = useCallback(
+    (cb: () => void) => shared.toolController.subscribeAll(cb),
+    [shared.toolController],
+  );
+  const getOtherScopePointerActive = useCallback(
+    () =>
+      Boolean(
+        shared.allScopeKeys?.some(
+          (key) =>
+            key !== nodeSpec.nodeId &&
+            (shared.toolController.isActive(key, 'ownclass.annotation') ||
+              shared.toolController.isActive(key, 'ownclass.ink') ||
+              shared.toolController.isActive(key, 'ownclass.scratchpad') ||
+              shared.toolController.isActive(key, 'ownclass.material_ink')),
+        ),
+      ),
+    [nodeSpec.nodeId, shared.allScopeKeys, shared.toolController],
+  );
+  const hasOtherScopePointerActive = useSyncExternalStore(
+    subscribeAllScopes,
+    getOtherScopePointerActive,
+    getOtherScopePointerActive,
+  );
+
   useEffect(() => {
     if (!nodeView || !primarySlot) return;
     const targetQuestion = new URLSearchParams(locationSearch).get('aiQuestion');
@@ -607,7 +629,7 @@ export function KernelQuestionNodeCard({
     if (typeof document !== 'undefined') {
       document.getElementById(`node-${nodeSpec.nodeId}`)?.scrollIntoView?.({ block: 'center' });
     }
-  }, [locationSearch, nodeSpec.nodeId, nodeView, primarySlot, shared]);
+  }, [locationSearch, nodeSpec.nodeId, nodeView, primarySlot, shared.onSelectNode, shared.toolController]);
 
   const primaryItem = primarySlot?.itemRef
     ? shared.publicItems.get(`${primarySlot.itemRef.itemId}@${primarySlot.itemRef.version}`)
@@ -696,17 +718,6 @@ export function KernelQuestionNodeCard({
 
   const hasFormalInkInline = !shared.readOnly && flags.canWrite && isHandwritten;
   const inkDraftKey = `${nodeSpec.nodeId}:${inkSlot.slotId}`;
-
-  const hasOtherScopePointerActive = Boolean(
-    shared.allScopeKeys?.some(
-      (key) =>
-        key !== nodeSpec.nodeId &&
-        (shared.toolController.isActive(key, 'ownclass.annotation') ||
-          shared.toolController.isActive(key, 'ownclass.ink') ||
-          shared.toolController.isActive(key, 'ownclass.scratchpad') ||
-          shared.toolController.isActive(key, 'ownclass.material_ink')),
-    ),
-  );
 
   const toolCtx = {
     scopeKey: nodeSpec.nodeId,
@@ -933,3 +944,5 @@ export function KernelQuestionNodeCard({
     </div>
   );
 }
+
+export const KernelQuestionNodeCard = memo(KernelQuestionNodeCardImpl, areQuestionNodeCardPropsEqual);

@@ -518,12 +518,39 @@ export class InkCanvasEngine {
     return sealed;
   }
 
+  private readonly strokeBoundsCache = new WeakMap<
+    InkKitStroke,
+    { readonly minX: number; readonly minY: number; readonly maxX: number; readonly maxY: number }
+  >();
+
+  private getStrokeBounds(s: InkKitStroke) {
+    let box = this.strokeBoundsCache.get(s);
+    if (!box) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const p of s.points) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
+      }
+      box = { minX, minY, maxX, maxY };
+      this.strokeBoundsCache.set(s, box);
+    }
+    return box;
+  }
+
   private eraseAt(x: number, y: number): readonly string[] {
-    const r2 = this.toolbar.eraserRadiusPx * this.toolbar.eraserRadiusPx;
+    const r = this.toolbar.eraserRadiusPx;
+    const r2 = r * r;
     const hitIds: string[] = [];
     const pendingIds = this.erasingGesture?.pendingIds;
     for (const s of this.strokes) {
-      if (s.deleted === true || pendingIds?.has(s.strokeId)) continue;
+      if (s.deleted === true || pendingIds?.has(s.strokeId) || s.points.length === 0) continue;
+      const box = this.getStrokeBounds(s);
+      if (x + r < box.minX || x - r > box.maxX || y + r < box.minY || y - r > box.maxY) continue;
       const hit = s.points.some((p) => {
         const dx = p.x - x;
         const dy = p.y - y;
