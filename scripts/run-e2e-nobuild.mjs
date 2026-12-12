@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 export const BROWSER_OWNED_E2E_FILES = [
   'tests/e2e/production-web-serving.test.mjs',
   'tests/e2e/browser-ink-canvas.test.mjs',
+  'tests/e2e/browser-responsive-visual-regression.test.mjs',
 ];
 
 const BROWSER_OWNED_SET = new Set(BROWSER_OWNED_E2E_FILES);

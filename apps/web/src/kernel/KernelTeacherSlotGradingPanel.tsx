@@ -1,4 +1,4 @@
-import { UI_COPY } from '@/lib/copy';
+import { TEACHER_QUICK_COMMENT_TAGS, UI_COPY } from '@/lib/copy';
 import {
   KERNEL_ID_PATTERN,
   type DeliveryId, type FactId, type NodeId, type ObjectiveId, type OperationId,
@@ -444,7 +444,7 @@ export function KernelTeacherSlotGradingPanel({
             <div className="flex flex-wrap items-center justify-between gap-1.5">
               <label htmlFor={commentInputId} className="block text-xs font-medium text-foreground">教师评语（选填）</label>
               <div className="flex flex-wrap gap-1" role="group" aria-label={UI_COPY.teacherWorkbench.quickCommentGroupLabel}>
-                {UI_COPY.teacherWorkbench.quickCommentTags.map((tag) => (
+                {TEACHER_QUICK_COMMENT_TAGS.map((tag) => (
                   <button
                     key={tag}
                     type="button"

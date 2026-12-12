@@ -375,10 +375,10 @@ export function StudentCourseMasterDetail({
               return (
                 <li
                   key={course.id}
-                  className={`relative shrink-0 overflow-hidden rounded-xl border bg-card transition-colors ${
+                  className={`relative shrink-0 overflow-hidden rounded-xl border transition-colors ${
                     active && isDesktop
                       ? "border-[var(--brand-border)] bg-[var(--focal-surface)]"
-                      : "border-[var(--border-subtle)] hover:border-[var(--border-strong)]"
+                      : "border-[var(--border-subtle)] bg-card hover:border-[var(--border-strong)]"
                   }`}
                 >
                   <span

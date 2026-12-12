@@ -139,13 +139,11 @@ export const UI_COPY = {
     redPenDescription:
       "支持手写批注、快捷评语与判分实时同步，批改结果即时更新错题本与学情统计。",
     quickCommentGroupLabel: "快捷批改评语",
-    quickCommentTags: [
-      "步骤完整",
-      "计算粗心",
-      "公式误用",
-      "漏写单位",
-      "思路偏差",
-    ],
+    quickCommentStepComplete: "步骤完整",
+    quickCommentCalcSlip: "计算粗心",
+    quickCommentFormulaMisuse: "公式误用",
+    quickCommentMissingUnit: "漏写单位",
+    quickCommentLogicDrift: "思路偏差",
     authoringTitle: "题目与配图草稿台",
     authoringSubtitle:
       "独立编写题干 Markdown 与手绘配图草稿，不影响线上在授课程与学生作答记录。",
@@ -181,6 +179,14 @@ export const UI_COPY = {
     doneAction: "完成",
   },
 } as const;
+
+export const TEACHER_QUICK_COMMENT_TAGS: readonly string[] = [
+  UI_COPY.teacherWorkbench.quickCommentStepComplete,
+  UI_COPY.teacherWorkbench.quickCommentCalcSlip,
+  UI_COPY.teacherWorkbench.quickCommentFormulaMisuse,
+  UI_COPY.teacherWorkbench.quickCommentMissingUnit,
+  UI_COPY.teacherWorkbench.quickCommentLogicDrift,
+];
 
 export function formatAttemptSubmitConfirmSummary(
   unansweredCount: number,

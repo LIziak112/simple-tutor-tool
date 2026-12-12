@@ -178,19 +178,29 @@ describe("StudentCoursesPage", () => {
     }
   });
 
-  it("桌面分栏下筛选剔除当前选中课程时，右侧预览同步切换至新首项且零空帧卸载", async () => {
+  it("桌面分栏下激活卡片互斥使用 focal-surface，且筛选剔除当前项时右侧预览零空帧切换", async () => {
     const restore = mockViewportDesktop(true);
     try {
       mockedCourses.mockResolvedValue(COURSES);
       renderPage();
 
       const list = await screen.findByRole("list", { name: "课程列表" });
-      fireEvent.click(
-        within(list).getByRole("button", { name: "预览课程 物理力学专项" }),
-      );
+      const physicsBtn = within(list).getByRole("button", {
+        name: "预览课程 物理力学专项",
+      });
+      const mathBtn = within(list).getByRole("button", {
+        name: "预览课程 初一数学上",
+      });
+      fireEvent.click(physicsBtn);
       expect(
         await screen.findByRole("heading", { name: "物理力学专项" }),
       ).toBeInTheDocument();
+
+      const activeItem = physicsBtn.closest("li");
+      const inactiveItem = mathBtn.closest("li");
+      expect(activeItem?.className).toContain("bg-[var(--focal-surface)]");
+      expect(activeItem?.className).not.toContain("bg-card");
+      expect(inactiveItem?.className).toContain("bg-card");
 
       // 点击「英语」学科筛选剔除当前选中的物理课 -> 同一渲染帧右侧预览立即派生为英语课，绝不卸载预览框
       const subjectGroup = screen.getByRole("group", { name: "学科筛选" });

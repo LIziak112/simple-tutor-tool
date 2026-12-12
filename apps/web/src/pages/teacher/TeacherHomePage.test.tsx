@@ -89,13 +89,6 @@ function renderHome() {
         <TeacherHomePage />
       </MemoryRouter>
     </QueryClientProvider>,
-    {
-      runtime: {
-        portal: "teacher",
-        view: "management",
-        subject: null,
-      },
-    },
   );
 }
 
@@ -116,9 +109,13 @@ describe("TeacherHomePage", () => {
   it("caps pinned classes shelf to 3 cards when 8 classes exist and avoids cold-load guest reorder flash", async () => {
     const courses = Array.from({ length: 8 }, (_, idx) => makeCourse(idx + 1));
     mockedCourses.mockResolvedValue({ courses });
-    togglePinnedId("teacher:teacher-1", courses[5]!.id);
+    const sixthCourse = courses[5];
+    if (!sixthCourse) throw new Error("missing fixture");
+    togglePinnedId("teacher:teacher-1", sixthCourse.id);
 
-    let resolveMe!: (val: Awaited<ReturnType<typeof fetchTeacherMe>>) => void;
+    let resolveMe:
+      | ((val: Awaited<ReturnType<typeof fetchTeacherMe>>) => void)
+      | null = null;
     mockedMe.mockReturnValueOnce(
       new Promise((res) => {
         resolveMe = res;
@@ -131,6 +128,7 @@ describe("TeacherHomePage", () => {
     expect(screen.queryByTestId("teacher-home-class-shelf")).toBeNull();
 
     await act(async () => {
+      if (!resolveMe) throw new Error("missing resolver");
       resolveMe({
         id: "teacher-1",
         loginName: "teacher",

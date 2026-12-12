@@ -4,6 +4,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -25,6 +26,19 @@ function isExecutableFile(candidate) {
 }
 
 function probePlaywrightChromium() {
+  const pwCacheDir = path.join(os.homedir(), '.cache', 'ms-playwright');
+  if (fs.existsSync(pwCacheDir)) {
+    const cachedFullChromiums = fs
+      .globSync('chromium-*/chrome-linux64/chrome', { cwd: pwCacheDir })
+      .map((rel) => path.join(pwCacheDir, rel))
+      .filter(isExecutableFile)
+      .sort()
+      .reverse();
+    if (cachedFullChromiums.length > 0) {
+      return cachedFullChromiums[0];
+    }
+  }
+
   const python = process.platform === 'win32' ? 'py.exe' : 'python3';
   const res = spawnSync(
     python,
@@ -93,6 +107,7 @@ const testRun = spawnSync(
     '--test',
     'tests/e2e/production-web-serving.test.mjs',
     'tests/e2e/browser-ink-canvas.test.mjs',
+    'tests/e2e/browser-responsive-visual-regression.test.mjs',
   ],
   {
     cwd: REPO_ROOT,
