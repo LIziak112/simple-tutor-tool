@@ -2,34 +2,51 @@ import { BookOpen, ChevronRight, School } from "lucide-react";
 import { Link } from "react-router";
 import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
-import { usePortalRoutes } from "@/features/runtime/portal-runtime";
+import { useStudentMe } from "@/features/auth/student-auth";
+import { buildPinScopeKey } from "@/features/courses/course-pin-store";
+import {
+  useOptionalPortalRuntime,
+  usePortalRoutes,
+} from "@/features/runtime/portal-runtime";
+import { StudentCourseMasterDetail } from "@/features/student/StudentCourseMasterDetail";
 import { useStudentCourses } from "@/features/student/student-queries";
 import {
-  StudentCourseCard,
   StudentEmptyState,
   StudentErrorPanel,
   StudentListSkeleton,
   StudentPageHeader,
 } from "@/features/student/student-ui";
+import { UI_COPY } from "@/lib/copy";
 
 export default function StudentCoursesPage() {
   const routes = usePortalRoutes();
+  const runtime = useOptionalPortalRuntime();
+  const me = useStudentMe();
   const coursesQuery = useStudentCourses();
+  const studentId =
+    me.data?.id ??
+    (runtime?.subject?.type === "student" ? runtime.subject.id : undefined);
+  const pinScope = buildPinScopeKey("student", studentId);
 
   return (
     <PageShellContainer
       as="section"
-      width="standard"
+      width="wide"
       aria-label="我的课程"
-      className="mx-auto flex max-w-[840px] flex-col gap-6 pb-8"
+      className="flex flex-col gap-5 pb-8"
     >
       <StudentPageHeader
         compact
         icon={<School />}
         title="我的课程"
-        description="点进课程查看章节讲义与配套练习。"
+        description={UI_COPY.courseWorkbench.studentCoursesSubtitle}
         actions={
-          <Button asChild variant="outline" size="sm" className="min-h-9">
+          <Button
+            asChild
+            variant="outline"
+            size="sm"
+            className="min-h-9 pointer-coarse:min-h-11"
+          >
             <Link to={routes.learning("lectures")}>
               <BookOpen aria-hidden className="size-3.5 shrink-0" />
               按讲义浏览
@@ -61,11 +78,10 @@ export default function StudentCoursesPage() {
             description="请联系老师把你加入课程，课程里的讲义和练习会出现在这里。"
           />
         ) : (
-          <ul className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-            {coursesQuery.data.courses.map((course) => (
-              <StudentCourseCard key={course.id} course={course} />
-            ))}
-          </ul>
+          <StudentCourseMasterDetail
+            courses={coursesQuery.data.courses}
+            pinScope={pinScope}
+          />
         ))}
     </PageShellContainer>
   );

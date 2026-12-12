@@ -1,3 +1,4 @@
+import { UI_COPY } from '@/lib/copy';
 import {
   KERNEL_ID_PATTERN,
   type DeliveryId, type FactId, type NodeId, type ObjectiveId, type OperationId,
@@ -439,8 +440,23 @@ export function KernelTeacherSlotGradingPanel({
         <p className="text-xs text-muted-foreground">等待学生提交后即可在此判分。</p>
       ) : canRecordVerdict && targets.length > 0 ? (
         <div className="space-y-3 pt-1">
-          <div className="space-y-1.5">
-            <label htmlFor={commentInputId} className="block text-xs font-medium text-foreground">教师评语（选填）</label>
+          <div data-slot="grading-rubric-pane" className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <label htmlFor={commentInputId} className="block text-xs font-medium text-foreground">教师评语（选填）</label>
+              <div className="flex flex-wrap gap-1" role="group" aria-label={UI_COPY.teacherWorkbench.quickCommentGroupLabel}>
+                {UI_COPY.teacherWorkbench.quickCommentTags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    disabled={isPending}
+                    onClick={() => setDraftComment((prev) => (prev.trim() ? `${prev.trim()}；${tag}` : tag))}
+                    className="min-h-6 pointer-coarse:min-h-11 shrink-0 whitespace-nowrap rounded-md border border-[var(--grade-red-border,var(--border-subtle))] bg-[var(--grade-red-soft,var(--subtle-surface))] px-2 py-0.5 text-[11px] font-medium text-[var(--grade-red,var(--foreground))] transition-opacity hover:opacity-85 disabled:opacity-50"
+                  >
+                    + {tag}
+                  </button>
+                ))}
+              </div>
+            </div>
             <textarea
               id={commentInputId}
               rows={2}

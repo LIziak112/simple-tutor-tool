@@ -5,8 +5,9 @@ import type {
   WrongQuestionsData,
 } from "@tutor/contract";
 import { beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
+import { resetPinStoreCacheForTests, togglePinnedId } from "@/features/courses/course-pin-store";
 import { testClientServices } from "@/test/portal-fixture";
-import { screen } from "@/test/render-with-portal";
+import { screen, within } from "@/test/render-with-portal";
 import { renderWithStudentRoutes } from "@/test/student-routes";
 import StudentHomePage from "./StudentHomePage";
 
@@ -546,4 +547,30 @@ it("个人学习首页不展示或请求作业，空课程给本人建课指引"
   expect(mockedAssignments).not.toHaveBeenCalled();
   expect(screen.queryByText(/作业都完成/)).not.toBeInTheDocument();
   expect(await screen.findByText(/管理视角.*创建课程/)).toBeInTheDocument();
+});
+
+it("多门课程时首页常学架严格封顶 3 张并按星标顺序置顶，顶部渲染查看全部入口", async () => {
+  resetPinStoreCacheForTests();
+  window.localStorage.clear();
+  const sixCourses: StudentCourseListData = {
+    courses: [
+      { id: "c1111111-1111-4111-8111-111111111111", name: "高三数学", description: null, visibleLectureCount: 2, visibleUnitCount: 4, completedUnitCount: 2 },
+      { id: "c2222222-2222-4222-8222-222222222222", name: "高三物理", description: null, visibleLectureCount: 2, visibleUnitCount: 4, completedUnitCount: 1 },
+      { id: "c3333333-3333-4333-8333-333333333333", name: "有机化学", description: null, visibleLectureCount: 2, visibleUnitCount: 4, completedUnitCount: 0 },
+      { id: "c4444444-4444-4444-8444-444444444444", name: "高考英语", description: null, visibleLectureCount: 2, visibleUnitCount: 4, completedUnitCount: 3 },
+      { id: "c5555555-5555-4555-8555-555555555555", name: "生物遗传", description: null, visibleLectureCount: 2, visibleUnitCount: 4, completedUnitCount: 4 },
+      { id: "c6666666-6666-4666-8666-666666666666", name: "近代历史", description: null, visibleLectureCount: 2, visibleUnitCount: 4, completedUnitCount: 1 },
+    ],
+  };
+  togglePinnedId("student:11111111-1111-4111-8111-111111111111", "c5555555-5555-4555-8555-555555555555");
+  mockedAssignments.mockResolvedValue(ASSIGNMENTS);
+  mockedCourses.mockResolvedValue(sixCourses);
+  renderPage();
+
+  const shelf = await screen.findByTestId("student-home-course-shelf");
+  const items = within(shelf).getAllByRole("listitem");
+  expect(items).toHaveLength(3);
+  expect(items[0]).toHaveTextContent("生物遗传");
+  expect(items[0]).toHaveTextContent("常学");
+  expect(screen.getByRole("link", { name: /查看全部 6 门/ })).toHaveAttribute("href", "/s/courses");
 });

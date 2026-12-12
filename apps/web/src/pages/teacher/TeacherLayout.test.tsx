@@ -161,7 +161,11 @@ describe("TeacherLayout 导航（侧边栏去重简化）", () => {
     mockedMe.mockResolvedValue(TEACHER);
     renderLayout("/t/courses");
 
-    expect(await screen.findByRole("link", { name: "资源库" })).toHaveAttribute(
+    expect(await screen.findByRole("link", { name: "今日" })).toHaveAttribute(
+      "href",
+      "/t/home",
+    );
+    expect(screen.getByRole("link", { name: "资源库" })).toHaveAttribute(
       "href",
       "/t/library",
     );

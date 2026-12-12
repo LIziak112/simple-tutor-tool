@@ -25,8 +25,8 @@ function mapPath(path: string): string | null {
     return `/p/learn${path.slice(2)}`;
   if (!/^\/t(?:\/|$)/.test(path)) return null;
   const tail = path.slice(2) || "/library";
-  if (/^\/content(?:\/|$)/.test(tail))
-    return `/p/manage${tail.replace(/^\/content/, "/library")}`;
+  if (/^\/(?:content|home)(?:\/|$)/.test(tail))
+    return `/p/manage${tail.replace(/^\/(?:content|home)/, "/library")}`;
   return `/p/manage${tail.replace(/^\/insights\/students(?=\/|$)/, "/students")}`;
 }
 /** 每层只校验origin/pathname，不把合法的嵌套查询编码误判为路径绕过。 */

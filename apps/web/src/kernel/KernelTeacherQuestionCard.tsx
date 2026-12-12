@@ -378,7 +378,7 @@ export function KernelTeacherQuestionCard({
               ) : null}
 
               <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
-                <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-4">
+                <div data-slot="grading-paper-pane" className="min-w-0 space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-sunken)]/45 p-4">
                   <div className="flex items-center justify-between gap-2 text-xs font-semibold text-foreground">
                     <span>{hasChoiceComparison ? '选项选择摘要与附带笔迹' : '学生正式手写快照与答案'}</span>
                     {nodeSpec.slots.length > 1 ? (

@@ -12,7 +12,16 @@ import { PageShellContainer } from "@/components/patterns/PageShellContainer";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useStudentMe } from "@/features/auth/student-auth";
-import { usePortalRoutes } from "@/features/runtime/portal-runtime";
+import {
+  buildPinScopeKey,
+  MAX_HOME_PINNED_CARDS,
+  selectPinnedShelf,
+  usePinnedIds,
+} from "@/features/courses/course-pin-store";
+import {
+  useOptionalPortalRuntime,
+  usePortalRoutes,
+} from "@/features/runtime/portal-runtime";
 import {
   selectStudentTodayFocus,
   type StudentWrongCounts,
@@ -32,6 +41,7 @@ import {
   StudentSectionTitle,
 } from "@/features/student/student-ui";
 import { loadWrongMasteryStandard } from "@/features/student/wrong-mastery";
+import { UI_COPY } from "@/lib/copy";
 import { portalCapabilitiesOf } from "@/portals/registry";
 
 /**
@@ -62,7 +72,7 @@ function GreetingHeader({
       {showReportsLink ? (
         <Link
           to="/s/reports"
-          className="inline-flex min-h-8 w-fit shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-card px-3 py-1 text-xs font-medium text-muted-foreground outline-none transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className="inline-flex min-h-8 pointer-coarse:min-h-11 w-fit shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-card px-3 py-1 text-xs font-medium text-muted-foreground outline-none transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
           <FileBarChart2
             aria-hidden
@@ -140,7 +150,7 @@ function WrongQuestionsReviewRow({
         asChild
         size="sm"
         variant={pending > 0 ? "default" : "outline"}
-        className="min-h-9 w-full shrink-0 px-3.5 sm:w-auto"
+        className="min-h-9 pointer-coarse:min-h-11 w-full shrink-0 px-3.5 sm:w-auto"
       >
         <Link to={routes.learning("wrong")}>
           {pending > 0 ? "去复习" : "查看错题本"}
@@ -152,6 +162,7 @@ function WrongQuestionsReviewRow({
 
 export default function StudentHomePage() {
   const routes = usePortalRoutes();
+  const runtime = useOptionalPortalRuntime();
   const me = useStudentMe();
   const capabilities = portalCapabilitiesOf(
     "student",
@@ -163,6 +174,21 @@ export default function StudentHomePage() {
   const coursesQuery = useStudentCourses();
   const wrongQuery = useStudentWrongQuestions({ includeResolved: true });
   const masteryStandard = useMemo(() => loadWrongMasteryStandard(), []);
+
+  const studentId =
+    me.data?.id ??
+    (runtime?.subject?.type === "student" ? runtime.subject.id : undefined);
+  const pinScope = buildPinScopeKey("student", studentId);
+  const { pinnedIds, isPinned } = usePinnedIds(pinScope);
+  const courseShelf = useMemo(
+    () =>
+      selectPinnedShelf(
+        coursesQuery.data?.courses ?? [],
+        pinnedIds,
+        MAX_HOME_PINNED_CARDS,
+      ),
+    [coursesQuery.data?.courses, pinnedIds],
+  );
 
   const focus = useMemo(
     () =>
@@ -185,7 +211,7 @@ export default function StudentHomePage() {
   return (
     <PageShellContainer
       width="standard"
-      className="mx-auto flex max-w-[840px] flex-col gap-7 pb-8"
+      className="mx-auto flex max-w-[880px] flex-col gap-7 pb-8"
     >
       <GreetingHeader
         title={focus.greetingTitle}
@@ -280,19 +306,35 @@ export default function StudentHomePage() {
         <StudentSectionTitle
           id="home-courses"
           icon={<School aria-hidden />}
-          title="我的课程"
+          title={
+            courseShelf.hasOverflow
+              ? UI_COPY.courseWorkbench.studentShelfOverflowTitle
+              : UI_COPY.courseWorkbench.studentShelfDefaultTitle
+          }
+          {...(courseShelf.totalCount > 0
+            ? { count: courseShelf.totalCount }
+            : {})}
           action={
-            <Link
-              to={routes.learning("lectures")}
-              className="inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <BookOpen aria-hidden className="size-3.5 shrink-0" />
-              按讲义浏览
-            </Link>
+            <div className="flex flex-wrap items-center gap-1">
+              {courseShelf.hasOverflow ? (
+                <StudentSectionLink to={routes.learning("courses")}>
+                  查看全部 {courseShelf.totalCount} 门
+                </StudentSectionLink>
+              ) : null}
+              <Link
+                to={routes.learning("lectures")}
+                className="inline-flex min-h-8 pointer-coarse:min-h-11 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <BookOpen aria-hidden className="size-3.5 shrink-0" />
+                按讲义浏览
+              </Link>
+            </div>
           }
         />
 
-        {coursesQuery.isPending && (
+        {(coursesQuery.isPending ||
+          (pinScope === null &&
+            (coursesQuery.data?.courses.length ?? 0) > 0)) && (
           <StudentListSkeleton label="正在加载课程" rows={2} />
         )}
         {coursesQuery.isError && (
@@ -318,13 +360,20 @@ export default function StudentHomePage() {
                   : "切换到管理视角创建课程、导入资料，就能在这里开始学习。"
               }
             />
-          ) : (
-            <ul className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-              {coursesQuery.data.courses.map((course) => (
-                <StudentCourseCard key={course.id} course={course} />
+          ) : pinScope !== null ? (
+            <ul
+              data-testid="student-home-course-shelf"
+              className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3"
+            >
+              {courseShelf.shelfItems.map((course) => (
+                <StudentCourseCard
+                  key={course.id}
+                  course={course}
+                  pinned={isPinned(course.id)}
+                />
               ))}
             </ul>
-          ))}
+          ) : null)}
       </section>
     </PageShellContainer>
   );

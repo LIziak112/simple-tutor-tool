@@ -244,7 +244,7 @@ describe("四大门户根路径契约（/s、/t、/p、/a 零 404）", () => {
 
   it.each([
     ["student", "/s", "/s/home", "学生端导航"],
-    ["teacher", "/t", "/t/library", "教师端导航"],
+    ["teacher", "/t", "/t/home", "教师端导航"],
     ["personal", "/p", "/p/learn/home", "个人学习导航"],
     ["admin", "/a", "/a", "系统管理工作台"],
   ] as const)(
