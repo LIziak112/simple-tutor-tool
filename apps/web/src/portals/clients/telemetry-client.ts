@@ -1,7 +1,4 @@
-import {
-  learningEventBatchDataSchema,
-  type LectureEvent,
-} from "@tutor/contract";
+import type { LectureEvent } from "@tutor/contract";
 import { currentDevice } from "@/lib/device-identity";
 import {
   createEventQueueCore,
@@ -34,6 +31,7 @@ function createEventTransport(http: HttpRuntime) {
 
   function defaultSend(scope: EventScope): EventSender {
     return async (events) => {
+      const { learningEventBatchDataSchema } = await import("@tutor/contract");
       await http.api.request(
         learningEventBatchDataSchema,
         LECTURE_DELIVERY_PATH,

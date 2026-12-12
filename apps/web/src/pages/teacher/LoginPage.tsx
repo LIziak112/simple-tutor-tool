@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { teacherLoginNameSchema } from "@tutor/contract";
+import { validateTeacherLoginName } from "@tutor/contract/lite";
 import {
   Loader2,
   LogIn,
@@ -19,7 +19,7 @@ import {
   useTeacherStatus,
 } from "@/features/auth/teacher-auth";
 import { usePortalRuntime } from "@/features/runtime/portal-runtime";
-import { ApiError } from "@/lib/api-response";
+import { ApiError } from "@/lib/api-error";
 import { loginPathWithReturnTo, safeReturnTo } from "@/portals/registry";
 
 const LOGIN_NAME_STORAGE_KEY = "tutor:teacher-login-name";
@@ -70,9 +70,9 @@ export function LoginPage() {
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const parsedName = teacherLoginNameSchema.safeParse(loginName);
-    if (!parsedName.success) {
-      setFormError(parsedName.error.issues[0]?.message ?? "登录名格式不正确");
+    const nameError = validateTeacherLoginName(loginName);
+    if (nameError !== null) {
+      setFormError(nameError);
       return;
     }
     if (password.length === 0) {
@@ -81,7 +81,7 @@ export function LoginPage() {
     }
     setFormError(null);
     loginMutation.mutate(
-      { loginName: parsedName.data, password },
+      { loginName, password },
       {
         onSuccess: async (teacher, request, confirmation) => {
           try {

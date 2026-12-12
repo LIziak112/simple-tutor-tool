@@ -1,8 +1,5 @@
-import {
-  type PracticeFeedbackMode,
-  type PracticeLayout,
-  studentPracticePreferenceSchema,
-} from "@tutor/contract";
+import type { PracticeFeedbackMode, PracticeLayout } from "@tutor/contract";
+import { parseStrictPracticePreferenceV1 } from "@tutor/contract/lite";
 import { useSyncExternalStore } from "react";
 import { createExternalPrefStore } from "@/lib/create-external-pref-store";
 
@@ -97,7 +94,7 @@ function readPrimary(
     };
   }
   try {
-    const parsed = studentPracticePreferenceSchema.parse(JSON.parse(raw));
+    const parsed = parseStrictPracticePreferenceV1(JSON.parse(raw));
     return {
       layout: parsed.layout ?? null,
       feedback: parsed.feedback ?? null,
@@ -206,7 +203,7 @@ export function savePracticePreference(
     input.keyboardShortcuts ?? current.keyboardShortcuts;
   const nextAutoNext = input.autoNextOnChoice ?? current.autoNextOnChoice;
 
-  const primaryPayload = studentPracticePreferenceSchema.parse({
+  const primaryPayload = parseStrictPracticePreferenceV1({
     version: 1,
     keyboardShortcuts: nextKeyboardShortcuts,
     ...(nextLayout !== null ? { layout: nextLayout } : {}),

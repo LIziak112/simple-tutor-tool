@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { LoginShell } from "@/features/auth/LoginShell";
 import { usePublicSession } from "@/features/auth/public-session";
 import { studentMeKey, useLoginStudent } from "@/features/auth/student-auth";
-import { ApiError } from "@/lib/api-response";
+import { ApiError } from "@/lib/api-error";
 import { safeReturnTo } from "@/portals/registry";
 
 export default function StudentLoginPage() {

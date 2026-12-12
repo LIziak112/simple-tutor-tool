@@ -1,8 +1,8 @@
 import { z } from "zod";
+import { DEVICE_ID_HEADER, DEVICE_INFO_HEADER } from "./lite.ts";
 
 /** 本机随机 UUID，不采集硬件标识或浏览器指纹。 */
-export const DEVICE_ID_HEADER = "x-tutor-device-id";
-export const DEVICE_INFO_HEADER = "x-tutor-device-info";
+export { DEVICE_ID_HEADER, DEVICE_INFO_HEADER };
 const deviceTypeSchema = z.enum([
   "phone",
   "tablet",

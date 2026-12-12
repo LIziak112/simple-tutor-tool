@@ -1,4 +1,3 @@
-import { z } from 'zod';
 import {
   getBrowserOfflineStore,
   hasVaultKvTransactionSupport,
@@ -19,29 +18,39 @@ export const LEGACY_INK_VAULT_PREFIXES = [
 
 const VAULT_BROADCAST_CHANNEL = 'ownclass_ink_draft_vault_v1';
 
-const vaultRecordSchema = z.object({
-  key: z.string().min(1),
-  value: z.string(),
-  updatedAt: z.number().optional(),
-});
+type VaultRecord = { key: string; value: string; updatedAt?: number };
+type VaultBroadcastMessage =
+  | { type: 'set'; tabId: string; key: string; value: string }
+  | { type: 'remove'; tabId: string; key: string }
+  | { type: 'clear'; tabId: string };
 
-const vaultBroadcastSchema = z.discriminatedUnion('type', [
-  z.object({
-    type: z.literal('set'),
-    tabId: z.string(),
-    key: z.string(),
-    value: z.string(),
-  }),
-  z.object({
-    type: z.literal('remove'),
-    tabId: z.string(),
-    key: z.string(),
-  }),
-  z.object({
-    type: z.literal('clear'),
-    tabId: z.string(),
-  }),
-]);
+function parseVaultRecord(raw: unknown): VaultRecord | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.key !== 'string' || r.key.length === 0 || typeof r.value !== 'string') return null;
+  if (r.updatedAt !== undefined && (typeof r.updatedAt !== 'number' || !Number.isFinite(r.updatedAt))) {
+    return null;
+  }
+  return r.updatedAt === undefined
+    ? { key: r.key, value: r.value }
+    : { key: r.key, value: r.value, updatedAt: r.updatedAt };
+}
+
+function parseVaultBroadcast(raw: unknown): VaultBroadcastMessage | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.tabId !== 'string') return null;
+  if (r.type === 'set' && typeof r.key === 'string' && typeof r.value === 'string') {
+    return { type: 'set', tabId: r.tabId, key: r.key, value: r.value };
+  }
+  if (r.type === 'remove' && typeof r.key === 'string') {
+    return { type: 'remove', tabId: r.tabId, key: r.key };
+  }
+  if (r.type === 'clear') {
+    return { type: 'clear', tabId: r.tabId };
+  }
+  return null;
+}
 
 export type VaultExternalChangeListener = (key: string | null, newValue: string | null) => void;
 export type VaultWriteFaultInjector = (key: string, value: string | null) => Error | null | undefined;
@@ -121,9 +130,8 @@ export class InkDraftVault {
     try {
       const ch = new BroadcastChannel(VAULT_BROADCAST_CHANNEL);
       ch.onmessage = (event: MessageEvent<unknown>) => {
-        const parsed = vaultBroadcastSchema.safeParse(event.data);
-        if (!parsed.success || parsed.data.tabId === this.tabId) return;
-        const msg = parsed.data;
+        const msg = parseVaultBroadcast(event.data);
+        if (!msg || msg.tabId === this.tabId) return;
         if (msg.type === 'set') {
           this.memoryMirror.set(msg.key, msg.value);
           this.notifyExternalListeners(msg.key, msg.value);
@@ -288,10 +296,10 @@ export class InkDraftVault {
               await idbTxDone(tx);
               if (capturedEpoch !== this.epoch) return;
               for (const rawRow of rows) {
-                const parsed = vaultRecordSchema.safeParse(rawRow);
-                if (!parsed.success) continue;
-                if (!this.sessionTouchedKeys.has(parsed.data.key)) {
-                  this.memoryMirror.set(parsed.data.key, parsed.data.value);
+                const parsed = parseVaultRecord(rawRow);
+                if (!parsed) continue;
+                if (!this.sessionTouchedKeys.has(parsed.key)) {
+                  this.memoryMirror.set(parsed.key, parsed.value);
                 }
               }
             }

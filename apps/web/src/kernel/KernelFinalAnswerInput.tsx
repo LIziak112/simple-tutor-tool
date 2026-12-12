@@ -1,6 +1,3 @@
-import 'mathlive/fonts.css';
-import 'mathlive/static.css';
-
 import { Keyboard, Sigma } from 'lucide-react';
 import type { MathfieldElement as MathfieldElementType } from 'mathlive';
 import { useEffect, useRef, useState } from 'react';
@@ -86,8 +83,12 @@ export function KernelFinalAnswerInput({
     const host = mathHostRef.current;
     if (!host) return;
 
-    void import('mathlive')
-      .then((mod: unknown) => {
+    void Promise.all([
+      import('mathlive'),
+      import('mathlive/fonts.css'),
+      import('mathlive/static.css'),
+    ])
+      .then(([mod]: [unknown, unknown, unknown]) => {
         if (cancelled || !mathHostRef.current) return;
         const maybeCtor =
           typeof mod === 'object' && mod !== null ? Reflect.get(mod, 'MathfieldElement') : undefined;

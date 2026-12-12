@@ -1,10 +1,4 @@
-import {
-  learningEventBatchDataSchema,
-  learningEventSchema,
-  type LearningEvent,
-  type LectureEvent,
-} from "@tutor/contract";
-import { z } from "zod";
+import type { LearningEvent, LectureEvent } from "@tutor/contract";
 import { currentDevice } from "@/lib/device-identity";
 import type { EventOwner } from "@/lib/event-outbox-types";
 import {
@@ -21,13 +15,13 @@ interface OutboxEntry {
   eventIds: string[];
 }
 
-const storedEntry = z
-  .object({
-    events: z.array(learningEventSchema),
-    viewId: z.string(),
-    eventIds: z.array(z.string()),
-  })
-  .refine((entry) => entry.events.length === entry.eventIds.length);
+let outboxSchemasLoader: Promise<typeof import("./scoped-event-outbox-schemas")> | null = null;
+function loadOutboxSchemas() {
+  return (outboxSchemasLoader ??= import("./scoped-event-outbox-schemas").catch((err) => {
+    outboxSchemasLoader = null;
+    throw err;
+  }));
+}
 
 export function createScopedEventOutboxClient(http: HttpRuntime) {
   const { api } = http;
@@ -95,6 +89,7 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
         return true;
       }
       const body = envelope(entry);
+      const { learningEventBatchDataSchema } = await loadOutboxSchemas();
       const result = await api.request(learningEventBatchDataSchema, path, {
         method: "POST",
         json: body,
@@ -127,8 +122,13 @@ export function createScopedEventOutboxClient(http: HttpRuntime) {
       const backend = store();
       const entries = new Map(inMemory);
       try {
-        for (const key of await backend.keys(prefix)) {
-          const parsed = storedEntry.safeParse(await backend.get(key));
+        const keys = await backend.keys(prefix);
+        const { storedOutboxEntrySchema } =
+          keys.length > 0
+            ? await loadOutboxSchemas()
+            : { storedOutboxEntrySchema: null };
+        for (const key of keys) {
+          const parsed = storedOutboxEntrySchema!.safeParse(await backend.get(key));
           if (parsed.success) entries.set(key, parsed.data);
         }
       } catch {

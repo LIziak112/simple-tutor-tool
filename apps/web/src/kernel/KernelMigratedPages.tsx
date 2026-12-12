@@ -11,7 +11,7 @@ import {
   kernelAssignmentAttemptSchema,
   type StudentUnitLandingData,
 } from "@tutor/contract";
-import { useContext, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useContext, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { z } from "zod";
 import { Button } from "../components/ui/button.js";
@@ -19,18 +19,28 @@ import { Skeleton } from "../components/ui/skeleton.js";
 import { workflowStartOptions } from "../features/practice-prefs/practice-preference-store.js";
 import { useOptionalPortalRuntime } from "../features/runtime/portal-runtime.js";
 import { useStudentWorkspace } from "../features/student/student-workspace-layout.js";
-import { KernelAttemptHost } from "./KernelAttemptHost.js";
 import {
   CourseUnitLandingHttpErrorCard,
   type CourseUnitStartOptionsPayload,
   fetchCourseUnitLanding,
   KernelCourseUnitLandingView,
 } from "./KernelCourseUnitLandingView.js";
-import { KernelLessonOutlineFrame } from "./KernelLessonOutlineFrame.js";
 import {
   type KernelWorkspaceFrameContext,
   projectedViewPayloadSchema,
-} from "./KernelRunPage.js";
+} from "./kernel-view-schema.js";
+
+const LazyKernelAttemptHost = lazy(() =>
+  import("./KernelAttemptHost.js").then((m) => ({
+    default: m.KernelAttemptHost,
+  })),
+);
+
+const LazyKernelLessonOutlineFrame = lazy(() =>
+  import("./KernelLessonOutlineFrame.js").then((m) => ({
+    default: m.KernelLessonOutlineFrame,
+  })),
+);
 
 const courseAttemptErrorSchema = z.object({ message: z.string().optional() });
 const courseAttemptResponseSchema = kernelAssignmentAttemptSchema.extend({
@@ -500,7 +510,16 @@ function KernelCourseRunPage({
       const isSubmitted = attempt.submittedAt !== null;
 
       return (
-        <KernelAttemptHost
+        <Suspense
+          fallback={
+            <div className="w-full space-y-4 py-8" role="status">
+              <p className="text-sm text-muted-foreground">{loadingMessage}</p>
+              <Skeleton className="h-32 w-full rounded-xl" />
+              <Skeleton className="h-44 w-full rounded-xl" />
+            </div>
+          }
+        >
+        <LazyKernelAttemptHost
           sectionAriaLabel={sectionLabel}
           runId={attempt.runId}
           reviewAttemptId={attempt.attemptId}
@@ -539,6 +558,7 @@ function KernelCourseRunPage({
                 : undefined,
           }}
         />
+        </Suspense>
       );
     }
     default: {
@@ -567,9 +587,11 @@ export function KernelStudentLessonRunPage() {
       querySuffix={querySuffix}
       isLesson
       wrapWorkspace={({ runId, spec, publicItems, children }) => (
-        <KernelLessonOutlineFrame runId={runId} spec={spec} publicItems={publicItems}>
-          {children}
-        </KernelLessonOutlineFrame>
+        <Suspense fallback={children}>
+          <LazyKernelLessonOutlineFrame runId={runId} spec={spec} publicItems={publicItems}>
+            {children}
+          </LazyKernelLessonOutlineFrame>
+        </Suspense>
       )}
       validIdentity={Boolean(id)}
       missingIdentityMessage="缺少讲义 ID。"

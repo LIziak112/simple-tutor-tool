@@ -6,6 +6,7 @@ import path from 'node:path';
  * `vitest related` 追踪，同时排除 `better-sqlite3` 及全部服务端与第二平面持久化包。
  */
 export const SHARED_AND_PKG_ENTRIES = Object.freeze([
+  ['^@tutor/contract/lite$', 'packages/contract/src/lite.ts'],
   ['^@tutor/contract$', 'packages/contract/src/index.ts'],
   ['^@tutor/grading$', 'packages/grading/src/index.ts'],
   ['^@tutor/md-dsl$', 'packages/md-dsl/src/index.ts'],

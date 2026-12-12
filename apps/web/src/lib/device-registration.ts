@@ -1,4 +1,4 @@
-import { DEVICE_ID_HEADER, DEVICE_INFO_HEADER } from "@tutor/contract";
+import { DEVICE_ID_HEADER, DEVICE_INFO_HEADER } from "@tutor/contract/lite";
 import { currentDevice } from "./device-identity";
 
 export { currentDevice } from "./device-identity";

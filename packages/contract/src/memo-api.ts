@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MEMO_OUTBOX_ACCOUNT_HEADER } from "./lite.ts";
 import {
   learningContentIdSchema,
   learningContextSchema,
@@ -211,7 +212,7 @@ export const memoCreateTextSchema = memoCreateBaseSchema.extend({
 export type MemoCreateText = z.infer<typeof memoCreateTextSchema>;
 
 /** 浏览器补传声明的队列归属，必须与请求实际会话匹配。 */
-export const MEMO_OUTBOX_ACCOUNT_HEADER = "x-tutor-memo-account";
+export { MEMO_OUTBOX_ACCOUNT_HEADER };
 export const MEMO_OUTBOX_ACCOUNT_CHANGED = "MEMO_OUTBOX_ACCOUNT_CHANGED";
 /** 已删除或永久擦除的 clientId 不得由离线补传重新创建正文。 */
 export const MEMO_STALE_UPLOAD = "MEMO_STALE_UPLOAD";

@@ -1,4 +1,12 @@
 import { z } from "zod";
+import {
+  TEACHER_LOGIN_NAME_MAX,
+  TEACHER_LOGIN_NAME_MAX_MSG,
+  TEACHER_LOGIN_NAME_MIN,
+  TEACHER_LOGIN_NAME_MIN_MSG,
+  TEACHER_LOGIN_NAME_RE,
+  TEACHER_LOGIN_NAME_RE_MSG,
+} from "./lite.ts";
 
 /**
  * 身份认证契约（T1.9 教师鉴权起为权威定义；T2B.2 起教师为「登录名 + 密码」双字段）。
@@ -25,10 +33,6 @@ function apiOkExtend<T extends z.ZodType>(dataSchema: T) {
 const TEACHER_PASSWORD_MIN = 8;
 const TEACHER_PASSWORD_MAX = 128;
 
-/** 教师登录名长度（D2：2–32 个字符） */
-const TEACHER_LOGIN_NAME_MIN = 2;
-const TEACHER_LOGIN_NAME_MAX = 32;
-
 /**
  * 教师登录名（D2）：全局唯一，字符集为中文/字母/数字/下划线/连字符——
  * 禁止空白与文件路径非法字符 `\ / : * ? " < > |`（登录名会进入共享文件名，D16，
@@ -37,15 +41,9 @@ const TEACHER_LOGIN_NAME_MAX = 32;
  */
 export const teacherLoginNameSchema = z
   .string()
-  .min(
-    TEACHER_LOGIN_NAME_MIN,
-    `登录名至少需要 ${TEACHER_LOGIN_NAME_MIN} 个字符`,
-  )
-  .max(TEACHER_LOGIN_NAME_MAX, `登录名最多 ${TEACHER_LOGIN_NAME_MAX} 个字符`)
-  .regex(
-    /^[\p{Script=Han}A-Za-z0-9_-]+$/u,
-    "登录名只能包含中文、字母、数字、下划线或连字符",
-  );
+  .min(TEACHER_LOGIN_NAME_MIN, TEACHER_LOGIN_NAME_MIN_MSG)
+  .max(TEACHER_LOGIN_NAME_MAX, TEACHER_LOGIN_NAME_MAX_MSG)
+  .regex(TEACHER_LOGIN_NAME_RE, TEACHER_LOGIN_NAME_RE_MSG);
 
 /** 教师密码（设置与登录共用同一策略字段；登录时只要求非空，见 teacherLoginRequestSchema） */
 export const teacherPasswordSchema = z

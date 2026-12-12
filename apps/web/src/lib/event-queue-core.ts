@@ -1,6 +1,6 @@
 import type { LearningEvent } from "@tutor/contract";
 import { createStore, del, get, keys, set } from "idb-keyval";
-import { ApiError } from "./api-response";
+import { ApiError } from "./api-error";
 import type {
   EventOwner,
   ScopedEventOutboxFactory,

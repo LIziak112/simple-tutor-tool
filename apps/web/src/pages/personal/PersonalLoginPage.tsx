@@ -1,4 +1,4 @@
-import { teacherLoginNameSchema } from "@tutor/contract";
+import { validateTeacherLoginName } from "@tutor/contract/lite";
 import { BookOpenCheck, Loader2, LogIn, TriangleAlert } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
@@ -9,7 +9,7 @@ import { AuthScreenError } from "@/features/auth/AuthScreen";
 import { LoginShell } from "@/features/auth/LoginShell";
 import { useLoginPersonal } from "@/features/auth/personal-auth";
 import { useTeacherStatus } from "@/features/auth/teacher-auth";
-import { ApiError } from "@/lib/api-response";
+import { ApiError } from "@/lib/api-error";
 import { loginPathWithReturnTo, safeReturnTo } from "@/portals/registry";
 
 const LOGIN_NAME_STORAGE_KEY = "tutor:personal-login-name";
@@ -55,9 +55,9 @@ export function PersonalLoginPage() {
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const parsedName = teacherLoginNameSchema.safeParse(loginName);
-    if (!parsedName.success) {
-      setFormError(parsedName.error.issues[0]?.message ?? "登录名格式不正确");
+    const nameError = validateTeacherLoginName(loginName);
+    if (nameError !== null) {
+      setFormError(nameError);
       return;
     }
     if (password.length === 0) {
@@ -66,7 +66,7 @@ export function PersonalLoginPage() {
     }
     setFormError(null);
     loginMutation.mutate(
-      { loginName: parsedName.data, password },
+      { loginName, password },
       {
         onSuccess: (_session, request, confirmation) => {
           try {
