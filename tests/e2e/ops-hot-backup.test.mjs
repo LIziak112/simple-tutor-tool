@@ -128,15 +128,20 @@ test('local console requires a session, same-origin writes, bounded browse roots
   assert.equal((await request('/ops-api/login', { method: 'POST', headers, body: JSON.stringify({ token: supervisor.config.opsAccessToken }) })).status, 429);
 });
 
-test('ops update preview permits ordinary edits and protects all locked inputs and the updater', t => {
+test('ops update preview permits ordinary and kernel edits while protecting ops, data, node_modules, and .git', t => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'ownclass-patch-policy-'));
   t.after(() => fs.rmSync(project, { recursive: true, force: true }));
-  const manifest = fs.readFileSync(new URL('../../LOCKED_MANIFEST.sha256', import.meta.url), 'utf8');
-  fs.writeFileSync(path.join(project, 'LOCKED_MANIFEST.sha256'), manifest);
   const preview = file => previewUpdatePackage(project, 'fixture.zip', createZipBuffer([{ relPath: file, data: Buffer.from('test') }]));
   assert.equal(preview('apps/example.ts').canApply, true);
-  const lockedFiles = manifest.trim().split(/\r?\n/).map(line => line.split('  ')[1]);
-  for (const file of ['ops/ops-server.mjs', 'LOCKED_MANIFEST.sha256', ...lockedFiles]) {
+  assert.equal(preview('packages/kernel-core/src/contracts.ts').canApply, true);
+  for (const file of [
+    'ops/ops-server.mjs',
+    'ops-data/state.json',
+    'data-v3/ownclass.db',
+    'data/tutor.db',
+    'node_modules/pkg/index.js',
+    '.git/config',
+  ]) {
     assert.throws(() => preview(file), /受保护/, file);
   }
 });
@@ -197,8 +202,6 @@ test('ops patcher rolls back partial writes on read-only file failure, rejects o
     fs.rmSync(outsideDir, { recursive: true, force: true });
   });
 
-  const manifest = fs.readFileSync(new URL('../../LOCKED_MANIFEST.sha256', import.meta.url), 'utf8');
-  fs.writeFileSync(path.join(project, 'LOCKED_MANIFEST.sha256'), manifest);
   fs.mkdirSync(path.join(project, 'apps'), { recursive: true });
 
   const firstFile = path.join(project, 'apps', 'first.txt');

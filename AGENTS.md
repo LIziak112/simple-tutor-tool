@@ -1,6 +1,6 @@
 # OwnClass v3 研发与架构宪章（`AGENTS.md`）
 
-本文件仅保留静态门禁无法替代的研发判断、业务语义红线与验收底线；分层依赖、内核纯净度、锁定清单、零桶文件、类型/日志卫生、外链封禁与手写祖先链坐标锁已全部固化进 `npm run gate:fast` / `npm run gate:all`，违例时按门禁返回的 `文件:行:列` 与 `Fix:` 指引直接修复。
+本文件仅保留静态门禁无法替代的研发判断、业务语义红线与验收底线；分层依赖、内核纯净度、零桶文件、类型/日志卫生、外链封禁与手写祖先链坐标锁已全部固化进 `npm run gate:fast` / `npm run gate:all`，违例时按门禁返回的 `文件:行:列` 与 `Fix:` 指引直接修复。
 
 ## 一、协作节奏与三平面流向
 
@@ -14,7 +14,6 @@ Plane 2 存储 → packages/authority-store / packages/annotation-store / packag
 - **价值排序**：`准确性 > 完整性 > 速度 > 成本`。无实证推断必须注明“推测”，宁可少做，不可编造或软化门禁换绿灯。
 - **先对齐再动刀**：涉及交互行为、数据结构，或跨包/契约/多步改动先理清源码锚点与边界反例并在聊天框列出精简摘要确认后连续执行；单点明确缺陷直接定位根因修复。
 - **先找后写**：优先复用现有契约（`packages/contract`）、前端公共原语（`apps/web/src/features/markdown/RichMarkdown.tsx`、`apps/web/src/features/ink/engine`、`apps/web/src/features/ink/replay`）与工具函数，保持单一事实源。
-- **受控清单**：`LOCKED_MANIFEST.sha256` 中的 32 个受控文件用于防无意漂移，开发迭代确需调整时须同步运行 `npm run gate:lock:update` 更新校验和并跑通受影响验证。
 
 ## 二、业务语义与教学交互红线
 

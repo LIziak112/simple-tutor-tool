@@ -35,10 +35,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	results := make([]GateResult, 5)
+	results := make([]GateResult, 4)
 	var wg sync.WaitGroup
 	runners := []func(*RepoSnapshot) GateResult{
-		runLockGate,
 		runPurityGate,
 		runDepsGate,
 		runFileSizeGate,

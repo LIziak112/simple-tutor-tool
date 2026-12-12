@@ -1,5 +1,4 @@
-# Preserve LOCKED_MANIFEST.sha256 byte-for-byte on every fresh checkout.
-/LOCKED_MANIFEST.sha256 text eol=lf
+# Enforce consistent LF line endings across kernel sources, specs, and gate scripts.
 /packages/kernel-core/src/contracts.ts text eol=lf
 /packages/kernel-core/src/jcs.ts text eol=lf
 /packages/kernel-core/src/spec-compiler.ts text eol=lf
@@ -24,14 +23,12 @@
 /packages/kernel-runtime/src/sqlite-store.ts text eol=lf
 /packages/kernel-runtime/tests/sqlite-persistence.test.mjs text eol=lf
 /baselines/diff-adjudication.json text eol=lf
-/docs/ccr/CCR-001-denominator-and-grace-period.md text eol=lf
 /specs/inv1_blind_noninterference.qnt text eol=lf
 /specs/inv2_attempt_joint_watermark.qnt text eol=lf
 /specs/verify-models.mjs text eol=lf
 /specs/refinement-mapping.mjs text eol=lf
 /specs/tests/refinement-mapping.test.mjs text eol=lf
 /scripts/check-purity.mjs text eol=lf
-/scripts/check-locked-manifest.mjs text eol=lf
 
 # Exported schema is compared byte-for-byte with the generated JSON.
 /docs/dsl/schema/review-pack.json text eol=lf

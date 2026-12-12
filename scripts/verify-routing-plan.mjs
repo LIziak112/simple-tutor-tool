@@ -73,7 +73,6 @@ const GATE_IMPACT_GLOBS = [
   'scripts/prepare-worktree.mjs',
   'tools/oc-guard/**',
   '.gitignore',
-  'LOCKED_MANIFEST.sha256',
 ];
 
 export const WEB_ALLOWED_PACKAGE_PREFIXES = [

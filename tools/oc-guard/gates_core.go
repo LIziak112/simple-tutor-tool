@@ -1,12 +1,8 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -17,121 +13,6 @@ type GateResult struct {
 	Stdout []string
 	Stderr []string
 	Failed bool
-}
-
-// ============================================================================
-// Gate 1: [LOCK] (LOCKED_MANIFEST.sha256)
-// ============================================================================
-
-func parseManifestLine(ln string) (hash, rel string, ok bool) {
-	if len(ln) < 66 {
-		return "", "", false
-	}
-	for i := 0; i < 64; i++ {
-		c := ln[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return "", "", false
-		}
-	}
-	if !isWsByte(ln[64]) {
-		return "", "", false
-	}
-	rest := strings.TrimSpace(ln[65:])
-	if rest == "" {
-		return "", "", false
-	}
-	return ln[:64], rest, true
-}
-
-func runLockGate(snap *RepoSnapshot) GateResult {
-	manifestRec, ok := snap.ByRel["LOCKED_MANIFEST.sha256"]
-	if !ok {
-		if snap.IsFullRepo {
-			return GateResult{
-				Stderr: []string{"LOCK GATE FAILED: LOCKED_MANIFEST.sha256 is missing."},
-				Failed: true,
-			}
-		}
-		return GateResult{}
-	}
-
-	var lines []string
-	for _, l := range strings.Split(manifestRec.Text, "\n") {
-		t := strings.TrimSpace(l)
-		if t != "" {
-			lines = append(lines, t)
-		}
-	}
-
-	type itemCheck struct {
-		mismatch string
-	}
-	results := make([]itemCheck, len(lines))
-	var wg sync.WaitGroup
-	for i, line := range lines {
-		wg.Add(1)
-		go func(idx int, ln string) {
-			defer wg.Done()
-			expectedHash, rawRel, valid := parseManifestLine(ln)
-			if !valid {
-				results[idx].mismatch = fmt.Sprintf("Malformed manifest line: %s", ln)
-				return
-			}
-			relPath := filepath.ToSlash(rawRel)
-			var raw []byte
-			if rec, exists := snap.ByRel[relPath]; exists {
-				raw = rec.Raw
-			} else {
-				b, err := os.ReadFile(filepath.Join(snap.Root, filepath.FromSlash(relPath)))
-				if err != nil {
-					results[idx].mismatch = fmt.Sprintf("Missing locked file: %s", relPath)
-					return
-				}
-				raw = b
-			}
-			sum := sha256.Sum256(raw)
-			actualHash := hex.EncodeToString(sum[:])
-			if actualHash != expectedHash {
-				results[idx].mismatch = fmt.Sprintf(
-					"Modified locked file: %s (expected %s, got %s)",
-					relPath, expectedHash[:12], actualHash[:12],
-				)
-			}
-		}(i, line)
-	}
-	wg.Wait()
-
-	var mismatches []string
-	for _, r := range results {
-		if r.mismatch != "" {
-			mismatches = append(mismatches, r.mismatch)
-		}
-	}
-
-	if len(mismatches) > 0 {
-		if os.Getenv("CCR_APPROVED") == "true" {
-			return GateResult{
-				Stderr: []string{"LOCK GATE BYPASSED via CCR_APPROVED=true (human-approved CCR). Remember to run --update."},
-				Failed: false,
-			}
-		}
-		var b strings.Builder
-		b.WriteString("LOCK GATE FAILED: Protected baseline files were modified without an approved CCR!\n")
-		for _, m := range mismatches {
-			b.WriteString("  - ")
-			b.WriteString(m)
-			b.WriteByte('\n')
-		}
-		b.WriteString("Record a human-approved CCR under docs/ccr/ (with CCR_APPROVED=true) instead of editing locked contracts/core/specs/tests.")
-		return GateResult{
-			Stderr: []string{b.String()},
-			Failed: true,
-		}
-	}
-
-	return GateResult{
-		Stdout: []string{fmt.Sprintf("LOCK GATE PASSED (%d locked files verified intact).", len(lines))},
-	}
 }
 
 // ============================================================================

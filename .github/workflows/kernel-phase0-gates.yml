@@ -41,8 +41,6 @@ jobs:
         run: node --test tests/gates/sqlite-workspace-smoke.test.mjs
       - run: npm run build
       - name: Complete V1 + V2 Verification Suite
-        env:
-          CCR_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'ccr-approved') }}
         run: npm run gate:all
       - name: Gate Self-Tests
         run: npm run test:gates

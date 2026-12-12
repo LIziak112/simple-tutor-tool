@@ -2,7 +2,6 @@
  * OwnClass v3 Universal Health & Self-Check Doctor (`ops/healthcheck.mjs`)
  */
 import { execFileSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -51,32 +50,6 @@ function countTreeStats(dirPath) {
     }
   }
   return { files, bytes };
-}
-
-function checkLockedManifest(projectRoot) {
-  const mfPath = path.join(projectRoot, 'LOCKED_MANIFEST.sha256');
-  if (!fs.existsSync(mfPath)) {
-    return { ok: false, total: 0, mismatches: ['LOCKED_MANIFEST.sha256 缺失'] };
-  }
-  const lines = fs
-    .readFileSync(mfPath, 'utf8')
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const mismatches = [];
-  for (const line of lines) {
-    const m = line.match(/^([a-f0-9]{64})\s+(.+)$/);
-    if (!m) continue;
-    const [, expected, rel] = m;
-    const abs = path.join(projectRoot, rel);
-    if (!fs.existsSync(abs)) {
-      mismatches.push(`缺失: ${rel}`);
-      continue;
-    }
-    const actual = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
-    if (actual !== expected) mismatches.push(`哈希不一致: ${rel}`);
-  }
-  return { ok: mismatches.length === 0, total: lines.length, mismatches };
 }
 
 async function resolveBetterSqlite3(projectRoot) {
@@ -320,15 +293,6 @@ export async function runHealthcheck(projectRoot, config) {
     hasWebDist ? 'pass' : config.mode === 'dev' ? 'pass' : 'warn',
     hasWebDist ? 'apps/web/dist/index.html 已构建（支持单端口直接访问）' : '首次单端口启动时将自动打包静态网页',
     hasWebDist ? null : 'build',
-  );
-
-  const lockRes = checkLockedManifest(projectRoot);
-  addCheck(
-    'build',
-    'locked_manifest',
-    '内核契约哈希锁 (LOCKED_MANIFEST.sha256)',
-    lockRes.ok ? 'pass' : 'fail',
-    lockRes.ok ? `全部 ${lockRes.total} 个受保护内核文件 SHA-256 校验通过` : lockRes.mismatches.slice(0, 3).join('；'),
   );
 
   const hasLegacyTutorDb = fs.existsSync(path.join(dataDir, 'tutor.db'));

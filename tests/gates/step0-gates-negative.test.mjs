@@ -218,11 +218,11 @@ test('Rule 13 positive & negative proof: check-deps validates AGENTS.md reposito
     'AGENTS.md': [
       '# Charter',
       '- Core dir: `packages/kernel-core/src`',
-      '- Manifest: `LOCKED_MANIFEST.sha256`',
+      '- Size baseline: `scripts/file-size-baseline.json`',
       '- Gate: `npm run gate:deps`',
     ].join('\n'),
     'packages/kernel-core/src/contracts.ts': 'export const ok = true;\n',
-    'LOCKED_MANIFEST.sha256': '0000000000000000000000000000000000000000000000000000000000000000  contracts.ts\n',
+    'scripts/file-size-baseline.json': '{}\n',
     'package.json': JSON.stringify({
       name: 'doc-drift-valid-fixture',
       private: true,

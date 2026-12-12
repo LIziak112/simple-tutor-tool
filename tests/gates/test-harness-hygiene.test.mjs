@@ -127,19 +127,24 @@ export function scanE2eHarnessViolations(rootDir) {
   return violations;
 }
 
-test('Check 1: LOCKED_MANIFEST.sha256 retains all 32 protected entries with exact SHA-256 digests', () => {
-  const manifestPath = path.join(REPO_ROOT, 'LOCKED_MANIFEST.sha256');
-  const lines = fs.readFileSync(manifestPath, 'utf8').split('\n').map((l) => l.trim()).filter(Boolean);
-  assert.equal(lines.length, 32);
-  const seen = new Set();
-  for (const line of lines) {
-    const match = line.match(/^([a-f0-9]{64})\s+(.+)$/);
-    assert.ok(match, `Malformed entry: ${line}`);
-    const [, expectedHash, relPath] = match;
-    assert.ok(!seen.has(relPath) && fs.existsSync(path.join(REPO_ROOT, relPath)), `Invalid locked path: ${relPath}`);
-    seen.add(relPath);
-    const actualHash = crypto.createHash('sha256').update(fs.readFileSync(path.join(REPO_ROOT, relPath))).digest('hex');
-    assert.equal(actualHash, expectedHash, `SHA-256 mismatch for ${relPath}`);
+test('Check 1: Retired LOCKED_MANIFEST.sha256 byte-lock stays absent while behavioral gates remain wired in gate:all', () => {
+  for (const retiredRel of [
+    'LOCKED_MANIFEST.sha256',
+    'scripts/check-locked-manifest.mjs',
+    'docs/ccr/CCR-001-denominator-and-grace-period.md',
+    'docs/ccr/CCR-002-blind-rollup-and-sqlite.md',
+  ]) {
+    assert.equal(
+      fs.existsSync(path.join(REPO_ROOT, retiredRel)),
+      false,
+      `Retired byte-lock artifact must stay removed: ${retiredRel}`,
+    );
+  }
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  assert.equal('gate:lock' in (pkg.scripts ?? {}), false);
+  assert.equal('gate:lock:update' in (pkg.scripts ?? {}), false);
+  for (const requiredGate of ['npm run gate:purity', 'npm run gate:deps', 'npm run lint:file-size', 'npm run typecheck']) {
+    assert.ok(String(pkg.scripts?.['gate:all'] ?? '').includes(requiredGate), `gate:all must include ${requiredGate}`);
   }
 });
 

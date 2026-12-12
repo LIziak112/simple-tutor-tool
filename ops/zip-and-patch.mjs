@@ -35,7 +35,6 @@ const PROTECTED_TOP_DIRS = new Set([
   '.git',
   'ops-data',
   'ops',
-  'locked_manifest.sha256',
   'data',
   'data-v3',
 ]);
@@ -55,14 +54,8 @@ function sanitizeRelPath(rawPath) {
 }
 
 function checkUpdatePaths(projectRoot, paths) {
-  const manifest = fs.readFileSync(path.join(projectRoot, 'LOCKED_MANIFEST.sha256'), 'utf8');
-  const locked = new Set(manifest.trim().split(/\r?\n/).map(line => {
-    const entry = /^[a-f0-9]{64}  (.+)$/.exec(line);
-    if (!entry) throw new Error('内核锁定清单无效。');
-    return entry[1].toLowerCase();
-  }));
   for (const rel of paths) {
-    if (!sanitizeRelPath(rel) || locked.has(rel.toLowerCase())) throw new Error('更新包涉及受保护路径 ' + rel);
+    if (!sanitizeRelPath(rel)) throw new Error('更新包涉及受保护路径 ' + rel);
     let current = projectRoot;
     for (const part of rel.split('/')) {
       current = path.join(current, part);

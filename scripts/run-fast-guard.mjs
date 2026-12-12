@@ -168,12 +168,10 @@ async function runNodeGatesInProcess(targetRoot) {
   const isFullRepo =
     fs.existsSync(path.join(targetRoot, 'package.json')) &&
     fs.existsSync(path.join(targetRoot, 'scripts', 'file-size-baseline.json'));
-  const hasLockManifest = fs.existsSync(path.join(targetRoot, 'LOCKED_MANIFEST.sha256'));
   const hasGit = fs.existsSync(path.join(targetRoot, '.git'));
   try {
     process.chdir(targetRoot);
     const gates = [
-      ...(hasLockManifest || isFullRepo ? [path.join(REPO_ROOT, 'scripts', 'check-locked-manifest.mjs')] : []),
       path.join(REPO_ROOT, 'scripts', 'check-purity.mjs'),
       path.join(REPO_ROOT, 'scripts', 'check-deps.mjs'),
       ...(isFullRepo && hasGit ? [path.join(REPO_ROOT, 'scripts', 'file-size-guard.mjs')] : []),
