@@ -255,6 +255,7 @@ CREATE TABLE IF NOT EXISTS host_assignments (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ha_ns ON host_assignments(namespace_id);
+CREATE INDEX IF NOT EXISTS idx_ha_ns_course ON host_assignments(namespace_id, course_id);
 
 CREATE TABLE IF NOT EXISTS host_memo_shares (
   namespace_id TEXT NOT NULL,
@@ -461,6 +462,15 @@ export function readCourseItemParentsKv(
   const rawRow = db
     .prepare("SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = 'course_item_parents'")
     .get(ns, courseId);
+  return parseCourseItemParentsRawRow(rawRow, ns, courseId, validSectionIds);
+}
+
+export function parseCourseItemParentsRawRow(
+  rawRow: unknown,
+  ns: string,
+  courseId: string,
+  validSectionIds?: ReadonlySet<string>,
+): ValidatedCourseItemParents {
   if (rawRow === undefined) {
     return { wholeInvalid: false, teacherParents: {}, isolatedChildIds: new Set() };
   }

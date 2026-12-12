@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -285,6 +286,92 @@ export class HostMediaService {
       fs.closeSync(fd);
     }
   }
+
+  async uploadAsync(bytes: Buffer, namespaceId?: string): Promise<MediaUploadResult> {
+    if (bytes.length === 0) {
+      throw new HostMediaError('VALIDATION_ERROR', '图片不能为空。', 400);
+    }
+    if (bytes.length > MEDIA_MAX_UPLOAD_BYTES) {
+      throw new HostMediaError('MEDIA_TOO_LARGE', '图片不能超过 10 MB。', 413);
+    }
+    const ext = detectImageExt(bytes);
+    const digest = sha256(bytes);
+    const filename = `${digest}.${ext}`;
+    const root = verifiedMediaRoot(this.blobDir, true);
+    if (root === null) {
+      throw new HostMediaError('MEDIA_STORAGE_ERROR', '媒体存储目录不可用。', 500);
+    }
+    const target = path.join(root, filename);
+    const temporary = path.join(root, `.upload-${crypto.randomUUID()}.tmp`);
+    try {
+      const fh = await fs.promises.open(temporary, 'wx', 0o600);
+      try {
+        await fh.writeFile(bytes);
+        await fh.datasync();
+      } finally {
+        await fh.close();
+      }
+      await fs.promises.link(temporary, target);
+    } catch (error) {
+      if (errno(error) !== 'EEXIST') throw error;
+      const existing = await this.readAsync(filename);
+      if (!existing || sha256(existing.bytes) !== digest) {
+        throw new HostMediaError('MEDIA_STORAGE_ERROR', '媒体存储校验失败。', 500);
+      }
+    } finally {
+      await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
+    }
+    if (namespaceId !== undefined) {
+      this.grantFilename(namespaceId, filename);
+    }
+    return mediaUploadResultSchema.parse({
+      src: `blobs/media/${filename}`,
+      bytes: bytes.length,
+    });
+  }
+
+  async readAsync(filename: string): Promise<{ readonly bytes: Buffer; readonly contentType: string } | null> {
+    const opened = await this.openMediaStream(filename);
+    if (!opened) return null;
+    try {
+      const bytes = await opened.handle.readFile();
+      return { bytes, contentType: opened.contentType };
+    } finally {
+      await opened.handle.close();
+    }
+  }
+
+  async openMediaStream(filename: string): Promise<{ readonly handle: fs.promises.FileHandle; readonly size: number; readonly contentType: string } | null> {
+    const match = MEDIA_FILENAME_RE.exec(filename);
+    if (!match) return null;
+    const ext = match[1];
+    if (!ext) return null;
+    const contentType = CONTENT_TYPES[ext];
+    if (!contentType) return null;
+    const root = verifiedMediaRoot(this.blobDir, false);
+    if (root === null) return null;
+    const target = path.join(root, filename);
+    let handle: fs.promises.FileHandle;
+    try {
+      const stat = await fs.promises.lstat(target);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0 || stat.size > MEDIA_MAX_UPLOAD_BYTES) return null;
+      handle = await fs.promises.open(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    } catch (error) {
+      if (errno(error) === 'ENOENT' || errno(error) === 'ELOOP') return null;
+      throw error;
+    }
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size === 0 || stat.size > MEDIA_MAX_UPLOAD_BYTES) {
+        await handle.close();
+        return null;
+      }
+      return { handle, size: stat.size, contentType };
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      throw error;
+    }
+  }
 }
 
 async function readBoundedMultipartFile(request: Request): Promise<Buffer> {
@@ -359,7 +446,7 @@ export function mountHostMediaRoutes(deps: {
       if (!current || current.namespaceId !== actor.namespaceId || current.principalId !== actor.principalId) {
         throw new HostMediaError('UNAUTHORIZED', '登录会话已失效，请重新登录。', 401);
       }
-      const result = media.upload(bytes, current.namespaceId);
+      const result = await media.uploadAsync(bytes, current.namespaceId);
       return c.json({ ok: true, data: result }, 201);
     } catch (error) {
       if (error instanceof HostMediaError) {
@@ -369,7 +456,7 @@ export function mountHostMediaRoutes(deps: {
     }
   });
 
-  app.get('/blobs/media/:filename', c => {
+  app.get('/blobs/media/:filename', async c => {
     const teacher = resolve(c, 'teacher');
     const student = teacher ? null : resolve(c, 'student');
     const actor = teacher ?? student;
@@ -380,12 +467,15 @@ export function mountHostMediaRoutes(deps: {
     if (!media.canAccess(actor.namespaceId, filename)) {
       return c.notFound();
     }
-    const found = media.read(filename);
-    if (!found) return c.notFound();
-    return new Response(new Uint8Array(found.bytes), {
+    const opened = await media.openMediaStream(filename);
+    if (!opened) return c.notFound();
+    const stream = Readable.toWeb(
+      opened.handle.createReadStream({ autoClose: true }),
+    ) as ReadableStream<Uint8Array>;
+    return new Response(stream, {
       headers: {
-        'Content-Type': found.contentType,
-        'Content-Length': String(found.bytes.length),
+        'Content-Type': opened.contentType,
+        'Content-Length': String(opened.size),
         'Cache-Control': 'private, max-age=31536000, immutable',
         'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': "sandbox; default-src 'none'",

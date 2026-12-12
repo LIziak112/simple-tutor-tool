@@ -6,7 +6,8 @@ import {
   libraryListQuerySchema, listDirectives, questionAuthoringQuerySchema, questionUpdateRequestSchema,
   reorderRequestSchema, unitMetaUpdateSchema,
 } from '@tutor/contract';
-import { lintDocument, processor, renderCapabilitiesManifest } from '@tutor/md-dsl';
+import { processor, renderCapabilitiesManifest } from '@tutor/md-dsl';
+import { cachedLintDocument, extractFrontmatterFast } from './dsl-cache.js';
 import { z } from 'zod';
 import { HostLibraryService, LibraryError, type LibraryKind } from './host-library-service.js';
 import { CourseCatalogError, type HostCourseCatalogService } from './host-course-catalog-service.js';
@@ -119,7 +120,7 @@ export function mountTeacherLibraryRoutes(deps: {
     }));
     app.get(root + '/export-pack.zip', handle(async (actor, c) => {
       const markdown = library.exportSource(actor, kind, resourceId(c));
-      const issues = lintDocument(markdown).issues.filter(issue => issue.level === 'error');
+      const issues = cachedLintDocument(markdown).issues.filter(issue => issue.level === 'error');
       if (issues.length) return c.json({ ok: false, error: 'LINT_ERROR', message: '教学包原文校验失败。', _issues: issues }, 422);
       const files: LearningPackZipEntry[] = [
         { path: 'content.md', bytes: Buffer.from(markdown) },
@@ -161,8 +162,8 @@ export function mountTeacherLibraryRoutes(deps: {
   app.put(route('lecture'), handle(async (actor, c) => {
     const input = await body(c, lectureUpdateRequestSchema);
     const old = library.lecture(actor, resourceId(c));
-    const prev = lintDocument(old.markdown).parsed.frontmatter;
-    const inputDoc = lintDocument(input.markdown).parsed.frontmatter;
+    const prev = extractFrontmatterFast(old.markdown);
+    const inputDoc = extractFrontmatterFast(input.markdown);
     const header = processor.parse(input.markdown).children.find(node => node.type === 'yaml');
     if (header && (!inputDoc || inputDoc.kind !== old.kind)) {
       throw new LibraryError('VALIDATION_ERROR', '讲义编辑必须保留文档类型。', 422);

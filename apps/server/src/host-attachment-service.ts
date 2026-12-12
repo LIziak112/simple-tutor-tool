@@ -135,18 +135,18 @@ export class HostAttachmentService {
     return target;
   }
 
-  private readBytes(row: Pick<Row, 'size_bytes' | 'storage_rel_path' | 'sha256'>): Buffer {
+  private async readBytesAsync(row: Pick<Row, 'size_bytes' | 'storage_rel_path' | 'sha256'>): Promise<Buffer> {
     try {
       if (row.size_bytes > ATTACHMENT_MAX_UPLOAD_BYTES) return notFound();
       const target = this.checkedPath(row.storage_rel_path);
-      const fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      const fh = await fs.promises.open(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
       try {
-        const stat = fs.fstatSync(fd);
+        const stat = await fh.stat();
         if (!stat.isFile() || stat.size !== row.size_bytes) return notFound();
-        const bytes = fs.readFileSync(fd);
+        const bytes = await fh.readFile();
         if (bytes.length !== row.size_bytes || (row.sha256 !== null && hash(bytes) !== row.sha256)) return notFound();
         return bytes;
-      } finally { fs.closeSync(fd); }
+      } finally { await fh.close(); }
     } catch { return notFound(); }
   }
 
@@ -154,7 +154,7 @@ export class HostAttachmentService {
     if (row.format !== null) return row;
     if (row.mime_type !== 'application/pdf' && row.mime_type !== DOCX_MIME) return null;
     try {
-      const bytes = this.readBytes(row);
+      const bytes = await this.readBytesAsync(row);
       const format = await detectDocumentFormat(bytes);
       const digest = hash(bytes);
       assertCurrent?.();
@@ -199,7 +199,7 @@ export class HostAttachmentService {
     return { attachments: attachments.filter(row => visible.get(row.id, actor.namespaceId, courseId)) };
   }
 
-  private persist(actor: ActorContext, input: { courseId: string | null; visibility: 'students' | 'teacher_only'; uploadId: string | null; fileName: string; bytes: Buffer; format: AttachmentFormat | null; mimeType: string; extension: string }): Row {
+  private async persist(actor: ActorContext, input: { courseId: string | null; visibility: 'students' | 'teacher_only'; uploadId: string | null; fileName: string; bytes: Buffer; format: AttachmentFormat | null; mimeType: string; extension: string }): Promise<Row> {
     const digest = hash(input.bytes);
     const relative = `${digest}.${input.extension}`;
     let target: string;
@@ -209,14 +209,14 @@ export class HostAttachmentService {
     const temporary = path.join(this.root, `.upload-${crypto.randomUUID()}.tmp`);
     try {
       try {
-        const fd = fs.openSync(temporary, 'wx', 0o600);
-        try { fs.writeFileSync(fd, input.bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-        fs.linkSync(temporary, target);
+        const fh = await fs.promises.open(temporary, 'wx', 0o600);
+        try { await fh.writeFile(input.bytes); await fh.datasync(); } finally { await fh.close(); }
+        await fs.promises.link(temporary, target);
         created = true;
       } catch (error) {
         if (errno(error) !== 'EEXIST') throw error;
-        this.readBytes({ size_bytes: input.bytes.length, storage_rel_path: relative, sha256: digest });
-      } finally { fs.rmSync(temporary, { force: true }); }
+        await this.readBytesAsync({ size_bytes: input.bytes.length, storage_rel_path: relative, sha256: digest });
+      } finally { await fs.promises.rm(temporary, { force: true }).catch(() => undefined); }
       const id = crypto.randomUUID(); const now = this.clock.nowIso();
       this.getDb().prepare(`INSERT INTO host_attachments
         (id,namespace_id,course_id,filename,mime_type,size_bytes,storage_rel_path,created_at,updated_at,visibility,format,sha256,upload_id)
@@ -247,7 +247,7 @@ export class HostAttachmentService {
     assertCurrent();
     if (input.courseId) this.course(actor.namespaceId, input.courseId);
     if (input.uploadId && this.getDb().prepare('SELECT 1 FROM host_attachments WHERE namespace_id=? AND upload_id=?').get(actor.namespaceId, input.uploadId)) return this.upload(actor, input, name, bytes, assertCurrent);
-    const row = this.persist(actor, { courseId: input.courseId ?? null, uploadId: input.uploadId ?? null, visibility: input.visibility ?? 'students', fileName: name, bytes, format,
+    const row = await this.persist(actor, { courseId: input.courseId ?? null, uploadId: input.uploadId ?? null, visibility: input.visibility ?? 'students', fileName: name, bytes, format,
       mimeType: format === 'pdf' ? 'application/pdf' : DOCX_MIME, extension: format });
     return { attachment: this.dto(row), created: true };
   }
@@ -265,7 +265,7 @@ export class HostAttachmentService {
     const extensions = { 'application/pdf': 'pdf', 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'text/plain': 'txt', 'text/markdown': 'md' };
     const legacyFormat: AttachmentFormat | null = input.mimeType === 'application/pdf' ? 'pdf' : input.mimeType === 'text/plain' ? 'txt' : input.mimeType === 'text/markdown' ? 'md' : null;
     const visibility = input.courseId && legacyFormat !== null ? 'students' : 'teacher_only';
-    const row = this.persist(actor, { courseId: input.courseId ?? null, uploadId: null, visibility, fileName: input.filename,
+    const row = await this.persist(actor, { courseId: input.courseId ?? null, uploadId: null, visibility, fileName: input.filename,
       bytes, format: legacyFormat, mimeType: input.mimeType, extension: extensions[input.mimeType] });
     return { id: row.id, courseId: row.course_id, filename: row.filename, mimeType: row.mime_type, sizeBytes: row.size_bytes, createdAt: row.created_at };
   }
@@ -287,7 +287,7 @@ export class HostAttachmentService {
       if (row.visibility !== 'students' || row.course_id === null) return notFound();
       this.studentCourse(actor, row.course_id);
     }
-    const bytes = this.readBytes(row);
+    const bytes = await this.readBytesAsync(row);
     try {
       if (row.format === 'docx' || row.mime_type === DOCX_MIME) {
         if (await detectDocumentFormat(bytes) !== 'docx') return notFound();

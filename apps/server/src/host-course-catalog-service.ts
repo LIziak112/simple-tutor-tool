@@ -3,7 +3,7 @@ import type Database from 'better-sqlite3';
 import type { ActorContext, Clock } from '@learning-kernel/core';
 import { courseCatalogCommandSchema, courseItemDataSchema, courseItemsAddDataSchema, courseItemsAddRequestSchema } from '@tutor/contract';
 import { z } from 'zod';
-import { parseDocument } from '@tutor/md-dsl';
+import { cachedParseDocument } from './dsl-cache.js';
 import { readCourseItemParentsKv } from './host-stagec-kv.js';
 
 export class CourseCatalogError extends Error {
@@ -60,7 +60,7 @@ export class HostCourseCatalogService {
     const titleMatches = z.object({ count: z.number().int() }).parse(db.prepare('SELECT COUNT(*) AS count FROM host_library_lectures WHERE namespace_id=? AND folder_id IS ? AND title=? AND deleted_at IS NULL').get(actor.namespaceId, lecture.folder_id, lecture.title));
     for (const candidate of candidates) {
       if (ids.has(candidate.id)) continue;
-      if (!parseDocument(candidate.markdown).units.some(unit => unit.lectureTitle === lecture.title)) continue;
+      if (!cachedParseDocument(candidate.markdown).units.some(unit => unit.lectureTitle === lecture.title)) continue;
       if (titleMatches.count !== 1) fail('COMPANION_AMBIGUOUS', '存在同名讲义，无法可靠判定配套单元，请显式选择单元。', 409);
       ids.add(candidate.id);
     }

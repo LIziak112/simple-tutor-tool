@@ -162,6 +162,32 @@ function readBlob(blobDir: string, media: StoredMedia): Buffer {
   } finally { fs.closeSync(fd); }
 }
 
+async function openBlobHandle(blobDir: string, media: StoredMedia): Promise<fs.promises.FileHandle> {
+  const root = mediaRoot(blobDir, false);
+  if (root === null) return notFound();
+  const target = path.join(root, filename(media));
+  let handle: fs.promises.FileHandle;
+  try {
+    const stat = await fs.promises.lstat(target);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== media.bytes) return notFound();
+    handle = await fs.promises.open(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    if (code(error) === 'ENOENT' || code(error) === 'ELOOP') return notFound();
+    throw error;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size !== media.bytes) {
+      await handle.close();
+      return notFound();
+    }
+    return handle;
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    throw error;
+  }
+}
+
 const tagsRowSchema = z.object({ tags_json: z.string() }).strict();
 
 function isMediaStillReferenced(db: Database.Database, media: StoredMedia, namespaceId?: string): boolean {
@@ -240,6 +266,7 @@ type MemoMediaServiceDeps = {
   readonly ensureActorBinding: (actor: ActorContext) => void;
 }
 export interface MemoMediaRead { readonly bytes: Buffer; readonly contentType: string; readonly format: MemoMediaFormat }
+export interface MemoMediaStreamRead { readonly handle: fs.promises.FileHandle; readonly size: number; readonly contentType: string; readonly format: MemoMediaFormat }
 
 export class MemoMediaService {
   constructor(private readonly deps: MemoMediaServiceDeps) {}
@@ -318,6 +345,92 @@ export class MemoMediaService {
     return this.readRow(this.deps.getDb().prepare(`${selectMemo} WHERE namespace_id=? AND owner_principal_id=? AND memo_id=?`).get(actor.namespaceId, actor.principalId, memoId));
   }
 
+  async createAsync(actor: ActorContext, raw: unknown, rawBytes: Uint8Array): Promise<{ readonly created: boolean; readonly memo: Memo }> {
+    if (actor.hostMeta?.['role'] !== 'student') throw new MemoMediaError('UNAUTHORIZED', '需要学生登录。', 401);
+    const parsed = memoCreateMediaSchema.strict().safeParse(raw);
+    if (!parsed.success) throw new MemoMediaError('VALIDATION_ERROR', '媒体随笔参数无效。');
+    const input = parsed.data;
+    if (input.kind !== 'voice' && input.durationSec !== undefined) throw new MemoMediaError('VALIDATION_ERROR', '图片和手写不能包含录音时长。');
+    const { anchor, context, tags, device, deviceId, recordedAt: deviceTime } = input;
+    if (Buffer.byteLength(JSON.stringify({ anchor, context, tags, device, deviceId, recordedAt: deviceTime })) > MEMO_METADATA_MAX_BYTES) {
+      throw new MemoMediaError('MEMO_METADATA_TOO_LARGE', '随笔来源元数据过大。', 413);
+    }
+    const bytes = Buffer.from(rawBytes);
+    const limit = input.kind === 'voice' ? MEMO_VOICE_MAX_BYTES : MEMO_IMAGE_MAX_BYTES;
+    if (bytes.length > limit) throw new MemoMediaError('MEMO_TOO_LARGE', '随笔媒体超过大小限制。', 413);
+    const format = detectFormat(bytes);
+    if ((input.kind === 'voice') === imageFormats.has(format) || (input.kind === 'ink' && format !== 'png')) unsupported();
+    const media = storedMediaSchema.parse({ kind: input.kind, sha256: hash(bytes), format, bytes: bytes.length, durationSec: input.kind === 'voice' ? input.durationSec ?? null : null });
+    const db = this.deps.getDb();
+    this.deps.ensureActorBinding(actor);
+    const ownerKeyHash = hostMemoOwnerKeyHash(actor.namespaceId, actor.principalId);
+    const memoId = crypto.randomUUID();
+    const originErasureSeq = nextHostMemoOriginErasureSeq(this.deps.latestErasureSeq());
+    const hasCommitted = db.prepare('SELECT 1 FROM host_memos WHERE memo_id=? AND namespace_id=? AND owner_principal_id=?');
+    const reservation = this.deps.memoDurability.reserveClientKey({
+      clientId: input.clientId, ownerKeyHash, memoId, originErasureSeq,
+      hasCommittedMemo: (id) => Boolean(hasCommitted.get(id, actor.namespaceId, actor.principalId)),
+    });
+    switch (reservation.kind) {
+      case 'conflict': throw new MemoMediaError('MEMO_CLIENT_ID_CONFLICT', '该随笔客户端编号已被其他账号使用。', 409);
+      case 'stale': throw new MemoMediaError(MEMO_STALE_UPLOAD, '该随笔已删除或永久擦除，不能从离线队列恢复。', 409);
+      case 'existing': {
+        const row = memoRowSchema.optional().parse(db.prepare(`${selectMemo} WHERE memo_id=? AND namespace_id=? AND owner_principal_id=?`).get(reservation.key.memo_id, actor.namespaceId, actor.principalId));
+        if (!row) throw new MemoMediaError(MEMO_STALE_UPLOAD, '该随笔已删除或永久擦除，不能从离线队列恢复。', 409);
+        return { created: false, memo: formatMemo(row) };
+      }
+      case 'reserved': break;
+      default: { const _exhaustive: never = reservation; return _exhaustive; }
+    }
+    const createdAt = canonicalMemoIso(this.deps.clock.nowIso(), this.deps.clock.nowIso());
+    const recordedAt = canonicalMemoIso(input.recordedAt, createdAt);
+    const metadata = {
+      clientId: input.clientId, seq: reservation.memoSeq, parentMemoSeq: null,
+      context: input.context ?? null, deviceId: input.deviceId ?? null,
+      anchor: input.anchor ?? MEMO_ANCHOR_NONE, tags: normalizeMemoTags(input.tags ?? []),
+      source: 'self', device: input.device ?? 'desktop', recordedAt, memoMedia: media,
+    };
+    const row = memoRowSchema.parse({ memo_id: memoId, content: input.text ?? '', tags_json: JSON.stringify(metadata), created_at: createdAt, memo_seq: reservation.memoSeq, recorded_at_utc: recordedAt });
+    try {
+      const root = mediaRoot(this.deps.blobDir, true);
+      if (root === null) throw new Error('Memo storage is unavailable.');
+      const target = path.join(root, filename(media));
+      try {
+        const fh = await fs.promises.open(target, 'wx', 0o600);
+        try { await fh.writeFile(bytes); await fh.datasync(); } finally { await fh.close(); }
+      } catch (error) {
+        if (code(error) !== 'EEXIST') throw error;
+        const fh = await openBlobHandle(this.deps.blobDir, media);
+        await fh.close();
+      }
+      db.transaction(() => {
+        db.prepare(`INSERT INTO host_memos (memo_id, namespace_id, owner_principal_id, run_id, node_id, content, tags_json, created_at, memo_seq, origin_erasure_seq, recorded_at_utc) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)`).run(row.memo_id, actor.namespaceId, actor.principalId, row.content, row.tags_json, row.created_at, row.memo_seq, originErasureSeq, row.recorded_at_utc);
+        recordHostMemoOwnerSequenceAtLeast(db, ownerKeyHash, row.memo_seq);
+        recordActiveHostMemoClientKey(db, { clientId: input.clientId, ownerKeyHash, memoId, memoSeq: row.memo_seq, originErasureSeq });
+      }).immediate();
+      this.deps.memoDurability.confirmClientKey(input.clientId, memoId);
+    } catch (error) {
+      this.deps.memoDurability.releasePendingClientKey(input.clientId, memoId);
+      pruneHostMemoMedia(db, this.deps.blobDir, { namespaceId: actor.namespaceId, candidateTagsJson: [row.tags_json] });
+      throw error;
+    }
+    return { created: true, memo: formatMemo(row) };
+  }
+
+  private async openRowStream(raw: unknown): Promise<MemoMediaStreamRead> {
+    if (!raw) return notFound();
+    const row = memoRowSchema.parse(raw);
+    const media = storedMedia(row.tags_json);
+    if (!media) return notFound();
+    const handle = await openBlobHandle(this.deps.blobDir, media);
+    return { handle, size: media.bytes, contentType: MEMO_MEDIA_CONTENT_TYPE[media.format], format: media.format };
+  }
+
+  async readOwnedStream(actor: ActorContext, memoId: string): Promise<MemoMediaStreamRead> {
+    if (actor.hostMeta?.['role'] !== 'student') throw new MemoMediaError('UNAUTHORIZED', '需要学生登录。', 401);
+    return this.openRowStream(this.deps.getDb().prepare(`${selectMemo} WHERE namespace_id=? AND owner_principal_id=? AND memo_id=?`).get(actor.namespaceId, actor.principalId, memoId));
+  }
+
   readShared(actor: ActorContext, studentId: string, memoId: string): MemoMediaRead {
     if (actor.hostMeta?.['role'] !== 'teacher') throw new MemoMediaError('UNAUTHORIZED', '需要教师登录。', 401);
     const db = this.deps.getDb();
@@ -327,6 +440,17 @@ export class MemoMediaService {
     const shared = z.object({ memo_id: z.string() }).optional().parse(db.prepare('SELECT memo_id FROM host_memo_shares WHERE namespace_id=? AND owner_principal_id=? AND memo_id=? AND teacher_id=?').get(actor.namespaceId, student.student_id, memoId, actor.principalId));
     if (!shared) return notFound();
     return this.readRow(db.prepare(`${selectMemo} WHERE namespace_id=? AND owner_principal_id=? AND memo_id=?`).get(actor.namespaceId, student.student_id, memoId));
+  }
+
+  async readSharedStream(actor: ActorContext, studentId: string, memoId: string): Promise<MemoMediaStreamRead> {
+    if (actor.hostMeta?.['role'] !== 'teacher') throw new MemoMediaError('UNAUTHORIZED', '需要教师登录。', 401);
+    const db = this.deps.getDb();
+    const candidates = z.array(z.object({ student_id: z.string() }).strict()).parse(db.prepare('SELECT student_id FROM host_students WHERE namespace_id=?').all(actor.namespaceId));
+    const student = candidates.find(row => row.student_id === studentId || publicStudentId(row.student_id) === studentId);
+    if (!student) return notFound();
+    const shared = z.object({ memo_id: z.string() }).optional().parse(db.prepare('SELECT memo_id FROM host_memo_shares WHERE namespace_id=? AND owner_principal_id=? AND memo_id=? AND teacher_id=?').get(actor.namespaceId, student.student_id, memoId, actor.principalId));
+    if (!shared) return notFound();
+    return this.openRowStream(db.prepare(`${selectMemo} WHERE namespace_id=? AND owner_principal_id=? AND memo_id=?`).get(actor.namespaceId, student.student_id, memoId));
   }
 
   private readRow(raw: unknown): MemoMediaRead {

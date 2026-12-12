@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import type { ActorContext, Clock } from '@learning-kernel/core';
 import { resolveActorFromCookies } from '@ownclass/plugins';
 import {
@@ -8,7 +9,7 @@ import type { Context, Hono } from 'hono';
 import { publicStudentId } from './host-crypto-primitives.js';
 import { parseMultipartBytes, readMultipartFileBytes } from './http-boundary.js';
 import type { HostMemoService } from './host-memo-service.js';
-import { MemoMediaError, type MemoMediaRead, type MemoMediaService } from './memo-media-service.js';
+import { MemoMediaError, type MemoMediaStreamRead, type MemoMediaService } from './memo-media-service.js';
 import type { SqliteSessionStore } from './sqlite-session-store.js';
 
 const MULTIPART_OVERHEAD = 16 * 1024;
@@ -65,8 +66,8 @@ async function multipart(request: Request): Promise<{ fields: Record<string, unk
   return { fields, bytes: new Uint8Array(await readMultipartFileBytes(file)) };
 }
 
-function sendMedia(c: Context, media: MemoMediaRead): Response {
-  const length = media.bytes.length;
+async function sendMedia(c: Context, media: MemoMediaStreamRead): Promise<Response> {
+  const length = media.size;
   c.header('Content-Type', media.contentType);
   c.header('Content-Disposition', `inline; filename="memo.${media.format}"`);
   c.header('Accept-Ranges', 'bytes');
@@ -74,8 +75,12 @@ function sendMedia(c: Context, media: MemoMediaRead): Response {
   const range = c.req.header('range');
   if (range === undefined) {
     c.header('Content-Length', String(length));
-    if (c.req.method === 'HEAD') return c.body(null, 200);
-    return c.body(new Uint8Array(media.bytes), 200);
+    if (c.req.method === 'HEAD') {
+      await media.handle.close();
+      return c.body(null, 200);
+    }
+    const stream = Readable.toWeb(media.handle.createReadStream({ autoClose: true })) as ReadableStream<Uint8Array>;
+    return c.body(stream, 200);
   }
   const match = /^bytes=(\d*)-(\d*)$/.exec(range);
   let start = 0, end = length - 1;
@@ -87,13 +92,20 @@ function sendMedia(c: Context, media: MemoMediaRead): Response {
     else start = length;
   }
   if (!match || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= length || end < start) {
+    await media.handle.close();
     c.header('Content-Range', `bytes */${length}`);
     return c.body(null, 416);
   }
   c.header('Content-Range', `bytes ${start}-${end}/${length}`);
   c.header('Content-Length', String(end - start + 1));
-  if (c.req.method === 'HEAD') return c.body(null, 206);
-  return c.body(new Uint8Array(media.bytes.subarray(start, end + 1)), 206);
+  if (c.req.method === 'HEAD') {
+    await media.handle.close();
+    return c.body(null, 206);
+  }
+  const stream = Readable.toWeb(
+    media.handle.createReadStream({ start, end, autoClose: true }),
+  ) as ReadableStream<Uint8Array>;
+  return c.body(stream, 206);
 }
 
 type MountMemoMediaRoutesDeps = {
@@ -140,10 +152,10 @@ export function mountMemoMediaRoutes(deps: MountMemoMediaRoutesDeps): void {
     const current = resolve(c, 'student');
     if (!current || current.namespaceId !== actor.namespaceId || current.principalId !== actor.principalId) throw new MemoMediaError(MEMO_OUTBOX_ACCOUNT_CHANGED, '学生会话已变化，请用原账号补传。', 409);
     if (deps.isMaintenanceBusy()) throw new MemoMediaError('MEMO_STORAGE_BUSY', '数据恢复中，请稍后重试。', 409);
-    const result = service.create(current, input.fields, input.bytes);
+    const result = await service.createAsync(current, input.fields, input.bytes);
     const memo = await deps.memos.projectOwnedMemo(current, result.memo);
     return c.json({ ok: true, data: memo }, result.created ? 201 : 200);
   }));
-  app.get('/api/student/memos/:id/media', c => respond(c, 'student', actor => sendMedia(c, service.readOwned(actor, c.req.param('id')))));
-  app.get('/api/teacher/students/:studentId/memos/:id/media', c => respond(c, 'teacher', actor => sendMedia(c, service.readShared(actor, c.req.param('studentId'), c.req.param('id')))));
+  app.get('/api/student/memos/:id/media', c => respond(c, 'student', async actor => sendMedia(c, await service.readOwnedStream(actor, c.req.param('id')))));
+  app.get('/api/teacher/students/:studentId/memos/:id/media', c => respond(c, 'teacher', async actor => sendMedia(c, await service.readSharedStream(actor, c.req.param('studentId'), c.req.param('id')))));
 }

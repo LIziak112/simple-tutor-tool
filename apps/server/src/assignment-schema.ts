@@ -91,6 +91,8 @@ export function ensureAssignmentSchema(db: Database.Database): void {
       PRIMARY KEY(namespace_id, operation_id)
     );
     CREATE TABLE IF NOT EXISTS host_learning_attempts (${learningAttemptColumns});
+    CREATE INDEX IF NOT EXISTS idx_hla_ns_course
+      ON host_learning_attempts(namespace_id, course_id);
     CREATE TABLE IF NOT EXISTS host_course_attempt_sources (
       namespace_id TEXT NOT NULL,
       run_id TEXT PRIMARY KEY,

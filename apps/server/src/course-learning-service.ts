@@ -1,7 +1,7 @@
 import { sanitizeProjectedViewForActor } from './learning-review-projection.js';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import { lintDocument } from '@tutor/md-dsl';
+import { cachedParseDocument, extractFrontmatterFast } from './dsl-cache.js';
 import type { ActorContext, ActorOpaqueId, Clock, RunId, SpecId } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
 import {
@@ -404,10 +404,10 @@ export class CourseLearningService {
   async lessonLanding(actor: ActorContext, lectureId: string, requestedCourseId?: string | undefined) {
     const { course, lecture } = this.catalog.visibleLesson(actor, lectureId, requestedCourseId);
     const matchedUnit = this.catalog.embeddedUnit(actor.namespaceId, lecture);
-    const lectureTopic = lintDocument(lecture.markdown).parsed.frontmatter?.topic;
+    const lectureTopic = extractFrontmatterFast(lecture.markdown)?.topic;
     const typeDistribution: Record<string, number> = {};
     if (matchedUnit) {
-      const parsedUnit = lintDocument(matchedUnit.markdown).parsed;
+      const parsedUnit = cachedParseDocument(matchedUnit.markdown);
       for (const u of parsedUnit?.units ?? []) {
         for (const q of u.questions) typeDistribution[q.type] = (typeDistribution[q.type] ?? 0) + 1;
       }
@@ -483,7 +483,7 @@ export class CourseLearningService {
 
   async unitLanding(actor: ActorContext, courseId: string, unitId: string) {
     const { course, unit } = this.catalog.unitContext(actor, courseId, unitId);
-    const parsedUnit = lintDocument(unit.markdown).parsed;
+    const parsedUnit = cachedParseDocument(unit.markdown);
     const typeDistribution: Record<string, number> = {};
     for (const u of parsedUnit.units) {
       for (const q of u.questions) {
@@ -799,7 +799,7 @@ export class CourseLearningService {
     const course = this.catalog.authorizedCourse(actor, attempt.course_id);
     const lecture = this.catalog.draftAccessibleLecture(actor.namespaceId, attempt.course_id, lectureId);
     if (!lecture) return fail('NOT_FOUND', '讲练不存在或尚未开放。', 404);
-    const parsed = lecture.kind === 'lesson' ? lintDocument(lecture.markdown).parsed : undefined;
+    const parsed = lecture.kind === 'lesson' ? cachedParseDocument(lecture.markdown) : undefined;
     const emptyLesson =
       parsed?.frontmatter?.kind === 'lesson' &&
       parsed.units.length === 0 &&

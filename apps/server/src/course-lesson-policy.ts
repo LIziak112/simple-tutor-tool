@@ -24,7 +24,7 @@ import type {
   PracticeFeedbackMode,
   StudentUnitAttemptSummary,
 } from '@tutor/contract';
-import { lintDocument } from '@tutor/md-dsl';
+import { extractFrontmatterFast } from './dsl-cache.js';
 import { projectRunForActor } from './learning-attempt-projector.js';
 import {
   readPracticeFeedbackSettings,
@@ -154,7 +154,7 @@ export function resolveCourseUnitAttemptMode(
   unitMarkdown: string,
   requestedFeedbackMode?: PracticeFeedbackMode | undefined,
 ): PracticeFeedbackMode {
-  const recommended = lintDocument(unitMarkdown).parsed.frontmatter?.practice?.feedback;
+  const recommended = extractFrontmatterFast(unitMarkdown)?.practice?.feedback;
   return resolvePracticeFeedbackMode({
     policy: readPracticeFeedbackSettings(db, namespaceId).practiceFeedbackPolicy,
     studentFeedbackMode: requestedFeedbackMode,

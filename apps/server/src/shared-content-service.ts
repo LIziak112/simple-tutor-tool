@@ -6,7 +6,8 @@ import { readCourseItemParentsKv } from './host-stagec-kv.js';
 import { z } from 'zod';
 import type { ActorContext, Clock } from '@learning-kernel/core';
 import type { RestartableOwnClassKernel } from '@ownclass/plugins';
-import { lintDocument, processor, QUESTION_FENCE_RE, withQuestionId } from '@tutor/md-dsl';
+import { processor, QUESTION_FENCE_RE, withQuestionId } from '@tutor/md-dsl';
+import { cachedLintDocument, cachedParseDocument, extractFrontmatterFast } from './dsl-cache.js';
 import {
   IMPORT_MAX_FILE_BYTES, IMPORT_MAX_BATCH_BYTES, IMPORT_MAX_FILES_PER_BATCH,
   importPreviewDataSchema, importCommitDataSchema, importPreviewBatchDataSchema, importBatchDataSchema, sharedFilenameSchema, sharedFileListSchema,
@@ -126,7 +127,7 @@ export class ContentImportService {
     // Older host imports predate the mapping table. Only an explicit source unit
     // declaration proves identity; titles and question IDs are not provenance.
     const candidates = z.array(unitRowSchema).parse(db.prepare('SELECT * FROM host_library_units WHERE namespace_id=?').all(actor.namespaceId))
-      .filter(row => lintDocument(row.markdown).parsed.frontmatter?.unit === dslId);
+      .filter(row => extractFrontmatterFast(row.markdown)?.unit === dslId);
     if (candidates.length > 1) fail('IMPORT_SOURCE_AMBIGUOUS', '多个历史单元声明了相同单元标识，请先消除重复，不能猜测替换目标。', 422);
     return candidates[0];
   }
@@ -138,7 +139,7 @@ export class ContentImportService {
     if (mapped.length) return mapped;
     // Recover only the exact old imported lesson document, not unrelated units
     // with an equal title. Unknown historical links are never guessed.
-    return lintDocument(lecture.markdown).parsed.units.flatMap(unit => {
+    return cachedParseDocument(lecture.markdown).units.flatMap(unit => {
       const old = this.existingUnit(actor, unit.id);
       return old && old.deleted_at === null && old.markdown === lecture.markdown ? [old] : [];
     });
@@ -148,7 +149,7 @@ export class ContentImportService {
     this.folder(actor, input.folderId);
     const filename = path.posix.basename(input.filename.replaceAll('\\', '/'));
     const fallbackUnitId = filename.replace(/\.md$/i, '') || filename || 'pasted';
-    const linted = lintDocument(input.markdown, { fallbackUnitId });
+    const linted = cachedLintDocument(input.markdown, { fallbackUnitId });
     let normalizedSource = input.markdown;
     if (linted.parsed.frontmatter && linted.parsed.frontmatter.unit === undefined && linted.parsed.units[0]) {
       const yaml = processor.parse(input.markdown).children.find(node => node.type === 'yaml');
@@ -168,7 +169,7 @@ export class ContentImportService {
     const lesson = linted.parsed.frontmatter?.kind === 'lesson';
     for (const unit of linted.parsed.units) {
       const old = this.existingUnit(actor, unit.id);
-      const oldQuestions = old ? lintDocument(old.markdown).parsed.units.flatMap(u => u.questions) : [];
+      const oldQuestions = old ? cachedParseDocument(old.markdown).units.flatMap(u => u.questions) : [];
       const oldIds = new Set(oldQuestions.map(q => q.id)); const newIds = new Set(unit.questions.map(q => q.id));
       const omitted = oldQuestions.filter(q => !newIds.has(q.id)).length;
       if (lesson && omitted) warnings.push({ code: 'LESSON_EMBEDDED_QUESTIONS_SUPERSEDED', message: `讲练页中未再出现的 ${omitted} 道旧题将退出当前练习，历史作答快照保留。` });
@@ -346,7 +347,7 @@ export class ContentImportService {
       markdown = markdown.slice(0, start) + (fragments[index] ?? '') + markdown.slice(end);
     }
     if (Buffer.byteLength(markdown, 'utf8') > IMPORT_MAX_FILE_BYTES) fail('IMPORT_TOO_LARGE', '单文件不能超过 1MB。', 413);
-    const linted = lintDocument(markdown, { fallbackUnitId: row.id });
+    const linted = cachedLintDocument(markdown, { fallbackUnitId: row.id });
     const questions = linted.parsed.units.flatMap(unit => unit.questions);
     if (questions.length !== expected.length || questions.some((question, index) => question.id !== expected[index])) {
       fail('VALIDATION_ERROR', '编辑必须保留每道现有题的标识，且只能修改指定题块。', 422);
@@ -358,7 +359,7 @@ export class ContentImportService {
       WHERE l.namespace_id=? AND l.kind='lesson' AND EXISTS
         (SELECT 1 FROM host_content_lesson_units r WHERE r.namespace_id=l.namespace_id AND r.lecture_id=l.id AND r.unit_id=?)
     `).all(actor.namespaceId, row.id));
-    const sourceWasLesson = lintDocument(row.markdown).parsed.frontmatter?.kind === 'lesson';
+    const sourceWasLesson = extractFrontmatterFast(row.markdown)?.kind === 'lesson';
     const lessons = linked.length || !sourceWasLesson ? linked : z.array(z.object({ id: z.string(), markdown: z.string() })).parse(db.prepare(
       "SELECT id,markdown FROM host_library_lectures WHERE namespace_id=? AND kind='lesson' AND markdown=?",
     ).all(actor.namespaceId, row.markdown));
@@ -449,7 +450,7 @@ export class ContentImportService {
       const id = old?.id ?? crypto.randomUUID(); const specId = old?.spec_id ?? `unit_${crypto.randomBytes(10).toString('hex')}`;
       // Unique immutable revisions also keep prior runs pinned if publication precedes a failed host transaction.
       const specVersion = this.nextSpecVersion(actor);
-      const oldQuestions = old ? lintDocument(old.markdown).parsed.units.flatMap(u => u.questions) : [];
+      const oldQuestions = old ? cachedParseDocument(old.markdown).units.flatMap(u => u.questions) : [];
       const newIds = new Set(unit.questions.map(q => q.id)); const oldIds = new Set(oldQuestions.map(q => q.id));
       const kept = preview.summary.kind === 'lesson' ? [] : oldQuestions.filter(q => !newIds.has(q.id));
       const source = kept.length ? `${normalizedSource.trimEnd()}\n\n${kept.map(q => q.sourceMd).join('\n\n')}\n` : normalizedSource;
@@ -486,7 +487,7 @@ export class ContentImportService {
         db.prepare(`INSERT INTO host_library_lectures(id,namespace_id,folder_id,kind,title,markdown,deleted_at,updated_at)
           VALUES (?,?,?,?,?,?,NULL,?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, title=excluded.title, markdown=excluded.markdown, deleted_at=NULL, updated_at=excluded.updated_at`).run(lecture.id, actor.namespaceId, target.folderId, preview.summary.kind === 'lesson' ? 'lesson' : 'lecture', lecture.title, lecture.markdown, now);
         const embedded = preview.summary.kind === 'lesson' ? prepared.filter(unit => unit.unit.lectureTitle === lecture.title).map(unit => ({ id: unit.id, title: unit.unit.title })) : [];
-        if (lecture.old && embedded[0] && (lecture.old.kind === 'lecture' || lintDocument(lecture.old.markdown).parsed.units.length === 0)) {
+        if (lecture.old && embedded[0] && (lecture.old.kind === 'lecture' || cachedParseDocument(lecture.old.markdown).units.length === 0)) {
           // A prior lesson may have become plain text and now gain new questions.
           // Extend its recorded terminal transitions without rewriting old origins.
           const terminals = z.array(z.object({ old_unit_id: z.string() })).parse(db.prepare('SELECT DISTINCT old_unit_id FROM host_content_lesson_supersessions WHERE namespace_id=? AND lecture_id=? AND new_unit_id IS NULL').all(actor.namespaceId, lecture.id));
@@ -551,13 +552,13 @@ export class SharedContentService {
   }
   private scan() {
     const root = this.ensureRoot(); let oversizeHidden = 0;
-    const files: { filename: string; modified: string }[] = [];
+    const files: { filename: string; modified: string; mtimeMs: number; size: number }[] = [];
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
       if (!entry.isFile() || entry.isSymbolicLink() || !/\.md$/i.test(entry.name) || !this.validFilename(entry.name)) continue;
       const stat = fs.lstatSync(path.join(root, entry.name));
       if (stat.isSymbolicLink() || !stat.isFile()) continue;
       if (stat.size > IMPORT_MAX_FILE_BYTES) { oversizeHidden++; continue; }
-      files.push({ filename: entry.name, modified: stat.mtime.toISOString() });
+      files.push({ filename: entry.name, modified: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs, size: stat.size });
     }
     return { files, oversizeHidden };
   }
@@ -568,20 +569,39 @@ export class SharedContentService {
     const markdown = file ? this.readRegular(filename, IMPORT_MAX_FILE_BYTES) : null;
     return file && markdown !== null ? { ...file, markdown } : fail('SHARED_FILE_NOT_FOUND', '共享文件不存在。', 404);
   }
+  private readonly summaryCache = new Map<
+    string,
+    { mtimeMs: number; size: number; kind: 'lecture' | 'lesson' | 'practice'; title: string; questionCount: number }
+  >();
+
   list(principalId: string, admin: boolean) {
     const scan = this.scan();
     const candidates = scan.files.map(file => ({ ...file, meta: this.meta(file.filename) }))
       .sort((a, b) => (b.meta?.publishedAt ?? b.modified).localeCompare(a.meta?.publishedAt ?? a.modified) || a.filename.localeCompare(b.filename));
+    const liveNames = new Set(scan.files.map(f => f.filename));
+    for (const cachedName of this.summaryCache.keys()) {
+      if (!liveNames.has(cachedName)) this.summaryCache.delete(cachedName);
+    }
     const files: SharedFileSummary[] = [];
     for (const file of candidates) {
       if (files.length === 200) break;
-      const markdown = this.readRegular(file.filename, IMPORT_MAX_FILE_BYTES);
-      if (markdown === null) continue;
-      const parsed = lintDocument(markdown).parsed; const meta = file.meta;
-      const docKind = parsed.frontmatter?.kind;
-      files.push({ filename: file.filename, kind: docKind === 'lecture' || docKind === 'lesson' ? docKind : 'practice',
-        title: parsed.lectures[0]?.title || parsed.units[0]?.title || file.filename.replace(/\.md$/i, '') || file.filename,
-        questionCount: markdown.split(/\r?\n/).filter(line => QUESTION_FENCE_RE.test(line)).length,
+      let cached = this.summaryCache.get(file.filename);
+      if (!cached || cached.mtimeMs !== file.mtimeMs || cached.size !== file.size) {
+        const markdown = this.readRegular(file.filename, IMPORT_MAX_FILE_BYTES);
+        if (markdown === null) continue;
+        const parsed = cachedParseDocument(markdown);
+        const docKind = parsed.frontmatter?.kind;
+        cached = {
+          mtimeMs: file.mtimeMs,
+          size: file.size,
+          kind: docKind === 'lecture' || docKind === 'lesson' ? docKind : 'practice',
+          title: parsed.lectures[0]?.title || parsed.units[0]?.title || file.filename.replace(/\.md$/i, '') || file.filename,
+          questionCount: markdown.split(/\r?\n/).filter(line => QUESTION_FENCE_RE.test(line)).length,
+        };
+        this.summaryCache.set(file.filename, cached);
+      }
+      const meta = file.meta;
+      files.push({ filename: file.filename, kind: cached.kind, title: cached.title, questionCount: cached.questionCount,
         publisher: meta?.loginName ?? null, publishedAt: meta?.publishedAt ?? file.modified,
         source: meta ? 'published' : 'local', canDelete: admin || meta?.teacherId === principalId });
     }

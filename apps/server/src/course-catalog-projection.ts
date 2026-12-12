@@ -1,7 +1,16 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import { lintDocument } from '@tutor/md-dsl';
+import {
+  batchLoadByIds,
+  batchLoadCompletedCourseUnits,
+  batchLoadCourseArchivedStates,
+  batchLoadCourseItemHierarchies,
+  batchLoadCourseItems,
+  batchLoadCoursePublishAtStates,
+  batchLoadLessonUnitLinks,
+} from './course-catalog-batch-queries.js';
+import { cachedParseDocument } from './dsl-cache.js';
 import {
   KERNEL_ID_PATTERN,
   type ActorContext,
@@ -36,7 +45,6 @@ import {
   isStudentArchivedKv,
   readCourseItemParentsKv,
   readCourseMetaKv,
-  warnInvalidKvPref,
 } from './host-stagec-kv.js';
 import { publicStudentId, runIdToUuid } from './host-crypto-primitives.js';
 import { projectNamespaceRuns } from './kernel-read-projections.js';
@@ -136,7 +144,6 @@ export const attemptRowSchema = z.object({
 
 export const courseDirectoryOrderSql =
   'c.sort_order ASC, c.title COLLATE BINARY ASC, c.course_id ASC';
-const prefRowSchema = z.object({ value_json: z.string() });
 
 export type CourseRow = z.infer<typeof courseRowSchema>;
 export type LectureRow = z.infer<typeof lectureRowSchema>;
@@ -144,6 +151,17 @@ export type UnitRow = z.infer<typeof unitRowSchema>;
 export type AttemptRow = z.infer<typeof attemptRowSchema>;
 export type CourseUnitContext = { readonly course: CourseRow; readonly unit: UnitRow };
 export type LessonContext = CourseUnitContext & { readonly lecture: LectureRow };
+
+type ResolvedCatalogItem = {
+  readonly raw: z.infer<typeof courseItemRowSchema>;
+  readonly lecture: LectureRow | undefined;
+  readonly unit: UnitRow | undefined;
+  readonly resource: LectureRow | UnitRow | undefined;
+  readonly publishAt: string | null;
+  readonly corruptUnreleased: boolean;
+  readonly isUnreleasedBySchedule: boolean;
+  readonly status: 'deleted' | 'no-questions' | 'hidden' | 'scheduled' | 'visible';
+};
 
 export interface VisibleItem {
   readonly raw: z.infer<typeof courseItemRowSchema>;
@@ -168,53 +186,6 @@ export class CourseCatalogProjection {
 
   private courseArchived(namespaceId: string, courseId: string): boolean {
     return readCourseMetaKv(this.getDb(), namespaceId, courseId).archived;
-  }
-
-  private publishAtState(
-    namespaceId: string,
-    itemId: string,
-  ): { readonly publishAt: string | null; readonly corruptUnreleased: boolean } {
-    const raw = this.getDb()
-      .prepare(
-        "SELECT value_json FROM host_kv_prefs WHERE namespace_id = ? AND scope_id = ? AND pref_key = 'course_item_publish_at'",
-      )
-      .get(namespaceId, itemId);
-    if (raw === undefined) {
-      return { publishAt: null, corruptUnreleased: false };
-    }
-    const row = prefRowSchema.safeParse(raw);
-    if (!row.success) {
-      warnInvalidKvPref({
-        namespaceId,
-        scopeId: itemId,
-        prefKey: 'course_item_publish_at',
-        reason: 'invalid_row',
-      });
-      return { publishAt: null, corruptUnreleased: true };
-    }
-    let decoded: unknown;
-    try {
-      decoded = JSON.parse(row.data.value_json);
-    } catch {
-      warnInvalidKvPref({
-        namespaceId,
-        scopeId: itemId,
-        prefKey: 'course_item_publish_at',
-        reason: 'invalid_json',
-      });
-      return { publishAt: null, corruptUnreleased: true };
-    }
-    const parsed = z.iso.datetime().nullable().safeParse(decoded);
-    if (!parsed.success) {
-      warnInvalidKvPref({
-        namespaceId,
-        scopeId: itemId,
-        prefKey: 'course_item_publish_at',
-        reason: 'schema_mismatch',
-      });
-      return { publishAt: null, corruptUnreleased: true };
-    }
-    return { publishAt: parsed.data, corruptUnreleased: false };
   }
 
   private findCourse(namespaceId: string, courseId: string): CourseRow | undefined {
@@ -247,15 +218,6 @@ export class CourseCatalogProjection {
       return fail('COURSE_ACCESS_DENIED', '当前学生无权访问该课程。', 403);
     }
     return course;
-  }
-
-  private lecture(namespaceId: string, id: string): LectureRow | undefined {
-    const raw = this.getDb()
-      .prepare(
-        'SELECT id, kind, title, markdown, deleted_at, updated_at FROM host_library_lectures WHERE namespace_id = ? AND id = ?',
-      )
-      .get(namespaceId, id);
-    return raw ? lectureRowSchema.parse(raw) : undefined;
   }
 
   unit(namespaceId: string, id: string): UnitRow | undefined {
@@ -337,37 +299,92 @@ export class CourseCatalogProjection {
     return 'no-questions';
   }
 
-  private itemState(namespaceId: string, raw: z.infer<typeof courseItemRowSchema>) {
-    const lecture = raw.item_type === 'lecture' ? this.lecture(namespaceId, raw.ref_id) : undefined;
-    const unit = raw.item_type === 'unit' ? this.unit(namespaceId, raw.ref_id) : undefined;
-    const { publishAt, corruptUnreleased } = this.publishAtState(namespaceId, raw.id);
-    const isUnreleasedBySchedule =
-      corruptUnreleased || (publishAt !== null && Date.parse(publishAt) > Date.parse(this.clock.nowIso()));
-    const resource = lecture ?? unit;
-    const lessonEmbed =
-      lecture?.kind === 'lesson' && lecture.deleted_at === null
-        ? this.lessonUnitState(namespaceId, lecture)
-        : 'ok';
-    const status =
-      raw.item_type !== 'section' && (!resource || resource.deleted_at !== null || lessonEmbed === 'deleted')
-        ? 'deleted'
-        : unit?.question_count === 0 || lessonEmbed === 'no-questions'
-          ? 'no-questions'
-          : raw.visible !== 1
-            ? 'hidden'
-            : isUnreleasedBySchedule
-              ? 'scheduled'
-              : 'visible';
-    return { lecture, unit, resource, publishAt, corruptUnreleased, isUnreleasedBySchedule, status } as const;
+  private resolveItemStatesBatch(
+    namespaceId: string,
+    rows: readonly z.infer<typeof courseItemRowSchema>[],
+  ): Map<string, ResolvedCatalogItem> {
+    const db = this.getDb();
+    const lectures = batchLoadByIds(
+      db,
+      namespaceId,
+      rows.filter((r) => r.item_type === 'lecture').map((r) => r.ref_id),
+      'SELECT id, kind, title, markdown, deleted_at, updated_at FROM host_library_lectures WHERE namespace_id = ? AND id IN',
+      lectureRowSchema,
+    );
+    const units = batchLoadByIds(
+      db,
+      namespaceId,
+      rows.filter((r) => r.item_type === 'unit').map((r) => r.ref_id),
+      'SELECT id, spec_id, spec_version, title, topic, question_count, markdown, deleted_at, updated_at FROM host_library_units WHERE namespace_id = ? AND id IN',
+      unitRowSchema,
+    );
+    const publishStates = batchLoadCoursePublishAtStates(db, namespaceId, rows.map((r) => r.id));
+    const activeLessonIds = [...lectures.values()]
+      .filter((l) => l.kind === 'lesson' && l.deleted_at === null)
+      .map((l) => l.id);
+    const lessonUnitIdsMap = hasCachedSqliteTable(db, 'host_content_lesson_units')
+      ? batchLoadLessonUnitLinks(db, namespaceId, activeLessonIds)
+      : new Map<string, string[]>();
+    const missingUnitIds = [...lessonUnitIdsMap.values()]
+      .filter((arr) => arr.length === 1)
+      .map((arr) => arr[0]!)
+      .filter((uid) => !units.has(uid));
+    if (missingUnitIds.length > 0) {
+      const extraUnits = batchLoadByIds(
+        db,
+        namespaceId,
+        missingUnitIds,
+        'SELECT id, spec_id, spec_version, title, topic, question_count, markdown, deleted_at, updated_at FROM host_library_units WHERE namespace_id = ? AND id IN',
+        unitRowSchema,
+      );
+      for (const [id, u] of extraUnits) units.set(id, u);
+    }
+
+    const nowMs = Date.parse(this.clock.nowIso());
+    const out = new Map<string, ResolvedCatalogItem>();
+    for (const raw of rows) {
+      const lecture = raw.item_type === 'lecture' ? lectures.get(raw.ref_id) : undefined;
+      const unit = raw.item_type === 'unit' ? units.get(raw.ref_id) : undefined;
+      const { publishAt, corruptUnreleased } = publishStates.get(raw.id) ?? { publishAt: null, corruptUnreleased: false };
+      const isUnreleasedBySchedule =
+        corruptUnreleased || (publishAt !== null && Date.parse(publishAt) > nowMs);
+      const resource = lecture ?? unit;
+      let lessonEmbed: 'ok' | 'deleted' | 'no-questions' = 'ok';
+      if (lecture?.kind === 'lesson' && lecture.deleted_at === null) {
+        const linkedIds = lessonUnitIdsMap.get(lecture.id);
+        if (linkedIds && linkedIds.length > 1) {
+          lessonEmbed = 'no-questions';
+        } else if (linkedIds && linkedIds.length === 1) {
+          const linkedUnit = units.get(linkedIds[0]!);
+          lessonEmbed = !linkedUnit || linkedUnit.deleted_at !== null
+            ? 'deleted'
+            : linkedUnit.question_count === 0
+              ? 'no-questions'
+              : 'ok';
+        } else {
+          lessonEmbed = this.lessonUnitState(namespaceId, lecture);
+        }
+      }
+      const status =
+        raw.item_type !== 'section' && (!resource || resource.deleted_at !== null || lessonEmbed === 'deleted')
+          ? 'deleted'
+          : unit?.question_count === 0 || lessonEmbed === 'no-questions'
+            ? 'no-questions'
+            : raw.visible !== 1
+              ? 'hidden'
+              : isUnreleasedBySchedule
+                ? 'scheduled'
+                : 'visible';
+      out.set(raw.id, { raw, lecture, unit, resource, publishAt, corruptUnreleased, isUnreleasedBySchedule, status });
+    }
+    return out;
   }
 
-  visibleItems(namespaceId: string, courseId: string): VisibleItem[] {
-    const rows = this.catalogRows(namespaceId, courseId);
-    const hierarchy = this.parentHierarchy(namespaceId, courseId, rows);
-    if (hierarchy.wholeInvalid) {
-      return [];
-    }
-    const items = new Map(rows.map((raw) => [raw.id, { raw, ...this.itemState(namespaceId, raw) }]));
+  private filterVisible(
+    items: Map<string, ResolvedCatalogItem>,
+    hierarchy: ReturnType<CourseCatalogProjection['parentHierarchy']>,
+  ): VisibleItem[] {
+    if (hierarchy.wholeInvalid) return [];
     return [...items.values()].filter((item) => {
       const seen = new Set<string>();
       let current: typeof item | undefined = item;
@@ -386,6 +403,38 @@ export class CourseCatalogProjection {
     });
   }
 
+  visibleItems(namespaceId: string, courseId: string): VisibleItem[] {
+    const rows = this.catalogRows(namespaceId, courseId);
+    const hierarchy = this.parentHierarchy(namespaceId, courseId, rows);
+    if (hierarchy.wholeInvalid) return [];
+    return this.filterVisible(this.resolveItemStatesBatch(namespaceId, rows), hierarchy);
+  }
+
+  private visibleItemsByCourse(namespaceId: string, courseIds: readonly string[]): Map<string, VisibleItem[]> {
+    const result = new Map<string, VisibleItem[]>();
+    if (courseIds.length === 0) return result;
+    const db = this.getDb();
+    const allRows = batchLoadCourseItems(db, namespaceId, courseIds, courseItemRowSchema.extend({ course_id: z.string() }));
+    const validSectionsByCourse = new Map<string, Set<string>>();
+    for (const cid of courseIds) validSectionsByCourse.set(cid, new Set());
+    for (const row of allRows) {
+      if (row.item_type === 'section') validSectionsByCourse.get(row.course_id)?.add(row.id);
+    }
+    const hierarchies = batchLoadCourseItemHierarchies(db, namespaceId, courseIds, validSectionsByCourse);
+    const allStates = this.resolveItemStatesBatch(namespaceId, allRows);
+    const byCourse = new Map<string, Map<string, ResolvedCatalogItem>>();
+    for (const cid of courseIds) byCourse.set(cid, new Map());
+    for (const row of allRows) {
+      const st = allStates.get(row.id);
+      if (st) byCourse.get(row.course_id)?.set(row.id, st);
+    }
+    for (const cid of courseIds) {
+      const hierarchy = hierarchies.get(cid) ?? { wholeInvalid: false, teacherParents: {}, isolatedChildIds: new Set<string>() };
+      result.set(cid, this.filterVisible(byCourse.get(cid)!, hierarchy));
+    }
+    return result;
+  }
+
   draftAccessibleLecture(
     namespaceId: string,
     courseId: string,
@@ -393,10 +442,8 @@ export class CourseCatalogProjection {
   ): LectureRow | undefined {
     const rows = this.catalogRows(namespaceId, courseId);
     const hierarchy = this.parentHierarchy(namespaceId, courseId, rows);
-    if (hierarchy.wholeInvalid) {
-      return undefined;
-    }
-    const items = new Map(rows.map((raw) => [raw.id, { raw, ...this.itemState(namespaceId, raw) }]));
+    if (hierarchy.wholeInvalid) return undefined;
+    const items = this.resolveItemStatesBatch(namespaceId, rows);
     const target = [...items.values()].find((item) => item.lecture?.id === lectureId);
     if (
       !target ||
@@ -412,11 +459,7 @@ export class CourseCatalogProjection {
       if (seen.has(parent)) return undefined;
       seen.add(parent);
       const ancestor = items.get(parent);
-      if (
-        !ancestor ||
-        ancestor.status !== 'visible' ||
-        hierarchy.isolatedChildIds.has(ancestor.raw.id)
-      ) {
+      if (!ancestor || ancestor.status !== 'visible' || hierarchy.isolatedChildIds.has(ancestor.raw.id)) {
         return undefined;
       }
       parent = hierarchy.teacherParents[ancestor.raw.id];
@@ -427,8 +470,9 @@ export class CourseCatalogProjection {
   teacherCatalog(namespaceId: string, courseId: string) {
     const rows = this.catalogRows(namespaceId, courseId);
     const parents = this.parentMap(namespaceId, courseId, rows);
+    const states = this.resolveItemStatesBatch(namespaceId, rows);
     return rows.map((raw) => {
-      const { unit, resource, publishAt, status } = this.itemState(namespaceId, raw);
+      const { unit, resource, publishAt, status } = states.get(raw.id)!;
       return courseItemDataSchema.parse({
         id: raw.id,
         parentId: parents[raw.id] ?? null,
@@ -587,7 +631,7 @@ export class CourseCatalogProjection {
   }
 
   private linkedToLecture(unit: UnitRow, lecture: LectureRow): boolean {
-    const parsed = lintDocument(unit.markdown).parsed;
+    const parsed = cachedParseDocument(unit.markdown);
     return parsed?.units.some((candidate) => candidate.lectureTitle === lecture.title) === true;
   }
 
@@ -641,8 +685,8 @@ export class CourseCatalogProjection {
     courseId: string,
     item: VisibleItem,
     releaseFeedback: (row: AttemptRow) => Promise<void>,
+    parents: Readonly<Record<string, string | null>>,
   ): Promise<StudentCourseItem> {
-    const parents = this.parentMap(actor.namespaceId, courseId);
     const parentId = parents[item.raw.id];
     if (item.raw.item_type === 'section') {
       return {
@@ -702,35 +746,27 @@ export class CourseCatalogProjection {
         )
         .all(actor.namespaceId, actor.principalId),
     );
-    const courses = rows
-      .filter((course) => !this.courseArchived(actor.namespaceId, course.course_id))
-      .map((course) => {
-        const items = this.visibleItems(actor.namespaceId, course.course_id);
-        const visibleUnits = items.filter((item) => item.raw.item_type === 'unit' && item.unit);
-        const completedRows = z.array(z.object({ unit_id: z.string() })).parse(
-          this.getDb()
-            .prepare(
-              `SELECT DISTINCT h.unit_id
-               FROM host_learning_attempts h
-               LEFT JOIN host_course_attempt_sources s
-                 ON s.namespace_id = h.namespace_id AND s.run_id = h.run_id
-               WHERE h.namespace_id = ? AND h.student_id = ? AND h.source_type = 'course'
-                 AND h.assignment_id IS NULL AND h.course_id = ? AND h.submitted_at IS NOT NULL
-                 AND s.run_id IS NULL`,
-            )
-            .all(actor.namespaceId, actor.principalId, course.course_id),
-        );
-        const completed = new Set(completedRows.map((row) => row.unit_id));
-        return {
-          id: course.course_id,
-          name: course.title,
-          description: course.description || null,
-          visibleLectureCount: items.filter((item) => item.raw.item_type === 'lecture').length,
-          visibleUnitCount: visibleUnits.length,
-          completedUnitCount: visibleUnits.filter((item) => item.unit && completed.has(item.unit.id))
-            .length,
-        };
-      });
+    const db = this.getDb();
+    const archivedByCourse = batchLoadCourseArchivedStates(db, actor.namespaceId, rows.map((r) => r.course_id));
+    const activeCourses = rows.filter((course) => !archivedByCourse.get(course.course_id));
+    const activeCourseIds = activeCourses.map((c) => c.course_id);
+    const visibleByCourse = this.visibleItemsByCourse(actor.namespaceId, activeCourseIds);
+    const completedByCourse = batchLoadCompletedCourseUnits(db, actor.namespaceId, actor.principalId, activeCourseIds);
+    const courses = activeCourses.map((course) => {
+      const items = visibleByCourse.get(course.course_id) ?? [];
+      const visibleUnits = items.filter((item) => item.raw.item_type === 'unit' && item.unit);
+      const completed = completedByCourse.get(course.course_id);
+      return {
+        id: course.course_id,
+        name: course.title,
+        description: course.description || null,
+        visibleLectureCount: items.filter((item) => item.raw.item_type === 'lecture').length,
+        visibleUnitCount: visibleUnits.length,
+        completedUnitCount: completed
+          ? visibleUnits.filter((item) => item.unit && completed.has(item.unit.id)).length
+          : 0,
+      };
+    });
     return studentCourseListDataSchema.parse({ courses });
   }
 
@@ -740,9 +776,13 @@ export class CourseCatalogProjection {
     releaseFeedback: (row: AttemptRow) => Promise<void>,
   ) {
     const course = this.authorizedCourse(actor, courseId);
-    const visible = this.visibleItems(actor.namespaceId, courseId);
+    const rows = this.catalogRows(actor.namespaceId, courseId);
+    const hierarchy = this.parentHierarchy(actor.namespaceId, courseId, rows);
+    const visible = hierarchy.wholeInvalid
+      ? []
+      : this.filterVisible(this.resolveItemStatesBatch(actor.namespaceId, rows), hierarchy);
     const items = await Promise.all(
-      visible.map((item) => this.projectCourseItem(actor, courseId, item, releaseFeedback)),
+      visible.map((item) => this.projectCourseItem(actor, courseId, item, releaseFeedback, hierarchy.teacherParents)),
     );
     return studentCourseDetailDataSchema.parse({
       id: course.course_id,
@@ -756,8 +796,9 @@ export class CourseCatalogProjection {
     actor: ActorContext,
   ): Array<{ readonly course: CourseRow; readonly items: VisibleItem[] }> {
     if (this.studentArchived(actor.namespaceId, actor.principalId)) return [];
+    const db = this.getDb();
     const courses = z.array(courseRowSchema).parse(
-      this.getDb()
+      db
         .prepare(
           `SELECT c.course_id, c.title, c.description, c.created_at
            FROM host_courses c
@@ -768,9 +809,10 @@ export class CourseCatalogProjection {
         )
         .all(actor.namespaceId, actor.principalId),
     );
-    return courses
-      .filter((course) => !this.courseArchived(actor.namespaceId, course.course_id))
-      .map((course) => ({ course, items: this.visibleItems(actor.namespaceId, course.course_id) }));
+    const archivedByCourse = batchLoadCourseArchivedStates(db, actor.namespaceId, courses.map((c) => c.course_id));
+    const active = courses.filter((course) => !archivedByCourse.get(course.course_id));
+    const byCourse = this.visibleItemsByCourse(actor.namespaceId, active.map((c) => c.course_id));
+    return active.map((course) => ({ course, items: byCourse.get(course.course_id) ?? [] }));
   }
 
   listLectures(actor: ActorContext) {
@@ -781,15 +823,23 @@ export class CourseCatalogProjection {
           item.raw.item_type === 'lecture' && item.lecture !== undefined,
       );
       if (lectureItems.length === 0) return [];
+      const unitByLectureTitle = new Map<string, UnitRow>();
+      for (const candidate of items) {
+        if (!candidate.unit) continue;
+        const parsed = cachedParseDocument(candidate.unit.markdown);
+        for (const parsedUnit of parsed.units) {
+          if (parsedUnit.lectureTitle && !unitByLectureTitle.has(parsedUnit.lectureTitle)) {
+            unitByLectureTitle.set(parsedUnit.lectureTitle, candidate.unit);
+          }
+        }
+      }
       const summaries = lectureItems.map((item) => {
-        const linkedUnit = items.find(
-          (candidate) => candidate.unit && this.linkedToLecture(candidate.unit, item.lecture),
-        );
+        const linkedUnit = unitByLectureTitle.get(item.lecture.title);
         return {
           id: item.lecture.id,
           kind: item.lecture.kind,
           title: item.lecture.title,
-          topic: linkedUnit?.unit?.topic || null,
+          topic: linkedUnit?.topic || null,
           updatedAt: item.lecture.updated_at,
         };
       });

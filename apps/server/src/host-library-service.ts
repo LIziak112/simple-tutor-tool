@@ -6,7 +6,8 @@ import {
   libraryLectureListSchema, libraryUnitListSchema, libraryUsageSchema, unitMetaDataSchema,
   type LibraryListQuery, type UnitMetaUpdate,
 } from '@tutor/contract';
-import { parseDocument, processor } from '@tutor/md-dsl';
+import { processor } from '@tutor/md-dsl';
+import { cachedParseDocument } from './dsl-cache.js';
 import { z } from 'zod';
 
 export type LibraryKind = 'unit' | 'lecture';
@@ -34,7 +35,7 @@ const revisionRow = z.object({ question_id: z.string(), revision: z.number().int
 
 
 export function unitQuestions(row: z.infer<typeof unitSource>) {
-  return parseDocument(row.markdown, { fallbackUnitId: row.id }).units.flatMap(unit => unit.questions);
+  return cachedParseDocument(row.markdown, { fallbackUnitId: row.id }).units.flatMap(unit => unit.questions);
 }
 
 export function questionRevisions(db: Database.Database, namespaceId: string, unitId: string) {
@@ -154,7 +155,7 @@ export class HostLibraryService {
     const units = z.array(unitSource).parse(this.resourceRows(actor, 'unit', query)).flatMap(row => {
       const parsed = unitQuestions(row);
       const knowledge = [...new Set(parsed.flatMap(question => question.knowledge))].sort();
-      if (q && ![row.id, row.title, row.topic, parseDocument(row.markdown, { fallbackUnitId: row.id }).units[0]?.id ?? '', ...knowledge]
+      if (q && ![row.id, row.title, row.topic, cachedParseDocument(row.markdown, { fallbackUnitId: row.id }).units[0]?.id ?? '', ...knowledge]
         .some(value => value.toLowerCase().includes(q))) return [];
       const revisions = questionRevisions(db, actor.namespaceId, row.id);
       const questions = parsed.map(question => ({
@@ -287,7 +288,7 @@ export class HostLibraryService {
     const resource = this.requireResource(actor, kind, id);
     if (kind === 'lecture') return resource.markdown;
     const row = unitSource.parse(this.getDb().prepare('SELECT * FROM host_library_units WHERE namespace_id=? AND id=?').get(actor.namespaceId, id));
-    const parsed = parseDocument(row.markdown, { fallbackUnitId: row.id });
+    const parsed = cachedParseDocument(row.markdown, { fallbackUnitId: row.id });
     const companion = this.companion(actor, row.id);
     const yaml = processor.parse(row.markdown).children.find(node => node.type === 'yaml');
     const head = { ...parsed.frontmatter, unit: parsed.units[0]?.id ?? parsed.frontmatter?.unit ?? row.id,
