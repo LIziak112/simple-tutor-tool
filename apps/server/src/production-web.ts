@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import zlib from 'node:zlib';
 import type { Hono } from 'hono';
+import { acceptsGzipEncoding } from './api-compression.js';
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8',
@@ -16,13 +19,28 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.gif': 'image/gif',
   '.webp': 'image/webp',
   '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
   '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
   '.ttf': 'font/ttf',
-  '.wasm': 'application/wasm',
+  '.otf': 'font/otf',
   '.txt': 'text/plain; charset=utf-8',
+  '.wasm': 'application/wasm',
   '.map': 'application/json; charset=utf-8',
 };
+
+const COMPRESSIBLE_EXTS = new Set([
+  '.html',
+  '.js',
+  '.mjs',
+  '.css',
+  '.json',
+  '.webmanifest',
+  '.svg',
+  '.txt',
+  '.map',
+]);
+
+const GZIP_MIN_BYTES = 1024;
 
 function isInsideRoot(root: string, candidate: string): boolean {
   if (process.platform === 'win32') {
@@ -33,42 +51,79 @@ function isInsideRoot(root: string, candidate: string): boolean {
   return candidate === root || candidate.startsWith(root + path.sep);
 }
 
-function createFileReadableStream(filePath: string): ReadableStream<Uint8Array> {
-  let nodeStream: fs.ReadStream | null = null;
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
-      nodeStream = stream;
-      stream.pause();
-      stream.on('data', (chunk: Buffer | string) => {
-        const bytes =
-          typeof chunk === 'string'
-            ? Buffer.from(chunk)
-            : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        controller.enqueue(bytes);
-        if ((controller.desiredSize ?? 1) <= 0) {
-          stream.pause();
-        }
-      });
-      stream.on('end', () => {
-        nodeStream = null;
-        controller.close();
-      });
-      stream.on('error', (err) => {
-        nodeStream = null;
-        controller.error(err);
-      });
-    },
-    pull() {
-      nodeStream?.resume();
-    },
-    cancel() {
-      if (nodeStream) {
-        nodeStream.destroy();
-        nodeStream = null;
-      }
-    },
+/**
+ * 按 RFC 9110 §8.8.3.2 区分内容编码表示（gzip 附加 `-gz`），
+ * 防止客户端或中间缓存对不同 Content-Encoding 误命中跨编码 304。
+ */
+function buildWeakEtag(st: fs.Stats, gzipEncoded: boolean): string {
+  const suffix = gzipEncoded ? '-gz' : '';
+  return `W/"${st.size.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}${suffix}"`;
+}
+
+function etagMatches(ifNoneMatch: string | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  if (ifNoneMatch.trim() === '*') return true;
+  const bare = etag.replace(/^W\//, '');
+  return ifNoneMatch
+    .split(',')
+    .some((part) => part.trim().replace(/^W\//, '') === bare);
+}
+
+function createFileReadableStream(filePath: string, gzip = false): ReadableStream<Uint8Array> {
+  const fsStream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
+  if (!gzip) {
+    return Readable.toWeb(fsStream) as ReadableStream<Uint8Array>;
+  }
+  const gzipStream = zlib.createGzip({ level: 6 });
+  fsStream.on('error', (err) => {
+    gzipStream.destroy(err);
   });
+  gzipStream.on('close', () => {
+    if (!fsStream.destroyed) {
+      fsStream.destroy();
+    }
+  });
+  fsStream.pipe(gzipStream);
+  return Readable.toWeb(gzipStream) as ReadableStream<Uint8Array>;
+}
+
+function serveFileResponse(
+  filePath: string,
+  st: fs.Stats,
+  ext: string,
+  cacheControl: string,
+  method: string,
+  ifNoneMatch: string | undefined,
+  acceptEncoding: string | undefined,
+): Response {
+  const contentType = MIME_BY_EXT[ext] ?? 'application/octet-stream';
+  const compressible = COMPRESSIBLE_EXTS.has(ext) && st.size >= GZIP_MIN_BYTES;
+  const useGzip = compressible && acceptsGzipEncoding(acceptEncoding);
+  const etag = buildWeakEtag(st, useGzip);
+  const headers: Record<string, string> = {
+    'Content-Type': contentType,
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': cacheControl,
+    ETag: etag,
+  };
+  if (compressible) {
+    headers.Vary = 'Accept-Encoding';
+  }
+  if (etagMatches(ifNoneMatch, etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  if (useGzip) {
+    headers['Content-Encoding'] = 'gzip';
+  } else {
+    headers['Content-Length'] = String(st.size);
+  }
+  if (method === 'HEAD') {
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(
+    st.size === 0 ? new Uint8Array(0) : createFileReadableStream(filePath, useGzip),
+    { status: 200, headers },
+  );
 }
 
 function notFoundNoStore(): Response {
@@ -82,40 +137,37 @@ function notFoundNoStore(): Response {
   });
 }
 
-/**
- * Mount after API routes. Serves built frontend assets via streaming `node:fs`
- * (avoiding `@hono/node-server/serve-static` Windows `C:\` drive-letter colon rejection)
- * and guarantees missing `/assets/*` or unknown paths return `404` + `Cache-Control: no-store`.
- */
 export function mountProductionWeb(app: Hono, webRoot: string): void {
   const root = fs.realpathSync(webRoot);
   const indexHtmlPath = path.join(root, 'index.html');
-  if (!fs.statSync(indexHtmlPath).isFile()) {
-    throw new Error('Missing built web index.html');
+  if (!fs.existsSync(indexHtmlPath)) {
+    throw new Error(`mountProductionWeb requires index.html inside ${root}`);
   }
 
-  app.get('*', async (c, next) => {
-    const rawUrl = c.req.path;
-    if (
-      rawUrl === '/api' ||
-      rawUrl.startsWith('/api/') ||
-      rawUrl.startsWith('/blobs/') ||
-      rawUrl.startsWith('/mcp')
-    ) {
-      return next();
+  app.all('*', (c) => {
+    if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
+      return notFoundNoStore();
     }
 
-    let decodedUrl = rawUrl;
+    const rawPath = new URL(c.req.url, 'http://localhost').pathname;
+    if (
+      rawPath === '/api' ||
+      rawPath.startsWith('/api/') ||
+      rawPath === '/blobs' ||
+      rawPath.startsWith('/blobs/') ||
+      rawPath === '/mcp' ||
+      rawPath.startsWith('/mcp/')
+    ) {
+      return notFoundNoStore();
+    }
+
+    let decodedUrl: string;
     try {
-      decodedUrl = decodeURIComponent(rawUrl);
+      decodedUrl = decodeURIComponent(rawPath);
     } catch {
       return notFoundNoStore();
     }
-    if (
-      decodedUrl.includes('\0') ||
-      decodedUrl.includes('\\') ||
-      decodedUrl.split('/').some((part) => part === '..' || part === '.')
-    ) {
+    if (decodedUrl.includes('\0') || decodedUrl.includes('\\')) {
       return notFoundNoStore();
     }
 
@@ -123,52 +175,50 @@ export function mountProductionWeb(app: Hono, webRoot: string): void {
     const candidate = relTarget ? path.resolve(root, relTarget) : indexHtmlPath;
     if (!isInsideRoot(root, candidate)) return notFoundNoStore();
 
+    const ifNoneMatch = c.req.header('If-None-Match');
+    const acceptEncoding = c.req.header('Accept-Encoding');
+
     if (fs.existsSync(candidate)) {
       const real = fs.realpathSync(candidate);
       if (!isInsideRoot(root, real)) return notFoundNoStore();
       const st = fs.statSync(real);
       if (st.isFile()) {
         const ext = path.extname(real).toLowerCase();
-        const contentType = MIME_BY_EXT[ext] ?? 'application/octet-stream';
         const isImmutableHashed = decodedUrl.startsWith('/assets/') && ext !== '.html';
-        const headers: Record<string, string> = {
-          'Content-Type': contentType,
-          'Content-Length': String(st.size),
-          'X-Content-Type-Options': 'nosniff',
-          'Cache-Control': isImmutableHashed ? 'public, max-age=31536000, immutable' : 'no-cache',
-        };
-        if (c.req.method === 'HEAD') {
-          return new Response(null, { status: 200, headers });
-        }
-        return new Response(
-          st.size === 0 ? new Uint8Array(0) : createFileReadableStream(real),
-          { status: 200, headers },
+        const cacheControl = isImmutableHashed
+          ? 'public, max-age=31536000, immutable'
+          : 'no-cache';
+        return serveFileResponse(
+          real,
+          st,
+          ext,
+          cacheControl,
+          c.req.method,
+          ifNoneMatch,
+          acceptEncoding,
         );
       }
     }
 
-    if (decodedUrl.startsWith('/assets/')) {
+    if (decodedUrl.startsWith('/assets/') || path.posix.extname(decodedUrl) !== '') {
       return notFoundNoStore();
     }
 
-    // SPA History routing fallback strictly for portal shell routes (`/`, `/s`, `/t`, `/p`, `/a`, `/login`, `/dev`)
-    const accept = c.req.header('Accept') ?? '*/*';
+    const accept = c.req.header('accept') ?? '*/*';
     if (
-      (decodedUrl === '/' || /^\/(s|t|p|a|login|dev)(\/|$)/.test(decodedUrl)) &&
-      !path.extname(decodedUrl) &&
+      (c.req.method === 'GET' || c.req.method === 'HEAD') &&
       (accept.includes('text/html') || accept.includes('*/*'))
     ) {
       const indexStat = fs.statSync(indexHtmlPath);
-      const headers: Record<string, string> = {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Content-Length': String(indexStat.size),
-        'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'no-cache',
-      };
-      if (c.req.method === 'HEAD') {
-        return new Response(null, { status: 200, headers });
-      }
-      return new Response(createFileReadableStream(indexHtmlPath), { status: 200, headers });
+      return serveFileResponse(
+        indexHtmlPath,
+        indexStat,
+        '.html',
+        'no-cache',
+        c.req.method,
+        ifNoneMatch,
+        acceptEncoding,
+      );
     }
 
     return notFoundNoStore();

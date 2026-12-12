@@ -2,6 +2,8 @@
 # PUBLIC_URL must be an HTTPS origin with no path; DNS and ports 80/443 must
 # reach this host. Do not deploy an HTTP-only site as a workaround.
 {$PUBLIC_URL} {
+	encode zstd gzip
+
 	request_body {
 		max_size 260MB
 	}

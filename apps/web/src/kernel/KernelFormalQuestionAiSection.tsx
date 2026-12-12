@@ -201,19 +201,19 @@ export function KernelFormalQuestionAiSection({
   }
 
   function fetchStatusApi(signal?: AbortSignal): Promise<AiStatusData> {
-    if (runtime) return runtime.clients.fetchStudentAiStatusApi(attemptId, questionId);
+    if (runtime) return runtime.clients.fetchStudentAiStatusApi(attemptId, questionId, signal);
     const params = new URLSearchParams({ attemptId, questionId });
     return callApiData(aiStatusDataSchema, () => fetch(`/api/student/ai/status?${params}`, fetchInit(signal)));
   }
 
   function listTasksApi(signal?: AbortSignal): Promise<AiTaskListData> {
-    if (runtime) return runtime.clients.listStudentAiTasksApi({ attemptId, questionId });
+    if (runtime) return runtime.clients.listStudentAiTasksApi({ attemptId, questionId }, signal);
     const params = new URLSearchParams({ attemptId, questionId });
     return callApiData(aiTaskListDataSchema, () => fetch(`/api/student/ai/tasks?${params}`, fetchInit(signal)));
   }
 
   function fetchDetailApi(taskId: string, signal?: AbortSignal): Promise<AiTaskDetailData> {
-    if (runtime) return runtime.clients.fetchStudentAiTaskApi(taskId);
+    if (runtime) return runtime.clients.fetchStudentAiTaskApi(taskId, signal);
     return callApiData(aiTaskDetailDataSchema, () =>
       fetch(`/api/student/ai/tasks/${encodeURIComponent(taskId)}`, fetchInit(signal)),
     );
@@ -403,11 +403,27 @@ export function KernelFormalQuestionAiSection({
       }
     };
 
-    scheduleNextPoll();
+    const onVisibilityChange = () => {
+      if (cancelled || ac.signal.aborted || !mountedRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        clearPollTimer();
+      } else if (pollTimerRef.current === null && detailFetchInFlightRef.current !== selectedTaskId) {
+        void pollOnce();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    if (typeof document === 'undefined' || !document.hidden) {
+      scheduleNextPoll();
+    }
     return () => {
       cancelled = true;
       ac.abort();
       clearPollTimer();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
   }, [attemptId, questionId, selectedTaskId, shouldPollInapp]);
 

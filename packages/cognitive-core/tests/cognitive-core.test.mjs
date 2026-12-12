@@ -517,3 +517,38 @@ test('SqliteCognitiveStore tolerates corrupt JSON and schema-mismatched rows acr
   assert.deepEqual(store.listExplorationTrails('ns1', 'opq1'), []);
   assert.ok(warnings.some((w) => w.includes('cognitive_store_deserialization_failed')));
 });
+
+test('listAiTaskQueueHeaders skips malformed JSON and non-object rows without throwing', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cog-queue-headers-'));
+  const dbPath = path.join(dir, 'cognitive.db');
+  const store = new SqliteCognitiveStore(dbPath);
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  t.after(() => {
+    console.warn = origWarn;
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  store.saveChatTranscript({
+    transcriptId: 'ai_task_ok',
+    namespaceId: 'ns_q',
+    learnerOpaqueId: 'opq_1',
+    originErasureSeq: 1,
+    content: { kind: 'formal_ai_task_v1', task: { status: 'queued', channel: 'inapp', replyDeliveredAt: null } },
+    createdAt: '2026-12-11T00:00:00.000Z',
+  });
+  store.getDb().prepare(
+    'INSERT INTO chat_session_transcripts (transcript_id, namespace_id, learner_opaque_id, origin_erasure_seq, content_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('ai_task_corrupt', 'ns_q', 'opq_1', 1, '{malformed_json', '2026-12-11T00:01:00.000Z');
+  store.getDb().prepare(
+    'INSERT INTO chat_session_transcripts (transcript_id, namespace_id, learner_opaque_id, origin_erasure_seq, content_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('ai_task_scalar', 'ns_q', 'opq_1', 1, '"not_an_object"', '2026-12-11T00:02:00.000Z');
+
+  const headers = store.listAiTaskQueueHeaders('ns_q', 'opq_1', 'ai_task_');
+  assert.equal(headers.length, 1);
+  assert.equal(headers[0].transcriptId, 'ai_task_ok');
+  assert.equal(headers[0].taskStatus, 'queued');
+  assert.equal(warnings.filter((w) => w.includes('cognitive_store_deserialization_failed')).length, 2);
+});

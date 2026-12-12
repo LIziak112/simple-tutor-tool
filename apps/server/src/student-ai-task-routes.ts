@@ -342,10 +342,74 @@ async function resolveStudentAiTaskOrigins(
   return origins;
 }
 
+const PENDING_STATUSES: ReadonlySet<string> = new Set(AI_TASK_QUEUE_BUCKETS.pending);
+const PROCESSING_STATUSES: ReadonlySet<string> = new Set(AI_TASK_QUEUE_BUCKETS.processing);
+const FORMAL_ROOT_STATUSES: ReadonlySet<string> = new Set([
+  ...AI_TASK_QUEUE_BUCKETS.pending,
+  ...AI_TASK_QUEUE_BUCKETS.processing,
+  'replied',
+  'closed',
+  'failed',
+  'cancelled',
+  'expired',
+]);
+
+function queueCountsFromHeaders(
+  headers: ReturnType<NonNullable<QueueDeps['cognitiveStore']>['listAiTaskQueueHeaders']>,
+  nowIso: string,
+) {
+  let pendingCount = 0;
+  let processingCount = 0;
+  let unreadReplyCount = 0;
+  const nowMs = Date.parse(nowIso);
+  for (const h of headers) {
+    if (h.taskStatus !== null) {
+      let status = h.taskStatus;
+      if (
+        h.kind === 'formal_ai_task_v1' &&
+        h.taskChannel === 'mcp' &&
+        status === 'claimed' &&
+        h.taskLeaseExpiresAt !== null &&
+        Date.parse(h.taskLeaseExpiresAt) <= nowMs
+      ) {
+        status = 'queued';
+      }
+      pendingCount += Number(PENDING_STATUSES.has(status));
+      processingCount += Number(PROCESSING_STATUSES.has(status));
+      unreadReplyCount += Number(status === 'replied' && h.taskReplyDeliveredAt === null);
+      continue;
+    }
+    if (h.rootStatus !== null && h.hasPrompt === 0 && FORMAL_ROOT_STATUSES.has(h.rootStatus)) {
+      pendingCount += Number(PENDING_STATUSES.has(h.rootStatus));
+      processingCount += Number(PROCESSING_STATUSES.has(h.rootStatus));
+      unreadReplyCount += Number(h.rootStatus === 'replied' && h.rootReplyDeliveredAt === null);
+      continue;
+    }
+    if (h.rootStatus === 'queued' || h.rootStatus === 'running' || h.rootStatus === 'completed' || h.rootStatus === 'failed') {
+      pendingCount += Number(h.rootStatus === 'queued');
+      processingCount += Number(h.rootStatus === 'running');
+      unreadReplyCount += Number(h.rootStatus === 'completed' && h.rootOpenedAt == null);
+    }
+  }
+  return { pendingCount, processingCount, unreadReplyCount };
+}
+
 function getQueueSummary(c: Context<StudentAiEnv>, deps: QueueDeps) {
   const { actor } = c.var;
   const nowIso = currentNowIso(deps);
-  const counts = aiQueueSummaryDataSchema.parse(queueCounts(readTaskRecords(deps, actor) ?? [], nowIso));
+  const { cognitiveStore, handle, formalAiTasks } = deps;
+  if (!cognitiveStore) {
+    return c.json({ ok: true, data: aiQueueSummaryDataSchema.parse({ pendingCount: 0, processingCount: 0, unreadReplyCount: 0 }) });
+  }
+  const owner = handle
+    ? handle.app.kernel.engine.getPrincipalOpaqueId(actor.namespaceId, actor.principalId)
+    : legacyOpaqueId.parse(actor.principalId);
+  if (!owner) {
+    return c.json({ ok: true, data: aiQueueSummaryDataSchema.parse({ pendingCount: 0, processingCount: 0, unreadReplyCount: 0 }) });
+  }
+  formalAiTasks?.reconcileExpiredLeases?.(actor);
+  const headers = cognitiveStore.listAiTaskQueueHeaders(actor.namespaceId, owner, 'ai_task_');
+  const counts = aiQueueSummaryDataSchema.parse(queueCountsFromHeaders(headers, nowIso));
   return c.json({ ok: true, data: counts });
 }
 

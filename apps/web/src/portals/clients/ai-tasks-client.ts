@@ -55,9 +55,11 @@ export function createAiTasksClient(
   function fetchStudentAiStatusApi(
     attemptId: string,
     questionId: string,
+    signal?: AbortSignal,
   ): Promise<AiStatusData> {
     return api.request(aiStatusDataSchema, "/api/student/ai/status", {
       query: { attemptId, questionId },
+      ...(signal !== undefined ? { signal } : {}),
     });
   }
   function createStudentAiTaskApi(
@@ -107,18 +109,21 @@ export function createAiTasksClient(
   }
   function listStudentAiTasksApi(
     query: Pick<AiTaskListQuery, "attemptId" | "questionId">,
+    signal?: AbortSignal,
   ): Promise<AiTaskListData> {
     return api.request(aiTaskListDataSchema, "/api/student/ai/tasks", {
       query: {
         attemptId: query.attemptId,
         questionId: query.questionId,
       },
+      ...(signal !== undefined ? { signal } : {}),
     });
   }
-  function fetchStudentAiTaskApi(taskId: string): Promise<AiTaskDetailData> {
+  function fetchStudentAiTaskApi(taskId: string, signal?: AbortSignal): Promise<AiTaskDetailData> {
     return api.request(
       aiTaskDetailDataSchema,
       `/api/student/ai/tasks/${encodeURIComponent(taskId)}`,
+      signal !== undefined ? { signal } : undefined,
     );
   }
   function openStudentAiReplyApi(taskId: string): Promise<AiTaskPublic> {

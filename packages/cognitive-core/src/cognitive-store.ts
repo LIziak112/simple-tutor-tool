@@ -39,6 +39,15 @@ CREATE TABLE IF NOT EXISTS chat_session_transcripts (
   PRIMARY KEY (namespace_id, learner_opaque_id, transcript_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_cst_created_id
+  ON chat_session_transcripts(created_at, transcript_id);
+
+CREATE INDEX IF NOT EXISTS idx_cst_transcript_id
+  ON chat_session_transcripts(transcript_id);
+
+CREATE INDEX IF NOT EXISTS idx_cst_ns_learner_created
+  ON chat_session_transcripts(namespace_id, learner_opaque_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS exploration_trails (
   trail_id TEXT NOT NULL,
   namespace_id TEXT NOT NULL,
@@ -414,6 +423,79 @@ export class SqliteCognitiveStore {
           recordId: parsedRow.data.transcript_id,
         });
       }
+    }
+    return out;
+  }
+
+  listAiTaskQueueHeaders(namespaceId: NamespaceId, learnerOpaqueId: ActorOpaqueId, prefix: string) {
+    const escaped = `${prefix.replace(/[\\%_]/g, '\\$&')}%`;
+    const rawRows = this.db
+      .prepare(
+        `SELECT
+           transcript_id AS transcriptId,
+           CASE WHEN json_valid(content_json) = 1 AND json_type(content_json) = 'object' THEN 1 ELSE 0 END AS isValidObject,
+           CASE WHEN json_valid(content_json) = 1 AND json_type(content_json) = 'object' THEN json_extract(content_json, '$.kind') ELSE NULL END AS kind,
+           CASE WHEN json_valid(content_json) = 1 AND json_type(content_json) = 'object' THEN json_extract(content_json, '$.task.status') ELSE NULL END AS taskStatus,
+           CASE WHEN json_valid(content_json) = 1 AND json_type(content_json) = 'object' THEN json_extract(content_json, '$.task.channel') ELSE NULL END AS taskChannel,
+           CASE WHEN json_valid(content_json) = 1 AND json_type(content_json) = 'object' THEN json_extract(content_json, '$.task.replyDeliveredAt') ELSE NULL END AS taskReplyDeliveredAt,
+           CASE WHEN json_valid(content_json) = 1 AND json_type(content_json) = 'object' THEN json_extract(content_json, '$.leaseExpiresAt') ELSE NULL END AS taskLeaseExpiresAt,
+           CASE WHEN json_valid(content_json) = 1 AND json_type(content_json) = 'object' THEN json_extract(content_json, '$.status') ELSE NULL END AS rootStatus,
+           CASE WHEN json_valid(content_json) = 1 AND json_type(content_json) = 'object' THEN json_extract(content_json, '$.replyDeliveredAt') ELSE NULL END AS rootReplyDeliveredAt,
+           CASE WHEN json_valid(content_json) = 1 AND json_type(content_json) = 'object' THEN json_extract(content_json, '$.openedAt') ELSE NULL END AS rootOpenedAt,
+           CASE
+             WHEN json_valid(content_json) = 1 AND json_type(content_json) = 'object' AND (
+               json_type(content_json, '$.prompt') IS NOT NULL OR
+               json_type(content_json, '$.resultText') IS NOT NULL
+             ) THEN 1
+             ELSE 0
+           END AS hasPrompt
+         FROM chat_session_transcripts
+         WHERE namespace_id = ? AND learner_opaque_id = ? AND transcript_id LIKE ? ESCAPE '\\'`,
+      )
+      .all(namespaceId, learnerOpaqueId, escaped) as Array<Record<string, unknown>>;
+
+    const asStrOrNull = (val: unknown): string | null => (typeof val === 'string' ? val : null);
+    const out: Array<{
+      readonly transcriptId: string; readonly kind: string | null; readonly taskStatus: string | null;
+      readonly taskChannel: string | null; readonly taskReplyDeliveredAt: string | null;
+      readonly taskLeaseExpiresAt: string | null; readonly rootStatus: string | null;
+      readonly rootReplyDeliveredAt: string | null; readonly rootOpenedAt: string | null; readonly hasPrompt: number;
+    }> = [];
+
+    for (const row of rawRows) {
+      const transcriptId = typeof row['transcriptId'] === 'string' ? row['transcriptId'] : null;
+      if (!transcriptId) {
+        warnCorruptCognitiveRow({
+          table: 'chat_session_transcripts',
+          reason: 'invalid_row',
+          namespaceId,
+          learnerOpaqueId,
+          recordId: '<unknown>',
+        });
+        continue;
+      }
+      if (row['isValidObject'] !== 1) {
+        warnCorruptCognitiveRow({
+          table: 'chat_session_transcripts',
+          reason: 'invalid_json',
+          namespaceId,
+          learnerOpaqueId,
+          recordId: transcriptId,
+        });
+        continue;
+      }
+      out.push({
+        transcriptId,
+        kind: asStrOrNull(row['kind']),
+        taskStatus: asStrOrNull(row['taskStatus']),
+        taskChannel: asStrOrNull(row['taskChannel']),
+        taskReplyDeliveredAt: asStrOrNull(row['taskReplyDeliveredAt']),
+        taskLeaseExpiresAt: asStrOrNull(row['taskLeaseExpiresAt']),
+        rootStatus: asStrOrNull(row['rootStatus']),
+        rootReplyDeliveredAt: asStrOrNull(row['rootReplyDeliveredAt']),
+        rootOpenedAt: asStrOrNull(row['rootOpenedAt']),
+        hasPrompt: row['hasPrompt'] === 1 ? 1 : 0,
+      });
     }
     return out;
   }

@@ -117,6 +117,7 @@ export interface AiTasksPorts {
   fetchStudentAiStatusApi(
     attemptId: string,
     questionId: string,
+    signal?: AbortSignal,
   ): Promise<AiStatusData>;
   createStudentAiTaskApi(request: AiTaskCreateRequest): Promise<AiTaskPublic>;
   fetchStudentAiAttemptReviewPreviewApi(
@@ -134,8 +135,9 @@ export interface AiTasksPorts {
   ): Promise<AiAttemptReviewTaskPublic>;
   listStudentAiTasksApi(
     query: Pick<AiTaskListQuery, "attemptId" | "questionId">,
+    signal?: AbortSignal,
   ): Promise<AiTaskListData>;
-  fetchStudentAiTaskApi(taskId: string): Promise<AiTaskDetailData>;
+  fetchStudentAiTaskApi(taskId: string, signal?: AbortSignal): Promise<AiTaskDetailData>;
   openStudentAiReplyApi(taskId: string): Promise<AiTaskPublic>;
 }
 

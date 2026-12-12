@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { Hono } from 'hono';
+import { selectiveApiGzip } from './api-compression.js';
 import { z } from 'zod';
 import { KERNEL_ID_PATTERN, type ActorContext, type Clock, type NamespaceId, type PrincipalId } from '@learning-kernel/core';
 import { sqliteFilePath, WriteQueueBusyError } from '@learning-kernel/runtime';
@@ -277,6 +278,8 @@ export function createOwnClassV3Server(options: CreateV3ServerOptions) {
       isHttps: isHttpsRequest(c.req.raw, trustedPeer),
     });
   };
+
+  app.use('/api/*', selectiveApiGzip);
 
   app.use('*', async (c, next) => {
     const trace = getOrInitRequestTrace(c.req.raw, () => clock.monotonicMs());
