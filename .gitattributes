@@ -1,4 +1,6 @@
 # Enforce consistent LF line endings across kernel sources, specs, and gate scripts.
+/packages/kernel-core/src/contracts-primitives.ts text eol=lf
+/packages/kernel-core/src/contracts-ledger.ts text eol=lf
 /packages/kernel-core/src/contracts.ts text eol=lf
 /packages/kernel-core/src/jcs.ts text eol=lf
 /packages/kernel-core/src/spec-compiler.ts text eol=lf

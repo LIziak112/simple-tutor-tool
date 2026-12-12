@@ -146,6 +146,8 @@ test('Check 1: Retired LOCKED_MANIFEST.sha256 byte-lock stays absent while behav
   for (const requiredGate of ['npm run gate:purity', 'npm run gate:deps', 'npm run lint:file-size', 'npm run typecheck']) {
     assert.ok(String(pkg.scripts?.['gate:all'] ?? '').includes(requiredGate), `gate:all must include ${requiredGate}`);
   }
+  const sizeBaseline = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'scripts/file-size-baseline.json'), 'utf8'));
+  assert.deepEqual(sizeBaseline, {}, 'scripts/file-size-baseline.json must hold zero >1000-line exemptions');
 });
 
 test('Check 2: .gitignore excludes node_modules/, dist/, .vitest/, and __pycache__/ caches from Git status', () => {
