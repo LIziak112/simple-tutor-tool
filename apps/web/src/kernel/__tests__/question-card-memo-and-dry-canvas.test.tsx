@@ -289,6 +289,10 @@ describe('Unit 4: KernelQuestionNodeCard re-render isolation & zero-stale-closur
     const effectivePlacement = buildToolPlacement(undefined, registeredToolIds);
     const allScopeKeys = ['q_1', 'q_2'] as const;
     const changeScalarDraft = vi.fn();
+    const onSelectNode = vi.fn();
+    const onSaveOrderingReview = vi.fn(async () => {});
+    const onSubmitOrAmendNode = vi.fn(async () => {});
+    const onRequestHint = vi.fn(async () => {});
     const submittedEvidence: KernelWorkspaceSharedProps['submittedEvidence'] = { evidence: new Map(), error: false };
     const scratchFlushers = { current: new Map<string, () => Promise<boolean>>() };
     const emptySet = new Set<string>();
@@ -311,7 +315,7 @@ describe('Unit 4: KernelQuestionNodeCard re-render isolation & zero-stale-closur
         publicItems,
         client,
         focusedNodeId: 'q_2' as NodeIdBrand,
-        onSelectNode: () => {},
+        onSelectNode,
         toolController,
         effectivePlacement,
         companionDrafts: {},
@@ -350,9 +354,9 @@ describe('Unit 4: KernelQuestionNodeCard re-render isolation & zero-stale-closur
         submittedEvidence,
         orderingMap: undefined,
         reviewMap: undefined,
-        onSaveOrderingReview: async () => {},
-        onSubmitOrAmendNode: async () => {},
-        onRequestHint: async () => {},
+        onSaveOrderingReview,
+        onSubmitOrAmendNode,
+        onRequestHint,
       };
     }
 
@@ -558,5 +562,139 @@ describe('Unit 4: Shared active-only DryCanvasCache (zero idle offscreen Retina 
     cache2.dispose();
     expect(sharedScratch.width).toBe(0);
     expect(sharedScratch.height).toBe(0);
+  });
+
+  it('always invokes live onCommandComplete, accountId, and baseUrl after parent rerenders despite KernelQuestionNodeCard memoization', async () => {
+    updateWorkspacePracticePreference({ autoNextOnChoice: false });
+    bindPracticePreferenceAccount('acc_initial');
+    const { spec, publicItems, view } = buildTwoChoiceFixture('list');
+
+    const putUrls: string[] = [];
+    const origFetch = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (init?.method === 'PUT' && url.includes('/review-facts/')) {
+        putUrls.push(url);
+        return new Response(JSON.stringify({ ok: true, data: {} }), { status: 200 });
+      }
+      if (url.includes('/review-facts')) {
+        return new Response(JSON.stringify({ ok: true, data: { questions: [] } }), { status: 200 });
+      }
+      return origFetch(input, init);
+    });
+
+    const client = new OwnClassKernelClient({
+      baseUrl: 'http://localhost',
+      fetchImpl: async () => Response.json({ ok: true, data: null }),
+    });
+    vi.spyOn(client, 'executeCommand').mockResolvedValue({
+      ok: true,
+      value: {
+        view: {
+          ...view,
+          projectionVersion: {
+            restoreIncarnation: 1,
+            runSeq: 2,
+            policyRevision: 1,
+            deadlineRevision: 1,
+            authContextEpoch: 1,
+          },
+        },
+      } as never,
+    });
+
+    const completeCalls: string[] = [];
+    const { rerender } = render(
+      <MemoryRouter initialEntries={[`/s/runs/${RUN_ID}?layout=list`]}>
+        <TestPortalProvider>
+          <KernelAttemptWorkspace
+            runId={RUN_ID}
+            spec={spec}
+            publicItems={publicItems}
+            client={client}
+            initialView={view}
+            baseUrl="http://old-host"
+            feedbackMode="per_question"
+            onCommandComplete={() => completeCalls.push('complete_v1')}
+          />
+        </TestPortalProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('第一题题干')).toBeInTheDocument();
+
+    act(() => {
+      bindPracticePreferenceAccount('acc_switched');
+    });
+    rerender(
+      <MemoryRouter initialEntries={[`/s/runs/${RUN_ID}?layout=list`]}>
+        <TestPortalProvider>
+          <KernelAttemptWorkspace
+            runId={RUN_ID}
+            spec={spec}
+            publicItems={publicItems}
+            client={client}
+            initialView={view}
+            baseUrl="http://new-host"
+            feedbackMode="per_question"
+            onCommandComplete={() => completeCalls.push('complete_v2')}
+          />
+        </TestPortalProvider>
+      </MemoryRouter>,
+    );
+
+    const q1Card = document.getElementById('node-q_1')!;
+    fireEvent.click(within(q1Card).getByRole('button', { name: /给我一点提示/ }));
+    await waitFor(() => expect(completeCalls).toEqual(['complete_v2']));
+
+    act(() => {
+      bindPracticePreferenceAccount('acc_v3');
+    });
+    rerender(
+      <MemoryRouter initialEntries={[`/s/runs/${RUN_ID}?layout=list`]}>
+        <TestPortalProvider>
+          <KernelAttemptWorkspace
+            runId={RUN_ID}
+            spec={spec}
+            publicItems={publicItems}
+            client={client}
+            initialView={view}
+            baseUrl="http://v3-host"
+            feedbackMode="per_question"
+            onCommandComplete={() => completeCalls.push('complete_v3')}
+          />
+        </TestPortalProvider>
+      </MemoryRouter>,
+    );
+
+    const moreBtn = within(q1Card).getByRole('button', { name: '第 1 题更多' });
+    fireEvent.keyDown(moreBtn, { key: 'Enter' });
+    fireEvent.click(await screen.findByText('标记待检查'));
+    const flaggedStorageKeys = Object.keys(window.localStorage).filter((k) =>
+      k.startsWith('ownclass:attempt-flagged:'),
+    );
+    expect(flaggedStorageKeys.some((k) => k.includes('acc_v3'))).toBe(true);
+
+    rerender(
+      <MemoryRouter initialEntries={[`/s/runs/${RUN_ID}?layout=list`]}>
+        <TestPortalProvider>
+          <KernelAttemptWorkspace
+            runId={RUN_ID}
+            spec={spec}
+            publicItems={publicItems}
+            client={client}
+            initialView={view}
+            baseUrl="http://v4-host"
+            feedbackMode="per_question"
+            onCommandComplete={() => completeCalls.push('complete_v4')}
+          />
+        </TestPortalProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.keyDown(moreBtn, { key: 'Enter' });
+    fireEvent.click(await screen.findByText('标记不会（进错题本）'));
+    await waitFor(() => expect(putUrls).toHaveLength(1));
+    expect(putUrls[0]).toContain('http://v4-host');
   });
 });

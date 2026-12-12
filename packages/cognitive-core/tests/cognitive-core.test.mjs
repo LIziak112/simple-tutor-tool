@@ -549,6 +549,7 @@ test('listAiTaskQueueHeaders skips malformed JSON and non-object rows without th
   const headers = store.listAiTaskQueueHeaders('ns_q', 'opq_1', 'ai_task_');
   assert.equal(headers.length, 1);
   assert.equal(headers[0].transcriptId, 'ai_task_ok');
-  assert.equal(headers[0].taskStatus, 'queued');
+  assert.equal(JSON.parse(headers[0].taskJson).status, 'queued');
+  assert.equal(headers[0].claimedMcpRecordJson, null);
   assert.equal(warnings.filter((w) => w.includes('cognitive_store_deserialization_failed')).length, 2);
 });

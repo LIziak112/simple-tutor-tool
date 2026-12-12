@@ -342,17 +342,32 @@ async function resolveStudentAiTaskOrigins(
   return origins;
 }
 
-const PENDING_STATUSES: ReadonlySet<string> = new Set(AI_TASK_QUEUE_BUCKETS.pending);
-const PROCESSING_STATUSES: ReadonlySet<string> = new Set(AI_TASK_QUEUE_BUCKETS.processing);
-const FORMAL_ROOT_STATUSES: ReadonlySet<string> = new Set([
-  ...AI_TASK_QUEUE_BUCKETS.pending,
-  ...AI_TASK_QUEUE_BUCKETS.processing,
-  'replied',
-  'closed',
-  'failed',
-  'cancelled',
-  'expired',
-]);
+function safeJsonParseObject(raw: string | null): unknown {
+  if (raw === null) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function resolveFormalTaskFromQueueHeader(
+  h: ReturnType<NonNullable<QueueDeps['cognitiveStore']>['listAiTaskQueueHeaders']>[number],
+  nowIso: string,
+): AiTaskPublic | null {
+  if (h.claimedMcpRecordJson !== null) {
+    return formalTask(safeJsonParseObject(h.claimedMcpRecordJson), nowIso);
+  }
+  if (h.taskJson !== null) {
+    const parsedTask = aiTaskPublicSchema.safeParse(safeJsonParseObject(h.taskJson));
+    if (parsedTask.success) return parsedTask.data;
+  }
+  if (h.rootTaskJson !== null) {
+    const parsedRoot = aiTaskPublicSchema.safeParse(safeJsonParseObject(h.rootTaskJson));
+    if (parsedRoot.success) return parsedRoot.data;
+  }
+  return null;
+}
 
 function queueCountsFromHeaders(
   headers: ReturnType<NonNullable<QueueDeps['cognitiveStore']>['listAiTaskQueueHeaders']>,
@@ -361,35 +376,28 @@ function queueCountsFromHeaders(
   let pendingCount = 0;
   let processingCount = 0;
   let unreadReplyCount = 0;
-  const nowMs = Date.parse(nowIso);
   for (const h of headers) {
-    if (h.taskStatus !== null) {
-      let status = h.taskStatus;
-      if (
-        h.kind === 'formal_ai_task_v1' &&
-        h.taskChannel === 'mcp' &&
-        status === 'claimed' &&
-        h.taskLeaseExpiresAt !== null &&
-        Date.parse(h.taskLeaseExpiresAt) <= nowMs
-      ) {
-        status = 'queued';
-      }
-      pendingCount += Number(PENDING_STATUSES.has(status));
-      processingCount += Number(PROCESSING_STATUSES.has(status));
-      unreadReplyCount += Number(status === 'replied' && h.taskReplyDeliveredAt === null);
+    const formal = resolveFormalTaskFromQueueHeader(h, nowIso);
+    if (formal !== null) {
+      pendingCount += Number(AI_TASK_QUEUE_BUCKETS.pending.includes(formal.status));
+      processingCount += Number(AI_TASK_QUEUE_BUCKETS.processing.includes(formal.status));
+      unreadReplyCount += Number(formal.status === 'replied' && formal.replyDeliveredAt === null);
       continue;
     }
-    if (h.rootStatus !== null && h.hasPrompt === 0 && FORMAL_ROOT_STATUSES.has(h.rootStatus)) {
-      pendingCount += Number(PENDING_STATUSES.has(h.rootStatus));
-      processingCount += Number(PROCESSING_STATUSES.has(h.rootStatus));
-      unreadReplyCount += Number(h.rootStatus === 'replied' && h.rootReplyDeliveredAt === null);
-      continue;
+    if (h.companionStatus === null) continue;
+    const candidateCompanion: Record<string, unknown> = { status: h.companionStatus };
+    if (h.companionOpenedAtType === 'null') {
+      candidateCompanion.openedAt = null;
+    } else if (h.companionOpenedAtType === 'text') {
+      candidateCompanion.openedAt = h.companionOpenedAt;
+    } else if (h.companionOpenedAtType !== null) {
+      candidateCompanion.openedAt = 0;
     }
-    if (h.rootStatus === 'queued' || h.rootStatus === 'running' || h.rootStatus === 'completed' || h.rootStatus === 'failed') {
-      pendingCount += Number(h.rootStatus === 'queued');
-      processingCount += Number(h.rootStatus === 'running');
-      unreadReplyCount += Number(h.rootStatus === 'completed' && h.rootOpenedAt == null);
-    }
+    const companion = companionAiTaskSummaryRecordSchema.safeParse(candidateCompanion);
+    if (!companion.success) continue;
+    pendingCount += Number(companion.data.status === 'queued');
+    processingCount += Number(companion.data.status === 'running');
+    unreadReplyCount += Number(companion.data.status === 'completed' && companion.data.openedAt == null);
   }
   return { pendingCount, processingCount, unreadReplyCount };
 }

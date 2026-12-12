@@ -103,4 +103,32 @@ describe('dsl-cache', () => {
     assert.equal(extractFrontmatterFast('# 无 frontmatter 标题\n正文'), undefined);
     assert.equal(sliceFrontmatterBlock('---\nkind: practice\n未闭合'), null);
   });
+
+  it('cachedLintDocument 严格区分 enabledCapabilities: undefined（全开）与 []（全禁用）', () => {
+    const lectureWithSteps = `---
+kind: lecture
+title: 导数逐步推导
+---
+
+# 第一讲 导数定义
+
+:::steps
+1. 先求增量 $\\Delta y$
+2. 再取极限 $\\lim_{\\Delta x \\to 0} \\frac{\\Delta y}{\\Delta x}$
+:::
+`;
+    const expectedDefault = lintDocument(lectureWithSteps).issues.map((i) => i.code);
+    const expectedAllDisabled = lintDocument(lectureWithSteps, { enabledCapabilities: [] }).issues.map((i) => i.code);
+
+    const warmDefault = cachedLintDocument(lectureWithSteps);
+    const afterDefaultAllDisabled = cachedLintDocument(lectureWithSteps, { enabledCapabilities: [] });
+    assert.deepEqual(warmDefault.issues.map((i) => i.code), expectedDefault);
+    assert.deepEqual(afterDefaultAllDisabled.issues.map((i) => i.code), expectedAllDisabled);
+
+    clearDslCachesForTest();
+    const warmDisabled = cachedLintDocument(lectureWithSteps, { enabledCapabilities: [] });
+    const afterDisabledDefault = cachedLintDocument(lectureWithSteps);
+    assert.deepEqual(warmDisabled.issues.map((i) => i.code), expectedAllDisabled);
+    assert.deepEqual(afterDisabledDefault.issues.map((i) => i.code), expectedDefault);
+  });
 });

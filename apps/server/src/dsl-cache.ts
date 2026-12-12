@@ -83,9 +83,10 @@ function parseOptionsKey(md: string, options?: ParseOptions): string {
 
 function lintOptionsKey(md: string, options?: LintOptions): string {
   if (!options) return '';
-  const caps = options.enabledCapabilities
-    ? [...options.enabledCapabilities].sort().join(',')
-    : '';
+  const caps =
+    options.enabledCapabilities === undefined
+      ? ''
+      : `[${[...options.enabledCapabilities].sort().join(',')}]`;
   const base = parseOptionsKey(md, options);
   if (!base && !caps) return '';
   return `${base}\0${caps}`;

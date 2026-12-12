@@ -8,7 +8,7 @@ import type {
 } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import { parseFrozenKernelInkDraft, parseKernelInkDraftString } from '@tutor/contract';
-import { type MutableRefObject, useEffect, useRef, useState } from 'react';
+import { type MutableRefObject, useCallback, useEffect, useRef, useState } from 'react';
 import { UI_COPY } from '@/lib/copy';
 import { HostProjectionGate, makeHostProjectionContext } from './host-projection-gate.js';
 import { type KernelInkDoc, serializeKernelInkDoc } from './KernelInkPad.js';
@@ -476,18 +476,19 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
     }
   };
 
-  const saveOrderingReview = async (nodeId: NodeId, target: Extract<VerdictTarget, { scope: 'slot' }>, revision: number, outcome: 'correct' | 'incorrect') => {
+  const saveOrderingReview = useCallback(async (nodeId: NodeId, target: Extract<VerdictTarget, { scope: 'slot' }>, revision: number, outcome: 'correct' | 'incorrect') => {
+    const cur = latestParamsRef.current;
     const key = `ordering-self:${nodeId}`;
-    if (!canRecordNodeVerdict(p.projection.latestViewRef.current ?? p.projection.view, nodeId) || inFlightLocksRef.current.has(key)) return;
+    if (!canRecordNodeVerdict(cur.projection.latestViewRef.current ?? cur.projection.view, nodeId) || inFlightLocksRef.current.has(key)) return;
     inFlightLocksRef.current.add(key); addPending(key); setErrorMsg(null);
     await trackWork((async () => {
-      try { await executeOrderingReviewFlow(p.runId, target, revision, outcome, [key, target.deliveryId, revision, outcome].join(':'), pendingOpIds, p.client, mounted, p.projection, p.onCommandComplete, setReviewUpdate, setErrorMsg); }
+      try { await executeOrderingReviewFlow(cur.runId, target, revision, outcome, [key, target.deliveryId, revision, outcome].join(':'), pendingOpIds, cur.client, mounted, cur.projection, latestParamsRef.current.onCommandComplete, setReviewUpdate, setErrorMsg); }
       catch { if (mounted.current) setErrorMsg('自评回执读取失败，请重试。'); }
       finally { inFlightLocksRef.current.delete(key); if (mounted.current) removePending(key); }
     })());
-  };
+  }, []);
 
-  const submitOrAmendNodeStrict = async (nodeSpec: SpecNode): Promise<boolean> => {
+  const submitOrAmendNodeStrict = useCallback(async (nodeSpec: SpecNode): Promise<boolean> => {
     const cur = latestParamsRef.current;
     const nodeId = nodeSpec.nodeId;
     const lockKey = `submit:${nodeId}`;
@@ -502,7 +503,7 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
           runId: cur.runId, nodeId, localScope: cur.localScope,
           journalKey: draftStorageKey(cur.localScope, 'submission', nodeId),
           client: cur.client, mounted, acceptServerProjection: cur.projection.acceptServerProjection,
-          onCommandComplete: cur.onCommandComplete, setErrorMsg, drafts: cur.drafts, scratchFlushers, telemetry: cur.telemetry,
+          onCommandComplete: () => latestParamsRef.current.onCommandComplete?.(), setErrorMsg, drafts: cur.drafts, scratchFlushers, telemetry: cur.telemetry,
         };
         return await runNodeSubmissionFlow(ctx, nodeSpec, target.nodeView, target.view.deadlinePassed, target.canAmend, cur.publicItems);
       } catch (err) {
@@ -513,23 +514,24 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
         if (mounted.current) removePending(lockKey);
       }
     })());
-  };
+  }, []);
 
-  const handleSubmitOrAmendNode = async (nodeSpec: SpecNode) => {
+  const handleSubmitOrAmendNode = useCallback(async (nodeSpec: SpecNode) => {
     await submitOrAmendNodeStrict(nodeSpec);
-  };
+  }, [submitOrAmendNodeStrict]);
 
-  const handleRequestHint = async (nodeId: NodeId) => {
+  const handleRequestHint = useCallback(async (nodeId: NodeId) => {
+    const cur = latestParamsRef.current;
     const lockKey = `hint:${nodeId}`;
-    if (p.readOnly || inFlightLocksRef.current.has(lockKey)) return;
-    const capturedRunId = p.runId;
+    if (cur.readOnly || inFlightLocksRef.current.has(lockKey)) return;
+    const capturedRunId = cur.runId;
     inFlightLocksRef.current.add(lockKey); addPending(lockKey);
     await trackWork((async () => {
-      try { await executeHintRequestFlow(capturedRunId, nodeId, lockKey, pendingOpIds, activeRunIdRef, p.client, p.projection, p.onCommandComplete, setErrorMsg); }
+      try { await executeHintRequestFlow(capturedRunId, nodeId, lockKey, pendingOpIds, activeRunIdRef, cur.client, cur.projection, () => latestParamsRef.current.onCommandComplete?.(), setErrorMsg); }
       catch (err) { if (activeRunIdRef.current === capturedRunId) setErrorMsg(err instanceof Error ? err.message : '获取提示异常。'); }
       finally { inFlightLocksRef.current.delete(lockKey); if (activeRunIdRef.current === capturedRunId) removePending(lockKey); }
     })());
-  };
+  }, []);
 
   return {
     reviewUpdate, errorMsg, setErrorMsg, pendingKeys, scratchFlushers,

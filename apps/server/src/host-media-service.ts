@@ -469,17 +469,20 @@ export function mountHostMediaRoutes(deps: {
     }
     const opened = await media.openMediaStream(filename);
     if (!opened) return c.notFound();
+    const headers = {
+      'Content-Type': opened.contentType,
+      'Content-Length': String(opened.size),
+      'Cache-Control': 'private, max-age=31536000, immutable',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "sandbox; default-src 'none'",
+    };
+    if (c.req.method === 'HEAD') {
+      await opened.handle.close();
+      return new Response(null, { status: 200, headers });
+    }
     const stream = Readable.toWeb(
       opened.handle.createReadStream({ autoClose: true }),
     ) as ReadableStream<Uint8Array>;
-    return new Response(stream, {
-      headers: {
-        'Content-Type': opened.contentType,
-        'Content-Length': String(opened.size),
-        'Cache-Control': 'private, max-age=31536000, immutable',
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': "sandbox; default-src 'none'",
-      },
-    });
+    return new Response(stream, { headers });
   });
 }

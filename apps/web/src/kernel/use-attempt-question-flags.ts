@@ -80,6 +80,8 @@ export function useAttemptQuestionFlags({
   const [unsure, setUnsure] = useState<ReadonlySet<string>>(() => new Set());
   const unsureRef = useRef<ReadonlySet<string>>(unsure);
   unsureRef.current = unsure;
+  const latestParamsRef = useRef({ flaggedKey, baseUrl, enabled, resolvedAttemptId });
+  latestParamsRef.current = { flaggedKey, baseUrl, enabled, resolvedAttemptId };
   const touchedUnsureNodesRef = useRef<Set<string>>(new Set());
   const mutationSeqRef = useRef<Map<string, number>>(new Map());
   const mountedRef = useRef(true);
@@ -148,67 +150,64 @@ export function useAttemptQuestionFlags({
     return () => ac.abort();
   }, [baseUrl, enabled, resolvedAttemptId]);
 
-  const toggleFlagged = useCallback(
-    (nodeId: string) => {
-      if (!nodeId) return;
-      setFlagged((prev) => {
-        const next = new Set(prev);
-        if (next.has(nodeId)) next.delete(nodeId);
-        else next.add(nodeId);
-        writeStoredFlaggedSet(flaggedKey, next);
-        return next;
-      });
-    },
-    [flaggedKey],
-  );
+  const toggleFlagged = useCallback((nodeId: string) => {
+    if (!nodeId) return;
+    const currentFlaggedKey = latestParamsRef.current.flaggedKey;
+    setFlagged((prev) => {
+      const next = new Set(prev);
+      if (next.has(nodeId)) next.delete(nodeId);
+      else next.add(nodeId);
+      writeStoredFlaggedSet(currentFlaggedKey, next);
+      return next;
+    });
+  }, []);
 
-  const toggleUnsure = useCallback(
-    (nodeId: string) => {
-      if (!nodeId || !enabled) return;
-      const wasUnsure = unsureRef.current.has(nodeId);
-      const nextIsUnsure = !wasUnsure;
-      touchedUnsureNodesRef.current.add(nodeId);
-      const seq = (mutationSeqRef.current.get(nodeId) ?? 0) + 1;
-      mutationSeqRef.current.set(nodeId, seq);
+  const toggleUnsure = useCallback((nodeId: string) => {
+    const { baseUrl: curBaseUrl, enabled: curEnabled, resolvedAttemptId: curAttemptId } =
+      latestParamsRef.current;
+    if (!nodeId || !curEnabled) return;
+    const wasUnsure = unsureRef.current.has(nodeId);
+    const nextIsUnsure = !wasUnsure;
+    touchedUnsureNodesRef.current.add(nodeId);
+    const seq = (mutationSeqRef.current.get(nodeId) ?? 0) + 1;
+    mutationSeqRef.current.set(nodeId, seq);
 
-      setUnsure((prev) => {
-        const next = new Set(prev);
-        if (nextIsUnsure) next.add(nodeId);
-        else next.delete(nodeId);
-        return next;
-      });
+    setUnsure((prev) => {
+      const next = new Set(prev);
+      if (nextIsUnsure) next.add(nodeId);
+      else next.delete(nodeId);
+      return next;
+    });
 
-      const url = `${baseUrl}/api/student/attempts/${encodeURIComponent(resolvedAttemptId)}/review-facts/${encodeURIComponent(nodeId)}`;
-      void (async () => {
-        try {
-          const res = await fetch(url, {
-            method: 'PUT',
-            credentials: 'include',
-            headers: {
-              'x-portal': 'student',
-              'content-type': 'application/json',
-            },
-            body: JSON.stringify({
-              kind: 'flag',
-              flag: nextIsUnsure ? 'unsure' : null,
-            }),
+    const url = `${curBaseUrl}/api/student/attempts/${encodeURIComponent(curAttemptId)}/review-facts/${encodeURIComponent(nodeId)}`;
+    void (async () => {
+      try {
+        const res = await fetch(url, {
+          method: 'PUT',
+          credentials: 'include',
+          headers: {
+            'x-portal': 'student',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            kind: 'flag',
+            flag: nextIsUnsure ? 'unsure' : null,
+          }),
+        });
+        if (!mountedRef.current || mutationSeqRef.current.get(nodeId) !== seq) return;
+        if (res.status === 401 || res.status === 403 || res.status === 409) {
+          setUnsure((prev) => {
+            const reverted = new Set(prev);
+            if (wasUnsure) reverted.add(nodeId);
+            else reverted.delete(nodeId);
+            return reverted;
           });
-          if (!mountedRef.current || mutationSeqRef.current.get(nodeId) !== seq) return;
-          if (res.status === 401 || res.status === 403 || res.status === 409) {
-            setUnsure((prev) => {
-              const reverted = new Set(prev);
-              if (wasUnsure) reverted.add(nodeId);
-              else reverted.delete(nodeId);
-              return reverted;
-            });
-          }
-        } catch {
-          /* 离线或纯内核沙箱下保留本轮乐观标记 */
         }
-      })();
-    },
-    [baseUrl, enabled, resolvedAttemptId],
-  );
+      } catch {
+        /* 离线或纯内核沙箱下保留本轮乐观标记 */
+      }
+    })();
+  }, []);
 
   return { flagged, unsure, toggleFlagged, toggleUnsure };
 }

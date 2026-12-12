@@ -75,6 +75,9 @@ describe("@tutor/contract/lite（零 Zod 单一真相源轻量入口）", () => 
       "",
       "a",
       "李",
+      "𠮷",
+      "𠮷".repeat(17),
+      "𠮷".repeat(33),
       "李明",
       "teacher_01-A",
       "x".repeat(32),
@@ -162,6 +165,13 @@ describe("@tutor/contract/lite（零 Zod 单一真相源轻量入口）", () => 
       { version: 1, keyboardShortcuts: true, feedback: null },
       { version: 1, keyboardShortcuts: true, unknownKey: 1 },
       { version: 1, keyboardShortcuts: true, autoNextOnChoice: true },
+      Object.create(
+        { secretExtra: 123 },
+        {
+          version: { value: 1, enumerable: true },
+          keyboardShortcuts: { value: true, enumerable: true },
+        },
+      ),
     ];
     for (const sample of invalidSamples) {
       const zodRes = studentPracticePreferenceSchema.safeParse(sample);

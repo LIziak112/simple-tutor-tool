@@ -22,14 +22,19 @@ export const TEACHER_LOGIN_NAME_RE_MSG =
 
 /**
  * 与 `teacherLoginNameSchema` 严格等价的零 Zod 登录名校验：
+ * 按 Unicode 码点计数（对齐 Zod v4 `.min()`/`.max()` 在非 BMP 汉字上的长度语义），
  * 合法返回 `null`，非法返回首条中文错误提示。
  */
 export function validateTeacherLoginName(loginName: string): string | null {
-  if (loginName.length < TEACHER_LOGIN_NAME_MIN) {
-    return TEACHER_LOGIN_NAME_MIN_MSG;
+  let codePointCount = 0;
+  for (const _ch of loginName) {
+    codePointCount += 1;
+    if (codePointCount > TEACHER_LOGIN_NAME_MAX) {
+      return TEACHER_LOGIN_NAME_MAX_MSG;
+    }
   }
-  if (loginName.length > TEACHER_LOGIN_NAME_MAX) {
-    return TEACHER_LOGIN_NAME_MAX_MSG;
+  if (codePointCount < TEACHER_LOGIN_NAME_MIN) {
+    return TEACHER_LOGIN_NAME_MIN_MSG;
   }
   if (!TEACHER_LOGIN_NAME_RE.test(loginName)) {
     return TEACHER_LOGIN_NAME_RE_MSG;
@@ -82,7 +87,8 @@ const ALLOWED_PRACTICE_PREF_KEYS = new Set([
 
 /**
  * 与 `studentPracticePreferenceSchema`（strict v1）严格等价的零 Zod 校验解析器：
- * 拒绝任何未知键、非布尔 `keyboardShortcuts`、非 `1` 版本号或非法枚举值。
+ * 拒绝任何未知键（含原型链可枚举键，对齐 Zod v4 `.strict()`）、非布尔 `keyboardShortcuts`、
+ * 非 `1` 版本号或非法枚举值。
  */
 export function parseStrictPracticePreferenceV1(
   input: unknown,
@@ -91,7 +97,7 @@ export function parseStrictPracticePreferenceV1(
     throw new Error("Invalid practice preference payload");
   }
   const rec = input as Record<string, unknown>;
-  for (const key of Object.keys(rec)) {
+  for (const key in rec) {
     if (!ALLOWED_PRACTICE_PREF_KEYS.has(key)) {
       throw new Error(`Unknown preference key: ${key}`);
     }

@@ -491,6 +491,10 @@ function areQuestionNodeCardPropsEqual(
     ps.submittedEvidence.error !== ns.submittedEvidence.error ||
     ps.orderingMap?.[nid] !== ns.orderingMap?.[nid] ||
     ps.reviewMap?.[nid] !== ns.reviewMap?.[nid] ||
+    ps.onSelectNode !== ns.onSelectNode ||
+    ps.onSaveOrderingReview !== ns.onSaveOrderingReview ||
+    ps.onSubmitOrAmendNode !== ns.onSubmitOrAmendNode ||
+    ps.onRequestHint !== ns.onRequestHint ||
     ps.drafts.changeScalarDraft !== ns.drafts.changeScalarDraft ||
     (ps.drafts.draftReceipt === 'loading') !== (ns.drafts.draftReceipt === 'loading') ||
     ps.drafts.cloudDrafts.bannerDigestByNode?.[nid] !== ns.drafts.cloudDrafts.bannerDigestByNode?.[nid] ||
