@@ -2,7 +2,8 @@
  * OwnClass Semantic Paper-Ink Theme Tokens (Light / Warm Paper / Dark)
  * - 全量通过 WCAG 2.1 AA 正文对比度（>= 4.5:1）与 WCAG 1.4.11 交互控件描边对比度（>= 3.0:1）sRGB 实测；
  * - 日光/暖纸/深夜统一采用外壳（`--shell-surface`）托起纯净主画布（`--canvas-surface`），配合 `--surface-sunken` 与唯一焦点面 `--focal-surface`；
- * - `--paper-surface` 在三套主题下恒为高可读浅色纸底（深夜严格锁定 `#f1efe9`），杜绝深色主题手写墨水隐身。
+ * - `--paper-surface` 在三套主题下恒为高可读浅色纸底（深夜严格锁定 `#f1efe9`），杜绝深色主题手写墨水隐身；
+ * - 统一单一品牌色体系（`--brand*`）、教师红笔批改色（`--grade-red-*`）与 6 学科协调语义色（`--subj-*`）。
  */
 
 :root,
@@ -20,8 +21,49 @@
   --brand: #3b5bdb;
   --brand-soft: rgba(59, 91, 219, 0.1);
   --brand-text: #2f49b5;
+  --brand-border: rgba(59, 91, 219, 0.26);
+  --brand-fg: #ffffff;
   --surface-hover: rgba(22, 22, 21, 0.048);
   --paper-surface: #ffffff;
+
+  --grade-red: #b5342b;
+  --grade-red-soft: rgba(181, 52, 43, 0.1);
+  --grade-red-border: rgba(181, 52, 43, 0.28);
+
+  --subj-math-fg: #25537d;
+  --subj-math-bg: #ebf2f8;
+  --subj-math-dot: #2d679b;
+  --subj-math-border: rgba(37, 83, 125, 0.24);
+
+  --subj-physics-fg: #524396;
+  --subj-physics-bg: #efedf9;
+  --subj-physics-dot: #6554b3;
+  --subj-physics-border: rgba(82, 67, 150, 0.24);
+
+  --subj-chem-fg: #1c665e;
+  --subj-chem-bg: #e6f4f1;
+  --subj-chem-dot: #238278;
+  --subj-chem-border: rgba(28, 102, 94, 0.24);
+
+  --subj-english-fg: #965712;
+  --subj-english-bg: #fbf2e4;
+  --subj-english-dot: #b86d1a;
+  --subj-english-border: rgba(150, 87, 18, 0.24);
+
+  --subj-bio-fg: #366828;
+  --subj-bio-bg: #ecf4e8;
+  --subj-bio-dot: #468435;
+  --subj-bio-border: rgba(54, 104, 40, 0.24);
+
+  --subj-history-fg: #9b3a42;
+  --subj-history-bg: #faecee;
+  --subj-history-dot: #ba4a54;
+  --subj-history-border: rgba(155, 58, 66, 0.24);
+
+  --subj-neutral-fg: #4a4945;
+  --subj-neutral-bg: #f3f2ef;
+  --subj-neutral-dot: #63615b;
+  --subj-neutral-border: rgba(22, 22, 21, 0.16);
 
   --inverse-float: #1c1c1a;
   --inverse-float-fg: #f9f9f8;
@@ -103,8 +145,49 @@
   --brand: #364fc7;
   --brand-soft: rgba(54, 79, 199, 0.11);
   --brand-text: #2b40a1;
+  --brand-border: rgba(54, 79, 199, 0.28);
+  --brand-fg: #fcf9f3;
   --surface-hover: rgba(42, 34, 27, 0.055);
   --paper-surface: #fcf9f3;
+
+  --grade-red: #9e2d26;
+  --grade-red-soft: rgba(158, 45, 38, 0.11);
+  --grade-red-border: rgba(158, 45, 38, 0.28);
+
+  --subj-math-fg: #214c73;
+  --subj-math-bg: #e7eef4;
+  --subj-math-dot: #2b608f;
+  --subj-math-border: rgba(33, 76, 115, 0.24);
+
+  --subj-physics-fg: #4b3d8a;
+  --subj-physics-bg: #ebe7f5;
+  --subj-physics-dot: #5e4ea8;
+  --subj-physics-border: rgba(75, 61, 138, 0.24);
+
+  --subj-chem-fg: #195d55;
+  --subj-chem-bg: #e2efec;
+  --subj-chem-dot: #21766c;
+  --subj-chem-border: rgba(25, 93, 85, 0.24);
+
+  --subj-english-fg: #874e0f;
+  --subj-english-bg: #f5ead8;
+  --subj-english-dot: #a86217;
+  --subj-english-border: rgba(135, 78, 15, 0.24);
+
+  --subj-bio-fg: #305e24;
+  --subj-bio-bg: #e6efe2;
+  --subj-bio-dot: #3f7830;
+  --subj-bio-border: rgba(48, 94, 36, 0.24);
+
+  --subj-history-fg: #8e343c;
+  --subj-history-bg: #f5e5e7;
+  --subj-history-dot: #ad444d;
+  --subj-history-border: rgba(142, 52, 60, 0.24);
+
+  --subj-neutral-fg: #4e4439;
+  --subj-neutral-bg: #efeae0;
+  --subj-neutral-dot: #65584b;
+  --subj-neutral-border: rgba(56, 45, 34, 0.2);
 
   --inverse-float: #261f19;
   --inverse-float-fg: #fcf9f3;
@@ -182,11 +265,52 @@
   --surface-sunken: #181a20;
   --focal-surface: #171b26;
   --focal-border: rgba(92, 124, 250, 0.28);
-  --brand: #5c7cfa;
-  --brand-soft: rgba(92, 124, 250, 0.16);
+  --brand: #748ffc;
+  --brand-soft: rgba(116, 143, 252, 0.16);
   --brand-text: #91a7ff;
+  --brand-border: rgba(116, 143, 252, 0.34);
+  --brand-fg: #0d0e11;
   --surface-hover: rgba(255, 255, 255, 0.055);
   --paper-surface: #f1efe9;
+
+  --grade-red: #f28b82;
+  --grade-red-soft: rgba(242, 139, 130, 0.14);
+  --grade-red-border: rgba(242, 139, 130, 0.32);
+
+  --subj-math-fg: #7eb5ea;
+  --subj-math-bg: rgba(126, 181, 234, 0.14);
+  --subj-math-dot: #7eb5ea;
+  --subj-math-border: rgba(126, 181, 234, 0.3);
+
+  --subj-physics-fg: #b0a3f2;
+  --subj-physics-bg: rgba(176, 163, 242, 0.14);
+  --subj-physics-dot: #b0a3f2;
+  --subj-physics-border: rgba(176, 163, 242, 0.3);
+
+  --subj-chem-fg: #60ccc0;
+  --subj-chem-bg: rgba(96, 204, 192, 0.14);
+  --subj-chem-dot: #60ccc0;
+  --subj-chem-border: rgba(96, 204, 192, 0.3);
+
+  --subj-english-fg: #ebb56a;
+  --subj-english-bg: rgba(235, 181, 106, 0.14);
+  --subj-english-dot: #ebb56a;
+  --subj-english-border: rgba(235, 181, 106, 0.3);
+
+  --subj-bio-fg: #88cc76;
+  --subj-bio-bg: rgba(136, 204, 118, 0.14);
+  --subj-bio-dot: #88cc76;
+  --subj-bio-border: rgba(136, 204, 118, 0.3);
+
+  --subj-history-fg: #ee8c93;
+  --subj-history-bg: rgba(238, 140, 147, 0.14);
+  --subj-history-dot: #ee8c93;
+  --subj-history-border: rgba(238, 140, 147, 0.3);
+
+  --subj-neutral-fg: #b4b9c2;
+  --subj-neutral-bg: rgba(255, 255, 255, 0.07);
+  --subj-neutral-dot: #8e94a0;
+  --subj-neutral-border: rgba(255, 255, 255, 0.16);
 
   --inverse-float: #23262d;
   --inverse-float-fg: #eceeef;
