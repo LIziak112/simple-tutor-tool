@@ -33,17 +33,27 @@ export interface QuestionPillStripProps {
 }
 
 function resolvePillTone(status: QuestionPillStatus, current: boolean): string {
-  const isDone =
-    status === "answered" ||
-    status === "submitted" ||
-    status === "correct" ||
-    status === "incorrect";
-  if (current && isDone) {
-    return "border-[var(--accent-brand,var(--primary))] bg-[var(--accent-brand,var(--primary))] font-semibold text-[var(--accent-brand-fg,var(--primary-foreground))] ring-2 ring-[var(--status-warning-fg)] ring-offset-2 ring-offset-card shadow-2xs";
-  }
+  const currentRing =
+    "ring-2 ring-[var(--accent-brand,var(--primary))] ring-offset-2 ring-offset-card shadow-2xs";
+
   if (current) {
-    return "border-[var(--accent-brand,var(--primary))] bg-[var(--accent-brand,var(--primary))] font-semibold text-[var(--accent-brand-fg,var(--primary-foreground))] shadow-2xs";
+    switch (status) {
+      case "correct":
+        return `border-[var(--status-success-border)] bg-[var(--status-success-bg)] font-semibold text-[var(--status-success-fg)] ${currentRing}`;
+      case "incorrect":
+        return `border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] font-semibold text-[var(--status-danger-fg)] ${currentRing}`;
+      case "pending":
+        return `border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] font-semibold text-[var(--status-warning-fg)] ${currentRing}`;
+      case "submitted":
+      case "answered":
+        return "border-[var(--accent-brand,var(--primary))] bg-[var(--accent-brand,var(--primary))] font-semibold text-[var(--accent-brand-fg,var(--primary-foreground))] ring-2 ring-[var(--accent-brand-border,var(--border-strong))] ring-offset-2 ring-offset-card shadow-2xs";
+      case "partial":
+      case "empty":
+      default:
+        return "border-[var(--accent-brand,var(--primary))] bg-[var(--accent-brand,var(--primary))] font-semibold text-[var(--accent-brand-fg,var(--primary-foreground))] shadow-2xs";
+    }
   }
+
   switch (status) {
     case "correct":
       return "border-[var(--status-success-border)] bg-[var(--status-success-bg)] font-semibold text-[var(--status-success-fg)] hover:opacity-90";

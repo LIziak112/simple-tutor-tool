@@ -67,6 +67,7 @@ export const personalRoutes = (
       }
     >
       <Route index element={<Navigate to="/p/manage/library" replace />} />
+      <Route path="home" element={<Navigate to="/p/manage/library" replace />} />
       {sharedManagementChildRoutes}
       <Route
         path="students/:id"

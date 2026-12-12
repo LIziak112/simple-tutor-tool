@@ -188,3 +188,9 @@ it("个人门户已注册 runs/:runId 与 memos/:memoId/source 子路由且支�
   expect(matchRoutes(routes, "/p/learn/memos/m_1/source")).not.toBeNull();
   expect(matchRoutes(routes, "/p/manage/runs/run_123")).not.toBeNull();
 });
+
+it("个人账号访问 /t/home 安全回退到 /p/manage/library 且 /p/manage/home 存在兜底路由", () => {
+  expect(legacyPersonalLocation("/t/home")).toBe("/p/manage/library");
+  const routes = createRoutesFromChildren(personalRoutes);
+  expect(matchRoutes(routes, "/p/manage/home")).not.toBeNull();
+});

@@ -6,15 +6,13 @@ import {
   LoaderCircle,
   Search,
   Star,
-  X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { CourseSubjectFilterBar } from "@/features/courses/CourseSubjectFilterBar";
 import { formatResultCounts } from "@/features/question-display/attempt-time-label";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
-import { useDesktopViewport } from "@/lib/use-desktop-viewport";
 import { usePinnedIds } from "@/features/student/course-pin-store";
 import { StudentCourseCatalog } from "@/features/student/StudentCourseCatalog";
 import { useStudentCourse } from "@/features/student/student-queries";
@@ -24,11 +22,11 @@ import {
   StudentListSkeleton,
 } from "@/features/student/student-ui";
 import {
-  getSubjectPalette,
   resolveCourseSubjectKey,
   resolveCourseSubjectPalette,
   type SubjectColorKey,
 } from "@/features/theme/subject-palette";
+import { useDesktopViewport } from "@/lib/use-desktop-viewport";
 
 type CourseStatusFilter = "all" | "active" | "done";
 
@@ -93,7 +91,7 @@ function SelectedCoursePreview({
         <div className="min-w-0 flex-1 space-y-1.5">
           <div className="flex items-center gap-2">
             <span
-              className="inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-semibold"
+              className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-semibold"
               style={{
                 color: palette.fgVar,
                 backgroundColor: palette.bgVar,
@@ -180,6 +178,70 @@ function SelectedCoursePreview({
   );
 }
 
+function CourseMasterCardBody({
+  course,
+  palette,
+  percent,
+}: {
+  readonly course: StudentCourseSummary;
+  readonly palette: ReturnType<typeof resolveCourseSubjectPalette>;
+  readonly percent: number;
+}) {
+  return (
+    <>
+      <div className="flex items-center gap-1.5">
+        <span
+          className="inline-flex shrink-0 whitespace-nowrap items-center rounded px-1.5 py-0.5 text-[10px] font-semibold"
+          style={{
+            color: palette.fgVar,
+            backgroundColor: palette.bgVar,
+          }}
+        >
+          {palette.label}
+        </span>
+        <p className="min-w-0 truncate text-sm font-semibold text-foreground">
+          {course.name}
+        </p>
+      </div>
+      {course.description ? (
+        <p className="line-clamp-1 text-xs text-muted-foreground">
+          {course.description}
+        </p>
+      ) : null}
+      <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-muted-foreground">
+        <span>
+          {course.visibleLectureCount} 篇讲义 · {course.visibleUnitCount} 个练习
+        </span>
+        {course.visibleUnitCount > 0 ? (
+          <span className="font-medium tabular-nums text-foreground">
+            {course.completedUnitCount}/{course.visibleUnitCount}
+          </span>
+        ) : (
+          <span>练习即将开放</span>
+        )}
+      </div>
+      {course.visibleUnitCount > 0 ? (
+        <div
+          role="progressbar"
+          aria-label={`${course.name} 的练习进度`}
+          aria-valuenow={percent}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          className="h-1 w-full overflow-hidden rounded-full bg-[var(--surface-subtle)]"
+        >
+          <div
+            className="h-full rounded-full"
+            style={{
+              width: `${percent}%`,
+              backgroundColor: palette.dotVar,
+            }}
+          />
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 export function StudentCourseMasterDetail({
   courses,
   pinScope,
@@ -196,16 +258,6 @@ export function StudentCourseMasterDetail({
   );
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string>(courses[0]?.id ?? "");
-
-  const availableSubjects = useMemo(() => {
-    const keys = new Set<SubjectColorKey>();
-    for (const c of courses) {
-      keys.add(
-        resolveCourseSubjectKey({ name: c.name, description: c.description }),
-      );
-    }
-    return Array.from(keys).map((k) => getSubjectPalette(k));
-  }, [courses]);
 
   const filteredCourses = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -253,33 +305,15 @@ export function StudentCourseMasterDetail({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-card p-3 shadow-[var(--card-shadow)]">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[200px] flex-1">
-            <Search
-              aria-hidden
-              className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground"
-            />
-            <Input
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索课程名称或简介…"
-              aria-label="搜索课程"
-              className="h-9 pointer-coarse:min-h-11 pr-8 pl-8 text-xs"
-            />
-            {query ? (
-              <button
-                type="button"
-                onClick={() => setQuery("")}
-                aria-label="清空搜索"
-                className="absolute top-1/2 right-1.5 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"
-              >
-                <X aria-hidden className="size-3.5" />
-              </button>
-            ) : null}
-          </div>
-
+      <CourseSubjectFilterBar
+        courses={courses}
+        query={query}
+        onQueryChange={setQuery}
+        subjectFilter={subjectFilter}
+        onSubjectFilterChange={setSubjectFilter}
+        searchPlaceholder="搜索课程名称或简介…"
+        searchAriaLabel="搜索课程"
+        rightSlot={
           <div
             role="group"
             aria-label="课程状态筛选"
@@ -297,7 +331,7 @@ export function StudentCourseMasterDetail({
                 type="button"
                 aria-pressed={statusFilter === key}
                 onClick={() => setStatusFilter(key)}
-                className={`min-h-7 pointer-coarse:min-h-10 rounded-md px-2.5 text-xs font-medium transition-colors ${
+                className={`min-h-7 pointer-coarse:min-h-11 rounded-md px-2.5 text-xs font-medium transition-colors ${
                   statusFilter === key
                     ? "bg-card text-foreground shadow-2xs"
                     : "text-muted-foreground hover:text-foreground"
@@ -307,62 +341,8 @@ export function StudentCourseMasterDetail({
               </button>
             ))}
           </div>
-        </div>
-
-        {availableSubjects.length > 1 ? (
-          <div
-            role="group"
-            aria-label="学科筛选"
-            className="flex flex-wrap items-center gap-1.5"
-          >
-            <button
-              type="button"
-              aria-pressed={subjectFilter === "all"}
-              onClick={() => setSubjectFilter("all")}
-              className={`min-h-7 pointer-coarse:min-h-10 rounded-full border px-2.5 text-xs font-medium transition-colors ${
-                subjectFilter === "all"
-                  ? "border-[var(--accent-brand-border)] bg-[var(--accent-brand-soft)] text-[var(--accent-brand)]"
-                  : "border-[var(--border-hairline)] bg-transparent text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              全部学科 ({courses.length})
-            </button>
-            {availableSubjects.map((spec) => {
-              const active = subjectFilter === spec.key;
-              return (
-                <button
-                  key={spec.key}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() =>
-                    setSubjectFilter(active ? "all" : spec.key)
-                  }
-                  className="inline-flex min-h-7 pointer-coarse:min-h-10 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors"
-                  style={
-                    active
-                      ? {
-                          color: spec.fgVar,
-                          backgroundColor: spec.bgVar,
-                          borderColor: spec.borderVar,
-                        }
-                      : {
-                          borderColor: "var(--border-hairline)",
-                          color: "var(--secondary-text)",
-                        }
-                  }
-                >
-                  <span
-                    aria-hidden
-                    className="size-1.5 rounded-full"
-                    style={{ backgroundColor: spec.dotVar }}
-                  />
-                  {spec.label}
-                </button>
-              );
-            })}
-          </div>
-        ) : null}
-      </div>
+        }
+      />
 
       {filteredCourses.length === 0 ? (
         <StudentEmptyState
@@ -401,7 +381,7 @@ export function StudentCourseMasterDetail({
                 <li
                   key={course.id}
                   className={`relative shrink-0 overflow-hidden rounded-xl border bg-card transition-colors ${
-                    active
+                    active && isDesktop
                       ? "border-[var(--accent-brand-border)] bg-[var(--accent-brand-soft)]/35 shadow-[var(--card-shadow)]"
                       : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
                   }`}
@@ -412,65 +392,33 @@ export function StudentCourseMasterDetail({
                     style={{ backgroundColor: palette.dotVar }}
                   />
                   <div className="flex items-start gap-2 p-3.5 pl-4">
-                    <Link
-                      to={routes.learning(`courses/${course.id}`)}
-                      aria-label={`打开课程 ${course.name}`}
-                      onMouseEnter={() => setSelectedId(course.id)}
-                      onFocus={() => setSelectedId(course.id)}
-                      className="min-w-0 flex-1 space-y-1 outline-none"
-                    >
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className="inline-flex shrink-0 whitespace-nowrap items-center rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                          style={{
-                            color: palette.fgVar,
-                            backgroundColor: palette.bgVar,
-                          }}
-                        >
-                          {palette.label}
-                        </span>
-                        <p className="min-w-0 truncate text-sm font-semibold text-foreground">
-                          {course.name}
-                        </p>
-                      </div>
-                      {course.description ? (
-                        <p className="line-clamp-1 text-xs text-muted-foreground">
-                          {course.description}
-                        </p>
-                      ) : null}
-                      <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-muted-foreground">
-                        <span>
-                          {course.visibleLectureCount} 篇讲义 ·{" "}
-                          {course.visibleUnitCount} 个练习
-                        </span>
-                        {course.visibleUnitCount > 0 ? (
-                          <span className="font-medium tabular-nums text-foreground">
-                            {course.completedUnitCount}/
-                            {course.visibleUnitCount}
-                          </span>
-                        ) : (
-                          <span>练习即将开放</span>
-                        )}
-                      </div>
-                      {course.visibleUnitCount > 0 ? (
-                        <div
-                          role="progressbar"
-                          aria-label={`${course.name} 的练习进度`}
-                          aria-valuenow={percent}
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                          className="h-1 w-full overflow-hidden rounded-full bg-[var(--surface-subtle)]"
-                        >
-                          <div
-                            className="h-full rounded-full"
-                            style={{
-                              width: `${percent}%`,
-                              backgroundColor: palette.dotVar,
-                            }}
-                          />
-                        </div>
-                      ) : null}
-                    </Link>
+                    {isDesktop ? (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedId(course.id)}
+                        aria-current={active ? "true" : undefined}
+                        aria-label={`预览课程 ${course.name}`}
+                        className="min-w-0 flex-1 space-y-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        <CourseMasterCardBody
+                          course={course}
+                          palette={palette}
+                          percent={percent}
+                        />
+                      </button>
+                    ) : (
+                      <Link
+                        to={routes.learning(`courses/${course.id}`)}
+                        aria-label={`打开课程 ${course.name}`}
+                        className="min-w-0 flex-1 space-y-1 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        <CourseMasterCardBody
+                          course={course}
+                          palette={palette}
+                          percent={percent}
+                        />
+                      </Link>
+                    )}
 
                     <button
                       type="button"

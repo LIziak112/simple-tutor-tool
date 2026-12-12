@@ -305,10 +305,10 @@ function CourseCard({
 
       <button
         type="button"
-        className="flex min-h-9 w-full flex-col items-start gap-1 rounded-lg text-left outline-none transition-colors hover:text-[var(--accent-brand-fg)] focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11"
+        className="group flex min-h-9 w-full flex-col items-start gap-1 rounded-lg text-left outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11"
         onClick={() => void navigate(routes.management(`courses/${course.id}`))}
       >
-        <span className="w-full break-words text-[15px] font-semibold leading-snug text-foreground">
+        <span className="w-full break-words text-[15px] font-semibold leading-snug text-foreground transition-colors group-hover:text-[var(--accent-brand)]">
           {course.name}
         </span>
         {course.description && (

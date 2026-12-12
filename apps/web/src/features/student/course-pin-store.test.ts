@@ -1,3 +1,5 @@
+import { createElement } from "react";
+import { renderToString } from "react-dom/server";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   getPinStore,
@@ -5,6 +7,7 @@ import {
   resetPinStoreCacheForTests,
   selectPinnedShelf,
   togglePinnedId,
+  usePinnedIds,
 } from "./course-pin-store";
 
 const sampleCourses = Array.from({ length: 9 }, (_, i) => ({
@@ -52,5 +55,13 @@ describe("course-pin-store", () => {
     togglePinnedId("student:stu-a", "course-5");
     expect(getPinStore("student:stu-a").get()).toEqual(["course-5"]);
     expect(getPinStore("student:stu-b").get()).toEqual([]);
+  });
+
+  it("renders safely under SSR with a stable server snapshot", () => {
+    function Probe() {
+      const { pinnedIds } = usePinnedIds("student:ssr");
+      return createElement("span", null, String(pinnedIds.length));
+    }
+    expect(renderToString(createElement(Probe))).toContain("0");
   });
 });

@@ -179,4 +179,28 @@ describe("Wave 2 Focus Cabin pure presentational primitives", () => {
     expect(iconBackTokens).toContain("max-md:size-11");
     expect(iconBackTokens).toContain("pointer-coarse:size-11");
   });
+
+  it("preserves correct vs incorrect semantic colors when current is true", () => {
+    render(
+      <QuestionPillStrip
+        items={[
+          { id: "r1", index: 0, ariaLabel: "当前正确题", status: "correct", current: true },
+          { id: "r2", index: 1, ariaLabel: "当前错误题", status: "incorrect", current: true },
+          { id: "r3", index: 2, ariaLabel: "当前已答题", status: "answered", current: true },
+        ]}
+      />,
+    );
+    const correctPill = screen.getByRole("button", { name: "当前正确题" });
+    const incorrectPill = screen.getByRole("button", { name: "当前错误题" });
+    const answeredPill = screen.getByRole("button", { name: "当前已答题" });
+
+    expect(correctPill.className).toContain("--status-success-bg");
+    expect(correctPill.className).toContain("--accent-brand");
+    expect(correctPill.className).not.toContain("--status-warning-fg");
+
+    expect(incorrectPill.className).toContain("--status-danger-bg");
+    expect(incorrectPill.className).toContain("--accent-brand");
+
+    expect(answeredPill.className).toContain("bg-[var(--accent-brand");
+  });
 });

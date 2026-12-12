@@ -69,7 +69,7 @@ function TeacherShellInner({
             <Link
               to="/t/data/pending"
               aria-label={`待批主观题 ${pendingCount} 题`}
-              className="flex min-h-9 pointer-coarse:min-h-10 items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2.5 text-xs font-semibold text-amber-800 tabular-nums transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+              className="flex min-h-9 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg border border-[var(--grade-red-border)] bg-[var(--grade-red-soft)] px-2.5 text-xs font-semibold text-[var(--grade-red)] tabular-nums transition-opacity hover:opacity-85"
             >
               <ClipboardCheck aria-hidden className="size-3.5 shrink-0" />
               <span>待批 {pendingCount}</span>

@@ -161,7 +161,7 @@ const RAW_NAV_SPECS: readonly RawNavSpec[] = [
     group: "教学",
     icon: Library,
     extraMatchSubpaths: ["import"],
-    bottomTabOrder: 1,
+    bottomTabOrder: 3,
     chordKey: "l",
   },
   {
@@ -192,7 +192,6 @@ const RAW_NAV_SPECS: readonly RawNavSpec[] = [
     group: "教学",
     icon: Users,
     capability: "members",
-    bottomTabOrder: 3,
     chordKey: "u",
   },
   {

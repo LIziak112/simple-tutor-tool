@@ -8,7 +8,12 @@ import {
 export const MAX_HOME_PINNED_CARDS = 3;
 
 const STORAGE_PREFIX = "ownclass.pins.v1:";
+const EMPTY_PINS: readonly string[] = [];
 const storeCache = new Map<string, ExternalPrefStore<readonly string[]>>();
+
+function getEmptyPins(): readonly string[] {
+  return EMPTY_PINS;
+}
 
 function readStoredPins(scopeKey: string): readonly string[] {
   if (typeof window === "undefined") return [];
@@ -79,7 +84,7 @@ export function usePinnedIds(scopeKey: string): {
   const pinnedIds = useSyncExternalStore(
     store.subscribe,
     store.get,
-    () => [],
+    getEmptyPins,
   );
 
   const isPinned = useCallback(

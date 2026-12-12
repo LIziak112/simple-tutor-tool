@@ -7,7 +7,7 @@ import {
   ClipboardList,
   GraduationCap,
   Library,
-  MessageSquareText,
+  FileDown,
   Sparkles,
   Users,
 } from "lucide-react";
@@ -393,18 +393,21 @@ export function TeacherHomePage() {
           </div>
         </Link>
 
-        <div className="flex items-start gap-3 rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--subtle-surface)]/50 p-4">
-          <MessageSquareText
+        <Link
+          to={routes.management("export")}
+          className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-card p-4 shadow-[var(--card-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]"
+        >
+          <FileDown
             aria-hidden
             className="mt-0.5 size-4 shrink-0 text-muted-foreground"
           />
           <div className="min-w-0 space-y-0.5">
-            <p className="text-sm font-semibold text-foreground">学生答疑收件箱</p>
+            <p className="text-sm font-semibold text-foreground">导出与学习包</p>
             <p className="text-xs text-muted-foreground">
-              待后端答疑消息接口就绪后自动接入实时问答抽屉
+              导出讲义、习题与班级作答记录便于离线归档
             </p>
           </div>
-        </div>
+        </Link>
       </section>
     </PageShellContainer>
   );
