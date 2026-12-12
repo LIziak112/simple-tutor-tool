@@ -245,7 +245,7 @@ export function MemoQuickCapture({
           title="随手记 (⌘J)"
           onClick={handleOpen}
           className={cn(
-            "group relative flex min-h-9 pointer-coarse:min-h-10 w-full items-center rounded-[9px] text-[13.5px] font-medium text-sidebar-foreground outline-offset-2 transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+            "group relative flex min-h-9 pointer-coarse:min-h-11 w-full items-center rounded-[9px] text-[13.5px] font-medium text-sidebar-foreground outline-offset-2 transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
             collapsed ? "justify-center px-0 py-2" : "gap-2.5 px-2.5 py-1.5",
           )}
         >

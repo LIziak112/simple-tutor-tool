@@ -33,9 +33,27 @@ export interface QuestionPillStripProps {
 }
 
 function resolvePillTone(status: QuestionPillStatus, current: boolean): string {
+  const currentRing =
+    "ring-2 ring-[var(--brand,var(--primary))] ring-offset-2 ring-offset-card shadow-2xs";
+
   if (current) {
-    return "border-primary bg-primary font-semibold text-primary-foreground shadow-2xs";
+    switch (status) {
+      case "correct":
+        return `border-[var(--status-success-border)] bg-[var(--status-success-bg)] font-semibold text-[var(--status-success-fg)] ${currentRing}`;
+      case "incorrect":
+        return `border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] font-semibold text-[var(--status-danger-fg)] ${currentRing}`;
+      case "pending":
+        return `border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] font-semibold text-[var(--status-warning-fg)] ${currentRing}`;
+      case "submitted":
+      case "answered":
+        return "border-[var(--brand,var(--primary))] bg-[var(--brand,var(--primary))] font-semibold text-[var(--brand-fg,var(--primary-foreground))] ring-2 ring-[var(--brand-border,var(--border-strong))] ring-offset-2 ring-offset-card shadow-2xs";
+      case "partial":
+      case "empty":
+      default:
+        return "border-[var(--brand,var(--primary))] bg-[var(--brand,var(--primary))] font-semibold text-[var(--brand-fg,var(--primary-foreground))] shadow-2xs";
+    }
   }
+
   switch (status) {
     case "correct":
       return "border-[var(--status-success-border)] bg-[var(--status-success-bg)] font-semibold text-[var(--status-success-fg)] hover:opacity-90";
@@ -45,7 +63,7 @@ function resolvePillTone(status: QuestionPillStatus, current: boolean): string {
       return "border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] font-medium text-[var(--status-warning-fg)]";
     case "submitted":
     case "answered":
-      return "border-[var(--border-strong)] bg-card font-semibold text-foreground hover:bg-[var(--surface-hover)]";
+      return "border-[var(--brand-border,var(--border-strong))] bg-[var(--brand-soft,var(--card))] font-semibold text-[var(--brand-text,var(--foreground))] hover:opacity-90";
     case "partial":
       return "border-[var(--border-control)] bg-[var(--surface-subtle)] font-medium text-foreground hover:bg-[var(--surface-hover)]";
     case "empty":
@@ -105,7 +123,7 @@ export function QuestionPillStrip({
                   "absolute bottom-1 h-[2px] rounded-full",
                   item.status === "partial"
                     ? "w-2 bg-muted-foreground/70"
-                    : "w-3 bg-foreground/75",
+                    : "w-3 bg-[var(--brand-text,var(--foreground))]/75",
                 )}
               />
             ) : null}
@@ -131,6 +149,8 @@ export function QuestionPillStrip({
               href={item.href}
               aria-label={item.ariaLabel}
               aria-current={current ? "location" : undefined}
+              data-current={current ? "true" : "false"}
+              data-status={item.status}
               onClick={(_event: MouseEvent<HTMLAnchorElement>) => {
                 onSelect?.(item.id);
               }}
@@ -148,6 +168,8 @@ export function QuestionPillStrip({
             disabled={item.disabled}
             aria-label={item.ariaLabel}
             aria-current={current ? "location" : undefined}
+            data-current={current ? "true" : "false"}
+            data-status={item.status}
             onClick={() => onSelect?.(item.id)}
             className={pillClass}
           >

@@ -87,7 +87,7 @@ export function SidebarNavList({
                     aria-current={active ? "page" : undefined}
                     {...(onItemSelect ? { onClick: onItemSelect } : {})}
                     className={cn(
-                      "group relative flex min-h-9 pointer-coarse:min-h-10 items-center rounded-[9px] text-[13.5px] outline-offset-2 transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                      "group relative flex min-h-9 pointer-coarse:min-h-11 items-center rounded-[9px] text-[13.5px] outline-offset-2 transition-colors focus-visible:outline-2 focus-visible:outline-ring",
                       collapsed
                         ? "justify-center px-0 py-2"
                         : "gap-2.5 px-2.5 py-1.5",
@@ -101,7 +101,7 @@ export function SidebarNavList({
                       className={cn(
                         "size-[17px] shrink-0",
                         active
-                          ? "text-foreground"
+                          ? "text-[var(--brand-text,var(--foreground))]"
                           : "text-muted-foreground group-hover:text-foreground",
                       )}
                     />
@@ -119,7 +119,14 @@ export function SidebarNavList({
                           {item.label}
                         </span>
                         {hasUnread ? (
-                          <span className="rounded-full bg-primary/12 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-foreground">
+                          <span
+                            className={cn(
+                              "rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums",
+                              active
+                                ? "bg-[var(--brand-soft)] text-[var(--brand-text)]"
+                                : "bg-primary/12 text-foreground",
+                            )}
+                          >
                             {badgeCount}
                           </span>
                         ) : null}
@@ -221,7 +228,7 @@ function ThemeAndShortcutsPopover({
           type="button"
           aria-label="外观主题与快捷键"
           title="切换主题或查看快捷键"
-          className="flex size-9 pointer-coarse:size-10 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex size-9 pointer-coarse:size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Palette aria-hidden className="size-4" />
         </button>
@@ -247,7 +254,7 @@ function ThemeAndShortcutsPopover({
                 aria-pressed={active}
                 onClick={() => setTheme(spec.id)}
                 className={cn(
-                  "flex min-h-8 pointer-coarse:min-h-10 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors",
+                  "flex min-h-8 pointer-coarse:min-h-11 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors",
                   active
                     ? "bg-[var(--nav-active-bg)] text-foreground shadow-[var(--nav-active-shadow)]"
                     : "text-muted-foreground hover:text-foreground",
@@ -266,7 +273,7 @@ function ThemeAndShortcutsPopover({
             setOpen(false);
             onOpenShortcuts();
           }}
-          className="flex min-h-9 pointer-coarse:min-h-10 w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          className="flex min-h-9 pointer-coarse:min-h-11 w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
         >
           <span className="flex items-center gap-2">
             <Keyboard aria-hidden className="size-3.5 text-muted-foreground" />
@@ -330,7 +337,7 @@ export function AppShellSidebar({
       data-collapsed={collapsed ? "true" : "false"}
       className={cn(
         "hidden h-dvh shrink-0 flex-col bg-sidebar md:flex",
-        collapsed ? "w-16" : "w-[236px]",
+        collapsed ? "w-16" : "w-[208px] xl:w-[236px]",
       )}
     >
       <div
@@ -366,7 +373,7 @@ export function AppShellSidebar({
           onClick={onToggleSidebar}
           aria-label={collapsed ? "展开侧边栏" : "折叠侧边栏"}
           title={collapsed ? "展开侧边栏 ([)" : "折叠侧边栏 ([)"}
-          className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex size-8 pointer-coarse:size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground outline-none transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
           {collapsed ? (
             <PanelLeftOpen aria-hidden className="size-4" />
@@ -383,7 +390,7 @@ export function AppShellSidebar({
           aria-label="打开全局搜索与命令跳转"
           title="搜索或跳转 (⌘K)"
           className={cn(
-            "flex min-h-8.5 w-full items-center rounded-lg border border-[var(--border-subtle)] bg-card/80 text-xs text-muted-foreground transition-colors hover:border-[var(--border-control)] hover:bg-card hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+            "flex min-h-9 pointer-coarse:min-h-11 w-full items-center rounded-lg border border-[var(--border-subtle)] bg-card/80 text-xs text-muted-foreground transition-colors hover:border-[var(--border-control)] hover:bg-card hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
             collapsed ? "justify-center px-0" : "justify-between px-2.5",
           )}
         >

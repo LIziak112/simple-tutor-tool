@@ -1,7 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 
 /**
- * 全站视口断点 `matchMedia` 订阅单源（讲义阅读页与统一壳层共享，SSR/无 matchMedia 环境安全回退 false）。
+ * 全站视口断点 `matchMedia` 订阅单源（讲义阅读页、主从工作台与统一壳层共享，SSR/无 matchMedia 环境安全回退 false）。
  */
 const DESKTOP_QUERY = "(min-width: 1024px)";
 const MOBILE_QUERY = "(max-width: 767px)";

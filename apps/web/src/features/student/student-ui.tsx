@@ -18,6 +18,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { usePortalRoutes } from "@/features/runtime/portal-runtime";
+import { resolveCourseSubjectPalette } from "@/features/theme/subject-palette";
+import { UI_COPY } from "@/lib/copy";
 import { formatCnTime, formatDueTime } from "@/lib/time";
 import { isAssignmentTodo } from "./assignment-list-filters";
 
@@ -44,7 +46,10 @@ function AssignmentStatusBadge({
   return (
     <Badge
       variant="neutral"
-      className={cn("shrink-0 px-2 py-0.5 text-xs font-medium", meta.className)}
+      className={cn(
+        "shrink-0 whitespace-nowrap px-2 py-0.5 text-xs font-medium",
+        meta.className,
+      )}
     >
       {meta.label}
     </Badge>
@@ -199,7 +204,7 @@ export function StudentAssignmentCard({
         size={isFocal ? "default" : "sm"}
         variant={effectiveVariant}
         className={cn(
-          "w-full shrink-0 text-sm sm:w-auto",
+          "w-full shrink-0 text-sm pointer-coarse:min-h-11 sm:w-auto",
           isFocal ? "min-h-10 px-4 sm:min-h-9" : "min-h-10 px-3.5 sm:min-h-8",
         )}
       >
@@ -216,16 +221,18 @@ export function StudentAssignmentCard({
 }
 
 /**
- * 15px SVG 环形进度圈：轨道圆环 + 品牌色/达标色圆角进度弧，完整保留无障碍 progressbar 契约。
+ * 15px SVG 环形进度圈：轨道圆环 + 学科语义色/品牌色/达标色圆角进度弧，完整保留无障碍 progressbar 契约。
  */
 export function StudentProgressRing({
   percent,
   ariaLabel,
   size = 15,
+  strokeColor,
 }: {
   readonly percent: number;
   readonly ariaLabel: string;
   readonly size?: number | undefined;
+  readonly strokeColor?: string | undefined;
 }) {
   const clamped = Math.min(100, Math.max(0, Math.round(percent)));
   const strokeWidth = 2;
@@ -235,7 +242,7 @@ export function StudentProgressRing({
   const progressStroke =
     clamped >= 100
       ? "var(--status-success-fg, #215a37)"
-      : "var(--brand, #3b5bdb)";
+      : (strokeColor ?? "var(--brand, #3b5bdb)");
 
   return (
     <svg
@@ -374,12 +381,14 @@ export function StudentErrorPanel({
 }
 
 /**
- * 「我的课程」卡片：清爽底栏左侧展示讲义与练习数，右侧并排 15px 环形进度圈与完成比例。
+ * 「我的课程」去盒化卡片：融合 6 学科不折行语义徽标与清爽底栏 15px 环形进度圈。
  */
 export function StudentCourseCard({
   course,
+  pinned = false,
 }: {
   course: StudentCourseSummary;
+  pinned?: boolean | undefined;
 }) {
   const routes = usePortalRoutes();
   const { completedUnitCount, visibleUnitCount } = course;
@@ -387,15 +396,41 @@ export function StudentCourseCard({
     visibleUnitCount > 0
       ? Math.round((completedUnitCount / visibleUnitCount) * 100)
       : 0;
+  const palette = resolveCourseSubjectPalette({
+    name: course.name,
+    description: course.description,
+  });
 
   return (
     <li className="h-full">
       <Link
         to={routes.learning(`courses/${course.id}`)}
         aria-label={`打开课程 ${course.name}`}
-        className="group flex h-full min-h-28 flex-col justify-between gap-3.5 rounded-xl border border-[var(--border-subtle)] bg-card p-4 text-card-foreground outline-none transition-[border-color,background-color] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] focus-visible:ring-2 focus-visible:ring-ring"
+        className="group flex h-full min-h-28 flex-col justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-card p-4 text-card-foreground outline-none transition-[border-color,background-color] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] focus-visible:ring-2 focus-visible:ring-ring"
       >
         <div className="flex min-w-0 flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span
+              className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-semibold"
+              style={{
+                color: palette.fgVar,
+                backgroundColor: palette.bgVar,
+                borderColor: palette.borderVar,
+              }}
+            >
+              <span
+                aria-hidden
+                className="size-1.5 shrink-0 rounded-full"
+                style={{ backgroundColor: palette.dotVar }}
+              />
+              {palette.label}
+            </span>
+            {pinned ? (
+              <span className="shrink-0 whitespace-nowrap text-[11px] font-medium text-muted-foreground">
+                {UI_COPY.courseWorkbench.studentPinnedBadge}
+              </span>
+            ) : null}
+          </div>
           <div className="flex items-start justify-between gap-2">
             <p className="min-w-0 truncate text-[15px] font-semibold tracking-[-0.01em] text-foreground">
               {course.name}
@@ -413,22 +448,25 @@ export function StudentCourseCard({
         </div>
 
         <div className="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5 text-xs text-muted-foreground">
-          <span>
+          <span className="whitespace-nowrap">
             {course.visibleLectureCount} 篇讲义 · {course.visibleUnitCount}{" "}
             个练习
           </span>
           {visibleUnitCount > 0 ? (
-            <span className="inline-flex shrink-0 items-center gap-1.5 font-medium tabular-nums text-foreground">
+            <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 font-medium tabular-nums text-foreground">
               <StudentProgressRing
                 percent={percent}
                 ariaLabel={`${course.name} 的练习进度`}
+                strokeColor={palette.dotVar}
               />
               <span>
                 {completedUnitCount}/{visibleUnitCount}
               </span>
             </span>
           ) : (
-            <span className="shrink-0 text-muted-foreground">练习即将开放</span>
+            <span className="shrink-0 whitespace-nowrap text-muted-foreground">
+              练习即将开放
+            </span>
           )}
         </div>
       </Link>
@@ -446,7 +484,7 @@ export function StudentSectionLink({
   return (
     <Link
       to={to}
-      className="inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+      className="inline-flex min-h-8 pointer-coarse:min-h-11 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
     >
       {children}
       <ArrowRight aria-hidden className="size-3.5 shrink-0" />

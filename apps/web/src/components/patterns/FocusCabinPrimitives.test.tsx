@@ -43,6 +43,8 @@ describe("Wave 2 Focus Cabin pure presentational primitives", () => {
 
     const p1 = screen.getByRole("button", { name: "第 1 题（已提交）" });
     expect(p1).toHaveAttribute("aria-current", "location");
+    expect(p1).toHaveAttribute("data-current", "true");
+    expect(p1).toHaveAttribute("data-status", "submitted");
     fireEvent.click(p1);
     expect(onSelect).toHaveBeenCalledWith("q1");
 
@@ -178,5 +180,29 @@ describe("Wave 2 Focus Cabin pure presentational primitives", () => {
     const iconBackTokens = screen.getByRole("button", { name: "紧凑返回按钮" }).className.split(/\s+/);
     expect(iconBackTokens).toContain("max-md:size-11");
     expect(iconBackTokens).toContain("pointer-coarse:size-11");
+  });
+
+  it("separates current vs answered/verdict semantic tones using unified --brand tokens", () => {
+    render(
+      <QuestionPillStrip
+        items={[
+          { id: "r1", index: 0, ariaLabel: "当前正确题", status: "correct", current: true },
+          { id: "r2", index: 1, ariaLabel: "当前错误题", status: "incorrect", current: true },
+          { id: "r3", index: 2, ariaLabel: "当前已答题", status: "answered", current: true },
+          { id: "r4", index: 3, ariaLabel: "其他已答题", status: "answered", current: false },
+        ]}
+      />,
+    );
+    const correctPill = screen.getByRole("button", { name: "当前正确题" });
+    const incorrectPill = screen.getByRole("button", { name: "当前错误题" });
+    const currentAnsweredPill = screen.getByRole("button", { name: "当前已答题" });
+    const otherAnsweredPill = screen.getByRole("button", { name: "其他已答题" });
+
+    expect(correctPill.className).toContain("--status-success-bg");
+    expect(correctPill.className).toContain("--brand");
+    expect(incorrectPill.className).toContain("--status-danger-bg");
+    expect(incorrectPill.className).toContain("--brand");
+    expect(currentAnsweredPill.className).toContain("bg-[var(--brand");
+    expect(otherAnsweredPill.className).toContain("bg-[var(--brand-soft");
   });
 });
