@@ -1,9 +1,9 @@
 /**
- * 后台未挂载题卡的演草纸与题干圈画云端刷盘器 + 已交卷只读本机离线仓幂等清理（`A-M4` / `B-D7` / `B-D10`）。
+ * 后台未挂载题卡的演草纸与题干圈画云端刷盘器 + 已交卷只读本机离线仓幂等安全清理（`A-M4` / `B-D7` / `B-D10`）。
  */
 import type { NodeId, ProjectedNodeView, ProjectedView, RunId } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec } from '@ownclass/web-sdk';
-import { noteDocSchema, selectEffectiveNodeDelivery } from '@tutor/contract';
+import { kernelInkDocSchema, noteDocSchema, selectEffectiveNodeDelivery } from '@tutor/contract';
 import { z } from 'zod';
 import {
   clearAnnotationSyncEntry,
@@ -21,6 +21,13 @@ import {
   readAnnotationDraft,
   storedInkSchema,
 } from './kernel-annotation-model.js';
+import {
+  dirtyInkStorageKey,
+  formalInkRef,
+  hasActiveInkStrokes,
+  type KernelDraftJournalController,
+  submissionJournal,
+} from './kernel-draft-journal.js';
 import {
   classifyScratchpadHttpFailure,
   parseStoredScratchpadVersion,
@@ -43,6 +50,20 @@ const cloudScratchWriteSchema = z.object({
     newRevision: z.number().int().positive(),
   }),
 });
+
+const UNSYNCED_SCRATCH_STATUSES = new Set([
+  'pending',
+  'syncing',
+  'offline',
+  'failed',
+  'conflict',
+  'denied',
+  'denied_access',
+  'denied_content',
+]);
+
+const UNSYNCED_ANNOTATION_STATUSES = new Set(['pending', 'failed', 'denied']);
+const UNSYNCED_FORMAL_STATUSES = new Set(['pending', 'failed', 'conflict', 'denied', 'error', 'locked']);
 
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
@@ -274,8 +295,239 @@ export async function flushNodeAnnotationEvidence(
   return getAnnotationSyncStatus(runId, nodeId) === 'synced';
 }
 
+export interface PruneScratchpadLiveStatusSnapshot {
+  readonly syncStatus: string;
+  readonly localSaved: boolean;
+  readonly hasPendingMutation: boolean;
+}
+
+function shouldPreserveScratchpadEntry(
+  runId: RunId,
+  key: string,
+  rawValue: string,
+  failedVaultKeys: ReadonlySet<string>,
+  getScratchpadLiveStatus?: ((rId: string, nId: string) => PruneScratchpadLiveStatusSnapshot | undefined) | undefined,
+): boolean {
+  if (failedVaultKeys.has(key)) return true;
+  let nodeId = '';
+  try {
+    const tuple: unknown = JSON.parse(key.slice('ownclass:scratchpad:v1:'.length));
+    if (!Array.isArray(tuple) || typeof tuple[1] !== 'string') return true;
+    nodeId = tuple[1];
+  } catch {
+    return true;
+  }
+  const live = getScratchpadLiveStatus?.(runId, nodeId);
+  if (live && (live.hasPendingMutation || !live.localSaved || live.syncStatus !== 'idle')) {
+    return true;
+  }
+  let rawObj: unknown;
+  try {
+    rawObj = JSON.parse(rawValue);
+  } catch {
+    return true;
+  }
+  if (!isPlainRecord(rawObj)) return true;
+  if (typeof rawObj['mutationId'] === 'string' && rawObj['mutationId'].trim().length > 0) {
+    return true;
+  }
+  if (typeof rawObj['deniedReason'] === 'string' && rawObj['deniedReason'].trim().length > 0) {
+    return true;
+  }
+  if (typeof rawObj['syncStatus'] === 'string' && UNSYNCED_SCRATCH_STATUSES.has(rawObj['syncStatus'])) {
+    return true;
+  }
+  const parsed = parseStoredScratchpadVersion(rawValue);
+  if (!parsed || Boolean(parsed.version.mutationId) || Boolean(parsed.version.deniedReason)) {
+    return true;
+  }
+  return false;
+}
+
+function shouldPreserveAnnotationEntry(
+  runId: RunId,
+  key: string,
+  rawValue: string,
+  failedVaultKeys: ReadonlySet<string>,
+): boolean {
+  if (failedVaultKeys.has(key)) return true;
+  let nodeId = '';
+  try {
+    const tuple: unknown = JSON.parse(key.slice('ownclass:question-ink:v1:'.length));
+    if (!Array.isArray(tuple) || typeof tuple[2] !== 'string') return true;
+    nodeId = tuple[2];
+  } catch {
+    return true;
+  }
+  const liveAnn = getAnnotationSyncEntry(runId, nodeId);
+  if (
+    liveAnn &&
+    (liveAnn.localSaveFailed === true || UNSYNCED_ANNOTATION_STATUSES.has(liveAnn.status))
+  ) {
+    return true;
+  }
+  let rawObj: unknown;
+  try {
+    rawObj = JSON.parse(rawValue);
+  } catch {
+    return true;
+  }
+  if (!isPlainRecord(rawObj)) return true;
+  if (rawObj['pending'] !== undefined && rawObj['pending'] !== null && rawObj['pending'] !== false) {
+    return true;
+  }
+  if (rawObj['localSaveFailed'] === true) return true;
+  if (
+    typeof rawObj['syncStatus'] === 'string' &&
+    UNSYNCED_ANNOTATION_STATUSES.has(rawObj['syncStatus'])
+  ) {
+    return true;
+  }
+  const parsed = storedInkSchema.safeParse(rawObj);
+  if (
+    !parsed.success ||
+    parsed.data.pending !== undefined ||
+    (parsed.data.syncStatus !== undefined && parsed.data.syncStatus !== 'synced')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasUnsyncedFormalEnvelope(val: unknown): boolean {
+  if (!isPlainRecord(val)) return false;
+  if (val['conflict'] !== undefined || val['unsynced'] === true || val['localSaveFailed'] === true) {
+    return true;
+  }
+  if (val['pending'] !== undefined && val['pending'] !== null && val['pending'] !== false) {
+    return true;
+  }
+  if (typeof val['mutationId'] === 'string' && val['mutationId'].trim().length > 0) {
+    return true;
+  }
+  return typeof val['syncStatus'] === 'string' && UNSYNCED_FORMAL_STATUSES.has(val['syncStatus']);
+}
+
+function collectFormalKeysToRemove(
+  localScope: string,
+  entries: ReadonlyArray<{ readonly key: string; readonly rawValue: string }>,
+  view: ProjectedView | null | undefined,
+  drafts: KernelDraftJournalController | undefined,
+  failedVaultKeys: ReadonlySet<string>,
+): string[] {
+  const dirtyInkKeys = new Set<string>(drafts?.dirtyInkKeys ?? []);
+  const rawDirty = inkDraftVault.readSync(dirtyInkStorageKey(localScope));
+  if (rawDirty !== undefined) {
+    try {
+      const arr: unknown = JSON.parse(rawDirty);
+      if (Array.isArray(arr)) {
+        for (const item of arr) if (typeof item === 'string') dirtyInkKeys.add(item);
+      }
+    } catch {
+      return [];
+    }
+  }
+
+  const undeliveredSubmissionNodes = new Set<string>();
+  const conflictedNodes = new Set<string>(Object.keys(drafts?.cloudDrafts.bannerDigestByNode ?? {}));
+  const unsettledCloudSlots = new Set<string>();
+
+  for (const row of drafts?.cloudDrafts.rows ?? []) {
+    if (
+      row.conflict !== undefined ||
+      row.desired !== undefined ||
+      (row.status !== undefined && UNSYNCED_FORMAL_STATUSES.has(row.status))
+    ) {
+      conflictedNodes.add(row.slot.nodeId);
+      unsettledCloudSlots.add(row.slot.key);
+    }
+  }
+
+  for (const entry of entries) {
+    const isInvalidated = entry.key.endsWith(':invalidated');
+    const baseKey = isInvalidated ? entry.key.slice(0, -':invalidated'.length) : entry.key;
+    try {
+      const tuple: unknown = JSON.parse(baseKey.slice('ownclass:formal-answer:v1:'.length));
+      if (!Array.isArray(tuple) || tuple[1] !== 'submission' || typeof tuple[2] !== 'string') {
+        continue;
+      }
+      const nodeId = tuple[2];
+      if (isInvalidated || failedVaultKeys.has(entry.key)) {
+        undeliveredSubmissionNodes.add(nodeId);
+        continue;
+      }
+      const parsedJournal = submissionJournal.safeParse(JSON.parse(entry.rawValue));
+      if (
+        !parsedJournal.success ||
+        !view ||
+        !isOperationAlreadyDelivered(view, nodeId, parsedJournal.data.operationId)
+      ) {
+        undeliveredSubmissionNodes.add(nodeId);
+      }
+    } catch {
+      return [];
+    }
+  }
+
+  const removable: string[] = [];
+  for (const entry of entries) {
+    if (failedVaultKeys.has(entry.key) || entry.key.endsWith(':invalidated')) continue;
+    let tuple: unknown;
+    let payload: unknown;
+    try {
+      tuple = JSON.parse(entry.key.slice('ownclass:formal-answer:v1:'.length));
+      payload = JSON.parse(entry.rawValue);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(tuple)) continue;
+    const kind = tuple[1];
+    if (kind === 'dirty_ink') {
+      if (dirtyInkKeys.size === 0 && (!Array.isArray(payload) || payload.length === 0)) {
+        removable.push(entry.key);
+      }
+      continue;
+    }
+    if (typeof tuple[2] !== 'string') continue;
+    if (kind === 'submission') {
+      const nodeId = tuple[2];
+      if (!undeliveredSubmissionNodes.has(nodeId) && !conflictedNodes.has(nodeId)) {
+        removable.push(entry.key);
+      }
+      continue;
+    }
+    const slotKey = tuple[2];
+    const nodeId = slotKey.split(':')[0] ?? '';
+    if (undeliveredSubmissionNodes.has(nodeId) || conflictedNodes.has(nodeId)) continue;
+    if (hasUnsyncedFormalEnvelope(payload)) continue;
+
+    if (kind === 'scalar') {
+      if (unsettledCloudSlots.has(`scalar:${slotKey}`)) continue;
+      removable.push(entry.key);
+    } else if (kind === 'ink') {
+      if (dirtyInkKeys.has(slotKey) || unsettledCloudSlots.has(`ink:${slotKey}`)) continue;
+      const deliveredDigests = collectDeliveredInkDigests(view?.nodes?.[nodeId as NodeId]);
+      const parsedRef = formalInkRef.safeParse(payload);
+      if (parsedRef.success) {
+        if (view && !deliveredDigests.has(parsedRef.data.contentHash)) continue;
+        removable.push(entry.key);
+        continue;
+      }
+      const parsedDoc = kernelInkDocSchema.safeParse(payload);
+      if (parsedDoc.success) {
+        if (hasActiveInkStrokes(parsedDoc.data) && (!view || deliveredDigests.size === 0)) {
+          continue;
+        }
+        removable.push(entry.key);
+      }
+    }
+  }
+  return removable;
+}
+
 /**
- * `B-D10`：已交卷只读（`readOnly === true`）且无活动冲突横幅时，幂等清理该 `runId` 遗留的提交前草稿条目。
+ * `B-D10`：已交卷只读（`readOnly === true`）且无活动冲突横幅时，逐条校验载荷状态后幂等清理该 `runId` 已确认的草稿条目，
+ * 绝不误删未同步/受拒演草纸、待同步/失败/受拒圈画以及含未确认变更或冲突的正式作答草稿。
  */
 export async function pruneSettledRunVaultEntries(
   input: {
@@ -283,10 +535,16 @@ export async function pruneSettledRunVaultEntries(
     readonly localScope: string | undefined;
     readonly readOnly: boolean;
     readonly hasActiveConflict: boolean;
+    readonly view?: ProjectedView | null | undefined;
+    readonly drafts?: KernelDraftJournalController | undefined;
+    readonly getScratchpadLiveStatus?:
+      | ((runId: string, nodeId: string) => PruneScratchpadLiveStatusSnapshot | undefined)
+      | undefined;
   },
   onPruned?: () => void,
 ): Promise<number> {
   if (!input.readOnly || input.hasActiveConflict || !input.localScope) return 0;
+  if (input.view && !input.view.runCompleted && !input.view.deadlinePassed) return 0;
   try {
     const parsedScope: unknown = JSON.parse(input.localScope);
     if (!Array.isArray(parsedScope) || parsedScope[3] !== input.runId) {
@@ -297,20 +555,45 @@ export async function pruneSettledRunVaultEntries(
   }
 
   await inkDraftVault.ensureHydrated();
+  const failedVaultKeys = new Set<string>(inkDraftVault.getFailedWriteKeys());
+  if (input.drafts) {
+    for (const fk of input.drafts.failedDraftWrites.current.keys()) failedVaultKeys.add(fk);
+  }
+
   const scopeJson = JSON.stringify(input.localScope);
   const runJson = JSON.stringify(input.runId);
-  const prefixes = [
-    `ownclass:formal-answer:v1:[${scopeJson},`,
-    `ownclass:scratchpad:v1:[${scopeJson},`,
-    `ownclass:question-ink:v1:[${scopeJson},${runJson},`,
-  ];
+  const formalPrefix = `ownclass:formal-answer:v1:[${scopeJson},`;
+  const scratchPrefix = `ownclass:scratchpad:v1:[${scopeJson},`;
+  const annPrefix = `ownclass:question-ink:v1:[${scopeJson},${runJson},`;
 
-  const keysToRemove: string[] = [];
-  for (const prefix of prefixes) {
-    for (const entry of inkDraftVault.listEntriesByPrefix(prefix)) {
+  const keysToRemove: string[] = collectFormalKeysToRemove(
+    input.localScope,
+    inkDraftVault.listEntriesByPrefix(formalPrefix),
+    input.view,
+    input.drafts,
+    failedVaultKeys,
+  );
+
+  for (const entry of inkDraftVault.listEntriesByPrefix(scratchPrefix)) {
+    if (
+      !shouldPreserveScratchpadEntry(
+        input.runId,
+        entry.key,
+        entry.rawValue,
+        failedVaultKeys,
+        input.getScratchpadLiveStatus,
+      )
+    ) {
       keysToRemove.push(entry.key);
     }
   }
+
+  for (const entry of inkDraftVault.listEntriesByPrefix(annPrefix)) {
+    if (!shouldPreserveAnnotationEntry(input.runId, entry.key, entry.rawValue, failedVaultKeys)) {
+      keysToRemove.push(entry.key);
+    }
+  }
+
   if (keysToRemove.length === 0) return 0;
 
   await Promise.all(keysToRemove.map((key) => inkDraftVault.remove(key)));

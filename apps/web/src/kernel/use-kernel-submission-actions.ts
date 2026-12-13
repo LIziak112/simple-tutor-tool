@@ -572,15 +572,25 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
     });
   }, [p.client, p.localScope, p.readOnly, p.runId]);
 
+  const currentView = p.projection.latestViewRef.current ?? p.projection.view;
+  const isDraftHydrated =
+    p.drafts.draftReceipt !== 'loading' && p.drafts.draftReceipt !== 'read_error';
   const hasActiveConflict =
     Object.keys(p.drafts.cloudDrafts.bannerDigestByNode ?? {}).length > 0 ||
     p.drafts.cloudDrafts.rows.some((r) => r.conflict !== undefined);
   useEffect(() => {
-    if (!p.readOnly || hasActiveConflict || !p.localScope) return;
+    if (!p.readOnly || !isDraftHydrated || hasActiveConflict || !p.localScope || !currentView) return;
     void pruneSettledRunVaultEntries({
-      runId: p.runId, localScope: p.localScope, readOnly: p.readOnly, hasActiveConflict,
+      runId: p.runId,
+      localScope: p.localScope,
+      readOnly: p.readOnly,
+      hasActiveConflict,
+      view: currentView,
+      drafts: p.drafts,
+      getScratchpadLiveStatus: (rId, nId) =>
+        kernelEvidenceSyncLedger.getScratchpadLiveStatus(rId, nId),
     });
-  }, [hasActiveConflict, p.localScope, p.readOnly, p.runId]);
+  }, [currentView, hasActiveConflict, isDraftHydrated, p.drafts, p.localScope, p.readOnly, p.runId]);
 
   useEffect(() => {
     activeRunIdRef.current = p.runId;

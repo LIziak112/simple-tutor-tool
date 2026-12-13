@@ -429,12 +429,25 @@ export function KernelScratchpadPanel({
     window.addEventListener('focus', retry, { signal: ac.signal });
     document.addEventListener('visibilitychange', onVisibility, { signal: ac.signal });
     return () => {
+      const hadPendingTimer = timer.current !== undefined;
+      const pendingVersion = live.current;
+      const blocked = Boolean(conflict.current || isDeniedLatched() || pendingVersion?.deniedReason);
+      clearTimeout(timer.current);
+      timer.current = undefined;
       if (key) inkDraftVault.flushSyncOnTeardown(key);
       unsubscribeExternal();
       ac.abort();
-      clearTimeout(timer.current);
+      if (hadPendingTimer && !blocked) {
+        if (scope && key && inkDraftVault.readSync(key) !== undefined) {
+          void flushStoredScratchpadWithCircuitBreaker(runId, nodeId, scope).then(() => {
+            kernelEvidenceSyncLedger.bump();
+          });
+        } else if (pendingVersion?.mutationId) {
+          void writeCloud(url, pendingVersion, AbortSignal.timeout(8_000)).catch(() => {});
+        }
+      }
     };
-  }, [key, url]);
+  }, [key, nodeId, runId, scope, url]);
 
   async function flush(options?: { readonly forceManualRetry?: boolean }): Promise<boolean> {
     clearTimeout(timer.current);
@@ -645,6 +658,8 @@ export function KernelScratchpadPanel({
       <p
         role="status"
         data-active-ink-editor={inputEnabled ? 'true' : 'false'}
+        data-scratchpad-keepalive="true"
+        data-capture-active="true"
         className="text-xs"
       >
         正在读取本题演算纸…
@@ -766,6 +781,7 @@ export function KernelScratchpadPanel({
       actionSlot={actionSlot}
       limitError={limitError}
       hasPendingMutation={Boolean(current.mutationId)}
+      keepMounted
     />
   );
 }

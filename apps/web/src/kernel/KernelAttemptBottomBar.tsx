@@ -12,7 +12,6 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -45,11 +44,12 @@ export interface AttemptSubmitConfirmDialogProps {
   readonly inspection: AttemptPostFlushInspection | null;
   readonly busy: boolean;
   readonly onCancel: () => void;
-  readonly onConfirm: () => void;
+  readonly onConfirm: () => void | Promise<unknown>;
   readonly unsyncedIssues?: readonly UnsyncedEvidenceIssue[] | undefined;
   readonly retrying?: boolean | undefined;
   readonly offlineNotice?: string | null | undefined;
   readonly onRetrySync?: (() => void) | undefined;
+  readonly runId?: string | undefined;
 }
 
 export function AttemptSubmitConfirmDialog({
@@ -61,8 +61,8 @@ export function AttemptSubmitConfirmDialog({
   retrying = false,
   offlineNotice = null,
   onRetrySync,
+  runId,
 }: AttemptSubmitConfirmDialogProps) {
-  const autoForwardedRef = useRef<AttemptPostFlushInspection | null>(null);
   const ledgerVersion = useEvidenceLedgerVersion();
   const [localRetrying, setLocalRetrying] = useState(false);
 
@@ -73,40 +73,41 @@ export function AttemptSubmitConfirmDialog({
     () =>
       !shouldOpen
         ? []
-        : (unsyncedIssues ?? scanRunEvidenceRows({}).flatMap((r) => r.issues)),
-    [ledgerVersion, shouldOpen, unsyncedIssues],
+        : (unsyncedIssues ?? scanRunEvidenceRows({ runId }).flatMap((r) => r.issues)),
+    [ledgerVersion, runId, shouldOpen, unsyncedIssues],
   );
-
-  useLayoutEffect(() => {
-    if (!inspection) {
-      autoForwardedRef.current = null;
-      return;
-    }
-    if (
-      kernelEvidenceSyncLedger.isWholeSubmitBypassActive() &&
-      autoForwardedRef.current !== inspection &&
-      !busy
-    ) {
-      autoForwardedRef.current = inspection;
-      kernelEvidenceSyncLedger.setWholeSubmitBypass(false);
-      onConfirm();
-    }
-  }, [busy, inspection, onConfirm]);
 
   const handleDefaultRetry = useCallback(async () => {
     if (localRetrying) return;
     setLocalRetrying(true);
     try {
-      await flushAndRetryRunEvidence();
+      await flushAndRetryRunEvidence(runId ? { runId } : undefined);
     } finally {
       setLocalRetrying(false);
     }
-  }, [localRetrying]);
+  }, [localRetrying, runId]);
+
+  const handleExplicitConfirm = useCallback(() => {
+    const bypassRunId = liveIssues.length > 0 ? runId : undefined;
+    if (bypassRunId) {
+      kernelEvidenceSyncLedger.setWholeSubmitBypass(true, bypassRunId);
+    }
+    try {
+      const maybePromise = onConfirm();
+      if (maybePromise && typeof maybePromise === 'object' && 'finally' in maybePromise) {
+        void Promise.resolve(maybePromise).finally(() => {
+          if (bypassRunId) kernelEvidenceSyncLedger.setWholeSubmitBypass(false, bypassRunId);
+        });
+        return;
+      }
+      if (bypassRunId) kernelEvidenceSyncLedger.setWholeSubmitBypass(false, bypassRunId);
+    } catch (err) {
+      if (bypassRunId) kernelEvidenceSyncLedger.setWholeSubmitBypass(false, bypassRunId);
+      throw err;
+    }
+  }, [liveIssues.length, onConfirm, runId]);
 
   if (!shouldOpen) return null;
-  if (inspection && kernelEvidenceSyncLedger.isWholeSubmitBypassActive()) {
-    return null;
-  }
 
   return (
     <KernelSubmitConfirmDialog
@@ -126,7 +127,7 @@ export function AttemptSubmitConfirmDialog({
             }
           : undefined)
       }
-      onConfirm={onConfirm}
+      onConfirm={handleExplicitConfirm}
     />
   );
 }
@@ -297,16 +298,13 @@ export function KernelAttemptBottomBar({
       }
       busyLockRef.current = true;
       setLocalSubmitBusy(true);
-      if (bypassUnsynced) {
+      if (bypassUnsynced && runId) {
         kernelEvidenceSyncLedger.setWholeSubmitBypass(true, runId);
       }
       try {
         if (onHostRequestSubmit) {
           setConfirmState(null);
-          const ok = await onHostRequestSubmit('manual');
-          if (ok && bypassUnsynced) {
-            kernelEvidenceSyncLedger.setWholeSubmitBypass(false, runId);
-          }
+          await onHostRequestSubmit('manual');
           return;
         }
         if (!onSealBlankNodesAndSubmit) return;
@@ -317,7 +315,7 @@ export function KernelAttemptBottomBar({
         const ok = await onSealBlankNodesAndSubmit();
         if (ok) setConfirmState(null);
       } finally {
-        if (bypassUnsynced && !onHostRequestSubmit) {
+        if (bypassUnsynced && runId) {
           kernelEvidenceSyncLedger.setWholeSubmitBypass(false, runId);
         }
         busyLockRef.current = false;

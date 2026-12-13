@@ -500,6 +500,15 @@ function KernelQuestionNodeCardImpl({
   const isHandwritten = isHandwrittenQuestionNode(meta.questionType, rawSlotDriverIds);
   const isScratchActive = !isHandwritten && shared.toolController.isActive(nodeSpec.nodeId, 'ownclass.scratchpad');
   const [scratchKeepAlive, setScratchKeepAlive] = useState<boolean>(isScratchActive);
+  const getHasPendingScratchUpload = useCallback(() => {
+    const live = kernelEvidenceSyncLedger.getScratchpadLiveStatus(shared.runId, nodeSpec.nodeId);
+    return Boolean(live && (live.syncStatus === 'syncing' || (live.hasPendingMutation && live.syncStatus === 'idle')));
+  }, [nodeSpec.nodeId, shared.runId]);
+  const hasPendingScratchUpload = useSyncExternalStore(
+    kernelEvidenceSyncLedger.subscribe,
+    getHasPendingScratchUpload,
+    getHasPendingScratchUpload,
+  );
   const prevNodeIdRef = useRef<NodeId>(nodeSpec.nodeId);
 
   useEffect(() => {
@@ -598,7 +607,7 @@ function KernelQuestionNodeCardImpl({
   };
 
   const sideBySideScratch = isScratchActive && resolvedInlineScratchLayout === 'side';
-  const shouldRenderScratchMount = !isHandwritten && (isScratchActive || scratchKeepAlive);
+  const shouldRenderScratchMount = !isHandwritten && (isScratchActive || scratchKeepAlive || hasPendingScratchUpload);
   const hasOpenFloatingPanel = SHARED_TOOL_REGISTRY.resolveSurfacesForMount(
     'floating-panel', toolCtx, shared.effectivePlacement,
   ).some(
@@ -675,7 +684,7 @@ function KernelQuestionNodeCardImpl({
               />
             </div>
             {shouldRenderScratchMount ? (
-              <div hidden={!isScratchActive} className="min-w-0 space-y-3">
+              <div hidden={!isScratchActive} data-scratchpad-keepalive="true" className="min-w-0 space-y-3">
                 <ToolSurfaceHost<KernelToolExtra>
                   mount="slot-inline" registry={SHARED_TOOL_REGISTRY} controller={shared.toolController}
                   placement={shared.effectivePlacement} context={toolCtx} extra={toolExtra}

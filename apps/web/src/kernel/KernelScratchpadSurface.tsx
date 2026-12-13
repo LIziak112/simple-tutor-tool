@@ -70,6 +70,7 @@ export interface KernelScratchpadSurfaceProps {
   readonly actionSlot?: ReactNode | undefined;
   readonly limitError?: boolean | undefined;
   readonly hasPendingMutation?: boolean | undefined;
+  readonly keepMounted?: boolean | undefined;
 }
 
 export function KernelScratchpadSurface({
@@ -85,6 +86,7 @@ export function KernelScratchpadSurface({
   actionSlot,
   limitError = false,
   hasPendingMutation = false,
+  keepMounted = true,
 }: KernelScratchpadSurfaceProps) {
   const engineRef = useRef<InkEngine | null>(null);
   const initialAtrament = useMemo(() => noteDocToAtramentDoc(doc), []);
@@ -131,6 +133,8 @@ export function KernelScratchpadSurface({
       data-scratchpad-layout={layout}
       data-scratchpad-preferred-layout={preferredLayout}
       data-active-ink-editor={inputEnabled ? 'true' : 'false'}
+      data-scratchpad-keepalive={keepMounted ? 'true' : 'false'}
+      data-capture-active={keepMounted ? 'true' : 'false'}
       className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-card p-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">

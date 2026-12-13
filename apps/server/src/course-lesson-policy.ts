@@ -1,10 +1,11 @@
 /**
- * Host Lesson & Course Unit Presets, 5-Gate Pre-Submit Hint Projection & Course Attempt Metrics
+ * Host Lesson & Course Unit Presets, 5-Gate Pre-Submit Hint / Lesson Post-Submit Asset Projection & Course Attempt Metrics
  *
  * Isolates interactive lesson (`kind: lesson`) policy semantics from ordinary course
  * practice units (`host.course_unit_blind` / `host.course_unit_instant`), projects
- * unlocked `:::hint` scaffolds safely before first delivery without touching locked kernel
- * files, upgrades legacy cached instant specs lacking pre-submit hints, and delegates
+ * unlocked `:::hint` scaffolds safely before first delivery and post-submit reference
+ * `answer` / `solution` assets on locked unscored interactive lesson nodes (`D-D2`)
+ * without touching locked kernel files, upgrades legacy cached specs, and delegates
  * submitted attempt metrics to `learning-attempt-projector.ts`.
  */
 import type Database from 'better-sqlite3';
@@ -48,6 +49,7 @@ const VALID_HOST_HINT_KEY_SET = new Set<string>(HOST_PROGRESSIVE_HINT_ASSET_KEYS
 const STRICT_HINT_KEY_RE = /^hint_\d+$/;
 
 const storedHintCapableSpecSchema = z.object({
+  resolvedMaxDisclosableAssetKeys: z.array(z.string()).optional(),
   defaultPolicies: z
     .object({
       reveal: z
@@ -58,6 +60,11 @@ const storedHintCapableSpecSchema = z.object({
         .optional(),
       feedback: z
         .object({
+          onWrongOrIncomplete: z
+            .object({
+              assetKeys: z.array(z.string()).optional(),
+            })
+            .optional(),
           progressiveHintAssetKeys: z.array(z.string()).optional(),
         })
         .optional(),
@@ -84,13 +91,31 @@ export function compiledSpecSupportsPreSubmitHints(rawSpec: unknown): boolean {
   );
 }
 
+export function compiledSpecSupportsLessonCapabilities(rawSpec: unknown): boolean {
+  if (!compiledSpecSupportsPreSubmitHints(rawSpec)) return false;
+  const parsed = storedHintCapableSpecSchema.safeParse(rawSpec);
+  if (!parsed.success) return false;
+  const maxKeys = parsed.data.resolvedMaxDisclosableAssetKeys ?? [];
+  const wrongKeys = parsed.data.defaultPolicies?.feedback?.onWrongOrIncomplete?.assetKeys ?? [];
+  return (
+    maxKeys.includes('answer') &&
+    maxKeys.includes('solution') &&
+    wrongKeys.includes('answer') &&
+    wrongKeys.includes('solution')
+  );
+}
+
 function readStoredCourseSpecCapability(
   db: Database.Database,
   handle: RestartableOwnClassKernel,
   namespaceId: string,
   specId: SpecId,
   specVersion: string,
-): { readonly exists: boolean; readonly supportsPreSubmitHints: boolean } {
+  isLesson: boolean,
+): { readonly exists: boolean; readonly supportsRequiredCapabilities: boolean } {
+  const check = isLesson
+    ? compiledSpecSupportsLessonCapabilities
+    : compiledSpecSupportsPreSubmitHints;
   const dbRow = storedSpecJsonRowSchema.parse(
     db
       .prepare(
@@ -103,10 +128,10 @@ function readStoredCourseSpecCapability(
       const parsedJson: unknown = JSON.parse(dbRow.spec_json);
       return {
         exists: true,
-        supportsPreSubmitHints: compiledSpecSupportsPreSubmitHints(parsedJson),
+        supportsRequiredCapabilities: check(parsedJson),
       };
     } catch {
-      return { exists: true, supportsPreSubmitHints: false };
+      return { exists: true, supportsRequiredCapabilities: false };
     }
   }
   const snapshotSpec = handle.app.kernel.engine
@@ -118,11 +143,11 @@ function readStoredCourseSpecCapability(
         spec.version === specVersion,
     );
   if (!snapshotSpec) {
-    return { exists: false, supportsPreSubmitHints: false };
+    return { exists: false, supportsRequiredCapabilities: false };
   }
   return {
     exists: true,
-    supportsPreSubmitHints: compiledSpecSupportsPreSubmitHints(snapshotSpec),
+    supportsRequiredCapabilities: check(snapshotSpec),
   };
 }
 
@@ -155,18 +180,19 @@ export async function ensureHintCapableCourseSpec(input: {
     isLesson ? buildHostLessonPreset() : buildHostCourseUnitPreset(perQuestion),
   );
 
-  const requiresHints = isLesson || perQuestion;
+  const requiresCapabilities = isLesson || perQuestion;
   const baseState = readStoredCourseSpecCapability(
     db,
     handle,
     namespaceId,
     baseSpecId,
     specVersion,
+    isLesson,
   );
   let targetSpecId = baseSpecId;
 
   if (baseState.exists) {
-    if (!requiresHints || baseState.supportsPreSubmitHints) {
+    if (!requiresCapabilities || baseState.supportsRequiredCapabilities) {
       return baseSpecId;
     }
     targetSpecId = upgradedSpecId;
@@ -176,8 +202,9 @@ export async function ensureHintCapableCourseSpec(input: {
       namespaceId,
       targetSpecId,
       specVersion,
+      isLesson,
     );
-    if (upgradedState.exists && upgradedState.supportsPreSubmitHints) {
+    if (upgradedState.exists && upgradedState.supportsRequiredCapabilities) {
       return targetSpecId;
     }
   }
@@ -340,12 +367,43 @@ export function isCourseRunSubmittable(view: ProjectedView): boolean {
   );
 }
 
+function isInteractiveLessonRun(
+  handle: RestartableOwnClassKernel,
+  namespaceId: string,
+  runId: RunId,
+  specId: SpecId,
+): boolean {
+  if (specId.startsWith('course_lesson_')) return true;
+  try {
+    const db = handle.app.kernel.store.db;
+    const hasTable = db
+      .prepare(
+        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'host_course_attempt_sources' LIMIT 1",
+      )
+      .get();
+    if (!hasTable) return false;
+    return Boolean(
+      db
+        .prepare(
+          'SELECT 1 AS ok FROM host_course_attempt_sources WHERE namespace_id = ? AND run_id = ? LIMIT 1',
+        )
+        .get(namespaceId, runId),
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
- * 5-gate blind-safe pre-submit hint projector.
+ * 5-gate blind-safe pre-submit hint & interactive-lesson post-submit asset projector.
  *
- * Never leaks any assets under `timed_exam` / `after_due` blind policies (even if a
- * learner records a `hint` observation or completes all questions prior to host release),
- * and exposes strictly unlocked `hint_1..hint_k` scaffolds on `allowHintBeforeSubmit` nodes.
+ * - Never leaks any assets under `timed_exam` / `after_due` / `manual_release` blind policies
+ *   (even if a learner records a `hint` observation or completes all questions prior to host release).
+ * - Before submit, exposes strictly unlocked `hint_1..hint_k` scaffolds on `allowHintBeforeSubmit` nodes.
+ * - On interactive lesson (`kind: lesson`) nodes that have already recorded a delivery and locked
+ *   without an objective auto-verdict (e.g. `explicit_blank`「显示答案」or rubric/manual types
+ *   `fill`, `solve`, `apply`, `find-error`, `response`, `matching`, `ordering`), projects the
+ *   policy-permitted `answer` and `solution` assets alongside any unlocked `hint_1..hint_k`.
  */
 export async function projectPreSubmitHints(
   handle: RestartableOwnClassKernel,
@@ -371,6 +429,13 @@ export async function projectPreSubmitHints(
 
   if (isBlindFeedbackPolicy(anchor.frozenPolicies)) return view;
 
+  const isLessonRun = isInteractiveLessonRun(
+    handle,
+    anchor.namespaceId,
+    runId,
+    anchor.specId,
+  );
+
   const sysReviewer: ActorContext = {
     namespaceId: anchor.namespaceId,
     principalId: 'host.lesson-hints' as PrincipalId,
@@ -392,25 +457,49 @@ export async function projectPreSubmitHints(
     const nodePolicy = mergePolicyBundle(anchor.frozenPolicies, node.policyOverrides);
     if (
       isBlindFeedbackPolicy(nodePolicy) ||
-      !isFeedbackReleased(nodePolicy, view.runCompleted, anchor.runtimeOverrides.reviewReleased) ||
-      !nodePolicy.reveal.allowHintBeforeSubmit ||
-      !nodePolicy.reveal.allowedScaffolds.includes('hint')
+      !isFeedbackReleased(nodePolicy, view.runCompleted, anchor.runtimeOverrides.reviewReleased)
     ) {
       continue;
     }
 
-    const progressiveSet = new Set(nodePolicy.feedback.progressiveHintAssetKeys ?? []);
     const sysAssets = boot.value.view.nodes?.[node.nodeId]?.feedback?.assets;
-    if (!sysAssets || progressiveSet.size === 0) continue;
+    if (!sysAssets) continue;
 
-    const hintAssets: Record<string, unknown> = {};
+    const hasSubmittedDelivery =
+      nv.attemptCount > 0 ||
+      Boolean(nv.attempts?.some((att) => att.deliveries.length > 0));
+    const canProjectLessonPostSubmitAssets =
+      isLessonRun &&
+      hasSubmittedDelivery &&
+      !nv.hasPendingEval &&
+      !nv.allowedCommands.includes('submit_delivery') &&
+      !nv.allowedCommands.includes('amend_delivery');
+    const canProjectHints =
+      nodePolicy.reveal.allowHintBeforeSubmit &&
+      nodePolicy.reveal.allowedScaffolds.includes('hint');
+
+    if (!canProjectHints && !canProjectLessonPostSubmitAssets) continue;
+
+    const progressiveSet = new Set(nodePolicy.feedback.progressiveHintAssetKeys ?? []);
+    const postSubmitRuleKeys = canProjectLessonPostSubmitAssets
+      ? new Set<string>(
+          nodePolicy.feedback.onWrongOrIncomplete.assetKeys.filter(
+            (k) => k === 'answer' || k === 'solution',
+          ),
+        )
+      : undefined;
+
+    const projectedAssets: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(sysAssets)) {
-      if (STRICT_HINT_KEY_RE.test(key) && progressiveSet.has(key) && maxAllowed.has(key)) {
-        hintAssets[key] = val;
+      if (!maxAllowed.has(key)) continue;
+      if (canProjectHints && STRICT_HINT_KEY_RE.test(key) && progressiveSet.has(key)) {
+        projectedAssets[key] = val;
+      } else if (postSubmitRuleKeys?.has(key)) {
+        projectedAssets[key] = val;
       }
     }
-    if (Object.keys(hintAssets).length > 0) {
-      nextNodes[node.nodeId] = { ...nv, feedback: { assets: hintAssets } };
+    if (Object.keys(projectedAssets).length > 0) {
+      nextNodes[node.nodeId] = { ...nv, feedback: { assets: projectedAssets } };
       mutated = true;
     }
   }

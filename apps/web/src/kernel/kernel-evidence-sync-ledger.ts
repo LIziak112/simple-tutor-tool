@@ -138,7 +138,6 @@ class KernelEvidenceSyncLedger {
   private readonly scratchStatusByKey = new Map<string, ScratchpadLiveSyncEntry>();
   private readonly authoritativeSelectRuns = new Set<string>();
   private readonly wholeSubmitBypassRuns = new Set<string>();
-  private globalWholeSubmitBypass = false;
   private pendingConfirm: PendingNodeConfirmRequest | null = null;
   private bottomBarMountedCount = 0;
   private version = 0;
@@ -198,15 +197,13 @@ class KernelEvidenceSyncLedger {
   }
 
   setWholeSubmitBypass(active: boolean, runId?: string | undefined): void {
-    this.globalWholeSubmitBypass = active;
-    const targetRun = runId ?? this.latestRunId;
-    if (!targetRun) return;
-    if (active) this.wholeSubmitBypassRuns.add(targetRun);
-    else this.wholeSubmitBypassRuns.delete(targetRun);
+    if (!runId) return;
+    if (active) this.wholeSubmitBypassRuns.add(runId);
+    else this.wholeSubmitBypassRuns.delete(runId);
   }
 
   isWholeSubmitBypassActive(runId?: string | undefined): boolean {
-    return this.globalWholeSubmitBypass || Boolean(runId && this.wholeSubmitBypassRuns.has(runId));
+    return Boolean(runId && this.wholeSubmitBypassRuns.has(runId));
   }
 
   setScratchpadLiveStatus(runId: string, nodeId: string, entry: ScratchpadLiveSyncEntry | null): void {
@@ -263,7 +260,6 @@ class KernelEvidenceSyncLedger {
     this.scratchStatusByKey.clear();
     this.authoritativeSelectRuns.clear();
     this.wholeSubmitBypassRuns.clear();
-    this.globalWholeSubmitBypass = false;
     this.pendingConfirm = null;
     this.bottomBarMountedCount = 0;
     resetAnnotationSyncRegistryForTest();
