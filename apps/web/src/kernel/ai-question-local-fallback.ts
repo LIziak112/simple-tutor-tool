@@ -1,9 +1,14 @@
 import type { AiTaskPublic } from '@tutor/contract';
-import { extractVisibleQuestionStemContext } from './ai-material-png-encoder.js';
+import {
+  extractVisibleQuestionStemContext,
+  FORBIDDEN_CONTEXT_SELECTORS,
+} from './ai-material-png-encoder.js';
 import {
   type AiMaterialSelection,
   captureAiQuestionMaterialItems,
 } from './capture-ai-question-materials.js';
+
+export { FORBIDDEN_CONTEXT_SELECTORS };
 
 export interface BuildLocalFallbackPromptInput {
   readonly questionId: string;
@@ -21,7 +26,8 @@ export function formatShareExpiryLabel(isoString: string): string {
 }
 
 /**
- * 组装本地兜底复制的完整提问文本（仅读取当前页面可见的公开题干摘要与学生问题，绝不包含任何未公开参考答案或解析）。
+ * 组装本地兜底复制的完整提问文本（仅读取当前页面 `[data-slot="question-stem"]` 公开题干摘要与学生问题，
+ * 排除所有 `FORBIDDEN_CONTEXT_SELECTORS` 反馈/答案/提示容器，绝不泄露参考答案或解析）。
  */
 export function buildLocalQuestionFallbackPrompt({
   questionId,
@@ -117,6 +123,7 @@ function triggerBrowserBlobDownload(blob: Blob, filename: string): boolean {
 export interface DownloadQuestionMaterialsInput {
   readonly runId: string;
   readonly questionId: string;
+  readonly accountId?: string | null | undefined;
   readonly activeTask?: AiTaskPublic | null | undefined;
   readonly selection: AiMaterialSelection;
   readonly fetchImpl?: typeof fetch | undefined;
@@ -130,6 +137,7 @@ export interface DownloadQuestionMaterialsInput {
 export async function downloadSelectedQuestionMaterials({
   runId,
   questionId,
+  accountId,
   activeTask,
   selection,
   fetchImpl,
@@ -164,6 +172,7 @@ export async function downloadSelectedQuestionMaterials({
   const localItems = await captureAiQuestionMaterialItems({
     runId,
     questionId,
+    accountId,
     selection: effectiveSelection,
     fetchImpl: fetchFn,
   });

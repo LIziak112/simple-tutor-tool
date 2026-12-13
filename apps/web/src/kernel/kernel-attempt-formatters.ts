@@ -64,6 +64,7 @@ export type SettledNodeOutcomeKind =
 
 export interface SettledReviewOverrideInput {
   readonly teacherMark?: 'correct' | 'wrong' | 'incorrect' | 'partial' | null | undefined;
+  readonly selfReviewAllowed?: boolean | undefined;
   readonly selfReview?:
     | { readonly verdict: 'correct' | 'wrong' | 'incorrect' }
     | 'correct'
@@ -179,9 +180,16 @@ function extractExplicitTeacherMark(
   return null;
 }
 
+function hasExplicitNullSelfReview(input: ClassifySettledNodeOutcomeInput): boolean {
+  if (input.selfReview === null) return true;
+  if (input.selfReview !== undefined) return false;
+  return input.reviewEntry !== undefined && input.reviewEntry !== null && input.reviewEntry.selfReview === null;
+}
+
 function extractExplicitSelfVerdict(
   input: ClassifySettledNodeOutcomeInput,
 ): 'correct' | 'wrong' | null {
+  if (hasExplicitNullSelfReview(input)) return null;
   const raw = input.selfReview ?? input.reviewEntry?.selfReview ?? null;
   const verdict = typeof raw === 'string' ? raw : raw?.verdict ?? null;
   if (verdict === 'correct') return 'correct';
@@ -220,11 +228,14 @@ export function classifySettledNodeOutcome(
   if (selfVerdict === 'correct') return 'correct';
   if (selfVerdict === 'wrong') return 'wrong';
 
+  const answered = isGradeableDelivery(selectEffectiveNodeDelivery(nodeView));
+  if (gradingPolicy === 'reference_self' && hasExplicitNullSelfReview(input)) {
+    return answered ? 'pending_self_review' : 'unanswered';
+  }
+
   const rawOutcome = nodeView?.feedback?.verdictFields?.outcome;
   if (rawOutcome === 'correct') return 'correct';
   if (rawOutcome === 'partial') return 'wrong';
-
-  const answered = isGradeableDelivery(selectEffectiveNodeDelivery(nodeView));
   if (!answered) return 'unanswered';
 
   if (typeof rawOutcome === 'string' && WRONG_OUTCOME_SET.has(rawOutcome)) {
@@ -510,17 +521,39 @@ export function resolveReviewStripeClass(
   answersReleased: boolean,
   readOnly: boolean,
   answered: boolean,
+  reviewEntry?: SettledReviewOverrideInput | null,
 ): string {
+  const input: ClassifySettledNodeOutcomeInput = {
+    nodeView,
+    readOnly,
+    answersReleased,
+    reviewEntry,
+  };
+  const explicitTeacher = extractExplicitTeacherMark(input);
+  const explicitSelf = extractExplicitSelfVerdict(input);
   const showSemanticStripe =
     readOnly ||
     nodeView.feedback?.verdictFields !== undefined ||
-    nodeView.hasPendingEval;
+    nodeView.hasPendingEval ||
+    explicitTeacher !== null ||
+    explicitSelf !== null;
   if (!showSemanticStripe) return '';
-  const released = answersReleased || nodeView.feedback !== undefined;
+  const released =
+    answersReleased ||
+    nodeView.feedback !== undefined ||
+    explicitTeacher !== null ||
+    explicitSelf !== null;
   if (!released) {
-    return answered
-      ? 'border-l-[6px] border-l-sky-400'
-      : 'border-l-[6px] border-l-muted';
+    return answered ? 'border-l-[6px] border-l-sky-400' : 'border-l-[6px] border-l-muted';
+  }
+  if (explicitTeacher === 'correct' || explicitSelf === 'correct') {
+    return 'border-l-[6px] border-l-emerald-500';
+  }
+  if (explicitTeacher === 'wrong' || explicitSelf === 'wrong') {
+    return 'border-l-[6px] border-l-red-500';
+  }
+  if (reviewEntry?.selfReviewAllowed === true && hasExplicitNullSelfReview(input)) {
+    return answered ? 'border-l-[6px] border-l-amber-400' : 'border-l-[6px] border-l-muted';
   }
   const outcome = nodeView.feedback?.verdictFields?.outcome;
   if (outcome === 'correct') return 'border-l-[6px] border-l-emerald-500';

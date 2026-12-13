@@ -15,21 +15,44 @@ import {
 import { callApiData, isAbortReason, requestErrorMessage } from '@/lib/api-response';
 import { randomUuid } from '@/lib/uuid';
 import {
-  AiCaptureError,
-  type AiMaterialSelection,
-  captureAndUploadAiQuestionMaterials,
-  finalizeEmptyAiQuestionMaterials,
+  AiCaptureError, type AiMaterialSelection,
+  captureAndUploadAiQuestionMaterials, finalizeEmptyAiQuestionMaterials,
 } from './capture-ai-question-materials';
 import type { ShareViewStatusInfo } from './KernelAiLinkShareBox';
 
 const INAPP_POLL_BACKOFF_MS = [200, 400, 800, 1500] as const;
+const MAX_SHARE_CACHE_ENTRIES = 128;
 
 const shareViewStatusDataSchema = z
-  .object({
-    viewCount: z.number().int().min(0),
-    lastViewedAt: z.string().nullable(),
-  })
+  .object({ viewCount: z.number().int().min(0), lastViewedAt: z.string().nullable() })
   .strict();
+
+const cachedShareInfoByTaskKey = new Map<string, AiTaskShareData>();
+const cachedShareStatusByTaskKey = new Map<string, ShareViewStatusInfo>();
+const revokedShareTaskKeys = new Set<string>();
+
+function buildTaskShareCacheKey(accountId: string | null | undefined, attemptId: string, taskId: string): string {
+  return `${accountId ?? ''}:${attemptId}:${taskId}`;
+}
+
+function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V): void {
+  if (!map.has(key) && map.size >= MAX_SHARE_CACHE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function isSelectedChannelReady(
+  selectedChannel: AiTaskPublic['channel'],
+  statusData: AiStatusData | null,
+): boolean {
+  if (statusData === null || selectedChannel === 'link') return true;
+  if (statusData.channelDefault === null || statusData.channelDefault === selectedChannel) {
+    return statusData.connectionReady;
+  }
+  return true;
+}
 
 function fetchInit(signal?: AbortSignal): RequestInit {
   return signal ? { credentials: 'include', signal } : { credentials: 'include' };
@@ -49,6 +72,7 @@ export interface UseFormalQuestionAiControllerOptions {
   readonly runId: string;
   readonly attemptId: string;
   readonly questionId: string;
+  readonly accountId?: string | null | undefined;
   readonly isActive: boolean;
   readonly locationSearch: string;
   readonly draftKey: string;
@@ -59,16 +83,8 @@ export interface UseFormalQuestionAiControllerOptions {
 }
 
 export function useFormalQuestionAiController({
-  runId,
-  attemptId,
-  questionId,
-  isActive,
-  locationSearch,
-  draftKey,
-  questionInput,
-  materialSelection,
-  clearDraftForKey,
-  onBeforeCaptureFlush,
+  runId, attemptId, questionId, accountId, isActive, locationSearch,
+  draftKey, questionInput, materialSelection, clearDraftForKey, onBeforeCaptureFlush,
 }: UseFormalQuestionAiControllerOptions) {
   const runtime = useOptionalPortalRuntime();
   const queryClient = useContext(QueryClientContext);
@@ -81,6 +97,7 @@ export function useFormalQuestionAiController({
   const [composeNew, setComposeNew] = useState(false);
   const [shareInfo, setShareInfo] = useState<AiTaskShareData | null>(null);
   const [shareStatus, setShareStatus] = useState<ShareViewStatusInfo | null>(null);
+  const [shareRevoked, setShareRevoked] = useState(false);
   const [failedMaterialCapture, setFailedMaterialCapture] = useState<{
     readonly taskId: string;
     readonly selection: AiMaterialSelection;
@@ -110,6 +127,46 @@ export function useFormalQuestionAiController({
     const mutationId = randomUuid();
     pendingDraftMutationRef.current = { key: mutationKey, mutationId };
     return mutationId;
+  };
+
+  const cacheShareInfoForTask = (taskId: string, info: AiTaskShareData) => {
+    const key = buildTaskShareCacheKey(accountId, attemptId, taskId);
+    revokedShareTaskKeys.delete(key);
+    setBoundedMapEntry(cachedShareInfoByTaskKey, key, info);
+    cachedShareStatusByTaskKey.delete(key);
+  };
+
+  const clearCachedShareForTask = (taskId: string, markRevoked: boolean) => {
+    const key = buildTaskShareCacheKey(accountId, attemptId, taskId);
+    cachedShareInfoByTaskKey.delete(key);
+    cachedShareStatusByTaskKey.delete(key);
+    if (markRevoked) revokedShareTaskKeys.add(key);
+    else revokedShareTaskKeys.delete(key);
+  };
+
+  const hydrateCachedShareState = (taskId: string | null, resolvedTask?: AiTaskPublic | null) => {
+    if (!taskId) {
+      setShareInfo(null);
+      setShareStatus(null);
+      setShareRevoked(false);
+      return;
+    }
+    if (
+      resolvedTask &&
+      (resolvedTask.channel !== 'link' ||
+        resolvedTask.status === 'created' ||
+        resolvedTask.status === 'cancelled')
+    ) {
+      clearCachedShareForTask(taskId, resolvedTask.status === 'cancelled');
+      setShareInfo(null);
+      setShareStatus(null);
+      setShareRevoked(resolvedTask.status === 'cancelled');
+      return;
+    }
+    const key = buildTaskShareCacheKey(accountId, attemptId, taskId);
+    setShareInfo(cachedShareInfoByTaskKey.get(key) ?? null);
+    setShareStatus(cachedShareStatusByTaskKey.get(key) ?? null);
+    setShareRevoked(revokedShareTaskKeys.has(key));
   };
 
   useEffect(() => {
@@ -196,10 +253,10 @@ export function useFormalQuestionAiController({
     );
   }
 
-  function fetchShareStatusApi(taskId: string): Promise<ShareViewStatusInfo> {
+  function fetchShareStatusApi(taskId: string, signal?: AbortSignal): Promise<ShareViewStatusInfo> {
     return callApiData(shareViewStatusDataSchema, () =>
       fetch(`/api/student/ai/tasks/${encodeURIComponent(taskId)}/share/status`, {
-        method: 'GET', credentials: 'include',
+        method: 'GET', ...fetchInit(signal),
       }),
     );
   }
@@ -232,6 +289,7 @@ export function useFormalQuestionAiController({
     setErrorMsg(null);
     setShareInfo(null);
     setShareStatus(null);
+    setShareRevoked(false);
     setFailedMaterialCapture(null);
     setMessages([]);
     void (async () => {
@@ -251,15 +309,18 @@ export function useFormalQuestionAiController({
           }
         }
         if (ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== scope) return;
+        const mergedTasks = initialDetail ? upsertTaskList(list.tasks, initialDetail.task) : list.tasks;
+        const resolvedNextTask = nextTaskId ? (mergedTasks.find((t) => t.id === nextTaskId) ?? null) : null;
         setStatusData(st);
         if (st.channelDefault) setChannel(st.channelDefault);
-        setTasks(initialDetail ? upsertTaskList(list.tasks, initialDetail.task) : list.tasks);
+        setTasks(mergedTasks);
         if (initialDetail && nextTaskId) {
           preloadedDetailRef.current = { taskId: nextTaskId, detail: initialDetail };
           setMessages(initialDetail.messages);
         } else if (detailLoadErr !== null) {
           setErrorMsg(requestErrorMessage(detailLoadErr, '读取助教回复失败'));
         }
+        hydrateCachedShareState(nextTaskId, resolvedNextTask);
         setSelectedTaskId(nextTaskId);
       } catch (err) {
         if (isAbortReason(err) || ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== scope) return;
@@ -269,7 +330,7 @@ export function useFormalQuestionAiController({
       }
     })();
     return () => ac.abort();
-  }, [attemptId, questionId, urlAiTask]);
+  }, [accountId, attemptId, questionId, urlAiTask]);
 
   useEffect(() => {
     if (!selectedTaskId) {
@@ -307,6 +368,34 @@ export function useFormalQuestionAiController({
 
   const activeTask = tasks.find((t) => t.id === selectedTaskId) ?? null;
   const shouldPollInapp = activeTask !== null && needsInappPolling(activeTask);
+
+  useEffect(() => {
+    if (
+      !activeTask || composeNew || activeTask.channel !== 'link' ||
+      activeTask.status === 'created' || activeTask.status === 'cancelled' ||
+      shareInfo !== null || shareStatus !== null || shareRevoked
+    ) {
+      return;
+    }
+    const capturedScope = `${attemptId}:${questionId}`;
+    const capturedTaskId = activeTask.id;
+    const ac = new AbortController();
+    void fetchShareStatusApi(capturedTaskId, ac.signal)
+      .then((st) => {
+        if (ac.signal.aborted || !mountedRef.current || activeScopeRef.current !== capturedScope) return;
+        setBoundedMapEntry(
+          cachedShareStatusByTaskKey,
+          buildTaskShareCacheKey(accountId, attemptId, capturedTaskId),
+          st,
+        );
+        setShareStatus(st);
+      })
+      .catch(() => {});
+    return () => ac.abort();
+  }, [
+    accountId, activeTask?.channel, activeTask?.id, activeTask?.status,
+    attemptId, composeNew, questionId, shareInfo, shareRevoked, shareStatus,
+  ]);
 
   useEffect(() => {
     clearPollTimer();
@@ -382,14 +471,34 @@ export function useFormalQuestionAiController({
   }, [isActive, activeTask?.id, activeTask?.status, activeTask?.replyDeliveredAt]);
 
   const usable = statusData?.resolution.usable === true;
-  const connectionConfigured = statusData === null || statusData.connectionReady;
-  const showUnconnectedGuidance = usable && statusData !== null && !statusData.connectionReady;
-  const canComposeOnline = usable && connectionConfigured;
-  const canFollowup = canComposeOnline && !composeNew && activeTask !== null && activeTask.allowedActions.includes('followup');
+  const selectedChannelReady = isSelectedChannelReady(channel, statusData);
+  const showUnconnectedGuidance = usable && statusData !== null && !selectedChannelReady;
+  const canComposeOnline = usable && selectedChannelReady;
+  const followupChannelReady =
+    activeTask !== null ? isSelectedChannelReady(activeTask.channel, statusData) : selectedChannelReady;
+  const canFollowup =
+    usable && followupChannelReady && !composeNew && activeTask !== null && activeTask.allowedActions.includes('followup');
+
+  const autoActivateLinkShare = async (task: AiTaskPublic): Promise<{
+    readonly task: AiTaskPublic;
+    readonly share: AiTaskShareData | null;
+  }> => {
+    if (task.channel !== 'link') return { task, share: null };
+    const shared = await shareTaskApi(task.id);
+    cacheShareInfoForTask(task.id, shared);
+    return {
+      task: {
+        ...task,
+        status: 'paused',
+        allowedActions: task.allowedActions.filter((act) => act === 'share' || act === 'cancel'),
+      },
+      share: shared,
+    };
+  };
 
   const handleSend = async () => {
     const trimmed = questionInput.trim();
-    if (!trimmed || !canComposeOnline || busy) return;
+    if (!trimmed || (canFollowup ? false : !canComposeOnline) || busy) return;
     const capturedScope = activeScopeRef.current;
     const capturedDraftKey = draftKey;
     const capturedAttemptId = attemptId;
@@ -430,11 +539,8 @@ export function useFormalQuestionAiController({
         if (anyMaterialChecked) {
           try {
             const receipt = await captureAndUploadAiQuestionMaterials({
-              runId,
-              questionId: capturedQuestionId,
-              taskId: created.id,
-              selection: capturedSelection,
-              onBeforeCaptureFlush,
+              runId, questionId: capturedQuestionId, accountId, taskId: created.id,
+              selection: capturedSelection, onBeforeCaptureFlush,
             });
             taskWithMaterials = { ...created, materials: [...receipt.materials] };
           } catch (uploadErr) {
@@ -453,12 +559,9 @@ export function useFormalQuestionAiController({
         let autoShareInfo: AiTaskShareData | null = null;
         if (created.channel === 'link' && !materialUploadFailed) {
           try {
-            autoShareInfo = await shareTaskApi(created.id);
-            taskWithMaterials = {
-              ...taskWithMaterials,
-              status: 'paused',
-              allowedActions: taskWithMaterials.allowedActions.filter((act) => act === 'share' || act === 'cancel'),
-            };
+            const activated = await autoActivateLinkShare(taskWithMaterials);
+            taskWithMaterials = activated.task;
+            autoShareInfo = activated.share;
           } catch (shareErr) {
             if (mountedRef.current && activeScopeRef.current === capturedScope) {
               setErrorMsg(requestErrorMessage(shareErr, '自动生成分享链接失败，可手动点击生成分享链接'));
@@ -472,14 +575,13 @@ export function useFormalQuestionAiController({
         setComposeNew(false);
         setShareInfo(autoShareInfo);
         setShareStatus(null);
+        setShareRevoked(false);
         setMessages([]);
         mergeTaskIntoList(taskWithMaterials);
         setSelectedTaskId(taskWithMaterials.id);
       }
     } catch (err) {
-      if (mountedRef.current && activeScopeRef.current === capturedScope) {
-        setErrorMsg(requestErrorMessage(err, '发送求助失败'));
-      }
+      if (mountedRef.current && activeScopeRef.current === capturedScope) setErrorMsg(requestErrorMessage(err, '发送求助失败'));
     } finally {
       if (mountedRef.current && activeScopeRef.current === capturedScope) setBusy(false);
     }
@@ -492,26 +594,21 @@ export function useFormalQuestionAiController({
     setErrorMsg(null);
     try {
       const receipt = await captureAndUploadAiQuestionMaterials({
-        runId,
-        questionId,
-        taskId: activeTask.id,
-        selection: failedMaterialCapture.selection,
-        onBeforeCaptureFlush,
+        runId, questionId, accountId, taskId: activeTask.id,
+        selection: failedMaterialCapture.selection, onBeforeCaptureFlush,
       });
       let nextTask: AiTaskPublic = { ...activeTask, materials: [...receipt.materials] };
       let nextShare: AiTaskShareData | null = shareInfo;
       if (activeTask.channel === 'link' && !nextShare) {
-        nextShare = await shareTaskApi(activeTask.id);
-        nextTask = {
-          ...nextTask,
-          status: 'paused',
-          allowedActions: nextTask.allowedActions.filter((act) => act === 'share' || act === 'cancel'),
-        };
+        const activated = await autoActivateLinkShare(nextTask);
+        nextTask = activated.task;
+        nextShare = activated.share;
       }
       invalidateAiCaches();
       if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
       setFailedMaterialCapture(null);
       setShareInfo(nextShare);
+      setShareRevoked(false);
       mergeTaskIntoList(nextTask);
     } catch (err) {
       if (mountedRef.current && activeScopeRef.current === capturedScope) {
@@ -532,17 +629,15 @@ export function useFormalQuestionAiController({
       let nextTask = activeTask;
       let nextShare: AiTaskShareData | null = shareInfo;
       if (activeTask.channel === 'link' && !nextShare) {
-        nextShare = await shareTaskApi(activeTask.id);
-        nextTask = {
-          ...nextTask,
-          status: 'paused',
-          allowedActions: nextTask.allowedActions.filter((act) => act === 'share' || act === 'cancel'),
-        };
+        const activated = await autoActivateLinkShare(nextTask);
+        nextTask = activated.task;
+        nextShare = activated.share;
       }
       invalidateAiCaches();
       if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
       setFailedMaterialCapture(null);
       setShareInfo(nextShare);
+      setShareRevoked(false);
       mergeTaskIntoList(nextTask);
     } catch (err) {
       if (mountedRef.current && activeScopeRef.current === capturedScope) {
@@ -560,8 +655,14 @@ export function useFormalQuestionAiController({
     setErrorMsg(null);
     try {
       const updated = await taskActionApi(activeTask.id, action);
+      if (action === 'cancel' || updated.status === 'cancelled') clearCachedShareForTask(activeTask.id, true);
       invalidateAiCaches();
       if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
+      if (action === 'cancel' || updated.status === 'cancelled') {
+        setShareInfo(null);
+        setShareStatus(null);
+        setShareRevoked(true);
+      }
       mergeTaskIntoList(updated);
     } catch (err) {
       if (mountedRef.current && activeScopeRef.current === capturedScope) setErrorMsg(requestErrorMessage(err, '操作执行失败'));
@@ -577,9 +678,11 @@ export function useFormalQuestionAiController({
     setErrorMsg(null);
     try {
       const shared = await shareTaskApi(activeTask.id);
+      cacheShareInfoForTask(activeTask.id, shared);
       if (mountedRef.current && activeScopeRef.current === capturedScope) {
         setShareInfo(shared);
         setShareStatus(null);
+        setShareRevoked(false);
         if (activeTask.channel === 'link' && activeTask.status === 'created') {
           mergeTaskIntoList({
             ...activeTask,
@@ -602,9 +705,11 @@ export function useFormalQuestionAiController({
     setErrorMsg(null);
     try {
       await revokeShareApi(activeTask.id);
+      clearCachedShareForTask(activeTask.id, true);
       if (mountedRef.current && activeScopeRef.current === capturedScope) {
         setShareInfo(null);
         setShareStatus(null);
+        setShareRevoked(true);
       }
     } catch (err) {
       if (mountedRef.current && activeScopeRef.current === capturedScope) setErrorMsg(requestErrorMessage(err, '撤销分享链接失败'));
@@ -620,6 +725,11 @@ export function useFormalQuestionAiController({
     setErrorMsg(null);
     try {
       const st = await fetchShareStatusApi(activeTask.id);
+      setBoundedMapEntry(
+        cachedShareStatusByTaskKey,
+        buildTaskShareCacheKey(accountId, attemptId, activeTask.id),
+        st,
+      );
       if (mountedRef.current && activeScopeRef.current === capturedScope) setShareStatus(st);
     } catch (err) {
       if (mountedRef.current && activeScopeRef.current === capturedScope) setErrorMsg(requestErrorMessage(err, '读取链接查看记录失败'));
@@ -656,45 +766,23 @@ export function useFormalQuestionAiController({
     setComposeNew(true);
     setShareInfo(null);
     setShareStatus(null);
+    setShareRevoked(false);
   };
 
   const selectTaskById = (taskId: string) => {
     pendingDraftMutationRef.current = null;
     setComposeNew(false);
-    setShareInfo(null);
-    setShareStatus(null);
+    hydrateCachedShareState(taskId, tasks.find((t) => t.id === taskId) ?? null);
     setMessages([]);
     setSelectedTaskId(taskId);
   };
 
   return {
-    statusData,
-    tasks,
-    selectedTaskId,
-    activeTask,
-    messages,
-    channel,
-    setChannel,
-    composeNew,
-    shareInfo,
-    shareStatus,
-    failedMaterialCapture,
-    errorMsg,
-    loading,
-    busy,
-    usable,
-    showUnconnectedGuidance,
-    canComposeOnline,
-    canFollowup,
-    handleSend,
-    handleRetryMaterialUpload,
-    handleFallbackTextOnly,
-    handleTaskAction,
-    handleShare,
-    handleRevokeShare,
-    handleRefreshShareStatus,
-    handleUpdatePendingQuestion,
-    startComposeNew,
-    selectTaskById,
+    statusData, tasks, selectedTaskId, activeTask, messages, channel, setChannel,
+    composeNew, shareInfo, shareStatus, shareRevoked, failedMaterialCapture,
+    errorMsg, loading, busy, usable, showUnconnectedGuidance, canComposeOnline,
+    canFollowup, handleSend, handleRetryMaterialUpload, handleFallbackTextOnly,
+    handleTaskAction, handleShare, handleRevokeShare, handleRefreshShareStatus,
+    handleUpdatePendingQuestion, startComposeNew, selectTaskById,
   };
 }

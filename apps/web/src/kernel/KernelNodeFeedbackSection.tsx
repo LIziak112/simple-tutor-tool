@@ -491,7 +491,11 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
     ) : null;
 
   return (
-    <div className="space-y-3 pt-1 text-sm leading-relaxed">
+    <div
+      data-slot="node-feedback-spoiler"
+      data-ai-capture-exclude="true"
+      className="space-y-3 pt-1 text-sm leading-relaxed"
+    >
       {feedbackReleased && refEntry && !hideOuterSpoilers ? (
         fillComparison ? (
           <div className="space-y-2.5 border-t border-border pt-3 text-sm" data-slot="fill-blanks-comparison">
@@ -609,7 +613,11 @@ export function KernelNodeFeedbackSection(p: KernelNodeFeedbackSectionProps) {
       ) : null}
 
       {feedbackReleased && !hideOuterSpoilers && hintEntries.length > 0 ? (
-        <div className="space-y-2 border-t border-border pt-3">
+        <div
+          data-slot="node-hint-spoiler"
+          data-ai-capture-exclude="true"
+          className="space-y-2 border-t border-border pt-3"
+        >
           {hintEntries.map(([key, val]) => (
             <div key={key} className="space-y-1 border-l-2 border-amber-400/80 pl-3">
               <div className="text-xs font-medium text-muted-foreground">

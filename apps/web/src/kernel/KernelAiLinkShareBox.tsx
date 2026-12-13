@@ -18,11 +18,13 @@ export interface ShareViewStatusInfo {
 export interface KernelAiLinkShareBoxProps {
   readonly runId: string;
   readonly questionId: string;
+  readonly accountId?: string | null | undefined;
   readonly task: AiTaskPublic | null;
   readonly draftQuestionText: string;
   readonly materialSelection: AiMaterialSelection;
   readonly shareInfo: AiTaskShareData | null;
   readonly shareStatus: ShareViewStatusInfo | null;
+  readonly shareRevoked?: boolean | undefined;
   readonly busy: boolean;
   readonly onGenerateOrRegenerateShare?: (() => Promise<void>) | undefined;
   readonly onRevokeShare?: (() => Promise<void>) | undefined;
@@ -42,11 +44,13 @@ const ACTION_BTN_CLS =
 export function KernelAiLinkShareBox({
   runId,
   questionId,
+  accountId,
   task,
   draftQuestionText,
   materialSelection,
   shareInfo,
   shareStatus,
+  shareRevoked = false,
   busy,
   onGenerateOrRegenerateShare,
   onRevokeShare,
@@ -70,6 +74,12 @@ export function KernelAiLinkShareBox({
   );
   const isMcpTask = task?.channel === 'mcp';
   const isLinkTask = task?.channel === 'link' || shareInfo !== null;
+  const hasActiveServerLinkShare = Boolean(
+    task?.channel === 'link' &&
+      task.status !== 'created' &&
+      task.status !== 'cancelled' &&
+      !shareRevoked,
+  );
   const effectiveQuestion = task?.question ?? draftQuestionText;
 
   const handleCopyLinkAndPrompt = async () => {
@@ -103,6 +113,7 @@ export function KernelAiLinkShareBox({
       const count = await downloadSelectedQuestionMaterials({
         runId,
         questionId,
+        accountId,
         activeTask: task,
         selection: materialSelection,
       });
@@ -129,6 +140,7 @@ export function KernelAiLinkShareBox({
   return (
     <div
       data-slot="ai-link-share-box"
+      data-ai-capture-exclude="true"
       className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-card/85 p-3 text-[11px]"
     >
       {isMcpTask && task ? (
@@ -141,20 +153,26 @@ export function KernelAiLinkShareBox({
         </p>
       ) : null}
 
-      {isLinkTask && shareInfo ? (
+      {isLinkTask && (shareInfo !== null || hasActiveServerLinkShare) ? (
         <div className="space-y-2">
-          <div className="space-y-1">
-            <label className="block font-medium text-muted-foreground">
-              只读分享链接（有效期至 {formatShareExpiryLabel(shareInfo.expiresAt)}）
-            </label>
-            <input
-              type="text"
-              readOnly
-              aria-label="分享链接"
-              value={shareInfo.ticketUrl}
-              className="min-h-8 w-full rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-[11px] text-foreground"
-            />
-          </div>
+          {shareInfo ? (
+            <div className="space-y-1">
+              <label className="block font-medium text-muted-foreground">
+                只读分享链接（有效期至 {formatShareExpiryLabel(shareInfo.expiresAt)}）
+              </label>
+              <input
+                type="text"
+                readOnly
+                aria-label="分享链接"
+                value={shareInfo.ticketUrl}
+                className="min-h-8 w-full rounded-lg border border-[var(--border-control)] bg-card px-2.5 py-1 text-[11px] text-foreground"
+              />
+            </div>
+          ) : (
+            <p className="text-muted-foreground">
+              当前分享链接仍在有效期内；如需再次复制完整链接可点击重新生成，或随时刷新查看状态与撤销分享链接。
+            </p>
+          )}
 
           <p className="flex items-start gap-1.5 rounded-lg bg-[var(--surface-subtle)]/65 px-2.5 py-1.5 leading-relaxed text-muted-foreground">
             <ShieldAlert aria-hidden className="mt-0.5 size-3.5 shrink-0 text-amber-600" />
@@ -164,16 +182,18 @@ export function KernelAiLinkShareBox({
           </p>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleCopyLinkAndPrompt()}
-              className={ACTION_BTN_CLS}
-            >
-              <Copy aria-hidden className="size-3" />
-              <span>一键复制提问与链接</span>
-            </button>
-            {canShare && onGenerateOrRegenerateShare ? (
+            {shareInfo ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleCopyLinkAndPrompt()}
+                className={ACTION_BTN_CLS}
+              >
+                <Copy aria-hidden className="size-3" />
+                <span>一键复制提问与链接</span>
+              </button>
+            ) : null}
+            {(canShare || hasActiveServerLinkShare) && onGenerateOrRegenerateShare ? (
               <button
                 type="button"
                 disabled={busy}

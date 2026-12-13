@@ -8,6 +8,7 @@ import {
   studentAnswerFromScalar,
 } from '@tutor/contract';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+import { isStandaloneCurrencyDollarAt } from './kernel-answer-math-formatters.js';
 import { questionInkAnchor } from './question-ink-anchors.js';
 
 export interface MatchingInput {
@@ -22,10 +23,8 @@ export interface MatchingSlotRenderContext extends SlotInputRenderContext {
   };
 }
 
-const CURRENCY_TOKEN_RE = /^\$\d[\d,]*(?:\.\d+)?/;
 const INLINE_CODE_SPAN_RE = /`+([^`\n]+?)`+/g;
 const ESCAPED_PUNCT_RE = /\\([\\`*_~[\]()$])/g;
-const CJK_OR_FULLWIDTH_RE = /[\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]/;
 
 function findUnescapedDollar(text: string, fromIndex: number): number {
   let idx = fromIndex;
@@ -42,7 +41,7 @@ function findUnescapedDollar(text: string, fromIndex: number): number {
 }
 
 function stripBasicMathPreservingCurrency(input: string): string {
-  let text = input
+  const text = input
     .replace(/\$\$([\s\S]+?)\$\$/g, '$1')
     .replace(/\\\(([\s\S]+?)\\\)/g, '$1')
     .replace(/\\\[([\s\S]+?)\\\]/g, '$1');
@@ -51,24 +50,11 @@ function stripBasicMathPreservingCurrency(input: string): string {
   let i = 0;
   while (i < text.length) {
     if (text[i] === '$') {
-      const curr = CURRENCY_TOKEN_RE.exec(text.slice(i));
-      if (curr) {
-        const after = i + curr[0].length;
-        if (text[after] !== '$') {
-          const nextDollar = findUnescapedDollar(text, after);
-          const between = nextDollar >= 0 ? text.slice(after, nextDollar) : '';
-          const afterNext = nextDollar >= 0 ? text[nextDollar + 1] : undefined;
-          const isCurrency =
-            nextDollar < 0 ||
-            (afterNext !== undefined && /\d/.test(afterNext)) ||
-            CJK_OR_FULLWIDTH_RE.test(between) ||
-            /\b[a-zA-Z]{2,}\b/.test(between.replace(/\\[a-zA-Z]+/g, ''));
-          if (isCurrency) {
-            out += curr[0];
-            i = after;
-            continue;
-          }
-        }
+      const currencyLen = isStandaloneCurrencyDollarAt(text, i);
+      if (currencyLen > 0) {
+        out += text.slice(i, i + currencyLen);
+        i += currencyLen;
+        continue;
       }
       const close = findUnescapedDollar(text, i + 1);
       if (close > i + 1) {
@@ -99,6 +85,7 @@ export function summarizePlainPreview(md: string, maxChars = 68): string {
   working = working.replace(ESCAPED_PUNCT_RE, (_m, ch: string) => hold(ch));
   working = stripBasicMathPreservingCurrency(working);
   working = working
+    .replace(/\\text\s*\{([^{}\n]*)\}/g, '$1')
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')

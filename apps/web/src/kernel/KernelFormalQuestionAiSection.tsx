@@ -124,6 +124,7 @@ export function KernelFormalQuestionAiSection({
     runId,
     attemptId,
     questionId,
+    accountId,
     isActive,
     locationSearch,
     draftKey,
@@ -176,8 +177,8 @@ export function KernelFormalQuestionAiSection({
         >
           <p className="leading-relaxed text-foreground">
             {ctrl.statusData?.channelDefault === null
-              ? '尚未配置可用的 AI 助教连接。请先前往设置配置页内模型、外部 MCP 或分享链接通道，也可使用下方本地兜底复制题目与下载手写图片。'
-              : '当前默认 AI 助教连接凭证需重新配置，请前往设置检查并更新连接后再发送在线求助。'}
+              ? '尚未配置可用的 AI 助教连接。请先前往设置配置页内模型、外部 MCP 或切换至分享链接通道，也可使用下方本地兜底复制题目与下载手写图片。'
+              : '当前默认 AI 助教连接凭证需重新配置，请前往设置检查并更新连接，或在下方切换至分享链接/外部工具通道发起求助。'}
           </p>
           <div className="flex flex-wrap items-center gap-2">
             {hasRouter ? (
@@ -201,6 +202,7 @@ export function KernelFormalQuestionAiSection({
           <KernelAiLinkShareBox
             runId={runId}
             questionId={questionId}
+            accountId={accountId}
             task={null}
             draftQuestionText={questionInput}
             materialSelection={materialSelection}
@@ -240,7 +242,7 @@ export function KernelFormalQuestionAiSection({
           <MessageSquareText aria-hidden className="size-3.5 shrink-0" />
           <span>本题求助记录（{ctrl.tasks.length}）</span>
         </div>
-        {activeTask && ctrl.canComposeOnline && !ctrl.composeNew ? (
+        {activeTask && ctrl.usable && !ctrl.composeNew ? (
           <button
             type="button"
             onClick={ctrl.startComposeNew}
@@ -301,11 +303,13 @@ export function KernelFormalQuestionAiSection({
             <KernelAiLinkShareBox
               runId={runId}
               questionId={questionId}
+              accountId={accountId}
               task={activeTask}
               draftQuestionText={questionInput}
               materialSelection={materialSelection}
               shareInfo={ctrl.shareInfo}
               shareStatus={ctrl.shareStatus}
+              shareRevoked={ctrl.shareRevoked}
               busy={ctrl.busy}
               onGenerateOrRegenerateShare={ctrl.handleShare}
               onRevokeShare={ctrl.handleRevokeShare}
@@ -398,7 +402,7 @@ export function KernelFormalQuestionAiSection({
                   <button
                     key={opt.value}
                     type="button"
-                    disabled={!ctrl.canComposeOnline || ctrl.busy}
+                    disabled={!ctrl.usable || ctrl.busy}
                     aria-pressed={ctrl.channel === opt.value}
                     onClick={() => ctrl.setChannel(opt.value)}
                     className={`min-h-7 max-md:min-h-11 pointer-coarse:min-h-11 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
@@ -442,7 +446,7 @@ export function KernelFormalQuestionAiSection({
               ref={inputRef}
               id={inputId}
               type="text"
-              disabled={!ctrl.canComposeOnline || ctrl.busy}
+              disabled={!(ctrl.canComposeOnline || ctrl.canFollowup) || ctrl.busy}
               value={questionInput}
               onChange={(e) => setQuestionInput(e.target.value)}
               onKeyDown={(e) => {
@@ -453,7 +457,7 @@ export function KernelFormalQuestionAiSection({
               }}
               placeholder={
                 ctrl.showUnconnectedGuidance
-                  ? '请先前往设置配置 AI 助教连接…'
+                  ? '请先前往设置配置 AI 助教连接，或切换至分享链接通道…'
                   : ctrl.canFollowup
                     ? '围绕本题回复继续追问…'
                     : '输入本题卡住的步骤或疑问…'
@@ -462,7 +466,7 @@ export function KernelFormalQuestionAiSection({
             />
             <button
               type="button"
-              disabled={!ctrl.canComposeOnline || ctrl.busy || !questionInput.trim()}
+              disabled={!(ctrl.canComposeOnline || ctrl.canFollowup) || ctrl.busy || !questionInput.trim()}
               onClick={() => void ctrl.handleSend()}
               className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl bg-primary px-3.5 py-1.5 font-medium text-primary-foreground shadow-2xs transition-colors hover:bg-primary/90 disabled:opacity-50"
             >

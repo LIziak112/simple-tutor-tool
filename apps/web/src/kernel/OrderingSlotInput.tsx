@@ -5,6 +5,152 @@ import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { questionInkAnchor } from './question-ink-anchors.js';
 
 const orderingSchema = questionPublicSchema.pick({ orderingItems: true, sortableCount: true });
+const ORDERING_LAYOUT_STORAGE_PREFIX = 'ownclass:ordering-slot-layout:v1:';
+const MAX_FALLBACK_LAYOUT_ENTRIES = 64;
+
+interface PersistedOrderingLayout {
+  readonly seq: string;
+  readonly entries: readonly (readonly [number, string])[];
+  readonly targetSlotPos: number | null;
+}
+
+const orderingLayoutMemoryFallback = new Map<string, PersistedOrderingLayout>();
+
+function buildOrderingLayoutKey(
+  nodeId: string,
+  slotId: string,
+  itemId: string | undefined,
+): string {
+  return `${ORDERING_LAYOUT_STORAGE_PREFIX}${JSON.stringify([nodeId, slotId, itemId ?? ''])}`;
+}
+
+function writePersistedOrderingLayout(
+  key: string,
+  layout: PersistedOrderingLayout | null,
+): void {
+  if (layout === null) {
+    orderingLayoutMemoryFallback.delete(key);
+    if (typeof window !== 'undefined') {
+      try {
+        window.sessionStorage.removeItem(key);
+      } catch {
+        // Ignore restricted sessionStorage
+      }
+    }
+    return;
+  }
+  if (
+    !orderingLayoutMemoryFallback.has(key) &&
+    orderingLayoutMemoryFallback.size >= MAX_FALLBACK_LAYOUT_ENTRIES
+  ) {
+    const oldest = orderingLayoutMemoryFallback.keys().next().value;
+    if (oldest !== undefined) orderingLayoutMemoryFallback.delete(oldest);
+  }
+  orderingLayoutMemoryFallback.set(key, layout);
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(key, JSON.stringify(layout));
+    } catch {
+      // Ignore quota or privacy-mode storage errors
+    }
+  }
+}
+
+function parsePersistedLayoutCandidate(raw: unknown): PersistedOrderingLayout | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec['seq'] !== 'string' || !Array.isArray(rec['entries'])) return null;
+  const entries: Array<readonly [number, string]> = [];
+  for (const pair of rec['entries']) {
+    if (
+      !Array.isArray(pair) ||
+      pair.length !== 2 ||
+      typeof pair[0] !== 'number' ||
+      !Number.isInteger(pair[0]) ||
+      typeof pair[1] !== 'string' ||
+      pair[1].length === 0
+    ) {
+      return null;
+    }
+    entries.push([pair[0], pair[1]] as const);
+  }
+  const target = rec['targetSlotPos'];
+  const targetSlotPos =
+    typeof target === 'number' && Number.isInteger(target) ? target : null;
+  return { seq: rec['seq'], entries, targetSlotPos };
+}
+
+function readRawPersistedLayout(key: string): PersistedOrderingLayout | null {
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.sessionStorage.getItem(key);
+      if (raw !== null) {
+        const parsed = parsePersistedLayoutCandidate(JSON.parse(raw));
+        if (parsed) return parsed;
+      } else {
+        return null;
+      }
+    } catch {
+      // Fall back to in-memory map when sessionStorage is inaccessible
+    }
+  }
+  return orderingLayoutMemoryFallback.get(key) ?? null;
+}
+
+function serializeOrderingAssignment(
+  positions: readonly number[],
+  fixed: ReadonlyMap<number, { readonly id: string }>,
+  movableByPos: ReadonlyMap<number, string>,
+): string {
+  if (movableByPos.size === 0) return '';
+  const sequence: string[] = [];
+  for (const position of positions) {
+    const fixedItem = fixed.get(position);
+    if (fixedItem) {
+      sequence.push(fixedItem.id);
+      continue;
+    }
+    const movId = movableByPos.get(position);
+    if (movId !== undefined) {
+      sequence.push(movId);
+    }
+  }
+  return JSON.stringify({ kind: 'ordering', sequence });
+}
+
+function readValidatedPersistedOrderingLayout(
+  key: string,
+  rawValue: string,
+  positions: readonly number[],
+  movablePositions: readonly number[],
+  fixed: ReadonlyMap<number, { readonly id: string }>,
+  movableIds: ReadonlySet<string>,
+  limit: number,
+): { readonly slots: Map<number, string>; readonly targetSlotPos: number | null } | null {
+  if (!rawValue) return null;
+  const saved = readRawPersistedLayout(key);
+  if (!saved || saved.seq !== rawValue) return null;
+  const movablePosSet = new Set(movablePositions);
+  const restored = new Map<number, string>();
+  const seenIds = new Set<string>();
+  for (const [pos, id] of saved.entries) {
+    if (
+      !movablePosSet.has(pos) ||
+      restored.has(pos) ||
+      !movableIds.has(id) ||
+      seenIds.has(id) ||
+      restored.size >= limit
+    ) {
+      return null;
+    }
+    restored.set(pos, id);
+    seenIds.add(id);
+  }
+  if (serializeOrderingAssignment(positions, fixed, restored) !== rawValue) {
+    return null;
+  }
+  return { slots: restored, targetSlotPos: saved.targetSlotPos };
+}
 
 export function readOrderingInput(item: PublicItemDto | undefined) {
   if (item?.kind !== 'ownclass.question.ordering') return undefined;
@@ -100,7 +246,8 @@ export function parseOrderingSlotAssignment(
 const buttonClass =
   'min-h-11 rounded-lg border border-[var(--border-control)] px-3 text-sm focus-visible:outline-2 disabled:opacity-50';
 
-export function OrderingSlotInput({ item, value, onChange, disabled }: SlotInputRenderContext) {
+export function OrderingSlotInput({ nodeId, slot, item, value, onChange, disabled }: SlotInputRenderContext) {
+  const layoutKey = buildOrderingLayoutKey(nodeId, slot.slotId, item?.itemId);
   const [localOverride, setLocalOverride] = useState<{
     readonly seq: string;
     readonly slots: ReadonlyMap<number, string>;
@@ -128,6 +275,15 @@ export function OrderingSlotInput({ item, value, onChange, disabled }: SlotInput
   const movableIdSet = new Set(byId.keys());
   const movablePositions = positions.filter((position) => !fixed.has(position));
 
+  const persistedLayout = readValidatedPersistedOrderingLayout(
+    layoutKey,
+    value,
+    positions,
+    movablePositions,
+    fixed,
+    movableIdSet,
+    limit,
+  );
   const parsedAssignment = parseOrderingSlotAssignment(
     value,
     movablePositions,
@@ -136,36 +292,36 @@ export function OrderingSlotInput({ item, value, onChange, disabled }: SlotInput
     limit,
   );
   const selectedByPosition: ReadonlyMap<number, string> =
-    localOverride && localOverride.seq === value ? localOverride.slots : parsedAssignment;
+    localOverride && localOverride.seq === value
+      ? localOverride.slots
+      : (persistedLayout?.slots ?? parsedAssignment);
 
   const selectedIds = new Set(selectedByPosition.values());
   const emptyMovablePositions = movablePositions.filter((pos) => !selectedByPosition.has(pos));
+  const preferredTargetPos = targetSlotPos ?? persistedLayout?.targetSlotPos ?? null;
   const activeTargetPos =
-    targetSlotPos !== null && emptyMovablePositions.includes(targetSlotPos)
-      ? targetSlotPos
+    preferredTargetPos !== null && emptyMovablePositions.includes(preferredTargetPos)
+      ? preferredTargetPos
       : (emptyMovablePositions[0] ?? null);
 
   const anchor = (id: string) => (item ? questionInkAnchor(item, 'option', id) : undefined);
 
-  function commitAssignment(nextMap: ReadonlyMap<number, string>) {
+  function commitAssignment(
+    nextMap: ReadonlyMap<number, string>,
+    nextTargetSlotPos: number | null,
+  ) {
     if (nextMap.size === 0) {
+      writePersistedOrderingLayout(layoutKey, null);
       setLocalOverride(null);
       onChange('');
       return;
     }
-    const sequence: string[] = [];
-    for (const position of positions) {
-      const fixedItem = fixed.get(position);
-      if (fixedItem) {
-        sequence.push(fixedItem.id);
-        continue;
-      }
-      const movId = nextMap.get(position);
-      if (movId !== undefined) {
-        sequence.push(movId);
-      }
-    }
-    const serialized = JSON.stringify({ kind: 'ordering', sequence });
+    const serialized = serializeOrderingAssignment(positions, fixed, nextMap);
+    writePersistedOrderingLayout(layoutKey, {
+      seq: serialized,
+      entries: [...nextMap.entries()],
+      targetSlotPos: nextTargetSlotPos,
+    });
     setLocalOverride({ seq: serialized, slots: new Map(nextMap) });
     onChange(serialized);
   }
@@ -185,7 +341,7 @@ export function OrderingSlotInput({ item, value, onChange, disabled }: SlotInput
     } else {
       next.delete(position);
     }
-    commitAssignment(next);
+    commitAssignment(next, targetSlotPos);
   }
 
   function addCandidate(candidateId: string) {
@@ -193,19 +349,19 @@ export function OrderingSlotInput({ item, value, onChange, disabled }: SlotInput
     const next = new Map(selectedByPosition);
     next.set(activeTargetPos, candidateId);
     setTargetSlotPos(null);
-    commitAssignment(next);
+    commitAssignment(next, null);
   }
 
   function removeAtPosition(position: number) {
     const next = new Map(selectedByPosition);
     next.delete(position);
     setTargetSlotPos(position);
-    commitAssignment(next);
+    commitAssignment(next, position);
   }
 
   function clearMovableSelection() {
     setTargetSlotPos(null);
-    commitAssignment(new Map());
+    commitAssignment(new Map(), null);
   }
 
   return (

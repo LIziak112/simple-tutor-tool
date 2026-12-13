@@ -91,15 +91,25 @@ const INITIAL_JSDOM_TO_DATA_URL =
     ? HTMLCanvasElement.prototype.toDataURL
     : null;
 
-const FORBIDDEN_CONTEXT_SELECTORS = [
+export const FORBIDDEN_CONTEXT_SELECTORS = [
+  '[data-ai-capture-exclude="true"]',
+  '[data-slot="node-feedback-spoiler"]',
+  '[data-slot="node-hint-spoiler"]',
+  '[data-slot="fill-blanks-comparison"]',
+  '[data-slot="response-variants"]',
+  '[data-slot="feedback-release-notice"]',
   '[data-slot="ai-companion-dock-rail"]',
   '[data-slot="ai-companion-floating-drawer"]',
+  '[data-slot="ai-link-share-box"]',
   '[data-slot="correction-spoiler-panel"]',
   '[data-slot="kernel-attempt-result-summary"]',
   '[data-slot="grading-rubric-pane"]',
+  'section[aria-label="排序自评"]',
+  'section[aria-label="对照自评"]',
+  'section[aria-label="开放题量表评定"]',
 ] as const;
 
-function isInsideForbiddenSubtree(node: Element, boundary: Element): boolean {
+export function isInsideForbiddenAiCaptureSubtree(node: Element, boundary: Element): boolean {
   let cur: Element | null = node;
   while (cur && cur !== boundary) {
     for (const sel of FORBIDDEN_CONTEXT_SELECTORS) {
@@ -110,7 +120,7 @@ function isInsideForbiddenSubtree(node: Element, boundary: Element): boolean {
   return false;
 }
 
-function extractReadableTextWithTex(root: Element): string {
+function extractReadableTextWithTex(root: Element, boundary: Element): string {
   const parts: string[] = [];
   const walk = (node: Node): void => {
     if (node.nodeType === Node.TEXT_NODE) {
@@ -120,6 +130,7 @@ function extractReadableTextWithTex(root: Element): string {
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const el = node as Element;
+    if (isInsideForbiddenAiCaptureSubtree(el, boundary)) return;
     if (el.classList.contains('katex')) {
       const tex = el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
       if (tex) {
@@ -159,18 +170,24 @@ export function extractVisibleQuestionStemContext(
 
   const headerNode = cardEl.querySelector('[data-slot="question-header"]');
   const rawHeader =
-    headerNode && !isInsideForbiddenSubtree(headerNode, cardEl)
+    headerNode && !isInsideForbiddenAiCaptureSubtree(headerNode, cardEl)
       ? (headerNode.querySelector('p')?.textContent ?? '').replace(/\s+/g, ' ').trim()
       : '';
   const headerTitle = rawHeader || `题目 ${questionId}`;
   if (manualText) return { headerTitle, stemText: manualText };
 
+  const explicitStemContainer = cardEl.querySelector('[data-slot="question-stem"]');
+  const searchRoot =
+    explicitStemContainer && !isInsideForbiddenAiCaptureSubtree(explicitStemContainer, cardEl)
+      ? explicitStemContainer
+      : cardEl;
+
   const stemFragments: string[] = [];
-  const markdownNodes = cardEl.querySelectorAll('.rich-markdown');
+  const markdownNodes = searchRoot.querySelectorAll('.rich-markdown');
   for (let i = 0; i < markdownNodes.length; i += 1) {
     const md = markdownNodes[i];
-    if (!md || isInsideForbiddenSubtree(md, cardEl)) continue;
-    const extracted = extractReadableTextWithTex(md);
+    if (!md || isInsideForbiddenAiCaptureSubtree(md, cardEl)) continue;
+    const extracted = extractReadableTextWithTex(md, cardEl);
     if (extracted) stemFragments.push(extracted);
     if (stemFragments.join(' ').length >= 360) break;
   }

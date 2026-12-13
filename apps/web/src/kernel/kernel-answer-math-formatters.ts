@@ -12,18 +12,10 @@ export interface StructuredFillBlankComparisonItem {
   readonly referenceMarkdown: string | null;
 }
 
-const BARE_LATEX_CMD_RE = /\\[a-zA-Z]+/;
-const BARE_SUPER_RE = /(?<![A-Za-z0-9_\\])[A-Za-z\d)\]}]+\^(?:\{[^{}\n]+\}|[+-]?[A-Za-z\d]+)/;
-const BARE_SUB_RE = /(?<![A-Za-z0-9_\\])[A-Za-z]_(?:\{[^{}\n]+\}|\d+|[ijknmxyab](?![A-Za-z0-9_]))/;
 const CURRENCY_PREFIX_RE = /^\$\d[\d,]*(?:\.\d+)?/;
 const INLINE_CODE_PREFIX_RE = /^`+[^`\n]*?`+/;
 const CJK_OR_FULLWIDTH_RE = /[\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]/;
-const MIXED_MATH_CANDIDATE_RE =
-  /(?:\\[a-zA-Z]+(?:\s*\{(?:[^{}\n]|\{[^{}\n]*\})*\})*|(?<![A-Za-z0-9_\\])[A-Za-z\d)\]}]+\^(?:\{[^{}\n]+\}|[+-]?[A-Za-z\d]+)|(?<![A-Za-z0-9_\\])[A-Za-z]_(?:\{[^{}\n]+\}|\d+|[ijknmxyab](?![A-Za-z0-9_]))|\d+(?:\.\d+)?|(?<![A-Za-z0-9_\\])[A-Za-z](?![A-Za-z0-9_])|[+\-*/=<>()[\]])(?:[ \t]*(?:\\[a-zA-Z]+(?:\s*\{(?:[^{}\n]|\{[^{}\n]*\})*\})*|(?<![A-Za-z0-9_\\])[A-Za-z\d)\]}]+\^(?:\{[^{}\n]+\}|[+-]?[A-Za-z\d]+)|(?<![A-Za-z0-9_\\])[A-Za-z]_(?:\{[^{}\n]+\}|\d+|[ijknmxyab](?![A-Za-z0-9_]))|\d+(?:\.\d+)?|(?<![A-Za-z0-9_\\])[A-Za-z](?![A-Za-z0-9_])|[+\-*/=<>()[\]]))*/g;
-
-function hasBareLatexMarker(segment: string): boolean {
-  return BARE_LATEX_CMD_RE.test(segment) || BARE_SUPER_RE.test(segment) || BARE_SUB_RE.test(segment);
-}
+const INLINE_MATH_SYNTAX_RE = /\\(?:[a-zA-Z]+|[,;:!% ])|[{}^_=+*<>]/;
 
 function findUnescapedSameLineDollar(text: string, fromIndex: number): number {
   let idx = fromIndex;
@@ -38,6 +30,30 @@ function findUnescapedSameLineDollar(text: string, fromIndex: number): number {
     idx += 1;
   }
   return -1;
+}
+
+/**
+ * Distinguishes standalone currency prefixes (`$19.99`, `$19.99 to $49.99`)
+ * from valid paired inline math starting with a digit (`$10 \text{ cm}$`, `$5 \text{ 元}$`, `$2x + 1$`).
+ */
+export function isStandaloneCurrencyDollarAt(text: string, dollarIndex: number): number {
+  const currMatch = CURRENCY_PREFIX_RE.exec(text.slice(dollarIndex));
+  if (!currMatch) return 0;
+  const afterNum = dollarIndex + currMatch[0].length;
+  if (text[afterNum] === '$') return 0;
+
+  const nextDollar = findUnescapedSameLineDollar(text, afterNum);
+  if (nextDollar < 0) return currMatch[0].length;
+
+  const between = text.slice(afterNum, nextDollar);
+  if (INLINE_MATH_SYNTAX_RE.test(between)) return 0;
+
+  const afterNextDollar = text[nextDollar + 1];
+  const looksLikeSecondCurrencyOrProse =
+    (afterNextDollar !== undefined && /\d/.test(afterNextDollar)) ||
+    CJK_OR_FULLWIDTH_RE.test(between) ||
+    /\b[a-zA-Z]{2,}\b/.test(between);
+  return looksLikeSecondCurrencyOrProse ? currMatch[0].length : 0;
 }
 
 interface MathScanToken {
@@ -105,26 +121,13 @@ function tokenizeProtectedMathAndCode(text: string): MathScanToken[] {
       }
     }
     if (text[i] === '$') {
-      const currMatch = CURRENCY_PREFIX_RE.exec(text.slice(i));
-      if (currMatch) {
-        const afterNum = i + currMatch[0].length;
-        if (text[afterNum] !== '$') {
-          const nextDollar = findUnescapedSameLineDollar(text, afterNum);
-          const between = nextDollar >= 0 ? text.slice(afterNum, nextDollar) : '';
-          const afterNextDollar = nextDollar >= 0 ? text[nextDollar + 1] : undefined;
-          const looksLikeSecondCurrencyOrProse =
-            nextDollar < 0 ||
-            (afterNextDollar !== undefined && /\d/.test(afterNextDollar)) ||
-            CJK_OR_FULLWIDTH_RE.test(between) ||
-            /\b[a-zA-Z]{2,}\b/.test(between.replace(/\\[a-zA-Z]+/g, ''));
-          if (looksLikeSecondCurrencyOrProse) {
-            pushPlain(i);
-            tokens.push({ protected: true, value: currMatch[0] });
-            i = afterNum;
-            plainStart = i;
-            continue;
-          }
-        }
+      const currencyLen = isStandaloneCurrencyDollarAt(text, i);
+      if (currencyLen > 0) {
+        pushPlain(i);
+        tokens.push({ protected: true, value: text.slice(i, i + currencyLen) });
+        i += currencyLen;
+        plainStart = i;
+        continue;
       }
       const close = findUnescapedSameLineDollar(text, i + 1);
       if (close > i + 1) {
@@ -141,45 +144,213 @@ function tokenizeProtectedMathAndCode(text: string): MathScanToken[] {
   return tokens;
 }
 
-function isStandalonePureMathSegment(segment: string): boolean {
-  const trimmed = segment.trim();
-  if (!trimmed || trimmed.includes('\n')) return false;
-  if (CJK_OR_FULLWIDTH_RE.test(trimmed)) return false;
-  const withoutCommands = trimmed.replace(/\\[a-zA-Z]+/g, ' ');
-  return !/(?<![A-Za-z\\])[A-Za-z]{2,}(?![A-Za-z])/.test(withoutCommands);
+function consumeBalancedGroup(
+  line: string,
+  start: number,
+  openCh: '{' | '[',
+  closeCh: '}' | ']',
+): number {
+  if (line[start] !== openCh) return -1;
+  let depth = 0;
+  let idx = start;
+  while (idx < line.length) {
+    const ch = line[idx];
+    if (ch === '\\') {
+      idx += 2;
+      continue;
+    }
+    if (ch === openCh) {
+      depth += 1;
+    } else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return idx + 1;
+    }
+    idx += 1;
+  }
+  return -1;
+}
+
+function consumeLatexCommand(line: string, start: number): number {
+  if (line[start] !== '\\') return -1;
+  const cmdMatch = /^\\[a-zA-Z]+/.exec(line.slice(start));
+  if (!cmdMatch) return -1;
+  let cur = start + cmdMatch[0].length;
+  while (cur < line.length) {
+    let k = cur;
+    while (k < line.length && (line[k] === ' ' || line[k] === '\t')) k += 1;
+    if (line[k] === '[') {
+      const endOpt = consumeBalancedGroup(line, k, '[', ']');
+      if (endOpt > k) {
+        cur = endOpt;
+        continue;
+      }
+    }
+    if (line[k] === '{') {
+      const endArg = consumeBalancedGroup(line, k, '{', '}');
+      if (endArg > k) {
+        cur = endArg;
+        continue;
+      }
+    }
+    const afterScripts = consumeScriptSuffix(line, cur, true);
+    if (afterScripts > cur) {
+      cur = afterScripts;
+      continue;
+    }
+    break;
+  }
+  return cur;
+}
+
+function consumeScriptSuffix(line: string, start: number, allowAnyLetterSub: boolean): number {
+  let cur = start;
+  while (cur < line.length && (line[cur] === '^' || line[cur] === '_')) {
+    const op = line[cur];
+    const next = cur + 1;
+    if (next >= line.length) break;
+    if (line[next] === '{') {
+      const endBrace = consumeBalancedGroup(line, next, '{', '}');
+      if (endBrace > next) {
+        cur = endBrace;
+        continue;
+      }
+      break;
+    }
+    if (line[next] === '\\') {
+      const endCmd = consumeLatexCommand(line, next);
+      if (endCmd > next) {
+        cur = endCmd;
+        continue;
+      }
+      break;
+    }
+    if (op === '^') {
+      const supMatch = /^[+-]?[A-Za-z\d]+/.exec(line.slice(next));
+      if (supMatch) {
+        cur = next + supMatch[0].length;
+        continue;
+      }
+      break;
+    }
+    const subRe = allowAnyLetterSub
+      ? /^(?:\d+|[A-Za-z](?![A-Za-z0-9_]))/
+      : /^(?:\d+|[ijknmxyab](?![A-Za-z0-9_]))/;
+    const subMatch = subRe.exec(line.slice(next));
+    if (subMatch) {
+      cur = next + subMatch[0].length;
+      continue;
+    }
+    break;
+  }
+  return cur;
+}
+
+function consumeMathAtom(
+  line: string,
+  pos: number,
+): { readonly end: number; readonly isLatex: boolean } | null {
+  const ch = line[pos];
+  if (!ch) return null;
+
+  if (ch === '\\') {
+    const endCmd = consumeLatexCommand(line, pos);
+    if (endCmd > pos) return { end: endCmd, isLatex: true };
+    if (line[pos + 1] !== undefined && ',;:!% '.includes(line[pos + 1]!)) {
+      return { end: pos + 2, isLatex: true };
+    }
+    return null;
+  }
+
+  const prevCh = pos > 0 ? (line[pos - 1] ?? '') : '';
+
+  if (/\d/.test(ch) && !/[A-Za-z0-9_\\]/.test(prevCh)) {
+    const numMatch = /^\d+(?:\.\d+)?/.exec(line.slice(pos));
+    if (numMatch) {
+      const afterNum = pos + numMatch[0].length;
+      if (line[afterNum] === '^') {
+        const afterSup = consumeScriptSuffix(line, afterNum, false);
+        if (afterSup > afterNum) return { end: afterSup, isLatex: true };
+      }
+      return { end: afterNum, isLatex: false };
+    }
+  }
+
+  if (/[A-Za-z]/.test(ch) && !/[A-Za-z_\\]/.test(prevCh)) {
+    const wordMatch = /^[A-Za-z]+/.exec(line.slice(pos));
+    if (wordMatch) {
+      const word = wordMatch[0];
+      const afterWord = pos + word.length;
+      if (line[afterWord] === '^') {
+        const afterSup = consumeScriptSuffix(line, afterWord, false);
+        if (afterSup > afterWord) return { end: afterSup, isLatex: true };
+      }
+      if (word.length === 1 && line[afterWord] === '_') {
+        const afterSub = consumeScriptSuffix(line, afterWord, false);
+        if (afterSub > afterWord) return { end: afterSub, isLatex: true };
+      }
+      if (word.length === 1 && line[afterWord] !== '_' && !/\d/.test(line[afterWord] ?? '')) {
+        return { end: afterWord, isLatex: false };
+      }
+      return null;
+    }
+  }
+
+  if ('+-*/=<>()[]'.includes(ch)) {
+    const afterOp = pos + 1;
+    if ((ch === ')' || ch === ']') && line[afterOp] === '^') {
+      const afterSup = consumeScriptSuffix(line, afterOp, false);
+      if (afterSup > afterOp) return { end: afterSup, isLatex: true };
+    }
+    return { end: afterOp, isLatex: false };
+  }
+
+  return null;
+}
+
+function wrapBareLatexInLine(line: string): string {
+  if (!line.includes('\\') && !line.includes('^') && !line.includes('_')) return line;
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    const first = consumeMathAtom(line, i);
+    if (!first) {
+      out += line[i] ?? '';
+      i += 1;
+      continue;
+    }
+    const runStart = i;
+    let runEnd = first.end;
+    let hasLatex = first.isLatex;
+    while (runEnd < line.length) {
+      let k = runEnd;
+      while (k < line.length && (line[k] === ' ' || line[k] === '\t')) k += 1;
+      if (k >= line.length) break;
+      const next = consumeMathAtom(line, k);
+      if (!next) break;
+      runEnd = next.end;
+      if (next.isLatex) hasLatex = true;
+    }
+    const candidate = line.slice(runStart, runEnd);
+    out += hasLatex ? `$${candidate}$` : candidate;
+    i = runEnd;
+  }
+  return out;
 }
 
 function wrapMixedBareLatexSegment(segment: string): string {
-  if (!hasBareLatexMarker(segment)) return segment;
-  MIXED_MATH_CANDIDATE_RE.lastIndex = 0;
-  return segment.replace(MIXED_MATH_CANDIDATE_RE, (candidate) => {
-    if (!hasBareLatexMarker(candidate)) return candidate;
-    const lead = /^\s*/.exec(candidate)?.[0] ?? '';
-    const trail = /\s*$/.exec(candidate)?.[0] ?? '';
-    const core = candidate.slice(lead.length, candidate.length - trail.length);
-    return core ? `${lead}$${core}$${trail}` : candidate;
-  });
+  if (!segment.includes('\\') && !segment.includes('^') && !segment.includes('_')) return segment;
+  return segment.split('\n').map(wrapBareLatexInLine).join('\n');
 }
 
 /**
  * Idempotent display-side bare-LaTeX wrapper for student & reference answers:
- * Wraps bare LaTeX expressions (`\frac{1}{2}`, `\sqrt{3}`, `x^2 + y_1`, `\alpha`, `\le`)
+ * Wraps bare LaTeX expressions (`\frac{1}{2}`, `\sqrt[3]{2}`, `x^{\frac{1}{2}}`, `x^2 + y_1`)
  * in `$...$` for `<RichMarkdown />` without corrupting existing `$...$` / `$$...$$`,
  * inline/fenced backticks, ordinary prose, or currency amounts like `$19.99` to `$49.99`.
  */
 export function mathifyAnswerText(text: string): string {
   if (!text || !text.trim()) return text;
   const tokens = tokenizeProtectedMathAndCode(text);
-  if (tokens.length === 1 && tokens[0] && !tokens[0].protected) {
-    const raw = tokens[0].value;
-    if (!hasBareLatexMarker(raw)) return raw;
-    if (isStandalonePureMathSegment(raw)) {
-      const lead = /^\s*/.exec(raw)?.[0] ?? '';
-      const trail = /\s*$/.exec(raw)?.[0] ?? '';
-      const core = raw.slice(lead.length, raw.length - trail.length);
-      return `${lead}$${core}$${trail}`;
-    }
-  }
   return tokens
     .map((tok) => (tok.protected ? tok.value : wrapMixedBareLatexSegment(tok.value)))
     .join('');

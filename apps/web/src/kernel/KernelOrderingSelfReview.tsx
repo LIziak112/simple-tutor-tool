@@ -117,6 +117,7 @@ export interface KernelOrderingSelfReviewProps {
   readonly reference: OrderingReference | undefined;
   readonly selfReview: NodeReviewEntry | undefined;
   readonly pendingKeys: ReadonlySet<string>;
+  readonly hideSpoilers?: boolean | undefined;
   readonly errorMessage?: string | null | undefined;
   readonly onSaveOrderingReview: (
     nodeId: NodeId,
@@ -194,6 +195,8 @@ function resolveOrderingReviewModel(
 
 export function KernelOrderingSelfReviewSection(props: KernelOrderingSelfReviewProps) {
   const [inlineError, setInlineError] = useState<string | null>(null);
+  if (props.hideSpoilers) return null;
+
   const model = resolveOrderingReviewModel(
     props.primaryItem,
     props.nodeView,
@@ -241,6 +244,8 @@ export function KernelOrderingSelfReviewSection(props: KernelOrderingSelfReviewP
   return (
     <section
       aria-label={model.sectionLabel}
+      data-slot="node-feedback-spoiler"
+      data-ai-capture-exclude="true"
       className="space-y-2 border-t border-border pt-3 text-sm"
     >
       {model.referenceSequenceMarkdown !== null ? (

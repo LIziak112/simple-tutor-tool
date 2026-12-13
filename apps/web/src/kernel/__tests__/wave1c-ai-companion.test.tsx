@@ -1,48 +1,45 @@
 // @vitest-environment jsdom
 import { inflateSync } from 'node:zlib';
-import { OwnClassKernelClient } from '@ownclass/web-sdk';
+import type {
+  DeliveryFact, NamespaceId, NodeId, OperationId, ProjectedNodeView, ProjectedView, RunId, SlotId,
+} from '@learning-kernel/core';
+import {
+  OwnClassKernelClient, type PublicRunSpec, type RunBootstrapData, ToolActivationController,
+} from '@ownclass/web-sdk';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import {
-  aiMaterialBatchUploadRequestSchema,
-  aiTaskCreateRequestSchema,
-  aiTaskUpdatePendingRequestSchema,
-  type AiStatusData,
-  type AiTaskPublic,
+  aiMaterialBatchUploadRequestSchema, aiTaskCreateRequestSchema, aiTaskUpdatePendingRequestSchema,
+  type AiStatusData, type AiTaskPublic,
 } from '@tutor/contract';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { bindPracticePreferenceAccount } from '@/features/practice-prefs/practice-preference-store';
 import { runIdToUuid } from '@/lib/uuid';
+import { extractVisibleQuestionStemContext } from '../ai-material-png-encoder';
+import { buildLocalQuestionFallbackPrompt } from '../ai-question-local-fallback';
 import {
-  AiCaptureError,
-  captureAndUploadAiQuestionMaterials,
-  MAX_MATERIAL_PAGE_HEIGHT_PX,
-  registerAiMaterialCaptureFlushHook,
+  AiCaptureError, captureAiQuestionMaterialItems, captureAndUploadAiQuestionMaterials,
+  MAX_MATERIAL_PAGE_HEIGHT_PX, registerAiMaterialCaptureFlushHook,
 } from '../capture-ai-question-materials';
+import { inkDraftVault } from '../ink-vault/ink-draft-vault';
 import {
-  getAiCompanionDisplayModeStorageKey,
-  KernelAiCompanionDock,
-  readAiCompanionDisplayMode,
-  setAiCompanionDisplayMode,
+  getAiCompanionDisplayModeStorageKey, KernelAiCompanionDock,
+  readAiCompanionDisplayMode, setAiCompanionDisplayMode,
 } from '../KernelAiCompanionDock';
 import { KernelAiCompanionPanel } from '../KernelAiCompanionPanel';
 import { KernelFormalQuestionAiSection } from '../KernelFormalQuestionAiSection';
-import { inkDraftVault } from '../ink-vault/ink-draft-vault';
+import { KernelQuestionNodeCard, SHARED_TOOL_REGISTRY } from '../KernelQuestionNodeCard';
 
 type AiTaskMaterialItem = AiTaskPublic['materials'][number];
+type PublicItem = RunBootstrapData['publicItems'][number];
 
 function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'content-type': 'application/json' },
-  });
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 }
 
 /** Decode & verify RFC-2083 PNG binary structure (magic, IHDR dimensions, zlib IDAT inflate, non-paper ink pixels). */
 function verifyRealDecodedPng(base64Body: string): {
-  readonly width: number;
-  readonly height: number;
-  readonly nonPaperPixels: number;
+  readonly width: number; readonly height: number; readonly nonPaperPixels: number;
 } {
   const bytes = Buffer.from(base64Body, 'base64');
   expect(bytes.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
@@ -99,37 +96,20 @@ const MAT_ID_2 = '22222222-dddd-4222-8222-222222222202';
 function makeStatus(overrides: Partial<AiStatusData> = {}): AiStatusData {
   return {
     resolution: { usable: true, mode: 'guided_only', reason: 'teacher_default' },
-    completed: false,
-    channelDefault: 'inapp',
-    connectionReady: true,
-    firstUseRequired: false,
-    taskSummary: { total: 0, active: 0, unreadReplies: 0 },
-    ...overrides,
+    completed: false, channelDefault: 'inapp', connectionReady: true, firstUseRequired: false,
+    taskSummary: { total: 0, active: 0, unreadReplies: 0 }, ...overrides,
   };
 }
 
 function makeTask(overrides: Partial<AiTaskPublic> = {}): AiTaskPublic {
   return {
-    id: TASK_MCP_ID,
-    attemptId: ATTEMPT_ID,
-    questionId: Q_A,
-    questionRevisionId: `${RUN_ID}:${Q_A}:item_a@1`,
-    channel: 'mcp',
-    status: 'created',
-    modeAtSend: 'guided_only',
-    question: '请检查我的手写过程',
-    beforeSubmit: true,
-    contextVersion: 'ctx-v1',
-    snapshotAt: '2026-12-13T08:00:00.000Z',
-    hasReply: false,
-    replyDeliveredAt: null,
-    errorText: null,
-    retryCount: 0,
-    archivedAt: null,
-    allowedActions: ['dispatch', 'cancel'],
-    materials: [],
-    createdAt: '2026-12-13T08:00:00.000Z',
-    updatedAt: '2026-12-13T08:00:00.000Z',
+    id: TASK_MCP_ID, attemptId: ATTEMPT_ID, questionId: Q_A,
+    questionRevisionId: `${RUN_ID}:${Q_A}:item_a@1`, channel: 'mcp', status: 'created',
+    modeAtSend: 'guided_only', question: '请检查我的手写过程', beforeSubmit: true,
+    contextVersion: 'ctx-v1', snapshotAt: '2026-12-13T08:00:00.000Z',
+    hasReply: false, replyDeliveredAt: null, errorText: null, retryCount: 0, archivedAt: null,
+    allowedActions: ['dispatch', 'cancel'], materials: [],
+    createdAt: '2026-12-13T08:00:00.000Z', updatedAt: '2026-12-13T08:00:00.000Z',
     ...overrides,
   };
 }
@@ -140,14 +120,10 @@ function seedScratchpadInk(runId: string, questionId: string, maxY = 220): void 
     JSON.stringify({
       revision: 1,
       document: {
-        version: 1,
-        paperHeightLogical: Math.max(600, maxY + 60),
-        background: 'plain',
+        version: 1, paperHeightLogical: Math.max(600, maxY + 60), background: 'plain',
         ink: {
           width: 1000,
-          strokes: [
-            { id: 'stk_scratch_1', tool: 'pen', color: '#1d4ed8', weight: 4, points: [{ x: 120, y: 100 }, { x: 360, y: maxY }] },
-          ],
+          strokes: [{ id: 'stk_scratch_1', tool: 'pen', color: '#1d4ed8', weight: 4, points: [{ x: 120, y: 100 }, { x: 360, y: maxY }] }],
         },
       },
     }),
@@ -175,6 +151,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  document.body.innerHTML = '';
 });
 
 describe('Wave 1C — X-07: MCP and Link channels capture and upload checked materials', () => {
@@ -288,8 +265,7 @@ describe('Wave 1C — E-D1: Tall ink multi-page slicing (>4096px), pre-capture f
       await inkDraftVault.write(
         `ownclass:formal-answer:v1:${JSON.stringify([`scope:${RUN_ID}`, 'ink', `${Q_A}:main`])}`,
         JSON.stringify({
-          engine: 'ink-kit',
-          logicalWidth: 1000,
+          engine: 'ink-kit', logicalWidth: 1000,
           strokes: [
             { tool: 'pen', color: '#111827', width: 4, points: [{ x: 100, y: 120 }, { x: 500, y: 3900 }] },
             { tool: 'pen', color: '#dc2626', width: 5, points: [{ x: 140, y: 4300 }, { x: 620, y: 7800 }] },
@@ -302,9 +278,7 @@ describe('Wave 1C — E-D1: Tall ink multi-page slicing (>4096px), pre-capture f
     let capturedPayload: ReturnType<typeof aiMaterialBatchUploadRequestSchema.parse> | null = null;
     try {
       await captureAndUploadAiQuestionMaterials({
-        runId: RUN_ID,
-        questionId: Q_A,
-        taskId: TASK_MCP_ID,
+        runId: RUN_ID, questionId: Q_A, taskId: TASK_MCP_ID,
         selection: { annotation: false, draft: false, formalInk: true },
         fetchImpl: vi.fn(async (_input, init) => {
           capturedPayload = aiMaterialBatchUploadRequestSchema.parse(JSON.parse(String(init?.body)));
@@ -358,9 +332,7 @@ describe('Wave 1C — E-D1: Tall ink multi-page slicing (>4096px), pre-capture f
     vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue(`data:image/png;base64,${realPngBase64}`);
 
     await captureAndUploadAiQuestionMaterials({
-      runId: RUN_ID,
-      questionId: Q_A,
-      taskId: TASK_MCP_ID,
+      runId: RUN_ID, questionId: Q_A, taskId: TASK_MCP_ID,
       selection: { annotation: true, draft: false, formalInk: false },
       fetchImpl: vi.fn(async () => jsonResponse({ ok: true, data: { materials: [], totalBytes: 0 } })),
     });
@@ -371,17 +343,126 @@ describe('Wave 1C — E-D1: Tall ink multi-page slicing (>4096px), pre-capture f
     hostCard.remove();
   });
 
+  it('H13 [1C E-D1/E-D2]: extractVisibleQuestionStemContext & buildLocalQuestionFallbackPrompt never scrape KernelNodeFeedbackSection answers/solutions/hints from real KernelQuestionNodeCard DOM', () => {
+    const runId = 'run_leak_13' as RunId;
+    const nodeId = 'node_leak_13' as NodeId;
+    const item: PublicItem = {
+      schemaVersion: 1, namespaceId: 'ns_interrogate' as NamespaceId,
+      itemId: 'item_leak' as PublicItem['itemId'], version: '1.0.0' as PublicItem['version'],
+      kind: 'ownclass.question.fill', visibility: 'public', createdAt: '2026-12-13T08:00:00.000Z',
+      publicPayload: { id: 'q_leak', type: 'fill', stemMd: '解方程 $2x = 10$，则 $x =$ [[]]。', hintCount: 1 },
+    };
+    const nodeSpec: PublicRunSpec['nodes'][number] = {
+      nodeId, materialRefs: [],
+      slots: [{ slotId: 'response' as SlotId, acceptKinds: ['scalar'], itemRef: { itemId: item.itemId, version: item.version } }],
+    };
+    const delivery: DeliveryFact = {
+      envelopeVersion: 1, payloadVersion: 1, kind: 'delivery',
+      factId: 'del_1' as DeliveryFact['factId'], runId, runSeq: 1, nodeId,
+      attemptId: 'att_1' as DeliveryFact['attemptId'], operationId: 'op_del_1' as OperationId,
+      payloadHash: `sha256:${'a'.repeat(64)}` as DeliveryFact['payloadHash'],
+      actorOpaqueId: 'actor_13' as DeliveryFact['actorOpaqueId'],
+      actorKind: 'human', isPostReveal: false, recordedAt: '2026-12-13T09:00:00.000Z',
+      entries: [{ slotId: 'response' as SlotId, payload: { kind: 'scalar', value: '4' } }],
+    };
+    const nodeView: ProjectedNodeView = {
+      nodeId, active: true, unlocked: true, completed: true, hasPendingEval: false,
+      attemptCount: 1, canStartNewAttempt: false, allowedCommands: [],
+      attempts: [{ attemptId: 'att_1' as never, sequence: 1, deliveries: [delivery] }],
+      feedback: {
+        verdictFields: { outcome: 'incorrect', score: 0 },
+        assets: { answer: 'SECRET_REF_ANS_5', hint_1: 'SECRET_HINT_DIVIDE_BY_2', solution: 'SECRET_SOLUTION_BODY_X_EQ_5' },
+      },
+    };
+    const view: ProjectedView = {
+      runId, runCompleted: false, deadlinePassed: false, policyRevision: 1, deadlineRevision: 0, nodes: { [nodeId]: nodeView },
+    };
+
+    render(
+      <MemoryRouter>
+        <KernelQuestionNodeCard
+          entry={{ nodeSpec, idx: 0 }}
+          inMaterialSplit={false}
+          shared={{
+            runId, localScope: '["ns","stu",1,"run_leak_13",1]',
+            readOnly: false, answersReleased: true, showCardSubmitBar: true, view,
+            publicItems: new Map([[`${item.itemId}@${item.version}`, item]]),
+            client: new OwnClassKernelClient({ baseUrl: '' }),
+            focusedNodeId: nodeId, onSelectNode: () => {},
+            toolController: new ToolActivationController(SHARED_TOOL_REGISTRY),
+            effectivePlacement: {}, companionDrafts: {},
+            drafts: {
+              draftReceipt: 'saved', scalarDrafts: { [`${nodeId}:response`]: '4' },
+              inkDrafts: {}, frozenInk: {}, dirtyInkKeys: new Set(),
+              dirtyInkKeysRef: { current: new Set() }, frozenInMemory: { current: new Map() },
+              failedDraftWrites: { current: new Map() },
+              cloudDrafts: {
+                register: () => { throw new Error('unused'); },
+                process: () => undefined, queue: () => {},
+                flush: async () => ({ conflicted: false, unsettled: false }),
+                flushDrafts: async () => ({ conflicted: false, unsettled: false, frozenRefs: {} }),
+                resolve: () => {}, valueAt: () => undefined, rows: [], bannerDigestByNode: {},
+              },
+              setScalarDrafts: () => {}, changeScalarDraft: () => {}, changeInkDraft: () => {},
+              clearNodeDirtyInk: () => {}, retryDraftRead: () => {}, retryLocalDraftWrites: () => {},
+              prepareForPwaUpdate: async () => {},
+            },
+            pendingKeys: new Set(), scratchFlushers: { current: new Map() },
+            submittedEvidence: { evidence: new Map(), error: false },
+            orderingMap: undefined, reviewMap: undefined,
+            onSaveOrderingReview: async () => {}, onSubmitOrAmendNode: async () => {}, onRequestHint: async () => {},
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    const stemCtx = extractVisibleQuestionStemContext(nodeId);
+    const copiedPrompt = buildLocalQuestionFallbackPrompt({ questionId: nodeId, studentQuestion: '我哪里算错了？' });
+    expect(stemCtx?.stemText).toContain('解方程');
+    for (const secret of ['SECRET_REF_ANS_5', 'SECRET_HINT_DIVIDE_BY_2', 'SECRET_SOLUTION_BODY_X_EQ_5']) {
+      expect(stemCtx?.stemText).not.toContain(secret);
+      expect(copiedPrompt).not.toContain(secret);
+    }
+  });
+
+  it('H14 [1C E-D1/E-D4]: collectDraftScratchLayer & collectFormalInkLayer never leak Student A / prior-run private ink strokes into Student B AI capture on shared questionId', async () => {
+    const sharedNodeId = 'an_shared_assignment_q1';
+    const studentAScope = JSON.stringify(['ns_1', 'student_A', 1, 'run_student_A', 1]);
+    await inkDraftVault.write(
+      `ownclass:scratchpad:v1:${JSON.stringify([studentAScope, sharedNodeId])}`,
+      JSON.stringify({
+        revision: 1,
+        document: {
+          version: 1, paperHeightLogical: 480, background: 'grid',
+          ink: { width: 1000, strokes: [{ tool: 'pen', color: '#dc2626', weight: 4, points: [{ x: 100, y: 120 }, { x: 300, y: 240 }] }] },
+        },
+      }),
+    );
+    await inkDraftVault.write(
+      `ownclass:formal-answer:v1:${JSON.stringify([studentAScope, 'ink', `${sharedNodeId}:response`])}`,
+      JSON.stringify({
+        logicalWidth: 1000,
+        strokes: [{ tool: 'pen', color: '#2563eb', weight: 4, points: [{ x: 80, y: 100 }, { x: 420, y: 260 }] }],
+      }),
+    );
+
+    const capturedForStudentB = await captureAiQuestionMaterialItems({
+      runId: 'run_student_B',
+      questionId: sharedNodeId,
+      selection: { annotation: false, draft: true, formalInk: true },
+      fetchImpl: vi.fn(async () => jsonResponse({ ok: true, value: { revision: 0, document: null } })),
+    });
+    expect(capturedForStudentB).toHaveLength(0);
+  });
+
   it('throws AiCaptureError instead of uploading a fake 1x1 white PNG when Canvas fails, and surfaces UI retry / text-only fallback', async () => {
     seedScratchpadInk(RUN_ID, Q_A, 220);
     const getCtxSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
 
     await expect(
       captureAndUploadAiQuestionMaterials({
-        runId: RUN_ID,
-        questionId: Q_A,
-        taskId: TASK_MCP_ID,
-        selection: { annotation: false, draft: true, formalInk: false },
-        fetchImpl: vi.fn(),
+        runId: RUN_ID, questionId: Q_A, taskId: TASK_MCP_ID,
+        selection: { annotation: false, draft: true, formalInk: false }, fetchImpl: vi.fn(),
       }),
     ).rejects.toThrowError(AiCaptureError);
 
@@ -547,6 +628,94 @@ describe('Wave 1C — E-D2 & X-09: Link share/regenerate/revoke/status, update-p
     fireEvent.click(screen.getByRole('button', { name: '下载所选图片材料' }));
     await waitFor(() => expect(anchorClickSpy).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(/已触发下载 1 张手写材料图片/)).toBeInTheDocument();
+  });
+
+  it('H15b & H15c [1C E-D2/X-09]: preserves active link share controls across question switches and keeps link/mcp channels clickable when default inapp channel is unready', async () => {
+    const runId = '01950000-0000-7000-8000-000000000150';
+    const attemptId = runIdToUuid(runId);
+    const q1 = 'an_q1';
+    const q2 = 'an_q2';
+    const taskId = '77777777-7777-4777-8777-777777777777';
+    let pausedLinkTaskCreated = false;
+    let defaultChannelBroken = false;
+
+    const makePublicTask = (status: 'created' | 'paused', actions: ('share' | 'resume' | 'cancel')[]) => ({
+      id: taskId, attemptId, questionId: q1,
+      questionRevisionId: '99999999-9999-4999-8999-999999999999',
+      channel: 'link' as const, status, modeAtSend: 'guided_only' as const,
+      question: '求切入点', beforeSubmit: true, contextVersion: 'cv_1',
+      snapshotAt: '2026-12-13T10:00:00.000Z', hasReply: false, replyDeliveredAt: null,
+      errorText: null, retryCount: 0, archivedAt: null, allowedActions: actions, materials: [],
+      createdAt: '2026-12-13T10:00:00.000Z', updatedAt: '2026-12-13T10:00:02.000Z',
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/student/ai/status')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            resolution: { usable: true, mode: 'guided_only', reason: 'teacher_default' },
+            completed: false, channelDefault: defaultChannelBroken ? 'inapp' : 'link',
+            connectionReady: !defaultChannelBroken, firstUseRequired: false,
+            taskSummary: { total: pausedLinkTaskCreated ? 1 : 0, active: 0, unreadReplies: 0 },
+          },
+        });
+      }
+      if (url.includes('/api/student/ai/tasks?') && method === 'GET') {
+        const isQ1 = url.includes(`questionId=${q1}`);
+        return jsonResponse({
+          ok: true,
+          data: { tasks: isQ1 && pausedLinkTaskCreated ? [makePublicTask('paused', ['resume', 'cancel'])] : [], nextCursor: null },
+        });
+      }
+      if (url.endsWith('/api/student/ai/tasks') && method === 'POST') {
+        pausedLinkTaskCreated = true;
+        return jsonResponse({ ok: true, data: makePublicTask('created', ['share', 'cancel']) }, 201);
+      }
+      if (url.endsWith(`/api/student/ai/tasks/${taskId}/share`) && method === 'POST') {
+        return jsonResponse({
+          ok: true,
+          data: { ticketUrl: 'https://www.ownclass.top/s/ai-share/tok_live_150', snapshotAt: '2026-12-13T10:00:01.000Z', expiresAt: '2026-12-14T10:00:00.000Z' },
+        });
+      }
+      if (url.endsWith(`/api/student/ai/tasks/${taskId}`) && method === 'GET') {
+        return jsonResponse({
+          ok: true,
+          data: {
+            task: makePublicTask('paused', ['resume', 'cancel']),
+            messages: [{ id: '88888888-8888-4888-8888-888888888888', taskId, role: 'student', contentMd: '求切入点', createdAt: '2026-12-13T10:00:00.000Z' }],
+            facts: [],
+          },
+        });
+      }
+      return jsonResponse({ ok: true, data: {} });
+    }));
+
+    const { rerender } = render(
+      <MemoryRouter><KernelFormalQuestionAiSection runId={runId} questionId={q1} accountId="stu_150" /></MemoryRouter>,
+    );
+    await screen.findByRole('button', { name: '分享链接', pressed: true });
+    fireEvent.change(screen.getByLabelText('本题求助问题'), { target: { value: '求切入点' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送求助' })); });
+    await screen.findByRole('button', { name: '撤销分享链接' });
+
+    rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={runId} questionId={q2} accountId="stu_150" /></MemoryRouter>);
+    await waitFor(() => expect(screen.getByText('本题求助记录（0）')).toBeTruthy());
+
+    rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={runId} questionId={q1} accountId="stu_150" /></MemoryRouter>);
+    await waitFor(() => expect(screen.getByText('本题求助记录（1）')).toBeTruthy());
+    expect(screen.queryByRole('button', { name: '撤销分享链接' })).not.toBeNull();
+    expect(screen.queryByRole('button', { name: '刷新查看状态' })).not.toBeNull();
+
+    defaultChannelBroken = true;
+    rerender(<MemoryRouter><KernelFormalQuestionAiSection runId={runId} questionId={q2} accountId="stu_150" /></MemoryRouter>);
+    await screen.findByLabelText('AI 助教连接引导');
+    const linkBtn = screen.getByRole('button', { name: '分享链接' }) as HTMLButtonElement;
+    expect(linkBtn.disabled).toBe(false);
+    fireEvent.click(linkBtn);
+    expect(screen.getByLabelText('本题求助问题')).not.toBeDisabled();
   });
 });
 

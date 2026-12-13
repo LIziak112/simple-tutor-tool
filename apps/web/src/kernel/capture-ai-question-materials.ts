@@ -38,6 +38,7 @@ export interface AiMaterialSelection {
 export interface CaptureAiQuestionMaterialItemsInput {
   readonly runId: string;
   readonly questionId: string;
+  readonly accountId?: string | null | undefined;
   readonly selection: AiMaterialSelection;
   readonly stemContextText?: string | undefined;
   readonly onBeforeCaptureFlush?: (() => Promise<void> | void) | undefined;
@@ -179,6 +180,39 @@ function computeUnclampedLogicalHeight(
   );
 }
 
+/**
+ * Strictly validates that a local vault/storage scope string belongs to `runId`
+ * (and `accountId` when provided), preventing cross-account or cross-run stroke leakage.
+ */
+function scopeMatchesRun(
+  scopeStr: string,
+  runId: string,
+  accountId?: string | null | undefined,
+): boolean {
+  if (!scopeStr || !runId) return false;
+  const trimmed = scopeStr.trim();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (!Array.isArray(parsed)) return false;
+      const principalId = typeof parsed[1] === 'string' ? parsed[1] : null;
+      const scopedRunId = typeof parsed[3] === 'string' ? parsed[3] : null;
+      if (scopedRunId !== runId) return false;
+      if (accountId && principalId && principalId !== accountId) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (trimmed === runId || trimmed === `scope:${runId}`) return true;
+  const segments = trimmed.split(':');
+  if (!segments.includes(runId)) return false;
+  if (accountId && segments.length >= 3 && segments[0] === 'acct' && segments[1] !== accountId) {
+    return false;
+  }
+  return true;
+}
+
 function readVaultOrLegacyEntries(
   prefix: string,
 ): Array<{ readonly suffix: string; readonly rawValue: string }> {
@@ -228,6 +262,7 @@ async function fetchJsonSafely(
 async function collectAnnotationLayer(
   runId: string,
   questionId: string,
+  accountId: string | null | undefined,
   fetchFn: typeof fetch,
   signal?: AbortSignal,
 ): Promise<LayerVectorSnapshot | null> {
@@ -235,6 +270,9 @@ async function collectAnnotationLayer(
     try {
       const keyTuple: unknown = JSON.parse(entry.suffix);
       if (!Array.isArray(keyTuple) || keyTuple[1] !== runId || keyTuple[2] !== questionId) continue;
+      if (typeof keyTuple[0] === 'string' && keyTuple[0].trim().startsWith('[')) {
+        if (!scopeMatchesRun(keyTuple[0], runId, accountId)) continue;
+      }
       const stored: unknown = JSON.parse(entry.rawValue);
       if (!isPlainObject(stored)) continue;
       const pendingDraft =
@@ -301,16 +339,17 @@ async function collectAnnotationLayer(
 async function collectDraftScratchLayer(
   runId: string,
   questionId: string,
+  accountId: string | null | undefined,
   fetchFn: typeof fetch,
   signal?: AbortSignal,
 ): Promise<LayerVectorSnapshot | null> {
   const candidates = readVaultOrLegacyEntries('ownclass:scratchpad:v1:');
-  let fallbackLocal: LayerVectorSnapshot | null = null;
   for (const entry of candidates) {
     try {
       const keyTuple: unknown = JSON.parse(entry.suffix);
       if (!Array.isArray(keyTuple) || keyTuple[1] !== questionId) continue;
       const scopeStr = typeof keyTuple[0] === 'string' ? keyTuple[0] : '';
+      if (!scopeMatchesRun(scopeStr, runId, accountId)) continue;
       const stored: unknown = JSON.parse(entry.rawValue);
       if (!isPlainObject(stored) || !isPlainObject(stored['document'])) continue;
       const doc = stored['document'];
@@ -320,19 +359,16 @@ async function collectDraftScratchLayer(
       const width =
         ink && isFiniteNum(ink['width']) && ink['width'] > 0 ? ink['width'] : DEFAULT_LOGICAL_WIDTH;
       const height = isFiniteNum(doc['paperHeightLogical']) ? doc['paperHeightLogical'] : undefined;
-      const snap: LayerVectorSnapshot = {
+      return {
         kind: 'draft',
         logicalWidth: width,
         logicalHeight: computeUnclampedLogicalHeight(strokes, height),
         strokes,
       };
-      if (scopeStr.includes(runId)) return snap;
-      fallbackLocal ??= snap;
     } catch {
       continue;
     }
   }
-  if (fallbackLocal) return fallbackLocal;
 
   const remote = await fetchJsonSafely(
     fetchFn,
@@ -396,10 +432,10 @@ async function fetchStrokesFromInkDocumentUrl(
 async function collectFormalInkLayer(
   runId: string,
   questionId: string,
+  accountId: string | null | undefined,
   fetchFn: typeof fetch,
   signal?: AbortSignal,
 ): Promise<LayerVectorSnapshot | null> {
-  let fallbackLocal: LayerVectorSnapshot | null = null;
   let frozenArtifactUrl: string | null = null;
 
   for (const entry of readVaultOrLegacyEntries('ownclass:formal-answer:v1:')) {
@@ -411,6 +447,8 @@ async function collectFormalInkLayer(
       const slotKey = keyTuple[2];
       if (slotKey !== questionId && !slotKey.startsWith(`${questionId}:`)) continue;
       const scopeStr = typeof keyTuple[0] === 'string' ? keyTuple[0] : '';
+      if (!scopeMatchesRun(scopeStr, runId, accountId)) continue;
+
       const stored: unknown = JSON.parse(entry.rawValue);
       if (!isPlainObject(stored)) continue;
 
@@ -429,19 +467,16 @@ async function collectFormalInkLayer(
         isFiniteNum(stored['logicalWidth']) && stored['logicalWidth'] > 0
           ? stored['logicalWidth']
           : DEFAULT_LOGICAL_WIDTH;
-      const snap: LayerVectorSnapshot = {
+      return {
         kind: 'formal_ink',
         logicalWidth: width,
         logicalHeight: computeUnclampedLogicalHeight(strokes),
         strokes,
       };
-      if (scopeStr.includes(runId)) return snap;
-      fallbackLocal ??= snap;
     } catch {
       continue;
     }
   }
-  if (fallbackLocal) return fallbackLocal;
 
   if (frozenArtifactUrl) {
     const fromFrozen = await fetchStrokesFromInkDocumentUrl(frozenArtifactUrl, fetchFn, signal);
@@ -535,6 +570,7 @@ function sliceSnapshotIntoPages(
 export async function captureAiQuestionMaterialItems({
   runId,
   questionId,
+  accountId,
   selection,
   stemContextText,
   onBeforeCaptureFlush,
@@ -546,15 +582,15 @@ export async function captureAiQuestionMaterialItems({
 
   const snapshots: LayerVectorSnapshot[] = [];
   if (selection.annotation) {
-    const snap = await collectAnnotationLayer(runId, questionId, fetchFn, signal);
+    const snap = await collectAnnotationLayer(runId, questionId, accountId, fetchFn, signal);
     if (snap) snapshots.push(snap);
   }
   if (selection.draft) {
-    const snap = await collectDraftScratchLayer(runId, questionId, fetchFn, signal);
+    const snap = await collectDraftScratchLayer(runId, questionId, accountId, fetchFn, signal);
     if (snap) snapshots.push(snap);
   }
   if (selection.formalInk) {
-    const snap = await collectFormalInkLayer(runId, questionId, fetchFn, signal);
+    const snap = await collectFormalInkLayer(runId, questionId, accountId, fetchFn, signal);
     if (snap) snapshots.push(snap);
   }
 
@@ -630,6 +666,7 @@ export async function finalizeEmptyAiQuestionMaterials(
 export async function captureAndUploadAiQuestionMaterials({
   runId,
   questionId,
+  accountId,
   taskId,
   selection,
   stemContextText,
@@ -641,6 +678,7 @@ export async function captureAndUploadAiQuestionMaterials({
   const items = await captureAiQuestionMaterialItems({
     runId,
     questionId,
+    accountId,
     selection,
     stemContextText,
     onBeforeCaptureFlush,
