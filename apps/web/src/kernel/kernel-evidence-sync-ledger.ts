@@ -10,6 +10,12 @@
 import type { NodeId, ProjectedView, RunId } from '@learning-kernel/core';
 import type { OwnClassKernelClient } from '@ownclass/web-sdk';
 import { type MutableRefObject, useCallback, useEffect, useSyncExternalStore } from 'react';
+import {
+  getAnnotationSyncEntry,
+  getNodeActiveAnnotationFlag,
+  resetAnnotationSyncRegistryForTest,
+  subscribeAnnotationSyncRegistry,
+} from './annotation-sync-registry.js';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import { storedInkSchema } from './kernel-annotation-model.js';
 import { extractScalarDraftsFromView } from './kernel-attempt-formatters.js';
@@ -22,6 +28,7 @@ import {
 import {
   collectDeliveredInkDigests,
   detectDomMaterialInkIssue,
+  flushNodeAnnotationEvidence,
   flushStoredNodeAnnotation,
   flushStoredScratchpadWithCircuitBreaker,
   isOperationAlreadyDelivered,
@@ -36,6 +43,7 @@ import {
 } from './scratchpad-doc-repair.js';
 
 export {
+  flushNodeAnnotationEvidence,
   flushStoredNodeAnnotation,
   flushStoredScratchpadWithCircuitBreaker,
   pruneSettledRunVaultEntries,
@@ -128,6 +136,7 @@ class KernelEvidenceSyncLedger {
   private readonly sessions = new Map<string, RegisteredRunEvidenceSession>();
   private latestRunId: string | null = null;
   private readonly scratchStatusByKey = new Map<string, ScratchpadLiveSyncEntry>();
+  private readonly authoritativeSelectRuns = new Set<string>();
   private readonly wholeSubmitBypassRuns = new Set<string>();
   private globalWholeSubmitBypass = false;
   private pendingConfirm: PendingNodeConfirmRequest | null = null;
@@ -137,6 +146,7 @@ class KernelEvidenceSyncLedger {
 
   constructor() {
     inkDraftVault.subscribeExternalChanges(() => this.bump());
+    subscribeAnnotationSyncRegistry(() => this.bump());
   }
 
   bump(): void {
@@ -160,6 +170,7 @@ class KernelEvidenceSyncLedger {
     return () => {
       if (this.sessions.get(session.runId) !== session) return;
       this.sessions.delete(session.runId);
+      this.authoritativeSelectRuns.delete(session.runId);
       this.wholeSubmitBypassRuns.delete(session.runId);
       if (this.latestRunId === session.runId) {
         this.latestRunId = [...this.sessions.keys()].at(-1) ?? null;
@@ -173,9 +184,12 @@ class KernelEvidenceSyncLedger {
     };
   }
 
-  bindSelectNode(runId: string, selectNode: (nodeId: NodeId) => void): void {
+  bindSelectNode(runId: string, selectNode: (nodeId: NodeId) => void, authoritative = false): void {
     const cur = this.sessions.get(runId);
-    if (cur && cur.selectNode !== selectNode) cur.selectNode = selectNode;
+    if (!cur) return;
+    if (!authoritative && this.authoritativeSelectRuns.has(runId)) return;
+    if (authoritative) this.authoritativeSelectRuns.add(runId);
+    if (cur.selectNode !== selectNode) cur.selectNode = selectNode;
   }
 
   getSession(runId?: string | undefined): RegisteredRunEvidenceSession | undefined {
@@ -247,10 +261,12 @@ class KernelEvidenceSyncLedger {
     this.sessions.clear();
     this.latestRunId = null;
     this.scratchStatusByKey.clear();
+    this.authoritativeSelectRuns.clear();
     this.wholeSubmitBypassRuns.clear();
     this.globalWholeSubmitBypass = false;
     this.pendingConfirm = null;
     this.bottomBarMountedCount = 0;
+    resetAnnotationSyncRegistryForTest();
     this.bump();
   }
 }
@@ -458,8 +474,18 @@ function scanNodeAnnotationStatus(
   failedVaultKeys: ReadonlySet<string>,
 ): EvidenceLayerStatus {
   const key = localScope ? questionAnnotationDraftKey(localScope, runId, nodeId) : undefined;
-  if (key && failedVaultKeys.has(key)) {
+  const liveEntry = getAnnotationSyncEntry(runId, nodeId);
+  if ((key && failedVaultKeys.has(key)) || liveEntry?.localSaveFailed) {
     return { kind: 'annotation', state: 'failed', label: '本机未保存', issueReason: '题干圈画本机保存未完成' };
+  }
+  if (liveEntry?.status === 'denied') {
+    return { kind: 'annotation', state: 'denied', label: '同步受拒', issueReason: '题干圈画同步受拒，无法保存到云端' };
+  }
+  if (liveEntry?.status === 'failed') {
+    return { kind: 'annotation', state: 'failed', label: '同步失败', issueReason: '题干圈画尚未同步到云端' };
+  }
+  if (liveEntry?.status === 'pending') {
+    return { kind: 'annotation', state: 'pending', label: '待同步', issueReason: '题干圈画尚未同步到云端' };
   }
   const raw = key ? inkDraftVault.readSync(key) : undefined;
   let hasSyncedStrokes = false;
@@ -470,13 +496,24 @@ function scanNodeAnnotationStatus(
         return { kind: 'annotation', state: 'failed', label: '草稿异常', issueReason: '题干圈画尚未同步到云端' };
       }
       if (parsed.data.pending !== undefined) {
-        return { kind: 'annotation', state: 'pending', label: '待同步', issueReason: '题干圈画尚未同步到云端' };
+        if (parsed.data.syncStatus === 'denied') {
+          return { kind: 'annotation', state: 'denied', label: '同步受拒', issueReason: '题干圈画同步受拒，无法保存到云端' };
+        }
+        const failed = parsed.data.syncStatus === 'failed';
+        return {
+          kind: 'annotation',
+          state: failed ? 'failed' : 'pending',
+          label: failed ? '同步失败' : '待同步',
+          issueReason: '题干圈画尚未同步到云端',
+        };
       }
-      hasSyncedStrokes = parsed.data.confirmed.strokes.some((s) => !s.deleted);
+      hasSyncedStrokes =
+        parsed.data.confirmed.strokes.some((s) => !s.deleted) || Boolean(parsed.data.confirmed.marks?.length);
     } catch {
       return { kind: 'annotation', state: 'failed', label: '草稿异常', issueReason: '题干圈画尚未同步到云端' };
     }
   }
+  if (!hasSyncedStrokes && getNodeActiveAnnotationFlag(runId, nodeId) === true) hasSyncedStrokes = true;
   const matIssue = detectDomMaterialInkIssue(nodeId);
   if (matIssue.state === 'failed' || matIssue.state === 'pending') {
     return {
@@ -581,18 +618,16 @@ export async function flushAndRetryRunEvidence(input?: {
   }
 
   const scope = session.localScope;
-  if (scope) {
-    await Promise.all(
-      nodeIds.map(async (nodeId) => {
-        const mountedFlusher = session.scratchFlushers.current.get(nodeId);
-        if (mountedFlusher) await mountedFlusher();
-        else await flushStoredScratchpadWithCircuitBreaker(session.runId, nodeId, scope);
-        await flushStoredNodeAnnotation(session.client, session.runId, nodeId, scope, () =>
-          notifyEvidenceLedgerChanged(),
-        );
-      }),
-    );
-  }
+  await Promise.all(
+    nodeIds.map(async (nodeId) => {
+      const mountedFlusher = session.scratchFlushers.current.get(nodeId);
+      if (mountedFlusher) await mountedFlusher();
+      else if (scope) await flushStoredScratchpadWithCircuitBreaker(session.runId, nodeId, scope);
+      await flushNodeAnnotationEvidence(session.client, session.runId, nodeId, scope, () =>
+        notifyEvidenceLedgerChanged(),
+      );
+    }),
+  );
 
   await inkDraftVault.drainVaultWrites();
   notifyEvidenceLedgerChanged();
@@ -632,26 +667,11 @@ export function collectSingleNodeUnsyncedIssues(input: {
       if (issue.layer === 'answer' || issue.layer === 'formal_ink') {
         if (issue.reason.includes('本机保存')) return true;
         if (input.hasJournal) return false;
-        return input.cloudFlushUnsettled || issue.state === 'conflict' || issue.state === 'denied';
+        return issue.state === 'conflict' || issue.state === 'denied';
       }
       return true;
     })
     .map((issue) => ({ ...issue, questionNo, summaryText: `第 ${questionNo} 题：${issue.reason}` }));
-
-  if (
-    !input.hasJournal &&
-    input.cloudFlushUnsettled &&
-    !issues.some((i) => i.layer === 'answer' || i.layer === 'formal_ink')
-  ) {
-    issues.push({
-      nodeId: input.nodeId,
-      questionNo,
-      layer: 'answer',
-      state: 'failed',
-      reason: '作答草稿尚未同步到云端',
-      summaryText: `第 ${questionNo} 题：作答草稿尚未同步到云端`,
-    });
-  }
   if (!input.scratchConfirmed && !issues.some((i) => i.layer === 'scratchpad')) {
     issues.push({
       nodeId: input.nodeId,

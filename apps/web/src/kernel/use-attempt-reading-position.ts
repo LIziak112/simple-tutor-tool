@@ -17,7 +17,9 @@ import {
   writeAttemptReadingPosition,
 } from '@/features/practice-prefs/attempt-reading-position-store';
 import { blockHostViewportScheduler } from './block-host-scheduler.js';
+import { subscribeAnnotationSyncRegistry } from './annotation-sync-registry.js';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
+import { kernelEvidenceSyncLedger } from './kernel-evidence-sync-ledger.js';
 
 /**
  * 练习与作业进行中阅读/聚焦位置恢复与活动工具保活辅助 Hook：
@@ -452,9 +454,15 @@ export function useVaultExternalRevision(active: boolean): number {
   const [rev, setRev] = useState(0);
   useEffect(() => {
     if (!active) return;
-    return inkDraftVault.subscribeExternalChanges(() => {
-      setRev((r) => r + 1);
-    });
+    const bump = () => setRev((r) => r + 1);
+    const unsubVault = inkDraftVault.subscribeExternalChanges(bump);
+    const unsubAnn = subscribeAnnotationSyncRegistry(bump);
+    const unsubLedger = kernelEvidenceSyncLedger.subscribe(bump);
+    return () => {
+      unsubVault();
+      unsubAnn();
+      unsubLedger();
+    };
   }, [active]);
   return rev;
 }

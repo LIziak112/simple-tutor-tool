@@ -12,6 +12,7 @@ import {
   computeAnnotationRetryDelayMs,
   isTerminalAnnotationDeniedError,
   setAnnotationSyncStatus,
+  setNodeActiveAnnotationFlag,
   useAnnotationImmediateFlushListeners,
 } from './annotation-sync-registry.js';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
@@ -29,12 +30,14 @@ import {
   storedInkSchema,
 } from './kernel-annotation-model.js';
 
-export {
-  ANNOTATION_RETRY_BASE_MS,
-  ANNOTATION_RETRY_MAX_MS,
-  ANNOTATION_SYNC_DEBOUNCE_MS,
-  ANNOTATION_SYNC_MAX_WAIT_MS,
-};
+export { ANNOTATION_RETRY_BASE_MS, ANNOTATION_RETRY_MAX_MS, ANNOTATION_SYNC_DEBOUNCE_MS, ANNOTATION_SYNC_MAX_WAIT_MS };
+
+function hasActiveReadableAnnotation(draft: AnnotationState | null): boolean {
+  if (!draft) return false;
+  if (draft.kind === 'historical') return true;
+  if (draft.kind !== 'native') return false;
+  return draft.strokes.some((s) => !s.deleted) || Boolean(draft.marks && draft.marks.length > 0);
+}
 
 export function useKernelAnnotationSync({
   runId,
@@ -51,10 +54,7 @@ export function useKernelAnnotationSync({
   readonly active: boolean;
   readonly draftScope?: string | undefined;
 }) {
-  const [state, setState] = useState<AnnotationState>({
-    kind: 'loading',
-    message: '正在读取题干圈画…',
-  });
+  const [state, setState] = useState<AnnotationState>({ kind: 'loading', message: '正在读取题干圈画…' });
   const stateRef = useRef<AnnotationState>(state);
   stateRef.current = state;
 
@@ -95,33 +95,45 @@ export function useKernelAnnotationSync({
   const prevActiveRef = useRef(active);
 
   const clearDebounceTimers = useCallback(() => {
-    if (debounceTimerRef.current !== undefined) {
-      clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = undefined;
-    }
-    if (maxWaitTimerRef.current !== undefined) {
-      clearTimeout(maxWaitTimerRef.current);
-      maxWaitTimerRef.current = undefined;
-    }
+    if (debounceTimerRef.current !== undefined) { clearTimeout(debounceTimerRef.current); debounceTimerRef.current = undefined; }
+    if (maxWaitTimerRef.current !== undefined) { clearTimeout(maxWaitTimerRef.current); maxWaitTimerRef.current = undefined; }
   }, []);
 
   const clearRetryTimer = useCallback(() => {
-    if (retryTimerRef.current !== undefined) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = undefined;
-    }
+    if (retryTimerRef.current !== undefined) { clearTimeout(retryTimerRef.current); retryTimerRef.current = undefined; }
   }, []);
 
+  const localSavedRef = useRef<boolean | undefined>(undefined);
+  localSavedRef.current = localSaved;
+
   const updateSyncStatus = useCallback(
-    (next: AnnotationSyncStatus) => {
+    (next: AnnotationSyncStatus, localFailedOverride?: boolean) => {
       syncStatusRef.current = next;
       setSyncStatusState(next);
       if (!readOnly) {
-        setAnnotationSyncStatus(runId, nodeId, next, () => flushRef.current());
+        setAnnotationSyncStatus(runId, nodeId, next, () => flushRef.current(), {
+          localSaveFailed: localFailedOverride ?? (localSavedRef.current === false),
+        });
       }
     },
     [nodeId, readOnly, runId],
   );
+
+  useEffect(() => {
+    if (!readOnly && localSaved !== undefined) {
+      setAnnotationSyncStatus(runId, nodeId, syncStatusRef.current, () => flushRef.current(), {
+        localSaveFailed: localSaved === false,
+      });
+    }
+  }, [localSaved, nodeId, readOnly, runId]);
+
+  useEffect(() => {
+    if (state.kind === 'loading') return;
+    const hasActive =
+      hasActiveReadableAnnotation(pending?.draft ?? state) ||
+      hasActiveReadableAnnotation(correctionState);
+    setNodeActiveAnnotationFlag(runId, nodeId, hasActive);
+  }, [correctionState, nodeId, pending, runId, state]);
 
   useEffect(() => {
     if (readOnly) {
@@ -132,6 +144,8 @@ export function useKernelAnnotationSync({
     return () => {
       if (syncStatusRef.current === 'synced') {
         clearAnnotationSyncEntry(runId, nodeId);
+      } else {
+        setAnnotationSyncStatus(runId, nodeId, syncStatusRef.current, undefined);
       }
     };
   }, [nodeId, readOnly, runId]);
@@ -221,13 +235,7 @@ export function useKernelAnnotationSync({
 
         const send = (next: AnnotationChange) =>
           client.saveNodeAnnotation(
-            {
-              runId,
-              nodeId,
-              mutationId: next.mutationId,
-              expectedRevision: next.draft.revision,
-              draft: next.payload,
-            },
+            { runId, nodeId, mutationId: next.mutationId, expectedRevision: next.draft.revision, draft: next.payload },
             AbortSignal.any([ac.signal, AbortSignal.timeout(8_000)]),
           );
 
@@ -392,18 +400,7 @@ export function useKernelAnnotationSync({
         if (inFlightRef.current === work) inFlightRef.current = null;
       }
     },
-    [
-      clearDebounceTimers,
-      clearRetryTimer,
-      client,
-      localKey,
-      nodeId,
-      readOnly,
-      remember,
-      runId,
-      setPending,
-      updateSyncStatus,
-    ],
+    [clearDebounceTimers, clearRetryTimer, client, localKey, nodeId, readOnly, remember, runId, setPending, updateSyncStatus],
   );
 
   const flush = useCallback(async () => {
@@ -416,8 +413,25 @@ export function useKernelAnnotationSync({
       await save(scheduled.change, scheduled.confirmed);
       return;
     }
-    if (inFlightRef.current) await inFlightRef.current;
-  }, [clearDebounceTimers, localKey, readOnly, save]);
+    if (inFlightRef.current) {
+      await inFlightRef.current;
+      return;
+    }
+    const unconfirmed = pendingRef.current;
+    if (!locked.current && unconfirmed && syncStatusRef.current !== 'denied') {
+      clearRetryTimer();
+      retryAttemptRef.current = 0;
+      const curState = stateRef.current;
+      const cachedNative = lastNativeRef.current;
+      const baseConfirmed =
+        curState.kind === 'native'
+          ? curState
+          : cachedNative && localKey && cachedNative.key === localKey
+            ? cachedNative.draft
+            : undefined;
+      await save(unconfirmed, baseConfirmed);
+    }
+  }, [clearDebounceTimers, clearRetryTimer, localKey, readOnly, save]);
 
   flushRef.current = flush;
 
@@ -664,33 +678,38 @@ export function useKernelAnnotationSync({
       if (trailing && !readOnly) {
         void client
           .saveNodeAnnotation(
-            {
-              runId,
-              nodeId,
-              mutationId: trailing.change.mutationId,
-              expectedRevision: trailing.change.draft.revision,
-              draft: trailing.change.payload,
-            },
+            { runId, nodeId, mutationId: trailing.change.mutationId, expectedRevision: trailing.change.draft.revision, draft: trailing.change.payload },
             AbortSignal.timeout(5_000),
           )
-          .catch(() => {});
+          .then(async (res) => {
+            if (res.ok && res.value.status === 'saved' && trailing.change.draft.kind === 'native') {
+              if (localKey) {
+                const curRaw = inkDraftVault.readSync(localKey);
+                if (curRaw && curRaw.includes(trailing.change.mutationId)) {
+                  const nextConfirmed = {
+                    ...trailing.change.draft,
+                    revision: res.value.newRevision,
+                    strokes: compactConfirmedNativeStrokes(trailing.change.draft.strokes),
+                  };
+                  await inkDraftVault.write(
+                    localKey,
+                    JSON.stringify({ confirmed: nextConfirmed, syncStatus: 'synced' }),
+                  );
+                }
+              }
+              clearAnnotationSyncEntry(runId, nodeId);
+            } else {
+              const denied = !res.ok && isTerminalAnnotationDeniedError(res.error);
+              setAnnotationSyncStatus(runId, nodeId, denied ? 'denied' : 'failed', undefined);
+            }
+          })
+          .catch(() => {
+            setAnnotationSyncStatus(runId, nodeId, 'failed', undefined);
+          });
       }
       ac.abort();
     };
-  }, [
-    clearDebounceTimers,
-    clearRetryTimer,
-    client,
-    localKey,
-    nodeId,
-    readOnly,
-    remember,
-    retry,
-    runId,
-    save,
-    setPending,
-    updateSyncStatus,
-  ]);
+  }, [clearDebounceTimers, clearRetryTimer, client, localKey, nodeId, readOnly, remember, retry, runId, save, setPending, updateSyncStatus]);
 
   useEffect(() => {
     probedCorrectionKeyRef.current = null;
@@ -748,21 +767,8 @@ export function useKernelAnnotationSync({
   }, [clearDebounceTimers, clearRetryTimer]);
 
   return {
-    state,
-    shown,
-    retrySeq: retry,
-    pending,
-    localSaved,
-    saving,
-    syncStatus,
-    status,
-    setStatus,
-    phase,
-    setPhase,
-    correctionState,
-    save,
-    scheduleSave,
-    flush,
-    discardLocalAndReload,
+    state, shown, retrySeq: retry, pending, localSaved, saving, syncStatus,
+    status, setStatus, phase, setPhase, correctionState,
+    save, scheduleSave, flush, discardLocalAndReload,
   };
 }

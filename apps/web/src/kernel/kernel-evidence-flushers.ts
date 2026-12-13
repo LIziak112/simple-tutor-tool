@@ -5,8 +5,17 @@ import type { NodeId, ProjectedNodeView, ProjectedView, RunId } from '@learning-
 import type { OwnClassKernelClient, PublicRunSpec } from '@ownclass/web-sdk';
 import { noteDocSchema, selectEffectiveNodeDelivery } from '@tutor/contract';
 import { z } from 'zod';
+import {
+  clearAnnotationSyncEntry,
+  getAnnotationSyncEntry,
+  getAnnotationSyncStatus,
+  isTerminalAnnotationDeniedError,
+  setAnnotationSyncStatus,
+  setNodeActiveAnnotationFlag,
+} from './annotation-sync-registry.js';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import {
+  compactConfirmedNativeStrokes,
   inkChange,
   mergeStrokes,
   readAnnotationDraft,
@@ -164,6 +173,7 @@ export async function flushStoredNodeAnnotation(
     const parsed = storedInkSchema.safeParse(JSON.parse(raw));
     if (!parsed.success) return false;
     if (!parsed.data.pending) return true;
+    if (parsed.data.syncStatus === 'denied') return false;
 
     let change = inkChange(parsed.data.pending);
     let confirmed = parsed.data.confirmed;
@@ -210,15 +220,58 @@ export async function flushStoredNodeAnnotation(
 
     if (result.ok && result.value.status === 'saved' && change.draft.kind === 'native') {
       if ((inkDraftVault.readSync(key) ?? undefined) !== raw) return false;
-      const nextConfirmed = { ...change.draft, revision: result.value.newRevision };
-      const ok = await inkDraftVault.write(key, JSON.stringify({ confirmed: nextConfirmed }));
+      const nextConfirmed = {
+        ...change.draft,
+        revision: result.value.newRevision,
+        strokes: compactConfirmedNativeStrokes(change.draft.strokes),
+      };
+      const ok = await inkDraftVault.write(
+        key,
+        JSON.stringify({ confirmed: nextConfirmed, syncStatus: 'synced' }),
+      );
+      setNodeActiveAnnotationFlag(
+        runId,
+        nodeId,
+        nextConfirmed.strokes.some((s) => !s.deleted) || Boolean(nextConfirmed.marks?.length),
+      );
+      clearAnnotationSyncEntry(runId, nodeId);
       onConfirmed?.();
       return ok;
     }
+
+    const denied = !result.ok && isTerminalAnnotationDeniedError(result.error);
+    const nextStatus = denied ? 'denied' : 'failed';
+    if ((inkDraftVault.readSync(key) ?? undefined) === raw) {
+      await inkDraftVault.write(
+        key,
+        JSON.stringify({ ...parsed.data, syncStatus: nextStatus }),
+      );
+    }
+    setAnnotationSyncStatus(runId, nodeId, nextStatus, undefined);
     return false;
   } catch {
     return false;
   }
+}
+
+export async function flushNodeAnnotationEvidence(
+  client: OwnClassKernelClient,
+  runId: RunId,
+  nodeId: string,
+  localScope: string | undefined,
+  onSettled?: () => void,
+): Promise<boolean> {
+  const liveEntry = getAnnotationSyncEntry(runId, nodeId);
+  if (liveEntry?.flush) {
+    if (liveEntry.status === 'denied') return false;
+    await liveEntry.flush();
+    onSettled?.();
+    return getAnnotationSyncStatus(runId, nodeId) === 'synced';
+  }
+  if (localScope) {
+    return await flushStoredNodeAnnotation(client, runId, nodeId, localScope, onSettled);
+  }
+  return getAnnotationSyncStatus(runId, nodeId) === 'synced';
 }
 
 /**

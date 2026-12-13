@@ -10,6 +10,7 @@ import {
 import { expandSelectionIds } from '@tutor/md-dsl';
 import { z } from 'zod';
 import type { QuestionPillItem, QuestionPillStatus } from '@/components/patterns/QuestionPillStrip';
+import { getAnnotationSyncStatus, getNodeActiveAnnotationFlag } from './annotation-sync-registry.js';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 import { readStoredScratchStrokeCount } from './KernelScratchpadPanel.js';
 import {
@@ -19,6 +20,8 @@ import {
   type SettledReviewOverrideInput,
 } from './kernel-attempt-formatters.js';
 import { hasActiveInkStrokes, type KernelDraftJournalController } from './kernel-draft-journal.js';
+import { questionAnnotationDraftKey } from './kernel-evidence-flushers.js';
+import { kernelEvidenceSyncLedger } from './kernel-evidence-sync-ledger.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
 import { countInlineStemBlanks, readMatchingInput } from './slot-input-renderers.js';
 
@@ -102,17 +105,23 @@ export function readStoredAnnotationIndicator(
   runId: string | undefined,
   nodeId: string,
 ): boolean {
-  if (!localScope || !runId) return false;
+  if (!runId) return false;
+  const liveActive = getNodeActiveAnnotationFlag(runId, nodeId) === true;
+  const hasLiveUnsynced =
+    getNodeActiveAnnotationFlag(runId, nodeId) === undefined &&
+    getAnnotationSyncStatus(runId, nodeId) !== 'synced';
+  if (!localScope) return liveActive || hasLiveUnsynced;
   try {
-    const key = `ownclass:question-ink:v1:${JSON.stringify([localScope, runId, nodeId])}`;
+    const key = questionAnnotationDraftKey(localScope, runId, nodeId);
     const raw = inkDraftVault.readSync(key);
-    if (!raw) return false;
+    if (!raw) return liveActive || hasLiveUnsynced;
     const parsed: unknown = JSON.parse(raw);
     if (!isPlainRecord(parsed)) return false;
     const pending = isPlainRecord(parsed['pending']) ? parsed['pending'] : null;
     const pendingDraft = pending && isPlainRecord(pending['draft']) ? pending['draft'] : null;
     if (pendingDraft) {
       return (
+        liveActive ||
         hasActiveStrokeList(pendingDraft['strokes']) ||
         (Array.isArray(pendingDraft['marks']) && pendingDraft['marks'].length > 0)
       );
@@ -120,16 +129,18 @@ export function readStoredAnnotationIndicator(
     const confirmed = isPlainRecord(parsed['confirmed']) ? parsed['confirmed'] : null;
     if (confirmed) {
       return (
+        liveActive ||
         hasActiveStrokeList(confirmed['strokes']) ||
         (Array.isArray(confirmed['marks']) && confirmed['marks'].length > 0)
       );
     }
     return (
+      liveActive ||
       hasActiveStrokeList(parsed['strokes']) ||
       (Array.isArray(parsed['marks']) && parsed['marks'].length > 0)
     );
   } catch {
-    return false;
+    return liveActive || hasLiveUnsynced;
   }
 }
 
@@ -557,9 +568,16 @@ export function buildQuestionStatusItems(
     const isFlagged = flagged.has(nodeSpec.nodeId);
     const isUnsure = unsure.has(nodeSpec.nodeId);
     const current = focusedNodeId === nodeSpec.nodeId;
+    const liveScratch =
+      !readOnly && effectiveRunId
+        ? kernelEvidenceSyncLedger.getScratchpadLiveStatus(effectiveRunId, nodeSpec.nodeId)
+        : undefined;
     const hasScratch =
       Boolean(extra?.sealedScratchNodeIds?.has(nodeSpec.nodeId)) ||
-      (!readOnly && readStoredScratchStrokeCount(localScope, nodeSpec.nodeId) > 0);
+      (!readOnly &&
+        (liveScratch !== undefined
+          ? liveScratch.strokeCount > 0
+          : readStoredScratchStrokeCount(localScope, nodeSpec.nodeId) > 0));
     const hasAnnotation = readStoredAnnotationIndicator(localScope, effectiveRunId, nodeSpec.nodeId);
 
     pills.push({

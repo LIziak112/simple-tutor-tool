@@ -1,7 +1,7 @@
 /**
  * 题干圈画云端同步状态注册表与后台刷盘调度原语（`A-D1`）：
- * 供题卡、AI 伴学截图与交卷前未同步检查统一读取每道题圈画的实时状态
- * （`synced` / `pending` / `failed` / `denied`）并按需触发立即刷盘。
+ * 供题卡、答题卡徽章、AI 伴学截图、保存详情抽屉与交卷前未同步检查统一读取每道题圈画的实时状态
+ * （`synced` / `pending` / `failed` / `denied` + 活动笔迹标记）并按需触发立即刷盘。
  */
 import { useEffect } from 'react';
 import { registerAiMaterialCaptureFlushHook } from './capture-ai-question-materials.js';
@@ -38,9 +38,11 @@ export interface AnnotationSyncEntry {
   readonly status: AnnotationSyncStatus;
   readonly updatedAtMs: number;
   readonly flush?: (() => Promise<void>) | undefined;
+  readonly localSaveFailed?: boolean | undefined;
 }
 
 const registry = new Map<string, AnnotationSyncEntry>();
+const activeStrokeFlags = new Map<string, boolean>();
 const listeners = new Set<() => void>();
 
 function entryKey(runId: string, nodeId: string): string {
@@ -48,7 +50,7 @@ function entryKey(runId: string, nodeId: string): string {
 }
 
 function emit(): void {
-  for (const fn of listeners) {
+  for (const fn of [...listeners]) {
     fn();
   }
 }
@@ -58,16 +60,26 @@ export function setAnnotationSyncStatus(
   nodeId: string,
   status: AnnotationSyncStatus,
   flush?: (() => Promise<void>) | undefined,
+  options?: { readonly localSaveFailed?: boolean | undefined },
 ): void {
   const key = entryKey(runId, nodeId);
   const prev = registry.get(key);
-  if (prev && prev.status === status && prev.flush === flush) return;
+  const localSaveFailed = options?.localSaveFailed ?? prev?.localSaveFailed;
+  if (
+    prev &&
+    prev.status === status &&
+    prev.flush === flush &&
+    prev.localSaveFailed === localSaveFailed
+  ) {
+    return;
+  }
   registry.set(key, {
     runId,
     nodeId,
     status,
     updatedAtMs: Date.now(),
     flush,
+    ...(localSaveFailed !== undefined ? { localSaveFailed } : {}),
   });
   emit();
 }
@@ -78,11 +90,36 @@ export function clearAnnotationSyncEntry(runId: string, nodeId: string): void {
   }
 }
 
+export function getAnnotationSyncEntry(
+  runId: string,
+  nodeId: string,
+): AnnotationSyncEntry | undefined {
+  return registry.get(entryKey(runId, nodeId));
+}
+
 export function getAnnotationSyncStatus(
   runId: string,
   nodeId: string,
 ): AnnotationSyncStatus {
   return registry.get(entryKey(runId, nodeId))?.status ?? 'synced';
+}
+
+export function setNodeActiveAnnotationFlag(
+  runId: string,
+  nodeId: string,
+  hasStrokes: boolean,
+): void {
+  const key = entryKey(runId, nodeId);
+  if (activeStrokeFlags.get(key) === hasStrokes) return;
+  activeStrokeFlags.set(key, hasStrokes);
+  emit();
+}
+
+export function getNodeActiveAnnotationFlag(
+  runId: string,
+  nodeId: string,
+): boolean | undefined {
+  return activeStrokeFlags.get(entryKey(runId, nodeId));
 }
 
 export function listRunAnnotationSyncEntries(
@@ -126,10 +163,10 @@ export function subscribeAnnotationSyncRegistry(listener: () => void): () => voi
 }
 
 export function resetAnnotationSyncRegistryForTest(): void {
-  if (registry.size > 0) {
-    registry.clear();
-    emit();
-  }
+  const hadData = registry.size > 0 || activeStrokeFlags.size > 0;
+  registry.clear();
+  activeStrokeFlags.clear();
+  if (hadData) emit();
 }
 
 export function useAnnotationImmediateFlushListeners(params: {

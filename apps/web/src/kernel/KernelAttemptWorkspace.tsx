@@ -27,6 +27,7 @@ import {
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { useReadingToolbar } from '@/features/student/use-reading-toolbar';
 import { UI_COPY } from '@/lib/copy';
+import { getAnnotationSyncEntry } from './annotation-sync-registry.js';
 import type { AttemptSubmitTrigger, KernelWorkspaceDraftBridge } from './attempt-session-adapter.js';
 import { type PreservedHintCacheEntry, preserveSameVersionPreSubmitHints } from './host-projection-gate.js';
 import {
@@ -53,6 +54,7 @@ import {
   resolveWorkspaceSaveIndicator, SINGLE_CHOICE_TYPES,
 } from './kernel-attempt-formatters.js';
 import { type KernelDraftJournalController, useKernelDraftJournal } from './kernel-draft-journal.js';
+import { kernelEvidenceSyncLedger } from './kernel-evidence-sync-ledger.js';
 import type { KernelToolExtra } from './react-registries.js';
 import { ToolMountHost } from './ToolMountHost.js';
 import {
@@ -191,7 +193,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const projection = useKernelProjectionState({ runId: p.runId, namespaceId: p.namespaceId, principalId: p.principalId, authContextEpoch: p.authContextEpoch, initialView: p.initialView });
   const drafts = useKernelDraftJournal({ runId: p.runId, localScope: p.localScope, readOnly, spec: p.spec, publicItems: p.publicItems, client: p.client, initialView: p.initialView, view: projection.view, activeNodeId });
   const telemetry = useKernelAttemptTelemetry({ runId: p.runId, readOnly, activeNodeId, spec: p.spec, client: p.client });
-  const submission = useKernelSubmissionActions({ runId: p.runId, localScope: p.localScope, readOnly, client: p.client, publicItems: p.publicItems, initialView: p.initialView, projection, drafts, telemetry, onCommandComplete: p.onCommandComplete });
+  const submission = useKernelSubmissionActions({ runId: p.runId, localScope: p.localScope, readOnly, client: p.client, publicItems: p.publicItems, initialView: p.initialView, projection, drafts, telemetry, onCommandComplete: p.onCommandComplete, isLesson });
   const flags = useAttemptQuestionFlags({ runId: p.runId, accountId: p.principalId ?? extendedPref.accountId, reviewAttemptId: p.reviewAttemptId, baseUrl: p.baseUrl, enabled: !isLesson });
 
   const onActiveViewChangeRef = useRef(p.onActiveViewChange);
@@ -245,17 +247,21 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     onDraftBridgeChange: p.onDraftBridgeChange,
   });
 
-  const transitionRef = useRef({ readOnly, drafts, submission });
-  transitionRef.current = { readOnly, drafts, submission };
+  const activeNodeIdRef = useRef(activeNodeId);
+  activeNodeIdRef.current = activeNodeId;
+  const transitionRef = useRef({ runId: p.runId, readOnly, drafts, submission });
+  transitionRef.current = { runId: p.runId, readOnly, drafts, submission };
 
   const activateNodeInPlace = useCallback((nextNodeId: NodeId) => {
-    setActiveNodeId((prev) => {
-      if (prev && prev !== nextNodeId && !transitionRef.current.readOnly) {
-        void transitionRef.current.drafts.cloudDrafts.flush(prev);
-        void transitionRef.current.submission.scratchFlushers.current.get(prev)?.();
-      }
-      return nextNodeId;
-    });
+    const prev = activeNodeIdRef.current;
+    if (prev === nextNodeId) return;
+    activeNodeIdRef.current = nextNodeId;
+    if (prev && !transitionRef.current.readOnly) {
+      void transitionRef.current.drafts.cloudDrafts.flush(prev);
+      void transitionRef.current.submission.scratchFlushers.current.get(prev)?.();
+      void getAnnotationSyncEntry(transitionRef.current.runId, prev)?.flush?.();
+    }
+    setActiveNodeId(nextNodeId);
   }, []);
 
   const selectAndFocusNode = useCallback((nextNodeId: NodeId) => {
@@ -265,6 +271,10 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
       requestAnimationFrame(() => { document.getElementById(`node-${nextNodeId}`)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }); });
     }
   }, [activateNodeInPlace, layoutMode, readingPos.notifyUserNavigation]);
+
+  useEffect(() => {
+    kernelEvidenceSyncLedger.bindSelectNode(p.runId, selectAndFocusNode, true);
+  }, [p.runId, selectAndFocusNode]);
 
   const choiceDraftCtxRef = useRef({
     drafts, readOnly, autoNextOnChoice: extendedPref.autoNextOnChoice,
@@ -726,7 +736,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
               onHostRequestSubmit={p.onHostRequestSubmit}
               hostSubmitting={p.hostSubmitting}
               onRedoAttempt={p.onRedoAttempt} extraBottomActions={p.extraBottomActions}
-              noticesSlot={p.bottomNoticesSlot} externalSubmitRequestSeq={externalSubmitSeq} toolController={toolController} nodeIds={nodeIds}
+              noticesSlot={p.bottomNoticesSlot} externalSubmitRequestSeq={externalSubmitSeq} toolController={toolController} nodeIds={nodeIds} runId={p.runId} localScope={p.localScope}
             />
           </>
         ) : null}

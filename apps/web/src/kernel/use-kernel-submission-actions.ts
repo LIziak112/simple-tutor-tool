@@ -27,7 +27,7 @@ import {
 } from './kernel-draft-journal.js';
 import {
   collectSingleNodeUnsyncedIssues,
-  flushStoredNodeAnnotation,
+  flushNodeAnnotationEvidence,
   kernelEvidenceSyncLedger,
   OFFLINE_SUBMIT_GUARD_MSG,
   promptNodeUnsyncedConfirmModal,
@@ -400,7 +400,7 @@ async function verifyDraftAndScratchSync(ctx: SubmissionExecContext, hasJournal:
   }
   const flushScratch = ctx.scratchFlushers.current.get(ctx.nodeId);
   const scratchConfirmed = await (flushScratch ? flushScratch() : flushStoredScratchpad(ctx.runId, ctx.nodeId, ctx.localScope));
-  const annConfirmed = await flushStoredNodeAnnotation(ctx.client, ctx.runId, ctx.nodeId, ctx.localScope);
+  const annConfirmed = await flushNodeAnnotationEvidence(ctx.client, ctx.runId, ctx.nodeId, ctx.localScope);
   if (!ctx.mounted.current) return false;
 
   const unsyncedIssues = collectSingleNodeUnsyncedIssues({
