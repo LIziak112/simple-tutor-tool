@@ -21,25 +21,25 @@ export function isScratchpadLayoutPreference(val: unknown): val is ScratchpadLay
 }
 
 export function resolveScratchpadAccountScope(localScope: string | undefined): string {
-  const boundAccount = getExtendedPracticePreference().accountId;
-  if (typeof boundAccount === 'string' && boundAccount.trim().length > 0) {
-    return boundAccount.trim();
-  }
   if (typeof localScope === 'string' && localScope.startsWith('[')) {
     try {
       const parsed: unknown = JSON.parse(localScope);
       if (
         Array.isArray(parsed) &&
         typeof parsed[0] === 'string' &&
-        parsed[0].length > 0 &&
+        parsed[0].trim().length > 0 &&
         typeof parsed[1] === 'string' &&
-        parsed[1].length > 0
+        parsed[1].trim().length > 0
       ) {
-        return `${parsed[0]}:${parsed[1]}`;
+        return `${parsed[0].trim()}:${parsed[1].trim()}`;
       }
     } catch {
-      // Ignore malformed scope string and fall back to anonymous
+      // Ignore malformed scope string and fall back to bound account
     }
+  }
+  const boundAccount = getExtendedPracticePreference().accountId;
+  if (typeof boundAccount === 'string' && boundAccount.trim().length > 0) {
+    return boundAccount.trim();
   }
   return 'anonymous';
 }

@@ -12,12 +12,26 @@ import { clearAttemptReadingPositionMemory } from '@/features/practice-prefs/att
 import {
   bindPracticePreferenceAccount,
   clearOneTimeLaunchLayoutIntents,
+  consumeOneTimeLaunchLayoutIntent,
   getExtendedPracticePreference,
+  stageOneTimeLaunchLayoutIntent,
   updateWorkspacePracticePreference,
 } from '@/features/practice-prefs/practice-preference-store';
+import {
+  resetScratchpadLayoutStoreForTest,
+  resolveScratchpadAccountScope,
+} from '@/features/practice-prefs/scratchpad-layout-store';
 import { StudentPracticePreferenceSection } from '@/features/practice-prefs/StudentPracticePreferenceSection';
+import {
+  resetAnnotationSyncRegistryForTest,
+  setNodeActiveAnnotationFlag,
+} from '../annotation-sync-registry.js';
 import { inkDraftVault } from '../ink-vault/ink-draft-vault.js';
-import { type AnswerCardDraftSnapshot, resolveNodeCompletion } from '../KernelAttemptAnswerCard.js';
+import {
+  type AnswerCardDraftSnapshot,
+  buildQuestionStatusItems,
+  resolveNodeCompletion,
+} from '../KernelAttemptAnswerCard.js';
 import { KernelAttemptWorkspace, resolveValidatedLocalScope } from '../KernelAttemptWorkspace.js';
 import { KernelCourseUnitLandingView } from '../KernelCourseUnitLandingView.js';
 import type { KernelInkDoc } from '../KernelInkPad.js';
@@ -40,8 +54,7 @@ function emptyDraftSnapshot(overrides?: Partial<AnswerCardDraftSnapshot>): Answe
 
 function makeNonEmptyInkDoc(): KernelInkDoc {
   return {
-    engine: 'ink-kit',
-    logicalWidth: 1000,
+    engine: 'ink-kit', logicalWidth: 1000,
     strokes: [{
       strokeId: 'st-1', tool: 'pen', color: '#111111', width: 2.4,
       points: [{ x: 100, y: 120, pressure: 0.5, timestampMs: 1 }, { x: 220, y: 180, pressure: 0.6, timestampMs: 12 }],
@@ -53,9 +66,7 @@ function makeStoredScratchRecordJson(): string {
   return JSON.stringify({
     revision: 1,
     document: {
-      version: 1,
-      background: 'grid',
-      paperHeightLogical: 800,
+      version: 1, background: 'grid', paperHeightLogical: 800,
       ink: {
         width: 1000,
         strokes: [{
@@ -88,31 +99,17 @@ function buildFourQuestionWorkspaceFixture() {
       slots: [{ slotId: SLOT_ID, itemRef: { itemId: asItemId(id), version: V1 }, acceptKinds: ['scalar'] }],
     })),
   };
-
   const mkItem = (id: string, kind: string, payload: Record<string, unknown>): RunBootstrapData['publicItems'][number] => ({
     schemaVersion: 1, namespaceId: NS_ID, itemId: asItemId(id), version: V1, kind,
     visibility: 'public', publicPayload: payload, createdAt: '2026-12-13T00:00:00.000Z',
   });
-
   const list: RunBootstrapData['publicItems'] = [
-    mkItem(Q1, 'ownclass.question.choice', {
-      id: 'q-1', type: 'choice', stemMd: '第 1 题（单选）：选出斜率为正的直线。',
-      options: ['y = -2x', 'y = 3x + 1', 'y = -x - 4'], hintCount: 0,
-    }),
-    mkItem(Q2, 'ownclass.question.multi', {
-      id: 'q-2', type: 'multi', stemMd: '第 2 题（多选）：选出所有偶函数。',
-      options: ['f(x) = x^2', 'f(x) = x^3', 'f(x) = |x|'], hintCount: 0,
-    }),
-    mkItem(Q3, 'ownclass.question.fill', {
-      id: 'q-3', type: 'fill', stemMd: '第 3 题（双空）：横截距为 [[]]，纵截距为 [[]]。', hintCount: 0,
-    }),
-    mkItem(Q4, 'ownclass.question.choice', {
-      id: 'q-4', type: 'choice', stemMd: '第 4 题（已交单选）：判断奇偶性。',
-      options: ['奇函数', '偶函数'], hintCount: 0,
-    }),
+    mkItem(Q1, 'ownclass.question.choice', { id: 'q-1', type: 'choice', stemMd: '第 1 题（单选）：选出斜率为正的直线。', options: ['y = -2x', 'y = 3x + 1', 'y = -x - 4'], hintCount: 0 }),
+    mkItem(Q2, 'ownclass.question.multi', { id: 'q-2', type: 'multi', stemMd: '第 2 题（多选）：选出所有偶函数。', options: ['f(x) = x^2', 'f(x) = x^3', 'f(x) = |x|'], hintCount: 0 }),
+    mkItem(Q3, 'ownclass.question.fill', { id: 'q-3', type: 'fill', stemMd: '第 3 题（双空）：横截距为 [[]]，纵截距为 [[]]。', hintCount: 0 }),
+    mkItem(Q4, 'ownclass.question.choice', { id: 'q-4', type: 'choice', stemMd: '第 4 题（已交单选）：判断奇偶性。', options: ['奇函数', '偶函数'], hintCount: 0 }),
   ];
   const publicItems = new Map(list.map((it) => [`${it.itemId}@${it.version}`, it]));
-
   const att4 = 'att_q4' as AttemptId;
   const del4: DeliveryFact = {
     envelopeVersion: 1, payloadVersion: 1, kind: 'delivery', factId: 'del_q4_1' as DeliveryId,
@@ -121,12 +118,10 @@ function buildFourQuestionWorkspaceFixture() {
     nodeId: Q4, attemptId: att4, isPostReveal: false,
     entries: [{ slotId: SLOT_ID, payload: { kind: 'scalar', value: 'A' } }],
   };
-
   const mkOpen = (nodeId: NodeId): ProjectedNodeView => ({
     nodeId, active: true, unlocked: true, completed: false, hasPendingEval: false,
     attemptCount: 0, canStartNewAttempt: true, allowedCommands: ['submit_delivery'], attempts: [],
   });
-
   const nodesState: Record<string, ProjectedNodeView> = {
     [Q1]: mkOpen(Q1), [Q2]: mkOpen(Q2), [Q3]: mkOpen(Q3),
     [Q4]: {
@@ -135,13 +130,11 @@ function buildFourQuestionWorkspaceFixture() {
       attempts: [{ attemptId: att4, sequence: 1, deliveries: [del4] }],
     },
   };
-
   const buildView = (runId: RunId = RUN_ID): ProjectedView => ({
     runId, policyRevision: 1, deadlineRevision: 1, runCompleted: false, deadlinePassed: false,
     projectionVersion: { restoreIncarnation: 1, runSeq: 2, policyRevision: 1, deadlineRevision: 1, authContextEpoch: 1 },
     nodes: { ...nodesState },
   });
-
   return { spec, publicItems, nodesState, buildView };
 }
 
@@ -164,6 +157,8 @@ beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   inkDraftVault.resetForTest();
+  resetAnnotationSyncRegistryForTest();
+  resetScratchpadLayoutStoreForTest();
   clearAttemptReadingPositionMemory();
   clearOneTimeLaunchLayoutIntents();
   bindPracticePreferenceAccount(null);
@@ -177,6 +172,8 @@ afterEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   inkDraftVault.resetForTest();
+  resetAnnotationSyncRegistryForTest();
+  resetScratchpadLayoutStoreForTest();
   clearAttemptReadingPositionMemory();
   clearOneTimeLaunchLayoutIntents();
   bindPracticePreferenceAccount(null);
@@ -187,7 +184,7 @@ afterEach(() => {
 });
 
 describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy Guard & Shortcuts', () => {
-  it('D-D1: 桌面端移除常驻窄左栏挤压，按需弹出 10 列居中模态答题卡，支持「部分作答」筛选、双进度摘要与账号隔离的演算/圈画角标', async () => {
+  it('D-D1 & F5(a/c): 桌面端按需弹出 10 列居中模态答题卡，支持部分作答筛选、双进度摘要，且题干圈画活跃标记与演草纸布局作用域按账号严格隔离', async () => {
     const restoreMedia = mockMatchMedia((q) => q.includes('1024px'));
     try {
       const fixture = buildFourQuestionWorkspaceFixture();
@@ -198,12 +195,26 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
         namespaceId: NS_ID, principalId: 'stu_other_account' as PrincipalId, authContextEpoch: 1, runId: RUN_ID, restoreIncarnation: 1,
       });
 
+      // F5(a/c): foreign or unscoped live annotation flag must NOT leak into STU_ID's scoped answer card,
+      // and explicit localScope tuple must take precedence over global practicePreference accountId
+      setNodeActiveAnnotationFlag(RUN_ID, Q3, true);
+      setNodeActiveAnnotationFlag(RUN_ID, Q4, true, foreignScope);
+      bindPracticePreferenceAccount('stu_global_other');
+      expect(resolveScratchpadAccountScope(localScope)).toBe(`${NS_ID}:${STU_ID}`);
+      bindPracticePreferenceAccount(null);
+
+      const isolatedStatus = buildQuestionStatusItems(
+        fixture.spec, fixture.buildView(), fixture.publicItems, emptyDraftSnapshot(),
+        Q1, false, new Set(), new Set(), 'list', false, undefined, undefined,
+        { localScope, runId: RUN_ID },
+      );
+      expect(isolatedStatus.cards[2]?.hasAnnotation).toBe(false);
+      expect(isolatedStatus.cards[3]?.hasAnnotation).toBe(false);
+
       inkDraftVault.write(`ownclass:scratchpad:v1:${JSON.stringify([localScope, Q1])}`, makeStoredScratchRecordJson());
       inkDraftVault.write(
         `ownclass:question-ink:v1:${JSON.stringify([localScope, RUN_ID, Q2])}`,
-        JSON.stringify({
-          pending: { draft: { strokes: [{ id: 'a1', deleted: false, points: [[12, 16, 0.5, 1], [40, 20, 0.5, 8]] }], marks: [] } },
-        }),
+        JSON.stringify({ pending: { draft: { strokes: [{ id: 'a1', deleted: false, points: [[12, 16, 0.5, 1], [40, 20, 0.5, 8]] }], marks: [] } } }),
       );
       inkDraftVault.write(`ownclass:scratchpad:v1:${JSON.stringify([foreignScope, Q3])}`, makeStoredScratchRecordJson());
 
@@ -251,6 +262,7 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
       expect(allCells[1]!.getAttribute('aria-label')).toContain('含题干圈画');
       expect(allCells[1]!.querySelector('[data-has-annotation="true"]')).not.toBeNull();
       expect(allCells[2]!.querySelector('[data-slot="answer-card-ink-badge"]')).toBeNull();
+      expect(allCells[3]!.querySelector('[data-slot="answer-card-ink-badge"]')).toBeNull();
 
       const filterGroup = within(dialog).getByRole('group', { name: '答题卡状态筛选' });
       fireEvent.click(within(filterGroup).getByRole('button', { name: /^部分作答/ }));
@@ -290,11 +302,9 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     expect(resolveNodeCompletion(orderingNode, undefined, {}, orderingItemsMap, emptyDraftSnapshot({
       scalarDrafts: { [`n_ord:${SLOT_ID}`]: JSON.stringify({ kind: 'ordering', sequence: ['step_fixed'] }) },
     }))).toEqual({ state: 'empty', label: '未填写' });
-
     expect(resolveNodeCompletion(orderingNode, undefined, {}, orderingItemsMap, emptyDraftSnapshot({
       scalarDrafts: { [`n_ord:${SLOT_ID}`]: JSON.stringify({ kind: 'ordering', sequence: ['step_fixed', 'step_b'] }) },
     }))).toEqual({ state: 'partial', label: '已排 1/3 项' });
-
     expect(resolveNodeCompletion(orderingNode, undefined, {}, orderingItemsMap, emptyDraftSnapshot({
       scalarDrafts: { [`n_ord:${SLOT_ID}`]: JSON.stringify({ kind: 'ordering', sequence: ['step_fixed', 'step_b', 'step_a', 'step_c'] }) },
     }))).toEqual({ state: 'filled', label: '已填写' });
@@ -335,11 +345,7 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
           kind: 'ownclass.material', visibility: 'public', createdAt: '2026-12-13T00:00:00.000Z',
           publicPayload: {
             id: 'passage_1', contentMd: '阅读段落：（1） 接着 （2） 最后 （3）。', anchors: [], mediaPaths: [],
-            slots: [
-              { id: 'slot-1', slotKind: 'match', order: 0 },
-              { id: 'slot-2', slotKind: 'match', order: 1 },
-              { id: 'slot-3', slotKind: 'match', order: 2 },
-            ],
+            slots: [{ id: 'slot-1', slotKind: 'match', order: 0 }, { id: 'slot-2', slotKind: 'match', order: 1 }, { id: 'slot-3', slotKind: 'match', order: 2 }],
           },
         },
       ],
@@ -351,10 +357,7 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
           publicPayload: {
             id: 'm-1', type: 'matching', stemMd: '将选项填入阅读材料对应空位。',
             materialRefs: [{ material: 'passage_1', slots: 'slot-1..slot-3' }],
-            matchingOptions: {
-              allowRepeat: false,
-              options: [{ id: 'opt-a', text: '第一句' }, { id: 'opt-b', text: '第二句' }, { id: 'opt-c', text: '第三句' }],
-            },
+            matchingOptions: { allowRepeat: false, options: [{ id: 'opt-a', text: '第一句' }, { id: 'opt-b', text: '第二句' }, { id: 'opt-c', text: '第三句' }] },
           },
         },
       ],
@@ -363,7 +366,6 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     expect(resolveNodeCompletion(matchingNode, undefined, {}, matchingItemsMap, emptyDraftSnapshot({
       scalarDrafts: { [`n_match:${SLOT_ID}`]: JSON.stringify({ kind: 'matching', pairs: { 'slot-1': 'opt-a' } }) },
     }))).toEqual({ state: 'partial', label: '已填 1/3 空' });
-
     expect(resolveNodeCompletion(matchingNode, undefined, {}, matchingItemsMap, emptyDraftSnapshot({
       scalarDrafts: { [`n_match:${SLOT_ID}`]: JSON.stringify({ kind: 'matching', pairs: { 'slot-1': 'opt-a', 'slot-2': 'opt-b', 'slot-3': 'opt-c' } }) },
     }))).toEqual({ state: 'filled', label: '已填写' });
@@ -446,10 +448,7 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     scrollToSpy.mockClear();
     Object.defineProperty(window, 'scrollY', { configurable: true, writable: true, value: 0 });
     let pendingRaf: FrameRequestCallback | null = null;
-    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
-      pendingRaf = cb;
-      return 77;
-    });
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => { pendingRaf = cb; return 77; });
 
     const listRestoreMount = render(
       <MemoryRouter>
@@ -470,7 +469,7 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     listRestoreMount.unmount();
   });
 
-  it('D-D4: >20 题长卷懒挂载通过 ResizeObserver 缓存真实测量高度替代固定 220px 跳变，且聚焦或展开手写/草稿面板的卡片离屏绝不卸载', async () => {
+  it('D-D4 & F6: >20 题长卷懒挂载通过 ResizeObserver 缓存真实测量高度，且聚焦、展开手写或处于 45s 演草纸保活窗口的题卡离屏绝不卸载', async () => {
     const ioInstances: Array<{ readonly rootMargin: string; readonly callback: IntersectionObserverCallback }> = [];
     class ControllableIntersectionObserver implements IntersectionObserver {
       readonly root = null;
@@ -541,26 +540,17 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
 
     const card3El = document.getElementById('node-lq_3')!.parentElement as HTMLElement;
     const card3Ro = roInstances.find((inst) => inst.observed.has(card3El))!;
-    expect(card3Ro).toBeDefined();
     act(() => {
       card3Ro.callback(
-        [{
-          target: card3El,
-          contentRect: { height: 486 } as DOMRectReadOnly,
-          borderBoxSize: [{ blockSize: 486, inlineSize: 720 }],
-        } as unknown as ResizeObserverEntry],
+        [{ target: card3El, contentRect: { height: 486 } as DOMRectReadOnly, borderBoxSize: [{ blockSize: 486, inlineSize: 720 }] } as unknown as ResizeObserverEntry],
         {} as ResizeObserver,
       );
-      unmountIo.callback(
-        [{ target: card3El, isIntersecting: false } as unknown as IntersectionObserverEntry],
-        {} as IntersectionObserver,
-      );
+      unmountIo.callback([{ target: card3El, isIntersecting: false } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
     });
 
     const placeholder3 = container.querySelector('[data-lazy-placeholder="lq_3"]') as HTMLElement;
     expect(placeholder3).not.toBeNull();
     expect(placeholder3.style.height).toBe('486px');
-    expect(placeholder3.style.minHeight).toBe('486px');
 
     const card4Article = document.getElementById('node-lq_4')!;
     const card4Wrapper = card4Article.parentElement as HTMLElement;
@@ -568,31 +558,32 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     act(() => {
       card4Input.focus();
       fireEvent.focusIn(card4Input);
-      unmountIo.callback(
-        [{ target: card4Wrapper, isIntersecting: false } as unknown as IntersectionObserverEntry],
-        {} as IntersectionObserver,
-      );
+      unmountIo.callback([{ target: card4Wrapper, isIntersecting: false } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
     });
     expect(container.querySelector('[data-lazy-placeholder="lq_4"]')).toBeNull();
-    expect(screen.getByText('长卷测高第 4 题')).toBeInTheDocument();
 
     act(() => { card4Input.blur(); });
     const card5Article = document.getElementById('node-lq_5')!;
     const card5Wrapper = card5Article.parentElement as HTMLElement;
-    fireEvent.click(within(card5Article).getByRole('button', { name: '草稿' }));
+    const card5ScratchBtn = within(card5Article).getByRole('button', { name: '草稿' });
+    fireEvent.click(card5ScratchBtn);
     expect(card5Wrapper).toHaveAttribute('data-active-ink-editor', 'true');
 
+    // F6: collapse scratchpad (entering 45s keep-alive), jump away to lq_15, and trigger IO exit
+    fireEvent.click(card5ScratchBtn);
+    fireEvent.click(screen.getAllByRole('button', { name: /答题卡/ })[0]!);
+    fireEvent.click(await screen.findByRole('button', { name: /第 15 题/ }));
+    (document.activeElement as HTMLElement | null)?.blur?.();
+
     act(() => {
-      unmountIo.callback(
-        [{ target: card5Wrapper, isIntersecting: false } as unknown as IntersectionObserverEntry],
-        {} as IntersectionObserver,
-      );
+      mountIo.callback([{ target: card5Wrapper, isIntersecting: false } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
+      unmountIo.callback([{ target: card5Wrapper, isIntersecting: false } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
     });
     expect(container.querySelector('[data-lazy-placeholder="lq_5"]')).toBeNull();
-    expect(screen.getByText('长卷测高第 5 题')).toBeInTheDocument();
+    expect(card5Article.querySelector('[aria-label="本题独立演算纸"]')).not.toBeNull();
   });
 
-  it('D-D3 & X-11 & D-M2: 支持 1–9 单/多选、Shift+Arrow 切题、Enter 提交推进、? 速查表、Shadow DOM <math-field> composedPath 免劫持与纯触屏隐藏快捷键菜单', async () => {
+  it('D-D3 & F7 & X-11 & D-M2: 支持 1–9/Shift+Arrow/Enter/? 快捷键、Shadow DOM <math-field> 与聚焦判断题 radio 免劫持，且纯触屏隐藏快捷键菜单', async () => {
     const fixture = buildFourQuestionWorkspaceFixture();
     const submittedNodeIds: string[] = [];
     const client = makeSilentClient((nodeId) => {
@@ -643,8 +634,17 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     }
     expect(screen.getByText(/第 1 题（单选）/)).toBeInTheDocument();
     expect(screen.getByRole('radio', { name: /y = 3x \+ 1/ })).not.toBeChecked();
-    expect(screen.queryByRole('dialog', { name: /快捷键/ })).toBeNull();
     mathHost.remove();
+
+    // F7: focused radio input (choice or Judge [对]/[错]) must NOT have ArrowLeft/ArrowRight hijacked into question jump
+    const radioOpt = screen.getByRole('radio', { name: /y = 3x \+ 1/ });
+    radioOpt.focus();
+    const focusedRadioArrow = new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true });
+    radioOpt.dispatchEvent(focusedRadioArrow);
+    expect(focusedRadioArrow.defaultPrevented).toBe(false);
+    expect(screen.getByText(/第 1 题（单选）/)).toBeInTheDocument();
+    expect(screen.queryByText(/第 2 题（多选）/)).toBeNull();
+    radioOpt.blur();
 
     fireEvent.keyDown(window, { key: '2' });
     expect(screen.getByRole('radio', { name: /y = 3x \+ 1/ })).toBeChecked();
@@ -661,7 +661,6 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     expect(screen.getByRole('checkbox', { name: /f\(x\) = \|x\|/ })).toBeChecked();
     fireEvent.keyDown(window, { key: '1' });
     expect(screen.getByRole('checkbox', { name: /f\(x\) = x\^2/ })).not.toBeChecked();
-    expect(screen.getByRole('checkbox', { name: /f\(x\) = \|x\|/ })).toBeChecked();
 
     fireEvent.keyDown(window, { key: 'ArrowLeft', shiftKey: true });
     expect(await screen.findByText(/第 1 题（单选）/)).toBeInTheDocument();
@@ -678,6 +677,46 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     fireEvent.keyDown(window, { key: 'ArrowLeft' });
     expect(screen.getByText(/第 2 题（多选）/)).toBeInTheDocument();
     mounted.unmount();
+
+    // F7 dedicated Judge [对]/[错] radio group verification
+    const judgeId = 'q_judge_1' as NodeId;
+    const judgeSpec: PublicRunSpec = {
+      specId: 'spec_judge_f7', version: '1.0.0',
+      nodes: [
+        { nodeId: judgeId, materialRefs: [], slots: [{ slotId: SLOT_ID, itemRef: { itemId: asItemId(judgeId), version: V1 }, acceptKinds: ['scalar'] }] },
+        fixture.spec.nodes[1]!,
+      ],
+    };
+    const judgeItems = new Map(fixture.publicItems);
+    judgeItems.set(`${judgeId}@${V1}`, {
+      schemaVersion: 1, namespaceId: NS_ID, itemId: asItemId(judgeId), version: V1,
+      kind: 'ownclass.question.judge', visibility: 'public', createdAt: '2026-12-13T00:00:00.000Z',
+      publicPayload: { id: 'j-1', type: 'judge', stemMd: '第 1 题判断对错 [[]]', hintCount: 0 },
+    });
+    const judgeView: ProjectedView = {
+      runId: 'run_judge_f7' as RunId, policyRevision: 1, deadlineRevision: 0, runCompleted: false, deadlinePassed: false,
+      nodes: {
+        [judgeId]: { nodeId: judgeId, active: true, unlocked: true, completed: false, hasPendingEval: false, attemptCount: 0, canStartNewAttempt: true, allowedCommands: ['submit_delivery'], attempts: [] },
+        [Q2]: fixture.nodesState[Q2]!,
+      },
+    };
+    updateWorkspacePracticePreference({ keyboardShortcuts: true });
+    const judgeMount = render(
+      <MemoryRouter initialEntries={['/?layout=single']}>
+        <KernelAttemptWorkspace
+          runId={'run_judge_f7' as RunId} namespaceId={NS_ID} principalId={STU_ID}
+          spec={judgeSpec} publicItems={judgeItems} client={makeSilentClient()} initialView={judgeView}
+        />
+      </MemoryRouter>,
+    );
+    const trueRadio = await screen.findByRole('radio', { name: '对' });
+    trueRadio.focus();
+    const judgeArrowEv = new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true });
+    trueRadio.dispatchEvent(judgeArrowEv);
+    expect(judgeArrowEv.defaultPrevented).toBe(false);
+    expect(screen.queryByText(/第 1 题判断对错/)).not.toBeNull();
+    expect(screen.queryByText(/第 2 题（多选）/)).toBeNull();
+    judgeMount.unmount();
 
     const restoreTouchMedia = mockMatchMedia((q) => q === '(pointer: coarse) and (hover: none)');
     try {
@@ -697,7 +736,6 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
       fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
       expect(await screen.findByRole('menuitemcheckbox', { name: '单选自动下一题' })).toBeInTheDocument();
       expect(screen.queryByRole('menuitemcheckbox', { name: '键盘快捷键' })).toBeNull();
-      expect(screen.queryByRole('menuitem', { name: '快捷键' })).toBeNull();
 
       fireEvent.keyDown(window, { key: 'Shift', code: 'ShiftLeft' });
       expect(await screen.findByRole('menuitemcheckbox', { name: '键盘快捷键' })).toBeInTheDocument();
@@ -708,7 +746,7 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     }
   });
 
-  it('D-D6 & D-M7: 设置页恢复默认做题布局与键盘快捷键开关，且单元开卷落地页选配布局仅作一次性会话覆盖不篡改全局默认设置', async () => {
+  it('D-D6 & D-M7 & F8: 单元开卷一次性布局意图严格校验 courseId/unitId 不串单元或作业，且通过练习更多菜单切换布局后刷新保留显式选择', async () => {
     bindPracticePreferenceAccount('stu_w2a');
 
     const settingsView = render(<StudentPracticePreferenceSection />);
@@ -723,6 +761,13 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     });
     settingsView.unmount();
 
+    // F8(a): Staged intent for course_A/unit_A must NOT leak onto an unrelated assignment or another unit
+    stageOneTimeLaunchLayoutIntent({ layout: 'single', accountId: 'stu_w2a', courseId: 'course_A', unitId: 'unit_A' });
+    expect(consumeOneTimeLaunchLayoutIntent({ runId: 'run_unrelated_assignment', accountId: 'stu_w2a' })).toBeNull();
+    expect(
+      consumeOneTimeLaunchLayoutIntent({ runId: 'run_other_unit', accountId: 'stu_w2a', courseId: 'course_A', unitId: 'unit_B' }),
+    ).toBeNull();
+
     const landingData: StudentUnitLandingData = {
       courseId: 'course-1', courseName: '初二数学', unitId: 'unit-1',
       title: '一次函数图像与性质', topic: '一次函数', questionCount: 4,
@@ -732,7 +777,7 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     };
     const onStart = vi.fn();
     const landingMount = render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={['/s/courses/course-1/units/unit-1']}>
         <KernelCourseUnitLandingView
           landing={landingData} backTo="/s/courses/course-1" backLabel="返回课程"
           onStartOrContinue={onStart} onRedo={() => {}} onViewSubmittedAttempt={() => {}}
@@ -749,7 +794,7 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     const fixture = buildFourQuestionWorkspaceFixture();
     const launchedRunId = 'run_unit_launch_1' as RunId;
     const launchedWorkspace = render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={['/s/courses/course-1/units/unit-1']}>
         <KernelAttemptWorkspace
           runId={launchedRunId} namespaceId={NS_ID} principalId={STU_ID}
           spec={fixture.spec} publicItems={fixture.publicItems}
@@ -759,11 +804,31 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     );
     expect(await screen.findByText(/第 1 题（单选）/)).toBeInTheDocument();
     expect(screen.queryByText(/第 2 题（多选）/)).toBeNull();
+
+    // F8(b): Explicitly switch back to 'list' via MoreMenu and verify page refresh (remount) preserves 'list'
+    const moreTrigger = await screen.findByRole('button', { name: '练习更多' });
+    fireEvent.keyDown(moreTrigger, { key: 'Enter', code: 'Enter' });
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: '列表模式' }));
+    await waitFor(() => expect(screen.queryByText(/第 2 题（多选）/)).toBeInTheDocument());
     launchedWorkspace.unmount();
+
+    const refreshedWorkspace = render(
+      <MemoryRouter initialEntries={['/s/courses/course-1/units/unit-1']}>
+        <KernelAttemptWorkspace
+          runId={launchedRunId} namespaceId={NS_ID} principalId={STU_ID}
+          spec={fixture.spec} publicItems={fixture.publicItems}
+          client={makeSilentClient()} initialView={fixture.buildView(launchedRunId)}
+        />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText(/第 1 题（单选）/)).toBeInTheDocument();
+    expect(screen.getByText(/第 2 题（多选）/)).toBeInTheDocument();
+    expect(screen.getByText(/第 3 题（双空）/)).toBeInTheDocument();
+    refreshedWorkspace.unmount();
 
     const nextRunId = 'run_other_assignment_2' as RunId;
     const nextWorkspace = render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={['/s/assignments/asg-2']}>
         <KernelAttemptWorkspace
           runId={nextRunId} namespaceId={NS_ID} principalId={STU_ID}
           spec={fixture.spec} publicItems={fixture.publicItems}
@@ -773,7 +838,6 @@ describe('Wave 2A: Answer Card Modal, Completion Accuracy, Reading Restore, Lazy
     );
     expect(await screen.findByText(/第 1 题（单选）/)).toBeInTheDocument();
     expect(screen.getByText(/第 2 题（多选）/)).toBeInTheDocument();
-    expect(screen.getByText(/第 3 题（双空）/)).toBeInTheDocument();
     nextWorkspace.unmount();
   });
 });

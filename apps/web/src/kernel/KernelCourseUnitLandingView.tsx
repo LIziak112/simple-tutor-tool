@@ -1,7 +1,7 @@
 /**
  * 课程单元开卷选配落地页（双门户 `/s/courses/:id/units/:unitId` 与 `/p/learn/courses/:id/units/:unitId` 共用）：
  * - 基于 StudentPracticeLandingShell 展示单元标题、题量与题型分布、首次/最近/最佳成绩摘要与倒序历次作答记录；
- * - 提供做题方式（一次性开卷会话意图，不篡改全局默认设置）、反馈节奏、单选自动下一题开关与 1–600 分钟可选限时选择器，透传 `timeLimitMinutes`。
+ * - 提供做题方式（一次性开卷会话意图，绑定 `courseId`/`unitId` 或返回的 `runId`，不篡改全局默认设置）、反馈节奏、单选自动下一题开关与 1–600 分钟可选限时选择器，透传 `timeLimitMinutes`。
  */
 import {
   type PracticeFeedbackMode,
@@ -15,6 +15,7 @@ import { PageShellContainer } from '@/components/patterns/PageShellContainer';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
+  bindOneTimeLaunchLayoutIntentToRun,
   savePracticePreference,
   stageOneTimeLaunchLayoutIntent,
   updateWorkspacePracticePreference,
@@ -42,6 +43,13 @@ export interface CourseUnitStartOptionsPayload {
   readonly feedbackMode?: PracticeFeedbackMode | undefined;
   readonly timeLimitMinutes?: number | undefined;
 }
+
+export type CourseUnitLaunchResult =
+  | void
+  | string
+  | { readonly runId?: string | null | undefined }
+  | null
+  | undefined;
 
 export type FetchUnitLandingOutcome =
   | { readonly kind: 'ok'; readonly data: StudentUnitLandingData }
@@ -120,10 +128,25 @@ export interface KernelCourseUnitLandingViewProps {
   readonly backLabel: string;
   readonly busy?: boolean | undefined;
   readonly error?: string | null | undefined;
-  readonly onStartOrContinue: (options: CourseUnitStartOptionsPayload) => void;
-  readonly onRedo: (options: CourseUnitStartOptionsPayload) => void;
+  readonly onStartOrContinue: (
+    options: CourseUnitStartOptionsPayload,
+  ) => CourseUnitLaunchResult | Promise<CourseUnitLaunchResult>;
+  readonly onRedo: (
+    options: CourseUnitStartOptionsPayload,
+  ) => CourseUnitLaunchResult | Promise<CourseUnitLaunchResult>;
   readonly onViewSubmittedAttempt: (attemptId: string) => void;
   readonly onOpenLatestSubmitted?: (() => void) | undefined;
+}
+
+function extractLaunchedRunId(outcome: CourseUnitLaunchResult): string | null {
+  if (typeof outcome === 'string' && outcome.trim().length > 0) {
+    return outcome.trim();
+  }
+  if (typeof outcome === 'object' && outcome !== null && typeof outcome.runId === 'string') {
+    const trimmed = outcome.runId.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  return null;
 }
 
 function formatScoreCell(score: number | null, counts: NonNullable<StudentUnitLandingData['summary']>['firstResultCounts']): string {
@@ -189,16 +212,37 @@ export function KernelCourseUnitLandingView({
     };
   }
 
-  function launchAttemptWithIntent(trigger: (opts: CourseUnitStartOptionsPayload) => void) {
+  function launchAttemptWithIntent(
+    trigger: (opts: CourseUnitStartOptionsPayload) => CourseUnitLaunchResult | Promise<CourseUnitLaunchResult>,
+  ) {
     const opts = resolveValidatedOptions();
     if (!opts) return;
+    const intentAccountId = extendedPref.accountId;
+    const intentLayout = selectedLayout;
+    const bindRun = (outcome: CourseUnitLaunchResult) => {
+      const launchedRunId = extractLaunchedRunId(outcome);
+      if (launchedRunId) {
+        bindOneTimeLaunchLayoutIntentToRun({
+          runId: launchedRunId,
+          accountId: intentAccountId,
+          layout: intentLayout,
+          courseId: landing.courseId,
+          unitId: landing.unitId,
+        });
+      }
+    };
     stageOneTimeLaunchLayoutIntent({
-      layout: selectedLayout,
-      accountId: extendedPref.accountId,
+      layout: intentLayout,
+      accountId: intentAccountId,
       courseId: landing.courseId,
       unitId: landing.unitId,
     });
-    trigger(opts);
+    const maybePromise = trigger(opts);
+    if (maybePromise && typeof maybePromise === 'object' && 'then' in maybePromise && typeof maybePromise.then === 'function') {
+      void maybePromise.then(bindRun, () => undefined);
+    } else {
+      bindRun(maybePromise as CourseUnitLaunchResult);
+    }
   }
 
   return (

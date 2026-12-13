@@ -35,18 +35,37 @@ export function computeAnnotationRetryDelayMs(attemptIndex: number): number {
 export interface AnnotationSyncEntry {
   readonly runId: string;
   readonly nodeId: string;
+  readonly localScope?: string | undefined;
   readonly status: AnnotationSyncStatus;
   readonly updatedAtMs: number;
   readonly flush?: (() => Promise<void>) | undefined;
   readonly localSaveFailed?: boolean | undefined;
 }
 
-const registry = new Map<string, AnnotationSyncEntry>();
-const activeStrokeFlags = new Map<string, boolean>();
-const listeners = new Set<() => void>();
+interface ActiveStrokeFlagEntry {
+  readonly runId: string;
+  readonly nodeId: string;
+  readonly localScope?: string | undefined;
+  readonly hasStrokes: boolean;
+  readonly updatedAtMs: number;
+}
 
-function entryKey(runId: string, nodeId: string): string {
-  return `${runId}::${nodeId}`;
+const registry = new Map<string, AnnotationSyncEntry>();
+const activeStrokeFlags = new Map<string, ActiveStrokeFlagEntry>();
+const listeners = new Set<() => void>();
+let updateSeq = 0;
+
+function normalizeScope(localScope?: string | null): string {
+  return typeof localScope === 'string' && localScope.trim().length > 0 ? localScope.trim() : '';
+}
+
+function entryKey(runId: string, nodeId: string, localScope?: string | null): string {
+  return `${normalizeScope(localScope)}::${runId}::${nodeId}`;
+}
+
+function nextUpdateTimestamp(): number {
+  updateSeq += 1;
+  return Date.now() * 1_000 + (updateSeq % 1_000);
 }
 
 function emit(): void {
@@ -60,9 +79,13 @@ export function setAnnotationSyncStatus(
   nodeId: string,
   status: AnnotationSyncStatus,
   flush?: (() => Promise<void>) | undefined,
-  options?: { readonly localSaveFailed?: boolean | undefined },
+  options?: {
+    readonly localSaveFailed?: boolean | undefined;
+    readonly localScope?: string | undefined;
+  },
 ): void {
-  const key = entryKey(runId, nodeId);
+  const scopePart = normalizeScope(options?.localScope);
+  const key = entryKey(runId, nodeId, scopePart);
   const prev = registry.get(key);
   const localSaveFailed = options?.localSaveFailed ?? prev?.localSaveFailed;
   if (
@@ -76,79 +99,143 @@ export function setAnnotationSyncStatus(
   registry.set(key, {
     runId,
     nodeId,
+    ...(scopePart.length > 0 ? { localScope: scopePart } : {}),
     status,
-    updatedAtMs: Date.now(),
+    updatedAtMs: nextUpdateTimestamp(),
     flush,
     ...(localSaveFailed !== undefined ? { localSaveFailed } : {}),
   });
   emit();
 }
 
-export function clearAnnotationSyncEntry(runId: string, nodeId: string): void {
-  if (registry.delete(entryKey(runId, nodeId))) {
-    emit();
+export function clearAnnotationSyncEntry(
+  runId: string,
+  nodeId: string,
+  localScope?: string | undefined,
+): void {
+  const scopePart = normalizeScope(localScope);
+  if (scopePart.length > 0) {
+    if (registry.delete(entryKey(runId, nodeId, scopePart))) {
+      emit();
+    }
+    return;
   }
+  let deleted = false;
+  for (const [k, entry] of registry.entries()) {
+    if (entry.runId === runId && entry.nodeId === nodeId) {
+      registry.delete(k);
+      deleted = true;
+    }
+  }
+  if (deleted) emit();
 }
 
 export function getAnnotationSyncEntry(
   runId: string,
   nodeId: string,
+  localScope?: string | undefined,
 ): AnnotationSyncEntry | undefined {
-  return registry.get(entryKey(runId, nodeId));
+  const scopePart = normalizeScope(localScope);
+  if (scopePart.length > 0) {
+    return registry.get(entryKey(runId, nodeId, scopePart));
+  }
+  const exactUnscoped = registry.get(entryKey(runId, nodeId, ''));
+  let latest: AnnotationSyncEntry | undefined = exactUnscoped;
+  for (const entry of registry.values()) {
+    if (entry.runId === runId && entry.nodeId === nodeId) {
+      if (!latest || entry.updatedAtMs >= latest.updatedAtMs) {
+        latest = entry;
+      }
+    }
+  }
+  return latest;
 }
 
 export function getAnnotationSyncStatus(
   runId: string,
   nodeId: string,
+  localScope?: string | undefined,
 ): AnnotationSyncStatus {
-  return registry.get(entryKey(runId, nodeId))?.status ?? 'synced';
+  return getAnnotationSyncEntry(runId, nodeId, localScope)?.status ?? 'synced';
 }
 
 export function setNodeActiveAnnotationFlag(
   runId: string,
   nodeId: string,
   hasStrokes: boolean,
+  localScope?: string | undefined,
 ): void {
-  const key = entryKey(runId, nodeId);
-  if (activeStrokeFlags.get(key) === hasStrokes) return;
-  activeStrokeFlags.set(key, hasStrokes);
+  const scopePart = normalizeScope(localScope);
+  const key = entryKey(runId, nodeId, scopePart);
+  const prev = activeStrokeFlags.get(key);
+  if (prev?.hasStrokes === hasStrokes) return;
+  activeStrokeFlags.set(key, {
+    runId,
+    nodeId,
+    ...(scopePart.length > 0 ? { localScope: scopePart } : {}),
+    hasStrokes,
+    updatedAtMs: nextUpdateTimestamp(),
+  });
   emit();
 }
 
 export function getNodeActiveAnnotationFlag(
   runId: string,
   nodeId: string,
+  localScope?: string | undefined,
 ): boolean | undefined {
-  return activeStrokeFlags.get(entryKey(runId, nodeId));
+  const scopePart = normalizeScope(localScope);
+  if (scopePart.length > 0) {
+    return activeStrokeFlags.get(entryKey(runId, nodeId, scopePart))?.hasStrokes;
+  }
+  let latest: ActiveStrokeFlagEntry | undefined = activeStrokeFlags.get(entryKey(runId, nodeId, ''));
+  for (const entry of activeStrokeFlags.values()) {
+    if (entry.runId === runId && entry.nodeId === nodeId) {
+      if (!latest || entry.updatedAtMs >= latest.updatedAtMs) {
+        latest = entry;
+      }
+    }
+  }
+  return latest?.hasStrokes;
 }
 
 export function listRunAnnotationSyncEntries(
   runId: string,
+  localScope?: string | undefined,
 ): ReadonlyArray<AnnotationSyncEntry> {
+  const scopePart = normalizeScope(localScope);
   const out: AnnotationSyncEntry[] = [];
   for (const entry of registry.values()) {
-    if (entry.runId === runId) {
-      out.push(entry);
-    }
+    if (entry.runId !== runId) continue;
+    if (scopePart.length > 0 && entry.localScope !== scopePart) continue;
+    out.push(entry);
   }
   return out;
 }
 
-export function hasUnsyncedRunAnnotations(runId: string): boolean {
+export function hasUnsyncedRunAnnotations(
+  runId: string,
+  localScope?: string | undefined,
+): boolean {
+  const scopePart = normalizeScope(localScope);
   for (const entry of registry.values()) {
-    if (entry.runId === runId && entry.status !== 'synced') {
-      return true;
-    }
+    if (entry.runId !== runId) continue;
+    if (scopePart.length > 0 && entry.localScope !== scopePart) continue;
+    if (entry.status !== 'synced') return true;
   }
   return false;
 }
 
-export async function flushRunAnnotations(runId: string): Promise<void> {
+export async function flushRunAnnotations(
+  runId: string,
+  localScope?: string | undefined,
+): Promise<void> {
+  const scopePart = normalizeScope(localScope);
   const flushes: Promise<void>[] = [];
   for (const entry of registry.values()) {
-    if (entry.runId === runId && entry.flush) {
-      flushes.push(entry.flush());
-    }
+    if (entry.runId !== runId || !entry.flush) continue;
+    if (scopePart.length > 0 && entry.localScope !== scopePart) continue;
+    flushes.push(entry.flush());
   }
   if (flushes.length > 0) {
     await Promise.allSettled(flushes);
@@ -166,6 +253,7 @@ export function resetAnnotationSyncRegistryForTest(): void {
   const hadData = registry.size > 0 || activeStrokeFlags.size > 0;
   registry.clear();
   activeStrokeFlags.clear();
+  updateSeq = 0;
   if (hadData) emit();
 }
 

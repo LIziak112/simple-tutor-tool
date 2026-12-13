@@ -113,42 +113,48 @@ export function useKernelAnnotationSync({
       if (!readOnly) {
         setAnnotationSyncStatus(runId, nodeId, next, () => flushRef.current(), {
           localSaveFailed: localFailedOverride ?? (localSavedRef.current === false),
+          localScope: draftScope,
         });
       }
     },
-    [nodeId, readOnly, runId],
+    [draftScope, nodeId, readOnly, runId],
   );
 
   useEffect(() => {
     if (!readOnly && localSaved !== undefined) {
       setAnnotationSyncStatus(runId, nodeId, syncStatusRef.current, () => flushRef.current(), {
         localSaveFailed: localSaved === false,
+        localScope: draftScope,
       });
     }
-  }, [localSaved, nodeId, readOnly, runId]);
+  }, [draftScope, localSaved, nodeId, readOnly, runId]);
 
   useEffect(() => {
     if (state.kind === 'loading') return;
     const hasActive =
       hasActiveReadableAnnotation(pending?.draft ?? state) ||
       hasActiveReadableAnnotation(correctionState);
-    setNodeActiveAnnotationFlag(runId, nodeId, hasActive);
-  }, [correctionState, nodeId, pending, runId, state]);
+    setNodeActiveAnnotationFlag(runId, nodeId, hasActive, draftScope);
+  }, [correctionState, draftScope, nodeId, pending, runId, state]);
 
   useEffect(() => {
     if (readOnly) {
-      clearAnnotationSyncEntry(runId, nodeId);
+      clearAnnotationSyncEntry(runId, nodeId, draftScope);
       return;
     }
-    setAnnotationSyncStatus(runId, nodeId, syncStatusRef.current, () => flushRef.current());
+    setAnnotationSyncStatus(runId, nodeId, syncStatusRef.current, () => flushRef.current(), {
+      localScope: draftScope,
+    });
     return () => {
       if (syncStatusRef.current === 'synced') {
-        clearAnnotationSyncEntry(runId, nodeId);
+        clearAnnotationSyncEntry(runId, nodeId, draftScope);
       } else {
-        setAnnotationSyncStatus(runId, nodeId, syncStatusRef.current, undefined);
+        setAnnotationSyncStatus(runId, nodeId, syncStatusRef.current, undefined, {
+          localScope: draftScope,
+        });
       }
     };
-  }, [nodeId, readOnly, runId]);
+  }, [draftScope, nodeId, readOnly, runId]);
 
   const setPending = useCallback(
     (change: AnnotationChange | null) => {
@@ -697,19 +703,19 @@ export function useKernelAnnotationSync({
                   );
                 }
               }
-              clearAnnotationSyncEntry(runId, nodeId);
+              clearAnnotationSyncEntry(runId, nodeId, draftScope);
             } else {
               const denied = !res.ok && isTerminalAnnotationDeniedError(res.error);
-              setAnnotationSyncStatus(runId, nodeId, denied ? 'denied' : 'failed', undefined);
+              setAnnotationSyncStatus(runId, nodeId, denied ? 'denied' : 'failed', undefined, { localScope: draftScope });
             }
           })
           .catch(() => {
-            setAnnotationSyncStatus(runId, nodeId, 'failed', undefined);
+            setAnnotationSyncStatus(runId, nodeId, 'failed', undefined, { localScope: draftScope });
           });
       }
       ac.abort();
     };
-  }, [clearDebounceTimers, clearRetryTimer, client, localKey, nodeId, readOnly, remember, retry, runId, save, setPending, updateSyncStatus]);
+  }, [clearDebounceTimers, clearRetryTimer, client, draftScope, localKey, nodeId, readOnly, remember, retry, runId, save, setPending, updateSyncStatus]);
 
   useEffect(() => {
     probedCorrectionKeyRef.current = null;

@@ -2,43 +2,40 @@
  * 干净原题防剧透重做订正工作台 + 跨题复盘上下文桥：
  * - 默认遮蔽原错选、参考答案与解析，配「查看原答案与解析」显隐开关；
  * - 客观题（单选/多选/判断/填空）支持订正台内重选并即时本地核对正误；
- * - 挂载绑定 `/api/v3/scratch-drafts/:runId/:nodeId?phase=correction` 的白名单 `PaperEditor` 订正演算纸（本机走 InkDraftVault 写穿落盘，409 版本冲突自动拉取远端合并自愈）；
+ * - 挂载绑定 `/api/v3/scratch-drafts/:runId/:nodeId?phase=correction` 的白名单 `PaperEditor` 订正演算纸（按账号作用域隔离本机保险库，离线未同步笔迹重挂载自动合并自愈）；
  * - 集成错因反思笔记保存（未作答或未开放订正时自动关闭云端保存防 409）与按需展开 `GET /api/student/notebook/questions/:questionId` 跨卷历史。
  */
 import type { RunId } from '@learning-kernel/core';
 import { optionIndexToLetter, type ParsedQuestionMeta } from '@ownclass/web-sdk';
 import { QueryClientContext } from '@tanstack/react-query';
 import {
-  evaluateCorrectionRedo,
-  INK_LOGICAL_WIDTH,
-  type InkDeletedStroke,
-  type InkDoc,
-  NOTE_MAX_DELETED_POINTS,
-  NOTE_PAPER_HEIGHT_MAX,
-  type NoteBackground,
-  type NoteDoc,
-  noteDocSchema,
-  type QuestionAnswers,
-  resolveCorrectionRedoSpec,
-  type RubricReview,
-  type StudentNotebookData,
-  type StudentQuestionReviewFact,
-  studentNotebookDataSchema,
+  evaluateCorrectionRedo, INK_LOGICAL_WIDTH, type InkDeletedStroke, type InkDoc,
+  NOTE_MAX_DELETED_POINTS, NOTE_PAPER_HEIGHT_MAX, type NoteBackground, type NoteDoc,
+  noteDocSchema, type QuestionAnswers, resolveCorrectionRedoSpec, type RubricReview,
+  type StudentNotebookData, type StudentQuestionReviewFact, studentNotebookDataSchema,
 } from '@tutor/contract';
 import { Eye, EyeOff, History } from 'lucide-react';
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { z } from 'zod';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { getInkAccountSwitchEpoch } from '@/features/ink/annotation-brush-preset-store';
 import type { InkEngine } from '@/features/ink/engine/ink-engine';
+import { getInkProfileSelection, useInkProfileSelection } from '@/features/ink/ink-profile-store';
 import { PaperEditor } from '@/features/ink/PaperEditor';
 import { DirectiveSessionProvider } from '@/features/markdown/directives/session-context';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+import { getExtendedPracticePreference, useExtendedPracticePreference } from '@/features/practice-prefs/practice-preference-store';
+import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
+import { currentLearnerSession } from '@/lib/learner-session-epoch';
 import { randomUuid } from '@/lib/uuid';
 import { inkDraftVault } from './ink-vault/ink-draft-vault.js';
 
 export interface KernelReviewWorkspaceContextValue {
   readonly runId: RunId;
+  readonly localScope?: string | undefined;
+  readonly namespaceId?: string | undefined;
+  readonly accountId?: string | undefined;
   readonly reviewAttemptId: string | undefined;
   readonly baseUrl: string;
   readonly readOnly: boolean;
@@ -54,18 +51,28 @@ export interface KernelReviewWorkspaceContextValue {
 }
 
 export const KernelReviewWorkspaceContext = createContext<KernelReviewWorkspaceContextValue | null>(null);
-
 export function useKernelReviewWorkspaceContext(): KernelReviewWorkspaceContextValue | null {
   return useContext(KernelReviewWorkspaceContext);
 }
 
-const BLANK_CORRECTION_DOC: NoteDoc = {
-  version: 1,
-  ink: { width: INK_LOGICAL_WIDTH, strokes: [] },
-  paperHeightLogical: 400,
-  background: 'grid',
-};
+export const CORRECTION_PAD_STORAGE_PREFIX = 'ownclass:correction-pad:v1:';
 
+export interface CorrectionPadScopeInput {
+  readonly localScope?: string | null | undefined;
+  readonly namespaceId?: string | null | undefined;
+  readonly accountId?: string | null | undefined;
+}
+
+export interface StoredCorrectionPadRecord {
+  readonly document: NoteDoc;
+  readonly revision: number;
+  readonly dirty: boolean;
+  readonly isLegacyRaw: boolean;
+}
+
+const BLANK_CORRECTION_DOC: NoteDoc = {
+  version: 1, ink: { width: INK_LOGICAL_WIDTH, strokes: [] }, paperHeightLogical: 400, background: 'grid',
+};
 const scratchCloudReadSchema = z.object({
   ok: z.literal(true),
   value: z.object({ revision: z.number().int().nonnegative(), document: noteDocSchema.nullable() }),
@@ -74,12 +81,106 @@ const scratchCloudWriteSchema = z.object({
   ok: z.literal(true),
   value: z.object({ status: z.literal('saved'), newRevision: z.number().int().positive() }),
 });
+const storedCorrectionPadEnvelopeSchema = z.object({
+  envelopeVersion: z.literal(1),
+  revision: z.number().int().nonnegative(),
+  dirty: z.boolean(),
+  document: noteDocSchema,
+});
+
+function normalizeScopePart(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length === 0 || trimmed === 'undefined' || trimmed === 'null' ? null : trimmed;
+}
+
+function parseLocalScopeIdentity(localScope: string | null | undefined): { readonly namespaceId: string; readonly accountId: string } | null {
+  if (typeof localScope !== 'string' || !localScope.startsWith('[')) return null;
+  try {
+    const parsed: unknown = JSON.parse(localScope);
+    if (!Array.isArray(parsed)) return null;
+    const ns = normalizeScopePart(typeof parsed[0] === 'string' ? parsed[0] : null);
+    const acct = normalizeScopePart(typeof parsed[1] === 'string' ? parsed[1] : null);
+    return ns && acct ? { namespaceId: ns, accountId: acct } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveCorrectionPadScopeTuple(scope?: CorrectionPadScopeInput | string | null): readonly [string, string] {
+  const scopeObj: CorrectionPadScopeInput | undefined =
+    typeof scope === 'string' ? (scope.startsWith('[') ? { localScope: scope } : { accountId: scope }) : (scope ?? undefined);
+  const parsedLocal = parseLocalScopeIdentity(scopeObj?.localScope);
+  const namespaceId = normalizeScopePart(scopeObj?.namespaceId) ?? parsedLocal?.namespaceId ?? 'default';
+  const inkProfId = normalizeScopePart(getInkProfileSelection().profileId);
+  const inkEpoch = getInkAccountSwitchEpoch();
+  const accountId =
+    normalizeScopePart(scopeObj?.accountId) ??
+    parsedLocal?.accountId ??
+    normalizeScopePart(currentLearnerSession()?.studentId) ??
+    normalizeScopePart(getExtendedPracticePreference().accountId) ??
+    (inkProfId ? `ink-profile:${inkProfId}` : null) ??
+    (inkEpoch > 0 ? `ink-session:${inkEpoch}` : null) ??
+    'anonymous';
+  return [namespaceId, accountId] as const;
+}
+
+export function correctionPadStorageKey(runId: string, nodeId: string, scope?: CorrectionPadScopeInput | string | null): string {
+  const [namespaceId, accountId] = resolveCorrectionPadScopeTuple(scope);
+  return `${CORRECTION_PAD_STORAGE_PREFIX}${JSON.stringify([namespaceId, accountId, runId, nodeId])}`;
+}
+
+function serializeCorrectionPadEnvelope(document: NoteDoc, revision: number, dirty: boolean): string {
+  return JSON.stringify({ envelopeVersion: 1, revision: Math.max(0, Math.trunc(revision)), dirty, document });
+}
+
+export function parseStoredCorrectionPadRecord(raw: string): StoredCorrectionPadRecord | null {
+  try {
+    const json: unknown = JSON.parse(raw);
+    const envelope = storedCorrectionPadEnvelopeSchema.safeParse(json);
+    if (envelope.success) {
+      return { document: envelope.data.document, revision: envelope.data.revision, dirty: envelope.data.dirty, isLegacyRaw: false };
+    }
+    const legacyDoc = noteDocSchema.safeParse(json);
+    return legacyDoc.success ? { document: legacyDoc.data, revision: 0, dirty: false, isLegacyRaw: true } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readStoredCorrectionPadRecord(
+  runId: string, nodeId: string, scope?: CorrectionPadScopeInput | string | null,
+): StoredCorrectionPadRecord | null {
+  const directRaw = inkDraftVault.readSync(correctionPadStorageKey(runId, nodeId, scope));
+  if (directRaw !== undefined) return parseStoredCorrectionPadRecord(directRaw);
+  const [, accountId] = resolveCorrectionPadScopeTuple(scope);
+  for (const entry of inkDraftVault.listEntriesByPrefix(CORRECTION_PAD_STORAGE_PREFIX)) {
+    try {
+      const tuple: unknown = JSON.parse(entry.suffix);
+      if (Array.isArray(tuple) && tuple.length === 4 && tuple[1] === accountId && tuple[2] === runId && tuple[3] === nodeId) {
+        const parsed = parseStoredCorrectionPadRecord(entry.rawValue);
+        if (parsed) return parsed;
+      }
+    } catch { /* ignore malformed key */ }
+  }
+  return null;
+}
 
 function strokeSignature(stroke: NoteDoc['ink']['strokes'][number]): string {
   if (stroke.id) return `id:${stroke.id}`;
   const first = stroke.points[0];
   const last = stroke.points[stroke.points.length - 1];
   return `geom:${stroke.tool}|${stroke.color}|${stroke.weight}|${stroke.points.length}|${first?.x ?? 0},${first?.y ?? 0}|${last?.x ?? 0},${last?.y ?? 0}`;
+}
+
+function hasUnconfirmedLegacyMutations(localDoc: NoteDoc, cloudDoc: NoteDoc): boolean {
+  const cloudStrokeSigs = new Set(cloudDoc.ink.strokes.map(strokeSignature));
+  const cloudDeletedIds = new Set((cloudDoc.ink.deleted ?? []).map((d) => d.id));
+  for (const s of localDoc.ink.strokes) {
+    if (Reflect.get(s, 'deleted') === true || (s.id && cloudDeletedIds.has(s.id))) continue;
+    if (!cloudStrokeSigs.has(strokeSignature(s))) return true;
+  }
+  return (localDoc.ink.deleted ?? []).some((del) => cloudDoc.ink.strokes.some((s) => s.id === del.id));
 }
 
 function compactDeletedStrokes(deleted: readonly InkDeletedStroke[]): InkDeletedStroke[] {
@@ -95,11 +196,6 @@ function compactDeletedStrokes(deleted: readonly InkDeletedStroke[]): InkDeleted
   return sorted.slice(idx);
 }
 
-/**
- * 订正演算纸 409 版本冲突合并（`X-06`）：
- * 汇总本机与远端的已删除笔迹（`ink.deleted` 及显式 `deleted === true` 标记），
- * 已删除状态恒优先于未删除笔迹，防止擦除后的远端笔迹复活，并合并两侧新增笔迹。
- */
 export function mergeCorrectionPadNoteDocs(localDoc: NoteDoc, remoteDoc: NoteDoc): NoteDoc {
   const tombstoneIds = new Set<string>();
   const deletedById = new Map<string, InkDeletedStroke>();
@@ -111,21 +207,13 @@ export function mergeCorrectionPadNoteDocs(localDoc: NoteDoc, remoteDoc: NoteDoc
   for (const del of localDoc.ink.deleted ?? []) {
     tombstoneIds.add(del.id);
     const existing = deletedById.get(del.id);
-    if (!existing || del.deletedAt >= existing.deletedAt) {
-      deletedById.set(del.id, del);
-    }
+    if (!existing || del.deletedAt >= existing.deletedAt) deletedById.set(del.id, del);
   }
-
   for (const candidate of [...remoteDoc.ink.strokes, ...localDoc.ink.strokes]) {
     if (Reflect.get(candidate, 'deleted') === true && candidate.id) {
       tombstoneIds.add(candidate.id);
       if (!deletedById.has(candidate.id)) {
-        deletedById.set(candidate.id, {
-          ...candidate,
-          id: candidate.id,
-          deletedAt: Date.now(),
-          deletedBy: 'eraser',
-        });
+        deletedById.set(candidate.id, { ...candidate, id: candidate.id, deletedAt: Date.now(), deletedBy: 'eraser' });
       }
     }
   }
@@ -133,8 +221,7 @@ export function mergeCorrectionPadNoteDocs(localDoc: NoteDoc, remoteDoc: NoteDoc
   const seenSignatures = new Set<string>();
   const mergedStrokes: NoteDoc['ink']['strokes'] = [];
   for (const stroke of [...remoteDoc.ink.strokes, ...localDoc.ink.strokes]) {
-    if (Reflect.get(stroke, 'deleted') === true) continue;
-    if (stroke.id && tombstoneIds.has(stroke.id)) continue;
+    if (Reflect.get(stroke, 'deleted') === true || (stroke.id && tombstoneIds.has(stroke.id))) continue;
     const sig = strokeSignature(stroke);
     if (seenSignatures.has(sig)) continue;
     seenSignatures.add(sig);
@@ -144,15 +231,8 @@ export function mergeCorrectionPadNoteDocs(localDoc: NoteDoc, remoteDoc: NoteDoc
   const compactedDeleted = compactDeletedStrokes([...deletedById.values()]);
   const candidateDoc: NoteDoc = {
     version: 1,
-    ink: {
-      width: INK_LOGICAL_WIDTH,
-      strokes: mergedStrokes,
-      ...(compactedDeleted.length > 0 ? { deleted: compactedDeleted } : {}),
-    },
-    paperHeightLogical: Math.min(
-      NOTE_PAPER_HEIGHT_MAX,
-      Math.max(remoteDoc.paperHeightLogical, localDoc.paperHeightLogical),
-    ),
+    ink: { width: INK_LOGICAL_WIDTH, strokes: mergedStrokes, ...(compactedDeleted.length > 0 ? { deleted: compactedDeleted } : {}) },
+    paperHeightLogical: Math.min(NOTE_PAPER_HEIGHT_MAX, Math.max(remoteDoc.paperHeightLogical, localDoc.paperHeightLogical)),
     background: localDoc.background,
   };
   const parsed = noteDocSchema.safeParse(candidateDoc);
@@ -161,24 +241,21 @@ export function mergeCorrectionPadNoteDocs(localDoc: NoteDoc, remoteDoc: NoteDoc
 
 function noteDocToAtrament(doc: NoteDoc): InkDoc {
   return {
-    engine: 'atrament',
-    version: 1,
+    engine: 'atrament', version: 1,
     data: {
-      width: INK_LOGICAL_WIDTH,
-      strokes: doc.ink.strokes,
+      width: INK_LOGICAL_WIDTH, strokes: doc.ink.strokes,
       ...(doc.ink.deleted && doc.ink.deleted.length > 0 ? { deleted: doc.ink.deleted } : {}),
     },
     updatedAt: doc.ink.strokes.length + (doc.ink.deleted?.length ?? 0),
   };
 }
 
-export function correctionPadStorageKey(runId: string, nodeId: string): string {
-  return `ownclass:correction-pad:v1:${JSON.stringify([runId, nodeId])}`;
-}
-
 export interface KernelCorrectionWorkspaceProps {
   readonly runId: RunId;
   readonly nodeId: string;
+  readonly localScope?: string | undefined;
+  readonly namespaceId?: string | undefined;
+  readonly accountId?: string | undefined;
   readonly attemptId?: string | undefined;
   readonly questionId?: string | undefined;
   readonly questionNo: number;
@@ -197,25 +274,16 @@ export interface KernelCorrectionWorkspaceProps {
 }
 
 export function KernelCorrectionWorkspace({
-  runId,
-  nodeId,
-  attemptId,
-  questionId,
-  questionNo,
-  stemMd,
-  meta,
-  releasedAnswers,
-  fallbackAnswerText,
-  studentOriginalDisplay,
-  solutionMarkdowns,
-  initialFact,
-  canSaveCorrectionNote,
-  spoilerVisible,
-  onSpoilerVisibleChange,
-  baseUrl = '',
-  onCorrectionSaved,
+  runId, nodeId, localScope, namespaceId, accountId, attemptId, questionId, questionNo,
+  stemMd, meta, releasedAnswers, fallbackAnswerText, studentOriginalDisplay, solutionMarkdowns,
+  initialFact, canSaveCorrectionNote, spoilerVisible, onSpoilerVisibleChange, baseUrl = '', onCorrectionSaved,
 }: KernelCorrectionWorkspaceProps) {
   const queryClient = useContext(QueryClientContext);
+  const reviewCtx = useKernelReviewWorkspaceContext();
+  const runtime = useOptionalPortalRuntime();
+  const extendedPref = useExtendedPracticePreference();
+  const inkProfileSel = useInkProfileSelection();
+
   const redoSpec = useMemo(
     () => resolveCorrectionRedoSpec(meta.questionType, meta.options.length, releasedAnswers),
     [meta.options.length, meta.questionType, releasedAnswers],
@@ -248,23 +316,84 @@ export function KernelCorrectionWorkspace({
 
   if (historyKey !== questionId) {
     setHistoryKey(questionId);
-    if (historyData !== null) {
-      setHistoryData(null);
-    }
+    if (historyData !== null) setHistoryData(null);
   }
 
   const activeHistoryData = historyKey === questionId ? historyData : null;
-  const allowCloudCorrectionSave =
-    Boolean(attemptId) && (canSaveCorrectionNote ?? initialFact?.canCorrect ?? true);
-
+  const allowCloudCorrectionSave = Boolean(attemptId) && (canSaveCorrectionNote ?? initialFact?.canCorrect ?? true);
   const correctionScratchUrl = `${baseUrl}/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}?phase=correction`;
-  const storageKey = useMemo(() => correctionPadStorageKey(runId, nodeId), [nodeId, runId]);
+  const effectiveLocalScope = localScope ?? reviewCtx?.localScope;
+  const effectiveNamespaceId = namespaceId ?? reviewCtx?.namespaceId;
+  const effectiveAccountId = accountId ?? reviewCtx?.accountId ?? runtime?.subject?.id ?? extendedPref.accountId ?? undefined;
+  const inkEpoch = getInkAccountSwitchEpoch();
+  const padScope = useMemo<CorrectionPadScopeInput>(
+    () => ({ localScope: effectiveLocalScope, namespaceId: effectiveNamespaceId, accountId: effectiveAccountId }),
+    [effectiveAccountId, effectiveLocalScope, effectiveNamespaceId],
+  );
+  const storageKey = useMemo(
+    () => correctionPadStorageKey(runId, nodeId, padScope),
+    [inkEpoch, inkProfileSel.profileId, nodeId, padScope, runId],
+  );
 
   useEffect(() => {
     if (!initialFact?.correction) return;
     setNoteText(initialFact.correction.text);
     setNoteRevision(initialFact.correction.revision);
   }, [initialFact?.correction?.revision, initialFact?.correction?.text]);
+
+  async function flushCorrectionPadCloud(docToSave: NoteDoc) {
+    setPadStatus('saving');
+    try {
+      const sendPut = (expectedRevision: number, documentPayload: NoteDoc) =>
+        fetch(correctionScratchUrl, {
+          method: 'PUT', credentials: 'include',
+          headers: { 'content-type': 'application/json', 'x-portal': 'student' },
+          body: JSON.stringify({ expectedRevision, mutationId: randomUuid(), document: documentPayload }),
+        });
+
+      const res = await sendPut(padRevisionRef.current, docToSave);
+      if (res.status === 409) {
+        const conflictBody: unknown = await res.json().catch(() => null);
+        if (typeof conflictBody === 'object' && conflictBody !== null && Reflect.get(conflictBody, 'error') === 'DRAFT_LOCKED') {
+          setPadStatus('local_only');
+          return;
+        }
+        const latestRes = await fetch(correctionScratchUrl, { credentials: 'include', headers: { 'x-portal': 'student' } });
+        if (!latestRes.ok) { setPadStatus('local_only'); return; }
+        const latestParsed = scratchCloudReadSchema.safeParse(await latestRes.json());
+        if (!latestParsed.success) { setPadStatus('local_only'); return; }
+        const remoteRevision = latestParsed.data.value.revision;
+        const remoteDoc = latestParsed.data.value.document ?? BLANK_CORRECTION_DOC;
+        const mergedDoc = mergeCorrectionPadNoteDocs(latestPadDocRef.current ?? docToSave, remoteDoc);
+        padRevisionRef.current = remoteRevision;
+        latestPadDocRef.current = mergedDoc;
+        setPadDoc(mergedDoc);
+        engineRef.current?.load(noteDocToAtrament(mergedDoc));
+        void inkDraftVault.write(storageKey, serializeCorrectionPadEnvelope(mergedDoc, remoteRevision, true));
+
+        const retryRes = await sendPut(remoteRevision, mergedDoc);
+        if (!retryRes.ok) { setPadStatus('local_only'); return; }
+        const retryParsed = scratchCloudWriteSchema.safeParse(await retryRes.json());
+        if (retryParsed.success) padRevisionRef.current = retryParsed.data.value.newRevision;
+        void inkDraftVault.write(
+          storageKey,
+          serializeCorrectionPadEnvelope(latestPadDocRef.current, padRevisionRef.current, latestPadDocRef.current !== mergedDoc),
+        );
+        setPadStatus('saved');
+        return;
+      }
+      if (!res.ok) { setPadStatus('local_only'); return; }
+      const parsed = scratchCloudWriteSchema.safeParse(await res.json());
+      if (parsed.success) padRevisionRef.current = parsed.data.value.newRevision;
+      void inkDraftVault.write(
+        storageKey,
+        serializeCorrectionPadEnvelope(latestPadDocRef.current, padRevisionRef.current, latestPadDocRef.current !== docToSave),
+      );
+      setPadStatus('saved');
+    } catch {
+      setPadStatus('local_only');
+    }
+  }
 
   useEffect(() => {
     const ac = new AbortController();
@@ -273,36 +402,60 @@ export function KernelCorrectionWorkspace({
     void (async () => {
       await inkDraftVault.ensureHydrated().catch(() => {});
       if (ac.signal.aborted) return;
-
-      let localDoc: NoteDoc | null = null;
-      try {
-        const raw = inkDraftVault.readSync(storageKey);
-        if (raw) {
-          const parsed = noteDocSchema.safeParse(JSON.parse(raw));
-          if (parsed.success) localDoc = parsed.data;
-        }
-      } catch {
-        // Ignore malformed local draft
-      }
+      const localRecord = readStoredCorrectionPadRecord(runId, nodeId, padScope);
 
       try {
         const res = await fetch(correctionScratchUrl, {
-          credentials: 'include',
-          headers: { 'x-portal': 'student' },
-          signal: ac.signal,
+          credentials: 'include', headers: { 'x-portal': 'student' }, signal: ac.signal,
         });
         if (ac.signal.aborted || userEditedSinceMountRef.current) return;
         if (!res.ok) throw new Error('unavailable');
         const parsed = scratchCloudReadSchema.parse(await res.json());
-        padRevisionRef.current = parsed.value.revision;
-        const resolved = parsed.value.document ?? localDoc ?? BLANK_CORRECTION_DOC;
+        const cloudRevision = parsed.value.revision;
+        const cloudDoc = parsed.value.document;
+        padRevisionRef.current = cloudRevision;
+
+        let resolved: NoteDoc;
+        let needsSync = false;
+        if (cloudDoc !== null) {
+          const hasUnsyncedLocal =
+            localRecord !== null &&
+            (localRecord.dirty || (localRecord.isLegacyRaw && hasUnconfirmedLegacyMutations(localRecord.document, cloudDoc)));
+          if (hasUnsyncedLocal && localRecord) {
+            resolved = mergeCorrectionPadNoteDocs(localRecord.document, cloudDoc);
+            needsSync = true;
+          } else {
+            resolved = cloudDoc;
+          }
+        } else {
+          const canKeepLocal =
+            localRecord !== null &&
+            (localRecord.dirty ||
+              (cloudRevision === 0 && localRecord.isLegacyRaw &&
+                (localRecord.document.ink.strokes.length > 0 || (localRecord.document.ink.deleted?.length ?? 0) > 0)));
+          if (canKeepLocal && localRecord) {
+            resolved = localRecord.document;
+            needsSync = true;
+          } else {
+            resolved = BLANK_CORRECTION_DOC;
+          }
+        }
+
         latestPadDocRef.current = resolved;
         setPadDoc(resolved);
         engineRef.current?.load(noteDocToAtrament(resolved));
+        if (needsSync || localRecord !== null || resolved.ink.strokes.length > 0 || cloudRevision > 0) {
+          void inkDraftVault.write(storageKey, serializeCorrectionPadEnvelope(resolved, cloudRevision, needsSync));
+        }
         setPadStatus('ready');
+        if (needsSync) {
+          clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = setTimeout(() => { if (!ac.signal.aborted) void flushCorrectionPadCloud(resolved); }, 220);
+        }
       } catch {
         if (ac.signal.aborted || userEditedSinceMountRef.current) return;
-        const resolved = localDoc ?? BLANK_CORRECTION_DOC;
+        const resolved = localRecord?.document ?? BLANK_CORRECTION_DOC;
+        padRevisionRef.current = localRecord?.revision ?? 0;
         latestPadDocRef.current = resolved;
         setPadDoc(resolved);
         engineRef.current?.load(noteDocToAtrament(resolved));
@@ -315,79 +468,7 @@ export function KernelCorrectionWorkspace({
       ac.abort();
       clearTimeout(saveTimerRef.current);
     };
-  }, [correctionScratchUrl, storageKey]);
-
-  async function flushCorrectionPadCloud(docToSave: NoteDoc) {
-    setPadStatus('saving');
-    try {
-      const sendPut = (expectedRevision: number, documentPayload: NoteDoc) =>
-        fetch(correctionScratchUrl, {
-          method: 'PUT',
-          credentials: 'include',
-          headers: { 'content-type': 'application/json', 'x-portal': 'student' },
-          body: JSON.stringify({
-            expectedRevision,
-            mutationId: randomUuid(),
-            document: documentPayload,
-          }),
-        });
-
-      const res = await sendPut(padRevisionRef.current, docToSave);
-      if (res.status === 409) {
-        const conflictBody: unknown = await res.json().catch(() => null);
-        if (
-          typeof conflictBody === 'object' &&
-          conflictBody !== null &&
-          Reflect.get(conflictBody, 'error') === 'DRAFT_LOCKED'
-        ) {
-          setPadStatus('local_only');
-          return;
-        }
-        const latestRes = await fetch(correctionScratchUrl, {
-          credentials: 'include',
-          headers: { 'x-portal': 'student' },
-        });
-        if (!latestRes.ok) {
-          setPadStatus('local_only');
-          return;
-        }
-        const latestParsed = scratchCloudReadSchema.safeParse(await latestRes.json());
-        if (!latestParsed.success) {
-          setPadStatus('local_only');
-          return;
-        }
-        const remoteRevision = latestParsed.data.value.revision;
-        const remoteDoc = latestParsed.data.value.document ?? BLANK_CORRECTION_DOC;
-        const mergedDoc = mergeCorrectionPadNoteDocs(latestPadDocRef.current ?? docToSave, remoteDoc);
-        padRevisionRef.current = remoteRevision;
-        latestPadDocRef.current = mergedDoc;
-        setPadDoc(mergedDoc);
-        engineRef.current?.load(noteDocToAtrament(mergedDoc));
-        void inkDraftVault.write(storageKey, JSON.stringify(mergedDoc));
-
-        const retryRes = await sendPut(remoteRevision, mergedDoc);
-        if (!retryRes.ok) {
-          setPadStatus('local_only');
-          return;
-        }
-        const retryParsed = scratchCloudWriteSchema.safeParse(await retryRes.json());
-        if (retryParsed.success) {
-          padRevisionRef.current = retryParsed.data.value.newRevision;
-        }
-        setPadStatus('saved');
-        return;
-      }
-      if (!res.ok) {
-        setPadStatus('local_only');
-        return;
-      }
-      const parsed = scratchCloudWriteSchema.safeParse(await res.json());
-      if (parsed.success) padRevisionRef.current = parsed.data.value.newRevision;
-      setPadStatus('saved');
-    } catch {
-      setPadStatus('local_only');
-    }
-  }
+  }, [correctionScratchUrl, nodeId, padScope, runId, storageKey]);
 
   function schedulePadSave(updater: (cur: NoteDoc) => NoteDoc) {
     setPadDoc((cur) => {
@@ -395,11 +476,9 @@ export function KernelCorrectionWorkspace({
       if (!parsed.success) return cur;
       userEditedSinceMountRef.current = true;
       latestPadDocRef.current = parsed.data;
-      void inkDraftVault.write(storageKey, JSON.stringify(parsed.data));
+      void inkDraftVault.write(storageKey, serializeCorrectionPadEnvelope(parsed.data, padRevisionRef.current, true));
       clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = setTimeout(() => {
-        void flushCorrectionPadCloud(parsed.data);
-      }, 220);
+      saveTimerRef.current = setTimeout(() => { void flushCorrectionPadCloud(parsed.data); }, 220);
       return parsed.data;
     });
   }
@@ -414,8 +493,7 @@ export function KernelCorrectionWorkspace({
       const res = await fetch(
         `${baseUrl}/api/student/attempts/${encodeURIComponent(attemptId)}/review-facts/${encodeURIComponent(nodeId)}`,
         {
-          method: 'PUT',
-          credentials: 'include',
+          method: 'PUT', credentials: 'include',
           headers: { 'x-portal': 'student', 'content-type': 'application/json' },
           body: JSON.stringify({ kind: 'correction', text: trimmed, expectedRevision: noteRevision }),
         },
@@ -423,10 +501,7 @@ export function KernelCorrectionWorkspace({
       if (!res.ok) {
         const errBody: unknown = await res.json().catch(() => null);
         const msg =
-          typeof errBody === 'object' &&
-          errBody !== null &&
-          'message' in errBody &&
-          typeof errBody.message === 'string'
+          typeof errBody === 'object' && errBody !== null && 'message' in errBody && typeof errBody.message === 'string'
             ? errBody.message
             : '保存订正笔记失败，请重试。';
         throw new Error(msg);
@@ -453,18 +528,13 @@ export function KernelCorrectionWorkspace({
     void (async () => {
       try {
         const res = await fetch(`${baseUrl}/api/student/notebook/questions/${encodeURIComponent(questionId)}`, {
-          credentials: 'include',
-          headers: { 'x-portal': 'student' },
-          signal: ac.signal,
+          credentials: 'include', headers: { 'x-portal': 'student' }, signal: ac.signal,
         });
         if (ac.signal.aborted || !res.ok) return;
         const parsed = z.object({ ok: z.literal(true), data: studentNotebookDataSchema }).safeParse(await res.json());
         if (!ac.signal.aborted && parsed.success) setHistoryData(parsed.data.data);
-      } catch {
-        /* ignore */
-      } finally {
-        if (!ac.signal.aborted) setHistoryLoading(false);
-      }
+      } catch { /* ignore */ }
+      finally { if (!ac.signal.aborted) setHistoryLoading(false); }
     })();
     return () => ac.abort();
   }, [activeHistoryData, baseUrl, historyOpen, questionId]);

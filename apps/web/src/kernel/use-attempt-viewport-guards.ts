@@ -4,10 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
  * 做题视口守卫：
  * 1. `useVisualViewportKeyboardOpen`：检测软键盘弹起（视口高度收缩且当前焦点位于可输入控件或 `math-field`），
  *    供工作台根节点挂载 `data-keyboard-open="true"` 让吸底栏自动避让；
- * 2. `isEditableEventPath`：基于 `event.composedPath()` 穿透 Shadow DOM（如 MathLive `<math-field>` / `.ML__fieldcontainer`），
- *    精确识别文字/公式编辑态，防止全局或工作区快捷键劫持输入；
+ * 2. `isEditableEventPath` / `isArrowInteractiveControlPath`：基于 `event.composedPath()` 穿透 Shadow DOM
+ *    （如 MathLive `<math-field>` / `.ML__fieldcontainer`），精确识别文字/公式编辑态与单选/滑块/标签页方向键控件，防止全局快捷键劫持原生输入；
  * 3. `useLazyQuestionMount`：超过 20 题的列表模式启用双阈值迟滞 `IntersectionObserver`（进入 `600px` 挂载，离开 `1200px` 卸载），
- *    通过 `ResizeObserver` 缓存每张题卡真实测量高度消除 `220px` 跳动，且对焦点内元素、打开的手写/工具编辑器永不懒卸载。
+ *    通过 `ResizeObserver` 缓存每张题卡真实测量高度消除 `220px` 跳动，且对焦点内元素、打开的手写编辑器与 45s 演草纸保活窗口永不懒卸载。
  */
 
 const NON_KEYBOARD_INPUT_TYPES = new Set([
@@ -32,6 +32,21 @@ const EDITABLE_ARIA_ROLES = new Set([
 ]);
 
 const OVERLAY_ARIA_ROLES = new Set(['dialog', 'alertdialog', 'menu', 'menubar']);
+
+const ARROW_INTERACTIVE_ARIA_ROLES = new Set([
+  'radio',
+  'slider',
+  'tab',
+  'menuitem',
+  'menuitemradio',
+  'menuitemcheckbox',
+]);
+
+const ARROW_INTERACTIVE_ANCESTOR_SELECTOR =
+  'input[type="radio"], input[type="range"], [role="radio"], [role="slider"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]';
+
+const PROTECTED_LAZY_UNMOUNT_SELECTOR =
+  '[data-active-ink-editor="true"], [data-capture-active="true"], [data-scratchpad-keepalive="true"], [aria-label="本题独立演算纸"]';
 
 const KEYBOARD_SHRINK_THRESHOLD_PX = 120;
 const ORIENTATION_WIDTH_DELTA_PX = 120;
@@ -117,7 +132,7 @@ function isTypingOrOverlayElement(el: Element): boolean {
   if (tag === 'input') {
     const inp = el as HTMLInputElement;
     const inputType = (inp.type || 'text').toLowerCase();
-    // 单选/多选选项的隐藏 radio/checkbox 不属于文字输入控件，允许数字键与方向键工作；但弹层内的控件仍由外层 role="dialog" 拦截
+    // 单选/多选选项的 radio/checkbox 不属于文字输入控件，允许数字键与 Enter 工作；方向键由 isArrowInteractiveControlPath 专门守卫
     if (!NON_KEYBOARD_INPUT_TYPES.has(inputType)) {
       return true;
     }
@@ -138,6 +153,55 @@ function isTypingOrOverlayElement(el: Element): boolean {
       'textarea, select, canvas, math-field, .ML__fieldcontainer, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"], [role="combobox"], [role="listbox"], [role="spinbutton"], [role="searchbox"], [role="dialog"], [role="alertdialog"], [role="menu"]',
     ),
   );
+}
+
+function isArrowControlElement(el: Element, deepActive: Element | null): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'input') {
+    const inp = el as HTMLInputElement;
+    const inputType = (inp.type || '').toLowerCase();
+    if ((inputType === 'radio' || inputType === 'range') && !inp.disabled) {
+      return true;
+    }
+  }
+  const role = el.getAttribute('role');
+  if (role && ARROW_INTERACTIVE_ARIA_ROLES.has(role)) {
+    return true;
+  }
+  if (
+    role === 'radiogroup' &&
+    deepActive &&
+    deepActive !== document?.body &&
+    el.contains(deepActive)
+  ) {
+    return true;
+  }
+  return Boolean(el.closest?.(ARROW_INTERACTIVE_ANCESTOR_SELECTOR));
+}
+
+/**
+ * 检测 `ArrowLeft` / `ArrowRight` 是否发生在显式聚焦的原生或 ARIA 方向键交互控件上
+ * （`<input type="radio">`、`<input type="range">`、`[role="radio"]`、焦点位于内部的 `[role="radiogroup"]`、
+ * `[role="slider"]`、`[role="tab"]`、`[role="menuitem"]`），防止切题快捷键劫持判断题 `[对]/[错]` 等单选组方向键操作。
+ */
+export function isArrowInteractiveControlPath(
+  event: Pick<KeyboardEvent, 'target'> & { readonly composedPath?: (() => EventTarget[]) | undefined },
+): boolean {
+  const deepActive = typeof document !== 'undefined' ? resolveDeepActiveElement(document) : null;
+  const pathTargets = typeof event.composedPath === 'function' ? event.composedPath() : [];
+  for (const node of pathTargets) {
+    if (node instanceof Element && isArrowControlElement(node, deepActive)) {
+      return true;
+    }
+  }
+  if (event.target instanceof Element && isArrowControlElement(event.target, deepActive)) {
+    return true;
+  }
+  if (deepActive && deepActive !== document?.body) {
+    if (isArrowControlElement(deepActive, deepActive)) return true;
+    if (deepActive.closest?.('[role="radiogroup"]') !== null) return true;
+  }
+  return false;
 }
 
 /** 判断单个事件目标或当前焦点是否处于需要独占按键的输入/选择/画布/弹层内 */
@@ -240,7 +304,8 @@ function hasProtectedActiveFocusOrEditor(el: HTMLElement | undefined): boolean {
   if (!el) return false;
   if (
     el.getAttribute('data-active-ink-editor') === 'true' ||
-    el.querySelector('[data-active-ink-editor="true"], [data-capture-active="true"]') !== null
+    el.getAttribute('data-scratchpad-keepalive') === 'true' ||
+    el.querySelector(PROTECTED_LAZY_UNMOUNT_SELECTOR) !== null
   ) {
     return true;
   }

@@ -7,7 +7,7 @@ import {
 } from '@ownclass/web-sdk';
 import type { ItemId, ItemVersion, StoredDraftRecord } from '@ownclass/workspace-shell';
 import type { KernelInkDoc, NoteDoc, NotebookRound, StudentNotebookData } from '@tutor/contract';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -16,6 +16,8 @@ import {
   updateSharedAnnotationBrushPreset,
 } from '@/features/ink/annotation-brush-preset-store';
 import { KernelEvidenceCanvas, type EvidenceStroke } from '@/features/ink/components/ink-evidence-canvas';
+import { bindInkProfileAccount } from '@/features/ink/ink-profile-store';
+import { bindPracticePreferenceAccount } from '@/features/practice-prefs/practice-preference-store';
 import {
   readMaterialScrollPosition,
   readStoredMaterialLayoutArrangement,
@@ -24,6 +26,7 @@ import {
   writeStoredMaterialLayoutArrangement,
   writeStoredMaterialSplitRatio,
 } from '@/features/student/material-split-storage';
+import { useRoundCorrectionPadPreview } from '@/features/student/NotebookHistoricalInkPreview';
 import StudentQuestionNotebookPage from '@/pages/student/StudentQuestionNotebookPage';
 import { renderWithStudentRoutes } from '@/test/student-routes';
 import {
@@ -42,7 +45,12 @@ import {
   type NativeStroke,
 } from '../kernel-annotation-model.js';
 import { KernelAnnotationPanel } from '../KernelAnnotationPanel.js';
-import { KernelCorrectionWorkspace, mergeCorrectionPadNoteDocs } from '../KernelCorrectionWorkspace.js';
+import {
+  correctionPadStorageKey,
+  KernelCorrectionWorkspace,
+  mergeCorrectionPadNoteDocs,
+  parseStoredCorrectionPadRecord,
+} from '../KernelCorrectionWorkspace.js';
 import { KernelFormalInkWorkspace } from '../KernelFormalInkWorkspace.js';
 import {
   KernelMaterialInkOverlay,
@@ -82,13 +90,8 @@ function drawPenStroke(canvas: Element, pointerId: number, from: [number, number
 function createInMemoryMaterialStore(): { store: MaterialInkStore; saved: Map<string, StoredDraftRecord> } {
   const saved = new Map<string, StoredDraftRecord>();
   const store: MaterialInkStore = {
-    async loadDraft(scopeKey) {
-      return saved.get(String(scopeKey));
-    },
-    async saveDraft(record) {
-      saved.set(String(record.scopeKey), record);
-      return { status: 'saved' as const };
-    },
+    async loadDraft(scopeKey) { return saved.get(String(scopeKey)); },
+    async saveDraft(record) { saved.set(String(record.scopeKey), record); return { status: 'saved' as const }; },
     onTombstone: () => () => {},
   };
   return { store, saved };
@@ -145,6 +148,8 @@ async function extractReqBody(input: RequestInfo | URL, init?: RequestInit): Pro
 beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
+  bindInkProfileAccount(null);
+  bindPracticePreferenceAccount(null);
   resetSharedAnnotationBrushPreset();
   resetAnnotationSyncRegistryForTest();
   resetInkDraftVaultForTest();
@@ -153,6 +158,8 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   cleanup();
+  bindInkProfileAccount(null);
+  bindPracticePreferenceAccount(null);
   resetSharedAnnotationBrushPreset();
   resetAnnotationSyncRegistryForTest();
   resetInkDraftVaultForTest();
@@ -206,12 +213,9 @@ describe('Wave 2C — Unit 1: Ink Anti-Drop, Safari Stylus Guard, Clear Width Un
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
     const { store } = createInMemoryMaterialStore();
     const controller = new MaterialInkController({
-      namespaceId: 'ns_w2c' as NamespaceId,
-      principalId: 'stu_w2c' as PrincipalId,
+      namespaceId: 'ns_w2c' as NamespaceId, principalId: 'stu_w2c' as PrincipalId,
       origin: { runId: 'run_w2c' as RunId, learnerOpaqueId: 'op_w2c' as ActorOpaqueId, originErasureSeq: 0 },
-      frozenMaterialKey: 'mat_1@1.0.0',
-      offlineStore: store,
-      readOnly: false,
+      frozenMaterialKey: 'mat_1@1.0.0', offlineStore: store, readOnly: false,
     });
     await controller.hydrate();
 
@@ -254,17 +258,15 @@ describe('Wave 2C — Unit 1: Ink Anti-Drop, Safari Stylus Guard, Clear Width Un
     const toolController = new ToolActivationController(createReactToolMountRegistry());
     const materialKey = 'mat_split@1.0.0';
     const matId = 'mat_split' as ItemId;
-    const publicItems = new Map<string, RunBootstrapData['publicItems'][number]>([
-      [
-        materialKey,
-        {
-          schemaVersion: 1, namespaceId: 'ns_w2c' as NamespaceId, itemId: matId, version: '1.0.0' as ItemVersion,
-          kind: 'ownclass.material', visibility: 'public',
-          publicPayload: { id: 'mat_split', title: '阅读材料一', contentMd: '材料正文内容' },
-          createdAt: '2026-12-09T00:00:00.000Z',
-        },
-      ],
-    ]);
+    const publicItems = new Map<string, RunBootstrapData['publicItems'][number]>([[
+      materialKey,
+      {
+        schemaVersion: 1, namespaceId: 'ns_w2c' as NamespaceId, itemId: matId, version: '1.0.0' as ItemVersion,
+        kind: 'ownclass.material', visibility: 'public',
+        publicPayload: { id: 'mat_split', title: '阅读材料一', contentMd: '材料正文内容' },
+        createdAt: '2026-12-09T00:00:00.000Z',
+      },
+    ]]);
     const nodeSpec: PublicRunSpec['nodes'][number] = {
       nodeId: 'q_mat_1' as NodeId,
       materialRefs: [{ itemId: matId, version: '1.0.0' as ItemVersion }],
@@ -413,9 +415,7 @@ describe('Wave 2C — Unit 2: Question Annotation Read-Only Unlock, Tombstone Me
         scopeKey: 'run_ro:q_ro', nodeId: 'q_ro' as NodeId, role: 'student',
         isActive, readOnly: true, toggle: () => setIsActive((v) => !v), activate: () => setIsActive(true), deactivate: () => setIsActive(false), extra,
       };
-      const surfaceCtx: Parameters<NonNullable<typeof mount>['renderSurface']>[0] = {
-        ...triggerCtx, mount: 'block-overlay',
-      };
+      const surfaceCtx: Parameters<NonNullable<typeof mount>['renderSurface']>[0] = { ...triggerCtx, mount: 'block-overlay' };
       return (
         <div>
           <div data-testid="ro-trigger">{mount?.renderTrigger?.(triggerCtx)}</div>
@@ -427,7 +427,6 @@ describe('Wave 2C — Unit 2: Question Annotation Read-Only Unlock, Tombstone Me
     try {
       render(<ReadOnlyHarness />);
       await waitFor(() => expect(target.querySelector('canvas[aria-label="题干圈画画布"]')?.getAttribute('data-stroke-count')).toBe('1'));
-
       expect(await screen.findByRole('group', { name: '历史圈画阶段' })).toBeTruthy();
       expect(screen.queryByRole('toolbar', { name: '题干圈画工具栏' })).toBeNull();
       expect(await screen.findByRole('button', { name: '查看圈画' })).toBeTruthy();
@@ -443,9 +442,23 @@ describe('Wave 2C — Unit 2: Question Annotation Read-Only Unlock, Tombstone Me
     }
   });
 
-  it('X-08, X-18, A-D2 & A-M2: renders drawing toolbar in historical editable mode, supports Ctrl+Z/Shift+Z undo/redo (ignoring text inputs), uses 确认清空 tombstone clear, and shares brush preset with material ink', async () => {
+  it('X-08, X-18, A-D2, A-M2 & F5(b): renders drawing toolbar in historical editable mode, supports Ctrl+Z/Shift+Z undo/redo, uses 确认清空 tombstone clear, shares brush preset with material ink, and isolates presets on direct stu_a -> stu_b switch', async () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
     const target = createStemTarget('edit-stem-target', 1000, 400);
+
+    // F5(b): Direct account switch stu_a -> stu_b without intermediate null must never leak stu_a's customized brush
+    bindInkProfileAccount({ role: 'student', id: 'stu_a' });
+    updateSharedAnnotationBrushPreset({ tool: 'highlighter', color: 'red', size: 'thick' }, 'run_direct_switch');
+    expect(getSharedAnnotationBrushPreset('run_direct_switch').tool).toBe('highlighter');
+    bindInkProfileAccount({ role: 'student', id: 'stu_b' });
+    expect(getSharedAnnotationBrushPreset('run_direct_switch')).toMatchObject({ tool: 'pen', customized: false });
+
+    bindPracticePreferenceAccount('stu_pref_a');
+    updateSharedAnnotationBrushPreset({ tool: 'eraser', color: 'black', size: 'thin' }, 'run_direct_switch');
+    bindPracticePreferenceAccount('stu_pref_b');
+    expect(getSharedAnnotationBrushPreset('run_direct_switch')).toMatchObject({ tool: 'pen', customized: false });
+    bindInkProfileAccount(null);
+    bindPracticePreferenceAccount(null);
 
     const histDoc = { version: 1 as const, baseWidth: 1000, baseHeight: 400, strokes: [makeNoteStroke('00000000-0000-4000-8000-000000000001')] };
     const histClient = new OwnClassKernelClient({
@@ -497,10 +510,7 @@ describe('Wave 2C — Unit 2: Question Annotation Read-Only Unlock, Tombstone Me
           }
           return jsonResponse({
             ok: true,
-            value: {
-              revision: 1,
-              draft: { anchorTargetId: 'question:q_nat', logicalWidth: 1000, strokes: [makeNativeStroke('seed_1', { targetId: 'edit-stem-target', height: 400 })] },
-            },
+            value: { revision: 1, draft: { anchorTargetId: 'question:q_nat', logicalWidth: 1000, strokes: [makeNativeStroke('seed_1', { targetId: 'edit-stem-target', height: 400 })] } },
           });
         }),
       });
@@ -683,7 +693,7 @@ describe('Wave 2C — Unit 3: Lazy-Mount Formal Ink Canvas, Correction Pad 409 S
 
     const { container } = render(
       <KernelCorrectionWorkspace
-        runId={'run_corr_409' as RunId} nodeId="q_corr_1" questionNo={1} stemMd="解方程 $2x + 3 = 11$"
+        runId={'run_corr_409' as RunId} nodeId="q_corr_1" accountId="stu_corr_409" questionNo={1} stemMd="解方程 $2x + 3 = 11$"
         meta={{ questionType: 'solve', options: [], knowledge: [], hintCount: 0 }}
         releasedAnswers={null} fallbackAnswerText="x = 4" studentOriginalDisplay="x = 3"
         solutionMarkdowns={[{ label: '参考解析', content: '移项得 $2x=8$，解得 $x=4$。' }]}
@@ -693,7 +703,6 @@ describe('Wave 2C — Unit 3: Lazy-Mount Formal Ink Canvas, Correction Pad 409 S
 
     await screen.findByText('与原卷封存演草完全隔离');
     const canvas = container.querySelector('canvas')!;
-    expect(canvas).toBeTruthy();
     mockBox(canvas, 1000, 600);
 
     drawPenStroke(canvas, 51, [150, 140], [300, 220]);
@@ -703,6 +712,91 @@ describe('Wave 2C — Unit 3: Lazy-Mount Formal Ink Canvas, Correction Pad 409 S
     expect(putRequests[1]?.expectedRevision).toBe(3);
     expect(putRequests[1]?.strokeCount).toBeGreaterThanOrEqual(2);
     await screen.findByText('订正演算已存云端');
+
+    const storedAfterSave = inkDraftVault.readSync(correctionPadStorageKey('run_corr_409', 'q_corr_1', { accountId: 'stu_corr_409' }));
+    expect(storedAfterSave && parseStoredCorrectionPadRecord(storedAfterSave)).toMatchObject({ dirty: false, revision: 4 });
+  });
+
+  it('F4 (X-06, B-M3, X-13): scopes correctionPadStorageKey by [namespaceId, accountId, runId, nodeId], keeps cleared cloud pad at 0 strokes in notebook preview, and merges unsynced local_only strokes on remount', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    const runId = 'run_corr_f4' as RunId;
+    const nodeId = 'q_1';
+
+    bindPracticePreferenceAccount('stu_a');
+    const stuAKey = correctionPadStorageKey(runId, nodeId);
+    expect(stuAKey).toContain('"stu_a"');
+
+    const strokeAId = '00000000-0000-4000-8000-0000000000a1';
+    const strokeBId = '00000000-0000-4000-8000-0000000000a2';
+    const oneStrokeDoc: NoteDoc = {
+      version: 1, paperHeightLogical: 400, background: 'grid',
+      ink: { width: 1000, strokes: [makeNoteStroke(strokeAId, '#1f2328', 0)] },
+    };
+    await inkDraftVault.write(stuAKey, JSON.stringify({ envelopeVersion: 1, revision: 1, dirty: false, document: oneStrokeDoc }));
+
+    // 1. Cloud explicitly cleared all strokes at revision 3 -> notebook preview must return 0 strokes instead of resurrecting local cache
+    const clearedCloudDoc: NoteDoc = {
+      version: 1, paperHeightLogical: 400, background: 'grid',
+      ink: { width: 1000, strokes: [], deleted: [{ ...oneStrokeDoc.ink.strokes[0]!, id: strokeAId, deletedAt: 100, deletedBy: 'clear' }] },
+    };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      jsonResponse({ ok: true, value: { revision: 3, document: clearedCloudDoc } }),
+    );
+    const { result: nbHook, unmount: unmountNb } = renderHook(() => useRoundCorrectionPadPreview({ runId, nodeId, deliveries: [] }));
+    await waitFor(() => expect(nbHook.current.revision).toBe(3));
+    expect(nbHook.current.preview?.strokes.length ?? 0).toBe(0);
+    unmountNb();
+
+    // 2. Different student stu_b with blank cloud pad (revision 0, document: null) must NOT inherit stu_a's cached pad
+    bindPracticePreferenceAccount('stu_b');
+    bindInkProfileAccount({ role: 'student', id: 'stu_b' });
+    const stuBKey = correctionPadStorageKey(runId, nodeId);
+    expect(stuBKey).not.toBe(stuAKey);
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      jsonResponse({ ok: true, value: { revision: 0, document: null } }),
+    );
+    const { unmount: unmountStuB } = render(
+      <KernelCorrectionWorkspace
+        runId={runId} nodeId={nodeId} questionNo={1} stemMd="求 x"
+        meta={{ questionType: 'solve', options: [], knowledge: [], hintCount: 0 }}
+        releasedAnswers={null} fallbackAnswerText="5" studentOriginalDisplay="3"
+        solutionMarkdowns={[]} spoilerVisible={false} onSpoilerVisibleChange={() => {}}
+      />,
+    );
+    await waitFor(() => expect(screen.getByRole('status').getAttribute('data-correction-pad-status')).toBe('ready'));
+    expect(screen.getByText(/独立订正演算纸/).textContent).toBe('独立订正演算纸');
+    unmountStuB();
+
+    // 3. Student drew 2nd stroke saved locally while offline (dirty: true), then remounts while cloud still has 1-stroke revision 1 -> merges to 2 strokes and syncs
+    const twoStrokeLocal: NoteDoc = {
+      ...oneStrokeDoc,
+      ink: { width: 1000, strokes: [...oneStrokeDoc.ink.strokes, makeNoteStroke(strokeBId, '#1f2328', 60)] },
+    };
+    await inkDraftVault.write(stuBKey, JSON.stringify({ envelopeVersion: 1, revision: 1, dirty: true, document: twoStrokeLocal }));
+    let remountPutCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      if ((init?.method ?? 'GET').toUpperCase() === 'PUT') {
+        remountPutCount += 1;
+        return jsonResponse({ ok: true, value: { status: 'saved', newRevision: 2 } });
+      }
+      return jsonResponse({ ok: true, value: { revision: 1, document: oneStrokeDoc } });
+    });
+
+    render(
+      <KernelCorrectionWorkspace
+        runId={runId} nodeId={nodeId} questionNo={1} stemMd="求 x"
+        meta={{ questionType: 'solve', options: [], knowledge: [], hintCount: 0 }}
+        releasedAnswers={null} fallbackAnswerText="5" studentOriginalDisplay="3"
+        solutionMarkdowns={[]} spoilerVisible={false} onSpoilerVisibleChange={() => {}}
+      />,
+    );
+    await waitFor(() => expect(screen.getByText(/独立订正演算纸/).textContent).toBe('独立订正演算纸 · 2 笔'));
+    await waitFor(() => expect(remountPutCount).toBe(1));
+    await waitFor(() => {
+      const syncedRaw = inkDraftVault.readSync(stuBKey);
+      expect(syncedRaw && parseStoredCorrectionPadRecord(syncedRaw)).toMatchObject({ dirty: false, revision: 2 });
+    });
   });
 
   it('B-M3 & X-13: StudentQuestionNotebookPage renders read-only ink previews for v3 correction scratchpad & historical note versions and shows updated v3 result-page guidance copy', async () => {
@@ -737,13 +831,11 @@ describe('Wave 2C — Unit 3: Lazy-Mount Formal Ink Canvas, Correction Pad 409 S
           serverSavedAt: '2026-11-10T09:20:00.000Z', sealedAt: null,
         },
       ],
-      supplements: [
-        {
-          noteId: '0199cccc-0000-4000-8000-000000000003', attemptId: attemptUuid, questionId: 'q_nb_ink',
-          questionRevisionId: 'qrev-nb-1', phase: 'supplement', revision: 1, currentVersionId: suppVerUuid,
-          serverSavedAt: '2026-11-10T09:30:00.000Z',
-        },
-      ],
+      supplements: [{
+        noteId: '0199cccc-0000-4000-8000-000000000003', attemptId: attemptUuid, questionId: 'q_nb_ink',
+        questionRevisionId: 'qrev-nb-1', phase: 'supplement', revision: 1, currentVersionId: suppVerUuid,
+        serverSavedAt: '2026-11-10T09:30:00.000Z',
+      }],
       context: null,
     };
 

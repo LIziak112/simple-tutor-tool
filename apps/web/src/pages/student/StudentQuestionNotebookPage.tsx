@@ -26,7 +26,7 @@ import {
   materialVersionNotesOf,
 } from "@/features/question-display/MaterialPanel";
 import { SolutionFold } from "@/features/question-display/SolutionFold";
-import { usePortalClients, usePortalRoutes } from "@/features/runtime/portal-runtime";
+import { useOptionalPortalRuntime, usePortalClients, usePortalRoutes } from "@/features/runtime/portal-runtime";
 import {
   extractNotebookInkPreview,
   HistoricalNoteVersionInkBlock,
@@ -311,6 +311,7 @@ function KernelSubmissionEvidence({ evidence }: { readonly evidence: NotebookKer
 
 function RoundCard({ round }: { readonly round: NotebookRound }) {
   const routes = usePortalRoutes();
+  const runtime = useOptionalPortalRuntime();
   const roundHref = routes.learning(
     round.kernelEvidence ? `runs/${round.kernelEvidence.runId}` : `attempts/${round.attemptId}`,
   );
@@ -318,7 +319,9 @@ function RoundCard({ round }: { readonly round: NotebookRound }) {
   const openRows = round.corrections.filter((row) => row.sealedAt == null);
   const v3Correction =
     round.correctionNote && round.correctionNote.text.trim().length > 0 ? round.correctionNote : null;
-  const v3CorrectionPad = useRoundCorrectionPadPreview(round.kernelEvidence);
+  const v3CorrectionPad = useRoundCorrectionPadPreview(round.kernelEvidence, {
+    accountId: runtime?.subject?.id,
+  });
   const hasV3CorrectionPad = v3CorrectionPad.preview !== null;
   const correctionCount =
     (v3Correction ? 1 : 0) +

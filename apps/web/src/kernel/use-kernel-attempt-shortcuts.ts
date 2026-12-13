@@ -9,14 +9,16 @@ import {
 import { useEffect, useRef } from 'react';
 import { SINGLE_CHOICE_TYPES } from './kernel-attempt-formatters.js';
 import type { KernelDraftJournalController } from './kernel-draft-journal.js';
-import { isEditableEventPath } from './use-attempt-viewport-guards.js';
+import { isArrowInteractiveControlPath, isEditableEventPath } from './use-attempt-viewport-guards.js';
+
+export { isArrowInteractiveControlPath };
 
 /**
  * 专注作答舱键盘快捷键控制器（对齐 `ShortcutsCheatSheetDialog` `← / → / 1–9 / ↵` 与 `?`）：
  * - 严格尊重学生偏好 `keyboardShortcuts` 开关；
  * - 使用 `event.composedPath()` 穿透 Shadow DOM（MathLive `<math-field>` / `.ML__fieldcontainer` / `contenteditable`），
  *   确保公式或文本输入期间按 `1–9`、`Enter`、`ArrowLeft/Right`、`?` 零劫持；
- * - `ArrowLeft` / `ArrowRight`（兼容非编辑态 `Shift+Arrow`）：切换上一题 / 下一题；
+ * - `ArrowLeft` / `ArrowRight`（兼容非编辑态 `Shift+Arrow`）：在非单选组/滑块/标签页焦点下切换上一题 / 下一题；
  * - 单题模式下：
  *   - `1–9`：对当前可写的单选/多选题选择或切换对应选项；
  *   - `Enter`（`↵`）：在非按钮/链接焦点下，逐题模式优先提交本题（已交且未改则推进下一题），整卷模式已答后推进下一题；
@@ -134,8 +136,11 @@ export function useKernelAttemptShortcuts(params: UseKernelAttemptShortcutsParam
         return;
       }
 
-      // 2. `ArrowLeft` / `ArrowRight`（兼容非编辑态下的 Shift+Arrow）切题
+      // 2. `ArrowLeft` / `ArrowRight`（兼容非编辑态下的 Shift+Arrow）切题；显式聚焦在 radio/slider/tab/menuitem 上时交还原生方向键语义
       if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        if (isArrowInteractiveControlPath(event)) {
+          return;
+        }
         const target =
           event.key === 'ArrowLeft'
             ? cur.nodes[cur.focusedIdx - 1]

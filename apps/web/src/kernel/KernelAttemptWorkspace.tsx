@@ -12,7 +12,8 @@ import {
 } from '@ownclass/web-sdk';
 import { orderingAnswersSchema, releasedKernelReviewSchema } from '@tutor/contract';
 import { Sparkles } from 'lucide-react';
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { UNSAFE_LocationContext } from 'react-router';
 import { z } from 'zod';
 import { FocusCabinHeader } from '@/components/patterns/FocusCabinHeader';
 import { SelectionTutorPopover } from '@/components/patterns/SelectionTutorPopover';
@@ -21,6 +22,7 @@ import { ShortcutsCheatSheetDialog } from '@/features/command-palette/ShortcutsC
 import { useMemoQuickCaptureScope } from '@/features/memos/MemoQuickCapture';
 import {
   consumeOneTimeLaunchLayoutIntent,
+  setRunLaunchLayoutOverride,
   updateWorkspacePracticePreference,
   useExtendedPracticePreference,
 } from '@/features/practice-prefs/practice-preference-store';
@@ -80,8 +82,20 @@ import { useKernelProjectionState, useKernelSubmissionActions } from './use-kern
 export type { KernelWorkspaceDraftBridge };
 export { collectNodesNeedingSubmissionFlush, resolveValidatedLocalScope };
 
+function parseCourseUnitFromPathname(pathname: string): { readonly courseId: string; readonly unitId: string } | null {
+  const m = pathname.match(/\/courses\/([^/?#]+)\/units\/([^/?#]+)/);
+  if (!m || !m[1] || !m[2]) return null;
+  try {
+    return { courseId: decodeURIComponent(m[1]), unitId: decodeURIComponent(m[2]) };
+  } catch {
+    return { courseId: m[1], unitId: m[2] };
+  }
+}
+
 export interface KernelAttemptWorkspaceProps {
   readonly runId: RunId;
+  readonly courseId?: string | undefined;
+  readonly unitId?: string | undefined;
   readonly namespaceId?: NamespaceId | undefined;
   readonly principalId?: PrincipalId | undefined;
   readonly learnerOpaqueId?: ActorOpaqueId | undefined;
@@ -146,6 +160,8 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   const readOnly = p.readOnly ?? false;
   const isLesson = p.isLesson ?? false;
   const runtime = useOptionalPortalRuntime();
+  const locCtx = useContext(UNSAFE_LocationContext);
+  const locationPathname = locCtx?.location.pathname ?? (typeof window !== 'undefined' ? window.location.pathname : '');
   const locationSearch = useSafeLocationSearch();
   const extendedPref = useExtendedPracticePreference();
   const keyboardOpen = useVisualViewportKeyboardOpen();
@@ -157,9 +173,12 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   }, [locationSearch]);
   const [sessionLayout, setSessionLayout] = useState<'single' | 'list' | null>(() => {
     if (isLesson || readOnly) return null;
+    const routeUnit = parseCourseUnitFromPathname(locationPathname);
     return consumeOneTimeLaunchLayoutIntent({
       runId: p.runId,
       accountId: extendedPref.accountId ?? p.principalId,
+      courseId: p.courseId ?? routeUnit?.courseId,
+      unitId: p.unitId ?? routeUnit?.unitId,
     });
   });
   const layoutMode: 'single' | 'list' = isLesson ? 'list' : (sessionLayout ?? urlLayout ?? extendedPref.layout ?? 'list');
@@ -249,8 +268,8 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
 
   const activeNodeIdRef = useRef(activeNodeId);
   activeNodeIdRef.current = activeNodeId;
-  const transitionRef = useRef({ runId: p.runId, readOnly, drafts, submission });
-  transitionRef.current = { runId: p.runId, readOnly, drafts, submission };
+  const transitionRef = useRef({ runId: p.runId, localScope: p.localScope, readOnly, drafts, submission });
+  transitionRef.current = { runId: p.runId, localScope: p.localScope, readOnly, drafts, submission };
 
   const activateNodeInPlace = useCallback((nextNodeId: NodeId) => {
     const prev = activeNodeIdRef.current;
@@ -259,7 +278,7 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
     if (prev && !transitionRef.current.readOnly) {
       void transitionRef.current.drafts.cloudDrafts.flush(prev);
       void transitionRef.current.submission.scratchFlushers.current.get(prev)?.();
-      void getAnnotationSyncEntry(transitionRef.current.runId, prev)?.flush?.();
+      void getAnnotationSyncEntry(transitionRef.current.runId, prev, transitionRef.current.localScope)?.flush?.();
     }
     setActiveNodeId(nextNodeId);
   }, []);
@@ -361,13 +380,15 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
   }, [p.reviewSupplemental?.contextMeta, p.spec.nodes, projection.view]);
 
   const reviewContextValue = useMemo<KernelReviewWorkspaceContextValue>(() => ({
-    runId: p.runId, reviewAttemptId: p.reviewAttemptId, baseUrl: p.baseUrl ?? '', readOnly,
+    runId: p.runId, localScope: p.localScope, namespaceId: p.namespaceId,
+    accountId: p.principalId ?? extendedPref.accountId ?? runtime?.subject?.id,
+    reviewAttemptId: p.reviewAttemptId, baseUrl: p.baseUrl ?? '', readOnly,
     answersReleased: effectiveAnswersReleased, questionNoByNodeId,
     reviewFactByNodeId: p.reviewSupplemental?.reviewFactByNodeId ?? new Map(),
     rubricByNodeId: p.reviewSupplemental?.rubricByNodeId ?? new Map(),
     onCorrectionSaved: (nid, note) => p.reviewSupplemental?.updateCorrectionNote(nid, note),
     onRubricUpdated: (nid, rev) => p.reviewSupplemental?.updateRubricReview(nid, rev),
-  }), [effectiveAnswersReleased, p.baseUrl, p.reviewAttemptId, p.reviewSupplemental, p.runId, questionNoByNodeId, readOnly]);
+  }), [effectiveAnswersReleased, extendedPref.accountId, p.baseUrl, p.localScope, p.namespaceId, p.principalId, p.reviewAttemptId, p.reviewSupplemental, p.runId, questionNoByNodeId, readOnly, runtime?.subject?.id]);
 
   const deliveredScalars = useMemo(
     () => (projection.view ? extractScalarDraftsFromView(projection.view) : {}),
@@ -685,6 +706,12 @@ function AttemptWorkspace(p: KernelAttemptWorkspaceProps & { readonly localScope
                   layoutMode={layoutMode}
                   onLayoutModeChange={(next) => {
                     setSessionLayout(next);
+                    setRunLaunchLayoutOverride({
+                      runId: p.runId,
+                      accountId: extendedPref.accountId ?? p.principalId,
+                      layout: next,
+                      onlyIfBound: true,
+                    });
                     updateWorkspacePracticePreference({ layout: next });
                   }}
                   autoNextOnChoice={extendedPref.autoNextOnChoice}

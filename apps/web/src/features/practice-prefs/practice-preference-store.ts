@@ -11,7 +11,7 @@ import { createExternalPrefStore } from "@/lib/create-external-pref-store";
  * - `getPracticePreference` / `usePracticePreference` 保持 `{ accountId, feedback }` 为自有可枚举属性以兼容全部存量精确断言，
  *   同时挂载只读属性与 `useExtendedPracticePreference` 供工作台外壳与开卷落地页消费；
  * - 单元落地页选配开卷布局走一次性会话意图（`stageOneTimeLaunchLayoutIntent` / `consumeOneTimeLaunchLayoutIntent`），
- *   绑定到当次启动的 `runId`，绝不静默篡改全局设置页中的默认做题布局。
+ *   严格校验 `courseId` / `unitId` 并绑定到当次启动的 `runId`，工作台内显式切换做题方式时同步更新会话绑定防刷新回弹。
  */
 
 interface PreferenceFields {
@@ -53,6 +53,7 @@ export interface LaunchLayoutIntentInput {
   readonly accountId?: string | null | undefined;
   readonly courseId?: string | undefined;
   readonly unitId?: string | undefined;
+  readonly runId?: string | undefined;
 }
 
 interface StoredLaunchLayoutIntent {
@@ -80,6 +81,12 @@ function normalizeIntentAccount(raw: string | null | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function normalizeIntentScopeId(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 function buildBoundRunLayoutKey(accountId: string | null, runId: string): string {
   return `${LAUNCH_INTENT_BOUND_PREFIX}${JSON.stringify([accountId ?? "", runId])}`;
 }
@@ -103,17 +110,19 @@ function readPendingLaunchIntent(): StoredLaunchLayoutIntent | null {
             typeof createdAt === "number" &&
             Number.isFinite(createdAt)
           ) {
+            const courseId = normalizeIntentScopeId(
+              typeof rec["courseId"] === "string" ? rec["courseId"] : undefined,
+            );
+            const unitId = normalizeIntentScopeId(
+              typeof rec["unitId"] === "string" ? rec["unitId"] : undefined,
+            );
             return {
               layout,
               accountId: normalizeIntentAccount(
                 typeof rec["accountId"] === "string" ? rec["accountId"] : null,
               ),
-              ...(typeof rec["courseId"] === "string"
-                ? { courseId: rec["courseId"] }
-                : {}),
-              ...(typeof rec["unitId"] === "string"
-                ? { unitId: rec["unitId"] }
-                : {}),
+              ...(courseId ? { courseId } : {}),
+              ...(unitId ? { unitId } : {}),
               createdAt,
             };
           }
@@ -164,9 +173,19 @@ function readBoundRunLayout(
 function writeBoundRunLayout(
   accountId: string | null,
   runId: string,
-  layout: PracticeLayout,
+  layout: PracticeLayout | null,
 ): void {
   const key = buildBoundRunLayoutKey(accountId, runId);
+  if (layout === null) {
+    memoryBoundRunLayouts.delete(key);
+    if (typeof window === "undefined") return;
+    try {
+      window.sessionStorage.removeItem(key);
+    } catch {
+      // Ignore restricted sessionStorage errors
+    }
+    return;
+  }
   memoryBoundRunLayouts.set(key, layout);
   if (typeof window === "undefined") return;
   try {
@@ -178,6 +197,7 @@ function writeBoundRunLayout(
 
 /**
  * 单元开卷落地页发起单次启动布局意图（不污染全局默认布局设置）。
+ * 若启动时已知 `runId`，直接绑定至该 `runId`；否则携带 `courseId` / `unitId` 等待对应单元工作台认领。
  */
 export function stageOneTimeLaunchLayoutIntent(
   input: LaunchLayoutIntentInput,
@@ -187,21 +207,87 @@ export function stageOneTimeLaunchLayoutIntent(
       ? input.accountId
       : extendedStore.get().accountId,
   );
+  const directRunId = normalizeIntentScopeId(input.runId);
+  if (directRunId) {
+    writePendingLaunchIntent(null);
+    writeBoundRunLayout(accountId, directRunId, input.layout);
+    return;
+  }
+  const courseId = normalizeIntentScopeId(input.courseId);
+  const unitId = normalizeIntentScopeId(input.unitId);
   writePendingLaunchIntent({
     layout: input.layout,
     accountId,
-    ...(input.courseId ? { courseId: input.courseId } : {}),
-    ...(input.unitId ? { unitId: input.unitId } : {}),
+    ...(courseId ? { courseId } : {}),
+    ...(unitId ? { unitId } : {}),
     createdAt: Date.now(),
   });
 }
 
 /**
- * 工作台挂载时消费一次性开卷布局意图，并将其绑定到当次 `runId`（兼容 StrictMode 双挂载与同卷刷新，不跨卷残留）。
+ * 开卷接口返回真实 `runId` 后，将挂起的单元启动意图直接绑定至该 `runId` 并清除挂起项，彻底杜绝跨单元/作业误领。
+ */
+export function bindOneTimeLaunchLayoutIntentToRun(options: {
+  readonly runId: string;
+  readonly accountId?: string | null | undefined;
+  readonly layout?: PracticeLayout | undefined;
+  readonly courseId?: string | null | undefined;
+  readonly unitId?: string | null | undefined;
+}): PracticeLayout | null {
+  const trimmedRunId = options.runId.trim();
+  if (!trimmedRunId) return null;
+  const effectiveAccount = normalizeIntentAccount(
+    options.accountId !== undefined
+      ? options.accountId
+      : extendedStore.get().accountId,
+  );
+  const pending = readPendingLaunchIntent();
+  const reqCourseId = normalizeIntentScopeId(options.courseId);
+  const reqUnitId = normalizeIntentScopeId(options.unitId);
+  if (pending) {
+    const sameCourse = !pending.courseId || pending.courseId === reqCourseId;
+    const sameUnit = !pending.unitId || pending.unitId === reqUnitId;
+    if (sameCourse && sameUnit) {
+      writePendingLaunchIntent(null);
+    }
+  }
+  const resolvedLayout = options.layout ?? pending?.layout ?? null;
+  if (resolvedLayout) {
+    writeBoundRunLayout(effectiveAccount, trimmedRunId, resolvedLayout);
+  }
+  return resolvedLayout;
+}
+
+/**
+ * 学生在工作台内通过「更多」菜单显式切换做题方式时，同步更新或清除当前 `runId` 的会话布局覆盖，确保 F5 刷新保留显式选择。
+ */
+export function setRunLaunchLayoutOverride(options: {
+  readonly runId: string;
+  readonly layout: PracticeLayout | null;
+  readonly accountId?: string | null | undefined;
+  readonly onlyIfBound?: boolean | undefined;
+}): void {
+  const trimmedRunId = options.runId.trim();
+  if (!trimmedRunId) return;
+  const effectiveAccount = normalizeIntentAccount(
+    options.accountId !== undefined
+      ? options.accountId
+      : extendedStore.get().accountId,
+  );
+  if (options.onlyIfBound && readBoundRunLayout(effectiveAccount, trimmedRunId) === null) {
+    return;
+  }
+  writeBoundRunLayout(effectiveAccount, trimmedRunId, options.layout);
+}
+
+/**
+ * 工作台挂载时消费一次性开卷布局意图，并将其绑定到当次 `runId`（要求 `courseId` / `unitId` 上下文匹配，绝不泄漏至其他单元或作业）。
  */
 export function consumeOneTimeLaunchLayoutIntent(options: {
   readonly runId: string;
   readonly accountId?: string | null | undefined;
+  readonly courseId?: string | null | undefined;
+  readonly unitId?: string | null | undefined;
 }): PracticeLayout | null {
   const trimmedRunId = options.runId.trim();
   if (!trimmedRunId) return null;
@@ -225,6 +311,21 @@ export function consumeOneTimeLaunchLayoutIntent(options: {
     effectiveAccount !== null &&
     pending.accountId !== effectiveAccount
   ) {
+    return null;
+  }
+
+  const reqCourseId = normalizeIntentScopeId(options.courseId);
+  const reqUnitId = normalizeIntentScopeId(options.unitId);
+  if (pending.courseId !== undefined && reqCourseId !== pending.courseId) {
+    if (reqCourseId !== undefined) {
+      writePendingLaunchIntent(null);
+    }
+    return null;
+  }
+  if (pending.unitId !== undefined && reqUnitId !== pending.unitId) {
+    if (reqUnitId !== undefined) {
+      writePendingLaunchIntent(null);
+    }
     return null;
   }
 
@@ -353,7 +454,7 @@ function commitStores(
 /** 登录/身份变化时绑定账号并读取该账号的持久化偏好（存储不可用回默认） */
 export function bindPracticePreferenceAccount(accountId: string | null) {
   const prevAccountId = extendedStore.get().accountId;
-  if (prevAccountId !== accountId) {
+  if (prevAccountId !== accountId || accountId === null) {
     clearOneTimeLaunchLayoutIntents();
   }
   if (prevAccountId === accountId) return;

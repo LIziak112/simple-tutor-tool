@@ -106,10 +106,11 @@ export function readStoredAnnotationIndicator(
   nodeId: string,
 ): boolean {
   if (!runId) return false;
-  const liveActive = getNodeActiveAnnotationFlag(runId, nodeId) === true;
+  const activeFlag = getNodeActiveAnnotationFlag(runId, nodeId, localScope);
+  const liveActive = activeFlag === true;
   const hasLiveUnsynced =
-    getNodeActiveAnnotationFlag(runId, nodeId) === undefined &&
-    getAnnotationSyncStatus(runId, nodeId) !== 'synced';
+    activeFlag === undefined &&
+    getAnnotationSyncStatus(runId, nodeId, localScope) !== 'synced';
   if (!localScope) return liveActive || hasLiveUnsynced;
   try {
     const key = questionAnnotationDraftKey(localScope, runId, nodeId);

@@ -6,6 +6,10 @@
  * 指针捕获互斥统一由 `ToolActivationController` 协调。
  */
 import { useSyncExternalStore } from 'react';
+import {
+  getExtendedPracticePreference,
+  subscribeExtendedPracticePreference,
+} from '@/features/practice-prefs/practice-preference-store';
 import type { InkPenColor, InkPenSize } from './engine/ink-engine';
 import { getInkProfileSelection, subscribeInkProfileSelection } from './ink-profile-store';
 
@@ -45,9 +49,21 @@ export const MATERIAL_HIGHLIGHTER_WIDTH = 12;
 const presetByScope = new Map<string, SharedAnnotationBrushPreset>();
 const listeners = new Set<() => void>();
 let seqCounter = 0;
+let inkAccountSwitchEpoch = 0;
 
 function normalizeScopeKey(scopeKey?: string | null): string {
   return scopeKey && scopeKey.trim().length > 0 ? scopeKey.trim() : '__default__';
+}
+
+function resolveActiveBrushOwnerPrefix(): string {
+  const activeProfileId = getInkProfileSelection().profileId?.trim() || null;
+  const practiceAccountId = getExtendedPracticePreference().accountId?.trim() || null;
+  const ownerId = activeProfileId ?? practiceAccountId ?? 'anon';
+  return `${ownerId}#${inkAccountSwitchEpoch}`;
+}
+
+function buildPresetMapKey(scopeKey?: string | null): string {
+  return `${resolveActiveBrushOwnerPrefix()}::${normalizeScopeKey(scopeKey)}`;
 }
 
 function notifyListeners(): void {
@@ -56,29 +72,53 @@ function notifyListeners(): void {
   }
 }
 
-let lastProfileId: string | null = getInkProfileSelection().profileId;
+let currentSelection = getInkProfileSelection();
 subscribeInkProfileSelection(() => {
-  const nextProfileId = getInkProfileSelection().profileId;
-  if (nextProfileId !== lastProfileId) {
-    lastProfileId = nextProfileId;
-    if (nextProfileId === null && presetByScope.size > 0) {
+  const nextSelection = getInkProfileSelection();
+  const nextProfileId = nextSelection.profileId;
+  const currentProfileId = currentSelection.profileId;
+  const reboundDefaultAccount =
+    nextSelection !== currentSelection &&
+    nextProfileId === null &&
+    currentProfileId === null;
+  currentSelection = nextSelection;
+  if (nextProfileId !== currentProfileId || reboundDefaultAccount) {
+    inkAccountSwitchEpoch += 1;
+    if (presetByScope.size > 0) {
       presetByScope.clear();
-      notifyListeners();
     }
+    notifyListeners();
   }
 });
+
+let currentPracticeAccountId = getExtendedPracticePreference().accountId;
+subscribeExtendedPracticePreference(() => {
+  const nextAccountId = getExtendedPracticePreference().accountId;
+  if (nextAccountId !== currentPracticeAccountId) {
+    currentPracticeAccountId = nextAccountId;
+    inkAccountSwitchEpoch += 1;
+    if (presetByScope.size > 0) {
+      presetByScope.clear();
+    }
+    notifyListeners();
+  }
+});
+
+export function getInkAccountSwitchEpoch(): number {
+  return inkAccountSwitchEpoch;
+}
 
 export function getSharedAnnotationBrushPreset(
   scopeKey?: string | null,
 ): SharedAnnotationBrushPreset {
-  return presetByScope.get(normalizeScopeKey(scopeKey)) ?? DEFAULT_BRUSH_PRESET;
+  return presetByScope.get(buildPresetMapKey(scopeKey)) ?? DEFAULT_BRUSH_PRESET;
 }
 
 export function updateSharedAnnotationBrushPreset(
   patch: Partial<Pick<SharedAnnotationBrushPreset, 'tool' | 'color' | 'size'>>,
   scopeKey?: string | null,
 ): SharedAnnotationBrushPreset {
-  const key = normalizeScopeKey(scopeKey);
+  const key = buildPresetMapKey(scopeKey);
   const current = presetByScope.get(key) ?? DEFAULT_BRUSH_PRESET;
   const nextTool = patch.tool ?? current.tool;
   const nextColor = patch.color ?? current.color;
@@ -114,21 +154,24 @@ export function subscribeSharedAnnotationBrushPreset(listener: () => void): () =
 export function useSharedAnnotationBrushPreset(
   scopeKey?: string | null,
 ): SharedAnnotationBrushPreset {
-  const key = normalizeScopeKey(scopeKey);
+  const normalized = normalizeScopeKey(scopeKey);
   return useSyncExternalStore(
     subscribeSharedAnnotationBrushPreset,
-    () => getSharedAnnotationBrushPreset(key),
+    () => getSharedAnnotationBrushPreset(normalized),
     () => DEFAULT_BRUSH_PRESET,
   );
 }
 
 export function resetSharedAnnotationBrushPreset(scopeKey?: string | null): void {
   if (scopeKey !== undefined && scopeKey !== null) {
-    if (presetByScope.delete(normalizeScopeKey(scopeKey))) {
+    if (presetByScope.delete(buildPresetMapKey(scopeKey))) {
       notifyListeners();
     }
     return;
   }
+  inkAccountSwitchEpoch = 0;
+  currentSelection = getInkProfileSelection();
+  currentPracticeAccountId = getExtendedPracticePreference().accountId;
   if (presetByScope.size > 0) {
     presetByScope.clear();
     notifyListeners();

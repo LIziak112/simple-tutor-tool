@@ -2,7 +2,7 @@
  * 题目笔记本历史订正与补充稿只读手写笔迹预览原语（`B-M3`）：
  * - 支持内联 `NoteDoc` / `InkDoc` / 矢量笔画数组的即时只读渲染；
  * - 支持历史 `NoteRecordMeta.currentVersionId` 的按需点开加载（初始挂载零旧版笔记请求）；
- * - 支持 V3 订正演算纸（`GET /api/v3/scratch-drafts/:runId/:nodeId?phase=correction` 及本机保险库兜底）只读回显。
+ * - 支持 V3 订正演算纸（`GET /api/v3/scratch-drafts/:runId/:nodeId?phase=correction` 及账号隔离本机保险库兜底）只读回显。
  */
 import {
   type NoteBackground,
@@ -15,12 +15,21 @@ import { PenLine } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 import { Button } from "@/components/ui/button";
+import { getInkAccountSwitchEpoch } from "@/features/ink/annotation-brush-preset-store";
 import {
   type EvidenceStroke,
   KernelEvidenceCanvas,
 } from "@/features/ink/components/ink-evidence-canvas";
+import { useInkProfileSelection } from "@/features/ink/ink-profile-store";
+import { useExtendedPracticePreference } from "@/features/practice-prefs/practice-preference-store";
+import { useOptionalPortalRuntime } from "@/features/runtime/portal-runtime";
 import { inkDraftVault } from "@/kernel/ink-vault/ink-draft-vault";
-import { correctionPadStorageKey } from "@/kernel/KernelCorrectionWorkspace";
+import {
+  type CorrectionPadScopeInput,
+  correctionPadStorageKey,
+  mergeCorrectionPadNoteDocs,
+  readStoredCorrectionPadRecord,
+} from "@/kernel/KernelCorrectionWorkspace";
 
 export interface ReadableInkPreview {
   readonly width: number;
@@ -45,6 +54,14 @@ const looseStrokeSchema = z.object({
   width: z.number().positive().optional(),
   deleted: z.boolean().optional(),
   points: z.array(loosePointSchema).min(1),
+});
+
+const cloudCorrectionPadReadSchema = z.object({
+  ok: z.literal(true),
+  value: z.object({
+    revision: z.number().int().nonnegative(),
+    document: noteDocSchema.nullable(),
+  }),
 });
 
 function notePaperStyle(height: number, background: NoteBackground) {
@@ -246,9 +263,31 @@ export function HistoricalNoteVersionInkBlock({
 
 export function useRoundCorrectionPadPreview(
   kernelEvidence: NotebookKernelEvidence | null | undefined,
+  scope?: CorrectionPadScopeInput | string | null,
 ): { readonly preview: ReadableInkPreview | null; readonly revision: number } {
   const runId = kernelEvidence?.runId;
   const nodeId = kernelEvidence?.nodeId;
+  const runtime = useOptionalPortalRuntime();
+  const extendedPref = useExtendedPracticePreference();
+  const inkProfileSel = useInkProfileSelection();
+  const inkEpoch = getInkAccountSwitchEpoch();
+
+  const effectiveScope = useMemo<CorrectionPadScopeInput>(() => {
+    if (typeof scope === "string") {
+      return scope.startsWith("[") ? { localScope: scope } : { accountId: scope };
+    }
+    return {
+      localScope: scope?.localScope,
+      namespaceId: scope?.namespaceId,
+      accountId: scope?.accountId ?? runtime?.subject?.id ?? extendedPref.accountId ?? undefined,
+    };
+  }, [extendedPref.accountId, runtime?.subject?.id, scope]);
+
+  const storageScopeKey = useMemo(
+    () => (runId && nodeId ? correctionPadStorageKey(runId, nodeId, effectiveScope) : ""),
+    [effectiveScope, inkEpoch, inkProfileSel.profileId, nodeId, runId],
+  );
+
   const [result, setResult] = useState<{
     readonly key: string;
     readonly preview: ReadableInkPreview | null;
@@ -256,19 +295,14 @@ export function useRoundCorrectionPadPreview(
   }>({ key: "", preview: null, revision: 0 });
 
   useEffect(() => {
-    if (!runId || !nodeId) return;
-    const scopeKey = `${runId}:${nodeId}`;
+    if (!runId || !nodeId || !storageScopeKey) return;
     const ac = new AbortController();
     void (async () => {
-      let localFallback: ReadableInkPreview | null = null;
-      try {
-        const rawLocal = inkDraftVault.readSync(correctionPadStorageKey(runId, nodeId));
-        if (rawLocal) {
-          localFallback = extractNotebookInkPreview(JSON.parse(rawLocal));
-        }
-      } catch {
-        // Ignore malformed local correction draft
-      }
+      await inkDraftVault.ensureHydrated().catch(() => {});
+      if (ac.signal.aborted) return;
+
+      const localRecord = readStoredCorrectionPadRecord(runId, nodeId, effectiveScope);
+      const localFallback = localRecord ? noteDocToPreview(localRecord.document) : null;
 
       try {
         const res = await fetch(
@@ -282,28 +316,58 @@ export function useRoundCorrectionPadPreview(
         if (ac.signal.aborted) return;
         if (!res.ok) {
           if (localFallback) {
-            setResult({ key: scopeKey, preview: localFallback, revision: 0 });
+            setResult({ key: storageScopeKey, preview: localFallback, revision: localRecord?.revision ?? 0 });
           }
           return;
         }
         const json: unknown = await res.json();
         if (ac.signal.aborted) return;
-        const preview = extractNotebookInkPreview(json) ?? localFallback;
+
+        const cloudParsed = cloudCorrectionPadReadSchema.safeParse(json);
+        if (cloudParsed.success) {
+          const { revision, document: cloudDoc } = cloudParsed.data.value;
+          if (cloudDoc !== null) {
+            const effectiveDoc =
+              localRecord?.dirty === true
+                ? mergeCorrectionPadNoteDocs(localRecord.document, cloudDoc)
+                : cloudDoc;
+            setResult({ key: storageScopeKey, preview: noteDocToPreview(effectiveDoc), revision });
+            return;
+          }
+          if (revision > 0) {
+            const preview = localRecord?.dirty === true ? localFallback : null;
+            setResult({ key: storageScopeKey, preview, revision });
+            return;
+          }
+          setResult({ key: storageScopeKey, preview: localFallback, revision: 0 });
+          return;
+        }
+
         const valObj: unknown = typeof json === "object" && json !== null ? Reflect.get(json, "value") : undefined;
         const revRaw: unknown = typeof valObj === "object" && valObj !== null ? Reflect.get(valObj, "revision") : 0;
         const revision = typeof revRaw === "number" && Number.isInteger(revRaw) && revRaw > 0 ? revRaw : 0;
-        setResult({ key: scopeKey, preview, revision });
+        const hasCloudDocObj =
+          typeof valObj === "object" &&
+          valObj !== null &&
+          typeof Reflect.get(valObj, "document") === "object" &&
+          Reflect.get(valObj, "document") !== null;
+        const extracted = extractNotebookInkPreview(json);
+        const preview =
+          extracted ??
+          (revision > 0 || hasCloudDocObj
+            ? (localRecord?.dirty === true ? localFallback : null)
+            : localFallback);
+        setResult({ key: storageScopeKey, preview, revision });
       } catch {
         if (!ac.signal.aborted && localFallback) {
-          setResult({ key: scopeKey, preview: localFallback, revision: 0 });
+          setResult({ key: storageScopeKey, preview: localFallback, revision: localRecord?.revision ?? 0 });
         }
       }
     })();
     return () => ac.abort();
-  }, [nodeId, runId]);
+  }, [effectiveScope, nodeId, runId, storageScopeKey]);
 
-  const currentKey = runId && nodeId ? `${runId}:${nodeId}` : "";
-  if (!currentKey || result.key !== currentKey) {
+  if (!storageScopeKey || result.key !== storageScopeKey) {
     return { preview: null, revision: 0 };
   }
   return { preview: result.preview, revision: result.revision };
