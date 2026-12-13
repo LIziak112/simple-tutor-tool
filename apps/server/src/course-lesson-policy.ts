@@ -35,21 +35,23 @@ export const HOST_LESSON_PRESET_ID = 'host.lesson';
 export const HOST_COURSE_UNIT_BLIND_PRESET_ID = 'host.course_unit_blind';
 export const HOST_COURSE_UNIT_INSTANT_PRESET_ID = 'host.course_unit_instant';
 
-const LESSON_HINT_ASSET_KEYS = [
-  'hint_1',
-  'hint_2',
-  'hint_3',
-  'hint_4',
-  'hint_5',
-  'hint_6',
-  'hint_7',
-  'hint_8',
-  'hint_9',
-  'hint_10',
-] as const;
+export const HOST_PROGRESSIVE_HINT_ASSET_KEYS: readonly string[] = Array.from(
+  { length: 20 },
+  (_, idx) => `hint_${idx + 1}`,
+);
 
-const VALID_LESSON_HINT_RE = /^hint_(?:[1-9]|10)$/;
+const VALID_HOST_HINT_KEY_SET = new Set<string>(HOST_PROGRESSIVE_HINT_ASSET_KEYS);
 const STRICT_HINT_KEY_RE = /^hint_\d+$/;
+
+export function resolveProgressiveHintAssetKeys(
+  explicitKeys: readonly string[] | undefined,
+  fallbackAllWhenUnset: boolean,
+): string[] {
+  if (explicitKeys !== undefined) {
+    return explicitKeys.filter((k) => VALID_HOST_HINT_KEY_SET.has(k));
+  }
+  return fallbackAllWhenUnset ? [...HOST_PROGRESSIVE_HINT_ASSET_KEYS] : [];
+}
 
 export function buildHostLessonPreset(): SpecPreset {
   return {
@@ -57,7 +59,7 @@ export function buildHostLessonPreset(): SpecPreset {
     description: 'Host-owned interactive lesson: pre-submit hints, single-submit per-question lock & immediate feedback',
     lockedPolicyKeys: ['retry', 'reveal', 'feedback', 'rollup'],
     startRunOverridableKeys: ['timing'],
-    maxDisclosableAssetKeys: [...LESSON_HINT_ASSET_KEYS, 'answer', 'solution'],
+    maxDisclosableAssetKeys: [...HOST_PROGRESSIVE_HINT_ASSET_KEYS, 'answer', 'solution'],
     buildPolicies: (opts) => ({
       retry: {
         maxAttempts: 1,
@@ -82,8 +84,9 @@ export function buildHostLessonPreset(): SpecPreset {
           verdictFields: ['outcome', 'score'],
           assetKeys: ['answer', 'solution'],
         },
-        progressiveHintAssetKeys: (opts?.progressiveHintAssetKeys ?? []).filter((k) =>
-          VALID_LESSON_HINT_RE.test(k),
+        progressiveHintAssetKeys: resolveProgressiveHintAssetKeys(
+          opts?.progressiveHintAssetKeys,
+          true,
         ),
       },
       rollup: {
@@ -107,8 +110,10 @@ export function buildHostCourseUnitPreset(perQuestion: boolean): SpecPreset {
     description: 'Host-owned course practice unit with post-release answer/solution and ordering self-review support',
     lockedPolicyKeys: ['retry', 'reveal', 'feedback', 'rollup'],
     startRunOverridableKeys: ['timing'],
-    maxDisclosableAssetKeys: ['answer', 'solution'],
-    buildPolicies: () => ({
+    maxDisclosableAssetKeys: perQuestion
+      ? [...HOST_PROGRESSIVE_HINT_ASSET_KEYS, 'answer', 'solution']
+      : ['answer', 'solution'],
+    buildPolicies: (opts) => ({
       retry: {
         maxAttempts: 1,
         lockOn: ['any_submit'],
@@ -118,8 +123,8 @@ export function buildHostCourseUnitPreset(perQuestion: boolean): SpecPreset {
       },
       reveal: {
         allowWhen: 'never',
-        allowHintBeforeSubmit: false,
-        allowedScaffolds: [],
+        allowHintBeforeSubmit: perQuestion,
+        allowedScaffolds: perQuestion ? ['hint'] : [],
       },
       feedback: {
         mode: perQuestion ? 'immediate_full' : 'manual_release',
@@ -132,6 +137,14 @@ export function buildHostCourseUnitPreset(perQuestion: boolean): SpecPreset {
           verdictFields: ['outcome', 'score'],
           assetKeys: ['answer', 'solution'],
         },
+        ...(perQuestion
+          ? {
+              progressiveHintAssetKeys: resolveProgressiveHintAssetKeys(
+                opts?.progressiveHintAssetKeys,
+                true,
+              ),
+            }
+          : {}),
       },
       rollup: {
         lanePrecedence: ['manual', 'ta', 'auto', 'self'],
@@ -195,10 +208,10 @@ export async function projectPreSubmitHints(
   ) {
     return view;
   }
-  const hasUnattemptedNodeWithoutFeedback = Object.values(view.nodes).some(
-    (nv) => nv.feedback === undefined && (nv.attempts?.length ?? 0) === 0,
+  const hasNodeWithoutFeedback = Object.values(view.nodes).some(
+    (nv) => nv.feedback === undefined,
   );
-  if (!hasUnattemptedNodeWithoutFeedback) return view;
+  if (!hasNodeWithoutFeedback) return view;
 
   if (isBlindFeedbackPolicy(anchor.frozenPolicies)) return view;
 
@@ -218,7 +231,7 @@ export async function projectPreSubmitHints(
 
   for (const node of boot.value.spec.nodes) {
     const nv = view.nodes[node.nodeId];
-    if (!nv || nv.feedback !== undefined || (nv.attempts?.length ?? 0) > 0) continue;
+    if (!nv || nv.feedback !== undefined) continue;
 
     const nodePolicy = mergePolicyBundle(anchor.frozenPolicies, node.policyOverrides);
     if (

@@ -1,13 +1,22 @@
 /**
  * 已交卷/复盘态统一结果汇总面板与补充复盘数据静默拉取 hook：
  * - 总分/正确数、正确率环、待批题数、待自评题数、作答用时及各题型模块得分明细；
- * - 结果筛选切换条（全部 / 错题 / 待批 / 不会 / 已订正）与一键「练习本卷错题（N 题）」。
+ * - 未公布（after_due / 手动公布）态倒计时与回执横幅 + 「立即刷新」同步；
+ * - 结果筛选切换条（全部 / 错题 / 待批 / 未作答 / 不会 / 已订正；公布前仅展示全部 / 未作答安全子集）与一键「练习本卷错题（N 题）」。
  */
 import type { ProjectedView } from '@learning-kernel/core';
 import { type PublicRunSpec, parseQuestionSlotMeta, type RunBootstrapData } from '@ownclass/web-sdk';
 import {
-  type RubricReview, type StudentAttemptContext, type StudentQuestionReviewFact,
-  rubricReviewSchema, rubricSchema, studentAttemptContextSchema, studentQuestionReviewFactsSchema,
+  isGradeableDelivery,
+  type RubricReview,
+  rubricReviewSchema,
+  rubricSchema,
+  selectEffectiveNodeDelivery,
+  type StudentAttemptContext,
+  studentAssignmentListDataSchema,
+  studentAttemptContextSchema,
+  type StudentQuestionReviewFact,
+  studentQuestionReviewFactsSchema,
 } from '@tutor/contract';
 import { BookX, RotateCcw } from 'lucide-react';
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -20,17 +29,53 @@ import { attemptTimeLabel } from '@/features/question-display/attempt-time-label
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
 import { resolveWrongPracticeHref, type WrongPracticeLaunchResult } from '@/features/student/use-wrong-practice-launcher';
 import { classifySettledNodeOutcome, KERNEL_QUESTION_TYPE_LABELS } from './kernel-attempt-formatters.js';
+import { projectedViewPayloadSchema } from './kernel-view-schema.js';
+import { KernelPendingReleaseBanner } from './KernelPendingReleaseBanner.js';
 
 export type AttemptResultFilterKey = 'all' | 'wrong' | 'pending' | 'unsure' | 'corrected';
+export type AttemptResultSummaryFilterKey = AttemptResultFilterKey | 'unanswered';
+export type AttemptResultFilterChangeHandler =
+  | ((next: AttemptResultSummaryFilterKey) => void)
+  | ((next: AttemptResultFilterKey) => void);
 
 const STUDENT_HEADERS = { 'x-portal': 'student' } as const;
 const wrongLaunchResponseSchema = z.object({
   ok: z.literal(true),
   data: z.object({ id: z.string().optional(), attemptId: z.string().optional(), runId: z.string().optional() }),
 });
+const assignmentSessionViewSchema = z.object({
+  ok: z.literal(true),
+  data: z.object({
+    attempt: z
+      .object({
+        view: projectedViewPayloadSchema.optional(),
+      })
+      .nullable()
+      .optional(),
+  }),
+});
 
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+function isPromiseLike(val: unknown): val is PromiseLike<unknown> {
+  return (
+    (typeof val === 'object' || typeof val === 'function') &&
+    val !== null &&
+    typeof Reflect.get(val, 'then') === 'function'
+  );
+}
+
+function invokeFilterChange(
+  handler: AttemptResultFilterChangeHandler,
+  next: AttemptResultSummaryFilterKey,
+): void {
+  if (next === 'unanswered') {
+    Reflect.apply(handler, undefined, [next]);
+    return;
+  }
+  handler(next);
 }
 
 export interface AttemptReviewSupplementalState {
@@ -46,6 +91,10 @@ export interface AttemptReviewSupplementalState {
     correction: { readonly text: string; readonly revision: number; readonly updatedAt: string } | null,
   ) => void;
   readonly updateRubricReview: (nodeId: string, review: RubricReview) => void;
+  readonly dueAt?: string | null | undefined;
+  readonly refreshedView?: ProjectedView | null | undefined;
+  readonly refreshingRelease?: boolean | undefined;
+  readonly refreshRelease?: (() => Promise<void>) | undefined;
 }
 
 export function useAttemptReviewSupplementalData({
@@ -57,8 +106,15 @@ export function useAttemptReviewSupplementalData({
   readonly enabled: boolean;
 }): AttemptReviewSupplementalState {
   const [contextMeta, setContextMeta] = useState<StudentAttemptContext | null>(null);
+  const [dueAt, setDueAt] = useState<string | null>(null);
+  const [refreshedView, setRefreshedView] = useState<ProjectedView | null>(null);
+  const [refreshingRelease, setRefreshingRelease] = useState(false);
+  const [refreshSeq, setRefreshSeq] = useState(0);
   const [reviewFactByNodeId, setReviewFactByNodeId] = useState<ReadonlyMap<string, StudentQuestionReviewFact>>(() => new Map());
   const [rubricByNodeId, setRubricByNodeId] = useState<ReadonlyMap<string, RubricReview>>(() => new Map());
+  const contextMetaRef = useRef<StudentAttemptContext | null>(null);
+  contextMetaRef.current = contextMeta;
+  const refreshInFlightRef = useRef(false);
   const questionKeysStateRef = useRef<{
     scope: string | null;
     settledMap: ReadonlyMap<string, string>;
@@ -75,8 +131,13 @@ export function useAttemptReviewSupplementalData({
 
   useEffect(() => {
     setContextMeta(null);
+    setDueAt(null);
+    setRefreshedView(null);
     setReviewFactByNodeId(new Map());
     setRubricByNodeId(new Map());
+  }, [attemptId, baseUrl, enabled]);
+
+  useEffect(() => {
     if (!enabled || !attemptId) {
       questionKeysStateRef.current = { scope: null, settledMap: new Map(), inFlight: null };
       return;
@@ -95,6 +156,22 @@ export function useAttemptReviewSupplementalData({
             const ctx = parsed.data.data;
             for (const qf of ctx.questionFacts ?? []) { if (qf.questionKey) keys.set(qf.nodeId, qf.questionKey); }
             setContextMeta(ctx);
+            if (ctx.sourceType === 'assignment' && ctx.assignmentId && !ctx.answersReleased) {
+              try {
+                const listRes = await fetch(`${baseUrl}/api/student/assignments`, {
+                  credentials: 'include',
+                  headers: STUDENT_HEADERS,
+                  signal: ac.signal,
+                });
+                if (!ac.signal.aborted && listRes.ok) {
+                  const listParsed = z.object({ ok: z.literal(true), data: studentAssignmentListDataSchema }).safeParse(await listRes.json());
+                  if (!ac.signal.aborted && listParsed.success) {
+                    const matched = listParsed.data.data.assignments.find((a) => a.id === ctx.assignmentId);
+                    setDueAt(matched?.dueAt ?? null);
+                  }
+                }
+              } catch { /* 静默降级 */ }
+            }
             if (keys.size > 0) {
               setReviewFactByNodeId((prev) => {
                 let changed = false;
@@ -174,7 +251,34 @@ export function useAttemptReviewSupplementalData({
       })();
     }
     return () => ac.abort();
-  }, [attemptId, baseUrl, enabled, hasAnyRubricItem]);
+  }, [attemptId, baseUrl, enabled, hasAnyRubricItem, refreshSeq]);
+
+  const refreshRelease = useCallback(async (): Promise<void> => {
+    if (!enabled || !attemptId || refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    setRefreshingRelease(true);
+    try {
+      const assignmentId = contextMetaRef.current?.assignmentId;
+      if (contextMetaRef.current?.sourceType === 'assignment' && assignmentId) {
+        const sessionRes = await fetch(
+          `${baseUrl}/api/student/assignments/${encodeURIComponent(assignmentId)}/session`,
+          { credentials: 'include', headers: STUDENT_HEADERS },
+        );
+        if (sessionRes.ok) {
+          const parsed = assignmentSessionViewSchema.safeParse(await sessionRes.json());
+          if (parsed.success && parsed.data.data.attempt?.view) {
+            setRefreshedView(parsed.data.data.attempt.view);
+          }
+        }
+      }
+      setRefreshSeq((prev) => prev + 1);
+    } catch {
+      // 刷新异常时保持当前只读等待态，允许学生稍后手动重试
+    } finally {
+      refreshInFlightRef.current = false;
+      setRefreshingRelease(false);
+    }
+  }, [attemptId, baseUrl, enabled]);
 
   const resolveQuestionKeys = useCallback(async (): Promise<ReadonlyMap<string, string>> => {
     const expectedScope = enabled && attemptId ? `${baseUrl}::${attemptId}` : null;
@@ -223,6 +327,7 @@ export function useAttemptReviewSupplementalData({
   return {
     contextMeta, reviewFactByNodeId, questionKeyByNodeId, rubricByNodeId,
     correctedNodeIds, unsureFromFacts, resolveQuestionKeys, updateCorrectionNote, updateRubricReview,
+    dueAt, refreshedView, refreshingRelease, refreshRelease,
   };
 }
 
@@ -231,10 +336,13 @@ export interface KernelAttemptResultSummaryProps {
   readonly publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>;
   readonly view: ProjectedView;
   readonly supplemental: AttemptReviewSupplementalState;
-  readonly activeFilter: AttemptResultFilterKey;
-  readonly onFilterChange: (next: AttemptResultFilterKey) => void;
+  readonly activeFilter: AttemptResultSummaryFilterKey;
+  readonly onFilterChange: AttemptResultFilterChangeHandler;
   readonly headerTitle?: string | undefined;
   readonly startedAt?: string | undefined;
+  readonly dueAt?: string | null | undefined;
+  readonly submittedAt?: string | null | undefined;
+  readonly onRefreshRelease?: (() => void | Promise<void>) | undefined;
   readonly baseUrl?: string | undefined;
   readonly onRedoAttempt?: (() => void) | undefined;
   readonly redoLabel?: string | undefined;
@@ -264,14 +372,40 @@ export function KernelAttemptResultSummary(props: KernelAttemptResultSummaryProp
 }
 
 function ResultSummaryBody({
-  spec, publicItems, view, supplemental, activeFilter, onFilterChange,
-  headerTitle, baseUrl = '', onRedoAttempt, redoLabel = '再做一次', pathname, onNavigate,
+  spec, publicItems, view: propView, supplemental, activeFilter, onFilterChange,
+  headerTitle, dueAt, submittedAt, onRefreshRelease, baseUrl = '', onRedoAttempt, redoLabel = '再做一次', pathname, onNavigate,
 }: KernelAttemptResultSummaryProps & { readonly pathname: string; readonly onNavigate: (to: string) => void }) {
+  const view = supplemental.refreshedView ?? propView;
   const runtime = useOptionalPortalRuntime();
   const [practiceBusy, setPracticeBusy] = useState(false);
   const [practiceError, setPracticeError] = useState<string | null>(null);
+  const [localRefreshing, setLocalRefreshing] = useState(false);
+  const refreshBusyRef = useRef(false);
   const latestSupplementalRef = useRef(supplemental);
   latestSupplementalRef.current = supplemental;
+
+  const handleRefreshRelease = useCallback((): void | Promise<void> => {
+    if (refreshBusyRef.current) return;
+    const suppRefresh = latestSupplementalRef.current.refreshRelease;
+    const tasks: PromiseLike<unknown>[] = [];
+    if (onRefreshRelease) {
+      const maybe = onRefreshRelease();
+      if (isPromiseLike(maybe)) tasks.push(maybe);
+    }
+    if (suppRefresh) {
+      tasks.push(suppRefresh());
+    }
+    if (tasks.length === 0) return;
+
+    refreshBusyRef.current = true;
+    setLocalRefreshing(true);
+    return Promise.all(tasks)
+      .then(() => undefined)
+      .finally(() => {
+        refreshBusyRef.current = false;
+        setLocalRefreshing(false);
+      });
+  }, [onRefreshRelease]);
 
   const contextQuestionKeyByNodeId = useMemo(() => {
     const map = new Map<string, string>();
@@ -317,6 +451,7 @@ function ResultSummaryBody({
       const bucket = byType.get(typeLabel)!;
       bucket.total += 1;
 
+      const hasGradeableAnswer = isGradeableDelivery(selectEffectiveNodeDelivery(nv));
       const isBlindNode = summaryReleased && !breakdownReleased && nv?.feedback === undefined;
       const settledKind = classifySettledNodeOutcome({
         nodeView: nv,
@@ -339,7 +474,7 @@ function ResultSummaryBody({
         bucket.pending += 1;
       } else if (settledKind === 'pending_self_review') {
         pendingSelfCount += 1;
-      } else if (settledKind === 'unanswered') {
+      } else if (settledKind === 'unanswered' || (!breakdownReleased && !hasGradeableAnswer)) {
         unansweredCount += 1;
       }
 
@@ -354,7 +489,7 @@ function ResultSummaryBody({
       if (breakdownReleased && supplemental.contextMeta.resultCounts.wrongCount !== undefined) {
         wrongCount = supplemental.contextMeta.resultCounts.wrongCount;
       }
-      if (breakdownReleased && supplemental.contextMeta.resultCounts.unansweredCount !== undefined) {
+      if (supplemental.contextMeta.resultCounts.unansweredCount !== undefined) {
         unansweredCount = supplemental.contextMeta.resultCounts.unansweredCount;
       }
     } else if (view.summary && correctCount === 0 && view.summary.numerator > 0) {
@@ -428,13 +563,26 @@ function ResultSummaryBody({
     }
   }
 
-  const filterTabs: readonly { readonly key: AttemptResultFilterKey; readonly label: string; readonly count: number }[] = [
-    { key: 'all', label: '全部', count: stats.totalCount },
-    { key: 'wrong', label: '错题', count: stats.wrongCount },
-    { key: 'pending', label: '待批', count: stats.pendingCount },
-    { key: 'unsure', label: '不会', count: supplemental.unsureFromFacts.size },
-    { key: 'corrected', label: '已订正', count: supplemental.correctedNodeIds.size },
-  ];
+  // B-D9：公布前严禁暴露「错题」「待批」等判分标签，仅开放零泄露的「全部 / 未作答」安全子集
+  const filterTabs: readonly { readonly key: AttemptResultSummaryFilterKey; readonly label: string; readonly count: number }[] =
+    stats.breakdownReleased
+      ? [
+          { key: 'all', label: '全部', count: stats.totalCount },
+          { key: 'wrong', label: '错题', count: stats.wrongCount },
+          { key: 'pending', label: '待批', count: stats.pendingCount },
+          { key: 'unanswered', label: '未作答', count: stats.unansweredCount },
+          { key: 'unsure', label: '不会', count: supplemental.unsureFromFacts.size },
+          { key: 'corrected', label: '已订正', count: supplemental.correctedNodeIds.size },
+        ]
+      : [
+          { key: 'all', label: '全部', count: stats.totalCount },
+          { key: 'unanswered', label: '未作答', count: stats.unansweredCount },
+        ];
+
+  const resolvedDueAt = dueAt !== undefined ? dueAt : supplemental.dueAt;
+  const resolvedSubmittedAt =
+    submittedAt !== undefined ? submittedAt : supplemental.contextMeta?.submittedAt;
+  const isRefreshingRelease = localRefreshing || Boolean(supplemental.refreshingRelease);
 
   const ringRadius = 28;
   const ringCircumference = 2 * Math.PI * ringRadius;
@@ -467,7 +615,7 @@ function ResultSummaryBody({
             <p className="text-xs text-muted-foreground tabular-nums">
               作答用时：{timeDisplay}
               {stats.breakdownReleased && stats.wrongCount > 0 ? ` · 本卷错题 ${stats.wrongCount} 题` : ''}
-              {stats.breakdownReleased && stats.unansweredCount > 0 ? ` · 未作答 ${stats.unansweredCount} 题` : ''}
+              {stats.unansweredCount > 0 ? ` · 未作答 ${stats.unansweredCount} 题` : ''}
             </p>
           </div>
         </div>
@@ -485,6 +633,18 @@ function ResultSummaryBody({
           ) : null}
         </div>
       </div>
+
+      {!stats.summaryReleased ? (
+        <KernelPendingReleaseBanner
+          dueAt={resolvedDueAt}
+          submittedAt={resolvedSubmittedAt}
+          attemptNo={supplemental.contextMeta?.attemptNo}
+          attemptId={supplemental.contextMeta?.attemptId}
+          refreshing={isRefreshingRelease}
+          onRefresh={handleRefreshRelease}
+        />
+      ) : null}
+
       {practiceError ? <p role="alert" className="text-xs text-destructive">{practiceError}</p> : null}
       {stats.breakdownReleased && stats.breakdownRows.length > 0 ? (
         <div className="overflow-x-auto rounded-lg border border-[var(--border-hairline)]">
@@ -512,12 +672,12 @@ function ResultSummaryBody({
           </table>
         </div>
       ) : null}
-      {stats.breakdownReleased ? (
+      {stats.totalCount > 0 ? (
         <div role="group" aria-label="交卷结果筛选" className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-hairline)] pt-3">
           {filterTabs.map((tab) => {
             const selected = activeFilter === tab.key;
             return (
-              <button key={tab.key} type="button" aria-pressed={selected} onClick={() => onFilterChange(tab.key)}
+              <button key={tab.key} type="button" aria-pressed={selected} onClick={() => invokeFilterChange(onFilterChange, tab.key)}
                 className={`inline-flex min-h-11 items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-medium tabular-nums transition-colors ${selected ? 'border-primary bg-[var(--surface-selected)] font-semibold text-foreground' : 'border-[var(--border-hairline)] bg-[var(--surface-subtle)]/55 text-muted-foreground hover:bg-card hover:text-foreground'}`}>
                 <span>{tab.label}</span><span className="text-[11px] opacity-80">({tab.count})</span>
               </button>

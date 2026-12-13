@@ -1,18 +1,28 @@
 /**
  * 讲练一体（kind: lesson）混合章节与嵌题大纲导航框：
  * - 提取 ownclass.lecture 节点标题、Markdown 二三级标题与随堂嵌题条目；
- * - 封装 StudentReadingOutlineFrame 的桌面端左侧吸顶常驻大纲 + 窄屏顶部「展开目录」弹层；
- * - 点击平滑滚动至对应章节或嵌题，并按 runId 自动记忆阅读滚动位置。
+ * - 桌面端左侧吸顶常驻/可收起大纲侧栏（>=44x44px 触控安全区）+ 窄屏顶部「展开目录」弹层；
+ * - 按账号与学习单元在 localStorage 持久化章节/题目锚点 ID + 视口相对偏移，支持跨刷新恢复与用户交互即时中断；
  * - 受保护手写祖先容器：严禁引入任何位移缩放滤镜或布局隔离类。
  */
 import type { RunId } from '@learning-kernel/core';
 import { type PublicRunSpec, parseQuestionSlotMeta, type RunBootstrapData } from '@ownclass/web-sdk';
+import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { extractOutline, type OutlineItem } from '@/features/markdown/outline';
 import {
   scrollToHeadingAt,
   useLectureSectionFocus,
 } from '@/features/markdown/use-lecture-section-focus';
+import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
+import {
+  buildLessonReadingStorageKey,
+  type LessonReadingPositionScope,
+  type LessonReadingPositionSnapshot,
+  loadLessonReadingPosition,
+  normalizeReadingScopePart,
+  writeLessonReadingPosition,
+} from '@/features/student/lesson-reading-position-store';
 import {
   ReadingOutlineDesktopSidebar,
   ReadingOutlineMobileDialog,
@@ -28,41 +38,143 @@ import {
 
 type PublicItem = RunBootstrapData['publicItems'][number];
 
-const LESSON_SCROLL_STORAGE_PREFIX = 'ownclass:lesson-scroll:v1:';
-const lessonScrollMemory = new Map<string, number>();
+const ANCHOR_VIEWPORT_LINE_PX = 120;
+const RESTORE_SETTLE_WINDOW_MS = 360;
+const SCROLL_CANCEL_KEYS = new Set([
+  'ArrowUp',
+  'ArrowDown',
+  'PageUp',
+  'PageDown',
+  'Home',
+  'End',
+  ' ',
+  'Spacebar',
+]);
 
 /** 与 extractLessonMixedOutline 文档顺序严格 1:1 对应的 DOM 目标选择器 */
 export const LESSON_OUTLINE_TARGET_SELECTOR =
   '[data-block-kind="ownclass.lecture"] > h2, [data-lesson-md] .rich-markdown h2, [data-lesson-md] .rich-markdown h3, [data-question-id]';
 
-export function rememberLessonScrollPosition(runId: string, scrollTop: number): void {
-  if (!runId || !Number.isFinite(scrollTop) || scrollTop < 0) return;
-  const rounded = Math.round(scrollTop);
-  lessonScrollMemory.set(runId, rounded);
-  if (typeof window === 'undefined') return;
-  try {
-    window.sessionStorage.setItem(`${LESSON_SCROLL_STORAGE_PREFIX}${runId}`, String(rounded));
-  } catch {
-    // 忽略受限存储环境异常
-  }
-}
-
-export function readLessonScrollPosition(runId: string): number {
-  if (!runId) return 0;
-  const inMem = lessonScrollMemory.get(runId);
-  if (inMem !== undefined) return inMem;
-  if (typeof window === 'undefined') return 0;
-  try {
-    const raw = window.sessionStorage.getItem(`${LESSON_SCROLL_STORAGE_PREFIX}${runId}`);
-    const parsed = raw !== null ? Number(raw) : 0;
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-  } catch {
-    return 0;
-  }
-}
-
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+export function rememberLessonScrollPosition(
+  runId: string,
+  scrollTop: number,
+  scope?: LessonReadingPositionScope,
+): void {
+  if (!runId || !Number.isFinite(scrollTop) || scrollTop < 0) return;
+  const key = buildLessonReadingStorageKey(
+    { accountId: scope?.accountId, unitId: scope?.unitId ?? runId },
+    runId,
+  );
+  writeLessonReadingPosition(key, {
+    anchorId: null,
+    questionId: null,
+    offsetPx: 0,
+    scrollTop: Math.round(scrollTop),
+    updatedAt: Date.now(),
+  });
+}
+
+export function readLessonScrollPosition(
+  runId: string,
+  scope?: LessonReadingPositionScope,
+): number {
+  if (!runId) return 0;
+  const key = buildLessonReadingStorageKey(
+    { accountId: scope?.accountId, unitId: scope?.unitId ?? runId },
+    runId,
+  );
+  return loadLessonReadingPosition(key)?.scrollTop ?? 0;
+}
+
+function captureCurrentLessonReadingSnapshot(
+  items: readonly OutlineItem[],
+): LessonReadingPositionSnapshot {
+  const scrollTop = typeof window !== 'undefined' && Number.isFinite(window.scrollY)
+    ? Math.max(0, Math.round(window.scrollY))
+    : 0;
+  if (typeof document === 'undefined') {
+    return { anchorId: null, questionId: null, offsetPx: 0, scrollTop, updatedAt: Date.now() };
+  }
+  const targets = Array.from(document.querySelectorAll<HTMLElement>(LESSON_OUTLINE_TARGET_SELECTOR));
+  if (targets.length === 0) {
+    return { anchorId: null, questionId: null, offsetPx: 0, scrollTop, updatedAt: Date.now() };
+  }
+  let bestIdx = 0;
+  for (let i = 0; i < targets.length; i += 1) {
+    const rect = targets[i]!.getBoundingClientRect();
+    if (rect.top <= ANCHOR_VIEWPORT_LINE_PX) {
+      bestIdx = i;
+    } else {
+      break;
+    }
+  }
+  const target = targets[bestIdx]!;
+  const rect = target.getBoundingClientRect();
+  const questionId = normalizeReadingScopePart(target.getAttribute('data-question-id'));
+  const outlineId = items[bestIdx]?.id ?? null;
+  const domId = normalizeReadingScopePart(target.id);
+  const anchorId =
+    outlineId ??
+    (questionId ? `q:${questionId}` : domId ? `h:${domId}` : `idx:${bestIdx}`);
+  return {
+    anchorId,
+    questionId,
+    offsetPx: Math.round(rect.top),
+    scrollTop,
+    updatedAt: Date.now(),
+  };
+}
+
+function resolveSnapshotTargetScrollTop(
+  snapshot: LessonReadingPositionSnapshot,
+  items: readonly OutlineItem[],
+): number {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return snapshot.scrollTop;
+  }
+  const targets = Array.from(document.querySelectorAll<HTMLElement>(LESSON_OUTLINE_TARGET_SELECTOR));
+  let matched: HTMLElement | undefined;
+
+  if (snapshot.anchorId && targets.length > 0) {
+    const outlineIdx = items.findIndex((it) => it.id === snapshot.anchorId);
+    if (outlineIdx >= 0 && targets[outlineIdx]) {
+      matched = targets[outlineIdx];
+    }
+  }
+  if (!matched && (snapshot.questionId || snapshot.anchorId?.startsWith('q:'))) {
+    const qid = snapshot.questionId ?? snapshot.anchorId?.slice(2);
+    if (qid) {
+      matched = targets.find((el) => el.getAttribute('data-question-id') === qid);
+    }
+  }
+  if (!matched && snapshot.anchorId?.startsWith('q-')) {
+    const nodeSuffix = snapshot.anchorId.slice(2);
+    matched = targets.find((el) => el.getAttribute('data-question-id') === nodeSuffix);
+  }
+  if (!matched && snapshot.anchorId?.startsWith('h:')) {
+    const headingId = snapshot.anchorId.slice(2);
+    matched = targets.find((el) => el.id === headingId);
+  }
+  if (!matched && snapshot.anchorId?.startsWith('idx:')) {
+    const parsedIdx = Number(snapshot.anchorId.slice(4));
+    if (Number.isInteger(parsedIdx) && parsedIdx >= 0 && targets[parsedIdx]) {
+      matched = targets[parsedIdx];
+    }
+  }
+
+  if (matched) {
+    const rect = matched.getBoundingClientRect();
+    const hasLayoutMetrics = rect.top !== 0 || rect.height !== 0 || snapshot.offsetPx !== 0;
+    if (hasLayoutMetrics) {
+      const currentScroll = Number.isFinite(window.scrollY) ? window.scrollY : 0;
+      return Math.max(0, Math.round(currentScroll + rect.top - snapshot.offsetPx));
+    }
+  }
+  return Math.max(0, Math.round(snapshot.scrollTop));
 }
 
 function appendLectureSliceOutline(
@@ -186,6 +298,8 @@ export interface KernelLessonOutlineFrameProps {
   readonly runId: RunId;
   readonly spec: PublicRunSpec;
   readonly publicItems: ReadonlyMap<string, PublicItem>;
+  readonly accountId?: string | null | undefined;
+  readonly unitId?: string | null | undefined;
   readonly children: ReactNode;
 }
 
@@ -193,26 +307,45 @@ export function KernelLessonOutlineFrame({
   runId,
   spec,
   publicItems,
+  accountId,
+  unitId,
   children,
 }: KernelLessonOutlineFrameProps) {
   const baseId = useId();
   const desktopControlsId = `${baseId}-lesson-outline-desktop`;
   const mobileControlsId = `${baseId}-lesson-outline-mobile`;
+  const runtime = useOptionalPortalRuntime();
   const isDesktop = useDesktopOutlineBreakpoint();
 
   const [desktopOpen, setDesktopOpen] = useState(true);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [currentIndex, setCurrentIndex] = useState<number | null>(0);
+  const frameRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const pendingHeadingRef = useRef<number | null>(null);
+  const cancelAutoRestoreRef = useRef<(() => void) | null>(null);
 
   const items = useMemo(
     () => extractLessonMixedOutline(spec, publicItems),
     [publicItems, spec],
   );
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
   const contentKey = useMemo(
     () => `${runId}:${items.map((it) => it.id).join('|')}`,
     [items, runId],
+  );
+
+  const resolvedAccountId = accountId ?? runtime?.subject?.id ?? 'anonymous';
+  const resolvedUnitId = unitId ?? (spec.specId || runId);
+  const primaryStorageKey = useMemo(
+    () => buildLessonReadingStorageKey({ accountId: resolvedAccountId, unitId: resolvedUnitId }, runId),
+    [resolvedAccountId, resolvedUnitId, runId],
+  );
+  const legacyRunStorageKey = useMemo(
+    () => buildLessonReadingStorageKey({ accountId: 'anonymous', unitId: runId }, runId),
+    [runId],
   );
 
   useLectureSectionFocus({
@@ -224,24 +357,126 @@ export function KernelLessonOutlineFrame({
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const savedTop = readLessonScrollPosition(runId);
-    if (savedTop > 0) {
-      requestAnimationFrame(() => {
-        window.scrollTo({ top: savedTop, behavior: 'instant' });
-      });
-    }
-    const sub = blockHostViewportScheduler.subscribe(() => {
-      rememberLessonScrollPosition(runId, window.scrollY);
-    });
-    return () => sub.unsubscribe();
-  }, [runId]);
+    const saved =
+      loadLessonReadingPosition(primaryStorageKey) ??
+      (legacyRunStorageKey !== primaryStorageKey
+        ? loadLessonReadingPosition(legacyRunStorageKey)
+        : null);
 
-  const navigateDesktop = useCallback((index: number) => {
-    setCurrentIndex(index);
-    scrollToHeadingAt(LESSON_OUTLINE_TARGET_SELECTOR, index);
-  }, []);
+    let restoring = Boolean(saved && (saved.anchorId !== null || saved.scrollTop > 0));
+    let cancelled = false;
+    let raf1: number | null = null;
+    let raf2: number | null = null;
+    let settleTimer: number | null = null;
+    let resizeObserver: ResizeObserver | null = null;
+
+    const cleanupRestoreHooks = () => {
+      if (raf1 !== null) {
+        cancelAnimationFrame(raf1);
+        raf1 = null;
+      }
+      if (raf2 !== null) {
+        cancelAnimationFrame(raf2);
+        raf2 = null;
+      }
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        resizeObserver = null;
+      }
+      window.removeEventListener('wheel', cancelOnUserActivity);
+      window.removeEventListener('touchstart', cancelOnUserActivity);
+      window.removeEventListener('pointerdown', cancelOnUserActivity);
+      window.removeEventListener('keydown', cancelOnKeyDown);
+    };
+
+    const cancelAutoRestore = () => {
+      if (cancelled) return;
+      cancelled = true;
+      restoring = false;
+      cleanupRestoreHooks();
+    };
+    cancelAutoRestoreRef.current = cancelAutoRestore;
+
+    function cancelOnUserActivity() {
+      cancelAutoRestore();
+    }
+
+    function cancelOnKeyDown(event: KeyboardEvent) {
+      if (SCROLL_CANCEL_KEYS.has(event.key)) {
+        cancelAutoRestore();
+      }
+    }
+
+    const applySavedPosition = () => {
+      if (!saved || cancelled || !restoring) return;
+      const targetTop = resolveSnapshotTargetScrollTop(saved, itemsRef.current);
+      window.scrollTo({ top: targetTop, behavior: 'instant' });
+    };
+
+    if (restoring && saved) {
+      window.addEventListener('wheel', cancelOnUserActivity, { passive: true });
+      window.addEventListener('touchstart', cancelOnUserActivity, { passive: true });
+      window.addEventListener('pointerdown', cancelOnUserActivity, { passive: true });
+      window.addEventListener('keydown', cancelOnKeyDown);
+
+      raf1 = requestAnimationFrame(() => {
+        raf1 = null;
+        applySavedPosition();
+        if (!cancelled && restoring) {
+          raf2 = requestAnimationFrame(() => {
+            raf2 = null;
+            applySavedPosition();
+          });
+        }
+      });
+
+      if (typeof ResizeObserver === 'function' && frameRef.current) {
+        resizeObserver = new ResizeObserver(() => {
+          applySavedPosition();
+        });
+        resizeObserver.observe(frameRef.current);
+      }
+
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        applySavedPosition();
+        restoring = false;
+        cleanupRestoreHooks();
+      }, RESTORE_SETTLE_WINDOW_MS);
+    }
+
+    const persistCurrentPosition = () => {
+      if (restoring) return;
+      const snapshot = captureCurrentLessonReadingSnapshot(itemsRef.current);
+      writeLessonReadingPosition(primaryStorageKey, snapshot);
+    };
+
+    const sub = blockHostViewportScheduler.subscribe(persistCurrentPosition);
+
+    return () => {
+      cancelAutoRestoreRef.current = null;
+      cleanupRestoreHooks();
+      sub.unsubscribe();
+    };
+  }, [legacyRunStorageKey, primaryStorageKey]);
+
+  const navigateDesktop = useCallback(
+    (index: number) => {
+      cancelAutoRestoreRef.current?.();
+      setCurrentIndex(index);
+      scrollToHeadingAt(LESSON_OUTLINE_TARGET_SELECTOR, index);
+      const snapshot = captureCurrentLessonReadingSnapshot(itemsRef.current);
+      writeLessonReadingPosition(primaryStorageKey, snapshot);
+    },
+    [primaryStorageKey],
+  );
 
   const navigateMobile = useCallback((index: number) => {
+    cancelAutoRestoreRef.current?.();
     setCurrentIndex(index);
     pendingHeadingRef.current = index;
     setMobileOpen(false);
@@ -252,12 +487,12 @@ export function KernelLessonOutlineFrame({
   }
 
   return (
-    <div data-slot="kernel-lesson-outline-frame" className="space-y-3">
-      {!isDesktop || !desktopOpen ? (
+    <div ref={frameRef} data-slot="kernel-lesson-outline-frame" className="space-y-3">
+      {!isDesktop ? (
         <div className="flex w-full items-center gap-2 px-1 lg:hidden">
           <ReadingOutlineTrigger
             hasItems={items.length > 0}
-            isDesktop={isDesktop}
+            isDesktop={false}
             desktopOpen={desktopOpen}
             mobileOpen={mobileOpen}
             desktopControlsId={desktopControlsId}
@@ -285,19 +520,47 @@ export function KernelLessonOutlineFrame({
       />
 
       <div className="flex w-full items-start gap-5">
-        {desktopOpen ? (
-          <aside className="hidden shrink-0 lg:block">
+        <aside
+          aria-label="讲练目录栏"
+          data-slot="lesson-outline-desktop-aside"
+          data-open={desktopOpen ? 'true' : 'false'}
+          className="hidden shrink-0 lg:sticky lg:top-20 lg:flex lg:flex-col lg:gap-2 lg:self-start"
+        >
+          {isDesktop ? (
+            <button
+              type="button"
+              data-slot="lesson-outline-desktop-toggle"
+              aria-expanded={desktopOpen}
+              aria-controls={desktopControlsId}
+              aria-label={desktopOpen ? '收起目录' : '展开目录'}
+              title={desktopOpen ? '收起目录' : '展开目录'}
+              onClick={() => setDesktopOpen((prev) => !prev)}
+              className={`inline-flex min-h-11 min-w-11 items-center gap-2 rounded-xl border border-[var(--border-control)] bg-card px-3 text-sm font-medium text-foreground shadow-2xs transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring pointer-coarse:min-h-11 pointer-coarse:min-w-11 ${desktopOpen ? 'w-64 justify-between' : 'justify-center'}`}
+            >
+              <span className="inline-flex items-center gap-2">
+                {desktopOpen ? (
+                  <PanelLeftClose aria-hidden className="size-4 text-muted-foreground" />
+                ) : (
+                  <PanelLeftOpen aria-hidden className="size-4 text-muted-foreground" />
+                )}
+                <span>{desktopOpen ? '收起目录' : '展开目录'}</span>
+              </span>
+            </button>
+          ) : null}
+          {desktopOpen ? (
             <ReadingOutlineDesktopSidebar
               id={desktopControlsId}
               title="讲练目录"
               asNav
+              stickyClassName=""
+              scrollMaxHeightClassName="max-h-[calc(100dvh-11.5rem)]"
               items={items}
               contentKey={contentKey}
               currentIndex={currentIndex}
               onNavigate={navigateDesktop}
             />
-          </aside>
-        ) : null}
+          ) : null}
+        </aside>
         <div className="min-w-0 flex-1">{children}</div>
       </div>
     </div>
