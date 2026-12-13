@@ -15,18 +15,15 @@ import { PenLine } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 import { Button } from "@/components/ui/button";
-import { getInkAccountSwitchEpoch } from "@/features/ink/annotation-brush-preset-store";
 import {
   type EvidenceStroke,
   KernelEvidenceCanvas,
 } from "@/features/ink/components/ink-evidence-canvas";
-import { useInkProfileSelection } from "@/features/ink/ink-profile-store";
 import { useExtendedPracticePreference } from "@/features/practice-prefs/practice-preference-store";
 import { useOptionalPortalRuntime } from "@/features/runtime/portal-runtime";
 import { inkDraftVault } from "@/kernel/ink-vault/ink-draft-vault";
 import {
   type CorrectionPadScopeInput,
-  correctionPadStorageKey,
   mergeCorrectionPadNoteDocs,
   readStoredCorrectionPadRecord,
 } from "@/kernel/KernelCorrectionWorkspace";
@@ -269,8 +266,6 @@ export function useRoundCorrectionPadPreview(
   const nodeId = kernelEvidence?.nodeId;
   const runtime = useOptionalPortalRuntime();
   const extendedPref = useExtendedPracticePreference();
-  const inkProfileSel = useInkProfileSelection();
-  const inkEpoch = getInkAccountSwitchEpoch();
 
   const effectiveScope = useMemo<CorrectionPadScopeInput>(() => {
     if (typeof scope === "string") {
@@ -284,8 +279,17 @@ export function useRoundCorrectionPadPreview(
   }, [extendedPref.accountId, runtime?.subject?.id, scope]);
 
   const storageScopeKey = useMemo(
-    () => (runId && nodeId ? correctionPadStorageKey(runId, nodeId, effectiveScope) : ""),
-    [effectiveScope, inkEpoch, inkProfileSel.profileId, nodeId, runId],
+    () =>
+      runId && nodeId
+        ? JSON.stringify([
+            effectiveScope.localScope ?? "",
+            effectiveScope.namespaceId ?? "",
+            effectiveScope.accountId ?? "",
+            runId,
+            nodeId,
+          ])
+        : "",
+    [effectiveScope, nodeId, runId],
   );
 
   const [result, setResult] = useState<{

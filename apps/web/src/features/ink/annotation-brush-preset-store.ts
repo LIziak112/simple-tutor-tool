@@ -11,7 +11,11 @@ import {
   subscribeExtendedPracticePreference,
 } from '@/features/practice-prefs/practice-preference-store';
 import type { InkPenColor, InkPenSize } from './engine/ink-engine';
-import { getInkProfileSelection, subscribeInkProfileSelection } from './ink-profile-store';
+import {
+  getInkProfileAccount,
+  getInkProfileSelection,
+  subscribeInkProfileSelection,
+} from './ink-profile-store';
 
 export type SharedAnnotationTool = 'pen' | 'highlighter' | 'eraser';
 
@@ -55,10 +59,16 @@ function normalizeScopeKey(scopeKey?: string | null): string {
   return scopeKey && scopeKey.trim().length > 0 ? scopeKey.trim() : '__default__';
 }
 
+function readBoundInkAccountKey(): string | null {
+  const acct = getInkProfileAccount();
+  return acct ? `${acct.role}:${acct.id}` : null;
+}
+
 function resolveActiveBrushOwnerPrefix(): string {
+  const boundAccountKey = readBoundInkAccountKey();
   const activeProfileId = getInkProfileSelection().profileId?.trim() || null;
   const practiceAccountId = getExtendedPracticePreference().accountId?.trim() || null;
-  const ownerId = activeProfileId ?? practiceAccountId ?? 'anon';
+  const ownerId = boundAccountKey ?? activeProfileId ?? practiceAccountId ?? 'anon';
   return `${ownerId}#${inkAccountSwitchEpoch}`;
 }
 
@@ -73,16 +83,20 @@ function notifyListeners(): void {
 }
 
 let currentSelection = getInkProfileSelection();
+let currentBoundAccountKey = readBoundInkAccountKey();
 subscribeInkProfileSelection(() => {
   const nextSelection = getInkProfileSelection();
+  const nextBoundAccountKey = readBoundInkAccountKey();
   const nextProfileId = nextSelection.profileId;
   const currentProfileId = currentSelection.profileId;
   const reboundDefaultAccount =
     nextSelection !== currentSelection &&
     nextProfileId === null &&
     currentProfileId === null;
+  const switchedAccount = nextBoundAccountKey !== currentBoundAccountKey;
   currentSelection = nextSelection;
-  if (nextProfileId !== currentProfileId || reboundDefaultAccount) {
+  currentBoundAccountKey = nextBoundAccountKey;
+  if (switchedAccount || nextProfileId !== currentProfileId || reboundDefaultAccount) {
     inkAccountSwitchEpoch += 1;
     if (presetByScope.size > 0) {
       presetByScope.clear();
@@ -171,6 +185,7 @@ export function resetSharedAnnotationBrushPreset(scopeKey?: string | null): void
   }
   inkAccountSwitchEpoch = 0;
   currentSelection = getInkProfileSelection();
+  currentBoundAccountKey = readBoundInkAccountKey();
   currentPracticeAccountId = getExtendedPracticePreference().accountId;
   if (presetByScope.size > 0) {
     presetByScope.clear();

@@ -130,6 +130,13 @@ export function clearAnnotationSyncEntry(
   if (deleted) emit();
 }
 
+export function getUnscopedAnnotationSyncEntry(
+  runId: string,
+  nodeId: string,
+): AnnotationSyncEntry | undefined {
+  return registry.get(entryKey(runId, nodeId, ''));
+}
+
 export function getAnnotationSyncEntry(
   runId: string,
   nodeId: string,

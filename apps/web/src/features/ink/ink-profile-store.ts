@@ -29,9 +29,25 @@ const key = () =>
   account
     ? `ownclass:ink-profile:${JSON.stringify([location.origin, account.role, account.id])}`
     : null;
-export function bindInkProfileAccount(next: InkProfileAccount | null) {
-  if (account?.id === next?.id && account?.role === next?.role) return;
-  account = next;
+function normalizeInkProfileAccount(
+  next: InkProfileAccount | string | null | undefined,
+): InkProfileAccount | null {
+  if (!next) return null;
+  if (typeof next === "string") {
+    const trimmed = next.trim();
+    return trimmed.length > 0 ? { role: "student", id: trimmed } : null;
+  }
+  const id = typeof next.id === "string" ? next.id.trim() : "";
+  if (!id) return null;
+  return { role: next.role === "teacher" ? "teacher" : "student", id };
+}
+export function getInkProfileAccount(): InkProfileAccount | null {
+  return account;
+}
+export function bindInkProfileAccount(next: InkProfileAccount | string | null) {
+  const normalized = normalizeInkProfileAccount(next);
+  if (account?.id === normalized?.id && account?.role === normalized?.role) return;
+  account = normalized;
   try {
     const raw = key() ? localStorage.getItem(key() ?? "") : null;
     store.set(

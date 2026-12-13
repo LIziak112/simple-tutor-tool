@@ -470,7 +470,7 @@ function scanNodeAnnotationStatus(
   failedVaultKeys: ReadonlySet<string>,
 ): EvidenceLayerStatus {
   const key = localScope ? questionAnnotationDraftKey(localScope, runId, nodeId) : undefined;
-  const liveEntry = getAnnotationSyncEntry(runId, nodeId);
+  const liveEntry = getAnnotationSyncEntry(runId, nodeId, localScope);
   if ((key && failedVaultKeys.has(key)) || liveEntry?.localSaveFailed) {
     return { kind: 'annotation', state: 'failed', label: '本机未保存', issueReason: '题干圈画本机保存未完成' };
   }
@@ -509,7 +509,9 @@ function scanNodeAnnotationStatus(
       return { kind: 'annotation', state: 'failed', label: '草稿异常', issueReason: '题干圈画尚未同步到云端' };
     }
   }
-  if (!hasSyncedStrokes && getNodeActiveAnnotationFlag(runId, nodeId) === true) hasSyncedStrokes = true;
+  if (!hasSyncedStrokes && getNodeActiveAnnotationFlag(runId, nodeId, localScope) === true) {
+    hasSyncedStrokes = true;
+  }
   const matIssue = detectDomMaterialInkIssue(nodeId);
   if (matIssue.state === 'failed' || matIssue.state === 'pending') {
     return {

@@ -9,6 +9,7 @@ import {
   clearAnnotationSyncEntry,
   getAnnotationSyncEntry,
   getAnnotationSyncStatus,
+  getUnscopedAnnotationSyncEntry,
   isTerminalAnnotationDeniedError,
   setAnnotationSyncStatus,
   setNodeActiveAnnotationFlag,
@@ -254,8 +255,9 @@ export async function flushStoredNodeAnnotation(
         runId,
         nodeId,
         nextConfirmed.strokes.some((s) => !s.deleted) || Boolean(nextConfirmed.marks?.length),
+        localScope,
       );
-      clearAnnotationSyncEntry(runId, nodeId);
+      clearAnnotationSyncEntry(runId, nodeId, localScope);
       onConfirmed?.();
       return ok;
     }
@@ -268,7 +270,7 @@ export async function flushStoredNodeAnnotation(
         JSON.stringify({ ...parsed.data, syncStatus: nextStatus }),
       );
     }
-    setAnnotationSyncStatus(runId, nodeId, nextStatus, undefined);
+    setAnnotationSyncStatus(runId, nodeId, nextStatus, undefined, { localScope });
     return false;
   } catch {
     return false;
@@ -282,17 +284,17 @@ export async function flushNodeAnnotationEvidence(
   localScope: string | undefined,
   onSettled?: () => void,
 ): Promise<boolean> {
-  const liveEntry = getAnnotationSyncEntry(runId, nodeId);
+  const liveEntry = getAnnotationSyncEntry(runId, nodeId, localScope);
   if (liveEntry?.flush) {
     if (liveEntry.status === 'denied') return false;
     await liveEntry.flush();
     onSettled?.();
-    return getAnnotationSyncStatus(runId, nodeId) === 'synced';
+    return getAnnotationSyncStatus(runId, nodeId, localScope) === 'synced';
   }
   if (localScope) {
     return await flushStoredNodeAnnotation(client, runId, nodeId, localScope, onSettled);
   }
-  return getAnnotationSyncStatus(runId, nodeId) === 'synced';
+  return getAnnotationSyncStatus(runId, nodeId, localScope) === 'synced';
 }
 
 export interface PruneScratchpadLiveStatusSnapshot {
@@ -351,15 +353,21 @@ function shouldPreserveAnnotationEntry(
   failedVaultKeys: ReadonlySet<string>,
 ): boolean {
   if (failedVaultKeys.has(key)) return true;
+  let entryScope: string | undefined;
   let nodeId = '';
   try {
     const tuple: unknown = JSON.parse(key.slice('ownclass:question-ink:v1:'.length));
     if (!Array.isArray(tuple) || typeof tuple[2] !== 'string') return true;
+    if (typeof tuple[0] === 'string' && tuple[0].trim().length > 0) {
+      entryScope = tuple[0].trim();
+    }
     nodeId = tuple[2];
   } catch {
     return true;
   }
-  const liveAnn = getAnnotationSyncEntry(runId, nodeId);
+  const liveAnn =
+    (entryScope ? getAnnotationSyncEntry(runId, nodeId, entryScope) : undefined) ??
+    getUnscopedAnnotationSyncEntry(runId, nodeId);
   if (
     liveAnn &&
     (liveAnn.localSaveFailed === true || UNSYNCED_ANNOTATION_STATUSES.has(liveAnn.status))

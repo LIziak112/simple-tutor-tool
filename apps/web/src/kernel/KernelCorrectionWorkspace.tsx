@@ -21,7 +21,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { getInkAccountSwitchEpoch } from '@/features/ink/annotation-brush-preset-store';
 import type { InkEngine } from '@/features/ink/engine/ink-engine';
-import { getInkProfileSelection, useInkProfileSelection } from '@/features/ink/ink-profile-store';
+import { getInkProfileAccount, getInkProfileSelection, useInkProfileSelection } from '@/features/ink/ink-profile-store';
 import { PaperEditor } from '@/features/ink/PaperEditor';
 import { DirectiveSessionProvider } from '@/features/markdown/directives/session-context';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
@@ -112,6 +112,7 @@ export function resolveCorrectionPadScopeTuple(scope?: CorrectionPadScopeInput |
     typeof scope === 'string' ? (scope.startsWith('[') ? { localScope: scope } : { accountId: scope }) : (scope ?? undefined);
   const parsedLocal = parseLocalScopeIdentity(scopeObj?.localScope);
   const namespaceId = normalizeScopePart(scopeObj?.namespaceId) ?? parsedLocal?.namespaceId ?? 'default';
+  const inkBoundAcct = normalizeScopePart(getInkProfileAccount()?.id);
   const inkProfId = normalizeScopePart(getInkProfileSelection().profileId);
   const inkEpoch = getInkAccountSwitchEpoch();
   const accountId =
@@ -119,6 +120,7 @@ export function resolveCorrectionPadScopeTuple(scope?: CorrectionPadScopeInput |
     parsedLocal?.accountId ??
     normalizeScopePart(currentLearnerSession()?.studentId) ??
     normalizeScopePart(getExtendedPracticePreference().accountId) ??
+    inkBoundAcct ??
     (inkProfId ? `ink-profile:${inkProfId}` : null) ??
     (inkEpoch > 0 ? `ink-session:${inkEpoch}` : null) ??
     'anonymous';
@@ -181,6 +183,15 @@ function hasUnconfirmedLegacyMutations(localDoc: NoteDoc, cloudDoc: NoteDoc): bo
     if (!cloudStrokeSigs.has(strokeSignature(s))) return true;
   }
   return (localDoc.ink.deleted ?? []).some((del) => cloudDoc.ink.strokes.some((s) => s.id === del.id));
+}
+
+function isAnonymousLineageContinuation(anonRecord: StoredCorrectionPadRecord, cloudDoc: NoteDoc): boolean {
+  if (cloudDoc.ink.strokes.length === 0) return false;
+  const anonSigs = new Set(anonRecord.document.ink.strokes.map(strokeSignature));
+  for (const cs of cloudDoc.ink.strokes) {
+    if (!anonSigs.has(strokeSignature(cs))) return false;
+  }
+  return anonRecord.dirty || (anonRecord.isLegacyRaw && hasUnconfirmedLegacyMutations(anonRecord.document, cloudDoc));
 }
 
 function compactDeletedStrokes(deleted: readonly InkDeletedStroke[]): InkDeletedStroke[] {
@@ -324,7 +335,9 @@ export function KernelCorrectionWorkspace({
   const correctionScratchUrl = `${baseUrl}/api/v3/scratch-drafts/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}?phase=correction`;
   const effectiveLocalScope = localScope ?? reviewCtx?.localScope;
   const effectiveNamespaceId = namespaceId ?? reviewCtx?.namespaceId;
-  const effectiveAccountId = accountId ?? reviewCtx?.accountId ?? runtime?.subject?.id ?? extendedPref.accountId ?? undefined;
+  const inkBoundAccountId = getInkProfileAccount()?.id;
+  const effectiveAccountId =
+    accountId ?? reviewCtx?.accountId ?? runtime?.subject?.id ?? extendedPref.accountId ?? inkBoundAccountId ?? undefined;
   const inkEpoch = getInkAccountSwitchEpoch();
   const padScope = useMemo<CorrectionPadScopeInput>(
     () => ({ localScope: effectiveLocalScope, namespaceId: effectiveNamespaceId, accountId: effectiveAccountId }),
@@ -332,7 +345,7 @@ export function KernelCorrectionWorkspace({
   );
   const storageKey = useMemo(
     () => correctionPadStorageKey(runId, nodeId, padScope),
-    [inkEpoch, inkProfileSel.profileId, nodeId, padScope, runId],
+    [inkBoundAccountId, inkEpoch, inkProfileSel.profileId, nodeId, padScope, runId],
   );
 
   useEffect(() => {
@@ -415,26 +428,37 @@ export function KernelCorrectionWorkspace({
         const cloudDoc = parsed.value.document;
         padRevisionRef.current = cloudRevision;
 
+        let effectiveLocal = localRecord;
+        if (effectiveLocal === null && cloudDoc !== null && cloudDoc.ink.strokes.length > 0) {
+          const anonCandidate = readStoredCorrectionPadRecord(runId, nodeId, {
+            namespaceId: effectiveNamespaceId,
+            accountId: 'anonymous',
+          });
+          if (anonCandidate && isAnonymousLineageContinuation(anonCandidate, cloudDoc)) {
+            effectiveLocal = anonCandidate;
+          }
+        }
+
         let resolved: NoteDoc;
         let needsSync = false;
         if (cloudDoc !== null) {
           const hasUnsyncedLocal =
-            localRecord !== null &&
-            (localRecord.dirty || (localRecord.isLegacyRaw && hasUnconfirmedLegacyMutations(localRecord.document, cloudDoc)));
-          if (hasUnsyncedLocal && localRecord) {
-            resolved = mergeCorrectionPadNoteDocs(localRecord.document, cloudDoc);
+            effectiveLocal !== null &&
+            (effectiveLocal.dirty || (effectiveLocal.isLegacyRaw && hasUnconfirmedLegacyMutations(effectiveLocal.document, cloudDoc)));
+          if (hasUnsyncedLocal && effectiveLocal) {
+            resolved = mergeCorrectionPadNoteDocs(effectiveLocal.document, cloudDoc);
             needsSync = true;
           } else {
             resolved = cloudDoc;
           }
         } else {
           const canKeepLocal =
-            localRecord !== null &&
-            (localRecord.dirty ||
-              (cloudRevision === 0 && localRecord.isLegacyRaw &&
-                (localRecord.document.ink.strokes.length > 0 || (localRecord.document.ink.deleted?.length ?? 0) > 0)));
-          if (canKeepLocal && localRecord) {
-            resolved = localRecord.document;
+            effectiveLocal !== null &&
+            (effectiveLocal.dirty ||
+              (cloudRevision === 0 && effectiveLocal.isLegacyRaw &&
+                (effectiveLocal.document.ink.strokes.length > 0 || (effectiveLocal.document.ink.deleted?.length ?? 0) > 0)));
+          if (canKeepLocal && effectiveLocal) {
+            resolved = effectiveLocal.document;
             needsSync = true;
           } else {
             resolved = BLANK_CORRECTION_DOC;
@@ -444,7 +468,7 @@ export function KernelCorrectionWorkspace({
         latestPadDocRef.current = resolved;
         setPadDoc(resolved);
         engineRef.current?.load(noteDocToAtrament(resolved));
-        if (needsSync || localRecord !== null || resolved.ink.strokes.length > 0 || cloudRevision > 0) {
+        if (needsSync || effectiveLocal !== null || resolved.ink.strokes.length > 0 || cloudRevision > 0) {
           void inkDraftVault.write(storageKey, serializeCorrectionPadEnvelope(resolved, cloudRevision, needsSync));
         }
         setPadStatus('ready');
@@ -468,7 +492,7 @@ export function KernelCorrectionWorkspace({
       ac.abort();
       clearTimeout(saveTimerRef.current);
     };
-  }, [correctionScratchUrl, nodeId, padScope, runId, storageKey]);
+  }, [correctionScratchUrl, effectiveNamespaceId, nodeId, padScope, runId, storageKey]);
 
   function schedulePadSave(updater: (cur: NoteDoc) => NoteDoc) {
     setPadDoc((cur) => {
