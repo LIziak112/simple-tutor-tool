@@ -1,217 +1,315 @@
 /**
- * 单题复盘卡片本地高清白底 PNG 导出工具（原生离线 <canvas> 2D 绘制，零外部字体或 CDN 请求）。
+ * 单题复盘卡片本地高清白底 PNG 多页导出与剪贴板复制工具（`B-D5` / `C-M5` / `A-M3`）。
  */
+import type { OwnClassKernelClient, ParsedQuestionMeta, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
+import type { NoteDoc } from '@tutor/contract';
+import { OPTION_CARD_TYPES } from './kernel-attempt-formatters.js';
+import { readOrderingInput } from './OrderingSlotInput.js';
+import {
+  planReviewCardPages,
+  REVIEW_CARD_MAX_CANVAS_HEIGHT_PX,
+  REVIEW_CARD_PADDING,
+  REVIEW_CARD_WIDTH,
+  type ReviewCardPagePlan,
+  type ReviewCardSectionSpec,
+  renderPlannedPagesToBlobs,
+  wrapFullParagraphLines,
+} from './review-card-canvas-renderer.js';
+import {
+  collectAccountScopedReviewInkPanels,
+  convertLatexCommandsToReadableText,
+  formatMathMarkdownForReviewCard,
+  type ReviewCardInkPanel,
+  type ReviewCardVectorPoint,
+  type ReviewCardVectorStroke,
+} from './review-card-ink-and-math.js';
+import { readMatchingInput } from './slot-input-renderers.js';
+
+export {
+  collectAccountScopedReviewInkPanels,
+  formatMathMarkdownForReviewCard,
+  REVIEW_CARD_MAX_CANVAS_HEIGHT_PX,
+  type ReviewCardInkPanel,
+  type ReviewCardPagePlan,
+  type ReviewCardVectorPoint,
+  type ReviewCardVectorStroke,
+};
 
 export interface QuestionReviewCardInput {
   readonly questionNo: number;
   readonly typeLabel: string;
   readonly stemMd: string;
+  readonly structuredOptions?: readonly string[] | undefined;
   readonly studentAnswerText: string;
+  readonly answersReleased?: boolean | undefined;
   readonly outcomeLabel?: string | null | undefined;
   readonly referenceAnswerText?: string | null | undefined;
+  readonly solutionText?: string | null | undefined;
+  readonly teacherCommentText?: string | null | undefined;
   readonly correctionNoteText?: string | null | undefined;
   readonly paperTitle?: string | null | undefined;
+  readonly localScope?: string | null | undefined;
+  readonly runId?: string | null | undefined;
+  readonly nodeId?: string | null | undefined;
+  readonly slotIds?: readonly string[] | undefined;
+  readonly sealedScratchDoc?: NoteDoc | null | undefined;
+  readonly submittedInkRef?: { readonly driverId: string; readonly artifactId: string; readonly revision: number } | undefined;
+  readonly client?: OwnClassKernelClient | undefined;
+  readonly inkPanels?: readonly ReviewCardInkPanel[] | undefined;
+  readonly maxPageHeightPx?: number | undefined;
+  readonly pixelRatio?: number | undefined;
 }
 
-const CARD_WIDTH = 760;
-const CARD_PADDING = 40;
-const SECTION_GAP = 18;
 const SYSTEM_FONT = 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
 
-/** 将题面 Markdown / 填空槽位 / 行内公式简化为适合 Canvas 排版的纯文本摘要 */
+export function buildStructuredReviewCardOptions(
+  meta: ParsedQuestionMeta,
+  primaryItem: RunBootstrapData['publicItems'][number] | undefined,
+  materialRefs: PublicRunSpec['nodes'][number]['materialRefs'],
+  publicItems: ReadonlyMap<string, RunBootstrapData['publicItems'][number]>,
+): string[] {
+  if (OPTION_CARD_TYPES.has(meta.questionType) && meta.options.length > 0) {
+    return meta.options.map((opt, idx) => `${String.fromCharCode(65 + idx)}. ${opt}`);
+  }
+  const matching = readMatchingInput(primaryItem, materialRefs, publicItems);
+  if (matching) {
+    return [
+      ...matching.slots.map((s) => `配对第 ${s.ordinal} 空`),
+      ...matching.pool.options.map((o) => `备选项 ${o.id}：${o.text}`),
+    ];
+  }
+  const orderingItems = readOrderingInput(primaryItem)?.orderingItems;
+  if (orderingItems && orderingItems.length > 0) {
+    return orderingItems.map((it, idx) =>
+      it.fixedPosition != null ? `${idx + 1}. ${it.text}（固定第 ${it.fixedPosition} 位）` : `• ${it.text}`,
+    );
+  }
+  return [];
+}
+
+/** 将题面 Markdown / 填空槽位 / 行内公式简化为单行纯文本摘要 */
 export function stripMarkdownForReviewCard(raw: string): string {
   if (!raw) return '';
-  return raw
+  const stripped = raw
     .replace(/```[\s\S]*?```/g, (block) => block.replace(/```\w*\n?|```/g, ' '))
-    .replace(/\$\$([\s\S]*?)\$\$/g, '$1')
-    .replace(/\$([^$\n]+)\$/g, '$1')
+    .replace(/\$\$([\s\S]*?)\$\$/g, (_m, inner: string) => convertLatexCommandsToReadableText(inner, false))
+    .replace(/\$([^$\n]+)\$/g, (_m, inner: string) => convertLatexCommandsToReadableText(inner, false))
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/(\*\*|__)(.*?)\1/g, '$2')
     .replace(/`([^`]+)`/g, '$1')
-    .replace(/\[\[[^\]]+\]\]/g, '____')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/\[\[[^\]]*\]\]/g, '____');
+  return convertLatexCommandsToReadableText(stripped, false).replace(/\s+/g, ' ').trim();
 }
 
-function wrapParagraphLines(
+function buildReviewCardSections(
   ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number,
-  maxLines: number,
-): string[] {
-  const cleaned = text.trim() || '—';
-  const lines: string[] = [];
-  let current = '';
-
-  for (const ch of cleaned) {
-    const candidate = current + ch;
-    if (ctx.measureText(candidate).width > maxWidth && current.length > 0) {
-      lines.push(current);
-      if (lines.length >= maxLines) {
-        const last = lines[maxLines - 1] ?? '';
-        lines[maxLines - 1] = `${last.slice(0, Math.max(1, last.length - 1))}…`;
-        return lines;
-      }
-      current = ch;
-    } else {
-      current = candidate;
-    }
-  }
-  if (current.length > 0 && lines.length < maxLines) {
-    lines.push(current);
-  }
-  return lines.length > 0 ? lines : ['—'];
-}
-
-interface CardSectionBlock {
-  readonly label: string;
-  readonly accent: string;
-  readonly bg: string;
-  readonly lines: readonly string[];
-}
-
-/** 渲染高清白底复盘卡片 PNG Blob；若测试/无头环境不支持 2D Canvas 则安全返回 null */
-export async function renderQuestionReviewCardBlob(
   input: QuestionReviewCardInput,
-): Promise<Blob | null> {
-  if (typeof document === 'undefined') return null;
-  const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    canvas.width = 0;
-    canvas.height = 0;
-    return null;
-  }
+  bodyMaxWidth: number,
+): ReviewCardSectionSpec[] {
+  const released = input.answersReleased !== false;
+  const stemFormatted = formatMathMarkdownForReviewCard(input.stemMd);
+  const optionLines = (input.structuredOptions ?? [])
+    .map((opt) => formatMathMarkdownForReviewCard(opt))
+    .filter((opt) => opt.length > 0);
+  const fullStemText =
+    optionLines.length > 0 ? [stemFormatted, optionLines.join('\n')].filter(Boolean).join('\n\n') : stemFormatted;
+  const safeOutcomeLabel = released ? (input.outcomeLabel?.trim() || null) : null;
 
-  const innerWidth = CARD_WIDTH - CARD_PADDING * 2;
-  const bodyMaxWidth = innerWidth - 32;
-  ctx.font = `400 15px ${SYSTEM_FONT}`;
-
-  const sections: CardSectionBlock[] = [
+  const sections: ReviewCardSectionSpec[] = [
     {
-      label: '题干摘要',
+      kind: 'text',
+      label: '题干内容',
       accent: '#334155',
       bg: '#f8fafc',
-      lines: wrapParagraphLines(ctx, stripMarkdownForReviewCard(input.stemMd), bodyMaxWidth, 6),
+      lines: wrapFullParagraphLines(ctx, fullStemText, bodyMaxWidth),
     },
     {
-      label: input.outcomeLabel ? `本人作答（${input.outcomeLabel}）` : '本人作答',
-      accent: '#b91c1c',
-      bg: '#fef2f2',
-      lines: wrapParagraphLines(ctx, stripMarkdownForReviewCard(input.studentAnswerText), bodyMaxWidth, 3),
+      kind: 'text',
+      label: safeOutcomeLabel ? `本人作答（${safeOutcomeLabel}）` : '本人作答',
+      accent: safeOutcomeLabel ? '#b91c1c' : '#475569',
+      bg: safeOutcomeLabel ? '#fef2f2' : '#f8fafc',
+      lines: wrapFullParagraphLines(ctx, formatMathMarkdownForReviewCard(input.studentAnswerText), bodyMaxWidth),
     },
   ];
 
-  if (input.referenceAnswerText && input.referenceAnswerText.trim().length > 0) {
+  if (released && input.referenceAnswerText?.trim()) {
     sections.push({
+      kind: 'text',
       label: '参考答案',
       accent: '#15803d',
       bg: '#f0fdf4',
-      lines: wrapParagraphLines(ctx, stripMarkdownForReviewCard(input.referenceAnswerText), bodyMaxWidth, 4),
+      lines: wrapFullParagraphLines(ctx, formatMathMarkdownForReviewCard(input.referenceAnswerText), bodyMaxWidth),
     });
   }
 
-  if (input.correctionNoteText && input.correctionNoteText.trim().length > 0) {
+  if (released) {
+    const solutionParts: string[] = [];
+    if (input.solutionText?.trim()) solutionParts.push(formatMathMarkdownForReviewCard(input.solutionText));
+    if (input.teacherCommentText?.trim()) solutionParts.push(`教师评语：${formatMathMarkdownForReviewCard(input.teacherCommentText)}`);
+    if (solutionParts.length > 0) {
+      sections.push({
+        kind: 'text',
+      label: '解析与评语',
+        accent: '#0369a1',
+        bg: '#f0f9ff',
+        lines: wrapFullParagraphLines(ctx, solutionParts.join('\n\n'), bodyMaxWidth),
+      });
+    }
+  }
+
+  if (input.correctionNoteText?.trim()) {
     sections.push({
+      kind: 'text',
       label: '错因反思与订正笔记',
       accent: '#1d4ed8',
       bg: '#eff6ff',
-      lines: wrapParagraphLines(ctx, input.correctionNoteText, bodyMaxWidth, 6),
+      lines: wrapFullParagraphLines(ctx, formatMathMarkdownForReviewCard(input.correctionNoteText), bodyMaxWidth),
     });
   }
+  return sections;
+}
 
-  const lineHeight = 23;
-  const headerHeight = 64;
-  const footerHeight = 34;
-  const blocksHeight = sections.reduce(
-    (sum, sec) => sum + 44 + sec.lines.length * lineHeight + SECTION_GAP,
-    0,
-  );
-  const totalHeight = CARD_PADDING * 2 + headerHeight + blocksHeight + footerHeight;
-  const dpr = typeof window !== 'undefined' ? Math.min(2, Math.max(1, window.devicePixelRatio || 1)) : 2;
+export interface RenderedReviewCardResult {
+  readonly blobs: readonly Blob[];
+  readonly plans: readonly ReviewCardPagePlan[];
+}
 
-  canvas.width = Math.round(CARD_WIDTH * dpr);
-  canvas.height = Math.round(totalHeight * dpr);
-  ctx.scale(dpr, dpr);
-
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, CARD_WIDTH, totalHeight);
-  ctx.strokeStyle = '#e2e8f0';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(1, 1, CARD_WIDTH - 2, totalHeight - 2);
-
-  let cursorY = CARD_PADDING;
-  ctx.fillStyle = '#0f172a';
-  ctx.font = `700 22px ${SYSTEM_FONT}`;
-  const titlePrefix = input.paperTitle ? `${input.paperTitle} · ` : '';
-  ctx.fillText(`${titlePrefix}第 ${input.questionNo} 题（${input.typeLabel}）`, CARD_PADDING, cursorY + 24);
-
-  ctx.fillStyle = '#64748b';
-  ctx.font = `400 13px ${SYSTEM_FONT}`;
-  ctx.fillText(
-    input.outcomeLabel ? `复盘状态：${input.outcomeLabel}` : '单题错因复盘卡',
-    CARD_PADDING,
-    cursorY + 48,
-  );
-  cursorY += headerHeight;
-
-  for (const sec of sections) {
-    const boxHeight = 40 + sec.lines.length * lineHeight;
-    ctx.fillStyle = sec.bg;
-    ctx.fillRect(CARD_PADDING, cursorY, innerWidth, boxHeight);
-    ctx.fillStyle = sec.accent;
-    ctx.fillRect(CARD_PADDING, cursorY, 4, boxHeight);
-
-    ctx.font = `600 13px ${SYSTEM_FONT}`;
-    ctx.fillText(sec.label, CARD_PADDING + 16, cursorY + 22);
-
-    ctx.fillStyle = '#0f172a';
-    ctx.font = `400 15px ${SYSTEM_FONT}`;
-    sec.lines.forEach((line, idx) => {
-      ctx.fillText(line, CARD_PADDING + 16, cursorY + 46 + idx * lineHeight);
-    });
-
-    cursorY += boxHeight + SECTION_GAP;
-  }
-
-  ctx.fillStyle = '#94a3b8';
-  ctx.font = `400 12px ${SYSTEM_FONT}`;
-  ctx.fillText(`OwnClass 复盘卡片 · 导出时间 ${new Date().toISOString().slice(0, 10)}`, CARD_PADDING, cursorY + 18);
-
+export async function renderQuestionReviewCardPagesWithPlan(
+  input: QuestionReviewCardInput,
+): Promise<RenderedReviewCardResult> {
+  if (typeof document === 'undefined') return { blobs: [], plans: [] };
+  const measureCanvas = document.createElement('canvas');
+  let sections: ReviewCardSectionSpec[];
   try {
-    return await new Promise<Blob | null>((resolve) => {
-      if (typeof canvas.toBlob !== 'function') {
-        resolve(null);
-        return;
-      }
-      canvas.toBlob((blob) => resolve(blob), 'image/png');
-    });
+    const measureCtx = measureCanvas.getContext('2d');
+    if (!measureCtx) return { blobs: [], plans: [] };
+    measureCtx.font = `400 15px ${SYSTEM_FONT}`;
+    sections = buildReviewCardSections(measureCtx, input, REVIEW_CARD_WIDTH - REVIEW_CARD_PADDING * 2 - 32);
   } finally {
-    canvas.width = 0;
-    canvas.height = 0;
+    measureCanvas.width = 0;
+    measureCanvas.height = 0;
+  }
+
+  const inkPanels = await collectAccountScopedReviewInkPanels({
+    localScope: input.localScope,
+    runId: input.runId,
+    nodeId: input.nodeId,
+    slotIds: input.slotIds,
+    sealedScratchDoc: input.sealedScratchDoc,
+    submittedInkRef: input.submittedInkRef,
+    client: input.client,
+    explicitPanels: input.inkPanels,
+  });
+
+  const dpr =
+    input.pixelRatio !== undefined && Number.isFinite(input.pixelRatio) && input.pixelRatio > 0
+      ? Math.min(2, Math.max(1, input.pixelRatio))
+      : typeof window !== 'undefined'
+        ? Math.min(2, Math.max(1, window.devicePixelRatio || 1))
+        : 1;
+  const maxCanvasHeightPx = Math.min(
+    REVIEW_CARD_MAX_CANVAS_HEIGHT_PX,
+    Math.max(600, input.maxPageHeightPx ?? REVIEW_CARD_MAX_CANVAS_HEIGHT_PX),
+  );
+  const plans = planReviewCardPages({ sections, inkPanels, dpr, maxCanvasHeightPx });
+
+  const released = input.answersReleased !== false;
+  const safeOutcomeLabel = released ? (input.outcomeLabel?.trim() || null) : null;
+  const titlePrefix = input.paperTitle ? `${input.paperTitle} · ` : '';
+  const headerTitle = `${titlePrefix}第 ${input.questionNo} 题（${input.typeLabel}）`;
+  const statusSubtitle = safeOutcomeLabel
+    ? `复盘状态：${safeOutcomeLabel}`
+    : released
+      ? '单题错因复盘卡'
+      : '单题作答记录卡（答案待公布）';
+
+  const blobs = await renderPlannedPagesToBlobs({
+    plans, dpr, headerTitle, statusSubtitle, dateIso: new Date().toISOString().slice(0, 10),
+  });
+  return { blobs, plans };
+}
+
+export async function renderQuestionReviewCardPages(input: QuestionReviewCardInput): Promise<Blob[]> {
+  const { blobs } = await renderQuestionReviewCardPagesWithPlan(input);
+  return [...blobs];
+}
+
+export async function renderQuestionReviewCardBlob(input: QuestionReviewCardInput): Promise<Blob | null> {
+  const pages = await renderQuestionReviewCardPages(input);
+  return pages[0] ?? null;
+}
+
+export async function downloadQuestionReviewCardPages(
+  input: QuestionReviewCardInput,
+): Promise<{ readonly ok: boolean; readonly pageCount: number }> {
+  const pages = await renderQuestionReviewCardPages(input);
+  if (pages.length === 0 || typeof document === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return { ok: false, pageCount: 0 };
+  }
+  const urls: string[] = [];
+  try {
+    pages.forEach((blob, idx) => {
+      const url = URL.createObjectURL(blob);
+      urls.push(url);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download =
+        pages.length === 1
+          ? `question-${input.questionNo}-review-card.png`
+          : `question-${input.questionNo}-review-card-p${idx + 1}.png`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    });
+    return { ok: true, pageCount: pages.length };
+  } finally {
+    setTimeout(() => { for (const u of urls) URL.revokeObjectURL(u); }, 1000);
   }
 }
 
-/** 触发浏览器下载单题复盘卡片 PNG */
-export async function downloadQuestionReviewCardPng(
+export async function downloadQuestionReviewCardPng(input: QuestionReviewCardInput): Promise<boolean> {
+  const res = await downloadQuestionReviewCardPages(input);
+  return res.ok;
+}
+
+export interface CopyReviewCardClipboardResult {
+  readonly ok: boolean;
+  readonly pageCount: number;
+  readonly reason?: 'clipboard_unsupported' | 'canvas_unavailable' | 'write_failed' | undefined;
+}
+
+export async function copyQuestionReviewCardPngToClipboard(
   input: QuestionReviewCardInput,
-): Promise<boolean> {
-  const blob = await renderQuestionReviewCardBlob(input);
-  if (!blob || typeof document === 'undefined' || typeof URL.createObjectURL !== 'function') {
-    return false;
+): Promise<CopyReviewCardClipboardResult> {
+  if (
+    typeof ClipboardItem === 'undefined' ||
+    typeof navigator === 'undefined' ||
+    typeof navigator.clipboard?.write !== 'function'
+  ) {
+    return { ok: false, pageCount: 0, reason: 'clipboard_unsupported' };
   }
-  const url = URL.createObjectURL(blob);
+  const pages = await renderQuestionReviewCardPages(input);
+  const firstBlob = pages[0];
+  if (!firstBlob) return { ok: false, pageCount: 0, reason: 'canvas_unavailable' };
   try {
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `question-${input.questionNo}-review-card.png`;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    return true;
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': firstBlob })]);
+    return { ok: true, pageCount: pages.length };
+  } catch {
+    return { ok: false, pageCount: pages.length, reason: 'write_failed' };
   }
+}
+
+export function formatCopyReviewCardStatus(res: CopyReviewCardClipboardResult): string {
+  if (res.ok) {
+    return res.pageCount > 1
+      ? `已复制第 1/${res.pageCount} 页复盘图到剪贴板（完整长卡请点击导出）`
+      : '复盘图已复制到剪贴板';
+  }
+  if (res.reason === 'clipboard_unsupported') {
+    return '当前浏览器暂不支持直接复制图片，请点击「导出复盘卡片」下载保存';
+  }
+  if (res.reason === 'canvas_unavailable') return '当前环境暂不支持离线画布导出';
+  return '复制复盘图失败，请改用「导出复盘卡片」下载保存';
 }

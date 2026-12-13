@@ -18,15 +18,29 @@ import { Eye, NotebookPen, Pencil, RotateCcw, Sparkles, TriangleAlert } from 'lu
 import { Component, Fragment, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
+import {
+  QuestionDslContext,
+  resolveQuestionDslVersion,
+} from '@/features/question-display/question-render-context';
 import { UI_COPY } from '@/lib/copy';
+import { stripDuplicateTrailingChoiceOptions } from './choice-stem-dedup.js';
 import { KernelAiCompanionPanel } from './KernelAiCompanionPanel.js';
 import { KernelAnnotationPanel } from './KernelAnnotationPanel.js';
 import { KernelInkPad, type KernelInkDoc } from './KernelInkPad.js';
 import type { ScratchpadLayoutMode } from './KernelNoteScratchpad.js';
 import { KernelScratchpadPanel } from './KernelScratchpadPanel.js';
+import { OPTION_CARD_TYPES } from './kernel-attempt-formatters.js';
 import { extractNestedBlockItems, toSafePublicProps } from './ownclass-registries.js';
 import { optionInkAnchor, questionInkAnchor } from './question-ink-anchors.js';
 import { judgeDisplayStemOf } from './slot-input-renderers.js';
+
+const CHOICE_BLOCK_KINDS: ReadonlySet<string> = new Set([
+  'ownclass.question.choice',
+  'ownclass.question.single-choice',
+  'ownclass.question.multi',
+  'ownclass.question.multi-choice',
+  'ownclass.question.multiple-choice',
+]);
 
 export interface KernelToolExtra {
   readonly runId: RunId;
@@ -219,6 +233,7 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
       const rawContentMd =
         typeof props['contentMd'] === 'string' ? props['contentMd'] : '';
       const contentMd = slotNumberedContentOf(rawContentMd, materialSlotIds(props['slots']));
+      const dslVersion = resolveQuestionDslVersion(props, { surface: 'material' });
       return (
         <section
           className="space-y-2.5 text-base leading-[1.75] text-foreground"
@@ -227,7 +242,11 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
           {title ? (
             <h3 className="text-sm font-semibold text-foreground">{title}</h3>
           ) : null}
-          {contentMd ? <RichMarkdown source={contentMd} /> : null}
+          {contentMd ? (
+            <QuestionDslContext.Provider value={dslVersion}>
+              <RichMarkdown source={contentMd} />
+            </QuestionDslContext.Provider>
+          ) : null}
           {renderNestedBlocks(props['children'], ctx.renderBlock)}
         </section>
       );
@@ -244,12 +263,15 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
         typeof props['title'] === 'string' ? props['title'] : undefined;
       const markdown =
         typeof props['markdown'] === 'string' ? props['markdown'] : '';
+      const dslVersion = resolveQuestionDslVersion(props, { surface: 'lecture' });
       return (
         <article className="space-y-2.5" data-block-kind={ctx.item.kind}>
           {title ? (
             <h2 className="text-base font-semibold text-foreground">{title}</h2>
           ) : null}
-          <RichMarkdown source={markdown} />
+          <QuestionDslContext.Provider value={dslVersion}>
+            <RichMarkdown source={markdown} />
+          </QuestionDslContext.Provider>
           {renderNestedBlocks(props['children'], ctx.renderBlock)}
         </article>
       );
@@ -268,6 +290,7 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
         typeof props['title'] === 'string' ? props['title'] : undefined;
       const introMd =
         typeof props['introMd'] === 'string' ? props['introMd'] : '';
+      const dslVersion = resolveQuestionDslVersion(props, { surface: 'material' });
       return (
         <div
           className="space-y-2.5 rounded-md border-l-2 border-primary/50 pl-3"
@@ -285,9 +308,13 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
               ) : null}
             </div>
           ) : null}
-          {introMd ? <RichMarkdown source={introMd} /> : null}
+          {introMd ? (
+            <QuestionDslContext.Provider value={dslVersion}>
+              <RichMarkdown source={introMd} />
+            </QuestionDslContext.Provider>
+          ) : null}
           {renderNestedBlocks(props['children'], ctx.renderBlock)}
-        </div>
+        </div >
       );
     },
   });
@@ -300,14 +327,17 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
       const props = toSafePublicProps(ctx.item.publicPayload);
       const rawStemMd =
         typeof props['stemMd'] === 'string' ? props['stemMd'] : '';
+      const dslVersion = resolveQuestionDslVersion(props, { surface: 'question' });
       return (
         <div className="space-y-2" data-block-kind={ctx.item.kind}>
-          <div data-question-ink-anchor={questionInkAnchor(ctx.item, 'stem', rawStemMd)}>
-            <RichMarkdown
-              source={judgeDisplayStemOf(rawStemMd)}
-              className="question-markdown text-base leading-[1.75]"
-            />
-          </div>
+          <QuestionDslContext.Provider value={dslVersion}>
+            <div data-question-ink-anchor={questionInkAnchor(ctx.item, 'stem', rawStemMd)}>
+              <RichMarkdown
+                source={judgeDisplayStemOf(rawStemMd)}
+                className="question-markdown text-base leading-[1.75]"
+              />
+            </div>
+          </QuestionDslContext.Provider>
           {renderNestedBlocks(props['children'], ctx.renderBlock)}
         </div>
       );
@@ -322,30 +352,44 @@ export function createReactBlockRegistry(): BlockRendererRegistry<ReactNode> {
       const props = toSafePublicProps(ctx.item.publicPayload);
       const rawStemMd =
         typeof props['stemMd'] === 'string' ? props['stemMd'] : '';
-      const displayStem = rawStemMd;
       const options = Array.isArray(props['options'])
         ? props['options'].filter((opt): opt is string => typeof opt === 'string')
         : [];
+      const slotOptions = Array.isArray(props['slotOptions'])
+        ? props['slotOptions'].filter((opt): opt is string => typeof opt === 'string')
+        : [];
+      const dedupOptions = options.length >= 2 ? options : slotOptions;
+      const rawPayloadType = props['type'];
+      const isOptionChoiceBlock =
+        CHOICE_BLOCK_KINDS.has(ctx.item.kind) ||
+        (typeof rawPayloadType === 'string' && OPTION_CARD_TYPES.has(rawPayloadType));
+      const displayStem =
+        isOptionChoiceBlock && dedupOptions.length >= 2
+          ? stripDuplicateTrailingChoiceOptions(rawStemMd, dedupOptions)
+          : rawStemMd;
+      const dslVersion = resolveQuestionDslVersion(props, { surface: 'question' });
       return (
         <div className="space-y-2" data-block-kind={ctx.item.kind}>
-          <div data-question-ink-anchor={questionInkAnchor(ctx.item, 'stem', rawStemMd)}>
-            <RichMarkdown
-              source={displayStem}
-              className="question-markdown text-base leading-[1.75]"
-            />
-          </div>
-          {options.length > 0 ? (
-            <ul className="space-y-1 pl-4 text-sm">
-              {options.map((opt, idx) => (
-                <li key={idx} data-question-ink-anchor={optionInkAnchor(ctx.item, options, idx)} className="flex gap-2">
-                  <span className="font-mono font-semibold">
-                    {String.fromCharCode(65 + idx)}.
-                  </span>
-                  <RichMarkdown source={opt} />
-                </li>
-              ))}
-            </ul>
-          ) : null}
+          <QuestionDslContext.Provider value={dslVersion}>
+            <div data-question-ink-anchor={questionInkAnchor(ctx.item, 'stem', rawStemMd)}>
+              <RichMarkdown
+                source={displayStem}
+                className="question-markdown text-base leading-[1.75]"
+              />
+            </div>
+            {options.length > 0 ? (
+              <ul className="space-y-1 pl-4 text-sm">
+                {options.map((opt, idx) => (
+                  <li key={idx} data-question-ink-anchor={optionInkAnchor(ctx.item, options, idx)} className="flex gap-2">
+                    <span className="font-mono font-semibold">
+                      {String.fromCharCode(65 + idx)}.
+                    </span>
+                    <RichMarkdown source={opt} />
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </QuestionDslContext.Provider>
           {renderNestedBlocks(props['children'], ctx.renderBlock)}
         </div>
       );

@@ -24,8 +24,11 @@ import {
   resolveEffectiveScratchpadLayout, SCRATCHPAD_AUTO_SIDE_MIN_WIDTH, useScratchpadLayoutPreference,
 } from '@/features/practice-prefs/scratchpad-layout-store';
 import { HANDWRITTEN_TYPES } from '@/features/question-display/answer-format';
+import { QuestionDslContext, resolveQuestionDslVersion } from '@/features/question-display/question-render-context';
+import { useOptionalResultReviewLocation } from '@/features/student/result-review-location-store';
 import { BlockHost } from './BlockHost.js';
 import { hasNonBlankNodeDelivery, resolveNodeCompletion } from './KernelAttemptAnswerCard.js';
+import { useKernelReviewWorkspaceContext } from './KernelCorrectionWorkspace.js';
 import { KernelFormalInkWorkspace } from './KernelFormalInkWorkspace.js';
 import { useSafeLocationSearch } from './KernelFormalQuestionAiSection.js';
 import { KernelInkViewer, submittedInkLocator } from './KernelInkViewer.js';
@@ -124,7 +127,10 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
 function buildStemBlockItem(primaryItem: PublicItem | undefined, meta: ReturnType<typeof parseQuestionSlotMeta>): PublicItem | undefined {
   const hasOptionCards = OPTION_CARD_TYPES.has(meta.questionType) && meta.options.length > 0;
   if (!primaryItem || !hasOptionCards || !isPlainObject(primaryItem.publicPayload)) return primaryItem;
-  return { ...primaryItem, publicPayload: { ...primaryItem.publicPayload, options: undefined } };
+  return {
+    ...primaryItem,
+    publicPayload: { ...primaryItem.publicPayload, options: undefined, slotOptions: meta.options },
+  };
 }
 
 function isHandwrittenQuestionNode(questionType: string, rawSlotDriverIds: readonly string[]): boolean {
@@ -198,10 +204,13 @@ function QuestionStemAndSlots(p: {
   const pureInkSlots = p.nodeSpec.slots.filter(
     (s) => s.artifactDriverId === 'ownclass.ink' && !s.acceptKinds.includes('scalar'),
   );
+  const stemDslVersion = resolveQuestionDslVersion(p.primaryItem?.publicPayload, { surface: 'question' });
   const stemNode = p.stemItem ? (
-    <BlockHost itemId={p.stemItem.itemId} itemVersion={p.stemItem.version} className="relative text-base leading-[1.75] text-foreground">
-      {SHARED_BLOCK_REGISTRY.render({ item: p.stemItem, mode: p.readOnly ? 'readonly' : 'interactive' })}
-    </BlockHost>
+    <QuestionDslContext.Provider value={stemDslVersion}>
+      <BlockHost itemId={p.stemItem.itemId} itemVersion={p.stemItem.version} className="relative text-base leading-[1.75] text-foreground">
+        {SHARED_BLOCK_REGISTRY.render({ item: p.stemItem, mode: p.readOnly ? 'readonly' : 'interactive' })}
+      </BlockHost>
+    </QuestionDslContext.Provider>
   ) : null;
 
   return (
@@ -330,6 +339,8 @@ function KernelQuestionNodeCardImpl({
   const { nodeSpec, idx } = entry;
   const locationSearch = useSafeLocationSearch();
   const learningLease = useContext(LearningHostContext);
+  const reviewCtx = useKernelReviewWorkspaceContext();
+  const reviewLocation = useOptionalResultReviewLocation();
   const cardWrapperRef = useRef<HTMLDivElement>(null);
   const handledAiQuestionRef = useRef<string | null>(null);
   const userToggledFormalInkRef = useRef(false);
@@ -478,6 +489,16 @@ function KernelQuestionNodeCardImpl({
   const stemMd = isPlainObject(primaryItem?.publicPayload) && typeof primaryItem.publicPayload['stemMd'] === 'string'
     ? primaryItem.publicPayload['stemMd']
     : '';
+  const payloadQuestionId =
+    isPlainObject(primaryItem?.publicPayload) &&
+    typeof primaryItem.publicPayload['id'] === 'string' &&
+    primaryItem.publicPayload['id'].trim()
+      ? primaryItem.publicPayload['id'].trim()
+      : undefined;
+  const reviewQuestionKey =
+    reviewCtx?.reviewFactByNodeId.get(nodeSpec.nodeId)?.questionKey?.trim() ||
+    payloadQuestionId ||
+    nodeSpec.nodeId;
   const gradingPolicy = isPlainObject(primaryItem?.publicPayload) && typeof primaryItem.publicPayload['gradingPolicy'] === 'string'
     ? primaryItem.publicPayload['gradingPolicy']
     : undefined;
@@ -630,10 +651,14 @@ function KernelQuestionNodeCardImpl({
   return (
     <div
       ref={cardWrapperRef} id={`node-${nodeSpec.nodeId}`} data-question-id={nodeSpec.nodeId}
+      data-node-id={nodeSpec.nodeId} data-review-question={reviewQuestionKey}
       data-learning-attempt={shared.reviewAttemptId} data-learning-view={learningLease?.viewId}
       data-learning-surface={surfaceKind}
       onFocusCapture={() => shared.onSelectNode(nodeSpec.nodeId)}
-      onClick={() => shared.onSelectNode(nodeSpec.nodeId)}
+      onClick={() => {
+        shared.onSelectNode(nodeSpec.nodeId);
+        if (shared.readOnly && !shared.isLesson) reviewLocation?.setReviewQuestion(reviewQuestionKey);
+      }}
       className={cls.wrapper}
     >
       <QuestionAiDockContainer
@@ -700,7 +725,9 @@ function KernelQuestionNodeCardImpl({
             idx={idx} nodeSpec={nodeSpec} nodeView={nodeView} view={shared.view}
             primarySlot={primarySlot} primaryItem={primaryItem} publicItems={shared.publicItems}
             readOnly={shared.readOnly} isLesson={Boolean(shared.isLesson)} isBlankAnswer={!effectiveAnswered}
-            answerRelease={shared.answerRelease} showSubmitBar={shared.showCardSubmitBar} canWrite={flags.canWrite}
+            answerRelease={shared.answerRelease} localScope={shared.localScope}
+            client={shared.client} submittedInk={submittedInk}
+            showSubmitBar={shared.showCardSubmitBar} canWrite={flags.canWrite}
             canAmendOpen={flags.canAmendOpen} canHint={flags.canHint}
             remainingHints={flags.remainingHints} showSealedScratch={flags.showSealedScratch}
             isHintPending={shared.pendingKeys.has(`hint:${nodeSpec.nodeId}`)}

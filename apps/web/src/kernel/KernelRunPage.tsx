@@ -4,6 +4,7 @@
  */
 import {
   KERNEL_ID_PATTERN,
+  type NodeId,
   type ProjectedView,
   type RunId,
 } from '@learning-kernel/core';
@@ -13,7 +14,7 @@ import {
   type ToolPlacementConfig,
 } from '@ownclass/web-sdk';
 import type { TeacherAttemptDetailData } from '@tutor/contract';
-import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { z } from 'zod';
 import { AttemptStickyActionBar } from '@/components/patterns/AttemptStickyActionBar';
@@ -21,6 +22,10 @@ import { PageShellContainer } from '@/components/patterns/PageShellContainer';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useOptionalPortalRuntime } from '@/features/runtime/portal-runtime';
+import {
+  ResultReviewLocationContext,
+  useResultReviewLocation,
+} from '@/features/student/result-review-location-store';
 import { useStudentWorkspace } from '@/features/student/student-workspace-layout';
 import type { AttemptSubmitTrigger } from './attempt-session-adapter.js';
 import {
@@ -28,8 +33,8 @@ import {
   type PreservedHintCacheEntry,
   preserveSameVersionPreSubmitHints,
 } from './host-projection-gate.js';
+import { purgeBrowserOfflineTombstone } from './indexeddb-offline-adapter.js';
 import {
-  type AttemptResultFilterKey,
   KernelAttemptResultSummary,
   useAttemptReviewSupplementalData,
 } from './KernelAttemptResultSummary.js';
@@ -38,13 +43,13 @@ import type { HistoricalDeadlineInfo } from './KernelAttemptTimerPill.js';
 import { KernelAttemptWorkspace, type KernelWorkspaceDraftBridge } from './KernelAttemptWorkspace.js';
 import { KernelLessonOutlineFrame } from './KernelLessonOutlineFrame.js';
 import { KernelTeacherGradingWorkspace } from './KernelTeacherGradingWorkspace.js';
-import { purgeBrowserOfflineTombstone } from './indexeddb-offline-adapter.js';
-
+import { kernelEvidenceSyncLedger } from './kernel-evidence-sync-ledger.js';
 import {
   isProjectedViewPayload,
   type KernelWorkspaceFrameContext,
   projectedViewPayloadSchema,
 } from './kernel-view-schema.js';
+
 export {
   isProjectedViewPayload,
   type KernelWorkspaceFrameContext,
@@ -187,7 +192,6 @@ export function KernelRunPage({
   const rawRunId = runIdOverride ?? routeRunId;
   const [state, setState] = useState<BootstrapState>({ kind: 'loading' });
   const [activeView, setActiveView] = useState<ProjectedView | null>(null);
-  const [resultFilterKey, setResultFilterKey] = useState<AttemptResultFilterKey>('all');
   const prevReadOnlyRef = useRef(Boolean(readOnly));
   const syncedReleaseBootRef = useRef<string | null>(null);
   const preservedHintCacheRef = useRef<PreservedHintCacheEntry | null>(null);
@@ -214,7 +218,6 @@ export function KernelRunPage({
   );
 
   useEffect(() => {
-    setResultFilterKey('all');
     syncedReleaseBootRef.current = null;
     preservedHintCacheRef.current = null;
   }, [rawRunId, reviewAttemptId]);
@@ -378,6 +381,60 @@ export function KernelRunPage({
     return preserveSameVersionPreSubmitHints(candidate, activeView, preservedHintCacheRef);
   }, [activeView, latestServerView, portal, reviewSupplemental.refreshedView, state]);
 
+  const breakdownReleased = useMemo(() => {
+    if (portal !== 'student' || state.kind !== 'ready') return false;
+    if (reviewSupplemental.contextMeta !== null) {
+      return reviewSupplemental.contextMeta.answersReleased;
+    }
+    const candidateView =
+      selectFreshestViewForRun(
+        state.data.runId,
+        state.data.initialView,
+        activeView,
+        workspaceLatestServerView,
+      ) ?? state.data.initialView;
+    return state.data.spec.nodes.some((n) => candidateView.nodes?.[n.nodeId]?.feedback !== undefined);
+  }, [activeView, portal, reviewSupplemental.contextMeta, state, workspaceLatestServerView]);
+
+  const resolveTargetNodeId = useCallback(
+    (targetQuestion: string): string | undefined => {
+      if (state.kind !== 'ready') return undefined;
+      const trimmed = targetQuestion.trim();
+      if (!trimmed) return undefined;
+      for (const node of state.data.spec.nodes) {
+        if (node.nodeId === trimmed) return node.nodeId;
+        if (reviewSupplemental.questionKeyByNodeId.get(node.nodeId) === trimmed) return node.nodeId;
+        if (reviewSupplemental.reviewFactByNodeId.get(node.nodeId)?.questionKey === trimmed) return node.nodeId;
+        const ref = node.slots[0]?.itemRef;
+        const item = ref ? publicItemMap.get(`${ref.itemId}@${ref.version}`) : undefined;
+        const payload = item?.publicPayload;
+        if (typeof payload === 'object' && payload !== null && !Array.isArray(payload)) {
+          const qid = Reflect.get(payload, 'id');
+          if (typeof qid === 'string' && qid.trim() === trimmed) return node.nodeId;
+        }
+      }
+      return undefined;
+    },
+    [publicItemMap, reviewSupplemental.questionKeyByNodeId, reviewSupplemental.reviewFactByNodeId, state],
+  );
+
+  const reviewLocation = useResultReviewLocation({
+    enabled: portal === 'student' && Boolean(readOnly) && !isLesson,
+    ready: state.kind === 'ready',
+    runId: supplementalRunId,
+    attemptId: workspaceReviewAttemptId,
+    accountId: (state.kind === 'ready' ? state.data.principalId : undefined) ?? runtime?.subject?.id,
+    namespaceId: state.kind === 'ready' ? state.data.namespaceId : undefined,
+    sessionAborted: runtime?.signal.aborted,
+    breakdownReleased,
+    resolveTargetNodeId,
+    onAutoFocusNode: (targetNodeId) => {
+      if (state.kind === 'ready' && KERNEL_ID_PATTERN.test(targetNodeId)) {
+        kernelEvidenceSyncLedger.getSession(state.data.runId)?.selectNode?.(targetNodeId as NodeId);
+      }
+    },
+  });
+
   switch (state.kind) {
     case 'loading':
       return portal === 'teacher' ? (
@@ -469,8 +526,8 @@ export function KernelRunPage({
           view={effectiveView}
           supplemental={reviewSupplemental}
           releasedReviews={state.data.historicalReview}
-          activeFilter={resultFilterKey}
-          onFilterChange={setResultFilterKey}
+          activeFilter={reviewLocation.reviewScope}
+          onFilterChange={reviewLocation.setReviewScope}
           headerTitle={headerTitle}
           startedAt={startedAt}
           baseUrl={baseUrl}
@@ -502,57 +559,59 @@ export function KernelRunPage({
           : undefined;
 
       return (
-        <div className={showBottomClearance ? 'pb-24' : 'pb-10'}>
-          <KernelAttemptWorkspace
-            runId={state.data.runId}
-            namespaceId={state.data.namespaceId}
-            principalId={state.data.principalId}
-            learnerOpaqueId={state.data.learnerOpaqueId}
-            originErasureSeq={state.data.originErasureSeq}
-            spec={state.data.spec}
-            publicItems={publicItemMap}
-            client={client}
-            initialView={state.data.initialView}
-            latestServerView={workspaceLatestServerView}
-            onActiveViewChange={setActiveView}
-            onDraftBridgeChange={onDraftBridgeChange}
-            toolPlacement={toolPlacement}
-            releasedOrderingReferences={state.data.orderingReferences}
-            releasedReviews={state.data.historicalReview}
-            onCommandComplete={onCommandComplete}
-            readOnly={readOnly}
-            headerTitle={headerTitle}
-            headerSubtitle={headerSubtitle}
-            backHref={resolvedBackHref}
-            backLabel={backLabel}
-            reviewAttemptId={workspaceReviewAttemptId}
-            baseUrl={baseUrl}
-            historicalDeadline={extractHistoricalDeadline(state.data)}
-            startedAt={startedAt}
-            feedbackMode={feedbackMode}
-            isLesson={isLesson}
-            wrapMain={wrapMain}
-            resultSummarySlot={effectiveResultSummary}
-            resultFilterKey={resultFilterKey}
-            reviewSupplemental={reviewSupplemental}
-            onSubmitAttempt={onSubmitAttempt}
-            onHostRequestSubmit={onHostRequestSubmit}
-            hostSubmitting={hostSubmitting}
-            onRedoAttempt={onRedoAttempt}
-            extraBottomActions={extraBottomActions}
-            bottomNoticesSlot={bottomNoticesSlot}
-          />
-          {readOnly && reviewAttemptId ? (
-            <div className="mt-6 w-full">
-              <KernelAttemptReviewPanel
-                attemptId={reviewAttemptId}
-                ownerKey={`${state.data.namespaceId}:${state.data.principalId}`}
-                released={effectiveView.summary !== undefined || Boolean(reviewSupplemental.contextMeta?.answersReleased)}
-                baseUrl={baseUrl}
-              />
-            </div>
-          ) : null}
-        </div>
+        <ResultReviewLocationContext.Provider value={reviewLocation}>
+          <div className={showBottomClearance ? 'pb-24' : 'pb-10'}>
+            <KernelAttemptWorkspace
+              runId={state.data.runId}
+              namespaceId={state.data.namespaceId}
+              principalId={state.data.principalId}
+              learnerOpaqueId={state.data.learnerOpaqueId}
+              originErasureSeq={state.data.originErasureSeq}
+              spec={state.data.spec}
+              publicItems={publicItemMap}
+              client={client}
+              initialView={state.data.initialView}
+              latestServerView={workspaceLatestServerView}
+              onActiveViewChange={setActiveView}
+              onDraftBridgeChange={onDraftBridgeChange}
+              toolPlacement={toolPlacement}
+              releasedOrderingReferences={state.data.orderingReferences}
+              releasedReviews={state.data.historicalReview}
+              onCommandComplete={onCommandComplete}
+              readOnly={readOnly}
+              headerTitle={headerTitle}
+              headerSubtitle={headerSubtitle}
+              backHref={resolvedBackHref}
+              backLabel={backLabel}
+              reviewAttemptId={workspaceReviewAttemptId}
+              baseUrl={baseUrl}
+              historicalDeadline={extractHistoricalDeadline(state.data)}
+              startedAt={startedAt}
+              feedbackMode={feedbackMode}
+              isLesson={isLesson}
+              wrapMain={wrapMain}
+              resultSummarySlot={effectiveResultSummary}
+              resultFilterKey={reviewLocation.reviewScope}
+              reviewSupplemental={reviewSupplemental}
+              onSubmitAttempt={onSubmitAttempt}
+              onHostRequestSubmit={onHostRequestSubmit}
+              hostSubmitting={hostSubmitting}
+              onRedoAttempt={onRedoAttempt}
+              extraBottomActions={extraBottomActions}
+              bottomNoticesSlot={bottomNoticesSlot}
+            />
+            {readOnly && reviewAttemptId ? (
+              <div className="mt-6 w-full">
+                <KernelAttemptReviewPanel
+                  attemptId={reviewAttemptId}
+                  ownerKey={`${state.data.namespaceId}:${state.data.principalId}`}
+                  released={effectiveView.summary !== undefined || Boolean(reviewSupplemental.contextMeta?.answersReleased)}
+                  baseUrl={baseUrl}
+                />
+              </div>
+            ) : null}
+          </div>
+        </ResultReviewLocationContext.Provider>
       );
     }
     default: {

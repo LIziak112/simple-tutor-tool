@@ -9,7 +9,7 @@ import type {
   ProjectedView,
   VerdictTarget,
 } from '@learning-kernel/core';
-import type { PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
+import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
 import type {
   orderingAnswersSchema,
   releasedKernelReviewSchema,
@@ -365,6 +365,9 @@ export interface KernelQuestionFeedbackMountProps {
   readonly isLesson?: boolean | undefined;
   readonly isBlankAnswer?: boolean | undefined;
   readonly answerRelease?: string | undefined;
+  readonly localScope?: string | undefined;
+  readonly client?: OwnClassKernelClient | undefined;
+  readonly submittedInk?: { readonly driverId: string; readonly artifactId: string; readonly revision: number } | undefined;
   readonly showSubmitBar: boolean;
   readonly canWrite: boolean;
   readonly canAmendOpen: boolean;
@@ -432,6 +435,11 @@ export function KernelQuestionFeedbackMount(p: KernelQuestionFeedbackMountProps)
     !kernelEvidenceSyncLedger.hasBottomBarClaim() &&
     pendingNodeConfirm?.triggerNodeId === p.nodeSpec.nodeId;
 
+  const sealedScratchDoc =
+    p.evidence?.scratchEvidence?.state === 'frozen'
+      ? p.evidence.scratchEvidence.document
+      : null;
+
   return (
     <>
       {p.evidence?.scratchEvidence &&
@@ -482,6 +490,10 @@ export function KernelQuestionFeedbackMount(p: KernelQuestionFeedbackMountProps)
           effectiveDeadline={p.view.effectiveDeadline}
           deadlinePassed={p.view.deadlinePassed}
           answerRelease={p.answerRelease}
+          localScope={p.localScope}
+          client={p.client}
+          sealedScratchDoc={sealedScratchDoc}
+          submittedInk={p.submittedInk}
           onHideSpoilersChange={p.onHideSpoilersChange}
         />
       </div>
