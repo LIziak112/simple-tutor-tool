@@ -1,13 +1,18 @@
 /**
- * Submission, amendment, hint, ordering self-review, idempotent operation IDs,
- * in-flight re-entrancy locks, InkDraftVault write draining, and HostProjectionGate projection updates.
+ * Submission, amendment, lesson explicit-blank answer reveal (`D-D2`), hint, ordering self-review,
+ * 4-layer pre-submit sync verification with structured modal confirmation (`A-M4` / `B-D4` / `D-D5`),
+ * settled `readOnly` vault pruning (`B-D10`), and HostProjectionGate projection updates.
  */
 import type {
   ArtifactRef, KernelCommand, NamespaceId, NodeId, OperationId,
   PrincipalId, ProjectedNodeView, ProjectedView, RunId, SlotId, VerdictTarget,
 } from '@learning-kernel/core';
 import type { OwnClassKernelClient, PublicRunSpec, RunBootstrapData } from '@ownclass/web-sdk';
-import { parseFrozenKernelInkDraft, parseKernelInkDraftString } from '@tutor/contract';
+import {
+  parseFrozenKernelInkDraft,
+  parseKernelInkDraftString,
+  studentAnswerSchema,
+} from '@tutor/contract';
 import { type MutableRefObject, useCallback, useEffect, useRef, useState } from 'react';
 import { UI_COPY } from '@/lib/copy';
 import { HostProjectionGate, makeHostProjectionContext } from './host-projection-gate.js';
@@ -20,6 +25,14 @@ import {
   type KernelDraftJournalController, persistSubmissionJournal, type PreparedSubmissionJournal,
   readSubmissionJournalSafely, type SubmissionJournal,
 } from './kernel-draft-journal.js';
+import {
+  collectSingleNodeUnsyncedIssues,
+  flushStoredNodeAnnotation,
+  kernelEvidenceSyncLedger,
+  OFFLINE_SUBMIT_GUARD_MSG,
+  promptNodeUnsyncedConfirmModal,
+  pruneSettledRunVaultEntries,
+} from './kernel-evidence-sync-ledger.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
 import type { KernelAttemptTelemetryController } from './use-kernel-attempt-telemetry.js';
 
@@ -27,6 +40,11 @@ type SubmitCommand = Extract<KernelCommand, { readonly kind: 'submit_delivery' }
 type SpecNode = PublicRunSpec['nodes'][number];
 type SpecNodeSlot = SpecNode['slots'][number];
 type PublicItemMap = ReadonlyMap<string, RunBootstrapData['publicItems'][number]>;
+
+export interface SubmitNodeExecutionOptions {
+  readonly allowBlank?: boolean | undefined;
+  readonly skipUnsyncedModal?: boolean | undefined;
+}
 
 export interface KernelProjectionParams {
   readonly runId: RunId; readonly namespaceId: NamespaceId | undefined;
@@ -72,6 +90,31 @@ export function useKernelProjectionState(p: KernelProjectionParams): KernelProje
   return { view, latestViewRef, setView, acceptServerProjection };
 }
 
+function hasEffectiveScalarAnswerText(rawValue: string): boolean {
+  const trimmed = rawValue.trim();
+  if (trimmed.length === 0) return false;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = studentAnswerSchema.safeParse(JSON.parse(trimmed));
+      if (parsed.success) {
+        switch (parsed.data.kind) {
+          case 'fill': return parsed.data.values.some((v) => v.trim().length > 0);
+          case 'matching': return Object.keys(parsed.data.pairs).length > 0;
+          case 'ordering': return parsed.data.sequence.length > 0;
+          case 'multi': return parsed.data.indexes.length > 0;
+          case 'final': return parsed.data.finalAnswer.trim().length > 0;
+          case 'response': return parsed.data.body.trim().length > 0;
+          case 'choice':
+          case 'judge': return true;
+        }
+      }
+    } catch {
+      // Non-JSON scalar answers fall back to non-empty trimmed check
+    }
+  }
+  return true;
+}
+
 function isOperationDelivered(nodeView: ProjectedNodeView, opId: OperationId): boolean {
   return Boolean(nodeView.attempts?.some((a) => a.deliveries.some((d) => d.operationId === opId)));
 }
@@ -104,7 +147,9 @@ function resolveSlotScalarEntry(slot: SpecNodeSlot, key: string, publicItems: Pu
   if (fixed !== undefined) return { kind: 'scalar', slotId: slot.slotId, value: fixed };
   const cloudScalar = drafts.cloudDrafts.valueAt(`scalar:${key}`);
   const localScalar = drafts.latestScalarDraftsRef?.current[key] ?? drafts.scalarDrafts[key] ?? '';
-  return { kind: 'scalar', slotId: slot.slotId, value: cloudScalar === undefined ? localScalar : unwrapLegacyAnswerValue(cloudScalar) };
+  const value = cloudScalar === undefined ? localScalar : unwrapLegacyAnswerValue(cloudScalar);
+  if (!hasEffectiveScalarAnswerText(value)) return null;
+  return { kind: 'scalar', slotId: slot.slotId, value };
 }
 
 function collectPreparedNodeEntries(nodeSpec: SpecNode, openAttempt: NonNullable<ProjectedNodeView['attempts']>[number] | undefined, amendedSlots: ProjectedNodeView['activeAmendTargetsBySlot'] | undefined, publicItems: PublicItemMap, drafts: KernelDraftJournalController): { readonly entries: PreparedSubmissionJournal['entries']; readonly companionInk?: PreparedSubmissionJournal['companionInk'] } {
@@ -126,13 +171,13 @@ function collectPreparedNodeEntries(nodeSpec: SpecNode, openAttempt: NonNullable
   return { entries, ...(companionInk ? { companionInk } : {}) };
 }
 
-function buildPreparedJournal(nodeSpec: SpecNode, nodeView: ProjectedNodeView, canAmend: boolean, publicItems: PublicItemMap, drafts: KernelDraftJournalController, telemetry: KernelAttemptTelemetryController | undefined): PreparedSubmissionJournal {
+function buildPreparedJournal(nodeSpec: SpecNode, nodeView: ProjectedNodeView, canAmend: boolean, publicItems: PublicItemMap, drafts: KernelDraftJournalController, telemetry: KernelAttemptTelemetryController | undefined): PreparedSubmissionJournal | null {
   if (drafts.failedDraftWrites.current.size) throw new Error('请先重试保存本机草稿。');
   const openAttemptId = nodeView.currentOpenAttemptId;
   const openAttempt = nodeView.attempts?.find((a) => a.attemptId === openAttemptId);
   const amendedSlots = canAmend && openAttemptId ? nodeView.activeAmendTargetsBySlot : undefined;
   const { entries, companionInk } = collectPreparedNodeEntries(nodeSpec, openAttempt, amendedSlots, publicItems, drafts);
-  if (!entries.length) throw new Error('请先填写答案或完成手写作答后再提交。');
+  if (!entries.length) return null;
   const clientElapsedMs = telemetry ? Math.max(0, Math.round(telemetry.snapshotNodeElapsedMs(nodeSpec.nodeId))) : undefined;
   return {
     state: 'prepared', operationId: makeStableOpId(amendedSlots ? 'amd' : 'sub'), amendments: amendedSlots,
@@ -143,19 +188,40 @@ function buildPreparedJournal(nodeSpec: SpecNode, nodeView: ProjectedNodeView, c
   };
 }
 
+function buildLessonBlankSubmitCommand(
+  runId: RunId, nodeSpec: SpecNode, nodeView: ProjectedNodeView, canAmend: boolean,
+  telemetry: KernelAttemptTelemetryController | undefined,
+): SubmitCommand {
+  const openAttemptId = nodeView.currentOpenAttemptId;
+  const openAttempt = nodeView.attempts?.find((a) => a.attemptId === openAttemptId);
+  const amendedSlots = canAmend && openAttemptId ? nodeView.activeAmendTargetsBySlot : undefined;
+  const pendingSlots = nodeSpec.slots.filter((slot) => !isSlotAlreadyDelivered(openAttempt, amendedSlots, slot.slotId));
+  const slotsToSeal = pendingSlots.length > 0 ? pendingSlots : nodeSpec.slots;
+  const clientElapsedMs = telemetry ? Math.max(0, Math.round(telemetry.snapshotNodeElapsedMs(nodeSpec.nodeId))) : undefined;
+  return {
+    kind: 'submit_delivery', runId, nodeId: nodeSpec.nodeId, operationId: makeStableOpId('blk'),
+    attemptIntent: openAttemptId ? { mode: 'continue', attemptId: openAttemptId } : { mode: 'start_new', expectedAttemptCount: nodeView.attemptCount },
+    entries: slotsToSeal.map((slot) => {
+      const prior = amendedSlots?.[slot.slotId];
+      return { slotId: slot.slotId, payload: { kind: 'explicit_blank' as const }, ...(prior ? { amendsDeliveryId: prior } : {}) };
+    }),
+    ...(clientElapsedMs !== undefined ? { clientElapsedMs } : {}),
+  };
+}
+
 interface SubmissionExecContext {
   readonly runId: RunId; readonly nodeId: NodeId; readonly localScope: string; readonly journalKey: string;
   readonly client: OwnClassKernelClient; readonly mounted: MutableRefObject<boolean>;
+  readonly getView: () => ProjectedView | null;
+  readonly getDrafts: () => KernelDraftJournalController;
   readonly acceptServerProjection: (nextView: ProjectedView) => boolean;
   readonly onCommandComplete: (() => void) | undefined; readonly setErrorMsg: (msg: string | null) => void;
-  readonly drafts: KernelDraftJournalController; readonly scratchFlushers: MutableRefObject<Map<string, () => Promise<boolean>>>;
+  readonly scratchFlushers: MutableRefObject<Map<string, () => Promise<boolean>>>;
   readonly telemetry?: KernelAttemptTelemetryController | undefined;
+  readonly allowBlank: boolean;
+  readonly skipUnsyncedModal: boolean;
 }
 
-/**
- * Defense-in-depth journal retention: never discard `submissionJournal` on transient,
- * gateway-unavailable, or session-expired (`UNAUTHORIZED`) responses.
- */
 function shouldDiscardJournalOnPermanentError(error: { readonly code: string; readonly retryable: boolean }): boolean {
   return !error.retryable && error.code !== 'CAPABILITY_UNAVAILABLE' && error.code !== 'UNAUTHORIZED';
 }
@@ -224,9 +290,7 @@ function isAttemptIntentStale(latestNode: ProjectedNodeView, intent: SubmitComma
 }
 
 function validateJournalAgainstCurrentSpec(
-  journal: SubmissionJournal,
-  nodeSpec: SpecNode,
-  nodeView: ProjectedNodeView,
+  journal: SubmissionJournal, nodeSpec: SpecNode, nodeView: ProjectedNodeView,
 ): { readonly valid: true } | { readonly valid: false; readonly reason: 'slot_snapshot_changed' | 'stale_attempt_intent' } {
   const currentSig = computeNodeSlotSignature(nodeSpec);
   if (journal.specSlotSignature !== undefined && journal.specSlotSignature !== currentSig) {
@@ -237,9 +301,7 @@ function validateJournalAgainstCurrentSpec(
     for (const entry of journal.entries) {
       const slot = slotById.get(entry.slotId);
       if (!slot) return { valid: false, reason: 'slot_snapshot_changed' };
-      if (entry.kind === 'scalar' && !slot.acceptKinds.includes('scalar')) {
-        return { valid: false, reason: 'slot_snapshot_changed' };
-      }
+      if (entry.kind === 'scalar' && !slot.acceptKinds.includes('scalar')) return { valid: false, reason: 'slot_snapshot_changed' };
       if (
         (entry.kind === 'ink' || entry.kind === 'artifact_ref') &&
         (!slot.acceptKinds.includes('artifact_ref') ||
@@ -253,9 +315,7 @@ function validateJournalAgainstCurrentSpec(
     for (const entry of journal.entries) {
       const slot = slotById.get(entry.slotId);
       if (!slot) return { valid: false, reason: 'slot_snapshot_changed' };
-      if (entry.payload.kind === 'scalar' && !slot.acceptKinds.includes('scalar')) {
-        return { valid: false, reason: 'slot_snapshot_changed' };
-      }
+      if (entry.payload.kind === 'scalar' && !slot.acceptKinds.includes('scalar')) return { valid: false, reason: 'slot_snapshot_changed' };
       if (
         entry.payload.kind === 'artifact_ref' &&
         (!slot.acceptKinds.includes('artifact_ref') || slot.artifactDriverId !== entry.payload.ref.driverId)
@@ -266,14 +326,10 @@ function validateJournalAgainstCurrentSpec(
   }
   if (journal.amendments) {
     for (const amendedSlotId of Object.keys(journal.amendments)) {
-      if (!slotById.has(amendedSlotId as SlotId)) {
-        return { valid: false, reason: 'slot_snapshot_changed' };
-      }
+      if (!slotById.has(amendedSlotId as SlotId)) return { valid: false, reason: 'slot_snapshot_changed' };
     }
   }
-  if (isAttemptIntentStale(nodeView, journal.attemptIntent)) {
-    return { valid: false, reason: 'stale_attempt_intent' };
-  }
+  if (isAttemptIntentStale(nodeView, journal.attemptIntent)) return { valid: false, reason: 'stale_attempt_intent' };
   return { valid: true };
 }
 
@@ -285,7 +341,7 @@ async function handleSubmitConflict(ctx: SubmissionExecContext, command: SubmitC
   if (!latestNode) return { handled: false, succeeded: false };
   if (isOperationDelivered(latestNode, command.operationId)) {
     clearSubmissionJournal(ctx.journalKey, command.operationId);
-    ctx.drafts.clearNodeDirtyInk(ctx.nodeId);
+    ctx.getDrafts().clearNodeDirtyInk(ctx.nodeId);
     ctx.onCommandComplete?.();
     return { handled: true, succeeded: true };
   }
@@ -297,9 +353,8 @@ async function handleSubmitConflict(ctx: SubmissionExecContext, command: SubmitC
 
 async function reconcileSubmitJournal(ctx: SubmissionExecContext, command: SubmitCommand, res: Awaited<ReturnType<OwnClassKernelClient['executeCommand']>>): Promise<{ readonly handled: boolean; readonly succeeded: boolean }> {
   if (!res.ok && res.error.code === 'CONCURRENCY_CONFLICT') return handleSubmitConflict(ctx, command);
-  if (res.ok) {
-    clearSubmissionJournal(ctx.journalKey, command.operationId);
-  } else if (shouldDiscardJournalOnPermanentError(res.error)) {
+  if (res.ok) clearSubmissionJournal(ctx.journalKey, command.operationId);
+  else if (shouldDiscardJournalOnPermanentError(res.error)) {
     invalidateSubmissionJournal(ctx.journalKey, `permanent_${res.error.code}`, command.operationId);
   }
   return { handled: false, succeeded: false };
@@ -310,8 +365,21 @@ async function finalizeSubmitCommand(ctx: SubmissionExecContext, command: Submit
   if (conflict.handled) return conflict.succeeded;
   if (!ctx.mounted.current) return false;
   if (res.ok) {
-    ctx.drafts.clearNodeDirtyInk(ctx.nodeId);
-    ctx.acceptServerProjection(res.value.view);
+    ctx.getDrafts().clearNodeDirtyInk(ctx.nodeId);
+    let projectedView = res.value.view;
+    if (
+      ctx.allowBlank &&
+      projectedView.nodes?.[ctx.nodeId]?.allowedCommands.includes('request_reveal') &&
+      projectedView.nodes?.[ctx.nodeId]?.feedback?.assets?.['answer'] === undefined
+    ) {
+      const revRes = await ctx.client.executeCommand(ctx.runId, {
+        kind: 'record_observation', runId: ctx.runId, nodeId: ctx.nodeId,
+        operationId: makeStableOpId('rev'), observationType: 'reveal',
+        meta: { source: 'lesson_show_answer' },
+      });
+      if (revRes.ok) projectedView = revRes.value.view;
+    }
+    ctx.acceptServerProjection(projectedView);
     ctx.onCommandComplete?.();
     return true;
   }
@@ -323,45 +391,68 @@ async function finalizeSubmitCommand(ctx: SubmissionExecContext, command: Submit
 }
 
 async function verifyDraftAndScratchSync(ctx: SubmissionExecContext, hasJournal: boolean, deadlinePassed: boolean): Promise<boolean> {
+  let cloudFlushUnsettled = false;
   if (!hasJournal) {
-    const sync = await ctx.drafts.cloudDrafts.flush(ctx.nodeId);
+    const sync = await ctx.getDrafts().cloudDrafts.flush(ctx.nodeId);
     if (sync.conflicted) throw new Error('请先选择本机或云端作答草稿。');
     if (deadlinePassed && sync.unsettled) throw new Error('只能补交已在截止前同步到云端的作答。');
+    cloudFlushUnsettled = sync.unsettled;
   }
   const flushScratch = ctx.scratchFlushers.current.get(ctx.nodeId);
-  const confirmed = await (flushScratch ? flushScratch() : flushStoredScratchpad(ctx.runId, ctx.nodeId, ctx.localScope));
+  const scratchConfirmed = await (flushScratch ? flushScratch() : flushStoredScratchpad(ctx.runId, ctx.nodeId, ctx.localScope));
+  const annConfirmed = await flushStoredNodeAnnotation(ctx.client, ctx.runId, ctx.nodeId, ctx.localScope);
   if (!ctx.mounted.current) return false;
-  return confirmed || window.confirm('本机演算纸尚未同步。继续提交只会封存云端已确认的演算纸，确定继续吗？');
+
+  const unsyncedIssues = collectSingleNodeUnsyncedIssues({
+    runId: ctx.runId, nodeId: ctx.nodeId, localScope: ctx.localScope,
+    getView: ctx.getView, getDrafts: ctx.getDrafts,
+    hasJournal, cloudFlushUnsettled, scratchConfirmed, annConfirmed,
+  });
+  if (unsyncedIssues.length === 0 || ctx.skipUnsyncedModal) return true;
+  return promptNodeUnsyncedConfirmModal({
+    runId: ctx.runId, nodeId: ctx.nodeId, localScope: ctx.localScope,
+    mounted: ctx.mounted, getView: ctx.getView, getDrafts: ctx.getDrafts,
+    hasJournal, initialIssues: unsyncedIssues,
+  });
 }
 
-async function prepareAndFreezeJournal(ctx: SubmissionExecContext, existing: SubmissionJournal | undefined, nodeSpec: SpecNode, nodeView: ProjectedNodeView, canAmend: boolean, publicItems: PublicItemMap): Promise<FrozenSubmissionJournal | null> {
+async function prepareAndFreezeJournal(ctx: SubmissionExecContext, existing: SubmissionJournal | undefined, nodeSpec: SpecNode, nodeView: ProjectedNodeView, canAmend: boolean, publicItems: PublicItemMap): Promise<FrozenSubmissionJournal | 'BLANK_LESSON_NODE' | null> {
+  const drafts = ctx.getDrafts();
   let journal = existing;
   if (!journal) {
     if (!ctx.mounted.current) return null;
-    journal = buildPreparedJournal(nodeSpec, nodeView, canAmend, publicItems, ctx.drafts, ctx.telemetry);
+    const prepared = buildPreparedJournal(nodeSpec, nodeView, canAmend, publicItems, drafts, ctx.telemetry);
+    if (!prepared) {
+      if (ctx.allowBlank) return 'BLANK_LESSON_NODE';
+      throw new Error('请先填写答案或完成手写作答后再提交。');
+    }
+    journal = prepared;
     await persistSubmissionJournal(ctx.journalKey, journal);
   }
   if (journal.state === 'prepared') {
     const frozen = await freezeJournalEntries(ctx, journal);
     if (!frozen) return null;
     journal = frozen;
-    ctx.drafts.frozenInMemory.current.set(ctx.nodeId, journal);
+    drafts.frozenInMemory.current.set(ctx.nodeId, journal);
   }
-  if (ctx.drafts.frozenInMemory.current.has(ctx.nodeId)) {
+  if (drafts.frozenInMemory.current.has(ctx.nodeId)) {
     await persistSubmissionJournal(ctx.journalKey, journal);
-    ctx.drafts.frozenInMemory.current.delete(ctx.nodeId);
+    drafts.frozenInMemory.current.delete(ctx.nodeId);
   }
   return journal;
 }
 
 async function runNodeSubmissionFlow(ctx: SubmissionExecContext, nodeSpec: SpecNode, nodeView: ProjectedNodeView, deadlinePassed: boolean, canAmend: boolean, publicItems: PublicItemMap): Promise<boolean> {
-  // IR-08a Invariant 2: Drain all in-flight InkDraftVault IDB writes on 0ms lift-pen -> submit
-  await ctx.drafts.drainVaultWrites?.();
-  const existing = ctx.drafts.frozenInMemory.current.get(ctx.nodeId) ?? readSubmissionJournalSafely(ctx.journalKey);
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error(OFFLINE_SUBMIT_GUARD_MSG);
+  }
+  const drafts = ctx.getDrafts();
+  await drafts.drainVaultWrites?.();
+  const existing = drafts.frozenInMemory.current.get(ctx.nodeId) ?? readSubmissionJournalSafely(ctx.journalKey);
   if (existing && isOperationDelivered(nodeView, existing.operationId)) {
     clearSubmissionJournal(ctx.journalKey, existing.operationId);
-    ctx.drafts.frozenInMemory.current.delete(ctx.nodeId);
-    ctx.drafts.clearNodeDirtyInk(ctx.nodeId);
+    drafts.frozenInMemory.current.delete(ctx.nodeId);
+    drafts.clearNodeDirtyInk(ctx.nodeId);
     ctx.onCommandComplete?.();
     return true;
   }
@@ -369,7 +460,7 @@ async function runNodeSubmissionFlow(ctx: SubmissionExecContext, nodeSpec: SpecN
     const compatibility = validateJournalAgainstCurrentSpec(existing, nodeSpec, nodeView);
     if (!compatibility.valid) {
       invalidateSubmissionJournal(ctx.journalKey, compatibility.reason, existing.operationId);
-      ctx.drafts.frozenInMemory.current.delete(ctx.nodeId);
+      drafts.frozenInMemory.current.delete(ctx.nodeId);
       ctx.setErrorMsg(
         compatibility.reason === 'stale_attempt_intent'
           ? '检测到其他窗口已更新作答，请确认当前答案后重新提交。'
@@ -378,11 +469,18 @@ async function runNodeSubmissionFlow(ctx: SubmissionExecContext, nodeSpec: SpecN
       return false;
     }
   }
+  if (!existing && !ctx.allowBlank) {
+    const precheck = buildPreparedJournal(nodeSpec, nodeView, canAmend, publicItems, drafts, ctx.telemetry);
+    if (!precheck) throw new Error('请先填写答案或完成手写作答后再提交。');
+  }
   if (!(await verifyDraftAndScratchSync(ctx, Boolean(existing), deadlinePassed))) return false;
   if (!existing) await ctx.telemetry?.flushBeforeNodeSubmit(ctx.nodeId);
   const frozen = await prepareAndFreezeJournal(ctx, existing, nodeSpec, nodeView, canAmend, publicItems);
   if (!frozen) return false;
-  const command = buildSubmitCommand(ctx.runId, ctx.nodeId, frozen);
+  const command =
+    frozen === 'BLANK_LESSON_NODE'
+      ? buildLessonBlankSubmitCommand(ctx.runId, nodeSpec, nodeView, canAmend, ctx.telemetry)
+      : buildSubmitCommand(ctx.runId, ctx.nodeId, frozen);
   return finalizeSubmitCommand(ctx, command, await ctx.client.executeCommand(ctx.runId, command));
 }
 
@@ -434,7 +532,9 @@ async function fetchInitialViewEffect(runId: RunId, signal: AbortSignal, activeR
 export interface UseKernelSubmissionActionsParams {
   readonly runId: RunId; readonly localScope: string | undefined; readonly readOnly: boolean;
   readonly client: OwnClassKernelClient; readonly publicItems: PublicItemMap; readonly initialView: ProjectedView | undefined;
-  readonly projection: KernelProjectionController; readonly drafts: KernelDraftJournalController; readonly telemetry?: KernelAttemptTelemetryController | undefined; readonly onCommandComplete: (() => void) | undefined;
+  readonly projection: KernelProjectionController; readonly drafts: KernelDraftJournalController;
+  readonly telemetry?: KernelAttemptTelemetryController | undefined; readonly onCommandComplete: (() => void) | undefined;
+  readonly isLesson?: boolean | undefined;
 }
 
 function canRecordNodeVerdict(view: ProjectedView | null, nodeId: NodeId): boolean {
@@ -462,6 +562,26 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
   };
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+
+  useEffect(() => {
+    return kernelEvidenceSyncLedger.registerSession({
+      runId: p.runId, localScope: p.localScope, readOnly: p.readOnly, client: p.client,
+      getView: () => latestParamsRef.current.projection.latestViewRef.current ?? latestParamsRef.current.projection.view,
+      getDrafts: () => latestParamsRef.current.drafts,
+      scratchFlushers, setErrorMsg,
+    });
+  }, [p.client, p.localScope, p.readOnly, p.runId]);
+
+  const hasActiveConflict =
+    Object.keys(p.drafts.cloudDrafts.bannerDigestByNode ?? {}).length > 0 ||
+    p.drafts.cloudDrafts.rows.some((r) => r.conflict !== undefined);
+  useEffect(() => {
+    if (!p.readOnly || hasActiveConflict || !p.localScope) return;
+    void pruneSettledRunVaultEntries({
+      runId: p.runId, localScope: p.localScope, readOnly: p.readOnly, hasActiveConflict,
+    });
+  }, [hasActiveConflict, p.localScope, p.readOnly, p.runId]);
+
   useEffect(() => {
     activeRunIdRef.current = p.runId;
     if (p.initialView?.runId === p.runId) { p.projection.acceptServerProjection(p.initialView); return; }
@@ -488,7 +608,7 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
     })());
   }, []);
 
-  const submitOrAmendNodeStrict = useCallback(async (nodeSpec: SpecNode): Promise<boolean> => {
+  const submitOrAmendNodeStrict = useCallback(async (nodeSpec: SpecNode, options?: SubmitNodeExecutionOptions): Promise<boolean> => {
     const cur = latestParamsRef.current;
     const nodeId = nodeSpec.nodeId;
     const lockKey = `submit:${nodeId}`;
@@ -502,8 +622,13 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
         const ctx: SubmissionExecContext = {
           runId: cur.runId, nodeId, localScope: cur.localScope,
           journalKey: draftStorageKey(cur.localScope, 'submission', nodeId),
-          client: cur.client, mounted, acceptServerProjection: cur.projection.acceptServerProjection,
-          onCommandComplete: () => latestParamsRef.current.onCommandComplete?.(), setErrorMsg, drafts: cur.drafts, scratchFlushers, telemetry: cur.telemetry,
+          client: cur.client, mounted,
+          getView: () => latestParamsRef.current.projection.latestViewRef.current ?? latestParamsRef.current.projection.view,
+          getDrafts: () => latestParamsRef.current.drafts,
+          acceptServerProjection: cur.projection.acceptServerProjection,
+          onCommandComplete: () => latestParamsRef.current.onCommandComplete?.(), setErrorMsg, scratchFlushers, telemetry: cur.telemetry,
+          allowBlank: Boolean(options?.allowBlank || cur.isLesson),
+          skipUnsyncedModal: Boolean(options?.skipUnsyncedModal || kernelEvidenceSyncLedger.isWholeSubmitBypassActive(cur.runId)),
         };
         return await runNodeSubmissionFlow(ctx, nodeSpec, target.nodeView, target.view.deadlinePassed, target.canAmend, cur.publicItems);
       } catch (err) {
@@ -516,8 +641,8 @@ export function useKernelSubmissionActions(p: UseKernelSubmissionActionsParams) 
     })());
   }, []);
 
-  const handleSubmitOrAmendNode = useCallback(async (nodeSpec: SpecNode) => {
-    await submitOrAmendNodeStrict(nodeSpec);
+  const handleSubmitOrAmendNode = useCallback(async (nodeSpec: SpecNode, options?: SubmitNodeExecutionOptions) => {
+    await submitOrAmendNodeStrict(nodeSpec, options);
   }, [submitOrAmendNodeStrict]);
 
   const handleRequestHint = useCallback(async (nodeId: NodeId) => {

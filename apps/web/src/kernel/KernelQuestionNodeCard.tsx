@@ -4,9 +4,7 @@
  *
  * Protected handwriting ancestor container: zero transform / filter / backdrop-filter / contain.
  */
-import type {
-  NodeId, ProjectedNodeView, ProjectedView, RunId, VerdictTarget,
-} from '@learning-kernel/core';
+import type { NodeId, ProjectedNodeView, ProjectedView, RunId, VerdictTarget } from '@learning-kernel/core';
 import {
   type OwnClassKernelClient, type PublicRunSpec, parseQuestionSlotMeta,
   type RunBootstrapData, type ToolActivationController, type ToolPlacementConfig,
@@ -17,11 +15,14 @@ import {
 } from '@tutor/contract';
 import {
   memo, type MutableRefObject, type ReactNode, useCallback,
-  useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore,
+  useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
 } from 'react';
 import type { z } from 'zod';
 import { LearningHostContext } from '@/features/learning-context/learning-context-store';
 import { type DirectiveFillState, DirectiveSessionProvider } from '@/features/markdown/directives/session-context';
+import {
+  resolveEffectiveScratchpadLayout, SCRATCHPAD_AUTO_SIDE_MIN_WIDTH, useScratchpadLayoutPreference,
+} from '@/features/practice-prefs/scratchpad-layout-store';
 import { HANDWRITTEN_TYPES } from '@/features/question-display/answer-format';
 import { BlockHost } from './BlockHost.js';
 import { hasNonBlankNodeDelivery, resolveNodeCompletion } from './KernelAttemptAnswerCard.js';
@@ -32,29 +33,28 @@ import { resolveChoiceReviewComparison } from './KernelNodeFeedbackSection.js';
 import type { ScratchpadLayoutMode } from './KernelNoteScratchpad.js';
 import { KernelQuestionCardHeader } from './KernelQuestionCardHeader.js';
 import {
-  KernelQuestionFeedbackMount,
-  QuestionAiDockContainer,
-  resolveNodeOutcomeBadge,
-  useEffectiveNodeSelfReviewState,
+  KernelQuestionFeedbackMount, QuestionAiDockContainer, resolveNodeOutcomeBadge, useEffectiveNodeSelfReviewState,
 } from './KernelQuestionFeedbackMount.js';
 import { readStoredScratchStrokeCount, type useStudentSubmittedEvidence } from './KernelScratchpadPanel.js';
+import { KernelStemContextPreview } from './KernelStemContextPreview.js';
 import {
   deriveNodeFlags, extractScalarDraftsFromView, type IndexedNode, OPTION_CARD_TYPES,
   parseFillDraftValues, resolveCardClassNames, resolveReviewStripeClass, serializeFillDraftValues,
 } from './kernel-attempt-formatters.js';
 import { hasActiveInkStrokes, type KernelDraftJournalController } from './kernel-draft-journal.js';
+import { kernelEvidenceSyncLedger } from './kernel-evidence-sync-ledger.js';
 import { fixedOrderingScalar } from './OrderingSlotInput.js';
-import {
-  createReactBlockRegistry, createReactToolMountRegistry, type KernelToolExtra,
-} from './react-registries.js';
+import { createReactBlockRegistry, createReactToolMountRegistry, type KernelToolExtra } from './react-registries.js';
 import {
   type ChoiceReviewComparisonMeta, countInlineStemBlanks, createReactSlotInputRegistry,
   type FormalInkSlotMountProps, type OwnClassSlotInputContext, readMatchingInput,
 } from './slot-input-renderers.js';
 import { ToolSurfaceHost } from './ToolMountHost.js';
+import type { SubmitNodeExecutionOptions } from './use-kernel-submission-actions.js';
 
 export { parseFillDraftValues, serializeFillDraftValues };
 
+export const SCRATCHPAD_KEEP_ALIVE_MS = 45_000;
 export const SHARED_BLOCK_REGISTRY = createReactBlockRegistry();
 export const SHARED_TOOL_REGISTRY = createReactToolMountRegistry();
 const SHARED_SLOT_INPUT_REGISTRY = createReactSlotInputRegistry();
@@ -103,7 +103,7 @@ export interface KernelWorkspaceSharedProps {
   readonly onResetOrderingReview?: (
     (nodeId: NodeId, target: Extract<VerdictTarget, { scope: 'slot' }>, revision: number) => Promise<void>
   ) | undefined;
-  readonly onSubmitOrAmendNode: (nodeSpec: SpecNode) => Promise<void>;
+  readonly onSubmitOrAmendNode: (nodeSpec: SpecNode, options?: SubmitNodeExecutionOptions) => Promise<void>;
   readonly onRequestHint: (nodeId: NodeId) => Promise<void>;
 }
 
@@ -143,6 +143,16 @@ function resolveFallbackDeliveredInk(nodeView: ProjectedNodeView): import('@lear
   return undefined;
 }
 
+function resolveFallbackViewportWidth(): number {
+  if (typeof window === 'undefined') return 0;
+  const mq = window.matchMedia?.(`(min-width: ${SCRATCHPAD_AUTO_SIDE_MIN_WIDTH}px)`);
+  return mq?.matches ? Math.max(window.innerWidth || 0, SCRATCHPAD_AUTO_SIDE_MIN_WIDTH) : (window.innerWidth || 0);
+}
+
+function renderReadonlyStemBlock(item: PublicItem): ReactNode {
+  return SHARED_BLOCK_REGISTRY.render({ item, mode: 'readonly' });
+}
+
 function QuestionInkPreviewList({
   runId, nodeSpec, client, canWrite, submittedInk, frozenInk, inkDrafts,
 }: {
@@ -169,10 +179,9 @@ function QuestionInkPreviewList({
   const hasAnyLocalStrokeHistory = nodeSpec.slots.some(
     (slot) => (inkDrafts[`${nodeSpec.nodeId}:${slot.slotId}`]?.strokes.length ?? 0) > 0,
   );
-  if (submittedInk && !hasAnyLocalStrokeHistory) {
-    return <KernelInkViewer runId={runId} nodeId={nodeSpec.nodeId} artifactRef={submittedInk} client={client} />;
-  }
-  return null;
+  return submittedInk && !hasAnyLocalStrokeHistory ? (
+    <KernelInkViewer runId={runId} nodeId={nodeSpec.nodeId} artifactRef={submittedInk} client={client} />
+  ) : null;
 }
 
 function QuestionStemAndSlots(p: {
@@ -199,11 +208,7 @@ function QuestionStemAndSlots(p: {
     <div id={p.annotationTargetId} className="relative space-y-3">
       {stemNode ? (
         <div data-slot="question-stem">
-          {p.fillSessionState ? (
-            <DirectiveSessionProvider fill={p.fillSessionState}>{stemNode}</DirectiveSessionProvider>
-          ) : (
-            stemNode
-          )}
+          {p.fillSessionState ? <DirectiveSessionProvider fill={p.fillSessionState}>{stemNode}</DirectiveSessionProvider> : stemNode}
         </div>
       ) : null}
       <QuestionInkPreviewList
@@ -218,12 +223,10 @@ function QuestionStemAndSlots(p: {
           const hasFormalInkOnSlot = !p.readOnly && p.canWrite && p.isHandwritten;
           const formalInkProps: FormalInkSlotMountProps | undefined = hasFormalInkOnSlot
             ? {
-                draftKey,
-                inputEnabled: p.canWrite && !p.isSubmitPending,
+                draftKey, inputEnabled: p.canWrite && !p.isSubmitPending,
                 initial: p.drafts.inkDrafts[draftKey],
                 onInkChange: (doc) => p.drafts.changeInkDraft(draftKey, doc),
-                stemPreview: p.stemPreviewNode,
-                expanded: p.formalInkExpanded,
+                stemPreview: p.stemPreviewNode, expanded: p.formalInkExpanded,
                 onExpandedChange: p.onFormalInkExpandedChange,
               }
             : undefined;
@@ -233,9 +236,7 @@ function QuestionStemAndSlots(p: {
               : undefined;
           const rawValue = (p.readOnly ? undefined : fixedOrderingScalar(slotItem)) ?? p.drafts.scalarDrafts[draftKey] ?? '';
           const slotCtx: OwnClassSlotInputContext = {
-            nodeId: p.nodeSpec.nodeId,
-            slot,
-            item: slotItem,
+            nodeId: p.nodeSpec.nodeId, slot, item: slotItem,
             meta: {
               ...parsedMeta,
               matching: readMatchingInput(slotItem, p.nodeSpec.materialRefs, p.publicItems),
@@ -248,8 +249,7 @@ function QuestionStemAndSlots(p: {
             onChange: (nextVal) => p.drafts.changeScalarDraft(p.nodeSpec.nodeId, slot, nextVal),
           };
           const renderedSlot = SHARED_SLOT_INPUT_REGISTRY.render(slotCtx);
-          if (renderedSlot === null) return null;
-          return (
+          return renderedSlot === null ? null : (
             <div key={slot.slotId} onBlur={() => void p.drafts.cloudDrafts.flush(p.nodeSpec.nodeId)}>
               {renderedSlot}
             </div>
@@ -260,12 +260,9 @@ function QuestionStemAndSlots(p: {
               const draftKey = `${p.nodeSpec.nodeId}:${slot.slotId}`;
               return (
                 <KernelFormalInkWorkspace
-                  key={slot.slotId} draftKey={draftKey}
-                  inputEnabled={p.canWrite && !p.isSubmitPending}
-                  initial={p.drafts.inkDrafts[draftKey]}
-                  onInkChange={(doc) => p.drafts.changeInkDraft(draftKey, doc)}
-                  stemPreview={p.stemPreviewNode} expanded={p.formalInkExpanded}
-                  onExpandedChange={p.onFormalInkExpandedChange}
+                  key={slot.slotId} draftKey={draftKey} inputEnabled={p.canWrite && !p.isSubmitPending}
+                  initial={p.drafts.inkDrafts[draftKey]} onInkChange={(doc) => p.drafts.changeInkDraft(draftKey, doc)}
+                  stemPreview={p.stemPreviewNode} expanded={p.formalInkExpanded} onExpandedChange={p.onFormalInkExpandedChange}
                 />
               );
             })
@@ -275,17 +272,11 @@ function QuestionStemAndSlots(p: {
   );
 }
 
-function areQuestionNodeCardPropsEqual(
-  prev: KernelQuestionNodeCardProps,
-  next: KernelQuestionNodeCardProps,
-): boolean {
+function areQuestionNodeCardPropsEqual(prev: KernelQuestionNodeCardProps, next: KernelQuestionNodeCardProps): boolean {
   if (
-    prev.entry.nodeSpec !== next.entry.nodeSpec ||
-    prev.entry.idx !== next.entry.idx ||
-    prev.inMaterialSplit !== next.inMaterialSplit ||
-    prev.isFlagged !== next.isFlagged ||
-    prev.isUnsure !== next.isUnsure ||
-    Boolean(prev.onToggleFlagged) !== Boolean(next.onToggleFlagged) ||
+    prev.entry.nodeSpec !== next.entry.nodeSpec || prev.entry.idx !== next.entry.idx ||
+    prev.inMaterialSplit !== next.inMaterialSplit || prev.isFlagged !== next.isFlagged ||
+    prev.isUnsure !== next.isUnsure || Boolean(prev.onToggleFlagged) !== Boolean(next.onToggleFlagged) ||
     Boolean(prev.onToggleUnsure) !== Boolean(next.onToggleUnsure)
   ) {
     return false;
@@ -295,31 +286,19 @@ function areQuestionNodeCardPropsEqual(
   if (ps === ns) return true;
   const nid = next.entry.nodeSpec.nodeId;
   if (
-    ps.runId !== ns.runId ||
-    ps.localScope !== ns.localScope ||
-    ps.readOnly !== ns.readOnly ||
-    ps.answersReleased !== ns.answersReleased ||
-    ps.answerRelease !== ns.answerRelease ||
-    ps.showCardSubmitBar !== ns.showCardSubmitBar ||
-    ps.isLesson !== ns.isLesson ||
-    ps.reviewAttemptId !== ns.reviewAttemptId ||
-    ps.allScopeKeys !== ns.allScopeKeys ||
-    ps.view !== ns.view ||
-    ps.publicItems !== ns.publicItems ||
-    ps.client !== ns.client ||
-    ps.toolController !== ns.toolController ||
-    ps.effectivePlacement !== ns.effectivePlacement ||
+    ps.runId !== ns.runId || ps.localScope !== ns.localScope || ps.readOnly !== ns.readOnly ||
+    ps.answersReleased !== ns.answersReleased || ps.answerRelease !== ns.answerRelease ||
+    ps.showCardSubmitBar !== ns.showCardSubmitBar || ps.isLesson !== ns.isLesson ||
+    ps.reviewAttemptId !== ns.reviewAttemptId || ps.allScopeKeys !== ns.allScopeKeys ||
+    ps.view !== ns.view || ps.publicItems !== ns.publicItems || ps.client !== ns.client ||
+    ps.toolController !== ns.toolController || ps.effectivePlacement !== ns.effectivePlacement ||
     ps.submittedEvidence.evidence !== ns.submittedEvidence.evidence ||
     ps.submittedEvidence.error !== ns.submittedEvidence.error ||
-    ps.orderingMap?.[nid] !== ns.orderingMap?.[nid] ||
-    ps.reviewMap?.[nid] !== ns.reviewMap?.[nid] ||
+    ps.orderingMap?.[nid] !== ns.orderingMap?.[nid] || ps.reviewMap?.[nid] !== ns.reviewMap?.[nid] ||
     ps.orderingReviewErrorByNode?.[nid] !== ns.orderingReviewErrorByNode?.[nid] ||
-    ps.onSelectNode !== ns.onSelectNode ||
-    ps.onSaveOrderingReview !== ns.onSaveOrderingReview ||
-    ps.onResetOrderingReview !== ns.onResetOrderingReview ||
-    ps.onSubmitOrAmendNode !== ns.onSubmitOrAmendNode ||
-    ps.onRequestHint !== ns.onRequestHint ||
-    ps.drafts.changeScalarDraft !== ns.drafts.changeScalarDraft ||
+    ps.onSelectNode !== ns.onSelectNode || ps.onSaveOrderingReview !== ns.onSaveOrderingReview ||
+    ps.onResetOrderingReview !== ns.onResetOrderingReview || ps.onSubmitOrAmendNode !== ns.onSubmitOrAmendNode ||
+    ps.onRequestHint !== ns.onRequestHint || ps.drafts.changeScalarDraft !== ns.drafts.changeScalarDraft ||
     (ps.drafts.draftReceipt === 'loading') !== (ns.drafts.draftReceipt === 'loading') ||
     ps.drafts.cloudDrafts.bannerDigestByNode?.[nid] !== ns.drafts.cloudDrafts.bannerDigestByNode?.[nid] ||
     (ps.focusedNodeId === nid) !== (ns.focusedNodeId === nid) ||
@@ -351,31 +330,32 @@ function KernelQuestionNodeCardImpl({
   const { nodeSpec, idx } = entry;
   const locationSearch = useSafeLocationSearch();
   const learningLease = useContext(LearningHostContext);
+  const cardWrapperRef = useRef<HTMLDivElement>(null);
   const handledAiQuestionRef = useRef<string | null>(null);
   const userToggledFormalInkRef = useRef(false);
+  const scratchKeepAliveTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const nodeView = shared.view.nodes?.[nodeSpec.nodeId];
   const primarySlot = nodeSpec.slots[0];
 
+  useEffect(() => {
+    kernelEvidenceSyncLedger.bindSelectNode(shared.runId, shared.onSelectNode);
+  }, [shared.onSelectNode, shared.runId]);
+
   const {
-    effectiveReviewEntry,
-    orderingErrorMessage,
-    handleSaveOrderingReview,
-    handleResetOrderingReview,
+    effectiveReviewEntry, orderingErrorMessage, handleSaveOrderingReview, handleResetOrderingReview,
   } = useEffectiveNodeSelfReviewState({
-    nodeId: nodeSpec.nodeId,
-    rawReviewEntry: shared.reviewMap?.[nodeSpec.nodeId],
+    nodeId: nodeSpec.nodeId, rawReviewEntry: shared.reviewMap?.[nodeSpec.nodeId],
     externalError: shared.orderingReviewErrorByNode?.[nodeSpec.nodeId],
-    onSaveOrderingReview: shared.onSaveOrderingReview,
-    onResetOrderingReview: shared.onResetOrderingReview,
+    onSaveOrderingReview: shared.onSaveOrderingReview, onResetOrderingReview: shared.onResetOrderingReview,
   });
 
   const evidence = shared.submittedEvidence.evidence?.get(nodeSpec.nodeId);
   const submittedInk = useMemo(
     () =>
       nodeView
-        ? evidence !== undefined
+        ? (evidence !== undefined
           ? submittedInkLocator(evidence.ink?.documentUrl, shared.runId, nodeSpec.nodeId)
-          : resolveFallbackDeliveredInk(nodeView)
+          : resolveFallbackDeliveredInk(nodeView))
         : undefined,
     [evidence, nodeSpec.nodeId, nodeView, shared.runId],
   );
@@ -390,20 +370,49 @@ function KernelQuestionNodeCardImpl({
     [nodeSpec.nodeId, nodeSpec.slots, shared.drafts.frozenInk, shared.drafts.inkDrafts, submittedInk],
   );
 
+  const [preferredScratchLayout, setPreferredScratchLayout] = useScratchpadLayoutPreference(shared.localScope);
+  const [scratchFullscreen, setScratchFullscreen] = useState(false);
+  const [cardWidth, setCardWidth] = useState<number>(resolveFallbackViewportWidth);
   const [formalInkExpanded, setFormalInkExpanded] = useState<boolean>(() => hasExistingFormalInk);
   const [annotationStrokeCount, setAnnotationStrokeCount] = useState(0);
   const [annotationHidden, setAnnotationHidden] = useState(false);
   const [hideReviewSpoilers, setHideReviewSpoilers] = useState(false);
-  const [scratchLayout, setScratchLayout] = useState<ScratchpadLayoutMode>('bottom');
   const [scratchStrokeCount, setScratchStrokeCount] = useState<number>(() =>
     readStoredScratchStrokeCount(shared.localScope, nodeSpec.nodeId),
   );
+
+  useLayoutEffect(() => {
+    const el = cardWrapperRef.current;
+    const measure = (observedWidth?: number) => {
+      const domWidth = observedWidth && observedWidth > 0
+        ? observedWidth
+        : (el?.getBoundingClientRect().width || el?.clientWidth || 0);
+      setCardWidth(domWidth > 0 ? domWidth : resolveFallbackViewportWidth());
+    };
+    measure();
+    const ro = el && typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver((entries) => measure(entries[0]?.contentRect.width))
+      : null;
+    if (ro && el) ro.observe(el);
+    const mq = typeof window !== 'undefined'
+      ? window.matchMedia?.(`(min-width: ${SCRATCHPAD_AUTO_SIDE_MIN_WIDTH}px)`)
+      : undefined;
+    const onMqChange = () => measure();
+    mq?.addEventListener?.('change', onMqChange);
+    window.addEventListener('resize', onMqChange);
+    return () => {
+      ro?.disconnect();
+      mq?.removeEventListener?.('change', onMqChange);
+      window.removeEventListener('resize', onMqChange);
+    };
+  }, [inMaterialSplit]);
 
   useEffect(() => {
     userToggledFormalInkRef.current = false;
     setFormalInkExpanded(hasExistingFormalInk);
     setAnnotationHidden(false);
     setHideReviewSpoilers(false);
+    setScratchFullscreen(false);
     setScratchStrokeCount(readStoredScratchStrokeCount(shared.localScope, nodeSpec.nodeId));
   }, [nodeSpec.nodeId, shared.localScope]);
 
@@ -413,9 +422,7 @@ function KernelQuestionNodeCardImpl({
   }, [nodeSpec.nodeId, shared.drafts.draftReceipt, shared.localScope]);
 
   useEffect(() => {
-    if (hasExistingFormalInk && !userToggledFormalInkRef.current) {
-      setFormalInkExpanded(true);
-    }
+    if (hasExistingFormalInk && !userToggledFormalInkRef.current) setFormalInkExpanded(true);
   }, [hasExistingFormalInk]);
 
   const subscribeScope = useCallback(
@@ -480,28 +487,54 @@ function KernelQuestionNodeCardImpl({
   );
 
   const stemPreviewNode = useMemo(
-    () =>
-      stemItem ? (
-        <DirectiveSessionProvider fill={null}>
-          {SHARED_BLOCK_REGISTRY.render({ item: stemItem, mode: 'readonly' })}
-        </DirectiveSessionProvider>
-      ) : null,
-    [stemItem],
+    () => (
+      <KernelStemContextPreview
+        stemItem={stemItem} primaryItem={primaryItem} materialRefs={nodeSpec.materialRefs}
+        publicItems={shared.publicItems} meta={meta} renderReadonlyStemBlock={renderReadonlyStemBlock}
+      />
+    ),
+    [meta, nodeSpec.materialRefs, primaryItem, shared.publicItems, stemItem],
   );
+
+  const rawSlotDriverIds = nodeSpec.slots.map((s) => s.artifactDriverId).filter((d): d is string => typeof d === 'string');
+  const isHandwritten = isHandwrittenQuestionNode(meta.questionType, rawSlotDriverIds);
+  const isScratchActive = !isHandwritten && shared.toolController.isActive(nodeSpec.nodeId, 'ownclass.scratchpad');
+  const [scratchKeepAlive, setScratchKeepAlive] = useState<boolean>(isScratchActive);
+  const prevNodeIdRef = useRef<NodeId>(nodeSpec.nodeId);
+
+  useEffect(() => {
+    clearTimeout(scratchKeepAliveTimerRef.current);
+    scratchKeepAliveTimerRef.current = undefined;
+    if (prevNodeIdRef.current !== nodeSpec.nodeId) {
+      prevNodeIdRef.current = nodeSpec.nodeId;
+      setScratchKeepAlive(isScratchActive);
+      return;
+    }
+    if (isScratchActive) {
+      setScratchKeepAlive(true);
+      return;
+    }
+    if (!scratchKeepAlive) return;
+    scratchKeepAliveTimerRef.current = setTimeout(() => {
+      scratchKeepAliveTimerRef.current = undefined;
+      setScratchKeepAlive(false);
+    }, SCRATCHPAD_KEEP_ALIVE_MS);
+    return () => {
+      clearTimeout(scratchKeepAliveTimerRef.current);
+      scratchKeepAliveTimerRef.current = undefined;
+    };
+  }, [isScratchActive, nodeSpec.nodeId, scratchKeepAlive]);
 
   if (!nodeView || !primarySlot) return null;
 
   const inkSlot = nodeSpec.slots.find((s) => s.artifactDriverId === 'ownclass.ink') ?? primarySlot;
-  const rawSlotDriverIds = nodeSpec.slots.map((s) => s.artifactDriverId).filter((d): d is string => typeof d === 'string');
-  const isHandwritten = isHandwrittenQuestionNode(meta.questionType, rawSlotDriverIds);
   const slotDriverIds = isHandwritten
     ? (rawSlotDriverIds.includes('ownclass.ink') ? rawSlotDriverIds : [...rawSlotDriverIds, 'ownclass.ink'])
     : rawSlotDriverIds.filter((d) => d !== 'ownclass.ink');
 
   const flags = deriveNodeFlags(nodeView, shared.readOnly, meta.hintCount);
   const answersReleased = shared.answersReleased ?? (nodeView.feedback !== undefined);
-  const isBlindNode =
-    shared.readOnly && shared.view.summary !== undefined && !answersReleased && nodeView.feedback === undefined;
+  const isBlindNode = shared.readOnly && shared.view.summary !== undefined && !answersReleased && nodeView.feedback === undefined;
   const outcomeBadge = resolveNodeOutcomeBadge({
     nodeView, readOnly: shared.readOnly, answersReleased, isBlindNode, gradingPolicy, reviewEntry: effectiveReviewEntry,
   });
@@ -533,55 +566,39 @@ function KernelQuestionNodeCardImpl({
 
   const hasFormalInkInline = !shared.readOnly && flags.canWrite && isHandwritten;
   const inkDraftKey = `${nodeSpec.nodeId}:${inkSlot.slotId}`;
+  const resolvedInlineScratchLayout = resolveEffectiveScratchpadLayout(preferredScratchLayout, cardWidth);
+  const scratchLayout: ScratchpadLayoutMode = scratchFullscreen ? 'fullscreen' : resolvedInlineScratchLayout;
 
   const toolCtx = {
-    scopeKey: nodeSpec.nodeId,
-    nodeId: nodeSpec.nodeId,
-    slotDriverIds,
-    readOnly: !flags.canWrite,
-    role: 'student' as const,
+    scopeKey: nodeSpec.nodeId, nodeId: nodeSpec.nodeId, slotDriverIds,
+    readOnly: !flags.canWrite, role: 'student' as const,
   };
   const toolExtra: KernelToolExtra = {
-    runId: shared.runId,
-    client: shared.client,
-    annotationTargetId,
-    annotationDraftScope: shared.localScope,
-    annotationVisible: !annotationHidden,
-    annotationStrokeCount,
-    onAnnotationStrokeCountChange: setAnnotationStrokeCount,
-    onShowAnnotation: () => setAnnotationHidden(false),
-    scratchScope: shared.localScope,
-    scratchBusy: isSubmitPending,
-    scratchStrokeCount,
-    onScratchStrokeCountChange: setScratchStrokeCount,
+    runId: shared.runId, client: shared.client, annotationTargetId, annotationDraftScope: shared.localScope,
+    annotationVisible: !annotationHidden, annotationStrokeCount, onAnnotationStrokeCountChange: setAnnotationStrokeCount,
+    onShowAnnotation: () => setAnnotationHidden(false), scratchScope: shared.localScope,
+    scratchBusy: isSubmitPending, scratchStrokeCount, onScratchStrokeCountChange: setScratchStrokeCount,
     scratchLayout,
-    onScratchLayoutChange: setScratchLayout,
-    stemPreviewNode,
-    formalInkManagedInline: hasFormalInkInline,
-    formalInkExpanded,
-    formalInkHasStrokes: hasExistingFormalInk,
-    hasOtherScopePointerActive,
-    onExpandFormalInk: () => {
-      userToggledFormalInkRef.current = true;
-      setFormalInkExpanded(true);
+    onScratchLayoutChange: (nextMode) => {
+      if (nextMode === 'fullscreen') setScratchFullscreen(true);
+      else { setScratchFullscreen(false); setPreferredScratchLayout(nextMode); }
     },
-    onCollapseFormalInk: () => {
-      userToggledFormalInkRef.current = true;
-      setFormalInkExpanded(false);
-    },
+    stemPreviewNode, formalInkManagedInline: hasFormalInkInline, formalInkExpanded,
+    formalInkHasStrokes: hasExistingFormalInk, hasOtherScopePointerActive,
+    onExpandFormalInk: () => { userToggledFormalInkRef.current = true; setFormalInkExpanded(true); },
+    onCollapseFormalInk: () => { userToggledFormalInkRef.current = true; setFormalInkExpanded(false); },
     onScratchSettling: (flush) => {
       if (flush) shared.scratchFlushers.current.set(nodeSpec.nodeId, flush);
       else shared.scratchFlushers.current.delete(nodeSpec.nodeId);
     },
-    workspaceReadOnly: shared.readOnly,
-    nodeId: nodeSpec.nodeId,
+    workspaceReadOnly: shared.readOnly, nodeId: nodeSpec.nodeId,
     initialInkDoc: shared.drafts.inkDrafts[inkDraftKey],
     companionDraft: shared.companionDrafts[nodeSpec.nodeId],
     onInkChange: (doc) => shared.drafts.changeInkDraft(inkDraftKey, doc),
   };
 
-  const isScratchActive = !isHandwritten && shared.toolController.isActive(nodeSpec.nodeId, 'ownclass.scratchpad');
-  const sideBySideScratch = isScratchActive && scratchLayout === 'side';
+  const sideBySideScratch = isScratchActive && resolvedInlineScratchLayout === 'side';
+  const shouldRenderScratchMount = !isHandwritten && (isScratchActive || scratchKeepAlive);
   const hasOpenFloatingPanel = SHARED_TOOL_REGISTRY.resolveSurfacesForMount(
     'floating-panel', toolCtx, shared.effectivePlacement,
   ).some(
@@ -603,20 +620,16 @@ function KernelQuestionNodeCardImpl({
 
   return (
     <div
-      id={`node-${nodeSpec.nodeId}`}
-      data-question-id={nodeSpec.nodeId}
-      data-learning-attempt={shared.reviewAttemptId}
-      data-learning-view={learningLease?.viewId}
+      ref={cardWrapperRef} id={`node-${nodeSpec.nodeId}`} data-question-id={nodeSpec.nodeId}
+      data-learning-attempt={shared.reviewAttemptId} data-learning-view={learningLease?.viewId}
       data-learning-surface={surfaceKind}
       onFocusCapture={() => shared.onSelectNode(nodeSpec.nodeId)}
       onClick={() => shared.onSelectNode(nodeSpec.nodeId)}
       className={cls.wrapper}
     >
       <QuestionAiDockContainer
-        open={hasOpenFloatingPanel}
-        inMaterialSplit={inMaterialSplit}
-        sideBySideScratch={sideBySideScratch}
-        reviewStripeClass={reviewStripeClass}
+        open={hasOpenFloatingPanel} inMaterialSplit={inMaterialSplit}
+        sideBySideScratch={sideBySideScratch} reviewStripeClass={reviewStripeClass}
         companion={
           <ToolSurfaceHost<KernelToolExtra>
             mount="floating-panel" registry={SHARED_TOOL_REGISTRY} controller={shared.toolController}
@@ -661,8 +674,8 @@ function KernelQuestionNodeCardImpl({
                 }}
               />
             </div>
-            {!isHandwritten ? (
-              <div className="min-w-0 space-y-3">
+            {shouldRenderScratchMount ? (
+              <div hidden={!isScratchActive} className="min-w-0 space-y-3">
                 <ToolSurfaceHost<KernelToolExtra>
                   mount="slot-inline" registry={SHARED_TOOL_REGISTRY} controller={shared.toolController}
                   placement={shared.effectivePlacement} context={toolCtx} extra={toolExtra}
@@ -677,23 +690,22 @@ function KernelQuestionNodeCardImpl({
           <KernelQuestionFeedbackMount
             idx={idx} nodeSpec={nodeSpec} nodeView={nodeView} view={shared.view}
             primarySlot={primarySlot} primaryItem={primaryItem} publicItems={shared.publicItems}
-            readOnly={shared.readOnly} answerRelease={shared.answerRelease}
-            showSubmitBar={shared.showCardSubmitBar} canWrite={flags.canWrite}
+            readOnly={shared.readOnly} isLesson={Boolean(shared.isLesson)} isBlankAnswer={!effectiveAnswered}
+            answerRelease={shared.answerRelease} showSubmitBar={shared.showCardSubmitBar} canWrite={flags.canWrite}
             canAmendOpen={flags.canAmendOpen} canHint={flags.canHint}
             remainingHints={flags.remainingHints} showSealedScratch={flags.showSealedScratch}
             isHintPending={shared.pendingKeys.has(`hint:${nodeSpec.nodeId}`)}
             isSubmitPending={isSubmitPending} evidence={evidence}
             hasSubmittedEvidenceError={Boolean(shared.submittedEvidence.error)}
-            cloudDrafts={shared.drafts.cloudDrafts}
-            orderingReference={shared.orderingMap?.[nodeSpec.nodeId]}
+            cloudDrafts={shared.drafts.cloudDrafts} orderingReference={shared.orderingMap?.[nodeSpec.nodeId]}
             effectiveReviewEntry={effectiveReviewEntry} outcomeBadge={outcomeBadge}
             pendingKeys={shared.pendingKeys} hideReviewSpoilers={hideReviewSpoilers}
-            orderingErrorMessage={orderingErrorMessage}
-            onHideSpoilersChange={setHideReviewSpoilers}
-            onSaveOrderingReview={handleSaveOrderingReview}
-            onResetOrderingReview={handleResetOrderingReview}
+            orderingErrorMessage={orderingErrorMessage} onHideSpoilersChange={setHideReviewSpoilers}
+            onSaveOrderingReview={handleSaveOrderingReview} onResetOrderingReview={handleResetOrderingReview}
             onRequestHint={() => void shared.onRequestHint(nodeSpec.nodeId)}
-            onSubmit={() => void shared.onSubmitOrAmendNode(nodeSpec)}
+            onSubmit={() =>
+              void shared.onSubmitOrAmendNode(nodeSpec, shared.isLesson ? { allowBlank: true } : undefined)
+            }
           />
         </div>
       </QuestionAiDockContainer>

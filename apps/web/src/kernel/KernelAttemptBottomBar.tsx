@@ -1,25 +1,43 @@
+import type { NodeId } from '@learning-kernel/core';
 import type { ToolActivationController } from '@ownclass/web-sdk';
-import { ChevronDown, ChevronLeft, ChevronRight, Grid2X2 } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  CloudCheck,
+  Grid2X2,
+  WifiOff,
+} from 'lucide-react';
 import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
 import { AttemptStickyActionBar } from '@/components/patterns/AttemptStickyActionBar';
 import { Button } from '@/components/ui/button';
-import {
-  formatAttemptSubmitConfirmDetail,
-  formatAttemptSubmitConfirmSummary,
-  UI_COPY,
-} from '@/lib/copy';
+import { UI_COPY } from '@/lib/copy';
 import type {
   AttemptPostFlushInspection,
   AttemptSubmitTrigger,
 } from './attempt-session-adapter.js';
 import { useLgViewport } from './KernelAttemptShellParts.js';
+import { KernelSaveDetailsDrawer } from './KernelSaveDetailsDrawer.js';
+import { KernelSubmitConfirmDialog } from './KernelSubmitConfirmDialog.js';
+import {
+  flushAndRetryRunEvidence,
+  kernelEvidenceSyncLedger,
+  OFFLINE_SUBMIT_GUARD_MSG,
+  scanRunEvidenceRows,
+  type UnsyncedEvidenceIssue,
+  useClaimBottomBarConfirmPortal,
+  useEvidenceLedgerVersion,
+  usePendingNodeConfirmRequest,
+} from './kernel-evidence-sync-ledger.js';
 
 export type PostFlushInspectionResult = AttemptPostFlushInspection;
 
@@ -28,6 +46,10 @@ export interface AttemptSubmitConfirmDialogProps {
   readonly busy: boolean;
   readonly onCancel: () => void;
   readonly onConfirm: () => void;
+  readonly unsyncedIssues?: readonly UnsyncedEvidenceIssue[] | undefined;
+  readonly retrying?: boolean | undefined;
+  readonly offlineNotice?: string | null | undefined;
+  readonly onRetrySync?: (() => void) | undefined;
 }
 
 export function AttemptSubmitConfirmDialog({
@@ -35,83 +57,77 @@ export function AttemptSubmitConfirmDialog({
   busy,
   onCancel,
   onConfirm,
+  unsyncedIssues,
+  retrying = false,
+  offlineNotice = null,
+  onRetrySync,
 }: AttemptSubmitConfirmDialogProps) {
-  useEffect(() => {
-    if (!inspection) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) {
-        event.stopPropagation();
-        onCancel();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, inspection, onCancel]);
+  const autoForwardedRef = useRef<AttemptPostFlushInspection | null>(null);
+  const ledgerVersion = useEvidenceLedgerVersion();
+  const [localRetrying, setLocalRetrying] = useState(false);
 
-  if (!inspection) return null;
+  const shouldOpen =
+    Boolean(inspection) || Boolean(unsyncedIssues && unsyncedIssues.length > 0);
 
-  const summaryLine = formatAttemptSubmitConfirmSummary(
-    inspection.unansweredQuestionNos.length,
+  const liveIssues = useMemo(
+    () =>
+      !shouldOpen
+        ? []
+        : (unsyncedIssues ?? scanRunEvidenceRows({}).flatMap((r) => r.issues)),
+    [ledgerVersion, shouldOpen, unsyncedIssues],
   );
-  const detailLine = formatAttemptSubmitConfirmDetail(
-    inspection.unansweredQuestionNos,
-    inspection.flaggedQuestionNos,
-  );
+
+  useLayoutEffect(() => {
+    if (!inspection) {
+      autoForwardedRef.current = null;
+      return;
+    }
+    if (
+      kernelEvidenceSyncLedger.isWholeSubmitBypassActive() &&
+      autoForwardedRef.current !== inspection &&
+      !busy
+    ) {
+      autoForwardedRef.current = inspection;
+      kernelEvidenceSyncLedger.setWholeSubmitBypass(false);
+      onConfirm();
+    }
+  }, [busy, inspection, onConfirm]);
+
+  const handleDefaultRetry = useCallback(async () => {
+    if (localRetrying) return;
+    setLocalRetrying(true);
+    try {
+      await flushAndRetryRunEvidence();
+    } finally {
+      setLocalRetrying(false);
+    }
+  }, [localRetrying]);
+
+  if (!shouldOpen) return null;
+  if (inspection && kernelEvidenceSyncLedger.isWholeSubmitBypassActive()) {
+    return null;
+  }
 
   return (
-    <div
-      data-slot="attempt-submit-confirm-backdrop"
-      onClick={(event) => {
-        if (event.target === event.currentTarget && !busy) {
-          onCancel();
-        }
-      }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="attempt-submit-confirm-title"
-        className="w-full max-w-md space-y-4 rounded-2xl border border-[var(--border-subtle)] bg-card p-6 text-card-foreground shadow-[var(--overlay-shadow)]"
-      >
-        <div className="space-y-1.5">
-          <h2
-            id="attempt-submit-confirm-title"
-            className="text-base font-semibold text-foreground"
-          >
-            {UI_COPY.attemptGuards.submitConfirmTitle}
-          </h2>
-          {summaryLine ? (
-            <p className="text-sm font-medium text-foreground">{summaryLine}</p>
-          ) : null}
-          <p className="text-sm leading-relaxed text-muted-foreground">
-            {detailLine}
-          </p>
-        </div>
-
-        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-          <Button
-            type="button"
-            variant="outline"
-            disabled={busy}
-            onClick={onCancel}
-            className="min-h-11"
-          >
-            {UI_COPY.attemptGuards.returnToCheckAction}
-          </Button>
-          <Button
-            type="button"
-            disabled={busy}
-            onClick={onConfirm}
-            className="min-h-11 font-semibold"
-          >
-            {busy
-              ? UI_COPY.attemptGuards.submittingAction
-              : UI_COPY.attemptGuards.confirmSubmitAction}
-          </Button>
-        </div>
-      </div>
-    </div>
+    <KernelSubmitConfirmDialog
+      open
+      unansweredQuestionNos={inspection?.unansweredQuestionNos ?? []}
+      flaggedQuestionNos={inspection?.flaggedQuestionNos ?? []}
+      unsyncedIssues={liveIssues}
+      busy={busy}
+      retrying={retrying || localRetrying}
+      offlineNotice={offlineNotice}
+      onCancel={onCancel}
+      onRetrySync={
+        onRetrySync ??
+        (liveIssues.length > 0
+          ? () => {
+              void handleDefaultRetry();
+            }
+          : undefined)
+      }
+      onConfirm={onConfirm}
+    />
   );
 }
 
@@ -146,6 +162,8 @@ export interface KernelAttemptBottomBarProps {
   readonly externalSubmitRequestSeq?: number | undefined;
   readonly toolController?: ToolActivationController | undefined;
   readonly nodeIds?: readonly string[] | undefined;
+  readonly runId?: string | undefined;
+  readonly localScope?: string | undefined;
 }
 
 function useIsAnyAnnotationActive(
@@ -173,11 +191,35 @@ function useIsAnyAnnotationActive(
   return useSyncExternalStore(subscribe, getSnapshot, () => false);
 }
 
-/**
- * 工作台唯一内建吸底操作栏与整卷交卷确认状态机（复用 AttemptStickyActionBar，零 transform / backdrop-filter / contain）。
- * - 当通过 `KernelAttemptHost` 托管时，交卷与确认弹窗由 `onHostRequestSubmit` 统一编排；
- * - 当孤立挂载 `<KernelAttemptWorkspace>` 单测时，平滑回退至本地 `AttemptSubmitConfirmDialog`。
- */
+function useNavigatorOffline(): boolean {
+  const [offline, setOffline] = useState<boolean>(
+    () => typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sync = () => setOffline(typeof navigator !== 'undefined' && navigator.onLine === false);
+    window.addEventListener('online', sync);
+    window.addEventListener('offline', sync);
+    return () => {
+      window.removeEventListener('online', sync);
+      window.removeEventListener('offline', sync);
+    };
+  }, []);
+  return offline;
+}
+
+interface WholeConfirmModalState {
+  readonly inspection: PostFlushInspectionResult;
+  readonly unsyncedIssues: readonly UnsyncedEvidenceIssue[];
+  readonly needsDirtyNodeFlush: boolean;
+}
+
+function isNonDraftQueueIssue(issue: UnsyncedEvidenceIssue): boolean {
+  if (issue.layer === 'scratchpad' || issue.layer === 'annotation') return true;
+  if (issue.reason.includes('本机保存')) return true;
+  return issue.state === 'failed' || issue.state === 'conflict' || issue.state === 'denied';
+}
+
 export function KernelAttemptBottomBar({
   layoutMode,
   readOnly,
@@ -209,37 +251,95 @@ export function KernelAttemptBottomBar({
   externalSubmitRequestSeq = 0,
   toolController,
   nodeIds,
+  runId,
+  localScope,
 }: KernelAttemptBottomBarProps) {
   const annotationActive = useIsAnyAnnotationActive(toolController, nodeIds);
   const isLgViewport = useLgViewport();
+  const isOffline = useNavigatorOffline();
+  const ledgerVersion = useEvidenceLedgerVersion();
+  const pendingNodeConfirm = usePendingNodeConfirmRequest();
+  useClaimBottomBarConfirmPortal(!readOnly);
+
   const hideRailDuplicates = wideRailExpanded && isLgViewport;
 
   const [localSubmitBusy, setLocalSubmitBusy] = useState(false);
-  const [confirmState, setConfirmState] = useState<PostFlushInspectionResult | null>(null);
+  const [retryingSync, setRetryingSync] = useState(false);
+  const [confirmState, setConfirmState] = useState<WholeConfirmModalState | null>(null);
+  const [offlineAlert, setOfflineAlert] = useState<string | null>(null);
+  const [saveDrawerOpen, setSaveDrawerOpen] = useState(false);
   const busyLockRef = useRef(false);
   const handledExternalSeqRef = useRef(externalSubmitRequestSeq);
+
+  useEffect(() => {
+    if (!isOffline) setOfflineAlert(null);
+  }, [isOffline]);
+
+  const evidenceRows = useMemo(
+    () => scanRunEvidenceRows({ runId, localScope, nodeIds }),
+    [ledgerVersion, localScope, nodeIds, runId],
+  );
+  const activeIssues = useMemo(
+    () => evidenceRows.flatMap((r) => r.issues),
+    [evidenceRows],
+  );
 
   const submitBusy = localSubmitBusy || hostSubmitting;
   const canRequestWholeSubmit = Boolean(onHostRequestSubmit || onSealBlankNodesAndSubmit);
 
-  const executeFinalSealAndSubmit = useCallback(async () => {
-    if (!onSealBlankNodesAndSubmit || busyLockRef.current) return;
-    busyLockRef.current = true;
-    setLocalSubmitBusy(true);
-    try {
-      const ok = await onSealBlankNodesAndSubmit();
-      if (ok) {
-        setConfirmState(null);
+  const executeConfirmedWholeSubmit = useCallback(
+    async (bypassUnsynced: boolean, needsDirtyNodeFlush: boolean) => {
+      if (busyLockRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
+        kernelEvidenceSyncLedger.getSession(runId)?.setErrorMsg(OFFLINE_SUBMIT_GUARD_MSG);
+        return;
       }
-    } finally {
-      busyLockRef.current = false;
-      setLocalSubmitBusy(false);
-    }
-  }, [onSealBlankNodesAndSubmit]);
+      busyLockRef.current = true;
+      setLocalSubmitBusy(true);
+      if (bypassUnsynced) {
+        kernelEvidenceSyncLedger.setWholeSubmitBypass(true, runId);
+      }
+      try {
+        if (onHostRequestSubmit) {
+          setConfirmState(null);
+          const ok = await onHostRequestSubmit('manual');
+          if (ok && bypassUnsynced) {
+            kernelEvidenceSyncLedger.setWholeSubmitBypass(false, runId);
+          }
+          return;
+        }
+        if (!onSealBlankNodesAndSubmit) return;
+        if (needsDirtyNodeFlush) {
+          const flushed = await onFlushDirtyNodes();
+          if (!flushed) return;
+        }
+        const ok = await onSealBlankNodesAndSubmit();
+        if (ok) setConfirmState(null);
+      } finally {
+        if (bypassUnsynced && !onHostRequestSubmit) {
+          kernelEvidenceSyncLedger.setWholeSubmitBypass(false, runId);
+        }
+        busyLockRef.current = false;
+        setLocalSubmitBusy(false);
+      }
+    },
+    [onFlushDirtyNodes, onHostRequestSubmit, onSealBlankNodesAndSubmit, runId],
+  );
 
   const startSubmitInspectionFlow = useCallback(async () => {
     if (readOnly || busyLockRef.current || hostSubmitting) return;
-    if (onHostRequestSubmit) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
+      kernelEvidenceSyncLedger.getSession(runId)?.setErrorMsg(OFFLINE_SUBMIT_GUARD_MSG);
+      return;
+    }
+    setOfflineAlert(null);
+
+    const preIssues = scanRunEvidenceRows({ runId, localScope, nodeIds }).flatMap((r) => r.issues);
+    const hasPreAuxIssues = preIssues.some(isNonDraftQueueIssue);
+
+    if (onHostRequestSubmit && !hasPreAuxIssues) {
       busyLockRef.current = true;
       setLocalSubmitBusy(true);
       try {
@@ -250,36 +350,114 @@ export function KernelAttemptBottomBar({
       }
       return;
     }
-    if (!onSealBlankNodesAndSubmit) return;
+
     busyLockRef.current = true;
     setLocalSubmitBusy(true);
     try {
+      if (hasPreAuxIssues) {
+        const needsCloudAnswerRetry = preIssues.some(
+          (i) => (i.layer === 'answer' || i.layer === 'formal_ink') && !i.reason.includes('本机保存'),
+        );
+        await flushAndRetryRunEvidence({
+          runId,
+          targetNodeIds: nodeIds,
+          skipCloudAnswerDrafts: !needsCloudAnswerRetry,
+        });
+        const postAuxIssues = scanRunEvidenceRows({ runId, localScope, nodeIds })
+          .flatMap((r) => r.issues)
+          .filter((i) => needsCloudAnswerRetry || isNonDraftQueueIssue(i));
+        if (postAuxIssues.length > 0) {
+          setConfirmState({
+            inspection: onInspectPostFlushState(),
+            unsyncedIssues: postAuxIssues,
+            needsDirtyNodeFlush: !onHostRequestSubmit,
+          });
+          return;
+        }
+      }
+
+      if (onHostRequestSubmit) {
+        await onHostRequestSubmit('manual');
+        return;
+      }
+      if (!onSealBlankNodesAndSubmit) return;
+
       const flushed = await onFlushDirtyNodes();
       if (!flushed) return;
+
+      const postFlushIssues = scanRunEvidenceRows({ runId, localScope, nodeIds }).flatMap((r) => r.issues);
       const inspection = onInspectPostFlushState();
       if (
         inspection.unansweredQuestionNos.length > 0 ||
-        inspection.flaggedQuestionNos.length > 0
+        inspection.flaggedQuestionNos.length > 0 ||
+        postFlushIssues.length > 0
       ) {
-        setConfirmState(inspection);
+        setConfirmState({
+          inspection,
+          unsyncedIssues: postFlushIssues,
+          needsDirtyNodeFlush: false,
+        });
         return;
       }
       const ok = await onSealBlankNodesAndSubmit();
-      if (ok) {
-        setConfirmState(null);
-      }
+      if (ok) setConfirmState(null);
     } finally {
       busyLockRef.current = false;
       setLocalSubmitBusy(false);
     }
   }, [
     hostSubmitting,
+    localScope,
+    nodeIds,
     onFlushDirtyNodes,
     onHostRequestSubmit,
     onInspectPostFlushState,
     onSealBlankNodesAndSubmit,
     readOnly,
+    runId,
   ]);
+
+  const handleRetryAllEvidence = useCallback(async () => {
+    if (retryingSync) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setOfflineAlert(OFFLINE_SUBMIT_GUARD_MSG);
+      return;
+    }
+    setRetryingSync(true);
+    try {
+      await flushAndRetryRunEvidence({ runId, targetNodeIds: nodeIds });
+      const remaining = scanRunEvidenceRows({
+        runId,
+        localScope,
+        nodeIds,
+      }).flatMap((r) => r.issues);
+      setConfirmState((prev) =>
+        prev
+          ? {
+              ...prev,
+              inspection: onInspectPostFlushState(),
+              unsyncedIssues: remaining,
+            }
+          : null,
+      );
+    } finally {
+      setRetryingSync(false);
+    }
+  }, [localScope, nodeIds, onInspectPostFlushState, retryingSync, runId]);
+
+  const handleJumpToQuestion = useCallback(
+    (targetNodeId: NodeId) => {
+      setSaveDrawerOpen(false);
+      kernelEvidenceSyncLedger.getSession(runId)?.selectNode?.(targetNodeId);
+      if (typeof document !== 'undefined') {
+        const anchor =
+          document.querySelector(`[data-question-id="${targetNodeId}"]`) ??
+          document.getElementById(`node-${targetNodeId}`);
+        anchor?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      }
+    },
+    [runId],
+  );
 
   useEffect(() => {
     if (externalSubmitRequestSeq !== handledExternalSeqRef.current) {
@@ -306,6 +484,22 @@ export function KernelAttemptBottomBar({
   if (flaggedCount > 0) badgeParts.push(`待检查 ${flaggedCount}`);
 
   const progressRatio = totalCount > 0 ? answeredCount / totalCount : 0;
+  const combinedNotices =
+    noticesSlot || offlineAlert ? (
+      <>
+        {noticesSlot}
+        {offlineAlert ? (
+          <p
+            role="alert"
+            data-slot="bottom-bar-offline-alert"
+            className="flex items-center gap-1.5 text-xs font-medium text-destructive"
+          >
+            <WifiOff aria-hidden className="size-3.5 shrink-0" />
+            <span>{offlineAlert}</span>
+          </p>
+        ) : null}
+      </>
+    ) : undefined;
 
   return (
     <>
@@ -356,10 +550,29 @@ export function KernelAttemptBottomBar({
           )
         }
         progressRatio={progressRatio}
-        noticesSlot={noticesSlot}
+        noticesSlot={combinedNotices}
         actionsSlot={
           <div className="flex flex-wrap items-center gap-2">
             {extraBottomActions}
+
+            {!readOnly && (nodeIds?.length ?? totalCount) > 0 ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-expanded={saveDrawerOpen}
+                onClick={() => setSaveDrawerOpen(true)}
+                className="min-h-10 max-md:min-h-11 pointer-coarse:min-h-11 gap-1.5 px-2.5 text-xs font-medium text-foreground"
+              >
+                <CloudCheck aria-hidden className="size-3.5 shrink-0" />
+                <span>保存详情</span>
+                {activeIssues.length > 0 ? (
+                  <span className="rounded-md bg-[var(--status-warning-bg)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--status-warning-fg)] tabular-nums">
+                    {activeIssues.length}
+                  </span>
+                ) : null}
+              </Button>
+            ) : null}
 
             {layoutMode === 'single' ? (
               <>
@@ -442,16 +655,56 @@ export function KernelAttemptBottomBar({
         }
       />
 
-      {!onHostRequestSubmit ? (
-        <AttemptSubmitConfirmDialog
-          inspection={confirmState}
+      {confirmState ? (
+        <KernelSubmitConfirmDialog
+          open
+          unansweredQuestionNos={confirmState.inspection.unansweredQuestionNos}
+          flaggedQuestionNos={confirmState.inspection.flaggedQuestionNos}
+          unsyncedIssues={confirmState.unsyncedIssues}
           busy={submitBusy}
+          retrying={retryingSync}
+          offlineNotice={isOffline ? OFFLINE_SUBMIT_GUARD_MSG : offlineAlert}
           onCancel={() => setConfirmState(null)}
+          onRetrySync={() => {
+            void handleRetryAllEvidence();
+          }}
           onConfirm={() => {
-            void executeFinalSealAndSubmit();
+            void executeConfirmedWholeSubmit(
+              confirmState.unsyncedIssues.length > 0,
+              confirmState.needsDirtyNodeFlush,
+            );
           }}
         />
+      ) : pendingNodeConfirm ? (
+        <KernelSubmitConfirmDialog
+          open
+          unansweredQuestionNos={pendingNodeConfirm.unansweredQuestionNos}
+          flaggedQuestionNos={pendingNodeConfirm.flaggedQuestionNos}
+          unsyncedIssues={pendingNodeConfirm.unsyncedIssues}
+          busy={pendingNodeConfirm.busy}
+          retrying={pendingNodeConfirm.busy}
+          offlineNotice={
+            isOffline ? OFFLINE_SUBMIT_GUARD_MSG : pendingNodeConfirm.offlineError
+          }
+          onCancel={pendingNodeConfirm.onCancel}
+          onRetrySync={() => {
+            void pendingNodeConfirm.onRetrySync();
+          }}
+          onConfirm={pendingNodeConfirm.onConfirmIgnore}
+        />
       ) : null}
+
+      <KernelSaveDetailsDrawer
+        open={saveDrawerOpen}
+        rows={evidenceRows}
+        retrying={retryingSync}
+        isOffline={isOffline}
+        onClose={() => setSaveDrawerOpen(false)}
+        onRetryAll={() => {
+          void handleRetryAllEvidence();
+        }}
+        onJumpToQuestion={handleJumpToQuestion}
+      />
     </>
   );
 }

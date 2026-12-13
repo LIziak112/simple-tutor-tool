@@ -708,7 +708,7 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
       </MemoryRouter>,
     );
     await screen.findByText(/第一题题干/);
-    expect(screen.getAllByRole('button', { name: '提交本题' })).toHaveLength(3);
+    expect(screen.getAllByRole('button', { name: '显示答案' })).toHaveLength(3);
     expect(screen.getByRole('button', { name: '确认交卷' })).toBeEnabled();
     expect(personalLessonDraft.container.querySelector('[data-slot="attempt-bottom-bar"]')).toBeNull();
     personalLessonDraft.unmount();
@@ -744,7 +744,7 @@ describe('子轨道 2 做题工作台外壳契约测试', () => {
       </TestPortalProvider>,
     );
     await screen.findByText(/第一题题干/);
-    expect(screen.getAllByRole('button', { name: '提交本题' })).toHaveLength(3);
+    expect(screen.getAllByRole('button', { name: '显示答案' })).toHaveLength(3);
     expect(studentLessonPage.container.querySelector('[data-slot="attempt-bottom-bar"]')).toBeNull();
     studentLessonPage.unmount();
 

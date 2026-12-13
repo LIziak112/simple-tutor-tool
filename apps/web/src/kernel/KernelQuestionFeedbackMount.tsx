@@ -1,6 +1,7 @@
 /**
  * Cohesive question-card feedback, self-review state coordination, dock isolation,
- * sealed evidence, settled outcome badge resolution, and per-question action bar mount.
+ * sealed evidence, settled outcome badge resolution, lesson auto-expanded explanation &
+ * one-click「显示答案」action bar mount (`D-D2`, `B-D4`).
  */
 import type {
   NodeId,
@@ -14,7 +15,15 @@ import type {
   releasedKernelReviewSchema,
 } from '@tutor/contract';
 import { Lightbulb, LoaderCircle } from 'lucide-react';
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { z } from 'zod';
 import { Button } from '@/components/ui/button';
 import {
@@ -31,6 +40,7 @@ import {
   KernelSealedScratchpad,
   type useStudentSubmittedEvidence,
 } from './KernelScratchpadPanel.js';
+import { KernelSubmitConfirmDialog } from './KernelSubmitConfirmDialog.js';
 import {
   formatOutcomeBadge,
   type OutcomeBadge,
@@ -38,6 +48,10 @@ import {
   resolveSettledOutcomeBadge,
 } from './kernel-attempt-formatters.js';
 import type { KernelDraftJournalController } from './kernel-draft-journal.js';
+import {
+  kernelEvidenceSyncLedger,
+  usePendingNodeConfirmRequest,
+} from './kernel-evidence-sync-ledger.js';
 
 type SpecNode = PublicRunSpec['nodes'][number];
 type SpecNodeSlot = SpecNode['slots'][number];
@@ -97,12 +111,6 @@ export interface ResolveNodeOutcomeBadgeInput {
   readonly reviewEntry?: NodeReviewEntry | undefined;
 }
 
-/**
- * Resolves the per-question header outcome badge, delegating settled and
- * teacher/self-reviewed nodes to `resolveSettledOutcomeBadge` so explicit
- * `teacherMark: 'wrong'` on blank answers renders `需要订正` and self-reviews
- * render `自评需订正` / `自评正确` / `待自评`.
- */
 export function resolveNodeOutcomeBadge(
   input: ResolveNodeOutcomeBadgeInput,
 ): OutcomeBadge | null {
@@ -282,6 +290,8 @@ function HintTriggerButton({
 function QuestionActionBar(p: {
   readonly readOnly: boolean;
   readonly showSubmitBar: boolean;
+  readonly isLesson: boolean;
+  readonly isBlankAnswer: boolean;
   readonly canWrite: boolean;
   readonly canAmendWithOpenAttempt: boolean;
   readonly canHint: boolean;
@@ -304,16 +314,24 @@ function QuestionActionBar(p: {
       </div>
     );
   }
+  const showLessonRevealLabel = p.isLesson && p.isBlankAnswer && !p.canAmendWithOpenAttempt;
   const submitLabel = p.isSubmitPending
-    ? '正在保存…'
+    ? showLessonRevealLabel
+      ? '正在显示…'
+      : '正在保存…'
     : p.canAmendWithOpenAttempt
       ? '保存修改'
-      : '提交本题';
+      : showLessonRevealLabel
+        ? '显示答案'
+        : '提交本题';
+  const caption = !p.canWrite
+    ? '本题已锁定提交'
+    : showLessonRevealLabel
+      ? '可直接查看参考答案与详解，也可先作答再提交'
+      : '支持随时修改重交，保存后自动同步本轮结果';
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
-      <span className="text-xs text-muted-foreground">
-        {p.canWrite ? '支持随时修改重交，保存后自动同步本轮结果' : '本题已锁定提交'}
-      </span>
+      <span className="text-xs text-muted-foreground">{caption}</span>
       <div className="flex flex-wrap items-center gap-2">
         {p.canHint ? (
           <HintTriggerButton
@@ -344,6 +362,8 @@ export interface KernelQuestionFeedbackMountProps {
   readonly primaryItem: PublicItem | undefined;
   readonly publicItems: PublicItemMap;
   readonly readOnly: boolean;
+  readonly isLesson?: boolean | undefined;
+  readonly isBlankAnswer?: boolean | undefined;
   readonly answerRelease?: string | undefined;
   readonly showSubmitBar: boolean;
   readonly canWrite: boolean;
@@ -379,6 +399,39 @@ export interface KernelQuestionFeedbackMountProps {
 }
 
 export function KernelQuestionFeedbackMount(p: KernelQuestionFeedbackMountProps) {
+  const feedbackContainerRef = useRef<HTMLDivElement>(null);
+  const autoExpandedKeyRef = useRef<string | null>(null);
+  const pendingNodeConfirm = usePendingNodeConfirmRequest();
+
+  useLayoutEffect(() => {
+    if (!p.isLesson || p.hideReviewSpoilers) return;
+    const assets = p.nodeView.feedback?.assets;
+    const hasSettledFeedback =
+      p.nodeView.feedback?.verdictFields !== undefined ||
+      Boolean(
+        assets &&
+          Object.keys(assets).some((k) => k !== 'hint' && !/^hint_\d+$/.test(k)),
+      );
+    if (!hasSettledFeedback) {
+      autoExpandedKeyRef.current = null;
+      return;
+    }
+    if (autoExpandedKeyRef.current === p.nodeSpec.nodeId) return;
+    const root = feedbackContainerRef.current;
+    if (!root) return;
+    const foldButton = Array.from(
+      root.querySelectorAll<HTMLButtonElement>('button[aria-expanded="false"]'),
+    ).find((btn) => btn.textContent?.includes('查看详解'));
+    if (foldButton) {
+      autoExpandedKeyRef.current = p.nodeSpec.nodeId;
+      foldButton.click();
+    }
+  }, [p.hideReviewSpoilers, p.isLesson, p.nodeSpec.nodeId, p.nodeView.feedback]);
+
+  const shouldRenderFallbackConfirmPortal =
+    !kernelEvidenceSyncLedger.hasBottomBarClaim() &&
+    pendingNodeConfirm?.triggerNodeId === p.nodeSpec.nodeId;
+
   return (
     <>
       {p.evidence?.scratchEvidence &&
@@ -416,23 +469,27 @@ export function KernelQuestionFeedbackMount(p: KernelQuestionFeedbackMountProps)
           onResetOrderingReview={p.onResetOrderingReview}
         />
       ) : null}
-      <KernelNodeFeedbackSection
-        nodeSpec={p.nodeSpec}
-        nodeView={p.nodeView}
-        primarySlot={p.primarySlot}
-        primaryItem={p.primaryItem}
-        publicItems={p.publicItems}
-        outcomeBadge={p.outcomeBadge}
-        reviewEntry={p.effectiveReviewEntry}
-        view={p.view}
-        effectiveDeadline={p.view.effectiveDeadline}
-        deadlinePassed={p.view.deadlinePassed}
-        answerRelease={p.answerRelease}
-        onHideSpoilersChange={p.onHideSpoilersChange}
-      />
+      <div ref={feedbackContainerRef} className="contents">
+        <KernelNodeFeedbackSection
+          nodeSpec={p.nodeSpec}
+          nodeView={p.nodeView}
+          primarySlot={p.primarySlot}
+          primaryItem={p.primaryItem}
+          publicItems={p.publicItems}
+          outcomeBadge={p.outcomeBadge}
+          reviewEntry={p.effectiveReviewEntry}
+          view={p.view}
+          effectiveDeadline={p.view.effectiveDeadline}
+          deadlinePassed={p.view.deadlinePassed}
+          answerRelease={p.answerRelease}
+          onHideSpoilersChange={p.onHideSpoilersChange}
+        />
+      </div>
       <QuestionActionBar
         readOnly={p.readOnly}
         showSubmitBar={p.showSubmitBar}
+        isLesson={Boolean(p.isLesson)}
+        isBlankAnswer={Boolean(p.isBlankAnswer)}
         canWrite={p.canWrite}
         canAmendWithOpenAttempt={p.canAmendOpen}
         canHint={p.canHint}
@@ -442,6 +499,22 @@ export function KernelQuestionFeedbackMount(p: KernelQuestionFeedbackMountProps)
         onRequestHint={p.onRequestHint}
         onSubmit={p.onSubmit}
       />
+      {shouldRenderFallbackConfirmPortal && pendingNodeConfirm ? (
+        <KernelSubmitConfirmDialog
+          open
+          unansweredQuestionNos={pendingNodeConfirm.unansweredQuestionNos}
+          flaggedQuestionNos={pendingNodeConfirm.flaggedQuestionNos}
+          unsyncedIssues={pendingNodeConfirm.unsyncedIssues}
+          busy={pendingNodeConfirm.busy}
+          retrying={pendingNodeConfirm.busy}
+          offlineNotice={pendingNodeConfirm.offlineError}
+          onCancel={pendingNodeConfirm.onCancel}
+          onRetrySync={() => {
+            void pendingNodeConfirm.onRetrySync();
+          }}
+          onConfirm={pendingNodeConfirm.onConfirmIgnore}
+        />
+      ) : null}
     </>
   );
 }
