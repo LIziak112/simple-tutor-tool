@@ -7,10 +7,28 @@ import type { PublicRunSpec, ToolPlacementConfig, ToolPlacementOverride } from '
 import {
   formatQuestionAnswers,
   isGradeableDelivery,
-  questionAnswersSchema,
   selectEffectiveNodeDelivery,
 } from '@tutor/contract';
 import type { QuestionPillStatus } from '@/components/patterns/QuestionPillStrip';
+import {
+  buildStructuredFillComparison,
+  extractStructuredFillBlanks,
+  mathifyAnswerText,
+  parseBraceJsonRecord,
+  parseFillDraftValues,
+  parseQuestionAnswersCandidate,
+  type StructuredFillBlankComparisonItem,
+  serializeFillDraftValues,
+} from './kernel-answer-math-formatters.js';
+
+export {
+  buildStructuredFillComparison,
+  extractStructuredFillBlanks,
+  mathifyAnswerText,
+  parseFillDraftValues,
+  type StructuredFillBlankComparisonItem,
+  serializeFillDraftValues,
+};
 
 export interface OutcomeBadge { readonly label: string; readonly tone: string }
 export interface IndexedNode { readonly nodeSpec: PublicRunSpec['nodes'][number]; readonly idx: number }
@@ -44,13 +62,40 @@ export type SettledNodeOutcomeKind =
   | 'pending_self_review'
   | 'pending_teacher';
 
+export interface SettledReviewOverrideInput {
+  readonly teacherMark?: 'correct' | 'wrong' | 'incorrect' | 'partial' | null | undefined;
+  readonly selfReview?:
+    | { readonly verdict: 'correct' | 'wrong' | 'incorrect' }
+    | 'correct'
+    | 'wrong'
+    | 'incorrect'
+    | null
+    | undefined;
+}
+
 export interface ClassifySettledNodeOutcomeInput {
   readonly nodeView: ProjectedNodeView | undefined;
   readonly readOnly: boolean;
   readonly answersReleased: boolean;
   readonly isBlindNode?: boolean | undefined;
   readonly gradingPolicy?: string | undefined;
+  readonly teacherMark?: SettledReviewOverrideInput['teacherMark'];
+  readonly selfReview?: SettledReviewOverrideInput['selfReview'];
+  readonly reviewEntry?: SettledReviewOverrideInput | null | undefined;
 }
+
+export type FeedbackReleaseNoticeKind =
+  | 'after_due'
+  | 'restricted'
+  | 'manual_only_pending'
+  | 'no_reference';
+
+export interface FeedbackReleaseNotice {
+  readonly kind: FeedbackReleaseNoticeKind;
+  readonly text: string;
+}
+
+export const REFERENCE_ANSWER_DISCLAIMER = '参考答案仅供参考，最终以老师批改为准';
 
 export const KERNEL_QUESTION_TYPE_LABELS: Readonly<Record<string, string>> = {
   choice: '单选', 'single-choice': '单选', multi: '多选', 'multi-choice': '多选', 'multiple-choice': '多选',
@@ -81,76 +126,103 @@ export function formatFeedbackAssetLabel(key: string, totalHintCount = 1): strin
   return '反馈详情';
 }
 
+const SUCCESS_TONE = 'border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success-fg)]';
 const WARNING_TONE = 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]';
 const DANGER_TONE = 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]';
 const INFO_TONE = 'border-[var(--status-info-border)] bg-[var(--status-info-bg)] text-[var(--status-info-fg)]';
 const NEUTRAL_TONE = 'border-[var(--border-hairline)] bg-muted/60 text-muted-foreground';
 
 const KNOWN_OUTCOME_BADGES: Readonly<Record<string, OutcomeBadge>> = {
-  correct: {
-    label: '回答正确',
-    tone: 'border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success-fg)]',
-  },
-  incorrect: {
-    label: '需要订正',
-    tone: DANGER_TONE,
-  },
-  partial: {
-    label: '部分正确',
-    tone: WARNING_TONE,
-  },
-  incomplete: {
-    label: '作答不完整',
-    tone: DANGER_TONE,
-  },
-  uncertain: {
-    label: '待确认',
-    tone: WARNING_TONE,
-  },
-  unscorable: {
-    label: '无法自动判分',
-    tone: WARNING_TONE,
-  },
-  unanswered: {
-    label: '未作答',
-    tone: NEUTRAL_TONE,
-  },
-  pending: {
-    label: '待老师批改',
-    tone: WARNING_TONE,
-  },
-  pending_review: {
-    label: '待老师批改',
-    tone: WARNING_TONE,
-  },
-  pending_teacher: {
-    label: '待老师批改',
-    tone: WARNING_TONE,
-  },
-  pending_self_review: {
-    label: '待自评',
-    tone: INFO_TONE,
-  },
+  correct: { label: '回答正确', tone: SUCCESS_TONE },
+  self_correct: { label: '自评正确', tone: SUCCESS_TONE },
+  incorrect: { label: '需要订正', tone: DANGER_TONE },
+  self_incorrect: { label: '自评需订正', tone: WARNING_TONE },
+  self_wrong: { label: '自评需订正', tone: WARNING_TONE },
+  partial: { label: '部分正确', tone: WARNING_TONE },
+  incomplete: { label: '作答不完整', tone: DANGER_TONE },
+  uncertain: { label: '待确认', tone: WARNING_TONE },
+  unscorable: { label: '无法自动判分', tone: WARNING_TONE },
+  unanswered: { label: '未作答', tone: NEUTRAL_TONE },
+  pending: { label: '待老师批改', tone: WARNING_TONE },
+  pending_review: { label: '待老师批改', tone: WARNING_TONE },
+  pending_teacher: { label: '待老师批改', tone: WARNING_TONE },
+  pending_self_review: { label: '待自评', tone: INFO_TONE },
 };
 
 const WRONG_OUTCOME_SET = new Set([
   'incorrect',
+  'wrong',
   'partial',
   'incomplete',
   'uncertain',
   'unscorable',
 ]);
 
+function extractExplicitTeacherMark(
+  input: ClassifySettledNodeOutcomeInput,
+): 'correct' | 'wrong' | null {
+  const raw = input.teacherMark ?? input.reviewEntry?.teacherMark ?? null;
+  if (raw === 'correct') return 'correct';
+  if (raw === 'wrong' || raw === 'incorrect' || raw === 'partial') return 'wrong';
+  const unitVerdicts = input.nodeView?.feedback?.unitVerdicts ?? [];
+  const manualUnit = unitVerdicts.find((u) => u.winningLane === 'manual' && u.outcome !== undefined);
+  if (manualUnit) {
+    if (manualUnit.outcome === 'correct') return 'correct';
+    if (manualUnit.outcome && WRONG_OUTCOME_SET.has(manualUnit.outcome)) return 'wrong';
+  }
+  const vf = input.nodeView?.feedback?.verdictFields;
+  if (vf && Reflect.get(vf, 'winningLane') === 'manual') {
+    const out = vf.outcome;
+    if (out === 'correct') return 'correct';
+    if (typeof out === 'string' && WRONG_OUTCOME_SET.has(out)) return 'wrong';
+  }
+  return null;
+}
+
+function extractExplicitSelfVerdict(
+  input: ClassifySettledNodeOutcomeInput,
+): 'correct' | 'wrong' | null {
+  const raw = input.selfReview ?? input.reviewEntry?.selfReview ?? null;
+  const verdict = typeof raw === 'string' ? raw : raw?.verdict ?? null;
+  if (verdict === 'correct') return 'correct';
+  if (verdict === 'wrong' || verdict === 'incorrect') return 'wrong';
+  const unitVerdicts = input.nodeView?.feedback?.unitVerdicts ?? [];
+  const selfUnit = unitVerdicts.find(
+    (u) => (u.winningLane === 'self' || u.winningIsSelfAuthored === true) && u.outcome !== undefined,
+  );
+  if (selfUnit) {
+    if (selfUnit.outcome === 'correct') return 'correct';
+    if (selfUnit.outcome && WRONG_OUTCOME_SET.has(selfUnit.outcome)) return 'wrong';
+  }
+  const vf = input.nodeView?.feedback?.verdictFields;
+  if (vf && (Reflect.get(vf, 'winningLane') === 'self' || Reflect.get(vf, 'winningIsSelfAuthored') === true)) {
+    const out = vf.outcome;
+    if (out === 'correct') return 'correct';
+    if (typeof out === 'string' && WRONG_OUTCOME_SET.has(out)) return 'wrong';
+  }
+  return null;
+}
+
 export function classifySettledNodeOutcome(
   input: ClassifySettledNodeOutcomeInput,
 ): SettledNodeOutcomeKind {
   const { nodeView, answersReleased, isBlindNode = false, gradingPolicy } = input;
   if (isBlindNode) return 'blind_hidden';
-  const hasNodeFeedback = nodeView?.feedback !== undefined;
+
+  const teacherMark = extractExplicitTeacherMark(input);
+  const selfVerdict = extractExplicitSelfVerdict(input);
+  const hasNodeFeedback =
+    nodeView?.feedback !== undefined || teacherMark !== null || selfVerdict !== null;
   if (!answersReleased && !hasNodeFeedback) return 'unreleased';
+
+  if (teacherMark === 'correct') return 'correct';
+  if (teacherMark === 'wrong') return 'wrong';
+  if (selfVerdict === 'correct') return 'correct';
+  if (selfVerdict === 'wrong') return 'wrong';
 
   const rawOutcome = nodeView?.feedback?.verdictFields?.outcome;
   if (rawOutcome === 'correct') return 'correct';
+  if (rawOutcome === 'partial') return 'wrong';
 
   const answered = isGradeableDelivery(selectEffectiveNodeDelivery(nodeView));
   if (!answered) return 'unanswered';
@@ -159,6 +231,53 @@ export function classifySettledNodeOutcome(
     return 'wrong';
   }
   return gradingPolicy === 'reference_self' ? 'pending_self_review' : 'pending_teacher';
+}
+
+export function resolveSettledOutcomeBadge(
+  input: ClassifySettledNodeOutcomeInput,
+): OutcomeBadge | null {
+  const kind = classifySettledNodeOutcome(input);
+  if (kind === 'unreleased' || kind === 'blind_hidden') return null;
+  if (kind === 'unanswered') return formatOutcomeBadge('unanswered');
+  if (kind === 'pending_self_review') return formatOutcomeBadge('pending_self_review');
+  if (kind === 'pending_teacher') return formatOutcomeBadge('pending_teacher');
+
+  const teacherMark = extractExplicitTeacherMark(input);
+  const selfVerdict = extractExplicitSelfVerdict(input);
+  if (teacherMark === null && selfVerdict !== null) {
+    return formatOutcomeBadge(selfVerdict === 'correct' ? 'self_correct' : 'self_incorrect');
+  }
+  if (kind === 'correct') return formatOutcomeBadge('correct');
+  const rawOutcome = input.nodeView?.feedback?.verdictFields?.outcome;
+  return formatOutcomeBadge(
+    typeof rawOutcome === 'string' && WRONG_OUTCOME_SET.has(rawOutcome) ? rawOutcome : 'incorrect',
+  );
+}
+
+export function resolveFeedbackReleaseNotice(input: {
+  readonly feedbackReleased: boolean;
+  readonly hasReferenceAnswer: boolean;
+  readonly gradingPolicy?: string | undefined;
+  readonly hasTeacherVerdict?: boolean | undefined;
+  readonly effectiveDeadline?: string | undefined;
+  readonly deadlinePassed?: boolean | undefined;
+  readonly answerRelease?: string | undefined;
+}): FeedbackReleaseNotice | null {
+  if (!input.feedbackReleased) {
+    const waitingForDeadline =
+      input.answerRelease === 'after_due' ||
+      (typeof input.effectiveDeadline === 'string' &&
+        input.effectiveDeadline.length > 0 &&
+        input.deadlinePassed === false);
+    return waitingForDeadline
+      ? { kind: 'after_due', text: '参考答案与解析将于截止后公布' }
+      : { kind: 'restricted', text: '参考答案与解析当前受限暂不展示' };
+  }
+  if (input.hasReferenceAnswer) return null;
+  if (input.gradingPolicy === 'manual_only' && !input.hasTeacherVerdict) {
+    return { kind: 'manual_only_pending', text: '本题暂无参考答案，等待老师批改' };
+  }
+  return { kind: 'no_reference', text: '本题暂无参考答案' };
 }
 
 export function makeStableOpId(prefix: string): OperationId {
@@ -170,10 +289,7 @@ export function makeStableOpId(prefix: string): OperationId {
 
 export function formatOutcomeBadge(outcome: unknown): OutcomeBadge | null {
   if (typeof outcome !== 'string' || outcome.length === 0) return null;
-  return KNOWN_OUTCOME_BADGES[outcome] ?? {
-    label: outcome,
-    tone: INFO_TONE,
-  };
+  return KNOWN_OUTCOME_BADGES[outcome] ?? { label: outcome, tone: INFO_TONE };
 }
 
 export function buildToolPlacement(
@@ -193,7 +309,14 @@ export function buildToolPlacement(
 }
 
 function unwrapObjectDirectField(obj: Record<string, unknown>): string | null {
-  for (const key of ['finalAnswer', 'answer', 'referenceMd', 'content', 'text'] as const) {
+  if (typeof obj['body'] === 'string') {
+    const title = typeof obj['title'] === 'string' ? obj['title'].trim() : '';
+    if (title.length > 0) {
+      return obj['body'].length > 0 ? `${title}\n\n${obj['body']}` : title;
+    }
+    return obj['body'];
+  }
+  for (const key of ['finalAnswer', 'answer', 'referenceMd', 'content', 'text', 'title'] as const) {
     if (typeof obj[key] === 'string') return obj[key];
   }
   const val = obj['value'];
@@ -204,58 +327,57 @@ function unwrapObjectDirectField(obj: Record<string, unknown>): string | null {
 function unwrapObjectAnswerValue(obj: Record<string, unknown>, raw: unknown): string {
   const direct = unwrapObjectDirectField(obj);
   if (direct !== null) return direct;
-  const arr = Array.isArray(obj['values']) ? obj['values'] : Array.isArray(obj['blanks']) ? obj['blanks'] : null;
-  if (arr) return arr.map((item) => String(item ?? '')).join('，');
-  return JSON.stringify(raw);
-}
-
-function parseBraceJsonObject(str: string): Record<string, unknown> | null {
-  const trimmed = str.trim();
-  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
+  const fillBlanks = extractStructuredFillBlanks(obj);
+  if (fillBlanks !== null) {
+    return JSON.stringify({ kind: 'fill', values: fillBlanks });
   }
+  return JSON.stringify(raw);
 }
 
 export function unwrapLegacyAnswerValue(raw: unknown): string {
   if (raw === null || raw === undefined) return '';
   if (typeof raw === 'boolean' || typeof raw === 'number') return String(raw);
+  if (Array.isArray(raw)) {
+    const fillBlanks = extractStructuredFillBlanks(raw);
+    return fillBlanks !== null ? JSON.stringify({ kind: 'fill', values: fillBlanks }) : JSON.stringify(raw);
+  }
   if (typeof raw === 'object') return unwrapObjectAnswerValue(raw as Record<string, unknown>, raw);
   const str = String(raw);
-  const parsed = parseBraceJsonObject(str);
+  const parsed = parseBraceJsonRecord(str);
   return parsed ? unwrapLegacyAnswerValue(parsed) : str;
 }
 
 function tryFormatQuestionAnswers(candidate: unknown, labels?: FeedbackAnswerLabels): string | null {
-  let obj: unknown = candidate;
-  if (typeof candidate === 'string') {
-    const trimmed = candidate.trim();
-    if (!trimmed.startsWith('{')) return null;
-    try {
-      obj = JSON.parse(trimmed);
-    } catch {
-      return null;
-    }
-  }
-  const parsed = questionAnswersSchema.safeParse(obj);
-  return parsed.success ? formatQuestionAnswers(parsed.data, labels ? { labels } : undefined) : null;
+  const parsed = parseQuestionAnswersCandidate(candidate);
+  if (!parsed) return null;
+  return formatQuestionAnswers(parsed, {
+    mathify: mathifyAnswerText,
+    ...(labels ? { labels } : {}),
+  });
 }
 
 export function formatFeedbackAssetMarkdown(raw: unknown, labels?: FeedbackAnswerLabels): string {
   const directStructured = tryFormatQuestionAnswers(raw, labels);
   if (directStructured !== null) return directStructured;
+
+  const studentFillBlanks = extractStructuredFillBlanks(raw);
+  if (studentFillBlanks !== null) {
+    if (studentFillBlanks.length === 0) return '';
+    if (studentFillBlanks.length === 1) {
+      return mathifyAnswerText(studentFillBlanks[0] ?? '');
+    }
+    return studentFillBlanks
+      .map((val, idx) => `第 ${idx + 1} 空：${val.trim() ? mathifyAnswerText(val.trim()) : '未作答'}`)
+      .join('；');
+  }
+
   const unwrapped = typeof raw === 'boolean' ? String(raw) : unwrapLegacyAnswerValue(raw);
   const structured = tryFormatQuestionAnswers(unwrapped, labels);
   if (structured !== null) return structured;
   const norm = unwrapped.trim().toLowerCase();
   if (norm === 'true') return '对';
   if (norm === 'false') return '错';
-  return unwrapped;
+  return mathifyAnswerText(unwrapped);
 }
 
 function seedEntryScalarDraft(nodeId: string, entry: DeliveryFact['entries'][number], seeded: Record<string, string>): void {
@@ -359,7 +481,7 @@ export function resolveQuestionPillStatus(
 export function resolveWorkspaceSaveIndicator(
   readOnly: boolean,
   hasPending: boolean,
-  draftReceipt: string
+  draftReceipt: string,
 ): WorkspaceSaveIndicator | undefined {
   if (readOnly) return { tone: 'readonly', label: '已交卷 · 只读' };
   if (hasPending) return { tone: 'saving', label: '正在保存…' };
@@ -402,14 +524,8 @@ export function resolveReviewStripeClass(
   }
   const outcome = nodeView.feedback?.verdictFields?.outcome;
   if (outcome === 'correct') return 'border-l-[6px] border-l-emerald-500';
-  if (!answered) return 'border-l-[6px] border-l-muted';
-  if (
-    outcome === 'incorrect' ||
-    outcome === 'partial' ||
-    outcome === 'incomplete' ||
-    outcome === 'uncertain' ||
-    outcome === 'unscorable'
-  ) {
+  if (!answered && outcome !== 'partial') return 'border-l-[6px] border-l-muted';
+  if (typeof outcome === 'string' && WRONG_OUTCOME_SET.has(outcome)) {
     return 'border-l-[6px] border-l-red-500';
   }
   return 'border-l-[6px] border-l-amber-400';

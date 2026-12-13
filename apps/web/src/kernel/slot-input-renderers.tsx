@@ -4,7 +4,7 @@
  * - 单选/多选：`flex flex-col gap-1.5` 单列全宽（`16px`，纯数字加点转义，无多选顶部说明小字）；
  * - 判断题：全宽双大钮 `对` / `错`（配合 `judgeDisplayStemOf` 将题干末尾 `[[]]` / `:blank` 替换为 `（　）`）；
  * - 计算/应用/纠错（`solve / apply / find-error`）：`最终答案` + `[普通输入 | 数学键盘]` + 单行 `h-11` `<input type="text">`；
- * - 开放论述（`response`）：保留多行 `<textarea>` 且不挂数学键盘切换。
+ * - 开放论述（`response`）：保留多行 `<textarea>`，支持实时字数统计（`countResponseWords`）与字数范围提示，不挂数学键盘切换。
  */
 import {
   optionIndexToLetter,
@@ -15,12 +15,10 @@ import {
   toggleMultiChoiceValue,
 } from '@ownclass/web-sdk';
 import {
+  countResponseWords,
   type KernelInkDoc,
-  type MatchingOptionsStudent,
-  type MatchingSlot,
   materialPublicSchema,
   questionPublicSchema,
-  studentAnswerFromScalar,
 } from '@tutor/contract';
 import { expandSelectionIds, processor } from '@tutor/md-dsl';
 import { Check, X } from 'lucide-react';
@@ -28,8 +26,18 @@ import type { ReactNode } from 'react';
 import { RichMarkdown } from '@/features/markdown/RichMarkdown';
 import { KernelFinalAnswerInput } from './KernelFinalAnswerInput.js';
 import { KernelFormalInkWorkspace } from './KernelFormalInkWorkspace.js';
+import {
+  extractStructuredFillBlanks,
+  unwrapLegacyAnswerValue,
+} from './kernel-attempt-formatters.js';
+import {
+  type MatchingInput,
+  MatchingSlotInput,
+} from './MatchingSlotInput.js';
 import { OrderingSlotInput } from './OrderingSlotInput.js';
 import { optionInkAnchor, questionInkAnchor } from './question-ink-anchors.js';
+
+export type { MatchingInput };
 
 const LONG_TEXT_TYPES = new Set([
   'response',
@@ -105,11 +113,6 @@ function readStemMdFromItem(item: PublicItemDto | undefined): string {
   return typeof payload['stemMd'] === 'string' ? payload['stemMd'] : '';
 }
 
-export interface MatchingInput {
-  readonly pool: MatchingOptionsStudent;
-  readonly slots: readonly MatchingSlot[];
-}
-
 export interface FormalInkSlotMountProps {
   readonly draftKey: string;
   readonly inputEnabled: boolean;
@@ -174,10 +177,28 @@ export function readMatchingInput(
   return { pool, slots: [...selected].map(([id, ordinal]) => ({ id, ordinal })) };
 }
 
-function summarizePlainPreview(md: string, maxChars = 68): string {
-  const oneLine = md.replace(/\s+/g, ' ').trim();
-  if (oneLine.length <= maxChars) return oneLine;
-  return `${oneLine.slice(0, maxChars - 1)}…`;
+export function formatResponseWordCountHint(
+  text: string,
+  wordMin?: number | undefined,
+  wordMax?: number | undefined,
+): string {
+  const count = countResponseWords(text);
+  const rangePart =
+    wordMin !== undefined && wordMax !== undefined
+      ? `建议 ${wordMin}–${wordMax} 字`
+      : wordMin !== undefined
+        ? `不少于 ${wordMin} 字`
+        : wordMax !== undefined
+          ? `不超过 ${wordMax} 字`
+          : undefined;
+  if (!rangePart) return `当前 ${count} 字`;
+  if (count > 0 && wordMin !== undefined && count < wordMin) {
+    return `当前 ${count} 字 · ${rangePart}（还差 ${wordMin - count} 字）`;
+  }
+  if (count > 0 && wordMax !== undefined && count > wordMax) {
+    return `当前 ${count} 字 · ${rangePart}（超出 ${count - wordMax} 字）`;
+  }
+  return `当前 ${count} 字 · ${rangePart}`;
 }
 
 function ChoiceOptionBody({
@@ -284,209 +305,11 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
   registry.register({
     id: 'ownclass.input.matching',
     priority: 110,
-    matches: (ctx: OwnClassSlotInputContext) => (ctx.meta.matching?.slots.length ?? 0) > 0,
-    render: (ctx: OwnClassSlotInputContext) => {
-      const matching = ctx.meta.matching;
-      if (!matching) return null;
-      const { slots: matchingSlots, pool: { options: matchingOptions, allowRepeat: matchingAllowRepeat } } = matching;
-      const answer = studentAnswerFromScalar('matching', ctx.value);
-      const pairs = new Map(Object.entries(answer?.pairs ?? {}));
-      const optionById = new Map(matchingOptions.map((o, idx) => [o.id, { ...o, letter: optionIndexToLetter(idx) }]));
-      const slotOrdinalById = new Map(matchingSlots.map((s) => [s.id, s.ordinal]));
-
-      const assignedSlotsByOptionId = new Map<string, string[]>();
-      for (const s of matchingSlots) {
-        const chosen = pairs.get(s.id);
-        if (chosen && optionById.has(chosen)) {
-          const list = assignedSlotsByOptionId.get(chosen) ?? [];
-          list.push(s.id);
-          assignedSlotsByOptionId.set(chosen, list);
-        }
-      }
-
-      const filledCount = matchingSlots.filter((s) => {
-        const chosen = pairs.get(s.id);
-        return Boolean(chosen && optionById.has(chosen));
-      }).length;
-
-      const handleSelectSlot = (targetSlotId: string, nextOptionId: string) => {
-        const nextPairs = new Map(pairs);
-        if (!nextOptionId) {
-          nextPairs.delete(targetSlotId);
-        } else {
-          if (!matchingAllowRepeat) {
-            for (const [existingSlot, existingOpt] of nextPairs) {
-              if (existingSlot !== targetSlotId && existingOpt === nextOptionId) {
-                nextPairs.delete(existingSlot);
-              }
-            }
-          }
-          nextPairs.set(targetSlotId, nextOptionId);
-        }
-        const sortedPairs = [...nextPairs].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-        ctx.onChange(sortedPairs.length ? JSON.stringify({ kind: 'matching', pairs: Object.fromEntries(sortedPairs) }) : '');
-      };
-
-      const handleClearAll = () => {
-        ctx.onChange('');
-      };
-
-      return (
-        <div className="space-y-4" data-slot-renderer="ownclass.input.matching">
-          <div
-            role="region"
-            aria-label="配对候选项池"
-            className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/45 p-4"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-semibold text-foreground">
-                  候选项池（共 {matchingOptions.length} 项）
-                </span>
-                <span className="rounded-md border border-[var(--border-hairline)] bg-card px-2 py-0.5 text-[11px] text-muted-foreground">
-                  {matchingAllowRepeat ? '可重复选用' : '每项限选一次'}
-                </span>
-              </div>
-              <div className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
-                <span>
-                  已配对 {filledCount} / {matchingSlots.length} 空
-                </span>
-                {filledCount > 0 && !ctx.disabled ? (
-                  <button
-                    type="button"
-                    onClick={handleClearAll}
-                    className="min-h-11 rounded-md border border-[var(--border-control)] bg-card px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-                  >
-                    清空全部
-                  </button>
-                ) : null}
-              </div>
-            </div>
-
-            <ol className="space-y-2">
-              {matchingOptions.map((opt, idx) => {
-                const letter = optionIndexToLetter(idx);
-                const boundSlotIds = assignedSlotsByOptionId.get(opt.id) ?? [];
-                const isUsed = boundSlotIds.length > 0;
-                const boundLabel = boundSlotIds
-                  .map((sid) => `第 ${slotOrdinalById.get(sid) ?? sid} 空`)
-                  .join('、');
-                return (
-                  <li
-                    key={opt.id}
-                    data-option-id={opt.id}
-                    data-question-ink-anchor={ctx.item ? questionInkAnchor(ctx.item, 'option', opt.id) : undefined}
-                    className={`flex items-start gap-3 rounded-lg border px-3 py-2.5 text-sm leading-relaxed transition-colors ${
-                      isUsed
-                        ? 'border-primary/45 bg-[var(--surface-selected)]/70'
-                        : 'border-[var(--border-hairline)] bg-card'
-                    }`}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={`mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold ${
-                        isUsed
-                          ? 'bg-primary text-primary-foreground'
-                          : 'border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-muted-foreground'
-                      }`}
-                    >
-                      {letter}
-                    </span>
-                    <div className="min-w-0 flex-1 text-foreground">
-                      <RichMarkdown source={opt.text} />
-                    </div>
-                    {isUsed ? (
-                      <span className="shrink-0 rounded-md border border-primary/30 bg-card px-2 py-0.5 text-[11px] font-medium text-primary tabular-nums">
-                        已选：{boundLabel}
-                      </span>
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ol>
-          </div>
-
-          <fieldset className="space-y-2.5">
-            <legend className="text-xs font-semibold text-foreground">
-              逐空选择配对项
-            </legend>
-            <div className="space-y-2.5">
-              {matchingSlots.map((mSlot) => {
-                const selectId = `match-${ctx.nodeId}-${ctx.slot.slotId}-${mSlot.id}`;
-                const chosenId = pairs.get(mSlot.id) ?? '';
-                const chosenMeta = chosenId ? optionById.get(chosenId) : undefined;
-
-                return (
-                  <div
-                    key={mSlot.id}
-                    data-question-ink-anchor={ctx.item ? questionInkAnchor(ctx.item, 'slot', mSlot.id) : undefined}
-                    className={`space-y-2 rounded-xl border p-3 transition-colors ${
-                      chosenMeta
-                        ? 'border-primary/50 bg-[var(--surface-selected)]/40'
-                        : 'border-[var(--border-control)] bg-card'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <label
-                        htmlFor={selectId}
-                        className="inline-flex min-w-[4.5rem] shrink-0 items-center rounded-md bg-[var(--surface-subtle)] px-2.5 py-1 text-xs font-semibold text-foreground tabular-nums"
-                      >
-                        第 {mSlot.ordinal} 空
-                      </label>
-                      <select
-                        id={selectId}
-                        aria-label={`第 ${mSlot.ordinal} 空配对选择`}
-                        disabled={ctx.disabled}
-                        value={chosenMeta ? chosenId : ''}
-                        onChange={(e) => handleSelectSlot(mSlot.id, e.target.value)}
-                        className="min-h-11 min-w-0 flex-1 rounded-lg border border-[var(--border-control)] bg-card px-3 py-1.5 text-sm text-foreground shadow-2xs transition-colors focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/30 disabled:opacity-60"
-                      >
-                        <option value="">— 请选择候选项 —</option>
-                        {matchingOptions.map((opt, idx) => {
-                          const letter = optionIndexToLetter(idx);
-                          const boundSlots = assignedSlotsByOptionId.get(opt.id) ?? [];
-                          const otherSlot = matchingAllowRepeat ? undefined : boundSlots.find((id) => id !== mSlot.id);
-                          const otherSlotOrdinal = otherSlot === undefined ? undefined : slotOrdinalById.get(otherSlot);
-                          const suffix = otherSlotOrdinal === undefined ? '' : `（已选入第 ${otherSlotOrdinal} 空）`;
-                          return (
-                            <option
-                              key={opt.id}
-                              value={opt.id}
-                              disabled={otherSlot !== undefined}
-                            >
-                              {letter}. {summarizePlainPreview(opt.text)}{suffix}
-                            </option>
-                          );
-                        })}
-                      </select>
-                      {chosenMeta && !ctx.disabled ? (
-                        <button
-                          type="button"
-                          aria-label={`清空第 ${mSlot.ordinal} 空`}
-                          onClick={() => handleSelectSlot(mSlot.id, '')}
-                          className="min-h-11 shrink-0 rounded-lg border border-[var(--border-control)] bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-                        >
-                          清空
-                        </button>
-                      ) : null}
-                    </div>
-
-                    {chosenMeta ? (
-                      <div className="rounded-lg border border-[var(--border-hairline)] bg-card px-3 py-2 text-xs leading-relaxed text-foreground">
-                        <span className="mr-1.5 font-mono font-semibold text-primary">
-                          {chosenMeta.letter}.
-                        </span>
-                        <RichMarkdown source={chosenMeta.text} className="inline [&_p]:inline" />
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          </fieldset>
-        </div>
-      );
-    },
+    matches: (ctx: OwnClassSlotInputContext) =>
+      ctx.meta.questionType === 'matching' ||
+      ctx.item?.kind === 'ownclass.question.matching' ||
+      ctx.meta.matching !== undefined,
+    render: (ctx: OwnClassSlotInputContext) => <MatchingSlotInput ctx={ctx} />,
   });
 
   // 1. 单选题（V2 单列全宽 16px）
@@ -652,11 +475,16 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
         return null;
       }
       const inputId = `slot-${ctx.nodeId}-${ctx.slot.slotId}`;
+      const structuredBlanks = extractStructuredFillBlanks(ctx.value);
+      const displayVal =
+        structuredBlanks && structuredBlanks.length === 1
+          ? (structuredBlanks[0] ?? '')
+          : ctx.value;
       return (
         <KernelFinalAnswerInput
           id={inputId}
           label="填空答案"
-          value={ctx.value}
+          value={displayVal}
           disabled={ctx.disabled}
           onChange={ctx.onChange}
           placeholder="填写填空答案（如计算结果）"
@@ -666,7 +494,7 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     },
   });
 
-  // 5. 计算/应用/纠错（单行 h-11 最终答案 + 双段切换）与文字论述 response（多行 textarea 无数学键盘）
+  // 5. 计算/应用/纠错（单行 h-11 最终答案 + 双段切换）与文字论述 response（多行 textarea + 实时字数统计）
   registry.register({
     id: 'ownclass.input.long-text',
     priority: 80,
@@ -674,15 +502,11 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
     render: (ctx: OwnClassSlotInputContext) => {
       const inputId = `slot-${ctx.nodeId}-${ctx.slot.slotId}`;
       const isHandwrittenFinal = FINAL_ANSWER_HANDWRITTEN_TYPES.has(ctx.meta.questionType);
-      const rangeHint =
-        !isHandwrittenFinal && ctx.meta.wordMin !== undefined && ctx.meta.wordMax !== undefined
-          ? `建议 ${ctx.meta.wordMin}–${ctx.meta.wordMax} 字`
-          : !isHandwrittenFinal && ctx.meta.wordMin !== undefined
-            ? `不少于 ${ctx.meta.wordMin} 字`
-            : !isHandwrittenFinal && ctx.meta.wordMax !== undefined
-              ? `不超过 ${ctx.meta.wordMax} 字`
-              : undefined;
-      const hintId = rangeHint ? `${inputId}-hint` : undefined;
+      const displayValue = isHandwrittenFinal ? ctx.value : unwrapLegacyAnswerValue(ctx.value);
+      const hintText = isHandwrittenFinal
+        ? undefined
+        : formatResponseWordCountHint(displayValue, ctx.meta.wordMin, ctx.meta.wordMax);
+      const hintId = hintText ? `${inputId}-hint` : undefined;
 
       return (
         <div className="space-y-3">
@@ -692,11 +516,11 @@ export function createReactSlotInputRegistry(): SlotInputRegistry<ReactNode> {
           <KernelFinalAnswerInput
             id={inputId}
             label={isHandwrittenFinal ? '最终答案' : '作答内容'}
-            value={ctx.value}
+            value={displayValue}
             disabled={ctx.disabled}
             onChange={ctx.onChange}
             hintId={hintId}
-            hintText={rangeHint}
+            hintText={hintText}
             multiline={!isHandwrittenFinal}
             rows={4}
             allowMathKeyboard={isHandwrittenFinal}
